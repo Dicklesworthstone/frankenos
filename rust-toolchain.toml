@@ -1,0 +1,15 @@
+[toolchain]
+# Pinned date so every worker and local build resolves the SAME nightly.
+# Mirrors the pin used across the FrankenSuite foundations (asupersync,
+# frankengraphdb): a floating "nightly" makes -D warnings gates
+# nondeterministic across workers as std deprecations roll through the fleet.
+#
+# Nightly is required here for a second reason: the kernel is built for the
+# custom targets x86_64-unknown-frankenos and aarch64-unknown-frankenos, which
+# needs `-Zbuild-std` (hence `rust-src`).
+#
+# Bump deliberately, with every gate rerun, together with the `std` patch
+# series for the native targets and the pins recorded in constellation.lock
+# (plan §32.2, §32.3).
+channel = "nightly-2026-08-31"
+components = ["rustfmt", "clippy", "miri", "rust-src", "llvm-tools-preview"]
