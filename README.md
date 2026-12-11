@@ -13,38 +13,33 @@
 
 </div>
 
-> **Status: planning. No FrankenOS code exists yet.** This repository holds the design ([`COMPREHENSIVE_PLAN_FOR_FRANKENOS.md`](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md), version 0.1, zero external review rounds so far), the agent rules ([`AGENTS.md`](./AGENTS.md)), the licence and the toolchain pin. Nothing below can be run today. See [Status](#status).
+> **Planning only.** The [amended design, version 0.1](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md), [agent rules](./AGENTS.md), licence and toolchain pin are here. No FrankenOS code or runnable image exists yet. [Status](#status) records what has been checked.
 
-> **A note on tense (read this first).** Apart from the Status section, this README is written in the **present tense, as if the design in the plan were fully realized**: the v1.0 target state in which every gate is green. That is a deliberate choice, used across the FrankenSuite, so that the document describes the finished system and is trued-up in place as milestones land instead of being rewritten. It is not a claim that any of it works now. The [Status](#status) section is the only part that describes the present, and no performance figure appears anywhere in this file, because none has been measured.
+> **How to read this.** The present tense below describes the target system. The commands illustrate its intended interfaces. G3 is the v1.0 target. G4 and G5 take it further. Performance remains unmeasured.
 
 ---
 
 ## TL;DR
 
-**The problem.** Every mainstream operating system was designed for a world that no longer exists.
+**The problem.** A coding agent needs enough authority to install packages, run unfamiliar code and build a project. Handing it a developer's whole account also gives downloaded code a chance to read credentials or publish changes. Killing the parent process tells you little about a delegated operation, a file being renamed or a push whose reply never arrived.
 
-- *The user was a person at a terminal.* Authority is ambient: a process can do anything its user can. Today the busiest "user" on a development host is an AI agent that runs for hours unattended, executes code it just downloaded, reads text written by strangers, and holds its owner's credentials. Linux offers nothing between "full authority" and "cannot work".
-- *The system was written in C and trusted.* The kernel, libc, the SSH daemon, the TLS library and the package manager are memory-unsafe code on the path of every byte.
-- *Concurrency was the application's problem.* Processes, threads, descriptors, signals, control groups, namespaces and sockets are separate mechanisms that grew at different times. Nothing guarantees that killing a job leaves no orphan process, half-written file or held lock.
-
-Linux cannot be repaired on these axes from inside; its authority model, its lifetime model and its C core are load-bearing. The projects that fixed one axis each stalled on another: a proved microkernel with almost no software, a capability kernel that needed a decade to run Linux binaries, a Rust microkernel without binary compatibility, a sandbox that pays a large cost on every system call.
-
-**The solution.** FrankenOS is a new kernel and a new system above it, in which:
+**The goal.** Give an agent root in its own zone. Bound what it can spend, prove where its authority went, reverse everything reversible and run the Linux tools it already knows. Enforce those guarantees from a memory-safe kernel through the services that act on the agent's behalf.
 
 | | FrankenOS |
 |---|---|
-| Memory safety | `unsafe` Rust exists only in **Frame**, a small ledgered hardware layer, and in a short enumerated list of boundary crates (SIMD kernels, the allocator, the syscall stubs, the C-ABI edge of libc). The kernel above Frame, the Linux personality, the SSH daemon, TLS, the filesystem and the network stack are safe Rust. |
-| Lifetimes | Regions, obligations, budgets and cancellation are **kernel objects**, with asupersync's semantics. Closing a region ends everything it owned. "Kill the job and nothing is left" is a kernel guarantee. |
-| Authority | No ambient authority. Everything is a capability, and a capability context (`Cx`) accompanies every system call and message. |
-| Linux software | Unmodified Linux binaries run in **zones** through **Graft**, a Linux system-call personality. Root inside a zone is root of nothing else. Whatever Graft cannot run starts in a microVM with the same command. |
-| C code | Still runs, because the world's software is written in it, but only inside a zone, where it can damage one discardable branch. FrankenLibC replaces a program's libc whenever that program qualifies. |
-| Policy | Decided on **effects** ("publish this branch", "send to this host"), not on system calls. Each consequential effect has a durable intent before it and a receipt after it. |
+| Memory safety | The kernel above **Frame**, Graft, SSH, TLS, the filesystem and the network stack use safe Rust. Only Frame, the loader and explicitly admitted boundaries for SIMD, allocation, syscall stubs, the vDSO and libc's C ABI can contain `unsafe`. Every site needs a ledger entry. |
+| Lifetimes | Regions, obligations, budgets and cancellation are **kernel objects**. When close completes, no child, thread, guest running on the job's authority, outstanding operation, handle or mapping survives in that region. |
+| Authority | Capabilities determine what a principal may do. A capability context (`Cx`) carries its budget, deadline, labels and delegation chain across calls. |
+| Linux software | **Graft** runs unmodified binaries in confined zones. The same command gets [automatic microVM fallback](#automatic-microvm-fallback) through **Vessel** when it needs a real Linux kernel. |
+| C code | Zones contain legacy applications. FrankenLibC replaces the image's libc as each binary qualifies. The trusted build tracks every temporary C or C++ dependency and its removal plan. |
+| Policy | **Warden** decides effects such as publishing a branch. A broker records durable intent before dispatch, spends one permit and records the outcome. A lost reply triggers recovery. |
 | State | **Witness**, an append-only hash-chained log, is the truth. **Atlas** is its SQL view: query the whole system, as of any retained moment, and subscribe to changes. |
 | Agents | Kernel principals with budgets, mailboxes, enforced file leases and a workspace branch each. One interface definition yields an IPC interface, an MCP tool and a CLI command with one contract. |
-| Undo | An agent's workspace is a filesystem branch and its actions are journaled. A session can be replayed, explained and, for everything reversible, undone. |
+| Undo | [Undo an entire session](#complete-session-undo). Restore everything reversible to a checkpoint, run compensations across services and list irreversible effects by name. |
+| Audit | [Prove what an agent did and did not do](#proof-of-use-and-non-use). Signed certificates can show that a build read its source and never touched the signing keys. |
 | Hardware | Built for many cores and NVMe: no global kernel lock, per-core data paths, completion-based I/O, polled user-space drivers. |
-| Verification | The whole system runs under a deterministic simulator. A concurrency failure in the kernel is a seed that replays exactly. |
-| Dependencies | Closed universe: `core`, `alloc`, `std`, a pinned nightly, and the FrankenSuite. The kernel admits no external crate at all. |
+| Verification | A deterministic simulator replays failures from the seed and schedule. An independent reference model checks intermediate states as well as final answers. |
+| Dependencies | The pinned toolchain, `core`, `alloc`, `std` where available, and locked suite crates form the default set. Other crates require explicit admission. The kernel admits no external crate, and Tokio is excluded everywhere. |
 
 ---
 
@@ -52,8 +47,8 @@ Linux cannot be repaired on these axes from inside; its authority model, its lif
 
 ```console
 $ fos zone create dev --image debian:stable     # an ordinary container image
-$ fos run --zone dev -- apt install build-essential
-$ fos run --zone dev -- cargo build --release    # unmodified Linux binaries, through Graft
+$ fos zone exec dev -- apt install build-essential
+$ fos zone exec dev -- cargo build --release    # unmodified Linux binaries, through Graft
 
 $ fos swarm start --repo https://example.org/project.git --agents 12 --budget team-day
 # Each agent gets a zone, a workspace branch, a mailbox and a slice of the budget.
@@ -62,15 +57,37 @@ $ fos situation                                  # one anchored summary of the s
 $ fos atlas query "select id, resource, consumed from budgets order by consumed desc limit 10"
 
 $ fos approve list                               # effects waiting for a human
-$ fos audit session 7f3a                         # what it touched, and proof of what it did not
+$ fos session explain 7f3a                       # why the session is waiting
+$ fos session replay 7f3a                        # walk its journal in order
+$ fos audit session 7f3a                         # signed use and non-use certificates
 
-$ fos session undo 7f3a                          # revert everything reversible; list the rest by name
-$ fos swarm stop                                 # close the region: nothing remains
+$ fos session undo 7f3a --dry-run                # inspect restorations and compensations
+$ fos session undo 7f3a                          # reverse everything reversible and account for the rest
+$ fos swarm stop                                 # drain the swarm and reclaim its resources
 ```
 
 The commands are illustrative of the design. Their exact arguments are fixed by the interface definitions when those are written (plan §23).
 
-An agent that runs `npm install` on a dependency tree it has never seen runs the install scripts as zone-root. Network egress passes the egress broker; registry credentials are added by the broker and never enter the zone; files written outside the workspace branch do not exist. If the package is malicious, the damage is one discarded branch.
+Consider an agent running `npm install` on an unfamiliar dependency tree. The install scripts can be root inside the zone. The registry broker supplies credentials without exposing them to those scripts. Private file changes stay on a discardable branch. The session journal also accounts for anything that crossed the zone boundary.
+
+### Complete session undo
+
+Choose a checkpoint and `fos session undo` follows the work through child agents and services. The dry run and the result use the same inventory. Each effect has its own test for successful reversal.
+
+| What the session did | What undo does |
+|---|---|
+| Rewrote local Git history, deleted files or installed packages in a private image | Restore the affected branches, including `.git`, bit for bit. Check the branch and expected head first so a concurrent writer's work survives. |
+| Promoted changes to a shared base or changed system configuration | Run recorded compensations in reverse dependency order. Each has its own intent and receipt. Resume after a crash without applying the same compensation twice. |
+| Published a package or pushed a public branch | Identify the irreversible publication, destination and payload digest. |
+| Sent a request to an approved model provider | Keep the disclosure and actual spend in the account even if all local files were restored. |
+
+The distinction matters even for an operation classified R1. A private edit is reversible. A permitted disclosure to a declared destination can also be R1. Restoring a file cannot recall that disclosure. Unresolved, conflicted or withheld items remain distinct in the result. [Session and undo contract, §23.6](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#236-principals-and-sessions)
+
+### Proof of use and non-use
+
+A build had permission to read a signing-key directory. **Did it actually read it?** `fos audit` can prove that it did not. The kernel keeps use counters and first-use records even when detailed tracing is off. The audit follows delegated work, duplicated handles and aliases. The host signs the exact claim, interval, mediation level and evidence together with the corresponding Witness sequence and chain hash.
+
+The verifier checks coverage as well as the signature. A gap in one interval makes that claim `Unknown`. Other fully covered claims can still be proved. An empty SQL result or a record hidden from the caller cannot prove non-use. [Audit and forensics, §22.12](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#2212-audit-and-forensics)
 
 ---
 
@@ -81,8 +98,8 @@ FrankenOS is not one trick. It is the composition of eight bets, each with a kil
 | | Bet | In one sentence |
 |---|---|---|
 | **B1** | One lifetime model, kernel to application | A process tree, an I/O operation, an IPC call and a resource grant are instances of one mechanism: regions with obligations and budgets. |
-| **B2** | Memory-safe to the metal | `unsafe` is confined to Frame and a short enumerated list of boundary crates, and every site is in a ledger that a gate checks. |
-| **B3** | Linux compatibility as a contained personality | Graft runs Linux software inside zones; it can never hold authority the zone lacks. |
+| **B2** | Memory-safe to the metal | Each build checks every unsafe site against the admitted crate list and its safety evidence. |
+| **B3** | Linux compatibility as a contained personality | Graft and Vessel run Linux workloads within the authority and budget of their zone. |
 | **B4** | No ambient authority; effects are the unit of policy | Capabilities everywhere; Warden decides consequential effects. |
 | **B5** | State is queryable, versioned and evidenced | Witness is the truth; Atlas is a rebuildable SQL view of it. |
 | **B6** | Agent-native by construction | Agents are principals; every interface obeys one machine-first contract. |
@@ -117,10 +134,12 @@ FrankenOS is not one trick. It is the composition of eight bets, each with a kil
 │ FRAME — the kernel's unsafe code, ledgered: boot, MMU, traps, context switch,       │
 │  interrupts, timers, SMP, IOMMU, virtualization extensions                          │
 └────────────────────────────────────────────────────────────────────────────────────┘
-        x86_64 (UEFI, ACPI)            aarch64 (UEFI, device tree)          fos-lab
+        x86_64 (UEFI, ACPI)         aarch64 (UEFI, ACPI or device tree)     fos-lab
 ```
 
-**Four layers.** *Frame* turns hardware into safe typed interfaces and is the entire `unsafe` trusted base of the kernel. *Nucleus* is mechanism: objects, capabilities, regions, scheduling, memory, IPC. It holds no filesystem format, no network protocol and no policy. The *service plane* is where the suite's code runs: each service is a restartable process, a named principal with a least-authority manifest. *Zones* are where applications live.
+**Four layers.** *Frame* turns hardware into safe typed interfaces. *Nucleus* implements objects, capabilities, regions, scheduling, memory and IPC. The *service plane* runs protocols, persistent formats and policy in restartable processes, each with its own principal and manifest. Applications live in *zones*.
+
+**The placement rule.** The kernel holds mechanism and the kernel half of hot paths. Anything with policy, protocol complexity, a storage format or a `std` dependency is a service. Each data path has a benchmark gate that can change where it runs.
 
 **Ten named subsystems.**
 
@@ -133,11 +152,13 @@ FrankenOS is not one trick. It is the composition of eight bets, each with a kil
 | **Nerve** | The system bus and its interface language |
 | **Witness** | The append-only, hash-chained record of what happened |
 | **Atlas** | Queryable system state on FrankenSQLite |
-| **Warden** | The policy and effect broker |
+| **Warden** | The policy service that authorizes effects for brokers to carry out |
 | **Depot** | The content-addressed store for images, packages, sealed executables and models |
 | **Glass** | The compositor |
 
-**The compatibility ladder.** A program runs on the highest rung it qualifies for, and the choice is recorded:
+### Automatic microVM fallback
+
+The launcher and loader choose a rung for the same command. Witness records which one ran and why.
 
 | Rung | What runs | Isolation |
 |---|---|---|
@@ -146,9 +167,38 @@ FrankenOS is not one trick. It is the composition of eight bets, each with a kil
 | 2 | Linux binaries with their image's own libc | Zone |
 | 3 | A real Linux kernel in a microVM | Virtual machine, which is itself a zone |
 
-**The placement rule.** The kernel holds mechanism and the kernel half of hot paths. Anything with policy, protocol complexity, a storage format or a `std` dependency is a service. Every placement of a data path is a measured decision with a named benchmark gate; a path that misses its gate moves.
+**Before execution**, an image that requires a Linux kernel goes straight to Vessel. Otherwise Graft selects FrankenLibC or the image's interpreter per binary. The loader can switch interpreters transparently until the first program-supplied resolver or initializer runs.
 
-**Three embeddings, one codebase.** The same kernel and service code runs under the deterministic simulator (`fos-lab`), hosted on Linux or macOS (the service plane only, for early use and as a permanent comparison), and natively. Every result is typed by where it came from.
+**During execution**, a fatal Graft gap triggers one automatic Vessel retry for a safe launch. No flag or second command is needed. The launcher prepares a private checkpoint, pins replayable inputs and can hold batch output until success. It closes the first attempt, restores the starting state and runs a fresh attempt with the remaining budget, deadline and authority. Witness links both attempts. The caller sees one published result.
+
+An optional feature probe never triggers a restart. If output has escaped, a broker may already have sent data, another writer would lose work or the evidence is incomplete, the launcher explains the gap and how to proceed. In a guest, Vessel needs nested virtualization. [Selection and retry tests, §16.5](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#165-commands-rung-selection-and-safe-retry)
+
+### What happens when a job stops
+
+**Request, drain, finalize.** The kernel reserves cleanup work before it admits a resource or a new guest. Even a fault that leaves zero user cleanup time cannot spend this reserve. At close, Nucleus recalls unused per-core allocations, charges actual spend once and returns the balance. Give a child 5 of 12 units, let it spend 2 and close it. The parent has 10 available and 2 spent. [Regions and budgets, §§7.3–7.5](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#73-regions)
+
+- **IPC.** Reply, timeout, cancellation and peer loss race for one result. The winner ends caller charging and invalidates outstanding reply tokens. A server working under the caller's authority must detach before the region closes, even if both processes keep running.
+- **I/O.** Every consumed submission has room for one terminal result. A full ring leaves the next entry unconsumed. Multishot operations use separate space and credits for progress, so even a paused timer with zero credits can finish on cancellation. [Completion rings and channels, §§10.3–10.4](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#103-completion-rings)
+- **Files.** If a rename races cancellation, the kernel must know which won even when the filesystem server loses its reply. A winning cancellation prevents later publication. A published rename keeps its result. G1 requires the real ext4 adapter to demonstrate this boundary. Durability still requires the appropriate sync. [Filesystem protocol, §18.5](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#185-the-filesystem-server-protocol-sto04)
+- **Audit capacity.** Ordinary audited work reserves space first. A bounded synchronous call returns `WOULD_BLOCK` if it cannot reserve. Teardown and revocation have separate capacity. Exhausting it records a gap and blocks new consequential permits while cleanup continues.
+
+### When a push loses its reply
+
+Suppose an agent wants to push a public branch. The broker resolves the repository, destination and exact reference changes. The credentials stay outside the zone.
+
+1. **Review.** Warden can issue a challenge. The original connection can close while the operator reviews it. An operator approving over SSH signs the unique request, displayed summary, scope, limits, policy epoch and expiry. Critical operations need two distinct authorized approvers. Replaying a vote cannot increase the count.
+2. **Dispatch.** An approval or standing grant allows a bounded reservation. The broker obtains a one-use permit for this dispatch, records a durable Witness intent, then checks the destination, current authority and cancellation at the point of spending the permit. Revocation that wins the race stops the push.
+3. **Recover.** If the push may have reached the host, the broker owns the outstanding result even after the agent exits. It checks the remote outcome and writes the receipt. A timeout alone cannot justify a second push.
+
+Generated clients save an idempotency key before submitting recoverable work. Across IPC, CLI and MCP, a caller can query by key even if the entire reply was lost. Code `91` means approval is needed, `12` means work is pending, and `11` means the outcome is unknown. Code `11` takes precedence over a transport timeout. Query or probe without resending. A changed payload conflicts, and a dry run cannot authorize a live operation. Concurrent retries after approval can advance the operation only once. Replaying the result requires permission to see it now. [Warden, §22.5](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#225-warden-deciding-effects) · [Retry contract, Appendix D.2](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#d2-the-exit-code-dictionary)
+
+### What survives a crash
+
+**Witness and Atlas.** A batched append returns a provisional sequence. For a `Sync` acknowledgement, Witness first makes the entire preceding stream and the new group durable, then persists a separate commitment to the sequence and chain hash. That commitment lets recovery detect a missing final group even if the remaining log looks valid. Recovery needs a verified copy to repair lost bytes. Detecting a coordinated rollback by the block service also needs independent evidence of freshness.
+
+Atlas can rebuild from a verified checkpoint and the remaining log. Before retiring history, the system also preserves outstanding intents, votes, allowances, spent permits, duplicate protection and referenced Depot objects. A restored broker must remember an already spent permit even when the caller never received its reply. [Witness recovery, §20.1](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#201-witness-records-segments-durability-sta01)
+
+**System updates.** The loader boots a verified image in the inactive slot. Three total attempts are available. Each distinct healthy boot earns one credit toward a configurable threshold of one to three, defaulting to one. The journal commits the new slot only at that threshold. Duplicate health messages earn nothing. Trial writes stay readable by the previous image so rollback works even after a crash. A wedged machine needs an independent reset path for unattended recovery. Without a TPM, the anti-rollback floor is advisory. [Update protocol, §21.3](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#213-system-image-slots-and-updates-sta08)
 
 ---
 
@@ -158,9 +208,9 @@ FrankenOS is the amalgamation of the suite. The plan's audit (§3) records what 
 
 | Project | Role in FrankenOS |
 |---|---|
-| **asupersync** | The semantic model of the kernel; the runtime of every service; the lab runtime; QUIC, TLS, RaptorQ |
-| **ATP** (from asupersync) | The default file transfer system (`fos transfer`) |
-| **FrankenSQLite** | The engine under Atlas |
+| **asupersync** | Nucleus implements its lifetime semantics in `no_std` Rust. Services and the lab use its runtime, with QUIC, TLS and RaptorQ. |
+| **ATP** (from asupersync) | The default file transfer system (`fos transfer`). QUIC comes first. Direct UDP fallback requires verified authenticated encryption (UCR-34). |
+| **FrankenSQLite** | Atlas starts in memory, rebuilt from a checkpoint and Witness. Its durable database must pass [six qualification checks](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#202-frankensqlite-qualification-sta02). |
 | **FrankenFS** | The filesystem engine inside the `ffsd` service |
 | **FrankenLibC** | The memory-safe libc for Linux zones |
 | **franken_firmware** | The boot journal, the update state machine, the hardware-abstraction patterns |
@@ -177,6 +227,26 @@ FrankenOS is the amalgamation of the suite. The plan's audit (§3) records what 
 
 Suite components replace incumbents through a **rollout ladder** (`Shadow → Validated → Fallback → Primary → Sole`), each stage with a measurable gate. Until a component reaches `Primary`, the incumbent (stock git, Node, the image's libc) keeps running inside a zone.
 
+[`constellation.lock`](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#323-constellationlock-and-suite-convergence) pins the admitted revisions. Each image must converge on a single asupersync line and RaptorQ source (UCR-19). A crate declaring `no_std` still has to qualify for its role. If QUIC is blocked and direct UDP is unqualified, ATP requires a qualified encrypted path for network transfer or returns a typed refusal.
+
+---
+
+## How the design is tested
+
+**Three embeddings, one codebase.** The evidence records where each result came from.
+
+| Embedding | What runs there |
+|---|---|
+| `Simulated` | `fos-lab` runs the kernel and services with virtual time, seeded scheduling and fault injection. Each virtual CPU has a host thread. The scheduler lets one run at a time so failures can be replayed. |
+| `Hosted` | Services run as ordinary processes on Linux and on macOS for development. They report the mediation the host actually supplies. On existing swarm hosts they run beside the current tools until the owner authorizes a migration. |
+| `Native` | QEMU boots both architectures under a host judge. Separate runs on the reference machine establish hardware claims. |
+
+**An independent answer.** [`fos-reference`](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#293-the-reference-model-and-the-oracle-suite) uses only `std` and its own types and transition rules. The harness compares both implementations after each step, including refusals, rights, obligations and budget balances. Hand-computed examples such as the 12-unit budget above run at both 4 KiB and 16 KiB page sizes. Each checker must accept the valid trace and catch its seeded defect.
+
+**Readiness and integration.** A harness can unlock development once it detects known faults on model inputs. The gate still requires it to test the actual implementation. For example, the QEMU judge first learns to distinguish good, malformed and missing markers. Both architectures must then boot. A guest that demonstrably misses its deadline fails. A runner that times out before judging it reports **did not run**.
+
+**Gate verdicts.** [The gate](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#2910-gates-and-verdicts) fixes the expected checks in advance and binds each result to the committed tree, dependency lock, target, embedding, fixture and run. A failed assertion or invalid manifest fails the gate. Otherwise any missing, skipped or zero-test result leaves it **did not run**. Only a complete, nonempty set of passes is green. Required proofs stay visible if a tool cannot run. Automation uses DSR directly and heavy builds use RCH. GitHub Actions is prohibited.
+
 ---
 
 ## How it compares
@@ -185,8 +255,8 @@ Suite components replace incumbents through a **rollout ladder** (`Shadow → Va
 |---|---|---|
 | **Linux** | Ambient authority; a C core; lifetimes as folklore | Capabilities; safe Rust; regions as kernel objects. Keeps Linux's ABI as a compatibility target |
 | **Linux with a Rust userland** | The kernel still cannot enforce regions, capability contexts or effect policy | A new kernel is the point (plan §0.5) |
-| **seL4** | Proved, with very little software | Runs Linux software from the start; verification is simulation-first with scoped formal models |
-| **Fuchsia** | A capability kernel in C++, with Linux binaries added late | Linux compatibility and agents are first-class from the first gate |
+| **seL4** | Formal verification of a microkernel | Pairs Linux application compatibility with deterministic simulation and scoped formal models |
+| **Fuchsia** | A capability kernel in C++, with Linux binaries added late | G0 specifies the Linux tiers and exercises an agent interface. G1 runs static Linux binaries. |
 | **Redox** | Source-level, not binary, Linux compatibility | Binary compatibility through Graft |
 | **gVisor** | Confines Linux applications at a high per-call cost, on top of Linux | The personality lives beside the kernel behind a type-enforced boundary |
 | **Qubes, microVM hosts** | A virtual machine per compartment is heavy per agent | Zones are light; a microVM is the fallback rung |
@@ -196,23 +266,24 @@ Suite components replace incumbents through a **rollout ladder** (`Shadow → Va
 
 ## Status
 
-**Planning.** As of plan version 0.1:
+**Planning, version 0.1, amended draft.** No workspace, crate, product test or bootable image exists. No product gate has run. All performance thresholds are targets.
 
-- The plan exists. It has been cross-checked mechanically (dependency graph, identifiers, cross-references) and has had one internal review round: four agents that had not seen the drafting context returned 105 findings, which were integrated; the integrated text has not itself been reviewed (plan §36.6). It has had **no** external review rounds; the method calls for four or five before any code is written (plan §36).
-- No workspace, crate, test or image exists.
-- Every performance threshold in the plan is a target, not a measurement.
-- Several suite components are not yet fit for their planned roles. The plan lists each gap as an upstream change request with a fallback (§3.6).
+- **Review.** The [original plan](https://github.com/Dicklesworthstone/frankenos/commit/5cc28b6da70e1bee00da15fa8045cdbea9562f40) incorporated findings from four internal reviewers. A later internal review examined lifetime, dispatch, recovery and verification contracts. **Zero of the required four or five external review rounds have run.** The plan still needs to reach steady state before conversion to beads and implementation.
+- **Dependency checks.** All 230 tasks have matching work items. The 485 direct task dependencies are acyclic, with no prerequisite starting at a later gate. All 36 upstream requests have consumers. Splitting nine prerequisites into readiness and integration produced an acyclic 239-node model with 512 edges. It caught all 15 seeded cycles. The 74 leaves still need explicit gate mappings at `GOV.08`. [Record of checks, §36.6](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#366-record-of-checks)
+- **Open dependencies.** A fallback covers only the specific role it qualifies for. The existing MCP client cannot establish server conformance. The hosted mail service still needs the storage library in UCR-32. [Critical path, §33.3](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#333-the-critical-path-to-each-gate)
 
-**The road** (plan §33.2). Gates, not dates:
+**[The road to release](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#332-gates)** includes these milestones. Each gate also requires every task increment and invariant check due by that point.
 
 | Gate | Name | Definition |
 |---|---|---|
-| G0 | Spark | The simulator runs the object and region model under oracles; both architectures print a boot marker in QEMU |
-| G1 | First Breath | A multiprocessor kernel boots; static Linux binaries run on Graft; an ext4 root through FrankenFS; TCP works; the hosted service plane is in daily use |
-| G2 | Stitched | A Debian zone runs `apt`, `cargo`, `git`, `python`, `node`; native state, policy and agent services; SSH in; FrankenOS builds itself inside a zone |
-| G3 | Alive (**v1.0**) | An agent-swarm host on virtual machines and on the bare-metal reference machine, with performance, conformance and security gates met |
+| G0 | Spark | The lab compares Nucleus with the independent model over a million operations. Both architectures emit verified QEMU markers. One Nerve interface works across IPC, CLI and MCP. |
+| G1 | First Breath | Multiprocessor x86_64 boot, aarch64 user mode, static Linux binaries on Graft, ext4 through FrankenFS and TCP. The hosted plane runs session replay and a two-week comparison with existing tools. |
+| G2 | Stitched | A Debian zone runs `apt`, `cargo`, `git`, `python` and `node`. Native services, SSH, self-build, complete session undo, approval recovery and the core ABI freeze qualify. |
+| G3 | Alive (**v1.0**) | Swarms run in VMs and on the reference machine. Automatic Vessel fallback, proof of use and non-use, update rollback, ABI extensions, security, conformance and performance must qualify. |
 | G4 | Awake | A graphical session; the native filesystem format as root; FrankenLibC and FrankenGit as defaults where their gates pass |
 | G5 | Unbound | Bare-metal Apple Silicon; multi-host mesh; FrankenEngine as the system JavaScript runtime where its gates pass |
+
+The [G2 freeze waiver](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#108-versioning-freeze-and-fos-sys) can substitute the adapter suite for a blocked native runtime backend only. Fuzzing, oracle coverage, performance measurements and the backend's own qualification remain due.
 
 ---
 
@@ -222,7 +293,7 @@ These are limits of the design, stated in the plan, not bugs to be fixed quietly
 
 - **No general hardware support at v1.0.** Virtual machines through virtio, and one bare-metal reference class. Other hardware is reached through a driver virtual machine or not at all.
 - **Not every Linux feature.** eBPF, kernel modules and raw kernel memory access are refused by design. Software built around systemd or a container engine needs the microVM rung.
-- **C still runs.** Inside zones. The claim is containment and replacement over time, not that C is gone.
+- **C still runs.** Legacy applications run in zones. Temporary C dependencies of trusted services require a census and an exit plan. At G3 any remaining exception needs an expiring owner-approved waiver.
 - **Formal verification is scoped.** Named protocols are modelled within stated bounds. The kernel is not proved correct.
 - **Side channels are reduced, not eliminated.**
 - **Clouds without virtio, laptops, power management and Apple Silicon bare metal** are later gates or out of scope.
@@ -232,13 +303,13 @@ These are limits of the design, stated in the plan, not bugs to be fixed quietly
 
 ## FAQ
 
-**Is this a Linux distribution?** No. It has its own kernel. Linux is a compatibility target for applications, not a component.
+**Is this a Linux distribution?** No. FrankenOS boots its own kernel. Graft implements the Linux application interface. A real Linux kernel runs inside a Vessel guest when a workload needs one.
 
 **Why not harden Linux?** Because the three properties FrankenOS exists for (regions as kernel objects, no ambient authority, a memory-safe trusted base) cannot be added to Linux without replacing the parts that make it Linux. The plan answers this at length in §0.5.
 
-**Will my Linux software run?** The aim is that most useful development software runs unmodified, at close to native speed, with a microVM as the fallback for the rest. How much runs is measured against published corpora and conformance suites, and the gap is reported, not hidden.
+**Will my Linux software run?** The goal is to run development software unmodified at close to native speed. The launcher handles known incompatibilities up front and automatically retries a safe failed launch in Vessel. `fos graft gaps` reports missing features. Published corpora and conformance suites measure how much runs on each rung.
 
-**Why would an agent be better off here?** It can be given real authority safely: root in a zone, a budget it cannot exceed, credentials it never sees, and an undo for its own mistakes. And it does not have to learn the system from folklore: every interface has the same envelope, the same exit codes and errors that say what to run next.
+**Why would an agent be better off here?** It can work as root inside its zone, use brokered credentials, delegate a fixed budget and undo an entire session. The same error codes and recovery instructions work over IPC, CLI and MCP. An operator can independently verify what the agent used and what it left untouched.
 
 **Is it faster than Linux?** Unknown; nothing has been measured. The plan expects rough parity on mature paths and advantages only where the architecture differs (local IPC, contended virtual memory, isolation under load, boot), and it commits in advance to what happens if those expectations fail.
 
