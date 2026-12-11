@@ -38,6 +38,7 @@
 | Undo | [Undo an entire session](#complete-session-undo). Restore everything reversible to a checkpoint, run compensations across services and list irreversible effects by name. |
 | Audit | [Prove what an agent did and did not do](#proof-of-use-and-non-use). Signed certificates can show that a build read its source and never touched the signing keys. |
 | Experiments | [Run two fixes from the same checkpoint](#try-two-fixes-without-acting-twice), compare where their executions diverged and promote the verified result. |
+| Missions | [Delegate a result](#four-moonshots-for-agent-work) with a spending limit, forbidden actions and independent checks. Continue on another machine after a failure. |
 | Hardware | Built for many cores and NVMe: no global kernel lock, per-core data paths, completion-based I/O, polled user-space drivers. |
 | Verification | A deterministic simulator replays failures from the seed and schedule. An independent reference model checks intermediate states as well as final answers. |
 | Dependencies | The pinned toolchain, `core`, `alloc`, `std` where available, and locked suite crates form the default set. Other crates require explicit admission. The kernel admits no external crate, and Tokio is excluded everywhere. |
@@ -66,6 +67,12 @@ $ fos session fork 7f3a --at build-42 --patch a  # first isolated attempt
 $ fos session fork 7f3a --at build-42 --patch b  # second isolated attempt
 $ fos session compare attempt-a attempt-b         # first divergent events and resulting trees
 $ fos inspect comparison-42                       # open the same evidence in another view
+
+$ fos mission plan migration.fos                  # compare routes and missing requirements
+$ fos mission start plan-42                       # run under current authority and budget
+$ fos mission show m42                            # see evidence, costs and unresolved actions
+$ fos mission move m42 --to workstation           # resume from a verified checkpoint
+$ fos mission verify m42                          # check the published tree and action history
 
 $ fos session undo 7f3a --dry-run                # inspect restorations and compensations
 $ fos session undo 7f3a                          # reverse everything reversible and account for the rest
@@ -104,6 +111,38 @@ A build stalls after a dependency change. Give two agents the same checkpoint an
 ### Follow one failure across four views
 
 With `fos inspect`, select the failing test in FrankenTUI and follow its dependency chain through a process, a service and a storage queue. Open the same selection in an accessible fmd document, scrub through time in a franken_threed scene, or give an agent the typed graph through Nerve. Each view distinguishes observed, inferred and simulated events. A reader without access to a subtree should see no change in counts, page boundaries or layout when it grows. Revoking access also invalidates pending redraws. [Live inspection, §25.7](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#257-native-3d-renderer)
+
+## Four moonshots for agent work
+
+Suppose a library changes its public API. You want a hundred agents to migrate private repositories. You want outside expertise, but the provider must never learn which repositories you maintain, which fixes passed or even whether you used its advice. You start on a laptop and want the job to finish on a many-core workstation if the laptop disappears.
+
+These are [design targets](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#2320-four-moonshots-for-agent-work). Each must work independently, and the combined workflow has to preserve the same budget, permissions and audit history.
+
+### 1. Give the system a result to achieve
+
+Tell FrankenOS which paths may change, which public behavior must survive, which tests must pass and where data may go. `fos mission plan` searches a bounded set of reviewed operations. It can show a local route, explain why a cloud build is forbidden, or identify a missing input. If it runs out of search budget, it says the answer is unknown.
+
+A plan grants no authority. Each step still goes through the normal checks. A separate verifier runs protected tests against the exact result and checks the history for forbidden actions, including writes later undone. An agent cannot pass by editing its own tests or claiming success. [Mission methods and recovery, Appendix D.11](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#d11-mission-contract-and-recovery)
+
+### 2. Get outside help without exposing private outcomes
+
+An independent public job asks a model to develop migration strategies using public releases and examples. It seals the complete kit locally and closes before any private repository enters the job. Private agents then specialize the advice, test it and propose their own fixes locally. The kit stays untrusted. Ordinary agents can use declared model providers. A private mission rules out even those providers if local inference runs out of memory. An absent dependency, failed test or request to try again cannot trigger outside contact.
+
+The test gives the same kit to three repositories. Two require opposite changes and one has no valid fix. The private results must differ while the public observer sees the same sequence of messages, including future requests, retries and telemetry. The guarantee covers specified mediated channels. Physical side channels and a person's choice to disclose information remain separate risks. A single-host policy also forbids moving the job.
+
+### 3. Compute the common part once
+
+A hundred candidate branches often have the same source files, compiler inputs and prompt prefixes. Inside one authorized group, scan identical immutable content once, combine matching builds already in flight and reuse immutable local model state until the branches diverge. Keep each agent's private suffix, random choices, output, deadline and cancellation separate. Clean verification always runs independently.
+
+The [hardware experiment](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#304-machines-and-environments) compares 1, 8, 32 and 100 branches at several levels of overlap. It measures NVMe traffic, memory, actual computations, interactive latency and joules per verified task. At 90% overlap the target is at least a twofold reduction in the selected physical work counter against independent runs. One branch is the control. Each multi-branch test also measures the cost of sharing when nothing overlaps. A competitive win requires beating tuned Linux on the preselected throughput or energy metric while preserving the other metric and interactive latency. No speedup has been measured.
+
+### 4. Finish after losing a machine
+
+`fos mission move` transfers verified work through ATP and reconstructs the next step under fresh local permissions, even across aarch64 and x86_64. Three admitted hosts keep an ordered record of who may commit. A disconnected worker can spend only its existing private allocation. It cannot give itself another budget or publish a competing result.
+
+If a provider may already have accepted a request, the successor keeps the original operation ID and holds the outstanding charge. Independent work continues. An effect without a safe handoff waits for reconciliation. The test pauses a sender across takeover, drops a reply and brings back the old host. It requires one committed history and no duplicate external action. Losing a majority suspends new shared commitments.
+
+[The qualification plan](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#2320-four-moonshots-for-agent-work) pairs each capability with a bounded model, a failure scenario, an independent check and a comparison against existing tools. The first three build on local services. Only cross-host continuation requires the mesh. At G5 the combined drill runs a hundred candidates per private repository, moves the work during a partition, checks the results on both architectures and verifies that no work was shared across repositories. A missing journal segment must prevent any claim that depends on it.
 
 ---
 
@@ -310,9 +349,9 @@ At G4 the default FrankenGit path must handle a whole developer workflow from cl
 
 **Planning, version 0.1, amended draft.** No workspace, crate, product test or bootable image exists. No product gate has run. All performance thresholds are targets.
 
-- **Review.** The [original plan](https://github.com/Dicklesworthstone/frankenos/commit/5cc28b6da70e1bee00da15fa8045cdbea9562f40) incorporated findings from four internal reviewers. Subsequent internal reviews examined lifetime, dispatch, recovery, subscriptions, isolated execution, evidence visibility and benchmark validity. **Zero of the required four or five external review rounds have run.** The plan still needs to reach steady state before conversion to beads and implementation.
-- **Dependency checks.** All 234 tasks have matching work items. The 529 direct task dependencies are acyclic, with no prerequisite starting at a later gate. All 37 upstream requests agree with their 48 consumer links. All 67 tasks with no downstream task are mapped to their final gates. Splitting nine prerequisites into readiness and integration produced an acyclic 243-node model with 556 edges. It caught all 15 seeded cycles. The 43 invariants name their first checks, including the checks that gain additional owners later. The G3 report collects every result before the gate decides whether the release qualifies. [Record of checks, §36.6](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#366-record-of-checks)
-- **Open dependencies.** A fallback covers only the specific role it qualifies for. The existing MCP client cannot establish server conformance. The hosted mail service still needs the storage library in UCR-32. [Critical path, §33.3](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#333-the-critical-path-to-each-gate)
+- **Review.** The [original plan](https://github.com/Dicklesworthstone/frankenos/commit/5cc28b6da70e1bee00da15fa8045cdbea9562f40) incorporated findings from four internal reviewers. Subsequent internal reviews examined lifetime, dispatch, recovery, subscriptions, isolated execution, evidence visibility benchmark validity and the four proposed moonshots. **Zero of the required four or five external review rounds have run.** The plan still needs to reach steady state before conversion to beads and implementation.
+- **Dependency checks.** All 240 tasks have matching work items. The 570 direct task dependencies are acyclic, with no prerequisite starting at a later gate. All 38 upstream requests agree with their 49 consumer links. All 62 tasks with no downstream task are mapped to their final gates. Splitting nine prerequisites into readiness and integration produced an acyclic 249-node model with 597 edges. It caught all 15 seeded cycles. The 47 invariants name their first checks, including the checks that gain additional owners later. Four new bounded models and failure scenarios cover false completion, private feedback, unsafe work sharing and split authority. These are planned tests. The G3 report collects every result before the gate decides whether the release qualifies. [Record of checks, §36.6](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#366-record-of-checks)
+- **Open dependencies.** A fallback covers only the specific role it qualifies for. The existing MCP client cannot establish server conformance. The hosted mail service still needs the storage library in UCR-32. Shared encoder and decoder state requires a qualified suite driver or an equivalent verified adapter (UCR-38). Portable effects need a broker that enforces the final handoff. [Critical path, §33.3](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#333-the-critical-path-to-each-gate)
 
 **[The road to release](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#332-gates)** includes these milestones. Each gate also requires every task increment and invariant check due by that point.
 
@@ -321,9 +360,9 @@ At G4 the default FrankenGit path must handle a whole developer workflow from cl
 | G0 | Spark | The lab compares Nucleus with the independent model over a million operations. Both architectures emit verified QEMU markers. One Nerve interface works across IPC, CLI and MCP. |
 | G1 | First Breath | Multiprocessor x86_64 boot, aarch64 user mode, static Linux binaries on Graft, ext4 through FrankenFS and TCP. A driver restart and a network shard restart must show different, explicitly bounded effects on connections. The hosted plane runs session replay and a two-week comparison with existing tools. |
 | G2 | Stitched | A Debian zone runs `apt`, `cargo`, `git`, `python` and `node`. Native services, SSH, self-build, complete session undo, subscription recovery, signed executable admission, approval recovery and the core ABI freeze qualify. |
-| G3 | Alive (**v1.0**) | Swarms run in VMs and on the reference machine. Automatic Vessel fallback, proof of use and non-use, isolated session forks with checked promotion, update rollback, ABI extensions, security, eight Linux application families, conformance and performance must qualify. |
-| G4 | Awake | A graphical session with live evidence documents, accessible text and 3D inspection. Browser and desktop workflows bring Linux coverage to ten tested families. The native filesystem format becomes the root. FrankenLibC and FrankenGit become defaults where their gates pass. |
-| G5 | Unbound | Bare-metal Apple Silicon with heterogeneous-core checks, multi-host mesh and FrankenEngine as the system JavaScript runtime where its gates pass. |
+| G3 | Alive (**v1.0**) | Swarms run in VMs and on the reference machine. Automatic Vessel fallback, proof of use and non-use, isolated session forks with checked promotion, independently verified missions, update rollback, ABI extensions, security, eight Linux application families, conformance and performance must qualify. |
+| G4 | Awake | A graphical session with live evidence documents, accessible text and 3D inspection. Private assistance, shared search, builds and encoder work qualify. Browser and desktop workflows bring Linux coverage to ten tested families. The native filesystem format becomes the root. FrankenLibC and FrankenGit become defaults where their gates pass. |
+| G5 | Unbound | Bare-metal Apple Silicon with heterogeneous-core checks, a multi-host mesh, portable missions, shared local text generation and FrankenEngine as the system JavaScript runtime where its gates pass. |
 
 The [G2 freeze waiver](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#108-versioning-freeze-and-fos-sys) can substitute the adapter suite for a blocked native runtime backend only. Fuzzing, oracle coverage, performance measurements and the backend's own qualification remain due.
 
