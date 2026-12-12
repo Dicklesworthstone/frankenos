@@ -3,14 +3,56 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+use crate::{Simulated, simulated};
 use fos_seam::{
-    Backend, Clock, Completion, Entropy, Evidence, Exit, Failure, Ipc, Message, Network, Process,
-    Request, Simulated, Storage,
+    Backend, Clock, Completion, Entropy, Evidence, Exit, Failure, Ipc, Message, Network, Pending,
+    Process, Request, Storage, Submit,
 };
 
 pub struct Services {
     tick: u64,
     seed: u64,
+}
+
+pub struct LabTurn;
+
+pub struct Scheduled<'a, T, F> {
+    job: Option<(&'a mut Services, &'a Request, F)>,
+    result: Option<Completion<Services, T>>,
+}
+
+impl<'a, T, F> Submit<'a, Services, T, F> for LabTurn
+where
+    F: FnOnce(&mut Services, &Request) -> Completion<Services, T>,
+{
+    type Ticket = Scheduled<'a, T, F>;
+    fn submit(&self, backend: &'a mut Services, cx: &'a Request, op: F) -> Self::Ticket {
+        Scheduled {
+            job: Some((backend, cx, op)),
+            result: None,
+        }
+    }
+}
+
+impl<T, F> Scheduled<'_, T, F>
+where
+    F: FnOnce(&mut Services, &Request) -> Completion<Services, T>,
+{
+    /// Only the selected simulation turn executes the job. Polling is observational.
+    pub fn run(&mut self) {
+        if let Some((backend, cx, op)) = self.job.take() {
+            self.result = Some(op(backend, cx));
+        }
+    }
+}
+
+impl<T, F> Pending<Simulated, T> for Scheduled<'_, T, F> {
+    fn try_complete(self) -> Result<Completion<Services, T>, Self> {
+        match self.result {
+            Some(result) => Ok(result),
+            None => Err(self),
+        }
+    }
 }
 
 impl Services {
@@ -31,13 +73,13 @@ impl Backend for Services {
 
 impl Clock for Services {
     fn now(&self) -> Evidence<Simulated, u64> {
-        Evidence::simulated(self.tick)
+        simulated(self.tick)
     }
 }
 
 impl Entropy for Services {
     fn fill(&mut self, cx: &Request, output: &mut [u8]) -> Completion<Self, ()> {
-        Evidence::simulated(cx.dispatch(output.len(), || {
+        simulated(cx.dispatch(output.len(), || {
             // Deliberately predictable. Consume the same sequence across different fill sizes.
             for byte in output {
                 self.seed = self.seed.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -70,7 +112,7 @@ impl Storage for Services {
         offset: u64,
         dst: &mut [u8],
     ) -> Completion<Self, usize> {
-        Evidence::simulated(cx.dispatch(dst.len(), || {
+        simulated(cx.dispatch(dst.len(), || {
             let offset = usize::try_from(offset).map_err(|_| Failure::Exhausted)?;
             let live = file.live.borrow();
             let src = live.get(offset..).unwrap_or_default();
@@ -87,7 +129,7 @@ impl Storage for Services {
         offset: u64,
         src: &[u8],
     ) -> Completion<Self, usize> {
-        Evidence::simulated(cx.dispatch(src.len(), || {
+        simulated(cx.dispatch(src.len(), || {
             if src.is_empty() {
                 return Ok(0);
             }
@@ -106,7 +148,7 @@ impl Storage for Services {
     }
 
     fn sync(&mut self, cx: &Request, file: &File) -> Completion<Self, ()> {
-        Evidence::simulated(cx.dispatch(0, || {
+        simulated(cx.dispatch(0, || {
             file.durable.borrow_mut().clone_from(&file.live.borrow());
             Ok(())
         }))
@@ -141,7 +183,7 @@ impl Network for Services {
     type Connection = Stream;
 
     fn send(&mut self, cx: &Request, peer: &Stream, src: &[u8]) -> Completion<Self, usize> {
-        Evidence::simulated(cx.dispatch(src.len(), || {
+        simulated(cx.dispatch(src.len(), || {
             if Rc::strong_count(&peer.outgoing) == 1 {
                 return Err(Failure::Unavailable);
             }
@@ -156,7 +198,7 @@ impl Network for Services {
     }
 
     fn receive(&mut self, cx: &Request, peer: &Stream, dst: &mut [u8]) -> Completion<Self, usize> {
-        Evidence::simulated(cx.dispatch(dst.len(), || {
+        simulated(cx.dispatch(dst.len(), || {
             let mut queue = peer.incoming.borrow_mut();
             if queue.is_empty() && !dst.is_empty() && Rc::strong_count(&peer.incoming) > 1 {
                 return Err(Failure::Unavailable);
@@ -188,7 +230,7 @@ impl Process for Services {
     type Outcome = Exit;
 
     fn poll_exit(&mut self, cx: &Request, child: &Child) -> Completion<Self, Option<Exit>> {
-        Evidence::simulated(cx.dispatch(0, || Ok(child.0.get())))
+        simulated(cx.dispatch(0, || Ok(child.0.get())))
     }
 }
 
@@ -211,7 +253,7 @@ impl Ipc for Services {
         endpoint: &Self::Endpoint,
         request: Message,
     ) -> Completion<Self, Message> {
-        Evidence::simulated(cx.dispatch(request.len(), || {
+        simulated(cx.dispatch(request.len(), || {
             let reply = endpoint.0.take().ok_or(Failure::Denied)?;
             reply(request).ok_or(Failure::Unknown)
         }))

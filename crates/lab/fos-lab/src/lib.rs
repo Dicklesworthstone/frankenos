@@ -10,8 +10,15 @@ use std::fmt::Write;
 use std::sync::Mutex;
 
 use fos_reference::{Decision, Handle, Model, Op, Phase, ROOT, Refusal, Reply, Rights};
-use fos_seam::{Backend, Clock, Evidence, Simulated};
+use fos_seam::{Backend, Clock, Evidence};
 use oracle::Fault;
+
+/// The concrete producer never leaves this crate.
+pub struct Simulated(());
+
+fn simulated<T>(value: T) -> Evidence<Simulated, T> {
+    Evidence::issue(&Simulated(()), value)
+}
 
 #[derive(Default)]
 struct Time(u64);
@@ -23,7 +30,7 @@ impl Backend for Time {
 
 impl Clock for Time {
     fn now(&self) -> Evidence<Simulated, u64> {
-        Evidence::simulated(self.0)
+        simulated(self.0)
     }
 }
 
@@ -241,7 +248,7 @@ pub fn campaign(tree: &str) -> Result<Evidence<Simulated, String>, String> {
         }
     }
     output.push_str("Simulated seeds=64 profiles=2 schedules=6 replay=identical\n");
-    Ok(Evidence::simulated(output))
+    Ok(simulated(output))
 }
 
 /// Replay recorded turns directly. Separately check the seed attribution, profile

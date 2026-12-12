@@ -5,22 +5,22 @@
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-pub enum Simulated {}
-pub enum Hosted {}
 pub enum Native {}
 
-/// The origin is invariant. There is deliberately no generic relabel operation.
-/// Producer authentication is a separate responsibility of the embedding.
+/// The origin is invariant. Each backend keeps the only constructor of its
+/// concrete producer private. No observation contains a producer reference.
 ///
 /// ```compile_fail,E0308
 /// use fos_seam::{Evidence, Native};
 /// fn hardware(_: Evidence<Native, u64>) {}
-/// hardware(Evidence::simulated(123_u64));
+/// struct Local;
+/// hardware(Evidence::issue(&Local, 123_u64));
 /// ```
 ///
 /// ```compile_fail,E0308
-/// use fos_seam::{Evidence, Hosted};
-/// let _: Evidence<Hosted, u64> = Evidence::simulated(123_u64);
+/// use fos_seam::{Evidence, Native};
+/// struct Local;
+/// let _: Evidence<Native, u64> = Evidence::issue(&Local, 123_u64);
 /// ```
 pub struct Evidence<O, T> {
     origin: PhantomData<fn(O) -> O>,
@@ -31,19 +31,8 @@ impl<O, T> Evidence<O, T> {
     pub fn value(&self) -> &T {
         &self.value
     }
-}
 
-impl<T> Evidence<Simulated, T> {
-    pub fn simulated(value: T) -> Self {
-        Self {
-            origin: PhantomData,
-            value,
-        }
-    }
-}
-
-impl<T> Evidence<Hosted, T> {
-    pub fn hosted(value: T) -> Self {
+    pub fn issue(_producer: &O, value: T) -> Self {
         Self {
             origin: PhantomData,
             value,
@@ -117,6 +106,22 @@ pub enum Exit {
 pub type Message = [u8; 16];
 
 pub type Completion<B, T> = Evidence<<B as Backend>::Origin, Result<T, Failure>>;
+
+/// A poll consumes the ticket on success, or returns it intact if still pending.
+#[must_use = "submission is not completion"]
+pub trait Pending<O, T>: Sized {
+    fn try_complete(self) -> Result<Evidence<O, Result<T, Failure>>, Self>;
+}
+
+/// Submit any service operation, retaining the context and resources for the
+/// lifetime of the job. The executor must not issue or relabel its result.
+pub trait Submit<'job, B: Backend, T, F>
+where
+    F: FnOnce(&mut B, &B::Cx) -> Completion<B, T>,
+{
+    type Ticket: Pending<B::Origin, T>;
+    fn submit(&self, backend: &'job mut B, cx: &'job B::Cx, op: F) -> Self::Ticket;
+}
 
 pub trait Entropy: Backend {
     /// All requested bytes or an error. Ignore the buffer on error.
@@ -213,6 +218,7 @@ mod tests {
     }
 
     struct Ticks(u64);
+    struct Simulated;
 
     impl Backend for Ticks {
         type Origin = Simulated;
@@ -221,7 +227,7 @@ mod tests {
 
     impl Clock for Ticks {
         fn now(&self) -> Evidence<Simulated, u64> {
-            Evidence::simulated(self.0)
+            Evidence::issue(&Simulated, self.0)
         }
     }
 

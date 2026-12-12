@@ -10,9 +10,60 @@ use std::process::Child;
 use std::time::{Duration, Instant};
 
 use fos_seam::{
-    Backend, Clock, Completion, Entropy, Evidence, Exit, Failure, Hosted, Ipc, Message, Network,
-    Process, Request, Storage,
+    Backend, Clock, Completion, Entropy, Evidence, Exit, Failure, Ipc, Message, Network, Pending,
+    Process, Request, Storage, Submit,
 };
+
+/// Only the host adapter can mint this producer. Copying data grants no authority.
+///
+/// ```compile_fail,E0423
+/// use fos_seam_hosted::Hosted;
+/// let producer = Hosted(());
+/// ```
+///
+/// ```compile_fail,E0308
+/// use fos_lab::services::Services;
+/// use fos_seam::{Clock, Evidence};
+/// use fos_seam_hosted::Hosted;
+/// let _: Evidence<Hosted, u64> = Services::new(1).now();
+/// ```
+///
+/// ```compile_fail,E0599
+/// use fos_lab::services::Services;
+/// use fos_seam::{Clock, Evidence};
+/// use fos_seam_hosted::Hosted;
+/// let _: Evidence<Hosted, u64> = Evidence::hosted(*Services::new(1).now().value());
+/// ```
+pub struct Hosted(());
+
+fn hosted<T>(value: T) -> Evidence<Hosted, T> {
+    Evidence::issue(&Hosted(()), value)
+}
+
+pub struct InFlight<'a, T>(std::thread::ScopedJoinHandle<'a, Completion<Host, T>>);
+
+impl<T> Pending<Hosted, T> for InFlight<'_, T> {
+    fn try_complete(self) -> Result<Completion<Host, T>, Self> {
+        if !self.0.is_finished() {
+            return Err(self);
+        }
+        match self.0.join() {
+            Ok(result) => Ok(result),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+}
+
+impl<'job, 'env: 'job, T, F> Submit<'job, Host, T, F> for &'job std::thread::Scope<'job, 'env>
+where
+    T: Send + 'job,
+    F: FnOnce(&mut Host, &Request) -> Completion<Host, T> + Send + 'job,
+{
+    type Ticket = InFlight<'job, T>;
+    fn submit(&self, backend: &'job mut Host, cx: &'job Request, op: F) -> Self::Ticket {
+        InFlight(self.spawn(move || op(backend, cx)))
+    }
+}
 
 pub struct Host {
     start: Instant,
@@ -35,7 +86,7 @@ impl Backend for Host {
 
 impl Clock for Host {
     fn now(&self) -> Evidence<Hosted, u64> {
-        Evidence::hosted(
+        hosted(
             self.start
                 .elapsed()
                 .as_nanos()
@@ -47,7 +98,7 @@ impl Clock for Host {
 
 impl Entropy for Host {
     fn fill(&mut self, cx: &Request, output: &mut [u8]) -> Completion<Self, ()> {
-        Evidence::hosted(cx.dispatch(output.len(), || {
+        hosted(cx.dispatch(output.len(), || {
             self.entropy
                 .read_exact(output)
                 .map_err(|_| Failure::Unavailable)
@@ -65,7 +116,7 @@ impl Storage for Host {
         offset: u64,
         dst: &mut [u8],
     ) -> Completion<Self, usize> {
-        Evidence::hosted(cx.dispatch(dst.len(), || {
+        hosted(cx.dispatch(dst.len(), || {
             file.read_at(dst, offset).map_err(|_| Failure::Unavailable)
         }))
     }
@@ -77,13 +128,13 @@ impl Storage for Host {
         offset: u64,
         src: &[u8],
     ) -> Completion<Self, usize> {
-        Evidence::hosted(cx.dispatch(src.len(), || {
+        hosted(cx.dispatch(src.len(), || {
             file.write_at(src, offset).map_err(|_| Failure::Unknown)
         }))
     }
 
     fn sync(&mut self, cx: &Request, file: &File) -> Completion<Self, ()> {
-        Evidence::hosted(cx.dispatch(0, || file.sync_all().map_err(|_| Failure::Unknown)))
+        hosted(cx.dispatch(0, || file.sync_all().map_err(|_| Failure::Unknown)))
     }
 }
 
@@ -101,13 +152,13 @@ impl Network for Host {
     type Connection = Stream;
 
     fn send(&mut self, cx: &Request, peer: &Stream, src: &[u8]) -> Completion<Self, usize> {
-        Evidence::hosted(cx.dispatch(src.len(), || {
+        hosted(cx.dispatch(src.len(), || {
             (&peer.0).write(src).map_err(|_| Failure::Unknown)
         }))
     }
 
     fn receive(&mut self, cx: &Request, peer: &Stream, dst: &mut [u8]) -> Completion<Self, usize> {
-        Evidence::hosted(cx.dispatch(dst.len(), || {
+        hosted(cx.dispatch(dst.len(), || {
             (&peer.0).read(dst).map_err(|_| Failure::Unavailable)
         }))
     }
@@ -118,7 +169,7 @@ impl Process for Host {
     type Outcome = Exit;
 
     fn poll_exit(&mut self, cx: &Request, child: &Self::Child) -> Completion<Self, Option<Exit>> {
-        Evidence::hosted(cx.dispatch(0, || {
+        hosted(cx.dispatch(0, || {
             let mut handle = child.try_borrow_mut().map_err(|_| Failure::Unavailable)?;
             let Some(status) = handle.try_wait().map_err(|_| Failure::Unavailable)? else {
                 return Ok(None);
@@ -157,7 +208,7 @@ impl Ipc for Host {
         endpoint: &Endpoint,
         request: Message,
     ) -> Completion<Self, Message> {
-        Evidence::hosted(cx.dispatch(request.len(), || {
+        hosted(cx.dispatch(request.len(), || {
             let socket = endpoint.0.take().ok_or(Failure::Denied)?;
             if socket.send(&request).map_err(|_| Failure::Unknown)? != request.len() {
                 return Err(Failure::Unknown);

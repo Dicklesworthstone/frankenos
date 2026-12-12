@@ -38,6 +38,10 @@ For automatic exploration, choose only eligible CPUs in index order using a dete
 
 ### LAB.01 and HST.01 shared vectors
 
+Only backend modules possess values of their concrete origin types. The public seam accepts a borrow of that producer to issue evidence. Neither a clock reading nor a copied payload exposes the producer. Compile-fail clients must try to construct the real producer, rewrap a simulated value as Hosted, and mix origins.
+
+Submit an operation with its borrowed backend and request, retain the pending ticket when the result is unavailable and consume it exactly once on completion. The simulation runs at an explicit turn. The host may run on a scoped worker and must join before releasing resources. Check a blocked operation without blocking the submitter. Cancel before dispatch and observe a typed refusal. Dropping interest cannot rewind a dispatched effect. These tests cover a completion mechanism, with latency and native rings still subject to separate gates.
+
 Run one generic client against a seeded in-memory backend and against the host on Linux and macOS. Check each origin at compile time, including errors. A borrowed request carries a per-operation byte ceiling and a sticky cancellation flag. Check cancellation before the ceiling, before any transfer, poll or consumption of a one-use endpoint. A concurrent cancellation after dispatch cannot retract work. The request bounds this call only. Authority still comes from the supplied resource.
 
 1. Sample the clock eight times. Repeated values are valid. Require a complete 32-byte entropy fill. Check equal seeds reproduce bytes in the lab. No statistical entropy claim follows from this test.

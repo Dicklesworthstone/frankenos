@@ -6,14 +6,61 @@ use std::os::unix::{fs::OpenOptionsExt, net::UnixDatagram};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
-use fos_lab::services as sim;
+use fos_lab::{Simulated, services as sim};
 use fos_seam::{
-    Backend, Clock, Entropy, Evidence, Exit, Failure, Hosted, Ipc, Message, Network, Process,
-    Request, Simulated, Storage, check_clock,
+    Backend, Clock, Entropy, Evidence, Exit, Failure, Ipc, Message, Network, Pending, Process,
+    Request, Storage, Submit, check_clock,
 };
 use fos_seam_hosted as host;
+use host::Hosted;
 
 const WAIT: Duration = Duration::from_secs(5);
+
+#[test]
+fn lab_polls_never_execute_a_pending_write() {
+    let mut b = sim::Services::new(1);
+    let file = sim::File::default();
+    let cx = Request::new(1);
+    let ticket = sim::LabTurn.submit(&mut b, &cx, |b, cx| b.write_at(cx, &file, 0, &[7]));
+    let mut ticket = ticket.try_complete().err().unwrap();
+    cx.cancel();
+    ticket.run();
+    ticket.run();
+    let result = ticket.try_complete().ok().unwrap();
+    assert_eq!(result.value(), &Err(Failure::Cancelled));
+    assert_eq!(
+        b.read_at(&Request::new(1), &file, 0, &mut [0]).value(),
+        &Ok(0)
+    );
+}
+
+#[test]
+fn host_poll_is_pending_until_a_real_reply_arrives() {
+    let mut b = host::Host::new().unwrap();
+    let (endpoint, peer) = socket_pair();
+    let cx = Request::new(FRAME.len());
+    std::thread::scope(|scope| {
+        let job = scope.submit(&mut b, &cx, move |b, cx| b.call(cx, &endpoint, FRAME));
+        let mut request = [0; 17];
+        assert_eq!(peer.recv(&mut request).unwrap(), FRAME.len());
+        assert_eq!(&request[..16], &FRAME);
+        let mut job = job.try_complete().err().unwrap();
+        cx.cancel();
+        assert_eq!(peer.send(&REPLY).unwrap(), REPLY.len());
+        let start = Instant::now();
+        loop {
+            match job.try_complete() {
+                Ok(done) => {
+                    assert_eq!(done.value(), &Ok(REPLY));
+                    break;
+                }
+                Err(pending) => job = pending,
+            }
+            assert!(start.elapsed() < WAIT);
+            std::thread::yield_now();
+        }
+    });
+}
 const FRAME: Message = *b"0123456789abcdef";
 const REPLY: Message = *b"fedcba9876543210";
 const EXPECTED: &[u8] = b"\0\0abXYefgh";
