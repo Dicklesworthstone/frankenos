@@ -78,7 +78,7 @@ success** — one line, revert, next lever, no retraction narrative.
 
 ## Current State (read this before assuming anything exists)
 
-**FrankenOS is in the planning stage.** The repository holds the plan, this file, the README, the licence, the toolchain pin and the ignore rules. There is no workspace, no crate, no script and no test yet. Plan §36 records the contributions of Fable 5.2, Astra 6.3 and Gemini 4 Neon. Do not start implementing subsystems until the owner says the plan has reached steady state and it has been converted to beads (task `GOV.08`).
+**FrankenOS is in the planning stage.** The repository holds the plan, this file, the README, the licence, the toolchain pin and the ignore rules. There is no workspace, no crate, no script and no test yet. Plan §36 records the contributions of Fable 5.2, Astra 6.3, Gemini 4 Neon and GPT Pro. Do not start implementing subsystems until the owner says the plan has reached steady state and it has been converted to beads (task `GOV.08`).
 
 Sections below that describe checks, scripts and registries describe what this repository **will** enforce. Each names the plan task that creates it. Until that task lands, say that the check does not exist; never report it as passed.
 
@@ -159,7 +159,7 @@ These are the constitutional rules from plan §2.1. A violation is recorded in `
 
 5. **Status honesty is machinery (C5).** Claims carry evidence tags and live in `registries/claims.toml`. No performance measurement appears anywhere without a ledger row naming lane, fixture, incumbent, variance and commit. Design thresholds marked `[TARGET]` must identify the gate and comparison cell. They carry no measurement credit. Every gate has three states — passed, failed, **did not run** — and only the first is green.
 
-6. **Correctness outranks speed (C6).** Every optimization carries an isomorphism note. A faster path that changes a result is reverted and recorded with a do-not-retry predicate.
+6. **Correctness outranks speed (C6).** Every optimization carries an isomorphism note. Check deterministic results with sufficient resources, permitted outcomes under finite budgets and invariant preservation on every path (FOS-INV-20). A faster path that violates any of these is reverted and recorded with a do-not-retry predicate.
 
 7. **Adaptivity is contracted (C7).** See the next section.
 
@@ -167,7 +167,7 @@ These are the constitutional rules from plan §2.1. A violation is recorded in `
 
 9. **Spec first; no substitutes (C9).** Early code may implement a *subset* of the final abstraction. It may never ship a *different* abstraction "for now". **Prohibited by name:** a global kernel lock presented as interim; a single address-space lock in the virtual-memory system; synchronous-only I/O under the native ABI; ambient-authority shortcuts in native services; a non-durable mode reported as a benchmark result.
 
-10. **The agent contract is mandatory (C10).** Every system interface is defined in the Nerve interface language and therefore has the standard envelope, exit codes, error taxonomy, dry-run mode and schema version (plan Appendix D). An interface without a contract test does not ship.
+10. **The agent contract is mandatory (C10).** Every system interface is defined in the Nerve interface language and therefore has the standard envelope, exit codes, error taxonomy, dry-run mode and schema version (plan Appendix D). An interface without a contract test does not ship. Validate binding obligations independently of generated endpoints (FOS-INV-57, plan §§23.2 and 29.3.1). Keep the lifetime owner, memory compartment, execution manifest and effect authorization distinct.
 
 11. **Reversible by default (C11).** Effects are classed R0 (read), R1 (reversible, or confined to the caller's region), R2 (compensable), R3 (irreversible or external). R1 is the cheap path; R3 needs policy.
 
@@ -206,7 +206,7 @@ If you believe you cannot do a task without breaking this rule, stop and say so.
 
 ## Adaptive-Decision Contract (decision records)
 
-Every adaptive controller — scheduler placement, memory reclaim, readahead, I/O scheduling, cache sizing, polling, rollout stages — must declare its state space, its actions, its loss matrix, its calibration metric and a **deterministic conservative fallback**; must write an evidence record per decision (sampled on hot paths, plan §31.3); and must have a single off switch. Compare semantic results under identical inputs and resource outcomes (FOS-INV-20). Measure the real workload separately, including all timeouts, refusals and costs. A threshold with hysteresis is preferred whenever it meets the acceptance criteria. No adaptive controller ships without its fallback, and the lab replays the fallback bit-for-bit.
+Every adaptive controller — scheduler placement, memory reclaim, readahead, I/O scheduling, cache sizing, polling, rollout stages — must declare its state space, its actions, its loss matrix, its calibration metric and a **deterministic conservative fallback**; must write an evidence record per decision (sampled on hot paths, plan §31.3); and must have a single off switch. Use the C6 comparison rule. A declared deadline can permit a timeout in one run and completion in another. A timeout cannot waive an authority, durability or safety check. Measure the real workload separately, including all timeouts, refusals and costs. A threshold with hysteresis is preferred whenever it meets the acceptance criteria. No adaptive controller ships without its fallback, and the lab replays the fallback bit-for-bit.
 
 ---
 
