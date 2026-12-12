@@ -39,6 +39,7 @@
 | Audit | [Prove what an agent did and did not do](#proof-of-use-and-non-use). Signed certificates can show that a build read its source and never touched the signing keys. |
 | Experiments | [Run two fixes from the same checkpoint](#try-two-fixes-without-acting-twice), compare where their executions diverged and promote the verified result. |
 | Missions | [Delegate a result](#four-moonshots-for-agent-work) with a spending limit, forbidden actions and independent checks. Continue on another machine after a failure. |
+| Worker pool | [Turn spare machines into one computer](#one-computer-from-spare-machines). Pair them over Tailscale. RCH and RABS split eligible work, recover from sleeping workers and bring the job home when necessary. |
 | Hardware | Built for many cores and NVMe: no global kernel lock, per-core data paths, completion-based I/O, polled user-space drivers. |
 | Verification | A deterministic simulator replays failures from the seed and schedule. An independent reference model checks intermediate states as well as final answers. |
 | Dependencies | The pinned toolchain, `core`, `alloc`, `std` where available, and locked suite crates form the default set. Other crates require explicit admission. The kernel admits no external crate, and Tokio is excluded everywhere. |
@@ -147,6 +148,35 @@ The [hardware experiment](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#304-machines-and
 If a provider may already have accepted a request, the successor keeps the original operation ID and holds the outstanding charge. Independent work continues. An effect without a safe handoff waits for reconciliation. The test pauses a sender across takeover, drops a reply and brings back the old host. It requires one committed history and no duplicate external action. Losing a majority suspends new shared commitments.
 
 [The qualification plan](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#2320-four-moonshots-for-agent-work) pairs each capability with a bounded model, a failure scenario, an independent check and a comparison against existing tools. The first three build on local services. Only cross-host continuation requires the mesh. At G5 the combined drill runs a hundred candidates per private repository, moves the work during a partition, checks the results on both architectures and verifies that no work was shared across repositories. A missing journal segment must prevent any claim that depends on it.
+
+---
+
+## One computer from spare machines
+
+Put FrankenOS on the desktop gathering dust in the spare room. Let an old laptop at another address help when it’s plugged in. Give a charging phone a few pages of OCR. Then type **`cargo test --workspace`** on your main machine. You still get one build, one set of diagnostics and one exit status.
+
+### Pair once
+
+Choose *Add worker* or run `fos pool invite --via tailscale` on the primary. Boot the [signed worker image](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#3181-add-a-worker-and-leave-it-alone) in trial mode or install a companion on an existing OS. Join the tailnet, scan a one-use code, confirm the device and choose when it may help. The first real job checks the route and measures what the machine can do. The goal is one confirmation per device once networking and policy are in place, with no SSH inventory, manual slot counts or toolchain setup.
+
+The personal-device preset waits for idle time, external power and an unmetered connection. The owner sets heat, battery, disk and bandwidth limits and can stop sharing offline. Opening the laptop gives its owner priority immediately. Workers fetch signed tools, rotate credentials, drain for staged updates and roll back an unhealthy trial within the security policy. A failed check takes that worker out of rotation.
+
+[Tailscale](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#1311-discovery-overlay-and-mesh) connects sites through direct or relayed paths. Existing clients, an isolated Linux adapter or a site gateway carry authenticated pool traffic. An outbound userspace client is also a qualification target for machines without nested virtualization. Pairing establishes separate machine identities. An operator explicitly declares which workers may receive which data. Each task still needs permission to send its inputs to that particular worker. A public-only donor cannot see a private repository, its filenames or its cache lookups.
+
+### What happens when a machine disappears?
+
+| During the job | What the pool does |
+|---|---|
+| The desktop has the right compiler and most of the inputs | Send just the missing verified chunks over ATP. Keep the memory-heavy link on the primary. An Arm worker can handle a different test target or a search partition. |
+| You close the laptop mid-test | Recover any sealed output. Give an unfinished, repeatable shard to another eligible machine, preferably at a different site. |
+| The next worker slows down | Start a separately funded copy when it helps. Reserve enough time, inputs and capacity to finish on the primary, even if the slow peer keeps reporting progress. |
+| Two copies finish or a reply gets lost | Verify the output and publish one result against the current job, cancellation and workspace versions. Recover that decision by key. Count the cost of every attempt. |
+| A real test fails | Preserve the failure. Racing copies cannot turn it green. An uncertain push or provider request goes to the broker for reconciliation. |
+| The primary disappears | Ordinary jobs wait for their publishing authority to recover. A [portable mission](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#23204-continue-a-mission-on-whichever-machine-survives-wf-15-dec-75) can continue under majority control. |
+
+The [same pool](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#2661-one-logical-machine-wf-16) handles builds, test shards, search, rendering, simulations and bounded model work. `fos pool status` shows capacity **for the work you have**. `fos pool explain JOB` shows which machines contributed, what waited on the network, which attempts cost energy and why a worker was skipped. A dry run estimates what adding a machine would change. Agents see the same [typed answers](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#d12-worker-pools) over MCP and Nerve.
+
+Automatic fallback applies when the primary is eligible. A remote-only command stays remote. Incompatible executables, unsafe workloads and exhausted budgets produce explicit limits. A worker signature identifies the source of a result. Acceptance still requires the job's independent checks. A required independent rebuild must use a separate computation. A disconnected worker's cleanup remains visible until accounted for.
 
 ---
 
@@ -319,6 +349,7 @@ The suite inventory accounts for nested projects, aliases and examples as well a
 |---|---|
 | **asupersync** | Nucleus implements its lifetime semantics in `no_std` Rust. Services and the lab use its runtime, with QUIC, TLS and RaptorQ. |
 | **ATP** (from asupersync) | The default file transfer system (`fos transfer`). QUIC comes first. Direct fallback requires authenticated encryption of both UDP symbols and the TCP control stream (UCR-34). |
+| **[RCH and RABS](https://github.com/Dicklesworthstone/remote_compilation_helper)** | Existing command hooks and build-action scheduling, leases, cache and delivery recovery. A versioned native integration connects them to `poold`, asupersync, Depot and Witness. The current Tokio client and bundled SQLite dependency stay outside the trusted build. |
 | **FrankenSQLite** | Atlas starts in memory, rebuilt from a checkpoint and Witness. The memory profile must pass SQL, reader consistency and interrupted recovery tests. Its durable database must pass [six qualification checks](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#202-frankensqlite-qualification-sta02). |
 | **FrankenFS** | The filesystem engine inside the `ffsd` service |
 | **FrankenLibC** | The memory-safe libc for Linux zones |
@@ -355,7 +386,7 @@ The dependency checks trace actual target features and linked artifacts, includi
 | Embedding | What runs there |
 |---|---|
 | `Simulated` | `fos-lab` runs the kernel and services with virtual time, seeded scheduling and fault injection. Each virtual CPU has a host thread. The scheduler lets one run at a time so failures can be replayed. |
-| `Hosted` | Services run as ordinary processes on Linux and on macOS for development. They report the mediation the host actually supplies. On existing swarm hosts they run beside the current tools until the owner authorizes a migration. |
+| `Hosted` | Services run as ordinary processes on Linux and on macOS for development. They report the mediation the host actually supplies. On existing swarm hosts they run beside the current tools until the owner authorizes a migration. The Windows and mobile worker subsets have their own hosted evidence. |
 | `Native` | QEMU boots both architectures under a host judge. Separate runs on the reference machine establish hardware claims. |
 
 **An independent answer.** [`fos-reference`](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#293-the-reference-model-and-the-oracle-suite) uses only `std` and its own types and transition rules. The harness compares both implementations after each step, including refusals, rights, obligations and budget balances. Hand-computed examples such as the 12-unit budget above run at both 4 KiB and 16 KiB page sizes. Each checker must accept the valid trace and catch its seeded defect.
@@ -365,6 +396,8 @@ The dependency checks trace actual target features and linked artifacts, includi
 **Performance.** Run the incumbent and FrankenOS together in repeated four-run blocks, alternating in ABBA order. On bare metal the harness drives four boots per block. Match durability and device preparation. Resample whole independent blocks, check the upper confidence limit for costs and the lower one for rates. Explicit numeric thresholds bind exactly. Verbal parity has a 5% non-inferiority margin. A flat scaling curve stays in the results. A self-speedup alone establishes no win over Linux. [Measurement rules, §30.1](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#301-rules-for-an-admissible-number)
 
 **Hardware.** Trace a build under competing agent and NVMe traffic from one core through a dedicated 128-physical-core campaign. Measure interactive tail latency, cancellation delay, polling cost and queue placement across memory domains. Count SMT siblings separately. Apple M5 guest results and G5 native Apple Silicon results have separate rows. The native tests move work between core classes with 16 KiB pages. [Machine matrix, §30.4](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#304-machines-and-environments)
+
+**Worker pool.** [WF-16](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#2665-qualification-on-a-real-pool) compares verified completions against the primary alone and tuned same-fleet incumbents, including RCH and RABS. Count transfer, verification, retries, foreground disruption and energy. G4 targets 1.5× the primary’s throughput on a fixed mixed workload with at most 5% additional foreground latency at the 95th percentile on interactive donors. G5 calls for 32 physical participants across three sites, a separate 1,024-worker simulation and a 20% gain in useful work per joule over the same fleet in energy mode. Every device class has to contribute a verified result.
 
 **Gate verdicts.** [The gate](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#2910-gates-and-verdicts) fixes the expected checks in advance and binds each result to the committed tree, dependency lock, target, embedding, fixture and run. A failed assertion or invalid manifest fails the gate. Otherwise any missing, skipped or zero-test result leaves it **did not run**. Only a complete, nonempty set of passes is green. Required proofs stay visible if a tool cannot run. Automation uses DSR directly and heavy builds use RCH. GitHub Actions is prohibited.
 
@@ -390,10 +423,10 @@ The dependency checks trace actual target features and linked artifacts, includi
 **Planning stage.** No workspace, crate, product test or bootable image exists. No product gate has run. All performance thresholds are targets.
 
 - **Review.** Fable 5.2 produced the [original plan](https://github.com/Dicklesworthstone/frankenos/commit/5cc28b6da70e1bee00da15fa8045cdbea9562f40). Astra 6.3 reviewed and revised the architecture, workloads and moonshots. Gemini 4 Neon independently audited the technical design and proposed eight upgrades, now integrated into the plan. [Review history, §36.1](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#361-status-of-this-document)
-- **Dependency checks.** All 241 tasks have matching work items. The 583 direct task dependencies are acyclic, with no prerequisite starting at a later gate. All 38 upstream requests agree with their 50 consumer links. All 61 tasks with no downstream task are mapped to their final gates. Splitting nine prerequisites into readiness and integration produced an acyclic 250-node model with 610 edges. It caught all 15 seeded cycles. The 50 invariants name their first checks, including the checks that gain additional owners later.
-- **Qualification.** Four bounded models and failure scenarios cover false completion, private feedback, unsafe work sharing and split authority. The G3 report collects every result before the gate decides whether the release qualifies. These are planned tests.
-- **Design checks.** Small ordering experiments found four premature filesystem successes in 20 orderings if reservation counted as commit, and four premature TCP buffer releases in six orderings if acknowledgement alone freed the payload. The revised rules avoid both in these examples. Reusing a submission tag also misdirected a delayed cancellation or credit, while operation IDs preserved the target. Policy generation checks preserved the two unrelated approvals across 16 modeled cases. [Record of checks, §36.6](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#366-record-of-checks)
-- **Open dependencies.** A fallback covers only the specific role it qualifies for. The existing MCP client cannot establish server conformance. The hosted mail service still needs the storage library in UCR-32. Shared encoder and decoder state requires a qualified suite driver or an equivalent verified adapter (UCR-38). Portable effects need a broker that enforces the final handoff. [Critical path, §33.3](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#333-the-critical-path-to-each-gate)
+- **Dependency checks.** All 250 tasks have matching work items. The 646 direct task dependencies are acyclic, with no prerequisite starting at a later gate. All 39 upstream requests agree with their 52 consumer links. All 54 tasks with no downstream task are mapped to their final gates. Splitting nine prerequisites into readiness and integration produced an acyclic 259-node model with 673 edges. It caught all 15 seeded cycles. The 52 invariants name their first checks, including the checks that gain additional owners later.
+- **Qualification.** Five bounded models and failure scenarios cover false completion, private feedback, unsafe work sharing, split authority and competing worker results. The G3 report collects every result before the gate decides whether the release qualifies. These are planned tests.
+- **Design checks.** Small ordering experiments found four premature filesystem successes in 20 orderings if reservation counted as commit, and four premature TCP buffer releases in six orderings if acknowledgement alone freed the payload. The revised rules avoid both in these examples. Reusing a submission tag also misdirected a delayed cancellation or credit, while operation IDs preserved the target. Policy generation checks preserved the two unrelated approvals across 16 modeled cases. In a separate model of two workers and the primary, a delayed unchecked write violated cancellation, fencing or single publication in 3,528 of 5,040 orders. An atomic recheck violated none in that model. [Record of checks, §36.6](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#366-record-of-checks)
+- **Open dependencies.** A fallback covers only the specific role it qualifies for. The existing MCP client cannot establish server conformance. The hosted mail service still needs the storage library in UCR-32. Shared encoder and decoder state requires a qualified suite driver or an equivalent verified adapter (UCR-38). The native pool adapter and cross-version RCH and RABS checks are UCR-39. Portable effects need a broker that enforces the final handoff. [Critical path, §33.3](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#333-the-critical-path-to-each-gate)
 - **Architecture reviews.** A failed design must be replaced and rechecked against the original goals. The hosted plane remains available for experiments while the product target stays a bootable OS.
 
 **[The road to release](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#332-gates)** includes these milestones. Each gate also requires every task increment and invariant check due by that point.
@@ -403,9 +436,9 @@ The dependency checks trace actual target features and linked artifacts, includi
 | G0 | Spark | The lab compares Nucleus with the independent model over a million operations. Both architectures emit verified QEMU markers. One Nerve interface works across IPC, CLI and MCP. |
 | G1 | First Breath | Multiprocessor x86_64 boot, aarch64 user mode, static Linux binaries on Graft, ext4 through FrankenFS and TCP. A driver restart and a network shard restart must show different, explicitly bounded effects on connections. The hosted plane runs session replay and a two-week comparison with existing tools. |
 | G2 | Stitched | A Debian zone runs `apt`, `cargo`, `git`, `python` and `node`. Native services, SSH, self-build, complete session undo, subscription recovery, signed executable admission, approval recovery and the core ABI freeze qualify. |
-| G3 | Alive (**v1.0**) | Swarms run in VMs and on the reference machine. Automatic Vessel fallback, proof of use and non-use, isolated session forks with checked promotion, independently verified missions, update rollback, ABI extensions, security with no open critical or high findings, eight Linux application families, conformance and performance must qualify. |
-| G4 | Awake | A graphical session with live evidence documents, accessible text and 3D inspection. Private assistance, dedicated virtual NICs, fast VM clones, shared search, builds and encoder work qualify. Browser and desktop workflows bring Linux coverage to ten tested families. The native filesystem format becomes the root. FrankenLibC and FrankenGit become defaults where their gates pass. |
-| G5 | Unbound | Bare-metal Apple Silicon with heterogeneous-core checks, a multi-host mesh, portable missions, shared local text generation and FrankenEngine as the system JavaScript runtime where its gates pass. |
+| G3 | Alive (**v1.0**) | Swarms run in VMs and on the reference machine. Automatic Vessel fallback, proof of use and non-use, isolated session forks with checked promotion, independently verified missions, update rollback, ABI extensions, security with no open critical or high findings, eight Linux application families, conformance and performance must qualify. Pair workers across two sites and complete a build after all helpers disappear. |
+| G4 | Awake | A graphical session with live evidence documents, accessible text and 3D inspection. Private assistance, dedicated virtual NICs, fast VM clones, shared search, builds and encoder work qualify. Browser and desktop workflows bring Linux coverage to ten tested families. The native filesystem format becomes the root. Retired desktops and laptops run natively. Linux, macOS and Windows companions contribute to a mixed pool. FrankenLibC and FrankenGit become defaults where their gates pass. |
+| G5 | Unbound | Bare-metal Apple Silicon with heterogeneous-core checks, a multi-host mesh, portable missions, shared local text generation and FrankenEngine as the system JavaScript runtime where its gates pass. The pool adds Android and iOS companions, a native Arm handset, accelerators and recovery after losing the primary site. |
 
 The [G2 freeze waiver](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#108-versioning-freeze-and-fos-sys) can substitute the adapter suite for a blocked native runtime backend only. Fuzzing, oracle coverage, performance measurements and the backend's own qualification remain due.
 
@@ -415,12 +448,12 @@ The [G2 freeze waiver](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#108-versioning-free
 
 These are limits of the design, stated in the plan, not bugs to be fixed quietly.
 
-- **No general hardware support at v1.0.** Virtual machines through virtio, and one bare-metal reference class. Other hardware is reached through a driver virtual machine or not at all.
+- **Hardware at v1.0.** Native support starts with virtio VMs and one bare-metal reference class. Other devices can use an isolated driver VM where supported. Older computers can also join through the hosted Linux worker without replacing the installed OS.
 - **Not every Linux feature.** eBPF, kernel modules and raw kernel memory access are refused by design. Software built around systemd or a container engine needs the microVM rung.
 - **C still runs.** Legacy applications run in zones. Temporary C dependencies of trusted services require a census and an exit plan. At G3 any remaining exception needs an expiring owner-approved waiver.
 - **Formal verification is scoped.** Named protocols are modelled within stated bounds. The kernel is not proved correct.
 - **Side channels are reduced, not eliminated.**
-- **Hardware beyond the first release.** Bare-metal Apple Silicon is a G5 target. Broader laptop, power management and non-virtio cloud support depend on platform and driver coverage.
+- **Hardware beyond the first release.** The G4 worker target includes a two-core, 4 GiB SATA machine, battery and thermal controls, suspend and resume. G5 targets bare-metal Apple Silicon and a separately qualified, owner-unlockable handset. Phone companions run packaged operations in interruptible windows. Availability depends on the host platform and local consent.
 - **The data-loss stance for v1.0 is explicit:** every FrankenFS format is experimental today; keep backups.
 
 ---
