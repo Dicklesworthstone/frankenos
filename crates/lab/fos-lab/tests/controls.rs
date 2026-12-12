@@ -1,0 +1,80 @@
+use fos_lab::oracle::{Fault, check};
+use fos_reference::{Model, Op, Phase, Reply, Rights, State};
+
+/// Corrupt only the observer's copy, leaving the real model and oracle unchanged.
+fn control(m: &mut Model, op: Op, fault: Fault, corrupt: impl FnOnce(&mut State)) -> Reply {
+    let before = m.state().clone();
+    let reply = m.step(op);
+    assert_eq!(check(&before, op, reply, m.state()), Ok(()));
+    let mut damaged = m.state().clone();
+    corrupt(&mut damaged);
+    assert_eq!(check(&before, op, reply, &damaged), Err(fault));
+    reply.expect("control requires a valid operation")
+}
+
+#[test]
+fn missing_escrow_and_double_refund_fail_on_the_bad_step() {
+    let mut m = Model::new(7);
+    control(&mut m, Op::Reserve(0, 3), Fault::Budget, |s| {
+        s.accounts[0].escrow = 0
+    });
+    control(&mut m, Op::Abort(0), Fault::Budget, |s| {
+        s.accounts[0].free += 3
+    });
+    // Even a second "success" with no change in balance is a linearity violation.
+    assert_eq!(
+        check(m.state(), Op::Abort(0), Ok(Reply::Done), m.state()),
+        Err(Fault::Settlement)
+    );
+}
+
+#[test]
+fn balanced_charge_to_the_wrong_account_is_still_wrong() {
+    let mut m = Model::new(7);
+    m.step(Op::Carve(0, 3)).unwrap();
+    control(&mut m, Op::Spend(1, 1), Fault::Budget, |s| {
+        s.accounts[1].spent -= 1;
+        s.accounts[1].free += 1;
+        s.accounts[0].spent += 1;
+        s.accounts[0].free -= 1;
+    });
+}
+
+#[test]
+fn early_close_cannot_hide_a_zero_cost_obligation() {
+    let mut m = Model::new(7);
+    m.step(Op::Carve(0, 0)).unwrap();
+    m.step(Op::Reserve(1, 0)).unwrap();
+    m.step(Op::Cancel(1)).unwrap();
+    control(&mut m, Op::Drain(1), Fault::Quiescence, |s| {
+        s.accounts[1].phase = Phase::Closed
+    });
+}
+
+#[test]
+fn catch_restored_rights_and_a_mutating_refusal() {
+    let mut m = Model::new(10);
+    let Reply::Handle(src) = m.step(Op::Create(0, 88)).unwrap() else {
+        panic!()
+    };
+    let dup = Op::Duplicate(src, Rights::READ);
+    let Reply::Handle(dst) = control(&mut m, dup, Fault::Rights, |s| {
+        s.entries.get_mut(&1).unwrap().rights = Rights::ALL;
+    }) else {
+        panic!()
+    };
+    let write = Op::Write(dst, 99);
+    let before = m.state().clone();
+    let actual = m.step(write);
+    assert_eq!(check(&before, write, actual, m.state()), Ok(()));
+    let mut corrupt = m.state().clone();
+    corrupt.objects[0].value = 99;
+    assert_eq!(
+        check(&before, write, actual, &corrupt),
+        Err(Fault::RefusalMutated)
+    );
+    assert_eq!(
+        check(&before, write, Ok(Reply::Done), &corrupt),
+        Err(Fault::Authority)
+    );
+}

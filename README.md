@@ -7,13 +7,13 @@
 [![toolchain: nightly](https://img.shields.io/badge/toolchain-nightly-purple.svg)](./rust-toolchain.toml)
 [![unsafe: ledgered boundary crates only (design rule)](https://img.shields.io/badge/unsafe-ledgered_boundary_crates_only-informational.svg)](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md)
 [![deps: closed universe](https://img.shields.io/badge/deps-closed_universe-black.svg)](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md)
-[![status: planning](https://img.shields.io/badge/status-planning-lightgrey.svg)](#status)
+[![status: G0 lab](https://img.shields.io/badge/status-G0_lab-blue.svg)](#status)
 
 **A new operating system in memory-safe Rust: a new kernel, a capability-native service plane built on asupersync and FrankenSQLite, unmodified Linux applications running inside confined zones, and AI agents as first-class principals. FrankenOS is where the whole FrankenSuite comes together.**
 
 </div>
 
-> **Planning only.** The [comprehensive plan](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md), [agent rules](./AGENTS.md), licence and toolchain pin are here. No FrankenOS code or runnable image exists yet. [Status](#status) records what has been checked.
+> **[Run the first lab experiment](#run-the-first-lab-experiment).** The Rust workspace can exercise cancellation, capability rights and cost accounting today. The kernel and bootable images are still ahead. See [status](#status), the [comprehensive plan](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md) and [agent rules](./AGENTS.md).
 
 > **How to read this.** The present tense below describes the target system. The commands illustrate its intended interfaces. G3 is the v1.0 target. G4 and G5 take it further. Performance remains unmeasured. All design thresholds below are `[TARGET]` values tied to the qualification cells in the plan.
 
@@ -561,9 +561,32 @@ Compare both matched clocks and stock boost. Record cache-line contention with h
 
 ---
 
+## Run the first lab experiment
+
+An agent has 12 cost units and gives a helper 5. The helper spends 2 and reserves 1 more. Its parent cancels just as the helper tries to commit. Which operation won, who pays, and can an old handle still write?
+
+With the pinned Rust toolchain installed, run the three-crate workspace from the repository root. It needs no third-party crates or VM.
+
+```sh
+cargo test --workspace --locked --offline
+cargo run --quiet --locked --offline -p fos-lab
+```
+
+The runner tries 64 seeds per page-size profile and prints a complete trace for each of the six distinct cases. Two virtual CPUs take turns on separate host threads. The three legal schedules place commit before cancellation, between cancellation and drain, or after drain. In the first case the parent ends with **9 free and 3 spent**. In the other two it has **10 free and 2 spent**. Each case must refuse an excessive carve, deny a write through the read-only duplicate and reject the stale handle after close.
+
+To verify that another process can reproduce the recorded turns, pipe the trace to the replayer. This example labels both ends with the current commit's tree. Use a clean checkout. The label is caller-supplied and does not authenticate the executable.
+
+```sh
+export FOS_SOURCE_TREE="$(git rev-parse 'HEAD^{tree}')"
+cargo run --quiet --locked --offline -p fos-lab --bin fos-lab |
+  cargo run --quiet --locked --offline -p fos-lab --bin spark-replay
+```
+
+The [lab contract](docs/spec/seam.md) describes the negative checks, including a deliberately lost wake-up and corrupted budget records. The [reference model](docs/spec/nucleus-objects.md) uses abstract costs and simulated handles. Page sizes are profile labels here. The experiment exercises no page tables, hardware or Nucleus implementation.
+
 ## Status
 
-**Planning stage.** No workspace, crate, product test or bootable image exists. No product gate has run. All performance thresholds are targets.
+**G0 work has started.** The workspace contains the typed service seam, a standalone reference model and the deterministic lab. The [specifications](docs/spec/README.md) and local Beads queue cover the first work. Full plan conversion, the production differential, registry checks, landing gate and both boot targets remain open. No product gate has passed. All performance thresholds are targets.
 
 - **Review.** Fable 5.2 produced the [original plan](https://github.com/Dicklesworthstone/frankenos/commit/5cc28b6da70e1bee00da15fa8045cdbea9562f40). Astra 6.3 reviewed and revised the architecture, workloads and moonshots. Gemini 4 Neon contributed two independent audits. The second informed the isolation, recovery, hardware, speculative execution and assurance revisions. GPT Pro's 22 findings informed the cross-service contracts, software Vessel route and recovery drill. [Review history, §36.1](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#361-status-of-this-document)
 - **Dependency checks.** All 265 tasks have matching work items. The 847 direct dependencies are acyclic. All 42 upstream requests agree with their 61 consumer links. All 42 tasks without a downstream task map to final gates. Expanding the 307 gate increments and 32 readiness splits gives an acyclic graph of 339 nodes and 1,165 edges. Adding the reverse of each dependency individually triggered cycle detection in both graphs. The plan assigns first checks and later extensions for 57 invariants.
@@ -621,7 +644,7 @@ These are limits of the design, stated in the plan, not bugs to be fixed quietly
 
 **How big is this?** Very. The plan says so, orders its risks with "never finishing" first, and defines gates at which stopping still leaves something useful (§34).
 
-**Can I try it?** Not yet.
+**Can I try it?** You can [run the lab](#run-the-first-lab-experiment) now. There is no installable OS image yet.
 
 ---
 

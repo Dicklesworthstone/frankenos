@@ -7664,9 +7664,11 @@ These are decisions the plan could not make from the evidence available. Each ha
 
 ## 36. Review Process
 
-This section states how this plan was produced, what checking it has had, what checking it still needs before any code is written, and how reviewers should attack it. It is part of the plan because the planning method the owner uses treats review rounds as the main source of quality, and because a reader deserves to know how much scrutiny a document has survived.
+This section records how the design evolved, which checks have run and which review questions remain.
 
 ### 36.1 Status of this document
+
+**First executable work.** The owner requested work on the highest-value ready tasks. The [G0 reference campaign](README.md#run-the-first-lab-experiment) and its [specifications](docs/spec/README.md) exercise the §33.2 cost and handle vector under controlled schedules. The project-local queue tracks this initial work. Preserve its issue IDs during the full §32.10 conversion. The owner's steady-state decision, full graph review and production implementation gates remain separate. A reference run cannot count as the Nucleus differential.
 
 **Design and review history.** Fable 5.2 produced the [initial plan](https://github.com/Dicklesworthstone/frankenos/commit/5cc28b6da70e1bee00da15fa8045cdbea9562f40). Astra 6.3 reviewed and revised it across multiple passes. Gemini 4 Neon conducted the independent technical audits recorded in §36.6. The owner supplied GPT Pro's architectural review of an earlier draft. This revision checks its 22 findings and three extensions against `be9857c` and carries them into the integration tests. These contributions do not certify an implementation.
 

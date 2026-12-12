@@ -78,7 +78,7 @@ success** — one line, revert, next lever, no retraction narrative.
 
 ## Current State (read this before assuming anything exists)
 
-**FrankenOS is in the planning stage.** The repository holds the plan, this file, the README, the licence, the toolchain pin and the ignore rules. There is no workspace, no crate, no script and no test yet. Plan §36 records the contributions of Fable 5.2, Astra 6.3, Gemini 4 Neon and GPT Pro. Do not start implementing subsystems until the owner says the plan has reached steady state and it has been converted to beads (task `GOV.08`).
+**The G0 lab is under development.** The owner requested execution of the first tasks. The workspace includes `fos-seam`, `fos-reference` and `fos-lab`. Read [the specifications](docs/spec/README.md) and the local Beads queue. Model results are Simulated. No kernel, native service or boot image exists yet. Keep the full conversion and subsystem rollout subject to the owner's steady-state decision and `GOV.08` (§36).
 
 Sections below that describe checks, scripts and registries describe what this repository **will** enforce. Each names the plan task that creates it. Until that task lands, say that the check does not exist; never report it as passed.
 
@@ -242,9 +242,9 @@ The Linux ABI that Graft presents is not ours to change: there, compatibility is
 
 ## Mandatory Checks After Substantive Changes
 
-> **Not yet available.** `scripts/check.sh` and the gate scripts are created by plan tasks `GOV.01` and `GOV.05`. Until they exist, there is no code to check, and a session that changed only documents should say that no gate was run.
+> **Landing gate pending.** `scripts/check.sh` and the full gate scripts belong to `GOV.01` and `GOV.05`. Until they exist run the individual workspace checks below and report the landing gate as unrun.
 
-Once the workspace exists:
+Once the landing script exists:
 
 ```bash
 bash scripts/check.sh                   # the whole chain, including the non-Rust gates
@@ -253,11 +253,11 @@ bash scripts/check.sh                   # the whole chain, including the non-Rus
 or, piecemeal:
 
 ```bash
-cargo fmt --check
-cargo check --all-targets
-cargo clippy --all-targets -- -D warnings
-cargo test
-ubs $(git diff --name-only)
+cargo fmt --all --check
+rch exec -- cargo check --locked --workspace --all-targets
+rch exec -- cargo clippy --locked --workspace --all-targets -- -D warnings
+rch exec -- cargo test --locked --workspace
+ubs --staged
 ```
 
 If any check fails, fix root causes before handing off.
@@ -332,7 +332,7 @@ Never restart, stop, "repair" or kill the mail service or its processes. If it m
 
 ## Beads (br) — Dependency-Aware Issue Tracking
 
-This project will use [beads_rust](https://github.com/Dicklesworthstone/beads_rust) (`br`) once the plan is converted (task `GOV.08`). Issues live in `.beads/` and are tracked in git. **`br` is non-invasive — it NEVER runs git.**
+The local [beads_rust](https://github.com/Dicklesworthstone/beads_rust) queue tracks the first G0 tasks. Confirm `br where` points inside this checkout. Preserve these IDs when `GOV.08` converts the full plan. Issues live in `.beads/` and are tracked in git. **`br` is non-invasive — it NEVER runs git.**
 
 ```bash
 br ready                 # issues ready to work (no blockers)

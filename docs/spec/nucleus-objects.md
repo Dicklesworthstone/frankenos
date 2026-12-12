@@ -1,0 +1,32 @@
+# Objects and retirement
+
+## Scope
+
+The first LAB.11 reference scenario exercises §§7.1–7.5 and 33.2 for a single simulated process with nested regions and consumable cost. CPU cleanup is separately funded. A trusted driver of the model chooses the current region. The model does not implement the kernel, foreign guests, DMA, forced finalization, selective revocation, deadlines or a memory allocator.
+
+## Objects and transitions
+
+* Open a child by moving its full grant out of the parent's free balance in one transition. Its grant stays in the parent's child total until retirement. The root cannot retire in this scenario.
+* Each live slot holds its owner, generation, object and rights. A duplicate requires DUPLICATE and gets the intersection with the request. Reuse advances the generation. Retire an exhausted slot. A write requires WRITE. Whole-object revocation invalidates all aliases, while closing one entry leaves siblings intact.
+* Reserving an operation moves free cost to escrow. A successful commit spends it. An abort returns it. Keep the terminal record for duplicate detection. In this scenario a user reservation has no external effect before commit.
+* Cancellation moves Open to Closing and propagates to descendants. Notification completes at Draining. Commit cannot win after cancellation in this scenario. Abort remains available. Finalizing requires all children closed and user reservations resolved. Release owned handles and objects, transfer only the unused balance back, add spend once and leave a Closed tombstone. Count tombstones separately from live members.
+
+## Invariants
+
+Check FOS-INV-02 through FOS-INV-07 on each trace prefix. A live region's grant equals free plus direct child grants plus escrow plus spent. A closed region's historical grant and spend are excluded from live totals. Each live handle has one live home. A successful duplicate can only remove rights. A terminal obligation stays terminal. No failed operation changes state.
+
+## Failures
+
+Distinguish a stale slot, revoked object, missing right, exhausted budget, closing region, busy finalization and duplicate settlement. Refuse a premature finalizer without changing its input. Explicit user exit with a live reservation requires the leak scenario of §7.4 before kernel qualification. A close request alone is not user exit.
+
+## Nerve interface
+
+The trace driver is a development client of a Rust model. Region and obligation numbers in its output are diagnostic aliases. The future R0 inspection binding must require INSPECT and report state at one cut. A display alias never authorizes a mutation.
+
+## Lab scenarios
+
+Start with 12, carve 5, refuse 8, spend 2 and reserve 1. Create a writable object, duplicate read-only, deny a write and preserve the original value. Cancel, drain, abort, finalize, close and probe the retired handle. Require 10 free, 2 spent, zero outstanding charges and one child tombstone. If commit wins before cancel, require 9 free and 3 spent. The [seam campaign](seam.md) checks all orders. Vary amounts, exhaust a budget, reuse a slot, revoke aliases and close nested children out of order.
+
+## Open questions
+
+NUC.01 must set the revocation-chain bound and qualify generation exhaustion under restore before enabling selective derivation. No simulated success implies such admission.

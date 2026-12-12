@@ -1,0 +1,23 @@
+# First contracts
+
+These are proposed details under [the plan](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md), §§7, 23, 29 and 32.8. The plan retains precedence pending acceptance (DEC-69).
+
+* [Objects and retirement](nucleus-objects.md) defines the model inputs and balances.
+* [Service seam and lab](seam.md) defines observations, replay and the first schedule census.
+* [Nerve](nerve.md) defines the bindings and rejection cases.
+
+## Specification template
+
+Use the following sections, in order. Link the work item, decision and first gate under Scope.
+
+1. **Scope** identifies the principal, supported increment and exclusions.
+2. **Objects and transitions** names each owner, precondition, linearization point, terminal state and recovery path.
+3. **Invariants** gives the Appendix C IDs, enforcement site and independent check.
+4. **Failures** covers refusal, cancellation, interruption, ambiguity and retry.
+5. **Nerve interface** identifies the caller, rights, effects, evidence, contracts consumed and fields exposed.
+6. **Lab scenarios** fixes the input, expected answer, negative controls, stopping rule and evidence boundary before execution.
+7. **Open questions** records the decision owner and safe default for unresolved choices.
+
+## Crate CONTRACT.md template
+
+State purpose, layer, principal, provided and consumed interfaces, and each capability with its reason. List method effects, payers and budgets, invariants, error and cancellation behavior, persistent state and restart behavior, evidence and determinism class, unsafe boundary and exclusions. A library with no independent principal names its caller. A service must declare the concrete grants used by its generated manifest before admission.
