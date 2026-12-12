@@ -25,3 +25,7 @@ dependencies = [
  "fos-lab",
  "fos-seam",
 ]
+
+[[package]]
+name = "registry-check"
+version = "0.1.0"

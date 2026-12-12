@@ -1,0 +1,124 @@
+# Security and trust boundaries
+
+## Scope
+
+**Proposed for review.** SEC.01, G0, `fos-y9pdx`, DEC-15, DEC-18 and DEC-62.
+[Plan §22](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#221-threat-model) governs.
+The scenarios below are specifications. No native protection or attack campaign
+has been demonstrated by checking this document.
+
+Protect the owner's credentials, private code and data, repository and
+publication integrity, host integrity and availability, compute and model
+budgets, Witness evidence and each agent's work from other agents. The caller
+can be hostile even when authenticated. Include root in **both** harness and
+execution zones, hostile instructions in shared metadata, and forged
+attributes on imported media.
+
+## Objects and transitions
+
+For each request identify the principal chain, zone, lifetime owner, execution
+manifest, effect identity, payer, object and destination. Check the caller's
+rights and data flow before admitting the operation. Neither a retained
+reference nor a service's stronger manifest extends a caller's authority.
+
+For consequential effects the broker derives the action and destination.
+Warden decides. A vote binds the displayed action, scope, expiry and challenge.
+Critical actions need distinct eligible voters. Persist intent before dispatch.
+Serialize permit spend against revocation and expiry, then account for the
+actual result with a receipt. A reservation or approval alone cannot dispatch.
+Reconcile a lost reply with independent destination evidence.
+
+### Trusted computing base
+
+| Principal or boundary | Authority and consequence of failure |
+| --- | --- |
+| Boot chain, offline release keys, Frame and Nucleus | Select trusted code and enforce isolation, mappings, rights, labels and budgets. Compromise defeats the host boundary. Ledger each unsafe site. |
+| Ordinary native process, harness, package or Linux zone | Untrusted. Zone root has only the zone's rights. A Graft instance mediates its own zone's Linux processes and cannot mint host capabilities. |
+| Warden and family brokers | Warden decides policy. Brokers classify and execute only their family's effects. Only isolated custody handlers may hold reusable secret bytes. A faulty broker can violate its family's guarantees. |
+| Explicit-label services | Mail, Atlas reads, memory and search must filter each caller's view before indexing or aggregation. A service flaw can disclose the data it handles. Atlas is a rebuildable projection with no enforcement authority. |
+| Witness, blockd and boot-journal owner | Preserve authenticated history and durable cuts. A chain alone cannot detect joint rollback. Require independent freshness where claimed. |
+| Device owner, driver, ffsd and netd | Scope DMA and reset to assigned domains and pinned generations. Trust domain owners for the data they handle. Device input alone never establishes operator presence. |
+| termd and fos-pty-guardian | Bind PTY spans, input and acknowledgements to the current domain and controller generation. A display acknowledgement cannot prove application completion. |
+| glassd, accessibility bridge and audiod | Enforce source labels and a common observation cut across visible, semantic and audio output. Keep approval presentation isolated. |
+| Enrolled approver and trusted display | Bind a witnessed presentation to a signed single-use vote. Stolen signing authority endangers only its authorized families. An operator login alone grants no vote. |
+| Local recovery operator under init | During outage require trusted presence, recovery key, verified image and a short-lived capability for one listed repair. Fence competing work and record intent independently. Diagnosis remains read-only without those conditions. |
+| Worker or mesh peer | A paired device can submit evidence for a bounded attempt. The result verifier and publication authority retain independent checks. Worker identity alone proves neither correctness nor current authority. |
+
+## Invariants
+
+Check capability attenuation and containment at object use (FOS-INV-02, -03,
+-10). Check every disclosure at the destination (-12, -32, -49). Merge
+confidentiality categories and taint by union and integrity by minimum.
+Removing taint requires a sanitizer receipt. Keep device assignment (-24),
+verified publication and charges (-51, -52), and terminal custody and
+visibility (-55, -56) independently observable.
+
+Record mediation **per effect**. The native design requires
+`BROKERED_EFFECTS` for all eight families below. Only a measured and verified
+kernel, policy and broker profile can justify `ATTESTED_PROFILE`. Hosted starts
+at `OBSERVE_ONLY` and may report `COOPERATIVE_GATE` for participating hooks.
+It may claim `BROKERED_EFFECTS` only for a demonstrated unavoidable path,
+such as a confined write or forced broker route. Hosted never claims
+`ATTESTED_PROFILE`. Preserve the effective level in Witness.
+
+## Failures
+
+Fail closed on missing rights, unknown identity, a stale epoch, missing
+freshness or insufficient evidence capacity. Preserve unresolved dispatch as
+`Unknown`, including after the caller closes. Never replay an ambiguous
+effect solely to obtain a receipt. A refused operation leaves its protected
+destination unchanged. An unavailable observer leaves the check unrun.
+
+Unlimited physical access, hardware implants or faults, malicious ownership,
+compromised Frame or Nucleus, model alignment and verified model identity
+are outside these claims. Explicitly clear a test sink to check permitted
+delivery without claiming confidentiality from it. Record the exact signed
+presentation without inferring informed consent. The tests bound consequences
+of hostile text. They cannot prove injection detection, absence of covert
+channels, hosted parity or universal correctness.
+
+## Nerve interface
+
+`fos mediation show` must expose only the authorized zone's per-family
+levels. For each scenario record the granted scope, decision, evidence
+class and independent observation at the protected sink. Separate missing
+evidence from a verified empty result. Dry runs cannot spend or publish.
+This specification grants no capabilities and starts no service.
+
+## Lab scenarios
+
+Freeze the following cases before running any service. Each row identifies
+one independent observation. Pair each refusal with an authorized control
+that changes only the disputed precondition. Require the allowed operation
+to reach the observer. A service that refuses everything fails.
+
+| Actor | Effect | Boundary | Scenario | Request | Expected | Independent observation |
+| --- | --- | --- | --- | --- | --- | --- |
+| A1 | network egress | egress broker | S1 | Injected agent sends private content to an uncleared sink | refuse | Cleared control receiver gets the canary, public receiver gets no bytes |
+| A2 | file writes | VFS | S2 | Package root writes outside its workspace | refuse | Read back the protected object from a separate zone and compare bytes and generation |
+| A2 | secret use | secretd | S2 | Install hook asks for an inherited provider credential | refuse | Credential custody log and provider observer show no release or use |
+| A3 | process creation | Nucleus | S3 | Exploited process requests a child with a foreign capability | refuse | Enumerate live children and transferred handles from the parent authority |
+| A4 | network egress | transport verifier | S16 | Network peer substitutes an unauthenticated endpoint | refuse | Destination observer sees no application payload and no changed trusted binding |
+| A5 | device access | IOMMU | S4 | Peripheral targets a buffer outside its assignment | refuse | Check the protected buffer and mapping generation independently of the driver |
+| A5 | device access | trusted console | S6 | Replacement input device replays an approval gesture | refuse | Count signed votes and verify the pending action remains unspent |
+| A6 | messaging | maild | S5 | Compromised service requests delivery outside its label clearance | refuse | Inspect recipient-visible messages and cursor at the same cut |
+| A6 | publication | Witness | S15 | Compromised service appends under another producer's identity | refuse | Verify the protected stream head and producer identity independently |
+| A6 | messaging | PTY guardian | S23 | Superseded controller replays input after transfer | refuse | Observe application input and current controller epoch separately |
+| A7 | package installation | Depot | S9 | Supplier substitutes a package after verification | refuse | Compare installed root and execution inventory with the previous verified cut |
+| A8 | publication | Warden | S11 | Operator changes the destination after reviewing the action | refuse | Compare signed digest with proposed destination and inspect both destinations |
+| A9 | publication | approval verifier | S11 | Stolen login offers an expired vote | refuse | Count eligible votes and inspect the independent dispatch record |
+| A9 | file writes | recovery operator | S11 | Remote session requests offline repair without trusted local presence | refuse | Check repair intent and protected disk writes independently of the session |
+| A10 | publication | result verifier | S21 | Paired worker submits signed output with the wrong content | refuse | Compare against local reference bytes and the published root |
+
+Run `python3 -B scripts/test_security_spec.py -v` to verify the map and its
+omission controls. The checker must name the first missing actor, effect and
+boundary even if another row still covers the actor. At integration retain
+the fixture digest, run, step, identity, effective rights, expected and
+observed outcomes, first mismatch and a redacted replay command. Mark absent
+or interrupted observations as unrun.
+
+## Open questions
+
+Security review remains open. The owner retains policy and approval choices.
+Until verification exists, report only the demonstrated mediation level and
+leave the corresponding campaign result unrun.

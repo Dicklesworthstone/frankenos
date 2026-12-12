@@ -62,6 +62,40 @@ class Landing(unittest.TestCase):
         wrong = log.replace("fos_lab-1234", "fos_reference-1234")
         self.assertEqual(gate.tests(wrong, 0, fixtures)["fos-lab"], gate.MISSING)
 
+    def test_registry_fixture_requires_its_own_library_and_each_case(self):
+        name = "registry-check"
+        fixture = gate.freeze()[name]
+        self.assertEqual(fixture["embedding"], "Static")
+        cases = fixture["cases"]
+        self.assertIn("tests::each_due_model_requires_its_own_owner", cases)
+        self.assertGreaterEqual(len(cases), 11)
+        log = self.log.replace("tests/controls.rs (target/controls)",
+                               "unittests src/lib.rs (target/registry_check-abcd)")
+        log = log.replace("test refuse ... ok\n", "".join(f"test {c} ... ok\n" for c in cases))
+        log = log.replace("1 passed", f"{len(cases)} passed")
+
+        def judge(output):
+            return gate.tests(output, 0, {name: fixture})[name]
+
+        self.assertEqual(judge(log), gate.PASS)
+        self.assertEqual(judge(log.replace("registry_check-", "fos_lab-")), gate.MISSING)
+        self.assertEqual(judge(log.replace(cases[0], "tests::unrelated")), gate.MISSING)
+        self.assertEqual(judge(log.replace(cases[0], cases[1])), gate.FAIL)
+
+    def test_security_spec_requires_its_own_complete_run(self):
+        fixture = gate.freeze_python()["security-spec"]
+        names = fixture["cases"]
+        self.assertIn("test_every_boundary_is_individually_required", names)
+        self.assertGreaterEqual(len(names), 5)
+        log = "".join(f"{n} (__main__.SecuritySpec.{n}) ... ok\n" for n in names)
+        log += f"Ran {len(names)} tests in 0.002s\n\nOK\n"
+        self.assertEqual(gate.python_controls(fixture, log), gate.PASS)
+        for altered in (log.replace("SecuritySpec", "Landing"),
+                        log.replace(names[-1], names[0]),
+                        log.replace(f"{len(names)} tests", "0 tests"),
+                        log.replace("OK", "OK (skipped=1)"), log.split("Ran")[0]):
+            self.assertEqual(gate.python_controls(fixture, altered), gate.MISSING)
+
     def test_manifest_mutations_and_stale_receipts(self):
         for field in ("tree", "lock", "run", "commands", "embedding", "fixture"):
             wrong = copy.deepcopy(self.expected)

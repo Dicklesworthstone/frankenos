@@ -1,0 +1,108 @@
+"""SEC.01 static contract controls. No service or adversary campaign runs here."""
+from hashlib import sha256
+import json
+from pathlib import Path
+import unittest
+
+
+SPEC = Path(__file__).resolve().parents[1] / "docs/spec/security.md"
+HEADER = "| Actor | Effect | Boundary | Scenario | Request | Expected | Independent observation |"
+
+# Freeze individual obligations independently of the document being judged.
+# A count by actor or by family would miss a dropped service boundary.
+REQUIRED = {
+    ("A1", "network egress", "egress broker"): "S1",
+    ("A2", "file writes", "VFS"): "S2",
+    ("A2", "secret use", "secretd"): "S2",
+    ("A3", "process creation", "Nucleus"): "S3",
+    ("A4", "network egress", "transport verifier"): "S16",
+    ("A5", "device access", "IOMMU"): "S4",
+    ("A5", "device access", "trusted console"): "S6",
+    ("A6", "messaging", "maild"): "S5",
+    ("A6", "publication", "Witness"): "S15",
+    ("A6", "messaging", "PTY guardian"): "S23",
+    ("A7", "package installation", "Depot"): "S9",
+    ("A8", "publication", "Warden"): "S11",
+    ("A9", "publication", "approval verifier"): "S11",
+    ("A9", "file writes", "recovery operator"): "S11",
+    ("A10", "publication", "result verifier"): "S21",
+}
+
+
+def check_map(text):
+    lines = text.splitlines()
+    if lines.count(HEADER) != 1:
+        raise ValueError("expected one security scenario table")
+    start = lines.index(HEADER) + 1
+    if lines[start:start + 1] != ["| --- | --- | --- | --- | --- | --- | --- |"]:
+        raise ValueError("missing scenario table separator")
+    seen = set()
+    for number, line in enumerate(lines[start + 1:], start + 2):
+        if not line.strip():
+            break
+        fields = [cell.strip() for cell in line.strip("|").split("|")]
+        if not line.startswith("|") or not line.endswith("|") or len(fields) != 7 or not all(fields):
+            raise ValueError(f"line {number}: incomplete scenario")
+        key = tuple(fields[:3])
+        if key not in REQUIRED:
+            raise ValueError(f"line {number}: unreviewed boundary")
+        if key in seen:
+            raise ValueError(f"line {number}: duplicate {' / '.join(key)}")
+        if fields[3] != REQUIRED[key] or fields[5] != "refuse":
+            raise ValueError(f"line {number}: wrong scenario or verdict for {' / '.join(key)}")
+        seen.add(key)
+    for key in REQUIRED:
+        if key not in seen:
+            raise ValueError(f"missing {' / '.join(key)}")
+    return seen
+
+
+class SecuritySpec(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        source = SPEC.read_bytes()
+        cls.text = source.decode("utf-8")
+        cls.digest = sha256(source).hexdigest()
+
+    def test_coverage(self):
+        keys = check_map(self.text)
+        self.assertEqual({actor for actor, _, _ in keys}, {f"A{i}" for i in range(1, 11)})
+        self.assertEqual(len({effect for _, effect, _ in keys}), 8)
+        print(json.dumps(dict(evidence="Static", fixture=self.digest, boundaries=len(keys),
+                              actors=10, families=8, campaign="did not run",
+                              replay="python3 -B scripts/test_security_spec.py -v")))
+
+    def test_every_boundary_is_individually_required(self):
+        for key in REQUIRED:
+            with self.subTest(boundary=key):
+                prefix = "| " + " | ".join(key) + " |"
+                lines = [s for s in self.text.splitlines() if not s.startswith(prefix)]
+                with self.assertRaises(ValueError) as failure:
+                    check_map("\n".join(lines))
+                expected = f"missing {' / '.join(key)}"
+                observed = str(failure.exception)
+                print(json.dumps(dict(fixture=self.digest, mutation="omit", key=key,
+                                      expected=expected, observed=observed)))
+                self.assertEqual(observed, expected)
+
+    def test_equal_counts_cannot_substitute_a_boundary(self):
+        changed = self.text.replace("| maild | S5 |", "| PTY guardian | S23 |")
+        with self.assertRaisesRegex(ValueError, "duplicate A6 / messaging / PTY guardian"):
+            check_map(changed)
+
+    def test_scenario_and_verdict_are_bound_to_the_request(self):
+        for old, new in [("| S21 |", "| S1 |"), ("| refuse |", "| allow |")]:
+            with self.subTest(change=new):
+                with self.assertRaisesRegex(ValueError, "wrong scenario or verdict"):
+                    check_map(self.text.replace(old, new, 1))
+
+    def test_missing_observation_is_not_a_refusal(self):
+        lines = self.text.splitlines()
+        index = next(i for i, line in enumerate(lines) if line.startswith("| A5 |"))
+        lines[index] = lines[index].rsplit("|", 2)[0] + "| |"
+        with self.assertRaisesRegex(ValueError, "incomplete scenario"):
+            check_map("\n".join(lines))
+
+
+if __name__ == "__main__":
+    unittest.main()

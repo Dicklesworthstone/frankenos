@@ -1,5 +1,6 @@
 """GOV.05. Freeze the requirements before running Cargo. Rejudge raw logs offline."""
 import argparse
+import ast
 from collections import Counter
 import hashlib
 import json
@@ -14,16 +15,23 @@ ROOT = Path(__file__).resolve().parents[1]
 PASS, FAIL, MISSING = "passed", "failed", "did not run"
 # Target -> (source, minimum tests, embedding). Empty bin harnesses earn no credit.
 TARGETS = {
-    "fos-lab": ("fos-lab/src/lib.rs", 1, "Simulated"),
-    "controls": ("fos-lab/tests/controls.rs", 11, "Simulated"),
-    "cpu": ("fos-lab/tests/cpu.rs", 6, "Simulated"),
-    "replay": ("fos-lab/tests/replay.rs", 5, "Simulated"),
-    "fos-reference": ("fos-reference/src/lib.rs", 1, "Simulated"),
-    "lifetime": ("fos-reference/tests/lifetime.rs", 4, "Simulated"),
-    "fos-seam": ("fos-seam/src/lib.rs", 2, "Contract"),
-    "services": ("fos-seam-hosted/tests/services.rs", 8, "Hosted+Simulated"),
-    "Evidence": ("fos-seam/src/lib.rs", 2, "CompileFail"),
-    "Hosted": ("fos-seam-hosted/src/lib.rs", 3, "CompileFail"),
+    "fos-lab": ("lab/fos-lab/src/lib.rs", 1, "Simulated"),
+    "controls": ("lab/fos-lab/tests/controls.rs", 11, "Simulated"),
+    "cpu": ("lab/fos-lab/tests/cpu.rs", 6, "Simulated"),
+    "replay": ("lab/fos-lab/tests/replay.rs", 5, "Simulated"),
+    "fos-reference": ("lab/fos-reference/src/lib.rs", 1, "Simulated"),
+    "lifetime": ("lab/fos-reference/tests/lifetime.rs", 4, "Simulated"),
+    "fos-seam": ("lab/fos-seam/src/lib.rs", 2, "Contract"),
+    "services": ("lab/fos-seam-hosted/tests/services.rs", 8, "Hosted+Simulated"),
+    "Evidence": ("lab/fos-seam/src/lib.rs", 2, "CompileFail"),
+    "Hosted": ("lab/fos-seam-hosted/src/lib.rs", 3, "CompileFail"),
+    "registry-check": ("tools/registry-check/src/tests.rs", 11, "Static"),
+}
+LIBRARIES = {name for name, (path, _, kind) in TARGETS.items()
+             if "/src/" in path and kind != "CompileFail"}
+PYTHON_SUITES = {
+    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 8),
+    "security-spec": ("scripts/test_security_spec.py", "SecuritySpec", 5),
 }
 # Outstanding requirements from §§29.10 and 33.2. Never infer them from the
 # list of buildable crates. Each needs its own subject and verifier.
@@ -48,20 +56,35 @@ def freeze():
     """Enumerate this scaffold's simple test functions and compile-fail examples."""
     fixtures = {}
     for name, (relative, floor, embedding) in TARGETS.items():
-        path = ROOT / "crates/lab" / relative
+        path = ROOT / "crates" / relative
         source = path.read_text()
         if embedding == "CompileFail":
-            cases = [f"crates/lab/{relative} - {name} (line {i}) - compile fail"
+            cases = [f"crates/{relative} - {name} (line {i}) - compile fail"
                      for i, line in enumerate(source.splitlines(), 1)
                      if line.startswith("/// " + chr(96) * 3 + "compile_fail,")]
         else:
-            prefix = "tests::" if relative.endswith("/src/lib.rs") else ""
+            prefix = "tests::" if name in LIBRARIES else ""
             cases = [prefix + case for case in re.findall(
                 r"(?m)^\s*#\[test\]\s+fn (\w+)\(", source)]
         require(len(cases) >= floor, f"missing required tests in {relative}")
         fixtures[name] = dict(embedding=embedding, fixture=sha(path), cases=cases)
     names = [case for row in fixtures.values() for case in row["cases"]]
     require(names and len(names) == len(set(names)), "empty or ambiguous test inventory")
+    return fixtures
+
+
+def freeze_python():
+    fixtures = {}
+    for name, (relative, suite, floor) in PYTHON_SUITES.items():
+        path = ROOT / relative
+        module = ast.parse(path.read_text(), filename=relative)
+        classes = [c for c in module.body if isinstance(c, ast.ClassDef) and c.name == suite]
+        require(len(classes) == 1, f"missing or ambiguous suite in {relative}")
+        cases = [f.name for f in classes[0].body
+                 if isinstance(f, ast.FunctionDef) and f.name.startswith("test_")]
+        require(len(cases) >= floor and len(set(cases)) == len(cases),
+                f"missing or duplicate controls in {relative}")
+        fixtures[name] = dict(embedding="Static", fixture=sha(path), suite=suite, cases=cases)
     return fixtures
 
 
@@ -119,7 +142,7 @@ def tests(log, rc, fixtures):
         if row["embedding"] == "CompileFail":
             crate = "fos_seam_hosted" if name == "Hosted" else "fos_seam"
             banner = rf"Doc-tests {crate}$"
-        elif name.startswith("fos-"):
+        elif name in LIBRARIES:
             crate = name.replace("-", "_")
             banner = rf"Running unittests src/lib\.rs \([^\n]*/{crate}-[0-9a-f]+\)$"
         else:
@@ -140,6 +163,17 @@ def tests(log, rc, fixtures):
     return results
 
 
+def python_controls(fixture, log):
+    """Require one verbose unittest pass per method in the exported suite."""
+    suite, required = fixture["suite"], fixture["cases"]
+    passed = re.findall(rf"(?m)^(test_\w+) \(__main__\.{suite}(?:\.\1)?\) \.\.\. ok$", log)
+    totals = re.findall(r"(?m)^Ran (\d+) tests? in ", log)
+    if (required and Counter(passed) == Counter(required) and totals == [str(len(required))]
+            and log.rstrip().endswith("\nOK")):
+        return PASS
+    return MISSING
+
+
 def judge(expected, report):
     require(report["manifest"] == expected, "foreign or incomplete manifest")
     results = dict.fromkeys(expected["pending"], MISSING)
@@ -151,7 +185,7 @@ def judge(expected, report):
         require(receipt["binding"] == binding(expected, target), "stale receipt")
         rc, log = receipt["exit"], receipt["log"]
         require((rc is None or type(rc) is int) and isinstance(log, str), "malformed output")
-        if target not in ("fmt", "runner-controls") and rc == 0 and not verify_source(
+        if target != "fmt" and target not in PYTHON_SUITES and rc == 0 and not verify_source(
                 log, expected["commands"][target], expected["files"]):
             rc = None
         if target == "cargo-test":
@@ -160,10 +194,8 @@ def judge(expected, report):
             results[target] = MISSING
         elif rc != 0:
             results[target] = FAIL
-        elif target == "runner-controls":
-            totals = re.findall(r"(?m)^Ran (\d+) tests? in ", log)
-            results[target] = PASS if (len(totals) == 1 and int(totals[0]) >= 6
-                                       and log.rstrip().endswith("\nOK")) else MISSING
+        elif target in PYTHON_SUITES:
+            results[target] = python_controls(expected["python_suites"][target], log)
         elif target == "fmt":
             results[target] = PASS
         else:
@@ -212,12 +244,15 @@ def execute(manifest, paths):
     for name, command in manifest["commands"].items():
         print(f"running {name}", flush=True)
         try:
-            local = name in ("fmt", "runner-controls")
+            local = name == "fmt" or name in PYTHON_SUITES
             if not local and not matching_overlay(paths):
                 raise OSError("working overlay differs from staged tree")
+            # Keep JSON observations on stdout separate from unittest's stderr
+            # until completion so buffering cannot split a test status line.
+            stderr = subprocess.PIPE if name in PYTHON_SUITES else subprocess.STDOUT
             p = subprocess.run(command, cwd=ROOT if local else None, timeout=600,
-                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            log, rc = p.stdout.decode(errors="replace"), p.returncode
+                               stdout=subprocess.PIPE, stderr=stderr)
+            log, rc = (p.stdout + (p.stderr or b"")).decode(errors="replace"), p.returncode
             if not local and not matching_overlay(paths):
                 rc = None
                 log += "\nworking overlay changed during transfer"
@@ -251,7 +286,7 @@ def main():
     remote.extend(["--", "cargo"])
     flags = ["--workspace", "--locked", "--offline", "-j", "2"]
     commands = {
-        "runner-controls": ["python3", "-B", "scripts/test_landing_gate.py", "-v"],
+        **{name: ["python3", "-B", path, "-v"] for name, (path, _, _) in PYTHON_SUITES.items()},
         "fmt": ["cargo", "fmt", "--all", "--check"],
         "check": remote + ["check", *flags, "--all-targets"],
         "clippy": remote + ["clippy", *flags, "--all-targets", "--", "-D", "warnings"],
@@ -264,7 +299,7 @@ def main():
         run = str(uuid.uuid4())
     manifest = dict(tree=args.tree, base=args.base, mode=args.mode, run=run,
                     lock=sha(ROOT / "Cargo.lock"), commands=commands, fixtures=freeze(),
-                    files=exported_files(),
+                    files=exported_files(), python_suites=freeze_python(),
                     pending=[*PENDING, *(["committed tree"] if staged else [])])
     print(f"tree={args.tree} mode={args.mode} run={run}", flush=True)
     if not args.verify:

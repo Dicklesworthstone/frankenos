@@ -4,6 +4,7 @@ members = [
     "crates/lab/fos-reference",
     "crates/lab/fos-lab",
     "crates/lab/fos-seam-hosted",
+    "crates/tools/registry-check",
 ]
 resolver = "3"
 

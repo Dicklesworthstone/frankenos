@@ -68,17 +68,19 @@ success** — one line, revert, next lever, no retraction narrative.
 
 ## Branch Policy
 
-- `main` is the single canonical development branch and checkout.
-- Mirror the exact `main` commit to `master`; the mirror is not a development branch.
-- Do not create any other branches, linked worktrees, or pull requests. Integrate work directly
-  into canonical `main`.
+- Work only in the single shared checkout on `main`. Make all edits and commits there.
+- **Never create or use a linked Git worktree for any reason**, including agent isolation,
+  reviews, testing, builds, or recovery. This applies to automated tools and existing worktrees
+  too. For isolated checks, use the exported Git snapshot from `scripts/check.sh`.
+- Do not create other development branches or pull requests. When publishing, mirror the
+  exact `main` commit to remote `master` without checking it out or developing on it.
 - The deletion authorization rules above still apply to branches and worktrees.
 
 ---
 
 ## Current State (read this before assuming anything exists)
 
-**The G0 lab is under development.** The owner requested execution of the first tasks. The workspace includes `fos-seam`, `fos-reference`, `fos-lab` and `fos-seam-hosted`. Read [the specifications](docs/spec/README.md) and the local Beads queue. Model results are Simulated. Host operations are Hosted and require evidence per platform. No kernel, native service or boot image exists yet. Keep the full conversion and subsystem rollout subject to the owner's steady-state decision and `GOV.08` (§36).
+**The G0 lab is under development.** The owner requested execution of the first tasks. The workspace includes `fos-seam`, `fos-reference`, `fos-lab` and `fos-seam-hosted`. The `registry-check` library currently checks in-memory fixtures only. Read [the specifications](docs/spec/README.md) and the local Beads queue. Model results are Simulated. Host operations are Hosted and require evidence per platform. No kernel, native service or boot image exists yet. Keep the full conversion and subsystem rollout subject to the owner's steady-state decision and `GOV.08` (§36).
 
 Sections below that describe checks, scripts and registries describe what this repository **will** enforce. Each names the plan task that creates it. Until that task lands, say that the check does not exist; never report it as passed.
 
