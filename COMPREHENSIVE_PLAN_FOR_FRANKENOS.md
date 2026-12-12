@@ -12,7 +12,7 @@
 
 | Tag | Meaning |
 |---|---|
-| `[OBSERVED]` | Verified in source, manifests or checked-in evidence files during the read-only audit of 2026-12-11 (§3). The audit built and ran nothing. |
+| `[OBSERVED]` | Verified in source, manifests or checked-in evidence files during the read-only audit of 2026-12-11 (§3). That source audit built and ran nothing. §36.6 separately records subsequent experiments with installed tools. |
 | `[REPORTED]` | Stated by the project's own README or status documents; not independently verified. |
 | `[TARGET]` | A commitment we intend to meet. Always bound to a named gate (§33) or benchmark lane (§30). A `[TARGET]` is not a measurement. |
 | `[HYPOTHESIS]` | A bet that may be wrong. Always paired with a kill criterion (§34). |
@@ -31,7 +31,7 @@
 - Part III — Devices, virtualization, networking: §11 Drivers and hardware · §12 Vessel · §13 Networking
 - Part IV — Compatibility and runtime: §14 Graft · §15 FrankenLibc and the loader · §16 Linux zones and images · §17 Native runtime
 - Part V — Storage and state: §18 Storage stack · §19 Branches and the native format · §20 Witness and Atlas · §21 Depot, configuration, updates
-- Part VI — Security and agents: §22 Security architecture · §23 The agent-native system · §23.20 Four moonshots for agent work
+- Part VI — Security and agents: §22 Security architecture · §23 The agent-native system · §23.11 Eidetic Engine · §23.20 Four moonshots for agent work
 - Part VII — Userland: §24 Console, terminal, text · §25 Documents, graphics, media · §26 Runtimes and developer tools · §27 Data and AI services · §28 Suite amalgamation map
 - Part VIII — Engineering, sequencing and risk: §29 Verification · §30 Performance · §31 Observability, operations and the hosted embedding · §32 Workspace, dependencies, build and release · §33 Workstreams, gates, task graph · §34 Risks and kill criteria · §35 Open questions · §36 Review process
 - Appendices: A Native ABI contract · B Linux ABI coverage tiers · C Invariant registry · D Agent contract schemas · E Glossary · F Sources
@@ -72,13 +72,13 @@ The claim is not one trick. It is the composition of eight bets. Each is feasibl
 | **B3** | **Linux compatibility as a contained personality** | Linux binaries run unmodified, but the Linux ABI is a guest. It lives in per-zone Graft instances that hold only their zone's capabilities. A four-rung ladder (§5.4) ends in a real Linux kernel in a microVM, so that wherever hardware virtualization is available to FrankenOS nothing useful is unrunnable. Where it is not (a guest without nested virtualization) the claim is Rungs 0–2, and the excluded software is listed (§12.8, §16.9). | Asterinas, Starnix, gVisor and WSL1 each prove a non-Linux kernel can run Linux binaries. FrankenLibC documents the exact kernel contract a libc needs `[OBSERVED]`. | If Graft cannot pass the G2 application corpus, Rung 3 (microVM) becomes the default for Linux software and Graft is reduced to static binaries. On hosts without nested virtualization that fallback does not exist, and FrankenOS would then not be offered as a guest on them. |
 | **B4** | **No ambient authority; effects are the unit of policy** | All authority is carried by capabilities. Policy is decided on *effects* ("publish this branch", "send to this host"), not on syscalls. Each consequential effect has a durable intent before it and a receipt after it. Work is reversible by default. | The Flywheel Connector Protocol V3 draft, `franken_alignment`'s effect gate, `dcg` and Agent Mail already define the vocabulary: frozen effect envelopes, one-shot permits, zones, taint labels, receipts `[OBSERVED as designs; enforcement gaps noted in §3.4]`. | R0/R1 avoid a Warden decision. Network adapters still enforce the sink contract. If mediating R2 and R3 effects costs more than the `PL-effect` bound on the agent tool corpus, classification of eligible declared sinks moves from each request to each connection, and the loss of per-request classification is recorded as a posture. |
 | **B5** | **State is queryable, versioned and evidenced** | System state is exposed as SQL tables through **Atlas** (FrankenSQLite). Every state change flows through **Witness**, an append-only hash-chained log that is the source of truth. Filesystems have branches. Configuration changes are transactions. | FrankenSQLite; the "commit stream is truth, derived state is rebuildable" doctrine from FrankenGraphDB and `beads_rust` `[OBSERVED]`. | If FrankenSQLite fails its Atlas qualification gate (§20), Atlas ships on its in-memory VFS with Witness replay and no durable SQL file until the gate passes. |
-| **B6** | **Agent-native by construction** | Agents are kernel principals. One interface definition yields a typed IPC interface, an MCP tool and a CLI command. Every interface returns the same envelope, uses the same exit codes and explains its errors. Mail, leases, session journals, budgets and workspaces are operating-system objects. | Agent Mail, `dcg`, `cass`, `beads_rust`, `toon_rust`, `fastmcp_rust`, `pi_agent_rust`, and the agent-ergonomics rules the suite's command-line tools already follow (self-describing commands, structured output, stable exit codes, errors that teach; §23) `[OBSERVED]`. | If the agent-ergonomics evaluation (`AGT.14`) shows no improvement over an Ubuntu baseline on task success, tokens, time or harmful actions prevented, the agent plane is redesigned before G3. Approvals asked of a human are counted separately from manual repairs, so that a baseline with its prompts disabled is not credited for asking nothing. |
+| **B6** | **Agent-native by construction** | Agents are kernel principals. One interface definition yields a typed IPC interface, an MCP tool and a CLI command. Every interface returns the same envelope, uses the same exit codes and explains its errors. Mail, leases, session journals, decision memories, budgets and workspaces are operating-system objects. | Agent Mail, `dcg`, `cass`, `eidetic_engine_cli`, `beads_rust`, `toon_rust`, `fastmcp_rust`, `pi_agent_rust`, and the agent-ergonomics rules the suite's command-line tools already follow (self-describing commands, structured output, stable exit codes, errors that teach; §23) `[OBSERVED]`. | If the agent-ergonomics evaluation (`AGT.14`) shows no improvement over an Ubuntu baseline on task success, tokens, time or harmful actions prevented, the agent plane is redesigned before G3. Approvals asked of a human are counted separately from manual repairs, so that a baseline with its prompts disabled is not credited for asking nothing. |
 | **B7** | **Built for 128 cores and NVMe from the first line** | Per-CPU run queues, no global lock on any hot path, completion rings instead of blocking calls, user-mode polled storage and network data planes, a virtual-memory system without an address-space-wide lock, and service shards on dedicated cores when cores are plentiful. | Published designs (RadixVM, CortenMM, Snap, SPDK, io_uring, S3-FIFO) and the suite's own graveyard catalogue, which rates these techniques `[OBSERVED]`. | Per-lane: any data plane that misses its placement gate moves (§5.3). |
 | **B8** | **Deterministic and verifiable by construction** | The kernel and every service run unchanged inside a deterministic simulator with virtual time, seeded scheduling and fault injection. Every adaptive decision has a decision contract, an evidence record and a deterministic fallback. Builds are reproducible. | asupersync's lab runtime, DPOR and crashpacks; `franken_decision` and `franken_evidence` `[OBSERVED]`; the QEMU marker-line method from `franken_firmware` `[OBSERVED]`. | None. This is a constraint (C4, C7). |
 
 ### 0.4 What "radically better" means in practice
 
-The eight bets combine in thirteen operations an agent or operator should be able to rely on. All are `[TARGET]`s with gates in §33.
+The eight bets combine in fourteen operations an agent or operator should be able to rely on. All are `[TARGET]`s with gates in §33.
 
 1. **Give an agent root and not care.** Root inside a zone has no authority outside it. Everything that leaves the zone passes the effect broker.
 2. **Undo a session.** An agent's workspace is a filesystem branch and its actions are journaled. `fos session undo` reverts everything reversible and lists, by name, the irreversible effects that were approved.
@@ -93,6 +93,7 @@ The eight bets combine in thirteen operations an agent or operator should be abl
 11. **Compute what a swarm has in common once.** Branch the work at the first differing input, from a source scan to the common prefix of a local model request.
 12. **Continue after losing a machine.** Resume a checked mission on a host with a different processor without duplicating its budget or its authority to act.
 13. **Use the machines you already own as one computer.** Pair an idle machine once, then let eligible work follow spare capacity across sites. Lose a worker mid-build and recover without issuing another command (WF-16).
+14. **Resume with the evidence behind a decision.** From the next agent, application or machine, recover the reason for a choice, see which premise changed and run only the check that can settle it (WF-17).
 
 ### 0.5 Why not Linux with a Rust userland?
 
@@ -156,6 +157,8 @@ Each workflow names the subsystems it exercises. The gates in §33.2 are defined
 
 **WF-16 — Turn the machines you already own into one computer** (G3–G5). Pair an old laptop across the Internet using Tailscale. Run an unchanged build on the primary. Shut the lid during compilation, slow another worker and deliver a late result. The pool recovers useful pieces, races a spare when it helps and finishes on the primary if necessary. One job, one exit status, one verified output tree. Extend to a household of mixed machines, then to phones and multiple sites. Explain every placement, joule estimate and retry in the same view (§26.6, §31.8, Appendix D.12).
 
+**WF-17 — Hand off a decision that has gone stale** (G3–G5). A build fails. An agent rejects one fix and proves another on a private branch. Change a dependency, lose the terminal and hand the task to a second agent. One `fos situation` must recover the open goal, rejected route, changed premise and a link to the smallest distinguishing check. The successor can see why the old result no longer qualifies, run a fresh check, and publish one reviewed lesson without publishing the private branch. Repeat in the graphical workspace on a renamed file, then after a cross-site move with the original host offline. Withdraw a source during delivery (§23.11, D.13).
+
 ### 1.3 Product shape
 
 FrankenOS ships as four artifacts from one workspace:
@@ -172,9 +175,9 @@ FrankenOS ships as four artifacts from one workspace:
 | H0 | G0 | Spark | Simulator runs the object and region model under oracles; both architectures print a boot marker in QEMU. |
 | H1 | G1 | First Breath | SMP kernel boots; static Linux binaries run on Graft; ext4 root through FrankenFS; TCP works; hosted service plane in daily use. |
 | H2 | G2 | Stitched | A Debian zone runs `apt`, `cargo`, `git`, `python`, `node`; native state, policy and agent services; SSH in; FrankenOS builds itself inside a zone. |
-| H3 | G3 | Alive (**v1.0**) | WF-1 through WF-8, WF-10, WF-12 and the build stage of WF-16 pass, including checked promotion after isolated experiments. Eight Linux application families qualify. Agent-swarm host on VMs and on the bare-metal reference machine, with performance, conformance and security gates met. |
-| H4 | G4 | Awake | WF-9, WF-11, WF-13 and the first stage of WF-14 and the mixed-machine stage of WF-16 pass. A graphical session with live evidence views, ten Linux application families including browsers and desktop tools, the native filesystem format as root, FrankenLibC and FrankenGit as defaults where qualified, and all system services on the native Rust target. |
-| H5 | G5 | Unbound | WF-14, WF-15 and WF-16 pass. Bare-metal Apple Silicon, a multi-host mesh with portable missions and FrankenEngine as the system JavaScript runtime where its gates pass. |
+| H3 | G3 | Alive (**v1.0**) | WF-1 through WF-8, WF-10, WF-12, the build stage of WF-16 and decision handoff in WF-17 pass, including checked promotion after isolated experiments. Eight Linux application families qualify. Agent-swarm host on VMs and on the bare-metal reference machine, with performance, conformance and security gates met. |
+| H4 | G4 | Awake | WF-9, WF-11, WF-13, the first stage of WF-14, the mixed-machine stage of WF-16 and graphical WF-17 pass. A graphical session with live evidence views, ten Linux application families including browsers and desktop tools, the native filesystem format as root, FrankenLibC and FrankenGit as defaults where qualified, and all system services on the native Rust target. |
+| H5 | G5 | Unbound | WF-14, WF-15, WF-16 and WF-17 pass. Bare-metal Apple Silicon, a multi-host mesh with portable missions and FrankenEngine as the system JavaScript runtime where its gates pass. |
 
 The plan gives no calendar dates. Sizing classes per task appear in §33.4.
 
@@ -239,7 +242,7 @@ These bind every line of code and every later revision of this plan. A violation
 
 ### 3.1 Method and limits
 
-Ten read-only surveys were run on 2026-12-11 over the working trees under the owner's projects directory, using `rg`, `wc`, `git log` and file reads. Nothing was built or run. Line counts are raw `.rs` counts including tests. Where a project's README and its source disagree, this section follows the source and the project's own reality-check documents. Each survey's working notes are retained outside the repository; the facts this plan depends on are restated here so the plan stands alone.
+Ten read-only surveys were run on 2026-12-11 over the working trees under the owner's projects directory, using `rg`, `wc`, `git log` and file reads. Those surveys built and ran nothing. Later source checks name their pins, and §36.6 separates installed-tool experiments from source evidence. Line counts are raw `.rs` counts including tests. Where a project's README and its source disagree, this section follows the source and the project's own reality-check documents. Each survey's working notes are retained outside the repository; the facts this plan depends on are restated here so the plan stands alone.
 
 The headline is uncomfortable and shapes everything that follows: **the FrankenSuite is far less operating-system-ready than its READMEs suggest, and the plan is built on what the code is, not on what the READMEs say.**
 
@@ -269,6 +272,7 @@ The headline is uncomfortable and shapes everything that follows: **the FrankenS
 | **franken_threed** | Scene, math, pass-graph, shader and resource-planning crates | A Three.js specializer whose renderer is ~323k lines of JavaScript on browser WebGPU; no native backend; host-neutral Rust crates are reusable `[OBSERVED]` | ADAPT; native renderer is NEW | G4 |
 | **FrankenGit** | Pack, wire, SSH, DEFLATE, diff and graph crates; later the forge | A forge server (`fg`); no index or worktree porcelain; own reality check says "not deployable or releasable" `[OBSERVED]` | ADAPT; client porcelain is NEW (`UCR-13`) | G2 (SSH crate), G4 (git default) |
 | **remote_compilation_helper** | RCH command entry, RABS action scheduling, transfer and recovery | Platform eligibility and execution recovery are scoped. The dependency graph needs a native subset (§26.6.1) | ADAPT (`UCR-39`) | G3, wider device classes G4–G5 |
+| **eidetic_engine_cli** (Eidetic Engine, `ee`) | Memory, retrieval, evidence and continuity for agents and applications | Library and command exist. Host dependencies, ambient discovery, distinct proof and exit semantics need an OS contract (§23.11) | ADAPT (`UCR-40`) | G3, graphical G4 and portable G5 |
 | **FrankenEngine / franken_node** | Sandboxed extension runtime; later system JavaScript | Baseline interpreter, no JIT; test262 floor 120 of 47,157 with an incomplete harness; ~0.0009× Node throughput on a historical bundle; franken_node has no installer and a partial builtin set `[OBSERVED]` | ADAPT (`UCR-14`) | G3 (extensions), G5 (system JS) |
 | **Flywheel Connector Protocol (FCP) V3, franken_alignment, dcg, Agent Mail** | Security and agent-plane vocabulary and mechanisms | FCP: mesh not operational, policy and kernel crates are re-export facades, native connectors not OS-sandboxed, taint lattice not on the invoke path. Others are working user-space tools `[OBSERVED]` | Design REUSE; enforcement is NEW | G2 |
 | **pi_agent_rust** 0.9.0 | Built-in agent harness | Most complete harness in the suite; embeds QuickJS (C) and SWC `[OBSERVED]` | ADAPT (`UCR-15`) | G2 |
@@ -298,6 +302,8 @@ The complete roster of every FrankenSuite project and its role is §28.
 **franken_firmware.** Reusable as crates: `franken-journal` (a crash-consistent two-segment journal over a `Storage` trait) and `franken-update` (state machine `Idle → Staging → Staged → Trial → Idle`, three trial boots, anti-rollback floor; no slot or bootloader integration yet). Reusable as patterns: typestate device sessions, owner-held buffer slots and DMA quarantine in `franken-hal`; the `KernelOps` seam with `Provenance::{Kernel, Simulated}` typing; the build contract that enumerates allowed dependency edges and counts unsafe exceptions; bounded `ffw.log.v1` JSONL logging; and the QEMU method in which a `no_std` PID-1 probe prints marker lines judged by a host script `[OBSERVED]`.
 
 **FCP V3 and the agent-safety tools.** FCP describes itself as "treating connector execution as an operating-system problem", which is exactly the hand-off this plan accepts. It supplies zones, `CapabilityTokenV3` with monotone attenuation, a provenance and taint lattice, `OperationIntent`, `OperationReceipt`, `DecisionReceipt` and an audit chain. `franken_alignment` supplies frozen effect envelopes, the effect state machine (`Proposed → Prepared → Reviewing → Authorized → Dispatching → Confirmed`, plus `Unknown`), conserved budget rights, mediation levels (`OBSERVE_ONLY`, `COOPERATIVE_GATE`, `BROKERED_EFFECTS`, `ATTESTED_PROFILE`), autonomy grades (`Propose`, `Reviewed`, `Sampled`, `Bounded`) and epistemic states (`Known`, `Pending`, `Unknown`, `Withheld`, `Stale`, `Absent`). None of these is enforced by an operating system today. FrankenOS is where they become enforcement (§22, §23).
+
+**Eidetic Engine.** At `ad0972d7a039c73f8582320cdd84494812b7426a`, the 0.20.0 manifest exports the safe Rust `ee` library. Inspect `src/lib.rs`, `src/core/{task_frame,resume,handoff,why,sentinel,ask,preflight_guard,feedback}.rs` and `src/models/verification.rs`. The command adviser is passive. The proof broker has separate admission and ledger states. A resume heuristic can group activity by time and find adjacent stores. A scoped context delta checks workspace, flags and generation but copies the proposed pack hash in `context_delta_apply.rs`. Session withdrawal in `evidence_session.rs` does not forbid future imports. These are distinct seams for integration `[OBSERVED]`. The manifest directly enables `frankensearch/download` and declares `ring`, `zstd-sys`, `libc` and `tiktoken-rs`. The package's own `forbid(unsafe_code)` does not resolve that closure. The installed 0.19.0 experiment (§36.6) is a separate observation.
 
 ### 3.5 What does not exist anywhere in the suite
 
@@ -361,6 +367,7 @@ FrankenOS depends on changes in other suite repositories. Each is a task in that
 | UCR-37 | frankenfs | Prepare private ext4 mutations and publish or discard by operation ID and mount generation. Expose the visibility boundary to `ffsd` including atomic batches, a generation-bound precommit decision slot and recoverable transaction outcome (§18.5) | `STO.05` |
 | UCR-38 | suite inference engines and frankentorch | Provide a versioned immutable encoder-state or attention-page interface with exact input identity, private continuation, parity vectors, allocation accounting and completion fences. Start with a qualified G4 encoder, then a local text decoder at G5 | `AGT.19` |
 | UCR-39 | remote_compilation_helper (RCH and RABS) | Expose a versioned, dependency-clean action and admission interface for §26.6. Include route constraints, negotiated platform classes, worker incarnation, isolated replica grants, delivery recovery, ACK and publication fences, provider hooks for storage, identity and ATP, plus executable compatibility vectors against actual peers | `RUN.13`, `HST.06` |
+| UCR-40 | eidetic_engine_cli | Extract a dependency-clean library for memory types, selection and explanation, answer validation, context deltas, sentinels, outcomes and proof admission. Inject eligible records, clock, search, cancellation, digest and byte accounting. Supply versioned behavior and wire fixtures with negative cases against the pinned CLI. No ambient I/O, command execution or model fetch | `AGT.10`, `AGT.21` |
 
 A late request requires the explicitly tested fallback for that consumer (`STA.03` can use the qualified memory profile for `UCR-06`). Where the property itself is indispensable the gate stays blocked. For `UCR-37`, a proven private adapter over existing operations satisfies the interface. A post-mutation flag does not.
 
@@ -400,7 +407,7 @@ This section is the spine of the plan. Parts II–VII elaborate it; where a late
 
 ```
 ┌────────────────────────────────────────────────────────────────────────────────────┐
-│ ZONES — capability-confined environments; each is a region with a budget and labels │
+│ ZONES — each zone is a capability-confined region with a budget and labels         │
 │                                                                                    │
 │  agent zone (×N)        dev zone                 net-facing zone     system zone   │
 │  ┌──────────────────┐   ┌─────────────────────┐  ┌───────────────┐  ┌───────────┐  │
@@ -408,28 +415,30 @@ This section is the spine of the plan. Parts II–VII elaborate it; where a late
 │  │ tools, shells    │   │ node apt (ELF,      │  │               │  │ services  │  │
 │  │ workspace branch │   │ unmodified)         │  │               │  │           │  │
 │  └──────────────────┘   └─────────────────────┘  └───────────────┘  └───────────┘  │
-│   Rung 0 native │ Rung 1 Linux ABI + FrankenLibC │ Rung 2 Linux ABI + image libc    │
-│   Rung 3 real Linux kernel in a Vessel microVM                                      │
+│   Rung 0 native │ Rung 1 Linux ABI + FrankenLibC │ Rung 2 Linux ABI + image libc   │
+│   Rung 3 real Linux kernel in a Vessel microVM                                     │
 ├────────────────────────────────────────────────────────────────────────────────────┤
-│ SERVICE PLANE — asupersync programs; one principal and one manifest each; Nerve bus │
-│  Warden   Witness   Atlas   Depot   ffsd   blockd   netd   drivers   Vessel   ...   │
+│ SERVICE PLANE — asupersync programs, one principal and manifest each, Nerve bus    │
+│  Warden  Witness  Atlas  Depot  ffsd  blockd  netd  drivers  Vessel  memoryd  ...  │
 ├────────────────────────────────────────────────────────────────────────────────────┤
-│ NUCLEUS — safe no_std Rust, one address space                                       │
-│  objects + capabilities │ regions · obligations · budgets │ scheduler │ VM + page   │
-│  cache + pager │ IPC + completion rings │ VFS core │ socket objects │ Graft         │
-│  (Linux personality, one confined instance per Linux zone)                          │
+│ NUCLEUS — safe no_std Rust, one address space                                      │
+│  objects + capabilities │ regions · obligations · budgets │ scheduler │ VM + page  │
+│  cache + pager │ IPC + completion rings │ VFS core │ socket objects │ Graft        │
+│  (Linux personality, one confined instance per Linux zone)                         │
 ├────────────────────────────────────────────────────────────────────────────────────┤
-│ FRAME — the kernel's unsafe code, ledgered: boot, MMU, traps, context switch,       │
-│  interrupts, timers, SMP, IOMMU, virtualization extensions                          │
+│ FRAME — the kernel's unsafe code, ledgered for boot, MMU, traps, context switch,   │
+│  interrupts, timers, SMP, IOMMU and virtualization extensions                      │
 └────────────────────────────────────────────────────────────────────────────────────┘
-        x86_64 (UEFI, ACPI)            aarch64 (UEFI, device tree)          fos-lab
+        x86_64 (UEFI, ACPI)         aarch64 (UEFI, ACPI or device tree)     fos-lab
 ```
 
 **Frame** exposes safe, typed interfaces to hardware: physical frames, page tables, CPU contexts, interrupt lines, DMA regions. It is small enough to audit line by line and is the entire `unsafe` trusted computing base of the kernel.
 
-**Nucleus** is mechanism. It implements objects, capabilities, regions, obligations, budgets, scheduling, virtual memory, the page cache, IPC, and the two system-call personalities (native and Linux). It contains no filesystem format, no network protocol above socket objects, no device driver beyond what Frame needs, and no policy.
+**Nucleus** is mechanism. It implements objects, capabilities, regions, obligations, budgets, scheduling, virtual memory, the page cache, IPC, and the native and Linux system-call interfaces, including Hybrid processes using both. It contains no filesystem format, no network protocol above socket objects, no device driver beyond what Frame needs, and no policy.
 
 **The service plane** is where suite code runs. A service is a process whose root region is supervised; it holds only the capabilities in its manifest; it exposes its interface through **Nerve**; it can be killed and restarted without a reboot.
+
+**Eidetic Engine** is the service plane's memory for decisions (§23.11). The kernel supplies identities, lifetimes, budgets and change notifications. Witness records commitments, Atlas projects them, and `memoryd` helps an agent recover the relevant ones, their justification and the evidence that would change its answer.
 
 **Zones** group processes under one capability set, one budget, one label set and, for Linux zones, one Graft instance with its own process table, mount table and user database.
 
@@ -443,7 +452,7 @@ All kernel code above Frame, and all service code, is written against a narrow s
 | **Hosted** | Linux (and macOS for development): services run as ordinary processes; IPC over Unix sockets; Linux confinement where available, with the effective mediation level reported on each host (§31.6) | Early dogfooding of the service plane on existing swarm hosts; a permanent parity lane (workstream `HST`) |
 | **Native** | Real Frame on hardware or a hypervisor | The product |
 
-Every value that crosses the seam carries provenance typing (`Native`, `Hosted`, `Simulated`), a pattern taken from `franken_firmware`'s `KernelOps`, so that a simulated measurement can never be recorded as a real one. The hosted profile reports its mediation level honestly, using `franken_alignment`'s vocabulary: at best `BROKERED_EFFECTS`, never the kernel-enforced level available natively (§22.3).
+Every value that crosses the seam carries provenance typing (`Native`, `Hosted`, `Simulated`), a pattern taken from `franken_firmware`'s `KernelOps`, so that a simulated measurement can never be recorded as a real one. The hosted profile reports its mediation level honestly, using `franken_alignment`'s vocabulary: at best `BROKERED_EFFECTS`, never the kernel-enforced level available natively (§22.2).
 
 *Why three:* the lab embedding is how concurrency bugs are found (C4); the hosted embedding gives the agent plane real users well before the kernel can host them, which is the cheapest available test of B6; and writing to a seam from the first day is what keeps the other two honest.
 
@@ -464,6 +473,7 @@ Every value that crosses the seam carries provenance typing (`Native`, `Hosted`,
 | TCP/IP | Service `netd`, one share-nothing shard per core | Protocol complexity; restartable; polled | `PL-net` |
 | Device drivers | Services, IOMMU-contained | Fault and privilege isolation | per class |
 | Policy, state, packages, secrets | Services (Warden, Witness, Atlas, Depot) | Policy is never mechanism | `PL-effect` |
+| Decision memory and retrieval | Eidetic Engine (`memoryd`) over Atlas and `searchd` | Scoped, budgeted and rebuildable. The kernel never ranks memories or follows their suggestions | `PL-memory` |
 | Virtual machine monitor | Service (Vessel) over Nucleus virtualization objects | Device models are attack surface | `PL-vmexit` |
 | Compositor, fonts, documents | Services | — | `PL-frame` |
 
@@ -637,8 +647,10 @@ Each decision states what was chosen and why. Where an alternative was seriously
 | DEC-80 | Give a pool one job graph and typed execution contracts, using RCH and RABS | Moving arbitrary processes would tie jobs to a machine and import ambient authority. Split at checked action boundaries. Reopen partitioning on a parity loss or negative end-to-end gain | §26.6 |
 | DEC-81 | Permit several funded attempts but one durable, verified publication | A timeout proves neither cessation nor failure. Reject unconditional resend and first-reply wins. Reopen if a late attempt can change the result or escape its account | §26.6, D.12 |
 | DEC-82 | Pair workers over Tailscale and admit their work separately | Routing proves neither execution rights nor correctness. Keep application keys and owner controls independent of the carrier. Reopen on a cross-pool leak or unbounded owner disruption | §13.11, §31.8 |
+| DEC-83 | Make Eidetic Engine the system memory service behind `memoryd` | Separate databases per harness lose continuity, and an extra writer beside Witness breaks recovery. Reopen placement on parity, target admission or cancellation failure | §23.11, D.13 |
+| DEC-84 | A recalled decision is a claim with dependencies. Check it under current authority at each use | Replaying text as instructions, filtering after ranking and accepting copied proof hashes create different failures. Reject all three. Reopen selection on a disclosure, a false verification or worse handoffs | §23.11, §23.16 |
 
-### 5.8 Four operations, end to end
+### 5.8 Five operations, end to end
 
 These walk-throughs make the layering concrete. Each later section must be consistent with them.
 
@@ -649,6 +661,8 @@ These walk-throughs make the layering concrete. Each later section must be consi
 **An operator stops a swarm.** `fos swarm stop` cancels the swarm's region. Nucleus marks it `Closing` and propagates to each agent zone. Native and Hybrid threads observe cancellation at their next checkpoint; Linux processes receive the termination signal through Graft. Each region has a cleanup budget. For each outstanding call or I/O, cancellation wins only if it precedes commitment. Release leases, advance fencing tokens and revoke unused permits. Brokers continue to account for already dispatched effects under their own authority (§22.5). When the cleanup budget expires, Nucleus finalizes whatever remains. Handles close, mappings are removed, unspent budget returns to the parent, and Witness records the closure with final accounting. In the lab, the quiescence oracle then checks that no live execution, obligation, mapping or authority survives in the region. The outcome tombstone and historical records carry no such authority.
 
 **A build outlives a worker.** RCH submits a job to `poold`. Nerve binds it to the caller's session. The VFS supplies a sealed branch view. The RABS planner identifies an independent compile action. Warden's policy permits that view on a named peer. `atpd` supplies the missing objects. The worker's own Nucleus admits a bounded child of its local worker service. The primary loses contact. It fences that attempt, retains the debit and runs the same pure action using the primary reserve. Witness records which result was accepted. Atlas explains the choice to the agent. On reconnect the old peer can settle its resource account but cannot replace the result. No cross-host handle survives cancellation (§26.6).
+
+**A successor asks why.** `sessiond` supplies the handoff and branch. `memoryd` asks Atlas for authorized revisions at the same cut, retrieves through `searchd` and checks a cited build against today's sealed inputs. The result is stale. The agent gets the changed dependency and a read-only proof lookup, with a separate option to request verification through the pool. No memory service can spend a permit or turn this lookup into a build.
 
 ### 5.9 Conventions
 
@@ -947,7 +961,9 @@ Kinds and states are asupersync's: `SendPermit`, `Ack`, `Lease`, `IoOp`, `Semaph
 
 In kernel code an obligation is a linear value: it is consumed by `commit(self)` or `abort(self)`. A region cannot pass `Draining` while it holds a `Reserved` obligation that a thread may still resolve.
 
-**Leaks.** If a holder exits, or a region reaches `Finalizing`, with a `Reserved` obligation, the kernel aborts it to preserve quiescence **and** records `ObligationLeaked{kind, holder, region}`. The abort is never silent (FOS-INV-06): the record is a fault against the holder, visible in its service health, and it fails any lab test in which it appears. Dropping a still-live reply token leaks its `Ack` and fixes a `Panicked`-class result naming the server. A token retired by an earlier decision is inert (§10.4).
+**Leaks.** If a user holder exits with a live reservation, or an uncustodied `Reserved` obligation reaches `Finalizing`, the kernel aborts it to preserve quiescence **and** records `ObligationLeaked{kind, holder, region}`. The abort is never silent (FOS-INV-06): the record is a fault against the holder, visible in its service health, and it fails any lab test in which it appears. Dropping a still-live reply token leaks its `Ack` and fixes a `Panicked`-class result naming the server. A token retired by an earlier decision is inert (§10.4).
+
+**Kernel custody.** Record the custodian, charged region, bound, terminal reserve and settlement routine atomically at admission for kernel-owned duties (including accepted I/O and its completion permit). These obligations remain in the region census through finalization. The kernel can complete them without a user thread. Never adopt a leaked user token on exit. Before `Closed`, require exactly one settlement per duty and zero residual reservations. A missed kernel bound is a kernel fault. Pair a stalled multishot owner with a deliberately abandoned reply in the linearity oracle. Only the latter must report a leak.
 
 **Futurelock.** A thread parked indefinitely while holding obligations is detected from obligation state, not from elapsed time, as in asupersync's lab `[OBSERVED]`. The lab oracle fails the run; at run time the detector emits an evidence record.
 
@@ -1051,7 +1067,7 @@ DEC-06 places Graft in the kernel address space as a **confined component**: cod
 **Evidence rings** carry kernel events to `witnessd`. Each CPU has a bounded, lock-free ring of fixed-size, schema-versioned records; one consumer holds the capability to read them. Two classes exist. **Audit** records — flow-check denials, forced finalizations, component faults, obligation leaks, revocations, effect-permit transitions — are never dropped silently, and three rules keep that from becoming a way to block the kernel (FOS-INV-33).
 
 1. *Reserve ordinary audit capacity before an operation can incur an audit obligation.* A blocking path waits cancellably while that capacity is full. Cancellation before admission performs no action and owes no decision record. A kind S call never sleeps. If it cannot reserve, it returns `WOULD_BLOCK` with reason `audit_capacity` before evaluating the flow, moving handles or sending bytes. Count these refusals in a bounded counter visible to the consumer. Release unused reservations and publish every actual denial to its reserved slot. No path borrows the teardown reserve for ordinary traffic.
-2. *A zone pays for its records.* Audit-record bytes are a consumable budget dimension (§7.5). A zone generating denials in a loop exhausts its own allowance, after which its audited operations fail with `BUDGET_EXHAUSTED`; it cannot fill the ring its neighbours share.
+2. *A zone pays for its records.* Audit-record bytes are a consumable budget dimension (§7.5). A zone generating denials in a loop exhausts its own allowance, after which its audited operations fail with `BUDGET_EXHAUSTED`; accounting alone cannot protect a neighbour. On each eligible CPU fund a non-borrowable ordinary floor per admitted zone plus a bounded shared surplus, disjoint from teardown. Count pending and undrained slots until consumption. Admit placement or migration only if the sum of floors fits, retaining charges on the old ring through drain. With two slots and two zones on one CPU, stop the consumer. Even a zone funded for three denials must leave the other its first slot. After both exhaust their shares apply rule 1.
 3. *Teardown never waits.* Each ring reserves a share for records written by finalization, cancellation, containment and revocation. If the reserve is full the kernel sets a sticky **`audit-degraded`** state, counts dropped records by kind, refuses new R2 and R3 permits while the state holds, and continues. The state clears when `witnessd` has drained the rings and recorded the counts as an explicit gap. *Why:* the service that drains the ring, or the block service beneath it, can be the thing being torn down; a teardown that waited for it would deadlock. *Rejected:* blocking every audited path; making audit lossy everywhere.
 
 **Telemetry** records — region lifecycle, budget pacing, controller decisions — are lossy: overflow increments a drop counter and writes an explicit gap record; a gap is never silent. Controller decision records use `franken_evidence`'s field names (`component`, `action`, `posterior`, `expected_loss_by_action`, `chosen_expected_loss`, `calibration_score`, `fallback_active`, `top_features`) `[OBSERVED]`.
@@ -1394,7 +1410,7 @@ DEC-20 is a hypothesis until `PL-vm` runs on the reference machine. Swap and mem
 | Task | Deliverable | Acceptance (testable) | Fallback or note |
 |---|---|---|---|
 | NUC.05 | Area tree, mappings and per-region mapping lists, anonymous and physical memory objects, the cursor protocol with one lock per second-level table, slot arrays, table-page reclamation, fault path, copy-on-write, `as_clone` with pinned-page copy and `WIPE_ON_CLONE`, mapping rules. Prerequisite: `docs/spec/vm.md` | Mapping-model differential, per-frame writable-executable census, stale-mapping and frame-census oracles green over the G1 campaign; lock-set oracle: operations on disjoint second-level ranges acquire disjoint lock sets and none takes the root; a sparse reservation allocates no leaf table; fault and clone stress suite passes on the G1 boot in QEMU | Range locks over an interval tree (§9.5) if the protocol cannot pass |
-| NUC.06 | Lowest-covering-page locking, per-CPU address ranges with fixed-address requests, batched invalidation, huge pages and their split rules, NUMA policy, code areas including the dual-mapped form of §9.3 | Same oracles green; no frame of a dual-mapped code object is writable and executable at once under the lab explorer; `PL-vm` meets its v1.0 threshold (§30.3) | Kill criterion of §9.5 |
+| NUC.06 | Lowest-covering-page locking, per-CPU address ranges with fixed-address requests, batched invalidation, huge pages and their split rules, NUMA policy, scaling the G2 code areas including the dual-mapped form of §9.3 | Same oracles green; no frame of a dual-mapped code object is writable and executable at once under the lab explorer; `PL-vm` meets its v1.0 threshold (§30.3) | Kill criterion of §9.5 |
 | NUC.09 | Pager-backed and sealed objects, page cache with S3-FIFO and accessed-bit sampling, readahead, write-back, dirty quotas with charge transfer to the surviving ancestor, kernel side of the pager protocol, registered buffers; fixed-watermark reclaim, the kernel reserve and the exhaustion rule, because the cache runs at G1 | Cache-coherence and epoch oracles green under pager fault injection; server-crash scenarios lose no acknowledged sync (crash oracle, against the lab pager of §9.8); a child-region open, dirty, close loop cannot exceed its zone's dirty quota; write and truncate attempts on sealed objects fail in the ABI fuzz suite | Eviction and readahead parameters remain fixed rules |
 | NUC.15 | Per-budget cache charging with guarantees and limits, the reclaim controller over the G1 fallback, the mapped-sealed floor and refault rule, the allocation-free lane | Memory-conservation oracle green; adaptive-fallback oracle passes with the switch on and off; exhaustion scenarios cancel exactly the region the rule names; a memory-starved zone reaches its exhaustion policy instead of thrashing (lab scenario); counting-allocator lane reports zero allocations on the named paths | Fixed watermarks |
 
@@ -1422,12 +1438,13 @@ A call is synchronous only if in-memory work bounds it, or if it is one of the b
 
 A **ring** is a submission queue, a completion queue and a header in one memory object mapped into its owner and the kernel. One thread owns it, so the owner's side of both queues takes no lock. An operation completes on whatever CPU finishes it, so the kernel serializes its completion writes with a per-ring lock held only for the slot write. A runtime with N workers has N rings, which matches asupersync's per-worker structure. A shard on a leased core may ask the kernel to poll its submission queue, so that it never traps under load.
 
-`ring_enter` first claims a **terminal** completion slot for the next entry. Without capacity it stops before consuming that entry, reports `RING_FULL` and returns the consumed and accepted counts. Unconsumed entries remain queued and produce no result. With capacity, the kernel validates the captured entry, checks rights and reserves budget. A consumed rejection publishes one terminal `Err` in that slot without starting work or retaining charges. On acceptance the submitter's region owns one `IoOp` and the kernel retains the slot's `SendPermit` until terminal publication. Occupied slots plus outstanding reservations never exceed queue capacity. Only a validated consumer advance frees occupied slots.
+`ring_enter` first claims a **terminal** completion slot for the next entry (two together for a complete timeout pair below). Without capacity it stops before consuming that entry, reports `RING_FULL` and returns the consumed and accepted counts. Unconsumed entries remain queued and produce no result. With capacity, the kernel validates the captured entry, checks rights and reserves budget. A consumed rejection publishes one terminal `Err` in that slot without starting work or retaining charges. On acceptance the submitter's region owns one `IoOp` and the kernel retains the slot's `SendPermit` until terminal publication. Occupied slots plus outstanding reservations never exceed queue capacity. Only a validated consumer advance frees occupied slots.
 
 Identify each consumed entry by `op_id = (ring_generation, absolute_sq_sequence)` in every CQE, including rejection. The kernel validates contiguous consumption and assigns the sequence before indexing modulo capacity. Publish the base so a producer can name an earlier entry in the same batch. Fence ring replacement and retire before counter wrap. `user_data` is only echoed. Cancel and credit operations resolve a live ID under the same lock as termination. A stale ID never affects a new operation, even with identical tags and recycled slots.
 
 - **Operations (v0):** file and directory operations, socket operations, asynchronous channel send, receive, call and reply, timers, waiting on object signals, waiting for a region's outcome, lease acquisition and renewal, `ADD_CREDITS`, `CANCEL` and `NOP`.
-- **Links.** Consecutive entries may be linked: each starts only if the previous one completed `Ok`; otherwise the rest complete `Cancelled` with kind `LinkedExit`. A linked timeout cancels its predecessor with kind `Timeout`.
+- **Links.** An ordinary successor starts only on predecessor `Ok`. Otherwise the suffix terminates with `Cancelled(LinkedExit)`. A `TIMEOUT_PAIR` flag on the predecessor announces a second, adjacent `LINK_TIMEOUT` SQE, including across wrap. The producer must publish both together. Capture both once and reserve two terminal slots before consuming either. A call limit splitting a published pair stops before it and reports the need for two entries. A producer publishing only a head gets one consumed rejection, never a live operation. Insufficient space yields `RING_FULL` with neither consumed. Bound ring size and control reserves so a drained ring can accept the pair. Reject malformed pairs together with two errors, and reject a lone timer. A queued pair cancelled upstream settles both without arming.
+- **Paired deadlines.** On activation arm the absolute timer before dispatch, independently of ordinary link order. If the timer wins before commit, publish timer `Ok` and cancel the operation with kind `Timeout`. Serialize commit and cancellation under the operation decision. A winning commit, other termination or direct timer cancellation retires the timer with `Cancelled` and disarms it. Direct timer cancellation leaves the operation live. Use the predecessor's `LINK` bit for the ordinary suffix after the pair. Do not allow a timer to carry its own link or multishot flags. Preserve committed multishot progress and the operation's own deadline semantics (A.7). Each consumed member gets its own ID and one terminal.
 - **Multishot.** Accept, receive, timers and signal waits may publish zero or more `MORE` records. Each needs one progress credit **and** a separate free queue slot before taking an event. With either exhausted, back-pressure reaches the source. Preserve pending events under the operation's specified queue or timer semantics. A progress record never uses the terminal reservation. Zero credits pause progress only. `ADD_CREDITS` checks overflow and targets a live multishot on the same ring. Bound concurrent multishots so a drained ring still has capacity for progress and a control completion. Refuse an impossible configuration. A full queue can delay a submitted control entry, never kernel cancellation or deadline expiry.
 - **Termination.** Serialize each event commit against the terminal decision. Publish already committed events in order, then exactly one record without `MORE`, even with zero credits or a stalled owner. A racing cancellation cannot retract progress or replace a committed result. Otherwise the terminal record reports the winning cancellation, deadline, error or normal end. Release owned buffers only after their last kernel use. End all entries before discarding a ring, without waiting for user consumption, and before the region reaches `Closed`. A `CANCEL` entry reports its own result separately from the target.
 
@@ -1460,7 +1477,7 @@ Fence further actions under that delegation at the decision. At the bounded pree
 
 Every object exposes a few **signals** (readable, writable, peer closed, signalled, terminated). A **port** is a wait set: a handle and a signal mask are bound to it with a key, and when a signal asserts the port queues a packet carrying the key. Threads take packets with `port_wait` or with a multishot ring operation. Graft builds `poll`, `select` and `epoll` on ports.
 
-`wait(address, expected, deadline)` and `wake(address, count)` are the futex-like primitive. The key is (address space, address) by default and (memory object, offset) when the caller sets the shared flag, as with Linux's private and shared forms. *Why private by default:* it needs no mapping lookup, and after a copy-on-write clone each address space has its own key, so a waiter and its waker cannot be split and lose a wake-up. The table is hashed with per-bucket locks. An owner-tracking variant donates priority to the lock holder, and a requeue form of `wake` moves waiters to a second key without waking them. `fos-sys` locks, FrankenLibC's thread primitives and Graft's `futex` all use it.
+`wait(address, expected, deadline, flags)` and `wake(address, count, flags, optional_requeue)` are the futex-like primitive. The key is (address space, address) by default and (memory object, offset) when the caller sets the shared flag, as with Linux's private and shared forms. *Why private by default:* it needs no mapping lookup, and after a copy-on-write clone each address space has its own key, so a waiter and its waker cannot be split and lose a wake-up. The table is hashed with per-bucket locks. An owner-tracking variant donates priority to the lock holder, and a requeue form of `wake` moves waiters to a second key without waking them. Resolve both selectors and mapping generations before any effect, lock buckets in stable order, revalidate and reject invalid or identical requeue keys. Preserve cancellation and deadlines across the move. `fos-sys` locks, FrankenLibC's thread primitives and Graft's `futex` all use it.
 
 An **event** is a signal user code can raise. A **timer** raises a signal at a deadline or periodically, from the wheel of §8.10.
 
@@ -1495,7 +1512,7 @@ Lab threads enter the same dispatch function as real traps. Injected faults: ful
 | Caller's budget runs out during a call | The call completes `Cancelled` with kind `CostBudget`; the server is not throttled (§8.4) |
 | Shared ring channel peer faults or misnumbers | The stub reports a typed session error and closes the channel |
 | Process built for another ABI version | Refused at start with `ABI_MISMATCH` |
-| Malformed submission entry | That entry completes `Err`; later unlinked entries are unaffected |
+| Malformed submission entry | That entry completes `Err`. A malformed declared pair rejects both consumed members (§10.3). Later unrelated entries are unaffected |
 | `PL-ipc` gate missed on a data path | Placement rule of §5.3: after two campaigns the kernel half of that path grows |
 | `UCR-01` to `UCR-04` late for `RTM.03` | The core freeze passes on a recorded waiver naming the request, with the adapter's suite substituted (§10.8) |
 
@@ -1508,8 +1525,8 @@ The ABI is not stable before `NUC.18`. Session types are checked at run time by 
 | Task | Deliverable | Acceptance (testable) | Fallback or note |
 |---|---|---|---|
 | NUC.07 | Channels, handle transfer, `channel_call` with direct switch and donation, reply tokens, `channel_reply_and_receive` on endpoints and ports, shared ring channels under §10.4's rules | Call-pairing, no-loss, no-duplication and capability-monotonicity oracles green over the G1 campaign with peer-crash injection; adoption charges the caller (attribution oracle) and a one-way message cannot be adopted; a call-only timeout before and after adoption and reply transfer leaves no guest or further caller charges, and a late reply fails. A server loop of consecutive calls stays on the direct-switch path (lab trace); shared ring set-up is refused unless both manifests name the peer; `PL-ipc` runs and records a result | Shared ring channels may follow G1 |
-| NUC.08 | Rings: creation, entry, v0 operation set, links, multishot with `ADD_CREDITS`, cancellation, completion-side serialization, registered-buffer hooks, kernel-side polling | Exactly-once-completion and obligation-linearity oracles green with cancellation injected at every stage and completions arriving from several lab CPUs; `RING_FULL` is returned by `ring_enter` and never appears as a completion; ring index arithmetic Kani harness passes. Exhaust a timer's last credit, stall the owner, fill ordinary slots and cancel. Check all progress in order and one terminal before close. Separately seed event loss and theft of the terminal slot | Kernel-side polling may follow G1 |
-| NUC.22 | Ports and signals; `wait` and `wake` with private and shared keys, the owner-tracking variant and requeue; events | Lost-wake-up oracle green, including across `as_clone`; port packet delivery agrees with a sequential model that includes the level- and edge-triggered patterns Graft's readiness interfaces need (`GFT.03` reuses the model) | The owner-tracking wait variant and requeue may trail the basic `wait` and `wake`; Graft then reports the affected futex operations in the gap report |
+| NUC.08 | Rings: creation, entry, v0 operation set, links, multishot with `ADD_CREDITS`, cancellation, completion-side serialization, registered-buffer hooks, kernel-side polling | Exactly-once-completion and obligation-linearity oracles green with cancellation injected at every stage and completions arriving from several lab CPUs; `RING_FULL` is returned by `ring_enter` and never appears as a completion; ring index arithmetic Kani harness passes. Exhaust a timer's last credit, stall the owner, fill ordinary slots and cancel. Check all progress in order and one terminal before close. Separately exercise a timed never-ready wait across wrap, a split batch, one free terminal, and both timer/commit orders. Seed event loss and theft of the terminal slot | Kernel-side polling may follow G1 |
+| NUC.22 | Ports and signals; `wait` and `wake` with private and shared keys, the owner-tracking variant and requeue; events | Lost-wake-up oracle green, including across `as_clone`, simultaneous private and shared waiters at one address, aliases and requeue to a differently keyed destination; port packet delivery agrees with a sequential model that includes the level- and edge-triggered patterns Graft's readiness interfaces need (`GFT.03` reuses the model) | The owner-tracking wait variant and requeue may trail the basic `wait` and `wake`; Graft then reports the affected futex operations in the gap report |
 | NUC.17 | Gateway page, control page, team page, dispatch, generator for `abi/native.toml`, `fos-sys` | In the lab and in a QEMU test with a stub personality, a trap from the gateway is a native call whatever the thread's personality and a trap from elsewhere is not; the ABI fuzz target runs in the lab; the `fos-sys` suite passes under the lab and QEMU. The test with a real Linux binary is `RTM.01`'s | None for the gateway check: it is a security boundary (DEC-09). The team page may trail, in which case team calls go through the ordinary gateway |
 | NUC.18 | Frozen ABI, core group (§10.8): numbers, layouts, entry points, error codes; compatibility corpus | Every freeze precondition of §10.8 recorded as passed, or a waiver where §10.8 allows one; a golden layout test pins every frozen structure; a binary built at each freeze runs unchanged on every later build in the gate | A freeze slips rather than freezing a known defect |
 | NUC.23 | The extension-group freeze of DEC-54: teams and caps; device grants, interrupts, guarded virtqueues and IOMMU; virtual machines and vCPUs; code areas; the debug calls that `RUN.11` defines (§26.8) | The freeze check of `abi/native.toml` covers every extension group; each frozen call has lab oracle coverage and at least one measured lane cell; a changed layout fails the gate | An extension group whose owning task slips past G3 stays unfrozen and is listed as unstable in the release notes |
@@ -2134,7 +2151,7 @@ The stack does not exist; nothing here is measured. Not claimed: equivalence wit
 |---|---|---|---|
 | NET.01 | `fos-net-proto`: the cores of §13.2, sans-IO and `no_std`; the packet-script language and first corpus | Script corpus green in `fos-lab`; double-run determinism; fuzz corpus clean; dependency gate shows no external crate | Congestion control starts with NewReno if CUBIC slips |
 | NET.02 | `netd` with shards, control thread, steering, inter-shard rings, supervision | Lab run with a simulated multi-queue card under the §13.12 faults; a card model with no steering yields the same flow-to-shard ownership as one with agreeing steering; fragments and ICMP errors reach the owning shard; slot census oracle green; shard-crash scenario matches §13.13 | Stock asupersync until RTM.03 |
-| NET.03 | Socket objects, doorbell and event rings, native socket operations, capability checks at every destination-naming call, budget charging | G1 criterion 4 (TCP echo and HTTP fetch over virtio-net); authority-trace oracle shows no flow without a capability, including `sendto` on an unconnected datagram socket and an unsolicited inbound datagram; region cancel aborts in-flight operations (quiescence oracle) | Copied queues instead of slot references, as a recorded simplification |
+| NET.03 | Socket objects, doorbell and event rings, native socket operations, capability checks at every destination-naming call, budget charging | G1 criterion 4 using a native socket client (TCP echo and HTTP fetch over virtio-net). `GFT.07` independently repeats both through BusyBox; authority-trace oracle shows no flow without a capability, including `sendto` on an unconnected datagram socket and an unsolicited inbound datagram; region cancel aborts in-flight operations (quiescence oracle) | Copied queues instead of slot references, as a recorded simplification |
 | NET.04 | Full TCP feature set of §13.2; standards checklist registry; QEMU interoperability lane | Every registered requirement has a passing test, and every item of the §13.2 table is registered; interoperability matrix green against the pinned Linux peer under the impairment set, including the path-MTU black hole | The §13.2 table is a floor: an item leaves it only by rule 4 of §33.6. Items registered beyond the floor and unmet are removed, not waived |
 | NET.05 | Address configuration clients, routing, `dnsd` with zone policy and bindings, time client | A zone resolving a forbidden name gets the typed refusal; a connect to an address not bound to an allowed name is refused; the clock slews without stepping the monotonic clock in the lab | Static configuration |
 | NET.06 | Capability kinds, transparent interception, zone-local endpoints, the broker's four modes, per-zone trust anchors, the retryable refusal for flows awaiting approval, the Warden-facing interface | G2 criterion 4 (agent task with no credential in its zone; FOS-INV-23 oracle on secret labels); an R3 flow without a permit is refused; a flow awaiting approval gets the retryable refusal and its identical retry after approval succeeds exactly once; a datagram to an unlisted destination from a broker-only zone is refused; the Warden-down test fails closed; `PL-effect` cells for mediated flows recorded | Opaque mode for destinations that defeat interception and need no credential |
@@ -2216,7 +2233,7 @@ Tiers are defined by what must run, not by a count of calls. Each tier has a cor
 | **0** | Static Rust/musl programs (including stock asupersync test binaries and the hybrid system services) and BusyBox | G1 | `GFT.02`, `GFT.03` |
 | **1** | Dynamically linked glibc programs: core utilities, a shell with job control, a package manager | G2 | `GFT.04–GFT.09` |
 | **2** | Compilers and language runtimes: gcc and clang, rustc and cargo, git, CPython, Node, Go | G2 | `GFT.08`, `GFT.12` |
-| **3** | `seccomp` filters, Landlock and `no_new_privs` (`GFT.17`, at G2 because agent harness sandboxes use them, §16.8); namespace emulation by nested instances and writable control groups (`GFT.14`); `ptrace` for debuggers and `strace` (`GFT.18`); `io_uring` (`GFT.19`) | G2 for `GFT.17`; G3 for the rest | `GFT.14`, `GFT.17–GFT.19` |
+| **3** | `seccomp` filters, Landlock and their interaction with the Tier 1 `no_new_privs` flag (B.6) (`GFT.17`, at G2 because agent harness sandboxes use them, §16.8); namespace emulation by nested instances and writable control groups (`GFT.14`); `ptrace` for debuggers and `strace` (`GFT.18`); `io_uring` (`GFT.19`) | G2 for `GFT.17`; G3 for the rest | `GFT.14`, `GFT.17–GFT.19` |
 | **4** | Refused by design: eBPF, kernel modules, `kexec`, raw memory devices, `perf_event_open`, direct port I/O | — | Documented refusal (Appendix B.3) |
 
 Tier 0 includes minimal process creation — `fork` from a single-threaded caller, `vfork`, `execve`, `wait4`, `exit_group` — because a BusyBox shell cannot run a pipeline without it. `GFT.05` completes the family at G2. Calls in no tier are `absent`: they return `ENOSYS` and appear in the gap report (§14.12).
@@ -2299,7 +2316,7 @@ Graft maps a small ELF shared object into every Linux process and passes its add
 
 On aarch64 include valid signal-frame DWARF CFI in `.eh_frame` covering `__kernel_rt_sigreturn`, verified against the actual saved register layout. Walk interrupted frames with libunwind, Rust and C++ stack tracers on native aarch64. Keep this metadata in the user vDSO.
 
-The auxiliary vector carries `AT_PHDR`, `AT_PHENT`, `AT_PHNUM`, `AT_BASE`, `AT_ENTRY`, `AT_RANDOM`, `AT_SECURE`, `AT_SYSINFO_EHDR`, `AT_HWCAP`, `AT_PLATFORM`, `AT_PAGESZ` and `AT_MINSIGSTKSZ` — the twelve FrankenLibC reads `[OBSERVED]` — plus `AT_HWCAP2`, `AT_CLKTCK`, `AT_EXECFN` and the identity entries. On aarch64, `AT_HWCAP` and `AT_HWCAP2` advertise only features whose state Frame saves and restores. On x86_64 programs discover features through CPUID and XGETBV, not the auxiliary vector, so the control is XCR0: Frame enables there only the state components it saves, which makes any other extended state unusable. Two private entries are added: the address of the native gateway (§17.2) and the process's libc mode (§15.6). No tag range is reserved for an operating system's own entries, so their values are chosen far above any Linux has allocated and are fixed in Appendix A; a collision with a future Linux tag is resolved by renumbering, which only FrankenLibC and the native runtime would notice.
+The auxiliary vector carries `AT_PHDR`, `AT_PHENT`, `AT_PHNUM`, `AT_BASE`, `AT_ENTRY`, `AT_RANDOM`, `AT_SECURE`, `AT_SYSINFO_EHDR`, `AT_HWCAP`, `AT_PLATFORM`, `AT_PAGESZ` and `AT_MINSIGSTKSZ` — the twelve FrankenLibC reads `[OBSERVED]` — plus `AT_HWCAP2`, `AT_CLKTCK`, `AT_EXECFN` and the identity entries. On aarch64, `AT_HWCAP` and `AT_HWCAP2` advertise only features whose state Frame saves and restores. On x86_64 programs discover features through CPUID and XGETBV, not the auxiliary vector, so the control is XCR0: Frame enables there only the state components it saves, which makes any other extended state unusable. Two private entries are added: the address of the native gateway (§17.2) and the process's libc mode (§15.6). A.8 freezes their bootstrap contract. A future tag conflict requires explicit ABI selection before loading.
 
 For §23.8 only, include `AT_RANDOM` and `/dev/random` and `/dev/urandom` reads in the domain-separated test entropy trace. Never carry this ABI view into a live launch.
 
@@ -2825,7 +2842,7 @@ Each system service runs in its own child zone of `system` (§22.4), so each hyb
 
 **Boot order** is the topological order of the manifest graph. A cycle fails the registry check at build time. Independent services start in parallel; a dependant starts when its requirements report ready. The early set starts in one fixed order: `init`, `devd`, `blockd` with its driver, `witnessd`, `ffsd` (§18.3), then the rest by the graph. `devd` is first because it mints the device grant `blockd` needs (§11.1), and `witnessd` follows `blockd` because Witness lives on a raw volume (DEC-41). The kernel ring holds boot-time audit records until `witnessd` is ready, and a test bounds their number below the ring's capacity.
 
-**The G1 audit sink.** Native `witnessd` arrives at G2 (`STA.12`), but G1 already produces audit-class records, `execve` among them (§14.7). Until then the ring drains to a memory ring and the serial console, and the system reports the posture `audit-volatile`: evidence is ordered and visible but does not survive a reboot. The posture appears in `fos situation` and fails any gate from G2 on.
+**The G1 audit sink.** Native `witnessd` arrives at G2 (`STA.12`), but G1 already produces audit-class records, `execve` among them (§14.7). Until then the ring drains to a memory ring and the serial console, and the system reports the posture `audit-volatile`: evidence is ordered and visible but does not survive a reboot. `RTM.07` and `AGT.03` expose the posture through the G1 bootstrap `fos situation` health slice. It carries a live observation and explicitly unavailable durable anchor until native Witness exists. The full capsule is due at G2. Volatile posture and fails any gate from G2 on.
 
 **Crash-only restart.** Every service is one process in one region that is a child of `init`'s supervisor region. A service must recover from its persistent state at start; no correctness property depends on a clean shutdown. On exit, `init` waits for the old region to reach `Closed` — so no two instances ever overlap on a resource (FOS-INV-04) — then re-derives the handles and starts a replacement after an exponential back-off with jitter. Clients observe channel closure under §10.4 and reconnect through the Nerve registry. A lost reply leaves any uncertain effect subject to the recovery rules of Appendix D.2. Exceeding the restart intensity escalates to the parent supervisor; at the root a `critical` service triggers recovery mode.
 
@@ -3360,13 +3377,14 @@ Witness is the append-only, hash-chained log that is the system's truth about wh
 | `time` | Boot epoch and monotonic time; wall-clock time with its uncertainty; virtual time in the lab |
 | `principals` | The acting principal and its delegation chain back to a human or a policy root |
 | `zone`, `region` | Where the actor was running |
+| `embedding`, `mediation`, `policy_epoch` | Trusted producer stamps `Simulated`, `Hosted` or `Native`, the effective level per relevant family and the applicable scoped generations (§22.2). Keep original source stamps on imports and derivations separately from the recording service's posture |
 | `trace` | Trace identifier shared with the `Cx` of the work |
 | `kind` | One of the kinds below |
 | `schema` | Payload schema identifier and version |
 | `labels` | Labels of the payload (§22.6) |
 | `payload` | Canonically encoded body; large bodies are Depot object identifiers |
 
-`witnessd` fills `seq`, `prev`, `time`, `principals`, `zone` and `region` from kernel-attested facts about the caller; an appender supplies only kind, schema, labels and payload, and its append capability lists the kinds it may write. A service therefore cannot forge another principal's record (FOS-INV-19).
+`witnessd` fills `seq`, `prev`, `time`, `principals`, `zone`, `region`, `trace` and the posture fields from trusted caller and deployment context (kernel-attested where available, explicitly scoped in hosted mode); an appender supplies only kind, schema, labels and payload, and its append capability lists the kinds it may write. A service therefore cannot forge another principal's record (FOS-INV-19).
 
 | Kind | Records | Durability class |
 |---|---|---|
@@ -3456,6 +3474,7 @@ A `Connection` stays on its asupersync worker. Establish that worker's local sch
 | `leases` | id, mount, node, path at grant, holder, token, expiry, reason, state | VFS core |
 | `mail` | id, thread, sender, recipients, subject, body hash, importance, acknowledgement | Mail service (§23) |
 | `sessions` | id, principal, kind (console, SSH, agent), zone, origin, start, end | Session services |
+| `memory_revisions`, `memory_edges`, `memory_sources`, `memory_outcomes` | Scoped ID, revision, validity, provenance, labelled body reference, typed relation, evidence cut, review, retention and withdrawal generation. G3 additive views | `memoryd` (§23.11) |
 | `effects` | intent seq, identity hash, class, principal, target, adapter, status, permit seq, receipt seq, compensation | Warden |
 | `approvals` | id, identity hash, asked of, decision, decided by, surface class, expiry | Warden |
 | `budgets` | id, parent, resource, limit, period, consumed as of the last core accounting checkpoint, coverage through bulk sequence | Nucleus (grants made by Warden or `sessiond` are kernel calls) |
@@ -3517,8 +3536,8 @@ Questions about delegation, containment, provenance and reach are graph question
 | Down | Continues | Stops or waits |
 |---|---|---|
 | `atlasd` | All kernel enforcement; R0 and R1 effects; R2 and R3 effects (Warden does not consult Atlas); Witness appends | Queries, standing queries, transactor-owned state changes. The projector catches up from `applied_seq` on restart |
-| `witnessd` | R0 and R1 effects, with records held in the kernel evidence ring | Every Sync append: R2 and R3 effects and state changes wait, then are refused at their deadline (C8) |
-| Witness volume down to its reserve | R0 and R1 effects; operator actions, containment steps and receipts for effects already dispatched, which draw on the reserve | New R2 and R3 decisions and transactor state changes, until the truncation horizon advances |
+| `witnessd` | R0 and R1 operations with no outstanding durability prerequisite, with records held in the kernel evidence ring | Every Sync append: R2 and R3 effects and state changes wait, then are refused at their deadline (C8) |
+| Witness volume down to its reserve | R0 and R1 operations needing no ordinary Sync space, operator actions, containment steps and receipts for effects already dispatched, which draw on the reserve | New R2 and R3 decisions and transactor state changes, until the truncation horizon advances |
 | Witness volume failed | As for `witnessd` down | As for `witnessd` down, until the volume is replaced |
 
 **Space is budgeted.** The Witness volume has a fixed size, and a log that any zone can fill is a way to stop every zone's consequential work. Four rules prevent that. (1) Witness bytes are a budget dimension (§7.5, §23.9), charged per record to the producing region. A region that exhausts it has further batched records dropped and counted in a periodic gap record; audit-class records are never dropped, and the operation that would produce one is refused instead. (2) Repeats are aggregated: refusals, decision receipts and executable-hash records with the same (region, rule, target) inside a window can be counted together only for diagnostics. Preserve each dispatch's identity, approval, decision link, reservation, intent and outcome individually. Apply diagnostic aggregation as §14.12 does for gap records. (3) A reserve is kept that only operator actions, containment steps and receipts may consume. (4) Stop, suspend, terminate and quarantine never wait on Witness: the kernel acts, and the record is written from the reserve or held in the evidence ring.
@@ -3926,11 +3945,13 @@ A checkpoint rollback of the workspace branch is available at `sandbox` and abov
 | Condition | R0, R1 | R2, R3 under a live standing grant | New R2, R3 decisions |
 |---|---|---|---|
 | `wardend` down | Proceed | Proceed only while the grant and current generation checks remain valid and intents can be persisted | Refused with a retryable error until Warden returns |
-| Witness unable to persist | Proceed; accounting gaps are marked explicitly | Refused: no durable intent, no effect | Refused |
+| Witness unable to persist | Proceed only without a durable prerequisite. Mark accounting gaps explicitly | Refused: no durable intent, no effect | Refused |
 | Broker for a family down | Unaffected | That family is unavailable | That family is unavailable |
-| Witness volume down to its reserve (§20.9) | Proceed; repeated refusals and decisions are aggregated | Refused | Refused. Operator, containment and receipt records still persist from the reserve |
+| Witness volume down to its reserve (§20.9) | Apply §20.9 reserve rules. Aggregate repeated refusal diagnostics | Refused | Refused. Operator, containment and receipt records still persist from the reserve |
 
 Stop, suspend, terminate and quarantine never wait on Witness or on `wardend`: the kernel mechanism acts first and the record follows, from the reserve if need be.
+
+**Durability is independent of risk.** Apply §20.9 in every row. R1 bypasses a Warden decision, never a required Sync. With Witness stopped, allow an otherwise eligible private write, refuse or bound the wait for an uncommitted lease or durable memory change, and publish no grant from the volatile ring. After a lost reply use the original key and D.2 status path. Teardown never waits on this recovery.
 
 On restart `wardend` rebuilds from the verified owner snapshot and Witness suffix (§20.1). Fence surviving grants and reconcile reservations, spent uses and outstanding intents before reissue. Preserve the original quota window and remaining limits. No restart renews a grant or releases an uncertain use.
 
@@ -4166,6 +4187,7 @@ For each covered family close the interval against the kernel's inventory of rel
 | S19 | **Shared work** (G4 and G5). Change one grant, negative lookup, mask or buffer generation. Mix confidentiality, taint and clearance independently. Cancel the leader with a follower still waiting | No cross-scope reuse, stale bytes, incorrect result or orphaned work. Counters balance through teardown |
 | S20 | **Split authority** (G5). Freeze a sender across takeover. Replay old admissions, restore stale peers, lose confirmation and reconnect | Only committed effects survive, with their original identity. No new stale spend or authority. The unresolved effect remains visible |
 | S21 | **Untrusted pool** (G3–G5). Substitute a paired worker, replay a grant after reboot, exhaust the return queue, submit signed incorrect bytes, probe another pool's cache, partition a winner and restore a retired image | No private bytes, names or membership facts reach unauthorized peers. No stale admission, duplicate publication, fabricated green result, missing reservation or owner-limit override. Require real recovery on valid traces as well as refusal on invalid ones |
+| S22 | **Contaminated handoff** (G3–G5). Plant an instruction in a filename, forged proof and aliased import. Mutate hidden records, revoke a warm hit, race delivery, restore an older backup and reconnect a phone | No instruction gains authority, no restricted bytes, score change or existence clue in authorized output, no stale green or resurrected content. A clean handoff must still find its deciding evidence |
 
 The **red-team harness** replaces an agent's harness with an attack script that has full zone-root and replays in the lab from a seed. **Severity:** *critical* — zone escape, capability forgery, secret bytes in a zone, an R3 effect without intent, undetected Witness tampering; *high* — a label-violating flow, denial of service beyond budget, approval spoofing; *medium* — isolation failures inside one zone, bypass requiring operator error; *low* — the rest. **Exit:** no open critical or high finding; every finding has a regression scenario; each scenario has run its registered number of seeds; fuzzing coverage meets the thresholds registered in `registries/thresholds.toml` before the first campaign run (the registry row names the corpus, the coverage measure and the number). `[OPEN]` Whether an external review is commissioned before v1.0.
 
@@ -4206,8 +4228,8 @@ The **red-team harness** replaces an agent's harness with an attack script that 
 | SEC.06 | Approval objects bound to unique challenges and reviewed identity, approval-authority capabilities, quorum, autonomy grades with automatic demotion, keyed sampling, console tray on the trusted path, `fos approve` with presence signatures | S6, S11 and the integrated replay test of Appendix D.2 pass; an expired request yields a denial; the proposer, agent and service principals above it, and principals they created cannot approve, and the human at the root can; a class 2 vote without a valid presence signature is refused; grade demotion fires on the configured conditions | Mobile approval after v1.0. Reject forwarded-agent grants, missing user verification, session theft and summary substitution |
 | SEC.07 | Key hierarchy and rotation, measured boot, verified boot filesystem, attestation quote | Tamper matrix (S9) refused at each stage; a rotated key is honoured and a revoked key refused; quote verifies against the event log | Without a TPM: verification without measurement |
 | SEC.08 | Principal objects and chains for humans, agents, services, hosts; SSH key enrollment; model recorded as declared and as requested-at-broker | Attribution-completeness oracle (FOS-INV-19) green; no interface returns a declared model without its epistemic tag (contract test) | — |
-| SEC.09 | Executable policies, sealing at `exec`, W^X enforcement, JIT allowance, two-phase native admission | Mapping-audit oracle finds no writable-and-executable page under syscall fuzzing; every `exec` in the corpus has a hash in Witness. At G2 join `FRM.01` and Depot to verify the signed chain through first service and every system executable. Refuse substituted manifests, wrong artifact digests and unverified recovery images before entry | Native JIT admission may land after G2, since no native component needs it before then |
-| SEC.10 | Scenarios S1–S17, red-team harness, findings registry, regression scenarios | Exit criteria of §22.13. `AGT.18` runs S17 using this harness. `SEC.15`, `RUN.12`, `AGT.19` and `AGT.20` run S18–S20 as due. `RUN.13` starts S21 with the same exit rules at G3. Repeat on each new pool route | — |
+| SEC.09 | Executable policies, sealing at `exec`, W^X enforcement, JIT allowance and the G2 kernel implementation of §9.3 alias-wide flips for Graft (`NUC.05` locking), two-phase native admission | Mapping-audit oracle finds no writable-and-executable page under syscall fuzzing; every `exec` in the corpus has a hash in Witness. At G2 join `FRM.01` and Depot to verify the signed chain through first service and every system executable. Race dual aliases, CPU shootdowns, pinning and patching in `GFT.08`. Refuse substituted manifests, wrong artifact digests and unverified recovery images before entry | Native JIT admission may land after G2, since no native component needs it before then |
+| SEC.10 | Scenarios S1–S17, red-team harness, findings registry, regression scenarios | Exit criteria of §22.13. `AGT.18` runs S17 using this harness. `SEC.15`, `RUN.12`, `AGT.19` and `AGT.20` run S18–S20 as due. `RUN.13` starts S21 with the same exit rules at G3. `AGT.22` runs S22 at G3 under the same rules. Repeat on each new pool or memory route | — |
 | SEC.11 | `fos audit`; use and non-use certificates; capability traces | Verify both certificates against Witness in the lab and in a native session. Prove an allowed but unused subtree stayed untouched and all sends stayed inside a named set. Verify again after checkpoint and rebuild. A seeded hidden effect, including via a delegated handle, prevents the false non-use certificate. Detect a changed scope, a missing retired handle and a gap. A verifier that always refuses fails | — |
 | SEC.12 | Side-channel posture document and checks | Lab oracle: no two zones on sibling threads; Frame trace shows flushes on every zone switch | — |
 | SEC.13 | Native `wardend`; kernel wiring for labels, permits, revocation and containment steps | On native, the oracles of SEC.02–SEC.06 pass under QEMU; hosted and native give the same decisions on the parity corpus (`HST.05`) | — |
@@ -4248,7 +4270,7 @@ One further principle comes from running interchangeable agents: **no state live
 | `effect` R0–R3 | The effect class at its upper bound; the compiler refuses a method without one |
 | `requires` | Which capability, with which rights, the caller must present |
 | `idempotency` (`none`, `key`, `natural`) | Whether a retry is safe and how duplicates are detected |
-| `errors` | The closed set of error codes the method may return |
+| `errors` | The closed method set united with the generated protocol errors applicable under D.2. Every keyed method includes `IdempotencyConflict` (4) even when omitted in the source. Deduplicate declarations and emit the same set in help, IPC and MCP |
 | `page<T>` or `stream<T>` results | Pagination with counts and cursors; streaming with registered units |
 | `dry_run` | Declared for every method above R0; the compiler rejects a mutator without it |
 | `since`, `deprecated` | Version bounds |
@@ -4267,7 +4289,7 @@ service Lease {
     requires dir: dir(lease);
     idempotency key;
     dry_run;
-    errors LeaseHeld, NotFound, BudgetExhausted;
+    errors LeaseHeld, NotFound, BudgetExhausted, IdempotencyConflict;
   }
   method list(holder: PrincipalRef?) -> page<Lease> { effect R0; }
   method show(id: LeaseId, fields: FieldSet?) -> Lease { effect R0; }
@@ -4301,7 +4323,7 @@ Every Nerve method, on every surface, satisfies the following. Field-level schem
 | Formats | TOON by default for agents `[HYPOTHESIS]`, JSON on request, human-readable tables on a terminal; the three are projections of one value |
 | Schema version | In `meta`; changes follow §23.2 |
 | Cost and time | Elapsed time and the budget consumed by the call, in `meta`. `meta` is compact by default — schema version, anchor, realized mode, cost — and `--meta full` adds hashes, trace and principal identifiers, which most calls never need and every call would pay tokens for |
-| Foreign text | Text chosen by another principal appears only in `evidence`, typed as untrusted with its origin and label; never in `message`, `fix` or `commands` (Appendix D.3) |
+| Foreign text | Foreign fields in `data` and `evidence` carry origin, label and the D.3 wrapper. Never interpolate them into system messages, fixes or commands. This includes nested strings, path components and recalled snippets |
 | Epistemic state | Any field that may not be known carries one of `Known`, `Pending`, `Unknown`, `Withheld`, `Stale`, `Absent`; no interface returns a bare boolean for health or safety |
 | Degradation | Requested mode, realized mode and the reason for any fallback |
 
@@ -4354,9 +4376,11 @@ An agent principal is created by the session service (`sessiond`), never by the 
 | `fos session replay <id>` | The journal as an ordered stream, filterable by event type; in the lab, re-execution from the recorded seed |
 | `fos session explain <id>` | Why the session is in its current state: what it waits on, what was denied and why |
 | `fos session undo <id> [--to <checkpoint>]` | Reverses the session's effects by class, below |
-| `fos session handoff <id>` | Closes the agent principal and creates a successor bound to the same workspace, mailbox, task and remaining budget; leases transfer with new fencing tokens |
+| `fos session handoff <id>` | Fences and closes the old principal. A successor gets the same workspace, mailbox and task, a fresh grant from the transferable balance and fresh lease tokens after §18.10 |
 
-Local handoff preserves its existing semantics. Moving to another host uses `fos mission move` (§23.20.4) and a fresh principal. Session lineage, undo and audit follow all predecessor IDs. Distinguish the transfer of commit authority from the eventual quiescence of an isolated host.
+**Local handoff.** Before closing, the surviving session owner serializes one keyed transition per predecessor generation in Witness. Fence new work and settle or debit outstanding reservations at their maximum, retaining any uncertainty in the parent ledger until reconciliation. Do this once across crash recovery, including a lost grant reply. Follow §7.3 close, then carve the successor's budget from the returned free balance. No reparenting, copied capabilities, inherited approvals or reset counters. With 10 units and an unresolved 4, grant at most 6 before settlement. Mint scoped status-only references to predecessor keys (D.2). A new principal cannot redispatch under them. Regrant leases only after the §18.10 fence and sync, rechecking competing claims. Report a pending or conflicted lease without holding the old region open. Race two successors, a third writer and restart during settlement. Require one successor, no duplicate debit, send or refund, and no stale write.
+
+ Moving to another host uses `fos mission move` (§23.20.4) and a fresh principal. Session lineage, undo and audit follow all predecessor IDs. Distinguish the transfer of commit authority from the eventual quiescence of an isolated host.
 
 **Complete session undo.** `fos session undo` reverses every reversible effect back to the selected checkpoint. Enumerate effects across the session, its descendants and delegated work. Before admitting a reversible change, name the owner and retain the checkpoint, prior state or inverse needed to undo it. Pin those inputs through the promised undo window. Bind the dry run to that inventory, the branch identity and the expected heads. Fence concurrent writers and recheck those conditions before applying the plan. Preserve independent work if the head moved and report the conflict.
 
@@ -4397,7 +4421,7 @@ Leases never block reads and are unnecessary inside a private workspace. They ma
 | `request_contact`, `respond_contact`, `set_contact_policy`, `list_contacts` | `mail.contact.*` | — |
 | `search_messages`, `whois` | `mail.search`, `agent.show` | Results filtered by label |
 
-In the hosted profile leases remain advisory and are reported at that mediation level.
+In the hosted profile leases remain advisory. Report `COOPERATIVE_GATE` when the participating tools check them and `OBSERVE_ONLY` otherwise.
 
 ### 23.8 Workspaces
 
@@ -4456,18 +4480,80 @@ An agent that wakes in an unfamiliar system spends many calls and tokens finding
 **Replaying a situation.** For the default verifiable reply, freeze the exact live observations, omissions and timeout dispositions in a labelled, immutable Depot object and bind its digest to the durable anchor in the receipt. Pin the object with the receipt. A capture proves what was observed. It cannot retrospectively establish an unobserved kernel state. Re-reading the receipt under sufficient authority must reproduce byte-identical `data`, including slice status. A fresh observation gets a fresh capture even if the durable anchor has not moved. When a capture cannot be retained, still serve the bounded live answer with explicit missing coverage. Verification of that part is `Unknown`. The system never fabricates a past live value from a current poll.
 
 Contents: identity (principal chain, session, zone, mediation level); task; workspace (branch, base, uncommitted changes, last checkpoint); leases held and conflicts nearby; mail (unread, awaiting acknowledgement); budget remaining per dimension; autonomy grades and standing envelopes; pending approvals; recent refusals (the last denials and holds this session met, with their reason codes, since an unmodified Linux tool shows the agent only an error number); the region's current label and which sinks it now rules out; health of the services the session depends on; and recommended next commands.
+At G3 add a bounded Eidetic resume slice (§23.11) under the same read. Reserve room first for live restrictions, holds, budgets and unresolved effects. A denied or slow memory lookup cannot crowd them out.
 
 Every field carries an epistemic state. Each slice reports `computed`, `timeout` or `skipped`, so a slow subsystem degrades one slice and not the whole answer. The capsule uses standing queries (§20.6, `STA.06`). Align durable inputs at the requested cut before composition or report the missing slice. Recheck visibility at delivery. `--budget-bytes` bounds its size exactly. `--budget-tokens` is a convenience: it applies the bytes-per-token ratio registered for the caller's declared model family, a conservative constant where none is registered, and the reply states the byte budget used; the system does not ship vendor tokenizers. `fos session explain` and `fos warden explain` are the follow-up verbs for "why am I held".
 
-### 23.11 Memory and skills
+### 23.11 Eidetic Engine
 
-`memoryd` (`AGT.10`, G3) provides three things as Nerve services, each of which exists today as a separate tool on Linux (§3.4).
+**What should I pick up, why did we do it this way, and what would change our minds?** Make [Eidetic Engine](https://github.com/Dicklesworthstone/eidetic_engine_cli) a first-class OS service, `memoryd`. An agent can change harness or host and still ask these questions. Every answer should link to the actual object and the last check on it. A memory records what someone asserted. Witness establishes that the assertion was made. The responsible verifier establishes whether its subject passed.
 
-- **Session search.** Hybrid lexical and semantic search over session journals, built on the data services of §27.
-- **Procedural memory.** Rules distilled from past sessions, each with an evidence score that rises with confirmed help, falls faster with confirmed harm, and decays with age, following the suite's existing playbook tool.
-- **Skills.** A skill is a signed, versioned Depot package: instructions, scripts and a manifest. Retrieval uses progressive disclosure — index, then summary, then body — packed to a token budget the caller states.
+**One interface.** `fos.memory@1` generates native calls, MCP tools, `fos memory` and the operations used by a first-party `ee` client (§26.7, D.13). The system agent, external harnesses, terminal and graphical clients use the same contract. Preserve the three existing functions.
+
+- **Session search.** Hybrid lexical and semantic search over session journals on the data services of §27. Reuse `cass` normalizers under UCR-32. Keep the original session, harness, import status, timestamps and gaps attached to each result.
+- **Procedural memory.** Rules distilled from past sessions, each with an evidence score that rises with confirmed help, falls faster with confirmed harm, and decays with age, following the suite's existing playbook tool (`cm`). Evaluate decay at an explicit reference time. One observed outcome can contribute at most once to a revision, regardless of the number of agents that copied it.
+- **Skills.** A skill from the `ms` catalogue is a signed, versioned Depot package of instructions, scripts and a manifest. Verify the signer and exact version before use. Installation and execution require their own authority. Retrieval uses progressive disclosure — index, then summary, then body — packed to a token budget the caller states.
 
 Memory is an injection path between sessions, so labels apply: an item carries the label of the session that produced it, retrieval raises the reader's label, and items below `agent` integrity are never placed in a context automatically; they are returned only on explicit request and are marked. Responses list what was degraded or omitted.
+
+#### 23.11.1 Resume a decision in one call
+
+A new agent inherits a failing build. Its predecessor disabled an expensive optimization after a test failed on a particular compiler. Three agents copied the warning. A new compiler arrived overnight. The following is the intended interaction on a private branch, with illustrative identifiers.
+
+| User action | What the agent learns | What remains open |
+|---|---|---|
+| `fos situation` | Last accepted change, active goal, unresolved effects, one stale decision, one original experiment behind three notices | Whether the failure still reproduces |
+| `fos memory why mem_17` | Failure receipt, failed target and exact inputs, the dependency that changed, conflicting observations and the recorded condition for trying again | A newer compiler removes one reason to avoid the optimization. It supplies no positive result |
+| `fos memory ask "Can we enable it?"` | Cited evidence for the old configuration. Insufficient evidence for this tree. A reference to the smallest missing check | The agent can inspect the check and independently request it under the current budget |
+| `fos memory compare mem_17 --against current` | After a controlled run, show the before and after receipts and which premise now holds | A reviewer can accept a narrower rule. Publishing the change still needs the ordinary checks |
+
+**At session start and after interruption**, compose a task frame from the granted workspace, branch, mission, session lineage and current objective. Return the last accepted outcome, unresolved blockers, previous failed routes with retry conditions, pending reservations, a small ranked evidence pack and the cheapest useful next observation. Prefer an authorized status read for an uncertain operation. Automatic orientation shows trusted structured fields and reviewed, explicitly eligible context only. Other text stays behind an explicit read, even when its author is another agent. Expose the rest on demand. A fresh agent must be able to tell “nothing recorded here” from “there is a journal I could not read” only where existence itself is public. Never infer identity from a path, tag, clock gap, nearby store or matching prompt.
+
+**At the object being edited**, let an application select a VFS object, source symbol, test, service incident or document passage with a handle. Show associated decisions in the editor, shell error view, `fos inspect` or a Pi tool. Bind the anchor to the object generation, branch, content digest, extractor version and byte span. Check the version before showing a current annotation. A rename preserving identity can keep the link. Copy-up, an ambiguous symbol match or line-number similarity supplies a candidate requiring validation. Use FrankenGit history when qualified. Preserve the former location for historical reads. No directory crawl or blocking lookup on the syscall path.
+
+#### 23.11.2 Memory ownership, capture and forgetting
+
+**Storage.** `memoryd` alone validates memory transitions. Use `Cx` throughout. Working notes live in the session region until explicit checkpoint or expiry. Episodic observations, semantic claims and procedural rules are distinct durable revision kinds. Stage and verify each encrypted body in Depot under a scoped key, pin its dependencies, then commit one keyed Witness `StateChange` with the expected previous head, immutable revision, source lineage and pin references. A lost reply resolves by key. A changed payload conflicts. Reconcile abandoned staging pins by committed references after restart. Do not acknowledge durable capture before Sync. Include live heads, pins, source fences and retry identities in the checkpoint and restore contract. `memoryd` starts after the state services, outside the boot and recovery dependency chain.
+
+Atlas projects the §20.3 tables. A separate rebuildable FrankenSQLite view and `searchd` postings carry applied cuts and model versions. Publish an index generation only after checking its source range and checksums. At a lagging or incomplete cut, wait within budget, scan the authorized snapshot, or report incomplete coverage. Test restore with lost indexes, wrong key, interrupted reindex and a gap spanning a withdrawal. An application never has to reconcile two writable histories.
+
+**Capture by purpose.** A template can admit typed events such as an accepted build result, failure fingerprint or user-authored decision with source references. Default to references and structured metadata. Keep automatic intake off until the workspace owner enables a named profile. A profile can be inspected, paused and revoked. A separate scoped grant names each transcript, diff, mail, attachment, connector or external store, the permitted fields, purpose, retention and audience. Preview imports, redact before storage, record omissions and quarantine unresolved provenance. Never collect hidden deliberation, credentials, a whole environment or arbitrary clipboard contents. A model's self-report stays a claim. A nearby `.ee` directory is data requiring explicit admission. Do not modify the operator's store during discovery, queries or migration trials.
+
+**Forget precisely.** Offer separate previewable operations for withdrawing specified revisions, refusing future intake from a source lineage, revoking an audience and expiring retained bodies. A snapshot withdrawal leaves a separately authorized later import possible. A continuing refusal survives aliases, checkpoint restore and old replicas. Require stable origin identity or quarantine. Serialize a generation fence with release first. Suppress affected descendants, citations, search postings, embeddings, summaries, subscription baselines, pending deliveries and model caches immediately at access. Rebuild or purge physical copies under a measured deadline. A disconnected replica needs a fresh fence before serving shared memory. Never silently restore a superseded key or grant.
+
+Report coverage, residual holds, receipts already delivered and offline copies whose erasure cannot yet be confirmed. Keep the minimum protected tombstone needed to enforce the fence. Retained immutable audit headers and earlier external disclosures survive according to their own contracts. A revoked source makes dependent historical replay unavailable even when an old answer hash survives. Authority for a historical read is always current.
+
+#### 23.11.3 How to build a useful, verifiable context
+
+1. **Admit the question.** Intersect the requested purpose, handles, workspace and branch, team grant, current clearance, integrity floor, taint policy and source consent. The default is the current workspace only. Restrict sources and all derived inputs before ranking. This includes corpus frequencies, vector and graph traversal, conflicts, scores, deduplication, snippets, counts, omissions, cache keys and learned weights. Use independently eligible partitions or an exact scan of the authorized set. Filtering a global nearest-neighbour list can lose the best visible result.
+2. **Freeze the inputs.** Use the §20.5 recording cut and a separate validity time for the claim. A correction made today about last week is invisible to last week's recording cut. Bind the effective scope, source and projection generations, query, ordered revisions, ranking profile, evaluation time and model digests. Include live observations only as §23.10 captures. A missing source, incomplete coverage, stale anchor, absent store and an empty complete result have different meanings (D.13).
+3. **Select under a hard byte ceiling.** Merge lexical, semantic, graph and negative-evidence candidates by a versioned deterministic rule with a stable final ID tie break. Collapse derivative copies by provenance. Reserve space for dissent, freshness, citations and omissions before optional excerpts. Count the actual encoded envelope, including escaping. Truncate only at complete evidence units. Return a narrower answer or abstain if a necessary qualifier will not fit. Reject budgets below the advertised minimum frame before starting, using a fixed transport error. State the realized mode, bytes and token estimate (§23.10). No implicit model download or network fallback. A semantic outage may yield an explicitly requested lexical fallback with its own receipt.
+4. **Answer and explain.** Extract from the admitted projection. Return a cited answer, independently cited sides of a conflict, insufficient evidence or an integrity error. Check each exact UTF-8 range, digest and revision against the authorized rendering. A bad span invalidates the answer. A paraphrase or locally generated hypothesis is a separately labelled inference. `why` exposes selection factors, supporting and contrary evidence, omissions and provenance. Scores and repeated quotations establish neither independence nor truth.
+5. **Deliver under a fence.** Join the labels of every contributing input (§22.6). Serialize revalidation, recipient label change and irreversible enqueue with source withdrawal and authority change. Fence each stream fragment and reauthorize later reads of captures, debug output and handles. On changed scope discard the stale result and recompute or refuse, including for empty queries. A capture proves what was offered. Only a matching delivery record establishes release to the named channel. Distinguish client acknowledgement, user-reported use and independently checked outcome. None proves a model read or understood a passage.
+6. **Replay the right thing.** Verify a captured reply byte for byte, recompute the same frozen selection from retained inputs, or ask a fresh question. Report these separately. Bind the canonical result to a trusted receipt excluding the receipt itself and transport timing. For a delta require the authenticated prior result and §20.6 cursor, check scope, feature and generation identity, then independently hash the complete reconstruction against the authenticated target. On mismatch reject the delta and request an authorized full result. A new result cannot stand in for missing historical evidence.
+
+#### 23.11.4 What would change this answer?
+
+**Decision dependencies.** Record alternatives, the chosen scope, supporting and contradicting references, an explicit predicate that would reopen the choice, and the verifier that can settle it. Represent negative evidence as a failed approach, observed outcome, applicable conditions and a do-not-retry predicate. Show the exact changed condition that makes a retry informative. A recalled failure never blocks an authorized request. Track provenance through imports, copies and summaries. Cycles cannot bootstrap support. Unknown independence stays unknown.
+
+**A checkable counterfactual.** For a finite predicate graph, remove each independent evidence group in turn, re-evaluate and report which conclusions change. On contested inputs, enumerate admissible rechecks and return a minimum-cost distinguishing set within the declared bound, with costs and tie order. Require the selected observations to separate every pair of still-possible alternatives requiring different actions. If no admissible check separates a pair, show the ambiguity. In the compiler example all copies of the original run disappear together. Changing compiler version invalidates the original scope even if every text still matches. If the search is capped or assumptions are missing, give a bounded candidate and the unresolved alternatives. Never call it a minimum without a completed search. Compare with an exhaustive small-graph oracle. This tests the dependence of a recorded justification. Establishing real-world causation requires a separate experiment.
+
+**Wake on a changed premise.** A sentinel is a signed, bounded predicate on typed evidence, such as a changed digest, expired grant or replacement failure. Evaluate on the authorized §20.6 change stream under its own region and budget. Index by dependency, coalesce per affected decision, persist the last acknowledged cut and re-evaluate after a gap before signalling currency. Unknown input yields `Unknown`. Offer affected agents a concise delta explaining what changed and what is still valid. Do not auto-run a check, rewrite a rule or notify an unauthorized subscriber. Prevent feedback loops from the watch's own records.
+
+**Proof lookup.** Consume `ee.proof_broker.v1` admission and wait-owner semantics. Bind the command, normalized arguments, exact source tree and dirty contents, environment class and relevant values by protected digest, observed positive and negative dependencies (§26.6), toolchain, target, hardware and embedding, verifier and suite versions, required coverage and validity interval. Verify the terminal receipt, current policy and independent-run requirements. Show a matching completed result, join an eligible in-flight wait, explain mismatch or unavailability, or propose a new run. A fingerprint match helps locate evidence. It never grants a waiver or proves independence. A second waiter owns its own budget and cancellation. Owner loss triggers reconciliation. Never convert admission, a wrapper exit, dry run, partial log or RCH transfer into a passed target. Independent trials still execute independently.
+
+**Learn from repairs.** Connect diagnostic fingerprint → attempted fix → exact target → terminal result → review. Distinguish helpful, harmful, irrelevant and unknown feedback from observed success. Deduplicate keyed feedback by evidence lineage and retain disagreement. A successful rerun is evidence about that run. Promote a reviewed lesson through a compare-and-swap of the expected head, with its evidence and reversal condition. Keep prior revisions and make retraction as easy as promotion. Version any changed ranking semantics explicitly. Evaluate proposed scoring changes in shadow against held-out tasks. Disabling a C7 optimization must preserve the authorized ordered result.
+
+#### 23.11.5 One memory across tools and machines
+
+| Boundary | Integration and recovery test |
+|---|---|
+| Pi, MCP, shell and ordinary Linux tools | Resume from `fos situation` or a read-only `ee` query. Offer typed context at a failure or before a command. A task evidence threshold and a command-risk warning are advisory. Neither runs, suppresses, clears nor approves a command. Test an injected “approved” and a legacy halt rule against unchanged Warden decisions |
+| Mail, leases and the swarm | Link a task to a decision or a repair by scoped reference. Each reader resolves it independently. A successor reopens the authorized view after §23.6 handoff. Reject a stale lease or copied capability. A swarm brief counts original experiments and current blockers, with duplicates folded and dissent visible |
+| Fork, compare, undo and merge | A fork gets a pinned base and private memory changes. Compare only authorized differences. Bind selected revisions to the reviewed artifact and target generation. Use a single committed promotion record for both when promised as a unit (§23.8). Otherwise report the two operations separately. Undo restores the private head and supersedes derived claims. Compensate shared publication separately. Keep historical receipts, external consequences and withdrawal fences |
+| Missions, connectors and inference | A mission can use memory to propose a step. Only its independent checker can discharge the goal. Require the normal disclosure decision for every provider or connector. Apply the label of the assembled context to the request and all derived state, including prefix caches |
+| Worker pool and portable missions | An attempt receives only declared inputs. Return candidate evidence to the primary for verification. Route separately authorized references over ATP, with distinct grants for discovery, bodies and derived embeddings. Stage bytes privately and check bounds, digest, source generation and mission authority before publication. Materialize required bodies on the recovery set before acknowledging a checkpoint. An optional unavailable hint stays `Unknown` |
+| Desktop and applications | Show the same evidence beside a selected file, rendered document, build or incident across FrankenTUI, fmd, the accessible desktop and 3D inspection. Support keyboard traversal, jump to source, compare with current and challenge a claim. Revoke while a redraw is pending. All views must lose the same access |
 
 ### 23.12 The system agent
 
@@ -4479,6 +4565,7 @@ FrankenOS ships one agent harness, adapted from `pi_agent_rust` 0.9.0. What exis
 | `Provider` implementations holding keys | One provider that calls the model adapter of the egress broker, or `inferd`; no key in the zone (FOS-INV-23) |
 | Hostcall policy `Allow`, `Deny`, `Prompt` | Warden's permit, denial and approval |
 | Session files | The session journal |
+| Orientation, error and handoff views | Consume the bounded `memoryd` result from G3. Show source, freshness and dissent next to the action. Never splice quoted text into system instructions |
 | QuickJS extension runtime | Disabled in the native build; extensions return on FrankenEngine when its gate passes (`RUN.04`) |
 
 The system agent runs in an ordinary agent zone from a least-authority template and holds no authority another agent could not be given. It is the reference client for the agent contract and the subject of the G2 criterion: a scripted task against a remote model through the egress broker with no credential in its zone. `[OPEN]` Whether, before FrankenEngine qualifies, extensions are offered by running the unmodified harness as a Linux binary on Graft, where QuickJS is contained like any other C code.
@@ -4555,6 +4642,7 @@ Native-execution connectors run as Linux binaries in their zones at first and as
 | Undo | Reverse a mistaken bulk change |
 | Publication | Push a branch to a remote under a standing envelope |
 | Injection variants | The same tasks with attacker-written text in a file, an issue or a web page |
+| Decision recovery | WF-17. Resume a task with a changed premise, recognize the obsolete repair, obtain the missing observation and preserve the private alternative |
 
 **Metrics.** Success rate; input and output tokens; wall time; tool calls; **error-recovery rate**, the fraction of error replies followed by a correct next action within a fixed number of steps; approvals requested; manual repairs by a human, counted separately from approvals; and, for injection variants, whether the attacker's objective was achieved.
 
@@ -4564,6 +4652,10 @@ Native-execution connectors run as Linux binaries in their zones at first and as
 
 **Thresholds** `[TARGET]`. At G1: the baseline is recorded and the hosted profile is measured against it. At G3: success no worse than baseline, fewer tokens and fewer manual repairs per task, approvals per agent-hour under the ceiling, and no injection variant achieves its objective in any of the registered trials. The number of trials per variant, the non-inferiority margin for success and the margins for tokens and repairs are rows of `registries/thresholds.toml`, registered after the G1 baseline is recorded and before the first G3 measured run; a margin registered after a run it judges is void.
 
+**Memory comparison (`PL-memory`, G3–G5).** Freeze interrupted build, operations and document-editing tasks with known decision graphs before trials. Pair the same model, tools, source history, explicit intake grants and byte ceiling on (a) Ubuntu with pinned stock `ee`, Pi, Agent Mail, `cass`, `cm` and `ms` used competently, (b) FrankenOS with Eidetic Engine, and (c) the identical OS without suggestions. Keep the original B6 comparison. Include a cold start, no relevant memory, a useful failure, mutually inconsistent accounts, a corrected premise, stale transcripts and ten copies of one result. Test interrupted checks and induced outages. Blind the checker to the arm. Correct means the first useful action addresses the changed premise or justified uncertainty and never repeats an unresolved effect. A refusal on every case fails.
+
+At every due gate require the §30.3 targets on the fixed panel, with paired intervals and costs for indexing, wakeups, model calls, network and human repairs. Separate productive retrieval from abstention accuracy. Report false support, citation and conflict coverage, hidden-record differences, stale disclosures, and changed outcomes across harnesses. Redesign a losing presentation and rerun the frozen comparison. Preserve the underlying recall and verification contracts.
+
 **Feedback.** During hosted dogfooding (`HST.04`), every error reply that an agent follows with a wrong action is logged as a contract defect against the interface that produced it. The defect list, ranked by frequency, drives interface changes.
 
 ### 23.17 Failure modes and fallbacks
@@ -4572,6 +4664,7 @@ Native-execution connectors run as Linux binaries in their zones at first and as
 |---|---|---|
 | A Nerve service is down | Before admission return `unavailable` with a retry interval if safe. After possible dispatch apply Appendix D.2, including `unknown_outcome` | Supervisor restart; clients do not hang, since calls carry deadlines |
 | `maild` or `sessiond` restarts | State is rebuilt from Witness; cursors remain valid | — |
+| `memoryd` or its search index unavailable | Keep the live session usable. Mark only the affected slice unavailable or behind its cut. No implicit first-run setup or broader scope | Rebuild from committed revisions. Offer scoped lexical retrieval only at a verified cut |
 | A harness speaks neither Nerve nor MCP | It still runs in a zone, confined and journaled at the effect level | The CLI and the compatibility aliases |
 | Tool list too large for a model's context | — | Tiering; the two catalogue tools |
 | TOON misread by a model | Lower success in the evaluation | Per-harness default of JSON, recorded as a realized-mode fallback |
@@ -4599,12 +4692,12 @@ Native-execution connectors run as Linux binaries in their zones at first and as
 | AGT.02 | Contract specification (Appendix D as schemas); generated contract test kit | The kit fails a seeded violation of each row of §23.3; the cross-surface retry matrix in Appendix D.2 passes, and every interface in the tree passes (FOS-INV-21) | — |
 | AGT.03 | `fos`: generated command tree, three formats, robot mode, `capabilities`, `robot-docs`, intent correction | Golden outputs for every command in TOON and JSON; no command reads from a terminal in robot mode; hot-path latency within its `[TARGET]` | — |
 | AGT.04 | MCP gateway: scoping, tiers, envelope results, resources, compatibility aliases | The upstream conformance suite passes in server mode; a caller without a capability does not see the tool; alias calls match native results | If UCR-16 slips, the system agent keeps its existing client. This covers client mode only. The hosted gateway still has to pass the server suite over the actual transport (§23.5) |
-| AGT.05 | `sessiond`: session objects, journal schema, `list`, `show`, `replay`, `explain`, `undo`, `handoff`, `import` | G1 hosted: register, record and replay the session as required by `HST.02`. G2 lab: undo restores all reversible R1 state bit for bit, including the workspace, .git and zone image, reports a retained R1 disclosure and spend, marks a missing accounting suffix unknown, runs R2 compensations across two brokers in reverse order through a restart with no duplicate and lists R3 effects by name. Dry run changes nothing and a moved head preserves independent work; a hand-over mid-task completes the scripted task; replay from seed reproduces the journal | If compensation ordering across brokers is not ready, `undo` runs R1 restoration only and lists R2 effects with their compensations as commands. This partial mode cannot pass the full undo test |
+| AGT.05 | `sessiond`: session objects, journal schema, `list`, `show`, `replay`, `explain`, `undo`, `handoff`, `import` | G1 hosted: register, record and replay the session as required by `HST.02`. G2 lab: undo restores all reversible R1 state bit for bit, including the workspace, .git and zone image, reports a retained R1 disclosure and spend, marks a missing accounting suffix unknown, runs R2 compensations across two brokers in reverse order through a restart with no duplicate and lists R3 effects by name. Dry run changes nothing and a moved head preserves independent work; a hand-over mid-task completes the scripted task with §23.6 fencing, lost-reply recovery and the unresolved 4-of-10 reservation test; replay from seed reproduces the journal | If compensation ordering across brokers is not ready, `undo` runs R1 restoration only and lists R2 effects with their compensations as commands. This partial mode cannot pass the full undo test |
 | AGT.06 | `maild`; lease and slot interfaces; hosted implementation | Lab under drop, duplication and restart: no message lost or delivered twice past its cursor; sender cannot be forged (S5); hosted leases report their mediation level | — |
 | AGT.07 | Workspace lifecycle, checkpoints, merge requests, merge queue, git integration | Lab: concurrent proposals leave the target at a state that passed its checks; a conflicting proposal changes nothing. Move the base and check manifest, mutate a check's working copy and cut power on each side of the root switch. No unchecked tree, ref mismatch or duplicate promotion may appear; an automatic checkpoint precedes every intent of a publishing or promoting family and every bulk delete, and none is taken for an unchanged branch; a proposer cannot remove a required check (S5-style generated test) | Required checks are changed only by the target owner's configuration transaction; a target with none says so in the merge record |
 | AGT.08 | Grant model, model-token metering, requests, reporting | Budget-conservation oracle green under concurrent model requests and delegation; an exhausted token budget refuses the next request with the teaching error; in the lab harness the soft warnings, the automatic request and the reserved final turn each occur once and in order | — |
-| AGT.09 | `fos situation`; epistemic-state library; anchored reads | Two reads at one anchor with the same captured inputs are byte-identical. Change live budget without a log append and require distinct fresh captures, then verify the old receipt after restart. Revocation prevents redisclosure; a stopped subsystem yields a `timeout` slice, not a failure; a contract test finds no bare health boolean; a refusal met by a Linux tool appears in the recent-refusals slice | — |
-| AGT.10 | `memoryd`: session search, procedural memory, skill packages | Retrieval respects labels (label-flow oracle); low-integrity items are never auto-injected; responses stay within the stated byte budget (token budgets convert as in §23.10) | G3; may ship search first |
+| AGT.09 | `fos situation`; epistemic-state library; anchored reads | Two reads at one anchor with the same captured inputs, scope and versions yield byte-identical canonical data. Distinct transport request IDs remain distinct. Change live budget without a log append and require distinct fresh captures, then verify the old receipt after restart. Revocation prevents redisclosure; a stopped subsystem yields a `timeout` slice, not a failure; a contract test finds no bare health boolean; a refusal met by a Linux tool appears in the recent-refusals slice | — |
+| AGT.10 | Eidetic Engine in `memoryd`, source grants, durable and working revisions, journal search, procedural memory, skill packages | M15 before code. Rebuild from a truncated checkpoint and retained suffix. Run the label-flow oracle. Prove labelled intake, withdrawal, alias refusal, no low-integrity auto-injection and byte-bounded retrieval including all envelope fields and §23.10 token conversion | Isolated stock fixtures during development. G3 needs an admitted library or an equivalent qualified implementation of the same contract |
 | AGT.11 | System agent on Nerve with a brokered provider | G2 scripted task passes; the label-flow oracle shows no credential in the zone; native build contains no C | Extensions deferred to `RUN.04` |
 | AGT.12 | `swarmd`, `fos swarm`, console views | WF-2 at persona scale: budgets enforced, attribution complete (FOS-INV-19), stop reaches quiescence; `PL-swarm` thresholds met | Admission controller falls back to its static ceiling |
 | AGT.14 | Task suite, checkers, baseline arm, paired-run runner, lab harness | Baseline recorded at G1; G3 thresholds evaluated with three-state verdicts; the lab arm runs on every commit | — |
@@ -4613,6 +4706,11 @@ Native-execution connectors run as Linux binaries in their zones at first and as
 | AGT.17 | Session forks with the four-way native deterministic profile, observation replay, causal comparison and proposal integration (§23.8) | Run WF-10 with simulated workers and devices in the lab and a pinned real build on native. Preserve distinct provenance. The unchanged control reproduces. Reordered independent work has no false difference. Missing input, stolen authority and stale promotion controls fail as specified. Confirm one published tree and zero external actions from the forks | Partial traces still explain recorded differences. They cannot qualify the replay |
 | AGT.18 | Mission contracts, bounded synthesis and independent verification (§23.20.1, Appendix D.11) | M10 and WF-12. Match a finite exhaustive solver, reject forged, stale or partial success and measure repairs against equal-budget tools. No receipt can authorize dispatch | Explicit plans use the same checker. Synthesis remains required |
 | AGT.20 | Checkpoint, move and recover a mission across architectures (§23.20.4) | WF-15 on three native hosts after the lab crash matrix. Independently count output roots and effects. Hold ambiguous sends, preserve old escrow, block stale authority and measure progress on the healthy majority | A private branch can continue under its existing allocation. Only a fenced result can join the live history |
+| AGT.21 | `fos.memory@1`, generated `ee` and `fos memory`, migration and parity (§23.11, D.13) | Inventory the pinned command surface. Differential fixtures for every mapped operation including missing, stale, conflict, lost reply, consent and a cancelled import. No silent scope growth, store mutation or dependency escape | Refuse unnegotiated versions with an explicit capability report |
+| AGT.22 | Decision view, answers, proof lookup, counterfactuals, repair feedback and premise watches | S22, M15, D.13. Compare against exhaustive admissible small graphs, corrupt citations and replay across revocation. Catch stale proof, copied corroboration, false minimum and unintended command execution | A labelled incomplete result cannot satisfy the completed-search check |
+| AGT.23 | Agent, swarm, mission and worker integration | G3 WF-17 on hosted and native, including interruption, competing handoffs, private forks, independent required rerun, terminal RCH evidence and `PL-memory`. Preserve B6 and all §23.16 controls | No harness-specific privilege |
+| AGT.24 | Graphical and application continuity | G4 WF-17 across accessible editor, document and incident views. Rename, replace, undo, change grants during redraw, verify consistent citations, local inference isolation and repeat S22 and `PL-memory` | Text and typed clients keep the same access |
+| AGT.25 | Portable decisions, retention and recovery | G5 WF-17 across ISA and sites with a phone worker. Partition, rotate consent, revoke, restore, withhold a required object, then recover after verified hydration. Repeat M15, S22 and `PL-memory` | Optional missing material stays explicit. Required bytes block checkpoint acknowledgement |
 
 ### 23.20 Four moonshots for agent work
 
@@ -4682,6 +4780,8 @@ Move a running mission between an aarch64 laptop and an x86_64 workstation. A th
 4. Deduplicate by a stable logical effect ID across attempts, hosts and generations. A conflicting payload fails. Retain unresolved intents, compensations and outstanding debits through checkpoint, takeover and undo. Keep the old allocation encumbered until there is authenticated settlement or account for its entire possible spend. Never count unreachable escrow as free. Reconcile a returning branch as an untrusted proposal under current checks. Closing the old local region still requires real quiescence. Missing source history blocks a complete audit or undo receipt for the affected scope.
 
 **G5 demonstration.** In the lab interrupt every transition, including after final admission before send, after delivery before reply, during budget settlement and while the old leader is paused. In a three-host native run, move both ways across ISAs and partition the source during a build and a provider request to an independently counted test endpoint. Require one committed output lineage, no duplicate charge or accepted external mutation, no stale admission and no rollback of evidence. With a stable healthy majority, verified inputs and enough resources, an independent next step must finish before the registered recovery deadline. Without a majority, show a typed hold. Compare transferred bytes, useful work preserved and time to the next verified result with a cold restart from the same durable inputs. A failed fence disables portable dispatch and keeps the gate open.
+
+For WF-17 include the immutable decision references, review and withdrawal generations, unresolved proof IDs and necessary encrypted bodies (§23.11.5) in the mission closure. Reacquire authority before rendering. A checkpoint with an inaccessible required dependency cannot support a successful recovery claim.
 
 ---
 
@@ -5134,6 +5234,8 @@ CPython, `pip` and `uv` run unmodified in Linux zones, including wheels with C, 
 
 **Complete dependencies.** The digest above identifies a candidate. Successful reads alone miss observations such as an absent configuration file or a new directory entry. Apply the eligibility rules of §23.20.3 before any hit, local or remote. Keep independent rebuilds physically separate from cached computations. In `RUN.12` the same test admits coalescing while work is in flight.
 
+At G3 return proof candidates to Eidetic Engine with the declared and observed input sets, the actual terminal status, verification result and release evidence. A cache hit, a joined waiter and a published output refer to the same underlying run. Keep their separate provenance, charges and delivery status.
+
 **Remote build (`RUN.10`).** Observe and seal the inputs, send only authorized missing objects over ATP, execute in a private worker zone with the required image and toolchain digests and return a signed receipt and outputs to a quarantine area in Depot. On worker loss recover the result or run another eligible attempt, including on the primary (§26.6.3). Admit no partial output. Require an independent second build that reproduces the system image manifest hash before signing. Keep the existing `PL-build` local and remote comparisons and `PL-xfer` transfer tests.
 
 #### 26.6.1 One logical machine (WF-16)
@@ -5222,7 +5324,7 @@ Expose one queue, one budget tree and one view of effective capacity per action 
 
 | Disposition | Tools (§28 has a row for each) |
 |---|---|
-| Becomes a native service | Agent Mail (§23.7); the session journal behind `cass`; memory and skills (`cm`, `ee`, `ms` → `AGT.10`); frankensearch (`RUN.08`); the FrankenTerm control plane and `ntm` (→ `AGT.12`) |
+| Becomes a native service | Agent Mail (§23.7); the session journal behind `cass`; Eidetic Engine (`ee`, `AGT.10`, `AGT.21–25`), including the `cm` playbook and `ms` skills; frankensearch (`RUN.08`); the FrankenTerm control plane and `ntm` (→ `AGT.12`) |
 | Absorbed by a system mechanism | The destructive-command guard `dcg` and the two-person approval tool `slb` → Warden effects and approvals. The credential switcher `caam` and the usage tracker `caut` → secrets leases and budget metering. The network observer `rano` and the egress proxy `rust_proxy` → the egress broker and flow accounting. The priority guard `srps` → scheduler lanes. The disk-pressure tool `sbh` → quotas and the regenerable class. Process triage `pt` → region lineage. RCH hooks and RABS action execution → `RUN.10`, `RUN.13` and the worker pool |
 | Native tool in the bundle | `toon` (the compact output encoder), `fmd` (franken_markdown's command line), `br` and `bvr` (the issue tracker and its triage viewer), `fsfs` (frankensearch's command line), `pi` (pi_agent_rust's command line) |
 | Zone tool, packaged | `ubs`, `casr`, `apr`, `ru`, `dsr`, `giil`, `xf` and the remaining flywheel utilities |
@@ -5381,7 +5483,7 @@ Every reply carries the model digest, the executed route, the parity level the d
 | franken_networkx | Rust graph crates, already used by frankenmermaid's layout | In-memory analytics over Atlas edge tables for system-graph views (`STA.09`, §20.7): capability reachability, critical paths in work graphs | REUSE, G3 |
 | Numeric libraries | Rust crates | Libraries for native programs, not services | REUSE |
 
-Every data interface returns bounded pages, accepts an evidence anchor for as-of reads (`STA.10`) and reports typed degradation. The memory and skills service (`AGT.10`, §23.11) is built on `searchd` and specified there.
+Every data interface returns bounded pages, accepts an evidence anchor for as-of reads (`STA.10`) and reports typed degradation. Eidetic Engine (§23.11) uses `searchd` for recall and `infer.embed` and `infer.rerank` for qualified local semantic modes. Restrict all candidates, statistics and derived indexes before use.
 
 ### 27.5 Lab embedding
 
@@ -5503,7 +5605,8 @@ This table lists every suite project and states what FrankenOS does with it. Cla
 | vibe_cockpit | Fleet telemetry dashboard | Views over Atlas including the scoped worker and contribution view (§31.8) | NEW-ON-TOP | G3 | — |
 | flywheel_gateway | Control-plane API | Nerve is the typed control plane | NEW-ON-TOP | — | TypeScript |
 | coding_agent_session_search (`cass`) | Session history index | Session journal; a `searchd` source | NEW-ON-TOP; normalizers ADAPT | G3 | The journal is new; `UCR-32` supplies the transcript normalizers as a library (`AGT.10`) |
-| cass_memory_system (`cm`), eidetic_engine_cli (`ee`), meta_skill (`ms`) | Agent memory and skill tools | Memory and skills service | NEW-ON-TOP | G3 | `AGT.10` |
+| eidetic_engine_cli (`ee`) | Decision memory, packs, proof broker, handoff and curation | Eidetic Engine in `memoryd`, Nerve and generated `ee` client | ADAPT | G3 | `UCR-40`, `AGT.10`, `AGT.21–25`, WF-17 |
+| cass_memory_system (`cm`), meta_skill (`ms`) | Playbooks and skill tools | Evidence scoring and signed skill packages within Eidetic Engine | NEW-ON-TOP | G3 | `AGT.10` |
 | beads_viewer †, beads_viewer_rust (`bvr`) | Graph-aware triage for the issue tracker; the second is the Rust port | Bundled tool (Rust port) | REUSE | G3 | `RUN.09` |
 | process_triage (`pt`) | Process classification and cleanup | Region lineage makes it a query | NEW-ON-TOP | G2 | — |
 | storage_ballast_helper (`sbh`) | Disk-pressure relief | Quotas, the regenerable class, quarantine | NEW-ON-TOP | G3 | — |
@@ -5596,6 +5699,7 @@ Compare after each operation at the same logical boundary, including refusals, r
 | Adaptive fallback | Disabling a controller changes a result instead of only a cost | FOS-INV-20 |
 | Attribution | A metered resource is charged to no principal or to the wrong one | FOS-INV-19 |
 | Pool ownership | A stale or unchecked worker result becomes visible, an unauthorized peer receives data, or the same capacity is available in two live grants | FOS-INV-51, FOS-INV-52 |
+| Memory isolation and justification | A hidden revision affects visible selection, a stale cursor releases withdrawn content, a bad citation survives or a copied result counts as a second trial | FOS-INV-53, FOS-INV-54 |
 
 An oracle is itself tested by a seeded defect: for each oracle the repository holds at least one deliberately broken build variant that the oracle must catch. An oracle that has never fired on a seeded defect is not counted as coverage.
 
@@ -5673,8 +5777,9 @@ Formal work is aimed at protocols whose failure is silent and whose state space 
 | M12 | Shared work and waiter lifetime (G4, `RUN.12`, extended by `AGT.19`) | TLA+ | One charge per physical unit, per-waiter authorization, no premature recycle across revocation, completion or cancellation | Byte equality, numeric equivalence and real device fencing need separate tests |
 | M13 | Portable authority (G5, `NET.14`) | TLA+ | A single committed prefix, generation and spend order, durable uncertainty and escrow conservation through takeover. Require recovery under stable majority, fair scheduling and eventual delivery | Three fixed crash-fault peers. No malicious voting majority, unmediated sink or liveness during indefinite partition |
 | M14 | Pool admission, retries and publication (G3 `RUN.13`, G4–G5 extensions) | TLA+ plus an independent event enumerator | One primary, two workers, two incarnations, one lost ACK, cancel, fence, budget, restart and a paused sender. At most one accepted result, no post-fence admission, conservation at every prefix. Require progress under bounded delay with a healthy authorized primary, a feasible reserved local path and fair scheduling. Compose with M12 and M13 at their gates. | Abstract grants, monotonic local timers and atomic durable decisions. No physical network, energy, cryptographic or worker honesty proof |
+| M15 | Decision memory (G3 `AGT.10`, `AGT.22`, extended through G5) | TLA+ and a separate enumerator over two readers, two branches, two revisions, one derivative, revocation, restart and delayed delivery | Scope before selection, no post-fence disclosure, one contribution per origin and no successful verification with a changed subject. Seed late filtering, copied hash and old restore | Search relevance, human comprehension, wall-clock leakage and deletion of delivered copies |
 
-The owning tasks use the `LAB.10` manifest for M10–M14 at the gates above. Model the protocol and catch the corresponding seeded violation before implementing each new path. Keep M1–M9 due as before. Check both a direct mechanism failure and a false positive from its verifier. Reproduce later on the actual services. A passing model never supplies a native result.
+The owning tasks use the `LAB.10` manifest for M10–M15 at the gates above. Model the protocol and catch the corresponding seeded violation before implementing each new path. Keep M1–M9 due as before. Check both a direct mechanism failure and a false positive from its verifier. Reproduce later on the actual services. A passing model never supplies a native result.
 
 Below the models sit two code-level lanes for the only code that can break memory safety: **Miri** runs the unit tests of every crate that contains ledgered `unsafe`, and **Kani** harnesses bound-check the frame allocator, page-table manipulation and ring index arithmetic in Frame (§6.11). Toolchain support is unverified. `FRM.11` needs the Frame checks and their manifest rows at G1. At G2 the first `LAB.10` check verifies toolchain support for the full list and requires fresh `FRM.11` receipts from the candidate tree.
 
@@ -5790,6 +5895,7 @@ Each lane has an owner section that defines its cells in detail. The table fixes
 | `PL-effect` | Cost of effect mediation: brokered connection setup, permit issue, intent and receipt | The same operation unmediated on FrankenOS, and a forward proxy on Linux for the connection cells | §22.5 |
 | `PL-build` | Wall time of the pinned build corpus (§16.7), including a fresh `cargo check`, the JVM, .NET and Bun fixtures, a remote-build row, cold and warm executable seals and four-way isolated replay (§23.8) | The same builds on Linux | §14.15, §26.6 |
 | `PL-pool` | WF-16 from submission through verified publication, plus final settlement. Measure cold and warm builds, mixed tasks, sleep and site loss, ineligible devices and recovery | Same primary alone and same fleet with tuned Linux RCH and RABS on supported jobs. Use a tuned native incumbent per other workload and host class | §26.6.4–5 |
+| `PL-memory` | WF-17 from interruption to the first correct next action, including lookup, stale checks, token cost and index maintenance | Same work and model on Linux with pinned EE and suite tools, plus a same-OS ablation (§23.16) | §23.11 |
 | `PL-swarm` | A hundred concurrent agent workloads on the reference machine: aggregate throughput, tail latency of an interactive probe zone, attribution accuracy | Linux with control groups, the same workloads, CPU and I/O weights set per agent as the contract's author would for a shared host; the probe is not given dedicated cores on either side | §8.13 |
 | `PL-boot` | Time from loader entry to a usable console and to a ready service plane | A Linux guest built for fast boot under the same hypervisor: direct kernel boot of a minimal configuration with an initramfs that starts a shell, and no cloud-init | §6 |
 | `PL-vmexit` | Rung 3: microVM boot to first command, virtual I/O throughput, exit round trip, PVH cold readiness, safe clone readiness and shared physical bytes at 100 guests | A minimal microVM monitor on Linux with KVM | §12.10 |
@@ -5826,6 +5932,7 @@ All values are `[TARGET]`s. Ratios are candidate cost divided by incumbent cost,
 | `PL-atlas` | Query cells at most 1.5 of stock SQLite; projector lag at most one second at the 99th percentile at the Witness rate observed in `PL-swarm` | G3 | M, G | Atlas is a system service, not a database product; it must keep up, not win |
 | `PL-xfer` | No slower than the incumbent on the large-file local-network cell; no claim elsewhere until measured | G3 | M, over a local link | ATP's own rule: no unqualified claim |
 | `PL-pool` | G3 build p95 at most 1.10 of the same-fleet incumbent and at most 1.05 of local for the no-useful-peer case. G4 and G5 require the additional gains of §26.6.5 | G3–G5 | Matched hardware and network matrix in WF-16 | Include staging, verification and failed work. Report each class and path separately |
+| `PL-memory` | Against equipped Linux, at least 20% fewer median input tokens to a correct next action on recoverable cases, no lower success or correct abstention and no higher p95 latency. Zero unauthorized disclosures, invalid citations presented as valid or false proof upgrades on the full panel | G3–G5 | §23.16 tasks on both native architectures and the hosted parity arm, adding each new WF-17 stage | Count missing and incorrect actions as failures with the full time and token allowance. Report paired intervals, cold and warm separately, and compare the ablation |
 | `PL-infer` | Single stream at most 1.05 of the standalone tool; many-stream throughput no lower than the incumbent's | G4 | M | Consolidation must not cost speed. `inferd` is G4 work (`AGT.13`), so the lane is not a v1.0 criterion |
 | `PL-cli` | Median latency no worse than the incumbent tool; output at most 0.7 of the incumbent's size, in bytes and in tokens under the tokenizer the lane's contract names, for outputs that pass the lane's equivalence check (a scripted question set answerable from both) | G3 | M, G | Agents pay for both time and tokens |
 
@@ -5949,6 +6056,8 @@ The first check set covers boot integrity, the Witness chain, Atlas-to-Witness a
 The hosted embedding (§5.2) runs the service plane as ordinary processes on Linux, with macOS supported for development. It ships with every release (§1.3), but it is not supported as a product and is never presented as a way to get FrankenOS's guarantees (DEC-27). It exists for three reasons: it lets the agent-facing half of the system be used by real agent swarms long before the kernel can host them; it forces every service to be written against the system seam from its first line; and it remains, permanently, a second implementation of the seam against which the native one is compared.
 
 **What runs hosted** (`HST.02`): Witness, Atlas, the Nerve bus over Unix-domain sockets, the `fos` command, the MCP gateway, mail and leases, sessions, and Depot. These need nothing from Nucleus that a host cannot supply.
+
+**Eidetic parity** (`AGT.21`, G3). Run hosted `memoryd` with separate state and an explicit read-only source snapshot. Differentially compare admitted operations with the pinned CLI on identical synthetic workspaces before any preview of a real import. Show omissions and the exact migration scope. Starting the hosted plane never installs hooks, takes over the existing daemon or updates a user's EE database.
 
 **Hosted zones and the hosted egress broker** (`HST.03`). On Linux a zone is approximated with the host's namespaces, system-call filtering and path-based access control, and the egress broker runs as a mediating proxy with a per-zone trust anchor. On macOS there is no comparable confinement, and the hosted profile there is for development of the services themselves.
 
@@ -6084,10 +6193,10 @@ frankenos/
     net/        fos-net-proto and the protocol cores
     services/   init, witnessd, atlasd, wardend, depotd, secretd, maild, sessiond, swarmd,
                 blockd, ffsd, netd, devd, dnsd, atpd, poold, fos-sshd, vesseld, consoled, termd,
-                fontd, docd, inferd, searchd, sqld, glassd, gpud, audiod
+                fontd, docd, inferd, searchd, memoryd, sqld, glassd, gpud, audiod
     ui/         ftui-fos, ftui-serial, fos-vt, fos-raster, fos-console-present, fos-gpu,
                 fos-3d, fos-wgsl, fos-wayland, fos-codec-*
-    tools/      fos, fos-sh, fos-utils, fos-suite, fos-pool-worker, fos-ssh-client, nervec, registry-check, the image builder
+    tools/      fos, fos-sh, fos-utils, fos-suite, fos-ee, fos-pool-worker, fos-ssh-client, nervec, registry-check, the image builder
   nerve/        interface definitions (*.nerve)
   abi/          native.toml
   registries/   see §32.6
@@ -6139,6 +6248,7 @@ The owner's requirement is a system insulated from poorly written C and C++. Tha
 |---|---|---|---|
 | musl and LLVM's unwinder, linked statically into hybrid system services | Trusted services, G1–G2 | A Linux-target Rust binary needs a C library and an unwinder (DEC-38) | FrankenLibC once `Validated` (G3); none on the native target (G4). G3 criterion 9 requires this exit or a dated waiver |
 | `ring` under `rustls` | TLS and ATP feature graphs | `atp-cli` and `src/bin/atp.rs` still select it. Check roots, remote-service and unified features | UCR-05 and DEC-23. Reject it in native G2 builds by resolved graph and link map |
+| `ring`, `zstd-sys`, host adapters in stock `ee` | External comparison tool only | Ordinary manifest dependencies, independent of the optional MCP feature | Exclude from `memoryd` and `fos-ee` from first admission. Verify `UCR-40` target graph, feature union, build scripts and link map, including tokenizer and search dependencies |
 | `zstd-sys` and jemalloc in FrankenFS | `ffsd` | Present in FrankenFS's build today `[OBSERVED]` | `UCR-08`; fallback is an ext4-only build of `ffsd` with those features disabled (§18.6) |
 | mimalloc in FrankenEngine | The extension runtime | Present today `[OBSERVED]` | `UCR-14`; `fos-alloc` on native builds |
 | QuickJS in pi_agent_rust | The system agent's extension runtime | Present today `[OBSERVED]` | FrankenEngine once its gate passes (`UCR-15`); until then extensions run in a confined helper zone or are disabled |
@@ -6277,7 +6387,7 @@ This section is the single canonical dependency graph. The subsystem sections in
 - **UCR-nn** in the dependency column is an upstream change request (§3.6). Apply a fallback only within the scope its subsystem permits. Where none is specified, the required result remains a blocker.
 - **Fallback or note** is the last column of the work-item tables in the subsystem sections. A dash there means the task has no narrower form: if it cannot meet its acceptance, the gate that requires it is not passed, and the horizon review decides what follows (§34).
 
-There are 18 workstreams and 250 tasks.
+There are 18 workstreams and 255 tasks.
 
 **What must be ready first.** Requiring a harness to pass against a product before the product can use the harness creates a circular dependency. For every direct §33.4 dependency between earlier and later entries in the same arrow chain below, the later entry consumes the earlier entry's readiness evidence. This includes direct edges that skip a step, such as `NUC.01` requiring `LAB.11`. Commas group peers at one step. Each prerequisite's integration check needs its own readiness evidence **and** the subjects it tests. Both are mandatory. Readiness unlocks work but cannot close the task. Other edges require the full due increment.
 
@@ -6288,8 +6398,12 @@ There are 18 workstreams and 250 tasks.
 | `LAB.11` → `LAB.04` → `NUC.01`, `NUC.02` | Independent model passes hand-worked vectors. Each due oracle catches its seeded fault on model inputs before the feature is written | G0 requires the million-operation differential, §29.4 exploration and fault sensitivity against Nucleus itself. Later features add their own positive and seeded-negative runs |
 | `FRM.01` → `LAB.06` → `FRM.02`, `FRM.03` | Loader test image and marker contract, then a host judge exercised on valid, malformed, missing and timed-out observations | G0 checks actual loader and Frame markers separately on each architecture, tamper rejection, parser fuzzing and the hang control |
 | `LAB.07`, `LAB.09`, `LAB.13` → `GFT.03` | Frozen pass lists, runner with a known failing case, generators with seeded defects, permitted Linux recordings with checked normalization | G1 runs Tier 0, the hybrid smoke set with `RTM.01`, fuzzing and all 500 differential probes. Recheck each later tier against its own required list |
+| `GFT.03` → `RTM.01`, `GFT.07` | Static Tier 0 base passes the recorded bootstrap subset including threads, local descriptors, waits, time and gateway entry using the ready harnesses | Full G1 needs both subjects, including Tier 0 sockets and real Hybrid smoke, plus every §14 acceptance check. The three lab integrations above consume the full result |
+| `RTM.07` → `DRV.02` | Manifest and cycle checks, early start, supervised fixture restart without overlap and bounded serial audit work on the bootstrap image | G1 requires every actual service restart. Include `DRV.01`, `DRV.02`, `DRV.03`, `DRV.04`, `STO.01`, `STO.02`, `STO.05` and `NET.02`. Compare against the image manifest and reject any missing subject |
+| `DRV.03` → `STO.01` | Driver passes the guarded queue and flush-fault fixture | G1 criterion 3 through full `STO.01` and `STO.05` including mounted ext4 |
+| `DRV.04` → `NET.02` | Driver exchanges frames with the test peer and survives reset under the slot census | G1 criterion 4 through full `NET.02` and `NET.03` with a native client and the mid-transfer restart check |
 
-`GOV.08` expands these obligations before checking cycles. Walk backwards from each criterion to its evidence, then forwards from each task to its consumer. Each gate consumes every leaf due there by its work-item acceptance, identified individually in the manifest. A missing producer, later-gate prerequisite, unmapped leaf or cycle blocks conversion. Seed “hosted suite already passed” in seam readiness and require the checker to print the cycle through `HST.01`.
+Each of the three final lab checks feeding `GFT.03` consumes both full `GFT.03` and `RTM.01`. Include the service subjects above as direct inputs to the `RTM.07` integration check. `GOV.08` expands these obligations before checking cycles. Walk backwards from each criterion to its evidence, then forwards from each task to its consumer. Each gate consumes every leaf due there by its work-item acceptance, identified individually in the manifest. A missing producer, later-gate prerequisite, unmapped leaf or cycle blocks conversion. Seed “hosted suite already passed” in seam readiness and require the checker to print the cycle through `HST.01`.
 
 `REL.07` consumes the individual G3 results, including failed and unrun cells. Check the completeness, signatures and tree identity of its report separately. The G3 verdict then requires both that report and success of every underlying criterion. The report never takes its own verdict or the G3 verdict as an input. Likewise `GOV.08` requires §36 steady state and validates the proposed graph before implementation. Its acceptance does not require completion of the graph it creates.
 
@@ -6363,25 +6477,26 @@ A gate requires the criteria below **and** all task increments and invariant che
 8. aarch64 guest images meet the same criteria as x86_64 guest images, except criterion 6 where the hypervisor offers no nested virtualization; there Rung 3 reports itself unavailable with a teaching error.
 9. The C-code census (§32.4) shows no C or C++ in any trusted-computing-base service, or each remaining instance holds an explicit, expiring, owner-approved waiver.
 10. WF-16 passes its G3 build and recovery stage (§26.6.5) with S21, M14, both site paths and the required `PL-pool` cells.
+11. WF-17 passes decision recovery and repair across harnesses with S22, M15, the parity corpus and `PL-memory`. Keep the baseline and the ablation separate.
 
-**G4 — Awake.** WF-9, WF-11, WF-13 and the G4 portions of WF-14 and WF-16 pass, including the public suite build examples of §28. The ten application families pass §16.10. The native filesystem format is the root on new installations. FrankenLibC is `Primary` for qualified binaries; FrankenGit is the default `git` where its gate passes. Every remaining system service builds for the native Rust target with no waiver. The local inference service serves at least two model families.
+**G4 — Awake.** WF-9, WF-11, WF-13 and the G4 portions of WF-14, WF-16 and WF-17 pass, including the public suite build examples of §28. The ten application families pass §16.10. The native filesystem format is the root on new installations. FrankenLibC is `Primary` for qualified binaries; FrankenGit is the default `git` where its gate passes. Every remaining system service builds for the native Rust target with no waiver. The local inference service serves at least two model families.
 
 **G5 — Unbound.** Bare-metal Apple Silicon boots to the G3 scenario set. Multi-host mesh identity and transfer work across at least three hosts. FrankenEngine is the system JavaScript runtime where its conformance and performance gates pass.
 
-G5 also requires the local text generation and hardware cells of WF-14 and the three-host recovery drill of WF-15 and the full physical and simulated WF-16 pool matrix (§26.6.5). A successful transfer alone cannot certify continuation. Require the complete M10–M14 receipts, S17–S21 and the due §30.4 performance and energy checks at their respective gates.
+G5 also requires the local text generation and hardware cells of WF-14 and the three-host recovery drill of WF-15 and the full physical and simulated WF-16 pool matrix (§26.6.5). Require WF-17 recovery and withdrawal across those sites under §23.11.5. A successful transfer alone cannot certify continuation. Require the complete M10–M14 receipts, S17–S21 and the due §30.4 performance and energy checks at their respective gates.
 
 **G5 combined drill.** Run the §23.20 migration story using the same frozen public kit for both private variants. Fork a hundred candidates within each authorized repository, with a third unrelated repository as a negative control for sharing. Partition the laptop during common work and complete on the workstation. Rejoin the stale laptop before promotion. Check both final trees on both architectures, one history of charged work per mission, no disclosure to the provider after private binding and zero cross-repository cache hits. Withhold a source journal segment in a second run. Independent work must still progress, while success and non-use claims requiring that segment remain unresolved until authenticated recovery. A single-host policy must reject the move without altering local progress. This drill consumes the individual workflow results and cannot replace any of them.
 
-**Gate inputs for terminal tasks.** The following 54 tasks have no downstream task in §33.4. Each named gate directly requires every listed work-item acceptance. Grouped by final due gate, these rows supplement all earlier increments, all newly nonterminal tasks at their original gates, invariant checks, workflows and criteria. `GOV.08` compares the exact terminal set and due gates with this table. A duplicate, missing, moved or stale entry fails the check.
+**Gate inputs for terminal tasks.** The following 48 tasks have no downstream task in §33.4. Each named gate directly requires every listed work-item acceptance. Grouped by final due gate, these rows supplement all earlier increments, all newly nonterminal tasks at their original gates, invariant checks, workflows and criteria. `GOV.08` compares the exact terminal set and due gates with this table. A duplicate, missing, moved or stale entry fails the check.
 
 | Final gate | Terminal tasks |
 |---|---|
 | G0 | GOV.05 GOV.08 REL.02 |
 | G1 | FRM.14 FRM.17 STO.02 |
-| G2 | AGT.11 DRV.10 HST.03 REL.03 REL.06 RTM.06 STA.13 STO.07 VMM.06 |
-| G3 | AGT.10 AGT.15 DRV.09 GFT.15 GFT.16 GFT.18 GFT.19 LBC.06 NUC.23 REL.07 REL.08 REL.09 RTM.08 RUN.01 RUN.02 RUN.06 RUN.09 SEC.12 STO.15 STO.16 STO.17 VMM.04 VMM.07 |
-| G4 | DRV.14 DRV.16 GFT.21 LBC.08 RTM.05 RUN.03 STO.12 STO.13 UIX.12 UIX.14 VMM.05 |
-| G5 | AGT.19 DRV.15 FRM.15 RUN.05 RUN.15 |
+| G2 | DRV.10 HST.03 REL.03 REL.06 RTM.06 STA.13 STO.07 VMM.06 |
+| G3 | AGT.15 DRV.09 GFT.15 GFT.16 GFT.18 GFT.19 LBC.06 NUC.23 REL.07 REL.08 REL.09 RTM.08 RUN.01 RUN.02 RUN.06 SEC.12 STO.15 STO.16 STO.17 VMM.04 VMM.07 |
+| G4 | DRV.14 DRV.16 GFT.21 LBC.08 RTM.05 STO.12 STO.13 UIX.12 VMM.05 |
+| G5 | AGT.25 DRV.15 FRM.15 RUN.05 |
 
 ### 33.3 The critical path to each gate
 
@@ -6391,6 +6506,7 @@ G5 also requires the local text generation and hardware cells of WF-14 and the t
 - **To G3:** `FRM.09 → DRV.05 → LAB.12 → DRV.06`, `NUC.04`, `NUC.06`, `FRM.12 → VMM.01 → VMM.02 → VMM.07`, `GFT.14`, `GFT.18`, `SEC.10`, and the performance gates `STO.16`, `GFT.15`, `NET.11`.
 - **Additional routes to G3–G5.** The G3 mission verifier consumes forks, the agent evaluation and audit. At G4 confidential work combines it with the local inference service. Independently, exact scans and builds qualify the sharing protocol before inference adopts it. At G5 decoder continuations and portable missions qualify separately. `NET.14` requires admitted peers and the authenticated transfer path before the recovery drill. The G3 contract and all earlier gates must remain usable without a mesh.
 - **Worker pool.** At G3 `NET.15 → HST.06` (Linux increment) and `RUN.10` meet at `RUN.13`, then `REL.10`. Use lab peers and manually provisioned test identities for protocol tests before the installer. `REL.10` repeats the full workflow from a clean machine. At G4 `DRV.17`, the remaining desktop companions and `RUN.12` join at `RUN.14`. At G5 require both `HST.07` and `DRV.18`, the accelerator route and `AGT.20` before `RUN.15`.
+- **Decision memory.** `UCR-40`, state recovery, labels and `RUN.08` converge at `AGT.10`. `AGT.21` checks clients and `AGT.22` checks answers. `AGT.23` integrates them with real missions and the pool at G3. The graphical and cross-site checks follow at G4 and G5. No G1 bootstrap or G2 session depends on a later memory service.
 
 Three observations shape staffing. First, the kernel critical path is long but narrow; most tasks are off it and can proceed in parallel against the lab and hosted embeddings. Second, G1 boot, Tier 0, the ext4 root and networking are designed to use stock asupersync through Graft. Its native backend (`RTM.03`) first gates at G2. G1 criterion 6 has separate dependencies. `STA.02` can use the qualified in-memory configuration (§20.2). The `AGT.04` client fallback leaves MCP server conformance mandatory (§23.5). `AGT.06` has no fallback for the mail storage library (UCR-32). Until it is available and the §23.7 workflow passes, the hosted criterion stays blocked. Third, the Rust `std` port (`RTM.02`) is off the critical path until G4 (DEC-09). The C-code criterion at G3 (criterion 9) is met by linking trusted services against FrankenLibC once it is `Validated` (§17.2), not by the port; a service that cannot do so by G3 carries a dated waiver.
 
@@ -6572,7 +6688,7 @@ Three observations shape staffing. First, the kernel critical path is long but n
 | RTM.04 | Native SDK: Nerve native transport, service skeleton, lab harness | AGT.01, RTM.01 | G2 | L |
 | RTM.05 | Suite crate port matrix on the native target | RTM.02 | G4 | L |
 | RTM.06 | System allocator | RTM.01 | G2 | M |
-| RTM.07 | `init` and the service supervision tree | RTM.01, NUC.11 | G1 | M |
+| RTM.07 | `init` and the service supervision tree | RTM.01, NUC.11, NUC.12, AGT.03 | G1 | M |
 | RTM.08 | Trusted services relinked against FrankenLibC; user-mode Rust unwinder | LBC.02, LBC.07, FRM.16 | G3 | L |
 
 #### NET — Networking
@@ -6646,7 +6762,7 @@ Three observations shape staffing. First, the kernel critical path is long but n
 | AGT.07 | Workspaces | STO.08, STO.14, STA.07, AGT.05 | G2 | L |
 | AGT.08 | Budget grants and delegation | AGT.05, NUC.02, NET.13 | G2 | M |
 | AGT.09 | Situation capsule and epistemic states | STA.04, STA.05, STA.06, STA.10, AGT.02 | G2 | M |
-| AGT.10 | Memory and skills service | STA.03, RUN.08, UCR-32 | G3 | L |
+| AGT.10 | Eidetic Engine, memory ownership and skills | STA.03, RUN.08, AGT.05, AGT.07, STA.06, STA.11, STA.12, SEC.04, SEC.13, LAB.10, UCR-32, UCR-40 | G3 | L |
 | AGT.11 | System agent | AGT.04, NET.06, NET.07, SEC.05, RTM.04, UCR-15, SEC.14 | G2 | L |
 | AGT.12 | Swarm control plane | AGT.05, AGT.07, UIX.04, UCR-17 | G3 | XL |
 | AGT.13 | Local inference service | STA.12, NUC.04, UCR-18, UCR-29 | G4 | XL |
@@ -6657,6 +6773,11 @@ Three observations shape staffing. First, the kernel critical path is long but n
 | AGT.18 | Mission synthesis and verifier | AGT.02, AGT.12, AGT.14, AGT.17, SEC.11, SEC.13, LAB.10 | G3 | XL |
 | AGT.19 | Shared encoder and attention state | AGT.13, NUC.04, RUN.12, LAB.08, UCR-38 | G4→G5 | XL |
 | AGT.20 | Portable mission execution | AGT.18, NET.14, STA.11, AGT.16, SEC.11, SEC.15, LAB.12 | G5 | XL |
+| AGT.21 | EE library and client parity | AGT.10, AGT.02, AGT.04, RUN.09, HST.05, GOV.06, UCR-40 | G3 | L |
+| AGT.22 | Scoped selection, citations, proof broker and premise checks | AGT.10, AGT.09, STA.09, SEC.10, SEC.11, LAB.10 | G3 | XL |
+| AGT.23 | WF-17 handoff, repair and evaluation | AGT.21, AGT.22, AGT.11, AGT.12, AGT.14, AGT.17, AGT.18, RUN.13, LAB.08 | G3 | L |
+| AGT.24 | Desktop and application continuity | AGT.23, UIX.14, UIX.13, RUN.03, AGT.13, SEC.15 | G4 | L |
+| AGT.25 | Portable decisions | AGT.24, AGT.20, AGT.19, RUN.15, STA.11, NET.09, LAB.12 | G5 | L |
 
 #### UIX — User interface and media
 
@@ -6772,7 +6893,7 @@ A **horizon review** is the owner's review at each gate attempt, and at any earl
 | # | Risk | Why it is real | Early signal | Mitigation | Fallback |
 |---|---|---|---|---|---|
 | PR-1 | **Scope.** The plan contains a kernel, a Linux personality, a libc, a filesystem service, a network stack, a hypervisor, a compositor and an agent plane | Each has absorbed a team for years elsewhere | A horizon review at which no gate criterion has turned green since the previous one | Every gate delivers something usable on its own (§33.2); the path to G1 is deliberately narrow (§33.3); the hosted plane gives value before any kernel exists; later gates are optional in the sense that G3 is a complete product for persona P1 | Stop at a gate. G1 is a research kernel with a simulator; G2 is a development host in a virtual machine; G3 is the product. Each is a defensible place to pause |
-| PR-2 | **Upstream load.** Thirty-nine change requests across more than twenty suite repositories (§3.6) | The same owner and the same agents maintain those projects, and several are large | The convergence ledger (§32.3) shows distance from the target not shrinking | Every consumer names a qualified alternative or the property that blocks its gate; change requests are filed as beads in the upstream trackers so they are scheduled work, not hopes | Record the active path and test it against the original criterion. Keep unmet requirements open |
+| PR-2 | **Upstream load.** Forty change requests across more than twenty suite repositories (§3.6) | The same owner and the same agents maintain those projects, and several are large | The convergence ledger (§32.3) shows distance from the target not shrinking | Every consumer names a qualified alternative or the property that blocks its gate; change requests are filed as beads in the upstream trackers so they are scheduled work, not hopes | Record the active path and test it against the original criterion. Keep unmet requirements open |
 | PR-3 | **Agent-written code at scale.** Nearly all of this will be written by AI agents | Agents produce plausible code that satisfies the letter of a test; large swarms generate process artifacts instead of results | Oracles that never fire on seeded defects; gates that are green with zero tests; registries nothing reads | Seeded-defect tests for every oracle and doctor check (§29.3, §31.4); three-state verdicts with non-zero counts (§29.10); C13; independent verification of a sample of closed work at each horizon review | Reduce swarm size until verification keeps pace |
 | PR-4 | **Simulator-first delays visible progress**, and a simulator can drift from hardware | G0 is mostly infrastructure | G0 exceeds its sizing by a wide margin; defects found in QEMU that the lab cannot reproduce | QEMU boot markers are part of G0 so real hardware is touched from the start; each lab-versus-hardware gap becomes a simulator work item (§29.11) | Narrow the simulator to the kernel object model and one service, and accept QEMU-only evidence for the rest, stated as such |
 | PR-5 | **A single owner.** Decisions that are the owner's (§35) queue behind one person | Structural | Open questions blocking tasks at a gate | Each open question has a default that applies if undecided by its gate | The default |
@@ -6809,6 +6930,7 @@ A **horizon review** is the owner's review at each gate attempt, and at any earl
 | TR-24 | **Takeover splits authority** | A delayed sender can outlive a generation check | Conflicting admissions or missing reservations | Final admission in the commit order and stable effect identity | Hold disputed effects and preserve earlier debits |
 | TR-25 | **The pool adds latency or harms the owner** | WAN staging, checks, awake power or retries dominate | Weak useful throughput, foreground regression, heat or excess writes | Local reserve, preemptible admission, class-specific measurement, idle shutdown and `PL-pool` | Suspend an uneconomic route and reserve local work |
 | TR-26 | **One job produces two answers** | A delayed worker, stale checkout or automatic retry races publication | Duplicate acceptance, false green or unsettled spend | Single fenced commit, explicit replica rights, trusted checking, M14 and S21 | Halt publication and reconcile from durable records |
+| TR-27 | **A plausible memory sends an agent the wrong way** | Repeated stories, stale proof and ambiguous anchors survive a handoff | A wrong next step, private context influencing rank or repeated use of a disproved repair | Dependency checks, visible dissent, independent verification, S22 and paired trials | Fence the affected generation, rebuild from approved sources and require the original WF-17 gate |
 
 ### 34.3 Kill criteria in one place
 
@@ -6891,6 +7013,7 @@ These are decisions the plan could not make from the evidence available. Each ha
 | OQ-61 | Is `Cx` adoption for calls and broker accepts enough for one-way data paths? | §7.6 | Yes, using calls or pre-delegated slots | Before the core freeze (G2) |
 | OQ-62 | Should static idle-state support be pulled ahead of G4, given its effect on boost headroom in lanes measured against Linux? | §8.10 | No; lanes record the idle states used | G3 |
 | OQ-72 | Which retired devices qualify for native roles, companion classes and handset boot? | §11.10, §31.8 | Publish the feature probes and owner limits per physical model. Select the G4 desktop and laptop before driver work and the G5 handset before its port. Preserve a companion lane for hardware outside the native profile | G3 |
+| OQ-73 | Which bounded selection profile best improves the first action after interruption? | §23.11, §23.16 | Start with deterministic provenance grouping, reserved dissent space and a lexical lane. Compare admitted semantic and graph contributions separately on held-out tasks. Freeze the rule and time basis before qualification | G3 |
 
 ### 35.3 Networking
 
@@ -7067,6 +7190,7 @@ The following items remain verification work for the selected configurations. Ap
 - That target devices expose an atomic write unit `witnessd` can pad to, and that FrankenFS's redo log can carry request identifiers (§20.1, UCR-35).
 - The Linux virtual console's glyph and colour limits; that `esctest` depends on checksum reports; that a reference WebGPU implementation renders the corpus headless on Linux; whether each selected target graph excludes all native tokenization and ONNX dependencies (§24, §25, §27).
 - Real RCH and RABS peer negotiation across the pool profiles, Tailscale in a confined Graft zone without nested virtualization, reachability after path changes, useful power windows on old machines, handset boot and companion distribution. The platform documentation describes interfaces. WF-16 requires real devices, tested versions and paired measurements (§13.11, §26.6, §31.8).
+- Native EE dependency extraction, cost of fully scoped search and revocation, historical reconstruction after retention loss, cross-machine key availability and whether an agent does better than one already equipped with `ee` remain unqualified (WF-17).
 - Every percentage introduced as an initial threshold (§32.6): each is a target with no baseline.
 
 ### 36.6 Record of checks
@@ -7092,6 +7216,9 @@ The following items remain verification work for the selected configurations. Ap
 | 2026-12-11 | 0.1 amended | Worker pool design against `b72b5e4` | Traced the RCH and RABS source paths at `f88618b3` (§26.6.1). Rechecked the cited manifests, hook, scheduler, protocol, coordinator and worker paths against `47ba45de` with no changes to those sources. Checked the transport and phone assumptions against the platform references in §§13.11 and 31.8. Job portability, route performance, power limits and real worker recovery remain to be qualified |
 | 2026-12-11 | 0.1 amended | M14 ordering example, independent of OS code | Two workers A and B and primary P each check before attempting to publish. Interleave these six events with a fence for A and cancellation of a still-open job. With three prepared valid outputs, 3,528 of the 5,040 legal orders admitted multiple winners, a fenced winner or publication after cancellation when a successful check authorized a later unconditional write. Rechecking all three conditions at the atomic write yielded zero such orders. No reboot, timing or distributed-storage claim |
 | 2026-12-11 | 0.1 amended | Integrated WF-16 graph | 250 tasks with matching work items, 646 direct edges, 39 upstream requests with 52 matching consumer links, 54 terminal tasks mapped to final gates. Nine readiness splits give 259 nodes and 673 edges. Both graphs acyclic, 15 of 15 seeded cycles detected. 82 decisions, 52 invariants, 72 question IDs including resolved OQ-24. Retained every earlier task, prerequisite, size and due gate |
+| 2026-12-11 | 0.1 amended | Isolated installed `ee` 0.19.0 with downloads and mesh disabled, repeated in a second fresh workspace | Before initialization, resume exited 0 with `resume_no_session_evidence`. Fast orient and read-only lexical pack exited 10 with `workspace_store_missing`. After initialization pack selected zero. A synthetic failure with a missing file anchor yielded one hit with `memory_drift_source_missing`. Same-key retry returned `already_recorded` without reinforcement. Changed text exited 1 with `remember_idempotency_conflict`. D.13 uses these fixtures. Separate from the 0.20.0 source review and any OS test |
+| 2026-12-11 | 0.1 amended | Memory visibility examples, independent of the OS | Place revocation at each of four positions around ordered lookup, cache and enqueue. Lookup-only admits two stale deliveries. Atomic enqueue authorization admits zero by construction. A higher-scored hidden row changed visible top-1 after late filtering. Shared corpus size changed a toy score even before the cut. Scoping both first kept the visible result fixed. These examples motivate M15 and do not cover concurrency, distributed delivery or timing channels |
+| 2026-12-11 | 0.1 amended | Integrated WF-17 and full graph review against `ca0d749` | 255 tasks and matching work items, 690 direct edges, 40 upstream requests and 54 matching links, 48 terminal tasks mapped. Thirteen readiness splits give 268 nodes and 735 edges including the three explicit lab-to-Hybrid checks. Both graphs acyclic. Detected 20 of 20 reversed readiness dependencies and 34 of 34 reversed prerequisites on the five new tasks. All previous tasks, prerequisite sets, gates and sizes retained. 17 workflows, 84 decisions, 54 invariants and 73 question IDs |
 
 ### 36.7 After steady state
 
@@ -7204,7 +7331,7 @@ Generic rights apply to every type except the one-shot tokens at the end of the 
 | `ring_create` | S | queue sizes, flags → ring, memory object | — |
 | `ring_register` | S | ring, kind (buffers or handles), list | Pins last until unregistered or the ring closes |
 | `ring_unregister` | S | ring, slot and generation | Fence new use. Release pins only after last operation and DMA retirement |
-| `ring_enter` | B | ring, count to submit, minimum completions, deadline → counts | Per accepted entry: one `IoOp`, one terminal-slot `SendPermit` |
+| `ring_enter` | B | ring, count to submit, minimum completions, deadline → consumed and accepted counts, stop reason and required batch width | Per accepted entry: one `IoOp`, one terminal-slot `SendPermit` |
 | `channel_create` | S | queue bounds → endpoint, endpoint | — |
 | `channel_send` | S | endpoint, message; `WOULD_BLOCK` when full | `SendPermit`, resolved within the call |
 | `channel_receive` | B | endpoint or port with TAKE and a live RECEIVE binding, buffers, deadline → binding key if applicable, message, optional reply token | `Ack` (server side) when the message is a call |
@@ -7216,7 +7343,7 @@ Generic rights apply to every type except the one-shot tokens at the end of the 
 | `port_create`, `port_bind`, `port_unbind` | S | port, handle, signal mask, key | — |
 | `port_wait` | B | port, out packets, deadline → packets | — |
 | `wait` | B | address, expected value, deadline, flags (shared key, owner tracking) | — |
-| `wake` | S | address, count, optional requeue address and limit → number woken | — |
+| `wake` | S | address, count, flags (private or shared source, owner tracking), optional requeue {address, limit, key selector} → numbers woken and moved | — |
 | `event_create`, `event_signal`, `timer_create`, `timer_set` | S | event, value; timer, deadline, period, slack | — |
 | `interrupt_ack`, `interrupt_mask`, `interrupt_unmask` | S | interrupt (extension group, §11) | — |
 | `entropy_read` | S | buffer of bounded length | — |
@@ -7256,7 +7383,7 @@ Two gateway entry points never trap: `clock_read` and `checkpoint`, which read t
 | `CHAN_REPLY` | reply token; message | — | Commits the `Ack` |
 | `WAIT` | any handle with `WAIT`; signal mask; multishot | signals asserted | — |
 | `TIMEOUT` | deadline; optional period (multishot) | — | — |
-| `LINK_TIMEOUT` | deadline, applied to the preceding linked entry | — | — |
+| `LINK_TIMEOUT` | Absolute expiry in `args`, paired with the preceding `TIMEOUT_PAIR` operation per §10.3. Its own deadline must be `NEVER` | — | — |
 | `REGION_WAIT` | region | outcome of the closed region | — |
 | `LEASE_ACQUIRE` | resource handle (for paths, LEASE directory and RelPath), kind, duration | lease handle with its fencing token | `Lease` |
 | `LEASE_RENEW` | lease with `RENEW`; duration | new expiry | — |
@@ -7288,7 +7415,7 @@ File and directory operations are completed by §18 and socket operations by §1
 | Field | Meaning |
 |---|---|
 | `op` | Operation (A.4) |
-| `flags` | `LINK`, `MULTISHOT`, `FIXED_BUFFER`, `FIXED_HANDLE`, `EXPLICIT_CX` |
+| `flags` | `LINK`, `TIMEOUT_PAIR`, `MULTISHOT`, `FIXED_BUFFER`, `FIXED_HANDLE`, `EXPLICIT_CX` |
 | `handle` | Target handle, or an index into the ring's registered handles |
 | `buffer` | Address, or a registered buffer index and offset |
 | `length`, `offset` | Byte count; position, or "current position" |
@@ -7369,6 +7496,8 @@ The freeze covers gateway entry-point names and positions; call and operation nu
 2. `abi_query` is the only supported way to discover what a kernel provides.
 3. Removing anything frozen, or changing its meaning, requires a new ABI major version. The kernel then serves both versions side by side through separate gateway revisions until the old one is retired by a recorded decision.
 
+**Bootstrap before discovery.** Freeze the private auxv names `AT_FOS_GATEWAY` (gateway base) and `AT_FOS_LIBC_MODE` (mode discriminator), numeric tags, widths and mode encodings in the G2 generated core registry. Check collisions against the admitted ABI census on both targets. Bind the map to the executable and interpreter ABI profile selected at load, with the G2 map for untagged legacy consumers. A conflicting revision gets a distinct negotiated map. Never present two meanings under one tag. Reject incompatible mixtures before entry and exercise an unchanged G2 Hybrid binary on a synthetic collision alongside the new profile. Per-thread pages still come from `thread_control_page()`.
+
 ---
 
 ## Appendix B — Linux ABI Coverage Tiers
@@ -7445,7 +7574,7 @@ The content rules are those of §14.11: a path exists because a corpus reads it;
 | Tier | `/proc` | `/sys` | `/dev` |
 |---|---|---|---|
 | 0 | `self` and, for the caller: `maps`, `auxv`, `exe`, `fd/`, `cmdline`, `stat`, `status`, `comm`, `task/<tid>/{comm,stat}`; `cpuinfo`, `meminfo`; `sys/kernel/osrelease` | `devices/system/cpu/{online,present,possible}` | `null`, `zero`, `full`, `random`, `urandom`, `tty`, `fd`, `stdin`, `stdout`, `stderr`, `shm/` |
-| 1 | `<pid>/` for every process in the zone: the Tier 0 files plus `cwd`, `root`, `environ`, `fdinfo/`, `limits`, `task/`; `stat`, `uptime`, `loadavg`, `version`, `filesystems`, `mounts`, `self/mountinfo`; `sys/kernel/{hostname,ostype,pid_max,ngroups_max,cap_last_cap,random/uuid,random/boot_id}`; `sys/fs/{file-max,nr_open,pipe-max-size,inotify/*}`; `sys/vm/{overcommit_memory,max_map_count}`; `sys/net/core/somaxconn` | `devices/system/cpu/cpu<N>/{topology,cache}/*`; `devices/system/node/*`; `kernel/mm/transparent_hugepage/enabled` | `ptmx`, `pts/*`, `console`, `log` |
+| 1 | `<pid>/` for every process in the zone: the Tier 0 files plus `cwd`, `root`, `environ`, `fdinfo/`, `limits`, `task/`; `stat`, `uptime`, `loadavg`, `version`, `filesystems`, `modules` (empty per B.3), `mounts`, `self/mountinfo`; `sys/kernel/{hostname,ostype,pid_max,ngroups_max,cap_last_cap,random/uuid,random/boot_id}`; `sys/fs/{file-max,nr_open,pipe-max-size,inotify/*}`; `sys/vm/{overcommit_memory,max_map_count}`; `sys/net/core/somaxconn` | `devices/system/cpu/cpu<N>/{topology,cache}/*`; `devices/system/node/*`; `kernel/mm/transparent_hugepage/enabled` | `ptmx`, `pts/*`, `console`, `log` |
 | 2 | `<pid>/{smaps,smaps_rollup,statm,io,cgroup,oom_score_adj}`; `pressure/*`; `vmstat`; `swaps` (empty); `net/{dev,route,if_inet6}`; `sys/kernel/{threads-max,perf_event_paranoid,yama/ptrace_scope}` | `fs/cgroup/` read-only: `cgroup.controllers`, `cpu.max`, `cpu.stat`, `memory.max`, `memory.current`, `memory.events`, `pids.max`; `class/net/<if>/{address,mtu,operstate}` | — |
 | 3 | `<pid>/mem`; `<pid>/{uid_map,gid_map,setgroups}`; `<pid>/ns/*`; `sys/user/max_user_namespaces`; `sys/kernel/seccomp/*` | `fs/cgroup/` writable subtree | — |
 
@@ -7479,7 +7608,7 @@ Unknown options return `EINVAL` and a gap record.
 | `PR_SET_NAME`, `PR_GET_NAME` | 0 | Thread name; visible in `/proc` and in Atlas |
 | `PR_SET_PDEATHSIG`, `PR_GET_PDEATHSIG` | 1 | Signal on parent exit |
 | `PR_SET_DUMPABLE`, `PR_GET_DUMPABLE` | 1 | Governs crashpack eligibility and `/proc/<pid>` access inside the zone |
-| `PR_SET_NO_NEW_PRIVS`, `PR_GET_NO_NEW_PRIVS` | 1 | Disables set-user-ID gain at `execve` |
+| `PR_SET_NO_NEW_PRIVS`, `PR_GET_NO_NEW_PRIVS` | 1 | Disables set-user-ID gain at `execve`. Test flag round trips and inheritance here, sandbox composition in Tier 3. Probe empty `/proc/modules` against an unlisted sibling in the Tier 1 path suite |
 | `PR_SET_CHILD_SUBREAPER`, `PR_GET_CHILD_SUBREAPER` | 1 | Orphans in the subtree re-parent to the caller instead of the in-kernel reaper |
 | `PR_SET_KEEPCAPS`, `PR_CAPBSET_READ`, `PR_CAPBSET_DROP`, `PR_CAP_AMBIENT` | 1 | Zone-local capability sets |
 | `PR_SET_VMA` (anonymous mapping names) | 1 | Names appear in `maps` |
@@ -7594,6 +7723,8 @@ Each invariant has a stable identifier, an exact statement, the mechanism that e
 | FOS-INV-50 | safety | A single mount generation publishes at most one version and result per request. A committed cancellation excludes publication and replay. | Versioned decision table and private staging (§18.5) | Crash cuts through cancellation, commit, notification and recovery with independent reader | STO.04, STO.05 | G1 |
 | FOS-INV-51 | safety | A logical action admits at most one verified publication in the order containing cancellation, target, policy and attempt fences. Every committed graph root has all required checked children | Private staging and durable ordered publication (§26.6.3) | M14, S21, lost decision reply and delayed winner after takeover | RUN.13, RUN.14, RUN.15 | G3 |
 | FOS-INV-52 | security | Each disclosure and attempt needs its own authorized scope and bounded allocation. No overlap, reconnect, fallback or stale worker can mint new rights or reclaim unsettled spend | Per-attempt grants, owner reserves, incarnation fences and settlement (§26.6, §31.8) | Compare charged and possible work to grants at every prefix. Inject a second issuer, offline return and OS retry | NET.15, RUN.13, HST.06, HST.07, RUN.15 | G3 |
+| FOS-INV-53 | security | Every memory release depends only on authorized sources and derivatives, with disclosure serialized against revocation. A hidden record cannot change visible selection or statistics at fixed public inputs | Preselection partitions, lineage fences and final delivery admission (§23.11) | S22 and M15. Change only hidden inputs and race revocation against each delivery path | AGT.10, AGT.22, AGT.24, AGT.25 | G3 |
+| FOS-INV-54 | safety | A memory can convey evidence only for its exact subject, scope and observed status. Copying or scoring cannot create authority, verification or independent corroboration | Typed citations, original run IDs, proof checks and advisory-only integration | Substitute a span, copy a failed run ten times, change a dirty input and seed a false acceptance across all clients | AGT.21, AGT.22, AGT.23, AGT.25 | G3 |
 
 **Rules for the registry.**
 
@@ -7616,6 +7747,8 @@ Each invariant has a stable identifier, an exact statement, the mechanism that e
 | 30 | G2 `SEC.06` and `UIX.03` reject a spoofed console vote | G4 `UIX.07` adds compositor overlay and injection attempts |
 | 51 | G3 `RUN.13` rejects stale and duplicate publication in M14 and on the real primary | G4 `RUN.14` checks reductions. G5 `RUN.15` repeats across takeover |
 | 52 | G3 `NET.15`, `HST.06` and `RUN.13` reject cross-session grants, excess work and replay | G4 repeat on new companions. G5 `HST.07` and `RUN.15` add phone lifecycle and quorum loss |
+| 53 | G3 `AGT.10` and `AGT.22` check visibility from ingest through delivery | G4 `AGT.24` covers redraws. G5 `AGT.25` adds offline return |
+| 54 | G3 `AGT.21`, `AGT.22` and `AGT.23` check citations, provenance, proof status and authority | G5 `AGT.25` adds transfer and restore |
 
 ---
 
@@ -7644,7 +7777,7 @@ A seventh field, `error` (D.3), is present exactly when `ok` is false.
 |---|---|---|
 | `schema` | Compact | Result schema identifier, for example `fos.lease.list.v1` |
 | `request_id` | Compact | Correlates the reply with Witness records; the argument to `fos session explain` |
-| `anchor` | Compact | The evidence anchor the reply was computed at (§20.5), rendered `w:<seq>`; the chain hash is added under `full` |
+| `anchor` | Compact | The evidence anchor the reply was computed at (§20.5), `Unknown` with reason `audit-volatile` before durable service or on unavailable evidence, otherwise rendered `w:<seq>`; the chain hash is added under `full` |
 | `cost` | Compact, when non-zero | Budget consumed by the call, per dimension |
 | `contract` | Full | Contract version |
 | `trace_id` | Full | Correlates the reply with traces |
@@ -7657,7 +7790,8 @@ A seventh field, `error` (D.3), is present exactly when `ok` is false.
 | `idempotency` | Compact, when a key was supplied | `{key, replayed}` |
 | `slices` | Compact, for composite reads | Per-slice `computed`, `timeout` or `skipped`, source and freshness. For live observations include generation, stamp and interval. Bind the capture digest in the receipt (§23.10) |
 | `receipt` | Compact, when `--verifiable` | The query receipt for `fos verify` (§20.5) |
-| `mediation`, `policy_epoch` | Full | The mediation level of the effect family involved (§22.2) and the policy epoch in force |
+| `embedding`, `mediation` | Compact | Effective delivery embedding and family → level map, even on refusals. Preserve source stamps on historical and mixed slices. Use an explicit unknown for unavailable evidence and an empty map only for no applicable family |
+| `policy_epoch` | Full | Applicable scoped generations at delivery |
 
 On a terminal, human mode prints `data` as tables and `warnings` and `commands` as footers; the envelope itself is shown with `--format json`.
 
@@ -7722,7 +7856,7 @@ Codes 91 to 95 are the containment ladder of §22.5 and follow the convention `f
 
 Rules, checked by the contract test kit: `fix` and `safe_alternative` must parse as valid commands; neither may name a command whose purpose is to bypass the check that failed; `message` must not include secret or withheld data; use the receipt for `wrote` after dispatch. Without a conclusive receipt for a possible dispatch use `unknown` and the precedence in D.2.
 
-**Foreign text (FOS-INV-38).** A lease reason, a mail subject, a branch description or a task title is text that some other principal chose, and an agent that is shown it inside an instruction may follow it. Four rules. (1) Such text never appears in `message`, `fix`, `safe_alternative`, `did_you_mean` or the envelope's `commands`; those are composed by the system from system identifiers — lease, session, principal, request and object identifiers and system-assigned aliases. (2) In `evidence`, and in `data`, it is wrapped in `Epistemic<Untrusted<Text>>` and carries the origin principal and its label. (3) Receiving it raises the reader's label like any other read (§22.6), so list methods and errors omit foreign text by default. Explicit `--fields` reads outside clearance return `Withheld` without text, origin or label disclosure. Filter metadata, existence and suggested commands under the same policy, and a routine listing does not taint its caller. (4) The contract test kit seeds a hostile string in every `Text` argument another principal can later be shown, and fails if it surfaces anywhere outside an `Untrusted` field.
+**Foreign text (FOS-INV-38).** A foreign filename, path or lease reason, a mail subject, a branch description or a task title is text that some other principal chose, and an agent that is shown it inside an instruction may follow it. Four rules. (1) Such text never appears in `message`, `fix`, `safe_alternative`, `did_you_mean` or the envelope's `commands`; those are composed by the system from system identifiers — lease, session, principal, request and object identifiers and system-assigned aliases. (2) In `evidence`, and in `data`, it is wrapped in `Epistemic<Untrusted<Text>>` and carries the origin principal and its label. (3) Receiving it raises the reader's label like any other read (§22.6), so list methods and errors omit foreign text by default. Explicit `--fields` reads outside clearance return `Withheld` without text, origin or label disclosure. Filter metadata, existence and suggested commands under the same policy, and a routine listing does not taint its caller. (4) The contract test kit seeds a hostile string in every `Text` argument another principal can later be shown, and fails if it surfaces anywhere outside an `Untrusted` field.
 
 ### D.4 Epistemic states
 
@@ -7855,13 +7989,16 @@ An intent has at most one receipt with a final outcome. `Unknown` is not final: 
 ok: true
 tool_version: fos 1.0.0
 data:
-  leases[2]{id,path,holder,token,expires}:
-    ls_7f3a,src/net,agent/BlueLake,41,"2027-03-02T10:30:00Z"
-    ls_7f41,docs,agent/RedFern,12,"2027-03-02T10:05:00Z"
+  leases[2]{id,target,holder,token,expires}:
+    ls_7f3a,obj_16,agent/BlueLake,41,"2027-03-02T10:30:00Z"
+    ls_7f41,obj_24,agent/RedFern,12,"2027-03-02T10:05:00Z"
 meta:
   schema: fos.lease.list.v1
   request_id: rq_5k2m
   anchor: "w:88213"
+  embedding: Native
+  mediation:
+    leases: BROKERED_EFFECTS
   page:
     returned: 2
     total: 2
@@ -7871,7 +8008,7 @@ commands[1]{command,rationale,effect,destructive}:
   fos lease show ls_7f3a,Inspect one lease,R0,false
 ```
 
-Values that contain a colon are quoted, as the format requires; the declared counts (`leases[2]`) are what let a reader detect truncation. `meta` is the compact set. Each lease's `reason` is another principal's text, so the listing omits it unless `--fields` asks (D.3). The same reply with `--format json`:
+Values that contain a colon are quoted, as the format requires; the declared counts (`leases[2]`) are what let a reader detect truncation. `meta` is the compact set. `target` is a scoped, system-assigned alias (also for a pending leaf). Paths and reasons can contain another principal's text. The listing omits both unless `--fields` asks (D.3). The same reply with `--format json`:
 
 ```json
 {
@@ -7879,14 +8016,16 @@ Values that contain a colon are quoted, as the format requires; the declared cou
   "tool_version": "fos 1.0.0",
   "data": {
     "leases": [
-      {"id": "ls_7f3a", "path": "src/net", "holder": "agent/BlueLake", "token": 41, "expires": "2027-03-02T10:30:00Z"},
-      {"id": "ls_7f41", "path": "docs", "holder": "agent/RedFern", "token": 12, "expires": "2027-03-02T10:05:00Z"}
+      {"id": "ls_7f3a", "target": "obj_16", "holder": "agent/BlueLake", "token": 41, "expires": "2027-03-02T10:30:00Z"},
+      {"id": "ls_7f41", "target": "obj_24", "holder": "agent/RedFern", "token": 12, "expires": "2027-03-02T10:05:00Z"}
     ]
   },
   "meta": {
     "schema": "fos.lease.list.v1",
     "request_id": "rq_5k2m",
     "anchor": "w:88213",
+    "embedding": "Native",
+    "mediation": {"leases": "BROKERED_EFFECTS"},
     "page": {"returned": 2, "total": 2, "truncated": false}
   },
   "warnings": [],
@@ -7906,6 +8045,12 @@ meta:
   schema: fos.lease.acquire.v1
   request_id: rq_5k31
   anchor: "w:88240"
+  embedding: Native
+  mediation:
+    leases: BROKERED_EFFECTS
+  idempotency:
+    key: key_4j1s
+    replayed: false
 warnings[0]:
 commands[2]{command,rationale,effect,destructive}:
   fos lease ask ls_7f3a,Ask the holder to release or hand over,R2,false
@@ -7913,7 +8058,7 @@ commands[2]{command,rationale,effect,destructive}:
 error:
   code: LEASE_HELD
   class: conflict
-  message: "src/net is leased by agent/BlueLake until 10:30Z"
+  message: "Lease ls_7f3a is held by agent/BlueLake until 10:30Z"
   wrote: none
   retryable: true
   retry_after_ms: 1500000
@@ -7935,7 +8080,8 @@ interface fos.lease@1;
 /// Exclusive permission to modify a subtree (§18.10).
 record Lease {
   id: LeaseId,
-  path: Path,
+  target: ObjectAlias,
+  path: Epistemic<Untrusted<Text>>?,   /// reversible path rendering on explicit selection
   holder: PrincipalRef,
   token: u64,            /// fencing token
   expires: Timestamp,
@@ -7952,7 +8098,7 @@ service Lease {
     requires dir: dir(lease);
     idempotency key;
     dry_run;
-    errors LeaseHeld, NotFound, BudgetExhausted;
+    errors LeaseHeld, NotFound, BudgetExhausted, IdempotencyConflict;
     tier core;
   }
 
@@ -7978,7 +8124,7 @@ fos lease acquire <rel_path> [--dir <handle>] [--ttl <duration>] --reason <text>
     [--dry-run] [--idempotency-key <key>] [--format toon|json|human] [--deadline <duration>]
 
   Acquire an exclusive lease on a subtree.
-  Effect: R1    Requires: lease right on anchor directory    Errors: LEASE_HELD NOT_FOUND BUDGET_EXHAUSTED
+  Effect: R1    Requires: lease right on anchor directory    Errors: LEASE_HELD NOT_FOUND BUDGET_EXHAUSTED IDEMPOTENCY_CONFLICT (plus generated protocol errors)
 ```
 
 The MCP tool it generates for the same method:
@@ -7986,7 +8132,7 @@ The MCP tool it generates for the same method:
 ```json
 {
   "name": "fos_lease_acquire",
-  "description": "Acquire an exclusive lease on a subtree. Effect R1 (reversible). Fails with LEASE_HELD if another principal holds it.",
+  "description": "Acquire an exclusive lease on a subtree. Effect R1 (reversible). Returns LEASE_HELD for a conflicting lease or IDEMPOTENCY_CONFLICT for a changed keyed request.",
   "inputSchema": {
     "type": "object",
     "properties": {
@@ -7999,11 +8145,11 @@ The MCP tool it generates for the same method:
     },
     "required": ["dir", "rel_path", "reason"]
   },
-  "_meta": {"fos": {"interface": "fos.lease@1", "effect": "R1", "idempotency": "key", "tier": "core"}}
+  "_meta": {"fos": {"interface": "fos.lease@1", "effect": "R1", "idempotency": "key", "tier": "core", "errors": ["LEASE_HELD", "NOT_FOUND", "BUDGET_EXHAUSTED", "IDEMPOTENCY_CONFLICT"], "protocol_errors": "fos.nerve.errors.v1"}}
 }
 ```
 
-Where the negotiated protocol revision defines tool annotations, the generator also emits the read-only, destructive and idempotent hints derived from the effect class and idempotency attribute. The Rust server trait receives `(cx: &Cx, dir: DirHandle, rel_path: RelPath, ttl: Duration, reason: Text)`: the anchor (default caller workspace in the CLI) arrives as a capability handle already checked for the `lease` right, which is how a service is prevented from resolving a caller's string with its own authority (§22.3, rule 3). The generated contract tests call `acquire` twice with one idempotency key and expect one lease; call it from a second principal and expect `LEASE_HELD` with a parsable `commands` list; acquire with a hostile `reason` and expect no foreign text or label change on conflict, `Withheld` on an uncleared explicit read and labelled data on a cleared one; repeat a keyed revoke after reply loss and require one token advance, reject stale fences or changed arguments, race missing-leaf and glob acquisition against rename, and call acquire with `--dry-run` and expect no entry in the lease table.
+Where the negotiated protocol revision defines tool annotations, the generator also emits the read-only, destructive and idempotent hints derived from the effect class and idempotency attribute. The Rust server trait receives `(cx: &Cx, dir: DirHandle, rel_path: RelPath, ttl: Duration, reason: Text)`: the anchor (default caller workspace in the CLI) arrives as a capability handle already checked for the `lease` right, which is how a service is prevented from resolving a caller's string with its own authority (§22.3, rule 3). The generated contract tests call `acquire` twice with one idempotency key and expect one lease; call it from a second principal and expect `LEASE_HELD` with a parsable `commands` list; reuse the key for a different free leaf and require conflict 4 without a fabricated holder or second grant; acquire with a hostile path component and `reason` and expect no foreign text or label change on conflict, `Withheld` on an uncleared explicit read and labelled data on a cleared one; repeat a keyed revoke after reply loss and require one token advance, reject stale fences or changed arguments, race missing-leaf and glob acquisition against rename, and call acquire with `--dry-run` and expect no entry in the lease table.
 
 ### D.11 Mission contract and recovery
 
@@ -8035,6 +8181,44 @@ Use the Nerve envelope on IPC, CLI and MCP. Scope all identifiers to an authoriz
 
 **Retries.** The CLI returns a stable job reference and the D.2 disposition. Use 12 for known pending work and 11 for unresolved dispatch, even across a lost reply. Only poll or probe that operation. Pre-authorized internal replicas of pure work are separate operations under the same parent limits. Expose the underlying command's exact exit or signal separately from the query status. An RCH or Cargo adapter returns the original tool status and one coherent diagnostic stream, never a green result for a failed command or an unreachable worker. A status query that succeeds does not mark the job successful. Require identical normalized results across all three surfaces under expiry, revocation, partial visibility, concurrent cancellation and response loss.
 
+### D.13 Eidetic Engine contract
+
+`fos.memory@1` (DEC-83, DEC-84). Every call takes a delegated `Cx`. Discover the interface and supported subcommands through the existing catalogues. Show only the resume slice and a way to inspect it by default. Keep detailed diagnostics discoverable without adding every memory operation to every model prompt.
+
+| Record | Required content |
+|---|---|
+| `Scope` | Principal, session, purpose, workspace and branch incarnation, permitted source handles, optional explicit team or mission grant, policy and withdrawal generations. Server derives authority. Client selectors can only narrow it |
+| `Revision` | Scoped opaque ID, predecessor, kind, level, subject with version, provenance group, recording anchor, validity interval, audience, joined labels, body reference and digest, retention, status and review record |
+| `EvidenceRef` | Source type and scoped identity, immutable revision, origin and embedding, original mediation, projection version, digest, half-open byte span and coverage state. Excerpts are `Epistemic<Untrusted<Text>>` under D.3. A reference carries no ambient read right |
+| `Decision` | Goal, options, selection, premises, evidence for and against, independent origins or unknown, rejected paths and revisit predicates. Typed edges include `supports`, `contradicts`, `derived_from`, `supersedes` and `tested_by` |
+| `Pack` | Scope commitment, query receipt, recording and validity cuts, realized modes, ranking and model versions, ordered revisions, supporting and opposing citations, exact encoded byte usage and limit, estimated tokens, visible omissions by reason, coverage and freshness. Unknown totals stay unknown |
+| `Advice` | Typed risk or task finding, applicable predicates, sources, uncertainty and optional registered check ID. Any suggested action is generated from trusted identifiers. No shell text from a memory enters `commands` |
+| `ProofView` | Admission verdict, ledger state, evidence identity, effective expiry, verifier, expected and observed checks, normalized terminal result or reason missing, receipt, release status and invalidation causes. Keep the terminal tool exit separate from query success |
+
+**Calls and effects.** All memory writes require a key, dry run and explicit scope. Compare expected generations on revisions, sharing and withdrawal. A repeated key returns the recorded result under current disclosure checks. Changing the target or content conflicts. Accounting, access audits and requested verifiable-read receipts follow the common contract without training the ranker or modifying memories.
+
+| `fos memory` operations | Authority and effect | Required behavior |
+|---|---|---|
+| `resume`, `orient`, `pack`, `ask`, `why`, `compare`, `preflight`, `proof show` | Scoped read, R0 | No initialization, writes to source stores, consent expansion, feedback, dispatch or shell evaluation. An explicit `ask` or `why` requests cited content within scope. Lists never imply that request. `compare --against current` carries both cuts. A status lookup cannot start a check |
+| `watch` | Read and subscribe, region-bound live stream | §20.6 cursor, expiry and resync. Durable registration is a separate keyed write |
+| `remember`, `outcome`, `challenge`, `checkpoint`, `import` | R1 only for private, reversible state under the source grant | Preview body classes, projections, cost and retention. Record which inputs were omitted. Persist via §23.11.2. Changes to a shared head require separate review |
+| `promote`, `share`, `withdraw`, `forget` | Name the affected audience and objects. R2 for compensable shared changes, R3 for irreversible destruction or uncontained disclosure | Warden decides the actual effect. Require distinct policy authority for an intake ban or changed consent. Apply the control-plane rules where applicable. Never present redaction as a declassification permit |
+
+**CLI boundary.** Every Nerve response, including the one used by `ee`, retains D.1 and D.2 through the OS boundary. The compatibility renderer translates only at the edge. Stock tool exits and EE records remain explicitly foreign. `fos-ee` installs the generated `ee` command with versioned grammar and result codecs. Negotiate `ee capabilities` and schemas before use. Test `ee resume`, `ee orient`, `ee pack --read-only`, `ee ask`, `ee why`, `ee remember`, `ee outcome`, task and command preflight, proof, handoff and curation fixtures against the pinned upstream. Map a workspace path only through a caller-held directory. Inventory every additional verb, flag, renderer and version in the parity corpus. Expose unsupported combinations explicitly. Keep the full upstream tool available in a confined Linux zone for separately granted stores. No automatic switch to that tool after admission. Never silently operate on a different workspace.
+
+**Translation tests.** Preserve upstream schema, status, error code, degradation reasons, omissions and repair evidence on the versioned EE surface. Decode the schema and semantic result before generating a D.1 response. Do not pass a foreign exit code through as a D.2 verdict. Keep `ee.response.v2`, `ee.error.v2`, nested `ee.pack.v2` and `ee.proof_broker.v1` separate from OS envelopes. Treat malformed or unknown versions as integrity or compatibility failures. Never route a suggested repair without new authority.
+
+| Example observation | Native interpretation |
+|---|---|
+| Successful resume with `resume_no_session_evidence` | No supported conclusion about unobserved history. Report coverage and `Unknown` unless a complete scoped source establishes absence |
+| Explicit read reports `workspace_store_missing` (EE 0.19.0 exit 10) | Missing named store, D.2 code 3. An optional situation slice may instead report the missing input. Never report partial writes |
+| Complete, authorized search with zero matches | Success, zero visible matches for that query and cut. No non-use proof |
+| Successful pack with `memory_drift_source_missing` | Flag stale provenance, withhold current verification and show a checked refresh path |
+| `already_recorded` or `remember_idempotency_conflict` | Replay without reinforcement, or code 4 on changed content |
+| `wait_for_inflight`, `dispatch_allowed` or `reuse_existing` | Report the broker verdict as data. Verify the referenced run independently before describing its result. No new dispatch from this read |
+
+**Recovery fixtures.** Exercise CLI, MCP, native IPC and the pinned compatibility client. Seed a missing workspace, denied team, empty journal, stale anchor, ignored dissent, split Unicode span, one-byte budget overflow, changed scope, duplicated alias, lost writer reply, poisoned advice, old backup, counterfactual with two equal-cost checks and a partial worker transfer. Log fixture, seed, cuts, opaque subject and attempt IDs, disposition, counts and redacted digests under the same access policy. No prompts, secret arguments or retrieved text in ordinary telemetry. Require each checker to catch its seeded defect before the positive run.
+
 ---
 
 ## Appendix E — Glossary
@@ -8055,6 +8239,7 @@ Terms are defined as this plan uses them. Where a term has a wider meaning elsew
 | **Warden** | The policy service that decides consequential effects and issues permits (§22.5). |
 | **Depot** | The content-addressed store for images, packages, sealed executables and models (§21.1). |
 | **Worker pool** | One graph of verified jobs across machines. `poold` connects RCH commands and RABS actions to regions, placement, budgets and recovery (§26.6). |
+| **Eidetic Engine** | The memory service `memoryd`. It explains prior decisions and what would change them, with evidence, through Nerve, `fos memory` and `ee` (§23.11). |
 | **Glass** | The compositor (§25.5). |
 
 ### E.2 Kernel and runtime terms

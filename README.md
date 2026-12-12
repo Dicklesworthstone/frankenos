@@ -35,6 +35,7 @@
 | Policy | **Warden** decides effects such as publishing a branch. A broker records durable intent before dispatch, spends one permit and records the outcome. A lost reply triggers recovery. |
 | State | **Witness** records what happened in append-only, hash-linked streams. **Atlas** lets you query any retained point in that history, capture live observations and subscribe to changes. |
 | Agents | Kernel principals with budgets, mailboxes, enforced file leases and a workspace branch each. One interface definition yields an IPC interface, an MCP tool and a CLI command with one contract. |
+| Decision memory | [Eidetic Engine](#pick-up-where-another-agent-left-off) remembers why a fix was rejected, links the original evidence and alerts the next agent when the reason changes. |
 | Undo | [Undo an entire session](#complete-session-undo). Restore everything reversible to a checkpoint, run compensations across services and list irreversible effects by name. |
 | Audit | [Prove what an agent did and did not do](#proof-of-use-and-non-use). Signed certificates can show that a build read its source and never touched the signing keys. |
 | Experiments | [Run two fixes from the same checkpoint](#try-two-fixes-without-acting-twice), compare where their executions diverged and promote the verified result. |
@@ -57,6 +58,9 @@ $ fos swarm start --repo https://example.org/project.git --agents 12 --budget te
 # Each agent gets a zone, a workspace branch, a mailbox and a slice of the budget.
 
 $ fos situation                                  # recorded state and timestamped live observations
+$ fos memory why mem_17                          # evidence for a decision and what would change it
+$ fos memory ask "Can we enable it?"            # cited answer, conflicting evidence or uncertainty
+$ fos memory compare mem_17 --against current   # which premises still hold
 $ fos atlas query "select id, resource, consumed from budgets order by consumed desc, id limit 10"
 
 $ fos approve list                               # effects waiting for a human
@@ -114,6 +118,26 @@ A build stalls after a dependency change. Give two agents the same checkpoint an
 ### Follow one failure across four views
 
 With `fos inspect`, select the failing test in FrankenTUI and follow its dependency chain through a process, a service and a storage queue. Open the same selection in an accessible fmd document, scrub through time in a franken_threed scene, or give an agent the typed graph through Nerve. Each view distinguishes observed, inferred and simulated events. A reader without access to a subtree should see no change in counts, page boundaries or layout when it grows. Revoking access also invalidates pending redraws. [Live inspection, §25.7](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#257-native-3d-renderer)
+
+## Pick up where another agent left off
+
+**Why did we disable that optimization?** Three agents say it broke a test. [Eidetic Engine](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#2311-eidetic-engine) follows all three reports back to one failing run. The old compiler is gone. On the next `fos situation`, the successor sees the open task, the original failure and the changed compiler, with a link to the smallest check that could settle the question.
+
+| What you do | What FrankenOS should show |
+|---|---|
+| Open the affected file or select a failing test | The decision, alternatives, evidence and rollback condition. A rename can preserve a verified link. An ambiguous match asks for review |
+| Ask `fos memory why mem_17` | Which sources support it, which disagree, and what conclusion changes if you remove the one original experiment |
+| Ask `fos memory ask "Can we enable it?"` | A cited answer for the old configuration and an explicit gap for today's tree. Follow a citation to the exact passage or run |
+| Check the proof | See a matching result, join an eligible check already running or inspect what needs rerunning. A changed dirty file, target, toolchain or missing terminal result can disqualify a match |
+| Try two fixes, undo one and hand off the other | Keep each branch's notes private. Publish just the reviewed lesson. The next agent receives the decision and its limits even if it uses a different harness |
+
+**Use it where you work.** `memoryd` serves the same answers through Nerve, MCP, `fos memory` and a first-party `ee` command. The `ee` client preserves its versioned wire format at the edge, while native calls use the common OS envelope and exit codes. A shell can explain a failure, Pi can resume an interrupted task, and an application can attach a decision to a file, service or document. A watch reports a changed premise with the original evidence. It cannot run commands. Automatic orientation shows approved context only. An explicit read labels foreign text with its source. At G4 the terminal, accessible desktop, fmd document and 3D inspector follow the same references. At G5 the decision travels with a portable mission.
+
+**Keep control of what sticks.** Working notes expire with their session unless checkpointed. Choose which events can become durable observations, reviewed claims, playbook rules or signed skills. Preview imports and their omissions. Scope search to the current workspace by default. Shared results need separate grants, including for metadata, bodies and embeddings. Pool workers receive only declared inputs. Withdrawing a source invalidates dependent answers and cached context. Blocking future intake is a separate choice that survives restore. The system reports any retained audit evidence, offline copies and disclosures it cannot undo.
+
+**Verify the answer.** Witness records a revision and Depot holds its encrypted body. Atlas and search indexes can rebuild. A pack fits an exact byte budget and reports missing, stale or omitted evidence. Check permissions before ranking and again at delivery. Verify the complete reconstructed answer when applying a delta. Replaying a captured reply, recomputing it from frozen inputs and looking it up today are three different operations.
+
+**Advice stays advisory.** A memory can warn about a command, suggest a check or explain a past repair. It cannot authorize or suppress a command, sign off a mission or count one worker's result as two independent runs. A successful query can still contain stale evidence. [Memory interface and examples, D.13](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#d13-eidetic-engine-contract)
 
 ## Four moonshots for agent work
 
@@ -191,7 +215,7 @@ FrankenOS is not one trick. It is the composition of eight bets, each with a kil
 | **B3** | Linux compatibility as a contained personality | Graft and Vessel run Linux workloads within the authority and budget of their zone. |
 | **B4** | No ambient authority; effects are the unit of policy | Capabilities everywhere; Warden decides consequential effects. |
 | **B5** | State is queryable, versioned and evidenced | Witness is the truth; Atlas is a rebuildable SQL view of it. |
-| **B6** | Agent-native by construction | Agents are principals; every interface obeys one machine-first contract. |
+| **B6** | Agent-native by construction | Agents are principals. One contract connects tools, decision memory and evidence across sessions. |
 | **B7** | Built for 128 cores and NVMe from the first line | Per-core everything; cores are spent to save cycles. |
 | **B8** | Deterministic and verifiable by construction | The simulator comes before the feature, always. |
 
@@ -201,7 +225,7 @@ FrankenOS is not one trick. It is the composition of eight bets, each with a kil
 
 ```
 ┌────────────────────────────────────────────────────────────────────────────────────┐
-│ ZONES — capability-confined environments; each is a region with a budget and labels │
+│ ZONES — each zone is a capability-confined region with a budget and labels         │
 │                                                                                    │
 │  agent zone (×N)        dev zone                 net-facing zone     system zone   │
 │  ┌──────────────────┐   ┌─────────────────────┐  ┌───────────────┐  ┌───────────┐  │
@@ -209,19 +233,19 @@ FrankenOS is not one trick. It is the composition of eight bets, each with a kil
 │  │ tools, shells    │   │ node apt (ELF,      │  │               │  │ services  │  │
 │  │ workspace branch │   │ unmodified)         │  │               │  │           │  │
 │  └──────────────────┘   └─────────────────────┘  └───────────────┘  └───────────┘  │
-│   Rung 0 native │ Rung 1 Linux ABI + FrankenLibC │ Rung 2 Linux ABI + image libc    │
-│   Rung 3 real Linux kernel in a Vessel microVM                                      │
+│   Rung 0 native │ Rung 1 Linux ABI + FrankenLibC │ Rung 2 Linux ABI + image libc   │
+│   Rung 3 real Linux kernel in a Vessel microVM                                     │
 ├────────────────────────────────────────────────────────────────────────────────────┤
-│ SERVICE PLANE — asupersync programs; one principal and one manifest each; Nerve bus │
-│  Warden   Witness   Atlas   Depot   ffsd   blockd   netd   drivers   Vessel   ...   │
+│ SERVICE PLANE — asupersync programs, one principal and manifest each, Nerve bus    │
+│  Warden  Witness  Atlas  Depot  ffsd  blockd  netd  drivers  Vessel  memoryd  ...  │
 ├────────────────────────────────────────────────────────────────────────────────────┤
-│ NUCLEUS — safe no_std Rust, one address space                                       │
-│  objects + capabilities │ regions · obligations · budgets │ scheduler │ VM + page   │
-│  cache + pager │ IPC + completion rings │ VFS core │ socket objects │ Graft         │
-│  (Linux personality, one confined instance per Linux zone)                          │
+│ NUCLEUS — safe no_std Rust, one address space                                      │
+│  objects + capabilities │ regions · obligations · budgets │ scheduler │ VM + page  │
+│  cache + pager │ IPC + completion rings │ VFS core │ socket objects │ Graft        │
+│  (Linux personality, one confined instance per Linux zone)                         │
 ├────────────────────────────────────────────────────────────────────────────────────┤
-│ FRAME — the kernel's unsafe code, ledgered: boot, MMU, traps, context switch,       │
-│  interrupts, timers, SMP, IOMMU, virtualization extensions                          │
+│ FRAME — the kernel's unsafe code, ledgered for boot, MMU, traps, context switch,   │
+│  interrupts, timers, SMP, IOMMU and virtualization extensions                      │
 └────────────────────────────────────────────────────────────────────────────────────┘
         x86_64 (UEFI, ACPI)         aarch64 (UEFI, ACPI or device tree)     fos-lab
 ```
@@ -230,7 +254,7 @@ FrankenOS is not one trick. It is the composition of eight bets, each with a kil
 
 **The placement rule.** The kernel holds mechanism and the kernel half of hot paths. Anything with policy, protocol complexity, a storage format or a `std` dependency is a service. Each data path has a benchmark gate that can change where it runs.
 
-**Ten named subsystems.**
+**Named subsystems**
 
 | Name | What it is |
 |---|---|
@@ -243,6 +267,8 @@ FrankenOS is not one trick. It is the composition of eight bets, each with a kil
 | **Atlas** | Queryable system state on FrankenSQLite |
 | **Warden** | The policy service that authorizes effects for brokers to carry out |
 | **Depot** | The content-addressed store for images, packages, sealed executables and models |
+| **Eidetic Engine** | `memoryd` connects decisions, evidence, skills, review and session recovery across applications |
+| **Worker pool** | `poold` runs one verified graph of work on authorized machines through RCH and RABS |
 | **Glass** | The compositor |
 
 ### Automatic microVM fallback
@@ -287,15 +313,19 @@ Graft tests staged and combined namespaces, synchronized seccomp filters, signal
 
 **Request, drain, finalize.** The kernel reserves cleanup work before it admits a resource or a new guest. Even a fault that leaves zero user cleanup time cannot spend this reserve. At close, Nucleus recalls unused per-core allocations, charges actual spend once and returns the balance. Give a child 5 of 12 units, let it spend 2 and close it. The parent has 10 available and 2 spent. [Regions and budgets, §§7.3–7.5](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#73-regions)
 
+**Custody during cleanup.** A completion slot reserved by the kernel stays charged until it publishes the terminal result. An abandoned user reply still faults. If an operator hands off a session with 4 of 10 units tied up in an unresolved call, the successor gets at most 6. It can query the old operation under a scoped grant. It cannot send that operation again by reusing the old key. [Session handoff](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#236-principals-and-sessions)
+
 One operation opens a region and funds its budget. Hybrid Rust services receive native cancellation on every thread through their control pages and completions. A fault inside Graft stops the instance, wakes waiting siblings and drains tracked kernel references before reclaiming its private arena. No kernel unwinder is necessary. User programs still have normal unwinding. [Component fault containment, §7.9](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#79-fault-containment-for-in-kernel-components)
 
 - **IPC.** Reply, timeout, cancellation and peer loss race for one result. The winner ends caller charging and invalidates outstanding reply tokens. A server working under the caller's authority must detach before the region closes, even if both processes keep running.
-- **I/O.** A kernel operation ID prevents late cancellation or credits from affecting a reused application tag. Every consumed submission has room for one terminal result. A full ring leaves the next entry unconsumed. Multishot operations use separate space and credits for progress, so even a paused timer with zero credits can finish on cancellation. [Completion rings and channels, §§10.3–10.4](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#103-completion-rings)
+- **I/O.** A kernel operation ID prevents late cancellation or credits from affecting a reused application tag. Every consumed submission has room for one terminal result. A full ring leaves the next entry unconsumed. A linked timeout reserves both terminal slots before the operation starts and arms before dispatch. Multishot operations use separate space and credits for progress, so even a paused timer with zero credits can finish on cancellation. [Completion rings and channels, §§10.3–10.4](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#103-completion-rings)
 - **Files.** If a rename races cancellation, the kernel must know which won even when the filesystem server loses its reply. A winning cancellation prevents later publication. A published rename keeps its result. At G1 the real ext4 adapter must stage a private mutation, then publish or discard it exactly once. A shared decision table avoids an extra round trip. A server failure can still abort an unpublished reservation. The visible result and its reply must become available together. A remount fences stale attempts (`UCR-37`). At G3 a restarted server must also recover the recorded reply. Durability still requires the appropriate sync. [Filesystem protocol, §18.5](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#185-the-filesystem-server-protocol-sto04)
-- **Audit capacity.** Ordinary audited work reserves space first. A bounded synchronous call returns `WOULD_BLOCK` if it cannot reserve. Teardown and revocation have separate capacity. Exhausting it records a gap and blocks new consequential permits while cleanup continues.
-- **Leases.** An agent can reserve an existing subtree, a future filename or a bounded pattern under a directory handle. Open mappings retain their ancestry. Revocation has an idempotency key and fences writers before the token changes. Sync blocks the successor while the previous region finishes closing. A conflict omits the other agent's reason. `fos lease show <id> --fields reason` checks clearance before delivering labelled text.
+- **Audit capacity.** Ordinary audited work reserves space first. A bounded synchronous call returns `WOULD_BLOCK` if it cannot reserve. Each admitted zone has protected capacity so a noisy neighbour cannot take every slot. Teardown and revocation have separate capacity. Exhausting it records a gap and blocks new consequential permits while cleanup continues.
+- **Leases.** An agent can reserve an existing subtree, a future filename or a bounded pattern under a directory handle. Open mappings retain their ancestry. Acquisition and revocation check retry keys. Changing the payload under the same key returns a conflict. Revocation fences writers before the token changes. Sync blocks the successor while the previous region finishes closing. A default listing uses a system alias. Foreign paths and reasons stay out of conflicts. `fos lease show <id> --fields reason` checks clearance before delivering labelled text.
 
 The native ABI defines typed calls for permits, label changes, memory and buffer registration, device and VM control, debugging and Port receives. The ring layout freezes with the core at G2. Extension operations freeze with their owning group at G3. [Native ABI, Appendix A](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#appendix-a--native-abi-contract)
+
+G2 also freezes the Hybrid gateway and libc-mode startup tags. Wait, wake and requeue distinguish private keys from shared keys, including at the same address. Graft enforces write and execute transitions across every alias by G2. The G3 extension gate retains the scaling work. Linux compatibility tests cover the base `no_new_privs` flag separately from sandbox composition, plus an empty `/proc/modules` and a missing unlisted path.
 
 ### When a push loses its reply
 
@@ -350,6 +380,7 @@ The suite inventory accounts for nested projects, aliases and examples as well a
 | **asupersync** | Nucleus implements its lifetime semantics in `no_std` Rust. Services and the lab use its runtime, with QUIC, TLS and RaptorQ. |
 | **ATP** (from asupersync) | The default file transfer system (`fos transfer`). QUIC comes first. Direct fallback requires authenticated encryption of both UDP symbols and the TCP control stream (UCR-34). |
 | **[RCH and RABS](https://github.com/Dicklesworthstone/remote_compilation_helper)** | Existing command hooks and build-action scheduling, leases, cache and delivery recovery. A versioned native integration connects them to `poold`, asupersync, Depot and Witness. The current Tokio client and bundled SQLite dependency stay outside the trusted build. |
+| **[Eidetic Engine](https://github.com/Dicklesworthstone/eidetic_engine_cli)** | First-class decision memory with `cass` transcript import, `cm` playbooks and `ms` skills. A native library subset must qualify without the stock tool's `ring`, `zstd-sys`, host discovery, tokenizer dependency or model downloads. |
 | **FrankenSQLite** | Atlas starts in memory, rebuilt from a checkpoint and Witness. The memory profile must pass SQL, reader consistency and interrupted recovery tests. Its durable database must pass [six qualification checks](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#202-frankensqlite-qualification-sta02). |
 | **FrankenFS** | The filesystem engine inside the `ffsd` service |
 | **FrankenLibC** | The memory-safe libc for Linux zones |
@@ -375,7 +406,7 @@ At G4 the default FrankenGit path must handle a whole developer workflow from cl
 
 A declared, authorized model request is R1 for both direct and service-selected routing. Versioned provider profiles admit streaming, reasoning and bounded caching while rejecting stored response chains, server tools and external connectors. Where supported the adapter forces `store: false`. A local-only mission always stays local.
 
-The dependency checks trace actual target features and linked artifacts, including tokenizers' optional native edges and FrankenSQLite's stack helpers. Native router admission requires explicit registration. The [crate map](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#321-repository-layout-and-the-crate-map) includes `fos-suite`. The suite integration map also assigns frankensonos's DNS codec to discovery.
+The dependency checks trace actual target features and linked artifacts, including tokenizers' optional native edges and FrankenSQLite's stack helpers. Native router admission requires explicit registration. The [crate map](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#321-repository-layout-and-the-crate-map) includes `fos-suite`, `memoryd` and `fos-ee`. The suite integration map also assigns frankensonos's DNS codec to discovery.
 
 ---
 
@@ -389,15 +420,21 @@ The dependency checks trace actual target features and linked artifacts, includi
 | `Hosted` | Services run as ordinary processes on Linux and on macOS for development. They report the mediation the host actually supplies. On existing swarm hosts they run beside the current tools until the owner authorizes a migration. The Windows and mobile worker subsets have their own hosted evidence. |
 | `Native` | QEMU boots both architectures under a host judge. Separate runs on the reference machine establish hardware claims. |
 
+Every compact reply and refusal identifies the embedding and mediation for the affected families. Witness preserves original provenance when a hosted observation later appears on a native machine. If Witness cannot commit, a private write can still proceed where no durable record is required. A new lease or durable memory change must wait or fail.
+
 **An independent answer.** [`fos-reference`](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#293-the-reference-model-and-the-oracle-suite) uses only `std` and its own types and transition rules. The harness compares both implementations after each step, including refusals, rights, obligations and budget balances. Hand-computed examples such as the 12-unit budget above run at both 4 KiB and 16 KiB page sizes. Each checker must accept the valid trace and catch its seeded defect.
 
 **Readiness and integration.** A harness can unlock development once it detects known faults on model inputs. The gate still requires it to test the actual implementation. For example, the QEMU judge first learns to distinguish good, malformed and missing markers. Both architectures must then boot. A guest that demonstrably misses its deadline fails. A runner that times out before judging it reports **did not run**.
+
+At G1 a static syscall subset unlocks Hybrid and socket work. A supervisor fixture unlocks the drivers, and driver fixtures unlock storage and networking. The full gate still requires every Tier 0 probe, Hybrid smoke tests, mounted ext4, native and BusyBox network tests and real service restarts. `fos situation` shows volatile audit status until native Witness arrives.
 
 **Performance.** Run the incumbent and FrankenOS together in repeated four-run blocks, alternating in ABBA order. On bare metal the harness drives four boots per block. Match durability and device preparation. Resample whole independent blocks, check the upper confidence limit for costs and the lower one for rates. Explicit numeric thresholds bind exactly. Verbal parity has a 5% non-inferiority margin. A flat scaling curve stays in the results. A self-speedup alone establishes no win over Linux. [Measurement rules, §30.1](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#301-rules-for-an-admissible-number)
 
 **Hardware.** Trace a build under competing agent and NVMe traffic from one core through a dedicated 128-physical-core campaign. Measure interactive tail latency, cancellation delay, polling cost and queue placement across memory domains. Count SMT siblings separately. Apple M5 guest results and G5 native Apple Silicon results have separate rows. The native tests move work between core classes with 16 KiB pages. [Machine matrix, §30.4](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#304-machines-and-environments)
 
 **Worker pool.** [WF-16](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#2665-qualification-on-a-real-pool) compares verified completions against the primary alone and tuned same-fleet incumbents, including RCH and RABS. Count transfer, verification, retries, foreground disruption and energy. G4 targets 1.5× the primary’s throughput on a fixed mixed workload with at most 5% additional foreground latency at the 95th percentile on interactive donors. G5 calls for 32 physical participants across three sites, a separate 1,024-worker simulation and a 20% gain in useful work per joule over the same fleet in energy mode. Every device class has to contribute a verified result.
+
+**Decision recovery.** [WF-17](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#23111-resume-a-decision-in-one-call) tests whether the next agent takes the right first action. `PL-memory` targets at least 20% fewer median input tokens than Linux equipped with `ee` and the suite tools, with no loss of success or correct abstention and no higher p95 latency. A separate run disables suggestions. Count failures at the full allowance. Test cold starts, conflicting citations, false approvals and withdrawal during transfer. These are targets.
 
 **Gate verdicts.** [The gate](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#2910-gates-and-verdicts) fixes the expected checks in advance and binds each result to the committed tree, dependency lock, target, embedding, fixture and run. A failed assertion or invalid manifest fails the gate. Otherwise any missing, skipped or zero-test result leaves it **did not run**. Only a complete, nonempty set of passes is green. Required proofs stay visible if a tool cannot run. Automation uses DSR directly and heavy builds use RCH. GitHub Actions is prohibited.
 
@@ -423,10 +460,11 @@ The dependency checks trace actual target features and linked artifacts, includi
 **Planning stage.** No workspace, crate, product test or bootable image exists. No product gate has run. All performance thresholds are targets.
 
 - **Review.** Fable 5.2 produced the [original plan](https://github.com/Dicklesworthstone/frankenos/commit/5cc28b6da70e1bee00da15fa8045cdbea9562f40). Astra 6.3 reviewed and revised the architecture, workloads and moonshots. Gemini 4 Neon independently audited the technical design and proposed eight upgrades, now integrated into the plan. [Review history, §36.1](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#361-status-of-this-document)
-- **Dependency checks.** All 250 tasks have matching work items. The 646 direct task dependencies are acyclic, with no prerequisite starting at a later gate. All 39 upstream requests agree with their 52 consumer links. All 54 tasks with no downstream task are mapped to their final gates. Splitting nine prerequisites into readiness and integration produced an acyclic 259-node model with 673 edges. It caught all 15 seeded cycles. The 52 invariants name their first checks, including the checks that gain additional owners later.
-- **Qualification.** Five bounded models and failure scenarios cover false completion, private feedback, unsafe work sharing, split authority and competing worker results. The G3 report collects every result before the gate decides whether the release qualifies. These are planned tests.
+- **Dependency checks.** All 255 tasks have matching work items. The 690 direct dependencies are acyclic, with no prerequisite starting at a later gate. All 40 upstream requests agree with their 54 consumer links. All 48 tasks without a downstream task map to final gates. Splitting 13 prerequisites into readiness and integration produced an acyclic graph with 268 nodes and 735 edges. It caught all 20 seeded readiness cycles and all 34 reversed prerequisites on the five new tasks. The 54 invariants identify their first checks and later extensions.
+- **Qualification.** Six bounded models and failure scenarios cover false completion, private feedback, unsafe work sharing, split authority, competing worker results and memory disclosure. The G3 report collects every result before the gate decides whether the release qualifies. These are planned tests.
 - **Design checks.** Small ordering experiments found four premature filesystem successes in 20 orderings if reservation counted as commit, and four premature TCP buffer releases in six orderings if acknowledgement alone freed the payload. The revised rules avoid both in these examples. Reusing a submission tag also misdirected a delayed cancellation or credit, while operation IDs preserved the target. Policy generation checks preserved the two unrelated approvals across 16 modeled cases. In a separate model of two workers and the primary, a delayed unchecked write violated cancellation, fencing or single publication in 3,528 of 5,040 orders. An atomic recheck violated none in that model. [Record of checks, §36.6](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#366-record-of-checks)
-- **Open dependencies.** A fallback covers only the specific role it qualifies for. The existing MCP client cannot establish server conformance. The hosted mail service still needs the storage library in UCR-32. Shared encoder and decoder state requires a qualified suite driver or an equivalent verified adapter (UCR-38). The native pool adapter and cross-version RCH and RABS checks are UCR-39. Portable effects need a broker that enforces the final handoff. [Critical path, §33.3](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#333-the-critical-path-to-each-gate)
+- **Eidetic checks.** In two isolated synthetic workspaces, installed `ee` 0.19.0 reported successful but degraded resume before initialization while orient and pack reported a missing store. An empty pack, a stale hit, an identical retry and a changed-payload conflict produced distinct results. A separate four-order model allowed two stale releases with a lookup-only check and zero with atomic delivery authorization. Adding a hidden record changed the top visible item or its score when filtering came too late. These are CLI and design checks only.
+- **Open dependencies.** A fallback covers only the specific role it qualifies for. The existing MCP client cannot establish server conformance. The hosted mail service still needs the storage library in UCR-32. Shared encoder and decoder state requires a qualified suite driver or an equivalent verified adapter (UCR-38). The native pool adapter and cross-version RCH and RABS checks are UCR-39. UCR-40 covers the Eidetic library and compatibility corpus against the [0.20.0 source snapshot](https://github.com/Dicklesworthstone/eidetic_engine_cli/tree/ad0972d7a039c73f8582320cdd84494812b7426a). Portable effects need a broker that enforces the final handoff. [Critical path, §33.3](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#333-the-critical-path-to-each-gate)
 - **Architecture reviews.** A failed design must be replaced and rechecked against the original goals. The hosted plane remains available for experiments while the product target stays a bootable OS.
 
 **[The road to release](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#332-gates)** includes these milestones. Each gate also requires every task increment and invariant check due by that point.
@@ -436,9 +474,9 @@ The dependency checks trace actual target features and linked artifacts, includi
 | G0 | Spark | The lab compares Nucleus with the independent model over a million operations. Both architectures emit verified QEMU markers. One Nerve interface works across IPC, CLI and MCP. |
 | G1 | First Breath | Multiprocessor x86_64 boot, aarch64 user mode, static Linux binaries on Graft, ext4 through FrankenFS and TCP. A driver restart and a network shard restart must show different, explicitly bounded effects on connections. The hosted plane runs session replay and a two-week comparison with existing tools. |
 | G2 | Stitched | A Debian zone runs `apt`, `cargo`, `git`, `python` and `node`. Native services, SSH, self-build, complete session undo, subscription recovery, signed executable admission, approval recovery and the core ABI freeze qualify. |
-| G3 | Alive (**v1.0**) | Swarms run in VMs and on the reference machine. Automatic Vessel fallback, proof of use and non-use, isolated session forks with checked promotion, independently verified missions, update rollback, ABI extensions, security with no open critical or high findings, eight Linux application families, conformance and performance must qualify. Pair workers across two sites and complete a build after all helpers disappear. |
-| G4 | Awake | A graphical session with live evidence documents, accessible text and 3D inspection. Private assistance, dedicated virtual NICs, fast VM clones, shared search, builds and encoder work qualify. Browser and desktop workflows bring Linux coverage to ten tested families. The native filesystem format becomes the root. Retired desktops and laptops run natively. Linux, macOS and Windows companions contribute to a mixed pool. FrankenLibC and FrankenGit become defaults where their gates pass. |
-| G5 | Unbound | Bare-metal Apple Silicon with heterogeneous-core checks, a multi-host mesh, portable missions, shared local text generation and FrankenEngine as the system JavaScript runtime where its gates pass. The pool adds Android and iOS companions, a native Arm handset, accelerators and recovery after losing the primary site. |
+| G3 | Alive (**v1.0**) | Swarms run in VMs and on the reference machine. Automatic Vessel fallback, proof of use and non-use, isolated session forks with checked promotion, independently verified missions, update rollback, ABI extensions, security with no open critical or high findings, eight Linux application families, conformance and performance must qualify. Pair workers across two sites and complete a build after all helpers disappear. Resume an interrupted decision and verify the repair across harnesses. |
+| G4 | Awake | A graphical session with decision history attached to objects, live evidence documents, accessible text and 3D inspection. Private assistance, dedicated virtual NICs, fast VM clones, shared search, builds and encoder work qualify. Browser and desktop workflows bring Linux coverage to ten tested families. The native filesystem format becomes the root. Retired desktops and laptops run natively. Linux, macOS and Windows companions contribute to a mixed pool. FrankenLibC and FrankenGit become defaults where their gates pass. |
+| G5 | Unbound | Bare-metal Apple Silicon with heterogeneous-core checks, a multi-host mesh, portable missions, shared local text generation and FrankenEngine as the system JavaScript runtime where its gates pass. The pool adds Android and iOS companions, a native Arm handset, accelerators and recovery after losing the primary site. Recover cited decisions across sites and enforce withdrawal after reconnection. |
 
 The [G2 freeze waiver](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#108-versioning-freeze-and-fos-sys) can substitute the adapter suite for a blocked native runtime backend only. Fuzzing, oracle coverage, performance measurements and the backend's own qualification remain due.
 
