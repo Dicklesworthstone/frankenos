@@ -78,7 +78,7 @@ success** — one line, revert, next lever, no retraction narrative.
 
 ## Current State (read this before assuming anything exists)
 
-**FrankenOS is in the planning stage.** The repository holds the plan, this file, the README, the licence, the toolchain pin and the ignore rules. There is no workspace, no crate, no script and no test yet. The plan is at version 0.1 and has had **zero** external review rounds (plan §36). Do not start implementing subsystems until the owner says the plan has reached steady state and it has been converted to beads (task `GOV.08`).
+**FrankenOS is in the planning stage.** The repository holds the plan, this file, the README, the licence, the toolchain pin and the ignore rules. There is no workspace, no crate, no script and no test yet. Plan §36 records the contributions of Fable 5.2, Astra 6.3 and Gemini 4 Neon. Do not start implementing subsystems until the owner says the plan has reached steady state and it has been converted to beads (task `GOV.08`).
 
 Sections below that describe checks, scripts and registries describe what this repository **will** enforce. Each names the plan task that creates it. Until that task lands, say that the check does not exist; never report it as passed.
 
