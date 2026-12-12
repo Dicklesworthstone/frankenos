@@ -88,16 +88,16 @@ Sections below that describe checks, scripts and registries describe what this r
 
 `frankenos` is a **new operating system in memory-safe Rust**: a new kernel, a capability-native service plane built on asupersync and FrankenSQLite, unmodified Linux applications running inside confined zones, and AI agents as first-class principals. It is the composition point of the whole FrankenSuite. It is not a Linux distribution and not a Linux clone.
 
-It is the composition of eight bets (plan §0.3), each with a kill criterion:
+The plan sets out eight bets (§0.3). Their acceptance tests and fallback decisions are in §§33–34. Memory safety and verification remain mandatory across all routes.
 
-- **B1 — One lifetime model, kernel to application.** Regions, obligations, budgets and cancellation are kernel objects. Closing a region implies quiescence: nothing it owned survives.
+- **B1 — One lifetime model, kernel to application.** Regions, obligations, budgets and cancellation are kernel objects. At `Closed` no region-owned work survives. A separately funded broker can still owe a receipt for an earlier dispatch. Do not report closure as proof that the dispatch failed.
 - **B2 — Memory-safe to the metal.** `unsafe` exists only in the small, ledgered **Frame** layer and in the enumerated boundary crates of Doctrine #1. The kernel above Frame, the Linux personality, the SSH daemon, the TLS stack, the filesystem and the network stack are safe Rust.
 - **B3 — Linux compatibility as a contained personality.** **Graft** implements the Linux system-call interface per zone. Linux code can never hold authority its zone does not hold. A microVM (**Vessel**) runs whatever Graft cannot.
 - **B4 — No ambient authority; effects are the unit of policy.** All authority is a capability. **Warden** decides consequential effects, with a durable intent before and a receipt after.
 - **B5 — State is queryable, versioned and evidenced.** **Witness** is an append-only hash-chained log and the source of truth; **Atlas** is its SQL view on FrankenSQLite, rebuildable at any time.
 - **B6 — Agent-native by construction.** Agents are kernel principals. One **Nerve** interface definition yields a typed IPC interface, an MCP tool and a `fos` command, all under one contract.
 - **B7 — Built for 128 cores and NVMe from the first line.** No global kernel lock, per-core data paths, completion-based I/O, user-space drivers that poll.
-- **B8 — Deterministic and verifiable by construction.** The whole system runs under the deterministic simulator `fos-lab`; every concurrency failure is a seed.
+- **B8 — Deterministic and verifiable by construction.** Exercise the whole system under `fos-lab` and retain a replay seed for every modeled failure. Preserve native counterexamples and report any observation the simulator cannot reproduce.
 
 **The single source of truth for what we are building and why is [`COMPREHENSIVE_PLAN_FOR_FRANKENOS.md`](COMPREHENSIVE_PLAN_FOR_FRANKENOS.md).** Read Part I, the task you are working on in §33, and the section that owns it before writing anything.
 
@@ -206,7 +206,7 @@ If you believe you cannot do a task without breaking this rule, stop and say so.
 
 ## Adaptive-Decision Contract (decision records)
 
-Every adaptive controller — scheduler placement, memory reclaim, readahead, I/O scheduling, cache sizing, polling, rollout stages — must declare its state space, its actions, its loss matrix, its calibration metric and a **deterministic conservative fallback**; must write an evidence record per decision (sampled on hot paths, plan §31.3); and must be disabled by one switch **without changing any result**, only cost (FOS-INV-20). A threshold with hysteresis is preferred whenever it meets the acceptance criteria. No adaptive controller ships without its fallback, and the lab replays the fallback bit-for-bit.
+Every adaptive controller — scheduler placement, memory reclaim, readahead, I/O scheduling, cache sizing, polling, rollout stages — must declare its state space, its actions, its loss matrix, its calibration metric and a **deterministic conservative fallback**; must write an evidence record per decision (sampled on hot paths, plan §31.3); and must have a single off switch. Compare semantic results under identical inputs and resource outcomes (FOS-INV-20). Measure the real workload separately, including all timeouts, refusals and costs. A threshold with hysteresis is preferred whenever it meets the acceptance criteria. No adaptive controller ships without its fallback, and the lab replays the fallback bit-for-bit.
 
 ---
 
