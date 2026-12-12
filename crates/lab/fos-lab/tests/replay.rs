@@ -2,6 +2,30 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 #[test]
+fn verify_full_objects_corpus() {
+    let summary = fos_lab::objects::campaign(None).unwrap();
+    println!("{}", summary.value());
+    assert!(summary.value().contains("seeds=16384 steps=1048576 "));
+}
+
+#[test]
+fn replay_object_schedule_by_seed_in_a_fresh_process() {
+    let run = |seed| {
+        Command::new(env!("CARGO_BIN_EXE_fos-lab"))
+            .args(["objects", seed])
+            .output()
+            .unwrap()
+    };
+    let first = run("18446744073709551615");
+    assert!(first.status.success(), "{:?}", first.stderr);
+    assert_eq!(first.stdout, run("18446744073709551615").stdout);
+    let trace = String::from_utf8(first.stdout).unwrap();
+    assert_eq!(trace.lines().filter(|l| l.starts_with("seed=")).count(), 64);
+    assert!(trace.contains("step=64 "));
+    assert!(!run("18446744073709551616").status.success());
+}
+
+#[test]
 fn both_profiles_exercise_all_orders_and_replay_identically() {
     let a = fos_lab::campaign("unbound").unwrap();
     let b = fos_lab::campaign("unbound").unwrap();

@@ -572,11 +572,15 @@ With the pinned Rust toolchain installed, run the workspace from the repository 
 ```sh
 cargo test --workspace --locked --offline
 cargo run --quiet --locked --offline -p fos-lab
+cargo run --quiet --locked --offline -p fos-lab -- objects
+cargo run --quiet --locked --offline -p fos-lab -- objects 42
 ```
 
 The runner tries 64 seeds per page-size profile and prints a complete trace for each of the six distinct cases. Two virtual CPUs take turns on separate host threads. The three legal schedules place commit before cancellation, between cancellation and drain, or after drain. In the first case the parent ends with **9 free and 3 spent**. In the other two it has **10 free and 2 spent**. Each case must refuse an excessive carve, deny a write through the read-only duplicate and reject the stale handle after close.
 
-To verify that another process can reproduce the recorded turns, pipe the trace to the replayer. This example labels both ends with the current commit's tree. Use a clean checkout. The label is caller-supplied and does not authenticate the executable.
+The separate `objects` command checks 16,384 deterministic schedules of 64 operations each against the reference model. It races cancellation with settlement and tests a transferred handle after either its home or its receiver closes first. Pass a seed, such as `42`, to print the exact operations and replies. The counts measure simulated model coverage. Comparing the same inputs with Nucleus requires a kernel implementation.
+
+To verify that another process can reproduce the default runner's recorded turns, pipe the trace to the replayer. This example labels both ends with the current commit's tree. Use a clean checkout. The label is caller-supplied and does not authenticate the executable.
 
 ```sh
 export FOS_SOURCE_TREE="$(git rev-parse 'HEAD^{tree}')"
