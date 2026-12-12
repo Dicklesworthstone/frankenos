@@ -4,6 +4,8 @@ These are proposed details under [the plan](../../COMPREHENSIVE_PLAN_FOR_FRANKEN
 
 * [Objects and retirement](nucleus-objects.md) defines the model inputs and balances.
 * [Service seam and lab](seam.md) defines observations, replay and the first schedule census.
+* [Locking and preemption](locking.md) orders Frame and Nucleus guards and defines when a CPU may wait.
+* [Graft](graft.md) fixes the first clean-room Linux probes and their coverage limits.
 * [Nerve](nerve.md) defines the bindings and rejection cases.
 * [Registry checks](registries.md) specifies the first GOV.02 failure controls.
 * [Security](security.md) maps principals and effect boundaries to independent observations.

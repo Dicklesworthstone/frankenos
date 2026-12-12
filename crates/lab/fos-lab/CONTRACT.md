@@ -4,6 +4,8 @@ This safe development tool runs the [seam campaign](../../../docs/spec/seam.md) 
 
 The cooperative CPU executor runs trusted callbacks on scoped host threads. Its channels carry the execution token, virtual time and turn completion. All modeled waits yield to the executor. No callback may wait for a physical peer, retain the execution token indefinitely or use a host clock for a decision. Invalid scripts stop the run and release parked workers.
 
+Each CPU checks [guard order and wait eligibility](../../../docs/spec/locking.md) within its execution stack. A scheduling cut preserves ownership. A modeled sleep checks the live guards before parking. A callback or interrupt returning with a new guard stops the run. These observations cover simulated nesting only.
+
 Freeze an input schedule, run each step and stop on the first contract violation. Test cancellation and cleanup as explicit operations. A fresh invocation starts from an empty world. Keep the emitted trace to replay. Simulated evidence covers selected FOS-INV-02 through -07 and -09 properties. It cannot qualify Nucleus, a backend or hardware.
 
 The service scheduler holds a pending operation until a selected lab turn. Reading a ticket consumes no virtual time. The object oracle distinguishes entry owner from object home. A transfer moves rights once and leaves the original home liable. Test both close orders. Reject a changed home, a forged read, a lost write and a successful second release of the same handle.

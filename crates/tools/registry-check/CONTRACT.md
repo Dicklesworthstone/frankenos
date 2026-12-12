@@ -12,3 +12,8 @@ The caller must obtain checker identities, target inventory, due subjects
 and permitted edges independently of the observations. This layer checks
 those relationships. It cannot establish source provenance, exercise a
 checker or grant proof credit.
+
+The separate [GFT.01 test target](../../../docs/spec/graft.md) reads four
+one-byte samples and checks four absent siblings under its own Linux
+`/proc/self`. Its host test runner pays for these bounded reads. No values
+are retained. The library itself still performs no I/O.

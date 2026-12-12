@@ -20,10 +20,12 @@ const TARGETS: &[Target<'_>] = &[
     target("fos-lab", "bin", "spark-replay"),
     target("fos-lab", "test", "controls"),
     target("fos-lab", "test", "cpu"),
+    target("fos-lab", "test", "locking"),
     target("fos-lab", "test", "replay"),
     target("fos-seam-hosted", "lib", "fos_seam_hosted"),
     target("fos-seam-hosted", "test", "services"),
     target("registry-check", "lib", "registry_check"),
+    target("registry-check", "test", "graft"),
 ];
 
 const fn edge(from: &'static str, to: &'static str, kind: &'static str) -> Edge<'static> {
@@ -79,10 +81,12 @@ fn scaffold() -> Observations<'static> {
             (target("fos-lab", "bin", "spark-replay"), true),
             (target("fos-lab", "test", "controls"), true),
             (target("fos-lab", "test", "cpu"), true),
+            (target("fos-lab", "test", "locking"), true),
             (target("fos-lab", "test", "replay"), true),
             (target("fos-seam-hosted", "lib", "fos_seam_hosted"), true),
             (target("fos-seam-hosted", "test", "services"), true),
             (target("registry-check", "lib", "registry_check"), true),
+            (target("registry-check", "test", "graft"), true),
         ],
         invariants: &[CLOSE, RIGHTS],
         subjects: &[(M2, Some("NUC.01")), (M1, Some("NUC.02"))],
@@ -107,7 +111,10 @@ fn expect(case: &str, rows: Observations<'_>, group: Group, row: usize, reason: 
 fn accepts_the_safe_scaffold_including_the_hosted_test_edge() {
     let rows = scaffold();
     assert_eq!(check_scaffold(&requirements(), &rows), Ok(()));
-    eprintln!("fixture=G0 case=valid targets=12 invariants=2 subjects=2 edges=4 observed=accepted");
+    eprintln!(
+        "fixture=G0 case=valid targets={} invariants=2 subjects=2 edges=4 observed=accepted",
+        rows.targets.len()
+    );
 }
 
 #[test]

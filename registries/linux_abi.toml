@@ -1,0 +1,30 @@
+# GFT.01 probe definitions only. A source is not an execution receipt.
+schema = 1
+
+[paths.status]
+tier = 0
+x86_64 = "crates/tools/registry-check/tests/graft.rs#proc_status"
+aarch64 = "crates/tools/registry-check/tests/graft.rs#proc_status"
+
+[paths.limits]
+tier = 1
+x86_64 = "crates/tools/registry-check/tests/graft.rs#proc_limits"
+aarch64 = "crates/tools/registry-check/tests/graft.rs#proc_limits"
+
+[paths.statm]
+tier = 2
+x86_64 = "crates/tools/registry-check/tests/graft.rs#proc_statm"
+aarch64 = "crates/tools/registry-check/tests/graft.rs#proc_statm"
+
+[paths.uid_map]
+tier = 3
+x86_64 = "crates/tools/registry-check/tests/graft.rs#proc_uid_map"
+aarch64 = "crates/tools/registry-check/tests/graft.rs#proc_uid_map"
+
+# These describe Graft policy, never incumbent observations.
+[policy]
+unknown_after_filter = "absent:ENOSYS"
+missing_path = "absent:ENOENT"
+hidden_device = "/dev/kvm"
+hidden_tier = 4
+hidden_result = "refused:ENOENT"

@@ -3,6 +3,8 @@
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread;
 
+pub mod locking;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Boundary {
     Yield,
@@ -28,6 +30,7 @@ pub enum Stop {
     NestingLimit,
     TurnLimit,
     ClockExhausted,
+    Lock(locking::Violation),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +47,7 @@ pub struct Cpu {
     masked: bool,
     active: Option<Interrupt>,
     depth: u8,
+    holds: Vec<locking::Hold>,
 }
 
 impl Cpu {
@@ -65,6 +69,7 @@ impl Cpu {
     }
 
     pub fn sleep_until(&mut self, tick: u64) -> Result<(), Stop> {
+        self.check_wait(locking::Wait::Sleep)?;
         self.suspend(Boundary::SleepUntil(tick))
     }
 
@@ -82,8 +87,8 @@ impl Cpu {
         let eligible = match (request, self.active) {
             (_, Some(Nmi)) => false,
             (Nmi, _) => true,
-            (Irq(_), None) => !self.masked,
-            (Irq(new), Some(Irq(current))) => !self.masked && new > current,
+            (Irq(_), None) => !self.irq_masked(),
+            (Irq(new), Some(Irq(current))) => !self.irq_masked() && new > current,
         };
         if !eligible {
             return Ok(false);
@@ -94,7 +99,7 @@ impl Cpu {
         let saved = (self.active, self.masked);
         self.depth += 1;
         self.active = Some(request);
-        let result = handler(self);
+        let result = handler(self).and_then(|()| self.check_return());
         (self.active, self.masked) = saved;
         self.depth -= 1;
         result.map(|()| true)
@@ -174,8 +179,11 @@ fn drive(
                         masked: false,
                         active: None,
                         depth: 0,
+                        holds: Vec::new(),
                     };
-                    let result = work(&mut cpu).map(|()| Boundary::Exit);
+                    let result = work(&mut cpu)
+                        .and_then(|()| cpu.check_return())
+                        .map(|()| Boundary::Exit);
                     // An invalid schedule drops the receiving end and releases every waiter.
                     let _ = cpu.park.send(result);
                 })

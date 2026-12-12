@@ -10,24 +10,25 @@ import landing_gate as gate
 
 class Landing(unittest.TestCase):
     def setUp(self):
-        self.expected = dict(tree="a", lock="b", run="c", mode="committed", pending=[],
+        self.expected = dict(tree="a", lock="b", run="c", mode="fixture", subjects={},
                              files={"src": ["hash", 42, False]},
+                             harnesses={"tests/controls.rs controls": "controls"},
                              fixtures={"controls": dict(embedding="Simulated", fixture="d",
                                                         cases=["refuse"])},
                              commands={"cargo-test": ["rch", "exec", "--", "cargo", "test"]})
-        self.log = ("     Running tests/controls.rs (target/controls)\n"
+        self.log = ("     Running tests/controls.rs (target/controls-abcd)\n"
+                    "running 1 test\n"
                     "test refuse ... ok\n"
                     "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"
                     "[RCH] remote worker (1.1s)\n")
-        source = dict(schema="rch.source_content_receipt.v1", root_count=1,
+        source = dict(schema="rch.source_content_receipt.v1", root_count=1, worker_id="worker",
                       command_exit_code=0, command_sha256=hashlib.sha256(b"cargo test").hexdigest(),
                       roots=[dict(is_primary=True, file_count=1, files=[
                           dict(path="src", sha256="hash", byte_count=42, executable=False)])])
         data = json.dumps(source, separators=(",", ":")).encode()
         source["receipt_root"] = hashlib.sha256(data).hexdigest()
         self.log += "[RCH] source content receipt: " + json.dumps(source) + "\n"
-        self.row = dict(target="cargo-test", exit=0, log=self.log,
-                        binding=gate.binding(self.expected, "cargo-test"))
+        self.row = gate.record(self.expected, "cargo-test", 0, self.log)
 
     def evaluate(self, *rows):
         result = gate.judge(self.expected, dict(manifest=self.expected, receipts=list(rows)))
@@ -43,8 +44,10 @@ class Landing(unittest.TestCase):
     def test_offline_success_and_absent_or_duplicate_results(self):
         self.assertEqual(self.evaluate(self.row), 0)
         self.assertEqual(self.evaluate(), 2)
-        self.assertEqual(self.evaluate(dict(self.row, exit=None)), 2)
-        self.assertEqual(self.evaluate(dict(self.row, exit=103)), 2)
+        self.assertEqual(self.evaluate(gate.record(self.expected, "cargo-test", None, self.log)), 2)
+        self.assertEqual(self.evaluate(gate.record(self.expected, "cargo-test", 103, self.log)), 2)
+        with self.assertRaisesRegex(ValueError, "stale receipt"):
+            self.evaluate(dict(self.row, log=self.log + "test forged ... ok"))
         with self.assertRaises(ValueError):
             self.evaluate(self.row, self.row)
         with self.assertRaises(ValueError):
@@ -56,11 +59,12 @@ class Landing(unittest.TestCase):
 
     def test_another_library_cannot_supply_the_target_banner(self):
         fixtures = {"fos-lab": dict(embedding="Simulated", cases=["refuse"])}
-        log = self.log.replace("tests/controls.rs (target/controls)",
+        log = self.log.replace("tests/controls.rs (target/controls-abcd)",
                                "unittests src/lib.rs (target/fos_lab-1234)")
-        self.assertEqual(gate.tests(log, 0, fixtures)["fos-lab"], gate.PASS)
+        banners = {"unittests src/lib.rs fos_lab": "fos-lab"}
+        self.assertEqual(gate.tests(log, 0, fixtures, banners)["fos-lab"], gate.PASS)
         wrong = log.replace("fos_lab-1234", "fos_reference-1234")
-        self.assertEqual(gate.tests(wrong, 0, fixtures)["fos-lab"], gate.MISSING)
+        self.assertEqual(gate.tests(wrong, 0, fixtures, banners)["fos-lab"], gate.MISSING)
 
     def test_registry_fixture_requires_its_own_library_and_each_case(self):
         name = "registry-check"
@@ -69,18 +73,84 @@ class Landing(unittest.TestCase):
         cases = fixture["cases"]
         self.assertIn("tests::each_due_model_requires_its_own_owner", cases)
         self.assertGreaterEqual(len(cases), 11)
-        log = self.log.replace("tests/controls.rs (target/controls)",
+        log = self.log.replace("tests/controls.rs (target/controls-abcd)",
                                "unittests src/lib.rs (target/registry_check-abcd)")
         log = log.replace("test refuse ... ok\n", "".join(f"test {c} ... ok\n" for c in cases))
-        log = log.replace("1 passed", f"{len(cases)} passed")
+        log = log.replace("1 passed", f"{len(cases)} passed").replace(
+            "running 1 test", f"running {len(cases)} tests")
 
         def judge(output):
-            return gate.tests(output, 0, {name: fixture})[name]
+            banners = {"unittests src/lib.rs registry_check": name}
+            return gate.tests(output, 0, {name: fixture}, banners)[name]
 
         self.assertEqual(judge(log), gate.PASS)
         self.assertEqual(judge(log.replace("registry_check-", "fos_lab-")), gate.MISSING)
         self.assertEqual(judge(log.replace(cases[0], "tests::unrelated")), gate.MISSING)
         self.assertEqual(judge(log.replace(cases[0], cases[1])), gate.FAIL)
+
+    def test_cargo_inventory_rejects_new_renamed_disabled_and_missing_targets(self):
+        metadata = gate.cargo_metadata()
+        reviewed = gate.inventory(metadata)
+        self.assertEqual(len(reviewed), 19)
+        self.assertEqual(reviewed["tests/graft.rs graft"], "graft")
+        self.assertEqual(reviewed["tests/locking.rs locking"], "locking")
+        self.assertEqual(reviewed["Doc-tests fos_seam"], "Evidence")
+        self.assertEqual(reviewed["Doc-tests fos_seam_hosted"], "Hosted")
+        for change in ("extra", "renamed", "disabled", "missing", "doctest"):
+            data = copy.deepcopy(metadata)
+            package = next(p for p in data["packages"] if p["name"] == "fos-lab")
+            targets = package["targets"]
+            test = next(t for t in targets if t["name"] == "locking")
+            if change == "extra":
+                targets.append(dict(test, name="empty",
+                                    src_path=test["src_path"].replace("locking.rs", "empty.rs")))
+            elif change == "renamed":
+                test["name"] = "other"
+            elif change == "disabled":
+                test["test"] = False
+            elif change == "missing":
+                targets.remove(test)
+            else:
+                seam = next(p for p in data["packages"] if p["name"] == "fos-seam")
+                seam["targets"][0]["doctest"] = False
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "Cargo target"):
+                gate.inventory(data)
+
+    def test_second_binary_and_swapped_case_cannot_supply_a_pass(self):
+        first = self.log.split("[RCH]")[0]
+        tail = self.log[len(first):]
+        second = first.replace("controls", "other").replace("refuse", "allow")
+        zero = second.replace("test allow ... ok\n", "").replace("1 passed", "0 passed")
+        zero = zero.replace("running 1 test", "running 0 tests")
+        fixtures = dict(self.expected["fixtures"], other=dict(cases=["allow"]))
+        banners = dict(self.expected["harnesses"], **{"tests/other.rs other": "other"})
+
+        def outcomes(log):
+            return gate.tests(log + tail, 0, fixtures, banners)
+
+        # Cargo writes banners to stderr. Both banners may arrive after both bodies.
+        banners_last = "".join(first.splitlines(True)[1:] + second.splitlines(True)[1:]
+                               + first.splitlines(True)[:1] + second.splitlines(True)[:1])
+        self.assertEqual(gate.verdict(outcomes(banners_last).values()), 0)
+        self.assertEqual(outcomes(first + zero)["other"], gate.MISSING)
+        swapped = first.replace("refuse", "allow") + second.replace("allow", "refuse")
+        self.assertEqual(outcomes(swapped)["controls"], gate.MISSING)
+        self.assertEqual(outcomes(swapped)["other"], gate.MISSING)
+        self.assertEqual(outcomes(first + second.replace("allow", "refuse"))["other"],
+                         gate.MISSING)
+        for altered in (first + second + zero, first + second + second, first + first):
+            self.assertNotEqual(gate.verdict(outcomes(altered).values()), 0)
+
+    def test_missing_compile_fail_case_is_not_a_smaller_success(self):
+        fixture = gate.freeze()["Evidence"]
+        self.assertGreaterEqual(len(fixture["cases"]), 2)
+        banners = {"Doc-tests fos_seam": "Evidence"}
+        log = self.log.replace("Running tests/controls.rs (target/controls-abcd)",
+                               "Doc-tests fos_seam")
+        log = log.replace("test refuse ... ok", f"test {fixture['cases'][0]} ... ok")
+        result = gate.tests(log, 0, {"Evidence": fixture}, banners)
+        self.assertEqual(result["Evidence"], gate.MISSING)
+        self.assertEqual(gate.verdict(result.values()), 2)
 
     def test_security_spec_requires_its_own_complete_run(self):
         fixture = gate.freeze_python()["security-spec"]
@@ -106,22 +176,85 @@ class Landing(unittest.TestCase):
             with self.assertRaises(ValueError):
                 gate.judge(self.expected, dict(manifest=wrong, receipts=[self.row]))
             with self.assertRaises(ValueError):
-                self.evaluate(dict(self.row, binding=gate.binding(wrong, "cargo-test")))
+                self.evaluate(gate.record(wrong, "cargo-test", 0, self.log))
 
     def test_zero_count_missing_banner_and_failed_assertion(self):
         zero = self.log.replace("test refuse ... ok\n", "").replace("1 passed", "0 passed")
-        self.assertEqual(self.evaluate(dict(self.row, log=zero)), 2)
-        self.assertEqual(self.evaluate(dict(self.row, log=self.log.replace("controls", "cpu"))), 2)
-        self.assertEqual(self.evaluate(dict(self.row, log=self.log.replace(" ... ok", " ... FAILED"),
-                                            exit=None)), 1)
-        self.assertEqual(self.evaluate(dict(self.row, log=self.log.split("[RCH] source")[0])), 2)
+        for log in (zero, self.log.replace("controls", "cpu"), self.log.split("[RCH] source")[0]):
+            self.assertEqual(self.evaluate(gate.record(self.expected, "cargo-test", 0, log)), 2)
+        failure = self.log.replace(" ... ok", " ... FAILED")
+        self.assertEqual(self.evaluate(gate.record(self.expected, "cargo-test", None, failure)), 1)
 
     def test_worker_bytes_must_match_and_command_cannot_be_reused(self):
+        with self.assertRaisesRegex(ValueError, "worker mismatch"):
+            log = self.log.replace("remote worker", "remote other")
+            self.evaluate(gate.record(self.expected, "cargo-test", 0, log))
         for expected, command in [({}, "test"), (self.expected["files"], "check")]:
             with self.assertRaises(ValueError):
                 gate.verify_source(self.log, ["--", "cargo", command], expected)
         with self.assertRaises(ValueError):
-            self.evaluate(dict(self.row, log=self.log.replace("hash", "different")))
+            self.evaluate(gate.record(self.expected, "cargo-test", 0,
+                                      self.log.replace("hash", "different")))
+
+    def test_typed_receipts_require_their_own_subject_attempt_and_nonempty_evidence(self):
+        inputs = {
+            "registry": ("Static", "registry", "targets", "row=targets checked"),
+            "boot": ("Native", "qemu", "frame isa=aarch64", "FOS_BOOT:frame isa=aarch64 ok"),
+            "proof": ("Formal", "proof", "M1 bound=2", "obligation=M1 bound=2 discharged"),
+        }
+        lanes = {key: dict(embedding=e, kind=k, checker=key, cases=[case], fixture="digest")
+                 for key, (e, k, case, _) in inputs.items()}
+        manifest = dict(self.expected, fixtures={}, subjects=lanes, commands=dict.fromkeys(lanes))
+
+        def evaluate(*records):
+            report = dict(manifest=manifest, receipts=list(records))
+            return gate.verdict(gate.judge(manifest, report).values())
+
+        records = [gate.record(manifest, k, 0, v[3]) for k, v in inputs.items()]
+        self.assertEqual(evaluate(*records), 0)
+        for key, (_, _, _, log) in inputs.items():
+            self.assertEqual(evaluate(gate.record(manifest, key, 0, "")), 2)
+            for field in ("tree", "run", "lock"):
+                with self.assertRaisesRegex(ValueError, "stale receipt"):
+                    evaluate(gate.record(dict(manifest, **{field: "old"}), key, 0, log))
+            for other in inputs.keys() - {key}:
+                with self.assertRaisesRegex(ValueError, "wrong evidence subject"):
+                    evaluate(gate.record(manifest, key, 0, inputs[other][3]))
+        timed_out = gate.record(manifest, "boot", None, "runner timeout")
+        missed = gate.record(manifest, "boot", 0, "FOS_BOOT:frame isa=aarch64 deadline=miss fail")
+        self.assertEqual(evaluate(timed_out), 2)
+        self.assertEqual(evaluate(missed), 1)
+        self.assertEqual(evaluate(*records[:1], missed), 1)
+
+    def test_product_rejects_smaller_or_self_approved_inventory(self):
+        lanes = gate.subjects(False)
+        self.assertEqual(len([k for k in lanes if lanes[k]["checker"] is None]), 11)
+        for change in ("drop", "approve"):
+            subset = copy.deepcopy(lanes)
+            if change == "drop":
+                del subset["FRM.03 QEMU aarch64"]
+            else:
+                subset["FRM.03 QEMU aarch64"]["checker"] = "boot"
+            wrong = dict(self.expected, mode="committed", subjects=subset)
+            with self.assertRaisesRegex(ValueError, "invalid subject inventory"):
+                gate.judge(wrong, dict(manifest=wrong, receipts=[]))
+
+    def test_compatibility_floor_does_not_convert_missing_into_measured(self):
+        observations = ["pass"] * 9
+        for last, expected in (("miss", gate.PASS), ("unrun", gate.MISSING),
+                               ("regression", gate.FAIL), ("failure", gate.FAIL)):
+            self.assertEqual(gate.coverage(observations + [last], 10, 90), expected)
+        self.assertEqual(gate.coverage(observations, 10, 90), gate.MISSING)
+        self.assertEqual(gate.coverage(["pass"] * 8 + ["miss"] * 2, 10, 90), gate.FAIL)
+        self.assertEqual(gate.coverage(["regression", "unrun"], 2, 90), gate.FAIL)
+
+    def test_linux_pairs_must_be_complete_on_one_isa(self):
+        cases = ["proc_status"]
+        a = "source=Linux isa=x86_64 case=proc_status step=0 expected=one_byte observed=one_byte errno=None writes=0"
+        b = "source=Linux isa=x86_64 case=proc_status step=1 expected=not_found observed=not_found errno=Some(2) writes=0"
+        self.assertTrue(gate.linux_probes(a + "\n" + b, cases))
+        for other in (a, "", b.replace("x86_64", "aarch64"), b.replace("Some(2)", "None")):
+            self.assertFalse(gate.linux_probes(a + "\n" + other, cases))
 
 
 if __name__ == "__main__":

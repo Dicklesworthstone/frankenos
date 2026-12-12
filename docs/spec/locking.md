@@ -1,0 +1,88 @@
+# Locking and preemption
+
+## Scope
+
+[FRM.18, G0](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md) (`fos-m6mvn`, §§7.9, 8.1,
+9.5–9.6, DEC-19 and DEC-20) gives Frame and Nucleus one lock order. The
+first observer is the [lab CPU](../../crates/lab/fos-lab/src/cpu/locking.rs).
+It checks one execution stack per CPU, including interrupts. Cross-CPU
+ownership, memory ordering, priority donation and the Frame implementation
+still require their own evidence.
+
+## Objects and transitions
+
+Record each successful acquisition on the core-owned hold list at ownership
+transfer. Pop exactly the last guard on release, in the same interrupt frame.
+A refused acquisition has no linearization point and changes no state.
+Use stable object keys for identity, never host pointer order.
+
+* A thread may take one sleeping lock first. A blocked waiter publishes a
+  cancellable wait node, donates priority and rechecks the owner and fault
+  state before parking. Remove the node and donation exactly once on grant,
+  fault or cancellation. The holder may sleep, including during ordinary I/O.
+* Within the thread, a VM cursor takes page-table pages in increasing
+  canonical range order, ancestors before descendants at the same address,
+  then one object's mapping list. The lab key is the ordinal in this order.
+  Reentry, even via a different path, is forbidden. No whole-space lock.
+* Only opportunistic reclaim may start at a mapping list and try **one**
+  table page. Skip a busy page. A successful try is terminal in the order,
+  so release that page before any further lock. Mandatory walks instead
+  fence entrants with an exclusive epoch, drain, snapshot pins under the
+  list lock, drop it, lock in forward order and revalidate generations.
+  Release all locks before waiting for invalidations. Repeat to a stable
+  cut before publishing the generation. Keep the barrier closed on failure.
+* A run queue stands alone. The owner may lock it, a thief may only try,
+  a remote wake posts to the inbox. Never hold two queues. Interrupts defer
+  queue work. A dedicated IRQ-shared spin lock is a leaf. Every holder
+  masks IRQs before acquisition, including handlers. No handler takes VM,
+  queue or sleeping locks. NMI takes no locks and never waits.
+* Each spin lock and each explicit preemption guard pins the CPU until
+  its own release. Nested IRQ guards save and restore the previous mask.
+  A handler cannot release an interrupted guard. Keep read-side borrows
+  inside bounded pinned sections. A lab scheduling cut may let another
+  CPU run while the original stack stays pinned.
+
+## Invariants
+
+The CPU checks order, release, wait and exit on every transition. The
+integration tests compare exact rejected edges, outer depths and replayed
+turns independently (FOS-INV-09). Bounded critical sections and donation
+are prerequisites for FOS-INV-08 and -25. Never wait for an IPI with any
+guard held. An allowed wait does not prove remote acknowledgement or
+authorize reuse under FOS-INV-27.
+
+## Failures
+
+Refuse waits in a handler, with IRQs masked, while pinned or under a spin
+lock. Stop on the first leaked guard at interrupt return or thread exit.
+On cancellation record the request immediately, complete or undo the
+bounded mutation, unwind in reverse order and poll before new work.
+Never cancel through a borrowed reference. Core owns unfinished cleanup
+and must drain its hold list before retirement. [Object closure](nucleus-objects.md)
+also requires settled obligations and retired children.
+
+## Nerve interface
+
+This is an internal observer with no grant or external effect. Release
+guards before crossing a component boundary, parking at the [service
+seam](seam.md) or calling a [Nerve binding](nerve.md). Preserve the caller's
+context, payer and operation key. Cancellation after a fence leaves pending
+sync with its owner. Future R0 inspection requires INSPECT and clearance.
+Expose diagnostic aliases, CPU, attempted operation and first offending
+edge only. A guard never conveys effect authority.
+
+## Lab scenarios
+
+Run `rch exec --require-remote -- cargo test --locked -p fos-lab --test locking`.
+Freeze page keys 2 and 5 and list 7. Accept 2 → 5 → list, reject list → 2,
+5 → 2 and 2 → 2. Reject an IPI wait until the last release. Check busy
+and successful reclaim, a second queue, nested masks, interrupted release,
+NMI entry and a leaked guard. Replay the same CPU schedule and compare
+the entire turn sequence. Fail on the first unexpected result or depth.
+Evidence is Simulated. No real interrupt, page table or shootdown runs.
+
+## Open questions
+
+NUC.05 owns the concrete cursor key encoding. NUC.02 and NUC.03 own the
+preemption and donation bounds. Until qualified, refuse unlisted nesting
+and do not infer any time bound from the number of lab turns.

@@ -18,6 +18,7 @@ TARGETS = {
     "fos-lab": ("lab/fos-lab/src/lib.rs", 1, "Simulated"),
     "controls": ("lab/fos-lab/tests/controls.rs", 11, "Simulated"),
     "cpu": ("lab/fos-lab/tests/cpu.rs", 6, "Simulated"),
+    "locking": ("lab/fos-lab/tests/locking.rs", 6, "Simulated"),
     "replay": ("lab/fos-lab/tests/replay.rs", 5, "Simulated"),
     "fos-reference": ("lab/fos-reference/src/lib.rs", 1, "Simulated"),
     "lifetime": ("lab/fos-reference/tests/lifetime.rs", 4, "Simulated"),
@@ -26,21 +27,30 @@ TARGETS = {
     "Evidence": ("lab/fos-seam/src/lib.rs", 2, "CompileFail"),
     "Hosted": ("lab/fos-seam-hosted/src/lib.rs", 3, "CompileFail"),
     "registry-check": ("tools/registry-check/src/tests.rs", 11, "Static"),
+    "graft": ("tools/registry-check/tests/graft.rs", 4, "Hosted"),
 }
 LIBRARIES = {name for name, (path, _, kind) in TARGETS.items()
              if "/src/" in path and kind != "CompileFail"}
 PYTHON_SUITES = {
-    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 8),
+    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 15),
     "security-spec": ("scripts/test_security_spec.py", "SecuritySpec", 5),
+    "graft-spec": ("scripts/test_graft_spec.py", "GraftSpec", 4),
 }
-# Outstanding requirements from §§29.10 and 33.2. Never infer them from the
-# list of buildable crates. Each needs its own subject and verifier.
-PENDING = (
-    "GOV.02 registries and unsafe ledger", "GOV.09 MIR verification",
-    "NUC.01/02 differential", "LAB.04 kernel oracles", "LAB.09 fuzz replay",
-    "LAB.02 fresh seeds", "FRM.02 QEMU x86_64", "FRM.03 QEMU aarch64",
-    "AGT.01 Nerve surfaces", "GOV.04 G0 specifications", "Appendix C G0 checkers",
-)
+# These G0 obligations are independent of the available commands. There is
+# no producer or qualified verifier for any of them yet.
+G0 = {
+    "GOV.02 registries and unsafe ledger": ("Static", "registry"),
+    "GOV.09 MIR verification": ("Static", "mir"),
+    "NUC.01/02 differential": ("Simulated", "differential"),
+    "LAB.04 kernel oracles": ("Simulated", "oracle"),
+    "LAB.09 fuzz replay": ("Simulated", "corpus"),
+    "LAB.02 fresh seeds": ("Simulated", "seeds"),
+    "FRM.02 QEMU x86_64": ("Native", "qemu-x86_64"),
+    "FRM.03 QEMU aarch64": ("Native", "qemu-aarch64"),
+    "AGT.01 Nerve surfaces": ("Contract", "bindings"),
+    "GOV.04 G0 specifications": ("Static", "specifications"),
+    "Appendix C G0 checkers": ("Static", "invariants"),
+}
 
 
 def require(condition, detail):
@@ -52,20 +62,149 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+# Review cases independently of Rust source syntax. The executable must
+# produce this exact set. A macro-generated test counts just like any other.
+CASES = {
+    "graft": ["proc_status", "proc_limits", "proc_statm", "proc_uid_map"],
+    "fos-lab": ["tests::simulated_clock_follows_the_shared_contract"],
+    "controls": [
+        "transferred_alias_follows_home_revocation_but_receiver_owns_entry",
+        "draining_preserves_existing_cleanup_rights_only",
+        "reject_forged_read_lost_write_and_stale_release",
+        "missing_escrow_and_double_refund_fail_on_the_bad_step",
+        "balanced_charge_to_the_wrong_account_is_still_wrong",
+        "early_close_cannot_hide_a_zero_cost_obligation",
+        "cancel_must_reach_each_descendant_and_no_sibling",
+        "empty_cost_is_not_permission_to_skip_an_obligation",
+        "release_must_preserve_the_retired_generation",
+        "invented_refusals_and_foreign_replies_are_observable",
+        "catch_restored_rights_and_a_mutating_refusal",
+    ],
+    "cpu": [
+        "seeded_four_cpu_execution_replays_each_boundary_and_deadline",
+        "virtual_time_never_reuses_the_last_tick",
+        "discover_and_replay_lost_wakeup_then_verify_the_recheck",
+        "actual_same_stack_reentrancy_masking_and_priority",
+        "jump_to_timer_deadlines_and_fail_closed_on_invalid_replay",
+        "nesting_limit_restores_the_interrupted_cpu_on_error",
+    ],
+    "locking": [
+        "cursor_reentry_and_reverse_edges_preserve_the_outer_guard",
+        "reclaim_skips_busy_tables_and_a_successful_try_is_a_leaf",
+        "a_simulator_cut_preserves_the_cursor_but_parking_requires_release",
+        "nested_masks_and_interrupt_frames_protect_interrupted_guards",
+        "thieves_only_try_and_never_hold_two_queues",
+        "leaked_guards_stop_at_the_first_return_boundary",
+    ],
+    "replay": [
+        "verify_full_objects_corpus",
+        "replay_object_schedule_by_seed_in_a_fresh_process",
+        "both_profiles_exercise_all_orders_and_replay_identically",
+        "report_the_first_changed_line_and_reject_incomplete_evidence",
+        "pipe_real_driver_output_into_a_separate_replayer",
+    ],
+    "fos-reference": ["tests::retire_the_last_generation_instead_of_wrapping_the_slot"],
+    "lifetime": [
+        "twelve_units_and_an_aborted_reservation",
+        "slot_reuse_and_revocation_do_not_resurrect_rights",
+        "committed_cost_rolls_up_once_and_cancel_stays_in_its_subtree",
+        "even_a_zero_cost_reservation_blocks_retirement",
+    ],
+    "fos-seam": [
+        "tests::cancellation_after_dispatch_preserves_the_actual_outcome",
+        "tests::equal_samples_are_valid_but_a_backwards_step_is_not",
+    ],
+    "services": [
+        "lab_polls_never_execute_a_pending_write",
+        "host_poll_is_pending_until_a_real_reply_arrives",
+        "simulated_six_families_and_crash",
+        "simulated_entropy_replays_across_chunk_boundaries_and_refusals",
+        "simulated_reply_loss_consumes_the_endpoint",
+        "hosted_six_families_and_file_reopen",
+        "simulated_stream_distinguishes_backpressure_empty_and_eof",
+        "malformed_datagrams_never_count_as_success_or_allow_a_retry",
+    ],
+    "registry-check": [
+        "tests::accepts_the_safe_scaffold_including_the_hosted_test_edge",
+        "tests::unsafe_binary_cannot_borrow_its_library_policy",
+        "tests::missing_and_retyped_targets_fail_closed",
+        "tests::distinguishes_an_unknown_checker_from_an_incorrect_binding",
+        "tests::duplicate_invariant_cannot_replace_an_omitted_one",
+        "tests::subject_identity_includes_task_and_gate",
+        "tests::checker_identity_does_not_confer_ownership",
+        "tests::each_due_model_requires_its_own_owner",
+        "tests::hosted_test_access_is_not_a_production_dependency",
+        "tests::reference_is_independent_even_if_a_bad_policy_permits_the_edge",
+        "tests::empty_or_ambiguous_requirements_never_pass",
+    ],
+}
+
+def cargo_metadata():
+    result = subprocess.run(["cargo", "metadata", "--locked", "--offline", "--no-deps",
+                             "--format-version", "1"], cwd=ROOT, capture_output=True, timeout=60)
+    require(result.returncode == 0, "Cargo target discovery failed")
+    return decode(result.stdout.decode())
+
+
+# Empty harnesses are still required in Cargo's output. They cannot supply
+# evidence for a nonempty suite or silently gain unreviewed cases.
+EMPTY = {
+    "lab/fos-lab/src/main.rs": ("bin", "fos-lab"),
+    "lab/fos-lab/src/bin/spark-replay.rs": ("bin", "spark-replay"),
+    "lab/fos-seam-hosted/src/lib.rs": ("lib", "fos_seam_hosted"),
+}
+
+
+def inventory(metadata):
+    """Match package, kind, target name, source path and test flags before launch."""
+    expected = {path: (*identity, None) for path, identity in EMPTY.items()}
+    docs = {}
+    for name, (relative, _, embedding) in TARGETS.items():
+        if embedding == "CompileFail":
+            docs[relative] = name
+        elif name in LIBRARIES:
+            path = relative.split("/src/")[0] + "/src/lib.rs"
+            expected[path] = ("lib", name.replace("-", "_"), name)
+        else:
+            expected[relative] = ("test", name, name)
+
+    require(Path(metadata["workspace_root"]).resolve() == ROOT, "foreign Cargo target workspace")
+    harnesses = {}
+    for package in metadata["packages"]:
+        for target in package["targets"]:
+            source = Path(target["src_path"]).relative_to(ROOT / "crates").as_posix()
+            require(source in expected, f"unreviewed or repeated Cargo target {source}")
+            kind, name, credit = expected.pop(source)
+            _, owner, path = source.split("/", 2)
+            require((package["name"], target["kind"], target["name"]) == (owner, [kind], name)
+                    and target["test"] is True and target["doctest"] is (kind == "lib"),
+                    f"changed Cargo target {source}")
+            stem = name.replace("-", "_")
+            banner = f"{path} {stem}" if kind == "test" else f"unittests {path} {stem}"
+            require(banner not in harnesses, f"ambiguous Cargo target {banner}")
+            harnesses[banner] = credit
+            if kind == "lib":
+                harnesses[f"Doc-tests {stem}"] = docs.pop(source, None)
+    require(not expected and not docs, f"omitted Cargo targets {sorted(expected)} {sorted(docs)}")
+    require(Counter(x for x in harnesses.values() if x) == Counter(TARGETS.keys()),
+            "incomplete Cargo target coverage")
+    return harnesses
+
+
 def freeze():
-    """Enumerate this scaffold's simple test functions and compile-fail examples."""
+    """Require the reviewed binary cases and bind compile-fail source coordinates."""
     fixtures = {}
+    require(set(CASES) == {name for name, row in TARGETS.items() if row[2] != "CompileFail"},
+            "missing or unreviewed test suites")
     for name, (relative, floor, embedding) in TARGETS.items():
         path = ROOT / "crates" / relative
-        source = path.read_text()
         if embedding == "CompileFail":
+            source = path.read_text()
             cases = [f"crates/{relative} - {name} (line {i}) - compile fail"
                      for i, line in enumerate(source.splitlines(), 1)
                      if line.startswith("/// " + chr(96) * 3 + "compile_fail,")]
         else:
-            prefix = "tests::" if name in LIBRARIES else ""
-            cases = [prefix + case for case in re.findall(
-                r"(?m)^\s*#\[test\]\s+fn (\w+)\(", source)]
+            cases = CASES[name]
         require(len(cases) >= floor, f"missing required tests in {relative}")
         fixtures[name] = dict(embedding=embedding, fixture=sha(path), cases=cases)
     names = [case for row in fixtures.values() for case in row["cases"]]
@@ -93,6 +232,19 @@ def verdict(results):
     return 1 if FAIL in results else 2 if MISSING in results else 0
 
 
+def coverage(outcomes, expected, percent):
+    """Judge an aggregate separately from its individually required examples."""
+    require(0 < expected and len(outcomes) <= expected and 0 < percent <= 100,
+            "invalid coverage denominator")
+    require(set(outcomes) <= {"pass", "miss", "failure", "regression", "unrun"},
+            "unknown coverage result")
+    if "failure" in outcomes or "regression" in outcomes:
+        return FAIL
+    if len(outcomes) < expected or "unrun" in outcomes:
+        return MISSING
+    return PASS if outcomes.count("pass") * 100 >= expected * percent else FAIL
+
+
 def exported_files():
     files = {}
     for path in ROOT.rglob("*"):
@@ -117,6 +269,8 @@ def verify_source(log, command, expected):
     require(receipt["schema"] == "rch.source_content_receipt.v1"
             and receipt["root_count"] == len(receipt["roots"]) == 1
             and receipt["command_exit_code"] == 0, "wrong worker subject")
+    workers = re.findall(r"(?m)^\[RCH\] remote (\S+) \([\d.]+s\)$", log)
+    require(workers == [receipt["worker_id"]], "remote worker mismatch")
     cargo = " ".join(command[command.index("--") + 1:])
     require(receipt["command_sha256"] == hashlib.sha256(cargo.encode()).hexdigest(),
             "foreign Cargo command")
@@ -127,39 +281,76 @@ def verify_source(log, command, expected):
     return True
 
 
-def tests(log, rc, fixtures):
-    # RCH multiplexes stdout and stderr. Never associate a result with whichever
-    # 'Running' line happened to arrive last. Check unique case names separately.
-    passed = Counter(re.findall(r"(?m)^test (.+) \.\.\. ok$", log))
-    failed = set(re.findall(r"(?m)^test (.+) \.\.\. FAILED$", log))
-    totals = re.findall(r"(?m)^test result: ok\. (\d+) passed; 0 failed; 0 ignored; "
-                        r"0 measured; 0 filtered out;", log)
-    terminal = rc == 0 and re.search(r"(?m)^\[RCH\] remote \S+ \([\d.]+s\)$", log)
-    complete = terminal and sum(map(int, totals)) == sum(passed.values())
-    results = {}
-    for name, row in fixtures.items():
-        cases = row["cases"]
-        if row["embedding"] == "CompileFail":
-            crate = "fos_seam_hosted" if name == "Hosted" else "fos_seam"
-            banner = rf"Doc-tests {crate}$"
-        elif name in LIBRARIES:
-            crate = name.replace("-", "_")
-            banner = rf"Running unittests src/lib\.rs \([^\n]*/{crate}-[0-9a-f]+\)$"
-        else:
-            banner = rf"Running tests/{name}\.rs \("
-        if any(x in failed or passed[x] > 1 for x in cases):
-            results[name] = FAIL
-        elif (complete and cases and re.search(r"(?m)^[ \t]*" + banner, log)
-              and all(passed[x] == 1 for x in cases)):
+def linux_probes(log, cases):
+    rows = re.findall(r"(?m)^source=Linux isa=(x86_64|aarch64) case=(\w+) step=([01]) "
+                      r"expected=(\w+) observed=(\w+) errno=(None|Some\(\d+\)) writes=0$", log)
+    if len({row[0] for row in rows}) != 1:
+        return False
+    observed = [(case, step, expected, actual, errno != "None")
+                for _, case, step, expected, actual, errno in rows]
+    required = [(case, step, value, value, step == "1") for case in cases
+                for step, value in (("0", "one_byte"), ("1", "not_found"))]
+    return bool(required) and Counter(observed) == Counter(required)
+
+
+def tests(log, rc, fixtures, harnesses):
+    # Cargo runs the harnesses serially but RCH multiplexes two streams.
+    # Pair stderr banners with stdout result blocks by ordinal, never proximity.
+    banners = []
+    blocks = []
+    current = None
+    malformed = False
+    failed = rc == 101
+    for raw in log.splitlines():
+        line = raw.strip()
+        if line.startswith("Doc-tests "):
+            banners.append(line)
+        elif line.startswith("Running "):
+            match = re.fullmatch(r"Running (.+) \(.*/([\w-]+)-[0-9a-f]+\)", line)
+            banners.append(" ".join(match.groups()) if match else "?")
+        elif start := re.fullmatch(r"running (\d+) tests?", line):
+            malformed |= current is not None
+            current = (int(start[1]), [])
+        elif case := re.fullmatch(r"test (.+) \.\.\. (ok|FAILED|ignored.*)", line):
+            failed |= case[2] == "FAILED"
+            if current is None:
+                malformed = True
+            else:
+                current[1].append((case[1], case[2]))
+        elif line.startswith("test result: "):
+            failed |= line.startswith("test result: FAILED.")
+            total = re.match(r"test result: ok\. (\d+) passed; 0 failed; 0 ignored; "
+                             r"0 measured; 0 filtered out;", line)
+            if current is None:
+                malformed = True
+            else:
+                count, cases = current
+                blocks.append((cases, total is not None and int(total[1]) == count == len(cases)))
+                current = None
+
+    terminal = rc == 0 and len(re.findall(r"(?m)^\[RCH\] remote \S+ \([\d.]+s\)$", log)) == 1
+    complete = (terminal and current is None and not malformed and len(blocks) == len(banners)
+                and Counter(banners) == Counter(harnesses.keys()))
+    results = dict.fromkeys(fixtures, MISSING)
+    for banner, (cases, counted) in zip(banners, blocks):
+        if banner not in harnesses:
+            continue
+        name = harnesses[banner]
+        names = [case for case, _ in cases]
+        if any(status == "FAILED" for _, status in cases) or len(names) != len(set(names)):
+            failed = True
+            if name:
+                results[name] = FAIL
+        elif not name:
+            if names or not counted:
+                malformed = True
+        elif (complete and counted and names and all(s == "ok" for _, s in cases)
+              and Counter(names) == Counter(fixtures[name]["cases"])):
             results[name] = PASS
-        else:
-            results[name] = MISSING
-    if failed or "test result: FAILED." in log or rc == 101:
-        results["cargo-test"] = FAIL
-    elif not complete or not passed:
-        results["cargo-test"] = MISSING
-    else:
-        results["cargo-test"] = PASS
+    if results.get("graft") == PASS and not linux_probes(log, fixtures["graft"]["cases"]):
+        results["graft"] = MISSING
+    passed = complete and not malformed and results and all(v == PASS for v in results.values())
+    results["cargo-test"] = FAIL if failed else PASS if passed else MISSING
     return results
 
 
@@ -174,28 +365,71 @@ def python_controls(fixture, log):
     return MISSING
 
 
+def subjects(staged):
+    rows = freeze_python()
+    for row in rows.values():
+        row["checker"] = "unittest"
+    for name, (embedding, kind) in G0.items():
+        require(name not in rows, "G0 obligation shadows an available command")
+        rows[name] = dict(embedding=embedding, kind=kind, checker=None, fixture=None, cases=[])
+    if staged:
+        rows["committed tree"] = dict(embedding="Static", kind="commit", checker=None,
+                                      fixture=None, cases=[])
+    return rows
+
+
+def non_cargo(row, log):
+    """Judge only the independently frozen subject. Never trust a claimed count."""
+    checker = row["checker"]
+    if checker == "unittest":
+        return python_controls(row, log)
+    # Small fixtures exercise the transport before each G0 producer exists.
+    # There is deliberately no product admission path for these three formats.
+    formats = {
+        "registry": ("Static", "registry", "row={} checked"),
+        "boot": ("Native", "qemu", "FOS_BOOT:{} ok"),
+        "proof": ("Formal", "proof", "obligation={} discharged"),
+    }
+    require(checker in formats, "unavailable evidence checker")
+    embedding, kind, template = formats[checker]
+    require((row["embedding"], row["kind"]) == (embedding, kind), "wrong evidence type")
+    cases = row["cases"]
+    require(row["fixture"] and cases and len(cases) == len(set(cases)), "empty or duplicate cases")
+    if not log.strip():
+        return MISSING
+    if any(line.endswith(" fail") for line in log.splitlines()):
+        return FAIL
+    require(log.splitlines() == [template.format(case) for case in cases],
+            "wrong evidence subject or incomplete execution")
+    return PASS
+
+
 def judge(expected, report):
     require(report["manifest"] == expected, "foreign or incomplete manifest")
-    results = dict.fromkeys(expected["pending"], MISSING)
+    lanes = expected["subjects"]
+    if expected["mode"] != "fixture":
+        require(lanes == subjects(expected["mode"] == "staged"), "invalid subject inventory")
+        require(G0 and set(G0).isdisjoint(expected["commands"]), "unverified G0 producer")
+    results = dict.fromkeys(lanes, MISSING)
     seen = set()
     for receipt in report["receipts"]:
         target = receipt["target"]
         require(target in expected["commands"] and target not in seen, "duplicate or foreign receipt")
         seen.add(target)
-        require(receipt["binding"] == binding(expected, target), "stale receipt")
         rc, log = receipt["exit"], receipt["log"]
         require((rc is None or type(rc) is int) and isinstance(log, str), "malformed output")
-        if target != "fmt" and target not in PYTHON_SUITES and rc == 0 and not verify_source(
+        require(receipt["binding"] == binding(expected, target, rc, log), "stale receipt")
+        if target != "fmt" and target not in lanes and rc == 0 and not verify_source(
                 log, expected["commands"][target], expected["files"]):
             rc = None
         if target == "cargo-test":
-            results.update(tests(log, rc, expected["fixtures"]))
+            results.update(tests(log, rc, expected["fixtures"], expected["harnesses"]))
         elif rc is None or rc in (102, 103, 120, 124) or rc < 0:
             results[target] = MISSING
         elif rc != 0:
             results[target] = FAIL
-        elif target in PYTHON_SUITES:
-            results[target] = python_controls(expected["python_suites"][target], log)
+        elif target in lanes:
+            results[target] = non_cargo(lanes[target], log)
         elif target == "fmt":
             results[target] = PASS
         else:
@@ -207,9 +441,27 @@ def judge(expected, report):
     return results
 
 
-def binding(manifest, target):
-    data = json.dumps([manifest, target], sort_keys=True).encode()
+def binding(manifest, target, rc, log):
+    data = json.dumps([manifest, target, rc, log], sort_keys=True).encode()
     return hashlib.sha256(data).hexdigest()
+
+
+def record(manifest, target, rc, log):
+    # Keep the worker's exact content receipt and named terminal evidence.
+    # Drop environment dumps, assertion payloads and host tool chatter.
+    keep = re.compile(
+        r"^(?:\[RCH\] (?:source content receipt: |remote )|\s*(?:Finished |Running |Doc-tests )"
+        r"|running \d+ tests?|test .+ \.\.\. |test result: |source=Linux isa="
+        r"|test_\w+ \(__main__\.|Ran \d+ tests? in |OK\b|FAILED\b|runner timeout"
+        r"|working overlay |AssertionError\b|row=|FOS_BOOT:|obligation=)")
+    lines = []
+    for line in log.splitlines():
+        if line.startswith("AssertionError"):
+            lines.append("AssertionError")
+        elif keep.match(line):
+            lines.append(line)
+    safe = "\n".join(lines)
+    return dict(target=target, binding=binding(manifest, target, rc, safe), log=safe, exit=rc)
 
 
 def unique(pairs):
@@ -260,9 +512,9 @@ def execute(manifest, paths):
             log, rc = (exc.output or b"").decode(errors="replace") + "\nrunner timeout", None
         except OSError as exc:
             log, rc = str(exc), None
-        records.append(dict(target=name, binding=binding(manifest, name), log=log, exit=rc))
+        records.append(record(manifest, name, rc, log))
         if rc != 0:
-            print(log[-1600:], file=sys.stderr)
+            print(f"{name} exit={rc}", file=sys.stderr)
     return dict(manifest=manifest, receipts=records)
 
 
@@ -290,7 +542,7 @@ def main():
         "fmt": ["cargo", "fmt", "--all", "--check"],
         "check": remote + ["check", *flags, "--all-targets"],
         "clippy": remote + ["clippy", *flags, "--all-targets", "--", "-D", "warnings"],
-        "cargo-test": remote + ["test", *flags, "--no-fail-fast"],
+        "cargo-test": remote + ["test", *flags, "--no-fail-fast", "--", "--show-output"],
     }
     if args.verify:
         report = decode(args.verify.read_text())
@@ -298,9 +550,9 @@ def main():
     else:
         run = str(uuid.uuid4())
     manifest = dict(tree=args.tree, base=args.base, mode=args.mode, run=run,
+                    harnesses=inventory(cargo_metadata()),
                     lock=sha(ROOT / "Cargo.lock"), commands=commands, fixtures=freeze(),
-                    files=exported_files(), python_suites=freeze_python(),
-                    pending=[*PENDING, *(["committed tree"] if staged else [])])
+                    files=exported_files(), subjects=subjects(staged))
     print(f"tree={args.tree} mode={args.mode} run={run}", flush=True)
     if not args.verify:
         report = execute(manifest, paths)
