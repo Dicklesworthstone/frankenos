@@ -8,12 +8,14 @@ The first LAB.11 reference scenario exercises §§7.1–7.5 and 33.2 for a singl
 
 * Open a child by moving its full grant out of the parent's free balance in one transition. Its grant stays in the parent's child total until retirement. The root cannot retire in this scenario.
 * Each live slot holds its owner, generation, object and rights. A duplicate requires DUPLICATE and gets the intersection with the request. Reuse advances the generation. Retire an exhausted slot. A write requires WRITE. Whole-object revocation invalidates all aliases, while closing one entry leaves siblings intact.
+* Transfer requires TRANSFER and an open destination. Move the entry atomically, invalidate its source identity, preserve rights and object identity, and leave the object's home unchanged (DEC-52). Closing the receiver retires its entries. Closing the home revokes surviving foreign aliases. A revoked entry can still be released.
+* In Draining allow cleanup reads, writes and revocation through existing rights on the model's local value cells. Block fresh authority, reservations, transfers and commits. This models the admitted cleanup subset only. No additional external effects are authorized. Finalizing fences access even from another region.
 * Reserving an operation moves free cost to escrow. A successful commit spends it. An abort returns it. Keep the terminal record for duplicate detection. In this scenario a user reservation has no external effect before commit.
 * Cancellation moves Open to Closing and propagates to descendants. Notification completes at Draining. Commit cannot win after cancellation in this scenario. Abort remains available. Finalizing requires all children closed and user reservations resolved. Release owned handles and objects, transfer only the unused balance back, add spend once and leave a Closed tombstone. Count tombstones separately from live members.
 
 ## Invariants
 
-Check FOS-INV-02 through FOS-INV-07 on each trace prefix. A live region's grant equals free plus direct child grants plus escrow plus spent. A closed region's historical grant and spend are excluded from live totals. Each live handle has one live home. A successful duplicate can only remove rights. A terminal obligation stays terminal. No failed operation changes state.
+Check FOS-INV-02 through FOS-INV-07 on each trace prefix. A live region's grant equals free plus direct child grants plus escrow plus spent. A closed region's historical grant and spend are excluded from live totals. Each entry has one live owner. Its object has a separate home that can close first, leaving an inert entry until release. A successful duplicate can only remove rights. Check the returned value of every successful read, the target and value of every write, and the generation of every released entry. A terminal obligation stays terminal. No failed operation changes state.
 
 ## Failures
 

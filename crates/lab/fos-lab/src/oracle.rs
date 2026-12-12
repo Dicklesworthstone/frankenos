@@ -129,10 +129,58 @@ pub fn check(
             }
         }
     }
+    // Entry custody changes on transfer. Object homes never change implicitly.
+    if after.objects.len()
+        != before.objects.len() + usize::from(matches!(op, Op::Create(..)) && reply.is_ok())
+    {
+        return Err(Fault::Ownership);
+    }
+    for (id, object) in after.objects.iter().enumerate() {
+        if object.home >= after.accounts.len()
+            || before
+                .objects
+                .get(id)
+                .is_some_and(|old| old.home != object.home)
+        {
+            return Err(Fault::Ownership);
+        }
+        if let Some(old) = before.objects.get(id) {
+            let revoked = old.revoked
+                || matches!((op, reply), (Op::Close(r), Ok(_)) if r == old.home)
+                || matches!((op, reply), (Op::Revoke(h), Ok(_)) if before.entries.get(&h.slot).is_some_and(|e| e.object == id));
+            if object.revoked != revoked {
+                return Err(Fault::Authority);
+            }
+            let expected = match (op, reply) {
+                (Op::Write(h, value), Ok(_))
+                    if before.entries.get(&h.slot).is_some_and(|e| e.object == id) =>
+                {
+                    value
+                }
+                _ => old.value,
+            };
+            if object.value != expected {
+                return Err(Fault::UnexpectedReply);
+            }
+        }
+    }
+    for (slot, entry) in &before.entries {
+        let removed = reply.is_ok()
+            && match op {
+                Op::Release(h) | Op::Transfer(h, _) => {
+                    h.slot == *slot && h.generation == entry.generation
+                }
+                Op::Close(id) => entry.owner == id,
+                _ => false,
+            };
+        if after.entries.contains_key(slot) == removed {
+            return Err(Fault::Ownership);
+        }
+    }
     for (&slot, h) in &after.entries {
         if after.generations.get(slot) != Some(&h.generation)
             || h.generation == 0
-            || after.objects.get(h.object).map(|o| o.home) != Some(h.owner)
+            || h.object >= after.objects.len()
             || h.owner >= after.accounts.len()
         {
             return Err(Fault::Ownership);
@@ -169,21 +217,83 @@ pub fn check(
 }
 
 fn check_access(before: &State, op: Op, reply: Reply, after: &State) -> Result<(), Fault> {
-    // The wire rights in this scenario are read, write, duplicate and revoke.
+    if let Op::Release(h) = op {
+        // Releasing a revoked entry is legal, releasing a stale generation isn't.
+        if before.entries.get(&h.slot).map(|e| e.generation) != Some(h.generation) {
+            return Err(Fault::Authority);
+        }
+        if reply != Reply::Done {
+            return Err(Fault::UnexpectedReply);
+        }
+    }
+    if let Op::Create(owner, value) = op {
+        let Reply::Handle(target) = reply else {
+            return Err(Fault::UnexpectedReply);
+        };
+        let entry = after.entries.get(&target.slot).ok_or(Fault::Authority)?;
+        let obj = after.objects.get(entry.object).ok_or(Fault::Ownership)?;
+        if entry.object != before.objects.len()
+            || entry.owner != owner
+            || obj.home != owner
+            || obj.value != value
+            || obj.revoked
+            || entry.generation != target.generation
+            || entry.rights.bits() != 31
+            || before
+                .accounts
+                .get(owner)
+                .is_none_or(|a| a.phase != Phase::Open)
+        {
+            return Err(Fault::Ownership);
+        }
+    }
     let (h, bit) = match op {
         Op::Read(h) => (h, 1),
         Op::Write(h, _) => (h, 2),
         Op::Duplicate(h, _) => (h, 4),
         Op::Revoke(h) => (h, 8),
+        Op::Transfer(h, _) => (h, 16),
         _ => return Ok(()),
     };
     let src = before.entries.get(&h.slot).ok_or(Fault::Authority)?;
+    let object = before.objects.get(src.object).ok_or(Fault::Authority)?;
+    let cleanup = matches!(op, Op::Read(_) | Op::Write(..) | Op::Revoke(_));
     if h.generation != src.generation
         || src.rights.bits() & bit == 0
-        || before.objects.get(src.object).is_none_or(|o| o.revoked)
-        || before.accounts.get(src.owner).map(|a| a.phase) != Some(Phase::Open)
+        || object.revoked
+        || [src.owner, object.home].iter().any(|&id| {
+            before
+                .accounts
+                .get(id)
+                .is_none_or(|a| a.phase != Phase::Open && !(cleanup && a.phase == Phase::Draining))
+        })
     {
         return Err(Fault::Authority);
+    }
+    match op {
+        Op::Read(_) if reply != Reply::Value(object.value) => return Err(Fault::UnexpectedReply),
+        Op::Write(..) | Op::Revoke(_) if reply != Reply::Done => {
+            return Err(Fault::UnexpectedReply);
+        }
+        _ => {}
+    }
+    if let Op::Transfer(_, owner) = op {
+        let Reply::Handle(target) = reply else {
+            return Err(Fault::UnexpectedReply);
+        };
+        let dst = after.entries.get(&target.slot).ok_or(Fault::Authority)?;
+        if before
+            .accounts
+            .get(owner)
+            .is_none_or(|a| a.phase != Phase::Open)
+            || before.entries.contains_key(&target.slot)
+            || dst.owner != owner
+            || dst.generation != target.generation
+            || dst.object != src.object
+            || dst.rights != src.rights
+        {
+            return Err(Fault::Rights);
+        }
     }
     if let Op::Duplicate(_, mask) = op {
         let Reply::Handle(target) = reply else {

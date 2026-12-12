@@ -594,7 +594,9 @@ The [same Rust client](crates/lab/fos-seam-hosted/tests/services.rs) exercises t
 cargo test --locked --offline -p fos-seam-hosted --test services -- --nocapture
 ```
 
-The [contract](docs/spec/seam.md) distinguishes simulated and hosted results. The Linux tests use a private file in Cargo's test directory and `/bin/cat`. macOS qualification is pending. Neither run demonstrates native enforcement or power-loss durability.
+The [contract](docs/spec/seam.md) assigns each backend its own private evidence producer. Copying a simulated value cannot issue a hosted observation. A submitted operation can stay pending across a simulation turn or while a host worker blocks. The Linux tests use a private file in Cargo's test directory and `/bin/cat`. macOS qualification is pending. Neither run demonstrates native enforcement or power-loss durability.
+
+The object tests also transfer a handle between two regions and close them in either order. Closing the recipient drops its handle. Closing the object's home revokes access even while the recipient is alive. During drain the model permits cleanup with existing rights and rejects new transfers.
 
 ## Status
 

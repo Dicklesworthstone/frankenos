@@ -68,7 +68,8 @@ impl Rights {
     pub const WRITE: Self = Self(2);
     pub const DUPLICATE: Self = Self(4);
     pub const REVOKE: Self = Self(8);
-    pub const ALL: Self = Self(15);
+    pub const TRANSFER: Self = Self(16);
+    pub const ALL: Self = Self(31);
 
     pub const fn bits(self) -> u8 {
         self.0
@@ -113,6 +114,7 @@ pub enum Op {
     Abort(Ticket),
     Create(Region, u64),
     Duplicate(Handle, Rights),
+    Transfer(Handle, Region),
     Read(Handle),
     Write(Handle, u64),
     Revoke(Handle),
@@ -217,10 +219,20 @@ impl Model {
 
     fn authorize(&self, h: Handle, right: Rights) -> Result<Entry, Refusal> {
         let entry = self.lookup(h)?;
-        if self.0.objects[entry.object].revoked {
+        let object = self.0.objects.get(entry.object).ok_or(Refusal::Stale)?;
+        if object.revoked {
             return Err(Refusal::Revoked);
         }
-        self.open(entry.owner)?;
+        // Local cell IO and revocation are the cleanup subset in this model.
+        // Neither endpoint may create new authority while retiring.
+        for id in [entry.owner, object.home] {
+            match self.account(id)?.phase {
+                Phase::Open => {}
+                Phase::Draining
+                    if matches!(right, Rights::READ | Rights::WRITE | Rights::REVOKE) => {}
+                _ => return Err(Refusal::Closing),
+            }
+        }
         if entry.rights.0 & right.0 != right.0 {
             return Err(Refusal::Denied);
         }
@@ -344,6 +356,14 @@ impl Model {
             Op::Duplicate(h, mask) => {
                 let e = self.authorize(h, Rights::DUPLICATE)?;
                 return Ok(self.allocate(e.owner, e.object, Rights(e.rights.0 & mask.0)));
+            }
+            Op::Transfer(h, target) => {
+                let entry = self.authorize(h, Rights::TRANSFER)?;
+                self.open(target)?;
+                // Install in a distinct slot before removing the old reference.
+                let moved = self.allocate(target, entry.object, entry.rights);
+                self.0.entries.remove(&h.slot);
+                return Ok(moved);
             }
             Op::Read(h) => {
                 let e = self.authorize(h, Rights::READ)?;

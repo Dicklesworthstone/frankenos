@@ -1,6 +1,98 @@
 use fos_lab::oracle::{Fault, check};
 use fos_reference::{Model, Op, Phase, Reply, Rights, State};
 
+fn observed(m: &mut Model, op: Op, expected: Result<Reply, fos_reference::Refusal>) {
+    let before = m.state().clone();
+    let reply = m.step(op);
+    assert_eq!(reply, expected, "{op:?}");
+    assert_eq!(check(&before, op, reply, m.state()), Ok(()), "{op:?}");
+}
+
+#[test]
+fn transferred_alias_follows_home_revocation_but_receiver_owns_entry() {
+    use fos_reference::Refusal::{Closing, Denied, Revoked, Stale};
+    for closing in [1, 2] {
+        let mut m = Model::new(10);
+        for id in [1, 2] {
+            observed(&mut m, Op::Carve(0, 5), Ok(Reply::Child(id)));
+        }
+        let Reply::Handle(src) = m.step(Op::Create(1, 12)).unwrap() else {
+            panic!()
+        };
+        let Reply::Handle(reader) = m.step(Op::Duplicate(src, Rights::READ)).unwrap() else {
+            panic!()
+        };
+        observed(&mut m, Op::Transfer(reader, 2), Err(Denied));
+        let Reply::Handle(moved) = control(&mut m, Op::Transfer(src, 2), Fault::Ownership, |s| {
+            s.objects[0].home = 2;
+        }) else {
+            panic!()
+        };
+        observed(&mut m, Op::Read(src), Err(Stale));
+        observed(&mut m, Op::Write(moved, 19), Ok(Reply::Done));
+        observed(&mut m, Op::Read(reader), Ok(Reply::Value(19)));
+        observed(&mut m, Op::Cancel(closing), Ok(Reply::Done));
+        observed(&mut m, Op::Drain(closing), Ok(Reply::Done));
+        observed(&mut m, Op::Transfer(moved, 0), Err(Closing));
+        observed(&mut m, Op::Finalize(closing), Ok(Reply::Done));
+        observed(&mut m, Op::Read(moved), Err(Closing));
+        observed(&mut m, Op::Close(closing), Ok(Reply::Done));
+        if closing == 1 {
+            observed(&mut m, Op::Read(moved), Err(Revoked));
+            observed(&mut m, Op::Release(moved), Ok(Reply::Done));
+        } else {
+            observed(&mut m, Op::Read(moved), Err(Stale));
+            observed(&mut m, Op::Read(reader), Ok(Reply::Value(19)));
+        }
+    }
+}
+
+#[test]
+fn draining_preserves_existing_cleanup_rights_only() {
+    use fos_reference::Refusal::{Closing, Denied, Revoked};
+    let mut m = Model::new(5);
+    m.step(Op::Carve(0, 4)).unwrap();
+    let Reply::Handle(src) = m.step(Op::Create(1, 7)).unwrap() else {
+        panic!()
+    };
+    let Reply::Handle(read) = m.step(Op::Duplicate(src, Rights::READ)).unwrap() else {
+        panic!()
+    };
+    observed(&mut m, Op::Cancel(1), Ok(Reply::Done));
+    observed(&mut m, Op::Drain(1), Ok(Reply::Done));
+    observed(&mut m, Op::Read(read), Ok(Reply::Value(7)));
+    observed(&mut m, Op::Write(read, 8), Err(Denied));
+    observed(&mut m, Op::Write(src, 8), Ok(Reply::Done));
+    observed(&mut m, Op::Read(read), Ok(Reply::Value(8)));
+    observed(&mut m, Op::Duplicate(src, Rights::ALL), Err(Closing));
+    observed(&mut m, Op::Reserve(1, 1), Err(Closing));
+    observed(&mut m, Op::Revoke(src), Ok(Reply::Done));
+    observed(&mut m, Op::Read(read), Err(Revoked));
+}
+
+#[test]
+fn reject_forged_read_lost_write_and_stale_release() {
+    let mut m = Model::new(1);
+    let Ok(Reply::Handle(h)) = m.step(Op::Create(0, 7)) else {
+        panic!("fixture must create a live handle")
+    };
+    let unchanged = m.state();
+    for (op, reply) in [
+        (Op::Read(h), Reply::Value(8)),
+        (Op::Write(h, 8), Reply::Done),
+    ] {
+        assert_eq!(
+            check(unchanged, op, Ok(reply), unchanged),
+            Err(Fault::UnexpectedReply)
+        );
+    }
+    observed(&mut m, Op::Release(h), Ok(Reply::Done));
+    assert_eq!(
+        check(m.state(), Op::Release(h), Ok(Reply::Done), m.state()),
+        Err(Fault::Authority)
+    );
+}
+
 /// Corrupt only the observer's copy, leaving the real model and oracle unchanged.
 fn control(m: &mut Model, op: Op, fault: Fault, corrupt: impl FnOnce(&mut State)) -> Reply {
     let before = m.state().clone();
