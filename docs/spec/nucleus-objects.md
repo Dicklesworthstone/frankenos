@@ -27,6 +27,10 @@ The trace driver is a development client of a Rust model. Region and obligation 
 
 ## Lab scenarios
 
+For each step decide admissibility from the **pre-state**. Check stale generation before object revocation, lifetime before rights, the source before a transfer destination, and an already settled ticket before cancellation. Release needs a current slot even for a revoked object. An invalid region or ticket must be distinguished from an exhausted or busy one. No refusal may substitute for an admissible operation. A successful operation must return its own reply kind. Cancellation reaches exactly the requested subtree, leaving siblings and already retiring descendants at their original phases. A zero-value obligation still blocks finalization. Keep the high-water generation of free slots through release and close. A new entry must advance just its own generation by one, starting at one.
+
+For the extended `objects-v1` run, freeze all inputs before the first transition. Use seeds 0 through 16,383, each with 64 steps in a fresh world. Vary grant splits, access masks, amounts and the order of competing transfers, writes, revocation, settlement and cancellation. Exercise a nested child and a sibling. Require successful and refused operations, both commit and abort, both orders of home and receiver retirement, and no checker failure. Report the first bad seed, step, input prefix, reply and before/after states. Reproduce a single seed separately. This run stresses the model and independent checks. The separate LAB.11 comparison must also execute Nucleus.
+
 Start with 12, carve 5, refuse 8, spend 2 and reserve 1. Create a writable object, duplicate read-only, deny a write and preserve the original value. Cancel, drain, abort, finalize, close and probe the retired handle. Require 10 free, 2 spent, zero outstanding charges and one child tombstone. If commit wins before cancel, require 9 free and 3 spent. The [seam campaign](seam.md) checks all orders. Vary amounts, exhaust a budget, reuse a slot, revoke aliases and close nested children out of order.
 
 ## Open questions

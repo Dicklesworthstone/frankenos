@@ -144,6 +144,65 @@ fn early_close_cannot_hide_a_zero_cost_obligation() {
 }
 
 #[test]
+fn cancel_must_reach_each_descendant_and_no_sibling() {
+    let mut m = Model::new(8);
+    for (parent, amount) in [(0, 4), (0, 4), (1, 3), (3, 2)] {
+        m.step(Op::Carve(parent, amount)).unwrap();
+    }
+    let before = m.state().clone();
+    let op = Op::Cancel(1);
+    let reply = m.step(op);
+    assert_eq!(reply, Ok(Reply::Done));
+    assert_eq!(check(&before, op, reply, m.state()), Ok(()));
+    for id in [1, 2, 3, 4] {
+        let mut wrong = m.state().clone();
+        wrong.accounts[id].phase = if id == 2 { Phase::Closing } else { Phase::Open };
+        assert_eq!(check(&before, op, reply, &wrong), Err(Fault::Phase));
+    }
+}
+
+#[test]
+fn empty_cost_is_not_permission_to_skip_an_obligation() {
+    let mut m = Model::new(0);
+    m.step(Op::Carve(0, 0)).unwrap();
+    m.step(Op::Reserve(1, 0)).unwrap();
+    m.step(Op::Cancel(1)).unwrap();
+    m.step(Op::Drain(1)).unwrap();
+    let mut premature = m.state().clone();
+    premature.accounts[1].phase = Phase::Finalizing;
+    assert_eq!(
+        check(m.state(), Op::Finalize(1), Ok(Reply::Done), &premature),
+        Err(Fault::Quiescence)
+    );
+}
+
+#[test]
+fn release_must_preserve_the_retired_generation() {
+    let mut m = Model::new(0);
+    let Ok(Reply::Handle(h)) = m.step(Op::Create(0, 1)) else {
+        panic!("create")
+    };
+    control(&mut m, Op::Release(h), Fault::Authority, |s| {
+        s.generations[h.slot] = 0;
+    });
+}
+
+#[test]
+fn invented_refusals_and_foreign_replies_are_observable() {
+    use fos_reference::Refusal;
+    let m = Model::new(3);
+    let state = m.state();
+    for (op, reply) in [
+        (Op::Spend(0, 1), Err(Refusal::Exhausted)),
+        (Op::Reserve(0, 4), Err(Refusal::Closing)),
+        (Op::Commit(3), Err(Refusal::Settled)),
+        (Op::Spend(0, 0), Ok(Reply::Value(0))),
+    ] {
+        assert_eq!(check(state, op, reply, state), Err(Fault::UnexpectedReply));
+    }
+}
+
+#[test]
 fn catch_restored_rights_and_a_mutating_refusal() {
     let mut m = Model::new(10);
     let Reply::Handle(src) = m.step(Op::Create(0, 88)).unwrap() else {

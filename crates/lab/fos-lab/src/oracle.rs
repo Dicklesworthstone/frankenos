@@ -1,5 +1,5 @@
 //! Observational checks. Never call a model transition to compute an expectation.
-use fos_reference::{Decision, Op, Phase, Refusal, Reply, State};
+use fos_reference::{Decision, Op, Phase, ROOT, Refusal, Reply, State};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
@@ -15,6 +15,116 @@ pub enum Fault {
     UnexpectedReply,
 }
 
+// Check eligibility against the previous observation only. In particular, a
+// service that refuses every operation must not pass by leaving state intact.
+fn admission(s: &State, op: Op) -> Result<(), Refusal> {
+    use Refusal::*;
+    let account = |id: usize| s.accounts.get(id).ok_or(NoRegion);
+    let open = |id| match account(id)?.phase {
+        Phase::Open => Ok(()),
+        _ => Err(Closing),
+    };
+    match op {
+        Op::Carve(id, n) | Op::Spend(id, n) | Op::Reserve(id, n) => {
+            open(id)?;
+            if n > account(id)?.free {
+                return Err(Exhausted);
+            }
+        }
+        Op::Commit(id) | Op::Abort(id) => {
+            let t = s.tickets.get(id).ok_or(NoTicket)?;
+            if t.decision != Decision::Reserved {
+                return Err(Settled);
+            }
+            if matches!(op, Op::Commit(_)) {
+                open(t.owner)?;
+            }
+        }
+        Op::Cancel(ROOT) => return Err(Denied),
+        Op::Cancel(id) | Op::Create(id, _) => open(id)?,
+        Op::Drain(id) | Op::Finalize(id) | Op::Close(id) => match (op, account(id)?.phase) {
+            (Op::Drain(_), Phase::Closing) | (Op::Close(_), Phase::Finalizing) => {}
+            (Op::Finalize(_), Phase::Draining) => {
+                if s.accounts
+                    .iter()
+                    .any(|a| a.parent == Some(id) && a.phase != Phase::Closed)
+                    || s.tickets
+                        .iter()
+                        .any(|t| t.owner == id && t.decision == Decision::Reserved)
+                {
+                    return Err(Busy);
+                }
+            }
+            _ => return Err(WrongPhase),
+        },
+        Op::Read(h)
+        | Op::Write(h, _)
+        | Op::Duplicate(h, _)
+        | Op::Transfer(h, _)
+        | Op::Release(h)
+        | Op::Revoke(h) => {
+            let src = s
+                .entries
+                .get(&h.slot)
+                .filter(|e| e.generation == h.generation)
+                .ok_or(Stale)?;
+            // Release remains legal after whole-object or home revocation.
+            let (bit, cleanup) = match op {
+                Op::Read(_) => (1, true),
+                Op::Write(..) => (2, true),
+                Op::Duplicate(..) => (4, false),
+                Op::Revoke(_) => (8, true),
+                Op::Transfer(..) => (16, false),
+                _ => return Ok(()),
+            };
+            let obj = s.objects.get(src.object).ok_or(Stale)?;
+            if obj.revoked {
+                return Err(Revoked);
+            }
+            for id in [src.owner, obj.home] {
+                let phase = account(id)?.phase;
+                if phase != Phase::Open && !(cleanup && phase == Phase::Draining) {
+                    return Err(Closing);
+                }
+            }
+            if src.rights.bits() & bit == 0 {
+                return Err(Denied);
+            }
+            if let Op::Transfer(_, dest) = op {
+                open(dest)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+// Walk the parent chain independently of the model's topological propagation.
+fn next_phase(s: &State, id: usize, op: Op) -> Result<Phase, Fault> {
+    let old = s.accounts.get(id).ok_or(Fault::Ownership)?.phase;
+    match op {
+        Op::Cancel(root) if old == Phase::Open => {
+            let mut cursor = id;
+            while cursor > root {
+                let parent = s
+                    .accounts
+                    .get(cursor)
+                    .and_then(|a| a.parent)
+                    .filter(|&p| p < cursor)
+                    .ok_or(Fault::Ownership)?;
+                cursor = parent;
+            }
+            if cursor == root {
+                return Ok(Phase::Closing);
+            }
+        }
+        Op::Drain(target) if id == target => return Ok(Phase::Draining),
+        Op::Finalize(target) if id == target => return Ok(Phase::Finalizing),
+        Op::Close(target) if id == target => return Ok(Phase::Closed),
+        _ => {}
+    }
+    Ok(old)
+}
+
 pub fn check(
     before: &State,
     op: Op,
@@ -24,16 +134,34 @@ pub fn check(
     if reply.is_err() && before != after {
         return Err(Fault::RefusalMutated);
     }
-    if let Ok(value) = reply {
-        check_access(before, op, value, after)?;
-        if let Op::Commit(id) | Op::Abort(id) = op {
-            let t = before.tickets.get(id).ok_or(Fault::Settlement)?;
-            if t.decision != Decision::Reserved
-                || (matches!(op, Op::Commit(_))
-                    && before.accounts.get(t.owner).map(|a| a.phase) != Some(Phase::Open))
-            {
-                return Err(Fault::Settlement);
-            }
+    match (admission(before, op), reply) {
+        (Err(expected), Err(actual)) if actual == expected => {}
+        (_, Err(_)) => return Err(Fault::UnexpectedReply),
+        (Err(why), Ok(_)) => {
+            return Err(match why {
+                Refusal::Busy => Fault::Quiescence,
+                Refusal::NoTicket | Refusal::Settled => Fault::Settlement,
+                Refusal::WrongPhase | Refusal::Closing => Fault::Phase,
+                Refusal::Exhausted => Fault::Budget,
+                _ => Fault::Authority,
+            });
+        }
+        (Ok(()), Ok(value)) => check_access(before, op, value, after)?,
+    }
+    let allocated = match reply {
+        Ok(Reply::Handle(h)) => Some(h),
+        _ => None,
+    };
+    let slots = before.generations.len();
+    let appended = allocated.is_some_and(|h| h.slot == slots);
+    if after.generations.len() != slots + usize::from(appended) {
+        return Err(Fault::Authority);
+    }
+    for (slot, &generation) in after.generations.iter().enumerate() {
+        let previous = before.generations.get(slot).copied().unwrap_or(0);
+        let issued = allocated.is_some_and(|h| h.slot == slot);
+        if previous.checked_add(u64::from(issued)) != Some(generation) {
+            return Err(Fault::Authority);
         }
     }
     for (i, previous) in before.tickets.iter().enumerate() {
@@ -103,19 +231,11 @@ pub fn check(
             if old.parent != a.parent || old.grant != a.grant {
                 return Err(Fault::Ownership);
             }
-            if old.phase != a.phase
-                && !matches!(
-                    (old.phase, a.phase, op),
-                    (Phase::Open, Phase::Closing, Op::Cancel(_))
-                        | (Phase::Closing, Phase::Draining, Op::Drain(_))
-                        | (Phase::Draining, Phase::Finalizing, Op::Finalize(_))
-                        | (Phase::Finalizing, Phase::Closed, Op::Close(_))
-                )
-            {
-                return Err(Fault::Phase);
-            }
             if old.phase == Phase::Closed && old != a {
                 return Err(Fault::Quiescence);
+            }
+            if reply.is_ok() && a.phase != next_phase(before, id, op)? {
+                return Err(Fault::Phase);
             }
         }
         if a.phase != Phase::Closed {
@@ -217,14 +337,25 @@ pub fn check(
 }
 
 fn check_access(before: &State, op: Op, reply: Reply, after: &State) -> Result<(), Fault> {
-    if let Op::Release(h) = op {
-        // Releasing a revoked entry is legal, releasing a stale generation isn't.
-        if before.entries.get(&h.slot).map(|e| e.generation) != Some(h.generation) {
-            return Err(Fault::Authority);
-        }
-        if reply != Reply::Done {
-            return Err(Fault::UnexpectedReply);
-        }
+    match (op, reply) {
+        (Op::Carve(..), Reply::Child(_))
+        | (Op::Reserve(..), Reply::Permit(_))
+        | (Op::Create(..) | Op::Duplicate(..) | Op::Transfer(..), Reply::Handle(_))
+        | (Op::Read(_), Reply::Value(_))
+        | (
+            Op::Release(_)
+            | Op::Write(..)
+            | Op::Revoke(_)
+            | Op::Commit(_)
+            | Op::Abort(_)
+            | Op::Spend(..)
+            | Op::Cancel(_)
+            | Op::Drain(_)
+            | Op::Finalize(_)
+            | Op::Close(_),
+            Reply::Done,
+        ) => {}
+        _ => return Err(Fault::UnexpectedReply),
     }
     if let Op::Create(owner, value) = op {
         let Reply::Handle(target) = reply else {
@@ -247,35 +378,14 @@ fn check_access(before: &State, op: Op, reply: Reply, after: &State) -> Result<(
             return Err(Fault::Ownership);
         }
     }
-    let (h, bit) = match op {
-        Op::Read(h) => (h, 1),
-        Op::Write(h, _) => (h, 2),
-        Op::Duplicate(h, _) => (h, 4),
-        Op::Revoke(h) => (h, 8),
-        Op::Transfer(h, _) => (h, 16),
+    let h = match op {
+        Op::Read(h) | Op::Duplicate(h, _) | Op::Transfer(h, _) => h,
         _ => return Ok(()),
     };
     let src = before.entries.get(&h.slot).ok_or(Fault::Authority)?;
     let object = before.objects.get(src.object).ok_or(Fault::Authority)?;
-    let cleanup = matches!(op, Op::Read(_) | Op::Write(..) | Op::Revoke(_));
-    if h.generation != src.generation
-        || src.rights.bits() & bit == 0
-        || object.revoked
-        || [src.owner, object.home].iter().any(|&id| {
-            before
-                .accounts
-                .get(id)
-                .is_none_or(|a| a.phase != Phase::Open && !(cleanup && a.phase == Phase::Draining))
-        })
-    {
-        return Err(Fault::Authority);
-    }
-    match op {
-        Op::Read(_) if reply != Reply::Value(object.value) => return Err(Fault::UnexpectedReply),
-        Op::Write(..) | Op::Revoke(_) if reply != Reply::Done => {
-            return Err(Fault::UnexpectedReply);
-        }
-        _ => {}
+    if matches!(op, Op::Read(_)) && reply != Reply::Value(object.value) {
+        return Err(Fault::UnexpectedReply);
     }
     if let Op::Transfer(_, owner) = op {
         let Reply::Handle(target) = reply else {
