@@ -39,7 +39,7 @@ are load-bearing and are NOT duplicated below, so they cannot drift out of sync:
 The three that most often decide whether a number here is real: a **self-speedup is
 MAINTENANCE, not a win** — a win needs the incumbent live in the SAME invocation (for FrankenOS
 the incumbent is almost always Linux on the same hardware, so on bare metal "the same invocation"
-means one reboot-alternated ABBA quadruple driven by the hardware harness; plan §30.1); **never
+means a reboot-alternated ABBA campaign driven by the hardware harness, with at least six independent blocks per claim under plan §30.1). **Never
 weaken a gate to land a change**, and if a gate is genuinely defective, meet the evidence
 standard and publish the win/lose split of what the fix admits; and **reporting a loss is a
 success** — one line, revert, next lever, no retraction narrative.
@@ -149,7 +149,7 @@ Implementation follows the plan, not ad-hoc invention. Read in this order:
 
 These are the constitutional rules from plan §2.1. A violation is recorded in `docs/NEGATIVE_EVIDENCE.md`, whether the repair is a revert or a fix in place.
 
-1. **Memory safety is structural (C1).** Workspace lint `unsafe_code = "forbid"`. `unsafe` lives only in the crates named in `registries/unsafe-crates.toml`: the `fos-frame-*` crates, the loader, and a short list of boundary crates (SIMD kernels, the system allocator, the syscall stub crate, the vDSO image crate, FrankenLibC's C-ABI boundary), whose roots use `deny(unsafe_code)` with narrowly scoped `allow` sites. Every site has a ledger row: path, invariant relied on, evidence, safe or scalar fallback, no-claim boundary. An unledgered site fails the gate. C and C++ run only inside zones or at ledgered boundaries that carry an exit plan (plan §32.4).
+1. **Memory safety is structural (C1).** Workspace lint `unsafe_code = "forbid"`. `unsafe` lives only in the crates named in `registries/unsafe-crates.toml` (canonical bootstrap list in plan §32.1). No wildcard admission. The Frame facade and API, Nucleus, Graft, drivers and services forbid unsafe code. `fos-sys-mem` encapsulates volatile access, shared-memory protocols and DMA barriers. `fos-frame-unwind` is user-only. Admitted roots use `deny(unsafe_code)` with narrowly scoped `allow` sites. Every site has a ledger row: path, invariant relied on, evidence, safe or scalar fallback, no-claim boundary. An unledgered site fails the gate. C and C++ run only inside zones or at ledgered boundaries that carry an exit plan (plan §32.4).
 
 2. **The dependency universe is closed and suite-first (C2).** Allowed without ceremony: `core`, `alloc`, `std`, the pinned nightly, and suite crates in `constellation.lock`. Any other crate needs an admission row. **Nothing from the Tokio ecosystem, anywhere, ever.** The kernel (`fos-frame-*`, `fos-nucleus-*`, `fos-graft-*`) admits **no** external crate at all.
 
@@ -157,7 +157,7 @@ These are the constitutional rules from plan §2.1. A violation is recorded in `
 
 4. **The simulator exists before the feature (C4).** See above.
 
-5. **Status honesty is machinery (C5).** Claims carry evidence tags and live in `registries/claims.toml`. No performance number appears anywhere without a ledger row naming lane, fixture, incumbent, variance and commit. Every gate has three states — passed, failed, **did not run** — and only the first is green.
+5. **Status honesty is machinery (C5).** Claims carry evidence tags and live in `registries/claims.toml`. No performance measurement appears anywhere without a ledger row naming lane, fixture, incumbent, variance and commit. Design thresholds marked `[TARGET]` must identify the gate and comparison cell. They carry no measurement credit. Every gate has three states — passed, failed, **did not run** — and only the first is green.
 
 6. **Correctness outranks speed (C6).** Every optimization carries an isomorphism note. A faster path that changes a result is reverted and recorded with a do-not-retry predicate.
 
@@ -183,7 +183,7 @@ Nucleus holds mechanism and the kernel half of hot data paths. Anything with pol
 
 ### The dependency-edge rule (plan §32.1)
 
-`fos-frame-*` depends only on `core`, `alloc` and itself. `fos-nucleus-*` depends on Frame's interface crate, never on its architecture crates. `fos-graft-*` depends **only** on Nucleus's public capability interface: Graft cannot name kernel internals, and that is what confines it. Services depend on `fos-sys` and `fos-sdk`, never on kernel internals. The gate checks these edges from Cargo metadata.
+Kernel Frame crates depend only on `core`, `alloc` and each other. Nucleus consumes only the safe Frame interface. Graft uses `fos-nucleus-cap-api`, including its arena collections, and cannot name kernel internals. Drivers use the admitted user-side memory interfaces. Services may consume the SDK and locked suite crates. Only explicitly authorized hosts such as `blockd` link driver modules. Check plan §32.1 edges in Cargo metadata and expanded code.
 
 ---
 
@@ -194,6 +194,8 @@ FrankenOS reimplements the Linux system-call *interface*. It contains no Linux k
 - **Do not read Linux kernel implementation source for any Graft, Nucleus or driver work.** Not to "check how Linux does it", not to resolve an ambiguity, not from memory of having read it. This binds AI agents exactly as it binds people.
 - **Permitted sources of ABI facts:** published manual pages, POSIX and the System V ABI, architecture ABI supplements, C library documentation, the published behaviour of test suites, and observation of a running Linux system through probe programs and the trace recorder.
 - **Every ABI fact carries its source** in `registries/linux_abi.toml`. Constant tables are generated from that registry, never written or pasted by hand.
+
+- **Black-box layout probes** may use caller-owned sentinel buffers to record observable offsets and strides per architecture. Retain their traces. Keep Vessel boot references separate from Graft ABI sources (plan §32.7 and Appendix F).
 - **When documentation is silent, probe real Linux and record the trace.** Behaviour is learned from the outside.
 - Conformance suites under copyleft licences are fetched at test time and run as workloads. They are never vendored, linked or translated.
 - Every row of `registries/linux_abi.toml` names a permitted source; `registry-check` rejects a row that does not. That is the machine-checked form of this rule.
@@ -223,7 +225,7 @@ Revise existing files in place. **NEVER** create `schedV2.rs` / `vm_improved.rs`
 
 ## Backwards Compatibility
 
-We are in early development with **no users**. Do things the **RIGHT** way with **NO TECH DEBT**. Never create compatibility shims or wrappers for deprecated APIs. Just fix the code directly. Two things are the exception and are versioned from their first byte: **durable on-disk formats** (Witness segments, the boot filesystem, the native filesystem format, Depot objects) and **the native ABI after its freeze at gate G2**.
+We are in early development with **no users**. Do things the **RIGHT** way with **NO TECH DEBT**. Never create compatibility shims or wrappers for deprecated APIs. Just fix the code directly. Two things are the exception and are versioned from their first byte: **durable on-disk formats** (Witness segments, the boot filesystem, the native filesystem format, Depot objects) and **the native ABI after each group freezes under DEC-54 (G2 core, G3 extensions)**.
 
 The Linux ABI that Graft presents is not ours to change: there, compatibility is the whole point.
 
@@ -234,7 +236,7 @@ The Linux ABI that Graft presents is not ours to change: there, compatibility is
 - Rust 2024 edition. Pinned nightly (`rust-toolchain.toml`) — **required**: the kernel is built for the custom targets `x86_64-unknown-frankenos` and `aarch64-unknown-frankenos` with `-Zbuild-std`.
 - `unsafe_code = "forbid"` at the workspace and `#![forbid(unsafe_code)]` at every ordinary crate root. `forbid` can never be lowered, so `unsafe` lives **only** in the separately named boundary crates described in Doctrine #1, each site with a `// SAFETY:` note and a ledger row.
 - Cargo only. Heavy builds go through `rch`. The trusted build (kernel, loader, and every native service not listed in the C census of plan §32.4) uses the Rust toolchain and its bundled linker only: **no C compiler, no `cc` build script, no external assembler.** Assembly is written inside Frame with Rust's inline and global assembly.
-- QEMU, TLA+ tooling, Lean, Kani and Miri are development tools. They never ship in an image.
+- QEMU, TLA+ tooling, Lean, Kani, Miri, GenMC and herd7 are development tools. They never ship in an image.
 
 ---
 
@@ -282,7 +284,7 @@ From cheapest to strongest. A higher rung never replaces a lower one, and weaker
 - **V1 Unit and property tests.**
 - **V2 Model differential.** Nucleus under `fos-lab` against the simple executable model `fos-reference`. A difference is either a defect or a registered divergence.
 - **V3 Lab campaigns.** Whole-system simulation with virtual CPUs, virtual time, seeded scheduling, simulated devices and fault injection, with oracles for every invariant. Every failure is a crashpack that replays exactly. **An oracle counts only if it catches its seeded defect.**
-- **V4 Formal models.** TLA+ and Lean for named protocols within stated bounds; Kani and Miri for Frame's `unsafe`. Each has a proof-lane manifest row stating what is and is not shown. A model without a current receipt supports no claim.
+- **V4 Formal models.** Require the proof manifest, named bounds, a failing negative control and current receipts. Use `fos-refine` to check recorded implementation histories. Pin Kani with its own driver and Miri with its supported toolchain. Miri coverage is limited to supported paths. Require separate architecture evidence for assembly, MMIO and hardware barriers, and bounded weak-memory checks across the full concurrent-site inventory (plan §29.7).
 - **V5 Conformance.** Third-party suites against Graft, FrankenLibC, the network stack, the terminal and the runtimes, with pass lists that publish their denominators. A regression is a gate failure, never a list edit.
 - **V6 Real execution.** QEMU on both architectures, judged by marker lines; the hardware-in-the-loop lane.
 - **V7 Corpora and dogfooding.**
@@ -291,7 +293,7 @@ A fix for a concurrency defect is accepted only with its crashpack turned into a
 
 ### Performance claims (plan §30)
 
-Every number needs an incumbent configured the way its own experts would, the same hardware, the same durability, paired runs in ABBA order, a variance gate, a ratio with an interval, and a ledger row. Scaling shape is checked before magnitude. Abandoned optimizations are recorded with a do-not-retry predicate. No bare numbers in any document.
+Every performance claim needs an incumbent configured the way its own experts would, the same hardware, the same durability, at least six independent ABBA blocks with preregistered stopping and uncertainty rules, a variance gate, a ratio with an interval, and a ledger row. Scaling shape is checked before magnitude. Abandoned optimizations are recorded with a do-not-retry predicate. Identify unmeasured engineering thresholds as `[TARGET]` under C5.
 
 ---
 
