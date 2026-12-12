@@ -242,7 +242,7 @@ The Linux ABI that Graft presents is not ours to change: there, compatibility is
 
 ## Mandatory Checks After Substantive Changes
 
-> **Landing gate pending.** `scripts/check.sh` and the full gate scripts belong to `GOV.01` and `GOV.05`. Until they exist run the individual workspace checks below and report the landing gate as unrun.
+> **Landing gate under construction.** Run `bash scripts/check.sh` for HEAD or `bash scripts/check.sh --staged` to preview the index. Both export the selected tree. Only a committed run can qualify for landing. The scaffold checks must report the outstanding G0 cells individually. Exit 1 means a failure and exit 2 means incomplete coverage. Recheck a saved report offline with the same tree selector and `--verify REPORT`. Development reports rely on the local runner's custody and carry no signature.
 
 Once the landing script exists:
 
