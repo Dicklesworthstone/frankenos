@@ -36,6 +36,15 @@ Run the two-CPU wake-up test over the same 64 seeds. CPU 0 samples readiness, yi
 
 For automatic exploration, choose only eligible CPUs in index order using a deterministic generator. Stop on complete retirement or a bounded turn limit. Test four CPUs, each yielding, sleeping and exiting, over seeds 0 through 15. Require all twelve turns per run, identical repeats, exact replay including wake ticks and more than one distinct schedule. Eleven turns must be insufficient. Exhausting the tick counter must stop the run before another callback.
 
-## Open questions
+### LAB.01 and HST.01 shared vectors
 
-LAB.02 still owes CPU and interrupt delivery including the lost-wakeup campaign. Freeze its additional schedules separately before qualification. These six cases give no scheduler or Nucleus differential credit.
+Run one generic client against a seeded in-memory backend and against the host on Linux and macOS. Check each origin at compile time, including errors. A borrowed request carries a per-operation byte ceiling and a sticky cancellation flag. Check cancellation before the ceiling, before any transfer, poll or consumption of a one-use endpoint. A concurrent cancellation after dispatch cannot retract work. The request bounds this call only. Authority still comes from the supplied resource.
+
+1. Sample the clock eight times. Repeated values are valid. Require a complete 32-byte entropy fill. Check equal seeds reproduce bytes in the lab. No statistical entropy claim follows from this test.
+2. On an empty file write eight bytes starting at offset two. Read back the zero gap, exact data and short count at EOF. Overwrite two interior bytes, sync, then compare against an independent reader. In the lab lose an unsynced overwrite on crash. A host sync acknowledgement establishes no power-cut guarantee.
+3. Exchange a binary message over both directions of a connected stream. Accumulate partial counts, forbid a zero-progress loop and force a short read. Use a real TCP loopback pair on the host.
+4. Poll a child waiting for a signal, release it, then observe the same exit code twice. The host owns and reaps its process even on test failure.
+5. Exchange one 16-byte request and reply per endpoint. A refused call leaves the endpoint usable. Once sent, consume the endpoint even if the reply is lost or malformed. Return Unknown on an ambiguous exchange and reject a second dispatch. On the host use a connected Unix datagram pair with a deadline. In the lab inject reply loss after execution.
+6. Cancel before each operation, including sync and poll. Refuse oversized requests before any effect. Check unchanged destinations and compare subsequent state. No real host operation can contribute Simulated or Native evidence.
+
+The six object schedules, cooperative CPU tests and service vectors have distinct denominators. None substitutes for a Nucleus comparison.

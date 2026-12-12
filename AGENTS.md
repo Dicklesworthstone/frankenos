@@ -78,7 +78,7 @@ success** — one line, revert, next lever, no retraction narrative.
 
 ## Current State (read this before assuming anything exists)
 
-**The G0 lab is under development.** The owner requested execution of the first tasks. The workspace includes `fos-seam`, `fos-reference` and `fos-lab`. Read [the specifications](docs/spec/README.md) and the local Beads queue. Model results are Simulated. No kernel, native service or boot image exists yet. Keep the full conversion and subsystem rollout subject to the owner's steady-state decision and `GOV.08` (§36).
+**The G0 lab is under development.** The owner requested execution of the first tasks. The workspace includes `fos-seam`, `fos-reference`, `fos-lab` and `fos-seam-hosted`. Read [the specifications](docs/spec/README.md) and the local Beads queue. Model results are Simulated. Host operations are Hosted and require evidence per platform. No kernel, native service or boot image exists yet. Keep the full conversion and subsystem rollout subject to the owner's steady-state decision and `GOV.08` (§36).
 
 Sections below that describe checks, scripts and registries describe what this repository **will** enforce. Each names the plan task that creates it. Until that task lands, say that the check does not exist; never report it as passed.
 

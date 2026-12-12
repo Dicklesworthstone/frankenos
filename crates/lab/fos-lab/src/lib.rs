@@ -3,6 +3,7 @@
 
 pub mod cpu;
 pub mod oracle;
+pub mod services;
 
 use std::collections::BTreeSet;
 use std::fmt::Write;

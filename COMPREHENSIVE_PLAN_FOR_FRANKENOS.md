@@ -6685,7 +6685,7 @@ frankenos/
     graft/      fos-graft-core, -abi-x86_64, -abi-aarch64, -fs, -exec, -signal, -net,
                 -ipc, -tty, -synth, -evidence, fos-graft-unsafe-vdso (a data-only image crate)
     sys/        fos-sys, fos-sys-mem, fos-sdk, fos-alloc, fos-kernels, fos-frame-unwind (user runtime only)
-    lab/        fos-seam, fos-lab, fos-reference, fos-vlab, fos-refine, fos-mir-gate
+    lab/        fos-seam, fos-seam-hosted, fos-lab, fos-reference, fos-vlab, fos-refine, fos-mir-gate
     drivers/    fos-drv-kit, fos-drv-virtio, one crate per driver
     net/        fos-net-proto and the protocol cores
     services/   init, witnessd, atlasd, wardend, depotd, secretd, maild, sessiond, swarmd,

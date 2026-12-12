@@ -17,3 +17,11 @@ version = "0.1.0"
 [[package]]
 name = "fos-seam"
 version = "0.1.0"
+
+[[package]]
+name = "fos-seam-hosted"
+version = "0.1.0"
+dependencies = [
+ "fos-lab",
+ "fos-seam",
+]

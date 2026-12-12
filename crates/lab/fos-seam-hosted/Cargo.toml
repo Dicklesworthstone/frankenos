@@ -1,0 +1,15 @@
+[package]
+name = "fos-seam-hosted"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+fos-seam = { path = "../fos-seam" }
+
+[dev-dependencies]
+fos-lab = { path = "../fos-lab" }
+
+[lints]
+workspace = true

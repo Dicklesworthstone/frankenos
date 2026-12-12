@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use core::marker::PhantomData;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 pub enum Simulated {}
 pub enum Hosted {}
@@ -71,6 +72,49 @@ pub enum Failure {
     /// Submission may have succeeded. Reconcile before retrying.
     Unknown,
 }
+
+/// A dispatch bound supplied by the embedding. Resource handles carry authority.
+pub struct Request {
+    cancelled: AtomicBool,
+    max_bytes: usize,
+}
+
+impl Request {
+    pub const fn new(max_bytes: usize) -> Self {
+        Self {
+            cancelled: AtomicBool::new(false),
+            max_bytes,
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    /// Cancellation wins until the dispatch check. Never discard an actual result
+    /// by checking the flag again after the operation has started.
+    pub fn dispatch<T>(
+        &self,
+        bytes: usize,
+        operation: impl FnOnce() -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        if self.cancelled.load(Ordering::Acquire) {
+            Err(Failure::Cancelled)
+        } else if bytes > self.max_bytes {
+            Err(Failure::Exhausted)
+        } else {
+            operation()
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exit {
+    Code(i32),
+    Signal(i32),
+}
+
+pub type Message = [u8; 16];
 
 pub type Completion<B, T> = Evidence<<B as Backend>::Origin, Result<T, Failure>>;
 
@@ -153,6 +197,20 @@ pub fn check_clock<B: Clock>(clock: &mut B, mut step: impl FnMut(&mut B)) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancellation_after_dispatch_preserves_the_actual_outcome() {
+        let cx = Request::new(1);
+        let answer = cx.dispatch(1, || {
+            cx.cancel();
+            Err::<(), _>(Failure::Unknown)
+        });
+        assert_eq!(answer, Err(Failure::Unknown));
+        assert_eq!(
+            cx.dispatch(2, || unreachable!()),
+            Err::<(), _>(Failure::Cancelled)
+        );
+    }
 
     struct Ticks(u64);
 

@@ -565,7 +565,7 @@ Compare both matched clocks and stock boost. Record cache-line contention with h
 
 An agent has 12 cost units and gives a helper 5. The helper spends 2 and reserves 1 more. Its parent cancels just as the helper tries to commit. Which operation won, who pays, and can an old handle still write?
 
-With the pinned Rust toolchain installed, run the three-crate workspace from the repository root. It needs no third-party crates or VM.
+With the pinned Rust toolchain installed, run the workspace from the repository root. It needs no third-party crates or VM.
 
 ```sh
 cargo test --workspace --locked --offline
@@ -584,9 +584,19 @@ cargo run --quiet --locked --offline -p fos-lab --bin fos-lab |
 
 The [lab contract](docs/spec/seam.md) describes the negative checks, including a deliberately lost wake-up and corrupted budget records. The [reference model](docs/spec/nucleus-objects.md) uses abstract costs and simulated handles. Page sizes are profile labels here. The experiment exercises no page tables, hardware or Nucleus implementation.
 
+### Compare the lab with a real host
+
+The [same Rust client](crates/lab/fos-seam-hosted/tests/services.rs) exercises the clock, entropy, file I/O, a two-way stream, child exit and one-use IPC. Its simulated run can lose an unsynced write or a reply. Its hosted run reopens a synced file, uses TCP loopback, observes a real child exit and rejects malformed Unix datagrams. A cancelled request leaves the endpoint available. Losing a reply after dispatch produces `Unknown` and consumes the endpoint to prevent accidental retries.
+
+```sh
+cargo test --locked --offline -p fos-seam-hosted --test services -- --nocapture
+```
+
+The [contract](docs/spec/seam.md) distinguishes simulated and hosted results. The Linux tests use a private file in Cargo's test directory and `/bin/cat`. macOS qualification is pending. Neither run demonstrates native enforcement or power-loss durability.
+
 ## Status
 
-**G0 work has started.** The workspace contains the typed service seam, a standalone reference model and the deterministic lab. The [specifications](docs/spec/README.md) and local Beads queue cover the first work. Full plan conversion, the production differential, registry checks, landing gate and both boot targets remain open. No product gate has passed. All performance thresholds are targets.
+**G0 work has started.** The workspace contains the typed service seam, a standalone reference model, the deterministic lab and a Unix host backend. The [specifications](docs/spec/README.md) and local Beads queue cover the first work. Full plan conversion, the production differential, registry checks, landing gate and both boot targets remain open. No product gate has passed. All performance thresholds are targets.
 
 - **Review.** Fable 5.2 produced the [original plan](https://github.com/Dicklesworthstone/frankenos/commit/5cc28b6da70e1bee00da15fa8045cdbea9562f40). Astra 6.3 reviewed and revised the architecture, workloads and moonshots. Gemini 4 Neon contributed two independent audits. The second informed the isolation, recovery, hardware, speculative execution and assurance revisions. GPT Pro's 22 findings informed the cross-service contracts, software Vessel route and recovery drill. [Review history, §36.1](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#361-status-of-this-document)
 - **Dependency checks.** All 265 tasks have matching work items. The 847 direct dependencies are acyclic. All 42 upstream requests agree with their 61 consumer links. All 42 tasks without a downstream task map to final gates. Expanding the 307 gate increments and 32 readiness splits gives an acyclic graph of 339 nodes and 1,165 edges. Adding the reverse of each dependency individually triggered cycle detection in both graphs. The plan assigns first checks and later extensions for 57 invariants.
