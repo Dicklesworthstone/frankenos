@@ -402,6 +402,10 @@ class SpecTemplate(unittest.TestCase):
         copy_tree(fresh)
         mutate(fresh, PLAN, old, old.replace("NUC.02", ""))
         self.assertEqual(self.cli(fresh, 1), ["Appendix C FOS-INV-06: no owner task"])
+        incomplete = self.tmp.parent / "missing-failures"
+        copy_tree(incomplete)
+        mutate(incomplete, f"{SPEC_DIR}/nerve.md", "## Failures\n", "## Notes on Failures\n")
+        self.assertIn("nerve.md: section 'Failures' appears 0 times", self.cli(incomplete, 1))
 
 
 if __name__ == "__main__":

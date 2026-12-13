@@ -456,9 +456,23 @@ class Landing(unittest.TestCase):
         self.assertEqual(evaluate(missed), 1)
         self.assertEqual(evaluate(*records[:1], missed), 1)
 
+    def test_specification_receipts_require_named_current_cases(self):
+        spec = gate.subjects(False)["spec-template"]
+        cases = spec["cases"]
+        log = "".join(f"{n} (__main__.SpecTemplate.{n}) ... ok\n" for n in cases)
+        log += f"Ran {len(cases)} tests in 0.01s\n\nOK\n"
+        self.assertEqual(gate.python_controls(spec, log), gate.PASS)
+        for altered in (log.replace("SpecTemplate.", "SecuritySpec."),
+                        log.replace(cases[-1], cases[0]), log.split("\n", 1)[1],
+                        "Ran 0 tests in 0.01s\n\nOK\n"):
+            self.assertEqual(gate.python_controls(spec, altered), gate.MISSING)
+        self.assertEqual(gate.python_controls(spec, log.replace("... ok", "... FAIL", 1)),
+                         gate.FAIL)
+
     def test_product_rejects_smaller_or_self_approved_inventory(self):
         lanes = gate.subjects(False)
-        self.assertEqual(len([k for k in lanes if lanes[k]["checker"] is None]), 10)
+        self.assertEqual(len([k for k in lanes if lanes[k]["checker"] is None]), 11)
+        self.assertIsNone(lanes["GOV.04 G0 specifications"]["checker"])
         spec = lanes["spec-template"]
         self.assertEqual(spec["checker"], "unittest")
         self.assertEqual(spec["embedding"], "Static")

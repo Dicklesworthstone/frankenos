@@ -37,8 +37,7 @@ PYTHON_SUITES = {
     "graft-spec": ("scripts/test_graft_spec.py", "GraftSpec", 4),
     "spec-template": ("scripts/test_spec_template.py", "SpecTemplate", 15),
 }
-# These G0 obligations are independent of the available commands. There is
-# no producer or qualified verifier for any of them yet.
+# These G0 obligations still lack complete evidence from a qualified verifier.
 G0 = {
     "GOV.02 registries and unsafe ledger": ("Static", "registry"),
     "GOV.09 MIR verification": ("Static", "mir"),
@@ -49,6 +48,8 @@ G0 = {
     "FRM.02 QEMU x86_64": ("Native", "qemu-x86_64"),
     "FRM.03 QEMU aarch64": ("Native", "qemu-aarch64"),
     "AGT.01 Nerve surfaces": ("Contract", "bindings"),
+    # spec-template cannot qualify GFT.01, SEC.01 and FRM.18 (fos-z8knu).
+    "GOV.04 G0 specifications": ("Static", "specifications"),
     "Appendix C G0 checkers": ("Static", "invariants"),
 }
 

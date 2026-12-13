@@ -30,6 +30,8 @@ CASES = {
     "empty": (2, "did not run  runner-controls"),
     "missing": (2, "did not run  security-spec"),
     "spec-missing": (2, "did not run  spec-template"),
+    "spec-zero": (2, "did not run  spec-template"),
+    "spec-foreign": (2, "did not run  spec-template"),
     "spec-duplicate": (1, "duplicate or foreign receipt"),
     "spec-stale": (1, "stale receipt"),
     "mixed": (1, "failed  runner-controls"),
@@ -48,6 +50,8 @@ BASELINES = {
     "empty": ("runner-controls",),
     "missing": ("security-spec",),
     "spec-missing": ("spec-template",),
+    "spec-zero": ("spec-template",),
+    "spec-foreign": ("spec-template", "security-spec"),
     "spec-duplicate": ("spec-template",),
     "spec-stale": ("spec-template",),
     "mixed": ("runner-controls", "check", "cargo-test"),
@@ -99,6 +103,11 @@ def variant(name, original, failure, canary):
         rows.pop(by_name["security-spec"])
     elif name == "spec-missing":
         rows.pop(by_name["spec-template"])
+    elif name == "spec-zero":
+        replace("spec-template", 0, "Ran 0 tests in 0.01s\nOK")
+    elif name == "spec-foreign":
+        # Bind a genuine passing log to this attempt but the wrong suite.
+        replace("spec-template", 0, rows[by_name["security-spec"]]["log"])
     elif name == "spec-duplicate":
         rows.append(rows[by_name["spec-template"]])
     elif name == "spec-stale":
@@ -142,6 +151,7 @@ def campaign(path):
     gate.require(CASES and next(iter(CASES)) == "original", "missing original control")
     failed, passed, seen = [], set(), set()
     baseline = set()
+    original_verdicts = []
     with (directory / "events.jsonl").open("x") as events:
         for step, (name, (expected, diagnostic)) in enumerate(CASES.items(), 1):
             started = time.monotonic()
@@ -165,6 +175,14 @@ def campaign(path):
                 gate.require(canary not in output, "unredacted diagnostic")
                 observed = result.returncode
                 valid = observed == expected and diagnostic in output
+                verdicts = [line for line in result.stdout.splitlines()
+                            if line.startswith(("passed  ", "failed  ", "did not run  "))]
+                if name == "original":
+                    original_verdicts = verdicts
+                elif name in ("spec-missing", "spec-zero", "spec-foreign"):
+                    # Compare every other result, including the pending G0 obligations.
+                    valid &= verdicts == ["did not run  spec-template" if line == "passed  spec-template"
+                                          else line for line in original_verdicts]
                 if name == "mixed":
                     valid &= "did not run  check" in output and "passed  cargo-test" in output
                 state = "matched" if valid else "diverged"
