@@ -68,6 +68,8 @@ CASES = {
     "graft": ["proc_status", "proc_limits", "proc_statm", "proc_uid_map"],
     "fos-lab": ["tests::simulated_clock_follows_the_shared_contract"],
     "controls": [
+        "protected_balance_follows_the_live_census_not_just_the_total",
+        "abandoned_permits_spend_only_their_own_teardown_units",
         "member_exit_exposes_leaks_even_after_recovery_and_retirement",
         "metered_permit_races_cover_every_order_around_drain",
         "an_exit_after_settlement_is_clean_and_cannot_invent_a_leak",
@@ -107,6 +109,7 @@ CASES = {
         "leaked_guards_stop_at_the_first_return_boundary",
     ],
     "replay": [
+        "replay_rejects_a_balanced_teardown_refund_at_admission",
         "abandoned_permit_stops_the_binary_at_exit_without_issuing_a_trace",
         "replay_detects_a_balanced_grace_swap_at_the_first_charge",
         "object_replay_binds_the_caller_tree_and_seed_across_processes",
@@ -121,6 +124,9 @@ CASES = {
     ],
     "fos-reference": ["tests::retire_the_last_generation_instead_of_wrapping_the_slot"],
     "lifetime": [
+        "fixed_close_funding_precedes_publication_and_rolls_up_once",
+        "entry_funding_moves_atomically_without_moving_the_object",
+        "funded_permits_refund_on_settlement_and_survive_expiry",
         "exit_reclaims_only_this_members_unsettled_permits_once",
         "exit_and_timer_have_distinct_first_winners",
         "cleanup_cpu_is_reserved_before_publication_and_returned_once",

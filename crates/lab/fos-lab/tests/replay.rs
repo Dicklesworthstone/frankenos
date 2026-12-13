@@ -36,16 +36,26 @@ fn budget_deadlines_and_cleanup_replay_across_processes() {
         ("GraceReturned", "r0=Open/12/10/0/0/2 cpu=6/4/2", "Aborted"),
         ("GraceExhausted", "r0=Open/12/7/5/0/0 cpu=6/2/0", "Reserved"),
         ("MemberExit", "r0=Open/12/10/0/0/2 cpu=6/4/2", "Aborted"),
+        ("FundedClose", "r0=Open/12/10/0/0/2 cpu=9/4/4", "Aborted"),
+        ("FundedExpiry", "r0=Open/12/7/5/0/0 cpu=9/2/0", "Reserved"),
     ] {
         let case = cases.next().unwrap();
         assert_eq!(case.lines().next(), Some(name));
-        if matches!(name, "GraceReturned" | "GraceExhausted" | "MemberExit") {
+        let funded = matches!(name, "FundedClose" | "FundedExpiry");
+        if funded {
+            assert!(case.contains("cpu=6/3/0 ceiling=4 deadline=70 grace=Some(2)"));
+            assert!(case.contains("cpu=6/0/2 ceiling=4 deadline=70 grace=Some(1)"));
+            assert!(case.contains("11 Reserve(1, 0) Err(Exhausted) now=69"));
+        } else if matches!(name, "GraceReturned" | "GraceExhausted" | "MemberExit") {
             assert!(case.contains("cpu=4/2/0 ceiling=4 deadline=70 grace=Some(2)"));
             assert!(case.contains("cpu=4/1/2 ceiling=4 deadline=70 grace=Some(1)"));
         } else {
             assert!(case.contains("cpu=4/4/0 ceiling=4 deadline=70"));
         }
-        assert_eq!(case.matches("Err(Exhausted)").count(), 2);
+        assert_eq!(
+            case.matches("Err(Exhausted)").count(),
+            if funded { 3 } else { 2 }
+        );
         assert!(case.contains("AdvanceTo(70) Ok(Done) now=70"));
         assert!(case.contains("cause=Some(Deadline)"));
         assert!(case.contains("DrainUntil(1, 72) Ok(Done) now=70"));
@@ -65,14 +75,24 @@ fn budget_deadlines_and_cleanup_replay_across_processes() {
         assert!(end.contains(balance), "{end}");
         assert!(end.contains(&format!("t0={decision}/1/1")), "{end}");
         assert!(end.contains("kind=SemaphorePermit holder=SoleMember(1)"));
-        if matches!(name, "ExpiredDrain" | "GraceExhausted") {
+        if funded {
+            assert!(end.contains("protected=1 r1="));
+        }
+        if matches!(name, "ExpiredDrain" | "GraceExhausted" | "FundedExpiry") {
             assert!(cutoff.contains("cleanup=Expired expired=true"));
             assert!(case.contains("Abort(0) Err(Closing) now=72"));
             assert!(case.contains("Finalize(1) Err(ForcedFinalizationRequired) now=72"));
-            if name == "GraceExhausted" {
-                assert!(end.contains(
-                    "r1=Draining/5/2/0/1/2 cpu=4/1/3 ceiling=4 deadline=70 grace=Some(0)"
-                ));
+            if matches!(name, "GraceExhausted" | "FundedExpiry") {
+                if funded {
+                    assert!(end.contains(
+                        "r1=Draining/5/2/0/1/2 cpu=6/0/3 ceiling=4 deadline=70 grace=Some(0)"
+                    ));
+                    assert!(end.contains("expired=true protected=3 t0=Reserved"));
+                } else {
+                    assert!(end.contains(
+                        "r1=Draining/5/2/0/1/2 cpu=4/1/3 ceiling=4 deadline=70 grace=Some(0)"
+                    ));
+                }
                 assert!(case.contains("Abort(0) Err(Closing) now=70"));
                 assert!(case.contains("Finalize(1) Err(ForcedFinalizationRequired) now=70"));
             } else {
@@ -80,7 +100,12 @@ fn budget_deadlines_and_cleanup_replay_across_processes() {
             }
             assert!(end.contains("expired=true"));
         } else {
-            if name == "MemberExit" {
+            if name == "FundedClose" {
+                assert!(case.contains("17 Abort(0) Ok(Done) now=70"));
+                assert!(case.contains("18 ExitMember(1) Ok(Exited { leaked: 0 }) now=70"));
+                assert!(end.contains("r1=Closed/5/0/0/0/2 cpu=6/0/4"));
+                assert!(end.contains("expired=false protected=0 t0=Aborted"));
+            } else if name == "MemberExit" {
                 assert!(case.contains("16 Abort(0) Ok(Done) now=70"));
                 assert!(case.contains("17 ExitMember(1) Ok(Exited { leaked: 0 }) now=70"));
             } else {
@@ -102,6 +127,30 @@ fn budget_deadlines_and_cleanup_replay_across_processes() {
     let refused = replay_process(&["budgets"], damaged.as_bytes());
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("budget replay diverged at line 5"));
+}
+
+#[test]
+fn replay_rejects_a_balanced_teardown_refund_at_admission() {
+    let record = fos_lab::budget_campaign("unbound").unwrap();
+    let trace = record.value();
+    let (index, line) = trace
+        .lines()
+        .enumerate()
+        .find(|(_, line)| {
+            line.contains("Reserve(1, 1) Ok") && line.contains("protected=3 t0=Reserved")
+        })
+        .unwrap();
+    let forged = line
+        .replace("cpu=6/0/1", "cpu=6/1/1")
+        .replace("protected=3 t0=Reserved", "protected=2 t0=Reserved");
+    assert!(forged.contains("cpu=6/1/1") && forged.contains("protected=2 t0=Reserved"));
+    let changed = trace.replacen(line, &forged, 1);
+    let result = replay_process(&["budgets"], changed.as_bytes());
+    assert!(!result.status.success() && result.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&result.stderr)
+            .contains(&format!("budget replay diverged at line {}", index + 1))
+    );
 }
 
 #[test]

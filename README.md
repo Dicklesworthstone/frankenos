@@ -588,9 +588,11 @@ cargo run --quiet --locked --offline -p fos-lab --bin fos-lab |
   cargo run --quiet --locked --offline -p fos-lab --bin spark-replay
 ```
 
-To see what happens when a deadline falls between reservation and commit, run the budget experiment. The helper gets 5 cost units and 4 CPU units. Its priority request of 9 is capped at 4. A commit at tick 69 stands. At tick 70 the work deadline wins, and the helper can still roll back. If cleanup expires at tick 72 with a member still present, the trace retains the outstanding reservation in Draining. Forced termination requires the future kernel.
+To see what happens when a deadline falls between reservation and commit, run the budget experiment. In the first six cases the helper gets 5 cost units and 4 CPU units. Its priority request of 9 is capped at 4. A commit at tick 69 stands. At tick 70 the work deadline wins, and the helper can still roll back. If cleanup expires at tick 72 with a member still present, the trace retains the outstanding reservation in Draining. Forced termination requires the future kernel.
 
-The last three runs reserve two of the helper's four CPU units for cleanup. In `GraceReturned` the helper uses one and returns the other at close. In `GraceExhausted` it uses both at tick 70, so rollback is already blocked before the timer fires. The trace shows ordinary CPU remaining separately from `grace`. In `MemberExit` the helper rolls back, exits with zero leaks and leaves its parent with 10 free cost units and 4 free CPU units.
+Three of those cases reserve two of the helper's four CPU units for cleanup. In `GraceReturned` the helper uses one and returns the other at close. In `GraceExhausted` it uses both at tick 70, so rollback is already blocked before the timer fires. The trace shows ordinary CPU remaining separately from `grace`. In `MemberExit` the helper rolls back, exits with zero leaks and leaves its parent with 10 free cost units and 4 free CPU units.
+
+The final two cases give the helper six CPU units. Watch `protected` grow as the helper takes on work that needs eventual teardown. Even a zero-cost permit is refused when the helper cannot pay to retire it. In `FundedClose`, rollback releases the permit's unit and closing spends two units to retire the region and its object. In `FundedExpiry`, user cleanup runs out and all three protected units stay reserved. These charges are simulated.
 
 ```sh
 cargo run --quiet --locked --offline -p fos-lab -- budgets |

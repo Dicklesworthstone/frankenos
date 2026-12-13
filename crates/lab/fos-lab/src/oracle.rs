@@ -31,6 +31,13 @@ pub enum Fault {
 fn admission(s: &State, op: Op) -> Result<(), Refusal> {
     use Refusal::*;
     let account = |id: usize| s.accounts.get(id).ok_or(NoRegion);
+    let capacity = |id, units| {
+        let a = account(id)?;
+        if a.cpu_protected.is_some() && a.cpu_free < units {
+            return Err(Exhausted);
+        }
+        Ok(())
+    };
     let user_cleanup = |state| matches!(state, Cleanup::Untimed | Cleanup::PendingUntil(_));
     let outstanding = |id| {
         s.tickets
@@ -53,9 +60,14 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
             if request.deadline <= s.now {
                 return Err(DeadlineElapsed);
             }
+            let grace = match op {
+                Op::CarveWithGrace(_, _, units) => units,
+                _ => 0,
+            };
             if request.cost > parent.free
                 || request.cpu > parent.cpu_free
-                || matches!(op, Op::CarveWithGrace(_, _, grace) if grace > request.cpu)
+                || u128::from(grace) + u128::from(parent.cpu_protected.is_some())
+                    > u128::from(request.cpu)
             {
                 return Err(Exhausted);
             }
@@ -79,6 +91,13 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
         }
         Op::Carve(id, n) | Op::Spend(id, n) | Op::Reserve(id, n) => {
             open(id)?;
+            if matches!(op, Op::Carve(..)) && account(id)?.cpu_protected.is_some() {
+                // Cost-only carves request no CPU for the new region.
+                return Err(Exhausted);
+            }
+            if matches!(op, Op::Reserve(..)) {
+                capacity(id, 1)?;
+            }
             if n > account(id)?.free {
                 return Err(Exhausted);
             }
@@ -102,7 +121,11 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
             }
         }
         Op::Cancel(ROOT) => return Err(Denied),
-        Op::Cancel(id) | Op::Create(id, _) => open(id)?,
+        Op::Cancel(id) => open(id)?,
+        Op::Create(id, _) => {
+            open(id)?;
+            capacity(id, 2)?;
+        }
         Op::FinishCleanup(id) | Op::ExitMember(id) => {
             let a = account(id)?;
             if a.phase != Phase::Draining || !matches!(a.cleanup, Cleanup::PendingUntil(_)) {
@@ -189,6 +212,11 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
             }
             if let Op::Transfer(_, dest) = op {
                 open(dest)?;
+                if dest != src.owner {
+                    capacity(dest, 1)?;
+                }
+            } else if matches!(op, Op::Duplicate(..)) {
+                capacity(src.owner, 1)?;
             }
         }
     }
@@ -232,6 +260,22 @@ fn next_phase(s: &State, id: usize, op: Op) -> Result<(Phase, Option<CancelKind>
     Ok((old.phase, old.first_cancel))
 }
 
+// Rebuild the protected balance from the census, including revoked objects
+// with live homes. Never take the model's reported reserve as the close cost.
+fn teardown_units(s: &State, id: Region) -> u128 {
+    if s.accounts[id].phase == Phase::Closed {
+        return 0;
+    }
+    let objects = s.objects.iter().filter(|o| o.home == id).count();
+    let entries = s.entries.values().filter(|e| e.owner == id).count();
+    let permits = s
+        .tickets
+        .iter()
+        .filter(|t| t.owner == id && t.decision == Decision::Reserved)
+        .count();
+    1 + objects as u128 + entries as u128 + permits as u128
+}
+
 pub fn check(
     before: &State,
     op: Op,
@@ -241,6 +285,12 @@ pub fn check(
     if reply.is_err() && before != after {
         return Err(Fault::RefusalMutated);
     }
+    let funded = before
+        .accounts
+        .first()
+        .ok_or(Fault::Ownership)?
+        .cpu_protected
+        .is_some();
     match (admission(before, op), reply) {
         (Err(expected), Err(actual)) if actual == expected => {}
         (_, Err(_)) => return Err(Fault::UnexpectedReply),
@@ -363,7 +413,8 @@ pub fn check(
         if (child.free, child.grant.cost) != (cost, cost)
             || child.grant.cpu != cpu
             || child.cpu_grace != grace
-            || child.cpu_free.checked_add(grace.unwrap_or(0)) != Some(cpu)
+            || u128::from(child.cpu_free) + u128::from(grace.unwrap_or(0)) + u128::from(funded)
+                != u128::from(cpu)
             || child.grant.priority_ceiling != ceiling.min(limit.priority_ceiling)
             || child.grant.deadline != deadline.min(limit.deadline)
         {
@@ -371,6 +422,9 @@ pub fn check(
         }
     }
     for (id, a) in after.accounts.iter().enumerate() {
+        if a.cpu_protected.map(u128::from) != funded.then(|| teardown_units(after, id)) {
+            return Err(Fault::Budget);
+        }
         if a.parent.is_some_and(|p| p >= id) || (id != 0 && a.parent.is_none()) {
             return Err(Fault::Ownership);
         }
@@ -454,6 +508,7 @@ pub fn check(
                 || cpu
                     + u128::from(a.cpu_free)
                     + u128::from(a.cpu_grace.unwrap_or(0))
+                    + u128::from(a.cpu_protected.unwrap_or(0))
                     + u128::from(a.cpu_spent)
                     != u128::from(a.grant.cpu)
             {
@@ -532,21 +587,27 @@ pub fn check(
     }
     // Conservation alone misses charging the wrong payer or treating a refund
     // as spend. Reconstruct the allowed spend delta, independently of free cost.
+    let close_charge = match (op, reply) {
+        (Op::Close(id), Ok(_)) if funded => teardown_units(before, id),
+        _ => 0,
+    };
     for (i, old) in before.accounts.iter().enumerate() {
         let (cost, cpu) = match (op, reply) {
             (Op::Spend(id, n), Ok(_)) if id == i => (n, 0),
-            (Op::SpendCpu(id, n) | Op::SpendCleanup(id, n), Ok(_)) if id == i => (0, n),
+            (Op::SpendCpu(id, n) | Op::SpendCleanup(id, n), Ok(_)) if id == i => (0, u128::from(n)),
+            (Op::ExitMember(id), Ok(_)) if id == i && funded => (0, abandoned as u128),
+            (Op::Close(id), Ok(_)) if id == i => (0, close_charge),
             (Op::Commit(id), Ok(_)) if before.tickets[id].owner == i => {
                 (before.tickets[id].amount, 0)
             }
             (Op::Close(id), Ok(_)) if before.accounts.get(id).and_then(|a| a.parent) == Some(i) => {
                 let child = &before.accounts[id];
-                (child.spent, child.cpu_spent)
+                (child.spent, u128::from(child.cpu_spent) + close_charge)
             }
             _ => (0, 0),
         };
         if old.spent.checked_add(cost) != Some(after.accounts[i].spent)
-            || old.cpu_spent.checked_add(cpu) != Some(after.accounts[i].cpu_spent)
+            || u128::from(old.cpu_spent) + cpu != u128::from(after.accounts[i].cpu_spent)
         {
             return Err(Fault::Budget);
         }

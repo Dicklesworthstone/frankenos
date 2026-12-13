@@ -78,10 +78,12 @@ pub struct Account {
     pub free: u64,
     pub spent: u64,
     pub escrow: u64,
-    /// Available to ordinary work and child carves, excluding user grace.
+    /// Available to ordinary work and child carves, excluding both reserves.
     pub cpu_free: u64,
     /// Remaining encumbered CPU. None means the driver supplies expiry.
     pub cpu_grace: Option<u64>,
+    /// Teardown liability in the funded profile. Closed accounts retain Some(0).
+    pub cpu_protected: Option<u64>,
     pub cpu_spent: u64,
 }
 
@@ -98,6 +100,7 @@ impl Account {
             escrow: 0,
             cpu_free: grant.cpu,
             cpu_grace: None,
+            cpu_protected: None,
             cpu_spent: 0,
         }
     }
@@ -119,6 +122,32 @@ impl Account {
         let cpu_free = self.cpu_free.checked_sub(cpu).ok_or(Refusal::Exhausted)?;
         (self.free, self.cpu_free) = (free, cpu_free);
         Ok(())
+    }
+
+    // Each live item requires one teardown unit in the funded simulation.
+    // Debit cost and CPU together before publishing anything.
+    fn admit(&mut self, cost: u64, items: u64) -> Result<(), Refusal> {
+        if let Some(held) = self.cpu_protected {
+            self.debit(cost, items)?;
+            self.cpu_protected = Some(held + items);
+            Ok(())
+        } else {
+            self.debit(cost, 0)
+        }
+    }
+
+    fn refund_teardown(&mut self) {
+        if let Some(held) = &mut self.cpu_protected {
+            *held -= 1;
+            self.cpu_free += 1;
+        }
+    }
+
+    fn charge_teardown(&mut self, units: u64) {
+        if let Some(held) = &mut self.cpu_protected {
+            *held -= units;
+            self.cpu_spent += units;
+        }
     }
 }
 
@@ -288,6 +317,15 @@ impl Model {
         })
     }
 
+    /// Fund fixed teardown even for the root. Children inherit this policy.
+    pub fn with_funded_close(grant: Budget) -> Result<Self, Refusal> {
+        let mut model = Self::with_budget(grant);
+        let root = &mut model.0.accounts[ROOT];
+        root.cpu_protected = Some(0);
+        root.admit(0, 1)?;
+        Ok(model)
+    }
+
     pub fn state(&self) -> &State {
         &self.0
     }
@@ -322,6 +360,10 @@ impl Model {
             return Err(Refusal::DeadlineElapsed);
         }
         let mut child = Account::new(Some(parent), grant);
+        if payer.cpu_protected.is_some() {
+            child.cpu_protected = Some(0);
+            child.admit(0, 1)?;
+        }
         if let Some(units) = grace {
             child.debit(0, units)?;
             child.cpu_grace = grace;
@@ -400,6 +442,7 @@ impl Model {
             return Err(Refusal::Closing);
         }
         account.escrow -= ticket.amount;
+        account.refund_teardown();
         if commit {
             account.spent += ticket.amount;
             ticket.decision = Decision::Committed;
@@ -448,6 +491,7 @@ impl Model {
                     let payer = &mut self.0.accounts[t.owner];
                     payer.escrow -= t.amount;
                     payer.free += t.amount;
+                    payer.charge_teardown(1);
                     t.decision = Decision::Leaked;
                     leaked += 1;
                 }
@@ -490,7 +534,10 @@ impl Model {
                 let parent = a.parent.ok_or(Refusal::Denied)?;
                 let (free, spent) = (a.free, a.spent);
                 let cpu_return = a.cpu_free + a.cpu_grace.unwrap_or(0);
-                let cpu_spent = a.cpu_spent;
+                let remaining = a.cpu_protected.unwrap_or(0);
+                let retiring = &mut self.0.accounts[id];
+                retiring.charge_teardown(remaining);
+                let cpu_spent = retiring.cpu_spent;
                 self.0.entries.retain(|_, e| e.owner != id);
                 for object in &mut self.0.objects {
                     if object.home == id {
@@ -557,7 +604,7 @@ impl Model {
             }
             Op::Reserve(owner, amount) => {
                 let payer = self.payer(owner)?;
-                payer.debit(amount, 0)?;
+                payer.admit(amount, 1)?;
                 payer.escrow += amount;
                 let id = self.0.tickets.len();
                 self.0.tickets.push(Reservation {
@@ -572,7 +619,7 @@ impl Model {
             Op::Commit(id) => self.settle(id, true)?,
             Op::Abort(id) => self.settle(id, false)?,
             Op::Create(home, value) => {
-                self.open(home)?;
+                self.payer(home)?.admit(0, 2)?;
                 let object = self.0.objects.len();
                 self.0.objects.push(Object {
                     home,
@@ -583,11 +630,15 @@ impl Model {
             }
             Op::Duplicate(h, mask) => {
                 let e = self.authorize(h, Rights::DUPLICATE)?;
+                self.0.accounts[e.owner].admit(0, 1)?;
                 return Ok(self.allocate(e.owner, e.object, Rights(e.rights.0 & mask.0)));
             }
             Op::Transfer(h, target) => {
                 let entry = self.authorize(h, Rights::TRANSFER)?;
-                self.open(target)?;
+                if entry.owner != target {
+                    self.payer(target)?.admit(0, 1)?;
+                    self.0.accounts[entry.owner].refund_teardown();
+                }
                 // Install in a distinct slot before removing the old reference.
                 let moved = self.allocate(target, entry.object, entry.rights);
                 self.0.entries.remove(&h.slot);
@@ -606,11 +657,13 @@ impl Model {
                 self.0.objects[e.object].revoked = true;
             }
             Op::Release(h) => {
-                let owner = self.account(self.lookup(h)?.owner)?;
+                let id = self.lookup(h)?.owner;
+                let owner = self.account(id)?;
                 if owner.user_fenced() || matches!(owner.phase, Phase::Finalizing | Phase::Closed) {
                     return Err(Refusal::Closing);
                 }
                 self.0.entries.remove(&h.slot);
+                self.0.accounts[id].refund_teardown();
             }
             Op::Cancel(id) => {
                 if id == ROOT {

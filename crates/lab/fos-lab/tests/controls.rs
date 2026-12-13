@@ -105,6 +105,128 @@ fn control(m: &mut Model, op: Op, fault: Fault, corrupt: impl FnOnce(&mut State)
 }
 
 #[test]
+fn protected_balance_follows_the_live_census_not_just_the_total() {
+    use fos_reference::{Op::*, Refusal};
+    let grant = |cpu| Budget {
+        cpu,
+        ..Budget::cost(0)
+    };
+    let mut m = Model::with_funded_close(grant(7)).unwrap();
+    observed(&mut m, Carve(0, 0), Err(Refusal::Exhausted));
+    observed(
+        &mut m,
+        CarveWithGrace(0, grant(4), 4),
+        Err(Refusal::Exhausted),
+    );
+    control(&mut m, CarveWithGrace(0, grant(4), 1), Fault::Budget, |s| {
+        s.accounts[1].cpu_protected = None;
+        s.accounts[1].cpu_free += 1;
+    });
+    let Reply::Handle(h) = control(&mut m, Create(1, 7), Fault::Budget, |s| {
+        s.accounts[1].cpu_free += 1;
+        s.accounts[1].cpu_protected = Some(2);
+    }) else {
+        panic!()
+    };
+    for op in [Reserve(1, 0), Create(1, 0), Duplicate(h, Rights::ALL)] {
+        observed(&mut m, op, Err(Refusal::Exhausted));
+    }
+    let Reply::Handle(alias) = control(&mut m, Transfer(h, 0), Fault::Budget, |s| {
+        // Keep both per-account sums correct but leave the entry bill at home.
+        s.accounts[1].cpu_free -= 1;
+        s.accounts[1].cpu_protected = Some(3);
+        s.accounts[0].cpu_free += 1;
+        s.accounts[0].cpu_protected = Some(1);
+    }) else {
+        panic!()
+    };
+    for op in [Cancel(1), DrainUntil(1, 5), FinishCleanup(1), Finalize(1)] {
+        observed(&mut m, op, Ok(Reply::Done));
+    }
+    let before = m.state().clone();
+    control(&mut m, Close(1), Fault::Budget, |s| {
+        s.accounts[0].cpu_spent -= 1;
+        s.accounts[0].cpu_free += 1;
+    });
+    let mut hidden = m.state().clone();
+    hidden.accounts[1].cpu_spent -= 1;
+    assert_eq!(
+        check(&before, Close(1), Ok(Reply::Done), &hidden),
+        Err(Fault::Budget)
+    );
+    observed(&mut m, Read(alias), Err(Refusal::Revoked));
+    control(&mut m, Release(alias), Fault::Budget, |s| {
+        s.accounts[0].cpu_free -= 1;
+        s.accounts[0].cpu_spent += 1;
+    });
+    let root = &m.state().accounts[0];
+    assert_eq!(
+        (root.cpu_free, root.cpu_protected, root.cpu_spent),
+        (4, Some(1), 2)
+    );
+}
+
+#[test]
+fn abandoned_permits_spend_only_their_own_teardown_units() {
+    use fos_reference::{Holder, ObligationKind, Op::*, Refusal};
+    let mut m = Model::with_funded_close(Budget {
+        cpu: 5,
+        ..Budget::cost(2)
+    })
+    .unwrap();
+    let grant = Budget {
+        cpu: 4,
+        ..Budget::cost(2)
+    };
+    observed(&mut m, CarveWithGrace(0, grant, 1), Ok(Reply::Child(1)));
+    observed(&mut m, Reserve(1, 2), Ok(Reply::Permit(0)));
+    observed(&mut m, Reserve(1, 0), Ok(Reply::Permit(1)));
+    observed(&mut m, Reserve(1, 0), Err(Refusal::Exhausted));
+    observed(&mut m, Cancel(1), Ok(Reply::Done));
+    observed(&mut m, DrainUntil(1, 7), Ok(Reply::Done));
+    let before = m.state().clone();
+    let result = m.step(ExitMember(1));
+    assert_eq!(result, Ok(Reply::Exited { leaked: 2 }));
+    let leak = Fault::ObligationLeaked {
+        ticket: 0,
+        kind: ObligationKind::SemaphorePermit,
+        holder: Holder::SoleMember(1),
+        region: 1,
+        amount: 2,
+    };
+    assert_eq!(check(&before, ExitMember(1), result, m.state()), Err(leak));
+    let a = &m.state().accounts[1];
+    assert_eq!(
+        (
+            a.free,
+            a.cpu_free,
+            a.cpu_grace,
+            a.cpu_protected,
+            a.cpu_spent
+        ),
+        (2, 0, Some(1), Some(1), 2)
+    );
+    let mut forged = m.state().clone();
+    forged.accounts[1].cpu_spent = 0;
+    forged.accounts[1].cpu_free = 2;
+    assert_eq!(
+        check(&before, ExitMember(1), result, &forged),
+        Err(Fault::Budget)
+    );
+    for op in [Finalize(1), Close(1)] {
+        let before = m.state().clone();
+        let reply = m.step(op);
+        assert_eq!(reply, Ok(Reply::Done));
+        assert_eq!(check(&before, op, reply, m.state()), Err(leak));
+    }
+    let root = &m.state().accounts[0];
+    assert_eq!(
+        (root.cpu_free, root.cpu_protected, root.cpu_spent),
+        (1, Some(1), 3)
+    );
+}
+
+#[test]
 fn member_exit_exposes_leaks_even_after_recovery_and_retirement() {
     use fos_reference::{Decision, Holder, ObligationKind, Refusal};
     let mut m = Model::new(7);

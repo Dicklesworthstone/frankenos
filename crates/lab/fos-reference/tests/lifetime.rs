@@ -17,6 +17,126 @@ fn handle(result: Result<Reply, Refusal>) -> Handle {
 }
 
 #[test]
+fn fixed_close_funding_precedes_publication_and_rolls_up_once() {
+    use Refusal::{Busy, Closing, Exhausted};
+    let grant = |cpu| Budget {
+        cpu,
+        ..Budget::cost(1)
+    };
+    assert!(matches!(Model::with_funded_close(grant(0)), Err(Exhausted)));
+    let mut m = Model::with_funded_close(grant(5)).unwrap();
+    rejected(&mut m, Carve(ROOT, 1), Exhausted);
+    rejected(&mut m, CarveBudget(ROOT, grant(5)), Exhausted);
+    rejected(&mut m, CarveWithGrace(ROOT, grant(4), 4), Exhausted);
+    rejected(
+        &mut m,
+        CarveWithGrace(ROOT, grant(u64::MAX), u64::MAX),
+        Exhausted,
+    );
+    assert_eq!(
+        m.step(CarveWithGrace(ROOT, grant(4), 1)),
+        Ok(Reply::Child(1))
+    );
+    assert_eq!(m.step(CarveWithGrace(1, grant(2), 1)), Ok(Reply::Child(2)));
+    for id in [ROOT, 1, 2] {
+        let a = &m.state().accounts[id];
+        assert_eq!((a.cpu_free, a.cpu_protected), (0, Some(1)));
+        rejected(&mut m, SpendCpu(id, 1), Exhausted);
+    }
+    assert_eq!(m.step(Cancel(1)), Ok(Reply::Done));
+    rejected(&mut m, CarveBudget(1, grant(1)), Closing);
+    for op in [DrainUntil(1, 3), DrainUntil(2, 3), FinishCleanup(1)] {
+        assert_eq!(m.step(op), Ok(Reply::Done));
+    }
+    rejected(&mut m, Finalize(1), Busy);
+    for op in [
+        FinishCleanup(2),
+        Finalize(2),
+        Close(2),
+        Finalize(1),
+        Close(1),
+    ] {
+        assert_eq!(m.step(op), Ok(Reply::Done));
+    }
+    for id in [1, 2] {
+        let a = &m.state().accounts[id];
+        assert_eq!((a.phase, a.cpu_protected), (Phase::Closed, Some(0)));
+        rejected(&mut m, Close(id), Refusal::WrongPhase);
+    }
+    let root = &m.state().accounts[ROOT];
+    assert_eq!(
+        (root.free, root.cpu_free, root.cpu_protected, root.cpu_spent),
+        (1, 2, Some(1), 2)
+    );
+}
+
+#[test]
+fn entry_funding_moves_atomically_without_moving_the_object() {
+    use Refusal::Exhausted;
+    let grant = |cpu| Budget {
+        cpu,
+        ..Budget::cost(0)
+    };
+    let mut m = Model::with_funded_close(grant(7)).unwrap();
+    assert_eq!(m.step(CarveBudget(ROOT, grant(1))), Ok(Reply::Child(1)));
+    assert_eq!(m.step(CarveBudget(ROOT, grant(2))), Ok(Reply::Child(2)));
+    rejected(&mut m, Create(2, 0), Exhausted);
+    let h = handle(m.step(Create(ROOT, 9)));
+    let copy = handle(m.step(Duplicate(h, Rights::ALL)));
+    rejected(&mut m, Duplicate(h, Rights::READ), Exhausted);
+    rejected(&mut m, Transfer(h, 1), Exhausted);
+    assert_eq!(m.step(Read(h)), Ok(Reply::Value(9)));
+    // A same-owner move reuses the liability even with no ordinary CPU left.
+    let moved = handle(m.step(Transfer(h, ROOT)));
+    let foreign = handle(m.step(Transfer(moved, 2)));
+    assert_eq!(m.state().objects[0].home, ROOT);
+    assert_eq!(m.state().accounts[ROOT].cpu_protected, Some(3));
+    assert_eq!(m.state().accounts[2].cpu_protected, Some(2));
+    assert_eq!(m.step(Revoke(copy)), Ok(Reply::Done));
+    rejected(&mut m, Duplicate(foreign, Rights::READ), Refusal::Revoked);
+    assert_eq!(m.step(Release(copy)), Ok(Reply::Done));
+    assert_eq!(m.state().accounts[ROOT].cpu_protected, Some(2));
+    for op in [Cancel(2), Drain(2), Finalize(2), Close(2)] {
+        assert_eq!(m.step(op), Ok(Reply::Done));
+    }
+    rejected(&mut m, Release(foreign), Refusal::Stale);
+    let a = &m.state().accounts[ROOT];
+    assert_eq!((a.cpu_free, a.cpu_protected, a.cpu_spent), (2, Some(2), 2));
+}
+
+#[test]
+fn funded_permits_refund_on_settlement_and_survive_expiry() {
+    let grant = Budget {
+        cpu: u64::MAX,
+        ..Budget::cost(1)
+    };
+    let mut m = Model::with_funded_close(grant).unwrap();
+    let child = Budget {
+        cpu: u64::MAX - 1,
+        ..grant
+    };
+    assert_eq!(m.step(CarveWithGrace(ROOT, child, 0)), Ok(Reply::Child(1)));
+    assert_eq!(m.step(SpendCpu(1, u64::MAX - 3)), Ok(Reply::Done));
+    for (ticket, op) in [(0, Commit(0)), (1, Abort(1))] {
+        assert_eq!(m.step(Reserve(1, 0)), Ok(Reply::Permit(ticket)));
+        rejected(&mut m, Reserve(1, 1), Refusal::Exhausted);
+        assert_eq!(m.step(op), Ok(Reply::Done));
+        rejected(&mut m, op, Refusal::Settled);
+        assert_eq!(m.state().accounts[1].cpu_free, 1);
+    }
+    assert_eq!(m.step(Reserve(1, 1)), Ok(Reply::Permit(2)));
+    for op in [Cancel(1), DrainUntil(1, 10), AdvanceTo(10)] {
+        assert_eq!(m.step(op), Ok(Reply::Done));
+    }
+    rejected(&mut m, Finalize(1), Refusal::ForcedFinalizationRequired);
+    let child = &m.state().accounts[1];
+    assert_eq!(
+        (child.cpu_free, child.cpu_protected, child.escrow),
+        (0, Some(2), 1)
+    );
+}
+
+#[test]
 fn exit_reclaims_only_this_members_unsettled_permits_once() {
     use fos_reference::{Holder, ObligationKind};
     let mut m = Model::new(12);
