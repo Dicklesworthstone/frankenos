@@ -34,6 +34,16 @@ use fos_seam::{
 /// use fos_seam_hosted::Hosted;
 /// let _: Evidence<Hosted, u64> = Evidence::hosted(*Services::new(1).now().value());
 /// ```
+///
+/// A direct OS call cannot stand in for a service completion.
+///
+/// ```compile_fail,E0308
+/// use fos_seam::Completion;
+/// use fos_seam_hosted::Host;
+/// fn bypass(file: &std::fs::File) -> Completion<Host, ()> {
+///     file.sync_all()
+/// }
+/// ```
 pub struct Hosted(());
 
 fn hosted<T>(value: T) -> Evidence<Hosted, T> {
@@ -221,6 +231,20 @@ impl Ipc for Host {
     ) -> Completion<Self, Message> {
         hosted(cx.dispatch(request.len(), || {
             let socket = endpoint.0.take().ok_or(Failure::Denied)?;
+            // A queued frame predates our request and can never acknowledge it.
+            // The single-use socket is exclusively owned, so consume and discard
+            // any such frame (even an empty datagram) before sending anything.
+            socket
+                .set_nonblocking(true)
+                .map_err(|_| Failure::Unavailable)?;
+            match socket.recv(&mut [0]) {
+                Ok(_) => return Err(Failure::Denied),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => return Err(Failure::Unavailable),
+            }
+            socket
+                .set_nonblocking(false)
+                .map_err(|_| Failure::Unavailable)?;
             if socket.send(&request).map_err(|_| Failure::Unknown)? != request.len() {
                 return Err(Failure::Unknown);
             }

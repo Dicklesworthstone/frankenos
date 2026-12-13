@@ -118,6 +118,44 @@ class Landing(unittest.TestCase):
         self.assertEqual(judge(log.replace(cases[0], "tests::unrelated")), gate.MISSING)
         self.assertEqual(judge(log.replace(cases[0], cases[1])), gate.FAIL)
 
+    def test_services_require_both_origins_and_every_cleanup(self):
+        lines = []
+
+        def add(origin, case, *states):
+            lines.extend(f"row=service os=linux origin={origin} case={case} step={i} "
+                         f"expected={value} observed={value}" for i, value in enumerate(states))
+
+        for origin in ("Simulated", "Hosted"):
+            add(origin, "clock", "monotone")
+            add(origin, "entropy", "filled")
+            add(origin, "network", "roundtrip")
+            add(origin, "process", "exited")
+            add(origin, "ipc", "consumed")
+        add("Simulated", "storage", "eof")
+        add("Hosted", "storage", "eof", "reopened")
+        add("Hosted", "queued", "released", "released")
+        add("Hosted", "cancel_before", "pending", "cancelled", "released")
+        add("Hosted", "cancel_after", "pending", "reply", "released")
+        add("Hosted", "reply_first", "pending", "reply", "released")
+        add("Hosted", "cancel_malformed", "pending", "unknown", "released")
+        log = "\n".join(lines)
+
+        def judge(output):
+            return gate.service_vectors(output, "linux")
+
+        self.assertEqual(judge(log), gate.PASS)
+        self.assertEqual(judge(""), gate.MISSING)
+        self.assertEqual(judge(log.replace("os=linux", "os=macos")), gate.MISSING)
+        for line in lines:
+            self.assertEqual(judge(log.replace(line, "")), gate.MISSING)
+            self.assertEqual(judge(log + "\n" + line), gate.FAIL)
+        self.assertEqual(judge(log.replace("Hosted", "Simulated")), gate.FAIL)
+        self.assertEqual(judge(log.replace("observed=unknown", "observed=cancelled")), gate.FAIL)
+        self.assertEqual(judge("\n".join(lines[::-1])), gate.MISSING)
+        damaged = "\n".join(lines[:-1]).replace("observed=released", "observed=retained")
+        self.assertEqual(judge(damaged), gate.FAIL)
+        self.assertEqual(gate.tests(damaged, None, {"services": {}}, {})["cargo-test"], gate.FAIL)
+
     def test_registry_cli_requires_current_complete_events(self):
         self.assertEqual(len(set(case for case, _, _ in gate.GOV02_CASES)), 38)
         base = "9" * 40
@@ -149,6 +187,22 @@ class Landing(unittest.TestCase):
             self.assertEqual(judge([dict(events[0], **{key: value})] + events[1:]), gate.MISSING)
         for key, value in (("diagnostic", "status=passed"), ("observed", 0), ("expected", 0)):
             self.assertEqual(judge(events[:2] + [dict(events[2], **{key: value})] + events[3:]), gate.FAIL)
+        bad = dict(events[2], observed=0)
+        self.assertEqual(judge([events[0], bad]), gate.FAIL)
+        partial = "row=gov02 " + json.dumps(bad)
+        self.assertEqual(gate.gov02_vectors(partial, base, False), gate.FAIL)
+        tail = '\nrow=gov02 {"step":\nrunner timeout'
+        self.assertEqual(gate.tests(tail, None, {"gov02_e2e": {}}, {}, base)["cargo-test"],
+                         gate.MISSING)
+        result = gate.tests(partial + tail, None, {"gov02_e2e": {}}, {}, base)
+        self.assertEqual(result["gov02_e2e"], gate.FAIL)
+        self.assertEqual(result["cargo-test"], gate.FAIL)
+        self.assertEqual(gate.gov02_vectors("row=gov02 " + json.dumps(events[0]), base, False),
+                         gate.MISSING)
+        lost = "row=seam case=lost_reply step=2 expected=Err(Unknown)/1 observed=Err(Unknown)/0"
+        result = gate.tests(lost, None, {"fos-seam": {}}, {})
+        self.assertEqual(result["fos-seam"], gate.FAIL)
+        self.assertEqual(result["cargo-test"], gate.FAIL)
 
     def test_cargo_inventory_rejects_new_renamed_disabled_and_missing_targets(self):
         metadata = gate.cargo_metadata()

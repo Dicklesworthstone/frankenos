@@ -48,6 +48,10 @@ CASES = {
     "omitted-unrun-lane-rejected": (1, ("status=failed", "group=StatusDoc", "key=LAB.02 fresh seeds", "reason=MissingUnrunLane")),
     "claim-without-gate-result": (1, ("status=failed", "group=Claims", "key=CLM-01", "reason=MissingGateResult")),
     "readme-unledgered-measurement": (1, ("status=failed", "group=Readme", "key=Status", "reason=UnledgeredMeasurement")),
+    "readme-invented-target": (1, ("status=failed", "group=Readme", "reason=UnledgeredMeasurement")),
+    "readme-wrong-threshold": (1, ("status=failed", "group=Readme", "reason=UnledgeredMeasurement")),
+    "readme-wrong-gate": (1, ("status=failed", "group=Readme", "reason=UnledgeredMeasurement")),
+    "readme-extra-measurement": (1, ("status=failed", "group=Readme", "reason=UnledgeredMeasurement")),
     "readme-status-mismatch": (1, ("status=failed", "group=Readme", "key=Status", "reason=ReadmeStatusMismatch")),
     "invalid-target-marked-measured": (1, ("status=failed", "group=Targets", "key=TGT-01", "reason=InvalidTargetClaim")),
     "release-notes-registry-diff": (0, ("Added (1): CLM-99", "Removed (0): none")),
@@ -229,11 +233,18 @@ def run_e2e() -> int:
                 report_path = case_dir / "gate.json"
                 report_path.write_text(json.dumps(report), encoding="utf-8")
                 cmd = [sys.executable, "-IB", str(TOOL), "--check", "--root", str(case_dir), "--gate-report", str(report_path), "--commit", HEAD_COMMIT]
-            elif case == "readme-unledgered-measurement":
+            elif case.startswith("readme-") and case != "readme-status-mismatch":
                 copy_fixture(case_dir)
                 readme = case_dir / "README.md"
                 text = readme.read_text(encoding="utf-8")
-                text = text.replace("## Status\n", f"## Status\n\nMeasured 12.5 ms latency ({canary}).\n", 1)
+                before, after = {
+                    "readme-unledgered-measurement": ("## Status\n", f"## Status\n\nMeasured 12.5 ms latency ({canary}).\n"),
+                    "readme-invented-target": ("TGT-01 and TGT-02", "TGT-010 and TGT-02"),
+                    "readme-wrong-threshold": ("below 30 ms", "below 900 ms"),
+                    "readme-wrong-gate": ("G3 comparison cells", "G4 comparison cells"),
+                    "readme-extra-measurement": ("TGT-01 and TGT-02.", "TGT-01 and TGT-02. Measured 2 ms."),
+                }[case]
+                text = text.replace(before, after, 1)
                 readme.write_text(text, encoding="utf-8")
                 cmd = [sys.executable, "-IB", str(TOOL), "--check", "--root", str(case_dir), "--commit", HEAD_COMMIT]
             elif case == "readme-status-mismatch":
@@ -271,7 +282,7 @@ def run_e2e() -> int:
             else:
                 raise ValueError(f"unhandled case {case}")
 
-            if case in {"readme-status-mismatch", "readme-unledgered-measurement", "invalid-target-marked-measured"}:
+            if case.startswith("readme-") or case == "invalid-target-marked-measured":
                 report_path = case_dir / "gate.json"
                 report_path.write_text(json.dumps(base_gate_report()), encoding="utf-8")
                 cmd.extend(["--gate-report", str(report_path)])

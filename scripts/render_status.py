@@ -33,7 +33,7 @@ STATUS_SUMMARY = (
 )
 
 DNR_RE = re.compile(r"^<!--\s*DO-NOT-RETRY:\s*([A-Z0-9-]+)\s*\|\s*([^|]+?)\s*\|\s*([^>]+?)\s*-->$", re.M)
-# Detect numeric performance measurement assertions inside README ## Status without [TARGET] or ledger citation.
+# Scan the entire README. Only registered thresholds outside Status can be targets.
 MEASURED_PERF_RE = re.compile(
     r"\b\d+(?:\.\d+)?\s*(?:ms|us|µs|ns|ops/s|GB/s|MB/s|IOPS|x\s+faster)\b",
     re.IGNORECASE,
@@ -272,7 +272,7 @@ def render_implementation_status(
     return "\n".join(lines)
 
 
-def check_readme_status(readme_path: Path, claims: list[dict]) -> None:
+def check_readme_status(readme_path: Path, claims: list[dict], targets: list[dict]) -> None:
     if not readme_path.is_file():
         raise FileNotFoundError(f"Readme:{readme_path.name}")
     text = readme_path.read_text(encoding="utf-8")
@@ -281,12 +281,25 @@ def check_readme_status(readme_path: Path, claims: list[dict]) -> None:
     status_section = text.split("## Status\n", 1)[1].split("\n## ", 1)[0]
     measurements = [c for c in claims if c["kind"] == "performance" and c["ledger_row"].strip()
                     and c["evidence_status"] == "passed"]
+    registered = {row["id"]: row for row in targets}
+
+    def cited(line, token):
+        return re.search(r"(?<![\w-])" + re.escape(token) + r"(?![\w-])", line)
+
+    def quantities(line):
+        return [re.sub(r"\s+", "", value) for value in MEASURED_PERF_RE.findall(line)]
+
     for line in text.splitlines():
-        if not MEASURED_PERF_RE.search(line):
+        amounts = quantities(line)
+        if not amounts:
             continue
-        if "[TARGET]" in line and line not in status_section and "TGT-" in line:
-            continue
-        if not any(c["id"] in line and c["ledger_row"] in line for c in measurements):
+        if "[TARGET]" in line and line not in status_section:
+            ids = re.findall(r"(?<![\w-])TGT-[\w-]+", line)
+            if (ids and len(ids) == len(set(ids))
+                    and all(t in registered and cited(line, registered[t]["gate"]) for t in ids)
+                    and amounts == [q for t in ids for q in quantities(registered[t]["label"])]):
+                continue
+        if not any(cited(line, c["id"]) and cited(line, c["ledger_row"]) for c in measurements):
             raise StatusError("Readme", "Status", "UnledgeredMeasurement")
     if text.count("## Status\n") != 1 or status_section.strip().split("\n\n", 1)[0] != STATUS_SUMMARY:
         raise StatusError("Readme", "Status", "ReadmeStatusMismatch")
@@ -387,7 +400,7 @@ def main() -> int:
 
         # --check mode
         parse_negative_evidence(args.root / "docs/NEGATIVE_EVIDENCE.md")
-        check_readme_status(args.root / "README.md", claims)
+        check_readme_status(args.root / "README.md", claims, targets)
         status_path = args.root / "IMPLEMENTATION_STATUS.md"
         if not status_path.is_file():
             raise FileNotFoundError("StatusDoc:IMPLEMENTATION_STATUS.md")

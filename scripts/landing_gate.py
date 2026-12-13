@@ -23,9 +23,9 @@ TARGETS = {
     "fos-reference": ("lab/fos-reference/src/lib.rs", 1, "Simulated"),
     "lifetime": ("lab/fos-reference/tests/lifetime.rs", 11, "Simulated"),
     "fos-seam": ("lab/fos-seam/src/lib.rs", 3, "Contract"),
-    "services": ("lab/fos-seam-hosted/tests/services.rs", 8, "Hosted+Simulated"),
+    "services": ("lab/fos-seam-hosted/tests/services.rs", 10, "Hosted+Simulated"),
     "Evidence": ("lab/fos-seam/src/lib.rs", 7, "CompileFail"),
-    "Hosted": ("lab/fos-seam-hosted/src/lib.rs", 3, "CompileFail"),
+    "Hosted": ("lab/fos-seam-hosted/src/lib.rs", 4, "CompileFail"),
     "registry-check": ("tools/registry-check/src/tests.rs", 19, "Static"),
     "gov02_e2e": ("tools/registry-check/tests/gov02_e2e.rs", 1, "Static"),
     "graft": ("tools/registry-check/tests/graft.rs", 4, "Hosted"),
@@ -33,7 +33,7 @@ TARGETS = {
 LIBRARIES = {name for name, (path, _, kind) in TARGETS.items()
              if "/src/" in path and kind != "CompileFail"}
 PYTHON_SUITES = {
-    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 22),
+    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 28),
     "security-spec": ("scripts/test_security_spec.py", "SecuritySpec", 5),
     "graft-spec": ("scripts/test_graft_spec.py", "GraftSpec", 4),
     "spec-template": ("scripts/test_spec_template.py", "SpecTemplate", 16),
@@ -217,6 +217,8 @@ CASES = {
     "services": [
         "lab_polls_never_execute_a_pending_write",
         "host_poll_is_pending_until_a_real_reply_arrives",
+        "cleanup_probe_detects_a_surviving_socket_copy",
+        "queued_datagram_cannot_acknowledge_a_new_request",
         "simulated_six_families_and_crash",
         "simulated_entropy_replays_across_chunk_boundaries_and_refusals",
         "simulated_reply_loss_consumes_the_endpoint",
@@ -411,16 +413,47 @@ def seam_vectors(log):
         "cancel_after_effect": "Ok(7)/1", "lost_reply": "Err(Unknown)/1",
     }
     rows = [line for line in log.splitlines() if line.startswith("row=seam ")]
-    expected = [(case, step, value) for case, outcome in outcomes.items()
-                for step, value in enumerate(("pending/0", "pending/0", outcome))]
-    if len(rows) != len(expected):
-        return MISSING
-    for row, (case, step, value) in zip(rows, expected):
-        prefix = f"row=seam case={case} step={step} expected={value} observed="
-        if not row.startswith(prefix) or row == prefix:
-            return MISSING
-        if row != prefix + value:
+    expected = {f"row=seam case={case} step={step} expected={value}": value
+                for case, outcome in outcomes.items()
+                for step, value in enumerate(("pending/0", "pending/0", outcome))}
+    for row in rows:
+        key, _, observed = row.partition(" observed=")
+        if key in expected and observed and observed != expected[key]:
             return FAIL
+    exact = [f"{key} observed={value}" for key, value in expected.items()]
+    return PASS if rows == exact else MISSING
+
+
+def service_vectors(log, platform):
+    """Separate both origins even though libtest runs them in one executable."""
+    families = dict(clock="monotone", entropy="filled", storage="eof",
+                    network="roundtrip", process="exited", ipc="consumed")
+    wanted = {(origin, case): [state] for origin in ("Hosted", "Simulated")
+              for case, state in families.items()}
+    wanted["Hosted", "storage"].append("reopened")
+    wanted["Hosted", "queued"] = ["released", "released"]
+    for case, state in (("cancel_before", "cancelled"), ("cancel_after", "reply"),
+                        ("reply_first", "reply"), ("cancel_malformed", "unknown")):
+        wanted["Hosted", case] = ["pending", state, "released"]
+    seen = {key: [] for key in wanted}
+    incomplete = False
+    for line in log.splitlines():
+        if not line.startswith("row=service "):
+            continue
+        row = re.fullmatch(r"row=service os=(\w+) origin=(\w+) case=(\w+) step=(\d+) "
+                           r"expected=(\w+) observed=(\w+)", line)
+        if not row or row[1] != platform:
+            incomplete = True
+            continue
+        key = row[2], row[3]
+        step = int(row[4])
+        if (key not in wanted or step >= len(wanted[key]) or step in seen[key]
+                or row[5] != wanted[key][step] or row[6] != row[5]):
+            return FAIL
+        seen[key].append(step)
+    # Tests may finish in either order. Steps within a case may not.
+    if incomplete or any(seen[k] != list(range(len(v))) for k, v in wanted.items()):
+        return MISSING
     return PASS
 
 
@@ -478,40 +511,61 @@ def gov02_diagnostic(code, fields):
     return f"registry-check status={('passed', 'failed', 'unavailable')[code]} {fields}"
 
 
-def gov02_vectors(log, base, staged):
+def gov02_vectors(log, base, staged, interrupted=False):
     lines = [line for line in log.splitlines() if line.startswith("row=gov02")]
+    # The runner may have cut the last JSON line in half. Earlier complete
+    # observations still count against the full frozen denominator.
+    if interrupted and lines and not lines[-1].endswith("}"):
+        lines.pop()
     count = len(GOV02_CASES)
-    if not count or len(lines) != count + 1 or not lines[-1].startswith("row=gov02-summary "):
+    if not count or not lines or not base:
         return MISSING
-    summary = decode(lines[-1].partition(" ")[2])
-    source = summary["tree"]
-    if not base or not re.fullmatch(re.escape(base) + (r"-overlay-[a-f0-9]{64}" if staged else ""), source):
+    # A timeout or missing case cannot erase an already observed rejection
+    # failure. Identify each result by step, independently of gaps in the log.
+    summary = None
+    if lines[-1].startswith("row=gov02-summary "):
+        summary = decode(lines.pop().partition(" ")[2])
+    if not lines or not lines[0].startswith("row=gov02 "):
         return MISSING
-    run = str(uuid.UUID(summary["run"]))
+    first = decode(lines[0].partition(" ")[2])
+    anchor = summary if summary is not None else first
+    source = anchor["tree"]
+    if not re.fullmatch(re.escape(base) + (r"-overlay-[a-f0-9]{64}" if staged else ""), source):
+        return MISSING
+    run = str(uuid.UUID(anchor["run"]))
     replay = "python3 -IB scripts/test_gov02_e2e.py --bin target/debug/registry-check"
-    if summary != dict(run=run, tree=source, embedding="Static", expected=count, passed=count,
-                       failed=[], unrun=[], events="events.jsonl", replay_cmd=replay):
+    if summary is not None and summary != dict(
+            run=run, tree=source, embedding="Static", expected=count, passed=count,
+            failed=[], unrun=[], events="events.jsonl", replay_cmd=replay):
         return FAIL
-    attempt = None
-    for step, ((case, code, fields), line) in enumerate(zip(GOV02_CASES, lines), 1):
+    attempt = first["attempt"]
+    complete = summary is not None and len(lines) == count
+    for position, line in enumerate(lines, 1):
         if not line.startswith("row=gov02 "):
-            return MISSING
-        event = decode(line.partition(" ")[2])
-        if step == 1:
-            attempt = event["attempt"]
-        if (not attempt or event["attempt"] != attempt or event["run"] != run or event["tree"] != source
+            complete = False
+            continue
+        event = first if position == 1 else decode(line.partition(" ")[2])
+        step = event["step"]
+        if type(step) is not int or not 1 <= step <= count:
+            complete = False
+            continue
+        case, code, fields = GOV02_CASES[step - 1]
+        if (not isinstance(attempt, str) or not attempt or event["attempt"] != attempt
+                or event["run"] != run or event["tree"] != source
                 or event["target"] != "registry-check" or event["embedding"] != "Static"
-                or event["case"] != case or type(event["step"]) is not int or event["step"] != step
+                or event["case"] != case
                 or event["replay_cmd"] != replay or not re.fullmatch("[a-f0-9]{64}", event["fixture"])
                 or type(event["elapsed_ms"]) is not int or event["elapsed_ms"] < 0):
-            return MISSING
+            complete = False
+            continue
+        complete &= position == step
         if (type(event["expected"]) is not int or type(event["observed"]) is not int
                 or event["expected"] != code or event["observed"] != code
                 or event["diagnostic"] != gov02_diagnostic(code, fields)
                 or event["matched"] is not True or event["leaked_canary"] is not False
                 or event["first_divergence"] is not None):
             return FAIL
-    return PASS
+    return PASS if complete else MISSING
 
 
 def tests(log, rc, fixtures, harnesses, base=None, staged=False):
@@ -570,12 +624,18 @@ def tests(log, rc, fixtures, harnesses, base=None, staged=False):
             results[name] = PASS
     if results.get("graft") == PASS and not linux_probes(log, fixtures["graft"]["cases"]):
         results["graft"] = MISSING
-    if results.get("fos-seam") == PASS:
-        results["fos-seam"] = seam_vectors(log)
-        failed |= results["fos-seam"] == FAIL
-    if results.get("gov02_e2e") == PASS:
-        results["gov02_e2e"] = gov02_vectors(log, base, staged)
-        failed |= results["gov02_e2e"] == FAIL
+    # A completed counterexample survives a later interruption. Individual
+    # rows can never upgrade a missing or failed Cargo harness to a pass.
+    for name, check in (
+        ("services", lambda: service_vectors(log, "linux")),
+        ("fos-seam", lambda: seam_vectors(log)),
+        ("gov02_e2e", lambda: gov02_vectors(log, base, staged, interrupted=rc is None)),
+    ):
+        if name in results:
+            evidence = check()
+            if results[name] == PASS or evidence == FAIL:
+                results[name] = evidence
+            failed |= evidence == FAIL
     passed = complete and not malformed and results and all(v == PASS for v in results.values())
     results["cargo-test"] = FAIL if failed else PASS if passed else MISSING
     return results

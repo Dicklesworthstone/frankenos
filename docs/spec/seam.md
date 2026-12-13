@@ -75,6 +75,16 @@ state. Require all 145 cases and 580 turns, the 22 seeded failures, and no loss 
 the recheck. Replay the recorded choices in a fresh process. Reject a changed decision,
 missing turn or extra byte at the first differing line.
 
+For the hosted IPC vector use a fresh socket pair for each order. While a worker is
+parked before its first primitive, poll pending, cancel, release it and require
+Cancelled with no request. After the peer has observed the request, poll pending,
+cancel and reply. Also send a valid reply immediately before cancelling and
+polling to completion. Require the actual reply or Unknown for a malformed reply.
+In each case consume one ticket and check the peer cannot send to any surviving
+copy of the client socket at completion. An unsolicited frame already queued at
+dispatch invalidates the endpoint. Refuse it without sending a request. This
+checks socket freshness, not authentication of a live peer.
+
 The six object schedules, cooperative CPU tests and service vectors have distinct denominators. None substitutes for a Nucleus comparison.
 
 ## Open questions

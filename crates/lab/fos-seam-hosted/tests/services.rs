@@ -1,9 +1,11 @@
 //! The same caller and expectations run against both resource implementations.
 use std::cell::RefCell;
 use std::fs::OpenOptions;
+use std::io::ErrorKind;
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::{fs::OpenOptionsExt, net::UnixDatagram};
 use std::process::{Child, Command, Stdio};
+use std::sync::{RwLock, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use fos_lab::{Simulated, services as sim};
@@ -15,6 +17,36 @@ use fos_seam_hosted as host;
 use host::Hosted;
 
 const WAIT: Duration = Duration::from_secs(5);
+
+// A concurrently spawning child can briefly hold a copy of *every* test
+// socket until exec closes it. Keep fork/exec outside the measured interval.
+static CHILD_SPAWN: RwLock<()> = RwLock::new(());
+
+trait Origin {
+    const NAME: &'static str;
+}
+
+impl Origin for Hosted {
+    const NAME: &'static str = "Hosted";
+}
+
+impl Origin for Simulated {
+    const NAME: &'static str = "Simulated";
+}
+
+// Only report bounded states. Never print entropy, file data, or socket contents.
+fn observe<O: Origin>(case: &str, step: usize, expected: &str, observed: &str) {
+    println!(
+        "row=service os={} origin={} case={case} step={step} expected={expected} observed={observed}",
+        std::env::consts::OS,
+        O::NAME
+    );
+    assert_eq!(observed, expected, "{case} step {step}");
+}
+
+fn family<O: Origin>(case: &str, state: &str, matches: bool) {
+    observe::<O>(case, 0, state, if matches { state } else { "failed" });
+}
 
 #[test]
 fn lab_polls_never_execute_a_pending_write() {
@@ -52,18 +84,126 @@ fn host_poll_is_pending_until_a_real_reply_arrives() {
     });
     assert!(!entered, "cancelled host callback ran before dispatch");
 
-    let (endpoint, peer) = socket_pair();
-    let cx = Request::new(FRAME.len());
-    std::thread::scope(|scope| {
-        let job = scope.submit(&mut b, &cx, move |b, cx| b.call(cx, &endpoint, FRAME));
-        let mut request = [0; 17];
-        assert_eq!(peer.recv(&mut request).unwrap(), FRAME.len());
-        assert_eq!(&request[..16], &FRAME);
-        let job = job.try_complete().err().unwrap();
-        cx.cancel();
-        assert_eq!(peer.send(&REPLY).unwrap(), REPLY.len());
-        assert_eq!(wait_for_host(job).value(), &Ok(REPLY));
-    });
+    for (case, reply, expected) in [
+        ("cancel_before", None, "cancelled"),
+        ("cancel_after", Some(&REPLY[..]), "reply"),
+        ("reply_first", Some(&REPLY[..]), "reply"),
+        ("cancel_malformed", Some(&REPLY[..15]), "unknown"),
+    ] {
+        let _guard = CHILD_SPAWN.read().unwrap();
+        let (client, peer) = UnixDatagram::pair().unwrap();
+        #[cfg(target_os = "linux")]
+        let id = socket_id(&client);
+        let endpoint = host::Endpoint::new(client, WAIT).unwrap();
+        peer.set_read_timeout(Some(WAIT)).unwrap();
+        peer.set_write_timeout(Some(WAIT)).unwrap();
+        let cx = Request::new(FRAME.len());
+        let (release, parked) = mpsc::channel();
+        let (ready, entered) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let job = scope.submit(&mut b, &cx, move |b, cx| {
+                ready.send(()).unwrap();
+                parked.recv_timeout(WAIT).unwrap();
+                b.call(cx, &endpoint, FRAME)
+            });
+            entered.recv_timeout(WAIT).unwrap();
+            if reply.is_some() {
+                release.send(()).unwrap();
+                let mut request = [0; 17];
+                assert_eq!(peer.recv(&mut request).unwrap(), FRAME.len());
+                assert_eq!(&request[..16], &FRAME);
+            }
+            let poll = job.try_complete();
+            observe::<Hosted>(
+                case,
+                0,
+                "pending",
+                if poll.is_err() { "pending" } else { "ready" },
+            );
+            let job = poll.err().unwrap();
+            let finish = || match reply {
+                Some(bytes) => assert_eq!(peer.send(bytes).unwrap(), bytes.len()),
+                None => release.send(()).unwrap(),
+            };
+            if case == "reply_first" {
+                // Race cancellation with delivery, before consuming the ticket.
+                finish();
+                cx.cancel();
+            } else {
+                cx.cancel();
+                finish();
+            }
+            let result = wait_for_host(job);
+            let actual = match result.value() {
+                Ok(bytes) if *bytes == REPLY => "reply",
+                Err(Failure::Cancelled) => "cancelled",
+                Err(Failure::Unknown) => "unknown",
+                _ => "unexpected",
+            };
+            observe::<Hosted>(case, 1, expected, actual);
+            // Test before leaving the scope. The join and the endpoint drop
+            // must already be complete when we observe a terminal result.
+            #[cfg(target_os = "linux")]
+            assert!(!socket_open(&id), "{case} retained a client descriptor");
+            observe::<Hosted>(case, 2, "released", peer_state(&peer));
+        });
+    }
+}
+
+// Track the open socket, not the fd number, which another test can reuse.
+#[cfg(target_os = "linux")]
+fn socket_id(client: &UnixDatagram) -> std::path::PathBuf {
+    use std::os::fd::AsRawFd;
+    std::fs::read_link(format!("/proc/self/fd/{}", client.as_raw_fd())).unwrap()
+}
+
+#[cfg(target_os = "linux")]
+fn socket_open(id: &std::path::Path) -> bool {
+    std::fs::read_dir("/proc/self/fd").unwrap().any(|entry| {
+        match std::fs::read_link(entry.unwrap().path()) {
+            Ok(link) => link == id,
+            // An unrelated descriptor closed after read_dir.
+            Err(e) if e.kind() == ErrorKind::NotFound => false,
+            Err(e) => panic!("cannot inspect test descriptors: {e}"),
+        }
+    })
+}
+
+fn peer_state(peer: &UnixDatagram) -> &'static str {
+    peer.set_nonblocking(true).unwrap();
+    match peer.recv(&mut [0; 17]) {
+        Ok(_) => return "extra_request",
+        Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+        Err(_) => return "receive_error",
+    }
+    match peer.send(&REPLY) {
+        Ok(_) => "retained",
+        Err(e) => match e.kind() {
+            ErrorKind::ConnectionRefused | ErrorKind::NotConnected | ErrorKind::BrokenPipe => {
+                "released"
+            }
+            _ => "send_error",
+        },
+    }
+}
+
+#[test]
+fn cleanup_probe_detects_a_surviving_socket_copy() {
+    let _guard = CHILD_SPAWN.read().unwrap();
+    let (client, peer) = UnixDatagram::pair().unwrap();
+    #[cfg(target_os = "linux")]
+    let id = socket_id(&client);
+    let retained = client.try_clone().unwrap();
+    drop(client);
+    #[cfg(target_os = "linux")]
+    assert!(socket_open(&id));
+    assert_eq!(peer_state(&peer), "retained");
+    retained.set_read_timeout(Some(WAIT)).unwrap();
+    assert_eq!(retained.recv(&mut [0; 17]).unwrap(), REPLY.len());
+    drop(retained);
+    #[cfg(target_os = "linux")]
+    assert!(!socket_open(&id));
+    assert_eq!(peer_state(&peer), "released");
 }
 
 fn wait_for_host<T>(mut job: host::InFlight<'_, T>) -> Evidence<Hosted, Result<T, Failure>> {
@@ -94,7 +234,7 @@ fn exchange<B: Network<Cx = Request>>(
     tx: &B::Connection,
     rx: &B::Connection,
     bytes: Message,
-) {
+) -> Message {
     let cx = Request::new(32);
     let mut remaining = &bytes[..];
     while !remaining.is_empty() {
@@ -114,10 +254,10 @@ fn exchange<B: Network<Cx = Request>>(
         assert!((1..=limit).contains(&n));
         remaining = &mut remaining[n..];
     }
-    assert_eq!(output, bytes);
+    output
 }
 
-fn contracts<O, B>(
+fn contracts<O: Origin, B>(
     b: &mut B,
     r: &Resources<B>,
     tick: impl FnMut(&mut B),
@@ -131,7 +271,10 @@ fn contracts<O, B>(
         + Process<Outcome = Exit>
         + Ipc<Frame = Message>,
 {
-    assert_eq!(check_clock(b, tick), Ok(()));
+    match check_clock(b, tick) {
+        Ok(()) => observe::<O>("clock", 0, "monotone", "monotone"),
+        Err(step) => observe::<O>("clock", 0, "monotone", &format!("regressed_at_{step}")),
+    }
     let cx = Request::new(32);
     let cancelled = Request::new(0);
     cancelled.cancel();
@@ -190,8 +333,11 @@ fn contracts<O, B>(
     );
 
     let filled: Evidence<O, _> = b.fill(&cx, &mut out);
-    assert_eq!(filled.value(), &Ok(()));
-    assert_ne!(out, [0x73; 32]);
+    family::<O>(
+        "entropy",
+        "filled",
+        filled.value() == &Ok(()) && out != [0x73; 32],
+    );
     assert_eq!(b.write_at(&cx, &r.file, 2, b"abcdefgh").value(), &Ok(8));
     assert_eq!(b.write_at(&cx, &r.file, 4, b"XY").value(), &Ok(2));
     assert_eq!(b.sync(&cx, &r.file).value(), &Ok(()));
@@ -199,20 +345,23 @@ fn contracts<O, B>(
     assert_eq!(b.read_at(&cx, &r.file, 0, &mut read).value(), &Ok(10));
     assert_eq!(&read[..10], EXPECTED);
     assert_eq!(read[10], 0xcc);
-    assert_eq!(b.read_at(&cx, &r.file, 10, &mut read).value(), &Ok(0));
+    let eof = b.read_at(&cx, &r.file, 10, &mut read);
+    family::<O>("storage", "eof", eof.value() == &Ok(0));
 
-    exchange(b, tx, rx, FRAME);
-    exchange(b, rx, tx, REPLY);
+    assert_eq!(exchange(b, tx, rx, FRAME), FRAME);
+    family::<O>("network", "roundtrip", exchange(b, rx, tx, REPLY) == REPLY);
     assert_eq!(b.poll_exit(&cx, &r.child).value(), &Ok(None));
     finish(b, &r.child);
-    for _ in 0..2 {
-        assert_eq!(b.poll_exit(&cx, &r.child).value(), &Ok(Some(Exit::Code(0))));
-    }
-    assert_eq!(b.call(&cx, &r.endpoint, FRAME).value(), &Ok(REPLY));
-    assert_eq!(
-        b.call(&cx, &r.endpoint, FRAME).value(),
-        &Err(Failure::Denied)
+    assert_eq!(b.poll_exit(&cx, &r.child).value(), &Ok(Some(Exit::Code(0))));
+    let again = b.poll_exit(&cx, &r.child);
+    family::<O>(
+        "process",
+        "exited",
+        again.value() == &Ok(Some(Exit::Code(0))),
     );
+    assert_eq!(b.call(&cx, &r.endpoint, FRAME).value(), &Ok(REPLY));
+    let second = b.call(&cx, &r.endpoint, FRAME);
+    family::<O>("ipc", "consumed", second.value() == &Err(Failure::Denied));
 }
 
 #[test]
@@ -319,6 +468,7 @@ fn hosted_six_families_and_file_reopen() {
         host::Stream::new(other, WAIT).unwrap(),
     );
     let (endpoint, peer) = socket_pair();
+    let spawn = CHILD_SPAWN.write().unwrap();
     let child = RefCell::new(
         Command::new("/bin/cat")
             .stdin(Stdio::piped())
@@ -333,6 +483,7 @@ fn hosted_six_families_and_file_reopen() {
         endpoint,
     };
     let _cleanup = Reap(&r.child);
+    drop(spawn);
     std::thread::scope(|scope| {
         scope.spawn(move || {
             let mut request = [0; 17];
@@ -354,11 +505,16 @@ fn hosted_six_families_and_file_reopen() {
             },
         );
     });
-    assert_eq!(std::fs::read(path).unwrap(), EXPECTED);
-    println!(
-        "Hosted contract ran on {} {}",
-        std::env::consts::OS,
-        std::env::consts::ARCH
+    let reopened = std::fs::read(path).unwrap();
+    observe::<Hosted>(
+        "storage",
+        1,
+        "reopened",
+        if reopened == EXPECTED {
+            "reopened"
+        } else {
+            "corrupt"
+        },
     );
 }
 
@@ -379,6 +535,20 @@ fn simulated_stream_distinguishes_backpressure_empty_and_eof() {
     assert_eq!(input, [7; 4096]);
     assert_eq!(b.receive(&cx, &rx, &mut input).value(), &Ok(0));
     assert_eq!(b.send(&cx, &rx, &[8]).value(), &Err(Failure::Unavailable));
+}
+
+#[test]
+fn queued_datagram_cannot_acknowledge_a_new_request() {
+    let _guard = CHILD_SPAWN.read().unwrap();
+    let mut b = host::Host::new().unwrap();
+    let cx = Request::new(FRAME.len());
+    for (step, bytes) in [&REPLY[..], &[]].into_iter().enumerate() {
+        let (endpoint, peer) = socket_pair();
+        assert_eq!(peer.send(bytes).unwrap(), bytes.len());
+        assert_eq!(b.call(&cx, &endpoint, FRAME).value(), &Err(Failure::Denied));
+        assert_eq!(b.call(&cx, &endpoint, FRAME).value(), &Err(Failure::Denied));
+        observe::<Hosted>("queued", step, "released", peer_state(&peer));
+    }
 }
 
 #[test]
