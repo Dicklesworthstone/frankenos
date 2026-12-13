@@ -17,6 +17,85 @@ fn handle(result: Result<Reply, Refusal>) -> Handle {
 }
 
 #[test]
+fn memory_guarantees_are_carved_once_and_limits_are_inherited() {
+    use Refusal::Exhausted;
+    let budget = |guarantee, limit| Budget {
+        memory_guarantee: guarantee,
+        memory_limit: limit,
+        ..Budget::cost(0)
+    };
+    assert!(matches!(Model::with_budget(budget(2, 1)), Err(Exhausted)));
+    let mut m = Model::with_budget(budget(5, 6)).unwrap();
+    rejected(&mut m, CarveBudget(ROOT, budget(3, 2)), Exhausted);
+    assert_eq!(m.step(CarveBudget(ROOT, budget(4, 5))), Ok(Reply::Child(1)));
+    // The limit is shared. This second request would overdraw a carved guarantee.
+    rejected(&mut m, CarveBudget(ROOT, budget(2, 6)), Exhausted);
+    assert_eq!(m.step(CarveBudget(ROOT, budget(1, 6))), Ok(Reply::Child(2)));
+    assert_eq!(m.step(CarveBudget(1, budget(1, 9))), Ok(Reply::Child(3)));
+    assert_eq!(m.state().accounts[3].grant.memory_limit, 5);
+    assert_eq!(m.step(Carve(3, 0)), Ok(Reply::Child(4)));
+    assert_eq!(m.state().accounts[4].grant.memory_limit, 5);
+    let first = handle(m.step(Create(4, 99)));
+    for _ in 0..3 {
+        handle(m.step(Duplicate(first, Rights::READ)));
+    }
+    // The unused guarantee of region 2 still occupies the sixth unit.
+    rejected(&mut m, Create(2, 1), Exhausted);
+    rejected(&mut m, Duplicate(first, Rights::ALL), Exhausted);
+    assert_eq!(m.step(Cancel(1)), Ok(Reply::Done));
+    for id in [4, 3, 1] {
+        for op in [Drain(id), Finalize(id), Close(id)] {
+            assert_eq!(m.step(op), Ok(Reply::Done));
+        }
+        rejected(&mut m, Close(id), Refusal::WrongPhase);
+        assert_eq!(m.state().accounts[id].memory_unassigned, 0);
+        assert_eq!(m.state().accounts[id].memory_local, 0);
+    }
+    assert_eq!(m.state().accounts[ROOT].memory_unassigned, 4);
+    handle(m.step(Create(2, 1)));
+}
+
+#[test]
+fn memory_pressure_never_publishes_partial_debits_or_wraps() {
+    use Refusal::Exhausted;
+    let budget = |guarantee, limit| Budget {
+        memory_guarantee: guarantee,
+        memory_limit: limit,
+        cpu: 4,
+        ..Budget::cost(2)
+    };
+    let mut m = Model::with_funded_close(Budget {
+        cpu: 12,
+        cost: 6,
+        ..budget(u64::MAX, u64::MAX)
+    })
+    .unwrap();
+    let original = handle(m.step(Create(ROOT, 8)));
+    rejected(
+        &mut m,
+        CarveWithGrace(ROOT, budget(u64::MAX - 1, u64::MAX), 1),
+        Exhausted,
+    );
+    assert_eq!(m.step(Release(original)), Ok(Reply::Done));
+    assert_eq!(
+        m.step(CarveWithGrace(ROOT, budget(u64::MAX - 1, u64::MAX), 1)),
+        Ok(Reply::Child(1))
+    );
+    // One home object plus the child guarantee already uses the whole range.
+    rejected(&mut m, Create(ROOT, 10), Exhausted);
+    rejected(&mut m, Release(original), Refusal::Stale);
+    assert_eq!(m.step(CarveBudget(ROOT, budget(0, 1))), Ok(Reply::Child(2)));
+    rejected(&mut m, Create(2, 11), Exhausted);
+    let h = handle(m.step(Create(1, 12)));
+    rejected(&mut m, Transfer(h, 2), Exhausted);
+    assert_eq!(m.step(Read(h)), Ok(Reply::Value(12)));
+    assert_eq!(m.step(Revoke(h)), Ok(Reply::Done));
+    assert_eq!(m.state().accounts[1].memory_local, 2);
+    assert_eq!(m.step(Release(h)), Ok(Reply::Done));
+    assert_eq!(m.state().accounts[1].memory_local, 1);
+}
+
+#[test]
 fn late_guest_return_cannot_erase_the_drain_cutoff() {
     use fos_reference::GuestId;
     let grant = |cpu| Budget {
@@ -58,7 +137,7 @@ fn guest_entry_is_funded_and_return_is_per_home_and_single_use() {
         cpu,
         ..Budget::cost(0)
     };
-    let mut unfunded = Model::with_budget(grant(8));
+    let mut unfunded = Model::with_budget(grant(8)).unwrap();
     unfunded.step(CarveBudget(ROOT, grant(4))).unwrap();
     rejected(&mut unfunded, enter(ROOT, 1), Denied);
 
@@ -372,7 +451,7 @@ fn cleanup_cpu_is_reserved_before_publication_and_returned_once() {
         cpu: 6,
         ..Budget::cost(5)
     };
-    let mut m = Model::with_budget(grant);
+    let mut m = Model::with_budget(grant).unwrap();
     rejected(&mut m, CarveWithGrace(ROOT, grant, 7), Exhausted);
     assert_eq!(m.step(CarveWithGrace(ROOT, grant, 2)), Ok(Reply::Child(1)));
     let nested = Budget { cpu: 4, ..grant };
@@ -432,7 +511,7 @@ fn cleanup_stops_at_the_first_exhausted_resource() {
             cpu: u64::MAX,
             ..Budget::cost(1)
         };
-        let mut m = Model::with_budget(grant);
+        let mut m = Model::with_budget(grant).unwrap();
         assert_eq!(
             m.step(CarveWithGrace(ROOT, grant, grace)),
             Ok(Reply::Child(1))
@@ -590,7 +669,8 @@ fn clock_boundaries_never_open_expired_work_or_wrap() {
     let mut zero = Model::with_budget(Budget {
         deadline: 0,
         ..Budget::cost(1)
-    });
+    })
+    .unwrap();
     assert_eq!(
         zero.state().accounts[ROOT].first_cancel,
         Some(CancelKind::Deadline)
@@ -612,17 +692,17 @@ fn clock_boundaries_never_open_expired_work_or_wrap() {
 #[test]
 fn vector_carve_is_atomic_and_returns_only_unused_units() {
     let root = Budget {
-        cost: 12,
         cpu: 6,
         priority_ceiling: 4,
         deadline: 90,
+        ..Budget::cost(12)
     };
-    let mut m = Model::with_budget(root);
+    let mut m = Model::with_budget(root).unwrap();
     let request = Budget {
-        cost: 5,
         cpu: 4,
         priority_ceiling: 9,
         deadline: 70,
+        ..Budget::cost(5)
     };
     assert_eq!(m.step(CarveBudget(ROOT, request)), Ok(Reply::Child(1)));
     let parent = &m.state().accounts[ROOT];
@@ -671,12 +751,13 @@ fn nested_carves_cannot_restore_an_ancestor_ceiling_or_deadline() {
     let mut m = Model::with_budget(Budget {
         cpu: u64::MAX,
         ..Budget::cost(1)
-    });
+    })
+    .unwrap();
     let cap = Budget {
-        cost: 1,
         cpu: u64::MAX,
         priority_ceiling: 2,
         deadline: 13,
+        ..Budget::cost(1)
     };
     let raise = Budget {
         priority_ceiling: 8,

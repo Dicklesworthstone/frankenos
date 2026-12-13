@@ -107,6 +107,21 @@ impl Driver {
                 }
             }
         }
+        if self.record_budget {
+            for (i, a) in state.accounts.iter().enumerate() {
+                if a.grant.memory_guarantee != 0 || a.grant.memory_limit != u64::MAX {
+                    write!(
+                        self.trace,
+                        " mem{i}={}/{}/{}/{}",
+                        a.grant.memory_guarantee,
+                        a.grant.memory_limit,
+                        a.memory_unassigned,
+                        a.memory_local
+                    )
+                    .expect("string write");
+                }
+            }
+        }
         for (i, t) in state.tickets.iter().enumerate() {
             write!(
                 self.trace,
@@ -291,10 +306,10 @@ fn budget_case(case: Settlement, ticks: [u64; 4], model: Model) -> Result<String
     };
     let done = Ok(Reply::Done);
     let request = Budget {
-        cost: 5,
         cpu: if funded { 6 } else { 4 },
         priority_ceiling: 9,
         deadline: 70,
+        ..Budget::cost(5)
     };
     let source = Handle {
         slot: 0,
@@ -543,6 +558,80 @@ fn guest_cutoff(
     Ok(d.trace)
 }
 
+fn memory_pressure(
+    model: Model,
+    [start, before, due, cutoff]: [u64; 4],
+) -> Result<String, Failure> {
+    use Op::*;
+    let mut d = Driver {
+        model,
+        clock: Time::default(),
+        trace: String::new(),
+        record_budget: true,
+    };
+    let child = Budget {
+        cpu: 5,
+        memory_guarantee: 2,
+        memory_limit: 7,
+        deadline: 70,
+        ..Budget::cost(0)
+    };
+    let done = Ok(Reply::Done);
+    let h = |slot| Handle {
+        slot,
+        generation: 1,
+    };
+    d.apply(AdvanceTo(start), done)?;
+    d.apply(CarveBudget(ROOT, child), Ok(Reply::Child(1)))?;
+    d.apply(
+        CarveBudget(
+            ROOT,
+            Budget {
+                deadline: 72,
+                memory_limit: 4,
+                ..child
+            },
+        ),
+        Ok(Reply::Child(2)),
+    )?;
+    d.apply(
+        CarveBudget(
+            ROOT,
+            Budget {
+                cpu: 1,
+                memory_guarantee: 1,
+                ..child
+            },
+        ),
+        Err(Refusal::Exhausted),
+    )?;
+    d.apply(AdvanceTo(before), done)?;
+    d.apply(Create(1, 77), Ok(Reply::Handle(h(0))))?;
+    d.apply(Duplicate(h(0), Rights::ALL), Ok(Reply::Handle(h(1))))?;
+    d.apply(Create(2, 22), Ok(Reply::Handle(h(2))))?;
+    // Both moves fit the destination. Only the first fits the parent.
+    d.apply(Transfer(h(1), 2), Ok(Reply::Handle(h(3))))?;
+    d.apply(Transfer(h(0), 2), Err(Refusal::Exhausted))?;
+    d.apply(Read(h(0)), Ok(Reply::Value(77)))?;
+    d.apply(Release(h(2)), done)?;
+    d.apply(
+        Transfer(h(0), 2),
+        Ok(Reply::Handle(Handle {
+            slot: 1,
+            generation: 2,
+        })),
+    )?;
+    for op in [AdvanceTo(due), Drain(1), Finalize(1), Close(1)] {
+        d.apply(op, done)?;
+    }
+    d.apply(Read(h(3)), Err(Refusal::Revoked))?;
+    d.apply(Release(h(3)), done)?;
+    for op in [AdvanceTo(cutoff), Drain(2), Finalize(2), Close(2)] {
+        d.apply(op, done)?;
+    }
+    Ok(d.trace)
+}
+
 /// Run all normal scenarios. A fault injection cannot substitute for a clean run.
 pub fn budget_campaign(tree: &str) -> Result<Evidence<Simulated, String>, String> {
     let (mut trace, ticks) = run_budgets(
@@ -576,6 +665,16 @@ pub fn budget_campaign(tree: &str) -> Result<Evidence<Simulated, String>, String
         writeln!(trace, "case={name}").expect("string write");
         trace.push_str(&guest_cutoff(model, ticks, late).map_err(|e| format!("{label} {e:?}"))?);
     }
+    let label = format!("budgets-v1 Simulated tree={tree} case=MemoryPressure");
+    let model = Model::with_funded_close(Budget {
+        cpu: 12,
+        memory_guarantee: 4,
+        memory_limit: 5,
+        ..Budget::cost(0)
+    })
+    .map_err(|e| format!("{label} root: {e:?}"))?;
+    trace.push_str("case=MemoryPressure\n");
+    trace.push_str(&memory_pressure(model, ticks).map_err(|e| format!("{label} {e:?}"))?);
     Ok(simulated(trace))
 }
 
@@ -603,18 +702,17 @@ fn run_budgets(tree: &str, cases: &[Settlement]) -> Result<(String, [u64; 4]), S
     for &case in cases {
         writeln!(trace, "case={case:?}").expect("string write");
         let root = Budget {
-            cost: 12,
             cpu: 6,
             priority_ceiling: 4,
             deadline: 90,
+            ..Budget::cost(12)
         };
         let model = if matches!(case, Settlement::FundedClose | Settlement::FundedExpiry) {
-            Model::with_funded_close(Budget { cpu: 9, ..root }).map_err(|e| {
-                format!("budgets-v1 Simulated tree={tree} case={case:?} root: {e:?}")
-            })?
+            Model::with_funded_close(Budget { cpu: 9, ..root })
         } else {
             Model::with_budget(root)
-        };
+        }
+        .map_err(|e| format!("budgets-v1 Simulated tree={tree} case={case:?} root: {e:?}"))?;
         trace.push_str(
             &budget_case(case, ticks, model)
                 .map_err(|e| format!("budgets-v1 Simulated tree={tree} case={case:?} {e:?}"))?,

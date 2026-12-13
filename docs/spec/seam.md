@@ -38,6 +38,8 @@ In the ninth case, `GuestDrain`, start with nine CPU units and nest grants of si
 
 In `GuestReturned` and `GuestExpired` give the root four CPU units and its child three, including one grace unit. The root enters at 69. The local member finishes at 70 with the guest still present. Require Busy and preserve the cutoff of 72. Swap only the return and the sample at 72. An early return permits close with two free, one protected and one spent at the root. A late return leaves the child Draining with one free, one grace and one protected. Require ForcedFinalizationRequired even after the guest is gone.
 
+In `MemoryPressure` the root has guarantee four and limit five. Two children each get a guarantee of two. Cap the first limit at five and allow the second to request four. Start with three local units in the first and two in the second. Transfer one entry at full capacity. The next move would leave the first with just its object and the second with four units. Refuse because the first still holds a guarantee of two. Release a recipient entry and retry. Closing the home at 70 must leave revoked entries charged to the receiver. Closing the receiver at 72 restores all four guaranteed units.
+
 ### LAB.02 execution contract
 
 At each turn release one scoped host thread for the named virtual CPU. The driver must observe its next yield or exit before releasing another. The current stack survives a yield. At the boundary advance logical time once, or to the CPU's requested wake tick if later. A script that skips an earlier ready timer, chooses a sleeping CPU while another is ready, resumes a finished CPU or ends early must fail. Missing workers must release all parked peers. Run trusted cooperative programs only.

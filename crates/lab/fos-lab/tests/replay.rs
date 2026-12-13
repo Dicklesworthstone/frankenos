@@ -163,6 +163,20 @@ fn budget_deadlines_and_cleanup_replay_across_processes() {
             ));
         }
     }
+    let pressure = cases.next().unwrap();
+    let lines: Vec<_> = pressure.lines().collect();
+    assert_eq!(lines[0], "MemoryPressure");
+    assert_eq!(lines.len(), 24);
+    assert!(lines[4].contains("Err(Exhausted) now=0"));
+    assert!(lines[8].contains("mem0=4/5/0/0 mem1=2/5/2/3 mem2=2/4/2/2"));
+    assert!(lines[9].contains("mem0=4/5/0/0 mem1=2/5/2/2 mem2=2/4/2/3"));
+    assert!(lines[10].contains("Err(Exhausted) now=69"));
+    assert!(lines[11].contains("Ok(Value(77)) now=69"));
+    assert!(lines[13].contains("mem1=2/5/2/1 mem2=2/4/2/3"));
+    assert!(lines[17].contains("mem0=4/5/2/0 mem1=2/5/0/0 mem2=2/4/2/3"));
+    assert!(lines[18].contains("Err(Revoked) now=70"));
+    assert!(lines[23].starts_with("23 Close(2) Ok(Done) now=72 r0=Open/0/0/0/0/0 cpu=12/6/5"));
+    assert!(lines[23].contains("mem0=4/5/4/0 mem1=2/5/0/0 mem2=2/4/0/0"));
     assert!(cases.next().is_none());
     let verified = replay_process(&["budgets"], trace.as_bytes());
     assert!(verified.status.success(), "{:?}", verified.stderr);
@@ -175,6 +189,30 @@ fn budget_deadlines_and_cleanup_replay_across_processes() {
     let refused = replay_process(&["budgets"], damaged.as_bytes());
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("budget replay diverged at line 5"));
+}
+
+#[test]
+fn replay_rejects_a_balanced_memory_charge_on_the_wrong_owner() {
+    let trace = fos_lab::budget_campaign("unbound").unwrap();
+    let record = trace.value();
+    let old = "mem1=2/5/2/2 mem2=2/4/2/3";
+    let index = record.lines().position(|s| s.contains(old)).unwrap();
+    assert!(
+        record
+            .lines()
+            .nth(index)
+            .unwrap()
+            .starts_with("9 Transfer(")
+    );
+    let changed = record.replacen(old, "mem1=2/5/2/3 mem2=2/4/2/2", 1);
+    let result = replay_process(&["budgets"], changed.as_bytes());
+    assert!(!result.status.success() && result.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&result.stderr)
+            .contains(&format!("budget replay diverged at line {}", index + 1))
+    );
+    let (prefix, _) = record.split_once("case=MemoryPressure\n").unwrap();
+    assert!(fos_lab::replay_budgets(prefix, "unbound").is_err());
 }
 
 #[test]

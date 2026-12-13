@@ -26,6 +26,14 @@ Map Reserve, Commit and Abort to `RESERVE`, `COMMIT` and `ABORT` in asupersync v
 
 For one permit with metered grace, keep Cancel, DrainUntil and ExitMember ordered. Interleave one commit, one abort and a sample at the cleanup cutoff in all 120 orders. The first settlement before cancellation wins (24 commits and 24 aborts). After cancellation only rollback during a pending drain can settle it voluntarily (10 more aborts). In the remaining orders, exit first reports a leak (15), or the cutoff wins and the permit stays reserved (47). These are sequential model histories.
 
+## Memory guarantees and limits (§7.5, DEC-51)
+
+Count one normalized memory unit per live home object and one per occupied entry at its current owner. A revoked object retains its charge until home close. A foreign entry remains charged until its own release or owner close. These are the model's only memory charges. No pages, reclaim, swap or hardware capacity are modeled. Use the Fail policy.
+
+* Reject a guarantee above the requested limit. At each carve cap the limit at the parent's effective limit. Children can share a limit, but their guarantees come out of the parent's guarantee. The unassigned portion equals the grant less live direct child guarantees. Local charges use this share first. Only its unused part may fund a new child guarantee.
+* For admission, count local charges plus each child's larger of its guarantee and its subtree load. Enforce every ancestor limit, including when reserving a new guarantee. This protects a sibling's unused guarantee. Use zero guarantee and the maximum limit for unconstrained requests.
+* Admit cost, CPU and memory together. A transfer moves only the entry charge. Account for source and recipient simultaneously at shared ancestors. A refusal changes no balance, slot or generation. Close removes local charges and returns the guarantee once. Keep historical grants on tombstones. Check all charges from entry ownership and object homes independently at every prefix.
+
 ## Funded close (§7.5)
 
 In the funded profile, every live account including the root withholds one CPU unit for fixed teardown of the region and its single member. Reserve one additional unit per home object, live handle entry and pending permit, even for a zero-cost permit. These are fixed simulated charges for local objects, with no timing or hardware bound. Every descendant inherits this profile. Refuse a shortfall before publishing a child, slot, generation, object or ticket. Ordinary work, user cleanup and child carves cannot draw on these units.

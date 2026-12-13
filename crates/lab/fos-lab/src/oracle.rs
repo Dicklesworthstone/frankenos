@@ -26,11 +26,61 @@ pub enum Fault {
     UnexpectedReply,
 }
 
+// Reconstruct local units from ownership. Each child passes up only its
+// excess over its carved share. A candidate entry move changes both owners
+// before we check any limit, including the common ancestor's.
+fn memory(s: &State, candidate: Option<(Region, u64, Option<Region>)>) -> Result<(), Fault> {
+    let mut demand = vec![0_u128; s.accounts.len()];
+    for entry in s.entries.values() {
+        *demand.get_mut(entry.owner).ok_or(Fault::Ownership)? += 1;
+    }
+    for object in &s.objects {
+        if s.accounts.get(object.home).ok_or(Fault::Ownership)?.phase != Phase::Closed {
+            demand[object.home] += 1;
+        }
+    }
+    for (a, &used) in s.accounts.iter().zip(&demand) {
+        if used != u128::from(a.memory_local) {
+            return Err(Fault::Budget);
+        }
+    }
+    if let Some((dest, units, source)) = candidate {
+        if let Some(owner) = source {
+            demand[owner] = demand[owner].checked_sub(1).ok_or(Fault::Budget)?;
+        }
+        demand[dest] += u128::from(units);
+    }
+    let mut carved = vec![0_u128; s.accounts.len()];
+    for (id, a) in s.accounts.iter().enumerate().rev() {
+        if a.phase == Phase::Closed {
+            if a.memory_unassigned != 0 || demand[id] != 0 || carved[id] != 0 {
+                return Err(Fault::Budget);
+            }
+            continue;
+        }
+        let grant = u128::from(a.grant.memory_guarantee);
+        let share = u128::from(a.memory_unassigned);
+        let excess = demand[id].saturating_sub(share);
+        if share + carved[id] != grant || grant + excess > u128::from(a.grant.memory_limit) {
+            return Err(Fault::Budget);
+        }
+        if let Some(parent) = a.parent {
+            if parent >= id {
+                return Err(Fault::Ownership);
+            }
+            carved[parent] += grant;
+            demand[parent] += excess;
+        }
+    }
+    Ok(())
+}
+
 // Check eligibility against the previous observation only. In particular, a
 // service that refuses every operation must not pass by leaving state intact.
 fn admission(s: &State, op: Op) -> Result<(), Refusal> {
     use Refusal::*;
     let account = |id: usize| s.accounts.get(id).ok_or(NoRegion);
+    let fits = |id, units, source| memory(s, Some((id, units, source))).map_err(|_| Exhausted);
     let capacity = |id, units| {
         let a = account(id)?;
         if a.cpu_protected.is_some() && a.cpu_free < units {
@@ -73,10 +123,17 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
             };
             if request.cost > parent.free
                 || request.cpu > parent.cpu_free
+                || request.memory_guarantee > request.memory_limit.min(parent.grant.memory_limit)
+                || (request.memory_guarantee != 0
+                    && u128::from(request.memory_guarantee) + u128::from(parent.memory_local)
+                        > u128::from(parent.memory_unassigned))
                 || u128::from(grace) + u128::from(parent.cpu_protected.is_some())
                     > u128::from(request.cpu)
             {
                 return Err(Exhausted);
+            }
+            if request.memory_guarantee != 0 {
+                fits(id, request.memory_guarantee, None)?;
             }
         }
         Op::SpendCleanup(id, n) => {
@@ -173,6 +230,7 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
             open(id)?;
             at_home(id)?;
             capacity(id, 2)?;
+            fits(id, 2, None)?;
         }
         Op::FinishCleanup(id) | Op::ExitMember(id) => {
             let a = account(id)?;
@@ -272,9 +330,11 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
                 open(dest)?;
                 if dest != src.owner {
                     capacity(dest, 1)?;
+                    fits(dest, 1, Some(src.owner))?;
                 }
             } else if matches!(op, Op::Duplicate(..)) {
                 capacity(src.owner, 1)?;
+                fits(src.owner, 1, None)?;
             }
         }
     }
@@ -519,12 +579,20 @@ pub fn check(
             return Err(Fault::Ownership);
         }
         let limit = before.accounts.get(parent).ok_or(Fault::Ownership)?.grant;
+        let (guarantee, requested_limit) = match op {
+            Op::CarveBudget(_, b) | Op::CarveWithGrace(_, b, _) => {
+                (b.memory_guarantee, b.memory_limit)
+            }
+            _ => (0, u64::MAX),
+        };
         let grace = match op {
             Op::CarveWithGrace(_, _, n) => Some(n),
             _ => None,
         };
         if (child.free, child.grant.cost) != (cost, cost)
             || child.grant.cpu != cpu
+            || child.grant.memory_guarantee != guarantee
+            || child.grant.memory_limit != requested_limit.min(limit.memory_limit)
             || child.cpu_grace != grace
             || u128::from(child.cpu_free) + u128::from(grace.unwrap_or(0)) + u128::from(funded)
                 != u128::from(cpu)
@@ -713,6 +781,7 @@ pub fn check(
             return Err(Fault::Authority);
         }
     }
+    memory(after, None)?;
     // Conservation alone misses charging the wrong payer or treating a refund
     // as spend. Reconstruct the allowed spend delta, independently of free cost.
     let close_charge = match (op, reply) {

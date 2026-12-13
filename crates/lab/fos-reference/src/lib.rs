@@ -67,6 +67,8 @@ impl Cleanup {
 pub struct Budget {
     pub cost: u64,
     pub cpu: u64,
+    pub memory_guarantee: u64,
+    pub memory_limit: u64,
     pub priority_ceiling: u8,
     pub deadline: u64,
 }
@@ -76,6 +78,8 @@ impl Budget {
         Self {
             cost,
             cpu: 0,
+            memory_guarantee: 0,
+            memory_limit: u64::MAX,
             priority_ceiling: u8::MAX,
             deadline: u64::MAX,
         }
@@ -92,6 +96,10 @@ pub struct Account {
     pub free: u64,
     pub spent: u64,
     pub escrow: u64,
+    /// Guarantee remaining after carving live children, including local use.
+    pub memory_unassigned: u64,
+    /// Home objects and owned entries. This may exceed the local guarantee.
+    pub memory_local: u64,
     /// Available to ordinary work and child carves, excluding both reserves.
     pub cpu_free: u64,
     /// Remaining encumbered CPU. None means the driver supplies expiry.
@@ -112,6 +120,8 @@ impl Account {
             free: grant.cost,
             spent: 0,
             escrow: 0,
+            memory_unassigned: grant.memory_guarantee,
+            memory_local: 0,
             cpu_free: grant.cpu,
             cpu_grace: None,
             cpu_protected: None,
@@ -323,10 +333,17 @@ pub struct Model(State);
 
 impl Model {
     pub fn new(grant: u64) -> Self {
-        Self::with_budget(Budget::cost(grant))
+        Self::root(Budget::cost(grant))
     }
 
-    pub fn with_budget(grant: Budget) -> Self {
+    pub fn with_budget(grant: Budget) -> Result<Self, Refusal> {
+        if grant.memory_guarantee > grant.memory_limit {
+            return Err(Refusal::Exhausted);
+        }
+        Ok(Self::root(grant))
+    }
+
+    fn root(grant: Budget) -> Self {
         let mut root = Account::new(None, grant);
         if grant.deadline == 0 {
             root.request_cancel(CancelKind::Deadline);
@@ -344,7 +361,7 @@ impl Model {
 
     /// Fund fixed teardown even for the root. Children inherit this policy.
     pub fn with_funded_close(grant: Budget) -> Result<Self, Refusal> {
-        let mut model = Self::with_budget(grant);
+        let mut model = Self::with_budget(grant)?;
         let root = &mut model.0.accounts[ROOT];
         root.cpu_protected = Some(0);
         root.admit(0, 1)?;
@@ -439,6 +456,39 @@ impl Model {
         }
     }
 
+    /// Project a new local charge or child guarantee before publishing it.
+    /// Transfer removes the source charge in the same projection. Only the
+    /// part above a child's guarantee increases its parent's existing load.
+    fn check_memory(
+        &self,
+        dest: Region,
+        units: u64,
+        source: Option<Region>,
+    ) -> Result<(), Refusal> {
+        let accounts = &self.0.accounts;
+        let mut load: Vec<u128> = accounts
+            .iter()
+            .map(|a| u128::from(a.memory_local))
+            .collect();
+        if let Some(owner) = source {
+            load[owner] -= 1;
+        }
+        load[dest] += u128::from(units);
+        // Children are always allocated after their parents.
+        for (id, account) in accounts.iter().enumerate().rev() {
+            if account.phase == Phase::Closed {
+                continue;
+            }
+            if load[id] > u128::from(account.grant.memory_limit) {
+                return Err(Refusal::Exhausted);
+            }
+            if let Some(parent) = account.parent {
+                load[parent] += load[id].max(u128::from(account.grant.memory_guarantee));
+            }
+        }
+        Ok(())
+    }
+
     fn carve(
         &mut self,
         parent: Region,
@@ -446,11 +496,22 @@ impl Model {
         grace: Option<u64>,
     ) -> Result<Reply, Refusal> {
         let now = self.0.now;
-        let payer = self.payer(parent)?;
+        self.open(parent)?;
+        self.at_home(parent)?;
+        let payer = self.account(parent)?;
         grant.priority_ceiling = grant.priority_ceiling.min(payer.grant.priority_ceiling);
         grant.deadline = grant.deadline.min(payer.grant.deadline);
+        grant.memory_limit = grant.memory_limit.min(payer.grant.memory_limit);
         if grant.deadline <= now {
             return Err(Refusal::DeadlineElapsed);
+        }
+        if grant.memory_guarantee > grant.memory_limit
+            || grant.memory_guarantee > payer.memory_unassigned.saturating_sub(payer.memory_local)
+        {
+            return Err(Refusal::Exhausted);
+        }
+        if grant.memory_guarantee != 0 {
+            self.check_memory(parent, grant.memory_guarantee, None)?;
         }
         let mut child = Account::new(Some(parent), grant);
         if payer.cpu_protected.is_some() {
@@ -461,7 +522,9 @@ impl Model {
             child.debit(0, units)?;
             child.cpu_grace = grace;
         }
+        let payer = &mut self.0.accounts[parent];
         payer.debit(grant.cost, grant.cpu)?;
+        payer.memory_unassigned -= grant.memory_guarantee;
         let id = self.0.accounts.len();
         self.0.accounts.push(child);
         Ok(Reply::Child(id))
@@ -650,9 +713,12 @@ impl Model {
             Phase::Finalizing => {
                 let parent = a.parent.ok_or(Refusal::Denied)?;
                 let (free, spent) = (a.free, a.spent);
+                let guarantee = a.grant.memory_guarantee;
                 let cpu_return = a.cpu_free + a.cpu_grace.unwrap_or(0);
                 let remaining = a.cpu_protected.unwrap_or(0);
                 let retiring = &mut self.0.accounts[id];
+                retiring.memory_local = 0;
+                retiring.memory_unassigned = 0;
                 retiring.charge_teardown(remaining);
                 let cpu_spent = retiring.cpu_spent;
                 self.0.entries.retain(|_, e| e.owner != id);
@@ -663,6 +729,7 @@ impl Model {
                 }
                 let p = &mut self.0.accounts[parent];
                 p.free += free;
+                p.memory_unassigned += guarantee;
                 p.spent += spent;
                 p.cpu_free += cpu_return;
                 p.cpu_spent += cpu_spent;
@@ -754,7 +821,11 @@ impl Model {
             Op::Commit(id) => self.settle(id, true)?,
             Op::Abort(id) => self.settle(id, false)?,
             Op::Create(home, value) => {
-                self.payer(home)?.admit(0, 2)?;
+                self.open(home)?;
+                self.at_home(home)?;
+                self.check_memory(home, 2, None)?;
+                self.0.accounts[home].admit(0, 2)?;
+                self.0.accounts[home].memory_local += 2;
                 let object = self.0.objects.len();
                 self.0.objects.push(Object {
                     home,
@@ -765,7 +836,9 @@ impl Model {
             }
             Op::Duplicate(h, mask) => {
                 let e = self.authorize(h, Rights::DUPLICATE)?;
+                self.check_memory(e.owner, 1, None)?;
                 self.0.accounts[e.owner].admit(0, 1)?;
+                self.0.accounts[e.owner].memory_local += 1;
                 return Ok(self.allocate(e.owner, e.object, Rights(e.rights.0 & mask.0)));
             }
             Op::Transfer(h, target) => {
@@ -773,7 +846,10 @@ impl Model {
                 if entry.owner != target {
                     // Receiving an entry does not execute the destination member.
                     self.open(target)?;
+                    self.check_memory(target, 1, Some(entry.owner))?;
                     self.0.accounts[target].admit(0, 1)?;
+                    self.0.accounts[target].memory_local += 1;
+                    self.0.accounts[entry.owner].memory_local -= 1;
                     self.0.accounts[entry.owner].refund_teardown();
                 }
                 // Install in a distinct slot before removing the old reference.
@@ -801,6 +877,7 @@ impl Model {
                 }
                 self.at_home(id)?;
                 self.0.entries.remove(&h.slot);
+                self.0.accounts[id].memory_local -= 1;
                 self.0.accounts[id].refund_teardown();
             }
             Op::Cancel(id) => {

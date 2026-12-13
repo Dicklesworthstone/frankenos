@@ -598,6 +598,8 @@ In `GuestDrain` the root member enters two nested regions. Each pays for the wor
 
 Compare `GuestReturned` and `GuestExpired`. The local member finishes at tick 70 while a guest is still visiting. If the guest leaves before tick 72, the region can close. If the clock reaches 72 first, even a later return leaves the region in `Draining` with `ForcedFinalizationRequired`.
 
+In `MemoryPressure`, two children each have a guarantee of two units under a parent limit of five. Moving a handle changes their charges from 3 and 2 to 2 and 3. A second move would leave charges of 1 and 4. The first child still has a guarantee of 2, so that move would require 6 units. Watch it succeed after the receiver releases an entry. Each simulated unit represents one object or handle entry. The trace shows guarantee, effective limit, guarantee kept locally and local use in that order.
+
 ```sh
 cargo run --quiet --locked --offline -p fos-lab -- budgets |
   cargo run --quiet --locked --offline -p fos-lab --bin spark-replay -- budgets

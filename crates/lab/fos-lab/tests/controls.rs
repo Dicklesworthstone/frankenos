@@ -105,6 +105,104 @@ fn control(m: &mut Model, op: Op, fault: Fault, corrupt: impl FnOnce(&mut State)
 }
 
 #[test]
+fn memory_oracle_rejects_reassigned_charges_and_early_refunds() {
+    use fos_reference::{Handle, Op::*, Refusal};
+    let budget = |guarantee, limit| Budget {
+        memory_guarantee: guarantee,
+        memory_limit: limit,
+        ..Budget::cost(0)
+    };
+    let mut m = Model::with_budget(budget(3, 4)).unwrap();
+    control(&mut m, CarveBudget(0, budget(2, 9)), Fault::Budget, |s| {
+        s.accounts[1].grant.memory_limit = 9;
+    });
+    control(&mut m, CarveBudget(0, budget(1, 3)), Fault::Budget, |s| {
+        s.accounts[0].memory_unassigned += 1;
+    });
+    let h = |slot| Handle {
+        slot,
+        generation: 1,
+    };
+    observed(&mut m, Create(1, 10), Ok(Reply::Handle(h(0))));
+    observed(&mut m, Create(2, 20), Ok(Reply::Handle(h(1))));
+    let transfer = Transfer(h(0), 2);
+    // Both endpoints have room, but the source guarantee remains reserved.
+    observed(&mut m, transfer, Err(Refusal::Exhausted));
+    assert_eq!(
+        check(m.state(), transfer, Ok(Reply::Handle(h(2))), m.state()),
+        Err(Fault::Budget)
+    );
+    observed(&mut m, Release(h(1)), Ok(Reply::Done));
+    control(&mut m, transfer, Fault::Budget, |s| {
+        s.accounts[1].memory_local += 1;
+        s.accounts[2].memory_local -= 1;
+    });
+    observed(&mut m, Cancel(1), Ok(Reply::Done));
+    observed(&mut m, DrainUntil(1, 9), Ok(Reply::Done));
+    control(&mut m, FinishCleanup(1), Fault::Budget, |s| {
+        s.accounts[1].memory_local = 0;
+    });
+    control(&mut m, Finalize(1), Fault::Budget, |s| {
+        s.accounts[0].memory_unassigned += 2;
+    });
+    control(&mut m, Close(1), Fault::Budget, |s| {
+        s.accounts[2].memory_local -= 1;
+    });
+    assert_eq!(m.state().accounts[0].memory_unassigned, 2);
+    assert_eq!(m.state().accounts[2].memory_local, 2);
+    observed(
+        &mut m,
+        Read(Handle {
+            slot: 1,
+            generation: 2,
+        }),
+        Err(Refusal::Revoked),
+    );
+}
+
+#[test]
+fn memory_limit_sweep_distinguishes_guaranteed_and_shared_capacity() {
+    use fos_reference::{Handle, Op::*, Refusal};
+    let mut outcomes = [0; 2];
+    // Two objects and two entries move from a 2/2 split to 1/3. Vary
+    // guarantees and shared headroom independently of the implementation.
+    for limit in 4..=6 {
+        for source in 0..=2 {
+            for dest in 0..=2 {
+                let grant = |memory_guarantee| Budget {
+                    memory_guarantee,
+                    memory_limit: limit,
+                    ..Budget::cost(0)
+                };
+                let mut m = Model::with_budget(grant(limit)).unwrap();
+                observed(&mut m, CarveBudget(0, grant(source)), Ok(Reply::Child(1)));
+                observed(&mut m, CarveBudget(0, grant(dest)), Ok(Reply::Child(2)));
+                let h = |slot| Handle {
+                    slot,
+                    generation: 1,
+                };
+                observed(&mut m, Create(1, 1), Ok(Reply::Handle(h(0))));
+                observed(&mut m, Create(2, 2), Ok(Reply::Handle(h(1))));
+                let fits = source < 2 || limit > 4;
+                let expected = if fits {
+                    Ok(Reply::Handle(h(2)))
+                } else {
+                    Err(Refusal::Exhausted)
+                };
+                observed(&mut m, Transfer(h(0), 2), expected);
+                observed(
+                    &mut m,
+                    Read(if fits { h(2) } else { h(0) }),
+                    Ok(Reply::Value(1)),
+                );
+                outcomes[usize::from(fits)] += 1;
+            }
+        }
+    }
+    assert_eq!(outcomes, [3, 24]);
+}
+
+#[test]
 fn guest_cutoff_races_cover_local_completion_return_and_home_exit() {
     use fos_reference::{Cleanup, GuestId, Op::*, Refusal};
     let grant = |cpu| Budget {
@@ -578,7 +676,7 @@ fn metered_permit_races_cover_every_order_around_drain() {
             cpu: 1,
             ..Budget::cost(1)
         };
-        let mut m = Model::with_budget(grant);
+        let mut m = Model::with_budget(grant).unwrap();
         observed(&mut m, CarveWithGrace(0, grant, 1), Ok(Reply::Child(1)));
         observed(&mut m, Reserve(1, 1), Ok(Reply::Permit(0)));
         for (step, &op) in ops.iter().enumerate() {
@@ -671,7 +769,7 @@ fn distinguish_cleanup_charges_from_balanced_ordinary_spend() {
         cpu: 4,
         ..Budget::cost(5)
     };
-    let mut m = Model::with_budget(grant);
+    let mut m = Model::with_budget(grant).unwrap();
     observed(
         &mut m,
         Op::CarveWithGrace(0, grant, 5),
@@ -729,7 +827,7 @@ fn detect_missed_grace_expiry_and_forged_refunds() {
         ..Budget::cost(0)
     };
     for grace in [0, 2] {
-        let mut m = Model::with_budget(grant);
+        let mut m = Model::with_budget(grant).unwrap();
         observed(
             &mut m,
             Op::CarveWithGrace(0, grant, grace),
@@ -902,18 +1000,18 @@ fn deadline_oracle_rejects_clock_drift_and_wrong_subtree() {
 fn reject_priority_gain_late_deadline_and_balanced_cpu_mischarges() {
     use fos_reference::Refusal::Exhausted;
     let root = Budget {
-        cost: 12,
         cpu: 6,
         priority_ceiling: 4,
         deadline: 90,
+        ..Budget::cost(12)
     };
     let child = Budget {
-        cost: 5,
         cpu: 4,
         priority_ceiling: 9,
         deadline: 70,
+        ..Budget::cost(5)
     };
-    let mut m = Model::with_budget(root);
+    let mut m = Model::with_budget(root).unwrap();
     control(&mut m, Op::CarveBudget(0, child), Fault::Budget, |s| {
         s.accounts[1].grant.priority_ceiling = 9;
     });
