@@ -3,7 +3,11 @@
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread;
 
+pub mod abandon;
+pub mod dpor;
 pub mod locking;
+pub mod mmu;
+pub mod scheduler;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Boundary {
@@ -39,6 +43,15 @@ pub enum Interrupt {
     Nmi,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IrqFrameRecord {
+    pub depth: u8,
+    pub request: Interrupt,
+    pub interrupted: Option<Interrupt>,
+    pub saved_masked: bool,
+    pub held_guards: usize,
+}
+
 pub struct Cpu {
     id: usize,
     tick: u64,
@@ -48,6 +61,8 @@ pub struct Cpu {
     active: Option<Interrupt>,
     depth: u8,
     holds: Vec<locking::Hold>,
+    deferred: Vec<u8>,
+    irq_trace: Vec<IrqFrameRecord>,
 }
 
 impl Cpu {
@@ -77,6 +92,22 @@ impl Cpu {
         self.masked = masked;
     }
 
+    pub fn is_masked(&self) -> bool {
+        self.masked
+    }
+
+    pub fn active_interrupt(&self) -> Option<Interrupt> {
+        self.active
+    }
+
+    pub fn irq_trace(&self) -> &[IrqFrameRecord] {
+        &self.irq_trace
+    }
+
+    pub fn deferred_irqs(&self) -> &[u8] {
+        &self.deferred
+    }
+
     /// A deferred request stays with its injector. No handler runs on a peer CPU.
     pub fn inject(
         &mut self,
@@ -98,11 +129,70 @@ impl Cpu {
         }
         let saved = (self.active, self.masked);
         self.depth += 1;
+        self.irq_trace.push(IrqFrameRecord {
+            depth: self.depth,
+            request,
+            interrupted: self.active,
+            saved_masked: self.masked,
+            held_guards: self.holds.len(),
+        });
         self.active = Some(request);
         let result = handler(self).and_then(|()| self.check_return());
         (self.active, self.masked) = saved;
         self.depth -= 1;
         result.map(|()| true)
+    }
+
+    /// Post an interrupt at a yield or masked site: delivers synchronously if
+    /// eligible right now, otherwise retains ordinary IRQs in the deferred queue
+    /// for delivery once unmasking / priority drop makes them eligible (`fos-d1q`).
+    pub fn post_irq(
+        &mut self,
+        request: Interrupt,
+        handler: impl FnOnce(&mut Self) -> Result<(), Stop>,
+    ) -> Result<bool, Stop> {
+        if self.inject(request, handler)? {
+            return Ok(true);
+        }
+        if let Interrupt::Irq(prio) = request {
+            self.deferred.push(prio);
+        }
+        Ok(false)
+    }
+
+    /// Deliver all currently eligible deferred IRQs in highest-priority order
+    /// synchronously on this vCPU stack (`fos-d1q`). Eligibility is `inject`'s
+    /// own rule; if the highest deferred priority is not eligible, none is.
+    pub fn drain_deferred(
+        &mut self,
+        mut handler: impl FnMut(&mut Self, u8) -> Result<(), Stop>,
+    ) -> Result<usize, Stop> {
+        let mut delivered = 0;
+        while let Some(idx) = (0..self.deferred.len()).max_by_key(|&i| self.deferred[i]) {
+            let prio = self.deferred.remove(idx);
+            if !self.inject(Interrupt::Irq(prio), |cpu| handler(cpu, prio))? {
+                self.deferred.insert(idx, prio);
+                break;
+            }
+            delivered += 1;
+        }
+        Ok(delivered)
+    }
+
+    /// Interrupt-enabled yield site (`fos-d1q`): synchronously nests `pending`
+    /// on the current vCPU if eligible (or defers it if masked), then yields.
+    pub fn yield_with_irq(
+        &mut self,
+        pending: Option<Interrupt>,
+        handler: impl FnOnce(&mut Self) -> Result<(), Stop>,
+    ) -> Result<bool, Stop> {
+        let ran = if let Some(irq) = pending {
+            self.post_irq(irq, handler)?
+        } else {
+            false
+        };
+        self.yield_now()?;
+        Ok(ran)
     }
 }
 
@@ -180,6 +270,8 @@ fn drive(
                         active: None,
                         depth: 0,
                         holds: Vec::new(),
+                        deferred: Vec::new(),
+                        irq_trace: Vec::new(),
                     };
                     let result = work(&mut cpu)
                         .and_then(|()| cpu.check_return())

@@ -146,3 +146,713 @@ fn nesting_limit_restores_the_interrupted_cpu_on_error() {
     })
     .unwrap();
 }
+
+#[test]
+fn unified_timer_io_and_cpu_wake_explore_both_orders_and_replay_exact() {
+    use fos_lab::cpu::scheduler::{
+        Decision, EventKind, EventOutcome, SchedulerStop, explore_unified, replay_unified,
+    };
+
+    let scenario = |seed: u64| {
+        explore_unified(
+            1,
+            seed,
+            32,
+            |sched| {
+                sched.schedule_timer(1, 50, |tick, h| h.note(tick, "timer-1"))?;
+                sched.schedule_io(1, 50, |tick, h| {
+                    h.note(tick, "io-1")?;
+                    h.schedule_task_wake(1, tick, |t, h2| h2.note(t, "wake-1"))?;
+                    h.wake_cpu(0, tick)?;
+                    Ok(())
+                })
+            },
+            |cpu| {
+                cpu.scheduler().note(cpu.tick(), "cpu0-park")?;
+                cpu.park()?;
+                cpu.scheduler().note(cpu.tick(), "cpu0-resumed")?;
+                Ok(())
+            },
+        )
+    };
+
+    let mut timer_first_seed = None;
+    let mut io_first_seed = None;
+    let mut timer_before_cpu_wake = false;
+    let mut cpu_wake_before_timer = false;
+
+    for seed in 0..32 {
+        let run1 = scenario(seed).unwrap();
+        let run2 = scenario(seed).unwrap();
+        assert_eq!(run1, run2);
+        assert_eq!(run1.format_trace(seed), run2.format_trace(seed));
+
+        // Exact replay on the recorded decision script must match identically.
+        let replayed = replay_unified(
+            1,
+            &run1.decisions,
+            |sched| {
+                sched.schedule_timer(1, 50, |tick, h| h.note(tick, "timer-1"))?;
+                sched.schedule_io(1, 50, |tick, h| {
+                    h.note(tick, "io-1")?;
+                    h.schedule_task_wake(1, tick, |t, h2| h2.note(t, "wake-1"))?;
+                    h.wake_cpu(0, tick)?;
+                    Ok(())
+                })
+            },
+            |cpu| {
+                cpu.scheduler().note(cpu.tick(), "cpu0-park")?;
+                cpu.park()?;
+                cpu.scheduler().note(cpu.tick(), "cpu0-resumed")?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(replayed, run1);
+
+        let pos_timer = run1
+            .decisions
+            .iter()
+            .position(|d| d.chosen == EventKind::RuntimeTimer(1))
+            .unwrap();
+        let pos_io = run1
+            .decisions
+            .iter()
+            .position(|d| d.chosen == EventKind::IoCompletion(1))
+            .unwrap();
+        let pos_cpu_resume = run1
+            .decisions
+            .iter()
+            .rposition(|d| d.chosen == EventKind::Cpu(0))
+            .unwrap();
+        if pos_timer < pos_io {
+            timer_first_seed.get_or_insert(seed);
+            timer_before_cpu_wake = true;
+        } else {
+            io_first_seed.get_or_insert(seed);
+            if pos_cpu_resume < pos_timer {
+                cpu_wake_before_timer = true;
+            }
+        }
+    }
+
+    assert!(timer_first_seed.is_some(), "must observe timer before I/O");
+    assert!(io_first_seed.is_some(), "must observe I/O before timer");
+    assert!(
+        timer_before_cpu_wake && cpu_wake_before_timer,
+        "must explore both timer-before-CPU-wake and CPU-wake-before-timer orders"
+    );
+
+    // Negative control: splice a foreign wake between valid events -> rejected at that exact index.
+    let good = scenario(io_first_seed.unwrap()).unwrap();
+    let mut spliced = good.decisions.clone();
+    spliced.insert(
+        2,
+        Decision {
+            step: 2,
+            tick: good.decisions[2].tick,
+            eligible_count: good.decisions[2].eligible_count,
+            chosen: EventKind::TaskWake(999),
+            outcome: EventOutcome::TaskWoken,
+        },
+    );
+    let err = replay_unified(
+        1,
+        &spliced,
+        |sched| {
+            sched.schedule_timer(1, 50, |tick, h| h.note(tick, "timer-1"))?;
+            sched.schedule_io(1, 50, |tick, h| {
+                h.note(tick, "io-1")?;
+                h.schedule_task_wake(1, tick, |t, h2| h2.note(t, "wake-1"))?;
+                h.wake_cpu(0, tick)?;
+                Ok(())
+            })
+        },
+        |cpu| {
+            cpu.scheduler().note(cpu.tick(), "cpu0-park")?;
+            cpu.park()?;
+            cpu.scheduler().note(cpu.tick(), "cpu0-resumed")?;
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, SchedulerStop::ReplayMismatch { step: 2, .. }),
+        "expected exact step-2 mismatch, got {err:?}"
+    );
+}
+
+#[test]
+fn unified_single_runner_rejects_extra_concurrent_host_participant() {
+    use fos_lab::cpu::scheduler::{EventKind, SchedulerStop, UnifiedCpu, explore_unified};
+
+    // The extra participant never opts in to any check: it only performs an
+    // ordinary scheduler call while CPU 0 holds the baton. Its error is
+    // discarded, so the run itself must fail.
+    let scenario = |rogue: bool| {
+        move |cpu: &mut UnifiedCpu| {
+            let handle = cpu.scheduler().clone();
+            let tick = cpu.tick();
+            if rogue {
+                let refused = std::thread::spawn(move || handle.note(tick, "rogue"))
+                    .join()
+                    .unwrap();
+                assert!(matches!(refused, Err(SchedulerStop::ForeignRunner { .. })));
+            }
+            cpu.scheduler().note(tick, "cpu0")?;
+            cpu.yield_now()
+        }
+    };
+    let setup = |s: &fos_lab::cpu::scheduler::SchedulerHandle| {
+        s.schedule_timer(1, 1, |t, h| h.note(t, "timer-1"))
+    };
+
+    let control = explore_unified(1, 7, 8, setup, scenario(false)).unwrap();
+    assert_eq!(control.log.len(), 2);
+    let err = explore_unified(1, 7, 8, setup, scenario(true)).unwrap_err();
+    assert_eq!(
+        err,
+        SchedulerStop::ForeignRunner {
+            operation: "note",
+            holder: Some(EventKind::Cpu(0)),
+        }
+    );
+}
+
+#[test]
+fn mmu_break_before_make_fences_stale_tlb_and_parks_competing_fault() {
+    use fos_lab::cpu::mmu::{
+        Asid, MAX_STORE_BUFFER, MmuError, MmuModel, Perms, PhysFrame, VirtPage,
+    };
+
+    let mut mmu = MmuModel::new(3);
+    let asid = Asid(1);
+    let page = VirtPage(4);
+    let old_frame = PhysFrame(10);
+    let new_frame = PhysFrame(20);
+
+    // W^X must be rejected before any mapping is published.
+    assert_eq!(
+        mmu.map_initial(
+            asid,
+            page,
+            old_frame,
+            Perms {
+                read: true,
+                write: true,
+                exec: true,
+            }
+        ),
+        Err(MmuError::WriteExecuteViolation { asid, page })
+    );
+
+    mmu.map_initial(asid, page, old_frame, Perms::RW).unwrap();
+    // Both core 0 and core 1 cache the writable translation.
+    assert_eq!(mmu.read_user(0, asid, page, 0), Ok(0));
+    mmu.write_user(1, asid, page, 0, 0xAB).unwrap();
+    // Same-core store-buffer forwarding sees 0xAB; remote core 0 still sees 0x00 until drain.
+    assert_eq!(mmu.read_user(1, asid, page, 0), Ok(0xAB));
+    assert_eq!(mmu.read_user(0, asid, page, 0), Ok(0x00));
+    assert_eq!(mmu.pending_stores(1), 1);
+
+    // Break phase writes Invalid descriptor; fresh core 2 parks cleanly on competing fault.
+    let ticket = mmu.bbm_begin(asid, page, &[0, 1]).unwrap();
+    assert_eq!(
+        mmu.read_user(2, asid, page, 0),
+        Err(MmuError::ParkedOnInvalidDescriptor {
+            core: 2,
+            asid,
+            page,
+        })
+    );
+    assert_eq!(mmu.parked_faults(2), &[(asid, page)]);
+
+    // Core 0 acknowledges, while core 1 delays its remote shootdown ack.
+    mmu.ack_shootdown(0, ticket).unwrap();
+    assert_eq!(
+        mmu.bbm_publish_replacement(ticket, new_frame, Perms::RW),
+        Err(MmuError::PrematurePublication {
+            ticket_id: ticket,
+            unacked_cores: vec![1],
+        })
+    );
+
+    // Once core 1 drains its store buffer and invalidates its TLB, replacement publishes cleanly.
+    mmu.ack_shootdown(1, ticket).unwrap();
+    assert_eq!(mmu.pending_stores(1), 0);
+    assert_eq!(mmu.read_phys(old_frame, 0), Some(0xAB));
+    mmu.bbm_publish_replacement(ticket, new_frame, Perms::RW)
+        .unwrap();
+
+    // Publication releases the parked fault, which then retries against the
+    // replacement; core 1 also observes it (fresh zeroed frame).
+    assert_eq!(mmu.parked_faults(2), &[]);
+    assert_eq!(mmu.read_user(2, asid, page, 0), Ok(0x00));
+    assert_eq!(mmu.read_user(1, asid, page, 0), Ok(0x00));
+
+    // Bounded store buffer enforces its capacity ceiling.
+    for i in 0..MAX_STORE_BUFFER {
+        mmu.write_user(2, asid, page, i, i as u8).unwrap();
+    }
+    assert_eq!(
+        mmu.write_user(2, asid, page, 0, 0xFF),
+        Err(MmuError::StoreBufferFull { core: 2 })
+    );
+}
+
+#[test]
+fn mmu_premature_publication_mutant_catches_stale_translation_at_access() {
+    use fos_lab::cpu::mmu::{Asid, MmuError, MmuModel, Perms, PhysFrame, VirtPage};
+
+    let mut mmu = MmuModel::new(2);
+    let asid = Asid(7);
+    let page = VirtPage(2);
+    let old_frame = PhysFrame(100);
+    let new_frame = PhysFrame(200);
+
+    let g1 = mmu.map_initial(asid, page, old_frame, Perms::RW).unwrap();
+    // Core 1 caches the writable translation and buffers one write before BBM.
+    mmu.write_user(1, asid, page, 3, 0x42).unwrap();
+    let ticket = mmu.bbm_begin(asid, page, &[0, 1]).unwrap();
+    mmu.ack_shootdown(0, ticket).unwrap();
+
+    // Mutant publishes replacement and reassigns old_frame WITHOUT core 1's shootdown ack.
+    mmu.premature_publish_mutant(ticket, new_frame, Perms::RW)
+        .unwrap();
+
+    // Checking interpreter catches core 1's stale translation IMMEDIATELY at the access (FOS-INV-27).
+    let access_err = mmu.write_user(1, asid, page, 4, 0x99).unwrap_err();
+    assert!(
+        matches!(
+            access_err,
+            MmuError::StaleTranslationAccess {
+                core: 1,
+                frame,
+                cached_gen,
+                ..
+            } if frame == old_frame && cached_gen == g1
+        ),
+        "expected immediate stale-translation detection on access, got {access_err:?}"
+    );
+
+    // Draining core 1's pre-existing buffered write against the reassigned frame also faults immediately.
+    let drain_err = mmu.drain_one_store(1).unwrap_err();
+    assert!(
+        matches!(
+            drain_err,
+            MmuError::StaleTranslationAccess {
+                core: 1,
+                frame,
+                cached_gen,
+                ..
+            } if frame == old_frame && cached_gen == g1
+        ),
+        "expected stale-translation detection on buffered store drain, got {drain_err:?}"
+    );
+}
+
+#[test]
+fn irq_nested_yield_site_saves_state_delivers_deferred_and_catches_reentrant_lock() {
+    use fos_lab::cpu::locking::{Guard, Violation};
+    use std::sync::Mutex;
+
+    let delivered_order = Mutex::new(Vec::new());
+    run(1, &[0, 0], |cpu| {
+        cpu.enter(Guard::PageTable(1))?;
+        let ran = cpu.yield_with_irq(Some(Irq(2)), |cpu| {
+            delivered_order.lock().unwrap().push("irq2-enter");
+            // Higher-priority IRQ nests synchronously on the same stack.
+            assert!(cpu.post_irq(Irq(5), |cpu| {
+                delivered_order.lock().unwrap().push("irq5");
+                cpu.mask(true);
+                // Masked IRQ is deferred rather than lost or delivered early.
+                assert!(!cpu.post_irq(Irq(4), |_| unreachable!())?);
+                assert_eq!(cpu.deferred_irqs(), &[4]);
+                Ok(())
+            })?);
+            // Mask state must be restored to false upon returning from Irq(5) to Irq(2).
+            assert!(!cpu.is_masked());
+            assert_eq!(cpu.active_interrupt(), Some(Irq(2)));
+            // Deferred Irq(4) has higher priority than active Irq(2) and is now eligible!
+            let drained = cpu.drain_deferred(|_, prio| {
+                assert_eq!(prio, 4);
+                delivered_order.lock().unwrap().push("irq4-deferred");
+                Ok(())
+            })?;
+            assert_eq!(drained, 1);
+
+            // The handler re-enters the interrupt-unsafe PageTable(1) that the
+            // interrupted code holds: a deterministic diagnostic, not a hang.
+            assert_eq!(
+                cpu.enter(Guard::PageTable(1)),
+                Err(Stop::Lock(Violation::Context(Guard::PageTable(1))))
+            );
+            delivered_order.lock().unwrap().push("irq2-exit");
+            Ok(())
+        })?;
+        assert!(ran);
+        assert_eq!(cpu.active_interrupt(), None);
+        assert!(!cpu.is_masked());
+
+        // Mask before posting Irq(3), verify deferred, then unmask and prove deferred delivery.
+        cpu.mask(true);
+        assert!(!cpu.post_irq(Irq(3), |_| unreachable!())?);
+        assert_eq!(cpu.deferred_irqs(), &[3]);
+        cpu.mask(false);
+        let drained_base = cpu.drain_deferred(|_, prio| {
+            assert_eq!(prio, 3);
+            delivered_order.lock().unwrap().push("irq3-after-unmask");
+            Ok(())
+        })?;
+        assert_eq!(drained_base, 1);
+        cpu.leave(Guard::PageTable(1))?;
+
+        let trace = cpu.irq_trace();
+        assert_eq!(trace.len(), 4);
+        assert_eq!(trace[0].request, Irq(2));
+        assert_eq!(trace[0].interrupted, None);
+        assert_eq!(trace[0].held_guards, 1);
+        assert_eq!(trace[1].request, Irq(5));
+        assert_eq!(trace[1].interrupted, Some(Irq(2)));
+        assert!(!trace[1].saved_masked);
+        assert_eq!(trace[2].request, Irq(4));
+        assert_eq!(trace[2].interrupted, Some(Irq(2)));
+        assert_eq!(trace[3].request, Irq(3));
+        assert_eq!(trace[3].interrupted, None);
+        Ok(())
+    })
+    .unwrap();
+
+    assert_eq!(
+        *delivered_order.lock().unwrap(),
+        vec![
+            "irq2-enter",
+            "irq5",
+            "irq4-deferred",
+            "irq2-exit",
+            "irq3-after-unmask"
+        ]
+    );
+}
+
+#[test]
+fn dpor_conflict_reduction_and_hostile_copy_boundary_double_fetch() {
+    use fos_lab::cpu::dpor::{
+        AccessMode, CopyFaultPlan, CopyViolation, OrderingKind, SharedUserBuffer, StepSpec,
+        compare_exhaustive_vs_dpor, copy_double_fetch, copy_snapshot_once, find_double_fetch,
+    };
+
+    // 1. Disjoint reads admit DPOR reduction with identical outcome set.
+    let r0 = [
+        StepSpec {
+            actor: 0,
+            object: 1,
+            incarnation: 1,
+            start: 0,
+            len: 4,
+            mode: AccessMode::Read,
+            ordering: OrderingKind::Relaxed,
+            write_byte: None,
+        },
+        StepSpec {
+            actor: 0,
+            object: 1,
+            incarnation: 1,
+            start: 0,
+            len: 4,
+            mode: AccessMode::Write,
+            ordering: OrderingKind::Release,
+            write_byte: Some(0x11),
+        },
+    ];
+    let r1 = [StepSpec {
+        actor: 1,
+        object: 1,
+        incarnation: 1,
+        start: 4,
+        len: 4,
+        mode: AccessMode::Write,
+        ordering: OrderingKind::Release,
+        write_byte: Some(0x22),
+    }];
+    let disjoint = compare_exhaustive_vs_dpor(&r0, &r1, &[0; 8]);
+    assert_eq!(disjoint.exhaustive_schedules.len(), 3);
+    assert_eq!(disjoint.reduced_schedules.len(), 1);
+    assert_eq!(disjoint.reduced_outcomes, disjoint.exhaustive_outcomes);
+
+    // 2. Overlapping writes retain BOTH conflicting schedules.
+    let w0 = [StepSpec {
+        actor: 0,
+        object: 1,
+        incarnation: 1,
+        start: 0,
+        len: 4,
+        mode: AccessMode::Write,
+        ordering: OrderingKind::Release,
+        write_byte: Some(0xAA),
+    }];
+    let w1 = [StepSpec {
+        actor: 1,
+        object: 1,
+        incarnation: 1,
+        start: 2,
+        len: 4,
+        mode: AccessMode::Write,
+        ordering: OrderingKind::Release,
+        write_byte: Some(0xBB),
+    }];
+    let overlap = compare_exhaustive_vs_dpor(&w0, &w1, &[0; 8]);
+    assert_eq!(overlap.exhaustive_schedules.len(), 2);
+    assert_eq!(overlap.reduced_schedules.len(), 2);
+    assert_eq!(overlap.reduced_outcomes.len(), 2);
+
+    // 3. UnknownAlias conservatively retains both schedules.
+    let u0 = [StepSpec {
+        actor: 0,
+        object: 1,
+        incarnation: 1,
+        start: 0,
+        len: 4,
+        mode: AccessMode::UnknownAlias,
+        ordering: OrderingKind::Relaxed,
+        write_byte: None,
+    }];
+    let u1 = [StepSpec {
+        actor: 1,
+        object: 2,
+        incarnation: 1,
+        start: 0,
+        len: 4,
+        mode: AccessMode::Read,
+        ordering: OrderingKind::Relaxed,
+        write_byte: None,
+    }];
+    let alias = compare_exhaustive_vs_dpor(&u0, &u1, &[0; 8]);
+    assert_eq!(alias.reduced_schedules.len(), 2);
+
+    // 4. A hostile writer changes the shared length at each yield point in turn.
+    // Oracle, independent of either subject: a copy never exceeds `MAX`, and a
+    // rejected length is the one the writer installed.
+    const MAX: usize = 8;
+    let mut initial = vec![0u8; 40];
+    initial[0..4].copy_from_slice(&4u32.to_le_bytes());
+    initial[4..8].copy_from_slice(b"good");
+    let plan = |at_yield| CopyFaultPlan {
+        at_yield,
+        target_offset: 0,
+        replacement_bytes: 32u32.to_le_bytes().to_vec(),
+    };
+    type Subject = fn(&mut SharedUserBuffer, usize) -> Result<Vec<u8>, CopyViolation>;
+    let run = |subject: Subject, fault| {
+        let mut shared = SharedUserBuffer::new(9, 1, initial.clone(), fault);
+        let out = subject(&mut shared, MAX);
+        (out, find_double_fetch(shared.trace()), shared.trace().len())
+    };
+    let rejected = Err(CopyViolation::LengthExceedsBound {
+        observed_len: 32,
+        max_len: MAX,
+    });
+
+    let mut witnesses = Vec::new();
+    for at in 0..3 {
+        let (out, found, _) = run(copy_double_fetch, Some(plan(at)));
+        let overflowed = out.as_ref().is_ok_and(|bytes| bytes.len() > MAX);
+        assert!(out == rejected || out == Ok(b"good".to_vec()) || overflowed);
+        // The checker flags exactly the schedules whose copy broke the bound.
+        assert_eq!(found.is_some(), overflowed, "yield {at}: {out:?} {found:?}");
+        witnesses.extend(found.map(|f| (at, f)));
+
+        let (out, found, _) = run(copy_snapshot_once, Some(plan(at)));
+        assert!(
+            out == rejected || out == Ok(b"good".to_vec()),
+            "yield {at}: {out:?}"
+        );
+        assert_eq!(found, None);
+    }
+    // Only the write between validation and the second fetch breaks the copy.
+    let [(at, witness)] = witnesses[..] else {
+        panic!("expected one double-fetch witness, got {witnesses:?}");
+    };
+    assert_eq!(at, 1);
+    let [validation, mutation, refetch] = witness.schedule();
+    assert_eq!(
+        (validation.mode, mutation.mode, refetch.mode),
+        (AccessMode::Read, AccessMode::Write, AccessMode::Read)
+    );
+    assert_eq!((validation.actor, mutation.actor, refetch.actor), (0, 1, 0));
+    let (_, _, full_len) = run(copy_double_fetch, Some(plan(at)));
+    assert!(
+        witness.schedule().len() < full_len,
+        "schedule was not minimized"
+    );
+
+    // The minimized schedule reproduces from a clean fixture, and vanishes
+    // without the hostile write.
+    assert_eq!(run(copy_double_fetch, Some(plan(at))).1, Some(witness));
+    assert_eq!(
+        run(copy_double_fetch, None),
+        (Ok(b"good".to_vec()), None, 3)
+    );
+}
+
+#[test]
+fn terminal_nmi_abandons_paired_carrier_without_running_drop() {
+    use std::process::Command;
+
+    use std::collections::BTreeMap;
+
+    // The supervisor runs each disposable process and judges its counted receipt.
+    let run = |mode: &str, holds: usize| -> BTreeMap<String, String> {
+        let out = Command::new(env!("CARGO_BIN_EXE_fos-lab"))
+            .args(["nmi-abandon", mode, &holds.to_string()])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let line = stdout.strip_suffix('\n').unwrap();
+        assert!(
+            !line.contains('\n'),
+            "{mode}: one receipt line expected, got {stdout:?}"
+        );
+        let fields: BTreeMap<_, _> = line
+            .strip_prefix("nmi-v1 ")
+            .unwrap()
+            .split(' ')
+            .map(|kv| kv.split_once('=').unwrap())
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+        assert_eq!(fields["holds"], holds.to_string());
+        fields
+    };
+    let count = |r: &BTreeMap<String, String>, k: &str| r[k].parse::<usize>().unwrap();
+    // Qualification for abandonment, judged outside the child: no destructor,
+    // one return to core and none to the component, every hold retired, the
+    // carrier left parked and nothing runnable.
+    let abandons_cleanly = |r: &BTreeMap<String, String>, holds: usize| {
+        count(r, "drops") == 0
+            && count(r, "core_resumes") == 1
+            && count(r, "component_returns") == 0
+            && count(r, "retired_holds") == holds
+            && count(r, "abandoned_carriers") == 1
+            && count(r, "runnable_carriers") == 0
+    };
+
+    for holds in [3, 5] {
+        // Ordinary-return control: the component resumes once and drops its sentinel once.
+        let normal = run("--control-normal", holds);
+        assert_eq!(
+            (count(&normal, "drops"), count(&normal, "core_resumes")),
+            (1, 0)
+        );
+        assert_eq!(count(&normal, "component_returns"), 1);
+        assert_eq!(count(&normal, "retired_holds"), holds);
+        assert_eq!(count(&normal, "abandoned_carriers"), 0);
+        assert!(!abandons_cleanly(&normal, holds));
+
+        let nmi = run("--terminal-nmi", holds);
+        assert!(
+            abandons_cleanly(&nmi, holds),
+            "terminal NMI receipt {nmi:?}"
+        );
+
+        // Seeded defect: the core resumes the abandoned stack after taking over.
+        let mutant = run("--unwind-mutant", holds);
+        assert_eq!(count(&mutant, "drops"), 1);
+        assert_eq!(count(&mutant, "component_returns"), 1);
+        assert!(
+            !abandons_cleanly(&mutant, holds),
+            "mutant must be rejected: {mutant:?}"
+        );
+    }
+}
+
+#[test]
+fn replay_rejects_dropped_duplicated_reordered_and_foreign_seed_events() {
+    use fos_lab::cpu::scheduler::{
+        Decision, EventKind, EventOutcome, SchedulerStop, explore_unified, replay_unified,
+    };
+
+    let setup = |sched: &fos_lab::cpu::scheduler::SchedulerHandle| {
+        sched.schedule_timer(1, 20, |t, h| h.note(t, "t1"))?;
+        sched.schedule_timer(2, 20, |t, h| h.note(t, "t2"))?;
+        sched.schedule_io(1, 20, |t, h| {
+            h.note(t, "io1")?;
+            h.wake_cpu(0, t)?;
+            Ok(())
+        })
+    };
+    let work = |cpu: &mut fos_lab::cpu::scheduler::UnifiedCpu| {
+        cpu.park()?;
+        cpu.scheduler().note(cpu.tick(), "cpu0-done")?;
+        Ok(())
+    };
+
+    let good = explore_unified(1, 3, 16, setup, work).unwrap();
+    assert_eq!(
+        replay_unified(1, &good.decisions, setup, work),
+        Ok(good.clone())
+    );
+
+    // 1. Drop an interior event -> rejected at that index.
+    let mut dropped = good.decisions.clone();
+    dropped.remove(2);
+    let err_drop = replay_unified(1, &dropped, setup, work).unwrap_err();
+    assert!(matches!(
+        err_drop,
+        SchedulerStop::ReplayMismatch { step: 2, .. }
+    ));
+
+    // 2. Drop the final event -> rejected as truncated at the terminal index.
+    let mut truncated = good.decisions.clone();
+    truncated.pop();
+    let last_idx = truncated.len();
+    let err_trunc = replay_unified(1, &truncated, setup, work).unwrap_err();
+    assert!(matches!(
+        err_trunc,
+        SchedulerStop::ReplayMismatch { step, .. } if step == last_idx
+    ));
+
+    // 3. Duplicate step 1 at step 2 -> rejected at step 2.
+    let mut duplicated = good.decisions.clone();
+    let mut dup = duplicated[1];
+    dup.step = 2;
+    duplicated.insert(2, dup);
+    let err_dup = replay_unified(1, &duplicated, setup, work).unwrap_err();
+    assert!(matches!(
+        err_dup,
+        SchedulerStop::ReplayMismatch { step: 2, .. }
+    ));
+
+    // 4. Reorder steps 1 and 2 -> rejected at step 1.
+    let mut reordered = good.decisions.clone();
+    reordered.swap(1, 2);
+    reordered[1].step = 1;
+    reordered[2].step = 2;
+    let err_reord = replay_unified(1, &reordered, setup, work).unwrap_err();
+    assert!(matches!(
+        err_reord,
+        SchedulerStop::ReplayMismatch { step: 1, .. }
+    ));
+
+    // 5. Splice a foreign event from another seed between valid events -> rejected at splice index.
+    let mut foreign = good.decisions.clone();
+    foreign.insert(
+        2,
+        Decision {
+            step: 2,
+            tick: good.decisions[2].tick,
+            eligible_count: good.decisions[2].eligible_count,
+            chosen: EventKind::TaskWake(777),
+            outcome: EventOutcome::TaskWoken,
+        },
+    );
+    let err_foreign = replay_unified(1, &foreign, setup, work).unwrap_err();
+    assert!(matches!(
+        err_foreign,
+        SchedulerStop::ReplayMismatch { step: 2, .. }
+    ));
+}
