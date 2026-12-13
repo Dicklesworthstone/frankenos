@@ -21,14 +21,22 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::analysis::{AnalysisReport, json_escape};
+use std::collections::BTreeSet;
+
+use crate::analysis::{AnalysisReport, TraceEvent, json_escape};
+use crate::json;
 use crate::sha256::{Sha256, digest_hex};
-use crate::{GateConfig, GateUnavailable, ScratchGuard, create_scratch_dir, query_compiler_version};
+use crate::{
+    GateConfig, GateUnavailable, ScratchGuard, create_scratch_dir, query_compiler_version,
+};
 
 /// First meaningful line of every harness spec.
 pub const SPEC_HEADER: &str = "fos-genmc-harness = 1";
 /// Record schema written by [`HarnessRecord::to_json_line`].
-pub const RECORD_SCHEMA: u32 = 1;
+/// 2: records carry the GenMC/MIR trace comparison and digest every result field.
+pub const RECORD_SCHEMA: u32 = 2;
+/// Largest GenMC transcript read; every explored graph is printed.
+const MAX_GENMC_OUTPUT: u64 = 64 * 1024 * 1024;
 pub const MAX_THREADS: usize = 4;
 pub const MAX_UNROLL: u32 = 16;
 pub const GENMC_TIMEOUT: Duration = Duration::from_secs(600);
@@ -232,7 +240,11 @@ pub struct Harness {
 }
 
 /// Emit the harness text. Output depends only on the spec and subject bytes.
-pub fn emit_harness(spec: &HarnessSpec, spec_raw: &str, subject: &str) -> Result<Harness, SpecError> {
+pub fn emit_harness(
+    spec: &HarnessSpec,
+    spec_raw: &str,
+    subject: &str,
+) -> Result<Harness, SpecError> {
     if subject.contains("#![") {
         return Err(spec_err("SubjectInnerAttribute", 0));
     }
@@ -286,7 +298,10 @@ pub fn emit_harness(spec: &HarnessSpec, spec_raw: &str, subject: &str) -> Result
     );
     t.push_str("    }\n}\n");
     for (i, call) in spec.threads.iter().enumerate() {
-        let _ = write!(t, "\nfn fos_genmc_thread_{i}() {{\n    let _ = {call};\n}}\n");
+        let _ = write!(
+            t,
+            "\nfn fos_genmc_thread_{i}() {{\n    let _ = {call};\n}}\n"
+        );
     }
     t.push_str("\nfn main() {\n");
     for i in 0..spec.threads.len() {
@@ -349,7 +364,12 @@ pub fn parse_genmc_version(out: &str) -> Option<(String, String, String)> {
 
 /// Parse `rustc -vV`: `(release line without "rustc ", llvm)`.
 pub fn parse_rustc_version(out: &str) -> Option<(String, String)> {
-    let release = out.lines().next()?.strip_prefix("rustc ")?.trim().to_owned();
+    let release = out
+        .lines()
+        .next()?
+        .strip_prefix("rustc ")?
+        .trim()
+        .to_owned();
     let llvm = out
         .lines()
         .find_map(|l| l.strip_prefix("LLVM version: "))?
@@ -370,7 +390,9 @@ pub fn check_kit(kit: &GenmcKit, v: &ToolVersions) -> Result<(), GateUnavailable
             reason: reason.to_owned(),
         })
     };
-    if llvm_major(&v.genmc_llvm).is_empty() || llvm_major(&v.genmc_llvm) != llvm_major(&v.proof_llvm) {
+    if llvm_major(&v.genmc_llvm).is_empty()
+        || llvm_major(&v.genmc_llvm) != llvm_major(&v.proof_llvm)
+    {
         return refuse("ProofLlvmMismatch");
     }
     if let Some(pin) = &kit.genmc_pin
@@ -388,9 +410,12 @@ pub fn check_kit(kit: &GenmcKit, v: &ToolVersions) -> Result<(), GateUnavailable
 
 pub fn probe_kit(kit: &GenmcKit) -> Result<ToolVersions, GateUnavailable> {
     let run = |bin: &Path, arg: &str, missing: &str| -> Result<String, GateUnavailable> {
-        let out = Command::new(bin).arg(arg).output().map_err(|_| GateUnavailable {
-            reason: missing.to_owned(),
-        })?;
+        let out = Command::new(bin)
+            .arg(arg)
+            .output()
+            .map_err(|_| GateUnavailable {
+                reason: missing.to_owned(),
+            })?;
         if !out.status.success() {
             return Err(GateUnavailable {
                 reason: missing.to_owned(),
@@ -499,6 +524,13 @@ pub enum Verdict {
         events: Vec<GraphEvent>,
         executions: u64,
     },
+    /// GenMC found no error, but it performed memory accesses the subject's
+    /// MIR trace export does not declare: the clean result is about other
+    /// code, or the export is incomplete. Never a pass.
+    TraceDivergence {
+        executions: u64,
+        divergent: Vec<String>,
+    },
     /// Missing model support or an incomplete or foreign result: never a pass.
     Uncovered { reason: String },
 }
@@ -508,6 +540,7 @@ impl Verdict {
         match self {
             Self::BoundedClean { .. } => "bounded-clean",
             Self::Violation { .. } => "violation",
+            Self::TraceDivergence { .. } => "trace-divergence",
             Self::Uncovered { .. } => "uncovered",
         }
     }
@@ -517,6 +550,117 @@ impl Verdict {
             reason: reason.to_owned(),
         }
     }
+}
+
+/// The graph GenMC prints with its error: the lines from `Error:` to the
+/// first blank line. Graphs of earlier executions are not part of it.
+fn error_graph(output: &str) -> &str {
+    let mut offset = 0;
+    for line in output.split_inclusive('\n') {
+        if line.trim_start().starts_with("Error: ") {
+            let section = &output[offset..];
+            let end = section.find("\n\n").unwrap_or(section.len());
+            return &section[..end];
+        }
+        offset += line.len();
+    }
+    ""
+}
+
+/// GenMC labels that are not memory accesses.
+const CONTROL_EVENTS: [&str; 3] = ["THREAD_CREATE", "THREAD_END", "ERROR"];
+
+/// GenMC's ordering suffixes, which the G1 orderings map onto.
+const GENMC_ORDERS: [&str; 5] = ["rlx", "acq", "rel", "ar", "sc"];
+
+/// The G1 trace kind and GenMC ordering suffix of a GenMC memory label:
+/// `R`/`W` loads and stores, `UR`/`UW` read-modify-writes, `CR`/`CW`
+/// compare-exchanges (G1 counts both as `AtomicRmw`), `F` fences.
+fn genmc_access(label: &str) -> Option<(&'static str, &str)> {
+    const PREFIXES: [(&str, &str); 7] = [
+        ("UR", "AtomicRmw"),
+        ("UW", "AtomicRmw"),
+        ("CR", "AtomicRmw"),
+        ("CW", "AtomicRmw"),
+        ("R", "AtomicLoad"),
+        ("W", "AtomicStore"),
+        ("F", "AtomicFence"),
+    ];
+    PREFIXES.iter().find_map(|(prefix, kind)| {
+        let suffix = label.strip_prefix(prefix)?;
+        (!suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_lowercase()))
+            .then_some((*kind, suffix))
+    })
+}
+
+/// GenMC's suffix for a G1 ordering; `None` (any ordering) for `Opaque` or
+/// an ordering G1 could not resolve.
+fn genmc_order(ordering: &str) -> Option<&'static str> {
+    match ordering {
+        "Relaxed" => Some("rlx"),
+        "Acquire" => Some("acq"),
+        "Release" => Some("rel"),
+        "AcqRel" => Some("ar"),
+        "SeqCst" => Some("sc"),
+        _ => None,
+    }
+}
+
+/// GenMC's explored traces against the subject's G1 MIR trace export.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TraceComparison {
+    /// GenMC memory labels a MIR trace event explains.
+    pub matched: Vec<String>,
+    /// GenMC memory labels no MIR trace event explains.
+    pub divergent: Vec<String>,
+    /// MIR trace events (`kind/ordering`) no explored execution performed.
+    pub unexercised: Vec<String>,
+    /// GenMC labels with no MIR counterpart to compare (non-atomic or unknown).
+    pub uncompared: Vec<String>,
+}
+
+/// Compare every label GenMC printed (all explored graphs and the error
+/// graph) with the subject's MIR trace events, by access kind and ordering.
+/// Per subject, not per thread.
+pub fn compare_traces(events: &[GraphEvent], mir: &[TraceEvent]) -> TraceComparison {
+    let observed: BTreeSet<&str> = events.iter().map(|e| e.kind.as_str()).collect();
+    let declared: BTreeSet<(&str, &str)> = mir
+        .iter()
+        .filter(|t| {
+            matches!(
+                t.kind.as_str(),
+                "AtomicLoad" | "AtomicStore" | "AtomicRmw" | "AtomicFence"
+            )
+        })
+        .map(|t| (t.kind.as_str(), t.ordering.as_str()))
+        .collect();
+    let explains = |kind: &str, ordering: &str, label: &str| {
+        genmc_access(label).is_some_and(|(k, suffix)| {
+            k == kind && genmc_order(ordering).is_none_or(|o| o == suffix)
+        })
+    };
+    let mut out = TraceComparison::default();
+    for label in &observed {
+        if CONTROL_EVENTS.contains(label) {
+            continue;
+        }
+        match genmc_access(label) {
+            Some((_, suffix)) if GENMC_ORDERS.contains(&suffix) => {
+                if declared.iter().any(|(k, o)| explains(k, o, label)) {
+                    out.matched.push((*label).to_owned());
+                } else {
+                    out.divergent.push((*label).to_owned());
+                }
+            }
+            _ => out.uncompared.push((*label).to_owned()),
+        }
+    }
+    for (kind, ordering) in &declared {
+        if !observed.iter().any(|label| explains(kind, ordering, label)) {
+            out.unexercised.push(format!("{kind}/{ordering}"));
+        }
+    }
+    out
 }
 
 fn count_after(output: &str, prefix: &str) -> Option<u64> {
@@ -531,7 +675,10 @@ pub fn classify(exit: Option<i32>, output: &str, label: &str) -> Verdict {
     const UNSUPPORTED: [(&str, &str); 5] = [
         ("INTERNAL FAILURE", "GenmcInternalFailure"),
         ("LLVM ERROR", "UnsupportedLlvmConstruct"),
-        ("Tried to execute an unknown external function", "UnknownExternalFunction"),
+        (
+            "Tried to execute an unknown external function",
+            "UnknownExternalFunction",
+        ),
         ("'rustc' failed", "ProofCompileFailed"),
         ("'cargo build' failed", "ProofCompileFailed"),
     ];
@@ -540,7 +687,9 @@ pub fn classify(exit: Option<i32>, output: &str, label: &str) -> Verdict {
             return Verdict::uncovered(reason);
         }
     }
-    let clean = output.lines().any(|l| l.trim() == "No errors were detected.");
+    let clean = output
+        .lines()
+        .any(|l| l.trim() == "No errors were detected.");
     let error = output
         .lines()
         .find_map(|l| l.trim().strip_prefix("Error: "))
@@ -568,7 +717,7 @@ pub fn classify(exit: Option<i32>, output: &str, label: &str) -> Verdict {
             {
                 return Verdict::uncovered("ForeignAssertion");
             }
-            let events = parse_graph(output);
+            let events = parse_graph(error_graph(output));
             let errors: Vec<&GraphEvent> = events.iter().filter(|e| e.kind == "ERROR").collect();
             let [err] = errors.as_slice() else {
                 return Verdict::uncovered("MissingErrorEvent");
@@ -660,14 +809,21 @@ pub struct HarnessRecord {
     pub harness_sha256: String,
     pub ir_sha256: String,
     pub intrinsics: Vec<String>,
+    pub trace: TraceComparison,
     pub warnings: Vec<String>,
+    /// Error lines from the run, so an uncovered verdict carries its cause.
+    /// Informational: not part of [`HarnessRecord::digest`].
+    pub diagnostics: Vec<String>,
     pub tools: ToolVersions,
 }
 
 impl HarnessRecord {
     fn verdict_fields(&self) -> String {
         match &self.verdict {
-            Verdict::BoundedClean { executions, blocked } => {
+            Verdict::BoundedClean {
+                executions,
+                blocked,
+            } => {
                 format!("executions={executions} blocked={blocked}")
             }
             Verdict::Violation {
@@ -685,6 +841,10 @@ impl HarnessRecord {
                     error_event.0, error_event.1
                 )
             }
+            Verdict::TraceDivergence {
+                executions,
+                divergent,
+            } => format!("executions={executions} divergent={}", divergent.join(",")),
             Verdict::Uncovered { reason } => format!("reason={reason}"),
         }
     }
@@ -711,6 +871,19 @@ impl HarnessRecord {
         h.update_len_prefixed("intrinsics", self.intrinsics.join(",").as_bytes());
         h.update_len_prefixed("verdict", self.verdict.name().as_bytes());
         h.update_len_prefixed("result", self.verdict_fields().as_bytes());
+        let lists: [(&str, &[String]); 5] = [
+            ("trace_divergent", &self.trace.divergent),
+            ("trace_matched", &self.trace.matched),
+            ("trace_unexercised", &self.trace.unexercised),
+            ("trace_uncompared", &self.trace.uncompared),
+            ("warnings", &self.warnings),
+        ];
+        for (name, items) in lists {
+            h.update_len_prefixed(name, items.len().to_string().as_bytes());
+            for item in items {
+                h.update_len_prefixed(name, item.as_bytes());
+            }
+        }
         h.finalize_hex()
     }
 
@@ -723,9 +896,10 @@ impl HarnessRecord {
                 .join(",")
         };
         format!(
-            "{{\"case\":\"{}\",\"compiler\":\"{}\",\"coverage\":\"bounded\",\"digest\":\"{}\",\"genmc\":\"{} {}\",\"genmc_llvm\":\"{}\",\"harness_sha256\":\"{}\",\"intrinsics\":[{}],\"ir_sha256\":\"{}\",\"model\":\"{}\",\"proof_llvm\":\"{}\",\"proof_rustc\":\"{}\",\"result\":\"{}\",\"schema\":{RECORD_SCHEMA},\"spec_sha256\":\"{}\",\"subject_receipt\":\"{}\",\"subject_sha256\":\"{}\",\"threads\":{},\"unroll\":{},\"verdict\":\"{}\",\"warnings\":[{}]}}",
+            "{{\"case\":\"{}\",\"compiler\":\"{}\",\"coverage\":\"bounded\",\"diagnostics\":[{}],\"digest\":\"{}\",\"genmc\":\"{} {}\",\"genmc_llvm\":\"{}\",\"harness_sha256\":\"{}\",\"intrinsics\":[{}],\"ir_sha256\":\"{}\",\"model\":\"{}\",\"proof_llvm\":\"{}\",\"proof_rustc\":\"{}\",\"result\":\"{}\",\"schema\":{RECORD_SCHEMA},\"spec_sha256\":\"{}\",\"subject_receipt\":\"{}\",\"subject_sha256\":\"{}\",\"threads\":{},\"trace_divergent\":[{}],\"trace_matched\":[{}],\"trace_uncompared\":[{}],\"trace_unexercised\":[{}],\"unroll\":{},\"verdict\":\"{}\",\"warnings\":[{}]}}",
             json_escape(&self.case),
             json_escape(&self.compiler),
+            list(&self.diagnostics),
             self.digest(),
             json_escape(&self.tools.genmc_version),
             json_escape(&self.tools.genmc_commit),
@@ -741,6 +915,10 @@ impl HarnessRecord {
             json_escape(&self.subject_receipt),
             self.subject_sha256,
             self.threads,
+            list(&self.trace.divergent),
+            list(&self.trace.matched),
+            list(&self.trace.uncompared),
+            list(&self.trace.unexercised),
             self.unroll,
             self.verdict.name(),
             list(&self.warnings),
@@ -748,16 +926,141 @@ impl HarnessRecord {
     }
 }
 
-/// GenMC warnings, deduplicated in first-seen order.
-fn warnings(output: &str) -> Vec<String> {
+/// Stored-record fields a fresh run must reproduce, in the order a stale
+/// report names them: the record scheme, then the pinned compiler and the
+/// subject's MIR receipt, then the proof inputs and tools, then the result.
+/// `coverage` is constant and `diagnostics` only explains a result.
+pub const BOUND_FIELDS: [&str; 23] = [
+    "schema",
+    "compiler",
+    "subject_receipt",
+    "subject_sha256",
+    "case",
+    "spec_sha256",
+    "model",
+    "unroll",
+    "threads",
+    "harness_sha256",
+    "proof_rustc",
+    "proof_llvm",
+    "genmc",
+    "genmc_llvm",
+    "ir_sha256",
+    "intrinsics",
+    "verdict",
+    "result",
+    "trace_divergent",
+    "trace_matched",
+    "trace_unexercised",
+    "trace_uncompared",
+    "warnings",
+];
+
+/// A bound field of a stored record that a fresh run did not reproduce.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StaleField {
+    pub field: &'static str,
+    pub expected: String,
+    pub observed: String,
+}
+
+/// Compare a stored record (one line from `--genmc-record-out`) with a fresh
+/// run of the same harness. Empty means the stored record still holds;
+/// otherwise every changed bound field, in [`BOUND_FIELDS`] order. A stored
+/// record that matches every field but not its digest is reported as a
+/// `digest` change: this scheme did not produce it.
+pub fn stale_fields(stored: &str, fresh: &HarnessRecord) -> Result<Vec<StaleField>, &'static str> {
+    let stored = json::parse(stored.trim()).map_err(|_| "MalformedExpectedRecord")?;
+    if stored.as_obj().is_none() {
+        return Err("MalformedExpectedRecord");
+    }
+    let observed = json::parse(&fresh.to_json_line()).map_err(|_| "MalformedFreshRecord")?;
+    // A record from another scheme is stale as a whole, whatever it holds.
+    let (expected, now) = (stored.get("schema"), observed.get("schema"));
+    if let (Some(expected), Some(now)) = (expected, now)
+        && expected != now
+    {
+        return Ok(vec![StaleField {
+            field: "schema",
+            expected: render(expected),
+            observed: render(now),
+        }]);
+    }
+    let mut stale = Vec::new();
+    for field in BOUND_FIELDS {
+        let expected = stored.get(field).ok_or("IncompleteExpectedRecord")?;
+        let now = observed.get(field).ok_or("MalformedFreshRecord")?;
+        if expected != now {
+            stale.push(StaleField {
+                field,
+                expected: render(expected),
+                observed: render(now),
+            });
+        }
+    }
+    let expected = stored.get("digest").ok_or("IncompleteExpectedRecord")?;
+    let now = observed.get("digest").ok_or("MalformedFreshRecord")?;
+    if stale.is_empty() && expected != now {
+        stale.push(StaleField {
+            field: "digest",
+            expected: render(expected),
+            observed: render(now),
+        });
+    }
+    Ok(stale)
+}
+
+/// A printable token for a record value: control characters and spaces
+/// removed, at most 96 characters.
+fn render(value: &json::Value) -> String {
+    let text = match value {
+        json::Value::Str(s) => s.clone(),
+        json::Value::Int(n) => n.to_string(),
+        json::Value::Array(items) => items.iter().map(render).collect::<Vec<_>>().join(","),
+        other => format!("{other:?}"),
+    };
+    text.chars()
+        .map(|c| if c.is_whitespace() { '_' } else { c })
+        .filter(|c| !c.is_control())
+        .take(96)
+        .collect()
+}
+
+/// Distinct lines selected by `pick`, control characters removed, each cut to
+/// 160 characters and at most eight, in first-seen order.
+fn excerpt<'a>(output: &'a str, pick: impl Fn(&'a str) -> Option<&'a str>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for w in output.lines().filter_map(|l| l.trim().strip_prefix("WARNING: ")) {
-        let w = w.chars().filter(|c| !c.is_control()).take(160).collect::<String>();
-        if !out.contains(&w) {
-            out.push(w);
+    for line in output.lines().filter_map(|l| pick(l.trim())) {
+        let line = line
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(160)
+            .collect::<String>();
+        if out.len() < 8 && !out.contains(&line) {
+            out.push(line);
         }
     }
     out
+}
+
+/// GenMC warnings.
+fn warnings(output: &str) -> Vec<String> {
+    excerpt(output, |l| l.strip_prefix("WARNING: "))
+}
+
+/// The lines that explain an uncovered run: tool errors and refused builds.
+fn diagnostics(output: &str) -> Vec<String> {
+    const MARKS: [&str; 6] = [
+        "ERROR",
+        "error",
+        "INTERNAL FAILURE",
+        "LLVM ERROR",
+        "WARNING: '",
+        "[RCH]",
+    ];
+    excerpt(output, |l| {
+        MARKS.iter().any(|m| l.starts_with(m)).then_some(l)
+    })
 }
 
 /// Run GenMC on `harness` inside `scratch`. Output goes to files so a large
@@ -778,18 +1081,32 @@ fn run_genmc(
             .map_err(|_| fail("ScratchWriteFailed"))
     };
     write_new("harness.rs", &harness.text)?;
-    let log = File::create_new(scratch.join("genmc.out")).map_err(|_| fail("ScratchWriteFailed"))?;
+    let log =
+        File::create_new(scratch.join("genmc.out")).map_err(|_| fail("ScratchWriteFailed"))?;
     let log_err = log.try_clone().map_err(|_| fail("ScratchWriteFailed"))?;
 
     let mut child = Command::new(&kit.genmc_bin)
         .current_dir(scratch)
         .arg(spec.model.flag())
         .arg("--disable-estimation")
+        // Every explored graph, for the comparison with the MIR trace export.
+        .arg("--print-exec-graphs")
+        // Use the kit's prebuilt genmc-std: GenMC would otherwise run Cargo
+        // inside the shared kit on every call. A missing or stale build fails
+        // to compile or fails the IR provenance check.
+        .arg("--skip-genmc-std-build")
         .arg(format!("--unroll={}", spec.unroll))
         .arg("--output-llvm-before=harness.ll")
-        .args(["--", "-C", "debug-assertions=off", "--edition", "2024", "harness.rs"])
-        // genmc-std is built by Cargo: pin it to the proof toolchain and keep
-        // wrappers and redirected target directories out of the kit.
+        .args([
+            "--",
+            "-C",
+            "debug-assertions=off",
+            "--edition",
+            "2024",
+            "harness.rs",
+        ])
+        // If GenMC must build genmc-std, pin Cargo to the proof toolchain and
+        // keep wrappers and redirected target directories out of the kit.
         .env("RUSTC", &kit.proof_rustc)
         .env_remove("RUSTUP_TOOLCHAIN")
         .env_remove("RUSTC_WRAPPER")
@@ -818,9 +1135,20 @@ fn run_genmc(
             Err(_) => return Err(fail("GenmcWaitFailed")),
         }
     };
-    let output = fs::read(scratch.join("genmc.out")).map_err(|_| fail("GenmcOutputUnreadable"))?;
+    let log_path = scratch.join("genmc.out");
+    let size = fs::metadata(&log_path)
+        .map_err(|_| fail("GenmcOutputUnreadable"))?
+        .len();
+    if size > MAX_GENMC_OUTPUT {
+        return Err(fail("GenmcOutputTooLarge"));
+    }
+    let output = fs::read(&log_path).map_err(|_| fail("GenmcOutputUnreadable"))?;
     let ir = fs::read_to_string(scratch.join("harness.ll")).ok();
-    Ok((status.code(), String::from_utf8_lossy(&output).into_owned(), ir))
+    Ok((
+        status.code(),
+        String::from_utf8_lossy(&output).into_owned(),
+        ir,
+    ))
 }
 
 pub enum HarnessOutcome {
@@ -885,6 +1213,17 @@ pub fn run_harness(
     let (ir_sha256, intrinsics) = facts
         .map(|f| (f.sha256, f.intrinsics))
         .unwrap_or_else(|| ("none".to_owned(), Vec::new()));
+    // The independent traces must agree before a clean result binds to the
+    // subject's MIR receipt.
+    let trace = compare_traces(&parse_graph(&output), &report.trace_events);
+    if let Verdict::BoundedClean { executions, .. } = verdict
+        && !trace.divergent.is_empty()
+    {
+        verdict = Verdict::TraceDivergence {
+            executions,
+            divergent: trace.divergent.clone(),
+        };
+    }
     Ok(HarnessOutcome::Recorded(Box::new(HarnessRecord {
         case: spec.case.clone(),
         model: spec.model,
@@ -898,7 +1237,9 @@ pub fn run_harness(
         harness_sha256: harness.sha256,
         ir_sha256,
         intrinsics,
+        trace,
         warnings: warnings(&output),
+        diagnostics: diagnostics(&output),
         tools,
     })))
 }

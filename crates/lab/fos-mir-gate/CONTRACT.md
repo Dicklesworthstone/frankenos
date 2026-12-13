@@ -16,7 +16,8 @@ inspect post-expansion unsafe diagnostics and typed built MIR bodies.
 - **Provided interfaces:** Rust library (`fos_mir_gate`) and CLI binary
   (`fos-mir-gate`).
 - **Consumed interfaces:** Pinned `rustc` subprocess (`--force-warn unsafe-code
-  --error-format=json -Z mir-opt-level=0 -Z mir-include-spans=on -Z dump-mir=built`),
+  --error-format=json -Z mir-opt-level=0 -Z mir-include-spans=on -Z dump-mir=built
+  -Z trim-diagnostic-paths=false`, so every callee keeps its full path),
   `registries/unsafe-crates.toml`, `registries/unsafe_ledger.toml`, and optional
   explicit conservative opaque summaries TSV.
 - **Capabilities:** Read-only access to candidate source files and registries;
@@ -49,8 +50,67 @@ inspect post-expansion unsafe diagnostics and typed built MIR bodies.
   independent annotations (`--expected-annotations`);
   hashes source, normalized MIR, configuration, compiler version, dependency
   digest, proof-input digest, conflict ranges, and trace events into a
-  deterministic SHA-256 receipt invalidated on any change. G2 bounded GenMC
-  harness emission remains deferred to G2.
+  deterministic SHA-256 receipt invalidated on any change.
+- **G2 bounded GenMC harnesses (`fos-xhm`, `--genmc-spec`):** wrap a reduced
+  protocol subject in a deterministic driver (`thread` calls in GenMC threads,
+  `observe` and `check` on the main thread through GenMC's error hook), verify
+  the subject with the G0/G1 checks first, then have GenMC explore it under
+  RC11 or IMM with the spec's unroll bound. The JSON record binds the verdict to
+  the subject receipt, the pinned compiler, the exact checked IR (digest, its
+  `llvm.ident` producers and this harness's label), the GenMC and proof
+  toolchain versions, declared intrinsics, warnings and failure diagnostics.
+  Exit `0` is `bounded-clean` (never exhaustive), `1` a violation (with the
+  error event and the first divergent read) or a rejected subject, `2`
+  `uncovered`: unsupported constructs, a proof toolchain whose LLVM major
+  differs from GenMC's, pin drift, zero executions, inconsistent or foreign
+  output and missing or foreign IR never pass.
+- **G2 independent traces (`fos-rkwpa.2`):** GenMC prints every explored graph,
+  and each memory label it performed (`R`/`W`, `UR`/`UW` read-modify-write,
+  `CR`/`CW` compare-exchange, `F` fence; `rlx`/`acq`/`rel`/`ar`/`sc`) must be
+  explained by a G1 trace event of the subject with the same access kind and
+  ordering (`Opaque` explains any ordering of its kind). An unexplained label
+  turns a clean run into `trace-divergence` (exit `1`, `rule=TRACE_DIVERGENCE`).
+  This catches a GenMC result about other code than the MIR receipt binds:
+  GOV.09 compiles with rustc's default debug assertions, the harness without
+  them, so `cfg(debug_assertions)` code can differ. It also catches an
+  incomplete trace export. Declared accesses no explored execution performed
+  are recorded as `trace_unexercised`; non-atomic and unknown labels as
+  `trace_uncompared`. The comparison is per subject, not per thread.
+- **G2 stale records (`fos-k1w`, `--genmc-expected-record`):** rerun the harness
+  and compare a stored record field by field (`genmc::BOUND_FIELDS`, in order:
+  schema, compiler, subject receipt, then proof inputs, tools and the result).
+  Any change exits `1` with `rule=STALE_GENMC_RECORD` and the first stale field
+  with its stored and fresh values. A changed compiler or subject MIR is caught
+  through the compiler and the subject's GOV.09 receipt even when the harness,
+  IR and verdict are unchanged. A stored record whose fields match but whose
+  digest does not is stale as `digest`. A missing, oversized, malformed or
+  incomplete stored record, the flag without `--genmc-spec`, or an uncovered
+  fresh run exits `2`.
+
+## G2 GenMC kit
+
+GenMC and the proof toolchain are development tools outside the workspace's
+closed dependency universe; they never ship. The workspace nightly uses LLVM 23,
+which GenMC v0.20.0 (LLVM 19 to 22) cannot read, so the lane pins a separate
+proof toolchain whose LLVM major matches GenMC's (plan §29.11). The verified kit
+is GenMC v0.20.0 (`fab5bba`) built with Homebrew LLVM 21.1.8 and Rust 1.93.0
+(`254b59607`, LLVM 21.1.8):
+
+1. Clone `https://github.com/MPI-SWS/genmc` at `v0.20.0`. Its `RUST_DIR` expects
+   `lli/runtime-include/rust/genmc-std`; the crate sits one level lower, so link
+   `lli/runtime-include/rust/genmc-std -> rust/genmc-std`.
+2. `cmake -DCMAKE_BUILD_TYPE=RelWithDebInfo -DENABLE_RUST=ON
+   -DCMAKE_PREFIX_PATH="<llvm-21>/lib/cmake;<libffi>;<rust-1.93.0>/bin" -B build -S genmc`
+   then `cmake --build build`.
+3. Build `genmc-std` once with the proof `rustc`, without Cargo (the lane runs
+   GenMC with `--skip-genmc-std-build`):
+   `rustc --edition 2021 --crate-type lib --crate-name genmc_std -C opt-level=0
+   -C debuginfo=2 --emit=llvm-bc=<std>/target/debug/deps/genmc_std.bc,link=<std>/target/debug/libgenmc_std.rlib
+   <std>/src/lib.rs`, where `<std>` is `lli/runtime-include/rust/rust/genmc-std`.
+
+The live lane is `tests/gov09_g2_genmc.rs` (ignored by default; its header
+lists the variables and the replay command). Runs that share a kit must not
+overlap.
 
 ## Error, cancellation, and restart behavior
 

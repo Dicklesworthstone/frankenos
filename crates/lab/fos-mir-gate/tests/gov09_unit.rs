@@ -202,6 +202,74 @@ pub fn clean_looking_caller(x: &u8) -> u8 {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// fos-5x6lp: built MIR trims std names that are unique in the crate graph
+/// (`spawn::<..>`, `yield_now()`), so the hosted-API rule must see full paths.
+#[test]
+fn hosted_escape_rule_sees_std_calls_whose_mir_paths_would_be_trimmed() {
+    let dir = scratch_dir("trimmed");
+    let subject = r#"
+use std::sync::atomic::{AtomicU64, Ordering};
+
+pub static SLOT: AtomicU64 = AtomicU64::new(0);
+
+fn worker() {
+    SLOT.store(1, Ordering::Relaxed);
+}
+
+pub fn yields_to_host() {
+    std::thread::yield_now();
+}
+
+pub fn spawns_fn_item() {
+    let _ = std::thread::spawn(worker);
+}
+
+pub fn spawns_closure() {
+    let _ = std::thread::spawn(|| SLOT.store(2, Ordering::Relaxed));
+}
+"#;
+    let src = write_file(&dir, "trimmed.rs", subject);
+    let cfg = |package: &str| GateConfig {
+        source_path: src.clone(),
+        package: package.into(),
+        target_kind: "lib".into(),
+        target_name: "subject".into(),
+        ..GateConfig::default()
+    };
+
+    let report = verify_source(&cfg("fos-service-demo")).expect("portable subject must run");
+    let owners: Vec<&str> = report
+        .findings
+        .iter()
+        .filter(|f| f.rule == Rule::HostedApiEscape)
+        .map(|f| f.owner.as_str())
+        .collect();
+    for entry in ["yields_to_host", "spawns_fn_item", "spawns_closure"] {
+        assert!(
+            owners.iter().any(|o| o.contains(entry)),
+            "{entry} escaped the hosted API rule: {:?}",
+            report.findings
+        );
+    }
+
+    // The same calls are legal inside the hosted seam, and atomics alone are clean.
+    let seam = verify_source(&cfg("fos-seam-hosted")).expect("seam subject must run");
+    assert!(seam.passed(), "seam findings: {:?}", seam.findings);
+    let control = write_file(
+        &dir,
+        "control.rs",
+        &subject[..subject.find("pub fn yields_to_host").expect("split")],
+    );
+    let clean = verify_source(&GateConfig {
+        source_path: control,
+        ..cfg("fos-service-demo")
+    })
+    .expect("control must run");
+    assert!(clean.passed(), "control findings: {:?}", clean.findings);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn xql_separates_generic_hosted_escape_and_irq_allocation_and_classifies_opaque_edges() {
     let dir = scratch_dir("xql");

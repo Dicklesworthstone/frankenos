@@ -194,6 +194,10 @@ pub fn verify_source(config: &GateConfig) -> Result<AnalysisReport, GateUnavaila
             "dump-mir-dataflow=no",
             "-Z",
             "dump-mir-graphviz=no",
+            // Built MIR otherwise prints unique std names trimmed
+            // (`spawn::<..>`, `yield_now()`), which hides host API paths (fos-5x6lp).
+            "-Z",
+            "trim-diagnostic-paths=false",
             "-Z",
         ])
         .arg(format!("dump-mir-dir={}", mir_dir.display()))

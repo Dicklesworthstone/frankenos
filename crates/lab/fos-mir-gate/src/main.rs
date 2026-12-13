@@ -4,25 +4,51 @@
 
 use std::env;
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use fos_mir_gate::genmc::{GenmcKit, HarnessOutcome, Verdict, last_read_before, run_harness};
+use fos_mir_gate::genmc::{
+    GenmcKit, HarnessOutcome, Verdict, last_read_before, run_harness, stale_fields,
+};
 use fos_mir_gate::{GateConfig, verify_source};
 
 fn write_new(path: &Path, body: &str) -> io::Result<()> {
     File::create_new(path)?.write_all(body.as_bytes())
 }
 
-/// G2 harness mode: exit 0 bounded-clean, 1 violation or rejected subject, 2 uncovered.
+/// Largest stored record `--genmc-expected-record` reads.
+const MAX_STORED_RECORD: u64 = 64 * 1024;
+
+fn read_stored_record(path: &Path) -> Result<String, &'static str> {
+    let file = File::open(path).map_err(|_| "MissingExpectedRecord")?;
+    let mut text = String::new();
+    file.take(MAX_STORED_RECORD + 1)
+        .read_to_string(&mut text)
+        .map_err(|_| "MalformedExpectedRecord")?;
+    if text.len() as u64 > MAX_STORED_RECORD {
+        return Err("OversizedExpectedRecord");
+    }
+    Ok(text)
+}
+
+/// G2 harness mode: exit 0 bounded-clean, 1 violation, trace divergence,
+/// rejected subject or stale stored record, 2 uncovered.
 fn run_genmc_mode(
     config: &GateConfig,
     kit: &GenmcKit,
     spec_path: &Path,
     record_out: Option<&Path>,
     ir_out: Option<&Path>,
+    expected_record: Option<&Path>,
 ) -> ExitCode {
+    let stored = match expected_record.map(read_stored_record).transpose() {
+        Ok(stored) => stored,
+        Err(reason) => {
+            eprintln!("fos-mir-gate status=unavailable reason={reason}");
+            return ExitCode::from(2);
+        }
+    };
     let Ok(spec_raw) = std::fs::read_to_string(spec_path) else {
         eprintln!("fos-mir-gate status=unavailable reason=MissingHarnessSpec");
         return ExitCode::from(2);
@@ -47,8 +73,34 @@ fn run_genmc_mode(
         return ExitCode::from(2);
     }
     let digest = record.digest();
+    // A run that did not cover the harness says nothing about a stored record.
+    if let (Some(stored), false) = (&stored, matches!(record.verdict, Verdict::Uncovered { .. })) {
+        match stale_fields(stored, &record) {
+            Err(reason) => {
+                eprintln!("fos-mir-gate status=unavailable reason={reason}");
+                return ExitCode::from(2);
+            }
+            Ok(stale) if !stale.is_empty() => {
+                let first = &stale[0];
+                let fields = stale.iter().map(|s| s.field).collect::<Vec<_>>();
+                eprintln!(
+                    "fos-mir-gate status=failed rule=STALE_GENMC_RECORD case={} field={} expected={} observed={} stale={} record={digest}",
+                    record.case,
+                    first.field,
+                    first.expected,
+                    first.observed,
+                    fields.join(",")
+                );
+                return ExitCode::from(1);
+            }
+            Ok(_) => {}
+        }
+    }
     match &record.verdict {
-        Verdict::BoundedClean { executions, blocked } => {
+        Verdict::BoundedClean {
+            executions,
+            blocked,
+        } => {
             println!(
                 "fos-mir-gate status=passed mode=genmc case={} model={} unroll={} executions={executions} blocked={blocked} coverage=bounded record={digest}",
                 record.case,
@@ -77,6 +129,17 @@ fn run_genmc_mode(
             );
             ExitCode::from(1)
         }
+        Verdict::TraceDivergence {
+            executions,
+            divergent,
+        } => {
+            eprintln!(
+                "fos-mir-gate status=failed rule=TRACE_DIVERGENCE case={} executions={executions} divergent={} record={digest}",
+                record.case,
+                divergent.join(",")
+            );
+            ExitCode::from(1)
+        }
         Verdict::Uncovered { reason } => {
             eprintln!(
                 "fos-mir-gate status=unavailable reason={reason} case={} coverage=uncovered record={digest}",
@@ -97,6 +160,7 @@ fn run() -> ExitCode {
     let mut genmc_spec: Option<PathBuf> = None;
     let mut genmc_record_out: Option<PathBuf> = None;
     let mut genmc_ir_out: Option<PathBuf> = None;
+    let mut genmc_expected_record: Option<PathBuf> = None;
     let mut kit = GenmcKit {
         genmc_bin: PathBuf::from("genmc"),
         proof_rustc: PathBuf::new(),
@@ -269,6 +333,12 @@ fn run() -> ExitCode {
                 };
                 genmc_ir_out = Some(PathBuf::from(v));
             }
+            "--genmc-expected-record" => {
+                let Ok(v) = next_str() else {
+                    return ExitCode::from(2);
+                };
+                genmc_expected_record = Some(PathBuf::from(v));
+            }
             _ => {
                 eprintln!("fos-mir-gate status=unavailable reason=InvalidArguments");
                 return ExitCode::from(2);
@@ -292,7 +362,13 @@ fn run() -> ExitCode {
             &spec,
             genmc_record_out.as_deref(),
             genmc_ir_out.as_deref(),
+            genmc_expected_record.as_deref(),
         );
+    }
+    if genmc_expected_record.is_some() {
+        // Without a harness there is no record to check; never a G0 pass.
+        eprintln!("fos-mir-gate status=unavailable reason=ExpectedRecordWithoutSpec");
+        return ExitCode::from(2);
     }
 
     match verify_source(&config) {
