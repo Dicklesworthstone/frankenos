@@ -11,7 +11,7 @@ use std::fmt::Write;
 use std::sync::Mutex;
 
 use fos_reference::{
-    Budget, Cleanup, Decision, Handle, Model, Op, Phase, ROOT, Refusal, Reply, Rights,
+    Budget, Cleanup, Decision, GuestId, Handle, Model, Op, Phase, ROOT, Refusal, Reply, Rights,
 };
 use fos_seam::{Backend, Clock, Evidence};
 use oracle::Fault;
@@ -118,6 +118,14 @@ impl Driver {
                 write!(self.trace, " kind={:?} holder={:?}", t.kind, t.holder)
                     .expect("string write");
             }
+        }
+        for (i, g) in state.guests.iter().enumerate() {
+            write!(
+                self.trace,
+                " guest{i}=home:{}/region:{}/active:{}",
+                g.home, g.region, g.active
+            )
+            .expect("string write");
         }
         for (&i, h) in &state.entries {
             write!(
@@ -428,9 +436,67 @@ fn budget_case(case: Settlement, ticks: [u64; 4], model: Model) -> Result<String
     Ok(d.trace)
 }
 
+fn guest_drain(model: Model, [start, before, due, cutoff]: [u64; 4]) -> Result<String, Failure> {
+    use Op::*;
+    let mut d = Driver {
+        model,
+        clock: Time::default(),
+        trace: String::new(),
+        record_budget: true,
+    };
+    let done = Ok(Reply::Done);
+    let grant = |cpu| Budget {
+        cpu,
+        deadline: 70,
+        ..Budget::cost(0)
+    };
+    let enter = |region| EnterGuest { home: ROOT, region };
+    let (outer, inner) = (GuestId(0), GuestId(1));
+    d.apply(AdvanceTo(start), done)?;
+    d.apply(CarveBudget(ROOT, grant(6)), Ok(Reply::Child(1)))?;
+    d.apply(CarveBudget(1, grant(3)), Ok(Reply::Child(2)))?;
+    d.apply(AdvanceTo(before), done)?;
+    d.apply(enter(1), Ok(Reply::Entered(outer)))?;
+    d.apply(SpendGuestCpu(outer, 1), done)?;
+    d.apply(enter(2), Ok(Reply::Entered(inner)))?;
+    d.apply(LeaveGuest(outer), Err(Refusal::Busy))?;
+    d.apply(SpendGuestCpu(inner, 1), done)?;
+    d.apply(SpendGuestCpu(inner, 1), Err(Refusal::Exhausted))?;
+    d.apply(AdvanceTo(due), done)?;
+    d.apply(enter(2), Err(Refusal::Closing))?;
+    d.apply(SpendGuestCpu(inner, 1), Err(Refusal::Closing))?;
+    d.apply(Drain(1), done)?;
+    d.apply(Drain(2), done)?;
+    d.apply(Finalize(2), Err(Refusal::Busy))?;
+    d.apply(LeaveGuest(inner), done)?;
+    d.apply(LeaveGuest(inner), Err(Refusal::Stale))?;
+    d.apply(Finalize(2), done)?;
+    d.apply(Close(2), done)?;
+    d.apply(Finalize(1), Err(Refusal::Busy))?;
+    d.apply(LeaveGuest(outer), done)?;
+    d.apply(Finalize(1), done)?;
+    d.apply(Close(1), done)?;
+    d.apply(AdvanceTo(cutoff), done)?;
+    d.apply(SpendCpu(ROOT, 1), done)?;
+    let state = d.model.state();
+    let root = &state.accounts[ROOT];
+    if (root.cpu_free, root.cpu_protected, root.cpu_spent) != (3, Some(1), 5)
+        || state.guests.len() != 2
+        || state.guests.iter().any(|g| g.active)
+        || state.accounts[1..].iter().any(|a| a.phase != Phase::Closed)
+    {
+        return Err(Failure {
+            step: d.clock.0,
+            op: SpendCpu(ROOT, 1),
+            fault: Fault::Quiescence,
+        });
+    }
+    Ok(d.trace)
+}
+
 /// Run all normal scenarios. A fault injection cannot substitute for a clean run.
 pub fn budget_campaign(tree: &str) -> Result<Evidence<Simulated, String>, String> {
-    run_budgets(
+    let (mut trace, ticks) = run_budgets(
         tree,
         &[
             Settlement::EarlyCommit,
@@ -442,15 +508,27 @@ pub fn budget_campaign(tree: &str) -> Result<Evidence<Simulated, String>, String
             Settlement::FundedClose,
             Settlement::FundedExpiry,
         ],
-    )
+    )?;
+    let label = format!("budgets-v1 Simulated tree={tree} case=GuestDrain");
+    let model = Model::with_funded_close(Budget {
+        cpu: 9,
+        ..Budget::cost(0)
+    })
+    .map_err(|e| format!("{label} root: {e:?}"))?;
+    trace.push_str("case=GuestDrain\n");
+    trace.push_str(&guest_drain(model, ticks).map_err(|e| format!("{label} {e:?}"))?);
+    Ok(simulated(trace))
 }
 
 /// Omit just the rollback from MemberExit. The same observer must stop the run.
 pub fn budget_leak(tree: &str) -> Result<Evidence<Simulated, String>, String> {
-    run_budgets(tree, &[Settlement::AbandonedPermit])
+    run_budgets(tree, &[Settlement::AbandonedPermit])?;
+    Err(format!(
+        "budgets-v1 Simulated tree={tree} undetected permit leak"
+    ))
 }
 
-fn run_budgets(tree: &str, cases: &[Settlement]) -> Result<Evidence<Simulated, String>, String> {
+fn run_budgets(tree: &str, cases: &[Settlement]) -> Result<(String, [u64; 4]), String> {
     validate_tree(tree)?;
     let turns = cpu::run(1, &[0; 4], |cpu| {
         cpu.sleep_until(69)?;
@@ -483,7 +561,7 @@ fn run_budgets(tree: &str, cases: &[Settlement]) -> Result<Evidence<Simulated, S
                 .map_err(|e| format!("budgets-v1 Simulated tree={tree} case={case:?} {e:?}"))?,
         );
     }
-    Ok(simulated(trace))
+    Ok((trace, ticks))
 }
 
 /// Re-run the fixed timer inputs and compare every observation, including EOF.

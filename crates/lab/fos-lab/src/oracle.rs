@@ -1,7 +1,7 @@
 //! Observational checks. Never call a model transition to compute an expectation.
 use fos_reference::{
-    CancelKind, Cleanup, Decision, Holder, ObligationKind, Op, Phase, ROOT, Refusal, Region, Reply,
-    State, Ticket,
+    CancelKind, Cleanup, Decision, Guest, GuestId, Holder, ObligationKind, Op, Phase, ROOT,
+    Refusal, Region, Reply, State, Ticket,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +48,12 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
         Phase::Open => Ok(()),
         _ => Err(Closing),
     };
+    let at_home = |id| {
+        if s.guests.iter().any(|g| g.home == id && g.active) {
+            return Err(Busy);
+        }
+        Ok(())
+    };
     match op {
         Op::AdvanceTo(now) => {
             if now < s.now {
@@ -56,6 +62,7 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
         }
         Op::CarveBudget(id, request) | Op::CarveWithGrace(id, request, _) => {
             open(id)?;
+            at_home(id)?;
             let parent = account(id)?;
             if request.deadline <= s.now {
                 return Err(DeadlineElapsed);
@@ -73,6 +80,7 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
             }
         }
         Op::SpendCleanup(id, n) => {
+            at_home(id)?;
             let a = account(id)?;
             match (a.phase, a.cleanup, a.cpu_grace) {
                 (Phase::Draining, Cleanup::PendingUntil(_), Some(units)) => {
@@ -85,12 +93,50 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
         }
         Op::SpendCpu(id, n) => {
             open(id)?;
+            at_home(id)?;
             if n > account(id)?.cpu_free {
                 return Err(Exhausted);
             }
         }
+        Op::EnterGuest { home, region } => {
+            open(home)?;
+            open(region)?;
+            let target = account(region)?;
+            if home == region || target.cpu_protected.is_none() {
+                return Err(Denied);
+            }
+            let mut parent = None;
+            for frame in s.guests.iter().filter(|g| g.active && g.home == home) {
+                open(frame.region)?;
+                parent = Some(frame.region);
+            }
+            if parent.is_some() && parent != target.parent {
+                return Err(Denied);
+            }
+            capacity(region, 1)?;
+        }
+        Op::SpendGuestCpu(GuestId(id), _) | Op::LeaveGuest(GuestId(id)) => {
+            let guest = s.guests.get(id).filter(|g| g.active).ok_or(Stale)?;
+            // A later active entry of another home never blocks this return.
+            if s.guests[id + 1..]
+                .iter()
+                .any(|g| g.active && g.home == guest.home)
+            {
+                return Err(Busy);
+            }
+            if let Op::SpendGuestCpu(_, n) = op {
+                open(guest.home)?;
+                open(guest.region)?;
+                if n > account(guest.region)?.cpu_free {
+                    return Err(Exhausted);
+                }
+            } else if account(guest.home)?.cleanup == Cleanup::Expired {
+                return Err(Closing);
+            }
+        }
         Op::Carve(id, n) | Op::Spend(id, n) | Op::Reserve(id, n) => {
             open(id)?;
+            at_home(id)?;
             if matches!(op, Op::Carve(..)) && account(id)?.cpu_protected.is_some() {
                 // Cost-only carves request no CPU for the new region.
                 return Err(Exhausted);
@@ -119,11 +165,13 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
             } else if !can_abort {
                 return Err(Closing);
             }
+            at_home(t.owner)?;
         }
         Op::Cancel(ROOT) => return Err(Denied),
         Op::Cancel(id) => open(id)?,
         Op::Create(id, _) => {
             open(id)?;
+            at_home(id)?;
             capacity(id, 2)?;
         }
         Op::FinishCleanup(id) | Op::ExitMember(id) => {
@@ -131,8 +179,11 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
             if a.phase != Phase::Draining || !matches!(a.cleanup, Cleanup::PendingUntil(_)) {
                 return Err(WrongPhase);
             }
-            if matches!(op, Op::FinishCleanup(_)) && outstanding(id) {
-                return Err(Busy);
+            if matches!(op, Op::FinishCleanup(_)) {
+                at_home(id)?;
+                if outstanding(id) {
+                    return Err(Busy);
+                }
             }
         }
         Op::ExpireDrain(id) => {
@@ -156,6 +207,9 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
                         .iter()
                         .any(|a| a.parent == Some(id) && a.phase != Phase::Closed)
                         || outstanding(id)
+                        || s.guests
+                            .iter()
+                            .any(|g| g.active && (g.region == id || g.home == id))
                     {
                         return Err(Busy);
                     }
@@ -189,7 +243,7 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
                         Phase::Open | Phase::Closing | Phase::Draining
                             if user_cleanup(owner.cleanup) =>
                         {
-                            Ok(())
+                            at_home(src.owner)
                         }
                         _ => Err(Closing),
                     };
@@ -210,6 +264,7 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
             if src.rights.bits() & bit == 0 {
                 return Err(Denied);
             }
+            at_home(src.owner)?;
             if let Op::Transfer(_, dest) = op {
                 open(dest)?;
                 if dest != src.owner {
@@ -273,7 +328,60 @@ fn teardown_units(s: &State, id: Region) -> u128 {
         .iter()
         .filter(|t| t.owner == id && t.decision == Decision::Reserved)
         .count();
-    1 + objects as u128 + entries as u128 + permits as u128
+    let guests = s
+        .guests
+        .iter()
+        .filter(|g| g.active && g.region == id)
+        .count();
+    1 + objects as u128 + entries as u128 + permits as u128 + guests as u128
+}
+
+fn check_guests(
+    before: &State,
+    op: Op,
+    reply: Result<Reply, Refusal>,
+    after: &State,
+) -> Result<(), Fault> {
+    let old_len = before.guests.len();
+    if let (Op::EnterGuest { home, region }, Ok(Reply::Entered(id))) = (op, reply) {
+        if id != GuestId(old_len)
+            || after.guests.len() != old_len + 1
+            || after.guests.last()
+                != Some(&Guest {
+                    home,
+                    region,
+                    active: true,
+                })
+        {
+            return Err(Fault::Ownership);
+        }
+    } else if after.guests.len() != old_len {
+        return Err(Fault::Quiescence);
+    }
+    for (index, (old, new)) in before.guests.iter().zip(&after.guests).enumerate() {
+        if old.home != new.home || old.region != new.region {
+            return Err(Fault::Ownership);
+        }
+        let retired = match (op, reply) {
+            (Op::LeaveGuest(GuestId(id)), Ok(_)) => id == index,
+            (Op::ExitMember(home), Ok(_)) => old.home == home,
+            _ => false,
+        };
+        if new.active != (old.active && !retired) {
+            return Err(Fault::Quiescence);
+        }
+    }
+    for guest in after.guests.iter().filter(|g| g.active) {
+        for id in [guest.home, guest.region] {
+            let account = after.accounts.get(id).ok_or(Fault::Ownership)?;
+            if matches!(account.phase, Phase::Finalizing | Phase::Closed)
+                || (id == guest.home && account.cleanup == Cleanup::Finished)
+            {
+                return Err(Fault::Quiescence);
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn check(
@@ -306,6 +414,7 @@ pub fn check(
         }
         (Ok(()), Ok(value)) => check_access(before, op, value, after)?,
     }
+    check_guests(before, op, reply, after)?;
     let expected_tick = match (op, reply) {
         (Op::AdvanceTo(tick), Ok(_)) => tick,
         _ => before.now,
@@ -595,7 +704,21 @@ pub fn check(
         let (cost, cpu) = match (op, reply) {
             (Op::Spend(id, n), Ok(_)) if id == i => (n, 0),
             (Op::SpendCpu(id, n) | Op::SpendCleanup(id, n), Ok(_)) if id == i => (0, u128::from(n)),
-            (Op::ExitMember(id), Ok(_)) if id == i && funded => (0, abandoned as u128),
+            (Op::SpendGuestCpu(GuestId(id), n), Ok(_)) if before.guests[id].region == i => {
+                (0, u128::from(n))
+            }
+            (Op::ExitMember(id), Ok(_)) if funded => {
+                let units = if id == i {
+                    abandoned as u128
+                } else {
+                    before
+                        .guests
+                        .iter()
+                        .filter(|g| g.active && g.home == id && g.region == i)
+                        .count() as u128
+                };
+                (0, units)
+            }
             (Op::Close(id), Ok(_)) if id == i => (0, close_charge),
             (Op::Commit(id), Ok(_)) if before.tickets[id].owner == i => {
                 (before.tickets[id].amount, 0)
@@ -623,6 +746,7 @@ pub fn check(
 fn check_access(before: &State, op: Op, reply: Reply, after: &State) -> Result<(), Fault> {
     match (op, reply) {
         (Op::ExitMember(_), Reply::Exited { .. })
+        | (Op::EnterGuest { .. }, Reply::Entered(_))
         | (Op::Carve(..) | Op::CarveBudget(..) | Op::CarveWithGrace(..), Reply::Child(_))
         | (Op::Reserve(..), Reply::Permit(_))
         | (Op::Create(..) | Op::Duplicate(..) | Op::Transfer(..), Reply::Handle(_))
@@ -636,6 +760,8 @@ fn check_access(before: &State, op: Op, reply: Reply, after: &State) -> Result<(
             | Op::Abort(_)
             | Op::Spend(..)
             | Op::SpendCpu(..)
+            | Op::SpendGuestCpu(..)
+            | Op::LeaveGuest(_)
             | Op::SpendCleanup(..)
             | Op::Cancel(_)
             | Op::Drain(_)

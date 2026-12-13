@@ -8,6 +8,17 @@ pub type Region = usize;
 pub type Ticket = usize;
 pub const ROOT: Region = 0;
 
+/// A scope in this history, never reused or interchangeable with a permit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuestId(pub usize);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Guest {
+    pub home: Region,
+    pub region: Region,
+    pub active: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
     Open,
@@ -227,6 +238,8 @@ pub struct State {
     pub now: u64,
     pub accounts: Vec<Account>,
     pub tickets: Vec<Reservation>,
+    /// Append-only in entry order. Each home's active subsequence is its stack.
+    pub guests: Vec<Guest>,
     pub entries: BTreeMap<usize, Entry>,
     pub generations: Vec<u64>,
     pub objects: Vec<Object>,
@@ -244,6 +257,13 @@ pub enum Op {
     Spend(Region, u64),
     SpendCpu(Region, u64),
     SpendCleanup(Region, u64),
+    /// Already authorized by the driver. Only the funded model admits guests.
+    EnterGuest {
+        home: Region,
+        region: Region,
+    },
+    SpendGuestCpu(GuestId, u64),
+    LeaveGuest(GuestId),
     Reserve(Region, u64),
     Commit(Ticket),
     Abort(Ticket),
@@ -274,6 +294,7 @@ pub enum Reply {
     Exited { leaked: usize },
     Child(Region),
     Permit(Ticket),
+    Entered(GuestId),
     Handle(Handle),
     Value(u64),
 }
@@ -311,6 +332,7 @@ impl Model {
             now: 0,
             accounts: vec![root],
             tickets: Vec::new(),
+            guests: Vec::new(),
             entries: BTreeMap::new(),
             generations: Vec::new(),
             objects: Vec::new(),
@@ -343,7 +365,59 @@ impl Model {
 
     fn payer(&mut self, id: Region) -> Result<&mut Account, Refusal> {
         self.open(id)?;
+        self.at_home(id)?;
         Ok(&mut self.0.accounts[id])
+    }
+
+    fn top(&self, home: Region) -> Option<usize> {
+        self.0
+            .guests
+            .iter()
+            .rposition(|g| g.active && g.home == home)
+    }
+
+    fn at_home(&self, id: Region) -> Result<(), Refusal> {
+        if self.top(id).is_some() {
+            return Err(Refusal::Busy);
+        }
+        Ok(())
+    }
+
+    fn enter_guest(&mut self, home: Region, region: Region) -> Result<Reply, Refusal> {
+        self.open(home)?;
+        self.open(region)?;
+        let target = self.account(region)?;
+        if region == home || target.cpu_protected.is_none() {
+            return Err(Refusal::Denied);
+        }
+        if let Some(index) = self.top(home) {
+            let outer = self.0.guests[index].region;
+            self.open(outer)?;
+            if target.parent != Some(outer) {
+                return Err(Refusal::Denied);
+            }
+        }
+        self.0.accounts[region].admit(0, 1)?;
+        let id = GuestId(self.0.guests.len());
+        self.0.guests.push(Guest {
+            home,
+            region,
+            active: true,
+        });
+        Ok(Reply::Entered(id))
+    }
+
+    fn current_guest(&self, id: GuestId) -> Result<Guest, Refusal> {
+        let g = self
+            .0
+            .guests
+            .get(id.0)
+            .filter(|g| g.active)
+            .ok_or(Refusal::Stale)?;
+        if self.top(g.home) != Some(id.0) {
+            return Err(Refusal::Busy);
+        }
+        Ok(*g)
     }
 
     fn carve(
@@ -429,18 +503,22 @@ impl Model {
         if entry.rights.0 & right.0 != right.0 {
             return Err(Refusal::Denied);
         }
+        self.at_home(entry.owner)?;
         Ok(entry)
     }
 
     fn settle(&mut self, id: Ticket, commit: bool) -> Result<(), Refusal> {
-        let ticket = self.0.tickets.get_mut(id).ok_or(Refusal::NoTicket)?;
+        let ticket = self.0.tickets.get(id).ok_or(Refusal::NoTicket)?;
         if ticket.decision != Decision::Reserved {
             return Err(Refusal::Settled);
         }
-        let account = &mut self.0.accounts[ticket.owner];
+        let account = self.account(ticket.owner)?;
         if account.user_fenced() || (commit && account.phase != Phase::Open) {
             return Err(Refusal::Closing);
         }
+        self.at_home(ticket.owner)?;
+        let ticket = &mut self.0.tickets[id];
+        let account = &mut self.0.accounts[ticket.owner];
         account.escrow -= ticket.amount;
         account.refund_teardown();
         if commit {
@@ -480,11 +558,19 @@ impl Model {
         if a.phase != Phase::Draining || !matches!(a.cleanup, Cleanup::PendingUntil(_)) {
             return Err(Refusal::WrongPhase);
         }
-        if !exiting && self.has_reservations(id) {
+        if !exiting && (self.has_reservations(id) || self.top(id).is_some()) {
             return Err(Refusal::Busy);
         }
         let mut leaked = 0;
         if exiting {
+            // Home exit unwinds only this member. Guests visiting this region
+            // belong to other homes and continue to block finalization.
+            for g in self.0.guests.iter_mut().rev() {
+                if g.active && g.home == id {
+                    self.0.accounts[g.region].charge_teardown(1);
+                    g.active = false;
+                }
+            }
             for t in &mut self.0.tickets {
                 if t.holder == Holder::SoleMember(id) && t.decision == Decision::Reserved {
                     // §7.4 releases capacity but retains the evidence of abandonment.
@@ -525,6 +611,11 @@ impl Model {
                 if matches!(a.cleanup, Cleanup::PendingUntil(_))
                     || children
                     || self.has_reservations(id)
+                    || self
+                        .0
+                        .guests
+                        .iter()
+                        .any(|g| g.active && (g.home == id || g.region == id))
                 {
                     return Err(Refusal::Busy);
                 }
@@ -591,6 +682,7 @@ impl Model {
                 payer.cpu_spent += amount;
             }
             Op::SpendCleanup(id, amount) => {
+                self.at_home(id)?;
                 let a = self.0.accounts.get_mut(id).ok_or(Refusal::NoRegion)?;
                 if !matches!(a.cleanup, Cleanup::PendingUntil(_)) {
                     return Err(Refusal::WrongPhase);
@@ -601,6 +693,23 @@ impl Model {
                 if *grace == 0 {
                     a.cleanup = Cleanup::Expired;
                 }
+            }
+            Op::EnterGuest { home, region } => return self.enter_guest(home, region),
+            Op::SpendGuestCpu(id, units) => {
+                let g = self.current_guest(id)?;
+                self.open(g.home)?;
+                self.open(g.region)?;
+                let payer = &mut self.0.accounts[g.region];
+                payer.debit(0, units)?;
+                payer.cpu_spent += units;
+            }
+            Op::LeaveGuest(id) => {
+                let g = self.current_guest(id)?;
+                if self.account(g.home)?.cleanup == Cleanup::Expired {
+                    return Err(Refusal::Closing);
+                }
+                self.0.guests[id.0].active = false;
+                self.0.accounts[g.region].refund_teardown();
             }
             Op::Reserve(owner, amount) => {
                 let payer = self.payer(owner)?;
@@ -636,7 +745,9 @@ impl Model {
             Op::Transfer(h, target) => {
                 let entry = self.authorize(h, Rights::TRANSFER)?;
                 if entry.owner != target {
-                    self.payer(target)?.admit(0, 1)?;
+                    // Receiving an entry does not execute the destination member.
+                    self.open(target)?;
+                    self.0.accounts[target].admit(0, 1)?;
                     self.0.accounts[entry.owner].refund_teardown();
                 }
                 // Install in a distinct slot before removing the old reference.
@@ -662,6 +773,7 @@ impl Model {
                 if owner.user_fenced() || matches!(owner.phase, Phase::Finalizing | Phase::Closed) {
                     return Err(Refusal::Closing);
                 }
+                self.at_home(id)?;
                 self.0.entries.remove(&h.slot);
                 self.0.accounts[id].refund_teardown();
             }

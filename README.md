@@ -592,7 +592,9 @@ To see what happens when a deadline falls between reservation and commit, run th
 
 Three of those cases reserve two of the helper's four CPU units for cleanup. In `GraceReturned` the helper uses one and returns the other at close. In `GraceExhausted` it uses both at tick 70, so rollback is already blocked before the timer fires. The trace shows ordinary CPU remaining separately from `grace`. In `MemberExit` the helper rolls back, exits with zero leaks and leaves its parent with 10 free cost units and 4 free CPU units.
 
-The final two cases give the helper six CPU units. Watch `protected` grow as the helper takes on work that needs eventual teardown. Even a zero-cost permit is refused when the helper cannot pay to retire it. In `FundedClose`, rollback releases the permit's unit and closing spends two units to retire the region and its object. In `FundedExpiry`, user cleanup runs out and all three protected units stay reserved. These charges are simulated.
+Cases seven and eight give the helper six CPU units. Watch `protected` grow as the helper takes on work that needs eventual teardown. Even a zero-cost permit is refused when the helper cannot pay to retire it. In `FundedClose`, rollback releases the permit's unit and closing spends two units to retire the region and its object. In `FundedExpiry`, user cleanup runs out and all three protected units stay reserved. These charges are simulated.
+
+In `GuestDrain` the root member enters two nested regions. Each pays for the work done in its scope. At tick 70 the deadline stops new work. Watch `Finalize` return `Busy` for each region until its guest leaves. At tick 72 the same member spends CPU at home again. The replay checks each guest's home, paying region and active state.
 
 ```sh
 cargo run --quiet --locked --offline -p fos-lab -- budgets |

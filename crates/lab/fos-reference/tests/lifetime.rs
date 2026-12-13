@@ -17,6 +17,121 @@ fn handle(result: Result<Reply, Refusal>) -> Handle {
 }
 
 #[test]
+fn guest_entry_is_funded_and_return_is_per_home_and_single_use() {
+    use Refusal::{Busy, Closing, Denied, Exhausted, NoRegion, Stale};
+    use fos_reference::GuestId;
+    let enter = |home, region| EnterGuest { home, region };
+    let grant = |cpu| Budget {
+        cpu,
+        ..Budget::cost(0)
+    };
+    let mut unfunded = Model::with_budget(grant(8));
+    unfunded.step(CarveBudget(ROOT, grant(4))).unwrap();
+    rejected(&mut unfunded, enter(ROOT, 1), Denied);
+
+    let mut m = Model::with_funded_close(grant(10)).unwrap();
+    for (id, parent, cpu) in [(1, ROOT, 6), (2, 1, 3), (3, ROOT, 1), (4, ROOT, 1)] {
+        assert_eq!(
+            m.step(CarveBudget(parent, grant(cpu))),
+            Ok(Reply::Child(id))
+        );
+    }
+    rejected(&mut m, enter(ROOT, 99), NoRegion);
+    rejected(&mut m, enter(1, 1), Denied);
+    rejected(&mut m, enter(ROOT, 3), Exhausted);
+    rejected(&mut m, LeaveGuest(GuestId(usize::MAX)), Stale);
+    for (n, home, region) in [(0, ROOT, 1), (1, ROOT, 2), (2, 3, 1)] {
+        assert_eq!(m.step(enter(home, region)), Ok(Reply::Entered(GuestId(n))));
+    }
+    rejected(&mut m, enter(ROOT, 1), Denied);
+    rejected(&mut m, enter(4, 1), Exhausted);
+    rejected(&mut m, SpendGuestCpu(GuestId(0), 0), Busy);
+    rejected(&mut m, LeaveGuest(GuestId(0)), Busy);
+    rejected(&mut m, SpendCpu(ROOT, 1), Busy);
+    assert_eq!(m.step(LeaveGuest(GuestId(1))), Ok(Reply::Done));
+    rejected(&mut m, LeaveGuest(GuestId(1)), Stale);
+    assert_eq!(m.step(enter(ROOT, 2)), Ok(Reply::Entered(GuestId(3))));
+    rejected(&mut m, SpendGuestCpu(GuestId(1), 0), Stale);
+    assert_eq!(m.step(Cancel(1)), Ok(Reply::Done));
+    rejected(&mut m, enter(4, 1), Closing);
+    rejected(&mut m, SpendGuestCpu(GuestId(3), 1), Closing);
+    for op in [
+        Drain(1),
+        Drain(2),
+        LeaveGuest(GuestId(3)),
+        Finalize(2),
+        Close(2),
+    ] {
+        assert_eq!(m.step(op), Ok(Reply::Done));
+    }
+    // A different home's more recent scope cannot prevent this return.
+    assert_eq!(m.step(LeaveGuest(GuestId(0))), Ok(Reply::Done));
+    rejected(&mut m, Finalize(1), Busy);
+    assert_eq!(m.step(LeaveGuest(GuestId(2))), Ok(Reply::Done));
+    for op in [Finalize(1), Close(1), SpendCpu(ROOT, 1)] {
+        assert_eq!(m.step(op), Ok(Reply::Done));
+    }
+    assert_eq!(m.state().accounts[ROOT].cpu_spent, 3);
+    assert!(m.state().guests.iter().all(|g| !g.active));
+    assert_eq!(m.state().accounts[3].phase, Phase::Open);
+}
+
+#[test]
+fn guest_blocks_home_authority_and_cannot_erase_expiry() {
+    use Refusal::{Busy, Closing, ForcedFinalizationRequired};
+    use fos_reference::GuestId;
+    let grant = |cpu| Budget {
+        cpu,
+        ..Budget::cost(0)
+    };
+    for expired in [1, 2] {
+        let mut m = Model::with_funded_close(grant(10)).unwrap();
+        m.step(CarveWithGrace(ROOT, grant(6), 1)).unwrap();
+        m.step(CarveWithGrace(ROOT, grant(3), 1)).unwrap();
+        let h = handle(m.step(Create(1, 5)));
+        m.step(Reserve(1, 0)).unwrap();
+        assert_eq!(
+            m.step(EnterGuest { home: 1, region: 2 }),
+            Ok(Reply::Entered(GuestId(0)))
+        );
+        for op in [
+            Read(h),
+            Write(h, 1),
+            Revoke(h),
+            Release(h),
+            Duplicate(h, Rights::READ),
+            Transfer(h, ROOT),
+            Create(1, 0),
+            Spend(1, 0),
+            SpendCpu(1, 1),
+            CarveBudget(1, grant(1)),
+            Reserve(1, 0),
+            Abort(0),
+            Commit(0),
+        ] {
+            rejected(&mut m, op, Busy);
+        }
+        m.step(Cancel(expired)).unwrap();
+        m.step(DrainUntil(expired, 5)).unwrap();
+        if expired == 1 {
+            rejected(&mut m, SpendCleanup(1, 1), Busy);
+            rejected(&mut m, FinishCleanup(1), Busy);
+        }
+        m.step(AdvanceTo(5)).unwrap();
+        rejected(&mut m, SpendGuestCpu(GuestId(0), 0), Closing);
+        if expired == 1 {
+            rejected(&mut m, LeaveGuest(GuestId(0)), Closing);
+            assert!(m.state().guests[0].active);
+        } else {
+            m.step(LeaveGuest(GuestId(0))).unwrap();
+            assert_eq!(m.step(Read(h)), Ok(Reply::Value(5)));
+            assert_eq!(m.step(Abort(0)), Ok(Reply::Done));
+        }
+        rejected(&mut m, Finalize(expired), ForcedFinalizationRequired);
+    }
+}
+
+#[test]
 fn fixed_close_funding_precedes_publication_and_rolls_up_once() {
     use Refusal::{Busy, Closing, Exhausted};
     let grant = |cpu| Budget {

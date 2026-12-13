@@ -2,7 +2,7 @@
 
 ## Scope
 
-The first LAB.11 reference scenario exercises §§7.1–7.5 and 33.2 for a single simulated process with nested regions, consumable cost and normalized CPU units. A trusted driver supplies virtual time and requests CPU slices. The model does not implement the kernel, foreign guests, DMA, forced finalization, selective revocation, hardware timers or a memory allocator.
+The LAB.11 reference scenarios exercise §§7.1–7.6 and 33.2 for a single simulated process with nested regions, consumable cost and normalized CPU units. A trusted driver supplies virtual time, guest entries and CPU slices. The model does not implement the kernel, IPC delegation, DMA, forced finalization, selective revocation, hardware timers or a memory allocator.
 
 ## Objects and transitions
 
@@ -33,6 +33,14 @@ In the funded profile, every live account including the root withholds one CPU u
 Creation funds both object and entry. Duplication funds another entry. Transfer moves only the entry liability, with the receiver paying before the source is released. A move within the same owner keeps its one unit. Revocation leaves the object and its entries in the census. Explicit release, commit and abort retire one liability and return its unit to ordinary free CPU. On holder exit spend one protected unit for each permit recovered by the model. Expiry alone spends none. At Close charge all remaining protected units once, including home objects with foreign aliases. Keep the receiver's liability until its own release or close. Carry the child's cumulative spend into the parent and leave zero protected units on the tombstone.
 
 The original cost and user-grace experiments omit teardown charges. Neither profile simulates kernel-owned I/O, forced termination or the preemption bound.
+
+## Cooperative guest scopes (§§7.3, 7.6 and 7.11)
+
+In a funded world the trusted driver can report an already authorized entry by a home region's sole member into another open region. Model only the lifetime and CPU consequences of that entry. The driver supplies authorization outside this model. Region numbers confer no authority. This subset excludes IPC adoption, label changes, forced detachment and kernel proof.
+
+* Record each successful entry with a fresh index, immutable home and entered region. The entered region prepays one protected unit. Leave every balance and index unchanged on refusal. Reject self-entry and unfunded profiles. Nested scopes must descend one child edge at a time, so depth is bounded by the region tree. An outer frame still counts while suspended.
+* While away, the member cannot use ordinary home operations, handles, settlement or cleanup. Only the top frame may spend guest CPU, charged to its entered region. Closing either endpoint blocks new work. Return in stack order, including during cancellation. Reject a repeated return as stale. A foreign guest can leave after the entered region expires, but an expired home cannot resume its member.
+* Keep both the home and entered region out of Finalizing until departure. A completed local member cannot remove inbound guests. Cooperative leave returns its one unit. On an observed home member exit, retire only its own active frames and spend one protected unit per frame in the entered region. Existing home permits follow the leak rule independently. No timeout invents a departure.
 
 ## Invariants
 

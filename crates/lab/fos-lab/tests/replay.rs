@@ -115,6 +115,27 @@ fn budget_deadlines_and_cleanup_replay_across_processes() {
             assert!(end.contains("r1=Closed/5/0/0/0/"));
         }
     }
+    let guest = cases.next().unwrap();
+    assert_eq!(guest.lines().next(), Some("GuestDrain"));
+    for event in [
+        "8 LeaveGuest(GuestId(0)) Err(Busy) now=69",
+        "10 SpendGuestCpu(GuestId(1), 1) Err(Exhausted) now=69",
+        "12 EnterGuest { home: 0, region: 2 } Err(Closing) now=70",
+        "13 SpendGuestCpu(GuestId(1), 1) Err(Closing) now=70",
+        "16 Finalize(2) Err(Busy) now=70",
+        "18 LeaveGuest(GuestId(1)) Err(Stale) now=70",
+        "21 Finalize(1) Err(Busy) now=70",
+        "22 LeaveGuest(GuestId(0)) Ok(Done) now=70",
+    ] {
+        assert!(guest.contains(event), "{event}");
+    }
+    let end = guest.lines().last().unwrap();
+    assert!(end.starts_with("26 SpendCpu(0, 1) Ok(Done) now=72 r0=Open/0/0/0/0/0 cpu=9/3/5"));
+    assert!(end.contains("protected=1 r1=Closed/0/0/0/0/0 cpu=6/0/4"));
+    assert!(end.contains("r2=Closed/0/0/0/0/0 cpu=3/0/2"));
+    assert!(
+        end.ends_with("guest0=home:0/region:1/active:false guest1=home:0/region:2/active:false")
+    );
     assert!(cases.next().is_none());
     let verified = replay_process(&["budgets"], trace.as_bytes());
     assert!(verified.status.success(), "{:?}", verified.stderr);
@@ -127,6 +148,34 @@ fn budget_deadlines_and_cleanup_replay_across_processes() {
     let refused = replay_process(&["budgets"], damaged.as_bytes());
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("budget replay diverged at line 5"));
+}
+
+#[test]
+fn replay_rejects_early_guest_departure_and_changed_billing_region() {
+    let trace = fos_lab::budget_campaign("unbound").unwrap();
+    let record = trace.value();
+    let (line, original) = record
+        .lines()
+        .enumerate()
+        .find(|(_, s)| s.starts_with("16 Finalize(2) Err(Busy) now=70"))
+        .unwrap();
+    let frame = "guest1=home:0/region:2/active:true";
+    assert!(original.contains(frame));
+    for replacement in [
+        "guest1=home:0/region:2/active:false",
+        "guest1=home:0/region:1/active:true",
+        "",
+    ] {
+        let changed = record.replacen(original, &original.replace(frame, replacement), 1);
+        let result = replay_process(&["budgets"], changed.as_bytes());
+        assert!(!result.status.success() && result.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&result.stderr)
+                .contains(&format!("budget replay diverged at line {}", line + 1))
+        );
+    }
+    let (prefix, _) = record.split_once("case=GuestDrain\n").unwrap();
+    assert!(fos_lab::replay_budgets(prefix, "unbound").is_err());
 }
 
 #[test]

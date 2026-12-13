@@ -68,6 +68,8 @@ CASES = {
     "graft": ["proc_status", "proc_limits", "proc_statm", "proc_uid_map"],
     "fos-lab": ["tests::simulated_clock_follows_the_shared_contract"],
     "controls": [
+        "guest_census_rejects_early_zero_and_balanced_home_charges",
+        "home_exit_unwinds_only_outbound_guests_and_preserves_permit_faults",
         "protected_balance_follows_the_live_census_not_just_the_total",
         "abandoned_permits_spend_only_their_own_teardown_units",
         "member_exit_exposes_leaks_even_after_recovery_and_retirement",
@@ -109,6 +111,7 @@ CASES = {
         "leaked_guards_stop_at_the_first_return_boundary",
     ],
     "replay": [
+        "replay_rejects_early_guest_departure_and_changed_billing_region",
         "replay_rejects_a_balanced_teardown_refund_at_admission",
         "abandoned_permit_stops_the_binary_at_exit_without_issuing_a_trace",
         "replay_detects_a_balanced_grace_swap_at_the_first_charge",
@@ -124,6 +127,8 @@ CASES = {
     ],
     "fos-reference": ["tests::retire_the_last_generation_instead_of_wrapping_the_slot"],
     "lifetime": [
+        "guest_entry_is_funded_and_return_is_per_home_and_single_use",
+        "guest_blocks_home_authority_and_cannot_erase_expiry",
         "fixed_close_funding_precedes_publication_and_rolls_up_once",
         "entry_funding_moves_atomically_without_moving_the_object",
         "funded_permits_refund_on_settlement_and_survive_expiry",

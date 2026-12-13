@@ -105,6 +105,122 @@ fn control(m: &mut Model, op: Op, fault: Fault, corrupt: impl FnOnce(&mut State)
 }
 
 #[test]
+fn guest_census_rejects_early_zero_and_balanced_home_charges() {
+    use fos_reference::{GuestId, Op::*, Refusal};
+    let grant = |cpu| Budget {
+        cpu,
+        ..Budget::cost(0)
+    };
+    let mut m = Model::with_funded_close(grant(8)).unwrap();
+    observed(&mut m, CarveBudget(0, grant(4)), Ok(Reply::Child(1)));
+    let enter = EnterGuest { home: 0, region: 1 };
+    let reply = control(&mut m, enter, Fault::Ownership, |s| s.guests[0].home = 1);
+    assert_eq!(reply, Reply::Entered(GuestId(0)));
+    observed(&mut m, SpendCpu(0, 1), Err(Refusal::Busy));
+    control(&mut m, SpendGuestCpu(GuestId(0), 1), Fault::Budget, |s| {
+        s.accounts[1].cpu_free += 1;
+        s.accounts[1].cpu_spent -= 1;
+        s.accounts[0].cpu_free -= 1;
+        s.accounts[0].cpu_spent += 1;
+    });
+    control(&mut m, Cancel(1), Fault::Quiescence, |s| {
+        // A forged early return can balance the entire ledger.
+        s.guests[0].active = false;
+        s.accounts[1].cpu_free += 1;
+        s.accounts[1].cpu_protected = Some(1);
+    });
+    observed(&mut m, enter, Err(Refusal::Closing));
+    observed(&mut m, DrainUntil(1, 5), Ok(Reply::Done));
+    observed(&mut m, FinishCleanup(1), Ok(Reply::Done));
+    observed(&mut m, Finalize(1), Err(Refusal::Busy));
+    let mut premature = m.state().clone();
+    premature.accounts[1].phase = Phase::Finalizing;
+    assert_eq!(
+        check(m.state(), Finalize(1), Ok(Reply::Done), &premature),
+        Err(Fault::Quiescence)
+    );
+    control(&mut m, LeaveGuest(GuestId(0)), Fault::Budget, |s| {
+        s.accounts[1].cpu_spent += 1;
+        s.accounts[1].cpu_free -= 1;
+    });
+    observed(&mut m, LeaveGuest(GuestId(0)), Err(Refusal::Stale));
+    control(&mut m, Finalize(1), Fault::Quiescence, |s| {
+        s.guests[0].active = true
+    });
+    observed(&mut m, Close(1), Ok(Reply::Done));
+}
+
+#[test]
+fn home_exit_unwinds_only_outbound_guests_and_preserves_permit_faults() {
+    use fos_reference::{GuestId, Holder, ObligationKind, Op::*, Refusal};
+    let grant = |cpu| Budget {
+        cpu,
+        ..Budget::cost(0)
+    };
+    for leaked in [false, true] {
+        let mut m = Model::with_funded_close(grant(12)).unwrap();
+        observed(&mut m, CarveWithGrace(0, grant(4), 1), Ok(Reply::Child(1)));
+        observed(&mut m, CarveBudget(0, grant(5)), Ok(Reply::Child(2)));
+        observed(&mut m, CarveBudget(2, grant(2)), Ok(Reply::Child(3)));
+        if leaked {
+            observed(&mut m, Reserve(1, 0), Ok(Reply::Permit(0)));
+        }
+        for (id, home, region) in [(0, 1, 2), (1, 0, 1), (2, 1, 3)] {
+            observed(
+                &mut m,
+                EnterGuest { home, region },
+                Ok(Reply::Entered(GuestId(id))),
+            );
+        }
+        observed(&mut m, Cancel(1), Ok(Reply::Done));
+        observed(&mut m, DrainUntil(1, 5), Ok(Reply::Done));
+        observed(&mut m, FinishCleanup(1), Err(Refusal::Busy));
+        let before = m.state().clone();
+        let result = m.step(ExitMember(1));
+        assert_eq!(
+            result,
+            Ok(Reply::Exited {
+                leaked: usize::from(leaked)
+            })
+        );
+        let expected = if leaked {
+            Err(Fault::ObligationLeaked {
+                ticket: 0,
+                kind: ObligationKind::SemaphorePermit,
+                holder: Holder::SoleMember(1),
+                region: 1,
+                amount: 0,
+            })
+        } else {
+            Ok(())
+        };
+        assert_eq!(check(&before, ExitMember(1), result, m.state()), expected);
+        let s = m.state();
+        assert!(!s.guests[0].active && s.guests[1].active && !s.guests[2].active);
+        for id in [2, 3] {
+            assert_eq!(
+                (s.accounts[id].cpu_protected, s.accounts[id].cpu_spent),
+                (Some(1), 1)
+            );
+        }
+        let mut hidden = s.clone();
+        hidden.accounts[2].cpu_spent = 0;
+        hidden.accounts[2].cpu_free += 1;
+        assert_eq!(
+            check(&before, ExitMember(1), result, &hidden),
+            Err(Fault::Budget)
+        );
+        if !leaked {
+            observed(&mut m, LeaveGuest(GuestId(2)), Err(Refusal::Stale));
+            observed(&mut m, Finalize(1), Err(Refusal::Busy));
+            for op in [LeaveGuest(GuestId(1)), Finalize(1), Close(1)] {
+                observed(&mut m, op, Ok(Reply::Done));
+            }
+        }
+    }
+}
+
+#[test]
 fn protected_balance_follows_the_live_census_not_just_the_total() {
     use fos_reference::{Op::*, Refusal};
     let grant = |cpu| Budget {
