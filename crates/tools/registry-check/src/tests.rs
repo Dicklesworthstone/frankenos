@@ -927,12 +927,13 @@ fn real() {
 
         let deps = fs::read_to_string(repo_root().join("registries/deps.toml")).expect("deps.toml");
 
-        // 1. Live registries/deps.toml carries 4 zero-dep decided rows and 4 honest [OPEN] rows
-        // (until constellation.lock pins revisions and the owner completes review).
+        // 1. Live registries/deps.toml carries 4 zero-dep decided rows and 6 honest [OPEN] rows
+        // (4 §32.5 areas + 2 GOV.09 G2 dev-tool rows until owner review and constellation.lock pins).
         let live_rep = check_deps_text(&deps, &[]).expect("live deps.toml must pass GOV.06");
-        assert_eq!(live_rep.decisions, 8);
+        assert_eq!(live_rep.decisions, 10);
         assert_eq!(live_rep.decided, 4);
-        assert_eq!(live_rep.open, 4);
+        assert_eq!(live_rep.open, 6);
+        assert_eq!(live_rep.tools, 2);
         assert_eq!(live_rep.closure_edges, 0);
 
         // Smuggling crates under live [OPEN] rows (DEP-CERTS or DEP-COMPRESS) fails closed.
@@ -1031,9 +1032,10 @@ unsafe_digest = \"22222222222222222222222222222222222222222222222222222222222222
         ];
         let rep = check_deps_text(&reviewed_deps, &clean_edges)
             .expect("synthetic reviewed fixture must pass GOV.06");
-        assert_eq!(rep.decisions, 8);
+        assert_eq!(rep.decisions, 10);
         assert_eq!(rep.decided, 6);
-        assert_eq!(rep.open, 2);
+        assert_eq!(rep.open, 4);
+        assert_eq!(rep.tools, 2);
         assert_eq!(rep.closure_edges, 3);
 
         // Seeded fault 1 (fos-oiv1l Notes): substitute an unreviewed transitive dep in a permitted family.
@@ -1127,5 +1129,251 @@ unsafe_digest = \"22222222222222222222222222222222222222222222222222222222222222
         assert_eq!(err.group, RegistryGroup::Deps);
         assert_eq!(err.key, "shader-frontend");
         assert_eq!(err.reason, RegistryReason::MissingRequiredArea);
+    }
+
+    #[test]
+    fn gov09_g2_dev_tool_rows_and_genmc_record_refusal() {
+        use crate::registries::{GenmcToolsReport, check_deps_text, check_genmc_record_text};
+
+        let deps = fs::read_to_string(repo_root().join("registries/deps.toml")).expect("deps.toml");
+        let sample_record = r#"{"case":"publication-release","compiler":"rustc 1.100.0-nightly (908501772 2026-08-30)","coverage":"bounded","diagnostics":[],"digest":"56df42786f145dfd56df42786f145dfd56df42786f145dfd56df42786f145dfd","genmc":"v0.20.0 fab5bba","genmc_llvm":"21.1.8","harness_sha256":"1111111111111111111111111111111111111111111111111111111111111111","intrinsics":[],"ir_sha256":"2222222222222222222222222222222222222222222222222222222222222222","model":"rc11","proof_llvm":"21.1.8","proof_rustc":"1.93.0 (254b59607 2026-01-19)","result":"executions=2 blocked=0","schema":2,"spec_sha256":"3333333333333333333333333333333333333333333333333333333333333333","subject_receipt":"4444444444444444444444444444444444444444444444444444444444444444","subject_sha256":"5555555555555555555555555555555555555555555555555555555555555555","threads":1,"trace_divergent":[],"trace_matched":["Wrlx"],"trace_uncompared":[],"trace_unexercised":[],"unroll":2,"verdict":"bounded-clean","warnings":[]}"#;
+
+        // 1. Live deps.toml carries both GenMC and proof-rustc as explicit [OPEN] dev-tool rows.
+        assert_eq!(
+            check_genmc_record_text(&deps, sample_record, false),
+            Ok(GenmcToolsReport {
+                matched_tools: 2,
+                decided_tools: 0,
+                open_tools: 2,
+            })
+        );
+        // Obsolete schema 1, unknown schema 3, missing fields, and extra fields fail closed.
+        let schema1 = sample_record.replacen("\"schema\":2", "\"schema\":1", 1);
+        assert_eq!(
+            check_genmc_record_text(&deps, &schema1, false)
+                .unwrap_err()
+                .reason,
+            RegistryReason::ParseError
+        );
+        let schema3 = sample_record.replacen("\"schema\":2", "\"schema\":3", 1);
+        assert_eq!(
+            check_genmc_record_text(&deps, &schema3, false)
+                .unwrap_err()
+                .reason,
+            RegistryReason::ParseError
+        );
+        let missing_trace = sample_record.replacen("\"trace_matched\":[\"Wrlx\"],", "", 1);
+        assert_eq!(
+            check_genmc_record_text(&deps, &missing_trace, false)
+                .unwrap_err()
+                .reason,
+            RegistryReason::ParseError
+        );
+        let extra_field =
+            sample_record.replacen("\"warnings\":[]}", "\"warnings\":[],\"extra\":1}", 1);
+        assert_eq!(
+            check_genmc_record_text(&deps, &extra_field, false)
+                .unwrap_err()
+                .reason,
+            RegistryReason::ParseError
+        );
+
+        // 2. Promotion gating (`require_decided = true`) refuses live [OPEN] dev-tool rows.
+        let err = check_genmc_record_text(&deps, sample_record, true).unwrap_err();
+        assert_eq!(err.group, RegistryGroup::Deps);
+        assert_eq!(err.row, 9);
+        assert_eq!(err.key, "DEP-TOOL-GENMC");
+        assert_eq!(err.reason, RegistryReason::UnreviewedDevTool);
+
+        // 3. Synthetic reviewed fixture with both dev-tool rows decided passes `require_decided`.
+        let reviewed_tools = deps
+            .replacen(
+                "id = \"DEP-TOOL-GENMC\"\n\
+area = \"dev-tool\"\n\
+tool = \"genmc\"\n\
+pin = \"v0.20.0 fab5bba\"\n\
+llvm = \"21.1.8\"\n\
+source = \"https://github.com/MPI-SWS/genmc\"\n\
+ships = false\n\
+need = \"Bounded RC11/IMM stateless model checking of reduced Rust protocols at pinned LLVM IR (GOV.09 G2 / LAB.10)\"\n\
+status = \"open\"\n\
+owner = \"owner\"\n\
+review_due = \"2026-12-31\"\n\
+deciding_gate = \"G2\"",
+                "id = \"DEP-TOOL-GENMC\"\n\
+area = \"dev-tool\"\n\
+tool = \"genmc\"\n\
+pin = \"v0.20.0 fab5bba\"\n\
+llvm = \"21.1.8\"\n\
+source = \"https://github.com/MPI-SWS/genmc\"\n\
+ships = false\n\
+need = \"Bounded RC11/IMM stateless model checking of reduced Rust protocols at pinned LLVM IR (GOV.09 G2 / LAB.10)\"\n\
+status = \"decided\"\n\
+reviewer = \"synthetic-tool-reviewer\"\n\
+review_evidence = \"synthetic-reviewed-g2-genmc-pin\"",
+                1,
+            )
+            .replacen(
+                "id = \"DEP-TOOL-PROOF-RUSTC\"\n\
+area = \"dev-tool\"\n\
+tool = \"proof_rustc\"\n\
+pin = \"1.93.0 (254b59607 2026-01-19)\"\n\
+llvm = \"21.1.8\"\n\
+source = \"https://static.rust-lang.org/dist/rust-1.93.0\"\n\
+ships = false\n\
+need = \"Separately pinned Rust proof compiler whose LLVM major matches GenMC v0.20.0 (LLVM 21.1.8 vs workspace nightly LLVM 23; plan §29.11)\"\n\
+status = \"open\"\n\
+owner = \"owner\"\n\
+review_due = \"2026-12-31\"\n\
+deciding_gate = \"G2\"",
+                "id = \"DEP-TOOL-PROOF-RUSTC\"\n\
+area = \"dev-tool\"\n\
+tool = \"proof_rustc\"\n\
+pin = \"1.93.0 (254b59607 2026-01-19)\"\n\
+llvm = \"21.1.8\"\n\
+source = \"https://static.rust-lang.org/dist/rust-1.93.0\"\n\
+ships = false\n\
+need = \"Separately pinned Rust proof compiler whose LLVM major matches GenMC v0.20.0 (LLVM 21.1.8 vs workspace nightly LLVM 23; plan §29.11)\"\n\
+status = \"decided\"\n\
+reviewer = \"synthetic-tool-reviewer\"\n\
+review_evidence = \"synthetic-reviewed-g2-proof-rustc-pin\"",
+                1,
+            );
+        assert_eq!(
+            check_genmc_record_text(&reviewed_tools, sample_record, true),
+            Ok(GenmcToolsReport {
+                matched_tools: 2,
+                decided_tools: 2,
+                open_tools: 0,
+            })
+        );
+
+        // 4. Drifted GenMC commit/pin is refused without echoing hostile canary bytes.
+        let drifted_genmc = sample_record.replacen(
+            "\"genmc\":\"v0.20.0 fab5bba\"",
+            "\"genmc\":\"v0.20.0 CANARY_SECRET_TOKEN\"",
+            1,
+        );
+        let err = check_genmc_record_text(&deps, &drifted_genmc, false).unwrap_err();
+        assert_eq!(err.group, RegistryGroup::Deps);
+        assert_eq!(err.key, "dev-tool/genmc");
+        assert_eq!(err.reason, RegistryReason::UnledgeredDevTool);
+        let rendered = err.to_string();
+        assert!(rendered.contains("key=dev-tool/genmc"));
+        assert!(!rendered.contains("CANARY_SECRET_TOKEN"));
+
+        // 5. Drifted GenMC LLVM or mismatched LLVM major fails closed.
+        let drifted_llvm = sample_record
+            .replacen("\"genmc_llvm\":\"21.1.8\"", "\"genmc_llvm\":\"21.1.9\"", 1)
+            .replacen("\"proof_llvm\":\"21.1.8\"", "\"proof_llvm\":\"21.1.9\"", 1);
+        let err = check_genmc_record_text(&deps, &drifted_llvm, false).unwrap_err();
+        assert_eq!(err.key, "dev-tool/genmc");
+        assert_eq!(err.reason, RegistryReason::UnledgeredDevTool);
+
+        let split_llvm =
+            sample_record.replacen("\"proof_llvm\":\"21.1.8\"", "\"proof_llvm\":\"22.0.0\"", 1);
+        let err = check_genmc_record_text(&deps, &split_llvm, false).unwrap_err();
+        assert_eq!(err.key, "dev-tool/llvm-major");
+        assert_eq!(err.reason, RegistryReason::UnledgeredDevTool);
+
+        // 6. Drifted proof rustc pin (e.g. workspace nightly) fails closed.
+        let drifted_rustc = sample_record.replacen(
+            "\"proof_rustc\":\"1.93.0 (254b59607 2026-01-19)\"",
+            "\"proof_rustc\":\"1.100.0-nightly (908501772 2026-08-30)\"",
+            1,
+        );
+        let err = check_genmc_record_text(&deps, &drifted_rustc, false).unwrap_err();
+        assert_eq!(err.key, "dev-tool/proof_rustc");
+        assert_eq!(err.reason, RegistryReason::UnledgeredDevTool);
+
+        // 7. Missing either tool row from deps.toml refuses the GenMC record.
+        let cut_tools = deps
+            .find("\n[[decisions]]\nid = \"DEP-TOOL-GENMC\"")
+            .unwrap();
+        let no_tools = format!("{}\n", &deps[..cut_tools]);
+        let err = check_genmc_record_text(&no_tools, sample_record, false).unwrap_err();
+        assert_eq!(err.key, "dev-tool/genmc");
+        assert_eq!(err.reason, RegistryReason::UnledgeredDevTool);
+
+        let cut_proof = deps
+            .find("\n[[decisions]]\nid = \"DEP-TOOL-PROOF-RUSTC\"")
+            .unwrap();
+        let no_proof = format!("{}\n", &deps[..cut_proof]);
+        let err = check_genmc_record_text(&no_proof, sample_record, false).unwrap_err();
+        assert_eq!(err.key, "dev-tool/proof_rustc");
+        assert_eq!(err.reason, RegistryReason::UnledgeredDevTool);
+
+        // 8. Tool row invariants: ships must be explicitly false, scope must be tool,
+        // source must be https://, admitted crates must stay empty, and tool names unique.
+        let shipping_tool = deps.replacen("\nships = false\n", "\nships = true\n", 1);
+        let err = check_deps_text(&shipping_tool, &[]).unwrap_err();
+        assert_eq!(err.key, "DEP-TOOL-GENMC");
+        assert_eq!(err.reason, RegistryReason::InvalidToolRow);
+
+        let missing_ships = deps.replacen("\nships = false\n", "\n", 1);
+        let err = check_deps_text(&missing_ships, &[]).unwrap_err();
+        assert_eq!(err.key, "DEP-TOOL-GENMC");
+        assert_eq!(err.reason, RegistryReason::InvalidToolRow);
+
+        let wrong_scope = {
+            let idx = deps.find("id = \"DEP-TOOL-GENMC\"").unwrap();
+            format!(
+                "{}{}",
+                &deps[..idx],
+                deps[idx..].replacen("scope = \"tool\"", "scope = \"service\"", 1)
+            )
+        };
+        let err = check_deps_text(&wrong_scope, &[]).unwrap_err();
+        assert_eq!(err.key, "DEP-TOOL-GENMC");
+        assert_eq!(err.reason, RegistryReason::InvalidToolRow);
+
+        let bad_source = deps.replacen(
+            "source = \"https://github.com/MPI-SWS/genmc\"",
+            "source = \"/tmp/local-genmc\"",
+            1,
+        );
+        let err = check_deps_text(&bad_source, &[]).unwrap_err();
+        assert_eq!(err.key, "DEP-TOOL-GENMC");
+        assert_eq!(err.reason, RegistryReason::InvalidToolRow);
+
+        let tool_with_crate = {
+            let idx = deps.find("id = \"DEP-TOOL-GENMC\"").unwrap();
+            format!(
+                "{}{}",
+                &deps[..idx],
+                deps[idx..].replacen(
+                    "admitted_crates = []",
+                    "admitted_crates = [\"genmc-sys\"]",
+                    1
+                )
+            )
+        };
+        let err = check_deps_text(&tool_with_crate, &[]).unwrap_err();
+        assert_eq!(err.key, "DEP-TOOL-GENMC");
+        assert_eq!(err.reason, RegistryReason::InvalidClosureSpec);
+
+        let dup_tool = deps.replacen("tool = \"proof_rustc\"", "tool = \"genmc\"", 1);
+        let err = check_deps_text(&dup_tool, &[]).unwrap_err();
+        assert_eq!(err.key, "genmc");
+        assert_eq!(err.reason, RegistryReason::DuplicateId);
+
+        // 9. Strict JSON parsing refuses duplicate keys and whitespace-padded tool pins.
+        let dup_key_json = sample_record.replacen(
+            "\"genmc\":\"v0.20.0 fab5bba\"",
+            "\"genmc\":\"v0.20.0 forged\",\"genmc\":\"v0.20.0 fab5bba\"",
+            1,
+        );
+        let err = check_genmc_record_text(&deps, &dup_key_json, false).unwrap_err();
+        assert_eq!(err.key, "genmc-record");
+        assert_eq!(err.reason, RegistryReason::ParseError);
+
+        let padded_pin_json = sample_record.replacen(
+            "\"genmc\":\"v0.20.0 fab5bba\"",
+            "\"genmc\":\" v0.20.0 fab5bba \"",
+            1,
+        );
+        let err = check_genmc_record_text(&deps, &padded_pin_json, false).unwrap_err();
+        assert_eq!(err.key, "genmc-record");
+        assert_eq!(err.reason, RegistryReason::ParseError);
     }
 }

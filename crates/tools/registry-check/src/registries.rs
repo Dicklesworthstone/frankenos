@@ -2351,28 +2351,37 @@ pub fn check_deps_text(
     parse_and_validate_deps(text, observed).map(|(report, _)| report)
 }
 
-/// Parse the build-time tool identity fields from one `fos-mir-gate` GenMC JSON record.
-/// Rejects oversized payloads, duplicate keys, missing required fields, and invalid schemas.
+/// Parse the build-time tool identity fields from one `fos-mir-gate` GenMC schema-2 JSON record.
+/// Rejects oversized payloads, duplicate/extra/missing keys, obsolete schemas, and invalid field types.
 pub fn parse_genmc_record_tools(record_json: &str) -> Result<GenmcRecordTools, &'static str> {
     let map = json::parse_object(record_json)?;
+    if map.len() != 26 {
+        return Err("incomplete or unexpected genmc record fields");
+    }
     let schema = map
         .get("schema")
         .and_then(json::Value::as_u64)
-        .filter(|&s| s == 1 || s == 2)
+        .filter(|&s| s == 2)
         .ok_or("missing or unsupported genmc record schema")?;
-    let case = map
-        .get("case")
-        .and_then(json::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or("missing genmc record case")?;
-    let _ = case;
+    for key in ["threads", "unroll"] {
+        map.get(key)
+            .and_then(json::Value::as_u64)
+            .filter(|&n| n >= 1)
+            .ok_or("missing or invalid genmc integer field")?;
+    }
     let coverage = map
         .get("coverage")
         .and_then(json::Value::as_str)
         .ok_or("missing genmc record coverage")?;
     if coverage != "bounded" {
         return Err("unsupported genmc record coverage");
+    }
+    let model = map
+        .get("model")
+        .and_then(json::Value::as_str)
+        .ok_or("missing genmc record model")?;
+    if !matches!(model, "rc11" | "imm") {
+        return Err("unsupported genmc record model");
     }
     let verdict = map
         .get("verdict")
@@ -2384,24 +2393,59 @@ pub fn parse_genmc_record_tools(record_json: &str) -> Result<GenmcRecordTools, &
     ) {
         return Err("unsupported genmc record verdict");
     }
-    let digest = map
-        .get("digest")
+    for key in [
+        "digest",
+        "harness_sha256",
+        "ir_sha256",
+        "spec_sha256",
+        "subject_receipt",
+        "subject_sha256",
+    ] {
+        let hex = map
+            .get(key)
+            .and_then(json::Value::as_str)
+            .ok_or("missing genmc digest field")?;
+        if !is_valid_hex64(hex) {
+            return Err("invalid genmc digest field");
+        }
+    }
+    for key in [
+        "diagnostics",
+        "intrinsics",
+        "trace_divergent",
+        "trace_matched",
+        "trace_uncompared",
+        "trace_unexercised",
+        "warnings",
+    ] {
+        let arr = map
+            .get(key)
+            .and_then(json::Value::as_arr)
+            .ok_or("missing genmc array field")?;
+        if !arr.iter().all(|v| v.as_str().is_some()) {
+            return Err("non-string element in genmc array field");
+        }
+    }
+    let result_str = map
+        .get("result")
         .and_then(json::Value::as_str)
-        .ok_or("missing genmc record digest")?;
-    if !is_valid_hex64(digest) {
-        return Err("invalid genmc record digest");
+        .ok_or("missing genmc result field")?;
+    if result_str.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("control byte in genmc result field");
     }
     let req_str = |key: &str| -> Result<String, &'static str> {
         let val = map
             .get(key)
             .and_then(json::Value::as_str)
             .filter(|s| !s.is_empty() && s.trim() == *s)
-            .ok_or("missing or untrimmed genmc tool field")?;
+            .ok_or("missing or untrimmed genmc string field")?;
         if val.bytes().any(|b| b < 0x20 || b == 0x7f) {
-            return Err("control byte in genmc tool field");
+            return Err("control byte in genmc string field");
         }
         Ok(val.to_owned())
     };
+    let _ = req_str("case")?;
+    let _ = req_str("compiler")?;
     Ok(GenmcRecordTools {
         schema,
         genmc: req_str("genmc")?,

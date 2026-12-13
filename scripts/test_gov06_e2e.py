@@ -41,8 +41,9 @@ CASES: dict[str, tuple[int, tuple[str, ...], str]] = {
         (
             "status=passed",
             "deps=checked",
-            "deps_decisions=8",
-            "deps_open=4",
+            "deps_decisions=10",
+            "deps_open=6",
+            "deps_tools=2",
             "deps_edges=0",
         ),
         "registry-check",
@@ -52,8 +53,9 @@ CASES: dict[str, tuple[int, tuple[str, ...], str]] = {
         (
             "status=passed",
             "deps=checked",
-            "deps_decisions=8",
-            "deps_open=2",
+            "deps_decisions=10",
+            "deps_open=4",
+            "deps_tools=2",
             "deps_edges=3",
         ),
         "registry-check",
@@ -226,18 +228,142 @@ CASES: dict[str, tuple[int, tuple[str, ...], str]] = {
         ("status=failed", "primitive=ed25519", "reason=NonCanonicalScalar"),
         "fos-kernel-crypto",
     ),
+    "gov09-g2-tool-genmc-record-matches-open-ledger": (
+        0,
+        (
+            "status=passed",
+            "deps=checked",
+            "deps_decisions=10",
+            "deps_open=6",
+            "deps_tools=2",
+            "genmc_tools=checked",
+            "genmc_tools_decided=0",
+            "genmc_tools_open=2",
+        ),
+        "registry-check",
+    ),
+    "gov09-g2-tool-genmc-record-require-decided-rejects-open": (
+        1,
+        (
+            "status=failed",
+            "group=Deps",
+            "row=9",
+            "key=DEP-TOOL-GENMC",
+            "reason=UnreviewedDevTool",
+        ),
+        "registry-check",
+    ),
+    "gov09-g2-tool-genmc-record-reviewed-fixture-decided-passes": (
+        0,
+        (
+            "status=passed",
+            "deps=checked",
+            "deps_decisions=10",
+            "deps_open=4",
+            "deps_tools=2",
+            "genmc_tools=checked",
+            "genmc_tools_decided=2",
+            "genmc_tools_open=0",
+        ),
+        "registry-check",
+    ),
+    "gov09-g2-tool-drifted-genmc-pin-rejected": (
+        1,
+        (
+            "status=failed",
+            "group=Deps",
+            "row=9",
+            "key=dev-tool/genmc",
+            "reason=UnledgeredDevTool",
+        ),
+        "registry-check",
+    ),
+    "gov09-g2-tool-drifted-proof-rustc-rejected": (
+        1,
+        (
+            "status=failed",
+            "group=Deps",
+            "row=10",
+            "key=dev-tool/proof_rustc",
+            "reason=UnledgeredDevTool",
+        ),
+        "registry-check",
+    ),
+    "gov09-g2-tool-missing-ledger-row-rejected": (
+        1,
+        (
+            "status=failed",
+            "group=Deps",
+            "row=1",
+            "key=dev-tool/genmc",
+            "reason=UnledgeredDevTool",
+        ),
+        "registry-check",
+    ),
+    "gov09-g2-tool-shipping-dev-tool-rejected": (
+        1,
+        (
+            "status=failed",
+            "group=Deps",
+            "row=9",
+            "key=DEP-TOOL-GENMC",
+            "reason=InvalidToolRow",
+        ),
+        "registry-check",
+    ),
+    "gov09-g2-tool-duplicate-json-key-unavailable": (
+        2,
+        (
+            "status=unavailable",
+            "group=Deps",
+            "key=genmc-record",
+            "reason=MalformedGenmcRecord",
+        ),
+        "registry-check",
+    ),
+    "gov09-g2-tool-missing-record-file-unavailable": (
+        2,
+        (
+            "status=unavailable",
+            "group=Deps",
+            "key=genmc-record",
+            "reason=MissingFile",
+        ),
+        "registry-check",
+    ),
     "gov06-repeat-clean-determinism-control": (
         0,
         (
             "status=passed",
             "deps=checked",
-            "deps_decisions=8",
-            "deps_open=4",
+            "deps_decisions=10",
+            "deps_open=6",
+            "deps_tools=2",
             "deps_edges=0",
         ),
         "registry-check",
     ),
 }
+
+SAMPLE_GENMC_RECORD = (
+    '{"case":"publication-release",'
+    '"compiler":"rustc 1.100.0-nightly (908501772 2026-08-30)",'
+    '"coverage":"bounded","diagnostics":[],'
+    '"digest":"56df42786f145dfd56df42786f145dfd56df42786f145dfd56df42786f145dfd",'
+    '"genmc":"v0.20.0 fab5bba","genmc_llvm":"21.1.8",'
+    '"harness_sha256":"1111111111111111111111111111111111111111111111111111111111111111",'
+    '"intrinsics":[],'
+    '"ir_sha256":"2222222222222222222222222222222222222222222222222222222222222222",'
+    '"model":"rc11","proof_llvm":"21.1.8",'
+    '"proof_rustc":"1.93.0 (254b59607 2026-01-19)",'
+    '"result":"executions=2 blocked=0","schema":2,'
+    '"spec_sha256":"3333333333333333333333333333333333333333333333333333333333333333",'
+    '"subject_receipt":"4444444444444444444444444444444444444444444444444444444444444444",'
+    '"subject_sha256":"5555555555555555555555555555555555555555555555555555555555555555",'
+    '"threads":1,"trace_divergent":[],"trace_matched":["Wrlx"],'
+    '"trace_uncompared":[],"trace_unexercised":[],'
+    '"unroll":2,"verdict":"bounded-clean","warnings":[]}\n'
+)
 
 CLEAN_EDGES_TSV = (
     "fos-lab\tfos-seam\tnormal\n"
@@ -399,6 +525,68 @@ def make_synthetic_reviewed_deps(text: str) -> str:
     return text.replace(svc_old, svc_new, 1).replace(comp_old, comp_new, 1)
 
 
+def make_synthetic_reviewed_tools_deps(text: str) -> str:
+    """Promote DEP-TOOL-GENMC and DEP-TOOL-PROOF-RUSTC to synthetic reviewed rows
+    in a test fixture without fabricating owner review in the live registry."""
+    genmc_old = (
+        'id = "DEP-TOOL-GENMC"\n'
+        'area = "dev-tool"\n'
+        'tool = "genmc"\n'
+        'pin = "v0.20.0 fab5bba"\n'
+        'llvm = "21.1.8"\n'
+        'source = "https://github.com/MPI-SWS/genmc"\n'
+        'ships = false\n'
+        'need = "Bounded RC11/IMM stateless model checking of reduced Rust protocols at pinned LLVM IR (GOV.09 G2 / LAB.10)"\n'
+        'status = "open"\n'
+        'owner = "owner"\n'
+        'review_due = "2026-12-31"\n'
+        'deciding_gate = "G2"'
+    )
+    genmc_new = (
+        'id = "DEP-TOOL-GENMC"\n'
+        'area = "dev-tool"\n'
+        'tool = "genmc"\n'
+        'pin = "v0.20.0 fab5bba"\n'
+        'llvm = "21.1.8"\n'
+        'source = "https://github.com/MPI-SWS/genmc"\n'
+        'ships = false\n'
+        'need = "Bounded RC11/IMM stateless model checking of reduced Rust protocols at pinned LLVM IR (GOV.09 G2 / LAB.10)"\n'
+        'status = "decided"\n'
+        'reviewer = "synthetic-e2e-tool-reviewer"\n'
+        'review_evidence = "synthetic-reviewed-g2-genmc-pin"'
+    )
+    proof_old = (
+        'id = "DEP-TOOL-PROOF-RUSTC"\n'
+        'area = "dev-tool"\n'
+        'tool = "proof_rustc"\n'
+        'pin = "1.93.0 (254b59607 2026-01-19)"\n'
+        'llvm = "21.1.8"\n'
+        'source = "https://static.rust-lang.org/dist/rust-1.93.0"\n'
+        'ships = false\n'
+        'need = "Separately pinned Rust proof compiler whose LLVM major matches GenMC v0.20.0 (LLVM 21.1.8 vs workspace nightly LLVM 23; plan §29.11)"\n'
+        'status = "open"\n'
+        'owner = "owner"\n'
+        'review_due = "2026-12-31"\n'
+        'deciding_gate = "G2"'
+    )
+    proof_new = (
+        'id = "DEP-TOOL-PROOF-RUSTC"\n'
+        'area = "dev-tool"\n'
+        'tool = "proof_rustc"\n'
+        'pin = "1.93.0 (254b59607 2026-01-19)"\n'
+        'llvm = "21.1.8"\n'
+        'source = "https://static.rust-lang.org/dist/rust-1.93.0"\n'
+        'ships = false\n'
+        'need = "Separately pinned Rust proof compiler whose LLVM major matches GenMC v0.20.0 (LLVM 21.1.8 vs workspace nightly LLVM 23; plan §29.11)"\n'
+        'status = "decided"\n'
+        'reviewer = "synthetic-e2e-tool-reviewer"\n'
+        'review_evidence = "synthetic-reviewed-g2-proof-rustc-pin"'
+    )
+    if genmc_old not in text or proof_old not in text:
+        raise ValueError("live registries/deps.toml did not match expected open tool rows")
+    return text.replace(genmc_old, genmc_new, 1).replace(proof_old, proof_new, 1)
+
+
 def prepare_case(
     case: str,
     case_dir: Path,
@@ -449,6 +637,9 @@ def prepare_case(
     sites_tsv.write_text("", encoding="utf-8")
     closure_tsv = case_dir / "deps_closure.tsv"
     use_closure_tsv = False
+    genmc_record_file = case_dir / "genmc_record.json"
+    use_genmc_record = False
+    require_decided_tools = False
 
     if case in ("gov06-clean-live-deps-registry", "gov06-repeat-clean-determinism-control"):
         (case_dir / "note.txt").write_text(f"# canary: {canary}\n", encoding="utf-8")
@@ -552,6 +743,72 @@ def prepare_case(
     elif case == "gov06-empty-closure-tsv-unavailable":
         closure_tsv.write_text(f"# canary: {canary}\n# empty\n", encoding="utf-8")
         use_closure_tsv = True
+    elif case == "gov09-g2-tool-genmc-record-matches-open-ledger":
+        (case_dir / "note.txt").write_text(f"# canary: {canary}\n", encoding="utf-8")
+        genmc_record_file.write_text(SAMPLE_GENMC_RECORD, encoding="utf-8")
+        use_genmc_record = True
+    elif case == "gov09-g2-tool-genmc-record-require-decided-rejects-open":
+        (case_dir / "note.txt").write_text(f"# canary: {canary}\n", encoding="utf-8")
+        genmc_record_file.write_text(SAMPLE_GENMC_RECORD, encoding="utf-8")
+        use_genmc_record = True
+        require_decided_tools = True
+    elif case == "gov09-g2-tool-genmc-record-reviewed-fixture-decided-passes":
+        (case_dir / "note.txt").write_text(f"# canary: {canary}\n", encoding="utf-8")
+        deps_path = reg_dir / "deps.toml"
+        deps_path.write_text(
+            make_synthetic_reviewed_tools_deps(deps_path.read_text(encoding="utf-8")),
+            encoding="utf-8",
+        )
+        genmc_record_file.write_text(SAMPLE_GENMC_RECORD, encoding="utf-8")
+        use_genmc_record = True
+        require_decided_tools = True
+    elif case == "gov09-g2-tool-drifted-genmc-pin-rejected":
+        genmc_record_file.write_text(
+            SAMPLE_GENMC_RECORD.replace(
+                '"genmc":"v0.20.0 fab5bba"', f'"genmc":"v0.20.0 {canary}"', 1
+            ),
+            encoding="utf-8",
+        )
+        use_genmc_record = True
+    elif case == "gov09-g2-tool-drifted-proof-rustc-rejected":
+        genmc_record_file.write_text(
+            SAMPLE_GENMC_RECORD.replace(
+                '"proof_rustc":"1.93.0 (254b59607 2026-01-19)"',
+                f'"proof_rustc":"1.100.0-nightly ({canary[:9]} 2026-08-30)"',
+                1,
+            ),
+            encoding="utf-8",
+        )
+        use_genmc_record = True
+    elif case == "gov09-g2-tool-missing-ledger-row-rejected":
+        deps_path = reg_dir / "deps.toml"
+        text = f"# canary: {canary}\n" + deps_path.read_text(encoding="utf-8")
+        cut = text.index('\n[[decisions]]\nid = "DEP-TOOL-GENMC"')
+        deps_path.write_text(text[:cut] + "\n", encoding="utf-8")
+        genmc_record_file.write_text(SAMPLE_GENMC_RECORD, encoding="utf-8")
+        use_genmc_record = True
+    elif case == "gov09-g2-tool-shipping-dev-tool-rejected":
+        deps_path = reg_dir / "deps.toml"
+        text = f"# canary: {canary}\n" + deps_path.read_text(encoding="utf-8")
+        deps_path.write_text(
+            text.replace("\nships = false\n", "\nships = true\n", 1),
+            encoding="utf-8",
+        )
+        genmc_record_file.write_text(SAMPLE_GENMC_RECORD, encoding="utf-8")
+        use_genmc_record = True
+    elif case == "gov09-g2-tool-duplicate-json-key-unavailable":
+        genmc_record_file.write_text(
+            SAMPLE_GENMC_RECORD.replace(
+                '"genmc":"v0.20.0 fab5bba"',
+                f'"genmc":"v0.20.0 {canary}","genmc":"v0.20.0 fab5bba"',
+                1,
+            ),
+            encoding="utf-8",
+        )
+        use_genmc_record = True
+    elif case == "gov09-g2-tool-missing-record-file-unavailable":
+        (case_dir / "note.txt").write_text(f"# canary: {canary}\n", encoding="utf-8")
+        use_genmc_record = True
     else:
         raise ValueError(f"unhandled GOV.06 case: {case}")
 
@@ -566,6 +823,10 @@ def prepare_case(
     ]
     if use_closure_tsv:
         cmd.extend(["--deps-closure-tsv", str(closure_tsv)])
+    elif use_genmc_record:
+        cmd.extend(["--genmc-record", str(genmc_record_file)])
+        if require_decided_tools:
+            cmd.append("--require-decided-tools")
     else:
         cmd.append("--check-deps")
     return cmd

@@ -34,6 +34,13 @@ impl Value {
         }
     }
 
+    pub fn as_arr(&self) -> Option<&[Value]> {
+        match self {
+            Self::Array(arr) => Some(arr),
+            _ => None,
+        }
+    }
+
     pub fn as_u64(&self) -> Option<u64> {
         match self {
             Self::Int(n) if *n >= 0 => Some(*n as u64),

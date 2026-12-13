@@ -111,7 +111,11 @@ class Landing(unittest.TestCase):
             "tests::gov02_tests::gov06_deps_admission_and_closure_rejects_unreviewed_transitive_tokio_and_kernel_ext",
             cases,
         )
-        self.assertGreaterEqual(len(cases), 20)
+        self.assertIn(
+            "tests::gov02_tests::gov09_g2_dev_tool_rows_and_genmc_record_refusal",
+            cases,
+        )
+        self.assertGreaterEqual(len(cases), 21)
         log = self.log.replace("tests/controls.rs (target/controls-abcd)",
                                "unittests src/lib.rs (target/registry_check-abcd)")
         log = log.replace("test refuse ... ok\n", "".join(f"test {c} ... ok\n" for c in cases))
