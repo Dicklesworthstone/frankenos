@@ -4,6 +4,7 @@ import ast
 from collections import Counter
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -17,6 +18,8 @@ import gov02_evidence as gov02
 import mir_evidence as mir
 import test_gov02_e2e as gov02_fixtures
 import test_gov09_e2e as mir_fixtures
+import test_gov09_g1_e2e as mir_g1_fixtures
+import test_gov09_g2_e2e as mir_g2_fixtures
 
 PASS, FAIL, MISSING = "passed", "failed", "did not run"
 # Target -> (source, minimum tests, embedding). Empty bin harnesses earn no credit.
@@ -38,8 +41,59 @@ TARGETS = {
 }
 LIBRARIES = {name for name, (path, _, kind) in TARGETS.items()
              if "/src/" in path and kind != "CompileFail"}
+# Separate-workspace fos-mir-gate test targets (fos-7asei). Every non-live
+# target gates landings with explicit case counts; gov09_g2_genmc stays ignored.
+MIR_TARGETS = {
+    "fos-mir-gate": ("lab/fos-mir-gate/src/lib.rs", 1, "Static"),
+    "gov09_unit": ("lab/fos-mir-gate/tests/gov09_unit.rs", 6, "Static"),
+    "gov09_g1_unit": ("lab/fos-mir-gate/tests/gov09_g1_unit.rs", 5, "Static"),
+    "gov09_g1_e2e": ("lab/fos-mir-gate/tests/gov09_g1_e2e.rs", 1, "Static"),
+    "gov09_g2_unit": ("lab/fos-mir-gate/tests/gov09_g2_unit.rs", 9, "Static"),
+    mir.LANE: ("lab/fos-mir-gate/tests/gov09_e2e.rs", 1, "Static"),
+}
+MIR_EMPTY = {
+    "lab/fos-mir-gate/src/main.rs": ("bin", "fos-mir-gate"),
+}
+MIR_IGNORED = {
+    "lab/fos-mir-gate/tests/gov09_g2_genmc.rs": (
+        "test",
+        "gov09_g2_genmc",
+        ["genmc_lane_finds_missing_release_and_never_passes_unsupported_or_forged_runs"],
+    ),
+}
+MIR_CASES = {
+    "fos-mir-gate": ["sha256::tests::nist_sha256_vectors"],
+    "gov09_unit": [
+        "ffp_detects_hidden_macro_unsafe_and_enforces_ledger_and_receipt_invalidation",
+        "hosted_escape_rule_sees_std_calls_whose_mir_paths_would_be_trimmed",
+        "xql_separates_generic_hosted_escape_and_irq_allocation_and_classifies_opaque_edges",
+        "lock_order_verifier_accepts_disjoint_and_rejects_callback_inversions_and_leaks",
+        "compiler_and_dependency_digest_changes_invalidate_receipt_and_yield_points_are_counted",
+        "forbid_unsafe_macro_and_non_drop_unwind_leak_and_asm_summary_are_verified",
+    ],
+    "gov09_g1_unit": [
+        "zw9_emits_conservative_conflict_ranges_for_atomics_unsafecell_volatile_and_opaque_ops",
+        "w3_compares_exported_traces_against_independent_annotations_and_rejects_ordering_defects",
+        "runtime_ordering_and_distinct_compare_exchange_outcomes_cannot_claim_acquire",
+        "zw9_unresolved_branch_and_call_aliases_preserve_wildcard_conflicts",
+        "w3_perturbed_range_in_multi_defect_trace_identifies_earliest_disagreement",
+    ],
+    "gov09_g1_e2e": [mir.G1_TEST],
+    "gov09_g2_unit": [
+        "spec_accepts_bounded_publication_and_refuses_unbounded_unmodelled_or_injected_specs",
+        "harness_is_deterministic_and_binds_subject_spec_and_error_label",
+        "classifier_requires_complete_matching_genmc_results",
+        "kit_refuses_llvm_major_mismatch_and_pin_drift",
+        "checked_ir_must_come_from_proof_rustc_and_contain_this_harness",
+        "record_digest_changes_with_every_bound_input",
+        "stored_record_goes_stale_when_mir_compiler_or_proof_inputs_change",
+        "cli_refuses_a_stored_record_it_cannot_check",
+        "genmc_traces_must_agree_with_the_mir_trace_export",
+    ],
+    mir.LANE: [mir.TEST],
+}
 PYTHON_SUITES = {
-    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 43),
+    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 47),
     "security-spec": ("scripts/test_security_spec.py", "SecuritySpec", 5),
     "graft-spec": ("scripts/test_graft_spec.py", "GraftSpec", 4),
     "spec-template": ("scripts/test_spec_template.py", "SpecTemplate", 16),
@@ -267,11 +321,73 @@ CASES = {
     ],
 }
 
-def cargo_metadata():
-    result = subprocess.run(["cargo", "metadata", "--locked", "--offline", "--no-deps",
-                             "--format-version", "1"], cwd=ROOT, capture_output=True, timeout=60)
+def cargo_metadata(manifest=None):
+    cmd = ["cargo", "metadata", "--locked", "--offline", "--no-deps", "--format-version", "1"]
+    if manifest is not None:
+        cmd.extend(["--manifest-path", str(manifest)])
+    result = subprocess.run(cmd, cwd=ROOT, capture_output=True, timeout=60)
     require(result.returncode == 0, "Cargo target discovery failed")
     return decode(result.stdout.decode())
+
+
+def mir_cargo_metadata():
+    return cargo_metadata(ROOT / "crates/lab/fos-mir-gate/Cargo.toml")
+
+
+def mir_inventory(metadata):
+    """Discover and verify every Cargo target of the isolated fos-mir-gate crate."""
+    expected = {path: (*identity, None, None) for path, identity in MIR_EMPTY.items()}
+    for path, (kind, name, ignored_cases) in MIR_IGNORED.items():
+        expected[path] = (kind, name, None, list(ignored_cases))
+    for name, (relative, _, _) in MIR_TARGETS.items():
+        if name == "fos-mir-gate":
+            expected[relative] = ("lib", "fos_mir_gate", name, None)
+        else:
+            target_name = "gov09_e2e" if name == mir.LANE else name
+            expected[relative] = ("test", target_name, name, None)
+
+    mir_root = (ROOT / "crates/lab/fos-mir-gate").resolve()
+    require(Path(metadata["workspace_root"]).resolve() == mir_root,
+            "foreign fos-mir-gate Cargo workspace")
+    harnesses = {}
+    ignored_harnesses = {}
+    for package in metadata["packages"]:
+        for target in package["targets"]:
+            source = Path(target["src_path"]).relative_to(ROOT / "crates").as_posix()
+            require(source in expected, f"unreviewed or repeated fos-mir-gate target {source}")
+            kind, name, credit, ignored_cases = expected.pop(source)
+            _, owner, path = source.split("/", 2)
+            require((package["name"], target["kind"], target["name"]) == (owner, [kind], name)
+                    and target["test"] is True and target["doctest"] is (kind == "lib"),
+                    f"changed fos-mir-gate target {source}")
+            stem = name.replace("-", "_")
+            banner = f"{path} {stem}" if kind == "test" else f"unittests {path} {stem}"
+            require(banner not in harnesses, f"ambiguous fos-mir-gate target {banner}")
+            harnesses[banner] = credit
+            if ignored_cases is not None:
+                ignored_harnesses[banner] = ignored_cases
+            if kind == "lib":
+                harnesses[f"Doc-tests {stem}"] = None
+    require(not expected, f"omitted fos-mir-gate targets {sorted(expected)}")
+    require(Counter(x for x in harnesses.values() if x) == Counter(MIR_TARGETS.keys()),
+            "incomplete fos-mir-gate target coverage")
+    require(len(ignored_harnesses) == len(MIR_IGNORED),
+            "incomplete fos-mir-gate ignored target coverage")
+    return harnesses, ignored_harnesses
+
+
+def freeze_mir():
+    """Freeze reviewed test cases and source digests for every fos-mir-gate target."""
+    fixtures = {}
+    require(set(MIR_CASES) == set(MIR_TARGETS), "missing or unreviewed fos-mir-gate suites")
+    for name, (relative, floor, embedding) in MIR_TARGETS.items():
+        path = ROOT / "crates" / relative
+        cases = MIR_CASES[name]
+        require(len(cases) >= floor, f"missing required tests in {relative}")
+        fixtures[name] = dict(embedding=embedding, fixture=sha(path), cases=cases)
+    names = [case for row in fixtures.values() for case in row["cases"]]
+    require(names and len(names) == len(set(names)), "empty or ambiguous fos-mir-gate inventory")
+    return fixtures
 
 
 # Empty harnesses are still required in Cargo's output. They cannot supply
@@ -577,9 +693,11 @@ def gov02_vectors(log, base, overlay, interrupted=False):
     return PASS if complete else MISSING
 
 
-def tests(log, rc, fixtures, harnesses, base=None, overlay=False, *, service_os="linux"):
+def tests(log, rc, fixtures, harnesses, base=None, overlay=False, *, service_os="linux",
+          ignored_harnesses=None, aggregate="cargo-test"):
     # Cargo runs the harnesses serially but RCH multiplexes two streams.
     # Pair stderr banners with stdout result blocks by ordinal, never proximity.
+    ignored_map = ignored_harnesses or {}
     banners = []
     blocks = []
     current = None
@@ -606,33 +724,43 @@ def tests(log, rc, fixtures, harnesses, base=None, overlay=False, *, service_os=
                 current[1].append((case[1], case[2]))
         elif line.startswith("test result: "):
             failed |= line.startswith("test result: FAILED.")
-            total = re.match(r"test result: ok\. (\d+) passed; 0 failed; 0 ignored; "
+            total = re.match(r"test result: ok\. (\d+) passed; 0 failed; (\d+) ignored; "
                              r"0 measured; 0 filtered out;", line)
             if current is None:
                 malformed = True
             else:
                 count, cases = current
-                counted = total is not None and total[1] == count == str(len(cases))
-                blocks.append((cases, counted))
+                passed_n = total[1] if total is not None else None
+                ignored_n = total[2] if total is not None else None
+                blocks.append((cases, count, passed_n, ignored_n))
                 current = None
 
     terminal = rc == 0 and len(re.findall(r"(?m)^\[RCH\] remote \S+ \([\d.]+s\)$", log)) == 1
     complete = (terminal and current is None and not malformed and len(blocks) == len(banners)
                 and Counter(banners) == Counter(harnesses.keys()))
     results = dict.fromkeys(fixtures, MISSING)
-    for banner, (cases, counted) in zip(banners, blocks):
+    for banner, (cases, count, passed_n, ignored_n) in zip(banners, blocks):
         if banner not in harnesses:
             continue
         name = harnesses[banner]
         names = [case for case, _ in cases]
+        counted_ok = (passed_n is not None and ignored_n == "0"
+                      and passed_n == count == str(len(cases)))
         if any(status == "FAILED" for _, status in cases) or len(names) != len(set(names)):
             failed = True
             if name:
                 results[name] = FAIL
-        elif not name:
-            if names or not counted:
+        elif banner in ignored_map:
+            expected_ignored = ignored_map[banner]
+            ignored_ok = (passed_n == "0" and ignored_n == count == str(len(cases))
+                          and all(s.startswith("ignored") for _, s in cases)
+                          and Counter(names) == Counter(expected_ignored))
+            if not ignored_ok:
                 malformed = True
-        elif (complete and counted and names and all(s == "ok" for _, s in cases)
+        elif not name:
+            if names or not counted_ok:
+                malformed = True
+        elif (complete and counted_ok and names and all(s == "ok" for _, s in cases)
               and Counter(names) == Counter(fixtures[name]["cases"])):
             results[name] = PASS
     if results.get("graft") == PASS and not linux_probes(log, fixtures["graft"]["cases"]):
@@ -650,7 +778,7 @@ def tests(log, rc, fixtures, harnesses, base=None, overlay=False, *, service_os=
                 results[name] = evidence
             failed |= evidence == FAIL
     passed = complete and not malformed and results and all(v == PASS for v in results.values())
-    results["cargo-test"] = FAIL if failed else PASS if passed else MISSING
+    results[aggregate] = FAIL if failed else PASS if passed else MISSING
     return results
 
 
@@ -681,8 +809,16 @@ def subjects(staged):
     cases = [case for case, _, _ in mir.CASES]
     require(len(set(cases)) == len(cases) == 22 and cases == list(mir_fixtures.CASES),
             "GOV.09 case inventory mismatch")
+    g1_cases = [case for case, _, _ in mir.G1_CASES]
+    require(len(set(g1_cases)) == len(g1_cases) == 19 and g1_cases == list(mir_g1_fixtures.CASES),
+            "GOV.09 G1 case inventory mismatch")
+    g2_cases = [case for case, _, _ in mir.G2_CASES]
+    require(len(set(g2_cases)) == len(g2_cases) == 16 and g2_cases == list(mir_g2_fixtures.CASES),
+            "GOV.09 G2 case inventory mismatch")
     rows[mir.LANE] = dict(embedding="Static", kind="mir", checker="gov09",
                           fixture=sha(ROOT / "scripts/test_gov09_e2e.py"), cases=cases)
+    rows[mir.G2_LANE] = dict(embedding="Static", kind="genmc", checker="gov09-g2",
+                             fixture=sha(ROOT / "scripts/test_gov09_g2_e2e.py"), cases=g2_cases)
     gov02_cases = [case for case, _, _ in gov02.CASES]
     require(len(set(gov02_cases)) == len(gov02_cases) == 40
             and gov02_cases == list(gov02_fixtures.CASES),
@@ -739,6 +875,48 @@ def mir_verdict(log, rc, expected):
     return result if complete or result == FAIL else MISSING
 
 
+def mir_suite_verdicts(log, rc, expected):
+    """Judge every fos-mir-gate test target, G0 MIR observations, and G1 E2E rows."""
+    interrupted = rc is None or rc in (102, 103, 120, 124) or rc < 0
+    verdicts = tests(
+        log,
+        rc,
+        expected["mir_fixtures"],
+        expected["mir_harnesses"],
+        ignored_harnesses=expected["mir_ignored"],
+        aggregate="fos-mir-gate-test",
+    )
+    try:
+        g0_complete = mir.complete(log, expected, decode, interrupted)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        verdicts[mir.LANE] = FAIL
+    else:
+        if verdicts[mir.LANE] == PASS and not g0_complete:
+            verdicts[mir.LANE] = MISSING
+
+    try:
+        g1_complete = mir.complete_g1(log, expected, decode, interrupted)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        verdicts["gov09_g1_e2e"] = FAIL
+    else:
+        if verdicts["gov09_g1_e2e"] == PASS and not g1_complete:
+            verdicts["gov09_g1_e2e"] = MISSING
+
+    if rc != 0 and not interrupted and FAIL not in verdicts.values():
+        verdicts["fos-mir-gate-test"] = FAIL
+    elif FAIL in verdicts.values():
+        verdicts["fos-mir-gate-test"] = FAIL
+    elif any(verdicts[name] != PASS for name in expected["mir_fixtures"]):
+        verdicts["fos-mir-gate-test"] = MISSING
+    return verdicts
+
+
+def gov09_g2_verdict(log, rc, expected):
+    """Three-state verdict for the separate GOV.09 G2 GenMC lane."""
+    interrupted = rc is None or rc in (102, 103, 120, 124) or rc < 0
+    return mir.judge_g2(log, rc, expected, decode, interrupted)
+
+
 def gov02_verdict(log, rc, expected):
     """Require a successful GOV.02 Cargo harness and each individual observation."""
     interrupted = rc is None or rc in (102, 103, 120, 124) or rc < 0
@@ -769,11 +947,18 @@ def judge(expected, report):
         rc, log = receipt["exit"], receipt["log"]
         require((rc is None or type(rc) is int) and isinstance(log, str), "malformed output")
         require(receipt["binding"] == binding(expected, target, rc, log), "stale receipt")
-        if target != "fmt" and (target not in lanes or target in (mir.LANE, gov02.LANE)) and rc == 0 and not verify_source(
-                log, expected["commands"][target], expected["files"]):
+        if (target not in ("fmt", mir.G2_LANE)
+                and (target not in lanes or target in (mir.LANE, gov02.LANE))
+                and rc == 0
+                and not verify_source(log, expected["commands"][target], expected["files"])):
             rc = None
         if target == mir.LANE:
-            results[target] = mir_verdict(log, rc, expected)
+            if "mir_fixtures" in expected:
+                results.update(mir_suite_verdicts(log, rc, expected))
+            else:
+                results[target] = mir_verdict(log, rc, expected)
+        elif target == mir.G2_LANE:
+            results[target] = gov09_g2_verdict(log, rc, expected)
         elif target == gov02.LANE:
             results[target] = gov02_verdict(log, rc, expected)
         elif target == "cargo-test":
@@ -796,7 +981,9 @@ def judge(expected, report):
             results[target] = PASS if (
                 re.search(r"(?m)^\[RCH\] remote \S+ \([\d.]+s\)$", log)
                 and "Finished " in log and "profile" in log) else MISSING
-    for name in [*expected["commands"], *expected["fixtures"]]:
+    extra = ([*expected["mir_fixtures"], "fos-mir-gate-test"]
+             if "mir_fixtures" in expected else [])
+    for name in [*expected["commands"], *expected["fixtures"], *extra]:
         results.setdefault(name, MISSING)
     return results
 
@@ -813,13 +1000,19 @@ def record(manifest, target, rc, log):
         r"^(?:\[RCH\] (?:source content receipt: |remote )|\s*(?:Finished |Running |Doc-tests )"
         r"|running \d+ tests?|test .+ \.\.\. |test result: |source=Linux isa="
         r"|test_\w+ \(__main__\.|Ran \d+ tests? in |OK\b|FAILED\b|runner timeout"
-        r"|working overlay |AssertionError\b|row=|FOS_BOOT:|obligation=)")
+        r"|working overlay |AssertionError\b|row=|FOS_BOOT:|obligation="
+        r"|\{\"status\": \"unavailable\")")
     lines = []
     canary = (hashlib.sha256(manifest["run"].encode()).hexdigest()
-              if target in (mir.LANE, gov02.LANE) else None)
+              if target in (mir.LANE, mir.G2_LANE, gov02.LANE) else None)
     for line in log.splitlines():
         if canary and canary in line:
-            lines.append("row=gov09 {}" if target == mir.LANE else "row=gov02 {}")
+            if target == mir.LANE:
+                lines.append("row=gov09 {}")
+            elif target == mir.G2_LANE:
+                lines.append("row=gov09-g2 {}")
+            else:
+                lines.append("row=gov02 {}")
         elif line.startswith("AssertionError"):
             lines.append("AssertionError")
         elif target in PYTHON_SUITES:
@@ -864,14 +1057,18 @@ def execute(manifest, paths, *, timeout=600):
     for name, command in manifest["commands"].items():
         print(f"running {name}", flush=True)
         try:
-            local = name == "fmt" or name in PYTHON_SUITES
+            local = name == "fmt" or name in PYTHON_SUITES or name == mir.G2_LANE
             if not local and not matching_overlay(paths):
                 raise OSError("working overlay differs from staged tree")
             # unittest owns stderr. Diagnostic stdout, including a partial
             # line at interruption, must never create or obscure a verdict.
             stderr = subprocess.PIPE if name in PYTHON_SUITES else subprocess.STDOUT
+            env = None
+            if name == mir.G2_LANE:
+                env = {**os.environ, "FOS_GENMC_RUN": manifest["run"],
+                       "RCH_BUILD_SOURCE": manifest["tree"]}
             p = subprocess.run(command, cwd=ROOT if local else None, timeout=timeout,
-                               stdout=subprocess.PIPE, stderr=stderr)
+                               stdout=subprocess.PIPE, stderr=stderr, env=env)
             output = p.stderr if name in PYTHON_SUITES else p.stdout
             log, rc = output.decode(errors="replace"), p.returncode
             if not local and not matching_overlay(paths):
@@ -924,20 +1121,32 @@ def main():
         run = str(uuid.UUID(args.verify.stem))
     else:
         run = str(uuid.uuid4())
-    # This rustc-private package has its own workspace and lock. Bind the run
-    # ID into the authenticated Cargo command as well as the individual events.
+    # This isolated package has its own workspace and lock. Gate every target
+    # and clippy, leaving only the kit-dependent live GenMC test ignored.
+    commands["fos-mir-gate-clippy"] = remote + [
+        "clippy", "--manifest-path", "crates/lab/fos-mir-gate/Cargo.toml",
+        "--locked", "--offline", "-j", "2", "--all-targets", "--", "-D", "warnings",
+    ]
     commands[mir.LANE] = remote + [
         "test", "--manifest-path", "crates/lab/fos-mir-gate/Cargo.toml",
-        "--locked", "--offline", "-j", "2", "--test", "gov09_e2e",
+        "--locked", "--offline", "-j", "2", "--no-fail-fast",
         "--config", f'env.FOS_MIR_RUN="{run}"', "--", "--show-output",
+    ]
+    commands[mir.G2_LANE] = [
+        "python3", "-B", "scripts/test_gov09_g2_e2e.py",
+        "--bin", "crates/lab/fos-mir-gate/target/debug/fos-mir-gate",
     ]
     commands[gov02.LANE] = remote + [
         "test", "--locked", "--offline", "-j", "2", "-p", "registry-check",
         "--test", "gov02_e2e", "--config", f'env.FOS_GOV02_RUN="{run}"',
         "--", "--show-output",
     ]
+    mir_harnesses, mir_ignored = mir_inventory(mir_cargo_metadata())
     manifest = dict(tree=args.tree, base=args.base, mode=args.mode, run=run,
                     harnesses=inventory(cargo_metadata()),
+                    mir_harnesses=mir_harnesses,
+                    mir_ignored=mir_ignored,
+                    mir_fixtures=freeze_mir(),
                     mir_inputs=mir_fixtures.fixture_digests(run),
                     mir_lock=sha(ROOT / "crates/lab/fos-mir-gate/Cargo.lock"),
                     gov02_inputs=gov02_fixtures.fixture_digests(run),
@@ -953,6 +1162,10 @@ def main():
     results = judge(manifest, report)
     if results[mir.LANE] == PASS:
         print(f"gov09 cases={len(mir.CASES)} passed={len(mir.CASES)}")
+    if results.get("gov09_g1_e2e") == PASS:
+        print(f"gov09_g1 cases={len(mir.G1_CASES)} passed={len(mir.G1_CASES)}")
+    if results.get(mir.G2_LANE) == PASS:
+        print(f"gov09_g2 cases={len(mir.G2_CASES)} passed={len(mir.G2_CASES)}")
     if results[gov02.LANE] == PASS:
         print(f"gov02 cases={len(gov02.CASES)} passed={len(gov02.CASES)}")
     for name, result in results.items():

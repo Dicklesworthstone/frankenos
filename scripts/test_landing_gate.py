@@ -5,6 +5,7 @@ import itertools
 import json
 import subprocess
 import unittest
+import uuid
 
 import cargo_inventory as cargo
 import landing_gate as gate
@@ -1029,11 +1030,329 @@ class Landing(unittest.TestCase):
         failure = f"test {gate.gov02.TEST} ... FAILED\nrunner timeout"
         self.assertEqual(gate.gov02_verdict(failure, None, manifest), gate.FAIL)
 
+    def test_mir_untrimmed_vec_path_required_after_fos_5x6lp(self):
+        case, code, tokens = gate.mir.CASES[7]
+        self.assertEqual(case, "xql-generic-irq-allocation")
+        untrimmed = (
+            "fos-mir-gate status=failed rule=IRQ_ALLOCATION target=fos-service-demo/lib/subject "
+            f"owner={gate.mir.IRQ} span=subject.rs:8:5 detail=callee=std::vec::Vec::<u8>::push"
+        )
+        trimmed = untrimmed.replace("std::vec::Vec::<u8>::push", "Vec::<u8>::push")
+        self.assertTrue(gate.mir.diagnostic(case, code, tokens, untrimmed, {}))
+        self.assertFalse(gate.mir.diagnostic(case, code, tokens, trimmed, {}))
+
+    def test_mir_inventory_discovers_every_target_and_rejects_unreviewed_or_omitted(self):
+        metadata = gate.mir_cargo_metadata()
+        harnesses, ignored = gate.mir_inventory(metadata)
+        fixtures = gate.freeze_mir()
+        self.assertEqual(set(fixtures), set(gate.MIR_TARGETS))
+        self.assertEqual(
+            ignored,
+            {
+                "tests/gov09_g2_genmc.rs gov09_g2_genmc": [
+                    "genmc_lane_finds_missing_release_and_never_passes_unsupported_or_forged_runs"
+                ]
+            },
+        )
+        self.assertIn("unittests src/lib.rs fos_mir_gate", harnesses)
+        self.assertIn("unittests src/main.rs fos_mir_gate", harnesses)
+        self.assertIn("Doc-tests fos_mir_gate", harnesses)
+        self.assertEqual(harnesses["tests/gov09_g2_unit.rs gov09_g2_unit"], "gov09_g2_unit")
+        self.assertIsNone(harnesses["tests/gov09_g2_genmc.rs gov09_g2_genmc"])
+
+        extra = copy.deepcopy(metadata)
+        extra["packages"][0]["targets"].append({
+            "name": "unreviewed",
+            "kind": ["test"],
+            "src_path": str(gate.ROOT / "crates/lab/fos-mir-gate/tests/unreviewed.rs"),
+            "test": True,
+            "doctest": False,
+        })
+        with self.assertRaisesRegex(ValueError, "unreviewed or repeated fos-mir-gate target"):
+            gate.mir_inventory(extra)
+
+        omitted = copy.deepcopy(metadata)
+        omitted["packages"][0]["targets"] = [
+            t for t in omitted["packages"][0]["targets"] if t["name"] != "gov09_g2_unit"
+        ]
+        with self.assertRaisesRegex(ValueError, "omitted fos-mir-gate targets"):
+            gate.mir_inventory(omitted)
+
+        disabled = copy.deepcopy(metadata)
+        for t in disabled["packages"][0]["targets"]:
+            if t["name"] == "gov09_unit":
+                t["test"] = False
+        with self.assertRaisesRegex(ValueError, "changed fos-mir-gate target"):
+            gate.mir_inventory(disabled)
+
+    def test_mir_suite_verdicts_catch_failing_or_missing_unit_target_and_keep_genmc_ignored(self):
+        run = str(uuid.uuid4())
+        base = "a" * 40
+        g1_run = str(uuid.uuid4())
+        harnesses, ignored = gate.mir_inventory(gate.mir_cargo_metadata())
+        fixtures = gate.freeze_mir()
+        inputs = gate.mir_fixtures.fixture_digests(run)
+        manifest = dict(
+            run=run,
+            base=base,
+            mode="committed",
+            commands={gate.mir.LANE: ["--no-overlay"]},
+            mir_harnesses=harnesses,
+            mir_ignored=ignored,
+            mir_fixtures=fixtures,
+            mir_inputs=inputs,
+        )
+
+        # Build valid G0 rows (22 cases) + G1 rows (19 cases).
+        receipt_a = "1" * 64
+        receipt_b = "2" * 64
+        receipt_c = "3" * 64
+        g0_rows = []
+        for step, (case, code, tokens) in enumerate(gate.mir.CASES, 1):
+            if code == 2:
+                diag = f"fos-mir-gate status=unavailable {tokens}"
+            elif code == 0:
+                rcpt = receipt_b if case == "ffp-ledgered-macro-unsafe-control" else receipt_a
+                u = "2" if "unsafe_sites=2" in tokens else "1" if "unsafe_sites=1" in tokens else "0"
+                l = "1" if "lock_edges=1" in tokens else "0"
+                diag = (
+                    f"fos-mir-gate status=passed functions=2 unsafe_sites={u} lock_edges={l} "
+                    f"yield_points=1 conflict_ranges=1 trace_events=1 receipt={rcpt}"
+                )
+            elif case in gate.mir.PRIOR:
+                prior_rcpt = receipt_b if case == "ffp-changed-expanded-body-invalidates-receipt" else receipt_a
+                diag = (
+                    f"fos-mir-gate status=failed {tokens} owner=<crate> span=receipt "
+                    f"detail=expected={prior_rcpt} observed={receipt_c}"
+                )
+            else:
+                parts = []
+                for rule, pkg, owner, detail in gate.mir.FINDINGS[case]:
+                    rendered = detail.replace("src", "subject.rs:4:9")
+                    parts.append(
+                        f"fos-mir-gate status=failed rule={rule} target={pkg}/lib/subject "
+                        f"owner={owner} span=subject.rs:10:5 detail={rendered}"
+                    )
+                diag = " ; ".join(parts)
+            ev = dict(
+                run=run, attempt="fos-gov09-e2e-unit", tree=base, step=step, case=case,
+                target="fos-mir-gate", embedding="Static", fixture=inputs[case],
+                expected=code, observed=code, reason=",".join(tokens.split()),
+                diagnostic=diag, matched=True, leaked_canary=False,
+                elapsed_ms=1, first_divergence=None, replay_cmd=gate.mir.REPLAY,
+            )
+            g0_rows.append("row=gov09 " + json.dumps(ev))
+        g0_summary = "row=gov09-summary " + json.dumps(dict(
+            run=run, attempt="fos-gov09-e2e-unit", tree=base, embedding="Static",
+            expected=len(gate.mir.CASES), passed=len(gate.mir.CASES), failed=[], unrun=[],
+            duplicates=[], foreign=[], events="events.jsonl", replay_cmd=gate.mir.REPLAY,
+        ))
+
+        g1_rows = []
+        for step, (case, code, tokens) in enumerate(gate.mir.G1_CASES, 1):
+            diag = " ".join(
+                (t + "a" * 64 if t == "receipt=" else t) for t in tokens
+            )
+            ev = dict(
+                run=g1_run, attempt="fos-gov09-g1-e2e-unit", tree=base, step=step, case=case,
+                target="fos-mir-gate-g1", embedding="Static", fixture="f" * 64,
+                expected=code, observed=code, reason=",".join(tokens),
+                diagnostic=diag, matched=True, leaked_canary=False,
+                elapsed_ms=1, first_divergence=None, replay_cmd=gate.mir.G1_REPLAY,
+            )
+            g1_rows.append("row=gov09-g1 " + json.dumps(ev))
+        g1_summary = "row=gov09-g1-summary " + json.dumps(dict(
+            run=g1_run, tree=base, embedding="Static",
+            expected=len(gate.mir.G1_CASES), passed=len(gate.mir.G1_CASES), failed=[], unrun=[],
+            duplicates=[], foreign=[], events="events.jsonl", replay_cmd=gate.mir.G1_REPLAY,
+        ))
+
+        def suite_block(banner, credit, *, fail_case=None, ignore_case=None):
+            if banner.startswith("Doc-tests "):
+                header = banner
+            else:
+                path_part, stem = banner.rsplit(" ", 1)
+                header = f"Running {path_part} (target/debug/deps/{stem}-1234abcd)"
+            if banner in ignored:
+                icases = ignored[banner]
+                lines = [header, f"running {len(icases)} test"]
+                lines.extend(f"test {c} ... ignored, live GenMC lane" for c in icases)
+                lines.append(
+                    f"test result: ok. 0 passed; 0 failed; {len(icases)} ignored; 0 measured; 0 filtered out;"
+                )
+                return "\n".join(lines)
+            if credit is None:
+                return "\n".join([
+                    header, "running 0 tests",
+                    "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;",
+                ])
+            cases = fixtures[credit]["cases"]
+            lines = [header, f"running {len(cases)} tests"]
+            passed_n, failed_n, ignored_n = 0, 0, 0
+            for c in cases:
+                if c == fail_case:
+                    lines.append(f"test {c} ... FAILED")
+                    failed_n += 1
+                elif c == ignore_case:
+                    lines.append(f"test {c} ... ignored")
+                    ignored_n += 1
+                else:
+                    lines.append(f"test {c} ... ok")
+                    passed_n += 1
+            if credit == gate.mir.LANE:
+                lines.extend(g0_rows)
+                lines.append(g0_summary)
+            elif credit == "gov09_g1_e2e":
+                lines.extend(g1_rows)
+                lines.append(g1_summary)
+            status = "FAILED" if failed_n else "ok"
+            lines.append(
+                f"test result: {status}. {passed_n} passed; {failed_n} failed; "
+                f"{ignored_n} ignored; 0 measured; 0 filtered out;"
+            )
+            return "\n".join(lines)
+
+        def build_log(*, drop=None, fail_case=None, ignore_case=None):
+            parts = []
+            for banner, credit in harnesses.items():
+                if banner == drop:
+                    continue
+                parts.append(suite_block(banner, credit, fail_case=fail_case, ignore_case=ignore_case))
+            parts.append("[RCH] remote trj (1.0s)")
+            return "\n".join(parts)
+
+        ok_verdicts = gate.mir_suite_verdicts(build_log(), 0, manifest)
+        for name in [*fixtures, "fos-mir-gate-test"]:
+            self.assertEqual(ok_verdicts[name], gate.PASS, name)
+        self.assertNotIn("gov09_g2_genmc", ok_verdicts)
+
+        # Seeded e5ed510 regression: failing one gov09_g2_unit test fails the gate.
+        g2_fail = gate.mir_suite_verdicts(
+            build_log(fail_case="classifier_requires_complete_matching_genmc_results"),
+            101,
+            manifest,
+        )
+        self.assertEqual(g2_fail["gov09_g2_unit"], gate.FAIL)
+        self.assertEqual(g2_fail["fos-mir-gate-test"], gate.FAIL)
+
+        # Omitting gov09_g1_unit leaves gov09_g1_unit and fos-mir-gate-test did-not-run.
+        g1_drop = gate.mir_suite_verdicts(
+            build_log(drop="tests/gov09_g1_unit.rs gov09_g1_unit"), 0, manifest
+        )
+        self.assertEqual(g1_drop["gov09_g1_unit"], gate.MISSING)
+        self.assertEqual(g1_drop["fos-mir-gate-test"], gate.MISSING)
+
+        # Omitting the ignored live GenMC target leaves fos-mir-gate-test did-not-run.
+        genmc_drop = gate.mir_suite_verdicts(
+            build_log(drop="tests/gov09_g2_genmc.rs gov09_g2_genmc"), 0, manifest
+        )
+        self.assertEqual(genmc_drop["fos-mir-gate-test"], gate.MISSING)
+
+        # Ignoring a test in a normal suite (gov09_g2_unit) never passes.
+        bad_ignore = gate.mir_suite_verdicts(
+            build_log(ignore_case="classifier_requires_complete_matching_genmc_results"),
+            0,
+            manifest,
+        )
+        self.assertEqual(bad_ignore["gov09_g2_unit"], gate.MISSING)
+        self.assertEqual(bad_ignore["fos-mir-gate-test"], gate.MISSING)
+
+        # Forged G1 row fails gov09_g1_e2e and fos-mir-gate-test while G0 stays passed.
+        bad_g1_lines = []
+        for ln in build_log().splitlines():
+            if ln.startswith("row=gov09-g1 ") and "g1-seeded-relaxed-load-for-acquire-rejected" in ln:
+                ln = ln.replace('"observed": 1', '"observed": 0', 1)
+            bad_g1_lines.append(ln)
+        bad_g1 = gate.mir_suite_verdicts("\n".join(bad_g1_lines), 0, manifest)
+        self.assertEqual(bad_g1["gov09_g1_e2e"], gate.FAIL)
+        self.assertEqual(bad_g1["fos-mir-gate-test"], gate.FAIL)
+        self.assertEqual(bad_g1[gate.mir.LANE], gate.PASS)
+
+    def test_mir_g2_lane_reports_did_not_run_without_kit_and_fails_on_defect_or_forgery(self):
+        run = str(uuid.uuid4())
+        tree = "c" * 40
+        manifest = dict(run=run, tree=tree, base=tree, mode="committed")
+        replay = (f"FOS_GENMC_RUN={run} python3 -IB scripts/test_gov09_g2_e2e.py --bin "
+                  "crates/lab/fos-mir-gate/target/debug/fos-mir-gate")
+
+        # 1. Missing binary (exit 2) -> did not run.
+        unavail = '{"status": "unavailable", "error": "fos-mir-gate binary not found"}'
+        self.assertEqual(gate.gov09_g2_verdict(unavail, 2, manifest), gate.MISSING)
+        self.assertEqual(gate.gov09_g2_verdict(unavail, 0, manifest), gate.FAIL)
+
+        def build_g2(kit_present=True, fail_case=None):
+            non_kit = {"hosted-escape-rejected", "missing-subject-unavailable", "expected-record-without-spec"}
+            lines = []
+            unrun = []
+            passed = 0
+            for step, (case, code, tokens) in enumerate(gate.mir.G2_CASES, 1):
+                if not kit_present and case not in non_kit:
+                    unrun.append(case)
+                    ev = dict(
+                        run=run, attempt="fos-gov09-g2-e2e-unit", case=case, step=step,
+                        tree=tree, target="fos-mir-gate", embedding="Static",
+                        expected=code, reason=",".join(tokens), units=[], replay_cmd=replay,
+                        status="did-not-run", observed=None, matched=False, fixture=None,
+                        diagnostic="missing=kit", leaked_canary=False, elapsed_ms=0,
+                        first_divergence=None,
+                    )
+                else:
+                    is_fail = case == fail_case
+                    diag = " ".join((t + "a" * 64 if t == "record=" else t) for t in tokens)
+                    ev = dict(
+                        run=run, attempt="fos-gov09-g2-e2e-unit", case=case, step=step,
+                        tree=tree, target="fos-mir-gate", embedding="Static",
+                        expected=code, reason=",".join(tokens), units=[], replay_cmd=replay,
+                        status="failed" if is_fail else "matched",
+                        observed=0 if is_fail else code,
+                        matched=not is_fail, fixture="e" * 64,
+                        diagnostic=diag, leaked_canary=False, elapsed_ms=1,
+                        first_divergence=case if is_fail else None,
+                    )
+                    if not is_fail:
+                        passed += 1
+                lines.append("row=gov09-g2 " + json.dumps(ev, sort_keys=True, separators=(",", ":")))
+            summary = dict(
+                run=run, attempt="fos-gov09-g2-e2e-unit", tree=tree, embedding="Static",
+                expected=len(gate.mir.G2_CASES), passed=passed,
+                failed=[fail_case] if fail_case else [], unrun=unrun,
+                duplicates=[], foreign=[], events="events.jsonl", replay_cmd=replay,
+            )
+            lines.append("row=gov09-g2-summary " + json.dumps(summary, sort_keys=True))
+            return "\n".join(lines)
+
+        # 2. Absent kit (3 matched, 13 did-not-run, exit 2) -> did not run, never pass.
+        no_kit_log = build_g2(kit_present=False)
+        self.assertEqual(gate.gov09_g2_verdict(no_kit_log, 2, manifest), gate.MISSING)
+        self.assertEqual(gate.gov09_g2_verdict(no_kit_log, 0, manifest), gate.FAIL)
+
+        # 3. Non-kit case failure without kit (exit 1) -> failed.
+        self.assertEqual(
+            gate.gov09_g2_verdict(build_g2(kit_present=False, fail_case="hosted-escape-rejected"), 1, manifest),
+            gate.FAIL,
+        )
+
+        # 4. Full kit, all 16 matched (exit 0) -> passed; missing case or wrong exit fails.
+        full_log = build_g2(kit_present=True)
+        self.assertEqual(gate.gov09_g2_verdict(full_log, 0, manifest), gate.PASS)
+        self.assertEqual(
+            gate.gov09_g2_verdict("\n".join(full_log.splitlines()[1:]), 0, manifest),
+            gate.FAIL,
+        )
+
+        # 5. Canary redaction in record() + failure on leak.
+        secret = hashlib.sha256(run.encode()).hexdigest()
+        rec = gate.record(manifest, gate.mir.G2_LANE, 0, "row=gov09-g2 " + secret)
+        self.assertNotIn(secret, rec["log"])
+        self.assertEqual(gate.gov09_g2_verdict(rec["log"], 0, manifest), gate.FAIL)
+
     def test_product_rejects_smaller_or_self_approved_inventory(self):
         lanes = gate.subjects(False)
         self.assertEqual(len([k for k in lanes if lanes[k]["checker"] is None]), 9)
         self.assertEqual(lanes["GOV.09 MIR verification"]["checker"], "gov09")
         self.assertEqual(len(lanes["GOV.09 MIR verification"]["cases"]), 22)
+        self.assertEqual(lanes["GOV.09 G2 GenMC verification"]["checker"], "gov09-g2")
+        self.assertEqual(len(lanes["GOV.09 G2 GenMC verification"]["cases"]), 16)
         self.assertEqual(lanes["GOV.02 registries and unsafe ledger"]["checker"], "gov02")
         self.assertEqual(len(lanes["GOV.02 registries and unsafe ledger"]["cases"]), 40)
         self.assertIsNone(lanes["GOV.04 G0 specifications"]["checker"])

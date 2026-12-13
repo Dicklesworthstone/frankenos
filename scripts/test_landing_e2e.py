@@ -56,6 +56,11 @@ CASES = {
     "mir-wrong-rule": (1, "failed  " + gate.mir.LANE),
     "mir-stale": (1, "failed  " + gate.mir.LANE),
     "mir-interrupted-failure": (1, "failed  " + gate.mir.LANE),
+    "mir-clippy-fail": (1, "failed  fos-mir-gate-clippy"),
+    "mir-g2-unit-fail": (1, "failed  gov09_g2_unit"),
+    "mir-g1-unit-missing": (2, "did not run  gov09_g1_unit"),
+    "mir-g1-e2e-forged": (1, "failed  gov09_g1_e2e"),
+    "mir-g2-lane-fail": (1, "failed  " + gate.mir.G2_LANE),
     "mixed": (1, "failed  runner-controls"),
     "wrong-worker": (1, "remote worker mismatch"),
     "interrupted": (1, "malformed receipt JSON"),
@@ -87,7 +92,15 @@ BASELINES = {
     "registry-forged": ("cargo-test", "gov02_e2e"),
     "registry-interrupted-failure": ("cargo-test", "gov02_e2e"),
     **{name: (gate.gov02.LANE,) for name in CASES if name.startswith("gov02-")},
-    **{name: (gate.mir.LANE,) for name in CASES if name.startswith("mir-")},
+    **{name: (gate.mir.LANE, "fos-mir-gate-test") for name in (
+        "mir-missing", "mir-zero", "mir-foreign", "mir-wrong-rule",
+        "mir-stale", "mir-interrupted-failure",
+    )},
+    "mir-clippy-fail": ("fos-mir-gate-clippy",),
+    "mir-g2-unit-fail": ("gov09_g2_unit", "fos-mir-gate-test"),
+    "mir-g1-unit-missing": ("gov09_g1_unit", "fos-mir-gate-test"),
+    "mir-g1-e2e-forged": ("gov09_g1_e2e", "fos-mir-gate-test"),
+    "mir-g2-lane-fail": (),
     "mixed": ("runner-controls", "check", "cargo-test"),
     "wrong-worker": ("check",),
     "forged": ("cargo-test",),
@@ -216,6 +229,32 @@ def variant(name, original, failure, canary):
                 lines = lines[:index + 1] + ['row=gov02 {"step":', "runner timeout"]
             lines[index] = "row=gov02 " + json.dumps(event)
         replace(gate.gov02.LANE, rc, "\n".join(lines))
+    elif name == "mir-clippy-fail":
+        replace("fos-mir-gate-clippy", 101, "error: clippy denied warning")
+    elif name == "mir-g2-unit-fail":
+        log = rows[by_name[gate.mir.LANE]]["log"]
+        old = "test classifier_requires_complete_matching_genmc_results ... ok"
+        gate.require(log.count(old) == 1, "missing gov09_g2_unit test line")
+        replace(gate.mir.LANE, 101, log.replace(old, old.replace("... ok", "... FAILED")))
+    elif name == "mir-g1-unit-missing":
+        lines = rows[by_name[gate.mir.LANE]]["log"].splitlines()
+        out = [line for line in lines if not line.strip().startswith("Running tests/gov09_g1_unit.rs ")]
+        gate.require(len(out) == len(lines) - 1, "missing gov09_g1_unit banner")
+        replace(gate.mir.LANE, 0, "\n".join(out))
+    elif name == "mir-g1-e2e-forged":
+        lines = rows[by_name[gate.mir.LANE]]["log"].splitlines()
+        index, = [
+            i for i, line in enumerate(lines)
+            if line.startswith("row=gov09-g1 ")
+            and gate.decode(line.partition(" ")[2])["case"] == "g1-seeded-relaxed-load-for-acquire-rejected"
+        ]
+        event = gate.decode(lines[index].partition(" ")[2])
+        event["observed"] = 0
+        event["matched"] = False
+        lines[index] = "row=gov09-g1 " + json.dumps(event)
+        replace(gate.mir.LANE, 0, "\n".join(lines))
+    elif name == "mir-g2-lane-fail":
+        replace(gate.mir.G2_LANE, 1, 'row=gov09-g2 {"case":"hosted-escape-rejected","status":"failed"}')
     elif name == "mir-missing":
         rows.pop(by_name[gate.mir.LANE])
     elif name.startswith("mir-"):
@@ -312,9 +351,36 @@ def campaign(path):
                 elif name.startswith("gov02-"):
                     valid &= verdicts == [diagnostic if line == "passed  " + gate.gov02.LANE
                                           else line for line in original_verdicts]
-                elif name.startswith("mir-"):
-                    valid &= verdicts == [diagnostic if line == "passed  " + gate.mir.LANE
+                elif name == "mir-clippy-fail":
+                    valid &= verdicts == ["failed  fos-mir-gate-clippy"
+                                          if line == "passed  fos-mir-gate-clippy"
                                           else line for line in original_verdicts]
+                elif name == "mir-g2-lane-fail":
+                    valid &= verdicts == ["failed  " + gate.mir.G2_LANE
+                                          if line == "did not run  " + gate.mir.G2_LANE
+                                          else line for line in original_verdicts]
+                elif name == "mir-missing":
+                    mir_cells = {f"passed  {k}" for k in (*manifest["mir_fixtures"], "fos-mir-gate-test")}
+                    valid &= verdicts == [line.replace("passed  ", "did not run  ", 1)
+                                          if line in mir_cells else line for line in original_verdicts]
+                elif name in ("mir-zero", "mir-foreign", "mir-wrong-rule", "mir-stale"):
+                    new_state = "did not run  " if name == "mir-zero" else "failed  "
+                    affected = {f"passed  {gate.mir.LANE}", "passed  fos-mir-gate-test"}
+                    valid &= verdicts == [line.replace("passed  ", new_state, 1)
+                                          if line in affected else line for line in original_verdicts]
+                elif name == "mir-g1-e2e-forged":
+                    affected = {"passed  gov09_g1_e2e", "passed  fos-mir-gate-test"}
+                    valid &= verdicts == [line.replace("passed  ", "failed  ", 1)
+                                          if line in affected else line for line in original_verdicts]
+                elif name == "mir-g2-unit-fail":
+                    valid &= ("failed  gov09_g2_unit" in verdicts
+                              and "failed  fos-mir-gate-test" in verdicts)
+                elif name == "mir-g1-unit-missing":
+                    valid &= ("did not run  gov09_g1_unit" in verdicts
+                              and "did not run  fos-mir-gate-test" in verdicts)
+                elif name == "mir-interrupted-failure":
+                    valid &= ("failed  " + gate.mir.LANE in verdicts
+                              and "failed  fos-mir-gate-test" in verdicts)
                 elif name in ("spec-missing", "spec-zero", "spec-foreign"):
                     # Compare every other result, including the pending G0 obligations.
                     valid &= verdicts == ["did not run  spec-template" if line == "passed  spec-template"

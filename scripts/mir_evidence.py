@@ -2,11 +2,15 @@
 from collections import Counter
 import hashlib
 import re
+import uuid
 
 
 LANE = "GOV.09 MIR verification"
+G2_LANE = "GOV.09 G2 GenMC verification"
 TEST = "gov09_e2e_harness_passes_all_cases"
+G1_TEST = "gov09_g1_e2e_harness_passes_all_cases"
 REPLAY = "python3 -IB scripts/test_gov09_e2e.py --bin crates/lab/fos-mir-gate/target/debug/fos-mir-gate"
+G1_REPLAY = "python3 -IB scripts/test_gov09_g1_e2e.py --bin crates/lab/fos-mir-gate/target/debug/fos-mir-gate"
 HOST = "portable_service_entry->dispatch<sneaky_fs_helper>->sneaky_fs_helper"
 IRQ = "irq_handler->dispatch<sneaky_alloc_helper>->sneaky_alloc_helper"
 CALLBACK = "path_ba_via_callback->with_lock_b->path_ba_via_callback::{closure#0}"
@@ -53,7 +57,7 @@ HOST_FINDINGS = [
     ("HOSTED_API_ESCAPE", SERVICE, owner, "callee=std::fs::read::<str>")
     for owner in (HOST, "sneaky_fs_helper")
 ]
-IRQ_FINDINGS = [("IRQ_ALLOCATION", SERVICE, IRQ, "callee=Vec::<u8>::push")]
+IRQ_FINDINGS = [("IRQ_ALLOCATION", SERVICE, IRQ, "callee=std::vec::Vec::<u8>::push")]
 
 
 def inversion(owner):
@@ -129,7 +133,8 @@ def complete(log, manifest, decode, interrupted):
     overlay = manifest["mode"] == "staged" and "--overlay-path" in manifest["commands"][LANE]
     source = re.escape(base) + (r"-overlay-[a-f0-9]{64}" if overlay else "")
     fixtures = manifest["mir_inputs"]
-    lines = [line for line in log.splitlines() if line.startswith("row=gov09")]
+    lines = [line for line in log.splitlines()
+             if line.startswith(("row=gov09 ", "row=gov09-summary "))]
     if interrupted and lines and not lines[-1].endswith("}"):
         lines.pop()
     summary = None
@@ -173,3 +178,209 @@ def complete(log, manifest, decode, interrupted):
                                foreign=[], events="events.jsonl", replay_cmd=REPLAY)):
         raise ValueError("invalid MIR summary")
     return exact
+
+
+# Independently frozen G1 (19 cases) and G2 GenMC (16 cases) inventories.
+G1_CASES = (
+    ("g1-clean-atomic-and-unsafecell-control", 0, ("status=passed", "conflict_ranges=7", "trace_events=7", "receipt=")),
+    ("g1-summarized-opaque-ffi-conflict-range", 0, ("status=passed", "conflict_ranges=1", "trace_events=1", "receipt=")),
+    ("g1-summarized-opaque-asm-wildcard-range", 0, ("status=passed", "conflict_ranges=1", "trace_events=1", "receipt=")),
+    ("g1-unresolved-opaque-ffi-emits-conservative-and-fails", 1, ("status=failed", "rule=UNRESOLVED_OPAQUE_EDGE", "kind=FfiCall", "callee=mmio_kick")),
+    ("g1-seeded-relaxed-load-for-acquire-rejected", 1, ("status=failed", "rule=TRACE_MISMATCH", "owner=publish_and_read", "expected=AtomicLoad/Acquire/Read/flag", "observed=AtomicLoad/Relaxed/Read/flag")),
+    ("g1-seeded-relaxed-store-for-release-rejected", 1, ("status=failed", "rule=TRACE_MISMATCH", "owner=publish_and_read", "expected=AtomicStore/Release/Write/flag", "observed=AtomicStore/Relaxed/Write/flag")),
+    ("g1-seeded-missing-expected-fence-rejected", 1, ("status=failed", "rule=TRACE_MISMATCH", "owner=publish_and_read", "expected=AtomicFence/SeqCst/ReadWrite/*")),
+    ("g1-seeded-unannotated-volatile-write-rejected", 1, ("status=failed", "rule=TRACE_MISMATCH", "owner=publish_and_read", "unexpected_observed=VolatileWrite/None/Write/*")),
+    ("g1-seeded-region-under-approximation-rejected", 1, ("status=failed", "rule=TRACE_MISMATCH", "owner=kick_device", "expected=OpaqueFfi/Opaque/ReadWrite/*", "observed=OpaqueFfi/Opaque/Write/narrow_buf")),
+    ("g1-ordering-mutation-invalidates-receipt", 1, ("status=failed", "rule=STALE_RECEIPT", "target=fos-frame-sync/lib/subject")),
+    ("g1-empty-annotations-rejected", 2, ("status=unavailable", "reason=InvalidAnnotations")),
+    ("g1-missing-annotations-unavailable", 2, ("status=unavailable", "reason=MissingAnnotations")),
+    ("g1-malformed-summary-memory-range-rejected", 2, ("status=unavailable", "reason=InvalidOpaqueSummaries")),
+    ("g1-unresolved-branch-alias-preserves-wildcard", 0, ("status=passed", "conflict_ranges=2", "trace_events=2", "receipt=")),
+    ("g1-multi-defect-trace-reports-earliest-divergence", 1, ("status=failed", "rule=TRACE_MISMATCH", "owner=publish_two", "step=2_", "expected=AtomicStore/Release/Write/flag", "observed=AtomicStore/Release/Write/other")),
+    ("g1-conflicts-preserve-annotations", 2, ("reason=ConflictWriteFailed",)),
+    ("g1-trace-preserves-annotations", 2, ("reason=TraceWriteFailed",)),
+    ("g1-receipt-preserves-annotations", 2, ("reason=ReceiptWriteFailed",)),
+    ("g1-repeat-clean-determinism-control", 0, ("status=passed", "conflict_ranges=7", "trace_events=7", "receipt=")),
+)
+
+G2_CASES = (
+    ("control-bounded-clean", 0, ("status=passed", "mode=genmc", "executions=2", "blocked=0", "coverage=bounded", "record=")),
+    ("repeat-control-same-record", 0, ("status=passed", "mode=genmc", "executions=2", "coverage=bounded", "record=")),
+    ("missing-release-violation", 1, ("status=failed", "rule=GENMC_VIOLATION", "event=(0,4)", "first_divergent_read=(0,_3)_Rrlx_value=0_rf=INIT")),
+    ("cfg-split-trace-divergence", 1, ("status=failed", "rule=TRACE_DIVERGENCE", "executions=2", "divergent=Wrel")),
+    ("unsupported-uncovered", 2, ("status=unavailable", "reason=GenmcInternalFailure", "coverage=uncovered")),
+    ("hosted-escape-rejected", 1, ("status=failed", "rule=HOSTED_API_ESCAPE")),
+    ("wrong-llvm-proof-rustc", 2, ("status=unavailable", "reason=ProofLlvmMismatch")),
+    ("forged-replay-foreign-ir", 2, ("status=unavailable", "reason=ForeignHarnessIr", "coverage=uncovered")),
+    ("forged-success-without-ir", 2, ("status=unavailable", "reason=MissingCheckedIr", "coverage=uncovered")),
+    ("stored-record-current", 0, ("status=passed", "mode=genmc", "executions=2", "coverage=bounded", "record=")),
+    ("compiler-change-stale", 1, ("status=failed", "rule=STALE_GENMC_RECORD", "field=compiler", "stale=compiler,subject_receipt")),
+    ("mir-change-stale", 1, ("status=failed", "rule=STALE_GENMC_RECORD", "field=subject_receipt")),
+    ("forged-stored-digest-stale", 1, ("status=failed", "rule=STALE_GENMC_RECORD", "field=digest", "stale=digest")),
+    ("malformed-stored-record", 2, ("status=unavailable", "reason=MalformedExpectedRecord")),
+    ("missing-subject-unavailable", 2, ("status=unavailable", "reason=MissingSourceFile")),
+    ("expected-record-without-spec", 2, ("status=unavailable", "reason=ExpectedRecordWithoutSpec")),
+)
+
+
+def complete_g1(log, manifest, decode, interrupted):
+    """Independently verify all 19 GOV.09 G1 rows and summary inside a fos-mir-gate log."""
+    base = manifest["base"]
+    overlay = manifest["mode"] == "staged" and "--overlay-path" in manifest["commands"][LANE]
+    source = re.escape(base) + (r"-overlay-[a-f0-9]{64}" if overlay else "")
+    lines = [line for line in log.splitlines()
+             if line.startswith(("row=gov09-g1 ", "row=gov09-g1-summary "))]
+    if interrupted and lines and not lines[-1].endswith("}"):
+        lines.pop()
+    summary = None
+    if lines and lines[-1].startswith("row=gov09-g1-summary "):
+        summary = decode(lines.pop().partition(" ")[2])
+    count = len(G1_CASES)
+    if not lines or not count:
+        return False
+    seen = set()
+    identity = None
+    exact = len(lines) == count and summary is not None
+    for position, line in enumerate(lines, 1):
+        if not line.startswith("row=gov09-g1 "):
+            raise ValueError("unexpected G1 row")
+        row = decode(line.partition(" ")[2])
+        step = row["step"]
+        if type(step) is not int or not 1 <= step <= count or step in seen:
+            raise ValueError("duplicate or unknown G1 step")
+        seen.add(step)
+        exact &= position == step
+        case, code, tokens = G1_CASES[step - 1]
+        if identity is None:
+            run = str(uuid.UUID(row["run"]))
+            identity = run, row["attempt"], row["tree"]
+            if hashlib.sha256(run.encode()).hexdigest() in log:
+                raise ValueError("unredacted G1 canary")
+        if ((row["run"], row["attempt"], row["tree"]) != identity
+                or not re.fullmatch(r"fos-gov09-g1-e2e-[\w-]+", row["attempt"])
+                or not re.fullmatch(source, row["tree"]) or row["case"] != case
+                or row["embedding"] != "Static" or row["target"] != "fos-mir-gate-g1"
+                or not re.fullmatch("[a-f0-9]{64}", row["fixture"])
+                or row["replay_cmd"] != G1_REPLAY
+                or type(row["elapsed_ms"]) is not int or row["elapsed_ms"] < 0
+                or type(row["expected"]) is not int or row["expected"] != code
+                or type(row["observed"]) is not int or row["observed"] != code
+                or row["first_divergence"] is not None or row["matched"] is not True
+                or row["leaked_canary"] is not False
+                or row["reason"] != ",".join(tokens)
+                or not all(tok in row["diagnostic"] for tok in tokens)):
+            raise ValueError(f"invalid G1 observation at step {step}")
+    if summary is not None and (
+            type(summary["passed"]) is not int or type(summary["expected"]) is not int
+            or summary != dict(run=identity[0], tree=identity[2], embedding="Static",
+                               expected=count, passed=count, failed=[], unrun=[], duplicates=[],
+                               foreign=[], events="events.jsonl", replay_cmd=G1_REPLAY)):
+        raise ValueError("invalid G1 summary")
+    return exact
+
+
+def _g2_tokens_ok(output, required):
+    fields = set(output.split())
+    for tok in required:
+        if tok == "record=":
+            vals = [f[len("record="):] for f in output.split() if f.startswith("record=")]
+            if len(vals) != 1 or not re.fullmatch("[a-f0-9]{64}", vals[0]):
+                return False
+        elif tok not in fields:
+            return False
+    return True
+
+
+def judge_g2(log, rc, manifest, decode, interrupted):
+    """Three-state verdict for the separate GOV.09 G2 GenMC lane (`scripts/test_gov09_g2_e2e.py`)."""
+    run, tree = manifest["run"], manifest["tree"]
+    if hashlib.sha256(run.encode()).hexdigest() in log:
+        return "failed"
+    if rc not in (0, 1, 2) and not interrupted:
+        return "failed"
+    lines = [line for line in log.splitlines()
+             if line.startswith(("row=gov09-g2 ", "row=gov09-g2-summary "))]
+    if interrupted and lines and not lines[-1].endswith("}"):
+        lines.pop()
+    summary = None
+    if lines and lines[-1].startswith("row=gov09-g2-summary "):
+        try:
+            summary = decode(lines.pop().partition(" ")[2])
+        except (ValueError, KeyError, TypeError):
+            return "failed"
+    count = len(G2_CASES)
+    if not lines:
+        if rc == 1 or rc == 0:
+            return "failed"
+        return "did not run"
+    seen = set()
+    attempt = None
+    matched_cases = 0
+    unrun_cases = []
+    replay = (f"FOS_GENMC_RUN={run} python3 -IB scripts/test_gov09_g2_e2e.py --bin "
+              "crates/lab/fos-mir-gate/target/debug/fos-mir-gate")
+    for position, line in enumerate(lines, 1):
+        if not line.startswith("row=gov09-g2 "):
+            return "failed"
+        try:
+            row = decode(line.partition(" ")[2])
+        except (ValueError, KeyError, TypeError):
+            return "failed"
+        step = row.get("step")
+        if type(step) is not int or not 1 <= step <= count or step in seen:
+            return "failed"
+        seen.add(step)
+        case, code, tokens = G2_CASES[step - 1]
+        if attempt is None:
+            attempt = row.get("attempt")
+        if (row.get("run") != run or row.get("attempt") != attempt
+                or not isinstance(attempt, str)
+                or not re.fullmatch(r"fos-gov09-g2-e2e-[\w-]+", attempt)
+                or row.get("tree") != tree or row.get("case") != case
+                or row.get("target") != "fos-mir-gate" or row.get("embedding") != "Static"
+                or row.get("replay_cmd") != replay
+                or type(row.get("expected")) is not int or row.get("expected") != code
+                or row.get("reason") != ",".join(tokens)
+                or row.get("leaked_canary") is not False
+                or row.get("first_divergence") is not None
+                or type(row.get("elapsed_ms")) is not int or row.get("elapsed_ms") < 0):
+            return "failed"
+        status = row.get("status")
+        if status == "did-not-run":
+            if (row.get("matched") is not False or row.get("observed") is not None
+                    or row.get("fixture") is not None
+                    or not isinstance(row.get("diagnostic"), str)
+                    or not row["diagnostic"].startswith("missing=")):
+                return "failed"
+            unrun_cases.append(case)
+        elif status == "matched":
+            if (row.get("matched") is not True
+                    or type(row.get("observed")) is not int or row.get("observed") != code
+                    or not isinstance(row.get("fixture"), str)
+                    or not re.fullmatch("[a-f0-9]{64}", row["fixture"])
+                    or not isinstance(row.get("diagnostic"), str)
+                    or not _g2_tokens_ok(row["diagnostic"], tokens)):
+                return "failed"
+            matched_cases += 1
+        else:
+            return "failed"
+        if position != step:
+            return "failed"
+    if rc == 1:
+        return "failed"
+    if summary is not None:
+        absent = [case for case, _, _ in G2_CASES if case not in {G2_CASES[s - 1][0] for s in seen}]
+        expected_summary = dict(
+            run=run, attempt=attempt, tree=tree, embedding="Static", expected=count,
+            passed=matched_cases, failed=[], unrun=unrun_cases + absent,
+            duplicates=[], foreign=[], events="events.jsonl", replay_cmd=replay,
+        )
+        if (type(summary.get("passed")) is not int
+                or type(summary.get("expected")) is not int
+                or summary != expected_summary):
+            return "failed"
+    if rc == 0:
+        if summary is not None and len(seen) == count and matched_cases == count and not unrun_cases:
+            return "passed"
+        return "failed"
+    return "did not run"
