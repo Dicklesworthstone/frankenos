@@ -29,6 +29,9 @@ CASES = {
     "failure-before-timeout": (1, "failed  runner-controls"),
     "empty": (2, "did not run  runner-controls"),
     "missing": (2, "did not run  security-spec"),
+    "spec-missing": (2, "did not run  spec-template"),
+    "spec-duplicate": (1, "duplicate or foreign receipt"),
+    "spec-stale": (1, "stale receipt"),
     "mixed": (1, "failed  runner-controls"),
     "wrong-worker": (1, "remote worker mismatch"),
     "interrupted": (1, "malformed receipt JSON"),
@@ -44,6 +47,9 @@ BASELINES = {
     "failure-before-timeout": ("runner-controls",),
     "empty": ("runner-controls",),
     "missing": ("security-spec",),
+    "spec-missing": ("spec-template",),
+    "spec-duplicate": ("spec-template",),
+    "spec-stale": ("spec-template",),
     "mixed": ("runner-controls", "check", "cargo-test"),
     "wrong-worker": ("check",),
     "forged": ("cargo-test",),
@@ -91,6 +97,15 @@ def variant(name, original, failure, canary):
         replace("runner-controls", 0, "Ran 0 tests in 0.01s\nOK")
     elif name == "missing":
         rows.pop(by_name["security-spec"])
+    elif name == "spec-missing":
+        rows.pop(by_name["spec-template"])
+    elif name == "spec-duplicate":
+        rows.append(rows[by_name["spec-template"]])
+    elif name == "spec-stale":
+        index = by_name["spec-template"]
+        row = rows[index]
+        other = dict(manifest, run=str(uuid.uuid4()))
+        rows[index] = gate.record(other, row["target"], row["exit"], row["log"])
     elif name == "wrong-worker":
         log = rows[by_name["check"]]["log"]
         replace("check", 0, log.replace("[RCH] remote ", "[RCH] remote foreign-"))

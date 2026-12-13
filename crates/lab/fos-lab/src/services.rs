@@ -11,9 +11,13 @@ use fos_seam::{
     Process, Request, Storage, Submit,
 };
 
+// Only the adapter and its scheduler hold this binding. Never hold a borrow
+// across a callback or expose a borrow guard to a caller.
+type Binding<'m> = Rc<RefCell<&'m mut Model>>;
+
 enum World<'m> {
     Standalone(u64),
-    Bound(&'m mut Model, Payer),
+    Bound(Binding<'m>, Payer),
 }
 
 pub struct Services<'m> {
@@ -27,14 +31,14 @@ pub struct LabTurn;
 // must run even a cancelled job to collect its typed refusal.
 struct Turn<'a, 'm> {
     backend: &'a mut Services<'m>,
-    ticket: Option<Ticket>,
+    ticket: Option<(Binding<'m>, Ticket)>,
 }
 
 impl Drop for Turn<'_, '_> {
     fn drop(&mut self) {
-        if let (Some(id), World::Bound(model, _)) = (self.ticket, &mut self.backend.world) {
+        if let Some((model, id)) = self.ticket.take() {
             // Never panic while unwinding. The terminal record retains the fault.
-            let _ = model.step(Op::AbandonService(id));
+            let _ = model.borrow_mut().step(Op::AbandonService(id));
         }
     }
 }
@@ -75,23 +79,24 @@ where
     }
 
     /// Read-only observation for the lab's independent state checker.
-    pub fn pending_state(&self) -> Option<&State> {
-        match &self.job.as_ref()?.0.backend.world {
-            World::Bound(model, _) => Some(model.state()),
-            World::Standalone(_) => None,
-        }
+    pub fn pending_state(&self) -> Option<State> {
+        let (model, _) = self.job.as_ref()?.0.ticket.as_ref()?;
+        Some(model.borrow().state().clone())
     }
 
     pub(crate) fn ticket_id(&self) -> Option<Ticket> {
-        self.job.as_ref()?.0.ticket
+        Some(self.job.as_ref()?.0.ticket.as_ref()?.1)
     }
 
     /// Only the selected simulation turn executes the job. Polling is observational.
     pub fn run(&mut self) {
         if let Some((mut turn, cx, op)) = self.job.take() {
             turn.backend.execute(cx, op, &mut self.result);
-            if let (Some(id), World::Bound(model, _)) = (turn.ticket, &mut turn.backend.world) {
-                assert_eq!(model.step(Op::FinishService(id)), Ok(Reply::Done));
+            // The callback can replace *backend. Its current world has no
+            // authority over a ticket issued by the original one.
+            if let Some((model, id)) = &turn.ticket {
+                let result = model.borrow_mut().step(Op::FinishService(*id));
+                assert_eq!(result, Ok(Reply::Done));
                 turn.ticket = None;
             }
         }
@@ -127,18 +132,19 @@ impl<'m> Services<'m> {
     /// Share the world's clock and balances across calls, including scheduled work.
     pub fn metered(seed: u64, model: &'m mut Model, payer: Payer) -> Self {
         Self {
-            world: World::Bound(model, payer),
+            world: World::Bound(Rc::new(RefCell::new(model)), payer),
             seed,
         }
     }
 
-    fn queue(&mut self, cx: &Request) -> Result<Option<Ticket>, Failure> {
-        let World::Bound(model, payer) = &mut self.world else {
-            return Ok(None);
-        };
+    fn queue(&self, cx: &Request) -> Result<Option<(Binding<'m>, Ticket)>, Failure> {
         cx.dispatch(0, || {
-            match model.step(Op::QueueService(*payer)).map_err(refusal)? {
-                Reply::Queued(id) => Ok(Some(id)),
+            let World::Bound(model, payer) = &self.world else {
+                return Ok(None);
+            };
+            let reply = model.borrow_mut().step(Op::QueueService(*payer));
+            match reply.map_err(refusal)? {
+                Reply::Queued(id) => Ok(Some((Rc::clone(model), id))),
                 _ => Err(Failure::Denied),
             }
         })
@@ -184,7 +190,7 @@ impl<'m> Services<'m> {
             Payer::Member(home) => Op::Charge(home, amount),
             Payer::Guest(frame) => Op::ChargeGuest(frame, amount),
         };
-        match model.step(op).map_err(refusal)? {
+        match model.borrow_mut().step(op).map_err(refusal)? {
             Reply::Done => Ok(()),
             _ => Err(Failure::Denied),
         }
@@ -221,7 +227,7 @@ impl<'m> Services<'m> {
                 Ok(())
             }
             World::Standalone(_) => Err(Failure::Denied),
-            World::Bound(model, _) => match model.step(Op::AdvanceTo(next)) {
+            World::Bound(model, _) => match model.borrow_mut().step(Op::AdvanceTo(next)) {
                 Ok(Reply::Done) => Ok(()),
                 _ => Err(Failure::Denied),
             },
@@ -238,7 +244,7 @@ impl Clock for Services<'_> {
     fn now(&self) -> Evidence<Simulated, u64> {
         simulated(match &self.world {
             World::Standalone(tick) => *tick,
-            World::Bound(model, _) => model.state().now,
+            World::Bound(model, _) => model.borrow().state().now,
         })
     }
 }

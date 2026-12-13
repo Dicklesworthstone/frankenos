@@ -2,7 +2,7 @@
 
 ## Scope
 
-LAB.01, LAB.02 and HST.01 implement §29.2 across simulated, hosted and native environments. G0 begins with typed interfaces and a simulated logical clock for LAB.11. A test of the clock cannot qualify the five other service families.
+LAB.01, LAB.02 and HST.01 implement §29.2 across simulated, hosted and native environments. G0 begins with typed interfaces and a simulated logical clock for LAB.11. Virtual CPUs follow DEC-68: one host thread per virtual CPU, exactly one runnable at a time. A test of the clock cannot qualify the five other service families.
 
 ## Objects and transitions
 
@@ -66,3 +66,7 @@ Run one generic client against a seeded in-memory backend and against the host o
 6. Cancel before each operation, including sync and poll. Refuse oversized requests before any effect. Check unchanged destinations and compare subsequent state. No real host operation can contribute Simulated or Native evidence.
 
 The six object schedules, cooperative CPU tests and service vectors have distinct denominators. None substitutes for a Nucleus comparison.
+
+## Open questions
+
+HST.01 defines how macOS reports each host limitation. Report each unexecuted family as “did not run” and preserve any observed failure. The native completion path belongs to the native ABI (§10.3, DEC-10). Only a Native producer can supply Native evidence.

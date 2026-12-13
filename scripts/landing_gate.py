@@ -35,6 +35,7 @@ PYTHON_SUITES = {
     "runner-controls": ("scripts/test_landing_gate.py", "Landing", 21),
     "security-spec": ("scripts/test_security_spec.py", "SecuritySpec", 5),
     "graft-spec": ("scripts/test_graft_spec.py", "GraftSpec", 4),
+    "spec-template": ("scripts/test_spec_template.py", "SpecTemplate", 15),
 }
 # These G0 obligations are independent of the available commands. There is
 # no producer or qualified verifier for any of them yet.
@@ -48,7 +49,6 @@ G0 = {
     "FRM.02 QEMU x86_64": ("Native", "qemu-x86_64"),
     "FRM.03 QEMU aarch64": ("Native", "qemu-aarch64"),
     "AGT.01 Nerve surfaces": ("Contract", "bindings"),
-    "GOV.04 G0 specifications": ("Static", "specifications"),
     "Appendix C G0 checkers": ("Static", "invariants"),
 }
 
@@ -72,6 +72,7 @@ CASES = {
         "queued_service_samples_the_deadline_before_dispatch",
         "unfunded_or_cancelled_submissions_never_publish_a_job",
         "abandoned_service_preserves_effects_and_records_one_cleanup_fault",
+        "scheduled_cleanup_stays_with_the_original_model_if_callback_replaces_backend",
         "metered_storage_charges_once_at_dispatch_and_preserves_the_sync_point",
         "metered_streams_charge_short_transfers_and_preserve_refused_bytes",
         "metered_deadlines_and_stale_guests_fence_service_dispatch",

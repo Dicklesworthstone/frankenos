@@ -898,18 +898,17 @@ fn queued_service(model: Model, [start, before, due, cutoff]: [u64; 4]) -> Run<S
         .ok_or_else(|| fail(6, QueueService(payer), Fault::Settlement))?;
     let queued = job
         .pending_state()
-        .ok_or_else(|| fail(6, QueueService(payer), Fault::Settlement))?
-        .clone();
+        .ok_or_else(|| fail(6, QueueService(payer), Fault::Settlement))?;
     job.advance_to(due)
         .map_err(|_| fail(7, AdvanceTo(due), Fault::Clock))?;
     let expired = job
         .pending_state()
-        .ok_or_else(|| fail(7, AdvanceTo(due), Fault::Settlement))?
-        .clone();
+        .ok_or_else(|| fail(7, AdvanceTo(due), Fault::Settlement))?;
     job.run();
     let result = job
         .try_complete()
         .map_err(|_| fail(8, FinishService(0), Fault::Settlement))?;
+    drop(backend);
     d.observe(
         &initial,
         Some(&queued),

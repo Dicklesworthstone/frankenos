@@ -4,7 +4,8 @@
 
 [GFT.01, G0](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md) (`fos-yrvoc`, §§14.2,
 14.4–5, 14.12, 32.7 and Appendix B) covers a Linux process in a single zone.
-Graft consumes the Nucleus capability interface. A zone-local descriptor,
+Graft consumes the Nucleus capability interface, one confined instance per
+zone (DEC-06). A zone-local descriptor,
 PID or credential conveys no host authority. This increment checks the
 inputs to the future generator and probes a Linux incumbent. It implements
 no syscall or zone.

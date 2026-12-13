@@ -218,7 +218,7 @@ fn queued_service_samples_the_deadline_before_dispatch() {
             s.write_at(cx, &file, 0, b"x")
         });
         let mut pending = ticket.try_complete().err().unwrap();
-        let queued = pending.pending_state().unwrap().clone();
+        let queued = pending.pending_state().unwrap();
         assert_eq!(
             check(&start, QueueService(payer), Ok(Reply::Queued(0)), &queued),
             Ok(())
@@ -230,12 +230,12 @@ fn queued_service_samples_the_deadline_before_dispatch() {
                 &queued,
                 AdvanceTo(67),
                 Err(Refusal::ClockRegression),
-                pending.pending_state().unwrap()
+                &pending.pending_state().unwrap()
             ),
             Ok(())
         );
         assert_eq!(pending.advance_to(tick), Ok(()));
-        let due = pending.pending_state().unwrap().clone();
+        let due = pending.pending_state().unwrap();
         assert_eq!(
             check(&queued, AdvanceTo(tick), Ok(Reply::Done), &due),
             Ok(())
@@ -244,6 +244,7 @@ fn queued_service_samples_the_deadline_before_dispatch() {
         pending.run();
         assert_eq!(pending.advance_to(90), Err(Failure::Denied));
         let result = pending.try_complete().ok().unwrap();
+        drop(service);
         assert_eq!(called.get(), tick < 70, "callback entry at tick {tick}");
         let state = m.state();
         assert_eq!(state.tickets[0].decision, Decision::Retired);
@@ -281,10 +282,15 @@ fn unfunded_or_cancelled_submissions_never_publish_a_job() {
         let mut service = Services::metered(0, &mut m, Payer::Member(ROOT));
         let ticket = LabTurn.submit(&mut service, &cx, |s, cx| s.sync(cx, &File::default()));
         let result = ticket.try_complete().ok().unwrap();
+        drop(service);
         assert_eq!(result.value(), &Err(expected));
         assert_eq!(m.state(), &before);
         cx.cancel();
     }
+    let mut standalone = Services::new(0);
+    let refused = LabTurn.submit(&mut standalone, &cx, |s, cx| s.sync(cx, &File::default()));
+    let result = refused.try_complete().ok().expect("immediate refusal");
+    assert_eq!(result.value(), &Err(Failure::Cancelled));
 }
 
 #[test]
@@ -309,7 +315,7 @@ fn abandoned_service_preserves_effects_and_records_one_cleanup_fault() {
             assert!(!unwind, "seeded callback failure");
             result
         });
-        let queued = pending.pending_state().unwrap().clone();
+        let queued = pending.pending_state().unwrap();
         if unwind {
             assert!(catch_unwind(AssertUnwindSafe(|| pending.run())).is_err());
             pending.run();
@@ -318,6 +324,7 @@ fn abandoned_service_preserves_effects_and_records_one_cleanup_fault() {
         } else {
             drop(pending);
         }
+        drop(service);
         let state = m.state();
         let root = &state.accounts[ROOT];
         assert_eq!(state.tickets[0].decision, Decision::Leaked);
@@ -353,6 +360,69 @@ fn abandoned_service_preserves_effects_and_records_one_cleanup_fault() {
             );
         }
         assert_eq!(m.step(AbandonService(0)), Err(Refusal::Settled));
+    }
+}
+
+#[test]
+fn scheduled_cleanup_stays_with_the_original_model_if_callback_replaces_backend() {
+    use fos_lab::services::LabTurn;
+    use fos_reference::{Decision, Op::*};
+    use fos_seam::{Pending, Submit};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let payer = Payer::Member(ROOT);
+    let grant = Traffic {
+        io_ops: 1,
+        io_bytes: 1,
+        ..Traffic::ZERO
+    };
+    for unwind in [false, true] {
+        for metered in [true, false] {
+            let mut original = service_model(grant);
+            let mut other = service_model(grant);
+            // Ticket numbers are local. Both models have a live ticket zero.
+            observed(&mut other, QueueService(payer), Ok(Reply::Queued(0)));
+            let untouched = other.state().clone();
+            let cx = Request::new(1);
+            let file = File::default();
+            let mut backend = Services::metered(1, &mut original, payer);
+            let replacement = if metered {
+                Services::metered(2, &mut other, payer)
+            } else {
+                Services::new(3)
+            };
+            let mut job = LabTurn.submit(&mut backend, &cx, |s, cx| {
+                let result = s.write_at(cx, &file, 0, b"x");
+                *s = replacement;
+                assert!(!unwind, "injected panic after backend replacement");
+                result
+            });
+            assert_eq!(
+                catch_unwind(AssertUnwindSafe(|| job.run())).is_err(),
+                unwind
+            );
+            job.run();
+            let result = job.try_complete().ok().unwrap();
+            drop(backend);
+            assert_eq!(other.state(), &untouched, "settled another model's ticket");
+            let state = original.state();
+            let account = &state.accounts[ROOT];
+            assert_eq!(account.traffic_spent, grant);
+            assert_eq!(account.cpu_protected, Some(1));
+            assert_eq!(account.cpu_spent, u64::from(unwind));
+            if unwind {
+                assert_eq!(result.value(), &Err(Failure::Unknown));
+                assert_eq!(state.tickets[0].decision, Decision::Leaked);
+            } else {
+                assert_eq!(result.value(), &Ok(1));
+                assert_eq!(state.tickets[0].decision, Decision::Retired);
+            }
+            let mut dst = [0];
+            let read = Services::new(0).read_at(&cx, &file, 0, &mut dst);
+            assert_eq!(read.value(), &Ok(1));
+            assert_eq!(dst, [b'x']);
+            observed(&mut other, FinishService(0), Ok(Reply::Done));
+        }
     }
 }
 
@@ -425,6 +495,7 @@ fn metered_storage_charges_once_at_dispatch_and_preserves_the_sync_point() {
     );
     assert_eq!(service.write_at(&cx, &file, 0, b"XY").value(), &Ok(2));
     assert_eq!(service.sync(&cx, &file).value(), &Err(Failure::Exhausted));
+    drop(service);
     assert_eq!(model.state().accounts[ROOT].traffic_spent, grant);
     let mut probe = Services::new(0);
     assert_eq!(probe.read_at(&cx, &file, 0, &mut dst).value(), &Ok(3));
@@ -463,6 +534,7 @@ fn metered_streams_charge_short_transfers_and_preserve_refused_bytes() {
         service.send(&cx, &tx, b"z").value(),
         &Err(Failure::Exhausted)
     );
+    drop(service);
     assert_eq!(model.state().accounts[ROOT].traffic_spent, grant);
     let mut remaining = [0; 4096];
     assert_eq!(probe.receive(&cx, &rx, &mut remaining).value(), &Ok(4094));
@@ -504,6 +576,7 @@ fn metered_deadlines_and_stale_guests_fence_service_dispatch() {
         home.call(&cx, &endpoint, [1; 16]).value(),
         &Err(Failure::Denied)
     );
+    drop(home);
     let mut guest = Services::metered(0, &mut model, Payer::Guest(frame));
     assert_eq!(*guest.now().value(), 69);
     assert_eq!(guest.advance(), Ok(()));
@@ -526,6 +599,7 @@ fn metered_deadlines_and_stale_guests_fence_service_dispatch() {
         guest.call(&cx, &endpoint, [2; 16]).value(),
         &Err(Failure::Cancelled)
     );
+    drop(guest);
     observed(&mut model, Op::LeaveGuest(frame), Ok(Reply::Done));
     let mut stale = Services::metered(0, &mut model, Payer::Guest(frame));
     assert_eq!(
@@ -543,8 +617,10 @@ fn metered_deadlines_and_stale_guests_fence_service_dispatch() {
         &Err(Failure::Cancelled)
     );
     assert_eq!(dst, [0xcc]);
+    drop(stale);
     let mut home = Services::metered(0, &mut model, Payer::Member(ROOT));
     assert_eq!(home.call(&cx, &endpoint, [3; 16]).value(), &Ok([3; 16]));
+    drop(home);
     observed(&mut model, Op::AdvanceTo(u64::MAX), Ok(Reply::Done));
     let mut at_limit = Services::metered(0, &mut model, Payer::Member(ROOT));
     assert_eq!(at_limit.advance(), Err(Failure::Exhausted));

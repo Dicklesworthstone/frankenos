@@ -458,7 +458,14 @@ class Landing(unittest.TestCase):
 
     def test_product_rejects_smaller_or_self_approved_inventory(self):
         lanes = gate.subjects(False)
-        self.assertEqual(len([k for k in lanes if lanes[k]["checker"] is None]), 11)
+        self.assertEqual(len([k for k in lanes if lanes[k]["checker"] is None]), 10)
+        spec = lanes["spec-template"]
+        self.assertEqual(spec["checker"], "unittest")
+        self.assertEqual(spec["embedding"], "Static")
+        self.assertIn("test_current_tree", spec["cases"])
+        self.assertIn("test_removed_invariant_owner_is_detected_in_the_registry", spec["cases"])
+        self.assertIn("test_broken_link_is_detected", spec["cases"])
+        self.assertIn("test_command_line_judges_a_defective_copy", spec["cases"])
         for change in ("drop", "approve"):
             subset = copy.deepcopy(lanes)
             if change == "drop":

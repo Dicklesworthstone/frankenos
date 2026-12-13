@@ -2,7 +2,7 @@
 
 ## Scope
 
-The LAB.11 reference scenarios exercise §§7.1–7.6 and 33.2 for a single simulated process with nested regions, consumable cost and normalized CPU units. A trusted driver supplies virtual time, guest entries and CPU slices. The model does not implement the kernel, IPC delegation, DMA, forced finalization, selective revocation, hardware timers or a memory allocator.
+This is the object and region contract of NUC.01 and NUC.02, first due at G0 under DEC-51 (budget contents) and DEC-52 (object homes). The LAB.11 reference scenarios exercise §§7.1–7.6 and 33.2 for a single simulated process with nested regions, consumable cost and normalized CPU units. A trusted driver supplies virtual time, guest entries and CPU slices. The model does not implement the kernel, IPC delegation, DMA, forced finalization, selective revocation, hardware timers or a memory allocator.
 
 ## Objects and transitions
 
@@ -33,7 +33,9 @@ The lab driver can bind the simulated service backend to a model and one member 
 
 Check request cancellation and the per-call ceiling before resource admission. At the selected turn, determine the transfer that fits the simulated file or queue, then charge before changing data. Each admitted read or write costs one operation and the number of bytes transferred. An EOF read, an empty write and a sync each cost one operation and zero bytes. Each end of a stream pays for the bytes it sends or receives. Space in the queue can shorten a transfer. Budget exhaustion refuses that entire transfer. No call invents an audit record. Entropy, child polling and IPC check the same lifetime with zero traffic.
 
-A refused operation leaves all balances, caller buffers, queues, endpoints and file contents unchanged. Refusing sync preserves the last successful sync point. A crash restores that image without refunding prior charges. Submitting or polling a ticket spends nothing. Executing a ticket twice cannot charge twice.
+A refused operation leaves all balances, caller buffers, queues, endpoints and file contents unchanged. Refusing sync preserves the last successful sync point. A crash restores that image without refunding prior charges. Polling a ticket spends nothing. Executing a ticket twice cannot charge twice.
+
+Before publishing a metered service turn, protect one CPU unit in the liable region (§7.5). Submission spends no traffic. The scheduler holds the ticket through cancellation and member exit. Check cancellation again before callback entry. Completion, including a typed refusal, returns the protected unit once. Abandonment spends it and records a leak. The issuing model and ticket number together identify the obligation, even if the callback replaces its backend. Finalization waits for retirement. Retirement alone gives no evidence about the effect.
 
 ## Memory guarantees and limits (§7.5, DEC-51)
 
