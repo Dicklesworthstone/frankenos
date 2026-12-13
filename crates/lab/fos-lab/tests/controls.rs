@@ -1,5 +1,5 @@
 use fos_lab::oracle::{Fault, check};
-use fos_reference::{Model, Op, Phase, Reply, Rights, State};
+use fos_reference::{Budget, Model, Op, Phase, Reply, Rights, State};
 
 fn observed(m: &mut Model, op: Op, expected: Result<Reply, fos_reference::Refusal>) {
     let before = m.state().clone();
@@ -102,6 +102,114 @@ fn control(m: &mut Model, op: Op, fault: Fault, corrupt: impl FnOnce(&mut State)
     corrupt(&mut damaged);
     assert_eq!(check(&before, op, reply, &damaged), Err(fault));
     reply.expect("control requires a valid operation")
+}
+
+#[test]
+fn reject_priority_gain_late_deadline_and_balanced_cpu_mischarges() {
+    use fos_reference::Refusal::Exhausted;
+    let root = Budget {
+        cost: 12,
+        cpu: 6,
+        priority_ceiling: 4,
+        deadline: 90,
+    };
+    let child = Budget {
+        cost: 5,
+        cpu: 4,
+        priority_ceiling: 9,
+        deadline: 70,
+    };
+    let mut m = Model::with_budget(root);
+    control(&mut m, Op::CarveBudget(0, child), Fault::Budget, |s| {
+        s.accounts[1].grant.priority_ceiling = 9;
+    });
+    for (cost, cpu) in [(8, 1), (1, 3)] {
+        let op = Op::CarveBudget(0, Budget { cost, cpu, ..child });
+        observed(&mut m, op, Err(Exhausted));
+        let mut partial = m.state().clone();
+        partial.accounts[0].free -= 1;
+        assert_eq!(
+            check(m.state(), op, Err(Exhausted), &partial),
+            Err(Fault::RefusalMutated)
+        );
+        assert_eq!(
+            check(m.state(), op, Ok(Reply::Child(2)), m.state()),
+            Err(Fault::Budget)
+        );
+    }
+    control(&mut m, Op::Carve(1, 0), Fault::Budget, |s| {
+        s.accounts[2].grant.deadline = 90;
+    });
+    observed(&mut m, Op::Spend(1, 2), Ok(Reply::Done));
+    observed(&mut m, Op::SpendCpu(1, 5), Err(Exhausted));
+    control(&mut m, Op::SpendCpu(1, 1), Fault::Budget, |s| {
+        s.accounts[1].cpu_free += 1;
+        s.accounts[1].cpu_spent -= 1;
+        s.accounts[0].cpu_free -= 1;
+        s.accounts[0].cpu_spent += 1;
+    });
+    for op in [
+        Op::Cancel(1),
+        Op::Drain(1),
+        Op::Drain(2),
+        Op::Finalize(2),
+        Op::Close(2),
+        Op::Finalize(1),
+    ] {
+        observed(&mut m, op, Ok(Reply::Done));
+    }
+    control(&mut m, Op::Close(1), Fault::Budget, |s| {
+        s.accounts[0].cpu_free += 1;
+    });
+    let p = &m.state().accounts[0];
+    assert_eq!((p.free, p.cpu_free, p.spent, p.cpu_spent), (10, 5, 2, 1));
+}
+
+#[test]
+fn expired_owner_or_home_fences_access_without_implying_quiescence() {
+    use fos_reference::Refusal::{Closing, ForcedFinalizationRequired, WrongPhase};
+    for expired in [1, 2] {
+        let mut m = Model::new(2);
+        for id in [1, 2] {
+            observed(&mut m, Op::Carve(0, 1), Ok(Reply::Child(id)));
+        }
+        let Reply::Handle(src) = m.step(Op::Create(1, 17)).unwrap() else {
+            panic!()
+        };
+        let Reply::Handle(alias) = m.step(Op::Transfer(src, 2)).unwrap() else {
+            panic!()
+        };
+        observed(&mut m, Op::Cancel(expired), Ok(Reply::Done));
+        observed(&mut m, Op::ExpireDrain(expired), Err(WrongPhase));
+        observed(&mut m, Op::Drain(expired), Ok(Reply::Done));
+        observed(&mut m, Op::Read(alias), Ok(Reply::Value(17)));
+        control(&mut m, Op::ExpireDrain(expired), Fault::Phase, |s| {
+            s.accounts[expired].cleanup_expired = false;
+        });
+        observed(&mut m, Op::ExpireDrain(expired), Err(WrongPhase));
+        observed(&mut m, Op::Read(alias), Err(Closing));
+        observed(&mut m, Op::Write(alias, 18), Err(Closing));
+        observed(&mut m, Op::Revoke(alias), Err(Closing));
+        observed(
+            &mut m,
+            Op::Finalize(expired),
+            Err(ForcedFinalizationRequired),
+        );
+        assert_eq!(
+            check(m.state(), Op::Finalize(expired), Ok(Reply::Done), m.state()),
+            Err(Fault::Quiescence)
+        );
+        assert_eq!(
+            check(m.state(), Op::Read(alias), Ok(Reply::Value(17)), m.state()),
+            Err(Fault::Phase)
+        );
+        let release = if expired == 1 {
+            Ok(Reply::Done)
+        } else {
+            Err(Closing)
+        };
+        observed(&mut m, Op::Release(alias), release);
+    }
 }
 
 #[test]

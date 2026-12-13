@@ -1,4 +1,4 @@
-//! Executable specification for the first cost, capability and cancellation scenario.
+//! Executable specification for budget, capability and cancellation scenarios.
 //! A region index or ticket is a model coordinate, never an OS capability.
 #![forbid(unsafe_code)]
 
@@ -17,25 +17,52 @@ pub enum Phase {
     Closed,
 }
 
+/// Consumables and ordering attributes at region open (§7.5). The deadline
+/// is absolute in model ticks, independent of the user cleanup allowance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Budget {
+    pub cost: u64,
+    pub cpu: u64,
+    pub priority_ceiling: u8,
+    pub deadline: u64,
+}
+
+impl Budget {
+    pub const fn cost(cost: u64) -> Self {
+        Self {
+            cost,
+            cpu: 0,
+            priority_ceiling: u8::MAX,
+            deadline: u64::MAX,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Account {
     pub parent: Option<Region>,
     pub phase: Phase,
-    pub grant: u64,
+    pub cleanup_expired: bool,
+    pub grant: Budget,
     pub free: u64,
     pub spent: u64,
     pub escrow: u64,
+    pub cpu_free: u64,
+    pub cpu_spent: u64,
 }
 
 impl Account {
-    fn new(parent: Option<Region>, grant: u64) -> Self {
+    fn new(parent: Option<Region>, grant: Budget) -> Self {
         Self {
             parent,
             phase: Phase::Open,
+            cleanup_expired: false,
             grant,
-            free: grant,
+            free: grant.cost,
             spent: 0,
             escrow: 0,
+            cpu_free: grant.cpu,
+            cpu_spent: 0,
         }
     }
 }
@@ -107,8 +134,11 @@ pub struct State {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
+    /// Cost-only input for the objects-v1 trace.
     Carve(Region, u64),
+    CarveBudget(Region, Budget),
     Spend(Region, u64),
+    SpendCpu(Region, u64),
     Reserve(Region, u64),
     Commit(Ticket),
     Abort(Ticket),
@@ -121,6 +151,8 @@ pub enum Op {
     Release(Handle),
     Cancel(Region),
     Drain(Region),
+    /// User cleanup expired while a member was still present (§7.3).
+    ExpireDrain(Region),
     Finalize(Region),
     Close(Region),
 }
@@ -139,6 +171,7 @@ pub enum Refusal {
     Exhausted,
     Closing,
     Busy,
+    ForcedFinalizationRequired,
     WrongPhase,
     NoRegion,
     NoTicket,
@@ -152,6 +185,10 @@ pub struct Model(State);
 
 impl Model {
     pub fn new(grant: u64) -> Self {
+        Self::with_budget(Budget::cost(grant))
+    }
+
+    pub fn with_budget(grant: Budget) -> Self {
         Self(State {
             accounts: vec![Account::new(None, grant)],
             tickets: Vec::new(),
@@ -176,11 +213,24 @@ impl Model {
         Ok(())
     }
 
-    fn debit(&mut self, id: Region, amount: u64) -> Result<(), Refusal> {
+    fn debit(&mut self, id: Region, cost: u64, cpu: u64) -> Result<(), Refusal> {
         self.open(id)?;
-        let free = &mut self.0.accounts[id].free;
-        *free = free.checked_sub(amount).ok_or(Refusal::Exhausted)?;
+        let a = &mut self.0.accounts[id];
+        // Publish neither balance until the entire request fits.
+        let free = a.free.checked_sub(cost).ok_or(Refusal::Exhausted)?;
+        let cpu_free = a.cpu_free.checked_sub(cpu).ok_or(Refusal::Exhausted)?;
+        (a.free, a.cpu_free) = (free, cpu_free);
         Ok(())
+    }
+
+    fn carve(&mut self, parent: Region, mut grant: Budget) -> Result<Reply, Refusal> {
+        self.debit(parent, grant.cost, grant.cpu)?;
+        let limit = self.0.accounts[parent].grant;
+        grant.priority_ceiling = grant.priority_ceiling.min(limit.priority_ceiling);
+        grant.deadline = grant.deadline.min(limit.deadline);
+        let id = self.0.accounts.len();
+        self.0.accounts.push(Account::new(Some(parent), grant));
+        Ok(Reply::Child(id))
     }
 
     fn allocate(&mut self, owner: Region, object: usize, rights: Rights) -> Reply {
@@ -226,10 +276,12 @@ impl Model {
         // Local cell IO and revocation are the cleanup subset in this model.
         // Neither endpoint may create new authority while retiring.
         for id in [entry.owner, object.home] {
-            match self.account(id)?.phase {
+            let account = self.account(id)?;
+            match account.phase {
                 Phase::Open => {}
                 Phase::Draining
-                    if matches!(right, Rights::READ | Rights::WRITE | Rights::REVOKE) => {}
+                    if !account.cleanup_expired
+                        && matches!(right, Rights::READ | Rights::WRITE | Rights::REVOKE) => {}
                 _ => return Err(Refusal::Closing),
             }
         }
@@ -245,7 +297,7 @@ impl Model {
             return Err(Refusal::Settled);
         }
         let account = &mut self.0.accounts[ticket.owner];
-        if commit && account.phase != Phase::Open {
+        if account.cleanup_expired || (commit && account.phase != Phase::Open) {
             return Err(Refusal::Closing);
         }
         account.escrow -= ticket.amount;
@@ -283,6 +335,10 @@ impl Model {
         let next = match expected {
             Phase::Closing => Phase::Draining,
             Phase::Draining => {
+                if a.cleanup_expired {
+                    // G0 cannot terminate a member or settle on its behalf.
+                    return Err(Refusal::ForcedFinalizationRequired);
+                }
                 let children = self
                     .0
                     .accounts
@@ -301,15 +357,20 @@ impl Model {
             Phase::Finalizing => {
                 let parent = a.parent.ok_or(Refusal::Denied)?;
                 let (free, spent) = (a.free, a.spent);
+                let (cpu_free, cpu_spent) = (a.cpu_free, a.cpu_spent);
                 self.0.entries.retain(|_, e| e.owner != id);
                 for object in &mut self.0.objects {
                     if object.home == id {
                         object.revoked = true;
                     }
                 }
-                self.0.accounts[parent].free += free;
-                self.0.accounts[parent].spent += spent;
+                let p = &mut self.0.accounts[parent];
+                p.free += free;
+                p.spent += spent;
+                p.cpu_free += cpu_free;
+                p.cpu_spent += cpu_spent;
                 self.0.accounts[id].free = 0;
+                self.0.accounts[id].cpu_free = 0;
                 Phase::Closed
             }
             _ => return Err(Refusal::WrongPhase),
@@ -320,18 +381,18 @@ impl Model {
 
     pub fn step(&mut self, op: Op) -> Result<Reply, Refusal> {
         match op {
-            Op::Carve(parent, grant) => {
-                self.debit(parent, grant)?;
-                let id = self.0.accounts.len();
-                self.0.accounts.push(Account::new(Some(parent), grant));
-                return Ok(Reply::Child(id));
-            }
+            Op::Carve(parent, cost) => return self.carve(parent, Budget::cost(cost)),
+            Op::CarveBudget(parent, grant) => return self.carve(parent, grant),
             Op::Spend(id, amount) => {
-                self.debit(id, amount)?;
+                self.debit(id, amount, 0)?;
                 self.0.accounts[id].spent += amount;
             }
+            Op::SpendCpu(id, amount) => {
+                self.debit(id, 0, amount)?;
+                self.0.accounts[id].cpu_spent += amount;
+            }
             Op::Reserve(owner, amount) => {
-                self.debit(owner, amount)?;
+                self.debit(owner, amount, 0)?;
                 self.0.accounts[owner].escrow += amount;
                 let id = self.0.tickets.len();
                 self.0.tickets.push(Reservation {
@@ -378,7 +439,10 @@ impl Model {
                 self.0.objects[e.object].revoked = true;
             }
             Op::Release(h) => {
-                self.lookup(h)?;
+                let owner = self.lookup(h)?.owner;
+                if self.account(owner)?.cleanup_expired {
+                    return Err(Refusal::Closing);
+                }
                 self.0.entries.remove(&h.slot);
             }
             Op::Cancel(id) => {
@@ -388,6 +452,13 @@ impl Model {
                 self.cancel(id)?;
             }
             Op::Drain(id) => self.advance(id, Phase::Closing)?,
+            Op::ExpireDrain(id) => {
+                let a = self.0.accounts.get_mut(id).ok_or(Refusal::NoRegion)?;
+                if a.phase != Phase::Draining || a.cleanup_expired {
+                    return Err(Refusal::WrongPhase);
+                }
+                a.cleanup_expired = true;
+            }
             Op::Finalize(id) => self.advance(id, Phase::Draining)?,
             Op::Close(id) => self.advance(id, Phase::Finalizing)?,
         }

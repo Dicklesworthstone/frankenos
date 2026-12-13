@@ -2,16 +2,21 @@
 
 ## Scope
 
-The first LAB.11 reference scenario exercises §§7.1–7.5 and 33.2 for a single simulated process with nested regions and consumable cost. CPU cleanup is separately funded. A trusted driver of the model chooses the current region. The model does not implement the kernel, foreign guests, DMA, forced finalization, selective revocation, deadlines or a memory allocator.
+The first LAB.11 reference scenario exercises §§7.1–7.5 and 33.2 for a single simulated process with nested regions, consumable cost and normalized CPU units. CPU cleanup is separately funded. A trusted driver chooses the current region and supplies expiry events. The model does not implement the kernel, foreign guests, DMA, forced finalization, selective revocation, a deadline timer or a memory allocator.
 
 ## Objects and transitions
 
-* Open a child by moving its full grant out of the parent's free balance in one transition. Its grant stays in the parent's child total until retirement. The root cannot retire in this scenario.
+* Open a child by moving both consumable grants out of the parent's free balances in one transition. Refuse the entire carve if either dimension is short. A cost-only carve requests zero CPU and inherits both attributes. Take the earlier deadline and lower priority ceiling at each edge (DEC-34, DEC-51). Only cost has reservation escrow here. Both grants stay in the parent's child totals until retirement. The root cannot retire in this scenario.
 * Each live slot holds its owner, generation, object and rights. A duplicate requires DUPLICATE and gets the intersection with the request. Reuse advances the generation. Retire an exhausted slot. A write requires WRITE. Whole-object revocation invalidates all aliases, while closing one entry leaves siblings intact.
 * Transfer requires TRANSFER and an open destination. Move the entry atomically, invalidate its source identity, preserve rights and object identity, and leave the object's home unchanged (DEC-52). Closing the receiver retires its entries. Closing the home revokes surviving foreign aliases. A revoked entry can still be released.
 * In Draining allow cleanup reads, writes and revocation through existing rights on the model's local value cells. Block fresh authority, reservations, transfers and commits. This models the admitted cleanup subset only. No additional external effects are authorized. Finalizing fences access even from another region.
 * Reserving an operation moves free cost to escrow. A successful commit spends it. An abort returns it. Keep the terminal record for duplicate detection. In this scenario a user reservation has no external effect before commit.
 * Cancellation moves Open to Closing and propagates to descendants. Notification completes at Draining. Commit cannot win after cancellation in this scenario. Abort remains available. Finalizing requires all children closed and user reservations resolved. Release owned handles and objects, transfer only the unused balance back, add spend once and leave a Closed tombstone. Count tombstones separately from live members.
+* The driver sends `ExpireDrain` when user cleanup runs out with a member still present. Latch expiry once in Draining. Fence the member's access, release and rollback, and access through foreign aliases of its home objects. Another owner may still discard its own alias. Finalization now reports `ForcedFinalizationRequired`. Preserve the outstanding work and all balances at this G0 boundary. G1 NUC.20 must separately demonstrate forced retirement.
+
+### LAB.10 inputs (UCR-21)
+
+For M1, map Cancel, Drain, Finalize and Close to the region phases of asupersync v4 §3.3 `CLOSE-BEGIN`, `CLOSE-CANCEL-CHILDREN`, `CLOSE-CHILDREN-DONE` and `CLOSE-COMPLETE`. The model propagates cancellation at request time and requires user reservations resolved before Finalizing. For M2, feed the owner and home phases into handle access and apply whole-object revocation at home close. The handle rules come from §7.2. The upstream scalar budget meet (maximum priority) and cooperative `CANCEL-DRAIN` cannot establish vector conservation, carve ceilings or forced termination. These local examples remain inputs to the requested kernel annex and bounded checks.
 
 ## Invariants
 
@@ -26,6 +31,8 @@ Distinguish a stale slot, revoked object, missing right, exhausted budget, closi
 The trace driver is a development client of a Rust model. Region and obligation numbers in its output are diagnostic aliases. The future R0 inspection binding must require INSPECT and report state at one cut. A display alias never authorizes a mutation.
 
 ## Lab scenarios
+
+From (cost 12, CPU 6, ceiling 4, deadline 90), request (5, 4, 9, 70). Expect (7, 2) left and effective attributes (4, 70). Refuse both (8, 1) and (1, 3) without debit. Spend (2, 1), return (3, 3) and require (10, 5) free and (2, 1) spent. Separately exhaust user cleanup during drain with one reserved unit. No charge disappears and the home remains Draining.
 
 For each step decide admissibility from the **pre-state**. Check stale generation before object revocation, lifetime before rights, the source before a transfer destination, and an already settled ticket before cancellation. Release needs a current slot even for a revoked object. An invalid region or ticket must be distinguished from an exhausted or busy one. No refusal may substitute for an admissible operation. A successful operation must return its own reply kind. Cancellation reaches exactly the requested subtree, leaving siblings and already retiring descendants at their original phases. A zero-value obligation still blocks finalization. Keep the high-water generation of free slots through release and close. A new entry must advance just its own generation by one, starting at one.
 

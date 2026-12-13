@@ -73,12 +73,12 @@ impl Driver {
                 .accounts
                 .iter()
                 .filter(|c| c.parent == Some(i) && c.phase != Phase::Closed)
-                .map(|c| c.grant)
+                .map(|c| c.grant.cost)
                 .sum();
             write!(
                 self.trace,
                 " r{i}={:?}/{}/{}/{}/{}/{}",
-                a.phase, a.grant, a.free, children, a.escrow, a.spent
+                a.phase, a.grant.cost, a.free, children, a.escrow, a.spent
             )
             .expect("string write");
         }

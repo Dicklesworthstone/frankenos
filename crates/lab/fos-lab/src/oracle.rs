@@ -25,6 +25,19 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
         _ => Err(Closing),
     };
     match op {
+        Op::CarveBudget(id, request) => {
+            open(id)?;
+            let parent = account(id)?;
+            if request.cost > parent.free || request.cpu > parent.cpu_free {
+                return Err(Exhausted);
+            }
+        }
+        Op::SpendCpu(id, n) => {
+            open(id)?;
+            if n > account(id)?.cpu_free {
+                return Err(Exhausted);
+            }
+        }
         Op::Carve(id, n) | Op::Spend(id, n) | Op::Reserve(id, n) => {
             open(id)?;
             if n > account(id)?.free {
@@ -38,13 +51,24 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
             }
             if matches!(op, Op::Commit(_)) {
                 open(t.owner)?;
+            } else if account(t.owner)?.cleanup_expired {
+                return Err(Closing);
             }
         }
         Op::Cancel(ROOT) => return Err(Denied),
         Op::Cancel(id) | Op::Create(id, _) => open(id)?,
+        Op::ExpireDrain(id) => {
+            let a = account(id)?;
+            if a.phase != Phase::Draining || a.cleanup_expired {
+                return Err(WrongPhase);
+            }
+        }
         Op::Drain(id) | Op::Finalize(id) | Op::Close(id) => match (op, account(id)?.phase) {
             (Op::Drain(_), Phase::Closing) | (Op::Close(_), Phase::Finalizing) => {}
             (Op::Finalize(_), Phase::Draining) => {
+                if account(id)?.cleanup_expired {
+                    return Err(ForcedFinalizationRequired);
+                }
                 if s.accounts
                     .iter()
                     .any(|a| a.parent == Some(id) && a.phase != Phase::Closed)
@@ -75,6 +99,7 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
                 Op::Duplicate(..) => (4, false),
                 Op::Revoke(_) => (8, true),
                 Op::Transfer(..) => (16, false),
+                Op::Release(_) if account(src.owner)?.cleanup_expired => return Err(Closing),
                 _ => return Ok(()),
             };
             let obj = s.objects.get(src.object).ok_or(Stale)?;
@@ -82,8 +107,10 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
                 return Err(Revoked);
             }
             for id in [src.owner, obj.home] {
-                let phase = account(id)?.phase;
-                if phase != Phase::Open && !(cleanup && phase == Phase::Draining) {
+                let a = account(id)?;
+                if a.cleanup_expired
+                    || (a.phase != Phase::Open && !(cleanup && a.phase == Phase::Draining))
+                {
                     return Err(Closing);
                 }
             }
@@ -139,7 +166,7 @@ pub fn check(
         (_, Err(_)) => return Err(Fault::UnexpectedReply),
         (Err(why), Ok(_)) => {
             return Err(match why {
-                Refusal::Busy => Fault::Quiescence,
+                Refusal::Busy | Refusal::ForcedFinalizationRequired => Fault::Quiescence,
                 Refusal::NoTicket | Refusal::Settled => Fault::Settlement,
                 Refusal::WrongPhase | Refusal::Closing => Fault::Phase,
                 Refusal::Exhausted => Fault::Budget,
@@ -191,18 +218,32 @@ pub fn check(
             return Err(Fault::Settlement);
         }
     }
-    let new_child = matches!(op, Op::Carve(..)) && reply.is_ok();
-    if after.accounts.len() != before.accounts.len() + usize::from(new_child) {
+    let carve = match (op, reply) {
+        (Op::Carve(parent, cost), Ok(_)) => Some((parent, cost, 0, u8::MAX, u64::MAX)),
+        (Op::CarveBudget(parent, b), Ok(_)) => {
+            Some((parent, b.cost, b.cpu, b.priority_ceiling, b.deadline))
+        }
+        _ => None,
+    };
+    if after.accounts.len() != before.accounts.len() + usize::from(carve.is_some()) {
         return Err(Fault::Ownership);
     }
-    if let (Op::Carve(parent, grant), Ok(result)) = (op, reply) {
+    if let Some((parent, cost, cpu, ceiling, deadline)) = carve {
         let child = after.accounts.last().ok_or(Fault::Ownership)?;
-        if result != Reply::Child(before.accounts.len())
+        if reply != Ok(Reply::Child(before.accounts.len()))
             || child.parent != Some(parent)
             || child.phase != Phase::Open
-            || (child.free, child.grant) != (grant, grant)
+            || child.cleanup_expired
         {
             return Err(Fault::Ownership);
+        }
+        let limit = before.accounts.get(parent).ok_or(Fault::Ownership)?.grant;
+        if (child.free, child.grant.cost) != (cost, cost)
+            || (child.cpu_free, child.grant.cpu) != (cpu, cpu)
+            || child.grant.priority_ceiling != ceiling.min(limit.priority_ceiling)
+            || child.grant.deadline != deadline.min(limit.deadline)
+        {
+            return Err(Fault::Budget);
         }
     }
     for (id, a) in after.accounts.iter().enumerate() {
@@ -219,6 +260,7 @@ pub fn check(
             .filter(|t| t.owner == id && t.decision == Decision::Reserved);
         if a.phase == Phase::Closed
             && (a.free != 0
+                || a.cpu_free != 0
                 || a.escrow != 0
                 || children.clone().next().is_some()
                 || outstanding.clone().next().is_some()
@@ -234,16 +276,22 @@ pub fn check(
             if old.phase == Phase::Closed && old != a {
                 return Err(Fault::Quiescence);
             }
-            if reply.is_ok() && a.phase != next_phase(before, id, op)? {
+            let expired = old.cleanup_expired || (op == Op::ExpireDrain(id) && reply.is_ok());
+            if a.cleanup_expired != expired
+                || (reply.is_ok() && a.phase != next_phase(before, id, op)?)
+            {
                 return Err(Fault::Phase);
             }
         }
         if a.phase != Phase::Closed {
             // Reconstruct both sides in wider arithmetic, including zero-cost tickets.
             let held: u128 = outstanding.map(|t| u128::from(t.amount)).sum();
-            let carved: u128 = children.map(|c| u128::from(c.grant)).sum();
+            let carved: u128 = children.clone().map(|c| u128::from(c.grant.cost)).sum();
+            let cpu: u128 = children.map(|c| u128::from(c.grant.cpu)).sum();
             if held != u128::from(a.escrow)
-                || held + carved + u128::from(a.free) + u128::from(a.spent) != u128::from(a.grant)
+                || held + carved + u128::from(a.free) + u128::from(a.spent)
+                    != u128::from(a.grant.cost)
+                || cpu + u128::from(a.cpu_free) + u128::from(a.cpu_spent) != u128::from(a.grant.cpu)
             {
                 return Err(Fault::Budget);
             }
@@ -321,15 +369,21 @@ pub fn check(
     // Conservation alone misses charging the wrong payer or treating a refund
     // as spend. Reconstruct the allowed spend delta, independently of free cost.
     for (i, old) in before.accounts.iter().enumerate() {
-        let delta = match (op, reply) {
-            (Op::Spend(id, n), Ok(_)) if id == i => n,
-            (Op::Commit(id), Ok(_)) if before.tickets[id].owner == i => before.tickets[id].amount,
-            (Op::Close(id), Ok(_)) if before.accounts.get(id).and_then(|a| a.parent) == Some(i) => {
-                before.accounts[id].spent
+        let (cost, cpu) = match (op, reply) {
+            (Op::Spend(id, n), Ok(_)) if id == i => (n, 0),
+            (Op::SpendCpu(id, n), Ok(_)) if id == i => (0, n),
+            (Op::Commit(id), Ok(_)) if before.tickets[id].owner == i => {
+                (before.tickets[id].amount, 0)
             }
-            _ => 0,
+            (Op::Close(id), Ok(_)) if before.accounts.get(id).and_then(|a| a.parent) == Some(i) => {
+                let child = &before.accounts[id];
+                (child.spent, child.cpu_spent)
+            }
+            _ => (0, 0),
         };
-        if old.spent.checked_add(delta) != Some(after.accounts[i].spent) {
+        if old.spent.checked_add(cost) != Some(after.accounts[i].spent)
+            || old.cpu_spent.checked_add(cpu) != Some(after.accounts[i].cpu_spent)
+        {
             return Err(Fault::Budget);
         }
     }
@@ -338,7 +392,7 @@ pub fn check(
 
 fn check_access(before: &State, op: Op, reply: Reply, after: &State) -> Result<(), Fault> {
     match (op, reply) {
-        (Op::Carve(..), Reply::Child(_))
+        (Op::Carve(..) | Op::CarveBudget(..), Reply::Child(_))
         | (Op::Reserve(..), Reply::Permit(_))
         | (Op::Create(..) | Op::Duplicate(..) | Op::Transfer(..), Reply::Handle(_))
         | (Op::Read(_), Reply::Value(_))
@@ -349,8 +403,10 @@ fn check_access(before: &State, op: Op, reply: Reply, after: &State) -> Result<(
             | Op::Commit(_)
             | Op::Abort(_)
             | Op::Spend(..)
+            | Op::SpendCpu(..)
             | Op::Cancel(_)
             | Op::Drain(_)
+            | Op::ExpireDrain(_)
             | Op::Finalize(_)
             | Op::Close(_),
             Reply::Done,

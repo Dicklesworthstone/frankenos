@@ -1,4 +1,4 @@
-use fos_reference::{Decision, Handle, Model, Op::*, Phase, ROOT, Refusal, Reply, Rights};
+use fos_reference::{Budget, Decision, Handle, Model, Op::*, Phase, ROOT, Refusal, Reply, Rights};
 
 fn rejected(world: &mut Model, op: fos_reference::Op, reason: Refusal) {
     let before = world.state().clone();
@@ -11,6 +11,138 @@ fn handle(result: Result<Reply, Refusal>) -> Handle {
         Ok(Reply::Handle(h)) => h,
         other => panic!("expected handle, got {other:?}"),
     }
+}
+
+#[test]
+fn vector_carve_is_atomic_and_returns_only_unused_units() {
+    let root = Budget {
+        cost: 12,
+        cpu: 6,
+        priority_ceiling: 4,
+        deadline: 90,
+    };
+    let mut m = Model::with_budget(root);
+    let request = Budget {
+        cost: 5,
+        cpu: 4,
+        priority_ceiling: 9,
+        deadline: 70,
+    };
+    assert_eq!(m.step(CarveBudget(ROOT, request)), Ok(Reply::Child(1)));
+    let parent = &m.state().accounts[ROOT];
+    assert_eq!((parent.free, parent.cpu_free), (7, 2));
+    assert_eq!(
+        m.state().accounts[1].grant,
+        Budget {
+            priority_ceiling: 4,
+            ..request
+        }
+    );
+    for (cost, cpu) in [(8, 1), (1, 3)] {
+        rejected(
+            &mut m,
+            CarveBudget(
+                ROOT,
+                Budget {
+                    cost,
+                    cpu,
+                    ..request
+                },
+            ),
+            Refusal::Exhausted,
+        );
+    }
+    rejected(&mut m, SpendCpu(1, 5), Refusal::Exhausted);
+    for op in [Spend(1, 2), SpendCpu(1, 1), Cancel(1), Drain(1)] {
+        assert_eq!(m.step(op), Ok(Reply::Done));
+    }
+    rejected(&mut m, SpendCpu(1, 0), Refusal::Closing);
+    let child = &m.state().accounts[1];
+    assert_eq!((child.free, child.cpu_free), (3, 3));
+    for op in [Finalize(1), Close(1)] {
+        assert_eq!(m.step(op), Ok(Reply::Done));
+    }
+    rejected(&mut m, Close(1), Refusal::WrongPhase);
+    let parent = &m.state().accounts[ROOT];
+    assert_eq!(
+        (parent.free, parent.cpu_free, parent.spent, parent.cpu_spent),
+        (10, 5, 2, 1)
+    );
+}
+
+#[test]
+fn nested_carves_cannot_restore_an_ancestor_ceiling_or_deadline() {
+    let mut m = Model::with_budget(Budget {
+        cpu: u64::MAX,
+        ..Budget::cost(1)
+    });
+    let cap = Budget {
+        cost: 1,
+        cpu: u64::MAX,
+        priority_ceiling: 2,
+        deadline: 13,
+    };
+    let raise = Budget {
+        priority_ceiling: 8,
+        deadline: 14,
+        ..cap
+    };
+    assert_eq!(m.step(CarveBudget(0, cap)), Ok(Reply::Child(1)));
+    assert_eq!(m.step(CarveBudget(1, raise)), Ok(Reply::Child(2)));
+    assert_eq!(m.state().accounts[2].grant, cap);
+    assert_eq!(m.step(Carve(2, 1)), Ok(Reply::Child(3)));
+    assert_eq!(m.state().accounts[3].grant, Budget { cpu: 0, ..cap });
+    for op in [
+        SpendCpu(2, u64::MAX),
+        Cancel(1),
+        Drain(1),
+        Drain(2),
+        Drain(3),
+        Finalize(3),
+        Close(3),
+        Finalize(2),
+        Close(2),
+        Finalize(1),
+        Close(1),
+    ] {
+        assert_eq!(m.step(op), Ok(Reply::Done));
+    }
+    let root = &m.state().accounts[ROOT];
+    assert_eq!((root.free, root.cpu_free, root.cpu_spent), (1, 0, u64::MAX));
+}
+
+#[test]
+fn expired_drain_never_fabricates_settlement_or_retirement() {
+    let mut m = Model::new(5);
+    assert_eq!(m.step(Carve(ROOT, 5)), Ok(Reply::Child(1)));
+    let h = handle(m.step(Create(1, 31)));
+    assert_eq!(m.step(Reserve(1, 1)), Ok(Reply::Permit(0)));
+    rejected(&mut m, ExpireDrain(1), Refusal::WrongPhase);
+    assert_eq!(m.step(Cancel(1)), Ok(Reply::Done));
+    assert_eq!(m.step(Drain(1)), Ok(Reply::Done));
+    assert_eq!(m.step(Read(h)), Ok(Reply::Value(31)));
+    assert_eq!(m.step(ExpireDrain(1)), Ok(Reply::Done));
+    rejected(&mut m, ExpireDrain(1), Refusal::WrongPhase);
+    for op in [
+        Read(h),
+        Write(h, 99),
+        Revoke(h),
+        Release(h),
+        Abort(0),
+        Commit(0),
+    ] {
+        rejected(&mut m, op, Refusal::Closing);
+    }
+    rejected(&mut m, Finalize(1), Refusal::ForcedFinalizationRequired);
+    rejected(&mut m, Close(1), Refusal::WrongPhase);
+    let a = &m.state().accounts[1];
+    assert!(a.cleanup_expired);
+    assert_eq!(
+        (a.phase, a.free, a.escrow, a.spent),
+        (Phase::Draining, 4, 1, 0)
+    );
+    assert_eq!(m.state().tickets[0].decision, Decision::Reserved);
+    assert_eq!(m.state().accounts[ROOT].free, 0);
 }
 
 #[test]

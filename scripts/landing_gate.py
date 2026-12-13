@@ -16,12 +16,12 @@ PASS, FAIL, MISSING = "passed", "failed", "did not run"
 # Target -> (source, minimum tests, embedding). Empty bin harnesses earn no credit.
 TARGETS = {
     "fos-lab": ("lab/fos-lab/src/lib.rs", 1, "Simulated"),
-    "controls": ("lab/fos-lab/tests/controls.rs", 11, "Simulated"),
+    "controls": ("lab/fos-lab/tests/controls.rs", 13, "Simulated"),
     "cpu": ("lab/fos-lab/tests/cpu.rs", 6, "Simulated"),
     "locking": ("lab/fos-lab/tests/locking.rs", 6, "Simulated"),
     "replay": ("lab/fos-lab/tests/replay.rs", 5, "Simulated"),
     "fos-reference": ("lab/fos-reference/src/lib.rs", 1, "Simulated"),
-    "lifetime": ("lab/fos-reference/tests/lifetime.rs", 4, "Simulated"),
+    "lifetime": ("lab/fos-reference/tests/lifetime.rs", 7, "Simulated"),
     "fos-seam": ("lab/fos-seam/src/lib.rs", 2, "Contract"),
     "services": ("lab/fos-seam-hosted/tests/services.rs", 8, "Hosted+Simulated"),
     "Evidence": ("lab/fos-seam/src/lib.rs", 2, "CompileFail"),
@@ -68,6 +68,8 @@ CASES = {
     "graft": ["proc_status", "proc_limits", "proc_statm", "proc_uid_map"],
     "fos-lab": ["tests::simulated_clock_follows_the_shared_contract"],
     "controls": [
+        "reject_priority_gain_late_deadline_and_balanced_cpu_mischarges",
+        "expired_owner_or_home_fences_access_without_implying_quiescence",
         "transferred_alias_follows_home_revocation_but_receiver_owns_entry",
         "draining_preserves_existing_cleanup_rights_only",
         "reject_forged_read_lost_write_and_stale_release",
@@ -105,6 +107,9 @@ CASES = {
     ],
     "fos-reference": ["tests::retire_the_last_generation_instead_of_wrapping_the_slot"],
     "lifetime": [
+        "vector_carve_is_atomic_and_returns_only_unused_units",
+        "nested_carves_cannot_restore_an_ancestor_ceiling_or_deadline",
+        "expired_drain_never_fabricates_settlement_or_retirement",
         "twelve_units_and_an_aborted_reservation",
         "slot_reuse_and_revocation_do_not_resurrect_rights",
         "committed_cost_rolls_up_once_and_cancel_stays_in_its_subtree",
