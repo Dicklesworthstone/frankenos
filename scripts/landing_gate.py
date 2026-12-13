@@ -32,7 +32,7 @@ TARGETS = {
 LIBRARIES = {name for name, (path, _, kind) in TARGETS.items()
              if "/src/" in path and kind != "CompileFail"}
 PYTHON_SUITES = {
-    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 15),
+    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 16),
     "security-spec": ("scripts/test_security_spec.py", "SecuritySpec", 5),
     "graft-spec": ("scripts/test_graft_spec.py", "GraftSpec", 4),
 }
@@ -354,12 +354,21 @@ def tests(log, rc, fixtures, harnesses):
     return results
 
 
+UNIT_RESULT = re.compile(
+    r"^(test_\w+) \(__main__\.(\w+)(?:\.\1)?\) \.\.\. (ok|FAIL|ERROR|unexpected success)$",
+    re.MULTILINE)
+
+
 def python_controls(fixture, log):
-    """Require one verbose unittest pass per method in the exported suite."""
+    """A terminal failure of a required method survives a later interruption."""
     suite, required = fixture["suite"], fixture["cases"]
-    passed = re.findall(rf"(?m)^(test_\w+) \(__main__\.{suite}(?:\.\1)?\) \.\.\. ok$", log)
+    methods = UNIT_RESULT.findall(log)
+    if any(owner == suite and name in required and status != "ok"
+           for name, owner, status in methods):
+        return FAIL
     totals = re.findall(r"(?m)^Ran (\d+) tests? in ", log)
-    if (required and Counter(passed) == Counter(required) and totals == [str(len(required))]
+    expected = [(name, suite, "ok") for name in required]
+    if (required and Counter(methods) == Counter(expected) and totals == [str(len(required))]
             and log.rstrip().endswith("\nOK")):
         return PASS
     return MISSING
@@ -425,7 +434,10 @@ def judge(expected, report):
         if target == "cargo-test":
             results.update(tests(log, rc, expected["fixtures"], expected["harnesses"]))
         elif rc is None or rc in (102, 103, 120, 124) or rc < 0:
-            results[target] = MISSING
+            lane = lanes.get(target)
+            failed = (lane and lane["checker"] == "unittest"
+                      and python_controls(lane, log) == FAIL)
+            results[target] = FAIL if failed else MISSING
         elif rc != 0:
             results[target] = FAIL
         elif target in lanes:
@@ -458,6 +470,10 @@ def record(manifest, target, rc, log):
     for line in log.splitlines():
         if line.startswith("AssertionError"):
             lines.append("AssertionError")
+        elif target in PYTHON_SUITES:
+            if (UNIT_RESULT.fullmatch(line) or line in ("OK", "runner timeout")
+                    or re.fullmatch(r"Ran \d+ tests? in [\d.]+s", line)):
+                lines.append(line)
         elif keep.match(line):
             lines.append(line)
     safe = "\n".join(lines)
@@ -491,7 +507,7 @@ def matching_overlay(paths):
     return True
 
 
-def execute(manifest, paths):
+def execute(manifest, paths, *, timeout=600):
     records = []
     for name, command in manifest["commands"].items():
         print(f"running {name}", flush=True)
@@ -499,17 +515,19 @@ def execute(manifest, paths):
             local = name == "fmt" or name in PYTHON_SUITES
             if not local and not matching_overlay(paths):
                 raise OSError("working overlay differs from staged tree")
-            # Keep JSON observations on stdout separate from unittest's stderr
-            # until completion so buffering cannot split a test status line.
+            # unittest owns stderr. Diagnostic stdout, including a partial
+            # line at interruption, must never create or obscure a verdict.
             stderr = subprocess.PIPE if name in PYTHON_SUITES else subprocess.STDOUT
-            p = subprocess.run(command, cwd=ROOT if local else None, timeout=600,
+            p = subprocess.run(command, cwd=ROOT if local else None, timeout=timeout,
                                stdout=subprocess.PIPE, stderr=stderr)
-            log, rc = (p.stdout + (p.stderr or b"")).decode(errors="replace"), p.returncode
+            output = p.stderr if name in PYTHON_SUITES else p.stdout
+            log, rc = output.decode(errors="replace"), p.returncode
             if not local and not matching_overlay(paths):
                 rc = None
                 log += "\nworking overlay changed during transfer"
         except subprocess.TimeoutExpired as exc:
-            log, rc = (exc.output or b"").decode(errors="replace") + "\nrunner timeout", None
+            output = exc.stderr if name in PYTHON_SUITES else exc.stdout
+            log, rc = (output or b"").decode(errors="replace") + "\nrunner timeout", None
         except OSError as exc:
             log, rc = str(exc), None
         records.append(record(manifest, name, rc, log))

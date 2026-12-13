@@ -24,6 +24,7 @@ CASES = {
     "original": (2, "passed  cargo-test"),
     "unavailable": (2, "did not run  check"),
     "timeout": (2, "did not run  cargo-test"),
+    "failure-before-timeout": (1, "failed  runner-controls"),
     "empty": (2, "did not run  runner-controls"),
     "missing": (2, "did not run  security-spec"),
     "mixed": (1, "failed  runner-controls"),
@@ -34,7 +35,28 @@ CASES = {
 }
 
 
-def variant(name, original, failure):
+def interrupted_failure(manifest, canary):
+    # Reproduce the verbose protocol with a deliberately failing control.
+    # stdout ends mid-line. The named unittest failure must survive on stderr.
+    command = [sys.executable, "-IB", "-c", """
+import sys, time, unittest
+secret = sys.argv.pop()
+class Landing(unittest.TestCase):
+    def test_ordered_triples(self):
+        print(secret, end="", flush=True)
+        self.fail(secret)
+unittest.main(verbosity=2, exit=False)
+time.sleep(30)
+""", canary]
+    control = dict(manifest, commands={"runner-controls": command})
+    receipt, = gate.execute(control, [], timeout=5)["receipts"]
+    gate.require(receipt["exit"] is None and "runner timeout" in receipt["log"]
+                 and " ... FAIL\n" in receipt["log"] and canary not in receipt["log"],
+                 "interrupted control missing or unredacted")
+    return receipt["log"]
+
+
+def variant(name, original, failure, canary):
     report = copy.deepcopy(original)
     manifest, rows = report["manifest"], report["receipts"]
     by_name = {r["target"]: i for i, r in enumerate(rows)}
@@ -48,6 +70,8 @@ def variant(name, original, failure):
         replace("runner-controls", failure.returncode, failure.stdout)
     elif name == "timeout":
         replace("cargo-test", None, "runner timeout")
+    elif name == "failure-before-timeout":
+        replace("runner-controls", None, interrupted_failure(manifest, canary))
     elif name == "empty":
         replace("runner-controls", 0, "Ran 0 tests in 0.01s\nOK")
     elif name == "missing":
@@ -91,7 +115,7 @@ def campaign(path):
             started = time.monotonic()
             folder = directory / name
             folder.mkdir()
-            data = variant(name, report, failure)
+            data = variant(name, report, failure, canary)
             gate.require(canary not in data, "unredacted fixture")
             candidate = folder / path.name
             candidate.write_text(data)

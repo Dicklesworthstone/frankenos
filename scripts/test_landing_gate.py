@@ -166,6 +166,33 @@ class Landing(unittest.TestCase):
                         log.replace("OK", "OK (skipped=1)"), log.split("Ran")[0]):
             self.assertEqual(gate.python_controls(fixture, altered), gate.MISSING)
 
+    def test_completed_python_failure_survives_interruption_and_replay(self):
+        target = "runner-controls"
+        subject = dict(checker="unittest", suite="Landing", cases=["test_first", "test_second"])
+        expected = dict(self.expected, fixtures={}, commands={target: ["python3"]},
+                        subjects={target: subject})
+
+        def replay(log, rc):
+            record = gate.record(expected, target, rc, log)
+            report = gate.decode(json.dumps(dict(manifest=expected, receipts=[record])))
+            return gate.judge(expected, report)[target]
+
+        prefix = "test_first (__main__.Landing.test_first) ... "
+        for rc in (None, 124, -15):
+            for failure in ("FAIL", "ERROR", "unexpected success"):
+                log = prefix + failure + "\ntest_second (__main__.Landing.test_second) ... "
+                self.assertEqual(replay(log, rc), gate.FAIL)
+            for unproven in (prefix, prefix + "FAI", prefix + "ok",
+                             prefix.replace("Landing", "SecuritySpec") + "FAIL",
+                             prefix.replace("test_first", "test_other") + "FAIL",
+                             prefix.replace(".test_first)", ".test_second)") + "FAIL"):
+                self.assertEqual(replay(unproven, rc), gate.MISSING)
+        success = (prefix + "ok\n" + prefix.replace("first", "second")
+                   + "ok\nRan 2 tests in 0.001s\n\nOK\n")
+        self.assertEqual(replay(success, 0), gate.PASS)
+        self.assertEqual(replay(success, None), gate.MISSING)
+        self.assertEqual(replay(prefix + "FAIL\n" + success, 0), gate.FAIL)
+
     def test_manifest_mutations_and_stale_receipts(self):
         for field in ("tree", "lock", "run", "commands", "embedding", "fixture"):
             wrong = copy.deepcopy(self.expected)
