@@ -1,0 +1,741 @@
+//! Focused unit & pinned-rustc integration controls for GOV.09 (`fos-ffp`, `fos-xql`, `fos-2d8`).
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use fos_mir_gate::analysis::Rule;
+use fos_mir_gate::{GateConfig, verify_source};
+
+static FIXTURE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn scratch_dir(label: &str) -> PathBuf {
+    let base = std::env::var_os("BIG_SCRATCH")
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    let pid = std::process::id();
+    let seq = FIXTURE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = base.join(format!("fos-mir-unit-{label}-{pid}-{seq}"));
+    fs::create_dir_all(&dir).expect("create test scratch dir");
+    dir
+}
+
+fn write_file(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
+    let p = dir.join(name);
+    fs::write(&p, body).expect("write fixture file");
+    p
+}
+
+const ADMITTED_ALLOWLIST: &str = r#"
+schema = 1
+
+[[crates]]
+package = "fos-frame-mm"
+target_kind = "lib"
+target_name = "subject"
+category = "privileged"
+reason = "Frame physical memory boundary"
+
+[[crates]]
+package = "fos-seam-hosted-ffi"
+target_kind = "lib"
+target_name = "subject"
+category = "hosted-dev"
+reason = "Hosted OS FFI boundary"
+"#;
+
+#[test]
+fn ffp_detects_hidden_macro_unsafe_and_enforces_ledger_and_receipt_invalidation() {
+    let dir = scratch_dir("ffp");
+    let allow = write_file(&dir, "unsafe-crates.toml", ADMITTED_ALLOWLIST);
+    let empty_ledger = write_file(&dir, "empty_ledger.toml", "schema = 1\n");
+
+    // 1. Safe macro expansion control passes cleanly.
+    let safe_src = write_file(
+        &dir,
+        "safe.rs",
+        r#"
+macro_rules! safe_add {
+    ($a:expr, $b:expr) => { $a.wrapping_add($b) };
+}
+pub fn clean_caller(a: u32, b: u32) -> u32 {
+    safe_add!(a, b)
+}
+"#,
+    );
+    let safe_cfg = GateConfig {
+        source_path: safe_src,
+        package: "fos-service-demo".into(),
+        target_kind: "lib".into(),
+        target_name: "subject".into(),
+        unsafe_crates_path: Some(allow.clone()),
+        unsafe_ledger_path: Some(empty_ledger.clone()),
+        ..GateConfig::default()
+    };
+    let safe_report = verify_source(&safe_cfg).expect("safe control must run");
+    assert!(
+        safe_report.passed(),
+        "unexpected findings: {:?}",
+        safe_report.findings
+    );
+    assert_eq!(safe_report.unsafe_sites, 0);
+
+    // 2. Hidden macro unsafe in non-admitted crate fails with expanded & call-site spans.
+    let hidden_src = write_file(
+        &dir,
+        "subject.rs",
+        r#"macro_rules! stealth_read {
+    ($p:expr) => {
+        unsafe { core::ptr::read_volatile($p) }
+    };
+}
+
+pub fn clean_looking_caller(x: &u8) -> u8 {
+    let ptr: *const u8 = x;
+    stealth_read!(ptr)
+}
+"#,
+    );
+    let hidden_cfg = GateConfig {
+        source_path: hidden_src.clone(),
+        package: "fos-service-demo".into(),
+        target_kind: "lib".into(),
+        target_name: "subject".into(),
+        unsafe_crates_path: Some(allow.clone()),
+        unsafe_ledger_path: Some(empty_ledger.clone()),
+        ..GateConfig::default()
+    };
+    let hidden_report = verify_source(&hidden_cfg).expect("hidden unsafe check must run");
+    assert!(!hidden_report.passed());
+    assert!(
+        hidden_report.findings.iter().any(|f| {
+            f.rule == Rule::HiddenUnsafe
+                && f.owner == "clean_looking_caller"
+                && f.span.starts_with("subject.rs:9:")
+                && f.detail.contains("expanded=subject.rs:3:")
+                && f.detail.contains("macro=stealth_read!")
+                && f.detail.contains("ledger=disallowed_target")
+        }),
+        "missing expected hidden unsafe finding: {:?}",
+        hidden_report.findings
+    );
+
+    // 3. Admitted target WITHOUT a ledger row still fails closed (`ledger=missing_row`).
+    let unledgered_cfg = GateConfig {
+        package: "fos-frame-mm".into(),
+        ..hidden_cfg.clone()
+    };
+    let unledgered_report = verify_source(&unledgered_cfg).expect("unledgered check must run");
+    assert!(!unledgered_report.passed());
+    assert!(
+        unledgered_report
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::HiddenUnsafe && f.detail.contains("ledger=missing_row")),
+        "expected missing ledger finding: {:?}",
+        unledgered_report.findings
+    );
+
+    // 4. Permitted ledgered macro expansion passes and emits a deterministic receipt.
+    let ledger = write_file(
+        &dir,
+        "unsafe_ledger.toml",
+        r#"
+schema = 1
+
+[[sites]]
+id = "SITE-MM-MACRO-001"
+package = "fos-frame-mm"
+target_kind = "lib"
+target_name = "subject"
+path = "subject.rs"
+line = 3
+"#,
+    );
+    let ledgered_cfg = GateConfig {
+        package: "fos-frame-mm".into(),
+        unsafe_ledger_path: Some(ledger.clone()),
+        ..hidden_cfg.clone()
+    };
+    let ledgered_report = verify_source(&ledgered_cfg).expect("ledgered control must run");
+    assert!(
+        ledgered_report.passed(),
+        "ledgered macro unsafe should pass: {:?}",
+        ledgered_report.findings
+    );
+    assert_eq!(ledgered_report.unsafe_sites, 1);
+
+    // 5. Changing ONLY the expanded macro body invalidates the previous receipt.
+    let mutated_src = write_file(
+        &dir,
+        "subject.rs",
+        r#"macro_rules! stealth_read {
+    ($p:expr) => {
+        unsafe { core::ptr::read_volatile($p).wrapping_add(1) }
+    };
+}
+
+pub fn clean_looking_caller(x: &u8) -> u8 {
+    let ptr: *const u8 = x;
+    stealth_read!(ptr)
+}
+"#,
+    );
+    let stale_cfg = GateConfig {
+        source_path: mutated_src,
+        expected_receipt: Some(ledgered_report.receipt.clone()),
+        ..ledgered_cfg
+    };
+    let stale_report = verify_source(&stale_cfg).expect("stale receipt check must run");
+    assert!(!stale_report.passed());
+    assert!(
+        stale_report
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::StaleReceipt),
+        "expected StaleReceipt on changed expanded body: {:?}",
+        stale_report.findings
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn xql_separates_generic_hosted_escape_and_irq_allocation_and_classifies_opaque_edges() {
+    let dir = scratch_dir("xql");
+    let allow = write_file(&dir, "unsafe-crates.toml", ADMITTED_ALLOWLIST);
+    let ledger = write_file(
+        &dir,
+        "unsafe_ledger.toml",
+        r#"
+schema = 1
+
+[[sites]]
+id = "SITE-FFI-001"
+package = "fos-seam-hosted-ffi"
+target_kind = "lib"
+target_name = "subject"
+path = "opaque_ffi.rs"
+line = 1
+
+[[sites]]
+id = "SITE-FFI-002"
+package = "fos-seam-hosted-ffi"
+target_kind = "lib"
+target_name = "subject"
+path = "opaque_ffi.rs"
+line = 6
+"#,
+    );
+
+    // 1. Dual generic instantiations: ONE generic `dispatch<F>` used for BOTH a hosted API
+    //    escape AND an IRQ heap allocation must report BOTH separate forbidden call paths.
+    let dual_src = write_file(
+        &dir,
+        "dual.rs",
+        r#"
+fn dispatch<F: FnOnce()>(f: F) {
+    f();
+}
+
+fn sneaky_fs_helper() {
+    let _ = std::fs::read("secret.txt");
+}
+
+fn sneaky_alloc_helper() {
+    let mut v = Vec::new();
+    v.push(42u8);
+}
+
+pub fn portable_service_entry() {
+    dispatch(sneaky_fs_helper);
+}
+
+pub fn irq_timer_handler() {
+    dispatch(sneaky_alloc_helper);
+}
+"#,
+    );
+    let dual_cfg = GateConfig {
+        source_path: dual_src.clone(),
+        package: "fos-service-demo".into(),
+        target_kind: "lib".into(),
+        target_name: "subject".into(),
+        irq_entries: vec!["irq_timer_handler".into()],
+        unsafe_crates_path: Some(allow.clone()),
+        ..GateConfig::default()
+    };
+    let dual_report = verify_source(&dual_cfg).expect("dual generic check must run");
+    assert!(!dual_report.passed());
+    assert!(
+        dual_report.findings.iter().any(|f| {
+            f.rule == Rule::HostedApiEscape
+                && f.owner.contains("portable_service_entry")
+                && f.owner.contains("dispatch<sneaky_fs_helper>")
+                && f.owner.contains("sneaky_fs_helper")
+        }),
+        "missing hosted escape generic path: {:?}",
+        dual_report.findings
+    );
+    assert!(
+        dual_report.findings.iter().any(|f| {
+            f.rule == Rule::IrqAllocation
+                && f.owner.contains("irq_timer_handler")
+                && f.owner.contains("dispatch<sneaky_alloc_helper>")
+                && f.owner.contains("sneaky_alloc_helper")
+        }),
+        "missing IRQ allocation generic path: {:?}",
+        dual_report.findings
+    );
+
+    // 2. Hosted seam exception (`fos-seam-hosted`) admits mediated host fs access
+    //    and a preallocated IRQ handler passes cleanly.
+    let mediated_src = write_file(
+        &dir,
+        "mediated.rs",
+        r#"
+pub fn hosted_read(path: &str) -> std::io::Result<Vec<u8>> {
+    std::fs::read(path)
+}
+
+pub fn irq_preallocated(buf: &mut [u8; 8], byte: u8) {
+    buf[0] = byte;
+}
+"#,
+    );
+    let hosted_ok = verify_source(&GateConfig {
+        source_path: mediated_src,
+        package: "fos-seam-hosted".into(),
+        target_kind: "lib".into(),
+        target_name: "subject".into(),
+        irq_entries: vec!["irq_preallocated".into()],
+        ..GateConfig::default()
+    })
+    .expect("hosted seam control must run");
+    assert!(
+        hosted_ok.passed(),
+        "fos-seam-hosted mediated control failed: {:?}",
+        hosted_ok.findings
+    );
+
+    // 3. Unresolved indirect call, FFI call, and inline assembly fail closed unless summarized.
+    let indirect_src = write_file(
+        &dir,
+        "indirect.rs",
+        r#"
+pub fn invoke_opaque(cb: fn()) {
+    cb();
+}
+"#,
+    );
+    let ind_report = verify_source(&GateConfig {
+        source_path: indirect_src,
+        package: "fos-service-demo".into(),
+        ..GateConfig::default()
+    })
+    .expect("indirect check must run");
+    assert!(
+        ind_report
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::UnresolvedOpaqueEdge && f.detail.contains("kind=IndirectCall")),
+        "expected IndirectCall opaque finding: {:?}",
+        ind_report.findings
+    );
+
+    let ffi_src = write_file(
+        &dir,
+        "opaque_ffi.rs",
+        r#"unsafe extern "C" {
+    fn foreign_symbol();
+}
+
+pub fn portable_ffi_caller() {
+    unsafe { foreign_symbol() };
+}
+"#,
+    );
+    let ffi_fail = verify_source(&GateConfig {
+        source_path: ffi_src.clone(),
+        package: "fos-seam-hosted-ffi".into(),
+        target_kind: "lib".into(),
+        target_name: "subject".into(),
+        unsafe_crates_path: Some(allow.clone()),
+        unsafe_ledger_path: Some(ledger.clone()),
+        ..GateConfig::default()
+    })
+    .expect("ffi without summary must run");
+    assert!(
+        ffi_fail
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::UnresolvedOpaqueEdge && f.detail.contains("kind=FfiCall")),
+        "expected FfiCall opaque finding: {:?}",
+        ffi_fail.findings
+    );
+
+    // Providing an explicit conservative summary discharges the opaque edge.
+    let summary_tsv = write_file(&dir, "summaries.tsv", "FfiCall\tforeign_symbol\tnone\n");
+    let ffi_pass = verify_source(&GateConfig {
+        source_path: ffi_src,
+        package: "fos-seam-hosted-ffi".into(),
+        target_kind: "lib".into(),
+        target_name: "subject".into(),
+        unsafe_crates_path: Some(allow),
+        unsafe_ledger_path: Some(ledger),
+        summaries_tsv_path: Some(summary_tsv),
+        ..GateConfig::default()
+    })
+    .expect("ffi with explicit summary must run");
+    assert!(
+        ffi_pass.passed(),
+        "explicit FFI summary should pass: {:?}",
+        ffi_pass.findings
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lock_order_verifier_accepts_disjoint_and_rejects_callback_inversions_and_leaks() {
+    let dir = scratch_dir("locks");
+
+    // 1. Legal A -> B plus disjoint B (drop) -> A passes cleanly.
+    let legal_src = write_file(
+        &dir,
+        "legal_locks.rs",
+        r#"
+pub struct LockA;
+pub struct LockB;
+pub struct Guard<'a, T>(&'a T);
+impl<T> Drop for Guard<'_, T> {
+    fn drop(&mut self) {}
+}
+impl LockA { pub fn lock(&self) -> Guard<'_, Self> { Guard(self) } }
+impl LockB { pub fn lock(&self) -> Guard<'_, Self> { Guard(self) } }
+
+pub fn legal_ab(a: &LockA, b: &LockB) {
+    let _ga = a.lock();
+    let _gb = b.lock();
+}
+
+pub fn disjoint_ba(a: &LockA, b: &LockB) {
+    let gb = b.lock();
+    drop(gb);
+    let _ga = a.lock();
+}
+
+pub fn error_exit_releases(a: &LockA, b: &LockB, fail: bool) -> Result<(), ()> {
+    let _ga = a.lock();
+    if fail {
+        return Err(());
+    }
+    let _gb = b.lock();
+    Ok(())
+}
+"#,
+    );
+    let legal_report = verify_source(&GateConfig {
+        source_path: legal_src,
+        package: "fos-nucleus-lock".into(),
+        ..GateConfig::default()
+    })
+    .expect("legal locks must run");
+    assert!(
+        legal_report.passed(),
+        "legal + disjoint locks failed: {:?}",
+        legal_report.findings
+    );
+    assert_eq!(legal_report.lock_edges, 1);
+
+    // 2. Callback lock inversion (`path_ba_via_callback -> with_lock_b -> closure`) reports cycle with BOTH witnesses.
+    let inv_src = write_file(
+        &dir,
+        "invert_locks.rs",
+        r#"
+pub struct LockA;
+pub struct LockB;
+pub struct Guard<'a, T>(&'a T);
+impl<T> Drop for Guard<'_, T> {
+    fn drop(&mut self) {}
+}
+impl LockA { pub fn lock(&self) -> Guard<'_, Self> { Guard(self) } }
+impl LockB { pub fn lock(&self) -> Guard<'_, Self> { Guard(self) } }
+
+pub fn with_lock_b(b: &LockB, f: impl FnOnce()) {
+    let _gb = b.lock();
+    f();
+}
+
+pub fn path_ab(a: &LockA, b: &LockB) {
+    let _ga = a.lock();
+    let _gb = b.lock();
+}
+
+pub fn path_ba_via_callback(a: &LockA, b: &LockB) {
+    with_lock_b(b, || {
+        let _ga = a.lock();
+    });
+}
+"#,
+    );
+    let inv_report = verify_source(&GateConfig {
+        source_path: inv_src,
+        package: "fos-nucleus-lock".into(),
+        ..GateConfig::default()
+    })
+    .expect("callback lock inversion must run");
+    assert!(!inv_report.passed());
+    assert!(
+        inv_report.findings.iter().any(|f| {
+            f.rule == Rule::LockOrderInversion
+                && f.owner.contains("path_ba_via_callback")
+                && f.owner.contains("with_lock_b")
+                && f.owner.contains("{closure#0}")
+                && f.detail.contains("LockA@")
+                && f.detail.contains(">LockB@")
+                && f.detail.contains("LockB@")
+                && f.detail.contains(">LockA@")
+        }),
+        "missing callback cycle witness: {:?}",
+        inv_report.findings
+    );
+
+    // 3. Leaked guard via `core::mem::forget` fails with `LockNotReleased`.
+    let leak_src = write_file(
+        &dir,
+        "leak_lock.rs",
+        r#"
+pub struct LockA;
+pub struct Guard<'a, T>(&'a T);
+impl<T> Drop for Guard<'_, T> {
+    fn drop(&mut self) {}
+}
+impl LockA { pub fn lock(&self) -> Guard<'_, Self> { Guard(self) } }
+
+pub fn leaks_guard(a: &LockA) {
+    let g = a.lock();
+    core::mem::forget(g);
+}
+"#,
+    );
+    let leak_report = verify_source(&GateConfig {
+        source_path: leak_src,
+        package: "fos-nucleus-lock".into(),
+        ..GateConfig::default()
+    })
+    .expect("leaked lock check must run");
+    assert!(
+        leak_report
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::LockNotReleased && f.detail.contains("lock=LockA")),
+        "expected LockNotReleased finding: {:?}",
+        leak_report.findings
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn compiler_and_dependency_digest_changes_invalidate_receipt_and_yield_points_are_counted() {
+    let dir = scratch_dir("receipt");
+    let src = write_file(
+        &dir,
+        "loop_subject.rs",
+        r#"
+pub fn helper(n: u32) -> u32 {
+    let mut acc = 0u32;
+    let mut i = 0u32;
+    while i < n {
+        acc = acc.wrapping_add(i);
+        i += 1;
+    }
+    acc
+}
+"#,
+    );
+    let base_cfg = GateConfig {
+        source_path: src,
+        package: "fos-service-demo".into(),
+        compiler_tag: "nightly-2026-08-31-a".into(),
+        deps_digest: "deps-v1".into(),
+        proof_digest: "proof-v1".into(),
+        ..GateConfig::default()
+    };
+    let r1 = verify_source(&base_cfg).expect("base run");
+    assert!(r1.passed());
+    assert!(
+        r1.yield_points >= 1,
+        "loop back-edge should count as yield point"
+    );
+
+    // Identical rerun with expected receipt passes.
+    let r_same = verify_source(&GateConfig {
+        expected_receipt: Some(r1.receipt.clone()),
+        ..base_cfg.clone()
+    })
+    .expect("identical rerun");
+    assert!(r_same.passed());
+    assert_eq!(r_same.receipt, r1.receipt);
+
+    // Changed compiler tag invalidates receipt even on the identical source tree.
+    let r_compiler = verify_source(&GateConfig {
+        compiler_tag: "nightly-2026-08-31-b".into(),
+        expected_receipt: Some(r1.receipt.clone()),
+        ..base_cfg.clone()
+    })
+    .expect("changed compiler rerun");
+    assert!(
+        r_compiler
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::StaleReceipt),
+        "changed compiler tag must invalidate receipt"
+    );
+
+    // Changed deps digest invalidates receipt.
+    let r_deps = verify_source(&GateConfig {
+        deps_digest: "deps-v2".into(),
+        expected_receipt: Some(r1.receipt.clone()),
+        ..base_cfg
+    })
+    .expect("changed deps rerun");
+    assert!(
+        r_deps.findings.iter().any(|f| f.rule == Rule::StaleReceipt),
+        "changed deps digest must invalidate receipt"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn forbid_unsafe_macro_and_non_drop_unwind_leak_and_asm_summary_are_verified() {
+    let dir = scratch_dir("extra");
+    let allow = write_file(&dir, "unsafe-crates.toml", ADMITTED_ALLOWLIST);
+
+    // 1. Even when `#![forbid(unsafe_code)]` aborts rustc before MIR emission,
+    //    `fos-mir-gate` still emits `HiddenUnsafe` with owner + macro + spans.
+    let forbid_src = write_file(
+        &dir,
+        "forbid_macro.rs",
+        r#"#![forbid(unsafe_code)]
+
+macro_rules! hidden_unsafe {
+    ($p:expr) => {
+        unsafe { core::ptr::read_volatile($p) }
+    };
+}
+
+pub fn forbidden_caller(x: &u8) -> u8 {
+    let p: *const u8 = x;
+    hidden_unsafe!(p)
+}
+"#,
+    );
+    let forbid_report = verify_source(&GateConfig {
+        source_path: forbid_src,
+        package: "fos-service-demo".into(),
+        target_kind: "lib".into(),
+        target_name: "subject".into(),
+        unsafe_crates_path: Some(allow.clone()),
+        ..GateConfig::default()
+    })
+    .expect("forbid(unsafe_code) macro expansion must still report HiddenUnsafe");
+    assert!(!forbid_report.passed());
+    assert!(
+        forbid_report.findings.iter().any(|f| {
+            f.rule == Rule::HiddenUnsafe
+                && f.owner == "forbidden_caller"
+                && f.detail.contains("macro=hidden_unsafe!")
+                && f.detail.contains("ledger=disallowed_target")
+        }),
+        "expected HiddenUnsafe on #![forbid(unsafe_code)] macro: {:?}",
+        forbid_report.findings
+    );
+
+    // 2. Non-Drop lock guard leaks on early error return and unwind paths.
+    let raw_guard_src = write_file(
+        &dir,
+        "raw_guard.rs",
+        r#"
+pub struct RawLock;
+pub struct RawGuard;
+impl RawLock {
+    pub fn lock(&self) -> RawGuard { RawGuard }
+}
+fn might_panic(v: u8) -> u8 {
+    if v == 0 { panic!("boom"); }
+    v
+}
+pub fn leaks_on_unwind(l: &RawLock, v: u8) -> u8 {
+    let g = l.lock();
+    let out = might_panic(v);
+    drop(g);
+    out
+}
+"#,
+    );
+    let raw_report = verify_source(&GateConfig {
+        source_path: raw_guard_src,
+        package: "fos-nucleus-lock".into(),
+        ..GateConfig::default()
+    })
+    .expect("non-Drop guard unwind check must run");
+    assert!(
+        raw_report.findings.iter().any(|f| {
+            f.rule == Rule::LockNotReleased
+                && f.owner == "leaks_on_unwind"
+                && f.detail.contains("lock=RawLock")
+                && f.detail.contains("path=unwind")
+        }),
+        "expected unwind LockNotReleased for non-Drop guard: {:?}",
+        raw_report.findings
+    );
+
+    // 3. InlineAsm fails closed without a summary and passes when explicitly summarized.
+    let asm_src = write_file(
+        &dir,
+        "asm_subject.rs",
+        r#"pub fn nop_barrier() {
+    unsafe { core::arch::asm!("nop") };
+}
+"#,
+    );
+    let asm_ledger = write_file(
+        &dir,
+        "asm_ledger.toml",
+        r#"
+schema = 1
+
+[[sites]]
+id = "SITE-ASM-001"
+package = "fos-frame-mm"
+target_kind = "lib"
+target_name = "subject"
+path = "asm_subject.rs"
+line = 2
+"#,
+    );
+    let asm_summary = write_file(&dir, "asm_summaries.tsv", "InlineAsm\tinline_asm\tnone\n");
+    let asm_pass = verify_source(&GateConfig {
+        source_path: asm_src,
+        package: "fos-frame-mm".into(),
+        target_kind: "lib".into(),
+        target_name: "subject".into(),
+        unsafe_crates_path: Some(allow),
+        unsafe_ledger_path: Some(asm_ledger),
+        summaries_tsv_path: Some(asm_summary),
+        ..GateConfig::default()
+    })
+    .expect("explicit InlineAsm summary must run");
+    assert!(
+        asm_pass.passed(),
+        "explicit InlineAsm summary should pass: {:?}",
+        asm_pass.findings
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

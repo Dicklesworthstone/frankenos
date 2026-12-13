@@ -1,0 +1,1173 @@
+//! Parser for pinned `rustc` MIR dumps (`-Z dump-mir=built -Z mir-include-spans=on`)
+//! and post-expansion `--force-warn unsafe-code --error-format=json` diagnostics.
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use crate::json::{self, Value};
+use crate::ledger::path_basename;
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct Span {
+    pub file: String,
+    pub line: u64,
+    pub col: u64,
+}
+
+impl Span {
+    pub fn unknown() -> Self {
+        Self {
+            file: "<unknown>".to_owned(),
+            line: 0,
+            col: 0,
+        }
+    }
+}
+
+impl fmt::Display for Span {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.line == 0 {
+            f.write_str(&self.file)
+        } else {
+            write!(f, "{}:{}:{}", self.file, self.line, self.col)
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UnsafeDiagnostic {
+    pub expanded_span: Span,
+    pub call_site_span: Span,
+    pub macro_name: Option<String>,
+    pub message: String,
+    pub is_error: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum GenericArg {
+    FnItem(String),
+    Closure(String),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CallTarget {
+    Direct {
+        callee: String,
+        generic_args: Vec<GenericArg>,
+        const_ty: Option<String>,
+    },
+    GenericFnTrait {
+        trait_call: String,
+        receiver_local: Option<usize>,
+    },
+    Ffi {
+        symbol: String,
+        const_ty: String,
+    },
+    Indirect {
+        local: Option<usize>,
+        raw: String,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MirStmt {
+    Move {
+        dst: usize,
+        src: usize,
+        span: Span,
+    },
+    Copy {
+        dst: usize,
+        src: usize,
+        span: Span,
+    },
+    AssignClosure {
+        dst: usize,
+        closure_key: String,
+        span: Span,
+    },
+    AssignFnItem {
+        dst: usize,
+        fn_name: String,
+        span: Span,
+    },
+    StorageDead {
+        local: usize,
+    },
+    Other {
+        span: Option<Span>,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MirTerminator {
+    Call {
+        dst: Option<usize>,
+        target: CallTarget,
+        args: Vec<CallArg>,
+        return_bb: Option<usize>,
+        unwind_bb: Option<usize>,
+        span: Span,
+    },
+    Drop {
+        local: usize,
+        return_bb: Option<usize>,
+        unwind_bb: Option<usize>,
+        span: Span,
+    },
+    InlineAsm {
+        template: String,
+        return_bb: Option<usize>,
+        unwind_bb: Option<usize>,
+        span: Span,
+    },
+    Goto {
+        target: usize,
+    },
+    SwitchInt {
+        targets: Vec<usize>,
+    },
+    Assert {
+        target: usize,
+        unwind_bb: Option<usize>,
+    },
+    Return {
+        span: Span,
+    },
+    Resume {
+        span: Span,
+    },
+    Unreachable,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CallArg {
+    MoveLocal(usize),
+    CopyLocal(usize),
+    FnItem(String),
+    Other,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BasicBlock {
+    pub id: usize,
+    pub is_cleanup: bool,
+    pub stmts: Vec<MirStmt>,
+    pub terminator: MirTerminator,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MirFunction {
+    pub name: String,
+    pub file: String,
+    pub span_start_line: u64,
+    pub span_end_line: u64,
+    pub closure_key: Option<String>,
+    pub return_ty: String,
+    pub local_types: BTreeMap<usize, String>,
+    pub blocks: BTreeMap<usize, BasicBlock>,
+    pub normalized_mir: String,
+    pub all_spans: Vec<Span>,
+}
+
+/// Parse all `unsafe_code` diagnostics from `rustc --error-format=json` stderr.
+pub fn parse_unsafe_diagnostics(stderr: &str) -> Vec<UnsafeDiagnostic> {
+    let mut out = Vec::new();
+    for line in stderr.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(val) = json::parse(trimmed) else {
+            continue;
+        };
+        let code = val
+            .get("code")
+            .and_then(|c| c.get("code"))
+            .and_then(Value::as_str);
+        if code != Some("unsafe_code") {
+            continue;
+        }
+        let message = val
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("unsafe code")
+            .to_owned();
+        let is_error = val.get("level").and_then(Value::as_str) == Some("error");
+        let Some(spans) = val.get("spans").and_then(Value::as_arr) else {
+            continue;
+        };
+        let primary = spans
+            .iter()
+            .find(|s| s.get("is_primary").and_then(Value::as_bool) == Some(true))
+            .or_else(|| spans.first());
+        let Some(primary) = primary else {
+            continue;
+        };
+        let expanded_span = json_span(primary);
+        let mut call_site_span = expanded_span.clone();
+        let mut macro_name = None;
+        let mut cur_exp = primary.get("expansion");
+        while let Some(exp) = cur_exp {
+            if exp == &Value::Null {
+                break;
+            }
+            if macro_name.is_none()
+                && let Some(m) = exp.get("macro_decl_name").and_then(Value::as_str)
+            {
+                macro_name = Some(m.to_owned());
+            }
+            if let Some(exp_span) = exp.get("span")
+                && exp_span != &Value::Null
+            {
+                call_site_span = json_span(exp_span);
+                cur_exp = exp_span.get("expansion");
+            } else {
+                break;
+            }
+        }
+        out.push(UnsafeDiagnostic {
+            expanded_span,
+            call_site_span,
+            macro_name,
+            message,
+            is_error,
+        });
+    }
+    out
+}
+
+fn json_span(obj: &Value) -> Span {
+    let file = obj
+        .get("file_name")
+        .and_then(Value::as_str)
+        .map(|s| path_basename(s).to_owned())
+        .unwrap_or_else(|| "<unknown>".to_owned());
+    let line = obj.get("line_start").and_then(Value::as_u64).unwrap_or(0);
+    let col = obj.get("column_start").and_then(Value::as_u64).unwrap_or(0);
+    Span { file, line, col }
+}
+
+/// Parse one `*.built.after.mir` file dumped by pinned `rustc`.
+/// `strip_prefix` is the absolute directory containing the subject sources so
+/// normalized MIR hashes are independent of scratch paths.
+pub fn parse_mir_file(raw: &str, strip_prefix: &str) -> Result<Option<MirFunction>, String> {
+    let lines: Vec<&str> = raw.lines().collect();
+    let Some(header_idx) = lines.iter().position(|l| l.starts_with("fn ")) else {
+        // Skip const / promoted / static-only MIR dumps without an `fn` body.
+        return Ok(None);
+    };
+    let header_line = lines[header_idx];
+    let (name, params_str, return_ty) = parse_fn_header(header_line, strip_prefix)?;
+    let mut local_types = BTreeMap::new();
+    let mut closure_key = None;
+    parse_params_into_locals(
+        &params_str,
+        strip_prefix,
+        &mut local_types,
+        &mut closure_key,
+    );
+
+    let mut blocks = BTreeMap::new();
+    let mut all_spans = Vec::new();
+    let mut body_spans: Vec<Span> = Vec::new();
+    let mut file = "<unknown>".to_owned();
+    let mut current_bb: Option<(usize, bool, Vec<MirStmt>)> = None;
+
+    let mut i = header_idx + 1;
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+        if trimmed == "}" && !line.starts_with(' ') {
+            break;
+        }
+        if trimmed.is_empty() || trimmed.starts_with("scope ") || trimmed == "}" {
+            i += 1;
+            continue;
+        }
+        // Parse local variable declarations before basic blocks.
+        if current_bb.is_none() {
+            if let Some(span) = extract_line_span(line) {
+                if file == "<unknown>" && span.file != "<unknown>" {
+                    file = span.file.clone();
+                }
+                if span.line > 0 {
+                    body_spans.push(span.clone());
+                    all_spans.push(span);
+                }
+            }
+            if trimmed.starts_with("let ")
+                && let Some((local_id, ty)) = parse_local_decl(trimmed, strip_prefix)
+            {
+                local_types.insert(local_id, ty);
+                i += 1;
+                continue;
+            }
+        }
+
+        // Start of a basic block: `bb0: {` or `bb2 (cleanup): {`
+        if trimmed.starts_with("bb") && trimmed.ends_with('{') {
+            if let Some((bb_id, is_cleanup, stmts)) = current_bb.take() {
+                blocks.insert(
+                    bb_id,
+                    BasicBlock {
+                        id: bb_id,
+                        is_cleanup,
+                        stmts,
+                        terminator: MirTerminator::Unreachable,
+                    },
+                );
+            }
+            let (bb_id, is_cleanup) = parse_bb_header(trimmed)?;
+            current_bb = Some((bb_id, is_cleanup, Vec::new()));
+            i += 1;
+            continue;
+        }
+
+        if let Some((bb_id, is_cleanup, ref mut stmts)) = current_bb {
+            if trimmed == "}" {
+                let (id, cleanup, done_stmts) = current_bb.take().unwrap();
+                blocks.insert(
+                    id,
+                    BasicBlock {
+                        id,
+                        is_cleanup: cleanup,
+                        stmts: done_stmts,
+                        terminator: MirTerminator::Unreachable,
+                    },
+                );
+                i += 1;
+                continue;
+            }
+            // Skip continuation comments (handled with the preceding call line).
+            if trimmed.starts_with("//") {
+                i += 1;
+                continue;
+            }
+            let (code, span_opt) = split_code_and_span(trimmed);
+            let span = span_opt.unwrap_or_else(Span::unknown);
+            if span.line > 0 {
+                if file == "<unknown>" && span.file != "<unknown>" {
+                    file = span.file.clone();
+                }
+                all_spans.push(span.clone());
+            }
+
+            // Look ahead for `// mir::ConstOperand` metadata following this line.
+            let mut const_ty: Option<String> = None;
+            let mut look = i + 1;
+            while look < lines.len() {
+                let next_trim = lines[look].trim();
+                if next_trim.starts_with("// mir::ConstOperand")
+                    || next_trim.starts_with("// + span:")
+                    || next_trim.starts_with("// + const_:")
+                {
+                    if let Some(rest) = next_trim.strip_prefix("// + const_: Const { ty: ")
+                        && let Some((ty_part, _)) = rest.split_once(", val:")
+                    {
+                        const_ty = Some(normalize_mir_paths(ty_part.trim(), strip_prefix));
+                    }
+                    look += 1;
+                } else {
+                    break;
+                }
+            }
+
+            if let Some(term) = parse_terminator(code, &span, const_ty, strip_prefix) {
+                // `return;` and `resume;` spans reliably bracket the whole function body.
+                if matches!(
+                    term,
+                    MirTerminator::Return { .. } | MirTerminator::Resume { .. }
+                ) && span.line > 0
+                {
+                    body_spans.push(span.clone());
+                }
+                let done_stmts = std::mem::take(stmts);
+                blocks.insert(
+                    bb_id,
+                    BasicBlock {
+                        id: bb_id,
+                        is_cleanup,
+                        stmts: done_stmts,
+                        terminator: term,
+                    },
+                );
+                current_bb = None;
+                // Advance past the closing `}` of this basic block if present.
+                i = look;
+                while i < lines.len()
+                    && lines[i].trim() != "}"
+                    && !lines[i].trim().starts_with("bb")
+                {
+                    i += 1;
+                }
+                if i < lines.len() && lines[i].trim() == "}" {
+                    i += 1;
+                }
+                continue;
+            } else {
+                let stmt = parse_stmt(code, &span, strip_prefix);
+                stmts.push(stmt);
+                i = look;
+                continue;
+            }
+        }
+
+        i += 1;
+    }
+
+    if let Some((bb_id, is_cleanup, stmts)) = current_bb {
+        blocks.insert(
+            bb_id,
+            BasicBlock {
+                id: bb_id,
+                is_cleanup,
+                stmts,
+                terminator: MirTerminator::Unreachable,
+            },
+        );
+    }
+
+    let (span_start_line, span_end_line) = compute_fn_line_range(&file, &body_spans, &all_spans);
+    let normalized_mir = normalize_mir_body(raw, strip_prefix);
+
+    Ok(Some(MirFunction {
+        name,
+        file,
+        span_start_line,
+        span_end_line,
+        closure_key,
+        return_ty,
+        local_types,
+        blocks,
+        normalized_mir,
+        all_spans,
+    }))
+}
+
+fn compute_fn_line_range(file: &str, body_spans: &[Span], all_spans: &[Span]) -> (u64, u64) {
+    let mut min_line = u64::MAX;
+    let mut max_line = 0u64;
+    for s in body_spans {
+        if s.file == file && s.line > 0 {
+            min_line = min_line.min(s.line);
+            max_line = max_line.max(s.line);
+        }
+    }
+    if min_line == u64::MAX {
+        for s in all_spans {
+            if s.file == file && s.line > 0 {
+                min_line = min_line.min(s.line);
+                max_line = max_line.max(s.line);
+            }
+        }
+    }
+    if min_line == u64::MAX {
+        (0, 0)
+    } else {
+        (min_line, max_line)
+    }
+}
+
+pub fn normalize_mir_paths(text: &str, strip_prefix: &str) -> String {
+    let mut out = text.to_owned();
+    if !strip_prefix.is_empty() {
+        let with_slash = if strip_prefix.ends_with('/') {
+            strip_prefix.to_owned()
+        } else {
+            format!("{strip_prefix}/")
+        };
+        out = out.replace(&with_slash, "");
+        out = out.replace(strip_prefix, "");
+    }
+    out
+}
+
+fn normalize_mir_body(raw: &str, strip_prefix: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for line in raw.lines() {
+        // Normalize absolute paths in comments, closure types, and impl headers.
+        let norm = normalize_mir_paths(line, strip_prefix);
+        // Strip remaining temp path prefixes before `.rs:` in spans so identical
+        // fixtures in different temp directories hash identically.
+        let cleaned = strip_leading_path_dirs_in_spans(&norm);
+        out.push_str(&cleaned);
+        out.push('\n');
+    }
+    out
+}
+
+fn strip_leading_path_dirs_in_spans(line: &str) -> String {
+    let mut result = String::with_capacity(line.len());
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'/' {
+            // Check if this starts a filesystem path ending in `.rs:`
+            let rest = &line[i..];
+            let token_end = rest
+                .find(|c: char| c.is_whitespace() || matches!(c, '}' | ')' | '>' | ',' | ']'))
+                .unwrap_or(rest.len());
+            let token = &rest[..token_end];
+            if let Some(rs_idx) = token.find(".rs:") {
+                let path_part = &token[..rs_idx + 3];
+                let suffix = &token[rs_idx + 3..];
+                let base = path_basename(path_part);
+                result.push_str(base);
+                result.push_str(suffix);
+                i += token_end;
+                continue;
+            }
+        }
+        let ch = line[i..].chars().next().unwrap();
+        result.push(ch);
+        i += ch.len_utf8();
+    }
+    result
+}
+
+fn parse_fn_header(header: &str, strip_prefix: &str) -> Result<(String, String, String), String> {
+    let after_fn = header
+        .strip_prefix("fn ")
+        .ok_or_else(|| "missing fn header".to_owned())?;
+    // Find the parameter list `(` respecting `<...>` and `{...}`.
+    let mut angle = 0usize;
+    let mut brace = 0usize;
+    let mut paren_start = None;
+    for (idx, ch) in after_fn.char_indices() {
+        match ch {
+            '<' => angle += 1,
+            '>' => angle = angle.saturating_sub(1),
+            '{' => brace += 1,
+            '}' => brace = brace.saturating_sub(1),
+            '(' if angle == 0 && brace == 0 => {
+                paren_start = Some(idx);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let Some(p_start) = paren_start else {
+        return Err(format!("malformed fn header: {header}"));
+    };
+    let raw_name = after_fn[..p_start].trim();
+    let name = strip_leading_path_dirs_in_spans(&normalize_mir_paths(raw_name, strip_prefix));
+
+    let rest = &after_fn[p_start + 1..];
+    let mut depth = 1usize;
+    let mut p_end = None;
+    for (idx, ch) in rest.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    p_end = Some(idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(p_end) = p_end else {
+        return Err(format!("unclosed params in fn header: {header}"));
+    };
+    let params_str = rest[..p_end].to_owned();
+    let after_params = rest[p_end + 1..].trim();
+    let return_ty = after_params
+        .strip_prefix("->")
+        .map(|s| s.trim().trim_end_matches('{').trim())
+        .unwrap_or("()")
+        .to_owned();
+    Ok((name, params_str, return_ty))
+}
+
+fn parse_params_into_locals(
+    params: &str,
+    strip_prefix: &str,
+    local_types: &mut BTreeMap<usize, String>,
+    closure_key: &mut Option<String>,
+) {
+    for param in split_top_level(params, ',') {
+        let trimmed = param.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((lhs, rhs)) = trimmed.split_once(':')
+            && let Some(id) = parse_local_id(lhs.trim())
+        {
+            let ty =
+                strip_leading_path_dirs_in_spans(&normalize_mir_paths(rhs.trim(), strip_prefix));
+            if id == 1
+                && closure_key.is_none()
+                && let Some(key) = extract_closure_key(&ty)
+            {
+                *closure_key = Some(key);
+            }
+            local_types.insert(id, ty);
+        }
+    }
+}
+
+fn parse_local_decl(trimmed: &str, strip_prefix: &str) -> Option<(usize, String)> {
+    let code = trimmed.split("//").next()?.trim();
+    let rest = code
+        .strip_prefix("let mut ")
+        .or_else(|| code.strip_prefix("let "))?;
+    let (lhs, rhs) = rest.split_once(':')?;
+    let id = parse_local_id(lhs.trim())?;
+    let ty_raw = rhs.trim().trim_end_matches(';').trim();
+    let ty_clean = ty_raw
+        .split(" as UserTypeProjection")
+        .next()
+        .unwrap_or(ty_raw)
+        .trim();
+    let ty = strip_leading_path_dirs_in_spans(&normalize_mir_paths(ty_clean, strip_prefix));
+    Some((id, ty))
+}
+
+fn parse_bb_header(trimmed: &str) -> Result<(usize, bool), String> {
+    let is_cleanup = trimmed.contains("(cleanup)");
+    let after_bb = trimmed
+        .strip_prefix("bb")
+        .ok_or_else(|| format!("malformed bb header: {trimmed}"))?;
+    let digits: String = after_bb
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    let id = digits
+        .parse::<usize>()
+        .map_err(|_| format!("invalid bb number: {trimmed}"))?;
+    Ok((id, is_cleanup))
+}
+
+fn split_code_and_span(trimmed: &str) -> (&str, Option<Span>) {
+    // Find `//` outside string literals so `"//"` inside string constants is preserved.
+    let mut in_str = false;
+    let bytes = trimmed.as_bytes();
+    let mut comment_pos = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && in_str {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_str = !in_str;
+        } else if !in_str && bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            comment_pos = Some(i);
+            break;
+        }
+        i += 1;
+    }
+    match comment_pos {
+        Some(pos) => (trimmed[..pos].trim(), extract_line_span(&trimmed[pos..])),
+        None => (trimmed, None),
+    }
+}
+
+fn extract_line_span(line: &str) -> Option<Span> {
+    let idx = line.rfind(" at ")?;
+    let span_part = line[idx + 4..].trim();
+    // Format: `/path/to/file.rs:12:34: 12:56`
+    let first_coord = span_part.split_whitespace().next()?;
+    let trimmed = first_coord.trim_end_matches(':');
+    let mut rev = trimmed.rsplitn(3, ':');
+    let col_str = rev.next()?;
+    let line_str = rev.next()?;
+    let file_part = rev.next()?;
+    let line_num = line_str.parse::<u64>().ok()?;
+    let col_num = col_str.parse::<u64>().ok()?;
+    Some(Span {
+        file: path_basename(file_part).to_owned(),
+        line: line_num,
+        col: col_num,
+    })
+}
+
+fn parse_stmt(code: &str, span: &Span, strip_prefix: &str) -> MirStmt {
+    let clean = code.trim_end_matches(';').trim();
+    if let Some(inner) = clean
+        .strip_prefix("StorageDead(")
+        .and_then(|s| s.strip_suffix(')'))
+        && let Some(local) = parse_local_id(inner.trim())
+    {
+        return MirStmt::StorageDead { local };
+    }
+    if let Some((lhs, rhs)) = clean.split_once(" = ")
+        && let Some(dst) = parse_local_id(lhs.trim())
+    {
+        let rhs = rhs.trim();
+        if let Some(src) = rhs.strip_prefix("move ").and_then(parse_local_id) {
+            return MirStmt::Move {
+                dst,
+                src,
+                span: span.clone(),
+            };
+        }
+        if let Some(src) = rhs.strip_prefix("copy ").and_then(parse_local_id) {
+            return MirStmt::Copy {
+                dst,
+                src,
+                span: span.clone(),
+            };
+        }
+        if let Some(src) = parse_local_id(rhs) {
+            return MirStmt::Copy {
+                dst,
+                src,
+                span: span.clone(),
+            };
+        }
+        let rhs_norm = strip_leading_path_dirs_in_spans(&normalize_mir_paths(rhs, strip_prefix));
+        if let Some(key) = extract_closure_key(&rhs_norm) {
+            return MirStmt::AssignClosure {
+                dst,
+                closure_key: key,
+                span: span.clone(),
+            };
+        }
+        if let Some(fn_name) = extract_fn_item_from_const(&rhs_norm) {
+            return MirStmt::AssignFnItem {
+                dst,
+                fn_name,
+                span: span.clone(),
+            };
+        }
+    }
+    MirStmt::Other {
+        span: (span.line > 0).then(|| span.clone()),
+    }
+}
+
+fn parse_terminator(
+    code: &str,
+    span: &Span,
+    const_ty: Option<String>,
+    strip_prefix: &str,
+) -> Option<MirTerminator> {
+    let clean = code.trim_end_matches(';').trim();
+    if clean == "return" {
+        return Some(MirTerminator::Return { span: span.clone() });
+    }
+    if clean == "resume" {
+        return Some(MirTerminator::Resume { span: span.clone() });
+    }
+    if clean == "unreachable" {
+        return Some(MirTerminator::Unreachable);
+    }
+    if let Some(rest) = clean.strip_prefix("goto -> ")
+        && let Some(bb) = parse_bb_ref(rest.trim())
+    {
+        return Some(MirTerminator::Goto { target: bb });
+    }
+    if clean.starts_with("switchInt(") {
+        let targets = extract_all_bb_refs(clean);
+        return Some(MirTerminator::SwitchInt { targets });
+    }
+    if clean.starts_with("assert(") {
+        let (ret, unw) = parse_arrow_targets(clean);
+        if let Some(target) = ret {
+            return Some(MirTerminator::Assert {
+                target,
+                unwind_bb: unw,
+            });
+        }
+    }
+    if let Some(rest) = clean.strip_prefix("drop(")
+        && let Some((local_part, arrow_part)) = rest.split_once(") -> ")
+        && let Some(local) = parse_local_id(local_part.trim())
+    {
+        let (return_bb, unwind_bb) = parse_arrow_targets(arrow_part);
+        return Some(MirTerminator::Drop {
+            local,
+            return_bb,
+            unwind_bb,
+            span: span.clone(),
+        });
+    }
+    if clean.starts_with("asm!(")
+        && let Some((asm_part, arrow_part)) = clean.rsplit_once(" -> ")
+    {
+        let (return_bb, unwind_bb) = parse_arrow_targets(arrow_part);
+        let template = extract_asm_template(asm_part);
+        return Some(MirTerminator::InlineAsm {
+            template,
+            return_bb,
+            unwind_bb,
+            span: span.clone(),
+        });
+    }
+    // Function call terminator: `[dst = ] callee(args) -> ...`
+    if let Some((call_lhs, arrow_part)) = clean.rsplit_once(" -> ") {
+        let (return_bb, unwind_bb) = parse_arrow_targets(arrow_part);
+        let (dst, call_expr) = if let Some((lhs, rhs)) = call_lhs.split_once(" = ") {
+            (parse_local_id(lhs.trim()), rhs.trim())
+        } else {
+            (None, call_lhs.trim())
+        };
+        if let Some((callee_raw, args_str)) = split_call_callee_args(call_expr) {
+            let args = parse_call_args(args_str);
+            let callee_norm =
+                strip_leading_path_dirs_in_spans(&normalize_mir_paths(callee_raw, strip_prefix));
+            let target = classify_call_target(&callee_norm, &args, const_ty);
+            return Some(MirTerminator::Call {
+                dst,
+                target,
+                args,
+                return_bb,
+                unwind_bb,
+                span: span.clone(),
+            });
+        }
+    }
+    None
+}
+
+fn classify_call_target(
+    callee_norm: &str,
+    args: &[CallArg],
+    const_ty: Option<String>,
+) -> CallTarget {
+    // 1. Indirect call through a local variable (`move _3()`, `copy _3()`, `_3()`).
+    if let Some(rest) = callee_norm
+        .strip_prefix("move ")
+        .or_else(|| callee_norm.strip_prefix("copy "))
+    {
+        if let Some(local) = parse_local_id(rest.trim()) {
+            return CallTarget::Indirect {
+                local: Some(local),
+                raw: callee_norm.to_owned(),
+            };
+        }
+    } else if let Some(local) = parse_local_id(callee_norm) {
+        return CallTarget::Indirect {
+            local: Some(local),
+            raw: callee_norm.to_owned(),
+        };
+    }
+
+    // 2. Generic / impl FnOnce / FnMut / Fn trait dispatch (`<F as FnOnce<...>>::call_once`).
+    // Checked BEFORE FFI because Rust's Fn traits use the internal `extern "rust-call"` ABI.
+    if callee_norm.starts_with('<')
+        && (callee_norm.contains(" as FnOnce")
+            || callee_norm.contains(" as FnMut")
+            || callee_norm.contains(" as Fn<")
+            || callee_norm.contains(" as std::ops::Fn")
+            || callee_norm.contains(" as core::ops::Fn"))
+        && (callee_norm.ends_with("::call_once")
+            || callee_norm.ends_with("::call_mut")
+            || callee_norm.ends_with("::call"))
+    {
+        let receiver_local = match args.first() {
+            Some(CallArg::MoveLocal(id) | CallArg::CopyLocal(id)) => Some(*id),
+            _ => None,
+        };
+        return CallTarget::GenericFnTrait {
+            trait_call: callee_norm.to_owned(),
+            receiver_local,
+        };
+    }
+
+    // 3. External FFI symbol (`extern "C" fn(...)` / `unsafe extern "C" fn(...)`).
+    // Exclude Rust-internal ABIs (`"Rust"`, `"rust-call"`, `"rust-intrinsic"`, `"rust-cold"`).
+    if let Some(ref ty) = const_ty
+        && is_foreign_extern_abi(ty)
+    {
+        return CallTarget::Ffi {
+            symbol: strip_generics(callee_norm),
+            const_ty: ty.clone(),
+        };
+    }
+
+    // 4. Direct or monomorphized generic call.
+    let generic_args = extract_generic_args(callee_norm);
+    CallTarget::Direct {
+        callee: callee_norm.to_owned(),
+        generic_args,
+        const_ty,
+    }
+}
+
+fn is_foreign_extern_abi(ty: &str) -> bool {
+    let mut rest = ty;
+    while let Some(idx) = rest.find("extern \"") {
+        let after = &rest[idx + 8..];
+        if let Some(end_q) = after.find('"') {
+            let abi = &after[..end_q];
+            if !matches!(abi, "Rust" | "rust-call" | "rust-intrinsic" | "rust-cold") {
+                return true;
+            }
+            rest = &after[end_q + 1..];
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+pub fn strip_generics(callee: &str) -> String {
+    let mut out = String::with_capacity(callee.len());
+    let mut depth = 0usize;
+    let chars: Vec<char> = callee.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == ':'
+            && i + 2 < chars.len()
+            && chars[i + 1] == ':'
+            && chars[i + 2] == '<'
+            && depth == 0
+        {
+            depth = 1;
+            i += 3;
+            continue;
+        }
+        if depth > 0 {
+            if chars[i] == '<' {
+                depth += 1;
+            } else if chars[i] == '>' {
+                depth -= 1;
+            }
+            i += 1;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn extract_generic_args(callee: &str) -> Vec<GenericArg> {
+    let mut out = Vec::new();
+    let Some(start) = callee.find("::<") else {
+        return out;
+    };
+    let rest = &callee[start + 3..];
+    let mut depth = 1usize;
+    let mut end = None;
+    for (idx, ch) in rest.char_indices() {
+        match ch {
+            '<' => depth += 1,
+            '>' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = Some(idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(end) = end else {
+        return out;
+    };
+    let inner = &rest[..end];
+    for arg in split_top_level(inner, ',') {
+        let t = arg.trim();
+        if let Some(key) = extract_closure_key(t) {
+            out.push(GenericArg::Closure(key));
+        } else if let Some(fn_name) = extract_fn_item_from_ty(t) {
+            out.push(GenericArg::FnItem(fn_name));
+        }
+    }
+    out
+}
+
+pub fn extract_closure_key(text: &str) -> Option<String> {
+    let start = text.find("{closure@")?;
+    let rest = &text[start..];
+    let end = rest.find('}')?;
+    Some(rest[..=end].to_owned())
+}
+
+fn extract_fn_item_from_ty(ty: &str) -> Option<String> {
+    // Matches `fn(...) -> ... {path::to::func}` or `unsafe fn(...) {func}`
+    if !ty.contains("fn(") {
+        return None;
+    }
+    let open = ty.rfind('{')?;
+    let close = ty.rfind('}')?;
+    if close <= open + 1 {
+        return None;
+    }
+    let inner = ty[open + 1..close].trim();
+    if inner.is_empty() || inner.starts_with("closure@") {
+        return None;
+    }
+    Some(inner.to_owned())
+}
+
+fn extract_fn_item_from_const(rhs: &str) -> Option<String> {
+    if let Some(name) = rhs
+        .strip_prefix("const ")
+        .filter(|s| !s.contains(' ') && !s.starts_with('"') && !s.ends_with(')'))
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+    {
+        return Some(name.to_owned());
+    }
+    None
+}
+
+fn split_call_callee_args(expr: &str) -> Option<(&str, &str)> {
+    if !expr.ends_with(')') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut open_idx = None;
+    for (idx, ch) in expr.char_indices().rev() {
+        match ch {
+            ')' => depth += 1,
+            '(' => {
+                depth -= 1;
+                if depth == 0 {
+                    open_idx = Some(idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let open = open_idx?;
+    let callee = expr[..open].trim();
+    let args = &expr[open + 1..expr.len() - 1];
+    if callee.is_empty() {
+        return None;
+    }
+    Some((callee, args))
+}
+
+fn parse_call_args(args_str: &str) -> Vec<CallArg> {
+    let mut out = Vec::new();
+    for raw in split_top_level(args_str, ',') {
+        let t = raw.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Some(id) = t.strip_prefix("move ").and_then(parse_local_id) {
+            out.push(CallArg::MoveLocal(id));
+        } else if let Some(id) = t.strip_prefix("copy ").and_then(parse_local_id) {
+            out.push(CallArg::CopyLocal(id));
+        } else if let Some(id) = parse_local_id(t) {
+            out.push(CallArg::CopyLocal(id));
+        } else if !t.starts_with("const ")
+            && !t.contains(' ')
+            && t.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':'))
+        {
+            out.push(CallArg::FnItem(t.to_owned()));
+        } else {
+            out.push(CallArg::Other);
+        }
+    }
+    out
+}
+
+fn parse_arrow_targets(arrow: &str) -> (Option<usize>, Option<usize>) {
+    let trimmed = arrow.trim();
+    if let Some(bb) = parse_bb_ref(trimmed) {
+        return (Some(bb), None);
+    }
+    let mut ret = None;
+    let mut unw = None;
+    if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        for part in inner.split(',') {
+            let p = part.trim();
+            if let Some(r) = p
+                .strip_prefix("return: ")
+                .or_else(|| p.strip_prefix("success: "))
+            {
+                ret = parse_bb_ref(r.trim());
+            } else if let Some(u) = p.strip_prefix("unwind: ") {
+                unw = parse_bb_ref(u.trim());
+            }
+        }
+    }
+    (ret, unw)
+}
+
+fn parse_bb_ref(s: &str) -> Option<usize> {
+    let rest = s.strip_prefix("bb")?;
+    if rest.is_empty() || !rest.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse().ok()
+}
+
+fn extract_all_bb_refs(s: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'b'
+            && bytes[i + 1] == b'b'
+            && bytes[i + 2].is_ascii_digit()
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+        {
+            let start = i + 2;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if let Ok(id) = s[start..end].parse::<usize>()
+                && !out.contains(&id)
+            {
+                out.push(id);
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn extract_asm_template(asm_part: &str) -> String {
+    if let Some(first_q) = asm_part.find('"') {
+        let rest = &asm_part[first_q + 1..];
+        if let Some(end_q) = rest.find('"') {
+            return rest[..end_q].to_owned();
+        }
+    }
+    "asm".to_owned()
+}
+
+pub fn parse_local_id(s: &str) -> Option<usize> {
+    let rest = s.trim().strip_prefix('_')?;
+    if rest.is_empty() || !rest.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse().ok()
+}
+
+fn split_top_level(s: &str, delim: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut angle = 0usize;
+    let mut paren = 0usize;
+    let mut brace = 0usize;
+    let mut bracket = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '<' => angle += 1,
+            '>' => angle = angle.saturating_sub(1),
+            '(' => paren += 1,
+            ')' => paren = paren.saturating_sub(1),
+            '{' => brace += 1,
+            '}' => brace = brace.saturating_sub(1),
+            '[' => bracket += 1,
+            ']' => bracket = bracket.saturating_sub(1),
+            c if c == delim && angle == 0 && paren == 0 && brace == 0 && bracket == 0 => {
+                parts.push(&s[start..idx]);
+                start = idx + c.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    parts.push(&s[start..]);
+    parts
+}
