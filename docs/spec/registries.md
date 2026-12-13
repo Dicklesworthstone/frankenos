@@ -44,11 +44,18 @@ Match by package identity even when the manifest renames a dependency. The
 Rust checker owns the edge policy. Refuse an external source or a path outside
 the member inventory even if its name matches a reviewed package.
 
-For UCR-19, select one workspace package, target and feature profile. Match
-the package's Cargo tree to normal edges by resolved ID, excluding host
-procedural macros. Workspace-wide metadata alone can enable features on
-behalf of unrelated members. Record the selected tree's features and a route
-to each asupersync and external raptorq package. Count each ID
+For UCR-19, require one manifest, package and target. Combine repeated
+`--features` lists as Cargo does. Match the package's Cargo tree to normal
+edges by resolved ID, excluding host procedural macros. Cargo metadata can
+unify features across unrelated workspace members and list mutually exclusive
+platform predicates for the same package. Use Cargo's selected tree for
+conditional edges. Independently require every unconditional normal dependency
+that is mandatory or activated by the selected features, even when a different
+parent reaches the same dependency. Match package name, version
+and source against the locked packages. Record the selected features,
+registry checksum and a route to each asupersync, external raptorq and
+FrankenSQLite package. A lock checksum identifies the declared pin. It
+does not verify installed bytes or qualify the storage engine. Count each ID
 once even if two paths reach it. Report multiple runtime IDs, multiple external
 codec IDs or an external codec alongside the runtime's built-in codec. Keep
 same-version sources distinct. This static inventory exposes candidate conflicts.

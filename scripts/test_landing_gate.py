@@ -10,18 +10,25 @@ import cargo_inventory as cargo
 import landing_gate as gate
 
 
-def source_graph(edges):
+def source_graph(edges, optional=()):
     # Same name and version, independent Cargo IDs. IDs and aliases carry
     # no information about which package implements the runtime or codec.
     registry = "registry+https://example.invalid/index"
     fork = "git+https://example.invalid/fork#0123456789abcdef"
-    packages = [dict(id=key, name=name, source=source, version="1.0.0")
+    packages = [dict(id=key, name=name, source=source, version="1.0.0",
+                     features={"default": [], "other_member": []},
+                     targets=[dict(kind=["lib"], name=name)], dependencies=[],
+                     checksum="a" * 64 if source == registry else None)
                 for key, name, source in [
                     ("a", "consumer", registry), ("b", "asupersync", registry),
                     ("c", "asupersync", fork), ("d", "raptorq", registry),
                     ("e", "raptorq", fork), ("f", "bridge", registry)]]
     nodes = []
+    names = {p["id"]: p["name"] for p in packages}
     for package in packages:
+        package["dependencies"] = [
+            dict(name=names[child], rename=alias, kind=kind, target=None, optional=alias in optional)
+            for parent, alias, child, kind in edges if parent == package["id"]]
         deps = [dict(name=alias, pkg=child, dep_kinds=[dict(kind=kind, target=None)])
                 for parent, alias, child, kind in edges if parent == package["id"]]
         nodes.append(dict(id=package["id"], features=["default", "other_member"],
@@ -204,7 +211,8 @@ class Landing(unittest.TestCase):
         for name, first, second, reason, field in (
                 ("asupersync", "b", "c", "multiple_asupersync_packages", "runtimes"),
                 ("raptorq", "d", "e", "multiple_raptorq_sources", "external_codecs")):
-            data = source_graph([("a", "original", first, None), ("a", "renamed", second, None)])
+            data = source_graph([("a", "original", first, None), ("a", "renamed", second, None)],
+                                optional={"renamed"})
             tree = root + f"1\t{name} v1.0.0\t\n"
             self.assertEqual(cargo.inventory(data, "consumer", tree)["conflicts"], [])
             tree += f"1\t{name} v1.0.0 (https://example.invalid/fork#01234567)\t\n"
@@ -219,6 +227,80 @@ class Landing(unittest.TestCase):
         tree = root + "1\tasupersync v1.0.0\t\n2\traptorq v1.0.0\t"
         self.assertEqual(cargo.inventory(data, "consumer", tree)["conflicts"],
                          ["multiple_raptorq_sources"])
+
+    def test_required_edges_are_checked_per_parent_and_selected_feature(self):
+        data = source_graph([("a", "runtime", "b", None), ("a", "bridge", "f", None),
+                             ("f", "runtime", "b", None), ("a", "codec", "d", None)],
+                            optional={"codec"})
+        root = "0\tconsumer v1.0.0\tdefault\n"
+        prefix = root + "1\tasupersync v1.0.0\t\n1\tbridge v1.0.0\t\n"
+        tree = prefix + "2\tasupersync v1.0.0\t (*)\n"
+        self.assertEqual(cargo.inventory(data, "consumer", tree)["normal_packages"], 3)
+        for bad in (root, prefix, tree + "3\tbridge v1.0.0\t (*)\n", tree + prefix[len(root):]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                cargo.inventory(data, "consumer", bad)
+        features = data["packages"][0]["features"]
+        features["default"] = ["codec?/weak"]
+        self.assertEqual(cargo.inventory(data, "consumer", tree)["external_codecs"], [])
+        for feature in ("dep:codec", "codec/strong"):
+            features["default"] = [feature]
+            with self.subTest(feature=feature), self.assertRaises(ValueError):
+                cargo.inventory(data, "consumer", tree)
+            full = tree + "1\traptorq v1.0.0\t\n"
+            self.assertEqual(cargo.inventory(data, "consumer", full)["conflicts"],
+                             ["multiple_raptorq_sources"])
+        data["packages"][3]["targets"] = [dict(kind=["proc-macro"])]
+        self.assertEqual(cargo.inventory(data, "consumer", tree)["external_codecs"], [])
+
+    def test_renamed_runtime_and_platform_predicates_use_the_selected_tree(self):
+        data = source_graph([("a", "asupersync", "b", None), ("a", "old_runtime", "c", None),
+                             ("a", "unix_only", "d", None)], optional={"old_runtime"})
+        root = data["packages"][0]
+        root["dependencies"][0]["rename"] = None
+        root["dependencies"][1]["rename"] = "old-runtime"
+        root["dependencies"][2]["target"] = "cfg(unix)"
+        data["resolve"]["nodes"][0]["deps"][2]["dep_kinds"][0]["target"] = "cfg(unix)"
+        tree = "0\tconsumer v1.0.0\tdefault\n1\tasupersync v1.0.0\t\n"
+        self.assertEqual(cargo.inventory(data, "consumer", tree)["conflicts"], [])
+        self.assertEqual(cargo.inventory(data, "consumer", tree + "1\traptorq v1.0.0\t")["conflicts"],
+                         ["multiple_raptorq_sources"])
+        root["features"]["default"] = ["dep:old-runtime"]
+        with self.assertRaises(ValueError):
+            cargo.inventory(data, "consumer", tree)
+        full = tree + "1\tasupersync v1.0.0 (https://example.invalid/fork#01234567)\t\n"
+        self.assertEqual(cargo.inventory(data, "consumer", full)["conflicts"],
+                         ["multiple_asupersync_packages"])
+
+    def test_source_audit_requires_unique_exact_pins_and_selected_storage(self):
+        data = source_graph([("a", "engine", "f", None), ("f", "runtime", "b", None)])
+        data["packages"][-1]["name"] = "fsqlite-core"
+        data["packages"][0]["dependencies"][0]["name"] = "fsqlite-core"
+        pins = [dict(name=p["name"], version=p["version"], source=p["source"],
+                     checksum=p["checksum"]) for p in data["packages"]]
+        pins[-1]["checksum"] = "c" * 64
+        tree = "0\tconsumer v1.0.0\t\n1\tfsqlite-core v1.0.0\t\n2\tasupersync v1.0.0\t\n"
+        pinned = cargo.locked_packages(data, dict(version=4, package=pins))
+        report = cargo.inventory(pinned, "consumer", tree)
+        self.assertEqual(report["runtimes"][0]["route"], ["consumer", "engine", "runtime"])
+        self.assertEqual([(p["package"], p["checksum"]) for p in report["storage"]],
+                         [("fsqlite-core", "c" * 64)])
+        for bad in (pins[:-1], pins + [pins[-1]], pins[:-1] + [dict(pins[-1], version="2.0.0")],
+                    pins[:-1] + [dict(pins[-1], source="registry+other")],
+                    pins[:-1] + [dict(pins[-1], checksum=None)],
+                    pins[:-1] + [dict(pins[-1], checksum="g" * 64)]):
+            with self.assertRaises(ValueError):
+                cargo.locked_packages(data, dict(version=4, package=bad))
+
+    def test_feature_options_accumulate_but_consumer_selectors_are_unique(self):
+        base = ["--manifest-path", "Cargo.toml", "--package", "consumer",
+                "--target", "x86_64-unknown-linux-gnu"]
+        for first, last in (("mcp", "self_update"), ("self_update", "mcp")):
+            args = cargo.parse_args(base + ["--features", first, "--features", last])
+            self.assertEqual(args.features, f"{first},{last}")
+        for extra in (["--features", ""], ["--package", "other"], ["--target", "other"],
+                      ["--manifest-path", "other/Cargo.toml"]):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                cargo.parse_args(base + extra)
 
     def test_inventory_cli_reads_a_locked_consumer_and_redacts_failures(self):
         for name, code in [("fos-lab", 0), ("unknown-consumer", 2), ("--invalid-option", 2)]:

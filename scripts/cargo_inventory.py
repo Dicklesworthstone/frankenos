@@ -99,6 +99,28 @@ def digest(blob):
     return hashlib.sha256(blob).hexdigest()
 
 
+def locked_packages(data, lock):
+    """Join by Cargo source, never by the short label emitted by cargo tree."""
+    require(lock["version"] in (3, 4))
+    pins = {}
+    for row in lock["package"]:
+        key = (row["name"], row["version"], row.get("source"))
+        require(key not in pins)
+        pins[key] = row
+    packages = []
+    for package in data["packages"]:
+        source = package["source"]
+        pin = pins.get((package["name"], package["version"], source))
+        require(pin is not None)
+        checksum = pin.get("checksum")
+        if source and source.startswith(("registry+", "sparse+")):
+            require(isinstance(checksum, str) and re.fullmatch("[a-f0-9]{64}", checksum))
+        else:
+            require(checksum is None)
+        packages.append(dict(package, checksum=checksum))
+    return dict(data, packages=packages)
+
+
 def consumer_tree(manifest, args):
     options = ["tree", "--package", args.package,
                "--target", args.target, "--edges", "normal,no-proc-macro",
@@ -121,12 +143,48 @@ def matches(package, label):
     return False
 
 
+def check_required_edges(package, node, packages, selected, seen):
+    # Even a platform-filtered resolve node can list mutually exclusive cfg
+    # rules for the same dependency. Cargo tree selects the active rules.
+    enabled = set()
+    for name in selected:
+        for value in package["features"][name]:
+            if value.startswith("dep:"):
+                enabled.add(value[4:])
+            elif "/" in value and "?/" not in value:
+                enabled.add(value.partition("/")[0])
+    for decl in package["dependencies"]:
+        if decl["kind"] is not None or decl["target"] is not None:
+            continue
+        alias = decl["rename"]
+        if decl["optional"] and (alias or decl["name"]) not in enabled:
+            continue
+        candidates = []
+        for dep in node["deps"]:
+            child = packages[dep["pkg"]]
+            if child["name"] != decl["name"] or not any(
+                    k["kind"] is None and k["target"] is None for k in dep["dep_kinds"]):
+                continue
+            # An unrenamed library can coexist with a renamed older release.
+            # Its Cargo extern name can also differ from the package name.
+            names = [alias] if alias else [
+                t["name"] for t in child["targets"]
+                if {"lib", "rlib", "dylib", "proc-macro"}.intersection(t["kind"])]
+            if any(name.replace("-", "_") == dep["name"] for name in names):
+                candidates.append(dep["pkg"])
+        require(len(candidates) == 1)
+        child = packages[candidates[0]]
+        if any("proc-macro" in target["kind"] for target in child["targets"]):
+            continue
+        require((package["id"], child["id"]) in seen)
+
+
 def inventory(data, consumer, tree):
     packages, nodes, members = graph(data)
     roots = [key for key in members if packages[key]["name"] == consumer]
     require(len(roots) == 1)
     root = roots[0]
-    stack, paths, features = [], {}, {}
+    stack, paths, features, seen = [], {}, {}, set()
     for line in tree.splitlines():
         repeated = line.endswith(" (*)")
         depth, label, enabled = (line[:-4] if repeated else line).split("\t")
@@ -138,11 +196,14 @@ def inventory(data, consumer, tree):
             key, route = root, [consumer]
         else:
             parent = stack[-1]
+            require(parent is not None)
             candidates = [d for d in nodes[parent]["deps"]
                           if any(k["kind"] is None for k in d["dep_kinds"])
                           and matches(packages[d["pkg"]], label)]
             require(len(candidates) == 1)
             key = candidates[0]["pkg"]
+            require(key not in stack and (parent, key) not in seen)
+            seen.add((parent, key))
             route = paths[parent] + [candidates[0]["name"]]
         selected = sorted(enabled.split(",")) if enabled else []
         require(not repeated or key in paths)
@@ -150,8 +211,11 @@ def inventory(data, consumer, tree):
         require(features.setdefault(key, selected) == selected)
         if key not in paths or len(route) < len(paths[key]):
             paths[key] = route
-        stack.append(key)
+        # A collapsed subtree has already been printed elsewhere.
+        stack.append(None if repeated else key)
     require(root in paths)
+    for key in paths:
+        check_required_edges(packages[key], nodes[key], packages, features[key], seen)
 
     def describe(key):
         p = packages[key]
@@ -162,19 +226,21 @@ def inventory(data, consumer, tree):
             source = "path+" + str(path.relative_to(base) if base in path.parents else path)
         kind = source.partition("+")[0]
         require(kind in ("path", "git", "registry", "sparse"))
-        return dict(package=p["name"], version=p["version"], source=kind,
+        return dict(package=p["name"], version=p["version"], source=kind, checksum=p["checksum"],
                     source_sha256=digest(source.encode()), features=features[key],
                     route=paths[key])
 
     runtimes = [describe(k) for k in paths if packages[k]["name"] == "asupersync"]
     codecs = [describe(k) for k in paths if packages[k]["name"] == "raptorq"]
+    storage = [describe(k) for k in paths if packages[k]["name"] == "fsqlite"
+               or packages[k]["name"].startswith("fsqlite-")]
     conflicts = []
     if len(runtimes) > 1:
         conflicts.append("multiple_asupersync_packages")
     if len(codecs) > 1 or (runtimes and codecs):
         conflicts.append("multiple_raptorq_sources")
     return dict(consumer=describe(root), normal_packages=len(paths), runtimes=runtimes,
-                external_codecs=codecs, conflicts=conflicts)
+                external_codecs=codecs, storage=storage, conflicts=conflicts)
 
 
 class Parser(argparse.ArgumentParser):
@@ -183,30 +249,47 @@ class Parser(argparse.ArgumentParser):
         raise ValueError("invalid arguments")
 
 
-def main():
+def parse_args(argv):
     parser = Parser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--scaffold-edges", action="store_true")
-    parser.add_argument("--manifest-path", type=Path)
-    parser.add_argument("--package")
-    parser.add_argument("--target")
-    parser.add_argument("--features")
+    parser.add_argument("--manifest-path", type=Path, action="append", default=[])
+    parser.add_argument("--package", action="append", default=[])
+    parser.add_argument("--target", action="append", default=[])
+    parser.add_argument("--features", action="append", default=[])
     parser.add_argument("--no-default-features", action="store_true")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.scaffold_edges:
-        require(len(sys.argv) == 2)
+        require(len(argv) == 1)
+        return args
+    # A probe describes exactly one consumer. Cargo accumulates repeated
+    # feature lists, so keeping just the last one can hide a second runtime.
+    require(len(args.manifest_path) == len(args.package) == len(args.target) == 1)
+    args.manifest_path = args.manifest_path[0]
+    args.package = args.package[0]
+    args.target = args.target[0]
+    require(args.package and args.target != "all"
+            and re.fullmatch(r"[A-Za-z0-9_.-]+", args.target)
+            and all(value.strip() for value in args.features))
+    args.features = ",".join(args.features)
+    return args
+
+
+def main():
+    args = parse_args(sys.argv[1:])
+    if args.scaffold_edges:
         for row in scaffold_edges(metadata(ROOT / "Cargo.toml")):
             print(*row, sep="\t")
         return 0
-    require(args.manifest_path and args.package and args.target and args.target != "all"
-            and re.fullmatch(r"[A-Za-z0-9_.-]+", args.target))
+    import tomllib
     manifest = args.manifest_path.resolve()
     data = metadata(manifest, args.target, args.features, args.no_default_features)
     lock = Path(data["workspace_root"]) / "Cargo.lock"
-    locked = digest(lock.read_bytes())
-    result = inventory(data, args.package, consumer_tree(manifest, args))
-    require(digest(lock.read_bytes()) == locked)
+    locked = lock.read_bytes()
+    pinned = locked_packages(data, tomllib.loads(locked.decode()))
+    result = inventory(pinned, args.package, consumer_tree(manifest, args))
+    require(lock.read_bytes() == locked)
     result.update(schema="cargo-sources-v1", evidence="Static", target=args.target,
-                  lock_sha256=locked,
+                  lock_sha256=digest(locked),
                   status="conflict" if result["conflicts"] else "observed")
     print(json.dumps(result, sort_keys=True))
     return int(bool(result["conflicts"]))
@@ -215,7 +298,8 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (AttributeError, KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
+    except (AttributeError, ImportError, KeyError, TypeError, ValueError, OSError,
+            subprocess.SubprocessError):
         print(json.dumps(dict(schema="cargo-sources-v1", status="unavailable",
                               error="Check the workspace package, target, features and offline lock.")))
         sys.exit(2)
