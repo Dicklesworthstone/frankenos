@@ -61,7 +61,17 @@ def darwin_binary(log, target):
     return gate.sha(local)
 
 
-def exercise(host, remote, paths, files, scratch):
+def fresh_source(source, builds):
+    worker, build = source["worker_id"], source["build_id"]
+    gate.require(isinstance(build, str) and re.fullmatch(r"0|[1-9][0-9]*", build)
+                 and isinstance(worker, str) and re.fullmatch(r"[\w.-]+", worker),
+                 "invalid worker or build identity")
+    gate.require((worker, build) not in builds, "reused worker run")
+    builds.add((worker, build))
+    return dict(worker=worker, build=build, receipt=source["receipt_root"])
+
+
+def exercise(host, remote, paths, files, scratch, builds):
     env = dict(os.environ)
     if host == "macos":
         if sys.platform != "darwin" or platform.machine() != "arm64":
@@ -93,8 +103,7 @@ def exercise(host, remote, paths, files, scratch):
     if not gate.matching_overlay(paths) or not gate.verify_source(log, cmd, files):
         return None, log, "missing source confirmation", None
     source = gate.decode(re.search(r"(?m)^\[RCH\] source content receipt: (.+)$", log)[1])
-    evidence = dict(worker=source["worker_id"], build=source["build_id"],
-                    receipt=source["receipt_root"])
+    evidence = fresh_source(source, builds)
     if host == "linux":
         return 0, log, "remote libtest", evidence
     evidence["binary"] = darwin_binary(log, target)
@@ -117,25 +126,26 @@ def evaluate(host, rc, log, fixture):
                          service_os=host)["cargo-test"]
     if rc is not None and rc != 0 and rc not in (102, 103, 120, 124):
         verdict = gate.FAIL
-    _, seen = gate.service_observations(log, host)
+    _, seen, faults = gate.service_observations(log, host)
     events = []
     for (origin, case, step), expected in gate.service_steps().items():
         if origin != "Hosted":
             continue
-        observed = seen.get((origin, case, step))
+        key = (origin, case, step)
+        observed = seen.get(key)
         # Never publish arbitrary stdout or credit a partial/foreign harness.
         if observed is None:
             result = gate.MISSING
-        elif observed != expected:
+        elif key in faults:
             result = gate.FAIL
-            observed = observed if observed in {
+            observed = observed if observed == expected or observed in {
                 "failed", "retained", "released", "send_error", "receive_error", "extra_request",
                 "corrupt", "unknown", "cancelled", "reply", "ready",
             } else "unexpected"
         else:
             result = gate.PASS if verdict == gate.PASS else gate.MISSING
         events.append(dict(case=case, step=step, test=TESTS[case], expected=expected,
-                           observed=observed, result=result))
+                           observed=observed, result=result, fault=faults.get(key)))
     return verdict, events
 
 
@@ -151,7 +161,7 @@ def main():
     run = str(uuid.uuid4())
     replay = "bash scripts/check.sh " + ("--staged " if args.mode == "staged" else "") + "--hosted"
     root = Path(tempfile.mkdtemp(prefix="fos-hst01-", dir=os.getenv("BIG_SCRATCH"))).resolve()
-    results = []
+    results, builds = [], set()
     print(f"events={root / 'events.jsonl'}", flush=True)
     with (root / "events.jsonl").open("x", encoding="utf-8") as stream:
         for attempt in (1, 2):
@@ -160,10 +170,11 @@ def main():
                 scratch.mkdir(mode=0o700)
                 start = time.monotonic()
                 try:
-                    rc, log, reason, evidence = exercise(host, remote, paths, files, scratch)
+                    rc, log, reason, evidence = exercise(host, remote, paths, files, scratch, builds)
                 except (OSError, subprocess.TimeoutExpired) as exc:
                     rc, log, reason, evidence = None, "", type(exc).__name__, None
-                except (ValueError, KeyError, subprocess.CalledProcessError) as exc:
+                except (ValueError, KeyError, TypeError, AttributeError,
+                        subprocess.CalledProcessError) as exc:
                     rc, log, reason, evidence = 1, "", "invalid evidence " + type(exc).__name__, None
                 verdict, events = evaluate(host, rc, log, fixture)
                 results.append(verdict)

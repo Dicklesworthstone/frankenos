@@ -500,6 +500,17 @@ python3 -IB scripts/cargo_inventory.py --manifest-path ../beads_rust/Cargo.toml 
 
 The JSON lists the selected features and a dependency route to each runtime and external codec. Exit 1 flags a conflict. Exit 2 means the inventory was unavailable. Exit 0 means no conflict was observed in that profile. Image qualification still requires linked artifacts and suite pins.
 
+To find conflicts **between consumers**, select two or more members on one target. Each `--member` takes a manifest, a package and an optional comma-separated feature list. `--no-default-features` applies to all members.
+
+```sh
+python3 -IB scripts/cargo_inventory.py --target x86_64-unknown-linux-gnu \
+  --member ../frankensqlite/Cargo.toml fsqlite \
+  --member ../frankenfs/Cargo.toml ffs-fuse \
+  --member ../beads_rust/Cargo.toml beads_rust mcp
+```
+
+`first_conflict` identifies the first member that introduced a second source, counting from one. Inspect its routes alongside earlier members. A known conflict still returns 1 when another member is unavailable. Without a conflict, missing members, repeated consumers or no runtime across the group return 2. A local path digest distinguishes checkouts on this machine. It cannot verify a revision on another machine.
+
 **Transport and models.** Use asupersync's existing TLS provider hooks, HTTP/1.1, HTTP/2, HTTP/3 and SSE clients. Require a pure-Rust TLS path without `ring` at G2. G2 requires trusted wall time and interoperability between FrankenOS peers. Public HTTP/3 mediation qualifies at G4. ATP and the mesh converge on `ManagedQuicEndpoint` with multi-peer routing and validated roaming. The plan targets hybrid post-quantum key exchange for TLS, QUIC and SSH. SSH signing requires verified session binding or termination at the broker. [Transport design, §13.8](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#138-tls-and-quic)
 
 A declared, authorized model request is R1 for both direct and service-selected routing. Versioned provider profiles admit streaming, reasoning and bounded caching while rejecting stored response chains, server tools and external connectors. Where supported the adapter forces `store: false`. A local-only mission always stays local.

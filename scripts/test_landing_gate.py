@@ -153,6 +153,8 @@ class Landing(unittest.TestCase):
         self.assertEqual(judge(log), gate.PASS)
         self.assertEqual(judge(""), gate.MISSING)
         self.assertEqual(judge(log.replace("os=linux", "os=macos")), gate.MISSING)
+        for step in ("00", "\u0660", "9" * 5000):
+            self.assertEqual(judge(log.replace("step=0 ", f"step={step} ", 1)), gate.FAIL)
         for line in lines:
             self.assertEqual(judge(log.replace(line, "")), gate.MISSING)
             self.assertEqual(judge(log + "\n" + line), gate.FAIL)
@@ -185,11 +187,33 @@ class Landing(unittest.TestCase):
             self.assertEqual(check(damaged)[0], gate.MISSING)
         self.assertEqual(check(log, 120)[0], gate.MISSING)
         self.assertEqual(check(log, -6)[0], gate.FAIL)
+        probe = next(line for line in log.splitlines() if "observed=retained" in line)
+        for malformed, reason in (
+                (log + "\n" + probe, "duplicate step"),
+                (log.replace("expected=retained", "expected=released"), "foreign expectation")):
+            verdict, rows = check(malformed)
+            self.assertEqual(verdict, gate.FAIL)
+            self.assertEqual([(e["case"], e["step"], e["fault"]) for e in rows
+                              if e["result"] == gate.FAIL], [("probe", 0, reason)])
         for unexpected in ("released", "SECRET_CANARY"):
             verdict, rows = check(log.replace("observed=retained", f"observed={unexpected}"), None)
             self.assertEqual(verdict, gate.FAIL)
             self.assertEqual([e["case"] for e in rows if e["result"] == gate.FAIL], ["probe"])
             self.assertNotIn("SECRET_CANARY", json.dumps(rows))
+
+    def test_hosted_repeat_requires_a_fresh_worker_job(self):
+        source = dict(worker_id="worker", build_id="101", receipt_root="c" * 64)
+        builds = set()
+        self.assertEqual(hosted.fresh_source(source, builds)["build"], "101")
+        with self.assertRaisesRegex(ValueError, "reused"):
+            hosted.fresh_source(source, builds)
+        for field, value in (("worker_id", "file:///private"), ("build_id", True),
+                             ("build_id", "0101"),
+                             ("build_id", "SECRET_CANARY")):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "identity"):
+                hosted.fresh_source(dict(source, **{field: value}), builds)
+        hosted.fresh_source(dict(source, build_id="102"), builds)
+        self.assertEqual(len(builds), 2)
 
     def test_registry_cli_requires_current_complete_events(self):
         self.assertEqual(len(set(case for case, _, _ in gate.GOV02_CASES)), 38)
@@ -413,6 +437,80 @@ class Landing(unittest.TestCase):
             with self.assertRaises(ValueError):
                 cargo.locked_packages(data, dict(version=4, package=bad))
 
+    def test_candidate_members_compare_sources_across_graphs_and_keep_gaps(self):
+        def member(name, key):
+            data = source_graph([("a", "alias", key, None)])
+            data["packages"][0]["name"] = name
+            dep = "asupersync" if key in "bc" else "raptorq"
+            source = " (https://example.invalid/fork#01234567)" if key in "ce" else ""
+            tree = f"0\t{name} v1.0.0\t\n1\t{dep} v1.0.0{source}\t\n"
+            result = cargo.inventory(data, name, tree)
+            self.assertEqual(result["conflicts"], [])
+            return dict(result, target="linux", status="observed")
+
+        left, right = member("left", "b"), member("right", "b")
+        right["runtimes"][0]["features"] = ["other_member"]
+        clean = cargo.compare("linux", [left, right])
+        self.assertEqual((clean["status"], clean["runtime_sources"]), ("observed", 1))
+        for field, change in (("version", "1.0.1"), ("checksum", "b" * 64)):
+            altered = copy.deepcopy(right)
+            altered["runtimes"][0][field] = change
+            self.assertEqual(cargo.compare("linux", [left, altered])["first_conflict"], 2)
+        for a, b, reason in (("b", "c", "multiple_asupersync_packages"),
+                             ("d", "e", "multiple_raptorq_sources"),
+                             ("d", "b", "multiple_raptorq_sources")):
+            rows = [member("first", a), None, member("third", b), None]
+            report = cargo.compare("linux", rows)
+            self.assertEqual(report["status"], "conflict")
+            self.assertEqual(report["conflicts"], [reason])
+            self.assertEqual(report["first_conflict"], 3)
+            self.assertEqual((report["expected"], report["observed"]), (4, 2))
+            self.assertEqual(report["unavailable"], [2, 4])
+            self.assertEqual([m["index"] for m in report["members"]], [1, 2, 3, 4])
+        for members in ([], [left], [left, None], [left, left],
+                        [member("one", "d"), member("two", "d")]):
+            self.assertEqual(cargo.compare("linux", members)["status"], "unavailable")
+        with self.assertRaises(ValueError):
+            cargo.compare("linux", [left, dict(right, target="other")])
+
+    def test_local_runtime_paths_distinguish_workspaces_and_redact_roots(self):
+        def member(name, base):
+            data = source_graph([("a", "runtime", "b", None)])
+            data["workspace_root"] = base
+            data["packages"][0]["name"] = name
+            data["packages"][1].update(source=None, checksum=None,
+                                       manifest_path=base + "/runtime/Cargo.toml")
+            tree = f"0\t{name} v1.0.0\t\n1\tasupersync v1.0.0 ({base}/runtime)\t\n"
+            return dict(cargo.inventory(data, name, tree), target="linux")
+
+        first = member("a", "/PRIVATE_A")
+        shared = member("b", "/PRIVATE_A")
+        distinct = member("b", "/PRIVATE_B")
+        self.assertEqual(cargo.compare("linux", [first, shared])["status"], "observed")
+        report = cargo.compare("linux", [first, distinct])
+        self.assertEqual(report["conflicts"], ["multiple_asupersync_packages"])
+        self.assertNotIn("PRIVATE_", json.dumps(report))
+
+    def test_comparison_cli_retains_missing_member_and_rejects_mixed_selectors(self):
+        target = ["--target", "x86_64-unknown-linux-gnu"]
+        pair = ["--member", "Cargo.toml", "fos-lab",
+                "--member", "Cargo.toml", "SECRET_UNKNOWN"]
+        for extra in (["--features", "foo"], ["--package", "fos-lab"],
+                      ["--manifest-path", "Cargo.toml"], target):
+            with self.assertRaises(ValueError):
+                cargo.parse_args(target + pair + extra)
+        result = subprocess.run(["python3", "-IB", "scripts/cargo_inventory.py", *target, *pair],
+                                cwd=gate.ROOT, capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stderr, "")
+        self.assertNotIn("SECRET_UNKNOWN", result.stdout)
+        self.assertNotIn(str(gate.ROOT), result.stdout)
+        report = gate.decode(result.stdout)
+        self.assertEqual(report["schema"], "cargo-comparison-v1")
+        self.assertEqual(report["unavailable"], [2])
+        self.assertEqual(report["members"][0]["consumer"]["package"], "fos-lab")
+        self.assertEqual(report["members"][1], dict(index=2, status="unavailable"))
+
     def test_feature_options_accumulate_but_consumer_selectors_are_unique(self):
         base = ["--manifest-path", "Cargo.toml", "--package", "consumer",
                 "--target", "x86_64-unknown-linux-gnu"]
@@ -536,6 +634,22 @@ class Landing(unittest.TestCase):
             self.assertEqual(self.evaluate(gate.record(self.expected, "cargo-test", 0, log)), 2)
         failure = self.log.replace(" ... ok", " ... FAILED")
         self.assertEqual(self.evaluate(gate.record(self.expected, "cargo-test", None, failure)), 1)
+
+    def test_worker_receipt_types_cannot_impersonate_counts_and_flags(self):
+        prefix, raw = self.log.split("[RCH] source content receipt: ")
+        for field, value in (("command_exit_code", False), ("root_count", True),
+                             ("is_primary", "false"), ("file_count", 1.0),
+                             ("byte_count", 42.0), ("executable", 0)):
+            source = json.loads(raw)
+            del source["receipt_root"]
+            root = source["roots"][0]
+            holder = next(d for d in (source, root, root["files"][0]) if field in d)
+            holder[field] = value
+            data = json.dumps(source, separators=(",", ":")).encode()
+            source["receipt_root"] = hashlib.sha256(data).hexdigest()
+            log = prefix + "[RCH] source content receipt: " + json.dumps(source)
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "worker"):
+                self.evaluate(gate.record(self.expected, "cargo-test", 0, log))
 
     def test_worker_bytes_must_match_and_command_cannot_be_reused(self):
         with self.assertRaisesRegex(ValueError, "worker mismatch"):

@@ -179,6 +179,15 @@ def check_required_edges(package, node, packages, selected, seen):
         require((package["id"], child["id"]) in seen)
 
 
+def conflicts(runtimes, codecs):
+    found = []
+    if len(runtimes) > 1:
+        found.append("multiple_asupersync_packages")
+    if len(codecs) > 1 or (runtimes and codecs):
+        found.append("multiple_raptorq_sources")
+    return found
+
+
 def inventory(data, consumer, tree):
     packages, nodes, members = graph(data)
     roots = [key for key in members if packages[key]["name"] == consumer]
@@ -221,9 +230,9 @@ def inventory(data, consumer, tree):
         p = packages[key]
         source = p["source"]
         if source is None:
-            path = Path(p["manifest_path"]).resolve()
-            base = Path(data["workspace_root"]).resolve()
-            source = "path+" + str(path.relative_to(base) if base in path.parents else path)
+            # Relative paths collide across workspaces. Only the digest leaves
+            # the probe, including for paths outside the consumer's checkout.
+            source = "path+" + str(Path(p["manifest_path"]).resolve())
         kind = source.partition("+")[0]
         require(kind in ("path", "git", "registry", "sparse"))
         return dict(package=p["name"], version=p["version"], source=kind, checksum=p["checksum"],
@@ -234,13 +243,8 @@ def inventory(data, consumer, tree):
     codecs = [describe(k) for k in paths if packages[k]["name"] == "raptorq"]
     storage = [describe(k) for k in paths if packages[k]["name"] == "fsqlite"
                or packages[k]["name"].startswith("fsqlite-")]
-    conflicts = []
-    if len(runtimes) > 1:
-        conflicts.append("multiple_asupersync_packages")
-    if len(codecs) > 1 or (runtimes and codecs):
-        conflicts.append("multiple_raptorq_sources")
     return dict(consumer=describe(root), normal_packages=len(paths), runtimes=runtimes,
-                external_codecs=codecs, storage=storage, conflicts=conflicts)
+                external_codecs=codecs, storage=storage, conflicts=conflicts(runtimes, codecs))
 
 
 class Parser(argparse.ArgumentParser):
@@ -257,29 +261,30 @@ def parse_args(argv):
     parser.add_argument("--target", action="append", default=[])
     parser.add_argument("--features", action="append", default=[])
     parser.add_argument("--no-default-features", action="store_true")
+    parser.add_argument("--member", action="append", nargs="+", default=[], metavar="ARG",
+                        help="compare consumers, repeat MANIFEST PACKAGE [FEATURES] per member")
     args = parser.parse_args(argv)
     if args.scaffold_edges:
         require(len(argv) == 1)
         return args
-    # A probe describes exactly one consumer. Cargo accumulates repeated
-    # feature lists, so keeping just the last one can hide a second runtime.
-    require(len(args.manifest_path) == len(args.package) == len(args.target) == 1)
+    require(len(args.target) == 1)
+    args.target = args.target[0]
+    require(args.target != "all" and re.fullmatch(r"[A-Za-z0-9_.-]+", args.target))
+    if args.member:
+        require(len(args.member) >= 2 and not (args.manifest_path or args.package or args.features))
+        require(all(len(m) in (2, 3) and all(s.strip() for s in m) for m in args.member))
+        return args
+    # Cargo accumulates repeated feature lists. Keeping just the last one
+    # can hide a second runtime.
+    require(len(args.manifest_path) == len(args.package) == 1)
     args.manifest_path = args.manifest_path[0]
     args.package = args.package[0]
-    args.target = args.target[0]
-    require(args.package and args.target != "all"
-            and re.fullmatch(r"[A-Za-z0-9_.-]+", args.target)
-            and all(value.strip() for value in args.features))
+    require(args.package and all(value.strip() for value in args.features))
     args.features = ",".join(args.features)
     return args
 
 
-def main():
-    args = parse_args(sys.argv[1:])
-    if args.scaffold_edges:
-        for row in scaffold_edges(metadata(ROOT / "Cargo.toml")):
-            print(*row, sep="\t")
-        return 0
+def probe(args):
     import tomllib
     manifest = args.manifest_path.resolve()
     data = metadata(manifest, args.target, args.features, args.no_default_features)
@@ -291,15 +296,82 @@ def main():
     result.update(schema="cargo-sources-v1", evidence="Static", target=args.target,
                   lock_sha256=digest(locked),
                   status="conflict" if result["conflicts"] else "observed")
+    return result, lock
+
+
+PROBE_ERRORS = (AttributeError, ImportError, KeyError, TypeError, ValueError, OSError,
+                subprocess.SubprocessError)
+
+
+def compare(target, members):
+    def identity(p):
+        return p["package"], p["version"], p["source_sha256"], p["checksum"]
+
+    consumers, runtimes, codecs = set(), set(), set()
+    missing, repeated = [], []
+    first = None
+    rows = []
+    for i, member in enumerate(members, 1):
+        if member is None:
+            missing.append(i)
+            rows.append(dict(index=i, status="unavailable"))
+            continue
+        rows.append(dict(index=i, **member))
+        require(member["target"] == target)
+        key = identity(member["consumer"])
+        if key in consumers:
+            repeated.append(i)
+        consumers.add(key)
+        runtimes.update(map(identity, member["runtimes"]))
+        codecs.update(map(identity, member["external_codecs"]))
+        if first is None and conflicts(runtimes, codecs):
+            first = i
+    found = conflicts(runtimes, codecs)
+    incomplete = missing or repeated or not runtimes or len(consumers) < 2
+    status = "conflict" if found else "unavailable" if incomplete else "observed"
+    return dict(schema="cargo-comparison-v1", evidence="Static", status=status, target=target,
+                expected=len(rows), observed=len(rows) - len(missing), unavailable=missing,
+                duplicates=repeated, runtime_sources=len(runtimes), external_sources=len(codecs),
+                conflicts=found, first_conflict=first, members=rows)
+
+
+def compare_consumers(args):
+    # Never accept precomputed reports. Probe each selection with Cargo and
+    # recheck earlier pins after the last tree has been resolved.
+    probes = []
+    for path, package, *features in args.member:
+        try:
+            probes.append(probe(argparse.Namespace(
+                manifest_path=Path(path), package=package, features=",".join(features),
+                target=args.target, no_default_features=args.no_default_features)))
+        except PROBE_ERRORS:
+            probes.append((None, None))
+    members = []
+    for report, lock in probes:
+        try:
+            if lock and digest(lock.read_bytes()) != report["lock_sha256"]:
+                report = None
+        except OSError:
+            report = None
+        members.append(report)
+    return compare(args.target, members)
+
+
+def main():
+    args = parse_args(sys.argv[1:])
+    if args.scaffold_edges:
+        for row in scaffold_edges(metadata(ROOT / "Cargo.toml")):
+            print(*row, sep="\t")
+        return 0
+    result = compare_consumers(args) if args.member else probe(args)[0]
     print(json.dumps(result, sort_keys=True))
-    return int(bool(result["conflicts"]))
+    return {"observed": 0, "conflict": 1, "unavailable": 2}[result["status"]]
 
 
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (AttributeError, ImportError, KeyError, TypeError, ValueError, OSError,
-            subprocess.SubprocessError):
+    except PROBE_ERRORS:
         print(json.dumps(dict(schema="cargo-sources-v1", status="unavailable",
                               error="Check the workspace package, target, features and offline lock.")))
         sys.exit(2)

@@ -33,7 +33,7 @@ TARGETS = {
 LIBRARIES = {name for name, (path, _, kind) in TARGETS.items()
              if "/src/" in path and kind != "CompileFail"}
 PYTHON_SUITES = {
-    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 29),
+    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 34),
     "security-spec": ("scripts/test_security_spec.py", "SecuritySpec", 5),
     "graft-spec": ("scripts/test_graft_spec.py", "GraftSpec", 4),
     "spec-template": ("scripts/test_spec_template.py", "SpecTemplate", 16),
@@ -387,8 +387,12 @@ def verify_source(log, command, expected):
     digest = receipt.pop("receipt_root")
     encoded = json.dumps(receipt, ensure_ascii=False, separators=(",", ":")).encode()
     require(hashlib.sha256(encoded).hexdigest() == digest, "damaged worker receipt")
+    # Python considers False == 0 and True == 1. A digest authenticates
+    # neither the field types nor our interpretation of them.
     require(receipt["schema"] == "rch.source_content_receipt.v1"
+            and type(receipt["root_count"]) is int and isinstance(receipt["roots"], list)
             and receipt["root_count"] == len(receipt["roots"]) == 1
+            and type(receipt["command_exit_code"]) is int
             and receipt["command_exit_code"] == 0, "wrong worker subject")
     workers = re.findall(r"(?m)^\[RCH\] remote (\S+) \([\d.]+s\)$", log)
     require(workers == [receipt["worker_id"]], "remote worker mismatch")
@@ -398,7 +402,10 @@ def verify_source(log, command, expected):
             "foreign Cargo command")
     root = receipt["roots"][0]
     files = {f["path"]: [f["sha256"], f["byte_count"], f["executable"]] for f in root["files"]}
-    require(root["is_primary"] and len(files) == root["file_count"] == len(root["files"])
+    require(root["is_primary"] is True and type(root["file_count"]) is int
+            and len(files) == root["file_count"] == len(root["files"])
+            and all(type(size) is int and type(executable) is bool
+                    for _, size, executable in files.values())
             and files == expected, "worker source does not match exported snapshot")
     return True
 
@@ -452,7 +459,10 @@ def service_steps():
 
 def service_observations(log, platform):
     """Separate both origins even though libtest runs them in one executable."""
-    wanted, seen, status = service_steps(), {}, PASS
+    wanted, seen, faults, status = service_steps(), {}, {}, PASS
+    # Match the producer's canonical step spelling without converting an
+    # arbitrary worker-supplied decimal to an integer.
+    steps = {str(step): step for _, _, step in wanted}
     for line in log.splitlines():
         if not line.startswith("row=service "):
             continue
@@ -462,20 +472,31 @@ def service_observations(log, platform):
             if status != FAIL:
                 status = MISSING
             continue
-        step = int(row[4])
+        if row[4] not in steps:
+            status = FAIL
+            continue
+        step = steps[row[4]]
         key = row[2], row[3], step
-        if key not in wanted or key in seen:
+        if key not in wanted:
+            status = FAIL
+            continue
+        if key in seen:
+            faults.setdefault(key, "duplicate step")
             status = FAIL
             continue
         # Tests may finish in either order. Steps within a case may not.
         if step and (row[2], row[3], step - 1) not in seen and status != FAIL:
             status = MISSING
         seen[key] = row[6]
-        if row[5] != wanted[key] or row[6] != wanted[key]:
+        if row[5] != wanted[key]:
+            faults[key] = "foreign expectation"
+            status = FAIL
+        elif row[6] != wanted[key]:
+            faults[key] = "unexpected observation"
             status = FAIL
     if status == PASS and seen.keys() != wanted.keys():
         status = MISSING
-    return status, seen
+    return status, seen, faults
 
 
 def service_vectors(log, platform):

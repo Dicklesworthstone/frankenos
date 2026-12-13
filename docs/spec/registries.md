@@ -67,6 +67,17 @@ same-version sources distinct. This static inventory exposes candidate conflicts
 It cannot infer which code is linked into an image, resolve dev-only packages
 as production dependencies or certify a complete suite inventory.
 
+For a candidate image, compare at least two distinct consumers on the same
+target in one invocation. Resolve each member separately so one member's
+features cannot enable another's optional dependencies. Identify a source
+by package, version, source digest and locked checksum. Hash canonical local
+manifest paths, since two workspaces can contain different crates at the
+same relative path. Such identities are local to the selected checkouts.
+Keep every member's position and dependency routes. Reject duplicate members
+and recheck each lock before reporting. Report the first conflicting member
+even if a later probe is unavailable. Without a selected runtime the image
+comparison is incomplete.
+
 The consumer probe emits one JSON record. Exit 0 means the inventory ran
 without a detected conflict, 1 reports conflicting sources, and 2 means
 the inventory could not be established. Absence of a runtime grants no
