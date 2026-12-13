@@ -15,6 +15,7 @@ fn gov02_e2e_harness_passes_all_cases() {
         .output()
         .expect("launch GOV.02 E2E harness");
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     let mut count = 0;
     let mut summaries = 0;
     for line in stdout.lines() {
@@ -28,13 +29,16 @@ fn gov02_e2e_harness_passes_all_cases() {
     }
     assert!(
         output.status.success(),
-        "GOV.02 E2E harness exited with {:?}",
+        "GOV.02 E2E harness exited with {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
         output.status.code()
     );
-    assert_eq!(count, 38, "missing or extra GOV.02 cases");
+    assert_eq!(count, 40, "missing or extra GOV.02 cases");
     assert_eq!(summaries, 1);
     assert!(
-        stdout.contains("\"failed\": []") && stdout.contains("\"unrun\": []"),
-        "GOV.02 E2E summary reported failed or unrun cases"
+        stdout.contains("\"failed\": []")
+            && stdout.contains("\"unrun\": []")
+            && stdout.contains("\"duplicates\": []")
+            && stdout.contains("\"foreign\": []"),
+        "GOV.02 E2E summary reported failed, unrun, duplicate, or foreign cases"
     );
 }

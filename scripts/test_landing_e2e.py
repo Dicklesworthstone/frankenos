@@ -44,6 +44,12 @@ CASES = {
     "registry-foreign": (2, "did not run  gov02_e2e"),
     "registry-forged": (1, "failed  gov02_e2e"),
     "registry-interrupted-failure": (1, "failed  gov02_e2e"),
+    "gov02-missing": (2, "did not run  " + gate.gov02.LANE),
+    "gov02-zero": (2, "did not run  " + gate.gov02.LANE),
+    "gov02-foreign": (1, "failed  " + gate.gov02.LANE),
+    "gov02-wrong-site": (1, "failed  " + gate.gov02.LANE),
+    "gov02-uncompiled": (1, "failed  " + gate.gov02.LANE),
+    "gov02-interrupted-failure": (1, "failed  " + gate.gov02.LANE),
     "mir-missing": (2, "did not run  " + gate.mir.LANE),
     "mir-zero": (2, "did not run  " + gate.mir.LANE),
     "mir-foreign": (1, "failed  " + gate.mir.LANE),
@@ -80,6 +86,7 @@ BASELINES = {
     "registry-foreign": ("cargo-test", "gov02_e2e"),
     "registry-forged": ("cargo-test", "gov02_e2e"),
     "registry-interrupted-failure": ("cargo-test", "gov02_e2e"),
+    **{name: (gate.gov02.LANE,) for name in CASES if name.startswith("gov02-")},
     **{name: (gate.mir.LANE,) for name in CASES if name.startswith("mir-")},
     "mixed": ("runner-controls", "check", "cargo-test"),
     "wrong-worker": ("check",),
@@ -182,6 +189,33 @@ def variant(name, original, failure, canary):
             replace("cargo-test", None, "\n".join(lines[:index + 1]) + '\nrow=gov02 {"step":\nrunner timeout')
         else:
             replace("cargo-test", 0, "\n".join(lines))
+    elif name == "gov02-missing":
+        rows.pop(by_name[gate.gov02.LANE])
+    elif name.startswith("gov02-"):
+        lines = rows[by_name[gate.gov02.LANE]]["log"].splitlines()
+        rc = 0
+        if name == "gov02-zero":
+            # The outer Rust test and summary still claim success.
+            lines = [line for line in lines if not line.startswith("row=gov02 ")]
+        else:
+            index, = [
+                i for i, line in enumerate(lines)
+                if line.startswith("row=gov02 ")
+                and gate.decode(line.partition(" ")[2])["case"] == "fn3-omitted-compiled-unsafe-site"
+            ]
+            event = gate.decode(lines[index].partition(" ")[2])
+            if name == "gov02-foreign":
+                event["run"] = str(uuid.uuid4())
+            elif name == "gov02-wrong-site":
+                event["diagnostic"] = event["diagnostic"].replace(":14 ", ":99 ")
+            elif name == "gov02-uncompiled":
+                event["compiled"] = False
+            else:
+                event["observed"] = 0
+                rc = None
+                lines = lines[:index + 1] + ['row=gov02 {"step":', "runner timeout"]
+            lines[index] = "row=gov02 " + json.dumps(event)
+        replace(gate.gov02.LANE, rc, "\n".join(lines))
     elif name == "mir-missing":
         rows.pop(by_name[gate.mir.LANE])
     elif name.startswith("mir-"):
@@ -275,6 +309,9 @@ def campaign(path):
                             if line.startswith(("passed  ", "failed  ", "did not run  "))]
                 if name == "original":
                     original_verdicts = verdicts
+                elif name.startswith("gov02-"):
+                    valid &= verdicts == [diagnostic if line == "passed  " + gate.gov02.LANE
+                                          else line for line in original_verdicts]
                 elif name.startswith("mir-"):
                     valid &= verdicts == [diagnostic if line == "passed  " + gate.mir.LANE
                                           else line for line in original_verdicts]

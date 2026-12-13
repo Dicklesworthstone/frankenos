@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod analysis;
+pub mod genmc;
 pub mod json;
 pub mod ledger;
 pub mod mir;

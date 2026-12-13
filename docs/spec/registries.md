@@ -135,9 +135,10 @@ or detect all macro expansions.
 
 ## Open questions
 
-Wiring the GOV.02 CLI and E2E suite into the G0 landing gate cell remains with
-`fos-l2smu`. MIR-level macro-expanded unsafe detection remains with `GOV.09`
-(`fos-rasa7`), and actual model proof receipts remain with `LAB.10`. Suite
-inventory and image admission remain with GOV.03. The default for an
-unimplemented check is **did not run**. The GOV.02 landing cell stays pending
-until `fos-l2smu` connects it.
+`fos-l2smu` connected the `GOV.02 registries and unsafe ledger` lane to
+`scripts/landing_gate.py`, including compiled unsafe-site positive and
+omitted-site negative controls and independent exact-tree offline verification.
+MIR-level macro-expanded unsafe detection remains separately checked by `GOV.09`
+(`fos-rasa7` / `fos-6tmq9`), actual model proof receipts remain with `LAB.10`,
+and suite inventory and image admission remain with `GOV.03`. The default for
+every unimplemented G0 check remains **did not run**.

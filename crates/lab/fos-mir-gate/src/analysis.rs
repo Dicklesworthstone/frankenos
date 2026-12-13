@@ -1479,7 +1479,7 @@ fn count_yield_points(functions: &[MirFunction]) -> usize {
     count
 }
 
-fn json_escape(raw: &str) -> String {
+pub(crate) fn json_escape(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         match ch {

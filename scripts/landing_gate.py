@@ -13,7 +13,9 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))  # Also load from the export under python -I.
+import gov02_evidence as gov02
 import mir_evidence as mir
+import test_gov02_e2e as gov02_fixtures
 import test_gov09_e2e as mir_fixtures
 
 PASS, FAIL, MISSING = "passed", "failed", "did not run"
@@ -37,14 +39,13 @@ TARGETS = {
 LIBRARIES = {name for name, (path, _, kind) in TARGETS.items()
              if "/src/" in path and kind != "CompileFail"}
 PYTHON_SUITES = {
-    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 39),
+    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 43),
     "security-spec": ("scripts/test_security_spec.py", "SecuritySpec", 5),
     "graft-spec": ("scripts/test_graft_spec.py", "GraftSpec", 4),
     "spec-template": ("scripts/test_spec_template.py", "SpecTemplate", 16),
 }
 # These G0 obligations still lack complete evidence from a qualified verifier.
 G0 = {
-    "GOV.02 registries and unsafe ledger": ("Static", "registry"),
     "NUC.01/02 differential": ("Simulated", "differential"),
     "LAB.04 kernel oracles": ("Simulated", "oracle"),
     "LAB.09 fuzz replay": ("Simulated", "corpus"),
@@ -510,58 +511,9 @@ def service_vectors(log, platform):
     return service_observations(log, platform)[0]
 
 
-# This inventory is independent of the producer and the candidate registries.
-# Each rejection has a required first fault (group, one-based row, key, reason).
-GOV02_CLEAN = "invariants=8 allowlist=16 ledger_sites=0 models=2 abi_paths=4 unsafe_sites=0 edges=4"
-GOV02_CASES = [
-    ("clean-live-workspace-scan", 0, GOV02_CLEAN),
-    ("clean-workspace", 0, GOV02_CLEAN),
-    ("wct-duplicate-id", 1, "Invariants 9 FOS-INV-01 DuplicateId"),
-    ("wct-missing-referenced-invariant", 1, "ProofManifest 1 M1:FOS-INV-04 MissingInvariantRef"),
-    ("wct-invalid-stage", 1, "Invariants 1 FOS-INV-01 InvalidStage"),
-    ("wct-deferred", 1, "Invariants 1 FOS-INV-01 InvalidStage"),
-    ("wct-owner", 1, "Invariants 3 FOS-INV-03 WrongOwner"),
-    ("wct-checker", 1, "Invariants 3 FOS-INV-03 UnknownChecker"),
-    ("wct-swapped", 1, "Invariants 3 FOS-INV-03 WrongChecker"),
-    ("wct-promoted", 1, "Invariants 2 FOS-INV-02 EmbeddingMismatch"),
-    ("wct-wrong-probe", 1, "LinuxAbi 3 status:x86_64 UnsupportedAbiSource"),
-    ("wct-unsupported-fact", 1, "LinuxAbi 1 flags:x86_64 MissingAbiSource"),
-    ("fn3-unreviewed-boundary", 1, "UnsafeCrates 1 fos-nucleus-vm ForbiddenAllowlistEntry"),
-    ("fn3-sibling-admission", 1, "UnsafeCrates 1 fos-frame-mm ForbiddenAllowlistEntry"),
-    ("7nn-removed-model-link", 1, "ProofManifest 1 M1:FOS-INV-06 MissingInvariantRef"),
-    ("7nn-empty-edges", 2, "group=Edges reason=MissingInventory"),
-    ("wct-omitted-abi-source", 1, "LinuxAbi 1 limits:aarch64 MissingAbiSource"),
-    ("wct-unsupported-abi-source", 1, "LinuxAbi 2 statm:aarch64 UnsupportedAbiSource"),
-    ("fn3-admitted-boundary-control", 0, "invariants=8 allowlist=16 ledger_sites=1 models=2 abi_paths=4 unsafe_sites=1 edges=4"),
-    ("fn3-disallowed-target", 1, "Targets 1 fos-frame-api/lib/fos_frame_api DisallowedUnsafeTarget"),
-    ("fn3-missing-ledger-site", 1, "UnsafeLedger 2 fos-frame-mm/lib/fos_frame_mm UnledgeredUnsafeSite"),
-    ("fn3-second-target-unlisted-unsafe", 1, "Targets 2 fos-frame-mm/bin/helper DisallowedUnsafeTarget"),
-    ("fn3-second-target-source-scan", 1, "Targets 1 fos-frame-mm/bin/helper DisallowedUnsafeTarget"),
-    ("fn3-forbidden-allowlist-facade", 1, "UnsafeCrates 17 fos-frame-api ForbiddenAllowlistEntry"),
-    ("7nn-valid-graft-cap-control", 0, GOV02_CLEAN.replace("edges=4", "edges=5")),
-    ("7nn-shipped-to-lab-edge", 1, "Edges 5 fos-seam-hosted->fos-lab:normal ForbiddenCargoEdge"),
-    ("7nn-graft-to-nucleus-internal", 1, "Edges 6 fos-graft-core->fos-nucleus-object:normal ForbiddenCargoEdge"),
-    ("7nn-missing-model-subject", 1, "ProofManifest 2 M2/NUC.01/G0 MissingModelSubject"),
-    ("7nn-missing-model-owner-m1", 1, "ProofManifest 1 M1 MissingModelOwner"),
-    ("7nn-missing-model-owner-m2", 1, "ProofManifest 2 M2 MissingModelOwner"),
-    ("7nn-late-gate-receipt", 1, "ProofManifest 1 M1 LateGateReceipt"),
-    ("missing-required-registry", 2, "group=UnsafeCrates row=0 key=unsafe-crates.toml reason=MissingFile"),
-    ("fn3-duplicate-site", 1, "UnsafeLedger 2 fos-frame-mm/lib/fos_frame_mm DuplicateId"),
-    ("fn3-no-targets", 2, "group=Targets reason=MissingInventory"),
-    ("fn3-missing-source", 2, "group=Targets reason=ScanError"),
-    ("7nn-no-edges", 2, "group=Edges reason=MissingInventory"),
-    ("7nn-forged-proof", 1, "ProofManifest 1 M1 ParseError"),
-    ("repeat-clean-control", 0, GOV02_CLEAN),
-]
-
-
-def gov02_diagnostic(code, fields):
-    if code == 0:
-        fields += " claims=unrequested"
-    if code == 1:
-        group, row, key, reason = fields.split()
-        fields = f"group={group} row={row} key={key} reason={reason}"
-    return f"registry-check status={('passed', 'failed', 'unavailable')[code]} {fields}"
+GOV02_CLEAN = gov02.CLEAN
+GOV02_CASES = gov02.CASES
+gov02_diagnostic = gov02.diagnostic
 
 
 def gov02_vectors(log, base, overlay, interrupted=False):
@@ -586,12 +538,13 @@ def gov02_vectors(log, base, overlay, interrupted=False):
     if not re.fullmatch(re.escape(base) + (r"-overlay-[a-f0-9]{64}" if overlay else ""), source):
         return MISSING
     run = str(uuid.UUID(anchor["run"]))
-    replay = "python3 -IB scripts/test_gov02_e2e.py --bin target/debug/registry-check"
+    attempt = anchor["attempt"]
+    replay = gov02.REPLAY
     if summary is not None and summary != dict(
-            run=run, tree=source, embedding="Static", expected=count, passed=count,
-            failed=[], unrun=[], events="events.jsonl", replay_cmd=replay):
+            run=run, attempt=attempt, tree=source, embedding="Static", expected=count,
+            passed=count, failed=[], unrun=[], duplicates=[], foreign=[],
+            events="events.jsonl", replay_cmd=replay):
         return FAIL
-    attempt = first["attempt"]
     complete = summary is not None and len(lines) == count
     for position, line in enumerate(lines, 1):
         if not line.startswith("row=gov02 "):
@@ -603,6 +556,7 @@ def gov02_vectors(log, base, overlay, interrupted=False):
             complete = False
             continue
         case, code, fields = GOV02_CASES[step - 1]
+        want_compiled = case in gov02.COMPILED_CASES
         if (not isinstance(attempt, str) or not attempt or event["attempt"] != attempt
                 or event["run"] != run or event["tree"] != source
                 or event["target"] != "registry-check" or event["embedding"] != "Static"
@@ -613,6 +567,7 @@ def gov02_vectors(log, base, overlay, interrupted=False):
             continue
         complete &= position == step
         if (type(event["expected"]) is not int or type(event["observed"]) is not int
+                or type(event["compiled"]) is not bool or event["compiled"] is not want_compiled
                 or event["expected"] != code or event["observed"] != code
                 or event["diagnostic"] != gov02_diagnostic(code, fields)
                 or event["matched"] is not True or event["leaked_canary"] is not False
@@ -727,6 +682,12 @@ def subjects(staged):
             "GOV.09 case inventory mismatch")
     rows[mir.LANE] = dict(embedding="Static", kind="mir", checker="gov09",
                           fixture=sha(ROOT / "scripts/test_gov09_e2e.py"), cases=cases)
+    gov02_cases = [case for case, _, _ in gov02.CASES]
+    require(len(set(gov02_cases)) == len(gov02_cases) == 40
+            and gov02_cases == list(gov02_fixtures.CASES),
+            "GOV.02 case inventory mismatch")
+    rows[gov02.LANE] = dict(embedding="Static", kind="registry", checker="gov02",
+                            fixture=sha(ROOT / "scripts/test_gov02_e2e.py"), cases=gov02_cases)
     for name, (embedding, kind) in G0.items():
         require(name not in rows, "G0 obligation shadows an available command")
         rows[name] = dict(embedding=embedding, kind=kind, checker=None, fixture=None, cases=[])
@@ -777,6 +738,21 @@ def mir_verdict(log, rc, expected):
     return result if complete or result == FAIL else MISSING
 
 
+def gov02_verdict(log, rc, expected):
+    """Require a successful GOV.02 Cargo harness and each individual observation."""
+    interrupted = rc is None or rc in (102, 103, 120, 124) or rc < 0
+    if rc != 0 and not interrupted:
+        return FAIL
+    try:
+        complete = gov02.complete(log, expected, decode, interrupted)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return FAIL
+    verdicts = tests(log, rc, {gov02.LANE: dict(cases=[gov02.TEST])},
+                     {"tests/gov02_e2e.rs gov02_e2e": gov02.LANE})
+    result = verdicts["cargo-test"]
+    return result if complete or result == FAIL else MISSING
+
+
 def judge(expected, report):
     require(report["manifest"] == expected, "foreign or incomplete manifest")
     lanes = expected["subjects"]
@@ -792,11 +768,13 @@ def judge(expected, report):
         rc, log = receipt["exit"], receipt["log"]
         require((rc is None or type(rc) is int) and isinstance(log, str), "malformed output")
         require(receipt["binding"] == binding(expected, target, rc, log), "stale receipt")
-        if target != "fmt" and (target not in lanes or target == mir.LANE) and rc == 0 and not verify_source(
+        if target != "fmt" and (target not in lanes or target in (mir.LANE, gov02.LANE)) and rc == 0 and not verify_source(
                 log, expected["commands"][target], expected["files"]):
             rc = None
         if target == mir.LANE:
             results[target] = mir_verdict(log, rc, expected)
+        elif target == gov02.LANE:
+            results[target] = gov02_verdict(log, rc, expected)
         elif target == "cargo-test":
             # A staged preview with no changed paths still runs --no-overlay.
             # It retains the unrun committed-tree obligation either way.
@@ -836,10 +814,11 @@ def record(manifest, target, rc, log):
         r"|test_\w+ \(__main__\.|Ran \d+ tests? in |OK\b|FAILED\b|runner timeout"
         r"|working overlay |AssertionError\b|row=|FOS_BOOT:|obligation=)")
     lines = []
-    canary = hashlib.sha256(manifest["run"].encode()).hexdigest() if target == mir.LANE else None
+    canary = (hashlib.sha256(manifest["run"].encode()).hexdigest()
+              if target in (mir.LANE, gov02.LANE) else None)
     for line in log.splitlines():
         if canary and canary in line:
-            lines.append("row=gov09 {}")
+            lines.append("row=gov09 {}" if target == mir.LANE else "row=gov02 {}")
         elif line.startswith("AssertionError"):
             lines.append("AssertionError")
         elif target in PYTHON_SUITES:
@@ -951,10 +930,16 @@ def main():
         "--locked", "--offline", "-j", "2", "--test", "gov09_e2e",
         "--config", f'env.FOS_MIR_RUN="{run}"', "--", "--show-output",
     ]
+    commands[gov02.LANE] = remote + [
+        "test", "--locked", "--offline", "-j", "2", "-p", "registry-check",
+        "--test", "gov02_e2e", "--config", f'env.FOS_GOV02_RUN="{run}"',
+        "--", "--show-output",
+    ]
     manifest = dict(tree=args.tree, base=args.base, mode=args.mode, run=run,
                     harnesses=inventory(cargo_metadata()),
                     mir_inputs=mir_fixtures.fixture_digests(run),
                     mir_lock=sha(ROOT / "crates/lab/fos-mir-gate/Cargo.lock"),
+                    gov02_inputs=gov02_fixtures.fixture_digests(run),
                     lock=sha(ROOT / "Cargo.lock"), commands=commands, fixtures=freeze(),
                     files=exported_files(), subjects=subjects(staged))
     print(f"tree={args.tree} mode={args.mode} run={run}", flush=True)
@@ -967,6 +952,8 @@ def main():
     results = judge(manifest, report)
     if results[mir.LANE] == PASS:
         print(f"gov09 cases={len(mir.CASES)} passed={len(mir.CASES)}")
+    if results[gov02.LANE] == PASS:
+        print(f"gov02 cases={len(gov02.CASES)} passed={len(gov02.CASES)}")
     for name, result in results.items():
         print(f"{result}  {name}")
     counts = Counter(results.values())

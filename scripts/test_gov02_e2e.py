@@ -70,7 +70,13 @@ CASES = {
     ),
     "fn3-missing-ledger-site": (
         1,
-        ("status=failed", "group=UnsafeLedger", "key=fos-frame-mm/lib/fos_frame_mm", "reason=UnledgeredUnsafeSite"),
+        (
+            "status=failed",
+            "group=UnsafeLedger",
+            "row=2",
+            "key=fos-frame-mm/lib/fos_frame_mm@crates/frame/fos-frame-mm/src/lib.rs:99",
+            "reason=UnledgeredUnsafeSite",
+        ),
     ),
     "fn3-second-target-unlisted-unsafe": (
         1,
@@ -79,6 +85,20 @@ CASES = {
     "fn3-second-target-source-scan": (
         1,
         ("status=failed", "group=Targets", "key=fos-frame-mm/bin/helper", "reason=DisallowedUnsafeTarget"),
+    ),
+    "fn3-compiled-unsafe-control": (
+        0,
+        ("status=passed", "ledger_sites=2", "unsafe_sites=2"),
+    ),
+    "fn3-omitted-compiled-unsafe-site": (
+        1,
+        (
+            "status=failed",
+            "group=UnsafeLedger",
+            "row=2",
+            "key=fos-frame-mm/lib/fos_frame_mm@crates/frame/fos-frame-mm/src/lib.rs:14",
+            "reason=UnledgeredUnsafeSite",
+        ),
     ),
     "fn3-forbidden-allowlist-facade": (
         1,
@@ -164,7 +184,7 @@ def live_targets() -> str:
     for pkg in data["packages"]:
         for tgt in pkg["targets"]:
             kind = tgt["kind"][0]
-            src = Path(tgt["src_path"]).relative_to(ROOT)
+            src = Path(tgt["src_path"]).resolve().relative_to(ROOT).as_posix()
             rows.append(f"{pkg['name']}\t{kind}\t{tgt['name']}\t{src}")
     rows.sort()
     if not rows:
@@ -184,6 +204,96 @@ def copy_clean_fixture(dest: Path, base_edges: str, omit: set[str] | None = None
     sites_file = dest / "unsafe_sites.tsv"
     sites_file.write_text("", encoding="utf-8")
     return edges_file, sites_file
+
+
+COMPILED_CASES = frozenset({"fn3-compiled-unsafe-control", "fn3-omitted-compiled-unsafe-site"})
+
+COMPILED_MM_SOURCE = """// canary {canary}
+#![no_std]
+#![deny(unsafe_code)]
+
+pub fn read_mm_slot(ptr: *const u64) -> u64 {{
+    // SAFETY: Caller guarantees ptr is aligned and valid for reads.
+    #[allow(unsafe_code)]
+    unsafe {{ core::ptr::read_volatile(ptr) }}
+}}
+
+pub fn write_mm_slot(ptr: *mut u64, val: u64) {{
+    // SAFETY: Caller guarantees ptr is aligned and exclusively owned for writes.
+    #[allow(unsafe_code)]
+    unsafe {{ core::ptr::write_volatile(ptr, val) }}
+}}
+"""
+
+COMPILED_LEDGER_ROW_1 = """
+[[sites]]
+id = "SITE-MM-001"
+package = "fos-frame-mm"
+target_kind = "lib"
+target_name = "fos_frame_mm"
+path = "crates/frame/fos-frame-mm/src/lib.rs"
+line = 8
+invariant = "FOS-INV-01"
+safety_invariant = "Caller guarantees ptr is aligned and valid for reads"
+evidence = "unit:frame_mm_read_slot"
+fallback = "none (MMIO/page-table volatile read)"
+no_claim = "Does not verify hardware TLB shootdown timing"
+"""
+
+COMPILED_LEDGER_ROW_2 = """
+[[sites]]
+id = "SITE-MM-002"
+package = "fos-frame-mm"
+target_kind = "lib"
+target_name = "fos_frame_mm"
+path = "crates/frame/fos-frame-mm/src/lib.rs"
+line = 14
+invariant = "FOS-INV-01"
+safety_invariant = "Caller guarantees ptr is aligned and exclusively owned for writes"
+evidence = "unit:frame_mm_write_slot"
+fallback = "none (MMIO/page-table volatile write)"
+no_claim = "Does not verify hardware TLB shootdown timing"
+"""
+
+
+def compile_fixture(case_dir: Path, compile_dir: Path) -> bool:
+    """Compile the admitted boundary library fixture with rustc outside case_dir."""
+    rustc = os.environ.get("RUSTC") or shutil.which("rustc")
+    if not rustc:
+        return False
+    src = case_dir / "crates/frame/fos-frame-mm/src/lib.rs"
+    compile_dir.mkdir(parents=True, exist_ok=True)
+    out_rlib = compile_dir / "libfos_frame_mm.rlib"
+    proc = subprocess.run(
+        [
+            rustc,
+            "--edition=2024",
+            "--crate-type=lib",
+            "--crate-name=fos_frame_mm",
+            "-o",
+            str(out_rlib),
+            str(src),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    return proc.returncode == 0 and out_rlib.is_file() and out_rlib.stat().st_size > 0
+
+
+def fixture_digests(run: str) -> dict[str, str]:
+    """Materialize just the inputs, before launching Cargo and on offline replay."""
+    base_edges = live_edges()
+    base_targets = live_targets()
+    canary = hashlib.sha256(run.encode()).hexdigest()
+    with tempfile.TemporaryDirectory(prefix="fos-gov02-inputs-") as tmp:
+        result = {}
+        for case in CASES:
+            path = Path(tmp) / case
+            path.mkdir()
+            prepare_case(case, path, base_edges, base_targets, canary)
+            result[case] = sha_tree(path)
+        return result
 
 
 ADMITTED_LEDGER_ROW = """
@@ -344,6 +454,28 @@ def prepare_case(
             encoding="utf-8",
         )
         extra_args.extend(["--scan-targets-tsv", str(targets_file)])
+    elif case in ("fn3-compiled-unsafe-control", "fn3-omitted-compiled-unsafe-site"):
+        mm_src = case_dir / "crates/frame/fos-frame-mm/src/lib.rs"
+        mm_src.parent.mkdir(parents=True)
+        mm_src.write_text(COMPILED_MM_SOURCE.format(canary=canary), encoding="utf-8")
+        ledger = reg / "unsafe_ledger.toml"
+        rows = COMPILED_LEDGER_ROW_1
+        if case == "fn3-compiled-unsafe-control":
+            rows += COMPILED_LEDGER_ROW_2
+        ledger.write_text(ledger.read_text(encoding="utf-8") + rows, encoding="utf-8")
+        targets_file = case_dir / "targets.tsv"
+        targets_file.write_text(
+            "fos-frame-mm\tlib\tfos_frame_mm\tcrates/frame/fos-frame-mm/src/lib.rs\n",
+            encoding="utf-8",
+        )
+        return [
+            "--root",
+            str(case_dir),
+            "--edges-tsv",
+            str(edges_file),
+            "--scan-targets-tsv",
+            str(targets_file),
+        ]
     elif case == "fn3-forbidden-allowlist-facade":
         allow = reg / "unsafe-crates.toml"
         row = (
@@ -428,11 +560,13 @@ def main() -> int:
     tree = tree_identity()
     base_edges = live_edges()
     base_targets = live_targets()
-    run_id = str(uuid.uuid4())
-    # A deterministic synthetic sentinel keeps the single-defect copies replayable.
-    canary = hashlib.sha256(b"gov02-redaction-control").hexdigest()
+    raw_run = os.getenv("FOS_GOV02_RUN")
+    run_id = str(uuid.UUID(raw_run)) if raw_run else str(uuid.uuid4())
+    # A run-bound synthetic sentinel keeps each campaign's single-defect copies replayable.
+    canary = hashlib.sha256(run_id.encode()).hexdigest()
     scratch_base = os.getenv("BIG_SCRATCH") or None
     work_dir = Path(tempfile.mkdtemp(prefix="fos-gov02-e2e-", dir=scratch_base))
+    compile_root = work_dir / "_compiled"
     events_path = work_dir / "events.jsonl"
     replay_cmd = "python3 -IB scripts/test_gov02_e2e.py --bin target/debug/registry-check"
     print(f"run={run_id} tree={tree} embedding=Static events={events_path.name}", flush=True)
@@ -446,6 +580,9 @@ def main() -> int:
             case_dir.mkdir()
             cli_args = prepare_case(case, case_dir, base_edges, base_targets, canary)
             fixture_digest = sha_tree(case_dir)
+            compiled = False
+            if case in COMPILED_CASES:
+                compiled = compile_fixture(case_dir, compile_root / case)
             proc = subprocess.run([str(binary), *cli_args], capture_output=True, text=True, timeout=60)
             combined = proc.stdout + proc.stderr
             leaked_canary = canary in combined
@@ -454,7 +591,8 @@ def main() -> int:
                          and combined.startswith(f"registry-check status={status} ")
                          and set(required_tokens) <= set(combined.split())
                          and bool(proc.stdout) == (expected_rc == 0))
-            matched = (proc.returncode == expected_rc) and tokens_ok and not leaked_canary
+            compile_ok = compiled if case in COMPILED_CASES else not compiled
+            matched = (proc.returncode == expected_rc) and tokens_ok and compile_ok and not leaked_canary
             if not matched:
                 failed.append(case)
             if case in seen:
@@ -470,6 +608,7 @@ def main() -> int:
                 "target": "registry-check",
                 "embedding": "Static",
                 "fixture": fixture_digest,
+                "compiled": compiled,
                 "expected": expected_rc,
                 "observed": proc.returncode,
                 "reason": ",".join(required_tokens),
@@ -491,12 +630,15 @@ def main() -> int:
     missing = sorted(set(CASES) - seen)
     summary = {
         "run": run_id,
+        "attempt": work_dir.name,
         "tree": tree,
         "embedding": "Static",
         "expected": len(CASES),
         "passed": len(seen) - len(failed),
         "failed": failed,
         "unrun": missing,
+        "duplicates": [],
+        "foreign": [],
         "events": events_path.name,
         "replay_cmd": replay_cmd,
     }

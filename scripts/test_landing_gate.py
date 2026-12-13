@@ -224,19 +224,22 @@ class Landing(unittest.TestCase):
         self.assertEqual(len(builds), 2)
 
     def test_registry_cli_requires_current_complete_events(self):
-        self.assertEqual(len(set(case for case, _, _ in gate.GOV02_CASES)), 38)
+        self.assertEqual(len(set(case for case, _, _ in gate.GOV02_CASES)), 40)
         base = "9" * 40
         run = "00000000-1111-2222-3333-444444444444"
         common = dict(tree=base, run=run, embedding="Static",
                       replay_cmd="python3 -IB scripts/test_gov02_e2e.py --bin target/debug/registry-check")
         events = [
-            dict(common, step=i, case=case, attempt="fixture", target="registry-check",
-                 fixture="1" * 64, elapsed_ms=1, first_divergence=None, matched=True,
+            dict(common, step=i, case=case, attempt="fos-gov02-e2e-fixture",
+                 target="registry-check", fixture="1" * 64,
+                 compiled=case in gate.gov02.COMPILED_CASES,
+                 elapsed_ms=1, first_divergence=None, matched=True,
                  expected=code, observed=code, leaked_canary=False,
                  diagnostic=gate.gov02_diagnostic(code, fields))
             for i, (case, code, fields) in enumerate(gate.GOV02_CASES, 1)
         ]
-        summary = dict(common, expected=38, passed=38, failed=[], unrun=[], events="events.jsonl")
+        summary = dict(common, attempt="fos-gov02-e2e-fixture", expected=40, passed=40,
+                       failed=[], unrun=[], duplicates=[], foreign=[], events="events.jsonl")
 
         def judge(rows, terminal=summary):
             log = "".join("row=gov02 " + json.dumps(r) + "\n" for r in rows)
@@ -263,7 +266,8 @@ class Landing(unittest.TestCase):
         for key, value in (("attempt", "other"), ("case", "missing"), ("tree", "foreign"),
                            ("embedding", "Native"), ("step", True), ("target", "other")):
             self.assertEqual(judge([dict(events[0], **{key: value})] + events[1:]), gate.MISSING)
-        for key, value in (("diagnostic", "status=passed"), ("observed", 0), ("expected", 0)):
+        for key, value in (("diagnostic", "status=passed"), ("observed", 0), ("expected", 0),
+                           ("compiled", True)):
             self.assertEqual(judge(events[:2] + [dict(events[2], **{key: value})] + events[3:]), gate.FAIL)
         bad = dict(events[2], observed=0)
         self.assertEqual(judge([events[0], bad]), gate.FAIL)
@@ -830,11 +834,204 @@ class Landing(unittest.TestCase):
         failure = "test gov09_e2e_harness_passes_all_cases ... FAILED\nrunner timeout"
         self.assertEqual(gate.mir_verdict(failure, None, manifest), gate.FAIL)
 
+    def test_gov02_compiled_unsafe_site_diagnostics_require_exact_site_coordinates(self):
+        by_case = {case: (code, fields) for case, code, fields in gate.gov02.CASES}
+        code, fields = by_case["fn3-compiled-unsafe-control"]
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            gate.gov02.diagnostic(code, fields),
+            "registry-check status=passed invariants=8 allowlist=16 ledger_sites=2 "
+            "models=2 abi_paths=4 unsafe_sites=2 edges=4 claims=unrequested",
+        )
+        code, fields = by_case["fn3-omitted-compiled-unsafe-site"]
+        self.assertEqual(code, 1)
+        exact = gate.gov02.diagnostic(code, fields)
+        self.assertEqual(
+            exact,
+            "registry-check status=failed group=UnsafeLedger row=2 "
+            "key=fos-frame-mm/lib/fos_frame_mm@crates/frame/fos-frame-mm/src/lib.rs:14 "
+            "reason=UnledgeredUnsafeSite",
+        )
+        for mutated in (
+            exact.replace(":14", ":15"),
+            exact.replace("src/lib.rs", "src/other.rs"),
+            exact.replace("UnledgeredUnsafeSite", "UnledgeredUnsafeSiteOther"),
+            exact.replace("row=2", "row=1"),
+        ):
+            self.assertNotEqual(mutated, exact)
+
+    def test_gov02_attempt_inputs_overlay_and_incomplete_evidence(self):
+        run = "cf38b934-d853-44c9-8390-baea7f455184"
+        inputs = gate.gov02_fixtures.fixture_digests(run)
+        self.assertEqual(len(inputs), 40)
+        self.assertEqual(inputs, gate.gov02_fixtures.fixture_digests(run))
+        self.assertNotEqual(
+            inputs["fn3-omitted-compiled-unsafe-site"],
+            gate.gov02_fixtures.fixture_digests("00000000-1111-2222-3333-444444444444")[
+                "fn3-omitted-compiled-unsafe-site"
+            ],
+        )
+        manifest = dict(
+            run=run,
+            base="a" * 40,
+            mode="committed",
+            commands={gate.gov02.LANE: ["--no-overlay"]},
+            gov02_inputs=inputs,
+        )
+        case, code, fields = gate.gov02.CASES[0]
+        event = dict(
+            run=run,
+            attempt="fos-gov02-e2e-trial",
+            tree=manifest["base"],
+            case=case,
+            step=1,
+            elapsed_ms=0,
+            target="registry-check",
+            fixture=inputs[case],
+            compiled=False,
+            embedding="Static",
+            replay_cmd=gate.gov02.REPLAY,
+            expected=code,
+            observed=code,
+            matched=True,
+            leaked_canary=False,
+            first_divergence=None,
+            diagnostic=gate.gov02.diagnostic(code, fields),
+        )
+        row = "row=gov02 " + json.dumps(event)
+        self.assertEqual(gate.gov02_verdict(row, 0, manifest), gate.MISSING)
+        preview = dict(manifest, mode="staged", commands={gate.gov02.LANE: ["--no-overlay"]})
+        self.assertEqual(gate.gov02_verdict(row, 0, preview), gate.MISSING)
+        overlay = "row=gov02 " + json.dumps(
+            dict(event, tree=manifest["base"] + "-overlay-" + "b" * 64)
+        )
+        self.assertEqual(gate.gov02_verdict(overlay, 0, preview), gate.FAIL)
+        preview["commands"][gate.gov02.LANE] = ["--overlay-path", "registries/unsafe_ledger.toml"]
+        self.assertEqual(gate.gov02_verdict(row, 0, preview), gate.FAIL)
+        self.assertEqual(gate.gov02_verdict(overlay, 0, preview), gate.MISSING)
+        self.assertEqual(gate.gov02_verdict(row + "\n" + row, 0, manifest), gate.FAIL)
+        for mutation in (
+            dict(tree="b" * 40),
+            dict(run="other"),
+            dict(step=True),
+            dict(observed=False),
+            dict(matched=1),
+            dict(compiled=True),
+            dict(embedding="Native"),
+            dict(fixture="foreign"),
+            dict(target="other"),
+            dict(attempt="foreign-attempt"),
+        ):
+            log = "row=gov02 " + json.dumps(event | mutation) + "\nrow=gov02 {"
+            self.assertEqual(gate.gov02_verdict(log, None, manifest), gate.FAIL, mutation)
+
+    def test_gov02_lane_requires_complete_compiled_and_matching_harness(self):
+        run = "11111111-2222-3333-4444-555555555555"
+        base = "c" * 40
+        inputs = {case: hashlib.sha256(case.encode()).hexdigest() for case, _, _ in gate.gov02.CASES}
+        manifest = dict(
+            run=run,
+            base=base,
+            mode="committed",
+            commands={gate.gov02.LANE: ["--no-overlay"]},
+            gov02_inputs=inputs,
+        )
+        attempt = "fos-gov02-e2e-complete"
+        events = [
+            dict(
+                run=run,
+                attempt=attempt,
+                tree=base,
+                case=case,
+                step=i,
+                elapsed_ms=1,
+                target="registry-check",
+                fixture=inputs[case],
+                compiled=case in gate.gov02.COMPILED_CASES,
+                embedding="Static",
+                replay_cmd=gate.gov02.REPLAY,
+                expected=code,
+                observed=code,
+                matched=True,
+                leaked_canary=False,
+                first_divergence=None,
+                diagnostic=gate.gov02.diagnostic(code, fields),
+            )
+            for i, (case, code, fields) in enumerate(gate.gov02.CASES, 1)
+        ]
+        summary = dict(
+            run=run,
+            attempt=attempt,
+            tree=base,
+            embedding="Static",
+            expected=40,
+            passed=40,
+            failed=[],
+            unrun=[],
+            duplicates=[],
+            foreign=[],
+            events="events.jsonl",
+            replay_cmd=gate.gov02.REPLAY,
+        )
+        cargo_tail = (
+            "     Running tests/gov02_e2e.rs (target/gov02_e2e-abcd)\n"
+            "running 1 test\n"
+            f"test {gate.gov02.TEST} ... ok\n"
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"
+            "[RCH] remote worker (1.0s)\n"
+        )
+
+        def build_log(rows, term=summary, tail=cargo_tail):
+            return (
+                "".join("row=gov02 " + json.dumps(r) + "\n" for r in rows)
+                + ("row=gov02-summary " + json.dumps(term) + "\n" if term is not None else "")
+                + tail
+            )
+
+        self.assertEqual(gate.gov02_verdict(build_log(events), 0, manifest), gate.PASS)
+        self.assertEqual(gate.gov02_verdict(build_log([]), 0, manifest), gate.MISSING)
+        self.assertEqual(gate.gov02_verdict(build_log(events[:-1]), 0, manifest), gate.MISSING)
+        self.assertEqual(
+            gate.gov02_verdict(build_log(events, tail=cargo_tail.replace("gov02_e2e", "other")), 0, manifest),
+            gate.MISSING,
+        )
+        idx = next(i for i, e in enumerate(events) if e["case"] == "fn3-omitted-compiled-unsafe-site")
+        uncompiled = events[:idx] + [dict(events[idx], compiled=False)] + events[idx + 1:]
+        self.assertEqual(gate.gov02_verdict(build_log(uncompiled), 0, manifest), gate.FAIL)
+        wrong_site = (
+            events[:idx]
+            + [dict(events[idx], diagnostic=events[idx]["diagnostic"].replace(":14", ":99"))]
+            + events[idx + 1:]
+        )
+        self.assertEqual(gate.gov02_verdict(build_log(wrong_site), 0, manifest), gate.FAIL)
+        self.assertEqual(
+            gate.gov02_verdict(build_log(events, term=dict(summary, passed=0)), 0, manifest),
+            gate.FAIL,
+        )
+
+    def test_gov02_redacts_canary_and_keeps_failure_on_timeout(self):
+        manifest = dict(
+            run="gov02-example",
+            base="b" * 40,
+            mode="committed",
+            commands={gate.gov02.LANE: ["--no-overlay"]},
+            gov02_inputs={},
+        )
+        secret = hashlib.sha256(b"gov02-example").hexdigest()
+        record = gate.record(manifest, gate.gov02.LANE, None, "row=gov02 " + secret)
+        self.assertNotIn(secret, record["log"])
+        self.assertEqual(gate.gov02_verdict(record["log"], None, manifest), gate.FAIL)
+        self.assertEqual(gate.gov02_verdict("runner timeout", None, manifest), gate.MISSING)
+        failure = f"test {gate.gov02.TEST} ... FAILED\nrunner timeout"
+        self.assertEqual(gate.gov02_verdict(failure, None, manifest), gate.FAIL)
+
     def test_product_rejects_smaller_or_self_approved_inventory(self):
         lanes = gate.subjects(False)
-        self.assertEqual(len([k for k in lanes if lanes[k]["checker"] is None]), 10)
+        self.assertEqual(len([k for k in lanes if lanes[k]["checker"] is None]), 9)
         self.assertEqual(lanes["GOV.09 MIR verification"]["checker"], "gov09")
         self.assertEqual(len(lanes["GOV.09 MIR verification"]["cases"]), 22)
+        self.assertEqual(lanes["GOV.02 registries and unsafe ledger"]["checker"], "gov02")
+        self.assertEqual(len(lanes["GOV.02 registries and unsafe ledger"]["cases"]), 40)
         self.assertIsNone(lanes["GOV.04 G0 specifications"]["checker"])
         spec = lanes["spec-template"]
         self.assertEqual(spec["checker"], "unittest")
