@@ -188,7 +188,10 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
         }
         Op::ExpireDrain(id) => {
             let a = account(id)?;
-            if a.phase != Phase::Draining || !user_cleanup(a.cleanup) || a.cpu_grace.is_some() {
+            if a.phase != Phase::Draining
+                || !(user_cleanup(a.cleanup) || matches!(a.cleanup, Cleanup::GuestsUntil(_)))
+                || a.cpu_grace.is_some()
+            {
                 return Err(WrongPhase);
             }
         }
@@ -200,7 +203,7 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
                 (Op::Finalize(_), Phase::Draining) => {
                     match account(id)?.cleanup {
                         Cleanup::Expired => return Err(ForcedFinalizationRequired),
-                        Cleanup::PendingUntil(_) => return Err(Busy),
+                        Cleanup::PendingUntil(_) | Cleanup::GuestsUntil(_) => return Err(Busy),
                         Cleanup::Untimed | Cleanup::Finished => {}
                     }
                     if s.accounts
@@ -375,7 +378,8 @@ fn check_guests(
         for id in [guest.home, guest.region] {
             let account = after.accounts.get(id).ok_or(Fault::Ownership)?;
             if matches!(account.phase, Phase::Finalizing | Phase::Closed)
-                || (id == guest.home && account.cleanup == Cleanup::Finished)
+                || (id == guest.home
+                    && matches!(account.cleanup, Cleanup::Finished | Cleanup::GuestsUntil(_)))
             {
                 return Err(Fault::Quiescence);
             }
@@ -578,6 +582,9 @@ pub fn check(
             if a.cpu_grace != expected_grace {
                 return Err(Fault::Budget);
             }
+            // check_guests already verified every departure against the old
+            // frames. Derive the deadline from the old account alone.
+            let visiting = || after.guests.iter().any(|g| g.active && g.region == id);
             let cleanup = match (op, reply) {
                 (Op::SpendCleanup(target, _), Ok(_))
                     if id == target && expected_grace == Some(0) =>
@@ -593,9 +600,21 @@ pub fn check(
                     Cleanup::Expired
                 }
                 (Op::FinishCleanup(target) | Op::ExitMember(target), Ok(_)) if id == target => {
+                    let Cleanup::PendingUntil(due) = old.cleanup else {
+                        return Err(Fault::Phase);
+                    };
+                    if visiting() {
+                        Cleanup::GuestsUntil(due)
+                    } else {
+                        Cleanup::Finished
+                    }
+                }
+                (Op::LeaveGuest(_) | Op::ExitMember(_), Ok(_))
+                    if matches!(old.cleanup, Cleanup::GuestsUntil(_)) && !visiting() =>
+                {
                     Cleanup::Finished
                 }
-                (Op::AdvanceTo(now), Ok(_)) if matches!(old.cleanup, Cleanup::PendingUntil(due) if due <= now) => {
+                (Op::AdvanceTo(now), Ok(_)) if matches!(old.cleanup, Cleanup::PendingUntil(due) | Cleanup::GuestsUntil(due) if due <= now) => {
                     Cleanup::Expired
                 }
                 _ => old.cleanup,

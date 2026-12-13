@@ -596,6 +596,8 @@ Cases seven and eight give the helper six CPU units. Watch `protected` grow as t
 
 In `GuestDrain` the root member enters two nested regions. Each pays for the work done in its scope. At tick 70 the deadline stops new work. Watch `Finalize` return `Busy` for each region until its guest leaves. At tick 72 the same member spends CPU at home again. The replay checks each guest's home, paying region and active state.
 
+Compare `GuestReturned` and `GuestExpired`. The local member finishes at tick 70 while a guest is still visiting. If the guest leaves before tick 72, the region can close. If the clock reaches 72 first, even a later return leaves the region in `Draining` with `ForcedFinalizationRequired`.
+
 ```sh
 cargo run --quiet --locked --offline -p fos-lab -- budgets |
   cargo run --quiet --locked --offline -p fos-lab --bin spark-replay -- budgets

@@ -13,3 +13,5 @@ In a timed drain, `FinishCleanup` requests a clean finish and can return Busy. `
 `Model::with_funded_close` reserves CPU inside each grant for fixed teardown and every live object, entry and permit under the [funded close rules](../../../docs/spec/nucleus-objects.md#funded-close-75). Refuse admission atomically if either cost or CPU would be short. Return unused protection on ordinary settlement and charge actual simulated teardown once. User grace remains separate.
 
 In that profile the driver may also report preauthorized guest scopes. Each active frame reserves one unit from the entered region and prevents both endpoints from finalizing. Only the current frame can spend CPU or leave. Home exit retires outbound frames without discharging inbound guests. This exercises the kernel-profile guest distinction in §7.11 without implementing IPC authorization or forced detachment.
+
+During a timed drain the local member can finish before the last visiting guest. `GuestsUntil` retains the deadline while fencing local cleanup. Return or home exit before the cutoff completes the wait when the last guest leaves. Expiry with guests present survives every later departure.

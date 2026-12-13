@@ -17,6 +17,39 @@ fn handle(result: Result<Reply, Refusal>) -> Handle {
 }
 
 #[test]
+fn late_guest_return_cannot_erase_the_drain_cutoff() {
+    use fos_reference::GuestId;
+    let grant = |cpu| Budget {
+        cpu,
+        ..Budget::cost(0)
+    };
+    for finish in [FinishCleanup(1), ExitMember(1)] {
+        for tick in [5, 6, u64::MAX] {
+            let mut m = Model::with_funded_close(grant(4)).unwrap();
+            assert_eq!(
+                m.step(CarveWithGrace(ROOT, grant(3), 1)),
+                Ok(Reply::Child(1))
+            );
+            let enter = EnterGuest {
+                home: ROOT,
+                region: 1,
+            };
+            assert_eq!(m.step(enter), Ok(Reply::Entered(GuestId(0))));
+            for op in [Cancel(1), DrainUntil(1, 5), AdvanceTo(4)] {
+                assert_eq!(m.step(op), Ok(Reply::Done));
+            }
+            m.step(finish).unwrap();
+            rejected(&mut m, Finalize(1), Refusal::Busy);
+            assert_eq!(m.step(AdvanceTo(tick)), Ok(Reply::Done));
+            assert!(m.state().guests[0].active);
+            assert_eq!(m.step(LeaveGuest(GuestId(0))), Ok(Reply::Done));
+            rejected(&mut m, Finalize(1), Refusal::ForcedFinalizationRequired);
+            assert_eq!(m.state().accounts[1].cleanup, Cleanup::Expired);
+        }
+    }
+}
+
+#[test]
 fn guest_entry_is_funded_and_return_is_per_home_and_single_use() {
     use Refusal::{Busy, Closing, Denied, Exhausted, NoRegion, Stale};
     use fos_reference::GuestId;

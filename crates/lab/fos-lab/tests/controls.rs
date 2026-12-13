@@ -105,6 +105,156 @@ fn control(m: &mut Model, op: Op, fault: Fault, corrupt: impl FnOnce(&mut State)
 }
 
 #[test]
+fn guest_cutoff_races_cover_local_completion_return_and_home_exit() {
+    use fos_reference::{Cleanup, GuestId, Op::*, Refusal};
+    let grant = |cpu| Budget {
+        cpu,
+        ..Budget::cost(0)
+    };
+    let setup = || {
+        let mut base = Model::with_funded_close(grant(8)).unwrap();
+        observed(
+            &mut base,
+            CarveWithGrace(0, grant(5), 1),
+            Ok(Reply::Child(1)),
+        );
+        observed(
+            &mut base,
+            CarveWithGrace(0, grant(2), 1),
+            Ok(Reply::Child(2)),
+        );
+        for (id, home) in [(0, 0), (1, 2)] {
+            observed(
+                &mut base,
+                EnterGuest { home, region: 1 },
+                Ok(Reply::Entered(GuestId(id))),
+            );
+        }
+        for op in [
+            Cancel(1),
+            DrainUntil(1, 5),
+            Cancel(2),
+            DrainUntil(2, 6),
+            AdvanceTo(4),
+        ] {
+            observed(&mut base, op, Ok(Reply::Done));
+        }
+        base
+    };
+    // Permute all four events. Only a sample in last place permits close.
+    // The second guest's home can exit throughout, even after tick five.
+    for finish in [FinishCleanup(1), ExitMember(1)] {
+        let mut closed = 0;
+        let mut expired = 0;
+        for first in 0..2 {
+            for local in 0..3 {
+                for sample in 0..4 {
+                    let mut ops = vec![LeaveGuest(GuestId(0))];
+                    ops.insert(first, ExitMember(2));
+                    ops.insert(local, finish);
+                    ops.insert(sample, AdvanceTo(5));
+                    let mut m = setup();
+                    for (index, &op) in ops.iter().enumerate() {
+                        let expected = match op {
+                            _ if op == finish && index > sample => Err(Refusal::WrongPhase),
+                            ExitMember(_) => Ok(Reply::Exited { leaked: 0 }),
+                            _ => Ok(Reply::Done),
+                        };
+                        observed(&mut m, op, expected);
+                        if local <= index && index < sample && index < 2 {
+                            assert_eq!(
+                                m.state().accounts[1].cleanup,
+                                Cleanup::GuestsUntil(5),
+                                "{ops:?}"
+                            );
+                            for retry in [
+                                FinishCleanup(1),
+                                ExitMember(1),
+                                SpendCleanup(1, 1),
+                                ExpireDrain(1),
+                            ] {
+                                observed(&mut m, retry, Err(Refusal::WrongPhase));
+                            }
+                            observed(&mut m, Finalize(1), Err(Refusal::Busy));
+                        }
+                    }
+                    let child = &m.state().accounts[1];
+                    assert_eq!(
+                        (
+                            child.cpu_free,
+                            child.cpu_protected,
+                            child.cpu_spent,
+                            child.cpu_grace
+                        ),
+                        (2, Some(1), 1, Some(1)),
+                        "{ops:?}"
+                    );
+                    assert!(m.state().guests.iter().all(|g| !g.active));
+                    if sample == 3 {
+                        assert_eq!(child.cleanup, Cleanup::Finished, "{ops:?}");
+                        observed(&mut m, Finalize(1), Ok(Reply::Done));
+                        observed(&mut m, Close(1), Ok(Reply::Done));
+                        closed += 1;
+                    } else {
+                        assert_eq!(child.cleanup, Cleanup::Expired, "{ops:?}");
+                        observed(
+                            &mut m,
+                            Finalize(1),
+                            Err(Refusal::ForcedFinalizationRequired),
+                        );
+                        expired += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!((closed, expired), (6, 18));
+    }
+}
+
+#[test]
+fn guest_cutoff_rejects_erasure_rearming_and_late_recovery() {
+    use fos_reference::{Cleanup, GuestId, Op::*, Refusal};
+    let grant = |cpu| Budget {
+        cpu,
+        ..Budget::cost(0)
+    };
+    for expiry in [AdvanceTo(5), AdvanceTo(u64::MAX), ExpireDrain(1)] {
+        let mut m = Model::with_funded_close(grant(3)).unwrap();
+        observed(&mut m, CarveBudget(0, grant(2)), Ok(Reply::Child(1)));
+        observed(
+            &mut m,
+            EnterGuest { home: 0, region: 1 },
+            Ok(Reply::Entered(GuestId(0))),
+        );
+        observed(&mut m, Cancel(1), Ok(Reply::Done));
+        observed(&mut m, DrainUntil(1, 5), Ok(Reply::Done));
+        control(&mut m, FinishCleanup(1), Fault::Phase, |s| {
+            s.accounts[1].cleanup = Cleanup::Finished
+        });
+        assert_eq!(m.state().accounts[1].cleanup, Cleanup::GuestsUntil(5));
+        control(&mut m, AdvanceTo(4), Fault::Phase, |s| {
+            s.accounts[1].cleanup = Cleanup::GuestsUntil(6)
+        });
+        control(&mut m, expiry, Fault::Phase, |s| {
+            s.accounts[1].cleanup = Cleanup::GuestsUntil(5)
+        });
+        observed(
+            &mut m,
+            Finalize(1),
+            Err(Refusal::ForcedFinalizationRequired),
+        );
+        control(&mut m, LeaveGuest(GuestId(0)), Fault::Phase, |s| {
+            s.accounts[1].cleanup = Cleanup::Finished
+        });
+        observed(
+            &mut m,
+            Finalize(1),
+            Err(Refusal::ForcedFinalizationRequired),
+        );
+    }
+}
+
+#[test]
 fn guest_census_rejects_early_zero_and_balanced_home_charges() {
     use fos_reference::{GuestId, Op::*, Refusal};
     let grant = |cpu| Budget {

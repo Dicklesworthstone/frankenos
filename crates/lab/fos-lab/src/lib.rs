@@ -494,6 +494,55 @@ fn guest_drain(model: Model, [start, before, due, cutoff]: [u64; 4]) -> Result<S
     Ok(d.trace)
 }
 
+fn guest_cutoff(
+    model: Model,
+    [start, before, due, cutoff]: [u64; 4],
+    late: bool,
+) -> Result<String, Failure> {
+    use Op::*;
+    let mut d = Driver {
+        model,
+        clock: Time::default(),
+        trace: String::new(),
+        record_budget: true,
+    };
+    let done = Ok(Reply::Done);
+    let grant = Budget {
+        cpu: 3,
+        deadline: 70,
+        ..Budget::cost(0)
+    };
+    let guest = GuestId(0);
+    d.apply(AdvanceTo(start), done)?;
+    d.apply(CarveWithGrace(ROOT, grant, 1), Ok(Reply::Child(1)))?;
+    d.apply(AdvanceTo(before), done)?;
+    d.apply(
+        EnterGuest {
+            home: ROOT,
+            region: 1,
+        },
+        Ok(Reply::Entered(guest)),
+    )?;
+    d.apply(AdvanceTo(due), done)?;
+    d.apply(DrainUntil(1, cutoff), done)?;
+    d.apply(FinishCleanup(1), done)?;
+    d.apply(Finalize(1), Err(Refusal::Busy))?;
+    let mut race = [LeaveGuest(guest), AdvanceTo(cutoff)];
+    if late {
+        race.reverse();
+    }
+    for op in race {
+        d.apply(op, done)?;
+    }
+    if late {
+        d.apply(Finalize(1), Err(Refusal::ForcedFinalizationRequired))?;
+    } else {
+        d.apply(Finalize(1), done)?;
+        d.apply(Close(1), done)?;
+    }
+    Ok(d.trace)
+}
+
 /// Run all normal scenarios. A fault injection cannot substitute for a clean run.
 pub fn budget_campaign(tree: &str) -> Result<Evidence<Simulated, String>, String> {
     let (mut trace, ticks) = run_budgets(
@@ -517,6 +566,16 @@ pub fn budget_campaign(tree: &str) -> Result<Evidence<Simulated, String>, String
     .map_err(|e| format!("{label} root: {e:?}"))?;
     trace.push_str("case=GuestDrain\n");
     trace.push_str(&guest_drain(model, ticks).map_err(|e| format!("{label} {e:?}"))?);
+    for (name, late) in [("GuestReturned", false), ("GuestExpired", true)] {
+        let label = format!("budgets-v1 Simulated tree={tree} case={name}");
+        let model = Model::with_funded_close(Budget {
+            cpu: 4,
+            ..Budget::cost(0)
+        })
+        .map_err(|e| format!("{label} root: {e:?}"))?;
+        writeln!(trace, "case={name}").expect("string write");
+        trace.push_str(&guest_cutoff(model, ticks, late).map_err(|e| format!("{label} {e:?}"))?);
+    }
     Ok(simulated(trace))
 }
 

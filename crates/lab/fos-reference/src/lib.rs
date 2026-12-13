@@ -36,25 +36,28 @@ pub enum CancelKind {
     Deadline,
 }
 
-/// The timed scenario tracks one member until it finishes or exhausts user
-/// grace. Untimed drains rely on explicit driver events.
+/// A timed drain covers the local member and all visiting guests.
+/// Untimed drains rely on explicit driver events.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cleanup {
     Untimed,
     PendingUntil(u64),
+    /// The local member has finished. Only guests still owe a departure.
+    GuestsUntil(u64),
     Finished,
     Expired,
 }
 
 impl Cleanup {
     fn sample(&mut self, now: u64) {
-        if matches!(*self, Self::PendingUntil(deadline) if now >= deadline) {
+        if matches!(*self, Self::PendingUntil(deadline) | Self::GuestsUntil(deadline) if now >= deadline)
+        {
             *self = Self::Expired;
         }
     }
 
     fn fenced(self) -> bool {
-        matches!(self, Self::Finished | Self::Expired)
+        matches!(self, Self::GuestsUntil(_) | Self::Finished | Self::Expired)
     }
 }
 
@@ -420,6 +423,22 @@ impl Model {
         Ok(*g)
     }
 
+    fn has_visitors(&self, region: Region) -> bool {
+        self.0.guests.iter().any(|g| g.active && g.region == region)
+    }
+
+    fn retire_guest(&mut self, index: usize) {
+        let frame = &mut self.0.guests[index];
+        frame.active = false;
+        let region = frame.region;
+        // A late departure cannot erase expiry or finish a pending member.
+        if matches!(self.0.accounts[region].cleanup, Cleanup::GuestsUntil(_))
+            && !self.has_visitors(region)
+        {
+            self.0.accounts[region].cleanup = Cleanup::Finished;
+        }
+    }
+
     fn carve(
         &mut self,
         parent: Region,
@@ -555,9 +574,9 @@ impl Model {
 
     fn finish_member(&mut self, id: Region, exiting: bool) -> Result<Reply, Refusal> {
         let a = self.account(id)?;
-        if a.phase != Phase::Draining || !matches!(a.cleanup, Cleanup::PendingUntil(_)) {
+        let (Phase::Draining, Cleanup::PendingUntil(deadline)) = (a.phase, a.cleanup) else {
             return Err(Refusal::WrongPhase);
-        }
+        };
         if !exiting && (self.has_reservations(id) || self.top(id).is_some()) {
             return Err(Refusal::Busy);
         }
@@ -565,10 +584,11 @@ impl Model {
         if exiting {
             // Home exit unwinds only this member. Guests visiting this region
             // belong to other homes and continue to block finalization.
-            for g in self.0.guests.iter_mut().rev() {
+            for index in (0..self.0.guests.len()).rev() {
+                let g = self.0.guests[index];
                 if g.active && g.home == id {
                     self.0.accounts[g.region].charge_teardown(1);
-                    g.active = false;
+                    self.retire_guest(index);
                 }
             }
             for t in &mut self.0.tickets {
@@ -583,7 +603,11 @@ impl Model {
                 }
             }
         }
-        self.0.accounts[id].cleanup = Cleanup::Finished;
+        self.0.accounts[id].cleanup = if self.has_visitors(id) {
+            Cleanup::GuestsUntil(deadline)
+        } else {
+            Cleanup::Finished
+        };
         if exiting {
             Ok(Reply::Exited { leaked })
         } else {
@@ -608,8 +632,10 @@ impl Model {
                     .accounts
                     .iter()
                     .any(|c| c.parent == Some(id) && c.phase != Phase::Closed);
-                if matches!(a.cleanup, Cleanup::PendingUntil(_))
-                    || children
+                if matches!(
+                    a.cleanup,
+                    Cleanup::PendingUntil(_) | Cleanup::GuestsUntil(_)
+                ) || children
                     || self.has_reservations(id)
                     || self
                         .0
@@ -708,8 +734,8 @@ impl Model {
                 if self.account(g.home)?.cleanup == Cleanup::Expired {
                     return Err(Refusal::Closing);
                 }
-                self.0.guests[id.0].active = false;
                 self.0.accounts[g.region].refund_teardown();
+                self.retire_guest(id.0);
             }
             Op::Reserve(owner, amount) => {
                 let payer = self.payer(owner)?;
@@ -804,7 +830,10 @@ impl Model {
             Op::ExitMember(id) => return self.finish_member(id, true),
             Op::ExpireDrain(id) => {
                 let a = self.0.accounts.get_mut(id).ok_or(Refusal::NoRegion)?;
-                if a.phase != Phase::Draining || a.cleanup.fenced() || a.cpu_grace.is_some() {
+                if a.phase != Phase::Draining
+                    || matches!(a.cleanup, Cleanup::Finished | Cleanup::Expired)
+                    || a.cpu_grace.is_some()
+                {
                     return Err(Refusal::WrongPhase);
                 }
                 a.cleanup = Cleanup::Expired;

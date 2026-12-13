@@ -68,6 +68,8 @@ CASES = {
     "graft": ["proc_status", "proc_limits", "proc_statm", "proc_uid_map"],
     "fos-lab": ["tests::simulated_clock_follows_the_shared_contract"],
     "controls": [
+        "guest_cutoff_races_cover_local_completion_return_and_home_exit",
+        "guest_cutoff_rejects_erasure_rearming_and_late_recovery",
         "guest_census_rejects_early_zero_and_balanced_home_charges",
         "home_exit_unwinds_only_outbound_guests_and_preserves_permit_faults",
         "protected_balance_follows_the_live_census_not_just_the_total",
@@ -111,6 +113,7 @@ CASES = {
         "leaked_guards_stop_at_the_first_return_boundary",
     ],
     "replay": [
+        "replay_rejects_a_lost_or_shifted_guest_cutoff",
         "replay_rejects_early_guest_departure_and_changed_billing_region",
         "replay_rejects_a_balanced_teardown_refund_at_admission",
         "abandoned_permit_stops_the_binary_at_exit_without_issuing_a_trace",
@@ -127,6 +130,7 @@ CASES = {
     ],
     "fos-reference": ["tests::retire_the_last_generation_instead_of_wrapping_the_slot"],
     "lifetime": [
+        "late_guest_return_cannot_erase_the_drain_cutoff",
         "guest_entry_is_funded_and_return_is_per_home_and_single_use",
         "guest_blocks_home_authority_and_cannot_erase_expiry",
         "fixed_close_funding_precedes_publication_and_rolls_up_once",

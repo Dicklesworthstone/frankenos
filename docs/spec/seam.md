@@ -36,6 +36,8 @@ Cases seven and eight use the funded profile. Start with nine CPU units and give
 
 In the ninth case, `GuestDrain`, start with nine CPU units and nest grants of six and three. The root member enters each child in turn and spends one unit in each at tick 69. At their shared work deadline of 70 refuse new work. Attempt finalization first with the inner frame held, then with only the outer frame held. Both must return Busy. Leave and retire inside out, returning each unused guest unit and charging each region's fixed teardown once. At 72 spend one CPU unit at home. Expect three free, one protected and five spent. Replay the immutable identity and active state of each frame through the end.
 
+In `GuestReturned` and `GuestExpired` give the root four CPU units and its child three, including one grace unit. The root enters at 69. The local member finishes at 70 with the guest still present. Require Busy and preserve the cutoff of 72. Swap only the return and the sample at 72. An early return permits close with two free, one protected and one spent at the root. A late return leaves the child Draining with one free, one grace and one protected. Require ForcedFinalizationRequired even after the guest is gone.
+
 ### LAB.02 execution contract
 
 At each turn release one scoped host thread for the named virtual CPU. The driver must observe its next yield or exit before releasing another. The current stack survives a yield. At the boundary advance logical time once, or to the CPU's requested wake tick if later. A script that skips an earlier ready timer, chooses a sleeping CPU while another is ready, resumes a finished CPU or ends early must fail. Missing workers must release all parked peers. Run trusted cooperative programs only.

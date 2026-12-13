@@ -136,6 +136,33 @@ fn budget_deadlines_and_cleanup_replay_across_processes() {
     assert!(
         end.ends_with("guest0=home:0/region:1/active:false guest1=home:0/region:2/active:false")
     );
+    for name in ["GuestReturned", "GuestExpired"] {
+        let case = cases.next().unwrap();
+        assert_eq!(case.lines().next(), Some(name));
+        let finished = case.lines().nth(7).unwrap();
+        assert!(finished.starts_with("7 FinishCleanup(1) Ok(Done) now=70"));
+        assert!(finished.ends_with(
+            "cleanup=GuestsUntil(72) expired=false protected=2 guest0=home:0/region:1/active:true"
+        ));
+        assert!(case.contains("8 Finalize(1) Err(Busy) now=70"));
+        let end = case.lines().last().unwrap();
+        assert!(end.ends_with("guest0=home:0/region:1/active:false"));
+        if name == "GuestReturned" {
+            assert!(case.contains("9 LeaveGuest(GuestId(0)) Ok(Done) now=70"));
+            assert!(case.contains("10 AdvanceTo(72) Ok(Done) now=72"));
+            assert!(end.starts_with("12 Close(1) Ok(Done) now=72 r0=Open/0/0/0/0/0 cpu=4/2/1"));
+            assert!(end.contains("protected=1 r1=Closed/0/0/0/0/0 cpu=3/0/1"));
+            assert!(end.contains("cleanup=Finished expired=false protected=0"));
+        } else {
+            assert!(case.contains("9 AdvanceTo(72) Ok(Done) now=72"));
+            assert!(case.contains("10 LeaveGuest(GuestId(0)) Ok(Done) now=72"));
+            assert!(end.starts_with("11 Finalize(1) Err(ForcedFinalizationRequired) now=72"));
+            assert!(end.contains("protected=1 r1=Draining/0/0/0/0/0 cpu=3/1/0"));
+            assert!(end.contains(
+                "grace=Some(1) cause=Some(Deadline) cleanup=Expired expired=true protected=1"
+            ));
+        }
+    }
     assert!(cases.next().is_none());
     let verified = replay_process(&["budgets"], trace.as_bytes());
     assert!(verified.status.success(), "{:?}", verified.stderr);
@@ -148,6 +175,23 @@ fn budget_deadlines_and_cleanup_replay_across_processes() {
     let refused = replay_process(&["budgets"], damaged.as_bytes());
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("budget replay diverged at line 5"));
+}
+
+#[test]
+fn replay_rejects_a_lost_or_shifted_guest_cutoff() {
+    let trace = fos_lab::budget_campaign("unbound").unwrap();
+    let record = trace.value();
+    let cutoff = "cleanup=GuestsUntil(72)";
+    let line = record.lines().position(|s| s.contains(cutoff)).unwrap() + 1;
+    for replacement in ["cleanup=Finished", "cleanup=GuestsUntil(73)"] {
+        let changed = record.replacen(cutoff, replacement, 1);
+        let result = replay_process(&["budgets"], changed.as_bytes());
+        assert!(!result.status.success() && result.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&result.stderr)
+                .contains(&format!("budget replay diverged at line {line}"))
+        );
+    }
 }
 
 #[test]
