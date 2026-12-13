@@ -4,6 +4,7 @@ use std::io::{self, Read, Write};
 
 enum Profile {
     Spark,
+    Cpu,
     Budgets,
     Objects(u64),
 }
@@ -12,6 +13,7 @@ fn main() -> Result<(), String> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let profile = match args.as_slice() {
         [] => Profile::Spark,
+        [cmd] if cmd == "cpu" => Profile::Cpu,
         [cmd] if cmd == "budgets" => Profile::Budgets,
         [cmd, seed] if cmd == "objects" => {
             let seed = seed
@@ -20,7 +22,7 @@ fn main() -> Result<(), String> {
                 .ok_or("expected a u64 seed")?;
             Profile::Objects(seed)
         }
-        _ => return Err("usage: spark-replay [budgets | objects SEED]".into()),
+        _ => return Err("usage: spark-replay [cpu | budgets | objects SEED]".into()),
     };
     let tree = std::env::var_os("FOS_SOURCE_TREE").unwrap_or_else(|| "unbound".into());
     let tree = tree.to_str().ok_or("invalid FOS_SOURCE_TREE encoding")?;
@@ -35,6 +37,7 @@ fn main() -> Result<(), String> {
     }
     match profile {
         Profile::Spark => fos_lab::replay(&record, tree)?,
+        Profile::Cpu => fos_lab::cpu::replay(&record, tree)?,
         Profile::Budgets => fos_lab::replay_budgets(&record, tree)?,
         Profile::Objects(seed) => fos_lab::objects::replay(&record, tree, seed)?,
     }

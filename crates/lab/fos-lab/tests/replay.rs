@@ -19,6 +19,84 @@ fn replay_at(tree: &str, args: &[&str], record: &[u8]) -> std::process::Output {
 }
 
 #[test]
+fn cpu_corpus_replays_the_pinned_lost_wake_in_a_fresh_process() {
+    let record = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_fos-lab"))
+            .env("FOS_SOURCE_TREE", "unbound")
+            .arg("cpu")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let trace = record();
+    assert_eq!(trace, record());
+    let first = "cpu-v1 Simulated tree=unbound\n\
+                 case=lost-wake seed=0 schedule=010\n\
+                 step=0 tick=0 ready=3 cpu=0 Yield\n\
+                 step=1 tick=1 ready=3 cpu=1 Exit\n\
+                 step=2 tick=2 ready=1 cpu=0 Exit\n\
+                 end published=true waiter=lost-wake@2\n";
+    assert!(trace.starts_with(first));
+    assert!(
+        trace[first.len()..].starts_with(
+            &first[first.find("case=").unwrap()..]
+                .replace("case=lost-wake", "case=recheck")
+                .replace("lost-wake@2", "awake")
+        )
+    );
+    assert!(trace.contains(
+        "case=timers schedule=0110\n\
+                            step=0 tick=0 ready=3 cpu=0 SleepUntil(90)\n\
+                            step=1 tick=1 ready=2 cpu=1 SleepUntil(50)\n\
+                            step=2 tick=50 ready=2 cpu=1 Exit\n\
+                            step=3 tick=90 ready=1 cpu=0 Exit\n"
+    ));
+    assert_eq!(trace.matches("\nstep=").count(), 580);
+    assert_eq!(trace.matches("\ncase=four ").count(), 16);
+    assert_eq!(trace.matches("waiter=lost-wake@2").count(), 22);
+    assert_eq!(trace.matches("waiter=awake").count(), 106);
+    assert!(trace.ends_with("end cases=145 turns=580 lost=22\n"));
+    let replay = replay_process(&["cpu"], trace.as_bytes());
+    assert!(replay.status.success(), "{:?}", replay.stderr);
+    println!(
+        "row=cpu-v1 seed=0 schedule=010 lost-wake@2 recheck=awake cases=145 turns=580 lost=22"
+    );
+    for (mutated, location) in [
+        (trace.replacen("tree=unbound", "tree=other", 1), "line 1"),
+        (trace.replacen("seed=0", "seed=1", 1), "line 2"),
+        (
+            trace.replacen("schedule=010", "schedule=001", 1),
+            "line 2 decision 1",
+        ),
+        (
+            trace.replacen("tick=1 ready=3", "tick=1 ready=1", 1),
+            "line 4",
+        ),
+        (trace.replacen("lost-wake@2", "awake", 1), "line 6"),
+        (
+            trace.replacen("SleepUntil(90)", "SleepUntil(91)", 1),
+            "line 643",
+        ),
+        (trace.trim_end().to_owned(), "line 855"),
+        (format!("{trace}\n"), "line 856"),
+    ] {
+        let result = replay_process(&["cpu"], mutated.as_bytes());
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
+        let observed = String::from_utf8(result.stderr).unwrap();
+        println!(
+            "row=cpu-v1 expected={location} observed={}",
+            observed.trim()
+        );
+        assert_eq!(
+            observed.trim(),
+            format!("Error: \"cpu replay diverged at {location}\"")
+        );
+    }
+}
+
+#[test]
 fn budget_deadlines_and_cleanup_replay_across_processes() {
     let output = Command::new(env!("CARGO_BIN_EXE_fos-lab"))
         .env("FOS_SOURCE_TREE", "unbound")

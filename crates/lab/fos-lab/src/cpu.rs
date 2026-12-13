@@ -234,3 +234,192 @@ pub fn pair_schedule(mut seed: u64) -> [usize; 3] {
     order[(draw(&mut seed) % 3) as usize] = 1;
     order
 }
+
+/// Fixed LAB.02 regression corpus. All schedules use at most four CPUs.
+pub fn campaign(tree: &str) -> Result<fos_seam::Evidence<crate::Simulated, String>, String> {
+    corpus(tree, None).map(crate::simulated)
+}
+
+pub fn replay(record: &str, tree: &str) -> Result<(), String> {
+    corpus(tree, Some(record)).map(drop)
+}
+
+struct CpuTrace<'a> {
+    input: Option<std::str::SplitInclusive<'a, char>>,
+    output: String,
+    line: usize,
+    cases: usize,
+    turns: usize,
+}
+
+impl CpuTrace<'_> {
+    fn emit(&mut self, mut expected: String) -> Result<(), String> {
+        self.line += 1;
+        expected.push('\n');
+        if let Some(input) = &mut self.input {
+            if input.next() != Some(expected.as_str()) {
+                return Err(format!("cpu replay diverged at line {}", self.line));
+            }
+        } else {
+            self.output.push_str(&expected);
+        }
+        Ok(())
+    }
+
+    fn run(
+        &mut self,
+        case: &str,
+        count: usize,
+        order: &[usize],
+        work: impl Fn(&mut Cpu) -> Result<(), Stop> + Sync,
+    ) -> Result<Vec<Turn>, String> {
+        let digits: String = order
+            .iter()
+            .map(|id| char::from(b'0' + *id as u8))
+            .collect();
+        let prefix = format!("case={case} schedule=");
+        // Validate the entire recorded schedule against its seed before dispatch.
+        let schedule = if let Some(input) = &mut self.input {
+            self.line += 1;
+            let choices = input
+                .next()
+                .and_then(|s| s.strip_prefix(&prefix))
+                .and_then(|s| s.strip_suffix('\n'))
+                .ok_or_else(|| format!("cpu replay diverged at line {}", self.line))?;
+            if choices != digits {
+                let step = choices
+                    .bytes()
+                    .zip(digits.bytes())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                return Err(format!(
+                    "cpu replay diverged at line {} decision {step}",
+                    self.line
+                ));
+            }
+            choices.bytes().map(|b| usize::from(b - b'0')).collect()
+        } else {
+            self.emit(prefix + &digits)?;
+            order.to_vec()
+        };
+        let mut masks = Vec::new();
+        let turns = drive(
+            count,
+            |step, tick, ready| {
+                let mut mask = 0_u8;
+                for (id, due) in ready.iter().enumerate() {
+                    if due.is_some_and(|t| t <= tick) {
+                        mask |= 1 << id;
+                    }
+                }
+                masks.push(mask);
+                schedule.get(step).copied().ok_or(Stop::Incomplete)
+            },
+            work,
+        )
+        .map_err(|err| format!("{case} turn {}: {err:?}", masks.len().saturating_sub(1)))?;
+        if turns.len() != schedule.len() {
+            return Err(format!("{case} exited after {} turns", turns.len()));
+        }
+        self.cases += 1;
+        self.turns += turns.len();
+        for (step, (turn, ready)) in turns.iter().zip(masks).enumerate() {
+            let Turn {
+                cpu,
+                tick,
+                boundary,
+            } = turn;
+            self.emit(format!(
+                "step={step} tick={tick} ready={ready:x} cpu={cpu} {boundary:?}"
+            ))?;
+        }
+        Ok(turns)
+    }
+}
+
+fn corpus(tree: &str, record: Option<&str>) -> Result<String, String> {
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct WaitQueue {
+        ready: bool,
+        parked_at: Option<u64>,
+    }
+
+    crate::validate_tree(tree)?;
+    let mut trace = CpuTrace {
+        input: record.map(|r| r.split_inclusive('\n')),
+        output: String::new(),
+        line: 0,
+        cases: 0,
+        turns: 0,
+    };
+    trace.emit(format!("cpu-v1 Simulated tree={tree}"))?;
+    let mut losses = 0;
+    for seed in 0..64 {
+        let order = pair_schedule(seed);
+        for broken in [true, false] {
+            let queue = Mutex::new(WaitQueue::default());
+            let label = if broken { "lost-wake" } else { "recheck" };
+            trace.run(&format!("{label} seed={seed}"), 2, &order, |cpu| {
+                let lock = || queue.lock().map_err(|_| Stop::Disconnected);
+                if cpu.id() == 0 {
+                    // Preserve the stale observation across the real stack
+                    // suspension. Never carry the queue guard across it.
+                    let observed = lock()?.ready;
+                    cpu.yield_now()?;
+                    let mut q = lock()?;
+                    if !observed && (broken || !q.ready) {
+                        q.parked_at = Some(cpu.tick());
+                    }
+                } else {
+                    let mut q = lock()?;
+                    q.ready = true;
+                    q.parked_at = None;
+                }
+                Ok(())
+            })?;
+            let q = queue.into_inner().map_err(|_| "poisoned wait queue")?;
+            let expected = (broken && order == [0, 1, 0]).then_some(2);
+            if !q.ready || q.parked_at != expected {
+                return Err(format!(
+                    "{label} seed={seed} order={order:?} published={} expected={expected:?} parked={:?}",
+                    q.ready, q.parked_at
+                ));
+            }
+            let outcome = if let Some(at) = q.parked_at {
+                losses += 1;
+                format!("lost-wake@{at}")
+            } else {
+                "awake".to_owned()
+            };
+            trace.emit(format!("end published={} waiter={outcome}", q.ready))?;
+        }
+    }
+    trace.run("timers", 2, &[0, 1, 1, 0], |cpu| {
+        cpu.sleep_until([90, 50][cpu.id()])
+    })?;
+    for seed in 0..16 {
+        let work = |cpu: &mut Cpu| {
+            cpu.yield_now()?;
+            cpu.sleep_until(50 + cpu.id() as u64)
+        };
+        let turns = explore(4, seed, 12, work).map_err(|e| format!("four seed={seed}: {e:?}"))?;
+        let order: Vec<_> = turns.iter().map(|turn| turn.cpu).collect();
+        let replayed = trace.run(&format!("four seed={seed}"), 4, &order, work)?;
+        if let Some(step) = turns.iter().zip(replayed).position(|(a, b)| *a != b) {
+            return Err(format!("four seed={seed} changed at step {step}"));
+        }
+    }
+    if (trace.cases, trace.turns, losses) != (145, 580, 22) {
+        return Err("incomplete CPU corpus or missing seeded failures".into());
+    }
+    trace.emit(format!(
+        "end cases={} turns={} lost={losses}",
+        trace.cases, trace.turns
+    ))?;
+    if trace.input.is_some_and(|mut lines| lines.next().is_some()) {
+        return Err(format!("cpu replay diverged at line {}", trace.line + 1));
+    }
+    Ok(trace.output)
+}

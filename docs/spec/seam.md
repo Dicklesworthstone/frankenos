@@ -65,6 +65,16 @@ Run one generic client against a seeded in-memory backend and against the host o
 5. Exchange one 16-byte request and reply per endpoint. A refused call leaves the endpoint usable. Once sent, consume the endpoint even if the reply is lost or malformed. Return Unknown on an ambiguous exchange and reject a second dispatch. On the host use a connected Unix datagram pair with a deadline. In the lab inject reply loss after execution.
 6. Cancel before each operation, including sync and poll. Refuse oversized requests before any effect. Check unchanged destinations and compare subsequent state. No real host operation can contribute Simulated or Native evidence.
 
+For LAB.02, `cpu-v1` runs the existing cooperative CPU corpus through fresh processes.
+For seeds 0 through 63 run the waiter and publisher with and without the readiness
+recheck. Only order 010 may strand the faulty waiter, at step 2. Seed 0 must reproduce
+that order. Next run the two timers at ticks 90 and 50, then the four-CPU yield and
+sleep workload for seeds 0 through 15. Record the source tree, seed, ordered choices,
+pre-dispatch runnable mask (bit N for CPU N), virtual tick, boundary and terminal
+state. Require all 145 cases and 580 turns, the 22 seeded failures, and no loss with
+the recheck. Replay the recorded choices in a fresh process. Reject a changed decision,
+missing turn or extra byte at the first differing line.
+
 The six object schedules, cooperative CPU tests and service vectors have distinct denominators. None substitutes for a Nucleus comparison.
 
 ## Open questions

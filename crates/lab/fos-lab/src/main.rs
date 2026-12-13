@@ -8,6 +8,7 @@ fn main() -> Result<(), String> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let trace = match args.as_slice() {
         [] => fos_lab::campaign(tree)?,
+        [cmd] if cmd == "cpu" => fos_lab::cpu::campaign(tree)?,
         [cmd] if cmd == "budgets" => fos_lab::budget_campaign(tree)?,
         [cmd, flag] if cmd == "budgets" && flag == "--leak" => fos_lab::budget_leak(tree)?,
         [cmd] if cmd == "objects" => fos_lab::objects::campaign(tree, None)?,
@@ -18,7 +19,7 @@ fn main() -> Result<(), String> {
                 .ok_or("expected a u64 seed")?;
             fos_lab::objects::campaign(tree, Some(seed))?
         }
-        _ => return Err("usage: fos-lab [budgets [--leak] | objects [SEED]]".into()),
+        _ => return Err("usage: fos-lab [cpu | budgets [--leak] | objects [SEED]]".into()),
     };
     io::stdout()
         .lock()

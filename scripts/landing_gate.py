@@ -125,6 +125,7 @@ CASES = {
         "leaked_guards_stop_at_the_first_return_boundary",
     ],
     "replay": [
+        "cpu_corpus_replays_the_pinned_lost_wake_in_a_fresh_process",
         "replay_rejects_reassigned_or_prematurely_refunded_scheduler_tickets",
         "replay_rejects_forged_service_results_and_recovered_bytes",
         "replay_rejects_a_balanced_traffic_charge_at_the_first_changed_step",
