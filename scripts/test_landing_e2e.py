@@ -5,6 +5,8 @@ python3 -B scripts/test_landing_e2e.py REPORT with the same HEAD/index.
 Requires Python 3.11+, Git, Bash and offline Cargo metadata. Each invocation
 retains its private controls and events in the scratch directory. No worker
 or service is left running. A success here qualifies only the runner.
+Controls that need a positive receipt report unrun if the original verifier
+could not establish it. The original tree and every expected case stay fixed.
 """
 import copy
 import hashlib
@@ -32,6 +34,19 @@ CASES = {
     "interrupted": (1, "malformed receipt JSON"),
     "spliced": (1, "stale receipt"),
     "forged": (1, "stale receipt"),
+}
+
+# A mutation must change an observed result. For example, changing the worker
+# name in an admission refusal cannot exercise the source-identity check.
+BASELINES = {
+    "unavailable": ("check",),
+    "timeout": ("cargo-test",),
+    "failure-before-timeout": ("runner-controls",),
+    "empty": ("runner-controls",),
+    "missing": ("security-spec",),
+    "mixed": ("runner-controls", "check", "cargo-test"),
+    "wrong-worker": ("check",),
+    "forged": ("cargo-test",),
 }
 
 
@@ -109,36 +124,55 @@ def campaign(path):
                              stderr=subprocess.STDOUT, timeout=30)
     gate.require(failure.returncode == 1 and "AssertionError" in failure.stdout
                  and canary in failure.stdout, "negative control did not execute")
-    failed, seen = [], set()
+    gate.require(CASES and next(iter(CASES)) == "original", "missing original control")
+    failed, passed, seen = [], set(), set()
+    baseline = set()
     with (directory / "events.jsonl").open("x") as events:
         for step, (name, (expected, diagnostic)) in enumerate(CASES.items(), 1):
             started = time.monotonic()
-            folder = directory / name
-            folder.mkdir()
-            data = variant(name, report, failure, canary)
-            gate.require(canary not in data, "unredacted fixture")
-            candidate = folder / path.name
-            candidate.write_text(data)
-            result = subprocess.run([*command, "--verify", str(candidate)], cwd=gate.ROOT,
-                                    capture_output=True, text=True, timeout=180)
-            output = result.stdout + result.stderr
-            gate.require(canary not in output, "unredacted diagnostic")
-            valid = result.returncode == expected and diagnostic in output
-            if name == "mixed":
-                valid &= "did not run  check" in output and "passed  cargo-test" in output
-            if not valid:
-                failed.append(name)
             gate.require(name in CASES and name not in seen, "duplicate or foreign event")
             seen.add(name)
+            absent = [target for target in BASELINES.get(name, ()) if target not in baseline]
+            observed, fixture, state = None, None, "unrun"
+            if absent:
+                diagnostic = "missing baseline: " + ", ".join(absent)
+            else:
+                folder = directory / name
+                folder.mkdir()
+                data = variant(name, report, failure, canary)
+                gate.require(canary not in data, "unredacted fixture")
+                fixture = hashlib.sha256(data.encode()).hexdigest()
+                candidate = folder / path.name
+                candidate.write_text(data)
+                result = subprocess.run([*command, "--verify", str(candidate)], cwd=gate.ROOT,
+                                        capture_output=True, text=True, timeout=180)
+                output = result.stdout + result.stderr
+                gate.require(canary not in output, "unredacted diagnostic")
+                observed = result.returncode
+                valid = observed == expected and diagnostic in output
+                if name == "mixed":
+                    valid &= "did not run  check" in output and "passed  cargo-test" in output
+                state = "matched" if valid else "diverged"
+                if name == "original" and observed == expected:
+                    # Use the exported verifier's judgement, never the raw tool exits.
+                    lines = result.stdout.splitlines()
+                    baseline = {line.removeprefix("passed  ") for line in lines
+                                if line.startswith("passed  ")}
+                    if "did not run  cargo-test" in lines:
+                        state, diagnostic = "unrun", "missing baseline: cargo-test"
+            if state == "diverged":
+                failed.append(name)
+            elif state == "matched":
+                passed.add(name)
             event = dict(run=run, attempt=directory.name, case=name, step=step,
-                         tree=manifest["tree"], fixture=hashlib.sha256(data.encode()).hexdigest(),
-                         expected=expected, observed=result.returncode, reason=diagnostic,
-                         matched=valid, elapsed_ms=round((time.monotonic() - started) * 1000),
+                         tree=manifest["tree"], fixture=fixture, state=state,
+                         expected=expected, observed=observed, reason=diagnostic,
+                         matched=state == "matched", elapsed_ms=round((time.monotonic() - started) * 1000),
                          first_divergence=failed[0] if failed else None)
             print(json.dumps(event), file=events, flush=True)
-            print(name, result.returncode, "matched" if valid else "diverged", flush=True)
-    missing = sorted(set(CASES) - seen)
-    print(json.dumps(dict(expected=len(CASES), passed=len(seen) - len(failed),
+            print(name, observed, state, flush=True)
+    missing = sorted(set(CASES) - passed - set(failed))
+    print(json.dumps(dict(expected=len(CASES), passed=len(passed),
                           failed=failed, unrun=missing)))
     return 1 if failed else 2 if missing else 0
 
