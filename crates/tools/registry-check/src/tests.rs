@@ -108,6 +108,52 @@ fn expect(case: &str, rows: Observations<'_>, group: Group, row: usize, reason: 
 }
 
 #[test]
+fn live_cargo_edges_follow_the_scaffold_policy() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let output = std::process::Command::new("python3")
+        .args(["-IB", "scripts/cargo_inventory.py", "--scaffold-edges"])
+        .current_dir(root)
+        .output()
+        .expect("launch the locked Cargo inventory");
+    assert!(
+        output.status.success(),
+        "Cargo inventory failed: {}",
+        output.status
+    );
+    let text = std::str::from_utf8(&output.stdout).expect("UTF-8 Cargo edges");
+    let mut edges = Vec::new();
+    for line in text.lines() {
+        let mut fields = line.split('\t');
+        let (Some(from), Some(to), Some(kind), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            panic!("malformed Cargo edge");
+        };
+        edges.push(Edge { from, to, kind });
+    }
+    assert!(!edges.is_empty(), "empty workspace observation");
+    let observed = Observations {
+        edges: &edges,
+        ..scaffold()
+    };
+    assert_eq!(check_scaffold(&requirements(), &observed), Ok(()));
+    eprintln!("fixture=G0 case=cargo-edges observed={}", edges.len());
+
+    // The target list alone cannot catch a new dependency on an existing crate.
+    edges.push(edge("fos-reference", "fos-seam", "build"));
+    expect(
+        "cargo-reference-build",
+        Observations {
+            edges: &edges,
+            ..scaffold()
+        },
+        Edges,
+        edges.len(),
+        ForbiddenEdge,
+    );
+}
+
+#[test]
 fn accepts_the_safe_scaffold_including_the_hosted_test_edge() {
     let rows = scaffold();
     assert_eq!(check_scaffold(&requirements(), &rows), Ok(()));

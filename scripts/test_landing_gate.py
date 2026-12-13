@@ -3,9 +3,30 @@ import copy
 import hashlib
 import itertools
 import json
+import subprocess
 import unittest
 
+import cargo_inventory as cargo
 import landing_gate as gate
+
+
+def source_graph(edges):
+    # Same name and version, independent Cargo IDs. IDs and aliases carry
+    # no information about which package implements the runtime or codec.
+    registry = "registry+https://example.invalid/index"
+    fork = "git+https://example.invalid/fork#0123456789abcdef"
+    packages = [dict(id=key, name=name, source=source, version="1.0.0")
+                for key, name, source in [
+                    ("a", "consumer", registry), ("b", "asupersync", registry),
+                    ("c", "asupersync", fork), ("d", "raptorq", registry),
+                    ("e", "raptorq", fork), ("f", "bridge", registry)]]
+    nodes = []
+    for package in packages:
+        deps = [dict(name=alias, pkg=child, dep_kinds=[dict(kind=kind, target=None)])
+                for parent, alias, child, kind in edges if parent == package["id"]]
+        nodes.append(dict(id=package["id"], features=["default", "other_member"],
+                          deps=deps, dependencies=[d["pkg"] for d in deps]))
+    return dict(version=1, packages=packages, resolve=dict(nodes=nodes), workspace_members=["a"])
 
 
 class Landing(unittest.TestCase):
@@ -72,7 +93,8 @@ class Landing(unittest.TestCase):
         self.assertEqual(fixture["embedding"], "Static")
         cases = fixture["cases"]
         self.assertIn("tests::each_due_model_requires_its_own_owner", cases)
-        self.assertGreaterEqual(len(cases), 11)
+        self.assertIn("tests::live_cargo_edges_follow_the_scaffold_policy", cases)
+        self.assertGreaterEqual(len(cases), 12)
         log = self.log.replace("tests/controls.rs (target/controls-abcd)",
                                "unittests src/lib.rs (target/registry_check-abcd)")
         log = log.replace("test refuse ... ok\n", "".join(f"test {c} ... ok\n" for c in cases))
@@ -115,6 +137,105 @@ class Landing(unittest.TestCase):
                 seam["targets"][0]["doctest"] = False
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, "Cargo target"):
                 gate.inventory(data)
+
+    def test_live_edges_include_optional_build_declarations_despite_aliases(self):
+        data = cargo.metadata(gate.ROOT / "Cargo.toml")
+        expected = [("fos-lab", "fos-reference", "normal"), ("fos-lab", "fos-seam", "normal"),
+                    ("fos-seam-hosted", "fos-lab", "dev"), ("fos-seam-hosted", "fos-seam", "normal")]
+        self.assertEqual(cargo.scaffold_edges(data), expected)
+        packages = {p["name"]: p for p in data["packages"]}
+        seam = next(d for d in packages["fos-lab"]["dependencies"] if d["name"] == "fos-seam")
+        packages["fos-reference"]["dependencies"].append(
+            dict(seam, rename="helper", kind="build", optional=True))
+        self.assertEqual(len(gate.inventory(data)), 19)
+        self.assertEqual(cargo.scaffold_edges(data),
+                         sorted(expected + [("fos-reference", "fos-seam", "build")]))
+
+    def test_cargo_refuses_foreign_and_incomplete_edges(self):
+        metadata = cargo.metadata(gate.ROOT / "Cargo.toml")
+        with self.assertRaises(ValueError):
+            cargo.unique([("resolve", None), ("resolve", metadata["resolve"])])
+        for fault in ("source", "path", "kind", "alias", "package", "missing", "extra", "node"):
+            data = copy.deepcopy(metadata)
+            lab = next(p for p in data["packages"] if p["name"] == "fos-lab")
+            node = next(n for n in data["resolve"]["nodes"] if n["id"] == lab["id"])
+            dep = lab["dependencies"][0]
+            if fault == "source":
+                dep["source"] = "registry+https://example.invalid/index"
+            elif fault == "path":
+                dep["path"] = str(gate.ROOT / "foreign" / dep["name"])
+            elif fault == "kind":
+                node["deps"][0]["dep_kinds"] = []
+            elif fault == "alias":
+                dep["name"] = "fos-lab"
+            elif fault == "package":
+                lab["source"] = "git+https://example.invalid/lab"
+            elif fault == "missing":
+                node["deps"], node["dependencies"] = [], []
+            elif fault == "extra":
+                lab["dependencies"] = []
+            else:
+                data["resolve"]["nodes"].append(node)
+            with self.subTest(fault=fault), self.assertRaises(ValueError):
+                cargo.scaffold_edges(data)
+
+    def test_selected_tree_excludes_dev_build_and_unrelated_features(self):
+        data = source_graph([("a", "runtime", "b", None), ("a", "bridge", "f", None),
+                             ("f", "also_runtime", "b", None), ("a", "codec", "d", "dev"),
+                             ("a", "compiler", "c", "build")])
+        tree = ("0\tconsumer v1.0.0\tdefault\n1\tasupersync v1.0.0\t\n"
+                "1\tbridge v1.0.0\t\n2\tasupersync v1.0.0\t (*)\n")
+        report = cargo.inventory(data, "consumer", tree)
+        self.assertEqual(report["normal_packages"], 3)
+        self.assertEqual(report["consumer"]["features"], ["default"])
+        self.assertEqual(len(report["runtimes"]), 1)
+        self.assertEqual(report["runtimes"][0]["features"], [])
+        self.assertEqual(report["runtimes"][0]["route"], ["consumer", "runtime"])
+        self.assertEqual(report["external_codecs"], [])
+        self.assertEqual(report["conflicts"], [])
+        for bad in ("", tree + "1\traptorq v1.0.0\t", tree + "4\tbridge v1.0.0\t",
+                    tree.replace("default", "undeclared"),
+                    tree.replace(" (*)", "other_member (*)"), tree.replace("bridge", "missing")):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                cargo.inventory(data, "consumer", bad)
+
+    def test_duplicate_runtime_and_codec_sources_are_independent(self):
+        root = "0\tconsumer v1.0.0\t\n"
+        for name, first, second, reason, field in (
+                ("asupersync", "b", "c", "multiple_asupersync_packages", "runtimes"),
+                ("raptorq", "d", "e", "multiple_raptorq_sources", "external_codecs")):
+            data = source_graph([("a", "original", first, None), ("a", "renamed", second, None)])
+            tree = root + f"1\t{name} v1.0.0\t\n"
+            self.assertEqual(cargo.inventory(data, "consumer", tree)["conflicts"], [])
+            tree += f"1\t{name} v1.0.0 (https://example.invalid/fork#01234567)\t\n"
+            report = cargo.inventory(data, "consumer", tree)
+            self.assertEqual(report["conflicts"], [reason])
+            self.assertEqual(len({row["source_sha256"] for row in report[field]}), 2)
+            self.assertNotIn("example.invalid", json.dumps(report))
+            data["packages"].reverse()
+            data["resolve"]["nodes"].reverse()
+            self.assertEqual(cargo.inventory(data, "consumer", tree), report)
+        data = source_graph([("a", "runtime", "b", None), ("b", "external", "d", None)])
+        tree = root + "1\tasupersync v1.0.0\t\n2\traptorq v1.0.0\t"
+        self.assertEqual(cargo.inventory(data, "consumer", tree)["conflicts"],
+                         ["multiple_raptorq_sources"])
+
+    def test_inventory_cli_reads_a_locked_consumer_and_redacts_failures(self):
+        for name, code in [("fos-lab", 0), ("unknown-consumer", 2), ("--invalid-option", 2)]:
+            result = subprocess.run(["python3", "-IB", "scripts/cargo_inventory.py",
+                                     "--manifest-path", "Cargo.toml", "--target",
+                                     "x86_64-unknown-linux-gnu", "--package", name],
+                                    cwd=gate.ROOT, capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, code)
+            self.assertEqual(result.stderr, "")
+            self.assertNotIn(str(gate.ROOT), result.stdout)
+            self.assertNotIn("--invalid-option", result.stdout)
+            report = gate.decode(result.stdout)
+            self.assertEqual(report["status"], "observed" if code == 0 else "unavailable")
+            if code == 0:
+                self.assertEqual(report["normal_packages"], 3)
+                self.assertEqual(report["lock_sha256"], gate.sha(gate.ROOT / "Cargo.lock"))
+                self.assertEqual(report["runtimes"], [])
 
     def test_second_binary_and_swapped_case_cannot_supply_a_pass(self):
         first = self.log.split("[RCH]")[0]

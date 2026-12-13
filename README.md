@@ -491,6 +491,15 @@ At G4 the default FrankenGit path must handle a whole developer workflow from cl
 
 [`constellation.lock`](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#323-constellationlock-and-suite-convergence) pins the admitted revisions. Each image must converge on a single asupersync line and RaptorQ source (UCR-19). A crate declaring `no_std` still has to qualify for its role. If QUIC is blocked and direct UDP is unqualified, ATP requires a qualified encrypted path for network transfer or returns a typed refusal.
 
+**Check a consumer today.** The [development check](docs/spec/registries.md) reads the locked workspace's direct dependencies during the Rust tests. To inspect a single consumer's runtime and codec sources, run the offline probe against a checkout with its Cargo cache populated. For example, compare these two profiles of a sibling `beads_rust` checkout.
+
+```sh
+python3 -IB scripts/cargo_inventory.py --manifest-path ../beads_rust/Cargo.toml --package beads_rust --target x86_64-unknown-linux-gnu
+python3 -IB scripts/cargo_inventory.py --manifest-path ../beads_rust/Cargo.toml --package beads_rust --target x86_64-unknown-linux-gnu --features mcp
+```
+
+The JSON lists the selected features and a dependency route to each runtime and external codec. Exit 1 flags a conflict. Exit 2 means the inventory was unavailable. Exit 0 means no conflict was observed in that profile. Image qualification still requires linked artifacts and suite pins.
+
 **Transport and models.** Use asupersync's existing TLS provider hooks, HTTP/1.1, HTTP/2, HTTP/3 and SSE clients. Require a pure-Rust TLS path without `ring` at G2. G2 requires trusted wall time and interoperability between FrankenOS peers. Public HTTP/3 mediation qualifies at G4. ATP and the mesh converge on `ManagedQuicEndpoint` with multi-peer routing and validated roaming. The plan targets hybrid post-quantum key exchange for TLS, QUIC and SSH. SSH signing requires verified session binding or termination at the broker. [Transport design, §13.8](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#138-tls-and-quic)
 
 A declared, authorized model request is R1 for both direct and service-selected routing. Versioned provider profiles admit streaming, reasoning and bounded caching while rejecting stored response chains, server tools and external connectors. Where supported the adapter forces `store: false`. A local-only mission always stays local.

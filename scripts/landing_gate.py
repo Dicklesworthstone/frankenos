@@ -26,13 +26,13 @@ TARGETS = {
     "services": ("lab/fos-seam-hosted/tests/services.rs", 8, "Hosted+Simulated"),
     "Evidence": ("lab/fos-seam/src/lib.rs", 2, "CompileFail"),
     "Hosted": ("lab/fos-seam-hosted/src/lib.rs", 3, "CompileFail"),
-    "registry-check": ("tools/registry-check/src/tests.rs", 11, "Static"),
+    "registry-check": ("tools/registry-check/src/tests.rs", 12, "Static"),
     "graft": ("tools/registry-check/tests/graft.rs", 4, "Hosted"),
 }
 LIBRARIES = {name for name, (path, _, kind) in TARGETS.items()
              if "/src/" in path and kind != "CompileFail"}
 PYTHON_SUITES = {
-    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 16),
+    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 21),
     "security-spec": ("scripts/test_security_spec.py", "SecuritySpec", 5),
     "graft-spec": ("scripts/test_graft_spec.py", "GraftSpec", 4),
 }
@@ -172,6 +172,7 @@ CASES = {
         "malformed_datagrams_never_count_as_success_or_allow_a_retry",
     ],
     "registry-check": [
+        "tests::live_cargo_edges_follow_the_scaffold_policy",
         "tests::accepts_the_safe_scaffold_including_the_hosted_test_edge",
         "tests::unsafe_binary_cannot_borrow_its_library_policy",
         "tests::missing_and_retyped_targets_fail_closed",
