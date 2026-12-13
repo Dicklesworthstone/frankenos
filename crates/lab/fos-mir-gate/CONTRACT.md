@@ -38,10 +38,19 @@ inspect post-expansion unsafe diagnostics and typed built MIR bodies.
   monomorphized transitive allocations beneath declared IRQ entries; fails
   closed on unresolved opaque edges (FFI, indirect calls, inline assembly)
   unless explicitly summarized; detects nested and callback lock-order
-  inversions and leaked lock guards across normal and error paths; hashes
-  source, normalized MIR, configuration, compiler version, dependency digest,
-  and proof-input digest into a deterministic SHA-256 receipt invalidated on
-  any change.
+  inversions and leaked lock guards across normal and error paths; exports
+  deterministic conservative conflict ranges (`--export-conflicts`, widening
+  unresolved branch/call aliases to `*` and runtime-dependent orderings to
+  `Opaque`). An operation with different success and failure orders also
+  requires `Opaque` in the single-order trace format. Export typed memory
+  and synchronization trace events with `--export-trace`
+  for `LAB.02` DPOR and `LAB.10` weak-memory checks (G1: `fos-zw9`, `fos-1w3`),
+  failing closed at the earliest divergence when exported traces disagree with
+  independent annotations (`--expected-annotations`);
+  hashes source, normalized MIR, configuration, compiler version, dependency
+  digest, proof-input digest, conflict ranges, and trace events into a
+  deterministic SHA-256 receipt invalidated on any change. G2 bounded GenMC
+  harness emission remains deferred to G2.
 
 ## Error, cancellation, and restart behavior
 
@@ -51,6 +60,9 @@ inspect post-expansion unsafe diagnostics and typed built MIR bodies.
   echoing raw untrusted source lines.
 - Exit `2`: missing/unreadable inputs, missing compiler, or compilation failure
   preventing MIR extraction (`did not run` / unavailable).
+- Exports and receipts require fresh output paths. Never truncate an input,
+  a prior result or another requested export. A write error prevents a pass
+  and preserves the failure verdict if analysis already found a defect.
 - Stateless per invocation; interrupted runs leave no persistent repository
   state and can be replayed cleanly from the same inputs.
 

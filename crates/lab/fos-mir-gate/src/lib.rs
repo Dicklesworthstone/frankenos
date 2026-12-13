@@ -19,7 +19,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use analysis::{AnalysisInput, AnalysisReport, run_analysis};
 use ledger::{
-    PolicyInputs, parse_opaque_summaries_tsv, parse_unsafe_crates_toml, parse_unsafe_ledger_toml,
+    PolicyInputs, parse_opaque_summaries_tsv, parse_trace_annotations_tsv,
+    parse_unsafe_crates_toml, parse_unsafe_ledger_toml,
 };
 use mir::{MirFunction, parse_mir_file, parse_unsafe_diagnostics};
 
@@ -36,6 +37,7 @@ pub struct GateConfig {
     pub unsafe_crates_path: Option<PathBuf>,
     pub unsafe_ledger_path: Option<PathBuf>,
     pub summaries_tsv_path: Option<PathBuf>,
+    pub expected_annotations_path: Option<PathBuf>,
     pub irq_entries: Vec<String>,
     pub compiler_tag: String,
     pub deps_digest: String,
@@ -55,6 +57,7 @@ impl Default for GateConfig {
             unsafe_crates_path: None,
             unsafe_ledger_path: None,
             summaries_tsv_path: None,
+            expected_annotations_path: None,
             irq_entries: Vec::new(),
             compiler_tag: "pinned".to_owned(),
             deps_digest: "none".to_owned(),
@@ -141,6 +144,19 @@ pub fn verify_source(config: &GateConfig) -> Result<AnalysisReport, GateUnavaila
                 reason: "InvalidOpaqueSummaries".to_owned(),
             })?;
         registry_bytes.push(("summaries.tsv".to_owned(), raw.into_bytes()));
+    }
+
+    if let Some(ref ann_path) = config.expected_annotations_path {
+        let raw = fs::read_to_string(ann_path).map_err(|_| GateUnavailable {
+            reason: "MissingAnnotations".to_owned(),
+        })?;
+        policy.expected_annotations =
+            Some(
+                parse_trace_annotations_tsv(&raw).map_err(|_| GateUnavailable {
+                    reason: "InvalidAnnotations".to_owned(),
+                })?,
+            );
+        registry_bytes.push(("annotations.tsv".to_owned(), raw.into_bytes()));
     }
 
     let compiler_version = query_compiler_version(&config.rustc_bin)?;

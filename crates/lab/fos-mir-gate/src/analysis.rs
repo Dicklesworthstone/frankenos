@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use crate::ledger::{OpaqueKind, OpaqueSummary, PolicyInputs};
+use crate::ledger::{AccessKind, OpaqueKind, OpaqueSummary, PolicyInputs, TraceAnnotation};
 use crate::mir::{
     CallArg, CallTarget, GenericArg, MirFunction, MirStmt, MirTerminator, Span, UnsafeDiagnostic,
     strip_generics,
@@ -27,6 +27,7 @@ pub enum Rule {
     UnresolvedOpaqueEdge,
     LockOrderInversion,
     LockNotReleased,
+    TraceAnnotationMismatch,
     StaleReceipt,
 }
 
@@ -39,6 +40,7 @@ impl fmt::Display for Rule {
             Self::UnresolvedOpaqueEdge => "UNRESOLVED_OPAQUE_EDGE",
             Self::LockOrderInversion => "LOCK_ORDER_INVERSION",
             Self::LockNotReleased => "LOCK_NOT_RELEASED",
+            Self::TraceAnnotationMismatch => "TRACE_MISMATCH",
             Self::StaleReceipt => "STALE_RECEIPT",
         })
     }
@@ -87,6 +89,64 @@ pub struct AnalysisInput {
     pub expected_receipt: Option<String>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct ConflictRange {
+    pub func: String,
+    pub bb: usize,
+    pub span: String,
+    pub kind: String,
+    pub ordering: String,
+    pub access: AccessKind,
+    pub region: String,
+    pub conservative: bool,
+}
+
+impl ConflictRange {
+    pub fn to_json_line(&self) -> String {
+        format!(
+            "{{\"access\":\"{}\",\"bb\":{},\"conservative\":{},\"func\":\"{}\",\"kind\":\"{}\",\"ordering\":\"{}\",\"region\":\"{}\",\"span\":\"{}\"}}",
+            self.access,
+            self.bb,
+            self.conservative,
+            json_escape(&self.func),
+            json_escape(&self.kind),
+            json_escape(&self.ordering),
+            json_escape(&self.region),
+            json_escape(&self.span),
+        )
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct TraceEvent {
+    pub seq: usize,
+    pub func: String,
+    pub bb: usize,
+    pub span: String,
+    pub kind: String,
+    pub ordering: String,
+    pub access: AccessKind,
+    pub region: String,
+    pub conservative: bool,
+}
+
+impl TraceEvent {
+    pub fn to_json_line(&self) -> String {
+        format!(
+            "{{\"access\":\"{}\",\"bb\":{},\"conservative\":{},\"func\":\"{}\",\"kind\":\"{}\",\"ordering\":\"{}\",\"region\":\"{}\",\"seq\":{},\"span\":\"{}\"}}",
+            self.access,
+            self.bb,
+            self.conservative,
+            json_escape(&self.func),
+            json_escape(&self.kind),
+            json_escape(&self.ordering),
+            json_escape(&self.region),
+            self.seq,
+            json_escape(&self.span),
+        )
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AnalysisReport {
     pub target: String,
@@ -94,6 +154,8 @@ pub struct AnalysisReport {
     pub unsafe_sites: usize,
     pub lock_edges: usize,
     pub yield_points: usize,
+    pub conflict_ranges: Vec<ConflictRange>,
+    pub trace_events: Vec<TraceEvent>,
     pub receipt: String,
     pub findings: Vec<Finding>,
 }
@@ -105,8 +167,14 @@ impl AnalysisReport {
 
     pub fn summary_line(&self) -> String {
         format!(
-            "fos-mir-gate status=passed functions={} unsafe_sites={} lock_edges={} yield_points={} receipt={}",
-            self.functions, self.unsafe_sites, self.lock_edges, self.yield_points, self.receipt
+            "fos-mir-gate status=passed functions={} unsafe_sites={} lock_edges={} yield_points={} conflict_ranges={} trace_events={} receipt={}",
+            self.functions,
+            self.unsafe_sites,
+            self.lock_edges,
+            self.yield_points,
+            self.conflict_ranges.len(),
+            self.trace_events.len(),
+            self.receipt
         )
     }
 }
@@ -130,7 +198,20 @@ fn safe_ident(raw: &str) -> String {
         if ch.is_ascii_alphanumeric()
             || matches!(
                 ch,
-                '_' | '-' | ':' | '.' | '/' | '<' | '>' | '@' | '#' | '{' | '}' | '!' | '(' | ')'
+                '_' | '-'
+                    | ':'
+                    | '.'
+                    | '/'
+                    | '<'
+                    | '>'
+                    | '@'
+                    | '#'
+                    | '{'
+                    | '}'
+                    | '!'
+                    | '('
+                    | ')'
+                    | '*'
             )
         {
             out.push(ch);
@@ -282,8 +363,15 @@ pub fn run_analysis(
     // 4. MIR yield-point census (call terminators + loop back-edges, §32.2).
     let yield_points = count_yield_points(functions);
 
-    // 5. Deterministic SHA-256 receipt over source, normalized MIR, config, compiler, registries, deps, proof inputs.
-    let receipt = compute_receipt(input, functions);
+    // 5. GOV.09 G1 conservative conflict ranges & typed trace events (fos-zw9, fos-1w3).
+    let (conflict_ranges, trace_events) =
+        extract_memory_and_sync_events(functions, policy, &closure_map);
+    if let Some(ref expected_annotations) = policy.expected_annotations {
+        compare_trace_with_annotations(&target, &trace_events, expected_annotations, &mut findings);
+    }
+
+    // 6. Deterministic SHA-256 receipt over source, normalized MIR, config, compiler, registries, deps, proof inputs, conflict ranges, and trace events.
+    let receipt = compute_receipt(input, functions, &conflict_ranges, &trace_events);
     if let Some(ref expected) = input.expected_receipt
         && expected != &receipt
     {
@@ -308,6 +396,8 @@ pub fn run_analysis(
         unsafe_sites: ledgered_unsafe_count,
         lock_edges: unique_lock_edges.len(),
         yield_points,
+        conflict_ranges,
+        trace_events,
         receipt,
         findings: findings.into_iter().collect(),
     }
@@ -1389,7 +1479,626 @@ fn count_yield_points(functions: &[MirFunction]) -> usize {
     count
 }
 
-fn compute_receipt(input: &AnalysisInput, functions: &[MirFunction]) -> String {
+fn json_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push('?'),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum LocalOrigin {
+    Param(usize),
+    Ambiguous,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum OrderingState {
+    Known(String),
+    Ambiguous,
+}
+
+fn join_origin(map: &mut BTreeMap<usize, LocalOrigin>, dst: usize, incoming: LocalOrigin) -> bool {
+    match map.get(&dst) {
+        None => {
+            map.insert(dst, incoming);
+            true
+        }
+        Some(existing) if *existing == incoming => false,
+        Some(LocalOrigin::Ambiguous) => false,
+        Some(_) => {
+            map.insert(dst, LocalOrigin::Ambiguous);
+            true
+        }
+    }
+}
+
+fn join_ordering(
+    map: &mut BTreeMap<usize, OrderingState>,
+    dst: usize,
+    incoming: OrderingState,
+) -> bool {
+    match map.get(&dst) {
+        None => {
+            map.insert(dst, incoming);
+            true
+        }
+        Some(existing) if *existing == incoming => false,
+        Some(OrderingState::Ambiguous) => false,
+        Some(_) => {
+            map.insert(dst, OrderingState::Ambiguous);
+            true
+        }
+    }
+}
+
+fn compute_conservative_origins_and_orderings(
+    f: &MirFunction,
+) -> (BTreeMap<usize, LocalOrigin>, BTreeMap<usize, OrderingState>) {
+    let mut local_origins: BTreeMap<usize, LocalOrigin> = BTreeMap::new();
+    let mut local_orderings: BTreeMap<usize, OrderingState> = BTreeMap::new();
+    for &param in &f.param_locals {
+        local_origins.insert(param, LocalOrigin::Param(param));
+        if f.local_types
+            .get(&param)
+            .is_some_and(|ty| ty.contains("Ordering"))
+        {
+            local_orderings.insert(param, OrderingState::Ambiguous);
+        }
+    }
+
+    for _ in 0..8 {
+        let mut changed = false;
+        for bb in f.blocks.values() {
+            if bb.is_cleanup {
+                continue;
+            }
+            for stmt in &bb.stmts {
+                match stmt {
+                    MirStmt::AssignOrdering { dst, ordering, .. } => {
+                        changed |= join_ordering(
+                            &mut local_orderings,
+                            *dst,
+                            OrderingState::Known(ordering.clone()),
+                        );
+                    }
+                    MirStmt::AssignRef { dst, src, .. } => {
+                        let incoming = local_origins
+                            .get(src)
+                            .cloned()
+                            .unwrap_or(LocalOrigin::Ambiguous);
+                        changed |= join_origin(&mut local_origins, *dst, incoming);
+                    }
+                    MirStmt::Move { dst, src, .. } | MirStmt::Copy { dst, src, .. } => {
+                        let incoming = local_origins
+                            .get(src)
+                            .cloned()
+                            .unwrap_or(LocalOrigin::Ambiguous);
+                        changed |= join_origin(&mut local_origins, *dst, incoming);
+                        if f.local_types
+                            .get(dst)
+                            .is_some_and(|ty| ty.contains("Ordering"))
+                        {
+                            let ord = local_orderings
+                                .get(src)
+                                .cloned()
+                                .unwrap_or(OrderingState::Ambiguous);
+                            changed |= join_ordering(&mut local_orderings, *dst, ord);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let MirTerminator::Call {
+                dst: Some(dst_id), ..
+            } = &bb.terminator
+            {
+                changed |= join_origin(&mut local_origins, *dst_id, LocalOrigin::Ambiguous);
+                if f.local_types
+                    .get(dst_id)
+                    .is_some_and(|ty| ty.contains("Ordering"))
+                {
+                    changed |=
+                        join_ordering(&mut local_orderings, *dst_id, OrderingState::Ambiguous);
+                }
+            }
+        }
+        if !changed {
+            return (local_origins, local_orderings);
+        }
+    }
+
+    // A late join can still invalidate a known parameter or ordering. If
+    // propagation exhausted its budget, export no unproven precision.
+    (BTreeMap::new(), BTreeMap::new())
+}
+
+fn extract_memory_and_sync_events(
+    functions: &[MirFunction],
+    policy: &PolicyInputs,
+    closure_map: &BTreeMap<String, String>,
+) -> (Vec<ConflictRange>, Vec<TraceEvent>) {
+    let mut sorted_fns: Vec<&MirFunction> = functions.iter().collect();
+    sorted_fns.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let mut conflicts = Vec::new();
+    let mut trace = Vec::new();
+
+    for f in sorted_fns {
+        let (local_origins, local_orderings) = compute_conservative_origins_and_orderings(f);
+        let mut local_locks: BTreeMap<usize, String> = BTreeMap::new();
+        let mut local_closures: BTreeMap<usize, String> = BTreeMap::new();
+        let mut local_fn_items: BTreeMap<usize, String> = BTreeMap::new();
+        let mut seq = 0usize;
+
+        for (&bb_id, bb) in &f.blocks {
+            if bb.is_cleanup {
+                continue;
+            }
+            for stmt in &bb.stmts {
+                match stmt {
+                    MirStmt::AssignClosure {
+                        dst, closure_key, ..
+                    } => {
+                        if let Some(fn_name) = closure_map.get(closure_key) {
+                            local_closures.insert(*dst, fn_name.clone());
+                        }
+                    }
+                    MirStmt::AssignFnItem { dst, fn_name, .. } => {
+                        local_fn_items.insert(*dst, fn_name.clone());
+                    }
+                    MirStmt::Move { dst, src, .. } => {
+                        if let Some(l) = local_locks.remove(src) {
+                            local_locks.insert(*dst, l);
+                        }
+                        if let Some(c) = local_closures.remove(src) {
+                            local_closures.insert(*dst, c);
+                        }
+                        if let Some(fi) = local_fn_items.remove(src) {
+                            local_fn_items.insert(*dst, fi);
+                        }
+                    }
+                    MirStmt::Copy { dst, src, .. } => {
+                        if let Some(c) = local_closures.get(src).cloned() {
+                            local_closures.insert(*dst, c);
+                        }
+                        if let Some(fi) = local_fn_items.get(src).cloned() {
+                            local_fn_items.insert(*dst, fi);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            let mut push_event = |span: &Span,
+                                  kind: &str,
+                                  ordering: &str,
+                                  access: AccessKind,
+                                  region: String,
+                                  conservative: bool| {
+                seq += 1;
+                let clean_region = safe_ident(&region);
+                conflicts.push(ConflictRange {
+                    func: safe_ident(&f.name),
+                    bb: bb_id,
+                    span: span.to_string(),
+                    kind: kind.to_owned(),
+                    ordering: ordering.to_owned(),
+                    access,
+                    region: clean_region.clone(),
+                    conservative,
+                });
+                trace.push(TraceEvent {
+                    seq,
+                    func: safe_ident(&f.name),
+                    bb: bb_id,
+                    span: span.to_string(),
+                    kind: kind.to_owned(),
+                    ordering: ordering.to_owned(),
+                    access,
+                    region: clean_region,
+                    conservative,
+                });
+            };
+
+            match &bb.terminator {
+                MirTerminator::InlineAsm { span, .. } => {
+                    let ranges =
+                        lookup_opaque_mem_ranges(policy, OpaqueKind::InlineAsm, "inline_asm");
+                    for (region, access) in ranges {
+                        push_event(span, "OpaqueAsm", "Opaque", access, region, true);
+                    }
+                }
+                MirTerminator::Drop { local, span, .. } => {
+                    if let Some(cls) = local_locks.remove(local) {
+                        push_event(
+                            span,
+                            "LockRelease",
+                            "Release",
+                            AccessKind::ReadWrite,
+                            cls,
+                            false,
+                        );
+                    }
+                }
+                MirTerminator::Call {
+                    dst,
+                    target,
+                    args,
+                    span,
+                    ..
+                } => match target {
+                    CallTarget::Ffi { symbol, .. } => {
+                        let ranges = lookup_opaque_mem_ranges(policy, OpaqueKind::FfiCall, symbol);
+                        for (region, access) in ranges {
+                            push_event(span, "OpaqueFfi", "Opaque", access, region, true);
+                        }
+                    }
+                    CallTarget::Indirect { local, raw } => {
+                        let is_known = local.is_some_and(|id| {
+                            local_closures.contains_key(&id) || local_fn_items.contains_key(&id)
+                        });
+                        if !is_known {
+                            let sym = local
+                                .and_then(|id| f.local_types.get(&id).cloned())
+                                .unwrap_or_else(|| raw.clone());
+                            let ranges = lookup_opaque_mem_ranges(
+                                policy,
+                                OpaqueKind::IndirectCall,
+                                &safe_ident(&sym),
+                            );
+                            for (region, access) in ranges {
+                                push_event(span, "OpaqueIndirect", "Opaque", access, region, true);
+                            }
+                        }
+                    }
+                    CallTarget::Direct {
+                        callee, const_ty, ..
+                    } => {
+                        let base = strip_generics(callee);
+                        if is_mem_drop(callee) {
+                            for arg in args {
+                                if let CallArg::MoveLocal(id) = arg
+                                    && let Some(cls) = local_locks.remove(id)
+                                {
+                                    push_event(
+                                        span,
+                                        "LockRelease",
+                                        "Release",
+                                        AccessKind::ReadWrite,
+                                        cls,
+                                        false,
+                                    );
+                                }
+                            }
+                        } else if let Some(lock_cls) = extract_lock_class(
+                            callee,
+                            dst.and_then(|d| f.local_types.get(&d).map(String::as_str)),
+                        ) {
+                            if let Some(dst_id) = dst {
+                                local_locks.insert(*dst_id, lock_cls.clone());
+                            }
+                            push_event(
+                                span,
+                                "LockAcquire",
+                                "Acquire",
+                                AccessKind::ReadWrite,
+                                lock_cls,
+                                false,
+                            );
+                        } else if let Some((kind, access)) =
+                            classify_atomic_op(&base, const_ty.as_deref())
+                        {
+                            let (ordering, ord_conservative) =
+                                resolve_ordering_arg(args, f, &local_orderings);
+                            let (region, alias_conservative) = if kind == "AtomicFence" {
+                                ("*".to_owned(), true)
+                            } else {
+                                resolve_receiver_region(args, f, &local_origins)
+                            };
+                            push_event(
+                                span,
+                                kind,
+                                &ordering,
+                                access,
+                                region,
+                                alias_conservative || ord_conservative,
+                            );
+                        } else if is_unsafe_cell_access(&base) {
+                            let (region, _) = resolve_receiver_region(args, f, &local_origins);
+                            push_event(
+                                span,
+                                "UnsafeCellAccess",
+                                "None",
+                                AccessKind::ReadWrite,
+                                region,
+                                true,
+                            );
+                        } else if let Some((kind, access)) =
+                            classify_raw_ptr_op(&base, const_ty.as_deref())
+                        {
+                            // Raw pointer reads/writes/volatiles always emit a conservative
+                            // wildcard range `*` because pointer aliasing is unmodeled.
+                            push_event(span, kind, "None", access, "*".to_owned(), true);
+                        }
+                    }
+                    CallTarget::GenericFnTrait { .. } => {}
+                },
+                _ => {}
+            }
+        }
+    }
+
+    (conflicts, trace)
+}
+
+fn resolve_receiver_region(
+    args: &[CallArg],
+    func: &MirFunction,
+    origins: &BTreeMap<usize, LocalOrigin>,
+) -> (String, bool) {
+    if let Some(CallArg::MoveLocal(id) | CallArg::CopyLocal(id)) = args.first()
+        && let Some(LocalOrigin::Param(param_id)) = origins.get(id)
+        && let Some(name) = func.debug_names.get(param_id)
+    {
+        return (name.clone(), false);
+    }
+    ("*".to_owned(), true)
+}
+
+fn resolve_ordering_arg(
+    args: &[CallArg],
+    func: &MirFunction,
+    local_orderings: &BTreeMap<usize, OrderingState>,
+) -> (String, bool) {
+    // compare_exchange and fetch_update have separate success and failure
+    // orders. One trace field can describe both only when they agree.
+    let mut known: Option<&str> = None;
+    for arg in args {
+        let order = match arg {
+            CallArg::Ordering(ord) => ord.as_str(),
+            CallArg::MoveLocal(id) | CallArg::CopyLocal(id) => {
+                if !func
+                    .local_types
+                    .get(id)
+                    .is_some_and(|ty| ty.contains("Ordering"))
+                {
+                    continue;
+                }
+                match local_orderings.get(id) {
+                    Some(OrderingState::Known(ord)) => ord.as_str(),
+                    _ => return ("Opaque".to_owned(), true),
+                }
+            }
+            _ => continue,
+        };
+        if known.is_some_and(|prev| prev != order) {
+            return ("Opaque".to_owned(), true);
+        }
+        known = Some(order);
+    }
+    match known {
+        Some(order) => (order.to_owned(), false),
+        None => ("Opaque".to_owned(), true),
+    }
+}
+
+fn lookup_opaque_mem_ranges(
+    policy: &PolicyInputs,
+    kind: OpaqueKind,
+    symbol: &str,
+) -> Vec<(String, AccessKind)> {
+    let summary = policy
+        .opaque_summaries
+        .get(&(kind, symbol.to_owned()))
+        .or_else(|| policy.opaque_summaries.get(&(kind, "*".to_owned())));
+    if let Some(sum) = summary
+        && !sum.mem_ranges.is_empty()
+    {
+        return sum
+            .mem_ranges
+            .iter()
+            .map(|r| (r.region.clone(), r.access))
+            .collect();
+    }
+    // Fail closed / conservative maximal conflict range `*` ReadWrite when no explicit
+    // conservative memory range summary narrows the opaque edge.
+    vec![("*".to_owned(), AccessKind::ReadWrite)]
+}
+
+fn classify_atomic_op(base: &str, const_ty: Option<&str>) -> Option<(&'static str, AccessKind)> {
+    if (base == "fence"
+        || base.ends_with("::fence")
+        || base == "compiler_fence"
+        || base.ends_with("::compiler_fence"))
+        && const_ty.is_some_and(|t| t.contains("Ordering"))
+    {
+        return Some(("AtomicFence", AccessKind::ReadWrite));
+    }
+    let (prefix, method) = base.rsplit_once("::")?;
+    let ty_name = prefix.rsplit("::").next().unwrap_or(prefix);
+    let is_atomic_ty = ty_name == "Atomic"
+        || matches!(
+            ty_name,
+            "AtomicBool"
+                | "AtomicI8"
+                | "AtomicI16"
+                | "AtomicI32"
+                | "AtomicI64"
+                | "AtomicIsize"
+                | "AtomicU8"
+                | "AtomicU16"
+                | "AtomicU32"
+                | "AtomicU64"
+                | "AtomicUsize"
+                | "AtomicPtr"
+        );
+    if !is_atomic_ty {
+        return None;
+    }
+    match method {
+        "load" => Some(("AtomicLoad", AccessKind::Read)),
+        "store" => Some(("AtomicStore", AccessKind::Write)),
+        "swap"
+        | "compare_exchange"
+        | "compare_exchange_weak"
+        | "fetch_add"
+        | "fetch_sub"
+        | "fetch_and"
+        | "fetch_nand"
+        | "fetch_or"
+        | "fetch_xor"
+        | "fetch_max"
+        | "fetch_min"
+        | "fetch_update" => Some(("AtomicRmw", AccessKind::ReadWrite)),
+        _ => None,
+    }
+}
+
+fn is_unsafe_cell_access(base: &str) -> bool {
+    base == "UnsafeCell::get"
+        || base.ends_with("::UnsafeCell::get")
+        || base == "UnsafeCell::raw_get"
+        || base.ends_with("::UnsafeCell::raw_get")
+}
+
+fn classify_raw_ptr_op(base: &str, const_ty: Option<&str>) -> Option<(&'static str, AccessKind)> {
+    let has_ptr_ty = const_ty.is_some_and(|t| t.contains("*const") || t.contains("*mut"));
+    if !has_ptr_ty {
+        return None;
+    }
+    let method = base.rsplit("::").next().unwrap_or(base);
+    match method {
+        "read_volatile" => Some(("VolatileRead", AccessKind::Read)),
+        "write_volatile" => Some(("VolatileWrite", AccessKind::Write)),
+        "read" | "read_unaligned"
+            if base.contains("ptr::")
+                || const_ty.is_some_and(|t| t.contains("unsafe fn(*const")) =>
+        {
+            Some(("RawPtrRead", AccessKind::Read))
+        }
+        "write" | "write_unaligned"
+            if base.contains("ptr::") || const_ty.is_some_and(|t| t.contains("unsafe fn(*mut")) =>
+        {
+            Some(("RawPtrWrite", AccessKind::Write))
+        }
+        "copy" | "copy_nonoverlapping" | "replace" | "swap"
+            if base.contains("ptr::") || const_ty.is_some_and(|t| t.contains("unsafe fn(*")) =>
+        {
+            Some(("RawPtrWrite", AccessKind::ReadWrite))
+        }
+        _ => None,
+    }
+}
+
+fn compare_trace_with_annotations(
+    target: &str,
+    trace: &[TraceEvent],
+    annotations: &[TraceAnnotation],
+    findings: &mut BTreeSet<Finding>,
+) {
+    let mut observed_by_fn: BTreeMap<&str, Vec<&TraceEvent>> = BTreeMap::new();
+    for ev in trace {
+        observed_by_fn.entry(ev.func.as_str()).or_default().push(ev);
+    }
+    let mut expected_by_fn: BTreeMap<&str, Vec<&TraceAnnotation>> = BTreeMap::new();
+    for ann in annotations {
+        expected_by_fn
+            .entry(ann.func.as_str())
+            .or_default()
+            .push(ann);
+    }
+
+    let mut all_fns: BTreeSet<&str> = BTreeSet::new();
+    all_fns.extend(observed_by_fn.keys().copied());
+    all_fns.extend(expected_by_fn.keys().copied());
+
+    for func in all_fns {
+        let obs = observed_by_fn.get(func).map(Vec::as_slice).unwrap_or(&[]);
+        let exp = expected_by_fn.get(func).map(Vec::as_slice).unwrap_or(&[]);
+        let max_len = obs.len().max(exp.len());
+        for idx in 0..max_len {
+            let step = idx + 1;
+            match (exp.get(idx), obs.get(idx)) {
+                (Some(e), Some(o)) => {
+                    if e.kind != o.kind
+                        || e.ordering != o.ordering
+                        || e.access != o.access
+                        || e.region != o.region
+                    {
+                        findings.insert(Finding {
+                            rule: Rule::TraceAnnotationMismatch,
+                            target: target.to_owned(),
+                            owner: safe_ident(func),
+                            span: o.span.clone(),
+                            detail: format!(
+                                "step={step}_expected={}/{}/{}/{}_observed={}/{}/{}/{}",
+                                safe_ident(&e.kind),
+                                safe_ident(&e.ordering),
+                                e.access,
+                                safe_ident(&e.region),
+                                safe_ident(&o.kind),
+                                safe_ident(&o.ordering),
+                                o.access,
+                                safe_ident(&o.region),
+                            ),
+                        });
+                        break;
+                    }
+                }
+                (Some(e), None) => {
+                    findings.insert(Finding {
+                        rule: Rule::TraceAnnotationMismatch,
+                        target: target.to_owned(),
+                        owner: safe_ident(func),
+                        span: format!("step:{step}"),
+                        detail: format!(
+                            "step={step}_missing_expected={}/{}/{}/{}",
+                            safe_ident(&e.kind),
+                            safe_ident(&e.ordering),
+                            e.access,
+                            safe_ident(&e.region),
+                        ),
+                    });
+                    break;
+                }
+                (None, Some(o)) => {
+                    findings.insert(Finding {
+                        rule: Rule::TraceAnnotationMismatch,
+                        target: target.to_owned(),
+                        owner: safe_ident(func),
+                        span: o.span.clone(),
+                        detail: format!(
+                            "step={step}_unexpected_observed={}/{}/{}/{}",
+                            safe_ident(&o.kind),
+                            safe_ident(&o.ordering),
+                            o.access,
+                            safe_ident(&o.region),
+                        ),
+                    });
+                    break;
+                }
+                (None, None) => {}
+            }
+        }
+    }
+}
+
+fn compute_receipt(
+    input: &AnalysisInput,
+    functions: &[MirFunction],
+    conflicts: &[ConflictRange],
+    trace: &[TraceEvent],
+) -> String {
     let mut h = Sha256::new();
     h.update_len_prefixed("schema", b"fos-mir-gate-receipt-v1");
     h.update_len_prefixed("package", input.package.as_bytes());
@@ -1424,6 +2133,13 @@ fn compute_receipt(input: &AnalysisInput, functions: &[MirFunction]) -> String {
     for f in sorted_fns {
         h.update_len_prefixed("mir_fn", f.name.as_bytes());
         h.update_len_prefixed("mir_body", f.normalized_mir.as_bytes());
+    }
+
+    for c in conflicts {
+        h.update_len_prefixed("conflict_range", c.to_json_line().as_bytes());
+    }
+    for ev in trace {
+        h.update_len_prefixed("trace_event", ev.to_json_line().as_bytes());
     }
 
     h.finalize_hex()

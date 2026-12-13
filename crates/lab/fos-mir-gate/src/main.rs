@@ -3,17 +3,24 @@
 #![forbid(unsafe_code)]
 
 use std::env;
-use std::fs;
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use fos_mir_gate::{GateConfig, verify_source};
+
+fn write_new(path: &Path, body: &str) -> io::Result<()> {
+    File::create_new(path)?.write_all(body.as_bytes())
+}
 
 fn run() -> ExitCode {
     let mut args = env::args_os().skip(1);
     let mut config = GateConfig::default();
     let mut source_set = false;
     let mut receipt_out: Option<PathBuf> = None;
+    let mut conflicts_out: Option<PathBuf> = None;
+    let mut trace_out: Option<PathBuf> = None;
 
     while let Some(arg) = args.next() {
         let Some(flag) = arg.to_str() else {
@@ -84,6 +91,24 @@ fn run() -> ExitCode {
                 };
                 config.summaries_tsv_path = Some(PathBuf::from(v));
             }
+            "--expected-annotations" => {
+                let Ok(v) = next_str() else {
+                    return ExitCode::from(2);
+                };
+                config.expected_annotations_path = Some(PathBuf::from(v));
+            }
+            "--export-conflicts" => {
+                let Ok(v) = next_str() else {
+                    return ExitCode::from(2);
+                };
+                conflicts_out = Some(PathBuf::from(v));
+            }
+            "--export-trace" => {
+                let Ok(v) = next_str() else {
+                    return ExitCode::from(2);
+                };
+                trace_out = Some(PathBuf::from(v));
+            }
             "--irq-entry" => {
                 let Ok(v) = next_str() else {
                     return ExitCode::from(2);
@@ -134,9 +159,39 @@ fn run() -> ExitCode {
 
     match verify_source(&config) {
         Ok(report) => {
+            let write_error = if report.passed() {
+                ExitCode::from(2)
+            } else {
+                for finding in &report.findings {
+                    eprintln!("{finding}");
+                }
+                ExitCode::from(1)
+            };
+            if let Some(ref path) = conflicts_out {
+                let mut body = String::new();
+                for c in &report.conflict_ranges {
+                    body.push_str(&c.to_json_line());
+                    body.push('\n');
+                }
+                if write_new(path, &body).is_err() {
+                    eprintln!("fos-mir-gate status=unavailable reason=ConflictWriteFailed");
+                    return write_error;
+                }
+            }
+            if let Some(ref path) = trace_out {
+                let mut body = String::new();
+                for ev in &report.trace_events {
+                    body.push_str(&ev.to_json_line());
+                    body.push('\n');
+                }
+                if write_new(path, &body).is_err() {
+                    eprintln!("fos-mir-gate status=unavailable reason=TraceWriteFailed");
+                    return write_error;
+                }
+            }
             if let Some(ref out_path) = receipt_out
                 && report.passed()
-                && fs::write(out_path, format!("{}\n", report.receipt)).is_err()
+                && write_new(out_path, &format!("{}\n", report.receipt)).is_err()
             {
                 eprintln!("fos-mir-gate status=unavailable reason=ReceiptWriteFailed");
                 return ExitCode::from(2);
@@ -145,9 +200,6 @@ fn run() -> ExitCode {
                 println!("{}", report.summary_line());
                 ExitCode::SUCCESS
             } else {
-                for finding in &report.findings {
-                    eprintln!("{finding}");
-                }
                 ExitCode::from(1)
             }
         }

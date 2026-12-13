@@ -2,7 +2,7 @@
 //! and post-expansion `--force-warn unsafe-code --error-format=json` diagnostics.
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::json::{self, Value};
@@ -178,6 +178,7 @@ pub struct MirFunction {
     pub closure_key: Option<String>,
     pub return_ty: String,
     pub local_types: BTreeMap<usize, String>,
+    pub param_locals: BTreeSet<usize>,
     pub debug_names: BTreeMap<usize, String>,
     pub blocks: BTreeMap<usize, BasicBlock>,
     pub normalized_mir: String,
@@ -282,6 +283,7 @@ pub fn parse_mir_file(raw: &str, strip_prefix: &str) -> Result<Option<MirFunctio
         &mut local_types,
         &mut closure_key,
     );
+    let param_locals: BTreeSet<usize> = local_types.keys().copied().collect();
 
     let mut blocks = BTreeMap::new();
     let mut all_spans = Vec::new();
@@ -461,6 +463,7 @@ pub fn parse_mir_file(raw: &str, strip_prefix: &str) -> Result<Option<MirFunctio
         closure_key,
         return_ty,
         local_types,
+        param_locals,
         debug_names,
         blocks,
         normalized_mir,
