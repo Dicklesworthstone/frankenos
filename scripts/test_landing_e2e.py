@@ -44,6 +44,11 @@ CASES = {
     "registry-foreign": (2, "did not run  gov02_e2e"),
     "registry-forged": (1, "failed  gov02_e2e"),
     "registry-interrupted-failure": (1, "failed  gov02_e2e"),
+    "mir-missing": (2, "did not run  " + gate.mir.LANE),
+    "mir-zero": (2, "did not run  " + gate.mir.LANE),
+    "mir-foreign": (1, "failed  " + gate.mir.LANE),
+    "mir-stale": (1, "failed  " + gate.mir.LANE),
+    "mir-interrupted-failure": (1, "failed  " + gate.mir.LANE),
     "mixed": (1, "failed  runner-controls"),
     "wrong-worker": (1, "remote worker mismatch"),
     "interrupted": (1, "malformed receipt JSON"),
@@ -74,6 +79,7 @@ BASELINES = {
     "registry-foreign": ("cargo-test", "gov02_e2e"),
     "registry-forged": ("cargo-test", "gov02_e2e"),
     "registry-interrupted-failure": ("cargo-test", "gov02_e2e"),
+    **{name: (gate.mir.LANE,) for name in CASES if name.startswith("mir-")},
     "mixed": ("runner-controls", "check", "cargo-test"),
     "wrong-worker": ("check",),
     "forged": ("cargo-test",),
@@ -175,6 +181,31 @@ def variant(name, original, failure, canary):
             replace("cargo-test", None, "\n".join(lines[:index + 1]) + '\nrow=gov02 {"step":\nrunner timeout')
         else:
             replace("cargo-test", 0, "\n".join(lines))
+    elif name == "mir-missing":
+        rows.pop(by_name[gate.mir.LANE])
+    elif name.startswith("mir-"):
+        lines = rows[by_name[gate.mir.LANE]]["log"].splitlines()
+        rc = 0
+        if name == "mir-zero":
+            # The outer Rust test and summary still claim success.
+            lines = [line for line in lines if not line.startswith("row=gov09 ")]
+        else:
+            index, = [i for i, line in enumerate(lines) if line.startswith("row=gov09 ")
+                      and gate.decode(line.partition(" ")[2])["case"]
+                      == "gov05-changed-compiler-digest-invalidates-receipt"]
+            event = gate.decode(lines[index].partition(" ")[2])
+            if name == "mir-foreign":
+                event["run"] = str(uuid.uuid4())
+            elif name == "mir-stale":
+                prefix, marker, rest = event["diagnostic"].partition("detail=expected=")
+                gate.require(marker and len(rest) >= 64, "no MIR prior receipt")
+                event["diagnostic"] = prefix + marker + ("0" if rest[0] != "0" else "1") + rest[1:]
+            else:
+                event["observed"] = 0
+                rc = None
+                lines = lines[:index + 1] + ['row=gov09 {"step":', "runner timeout"]
+            lines[index] = "row=gov09 " + json.dumps(event)
+        replace(gate.mir.LANE, rc, "\n".join(lines))
     elif name == "wrong-worker":
         log = rows[by_name["check"]]["log"]
         replace("check", 0, log.replace("[RCH] remote ", "[RCH] remote foreign-"))
@@ -239,6 +270,9 @@ def campaign(path):
                             if line.startswith(("passed  ", "failed  ", "did not run  "))]
                 if name == "original":
                     original_verdicts = verdicts
+                elif name.startswith("mir-"):
+                    valid &= verdicts == [diagnostic if line == "passed  " + gate.mir.LANE
+                                          else line for line in original_verdicts]
                 elif name in ("spec-missing", "spec-zero", "spec-foreign"):
                     # Compare every other result, including the pending G0 obligations.
                     valid &= verdicts == ["did not run  spec-template" if line == "passed  spec-template"

@@ -713,9 +713,65 @@ class Landing(unittest.TestCase):
         self.assertEqual(gate.python_controls(spec, log.replace("... ok", "... FAIL", 1)),
                          gate.FAIL)
 
+    def test_mir_receipt_identity_and_stale_controls(self):
+        digest = "a" * 64
+        positive = ("fos-mir-gate status=passed functions=6 unsafe_sites=0 lock_edges=1 "
+                    "yield_points=7 conflict_ranges=8 trace_events=8 receipt=")
+        receipts = {}
+        tokens = "unsafe_sites=0 lock_edges=1"
+        self.assertTrue(gate.mir.diagnostic("safe-control", 0, tokens, positive + digest, receipts))
+        for bad in (positive + digest[:-1], positive + digest + " receipt=" + digest,
+                    positive.replace("lock_edges=1", "lock_edges=12") + digest,
+                    positive.replace("trace_events=8", "trace_events=9") + digest):
+            self.assertFalse(gate.mir.diagnostic("safe-control", 0, tokens, bad, receipts))
+        self.assertFalse(gate.mir.diagnostic("repeat-safe-control", 0, tokens,
+                                            positive + "b" * 64, receipts))
+        case = "gov05-changed-compiler-digest-invalidates-receipt"
+        tokens = "rule=STALE_RECEIPT target=fos-service-demo/lib/subject"
+        output = f"fos-mir-gate status=failed {tokens} detail=expected={digest} observed=" + "b" * 64
+        self.assertTrue(gate.mir.diagnostic(case, 1, tokens, output, receipts))
+        for bad in (output.replace(digest, "c" * 64), output.replace("b" * 64, digest),
+                    output.replace("service-demo", "foreign")):
+            self.assertFalse(gate.mir.diagnostic(case, 1, tokens, bad, receipts))
+
+    def test_mir_attempt_inputs_and_incomplete_evidence(self):
+        run = "cf38b934-d853-44c9-8390-baea7f455184"
+        inputs = gate.mir_fixtures.fixture_digests(run)
+        self.assertEqual(inputs, gate.mir_fixtures.fixture_digests(run))
+        self.assertNotEqual(inputs["safe-control"],
+                            gate.mir_fixtures.fixture_digests("other")["safe-control"])
+        manifest = dict(run=run, base="a" * 40, mode="committed", mir_inputs=inputs)
+        event = dict(run=run, attempt="fos-gov09-e2e-trial", tree=manifest["base"],
+                     case="safe-control", step=1, elapsed_ms=0, target="fos-mir-gate",
+                     fixture=inputs["safe-control"], embedding="Static", replay_cmd=gate.mir.REPLAY,
+                     expected=0, observed=0, matched=True, leaked_canary=False, first_divergence=None,
+                     reason="status=passed,unsafe_sites=0,lock_edges=1,receipt=",
+                     diagnostic="fos-mir-gate status=passed functions=6 unsafe_sites=0 lock_edges=1 "
+                                "yield_points=7 conflict_ranges=8 trace_events=8 receipt=" + "a" * 64)
+        row = "row=gov09 " + json.dumps(event)
+        self.assertEqual(gate.mir_verdict(row, 0, manifest), gate.MISSING)
+        self.assertEqual(gate.mir_verdict(row + "\n" + row, 0, manifest), gate.FAIL)
+        for mutation in (dict(tree="b" * 40), dict(run="other"), dict(step=True),
+                         dict(observed=False), dict(matched=1), dict(embedding="Native"),
+                         dict(reason=""), dict(fixture="foreign"), dict(target="other")):
+            log = "row=gov09 " + json.dumps(event | mutation) + "\nrow=gov09 {"
+            self.assertEqual(gate.mir_verdict(log, None, manifest), gate.FAIL, mutation)
+
+    def test_mir_redacts_canary_and_keeps_failure_on_timeout(self):
+        manifest = dict(run="example", base="b" * 40, mode="committed", mir_inputs={})
+        secret = hashlib.sha256(b"example").hexdigest()
+        record = gate.record(manifest, gate.mir.LANE, None, "row=gov09 " + secret)
+        self.assertNotIn(secret, record["log"])
+        self.assertEqual(gate.mir_verdict(record["log"], None, manifest), gate.FAIL)
+        self.assertEqual(gate.mir_verdict("runner timeout", None, manifest), gate.MISSING)
+        failure = "test gov09_e2e_harness_passes_all_cases ... FAILED\nrunner timeout"
+        self.assertEqual(gate.mir_verdict(failure, None, manifest), gate.FAIL)
+
     def test_product_rejects_smaller_or_self_approved_inventory(self):
         lanes = gate.subjects(False)
-        self.assertEqual(len([k for k in lanes if lanes[k]["checker"] is None]), 11)
+        self.assertEqual(len([k for k in lanes if lanes[k]["checker"] is None]), 10)
+        self.assertEqual(lanes["GOV.09 MIR verification"]["checker"], "gov09")
+        self.assertEqual(len(lanes["GOV.09 MIR verification"]["cases"]), 22)
         self.assertIsNone(lanes["GOV.04 G0 specifications"]["checker"])
         spec = lanes["spec-template"]
         self.assertEqual(spec["checker"], "unittest")

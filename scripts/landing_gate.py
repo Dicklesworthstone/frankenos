@@ -12,6 +12,10 @@ import uuid
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))  # Also load from the export under python -I.
+import mir_evidence as mir
+import test_gov09_e2e as mir_fixtures
+
 PASS, FAIL, MISSING = "passed", "failed", "did not run"
 # Target -> (source, minimum tests, embedding). Empty bin harnesses earn no credit.
 TARGETS = {
@@ -33,7 +37,7 @@ TARGETS = {
 LIBRARIES = {name for name, (path, _, kind) in TARGETS.items()
              if "/src/" in path and kind != "CompileFail"}
 PYTHON_SUITES = {
-    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 34),
+    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 37),
     "security-spec": ("scripts/test_security_spec.py", "SecuritySpec", 5),
     "graft-spec": ("scripts/test_graft_spec.py", "GraftSpec", 4),
     "spec-template": ("scripts/test_spec_template.py", "SpecTemplate", 16),
@@ -41,7 +45,6 @@ PYTHON_SUITES = {
 # These G0 obligations still lack complete evidence from a qualified verifier.
 G0 = {
     "GOV.02 registries and unsafe ledger": ("Static", "registry"),
-    "GOV.09 MIR verification": ("Static", "mir"),
     "NUC.01/02 differential": ("Simulated", "differential"),
     "LAB.04 kernel oracles": ("Simulated", "oracle"),
     "LAB.09 fuzz replay": ("Simulated", "corpus"),
@@ -716,6 +719,11 @@ def subjects(staged):
     rows = freeze_python()
     for row in rows.values():
         row["checker"] = "unittest"
+    cases = [case for case, _, _ in mir.CASES]
+    require(len(set(cases)) == len(cases) == 22 and cases == list(mir_fixtures.CASES),
+            "GOV.09 case inventory mismatch")
+    rows[mir.LANE] = dict(embedding="Static", kind="mir", checker="gov09",
+                          fixture=sha(ROOT / "scripts/test_gov09_e2e.py"), cases=cases)
     for name, (embedding, kind) in G0.items():
         require(name not in rows, "G0 obligation shadows an available command")
         rows[name] = dict(embedding=embedding, kind=kind, checker=None, fixture=None, cases=[])
@@ -751,6 +759,21 @@ def non_cargo(row, log):
     return PASS
 
 
+def mir_verdict(log, rc, expected):
+    """Require a successful isolated Cargo harness and each individual observation."""
+    interrupted = rc is None or rc in (102, 103, 120, 124) or rc < 0
+    if rc != 0 and not interrupted:
+        return FAIL
+    try:
+        complete = mir.complete(log, expected, decode, interrupted)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return FAIL
+    verdicts = tests(log, rc, {mir.LANE: dict(cases=[mir.TEST])},
+                     {"tests/gov09_e2e.rs gov09_e2e": mir.LANE})
+    result = verdicts["cargo-test"]
+    return result if complete or result == FAIL else MISSING
+
+
 def judge(expected, report):
     require(report["manifest"] == expected, "foreign or incomplete manifest")
     lanes = expected["subjects"]
@@ -766,10 +789,12 @@ def judge(expected, report):
         rc, log = receipt["exit"], receipt["log"]
         require((rc is None or type(rc) is int) and isinstance(log, str), "malformed output")
         require(receipt["binding"] == binding(expected, target, rc, log), "stale receipt")
-        if target != "fmt" and target not in lanes and rc == 0 and not verify_source(
+        if target != "fmt" and (target not in lanes or target == mir.LANE) and rc == 0 and not verify_source(
                 log, expected["commands"][target], expected["files"]):
             rc = None
-        if target == "cargo-test":
+        if target == mir.LANE:
+            results[target] = mir_verdict(log, rc, expected)
+        elif target == "cargo-test":
             results.update(tests(log, rc, expected["fixtures"], expected["harnesses"],
                                  expected.get("base"), expected["mode"] == "staged"))
         elif rc is None or rc in (102, 103, 120, 124) or rc < 0:
@@ -806,8 +831,11 @@ def record(manifest, target, rc, log):
         r"|test_\w+ \(__main__\.|Ran \d+ tests? in |OK\b|FAILED\b|runner timeout"
         r"|working overlay |AssertionError\b|row=|FOS_BOOT:|obligation=)")
     lines = []
+    canary = hashlib.sha256(manifest["run"].encode()).hexdigest() if target == mir.LANE else None
     for line in log.splitlines():
-        if line.startswith("AssertionError"):
+        if canary and canary in line:
+            lines.append("row=gov09 {}")
+        elif line.startswith("AssertionError"):
             lines.append("AssertionError")
         elif target in PYTHON_SUITES:
             if (UNIT_RESULT.fullmatch(line) or line in ("OK", "runner timeout")
@@ -911,8 +939,17 @@ def main():
         run = str(uuid.UUID(args.verify.stem))
     else:
         run = str(uuid.uuid4())
+    # This rustc-private package has its own workspace and lock. Bind the run
+    # ID into the authenticated Cargo command as well as the individual events.
+    commands[mir.LANE] = remote + [
+        "test", "--manifest-path", "crates/lab/fos-mir-gate/Cargo.toml",
+        "--locked", "--offline", "-j", "2", "--test", "gov09_e2e",
+        "--config", f'env.FOS_MIR_RUN="{run}"', "--", "--show-output",
+    ]
     manifest = dict(tree=args.tree, base=args.base, mode=args.mode, run=run,
                     harnesses=inventory(cargo_metadata()),
+                    mir_inputs=mir_fixtures.fixture_digests(run),
+                    mir_lock=sha(ROOT / "crates/lab/fos-mir-gate/Cargo.lock"),
                     lock=sha(ROOT / "Cargo.lock"), commands=commands, fixtures=freeze(),
                     files=exported_files(), subjects=subjects(staged))
     print(f"tree={args.tree} mode={args.mode} run={run}", flush=True)
@@ -923,6 +960,8 @@ def main():
             json.dump(report, f)
         print(f"report={dest}")
     results = judge(manifest, report)
+    if results[mir.LANE] == PASS:
+        print(f"gov09 cases={len(mir.CASES)} passed={len(mir.CASES)}")
     for name, result in results.items():
         print(f"{result}  {name}")
     counts = Counter(results.values())
