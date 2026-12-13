@@ -6,6 +6,10 @@ use std::fmt::Write;
 
 const SEEDS: u64 = 16_384;
 const STEPS: usize = 64;
+const FOREIGN: Handle = Handle {
+    slot: 2,
+    generation: 1,
+};
 
 fn schedule(mut seed: u64) -> [Op; STEPS] {
     use Op::*;
@@ -22,10 +26,6 @@ fn schedule(mut seed: u64) -> [Op; STEPS] {
     };
     let alias = Handle {
         slot: 1,
-        generation: 1,
-    };
-    let foreign = Handle {
-        slot: 2,
         generation: 1,
     };
     let reused = Handle {
@@ -77,7 +77,7 @@ fn schedule(mut seed: u64) -> [Op; STEPS] {
             8 => Cancel(ROOT),
             9 => Close(id),
             10 => Revoke(h),
-            11 => Read(foreign),
+            11 => Read(FOREIGN),
             _ => Read(h),
         });
     }
@@ -103,11 +103,11 @@ fn schedule(mut seed: u64) -> [Op; STEPS] {
     ];
     if next() & 1 == 0 {
         ops.extend(home);
-        ops.push(Read(foreign));
+        ops.push(Read(FOREIGN));
         ops.extend(receiver);
     } else {
         ops.extend(receiver);
-        ops.push(Read(foreign));
+        ops.push(Read(FOREIGN));
         ops.extend(home);
     }
     ops.try_into().expect("objects-v1 schedule length")
@@ -121,7 +121,9 @@ pub fn campaign(tree: &str, seed: Option<u64>) -> Result<Evidence<Simulated, Str
     let selection = seed.map_or_else(|| "corpus".into(), |n| format!("seed={n}"));
     let mut output =
         format!("objects-v1 Simulated subject=fos-reference tree={tree} {selection}\n");
-    let (mut runs, mut passed, mut refused, mut committed, mut home_first) = (0, 0, 0, 0, 0);
+    let (mut runs, mut passed, mut refused) = (0, 0, 0);
+    let (mut home_first, mut receiver_first) = (0_u64, 0_u64);
+    let (mut committed, mut aborted) = (0_u64, 0_u64);
     for n in seeds {
         let ops = schedule(n);
         let mut model = Model::new(32);
@@ -150,33 +152,38 @@ pub fn campaign(tree: &str, seed: Option<u64>) -> Result<Evidence<Simulated, Str
             } else {
                 refused += 1;
             }
-            if first_closed.is_some() && matches!(op, Op::Read(_)) {
-                let expected = if first_closed == Some(1) {
-                    Refusal::Revoked
-                } else {
-                    Refusal::Stale
-                };
-                if reply != Err(expected) {
-                    return Err(failure("foreign reference survived retirement".into()));
+            if let Some(first) = first_closed
+                && op == Op::Read(FOREIGN)
+            {
+                match (first, reply) {
+                    (1, Err(Refusal::Revoked)) => home_first += 1,
+                    (2, Err(Refusal::Stale)) => receiver_first += 1,
+                    _ => return Err(failure("wrong foreign reference after retirement".into())),
                 }
-                home_first += u64::from(first_closed == Some(1));
             }
         }
         let state = model.state();
+        if home_first + receiver_first != runs + 1 {
+            return Err(format!("seed={n} expected one foreign retirement probe"));
+        }
+        let [nested, receiver] = state.tickets.as_slice() else {
+            return Err(format!("seed={n} expected two tickets {state:?}"));
+        };
         if !state.entries.is_empty()
             || state.accounts[1..].iter().any(|a| a.phase != Phase::Closed)
-            || state
-                .tickets
-                .iter()
-                .any(|t| t.decision == Decision::Reserved)
+            || receiver.decision != Decision::Aborted
         {
             return Err(format!("seed={n} incomplete retirement {state:?}"));
         }
-        committed += u64::from(state.tickets[0].decision == Decision::Committed);
+        match nested.decision {
+            Decision::Committed => committed += 1,
+            Decision::Aborted => aborted += 1,
+            Decision::Leaked | Decision::Reserved => {
+                return Err(format!("seed={n} invalid settlement {state:?}"));
+            }
+        }
         runs += 1;
     }
-    let aborted = runs - committed;
-    let receiver_first = runs - home_first;
     let steps = passed + refused;
     if seed.is_none()
         && (runs != SEEDS

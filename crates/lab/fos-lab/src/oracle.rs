@@ -1,5 +1,8 @@
 //! Observational checks. Never call a model transition to compute an expectation.
-use fos_reference::{CancelKind, Cleanup, Decision, Op, Phase, ROOT, Refusal, Reply, State};
+use fos_reference::{
+    CancelKind, Cleanup, Decision, Holder, ObligationKind, Op, Phase, ROOT, Refusal, Region, Reply,
+    State, Ticket,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
@@ -10,6 +13,13 @@ pub enum Fault {
     Rights,
     Quiescence,
     Settlement,
+    ObligationLeaked {
+        ticket: Ticket,
+        kind: ObligationKind,
+        holder: Holder,
+        region: Region,
+        amount: u64,
+    },
     Budget,
     Clock,
     Phase,
@@ -93,12 +103,12 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
         }
         Op::Cancel(ROOT) => return Err(Denied),
         Op::Cancel(id) | Op::Create(id, _) => open(id)?,
-        Op::FinishCleanup(id) => {
+        Op::FinishCleanup(id) | Op::ExitMember(id) => {
             let a = account(id)?;
             if a.phase != Phase::Draining || !matches!(a.cleanup, Cleanup::PendingUntil(_)) {
                 return Err(WrongPhase);
             }
-            if outstanding(id) {
+            if matches!(op, Op::FinishCleanup(_)) && outstanding(id) {
                 return Err(Busy);
             }
         }
@@ -269,20 +279,47 @@ pub fn check(
             return Err(Fault::Authority);
         }
     }
+    let mut abandoned = 0;
+    let mut first_leak = None;
     for (i, previous) in before.tickets.iter().enumerate() {
         let t = after.tickets.get(i).ok_or(Fault::Settlement)?;
         let expected = match op {
             Op::Commit(n) if n == i && reply.is_ok() => Decision::Committed,
             Op::Abort(n) if n == i && reply.is_ok() => Decision::Aborted,
+            Op::ExitMember(region)
+                if reply.is_ok()
+                    && previous.owner == region
+                    && previous.decision == Decision::Reserved =>
+            {
+                abandoned += 1;
+                Decision::Leaked
+            }
             _ => previous.decision,
         };
         if previous.owner != t.owner
+            || previous.holder != t.holder
+            || previous.kind != t.kind
+            || t.holder != Holder::SoleMember(t.owner)
             || previous.amount != t.amount
             || t.decision != expected
             || (previous.decision != Decision::Reserved && previous != t)
         {
             return Err(Fault::Settlement);
         }
+        if expected == Decision::Leaked && first_leak.is_none() {
+            first_leak = Some(Fault::ObligationLeaked {
+                ticket: i,
+                kind: t.kind,
+                holder: t.holder,
+                region: t.owner,
+                amount: t.amount,
+            });
+        }
+    }
+    if let Ok(Reply::Exited { leaked }) = reply
+        && leaked != abandoned
+    {
+        return Err(Fault::Settlement);
     }
     let new_ticket = matches!(op, Op::Reserve(..)) && reply.is_ok();
     if after.tickets.len() != before.tickets.len() + usize::from(new_ticket) {
@@ -291,6 +328,8 @@ pub fn check(
     if let (Op::Reserve(owner, amount), Ok(Reply::Permit(id))) = (op, reply) {
         let t = after.tickets.last().ok_or(Fault::Settlement)?;
         if id != before.tickets.len()
+            || t.holder != Holder::SoleMember(owner)
+            || t.kind != ObligationKind::SemaphorePermit
             || (t.owner, t.amount, t.decision) != (owner, amount, Decision::Reserved)
         {
             return Err(Fault::Settlement);
@@ -390,7 +429,9 @@ pub fn check(
                 (Op::DrainUntil(target, _) | Op::ExpireDrain(target), Ok(_)) if id == target => {
                     Cleanup::Expired
                 }
-                (Op::FinishCleanup(target), Ok(_)) if id == target => Cleanup::Finished,
+                (Op::FinishCleanup(target) | Op::ExitMember(target), Ok(_)) if id == target => {
+                    Cleanup::Finished
+                }
                 (Op::AdvanceTo(now), Ok(_)) if matches!(old.cleanup, Cleanup::PendingUntil(due) if due <= now) => {
                     Cleanup::Expired
                 }
@@ -510,12 +551,18 @@ pub fn check(
             return Err(Fault::Budget);
         }
     }
-    Ok(())
+    // First validate the recovery itself. A missing refund or a forged decision
+    // must be distinguishable from a correctly observed holder fault.
+    match first_leak {
+        Some(fault) => Err(fault),
+        None => Ok(()),
+    }
 }
 
 fn check_access(before: &State, op: Op, reply: Reply, after: &State) -> Result<(), Fault> {
     match (op, reply) {
-        (Op::Carve(..) | Op::CarveBudget(..) | Op::CarveWithGrace(..), Reply::Child(_))
+        (Op::ExitMember(_), Reply::Exited { .. })
+        | (Op::Carve(..) | Op::CarveBudget(..) | Op::CarveWithGrace(..), Reply::Child(_))
         | (Op::Reserve(..), Reply::Permit(_))
         | (Op::Create(..) | Op::Duplicate(..) | Op::Transfer(..), Reply::Handle(_))
         | (Op::Read(_), Reply::Value(_))

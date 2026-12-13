@@ -10,6 +10,8 @@ Freeze an input schedule, run each step and stop on the first contract violation
 
 The service scheduler holds a pending operation until a selected lab turn. Reading a ticket consumes no virtual time. The object oracle distinguishes entry owner from object home. A transfer moves rights once and leaves the original home liable. Test both close orders. Reject a changed home, a forged read, a lost write and a successful second release of the same handle.
 
-`fos-lab budgets` records the work deadline and separate cleanup cutoff in five fixed virtual timer scenarios. Two meter the CPU reserved for cleanup. The leading number is the operation index. The `now` field is the sampled virtual tick. Read `cpu` as grant/free/spent, with remaining user grace shown separately. `spark-replay budgets` reproduces the complete run and checks the caller-supplied tree label. The default replay still requires the original six schedules.
+`fos-lab budgets` records the work deadline and separate cleanup cutoff in six fixed virtual timer scenarios. Three meter the CPU reserved for cleanup. The leading number is the operation index. The `now` field is the sampled virtual tick. Read `cpu` as grant/free/spent, with remaining user grace shown separately. `spark-replay budgets` reproduces the complete run and checks the caller-supplied tree label. The default replay still requires the original six schedules.
+
+`fos-lab budgets --leak` omits the rollback from the member exit scenario. The same checker must reject the exit even after the account balances. Report the first abandoned ticket on stderr and exit unsuccessfully without a trace. Repeat the command with the same tree label to reproduce the diagnostic.
 
 `spark-replay objects SEED` checks one complete `fos-lab objects SEED` trace against the requested seed and tree label. The corpus summary cannot satisfy this check. The label identifies the operator's selection and supplies no authentication.

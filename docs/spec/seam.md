@@ -30,6 +30,8 @@ The separate `budgets-v1` trace uses the virtual CPU wake ticks 69, 70 and 72. R
 
 Two further cases in the same recording meter user grace inside the CPU grant. At tick 70 spend one of two reserved CPU units. In one case roll back and retire, returning unused grace. In the other consume the second unit at the same tick. Require the fence before tick 72 and again after the timer sample. Record remaining grace separately from ordinary free CPU and check both totals and charge attribution.
 
+In the sixth case observe member exit after rollback at tick 70. Expect zero leaks, a closed child, ten free cost units and four free CPU units at the root. Run the same input separately with `fos-lab budgets --leak` to omit only the rollback. Ticket zero, held by the sole member of region one, must fault at exit. The child moves from two free cost units and one in escrow to three free and zero in escrow. The command must exit unsuccessfully with a reproducible diagnostic and no successful trace on stdout.
+
 ### LAB.02 execution contract
 
 At each turn release one scoped host thread for the named virtual CPU. The driver must observe its next yield or exit before releasing another. The current stack survives a yield. At the boundary advance logical time once, or to the CPU's requested wake tick if later. A script that skips an earlier ready timer, chooses a sleeping CPU while another is ready, resumes a finished CPU or ends early must fail. Missing workers must release all parked peers. Run trusted cooperative programs only.

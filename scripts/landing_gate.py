@@ -68,6 +68,9 @@ CASES = {
     "graft": ["proc_status", "proc_limits", "proc_statm", "proc_uid_map"],
     "fos-lab": ["tests::simulated_clock_follows_the_shared_contract"],
     "controls": [
+        "member_exit_exposes_leaks_even_after_recovery_and_retirement",
+        "metered_permit_races_cover_every_order_around_drain",
+        "an_exit_after_settlement_is_clean_and_cannot_invent_a_leak",
         "distinguish_cleanup_charges_from_balanced_ordinary_spend",
         "detect_missed_grace_expiry_and_forged_refunds",
         "detect_missed_early_and_reset_cleanup_cutoffs",
@@ -104,6 +107,7 @@ CASES = {
         "leaked_guards_stop_at_the_first_return_boundary",
     ],
     "replay": [
+        "abandoned_permit_stops_the_binary_at_exit_without_issuing_a_trace",
         "replay_detects_a_balanced_grace_swap_at_the_first_charge",
         "object_replay_binds_the_caller_tree_and_seed_across_processes",
         "object_replay_reports_the_first_changed_event_even_if_counts_match",
@@ -117,6 +121,8 @@ CASES = {
     ],
     "fos-reference": ["tests::retire_the_last_generation_instead_of_wrapping_the_slot"],
     "lifetime": [
+        "exit_reclaims_only_this_members_unsettled_permits_once",
+        "exit_and_timer_have_distinct_first_winners",
         "cleanup_cpu_is_reserved_before_publication_and_returned_once",
         "cleanup_stops_at_the_first_exhausted_resource",
         "timed_cleanup_fences_at_the_cutoff_without_a_second_signal",

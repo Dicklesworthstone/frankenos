@@ -105,6 +105,178 @@ fn control(m: &mut Model, op: Op, fault: Fault, corrupt: impl FnOnce(&mut State)
 }
 
 #[test]
+fn member_exit_exposes_leaks_even_after_recovery_and_retirement() {
+    use fos_reference::{Decision, Holder, ObligationKind, Refusal};
+    let mut m = Model::new(7);
+    observed(&mut m, Op::Carve(0, 5), Ok(Reply::Child(1)));
+    observed(&mut m, Op::Reserve(0, 2), Ok(Reply::Permit(0)));
+    control(&mut m, Op::Reserve(1, 0), Fault::Settlement, |s| {
+        s.tickets[1].holder = Holder::SoleMember(0);
+    });
+    observed(&mut m, Op::Reserve(1, 3), Ok(Reply::Permit(2)));
+    observed(&mut m, Op::Cancel(1), Ok(Reply::Done));
+    observed(&mut m, Op::DrainUntil(1, 10), Ok(Reply::Done));
+    observed(&mut m, Op::FinishCleanup(1), Err(Refusal::Busy));
+    let before = m.state().clone();
+    let exit = Op::ExitMember(1);
+    let result = m.step(exit);
+    assert_eq!(result, Ok(Reply::Exited { leaked: 2 }));
+    let after = m.state();
+    let leak = Fault::ObligationLeaked {
+        ticket: 1,
+        kind: ObligationKind::SemaphorePermit,
+        holder: Holder::SoleMember(1),
+        region: 1,
+        amount: 0,
+    };
+    assert_eq!(check(&before, exit, result, after), Err(leak));
+    assert_eq!(
+        check(&before, exit, Err(Refusal::Busy), &before),
+        Err(Fault::UnexpectedReply)
+    );
+    assert_eq!(
+        check(&before, exit, Ok(Reply::Exited { leaked: 1 }), after),
+        Err(Fault::Settlement)
+    );
+    for id in [1, 2] {
+        let mut silent = after.clone();
+        silent.tickets[id].decision = Decision::Aborted;
+        assert_eq!(
+            check(&before, exit, result, &silent),
+            Err(Fault::Settlement)
+        );
+    }
+    let mut foreign = after.clone();
+    foreign.tickets[0].decision = Decision::Leaked;
+    foreign.accounts[0].escrow = 0;
+    foreign.accounts[0].free = 2;
+    assert_eq!(
+        check(&before, exit, result, &foreign),
+        Err(Fault::Settlement)
+    );
+    for free in [2, 6] {
+        let mut wrong = after.clone();
+        wrong.accounts[1].free = free;
+        assert_eq!(check(&before, exit, result, &wrong), Err(Fault::Budget));
+    }
+    for op in [Op::Finalize(1), Op::Close(1)] {
+        let prior = m.state().clone();
+        let reply = m.step(op);
+        assert_eq!(reply, Ok(Reply::Done));
+        assert_eq!(check(&prior, op, reply, m.state()), Err(leak));
+    }
+}
+
+#[test]
+fn metered_permit_races_cover_every_order_around_drain() {
+    use fos_reference::{Cleanup, Decision, Holder, ObligationKind, Op::*};
+
+    // Compute the winner from positions alone, before seeing any reply.
+    fn race(ops: &[Op]) -> Decision {
+        let at = |op| ops.iter().position(|&x| x == op).unwrap();
+        let (commit, abort, cancel) = (at(Commit(0)), at(Abort(0)), at(Cancel(1)));
+        let (drain, exit) = (at(DrainUntil(1, 3)), at(ExitMember(1)));
+        let cutoff = at(AdvanceTo(3));
+        let expected = if commit < cancel.min(abort) {
+            Decision::Committed
+        } else if abort < cancel || (drain < abort && abort < exit.min(cutoff)) {
+            Decision::Aborted
+        } else if exit < cutoff {
+            Decision::Leaked
+        } else {
+            Decision::Reserved
+        };
+        let grant = Budget {
+            cpu: 1,
+            ..Budget::cost(1)
+        };
+        let mut m = Model::with_budget(grant);
+        observed(&mut m, CarveWithGrace(0, grant, 1), Ok(Reply::Child(1)));
+        observed(&mut m, Reserve(1, 1), Ok(Reply::Permit(0)));
+        for (step, &op) in ops.iter().enumerate() {
+            let before = m.state().clone();
+            let reply = m.step(op);
+            let verdict = if expected == Decision::Leaked && step >= exit {
+                Err(Fault::ObligationLeaked {
+                    ticket: 0,
+                    kind: ObligationKind::SemaphorePermit,
+                    holder: Holder::SoleMember(1),
+                    region: 1,
+                    amount: 1,
+                })
+            } else {
+                Ok(())
+            };
+            assert_eq!(
+                check(&before, op, reply, m.state()),
+                verdict,
+                "{ops:?} at {op:?}"
+            );
+        }
+        let cleanup = if exit < cutoff {
+            Cleanup::Finished
+        } else {
+            Cleanup::Expired
+        };
+        assert_eq!(m.state().accounts[1].cleanup, cleanup, "{ops:?}");
+        let actual = m.state().tickets[0].decision;
+        assert_eq!(actual, expected, "{ops:?}");
+        actual
+    }
+
+    // Each insertion is reversible, so every order occurs once.
+    let (mut commits, mut aborts, mut leaks, mut pending) = (0, 0, 0, 0);
+    for i in 0..4 {
+        for j in 0..5 {
+            for k in 0..6 {
+                let mut ops = vec![Cancel(1), DrainUntil(1, 3), ExitMember(1)];
+                ops.insert(i, Commit(0));
+                ops.insert(j, Abort(0));
+                ops.insert(k, AdvanceTo(3));
+                match race(&ops) {
+                    Decision::Committed => commits += 1,
+                    Decision::Aborted => aborts += 1,
+                    Decision::Leaked => leaks += 1,
+                    Decision::Reserved => pending += 1,
+                }
+            }
+        }
+    }
+    assert_eq!((commits, aborts, leaks, pending), (24, 34, 15, 47));
+}
+
+#[test]
+fn an_exit_after_settlement_is_clean_and_cannot_invent_a_leak() {
+    use fos_reference::{Decision, Refusal};
+    for winner in [Op::Commit(0), Op::Abort(0)] {
+        let mut m = Model::new(3);
+        observed(&mut m, Op::Carve(0, 3), Ok(Reply::Child(1)));
+        observed(&mut m, Op::Reserve(1, 3), Ok(Reply::Permit(0)));
+        observed(&mut m, winner, Ok(Reply::Done));
+        for op in [Op::Abort(0), Op::Commit(0)] {
+            observed(&mut m, op, Err(Refusal::Settled));
+        }
+        observed(&mut m, Op::Cancel(1), Ok(Reply::Done));
+        observed(&mut m, Op::DrainUntil(1, 3), Ok(Reply::Done));
+        let exited = control(&mut m, Op::ExitMember(1), Fault::Settlement, |s| {
+            s.tickets[0].decision = Decision::Leaked;
+        });
+        assert_eq!(exited, Reply::Exited { leaked: 0 });
+        observed(&mut m, Op::ExitMember(1), Err(Refusal::WrongPhase));
+        for op in [Op::AdvanceTo(3), Op::Finalize(1), Op::Close(1)] {
+            observed(&mut m, op, Ok(Reply::Done));
+        }
+        let root = &m.state().accounts[0];
+        let expected = if winner == Op::Commit(0) {
+            (0, 3)
+        } else {
+            (3, 0)
+        };
+        assert_eq!((root.free, root.spent), expected);
+    }
+}
+
+#[test]
 fn distinguish_cleanup_charges_from_balanced_ordinary_spend() {
     use fos_reference::{Cleanup, Refusal};
     let grant = Budget {

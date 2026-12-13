@@ -590,12 +590,14 @@ cargo run --quiet --locked --offline -p fos-lab --bin fos-lab |
 
 To see what happens when a deadline falls between reservation and commit, run the budget experiment. The helper gets 5 cost units and 4 CPU units. Its priority request of 9 is capped at 4. A commit at tick 69 stands. At tick 70 the work deadline wins, and the helper can still roll back. If cleanup expires at tick 72 with a member still present, the trace retains the outstanding reservation in Draining. Forced termination requires the future kernel.
 
-The last two runs reserve two of the helper's four CPU units for cleanup. In `GraceReturned` the helper uses one and returns the other at close. In `GraceExhausted` it uses both at tick 70, so rollback is already blocked before the timer fires. The trace shows ordinary CPU remaining separately from `grace`.
+The last three runs reserve two of the helper's four CPU units for cleanup. In `GraceReturned` the helper uses one and returns the other at close. In `GraceExhausted` it uses both at tick 70, so rollback is already blocked before the timer fires. The trace shows ordinary CPU remaining separately from `grace`. In `MemberExit` the helper rolls back, exits with zero leaks and leaves its parent with 10 free cost units and 4 free CPU units.
 
 ```sh
 cargo run --quiet --locked --offline -p fos-lab -- budgets |
   cargo run --quiet --locked --offline -p fos-lab --bin spark-replay -- budgets
 ```
+
+To see a leak, run `cargo run --quiet --locked --offline -p fos-lab -- budgets --leak`. This skips the rollback before exit. The model returns the held unit but keeps the fault on ticket 0. Expect a nonzero exit and an `ObligationLeaked` diagnostic on stderr at step 16. No successful trace is emitted.
 
 For a single object schedule, give both processes the same seed and `FOS_SOURCE_TREE` label. The replayer checks all 64 operations and replies plus the final counts. It rejects a different seed, tree or aggregate summary and reports the first differing line.
 

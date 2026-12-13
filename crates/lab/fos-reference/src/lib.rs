@@ -127,11 +127,26 @@ pub enum Decision {
     Reserved,
     Committed,
     Aborted,
+    /// Capacity was returned on holder exit. This terminal decision is a fault.
+    Leaked,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObligationKind {
+    SemaphorePermit,
+}
+
+/// The timed model has a single user holder per region and no kernel custody.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Holder {
+    SoleMember(Region),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reservation {
     pub owner: Region,
+    pub holder: Holder,
+    pub kind: ObligationKind,
     pub amount: u64,
     pub decision: Decision,
 }
@@ -216,6 +231,8 @@ pub enum Op {
     DrainUntil(Region, u64),
     /// Cooperative completion requires the member's reservations settled.
     FinishCleanup(Region),
+    /// An observed exit cannot be rejected because a user permit is live.
+    ExitMember(Region),
     /// The user cleanup CPU allowance ran out (§7.3).
     ExpireDrain(Region),
     Finalize(Region),
@@ -225,6 +242,7 @@ pub enum Op {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reply {
     Done,
+    Exited { leaked: usize },
     Child(Region),
     Permit(Ticket),
     Handle(Handle),
@@ -414,6 +432,35 @@ impl Model {
             .any(|t| t.owner == id && t.decision == Decision::Reserved)
     }
 
+    fn finish_member(&mut self, id: Region, exiting: bool) -> Result<Reply, Refusal> {
+        let a = self.account(id)?;
+        if a.phase != Phase::Draining || !matches!(a.cleanup, Cleanup::PendingUntil(_)) {
+            return Err(Refusal::WrongPhase);
+        }
+        if !exiting && self.has_reservations(id) {
+            return Err(Refusal::Busy);
+        }
+        let mut leaked = 0;
+        if exiting {
+            for t in &mut self.0.tickets {
+                if t.holder == Holder::SoleMember(id) && t.decision == Decision::Reserved {
+                    // §7.4 releases capacity but retains the evidence of abandonment.
+                    let payer = &mut self.0.accounts[t.owner];
+                    payer.escrow -= t.amount;
+                    payer.free += t.amount;
+                    t.decision = Decision::Leaked;
+                    leaked += 1;
+                }
+            }
+        }
+        self.0.accounts[id].cleanup = Cleanup::Finished;
+        if exiting {
+            Ok(Reply::Exited { leaked })
+        } else {
+            Ok(Reply::Done)
+        }
+    }
+
     fn advance(&mut self, id: Region, expected: Phase) -> Result<(), Refusal> {
         let a = self.account(id)?;
         if a.phase != expected {
@@ -515,6 +562,8 @@ impl Model {
                 let id = self.0.tickets.len();
                 self.0.tickets.push(Reservation {
                     owner,
+                    holder: Holder::SoleMember(owner),
+                    kind: ObligationKind::SemaphorePermit,
                     amount,
                     decision: Decision::Reserved,
                 });
@@ -586,16 +635,8 @@ impl Model {
                 };
                 a.cleanup.sample(self.0.now);
             }
-            Op::FinishCleanup(id) => {
-                let a = self.account(id)?;
-                if a.phase != Phase::Draining || !matches!(a.cleanup, Cleanup::PendingUntil(_)) {
-                    return Err(Refusal::WrongPhase);
-                }
-                if self.has_reservations(id) {
-                    return Err(Refusal::Busy);
-                }
-                self.0.accounts[id].cleanup = Cleanup::Finished;
-            }
+            Op::FinishCleanup(id) => return self.finish_member(id, false),
+            Op::ExitMember(id) => return self.finish_member(id, true),
             Op::ExpireDrain(id) => {
                 let a = self.0.accounts.get_mut(id).ok_or(Refusal::NoRegion)?;
                 if a.phase != Phase::Draining || a.cleanup.fenced() || a.cpu_grace.is_some() {

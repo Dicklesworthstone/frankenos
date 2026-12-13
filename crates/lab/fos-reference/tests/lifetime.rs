@@ -17,6 +17,87 @@ fn handle(result: Result<Reply, Refusal>) -> Handle {
 }
 
 #[test]
+fn exit_reclaims_only_this_members_unsettled_permits_once() {
+    use fos_reference::{Holder, ObligationKind};
+    let mut m = Model::new(12);
+    assert_eq!(m.step(Carve(ROOT, 8)), Ok(Reply::Child(1)));
+    assert_eq!(m.step(Carve(ROOT, 4)), Ok(Reply::Child(2)));
+    for (i, (r, n)) in [(2, 4), (1, 2), (1, 0), (1, 1), (1, 3), (1, 2)]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(m.step(Reserve(r, n)), Ok(Reply::Permit(i)));
+    }
+    rejected(&mut m, ExitMember(1), Refusal::WrongPhase);
+    for op in [Commit(1), Abort(3), Cancel(1), DrainUntil(1, 7)] {
+        assert_eq!(m.step(op), Ok(Reply::Done));
+    }
+    rejected(&mut m, FinishCleanup(1), Refusal::Busy);
+    let a = &m.state().accounts[1];
+    assert_eq!((a.free, a.escrow, a.spent), (1, 5, 2));
+    assert_eq!(m.step(ExitMember(1)), Ok(Reply::Exited { leaked: 3 }));
+    let a = &m.state().accounts[1];
+    assert_eq!((a.free, a.escrow, a.spent), (6, 0, 2));
+    assert_eq!(a.cleanup, Cleanup::Finished);
+    assert_eq!(m.state().accounts[2].escrow, 4);
+    assert_eq!(m.state().tickets[0].decision, Decision::Reserved);
+    assert_eq!(m.state().tickets[1].decision, Decision::Committed);
+    assert_eq!(m.state().tickets[3].decision, Decision::Aborted);
+    for (ticket, amount) in [(2, 0), (4, 3), (5, 2)] {
+        let t = &m.state().tickets[ticket];
+        assert_eq!(
+            (t.owner, t.holder, t.amount),
+            (1, Holder::SoleMember(1), amount)
+        );
+        assert_eq!(t.kind, ObligationKind::SemaphorePermit);
+        assert_eq!(t.decision, Decision::Leaked);
+        rejected(&mut m, Abort(ticket), Refusal::Settled);
+        rejected(&mut m, Commit(ticket), Refusal::Settled);
+    }
+    rejected(&mut m, ExitMember(1), Refusal::WrongPhase);
+    rejected(&mut m, FinishCleanup(1), Refusal::WrongPhase);
+    let history = m.state().tickets.clone();
+    for op in [AdvanceTo(7), Finalize(1), Close(1)] {
+        assert_eq!(m.step(op), Ok(Reply::Done));
+    }
+    assert_eq!(m.state().tickets, history);
+    assert_eq!(
+        (
+            m.state().accounts[ROOT].free,
+            m.state().accounts[ROOT].spent
+        ),
+        (6, 2)
+    );
+    assert_eq!(m.step(Commit(0)), Ok(Reply::Done));
+}
+
+#[test]
+fn exit_and_timer_have_distinct_first_winners() {
+    for expired in [false, true] {
+        let mut m = Model::new(u64::MAX);
+        assert_eq!(m.step(Carve(ROOT, u64::MAX)), Ok(Reply::Child(1)));
+        assert_eq!(m.step(Reserve(1, u64::MAX)), Ok(Reply::Permit(0)));
+        for op in [Cancel(1), DrainUntil(1, 6), AdvanceTo(5)] {
+            assert_eq!(m.step(op), Ok(Reply::Done));
+        }
+        if expired {
+            assert_eq!(m.step(AdvanceTo(6)), Ok(Reply::Done));
+            rejected(&mut m, ExitMember(1), Refusal::WrongPhase);
+            assert_eq!(m.state().tickets[0].decision, Decision::Reserved);
+            assert_eq!(m.state().accounts[1].escrow, u64::MAX);
+            rejected(&mut m, Finalize(1), Refusal::ForcedFinalizationRequired);
+        } else {
+            assert_eq!(m.step(ExitMember(1)), Ok(Reply::Exited { leaked: 1 }));
+            for op in [AdvanceTo(6), Finalize(1), Close(1)] {
+                assert_eq!(m.step(op), Ok(Reply::Done));
+            }
+            assert_eq!(m.state().accounts[ROOT].free, u64::MAX);
+            assert_eq!(m.state().tickets[0].decision, Decision::Leaked);
+        }
+    }
+}
+
+#[test]
 fn cleanup_cpu_is_reserved_before_publication_and_returned_once() {
     use Refusal::{Closing, Exhausted, WrongPhase};
     let grant = Budget {
@@ -111,6 +192,7 @@ fn cleanup_stops_at_the_first_exhausted_resource() {
         );
         rejected(&mut m, SpendCleanup(1, 1), WrongPhase);
         rejected(&mut m, FinishCleanup(1), WrongPhase);
+        rejected(&mut m, ExitMember(1), WrongPhase);
         rejected(&mut m, Abort(0), Closing);
         rejected(&mut m, Read(alias), Closing);
         rejected(&mut m, Finalize(1), ForcedFinalizationRequired);

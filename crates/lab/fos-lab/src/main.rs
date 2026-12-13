@@ -9,6 +9,7 @@ fn main() -> Result<(), String> {
     let trace = match args.as_slice() {
         [] => fos_lab::campaign(tree)?,
         [cmd] if cmd == "budgets" => fos_lab::budget_campaign(tree)?,
+        [cmd, flag] if cmd == "budgets" && flag == "--leak" => fos_lab::budget_leak(tree)?,
         [cmd] if cmd == "objects" => fos_lab::objects::campaign(tree, None)?,
         [cmd, seed] if cmd == "objects" => {
             let seed = seed
@@ -17,7 +18,7 @@ fn main() -> Result<(), String> {
                 .ok_or("expected a u64 seed")?;
             fos_lab::objects::campaign(tree, Some(seed))?
         }
-        _ => return Err("usage: fos-lab [budgets | objects [SEED]]".into()),
+        _ => return Err("usage: fos-lab [budgets [--leak] | objects [SEED]]".into()),
     };
     io::stdout()
         .lock()

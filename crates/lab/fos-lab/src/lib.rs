@@ -111,6 +111,10 @@ impl Driver {
                 t.decision, t.owner, t.amount
             )
             .expect("string write");
+            if self.record_budget {
+                write!(self.trace, " kind={:?} holder={:?}", t.kind, t.holder)
+                    .expect("string write");
+            }
         }
         for (&i, h) in &state.entries {
             write!(
@@ -258,6 +262,8 @@ enum Settlement {
     ExpiredDrain,
     GraceReturned,
     GraceExhausted,
+    MemberExit,
+    AbandonedPermit,
 }
 
 fn budget_case(case: Settlement, ticks: [u64; 4]) -> Result<String, Failure> {
@@ -290,7 +296,13 @@ fn budget_case(case: Settlement, ticks: [u64; 4]) -> Result<String, Failure> {
         generation: 1,
     };
     d.apply(AdvanceTo(start), done)?;
-    let metered = matches!(case, Settlement::GraceReturned | Settlement::GraceExhausted);
+    let metered = matches!(
+        case,
+        Settlement::GraceReturned
+            | Settlement::GraceExhausted
+            | Settlement::MemberExit
+            | Settlement::AbandonedPermit
+    );
     let carve = if metered {
         CarveWithGrace(ROOT, request, 2)
     } else {
@@ -337,12 +349,21 @@ fn budget_case(case: Settlement, ticks: [u64; 4]) -> Result<String, Failure> {
         d.apply(Read(alias), Err(Refusal::Closing))?;
         d.apply(Finalize(1), Err(Refusal::ForcedFinalizationRequired))?;
     }
-    if matches!(case, Settlement::Rollback | Settlement::GraceReturned) {
+    if matches!(
+        case,
+        Settlement::Rollback | Settlement::GraceReturned | Settlement::MemberExit
+    ) {
         d.apply(Abort(0), done)?;
     }
     let stranded = matches!(case, Settlement::ExpiredDrain | Settlement::GraceExhausted);
     if !stranded {
-        d.apply(FinishCleanup(1), done)?;
+        if matches!(case, Settlement::MemberExit | Settlement::AbandonedPermit) {
+            // Zero leaks is the acceptance criterion for both inputs. The oracle
+            // checks the observed count and reports abandonment before this comparison.
+            d.apply(ExitMember(1), Ok(Reply::Exited { leaked: 0 }))?;
+        } else {
+            d.apply(FinishCleanup(1), done)?;
+        }
         d.apply(Finalize(1), done)?;
         d.apply(Close(1), done)?;
         d.apply(Read(alias), Err(Refusal::Revoked))?;
@@ -370,7 +391,9 @@ fn budget_case(case: Settlement, ticks: [u64; 4]) -> Result<String, Failure> {
     let expected = match case {
         Settlement::EarlyCommit => (9, 5, 3, 1, Phase::Closed, 0, Decision::Committed),
         Settlement::Rollback => (10, 5, 2, 1, Phase::Closed, 0, Decision::Aborted),
-        Settlement::GraceReturned => (10, 4, 2, 2, Phase::Closed, 0, Decision::Aborted),
+        Settlement::GraceReturned | Settlement::MemberExit | Settlement::AbandonedPermit => {
+            (10, 4, 2, 2, Phase::Closed, 0, Decision::Aborted)
+        }
         Settlement::ExpiredDrain | Settlement::GraceExhausted => {
             (7, 2, 0, 0, Phase::Draining, 1, Decision::Reserved)
         }
@@ -385,8 +408,27 @@ fn budget_case(case: Settlement, ticks: [u64; 4]) -> Result<String, Failure> {
     Ok(d.trace)
 }
 
-/// Freeze the virtual timer turns before applying any budget operations.
+/// Run all normal scenarios. A fault injection cannot substitute for a clean run.
 pub fn budget_campaign(tree: &str) -> Result<Evidence<Simulated, String>, String> {
+    run_budgets(
+        tree,
+        &[
+            Settlement::EarlyCommit,
+            Settlement::Rollback,
+            Settlement::ExpiredDrain,
+            Settlement::GraceReturned,
+            Settlement::GraceExhausted,
+            Settlement::MemberExit,
+        ],
+    )
+}
+
+/// Omit just the rollback from MemberExit. The same observer must stop the run.
+pub fn budget_leak(tree: &str) -> Result<Evidence<Simulated, String>, String> {
+    run_budgets(tree, &[Settlement::AbandonedPermit])
+}
+
+fn run_budgets(tree: &str, cases: &[Settlement]) -> Result<Evidence<Simulated, String>, String> {
     validate_tree(tree)?;
     let turns = cpu::run(1, &[0; 4], |cpu| {
         cpu.sleep_until(69)?;
@@ -399,15 +441,12 @@ pub fn budget_campaign(tree: &str) -> Result<Evidence<Simulated, String>, String
         return Err(format!("unexpected budget ticks {ticks:?}"));
     }
     let mut trace = format!("budgets-v1 Simulated tree={tree}\ncpu={turns:?}\n");
-    for case in [
-        Settlement::EarlyCommit,
-        Settlement::Rollback,
-        Settlement::ExpiredDrain,
-        Settlement::GraceReturned,
-        Settlement::GraceExhausted,
-    ] {
+    for &case in cases {
         writeln!(trace, "case={case:?}").expect("string write");
-        trace.push_str(&budget_case(case, ticks).map_err(|e| format!("{case:?} {e:?}"))?);
+        trace.push_str(
+            &budget_case(case, ticks)
+                .map_err(|e| format!("budgets-v1 Simulated tree={tree} case={case:?} {e:?}"))?,
+        );
     }
     Ok(simulated(trace))
 }

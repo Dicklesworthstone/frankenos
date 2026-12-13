@@ -35,10 +35,11 @@ fn budget_deadlines_and_cleanup_replay_across_processes() {
         ("ExpiredDrain", "r0=Open/12/7/5/0/0 cpu=6/2/0", "Reserved"),
         ("GraceReturned", "r0=Open/12/10/0/0/2 cpu=6/4/2", "Aborted"),
         ("GraceExhausted", "r0=Open/12/7/5/0/0 cpu=6/2/0", "Reserved"),
+        ("MemberExit", "r0=Open/12/10/0/0/2 cpu=6/4/2", "Aborted"),
     ] {
         let case = cases.next().unwrap();
         assert_eq!(case.lines().next(), Some(name));
-        if matches!(name, "GraceReturned" | "GraceExhausted") {
+        if matches!(name, "GraceReturned" | "GraceExhausted" | "MemberExit") {
             assert!(case.contains("cpu=4/2/0 ceiling=4 deadline=70 grace=Some(2)"));
             assert!(case.contains("cpu=4/1/2 ceiling=4 deadline=70 grace=Some(1)"));
         } else {
@@ -63,6 +64,7 @@ fn budget_deadlines_and_cleanup_replay_across_processes() {
             .unwrap();
         assert!(end.contains(balance), "{end}");
         assert!(end.contains(&format!("t0={decision}/1/1")), "{end}");
+        assert!(end.contains("kind=SemaphorePermit holder=SoleMember(1)"));
         if matches!(name, "ExpiredDrain" | "GraceExhausted") {
             assert!(cutoff.contains("cleanup=Expired expired=true"));
             assert!(case.contains("Abort(0) Err(Closing) now=72"));
@@ -78,7 +80,12 @@ fn budget_deadlines_and_cleanup_replay_across_processes() {
             }
             assert!(end.contains("expired=true"));
         } else {
-            assert!(case.contains("FinishCleanup(1) Ok(Done) now=70"));
+            if name == "MemberExit" {
+                assert!(case.contains("16 Abort(0) Ok(Done) now=70"));
+                assert!(case.contains("17 ExitMember(1) Ok(Exited { leaked: 0 }) now=70"));
+            } else {
+                assert!(case.contains("FinishCleanup(1) Ok(Done) now=70"));
+            }
             assert!(cutoff.contains("cleanup=Finished expired=false"));
             assert!(end.contains("r1=Closed/5/0/0/0/"));
         }
@@ -95,6 +102,38 @@ fn budget_deadlines_and_cleanup_replay_across_processes() {
     let refused = replay_process(&["budgets"], damaged.as_bytes());
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("budget replay diverged at line 5"));
+}
+
+#[test]
+fn abandoned_permit_stops_the_binary_at_exit_without_issuing_a_trace() {
+    let tree = "1234567890abcdef1234567890abcdef12345678";
+    let run = |label: &str| {
+        Command::new(env!("CARGO_BIN_EXE_fos-lab"))
+            .env("FOS_SOURCE_TREE", label)
+            .args(["budgets", "--leak"])
+            .output()
+            .unwrap()
+    };
+    let first = run(tree);
+    let second = run(tree);
+    assert_eq!(first.status.code(), Some(1));
+    assert_eq!(second.status, first.status);
+    assert!(first.stdout.is_empty() && second.stdout.is_empty());
+    assert_eq!(first.stderr, second.stderr);
+    let diagnostic = std::str::from_utf8(&first.stderr).unwrap();
+    assert!(diagnostic.contains(&format!(
+        "budgets-v1 Simulated tree={tree} case=AbandonedPermit"
+    )));
+    assert!(diagnostic.contains("step: 16, op: ExitMember(1)"));
+    assert!(diagnostic.contains("ObligationLeaked { ticket: 0, kind: SemaphorePermit, holder: SoleMember(1), region: 1, amount: 1 }"), "{diagnostic}");
+    assert!(
+        !replay_at(tree, &["budgets"], &first.stderr)
+            .status
+            .success()
+    );
+    let invalid = run("bogus");
+    assert!(!invalid.status.success() && invalid.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("expected a Git tree ID"));
 }
 
 #[test]
@@ -136,6 +175,8 @@ fn replay_requires_the_selected_profile_and_exact_input() {
         ("cpu=4/3/1", "cpu=4/4/0"),
         ("cause=Some(Deadline)", "cause=Some(User)"),
         ("expired=true", "expired=false"),
+        ("holder=SoleMember(1)", "holder=SoleMember(0)"),
+        ("Exited { leaked: 0 }", "Exited { leaked: 1 }"),
     ] {
         let edited = trace.replacen(marker, forged, 1);
         assert_ne!(&edited, trace);
@@ -158,6 +199,22 @@ fn verify_full_objects_corpus() {
             .starts_with("objects-v1 Simulated subject=fos-reference tree=unbound corpus\n")
     );
     assert!(fos_lab::objects::replay(summary.value(), "unbound", 42).is_err());
+    let count = |name: &str| {
+        summary
+            .value()
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+    };
+    for (left, right) in [
+        ("committed=", "aborted="),
+        ("home_first=", "receiver_first="),
+    ] {
+        assert!(count(left) > 0 && count(right) > 0);
+        assert_eq!(count(left) + count(right), 16_384);
+    }
 }
 
 #[test]
