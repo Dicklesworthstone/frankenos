@@ -15,6 +15,7 @@ pub enum RegistryGroup {
     ProofManifest,
     LinuxAbi,
     Claims,
+    Deps,
     Targets,
     Edges,
 }
@@ -28,6 +29,7 @@ impl fmt::Display for RegistryGroup {
             Self::ProofManifest => "ProofManifest",
             Self::LinuxAbi => "LinuxAbi",
             Self::Claims => "Claims",
+            Self::Deps => "Deps",
             Self::Targets => "Targets",
             Self::Edges => "Edges",
         })
@@ -64,6 +66,15 @@ pub enum RegistryReason {
     StaleCommit,
     UnledgeredMeasurement,
     InvalidTargetClaim,
+    MissingRequiredArea,
+    UnknownArea,
+    MissingReviewer,
+    MissingOpenMetadata,
+    ForbiddenTokioCrate,
+    KernelExternalCrate,
+    ForbiddenNativeC,
+    UnreviewedTransitiveDep,
+    InvalidClosureSpec,
 }
 
 impl fmt::Display for RegistryReason {
@@ -97,6 +108,15 @@ impl fmt::Display for RegistryReason {
             Self::StaleCommit => "StaleCommit",
             Self::UnledgeredMeasurement => "UnledgeredMeasurement",
             Self::InvalidTargetClaim => "InvalidTargetClaim",
+            Self::MissingRequiredArea => "MissingRequiredArea",
+            Self::UnknownArea => "UnknownArea",
+            Self::MissingReviewer => "MissingReviewer",
+            Self::MissingOpenMetadata => "MissingOpenMetadata",
+            Self::ForbiddenTokioCrate => "ForbiddenTokioCrate",
+            Self::KernelExternalCrate => "KernelExternalCrate",
+            Self::ForbiddenNativeC => "ForbiddenNativeC",
+            Self::UnreviewedTransitiveDep => "UnreviewedTransitiveDep",
+            Self::InvalidClosureSpec => "InvalidClosureSpec",
         })
     }
 }
@@ -1745,5 +1765,422 @@ pub fn check_claims_text(
         claims: claim_rows.len(),
         targets: target_rows.len(),
         unrun: unrun_count,
+    })
+}
+
+/// One observed transitive dependency edge in a permitted GOV.06 family.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DepClosureObservation {
+    pub decision_id: String,
+    pub root_crate: String,
+    pub transitive_crate: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DepsReport {
+    pub decisions: usize,
+    pub decided: usize,
+    pub open: usize,
+    pub closure_edges: usize,
+}
+
+const REQUIRED_GOV06_AREAS: &[&str] = &[
+    "kernel-crypto",
+    "service-crypto",
+    "certificates",
+    "compression",
+    "serialization",
+    "fonts",
+    "codecs",
+    "shader-frontend",
+];
+
+fn is_valid_crate_ident(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && !name.starts_with('-')
+}
+
+fn is_tokio_ecosystem_crate(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "tokio"
+        || lower.starts_with("tokio-")
+        || lower.starts_with("tokio_")
+        || lower == "hyper-util"
+        || lower == "tower-http"
+        || lower == "axum"
+}
+
+fn is_valid_iso_date(date: &str) -> bool {
+    let b = date.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return false;
+    }
+    let digits_ok = b[..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[8..10].iter().all(u8::is_ascii_digit);
+    if !digits_ok {
+        return false;
+    }
+    let month: u32 = date[5..7].parse().unwrap_or(0);
+    let day: u32 = date[8..10].parse().unwrap_or(0);
+    (1..=12).contains(&month) && (1..=31).contains(&day)
+}
+
+struct ParsedDepDecision {
+    scope: String,
+    decided: bool,
+    admitted: BTreeSet<String>,
+    closure: BTreeSet<String>,
+}
+
+/// GOV.06 dependency admission & transitive closure validator (`registries/deps.toml`, plan §32.5).
+pub fn check_deps_text(
+    text: &str,
+    observed: &[DepClosureObservation],
+) -> Result<DepsReport, RegistryFinding> {
+    let doc = parse_registry(text, "deps.toml", RegistryGroup::Deps)?;
+
+    let rows = doc
+        .arrays
+        .get("decisions")
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| {
+            finding(
+                RegistryGroup::Deps,
+                1,
+                "decisions",
+                RegistryReason::MissingRequiredArea,
+            )
+        })?;
+
+    let mut seen_ids = BTreeSet::new();
+    let mut seen_areas = BTreeSet::new();
+    let mut by_id: BTreeMap<String, ParsedDepDecision> = BTreeMap::new();
+    let mut decided_count = 0usize;
+    let mut open_count = 0usize;
+
+    for (idx, table) in rows.iter().enumerate() {
+        let row = idx + 1;
+        let id = req_non_empty(
+            table,
+            "id",
+            RegistryGroup::Deps,
+            row,
+            RegistryReason::ParseError,
+        )?;
+        if !seen_ids.insert(id.to_owned()) {
+            return Err(finding(
+                RegistryGroup::Deps,
+                row,
+                id,
+                RegistryReason::DuplicateId,
+            ));
+        }
+
+        let area = req_non_empty(
+            table,
+            "area",
+            RegistryGroup::Deps,
+            row,
+            RegistryReason::UnknownArea,
+        )?;
+        if !REQUIRED_GOV06_AREAS.contains(&area) {
+            return Err(finding(
+                RegistryGroup::Deps,
+                row,
+                area,
+                RegistryReason::UnknownArea,
+            ));
+        }
+        if !seen_areas.insert(area.to_owned()) {
+            return Err(finding(
+                RegistryGroup::Deps,
+                row,
+                area,
+                RegistryReason::DuplicateId,
+            ));
+        }
+
+        req_non_empty(
+            table,
+            "need",
+            RegistryGroup::Deps,
+            row,
+            RegistryReason::ParseError,
+        )?;
+        req_non_empty(
+            table,
+            "why_no_suite",
+            RegistryGroup::Deps,
+            row,
+            RegistryReason::ParseError,
+        )?;
+        req_non_empty(
+            table,
+            "unsafe_digest",
+            RegistryGroup::Deps,
+            row,
+            RegistryReason::ParseError,
+        )?;
+        req_non_empty(
+            table,
+            "removal_path",
+            RegistryGroup::Deps,
+            row,
+            RegistryReason::ParseError,
+        )?;
+        req_non_empty(
+            table,
+            "plan_ref",
+            RegistryGroup::Deps,
+            row,
+            RegistryReason::ParseError,
+        )?;
+
+        let scope = req_non_empty(
+            table,
+            "scope",
+            RegistryGroup::Deps,
+            row,
+            RegistryReason::ParseError,
+        )?;
+        if !matches!(scope, "kernel" | "service" | "confined-helper" | "tool") {
+            return Err(finding(
+                RegistryGroup::Deps,
+                row,
+                id,
+                RegistryReason::ParseError,
+            ));
+        }
+
+        let Some(no_c) = table.get_bool("no_c") else {
+            return Err(finding(
+                RegistryGroup::Deps,
+                row,
+                id,
+                RegistryReason::ParseError,
+            ));
+        };
+        if !no_c && scope != "confined-helper" {
+            return Err(finding(
+                RegistryGroup::Deps,
+                row,
+                id,
+                RegistryReason::ForbiddenNativeC,
+            ));
+        }
+
+        let status = req_non_empty(
+            table,
+            "status",
+            RegistryGroup::Deps,
+            row,
+            RegistryReason::ParseError,
+        )?;
+        let is_decided = match status {
+            "decided" => {
+                let reviewer = table.get_str("reviewer").unwrap_or("").trim();
+                if reviewer.is_empty() {
+                    return Err(finding(
+                        RegistryGroup::Deps,
+                        row,
+                        id,
+                        RegistryReason::MissingReviewer,
+                    ));
+                }
+                decided_count += 1;
+                true
+            }
+            "open" => {
+                let owner = table.get_str("owner").unwrap_or("").trim();
+                let due = table.get_str("review_due").unwrap_or("").trim();
+                let gate = table.get_str("deciding_gate").unwrap_or("").trim();
+                if owner.is_empty() || !is_valid_iso_date(due) || !VALID_STAGES.contains(&gate) {
+                    return Err(finding(
+                        RegistryGroup::Deps,
+                        row,
+                        id,
+                        RegistryReason::MissingOpenMetadata,
+                    ));
+                }
+                open_count += 1;
+                false
+            }
+            _ => {
+                return Err(finding(
+                    RegistryGroup::Deps,
+                    row,
+                    id,
+                    RegistryReason::ParseError,
+                ));
+            }
+        };
+
+        let Some(admitted_arr) = table.get_array("admitted_crates") else {
+            return Err(finding(
+                RegistryGroup::Deps,
+                row,
+                id,
+                RegistryReason::InvalidClosureSpec,
+            ));
+        };
+        let Some(closure_arr) = table.get_array("transitive_closure") else {
+            return Err(finding(
+                RegistryGroup::Deps,
+                row,
+                id,
+                RegistryReason::InvalidClosureSpec,
+            ));
+        };
+
+        let mut admitted = BTreeSet::new();
+        for c in admitted_arr {
+            if !is_valid_crate_ident(c) {
+                return Err(finding(
+                    RegistryGroup::Deps,
+                    row,
+                    id,
+                    RegistryReason::InvalidClosureSpec,
+                ));
+            }
+            if is_tokio_ecosystem_crate(c) {
+                return Err(finding(
+                    RegistryGroup::Deps,
+                    row,
+                    format!("{id}/{c}"),
+                    RegistryReason::ForbiddenTokioCrate,
+                ));
+            }
+            admitted.insert(c.clone());
+        }
+
+        let mut closure = BTreeSet::new();
+        for c in closure_arr {
+            if !is_valid_crate_ident(c) {
+                return Err(finding(
+                    RegistryGroup::Deps,
+                    row,
+                    id,
+                    RegistryReason::InvalidClosureSpec,
+                ));
+            }
+            if is_tokio_ecosystem_crate(c) {
+                return Err(finding(
+                    RegistryGroup::Deps,
+                    row,
+                    format!("{id}/{c}"),
+                    RegistryReason::ForbiddenTokioCrate,
+                ));
+            }
+            closure.insert(c.clone());
+        }
+
+        if scope == "kernel" && (!admitted.is_empty() || !closure.is_empty()) {
+            return Err(finding(
+                RegistryGroup::Deps,
+                row,
+                id,
+                RegistryReason::KernelExternalCrate,
+            ));
+        }
+
+        if !is_decided && (!admitted.is_empty() || !closure.is_empty()) {
+            return Err(finding(
+                RegistryGroup::Deps,
+                row,
+                id,
+                RegistryReason::UnreviewedTransitiveDep,
+            ));
+        }
+
+        for c in &admitted {
+            if !closure.contains(c) {
+                return Err(finding(
+                    RegistryGroup::Deps,
+                    row,
+                    format!("{id}/{c}"),
+                    RegistryReason::InvalidClosureSpec,
+                ));
+            }
+        }
+
+        by_id.insert(
+            id.to_owned(),
+            ParsedDepDecision {
+                scope: scope.to_owned(),
+                decided: is_decided,
+                admitted,
+                closure,
+            },
+        );
+    }
+
+    for &required_area in REQUIRED_GOV06_AREAS {
+        if !seen_areas.contains(required_area) {
+            return Err(finding(
+                RegistryGroup::Deps,
+                0,
+                required_area,
+                RegistryReason::MissingRequiredArea,
+            ));
+        }
+    }
+
+    for (idx, obs) in observed.iter().enumerate() {
+        let row = idx + 1;
+        if is_tokio_ecosystem_crate(&obs.root_crate) {
+            return Err(finding(
+                RegistryGroup::Deps,
+                row,
+                format!("{}/{}", obs.decision_id, obs.root_crate),
+                RegistryReason::ForbiddenTokioCrate,
+            ));
+        }
+        if is_tokio_ecosystem_crate(&obs.transitive_crate) {
+            return Err(finding(
+                RegistryGroup::Deps,
+                row,
+                format!("{}/{}", obs.decision_id, obs.transitive_crate),
+                RegistryReason::ForbiddenTokioCrate,
+            ));
+        }
+        let Some(decision) = by_id.get(&obs.decision_id) else {
+            return Err(finding(
+                RegistryGroup::Deps,
+                row,
+                format!("{}/{}", obs.decision_id, obs.transitive_crate),
+                RegistryReason::UnreviewedTransitiveDep,
+            ));
+        };
+        if decision.scope == "kernel" {
+            return Err(finding(
+                RegistryGroup::Deps,
+                row,
+                format!("{}/{}", obs.decision_id, obs.transitive_crate),
+                RegistryReason::KernelExternalCrate,
+            ));
+        }
+        if !decision.decided
+            || !decision.admitted.contains(&obs.root_crate)
+            || !decision.closure.contains(&obs.transitive_crate)
+        {
+            return Err(finding(
+                RegistryGroup::Deps,
+                row,
+                format!("{}/{}", obs.decision_id, obs.transitive_crate),
+                RegistryReason::UnreviewedTransitiveDep,
+            ));
+        }
+    }
+
+    Ok(DepsReport {
+        decisions: rows.len(),
+        decided: decided_count,
+        open: open_count,
+        closure_edges: observed.len(),
     })
 }

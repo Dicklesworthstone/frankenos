@@ -912,4 +912,105 @@ fn real() {
             RegistryReason::StaleCommit
         );
     }
+
+    #[test]
+    fn gov06_deps_admission_and_closure_rejects_unreviewed_transitive_tokio_and_kernel_ext() {
+        use crate::registries::{DepClosureObservation, check_deps_text};
+
+        let deps = fs::read_to_string(repo_root().join("registries/deps.toml")).expect("deps.toml");
+        let clean_edges = vec![
+            DepClosureObservation {
+                decision_id: "DEP-SVC-CRYPTO".into(),
+                root_crate: "fgit-ssh".into(),
+                transitive_crate: "fgit-ssh".into(),
+            },
+            DepClosureObservation {
+                decision_id: "DEP-SVC-CRYPTO".into(),
+                root_crate: "asupersync".into(),
+                transitive_crate: "asupersync".into(),
+            },
+            DepClosureObservation {
+                decision_id: "DEP-COMPRESS".into(),
+                root_crate: "fgit-deflate".into(),
+                transitive_crate: "fgit-deflate".into(),
+            },
+        ];
+        let rep = check_deps_text(&deps, &clean_edges).expect("live deps.toml must pass GOV.06");
+        assert_eq!(rep.decisions, 8);
+        assert_eq!(rep.decided, 6);
+        assert_eq!(rep.open, 2);
+        assert_eq!(rep.closure_edges, 3);
+
+        // Seeded fault 1 (fos-oiv1l Notes): substitute an unreviewed transitive dep in a permitted family.
+        let mut substituted = clean_edges.clone();
+        substituted[2].transitive_crate = "unreviewed-zlib-ng-sys".into();
+        let err = check_deps_text(&deps, &substituted).unwrap_err();
+        assert_eq!(err.group, RegistryGroup::Deps);
+        assert_eq!(err.row, 3);
+        assert_eq!(err.key, "DEP-COMPRESS/unreviewed-zlib-ng-sys");
+        assert_eq!(err.reason, RegistryReason::UnreviewedTransitiveDep);
+
+        // Seeded fault 2: Tokio ecosystem crate injected anywhere fails closed.
+        let mut tokio_edges = clean_edges.clone();
+        tokio_edges[1].transitive_crate = "tokio-runtime".into();
+        let err = check_deps_text(&deps, &tokio_edges).unwrap_err();
+        assert_eq!(err.group, RegistryGroup::Deps);
+        assert_eq!(err.row, 2);
+        assert_eq!(err.key, "DEP-SVC-CRYPTO/tokio-runtime");
+        assert_eq!(err.reason, RegistryReason::ForbiddenTokioCrate);
+
+        // Seeded fault 3: External crate injected into kernel scope fails closed (C2).
+        let kernel_ext = vec![DepClosureObservation {
+            decision_id: "DEP-KERNEL-CRYPTO".into(),
+            root_crate: "rand_core".into(),
+            transitive_crate: "rand_core".into(),
+        }];
+        let err = check_deps_text(&deps, &kernel_ext).unwrap_err();
+        assert_eq!(err.group, RegistryGroup::Deps);
+        assert_eq!(err.row, 1);
+        assert_eq!(err.key, "DEP-KERNEL-CRYPTO/rand_core");
+        assert_eq!(err.reason, RegistryReason::KernelExternalCrate);
+
+        // Seeded fault 4: Crate smuggled under an [OPEN] decision fails closed.
+        let open_smuggle = vec![DepClosureObservation {
+            decision_id: "DEP-CERTS".into(),
+            root_crate: "x509-parser".into(),
+            transitive_crate: "x509-parser".into(),
+        }];
+        let err = check_deps_text(&deps, &open_smuggle).unwrap_err();
+        assert_eq!(err.group, RegistryGroup::Deps);
+        assert_eq!(err.key, "DEP-CERTS/x509-parser");
+        assert_eq!(err.reason, RegistryReason::UnreviewedTransitiveDep);
+
+        // Seeded fault 5: Decided row missing reviewer fails closed.
+        let no_reviewer = deps.replacen("reviewer = \"gov06-crypto-review\"", "reviewer = \"\"", 1);
+        let err = check_deps_text(&no_reviewer, &[]).unwrap_err();
+        assert_eq!(err.group, RegistryGroup::Deps);
+        assert_eq!(err.key, "DEP-KERNEL-CRYPTO");
+        assert_eq!(err.reason, RegistryReason::MissingReviewer);
+
+        // Seeded fault 6: [OPEN] row missing ISO date fails closed.
+        let bad_date = deps.replacen("review_due = \"2026-12-31\"", "review_due = \"tbd\"", 1);
+        let err = check_deps_text(&bad_date, &[]).unwrap_err();
+        assert_eq!(err.group, RegistryGroup::Deps);
+        assert_eq!(err.key, "DEP-CERTS");
+        assert_eq!(err.reason, RegistryReason::MissingOpenMetadata);
+
+        // Seeded fault 7: Native C dependency on non-confined-helper row fails closed.
+        let native_c = deps.replacen("no_c = true", "no_c = false", 1);
+        let err = check_deps_text(&native_c, &[]).unwrap_err();
+        assert_eq!(err.group, RegistryGroup::Deps);
+        assert_eq!(err.key, "DEP-KERNEL-CRYPTO");
+        assert_eq!(err.reason, RegistryReason::ForbiddenNativeC);
+
+        // Seeded fault 8: Dropping a required §32.5 area fails closed.
+        let cut = deps
+            .find("\n[[decisions]]\nid = \"DEP-SHADER-FRONTEND\"")
+            .unwrap();
+        let missing_area = format!("{}\n", &deps[..cut]);
+        let err = check_deps_text(&missing_area, &[]).unwrap_err();
+        assert_eq!(err.group, RegistryGroup::Deps);
+        assert_eq!(err.key, "shader-frontend");
+        assert_eq!(err.reason, RegistryReason::MissingRequiredArea);
+    }
 }

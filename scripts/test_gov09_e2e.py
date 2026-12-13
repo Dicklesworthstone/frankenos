@@ -22,6 +22,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -401,10 +402,22 @@ def tree_identity() -> str:
 
 
 def extract_receipt(output: str) -> str:
-    for tok in output.split():
-        if tok.startswith("receipt="):
-            return tok.split("=", 1)[1].strip()
+    receipts = [tok[8:] for tok in output.split() if tok.startswith("receipt=")]
+    if len(receipts) == 1 and re.fullmatch("[a-f0-9]{64}", receipts[0]):
+        return receipts[0]
     return ""
+
+
+def fixture_digests(run: str) -> dict[str, str]:
+    """Materialize just the inputs, before launching Cargo and on offline replay."""
+    with tempfile.TemporaryDirectory(prefix="fos-mir-inputs-") as tmp:
+        result = {}
+        for case in CASES:
+            path = Path(tmp) / case
+            path.mkdir()
+            prepare_case(case, path, hashlib.sha256(run.encode()).hexdigest(), {})
+            result[case] = sha_tree(path)
+        return result
 
 
 def prepare_case(
@@ -491,7 +504,7 @@ def prepare_case(
             "--target-name", "subject",
             "--unsafe-crates", str(allow),
             "--unsafe-ledger", str(ledger),
-            "--expected-receipt", saved_receipts.get("ffp-ledgered-macro-unsafe-control", "0" * 64),
+            "--expected-receipt", saved_receipts.get("ffp-ledgered-macro-unsafe-control", ""),
         ]
 
     if case == "xql-generic-hosted-escape":
@@ -656,7 +669,7 @@ def prepare_case(
             "--unsafe-ledger", str(empty_ledger),
             "--irq-entry", "irq_preallocated",
             "--compiler-tag", "mutated-compiler-digest-v2",
-            "--expected-receipt", saved_receipts.get("safe-control", "0" * 64),
+            "--expected-receipt", saved_receipts.get("safe-control", ""),
         ]
 
     if case == "missing-source-unavailable":
@@ -681,8 +694,8 @@ def main() -> int:
         return 2
 
     tree = tree_identity()
-    run_id = str(uuid.uuid4())
-    canary = hashlib.sha256(b"gov09-redaction-control").hexdigest()
+    run_id = str(uuid.UUID(os.environ["FOS_MIR_RUN"])) if "FOS_MIR_RUN" in os.environ else str(uuid.uuid4())
+    canary = hashlib.sha256(run_id.encode()).hexdigest()
     scratch_base = os.getenv("BIG_SCRATCH") or None
     work_dir = Path(tempfile.mkdtemp(prefix="fos-gov09-e2e-", dir=scratch_base))
     events_path = work_dir / "events.jsonl"
@@ -709,8 +722,17 @@ def main() -> int:
                 matched = (proc.returncode == expected_rc) and tokens_ok and stream_ok and not leaked_canary
                 if proc.returncode == 0:
                     rcpt = extract_receipt(proc.stdout)
-                    if rcpt:
+                    matched &= bool(rcpt)
+                    if case == "repeat-safe-control":
+                        matched &= rcpt == saved_receipts.get("safe-control")
+                    if matched:
                         saved_receipts[case] = rcpt
+                if "--expected-receipt" in cli_args:
+                    prior = cli_args[cli_args.index("--expected-receipt") + 1]
+                    matched &= bool(prior)
+                    if expected_rc == 1:
+                        mismatch = re.search(r"detail=expected=([a-f0-9]{64}) observed=([a-f0-9]{64})$", joined_lines)
+                        matched &= bool(mismatch and mismatch[1] == prior and mismatch[2] != prior)
                 if not matched:
                     failed.append(case)
                 safe_diag = "<redacted-canary-leak>" if leaked_canary else joined_lines
@@ -761,6 +783,7 @@ def main() -> int:
         missing = [c for c in CASES if c not in seen]
         summary = {
             "run": run_id,
+            "attempt": work_dir.name,
             "tree": tree,
             "embedding": "Static",
             "expected": len(CASES),
@@ -773,7 +796,7 @@ def main() -> int:
             "replay_cmd": replay_cmd,
         }
         print("row=gov09-summary " + json.dumps(summary, sort_keys=True), flush=True)
-        if failed or duplicates or foreign:
+        if failed or duplicates or foreign or passed_count != len(seen):
             return 1
         if missing or len(CASES) == 0:
             return 2

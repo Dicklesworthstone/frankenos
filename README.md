@@ -642,6 +642,12 @@ cargo run --quiet --locked --offline -p fos-lab -- objects 42 |
 
 The [lab contract](docs/spec/seam.md) describes the negative checks, including a deliberately lost wake-up and corrupted budget records. The [reference model](docs/spec/nucleus-objects.md) uses abstract costs and simulated handles. Page sizes are profile labels here. The experiment exercises no page tables, hardware or Nucleus implementation.
 
+### Checking MIR at landing
+
+Run `bash scripts/check.sh` on a commit or add `--staged` for a preview. The GOV.09 check runs the isolated `fos-mir-gate` integration test on the selected snapshot. Its 22 cases cover hidden unsafe code, host API escapes, IRQ allocations, opaque calls, lock ordering and stale compiler or source receipts.
+
+The runner checks each observation against its own expectations, including which earlier receipt a stale-receipt case must reject. Replay the saved report with `bash scripts/check.sh --verify REPORT` at the same revision. This check covers the G0 fixtures. It does not certify the whole kernel, the G1 trace exporter or any weak-memory proof.
+
 ### Compare the lab with a real host
 
 The [same Rust client](crates/lab/fos-seam-hosted/tests/services.rs) exercises the clock, entropy, file I/O, a two-way stream, child exit and one-use IPC. Its simulated run can lose an unsynced write or a reply. Its hosted run reopens a synced file, uses TCP loopback, observes a real child exit and rejects malformed Unix datagrams. Cancellation before dispatch leaves the endpoint available. Losing a reply after dispatch produces `Unknown` and consumes the endpoint to prevent accidental retries.

@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use registry_check::registries::{
-    CargoEdgeObservation, GateLaneObservation, RegistryGroup, RegistryTexts, UnsafeSiteObservation,
-    check_claims_text, check_registry_texts, scan_rust_unsafe_lines,
+    CargoEdgeObservation, DepClosureObservation, GateLaneObservation, RegistryGroup, RegistryTexts,
+    UnsafeSiteObservation, check_claims_text, check_deps_text, check_registry_texts,
+    scan_rust_unsafe_lines,
 };
 
 fn read_registry(root: &Path, file: &str, group: RegistryGroup) -> Result<String, ExitCode> {
@@ -262,6 +263,32 @@ fn parse_gate_lanes_tsv(path: &Path) -> Result<Vec<GateLaneObservation>, String>
     Ok(out)
 }
 
+fn parse_deps_closure_tsv(path: &Path) -> Result<Vec<DepClosureObservation>, String> {
+    let text = fs::read_to_string(path).map_err(|_| "cannot read deps-closure-tsv".to_owned())?;
+    let mut out = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut fields = trimmed.split('\t');
+        let (Some(decision_id), Some(root_crate), Some(transitive_crate), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            return Err(format!("malformed deps-closure-tsv row {}", idx + 1));
+        };
+        if decision_id.is_empty() || root_crate.is_empty() || transitive_crate.is_empty() {
+            return Err(format!("empty deps-closure-tsv field at row {}", idx + 1));
+        }
+        out.push(DepClosureObservation {
+            decision_id: decision_id.to_owned(),
+            root_crate: root_crate.to_owned(),
+            transitive_crate: transitive_crate.to_owned(),
+        });
+    }
+    Ok(out)
+}
+
 fn run() -> ExitCode {
     let mut args = env::args_os().skip(1);
     let mut root: Option<PathBuf> = None;
@@ -270,6 +297,8 @@ fn run() -> ExitCode {
     let mut targets_path: Option<PathBuf> = None;
     let mut gate_lanes_path: Option<PathBuf> = None;
     let mut expected_commit: Option<String> = None;
+    let mut check_deps = false;
+    let mut deps_closure_path: Option<PathBuf> = None;
 
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -314,6 +343,17 @@ fn run() -> ExitCode {
                     return ExitCode::from(2);
                 };
                 expected_commit = Some(val.to_string_lossy().into_owned());
+            }
+            Some("--check-deps") => {
+                check_deps = true;
+            }
+            Some("--deps-closure-tsv") => {
+                let Some(val) = args.next() else {
+                    eprintln!("registry-check status=unavailable reason=MissingDepsClosureArg");
+                    return ExitCode::from(2);
+                };
+                check_deps = true;
+                deps_closure_path = Some(PathBuf::from(val));
             }
             _ => {
                 eprintln!("registry-check status=unavailable reason=InvalidArguments");
@@ -417,6 +457,34 @@ fn run() -> ExitCode {
         }
     };
 
+    // GOV.06 dependency admission check is opt-in so G0 fixture dirs without
+    // deps.toml preserve their exact GOV.02 interface.
+    let deps = if check_deps {
+        let deps_text = match read_registry(&root, "deps.toml", RegistryGroup::Deps) {
+            Ok(text) => text,
+            Err(code) => return code,
+        };
+        let closure_edges = match deps_closure_path {
+            Some(path) => match parse_deps_closure_tsv(&path) {
+                Ok(v) if !v.is_empty() => v,
+                Ok(_) => {
+                    eprintln!(
+                        "registry-check status=unavailable group=Deps reason=MissingEvidence"
+                    );
+                    return ExitCode::from(2);
+                }
+                Err(_) => {
+                    eprintln!("registry-check status=unavailable group=Deps reason=MissingFile");
+                    return ExitCode::from(2);
+                }
+            },
+            None => Vec::new(),
+        };
+        Some((deps_text, closure_edges))
+    } else {
+        None
+    };
+
     let texts = RegistryTexts {
         invariants: &invariants,
         unsafe_crates: &unsafe_crates,
@@ -433,21 +501,50 @@ fn run() -> ExitCode {
                 eprintln!("registry-check status=failed {finding}");
                 return ExitCode::from(1);
             }
-            println!(
-                "registry-check status=passed invariants={} allowlist={} ledger_sites={} models={} abi_paths={} unsafe_sites={} edges={} claims={}",
-                report.invariants,
-                report.allowlist,
-                report.ledger_sites,
-                report.models,
-                report.abi_paths,
-                report.unsafe_sites,
-                report.edges,
-                if claims.is_some() {
-                    "checked"
-                } else {
-                    "unrequested"
+            let deps_report = if let Some((text, closure_edges)) = &deps {
+                match check_deps_text(text, closure_edges) {
+                    Ok(dr) => Some(dr),
+                    Err(finding) => {
+                        eprintln!("registry-check status=failed {finding}");
+                        return ExitCode::from(1);
+                    }
                 }
-            );
+            } else {
+                None
+            };
+            let claims_state = if claims.is_some() {
+                "checked"
+            } else {
+                "unrequested"
+            };
+            if let Some(dr) = deps_report {
+                println!(
+                    "registry-check status=passed invariants={} allowlist={} ledger_sites={} models={} abi_paths={} unsafe_sites={} edges={} claims={} deps=checked deps_decisions={} deps_open={} deps_edges={}",
+                    report.invariants,
+                    report.allowlist,
+                    report.ledger_sites,
+                    report.models,
+                    report.abi_paths,
+                    report.unsafe_sites,
+                    report.edges,
+                    claims_state,
+                    dr.decisions,
+                    dr.open,
+                    dr.closure_edges
+                );
+            } else {
+                println!(
+                    "registry-check status=passed invariants={} allowlist={} ledger_sites={} models={} abi_paths={} unsafe_sites={} edges={} claims={}",
+                    report.invariants,
+                    report.allowlist,
+                    report.ledger_sites,
+                    report.models,
+                    report.abi_paths,
+                    report.unsafe_sites,
+                    report.edges,
+                    claims_state
+                );
+            }
             ExitCode::SUCCESS
         }
         Err(finding) => {

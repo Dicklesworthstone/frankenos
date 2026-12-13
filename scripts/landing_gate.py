@@ -26,7 +26,7 @@ TARGETS = {
     "services": ("lab/fos-seam-hosted/tests/services.rs", 11, "Hosted+Simulated"),
     "Evidence": ("lab/fos-seam/src/lib.rs", 7, "CompileFail"),
     "Hosted": ("lab/fos-seam-hosted/src/lib.rs", 4, "CompileFail"),
-    "registry-check": ("tools/registry-check/src/tests.rs", 19, "Static"),
+    "registry-check": ("tools/registry-check/src/tests.rs", 20, "Static"),
     "gov02_e2e": ("tools/registry-check/tests/gov02_e2e.rs", 1, "Static"),
     "graft": ("tools/registry-check/tests/graft.rs", 4, "Hosted"),
 }
@@ -255,6 +255,7 @@ CASES = {
         "tests::gov02_tests::layer_edges_and_proof_subjects_reject_violations_and_preserve_graft_cap_edge",
         "tests::gov02_tests::toml_parser_rejects_duplicate_keys_and_tables",
         "tests::gov02_tests::rel02_claims_rejects_missing_gate_embedding_promotion_and_stale_commit",
+        "tests::gov02_tests::gov06_deps_admission_and_closure_rejects_unreviewed_transitive_tokio_and_kernel_ext",
     ],
 }
 

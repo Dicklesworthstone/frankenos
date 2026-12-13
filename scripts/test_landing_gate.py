@@ -107,7 +107,11 @@ class Landing(unittest.TestCase):
         self.assertIn("tests::each_due_model_requires_its_own_owner", cases)
         self.assertIn("tests::live_cargo_edges_follow_the_scaffold_policy", cases)
         self.assertIn("tests::gov02_tests::real_workspace_registries_and_sources_pass_gov02", cases)
-        self.assertGreaterEqual(len(cases), 19)
+        self.assertIn(
+            "tests::gov02_tests::gov06_deps_admission_and_closure_rejects_unreviewed_transitive_tokio_and_kernel_ext",
+            cases,
+        )
+        self.assertGreaterEqual(len(cases), 20)
         log = self.log.replace("tests/controls.rs (target/controls-abcd)",
                                "unittests src/lib.rs (target/registry_check-abcd)")
         log = log.replace("test refuse ... ok\n", "".join(f"test {c} ... ok\n" for c in cases))
