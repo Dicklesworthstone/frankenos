@@ -34,6 +34,8 @@ CASES = {
     "spec-foreign": (2, "did not run  spec-template"),
     "spec-duplicate": (1, "duplicate or foreign receipt"),
     "spec-stale": (1, "stale receipt"),
+    "seam-missing-poll": (2, "did not run  fos-seam"),
+    "seam-erased-effect": (1, "failed  fos-seam"),
     "mixed": (1, "failed  runner-controls"),
     "wrong-worker": (1, "remote worker mismatch"),
     "interrupted": (1, "malformed receipt JSON"),
@@ -54,6 +56,8 @@ BASELINES = {
     "spec-foreign": ("spec-template", "security-spec"),
     "spec-duplicate": ("spec-template",),
     "spec-stale": ("spec-template",),
+    "seam-missing-poll": ("cargo-test", "fos-seam"),
+    "seam-erased-effect": ("cargo-test", "fos-seam"),
     "mixed": ("runner-controls", "check", "cargo-test"),
     "wrong-worker": ("check",),
     "forged": ("cargo-test",),
@@ -115,6 +119,16 @@ def variant(name, original, failure, canary):
         row = rows[index]
         other = dict(manifest, run=str(uuid.uuid4()))
         rows[index] = gate.record(other, row["target"], row["exit"], row["log"])
+    elif name in ("seam-missing-poll", "seam-erased-effect"):
+        log = rows[by_name["cargo-test"]]["log"]
+        if name == "seam-missing-poll":
+            old = "row=seam case=ready step=1 expected=pending/0 observed=pending/0"
+            new = ""
+        else:
+            old = "row=seam case=lost_reply step=2 expected=Err(Unknown)/1 observed=Err(Unknown)/1"
+            new = old[:-1] + "0"
+        gate.require(log.count(old) == 1, "missing or ambiguous seam vector")
+        replace("cargo-test", 0, log.replace(old, new))
     elif name == "wrong-worker":
         log = rows[by_name["check"]]["log"]
         replace("check", 0, log.replace("[RCH] remote ", "[RCH] remote foreign-"))

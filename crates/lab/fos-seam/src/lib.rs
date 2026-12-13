@@ -22,6 +22,54 @@ pub enum Native {}
 /// struct Local;
 /// let _: Evidence<Native, u64> = Evidence::issue(&Local, 123_u64);
 /// ```
+///
+/// A client cannot mint a Native producer or fill in the private fields.
+///
+/// ```compile_fail,E0574
+/// use fos_seam::{Evidence, Native};
+/// let producer = Native {};
+/// let _ = Evidence::issue(&producer, 0_u64);
+/// ```
+///
+/// ```compile_fail,E0451
+/// use fos_seam::{Evidence, Native};
+/// let _: Evidence<Native, u64> = Evidence {
+///     origin: core::marker::PhantomData,
+///     value: 1,
+/// };
+/// ```
+///
+/// Even a change of origin lifetime is forbidden.
+///
+/// ```compile_fail
+/// use fos_seam::Evidence;
+/// fn coerce<'a>(e: Evidence<&'static (), u64>) -> Evidence<&'a (), u64> {
+///     e
+/// }
+/// ```
+///
+/// An error still carries the origin of the operation.
+///
+/// ```compile_fail,E0308
+/// use fos_seam::{Backend, Completion, Evidence, Failure, Native};
+/// struct Local;
+/// struct Machine;
+/// impl Backend for Machine { type Origin = Native; type Cx = (); }
+/// fn relabel() -> Completion<Machine, ()> {
+///     Evidence::issue(&Local, Err(Failure::Denied))
+/// }
+/// ```
+///
+/// The ticket is returned only while its evidence is pending.
+///
+/// ```compile_fail,E0382
+/// use fos_seam::Pending;
+/// fn twice<O>(ticket: impl Pending<O, u64>) {
+///     if ticket.try_complete().is_ok() {
+///         let _ = ticket.try_complete();
+///     }
+/// }
+/// ```
 pub struct Evidence<O, T> {
     origin: PhantomData<fn(O) -> O>,
     value: T,
@@ -201,7 +249,103 @@ pub fn check_clock<B: Clock>(clock: &mut B, mut step: impl FnMut(&mut B)) -> Res
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
+    use core::cell::Cell;
+
+    // A contract fixture. Only the test driver can release the borrowed
+    // operation. It has no dependency on either implementation of the seam.
+    struct Fixture;
+    struct Driver;
+    struct Source;
+
+    impl Backend for Fixture {
+        type Origin = Source;
+        type Cx = Request;
+    }
+
+    enum Ticket<'a, F> {
+        Waiting(&'a mut Fixture, &'a Request, F),
+        Ready(Completion<Fixture, u8>),
+    }
+
+    impl<'a, F> Submit<'a, Fixture, u8, F> for Driver
+    where
+        F: FnOnce(&mut Fixture, &Request) -> Completion<Fixture, u8>,
+    {
+        type Ticket = Ticket<'a, F>;
+
+        fn submit(&self, backend: &'a mut Fixture, cx: &'a Request, op: F) -> Self::Ticket {
+            Ticket::Waiting(backend, cx, op)
+        }
+    }
+
+    impl<F> Pending<Source, u8> for Ticket<'_, F> {
+        fn try_complete(self) -> Result<Completion<Fixture, u8>, Self> {
+            match self {
+                Self::Waiting(..) => Err(self),
+                Self::Ready(result) => Ok(result),
+            }
+        }
+    }
+
+    #[test]
+    fn independent_pending_and_completion_vectors() {
+        // Hand-computed terminal result and effect count for each ordering.
+        use Failure::{Cancelled, Exhausted, Unknown};
+        let vectors = [
+            ("ready", 1, Ok(7), 1),
+            ("oversize", 2, Err(Exhausted), 0),
+            ("cancel_pending", 1, Err(Cancelled), 0),
+            ("cancel_oversize", 2, Err(Cancelled), 0),
+            ("cancel_after_effect", 1, Ok(7), 1),
+            ("lost_reply", 1, Err(Unknown), 1),
+        ];
+        for (case, bytes, expected, count) in vectors {
+            let mut backend = Fixture;
+            let cx = Request::new(1);
+            let effects = Cell::new(0);
+            let mut ticket = Driver.submit(&mut backend, &cx, |_, request| {
+                let result = request.dispatch(bytes, || {
+                    effects.set(effects.get() + 1);
+                    if matches!(case, "cancel_after_effect" | "lost_reply") {
+                        request.cancel();
+                    }
+                    if case == "lost_reply" {
+                        return Err(Unknown);
+                    }
+                    Ok(7)
+                });
+                Evidence::issue(&Source, result)
+            });
+            for step in 0..2 {
+                let poll = ticket.try_complete();
+                let state = if poll.is_err() { "pending" } else { "ready" };
+                std::println!(
+                    "row=seam case={case} step={step} expected=pending/0 observed={state}/{}",
+                    effects.get()
+                );
+                ticket = poll.err().expect("completion before dispatch");
+                assert_eq!(effects.get(), 0, "{case} step {step}");
+                if step == 0 && matches!(case, "cancel_pending" | "cancel_oversize") {
+                    cx.cancel();
+                }
+            }
+            let Ticket::Waiting(b, request, op) = ticket else {
+                panic!("{case} lost pending operation");
+            };
+            ticket = Ticket::Ready(op(b, request));
+            let result = ticket.try_complete().ok().expect("no terminal result");
+            std::println!(
+                "row=seam case={case} step=2 expected={expected:?}/{count} observed={:?}/{}",
+                result.value(),
+                effects.get()
+            );
+            assert_eq!(result.value(), &expected, "{case} terminal result");
+            assert_eq!(effects.get(), count, "{case} dispatched effects");
+        }
+    }
 
     #[test]
     fn cancellation_after_dispatch_preserves_the_actual_outcome() {

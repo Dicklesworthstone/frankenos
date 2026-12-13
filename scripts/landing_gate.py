@@ -22,9 +22,9 @@ TARGETS = {
     "replay": ("lab/fos-lab/tests/replay.rs", 9, "Simulated"),
     "fos-reference": ("lab/fos-reference/src/lib.rs", 1, "Simulated"),
     "lifetime": ("lab/fos-reference/tests/lifetime.rs", 11, "Simulated"),
-    "fos-seam": ("lab/fos-seam/src/lib.rs", 2, "Contract"),
+    "fos-seam": ("lab/fos-seam/src/lib.rs", 3, "Contract"),
     "services": ("lab/fos-seam-hosted/tests/services.rs", 8, "Hosted+Simulated"),
-    "Evidence": ("lab/fos-seam/src/lib.rs", 2, "CompileFail"),
+    "Evidence": ("lab/fos-seam/src/lib.rs", 7, "CompileFail"),
     "Hosted": ("lab/fos-seam-hosted/src/lib.rs", 3, "CompileFail"),
     "registry-check": ("tools/registry-check/src/tests.rs", 12, "Static"),
     "graft": ("tools/registry-check/tests/graft.rs", 4, "Hosted"),
@@ -175,6 +175,7 @@ CASES = {
     "fos-seam": [
         "tests::cancellation_after_dispatch_preserves_the_actual_outcome",
         "tests::equal_samples_are_valid_but_a_backwards_step_is_not",
+        "tests::independent_pending_and_completion_vectors",
     ],
     "services": [
         "lab_polls_never_execute_a_pending_write",
@@ -265,7 +266,8 @@ def freeze():
             source = path.read_text()
             cases = [f"crates/{relative} - {name} (line {i}) - compile fail"
                      for i, line in enumerate(source.splitlines(), 1)
-                     if line.startswith("/// " + chr(96) * 3 + "compile_fail,")]
+                     # Lifetime errors can lack a numbered rustc diagnostic.
+                     if re.fullmatch(r"/// ```compile_fail(?:,E[0-9]{4})*", line)]
         else:
             cases = CASES[name]
         require(len(cases) >= floor, f"missing required tests in {relative}")
@@ -356,6 +358,27 @@ def linux_probes(log, cases):
     return bool(required) and Counter(observed) == Counter(required)
 
 
+def seam_vectors(log):
+    """Independently require both pending polls and the terminal effect count."""
+    outcomes = {
+        "ready": "Ok(7)/1", "oversize": "Err(Exhausted)/0",
+        "cancel_pending": "Err(Cancelled)/0", "cancel_oversize": "Err(Cancelled)/0",
+        "cancel_after_effect": "Ok(7)/1", "lost_reply": "Err(Unknown)/1",
+    }
+    rows = [line for line in log.splitlines() if line.startswith("row=seam ")]
+    expected = [(case, step, value) for case, outcome in outcomes.items()
+                for step, value in enumerate(("pending/0", "pending/0", outcome))]
+    if len(rows) != len(expected):
+        return MISSING
+    for row, (case, step, value) in zip(rows, expected):
+        prefix = f"row=seam case={case} step={step} expected={value} observed="
+        if not row.startswith(prefix) or row == prefix:
+            return MISSING
+        if row != prefix + value:
+            return FAIL
+    return PASS
+
+
 def tests(log, rc, fixtures, harnesses):
     # Cargo runs the harnesses serially but RCH multiplexes two streams.
     # Pair stderr banners with stdout result blocks by ordinal, never proximity.
@@ -412,6 +435,9 @@ def tests(log, rc, fixtures, harnesses):
             results[name] = PASS
     if results.get("graft") == PASS and not linux_probes(log, fixtures["graft"]["cases"]):
         results["graft"] = MISSING
+    if results.get("fos-seam") == PASS:
+        results["fos-seam"] = seam_vectors(log)
+        failed |= results["fos-seam"] == FAIL
     passed = complete and not malformed and results and all(v == PASS for v in results.values())
     results["cargo-test"] = FAIL if failed else PASS if passed else MISSING
     return results
