@@ -382,7 +382,7 @@ fn resolve_call_subst(
                         resolved.push(ResolvedCallable::FnName(fn_name.clone()));
                     }
                 }
-                CallArg::Other => {}
+                CallArg::Ordering(_) | CallArg::Other => {}
             }
         }
     }

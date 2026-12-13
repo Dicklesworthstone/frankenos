@@ -334,7 +334,10 @@ pub fn parse_trace_annotations_tsv(text: &str) -> Result<Vec<TraceAnnotation>, S
         let ordering = ordering.trim();
         let region = region.trim();
         if func.is_empty() || region.is_empty() {
-            return Err(format!("empty func or region in annotation row {}", idx + 1));
+            return Err(format!(
+                "empty func or region in annotation row {}",
+                idx + 1
+            ));
         }
         if !VALID_KINDS.contains(&kind) {
             return Err(format!("unknown trace kind '{kind}' at row {}", idx + 1));
