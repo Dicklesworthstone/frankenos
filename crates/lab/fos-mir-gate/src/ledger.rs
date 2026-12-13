@@ -39,6 +39,29 @@ pub struct LedgerSite {
     pub line: u64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum AccessKind {
+    Read,
+    Write,
+    ReadWrite,
+}
+
+impl fmt::Display for AccessKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Read => "Read",
+            Self::Write => "Write",
+            Self::ReadWrite => "ReadWrite",
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct MemRangeSummary {
+    pub region: String,
+    pub access: AccessKind,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OpaqueSummary {
     pub kind: OpaqueKind,
@@ -46,6 +69,16 @@ pub struct OpaqueSummary {
     pub may_alloc: bool,
     pub may_host_api: bool,
     pub acquires_locks: Vec<String>,
+    pub mem_ranges: Vec<MemRangeSummary>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct TraceAnnotation {
+    pub func: String,
+    pub kind: String,
+    pub ordering: String,
+    pub access: AccessKind,
+    pub region: String,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -53,6 +86,7 @@ pub struct PolicyInputs {
     pub allowlist: BTreeSet<(String, String, String)>,
     pub ledger_sites: Vec<LedgerSite>,
     pub opaque_summaries: BTreeMap<(OpaqueKind, String), OpaqueSummary>,
+    pub expected_annotations: Option<Vec<TraceAnnotation>>,
 }
 
 impl PolicyInputs {
@@ -156,7 +190,8 @@ pub fn parse_unsafe_ledger_toml(text: &str) -> Result<Vec<LedgerSite>, String> {
 
 /// Parse explicit conservative summaries TSV:
 /// `FfiCall|IndirectCall|InlineAsm \t <symbol> \t <comma-separated-effects>`
-/// Allowed effects: `none`, `alloc`, `host_api`, `lock:<ClassName>`.
+/// Allowed effects: `none`, `alloc`, `host_api`, `lock:<ClassName>`,
+/// `mem:<region>:<read|write|rw>`.
 pub fn parse_opaque_summaries_tsv(
     text: &str,
 ) -> Result<BTreeMap<(OpaqueKind, String), OpaqueSummary>, String> {
@@ -185,6 +220,7 @@ pub fn parse_opaque_summaries_tsv(
         let mut may_alloc = false;
         let mut may_host_api = false;
         let mut acquires_locks = Vec::new();
+        let mut mem_ranges = Vec::new();
         let mut saw_effect = false;
         for tok in effects_raw.split(',') {
             let t = tok.trim();
@@ -203,6 +239,20 @@ pub fn parse_opaque_summaries_tsv(
                     return Err(format!("empty lock class in summary row {}", idx + 1));
                 }
                 acquires_locks.push(lock_cls.to_owned());
+            } else if let Some(mem_spec) = t.strip_prefix("mem:") {
+                let Some((region, acc_raw)) = mem_spec.rsplit_once(':') else {
+                    return Err(format!("malformed mem range in summary row {}", idx + 1));
+                };
+                let region = region.trim();
+                if region.is_empty() {
+                    return Err(format!("empty mem region in summary row {}", idx + 1));
+                }
+                let access = parse_access_kind(acc_raw.trim())
+                    .ok_or_else(|| format!("invalid mem access in summary row {}", idx + 1))?;
+                mem_ranges.push(MemRangeSummary {
+                    region: region.to_owned(),
+                    access,
+                });
             } else {
                 return Err(format!("unknown summary effect at row {}", idx + 1));
             }
@@ -222,8 +272,88 @@ pub fn parse_opaque_summaries_tsv(
                 may_alloc,
                 may_host_api,
                 acquires_locks,
+                mem_ranges,
             },
         );
+    }
+    Ok(out)
+}
+
+pub fn parse_access_kind(raw: &str) -> Option<AccessKind> {
+    match raw {
+        "read" | "Read" => Some(AccessKind::Read),
+        "write" | "Write" => Some(AccessKind::Write),
+        "rw" | "ReadWrite" => Some(AccessKind::ReadWrite),
+        _ => None,
+    }
+}
+
+/// Parse independent trace annotations TSV (`fos-1w3`):
+/// `func \t kind \t ordering \t access \t region`
+/// Rejects empty (zero-row) files to prevent vacuous trace comparisons.
+pub fn parse_trace_annotations_tsv(text: &str) -> Result<Vec<TraceAnnotation>, String> {
+    const VALID_KINDS: &[&str] = &[
+        "AtomicLoad",
+        "AtomicStore",
+        "AtomicRmw",
+        "AtomicFence",
+        "UnsafeCellAccess",
+        "VolatileRead",
+        "VolatileWrite",
+        "RawPtrRead",
+        "RawPtrWrite",
+        "LockAcquire",
+        "LockRelease",
+        "OpaqueFfi",
+        "OpaqueIndirect",
+        "OpaqueAsm",
+    ];
+    const VALID_ORDERINGS: &[&str] = &[
+        "Relaxed", "Acquire", "Release", "AcqRel", "SeqCst", "Opaque", "None",
+    ];
+
+    let mut out = Vec::new();
+    for (idx, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split('\t');
+        let (Some(func), Some(kind), Some(ordering), Some(acc_raw), Some(region), None) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            return Err(format!("malformed annotation TSV row {}", idx + 1));
+        };
+        let func = func.trim();
+        let kind = kind.trim();
+        let ordering = ordering.trim();
+        let region = region.trim();
+        if func.is_empty() || region.is_empty() {
+            return Err(format!("empty func or region in annotation row {}", idx + 1));
+        }
+        if !VALID_KINDS.contains(&kind) {
+            return Err(format!("unknown trace kind '{kind}' at row {}", idx + 1));
+        }
+        if !VALID_ORDERINGS.contains(&ordering) {
+            return Err(format!("unknown ordering '{ordering}' at row {}", idx + 1));
+        }
+        let access = parse_access_kind(acc_raw.trim())
+            .ok_or_else(|| format!("unknown access kind at row {}", idx + 1))?;
+        out.push(TraceAnnotation {
+            func: func.to_owned(),
+            kind: kind.to_owned(),
+            ordering: ordering.to_owned(),
+            access,
+            region: region.to_owned(),
+        });
+    }
+    if out.is_empty() {
+        return Err("empty annotations TSV (zero obligations not permitted)".to_owned());
     }
     Ok(out)
 }
