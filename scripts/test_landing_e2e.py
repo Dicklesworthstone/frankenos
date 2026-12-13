@@ -36,6 +36,10 @@ CASES = {
     "spec-stale": (1, "stale receipt"),
     "seam-missing-poll": (2, "did not run  fos-seam"),
     "seam-erased-effect": (1, "failed  fos-seam"),
+    "registry-missing": (2, "did not run  gov02_e2e"),
+    "registry-zero": (2, "did not run  gov02_e2e"),
+    "registry-foreign": (2, "did not run  gov02_e2e"),
+    "registry-forged": (1, "failed  gov02_e2e"),
     "mixed": (1, "failed  runner-controls"),
     "wrong-worker": (1, "remote worker mismatch"),
     "interrupted": (1, "malformed receipt JSON"),
@@ -58,6 +62,10 @@ BASELINES = {
     "spec-stale": ("spec-template",),
     "seam-missing-poll": ("cargo-test", "fos-seam"),
     "seam-erased-effect": ("cargo-test", "fos-seam"),
+    "registry-missing": ("cargo-test", "gov02_e2e"),
+    "registry-zero": ("cargo-test", "gov02_e2e"),
+    "registry-foreign": ("cargo-test", "gov02_e2e"),
+    "registry-forged": ("cargo-test", "gov02_e2e"),
     "mixed": ("runner-controls", "check", "cargo-test"),
     "wrong-worker": ("check",),
     "forged": ("cargo-test",),
@@ -129,6 +137,26 @@ def variant(name, original, failure, canary):
             new = old[:-1] + "0"
         gate.require(log.count(old) == 1, "missing or ambiguous seam vector")
         replace("cargo-test", 0, log.replace(old, new))
+    elif name.startswith("registry-"):
+        log = rows[by_name["cargo-test"]]["log"]
+        lines = log.splitlines()
+        matches = [i for i, line in enumerate(lines) if line.startswith("row=gov02 ")
+                   and gate.decode(line.partition(" ")[2])["case"] == "wct-checker"]
+        gate.require(len(matches) == 1, "no unique unknown-checker rejection")
+        index, = matches
+        if name == "registry-zero":
+            lines = [line for line in lines if not line.startswith("row=gov02 ")]
+        elif name == "registry-missing":
+            lines.pop(index)
+        else:
+            event = gate.decode(lines[index].partition(" ")[2])
+            if name == "registry-foreign":
+                event["run"] = str(uuid.uuid4())
+            else:
+                event["observed"] = 0
+                event["diagnostic"] = "registry-check status=passed"
+            lines[index] = "row=gov02 " + json.dumps(event)
+        replace("cargo-test", 0, "\n".join(lines))
     elif name == "wrong-worker":
         log = rows[by_name["check"]]["log"]
         replace("check", 0, log.replace("[RCH] remote ", "[RCH] remote foreign-"))

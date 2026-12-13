@@ -1,6 +1,9 @@
 //! GOV.02 checks on normalized rows, before any gate can use them as evidence.
 #![forbid(unsafe_code)]
 
+pub mod registries;
+pub mod toml;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -112,6 +115,23 @@ fn inventory<K: Ord>(
     Ok(())
 }
 
+fn check_binding(
+    row: Invariant<'_>,
+    binding: Invariant<'_>,
+    checkers: &BTreeSet<&str>,
+) -> Result<(), Reason> {
+    if row.owner != binding.owner {
+        return Err(Reason::WrongOwner);
+    }
+    if !checkers.contains(row.checker) {
+        return Err(Reason::UnknownChecker);
+    }
+    if row.checker != binding.checker {
+        return Err(Reason::WrongChecker);
+    }
+    Ok(())
+}
+
 /// Check the safe G0 scaffold. No boundary exception is available in this profile.
 pub fn check_scaffold(required: &Requirements<'_>, rows: &Observations<'_>) -> Result<(), Finding> {
     let checkers: BTreeSet<_> = required.invariants.iter().map(|r| r.checker).collect();
@@ -125,20 +145,7 @@ pub fn check_scaffold(required: &Requirements<'_>, rows: &Observations<'_>) -> R
         Group::Invariants,
         required.invariants.iter().map(|r| r.id),
         rows.invariants.iter().map(|r| r.id),
-        |i, expected| {
-            let row = rows.invariants[i];
-            let binding = required.invariants[expected];
-            if row.owner != binding.owner {
-                return Err(Reason::WrongOwner);
-            }
-            if !checkers.contains(row.checker) {
-                return Err(Reason::UnknownChecker);
-            }
-            if row.checker != binding.checker {
-                return Err(Reason::WrongChecker);
-            }
-            Ok(())
-        },
+        |i, expected| check_binding(rows.invariants[i], required.invariants[expected], &checkers),
     )?;
     inventory(
         Group::Subjects,

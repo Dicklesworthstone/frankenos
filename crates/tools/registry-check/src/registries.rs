@@ -1,0 +1,1749 @@
+//! GOV.02 workspace registry, unsafe-boundary, Cargo-layer, and proof-subject validators.
+//! Pure `std`, zero I/O, fail-closed, deterministic first-finding diagnostics without raw payload echo.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use crate::toml::{self, Document, Table};
+use crate::{Invariant, Reason, check_binding};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RegistryGroup {
+    Invariants,
+    UnsafeCrates,
+    UnsafeLedger,
+    ProofManifest,
+    LinuxAbi,
+    Claims,
+    Targets,
+    Edges,
+}
+
+impl fmt::Display for RegistryGroup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Invariants => "Invariants",
+            Self::UnsafeCrates => "UnsafeCrates",
+            Self::UnsafeLedger => "UnsafeLedger",
+            Self::ProofManifest => "ProofManifest",
+            Self::LinuxAbi => "LinuxAbi",
+            Self::Claims => "Claims",
+            Self::Targets => "Targets",
+            Self::Edges => "Edges",
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RegistryReason {
+    MissingFile,
+    ParseError,
+    UnsupportedSchema,
+    DuplicateId,
+    InvalidStage,
+    WrongOwner,
+    UnknownChecker,
+    WrongChecker,
+    MissingRequiredInvariant,
+    MissingInvariantRef,
+    MissingAbiSource,
+    UnsupportedAbiSource,
+    ForbiddenAllowlistEntry,
+    IncompleteLedgerRow,
+    OrphanLedgerRow,
+    StaleLedgerRow,
+    DisallowedUnsafeTarget,
+    UnledgeredUnsafeSite,
+    MissingModelSubject,
+    MissingModelOwner,
+    WrongModelOwner,
+    LateGateReceipt,
+    ForbiddenCargoEdge,
+    MissingGateResult,
+    EmbeddingMismatch,
+    StaleCommit,
+    UnledgeredMeasurement,
+    InvalidTargetClaim,
+}
+
+impl fmt::Display for RegistryReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::MissingFile => "MissingFile",
+            Self::ParseError => "ParseError",
+            Self::UnsupportedSchema => "UnsupportedSchema",
+            Self::DuplicateId => "DuplicateId",
+            Self::InvalidStage => "InvalidStage",
+            Self::WrongOwner => "WrongOwner",
+            Self::UnknownChecker => "UnknownChecker",
+            Self::WrongChecker => "WrongChecker",
+            Self::MissingRequiredInvariant => "MissingRequiredInvariant",
+            Self::MissingInvariantRef => "MissingInvariantRef",
+            Self::MissingAbiSource => "MissingAbiSource",
+            Self::UnsupportedAbiSource => "UnsupportedAbiSource",
+            Self::ForbiddenAllowlistEntry => "ForbiddenAllowlistEntry",
+            Self::IncompleteLedgerRow => "IncompleteLedgerRow",
+            Self::OrphanLedgerRow => "OrphanLedgerRow",
+            Self::StaleLedgerRow => "StaleLedgerRow",
+            Self::DisallowedUnsafeTarget => "DisallowedUnsafeTarget",
+            Self::UnledgeredUnsafeSite => "UnledgeredUnsafeSite",
+            Self::MissingModelSubject => "MissingModelSubject",
+            Self::MissingModelOwner => "MissingModelOwner",
+            Self::WrongModelOwner => "WrongModelOwner",
+            Self::LateGateReceipt => "LateGateReceipt",
+            Self::ForbiddenCargoEdge => "ForbiddenCargoEdge",
+            Self::MissingGateResult => "MissingGateResult",
+            Self::EmbeddingMismatch => "EmbeddingMismatch",
+            Self::StaleCommit => "StaleCommit",
+            Self::UnledgeredMeasurement => "UnledgeredMeasurement",
+            Self::InvalidTargetClaim => "InvalidTargetClaim",
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RegistryFinding {
+    pub group: RegistryGroup,
+    pub row: usize,
+    pub key: String,
+    pub reason: RegistryReason,
+}
+
+impl fmt::Display for RegistryFinding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let key = if self.key.len() <= 96
+            && self
+                .key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.:/>".contains(&b))
+        {
+            self.key.as_str()
+        } else {
+            "<redacted>"
+        };
+        write!(
+            f,
+            "group={} row={} key={} reason={}",
+            self.group, self.row, key, self.reason
+        )
+    }
+}
+
+/// Raw UTF-8 text of the five active GOV.02 workspace registries, supplied by the caller.
+#[derive(Clone, Copy, Debug)]
+pub struct RegistryTexts<'a> {
+    pub invariants: &'a str,
+    pub unsafe_crates: &'a str,
+    pub unsafe_ledger: &'a str,
+    pub proof_manifest: &'a str,
+    pub linux_abi: &'a str,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UnsafeSiteObservation {
+    pub package: String,
+    pub target_kind: String,
+    pub target_name: String,
+    pub path: String,
+    pub line: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CargoEdgeObservation {
+    pub from: String,
+    pub to: String,
+    pub kind: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WorkspaceReport {
+    pub invariants: usize,
+    pub allowlist: usize,
+    pub ledger_sites: usize,
+    pub models: usize,
+    pub abi_paths: usize,
+    pub unsafe_sites: usize,
+    pub edges: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GateLaneObservation {
+    pub lane: String,
+    pub verdict: String,
+    pub embedding: String,
+    pub commit: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ClaimsReport {
+    pub claims: usize,
+    pub targets: usize,
+    pub unrun: usize,
+}
+
+/// Independent G0 Appendix C invariants required before G0 exit.
+const REQUIRED_G0_INVARIANTS: &[Invariant<'static>] = &[
+    Invariant {
+        id: "FOS-INV-01",
+        owner: "GOV.02",
+        checker: "registry_check::registries::check_registry_texts",
+    },
+    Invariant {
+        id: "FOS-INV-02",
+        owner: "NUC.01",
+        checker: "fos_lab::oracle::Fault::Authority",
+    },
+    Invariant {
+        id: "FOS-INV-03",
+        owner: "NUC.01",
+        checker: "fos_lab::oracle::Fault::Rights",
+    },
+    Invariant {
+        id: "FOS-INV-04",
+        owner: "NUC.02",
+        checker: "fos_lab::oracle::Fault::Quiescence",
+    },
+    Invariant {
+        id: "FOS-INV-05",
+        owner: "NUC.02",
+        checker: "fos_lab::oracle::Fault::Ownership",
+    },
+    Invariant {
+        id: "FOS-INV-06",
+        owner: "NUC.02",
+        checker: "fos_lab::oracle::Fault::ObligationLeaked",
+    },
+    Invariant {
+        id: "FOS-INV-07",
+        owner: "NUC.02",
+        checker: "fos_lab::oracle::Fault::Budget",
+    },
+    Invariant {
+        id: "FOS-INV-09",
+        owner: "LAB.02",
+        checker: "fos_lab::replay",
+    },
+];
+
+/// Independent G0 LAB.10 model subjects (model, task, due_gate, owner).
+pub const REQUIRED_G0_MODELS: &[(&str, &str, &str, &str)] = &[
+    ("M1", "NUC.02", "G0", "NUC.02"),
+    ("M2", "NUC.01", "G0", "NUC.01"),
+];
+
+/// Closed bootstrap list (plan §32.1). Only the named default target is admitted.
+const BOUNDARIES: &[(&str, &str, &str)] = &[
+    ("fos-frame-mm", "lib", "privileged"),
+    ("fos-frame-x86_64", "lib", "privileged"),
+    ("fos-frame-aarch64", "lib", "privileged"),
+    ("fos-frame-simd", "lib", "privileged"),
+    ("fos-frame-sync", "lib", "privileged"),
+    ("fos-boot", "bin", "privileged"),
+    ("fos-graft-unsafe-vdso", "lib", "native-user"),
+    ("fos-sys", "lib", "native-user"),
+    ("fos-sys-mem", "lib", "native-user"),
+    ("fos-alloc", "lib", "native-user"),
+    ("fos-kernels", "lib", "native-user"),
+    ("fos-frame-unwind", "lib", "native-user"),
+    ("fos-seam-hosted-ffi", "lib", "hosted-dev"),
+    ("fos-vlab-ptrace", "lib", "hosted-dev"),
+    ("fos-mir-gate", "bin", "dev-compiler"),
+    ("fos-vessel-exec", "lib", "vessel-translator"),
+];
+
+/// Authorized user-space driver hosts permitted to link `fos-drv-*` driver modules (plan §32.1).
+const AUTHORIZED_DRIVER_HOSTS: &[&str] = &[
+    "blockd",
+    "netd",
+    "gpud",
+    "fos-blockd",
+    "fos-netd",
+    "fos-gpud",
+];
+
+const VALID_STAGES: &[&str] = &["G0", "G1", "G2", "G3", "G4", "G5"];
+
+fn finding(
+    group: RegistryGroup,
+    row: usize,
+    key: impl Into<String>,
+    reason: RegistryReason,
+) -> RegistryFinding {
+    RegistryFinding {
+        group,
+        row,
+        key: key.into(),
+        reason,
+    }
+}
+
+fn parse_registry(
+    text: &str,
+    file: &str,
+    group: RegistryGroup,
+) -> Result<Document, RegistryFinding> {
+    let doc = toml::parse(text)
+        .map_err(|err| finding(group, err.line, file, RegistryReason::ParseError))?;
+    if doc.root.get_int("schema") != Some(1) {
+        return Err(finding(
+            group,
+            1,
+            "schema",
+            RegistryReason::UnsupportedSchema,
+        ));
+    }
+    Ok(doc)
+}
+
+fn req_non_empty<'a>(
+    table: &'a Table,
+    field: &str,
+    group: RegistryGroup,
+    row: usize,
+    reason: RegistryReason,
+) -> Result<&'a str, RegistryFinding> {
+    match table.get_str(field) {
+        Some(v) if !v.trim().is_empty() => Ok(v),
+        _ => Err(finding(group, row, field, reason)),
+    }
+}
+
+const PROC_SOURCE: &str = "crates/tools/registry-check/tests/graft.rs#proc_";
+const PROC_TIERS: &[(&str, u64)] = &[("status", 0), ("limits", 1), ("statm", 2), ("uid_map", 3)];
+
+/// Clean-room ABI source check (plan §32.7).
+/// Rejects omitted values, unknown schemes, and any Linux kernel source path.
+pub fn is_permitted_abi_source(source: &str) -> bool {
+    if !source.bytes().all(|b| b.is_ascii_graphic())
+        || source.contains('\\')
+        || source.contains("..")
+    {
+        return false;
+    }
+    if let Some(name) = source.strip_prefix(PROC_SOURCE) {
+        return PROC_TIERS.iter().any(|(path, _)| *path == name);
+    }
+    let forbidden_in_suffix = [
+        "linux/",
+        "include/uapi",
+        "torvalds/linux",
+        "kernel.org/",
+        "arch/x86",
+        "arch/arm64",
+        "/usr/include/",
+        "glibc/",
+    ];
+    let permitted_prefixes = [
+        "https://man7.org/linux/man-pages/",
+        "man:",
+        "posix:",
+        "sysv-abi:",
+        "arch-abi:",
+        "libc-doc:",
+        "conformance:",
+        "probe:",
+    ];
+    for prefix in permitted_prefixes {
+        if let Some(suffix) = source.strip_prefix(prefix) {
+            let suffix = suffix.to_ascii_lowercase();
+            return !suffix.is_empty()
+                && !forbidden_in_suffix.iter().any(|bad| suffix.contains(bad));
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CrateFamily {
+    KernelFrame,
+    NucleusCapApi,
+    NucleusInternal,
+    Graft,
+    Driver,
+    SysOrSeam,
+    ServiceOrTool,
+    Lab,
+    Reference,
+    External,
+}
+
+fn classify_package(name: &str) -> CrateFamily {
+    match name {
+        "fos-reference" => CrateFamily::Reference,
+        "fos-lab" | "fos-vlab" | "fos-refine" | "fos-mir-gate" => CrateFamily::Lab,
+        "fos-nucleus-cap-api" => CrateFamily::NucleusCapApi,
+        "fos-frame-unwind" | "fos-drv-kit" => CrateFamily::SysOrSeam,
+        "fos-frame" | "fos-frame-api" | "fos-frame-sync" | "fos-frame-mm" | "fos-frame-x86_64"
+        | "fos-frame-aarch64" | "fos-frame-simd" | "fos-boot" => CrateFamily::KernelFrame,
+        "fos-seam" | "fos-sys" | "fos-sys-mem" | "fos-sdk" | "fos-alloc" | "fos-kernels" => {
+            CrateFamily::SysOrSeam
+        }
+        "fos-seam-hosted" | "fos-seam-hosted-ffi" | "registry-check" => CrateFamily::ServiceOrTool,
+        n if n.starts_with("fos-frame-") => CrateFamily::KernelFrame,
+        n if n.starts_with("fos-nucleus-") => CrateFamily::NucleusInternal,
+        n if n.starts_with("fos-graft-") => CrateFamily::Graft,
+        n if n.starts_with("fos-drv-") => CrateFamily::Driver,
+        n if n.starts_with("fos-") || AUTHORIZED_DRIVER_HOSTS.contains(&n) => {
+            CrateFamily::ServiceOrTool
+        }
+        _ => CrateFamily::External,
+    }
+}
+
+/// Plan §32.1 dependency-edge matrix, independent of `rustc_driver`.
+pub fn is_allowed_cargo_edge(from: &str, to: &str, kind: &str) -> bool {
+    if !matches!(kind, "normal" | "dev" | "build") || from == to {
+        return false;
+    }
+    // `registry-check` has zero dependencies outside `std` (C2 / §32.6).
+    if from == "registry-check" {
+        return false;
+    }
+    let src = classify_package(from);
+    let dst = classify_package(to);
+    match src {
+        // fos-reference is completely standalone (§29.3, §32.1).
+        CrateFamily::Reference => false,
+        // Lab crates may depend on workspace subjects, fos-reference, and each other.
+        CrateFamily::Lab => !matches!(dst, CrateFamily::External),
+        // Kernel Frame crates depend only on each other.
+        CrateFamily::KernelFrame => matches!(dst, CrateFamily::KernelFrame),
+        // Nucleus consumes only safe Frame facade/API/sync and Nucleus crates.
+        CrateFamily::NucleusCapApi | CrateFamily::NucleusInternal => {
+            matches!(
+                dst,
+                CrateFamily::NucleusCapApi | CrateFamily::NucleusInternal
+            ) || matches!(to, "fos-frame" | "fos-frame-api" | "fos-frame-sync")
+        }
+        // Graft consumes only fos-nucleus-cap-api and other Graft crates (FOS-INV-10).
+        CrateFamily::Graft => matches!(dst, CrateFamily::NucleusCapApi | CrateFamily::Graft),
+        // Drivers consume sys/sdk/drv-kit/seam and driver modules, never Nucleus, Frame, Lab or Reference.
+        CrateFamily::Driver => matches!(dst, CrateFamily::SysOrSeam | CrateFamily::Driver),
+        // Sys/Seam crates depend only on each other.
+        CrateFamily::SysOrSeam => matches!(dst, CrateFamily::SysOrSeam),
+        // Services and tools never depend on Nucleus internals, Frame internals, or fos-reference.
+        // Shipped normal/build edges to Lab are forbidden; only the reviewed hosted test edge is dev-allowed.
+        // Only authorized driver hosts may link `fos-drv-*` modules.
+        CrateFamily::ServiceOrTool => {
+            if matches!(
+                dst,
+                CrateFamily::KernelFrame | CrateFamily::NucleusInternal | CrateFamily::Reference
+            ) {
+                return false;
+            }
+            if matches!(dst, CrateFamily::Lab) {
+                return from == "fos-seam-hosted" && to == "fos-lab" && kind == "dev";
+            }
+            if matches!(dst, CrateFamily::Driver) {
+                return AUTHORIZED_DRIVER_HOSTS.contains(&from);
+            }
+            matches!(
+                dst,
+                CrateFamily::SysOrSeam | CrateFamily::ServiceOrTool | CrateFamily::NucleusCapApi
+            )
+        }
+        CrateFamily::External => false,
+    }
+}
+
+pub fn check_cargo_edges(edges: &[CargoEdgeObservation]) -> Result<(), RegistryFinding> {
+    if edges.is_empty() {
+        return Err(finding(
+            RegistryGroup::Edges,
+            1,
+            "edges",
+            RegistryReason::MissingFile,
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    for (idx, edge) in edges.iter().enumerate() {
+        let row = idx + 1;
+        let key = format!("{}->{}:{}", edge.from, edge.to, edge.kind);
+        if !seen.insert((&edge.from, &edge.to, &edge.kind)) {
+            return Err(finding(
+                RegistryGroup::Edges,
+                row,
+                key,
+                RegistryReason::DuplicateId,
+            ));
+        }
+        if !is_allowed_cargo_edge(&edge.from, &edge.to, &edge.kind) {
+            return Err(finding(
+                RegistryGroup::Edges,
+                row,
+                key,
+                RegistryReason::ForbiddenCargoEdge,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Scan a Rust source string for code-level `unsafe` tokens outside comments and literals.
+/// Returns 1-based line numbers where `unsafe` appears as an identifier token.
+pub fn scan_rust_unsafe_lines(source: &str) -> Vec<u64> {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut line: u64 = 1;
+    let mut block_comment_depth: usize = 0;
+    let mut hits = Vec::new();
+
+    while i < len {
+        let b = bytes[i];
+        if block_comment_depth > 0 {
+            if b == b'\n' {
+                line += 1;
+                i += 1;
+            } else if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                block_comment_depth += 1;
+                i += 2;
+            } else if b == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                block_comment_depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        // Line comment
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment start
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            block_comment_depth = 1;
+            i += 2;
+            continue;
+        }
+        // Raw string literal r#"..."#, br#"..."#, or cr#"..."#
+        if (b == b'r' || ((b == b'b' || b == b'c') && i + 1 < len && bytes[i + 1] == b'r'))
+            && let Some((end, added_lines)) = skip_raw_string(bytes, i)
+        {
+            i = end;
+            line += added_lines;
+            continue;
+        }
+        // Normal string literal "...", byte string b"...", or C-string c"..."
+        if b == b'"' || ((b == b'b' || b == b'c') && i + 1 < len && bytes[i + 1] == b'"') {
+            i += if b == b'"' { 1 } else { 2 };
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    if bytes[i + 1] == b'\n' {
+                        line += 1;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'\n' {
+                    line += 1;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Char or byte char literal (avoiding lifetimes like 'a)
+        if b == b'\'' {
+            if i + 3 < len && bytes[i + 1] == b'\\' {
+                // Skip opening quote, backslash, and the escaped byte (handles '\'' and '\\').
+                i += 3;
+                while i < len && bytes[i] != b'\'' && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                if i < len && bytes[i] == b'\'' {
+                    i += 1;
+                }
+                continue;
+            } else if i + 2 < len && bytes[i + 2] == b'\'' && bytes[i + 1] != b'\n' {
+                i += 3;
+                continue;
+            }
+        }
+        if b == b'\n' {
+            line += 1;
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if &bytes[start..i] == b"unsafe" {
+                hits.push(line);
+            }
+            continue;
+        }
+        i += 1;
+    }
+
+    hits
+}
+
+fn skip_raw_string(bytes: &[u8], start: usize) -> Option<(usize, u64)> {
+    let mut j = start;
+    if matches!(bytes.get(j), Some(b'b' | b'c')) {
+        j += 1;
+    }
+    if bytes.get(j) != Some(&b'r') {
+        return None;
+    }
+    j += 1;
+    let mut hashes = 0usize;
+    while bytes.get(j) == Some(&b'#') {
+        hashes += 1;
+        j += 1;
+    }
+    if bytes.get(j) != Some(&b'"') {
+        return None;
+    }
+    j += 1;
+    let mut lines = 0u64;
+    while j < bytes.len() {
+        if bytes[j] == b'\n' {
+            lines += 1;
+        }
+        if bytes[j] == b'"' {
+            let mut k = j + 1;
+            let mut matched = 0usize;
+            while matched < hashes && bytes.get(k) == Some(&b'#') {
+                matched += 1;
+                k += 1;
+            }
+            if matched == hashes {
+                return Some((k, lines));
+            }
+        }
+        j += 1;
+    }
+    Some((bytes.len(), lines))
+}
+
+/// Validate all five active GOV.02 registries in memory, plus observed unsafe sites and Cargo edges.
+/// Performs zero I/O; caller supplies all texts and observations.
+pub fn check_registry_texts(
+    texts: &RegistryTexts<'_>,
+    unsafe_sites: &[UnsafeSiteObservation],
+    edges: &[CargoEdgeObservation],
+) -> Result<WorkspaceReport, RegistryFinding> {
+    let inv_doc = parse_registry(
+        texts.invariants,
+        "invariants.toml",
+        RegistryGroup::Invariants,
+    )?;
+    let allow_doc = parse_registry(
+        texts.unsafe_crates,
+        "unsafe-crates.toml",
+        RegistryGroup::UnsafeCrates,
+    )?;
+    let ledger_doc = parse_registry(
+        texts.unsafe_ledger,
+        "unsafe_ledger.toml",
+        RegistryGroup::UnsafeLedger,
+    )?;
+    let proof_doc = parse_registry(
+        texts.proof_manifest,
+        "proof_manifest.toml",
+        RegistryGroup::ProofManifest,
+    )?;
+    let abi_doc = parse_registry(texts.linux_abi, "linux_abi.toml", RegistryGroup::LinuxAbi)?;
+    for (doc, group, section) in [
+        (&inv_doc, RegistryGroup::Invariants, "invariants"),
+        (&allow_doc, RegistryGroup::UnsafeCrates, "crates"),
+        (&ledger_doc, RegistryGroup::UnsafeLedger, "sites"),
+        (&proof_doc, RegistryGroup::ProofManifest, "models"),
+    ] {
+        if doc.root.fields.len() != 1
+            || !doc.tables.is_empty()
+            || doc.arrays.keys().any(|key| key != section)
+        {
+            return Err(finding(
+                group,
+                1,
+                section,
+                RegistryReason::UnsupportedSchema,
+            ));
+        }
+    }
+
+    // 1. Validate invariants.toml rows and collect stable IDs.
+    let inv_rows = inv_doc
+        .arrays
+        .get("invariants")
+        .map_or(&[][..], Vec::as_slice);
+    if inv_rows.is_empty() {
+        return Err(finding(
+            RegistryGroup::Invariants,
+            1,
+            "invariants",
+            RegistryReason::MissingRequiredInvariant,
+        ));
+    }
+    let checkers = REQUIRED_G0_INVARIANTS.iter().map(|r| r.checker).collect();
+    let mut invariant_ids = BTreeSet::new();
+    for (idx, table) in inv_rows.iter().enumerate() {
+        let row = idx + 1;
+        let id = req_non_empty(
+            table,
+            "id",
+            RegistryGroup::Invariants,
+            row,
+            RegistryReason::ParseError,
+        )?;
+        if !invariant_ids.insert(id.to_owned()) {
+            return Err(finding(
+                RegistryGroup::Invariants,
+                row,
+                id,
+                RegistryReason::DuplicateId,
+            ));
+        }
+        let class = req_non_empty(
+            table,
+            "class",
+            RegistryGroup::Invariants,
+            row,
+            RegistryReason::ParseError,
+        )?;
+        if class != "safety" {
+            return Err(finding(
+                RegistryGroup::Invariants,
+                row,
+                id,
+                RegistryReason::ParseError,
+            ));
+        }
+        let stage = req_non_empty(
+            table,
+            "required_from",
+            RegistryGroup::Invariants,
+            row,
+            RegistryReason::InvalidStage,
+        )?;
+        if stage != "G0" {
+            return Err(finding(
+                RegistryGroup::Invariants,
+                row,
+                id,
+                RegistryReason::InvalidStage,
+            ));
+        }
+        let owner = req_non_empty(
+            table,
+            "owner",
+            RegistryGroup::Invariants,
+            row,
+            RegistryReason::ParseError,
+        )?;
+        let checker = req_non_empty(
+            table,
+            "checker",
+            RegistryGroup::Invariants,
+            row,
+            RegistryReason::ParseError,
+        )?;
+        let emb = req_non_empty(
+            table,
+            "embedding",
+            RegistryGroup::Invariants,
+            row,
+            RegistryReason::ParseError,
+        )?;
+        let Some(&binding) = REQUIRED_G0_INVARIANTS.iter().find(|r| r.id == id) else {
+            return Err(finding(
+                RegistryGroup::Invariants,
+                row,
+                "id",
+                RegistryReason::ParseError,
+            ));
+        };
+        check_binding(Invariant { id, owner, checker }, binding, &checkers).map_err(|fault| {
+            let reason = match fault {
+                Reason::WrongOwner => RegistryReason::WrongOwner,
+                Reason::UnknownChecker => RegistryReason::UnknownChecker,
+                Reason::WrongChecker => RegistryReason::WrongChecker,
+                _ => RegistryReason::ParseError,
+            };
+            finding(RegistryGroup::Invariants, row, id, reason)
+        })?;
+        if emb
+            != if id == "FOS-INV-01" {
+                "Static"
+            } else {
+                "Simulated"
+            }
+        {
+            return Err(finding(
+                RegistryGroup::Invariants,
+                row,
+                id,
+                RegistryReason::EmbeddingMismatch,
+            ));
+        }
+        let extensions: &[&str] = match id {
+            "FOS-INV-01" => &["FRM.11"],
+            "FOS-INV-04" => &["NUC.20"],
+            _ => &[],
+        };
+        if !table
+            .get_array("extended_by")
+            .is_some_and(|a| a == extensions)
+        {
+            return Err(finding(
+                RegistryGroup::Invariants,
+                row,
+                id,
+                RegistryReason::ParseError,
+            ));
+        }
+    }
+
+    // 2. Validate unsafe-crates.toml allowlist (exact target tuple, no facades, no wildcards).
+    let allow_rows = allow_doc
+        .arrays
+        .get("crates")
+        .map_or(&[][..], Vec::as_slice);
+    if allow_rows.is_empty() {
+        return Err(finding(
+            RegistryGroup::UnsafeCrates,
+            1,
+            "crates",
+            RegistryReason::ForbiddenAllowlistEntry,
+        ));
+    }
+    let mut admitted_targets = BTreeSet::new();
+    for (idx, table) in allow_rows.iter().enumerate() {
+        let row = idx + 1;
+        let pkg = req_non_empty(
+            table,
+            "package",
+            RegistryGroup::UnsafeCrates,
+            row,
+            RegistryReason::ParseError,
+        )?;
+        let kind = req_non_empty(
+            table,
+            "target_kind",
+            RegistryGroup::UnsafeCrates,
+            row,
+            RegistryReason::ParseError,
+        )?;
+        let name = req_non_empty(
+            table,
+            "target_name",
+            RegistryGroup::UnsafeCrates,
+            row,
+            RegistryReason::ParseError,
+        )?;
+        let cat = req_non_empty(
+            table,
+            "category",
+            RegistryGroup::UnsafeCrates,
+            row,
+            RegistryReason::ParseError,
+        )?;
+        req_non_empty(
+            table,
+            "reason",
+            RegistryGroup::UnsafeCrates,
+            row,
+            RegistryReason::ParseError,
+        )?;
+        let default_name = if kind == "lib" {
+            pkg.replace('-', "_")
+        } else {
+            pkg.to_owned()
+        };
+        if name != default_name || !BOUNDARIES.contains(&(pkg, kind, cat)) {
+            return Err(finding(
+                RegistryGroup::UnsafeCrates,
+                row,
+                pkg,
+                RegistryReason::ForbiddenAllowlistEntry,
+            ));
+        }
+        let target_key = (pkg.to_owned(), kind.to_owned(), name.to_owned());
+        if !admitted_targets.insert(target_key) {
+            return Err(finding(
+                RegistryGroup::UnsafeCrates,
+                row,
+                format!("{pkg}/{kind}/{name}"),
+                RegistryReason::DuplicateId,
+            ));
+        }
+    }
+
+    if admitted_targets.len() != BOUNDARIES.len() {
+        return Err(finding(
+            RegistryGroup::UnsafeCrates,
+            1,
+            "crates",
+            RegistryReason::ForbiddenAllowlistEntry,
+        ));
+    }
+
+    // 3. Validate unsafe_ledger.toml site rows and cross-references.
+    type SiteCoord = (String, String, String, String, u64);
+    let ledger_rows = ledger_doc
+        .arrays
+        .get("sites")
+        .map_or(&[][..], Vec::as_slice);
+    let mut site_ids = BTreeSet::new();
+    let mut ledger_sites: BTreeMap<SiteCoord, (usize, String)> = BTreeMap::new();
+    for (idx, table) in ledger_rows.iter().enumerate() {
+        let row = idx + 1;
+        let id = req_non_empty(
+            table,
+            "id",
+            RegistryGroup::UnsafeLedger,
+            row,
+            RegistryReason::IncompleteLedgerRow,
+        )?;
+        let pkg = req_non_empty(
+            table,
+            "package",
+            RegistryGroup::UnsafeLedger,
+            row,
+            RegistryReason::IncompleteLedgerRow,
+        )?;
+        let kind = req_non_empty(
+            table,
+            "target_kind",
+            RegistryGroup::UnsafeLedger,
+            row,
+            RegistryReason::IncompleteLedgerRow,
+        )?;
+        let name = req_non_empty(
+            table,
+            "target_name",
+            RegistryGroup::UnsafeLedger,
+            row,
+            RegistryReason::IncompleteLedgerRow,
+        )?;
+        let path = req_non_empty(
+            table,
+            "path",
+            RegistryGroup::UnsafeLedger,
+            row,
+            RegistryReason::IncompleteLedgerRow,
+        )?;
+        let line = table.get_int("line").filter(|&n| n >= 1).ok_or_else(|| {
+            finding(
+                RegistryGroup::UnsafeLedger,
+                row,
+                id,
+                RegistryReason::IncompleteLedgerRow,
+            )
+        })?;
+        let inv = req_non_empty(
+            table,
+            "invariant",
+            RegistryGroup::UnsafeLedger,
+            row,
+            RegistryReason::IncompleteLedgerRow,
+        )?;
+        req_non_empty(
+            table,
+            "safety_invariant",
+            RegistryGroup::UnsafeLedger,
+            row,
+            RegistryReason::IncompleteLedgerRow,
+        )?;
+        req_non_empty(
+            table,
+            "evidence",
+            RegistryGroup::UnsafeLedger,
+            row,
+            RegistryReason::IncompleteLedgerRow,
+        )?;
+        req_non_empty(
+            table,
+            "fallback",
+            RegistryGroup::UnsafeLedger,
+            row,
+            RegistryReason::IncompleteLedgerRow,
+        )?;
+        req_non_empty(
+            table,
+            "no_claim",
+            RegistryGroup::UnsafeLedger,
+            row,
+            RegistryReason::IncompleteLedgerRow,
+        )?;
+        if !site_ids.insert(id.to_owned()) {
+            return Err(finding(
+                RegistryGroup::UnsafeLedger,
+                row,
+                id,
+                RegistryReason::DuplicateId,
+            ));
+        }
+        let target_key = (pkg.to_owned(), kind.to_owned(), name.to_owned());
+        if !admitted_targets.contains(&target_key) {
+            return Err(finding(
+                RegistryGroup::UnsafeLedger,
+                row,
+                format!("{pkg}/{kind}/{name}"),
+                RegistryReason::OrphanLedgerRow,
+            ));
+        }
+        if !invariant_ids.contains(inv) {
+            return Err(finding(
+                RegistryGroup::UnsafeLedger,
+                row,
+                format!("{id}:{inv}"),
+                RegistryReason::MissingInvariantRef,
+            ));
+        }
+        let coord = (
+            pkg.to_owned(),
+            kind.to_owned(),
+            name.to_owned(),
+            path.to_owned(),
+            line,
+        );
+        if ledger_sites.insert(coord, (row, id.to_owned())).is_some() {
+            return Err(finding(
+                RegistryGroup::UnsafeLedger,
+                row,
+                id,
+                RegistryReason::DuplicateId,
+            ));
+        }
+    }
+
+    // 4. Validate proof_manifest.toml models, owners, stages, invariant refs, and G0 subjects.
+    let model_rows = proof_doc
+        .arrays
+        .get("models")
+        .map_or(&[][..], Vec::as_slice);
+    let mut seen_model_ids = BTreeSet::new();
+    let mut seen_subjects: BTreeMap<(String, String, String), (usize, String)> = BTreeMap::new();
+    for (idx, table) in model_rows.iter().enumerate() {
+        let row = idx + 1;
+        let id = req_non_empty(
+            table,
+            "id",
+            RegistryGroup::ProofManifest,
+            row,
+            RegistryReason::ParseError,
+        )?;
+        if !seen_model_ids.insert(id.to_owned()) {
+            return Err(finding(
+                RegistryGroup::ProofManifest,
+                row,
+                id,
+                RegistryReason::DuplicateId,
+            ));
+        }
+        let task = req_non_empty(
+            table,
+            "task",
+            RegistryGroup::ProofManifest,
+            row,
+            RegistryReason::ParseError,
+        )?;
+        let due_gate = req_non_empty(
+            table,
+            "due_gate",
+            RegistryGroup::ProofManifest,
+            row,
+            RegistryReason::InvalidStage,
+        )?;
+        if !VALID_STAGES.contains(&due_gate) {
+            return Err(finding(
+                RegistryGroup::ProofManifest,
+                row,
+                id,
+                RegistryReason::InvalidStage,
+            ));
+        }
+        let receipt_gate = req_non_empty(
+            table,
+            "receipt_gate",
+            RegistryGroup::ProofManifest,
+            row,
+            RegistryReason::InvalidStage,
+        )?;
+        if !VALID_STAGES.contains(&receipt_gate) {
+            return Err(finding(
+                RegistryGroup::ProofManifest,
+                row,
+                id,
+                RegistryReason::InvalidStage,
+            ));
+        }
+        let owner = match table.get_str("owner") {
+            Some(v) if !v.trim().is_empty() => v,
+            _ => {
+                return Err(finding(
+                    RegistryGroup::ProofManifest,
+                    row,
+                    id,
+                    RegistryReason::MissingModelOwner,
+                ));
+            }
+        };
+        if receipt_gate != due_gate {
+            return Err(finding(
+                RegistryGroup::ProofManifest,
+                row,
+                id,
+                RegistryReason::LateGateReceipt,
+            ));
+        }
+        let tool = req_non_empty(
+            table,
+            "tool",
+            RegistryGroup::ProofManifest,
+            row,
+            RegistryReason::ParseError,
+        )?;
+        let status = req_non_empty(
+            table,
+            "receipt_status",
+            RegistryGroup::ProofManifest,
+            row,
+            RegistryReason::ParseError,
+        )?;
+        // Schema 1 registers subjects only. It has no LAB.10 proof receipts.
+        if status != "pending" || tool != "TLA+" {
+            return Err(finding(
+                RegistryGroup::ProofManifest,
+                row,
+                id,
+                RegistryReason::ParseError,
+            ));
+        }
+        let refs = table
+            .get_array("invariants")
+            .filter(|a| !a.is_empty())
+            .ok_or_else(|| {
+                finding(
+                    RegistryGroup::ProofManifest,
+                    row,
+                    id,
+                    RegistryReason::MissingInvariantRef,
+                )
+            })?;
+        for inv_ref in refs {
+            if !invariant_ids.contains(inv_ref) {
+                return Err(finding(
+                    RegistryGroup::ProofManifest,
+                    row,
+                    format!("{id}:{inv_ref}"),
+                    RegistryReason::MissingInvariantRef,
+                ));
+            }
+        }
+        let required_refs: &[&str] = match id {
+            "M1" => &["FOS-INV-04", "FOS-INV-06", "FOS-INV-07"],
+            "M2" => &["FOS-INV-02", "FOS-INV-03"],
+            _ => {
+                return Err(finding(
+                    RegistryGroup::ProofManifest,
+                    row,
+                    "id",
+                    RegistryReason::MissingModelSubject,
+                ));
+            }
+        };
+        for required in required_refs {
+            if !refs.iter().any(|r| r == required) {
+                return Err(finding(
+                    RegistryGroup::ProofManifest,
+                    row,
+                    format!("{id}:{required}"),
+                    RegistryReason::MissingInvariantRef,
+                ));
+            }
+        }
+        if refs.len() != required_refs.len()
+            || !REQUIRED_G0_MODELS
+                .iter()
+                .any(|&(m, t, g, _)| (m, t, g) == (id, task, due_gate))
+        {
+            return Err(finding(
+                RegistryGroup::ProofManifest,
+                row,
+                format!("{id}/{task}/{due_gate}"),
+                RegistryReason::ParseError,
+            ));
+        }
+        let subj_key = (id.to_owned(), task.to_owned(), due_gate.to_owned());
+        if seen_subjects
+            .insert(subj_key, (row, owner.to_owned()))
+            .is_some()
+        {
+            return Err(finding(
+                RegistryGroup::ProofManifest,
+                row,
+                format!("{id}/{task}/{due_gate}"),
+                RegistryReason::DuplicateId,
+            ));
+        }
+    }
+    for (idx, &(model, task, gate, expected_owner)) in REQUIRED_G0_MODELS.iter().enumerate() {
+        let key = (model.to_owned(), task.to_owned(), gate.to_owned());
+        match seen_subjects.get(&key) {
+            None => {
+                return Err(finding(
+                    RegistryGroup::ProofManifest,
+                    idx + 1,
+                    format!("{model}/{task}/{gate}"),
+                    RegistryReason::MissingModelSubject,
+                ));
+            }
+            Some((row, owner)) if owner != expected_owner => {
+                return Err(finding(
+                    RegistryGroup::ProofManifest,
+                    *row,
+                    model,
+                    RegistryReason::WrongModelOwner,
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+
+    // 5. Verify complete required G0 Appendix C invariant set.
+    for (idx, &required) in REQUIRED_G0_INVARIANTS.iter().enumerate() {
+        if !invariant_ids.contains(required.id) {
+            return Err(finding(
+                RegistryGroup::Invariants,
+                idx + 1,
+                required.id,
+                RegistryReason::MissingRequiredInvariant,
+            ));
+        }
+    }
+
+    // 6. Validate linux_abi.toml clean-room provenance (plan §32.7).
+    if !abi_doc.tables.contains_key("policy")
+        || abi_doc.root.fields.len() != 1
+        || abi_doc
+            .tables
+            .keys()
+            .any(|k| k != "policy" && !k.starts_with("paths."))
+    {
+        return Err(finding(
+            RegistryGroup::LinuxAbi,
+            1,
+            "policy",
+            RegistryReason::ParseError,
+        ));
+    }
+    let abi_paths: Vec<(&str, &Table)> = abi_doc
+        .tables
+        .iter()
+        .filter_map(|(k, v)| k.strip_prefix("paths.").map(|name| (name, v)))
+        .collect();
+    if abi_paths.is_empty() {
+        return Err(finding(
+            RegistryGroup::LinuxAbi,
+            1,
+            "paths",
+            RegistryReason::MissingAbiSource,
+        ));
+    }
+    for (idx, (name, table)) in abi_paths.iter().enumerate() {
+        let row = idx + 1;
+        let tier = table.get_int("tier").ok_or_else(|| {
+            finding(
+                RegistryGroup::LinuxAbi,
+                row,
+                *name,
+                RegistryReason::ParseError,
+            )
+        })?;
+        if !PROC_TIERS.contains(&(*name, tier)) {
+            return Err(finding(
+                RegistryGroup::LinuxAbi,
+                row,
+                *name,
+                RegistryReason::ParseError,
+            ));
+        }
+        for arch in ["x86_64", "aarch64"] {
+            let key = format!("{name}:{arch}");
+            let Some(src) = table.get_str(arch).filter(|s| !s.trim().is_empty()) else {
+                return Err(finding(
+                    RegistryGroup::LinuxAbi,
+                    row,
+                    key,
+                    RegistryReason::MissingAbiSource,
+                ));
+            };
+            if src.strip_prefix(PROC_SOURCE) != Some(*name) || !is_permitted_abi_source(src) {
+                return Err(finding(
+                    RegistryGroup::LinuxAbi,
+                    row,
+                    key,
+                    RegistryReason::UnsupportedAbiSource,
+                ));
+            }
+        }
+    }
+
+    if abi_paths.len() != PROC_TIERS.len() {
+        return Err(finding(
+            RegistryGroup::LinuxAbi,
+            1,
+            "paths",
+            RegistryReason::MissingAbiSource,
+        ));
+    }
+    for (section, rows) in &abi_doc.arrays {
+        if !matches!(section.as_str(), "syscalls" | "flags" | "layouts") {
+            return Err(finding(
+                RegistryGroup::LinuxAbi,
+                1,
+                "section",
+                RegistryReason::UnsupportedSchema,
+            ));
+        }
+        let mut facts = BTreeSet::new();
+        for (idx, table) in rows.iter().enumerate() {
+            let row = idx + 1;
+            for arch in ["x86_64", "aarch64"] {
+                let key = format!("{section}:{arch}");
+                let Some(src) = table
+                    .get_str(&format!("{arch}_source"))
+                    .filter(|s| !s.trim().is_empty())
+                else {
+                    return Err(finding(
+                        RegistryGroup::LinuxAbi,
+                        row,
+                        key,
+                        RegistryReason::MissingAbiSource,
+                    ));
+                };
+                if !is_permitted_abi_source(src)
+                    || src.starts_with(PROC_SOURCE)
+                    || (section == "layouts"
+                        && (src.starts_with("conformance:") || src.starts_with("libc-doc:")))
+                {
+                    return Err(finding(
+                        RegistryGroup::LinuxAbi,
+                        row,
+                        key,
+                        RegistryReason::UnsupportedAbiSource,
+                    ));
+                }
+            }
+            let field = |name| {
+                req_non_empty(
+                    table,
+                    name,
+                    RegistryGroup::LinuxAbi,
+                    row,
+                    RegistryReason::ParseError,
+                )
+            };
+            let subkey = match section.as_str() {
+                "flags" => field("group")?,
+                "layouts" => field("field")?,
+                _ => "",
+            };
+            if !facts.insert((field("name")?, subkey)) {
+                return Err(finding(
+                    RegistryGroup::LinuxAbi,
+                    row,
+                    section,
+                    RegistryReason::DuplicateId,
+                ));
+            }
+        }
+    }
+
+    // 7. Cross-check observed unsafe sites against exact admitted targets and ledger rows (fos-fn3).
+    let mut matched_ledger = BTreeSet::new();
+    for (idx, site) in unsafe_sites.iter().enumerate() {
+        let row = idx + 1;
+        let target_label = format!("{}/{}/{}", site.package, site.target_kind, site.target_name);
+        let target_key = (
+            site.package.clone(),
+            site.target_kind.clone(),
+            site.target_name.clone(),
+        );
+        if !admitted_targets.contains(&target_key) {
+            return Err(finding(
+                RegistryGroup::Targets,
+                row,
+                target_label,
+                RegistryReason::DisallowedUnsafeTarget,
+            ));
+        }
+        let coord = (
+            site.package.clone(),
+            site.target_kind.clone(),
+            site.target_name.clone(),
+            site.path.clone(),
+            site.line,
+        );
+        if !ledger_sites.contains_key(&coord) {
+            return Err(finding(
+                RegistryGroup::UnsafeLedger,
+                row,
+                target_label,
+                RegistryReason::UnledgeredUnsafeSite,
+            ));
+        }
+        if !matched_ledger.insert(coord) {
+            return Err(finding(
+                RegistryGroup::UnsafeLedger,
+                row,
+                target_label,
+                RegistryReason::DuplicateId,
+            ));
+        }
+    }
+    // Reject stale ledger rows whose site was not observed (1:1 correspondence).
+    for (coord, (row, id)) in &ledger_sites {
+        if !matched_ledger.contains(coord) {
+            return Err(finding(
+                RegistryGroup::UnsafeLedger,
+                *row,
+                id.as_str(),
+                RegistryReason::StaleLedgerRow,
+            ));
+        }
+    }
+
+    // 8. Enforce plan §32.1 dependency-edge policy (fos-7nn).
+    check_cargo_edges(edges)?;
+
+    Ok(WorkspaceReport {
+        invariants: invariant_ids.len(),
+        allowlist: admitted_targets.len(),
+        ledger_sites: ledger_sites.len(),
+        models: seen_subjects.len(),
+        abi_paths: abi_paths.len(),
+        unsafe_sites: unsafe_sites.len(),
+        edges: edges.len(),
+    })
+}
+
+/// Validate `registries/claims.toml` in memory against supplied gate-lane observations (REL.02 / C5).
+/// Performs zero I/O; rejects missing gate results, embedding promotion (e.g. Hosted as Native),
+/// stale commits, unledgered performance measurements, and invalid `[TARGET]` entries.
+pub fn check_claims_text(
+    claims_toml: &str,
+    expected_commit: &str,
+    gate_lanes: &[GateLaneObservation],
+) -> Result<ClaimsReport, RegistryFinding> {
+    let doc = parse_registry(claims_toml, "claims.toml", RegistryGroup::Claims)?;
+    let claim_rows = doc.arrays.get("claims").map_or(&[][..], Vec::as_slice);
+    if claim_rows.is_empty() {
+        return Err(finding(
+            RegistryGroup::Claims,
+            1,
+            "claims",
+            RegistryReason::ParseError,
+        ));
+    }
+
+    if expected_commit.len() != 40 || !expected_commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(finding(
+            RegistryGroup::Claims,
+            1,
+            "commit",
+            RegistryReason::StaleCommit,
+        ));
+    }
+    let mut lanes = BTreeMap::new();
+    for (idx, lane) in gate_lanes.iter().enumerate() {
+        if lanes.insert(lane.lane.as_str(), lane).is_some() {
+            return Err(finding(
+                RegistryGroup::Claims,
+                idx + 1,
+                "lane",
+                RegistryReason::DuplicateId,
+            ));
+        }
+    }
+
+    let mut seen_ids = BTreeSet::new();
+    let mut unrun_count = 0usize;
+    for (idx, table) in claim_rows.iter().enumerate() {
+        let row = idx + 1;
+        let id = req_non_empty(
+            table,
+            "id",
+            RegistryGroup::Claims,
+            row,
+            RegistryReason::ParseError,
+        )?;
+        if !seen_ids.insert(id.to_owned()) {
+            return Err(finding(
+                RegistryGroup::Claims,
+                row,
+                id,
+                RegistryReason::DuplicateId,
+            ));
+        }
+        let kind = req_non_empty(
+            table,
+            "kind",
+            RegistryGroup::Claims,
+            row,
+            RegistryReason::ParseError,
+        )?;
+        if !matches!(kind, "capability" | "performance") {
+            return Err(finding(
+                RegistryGroup::Claims,
+                row,
+                id,
+                RegistryReason::ParseError,
+            ));
+        }
+        let state = req_non_empty(
+            table,
+            "state",
+            RegistryGroup::Claims,
+            row,
+            RegistryReason::ParseError,
+        )?;
+        if !matches!(
+            state,
+            "designed" | "in the lab" | "hosted" | "native" | "gated"
+        ) {
+            return Err(finding(
+                RegistryGroup::Claims,
+                row,
+                id,
+                RegistryReason::ParseError,
+            ));
+        }
+        let embedding = req_non_empty(
+            table,
+            "embedding",
+            RegistryGroup::Claims,
+            row,
+            RegistryReason::ParseError,
+        )?;
+        if !matches!(
+            embedding,
+            "Static"
+                | "Simulated"
+                | "Hosted"
+                | "Hosted+Simulated"
+                | "Native"
+                | "Contract"
+                | "Formal"
+        ) {
+            return Err(finding(
+                RegistryGroup::Claims,
+                row,
+                id,
+                RegistryReason::ParseError,
+            ));
+        }
+        let rung = req_non_empty(
+            table,
+            "rung",
+            RegistryGroup::Claims,
+            row,
+            RegistryReason::ParseError,
+        )?;
+        if !matches!(rung, "V0" | "V1" | "V2" | "V3" | "V4" | "V5" | "V6" | "V7") {
+            return Err(finding(
+                RegistryGroup::Claims,
+                row,
+                id,
+                RegistryReason::ParseError,
+            ));
+        }
+        let lane = req_non_empty(
+            table,
+            "gate_lane",
+            RegistryGroup::Claims,
+            row,
+            RegistryReason::ParseError,
+        )?;
+        req_non_empty(
+            table,
+            "capability",
+            RegistryGroup::Claims,
+            row,
+            RegistryReason::ParseError,
+        )?;
+        let status = req_non_empty(
+            table,
+            "evidence_status",
+            RegistryGroup::Claims,
+            row,
+            RegistryReason::ParseError,
+        )?;
+        if !matches!(status, "passed" | "failed" | "did not run") {
+            return Err(finding(
+                RegistryGroup::Claims,
+                row,
+                id,
+                RegistryReason::ParseError,
+            ));
+        }
+        let Some(commit) = table.get_str("ledger_commit") else {
+            return Err(finding(
+                RegistryGroup::Claims,
+                row,
+                id,
+                RegistryReason::ParseError,
+            ));
+        };
+        let Some(ledger_row) = table.get_str("ledger_row") else {
+            return Err(finding(
+                RegistryGroup::Claims,
+                row,
+                id,
+                RegistryReason::ParseError,
+            ));
+        };
+
+        if kind == "performance" && ledger_row.trim().is_empty() {
+            return Err(finding(
+                RegistryGroup::Claims,
+                row,
+                id,
+                RegistryReason::UnledgeredMeasurement,
+            ));
+        }
+        if status == "did not run" {
+            unrun_count += 1;
+        }
+        if state != "designed" {
+            if status != "passed" {
+                return Err(finding(
+                    RegistryGroup::Claims,
+                    row,
+                    id,
+                    RegistryReason::MissingGateResult,
+                ));
+            }
+            if commit != expected_commit {
+                return Err(finding(
+                    RegistryGroup::Claims,
+                    row,
+                    id,
+                    RegistryReason::StaleCommit,
+                ));
+            }
+            if (state == "native" && embedding != "Native")
+                || (state == "hosted" && !matches!(embedding, "Hosted" | "Hosted+Simulated"))
+                || (state == "in the lab" && !matches!(embedding, "Simulated" | "Static"))
+            {
+                return Err(finding(
+                    RegistryGroup::Claims,
+                    row,
+                    id,
+                    RegistryReason::EmbeddingMismatch,
+                ));
+            }
+            let Some(obs) = lanes.get(lane) else {
+                return Err(finding(
+                    RegistryGroup::Claims,
+                    row,
+                    id,
+                    RegistryReason::MissingGateResult,
+                ));
+            };
+            if obs.verdict != "passed" {
+                return Err(finding(
+                    RegistryGroup::Claims,
+                    row,
+                    id,
+                    RegistryReason::MissingGateResult,
+                ));
+            }
+            if obs.embedding != embedding {
+                return Err(finding(
+                    RegistryGroup::Claims,
+                    row,
+                    id,
+                    RegistryReason::EmbeddingMismatch,
+                ));
+            }
+            if obs.commit != expected_commit {
+                return Err(finding(
+                    RegistryGroup::Claims,
+                    row,
+                    id,
+                    RegistryReason::StaleCommit,
+                ));
+            }
+        } else if status == "passed" {
+            return Err(finding(
+                RegistryGroup::Claims,
+                row,
+                id,
+                RegistryReason::MissingGateResult,
+            ));
+        }
+    }
+
+    let target_rows = doc.arrays.get("targets").map_or(&[][..], Vec::as_slice);
+    let mut seen_targets = BTreeSet::new();
+    for (idx, table) in target_rows.iter().enumerate() {
+        let row = idx + 1;
+        let id = req_non_empty(
+            table,
+            "id",
+            RegistryGroup::Claims,
+            row,
+            RegistryReason::InvalidTargetClaim,
+        )?;
+        if !seen_targets.insert(id.to_owned()) {
+            return Err(finding(
+                RegistryGroup::Claims,
+                row,
+                id,
+                RegistryReason::DuplicateId,
+            ));
+        }
+        let label = req_non_empty(
+            table,
+            "label",
+            RegistryGroup::Claims,
+            row,
+            RegistryReason::InvalidTargetClaim,
+        )?;
+        let gate = req_non_empty(
+            table,
+            "gate",
+            RegistryGroup::Claims,
+            row,
+            RegistryReason::InvalidTargetClaim,
+        )?;
+        req_non_empty(
+            table,
+            "comparison_cell",
+            RegistryGroup::Claims,
+            row,
+            RegistryReason::InvalidTargetClaim,
+        )?;
+        if !label.contains("[TARGET]")
+            || !VALID_STAGES.contains(&gate)
+            || table.get_bool("measured") != Some(false)
+        {
+            return Err(finding(
+                RegistryGroup::Claims,
+                row,
+                id,
+                RegistryReason::InvalidTargetClaim,
+            ));
+        }
+    }
+
+    Ok(ClaimsReport {
+        claims: claim_rows.len(),
+        targets: target_rows.len(),
+        unrun: unrun_count,
+    })
+}

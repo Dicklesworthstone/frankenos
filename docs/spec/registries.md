@@ -2,11 +2,16 @@
 
 ## Scope
 
-GOV.02, G0, `fos-ei13f` ([§§29.7 and 32](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#326-registries-and-registry-check), DEC-69).
-The development runner checks a finite set of normalized rows against requirements
-fixed before reading the candidate. The development runner supplies live Cargo
-edges alongside the in-memory controls. Target safety, model and invariant
-bindings remain fixtures. This cannot certify compiled code or a proof.
+GOV.02, G0, `fos-ehbbr` / `fos-ei13f` ([§§29.7 and 32](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#326-registries-and-registry-check), DEC-69).
+The library and CLI binary validate both the normalized scaffold rows and the
+five active workspace registries (`registries/invariants.toml`,
+`registries/unsafe-crates.toml`, `registries/unsafe_ledger.toml`,
+`registries/proof_manifest.toml`, `registries/linux_abi.toml`) against
+requirements fixed before reading the candidate. The CLI reads registries,
+explicit Cargo target tuples from `cargo metadata` (never inferred from
+directories) and locked Cargo edges from `scripts/cargo_inventory.py`. This
+static checker cannot replace MIR macro-expansion analysis (`GOV.09`) or formal
+model execution (`LAB.10`).
 
 ## Objects and transitions
 
@@ -92,10 +97,32 @@ an invariant's checker, each model owner and one dependency kind. Require the
 exact first fault. Also test omissions, duplicate keys and a wrong gate.
 The tests must report nonzero counts and run every control.
 
+Run `rch exec --require-remote --source-content-receipt -- cargo test --locked --offline -p registry-check --lib --test gov02_e2e -- --show-output`
+with Python 3.11 or later. The integration target runs
+`scripts/test_gov02_e2e.py` against Cargo's binary. It scans the exported source,
+copies the registries into a fresh scratch directory for each mutation, and
+retains the fixtures and redacted events there. No service teardown is needed.
+Replay from the same revision with the same command. The landing report
+retains the event rows and a separate summary for offline review.
+
+| CLI cases | Focused controls in `gov02_tests` |
+| --- | --- |
+| Clean workspace scans, repeated clean control, missing input | `real_workspace_registries_and_sources_pass_gov02`, `toml_parser_rejects_duplicate_keys_and_tables` |
+| `wct-*` | `wct_rejects_duplicate_id_missing_invariant_ref_and_bad_abi_source`, `g0_registry_rejects_changed_bindings_and_undeclared_facts` |
+| `fn3-*` | `fn3_enforces_exact_target_allowlist_and_per_site_ledger` |
+| `7nn-*` | `layer_edges_and_proof_subjects_reject_violations_and_preserve_graft_cap_edge` |
+
+The static G0 proof manifest records pending subjects only. Unknown models,
+omitted required links and a claimed proof verdict without receipts fail.
+The ledger uses file and line coordinates. Multiple unsafe sites on one line
+cannot share a ledger entry. Source scanning cannot prove module reachability
+or detect all macro expansions.
+
 ## Open questions
 
-Keep real registry loading and ABI provenance with `fos-wct`, compiled target
-and site evidence with `fos-fn3`, and the remaining LAB.10 reconciliation
-with `fos-7nn`. Suite inventory and image admission remain with GOV.03.
-The default for an unimplemented check is **did not run**.
-The complete GOV.02 landing cell stays pending.
+Wiring the GOV.02 CLI and E2E suite into the G0 landing gate cell remains with
+`fos-l2smu`. MIR-level macro-expanded unsafe detection remains with `GOV.09`
+(`fos-rasa7`), and actual model proof receipts remain with `LAB.10`. Suite
+inventory and image admission remain with GOV.03. The default for an
+unimplemented check is **did not run**. The GOV.02 landing cell stays pending
+until `fos-l2smu` connects it.

@@ -42,19 +42,28 @@ CONTRACT_TERMS = ("purpose", "layer", "principal", "provided and consumed interf
 TASK = re.compile(r"\b[A-Z]{3}\.\d{2}\b")
 GATE = re.compile(r"\bG[0-5]\b")
 DECISION = re.compile(r"\bDEC-\d{2,}\b")
-INV = re.compile(r"FOS-INV-(\d{2})((?:(?:,\s*|,?\s+and\s+)-\d{2})*)(?:\s+through\s+FOS-INV-(\d{2}))?")
+INV = re.compile(r"\bFOS-INV-([0-9]{2})\b((?:(?:,\s*|,?\s+and\s+)-[0-9]{2}\b)*)"
+                 r"(?:\s+through\s+FOS-INV-([0-9]{2})\b)?")
 LINK = re.compile(r"\]\(([^)\s]+)\)")
 
 
 def sections(text):
     """Return [(title, body)] for each level-two heading, keeping nested headings in the body."""
     out, title, body = [], None, []
+    fence = None
     for line in text.splitlines():
-        if line.startswith("## "):
+        if fence:
+            if fence.fullmatch(line):
+                fence = None
+        elif marker := re.match(r"^ {0,3}(`{3,}|~{3,})", line):
+            run = marker[1]
+            fence = re.compile(rf" {{0,3}}{run[0]}{{{len(run)},}}[ \t]*")
+        elif line.startswith("## "):
             if title is not None:
                 out.append((title, "\n".join(body)))
             title, body = line[3:].strip(), []
-        elif title is not None:
+            continue
+        if title is not None:
             body.append(line)
     if title is not None:
         out.append((title, "\n".join(body)))
@@ -345,6 +354,16 @@ class SpecTemplate(unittest.TestCase):
                 mutate(tmp, f"{SPEC_DIR}/nerve.md", f"## {title}\n", f"## Notes on {title}\n")
                 _, defects = check_tree(tmp)
                 self.assertIn(f"nerve.md: section {title!r} appears 0 times", defects)
+
+    def test_examples_and_longer_identifiers_cannot_supply_obligations(self):
+        for marker in ("`" * 4, "~~~~"):
+            example = f"## Before\n{marker}md\n{marker[:3]}\n## Failures\n{marker}\n## After"
+            self.assertEqual([name for name, _ in sections(example)], ["Before", "After"])
+        self.assertEqual(cited("FOS-INV-060 FOS-INV-01b notFOS-INV-02"), set())
+        self.assertEqual(cited("FOS-INV-03, -040 and -051"), {"FOS-INV-03"})
+        defects = self.judge("malformed invariant reference", f"{SPEC_DIR}/seam.md",
+                             "FOS-INV-09 requires", "FOS-INV-090 requires")
+        self.assertIn("seam.md: Invariants omits FOS-INV-09 (owner LAB.02, G0)", defects)
 
     def test_reordered_sections_are_detected(self):
         path = self.tmp / SPEC_DIR / "nerve.md"

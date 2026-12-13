@@ -25,6 +25,8 @@ const TARGETS: &[Target<'_>] = &[
     target("fos-seam-hosted", "lib", "fos_seam_hosted"),
     target("fos-seam-hosted", "test", "services"),
     target("registry-check", "lib", "registry_check"),
+    target("registry-check", "bin", "registry-check"),
+    target("registry-check", "test", "gov02_e2e"),
     target("registry-check", "test", "graft"),
 ];
 
@@ -86,6 +88,8 @@ fn scaffold() -> Observations<'static> {
             (target("fos-seam-hosted", "lib", "fos_seam_hosted"), true),
             (target("fos-seam-hosted", "test", "services"), true),
             (target("registry-check", "lib", "registry_check"), true),
+            (target("registry-check", "bin", "registry-check"), true),
+            (target("registry-check", "test", "gov02_e2e"), true),
             (target("registry-check", "test", "graft"), true),
         ],
         invariants: &[CLOSE, RIGHTS],
@@ -387,6 +391,525 @@ fn empty_or_ambiguous_requirements_never_pass() {
                 row,
                 reason: InvalidRequirements
             })
+        );
+    }
+}
+
+mod gov02_tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use crate::registries::{
+        CargoEdgeObservation, GateLaneObservation, RegistryGroup, RegistryReason, RegistryTexts,
+        UnsafeSiteObservation, check_cargo_edges, check_claims_text, check_registry_texts,
+        is_allowed_cargo_edge, is_permitted_abi_source, scan_rust_unsafe_lines,
+    };
+    use crate::toml;
+
+    struct OwnedRegistries {
+        invariants: String,
+        unsafe_crates: String,
+        unsafe_ledger: String,
+        proof_manifest: String,
+        linux_abi: String,
+    }
+
+    impl OwnedRegistries {
+        fn as_texts(&self) -> RegistryTexts<'_> {
+            RegistryTexts {
+                invariants: &self.invariants,
+                unsafe_crates: &self.unsafe_crates,
+                unsafe_ledger: &self.unsafe_ledger,
+                proof_manifest: &self.proof_manifest,
+                linux_abi: &self.linux_abi,
+            }
+        }
+    }
+
+    fn repo_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
+    }
+
+    fn load_repo_registries() -> OwnedRegistries {
+        let dir = repo_root().join("registries");
+        OwnedRegistries {
+            invariants: fs::read_to_string(dir.join("invariants.toml")).expect("invariants.toml"),
+            unsafe_crates: fs::read_to_string(dir.join("unsafe-crates.toml"))
+                .expect("unsafe-crates.toml"),
+            unsafe_ledger: fs::read_to_string(dir.join("unsafe_ledger.toml"))
+                .expect("unsafe_ledger.toml"),
+            proof_manifest: fs::read_to_string(dir.join("proof_manifest.toml"))
+                .expect("proof_manifest.toml"),
+            linux_abi: fs::read_to_string(dir.join("linux_abi.toml")).expect("linux_abi.toml"),
+        }
+    }
+
+    fn live_scaffold_edges() -> Vec<CargoEdgeObservation> {
+        vec![
+            CargoEdgeObservation {
+                from: "fos-lab".into(),
+                to: "fos-reference".into(),
+                kind: "normal".into(),
+            },
+            CargoEdgeObservation {
+                from: "fos-lab".into(),
+                to: "fos-seam".into(),
+                kind: "normal".into(),
+            },
+            CargoEdgeObservation {
+                from: "fos-seam-hosted".into(),
+                to: "fos-lab".into(),
+                kind: "dev".into(),
+            },
+            CargoEdgeObservation {
+                from: "fos-seam-hosted".into(),
+                to: "fos-seam".into(),
+                kind: "normal".into(),
+            },
+        ]
+    }
+
+    #[test]
+    fn real_workspace_registries_and_sources_pass_gov02() {
+        let regs = load_repo_registries();
+        let report = check_registry_texts(&regs.as_texts(), &[], &live_scaffold_edges())
+            .expect("workspace registries must pass");
+        assert_eq!(report.invariants, 8);
+        assert_eq!(report.allowlist, 16);
+        assert_eq!(report.ledger_sites, 0);
+        assert_eq!(report.models, 2);
+        assert_eq!(report.abi_paths, 4);
+
+        // Verify real workspace crate source files contain zero code-level `unsafe` tokens.
+        let root = repo_root();
+        for rel in [
+            "crates/lab/fos-seam/src/lib.rs",
+            "crates/lab/fos-reference/src/lib.rs",
+            "crates/lab/fos-lab/src/lib.rs",
+            "crates/lab/fos-seam-hosted/src/lib.rs",
+            "crates/tools/registry-check/src/lib.rs",
+            "crates/tools/registry-check/src/toml.rs",
+            "crates/tools/registry-check/src/registries.rs",
+            "crates/tools/registry-check/src/main.rs",
+        ] {
+            let src = fs::read_to_string(root.join(rel)).expect("read crate source");
+            assert_eq!(
+                scan_rust_unsafe_lines(&src),
+                Vec::<u64>::new(),
+                "unexpected unsafe token in {rel}"
+            );
+        }
+    }
+
+    #[test]
+    fn wct_rejects_duplicate_id_missing_invariant_ref_and_bad_abi_source() {
+        // 1. Duplicate stable ID
+        let mut regs = load_repo_registries();
+        regs.invariants.push_str(
+            "\n[[invariants]]\nid = \"FOS-INV-01\"\nclass = \"safety\"\nowner = \"GOV.02\"\nextended_by = []\nrequired_from = \"G0\"\nchecker = \"registry_check::check_unsafe_boundaries\"\nembedding = \"Static\"\n",
+        );
+        let err = check_registry_texts(&regs.as_texts(), &[], &live_scaffold_edges()).unwrap_err();
+        assert_eq!(err.group, RegistryGroup::Invariants);
+        assert_eq!(err.row, 9);
+        assert_eq!(err.key, "FOS-INV-01");
+        assert_eq!(err.reason, RegistryReason::DuplicateId);
+
+        // 2. Removed referenced invariant (FOS-INV-04 referenced by M1)
+        let mut regs = load_repo_registries();
+        let cut = regs.invariants.replace(
+            "[[invariants]]\nid = \"FOS-INV-04\"\nclass = \"safety\"\nowner = \"NUC.02\"\nextended_by = [\"NUC.20\"]\nrequired_from = \"G0\"\nchecker = \"fos_lab::oracle::Fault::Quiescence\"\nembedding = \"Simulated\"\n",
+            "",
+        );
+        assert_ne!(cut, regs.invariants);
+        regs.invariants = cut;
+        let err = check_registry_texts(&regs.as_texts(), &[], &live_scaffold_edges()).unwrap_err();
+        assert_eq!(err.group, RegistryGroup::ProofManifest);
+        assert_eq!(err.row, 1);
+        assert_eq!(err.key, "M1:FOS-INV-04");
+        assert_eq!(err.reason, RegistryReason::MissingInvariantRef);
+
+        // 3. Omitted ABI source and unsupported Linux kernel source (preserving permitted control)
+        let mut regs = load_repo_registries();
+        let orig_abi = regs.linux_abi.clone();
+        regs.linux_abi = orig_abi.replace(
+            "aarch64 = \"crates/tools/registry-check/tests/graft.rs#proc_limits\"\n",
+            "",
+        );
+        let err = check_registry_texts(&regs.as_texts(), &[], &live_scaffold_edges()).unwrap_err();
+        assert_eq!(err.group, RegistryGroup::LinuxAbi);
+        assert_eq!(err.key, "limits:aarch64");
+        assert_eq!(err.reason, RegistryReason::MissingAbiSource);
+
+        regs.linux_abi = orig_abi.replace(
+            "aarch64 = \"crates/tools/registry-check/tests/graft.rs#proc_statm\"",
+            "aarch64 = \"linux/include/uapi/asm-generic/unistd.h\"",
+        );
+        let err = check_registry_texts(&regs.as_texts(), &[], &live_scaffold_edges()).unwrap_err();
+        assert_eq!(err.group, RegistryGroup::LinuxAbi);
+        assert_eq!(err.key, "statm:aarch64");
+        assert_eq!(err.reason, RegistryReason::UnsupportedAbiSource);
+        assert!(is_permitted_abi_source(
+            "crates/tools/registry-check/tests/graft.rs#proc_statm"
+        ));
+        assert!(is_permitted_abi_source(
+            "https://man7.org/linux/man-pages/man2/openat.2.html"
+        ));
+        assert!(!is_permitted_abi_source(
+            "linux/arch/x86/entry/syscalls/syscall_64.tbl"
+        ));
+    }
+
+    #[test]
+    fn g0_registry_rejects_changed_bindings_and_undeclared_facts() {
+        for (old, new, expected) in [
+            ("NUC.01", "NUC.02", RegistryReason::WrongOwner),
+            (
+                "Fault::Rights",
+                "Fault::Expired",
+                RegistryReason::UnknownChecker,
+            ),
+            (
+                "Fault::Rights",
+                "Fault::Authority",
+                RegistryReason::WrongChecker,
+            ),
+            ("Simulated", "Native", RegistryReason::EmbeddingMismatch),
+            ("G0", "G1", RegistryReason::InvalidStage),
+        ] {
+            let mut regs = load_repo_registries();
+            regs.invariants = regs
+                .invariants
+                .replacen(&format!("{old}\""), &format!("{new}\""), 1);
+            let err =
+                check_registry_texts(&regs.as_texts(), &[], &live_scaffold_edges()).unwrap_err();
+            assert_eq!(
+                (err.group, err.reason),
+                (RegistryGroup::Invariants, expected)
+            );
+        }
+        for source in [
+            "probe:Linux/include/file",
+            "man:open\n",
+            "probe:fake\\path",
+            "crates/tools/registry-check/tests/graft.rs#unknown",
+        ] {
+            assert!(!is_permitted_abi_source(source));
+        }
+        let mut regs = load_repo_registries();
+        regs.linux_abi.push_str(
+            "\n[[flags]]\ngroup = \"test\"\nname = \"one\"\nx86_64_source = \"posix:test\"\n",
+        );
+        let err = check_registry_texts(&regs.as_texts(), &[], &live_scaffold_edges()).unwrap_err();
+        assert_eq!(err.key, "flags:aarch64");
+        assert_eq!(err.reason, RegistryReason::MissingAbiSource);
+        regs.linux_abi
+            .push_str("aarch64_source = \"probe:flag\"\nx86_64_value = 1\naarch64_value = 1\n");
+        check_registry_texts(&regs.as_texts(), &[], &live_scaffold_edges()).expect("sourced flag");
+        regs.linux_abi
+            .push_str("\n[[unknown]]\nname = \"unreviewed\"\n");
+        let err = check_registry_texts(&regs.as_texts(), &[], &live_scaffold_edges()).unwrap_err();
+        assert_eq!(err.reason, RegistryReason::UnsupportedSchema);
+    }
+
+    #[test]
+    fn fn3_enforces_exact_target_allowlist_and_per_site_ledger() {
+        let mut regs = load_repo_registries();
+        regs.unsafe_ledger.push_str(
+            r#"
+[[sites]]
+id = "SITE-MM-001"
+package = "fos-frame-mm"
+target_kind = "lib"
+target_name = "fos_frame_mm"
+path = "crates/frame/fos-frame-mm/src/lib.rs"
+line = 42
+invariant = "FOS-INV-01"
+safety_invariant = "Caller holds exclusive FrameTable lock"
+evidence = "unit:frame_mm_bounds"
+fallback = "none"
+no_claim = "No hardware TLB timing claim"
+"#,
+        );
+
+        let good_site = UnsafeSiteObservation {
+            package: "fos-frame-mm".into(),
+            target_kind: "lib".into(),
+            target_name: "fos_frame_mm".into(),
+            path: "crates/frame/fos-frame-mm/src/lib.rs".into(),
+            line: 42,
+        };
+        // Positive control: declared admitted boundary passes.
+        let report = check_registry_texts(
+            &regs.as_texts(),
+            std::slice::from_ref(&good_site),
+            &live_scaffold_edges(),
+        )
+        .expect("admitted ledgered site passes");
+        assert_eq!(report.ledger_sites, 1);
+        assert_eq!(report.unsafe_sites, 1);
+
+        // Stale ledger row (no observed site matching SITE-MM-001) fails.
+        let err = check_registry_texts(&regs.as_texts(), &[], &live_scaffold_edges()).unwrap_err();
+        assert_eq!(err.group, RegistryGroup::UnsafeLedger);
+        assert_eq!(err.key, "SITE-MM-001");
+        assert_eq!(err.reason, RegistryReason::StaleLedgerRow);
+
+        // Disallowed safe facade sharing prefix/directory (fos-frame-api) fails.
+        let facade_site = UnsafeSiteObservation {
+            package: "fos-frame-api".into(),
+            target_kind: "lib".into(),
+            target_name: "fos_frame_api".into(),
+            path: "crates/frame/fos-frame-api/src/lib.rs".into(),
+            line: 10,
+        };
+        let err = check_registry_texts(&regs.as_texts(), &[facade_site], &live_scaffold_edges())
+            .unwrap_err();
+        assert_eq!(err.group, RegistryGroup::Targets);
+        assert_eq!(err.key, "fos-frame-api/lib/fos_frame_api");
+        assert_eq!(err.reason, RegistryReason::DisallowedUnsafeTarget);
+
+        // Missing site record in admitted crate fails separately.
+        let missing_site = UnsafeSiteObservation {
+            line: 99,
+            ..good_site.clone()
+        };
+        let err = check_registry_texts(
+            &regs.as_texts(),
+            &[good_site.clone(), missing_site],
+            &live_scaffold_edges(),
+        )
+        .unwrap_err();
+        assert_eq!(err.group, RegistryGroup::UnsafeLedger);
+        assert_eq!(err.row, 2);
+        assert_eq!(err.reason, RegistryReason::UnledgeredUnsafeSite);
+
+        // Second target (bin) in an admitted crate expanding to an unlisted unsafe site fails.
+        let second_target = UnsafeSiteObservation {
+            package: "fos-frame-mm".into(),
+            target_kind: "bin".into(),
+            target_name: "helper".into(),
+            path: "crates/frame/fos-frame-mm/src/bin/helper.rs".into(),
+            line: 7,
+        };
+        let err = check_registry_texts(
+            &regs.as_texts(),
+            &[good_site, second_target],
+            &live_scaffold_edges(),
+        )
+        .unwrap_err();
+        assert_eq!(err.group, RegistryGroup::Targets);
+        assert_eq!(err.key, "fos-frame-mm/bin/helper");
+        assert_eq!(err.reason, RegistryReason::DisallowedUnsafeTarget);
+
+        // Attempting to admit a forbidden safe facade in unsafe-crates.toml fails.
+        let mut bad_allow = load_repo_registries();
+        bad_allow.unsafe_crates.push_str(
+            "\n[[crates]]\npackage = \"fos-frame-api\"\ntarget_kind = \"lib\"\ntarget_name = \"fos_frame_api\"\ncategory = \"privileged\"\nreason = \"forbidden facade\"\n",
+        );
+        let err =
+            check_registry_texts(&bad_allow.as_texts(), &[], &live_scaffold_edges()).unwrap_err();
+        assert_eq!(err.group, RegistryGroup::UnsafeCrates);
+        assert_eq!(err.key, "fos-frame-api");
+        assert_eq!(err.reason, RegistryReason::ForbiddenAllowlistEntry);
+
+        // Source scanner ignores comments/strings/c-strings/unsafe_code and catches real `unsafe` blocks.
+        let sample = r##"
+#![forbid(unsafe_code)]
+// unsafe { comment }
+/* nested /* unsafe */ comment */
+const S: &str = "unsafe fn fake() {}";
+const R: &str = r#"unsafe { raw }"#;
+const C: char = '\'';
+const CS: &core::ffi::CStr = c"unsafe cstr";
+fn real() {
+    unsafe { core::hint::unreachable_unchecked() }
+}
+"##;
+        assert_eq!(scan_rust_unsafe_lines(sample), vec![10]);
+        assert_eq!(
+            scan_rust_unsafe_lines("unsafe fn f() { unsafe {} }"),
+            vec![1, 1]
+        );
+        assert!(check_cargo_edges(&[]).is_err());
+    }
+
+    #[test]
+    fn layer_edges_and_proof_subjects_reject_violations_and_preserve_graft_cap_edge() {
+        // Valid Graft -> fos-nucleus-cap-api edge is preserved.
+        assert!(is_allowed_cargo_edge(
+            "fos-graft-core",
+            "fos-nucleus-cap-api",
+            "normal"
+        ));
+        assert!(is_allowed_cargo_edge(
+            "fos-nucleus-vm",
+            "fos-frame-api",
+            "normal"
+        ));
+        assert!(is_allowed_cargo_edge(
+            "fos-blockd",
+            "fos-drv-nvme",
+            "normal"
+        ));
+        assert!(!is_allowed_cargo_edge(
+            "fos-nucleus-vm",
+            "fos-frame-x86_64",
+            "normal"
+        ));
+        assert!(!is_allowed_cargo_edge(
+            "registry-check",
+            "fos-seam",
+            "normal"
+        ));
+        assert!(!is_allowed_cargo_edge(
+            "fos-atlasd",
+            "fos-drv-nvme",
+            "normal"
+        ));
+
+        // Shipped crate -> fos-lab fails.
+        let mut edges = live_scaffold_edges();
+        edges.push(CargoEdgeObservation {
+            from: "fos-seam-hosted".into(),
+            to: "fos-lab".into(),
+            kind: "normal".into(),
+        });
+        let err = check_cargo_edges(&edges).unwrap_err();
+        assert_eq!(err.group, RegistryGroup::Edges);
+        assert_eq!(err.key, "fos-seam-hosted->fos-lab:normal");
+        assert_eq!(err.reason, RegistryReason::ForbiddenCargoEdge);
+
+        // Graft -> Nucleus internal fails while valid Graft -> cap-api passes first.
+        let mut graft_edges = live_scaffold_edges();
+        graft_edges.push(CargoEdgeObservation {
+            from: "fos-graft-core".into(),
+            to: "fos-nucleus-cap-api".into(),
+            kind: "normal".into(),
+        });
+        assert_eq!(check_cargo_edges(&graft_edges), Ok(()));
+        graft_edges.push(CargoEdgeObservation {
+            from: "fos-graft-core".into(),
+            to: "fos-nucleus-object".into(),
+            kind: "normal".into(),
+        });
+        let err = check_cargo_edges(&graft_edges).unwrap_err();
+        assert_eq!(err.group, RegistryGroup::Edges);
+        assert_eq!(err.key, "fos-graft-core->fos-nucleus-object:normal");
+        assert_eq!(err.reason, RegistryReason::ForbiddenCargoEdge);
+
+        // Dropping a due model subject, missing owner in EVERY due model, and late-gate receipt all fail specifically.
+        let base = load_repo_registries();
+        let mut late = load_repo_registries();
+        late.proof_manifest = base
+            .proof_manifest
+            .replace("receipt_gate = \"G0\"", "receipt_gate = \"G1\"");
+        let err = check_registry_texts(&late.as_texts(), &[], &live_scaffold_edges()).unwrap_err();
+        assert_eq!(err.group, RegistryGroup::ProofManifest);
+        assert_eq!(err.key, "M1");
+        assert_eq!(err.reason, RegistryReason::LateGateReceipt);
+
+        for (model, owner) in [("M1", "NUC.02"), ("M2", "NUC.01")] {
+            let mut missing_owner = load_repo_registries();
+            missing_owner.proof_manifest =
+                base.proof_manifest
+                    .replacen(&format!("owner = \"{owner}\""), "owner = \"\"", 1);
+            let err = check_registry_texts(&missing_owner.as_texts(), &[], &live_scaffold_edges())
+                .unwrap_err();
+            assert_eq!(err.group, RegistryGroup::ProofManifest);
+            assert_eq!(err.key, model);
+            assert_eq!(err.reason, RegistryReason::MissingModelOwner);
+        }
+
+        let mut missing_subj = load_repo_registries();
+        let cut = base
+            .proof_manifest
+            .find("\n[[models]]\nid = \"M2\"")
+            .unwrap();
+        missing_subj.proof_manifest = format!("{}\n", &base.proof_manifest[..cut]);
+        let err = check_registry_texts(&missing_subj.as_texts(), &[], &live_scaffold_edges())
+            .unwrap_err();
+        assert_eq!(err.group, RegistryGroup::ProofManifest);
+        assert_eq!(err.key, "M2/NUC.01/G0");
+        assert_eq!(err.reason, RegistryReason::MissingModelSubject);
+    }
+
+    #[test]
+    fn toml_parser_rejects_duplicate_keys_and_tables() {
+        assert!(toml::parse("schema = 01\n").is_err());
+        assert!(toml::parse("schema = 1\nschema = 1\n").is_err());
+        assert!(toml::parse("[policy]\na = \"x\"\n[policy]\nb = \"y\"\n").is_err());
+        let doc = toml::parse("schema = 1\n[paths.status]\nx86_64 = \"a#b\"\n").unwrap();
+        assert_eq!(doc.tables["paths.status"].get_str("x86_64"), Some("a#b"));
+    }
+
+    #[test]
+    fn rel02_claims_rejects_missing_gate_embedding_promotion_and_stale_commit() {
+        let claims =
+            fs::read_to_string(repo_root().join("registries/claims.toml")).expect("claims.toml");
+        let commit = "7a3e27252ee1f84fab9a87cf101aef8a632351e8";
+        let lanes = vec![
+            GateLaneObservation {
+                lane: "controls".into(),
+                verdict: "passed".into(),
+                embedding: "Simulated".into(),
+                commit: commit.into(),
+            },
+            GateLaneObservation {
+                lane: "services".into(),
+                verdict: "passed".into(),
+                embedding: "Hosted+Simulated".into(),
+                commit: commit.into(),
+            },
+            GateLaneObservation {
+                lane: "registry-check".into(),
+                verdict: "passed".into(),
+                embedding: "Static".into(),
+                commit: commit.into(),
+            },
+        ];
+        let rep = check_claims_text(&claims, commit, &lanes)
+            .expect("live claims.toml passes with matching lanes");
+        assert_eq!(rep.claims, 7);
+        assert_eq!(rep.targets, 3);
+        assert_eq!(rep.unrun, 4);
+
+        // Missing supporting gate result fails registry-check.
+        let err = check_claims_text(&claims, commit, &lanes[1..]).unwrap_err();
+        assert_eq!(err.group, RegistryGroup::Claims);
+        assert_eq!(err.key, "CLM-01");
+        assert_eq!(err.reason, RegistryReason::MissingGateResult);
+
+        // Presenting Hosted success as Native fails registry-check.
+        let promoted = claims.replace(
+            "state = \"hosted\"\nembedding = \"Hosted+Simulated\"",
+            "state = \"native\"\nembedding = \"Native\"",
+        );
+        let err = check_claims_text(&promoted, commit, &lanes).unwrap_err();
+        assert_eq!(err.group, RegistryGroup::Claims);
+        assert_eq!(err.key, "CLM-02");
+        assert_eq!(err.reason, RegistryReason::EmbeddingMismatch);
+
+        // Substituting an old commit in an otherwise correct ledger row fails registry-check.
+        let stale = claims.replacen(commit, "76cd228000000000000000000000000000000000", 1);
+        let err = check_claims_text(&stale, commit, &lanes).unwrap_err();
+        assert_eq!(err.group, RegistryGroup::Claims);
+        assert_eq!(err.key, "CLM-01");
+        assert_eq!(err.reason, RegistryReason::StaleCommit);
+        let mut duplicate = lanes.clone();
+        duplicate.push(lanes[0].clone());
+        assert_eq!(
+            check_claims_text(&claims, commit, &duplicate)
+                .unwrap_err()
+                .reason,
+            RegistryReason::DuplicateId
+        );
+        let mut missing = lanes;
+        missing[0].commit.clear();
+        assert_eq!(
+            check_claims_text(&claims, commit, &missing)
+                .unwrap_err()
+                .reason,
+            RegistryReason::StaleCommit
         );
     }
 }

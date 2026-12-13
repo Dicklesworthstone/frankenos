@@ -1,0 +1,76 @@
+# Appendix C invariants due at G0, consumed by registry-check (GOV.02).
+# Evidence classes stay honest: Simulated covers fos-reference / fos-lab only
+# until Nucleus and Frame implementations land.
+schema = 1
+
+[[invariants]]
+id = "FOS-INV-01"
+class = "safety"
+owner = "GOV.02"
+extended_by = ["FRM.11"]
+required_from = "G0"
+checker = "registry_check::registries::check_registry_texts"
+embedding = "Static"
+
+[[invariants]]
+id = "FOS-INV-02"
+class = "safety"
+owner = "NUC.01"
+extended_by = []
+required_from = "G0"
+checker = "fos_lab::oracle::Fault::Authority"
+embedding = "Simulated"
+
+[[invariants]]
+id = "FOS-INV-03"
+class = "safety"
+owner = "NUC.01"
+extended_by = []
+required_from = "G0"
+checker = "fos_lab::oracle::Fault::Rights"
+embedding = "Simulated"
+
+[[invariants]]
+id = "FOS-INV-04"
+class = "safety"
+owner = "NUC.02"
+extended_by = ["NUC.20"]
+required_from = "G0"
+checker = "fos_lab::oracle::Fault::Quiescence"
+embedding = "Simulated"
+
+[[invariants]]
+id = "FOS-INV-05"
+class = "safety"
+owner = "NUC.02"
+extended_by = []
+required_from = "G0"
+checker = "fos_lab::oracle::Fault::Ownership"
+embedding = "Simulated"
+
+[[invariants]]
+id = "FOS-INV-06"
+class = "safety"
+owner = "NUC.02"
+extended_by = []
+required_from = "G0"
+checker = "fos_lab::oracle::Fault::ObligationLeaked"
+embedding = "Simulated"
+
+[[invariants]]
+id = "FOS-INV-07"
+class = "safety"
+owner = "NUC.02"
+extended_by = []
+required_from = "G0"
+checker = "fos_lab::oracle::Fault::Budget"
+embedding = "Simulated"
+
+[[invariants]]
+id = "FOS-INV-09"
+class = "safety"
+owner = "LAB.02"
+extended_by = []
+required_from = "G0"
+checker = "fos_lab::replay"
+embedding = "Simulated"

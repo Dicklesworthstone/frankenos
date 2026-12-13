@@ -26,16 +26,17 @@ TARGETS = {
     "services": ("lab/fos-seam-hosted/tests/services.rs", 8, "Hosted+Simulated"),
     "Evidence": ("lab/fos-seam/src/lib.rs", 7, "CompileFail"),
     "Hosted": ("lab/fos-seam-hosted/src/lib.rs", 3, "CompileFail"),
-    "registry-check": ("tools/registry-check/src/tests.rs", 12, "Static"),
+    "registry-check": ("tools/registry-check/src/tests.rs", 19, "Static"),
+    "gov02_e2e": ("tools/registry-check/tests/gov02_e2e.rs", 1, "Static"),
     "graft": ("tools/registry-check/tests/graft.rs", 4, "Hosted"),
 }
 LIBRARIES = {name for name, (path, _, kind) in TARGETS.items()
              if "/src/" in path and kind != "CompileFail"}
 PYTHON_SUITES = {
-    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 21),
+    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 22),
     "security-spec": ("scripts/test_security_spec.py", "SecuritySpec", 5),
     "graft-spec": ("scripts/test_graft_spec.py", "GraftSpec", 4),
-    "spec-template": ("scripts/test_spec_template.py", "SpecTemplate", 15),
+    "spec-template": ("scripts/test_spec_template.py", "SpecTemplate", 16),
 }
 # These G0 obligations still lack complete evidence from a qualified verifier.
 G0 = {
@@ -63,10 +64,45 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def scenario_tree(*paths):
+    """Identify selected inputs without attributing dirty bytes to HEAD."""
+    tree = subprocess.check_output(["git", "write-tree"], cwd=ROOT, text=True, timeout=60).strip()
+    selected = ["scripts/landing_gate.py", *paths]
+    subprocess.run(["git", "ls-files", "--error-unmatch", "--", *selected], cwd=ROOT,
+                   check=True, stdout=subprocess.DEVNULL, timeout=60)
+    subprocess.run(["git", "diff", "--quiet", tree, "--", *selected], cwd=ROOT, check=True, timeout=60)
+    return tree
+
+
+def reconcile_static_events(path, cases, run, tree, target):
+    """Read back one development campaign, including all negative controls."""
+    rows = [decode(line) for line in path.read_text("utf-8").splitlines()]
+    require(cases and len(rows) <= len(cases), "empty inventory or extra events")
+    failed, seen = [], set()
+    for step, ((case, spec), row) in enumerate(zip(cases.items(), rows), 1):
+        code, tokens, *compiles = spec
+        require(row["run"] == run and row["attempt"] == path.parent.name and row["tree"] == tree
+                and row["case"] == case and row["step"] == step and type(row["step"]) is int
+                and row["target"] == target and row["embedding"] == "Static"
+                and re.fullmatch("[a-f0-9]{64}", row["fixture"])
+                and type(row["elapsed_ms"]) is int and row["elapsed_ms"] >= 0
+                and row["expected"] == code and type(row["expected"]) is int
+                and row["reason"] == ",".join(tokens) and row["replay_cmd"],
+                "foreign, repeated or malformed event")
+        seen.add(case)
+        if (row["matched"] is not True or row["leaked_canary"] is not False
+                or type(row["observed"]) is not int or row["observed"] != code
+                or (compiles and row["compiled"] != list(compiles[0]))):
+            failed.append(case)
+        require(row["first_divergence"] == (failed[0] if failed else None), "wrong first divergence")
+    return failed, sorted(set(cases) - seen)
+
+
 # Review cases independently of Rust source syntax. The executable must
 # produce this exact set. A macro-generated test counts just like any other.
 CASES = {
     "graft": ["proc_status", "proc_limits", "proc_statm", "proc_uid_map"],
+    "gov02_e2e": ["gov02_e2e_harness_passes_all_cases"],
     "fos-lab": ["tests::simulated_clock_follows_the_shared_contract"],
     "controls": [
         "scheduler_custody_survives_member_exit_and_blocks_early_close",
@@ -201,6 +237,13 @@ CASES = {
         "tests::hosted_test_access_is_not_a_production_dependency",
         "tests::reference_is_independent_even_if_a_bad_policy_permits_the_edge",
         "tests::empty_or_ambiguous_requirements_never_pass",
+        "tests::gov02_tests::real_workspace_registries_and_sources_pass_gov02",
+        "tests::gov02_tests::g0_registry_rejects_changed_bindings_and_undeclared_facts",
+        "tests::gov02_tests::wct_rejects_duplicate_id_missing_invariant_ref_and_bad_abi_source",
+        "tests::gov02_tests::fn3_enforces_exact_target_allowlist_and_per_site_ledger",
+        "tests::gov02_tests::layer_edges_and_proof_subjects_reject_violations_and_preserve_graft_cap_edge",
+        "tests::gov02_tests::toml_parser_rejects_duplicate_keys_and_tables",
+        "tests::gov02_tests::rel02_claims_rejects_missing_gate_embedding_promotion_and_stale_commit",
     ],
 }
 
@@ -217,6 +260,7 @@ EMPTY = {
     "lab/fos-lab/src/main.rs": ("bin", "fos-lab"),
     "lab/fos-lab/src/bin/spark-replay.rs": ("bin", "spark-replay"),
     "lab/fos-seam-hosted/src/lib.rs": ("lib", "fos_seam_hosted"),
+    "tools/registry-check/src/main.rs": ("bin", "registry-check"),
 }
 
 
@@ -380,7 +424,97 @@ def seam_vectors(log):
     return PASS
 
 
-def tests(log, rc, fixtures, harnesses):
+# This inventory is independent of the producer and the candidate registries.
+# Each rejection has a required first fault (group, one-based row, key, reason).
+GOV02_CLEAN = "invariants=8 allowlist=16 ledger_sites=0 models=2 abi_paths=4 unsafe_sites=0 edges=4"
+GOV02_CASES = [
+    ("clean-live-workspace-scan", 0, GOV02_CLEAN),
+    ("clean-workspace", 0, GOV02_CLEAN),
+    ("wct-duplicate-id", 1, "Invariants 9 FOS-INV-01 DuplicateId"),
+    ("wct-missing-referenced-invariant", 1, "ProofManifest 1 M1:FOS-INV-04 MissingInvariantRef"),
+    ("wct-invalid-stage", 1, "Invariants 1 FOS-INV-01 InvalidStage"),
+    ("wct-deferred", 1, "Invariants 1 FOS-INV-01 InvalidStage"),
+    ("wct-owner", 1, "Invariants 3 FOS-INV-03 WrongOwner"),
+    ("wct-checker", 1, "Invariants 3 FOS-INV-03 UnknownChecker"),
+    ("wct-swapped", 1, "Invariants 3 FOS-INV-03 WrongChecker"),
+    ("wct-promoted", 1, "Invariants 2 FOS-INV-02 EmbeddingMismatch"),
+    ("wct-wrong-probe", 1, "LinuxAbi 3 status:x86_64 UnsupportedAbiSource"),
+    ("wct-unsupported-fact", 1, "LinuxAbi 1 flags:x86_64 MissingAbiSource"),
+    ("fn3-unreviewed-boundary", 1, "UnsafeCrates 1 fos-nucleus-vm ForbiddenAllowlistEntry"),
+    ("fn3-sibling-admission", 1, "UnsafeCrates 1 fos-frame-mm ForbiddenAllowlistEntry"),
+    ("7nn-removed-model-link", 1, "ProofManifest 1 M1:FOS-INV-06 MissingInvariantRef"),
+    ("7nn-empty-edges", 2, "group=Edges reason=MissingInventory"),
+    ("wct-omitted-abi-source", 1, "LinuxAbi 1 limits:aarch64 MissingAbiSource"),
+    ("wct-unsupported-abi-source", 1, "LinuxAbi 2 statm:aarch64 UnsupportedAbiSource"),
+    ("fn3-admitted-boundary-control", 0, "invariants=8 allowlist=16 ledger_sites=1 models=2 abi_paths=4 unsafe_sites=1 edges=4"),
+    ("fn3-disallowed-target", 1, "Targets 1 fos-frame-api/lib/fos_frame_api DisallowedUnsafeTarget"),
+    ("fn3-missing-ledger-site", 1, "UnsafeLedger 2 fos-frame-mm/lib/fos_frame_mm UnledgeredUnsafeSite"),
+    ("fn3-second-target-unlisted-unsafe", 1, "Targets 2 fos-frame-mm/bin/helper DisallowedUnsafeTarget"),
+    ("fn3-second-target-source-scan", 1, "Targets 1 fos-frame-mm/bin/helper DisallowedUnsafeTarget"),
+    ("fn3-forbidden-allowlist-facade", 1, "UnsafeCrates 17 fos-frame-api ForbiddenAllowlistEntry"),
+    ("7nn-valid-graft-cap-control", 0, GOV02_CLEAN.replace("edges=4", "edges=5")),
+    ("7nn-shipped-to-lab-edge", 1, "Edges 5 fos-seam-hosted->fos-lab:normal ForbiddenCargoEdge"),
+    ("7nn-graft-to-nucleus-internal", 1, "Edges 6 fos-graft-core->fos-nucleus-object:normal ForbiddenCargoEdge"),
+    ("7nn-missing-model-subject", 1, "ProofManifest 2 M2/NUC.01/G0 MissingModelSubject"),
+    ("7nn-missing-model-owner-m1", 1, "ProofManifest 1 M1 MissingModelOwner"),
+    ("7nn-missing-model-owner-m2", 1, "ProofManifest 2 M2 MissingModelOwner"),
+    ("7nn-late-gate-receipt", 1, "ProofManifest 1 M1 LateGateReceipt"),
+    ("missing-required-registry", 2, "group=UnsafeCrates row=0 key=unsafe-crates.toml reason=MissingFile"),
+    ("fn3-duplicate-site", 1, "UnsafeLedger 2 fos-frame-mm/lib/fos_frame_mm DuplicateId"),
+    ("fn3-no-targets", 2, "group=Targets reason=MissingInventory"),
+    ("fn3-missing-source", 2, "group=Targets reason=ScanError"),
+    ("7nn-no-edges", 2, "group=Edges reason=MissingInventory"),
+    ("7nn-forged-proof", 1, "ProofManifest 1 M1 ParseError"),
+    ("repeat-clean-control", 0, GOV02_CLEAN),
+]
+
+
+def gov02_diagnostic(code, fields):
+    if code == 0:
+        fields += " claims=unrequested"
+    if code == 1:
+        group, row, key, reason = fields.split()
+        fields = f"group={group} row={row} key={key} reason={reason}"
+    return f"registry-check status={('passed', 'failed', 'unavailable')[code]} {fields}"
+
+
+def gov02_vectors(log, base, staged):
+    lines = [line for line in log.splitlines() if line.startswith("row=gov02")]
+    count = len(GOV02_CASES)
+    if not count or len(lines) != count + 1 or not lines[-1].startswith("row=gov02-summary "):
+        return MISSING
+    summary = decode(lines[-1].partition(" ")[2])
+    source = summary["tree"]
+    if not base or not re.fullmatch(re.escape(base) + (r"-overlay-[a-f0-9]{64}" if staged else ""), source):
+        return MISSING
+    run = str(uuid.UUID(summary["run"]))
+    replay = "python3 -IB scripts/test_gov02_e2e.py --bin target/debug/registry-check"
+    if summary != dict(run=run, tree=source, embedding="Static", expected=count, passed=count,
+                       failed=[], unrun=[], events="events.jsonl", replay_cmd=replay):
+        return FAIL
+    attempt = None
+    for step, ((case, code, fields), line) in enumerate(zip(GOV02_CASES, lines), 1):
+        if not line.startswith("row=gov02 "):
+            return MISSING
+        event = decode(line.partition(" ")[2])
+        if step == 1:
+            attempt = event["attempt"]
+        if (not attempt or event["attempt"] != attempt or event["run"] != run or event["tree"] != source
+                or event["target"] != "registry-check" or event["embedding"] != "Static"
+                or event["case"] != case or type(event["step"]) is not int or event["step"] != step
+                or event["replay_cmd"] != replay or not re.fullmatch("[a-f0-9]{64}", event["fixture"])
+                or type(event["elapsed_ms"]) is not int or event["elapsed_ms"] < 0):
+            return MISSING
+        if (type(event["expected"]) is not int or type(event["observed"]) is not int
+                or event["expected"] != code or event["observed"] != code
+                or event["diagnostic"] != gov02_diagnostic(code, fields)
+                or event["matched"] is not True or event["leaked_canary"] is not False
+                or event["first_divergence"] is not None):
+            return FAIL
+    return PASS
+
+
+def tests(log, rc, fixtures, harnesses, base=None, staged=False):
     # Cargo runs the harnesses serially but RCH multiplexes two streams.
     # Pair stderr banners with stdout result blocks by ordinal, never proximity.
     banners = []
@@ -439,6 +573,9 @@ def tests(log, rc, fixtures, harnesses):
     if results.get("fos-seam") == PASS:
         results["fos-seam"] = seam_vectors(log)
         failed |= results["fos-seam"] == FAIL
+    if results.get("gov02_e2e") == PASS:
+        results["gov02_e2e"] = gov02_vectors(log, base, staged)
+        failed |= results["gov02_e2e"] == FAIL
     passed = complete and not malformed and results and all(v == PASS for v in results.values())
     results["cargo-test"] = FAIL if failed else PASS if passed else MISSING
     return results
@@ -522,7 +659,8 @@ def judge(expected, report):
                 log, expected["commands"][target], expected["files"]):
             rc = None
         if target == "cargo-test":
-            results.update(tests(log, rc, expected["fixtures"], expected["harnesses"]))
+            results.update(tests(log, rc, expected["fixtures"], expected["harnesses"],
+                                 expected.get("base"), expected["mode"] == "staged"))
         elif rc is None or rc in (102, 103, 120, 124) or rc < 0:
             lane = lanes.get(target)
             failed = (lane and lane["checker"] == "unittest"

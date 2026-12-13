@@ -1,0 +1,24 @@
+# Proof-lane subject manifest for G0 (plan §29.7, §32.6), consumed by registry-check (GOV.02).
+# Tracks due (model, task, due_gate, owner) tuples and their referenced invariants.
+# receipt_status stays "pending" until the corresponding LAB.10 proof checker runs.
+schema = 1
+
+[[models]]
+id = "M1"
+task = "NUC.02"
+due_gate = "G0"
+owner = "NUC.02"
+tool = "TLA+"
+invariants = ["FOS-INV-04", "FOS-INV-06", "FOS-INV-07"]
+receipt_gate = "G0"
+receipt_status = "pending"
+
+[[models]]
+id = "M2"
+task = "NUC.01"
+due_gate = "G0"
+owner = "NUC.01"
+tool = "TLA+"
+invariants = ["FOS-INV-02", "FOS-INV-03"]
+receipt_gate = "G0"
+receipt_status = "pending"

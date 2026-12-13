@@ -1,0 +1,118 @@
+# REL.02 public capability, performance, and design-target claims registry (plan §31.7, C5).
+# Every non-designed claim must cite its exact embedding, verification rung, gate lane,
+# and committed revision verified by that lane. Performance figures remain absent until
+# measured by LAB.08/LAB.12.
+schema = 1
+
+[[claims]]
+id = "CLM-01"
+kind = "capability"
+capability = "Safe G0 workspace seam, standalone reference model, and deterministic lab"
+state = "in the lab"
+embedding = "Simulated"
+rung = "V1"
+gate_lane = "controls"
+ledger_commit = "7a3e27252ee1f84fab9a87cf101aef8a632351e8"
+ledger_row = ""
+evidence_status = "passed"
+note = "Exercises standalone fos-reference and fos-lab controls only; no Nucleus V2 differential or hardware enforcement."
+
+[[claims]]
+id = "CLM-02"
+kind = "capability"
+capability = "Hosted service seam on Linux x86_64"
+state = "hosted"
+embedding = "Hosted+Simulated"
+rung = "V1"
+gate_lane = "services"
+ledger_commit = "7a3e27252ee1f84fab9a87cf101aef8a632351e8"
+ledger_row = ""
+evidence_status = "passed"
+note = "Development-only Linux host verification; never native enforcement or power-loss durability."
+
+[[claims]]
+id = "CLM-03"
+kind = "capability"
+capability = "Hosted service seam on macOS"
+state = "designed"
+embedding = "Hosted"
+rung = "V1"
+gate_lane = "hosted-macos"
+ledger_commit = ""
+ledger_row = ""
+evidence_status = "did not run"
+note = "macOS qualification remains pending; no macOS runner receipt recorded."
+
+[[claims]]
+id = "CLM-04"
+kind = "capability"
+capability = "G0 scaffold target/invariant/subject and live Cargo edge validator"
+state = "in the lab"
+embedding = "Static"
+rung = "V0"
+gate_lane = "registry-check"
+ledger_commit = "7a3e27252ee1f84fab9a87cf101aef8a632351e8"
+ledger_row = ""
+evidence_status = "passed"
+note = "Covers the committed scaffold controls, Cargo edge inventory, and GFT.01 linux_abi.toml probe definitions only."
+
+[[claims]]
+id = "CLM-05"
+kind = "capability"
+capability = "Full GOV.02 workspace registries and unsafe-boundary landing gate"
+state = "designed"
+embedding = "Static"
+rung = "V0"
+gate_lane = "GOV.02 registries and unsafe ledger"
+ledger_commit = ""
+ledger_row = ""
+evidence_status = "did not run"
+note = "Remains unrun in scripts/landing_gate.py until committed and connected under fos-l2smu; never replaces GOV.09 MIR checks or LAB.10 proofs."
+
+[[claims]]
+id = "CLM-06"
+kind = "capability"
+capability = "Nucleus vs fos-reference differential (NUC.01/02)"
+state = "designed"
+embedding = "Simulated"
+rung = "V2"
+gate_lane = "NUC.01/02 differential"
+ledger_commit = ""
+ledger_row = ""
+evidence_status = "did not run"
+note = "No Nucleus implementation exists yet; V2 model-differential lane remains unrun."
+
+[[claims]]
+id = "CLM-07"
+kind = "capability"
+capability = "Native QEMU boot images (x86_64 and aarch64)"
+state = "designed"
+embedding = "Native"
+rung = "V6"
+gate_lane = "FRM.02 QEMU x86_64"
+ledger_commit = ""
+ledger_row = ""
+evidence_status = "did not run"
+note = "No kernel or bootable image exists yet; native boot lanes remain unrun."
+
+# Registered [TARGET] design thresholds carry zero measurement credit (C5).
+[[targets]]
+id = "TGT-01"
+label = "[TARGET] Cold x86_64 PVH Vessel boot p95 < 30 ms"
+gate = "G3"
+comparison_cell = "PL-boot / Vessel cold x86_64 PVH vs Linux KVM guest"
+measured = false
+
+[[targets]]
+id = "TGT-02"
+label = "[TARGET] Safe warm Vessel clone p95 < 10 ms"
+gate = "G3"
+comparison_cell = "PL-boot / Vessel warm clone vs cold VM start"
+measured = false
+
+[[targets]]
+id = "TGT-03"
+label = "[TARGET] Speculative multi-branch work reduction >= 2x at 90% overlap"
+gate = "G4"
+comparison_cell = "PL-swarm / 1, 8, 32, 100 branches vs tuned Linux independent baseline"
+measured = false

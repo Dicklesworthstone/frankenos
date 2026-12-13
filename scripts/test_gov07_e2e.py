@@ -1,0 +1,405 @@
+"""GOV.07 integrated unit + end-to-end verification script (fos-l1438).
+
+Prerequisites:
+  - Python 3.11+, Git, rustc (from pinned rust-toolchain.toml) with
+    `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` targets installed
+  - Clean-room procedure in `AGENTS.md`, `registries/linux_abi.toml`, `scripts/gen_linux_abi.py`
+
+Invocation:
+  python3 -IB scripts/test_gov07_e2e.py          # scripted 10-case E2E + dual-arch rustc compile
+  python3 -IB scripts/test_gov07_e2e.py --unit   # focused unittest controls
+
+Clean setup & teardown:
+  Copies fixture registries into an isolated scratch directory under `$BIG_SCRATCH`
+  (or system temp), never modifying repository files. Compiles generated `#![no_std]`
+  `#![forbid(unsafe_code)]` Rust constant tables for BOTH `x86_64-unknown-linux-gnu`
+  and `aarch64-unknown-linux-gnu` with `rustc --edition 2024 --crate-type lib -D warnings`.
+  Retains `events.jsonl` and exits 0 only when every frozen case executed and matched
+  (1 on failure, 2 on unrun).
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import uuid
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import gen_linux_abi as gen
+from landing_gate import reconcile_static_events, scenario_tree
+
+
+ROOT = Path(__file__).resolve().parents[1]
+GENERATOR = ROOT / "scripts/gen_linux_abi.py"
+RUST_TARGETS = {
+    "x86_64": "x86_64-unknown-linux-gnu",
+    "aarch64": "aarch64-unknown-linux-gnu",
+}
+
+# Synthetic syntax and layout fixtures only. No Linux constants or observed
+# layout values are enrolled by this test. The live registry is tested separately.
+PERMITTED_FIXTURE = """
+schema = 1
+
+[paths.status]
+tier = 0
+x86_64 = "crates/tools/registry-check/tests/graft.rs#proc_status"
+aarch64 = "crates/tools/registry-check/tests/graft.rs#proc_status"
+
+[policy]
+unknown_after_filter = "absent:ENOSYS"
+missing_path = "absent:ENOENT"
+hidden_device = "/dev/kvm"
+hidden_tier = 4
+hidden_result = "refused:ENOENT"
+
+[[syscalls]]
+name = "fixture_read"
+tier = 0
+status = "partial"
+handler = "fixture::read"
+x86_64_nr = 90001
+x86_64_source = "probe:fixture-read-x86"
+aarch64_nr = 90002
+aarch64_source = "probe:fixture-read-arm"
+
+[[syscalls]]
+name = "fixture_absent"
+tier = 0
+status = "absent"
+handler = ""
+x86_64_nr = 90003
+x86_64_source = "probe:fixture-absent-x86"
+aarch64_source = "probe:fixture-absent-arm"
+
+[[flags]]
+group = "fixture"
+name = "test_flag"
+x86_64_value = 0
+x86_64_source = "probe:fixture-flag-x86"
+aarch64_value = 0
+aarch64_source = "probe:fixture-flag-arm"
+
+[[layouts]]
+name = "fixture_event"
+field = "data"
+x86_64_offset = 4
+x86_64_stride = 12
+x86_64_align = 4
+x86_64_source = "probe:sentinel-epoll-x86_64-v1"
+aarch64_offset = 8
+aarch64_stride = 16
+aarch64_align = 8
+aarch64_source = "probe:sentinel-epoll-aarch64-v1"
+"""
+
+# Frozen case inventory: case_id -> (expected_exit, required_substrings, compile_targets)
+CASES = {
+    "live-repo-registry-both-arches": (0, ("status=passed", "x86_64(", "aarch64("), ("x86_64", "aarch64")),
+    "permitted-observations-both-arches": (0, ("status=passed", "layouts=1"), ("x86_64", "aarch64")),
+    "missing-offset-provenance-x86_64": (
+        1,
+        ("status=failed", "target=x86_64", "row=layouts.fixture_event.data", "reason=MissingAbiSource"),
+        (),
+    ),
+    "control-aarch64-still-passes-when-x86_64-missing": (
+        0,
+        ("status=passed", "aarch64("),
+        ("aarch64",),
+    ),
+    "missing-offset-provenance-aarch64": (
+        1,
+        ("status=failed", "target=aarch64", "row=layouts.fixture_event.data", "reason=MissingAbiSource"),
+        (),
+    ),
+    "control-x86_64-still-passes-when-aarch64-missing": (
+        0,
+        ("status=passed", "x86_64("),
+        ("x86_64",),
+    ),
+    "forbidden-kernel-header-source": (
+        1,
+        ("status=failed", "target=x86_64", "row=layouts.fixture_event.data", "reason=UnsupportedAbiSource"),
+        (),
+    ),
+    "proc-path-cannot-establish-layout": (
+        1,
+        ("status=failed", "target=aarch64", "row=layouts.fixture_event.data", "reason=UnsupportedAbiSource"),
+        (),
+    ),
+    "missing-registry-input": (
+        2,
+        ("status=unavailable", "reason=MissingFile"),
+        (),
+    ),
+    "missing-agents-procedure": (
+        1,
+        ("status=failed", "row=AGENTS.md", "reason=MissingCleanRoomProcedure"),
+        (),
+    ),
+}
+
+
+def sha_tree(directory: Path) -> str:
+    hasher = hashlib.sha256()
+    for path in sorted(p for p in directory.rglob("*") if p.is_file()):
+        rel = path.relative_to(directory).as_posix()
+        hasher.update(rel.encode())
+        hasher.update(b"\0")
+        hasher.update(path.read_bytes())
+        hasher.update(b"\0")
+    return hasher.hexdigest()
+
+
+def compile_generated(out_dir: Path, arch: str) -> tuple[bool, str]:
+    src = out_dir / f"{arch}.rs"
+    if not src.is_file():
+        return False, f"missing generated {arch}.rs"
+    triple = RUST_TARGETS[arch]
+    # Keep compiler temporaries in a private build directory, separate from
+    # the generator outputs used to identify the fixture.
+    build = Path(tempfile.mkdtemp(prefix="fos-abi-", dir=os.getenv("RCH_TARGET_BASE")))
+    out_rlib = build / f"libfos_abi_{arch}.rlib"
+    proc = subprocess.run(
+        [
+            "rustc",
+            "--edition",
+            "2024",
+            "--target",
+            triple,
+            "--crate-type",
+            "lib",
+            "--crate-name",
+            f"fos_abi_{arch}",
+            "-D",
+            "warnings",
+            str(src),
+            "-o",
+            str(out_rlib),
+        ],
+        cwd=ROOT,
+        env={**os.environ, "TMPDIR": str(build)},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if proc.returncode != 0:
+        return False, f"rustc({triple}) failed with exit {proc.returncode}"
+    return True, f"compiled {arch}.rs for {triple}"
+
+
+class Gov07UnitControls(unittest.TestCase):
+    def test_permitted_and_forbidden_sources(self):
+        for src in ("probe:Linux/include/file", "man:open\n", "probe:fake\\path",
+                    "crates/tools/registry-check/tests/graft.rs#unknown"):
+            self.assertFalse(gen.is_permitted_source(src))
+        self.assertTrue(gen.is_permitted_source("https://man7.org/linux/man-pages/man2/openat.2.html"))
+        self.assertTrue(gen.is_permitted_source("man:openat(2)"))
+        self.assertTrue(gen.is_permitted_source("posix:fcntl.h"))
+        self.assertTrue(gen.is_permitted_source("probe:sentinel-epoll-x86_64-v1", is_layout=True))
+        self.assertFalse(gen.is_permitted_source("linux/include/uapi/asm-generic/unistd.h"))
+        self.assertFalse(gen.is_permitted_source("/usr/include/sys/epoll.h"))
+        self.assertFalse(gen.is_permitted_source("https://man7.org/linux/man-pages/../include/uapi/a.h"))
+        self.assertFalse(
+            gen.is_permitted_source("crates/tools/registry-check/tests/graft.rs#proc_status", is_layout=True)
+        )
+
+    def test_agents_clean_room_procedure_present(self):
+        gen.check_agents_procedure(ROOT / "AGENTS.md")
+
+    def test_wrong_subject_overflow_and_symbol_collisions(self):
+        import tomllib
+        for reason in ("UnsupportedAbiSource", "InvalidFlagValue", "DuplicateSymbol"):
+            data = tomllib.loads(PERMITTED_FIXTURE)
+            if reason == "UnsupportedAbiSource":
+                data["paths"]["status"]["aarch64"] = gen.PROC_SOURCE + "limits"
+            elif reason == "InvalidFlagValue":
+                data["flags"][0]["aarch64_value"] = 2**64
+            else:
+                first = data["flags"][0]
+                data["flags"].append(dict(first, name=first["name"].swapcase()))
+            with self.assertRaises(gen.ValidationError) as caught:
+                gen.validate_and_extract(data, "aarch64")
+            self.assertEqual(caught.exception.reason, reason)
+
+    def test_removing_one_offset_provenance_fails_only_that_target(self):
+        import tomllib
+
+        base = tomllib.loads(PERMITTED_FIXTURE)
+        del base["layouts"][0]["x86_64_source"]
+        with self.assertRaises(gen.ValidationError) as ctx:
+            gen.validate_and_extract(base, "x86_64")
+        self.assertEqual(ctx.exception.target, "x86_64")
+        self.assertEqual(ctx.exception.row, "layouts.fixture_event.data")
+        self.assertEqual(ctx.exception.reason, "MissingAbiSource")
+        # Other architecture remains valid as control.
+        arm = gen.validate_and_extract(base, "aarch64")
+        self.assertEqual(len(arm["layouts"]), 1)
+        self.assertEqual(arm["layouts"][0][3], 16)
+
+
+def run_e2e() -> int:
+    if not GENERATOR.is_file():
+        print(json.dumps(dict(status="unavailable", error="scripts/gen_linux_abi.py missing")), file=sys.stderr)
+        return 2
+
+    tree = scenario_tree("scripts/test_gov07_e2e.py", "scripts/gen_linux_abi.py", "AGENTS.md",
+                         "registries/linux_abi.toml", "rust-toolchain.toml")
+    run_id = str(uuid.uuid4())
+    canary = uuid.uuid4().hex
+    scratch_base = os.getenv("BIG_SCRATCH") or None
+    work_dir = Path(tempfile.mkdtemp(prefix="fos-gov07-e2e-", dir=scratch_base))
+    events_path = work_dir / "events.jsonl"
+    replay_cmd = "python3 -IB scripts/test_gov07_e2e.py"
+    print(f"run={run_id} tree={tree} embedding=Static events={events_path}", flush=True)
+
+    failed: list[str] = []
+    seen: set[str] = set()
+    with events_path.open("x", encoding="utf-8") as events:
+        for step, (case, (expected_rc, required_tokens, compile_targets)) in enumerate(CASES.items(), 1):
+            started = time.monotonic()
+            case_dir = work_dir / case
+            out_dir = case_dir / "gen"
+            case_dir.mkdir()
+            reg_path = case_dir / "abi.toml"
+            agents_arg = ["--check-agents", str(ROOT / "AGENTS.md")]
+            target_arg = "both"
+
+            if case == "live-repo-registry-both-arches":
+                shutil.copy2(ROOT / "registries/linux_abi.toml", reg_path)
+            elif case == "permitted-observations-both-arches":
+                reg_path.write_text(PERMITTED_FIXTURE, encoding="utf-8")
+            elif case == "missing-offset-provenance-x86_64":
+                mutated = PERMITTED_FIXTURE.replace(
+                    'x86_64_source = "probe:sentinel-epoll-x86_64-v1"\n', f"# canary {canary}\n", 1
+                )
+                reg_path.write_text(mutated, encoding="utf-8")
+            elif case == "control-aarch64-still-passes-when-x86_64-missing":
+                mutated = PERMITTED_FIXTURE.replace('x86_64_source = "probe:sentinel-epoll-x86_64-v1"\n', "", 1)
+                reg_path.write_text(mutated, encoding="utf-8")
+                target_arg = "aarch64"
+            elif case == "missing-offset-provenance-aarch64":
+                mutated = PERMITTED_FIXTURE.replace(
+                    'aarch64_source = "probe:sentinel-epoll-aarch64-v1"\n', f"# canary {canary}\n", 1
+                )
+                reg_path.write_text(mutated, encoding="utf-8")
+            elif case == "control-x86_64-still-passes-when-aarch64-missing":
+                mutated = PERMITTED_FIXTURE.replace('aarch64_source = "probe:sentinel-epoll-aarch64-v1"\n', "", 1)
+                reg_path.write_text(mutated, encoding="utf-8")
+                target_arg = "x86_64"
+            elif case == "forbidden-kernel-header-source":
+                mutated = PERMITTED_FIXTURE.replace(
+                    'x86_64_source = "probe:sentinel-epoll-x86_64-v1"',
+                    f'x86_64_source = "linux/include/uapi/linux/eventpoll.h#{canary}"',
+                    1,
+                )
+                reg_path.write_text(mutated, encoding="utf-8")
+            elif case == "proc-path-cannot-establish-layout":
+                mutated = PERMITTED_FIXTURE.replace(
+                    'aarch64_source = "probe:sentinel-epoll-aarch64-v1"',
+                    'aarch64_source = "crates/tools/registry-check/tests/graft.rs#proc_status"',
+                    1,
+                )
+                reg_path.write_text(mutated, encoding="utf-8")
+            elif case == "missing-registry-input":
+                pass  # deliberately omit reg_path
+            elif case == "missing-agents-procedure":
+                reg_path.write_text(PERMITTED_FIXTURE, encoding="utf-8")
+                fake_agents = case_dir / "AGENTS.md"
+                fake_agents.write_text(f"# empty agents {canary}\n", encoding="utf-8")
+                agents_arg = ["--check-agents", str(fake_agents)]
+            else:
+                raise ValueError(f"unhandled case {case}")
+
+            fixture_digest = sha_tree(case_dir)
+            cmd = [
+                sys.executable,
+                "-IB",
+                str(GENERATOR),
+                "--registry",
+                str(reg_path),
+                "--out-dir",
+                str(out_dir),
+                "--target",
+                target_arg,
+                *agents_arg,
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            combined = proc.stdout + proc.stderr
+            leaked_canary = canary in combined
+            tokens_ok = all(tok in combined for tok in required_tokens)
+            compile_ok = True
+            compile_notes = []
+            compiled = []
+            if proc.returncode == 0 and compile_targets:
+                for arch in compile_targets:
+                    ok, note = compile_generated(out_dir, arch)
+                    compile_notes.append(note)
+                    if ok:
+                        compiled.append(arch)
+                    else:
+                        compile_ok = False
+            matched = (proc.returncode == expected_rc) and tokens_ok and compile_ok and not leaked_canary
+            if not matched:
+                failed.append(case)
+            if case in seen:
+                raise RuntimeError(f"duplicate case {case}")
+            seen.add(case)
+            safe_diag = combined.strip().splitlines()[0] if combined.strip() else ""
+            if canary in safe_diag:
+                safe_diag = "<redacted-canary-leak>"
+            if compile_notes:
+                safe_diag = f"{safe_diag} [{', '.join(compile_notes)}]"
+            event = {
+                "run": run_id,
+                "attempt": work_dir.name,
+                "case": case,
+                "step": step,
+                "tree": tree,
+                "embedding": "Static",
+                "target": "gen_linux_abi",
+                "compiled": compiled,
+                "fixture": fixture_digest,
+                "expected": expected_rc,
+                "observed": proc.returncode,
+                "reason": ",".join(required_tokens),
+                "diagnostic": safe_diag,
+                "leaked_canary": leaked_canary,
+                "matched": matched,
+                "elapsed_ms": round((time.monotonic() - started) * 1000),
+                "first_divergence": failed[0] if failed else None,
+                "replay_cmd": replay_cmd,
+            }
+            print(json.dumps(event, sort_keys=True), file=events, flush=True)
+            print(
+                f"step={step:02d} case={case} expected={expected_rc} observed={proc.returncode} "
+                f"{'matched' if matched else 'DIVERGED'} | {safe_diag}",
+                flush=True,
+            )
+
+    failed, missing = reconcile_static_events(events_path, CASES, run_id, tree, "gen_linux_abi")
+    summary = {
+        "run": run_id,
+        "tree": tree,
+        "embedding": "Static",
+        "expected": len(CASES),
+        "passed": len(CASES) - len(missing) - len(failed),
+        "failed": failed,
+        "unrun": missing,
+        "events": events_path.name,
+        "replay_cmd": replay_cmd,
+    }
+    print(json.dumps(summary, sort_keys=True), flush=True)
+    return 1 if failed else 2 if missing else 0
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--unit"]:
+        sys.argv.pop(1)
+        unittest.main()
+    sys.exit(run_e2e())

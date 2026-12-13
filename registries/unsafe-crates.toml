@@ -1,0 +1,117 @@
+# Canonical C1 unsafe boundary allowlist (plan §32.1), consumed by registry-check (GOV.02).
+# Admission is per exact (package, target_kind, target_name). No prefix, directory,
+# or sibling-target admission is permitted. Safe facades (fos-frame, fos-frame-api,
+# fos-seam-hosted, fos-drv-kit) are permanently excluded.
+schema = 1
+
+[[crates]]
+package = "fos-frame-mm"
+target_kind = "lib"
+target_name = "fos_frame_mm"
+category = "privileged"
+reason = "Frame physical memory, page tables, TLB invalidation"
+
+[[crates]]
+package = "fos-frame-x86_64"
+target_kind = "lib"
+target_name = "fos_frame_x86_64"
+category = "privileged"
+reason = "x86_64 traps, context switch, interrupts, timers, SMP, IOMMU"
+
+[[crates]]
+package = "fos-frame-aarch64"
+target_kind = "lib"
+target_name = "fos_frame_aarch64"
+category = "privileged"
+reason = "aarch64 traps, context switch, interrupts, timers, SMP, IOMMU"
+
+[[crates]]
+package = "fos-frame-simd"
+target_kind = "lib"
+target_name = "fos_frame_simd"
+category = "privileged"
+reason = "SIMD and FPU register context save/restore"
+
+[[crates]]
+package = "fos-frame-sync"
+target_kind = "lib"
+target_name = "fos_frame_sync"
+category = "privileged"
+reason = "Low-level synchronization primitives backing Frame safe guards"
+
+[[crates]]
+package = "fos-boot"
+target_kind = "bin"
+target_name = "fos-boot"
+category = "privileged"
+reason = "Early UEFI boot loader and BootInfo handoff"
+
+[[crates]]
+package = "fos-graft-unsafe-vdso"
+target_kind = "lib"
+target_name = "fos_graft_unsafe_vdso"
+category = "native-user"
+reason = "Separately built user-target vDSO image embedded only as data"
+
+[[crates]]
+package = "fos-sys"
+target_kind = "lib"
+target_name = "fos_sys"
+category = "native-user"
+reason = "Native user syscall instruction boundary"
+
+[[crates]]
+package = "fos-sys-mem"
+target_kind = "lib"
+target_name = "fos_sys_mem"
+category = "native-user"
+reason = "Capability-bound VolatileMmio, DmaSlice, DmaRing, SharedRing, GuestMemory"
+
+[[crates]]
+package = "fos-alloc"
+target_kind = "lib"
+target_name = "fos_alloc"
+category = "native-user"
+reason = "User-space global allocator boundary"
+
+[[crates]]
+package = "fos-kernels"
+target_kind = "lib"
+target_name = "fos_kernels"
+category = "native-user"
+reason = "Explicitly ledgered native compute kernel intrinsics"
+
+[[crates]]
+package = "fos-frame-unwind"
+target_kind = "lib"
+target_name = "fos_frame_unwind"
+category = "native-user"
+reason = "User-only panic and signal unwinding (no kernel unwinder)"
+
+[[crates]]
+package = "fos-seam-hosted-ffi"
+target_kind = "lib"
+target_name = "fos_seam_hosted_ffi"
+category = "hosted-dev"
+reason = "Narrowly required hosted OS syscall FFI outside safe fos-seam-hosted"
+
+[[crates]]
+package = "fos-vlab-ptrace"
+target_kind = "lib"
+target_name = "fos_vlab_ptrace"
+category = "hosted-dev"
+reason = "External development trace recorder boundary"
+
+[[crates]]
+package = "fos-mir-gate"
+target_kind = "bin"
+target_name = "fos-mir-gate"
+category = "dev-compiler"
+reason = "Isolated pinned rustc_driver compiler verifier outside shipping images"
+
+[[crates]]
+package = "fos-vessel-exec"
+target_kind = "lib"
+target_name = "fos_vessel_exec"
+category = "vessel-translator"
+reason = "Isolated Vessel translator worker maintaining W^X"

@@ -101,7 +101,8 @@ class Landing(unittest.TestCase):
         cases = fixture["cases"]
         self.assertIn("tests::each_due_model_requires_its_own_owner", cases)
         self.assertIn("tests::live_cargo_edges_follow_the_scaffold_policy", cases)
-        self.assertGreaterEqual(len(cases), 12)
+        self.assertIn("tests::gov02_tests::real_workspace_registries_and_sources_pass_gov02", cases)
+        self.assertGreaterEqual(len(cases), 19)
         log = self.log.replace("tests/controls.rs (target/controls-abcd)",
                                "unittests src/lib.rs (target/registry_check-abcd)")
         log = log.replace("test refuse ... ok\n", "".join(f"test {c} ... ok\n" for c in cases))
@@ -117,10 +118,42 @@ class Landing(unittest.TestCase):
         self.assertEqual(judge(log.replace(cases[0], "tests::unrelated")), gate.MISSING)
         self.assertEqual(judge(log.replace(cases[0], cases[1])), gate.FAIL)
 
+    def test_registry_cli_requires_current_complete_events(self):
+        self.assertEqual(len(set(case for case, _, _ in gate.GOV02_CASES)), 38)
+        base = "9" * 40
+        run = "00000000-1111-2222-3333-444444444444"
+        common = dict(tree=base, run=run, embedding="Static",
+                      replay_cmd="python3 -IB scripts/test_gov02_e2e.py --bin target/debug/registry-check")
+        events = [
+            dict(common, step=i, case=case, attempt="fixture", target="registry-check",
+                 fixture="1" * 64, elapsed_ms=1, first_divergence=None, matched=True,
+                 expected=code, observed=code, leaked_canary=False,
+                 diagnostic=gate.gov02_diagnostic(code, fields))
+            for i, (case, code, fields) in enumerate(gate.GOV02_CASES, 1)
+        ]
+        summary = dict(common, expected=38, passed=38, failed=[], unrun=[], events="events.jsonl")
+
+        def judge(rows, terminal=summary):
+            log = "".join("row=gov02 " + json.dumps(r) + "\n" for r in rows)
+            log += "row=gov02-summary " + json.dumps(terminal)
+            return gate.gov02_vectors(log, base, False)
+
+        self.assertEqual(judge(events), gate.PASS)
+        self.assertEqual(judge([]), gate.MISSING)
+        self.assertEqual(judge(events[:-1]), gate.MISSING)
+        self.assertEqual(judge(events[:1] + events[:-1]), gate.MISSING)
+        self.assertEqual(judge(events, dict(summary, tree="0" * 40)), gate.MISSING)
+        self.assertEqual(judge(events, dict(summary, passed=0)), gate.FAIL)
+        for key, value in (("attempt", "other"), ("case", "missing"), ("tree", "foreign"),
+                           ("embedding", "Native"), ("step", True), ("target", "other")):
+            self.assertEqual(judge([dict(events[0], **{key: value})] + events[1:]), gate.MISSING)
+        for key, value in (("diagnostic", "status=passed"), ("observed", 0), ("expected", 0)):
+            self.assertEqual(judge(events[:2] + [dict(events[2], **{key: value})] + events[3:]), gate.FAIL)
+
     def test_cargo_inventory_rejects_new_renamed_disabled_and_missing_targets(self):
         metadata = gate.cargo_metadata()
         reviewed = gate.inventory(metadata)
-        self.assertEqual(len(reviewed), 19)
+        self.assertEqual(len(reviewed), 21)
         self.assertEqual(reviewed["tests/graft.rs graft"], "graft")
         self.assertEqual(reviewed["tests/locking.rs locking"], "locking")
         self.assertEqual(reviewed["Doc-tests fos_seam"], "Evidence")
@@ -154,7 +187,7 @@ class Landing(unittest.TestCase):
         seam = next(d for d in packages["fos-lab"]["dependencies"] if d["name"] == "fos-seam")
         packages["fos-reference"]["dependencies"].append(
             dict(seam, rename="helper", kind="build", optional=True))
-        self.assertEqual(len(gate.inventory(data)), 19)
+        self.assertEqual(len(gate.inventory(data)), 21)
         self.assertEqual(cargo.scaffold_edges(data),
                          sorted(expected + [("fos-reference", "fos-seam", "build")]))
 

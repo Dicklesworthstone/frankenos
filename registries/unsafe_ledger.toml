@@ -1,0 +1,5 @@
+# Per-site unsafe ledger (plan §32.6, Doctrine #1 / FOS-INV-01), consumed by registry-check (GOV.02).
+# The current G0 workspace forbids unsafe_code on every target and has zero unsafe sites.
+# Any future unsafe site inside an admitted (package, target_kind, target_name) from
+# registries/unsafe-crates.toml requires a complete [[sites]] row before admission.
+schema = 1
