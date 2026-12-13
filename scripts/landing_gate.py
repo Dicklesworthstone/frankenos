@@ -68,6 +68,10 @@ CASES = {
     "graft": ["proc_status", "proc_limits", "proc_statm", "proc_uid_map"],
     "fos-lab": ["tests::simulated_clock_follows_the_shared_contract"],
     "controls": [
+        "scheduler_custody_survives_member_exit_and_blocks_early_close",
+        "queued_service_samples_the_deadline_before_dispatch",
+        "unfunded_or_cancelled_submissions_never_publish_a_job",
+        "abandoned_service_preserves_effects_and_records_one_cleanup_fault",
         "metered_storage_charges_once_at_dispatch_and_preserves_the_sync_point",
         "metered_streams_charge_short_transfers_and_preserve_refused_bytes",
         "metered_deadlines_and_stale_guests_fence_service_dispatch",
@@ -119,6 +123,7 @@ CASES = {
         "leaked_guards_stop_at_the_first_return_boundary",
     ],
     "replay": [
+        "replay_rejects_reassigned_or_prematurely_refunded_scheduler_tickets",
         "replay_rejects_forged_service_results_and_recovered_bytes",
         "replay_rejects_a_balanced_traffic_charge_at_the_first_changed_step",
         "replay_rejects_a_balanced_memory_charge_on_the_wrong_owner",

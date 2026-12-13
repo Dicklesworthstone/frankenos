@@ -178,7 +178,7 @@ pub fn campaign(tree: &str, seed: Option<u64>) -> Result<Evidence<Simulated, Str
         match nested.decision {
             Decision::Committed => committed += 1,
             Decision::Aborted => aborted += 1,
-            Decision::Leaked | Decision::Reserved => {
+            Decision::Leaked | Decision::Reserved | Decision::Retired => {
                 return Err(format!("seed={n} invalid settlement {state:?}"));
             }
         }

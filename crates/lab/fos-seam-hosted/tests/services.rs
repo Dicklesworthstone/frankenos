@@ -37,6 +37,21 @@ fn lab_polls_never_execute_a_pending_write() {
 #[test]
 fn host_poll_is_pending_until_a_real_reply_arrives() {
     let mut b = host::Host::new().unwrap();
+    // The first primitive also checks cancellation, so a typed error alone
+    // would miss a callback that already started doing work.
+    let cancelled = Request::new(0);
+    cancelled.cancel();
+    let mut entered = false;
+    std::thread::scope(|scope| {
+        let job = scope.submit(&mut b, &cancelled, |b, cx| {
+            entered = true;
+            b.fill(cx, &mut [])
+        });
+        let result = job.try_complete().ok().expect("immediate refusal");
+        assert_eq!(result.value(), &Err(Failure::Cancelled));
+    });
+    assert!(!entered, "cancelled host callback ran before dispatch");
+
     let (endpoint, peer) = socket_pair();
     let cx = Request::new(FRAME.len());
     std::thread::scope(|scope| {
@@ -44,23 +59,25 @@ fn host_poll_is_pending_until_a_real_reply_arrives() {
         let mut request = [0; 17];
         assert_eq!(peer.recv(&mut request).unwrap(), FRAME.len());
         assert_eq!(&request[..16], &FRAME);
-        let mut job = job.try_complete().err().unwrap();
+        let job = job.try_complete().err().unwrap();
         cx.cancel();
         assert_eq!(peer.send(&REPLY).unwrap(), REPLY.len());
-        let start = Instant::now();
-        loop {
-            match job.try_complete() {
-                Ok(done) => {
-                    assert_eq!(done.value(), &Ok(REPLY));
-                    break;
-                }
-                Err(pending) => job = pending,
-            }
-            assert!(start.elapsed() < WAIT);
-            std::thread::yield_now();
-        }
+        assert_eq!(wait_for_host(job).value(), &Ok(REPLY));
     });
 }
+
+fn wait_for_host<T>(mut job: host::InFlight<'_, T>) -> Evidence<Hosted, Result<T, Failure>> {
+    let start = Instant::now();
+    loop {
+        match job.try_complete() {
+            Ok(done) => return done,
+            Err(pending) => job = pending,
+        }
+        assert!(start.elapsed() < WAIT);
+        std::thread::yield_now();
+    }
+}
+
 const FRAME: Message = *b"0123456789abcdef";
 const REPLY: Message = *b"fedcba9876543210";
 const EXPECTED: &[u8] = b"\0\0abXYefgh";

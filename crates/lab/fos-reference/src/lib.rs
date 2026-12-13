@@ -12,6 +12,13 @@ pub const ROOT: Region = 0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GuestId(pub usize);
 
+/// The driver binds work to one scope, with no fallback to a guest's home.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Payer {
+    Member(Region),
+    Guest(GuestId),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Guest {
     pub home: Region,
@@ -221,19 +228,23 @@ pub enum Decision {
     Reserved,
     Committed,
     Aborted,
-    /// Capacity was returned on holder exit. This terminal decision is a fault.
+    /// A scheduler turn finished. Its effect has a separate result.
+    Retired,
+    /// The holder abandoned an obligation. This terminal decision is a fault.
     Leaked,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ObligationKind {
     SemaphorePermit,
+    ServiceTurn,
 }
 
 /// The timed model has a single user holder per region and no kernel custody.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Holder {
     SoleMember(Region),
+    Scheduler(Payer),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -323,6 +334,9 @@ pub enum Op {
     Reserve(Region, u64),
     Commit(Ticket),
     Abort(Ticket),
+    QueueService(Payer),
+    FinishService(Ticket),
+    AbandonService(Ticket),
     Create(Region, u64),
     Duplicate(Handle, Rights),
     Transfer(Handle, Region),
@@ -350,6 +364,7 @@ pub enum Reply {
     Exited { leaked: usize },
     Child(Region),
     Permit(Ticket),
+    Queued(Ticket),
     Entered(GuestId),
     Handle(Handle),
     Value(u64),
@@ -483,11 +498,16 @@ impl Model {
         Ok(*g)
     }
 
-    fn guest_payer(&mut self, id: GuestId) -> Result<&mut Account, Refusal> {
+    fn guest_region(&self, id: GuestId) -> Result<Region, Refusal> {
         let guest = self.current_guest(id)?;
         self.open(guest.home)?;
         self.open(guest.region)?;
-        Ok(&mut self.0.accounts[guest.region])
+        Ok(guest.region)
+    }
+
+    fn guest_payer(&mut self, id: GuestId) -> Result<&mut Account, Refusal> {
+        let region = self.guest_region(id)?;
+        Ok(&mut self.0.accounts[region])
     }
 
     fn has_visitors(&self, region: Region) -> bool {
@@ -645,6 +665,9 @@ impl Model {
 
     fn settle(&mut self, id: Ticket, commit: bool) -> Result<(), Refusal> {
         let ticket = self.0.tickets.get(id).ok_or(Refusal::NoTicket)?;
+        if ticket.kind != ObligationKind::SemaphorePermit {
+            return Err(Refusal::Denied);
+        }
         if ticket.decision != Decision::Reserved {
             return Err(Refusal::Settled);
         }
@@ -663,6 +686,51 @@ impl Model {
         } else {
             account.free += ticket.amount;
             ticket.decision = Decision::Aborted;
+        }
+        Ok(())
+    }
+
+    fn queue_service(&mut self, payer: Payer) -> Result<Reply, Refusal> {
+        let owner = match payer {
+            Payer::Member(home) => {
+                self.open(home)?;
+                self.at_home(home)?;
+                home
+            }
+            Payer::Guest(id) => self.guest_region(id)?,
+        };
+        let account = &mut self.0.accounts[owner];
+        if account.cpu_protected.is_none() {
+            return Err(Refusal::Denied);
+        }
+        account.admit(0, 1)?;
+        let id = self.0.tickets.len();
+        self.0.tickets.push(Reservation {
+            owner,
+            holder: Holder::Scheduler(payer),
+            kind: ObligationKind::ServiceTurn,
+            amount: 0,
+            decision: Decision::Reserved,
+        });
+        Ok(Reply::Queued(id))
+    }
+
+    fn retire_service(&mut self, id: Ticket, abandoned: bool) -> Result<(), Refusal> {
+        let ticket = self.0.tickets.get_mut(id).ok_or(Refusal::NoTicket)?;
+        if ticket.kind != ObligationKind::ServiceTurn {
+            return Err(Refusal::Denied);
+        }
+        if ticket.decision != Decision::Reserved {
+            return Err(Refusal::Settled);
+        }
+        // Custody stays with the scheduler even after the member has exited.
+        let account = &mut self.0.accounts[ticket.owner];
+        if abandoned {
+            account.charge_teardown(1);
+            ticket.decision = Decision::Leaked;
+        } else {
+            account.refund_teardown();
+            ticket.decision = Decision::Retired;
         }
         Ok(())
     }
@@ -879,6 +947,9 @@ impl Model {
             }
             Op::Commit(id) => self.settle(id, true)?,
             Op::Abort(id) => self.settle(id, false)?,
+            Op::QueueService(payer) => return self.queue_service(payer),
+            Op::FinishService(id) => self.retire_service(id, false)?,
+            Op::AbandonService(id) => self.retire_service(id, true)?,
             Op::Create(home, value) => {
                 self.open(home)?;
                 self.at_home(home)?;

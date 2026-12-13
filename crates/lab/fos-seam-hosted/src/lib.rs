@@ -40,14 +40,16 @@ fn hosted<T>(value: T) -> Evidence<Hosted, T> {
     Evidence::issue(&Hosted(()), value)
 }
 
-pub struct InFlight<'a, T>(std::thread::ScopedJoinHandle<'a, Completion<Host, T>>);
+pub struct InFlight<'a, T>(Result<std::thread::ScopedJoinHandle<'a, Completion<Host, T>>, Failure>);
 
 impl<T> Pending<Hosted, T> for InFlight<'_, T> {
     fn try_complete(self) -> Result<Completion<Host, T>, Self> {
-        if !self.0.is_finished() {
-            return Err(self);
-        }
-        match self.0.join() {
+        let worker = match self.0 {
+            Err(reason) => return Ok(hosted(Err(reason))),
+            Ok(worker) if worker.is_finished() => worker,
+            Ok(worker) => return Err(Self(Ok(worker))),
+        };
+        match worker.join() {
             Ok(result) => Ok(result),
             Err(panic) => std::panic::resume_unwind(panic),
         }
@@ -61,7 +63,16 @@ where
 {
     type Ticket = InFlight<'job, T>;
     fn submit(&self, backend: &'job mut Host, cx: &'job Request, op: F) -> Self::Ticket {
-        InFlight(self.spawn(move || op(backend, cx)))
+        InFlight(cx.dispatch(0, || {
+            std::thread::Builder::new()
+                .spawn_scoped(self, move || {
+                    // Cancellation can arrive between submission and worker entry.
+                    // Never check again on return and mask a dispatched effect.
+                    cx.dispatch(0, || Ok(op(backend, cx)))
+                        .unwrap_or_else(|reason| hosted(Err(reason)))
+                })
+                .map_err(|_| Failure::Unavailable)
+        }))
     }
 }
 

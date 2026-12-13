@@ -116,6 +116,247 @@ fn service_model(traffic: Traffic) -> Model {
 }
 
 #[test]
+fn scheduler_custody_survives_member_exit_and_blocks_early_close() {
+    use fos_reference::{Decision, GuestId, Holder, ObligationKind, Op::*, Refusal::*};
+    let queue = QueueService(Payer::Member(ROOT));
+    observed(&mut Model::new(7), queue, Err(Denied));
+    let mut m = Model::with_funded_close(Budget {
+        cpu: 5,
+        ..Budget::cost(0)
+    })
+    .unwrap();
+    let done = Ok(Reply::Done);
+    let grant = Budget {
+        cpu: 4,
+        ..Budget::cost(0)
+    };
+    observed(&mut m, CarveBudget(ROOT, grant), Ok(Reply::Child(1)));
+    observed(&mut m, Reserve(1, 0), Ok(Reply::Permit(0)));
+    observed(&mut m, FinishService(0), Err(Denied));
+    observed(&mut m, AbandonService(0), Err(Denied));
+    let frame = GuestId(0);
+    observed(
+        &mut m,
+        EnterGuest {
+            home: ROOT,
+            region: 1,
+        },
+        Ok(Reply::Entered(frame)),
+    );
+    observed(&mut m, queue, Err(Busy));
+    let guest = Payer::Guest(frame);
+    let queued = QueueService(guest);
+    let before = m.state().clone();
+    let reply = control(&mut m, queued, Fault::Settlement, |s| {
+        s.tickets[1].holder = Holder::Scheduler(Payer::Member(1));
+    });
+    assert_eq!(reply, Reply::Queued(1));
+    let mut corrupt = m.state().clone();
+    corrupt.accounts[1].cpu_free += 1;
+    corrupt.accounts[1].cpu_protected = Some(3);
+    assert_eq!(
+        check(&before, queued, Ok(reply), &corrupt),
+        Err(Fault::Budget)
+    );
+    let t = &m.state().tickets[1];
+    assert_eq!(
+        (t.owner, t.holder, t.kind),
+        (1, Holder::Scheduler(guest), ObligationKind::ServiceTurn)
+    );
+    observed(&mut m, queued, Err(Exhausted));
+    observed(&mut m, SpendGuestCpu(frame, 1), Err(Exhausted));
+    observed(&mut m, Commit(1), Err(Denied));
+    observed(&mut m, Abort(1), Err(Denied));
+    observed(&mut m, LeaveGuest(frame), done);
+    observed(&mut m, queued, Err(Stale));
+    observed(&mut m, Abort(0), done);
+    observed(&mut m, Cancel(1), done);
+    observed(&mut m, DrainUntil(1, 10), done);
+    observed(&mut m, ExitMember(1), Ok(Reply::Exited { leaked: 0 }));
+    assert_eq!(m.state().tickets[1].decision, Decision::Reserved);
+    observed(&mut m, Finalize(1), Err(Busy));
+    control(&mut m, FinishService(1), Fault::Settlement, |s| {
+        s.tickets[1].decision = Decision::Aborted
+    });
+    observed(&mut m, FinishService(1), Err(Settled));
+    observed(&mut m, AbandonService(1), Err(Settled));
+    observed(&mut m, Finalize(1), done);
+    observed(&mut m, Close(1), done);
+    let root = &m.state().accounts[ROOT];
+    assert_eq!(
+        (root.cpu_free, root.cpu_protected, root.cpu_spent),
+        (3, Some(1), 1)
+    );
+}
+
+#[test]
+fn queued_service_samples_the_deadline_before_dispatch() {
+    use fos_lab::services::LabTurn;
+    use fos_reference::{Decision, Op::*, Refusal};
+    use fos_seam::{Pending, Submit};
+    let payer = Payer::Member(ROOT);
+    for tick in [69, 70, 71] {
+        let file = File::default();
+        let grant = Budget {
+            cpu: 2,
+            deadline: 70,
+            traffic: Traffic {
+                io_bytes: 1,
+                io_ops: 1,
+                ..Traffic::ZERO
+            },
+            ..Budget::cost(0)
+        };
+        let mut m = Model::with_funded_close(grant).unwrap();
+        observed(&mut m, AdvanceTo(68), Ok(Reply::Done));
+        let start = m.state().clone();
+        let mut service = Services::metered(0, &mut m, payer);
+        let cx = Request::new(1);
+        let called = std::cell::Cell::new(false);
+        let ticket = LabTurn.submit(&mut service, &cx, |s, cx| {
+            called.set(true);
+            s.write_at(cx, &file, 0, b"x")
+        });
+        let mut pending = ticket.try_complete().err().unwrap();
+        let queued = pending.pending_state().unwrap().clone();
+        assert_eq!(
+            check(&start, QueueService(payer), Ok(Reply::Queued(0)), &queued),
+            Ok(())
+        );
+        assert_eq!(queued.accounts[ROOT].cpu_free, 0);
+        assert_eq!(pending.advance_to(67), Err(Failure::Denied));
+        assert_eq!(
+            check(
+                &queued,
+                AdvanceTo(67),
+                Err(Refusal::ClockRegression),
+                pending.pending_state().unwrap()
+            ),
+            Ok(())
+        );
+        assert_eq!(pending.advance_to(tick), Ok(()));
+        let due = pending.pending_state().unwrap().clone();
+        assert_eq!(
+            check(&queued, AdvanceTo(tick), Ok(Reply::Done), &due),
+            Ok(())
+        );
+        pending.run();
+        pending.run();
+        assert_eq!(pending.advance_to(90), Err(Failure::Denied));
+        let result = pending.try_complete().ok().unwrap();
+        assert_eq!(called.get(), tick < 70, "callback entry at tick {tick}");
+        let state = m.state();
+        assert_eq!(state.tickets[0].decision, Decision::Retired);
+        assert_eq!(state.accounts[ROOT].cpu_free, 1);
+        assert_eq!(state.accounts[ROOT].cpu_protected, Some(1));
+        if tick < 70 {
+            assert_eq!(result.value(), &Ok(1));
+            assert_eq!(state.accounts[ROOT].traffic_spent, grant.traffic);
+        } else {
+            assert_eq!(result.value(), &Err(Failure::Cancelled));
+            assert_eq!(
+                check(&due, FinishService(0), Ok(Reply::Done), state),
+                Ok(())
+            );
+        }
+        let mut dst = [0];
+        let count = Services::new(0).read_at(&cx, &file, 0, &mut dst);
+        assert_eq!(count.value(), &Ok(usize::from(tick < 70)));
+        assert_eq!(dst, [if tick < 70 { b'x' } else { 0 }]);
+    }
+}
+
+#[test]
+fn unfunded_or_cancelled_submissions_never_publish_a_job() {
+    use fos_lab::services::LabTurn;
+    use fos_seam::{Pending, Submit};
+    let mut m = Model::with_funded_close(Budget {
+        cpu: 1,
+        ..Budget::cost(0)
+    })
+    .unwrap();
+    let before = m.state().clone();
+    let cx = Request::new(0);
+    for expected in [Failure::Exhausted, Failure::Cancelled] {
+        let mut service = Services::metered(0, &mut m, Payer::Member(ROOT));
+        let ticket = LabTurn.submit(&mut service, &cx, |s, cx| s.sync(cx, &File::default()));
+        let result = ticket.try_complete().ok().unwrap();
+        assert_eq!(result.value(), &Err(expected));
+        assert_eq!(m.state(), &before);
+        cx.cancel();
+    }
+}
+
+#[test]
+fn abandoned_service_preserves_effects_and_records_one_cleanup_fault() {
+    use fos_lab::services::LabTurn;
+    use fos_reference::{Decision, Holder, ObligationKind, Op::*, Refusal};
+    use fos_seam::{Pending, Submit};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let grant = Traffic {
+        io_ops: 1,
+        io_bytes: 1,
+        ..Traffic::ZERO
+    };
+    for unwind in [false, true] {
+        let mut m = service_model(grant);
+        let payer = Payer::Member(ROOT);
+        let mut service = Services::metered(0, &mut m, payer);
+        let file = File::default();
+        let cx = Request::new(1);
+        let mut pending = LabTurn.submit(&mut service, &cx, |s, cx| {
+            let result = s.write_at(cx, &file, 0, b"x");
+            assert!(!unwind, "seeded callback failure");
+            result
+        });
+        let queued = pending.pending_state().unwrap().clone();
+        if unwind {
+            assert!(catch_unwind(AssertUnwindSafe(|| pending.run())).is_err());
+            pending.run();
+            let completion = pending.try_complete().ok().unwrap();
+            assert_eq!(completion.value(), &Err(Failure::Unknown));
+        } else {
+            drop(pending);
+        }
+        let state = m.state();
+        let root = &state.accounts[ROOT];
+        assert_eq!(state.tickets[0].decision, Decision::Leaked);
+        assert_eq!(
+            (root.cpu_free, root.cpu_protected, root.cpu_spent),
+            (1, Some(1), 1)
+        );
+        let mut dst = [0];
+        let n = Services::new(0).read_at(&cx, &file, 0, &mut dst);
+        if unwind {
+            assert_eq!(root.traffic_spent, grant);
+            assert_eq!(n.value(), &Ok(1));
+            assert_eq!(dst, [b'x']);
+        } else {
+            assert_eq!(n.value(), &Ok(0));
+            let leak = Fault::ObligationLeaked {
+                ticket: 0,
+                kind: ObligationKind::ServiceTurn,
+                holder: Holder::Scheduler(payer),
+                region: ROOT,
+                amount: 0,
+            };
+            assert_eq!(
+                check(&queued, AbandonService(0), Ok(Reply::Done), state),
+                Err(leak)
+            );
+            let mut corrupt = state.clone();
+            corrupt.accounts[ROOT].cpu_free += 1;
+            corrupt.accounts[ROOT].cpu_spent -= 1;
+            assert_eq!(
+                check(&queued, AbandonService(0), Ok(Reply::Done), &corrupt),
+                Err(Fault::Budget)
+            );
+        }
+        assert_eq!(m.step(AbandonService(0)), Err(Refusal::Settled));
+    }
+}
+
+#[test]
 fn metered_storage_charges_once_at_dispatch_and_preserves_the_sync_point() {
     use fos_lab::services::LabTurn;
     use fos_seam::{Pending, Submit};
@@ -138,7 +379,11 @@ fn metered_storage_charges_once_at_dispatch_and_preserves_the_sync_point() {
     );
     for cancelled in [true, false] {
         let cx = Request::new(3);
-        let ticket = LabTurn.submit(&mut service, &cx, |s, cx| s.write_at(cx, &file, 0, b"abc"));
+        let called = std::cell::Cell::new(false);
+        let ticket = LabTurn.submit(&mut service, &cx, |s, cx| {
+            called.set(true);
+            s.write_at(cx, &file, 0, b"abc")
+        });
         let mut pending = ticket.try_complete().err().unwrap();
         if cancelled {
             cx.cancel();
@@ -147,6 +392,11 @@ fn metered_storage_charges_once_at_dispatch_and_preserves_the_sync_point() {
         cx.cancel();
         pending.run();
         let result = pending.try_complete().ok().unwrap();
+        assert_eq!(
+            called.get(),
+            !cancelled,
+            "callback entry after cancellation"
+        );
         assert_eq!(
             result.value(),
             &if cancelled {
@@ -998,6 +1248,7 @@ fn metered_permit_races_cover_every_order_around_drain() {
                     Decision::Aborted => aborts += 1,
                     Decision::Leaked => leaks += 1,
                     Decision::Reserved => pending += 1,
+                    Decision::Retired => panic!("a member permit retired as scheduler work"),
                 }
             }
         }

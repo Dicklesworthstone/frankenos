@@ -217,6 +217,30 @@ fn budget_deadlines_and_cleanup_replay_across_processes() {
     assert!(steps[22].contains("traffic0=8,4,6,0/0,0,0,0/8,4,6,0"));
     assert!(steps[22].contains("traffic1=5,3,3,0/0,0,0,0/5,3,3,0"));
     assert_eq!(steps[23], "receive=[112, 107, 116, 204]");
+    let steps: Vec<_> = cases.next().unwrap().lines().collect();
+    assert_eq!(steps[0], "QueuedService");
+    assert_eq!(steps.len(), 17);
+    assert!(steps[6].starts_with("6 QueueService(Guest(GuestId(0))) Ok(Queued(0)) now=69"));
+    for step in [6, 7] {
+        assert!(steps[step].contains("cpu=3/0/0"));
+        assert!(steps[step].contains("protected=3"));
+        assert!(
+            steps[step]
+                .contains("t0=Reserved/1/0 kind=ServiceTurn holder=Scheduler(Guest(GuestId(0)))")
+        );
+    }
+    assert!(steps[7].contains("AdvanceTo(70) Ok(Done) now=70"));
+    assert!(
+        steps[8].starts_with("service=write result=Err(Cancelled) 8 FinishService(0) Ok(Done)")
+    );
+    assert!(steps[8].contains("cpu=3/1/0"));
+    assert!(steps[8].contains("protected=2"));
+    assert!(steps[8].contains("t0=Retired/1/0"));
+    assert!(steps[8].contains("traffic1=2,2,0,0/1,1,0,0/1,1,0,0"));
+    assert!(steps[9].starts_with("9 FinishService(0) Err(Settled)"));
+    assert!(steps[15].contains("cpu=4/2/1"));
+    assert!(steps[15].contains("traffic0=3,3,0,0/1,1,0,0/2,2,0,0"));
+    assert_eq!(steps[16], "read=[65]");
     assert!(cases.next().is_none());
     let verified = replay_process(&["budgets"], trace.as_bytes());
     assert!(verified.status.success(), "{:?}", verified.stderr);
@@ -229,6 +253,42 @@ fn budget_deadlines_and_cleanup_replay_across_processes() {
     let refused = replay_process(&["budgets"], damaged.as_bytes());
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("budget replay diverged at line 5"));
+}
+
+#[test]
+fn replay_rejects_reassigned_or_prematurely_refunded_scheduler_tickets() {
+    let trace = fos_lab::budget_campaign("unbound").unwrap();
+    let (prefix, case) = trace.value().split_once("case=QueuedService\n").unwrap();
+    assert!(fos_lab::replay_budgets(prefix, "unbound").is_err());
+    for (index, original, forged) in [
+        (
+            6,
+            "holder=Scheduler(Guest(GuestId(0)))",
+            "holder=SoleMember(1)",
+        ),
+        (7, "cpu=3/0/0", "cpu=3/1/0"),
+        (8, "result=Err(Cancelled)", "result=Ok(1)"),
+        (16, "read=[65]", "read=[66]"),
+    ] {
+        let row = case.lines().nth(index - 1).unwrap();
+        assert!(row.contains(original));
+        let mut bad = row.replacen(original, forged, 1);
+        if index == 7 {
+            assert!(bad.contains("protected=3"));
+            bad = bad.replacen("protected=3", "protected=2", 1);
+        }
+        let record = format!(
+            "{prefix}case=QueuedService\n{}",
+            case.replacen(row, &bad, 1)
+        );
+        let line = prefix.lines().count() + 1 + index;
+        let result = replay_process(&["budgets"], record.as_bytes());
+        assert!(!result.status.success() && result.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&result.stderr)
+                .contains(&format!("budget replay diverged at line {line}"))
+        );
+    }
 }
 
 #[test]

@@ -1,6 +1,6 @@
 //! Observational checks. Never call a model transition to compute an expectation.
 use fos_reference::{
-    CancelKind, Cleanup, Decision, Guest, GuestId, Holder, ObligationKind, Op, Phase, ROOT,
+    CancelKind, Cleanup, Decision, Guest, GuestId, Holder, ObligationKind, Op, Payer, Phase, ROOT,
     Refusal, Region, Reply, State, Ticket, Traffic,
 };
 
@@ -194,7 +194,16 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
             }
             capacity(region, 1)?;
         }
+        Op::QueueService(Payer::Member(id)) => {
+            open(id)?;
+            at_home(id)?;
+            if account(id)?.cpu_protected.is_none() {
+                return Err(Denied);
+            }
+            capacity(id, 1)?;
+        }
         Op::SpendGuestCpu(GuestId(id), _)
+        | Op::QueueService(Payer::Guest(GuestId(id)))
         | Op::ChargeGuest(GuestId(id), _)
         | Op::LeaveGuest(GuestId(id)) => {
             let guest = s.guests.get(id).filter(|g| g.active).ok_or(Stale)?;
@@ -213,7 +222,9 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
                 open(guest.home)?;
                 open(guest.region)?;
                 let payer = account(guest.region)?;
-                if let Op::ChargeGuest(_, amount) = op {
+                if matches!(op, Op::QueueService(_)) {
+                    capacity(guest.region, 1)?;
+                } else if let Op::ChargeGuest(_, amount) = op {
                     traffic_fits(amount, payer.traffic_free)?;
                 } else if let Op::SpendGuestCpu(_, n) = op
                     && n > payer.cpu_free
@@ -236,8 +247,20 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
                 return Err(Exhausted);
             }
         }
+        Op::FinishService(id) | Op::AbandonService(id) => {
+            let t = s.tickets.get(id).ok_or(NoTicket)?;
+            if t.kind != ObligationKind::ServiceTurn {
+                return Err(Denied);
+            }
+            if t.decision != Decision::Reserved {
+                return Err(Settled);
+            }
+        }
         Op::Commit(id) | Op::Abort(id) => {
             let t = s.tickets.get(id).ok_or(NoTicket)?;
+            if t.kind != ObligationKind::SemaphorePermit {
+                return Err(Denied);
+            }
             if t.decision != Decision::Reserved {
                 return Err(Settled);
             }
@@ -417,7 +440,7 @@ fn teardown_units(s: &State, id: Region) -> u128 {
     }
     let objects = s.objects.iter().filter(|o| o.home == id).count();
     let entries = s.entries.values().filter(|e| e.owner == id).count();
-    let permits = s
+    let obligations = s
         .tickets
         .iter()
         .filter(|t| t.owner == id && t.decision == Decision::Reserved)
@@ -427,7 +450,7 @@ fn teardown_units(s: &State, id: Region) -> u128 {
         .iter()
         .filter(|g| g.active && g.region == id)
         .count();
-    1 + objects as u128 + entries as u128 + permits as u128 + guests as u128
+    1 + objects as u128 + entries as u128 + obligations as u128 + guests as u128
 }
 
 fn check_guests(
@@ -540,9 +563,12 @@ pub fn check(
         let expected = match op {
             Op::Commit(n) if n == i && reply.is_ok() => Decision::Committed,
             Op::Abort(n) if n == i && reply.is_ok() => Decision::Aborted,
+            Op::FinishService(n) if n == i && reply.is_ok() => Decision::Retired,
+            Op::AbandonService(n) if n == i && reply.is_ok() => Decision::Leaked,
             Op::ExitMember(region)
                 if reply.is_ok()
                     && previous.owner == region
+                    && previous.holder == Holder::SoleMember(region)
                     && previous.decision == Decision::Reserved =>
             {
                 abandoned += 1;
@@ -550,10 +576,18 @@ pub fn check(
             }
             _ => previous.decision,
         };
-        if previous.owner != t.owner
+        let owner = match (t.kind, t.holder) {
+            (ObligationKind::SemaphorePermit, Holder::SoleMember(id)) => id,
+            (ObligationKind::ServiceTurn, Holder::Scheduler(Payer::Member(id))) => id,
+            (ObligationKind::ServiceTurn, Holder::Scheduler(Payer::Guest(GuestId(id)))) => {
+                before.guests.get(id).ok_or(Fault::Settlement)?.region
+            }
+            _ => return Err(Fault::Settlement),
+        };
+        if owner != t.owner
+            || previous.owner != t.owner
             || previous.holder != t.holder
             || previous.kind != t.kind
-            || t.holder != Holder::SoleMember(t.owner)
             || previous.amount != t.amount
             || t.decision != expected
             || (previous.decision != Decision::Reserved && previous != t)
@@ -575,9 +609,23 @@ pub fn check(
     {
         return Err(Fault::Settlement);
     }
-    let new_ticket = matches!(op, Op::Reserve(..)) && reply.is_ok();
+    let new_ticket = matches!(op, Op::Reserve(..) | Op::QueueService(_)) && reply.is_ok();
     if after.tickets.len() != before.tickets.len() + usize::from(new_ticket) {
         return Err(Fault::Settlement);
+    }
+    if let (Op::QueueService(payer), Ok(Reply::Queued(id))) = (op, reply) {
+        let owner = match payer {
+            Payer::Member(home) => home,
+            Payer::Guest(GuestId(index)) => before.guests[index].region,
+        };
+        let t = after.tickets.last().ok_or(Fault::Settlement)?;
+        if id != before.tickets.len()
+            || t.holder != Holder::Scheduler(payer)
+            || t.kind != ObligationKind::ServiceTurn
+            || (t.owner, t.amount, t.decision) != (owner, 0, Decision::Reserved)
+        {
+            return Err(Fault::Settlement);
+        }
     }
     if let (Op::Reserve(owner, amount), Ok(Reply::Permit(id))) = (op, reply) {
         let t = after.tickets.last().ok_or(Fault::Settlement)?;
@@ -867,6 +915,7 @@ pub fn check(
                 (0, units)
             }
             (Op::Close(id), Ok(_)) if id == i => (0, close_charge),
+            (Op::AbandonService(id), Ok(_)) if before.tickets[id].owner == i => (0, 1),
             (Op::Commit(id), Ok(_)) if before.tickets[id].owner == i => {
                 (before.tickets[id].amount, 0)
             }
@@ -896,6 +945,7 @@ fn check_access(before: &State, op: Op, reply: Reply, after: &State) -> Result<(
         | (Op::EnterGuest { .. }, Reply::Entered(_))
         | (Op::Carve(..) | Op::CarveBudget(..) | Op::CarveWithGrace(..), Reply::Child(_))
         | (Op::Reserve(..), Reply::Permit(_))
+        | (Op::QueueService(_), Reply::Queued(_))
         | (Op::Create(..) | Op::Duplicate(..) | Op::Transfer(..), Reply::Handle(_))
         | (Op::Read(_), Reply::Value(_))
         | (
@@ -905,6 +955,8 @@ fn check_access(before: &State, op: Op, reply: Reply, after: &State) -> Result<(
             | Op::Revoke(_)
             | Op::Commit(_)
             | Op::Abort(_)
+            | Op::FinishService(_)
+            | Op::AbandonService(_)
             | Op::Spend(..)
             | Op::SpendCpu(..)
             | Op::Charge(..)

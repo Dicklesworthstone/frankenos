@@ -613,6 +613,8 @@ In `Traffic`, the guest has 6 I/O bytes, 2 I/O operations, 3 network bytes and 2
 
 `ServiceTraffic` runs the lab's file and stream operations against those same budget rules. A guest writes and syncs `abc`, then spends its last I/O operation overwriting the first two bytes. Step 9 refuses a second sync. After the simulated crash the parent reads `abc` and receives only the admitted packet `pkt`. Both short transfers leave the fourth byte of the caller's buffer untouched.
 
+In `QueuedService`, a guest queues a write at tick 69 and reaches its deadline while waiting. Watch `protected` rise from two to three at step 6. The extra CPU unit pays for cleanup if the scheduler abandons the turn. At step 8 the scheduler collects the cancellation and returns that unit. The file still contains `A`.
+
 ```sh
 cargo run --quiet --locked --offline -p fos-lab -- budgets |
   cargo run --quiet --locked --offline -p fos-lab --bin spark-replay -- budgets

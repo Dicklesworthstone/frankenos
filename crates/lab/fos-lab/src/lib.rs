@@ -66,7 +66,7 @@ impl Driver {
     fn apply(&mut self, op: Op, expected: Result<Reply, Refusal>) -> Run<()> {
         let before = self.model.state().clone();
         let actual = self.model.step(op);
-        self.observe(&before, op, actual, actual == expected)
+        self.observe(&before, None, op, actual, actual == expected)
     }
 
     /// The service performs the debit. Check its observed delta against the
@@ -87,19 +87,20 @@ impl Driver {
             Err(_) => Err(Refusal::Denied),
         };
         write!(self.trace, "service={name} result={:?} ", result.value()).expect("string write");
-        self.observe(&before, charge, decision, result.value() == &expected)
+        self.observe(&before, None, charge, decision, result.value() == &expected)
     }
 
     fn observe(
         &mut self,
         before: &State,
+        snapshot: Option<&State>,
         op: Op,
         actual: Result<Reply, Refusal>,
         expected: bool,
     ) -> Run<()> {
         self.clock.tick();
         let step = *self.clock.now().value();
-        let state = self.model.state();
+        let state = snapshot.unwrap_or_else(|| self.model.state());
         let at = |fault| Box::new(Failure { step, op, fault });
         oracle::check(before, op, actual, state).map_err(at)?;
         if !expected {
@@ -848,6 +849,105 @@ fn service_traffic(model: Model, [start, before, due, cutoff]: [u64; 4]) -> Run<
     Ok(d.trace)
 }
 
+fn queued_service(model: Model, [start, before, due, cutoff]: [u64; 4]) -> Run<String> {
+    use crate::services::{File, LabTurn, Payer, Services};
+    use Op::*;
+    use fos_seam::{Pending, Request, Storage, Submit};
+    let mut d = Driver {
+        model,
+        clock: Time::default(),
+        trace: String::new(),
+        record_budget: true,
+    };
+    let done = Ok(Reply::Done);
+    let child = Budget {
+        cpu: 3,
+        deadline: due,
+        traffic: traffic(2, 2, 0, 0),
+        ..Budget::cost(0)
+    };
+    let frame = GuestId(0);
+    d.apply(AdvanceTo(start), done)?;
+    d.apply(CarveBudget(ROOT, child), Ok(Reply::Child(1)))?;
+    d.apply(
+        EnterGuest {
+            home: ROOT,
+            region: 1,
+        },
+        Ok(Reply::Entered(frame)),
+    )?;
+    d.apply(AdvanceTo(before), done)?;
+    let payer = Payer::Guest(frame);
+    let file = File::default();
+    let cx = Request::new(1);
+    d.service(
+        "write",
+        ChargeGuest(frame, traffic(1, 1, 0, 0)),
+        Ok(1),
+        |m| Services::metered(0, m, payer).write_at(&cx, &file, 0, b"A"),
+    )?;
+
+    // The ticket holds the mutable model until completion. Save the actual
+    // intermediate states so the checker can inspect every transition.
+    let initial = d.model.state().clone();
+    let mut backend = Services::metered(0, &mut d.model, payer);
+    let mut job = LabTurn.submit(&mut backend, &cx, |s, cx| s.write_at(cx, &file, 0, b"B"));
+    let fail = |step, op, fault| Box::new(Failure { step, op, fault });
+    let id = job
+        .ticket_id()
+        .ok_or_else(|| fail(6, QueueService(payer), Fault::Settlement))?;
+    let queued = job
+        .pending_state()
+        .ok_or_else(|| fail(6, QueueService(payer), Fault::Settlement))?
+        .clone();
+    job.advance_to(due)
+        .map_err(|_| fail(7, AdvanceTo(due), Fault::Clock))?;
+    let expired = job
+        .pending_state()
+        .ok_or_else(|| fail(7, AdvanceTo(due), Fault::Settlement))?
+        .clone();
+    job.run();
+    let result = job
+        .try_complete()
+        .map_err(|_| fail(8, FinishService(0), Fault::Settlement))?;
+    d.observe(
+        &initial,
+        Some(&queued),
+        QueueService(payer),
+        Ok(Reply::Queued(id)),
+        id == 0,
+    )?;
+    d.observe(&queued, Some(&expired), AdvanceTo(due), done, true)?;
+    write!(d.trace, "service=write result={:?} ", result.value()).expect("string write");
+    d.observe(
+        &expired,
+        None,
+        FinishService(0),
+        done,
+        result.value() == &Err(fos_seam::Failure::Cancelled),
+    )?;
+    d.apply(FinishService(0), Err(Refusal::Settled))?;
+    for op in [
+        LeaveGuest(frame),
+        Drain(1),
+        Finalize(1),
+        Close(1),
+        AdvanceTo(cutoff),
+    ] {
+        d.apply(op, done)?;
+    }
+    let mut dst = [0];
+    let read = Charge(ROOT, traffic(1, 1, 0, 0));
+    d.service("read", read, Ok(1), |m| {
+        Services::metered(0, m, Payer::Member(ROOT)).read_at(&cx, &file, 0, &mut dst)
+    })?;
+    if &dst != b"A" {
+        return Err(fail(d.clock.0, read, Fault::UnexpectedReply));
+    }
+    writeln!(d.trace, "read={dst:?}").expect("string write");
+    Ok(d.trace)
+}
+
 /// Run all normal scenarios. A fault injection cannot substitute for a clean run.
 pub fn budget_campaign(tree: &str) -> Result<Evidence<Simulated, String>, String> {
     let (mut trace, ticks) = run_budgets(
@@ -909,6 +1009,15 @@ pub fn budget_campaign(tree: &str) -> Result<Evidence<Simulated, String>, String
     .map_err(|e| format!("{label} root: {e:?}"))?;
     trace.push_str("case=ServiceTraffic\n");
     trace.push_str(&service_traffic(model, ticks).map_err(|e| format!("{label} {e:?}"))?);
+    let label = format!("budgets-v1 Simulated tree={tree} case=QueuedService");
+    let model = Model::with_funded_close(Budget {
+        cpu: 4,
+        traffic: traffic(3, 3, 0, 0),
+        ..Budget::cost(0)
+    })
+    .map_err(|e| format!("{label} root: {e:?}"))?;
+    trace.push_str("case=QueuedService\n");
+    trace.push_str(&queued_service(model, ticks).map_err(|e| format!("{label} {e:?}"))?);
     Ok(simulated(trace))
 }
 

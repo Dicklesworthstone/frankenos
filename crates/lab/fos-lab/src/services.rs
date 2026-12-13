@@ -4,19 +4,12 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use crate::{Simulated, simulated};
-use fos_reference::{GuestId, Model, Op, Refusal, Region, Reply, Traffic};
+pub use fos_reference::Payer;
+use fos_reference::{Model, Op, Refusal, Reply, State, Ticket, Traffic};
 use fos_seam::{
     Backend, Clock, Completion, Entropy, Evidence, Exit, Failure, Ipc, Message, Network, Pending,
     Process, Request, Storage, Submit,
 };
-
-/// The trusted driver selects one existing scope. A guest never falls back
-/// to billing its home if the frame is stale or suspended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Payer {
-    Member(Region),
-    Guest(GuestId),
-}
 
 enum World<'m> {
     Standalone(u64),
@@ -30,8 +23,24 @@ pub struct Services<'m> {
 
 pub struct LabTurn;
 
+// Keep custody through the callback, including an unwind. The trusted driver
+// must run even a cancelled job to collect its typed refusal.
+struct Turn<'a, 'm> {
+    backend: &'a mut Services<'m>,
+    ticket: Option<Ticket>,
+}
+
+impl Drop for Turn<'_, '_> {
+    fn drop(&mut self) {
+        if let (Some(id), World::Bound(model, _)) = (self.ticket, &mut self.backend.world) {
+            // Never panic while unwinding. The terminal record retains the fault.
+            let _ = model.step(Op::AbandonService(id));
+        }
+    }
+}
+
 pub struct Scheduled<'a, 'm, T, F> {
-    job: Option<(&'a mut Services<'m>, &'a Request, F)>,
+    job: Option<(Turn<'a, 'm>, &'a Request, F)>,
     result: Option<Completion<Services<'m>, T>>,
 }
 
@@ -41,9 +50,15 @@ where
 {
     type Ticket = Scheduled<'a, 'm, T, F>;
     fn submit(&self, backend: &'a mut Services<'m>, cx: &'a Request, op: F) -> Self::Ticket {
-        Scheduled {
-            job: Some((backend, cx, op)),
-            result: None,
+        match backend.queue(cx) {
+            Ok(ticket) => Scheduled {
+                job: Some((Turn { backend, ticket }, cx, op)),
+                result: None,
+            },
+            Err(reason) => Scheduled {
+                job: None,
+                result: Some(simulated(Err(reason))),
+            },
         }
     }
 }
@@ -52,10 +67,33 @@ impl<'m, T, F> Scheduled<'_, 'm, T, F>
 where
     F: FnOnce(&mut Services<'m>, &Request) -> Completion<Services<'m>, T>,
 {
+    /// The driver can deliver a timer while the ticket borrows the backend.
+    /// Sampling the clock neither runs the job nor consumes its completion.
+    pub fn advance_to(&mut self, tick: u64) -> Result<(), Failure> {
+        let (turn, _, _) = self.job.as_mut().ok_or(Failure::Denied)?;
+        turn.backend.advance_to(tick)
+    }
+
+    /// Read-only observation for the lab's independent state checker.
+    pub fn pending_state(&self) -> Option<&State> {
+        match &self.job.as_ref()?.0.backend.world {
+            World::Bound(model, _) => Some(model.state()),
+            World::Standalone(_) => None,
+        }
+    }
+
+    pub(crate) fn ticket_id(&self) -> Option<Ticket> {
+        self.job.as_ref()?.0.ticket
+    }
+
     /// Only the selected simulation turn executes the job. Polling is observational.
     pub fn run(&mut self) {
-        if let Some((backend, cx, op)) = self.job.take() {
-            self.result = Some(op(backend, cx));
+        if let Some((mut turn, cx, op)) = self.job.take() {
+            turn.backend.execute(cx, op, &mut self.result);
+            if let (Some(id), World::Bound(model, _)) = (turn.ticket, &mut turn.backend.world) {
+                assert_eq!(model.step(Op::FinishService(id)), Ok(Reply::Done));
+                turn.ticket = None;
+            }
         }
     }
 }
@@ -66,6 +104,14 @@ impl<'m, T, F> Pending<Simulated, T> for Scheduled<'_, 'm, T, F> {
             Some(result) => Ok(result),
             None => Err(self),
         }
+    }
+}
+
+fn refusal(reason: Refusal) -> Failure {
+    match reason {
+        Refusal::Exhausted => Failure::Exhausted,
+        Refusal::Closing => Failure::Cancelled,
+        _ => Failure::Denied,
     }
 }
 
@@ -84,6 +130,36 @@ impl<'m> Services<'m> {
             world: World::Bound(model, payer),
             seed,
         }
+    }
+
+    fn queue(&mut self, cx: &Request) -> Result<Option<Ticket>, Failure> {
+        let World::Bound(model, payer) = &mut self.world else {
+            return Ok(None);
+        };
+        cx.dispatch(0, || {
+            match model.step(Op::QueueService(*payer)).map_err(refusal)? {
+                Reply::Queued(id) => Ok(Some(id)),
+                _ => Err(Failure::Denied),
+            }
+        })
+    }
+
+    fn execute<T>(
+        &mut self,
+        cx: &Request,
+        op: impl FnOnce(&mut Self, &Request) -> Completion<Self, T>,
+        completion: &mut Option<Completion<Self, T>>,
+    ) {
+        // A callback can have effects before its first service call. Check
+        // both fences before entering it, even on a previously admitted turn.
+        if let Err(reason) = cx.dispatch(0, || self.charge(Traffic::ZERO)) {
+            *completion = Some(simulated(Err(reason)));
+            return;
+        }
+        // If the driver catches an unwind, a partially executed callback must
+        // never look pending or be invoked again. The guard records the leak.
+        *completion = Some(simulated(Err(Failure::Unknown)));
+        *completion = Some(op(self, cx));
     }
 
     fn dispatch<T>(
@@ -108,10 +184,8 @@ impl<'m> Services<'m> {
             Payer::Member(home) => Op::Charge(home, amount),
             Payer::Guest(frame) => Op::ChargeGuest(frame, amount),
         };
-        match model.step(op) {
-            Ok(Reply::Done) => Ok(()),
-            Err(Refusal::Exhausted) => Err(Failure::Exhausted),
-            Err(Refusal::Closing) => Err(Failure::Cancelled),
+        match model.step(op).map_err(refusal)? {
+            Reply::Done => Ok(()),
             _ => Err(Failure::Denied),
         }
     }
@@ -137,11 +211,16 @@ impl<'m> Services<'m> {
             .value()
             .checked_add(1)
             .ok_or(Failure::Exhausted)?;
+        self.advance_to(next)
+    }
+
+    fn advance_to(&mut self, next: u64) -> Result<(), Failure> {
         match &mut self.world {
-            World::Standalone(tick) => {
+            World::Standalone(tick) if next >= *tick => {
                 *tick = next;
                 Ok(())
             }
+            World::Standalone(_) => Err(Failure::Denied),
             World::Bound(model, _) => match model.step(Op::AdvanceTo(next)) {
                 Ok(Reply::Done) => Ok(()),
                 _ => Err(Failure::Denied),
