@@ -1,0 +1,16 @@
+[workspace]
+
+[package]
+name = "fos-kernel-crypto"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../../LICENSE"
+publish = false
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "deny"

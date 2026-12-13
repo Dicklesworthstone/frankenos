@@ -918,6 +918,92 @@ fn real() {
         use crate::registries::{DepClosureObservation, check_deps_text};
 
         let deps = fs::read_to_string(repo_root().join("registries/deps.toml")).expect("deps.toml");
+
+        // 1. Live registries/deps.toml carries 4 zero-dep decided rows and 4 honest [OPEN] rows
+        // (until constellation.lock pins revisions and the owner completes review).
+        let live_rep = check_deps_text(&deps, &[]).expect("live deps.toml must pass GOV.06");
+        assert_eq!(live_rep.decisions, 8);
+        assert_eq!(live_rep.decided, 4);
+        assert_eq!(live_rep.open, 4);
+        assert_eq!(live_rep.closure_edges, 0);
+
+        // Smuggling crates under live [OPEN] rows (DEP-CERTS or DEP-COMPRESS) fails closed.
+        let open_smuggle = vec![DepClosureObservation {
+            decision_id: "DEP-CERTS".into(),
+            root_crate: "x509-parser".into(),
+            transitive_crate: "x509-parser".into(),
+        }];
+        let err = check_deps_text(&deps, &open_smuggle).unwrap_err();
+        assert_eq!(err.group, RegistryGroup::Deps);
+        assert_eq!(err.key, "DEP-CERTS/x509-parser");
+        assert_eq!(err.reason, RegistryReason::UnreviewedTransitiveDep);
+
+        let open_compress = vec![DepClosureObservation {
+            decision_id: "DEP-COMPRESS".into(),
+            root_crate: "fgit-deflate".into(),
+            transitive_crate: "fgit-deflate".into(),
+        }];
+        let err = check_deps_text(&deps, &open_compress).unwrap_err();
+        assert_eq!(err.group, RegistryGroup::Deps);
+        assert_eq!(err.key, "DEP-COMPRESS/fgit-deflate");
+        assert_eq!(err.reason, RegistryReason::UnreviewedTransitiveDep);
+
+        // 2. Synthetic reviewed-family fixture exercises full transitive-closure admission checks
+        // once DEP-SVC-CRYPTO and DEP-COMPRESS carry concrete review evidence and unsafe digests.
+        let reviewed_deps = deps
+            .replacen(
+                "id = \"DEP-SVC-CRYPTO\"\n\
+area = \"service-crypto\"\n\
+need = \"TLS, SSH, signatures, key exchange and authenticated encryption for services\"\n\
+status = \"open\"\n\
+owner = \"owner\"\n\
+review_due = \"2026-12-31\"\n\
+deciding_gate = \"G2\"\n\
+scope = \"service\"\n\
+why_no_suite = \"[OPEN] Candidate reuse of suite fgit-ssh and asupersync tls-core/crypto_provider hooks remains open until constellation.lock pins revisions and owner reviews the ring-free pure-Rust closure.\"\n\
+admitted_crates = []\n\
+transitive_closure = []\n\
+unsafe_digest = \"none\"",
+                "id = \"DEP-SVC-CRYPTO\"\n\
+area = \"service-crypto\"\n\
+need = \"TLS, SSH, signatures, key exchange and authenticated encryption for services\"\n\
+status = \"decided\"\n\
+reviewer = \"synthetic-test-reviewer\"\n\
+review_evidence = \"synthetic-reviewed-fixture-g2\"\n\
+scope = \"service\"\n\
+why_no_suite = \"Synthetic reviewed fixture for transitive closure verification.\"\n\
+admitted_crates = [\"fgit-ssh\", \"asupersync\"]\n\
+transitive_closure = [\"fgit-ssh\", \"asupersync\"]\n\
+unsafe_digest = \"1111111111111111111111111111111111111111111111111111111111111111\"",
+                1,
+            )
+            .replacen(
+                "id = \"DEP-COMPRESS\"\n\
+area = \"compression\"\n\
+need = \"DEFLATE for git packs and Depot layers, pure-Rust zstd for image layers, fast memory codec\"\n\
+status = \"open\"\n\
+owner = \"owner\"\n\
+review_due = \"2026-12-31\"\n\
+deciding_gate = \"G1\"\n\
+scope = \"service\"\n\
+why_no_suite = \"[OPEN] Candidate suite fgit-deflate, confined pure-Rust zstd decoder and in-house fast memory codec remain open until constellation.lock pins revisions and owner reviews transitive closures; no C codec natively.\"\n\
+admitted_crates = []\n\
+transitive_closure = []\n\
+unsafe_digest = \"none\"",
+                "id = \"DEP-COMPRESS\"\n\
+area = \"compression\"\n\
+need = \"DEFLATE for git packs and Depot layers, pure-Rust zstd for image layers, fast memory codec\"\n\
+status = \"decided\"\n\
+reviewer = \"synthetic-test-reviewer\"\n\
+review_evidence = \"synthetic-reviewed-fixture-g1\"\n\
+scope = \"service\"\n\
+why_no_suite = \"Synthetic reviewed fixture for transitive closure verification.\"\n\
+admitted_crates = [\"fgit-deflate\"]\n\
+transitive_closure = [\"fgit-deflate\"]\n\
+unsafe_digest = \"2222222222222222222222222222222222222222222222222222222222222222\"",
+                1,
+            );
+
         let clean_edges = vec![
             DepClosureObservation {
                 decision_id: "DEP-SVC-CRYPTO".into(),
@@ -935,7 +1021,8 @@ fn real() {
                 transitive_crate: "fgit-deflate".into(),
             },
         ];
-        let rep = check_deps_text(&deps, &clean_edges).expect("live deps.toml must pass GOV.06");
+        let rep = check_deps_text(&reviewed_deps, &clean_edges)
+            .expect("synthetic reviewed fixture must pass GOV.06");
         assert_eq!(rep.decisions, 8);
         assert_eq!(rep.decided, 6);
         assert_eq!(rep.open, 2);
@@ -944,7 +1031,7 @@ fn real() {
         // Seeded fault 1 (fos-oiv1l Notes): substitute an unreviewed transitive dep in a permitted family.
         let mut substituted = clean_edges.clone();
         substituted[2].transitive_crate = "unreviewed-zlib-ng-sys".into();
-        let err = check_deps_text(&deps, &substituted).unwrap_err();
+        let err = check_deps_text(&reviewed_deps, &substituted).unwrap_err();
         assert_eq!(err.group, RegistryGroup::Deps);
         assert_eq!(err.row, 3);
         assert_eq!(err.key, "DEP-COMPRESS/unreviewed-zlib-ng-sys");
@@ -953,7 +1040,7 @@ fn real() {
         // Seeded fault 2: Tokio ecosystem crate injected anywhere fails closed.
         let mut tokio_edges = clean_edges.clone();
         tokio_edges[1].transitive_crate = "tokio-runtime".into();
-        let err = check_deps_text(&deps, &tokio_edges).unwrap_err();
+        let err = check_deps_text(&reviewed_deps, &tokio_edges).unwrap_err();
         assert_eq!(err.group, RegistryGroup::Deps);
         assert_eq!(err.row, 2);
         assert_eq!(err.key, "DEP-SVC-CRYPTO/tokio-runtime");
@@ -971,39 +1058,59 @@ fn real() {
         assert_eq!(err.key, "DEP-KERNEL-CRYPTO/rand_core");
         assert_eq!(err.reason, RegistryReason::KernelExternalCrate);
 
-        // Seeded fault 4: Crate smuggled under an [OPEN] decision fails closed.
-        let open_smuggle = vec![DepClosureObservation {
-            decision_id: "DEP-CERTS".into(),
-            root_crate: "x509-parser".into(),
-            transitive_crate: "x509-parser".into(),
-        }];
-        let err = check_deps_text(&deps, &open_smuggle).unwrap_err();
+        // Seeded fault 4: Decided row with pending unsafe_digest fails closed.
+        let pending_digest = deps.replacen(
+            "unsafe_digest = \"none\"",
+            "unsafe_digest = \"pending-constellation-lock\"",
+            1,
+        );
+        let err = check_deps_text(&pending_digest, &[]).unwrap_err();
         assert_eq!(err.group, RegistryGroup::Deps);
-        assert_eq!(err.key, "DEP-CERTS/x509-parser");
-        assert_eq!(err.reason, RegistryReason::UnreviewedTransitiveDep);
+        assert_eq!(err.row, 1);
+        assert_eq!(err.key, "DEP-KERNEL-CRYPTO");
+        assert_eq!(err.reason, RegistryReason::InvalidClosureSpec);
 
         // Seeded fault 5: Decided row missing reviewer fails closed.
-        let no_reviewer = deps.replacen("reviewer = \"gov06-crypto-review\"", "reviewer = \"\"", 1);
+        let no_reviewer = deps.replacen(
+            "reviewer = \"plan-C2-zero-external-crates\"",
+            "reviewer = \"\"",
+            1,
+        );
         let err = check_deps_text(&no_reviewer, &[]).unwrap_err();
         assert_eq!(err.group, RegistryGroup::Deps);
+        assert_eq!(err.row, 1);
         assert_eq!(err.key, "DEP-KERNEL-CRYPTO");
         assert_eq!(err.reason, RegistryReason::MissingReviewer);
 
-        // Seeded fault 6: [OPEN] row missing ISO date fails closed.
+        // Seeded fault 6: Decided row missing review_evidence fails closed.
+        let no_evidence = deps.replacen(
+            "review_evidence = \"known-answer-vectors-only:blake3-b3sum-1.8.7,ed25519-rfc8032-openssl-4.1.0;independent-crypto-audit-pending\"",
+            "review_evidence = \"\"",
+            1,
+        );
+        let err = check_deps_text(&no_evidence, &[]).unwrap_err();
+        assert_eq!(err.group, RegistryGroup::Deps);
+        assert_eq!(err.row, 1);
+        assert_eq!(err.key, "DEP-KERNEL-CRYPTO");
+        assert_eq!(err.reason, RegistryReason::MissingReviewer);
+
+        // Seeded fault 7: [OPEN] row missing ISO date fails closed.
         let bad_date = deps.replacen("review_due = \"2026-12-31\"", "review_due = \"tbd\"", 1);
         let err = check_deps_text(&bad_date, &[]).unwrap_err();
         assert_eq!(err.group, RegistryGroup::Deps);
-        assert_eq!(err.key, "DEP-CERTS");
+        assert_eq!(err.row, 2);
+        assert_eq!(err.key, "DEP-SVC-CRYPTO");
         assert_eq!(err.reason, RegistryReason::MissingOpenMetadata);
 
-        // Seeded fault 7: Native C dependency on non-confined-helper row fails closed.
+        // Seeded fault 8: Native C dependency on non-confined-helper row fails closed.
         let native_c = deps.replacen("no_c = true", "no_c = false", 1);
         let err = check_deps_text(&native_c, &[]).unwrap_err();
         assert_eq!(err.group, RegistryGroup::Deps);
+        assert_eq!(err.row, 1);
         assert_eq!(err.key, "DEP-KERNEL-CRYPTO");
         assert_eq!(err.reason, RegistryReason::ForbiddenNativeC);
 
-        // Seeded fault 8: Dropping a required §32.5 area fails closed.
+        // Seeded fault 9: Dropping a required §32.5 area fails closed.
         let cut = deps
             .find("\n[[decisions]]\nid = \"DEP-SHADER-FRONTEND\"")
             .unwrap();

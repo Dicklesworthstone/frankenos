@@ -1919,7 +1919,7 @@ pub fn check_deps_text(
             row,
             RegistryReason::ParseError,
         )?;
-        req_non_empty(
+        let unsafe_digest = req_non_empty(
             table,
             "unsafe_digest",
             RegistryGroup::Deps,
@@ -1984,12 +1984,25 @@ pub fn check_deps_text(
         let is_decided = match status {
             "decided" => {
                 let reviewer = table.get_str("reviewer").unwrap_or("").trim();
-                if reviewer.is_empty() {
+                let evidence = table.get_str("review_evidence").unwrap_or("").trim();
+                if reviewer.is_empty() || evidence.is_empty() {
                     return Err(finding(
                         RegistryGroup::Deps,
                         row,
                         id,
                         RegistryReason::MissingReviewer,
+                    ));
+                }
+                let digest_lower = unsafe_digest.to_ascii_lowercase();
+                if digest_lower.starts_with("pending")
+                    || digest_lower.starts_with("todo")
+                    || digest_lower == "tbd"
+                {
+                    return Err(finding(
+                        RegistryGroup::Deps,
+                        row,
+                        id,
+                        RegistryReason::InvalidClosureSpec,
                     ));
                 }
                 decided_count += 1;

@@ -1,0 +1,140 @@
+# GOV.06 G1 dependency admission registry (plan §32.5, §32.6; C2 closed universe).
+# Every §32.5 area carries either a reviewed decision row (`status = "decided"`,
+# non-empty `reviewer`, non-empty `review_evidence`, non-pending `unsafe_digest`)
+# or an explicit carried `[OPEN]` row (`status = "open"`, `owner`, ISO `review_due`,
+# and `deciding_gate`) with zero admitted external crates until reviewed and pinned.
+# Kernel scope (`scope = "kernel"`) admits zero external crates.
+# Nothing from the Tokio ecosystem is admissible anywhere.
+schema = 1
+
+[[decisions]]
+id = "DEP-KERNEL-CRYPTO"
+area = "kernel-crypto"
+need = "BLAKE3 bootfs verification and Ed25519 sealed-artifact signature verification"
+status = "decided"
+reviewer = "plan-C2-zero-external-crates"
+review_evidence = "known-answer-vectors-only:blake3-b3sum-1.8.7,ed25519-rfc8032-openssl-4.1.0;independent-crypto-audit-pending"
+scope = "kernel"
+why_no_suite = "Kernel admits no external crates (C2); in-house no_std safe Rust scalar verifier checked against published BLAKE3 and RFC 8032 vectors (separate from independent cryptographic review)."
+admitted_crates = []
+transitive_closure = []
+unsafe_digest = "none"
+no_c = true
+removal_path = "first-party-no-std-in-house"
+plan_ref = "§32.5,§31.5"
+
+[[decisions]]
+id = "DEP-SVC-CRYPTO"
+area = "service-crypto"
+need = "TLS, SSH, signatures, key exchange and authenticated encryption for services"
+status = "open"
+owner = "owner"
+review_due = "2026-12-31"
+deciding_gate = "G2"
+scope = "service"
+why_no_suite = "[OPEN] Candidate reuse of suite fgit-ssh and asupersync tls-core/crypto_provider hooks remains open until constellation.lock pins revisions and owner reviews the ring-free pure-Rust closure."
+admitted_crates = []
+transitive_closure = []
+unsafe_digest = "none"
+no_c = true
+removal_path = "suite-first-pure-rust-ring-free-g2"
+plan_ref = "§32.5,§13.8,DEC-23"
+
+[[decisions]]
+id = "DEP-CERTS"
+area = "certificates"
+need = "X.509 certificate parsing and path validation in egress broker and TLS clients"
+status = "open"
+owner = "owner"
+review_due = "2026-12-31"
+deciding_gate = "G2"
+scope = "confined-helper"
+why_no_suite = "[OPEN] Decide whether to admit a reviewed pure-Rust X.509 parser or write one in-house; never runs in the kernel."
+admitted_crates = []
+transitive_closure = []
+unsafe_digest = "none"
+no_c = true
+removal_path = "oq-x509-decide-in-house-or-admit-reviewed-parser"
+plan_ref = "§32.5,§13.8"
+
+[[decisions]]
+id = "DEP-COMPRESS"
+area = "compression"
+need = "DEFLATE for git packs and Depot layers, pure-Rust zstd for image layers, fast memory codec"
+status = "open"
+owner = "owner"
+review_due = "2026-12-31"
+deciding_gate = "G1"
+scope = "service"
+why_no_suite = "[OPEN] Candidate suite fgit-deflate, confined pure-Rust zstd decoder and in-house fast memory codec remain open until constellation.lock pins revisions and owner reviews transitive closures; no C codec natively."
+admitted_crates = []
+transitive_closure = []
+unsafe_digest = "none"
+no_c = true
+removal_path = "first-party-suite-no-c-codec"
+plan_ref = "§32.5,§19.6,§25.4"
+
+[[decisions]]
+id = "DEP-SERIALIZATION"
+area = "serialization"
+need = "TOML and JSON parsing in build checkers, tools and services"
+status = "decided"
+reviewer = "plan-C2-std-only-checkers"
+review_evidence = "observed-zero-external-deps:registry-check,fos-mir-gate"
+scope = "tool"
+why_no_suite = "registry-check and fos-mir-gate use std only; any future service serialization crate remains subject to constellation.lock admission."
+admitted_crates = []
+transitive_closure = []
+unsafe_digest = "none"
+no_c = true
+removal_path = "std-only-in-checkers-suite-capped-in-services"
+plan_ref = "§32.5,§32.6"
+
+[[decisions]]
+id = "DEP-FONTS"
+area = "fonts"
+need = "Bundled redistributable font faces and primary monospace console face (OQ-09)"
+status = "open"
+owner = "owner"
+review_due = "2026-12-31"
+deciding_gate = "G2"
+scope = "service"
+why_no_suite = "[OPEN] OQ-09 owner decision for primary monospace console face and redistributable licence rows."
+admitted_crates = []
+transitive_closure = []
+unsafe_digest = "none"
+no_c = true
+removal_path = "oq-09-owner-console-face-and-licence-row"
+plan_ref = "§32.5,§24.3,OQ-09"
+
+[[decisions]]
+id = "DEP-CODECS"
+area = "codecs"
+need = "Image and audio decode for UI and document services"
+status = "decided"
+reviewer = "plan-§25.4-confined-helper-rule"
+review_evidence = "plan-§25.4-first-party-or-confined-helper;g4-admissions-deferred-to-UIX.06"
+scope = "confined-helper"
+why_no_suite = "First-party decoders where present; any third-party decoder runs in a confined helper with its own admission row at G4; no native third-party image crate."
+admitted_crates = []
+transitive_closure = []
+unsafe_digest = "none"
+no_c = true
+removal_path = "first-party-or-confined-helper-g4"
+plan_ref = "§32.5,§25.4,UIX.06"
+
+[[decisions]]
+id = "DEP-SHADER-FRONTEND"
+area = "shader-frontend"
+need = "WGSL shader parsing and validation"
+status = "decided"
+reviewer = "plan-DEC-48-DEC-67"
+review_evidence = "plan-DEC-48-DEC-67-fos-wgsl-subset-first;OQ-65-naga-fallback-deferred-to-UIX.09"
+scope = "confined-helper"
+why_no_suite = "In-house fos-wgsl subset first; OQ-65 Naga =31.0.1 fallback only on measured UIX.09 failure inside confined helper."
+admitted_crates = []
+transitive_closure = []
+unsafe_digest = "none"
+no_c = true
+removal_path = "fos-wgsl-subset-first-naga-only-on-uix09-fallback"
+plan_ref = "§32.5,§25.6,DEC-48,DEC-67,OQ-65"
