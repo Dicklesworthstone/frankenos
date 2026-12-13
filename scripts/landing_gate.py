@@ -634,7 +634,7 @@ def tests(log, rc, fixtures, harnesses, base=None, staged=False, *, service_os="
             banners.append(" ".join(match.groups()) if match else "?")
         elif start := re.fullmatch(r"running (\d+) tests?", line):
             malformed |= current is not None
-            current = (int(start[1]), [])
+            current = (start[1], [])
         elif case := re.fullmatch(r"test (.+) \.\.\. (ok|FAILED|ignored.*)", line):
             failed |= case[2] == "FAILED"
             if current is None:
@@ -649,7 +649,8 @@ def tests(log, rc, fixtures, harnesses, base=None, staged=False, *, service_os="
                 malformed = True
             else:
                 count, cases = current
-                blocks.append((cases, total is not None and int(total[1]) == count == len(cases)))
+                counted = total is not None and total[1] == count == str(len(cases))
+                blocks.append((cases, counted))
                 current = None
 
     terminal = rc == 0 and len(re.findall(r"(?m)^\[RCH\] remote \S+ \([\d.]+s\)$", log)) == 1

@@ -75,6 +75,10 @@ class Landing(unittest.TestCase):
         self.assertEqual(self.evaluate(), 2)
         self.assertEqual(self.evaluate(gate.record(self.expected, "cargo-test", None, self.log)), 2)
         self.assertEqual(self.evaluate(gate.record(self.expected, "cargo-test", 103, self.log)), 2)
+        for count in ("01", "\u0661", "9" * 5000):
+            for marker in ("running 1 test", "1 passed"):
+                damaged = self.log.replace(marker, marker.replace("1", count))
+                self.assertEqual(self.evaluate(gate.record(self.expected, "cargo-test", 0, damaged)), 2)
         with self.assertRaisesRegex(ValueError, "stale receipt"):
             self.evaluate(dict(self.row, log=self.log + "test forged ... ok"))
         with self.assertRaises(ValueError):
