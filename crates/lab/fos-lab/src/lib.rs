@@ -90,12 +90,13 @@ impl Driver {
             if self.record_budget {
                 write!(
                     self.trace,
-                    " cpu={}/{}/{} ceiling={} deadline={} cause={:?} cleanup={:?} expired={}",
+                    " cpu={}/{}/{} ceiling={} deadline={} grace={:?} cause={:?} cleanup={:?} expired={}",
                     a.grant.cpu,
                     a.cpu_free,
                     a.cpu_spent,
                     a.grant.priority_ceiling,
                     a.grant.deadline,
+                    a.cpu_grace,
                     a.first_cancel,
                     a.cleanup,
                     a.cleanup == Cleanup::Expired
@@ -255,6 +256,8 @@ enum Settlement {
     EarlyCommit,
     Rollback,
     ExpiredDrain,
+    GraceReturned,
+    GraceExhausted,
 }
 
 fn budget_case(case: Settlement, ticks: [u64; 4]) -> Result<String, Failure> {
@@ -287,7 +290,13 @@ fn budget_case(case: Settlement, ticks: [u64; 4]) -> Result<String, Failure> {
         generation: 1,
     };
     d.apply(AdvanceTo(start), done)?;
-    d.apply(CarveBudget(ROOT, request), Ok(Reply::Child(1)))?;
+    let metered = matches!(case, Settlement::GraceReturned | Settlement::GraceExhausted);
+    let carve = if metered {
+        CarveWithGrace(ROOT, request, 2)
+    } else {
+        CarveBudget(ROOT, request)
+    };
+    d.apply(carve, Ok(Reply::Child(1)))?;
     for (cost, cpu) in [(8, 1), (1, 3)] {
         d.apply(
             CarveBudget(
@@ -319,18 +328,28 @@ fn budget_case(case: Settlement, ticks: [u64; 4]) -> Result<String, Failure> {
     d.apply(Commit(0), Err(refused))?;
     d.apply(DrainUntil(1, 72), done)?;
     d.apply(Read(alias), Ok(Reply::Value(17)))?;
-    if case == Settlement::Rollback {
+    if metered {
+        d.apply(SpendCleanup(1, 1), done)?;
+    }
+    if case == Settlement::GraceExhausted {
+        d.apply(SpendCleanup(1, 1), done)?;
+        d.apply(Abort(0), Err(Refusal::Closing))?;
+        d.apply(Read(alias), Err(Refusal::Closing))?;
+        d.apply(Finalize(1), Err(Refusal::ForcedFinalizationRequired))?;
+    }
+    if matches!(case, Settlement::Rollback | Settlement::GraceReturned) {
         d.apply(Abort(0), done)?;
     }
-    if case != Settlement::ExpiredDrain {
+    let stranded = matches!(case, Settlement::ExpiredDrain | Settlement::GraceExhausted);
+    if !stranded {
         d.apply(FinishCleanup(1), done)?;
         d.apply(Finalize(1), done)?;
         d.apply(Close(1), done)?;
         d.apply(Read(alias), Err(Refusal::Revoked))?;
     }
     d.apply(AdvanceTo(cutoff), done)?;
-    if case == Settlement::ExpiredDrain {
-        // The timer sample alone must have fenced the pending member.
+    if stranded {
+        // The cutoff fences a pending member and cannot reopen an expired one.
         d.apply(Abort(0), Err(Refusal::Closing))?;
         d.apply(Read(alias), Err(Refusal::Closing))?;
         d.apply(Finalize(1), Err(Refusal::ForcedFinalizationRequired))?;
@@ -351,7 +370,10 @@ fn budget_case(case: Settlement, ticks: [u64; 4]) -> Result<String, Failure> {
     let expected = match case {
         Settlement::EarlyCommit => (9, 5, 3, 1, Phase::Closed, 0, Decision::Committed),
         Settlement::Rollback => (10, 5, 2, 1, Phase::Closed, 0, Decision::Aborted),
-        Settlement::ExpiredDrain => (7, 2, 0, 0, Phase::Draining, 1, Decision::Reserved),
+        Settlement::GraceReturned => (10, 4, 2, 2, Phase::Closed, 0, Decision::Aborted),
+        Settlement::ExpiredDrain | Settlement::GraceExhausted => {
+            (7, 2, 0, 0, Phase::Draining, 1, Decision::Reserved)
+        }
     };
     if observed != expected {
         return Err(Failure {
@@ -381,6 +403,8 @@ pub fn budget_campaign(tree: &str) -> Result<Evidence<Simulated, String>, String
         Settlement::EarlyCommit,
         Settlement::Rollback,
         Settlement::ExpiredDrain,
+        Settlement::GraceReturned,
+        Settlement::GraceExhausted,
     ] {
         writeln!(trace, "case={case:?}").expect("string write");
         trace.push_str(&budget_case(case, ticks).map_err(|e| format!("{case:?} {e:?}"))?);

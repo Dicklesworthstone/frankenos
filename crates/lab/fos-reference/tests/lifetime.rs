@@ -17,6 +17,110 @@ fn handle(result: Result<Reply, Refusal>) -> Handle {
 }
 
 #[test]
+fn cleanup_cpu_is_reserved_before_publication_and_returned_once() {
+    use Refusal::{Closing, Exhausted, WrongPhase};
+    let grant = Budget {
+        cpu: 6,
+        ..Budget::cost(5)
+    };
+    let mut m = Model::with_budget(grant);
+    rejected(&mut m, CarveWithGrace(ROOT, grant, 7), Exhausted);
+    assert_eq!(m.step(CarveWithGrace(ROOT, grant, 2)), Ok(Reply::Child(1)));
+    let nested = Budget { cpu: 4, ..grant };
+    rejected(&mut m, CarveBudget(1, grant), Exhausted);
+    rejected(&mut m, CarveWithGrace(1, grant, 2), Exhausted);
+    rejected(&mut m, SpendCpu(1, 5), Exhausted);
+    rejected(&mut m, SpendCleanup(1, 1), WrongPhase);
+    assert_eq!(m.step(CarveWithGrace(1, nested, 3)), Ok(Reply::Child(2)));
+    assert_eq!(m.step(SpendCpu(2, 1)), Ok(Reply::Done));
+    rejected(&mut m, SpendCpu(2, 1), Exhausted);
+    let h = handle(m.step(Create(2, 7)));
+    assert_eq!(m.step(Reserve(2, 2)), Ok(Reply::Permit(0)));
+    assert_eq!(m.step(Cancel(1)), Ok(Reply::Done));
+    rejected(&mut m, Abort(0), Closing);
+    rejected(&mut m, Release(h), Closing);
+    rejected(&mut m, Drain(2), WrongPhase);
+    for op in [
+        DrainUntil(1, 9),
+        DrainUntil(2, 8),
+        SpendCleanup(1, 1),
+        FinishCleanup(1),
+    ] {
+        assert_eq!(m.step(op), Ok(Reply::Done));
+    }
+    rejected(&mut m, SpendCleanup(1, 1), WrongPhase);
+    rejected(&mut m, Finalize(1), Refusal::Busy);
+    rejected(&mut m, ExpireDrain(2), WrongPhase);
+    rejected(&mut m, SpendCleanup(2, 4), Exhausted);
+    for op in [
+        SpendCleanup(2, 2),
+        Abort(0),
+        Release(h),
+        FinishCleanup(2),
+        Finalize(2),
+        Close(2),
+    ] {
+        assert_eq!(m.step(op), Ok(Reply::Done));
+    }
+    let a = &m.state().accounts[1];
+    assert_eq!((a.cpu_free, a.cpu_grace, a.cpu_spent), (1, Some(1), 4));
+    for op in [AdvanceTo(10), Finalize(1), Close(1)] {
+        assert_eq!(m.step(op), Ok(Reply::Done));
+    }
+    rejected(&mut m, Close(1), WrongPhase);
+    let root = &m.state().accounts[ROOT];
+    assert_eq!((root.free, root.cpu_free, root.cpu_spent), (5, 2, 4));
+    for child in &m.state().accounts[1..] {
+        assert_eq!((child.cpu_free, child.cpu_grace), (0, None));
+    }
+}
+
+#[test]
+fn cleanup_stops_at_the_first_exhausted_resource() {
+    use Refusal::{Closing, ForcedFinalizationRequired, WrongPhase};
+    for (grace, used, at) in [(0, 0, 0), (2, 2, 0), (3, 1, 8), (u64::MAX, u64::MAX, 0)] {
+        let grant = Budget {
+            cpu: u64::MAX,
+            ..Budget::cost(1)
+        };
+        let mut m = Model::with_budget(grant);
+        assert_eq!(
+            m.step(CarveWithGrace(ROOT, grant, grace)),
+            Ok(Reply::Child(1))
+        );
+        assert_eq!(m.step(Reserve(1, 1)), Ok(Reply::Permit(0)));
+        let h = handle(m.step(Create(1, 7)));
+        let alias = handle(m.step(Transfer(h, ROOT)));
+        for op in [Cancel(1), DrainUntil(1, 8)] {
+            assert_eq!(m.step(op), Ok(Reply::Done));
+        }
+        if grace > 0 {
+            assert_eq!(m.step(SpendCleanup(1, 0)), Ok(Reply::Done));
+            assert_eq!(m.step(Read(alias)), Ok(Reply::Value(7)));
+            assert_eq!(m.step(SpendCleanup(1, used)), Ok(Reply::Done));
+        }
+        if at > 0 {
+            assert_eq!(m.state().accounts[1].cleanup, Cleanup::PendingUntil(8));
+            assert_eq!(m.step(AdvanceTo(at)), Ok(Reply::Done));
+        }
+        let a = &m.state().accounts[1];
+        assert_eq!(a.cleanup, Cleanup::Expired);
+        assert_eq!(
+            (a.cpu_free, a.cpu_grace, a.cpu_spent),
+            (u64::MAX - grace, Some(grace - used), used)
+        );
+        rejected(&mut m, SpendCleanup(1, 1), WrongPhase);
+        rejected(&mut m, FinishCleanup(1), WrongPhase);
+        rejected(&mut m, Abort(0), Closing);
+        rejected(&mut m, Read(alias), Closing);
+        rejected(&mut m, Finalize(1), ForcedFinalizationRequired);
+        assert_eq!(m.step(Release(alias)), Ok(Reply::Done));
+        assert_eq!(m.state().accounts[ROOT].cpu_free, 0);
+        assert_eq!(m.state().tickets[0].decision, Decision::Reserved);
+    }
+}
+
+#[test]
 fn timed_cleanup_fences_at_the_cutoff_without_a_second_signal() {
     for (start, deadline, sample) in [
         (7, 7, 7),

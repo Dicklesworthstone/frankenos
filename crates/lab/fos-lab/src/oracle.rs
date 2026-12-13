@@ -37,14 +37,28 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
                 return Err(ClockRegression);
             }
         }
-        Op::CarveBudget(id, request) => {
+        Op::CarveBudget(id, request) | Op::CarveWithGrace(id, request, _) => {
             open(id)?;
             let parent = account(id)?;
             if request.deadline <= s.now {
                 return Err(DeadlineElapsed);
             }
-            if request.cost > parent.free || request.cpu > parent.cpu_free {
+            if request.cost > parent.free
+                || request.cpu > parent.cpu_free
+                || matches!(op, Op::CarveWithGrace(_, _, grace) if grace > request.cpu)
+            {
                 return Err(Exhausted);
+            }
+        }
+        Op::SpendCleanup(id, n) => {
+            let a = account(id)?;
+            match (a.phase, a.cleanup, a.cpu_grace) {
+                (Phase::Draining, Cleanup::PendingUntil(_), Some(units)) => {
+                    if n > units {
+                        return Err(Exhausted);
+                    }
+                }
+                _ => return Err(WrongPhase),
             }
         }
         Op::SpendCpu(id, n) => {
@@ -64,9 +78,16 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
             if t.decision != Decision::Reserved {
                 return Err(Settled);
             }
+            let owner = account(t.owner)?;
+            let can_abort = match owner.phase {
+                Phase::Open => true,
+                Phase::Closing => owner.cpu_grace.is_none(),
+                Phase::Draining => user_cleanup(owner.cleanup),
+                Phase::Finalizing | Phase::Closed => false,
+            };
             if matches!(op, Op::Commit(_)) {
                 open(t.owner)?;
-            } else if !user_cleanup(account(t.owner)?.cleanup) {
+            } else if !can_abort {
                 return Err(Closing);
             }
         }
@@ -83,15 +104,15 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
         }
         Op::ExpireDrain(id) => {
             let a = account(id)?;
-            if a.phase != Phase::Draining || !user_cleanup(a.cleanup) {
+            if a.phase != Phase::Draining || !user_cleanup(a.cleanup) || a.cpu_grace.is_some() {
                 return Err(WrongPhase);
             }
         }
         Op::Drain(id) | Op::DrainUntil(id, _) | Op::Finalize(id) | Op::Close(id) => {
             match (op, account(id)?.phase) {
                 (Op::Close(ROOT), Phase::Finalizing) => return Err(Denied),
-                (Op::Drain(_) | Op::DrainUntil(..), Phase::Closing)
-                | (Op::Close(_), Phase::Finalizing) => {}
+                (Op::Drain(_), Phase::Closing) if account(id)?.cpu_grace.is_none() => {}
+                (Op::DrainUntil(..), Phase::Closing) | (Op::Close(_), Phase::Finalizing) => {}
                 (Op::Finalize(_), Phase::Draining) => {
                     match account(id)?.cleanup {
                         Cleanup::Expired => return Err(ForcedFinalizationRequired),
@@ -131,6 +152,7 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
                 _ => {
                     let owner = account(src.owner)?;
                     return match owner.phase {
+                        Phase::Closing if owner.cpu_grace.is_some() => Err(Closing),
                         Phase::Open | Phase::Closing | Phase::Draining
                             if user_cleanup(owner.cleanup) =>
                         {
@@ -276,7 +298,7 @@ pub fn check(
     }
     let carve = match (op, reply) {
         (Op::Carve(parent, cost), Ok(_)) => Some((parent, cost, 0, u8::MAX, u64::MAX)),
-        (Op::CarveBudget(parent, b), Ok(_)) => {
+        (Op::CarveBudget(parent, b) | Op::CarveWithGrace(parent, b, _), Ok(_)) => {
             Some((parent, b.cost, b.cpu, b.priority_ceiling, b.deadline))
         }
         _ => None,
@@ -295,8 +317,14 @@ pub fn check(
             return Err(Fault::Ownership);
         }
         let limit = before.accounts.get(parent).ok_or(Fault::Ownership)?.grant;
+        let grace = match op {
+            Op::CarveWithGrace(_, _, n) => Some(n),
+            _ => None,
+        };
         if (child.free, child.grant.cost) != (cost, cost)
-            || (child.cpu_free, child.grant.cpu) != (cpu, cpu)
+            || child.grant.cpu != cpu
+            || child.cpu_grace != grace
+            || child.cpu_free.checked_add(grace.unwrap_or(0)) != Some(cpu)
             || child.grant.priority_ceiling != ceiling.min(limit.priority_ceiling)
             || child.grant.deadline != deadline.min(limit.deadline)
         {
@@ -318,6 +346,7 @@ pub fn check(
         if a.phase == Phase::Closed
             && (a.free != 0
                 || a.cpu_free != 0
+                || a.cpu_grace.is_some()
                 || a.escrow != 0
                 || children.clone().next().is_some()
                 || outstanding.clone().next().is_some()
@@ -333,8 +362,29 @@ pub fn check(
             if old.phase == Phase::Closed && old != a {
                 return Err(Fault::Quiescence);
             }
+            // A balanced total alone cannot distinguish ordinary CPU from
+            // encumbered grace. Only cleanup and retirement may reduce grace.
+            let expected_grace = match (op, reply) {
+                (Op::SpendCleanup(target, n), Ok(_)) if id == target => Some(
+                    old.cpu_grace
+                        .and_then(|v| v.checked_sub(n))
+                        .ok_or(Fault::Budget)?,
+                ),
+                (Op::Close(target), Ok(_)) if id == target => None,
+                _ => old.cpu_grace,
+            };
+            if a.cpu_grace != expected_grace {
+                return Err(Fault::Budget);
+            }
             let cleanup = match (op, reply) {
-                (Op::DrainUntil(target, due), Ok(_)) if id == target && due > before.now => {
+                (Op::SpendCleanup(target, _), Ok(_))
+                    if id == target && expected_grace == Some(0) =>
+                {
+                    Cleanup::Expired
+                }
+                (Op::DrainUntil(target, due), Ok(_))
+                    if id == target && due > before.now && old.cpu_grace != Some(0) =>
+                {
                     Cleanup::PendingUntil(due)
                 }
                 (Op::DrainUntil(target, _) | Op::ExpireDrain(target), Ok(_)) if id == target => {
@@ -360,7 +410,11 @@ pub fn check(
             if held != u128::from(a.escrow)
                 || held + carved + u128::from(a.free) + u128::from(a.spent)
                     != u128::from(a.grant.cost)
-                || cpu + u128::from(a.cpu_free) + u128::from(a.cpu_spent) != u128::from(a.grant.cpu)
+                || cpu
+                    + u128::from(a.cpu_free)
+                    + u128::from(a.cpu_grace.unwrap_or(0))
+                    + u128::from(a.cpu_spent)
+                    != u128::from(a.grant.cpu)
             {
                 return Err(Fault::Budget);
             }
@@ -440,7 +494,7 @@ pub fn check(
     for (i, old) in before.accounts.iter().enumerate() {
         let (cost, cpu) = match (op, reply) {
             (Op::Spend(id, n), Ok(_)) if id == i => (n, 0),
-            (Op::SpendCpu(id, n), Ok(_)) if id == i => (0, n),
+            (Op::SpendCpu(id, n) | Op::SpendCleanup(id, n), Ok(_)) if id == i => (0, n),
             (Op::Commit(id), Ok(_)) if before.tickets[id].owner == i => {
                 (before.tickets[id].amount, 0)
             }
@@ -461,7 +515,7 @@ pub fn check(
 
 fn check_access(before: &State, op: Op, reply: Reply, after: &State) -> Result<(), Fault> {
     match (op, reply) {
-        (Op::Carve(..) | Op::CarveBudget(..), Reply::Child(_))
+        (Op::Carve(..) | Op::CarveBudget(..) | Op::CarveWithGrace(..), Reply::Child(_))
         | (Op::Reserve(..), Reply::Permit(_))
         | (Op::Create(..) | Op::Duplicate(..) | Op::Transfer(..), Reply::Handle(_))
         | (Op::Read(_), Reply::Value(_))
@@ -474,6 +528,7 @@ fn check_access(before: &State, op: Op, reply: Reply, after: &State) -> Result<(
             | Op::Abort(_)
             | Op::Spend(..)
             | Op::SpendCpu(..)
+            | Op::SpendCleanup(..)
             | Op::Cancel(_)
             | Op::Drain(_)
             | Op::DrainUntil(..)

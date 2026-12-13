@@ -33,10 +33,17 @@ fn budget_deadlines_and_cleanup_replay_across_processes() {
         ("EarlyCommit", "r0=Open/12/9/0/0/3 cpu=6/5/1", "Committed"),
         ("Rollback", "r0=Open/12/10/0/0/2 cpu=6/5/1", "Aborted"),
         ("ExpiredDrain", "r0=Open/12/7/5/0/0 cpu=6/2/0", "Reserved"),
+        ("GraceReturned", "r0=Open/12/10/0/0/2 cpu=6/4/2", "Aborted"),
+        ("GraceExhausted", "r0=Open/12/7/5/0/0 cpu=6/2/0", "Reserved"),
     ] {
         let case = cases.next().unwrap();
         assert_eq!(case.lines().next(), Some(name));
-        assert!(case.contains("cpu=4/4/0 ceiling=4 deadline=70"));
+        if matches!(name, "GraceReturned" | "GraceExhausted") {
+            assert!(case.contains("cpu=4/2/0 ceiling=4 deadline=70 grace=Some(2)"));
+            assert!(case.contains("cpu=4/1/2 ceiling=4 deadline=70 grace=Some(1)"));
+        } else {
+            assert!(case.contains("cpu=4/4/0 ceiling=4 deadline=70"));
+        }
         assert_eq!(case.matches("Err(Exhausted)").count(), 2);
         assert!(case.contains("AdvanceTo(70) Ok(Done) now=70"));
         assert!(case.contains("cause=Some(Deadline)"));
@@ -56,11 +63,19 @@ fn budget_deadlines_and_cleanup_replay_across_processes() {
             .unwrap();
         assert!(end.contains(balance), "{end}");
         assert!(end.contains(&format!("t0={decision}/1/1")), "{end}");
-        if name == "ExpiredDrain" {
+        if matches!(name, "ExpiredDrain" | "GraceExhausted") {
             assert!(cutoff.contains("cleanup=Expired expired=true"));
             assert!(case.contains("Abort(0) Err(Closing) now=72"));
             assert!(case.contains("Finalize(1) Err(ForcedFinalizationRequired) now=72"));
-            assert!(end.contains("r1=Draining/5/2/0/1/2 cpu=4/3/1"));
+            if name == "GraceExhausted" {
+                assert!(end.contains(
+                    "r1=Draining/5/2/0/1/2 cpu=4/1/3 ceiling=4 deadline=70 grace=Some(0)"
+                ));
+                assert!(case.contains("Abort(0) Err(Closing) now=70"));
+                assert!(case.contains("Finalize(1) Err(ForcedFinalizationRequired) now=70"));
+            } else {
+                assert!(end.contains("r1=Draining/5/2/0/1/2 cpu=4/3/1"));
+            }
             assert!(end.contains("expired=true"));
         } else {
             assert!(case.contains("FinishCleanup(1) Ok(Done) now=70"));
@@ -80,6 +95,30 @@ fn budget_deadlines_and_cleanup_replay_across_processes() {
     let refused = replay_process(&["budgets"], damaged.as_bytes());
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("budget replay diverged at line 5"));
+}
+
+#[test]
+fn replay_detects_a_balanced_grace_swap_at_the_first_charge() {
+    let trace = fos_lab::budget_campaign("unbound").unwrap();
+    let trace = trace.value().as_str();
+    let (index, charge) = trace
+        .lines()
+        .enumerate()
+        .find(|(_, line)| line.contains("SpendCleanup(1, 1) Ok(Done) now=70"))
+        .unwrap();
+    let forged = charge
+        .replace("cpu=4/1/2", "cpu=4/0/2")
+        .replace("grace=Some(1)", "grace=Some(2)");
+    assert!(forged.contains("cpu=4/0/2 ceiling=4 deadline=70 grace=Some(2)"));
+    let record = trace.replacen(charge, &forged, 1);
+    assert_ne!(record, trace);
+    let output = replay_process(&["budgets"], record.as_bytes());
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains(&format!("budget replay diverged at line {}", index + 1))
+    );
 }
 
 #[test]

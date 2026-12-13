@@ -105,6 +105,99 @@ fn control(m: &mut Model, op: Op, fault: Fault, corrupt: impl FnOnce(&mut State)
 }
 
 #[test]
+fn distinguish_cleanup_charges_from_balanced_ordinary_spend() {
+    use fos_reference::{Cleanup, Refusal};
+    let grant = Budget {
+        cpu: 4,
+        ..Budget::cost(5)
+    };
+    let mut m = Model::with_budget(grant);
+    observed(
+        &mut m,
+        Op::CarveWithGrace(0, grant, 5),
+        Err(Refusal::Exhausted),
+    );
+    control(
+        &mut m,
+        Op::CarveWithGrace(0, grant, 2),
+        Fault::Budget,
+        |s| {
+            s.accounts[1].cpu_free += 1;
+            s.accounts[1].cpu_grace = Some(1);
+        },
+    );
+    observed(&mut m, Op::SpendCpu(1, 3), Err(Refusal::Exhausted));
+    observed(&mut m, Op::SpendCleanup(1, 1), Err(Refusal::WrongPhase));
+    control(&mut m, Op::SpendCpu(1, 1), Fault::Budget, |s| {
+        s.accounts[1].cpu_free += 1;
+        s.accounts[1].cpu_grace = Some(1);
+    });
+    observed(&mut m, Op::Reserve(1, 1), Ok(Reply::Permit(0)));
+    observed(&mut m, Op::Cancel(1), Ok(Reply::Done));
+    observed(&mut m, Op::Abort(0), Err(Refusal::Closing));
+    observed(&mut m, Op::Drain(1), Err(Refusal::WrongPhase));
+    observed(&mut m, Op::DrainUntil(1, 10), Ok(Reply::Done));
+    observed(&mut m, Op::ExpireDrain(1), Err(Refusal::WrongPhase));
+    observed(&mut m, Op::SpendCleanup(1, 3), Err(Refusal::Exhausted));
+    control(&mut m, Op::SpendCleanup(1, 1), Fault::Budget, |s| {
+        s.accounts[1].cpu_free -= 1;
+        s.accounts[1].cpu_grace = Some(2);
+    });
+    control(&mut m, Op::AdvanceTo(9), Fault::Phase, |s| {
+        s.accounts[1].cleanup = Cleanup::Expired;
+    });
+    observed(&mut m, Op::Abort(0), Ok(Reply::Done));
+    control(&mut m, Op::FinishCleanup(1), Fault::Budget, |s| {
+        s.accounts[1].cpu_free += 1;
+        s.accounts[1].cpu_grace = None;
+    });
+    observed(&mut m, Op::Finalize(1), Ok(Reply::Done));
+    control(&mut m, Op::Close(1), Fault::Budget, |s| {
+        // Charge unconsumed grace as if it had been spent.
+        s.accounts[0].cpu_free -= 1;
+        s.accounts[0].cpu_spent += 1;
+    });
+    let root = &m.state().accounts[0];
+    assert_eq!((root.cpu_free, root.cpu_spent), (2, 2));
+}
+
+#[test]
+fn detect_missed_grace_expiry_and_forged_refunds() {
+    use fos_reference::{Cleanup, Refusal};
+    let grant = Budget {
+        cpu: 3,
+        ..Budget::cost(0)
+    };
+    for grace in [0, 2] {
+        let mut m = Model::with_budget(grant);
+        observed(
+            &mut m,
+            Op::CarveWithGrace(0, grant, grace),
+            Ok(Reply::Child(1)),
+        );
+        observed(&mut m, Op::Cancel(1), Ok(Reply::Done));
+        let mut cutoff = Op::DrainUntil(1, 7);
+        if grace > 0 {
+            observed(&mut m, cutoff, Ok(Reply::Done));
+            cutoff = Op::SpendCleanup(1, grace);
+        }
+        control(&mut m, cutoff, Fault::Phase, |s| {
+            s.accounts[1].cleanup = Cleanup::PendingUntil(7);
+        });
+        observed(&mut m, Op::SpendCleanup(1, 0), Err(Refusal::WrongPhase));
+        control(&mut m, Op::AdvanceTo(7), Fault::Budget, |s| {
+            s.accounts[1].cpu_grace = Some(1);
+            s.accounts[1].cpu_free -= 1;
+        });
+        observed(
+            &mut m,
+            Op::Finalize(1),
+            Err(Refusal::ForcedFinalizationRequired),
+        );
+    }
+}
+
+#[test]
 fn detect_missed_early_and_reset_cleanup_cutoffs() {
     use fos_reference::{Cleanup, Refusal};
     let mut m = Model::new(0);

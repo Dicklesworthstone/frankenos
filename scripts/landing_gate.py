@@ -68,6 +68,8 @@ CASES = {
     "graft": ["proc_status", "proc_limits", "proc_statm", "proc_uid_map"],
     "fos-lab": ["tests::simulated_clock_follows_the_shared_contract"],
     "controls": [
+        "distinguish_cleanup_charges_from_balanced_ordinary_spend",
+        "detect_missed_grace_expiry_and_forged_refunds",
         "detect_missed_early_and_reset_cleanup_cutoffs",
         "finalizing_owner_cannot_release_but_foreign_owner_can",
         "deadline_oracle_rejects_clock_drift_and_wrong_subtree",
@@ -102,6 +104,7 @@ CASES = {
         "leaked_guards_stop_at_the_first_return_boundary",
     ],
     "replay": [
+        "replay_detects_a_balanced_grace_swap_at_the_first_charge",
         "object_replay_binds_the_caller_tree_and_seed_across_processes",
         "object_replay_reports_the_first_changed_event_even_if_counts_match",
         "budget_deadlines_and_cleanup_replay_across_processes",
@@ -114,6 +117,8 @@ CASES = {
     ],
     "fos-reference": ["tests::retire_the_last_generation_instead_of_wrapping_the_slot"],
     "lifetime": [
+        "cleanup_cpu_is_reserved_before_publication_and_returned_once",
+        "cleanup_stops_at_the_first_exhausted_resource",
         "timed_cleanup_fences_at_the_cutoff_without_a_second_signal",
         "completed_cleanup_cannot_expire_while_waiting_for_a_child",
         "deadline_cancels_only_due_work_and_preserves_first_causes",

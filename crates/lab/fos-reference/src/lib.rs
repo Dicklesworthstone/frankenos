@@ -78,7 +78,10 @@ pub struct Account {
     pub free: u64,
     pub spent: u64,
     pub escrow: u64,
+    /// Available to ordinary work and child carves, excluding user grace.
     pub cpu_free: u64,
+    /// Remaining encumbered CPU. None means the driver supplies expiry.
+    pub cpu_grace: Option<u64>,
     pub cpu_spent: u64,
 }
 
@@ -94,6 +97,7 @@ impl Account {
             spent: 0,
             escrow: 0,
             cpu_free: grant.cpu,
+            cpu_grace: None,
             cpu_spent: 0,
         }
     }
@@ -103,6 +107,10 @@ impl Account {
             self.phase = Phase::Closing;
             self.first_cancel = Some(kind);
         }
+    }
+
+    fn user_fenced(&self) -> bool {
+        self.cleanup.fenced() || (self.cpu_grace.is_some() && self.phase == Phase::Closing)
     }
 
     fn debit(&mut self, cost: u64, cpu: u64) -> Result<(), Refusal> {
@@ -187,8 +195,11 @@ pub enum Op {
     /// Cost-only input for the objects-v1 trace.
     Carve(Region, u64),
     CarveBudget(Region, Budget),
+    /// The final argument earmarks part of the grant for one cleanup member.
+    CarveWithGrace(Region, Budget, u64),
     Spend(Region, u64),
     SpendCpu(Region, u64),
+    SpendCleanup(Region, u64),
     Reserve(Region, u64),
     Commit(Ticket),
     Abort(Ticket),
@@ -279,7 +290,12 @@ impl Model {
         Ok(&mut self.0.accounts[id])
     }
 
-    fn carve(&mut self, parent: Region, mut grant: Budget) -> Result<Reply, Refusal> {
+    fn carve(
+        &mut self,
+        parent: Region,
+        mut grant: Budget,
+        grace: Option<u64>,
+    ) -> Result<Reply, Refusal> {
         let now = self.0.now;
         let payer = self.payer(parent)?;
         grant.priority_ceiling = grant.priority_ceiling.min(payer.grant.priority_ceiling);
@@ -287,9 +303,14 @@ impl Model {
         if grant.deadline <= now {
             return Err(Refusal::DeadlineElapsed);
         }
+        let mut child = Account::new(Some(parent), grant);
+        if let Some(units) = grace {
+            child.debit(0, units)?;
+            child.cpu_grace = grace;
+        }
         payer.debit(grant.cost, grant.cpu)?;
         let id = self.0.accounts.len();
-        self.0.accounts.push(Account::new(Some(parent), grant));
+        self.0.accounts.push(child);
         Ok(Reply::Child(id))
     }
 
@@ -357,7 +378,7 @@ impl Model {
             return Err(Refusal::Settled);
         }
         let account = &mut self.0.accounts[ticket.owner];
-        if account.cleanup.fenced() || (commit && account.phase != Phase::Open) {
+        if account.user_fenced() || (commit && account.phase != Phase::Open) {
             return Err(Refusal::Closing);
         }
         account.escrow -= ticket.amount;
@@ -421,7 +442,8 @@ impl Model {
             Phase::Finalizing => {
                 let parent = a.parent.ok_or(Refusal::Denied)?;
                 let (free, spent) = (a.free, a.spent);
-                let (cpu_free, cpu_spent) = (a.cpu_free, a.cpu_spent);
+                let cpu_return = a.cpu_free + a.cpu_grace.unwrap_or(0);
+                let cpu_spent = a.cpu_spent;
                 self.0.entries.retain(|_, e| e.owner != id);
                 for object in &mut self.0.objects {
                     if object.home == id {
@@ -431,10 +453,11 @@ impl Model {
                 let p = &mut self.0.accounts[parent];
                 p.free += free;
                 p.spent += spent;
-                p.cpu_free += cpu_free;
+                p.cpu_free += cpu_return;
                 p.cpu_spent += cpu_spent;
                 self.0.accounts[id].free = 0;
                 self.0.accounts[id].cpu_free = 0;
+                self.0.accounts[id].cpu_grace = None;
                 Phase::Closed
             }
             _ => return Err(Refusal::WrongPhase),
@@ -458,8 +481,11 @@ impl Model {
                     a.cleanup.sample(now);
                 }
             }
-            Op::Carve(parent, cost) => return self.carve(parent, Budget::cost(cost)),
-            Op::CarveBudget(parent, grant) => return self.carve(parent, grant),
+            Op::Carve(parent, cost) => return self.carve(parent, Budget::cost(cost), None),
+            Op::CarveBudget(parent, grant) => return self.carve(parent, grant, None),
+            Op::CarveWithGrace(parent, grant, units) => {
+                return self.carve(parent, grant, Some(units));
+            }
             Op::Spend(id, amount) => {
                 let payer = self.payer(id)?;
                 payer.debit(amount, 0)?;
@@ -469,6 +495,18 @@ impl Model {
                 let payer = self.payer(id)?;
                 payer.debit(0, amount)?;
                 payer.cpu_spent += amount;
+            }
+            Op::SpendCleanup(id, amount) => {
+                let a = self.0.accounts.get_mut(id).ok_or(Refusal::NoRegion)?;
+                if !matches!(a.cleanup, Cleanup::PendingUntil(_)) {
+                    return Err(Refusal::WrongPhase);
+                }
+                let grace = a.cpu_grace.as_mut().ok_or(Refusal::WrongPhase)?;
+                *grace = grace.checked_sub(amount).ok_or(Refusal::Exhausted)?;
+                a.cpu_spent += amount;
+                if *grace == 0 {
+                    a.cleanup = Cleanup::Expired;
+                }
             }
             Op::Reserve(owner, amount) => {
                 let payer = self.payer(owner)?;
@@ -520,9 +558,7 @@ impl Model {
             }
             Op::Release(h) => {
                 let owner = self.account(self.lookup(h)?.owner)?;
-                if owner.cleanup.fenced()
-                    || matches!(owner.phase, Phase::Finalizing | Phase::Closed)
-                {
+                if owner.user_fenced() || matches!(owner.phase, Phase::Finalizing | Phase::Closed) {
                     return Err(Refusal::Closing);
                 }
                 self.0.entries.remove(&h.slot);
@@ -533,12 +569,22 @@ impl Model {
                 }
                 self.cancel(id)?;
             }
-            Op::Drain(id) => self.advance(id, Phase::Closing)?,
+            Op::Drain(id) => {
+                // A metered member cannot bypass the cutoff via an untimed drain.
+                if self.account(id)?.cpu_grace.is_some() {
+                    return Err(Refusal::WrongPhase);
+                }
+                self.advance(id, Phase::Closing)?;
+            }
             Op::DrainUntil(id, deadline) => {
                 self.advance(id, Phase::Closing)?;
-                let mut cleanup = Cleanup::PendingUntil(deadline);
-                cleanup.sample(self.0.now);
-                self.0.accounts[id].cleanup = cleanup;
+                let a = &mut self.0.accounts[id];
+                a.cleanup = if a.cpu_grace == Some(0) {
+                    Cleanup::Expired
+                } else {
+                    Cleanup::PendingUntil(deadline)
+                };
+                a.cleanup.sample(self.0.now);
             }
             Op::FinishCleanup(id) => {
                 let a = self.account(id)?;
@@ -552,7 +598,7 @@ impl Model {
             }
             Op::ExpireDrain(id) => {
                 let a = self.0.accounts.get_mut(id).ok_or(Refusal::NoRegion)?;
-                if a.phase != Phase::Draining || a.cleanup.fenced() {
+                if a.phase != Phase::Draining || a.cleanup.fenced() || a.cpu_grace.is_some() {
                     return Err(Refusal::WrongPhase);
                 }
                 a.cleanup = Cleanup::Expired;
