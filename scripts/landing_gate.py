@@ -17,7 +17,7 @@ PASS, FAIL, MISSING = "passed", "failed", "did not run"
 TARGETS = {
     "fos-lab": ("lab/fos-lab/src/lib.rs", 1, "Simulated"),
     "controls": ("lab/fos-lab/tests/controls.rs", 16, "Simulated"),
-    "cpu": ("lab/fos-lab/tests/cpu.rs", 6, "Simulated"),
+    "cpu": ("lab/fos-lab/tests/cpu.rs", 14, "Simulated"),
     "locking": ("lab/fos-lab/tests/locking.rs", 6, "Simulated"),
     "replay": ("lab/fos-lab/tests/replay.rs", 9, "Simulated"),
     "fos-reference": ("lab/fos-reference/src/lib.rs", 1, "Simulated"),
@@ -151,6 +151,14 @@ CASES = {
         "actual_same_stack_reentrancy_masking_and_priority",
         "jump_to_timer_deadlines_and_fail_closed_on_invalid_replay",
         "nesting_limit_restores_the_interrupted_cpu_on_error",
+        "unified_timer_io_and_cpu_wake_explore_both_orders_and_replay_exact",
+        "unified_single_runner_rejects_extra_concurrent_host_participant",
+        "mmu_break_before_make_fences_stale_tlb_and_parks_competing_fault",
+        "mmu_premature_publication_mutant_catches_stale_translation_at_access",
+        "irq_nested_yield_site_saves_state_delivers_deferred_and_catches_reentrant_lock",
+        "dpor_conflict_reduction_and_hostile_copy_boundary_double_fetch",
+        "terminal_nmi_abandons_paired_carrier_without_running_drop",
+        "replay_rejects_dropped_duplicated_reordered_and_foreign_seed_events",
     ],
     "locking": [
         "cursor_reentry_and_reverse_edges_preserve_the_outer_guard",
