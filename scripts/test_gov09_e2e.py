@@ -408,6 +408,20 @@ def extract_receipt(output: str) -> str:
     return ""
 
 
+def contains_diagnostics(output: str, required: tuple[str, ...]) -> bool:
+    fields = set(output.replace(" detail=", " ").split())
+    for token in required:
+        if token == "receipt=":
+            if not extract_receipt(output):
+                return False
+        elif "=" in token:
+            if token not in fields:
+                return False
+        elif token not in output:
+            return False
+    return True
+
+
 def fixture_digests(run: str) -> dict[str, str]:
     """Materialize just the inputs, before launching Cargo and on offline replay."""
     with tempfile.TemporaryDirectory(prefix="fos-mir-inputs-") as tmp:
@@ -717,7 +731,7 @@ def main() -> int:
                 combined = (proc.stdout + "\n" + proc.stderr).strip()
                 leaked_canary = canary in combined
                 joined_lines = " ; ".join(line.strip() for line in combined.splitlines() if line.strip())
-                tokens_ok = all(tok in joined_lines for tok in required_tokens)
+                tokens_ok = contains_diagnostics(joined_lines, required_tokens)
                 stream_ok = (bool(proc.stdout.strip()) == (expected_rc == 0))
                 matched = (proc.returncode == expected_rc) and tokens_ok and stream_ok and not leaked_canary
                 if proc.returncode == 0:
@@ -731,7 +745,10 @@ def main() -> int:
                     prior = cli_args[cli_args.index("--expected-receipt") + 1]
                     matched &= bool(prior)
                     if expected_rc == 1:
-                        mismatch = re.search(r"detail=expected=([a-f0-9]{64}) observed=([a-f0-9]{64})$", joined_lines)
+                        mismatch = re.fullmatch(
+                            r"fos-mir-gate status=failed rule=STALE_RECEIPT target=\S+ "
+                            r"owner=<crate> span=receipt detail=expected=([a-f0-9]{64}) "
+                            r"observed=([a-f0-9]{64})", joined_lines)
                         matched &= bool(mismatch and mismatch[1] == prior and mismatch[2] != prior)
                 if not matched:
                     failed.append(case)

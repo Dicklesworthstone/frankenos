@@ -244,6 +244,17 @@ class Landing(unittest.TestCase):
             return gate.gov02_vectors(log, base, False)
 
         self.assertEqual(judge(events), gate.PASS)
+        preview = dict(self.expected, base=base, mode="staged", subjects=gate.subjects(True),
+                       commands={"cargo-test": ["rch", "exec", "--no-overlay", "--", "cargo", "test"]},
+                       fixtures={"gov02_e2e": dict(cases=["refuse"])},
+                       harnesses={"tests/controls.rs controls": "gov02_e2e"})
+        log = self.log + "".join("row=gov02 " + json.dumps(r) + "\n" for r in events)
+        log += "row=gov02-summary " + json.dumps(summary)
+        receipt = gate.record(preview, "cargo-test", 0, log)
+        verdicts = gate.judge(preview, dict(manifest=preview, receipts=[receipt]))
+        self.assertEqual(verdicts["gov02_e2e"], gate.PASS)
+        self.assertEqual(verdicts["committed tree"], gate.MISSING)
+        self.assertEqual(gate.gov02_vectors(log, base, True), gate.MISSING)
         self.assertEqual(judge([]), gate.MISSING)
         self.assertEqual(judge(events[:-1]), gate.MISSING)
         self.assertEqual(judge(events[:1] + events[:-1]), gate.MISSING)
@@ -713,6 +724,28 @@ class Landing(unittest.TestCase):
         self.assertEqual(gate.python_controls(spec, log.replace("... ok", "... FAIL", 1)),
                          gate.FAIL)
 
+    def test_mir_failure_fields_are_exact_and_belong_to_one_finding(self):
+        case, code, tokens = gate.mir.CASES[1]
+        output = ("fos-mir-gate status=failed rule=HIDDEN_UNSAFE target=fos-service-demo/lib/subject "
+                  "owner=clean_looking_caller span=subject.rs:10:5 detail=expanded=subject.rs:4:9 "
+                  "macro=stealth_read! ledger=disallowed_target")
+        self.assertTrue(gate.mir.diagnostic(case, code, tokens, output, {}))
+        required = gate.mir_fixtures.CASES[case][1]
+        self.assertTrue(gate.mir_fixtures.contains_diagnostics(output, required))
+        self.assertFalse(gate.mir_fixtures.contains_diagnostics(
+            output.replace("HIDDEN_UNSAFE", "HIDDEN_UNSAFE_OTHER"), required))
+        for old, new in (("HIDDEN_UNSAFE", "HIDDEN_UNSAFE_OTHER"), ("ledger=", "other_ledger="),
+                         ("caller", "caller2"), ("fos-service-demo", "fos-frame-mm"),
+                         ("rule=", "rule=UNRELATED rule=")):
+            bad = output.replace(old, new)
+            with self.subTest(new=new):
+                self.assertFalse(gate.mir.diagnostic(case, code, tokens, bad, {}))
+        mixed = output.replace("caller", "another") + " ; " + output.replace("!", "?")
+        self.assertFalse(gate.mir.diagnostic(case, code, tokens, mixed, {}))
+        missing, code, tokens = gate.mir.CASES[-2]
+        unknown = "fos-mir-gate status=unavailable reason=MissingSourceFileOther"
+        self.assertFalse(gate.mir.diagnostic(missing, code, tokens, unknown, {}))
+
     def test_mir_receipt_identity_and_stale_controls(self):
         digest = "a" * 64
         positive = ("fos-mir-gate status=passed functions=6 unsafe_sites=0 lock_edges=1 "
@@ -728,7 +761,8 @@ class Landing(unittest.TestCase):
                                             positive + "b" * 64, receipts))
         case = "gov05-changed-compiler-digest-invalidates-receipt"
         tokens = "rule=STALE_RECEIPT target=fos-service-demo/lib/subject"
-        output = f"fos-mir-gate status=failed {tokens} detail=expected={digest} observed=" + "b" * 64
+        output = (f"fos-mir-gate status=failed {tokens} owner=<crate> span=receipt "
+                  f"detail=expected={digest} observed=" + "b" * 64)
         self.assertTrue(gate.mir.diagnostic(case, 1, tokens, output, receipts))
         for bad in (output.replace(digest, "c" * 64), output.replace("b" * 64, digest),
                     output.replace("service-demo", "foreign")):
@@ -750,6 +784,13 @@ class Landing(unittest.TestCase):
                                 "yield_points=7 conflict_ranges=8 trace_events=8 receipt=" + "a" * 64)
         row = "row=gov09 " + json.dumps(event)
         self.assertEqual(gate.mir_verdict(row, 0, manifest), gate.MISSING)
+        preview = dict(manifest, mode="staged", commands={gate.mir.LANE: ["--no-overlay"]})
+        self.assertEqual(gate.mir_verdict(row, 0, preview), gate.MISSING)
+        overlay = "row=gov09 " + json.dumps(dict(event, tree=manifest["base"] + "-overlay-" + "b" * 64))
+        self.assertEqual(gate.mir_verdict(overlay, 0, preview), gate.FAIL)
+        preview["commands"][gate.mir.LANE] = ["--overlay-path", "README.md"]
+        self.assertEqual(gate.mir_verdict(row, 0, preview), gate.FAIL)
+        self.assertEqual(gate.mir_verdict(overlay, 0, preview), gate.MISSING)
         self.assertEqual(gate.mir_verdict(row + "\n" + row, 0, manifest), gate.FAIL)
         for mutation in (dict(tree="b" * 40), dict(run="other"), dict(step=True),
                          dict(observed=False), dict(matched=1), dict(embedding="Native"),

@@ -47,6 +47,7 @@ CASES = {
     "mir-missing": (2, "did not run  " + gate.mir.LANE),
     "mir-zero": (2, "did not run  " + gate.mir.LANE),
     "mir-foreign": (1, "failed  " + gate.mir.LANE),
+    "mir-wrong-rule": (1, "failed  " + gate.mir.LANE),
     "mir-stale": (1, "failed  " + gate.mir.LANE),
     "mir-interrupted-failure": (1, "failed  " + gate.mir.LANE),
     "mixed": (1, "failed  runner-controls"),
@@ -190,12 +191,16 @@ def variant(name, original, failure, canary):
             # The outer Rust test and summary still claim success.
             lines = [line for line in lines if not line.startswith("row=gov09 ")]
         else:
+            case = ("ffp-hidden-macro-unsafe" if name == "mir-wrong-rule"
+                    else "gov05-changed-compiler-digest-invalidates-receipt")
             index, = [i for i, line in enumerate(lines) if line.startswith("row=gov09 ")
-                      and gate.decode(line.partition(" ")[2])["case"]
-                      == "gov05-changed-compiler-digest-invalidates-receipt"]
+                      and gate.decode(line.partition(" ")[2])["case"] == case]
             event = gate.decode(lines[index].partition(" ")[2])
             if name == "mir-foreign":
                 event["run"] = str(uuid.uuid4())
+            elif name == "mir-wrong-rule":
+                event["diagnostic"] = event["diagnostic"].replace(
+                    "rule=HIDDEN_UNSAFE ", "rule=HIDDEN_UNSAFE_OTHER ")
             elif name == "mir-stale":
                 prefix, marker, rest = event["diagnostic"].partition("detail=expected=")
                 gate.require(marker and len(rest) >= 64, "no MIR prior receipt")

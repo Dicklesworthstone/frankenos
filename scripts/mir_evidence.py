@@ -1,4 +1,5 @@
 """Independent G0 expectations for the isolated GOV.09 compiler probe."""
+from collections import Counter
 import hashlib
 import re
 
@@ -42,17 +43,51 @@ PRIOR = {
     "repeat-safe-control": "safe-control",
 }
 
+# Compare whole findings. A rule in one diagnostic and an owner in another
+# cannot jointly witness a violation. Source offsets may move in a fixture.
+SERVICE = "fos-service-demo"
+FRAME = "fos-frame-mm"
+FFI = "fos-seam-hosted-ffi"
+LOCK = "fos-nucleus-lock"
+HOST_FINDINGS = [
+    ("HOSTED_API_ESCAPE", SERVICE, owner, "callee=std::fs::read::<str>")
+    for owner in (HOST, "sneaky_fs_helper")
+]
+IRQ_FINDINGS = [("IRQ_ALLOCATION", SERVICE, IRQ, "callee=Vec::<u8>::push")]
+
+
+def inversion(owner):
+    cycle = f"LockA@src>LockB@src(via:path_ab)_vs_LockB@src>LockA@src(via:{owner})"
+    return ("LOCK_ORDER_INVERSION", LOCK, owner, f"cycle={cycle}")
+
+
+FINDINGS = {
+    "ffp-hidden-macro-unsafe": [
+        ("HIDDEN_UNSAFE", SERVICE, "clean_looking_caller", "expanded=src macro=stealth_read! ledger=disallowed_target")],
+    "ffp-unledgered-admitted-target": [
+        ("HIDDEN_UNSAFE", FRAME, "clean_looking_caller", "expanded=src macro=stealth_read! ledger=missing_row")],
+    "xql-generic-hosted-escape": HOST_FINDINGS,
+    "xql-generic-irq-allocation": IRQ_FINDINGS,
+    "xql-dual-generic-hosted-and-irq": HOST_FINDINGS + IRQ_FINDINGS,
+    "xql-unresolved-indirect-fails-closed": [
+        ("UNRESOLVED_OPAQUE_EDGE", SERVICE, "indirect_entry", "kind=IndirectCall callee=fn()")],
+    "xql-unresolved-ffi-fails-closed": [
+        ("UNRESOLVED_OPAQUE_EDGE", FFI, "irq_ffi_entry", "kind=FfiCall callee=foreign_symbol")],
+    "xql-unresolved-asm-fails-closed": [
+        ("UNRESOLVED_OPAQUE_EDGE", FRAME, "asm_entry", "kind=InlineAsm callee=inline_asm")],
+    "xql-summary-with-alloc-still-rejected-in-irq": [
+        ("IRQ_ALLOCATION", FFI, "irq_ffi_entry", "callee=foreign_symbol via_summary=FfiCall")],
+    "2d8-callback-lock-order-inversion": [inversion(CALLBACK)],
+    "2d8-error-path-lock-inversion": [inversion("error_branch_ba")],
+    "2d8-leaked-lock-guard": [("LOCK_NOT_RELEASED", LOCK, "leaks_guard", "lock=LockA acquired=src")],
+}
+SPAN = r"subject\.rs:[1-9][0-9]*:[1-9][0-9]*"
+
 
 def diagnostic(case, code, tokens, output, receipts):
     """Check the verifier's observation, including links between executions."""
-    status = ("passed", "failed", "unavailable")[code]
-    if not output.startswith(f"fos-mir-gate status={status} "):
-        return False
-    if not all(token in output for token in tokens.split()):
-        return False
-    if code and any(not entry.startswith(f"fos-mir-gate status={status} ")
-                    for entry in output.split(" ; ")):
-        return False
+    if code == 2:
+        return output == f"fos-mir-gate status=unavailable {tokens}"
     if code == 0:
         match = re.fullmatch(
             r"fos-mir-gate status=passed functions=[1-9][0-9]* unsafe_sites=([0-9]+) "
@@ -60,14 +95,30 @@ def diagnostic(case, code, tokens, output, receipts):
             r"trace_events=\3 receipt=([a-f0-9]{64})", output)
         if not match or not set(tokens.split()) <= set(output.split()):
             return False
+        if case in PRIOR and PRIOR[case] in receipts and match[4] != receipts[PRIOR[case]]:
+            return False
         receipts[case] = match[4]
+        return True
     if case in PRIOR:
+        stale = re.fullmatch(
+            f"fos-mir-gate status=failed {re.escape(tokens)} owner=<crate> span=receipt "
+            r"detail=expected=([a-f0-9]{64}) observed=([a-f0-9]{64})", output)
+        # A missing earlier observation makes the campaign incomplete. Still
+        # check the later event for independent evidence of a failed control.
         prior = receipts.get(PRIOR[case])
-        if code == 0:
-            return prior is None or receipts[case] == prior
-        stale = re.search(r"detail=expected=([a-f0-9]{64}) observed=([a-f0-9]{64})$", output)
         return bool(stale and stale[1] != stale[2] and (prior is None or stale[1] == prior))
-    return True
+    found = []
+    for entry in output.split(" ; "):
+        match = re.fullmatch(
+            r"fos-mir-gate status=failed rule=(\w+) target=([\w-]+)/lib/subject "
+            rf"owner=(\S+) span={SPAN} detail=(.+)", entry)
+        if not match:
+            return False
+        if "src" in match[4]:
+            return False  # Internal offset marker can never come from the worker.
+        detail = re.sub(rf"(?<=[=@]){SPAN}(?=[ >(]|$)", "src", match[4])
+        found.append((match[1], match[2], match[3], detail))
+    return Counter(found) == Counter(FINDINGS[case])
 
 
 def complete(log, manifest, decode, interrupted):
@@ -75,7 +126,8 @@ def complete(log, manifest, decode, interrupted):
     run, base = manifest["run"], manifest["base"]
     if hashlib.sha256(run.encode()).hexdigest() in log:
         raise ValueError("unredacted MIR evidence")
-    source = re.escape(base) + (r"-overlay-[a-f0-9]{64}" if manifest["mode"] == "staged" else "")
+    overlay = manifest["mode"] == "staged" and "--overlay-path" in manifest["commands"][LANE]
+    source = re.escape(base) + (r"-overlay-[a-f0-9]{64}" if overlay else "")
     fixtures = manifest["mir_inputs"]
     lines = [line for line in log.splitlines() if line.startswith("row=gov09")]
     if interrupted and lines and not lines[-1].endswith("}"):

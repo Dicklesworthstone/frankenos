@@ -37,7 +37,7 @@ TARGETS = {
 LIBRARIES = {name for name, (path, _, kind) in TARGETS.items()
              if "/src/" in path and kind != "CompileFail"}
 PYTHON_SUITES = {
-    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 37),
+    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 38),
     "security-spec": ("scripts/test_security_spec.py", "SecuritySpec", 5),
     "graft-spec": ("scripts/test_graft_spec.py", "GraftSpec", 4),
     "spec-template": ("scripts/test_spec_template.py", "SpecTemplate", 16),
@@ -561,7 +561,7 @@ def gov02_diagnostic(code, fields):
     return f"registry-check status={('passed', 'failed', 'unavailable')[code]} {fields}"
 
 
-def gov02_vectors(log, base, staged, interrupted=False):
+def gov02_vectors(log, base, overlay, interrupted=False):
     lines = [line for line in log.splitlines() if line.startswith("row=gov02")]
     # The runner may have cut the last JSON line in half. Earlier complete
     # observations still count against the full frozen denominator.
@@ -580,7 +580,7 @@ def gov02_vectors(log, base, staged, interrupted=False):
     first = decode(lines[0].partition(" ")[2])
     anchor = summary if summary is not None else first
     source = anchor["tree"]
-    if not re.fullmatch(re.escape(base) + (r"-overlay-[a-f0-9]{64}" if staged else ""), source):
+    if not re.fullmatch(re.escape(base) + (r"-overlay-[a-f0-9]{64}" if overlay else ""), source):
         return MISSING
     run = str(uuid.UUID(anchor["run"]))
     replay = "python3 -IB scripts/test_gov02_e2e.py --bin target/debug/registry-check"
@@ -618,7 +618,7 @@ def gov02_vectors(log, base, staged, interrupted=False):
     return PASS if complete else MISSING
 
 
-def tests(log, rc, fixtures, harnesses, base=None, staged=False, *, service_os="linux"):
+def tests(log, rc, fixtures, harnesses, base=None, overlay=False, *, service_os="linux"):
     # Cargo runs the harnesses serially but RCH multiplexes two streams.
     # Pair stderr banners with stdout result blocks by ordinal, never proximity.
     banners = []
@@ -683,7 +683,7 @@ def tests(log, rc, fixtures, harnesses, base=None, staged=False, *, service_os="
     for name, check in (
         ("services", lambda: service_vectors(log, service_os)),
         ("fos-seam", lambda: seam_vectors(log)),
-        ("gov02_e2e", lambda: gov02_vectors(log, base, staged, interrupted=rc is None)),
+        ("gov02_e2e", lambda: gov02_vectors(log, base, overlay, interrupted=rc is None)),
     ):
         if name in results:
             evidence = check()
@@ -795,8 +795,10 @@ def judge(expected, report):
         if target == mir.LANE:
             results[target] = mir_verdict(log, rc, expected)
         elif target == "cargo-test":
+            # A staged preview with no changed paths still runs --no-overlay.
+            # It retains the unrun committed-tree obligation either way.
             results.update(tests(log, rc, expected["fixtures"], expected["harnesses"],
-                                 expected.get("base"), expected["mode"] == "staged"))
+                                 expected.get("base"), "--overlay-path" in expected["commands"][target]))
         elif rc is None or rc in (102, 103, 120, 124) or rc < 0:
             lane = lanes.get(target)
             failed = (lane and lane["checker"] == "unittest"
