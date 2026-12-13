@@ -1,5 +1,5 @@
 //! Observational checks. Never call a model transition to compute an expectation.
-use fos_reference::{Decision, Op, Phase, ROOT, Refusal, Reply, State};
+use fos_reference::{CancelKind, Decision, Op, Phase, ROOT, Refusal, Reply, State};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
@@ -11,6 +11,7 @@ pub enum Fault {
     Quiescence,
     Settlement,
     Budget,
+    Clock,
     Phase,
     UnexpectedReply,
 }
@@ -25,9 +26,17 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
         _ => Err(Closing),
     };
     match op {
+        Op::AdvanceTo(now) => {
+            if now < s.now {
+                return Err(ClockRegression);
+            }
+        }
         Op::CarveBudget(id, request) => {
             open(id)?;
             let parent = account(id)?;
+            if request.deadline <= s.now {
+                return Err(DeadlineElapsed);
+            }
             if request.cost > parent.free || request.cpu > parent.cpu_free {
                 return Err(Exhausted);
             }
@@ -64,6 +73,7 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
             }
         }
         Op::Drain(id) | Op::Finalize(id) | Op::Close(id) => match (op, account(id)?.phase) {
+            (Op::Close(ROOT), Phase::Finalizing) => return Err(Denied),
             (Op::Drain(_), Phase::Closing) | (Op::Close(_), Phase::Finalizing) => {}
             (Op::Finalize(_), Phase::Draining) => {
                 if account(id)?.cleanup_expired {
@@ -92,15 +102,25 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
                 .get(&h.slot)
                 .filter(|e| e.generation == h.generation)
                 .ok_or(Stale)?;
-            // Release remains legal after whole-object or home revocation.
+            // A live owner can discard even a revoked object. Once that
+            // owner finalizes, its remaining entries belong to the finalizer.
             let (bit, cleanup) = match op {
                 Op::Read(_) => (1, true),
                 Op::Write(..) => (2, true),
                 Op::Duplicate(..) => (4, false),
                 Op::Revoke(_) => (8, true),
                 Op::Transfer(..) => (16, false),
-                Op::Release(_) if account(src.owner)?.cleanup_expired => return Err(Closing),
-                _ => return Ok(()),
+                _ => {
+                    let owner = account(src.owner)?;
+                    return match owner.phase {
+                        Phase::Open | Phase::Closing | Phase::Draining
+                            if !owner.cleanup_expired =>
+                        {
+                            Ok(())
+                        }
+                        _ => Err(Closing),
+                    };
+                }
             };
             let obj = s.objects.get(src.object).ok_or(Stale)?;
             if obj.revoked {
@@ -126,10 +146,13 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
 }
 
 // Walk the parent chain independently of the model's topological propagation.
-fn next_phase(s: &State, id: usize, op: Op) -> Result<Phase, Fault> {
-    let old = s.accounts.get(id).ok_or(Fault::Ownership)?.phase;
+fn next_phase(s: &State, id: usize, op: Op) -> Result<(Phase, Option<CancelKind>), Fault> {
+    let old = s.accounts.get(id).ok_or(Fault::Ownership)?;
     match op {
-        Op::Cancel(root) if old == Phase::Open => {
+        Op::AdvanceTo(tick) if old.phase == Phase::Open && tick >= old.grant.deadline => {
+            return Ok((Phase::Closing, Some(CancelKind::Deadline)));
+        }
+        Op::Cancel(root) if old.phase == Phase::Open => {
             let mut cursor = id;
             while cursor > root {
                 let parent = s
@@ -141,15 +164,20 @@ fn next_phase(s: &State, id: usize, op: Op) -> Result<Phase, Fault> {
                 cursor = parent;
             }
             if cursor == root {
-                return Ok(Phase::Closing);
+                let cause = if id == root {
+                    CancelKind::User
+                } else {
+                    CancelKind::ParentCancelled
+                };
+                return Ok((Phase::Closing, Some(cause)));
             }
         }
-        Op::Drain(target) if id == target => return Ok(Phase::Draining),
-        Op::Finalize(target) if id == target => return Ok(Phase::Finalizing),
-        Op::Close(target) if id == target => return Ok(Phase::Closed),
+        Op::Drain(target) if id == target => return Ok((Phase::Draining, old.first_cancel)),
+        Op::Finalize(target) if id == target => return Ok((Phase::Finalizing, old.first_cancel)),
+        Op::Close(target) if id == target => return Ok((Phase::Closed, old.first_cancel)),
         _ => {}
     }
-    Ok(old)
+    Ok((old.phase, old.first_cancel))
 }
 
 pub fn check(
@@ -169,11 +197,19 @@ pub fn check(
                 Refusal::Busy | Refusal::ForcedFinalizationRequired => Fault::Quiescence,
                 Refusal::NoTicket | Refusal::Settled => Fault::Settlement,
                 Refusal::WrongPhase | Refusal::Closing => Fault::Phase,
-                Refusal::Exhausted => Fault::Budget,
+                Refusal::Exhausted | Refusal::DeadlineElapsed => Fault::Budget,
+                Refusal::ClockRegression => Fault::Clock,
                 _ => Fault::Authority,
             });
         }
         (Ok(()), Ok(value)) => check_access(before, op, value, after)?,
+    }
+    let expected_tick = match (op, reply) {
+        (Op::AdvanceTo(tick), Ok(_)) => tick,
+        _ => before.now,
+    };
+    if after.now != expected_tick {
+        return Err(Fault::Clock);
     }
     let allocated = match reply {
         Ok(Reply::Handle(h)) => Some(h),
@@ -233,6 +269,7 @@ pub fn check(
         if reply != Ok(Reply::Child(before.accounts.len()))
             || child.parent != Some(parent)
             || child.phase != Phase::Open
+            || child.first_cancel.is_some()
             || child.cleanup_expired
         {
             return Err(Fault::Ownership);
@@ -278,7 +315,7 @@ pub fn check(
             }
             let expired = old.cleanup_expired || (op == Op::ExpireDrain(id) && reply.is_ok());
             if a.cleanup_expired != expired
-                || (reply.is_ok() && a.phase != next_phase(before, id, op)?)
+                || (reply.is_ok() && (a.phase, a.first_cancel) != next_phase(before, id, op)?)
             {
                 return Err(Fault::Phase);
             }
@@ -397,7 +434,8 @@ fn check_access(before: &State, op: Op, reply: Reply, after: &State) -> Result<(
         | (Op::Create(..) | Op::Duplicate(..) | Op::Transfer(..), Reply::Handle(_))
         | (Op::Read(_), Reply::Value(_))
         | (
-            Op::Release(_)
+            Op::AdvanceTo(_)
+            | Op::Release(_)
             | Op::Write(..)
             | Op::Revoke(_)
             | Op::Commit(_)

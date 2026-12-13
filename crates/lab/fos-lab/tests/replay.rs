@@ -1,6 +1,98 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+fn replay_process(args: &[&str], record: &[u8]) -> std::process::Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_spark-replay"))
+        .env("FOS_SOURCE_TREE", "unbound")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(record).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn budget_deadlines_and_cleanup_replay_across_processes() {
+    let output = Command::new(env!("CARGO_BIN_EXE_fos-lab"))
+        .env("FOS_SOURCE_TREE", "unbound")
+        .arg("budgets")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let trace = String::from_utf8(output.stdout).unwrap();
+    assert!(trace.starts_with("budgets-v1 Simulated tree=unbound\n"));
+    let mut cases = trace.split("\ncase=").skip(1);
+    for (name, balance, decision) in [
+        ("EarlyCommit", "r0=Open/12/9/0/0/3 cpu=6/5/1", "Committed"),
+        ("Rollback", "r0=Open/12/10/0/0/2 cpu=6/5/1", "Aborted"),
+        ("ExpiredDrain", "r0=Open/12/7/5/0/0 cpu=6/2/0", "Reserved"),
+    ] {
+        let case = cases.next().unwrap();
+        assert_eq!(case.lines().next(), Some(name));
+        assert!(case.contains("cpu=4/4/0 ceiling=4 deadline=70"));
+        assert_eq!(case.matches("Err(Exhausted)").count(), 2);
+        assert!(case.contains("AdvanceTo(70) Ok(Done) now=70"));
+        assert!(case.contains("cause=Some(Deadline)"));
+        if name == "EarlyCommit" {
+            assert!(case.contains("Commit(0) Ok(Done) now=69"));
+            assert!(case.contains("Commit(0) Err(Settled) now=70"));
+        } else {
+            assert!(case.contains("Commit(0) Err(Closing) now=70"));
+        }
+        let end = case.lines().last().unwrap();
+        assert!(end.contains(balance), "{end}");
+        assert!(end.contains(&format!("t0={decision}/1/1")), "{end}");
+        if name == "ExpiredDrain" {
+            assert!(case.contains("Finalize(1) Err(ForcedFinalizationRequired) now=72"));
+            assert!(end.contains("r1=Draining/5/2/0/1/2 cpu=4/3/1"));
+            assert!(end.contains("expired=true"));
+        } else {
+            assert!(end.contains("r1=Closed/5/0/0/0/"));
+        }
+    }
+    assert!(cases.next().is_none());
+    let verified = replay_process(&["budgets"], trace.as_bytes());
+    assert!(verified.status.success(), "{:?}", verified.stderr);
+    assert_eq!(
+        verified.stdout,
+        b"Simulated campaign replayed byte for byte\n"
+    );
+    assert!(!replay_process(&[], trace.as_bytes()).status.success());
+    let damaged = trace.replacen("deadline=70", "deadline=71", 1);
+    let refused = replay_process(&["budgets"], damaged.as_bytes());
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("budget replay diverged at line 5"));
+}
+
+#[test]
+fn replay_requires_the_selected_profile_and_exact_input() {
+    let record = fos_lab::budget_campaign("unbound").unwrap();
+    let trace = record.value();
+    let other_tree = "1234567890abcdef1234567890abcdef12345678";
+    assert!(fos_lab::replay_budgets(trace, other_tree).is_err());
+    assert!(fos_lab::budget_campaign("invalid").is_err());
+    assert!(fos_lab::replay_budgets(trace.trim_end(), "unbound").is_err());
+    assert!(fos_lab::replay_budgets(&format!("{trace}extra\n"), "unbound").is_err());
+    assert!(fos_lab::replay_budgets("spark-v1 Simulated tree=unbound\n", "unbound").is_err());
+    for (marker, forged) in [
+        ("tick: 69", "tick: 68"),
+        ("cpu=4/3/1", "cpu=4/4/0"),
+        ("cause=Some(Deadline)", "cause=Some(User)"),
+        ("expired=true", "expired=false"),
+    ] {
+        let edited = trace.replacen(marker, forged, 1);
+        assert_ne!(&edited, trace);
+        assert!(fos_lab::replay_budgets(&edited, "unbound").is_err());
+    }
+    let large = replay_process(&["budgets"], &vec![b'x'; (1 << 20) + 1]);
+    assert!(!large.status.success());
+    assert!(String::from_utf8_lossy(&large.stderr).contains("trace exceeds 1 MiB"));
+    assert!(!replay_process(&["unknown"], b"").status.success());
+}
+
 #[test]
 fn verify_full_objects_corpus() {
     let summary = fos_lab::objects::campaign(None).unwrap();
@@ -95,14 +187,7 @@ fn pipe_real_driver_output_into_a_separate_replayer() {
         .unwrap();
     assert!(run.status.success(), "{:?}", run.stderr);
     assert!(run.stdout.starts_with(b"spark-v1 Simulated"));
-    let mut replay = Command::new(env!("CARGO_BIN_EXE_spark-replay"))
-        .env("FOS_SOURCE_TREE", "unbound")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    replay.stdin.take().unwrap().write_all(&run.stdout).unwrap();
-    let verified = replay.wait_with_output().unwrap();
+    let verified = replay_process(&[], &run.stdout);
     assert!(verified.status.success());
     assert_eq!(
         verified.stdout,

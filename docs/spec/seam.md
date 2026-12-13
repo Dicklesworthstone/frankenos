@@ -26,6 +26,8 @@ Run the [object vector](nucleus-objects.md) at both 4,096 and 16,384 bytes per p
 
 Seed a widened duplicate, a second refund, a second settlement and an early Closed transition. Require the correct checker at the first corrupted boundary. Feed a valid run, a changed observation and a truncated run to the replayer. For LAB.01, the same clock vector checks monotonicity under each backend, and a compile-fail client attempts to use simulated evidence as native.
 
+The separate `budgets-v1` trace uses the virtual CPU wake ticks 69, 70 and 72. Run the vector in [the object specification](nucleus-objects.md) three times. At 69 spend (2 cost, 1 CPU) and reserve 1 cost. Commit before tick 70 in one run. In the other two, race a commit at tick 70 against the work deadline, which takes precedence. Drain and either abort or report an unfinished member at the separate cleanup cutoff of 72. Check both grants, the first cancellation cause, transferred handle access, final balances and the outstanding reservation. Replay the complete trace including observed wake ticks, clock samples and both balances. A budget trace cannot substitute for the six default schedules.
+
 ### LAB.02 execution contract
 
 At each turn release one scoped host thread for the named virtual CPU. The driver must observe its next yield or exit before releasing another. The current stack survives a yield. At the boundary advance logical time once, or to the CPU's requested wake tick if later. A script that skips an earlier ready timer, chooses a sleeping CPU while another is ready, resumes a finished CPU or ends early must fail. Missing workers must release all parked peers. Run trusted cooperative programs only.

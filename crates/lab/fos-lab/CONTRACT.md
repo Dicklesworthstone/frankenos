@@ -9,3 +9,5 @@ Each CPU checks [guard order and wait eligibility](../../../docs/spec/locking.md
 Freeze an input schedule, run each step and stop on the first contract violation. Test cancellation and cleanup as explicit operations. A fresh invocation starts from an empty world. Keep the emitted trace to replay. Simulated evidence covers selected FOS-INV-02 through -07 and -09 properties. It cannot qualify Nucleus, a backend or hardware.
 
 The service scheduler holds a pending operation until a selected lab turn. Reading a ticket consumes no virtual time. The object oracle distinguishes entry owner from object home. A transfer moves rights once and leaves the original home liable. Test both close orders. Reject a changed home, a forged read, a lost write and a successful second release of the same handle.
+
+`fos-lab budgets` records the work deadline and separate cleanup cutoff in three fixed virtual timer scenarios. The leading number is the operation index. The `now` field is the sampled virtual tick. `spark-replay budgets` reproduces the complete run and checks the caller-supplied tree label. The default replay still requires the original six schedules.

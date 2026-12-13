@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::sync::Mutex;
 
-use fos_reference::{Decision, Handle, Model, Op, Phase, ROOT, Refusal, Reply, Rights};
+use fos_reference::{Budget, Decision, Handle, Model, Op, Phase, ROOT, Refusal, Reply, Rights};
 use fos_seam::{Backend, Clock, Evidence};
 use oracle::Fault;
 
@@ -52,6 +52,7 @@ struct Driver {
     model: Model,
     clock: Time,
     trace: String,
+    record_budget: bool,
 }
 
 impl Driver {
@@ -68,6 +69,9 @@ impl Driver {
         }
         // Record model coordinates in creation order. BTreeMap slot order is stable.
         write!(self.trace, "{step} {op:?} {actual:?}").expect("string write");
+        if self.record_budget {
+            write!(self.trace, " now={}", state.now).expect("string write");
+        }
         for (i, a) in state.accounts.iter().enumerate() {
             let children: u64 = state
                 .accounts
@@ -81,6 +85,20 @@ impl Driver {
                 a.phase, a.grant.cost, a.free, children, a.escrow, a.spent
             )
             .expect("string write");
+            if self.record_budget {
+                write!(
+                    self.trace,
+                    " cpu={}/{}/{} ceiling={} deadline={} cause={:?} expired={}",
+                    a.grant.cpu,
+                    a.cpu_free,
+                    a.cpu_spent,
+                    a.grant.priority_ceiling,
+                    a.grant.deadline,
+                    a.first_cancel,
+                    a.cleanup_expired
+                )
+                .expect("string write");
+            }
         }
         for (i, t) in state.tickets.iter().enumerate() {
             write!(
@@ -132,6 +150,7 @@ fn execute(order: [Op; 3]) -> Result<String, Failure> {
         model: Model::new(12),
         clock: Time::default(),
         trace: String::new(),
+        record_budget: false,
     };
     let original = Handle {
         slot: 0,
@@ -221,12 +240,170 @@ fn execute(order: [Op; 3]) -> Result<String, Failure> {
     Ok(d.trace)
 }
 
-/// Run all seeds, retaining one full trace per distinct schedule and profile.
-/// The caller can supply a source-tree identifier for attribution, never certification.
-pub fn campaign(tree: &str) -> Result<Evidence<Simulated, String>, String> {
+fn validate_tree(tree: &str) -> Result<(), String> {
     if tree != "unbound" && (tree.len() != 40 || !tree.bytes().all(|b| b.is_ascii_hexdigit())) {
         return Err("expected a Git tree ID or unbound".into());
     }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Settlement {
+    EarlyCommit,
+    Rollback,
+    ExpiredDrain,
+}
+
+fn budget_case(case: Settlement, ticks: [u64; 4]) -> Result<String, Failure> {
+    use Op::*;
+    let [start, before, due, cutoff] = ticks;
+    let mut d = Driver {
+        model: Model::with_budget(Budget {
+            cost: 12,
+            cpu: 6,
+            priority_ceiling: 4,
+            deadline: 90,
+        }),
+        clock: Time::default(),
+        trace: String::new(),
+        record_budget: true,
+    };
+    let done = Ok(Reply::Done);
+    let request = Budget {
+        cost: 5,
+        cpu: 4,
+        priority_ceiling: 9,
+        deadline: 70,
+    };
+    let source = Handle {
+        slot: 0,
+        generation: 1,
+    };
+    let alias = Handle {
+        slot: 1,
+        generation: 1,
+    };
+    d.apply(AdvanceTo(start), done)?;
+    d.apply(CarveBudget(ROOT, request), Ok(Reply::Child(1)))?;
+    for (cost, cpu) in [(8, 1), (1, 3)] {
+        d.apply(
+            CarveBudget(
+                ROOT,
+                Budget {
+                    cost,
+                    cpu,
+                    ..request
+                },
+            ),
+            Err(Refusal::Exhausted),
+        )?;
+    }
+    d.apply(Create(1, 17), Ok(Reply::Handle(source)))?;
+    d.apply(Transfer(source, ROOT), Ok(Reply::Handle(alias)))?;
+    d.apply(AdvanceTo(before), done)?;
+    d.apply(Spend(1, 2), done)?;
+    d.apply(SpendCpu(1, 1), done)?;
+    d.apply(Reserve(1, 1), Ok(Reply::Permit(0)))?;
+    if case == Settlement::EarlyCommit {
+        d.apply(Commit(0), done)?;
+    }
+    d.apply(AdvanceTo(due), done)?;
+    let refused = if case == Settlement::EarlyCommit {
+        Refusal::Settled
+    } else {
+        Refusal::Closing
+    };
+    d.apply(Commit(0), Err(refused))?;
+    d.apply(Drain(1), done)?;
+    d.apply(Read(alias), Ok(Reply::Value(17)))?;
+    if case == Settlement::Rollback {
+        d.apply(Abort(0), done)?;
+    }
+    if case != Settlement::ExpiredDrain {
+        d.apply(Finalize(1), done)?;
+        d.apply(Close(1), done)?;
+        d.apply(Read(alias), Err(Refusal::Revoked))?;
+    }
+    d.apply(AdvanceTo(cutoff), done)?;
+    if case == Settlement::ExpiredDrain {
+        // This fixture keeps a member present through the cleanup cutoff.
+        d.apply(ExpireDrain(1), done)?;
+        d.apply(Abort(0), Err(Refusal::Closing))?;
+        d.apply(Read(alias), Err(Refusal::Closing))?;
+        d.apply(Finalize(1), Err(Refusal::ForcedFinalizationRequired))?;
+    }
+    d.apply(Release(alias), done)?;
+    let s = d.model.state();
+    let root = &s.accounts[ROOT];
+    let child = &s.accounts[1];
+    let observed = (
+        root.free,
+        root.cpu_free,
+        root.spent,
+        root.cpu_spent,
+        child.phase,
+        child.escrow,
+        s.tickets[0].decision,
+    );
+    let expected = match case {
+        Settlement::EarlyCommit => (9, 5, 3, 1, Phase::Closed, 0, Decision::Committed),
+        Settlement::Rollback => (10, 5, 2, 1, Phase::Closed, 0, Decision::Aborted),
+        Settlement::ExpiredDrain => (7, 2, 0, 0, Phase::Draining, 1, Decision::Reserved),
+    };
+    if observed != expected {
+        return Err(Failure {
+            step: d.clock.0,
+            op: Release(alias),
+            fault: Fault::Budget,
+        });
+    }
+    Ok(d.trace)
+}
+
+/// Freeze the virtual timer turns before applying any budget operations.
+pub fn budget_campaign(tree: &str) -> Result<Evidence<Simulated, String>, String> {
+    validate_tree(tree)?;
+    let turns = cpu::run(1, &[0; 4], |cpu| {
+        cpu.sleep_until(69)?;
+        cpu.sleep_until(70)?;
+        cpu.sleep_until(72)
+    })
+    .map_err(|e| format!("budget timer failed: {e:?}"))?;
+    let ticks: [u64; 4] = std::array::from_fn(|i| turns[i].tick);
+    if ticks != [0, 69, 70, 72] {
+        return Err(format!("unexpected budget ticks {ticks:?}"));
+    }
+    let mut trace = format!("budgets-v1 Simulated tree={tree}\ncpu={turns:?}\n");
+    for case in [
+        Settlement::EarlyCommit,
+        Settlement::Rollback,
+        Settlement::ExpiredDrain,
+    ] {
+        writeln!(trace, "case={case:?}").expect("string write");
+        trace.push_str(&budget_case(case, ticks).map_err(|e| format!("{case:?} {e:?}"))?);
+    }
+    Ok(simulated(trace))
+}
+
+/// Re-run the fixed timer inputs and compare every observation, including EOF.
+pub fn replay_budgets(record: &str, tree: &str) -> Result<(), String> {
+    let expected = budget_campaign(tree)?;
+    let mut actual = record.split_inclusive('\n');
+    for (i, line) in expected.value().split_inclusive('\n').enumerate() {
+        if actual.next() != Some(line) {
+            return Err(format!("budget replay diverged at line {}", i + 1));
+        }
+    }
+    if actual.next().is_some() {
+        return Err("trailing budget trace data".into());
+    }
+    Ok(())
+}
+
+/// Run all seeds, retaining one full trace per distinct schedule and profile.
+/// The caller can supply a source-tree identifier for attribution, never certification.
+pub fn campaign(tree: &str) -> Result<Evidence<Simulated, String>, String> {
+    validate_tree(tree)?;
     let mut output = format!("spark-v1 Simulated tree={tree}\n");
     for page in [4096, 16384] {
         let mut seen = BTreeSet::new();
@@ -258,10 +435,8 @@ pub fn replay(record: &str, expected_tree: &str) -> Result<(), String> {
     use Op::{Cancel, Commit, Drain};
     let mut lines = record.split_inclusive('\n').enumerate();
     let header = format!("spark-v1 Simulated tree={expected_tree}\n");
-    if (expected_tree != "unbound"
-        && (expected_tree.len() != 40 || !expected_tree.bytes().all(|b| b.is_ascii_hexdigit())))
-        || lines.next() != Some((0, header.as_str()))
-    {
+    validate_tree(expected_tree)?;
+    if lines.next() != Some((0, header.as_str())) {
         return Err("wrong tree or missing spark-v1 header".into());
     }
     let legal = [

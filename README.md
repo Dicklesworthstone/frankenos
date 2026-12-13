@@ -588,6 +588,13 @@ cargo run --quiet --locked --offline -p fos-lab --bin fos-lab |
   cargo run --quiet --locked --offline -p fos-lab --bin spark-replay
 ```
 
+To see what happens when a deadline falls between reservation and commit, run the budget experiment. The helper gets 5 cost units and 4 CPU units. Its priority request of 9 is capped at 4. A commit at tick 69 stands. At tick 70 the work deadline wins, and the helper can still roll back. If cleanup expires at tick 72 with a member still present, the trace retains the outstanding reservation in Draining. Forced termination requires the future kernel.
+
+```sh
+cargo run --quiet --locked --offline -p fos-lab -- budgets |
+  cargo run --quiet --locked --offline -p fos-lab --bin spark-replay -- budgets
+```
+
 The [lab contract](docs/spec/seam.md) describes the negative checks, including a deliberately lost wake-up and corrupted budget records. The [reference model](docs/spec/nucleus-objects.md) uses abstract costs and simulated handles. Page sizes are profile labels here. The experiment exercises no page tables, hardware or Nucleus implementation.
 
 ### Compare the lab with a real host

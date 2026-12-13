@@ -105,6 +105,97 @@ fn control(m: &mut Model, op: Op, fault: Fault, corrupt: impl FnOnce(&mut State)
 }
 
 #[test]
+fn finalizing_owner_cannot_release_but_foreign_owner_can() {
+    use fos_reference::Refusal::{Closing, Stale};
+    let mut m = Model::new(1);
+    observed(&mut m, Op::Carve(0, 1), Ok(Reply::Child(1)));
+    let owned = fos_reference::Handle {
+        slot: 0,
+        generation: 1,
+    };
+    let copy = fos_reference::Handle {
+        slot: 1,
+        generation: 1,
+    };
+    let foreign = fos_reference::Handle {
+        slot: 2,
+        generation: 1,
+    };
+    observed(&mut m, Op::Create(1, 4), Ok(Reply::Handle(owned)));
+    observed(
+        &mut m,
+        Op::Duplicate(owned, Rights::ALL),
+        Ok(Reply::Handle(copy)),
+    );
+    observed(&mut m, Op::Transfer(copy, 0), Ok(Reply::Handle(foreign)));
+    for op in [Op::Cancel(1), Op::Drain(1), Op::Finalize(1)] {
+        observed(&mut m, op, Ok(Reply::Done));
+    }
+    let mut early = m.state().clone();
+    early.entries.remove(&owned.slot);
+    assert_eq!(
+        check(m.state(), Op::Release(owned), Ok(Reply::Done), &early),
+        Err(Fault::Phase)
+    );
+    observed(&mut m, Op::Release(owned), Err(Closing));
+    observed(&mut m, Op::Release(foreign), Ok(Reply::Done));
+    observed(&mut m, Op::Close(1), Ok(Reply::Done));
+    observed(&mut m, Op::Release(owned), Err(Stale));
+}
+
+#[test]
+fn deadline_oracle_rejects_clock_drift_and_wrong_subtree() {
+    use fos_reference::{CancelKind, Refusal};
+    let mut m = Model::new(2);
+    let timed = Budget {
+        deadline: 9,
+        ..Budget::cost(1)
+    };
+    observed(&mut m, Op::CarveBudget(0, timed), Ok(Reply::Child(1)));
+    observed(&mut m, Op::Carve(1, 1), Ok(Reply::Child(2)));
+    control(&mut m, Op::AdvanceTo(8), Fault::Clock, |s| s.now = 9);
+    control(&mut m, Op::Reserve(2, 1), Fault::Clock, |s| s.now = 7);
+    let before = m.state().clone();
+    let op = Op::AdvanceTo(9);
+    let reply = m.step(op);
+    assert_eq!(reply, Ok(Reply::Done));
+    assert_eq!(check(&before, op, reply, m.state()), Ok(()));
+    for id in [0, 1, 2] {
+        let mut bad = m.state().clone();
+        if id == 0 {
+            bad.accounts[id].phase = Phase::Closing;
+            bad.accounts[id].first_cancel = Some(CancelKind::Deadline);
+        } else {
+            bad.accounts[id] = before.accounts[id].clone();
+        }
+        assert_eq!(check(&before, op, reply, &bad), Err(Fault::Phase));
+    }
+    observed(&mut m, Op::AdvanceTo(8), Err(Refusal::ClockRegression));
+    observed(
+        &mut m,
+        Op::CarveBudget(0, timed),
+        Err(Refusal::DeadlineElapsed),
+    );
+    observed(&mut m, Op::Commit(0), Err(Refusal::Closing));
+    control(&mut m, Op::Drain(2), Fault::Phase, |s| {
+        s.accounts[2].first_cancel = Some(CancelKind::User)
+    });
+    observed(&mut m, Op::ExpireDrain(2), Ok(Reply::Done));
+    observed(&mut m, Op::Abort(0), Err(Refusal::Closing));
+    observed(&mut m, Op::AdvanceTo(u64::MAX), Ok(Reply::Done));
+    observed(
+        &mut m,
+        Op::Finalize(2),
+        Err(Refusal::ForcedFinalizationRequired),
+    );
+    let mut root = Model::new(0);
+    for op in [Op::AdvanceTo(u64::MAX), Op::Drain(0), Op::Finalize(0)] {
+        observed(&mut root, op, Ok(Reply::Done));
+    }
+    observed(&mut root, Op::Close(0), Err(Refusal::Denied));
+}
+
+#[test]
 fn reject_priority_gain_late_deadline_and_balanced_cpu_mischarges() {
     use fos_reference::Refusal::Exhausted;
     let root = Budget {

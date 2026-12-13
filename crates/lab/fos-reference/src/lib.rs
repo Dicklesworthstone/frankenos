@@ -17,6 +17,14 @@ pub enum Phase {
     Closed,
 }
 
+/// First request only. Later requests cannot restart a drain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CancelKind {
+    User,
+    ParentCancelled,
+    Deadline,
+}
+
 /// Consumables and ordering attributes at region open (§7.5). The deadline
 /// is absolute in model ticks, independent of the user cleanup allowance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +50,7 @@ impl Budget {
 pub struct Account {
     pub parent: Option<Region>,
     pub phase: Phase,
+    pub first_cancel: Option<CancelKind>,
     pub cleanup_expired: bool,
     pub grant: Budget,
     pub free: u64,
@@ -56,6 +65,7 @@ impl Account {
         Self {
             parent,
             phase: Phase::Open,
+            first_cancel: None,
             cleanup_expired: false,
             grant,
             free: grant.cost,
@@ -64,6 +74,21 @@ impl Account {
             cpu_free: grant.cpu,
             cpu_spent: 0,
         }
+    }
+
+    fn request_cancel(&mut self, kind: CancelKind) {
+        if self.phase == Phase::Open {
+            self.phase = Phase::Closing;
+            self.first_cancel = Some(kind);
+        }
+    }
+
+    fn debit(&mut self, cost: u64, cpu: u64) -> Result<(), Refusal> {
+        // Publish neither balance until the entire request fits.
+        let free = self.free.checked_sub(cost).ok_or(Refusal::Exhausted)?;
+        let cpu_free = self.cpu_free.checked_sub(cpu).ok_or(Refusal::Exhausted)?;
+        (self.free, self.cpu_free) = (free, cpu_free);
+        Ok(())
     }
 }
 
@@ -125,6 +150,7 @@ pub struct Object {
 /// Closed accounts and terminal tickets are retained for inspection, never reused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct State {
+    pub now: u64,
     pub accounts: Vec<Account>,
     pub tickets: Vec<Reservation>,
     pub entries: BTreeMap<usize, Entry>,
@@ -134,6 +160,8 @@ pub struct State {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
+    /// Sample the trusted driver's virtual clock before work at this tick.
+    AdvanceTo(u64),
     /// Cost-only input for the objects-v1 trace.
     Carve(Region, u64),
     CarveBudget(Region, Budget),
@@ -169,6 +197,8 @@ pub enum Reply {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
     Exhausted,
+    DeadlineElapsed,
+    ClockRegression,
     Closing,
     Busy,
     ForcedFinalizationRequired,
@@ -189,8 +219,13 @@ impl Model {
     }
 
     pub fn with_budget(grant: Budget) -> Self {
+        let mut root = Account::new(None, grant);
+        if grant.deadline == 0 {
+            root.request_cancel(CancelKind::Deadline);
+        }
         Self(State {
-            accounts: vec![Account::new(None, grant)],
+            now: 0,
+            accounts: vec![root],
             tickets: Vec::new(),
             entries: BTreeMap::new(),
             generations: Vec::new(),
@@ -213,21 +248,20 @@ impl Model {
         Ok(())
     }
 
-    fn debit(&mut self, id: Region, cost: u64, cpu: u64) -> Result<(), Refusal> {
+    fn payer(&mut self, id: Region) -> Result<&mut Account, Refusal> {
         self.open(id)?;
-        let a = &mut self.0.accounts[id];
-        // Publish neither balance until the entire request fits.
-        let free = a.free.checked_sub(cost).ok_or(Refusal::Exhausted)?;
-        let cpu_free = a.cpu_free.checked_sub(cpu).ok_or(Refusal::Exhausted)?;
-        (a.free, a.cpu_free) = (free, cpu_free);
-        Ok(())
+        Ok(&mut self.0.accounts[id])
     }
 
     fn carve(&mut self, parent: Region, mut grant: Budget) -> Result<Reply, Refusal> {
-        self.debit(parent, grant.cost, grant.cpu)?;
-        let limit = self.0.accounts[parent].grant;
-        grant.priority_ceiling = grant.priority_ceiling.min(limit.priority_ceiling);
-        grant.deadline = grant.deadline.min(limit.deadline);
+        let now = self.0.now;
+        let payer = self.payer(parent)?;
+        grant.priority_ceiling = grant.priority_ceiling.min(payer.grant.priority_ceiling);
+        grant.deadline = grant.deadline.min(payer.grant.deadline);
+        if grant.deadline <= now {
+            return Err(Refusal::DeadlineElapsed);
+        }
+        payer.debit(grant.cost, grant.cpu)?;
         let id = self.0.accounts.len();
         self.0.accounts.push(Account::new(Some(parent), grant));
         Ok(Reply::Child(id))
@@ -315,13 +349,12 @@ impl Model {
         self.open(id)?;
         // Allocation order is topological. A child opened under a closing parent
         // is impossible, so one forward pass propagates the entire request.
-        self.0.accounts[id].phase = Phase::Closing;
+        self.0.accounts[id].request_cancel(CancelKind::User);
         for child in id + 1..self.0.accounts.len() {
             if let Some(p) = self.0.accounts[child].parent
                 && self.0.accounts[p].phase != Phase::Open
-                && self.0.accounts[child].phase == Phase::Open
             {
-                self.0.accounts[child].phase = Phase::Closing;
+                self.0.accounts[child].request_cancel(CancelKind::ParentCancelled);
             }
         }
         Ok(())
@@ -381,19 +414,34 @@ impl Model {
 
     pub fn step(&mut self, op: Op) -> Result<Reply, Refusal> {
         match op {
+            Op::AdvanceTo(now) => {
+                if now < self.0.now {
+                    return Err(Refusal::ClockRegression);
+                }
+                self.0.now = now;
+                // Each effective deadline already includes every ancestor.
+                for a in &mut self.0.accounts {
+                    if a.grant.deadline <= now {
+                        a.request_cancel(CancelKind::Deadline);
+                    }
+                }
+            }
             Op::Carve(parent, cost) => return self.carve(parent, Budget::cost(cost)),
             Op::CarveBudget(parent, grant) => return self.carve(parent, grant),
             Op::Spend(id, amount) => {
-                self.debit(id, amount, 0)?;
-                self.0.accounts[id].spent += amount;
+                let payer = self.payer(id)?;
+                payer.debit(amount, 0)?;
+                payer.spent += amount;
             }
             Op::SpendCpu(id, amount) => {
-                self.debit(id, 0, amount)?;
-                self.0.accounts[id].cpu_spent += amount;
+                let payer = self.payer(id)?;
+                payer.debit(0, amount)?;
+                payer.cpu_spent += amount;
             }
             Op::Reserve(owner, amount) => {
-                self.debit(owner, amount, 0)?;
-                self.0.accounts[owner].escrow += amount;
+                let payer = self.payer(owner)?;
+                payer.debit(amount, 0)?;
+                payer.escrow += amount;
                 let id = self.0.tickets.len();
                 self.0.tickets.push(Reservation {
                     owner,
@@ -439,8 +487,9 @@ impl Model {
                 self.0.objects[e.object].revoked = true;
             }
             Op::Release(h) => {
-                let owner = self.lookup(h)?.owner;
-                if self.account(owner)?.cleanup_expired {
+                let owner = self.account(self.lookup(h)?.owner)?;
+                if owner.cleanup_expired || matches!(owner.phase, Phase::Finalizing | Phase::Closed)
+                {
                     return Err(Refusal::Closing);
                 }
                 self.0.entries.remove(&h.slot);

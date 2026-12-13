@@ -2,14 +2,15 @@
 
 ## Scope
 
-The first LAB.11 reference scenario exercises §§7.1–7.5 and 33.2 for a single simulated process with nested regions, consumable cost and normalized CPU units. CPU cleanup is separately funded. A trusted driver chooses the current region and supplies expiry events. The model does not implement the kernel, foreign guests, DMA, forced finalization, selective revocation, a deadline timer or a memory allocator.
+The first LAB.11 reference scenario exercises §§7.1–7.5 and 33.2 for a single simulated process with nested regions, consumable cost and normalized CPU units. CPU cleanup is separately funded. A trusted driver supplies virtual time and reports cleanup expiry. The model does not implement the kernel, foreign guests, DMA, forced finalization, selective revocation, hardware timers or a memory allocator.
 
 ## Objects and transitions
 
 * Open a child by moving both consumable grants out of the parent's free balances in one transition. Refuse the entire carve if either dimension is short. A cost-only carve requests zero CPU and inherits both attributes. Take the earlier deadline and lower priority ceiling at each edge (DEC-34, DEC-51). Only cost has reservation escrow here. Both grants stay in the parent's child totals until retirement. The root cannot retire in this scenario.
+* Start at tick zero. `AdvanceTo` accepts equal or later absolute ticks. Before any work at that tick, move each still-open region whose effective deadline has arrived to Closing with first cause Deadline (§7.5). This includes inherited deadlines, the last representable tick and a root initially due at zero. Never reset an earlier cancellation, change a settled result or spend cleanup grace by advancing the work clock. Reject an already-due child before debiting its parent. An explicit cancel records User for the target and ParentCancelled for still-open descendants. Only the first cause is modeled.
 * Each live slot holds its owner, generation, object and rights. A duplicate requires DUPLICATE and gets the intersection with the request. Reuse advances the generation. Retire an exhausted slot. A write requires WRITE. Whole-object revocation invalidates all aliases, while closing one entry leaves siblings intact.
 * Transfer requires TRANSFER and an open destination. Move the entry atomically, invalidate its source identity, preserve rights and object identity, and leave the object's home unchanged (DEC-52). Closing the receiver retires its entries. Closing the home revokes surviving foreign aliases. A revoked entry can still be released.
-* In Draining allow cleanup reads, writes and revocation through existing rights on the model's local value cells. Block fresh authority, reservations, transfers and commits. This models the admitted cleanup subset only. No additional external effects are authorized. Finalizing fences access even from another region.
+* In Draining allow cleanup reads, writes and revocation through existing rights on the model's local value cells. Block fresh authority, reservations, transfers and commits. This models the admitted cleanup subset only. No additional external effects are authorized. Finalizing fences access even from another region. Once the entry owner reaches Finalizing, only Close can retire its remaining entries. A separate active owner can still discard its own entry after the home finalizes.
 * Reserving an operation moves free cost to escrow. A successful commit spends it. An abort returns it. Keep the terminal record for duplicate detection. In this scenario a user reservation has no external effect before commit.
 * Cancellation moves Open to Closing and propagates to descendants. Notification completes at Draining. Commit cannot win after cancellation in this scenario. Abort remains available. Finalizing requires all children closed and user reservations resolved. Release owned handles and objects, transfer only the unused balance back, add spend once and leave a Closed tombstone. Count tombstones separately from live members.
 * The driver sends `ExpireDrain` when user cleanup runs out with a member still present. Latch expiry once in Draining. Fence the member's access, release and rollback, and access through foreign aliases of its home objects. Another owner may still discard its own alias. Finalization now reports `ForcedFinalizationRequired`. Preserve the outstanding work and all balances at this G0 boundary. G1 NUC.20 must separately demonstrate forced retirement.
@@ -24,7 +25,7 @@ Check FOS-INV-02 through FOS-INV-07 on each trace prefix. A live region's grant 
 
 ## Failures
 
-Distinguish a stale slot, revoked object, missing right, exhausted budget, closing region, busy finalization and duplicate settlement. Refuse a premature finalizer without changing its input. Explicit user exit with a live reservation requires the leak scenario of §7.4 before kernel qualification. A close request alone is not user exit.
+Distinguish a stale slot, revoked object, missing right, exhausted budget, elapsed deadline, backwards tick, closing region, busy finalization and duplicate settlement. Refuse a premature finalizer without changing its input. Explicit user exit with a live reservation requires the leak scenario of §7.4 before kernel qualification. A close request alone is not user exit.
 
 ## Nerve interface
 

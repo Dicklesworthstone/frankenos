@@ -16,12 +16,12 @@ PASS, FAIL, MISSING = "passed", "failed", "did not run"
 # Target -> (source, minimum tests, embedding). Empty bin harnesses earn no credit.
 TARGETS = {
     "fos-lab": ("lab/fos-lab/src/lib.rs", 1, "Simulated"),
-    "controls": ("lab/fos-lab/tests/controls.rs", 13, "Simulated"),
+    "controls": ("lab/fos-lab/tests/controls.rs", 15, "Simulated"),
     "cpu": ("lab/fos-lab/tests/cpu.rs", 6, "Simulated"),
     "locking": ("lab/fos-lab/tests/locking.rs", 6, "Simulated"),
-    "replay": ("lab/fos-lab/tests/replay.rs", 5, "Simulated"),
+    "replay": ("lab/fos-lab/tests/replay.rs", 7, "Simulated"),
     "fos-reference": ("lab/fos-reference/src/lib.rs", 1, "Simulated"),
-    "lifetime": ("lab/fos-reference/tests/lifetime.rs", 7, "Simulated"),
+    "lifetime": ("lab/fos-reference/tests/lifetime.rs", 9, "Simulated"),
     "fos-seam": ("lab/fos-seam/src/lib.rs", 2, "Contract"),
     "services": ("lab/fos-seam-hosted/tests/services.rs", 8, "Hosted+Simulated"),
     "Evidence": ("lab/fos-seam/src/lib.rs", 2, "CompileFail"),
@@ -68,6 +68,8 @@ CASES = {
     "graft": ["proc_status", "proc_limits", "proc_statm", "proc_uid_map"],
     "fos-lab": ["tests::simulated_clock_follows_the_shared_contract"],
     "controls": [
+        "finalizing_owner_cannot_release_but_foreign_owner_can",
+        "deadline_oracle_rejects_clock_drift_and_wrong_subtree",
         "reject_priority_gain_late_deadline_and_balanced_cpu_mischarges",
         "expired_owner_or_home_fences_access_without_implying_quiescence",
         "transferred_alias_follows_home_revocation_but_receiver_owns_entry",
@@ -99,6 +101,8 @@ CASES = {
         "leaked_guards_stop_at_the_first_return_boundary",
     ],
     "replay": [
+        "budget_deadlines_and_cleanup_replay_across_processes",
+        "replay_requires_the_selected_profile_and_exact_input",
         "verify_full_objects_corpus",
         "replay_object_schedule_by_seed_in_a_fresh_process",
         "both_profiles_exercise_all_orders_and_replay_identically",
@@ -107,6 +111,8 @@ CASES = {
     ],
     "fos-reference": ["tests::retire_the_last_generation_instead_of_wrapping_the_slot"],
     "lifetime": [
+        "deadline_cancels_only_due_work_and_preserves_first_causes",
+        "clock_boundaries_never_open_expired_work_or_wrap",
         "vector_carve_is_atomic_and_returns_only_unused_units",
         "nested_carves_cannot_restore_an_ancestor_ceiling_or_deadline",
         "expired_drain_never_fabricates_settlement_or_retirement",

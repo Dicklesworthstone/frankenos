@@ -1,4 +1,6 @@
-use fos_reference::{Budget, Decision, Handle, Model, Op::*, Phase, ROOT, Refusal, Reply, Rights};
+use fos_reference::{
+    Budget, CancelKind, Decision, Handle, Model, Op::*, Phase, ROOT, Refusal, Reply, Rights,
+};
 
 fn rejected(world: &mut Model, op: fos_reference::Op, reason: Refusal) {
     let before = world.state().clone();
@@ -11,6 +13,73 @@ fn handle(result: Result<Reply, Refusal>) -> Handle {
         Ok(Reply::Handle(h)) => h,
         other => panic!("expected handle, got {other:?}"),
     }
+}
+
+#[test]
+fn deadline_cancels_only_due_work_and_preserves_first_causes() {
+    let mut m = Model::new(12);
+    let grant = Budget {
+        deadline: 8,
+        ..Budget::cost(6)
+    };
+    assert_eq!(m.step(CarveBudget(ROOT, grant)), Ok(Reply::Child(1)));
+    assert_eq!(m.step(Carve(1, 3)), Ok(Reply::Child(2)));
+    assert_eq!(m.step(Carve(ROOT, 6)), Ok(Reply::Child(3)));
+    assert_eq!(m.step(Carve(1, 0)), Ok(Reply::Child(4)));
+    assert_eq!(m.step(Carve(4, 0)), Ok(Reply::Child(5)));
+    assert_eq!(m.step(AdvanceTo(7)), Ok(Reply::Done));
+    assert_eq!(m.step(Reserve(2, 2)), Ok(Reply::Permit(0)));
+    assert_eq!(m.step(Cancel(4)), Ok(Reply::Done));
+    assert_eq!(m.step(Drain(4)), Ok(Reply::Done));
+    assert_eq!(m.step(AdvanceTo(8)), Ok(Reply::Done));
+    for id in [1, 2] {
+        let a = &m.state().accounts[id];
+        assert_eq!(
+            (a.phase, a.first_cancel),
+            (Phase::Closing, Some(CancelKind::Deadline))
+        );
+    }
+    assert_eq!(m.state().accounts[4].phase, Phase::Draining);
+    assert_eq!(m.state().accounts[4].first_cancel, Some(CancelKind::User));
+    assert_eq!(
+        m.state().accounts[5].first_cancel,
+        Some(CancelKind::ParentCancelled)
+    );
+    rejected(&mut m, Commit(0), Refusal::Closing);
+    rejected(&mut m, CarveBudget(1, grant), Refusal::Closing);
+    rejected(&mut m, CarveBudget(3, grant), Refusal::DeadlineElapsed);
+    rejected(&mut m, AdvanceTo(7), Refusal::ClockRegression);
+    assert_eq!(m.step(Spend(3, 6)), Ok(Reply::Done));
+    assert_eq!(m.step(Drain(2)), Ok(Reply::Done));
+    assert_eq!(m.step(AdvanceTo(40)), Ok(Reply::Done));
+    assert_eq!(m.step(Abort(0)), Ok(Reply::Done));
+    let stable = m.state().clone();
+    assert_eq!(m.step(AdvanceTo(40)), Ok(Reply::Done));
+    assert_eq!(m.state(), &stable);
+}
+
+#[test]
+fn clock_boundaries_never_open_expired_work_or_wrap() {
+    let mut zero = Model::with_budget(Budget {
+        deadline: 0,
+        ..Budget::cost(1)
+    });
+    assert_eq!(
+        zero.state().accounts[ROOT].first_cancel,
+        Some(CancelKind::Deadline)
+    );
+    rejected(&mut zero, Spend(ROOT, 1), Refusal::Closing);
+    let mut m = Model::new(1);
+    assert_eq!(m.step(AdvanceTo(u64::MAX - 1)), Ok(Reply::Done));
+    assert_eq!(m.step(Carve(ROOT, 1)), Ok(Reply::Child(1)));
+    assert_eq!(m.step(AdvanceTo(u64::MAX)), Ok(Reply::Done));
+    rejected(&mut m, AdvanceTo(0), Refusal::ClockRegression);
+    rejected(&mut m, Reserve(1, 1), Refusal::Closing);
+    for op in [Drain(ROOT), Drain(1), Finalize(1), Close(1), Finalize(ROOT)] {
+        assert_eq!(m.step(op), Ok(Reply::Done));
+    }
+    rejected(&mut m, Close(ROOT), Refusal::Denied);
+    assert_eq!(m.state().accounts[ROOT].free, 1);
 }
 
 #[test]
