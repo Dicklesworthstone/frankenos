@@ -35,7 +35,7 @@ STATUS_SUMMARY = (
 DNR_RE = re.compile(r"^<!--\s*DO-NOT-RETRY:\s*([A-Z0-9-]+)\s*\|\s*([^|]+?)\s*\|\s*([^>]+?)\s*-->$", re.M)
 # Scan the entire README. Only registered thresholds outside Status can be targets.
 MEASURED_PERF_RE = re.compile(
-    r"\b\d+(?:\.\d+)?\s*(?:ms|us|µs|ns|ops/s|GB/s|MB/s|IOPS|x\s+faster)\b",
+    r"\b\d+(?:\.\d+)?\s*(?:ms|us|µs|ns|ops/s|GB/s|MB/s|IOPS|x(?:\s+faster)?)\b",
     re.IGNORECASE,
 )
 
@@ -287,7 +287,15 @@ def check_readme_status(readme_path: Path, claims: list[dict], targets: list[dic
         return re.search(r"(?<![\w-])" + re.escape(token) + r"(?![\w-])", line)
 
     def quantities(line):
-        return [re.sub(r"\s+", "", value) for value in MEASURED_PERF_RE.findall(line)]
+        # A bare measurement or a reversed inequality cannot borrow a target's ID.
+        values = []
+        for amount in MEASURED_PERF_RE.finditer(line):
+            match = re.search(r"(?<![<>=])([<>]=?|\bbelow|\babove|≤|≥)\s*$",
+                              line[:amount.start()], re.IGNORECASE)
+            op = match[1].lower() if match else None
+            op = {"below": "<", "above": ">", "≤": "<=", "≥": ">="}.get(op, op)
+            values.append((op, re.sub(r"\s+", "", amount[0])))
+        return values
 
     for line in text.splitlines():
         amounts = quantities(line)
@@ -295,7 +303,7 @@ def check_readme_status(readme_path: Path, claims: list[dict], targets: list[dic
             continue
         if "[TARGET]" in line and line not in status_section:
             ids = re.findall(r"(?<![\w-])TGT-[\w-]+", line)
-            if (ids and len(ids) == len(set(ids))
+            if (ids and len(ids) == len(set(ids)) and all(op for op, _ in amounts)
                     and all(t in registered and cited(line, registered[t]["gate"]) for t in ids)
                     and amounts == [q for t in ids for q in quantities(registered[t]["label"])]):
                 continue

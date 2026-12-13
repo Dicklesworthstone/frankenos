@@ -23,7 +23,7 @@ TARGETS = {
     "fos-reference": ("lab/fos-reference/src/lib.rs", 1, "Simulated"),
     "lifetime": ("lab/fos-reference/tests/lifetime.rs", 11, "Simulated"),
     "fos-seam": ("lab/fos-seam/src/lib.rs", 3, "Contract"),
-    "services": ("lab/fos-seam-hosted/tests/services.rs", 10, "Hosted+Simulated"),
+    "services": ("lab/fos-seam-hosted/tests/services.rs", 11, "Hosted+Simulated"),
     "Evidence": ("lab/fos-seam/src/lib.rs", 7, "CompileFail"),
     "Hosted": ("lab/fos-seam-hosted/src/lib.rs", 4, "CompileFail"),
     "registry-check": ("tools/registry-check/src/tests.rs", 19, "Static"),
@@ -33,7 +33,7 @@ TARGETS = {
 LIBRARIES = {name for name, (path, _, kind) in TARGETS.items()
              if "/src/" in path and kind != "CompileFail"}
 PYTHON_SUITES = {
-    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 28),
+    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 29),
     "security-spec": ("scripts/test_security_spec.py", "SecuritySpec", 5),
     "graft-spec": ("scripts/test_graft_spec.py", "GraftSpec", 4),
     "spec-template": ("scripts/test_spec_template.py", "SpecTemplate", 16),
@@ -219,6 +219,7 @@ CASES = {
         "host_poll_is_pending_until_a_real_reply_arrives",
         "cleanup_probe_detects_a_surviving_socket_copy",
         "queued_datagram_cannot_acknowledge_a_new_request",
+        "lost_reply_after_dispatch_is_unknown_and_consumes_the_endpoint",
         "simulated_six_families_and_crash",
         "simulated_entropy_replays_across_chunk_boundaries_and_refusals",
         "simulated_reply_loss_consumes_the_endpoint",
@@ -383,7 +384,8 @@ def verify_source(log, command, expected):
             and receipt["command_exit_code"] == 0, "wrong worker subject")
     workers = re.findall(r"(?m)^\[RCH\] remote (\S+) \([\d.]+s\)$", log)
     require(workers == [receipt["worker_id"]], "remote worker mismatch")
-    cargo = " ".join(command[command.index("--") + 1:])
+    # RCH shell-quotes assignments, including the zigbuild --config value.
+    cargo = " ".join(f"'{arg}'" if "=" in arg else arg for arg in command[command.index("--") + 1:])
     require(receipt["command_sha256"] == hashlib.sha256(cargo.encode()).hexdigest(),
             "foreign Cargo command")
     root = receipt["roots"][0]
@@ -424,37 +426,52 @@ def seam_vectors(log):
     return PASS if rows == exact else MISSING
 
 
-def service_vectors(log, platform):
-    """Separate both origins even though libtest runs them in one executable."""
+def service_steps():
     families = dict(clock="monotone", entropy="filled", storage="eof",
                     network="roundtrip", process="exited", ipc="consumed")
     wanted = {(origin, case): [state] for origin in ("Hosted", "Simulated")
               for case, state in families.items()}
     wanted["Hosted", "storage"].append("reopened")
     wanted["Hosted", "queued"] = ["released", "released"]
+    wanted["Hosted", "probe"] = ["retained", "released", "extra_request", "extra_request"]
+    wanted["Hosted", "lost_reply"] = ["unknown", "consumed"]
     for case, state in (("cancel_before", "cancelled"), ("cancel_after", "reply"),
                         ("reply_first", "reply"), ("cancel_malformed", "unknown")):
         wanted["Hosted", case] = ["pending", state, "released"]
-    seen = {key: [] for key in wanted}
-    incomplete = False
+    return {(origin, case, i): state for (origin, case), states in wanted.items()
+            for i, state in enumerate(states)}
+
+
+def service_observations(log, platform):
+    """Separate both origins even though libtest runs them in one executable."""
+    wanted, seen, status = service_steps(), {}, PASS
     for line in log.splitlines():
         if not line.startswith("row=service "):
             continue
         row = re.fullmatch(r"row=service os=(\w+) origin=(\w+) case=(\w+) step=(\d+) "
                            r"expected=(\w+) observed=(\w+)", line)
         if not row or row[1] != platform:
-            incomplete = True
+            if status != FAIL:
+                status = MISSING
             continue
-        key = row[2], row[3]
         step = int(row[4])
-        if (key not in wanted or step >= len(wanted[key]) or step in seen[key]
-                or row[5] != wanted[key][step] or row[6] != row[5]):
-            return FAIL
-        seen[key].append(step)
-    # Tests may finish in either order. Steps within a case may not.
-    if incomplete or any(seen[k] != list(range(len(v))) for k, v in wanted.items()):
-        return MISSING
-    return PASS
+        key = row[2], row[3], step
+        if key not in wanted or key in seen:
+            status = FAIL
+            continue
+        # Tests may finish in either order. Steps within a case may not.
+        if step and (row[2], row[3], step - 1) not in seen and status != FAIL:
+            status = MISSING
+        seen[key] = row[6]
+        if row[5] != wanted[key] or row[6] != wanted[key]:
+            status = FAIL
+    if status == PASS and seen.keys() != wanted.keys():
+        status = MISSING
+    return status, seen
+
+
+def service_vectors(log, platform):
+    return service_observations(log, platform)[0]
 
 
 # This inventory is independent of the producer and the candidate registries.
@@ -568,7 +585,7 @@ def gov02_vectors(log, base, staged, interrupted=False):
     return PASS if complete else MISSING
 
 
-def tests(log, rc, fixtures, harnesses, base=None, staged=False):
+def tests(log, rc, fixtures, harnesses, base=None, staged=False, *, service_os="linux"):
     # Cargo runs the harnesses serially but RCH multiplexes two streams.
     # Pair stderr banners with stdout result blocks by ordinal, never proximity.
     banners = []
@@ -578,7 +595,10 @@ def tests(log, rc, fixtures, harnesses, base=None, staged=False):
     failed = rc == 101
     for raw in log.splitlines():
         line = raw.strip()
-        if line.startswith("Doc-tests "):
+        if service_os == "macos" and re.fullmatch(
+                r"row=exec os=macos arch=arm64 target=services sha256=[a-f0-9]{64}", line):
+            banners.append("direct services")
+        elif line.startswith("Doc-tests "):
             banners.append(line)
         elif line.startswith("Running "):
             match = re.fullmatch(r"Running (.+) \(.*/([\w-]+)-[0-9a-f]+\)", line)
@@ -627,7 +647,7 @@ def tests(log, rc, fixtures, harnesses, base=None, staged=False):
     # A completed counterexample survives a later interruption. Individual
     # rows can never upgrade a missing or failed Cargo harness to a pass.
     for name, check in (
-        ("services", lambda: service_vectors(log, "linux")),
+        ("services", lambda: service_vectors(log, service_os)),
         ("fos-seam", lambda: seam_vectors(log)),
         ("gov02_e2e", lambda: gov02_vectors(log, base, staged, interrupted=rc is None)),
     ):
@@ -824,6 +844,20 @@ def execute(manifest, paths, *, timeout=600):
     return dict(manifest=manifest, receipts=records)
 
 
+def remote_cargo(args):
+    paths = [p for p in git("diff", "--no-renames", "--name-only", "-z",
+                            args.base, args.tree).split("\0") if p]
+    require(args.mode == "staged" or not paths, "unexpected committed overlay")
+    remote = ["rch", "exec", "--require-remote", "--base", args.base,
+              "--clean-overlay", "--source-content-receipt"]
+    if not paths:
+        remote.append("--no-overlay")
+    for path in paths:
+        remote.extend(["--overlay-path", path])
+    remote.extend(["--", "cargo"])
+    return remote, paths
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("base")
@@ -832,16 +866,7 @@ def main():
     parser.add_argument("--verify", type=Path)
     args = parser.parse_args()
     staged = args.mode == "staged"
-    paths = [p for p in git("diff", "--no-renames", "--name-only", "-z",
-                            args.base, args.tree).split("\0") if p]
-    require(staged or not paths, "unexpected committed overlay")
-    remote = ["rch", "exec", "--require-remote", "--base", args.base,
-              "--clean-overlay", "--source-content-receipt"]
-    if not paths:
-        remote.append("--no-overlay")
-    for path in paths:
-        remote.extend(["--overlay-path", path])
-    remote.extend(["--", "cargo"])
+    remote, paths = remote_cargo(args)
     flags = ["--workspace", "--locked", "--offline", "-j", "2"]
     commands = {
         **{name: ["python3", "-B", path, "-v"] for name, (path, _, _) in PYTHON_SUITES.items()},

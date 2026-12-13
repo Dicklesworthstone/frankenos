@@ -171,10 +171,29 @@ fn socket_open(id: &std::path::Path) -> bool {
 
 fn peer_state(peer: &UnixDatagram) -> &'static str {
     peer.set_nonblocking(true).unwrap();
-    match peer.recv(&mut [0; 17]) {
+    let mut received = peer.recv(&mut [0; 17]);
+    // Darwin reports a pending reset on close. Consuming it is not proof
+    // of an empty queue, nor is a failed send alone proof of teardown.
+    if cfg!(target_os = "macos")
+        && received
+            .as_ref()
+            .is_err_and(|e| e.kind() == ErrorKind::ConnectionReset)
+    {
+        received = peer.recv(&mut [0; 17]);
+    }
+    match received {
         Ok(_) => return "extra_request",
         Err(e) if e.kind() == ErrorKind::WouldBlock => {}
         Err(_) => return "receive_error",
+    }
+    // On Darwin send can return EDESTADDRREQ after disconnect. Use the
+    // portable getpeername result to distinguish that from a full queue.
+    if cfg!(target_os = "macos") {
+        return match (peer.peer_addr(), peer.send(&REPLY)) {
+            (_, Ok(_)) => "retained",
+            (Err(e), Err(_)) if e.kind() == ErrorKind::NotConnected => "released",
+            _ => "send_error",
+        };
     }
     match peer.send(&REPLY) {
         Ok(_) => "retained",
@@ -197,13 +216,19 @@ fn cleanup_probe_detects_a_surviving_socket_copy() {
     drop(client);
     #[cfg(target_os = "linux")]
     assert!(socket_open(&id));
-    assert_eq!(peer_state(&peer), "retained");
+    observe::<Hosted>("probe", 0, "retained", peer_state(&peer));
     retained.set_read_timeout(Some(WAIT)).unwrap();
     assert_eq!(retained.recv(&mut [0; 17]).unwrap(), REPLY.len());
     drop(retained);
     #[cfg(target_os = "linux")]
     assert!(!socket_open(&id));
-    assert_eq!(peer_state(&peer), "released");
+    observe::<Hosted>("probe", 1, "released", peer_state(&peer));
+    for (step, request) in [&FRAME[..], &[]].into_iter().enumerate() {
+        let (client, peer) = UnixDatagram::pair().unwrap();
+        assert_eq!(client.send(request).unwrap(), request.len());
+        drop(client);
+        observe::<Hosted>("probe", step + 2, "extra_request", peer_state(&peer));
+    }
 }
 
 fn wait_for_host<T>(mut job: host::InFlight<'_, T>) -> Evidence<Hosted, Result<T, Failure>> {
@@ -447,11 +472,8 @@ fn hosted_six_families_and_file_reopen() {
     let now = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap();
-    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
-        "fos-{}-{}",
-        std::process::id(),
-        now.as_nanos()
-    ));
+    // The machine executing the test can differ from the build worker.
+    let path = std::env::temp_dir().join(format!("fos-{}-{}", std::process::id(), now.as_nanos()));
     let file = OpenOptions::new()
         .create_new(true)
         .read(true)
@@ -549,6 +571,35 @@ fn queued_datagram_cannot_acknowledge_a_new_request() {
         assert_eq!(b.call(&cx, &endpoint, FRAME).value(), &Err(Failure::Denied));
         observe::<Hosted>("queued", step, "released", peer_state(&peer));
     }
+}
+
+#[test]
+fn lost_reply_after_dispatch_is_unknown_and_consumes_the_endpoint() {
+    let _guard = CHILD_SPAWN.read().unwrap();
+    let mut b = host::Host::new().unwrap();
+    let cx = Request::new(FRAME.len());
+    let (client, peer) = UnixDatagram::pair().unwrap();
+    let endpoint = host::Endpoint::new(client, Duration::from_millis(250)).unwrap();
+    peer.set_read_timeout(Some(WAIT)).unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let mut received = [0; 17];
+            assert_eq!(peer.recv(&mut received).unwrap(), FRAME.len());
+            assert_eq!(received[..16], FRAME);
+            // Close without replying. The caller cannot infer non-execution.
+        });
+        let result = b.call(&cx, &endpoint, FRAME);
+        let unknown = result.value() == &Err(Failure::Unknown);
+        family::<Hosted>("lost_reply", "unknown", unknown);
+        let retry = b.call(&cx, &endpoint, FRAME);
+        let denied = retry.value() == &Err(Failure::Denied);
+        observe::<Hosted>(
+            "lost_reply",
+            1,
+            "consumed",
+            if denied { "consumed" } else { "failed" },
+        );
+    });
 }
 
 #[test]

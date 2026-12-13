@@ -633,13 +633,17 @@ The [lab contract](docs/spec/seam.md) describes the negative checks, including a
 
 ### Compare the lab with a real host
 
-The [same Rust client](crates/lab/fos-seam-hosted/tests/services.rs) exercises the clock, entropy, file I/O, a two-way stream, child exit and one-use IPC. Its simulated run can lose an unsynced write or a reply. Its hosted run reopens a synced file, uses TCP loopback, observes a real child exit and rejects malformed Unix datagrams. A cancelled request leaves the endpoint available. Losing a reply after dispatch produces `Unknown` and consumes the endpoint to prevent accidental retries.
+The [same Rust client](crates/lab/fos-seam-hosted/tests/services.rs) exercises the clock, entropy, file I/O, a two-way stream, child exit and one-use IPC. Its simulated run can lose an unsynced write or a reply. Its hosted run reopens a synced file, uses TCP loopback, observes a real child exit and rejects malformed Unix datagrams. Cancellation before dispatch leaves the endpoint available. Losing a reply after dispatch produces `Unknown` and consumes the endpoint to prevent accidental retries.
 
 ```sh
 cargo test --locked --offline -p fos-seam-hosted --test services -- --nocapture
 ```
 
-The [contract](docs/spec/seam.md) assigns each backend its own private evidence producer. Copying a simulated value cannot issue a hosted observation. A submitted operation can stay pending across a simulation turn or while a host worker blocks. The Linux tests use a private file in Cargo's test directory and `/bin/cat`. macOS qualification is pending. Neither run demonstrates native enforcement or power-loss durability.
+The [contract](docs/spec/seam.md) assigns each backend its own private evidence producer. Copying a simulated value cannot issue a hosted observation. A submitted operation can stay pending across a simulation turn or while a host worker blocks.
+
+On an Apple Silicon Mac, run `bash scripts/check.sh --hosted` for the [two-host check](scripts/test_hst01_e2e.py). Use `--staged` before `--hosted` to preview the index. Select a Linux RCH worker with `RCH_WORKER` and set `FOS_MACOS_CROSS_WORKER` to a worker with the pinned nightly, the `aarch64-apple-darwin` standard library, Zig and cargo-zigbuild. The script verifies the build inputs and executes the returned test on the Mac. It runs twice per host with fresh sockets, a private temporary file and a child process that the test reaps. The printed JSONL path retains the per-step results. Exit 1 reports a failure and exit 2 reports missing evidence.
+
+Only Linux checks socket identities via procfs. Both hosts check teardown through the peer and exercise a deliberately retained descriptor. macOS is a development host. Neither run demonstrates native enforcement or power-loss durability.
 
 The object tests also transfer a handle between two regions and close them in either order. Closing the recipient drops its handle. Closing the object's home revokes access even while the recipient is alive. During drain the model permits cleanup with existing rights and rejects new transfers.
 

@@ -20,4 +20,8 @@ if [[ ! -f "$export_dir/scripts/landing_gate.py" ]]; then
     echo "did not run: $tree lacks the landing runner" >&2
     exit 2
 fi
+if [[ ${1:-} == --hosted ]]; then
+    shift
+    exec python3 -IB "$export_dir/scripts/test_hst01_e2e.py" "$base" "$tree" "$mode" "$@"
+fi
 exec python3 -IB "$export_dir/scripts/landing_gate.py" "$base" "$tree" "$mode" "$@"

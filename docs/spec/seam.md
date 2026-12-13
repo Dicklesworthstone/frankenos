@@ -85,6 +85,15 @@ copy of the client socket at completion. An unsolicited frame already queued at
 dispatch invalidates the endpoint. Refuse it without sending a request. This
 checks socket freshness, not authentication of a live peer.
 
+On Darwin a disconnected datagram pair can deliver a reset before reporting
+an empty queue. After a reset require an empty nonblocking read, no connected
+peer and a rejected send. A queued datagram, even an empty one, is an extra
+request. Keep the surviving-descriptor control on both hosts. If the peer
+reads the request and closes without a reply, return Unknown and deny reuse.
+Run the identical service harness separately on each host. A missing host,
+family or step stays visible in the fixed inventory. Only Linux also inspects
+the live socket identity in procfs. Neither run establishes native mediation.
+
 The six object schedules, cooperative CPU tests and service vectors have distinct denominators. None substitutes for a Nucleus comparison.
 
 ## Open questions

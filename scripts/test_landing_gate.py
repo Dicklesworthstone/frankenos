@@ -8,6 +8,7 @@ import unittest
 
 import cargo_inventory as cargo
 import landing_gate as gate
+import test_hst01_e2e as hosted
 
 
 def source_graph(edges, optional=()):
@@ -118,7 +119,7 @@ class Landing(unittest.TestCase):
         self.assertEqual(judge(log.replace(cases[0], "tests::unrelated")), gate.MISSING)
         self.assertEqual(judge(log.replace(cases[0], cases[1])), gate.FAIL)
 
-    def test_services_require_both_origins_and_every_cleanup(self):
+    def service_lines(self):
         lines = []
 
         def add(origin, case, *states):
@@ -134,10 +135,16 @@ class Landing(unittest.TestCase):
         add("Simulated", "storage", "eof")
         add("Hosted", "storage", "eof", "reopened")
         add("Hosted", "queued", "released", "released")
+        add("Hosted", "probe", "retained", "released", "extra_request", "extra_request")
+        add("Hosted", "lost_reply", "unknown", "consumed")
         add("Hosted", "cancel_before", "pending", "cancelled", "released")
         add("Hosted", "cancel_after", "pending", "reply", "released")
         add("Hosted", "reply_first", "pending", "reply", "released")
         add("Hosted", "cancel_malformed", "pending", "unknown", "released")
+        return lines
+
+    def test_services_require_both_origins_and_every_cleanup(self):
+        lines = self.service_lines()
         log = "\n".join(lines)
 
         def judge(output):
@@ -155,6 +162,34 @@ class Landing(unittest.TestCase):
         damaged = "\n".join(lines[:-1]).replace("observed=released", "observed=retained")
         self.assertEqual(judge(damaged), gate.FAIL)
         self.assertEqual(gate.tests(damaged, None, {"services": {}}, {})["cargo-test"], gate.FAIL)
+
+    def test_hosted_campaign_needs_both_harness_and_seeded_fault(self):
+        cases = gate.CASES["services"]
+        marker = "row=exec os=macos arch=arm64 target=services sha256=" + "a" * 64
+        log = "\n".join(["[RCH] remote worker (1.1s)", marker, "running 11 tests",
+                         *(f"test {name} ... ok" for name in cases),
+                         *self.service_lines(),
+                         "test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;"])
+        log = log.replace("os=linux", "os=macos")
+
+        def check(output, rc=0):
+            return hosted.evaluate("macos", rc, output, {"cases": cases})
+
+        verdict, rows = check(log)
+        self.assertEqual(verdict, gate.PASS)
+        self.assertEqual(len({(e["case"], e["step"]) for e in rows}), 27)
+        self.assertTrue(all(e["result"] == gate.PASS for e in rows))
+        for damaged in (log.replace(marker, ""), log.replace("os=macos", "os=linux"),
+                        log.replace("cleanup_probe_detects_a_surviving_socket_copy", "other"),
+                        log.replace("running 11 tests", "running 0 tests")):
+            self.assertEqual(check(damaged)[0], gate.MISSING)
+        self.assertEqual(check(log, 120)[0], gate.MISSING)
+        self.assertEqual(check(log, -6)[0], gate.FAIL)
+        for unexpected in ("released", "SECRET_CANARY"):
+            verdict, rows = check(log.replace("observed=retained", f"observed={unexpected}"), None)
+            self.assertEqual(verdict, gate.FAIL)
+            self.assertEqual([e["case"] for e in rows if e["result"] == gate.FAIL], ["probe"])
+            self.assertNotIn("SECRET_CANARY", json.dumps(rows))
 
     def test_registry_cli_requires_current_complete_events(self):
         self.assertEqual(len(set(case for case, _, _ in gate.GOV02_CASES)), 38)
