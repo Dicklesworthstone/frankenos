@@ -93,6 +93,16 @@ pub enum MirStmt {
         fn_name: String,
         span: Span,
     },
+    AssignOrdering {
+        dst: usize,
+        ordering: String,
+        span: Span,
+    },
+    AssignRef {
+        dst: usize,
+        src: usize,
+        span: Span,
+    },
     StorageDead {
         local: usize,
     },
@@ -147,6 +157,7 @@ pub enum CallArg {
     MoveLocal(usize),
     CopyLocal(usize),
     FnItem(String),
+    Ordering(String),
     Other,
 }
 
@@ -167,6 +178,7 @@ pub struct MirFunction {
     pub closure_key: Option<String>,
     pub return_ty: String,
     pub local_types: BTreeMap<usize, String>,
+    pub debug_names: BTreeMap<usize, String>,
     pub blocks: BTreeMap<usize, BasicBlock>,
     pub normalized_mir: String,
     pub all_spans: Vec<Span>,
@@ -262,6 +274,7 @@ pub fn parse_mir_file(raw: &str, strip_prefix: &str) -> Result<Option<MirFunctio
     let header_line = lines[header_idx];
     let (name, params_str, return_ty) = parse_fn_header(header_line, strip_prefix)?;
     let mut local_types = BTreeMap::new();
+    let mut debug_names = BTreeMap::new();
     let mut closure_key = None;
     parse_params_into_locals(
         &params_str,
@@ -297,6 +310,13 @@ pub fn parse_mir_file(raw: &str, strip_prefix: &str) -> Result<Option<MirFunctio
                     body_spans.push(span.clone());
                     all_spans.push(span);
                 }
+            }
+            if trimmed.starts_with("debug ")
+                && let Some((local_id, var_name)) = parse_debug_decl(trimmed)
+            {
+                debug_names.insert(local_id, var_name);
+                i += 1;
+                continue;
             }
             if trimmed.starts_with("let ")
                 && let Some((local_id, ty)) = parse_local_decl(trimmed, strip_prefix)
@@ -441,6 +461,7 @@ pub fn parse_mir_file(raw: &str, strip_prefix: &str) -> Result<Option<MirFunctio
         closure_key,
         return_ty,
         local_types,
+        debug_names,
         blocks,
         normalized_mir,
         all_spans,
@@ -611,6 +632,18 @@ fn parse_params_into_locals(
     }
 }
 
+fn parse_debug_decl(trimmed: &str) -> Option<(usize, String)> {
+    let code = trimmed.split("//").next()?.trim();
+    let rest = code.strip_prefix("debug ")?;
+    let (var_name, rhs) = rest.split_once(" => ")?;
+    let local = parse_local_id(rhs.trim().trim_end_matches(';').trim())?;
+    let name = var_name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    Some((local, name.to_owned()))
+}
+
 fn parse_local_decl(trimmed: &str, strip_prefix: &str) -> Option<(usize, String)> {
     let code = trimmed.split("//").next()?.trim();
     let rest = code
@@ -716,6 +749,20 @@ fn parse_stmt(code: &str, span: &Span, strip_prefix: &str) -> MirStmt {
         }
         if let Some(src) = parse_local_id(rhs) {
             return MirStmt::Copy {
+                dst,
+                src,
+                span: span.clone(),
+            };
+        }
+        if let Some(ord) = extract_atomic_ordering(rhs) {
+            return MirStmt::AssignOrdering {
+                dst,
+                ordering: ord,
+                span: span.clone(),
+            };
+        }
+        if let Some(src) = extract_ref_root_local(rhs) {
+            return MirStmt::AssignRef {
                 dst,
                 src,
                 span: span.clone(),
@@ -1054,6 +1101,8 @@ fn parse_call_args(args_str: &str) -> Vec<CallArg> {
             out.push(CallArg::CopyLocal(id));
         } else if let Some(id) = parse_local_id(t) {
             out.push(CallArg::CopyLocal(id));
+        } else if let Some(ord) = extract_atomic_ordering(t) {
+            out.push(CallArg::Ordering(ord));
         } else if !t.starts_with("const ")
             && !t.contains(' ')
             && t.chars()
@@ -1065,6 +1114,47 @@ fn parse_call_args(args_str: &str) -> Vec<CallArg> {
         }
     }
     out
+}
+
+pub fn extract_atomic_ordering(expr: &str) -> Option<String> {
+    let trimmed = expr.trim().strip_prefix("const ").unwrap_or(expr.trim());
+    for variant in ["Relaxed", "Acquire", "Release", "AcqRel", "SeqCst"] {
+        if trimmed == format!("Ordering::{variant}")
+            || trimmed.ends_with(&format!("::Ordering::{variant}"))
+        {
+            return Some(variant.to_owned());
+        }
+    }
+    None
+}
+
+fn extract_ref_root_local(rhs: &str) -> Option<usize> {
+    let trimmed = rhs.trim();
+    if !trimmed.starts_with('&') && !trimmed.starts_with("copy ") && !trimmed.starts_with("move ") {
+        return None;
+    }
+    // Extract the root local `_N` from expressions such as `&(*_1)`, `&mut (*_2)`,
+    // `&((*_1).0)`, or `&raw const (*_3)`.
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'_'
+            && i + 1 < bytes.len()
+            && bytes[i + 1].is_ascii_digit()
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+        {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if let Ok(id) = trimmed[start..end].parse::<usize>() {
+                return Some(id);
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 fn parse_arrow_targets(arrow: &str) -> (Option<usize>, Option<usize>) {
