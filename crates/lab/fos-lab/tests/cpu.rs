@@ -402,6 +402,43 @@ fn unified_single_runner_rejects_extra_concurrent_host_participant() {
 }
 
 #[test]
+fn unified_foreign_thread_cannot_suspend_a_borrowed_cpu() {
+    use fos_lab::cpu::scheduler::{EventKind, SchedulerStop, UnifiedCpu, explore_unified};
+
+    // Borrowing the CPU is enough to reach its suspension channel without
+    // ever calling a SchedulerHandle method. Ignore the thread's result.
+    for operation in ["yield", "sleep", "park"] {
+        let result = explore_unified(
+            1,
+            7,
+            3,
+            |_| Ok(()),
+            |cpu: &mut UnifiedCpu| {
+                std::thread::scope(|scope| {
+                    let _ = scope
+                        .spawn(|| match operation {
+                            "yield" => cpu.yield_now(),
+                            "sleep" => cpu.sleep_until(9),
+                            _ => cpu.park(),
+                        })
+                        .join()
+                        .unwrap();
+                });
+                Ok(())
+            },
+        );
+        assert_eq!(
+            result,
+            Err(SchedulerStop::ForeignRunner {
+                operation: "suspend",
+                holder: Some(EventKind::Cpu(0)),
+            }),
+            "{operation}"
+        );
+    }
+}
+
+#[test]
 fn mmu_break_before_make_fences_stale_tlb_and_parks_competing_fault() {
     use fos_lab::cpu::mmu::{
         Asid, MAX_STORE_BUFFER, MmuError, MmuModel, Perms, PhysFrame, VirtPage,

@@ -54,7 +54,10 @@ For the unified scheduler, record the ordered identities of every eligible
 CPU, timer, I/O completion and task wake at each decision. Reject the first
 different set before dispatch, even if the same event wins and the sets
 coincide again on the next tick. A handle grants access only during its
-holder's turn. On failure or unwind revoke the baton and drop undispatched
+holder's turn. A scoped host thread borrowing the CPU must not yield, sleep or
+park on the carrier's behalf. Reject the request before publishing a boundary
+and fail the run even if the caller discards the error.
+On failure or unwind revoke the baton and drop undispatched
 callbacks, including callbacks that captured a copy of the handle.
 
 ### LAB.01 and HST.01 shared vectors

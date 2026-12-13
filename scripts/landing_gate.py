@@ -21,7 +21,7 @@ PASS, FAIL, MISSING = "passed", "failed", "did not run"
 TARGETS = {
     "fos-lab": ("lab/fos-lab/src/lib.rs", 1, "Simulated"),
     "controls": ("lab/fos-lab/tests/controls.rs", 16, "Simulated"),
-    "cpu": ("lab/fos-lab/tests/cpu.rs", 16, "Simulated"),
+    "cpu": ("lab/fos-lab/tests/cpu.rs", 17, "Simulated"),
     "locking": ("lab/fos-lab/tests/locking.rs", 6, "Simulated"),
     "replay": ("lab/fos-lab/tests/replay.rs", 9, "Simulated"),
     "fos-reference": ("lab/fos-reference/src/lib.rs", 1, "Simulated"),
@@ -158,6 +158,7 @@ CASES = {
         "unified_rejects_a_swapped_ready_wake_before_dispatch",
         "unified_failure_revokes_saved_handles_and_drops_pending_actions",
         "unified_single_runner_rejects_extra_concurrent_host_participant",
+        "unified_foreign_thread_cannot_suspend_a_borrowed_cpu",
         "mmu_break_before_make_fences_stale_tlb_and_parks_competing_fault",
         "mmu_premature_publication_mutant_catches_stale_translation_at_access",
         "irq_nested_yield_site_saves_state_delivers_deferred_and_catches_reentrant_lock",

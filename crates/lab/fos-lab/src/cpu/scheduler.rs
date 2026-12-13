@@ -297,6 +297,9 @@ impl UnifiedCpu {
     }
 
     fn suspend(&mut self, why: CarrierBoundary) -> Result<(), SchedulerStop> {
+        // A scoped thread can borrow &mut UnifiedCpu, but cannot inherit
+        // the carrier's turn or publish a suspension on its behalf.
+        self.handle.probe.admit("suspend")?;
         self.park.send(Ok(why)).map_err(|_| Stop::Disconnected)?;
         self.tick = self.resume.recv().map_err(|_| Stop::Disconnected)?;
         Ok(())
