@@ -193,6 +193,30 @@ fn budget_deadlines_and_cleanup_replay_across_processes() {
     assert!(steps[16].contains("traffic1=16,6,12,8/3,2,4,3/13,4,8,5"));
     assert!(steps[20].contains("traffic0=20,8,14,10/7,4,6,5/13,4,8,5"));
     assert!(steps[20].contains("traffic1=16,6,12,8/0,0,0,0/13,4,8,5"));
+    let steps: Vec<_> = cases.next().unwrap().lines().collect();
+    assert_eq!(steps[0], "ServiceTraffic");
+    assert_eq!(steps.len(), 24);
+    assert!(steps[5].starts_with("service=write result=Ok(3) 5 ChargeGuest("));
+    assert!(steps[6].starts_with("service=sync result=Ok(()) 6 ChargeGuest("));
+    assert!(steps[6].contains("traffic1=5,3,3,0/2,1,3,0/3,2,0,0"));
+    for (i, name) in [(7, "write"), (9, "sync"), (10, "send")] {
+        assert!(steps[i].starts_with(&format!("service={name} result=Err(Exhausted) {i} ")));
+        assert_eq!(
+            steps[i - 1].split_once(" now=").unwrap().1,
+            steps[i].split_once(" now=").unwrap().1
+        );
+    }
+    assert!(steps[8].starts_with("service=write result=Ok(2) 8 "));
+    assert!(steps[11].starts_with("service=send result=Ok(3) 11 "));
+    assert!(steps[13].starts_with("service=send result=Err(Cancelled) 13 "));
+    assert!(steps[13].contains("Err(Closing) now=70"));
+    assert_eq!(steps[19], "event=crash");
+    assert!(steps[20].starts_with("service=read result=Ok(3) 19 Charge(0, "));
+    assert_eq!(steps[21], "read=[97, 98, 99, 204]");
+    assert!(steps[22].starts_with("service=receive result=Ok(3) 20 Charge(0, "));
+    assert!(steps[22].contains("traffic0=8,4,6,0/0,0,0,0/8,4,6,0"));
+    assert!(steps[22].contains("traffic1=5,3,3,0/0,0,0,0/5,3,3,0"));
+    assert_eq!(steps[23], "receive=[112, 107, 116, 204]");
     assert!(cases.next().is_none());
     let verified = replay_process(&["budgets"], trace.as_bytes());
     assert!(verified.status.success(), "{:?}", verified.stderr);
@@ -205,6 +229,34 @@ fn budget_deadlines_and_cleanup_replay_across_processes() {
     let refused = replay_process(&["budgets"], damaged.as_bytes());
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("budget replay diverged at line 5"));
+}
+
+#[test]
+fn replay_rejects_forged_service_results_and_recovered_bytes() {
+    let trace = fos_lab::budget_campaign("unbound").unwrap();
+    let record = trace.value();
+    for (old, forged) in [
+        (
+            "service=sync result=Err(Exhausted)",
+            "service=sync result=Ok(())",
+        ),
+        ("read=[97, 98, 99, 204]", "read=[88, 89, 99, 204]"),
+        (
+            "receive=[112, 107, 116, 204]",
+            "receive=[112, 107, 116, 33]",
+        ),
+    ] {
+        let line = record.lines().position(|row| row.contains(old)).unwrap() + 1;
+        let changed = record.replacen(old, forged, 1);
+        let result = replay_process(&["budgets"], changed.as_bytes());
+        assert!(!result.status.success() && result.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&result.stderr)
+                .contains(&format!("budget replay diverged at line {line}"))
+        );
+    }
+    let (prefix, _) = record.split_once("case=ServiceTraffic\n").unwrap();
+    assert!(fos_lab::replay_budgets(prefix, "unbound").is_err());
 }
 
 #[test]

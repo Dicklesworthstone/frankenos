@@ -611,6 +611,8 @@ In `MemoryPressure`, two children each have a guarantee of two units under a par
 
 In `Traffic`, the guest has 6 I/O bytes, 2 I/O operations, 3 network bytes and 2 audit bytes left. Step 9 asks for one extra audit byte. The entire request fails, so the guest can spend the exact remainder at step 10. Follow the `traffic2` field through both steps. The three groups show grant, free and spent in that order. These are simulated charges. No I/O request or packet leaves the lab.
 
+`ServiceTraffic` runs the lab's file and stream operations against those same budget rules. A guest writes and syncs `abc`, then spends its last I/O operation overwriting the first two bytes. Step 9 refuses a second sync. After the simulated crash the parent reads `abc` and receives only the admitted packet `pkt`. Both short transfers leave the fourth byte of the caller's buffer untouched.
+
 ```sh
 cargo run --quiet --locked --offline -p fos-lab -- budgets |
   cargo run --quiet --locked --offline -p fos-lab --bin spark-replay -- budgets

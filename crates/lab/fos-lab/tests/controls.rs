@@ -1,5 +1,7 @@
 use fos_lab::oracle::{Fault, check};
-use fos_reference::{Budget, Model, Op, Phase, Reply, Rights, State};
+use fos_lab::services::{File, Payer, Services, Stream};
+use fos_reference::{Budget, Model, Op, Phase, ROOT, Reply, Rights, State, Traffic};
+use fos_seam::{Failure, Network, Request, Storage};
 
 fn observed(m: &mut Model, op: Op, expected: Result<Reply, fos_reference::Refusal>) {
     let before = m.state().clone();
@@ -104,9 +106,204 @@ fn control(m: &mut Model, op: Op, fault: Fault, corrupt: impl FnOnce(&mut State)
     reply.expect("control requires a valid operation")
 }
 
+fn service_model(traffic: Traffic) -> Model {
+    Model::with_funded_close(Budget {
+        cpu: 3,
+        traffic,
+        ..Budget::cost(0)
+    })
+    .unwrap()
+}
+
+#[test]
+fn metered_storage_charges_once_at_dispatch_and_preserves_the_sync_point() {
+    use fos_lab::services::LabTurn;
+    use fos_seam::{Pending, Submit};
+    let grant = Traffic {
+        io_bytes: 8,
+        io_ops: 6,
+        ..Traffic::ZERO
+    };
+    let mut model = service_model(grant);
+    let file = File::default();
+    let mut service = Services::metered(0, &mut model, Payer::Member(ROOT));
+    let short = Request::new(2);
+    assert_eq!(
+        service.write_at(&short, &file, 0, b"abc").value(),
+        &Err(Failure::Exhausted)
+    );
+    assert_eq!(
+        service.write_at(&short, &file, u64::MAX, b"x").value(),
+        &Err(Failure::Exhausted)
+    );
+    for cancelled in [true, false] {
+        let cx = Request::new(3);
+        let ticket = LabTurn.submit(&mut service, &cx, |s, cx| s.write_at(cx, &file, 0, b"abc"));
+        let mut pending = ticket.try_complete().err().unwrap();
+        if cancelled {
+            cx.cancel();
+        }
+        pending.run();
+        cx.cancel();
+        pending.run();
+        let result = pending.try_complete().ok().unwrap();
+        assert_eq!(
+            result.value(),
+            &if cancelled {
+                Err(Failure::Cancelled)
+            } else {
+                Ok(3)
+            }
+        );
+    }
+    let cx = Request::new(4);
+    assert_eq!(service.sync(&cx, &file).value(), &Ok(()));
+    let mut dst = [0xcc; 4];
+    assert_eq!(service.read_at(&cx, &file, 0, &mut dst).value(), &Ok(3));
+    assert_eq!(&dst, b"abc\xcc");
+    assert_eq!(service.read_at(&cx, &file, 3, &mut dst).value(), &Ok(0));
+    assert_eq!(service.write_at(&cx, &file, 0, b"").value(), &Ok(0));
+    dst.fill(0xcc);
+    assert_eq!(
+        service.read_at(&cx, &file, 0, &mut dst).value(),
+        &Err(Failure::Exhausted)
+    );
+    assert_eq!(dst, [0xcc; 4]);
+    assert_eq!(
+        service.write_at(&cx, &file, 0, b"XYZ").value(),
+        &Err(Failure::Exhausted)
+    );
+    assert_eq!(service.write_at(&cx, &file, 0, b"XY").value(), &Ok(2));
+    assert_eq!(service.sync(&cx, &file).value(), &Err(Failure::Exhausted));
+    assert_eq!(model.state().accounts[ROOT].traffic_spent, grant);
+    let mut probe = Services::new(0);
+    assert_eq!(probe.read_at(&cx, &file, 0, &mut dst).value(), &Ok(3));
+    assert_eq!(&dst, b"XYc\xcc");
+    file.crash();
+    assert_eq!(probe.read_at(&cx, &file, 0, &mut dst).value(), &Ok(3));
+    assert_eq!(&dst, b"abc\xcc");
+}
+
+#[test]
+fn metered_streams_charge_short_transfers_and_preserve_refused_bytes() {
+    let grant = Traffic {
+        network_bytes: 3,
+        ..Traffic::ZERO
+    };
+    let mut model = service_model(grant);
+    let (tx, rx) = Stream::pair();
+    let cx = Request::new(4096);
+    let mut probe = Services::new(0);
+    assert_eq!(probe.send(&cx, &tx, &[7; 4095]).value(), &Ok(4095));
+    let mut service = Services::metered(0, &mut model, Payer::Member(ROOT));
+    assert_eq!(service.send(&cx, &tx, b"xy").value(), &Ok(1));
+    assert_eq!(
+        service.send(&cx, &tx, b"y").value(),
+        &Err(Failure::Exhausted)
+    );
+    let mut dst = [0xcc; 3];
+    assert_eq!(
+        service.receive(&cx, &rx, &mut dst).value(),
+        &Err(Failure::Exhausted)
+    );
+    assert_eq!(dst, [0xcc; 3]);
+    assert_eq!(service.receive(&cx, &rx, &mut dst[..2]).value(), &Ok(2));
+    assert_eq!(dst, [7, 7, 0xcc]);
+    assert_eq!(
+        service.send(&cx, &tx, b"z").value(),
+        &Err(Failure::Exhausted)
+    );
+    assert_eq!(model.state().accounts[ROOT].traffic_spent, grant);
+    let mut remaining = [0; 4096];
+    assert_eq!(probe.receive(&cx, &rx, &mut remaining).value(), &Ok(4094));
+    assert_eq!(&remaining[4093..], &[b'x', 0, 0]);
+}
+
+#[test]
+fn metered_deadlines_and_stale_guests_fence_service_dispatch() {
+    use fos_lab::services::{Child, Endpoint};
+    use fos_reference::GuestId;
+    use fos_seam::{Clock, Entropy, Ipc, Process};
+    let mut model = service_model(Traffic::ZERO);
+    let child = Budget {
+        cpu: 2,
+        deadline: 70,
+        ..Budget::cost(0)
+    };
+    observed(
+        &mut model,
+        Op::CarveBudget(ROOT, child),
+        Ok(Reply::Child(1)),
+    );
+    let frame = GuestId(0);
+    observed(
+        &mut model,
+        Op::EnterGuest {
+            home: ROOT,
+            region: 1,
+        },
+        Ok(Reply::Entered(frame)),
+    );
+    observed(&mut model, Op::AdvanceTo(69), Ok(Reply::Done));
+    let cx = Request::new(16);
+    let file = File::default();
+    let (_tx, rx) = Stream::pair();
+    let endpoint = Endpoint::new(Some);
+    let mut home = Services::metered(0, &mut model, Payer::Member(ROOT));
+    assert_eq!(
+        home.call(&cx, &endpoint, [1; 16]).value(),
+        &Err(Failure::Denied)
+    );
+    let mut guest = Services::metered(0, &mut model, Payer::Guest(frame));
+    assert_eq!(*guest.now().value(), 69);
+    assert_eq!(guest.advance(), Ok(()));
+    assert_eq!(*guest.now().value(), 70);
+    let mut dst = [0xcc; 1];
+    assert_eq!(guest.fill(&cx, &mut dst).value(), &Err(Failure::Cancelled));
+    assert_eq!(
+        guest.poll_exit(&cx, &Child::default()).value(),
+        &Err(Failure::Cancelled)
+    );
+    assert_eq!(
+        guest.write_at(&cx, &file, 0, b"a").value(),
+        &Err(Failure::Cancelled)
+    );
+    assert_eq!(
+        guest.receive(&cx, &rx, &mut dst).value(),
+        &Err(Failure::Cancelled)
+    );
+    assert_eq!(
+        guest.call(&cx, &endpoint, [2; 16]).value(),
+        &Err(Failure::Cancelled)
+    );
+    observed(&mut model, Op::LeaveGuest(frame), Ok(Reply::Done));
+    let mut stale = Services::metered(0, &mut model, Payer::Guest(frame));
+    assert_eq!(
+        stale.receive(&cx, &rx, &mut dst).value(),
+        &Err(Failure::Denied)
+    );
+    assert_eq!(
+        stale.write_at(&cx, &file, u64::MAX, b"a").value(),
+        &Err(Failure::Denied)
+    );
+    let cancelled = Request::new(0);
+    cancelled.cancel();
+    assert_eq!(
+        stale.receive(&cancelled, &rx, &mut dst).value(),
+        &Err(Failure::Cancelled)
+    );
+    assert_eq!(dst, [0xcc]);
+    let mut home = Services::metered(0, &mut model, Payer::Member(ROOT));
+    assert_eq!(home.call(&cx, &endpoint, [3; 16]).value(), &Ok([3; 16]));
+    observed(&mut model, Op::AdvanceTo(u64::MAX), Ok(Reply::Done));
+    let mut at_limit = Services::metered(0, &mut model, Payer::Member(ROOT));
+    assert_eq!(at_limit.advance(), Err(Failure::Exhausted));
+    assert_eq!(*at_limit.now().value(), u64::MAX);
+}
+
 #[test]
 fn traffic_oracle_rejects_balanced_wrong_payers_and_double_retirement() {
-    use fos_reference::{GuestId, Op::*, Refusal, Traffic};
+    use fos_reference::{GuestId, Op::*, Refusal};
     let grant = |cpu, amount| Budget {
         cpu,
         traffic: Traffic {

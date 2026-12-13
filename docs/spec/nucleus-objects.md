@@ -27,6 +27,14 @@ Map Reserve, Commit and Abort to `RESERVE`, `COMMIT` and `ABORT` in asupersync v
 
 For one permit with metered grace, keep Cancel, DrainUntil and ExitMember ordered. Interleave one commit, one abort and a sample at the cleanup cutoff in all 120 orders. The first settlement before cancellation wins (24 commits and 24 aborts). After cancellation only rollback during a pending drain can settle it voluntarily (10 more aborts). In the remaining orders, exit first reports a leak (15), or the cutoff wins and the permit stays reserved (47). These are sequential model histories.
 
+## Service admission (§§7.5, 13.5 and 29.2)
+
+The lab driver can bind the simulated service backend to a model and one member or guest frame. Use the model's clock and the selected payer for the lifetime of the binding. Only an open member at home or the current guest with both endpoints open can dispatch. Report cancellation on close, denial for an invalid, suspended or stale scope, and exhaustion for a budget shortfall. Never fall back to the home when a guest cannot pay. The standalone seam fixtures have their own clock and exercise the request contract without a region grant.
+
+Check request cancellation and the per-call ceiling before resource admission. At the selected turn, determine the transfer that fits the simulated file or queue, then charge before changing data. Each admitted read or write costs one operation and the number of bytes transferred. An EOF read, an empty write and a sync each cost one operation and zero bytes. Each end of a stream pays for the bytes it sends or receives. Space in the queue can shorten a transfer. Budget exhaustion refuses that entire transfer. No call invents an audit record. Entropy, child polling and IPC check the same lifetime with zero traffic.
+
+A refused operation leaves all balances, caller buffers, queues, endpoints and file contents unchanged. Refusing sync preserves the last successful sync point. A crash restores that image without refunding prior charges. Submitting or polling a ticket spends nothing. Executing a ticket twice cannot charge twice.
+
 ## Memory guarantees and limits (§7.5, DEC-51)
 
 Count one normalized memory unit per live home object and one per occupied entry at its current owner. A revoked object retains its charge until home close. A foreign entry remains charged until its own release or owner close. These are the model's only memory charges. No pages, reclaim, swap or hardware capacity are modeled. Use the Fail policy.

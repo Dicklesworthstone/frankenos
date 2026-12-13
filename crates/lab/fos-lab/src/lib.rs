@@ -12,7 +12,7 @@ use std::sync::Mutex;
 
 use fos_reference::{
     Budget, Cleanup, Decision, GuestId, Handle, Model, Op, Phase, ROOT, Refusal, Reply, Rights,
-    Traffic,
+    State, Traffic,
 };
 use fos_seam::{Backend, Clock, Evidence};
 use oracle::Fault;
@@ -65,13 +65,44 @@ struct Driver {
 impl Driver {
     fn apply(&mut self, op: Op, expected: Result<Reply, Refusal>) -> Run<()> {
         let before = self.model.state().clone();
+        let actual = self.model.step(op);
+        self.observe(&before, op, actual, actual == expected)
+    }
+
+    /// The service performs the debit. Check its observed delta against the
+    /// hand-worked charge without issuing a second operation on the model.
+    fn service<T: std::fmt::Debug + PartialEq>(
+        &mut self,
+        name: &str,
+        charge: Op,
+        expected: Result<T, fos_seam::Failure>,
+        run: impl FnOnce(&mut Model) -> Evidence<Simulated, Result<T, fos_seam::Failure>>,
+    ) -> Run<()> {
+        let before = self.model.state().clone();
+        let result = run(&mut self.model);
+        let decision = match result.value() {
+            Ok(_) => Ok(Reply::Done),
+            Err(fos_seam::Failure::Exhausted) => Err(Refusal::Exhausted),
+            Err(fos_seam::Failure::Cancelled) => Err(Refusal::Closing),
+            Err(_) => Err(Refusal::Denied),
+        };
+        write!(self.trace, "service={name} result={:?} ", result.value()).expect("string write");
+        self.observe(&before, charge, decision, result.value() == &expected)
+    }
+
+    fn observe(
+        &mut self,
+        before: &State,
+        op: Op,
+        actual: Result<Reply, Refusal>,
+        expected: bool,
+    ) -> Run<()> {
         self.clock.tick();
         let step = *self.clock.now().value();
-        let actual = self.model.step(op);
         let state = self.model.state();
         let at = |fault| Box::new(Failure { step, op, fault });
-        oracle::check(&before, op, actual, state).map_err(at)?;
-        if actual != expected {
+        oracle::check(before, op, actual, state).map_err(at)?;
+        if !expected {
             return Err(at(Fault::UnexpectedReply));
         }
         // Record model coordinates in creation order. BTreeMap slot order is stable.
@@ -717,6 +748,106 @@ fn traffic_case(model: Model, [start, before, due, cutoff]: [u64; 4]) -> Run<Str
     Ok(d.trace)
 }
 
+fn service_traffic(model: Model, [start, before, due, cutoff]: [u64; 4]) -> Run<String> {
+    use crate::services::{File, Payer, Services, Stream};
+    use Op::*;
+    use fos_seam::{Failure::Exhausted, Network, Request, Storage};
+    let mut d = Driver {
+        model,
+        clock: Time::default(),
+        trace: String::new(),
+        record_budget: true,
+    };
+    let done = Ok(Reply::Done);
+    let grant = Budget {
+        cpu: 2,
+        deadline: due,
+        traffic: traffic(5, 3, 3, 0),
+        ..Budget::cost(0)
+    };
+    d.apply(AdvanceTo(start), done)?;
+    d.apply(CarveBudget(ROOT, grant), Ok(Reply::Child(1)))?;
+    let frame = GuestId(0);
+    d.apply(
+        EnterGuest {
+            home: ROOT,
+            region: 1,
+        },
+        Ok(Reply::Entered(frame)),
+    )?;
+    d.apply(AdvanceTo(before), done)?;
+    let file = File::default();
+    let (tx, rx) = Stream::pair();
+    let cx = Request::new(8);
+    let payer = Payer::Guest(frame);
+    let io = |n| ChargeGuest(frame, traffic(n, 1, 0, 0));
+    let wire = |n| ChargeGuest(frame, traffic(0, 0, n, 0));
+    d.service("write", io(3), Ok(3), |m| {
+        Services::metered(0, m, payer).write_at(&cx, &file, 0, b"abc")
+    })?;
+    d.service("sync", io(0), Ok(()), |m| {
+        Services::metered(0, m, payer).sync(&cx, &file)
+    })?;
+    d.service("write", io(3), Err(Exhausted), |m| {
+        Services::metered(0, m, payer).write_at(&cx, &file, 0, b"XYZ")
+    })?;
+    d.service("write", io(2), Ok(2), |m| {
+        Services::metered(0, m, payer).write_at(&cx, &file, 0, b"XY")
+    })?;
+    d.service("sync", io(0), Err(Exhausted), |m| {
+        Services::metered(0, m, payer).sync(&cx, &file)
+    })?;
+    d.service("send", wire(4), Err(Exhausted), |m| {
+        Services::metered(0, m, payer).send(&cx, &tx, b"wire")
+    })?;
+    d.service("send", wire(3), Ok(3), |m| {
+        Services::metered(0, m, payer).send(&cx, &tx, b"pkt")
+    })?;
+    d.apply(AdvanceTo(due), done)?;
+    d.service("send", wire(1), Err(fos_seam::Failure::Cancelled), |m| {
+        Services::metered(0, m, payer).send(&cx, &tx, b"!")
+    })?;
+    for op in [
+        LeaveGuest(frame),
+        Drain(1),
+        Finalize(1),
+        Close(1),
+        AdvanceTo(cutoff),
+    ] {
+        d.apply(op, done)?;
+    }
+    file.crash();
+    d.trace.push_str("event=crash\n");
+    let home = Payer::Member(ROOT);
+    let mut dst = [0xcc; 4];
+    let read = Charge(ROOT, traffic(3, 1, 0, 0));
+    d.service("read", read, Ok(3), |m| {
+        Services::metered(0, m, home).read_at(&cx, &file, 0, &mut dst)
+    })?;
+    if &dst != b"abc\xcc" {
+        return Err(Box::new(Failure {
+            step: d.clock.0,
+            op: read,
+            fault: Fault::UnexpectedReply,
+        }));
+    }
+    writeln!(d.trace, "read={dst:?}").expect("string write");
+    let mut dst = [0xcc; 4];
+    let receive = Charge(ROOT, traffic(0, 0, 3, 0));
+    d.service("receive", receive, Ok(3), |m| {
+        Services::metered(0, m, home).receive(&cx, &rx, &mut dst)
+    })?;
+    if &dst != b"pkt\xcc" {
+        return Err(Box::new(Failure {
+            step: d.clock.0,
+            op: receive,
+            fault: Fault::UnexpectedReply,
+        }));
+    }
+    writeln!(d.trace, "receive={dst:?}").expect("string write");
+    Ok(d.trace)
+}
+
 /// Run all normal scenarios. A fault injection cannot substitute for a clean run.
 pub fn budget_campaign(tree: &str) -> Result<Evidence<Simulated, String>, String> {
     let (mut trace, ticks) = run_budgets(
@@ -769,6 +900,15 @@ pub fn budget_campaign(tree: &str) -> Result<Evidence<Simulated, String>, String
     .map_err(|e| format!("{label} root: {e:?}"))?;
     trace.push_str("case=Traffic\n");
     trace.push_str(&traffic_case(model, ticks).map_err(|e| format!("{label} {e:?}"))?);
+    let label = format!("budgets-v1 Simulated tree={tree} case=ServiceTraffic");
+    let model = Model::with_funded_close(Budget {
+        cpu: 3,
+        traffic: traffic(8, 4, 6, 0),
+        ..Budget::cost(0)
+    })
+    .map_err(|e| format!("{label} root: {e:?}"))?;
+    trace.push_str("case=ServiceTraffic\n");
+    trace.push_str(&service_traffic(model, ticks).map_err(|e| format!("{label} {e:?}"))?);
     Ok(simulated(trace))
 }
 
