@@ -12,6 +12,7 @@ use std::sync::Mutex;
 
 use fos_reference::{
     Budget, Cleanup, Decision, GuestId, Handle, Model, Op, Phase, ROOT, Refusal, Reply, Rights,
+    Traffic,
 };
 use fos_seam::{Backend, Clock, Evidence};
 use oracle::Fault;
@@ -50,6 +51,10 @@ pub struct Failure {
     pub fault: Fault,
 }
 
+// Keep the full operation and fault for diagnostics without carrying both
+// inline through every successful step of a campaign.
+type Run<T> = Result<T, Box<Failure>>;
+
 struct Driver {
     model: Model,
     clock: Time,
@@ -58,13 +63,13 @@ struct Driver {
 }
 
 impl Driver {
-    fn apply(&mut self, op: Op, expected: Result<Reply, Refusal>) -> Result<(), Failure> {
+    fn apply(&mut self, op: Op, expected: Result<Reply, Refusal>) -> Run<()> {
         let before = self.model.state().clone();
         self.clock.tick();
         let step = *self.clock.now().value();
         let actual = self.model.step(op);
         let state = self.model.state();
-        let at = |fault| Failure { step, op, fault };
+        let at = |fault| Box::new(Failure { step, op, fault });
         oracle::check(&before, op, actual, state).map_err(at)?;
         if actual != expected {
             return Err(at(Fault::UnexpectedReply));
@@ -109,6 +114,21 @@ impl Driver {
         }
         if self.record_budget {
             for (i, a) in state.accounts.iter().enumerate() {
+                if a.grant.traffic != Traffic::ZERO {
+                    write!(self.trace, " traffic{i}=").expect("string write");
+                    for (prefix, t) in [
+                        ("", a.grant.traffic),
+                        ("/", a.traffic_free),
+                        ("/", a.traffic_spent),
+                    ] {
+                        write!(
+                            self.trace,
+                            "{prefix}{},{},{},{}",
+                            t.io_bytes, t.io_ops, t.network_bytes, t.audit_bytes
+                        )
+                        .expect("string write");
+                    }
+                }
                 if a.grant.memory_guarantee != 0 || a.grant.memory_limit != u64::MAX {
                     write!(
                         self.trace,
@@ -178,7 +198,7 @@ fn schedule(seed: u64) -> [Op; 3] {
     })
 }
 
-fn execute(order: [Op; 3]) -> Result<String, Failure> {
+fn execute(order: [Op; 3]) -> Run<String> {
     use Op::*;
     let mut d = Driver {
         model: Model::new(12),
@@ -259,11 +279,11 @@ fn execute(order: [Op; 3]) -> Result<String, Failure> {
         || s.accounts[1].phase != Phase::Closed
         || !s.entries.is_empty()
     {
-        return Err(Failure {
+        return Err(Box::new(Failure {
             step: d.clock.0,
             op: Read(alias),
             fault: Fault::UnexpectedReply,
-        });
+        }));
     }
     writeln!(
         d.trace,
@@ -294,7 +314,7 @@ enum Settlement {
     FundedExpiry,
 }
 
-fn budget_case(case: Settlement, ticks: [u64; 4], model: Model) -> Result<String, Failure> {
+fn budget_case(case: Settlement, ticks: [u64; 4], model: Model) -> Run<String> {
     use Op::*;
     let [start, before, due, cutoff] = ticks;
     let funded = matches!(case, Settlement::FundedClose | Settlement::FundedExpiry);
@@ -442,16 +462,16 @@ fn budget_case(case: Settlement, ticks: [u64; 4], model: Model) -> Result<String
         _ => (None, None),
     };
     if observed != expected || protection != expected_protection {
-        return Err(Failure {
+        return Err(Box::new(Failure {
             step: d.clock.0,
             op: Release(alias),
             fault: Fault::Budget,
-        });
+        }));
     }
     Ok(d.trace)
 }
 
-fn guest_drain(model: Model, [start, before, due, cutoff]: [u64; 4]) -> Result<String, Failure> {
+fn guest_drain(model: Model, [start, before, due, cutoff]: [u64; 4]) -> Run<String> {
     use Op::*;
     let mut d = Driver {
         model,
@@ -500,20 +520,16 @@ fn guest_drain(model: Model, [start, before, due, cutoff]: [u64; 4]) -> Result<S
         || state.guests.iter().any(|g| g.active)
         || state.accounts[1..].iter().any(|a| a.phase != Phase::Closed)
     {
-        return Err(Failure {
+        return Err(Box::new(Failure {
             step: d.clock.0,
             op: SpendCpu(ROOT, 1),
             fault: Fault::Quiescence,
-        });
+        }));
     }
     Ok(d.trace)
 }
 
-fn guest_cutoff(
-    model: Model,
-    [start, before, due, cutoff]: [u64; 4],
-    late: bool,
-) -> Result<String, Failure> {
+fn guest_cutoff(model: Model, [start, before, due, cutoff]: [u64; 4], late: bool) -> Run<String> {
     use Op::*;
     let mut d = Driver {
         model,
@@ -558,10 +574,7 @@ fn guest_cutoff(
     Ok(d.trace)
 }
 
-fn memory_pressure(
-    model: Model,
-    [start, before, due, cutoff]: [u64; 4],
-) -> Result<String, Failure> {
+fn memory_pressure(model: Model, [start, before, due, cutoff]: [u64; 4]) -> Run<String> {
     use Op::*;
     let mut d = Driver {
         model,
@@ -632,6 +645,78 @@ fn memory_pressure(
     Ok(d.trace)
 }
 
+fn traffic(io_bytes: u64, io_ops: u64, network_bytes: u64, audit_bytes: u64) -> Traffic {
+    Traffic {
+        io_bytes,
+        io_ops,
+        network_bytes,
+        audit_bytes,
+    }
+}
+
+fn traffic_case(model: Model, [start, before, due, cutoff]: [u64; 4]) -> Run<String> {
+    use Op::*;
+    let mut d = Driver {
+        model,
+        clock: Time::default(),
+        trace: String::new(),
+        record_budget: true,
+    };
+    let grant = |cpu, traffic| Budget {
+        cpu,
+        traffic,
+        deadline: due,
+        ..Budget::cost(0)
+    };
+    let done = Ok(Reply::Done);
+    d.apply(AdvanceTo(start), done)?;
+    d.apply(
+        CarveBudget(ROOT, grant(6, traffic(16, 6, 12, 8))),
+        Ok(Reply::Child(1)),
+    )?;
+    d.apply(
+        CarveBudget(1, grant(3, traffic(10, 3, 6, 4))),
+        Ok(Reply::Child(2)),
+    )?;
+    d.apply(AdvanceTo(before), done)?;
+    d.apply(Charge(1, traffic(3, 1, 2, 1)), done)?;
+    let guest = GuestId(0);
+    d.apply(
+        EnterGuest {
+            home: ROOT,
+            region: 2,
+        },
+        Ok(Reply::Entered(guest)),
+    )?;
+    let first = traffic(4, 1, 3, 2);
+    d.apply(Charge(ROOT, first), Err(Refusal::Busy))?;
+    d.apply(ChargeGuest(guest, first), done)?;
+    // Only the audit charge is short. All other counters must still fit the retry.
+    d.apply(
+        ChargeGuest(guest, traffic(6, 2, 3, 3)),
+        Err(Refusal::Exhausted),
+    )?;
+    d.apply(ChargeGuest(guest, traffic(6, 2, 3, 2)), done)?;
+    d.apply(AdvanceTo(due), done)?;
+    d.apply(ChargeGuest(guest, first), Err(Refusal::Closing))?;
+    d.apply(LeaveGuest(guest), done)?;
+    for id in [2, 1] {
+        for op in [Drain(id), Finalize(id), Close(id)] {
+            d.apply(op, done)?;
+        }
+    }
+    d.apply(AdvanceTo(cutoff), done)?;
+    let root = &d.model.state().accounts[ROOT];
+    if root.traffic_free != traffic(7, 4, 6, 5) || root.traffic_spent != traffic(13, 4, 8, 5) {
+        return Err(Box::new(Failure {
+            step: d.clock.0,
+            op: AdvanceTo(cutoff),
+            fault: Fault::Budget,
+        }));
+    }
+    Ok(d.trace)
+}
+
 /// Run all normal scenarios. A fault injection cannot substitute for a clean run.
 pub fn budget_campaign(tree: &str) -> Result<Evidence<Simulated, String>, String> {
     let (mut trace, ticks) = run_budgets(
@@ -675,6 +760,15 @@ pub fn budget_campaign(tree: &str) -> Result<Evidence<Simulated, String>, String
     .map_err(|e| format!("{label} root: {e:?}"))?;
     trace.push_str("case=MemoryPressure\n");
     trace.push_str(&memory_pressure(model, ticks).map_err(|e| format!("{label} {e:?}"))?);
+    let label = format!("budgets-v1 Simulated tree={tree} case=Traffic");
+    let model = Model::with_funded_close(Budget {
+        cpu: 9,
+        traffic: traffic(20, 8, 14, 10),
+        ..Budget::cost(0)
+    })
+    .map_err(|e| format!("{label} root: {e:?}"))?;
+    trace.push_str("case=Traffic\n");
+    trace.push_str(&traffic_case(model, ticks).map_err(|e| format!("{label} {e:?}"))?);
     Ok(simulated(trace))
 }
 

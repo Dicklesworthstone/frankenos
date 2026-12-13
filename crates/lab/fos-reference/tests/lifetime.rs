@@ -1,6 +1,6 @@
 use fos_reference::{
     Budget, CancelKind, Cleanup, Decision, Handle, Model, Op::*, Phase, ROOT, Refusal, Reply,
-    Rights,
+    Rights, Traffic,
 };
 
 fn rejected(world: &mut Model, op: fos_reference::Op, reason: Refusal) {
@@ -14,6 +14,123 @@ fn handle(result: Result<Reply, Refusal>) -> Handle {
         Ok(Reply::Handle(h)) => h,
         other => panic!("expected handle, got {other:?}"),
     }
+}
+
+#[test]
+fn traffic_shortfalls_never_publish_partial_carves_or_charges() {
+    let units = Traffic {
+        io_bytes: 7,
+        io_ops: 3,
+        network_bytes: 11,
+        audit_bytes: 5,
+    };
+    let root = Budget {
+        cpu: 8,
+        traffic: units,
+        memory_guarantee: 2,
+        ..Budget::cost(10)
+    };
+    let mut m = Model::with_funded_close(root).unwrap();
+    let child = Budget { cpu: 5, ..root };
+    for traffic in [
+        Traffic {
+            io_bytes: 8,
+            ..units
+        },
+        Traffic { io_ops: 4, ..units },
+        Traffic {
+            network_bytes: 12,
+            ..units
+        },
+        Traffic {
+            audit_bytes: 6,
+            ..units
+        },
+    ] {
+        rejected(
+            &mut m,
+            CarveWithGrace(ROOT, Budget { traffic, ..child }, 1),
+            Refusal::Exhausted,
+        );
+        rejected(&mut m, Charge(ROOT, traffic), Refusal::Exhausted);
+    }
+    // The vector fits, but the CPU debit would consume the root's close reserve.
+    rejected(&mut m, CarveBudget(ROOT, root), Refusal::Exhausted);
+    assert_eq!(m.step(CarveWithGrace(ROOT, child, 1)), Ok(Reply::Child(1)));
+    assert_eq!(m.state().accounts[ROOT].traffic_free, Traffic::ZERO);
+    assert_eq!(m.step(Charge(1, units)), Ok(Reply::Done));
+    rejected(&mut m, Charge(1, units), Refusal::Exhausted);
+    assert_eq!(m.step(Cancel(1)), Ok(Reply::Done));
+    assert_eq!(m.step(DrainUntil(1, 9)), Ok(Reply::Done));
+    rejected(&mut m, Charge(1, Traffic::ZERO), Refusal::Closing);
+    for op in [FinishCleanup(1), Finalize(1), Close(1)] {
+        assert_eq!(m.step(op), Ok(Reply::Done));
+    }
+    rejected(&mut m, Close(1), Refusal::WrongPhase);
+    for account in &m.state().accounts {
+        assert_eq!(account.traffic_spent, units);
+        assert_eq!(account.traffic_free, Traffic::ZERO);
+    }
+}
+
+#[test]
+fn nested_guests_charge_only_the_current_scope_up_to_u64_max() {
+    use fos_reference::GuestId;
+    let maximum = Traffic {
+        io_bytes: u64::MAX,
+        io_ops: u64::MAX,
+        network_bytes: u64::MAX,
+        audit_bytes: u64::MAX,
+    };
+    let grant = |cpu| Budget {
+        cpu,
+        traffic: maximum,
+        ..Budget::cost(0)
+    };
+    let mut m = Model::with_funded_close(grant(5)).unwrap();
+    for id in [1, 2] {
+        assert_eq!(
+            m.step(CarveBudget(id - 1, grant(if id == 1 { 4 } else { 2 }))),
+            Ok(Reply::Child(id))
+        );
+        assert_eq!(
+            m.step(EnterGuest {
+                home: ROOT,
+                region: id
+            }),
+            Ok(Reply::Entered(GuestId(id - 1)))
+        );
+    }
+    let inner = GuestId(1);
+    let one = Traffic {
+        io_bytes: 1,
+        ..Traffic::ZERO
+    };
+    rejected(&mut m, ChargeGuest(GuestId(0), one), Refusal::Busy);
+    rejected(&mut m, Charge(ROOT, one), Refusal::Busy);
+    assert_eq!(
+        m.step(ChargeGuest(
+            inner,
+            Traffic {
+                io_bytes: u64::MAX - 1,
+                ..maximum
+            }
+        )),
+        Ok(Reply::Done)
+    );
+    assert_eq!(m.state().accounts[2].traffic_free, one);
+    assert_eq!(m.step(ChargeGuest(inner, one)), Ok(Reply::Done));
+    rejected(&mut m, ChargeGuest(inner, one), Refusal::Exhausted);
+    for id in [2, 1] {
+        let scope = GuestId(id - 1);
+        assert_eq!(m.step(LeaveGuest(scope)), Ok(Reply::Done));
+        rejected(&mut m, ChargeGuest(scope, one), Refusal::Stale);
+        for op in [Cancel(id), Drain(id), Finalize(id), Close(id)] {
+            assert_eq!(m.step(op), Ok(Reply::Done));
+        }
+        assert_eq!(m.state().accounts[id - 1].traffic_spent, maximum);
+    }
+    rejected(&mut m, Charge(ROOT, one), Refusal::Exhausted);
 }
 
 #[test]

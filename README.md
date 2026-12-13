@@ -609,6 +609,8 @@ Compare `GuestReturned` and `GuestExpired`. The local member finishes at tick 70
 
 In `MemoryPressure`, two children each have a guarantee of two units under a parent limit of five. Moving a handle changes their charges from 3 and 2 to 2 and 3. A second move would leave charges of 1 and 4. The first child still has a guarantee of 2, so that move would require 6 units. Watch it succeed after the receiver releases an entry. Each simulated unit represents one object or handle entry. The trace shows guarantee, effective limit, guarantee kept locally and local use in that order.
 
+In `Traffic`, the guest has 6 I/O bytes, 2 I/O operations, 3 network bytes and 2 audit bytes left. Step 9 asks for one extra audit byte. The entire request fails, so the guest can spend the exact remainder at step 10. Follow the `traffic2` field through both steps. The three groups show grant, free and spent in that order. These are simulated charges. No I/O request or packet leaves the lab.
+
 ```sh
 cargo run --quiet --locked --offline -p fos-lab -- budgets |
   cargo run --quiet --locked --offline -p fos-lab --bin spark-replay -- budgets

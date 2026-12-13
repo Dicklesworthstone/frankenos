@@ -105,6 +105,83 @@ fn control(m: &mut Model, op: Op, fault: Fault, corrupt: impl FnOnce(&mut State)
 }
 
 #[test]
+fn traffic_oracle_rejects_balanced_wrong_payers_and_double_retirement() {
+    use fos_reference::{GuestId, Op::*, Refusal, Traffic};
+    let grant = |cpu, amount| Budget {
+        cpu,
+        traffic: Traffic {
+            io_bytes: amount,
+            io_ops: amount,
+            network_bytes: amount,
+            audit_bytes: amount,
+        },
+        ..Budget::cost(0)
+    };
+    let mut m = Model::with_funded_close(grant(4, 20)).unwrap();
+    let done = Ok(Reply::Done);
+    control(&mut m, CarveBudget(0, grant(3, 10)), Fault::Budget, |s| {
+        // Keep both accounts balanced, but quietly enlarge the child's grant.
+        s.accounts[0].traffic_free.network_bytes -= 1;
+        s.accounts[1].grant.traffic.network_bytes += 1;
+        s.accounts[1].traffic_free.network_bytes += 1;
+    });
+    let guest = GuestId(0);
+    observed(
+        &mut m,
+        EnterGuest { home: 0, region: 1 },
+        Ok(Reply::Entered(guest)),
+    );
+    let amount = Traffic {
+        io_bytes: 4,
+        io_ops: 1,
+        network_bytes: 3,
+        audit_bytes: 2,
+    };
+    let op = ChargeGuest(guest, amount);
+    assert_eq!(
+        check(m.state(), op, Err(Refusal::Exhausted), m.state()),
+        Err(Fault::UnexpectedReply)
+    );
+    control(&mut m, op, Fault::Budget, |s| {
+        s.accounts[1].traffic_spent.network_bytes -= 1;
+        s.accounts[1].traffic_free.network_bytes += 1;
+        s.accounts[0].traffic_spent.network_bytes += 1;
+        s.accounts[0].traffic_free.network_bytes -= 1;
+    });
+    observed(&mut m, LeaveGuest(guest), done);
+    control(&mut m, Charge(1, amount), Fault::Budget, |s| {
+        let a = &mut s.accounts[1];
+        std::mem::swap(&mut a.traffic_free.io_ops, &mut a.traffic_free.audit_bytes);
+        std::mem::swap(
+            &mut a.traffic_spent.io_ops,
+            &mut a.traffic_spent.audit_bytes,
+        );
+    });
+    let overdrawn = Charge(
+        1,
+        Traffic {
+            audit_bytes: 7,
+            ..Traffic::ZERO
+        },
+    );
+    observed(&mut m, overdrawn, Err(Refusal::Exhausted));
+    assert_eq!(
+        check(m.state(), overdrawn, done, m.state()),
+        Err(Fault::Budget)
+    );
+    for op in [Cancel(1), Drain(1), Finalize(1)] {
+        observed(&mut m, op, done);
+    }
+    control(&mut m, Close(1), Fault::Budget, |s| {
+        s.accounts[0].traffic_free.io_bytes -= 8;
+        s.accounts[0].traffic_spent.io_bytes += 8;
+    });
+    control(&mut m, AdvanceTo(1), Fault::Budget, |s| {
+        s.accounts[0].traffic_free.audit_bytes += 1;
+    });
+}
+
+#[test]
 fn memory_oracle_rejects_reassigned_charges_and_early_refunds() {
     use fos_reference::{Handle, Op::*, Refusal};
     let budget = |guarantee, limit| Budget {

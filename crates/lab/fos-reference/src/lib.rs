@@ -61,12 +61,41 @@ impl Cleanup {
     }
 }
 
+/// Independent consumables at simulated admission (§7.5). No device work is issued.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Traffic {
+    pub io_bytes: u64,
+    pub io_ops: u64,
+    pub network_bytes: u64,
+    pub audit_bytes: u64,
+}
+
+impl Traffic {
+    pub const ZERO: Self = Self {
+        io_bytes: 0,
+        io_ops: 0,
+        network_bytes: 0,
+        audit_bytes: 0,
+    };
+
+    fn checked(self, other: Self, op: fn(u64, u64) -> Option<u64>) -> Result<Self, Refusal> {
+        let apply = |a, b| op(a, b).ok_or(Refusal::Exhausted);
+        Ok(Self {
+            io_bytes: apply(self.io_bytes, other.io_bytes)?,
+            io_ops: apply(self.io_ops, other.io_ops)?,
+            network_bytes: apply(self.network_bytes, other.network_bytes)?,
+            audit_bytes: apply(self.audit_bytes, other.audit_bytes)?,
+        })
+    }
+}
+
 /// Consumables and ordering attributes at region open (§7.5). The deadline
 /// is absolute in model ticks, independent of the user cleanup allowance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Budget {
     pub cost: u64,
     pub cpu: u64,
+    pub traffic: Traffic,
     pub memory_guarantee: u64,
     pub memory_limit: u64,
     pub priority_ceiling: u8,
@@ -78,6 +107,7 @@ impl Budget {
         Self {
             cost,
             cpu: 0,
+            traffic: Traffic::ZERO,
             memory_guarantee: 0,
             memory_limit: u64::MAX,
             priority_ceiling: u8::MAX,
@@ -107,6 +137,8 @@ pub struct Account {
     /// Teardown liability in the funded profile. Closed accounts retain Some(0).
     pub cpu_protected: Option<u64>,
     pub cpu_spent: u64,
+    pub traffic_free: Traffic,
+    pub traffic_spent: Traffic,
 }
 
 impl Account {
@@ -126,6 +158,8 @@ impl Account {
             cpu_grace: None,
             cpu_protected: None,
             cpu_spent: 0,
+            traffic_free: grant.traffic,
+            traffic_spent: Traffic::ZERO,
         }
     }
 
@@ -145,6 +179,13 @@ impl Account {
         let free = self.free.checked_sub(cost).ok_or(Refusal::Exhausted)?;
         let cpu_free = self.cpu_free.checked_sub(cpu).ok_or(Refusal::Exhausted)?;
         (self.free, self.cpu_free) = (free, cpu_free);
+        Ok(())
+    }
+
+    fn charge(&mut self, amount: Traffic) -> Result<(), Refusal> {
+        let free = self.traffic_free.checked(amount, u64::checked_sub)?;
+        let spent = self.traffic_spent.checked(amount, u64::checked_add)?;
+        (self.traffic_free, self.traffic_spent) = (free, spent);
         Ok(())
     }
 
@@ -269,6 +310,7 @@ pub enum Op {
     CarveWithGrace(Region, Budget, u64),
     Spend(Region, u64),
     SpendCpu(Region, u64),
+    Charge(Region, Traffic),
     SpendCleanup(Region, u64),
     /// Already authorized by the driver. Only the funded model admits guests.
     EnterGuest {
@@ -276,6 +318,7 @@ pub enum Op {
         region: Region,
     },
     SpendGuestCpu(GuestId, u64),
+    ChargeGuest(GuestId, Traffic),
     LeaveGuest(GuestId),
     Reserve(Region, u64),
     Commit(Ticket),
@@ -440,6 +483,13 @@ impl Model {
         Ok(*g)
     }
 
+    fn guest_payer(&mut self, id: GuestId) -> Result<&mut Account, Refusal> {
+        let guest = self.current_guest(id)?;
+        self.open(guest.home)?;
+        self.open(guest.region)?;
+        Ok(&mut self.0.accounts[guest.region])
+    }
+
     fn has_visitors(&self, region: Region) -> bool {
         self.0.guests.iter().any(|g| g.active && g.region == region)
     }
@@ -522,8 +572,12 @@ impl Model {
             child.debit(0, units)?;
             child.cpu_grace = grace;
         }
+        let traffic = payer
+            .traffic_free
+            .checked(grant.traffic, u64::checked_sub)?;
         let payer = &mut self.0.accounts[parent];
         payer.debit(grant.cost, grant.cpu)?;
+        payer.traffic_free = traffic;
         payer.memory_unassigned -= grant.memory_guarantee;
         let id = self.0.accounts.len();
         self.0.accounts.push(child);
@@ -712,11 +766,15 @@ impl Model {
             }
             Phase::Finalizing => {
                 let parent = a.parent.ok_or(Refusal::Denied)?;
+                let p = &self.0.accounts[parent];
+                let available = p.traffic_free.checked(a.traffic_free, u64::checked_add)?;
+                let spent_traffic = p.traffic_spent.checked(a.traffic_spent, u64::checked_add)?;
                 let (free, spent) = (a.free, a.spent);
                 let guarantee = a.grant.memory_guarantee;
                 let cpu_return = a.cpu_free + a.cpu_grace.unwrap_or(0);
                 let remaining = a.cpu_protected.unwrap_or(0);
                 let retiring = &mut self.0.accounts[id];
+                retiring.traffic_free = Traffic::ZERO;
                 retiring.memory_local = 0;
                 retiring.memory_unassigned = 0;
                 retiring.charge_teardown(remaining);
@@ -728,6 +786,8 @@ impl Model {
                     }
                 }
                 let p = &mut self.0.accounts[parent];
+                p.traffic_free = available;
+                p.traffic_spent = spent_traffic;
                 p.free += free;
                 p.memory_unassigned += guarantee;
                 p.spent += spent;
@@ -774,6 +834,7 @@ impl Model {
                 payer.debit(0, amount)?;
                 payer.cpu_spent += amount;
             }
+            Op::Charge(id, amount) => self.payer(id)?.charge(amount)?,
             Op::SpendCleanup(id, amount) => {
                 self.at_home(id)?;
                 let a = self.0.accounts.get_mut(id).ok_or(Refusal::NoRegion)?;
@@ -789,13 +850,11 @@ impl Model {
             }
             Op::EnterGuest { home, region } => return self.enter_guest(home, region),
             Op::SpendGuestCpu(id, units) => {
-                let g = self.current_guest(id)?;
-                self.open(g.home)?;
-                self.open(g.region)?;
-                let payer = &mut self.0.accounts[g.region];
+                let payer = self.guest_payer(id)?;
                 payer.debit(0, units)?;
                 payer.cpu_spent += units;
             }
+            Op::ChargeGuest(id, amount) => self.guest_payer(id)?.charge(amount)?,
             Op::LeaveGuest(id) => {
                 let g = self.current_guest(id)?;
                 if self.account(g.home)?.cleanup == Cleanup::Expired {

@@ -1,7 +1,7 @@
 //! Observational checks. Never call a model transition to compute an expectation.
 use fos_reference::{
     CancelKind, Cleanup, Decision, Guest, GuestId, Holder, ObligationKind, Op, Phase, ROOT,
-    Refusal, Region, Reply, State, Ticket,
+    Refusal, Region, Reply, State, Ticket, Traffic,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +75,22 @@ fn memory(s: &State, candidate: Option<(Region, u64, Option<Region>)>) -> Result
     Ok(())
 }
 
+// Keep this decomposition independent of the model's arithmetic.
+fn counters(t: Traffic) -> [u128; 4] {
+    [t.io_bytes, t.io_ops, t.network_bytes, t.audit_bytes].map(u128::from)
+}
+
+fn traffic_fits(request: Traffic, available: Traffic) -> Result<(), Refusal> {
+    if counters(request)
+        .into_iter()
+        .zip(counters(available))
+        .any(|(need, free)| need > free)
+    {
+        return Err(Refusal::Exhausted);
+    }
+    Ok(())
+}
+
 // Check eligibility against the previous observation only. In particular, a
 // service that refuses every operation must not pass by leaving state intact.
 fn admission(s: &State, op: Op) -> Result<(), Refusal> {
@@ -135,6 +151,7 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
             if request.memory_guarantee != 0 {
                 fits(id, request.memory_guarantee, None)?;
             }
+            traffic_fits(request.traffic, parent.traffic_free)?;
         }
         Op::SpendCleanup(id, n) => {
             at_home(id)?;
@@ -155,6 +172,11 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
                 return Err(Exhausted);
             }
         }
+        Op::Charge(id, amount) => {
+            open(id)?;
+            at_home(id)?;
+            traffic_fits(amount, account(id)?.traffic_free)?;
+        }
         Op::EnterGuest { home, region } => {
             open(home)?;
             open(region)?;
@@ -172,7 +194,9 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
             }
             capacity(region, 1)?;
         }
-        Op::SpendGuestCpu(GuestId(id), _) | Op::LeaveGuest(GuestId(id)) => {
+        Op::SpendGuestCpu(GuestId(id), _)
+        | Op::ChargeGuest(GuestId(id), _)
+        | Op::LeaveGuest(GuestId(id)) => {
             let guest = s.guests.get(id).filter(|g| g.active).ok_or(Stale)?;
             // A later active entry of another home never blocks this return.
             if s.guests[id + 1..]
@@ -181,14 +205,21 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
             {
                 return Err(Busy);
             }
-            if let Op::SpendGuestCpu(_, n) = op {
+            if matches!(op, Op::LeaveGuest(_)) {
+                if account(guest.home)?.cleanup == Cleanup::Expired {
+                    return Err(Closing);
+                }
+            } else {
                 open(guest.home)?;
                 open(guest.region)?;
-                if n > account(guest.region)?.cpu_free {
+                let payer = account(guest.region)?;
+                if let Op::ChargeGuest(_, amount) = op {
+                    traffic_fits(amount, payer.traffic_free)?;
+                } else if let Op::SpendGuestCpu(_, n) = op
+                    && n > payer.cpu_free
+                {
                     return Err(Exhausted);
                 }
-            } else if account(guest.home)?.cleanup == Cleanup::Expired {
-                return Err(Closing);
             }
         }
         Op::Carve(id, n) | Op::Spend(id, n) | Op::Reserve(id, n) => {
@@ -579,11 +610,11 @@ pub fn check(
             return Err(Fault::Ownership);
         }
         let limit = before.accounts.get(parent).ok_or(Fault::Ownership)?.grant;
-        let (guarantee, requested_limit) = match op {
+        let (guarantee, requested_limit, traffic) = match op {
             Op::CarveBudget(_, b) | Op::CarveWithGrace(_, b, _) => {
-                (b.memory_guarantee, b.memory_limit)
+                (b.memory_guarantee, b.memory_limit, b.traffic)
             }
-            _ => (0, u64::MAX),
+            _ => (0, u64::MAX, Traffic::ZERO),
         };
         let grace = match op {
             Op::CarveWithGrace(_, _, n) => Some(n),
@@ -591,6 +622,9 @@ pub fn check(
         };
         if (child.free, child.grant.cost) != (cost, cost)
             || child.grant.cpu != cpu
+            || child.grant.traffic != traffic
+            || child.traffic_free != traffic
+            || child.traffic_spent != Traffic::ZERO
             || child.grant.memory_guarantee != guarantee
             || child.grant.memory_limit != requested_limit.min(limit.memory_limit)
             || child.cpu_grace != grace
@@ -620,6 +654,7 @@ pub fn check(
         if a.phase == Phase::Closed
             && (a.free != 0
                 || a.cpu_free != 0
+                || a.traffic_free != Traffic::ZERO
                 || a.cpu_grace.is_some()
                 || a.escrow != 0
                 || children.clone().next().is_some()
@@ -697,8 +732,15 @@ pub fn check(
             // Reconstruct both sides in wider arithmetic, including zero-cost tickets.
             let held: u128 = outstanding.map(|t| u128::from(t.amount)).sum();
             let carved: u128 = children.clone().map(|c| u128::from(c.grant.cost)).sum();
-            let cpu: u128 = children.map(|c| u128::from(c.grant.cpu)).sum();
+            let cpu: u128 = children.clone().map(|c| u128::from(c.grant.cpu)).sum();
+            let mut used = counters(a.traffic_spent);
+            for charge in children.map(|c| c.grant.traffic).chain([a.traffic_free]) {
+                for (total, units) in used.iter_mut().zip(counters(charge)) {
+                    *total += units;
+                }
+            }
             if held != u128::from(a.escrow)
+                || used != counters(a.grant.traffic)
                 || held + carved + u128::from(a.free) + u128::from(a.spent)
                     != u128::from(a.grant.cost)
                 || cpu
@@ -789,6 +831,23 @@ pub fn check(
         _ => 0,
     };
     for (i, old) in before.accounts.iter().enumerate() {
+        let billed = match (op, reply) {
+            (Op::Charge(id, amount), Ok(_)) if id == i => amount,
+            (Op::ChargeGuest(GuestId(id), amount), Ok(_)) if before.guests[id].region == i => {
+                amount
+            }
+            (Op::Close(id), Ok(_)) if before.accounts[id].parent == Some(i) => {
+                before.accounts[id].traffic_spent
+            }
+            _ => Traffic::ZERO,
+        };
+        let mut expected = counters(old.traffic_spent);
+        for (total, units) in expected.iter_mut().zip(counters(billed)) {
+            *total += units;
+        }
+        if expected != counters(after.accounts[i].traffic_spent) {
+            return Err(Fault::Budget);
+        }
         let (cost, cpu) = match (op, reply) {
             (Op::Spend(id, n), Ok(_)) if id == i => (n, 0),
             (Op::SpendCpu(id, n) | Op::SpendCleanup(id, n), Ok(_)) if id == i => (0, u128::from(n)),
@@ -848,7 +907,9 @@ fn check_access(before: &State, op: Op, reply: Reply, after: &State) -> Result<(
             | Op::Abort(_)
             | Op::Spend(..)
             | Op::SpendCpu(..)
+            | Op::Charge(..)
             | Op::SpendGuestCpu(..)
+            | Op::ChargeGuest(..)
             | Op::LeaveGuest(_)
             | Op::SpendCleanup(..)
             | Op::Cancel(_)

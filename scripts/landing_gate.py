@@ -68,6 +68,7 @@ CASES = {
     "graft": ["proc_status", "proc_limits", "proc_statm", "proc_uid_map"],
     "fos-lab": ["tests::simulated_clock_follows_the_shared_contract"],
     "controls": [
+        "traffic_oracle_rejects_balanced_wrong_payers_and_double_retirement",
         "memory_oracle_rejects_reassigned_charges_and_early_refunds",
         "memory_limit_sweep_distinguishes_guaranteed_and_shared_capacity",
         "guest_cutoff_races_cover_local_completion_return_and_home_exit",
@@ -115,6 +116,7 @@ CASES = {
         "leaked_guards_stop_at_the_first_return_boundary",
     ],
     "replay": [
+        "replay_rejects_a_balanced_traffic_charge_at_the_first_changed_step",
         "replay_rejects_a_balanced_memory_charge_on_the_wrong_owner",
         "replay_rejects_a_lost_or_shifted_guest_cutoff",
         "replay_rejects_early_guest_departure_and_changed_billing_region",
@@ -133,6 +135,8 @@ CASES = {
     ],
     "fos-reference": ["tests::retire_the_last_generation_instead_of_wrapping_the_slot"],
     "lifetime": [
+        "traffic_shortfalls_never_publish_partial_carves_or_charges",
+        "nested_guests_charge_only_the_current_scope_up_to_u64_max",
         "memory_guarantees_are_carved_once_and_limits_are_inherited",
         "memory_pressure_never_publishes_partial_debits_or_wraps",
         "late_guest_return_cannot_erase_the_drain_cutoff",

@@ -177,6 +177,22 @@ fn budget_deadlines_and_cleanup_replay_across_processes() {
     assert!(lines[18].contains("Err(Revoked) now=70"));
     assert!(lines[23].starts_with("23 Close(2) Ok(Done) now=72 r0=Open/0/0/0/0/0 cpu=12/6/5"));
     assert!(lines[23].contains("mem0=4/5/4/0 mem1=2/5/0/0 mem2=2/4/0/0"));
+    let traffic = cases.next().unwrap();
+    let steps: Vec<_> = traffic.lines().collect();
+    assert_eq!(steps[0], "Traffic");
+    assert_eq!(steps.len(), 21);
+    assert!(steps[7].contains("Err(Busy) now=69"));
+    assert!(steps[8].contains("traffic2=10,3,6,4/6,2,3,2/4,1,3,2"));
+    assert!(steps[9].contains("Err(Exhausted) now=69"));
+    assert_eq!(
+        steps[8].split_once(" now=").unwrap().1,
+        steps[9].split_once(" now=").unwrap().1
+    );
+    assert!(steps[10].contains("traffic2=10,3,6,4/0,0,0,0/10,3,6,4"));
+    assert!(steps[12].contains("Err(Closing) now=70"));
+    assert!(steps[16].contains("traffic1=16,6,12,8/3,2,4,3/13,4,8,5"));
+    assert!(steps[20].contains("traffic0=20,8,14,10/7,4,6,5/13,4,8,5"));
+    assert!(steps[20].contains("traffic1=16,6,12,8/0,0,0,0/13,4,8,5"));
     assert!(cases.next().is_none());
     let verified = replay_process(&["budgets"], trace.as_bytes());
     assert!(verified.status.success(), "{:?}", verified.stderr);
@@ -189,6 +205,30 @@ fn budget_deadlines_and_cleanup_replay_across_processes() {
     let refused = replay_process(&["budgets"], damaged.as_bytes());
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("budget replay diverged at line 5"));
+}
+
+#[test]
+fn replay_rejects_a_balanced_traffic_charge_at_the_first_changed_step() {
+    let trace = fos_lab::budget_campaign("unbound").unwrap();
+    let record = trace.value();
+    let old = "traffic2=10,3,6,4/6,2,3,2/4,1,3,2";
+    let line = record.lines().position(|row| row.contains(old)).unwrap() + 1;
+    assert!(
+        record
+            .lines()
+            .nth(line - 1)
+            .unwrap()
+            .starts_with("8 ChargeGuest(")
+    );
+    let changed = record.replacen(old, "traffic2=10,3,6,4/6,2,4,1/4,1,2,3", 1);
+    let result = replay_process(&["budgets"], changed.as_bytes());
+    assert!(!result.status.success() && result.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&result.stderr)
+            .contains(&format!("budget replay diverged at line {line}"))
+    );
+    let (prefix, _) = record.split_once("case=Traffic\n").unwrap();
+    assert!(fos_lab::replay_budgets(prefix, "unbound").is_err());
 }
 
 #[test]
