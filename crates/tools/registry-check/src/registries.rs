@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use crate::json;
 use crate::toml::{self, Document, Table};
 use crate::{Invariant, Reason, check_binding};
 
@@ -75,6 +76,9 @@ pub enum RegistryReason {
     ForbiddenNativeC,
     UnreviewedTransitiveDep,
     InvalidClosureSpec,
+    InvalidToolRow,
+    UnledgeredDevTool,
+    UnreviewedDevTool,
 }
 
 impl fmt::Display for RegistryReason {
@@ -117,6 +121,9 @@ impl fmt::Display for RegistryReason {
             Self::ForbiddenNativeC => "ForbiddenNativeC",
             Self::UnreviewedTransitiveDep => "UnreviewedTransitiveDep",
             Self::InvalidClosureSpec => "InvalidClosureSpec",
+            Self::InvalidToolRow => "InvalidToolRow",
+            Self::UnledgeredDevTool => "UnledgeredDevTool",
+            Self::UnreviewedDevTool => "UnreviewedDevTool",
         })
     }
 }
@@ -1781,8 +1788,28 @@ pub struct DepsReport {
     pub decisions: usize,
     pub decided: usize,
     pub open: usize,
+    pub tools: usize,
     pub closure_edges: usize,
 }
+
+/// Verified build-time tool fields extracted from a GOV.09 G2 GenMC JSON record.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GenmcRecordTools {
+    pub schema: u64,
+    pub genmc: String,
+    pub genmc_llvm: String,
+    pub proof_rustc: String,
+    pub proof_llvm: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GenmcToolsReport {
+    pub matched_tools: usize,
+    pub decided_tools: usize,
+    pub open_tools: usize,
+}
+
+const DEV_TOOL_AREA: &str = "dev-tool";
 
 const REQUIRED_GOV06_AREAS: &[&str] = &[
     "kernel-crypto",
@@ -1802,6 +1829,53 @@ fn is_valid_crate_ident(name: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         && !name.starts_with('-')
+}
+
+fn is_valid_tool_ident(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+        && !name.starts_with('-')
+}
+
+fn is_placeholder_value(val: &str) -> bool {
+    let lower = val.trim().to_ascii_lowercase();
+    lower.is_empty() || lower.starts_with("pending") || lower.starts_with("todo") || lower == "tbd"
+}
+
+fn is_valid_llvm_version(val: &str) -> bool {
+    if val.is_empty() || val.len() > 32 {
+        return false;
+    }
+    let mut count = 0usize;
+    for part in val.split('.') {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        count += 1;
+    }
+    (1..=4).contains(&count)
+}
+
+fn llvm_major(val: &str) -> &str {
+    val.split('.').next().unwrap_or("")
+}
+
+fn is_valid_hex64(val: &str) -> bool {
+    val.len() == 64
+        && val
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn is_valid_tool_source(val: &str) -> bool {
+    val.starts_with("https://")
+        && val.len() > "https://".len()
+        && !val
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b < 0x20 || b == 0x7f)
 }
 
 fn is_tokio_ecosystem_crate(name: &str) -> bool {
@@ -1837,11 +1911,18 @@ struct ParsedDepDecision {
     closure: BTreeSet<String>,
 }
 
-/// GOV.06 dependency admission & transitive closure validator (`registries/deps.toml`, plan §32.5).
-pub fn check_deps_text(
+struct ParsedDevTool {
+    row: usize,
+    id: String,
+    pin: String,
+    llvm: String,
+    decided: bool,
+}
+
+fn parse_and_validate_deps(
     text: &str,
     observed: &[DepClosureObservation],
-) -> Result<DepsReport, RegistryFinding> {
+) -> Result<(DepsReport, BTreeMap<String, ParsedDevTool>), RegistryFinding> {
     let doc = parse_registry(text, "deps.toml", RegistryGroup::Deps)?;
 
     let rows = doc
@@ -1860,6 +1941,7 @@ pub fn check_deps_text(
     let mut seen_ids = BTreeSet::new();
     let mut seen_areas = BTreeSet::new();
     let mut by_id: BTreeMap<String, ParsedDepDecision> = BTreeMap::new();
+    let mut dev_tools: BTreeMap<String, ParsedDevTool> = BTreeMap::new();
     let mut decided_count = 0usize;
     let mut open_count = 0usize;
 
@@ -1888,21 +1970,24 @@ pub fn check_deps_text(
             row,
             RegistryReason::UnknownArea,
         )?;
-        if !REQUIRED_GOV06_AREAS.contains(&area) {
-            return Err(finding(
-                RegistryGroup::Deps,
-                row,
-                area,
-                RegistryReason::UnknownArea,
-            ));
-        }
-        if !seen_areas.insert(area.to_owned()) {
-            return Err(finding(
-                RegistryGroup::Deps,
-                row,
-                area,
-                RegistryReason::DuplicateId,
-            ));
+        let is_dev_tool = area == DEV_TOOL_AREA;
+        if !is_dev_tool {
+            if !REQUIRED_GOV06_AREAS.contains(&area) {
+                return Err(finding(
+                    RegistryGroup::Deps,
+                    row,
+                    area,
+                    RegistryReason::UnknownArea,
+                ));
+            }
+            if !seen_areas.insert(area.to_owned()) {
+                return Err(finding(
+                    RegistryGroup::Deps,
+                    row,
+                    area,
+                    RegistryReason::DuplicateId,
+                ));
+            }
         }
 
         req_non_empty(
@@ -1957,6 +2042,45 @@ pub fn check_deps_text(
             ));
         }
 
+        let dev_tool_fields = if is_dev_tool {
+            if scope != "tool" || table.get_bool("ships") != Some(false) {
+                return Err(finding(
+                    RegistryGroup::Deps,
+                    row,
+                    id,
+                    RegistryReason::InvalidToolRow,
+                ));
+            }
+            let tool = table.get_str("tool").unwrap_or("").trim();
+            let pin = table.get_str("pin").unwrap_or("").trim();
+            let llvm = table.get_str("llvm").unwrap_or("").trim();
+            let source = table.get_str("source").unwrap_or("").trim();
+            if !is_valid_tool_ident(tool)
+                || is_placeholder_value(pin)
+                || pin.bytes().any(|b| b < 0x20 || b == 0x7f)
+                || !is_valid_llvm_version(llvm)
+                || !is_valid_tool_source(source)
+            {
+                return Err(finding(
+                    RegistryGroup::Deps,
+                    row,
+                    id,
+                    RegistryReason::InvalidToolRow,
+                ));
+            }
+            if dev_tools.contains_key(tool) {
+                return Err(finding(
+                    RegistryGroup::Deps,
+                    row,
+                    tool,
+                    RegistryReason::DuplicateId,
+                ));
+            }
+            Some((tool.to_owned(), pin.to_owned(), llvm.to_owned()))
+        } else {
+            None
+        };
+
         let Some(no_c) = table.get_bool("no_c") else {
             return Err(finding(
                 RegistryGroup::Deps,
@@ -1965,7 +2089,8 @@ pub fn check_deps_text(
                 RegistryReason::ParseError,
             ));
         };
-        if !no_c && scope != "confined-helper" {
+        let c_permitted = scope == "confined-helper" || (is_dev_tool && scope == "tool");
+        if !no_c && !c_permitted {
             return Err(finding(
                 RegistryGroup::Deps,
                 row,
@@ -1993,11 +2118,7 @@ pub fn check_deps_text(
                         RegistryReason::MissingReviewer,
                     ));
                 }
-                let digest_lower = unsafe_digest.to_ascii_lowercase();
-                if digest_lower.starts_with("pending")
-                    || digest_lower.starts_with("todo")
-                    || digest_lower == "tbd"
-                {
+                if is_placeholder_value(unsafe_digest) {
                     return Err(finding(
                         RegistryGroup::Deps,
                         row,
@@ -2101,6 +2222,15 @@ pub fn check_deps_text(
             ));
         }
 
+        if is_dev_tool && (!admitted.is_empty() || !closure.is_empty()) {
+            return Err(finding(
+                RegistryGroup::Deps,
+                row,
+                id,
+                RegistryReason::InvalidClosureSpec,
+            ));
+        }
+
         if !is_decided && (!admitted.is_empty() || !closure.is_empty()) {
             return Err(finding(
                 RegistryGroup::Deps,
@@ -2119,6 +2249,19 @@ pub fn check_deps_text(
                     RegistryReason::InvalidClosureSpec,
                 ));
             }
+        }
+
+        if let Some((tool, pin, llvm)) = dev_tool_fields {
+            dev_tools.insert(
+                tool,
+                ParsedDevTool {
+                    row,
+                    id: id.to_owned(),
+                    pin,
+                    llvm,
+                    decided: is_decided,
+                },
+            );
         }
 
         by_id.insert(
@@ -2190,10 +2333,165 @@ pub fn check_deps_text(
         }
     }
 
-    Ok(DepsReport {
+    let report = DepsReport {
         decisions: rows.len(),
         decided: decided_count,
         open: open_count,
+        tools: dev_tools.len(),
         closure_edges: observed.len(),
+    };
+    Ok((report, dev_tools))
+}
+
+/// GOV.06 dependency admission & transitive closure validator (`registries/deps.toml`, plan §32.5).
+pub fn check_deps_text(
+    text: &str,
+    observed: &[DepClosureObservation],
+) -> Result<DepsReport, RegistryFinding> {
+    parse_and_validate_deps(text, observed).map(|(report, _)| report)
+}
+
+/// Parse the build-time tool identity fields from one `fos-mir-gate` GenMC JSON record.
+/// Rejects oversized payloads, duplicate keys, missing required fields, and invalid schemas.
+pub fn parse_genmc_record_tools(record_json: &str) -> Result<GenmcRecordTools, &'static str> {
+    let map = json::parse_object(record_json)?;
+    let schema = map
+        .get("schema")
+        .and_then(json::Value::as_u64)
+        .filter(|&s| s == 1 || s == 2)
+        .ok_or("missing or unsupported genmc record schema")?;
+    let case = map
+        .get("case")
+        .and_then(json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("missing genmc record case")?;
+    let _ = case;
+    let coverage = map
+        .get("coverage")
+        .and_then(json::Value::as_str)
+        .ok_or("missing genmc record coverage")?;
+    if coverage != "bounded" {
+        return Err("unsupported genmc record coverage");
+    }
+    let verdict = map
+        .get("verdict")
+        .and_then(json::Value::as_str)
+        .ok_or("missing genmc record verdict")?;
+    if !matches!(
+        verdict,
+        "bounded-clean" | "violation" | "trace-divergence" | "uncovered"
+    ) {
+        return Err("unsupported genmc record verdict");
+    }
+    let digest = map
+        .get("digest")
+        .and_then(json::Value::as_str)
+        .ok_or("missing genmc record digest")?;
+    if !is_valid_hex64(digest) {
+        return Err("invalid genmc record digest");
+    }
+    let req_str = |key: &str| -> Result<String, &'static str> {
+        let val = map
+            .get(key)
+            .and_then(json::Value::as_str)
+            .filter(|s| !s.is_empty() && s.trim() == *s)
+            .ok_or("missing or untrimmed genmc tool field")?;
+        if val.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err("control byte in genmc tool field");
+        }
+        Ok(val.to_owned())
+    };
+    Ok(GenmcRecordTools {
+        schema,
+        genmc: req_str("genmc")?,
+        genmc_llvm: req_str("genmc_llvm")?,
+        proof_rustc: req_str("proof_rustc")?,
+        proof_llvm: req_str("proof_llvm")?,
     })
+}
+
+/// Validate parsed GenMC record tools against `area = "dev-tool"` rows in `registries/deps.toml`.
+pub fn check_genmc_record_tools(
+    deps_toml: &str,
+    record: &GenmcRecordTools,
+    require_decided: bool,
+) -> Result<GenmcToolsReport, RegistryFinding> {
+    let (_, dev_tools) = parse_and_validate_deps(deps_toml, &[])?;
+    if !is_valid_llvm_version(&record.genmc_llvm)
+        || !is_valid_llvm_version(&record.proof_llvm)
+        || llvm_major(&record.genmc_llvm) != llvm_major(&record.proof_llvm)
+    {
+        return Err(finding(
+            RegistryGroup::Deps,
+            1,
+            "dev-tool/llvm-major",
+            RegistryReason::UnledgeredDevTool,
+        ));
+    }
+
+    let checks = [
+        ("genmc", record.genmc.as_str(), record.genmc_llvm.as_str()),
+        (
+            "proof_rustc",
+            record.proof_rustc.as_str(),
+            record.proof_llvm.as_str(),
+        ),
+    ];
+    let mut decided_tools = 0usize;
+    let mut open_tools = 0usize;
+    for (tool_name, pin, llvm) in checks {
+        let Some(entry) = dev_tools.get(tool_name) else {
+            return Err(finding(
+                RegistryGroup::Deps,
+                1,
+                format!("dev-tool/{tool_name}"),
+                RegistryReason::UnledgeredDevTool,
+            ));
+        };
+        if entry.pin != pin || entry.llvm != llvm {
+            return Err(finding(
+                RegistryGroup::Deps,
+                entry.row,
+                format!("dev-tool/{tool_name}"),
+                RegistryReason::UnledgeredDevTool,
+            ));
+        }
+        if entry.decided {
+            decided_tools += 1;
+        } else {
+            if require_decided {
+                return Err(finding(
+                    RegistryGroup::Deps,
+                    entry.row,
+                    &entry.id,
+                    RegistryReason::UnreviewedDevTool,
+                ));
+            }
+            open_tools += 1;
+        }
+    }
+
+    Ok(GenmcToolsReport {
+        matched_tools: checks.len(),
+        decided_tools,
+        open_tools,
+    })
+}
+
+/// Parse and validate one GenMC JSON record against `registries/deps.toml` (`fos-rkwpa.1`).
+pub fn check_genmc_record_text(
+    deps_toml: &str,
+    record_json: &str,
+    require_decided: bool,
+) -> Result<GenmcToolsReport, RegistryFinding> {
+    let record = parse_genmc_record_tools(record_json).map_err(|_| {
+        finding(
+            RegistryGroup::Deps,
+            1,
+            "genmc-record",
+            RegistryReason::ParseError,
+        )
+    })?;
+    check_genmc_record_tools(deps_toml, &record, require_decided)
 }

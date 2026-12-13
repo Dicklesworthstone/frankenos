@@ -1,9 +1,12 @@
-# GOV.06 G1 dependency admission registry (plan §32.5, §32.6; C2 closed universe).
-# Every §32.5 area carries either a reviewed decision row (`status = "decided"`,
+# GOV.06 G1 dependency admission & build-time development tool registry
+# (plan §29.7, §29.11, §32.2, §32.5, §32.6; C2 closed universe).
+# Every §32.5 area and build-time development tool (`area = "dev-tool"`, `scope = "tool"`,
+# `ships = false`) carries either a reviewed decision row (`status = "decided"`,
 # non-empty `reviewer`, non-empty `review_evidence`, non-pending `unsafe_digest`)
 # or an explicit carried `[OPEN]` row (`status = "open"`, `owner`, ISO `review_due`,
 # and `deciding_gate`) with zero admitted external crates until reviewed and pinned.
 # Kernel scope (`scope = "kernel"`) admits zero external crates.
+# Development tools (`area = "dev-tool"`) never ship in any image (`ships = false`).
 # Nothing from the Tokio ecosystem is admissible anywhere.
 schema = 1
 
@@ -138,3 +141,47 @@ unsafe_digest = "none"
 no_c = true
 removal_path = "fos-wgsl-subset-first-naga-only-on-uix09-fallback"
 plan_ref = "§32.5,§25.6,DEC-48,DEC-67,OQ-65"
+
+[[decisions]]
+id = "DEP-TOOL-GENMC"
+area = "dev-tool"
+tool = "genmc"
+pin = "v0.20.0 fab5bba"
+llvm = "21.1.8"
+source = "https://github.com/MPI-SWS/genmc"
+ships = false
+need = "Bounded RC11/IMM stateless model checking of reduced Rust protocols at pinned LLVM IR (GOV.09 G2 / LAB.10)"
+status = "open"
+owner = "owner"
+review_due = "2026-12-31"
+deciding_gate = "G2"
+scope = "tool"
+why_no_suite = "[OPEN] Build-time development tool (C++ built with LLVM 21.1.8) outside the closed workspace dependency universe; never ships in any image (plan §29.7, §32.2). Pending owner designation of dev-tool reviewer and admission decision."
+admitted_crates = []
+transitive_closure = []
+unsafe_digest = "none"
+no_c = false
+removal_path = "development-tool-never-ships-g2-owner-review"
+plan_ref = "§29.7,§29.11,§32.2"
+
+[[decisions]]
+id = "DEP-TOOL-PROOF-RUSTC"
+area = "dev-tool"
+tool = "proof_rustc"
+pin = "1.93.0 (254b59607 2026-01-19)"
+llvm = "21.1.8"
+source = "https://static.rust-lang.org/dist/rust-1.93.0"
+ships = false
+need = "Separately pinned Rust proof compiler whose LLVM major matches GenMC v0.20.0 (LLVM 21.1.8 vs workspace nightly LLVM 23; plan §29.11)"
+status = "open"
+owner = "owner"
+review_due = "2026-12-31"
+deciding_gate = "G2"
+scope = "tool"
+why_no_suite = "[OPEN] Build-time proof toolchain matching GenMC LLVM 21.1.8; never ships in any image (plan §29.7, §29.11, §32.2). Pending owner designation of dev-tool reviewer and retirement when GenMC supports workspace LLVM."
+admitted_crates = []
+transitive_closure = []
+unsafe_digest = "none"
+no_c = false
+removal_path = "retire-when-genmc-supports-workspace-llvm-never-ships"
+plan_ref = "§29.7,§29.11,§32.2"

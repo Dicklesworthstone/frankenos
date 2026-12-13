@@ -4,12 +4,15 @@
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use registry_check::json::MAX_JSON_BYTES;
 use registry_check::registries::{
-    CargoEdgeObservation, DepClosureObservation, GateLaneObservation, RegistryGroup, RegistryTexts,
-    UnsafeSiteObservation, check_claims_text, check_deps_text, check_registry_texts,
+    CargoEdgeObservation, DepClosureObservation, GateLaneObservation, GenmcRecordTools,
+    RegistryGroup, RegistryTexts, UnsafeSiteObservation, check_claims_text, check_deps_text,
+    check_genmc_record_tools, check_registry_texts, parse_genmc_record_tools,
     scan_rust_unsafe_lines,
 };
 
@@ -289,6 +292,24 @@ fn parse_deps_closure_tsv(path: &Path) -> Result<Vec<DepClosureObservation>, Str
     Ok(out)
 }
 
+enum GenmcRecordLoadError {
+    Missing,
+    Malformed,
+}
+
+fn load_genmc_record(path: &Path) -> Result<GenmcRecordTools, GenmcRecordLoadError> {
+    let file = fs::File::open(path).map_err(|_| GenmcRecordLoadError::Missing)?;
+    let mut buf = Vec::new();
+    file.take((MAX_JSON_BYTES as u64) + 1)
+        .read_to_end(&mut buf)
+        .map_err(|_| GenmcRecordLoadError::Missing)?;
+    if buf.len() > MAX_JSON_BYTES {
+        return Err(GenmcRecordLoadError::Malformed);
+    }
+    let text = std::str::from_utf8(&buf).map_err(|_| GenmcRecordLoadError::Malformed)?;
+    parse_genmc_record_tools(text).map_err(|_| GenmcRecordLoadError::Malformed)
+}
+
 fn run() -> ExitCode {
     let mut args = env::args_os().skip(1);
     let mut root: Option<PathBuf> = None;
@@ -299,6 +320,8 @@ fn run() -> ExitCode {
     let mut expected_commit: Option<String> = None;
     let mut check_deps = false;
     let mut deps_closure_path: Option<PathBuf> = None;
+    let mut genmc_record_path: Option<PathBuf> = None;
+    let mut require_decided_tools = false;
 
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -354,6 +377,17 @@ fn run() -> ExitCode {
                 };
                 check_deps = true;
                 deps_closure_path = Some(PathBuf::from(val));
+            }
+            Some("--genmc-record") => {
+                let Some(val) = args.next() else {
+                    eprintln!("registry-check status=unavailable reason=MissingGenmcRecordArg");
+                    return ExitCode::from(2);
+                };
+                check_deps = true;
+                genmc_record_path = Some(PathBuf::from(val));
+            }
+            Some("--require-decided-tools") => {
+                require_decided_tools = true;
             }
             _ => {
                 eprintln!("registry-check status=unavailable reason=InvalidArguments");
@@ -457,8 +491,13 @@ fn run() -> ExitCode {
         }
     };
 
-    // GOV.06 dependency admission check is opt-in so G0 fixture dirs without
-    // deps.toml preserve their exact GOV.02 interface.
+    if require_decided_tools && genmc_record_path.is_none() {
+        eprintln!("registry-check status=unavailable group=Deps reason=MissingEvidence");
+        return ExitCode::from(2);
+    }
+
+    // GOV.06 dependency admission & build-time tool check is opt-in so G0 fixture dirs
+    // without deps.toml preserve their exact GOV.02 interface.
     let deps = if check_deps {
         let deps_text = match read_registry(&root, "deps.toml", RegistryGroup::Deps) {
             Ok(text) => text,
@@ -480,7 +519,25 @@ fn run() -> ExitCode {
             },
             None => Vec::new(),
         };
-        Some((deps_text, closure_edges))
+        let genmc_record = match genmc_record_path {
+            Some(path) => match load_genmc_record(&path) {
+                Ok(rec) => Some(rec),
+                Err(GenmcRecordLoadError::Missing) => {
+                    eprintln!(
+                        "registry-check status=unavailable group=Deps key=genmc-record reason=MissingFile"
+                    );
+                    return ExitCode::from(2);
+                }
+                Err(GenmcRecordLoadError::Malformed) => {
+                    eprintln!(
+                        "registry-check status=unavailable group=Deps key=genmc-record reason=MalformedGenmcRecord"
+                    );
+                    return ExitCode::from(2);
+                }
+            },
+            None => None,
+        };
+        Some((deps_text, closure_edges, genmc_record))
     } else {
         None
     };
@@ -501,14 +558,26 @@ fn run() -> ExitCode {
                 eprintln!("registry-check status=failed {finding}");
                 return ExitCode::from(1);
             }
-            let deps_report = if let Some((text, closure_edges)) = &deps {
-                match check_deps_text(text, closure_edges) {
-                    Ok(dr) => Some(dr),
+            let deps_report = if let Some((text, closure_edges, genmc_record)) = &deps {
+                let dr = match check_deps_text(text, closure_edges) {
+                    Ok(dr) => dr,
                     Err(finding) => {
                         eprintln!("registry-check status=failed {finding}");
                         return ExitCode::from(1);
                     }
-                }
+                };
+                let gr = if let Some(record) = genmc_record {
+                    match check_genmc_record_tools(text, record, require_decided_tools) {
+                        Ok(gr) => Some(gr),
+                        Err(finding) => {
+                            eprintln!("registry-check status=failed {finding}");
+                            return ExitCode::from(1);
+                        }
+                    }
+                } else {
+                    None
+                };
+                Some((dr, gr))
             } else {
                 None
             };
@@ -517,21 +586,42 @@ fn run() -> ExitCode {
             } else {
                 "unrequested"
             };
-            if let Some(dr) = deps_report {
-                println!(
-                    "registry-check status=passed invariants={} allowlist={} ledger_sites={} models={} abi_paths={} unsafe_sites={} edges={} claims={} deps=checked deps_decisions={} deps_open={} deps_edges={}",
-                    report.invariants,
-                    report.allowlist,
-                    report.ledger_sites,
-                    report.models,
-                    report.abi_paths,
-                    report.unsafe_sites,
-                    report.edges,
-                    claims_state,
-                    dr.decisions,
-                    dr.open,
-                    dr.closure_edges
-                );
+            if let Some((dr, gr)) = deps_report {
+                if let Some(gr) = gr {
+                    println!(
+                        "registry-check status=passed invariants={} allowlist={} ledger_sites={} models={} abi_paths={} unsafe_sites={} edges={} claims={} deps=checked deps_decisions={} deps_open={} deps_tools={} deps_edges={} genmc_tools=checked genmc_tools_decided={} genmc_tools_open={}",
+                        report.invariants,
+                        report.allowlist,
+                        report.ledger_sites,
+                        report.models,
+                        report.abi_paths,
+                        report.unsafe_sites,
+                        report.edges,
+                        claims_state,
+                        dr.decisions,
+                        dr.open,
+                        dr.tools,
+                        dr.closure_edges,
+                        gr.decided_tools,
+                        gr.open_tools
+                    );
+                } else {
+                    println!(
+                        "registry-check status=passed invariants={} allowlist={} ledger_sites={} models={} abi_paths={} unsafe_sites={} edges={} claims={} deps=checked deps_decisions={} deps_open={} deps_tools={} deps_edges={}",
+                        report.invariants,
+                        report.allowlist,
+                        report.ledger_sites,
+                        report.models,
+                        report.abi_paths,
+                        report.unsafe_sites,
+                        report.edges,
+                        claims_state,
+                        dr.decisions,
+                        dr.open,
+                        dr.tools,
+                        dr.closure_edges
+                    );
+                }
             } else {
                 println!(
                     "registry-check status=passed invariants={} allowlist={} ledger_sites={} models={} abi_paths={} unsafe_sites={} edges={} claims={}",
