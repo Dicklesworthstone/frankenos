@@ -50,6 +50,13 @@ Run the two-CPU wake-up test over the same 64 seeds. CPU 0 samples readiness, yi
 
 For automatic exploration, choose only eligible CPUs in index order using a deterministic generator. Stop on complete retirement or a bounded turn limit. Test four CPUs, each yielding, sleeping and exiting, over seeds 0 through 15. Require all twelve turns per run, identical repeats, exact replay including wake ticks and more than one distinct schedule. Eleven turns must be insufficient. Exhausting the tick counter must stop the run before another callback.
 
+For the unified scheduler, record the ordered identities of every eligible
+CPU, timer, I/O completion and task wake at each decision. Reject the first
+different set before dispatch, even if the same event wins and the sets
+coincide again on the next tick. A handle grants access only during its
+holder's turn. On failure or unwind revoke the baton and drop undispatched
+callbacks, including callbacks that captured a copy of the handle.
+
 ### LAB.01 and HST.01 shared vectors
 
 Only backend modules possess values of their concrete origin types. The public seam accepts a borrow of that producer to issue evidence. Neither a clock reading nor a copied payload exposes the producer. Compile-fail clients must try to construct the real producer, rewrap a simulated value as Hosted, and mix origins.

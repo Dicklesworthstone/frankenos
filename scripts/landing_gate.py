@@ -21,7 +21,7 @@ PASS, FAIL, MISSING = "passed", "failed", "did not run"
 TARGETS = {
     "fos-lab": ("lab/fos-lab/src/lib.rs", 1, "Simulated"),
     "controls": ("lab/fos-lab/tests/controls.rs", 16, "Simulated"),
-    "cpu": ("lab/fos-lab/tests/cpu.rs", 14, "Simulated"),
+    "cpu": ("lab/fos-lab/tests/cpu.rs", 16, "Simulated"),
     "locking": ("lab/fos-lab/tests/locking.rs", 6, "Simulated"),
     "replay": ("lab/fos-lab/tests/replay.rs", 9, "Simulated"),
     "fos-reference": ("lab/fos-reference/src/lib.rs", 1, "Simulated"),
@@ -37,7 +37,7 @@ TARGETS = {
 LIBRARIES = {name for name, (path, _, kind) in TARGETS.items()
              if "/src/" in path and kind != "CompileFail"}
 PYTHON_SUITES = {
-    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 38),
+    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 39),
     "security-spec": ("scripts/test_security_spec.py", "SecuritySpec", 5),
     "graft-spec": ("scripts/test_graft_spec.py", "GraftSpec", 4),
     "spec-template": ("scripts/test_spec_template.py", "SpecTemplate", 16),
@@ -155,6 +155,8 @@ CASES = {
         "jump_to_timer_deadlines_and_fail_closed_on_invalid_replay",
         "nesting_limit_restores_the_interrupted_cpu_on_error",
         "unified_timer_io_and_cpu_wake_explore_both_orders_and_replay_exact",
+        "unified_rejects_a_swapped_ready_wake_before_dispatch",
+        "unified_failure_revokes_saved_handles_and_drops_pending_actions",
         "unified_single_runner_rejects_extra_concurrent_host_participant",
         "mmu_break_before_make_fences_stale_tlb_and_parks_competing_fault",
         "mmu_premature_publication_mutant_catches_stale_translation_at_access",

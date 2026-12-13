@@ -253,6 +253,17 @@ class Parser(argparse.ArgumentParser):
         raise ValueError("invalid arguments")
 
 
+class Member(argparse.Action):
+    """Keep the selection order since first_conflict is a one-based position."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        require(len(values) in (2, 3) and all(value.strip() for value in values))
+        manifest, package, *features = values
+        namespace.member.append(argparse.Namespace(
+            manifest_path=Path(manifest), package=package, features=",".join(features),
+            no_default_features=option_string == "--member-no-default-features"))
+
+
 def parse_args(argv):
     parser = Parser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--scaffold-edges", action="store_true")
@@ -261,8 +272,10 @@ def parse_args(argv):
     parser.add_argument("--target", action="append", default=[])
     parser.add_argument("--features", action="append", default=[])
     parser.add_argument("--no-default-features", action="store_true")
-    parser.add_argument("--member", action="append", nargs="+", default=[], metavar="ARG",
-                        help="compare consumers, repeat MANIFEST PACKAGE [FEATURES] per member")
+    parser.add_argument("--member", "--member-no-default-features", action=Member, nargs="+",
+                        default=[], metavar="ARG",
+                        help="repeat MANIFEST PACKAGE [FEATURES] in comparison order. "
+                             "Use --member-no-default-features to omit defaults for one consumer")
     args = parser.parse_args(argv)
     if args.scaffold_edges:
         require(len(argv) == 1)
@@ -272,7 +285,9 @@ def parse_args(argv):
     require(args.target != "all" and re.fullmatch(r"[A-Za-z0-9_.-]+", args.target))
     if args.member:
         require(len(args.member) >= 2 and not (args.manifest_path or args.package or args.features))
-        require(all(len(m) in (2, 3) and all(s.strip() for s in m) for m in args.member))
+        for member in args.member:
+            member.target = args.target
+            member.no_default_features |= args.no_default_features
         return args
     # Cargo accumulates repeated feature lists. Keeping just the last one
     # can hide a second runtime.
@@ -294,6 +309,7 @@ def probe(args):
     result = inventory(pinned, args.package, consumer_tree(manifest, args))
     require(lock.read_bytes() == locked)
     result.update(schema="cargo-sources-v1", evidence="Static", target=args.target,
+                  default_features_requested=not args.no_default_features,
                   lock_sha256=digest(locked),
                   status="conflict" if result["conflicts"] else "observed")
     return result, lock
@@ -339,11 +355,9 @@ def compare_consumers(args):
     # Never accept precomputed reports. Probe each selection with Cargo and
     # recheck earlier pins after the last tree has been resolved.
     probes = []
-    for path, package, *features in args.member:
+    for member in args.member:
         try:
-            probes.append(probe(argparse.Namespace(
-                manifest_path=Path(path), package=package, features=",".join(features),
-                target=args.target, no_default_features=args.no_default_features)))
+            probes.append(probe(member))
         except PROBE_ERRORS:
             probes.append((None, None))
     members = []

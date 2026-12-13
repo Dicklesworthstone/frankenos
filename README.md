@@ -489,7 +489,7 @@ Suite components become defaults through a **rollout ladder** (`Shadow → Valid
 
 At G4 the default FrankenGit path must handle a whole developer workflow from clone through merge, rebase and push. A stock Git helper disqualifies a script from a native pass. The original denominator stays fixed. FrankenEngine hostcalls and FrankenNode package scripts face the same one-execution test. [Rollout and qualification, §26.1](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#261-the-rollout-ladder-applied)
 
-[`constellation.lock`](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#323-constellationlock-and-suite-convergence) pins the admitted revisions. Each image must converge on a single asupersync line and RaptorQ source (UCR-19). A crate declaring `no_std` still has to qualify for its role. If QUIC is blocked and direct UDP is unqualified, ATP requires a qualified encrypted path for network transfer or returns a typed refusal.
+The planned [`constellation.lock`](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#323-constellationlock-and-suite-convergence) will pin the admitted revisions. The G0 scaffold has no suite lock yet. Each image must converge on a single asupersync line and RaptorQ source (UCR-19). A crate declaring `no_std` still has to qualify for its role. If QUIC is blocked and direct UDP is unqualified, ATP requires a qualified encrypted path for network transfer or returns a typed refusal.
 
 **Check a consumer today.** The [development check](docs/spec/registries.md) reads the locked workspace's direct dependencies during the Rust tests. To inspect a single consumer's runtime and codec sources, run the offline probe against a checkout with its Cargo cache populated. For example, compare these two profiles of a sibling `beads_rust` checkout.
 
@@ -500,10 +500,11 @@ python3 -IB scripts/cargo_inventory.py --manifest-path ../beads_rust/Cargo.toml 
 
 The JSON lists the selected features and a dependency route to each runtime and external codec. Exit 1 flags a conflict. Exit 2 means the inventory was unavailable. Exit 0 means no conflict was observed in that profile. Image qualification still requires linked artifacts and suite pins.
 
-To find conflicts **between consumers**, select two or more members on one target. Each `--member` takes a manifest, a package and an optional comma-separated feature list. `--no-default-features` applies to all members.
+To find conflicts **between consumers**, select two or more members on one target. Each `--member` takes a manifest, a package and an optional comma-separated feature list. Use `--member-no-default-features` for a single reduced profile. `--no-default-features` still applies to all members. The report distinguishes the request for defaults from the resolved features.
 
 ```sh
 python3 -IB scripts/cargo_inventory.py --target x86_64-unknown-linux-gnu \
+  --member-no-default-features ../asupersync/Cargo.toml asupersync runtime-core \
   --member ../frankensqlite/Cargo.toml fsqlite \
   --member ../frankenfs/Cargo.toml ffs-fuse \
   --member ../beads_rust/Cargo.toml beads_rust mcp

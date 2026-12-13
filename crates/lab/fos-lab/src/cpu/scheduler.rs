@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, ThreadId};
 
 use super::{Stop, draw};
@@ -50,12 +50,12 @@ pub enum EventOutcome {
     TaskWoken,
 }
 
-/// One deterministic scheduler decision bound to virtual time and eligible count.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// One decision with the ordered set the seed was allowed to choose from.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Decision {
     pub step: usize,
     pub tick: u64,
-    pub eligible_count: usize,
+    pub eligible: Vec<EventKind>,
     pub chosen: EventKind,
     pub outcome: EventOutcome,
 }
@@ -89,14 +89,25 @@ impl From<Stop> for SchedulerStop {
     }
 }
 
+/// The host thread holding the baton and the participant it runs, if any.
+type Holder = Option<(ThreadId, Option<EventKind>)>;
+
+/// Revoke access on every exit, including a callback error or unwind.
+struct Baton<'a>(&'a Mutex<Holder>);
+
+impl Drop for Baton<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut holder) = self.0.lock() {
+            *holder = None;
+        }
+    }
+}
+
 /// Shared single-runner detector. At most one carrier (vCPU or runtime callback)
 /// may execute at any moment. The driver hands the baton to one host thread at
 /// a time, and every scheduler operation from any other thread trips the probe,
 /// whether or not that participant cooperates. The first violation is kept and
 /// fails the run even if the intruder discards its own error.
-/// The host thread holding the baton and the participant it runs, if any.
-type Holder = Option<(ThreadId, Option<EventKind>)>;
-
 #[derive(Clone, Default)]
 pub struct RunnerProbe {
     active: Arc<AtomicUsize>,
@@ -147,16 +158,13 @@ impl RunnerProbe {
         stop
     }
 
-    fn hand_to(&self, thread: ThreadId, participant: Option<EventKind>) {
-        if let Ok(mut holder) = self.holder.lock() {
-            *holder = Some((thread, participant));
-        }
-    }
-
-    fn release(&self) {
-        if let Ok(mut holder) = self.holder.lock() {
-            *holder = None;
-        }
+    fn hand_to(
+        &self,
+        thread: ThreadId,
+        participant: Option<EventKind>,
+    ) -> Result<Baton<'_>, SchedulerStop> {
+        *self.holder.lock().map_err(|_| Stop::Disconnected)? = Some((thread, participant));
+        Ok(Baton(&self.holder))
     }
 
     /// Admit a scheduler operation only from the thread holding the baton.
@@ -186,11 +194,17 @@ struct QueueState {
 /// to schedule follow-up events on the single shared virtual clock.
 #[derive(Clone)]
 pub struct SchedulerHandle {
-    state: Arc<Mutex<QueueState>>,
+    // Only the driver owns the queue. A pending action may capture a handle.
+    state: Weak<Mutex<QueueState>>,
     probe: RunnerProbe,
 }
 
 impl SchedulerHandle {
+    fn queue(&self, operation: &'static str) -> Result<Arc<Mutex<QueueState>>, SchedulerStop> {
+        self.probe.admit(operation)?;
+        self.state.upgrade().ok_or(Stop::Disconnected.into())
+    }
+
     pub fn runner_probe(&self) -> RunnerProbe {
         self.probe.clone()
     }
@@ -228,8 +242,8 @@ impl SchedulerHandle {
         due_tick: u64,
         action: RuntimeAction,
     ) -> Result<(), SchedulerStop> {
-        self.probe.admit("schedule")?;
-        let mut q = self.state.lock().map_err(|_| Stop::Disconnected)?;
+        let state = self.queue("schedule")?;
+        let mut q = state.lock().map_err(|_| Stop::Disconnected)?;
         if q.pending.contains_key(&kind) {
             return Err(SchedulerStop::DuplicateEvent(kind));
         }
@@ -240,8 +254,8 @@ impl SchedulerHandle {
 
     /// Wake a parked vCPU so it competes in the unified eligible set at `due_tick`.
     pub fn wake_cpu(&self, cpu_id: usize, due_tick: u64) -> Result<bool, SchedulerStop> {
-        self.probe.admit("wake_cpu")?;
-        let mut q = self.state.lock().map_err(|_| Stop::Disconnected)?;
+        let state = self.queue("wake_cpu")?;
+        let mut q = state.lock().map_err(|_| Stop::Disconnected)?;
         if q.parked_cpus.remove(&cpu_id) {
             q.pending.insert(EventKind::Cpu(cpu_id), due_tick);
             Ok(true)
@@ -252,9 +266,10 @@ impl SchedulerHandle {
 
     /// Record an ordered observable event at the current virtual tick.
     pub fn note(&self, tick: u64, event: impl Into<String>) -> Result<(), SchedulerStop> {
-        self.probe.admit("note")?;
-        let mut q = self.state.lock().map_err(|_| Stop::Disconnected)?;
-        q.log.push((tick, event.into()));
+        let state = self.queue("note")?;
+        let message = event.into();
+        let mut q = state.lock().map_err(|_| Stop::Disconnected)?;
+        q.log.push((tick, message));
         Ok(())
     }
 }
@@ -315,13 +330,23 @@ impl UnifiedRun {
 
     pub fn format_trace(&self, seed: u64) -> String {
         let mut out = format!(
-            "unified-v1 Simulated seed={seed} decisions={}\n",
+            "unified-v2 Simulated seed={seed} decisions={}\n",
             self.decisions.len()
         );
         for d in &self.decisions {
+            let ready = d
+                .eligible
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>();
             out.push_str(&format!(
-                "step={} tick={} eligible={} chosen={} outcome={:?}\n",
-                d.step, d.tick, d.eligible_count, d.chosen, d.outcome
+                "step={} tick={} eligible={} ready={} chosen={} outcome={:?}\n",
+                d.step,
+                d.tick,
+                ready.len(),
+                ready.join(","),
+                d.chosen,
+                d.outcome
             ));
         }
         for (tick, msg) in &self.log {
@@ -362,7 +387,7 @@ pub fn explore_unified(
 }
 
 /// Replay a previously recorded `expected` decision stream on the exact same
-/// workload, failing at the first differing step, tick, eligible count, chosen
+/// workload, failing at the first differing step, tick, eligible set, chosen
 /// event, or outcome (including dropped, reordered, or foreign wake events).
 pub fn replay_unified(
     cpu_count: usize,
@@ -392,13 +417,12 @@ pub fn replay_unified(
                     detail: format!("tick mismatch: recorded={} observed={tick}", rec.tick),
                 });
             }
-            if rec.eligible_count != eligible.len() {
+            if rec.eligible != eligible {
                 return Err(SchedulerStop::ReplayMismatch {
                     step,
                     detail: format!(
-                        "eligible count mismatch: recorded={} observed={}",
-                        rec.eligible_count,
-                        eligible.len()
+                        "eligible set mismatch: recorded={:?} observed={eligible:?}",
+                        rec.eligible
                     ),
                 });
             }
@@ -429,7 +453,7 @@ fn drive_unified(
     let state = Arc::new(Mutex::new(QueueState::default()));
     let probe = RunnerProbe::default();
     let handle = SchedulerHandle {
-        state: Arc::clone(&state),
+        state: Arc::downgrade(&state),
         probe: probe.clone(),
     };
 
@@ -440,9 +464,13 @@ fn drive_unified(
         }
     }
     let driver = thread::current().id();
-    probe.hand_to(driver, None);
-    setup(&handle)?;
-    probe.release();
+    {
+        let _baton = probe.hand_to(driver, None)?;
+        setup(&handle)?;
+    }
+    if let Some(stop) = probe.violation() {
+        return Err(stop);
+    }
 
     let decisions = thread::scope(|scope| {
         let mut workers = Vec::with_capacity(cpu_count);
@@ -507,10 +535,9 @@ fn drive_unified(
                     let boundary = {
                         let _guard = probe.enter(chosen)?;
                         let (start, event, carrier) = &workers[id];
-                        probe.hand_to(*carrier, Some(chosen));
+                        let _baton = probe.hand_to(*carrier, Some(chosen))?;
                         start.send(tick).map_err(|_| Stop::Disconnected)?;
                         let b = event.recv().map_err(|_| Stop::Disconnected)??;
-                        probe.release();
                         if let Some(stop) = probe.violation() {
                             return Err(stop);
                         }
@@ -537,14 +564,11 @@ fn drive_unified(
                     let action = {
                         let mut q = state.lock().map_err(|_| Stop::Disconnected)?;
                         q.pending.remove(&chosen);
-                        q.actions.remove(&chosen)
+                        q.actions.remove(&chosen).ok_or(Stop::Disconnected)?
                     };
                     let _guard = probe.enter(chosen)?;
-                    probe.hand_to(driver, Some(chosen));
-                    if let Some(run_action) = action {
-                        run_action(tick, &handle)?;
-                    }
-                    probe.release();
+                    let _baton = probe.hand_to(driver, Some(chosen))?;
+                    action(tick, &handle)?;
                     if let Some(stop) = probe.violation() {
                         return Err(stop);
                     }
@@ -560,7 +584,7 @@ fn drive_unified(
             let decision = Decision {
                 step,
                 tick,
-                eligible_count: eligible.len(),
+                eligible,
                 chosen,
                 outcome,
             };

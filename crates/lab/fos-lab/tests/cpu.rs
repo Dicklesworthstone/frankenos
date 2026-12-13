@@ -251,7 +251,7 @@ fn unified_timer_io_and_cpu_wake_explore_both_orders_and_replay_exact() {
         Decision {
             step: 2,
             tick: good.decisions[2].tick,
-            eligible_count: good.decisions[2].eligible_count,
+            eligible: good.decisions[2].eligible.clone(),
             chosen: EventKind::TaskWake(999),
             outcome: EventOutcome::TaskWoken,
         },
@@ -280,6 +280,88 @@ fn unified_timer_io_and_cpu_wake_explore_both_orders_and_replay_exact() {
         matches!(err, SchedulerStop::ReplayMismatch { step: 2, .. }),
         "expected exact step-2 mismatch, got {err:?}"
     );
+}
+
+#[test]
+fn unified_rejects_a_swapped_ready_wake_before_dispatch() {
+    use fos_lab::cpu::scheduler::{
+        EventKind, SchedulerHandle, SchedulerStop, explore_unified, replay_unified,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // At tick zero the CPU wins against wake 1. Swap just the deadlines.
+    // Both wakes are ready at tick one, so every later decision can agree.
+    let setup = |first, second| {
+        move |h: &SchedulerHandle| {
+            h.schedule_task_wake(1, first, |_, _| Ok(()))?;
+            h.schedule_task_wake(2, second, |_, _| Ok(()))
+        }
+    };
+    let good = explore_unified(1, 2, 3, setup(0, 1), |_| Ok(())).unwrap();
+    assert_eq!(good.decisions[0].chosen, EventKind::Cpu(0));
+    assert_eq!(
+        good.decisions[0].eligible,
+        [EventKind::Cpu(0), EventKind::TaskWake(1)]
+    );
+    assert!(
+        good.format_trace(2)
+            .contains("tick=0 eligible=2 ready=cpu:0,wake:1 chosen=cpu:0")
+    );
+    assert_eq!(
+        replay_unified(1, &good.decisions, setup(0, 1), |_| Ok(())),
+        Ok(good.clone())
+    );
+    let dispatched = AtomicBool::new(false);
+    let changed = replay_unified(1, &good.decisions, setup(1, 0), |_| {
+        dispatched.store(true, Ordering::Relaxed);
+        Ok(())
+    });
+    assert!(
+        matches!(changed, Err(SchedulerStop::ReplayMismatch { step: 0, .. })),
+        "{changed:?}"
+    );
+    assert!(!dispatched.load(Ordering::Relaxed));
+}
+
+#[test]
+fn unified_failure_revokes_saved_handles_and_drops_pending_actions() {
+    use fos_lab::cpu::scheduler::{SchedulerStop, explore_unified};
+    use std::sync::Arc;
+
+    for fail_in_setup in [true, false] {
+        let marker = Arc::new(());
+        let pending = Arc::downgrade(&marker);
+        let mut saved = None;
+        let failed = explore_unified(
+            1,
+            2,
+            4,
+            |h| {
+                saved = Some(h.clone());
+                let retained = h.clone();
+                h.schedule_timer(7, 20, move |_, _| {
+                    drop((retained, marker));
+                    Ok(())
+                })?;
+                if fail_in_setup {
+                    return Err(SchedulerStop::Cpu(Stop::Incomplete));
+                }
+                h.schedule_io(8, 1, |_, _| Err(SchedulerStop::Cpu(Stop::Incomplete)))
+            },
+            |_| Ok(()),
+        );
+        assert_eq!(failed, Err(SchedulerStop::Cpu(Stop::Incomplete)));
+        let handle = saved.unwrap();
+        assert_eq!(handle.runner_probe().active_count(), 0);
+        assert!(matches!(
+            handle.note(21, "after failure"),
+            Err(SchedulerStop::ForeignRunner { holder: None, .. })
+        ));
+        assert!(
+            pending.upgrade().is_none(),
+            "undispatched callback kept its capture alive"
+        );
+    }
 }
 
 #[test]
@@ -818,7 +900,7 @@ fn replay_rejects_dropped_duplicated_reordered_and_foreign_seed_events() {
 
     // 3. Duplicate step 1 at step 2 -> rejected at step 2.
     let mut duplicated = good.decisions.clone();
-    let mut dup = duplicated[1];
+    let mut dup = duplicated[1].clone();
     dup.step = 2;
     duplicated.insert(2, dup);
     let err_dup = replay_unified(1, &duplicated, setup, work).unwrap_err();
@@ -845,7 +927,7 @@ fn replay_rejects_dropped_duplicated_reordered_and_foreign_seed_events() {
         Decision {
             step: 2,
             tick: good.decisions[2].tick,
-            eligible_count: good.decisions[2].eligible_count,
+            eligible: good.decisions[2].eligible.clone(),
             chosen: EventKind::TaskWake(777),
             outcome: EventOutcome::TaskWoken,
         },

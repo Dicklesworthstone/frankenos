@@ -69,7 +69,11 @@ as production dependencies or certify a complete suite inventory.
 
 For a candidate image, compare at least two distinct consumers on the same
 target in one invocation. Resolve each member separately so one member's
-features cannot enable another's optional dependencies. Identify a source
+features cannot enable another's optional dependencies. Preserve command
+order across `--member` and `--member-no-default-features`. The latter disables
+defaults only for that member. `--no-default-features` disables them for all
+members regardless of flag position. Report this request separately from
+the features Cargo actually resolved. Identify a source
 by package, version, source digest and locked checksum. Hash canonical local
 manifest paths, since two workspaces can contain different crates at the
 same relative path. Such identities are local to the selected checkouts.

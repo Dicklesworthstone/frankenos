@@ -530,6 +530,28 @@ class Landing(unittest.TestCase):
         self.assertEqual(report["members"][0]["consumer"]["package"], "fos-lab")
         self.assertEqual(report["members"][1], dict(index=2, status="unavailable"))
 
+    def test_per_consumer_default_features_preserve_order_and_other_members(self):
+        target = ["--target", "x86_64-unknown-linux-gnu"]
+        args = [*target, "--member", "Cargo.toml", "fos-reference",
+                "--member-no-default-features", "Cargo.toml", "fos-lab",
+                "--member", "Cargo.toml", "fos-seam"]
+        observed = cargo.compare_consumers(cargo.parse_args(args))
+        self.assertEqual(observed["observed"], 3)
+        self.assertEqual(observed["status"], "unavailable")  # No runtime in this scaffold.
+        self.assertEqual([(row["consumer"]["package"], row["default_features_requested"])
+                          for row in observed["members"]],
+                         [("fos-reference", True), ("fos-lab", False), ("fos-seam", True)])
+        for flags in (["--no-default-features", *args], [*args, "--no-default-features"]):
+            self.assertTrue(all(m.no_default_features for m in cargo.parse_args(flags).member))
+        minimal = ["--member-no-default-features", "Cargo.toml", "runtime", "a,b"]
+        first = cargo.parse_args([*minimal, *args]).member[0]
+        self.assertEqual((first.package, first.features, first.no_default_features),
+                         ("runtime", "a,b", True))
+        for invalid in ([*target, *minimal], [*args, *minimal, "unexpected"],
+                        [*args, "--member", "only"]):
+            with self.assertRaises(ValueError):
+                cargo.parse_args(invalid)
+
     def test_feature_options_accumulate_but_consumer_selectors_are_unique(self):
         base = ["--manifest-path", "Cargo.toml", "--package", "consumer",
                 "--target", "x86_64-unknown-linux-gnu"]
