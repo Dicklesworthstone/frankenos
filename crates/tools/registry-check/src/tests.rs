@@ -683,7 +683,11 @@ no_claim = "No hardware TLB timing claim"
         assert_eq!(err.row, 2);
         assert_eq!(
             err.key,
-            "fos-frame-mm/lib/fos_frame_mm@crates/frame/fos-frame-mm/src/lib.rs:99"
+            "fos-frame-mm/lib/fos_frame_mm:crates/frame/fos-frame-mm/src/lib.rs:99"
+        );
+        assert_eq!(
+            err.to_string(),
+            "group=UnsafeLedger row=2 key=fos-frame-mm/lib/fos_frame_mm:crates/frame/fos-frame-mm/src/lib.rs:99 reason=UnledgeredUnsafeSite"
         );
         assert_eq!(err.reason, RegistryReason::UnledgeredUnsafeSite);
 

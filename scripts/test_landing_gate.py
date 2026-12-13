@@ -849,7 +849,7 @@ class Landing(unittest.TestCase):
         self.assertEqual(
             exact,
             "registry-check status=failed group=UnsafeLedger row=2 "
-            "key=fos-frame-mm/lib/fos_frame_mm@crates/frame/fos-frame-mm/src/lib.rs:14 "
+            "key=fos-frame-mm/lib/fos_frame_mm:crates/frame/fos-frame-mm/src/lib.rs:14 "
             "reason=UnledgeredUnsafeSite",
         )
         for mutated in (

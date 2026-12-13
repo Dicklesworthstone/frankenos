@@ -1412,7 +1412,7 @@ pub fn check_registry_texts(
             return Err(finding(
                 RegistryGroup::UnsafeLedger,
                 row,
-                format!("{target_label}@{}:{}", site.path, site.line),
+                format!("{target_label}:{}:{}", site.path, site.line),
                 RegistryReason::UnledgeredUnsafeSite,
             ));
         }

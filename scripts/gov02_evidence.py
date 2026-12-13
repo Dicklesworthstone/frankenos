@@ -38,7 +38,7 @@ CASES = (
     (
         "fn3-missing-ledger-site",
         1,
-        "UnsafeLedger 2 fos-frame-mm/lib/fos_frame_mm@crates/frame/fos-frame-mm/src/lib.rs:99 UnledgeredUnsafeSite",
+        "UnsafeLedger 2 fos-frame-mm/lib/fos_frame_mm:crates/frame/fos-frame-mm/src/lib.rs:99 UnledgeredUnsafeSite",
     ),
     ("fn3-second-target-unlisted-unsafe", 1, "Targets 2 fos-frame-mm/bin/helper DisallowedUnsafeTarget"),
     ("fn3-second-target-source-scan", 1, "Targets 1 fos-frame-mm/bin/helper DisallowedUnsafeTarget"),
@@ -50,7 +50,7 @@ CASES = (
     (
         "fn3-omitted-compiled-unsafe-site",
         1,
-        "UnsafeLedger 2 fos-frame-mm/lib/fos_frame_mm@crates/frame/fos-frame-mm/src/lib.rs:14 UnledgeredUnsafeSite",
+        "UnsafeLedger 2 fos-frame-mm/lib/fos_frame_mm:crates/frame/fos-frame-mm/src/lib.rs:14 UnledgeredUnsafeSite",
     ),
     ("fn3-forbidden-allowlist-facade", 1, "UnsafeCrates 17 fos-frame-api ForbiddenAllowlistEntry"),
     ("7nn-valid-graft-cap-control", 0, CLEAN.replace("edges=4", "edges=5")),
