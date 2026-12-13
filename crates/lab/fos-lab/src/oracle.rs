@@ -1,5 +1,5 @@
 //! Observational checks. Never call a model transition to compute an expectation.
-use fos_reference::{CancelKind, Decision, Op, Phase, ROOT, Refusal, Reply, State};
+use fos_reference::{CancelKind, Cleanup, Decision, Op, Phase, ROOT, Refusal, Reply, State};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
@@ -21,6 +21,12 @@ pub enum Fault {
 fn admission(s: &State, op: Op) -> Result<(), Refusal> {
     use Refusal::*;
     let account = |id: usize| s.accounts.get(id).ok_or(NoRegion);
+    let user_cleanup = |state| matches!(state, Cleanup::Untimed | Cleanup::PendingUntil(_));
+    let outstanding = |id| {
+        s.tickets
+            .iter()
+            .any(|t| t.owner == id && t.decision == Decision::Reserved)
+    };
     let open = |id| match account(id)?.phase {
         Phase::Open => Ok(()),
         _ => Err(Closing),
@@ -60,37 +66,49 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
             }
             if matches!(op, Op::Commit(_)) {
                 open(t.owner)?;
-            } else if account(t.owner)?.cleanup_expired {
+            } else if !user_cleanup(account(t.owner)?.cleanup) {
                 return Err(Closing);
             }
         }
         Op::Cancel(ROOT) => return Err(Denied),
         Op::Cancel(id) | Op::Create(id, _) => open(id)?,
+        Op::FinishCleanup(id) => {
+            let a = account(id)?;
+            if a.phase != Phase::Draining || !matches!(a.cleanup, Cleanup::PendingUntil(_)) {
+                return Err(WrongPhase);
+            }
+            if outstanding(id) {
+                return Err(Busy);
+            }
+        }
         Op::ExpireDrain(id) => {
             let a = account(id)?;
-            if a.phase != Phase::Draining || a.cleanup_expired {
+            if a.phase != Phase::Draining || !user_cleanup(a.cleanup) {
                 return Err(WrongPhase);
             }
         }
-        Op::Drain(id) | Op::Finalize(id) | Op::Close(id) => match (op, account(id)?.phase) {
-            (Op::Close(ROOT), Phase::Finalizing) => return Err(Denied),
-            (Op::Drain(_), Phase::Closing) | (Op::Close(_), Phase::Finalizing) => {}
-            (Op::Finalize(_), Phase::Draining) => {
-                if account(id)?.cleanup_expired {
-                    return Err(ForcedFinalizationRequired);
-                }
-                if s.accounts
-                    .iter()
-                    .any(|a| a.parent == Some(id) && a.phase != Phase::Closed)
-                    || s.tickets
+        Op::Drain(id) | Op::DrainUntil(id, _) | Op::Finalize(id) | Op::Close(id) => {
+            match (op, account(id)?.phase) {
+                (Op::Close(ROOT), Phase::Finalizing) => return Err(Denied),
+                (Op::Drain(_) | Op::DrainUntil(..), Phase::Closing)
+                | (Op::Close(_), Phase::Finalizing) => {}
+                (Op::Finalize(_), Phase::Draining) => {
+                    match account(id)?.cleanup {
+                        Cleanup::Expired => return Err(ForcedFinalizationRequired),
+                        Cleanup::PendingUntil(_) => return Err(Busy),
+                        Cleanup::Untimed | Cleanup::Finished => {}
+                    }
+                    if s.accounts
                         .iter()
-                        .any(|t| t.owner == id && t.decision == Decision::Reserved)
-                {
-                    return Err(Busy);
+                        .any(|a| a.parent == Some(id) && a.phase != Phase::Closed)
+                        || outstanding(id)
+                    {
+                        return Err(Busy);
+                    }
                 }
+                _ => return Err(WrongPhase),
             }
-            _ => return Err(WrongPhase),
-        },
+        }
         Op::Read(h)
         | Op::Write(h, _)
         | Op::Duplicate(h, _)
@@ -114,7 +132,7 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
                     let owner = account(src.owner)?;
                     return match owner.phase {
                         Phase::Open | Phase::Closing | Phase::Draining
-                            if !owner.cleanup_expired =>
+                            if user_cleanup(owner.cleanup) =>
                         {
                             Ok(())
                         }
@@ -128,7 +146,7 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
             }
             for id in [src.owner, obj.home] {
                 let a = account(id)?;
-                if a.cleanup_expired
+                if !user_cleanup(a.cleanup)
                     || (a.phase != Phase::Open && !(cleanup && a.phase == Phase::Draining))
                 {
                     return Err(Closing);
@@ -172,7 +190,9 @@ fn next_phase(s: &State, id: usize, op: Op) -> Result<(Phase, Option<CancelKind>
                 return Ok((Phase::Closing, Some(cause)));
             }
         }
-        Op::Drain(target) if id == target => return Ok((Phase::Draining, old.first_cancel)),
+        Op::Drain(target) | Op::DrainUntil(target, _) if id == target => {
+            return Ok((Phase::Draining, old.first_cancel));
+        }
         Op::Finalize(target) if id == target => return Ok((Phase::Finalizing, old.first_cancel)),
         Op::Close(target) if id == target => return Ok((Phase::Closed, old.first_cancel)),
         _ => {}
@@ -270,7 +290,7 @@ pub fn check(
             || child.parent != Some(parent)
             || child.phase != Phase::Open
             || child.first_cancel.is_some()
-            || child.cleanup_expired
+            || child.cleanup != Cleanup::Untimed
         {
             return Err(Fault::Ownership);
         }
@@ -313,8 +333,20 @@ pub fn check(
             if old.phase == Phase::Closed && old != a {
                 return Err(Fault::Quiescence);
             }
-            let expired = old.cleanup_expired || (op == Op::ExpireDrain(id) && reply.is_ok());
-            if a.cleanup_expired != expired
+            let cleanup = match (op, reply) {
+                (Op::DrainUntil(target, due), Ok(_)) if id == target && due > before.now => {
+                    Cleanup::PendingUntil(due)
+                }
+                (Op::DrainUntil(target, _) | Op::ExpireDrain(target), Ok(_)) if id == target => {
+                    Cleanup::Expired
+                }
+                (Op::FinishCleanup(target), Ok(_)) if id == target => Cleanup::Finished,
+                (Op::AdvanceTo(now), Ok(_)) if matches!(old.cleanup, Cleanup::PendingUntil(due) if due <= now) => {
+                    Cleanup::Expired
+                }
+                _ => old.cleanup,
+            };
+            if a.cleanup != cleanup
                 || (reply.is_ok() && (a.phase, a.first_cancel) != next_phase(before, id, op)?)
             {
                 return Err(Fault::Phase);
@@ -444,6 +476,8 @@ fn check_access(before: &State, op: Op, reply: Reply, after: &State) -> Result<(
             | Op::SpendCpu(..)
             | Op::Cancel(_)
             | Op::Drain(_)
+            | Op::DrainUntil(..)
+            | Op::FinishCleanup(_)
             | Op::ExpireDrain(_)
             | Op::Finalize(_)
             | Op::Close(_),

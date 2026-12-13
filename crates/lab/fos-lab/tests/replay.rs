@@ -2,8 +2,12 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 fn replay_process(args: &[&str], record: &[u8]) -> std::process::Output {
+    replay_at("unbound", args, record)
+}
+
+fn replay_at(tree: &str, args: &[&str], record: &[u8]) -> std::process::Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_spark-replay"))
-        .env("FOS_SOURCE_TREE", "unbound")
+        .env("FOS_SOURCE_TREE", tree)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -36,6 +40,9 @@ fn budget_deadlines_and_cleanup_replay_across_processes() {
         assert_eq!(case.matches("Err(Exhausted)").count(), 2);
         assert!(case.contains("AdvanceTo(70) Ok(Done) now=70"));
         assert!(case.contains("cause=Some(Deadline)"));
+        assert!(case.contains("DrainUntil(1, 72) Ok(Done) now=70"));
+        assert!(case.contains("cleanup=PendingUntil(72)"));
+        assert!(!case.contains("ExpireDrain("));
         if name == "EarlyCommit" {
             assert!(case.contains("Commit(0) Ok(Done) now=69"));
             assert!(case.contains("Commit(0) Err(Settled) now=70"));
@@ -43,13 +50,21 @@ fn budget_deadlines_and_cleanup_replay_across_processes() {
             assert!(case.contains("Commit(0) Err(Closing) now=70"));
         }
         let end = case.lines().last().unwrap();
+        let cutoff = case
+            .lines()
+            .find(|line| line.contains("AdvanceTo(72)"))
+            .unwrap();
         assert!(end.contains(balance), "{end}");
         assert!(end.contains(&format!("t0={decision}/1/1")), "{end}");
         if name == "ExpiredDrain" {
+            assert!(cutoff.contains("cleanup=Expired expired=true"));
+            assert!(case.contains("Abort(0) Err(Closing) now=72"));
             assert!(case.contains("Finalize(1) Err(ForcedFinalizationRequired) now=72"));
             assert!(end.contains("r1=Draining/5/2/0/1/2 cpu=4/3/1"));
             assert!(end.contains("expired=true"));
         } else {
+            assert!(case.contains("FinishCleanup(1) Ok(Done) now=70"));
+            assert!(cutoff.contains("cleanup=Finished expired=false"));
             assert!(end.contains("r1=Closed/5/0/0/0/"));
         }
     }
@@ -95,9 +110,94 @@ fn replay_requires_the_selected_profile_and_exact_input() {
 
 #[test]
 fn verify_full_objects_corpus() {
-    let summary = fos_lab::objects::campaign(None).unwrap();
+    let summary = fos_lab::objects::campaign("unbound", None).unwrap();
     println!("{}", summary.value());
     assert!(summary.value().contains("seeds=16384 steps=1048576 "));
+    assert!(
+        summary
+            .value()
+            .starts_with("objects-v1 Simulated subject=fos-reference tree=unbound corpus\n")
+    );
+    assert!(fos_lab::objects::replay(summary.value(), "unbound", 42).is_err());
+}
+
+#[test]
+fn object_replay_binds_the_caller_tree_and_seed_across_processes() {
+    let tree = "1234567890abcdef1234567890abcdef12345678";
+    let run = |label, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_fos-lab"))
+            .env("FOS_SOURCE_TREE", label)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let args = ["objects", "42"];
+    let trace = run(tree, &args);
+    assert!(trace.status.success(), "{:?}", trace.stderr);
+    let text = std::str::from_utf8(&trace.stdout).unwrap();
+    assert!(text.starts_with(&format!(
+        "objects-v1 Simulated subject=fos-reference tree={tree} seed=42\n"
+    )));
+    assert_eq!(text.lines().count(), 66);
+    let verified = replay_at(tree, &args, &trace.stdout);
+    assert!(verified.status.success(), "{:?}", verified.stderr);
+    assert_eq!(
+        verified.stdout,
+        b"Simulated campaign replayed byte for byte\n"
+    );
+    for (label, selected) in [("unbound", args), (tree, ["objects", "43"])] {
+        let result = replay_at(label, &selected, &trace.stdout);
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("object replay diverged at line 1")
+        );
+    }
+    for selected in [&args[..], &args[..1]] {
+        let invalid = run("bogus", selected);
+        assert!(!invalid.status.success());
+        assert!(invalid.stdout.is_empty());
+    }
+    assert!(!replay_process(&["objects"], b"").status.success());
+    assert!(
+        !replay_process(&["objects", "18446744073709551616"], b"")
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn object_replay_reports_the_first_changed_event_even_if_counts_match() {
+    let trace = fos_lab::objects::campaign("unbound", Some(42)).unwrap();
+    let other = fos_lab::objects::campaign("unbound", Some(43)).unwrap();
+    let lines: Vec<_> = trace.value().split_inclusive('\n').collect();
+    let reject = |record: &str, line: usize| {
+        assert_eq!(
+            fos_lab::objects::replay(record, "unbound", 42),
+            Err(format!("object replay diverged at line {line}"))
+        );
+    };
+    let mut dropped = lines.clone();
+    dropped.remove(10);
+    reject(&dropped.concat(), 11);
+    let mut duplicated = lines.clone();
+    duplicated.insert(11, lines[10]);
+    reject(&duplicated.concat(), 12);
+    let mut reordered = lines.clone();
+    reordered.swap(10, 11);
+    reject(&reordered.concat(), 11);
+    let mut spliced = lines.clone();
+    spliced[10] = other.value().split_inclusive('\n').nth(10).unwrap();
+    reject(&spliced.concat(), 11);
+    let forged = trace.value().replacen("Ok(Child(1))", "Err(Exhausted)", 1);
+    reject(&forged, 2);
+    let damaged = replay_process(&["objects", "42"], forged.as_bytes());
+    assert!(!damaged.status.success());
+    assert!(String::from_utf8_lossy(&damaged.stderr).contains("object replay diverged at line 2"));
+    reject(&lines[..65].concat(), 66);
+    reject(&trace.value().replace("steps=64 ", "steps=63 "), 66);
+    reject(trace.value().trim_end(), 66);
+    reject(&format!("{}extra\n", trace.value()), 67);
 }
 
 #[test]

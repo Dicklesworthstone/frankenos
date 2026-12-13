@@ -1,5 +1,6 @@
 use fos_reference::{
-    Budget, CancelKind, Decision, Handle, Model, Op::*, Phase, ROOT, Refusal, Reply, Rights,
+    Budget, CancelKind, Cleanup, Decision, Handle, Model, Op::*, Phase, ROOT, Refusal, Reply,
+    Rights,
 };
 
 fn rejected(world: &mut Model, op: fos_reference::Op, reason: Refusal) {
@@ -13,6 +14,78 @@ fn handle(result: Result<Reply, Refusal>) -> Handle {
         Ok(Reply::Handle(h)) => h,
         other => panic!("expected handle, got {other:?}"),
     }
+}
+
+#[test]
+fn timed_cleanup_fences_at_the_cutoff_without_a_second_signal() {
+    for (start, deadline, sample) in [
+        (7, 7, 7),
+        (7, 6, 7),
+        (7, 10, 10),
+        (7, 10, 90),
+        (u64::MAX - 1, u64::MAX, u64::MAX),
+    ] {
+        let mut m = Model::new(3);
+        assert_eq!(m.step(Carve(ROOT, 3)), Ok(Reply::Child(1)));
+        let h = handle(m.step(Create(1, 17)));
+        assert_eq!(m.step(Reserve(1, 1)), Ok(Reply::Permit(0)));
+        for op in [AdvanceTo(start), Cancel(1), DrainUntil(1, deadline)] {
+            assert_eq!(m.step(op), Ok(Reply::Done));
+        }
+        rejected(&mut m, DrainUntil(1, u64::MAX), Refusal::WrongPhase);
+        if deadline > start {
+            assert_eq!(m.step(AdvanceTo(deadline - 1)), Ok(Reply::Done));
+            assert_eq!(m.step(Read(h)), Ok(Reply::Value(17)));
+            rejected(&mut m, FinishCleanup(1), Refusal::Busy);
+            assert_eq!(m.step(AdvanceTo(sample)), Ok(Reply::Done));
+        }
+        let a = &m.state().accounts[1];
+        assert_eq!((a.phase, a.cleanup), (Phase::Draining, Cleanup::Expired));
+        assert_eq!(
+            (a.first_cancel, a.escrow, a.free),
+            (Some(CancelKind::User), 1, 2)
+        );
+        for op in [Read(h), Release(h), Abort(0)] {
+            rejected(&mut m, op, Refusal::Closing);
+        }
+        rejected(&mut m, FinishCleanup(1), Refusal::WrongPhase);
+        rejected(&mut m, ExpireDrain(1), Refusal::WrongPhase);
+        rejected(&mut m, Finalize(1), Refusal::ForcedFinalizationRequired);
+    }
+}
+
+#[test]
+fn completed_cleanup_cannot_expire_while_waiting_for_a_child() {
+    let mut m = Model::new(3);
+    assert_eq!(m.step(Carve(ROOT, 3)), Ok(Reply::Child(1)));
+    assert_eq!(m.step(Carve(1, 1)), Ok(Reply::Child(2)));
+    assert_eq!(m.step(Reserve(1, 0)), Ok(Reply::Permit(0)));
+    let h = handle(m.step(Create(1, 5)));
+    for op in [Cancel(1), DrainUntil(1, 2), DrainUntil(2, 5), AdvanceTo(1)] {
+        assert_eq!(m.step(op), Ok(Reply::Done));
+    }
+    rejected(&mut m, FinishCleanup(1), Refusal::Busy);
+    assert_eq!(m.step(Abort(0)), Ok(Reply::Done));
+    assert_eq!(m.step(FinishCleanup(1)), Ok(Reply::Done));
+    rejected(&mut m, FinishCleanup(1), Refusal::WrongPhase);
+    rejected(&mut m, Finalize(1), Refusal::Busy);
+    rejected(&mut m, Finalize(2), Refusal::Busy);
+    assert_eq!(m.step(AdvanceTo(3)), Ok(Reply::Done));
+    assert_eq!(m.state().accounts[1].cleanup, Cleanup::Finished);
+    assert_eq!(m.state().accounts[2].cleanup, Cleanup::PendingUntil(5));
+    rejected(&mut m, ExpireDrain(1), Refusal::WrongPhase);
+    rejected(&mut m, Read(h), Refusal::Closing);
+    rejected(&mut m, Release(h), Refusal::Closing);
+    for op in [
+        FinishCleanup(2),
+        Finalize(2),
+        Close(2),
+        Finalize(1),
+        Close(1),
+    ] {
+        assert_eq!(m.step(op), Ok(Reply::Done));
+    }
+    assert_eq!(m.state().accounts[ROOT].free, 3);
 }
 
 #[test]
@@ -205,7 +278,7 @@ fn expired_drain_never_fabricates_settlement_or_retirement() {
     rejected(&mut m, Finalize(1), Refusal::ForcedFinalizationRequired);
     rejected(&mut m, Close(1), Refusal::WrongPhase);
     let a = &m.state().accounts[1];
-    assert!(a.cleanup_expired);
+    assert_eq!(a.cleanup, Cleanup::Expired);
     assert_eq!(
         (a.phase, a.free, a.escrow, a.spent),
         (Phase::Draining, 4, 1, 0)

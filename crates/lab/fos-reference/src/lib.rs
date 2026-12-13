@@ -25,6 +25,28 @@ pub enum CancelKind {
     Deadline,
 }
 
+/// The timed scenario tracks one member until it finishes or exhausts user
+/// grace. Untimed drains rely on explicit driver events.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cleanup {
+    Untimed,
+    PendingUntil(u64),
+    Finished,
+    Expired,
+}
+
+impl Cleanup {
+    fn sample(&mut self, now: u64) {
+        if matches!(*self, Self::PendingUntil(deadline) if now >= deadline) {
+            *self = Self::Expired;
+        }
+    }
+
+    fn fenced(self) -> bool {
+        matches!(self, Self::Finished | Self::Expired)
+    }
+}
+
 /// Consumables and ordering attributes at region open (§7.5). The deadline
 /// is absolute in model ticks, independent of the user cleanup allowance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,7 +73,7 @@ pub struct Account {
     pub parent: Option<Region>,
     pub phase: Phase,
     pub first_cancel: Option<CancelKind>,
-    pub cleanup_expired: bool,
+    pub cleanup: Cleanup,
     pub grant: Budget,
     pub free: u64,
     pub spent: u64,
@@ -66,7 +88,7 @@ impl Account {
             parent,
             phase: Phase::Open,
             first_cancel: None,
-            cleanup_expired: false,
+            cleanup: Cleanup::Untimed,
             grant,
             free: grant.cost,
             spent: 0,
@@ -179,7 +201,11 @@ pub enum Op {
     Release(Handle),
     Cancel(Region),
     Drain(Region),
-    /// User cleanup expired while a member was still present (§7.3).
+    /// Begin draining with a remaining member and an absolute cleanup cutoff.
+    DrainUntil(Region, u64),
+    /// Cooperative completion requires the member's reservations settled.
+    FinishCleanup(Region),
+    /// The user cleanup CPU allowance ran out (§7.3).
     ExpireDrain(Region),
     Finalize(Region),
     Close(Region),
@@ -314,7 +340,7 @@ impl Model {
             match account.phase {
                 Phase::Open => {}
                 Phase::Draining
-                    if !account.cleanup_expired
+                    if !account.cleanup.fenced()
                         && matches!(right, Rights::READ | Rights::WRITE | Rights::REVOKE) => {}
                 _ => return Err(Refusal::Closing),
             }
@@ -331,7 +357,7 @@ impl Model {
             return Err(Refusal::Settled);
         }
         let account = &mut self.0.accounts[ticket.owner];
-        if account.cleanup_expired || (commit && account.phase != Phase::Open) {
+        if account.cleanup.fenced() || (commit && account.phase != Phase::Open) {
             return Err(Refusal::Closing);
         }
         account.escrow -= ticket.amount;
@@ -360,6 +386,13 @@ impl Model {
         Ok(())
     }
 
+    fn has_reservations(&self, id: Region) -> bool {
+        self.0
+            .tickets
+            .iter()
+            .any(|t| t.owner == id && t.decision == Decision::Reserved)
+    }
+
     fn advance(&mut self, id: Region, expected: Phase) -> Result<(), Refusal> {
         let a = self.account(id)?;
         if a.phase != expected {
@@ -368,7 +401,7 @@ impl Model {
         let next = match expected {
             Phase::Closing => Phase::Draining,
             Phase::Draining => {
-                if a.cleanup_expired {
+                if a.cleanup == Cleanup::Expired {
                     // G0 cannot terminate a member or settle on its behalf.
                     return Err(Refusal::ForcedFinalizationRequired);
                 }
@@ -377,12 +410,10 @@ impl Model {
                     .accounts
                     .iter()
                     .any(|c| c.parent == Some(id) && c.phase != Phase::Closed);
-                let reserved = self
-                    .0
-                    .tickets
-                    .iter()
-                    .any(|t| t.owner == id && t.decision == Decision::Reserved);
-                if children || reserved {
+                if matches!(a.cleanup, Cleanup::PendingUntil(_))
+                    || children
+                    || self.has_reservations(id)
+                {
                     return Err(Refusal::Busy);
                 }
                 Phase::Finalizing
@@ -424,6 +455,7 @@ impl Model {
                     if a.grant.deadline <= now {
                         a.request_cancel(CancelKind::Deadline);
                     }
+                    a.cleanup.sample(now);
                 }
             }
             Op::Carve(parent, cost) => return self.carve(parent, Budget::cost(cost)),
@@ -488,7 +520,8 @@ impl Model {
             }
             Op::Release(h) => {
                 let owner = self.account(self.lookup(h)?.owner)?;
-                if owner.cleanup_expired || matches!(owner.phase, Phase::Finalizing | Phase::Closed)
+                if owner.cleanup.fenced()
+                    || matches!(owner.phase, Phase::Finalizing | Phase::Closed)
                 {
                     return Err(Refusal::Closing);
                 }
@@ -501,12 +534,28 @@ impl Model {
                 self.cancel(id)?;
             }
             Op::Drain(id) => self.advance(id, Phase::Closing)?,
-            Op::ExpireDrain(id) => {
-                let a = self.0.accounts.get_mut(id).ok_or(Refusal::NoRegion)?;
-                if a.phase != Phase::Draining || a.cleanup_expired {
+            Op::DrainUntil(id, deadline) => {
+                self.advance(id, Phase::Closing)?;
+                let mut cleanup = Cleanup::PendingUntil(deadline);
+                cleanup.sample(self.0.now);
+                self.0.accounts[id].cleanup = cleanup;
+            }
+            Op::FinishCleanup(id) => {
+                let a = self.account(id)?;
+                if a.phase != Phase::Draining || !matches!(a.cleanup, Cleanup::PendingUntil(_)) {
                     return Err(Refusal::WrongPhase);
                 }
-                a.cleanup_expired = true;
+                if self.has_reservations(id) {
+                    return Err(Refusal::Busy);
+                }
+                self.0.accounts[id].cleanup = Cleanup::Finished;
+            }
+            Op::ExpireDrain(id) => {
+                let a = self.0.accounts.get_mut(id).ok_or(Refusal::NoRegion)?;
+                if a.phase != Phase::Draining || a.cleanup.fenced() {
+                    return Err(Refusal::WrongPhase);
+                }
+                a.cleanup = Cleanup::Expired;
             }
             Op::Finalize(id) => self.advance(id, Phase::Draining)?,
             Op::Close(id) => self.advance(id, Phase::Finalizing)?,

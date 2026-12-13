@@ -595,6 +595,13 @@ cargo run --quiet --locked --offline -p fos-lab -- budgets |
   cargo run --quiet --locked --offline -p fos-lab --bin spark-replay -- budgets
 ```
 
+For a single object schedule, give both processes the same seed and `FOS_SOURCE_TREE` label. The replayer checks all 64 operations and replies plus the final counts. It rejects a different seed, tree or aggregate summary and reports the first differing line.
+
+```sh
+cargo run --quiet --locked --offline -p fos-lab -- objects 42 |
+  cargo run --quiet --locked --offline -p fos-lab --bin spark-replay -- objects 42
+```
+
 The [lab contract](docs/spec/seam.md) describes the negative checks, including a deliberately lost wake-up and corrupted budget records. The [reference model](docs/spec/nucleus-objects.md) uses abstract costs and simulated handles. Page sizes are profile labels here. The experiment exercises no page tables, hardware or Nucleus implementation.
 
 ### Compare the lab with a real host

@@ -1,13 +1,26 @@
 #![forbid(unsafe_code)]
 
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
+
+enum Profile {
+    Spark,
+    Budgets,
+    Objects(u64),
+}
 
 fn main() -> Result<(), String> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let replay = match args.as_slice() {
-        [] => fos_lab::replay,
-        [cmd] if cmd == "budgets" => fos_lab::replay_budgets,
-        _ => return Err("usage: spark-replay [budgets]".into()),
+    let profile = match args.as_slice() {
+        [] => Profile::Spark,
+        [cmd] if cmd == "budgets" => Profile::Budgets,
+        [cmd, seed] if cmd == "objects" => {
+            let seed = seed
+                .to_str()
+                .and_then(|s| s.parse().ok())
+                .ok_or("expected a u64 seed")?;
+            Profile::Objects(seed)
+        }
+        _ => return Err("usage: spark-replay [budgets | objects SEED]".into()),
     };
     let tree = std::env::var_os("FOS_SOURCE_TREE").unwrap_or_else(|| "unbound".into());
     let tree = tree.to_str().ok_or("invalid FOS_SOURCE_TREE encoding")?;
@@ -20,7 +33,14 @@ fn main() -> Result<(), String> {
     if record.len() > LIMIT {
         return Err("trace exceeds 1 MiB".into());
     }
-    replay(&record, tree)?;
-    println!("Simulated campaign replayed byte for byte");
-    Ok(())
+    match profile {
+        Profile::Spark => fos_lab::replay(&record, tree)?,
+        Profile::Budgets => fos_lab::replay_budgets(&record, tree)?,
+        Profile::Objects(seed) => fos_lab::objects::replay(&record, tree, seed)?,
+    }
+    writeln!(
+        io::stdout().lock(),
+        "Simulated campaign replayed byte for byte"
+    )
+    .map_err(|e| e.to_string())
 }

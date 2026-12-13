@@ -10,7 +10,9 @@ use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::sync::Mutex;
 
-use fos_reference::{Budget, Decision, Handle, Model, Op, Phase, ROOT, Refusal, Reply, Rights};
+use fos_reference::{
+    Budget, Cleanup, Decision, Handle, Model, Op, Phase, ROOT, Refusal, Reply, Rights,
+};
 use fos_seam::{Backend, Clock, Evidence};
 use oracle::Fault;
 
@@ -88,14 +90,15 @@ impl Driver {
             if self.record_budget {
                 write!(
                     self.trace,
-                    " cpu={}/{}/{} ceiling={} deadline={} cause={:?} expired={}",
+                    " cpu={}/{}/{} ceiling={} deadline={} cause={:?} cleanup={:?} expired={}",
                     a.grant.cpu,
                     a.cpu_free,
                     a.cpu_spent,
                     a.grant.priority_ceiling,
                     a.grant.deadline,
                     a.first_cancel,
-                    a.cleanup_expired
+                    a.cleanup,
+                    a.cleanup == Cleanup::Expired
                 )
                 .expect("string write");
             }
@@ -314,20 +317,20 @@ fn budget_case(case: Settlement, ticks: [u64; 4]) -> Result<String, Failure> {
         Refusal::Closing
     };
     d.apply(Commit(0), Err(refused))?;
-    d.apply(Drain(1), done)?;
+    d.apply(DrainUntil(1, 72), done)?;
     d.apply(Read(alias), Ok(Reply::Value(17)))?;
     if case == Settlement::Rollback {
         d.apply(Abort(0), done)?;
     }
     if case != Settlement::ExpiredDrain {
+        d.apply(FinishCleanup(1), done)?;
         d.apply(Finalize(1), done)?;
         d.apply(Close(1), done)?;
         d.apply(Read(alias), Err(Refusal::Revoked))?;
     }
     d.apply(AdvanceTo(cutoff), done)?;
     if case == Settlement::ExpiredDrain {
-        // This fixture keeps a member present through the cleanup cutoff.
-        d.apply(ExpireDrain(1), done)?;
+        // The timer sample alone must have fenced the pending member.
         d.apply(Abort(0), Err(Refusal::Closing))?;
         d.apply(Read(alias), Err(Refusal::Closing))?;
         d.apply(Finalize(1), Err(Refusal::ForcedFinalizationRequired))?;
@@ -388,16 +391,20 @@ pub fn budget_campaign(tree: &str) -> Result<Evidence<Simulated, String>, String
 /// Re-run the fixed timer inputs and compare every observation, including EOF.
 pub fn replay_budgets(record: &str, tree: &str) -> Result<(), String> {
     let expected = budget_campaign(tree)?;
+    compare_trace("budget", record, expected.value())
+}
+
+fn compare_trace(profile: &str, record: &str, expected: &str) -> Result<(), String> {
     let mut actual = record.split_inclusive('\n');
-    for (i, line) in expected.value().split_inclusive('\n').enumerate() {
-        if actual.next() != Some(line) {
-            return Err(format!("budget replay diverged at line {}", i + 1));
+    let mut wanted = expected.split_inclusive('\n');
+    let mut line = 1;
+    loop {
+        match (wanted.next(), actual.next()) {
+            (None, None) => return Ok(()),
+            (Some(a), Some(b)) if a == b => line += 1,
+            _ => return Err(format!("{profile} replay diverged at line {line}")),
         }
     }
-    if actual.next().is_some() {
-        return Err("trailing budget trace data".into());
-    }
-    Ok(())
 }
 
 /// Run all seeds, retaining one full trace per distinct schedule and profile.

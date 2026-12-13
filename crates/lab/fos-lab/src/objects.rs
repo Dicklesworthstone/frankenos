@@ -115,9 +115,12 @@ fn schedule(mut seed: u64) -> [Op; STEPS] {
 
 /// A single seed prints each reply. The full corpus counts observed outcomes,
 /// including the difference between a revoked foreign object and a stale slot.
-pub fn campaign(seed: Option<u64>) -> Result<Evidence<Simulated, String>, String> {
+pub fn campaign(tree: &str, seed: Option<u64>) -> Result<Evidence<Simulated, String>, String> {
+    crate::validate_tree(tree)?;
     let seeds = seed.map_or(0..=SEEDS - 1, |n| n..=n);
-    let mut output = String::from("objects-v1 Simulated subject=fos-reference\n");
+    let selection = seed.map_or_else(|| "corpus".into(), |n| format!("seed={n}"));
+    let mut output =
+        format!("objects-v1 Simulated subject=fos-reference tree={tree} {selection}\n");
     let (mut runs, mut passed, mut refused, mut committed, mut home_first) = (0, 0, 0, 0, 0);
     for n in seeds {
         let ops = schedule(n);
@@ -192,4 +195,10 @@ pub fn campaign(seed: Option<u64>) -> Result<Evidence<Simulated, String>, String
     }
     writeln!(output, "seeds={runs} steps={steps} accepted={passed} refused={refused} committed={committed} aborted={aborted} home_first={home_first} receiver_first={receiver_first}").expect("string write");
     Ok(simulated(output))
+}
+
+/// The caller selects both inputs. A recording cannot choose its own seed.
+pub fn replay(record: &str, tree: &str, seed: u64) -> Result<(), String> {
+    let expected = campaign(tree, Some(seed))?;
+    crate::compare_trace("object", record, expected.value())
 }

@@ -105,6 +105,56 @@ fn control(m: &mut Model, op: Op, fault: Fault, corrupt: impl FnOnce(&mut State)
 }
 
 #[test]
+fn detect_missed_early_and_reset_cleanup_cutoffs() {
+    use fos_reference::{Cleanup, Refusal};
+    let mut m = Model::new(0);
+    for id in 1..=4 {
+        observed(&mut m, Op::Carve(0, 0), Ok(Reply::Child(id)));
+        observed(&mut m, Op::Cancel(id), Ok(Reply::Done));
+    }
+    control(&mut m, Op::DrainUntil(1, 5), Fault::Phase, |s| {
+        s.accounts[1].cleanup = Cleanup::PendingUntil(6)
+    });
+    observed(&mut m, Op::DrainUntil(1, 9), Err(Refusal::WrongPhase));
+    observed(&mut m, Op::DrainUntil(2, 6), Ok(Reply::Done));
+    observed(&mut m, Op::DrainUntil(3, 6), Ok(Reply::Done));
+    observed(&mut m, Op::DrainUntil(4, 0), Ok(Reply::Done));
+    observed(
+        &mut m,
+        Op::Finalize(4),
+        Err(Refusal::ForcedFinalizationRequired),
+    );
+    control(&mut m, Op::AdvanceTo(4), Fault::Phase, |s| {
+        s.accounts[1].cleanup = Cleanup::Expired
+    });
+    observed(&mut m, Op::Finalize(1), Err(Refusal::Busy));
+    assert_eq!(
+        check(m.state(), Op::Finalize(1), Ok(Reply::Done), m.state()),
+        Err(Fault::Quiescence)
+    );
+    control(&mut m, Op::FinishCleanup(2), Fault::Phase, |s| {
+        s.accounts[2].cleanup = Cleanup::PendingUntil(6)
+    });
+    observed(&mut m, Op::ExpireDrain(3), Ok(Reply::Done));
+    control(&mut m, Op::AdvanceTo(5), Fault::Phase, |s| {
+        s.accounts[1].cleanup = Cleanup::PendingUntil(5)
+    });
+    observed(&mut m, Op::FinishCleanup(1), Err(Refusal::WrongPhase));
+    control(&mut m, Op::AdvanceTo(8), Fault::Phase, |s| {
+        s.accounts[2].cleanup = Cleanup::Expired
+    });
+    observed(&mut m, Op::Finalize(2), Ok(Reply::Done));
+    observed(&mut m, Op::Close(2), Ok(Reply::Done));
+    for id in [1, 3] {
+        observed(
+            &mut m,
+            Op::Finalize(id),
+            Err(Refusal::ForcedFinalizationRequired),
+        );
+    }
+}
+
+#[test]
 fn finalizing_owner_cannot_release_but_foreign_owner_can() {
     use fos_reference::Refusal::{Closing, Stale};
     let mut m = Model::new(1);
@@ -275,7 +325,7 @@ fn expired_owner_or_home_fences_access_without_implying_quiescence() {
         observed(&mut m, Op::Drain(expired), Ok(Reply::Done));
         observed(&mut m, Op::Read(alias), Ok(Reply::Value(17)));
         control(&mut m, Op::ExpireDrain(expired), Fault::Phase, |s| {
-            s.accounts[expired].cleanup_expired = false;
+            s.accounts[expired].cleanup = fos_reference::Cleanup::Untimed;
         });
         observed(&mut m, Op::ExpireDrain(expired), Err(WrongPhase));
         observed(&mut m, Op::Read(alias), Err(Closing));
