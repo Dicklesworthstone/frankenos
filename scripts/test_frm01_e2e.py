@@ -45,11 +45,14 @@ FROZEN_CASES: tuple[tuple[str, list[str], int], ...] = (
     ("fos-ytk-bootinfo-overflow-refused", ["bootinfo-check", "--arch", "aarch64", "--mutate", "overflow"], 1),
     ("fos-ytk-bootinfo-unaligned-refused", ["bootinfo-check", "--arch", "aarch64", "--mutate", "unaligned"], 1),
     ("fos-ytk-bootinfo-missing-fw-ptr-refused", ["bootinfo-check", "--arch", "x86_64", "--mutate", "missing-fw-ptr"], 1),
+    ("fos-ytk-bootinfo-fw-in-usable-refused", ["bootinfo-check", "--arch", "aarch64", "--mutate", "fw-in-usable"], 1),
+    ("fos-ytk-bootinfo-unknown-flags-refused", ["bootinfo-check", "--arch", "x86_64", "--mutate", "unknown-extent-flags"], 1),
     ("fos-51l-fixture-x86_64-valid", ["fixture-check", "--arch", "x86_64", "--tamper", "none"], 0),
     ("fos-51l-fixture-aarch64-valid", ["fixture-check", "--arch", "aarch64", "--tamper", "none"], 0),
     ("fos-51l-fixture-x86_64-kernel-tamper", ["fixture-check", "--arch", "x86_64", "--tamper", "kernel-byte"], 1),
     ("fos-51l-fixture-aarch64-bootfs-tamper", ["fixture-check", "--arch", "aarch64", "--tamper", "bootfs-byte"], 1),
     ("fos-51l-fixture-manifest-tamper", ["fixture-check", "--arch", "x86_64", "--tamper", "manifest-byte"], 1),
+    ("fos-51l-fixture-sig-tamper", ["fixture-check", "--arch", "aarch64", "--tamper", "sig-byte"], 1),
     ("fos-51l-fixture-wrong-arch-refused", ["fixture-check", "--arch", "aarch64", "--tamper", "wrong-arch"], 1),
 )
 
@@ -134,11 +137,14 @@ def validate_case(case_id: str, payload: dict[str, object]) -> str | None:
         "fos-ytk-bootinfo-overflow-refused": lambda p: p.get("error_code") == "ExtentOverflow",
         "fos-ytk-bootinfo-unaligned-refused": lambda p: p.get("error_code") == "UnalignedExtent",
         "fos-ytk-bootinfo-missing-fw-ptr-refused": lambda p: p.get("error_code") == "MissingFirmwarePointer",
+        "fos-ytk-bootinfo-fw-in-usable-refused": lambda p: p.get("error_code") == "FirmwarePointerNotProtected",
+        "fos-ytk-bootinfo-unknown-flags-refused": lambda p: p.get("error_code") == "UnknownExtentFlags",
         "fos-51l-fixture-x86_64-valid": lambda p: p.get("status") == "passed" and p.get("handoff_admitted") is True and p.get("arch") == "x86_64",
         "fos-51l-fixture-aarch64-valid": lambda p: p.get("status") == "passed" and p.get("handoff_admitted") is True and p.get("arch") == "aarch64",
         "fos-51l-fixture-x86_64-kernel-tamper": lambda p: p.get("error_code") == "KernelTampered" and p.get("handoff_admitted") is False,
         "fos-51l-fixture-aarch64-bootfs-tamper": lambda p: p.get("error_code") == "BootfsTampered" and p.get("handoff_admitted") is False,
         "fos-51l-fixture-manifest-tamper": lambda p: p.get("error_code") == "SignatureMismatch" and p.get("handoff_admitted") is False,
+        "fos-51l-fixture-sig-tamper": lambda p: p.get("error_code") == "SignatureMismatch" and p.get("handoff_admitted") is False,
         "fos-51l-fixture-wrong-arch-refused": lambda p: p.get("error_code") == "ArchMismatch" and p.get("handoff_admitted") is False,
     }
     fn = checks.get(case_id)
@@ -260,6 +266,17 @@ class Frm01UnitTests(unittest.TestCase):
         with self.assertRaises(frm01.ValidationError) as ctx2:
             frm01.decode_and_validate_boot_info(frm01.encode_boot_info(bi) + b"\x00")
         self.assertEqual(ctx2.exception.code, "TrailingBytes")
+
+        # Firmware pointer inside Usable RAM rejected.
+        with self.assertRaises(frm01.ValidationError) as ctx3:
+            frm01.decode_and_validate_boot_info(frm01.encode_boot_info(bi._replace(firmware_ptr=0x0100_0000)))
+        self.assertEqual(ctx3.exception.code, "FirmwarePointerNotProtected")
+
+        # Bool-as-int version in fixture rejected (True == 1 trap).
+        fx_bool = {**frm01.build_signed_fixture("x86_64"), "version": True}
+        with self.assertRaises(frm01.ValidationError) as ctx4:
+            frm01.verify_signed_fixture(fx_bool, "x86_64")
+        self.assertEqual(ctx4.exception.code, "UnsupportedFixtureVersion")
 
     def test_fos_51l_signed_fixtures_and_one_byte_tamper_matrix(self) -> None:
         for arch in ("x86_64", "aarch64"):

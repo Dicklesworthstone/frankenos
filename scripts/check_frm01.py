@@ -65,6 +65,8 @@ KIND_NAMES = {
     KIND_ACPI: "Acpi",
     KIND_MMIO: "Mmio",
 }
+FLAG_NO_DUMP = 1
+VALID_EXTENT_FLAGS = FLAG_NO_DUMP
 
 EXPECTED_G0_STAGES = ("loader", "handoff", "mmu", "trap", "timer", "ready")
 
@@ -221,6 +223,8 @@ def decode_and_validate_boot_info(raw: bytes) -> BootInfo:
         offset += EXTENT_SIZE
         if kind not in VALID_KINDS:
             raise ValidationError("UnknownExtentKind", f"extent[{i}] has unknown kind {kind}")
+        if (flags & ~VALID_EXTENT_FLAGS) != 0:
+            raise ValidationError("UnknownExtentFlags", f"extent[{i}] has unknown flags {flags:#x}")
         if length == 0:
             raise ValidationError("EmptyExtent", f"extent[{i}] has zero length")
         if (base % granule) != 0 or (length % granule) != 0:
@@ -262,6 +266,14 @@ def decode_and_validate_boot_info(raw: bytes) -> BootInfo:
         raise ValidationError("BootfsNotCovered", "memory map lacks exact Bootfs extent covering bootfs span")
     if not any(e.kind == KIND_LOADER_TRANSFER for e in extents):
         raise ValidationError("MissingLoaderTransferPage", "memory map lacks protected LoaderTransfer extent")
+    if not any(
+        e.kind in (KIND_ACPI, KIND_RESERVED) and e.base <= fw_ptr < e.base + e.length
+        for e in extents
+    ):
+        raise ValidationError(
+            "FirmwarePointerNotProtected",
+            f"firmware pointer {fw_ptr:#x} does not fall inside any Acpi or Reserved extent",
+        )
 
     return BootInfo(
         arch=arch,
@@ -393,10 +405,13 @@ def build_signed_fixture(arch_name: str, granule: int | None = None) -> dict[str
 
 def verify_signed_fixture(fixture: dict[str, object], expected_arch: str) -> dict[str, object]:
     """Loader-boundary verification: reject ANY tamper before handoff."""
+    if expected_arch not in ARCH_BY_NAME:
+        raise ValidationError("UnsupportedArch", f"unknown expected arch {expected_arch!r}")
     if fixture.get("magic") != FIXTURE_MAGIC.decode("ascii"):
         raise ValidationError("BadFixtureMagic", f"unexpected fixture magic {fixture.get('magic')!r}")
-    if fixture.get("version") != FIXTURE_VERSION:
-        raise ValidationError("UnsupportedFixtureVersion", f"unexpected fixture version {fixture.get('version')!r}")
+    version = fixture.get("version")
+    if type(version) is not int or version != FIXTURE_VERSION:
+        raise ValidationError("UnsupportedFixtureVersion", f"unexpected fixture version {version!r}")
 
     manifest_bytes = fixture.get("manifest_bytes")
     sig = fixture.get("signature")
@@ -423,6 +438,14 @@ def verify_signed_fixture(fixture: dict[str, object], expected_arch: str) -> dic
     if not isinstance(manifest, dict):
         raise ValidationError("MalformedManifest", "manifest root is not an object")
 
+    schema = manifest.get("schema")
+    if type(schema) is not int or schema != FIXTURE_VERSION:
+        raise ValidationError("UnsupportedManifestSchema", f"unexpected manifest schema {schema!r}")
+    if manifest.get("key_id") != FIXTURE_TEST_KEY_ID:
+        raise ValidationError("UnexpectedKeyId", f"unexpected manifest key_id {manifest.get('key_id')!r}")
+    if manifest.get("expected_marker_stages") != list(EXPECTED_G0_STAGES):
+        raise ValidationError("ManifestMarkerStagesMismatch", "manifest expected_marker_stages diverges from G0 contract")
+
     if manifest.get("arch") != expected_arch or fixture.get("arch") != expected_arch:
         raise ValidationError(
             "ArchMismatch",
@@ -430,29 +453,47 @@ def verify_signed_fixture(fixture: dict[str, object], expected_arch: str) -> dic
         )
 
     actual_k_sha = hashlib.sha256(kernel).hexdigest()
-    if not hmac.compare_digest(str(manifest.get("kernel_sha256", "")), actual_k_sha):
-        raise ValidationError("KernelTampered", f"kernel sha256 mismatch: expected {manifest.get('kernel_sha256')}, got {actual_k_sha}")
+    manifest_k_sha = manifest.get("kernel_sha256")
+    if not isinstance(manifest_k_sha, str) or not hmac.compare_digest(manifest_k_sha, actual_k_sha):
+        raise ValidationError("KernelTampered", f"kernel sha256 mismatch: expected {manifest_k_sha}, got {actual_k_sha}")
 
     actual_b_sha = hashlib.sha256(bootfs).hexdigest()
-    if not hmac.compare_digest(str(manifest.get("bootfs_sha256", "")), actual_b_sha):
-        raise ValidationError("BootfsTampered", f"bootfs sha256 mismatch: expected {manifest.get('bootfs_sha256')}, got {actual_b_sha}")
+    manifest_b_sha = manifest.get("bootfs_sha256")
+    if not isinstance(manifest_b_sha, str) or not hmac.compare_digest(manifest_b_sha, actual_b_sha):
+        raise ValidationError("BootfsTampered", f"bootfs sha256 mismatch: expected {manifest_b_sha}, got {actual_b_sha}")
 
     actual_bi_sha = hashlib.sha256(bootinfo_bytes).hexdigest()
-    if not hmac.compare_digest(str(manifest.get("bootinfo_sha256", "")), actual_bi_sha):
+    manifest_bi_sha = manifest.get("bootinfo_sha256")
+    if not isinstance(manifest_bi_sha, str) or not hmac.compare_digest(manifest_bi_sha, actual_bi_sha):
         raise ValidationError("BootInfoTampered", "bootinfo digest does not match signed manifest")
 
     decoded = decode_and_validate_boot_info(bootinfo_bytes)
     if ARCH_NAMES[decoded.arch] != expected_arch:
         raise ValidationError("ArchMismatch", f"BootInfo arch {ARCH_NAMES[decoded.arch]} != {expected_arch}")
+    m_granule = manifest.get("page_granule")
+    m_slot = manifest.get("slot_id")
+    m_trial = manifest.get("trial_counter")
+    if type(m_granule) is not int or m_granule != decoded.page_granule:
+        raise ValidationError("ManifestBootInfoMismatch", f"manifest page_granule {m_granule!r} != BootInfo {decoded.page_granule}")
+    if type(m_slot) is not int or m_slot != decoded.slot_id:
+        raise ValidationError("ManifestBootInfoMismatch", f"manifest slot_id {m_slot!r} != BootInfo {decoded.slot_id}")
+    if type(m_trial) is not int or m_trial != decoded.trial_counter:
+        raise ValidationError("ManifestBootInfoMismatch", f"manifest trial_counter {m_trial!r} != BootInfo {decoded.trial_counter}")
+    if decoded.kernel_len < len(kernel):
+        raise ValidationError("KernelSpanTooSmall", f"BootInfo kernel_len {decoded.kernel_len} < payload {len(kernel)}")
+    if decoded.bootfs_len < len(bootfs):
+        raise ValidationError("BootfsSpanTooSmall", f"BootInfo bootfs_len {decoded.bootfs_len} < payload {len(bootfs)}")
     if decoded.kernel_sha256.hex() != actual_k_sha:
         raise ValidationError("KernelDigestBindingMismatch", "BootInfo kernel_sha256 disagrees with verified kernel")
     if decoded.bootfs_sha256.hex() != actual_b_sha:
         raise ValidationError("BootfsDigestBindingMismatch", "BootInfo bootfs_sha256 disagrees with verified bootfs")
 
-    # Verify ELF64 magic + e_machine matches target ISA.
-    if len(kernel) < 20 or kernel[:4] != b"\x7fELF" or kernel[4] != 2:
-        raise ValidationError("InvalidElfHeader", "kernel payload is not a valid ELF64 image")
-    e_machine = struct.unpack("<H", kernel[18:20])[0]
+    # Verify ELF64 little-endian PIE (`ET_DYN`) header + `e_machine` matches target ISA.
+    if len(kernel) < 20 or kernel[:4] != b"\x7fELF" or kernel[4] != 2 or kernel[5] != 1 or kernel[6] != 1:
+        raise ValidationError("InvalidElfHeader", "kernel payload is not a valid little-endian ELF64 image")
+    e_type, e_machine = struct.unpack("<HH", kernel[16:20])
+    if e_type != 3:
+        raise ValidationError("NonPieKernelElf", f"kernel ELF e_type {e_type} != ET_DYN (3)")
     expected_machine = 62 if expected_arch == "x86_64" else 183
     if e_machine != expected_machine:
         raise ValidationError("ElfArchMismatch", f"ELF e_machine {e_machine} != expected {expected_machine}")
@@ -475,6 +516,8 @@ def verify_signed_fixture(fixture: dict[str, object], expected_arch: str) -> dic
 
 
 def flip_byte(data: bytes, index: int) -> bytes:
+    if not data:
+        raise ValueError("cannot flip byte in empty payload")
     buf = bytearray(data)
     buf[index % len(buf)] ^= 0x01
     return bytes(buf)
@@ -489,7 +532,16 @@ def main(argv: list[str] | None = None) -> int:
     p_bi.add_argument("--granule", type=int, default=None)
     p_bi.add_argument(
         "--mutate",
-        choices=("none", "overlap-reserved-usable", "truncate", "overflow", "unaligned", "missing-fw-ptr"),
+        choices=(
+            "none",
+            "overlap-reserved-usable",
+            "truncate",
+            "overflow",
+            "unaligned",
+            "missing-fw-ptr",
+            "fw-in-usable",
+            "unknown-extent-flags",
+        ),
         default="none",
     )
 
@@ -519,6 +571,11 @@ def main(argv: list[str] | None = None) -> int:
                 info = info._replace(extents=bad_ext)
             elif args.mutate == "missing-fw-ptr":
                 info = info._replace(firmware_ptr=0)
+            elif args.mutate == "fw-in-usable":
+                info = info._replace(firmware_ptr=0x0100_0000)
+            elif args.mutate == "unknown-extent-flags":
+                e0 = info.extents[0]._replace(flags=0x80)
+                info = info._replace(extents=(e0, *info.extents[1:]))
 
             wire = encode_boot_info(info)
             if args.mutate == "truncate":
