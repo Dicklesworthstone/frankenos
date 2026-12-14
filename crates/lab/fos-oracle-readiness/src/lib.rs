@@ -534,8 +534,34 @@ pub fn run_fos_1iq_double_refund(page_size: u32) -> Result<SeededFaultReport, St
     model
         .step(Op::Carve(ROOT, 5))
         .map_err(|e| format!("{e:?}"))?;
-    let _ = model.step(Op::Carve(ROOT, 8)); // refused
+    // A second carve of 8 must be refused: the root has only 7 left after carving 5.
+    // The refusal is typed, changes nothing, and the oracle accepts it.
+    let before_refusal = model.state().clone();
+    let over = Op::Carve(ROOT, 8);
+    let refused = model.step(over);
+    if refused != Err(Refusal::Exhausted) {
+        return Err(format!(
+            "step 2 ({over:?}): expected Err(Exhausted), observed {refused:?}"
+        ));
+    }
+    if model.state() != &before_refusal {
+        return Err("step 2: a refused carve changed the state".to_string());
+    }
+    check(&before_refusal, over, refused, model.state())
+        .map_err(|f| format!("step 2: oracle fault on the refused carve: {f:?}"))?;
     model.step(Op::Spend(1, 2)).map_err(|e| format!("{e:?}"))?;
+    // Budget terms just before cancellation (hand-computed from carve 5, spend 2).
+    let terms = |state: &State, region: Region| {
+        let a = &state.accounts[region];
+        (a.free, a.spent)
+    };
+    if terms(model.state(), ROOT) != (7, 0) || terms(model.state(), 1) != (3, 2) {
+        return Err(format!(
+            "step 3: before cancel expected root (7, 0) and region 1 (3, 2), observed {:?} and {:?}",
+            terms(model.state(), ROOT),
+            terms(model.state(), 1)
+        ));
+    }
     model.step(Op::Cancel(1)).map_err(|e| format!("{e:?}"))?;
     model.step(Op::Drain(1)).map_err(|e| format!("{e:?}"))?;
     model.step(Op::Finalize(1)).map_err(|e| format!("{e:?}"))?;
