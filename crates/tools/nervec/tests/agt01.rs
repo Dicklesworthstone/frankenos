@@ -1,0 +1,223 @@
+//! AGT.01 G0 integration tests covering fos-gad, fos-ixi, fos-jdt, and fos-mqo.
+#![forbid(unsafe_code)]
+
+use nervec::check::check_evolution;
+use nervec::codegen::{generate_bundle, verify_wire_against_generated, write_bundle};
+use nervec::hosted::run_hosted_sample;
+use nervec::json::{decode_strict_u64, parse_json};
+use nervec::parser::parse_and_validate;
+use nervec::validator::validate_binding_trace_json;
+use std::fs;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const LEASE_NERVE: &str = include_str!("../../../../nerve/lease.nerve");
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("nervec-{tag}-{}-{nanos}", std::process::id()));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+#[test]
+fn fos_gad_parses_d10_lease_and_rejects_missing_effect_class() {
+    let iface = parse_and_validate(LEASE_NERVE).expect("lease.nerve must parse cleanly");
+    assert_eq!(iface.name, "fos.lease");
+    assert_eq!(iface.major, 1);
+    assert_eq!(iface.services.len(), 1);
+    assert_eq!(iface.services[0].methods.len(), 4);
+
+    // Negative control (fos-gad): omit `effect R2;` from `revoke`.
+    let broken = LEASE_NERVE.replacen("    effect R2;\n", "", 1);
+    let diags = parse_and_validate(&broken).expect_err("omitted effect class must fail");
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code == "MissingEffectClass" && d.method.as_deref() == Some("revoke")),
+        "expected MissingEffectClass naming `revoke`, got {diags:?}"
+    );
+
+    // Reject opaque channel types and unsafe open enum fallback.
+    let opaque_src = r#"
+interface fos.bad@1;
+service Bad {
+  method push(raw: Opaque) -> Text { effect R1; }
+}
+"#;
+    let diags2 = parse_and_validate(opaque_src).expect_err("Opaque must be rejected");
+    assert!(diags2.iter().any(|d| d.code == "OpaqueChannelForbidden"));
+
+    let unsafe_open_enum = r#"
+interface fos.badenum@1;
+open enum Status {
+  Ready,
+  Pending,
+  unknown_fallback Ready;
+}
+service S {
+  method get() -> Status { effect R0; }
+}
+"#;
+    let diags3 = parse_and_validate(unsafe_open_enum).expect_err("unsafe fallback must fail");
+    assert!(diags3.iter().any(|d| d.code == "UnsafeUnknownFallback"));
+}
+
+#[test]
+fn fos_ixi_generates_eight_artifacts_and_all_three_surfaces_reject_old_wire_type() {
+    let iface = parse_and_validate(LEASE_NERVE).expect("parse lease");
+    let b1 = generate_bundle(&iface, LEASE_NERVE);
+    let b2 = generate_bundle(&iface, LEASE_NERVE);
+    assert_eq!(b1.files.len(), 8);
+    assert_eq!(b1.manifest_sha256, b2.manifest_sha256);
+
+    let dir_v1 = temp_dir("gen-v1");
+    write_bundle(&b1, &dir_v1).expect("write v1 bundle");
+
+    // Old valid wire payload for `revoke` with `expected_token: u64` (quoted decimal > 2^53).
+    let old_payload =
+        r#"{"expected_token":"9007199254740993","lease":"lease-0001","reason":"fence"}"#;
+    for surface in ["ipc", "mcp", "cli"] {
+        verify_wire_against_generated(&dir_v1, surface, "revoke", old_payload)
+            .unwrap_or_else(|e| panic!("v1 {surface} should accept valid u64 wire payload: {e}"));
+    }
+
+    // Mutate sample argument type: `expected_token: u64` -> `expected_token: Duration`.
+    let mutated_src = LEASE_NERVE.replacen("expected_token: u64", "expected_token: Duration", 1);
+    let mutated_iface = parse_and_validate(&mutated_src).expect("mutated interface parses");
+    let b_mut = generate_bundle(&mutated_iface, &mutated_src);
+    let dir_mut = temp_dir("gen-mut");
+    write_bundle(&b_mut, &dir_mut).expect("write mutated bundle");
+
+    // All three generated surfaces (IPC, MCP, CLI) MUST reject the old wire type!
+    for surface in ["ipc", "mcp", "cli"] {
+        let err = verify_wire_against_generated(&dir_mut, surface, "revoke", old_payload)
+            .expect_err(&format!(
+                "mutated {surface} binding must reject old u64 wire payload"
+            ));
+        assert!(
+            err.contains("expected_token"),
+            "{surface} error must name expected_token: {err}"
+        );
+    }
+}
+
+#[test]
+fn appendix_d_lossless_json_and_wide_integers() {
+    // Reject duplicate keys before decoding.
+    let dup = parse_json(r#"{"a":1,"a":2}"#).expect_err("duplicate key must be rejected");
+    assert_eq!(dup.code, "DuplicateKey");
+
+    // Round-trip 0, 2^53, 2^53+1, 2^64-1 as quoted decimal strings.
+    for (raw, expected) in [
+        (r#""0""#, 0u64),
+        (r#""9007199254740992""#, 9_007_199_254_740_992u64),
+        (r#""9007199254740993""#, 9_007_199_254_740_993u64),
+        (r#""18446744073709551615""#, u64::MAX),
+    ] {
+        let v = parse_json(raw).expect("parse string");
+        assert_eq!(
+            decode_strict_u64(&v, "token").expect("decode u64"),
+            expected
+        );
+    }
+
+    // Reject 2^64 overflow, leading zero, and bare JSON number.
+    for bad in [r#""18446744073709551616""#, r#""01""#, "42"] {
+        let v = parse_json(bad).expect("parse json");
+        assert!(
+            decode_strict_u64(&v, "token").is_err(),
+            "must reject non-canonical/overflow u64: {bad}"
+        );
+    }
+}
+
+#[test]
+fn fos_jdt_hosted_sample_agrees_across_ipc_mcp_cli() {
+    let dir = temp_dir("hosted");
+    let sock = dir.join("lease.sock");
+    let report = run_hosted_sample(&sock).expect("hosted sample must pass");
+    assert_eq!(
+        report.get("embedding").and_then(|v| v.as_str()),
+        Some("Hosted")
+    );
+    assert_eq!(
+        report.get("old_token_fenced").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert_eq!(
+        report.get("reacquire_ok").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+}
+
+#[test]
+fn fos_mqo_evolution_checker_and_independent_binding_validator() {
+    let old_iface = parse_and_validate(LEASE_NERVE).expect("old");
+    // Breaking change: retype argument on revoke.
+    let breaking_src = LEASE_NERVE.replacen("expected_token: u64", "expected_token: Text", 1);
+    let breaking_iface = parse_and_validate(&breaking_src).expect("breaking parses");
+    let findings = check_evolution(&old_iface, &breaking_iface);
+    assert!(
+        findings.iter().any(|f| f.code == "ChangedParamType"),
+        "expected ChangedParamType, got {findings:?}"
+    );
+
+    // Compatible evolution: add new R0 method within fos.lease@1.
+    let compat_src = LEASE_NERVE.replacen(
+        "  /// Show one lease visible to the caller.",
+        "  method ping() -> bool { effect R0; tier core; }\n  /// Show one lease visible to the caller.",
+        1,
+    );
+    let compat_iface = parse_and_validate(&compat_src).expect("compat parses");
+    assert!(check_evolution(&old_iface, &compat_iface).is_empty());
+
+    // Independent FOS-INV-57 binding validator:
+    // 1. Freeze-as-durable MUST fail.
+    let freeze_trace = r#"{
+      "interface": "fos.lease@1",
+      "events": [
+        {"kind":"buffer_freeze","frozen":true,"publication_certified":false,"reported_outcome":"Durable"}
+      ]
+    }"#;
+    let v1 = validate_binding_trace_json(freeze_trace).expect("parse");
+    assert!(v1.iter().any(|v| v.code == "FalseDurabilityClaim"));
+
+    // 2. Cancelled-authority reuse MUST fail.
+    let reuse_trace = r#"{
+      "interface": "fos.lease@1",
+      "events": [
+        {"kind":"cancel_activation","activation_id":"act-7","after_fence":true,"mount_funds_pending_sync":true},
+        {"kind":"use_authority","activation_id":"act-7","binding_allowed":true}
+      ]
+    }"#;
+    let v2 = validate_binding_trace_json(reuse_trace).expect("parse");
+    assert!(v2.iter().any(|v| v.code == "CancelledAuthorityReuse"));
+
+    // 3. Collapsed SyncPending -> Ready (DEC-87 binding test) MUST fail.
+    let collapsed_trace = r#"{
+      "interface": "fos.lease@1",
+      "events": [
+        {"kind":"revoke_receipt","lease_id":"lease-1","previous_fence":"9007199254740993","advanced_fence":"9007199254740994","server_handoff":"SyncPending","adapter_handoff":"Ready","idempotency_key":"k1"}
+      ]
+    }"#;
+    let v3 = validate_binding_trace_json(collapsed_trace).expect("parse");
+    assert!(v3.iter().any(|v| v.code == "CollapsedHandoffState"));
+
+    // 4. Clean positive control passes with zero violations.
+    let clean_trace = r#"{
+      "interface": "fos.lease@1",
+      "events": [
+        {"kind":"buffer_freeze","frozen":true,"publication_certified":false,"reported_outcome":"Pending"},
+        {"kind":"revoke_receipt","lease_id":"lease-1","previous_fence":"9007199254740993","advanced_fence":"9007199254740994","server_handoff":"SyncPending","adapter_handoff":"SyncPending","idempotency_key":"k1"},
+        {"kind":"cancel_activation","activation_id":"act-7","after_fence":true,"mount_funds_pending_sync":true},
+        {"kind":"use_authority","activation_id":"act-7","binding_allowed":false},
+        {"kind":"revoke_receipt","lease_id":"lease-1","previous_fence":"9007199254740993","advanced_fence":"9007199254740994","server_handoff":"SyncPending","adapter_handoff":"SyncPending","idempotency_key":"k1"}
+      ]
+    }"#;
+    let v4 = validate_binding_trace_json(clean_trace).expect("parse");
+    assert!(v4.is_empty(), "clean trace must pass: {v4:?}");
+}

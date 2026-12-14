@@ -1,0 +1,937 @@
+//! Lexer, recursive-descent parser, and semantic validator for `.nerve` sources (`fos-gad`).
+
+use crate::ast::{
+    EffectClass, EnumDef, ErrorDef, FieldDef, InterfaceDef, MethodDef, ParamDef, RecordDef,
+    RequiresClause, ServiceDef, Span, TypeExpr,
+};
+use std::collections::BTreeSet;
+use std::fmt;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Diagnostic {
+    pub code: &'static str,
+    pub span: Span,
+    pub method: Option<String>,
+    pub message: String,
+}
+
+impl fmt::Display for Diagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.method {
+            Some(m) => write!(
+                f,
+                "{} at {} (method `{}`): {}",
+                self.code, self.span, m, self.message
+            ),
+            None => write!(f, "{} at {}: {}", self.code, self.span, self.message),
+        }
+    }
+}
+
+const BUILTIN_TYPES: &[&str] = &[
+    "u8",
+    "u16",
+    "u32",
+    "u64",
+    "u128",
+    "i32",
+    "i64",
+    "i128",
+    "bool",
+    "Text",
+    "Duration",
+    "Timestamp",
+    "Hash",
+    "RelPath",
+    "FieldSet",
+    "PrincipalRef",
+    "ObjectAlias",
+    "LeaseId",
+    "DirHandle",
+    "LeaseAdminHandle",
+];
+
+const BUILTIN_ERRORS: &[&str] = &[
+    "NotFound",
+    "StaleFence",
+    "BudgetExhausted",
+    "IdempotencyConflict",
+    "PermissionDenied",
+    "InvalidArgument",
+    "DeadlineExceeded",
+];
+
+const FORBIDDEN_OPAQUE_TYPES: &[&str] = &["Opaque", "Any", "RawBytes", "UntypedChannel", "Blob"];
+
+const UNSAFE_FALLBACK_NAMES: &[&str] = &[
+    "Ready",
+    "Ok",
+    "Success",
+    "Done",
+    "Complete",
+    "Completed",
+    "Absent",
+    "Retry",
+    "Retryable",
+    "Granted",
+    "Allowed",
+    "Durable",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TokKind {
+    Ident(String),
+    Number(String),
+    Str(String),
+    DocComment(String),
+    Sym(char),
+    Arrow,
+    Eof,
+}
+
+#[derive(Clone, Debug)]
+struct Token {
+    kind: TokKind,
+    span: Span,
+}
+
+fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    let mut line = 1usize;
+    let mut col = 1usize;
+    let mut tokens = Vec::new();
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b' ' || b == b'\t' || b == b'\r' {
+            i += 1;
+            col += 1;
+            continue;
+        }
+        if b == b'\n' {
+            i += 1;
+            line += 1;
+            col = 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            let start_span = Span { line, col };
+            let is_doc = i + 2 < bytes.len() && bytes[i + 2] == b'/';
+            i += if is_doc { 3 } else { 2 };
+            col += if is_doc { 3 } else { 2 };
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+                col += 1;
+            }
+            if is_doc {
+                let text = String::from_utf8_lossy(&bytes[start..i]).trim().to_string();
+                tokens.push(Token {
+                    kind: TokKind::DocComment(text),
+                    span: start_span,
+                });
+            }
+            continue;
+        }
+        let span = Span { line, col };
+        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'>' {
+            tokens.push(Token {
+                kind: TokKind::Arrow,
+                span,
+            });
+            i += 2;
+            col += 2;
+            continue;
+        }
+        if b == b'"' {
+            i += 1;
+            col += 1;
+            let mut val = String::new();
+            let mut closed = false;
+            while i < bytes.len() {
+                let c = bytes[i];
+                if c == b'"' {
+                    i += 1;
+                    col += 1;
+                    closed = true;
+                    break;
+                }
+                if c == b'\n' {
+                    break;
+                }
+                if c == b'\\' && i + 1 < bytes.len() {
+                    i += 1;
+                    col += 1;
+                    val.push(bytes[i] as char);
+                    i += 1;
+                    col += 1;
+                } else {
+                    val.push(c as char);
+                    i += 1;
+                    col += 1;
+                }
+            }
+            if !closed {
+                return Err(Diagnostic {
+                    code: "UnterminatedString",
+                    span,
+                    method: None,
+                    message: "unterminated string literal".to_string(),
+                });
+            }
+            tokens.push(Token {
+                kind: TokKind::Str(val),
+                span,
+            });
+            continue;
+        }
+        if b.is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+                col += 1;
+            }
+            let text = String::from_utf8_lossy(&bytes[start..i]).to_string();
+            tokens.push(Token {
+                kind: TokKind::Number(text),
+                span,
+            });
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+                col += 1;
+            }
+            let text = String::from_utf8_lossy(&bytes[start..i]).to_string();
+            tokens.push(Token {
+                kind: TokKind::Ident(text),
+                span,
+            });
+            continue;
+        }
+        if matches!(
+            b,
+            b'@' | b'.'
+                | b';'
+                | b':'
+                | b','
+                | b'{'
+                | b'}'
+                | b'('
+                | b')'
+                | b'<'
+                | b'>'
+                | b'['
+                | b']'
+                | b'='
+                | b'?'
+        ) {
+            tokens.push(Token {
+                kind: TokKind::Sym(b as char),
+                span,
+            });
+            i += 1;
+            col += 1;
+            continue;
+        }
+        return Err(Diagnostic {
+            code: "UnexpectedChar",
+            span,
+            method: None,
+            message: format!("unexpected character {:?}", b as char),
+        });
+    }
+
+    tokens.push(Token {
+        kind: TokKind::Eof,
+        span: Span { line, col },
+    });
+    Ok(tokens)
+}
+
+struct Parser {
+    tokens: Vec<Token>,
+    pos: usize,
+}
+
+impl Parser {
+    fn cur(&self) -> &Token {
+        &self.tokens[self.pos.min(self.tokens.len() - 1)]
+    }
+
+    fn take_docs(&mut self) -> Vec<String> {
+        let mut docs = Vec::new();
+        while let TokKind::DocComment(text) = &self.cur().kind {
+            docs.push(text.clone());
+            self.pos += 1;
+        }
+        docs
+    }
+
+    fn skip_docs(&mut self) {
+        while matches!(self.cur().kind, TokKind::DocComment(_)) {
+            self.pos += 1;
+        }
+    }
+
+    fn expect_ident(&mut self, what: &str) -> Result<(String, Span), Diagnostic> {
+        self.skip_docs();
+        let tok = self.cur().clone();
+        match tok.kind {
+            TokKind::Ident(s) => {
+                self.pos += 1;
+                Ok((s, tok.span))
+            }
+            _ => Err(Diagnostic {
+                code: "ExpectedIdent",
+                span: tok.span,
+                method: None,
+                message: format!("expected {what}, got {:?}", tok.kind),
+            }),
+        }
+    }
+
+    fn expect_kw(&mut self, kw: &str) -> Result<Span, Diagnostic> {
+        let (ident, span) = self.expect_ident(kw)?;
+        if ident == kw {
+            Ok(span)
+        } else {
+            Err(Diagnostic {
+                code: "ExpectedKeyword",
+                span,
+                method: None,
+                message: format!("expected keyword `{kw}`, got `{ident}`"),
+            })
+        }
+    }
+
+    fn expect_sym(&mut self, sym: char) -> Result<Span, Diagnostic> {
+        self.skip_docs();
+        let tok = self.cur().clone();
+        if tok.kind == TokKind::Sym(sym) {
+            self.pos += 1;
+            Ok(tok.span)
+        } else {
+            Err(Diagnostic {
+                code: "ExpectedSymbol",
+                span: tok.span,
+                method: None,
+                message: format!("expected `{sym}`, got {:?}", tok.kind),
+            })
+        }
+    }
+
+    fn eat_sym(&mut self, sym: char) -> bool {
+        self.skip_docs();
+        if self.cur().kind == TokKind::Sym(sym) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parse_type(&mut self) -> Result<TypeExpr, Diagnostic> {
+        self.skip_docs();
+        if self.eat_sym('[') {
+            let inner = self.parse_type()?;
+            self.expect_sym(']')?;
+            return Ok(TypeExpr::List(Box::new(inner)));
+        }
+        let (name, span) = self.expect_ident("type name")?;
+        let mut ty = if self.eat_sym('<') {
+            let inner = self.parse_type()?;
+            self.expect_sym('>')?;
+            match name.as_str() {
+                "Option" => TypeExpr::Option(Box::new(inner)),
+                "page" => TypeExpr::Page(Box::new(inner)),
+                "Epistemic" => TypeExpr::Epistemic(Box::new(inner)),
+                "Untrusted" => TypeExpr::Untrusted(Box::new(inner)),
+                _ => {
+                    return Err(Diagnostic {
+                        code: "UnknownGenericType",
+                        span,
+                        method: None,
+                        message: format!("unknown generic wrapper `{name}<...>`"),
+                    });
+                }
+            }
+        } else {
+            TypeExpr::Named(name)
+        };
+        if self.eat_sym('?') {
+            ty = TypeExpr::Option(Box::new(ty));
+        }
+        Ok(ty)
+    }
+
+    fn parse_fields(&mut self) -> Result<Vec<FieldDef>, Diagnostic> {
+        self.expect_sym('{')?;
+        let mut fields = Vec::new();
+        loop {
+            self.skip_docs();
+            if self.eat_sym('}') {
+                break;
+            }
+            let (name, span) = self.expect_ident("field name")?;
+            self.expect_sym(':')?;
+            let ty = self.parse_type()?;
+            fields.push(FieldDef { name, ty, span });
+            self.skip_docs();
+            if !self.eat_sym(',') {
+                self.skip_docs();
+                self.expect_sym('}')?;
+                break;
+            }
+        }
+        Ok(fields)
+    }
+
+    fn parse_record(&mut self, doc: Vec<String>) -> Result<RecordDef, Diagnostic> {
+        let span = self.expect_kw("record")?;
+        let (name, _) = self.expect_ident("record name")?;
+        let fields = self.parse_fields()?;
+        Ok(RecordDef {
+            name,
+            doc,
+            fields,
+            span,
+        })
+    }
+
+    fn parse_error_def(&mut self) -> Result<ErrorDef, Diagnostic> {
+        let span = self.expect_kw("error")?;
+        let (name, _) = self.expect_ident("error name")?;
+        self.expect_sym(':')?;
+        let (class, _) = self.expect_ident("error class")?;
+        let fields = self.parse_fields()?;
+        Ok(ErrorDef {
+            name,
+            class,
+            fields,
+            span,
+        })
+    }
+
+    fn parse_enum_def(&mut self, is_open: bool) -> Result<EnumDef, Diagnostic> {
+        let span = self.expect_kw("enum")?;
+        let (name, _) = self.expect_ident("enum name")?;
+        self.expect_sym('{')?;
+        let mut variants = Vec::new();
+        let mut unknown_fallback = None;
+        loop {
+            self.skip_docs();
+            if self.eat_sym('}') {
+                break;
+            }
+            let (ident, fspan) = self.expect_ident("enum variant or unknown_fallback")?;
+            if ident == "unknown_fallback" {
+                let (fb, _) = self.expect_ident("unknown_fallback variant")?;
+                if unknown_fallback.is_some() {
+                    return Err(Diagnostic {
+                        code: "DuplicateUnknownFallback",
+                        span: fspan,
+                        method: None,
+                        message: format!("duplicate unknown_fallback in enum `{name}`"),
+                    });
+                }
+                unknown_fallback = Some(fb);
+                self.eat_sym(';');
+                self.eat_sym(',');
+            } else {
+                variants.push(ident);
+                self.eat_sym(',');
+            }
+        }
+        Ok(EnumDef {
+            name,
+            is_open,
+            unknown_fallback,
+            variants,
+            span,
+        })
+    }
+
+    fn parse_method(&mut self, doc: Vec<String>) -> Result<MethodDef, Diagnostic> {
+        let span = self.expect_kw("method")?;
+        let (name, _) = self.expect_ident("method name")?;
+        self.expect_sym('(')?;
+        let mut params = Vec::new();
+        loop {
+            self.skip_docs();
+            if self.eat_sym(')') {
+                break;
+            }
+            let (pname, pspan) = self.expect_ident("parameter name")?;
+            self.expect_sym(':')?;
+            let ty = self.parse_type()?;
+            let default_value = if self.eat_sym('=') {
+                self.skip_docs();
+                let tok = self.cur().clone();
+                match tok.kind {
+                    TokKind::Number(n) | TokKind::Ident(n) | TokKind::Str(n) => {
+                        self.pos += 1;
+                        Some(n)
+                    }
+                    _ => {
+                        return Err(Diagnostic {
+                            code: "InvalidDefaultValue",
+                            span: tok.span,
+                            method: Some(name.clone()),
+                            message: format!("invalid default value for `{pname}`"),
+                        });
+                    }
+                }
+            } else {
+                None
+            };
+            params.push(ParamDef {
+                name: pname,
+                ty,
+                default_value,
+                span: pspan,
+            });
+            if !self.eat_sym(',') {
+                self.expect_sym(')')?;
+                break;
+            }
+        }
+        self.skip_docs();
+        if self.cur().kind != TokKind::Arrow {
+            return Err(Diagnostic {
+                code: "ExpectedReturnArrow",
+                span: self.cur().span,
+                method: Some(name.clone()),
+                message: "expected `->` return type".to_string(),
+            });
+        }
+        self.pos += 1;
+        let ret = self.parse_type()?;
+        self.expect_sym('{')?;
+
+        let mut effect = None;
+        let mut requires = Vec::new();
+        let mut idempotency_key = false;
+        let mut dry_run = false;
+        let mut errors = Vec::new();
+        let mut tier = None;
+
+        loop {
+            self.skip_docs();
+            if self.eat_sym('}') {
+                break;
+            }
+            let (clause, cspan) = self.expect_ident("method clause")?;
+            match clause.as_str() {
+                "effect" => {
+                    let (eff_str, espan) = self.expect_ident("effect class")?;
+                    let parsed_eff = EffectClass::parse(&eff_str).ok_or(Diagnostic {
+                        code: "InvalidEffectClass",
+                        span: espan,
+                        method: Some(name.clone()),
+                        message: format!(
+                            "invalid effect class `{eff_str}` (expected R0, R1, R2, or R3)"
+                        ),
+                    })?;
+                    effect = Some(parsed_eff);
+                    self.expect_sym(';')?;
+                }
+                "requires" => {
+                    let (param, _) = self.expect_ident("capability parameter")?;
+                    self.expect_sym(':')?;
+                    let (kind, _) = self.expect_ident("capability kind")?;
+                    self.expect_sym('(')?;
+                    let (right, _) = self.expect_ident("capability right")?;
+                    self.expect_sym(')')?;
+                    self.expect_sym(';')?;
+                    requires.push(RequiresClause {
+                        param,
+                        kind,
+                        right,
+                        span: cspan,
+                    });
+                }
+                "idempotency" => {
+                    self.expect_kw("key")?;
+                    self.expect_sym(';')?;
+                    idempotency_key = true;
+                }
+                "dry_run" => {
+                    self.expect_sym(';')?;
+                    dry_run = true;
+                }
+                "errors" => {
+                    loop {
+                        let (ename, _) = self.expect_ident("error name")?;
+                        errors.push(ename);
+                        if !self.eat_sym(',') {
+                            break;
+                        }
+                    }
+                    self.expect_sym(';')?;
+                }
+                "tier" => {
+                    let (tname, _) = self.expect_ident("tier name")?;
+                    self.expect_sym(';')?;
+                    tier = Some(tname);
+                }
+                other => {
+                    return Err(Diagnostic {
+                        code: "UnknownMethodClause",
+                        span: cspan,
+                        method: Some(name.clone()),
+                        message: format!("unknown method clause `{other}`"),
+                    });
+                }
+            }
+        }
+
+        Ok(MethodDef {
+            name,
+            doc,
+            params,
+            ret,
+            effect,
+            requires,
+            idempotency_key,
+            dry_run,
+            errors,
+            tier,
+            span,
+        })
+    }
+
+    fn parse_service(&mut self) -> Result<ServiceDef, Diagnostic> {
+        let span = self.expect_kw("service")?;
+        let (name, _) = self.expect_ident("service name")?;
+        self.expect_sym('{')?;
+        let mut methods = Vec::new();
+        loop {
+            let doc = self.take_docs();
+            if self.eat_sym('}') {
+                break;
+            }
+            methods.push(self.parse_method(doc)?);
+        }
+        Ok(ServiceDef {
+            name,
+            methods,
+            span,
+        })
+    }
+
+    fn parse_interface(&mut self) -> Result<InterfaceDef, Diagnostic> {
+        self.skip_docs();
+        let span = self.expect_kw("interface")?;
+        let mut parts = Vec::new();
+        let (first, _) = self.expect_ident("interface name")?;
+        parts.push(first);
+        while self.eat_sym('.') {
+            let (seg, _) = self.expect_ident("interface segment")?;
+            parts.push(seg);
+        }
+        self.expect_sym('@')?;
+        self.skip_docs();
+        let maj_tok = self.cur().clone();
+        let major = match maj_tok.kind {
+            TokKind::Number(n) => {
+                self.pos += 1;
+                n.parse::<u32>().map_err(|_| Diagnostic {
+                    code: "InvalidMajorVersion",
+                    span: maj_tok.span,
+                    method: None,
+                    message: format!("invalid major version `{n}`"),
+                })?
+            }
+            _ => {
+                return Err(Diagnostic {
+                    code: "ExpectedMajorVersion",
+                    span: maj_tok.span,
+                    method: None,
+                    message: "expected numeric major version after `@`".to_string(),
+                });
+            }
+        };
+        self.expect_sym(';')?;
+
+        let mut records = Vec::new();
+        let mut errors = Vec::new();
+        let mut enums = Vec::new();
+        let mut services = Vec::new();
+
+        loop {
+            let doc = self.take_docs();
+            if self.cur().kind == TokKind::Eof {
+                break;
+            }
+            match &self.cur().kind {
+                TokKind::Ident(kw) if kw == "record" => records.push(self.parse_record(doc)?),
+                TokKind::Ident(kw) if kw == "error" => errors.push(self.parse_error_def()?),
+                TokKind::Ident(kw) if kw == "enum" => enums.push(self.parse_enum_def(false)?),
+                TokKind::Ident(kw) if kw == "open" => {
+                    self.pos += 1;
+                    enums.push(self.parse_enum_def(true)?);
+                }
+                TokKind::Ident(kw) if kw == "service" => services.push(self.parse_service()?),
+                other => {
+                    return Err(Diagnostic {
+                        code: "UnexpectedTopLevel",
+                        span: self.cur().span,
+                        method: None,
+                        message: format!("unexpected top-level token {other:?}"),
+                    });
+                }
+            }
+        }
+
+        Ok(InterfaceDef {
+            name: parts.join("."),
+            major,
+            records,
+            errors,
+            enums,
+            services,
+            span,
+        })
+    }
+}
+
+/// Parse and semantically validate a `.nerve` interface source.
+pub fn parse_and_validate(src: &str) -> Result<InterfaceDef, Vec<Diagnostic>> {
+    let tokens = lex(src).map_err(|d| vec![d])?;
+    let mut parser = Parser { tokens, pos: 0 };
+    let iface = parser.parse_interface().map_err(|d| vec![d])?;
+    let diagnostics = validate_interface(&iface);
+    if diagnostics.is_empty() {
+        Ok(iface)
+    } else {
+        Err(diagnostics)
+    }
+}
+
+pub fn validate_interface(iface: &InterfaceDef) -> Vec<Diagnostic> {
+    let mut diags = Vec::new();
+    let mut declared_types: BTreeSet<String> =
+        BUILTIN_TYPES.iter().map(|s| (*s).to_string()).collect();
+    let mut declared_errors: BTreeSet<String> =
+        BUILTIN_ERRORS.iter().map(|s| (*s).to_string()).collect();
+
+    for r in &iface.records {
+        if !declared_types.insert(r.name.clone()) {
+            diags.push(Diagnostic {
+                code: "DuplicateType",
+                span: r.span,
+                method: None,
+                message: format!("duplicate type `{}`", r.name),
+            });
+        }
+    }
+    for e in &iface.enums {
+        if !declared_types.insert(e.name.clone()) {
+            diags.push(Diagnostic {
+                code: "DuplicateType",
+                span: e.span,
+                method: None,
+                message: format!("duplicate enum `{}`", e.name),
+            });
+        }
+        if e.variants.is_empty() {
+            diags.push(Diagnostic {
+                code: "EmptyEnum",
+                span: e.span,
+                method: None,
+                message: format!("enum `{}` must declare at least one variant", e.name),
+            });
+        }
+        if e.is_open {
+            match &e.unknown_fallback {
+                None => diags.push(Diagnostic {
+                    code: "OpenEnumMissingFallback",
+                    span: e.span,
+                    method: None,
+                    message: format!(
+                        "open enum `{}` must declare a conservative `unknown_fallback` (§23.2)",
+                        e.name
+                    ),
+                }),
+                Some(fb) => {
+                    if !e.variants.contains(fb) {
+                        diags.push(Diagnostic {
+                            code: "UnknownFallbackVariant",
+                            span: e.span,
+                            method: None,
+                            message: format!(
+                                "open enum `{}` unknown_fallback `{fb}` is not a declared variant",
+                                e.name
+                            ),
+                        });
+                    }
+                    if UNSAFE_FALLBACK_NAMES.contains(&fb.as_str()) {
+                        diags.push(Diagnostic {
+                            code: "UnsafeUnknownFallback",
+                            span: e.span,
+                            method: None,
+                            message: format!(
+                                "open enum `{}` unknown_fallback `{fb}` implies success, absence, retry, or authority (§23.2)",
+                                e.name
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    for err in &iface.errors {
+        if !declared_errors.insert(err.name.clone()) {
+            diags.push(Diagnostic {
+                code: "DuplicateError",
+                span: err.span,
+                method: None,
+                message: format!("duplicate error `{}`", err.name),
+            });
+        }
+    }
+
+    let check_type = |ty: &TypeExpr,
+                      span: Span,
+                      method: Option<&str>,
+                      out: &mut Vec<Diagnostic>| {
+        let mut names = Vec::new();
+        ty.collect_named(&mut names);
+        for n in names {
+            if FORBIDDEN_OPAQUE_TYPES.contains(&n.as_str()) {
+                out.push(Diagnostic {
+                    code: "OpaqueChannelForbidden",
+                    span,
+                    method: method.map(ToOwned::to_owned),
+                    message: format!("untyped/opaque type `{n}` is forbidden in Nerve contracts"),
+                });
+            } else if !declared_types.contains(&n) {
+                out.push(Diagnostic {
+                    code: "UnknownType",
+                    span,
+                    method: method.map(ToOwned::to_owned),
+                    message: format!("unknown type `{n}`"),
+                });
+            }
+        }
+    };
+
+    for r in &iface.records {
+        let mut seen = BTreeSet::new();
+        for f in &r.fields {
+            if !seen.insert(&f.name) {
+                diags.push(Diagnostic {
+                    code: "DuplicateField",
+                    span: f.span,
+                    method: None,
+                    message: format!("duplicate field `{}` in record `{}`", f.name, r.name),
+                });
+            }
+            check_type(&f.ty, f.span, None, &mut diags);
+        }
+    }
+
+    for err in &iface.errors {
+        for f in &err.fields {
+            check_type(&f.ty, f.span, None, &mut diags);
+        }
+    }
+
+    let mut seen_services = BTreeSet::new();
+    for svc in &iface.services {
+        if !seen_services.insert(&svc.name) {
+            diags.push(Diagnostic {
+                code: "DuplicateService",
+                span: svc.span,
+                method: None,
+                message: format!("duplicate service `{}`", svc.name),
+            });
+        }
+        let mut seen_methods = BTreeSet::new();
+        for m in &svc.methods {
+            if !seen_methods.insert(&m.name) {
+                diags.push(Diagnostic {
+                    code: "DuplicateMethod",
+                    span: m.span,
+                    method: Some(m.name.clone()),
+                    message: format!("duplicate method `{}` in service `{}`", m.name, svc.name),
+                });
+            }
+            // fos-gad core requirement: every method MUST declare an effect class!
+            if m.effect.is_none() {
+                diags.push(Diagnostic {
+                    code: "MissingEffectClass",
+                    span: m.span,
+                    method: Some(m.name.clone()),
+                    message: format!(
+                        "method `{}` is missing a required `effect R0|R1|R2|R3;` declaration",
+                        m.name
+                    ),
+                });
+            }
+            let mut param_names = BTreeSet::new();
+            for p in &m.params {
+                if !param_names.insert(p.name.clone()) {
+                    diags.push(Diagnostic {
+                        code: "DuplicateParam",
+                        span: p.span,
+                        method: Some(m.name.clone()),
+                        message: format!("duplicate parameter `{}` in method `{}`", p.name, m.name),
+                    });
+                }
+                check_type(&p.ty, p.span, Some(&m.name), &mut diags);
+            }
+            check_type(&m.ret, m.span, Some(&m.name), &mut diags);
+
+            for req in &m.requires {
+                if !param_names.contains(&req.param) {
+                    diags.push(Diagnostic {
+                        code: "UnknownRequiresParam",
+                        span: req.span,
+                        method: Some(m.name.clone()),
+                        message: format!(
+                            "requires clause references unknown parameter `{}` in method `{}`",
+                            req.param, m.name
+                        ),
+                    });
+                }
+            }
+            if matches!(
+                m.effect,
+                Some(EffectClass::R1 | EffectClass::R2 | EffectClass::R3)
+            ) {
+                for p in &m.params {
+                    if p.ty.wire_encoding() == "capability-handle"
+                        && !m.requires.iter().any(|r| r.param == p.name)
+                    {
+                        diags.push(Diagnostic {
+                            code: "MissingCapabilityRight",
+                            span: p.span,
+                            method: Some(m.name.clone()),
+                            message: format!(
+                                "mutating method `{}` takes capability handle `{}` without a `requires` right",
+                                m.name, p.name
+                            ),
+                        });
+                    }
+                }
+            }
+            for e in &m.errors {
+                if !declared_errors.contains(e) {
+                    diags.push(Diagnostic {
+                        code: "UnknownError",
+                        span: m.span,
+                        method: Some(m.name.clone()),
+                        message: format!("method `{}` declares unknown error `{e}`", m.name),
+                    });
+                }
+            }
+        }
+    }
+
+    diags
+}

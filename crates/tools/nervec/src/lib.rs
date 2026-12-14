@@ -1,0 +1,12 @@
+//! Nerve interface compiler, DEC-87 evolution checker, independent FOS-INV-57
+//! binding validator, and hosted `fos.lease@1` transport runner (`AGT.01` G0).
+#![forbid(unsafe_code)]
+
+pub mod ast;
+pub mod check;
+pub mod codegen;
+pub mod hosted;
+pub mod json;
+pub mod parser;
+pub mod sha256;
+pub mod validator;

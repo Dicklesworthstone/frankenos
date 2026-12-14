@@ -1,0 +1,66 @@
+interface fos.lease@1;
+
+/// Exclusive permission to modify a subtree (§18.10, Appendix D.10).
+record Lease {
+  id: LeaseId,
+  target: ObjectAlias,
+  path: Epistemic<Untrusted<Text>>,
+  holder: Epistemic<PrincipalRef>,
+  token: u64,
+  expires: Timestamp,
+  reason: Epistemic<Untrusted<Text>>,
+}
+
+error LeaseHeld: conflict {
+  lease: LeaseId,
+  holder: Epistemic<PrincipalRef>,
+  expires: Epistemic<Timestamp>,
+}
+
+record RevokeReceipt {
+  lease: LeaseId,
+  previous: u64,
+  advanced: u64,
+  handoff: HandoffState,
+}
+
+enum HandoffState {
+  SyncPending,
+  Ready,
+  Failed,
+}
+
+service Lease {
+  /// Acquire an exclusive lease on a subtree.
+  /// example: acquire(workspace, "src/net", 30m, "FOS-123")
+  method acquire(dir: DirHandle, rel_path: RelPath, ttl: Duration = 30m, reason: Text) -> Lease {
+    effect R1;
+    requires dir: dir(lease);
+    idempotency key;
+    dry_run;
+    errors LeaseHeld, NotFound, BudgetExhausted, IdempotencyConflict;
+    tier core;
+  }
+
+  /// List leases visible to the caller.
+  method list(holder: Option<PrincipalRef>, fields: Option<FieldSet>) -> page<Lease> {
+    effect R0;
+    tier core;
+  }
+
+  /// Show one lease visible to the caller.
+  method show(id: LeaseId, fields: Option<FieldSet>) -> Lease {
+    effect R0;
+    tier core;
+  }
+
+  /// Fence the old grant. A successful revoke is distinct from readiness for a successor.
+  method revoke(lease: LeaseAdminHandle, expected_token: u64, reason: Text) -> RevokeReceipt {
+    effect R2;
+    requires lease: lease(revoke);
+    idempotency key;
+    dry_run;
+    errors NotFound, StaleFence, IdempotencyConflict;
+    tier core;
+  }
+}
