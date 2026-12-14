@@ -47,6 +47,7 @@ pub type ThreadId = u64;
 pub type GroupId = u64;
 pub type RegionId = usize;
 pub type SlotId = usize;
+pub type SlotRelinquishToken = (GroupId, SlotId, u64);
 
 const WAKE_THREAD_BITS: u32 = 40;
 const WAKE_THREAD_MASK: u64 = (1u64 << WAKE_THREAD_BITS) - 1;
@@ -438,6 +439,8 @@ impl GroupSlotPool {
 pub struct SchedulingGroup {
     pub id: GroupId,
     pub weight: u64,
+    /// Weighted virtual service runtime for O(groups) fair-share selection (§8.3).
+    pub vruntime_ns: u128,
     /// Deficit round-robin credit in scaled nanosecond units (positive = owed CPU).
     pub deficit_ns: i64,
     /// Fractional credit preserved across rebalances (in 1/1024 ns sub-units, §8.3).
@@ -649,9 +652,17 @@ impl Scheduler {
         for _ in 0..cpu_count {
             per_cpu_share.try_push(base_share.max(1), budget)?;
         }
+        let min_vruntime = self
+            .groups
+            .as_slice()
+            .iter()
+            .map(|(_, g)| g.vruntime_ns)
+            .min()
+            .unwrap_or(0);
         let group = SchedulingGroup {
             id,
             weight,
+            vruntime_ns: min_vruntime,
             deficit_ns: 0,
             fractional_credit: 0,
             total_service_ns: 0,
@@ -790,7 +801,7 @@ impl Scheduler {
         delayed_slot_relinquish: bool,
         budget: &mut AllocBudget,
         hook: &dyn YieldHook,
-    ) -> Result<(ThreadId, Option<(GroupId, SlotId, u64)>), SchedError> {
+    ) -> Result<(ThreadId, Option<SlotRelinquishToken>), SchedError> {
         let tid = {
             let rq = self.cpus.get_mut(cpu).ok_or(SchedError::InvalidCpu)?;
             rq.lock_state
@@ -828,6 +839,43 @@ impl Scheduler {
         Ok((tid, pending_relinquish))
     }
 
+    /// Exit the currently running thread on `cpu`, immediately releasing any held
+    /// virtual-CPU slot and marking the thread `ThreadState::Exited` (§36.7 guest milestone).
+    pub fn exit_current(
+        &mut self,
+        cpu: CpuId,
+        budget: &mut AllocBudget,
+        hook: &dyn YieldHook,
+    ) -> Result<ThreadId, SchedError> {
+        let tid = {
+            let rq = self.cpus.get_mut(cpu).ok_or(SchedError::InvalidCpu)?;
+            rq.lock_state
+                .acquire(LockClass::RunQueue(cpu), budget, hook)?;
+            let cur = rq.current.take();
+            if cur.is_some() {
+                rq.idle = true;
+                rq.slice_deadline_ns = None;
+            }
+            let _ = rq.lock_state.release(LockClass::RunQueue(cpu), hook);
+            cur.ok_or(SchedError::WrongState)?
+        };
+        let (group_id, held_slot) = {
+            let t = self.thread_mut(tid)?;
+            let held = match t.state {
+                ThreadState::Running { cpu: run_cpu, slot } if run_cpu == cpu => slot,
+                _ => return Err(SchedError::WrongState),
+            };
+            t.state = ThreadState::Exited;
+            t.on_queue_cpu = None;
+            (t.group, held)
+        };
+        if let Some((slot_id, slot_gen)) = held_slot {
+            let grp = self.group_mut(group_id)?;
+            let _ = grp.slots.release_immediate(slot_id, slot_gen, tid)?;
+        }
+        Ok(tid)
+    }
+
     /// Acknowledge delayed virtual-CPU slot relinquishment (`fos-5gru`).
     pub fn ack_slot_relinquish(
         &mut self,
@@ -851,38 +899,64 @@ impl Scheduler {
         budget: &mut AllocBudget,
         hook: &dyn YieldHook,
     ) -> Result<DispatchAction, SchedError> {
-        let (group_id, lane_kind, was_on_cpu) = {
+        if cpu >= self.cpus.len() {
+            return Err(SchedError::InvalidCpu);
+        }
+        let (group_id, lane_kind, slice, was_on_cpu) = {
             let t = self.thread(tid)?;
             if t.state != ThreadState::Ready {
                 return Err(SchedError::WrongState);
             }
-            (t.group, t.lane.kind(), t.on_queue_cpu)
+            (
+                t.group,
+                t.lane.kind(),
+                t.slice_remaining_ns.max(1),
+                t.on_queue_cpu,
+            )
         };
+        let prev_cur = self.cpus.as_slice()[cpu].current;
+        if prev_cur.is_some() {
+            self.preempt_current_to_queue(cpu, budget, hook)?;
+        }
         let new_slot = {
             let grp = self.group_mut(group_id)?;
             grp.slots.acquire_specific(slot_id, expected_gen, tid)?
         };
         if let Some(old_cpu) = was_on_cpu {
             let old_rq = self.cpus.get_mut(old_cpu).ok_or(SchedError::InvalidCpu)?;
-            old_rq
+            if let Err(err) = old_rq
                 .lock_state
-                .acquire(LockClass::RunQueue(old_cpu), budget, hook)?;
+                .acquire(LockClass::RunQueue(old_cpu), budget, hook)
+            {
+                if let Some(grp) = self.groups.get_mut(&group_id) {
+                    let _ = grp.slots.release_immediate(new_slot.0, new_slot.1, tid);
+                }
+                return Err(err.into());
+            }
             old_rq.remove_thread(tid);
             let _ = old_rq
                 .lock_state
                 .release(LockClass::RunQueue(old_cpu), hook);
         }
-        let (from, next_deadline) = {
+        {
             let rq = self.cpus.get_mut(cpu).ok_or(SchedError::InvalidCpu)?;
-            rq.lock_state
-                .acquire(LockClass::RunQueue(cpu), budget, hook)?;
-            let prev = rq.current.replace(tid);
+            if let Err(err) = rq.lock_state.acquire(LockClass::RunQueue(cpu), budget, hook) {
+                if let Some(old_cpu) = was_on_cpu
+                    && let Some(old_rq) = self.cpus.get_mut(old_cpu)
+                {
+                    let mut rollback = AllocBudget::unlimited();
+                    let _ = old_rq.local_threads.try_push(tid, &mut rollback);
+                }
+                if let Some(grp) = self.groups.get_mut(&group_id) {
+                    let _ = grp.slots.release_immediate(new_slot.0, new_slot.1, tid);
+                }
+                return Err(err.into());
+            }
+            rq.current = Some(tid);
             rq.idle = false;
-            let deadline = rq.now_ns.saturating_add(DEFAULT_TIMESLICE_NS);
-            rq.slice_deadline_ns = Some(deadline);
+            rq.slice_deadline_ns = Some(rq.now_ns.saturating_add(slice));
             let _ = rq.lock_state.release(LockClass::RunQueue(cpu), hook);
-            (prev, Some(deadline))
-        };
+        }
         let t = self.thread_mut(tid)?;
         t.state = ThreadState::Running {
             cpu,
@@ -890,8 +964,9 @@ impl Scheduler {
         };
         t.last_cpu = cpu;
         t.on_queue_cpu = None;
+        let next_deadline = self.compute_next_deadline(cpu);
         Ok(DispatchAction::Switch {
-            from,
+            from: prev_cur,
             to: tid,
             lane: lane_kind,
             next_deadline_ns: next_deadline,
@@ -948,17 +1023,47 @@ impl Scheduler {
         hook: &dyn YieldHook,
     ) -> Result<(CpuId, bool, u64), SchedError> {
         let target = self.choose_wake_cpu(tid)?;
-        let (wake_gen, t_prio) = {
+        let (wake_gen, t_prio, gid, woke_from_blocked) = {
             let t = self.thread_mut(tid)?;
-            if t.state == ThreadState::Exited {
+            if matches!(t.state, ThreadState::Exited | ThreadState::Throttled) {
                 return Err(SchedError::WrongState);
             }
             t.wake_gen = t.wake_gen.wrapping_add(1).max(1);
-            if t.state == ThreadState::Blocked {
+            let from_blocked = t.state == ThreadState::Blocked;
+            if from_blocked {
                 t.state = ThreadState::Ready;
             }
-            (t.wake_gen, t.effective_priority())
+            (t.wake_gen, t.effective_priority(), t.group, from_blocked)
         };
+        // Prevent a long-sleeping group from hoarding unlimited virtual-runtime credit on wake.
+        if woke_from_blocked {
+            let other_active_in_group = self.threads.as_slice().iter().any(|&(other_id, ref rec)| {
+                other_id != tid
+                    && rec.group == gid
+                    && matches!(rec.state, ThreadState::Ready | ThreadState::Running { .. })
+            });
+            if !other_active_in_group
+                && let Some(min_active) = self
+                    .groups
+                    .as_slice()
+                    .iter()
+                    .filter(|&&(other_gid, _)| {
+                        other_gid != gid
+                            && self.threads.as_slice().iter().any(|(_, rec)| {
+                                rec.group == other_gid
+                                    && matches!(
+                                        rec.state,
+                                        ThreadState::Ready | ThreadState::Running { .. }
+                                    )
+                            })
+                    })
+                    .map(|(_, g)| g.vruntime_ns)
+                    .min()
+                && let Some(grp) = self.groups.get_mut(&gid)
+            {
+                grp.vruntime_ns = grp.vruntime_ns.max(min_active);
+            }
+        }
         let ticket = pack_wake_ticket(tid, wake_gen)?;
         let rq = self.cpus.get(target).ok_or(SchedError::InvalidCpu)?;
         rq.inbox.push(ticket, hook)?;
@@ -972,22 +1077,19 @@ impl Scheduler {
 
     /// Drain lock-free `MpscInbox` wake tickets on `cpu` under `LockClass::RunQueue(cpu)`.
     /// Ignores stale generations, already-running threads, or already-queued threads so
-    /// every thread maintains at most one runnable instance (`fos-7dr8`).
+    /// every thread maintains at most one runnable instance (`fos-7dr8`). On allocation
+    /// failure, re-pushes the popped ticket so no wake is silently dropped.
     pub fn drain_inbox(
         &mut self,
         cpu: CpuId,
         budget: &mut AllocBudget,
         hook: &dyn YieldHook,
     ) -> Result<usize, SchedError> {
-        let mut popped = FallibleVec::new();
-        {
-            let rq = self.cpus.get(cpu).ok_or(SchedError::InvalidCpu)?;
-            while let Some(ticket) = rq.inbox.pop(hook) {
-                popped.try_push(ticket, budget)?;
-            }
+        if cpu >= self.cpus.len() {
+            return Err(SchedError::InvalidCpu);
         }
         let mut admitted = 0usize;
-        for &ticket in popped.as_slice() {
+        while let Some(ticket) = self.cpus.as_slice()[cpu].inbox.pop(hook) {
             let (tid, gen_low) = unpack_wake_ticket(ticket);
             let eligible = match self.threads.get(&tid) {
                 Some(t) => {
@@ -1001,15 +1103,20 @@ impl Scheduler {
                 continue;
             }
             let rq = self.cpus.get_mut(cpu).ok_or(SchedError::InvalidCpu)?;
-            rq.lock_state
-                .acquire(LockClass::RunQueue(cpu), budget, hook)?;
+            if let Err(err) = rq.lock_state.acquire(LockClass::RunQueue(cpu), budget, hook) {
+                let _ = rq.inbox.push(ticket, hook);
+                return Err(err.into());
+            }
             let res = if !rq.contains_thread(tid) {
                 rq.local_threads.try_push(tid, budget)
             } else {
                 Ok(())
             };
             let _ = rq.lock_state.release(LockClass::RunQueue(cpu), hook);
-            res?;
+            if let Err(err) = res {
+                let _ = rq.inbox.push(ticket, hook);
+                return Err(err.into());
+            }
             if let Some(t) = self.threads.get_mut(&tid) {
                 t.on_queue_cpu = Some(cpu);
                 t.last_cpu = cpu;
@@ -1030,10 +1137,17 @@ impl Scheduler {
         if item.inherited_priority > MAX_PRIORITY || item.work_ns == 0 {
             return Err(SchedError::InvalidCapacity);
         }
-        if self
-            .debited_finalizer_tickets
-            .as_slice()
-            .contains(&item.protected_ticket_id)
+        if item.debited
+            || self
+                .debited_finalizer_tickets
+                .as_slice()
+                .contains(&item.protected_ticket_id)
+            || self.cpus.as_slice().iter().any(|rq| {
+                rq.finalizers
+                    .as_slice()
+                    .iter()
+                    .any(|f| f.protected_ticket_id == item.protected_ticket_id)
+            })
         {
             return Err(SchedError::DuplicateTicketDebit);
         }
@@ -1117,7 +1231,10 @@ impl Scheduler {
                 let mut assigned: u64 = 0;
                 for c in 0..cpu_count {
                     let d = capped_demand.as_slice()[c];
-                    let share = scaled_weight.saturating_mul(d) / total_demand;
+                    let share = scaled_weight
+                        .saturating_mul(d)
+                        .checked_div(total_demand)
+                        .unwrap_or(0);
                     assigned = assigned.saturating_add(share);
                     if let Some(slot) = grp.per_cpu_share.get_mut(c) {
                         *slot = share;
@@ -1210,10 +1327,21 @@ impl Scheduler {
 
         if let Some(grp) = self.groups.get_mut(&group_id) {
             grp.total_service_ns = grp.total_service_ns.saturating_add(charge);
-            grp.deficit_ns = grp.deficit_ns.saturating_sub(charge as i64);
-            if matches!(event, BudgetEvent::ThreadThrottled { .. }) {
-                grp.throttled = true;
+            let share = grp
+                .per_cpu_share
+                .as_slice()
+                .get(cpu)
+                .copied()
+                .unwrap_or(1)
+                .max(1);
+            let vdelta = (u128::from(charge)
+                .saturating_mul(u128::from(NOMINAL_CAPACITY))
+                .saturating_mul(100))
+                / u128::from(share);
+            if charge > 0 {
+                grp.vruntime_ns = grp.vruntime_ns.saturating_add(vdelta.max(1));
             }
+            grp.deficit_ns = grp.deficit_ns.saturating_sub(charge as i64);
         }
         if let Some(rq) = self.cpus.get_mut(cpu) {
             rq.total_dispatched_ns = rq.total_dispatched_ns.saturating_add(charge);
@@ -1286,11 +1414,11 @@ impl Scheduler {
 
         let current_now = self.cpu(cpu)?.current;
         if let Some(cur_tid) = current_now {
-            if let Some(next_tid) = candidate {
-                if self.should_preempt(cur_tid, next_tid) {
-                    self.preempt_current_to_queue(cpu, budget, hook)?;
-                    return self.activate_thread(cpu, Some(cur_tid), next_tid, budget, hook);
-                }
+            if let Some(next_tid) = candidate
+                && self.should_preempt(cur_tid, next_tid)
+            {
+                self.preempt_current_to_queue(cpu, budget, hook)?;
+                return self.activate_thread(cpu, Some(cur_tid), next_tid, budget, hook);
             }
             let lane = self.thread(cur_tid)?.lane.kind();
             let next_deadline = self.compute_next_deadline(cpu);
@@ -1444,39 +1572,61 @@ impl Scheduler {
         }
         let top_fin_prio =
             self.cpus.as_slice()[cpu].finalizers.as_slice()[best_idx].inherited_priority;
-        let top_thread_prio = self
+        let best_local_prio = self
             .pick_best_local_thread(cpu)?
             .and_then(|tid| self.threads.get(&tid))
             .map(|t| t.effective_priority())
             .unwrap_or(0);
+        let current_prio = prev_cur
+            .and_then(|tid| self.threads.get(&tid))
+            .map(|t| t.effective_priority())
+            .unwrap_or(0);
+        let top_thread_prio = best_local_prio.max(current_prio);
         let should_run =
             !has_other_work || floor_owed || (under_ceiling && top_fin_prio >= top_thread_prio);
         if !should_run {
             return Ok(None);
         }
 
-        if prev_cur.is_some() {
-            self.preempt_current_to_queue(cpu, budget, hook)?;
-        }
-
-        let item = {
-            let rq = self.cpus.get_mut(cpu).ok_or(SchedError::InvalidCpu)?;
-            rq.lock_state
-                .acquire(LockClass::RunQueue(cpu), budget, hook)?;
-            let popped = rq.finalizers.try_swap_remove(best_idx);
-            let _ = rq.lock_state.release(LockClass::RunQueue(cpu), hook);
-            popped?
-        };
-        if item.debited
+        let cand_ticket =
+            self.cpus.as_slice()[cpu].finalizers.as_slice()[best_idx].protected_ticket_id;
+        let cand_debited = self.cpus.as_slice()[cpu].finalizers.as_slice()[best_idx].debited;
+        if cand_debited
             || self
                 .debited_finalizer_tickets
                 .as_slice()
-                .contains(&item.protected_ticket_id)
+                .contains(&cand_ticket)
         {
             return Err(SchedError::DuplicateTicketDebit);
         }
+        // Record debit BEFORE popping so an OOM can never drop a queued finalizer.
         self.debited_finalizer_tickets
-            .try_push(item.protected_ticket_id, budget)?;
+            .try_push(cand_ticket, budget)?;
+
+        if prev_cur.is_some()
+            && let Err(err) = self.preempt_current_to_queue(cpu, budget, hook)
+        {
+            let _ = self.debited_finalizer_tickets.pop();
+            return Err(err);
+        }
+
+        let mut item = {
+            let rq = self.cpus.get_mut(cpu).ok_or(SchedError::InvalidCpu)?;
+            if let Err(err) = rq.lock_state.acquire(LockClass::RunQueue(cpu), budget, hook) {
+                let _ = self.debited_finalizer_tickets.pop();
+                return Err(err.into());
+            }
+            let popped = rq.finalizers.try_swap_remove(best_idx);
+            let _ = rq.lock_state.release(LockClass::RunQueue(cpu), hook);
+            match popped {
+                Ok(it) => it,
+                Err(err) => {
+                    let _ = self.debited_finalizer_tickets.pop();
+                    return Err(err.into());
+                }
+            }
+        };
+        item.debited = true;
         let next_deadline = {
             let rq = self.cpus.get_mut(cpu).ok_or(SchedError::InvalidCpu)?;
             rq.finalizer_served_ns = rq.finalizer_served_ns.saturating_add(item.work_ns);
@@ -1522,9 +1672,11 @@ impl Scheduler {
             return Ok(None);
         };
 
-        // Within `target_prio`, pick the eligible group with highest deficit (DRR using per-CPU share).
+        // Within `target_prio`, pick the eligible group with minimum weighted virtual runtime
+        // (computed from capped-demand per-CPU share, §8.3, `fos-htx4`).
         let mut chosen_group: Option<GroupId> = None;
-        let mut chosen_deficit: i64 = i64::MIN;
+        let mut chosen_vruntime: u128 = u128::MAX;
+        let mut chosen_service: u64 = u64::MAX;
         for &tid in local_ids {
             let Some(t) = self.threads.get(&tid) else {
                 continue;
@@ -1538,29 +1690,24 @@ impl Scheduler {
             if grp.throttled || !grp.slots.has_free_slot() {
                 continue;
             }
-            let share = grp.per_cpu_share.as_slice().get(cpu).copied().unwrap_or(1) as i64;
-            let score = grp.deficit_ns.saturating_add(share);
-            if chosen_group.is_none()
-                || score > chosen_deficit
-                || (score == chosen_deficit && Some(grp.id) < chosen_group)
-            {
+            let better = chosen_group.is_none()
+                || grp.vruntime_ns < chosen_vruntime
+                || (grp.vruntime_ns == chosen_vruntime && grp.total_service_ns < chosen_service)
+                || (grp.vruntime_ns == chosen_vruntime
+                    && grp.total_service_ns == chosen_service
+                    && Some(grp.id) < chosen_group);
+            if better {
                 chosen_group = Some(grp.id);
-                chosen_deficit = score;
+                chosen_vruntime = grp.vruntime_ns;
+                chosen_service = grp.total_service_ns;
             }
         }
         let Some(gid) = chosen_group else {
             return Ok(None);
         };
 
-        // Replenish chosen group's deficit by its per-CPU weighted quantum when picking a turn.
         let (cancel_streak, cohort_open, is_single_slot) = {
-            let grp = self.groups.get_mut(&gid).ok_or(SchedError::InvalidGroup)?;
-            let share = grp.per_cpu_share.as_slice().get(cpu).copied().unwrap_or(1);
-            if grp.deficit_ns <= 0 {
-                let quantum =
-                    DEFAULT_TIMESLICE_NS.saturating_mul(share.max(1)) / u64::from(NOMINAL_CAPACITY);
-                grp.deficit_ns = grp.deficit_ns.saturating_add(quantum.max(1) as i64);
-            }
+            let grp = self.groups.get(&gid).ok_or(SchedError::InvalidGroup)?;
             (
                 grp.cancel_streak,
                 grp.cancel_cohort_open,
@@ -1772,8 +1919,14 @@ impl Scheduler {
 
         {
             let rq = self.cpus.get_mut(cpu).ok_or(SchedError::InvalidCpu)?;
-            rq.lock_state
-                .acquire(LockClass::RunQueue(cpu), budget, hook)?;
+            if let Err(err) = rq.lock_state.acquire(LockClass::RunQueue(cpu), budget, hook) {
+                if let Some((slot_id, slot_gen)) = slot
+                    && let Some(grp) = self.groups.get_mut(&gid)
+                {
+                    let _ = grp.slots.release_immediate(slot_id, slot_gen, tid);
+                }
+                return Err(err.into());
+            }
             rq.remove_thread(tid);
             rq.current = Some(tid);
             rq.idle = false;
@@ -1937,10 +2090,12 @@ impl Scheduler {
 pub enum OracleFault {
     DuplicateRunnableInstance(ThreadId),
     RunningThreadStillQueued(ThreadId),
+    RunningCpuMismatch(ThreadId),
     QueueMetadataMismatch(ThreadId),
     ThreadRunningOnTwoCpus(ThreadId),
     LeakedRunQueueLock(CpuId),
     SlotExclusivityViolation(GroupId, SlotId),
+    SlotOwnershipMismatch(GroupId, SlotId),
     RelinquishingSlotOccupied(GroupId, SlotId),
     DuplicateFinalizerDebit(u64),
     DonatedBudgetThrottled(ThreadId),
@@ -1983,11 +2138,25 @@ impl SchedulerOracle {
                     if count > 1 {
                         return Err(OracleFault::SlotExclusivityViolation(gid, slot.slot_id));
                     }
+                    let matches_thread = sched.thread(occ).ok().is_some_and(|t| {
+                        t.group == gid
+                            && matches!(
+                                t.state,
+                                ThreadState::Running {
+                                    slot: Some((sid, sgen)),
+                                    ..
+                                } if sid == slot.slot_id && sgen == slot.generation
+                            )
+                    });
+                    if !matches_thread {
+                        return Err(OracleFault::SlotOwnershipMismatch(gid, slot.slot_id));
+                    }
                 }
             }
         }
 
-        // 4. Single runnable instance, single running CPU, and FOS-INV-34 donated non-throttling.
+        // 4. Single runnable instance, single running CPU, bidirectional Running/slot consistency,
+        // and FOS-INV-34 donated non-throttling.
         for &(tid, ref rec) in sched.threads_slice() {
             if matches!(rec.budget, BudgetMode::Donated { .. })
                 && rec.state == ThreadState::Throttled
@@ -2001,6 +2170,34 @@ impl SchedulerOracle {
                 .count();
             if running_cpus > 1 {
                 return Err(OracleFault::ThreadRunningOnTwoCpus(tid));
+            }
+            match rec.state {
+                ThreadState::Running { cpu, slot } => {
+                    let on_cpu = sched
+                        .cpus_slice()
+                        .get(cpu)
+                        .is_some_and(|rq| rq.current == Some(tid));
+                    if !on_cpu || running_cpus != 1 {
+                        return Err(OracleFault::RunningCpuMismatch(tid));
+                    }
+                    if let Some((sid, sgen)) = slot {
+                        let slot_ok = sched.group(rec.group).ok().is_some_and(|grp| {
+                            grp.slots.slots.as_slice().get(sid).is_some_and(|s| {
+                                s.occupant == Some(tid)
+                                    && s.generation == sgen
+                                    && !s.relinquishing
+                            })
+                        });
+                        if !slot_ok {
+                            return Err(OracleFault::SlotOwnershipMismatch(rec.group, sid));
+                        }
+                    }
+                }
+                _ => {
+                    if running_cpus != 0 {
+                        return Err(OracleFault::RunningCpuMismatch(tid));
+                    }
+                }
             }
             let mut queued_count = 0usize;
             let mut queued_cpu = None;

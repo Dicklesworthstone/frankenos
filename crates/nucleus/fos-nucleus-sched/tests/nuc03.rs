@@ -104,6 +104,22 @@ fn two_thread_timer_driven_preemption_and_tickless_deadlines() {
         sched.thread(2).unwrap().total_runtime_ns,
         3 * DEFAULT_TIMESLICE_NS
     );
+
+    // Cleanly exit both threads (guest milestone exit path) and verify Idle + exited wake refusal.
+    let exited_first = sched.exit_current(0, &mut budget, &hook).unwrap();
+    assert_eq!(exited_first, 1);
+    assert_eq!(sched.thread(1).unwrap().state, ThreadState::Exited);
+    assert_eq!(sched.wake_remote(1, &hook), Err(SchedError::WrongState));
+    SchedulerOracle::verify(&sched).unwrap();
+
+    let next = sched.dispatch_cpu(0, &mut budget, &hook).unwrap();
+    assert!(matches!(next, DispatchAction::Switch { to: 2, .. }));
+    assert_eq!(sched.exit_current(0, &mut budget, &hook).unwrap(), 2);
+    assert!(matches!(
+        sched.dispatch_cpu(0, &mut budget, &hook).unwrap(),
+        DispatchAction::Idle { .. }
+    ));
+    SchedulerOracle::verify(&sched).unwrap();
 }
 
 /// `fos-7dr8`: Race a remote lock-free `MpscInbox` wake with queue removal and idle entry;
@@ -399,6 +415,25 @@ fn fos_lwt2_finalizer_floor_ceiling_and_single_ticket_debit() {
             .unwrap();
     }
 
+    // Duplicate admission of an already-queued ticket is rejected fail-closed immediately.
+    assert_eq!(
+        sched.admit_finalizer(
+            0,
+            FinalizerWork {
+                region: 1,
+                group: 1,
+                inherited_priority: 7,
+                protected_ticket_id: 1,
+                work_ns: 1_000_000,
+                deadline_ns: 200_000_000,
+                debited: false,
+            },
+            &mut budget,
+            &hook,
+        ),
+        Err(SchedError::DuplicateTicketDebit)
+    );
+
     // Overcommitting finalizer whose deadline window cannot fit inside 10% floor is refused!
     let over = sched.admit_finalizer(
         0,
@@ -528,6 +563,24 @@ fn fos_5gru_delayed_slot_relinquishment_rejects_simultaneous_and_stale_handoff()
         .unwrap();
     assert!(matches!(act, DispatchAction::Switch { to: 2, .. }));
     SchedulerOracle::verify(&sched).unwrap();
+
+    // Direct dispatch onto a BUSY CPU cleanly preempts the prior occupant without leaking its slot.
+    sched.add_group(2, 100, Some(1), &mut budget).unwrap();
+    sched
+        .spawn_thread(spec(3, 2, 4, LaneKind::Ready, 0, None), &mut budget, &hook)
+        .unwrap();
+    let act2 = sched
+        .direct_dispatch_slot(1, 3, 0, 1, &mut budget, &hook)
+        .unwrap();
+    assert!(matches!(
+        act2,
+        DispatchAction::Switch {
+            from: Some(2),
+            to: 3,
+            ..
+        }
+    ));
+    SchedulerOracle::verify(&sched).unwrap();
 }
 
 /// `fos-2pri`: Flood a one-slot group with cancels behind a PI-boosted lock holder;
@@ -628,6 +681,34 @@ fn fos_inv_34_donated_budget_never_throttles_server_and_records_caller_debt() {
         ThreadState::Running { cpu: 0, .. }
     ));
     assert!(!sched.group(1).unwrap().throttled);
+    SchedulerOracle::verify(&sched).unwrap();
+
+    // A sibling thread exhausting its Own budget in the same group throttles ONLY itself,
+    // NEVER collateral-throttling the group or the Donated-budget server thread!
+    let mut sibling = spec(51, 1, 6, LaneKind::Ready, 0, None);
+    sibling.budget = BudgetMode::Own {
+        remaining_ns: 500_000,
+        exhaustion: ExhaustionPolicy::Throttle,
+    };
+    sched.spawn_thread(sibling, &mut budget, &hook).unwrap();
+    let pre = sched.dispatch_cpu(0, &mut budget, &hook).unwrap();
+    assert!(matches!(pre, DispatchAction::Switch { to: 51, .. }));
+    let sib_tick = sched
+        .on_timer_tick(0, 3_500_000, &mut budget, &hook)
+        .unwrap();
+    assert_eq!(
+        sib_tick.budget_event,
+        BudgetEvent::ThreadThrottled {
+            thread: 51,
+            group: 1,
+        }
+    );
+    assert_eq!(sched.thread(51).unwrap().state, ThreadState::Throttled);
+    assert!(!sched.group(1).unwrap().throttled);
+    assert!(matches!(
+        sib_tick.action,
+        DispatchAction::Switch { to: 50, .. }
+    ));
     SchedulerOracle::verify(&sched).unwrap();
 
     // Seeded negative control: forcing Throttled on a donated-budget thread trips FOS-INV-34 oracle!
