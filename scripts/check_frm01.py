@@ -1,0 +1,579 @@
+#!/usr/bin/env python3
+"""FRM.01 G0 readiness checker (`fos-hb9ap`: `fos-ytk`, `fos-51l`).
+
+Implements:
+  - `BootInfo` binary encoder, decoder, and strict layout validator for `x86_64` (4 KiB)
+    and `aarch64` (4 KiB / 16 KiB), rejecting truncation, trailing bytes, overflow,
+    misalignment, overlapping Reserved/Usable extents, missing firmware handoff pointers,
+    and invalid ISA/granule combinations BEFORE allocator handoff (`fos-ytk`).
+  - Signed boot fixture generator and loader-boundary verifier for both `x86_64` and
+    `aarch64`, verifying domain-separated fixture manifest signatures and content-addressed
+    SHA-256 digests of kernel, bootfs, and `BootInfo` (`fos-51l`).
+
+Evidence honesty (Doctrine C5):
+  - All verdicts here are tagged `Simulated+Static` using a non-production test fixture
+    key (`FixtureTestKeyOnly`). Real QEMU boot and production hardware signing remain
+    separate integration obligations (`FRM.02`, `FRM.03`, `LAB.06`, `SEC.06`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import hmac
+import json
+from pathlib import Path
+import struct
+import sys
+from typing import NamedTuple
+
+BOOTINFO_MAGIC = b"FOSBINFO"
+BOOTINFO_VERSION = 1
+FIXTURE_MAGIC = b"FOSBOOTF"
+FIXTURE_VERSION = 1
+
+ARCH_X86_64 = 1
+ARCH_AARCH64 = 2
+ARCH_NAMES = {ARCH_X86_64: "x86_64", ARCH_AARCH64: "aarch64"}
+ARCH_BY_NAME = {"x86_64": ARCH_X86_64, "aarch64": ARCH_AARCH64}
+
+# Memory map extent kinds (`docs/spec/boot.md`).
+KIND_USABLE = 1
+KIND_RESERVED = 2
+KIND_KERNEL = 3
+KIND_BOOTFS = 4
+KIND_LOADER_TRANSFER = 5
+KIND_ACPI = 6
+KIND_MMIO = 7
+VALID_KINDS = frozenset(
+    {
+        KIND_USABLE,
+        KIND_RESERVED,
+        KIND_KERNEL,
+        KIND_BOOTFS,
+        KIND_LOADER_TRANSFER,
+        KIND_ACPI,
+        KIND_MMIO,
+    }
+)
+KIND_NAMES = {
+    KIND_USABLE: "Usable",
+    KIND_RESERVED: "Reserved",
+    KIND_KERNEL: "Kernel",
+    KIND_BOOTFS: "Bootfs",
+    KIND_LOADER_TRANSFER: "LoaderTransfer",
+    KIND_ACPI: "Acpi",
+    KIND_MMIO: "Mmio",
+}
+
+EXPECTED_G0_STAGES = ("loader", "handoff", "mmu", "trap", "timer", "ready")
+
+# Explicit non-production fixture test key (never claimed as production hardware signing).
+FIXTURE_TEST_KEY_ID = "FixtureTestKeyOnly-G0-v1"
+FIXTURE_TEST_KEY_BYTES = hashlib.sha256(b"frankenos-frm01-g0-nonproduction-fixture-key-v1").digest()
+MANIFEST_SIG_DOMAIN = b"FOS-BOOT-FIXTURE-MANIFEST-V1\x00"
+
+# Header format:
+#   8s magic, H version, H arch, I page_granule,
+#   Q kernel_base, Q kernel_len, 32s kernel_sha256,
+#   Q bootfs_base, Q bootfs_len, 32s bootfs_sha256,
+#   Q firmware_ptr, I fb_width, I fb_height, I fb_stride, I fb_format,
+#   I slot_id, I trial_counter, I extent_count, I reserved_flags
+BOOTINFO_HDR_FMT = "<8sHHIQQ32sQQ32sQIIIIIIII"
+BOOTINFO_HDR_SIZE = struct.calcsize(BOOTINFO_HDR_FMT)
+EXTENT_FMT = "<QQII"  # base, length, kind, flags
+EXTENT_SIZE = struct.calcsize(EXTENT_FMT)
+U64_MAX = (1 << 64) - 1
+
+
+class MemoryExtent(NamedTuple):
+    base: int
+    length: int
+    kind: int
+    flags: int = 0
+
+
+class BootInfo(NamedTuple):
+    arch: int
+    page_granule: int
+    kernel_base: int
+    kernel_len: int
+    kernel_sha256: bytes
+    bootfs_base: int
+    bootfs_len: int
+    bootfs_sha256: bytes
+    firmware_ptr: int
+    fb_width: int
+    fb_height: int
+    fb_stride: int
+    fb_format: int
+    slot_id: int
+    trial_counter: int
+    extents: tuple[MemoryExtent, ...]
+
+
+class ValidationError(Exception):
+    def __init__(self, code: str, detail: str) -> None:
+        super().__init__(detail)
+        self.code = code
+        self.detail = detail
+
+
+def sha256_bytes(data: bytes) -> bytes:
+    return hashlib.sha256(data).digest()
+
+
+def encode_boot_info(info: BootInfo) -> bytes:
+    hdr = struct.pack(
+        BOOTINFO_HDR_FMT,
+        BOOTINFO_MAGIC,
+        BOOTINFO_VERSION,
+        info.arch,
+        info.page_granule,
+        info.kernel_base,
+        info.kernel_len,
+        info.kernel_sha256,
+        info.bootfs_base,
+        info.bootfs_len,
+        info.bootfs_sha256,
+        info.firmware_ptr,
+        info.fb_width,
+        info.fb_height,
+        info.fb_stride,
+        info.fb_format,
+        info.slot_id,
+        info.trial_counter,
+        len(info.extents),
+        0,
+    )
+    body = b"".join(struct.pack(EXTENT_FMT, e.base, e.length, e.kind, e.flags) for e in info.extents)
+    return hdr + body
+
+
+def decode_and_validate_boot_info(raw: bytes) -> BootInfo:
+    if len(raw) < BOOTINFO_HDR_SIZE:
+        raise ValidationError("TruncatedHeader", f"buffer len {len(raw)} < header {BOOTINFO_HDR_SIZE}")
+    (
+        magic,
+        version,
+        arch,
+        granule,
+        k_base,
+        k_len,
+        k_sha,
+        b_base,
+        b_len,
+        b_sha,
+        fw_ptr,
+        fb_w,
+        fb_h,
+        fb_stride,
+        fb_fmt,
+        slot_id,
+        trial_counter,
+        ext_count,
+        reserved_flags,
+    ) = struct.unpack(BOOTINFO_HDR_FMT, raw[:BOOTINFO_HDR_SIZE])
+
+    if magic != BOOTINFO_MAGIC:
+        raise ValidationError("BadMagic", f"unexpected BootInfo magic {magic!r}")
+    if version != BOOTINFO_VERSION:
+        raise ValidationError("UnsupportedVersion", f"unsupported BootInfo version {version}")
+    if arch not in ARCH_NAMES:
+        raise ValidationError("UnsupportedArch", f"unknown arch tag {arch}")
+    if reserved_flags != 0:
+        raise ValidationError("NonZeroReservedFlags", f"reserved_flags={reserved_flags:#x} must be 0")
+
+    if arch == ARCH_X86_64 and granule != 4096:
+        raise ValidationError("UnsupportedGranule", f"x86_64 requires 4096 granule, got {granule}")
+    if arch == ARCH_AARCH64 and granule not in (4096, 16384):
+        raise ValidationError("UnsupportedGranule", f"aarch64 requires 4096 or 16384 granule, got {granule}")
+
+    if ext_count == 0 or ext_count > 1024:
+        raise ValidationError("InvalidExtentCount", f"extent_count {ext_count} outside 1..=1024")
+    expected_len = BOOTINFO_HDR_SIZE + ext_count * EXTENT_SIZE
+    if len(raw) < expected_len:
+        raise ValidationError("TruncatedPayload", f"buffer len {len(raw)} < expected {expected_len}")
+    if len(raw) > expected_len:
+        raise ValidationError("TrailingBytes", f"buffer len {len(raw)} > expected {expected_len}")
+
+    if fw_ptr == 0:
+        label = "acpi_rsdp" if arch == ARCH_X86_64 else "dtb_ptr"
+        raise ValidationError("MissingFirmwarePointer", f"{ARCH_NAMES[arch]} requires non-zero {label}")
+    if slot_id > 1:
+        raise ValidationError("SlotOutOfRange", f"slot_id {slot_id} outside 0..=1")
+
+    # Validate kernel & bootfs spans (alignment, non-empty, no u64 overflow, disjoint).
+    for name, base, length in (("kernel", k_base, k_len), ("bootfs", b_base, b_len)):
+        if length == 0:
+            raise ValidationError("EmptyImageSpan", f"{name} length must be non-zero")
+        if (base % granule) != 0 or (length % granule) != 0:
+            raise ValidationError("UnalignedExtent", f"{name} [{base:#x}, +{length:#x}) not {granule}-byte aligned")
+        if base + length > U64_MAX + 1:
+            raise ValidationError("ExtentOverflow", f"{name} [{base:#x}, +{length:#x}) overflows u64")
+    if k_base < b_base + b_len and b_base < k_base + k_len:
+        raise ValidationError("KernelBootfsOverlap", "kernel and bootfs spans overlap")
+
+    extents: list[MemoryExtent] = []
+    offset = BOOTINFO_HDR_SIZE
+    for i in range(ext_count):
+        base, length, kind, flags = struct.unpack(EXTENT_FMT, raw[offset : offset + EXTENT_SIZE])
+        offset += EXTENT_SIZE
+        if kind not in VALID_KINDS:
+            raise ValidationError("UnknownExtentKind", f"extent[{i}] has unknown kind {kind}")
+        if length == 0:
+            raise ValidationError("EmptyExtent", f"extent[{i}] has zero length")
+        if (base % granule) != 0 or (length % granule) != 0:
+            raise ValidationError(
+                "UnalignedExtent",
+                f"extent[{i}] ({KIND_NAMES[kind]}) [{base:#x}, +{length:#x}) not {granule}-byte aligned",
+            )
+        if base + length > U64_MAX + 1:
+            raise ValidationError(
+                "ExtentOverflow",
+                f"extent[{i}] ({KIND_NAMES[kind]}) [{base:#x}, +{length:#x}) overflows u64",
+            )
+        extents.append(MemoryExtent(base, length, kind, flags))
+
+    # Pairwise disjointness check (explicitly distinguish Reserved/Protected vs Usable overlap!).
+    ordered = sorted(extents, key=lambda e: (e.base, e.length))
+    for i in range(len(ordered) - 1):
+        a = ordered[i]
+        b = ordered[i + 1]
+        if a.base + a.length > b.base:
+            kinds = {a.kind, b.kind}
+            if KIND_USABLE in kinds and kinds != {KIND_USABLE}:
+                raise ValidationError(
+                    "OverlappingReservedAndAllocatable",
+                    f"{KIND_NAMES[a.kind]} [{a.base:#x},{a.base + a.length:#x}) overlaps "
+                    f"{KIND_NAMES[b.kind]} [{b.base:#x},{b.base + b.length:#x})",
+                )
+            raise ValidationError(
+                "OverlappingExtents",
+                f"{KIND_NAMES[a.kind]} [{a.base:#x},{a.base + a.length:#x}) overlaps "
+                f"{KIND_NAMES[b.kind]} [{b.base:#x},{b.base + b.length:#x})",
+            )
+
+    if not any(e.kind == KIND_USABLE for e in extents):
+        raise ValidationError("NoUsableMemory", "memory map contains no Usable extent")
+    if not any(e.kind == KIND_KERNEL and e.base == k_base and e.length == k_len for e in extents):
+        raise ValidationError("KernelNotCovered", "memory map lacks exact Kernel extent covering kernel span")
+    if not any(e.kind == KIND_BOOTFS and e.base == b_base and e.length == b_len for e in extents):
+        raise ValidationError("BootfsNotCovered", "memory map lacks exact Bootfs extent covering bootfs span")
+    if not any(e.kind == KIND_LOADER_TRANSFER for e in extents):
+        raise ValidationError("MissingLoaderTransferPage", "memory map lacks protected LoaderTransfer extent")
+
+    return BootInfo(
+        arch=arch,
+        page_granule=granule,
+        kernel_base=k_base,
+        kernel_len=k_len,
+        kernel_sha256=k_sha,
+        bootfs_base=b_base,
+        bootfs_len=b_len,
+        bootfs_sha256=b_sha,
+        firmware_ptr=fw_ptr,
+        fb_width=fb_w,
+        fb_height=fb_h,
+        fb_stride=fb_stride,
+        fb_format=fb_fmt,
+        slot_id=slot_id,
+        trial_counter=trial_counter,
+        extents=tuple(extents),
+    )
+
+
+def make_valid_boot_info(arch_name: str, granule: int | None = None, kernel_payload: bytes | None = None, bootfs_payload: bytes | None = None) -> BootInfo:
+    if arch_name not in ARCH_BY_NAME:
+        raise ValueError(f"unsupported arch {arch_name}")
+    arch = ARCH_BY_NAME[arch_name]
+    g = granule if granule is not None else (4096 if arch == ARCH_X86_64 else 16384)
+    k_bytes = kernel_payload if kernel_payload is not None else make_synthetic_elf64(arch_name)
+    b_bytes = bootfs_payload if bootfs_payload is not None else make_synthetic_bootfs(arch_name)
+    k_base = 0x0020_0000
+    k_len = max(g, ((len(k_bytes) + g - 1) // g) * g)
+    b_base = 0x0040_0000
+    b_len = max(g, ((len(b_bytes) + g - 1) // g) * g)
+    extents = (
+        MemoryExtent(0x0001_0000, 0x0001_0000, KIND_RESERVED),
+        MemoryExtent(0x0010_0000, 0x0001_0000, KIND_ACPI),
+        MemoryExtent(k_base, k_len, KIND_KERNEL),
+        MemoryExtent(b_base, b_len, KIND_BOOTFS),
+        MemoryExtent(0x0060_0000, g, KIND_LOADER_TRANSFER),
+        MemoryExtent(0x0100_0000, 0x0400_0000, KIND_USABLE),
+    )
+    fw_ptr = 0x0010_0000 if arch == ARCH_X86_64 else 0x0010_4000
+    return BootInfo(
+        arch=arch,
+        page_granule=g,
+        kernel_base=k_base,
+        kernel_len=k_len,
+        kernel_sha256=sha256_bytes(k_bytes),
+        bootfs_base=b_base,
+        bootfs_len=b_len,
+        bootfs_sha256=sha256_bytes(b_bytes),
+        firmware_ptr=fw_ptr,
+        fb_width=1024,
+        fb_height=768,
+        fb_stride=4096,
+        fb_format=1,
+        slot_id=0,
+        trial_counter=0,
+        extents=extents,
+    )
+
+
+def make_synthetic_elf64(arch_name: str) -> bytes:
+    """Minimal deterministic synthetic ELF64 ET_DYN header + payload for FRM.01 readiness fixtures."""
+    e_machine = 62 if arch_name == "x86_64" else 183  # EM_X86_64=62, EM_AARCH64=183
+    elf_hdr = struct.pack(
+        "<4sBBBBB7sHHIQQQIHHHHHH",
+        b"\x7fELF",
+        2,  # ELFCLASS64
+        1,  # ELFDATA2LSB
+        1,  # EV_CURRENT
+        0,  # ELFOSABI_NONE
+        0,
+        b"\x00" * 7,
+        3,  # ET_DYN (PIE)
+        e_machine,
+        1,
+        0x200000,
+        64,
+        0,
+        0,
+        64,
+        56,
+        0,
+        64,
+        0,
+        0,
+    )
+    return elf_hdr + f"FOS_KERNEL_FIXTURE_{arch_name}_V1".encode("ascii")
+
+
+def make_synthetic_bootfs(arch_name: str) -> bytes:
+    return f"FOS_BOOTFS_FIXTURE_{arch_name}_V1:init,devd,blockd,witnessd,ffsd".encode("ascii")
+
+
+def sign_manifest(manifest_bytes: bytes) -> str:
+    return hmac.new(FIXTURE_TEST_KEY_BYTES, MANIFEST_SIG_DOMAIN + manifest_bytes, hashlib.sha256).hexdigest()
+
+
+def build_signed_fixture(arch_name: str, granule: int | None = None) -> dict[str, object]:
+    kernel = make_synthetic_elf64(arch_name)
+    bootfs = make_synthetic_bootfs(arch_name)
+    info = make_valid_boot_info(arch_name, granule=granule, kernel_payload=kernel, bootfs_payload=bootfs)
+    bootinfo_bytes = encode_boot_info(info)
+    manifest = {
+        "schema": FIXTURE_VERSION,
+        "arch": arch_name,
+        "page_granule": info.page_granule,
+        "slot_id": info.slot_id,
+        "trial_counter": info.trial_counter,
+        "key_id": FIXTURE_TEST_KEY_ID,
+        "kernel_sha256": hashlib.sha256(kernel).hexdigest(),
+        "bootfs_sha256": hashlib.sha256(bootfs).hexdigest(),
+        "bootinfo_sha256": hashlib.sha256(bootinfo_bytes).hexdigest(),
+        "expected_marker_stages": list(EXPECTED_G0_STAGES),
+    }
+    manifest_bytes = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    sig = sign_manifest(manifest_bytes)
+    return {
+        "magic": FIXTURE_MAGIC.decode("ascii"),
+        "version": FIXTURE_VERSION,
+        "arch": arch_name,
+        "manifest_bytes": manifest_bytes,
+        "signature": sig,
+        "kernel": kernel,
+        "bootfs": bootfs,
+        "bootinfo": bootinfo_bytes,
+    }
+
+
+def verify_signed_fixture(fixture: dict[str, object], expected_arch: str) -> dict[str, object]:
+    """Loader-boundary verification: reject ANY tamper before handoff."""
+    if fixture.get("magic") != FIXTURE_MAGIC.decode("ascii"):
+        raise ValidationError("BadFixtureMagic", f"unexpected fixture magic {fixture.get('magic')!r}")
+    if fixture.get("version") != FIXTURE_VERSION:
+        raise ValidationError("UnsupportedFixtureVersion", f"unexpected fixture version {fixture.get('version')!r}")
+
+    manifest_bytes = fixture.get("manifest_bytes")
+    sig = fixture.get("signature")
+    kernel = fixture.get("kernel")
+    bootfs = fixture.get("bootfs")
+    bootinfo_bytes = fixture.get("bootinfo")
+    if not (
+        isinstance(manifest_bytes, bytes)
+        and isinstance(sig, str)
+        and isinstance(kernel, bytes)
+        and isinstance(bootfs, bytes)
+        and isinstance(bootinfo_bytes, bytes)
+    ):
+        raise ValidationError("MalformedFixture", "fixture missing required byte payloads or signature")
+
+    expected_sig = sign_manifest(manifest_bytes)
+    if not hmac.compare_digest(sig, expected_sig):
+        raise ValidationError("SignatureMismatch", "manifest signature verification failed before handoff")
+
+    try:
+        manifest = json.loads(manifest_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValidationError("MalformedManifest", f"invalid manifest JSON: {exc}") from exc
+    if not isinstance(manifest, dict):
+        raise ValidationError("MalformedManifest", "manifest root is not an object")
+
+    if manifest.get("arch") != expected_arch or fixture.get("arch") != expected_arch:
+        raise ValidationError(
+            "ArchMismatch",
+            f"fixture arch ({fixture.get('arch')}/{manifest.get('arch')}) != expected {expected_arch}",
+        )
+
+    actual_k_sha = hashlib.sha256(kernel).hexdigest()
+    if not hmac.compare_digest(str(manifest.get("kernel_sha256", "")), actual_k_sha):
+        raise ValidationError("KernelTampered", f"kernel sha256 mismatch: expected {manifest.get('kernel_sha256')}, got {actual_k_sha}")
+
+    actual_b_sha = hashlib.sha256(bootfs).hexdigest()
+    if not hmac.compare_digest(str(manifest.get("bootfs_sha256", "")), actual_b_sha):
+        raise ValidationError("BootfsTampered", f"bootfs sha256 mismatch: expected {manifest.get('bootfs_sha256')}, got {actual_b_sha}")
+
+    actual_bi_sha = hashlib.sha256(bootinfo_bytes).hexdigest()
+    if not hmac.compare_digest(str(manifest.get("bootinfo_sha256", "")), actual_bi_sha):
+        raise ValidationError("BootInfoTampered", "bootinfo digest does not match signed manifest")
+
+    decoded = decode_and_validate_boot_info(bootinfo_bytes)
+    if ARCH_NAMES[decoded.arch] != expected_arch:
+        raise ValidationError("ArchMismatch", f"BootInfo arch {ARCH_NAMES[decoded.arch]} != {expected_arch}")
+    if decoded.kernel_sha256.hex() != actual_k_sha:
+        raise ValidationError("KernelDigestBindingMismatch", "BootInfo kernel_sha256 disagrees with verified kernel")
+    if decoded.bootfs_sha256.hex() != actual_b_sha:
+        raise ValidationError("BootfsDigestBindingMismatch", "BootInfo bootfs_sha256 disagrees with verified bootfs")
+
+    # Verify ELF64 magic + e_machine matches target ISA.
+    if len(kernel) < 20 or kernel[:4] != b"\x7fELF" or kernel[4] != 2:
+        raise ValidationError("InvalidElfHeader", "kernel payload is not a valid ELF64 image")
+    e_machine = struct.unpack("<H", kernel[18:20])[0]
+    expected_machine = 62 if expected_arch == "x86_64" else 183
+    if e_machine != expected_machine:
+        raise ValidationError("ElfArchMismatch", f"ELF e_machine {e_machine} != expected {expected_machine}")
+
+    return {
+        "status": "passed",
+        "evidence_class": "Simulated+Static",
+        "key_scope": FIXTURE_TEST_KEY_ID,
+        "arch": expected_arch,
+        "page_granule": decoded.page_granule,
+        "slot_id": decoded.slot_id,
+        "trial_counter": decoded.trial_counter,
+        "extent_count": len(decoded.extents),
+        "kernel_sha256": actual_k_sha,
+        "bootfs_sha256": actual_b_sha,
+        "bootinfo_sha256": actual_bi_sha,
+        "expected_marker_stages": list(EXPECTED_G0_STAGES),
+        "handoff_admitted": True,
+    }
+
+
+def flip_byte(data: bytes, index: int) -> bytes:
+    buf = bytearray(data)
+    buf[index % len(buf)] ^= 0x01
+    return bytes(buf)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="FRM.01 G0 readiness checker (fos-hb9ap).")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_bi = sub.add_parser("bootinfo-check")
+    p_bi.add_argument("--arch", choices=("x86_64", "aarch64"), required=True)
+    p_bi.add_argument("--granule", type=int, default=None)
+    p_bi.add_argument(
+        "--mutate",
+        choices=("none", "overlap-reserved-usable", "truncate", "overflow", "unaligned", "missing-fw-ptr"),
+        default="none",
+    )
+
+    p_fx = sub.add_parser("fixture-check")
+    p_fx.add_argument("--arch", choices=("x86_64", "aarch64"), required=True)
+    p_fx.add_argument(
+        "--tamper",
+        choices=("none", "kernel-byte", "bootfs-byte", "manifest-byte", "sig-byte", "wrong-arch"),
+        default="none",
+    )
+
+    args = parser.parse_args(argv)
+    try:
+        if args.cmd == "bootinfo-check":
+            info = make_valid_boot_info(args.arch, granule=args.granule)
+            if args.mutate == "overlap-reserved-usable":
+                bad_ext = (
+                    *info.extents,
+                    MemoryExtent(0x0001_0000, 0x0001_0000, KIND_USABLE),  # overlaps KIND_RESERVED at 0x10000
+                )
+                info = info._replace(extents=bad_ext)
+            elif args.mutate == "overflow":
+                bad_ext = (*info.extents, MemoryExtent(U64_MAX - info.page_granule + 1, info.page_granule * 2, KIND_RESERVED))
+                info = info._replace(extents=bad_ext)
+            elif args.mutate == "unaligned":
+                bad_ext = (*info.extents, MemoryExtent(0x0600_0123, info.page_granule, KIND_RESERVED))
+                info = info._replace(extents=bad_ext)
+            elif args.mutate == "missing-fw-ptr":
+                info = info._replace(firmware_ptr=0)
+
+            wire = encode_boot_info(info)
+            if args.mutate == "truncate":
+                wire = wire[:-8]
+            decoded = decode_and_validate_boot_info(wire)
+            out: dict[str, object] = {
+                "unit": "fos-ytk",
+                "status": "passed",
+                "evidence_class": "Simulated+Static",
+                "arch": ARCH_NAMES[decoded.arch],
+                "page_granule": decoded.page_granule,
+                "extent_count": len(decoded.extents),
+                "roundtrip_exact": encode_boot_info(decoded) == wire,
+                "bootinfo_sha256": hashlib.sha256(wire).hexdigest(),
+            }
+            print(json.dumps(out, indent=2, sort_keys=True))
+            return 0 if out["roundtrip_exact"] else 1
+
+        if args.cmd == "fixture-check":
+            fx = build_signed_fixture(args.arch)
+            check_arch = args.arch
+            if args.tamper == "kernel-byte":
+                fx["kernel"] = flip_byte(bytes(fx["kernel"]), len(bytes(fx["kernel"])) - 1)
+            elif args.tamper == "bootfs-byte":
+                fx["bootfs"] = flip_byte(bytes(fx["bootfs"]), 0)
+            elif args.tamper == "manifest-byte":
+                fx["manifest_bytes"] = flip_byte(bytes(fx["manifest_bytes"]), 2)
+            elif args.tamper == "sig-byte":
+                s = str(fx["signature"])
+                fx["signature"] = ("0" if s[0] != "0" else "1") + s[1:]
+            elif args.tamper == "wrong-arch":
+                check_arch = "aarch64" if args.arch == "x86_64" else "x86_64"
+
+            res = verify_signed_fixture(fx, check_arch)
+            res["unit"] = "fos-51l"
+            print(json.dumps(res, indent=2, sort_keys=True))
+            return 0
+    except ValidationError as err:
+        print(
+            json.dumps(
+                {
+                    "unit": "fos-ytk" if args.cmd == "bootinfo-check" else "fos-51l",
+                    "status": "failed",
+                    "evidence_class": "Simulated+Static",
+                    "error_code": err.code,
+                    "detail": err.detail,
+                    "handoff_admitted": False,
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 1
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

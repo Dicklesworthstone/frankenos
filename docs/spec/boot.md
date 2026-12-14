@@ -1,0 +1,55 @@
+# Boot loader, image format, and BootInfo contract
+
+## Scope
+
+[FRM.01, G0](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md) (`fos-hb9ap`, §§6.4, 21.3, 22.9, 31.5 and DEC-01 / DEC-02) defines the UEFI loader (`fos-boot`) hand-off contract, content-addressed signed image bundle format, `BootInfo` ownership and memory-map invariants, and fixed early-console marker grammar for both `x86_64` (4 KiB granule) and `aarch64` (4 KiB and 16 KiB granules).
+
+The principal for this contract is the early boot chain prior to Frame initialization; `fos-boot` has no post-handoff execution lifetime. This G0 readiness increment specifies the `BootInfo` wire layout, overlap and alignment rejections, signed fixture verification, and marker grammar before guest startup. It excludes production slot-switching (`STA.08`), hardware TPM unsealing (`SEC.06`), and live QEMU kernel bring-up (`FRM.02`, `FRM.03`, `LAB.06`).
+
+## Objects and transitions
+
+1. **Signed Boot Bundle (`BootFixture` / `BootManifest`):** Owned by `fos-boot` during firmware boot services. Contains a versioned header, architecture tag (`x86_64` or `aarch64`), slot identity and trial counter, statically linked position-independent ELF64 kernel payload, early `bootfs` payload, `BootInfo` handoff structure, and a domain-separated manifest signature over the SHA-256 digests of the kernel, `bootfs`, and `BootInfo`.
+   - *Precondition:* Firmware loads candidate bundle bytes into loader-owned memory.
+   - *Linearization point:* Manifest signature verification succeeds and every payload digest matches its declared SHA-256 before `ExitBootServices` or kernel entry.
+   - *Terminal state:* Either `VerifiedHandoff` (loader transfers control to Frame entry with immutable `BootInfo`) or `Refused` (loader prints `FOS_BOOT:loader ... fail` and halts without invoking the kernel).
+   - *Recovery path:* On refusal, firmware remains in control or falls back to the committed slot once `STA.08` lands; no kernel code executes from an unverified payload.
+
+2. **`BootInfo` Handoff Record:** Owned by `fos-boot` until `ExitBootServices`, then transferred immutably to Frame (`fos-frame-*`) and exposed read-only to Nucleus. Every physical memory extent in `BootInfo.memory_map` declares `(base, len, kind)` with explicit ownership: `Usable` (allocatable by the frame allocator), `Reserved` (firmware/platform owned, never allocated), `Kernel` (immutable kernel image mapping), `Bootfs` (read-only early bootfs archive), `LoaderTransfer` (protected non-DMA `NO_DUMP` transfer page outside general `BootInfo` for journal authenticator material), `Acpi` (ACPI/DTB tables), or `Mmio` (device registers).
+   - *Precondition:* Every extent has non-zero length, granule alignment (`4096` on `x86_64`; `4096` or `16384` on `aarch64`), no `u64` address wrap (`base + len <= 2^64`), pairwise disjointness (no overlap between any two ranges, especially between `Reserved`/`Kernel`/`Bootfs`/`LoaderTransfer` and `Usable`), and valid firmware handoff pointer (`acpi_rsdp != 0` on `x86_64`, `dtb_ptr != 0` on `aarch64`).
+   - *Linearization point:* `BootInfo` structural validation completes cleanly before any range is handed to the frame allocator.
+   - *Terminal state:* `Accepted` (handed to Frame allocator) or `Rejected` (halted with typed refusal code).
+
+3. **Early-Console Marker Stream (`FOS_BOOT`):** Owned by the running boot stage on the early serial console and judged externally by `LAB.06`.
+   - *Grammar:* `FOS_BOOT:<stage> arch=<x86_64|aarch64> attempt=<id> [<key=value>...] <ok|fail>`
+   - *Ordered G0 stages:* `loader` -> `handoff` -> `mmu` -> `trap` -> `timer` -> `ready`. Every mandatory stage must emit `ok` in strict order for the single matching boot attempt and architecture before the host judge may accept the boot.
+
+## Invariants
+
+- **FOS-INV-01** (structural memory safety): `BootInfo` validation, manifest parsing, and digest checking are implemented in safe code; no untrusted extent is dereferenced before alignment, bounds, and disjointness checks succeed. Enforced at loader validation and verified independently by `fos-fuzz` (`LAB.09`) and `scripts/check_frm01.py`.
+- **FOS-INV-11** (W^X): Kernel segments and `Bootfs` extents are disjoint from writable `Usable` memory and from each other; no range may be simultaneously claimed as executable image and allocatable heap. Enforced by `BootInfo` disjointness checks and `FRM.02`/`FRM.03` page-table setup.
+- **FOS-INV-22** (content-addressed signed artifacts): Every executed kernel and early `bootfs` payload is content-addressed by SHA-256 and verified against a signed manifest before execution. Enforced at the loader boundary (`fos-boot`) and tested by the `fos-51l` 1-byte tamper matrix on both architectures.
+- **FOS-INV-26** (monotone anti-rollback and slot integrity): Slot identity and trial counter are carried inside the measured `BootInfo` handoff and protected transfer page; slot substitution invalidates the manifest binding. Full multi-slot transitions are enforced at G3 under `STA.08`.
+
+## Failures
+
+- **Refusal:** Any bad magic, unsupported version, unsupported ISA/granule combination (such as 16 KiB on `x86_64`), truncation, trailing garbage, arithmetic overflow, unaligned extent, overlapping `Reserved`/`Usable` ranges, missing firmware pointer, invalid signature, or 1-byte kernel/bootfs/manifest tamper yields a typed refusal before allocator handoff or kernel entry.
+- **Cancellation and interruption:** Pre-handoff firmware execution is single-shot and non-preemptible; an interrupted or timed-out boot under QEMU (`LAB.06`) never counts as success.
+- **Ambiguity and retry:** A malformed mandatory marker followed by an apparent `ok` line is rejected as a failed boot. Missing boot images or unavailable QEMU runners report `did not run` (exit `2`), distinct from a started guest that fails or hangs (exit `1`). Entropy seeds and protected loader transfer pages are never logged in stdout, stderr, or replay commands.
+
+## Nerve interface
+
+`FRM.01` runs prior to kernel and service startup and exposes no live Nerve service endpoint at G0. Future R0 boot-attestation inspection surfaces (owned by `init` / `witnessd` at G2) will expose read-only verified digests, architecture, slot identity, trial counter, and granule size without disclosing entropy seeds or protected loader transfer key material.
+
+## Lab scenarios
+
+Run `python3 -IB scripts/test_frm01_e2e.py --unit -v` and `python3 -IB scripts/test_frm01_e2e.py` for the `FRM.01` G0 readiness controls (`fos-ytk`, `fos-51l`, `fos-5qk`):
+
+1. **Valid `BootInfo` round-trip (`fos-ytk`):** Encode, decode, and validate valid `BootInfo` layouts for `x86_64` (4 KiB) and `aarch64` (4 KiB and 16 KiB). Expect exact round-trip equality and pass.
+2. **Hostile `BootInfo` negative controls (`fos-ytk`):** Inject overlapping `Reserved` and `Usable` extents, arithmetic overflow, unaligned extents, truncation, missing ACPI/DTB pointer, and invalid `x86_64` 16 KiB granule. Expect typed refusal before allocator handoff on every control.
+3. **Signed fixture and 1-byte tamper matrix (`fos-51l`):** Validate unchanged signed fixtures for both `x86_64` and `aarch64`, then flip 1 covered byte independently in the kernel payload, `bootfs` payload, manifest bytes, and signature bytes, plus cross-ISA substitution. Expect rejection at the loader boundary for every tamper control.
+4. **Evidence boundary:** All `FRM.01` readiness runs are tagged `Simulated+Static` and never claim live QEMU guest execution (`FRM.02`/`FRM.03`) or production hardware signing keys; `--lane full-qemu` returns exit `2` (`did-not-run`) until real QEMU integration runs.
+
+## Open questions
+
+- **Hardware TPM unseal and production signing key custody:** Owner-decided under §22.9 and `SEC.06`; safe G0 default uses domain-separated test fixture keys explicitly tagged non-production and never writes real secrets into `BootInfo`.
+- **Slot switching policy:** Safe G0 default pins slot `0` with trial counter `0` until `STA.08` lands at G3.
