@@ -156,7 +156,7 @@ impl fmt::Display for RegistryFinding {
     }
 }
 
-/// Raw UTF-8 text of the five active GOV.02 workspace registries, supplied by the caller.
+/// Raw UTF-8 text of the five GOV.02 registries and their Linux observation input.
 #[derive(Clone, Copy, Debug)]
 pub struct RegistryTexts<'a> {
     pub invariants: &'a str,
@@ -164,6 +164,7 @@ pub struct RegistryTexts<'a> {
     pub unsafe_ledger: &'a str,
     pub proof_manifest: &'a str,
     pub linux_abi: &'a str,
+    pub linux_observations: &'a str,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -337,6 +338,162 @@ fn req_non_empty<'a>(
 
 const PROC_SOURCE: &str = "crates/tools/registry-check/tests/graft.rs#proc_";
 const PROC_TIERS: &[(&str, u64)] = &[("status", 0), ("limits", 1), ("statm", 2), ("uid_map", 3)];
+const ABI_ARCHES: [&str; 2] = ["x86_64", "aarch64"];
+
+// The v1 probe's public operations are fixed independently of its observations.
+// Numbers come only from Linux, including on calls with no Graft implementation.
+const GRAFT_STEPS: [&str; 26] = [
+    "getpid",
+    "getppid",
+    "getuid",
+    "getgid",
+    "geteuid",
+    "getegid",
+    "uname",
+    "getcwd",
+    "memfd_create",
+    "write",
+    "pwrite64",
+    "pread64",
+    "lseek",
+    "read",
+    "ftruncate",
+    "fsync",
+    "fdatasync",
+    "openat",
+    "read",
+    "close",
+    "close",
+    "pipe2",
+    "writev",
+    "readv",
+    "close",
+    "close",
+];
+
+fn check_linux_observations(doc: &Document, text: &str) -> Result<(), RegistryFinding> {
+    let invalid = || {
+        finding(
+            RegistryGroup::LinuxAbi,
+            1,
+            "reference",
+            RegistryReason::ParseError,
+        )
+    };
+    let observations = json::parse_object(text).map_err(|_| invalid())?;
+    let calls = doc.arrays.get("syscalls").ok_or_else(invalid)?;
+    if observations.len() != ABI_ARCHES.len() {
+        return Err(invalid());
+    }
+    let mut observer = None;
+    for arch in ABI_ARCHES {
+        let record = observations
+            .get(arch)
+            .and_then(json::Value::as_obj)
+            .ok_or_else(invalid)?;
+        let field = |key: &str| record.get(key).and_then(json::Value::as_str);
+        let digest = field("observer_sha256")
+            .filter(|s| is_valid_hex64(s))
+            .ok_or_else(invalid)?;
+        let events = record
+            .get("events")
+            .and_then(json::Value::as_arr)
+            .ok_or_else(invalid)?;
+        let source = format!("probe:graft-v1-{arch}");
+        if field("isa") != Some(arch)
+            || field("source") != Some(source.as_str())
+            || field("embedding") != Some("Hosted")
+            || record.len() != 5
+            || observer
+                .replace(digest)
+                .is_some_and(|other| other != digest)
+            || events.len() != GRAFT_STEPS.len()
+        {
+            return Err(invalid());
+        }
+        let nr_key = format!("{arch}_nr");
+        let src_key = format!("{arch}_source");
+        for (step, (event, name)) in events.iter().zip(GRAFT_STEPS).enumerate() {
+            let Some([label, number]) = event.as_arr() else {
+                return Err(invalid());
+            };
+            let nr = number.as_u64().ok_or_else(invalid)?;
+            if label.as_str() != Some(name) {
+                return Err(invalid());
+            }
+            let Some(call) = calls.iter().find(|row| row.get_str("name") == Some(name)) else {
+                return Err(finding(
+                    RegistryGroup::LinuxAbi,
+                    step + 1,
+                    format!("{name}:{arch}"),
+                    RegistryReason::MissingAbiSource,
+                ));
+            };
+            if call.get_int(&nr_key) != Some(nr) || call.get_str(&src_key) != Some(source.as_str())
+            {
+                return Err(finding(
+                    RegistryGroup::LinuxAbi,
+                    step + 1,
+                    format!("{name}:{arch}"),
+                    RegistryReason::UnsupportedAbiSource,
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn names_abi_probe(source: &str, arch: &str) -> bool {
+    let Some(id) = source.strip_prefix("probe:") else {
+        return false;
+    };
+    is_permitted_abi_source(source)
+        && id.contains('-')
+        && id.split('-').all(|part| !part.is_empty())
+        && id
+            .split('-')
+            .filter(|part| ABI_ARCHES.contains(part))
+            .eq([arch])
+}
+
+fn abi_ident(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    matches!(bytes.next(), Some(b'a'..=b'z' | b'A'..=b'Z' | b'_'))
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn syscall_number(table: &Table, arch: &str) -> Result<Option<u64>, RegistryReason> {
+    let invalid = RegistryReason::ParseError;
+    let status = table.get_str("status").ok_or(invalid)?;
+    match (status, table.get_int("tier")) {
+        ("absent", None) if !table.fields.contains_key("tier") => {}
+        ("implemented" | "partial", Some(0..=3)) | ("refused", Some(0..=4)) => {}
+        _ => return Err(invalid),
+    }
+    let handler = match table.get_str("handler") {
+        Some(value) => value,
+        None if !table.fields.contains_key("handler") => "",
+        None => return Err(invalid),
+    };
+    if (handler.is_empty() && status == "implemented")
+        || (!handler.is_empty() && !handler.split("::").all(abi_ident))
+    {
+        return Err(invalid);
+    }
+    let probe = format!("{arch}_probe");
+    if (status == "implemented" || table.fields.contains_key(&probe))
+        && !table
+            .get_str(&probe)
+            .is_some_and(|src| names_abi_probe(src, arch) && !src.starts_with("probe:graft-v1-"))
+    {
+        return Err(RegistryReason::UnsupportedAbiSource);
+    }
+    let key = format!("{arch}_nr");
+    if status == "absent" && !table.fields.contains_key(&key) {
+        return Ok(None);
+    }
+    table.get_int(&key).map(Some).ok_or(invalid)
+}
 
 /// Clean-room ABI source check (plan §32.7).
 /// Rejects omitted values, unknown schemes, and any Linux kernel source path.
@@ -1253,8 +1410,15 @@ pub fn check_registry_texts(
     }
 
     // 6. Validate linux_abi.toml clean-room provenance (plan §32.7).
-    if !abi_doc.tables.contains_key("policy")
-        || abi_doc.root.fields.len() != 1
+    if !abi_doc.tables.get("policy").is_some_and(|policy| {
+        policy.fields.len() == 5
+            && policy.get_str("unknown_after_filter") == Some("absent:ENOSYS")
+            && policy.get_str("missing_path") == Some("absent:ENOENT")
+            && policy.get_str("hidden_device") == Some("/dev/kvm")
+            && policy.get_int("hidden_tier") == Some(4)
+            && policy.get_str("hidden_result") == Some("refused:ENOENT")
+    }) || abi_doc.root.fields.len() != 2
+        || abi_doc.root.get_str("reference") != Some("graft-v1")
         || abi_doc
             .tables
             .keys()
@@ -1298,7 +1462,7 @@ pub fn check_registry_texts(
                 RegistryReason::ParseError,
             ));
         }
-        for arch in ["x86_64", "aarch64"] {
+        for arch in ABI_ARCHES {
             let key = format!("{name}:{arch}");
             let Some(src) = table.get_str(arch).filter(|s| !s.trim().is_empty()) else {
                 return Err(finding(
@@ -1316,6 +1480,14 @@ pub fn check_registry_texts(
                     RegistryReason::UnsupportedAbiSource,
                 ));
             }
+        }
+        if table.fields.len() != 1 + ABI_ARCHES.len() {
+            return Err(finding(
+                RegistryGroup::LinuxAbi,
+                row,
+                *name,
+                RegistryReason::UnsupportedSchema,
+            ));
         }
     }
 
@@ -1337,9 +1509,12 @@ pub fn check_registry_texts(
             ));
         }
         let mut facts = BTreeSet::new();
+        let mut symbols = BTreeMap::new();
+        let mut numbers = BTreeSet::new();
+        let mut records = BTreeMap::new();
         for (idx, table) in rows.iter().enumerate() {
             let row = idx + 1;
-            for arch in ["x86_64", "aarch64"] {
+            for arch in ABI_ARCHES {
                 let key = format!("{section}:{arch}");
                 let Some(src) = table
                     .get_str(&format!("{arch}_source"))
@@ -1354,8 +1529,8 @@ pub fn check_registry_texts(
                 };
                 if !is_permitted_abi_source(src)
                     || src.starts_with(PROC_SOURCE)
-                    || (section == "layouts"
-                        && (src.starts_with("conformance:") || src.starts_with("libc-doc:")))
+                    || (src.starts_with("probe:") && !names_abi_probe(src, arch))
+                    || (section == "layouts" && !src.starts_with("probe:sentinel-"))
                 {
                     return Err(finding(
                         RegistryGroup::LinuxAbi,
@@ -1365,30 +1540,76 @@ pub fn check_registry_texts(
                     ));
                 }
             }
-            let field = |name| {
-                req_non_empty(
-                    table,
-                    name,
-                    RegistryGroup::LinuxAbi,
-                    row,
-                    RegistryReason::ParseError,
-                )
+            let fail = |reason| finding(RegistryGroup::LinuxAbi, row, section, reason);
+            let invalid = || fail(RegistryReason::ParseError);
+            let field = |key| {
+                table
+                    .get_str(key)
+                    .filter(|s| abi_ident(s))
+                    .ok_or_else(invalid)
             };
+            let name = field("name")?;
+            if (section != "syscalls" || !GRAFT_STEPS.contains(&name))
+                && ABI_ARCHES.iter().any(|arch| {
+                    table
+                        .get_str(&format!("{arch}_source"))
+                        .is_some_and(|src| src.starts_with("probe:graft-v1-"))
+                })
+            {
+                return Err(fail(RegistryReason::UnsupportedAbiSource));
+            }
             let subkey = match section.as_str() {
                 "flags" => field("group")?,
                 "layouts" => field("field")?,
                 _ => "",
             };
-            if !facts.insert((field("name")?, subkey)) {
-                return Err(finding(
-                    RegistryGroup::LinuxAbi,
-                    row,
-                    section,
-                    RegistryReason::DuplicateId,
-                ));
+            if !facts.insert((name, subkey)) {
+                return Err(fail(RegistryReason::DuplicateId));
+            }
+            // Match the generator's actual symbol, including joins and case folding.
+            let symbol = match section.as_str() {
+                "flags" => format!("{subkey}_{name}"),
+                "layouts" => format!("{name}_{subkey}"),
+                _ => name.to_owned(),
+            }
+            .to_ascii_uppercase();
+            let emitted = symbols.entry(symbol).or_insert([false; ABI_ARCHES.len()]);
+            for (arch, present) in ABI_ARCHES.into_iter().zip(emitted) {
+                let int = |key| table.get_int(&format!("{arch}_{key}")).ok_or_else(invalid);
+                match section.as_str() {
+                    "flags" => {
+                        int("value")?;
+                    }
+                    "layouts" => {
+                        let offset = int("offset")?;
+                        let (stride, align) = (int("stride")?, int("align")?);
+                        let shape = (stride, align);
+                        if offset >= stride
+                            || !align.is_power_of_two()
+                            || !stride.is_multiple_of(align)
+                            || *records.entry((arch, name)).or_insert(shape) != shape
+                        {
+                            return Err(invalid());
+                        }
+                    }
+                    _ => {
+                        let Some(number) = syscall_number(table, arch).map_err(fail)? else {
+                            continue;
+                        };
+                        if !numbers.insert((arch, number)) {
+                            return Err(fail(RegistryReason::DuplicateId));
+                        }
+                    }
+                }
+                if *present {
+                    return Err(fail(RegistryReason::DuplicateId));
+                }
+                *present = true;
             }
         }
     }
+
+    check_linux_observations(&abi_doc, texts.linux_observations)?;
 
     // 7. Cross-check observed unsafe sites against exact admitted targets and ledger rows (fos-fn3).
     let mut matched_ledger = BTreeSet::new();

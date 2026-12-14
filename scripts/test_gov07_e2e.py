@@ -26,6 +26,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import unittest
 import uuid
 
@@ -51,6 +52,21 @@ tier = 0
 x86_64 = "crates/tools/registry-check/tests/graft.rs#proc_status"
 aarch64 = "crates/tools/registry-check/tests/graft.rs#proc_status"
 
+[paths.limits]
+tier = 1
+x86_64 = "crates/tools/registry-check/tests/graft.rs#proc_limits"
+aarch64 = "crates/tools/registry-check/tests/graft.rs#proc_limits"
+
+[paths.statm]
+tier = 2
+x86_64 = "crates/tools/registry-check/tests/graft.rs#proc_statm"
+aarch64 = "crates/tools/registry-check/tests/graft.rs#proc_statm"
+
+[paths.uid_map]
+tier = 3
+x86_64 = "crates/tools/registry-check/tests/graft.rs#proc_uid_map"
+aarch64 = "crates/tools/registry-check/tests/graft.rs#proc_uid_map"
+
 [policy]
 unknown_after_filter = "absent:ENOSYS"
 missing_path = "absent:ENOENT"
@@ -64,26 +80,25 @@ tier = 0
 status = "partial"
 handler = "fixture::read"
 x86_64_nr = 90001
-x86_64_source = "probe:fixture-read-x86"
+x86_64_source = "probe:fixture-read-x86_64"
 aarch64_nr = 90002
-aarch64_source = "probe:fixture-read-arm"
+aarch64_source = "probe:fixture-read-aarch64"
 
 [[syscalls]]
 name = "fixture_absent"
-tier = 0
 status = "absent"
 handler = ""
 x86_64_nr = 90003
-x86_64_source = "probe:fixture-absent-x86"
-aarch64_source = "probe:fixture-absent-arm"
+x86_64_source = "probe:fixture-absent-x86_64"
+aarch64_source = "probe:fixture-absent-aarch64"
 
 [[flags]]
 group = "fixture"
 name = "test_flag"
 x86_64_value = 0
-x86_64_source = "probe:fixture-flag-x86"
+x86_64_source = "probe:fixture-flag-x86_64"
 aarch64_value = 0
-aarch64_source = "probe:fixture-flag-arm"
+aarch64_source = "probe:fixture-flag-aarch64"
 
 [[layouts]]
 name = "fixture_event"
@@ -213,7 +228,6 @@ class Gov07UnitControls(unittest.TestCase):
         gen.check_agents_procedure(ROOT / "AGENTS.md")
 
     def test_wrong_subject_overflow_and_symbol_collisions(self):
-        import tomllib
         for reason in ("UnsupportedAbiSource", "InvalidFlagValue", "DuplicateSymbol"):
             data = tomllib.loads(PERMITTED_FIXTURE)
             if reason == "UnsupportedAbiSource":
@@ -228,8 +242,6 @@ class Gov07UnitControls(unittest.TestCase):
             self.assertEqual(caught.exception.reason, reason)
 
     def test_removing_one_offset_provenance_fails_only_that_target(self):
-        import tomllib
-
         base = tomllib.loads(PERMITTED_FIXTURE)
         del base["layouts"][0]["x86_64_source"]
         with self.assertRaises(gen.ValidationError) as ctx:
@@ -242,6 +254,70 @@ class Gov07UnitControls(unittest.TestCase):
         self.assertEqual(len(arm["layouts"]), 1)
         self.assertEqual(arm["layouts"][0][3], 16)
 
+    def test_layout_needs_one_isa_and_one_record_shape(self):
+        for isa, other in (("x86_64", "aarch64"), ("aarch64", "x86_64")):
+            data = tomllib.loads(PERMITTED_FIXTURE)
+            layout = data["layouts"][0]
+            for source in (layout[f"{other}_source"], "probe:sentinel-x86_64-aarch64",
+                           "probe:sentinel-missing", "man:some_layout"):
+                bad = dict(layout, **{f"{isa}_source": source})
+                with self.assertRaisesRegex(gen.ValidationError, "UnsupportedAbiSource"):
+                    gen.validate_and_extract(dict(data, layouts=[bad]), isa)
+            data["layouts"].append(dict(layout, field="other", **{f"{isa}_stride": 32}))
+            with self.assertRaisesRegex(gen.ValidationError, "InvalidLayoutMetrics"):
+                gen.validate_and_extract(data, isa)
+            self.assertEqual(len(gen.validate_and_extract(data, other)["layouts"]), 2)
+
+    def test_substituted_probe_is_not_a_source_for_the_other_architecture(self):
+        for table in ("flags", "syscalls", "layouts"):
+            data = tomllib.loads(PERMITTED_FIXTURE)
+            row = data[table][0]
+            row["aarch64_source"] = row["x86_64_source"]
+            with self.assertRaisesRegex(gen.ValidationError, "UnsupportedAbiSource"):
+                gen.validate_and_extract(data, "aarch64")
+            self.assertTrue(gen.validate_and_extract(data, "x86_64")[table])
+
+    def test_implemented_calls_need_number_probe_and_handler_per_isa(self):
+        data = tomllib.loads(PERMITTED_FIXTURE)
+        call = data["syscalls"][0]
+        call.update(status="implemented", x86_64_probe="probe:read-x86_64", aarch64_probe="probe:read-aarch64")
+        for isa, other in (("x86_64", "aarch64"), ("aarch64", "x86_64")):
+            module = gen.render_rust_module(gen.validate_and_extract(data, isa), "0" * 64)
+            self.assertIn(f'probe: Some("probe:read-{isa}")', module)
+            for key, reason in (("handler", "MissingHandler"), (f"{isa}_probe", "MissingProbe"),
+                                (f"{isa}_nr", "MissingSyscallNumber")):
+                bad = call.copy()
+                del bad[key]
+                with self.assertRaisesRegex(gen.ValidationError, reason):
+                    gen.validate_and_extract(dict(data, syscalls=[bad]), isa)
+            bad = dict(call, **{f"{isa}_probe": call[f"{other}_probe"]})
+            with self.assertRaisesRegex(gen.ValidationError, "UnsupportedAbiSource"):
+                gen.validate_and_extract(dict(data, syscalls=[bad]), isa)
+
+    def test_architecture_local_numbers_absence_and_refusal(self):
+        for isa, read_number in (("x86_64", 90001), ("aarch64", 90002)):
+            data = tomllib.loads(PERMITTED_FIXTURE)
+            call, absent = data["syscalls"]
+            module = gen.render_rust_module(gen.validate_and_extract(data, isa), "0" * 64)
+            self.assertIn('name: "fixture_absent", tier: None, status: "absent"', module)
+            self.assertIn(f"pub const SYS_FIXTURE_READ: u64 = {read_number};", module)
+            self.assertIn("SYS_FIXTURE_READ => SYSCALLS.get(0),", module)
+            self.assertIn("_ => None,", module)
+            self.assertEqual("SYS_FIXTURE_ABSENT => SYSCALLS.get(1)," in module, isa == "x86_64")
+            self.assertEqual("pub const SYS_FIXTURE_ABSENT: u64 = 90003;" in module, isa == "x86_64")
+            absent["tier"] = 0
+            with self.assertRaisesRegex(gen.ValidationError, "InvalidTier"):
+                gen.validate_and_extract(data, isa)
+            del absent["tier"]
+            call["tier"] = 4
+            with self.assertRaisesRegex(gen.ValidationError, "InvalidTier"):
+                gen.validate_and_extract(data, isa)
+            call.update(status="refused", handler="")
+            self.assertEqual(gen.validate_and_extract(data, isa)["syscalls"][0][1], 4)
+            absent[f"{isa}_nr"] = read_number
+            with self.assertRaisesRegex(gen.ValidationError, "DuplicateSyscallNumber"):
+                gen.validate_and_extract(data, isa)
+
 
 def run_e2e() -> int:
     if not GENERATOR.is_file():
@@ -249,7 +325,8 @@ def run_e2e() -> int:
         return 2
 
     tree = scenario_tree("scripts/test_gov07_e2e.py", "scripts/gen_linux_abi.py", "AGENTS.md",
-                         "registries/linux_abi.toml", "rust-toolchain.toml")
+                         "registries/linux_abi.toml", "registries/linux_abi_observations.json",
+                         "scripts/probe_linux_abi.py", "rust-toolchain.toml")
     run_id = str(uuid.uuid4())
     canary = uuid.uuid4().hex
     scratch_base = os.getenv("BIG_SCRATCH") or None

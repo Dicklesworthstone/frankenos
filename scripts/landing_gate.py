@@ -56,7 +56,7 @@ TARGETS = {
     "services": ("lab/fos-seam-hosted/tests/services.rs", 11, "Hosted+Simulated"),
     "Evidence": ("lab/fos-seam/src/lib.rs", 7, "CompileFail"),
     "Hosted": ("lab/fos-seam-hosted/src/lib.rs", 4, "CompileFail"),
-    "registry-check": ("tools/registry-check/src/tests.rs", 22, "Static"),
+    "registry-check": ("tools/registry-check/src/tests.rs", 23, "Static"),
     "gov02_e2e": ("tools/registry-check/tests/gov02_e2e.rs", 1, "Static"),
     "graft": ("tools/registry-check/tests/graft.rs", 4, "Hosted"),
 }
@@ -330,7 +330,10 @@ ISOLATED = {
 PYTHON_SUITES = {
     "runner-controls": ("scripts/test_landing_gate.py", "Landing", 60),
     "security-spec": ("scripts/test_security_spec.py", "SecuritySpec", 5),
-    "graft-spec": ("scripts/test_graft_spec.py", "GraftSpec", 4),
+    "graft-spec": ("scripts/test_graft_spec.py", "GraftSpec", 10),
+    # The default GOV.07 command also compiles for two targets. Keep the
+    # independent generator controls runnable on a static-only preview.
+    "graft-generator": ("scripts/test_gov07_e2e.py", "Gov07UnitControls", 8, "--unit"),
     "spec-template": ("scripts/test_spec_template.py", "SpecTemplate", 16),
 }
 # These G0 obligations still lack complete evidence from a qualified verifier.
@@ -547,6 +550,7 @@ CASES = {
         "tests::gov02_tests::real_workspace_registries_and_sources_pass_gov02",
         "tests::gov02_tests::g0_registry_rejects_changed_bindings_and_undeclared_facts",
         "tests::gov02_tests::wct_rejects_duplicate_id_missing_invariant_ref_and_bad_abi_source",
+        "tests::gov02_tests::graft_rejects_wrong_isa_missing_dispatch_facts_and_promoted_refusals",
         "tests::gov02_tests::fn3_enforces_exact_target_allowlist_and_per_site_ledger",
         "tests::gov02_tests::layer_edges_and_proof_subjects_reject_violations_and_preserve_graft_cap_edge",
         "tests::gov02_tests::toml_parser_rejects_duplicate_keys_and_tables",
@@ -766,7 +770,7 @@ def freeze():
 
 def freeze_python():
     fixtures = {}
-    for name, (relative, suite, floor) in PYTHON_SUITES.items():
+    for name, (relative, suite, floor, *_) in PYTHON_SUITES.items():
         path = ROOT / relative
         module = ast.parse(path.read_text(), filename=relative)
         classes = [c for c in module.body if isinstance(c, ast.ClassDef) and c.name == suite]
@@ -1763,7 +1767,8 @@ def main():
     remote, paths = remote_cargo(args)
     flags = ["--workspace", "--locked", "--offline", "-j", "2"]
     commands = {
-        **{name: ["python3", "-B", path, "-v"] for name, (path, _, _) in PYTHON_SUITES.items()},
+        **{name: ["python3", "-B", path, *opts, "-v"]
+           for name, (path, _, _, *opts) in PYTHON_SUITES.items()},
         "fmt": ["cargo", "fmt", "--all", "--check"],
         "check": remote + ["check", *flags, "--all-targets"],
         "clippy": remote + ["clippy", *flags, "--all-targets", "--", "-D", "warnings"],

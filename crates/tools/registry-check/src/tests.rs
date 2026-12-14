@@ -432,6 +432,7 @@ mod gov02_tests {
         unsafe_ledger: String,
         proof_manifest: String,
         linux_abi: String,
+        linux_observations: String,
     }
 
     impl OwnedRegistries {
@@ -442,6 +443,7 @@ mod gov02_tests {
                 unsafe_ledger: &self.unsafe_ledger,
                 proof_manifest: &self.proof_manifest,
                 linux_abi: &self.linux_abi,
+                linux_observations: &self.linux_observations,
             }
         }
     }
@@ -461,6 +463,8 @@ mod gov02_tests {
             proof_manifest: fs::read_to_string(dir.join("proof_manifest.toml"))
                 .expect("proof_manifest.toml"),
             linux_abi: fs::read_to_string(dir.join("linux_abi.toml")).expect("linux_abi.toml"),
+            linux_observations: fs::read_to_string(dir.join("linux_abi_observations.json"))
+                .expect("paired Linux observations"),
         }
     }
 
@@ -580,6 +584,114 @@ mod gov02_tests {
     }
 
     #[test]
+    fn graft_rejects_wrong_isa_missing_dispatch_facts_and_promoted_refusals() {
+        let mut regs = load_repo_registries();
+        let live = regs.linux_abi.clone();
+        // Synthetic numbers exercise the two number spaces independently.
+        let sample = r#"
+[[syscalls]]
+name = "fixture"
+tier = 0
+status = "implemented"
+handler = "fixture::read"
+x86_64_source = "probe:fixture-x86_64"
+x86_64_probe = "probe:read-x86_64"
+x86_64_nr = 90001
+aarch64_source = "probe:fixture-aarch64"
+aarch64_probe = "probe:read-aarch64"
+aarch64_nr = 90002
+
+[[syscalls]]
+name = "other"
+status = "absent"
+x86_64_source = "probe:other-x86_64"
+x86_64_nr = 90002
+aarch64_source = "probe:other-aarch64"
+
+[[layouts]]
+name = "fixture"
+field = "data"
+x86_64_source = "probe:sentinel-fixture-x86_64"
+x86_64_offset = 4
+x86_64_stride = 12
+x86_64_align = 4
+aarch64_source = "probe:sentinel-fixture-aarch64"
+aarch64_offset = 8
+aarch64_stride = 16
+aarch64_align = 8
+"#;
+        let baseline = live + sample;
+        regs.linux_abi.clone_from(&baseline);
+        let edges = live_scaffold_edges();
+        check_registry_texts(&regs.as_texts(), &[], &edges).expect("sourced per-ISA facts");
+        use RegistryReason::{DuplicateId, ParseError, UnsupportedAbiSource, UnsupportedSchema};
+        for (from, to, reason) in [
+            ("refused:ENOENT", "supported", ParseError),
+            (
+                "[paths.status]",
+                "[paths.status]\naarch64_offset = 1",
+                UnsupportedSchema,
+            ),
+            ("aarch64_value = 1", "aarch64_value = true", ParseError),
+            (
+                "probe:read-x86_64",
+                "probe:graft-v1-x86_64",
+                UnsupportedAbiSource,
+            ),
+            ("aarch64_nr = 172", "", UnsupportedAbiSource),
+            (
+                "x86_64_nr = 0\n",
+                "x86_64_nr = 90003\n",
+                UnsupportedAbiSource,
+            ),
+            (
+                "name = \"read\"",
+                "name = \"unobserved\"",
+                UnsupportedAbiSource,
+            ),
+            (
+                "probe:graft-v1-aarch64",
+                "probe:other-aarch64",
+                UnsupportedAbiSource,
+            ),
+            ("aarch64_nr = 90002", "", ParseError),
+            ("x86_64_nr = 90002", "x86_64_nr = 90001", DuplicateId),
+            (
+                "status = \"absent\"",
+                "status = \"absent\"\ntier = 0",
+                ParseError,
+            ),
+            ("handler = \"fixture::read\"", "", ParseError),
+            (
+                "aarch64_probe = \"probe:read-aarch64\"",
+                "",
+                UnsupportedAbiSource,
+            ),
+            ("read-aarch64", "read-x86_64", UnsupportedAbiSource),
+            (
+                "sentinel-fixture-x86_64",
+                "sentinel-fixture-aarch64",
+                UnsupportedAbiSource,
+            ),
+            ("aarch64_offset = 8", "aarch64_offset = 16", ParseError),
+        ] {
+            regs.linux_abi = baseline.replacen(from, to, 1);
+            assert_ne!(regs.linux_abi, baseline, "mutation missed {from}");
+            let err = check_registry_texts(&regs.as_texts(), &[], &edges).unwrap_err();
+            assert_eq!(err.group, RegistryGroup::LinuxAbi, "{from}");
+            assert_eq!(err.reason, reason, "{from}");
+        }
+        regs.linux_abi = baseline;
+        regs.linux_observations = regs
+            .linux_observations
+            .replacen("\"getpid\"", "\"getppid\"", 1);
+        let err = check_registry_texts(&regs.as_texts(), &[], &edges).unwrap_err();
+        assert_eq!(err.group, RegistryGroup::LinuxAbi);
+        assert_eq!(err.key, "reference");
+        assert_eq!(err.reason, ParseError);
+    }
+
+    #[test]
     fn g0_registry_rejects_changed_bindings_and_undeclared_facts() {
         for (old, new, expected) in [
             ("NUC.01", "NUC.02", RegistryReason::WrongOwner),
@@ -622,8 +734,9 @@ mod gov02_tests {
         let err = check_registry_texts(&regs.as_texts(), &[], &live_scaffold_edges()).unwrap_err();
         assert_eq!(err.key, "flags:aarch64");
         assert_eq!(err.reason, RegistryReason::MissingAbiSource);
-        regs.linux_abi
-            .push_str("aarch64_source = \"probe:flag\"\nx86_64_value = 1\naarch64_value = 1\n");
+        regs.linux_abi.push_str(
+            "aarch64_source = \"probe:flag-aarch64\"\nx86_64_value = 1\naarch64_value = 1\n",
+        );
         check_registry_texts(&regs.as_texts(), &[], &live_scaffold_edges()).expect("sourced flag");
         regs.linux_abi
             .push_str("\n[[unknown]]\nname = \"unreviewed\"\n");

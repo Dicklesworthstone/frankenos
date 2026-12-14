@@ -424,6 +424,14 @@ fn run() -> ExitCode {
         Ok(s) => s,
         Err(code) => return code,
     };
+    let linux_observations = match read_registry(
+        &root,
+        "linux_abi_observations.json",
+        RegistryGroup::LinuxAbi,
+    ) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
 
     let Some(edges) = edges_path
         .as_deref()
@@ -548,6 +556,7 @@ fn run() -> ExitCode {
         unsafe_ledger: &unsafe_ledger,
         proof_manifest: &proof_manifest,
         linux_abi: &linux_abi,
+        linux_observations: &linux_observations,
     };
 
     match check_registry_texts(&texts, &sites, &edges) {

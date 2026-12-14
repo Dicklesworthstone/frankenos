@@ -1,5 +1,6 @@
-# GFT.01 probe definitions only. A source is not an execution receipt.
+# GFT.01 Linux observations and published access modes. No Graft execution credit.
 schema = 1
+reference = "graft-v1"
 
 [paths.status]
 tier = 0
@@ -28,3 +29,206 @@ missing_path = "absent:ENOENT"
 hidden_device = "/dev/kvm"
 hidden_tier = 4
 hidden_result = "refused:ENOENT"
+
+# open(2), NOTES, File access mode. These values encode a single field.
+[[flags]]
+group = "open"
+name = "O_RDONLY"
+x86_64_value = 0
+x86_64_source = "https://man7.org/linux/man-pages/man2/open.2.html#NOTES"
+aarch64_value = 0
+aarch64_source = "https://man7.org/linux/man-pages/man2/open.2.html#NOTES"
+
+[[flags]]
+group = "open"
+name = "O_WRONLY"
+x86_64_value = 1
+x86_64_source = "https://man7.org/linux/man-pages/man2/open.2.html#NOTES"
+aarch64_value = 1
+aarch64_source = "https://man7.org/linux/man-pages/man2/open.2.html#NOTES"
+
+[[flags]]
+group = "open"
+name = "O_RDWR"
+x86_64_value = 2
+x86_64_source = "https://man7.org/linux/man-pages/man2/open.2.html#NOTES"
+aarch64_value = 2
+aarch64_source = "https://man7.org/linux/man-pages/man2/open.2.html#NOTES"
+
+# Number facts only. scripts/probe_linux_abi.py produced the paired observations
+# in linux_abi_observations.json. No tier or handler until Graft supports a call.
+[[syscalls]]
+name = "getpid"
+status = "absent"
+x86_64_nr = 39
+x86_64_source = "probe:graft-v1-x86_64"
+aarch64_nr = 172
+aarch64_source = "probe:graft-v1-aarch64"
+
+[[syscalls]]
+name = "getppid"
+status = "absent"
+x86_64_nr = 110
+x86_64_source = "probe:graft-v1-x86_64"
+aarch64_nr = 173
+aarch64_source = "probe:graft-v1-aarch64"
+
+[[syscalls]]
+name = "getuid"
+status = "absent"
+x86_64_nr = 102
+x86_64_source = "probe:graft-v1-x86_64"
+aarch64_nr = 174
+aarch64_source = "probe:graft-v1-aarch64"
+
+[[syscalls]]
+name = "getgid"
+status = "absent"
+x86_64_nr = 104
+x86_64_source = "probe:graft-v1-x86_64"
+aarch64_nr = 176
+aarch64_source = "probe:graft-v1-aarch64"
+
+[[syscalls]]
+name = "geteuid"
+status = "absent"
+x86_64_nr = 107
+x86_64_source = "probe:graft-v1-x86_64"
+aarch64_nr = 175
+aarch64_source = "probe:graft-v1-aarch64"
+
+[[syscalls]]
+name = "getegid"
+status = "absent"
+x86_64_nr = 108
+x86_64_source = "probe:graft-v1-x86_64"
+aarch64_nr = 177
+aarch64_source = "probe:graft-v1-aarch64"
+
+[[syscalls]]
+name = "uname"
+status = "absent"
+x86_64_nr = 63
+x86_64_source = "probe:graft-v1-x86_64"
+aarch64_nr = 160
+aarch64_source = "probe:graft-v1-aarch64"
+
+[[syscalls]]
+name = "getcwd"
+status = "absent"
+x86_64_nr = 79
+x86_64_source = "probe:graft-v1-x86_64"
+aarch64_nr = 17
+aarch64_source = "probe:graft-v1-aarch64"
+
+[[syscalls]]
+name = "memfd_create"
+status = "absent"
+x86_64_nr = 319
+x86_64_source = "probe:graft-v1-x86_64"
+aarch64_nr = 279
+aarch64_source = "probe:graft-v1-aarch64"
+
+[[syscalls]]
+name = "write"
+status = "absent"
+x86_64_nr = 1
+x86_64_source = "probe:graft-v1-x86_64"
+aarch64_nr = 64
+aarch64_source = "probe:graft-v1-aarch64"
+
+[[syscalls]]
+name = "pwrite64"
+status = "absent"
+x86_64_nr = 18
+x86_64_source = "probe:graft-v1-x86_64"
+aarch64_nr = 68
+aarch64_source = "probe:graft-v1-aarch64"
+
+[[syscalls]]
+name = "pread64"
+status = "absent"
+x86_64_nr = 17
+x86_64_source = "probe:graft-v1-x86_64"
+aarch64_nr = 67
+aarch64_source = "probe:graft-v1-aarch64"
+
+[[syscalls]]
+name = "lseek"
+status = "absent"
+x86_64_nr = 8
+x86_64_source = "probe:graft-v1-x86_64"
+aarch64_nr = 62
+aarch64_source = "probe:graft-v1-aarch64"
+
+[[syscalls]]
+name = "read"
+status = "absent"
+x86_64_nr = 0
+x86_64_source = "probe:graft-v1-x86_64"
+aarch64_nr = 63
+aarch64_source = "probe:graft-v1-aarch64"
+
+[[syscalls]]
+name = "ftruncate"
+status = "absent"
+x86_64_nr = 77
+x86_64_source = "probe:graft-v1-x86_64"
+aarch64_nr = 46
+aarch64_source = "probe:graft-v1-aarch64"
+
+[[syscalls]]
+name = "fsync"
+status = "absent"
+x86_64_nr = 74
+x86_64_source = "probe:graft-v1-x86_64"
+aarch64_nr = 82
+aarch64_source = "probe:graft-v1-aarch64"
+
+[[syscalls]]
+name = "fdatasync"
+status = "absent"
+x86_64_nr = 75
+x86_64_source = "probe:graft-v1-x86_64"
+aarch64_nr = 83
+aarch64_source = "probe:graft-v1-aarch64"
+
+[[syscalls]]
+name = "openat"
+status = "absent"
+x86_64_nr = 257
+x86_64_source = "probe:graft-v1-x86_64"
+aarch64_nr = 56
+aarch64_source = "probe:graft-v1-aarch64"
+
+[[syscalls]]
+name = "close"
+status = "absent"
+x86_64_nr = 3
+x86_64_source = "probe:graft-v1-x86_64"
+aarch64_nr = 57
+aarch64_source = "probe:graft-v1-aarch64"
+
+[[syscalls]]
+name = "pipe2"
+status = "absent"
+x86_64_nr = 293
+x86_64_source = "probe:graft-v1-x86_64"
+aarch64_nr = 59
+aarch64_source = "probe:graft-v1-aarch64"
+
+[[syscalls]]
+name = "writev"
+status = "absent"
+x86_64_nr = 20
+x86_64_source = "probe:graft-v1-x86_64"
+aarch64_nr = 66
+aarch64_source = "probe:graft-v1-aarch64"
+
+[[syscalls]]
+name = "readv"
+status = "absent"
+x86_64_nr = 19
+x86_64_source = "probe:graft-v1-x86_64"
+aarch64_nr = 65
+aarch64_source = "probe:graft-v1-aarch64"

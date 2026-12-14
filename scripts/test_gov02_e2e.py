@@ -25,6 +25,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import uuid
 
 
@@ -35,6 +36,7 @@ REGISTRIES = (
     "unsafe_ledger.toml",
     "proof_manifest.toml",
     "linux_abi.toml",
+    "linux_abi_observations.json",
 )
 
 # Frozen case inventory: case_id -> (expected_exit, required diagnostic fields)
@@ -53,7 +55,7 @@ CASES = {
     "wct-swapped": (1, ("group=Invariants", "row=3", "key=FOS-INV-03", "reason=WrongChecker")),
     "wct-promoted": (1, ("group=Invariants", "row=2", "key=FOS-INV-02", "reason=EmbeddingMismatch")),
     "wct-wrong-probe": (1, ("group=LinuxAbi", "key=status:x86_64", "reason=UnsupportedAbiSource")),
-    "wct-unsupported-fact": (1, ("group=LinuxAbi", "reason=MissingAbiSource")),
+    "wct-unsupported-fact": (1, ("group=LinuxAbi", "row=4", "key=flags:x86_64", "reason=MissingAbiSource")),
     "fn3-unreviewed-boundary": (1, ("group=UnsafeCrates", "reason=ForbiddenAllowlistEntry")),
     "fn3-sibling-admission": (1, ("group=UnsafeCrates", "reason=ForbiddenAllowlistEntry")),
     "7nn-removed-model-link": (1, ("group=ProofManifest", "key=M1:FOS-INV-06", "reason=MissingInvariantRef")),
@@ -258,15 +260,19 @@ no_claim = "Does not verify hardware TLB shootdown timing"
 
 def compile_fixture(case_dir: Path, compile_dir: Path) -> bool:
     """Compile the admitted boundary library fixture with rustc outside case_dir."""
-    rustc = os.environ.get("RUSTC") or shutil.which("rustc")
-    if not rustc:
+    if not shutil.which("rustup"):
         return False
+    with (ROOT / "rust-toolchain.toml").open("rb") as pin:
+        channel = tomllib.load(pin)["toolchain"]["channel"]
     src = case_dir / "crates/frame/fos-frame-mm/src/lib.rs"
     compile_dir.mkdir(parents=True, exist_ok=True)
     out_rlib = compile_dir / "libfos_frame_mm.rlib"
     proc = subprocess.run(
         [
-            rustc,
+            "rustup",
+            "run",
+            channel,
+            "rustc",
             "--edition=2024",
             "--crate-type=lib",
             "--crate-name=fos_frame_mm",
@@ -274,6 +280,7 @@ def compile_fixture(case_dir: Path, compile_dir: Path) -> bool:
             str(out_rlib),
             str(src),
         ],
+        cwd=ROOT,
         capture_output=True,
         text=True,
         timeout=60,

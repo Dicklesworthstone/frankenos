@@ -18,11 +18,15 @@ establish source provenance beyond clean-room rules, run MIR macro-expansion
 checks (`GOV.09`), exercise a checker or grant proof credit (`LAB.10`).
 
 The `registry-check` binary reads the five active registries under `--root`,
+the paired Linux traces in `registries/linux_abi_observations.json`,
 a nonempty `--edges-tsv`, and at least one of `--unsafe-sites-tsv` or
 `--scan-targets-tsv`. The latter supplies explicit Cargo target tuples from
 `cargo metadata`. The source scan is lexical and cannot qualify expanded code.
 The CLI exits `0` on pass, `1` on a failed rule and
 `2` on missing or unreadable inputs.
+The number check binds every observed event to its architecture, source
+and named row, including repeated calls. An observation supplies no proof
+that Graft has a handler.
 
 The optional REL.02 check requires both `--expected-commit` and
 `--gate-lanes-tsv` with tab-separated lane, verdict, embedding and commit.

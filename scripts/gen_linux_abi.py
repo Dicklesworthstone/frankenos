@@ -13,16 +13,23 @@ Exit codes:
 """
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
 import sys
 import tomllib
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import probe_linux_abi as probe
+
 
 ARCHES = ("x86_64", "aarch64")
+OBSERVATIONS = Path(__file__).resolve().parents[1] / "registries/linux_abi_observations.json"
 PROC_SOURCE = "crates/tools/registry-check/tests/graft.rs#proc_"
 PROC_TIERS = {"status": 0, "limits": 1, "statm": 2, "uid_map": 3}
+GRAFT_POLICY = dict(unknown_after_filter="absent:ENOSYS", missing_path="absent:ENOENT",
+                    hidden_device="/dev/kvm", hidden_tier=4, hidden_result="refused:ENOENT")
 FORBIDDEN_SOURCE_FRAGMENTS = (
     "linux/",
     "include/uapi",
@@ -43,14 +50,6 @@ PERMITTED_SOURCE_PREFIXES = (
     "libc-doc:",
     "conformance:",
     "probe:",
-)
-LAYOUT_PERMITTED_PREFIXES = (
-    "probe:",
-    "sysv-abi:",
-    "arch-abi:",
-    "posix:",
-    "https://man7.org/linux/man-pages/",
-    "man:",
 )
 IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 VALID_STATUSES = ("implemented", "partial", "refused", "absent")
@@ -78,17 +77,33 @@ def is_permitted_source(source: object, *, is_layout: bool = False) -> bool:
         return False
     if source.startswith(PROC_SOURCE):
         return not is_layout and source[len(PROC_SOURCE):] in PROC_TIERS
-    prefixes = LAYOUT_PERMITTED_PREFIXES if is_layout else PERMITTED_SOURCE_PREFIXES
-    for prefix in prefixes:
+    if is_layout and not source.startswith("probe:sentinel-"):
+        return False
+    for prefix in PERMITTED_SOURCE_PREFIXES:
         if source.startswith(prefix):
             suffix = source[len(prefix):].lower()
             return bool(suffix.strip()) and not any(bad in suffix for bad in FORBIDDEN_SOURCE_FRAGMENTS)
     return False
 
 
+def names_probe(source: object, target: str) -> bool:
+    if not isinstance(source, str) or not source.startswith("probe:") or not is_permitted_source(source):
+        return False
+    parts = source.removeprefix("probe:").split("-")
+    return len(parts) > 1 and all(parts) and [p for p in parts if p in ARCHES] == [target]
+
+
+def fact_source(row: dict, target: str, key: str, *, layout: bool = False) -> str:
+    src = row.get(f"{target}_source")
+    if not isinstance(src, str) or not src.strip():
+        raise ValidationError(target, key, "MissingAbiSource")
+    if (not is_permitted_source(src, is_layout=layout) or src.startswith(PROC_SOURCE)
+            or (src.startswith("probe:") and not names_probe(src, target))):
+        raise ValidationError(target, key, "UnsupportedAbiSource")
+    return src
+
+
 def check_agents_procedure(agents_path: Path) -> None:
-    if not agents_path.is_file():
-        raise FileNotFoundError(str(agents_path))
     text = agents_path.read_text(encoding="utf-8")
     for marker in AGENTS_REQUIRED_MARKERS:
         if marker not in text:
@@ -112,11 +127,33 @@ def rust_str(value: str) -> str:
     return f'"{escaped}"'
 
 
+def unique_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate observation key")
+    return result
+
+
+def reference_numbers(target: str) -> dict[str, int]:
+    """Resolve a reviewed observation independently of the input TOML."""
+    try:
+        observations = json.loads(OBSERVATIONS.read_bytes(), object_pairs_hook=unique_object)
+        row = observations[target]
+        if (set(observations) != set(ARCHES) or len(row) != 5
+                or row["isa"] != target or row["embedding"] != "Hosted"
+                or row["source"] != f"probe:graft-v1-{target}"
+                or row["observer_sha256"] != hashlib.sha256(Path(probe.__file__).read_bytes()).hexdigest()):
+            raise ValueError("wrong observation")
+        return probe.numbers(row["events"])
+    except (ValueError, KeyError, TypeError) as error:
+        raise ValidationError(target, "reference", "InvalidObservation") from error
+
+
 def validate_and_extract(data: dict, target: str) -> dict:
     if target not in ARCHES:
         raise ValidationError(target, "target", "UnsupportedTarget")
 
-    allowed_top = {"schema", "paths", "policy", "syscalls", "flags", "layouts"}
+    allowed_top = {"schema", "reference", "paths", "policy", "syscalls", "flags", "layouts"}
     extra_top = set(data) - allowed_top
     if extra_top:
         raise ValidationError(target, sorted(extra_top)[0], "UnsupportedSection")
@@ -128,23 +165,20 @@ def validate_and_extract(data: dict, target: str) -> dict:
     policy = data.get("policy")
     if not isinstance(policy, dict):
         raise ValidationError(target, "policy", "MissingPolicy")
-    req_policy_str = ("unknown_after_filter", "missing_path", "hidden_device", "hidden_result")
-    for key in req_policy_str:
-        val = policy.get(key)
-        if not isinstance(val, str) or not val.strip():
+    for key, expected in GRAFT_POLICY.items():
+        if type(policy.get(key)) is not type(expected) or policy[key] != expected:
             raise ValidationError(target, f"policy.{key}", "InvalidPolicy")
-    hidden_tier = policy.get("hidden_tier")
-    if type(hidden_tier) is not int or not (0 <= hidden_tier <= 4):
-        raise ValidationError(target, "policy.hidden_tier", "InvalidPolicy")
+    if policy.keys() != GRAFT_POLICY.keys():
+        raise ValidationError(target, "policy", "InvalidPolicy")
 
     # 2. Synthetic /proc paths (required)
     paths = data.get("paths")
-    if not isinstance(paths, dict) or not paths:
+    if not isinstance(paths, dict) or not PROC_TIERS.keys() <= paths.keys():
         raise ValidationError(target, "paths", "MissingPaths")
     path_rows: list[tuple[str, int, str]] = []
     for name in sorted(paths):
         row = paths[name]
-        if not isinstance(row, dict) or not IDENT_RE.fullmatch(name):
+        if not isinstance(row, dict) or set(row) - {"tier", *ARCHES}:
             raise ValidationError(target, f"paths.{name}", "InvalidRow")
         tier = row.get("tier")
         if type(tier) is not int or PROC_TIERS.get(name) != tier:
@@ -157,9 +191,12 @@ def validate_and_extract(data: dict, target: str) -> dict:
         path_rows.append((name, tier, src.strip()))
 
     # 3. Optional syscalls table
-    syscall_rows: list[tuple[str, int, str, int | None, str, str]] = []
+    syscall_rows: list[tuple[str, int | None, str, int | None, str, str, str]] = []
     seen_syscalls: set[str] = set()
     seen_numbers: set[int] = set()
+    if "reference" in data and data["reference"] != "graft-v1":
+        raise ValidationError(target, "reference", "UnknownReference")
+    required = reference_numbers(target) if "reference" in data else {}
     for idx, row in enumerate(data.get("syscalls", []), 1):
         if not isinstance(row, dict):
             raise ValidationError(target, f"syscalls[{idx}]", "InvalidRow")
@@ -169,18 +206,26 @@ def validate_and_extract(data: dict, target: str) -> dict:
         if name in seen_syscalls:
             raise ValidationError(target, f"syscalls.{name}", "DuplicateSyscall")
         seen_syscalls.add(name)
-        tier = row.get("tier")
-        if type(tier) is not int or not (0 <= tier <= 4):
-            raise ValidationError(target, f"syscalls.{name}", "InvalidTier")
         status = row.get("status")
         if status not in VALID_STATUSES:
             raise ValidationError(target, f"syscalls.{name}", "InvalidStatus")
-        src = row.get(f"{target}_source")
-        if not isinstance(src, str) or not src.strip():
-            raise ValidationError(target, f"syscalls.{name}", "MissingAbiSource")
-        if not is_permitted_source(src) or src.startswith(PROC_SOURCE):
-            raise ValidationError(target, f"syscalls.{name}", "UnsupportedAbiSource")
+        tier = row.get("tier")
+        if status == "absent":
+            if "tier" in row:
+                raise ValidationError(target, f"syscalls.{name}", "InvalidTier")
+        elif type(tier) is not int or not 0 <= tier <= 4 or (tier == 4 and status != "refused"):
+            raise ValidationError(target, f"syscalls.{name}", "InvalidTier")
+        src = fact_source(row, target, f"syscalls.{name}")
         nr = row.get(f"{target}_nr")
+        if name in required:
+            if src != f"probe:graft-v1-{target}":
+                raise ValidationError(target, f"syscalls.{name}", "WrongObservation")
+            if nr is None:
+                raise ValidationError(target, f"syscalls.{name}", "MissingSyscallNumber")
+            if nr != required[name]:
+                raise ValidationError(target, f"syscalls.{name}", "WrongSyscallNumber")
+        elif src.startswith("probe:graft-v1-"):
+            raise ValidationError(target, f"syscalls.{name}", "WrongObservation")
         if nr is not None:
             if type(nr) is not int or not 0 <= nr < 2**64:
                 raise ValidationError(target, f"syscalls.{name}", "InvalidSyscallNumber")
@@ -190,11 +235,20 @@ def validate_and_extract(data: dict, target: str) -> dict:
         elif status != "absent":
             raise ValidationError(target, f"syscalls.{name}", "MissingSyscallNumber")
         handler = row.get("handler", "")
-        if not isinstance(handler, str):
+        if not isinstance(handler, str) or (handler and not all(IDENT_RE.fullmatch(p) for p in handler.split("::"))):
             raise ValidationError(target, f"syscalls.{name}", "InvalidHandler")
-        if status == "implemented" and not handler.strip():
+        if status == "implemented" and not handler:
             raise ValidationError(target, f"syscalls.{name}", "MissingHandler")
-        syscall_rows.append((name, tier, status, nr, handler.strip(), src.strip()))
+        probe = row.get(f"{target}_probe", "")
+        if status == "implemented" and not probe:
+            raise ValidationError(target, f"syscalls.{name}", "MissingProbe")
+        if f"{target}_probe" in row and (not names_probe(probe, target) or probe.startswith("probe:graft-v1-")):
+            raise ValidationError(target, f"syscalls.{name}", "UnsupportedAbiSource")
+        syscall_rows.append((name, tier, status, nr, handler, src, probe))
+
+    for name in required:
+        if name not in seen_syscalls:
+            raise ValidationError(target, f"syscalls.{name}", "MissingSyscall")
 
     # 4. Optional flags table
     flag_rows: list[tuple[str, str, int, str]] = []
@@ -210,11 +264,9 @@ def validate_and_extract(data: dict, target: str) -> dict:
         if key in seen_flags:
             raise ValidationError(target, f"flags.{group}.{name}", "DuplicateFlag")
         seen_flags.add(key)
-        src = row.get(f"{target}_source")
-        if not isinstance(src, str) or not src.strip():
-            raise ValidationError(target, f"flags.{group}.{name}", "MissingAbiSource")
-        if not is_permitted_source(src) or src.startswith(PROC_SOURCE):
-            raise ValidationError(target, f"flags.{group}.{name}", "UnsupportedAbiSource")
+        src = fact_source(row, target, f"flags.{group}.{name}")
+        if src.startswith("probe:graft-v1-"):
+            raise ValidationError(target, f"flags.{group}.{name}", "WrongObservation")
         val = row.get(f"{target}_value")
         if type(val) is not int or not 0 <= val < 2**64:
             raise ValidationError(target, f"flags.{group}.{name}", "InvalidFlagValue")
@@ -223,6 +275,7 @@ def validate_and_extract(data: dict, target: str) -> dict:
     # 5. Optional layouts table (sentinel-buffer probe provenance enforced per §32.7 rule 5)
     layout_rows: list[tuple[str, str, int, int, int, str]] = []
     seen_layouts: set[tuple[str, str]] = set()
+    records: dict[str, tuple[int, int]] = {}
     for idx, row in enumerate(data.get("layouts", []), 1):
         if not isinstance(row, dict):
             raise ValidationError(target, f"layouts[{idx}]", "InvalidRow")
@@ -234,11 +287,7 @@ def validate_and_extract(data: dict, target: str) -> dict:
         if key in seen_layouts:
             raise ValidationError(target, f"layouts.{name}.{field}", "DuplicateLayoutField")
         seen_layouts.add(key)
-        src = row.get(f"{target}_source")
-        if not isinstance(src, str) or not src.strip():
-            raise ValidationError(target, f"layouts.{name}.{field}", "MissingAbiSource")
-        if not is_permitted_source(src, is_layout=True):
-            raise ValidationError(target, f"layouts.{name}.{field}", "UnsupportedAbiSource")
+        src = fact_source(row, target, f"layouts.{name}.{field}", layout=True)
         offset = row.get(f"{target}_offset")
         stride = row.get(f"{target}_stride")
         align = row.get(f"{target}_align")
@@ -250,13 +299,15 @@ def validate_and_extract(data: dict, target: str) -> dict:
             or type(align) is not int
             or not 0 < align < 2**64
             or align & (align - 1)
+            or stride % align
             or offset >= stride
+            or records.setdefault(name, (stride, align)) != (stride, align)
         ):
             raise ValidationError(target, f"layouts.{name}.{field}", "InvalidLayoutMetrics")
         layout_rows.append((name, field, offset, stride, align, src.strip()))
 
     # Distinct case-sensitive keys may collapse to the same Rust constant.
-    symbols = [f"SYS_{name.upper()}" for name, _, _, nr, _, _ in syscall_rows if nr is not None]
+    symbols = [f"SYS_{name.upper()}" for name, _, _, nr, *_ in syscall_rows if nr is not None]
     symbols += [f"FLAG_{group.upper()}_{name.upper()}" for group, name, _, _ in flag_rows]
     symbols += [f"LAYOUT_{name.upper()}_{field.upper()}" for name, field, *_ in layout_rows]
     if len(symbols) != len(set(symbols)):
@@ -309,26 +360,41 @@ def render_rust_module(extracted: dict, registry_sha256: str) -> str:
             "#[derive(Clone, Copy, Debug, Eq, PartialEq)]",
             "pub struct SyscallEntry {",
             "    pub name: &'static str,",
-            "    pub tier: u8,",
+            "    pub tier: Option<u8>,",
             "    pub status: &'static str,",
             "    pub number: Option<u64>,",
             "    pub handler: &'static str,",
+            "    pub probe: Option<&'static str>,",
             "    pub source: &'static str,",
             "}",
             "",
             "pub const SYSCALLS: &[SyscallEntry] = &[",
         ]
     )
-    for name, tier, status, nr, handler, src in extracted["syscalls"]:
+    for name, tier, status, nr, handler, src, probe in extracted["syscalls"]:
         nr_expr = f"Some({nr})" if nr is not None else "None"
+        tier_expr = f"Some({tier})" if tier is not None else "None"
+        probe_expr = f"Some({rust_str(probe)})" if probe else "None"
         lines.append(
-            f"    SyscallEntry {{ name: {rust_str(name)}, tier: {tier}, status: {rust_str(status)}, "
-            f"number: {nr_expr}, handler: {rust_str(handler)}, source: {rust_str(src)} }},"
+            f"    SyscallEntry {{ name: {rust_str(name)}, tier: {tier_expr}, status: {rust_str(status)}, "
+            f"number: {nr_expr}, handler: {rust_str(handler)}, probe: {probe_expr}, source: {rust_str(src)} }},"
         )
     lines.append("];")
-    for name, _, _, nr, _, _ in extracted["syscalls"]:
+    arms = []
+    for index, (name, _, _, nr, *_) in enumerate(extracted["syscalls"]):
         if nr is not None:
             lines.append(f"pub const SYS_{name.upper()}: u64 = {nr};")
+            arms.append(f"        SYS_{name.upper()} => SYSCALLS.get({index}),")
+    lines.extend([
+        "",
+        "/// Raw filters must allow the request before lookup. None means unregistered.",
+        "pub fn lookup_after_filter(number: u64) -> Option<&'static SyscallEntry> {",
+        "    match number {",
+        *arms,
+        "        _ => None,",
+        "    }",
+        "}",
+    ])
 
     lines.extend(
         [
@@ -406,8 +472,11 @@ def main() -> int:
         for target in targets:
             extracted = validate_and_extract(data, target)
             rendered.append((target, render_rust_module(extracted, digest), extracted))
-    except FileNotFoundError:
-        print("gen-linux-abi status=unavailable target=all row=AGENTS.md reason=MissingFile", file=sys.stderr)
+    except OSError as error:
+        row = "AGENTS.md" if error.filename == str(args.check_agents) else "registry"
+        if error.filename == str(OBSERVATIONS):
+            row = "reference"
+        print(f"gen-linux-abi status=unavailable target=all row={row} reason=MissingFile", file=sys.stderr)
         return 2
     except ValidationError as exc:
         print(f"gen-linux-abi status=failed {exc}", file=sys.stderr)
