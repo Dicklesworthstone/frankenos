@@ -18,6 +18,104 @@ fn replay_at(tree: &str, args: &[&str], record: &[u8]) -> std::process::Output {
     child.wait_with_output().unwrap()
 }
 
+fn copy_replay_checks_access_history_and_the_minimal_witness() {
+    let record = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_fos-lab"))
+            .env("FOS_SOURCE_TREE", "unbound")
+            .arg("copy")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let trace = record();
+    assert_eq!(trace, record());
+    assert!(trace.starts_with("copy-v1 Simulated tree=unbound initial=4 limit=8 replacement=32\n"));
+    assert!(trace.ends_with("end cases=8 turns=30 accesses=24\n"));
+    let cases: Vec<_> = trace
+        .lines()
+        .filter(|line| line.starts_with("case="))
+        .collect();
+    assert_eq!(
+        cases,
+        [
+            "case=DoubleFetch seed=0 writer=0 schedule=10",
+            "case=DoubleFetch seed=3 writer=3 schedule=00010",
+            "case=DoubleFetch seed=6 writer=2 schedule=00100",
+            "case=DoubleFetch seed=10 writer=1 schedule=01000",
+            "case=DoubleFetch seed=17 writer=4 schedule=00001",
+            "case=Snapshot seed=0 writer=1 schedule=010",
+            "case=Snapshot seed=1 writer=2 schedule=001",
+            "case=Snapshot seed=3 writer=0 schedule=10",
+        ]
+    );
+    assert_eq!(
+        trace
+            .matches("result=Err(LengthExceedsBound { observed_len: 32, max_len: 8 })")
+            .count(),
+        2
+    );
+    assert_eq!(trace.matches("result=Ok(4)").count(), 5);
+    assert_eq!(trace.matches("result=Ok(32)").count(), 1);
+    assert_eq!(trace.matches("double-fetch").count(), 1);
+    assert!(trace.contains(
+        "access=0 cpu=0 object=9 incarnation=1 start=0 len=4 Read Acquire\n\
+         access=1 cpu=1 object=9 incarnation=1 start=0 len=1 Write Release\n\
+         access=2 cpu=0 object=9 incarnation=1 start=0 len=4 Read Acquire\n\
+         access=3 cpu=0 object=9 incarnation=1 start=4 len=32 Read Acquire\n\
+         double-fetch steps=0,1,2 reproduced=true\nresult=Ok(32)\n"
+    ));
+    assert_eq!(trace.matches("len=12 Read Acquire").count(), 3);
+    assert!(!trace.contains("good"));
+    let replay = replay_process(&["copy"], trace.as_bytes());
+    assert!(replay.status.success(), "{:?}", replay.stderr);
+    assert_eq!(
+        replay.stdout,
+        b"Simulated campaign replayed byte for byte\n"
+    );
+
+    let lines: Vec<_> = trace.split_inclusive('\n').collect();
+    let reject = |candidate: String, first: usize| {
+        assert_ne!(candidate, trace);
+        let output = replay_process(&["copy"], candidate.as_bytes());
+        assert!(!output.status.success() && output.stdout.is_empty());
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            error.contains(&format!("diverged at line {first}")),
+            "{error}"
+        );
+    };
+    for (before, after) in [
+        ("tree=unbound", "tree=other"),
+        ("seed=10", "seed=11"),
+        ("schedule=01000", "schedule=00100"),
+        ("object=9", "object=8"),
+        ("incarnation=1", "incarnation=2"),
+        ("len=32", "len=4"),
+        ("Read Acquire", "Read Relaxed"),
+        ("steps=0,1,2", "steps=0,2,1"),
+        ("result=Ok(32)", "result=Ok(4)"),
+    ] {
+        let first = lines.iter().position(|s| s.contains(before)).unwrap() + 1;
+        reject(trace.replacen(before, after, 1), first);
+    }
+    let i = lines
+        .iter()
+        .position(|s| s.starts_with("access=2 "))
+        .unwrap();
+    let mut dropped = lines.clone();
+    dropped.remove(i);
+    reject(dropped.concat(), i + 1);
+    let mut duplicated = lines.clone();
+    duplicated.insert(i, lines[i]);
+    reject(duplicated.concat(), i + 2);
+    let mut reordered = lines.clone();
+    reordered.swap(i, i + 1);
+    reject(reordered.concat(), i + 1);
+    reject(lines[..lines.len() - 1].concat(), lines.len());
+    reject(format!("{trace}\n"), lines.len() + 1);
+}
+
 fn unified_replay_binds_the_tied_wakes_and_the_actual_storage_result() {
     let record = || {
         let output = Command::new(env!("CARGO_BIN_EXE_fos-lab"))
@@ -909,4 +1007,5 @@ fn pipe_real_driver_output_into_a_separate_replayer() {
         b"Simulated campaign replayed byte for byte\n"
     );
     unified_replay_binds_the_tied_wakes_and_the_actual_storage_result();
+    copy_replay_checks_access_history_and_the_minimal_witness();
 }

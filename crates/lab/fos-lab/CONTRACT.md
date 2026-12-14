@@ -7,6 +7,15 @@ Replay checks the choices against their seed before dispatch, then compares each
 observed tick, runnable mask and boundary through the end of the input. This is
 cooperative Simulated evidence only.
 
+Run `fos-lab copy | spark-replay copy` with the same tree label. The
+`copy-v1` profile schedules the hostile length write on a second virtual
+CPU. Of eight placements only `DoubleFetch` seed 10 may exceed the limit.
+Replay its three conflicting accesses from fresh bytes and check the two
+observed lengths. The fixed two-actor reduction compares private read
+histories and final bytes per object incarnation. It assumes sequential
+consistency and fixed accesses. The live copy runs all placements, including
+the early refusal, without using that assumption to prune a branch.
+
 This safe development tool runs the [seam campaign](../../../docs/spec/seam.md) using fos-reference and a simulated clock. The host operator owns its memory and CPU. The only I/O of the command binaries is reading a replay on stdin and writing results or errors to stdout or stderr. No OS authority or external effects are modeled beyond the simulated account.
 
 The cooperative CPU executor runs trusted callbacks on scoped host threads. Its channels carry the execution token, virtual time and turn completion. All modeled waits yield to the executor. No callback may wait for a physical peer, retain the execution token indefinitely or use a host clock for a decision. Invalid scripts stop the run and release parked workers.

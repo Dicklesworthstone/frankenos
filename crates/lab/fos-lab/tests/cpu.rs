@@ -654,8 +654,192 @@ fn irq_nested_yield_site_saves_state_delivers_deferred_and_catches_reentrant_loc
     );
 }
 
+fn check_copy_boundaries() {
+    use fos_lab::cpu::dpor::{
+        AccessMode, ConflictRecord, OrderingKind, SharedUserBuffer, conflicts, copy_snapshot_once,
+        find_double_fetch,
+    };
+    let read = ConflictRecord {
+        step: 0,
+        actor: 0,
+        object: 7,
+        incarnation: 2,
+        start: u64::MAX,
+        len: 1,
+        mode: AccessMode::Read,
+        ordering: OrderingKind::Relaxed,
+    };
+    let write = ConflictRecord {
+        step: 1,
+        actor: 1,
+        mode: AccessMode::Write,
+        ..read
+    };
+    let refetch = ConflictRecord { step: 2, ..read };
+    let wide = ConflictRecord {
+        start: 0,
+        len: 4,
+        ..read
+    };
+    let empty = ConflictRecord {
+        start: 2,
+        len: 0,
+        ..write
+    };
+    let snapshot =
+        |bytes, ceiling| copy_snapshot_once(&mut SharedUserBuffer::new(7, 2, bytes, None), ceiling);
+    for n in 0..4 {
+        assert!(snapshot(vec![0; n], 8).is_err());
+    }
+    assert!(snapshot(vec![2, 0, 0, 0, 1], 8).is_err());
+    let largest = std::panic::catch_unwind(|| snapshot(vec![1, 0, 0, 0, 9], usize::MAX));
+    assert_eq!(
+        (
+            conflicts(&read, &write),
+            find_double_fetch(&[read, write, refetch]).is_some(),
+            conflicts(&wide, &empty),
+            find_double_fetch(&[wide, empty, ConflictRecord { step: 2, ..wide }]).is_some(),
+            largest.ok(),
+        ),
+        (true, true, false, false, Some(Ok(vec![9])))
+    );
+}
+
+fn check_reduced_histories() {
+    use fos_lab::cpu::dpor::{AccessMode::*, OrderingKind, StepSpec, compare_exhaustive_vs_dpor};
+    let read = StepSpec {
+        actor: 0,
+        object: 1,
+        incarnation: 1,
+        start: 0,
+        len: 1,
+        mode: Read,
+        ordering: OrderingKind::Relaxed,
+        write_byte: None,
+    };
+    let write = StepSpec {
+        actor: 1,
+        mode: Write,
+        write_byte: Some(7),
+        ..read
+    };
+    let compare = |a, b| compare_exhaustive_vs_dpor(&[a], &[b], &[0, 0]).unwrap();
+    let race = compare(read, write);
+    let values: BTreeSet<_> = race
+        .reduced_outcomes
+        .iter()
+        .map(|history| history.reads[0][0][0])
+        .collect();
+    assert_eq!(values, BTreeSet::from([0, 7]));
+    assert_eq!(race.reduced_outcomes, race.exhaustive_outcomes);
+    for history in &race.exhaustive_outcomes {
+        assert_eq!(history.objects[&(1, 1)], [7, 0]);
+    }
+    for other in [
+        StepSpec {
+            incarnation: 2,
+            ..write
+        },
+        StepSpec { object: 2, ..write },
+    ] {
+        let separate = compare(read, other);
+        assert_eq!(separate.reduced_schedules, [vec![0, 1]]);
+        assert_eq!(separate.exhaustive_outcomes, separate.reduced_outcomes);
+        for history in &separate.reduced_outcomes {
+            assert_eq!(history.reads[0], [vec![0]]);
+            assert_eq!(history.objects.len(), 2);
+        }
+    }
+    for mode in [UnknownAlias, TimerOrExternal, AtomicSync] {
+        let barrier = StepSpec {
+            mode,
+            start: 1,
+            object: 2,
+            ..read
+        };
+        assert_eq!(
+            compare(barrier, write).reduced_schedules,
+            [vec![0, 1], vec![1, 0]]
+        );
+    }
+    for invalid in [
+        StepSpec { actor: 1, ..read },
+        StepSpec {
+            start: u64::MAX,
+            ..read
+        },
+        StepSpec {
+            write_byte: Some(1),
+            ..read
+        },
+        StepSpec {
+            mode: Write,
+            ..read
+        },
+    ] {
+        assert!(compare_exhaustive_vs_dpor(&[invalid], &[write], &[0]).is_err());
+    }
+
+    // Independent oracle: identify a class by the relative order of each
+    // dependent cross-actor pair, even if both stores write the same byte.
+    let all = [
+        [0, 0, 1, 1],
+        [0, 1, 0, 1],
+        [0, 1, 1, 0],
+        [1, 0, 0, 1],
+        [1, 0, 1, 0],
+        [1, 1, 0, 0],
+    ];
+    for bits in 0u16..256 {
+        let step = |n: u16| {
+            let op = if bits & (1 << n) == 0 { read } else { write };
+            StepSpec {
+                actor: usize::from(n / 2),
+                start: u64::from((bits >> (4 + n)) & 1),
+                ..op
+            }
+        };
+        let left = [step(0), step(1)];
+        let right = [step(2), step(3)];
+        let result = compare_exhaustive_vs_dpor(&left, &right, &[0, 0]).unwrap();
+        assert_eq!(result.exhaustive_schedules, all);
+        let classes = |orders: &[Vec<usize>]| -> BTreeSet<_> {
+            orders
+                .iter()
+                .map(|order| {
+                    let mut signature = 0;
+                    for (i, a) in left.iter().enumerate() {
+                        for (j, b) in right.iter().enumerate() {
+                            if a.start == b.start
+                                && (a.mode == Write || b.mode == Write)
+                                && order[..=i + j].iter().filter(|&&cpu| cpu == 0).count() > i
+                            {
+                                signature |= 1 << (2 * i + j);
+                            }
+                        }
+                    }
+                    signature
+                })
+                .collect()
+        };
+        let expected = classes(&result.exhaustive_schedules);
+        assert_eq!(classes(&result.reduced_schedules), expected, "input {bits}");
+        assert_eq!(
+            result.reduced_schedules.len(),
+            expected.len(),
+            "input {bits}"
+        );
+        assert_eq!(
+            result.reduced_outcomes, result.exhaustive_outcomes,
+            "input {bits}"
+        );
+    }
+}
+
 #[test]
 fn dpor_conflict_reduction_and_hostile_copy_boundary_double_fetch() {
+    check_copy_boundaries();
+    check_reduced_histories();
     use fos_lab::cpu::dpor::{
         AccessMode, CopyFaultPlan, CopyViolation, OrderingKind, SharedUserBuffer, StepSpec,
         compare_exhaustive_vs_dpor, copy_double_fetch, copy_snapshot_once, find_double_fetch,
@@ -694,7 +878,7 @@ fn dpor_conflict_reduction_and_hostile_copy_boundary_double_fetch() {
         ordering: OrderingKind::Release,
         write_byte: Some(0x22),
     }];
-    let disjoint = compare_exhaustive_vs_dpor(&r0, &r1, &[0; 8]);
+    let disjoint = compare_exhaustive_vs_dpor(&r0, &r1, &[0; 8]).unwrap();
     assert_eq!(disjoint.exhaustive_schedules.len(), 3);
     assert_eq!(disjoint.reduced_schedules.len(), 1);
     assert_eq!(disjoint.reduced_outcomes, disjoint.exhaustive_outcomes);
@@ -720,7 +904,7 @@ fn dpor_conflict_reduction_and_hostile_copy_boundary_double_fetch() {
         ordering: OrderingKind::Release,
         write_byte: Some(0xBB),
     }];
-    let overlap = compare_exhaustive_vs_dpor(&w0, &w1, &[0; 8]);
+    let overlap = compare_exhaustive_vs_dpor(&w0, &w1, &[0; 8]).unwrap();
     assert_eq!(overlap.exhaustive_schedules.len(), 2);
     assert_eq!(overlap.reduced_schedules.len(), 2);
     assert_eq!(overlap.reduced_outcomes.len(), 2);
@@ -746,7 +930,7 @@ fn dpor_conflict_reduction_and_hostile_copy_boundary_double_fetch() {
         ordering: OrderingKind::Relaxed,
         write_byte: None,
     }];
-    let alias = compare_exhaustive_vs_dpor(&u0, &u1, &[0; 8]);
+    let alias = compare_exhaustive_vs_dpor(&u0, &u1, &[0; 8]).unwrap();
     assert_eq!(alias.reduced_schedules.len(), 2);
 
     // 4. A hostile writer changes the shared length at each yield point in turn.

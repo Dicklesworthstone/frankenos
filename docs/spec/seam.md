@@ -78,6 +78,34 @@ and choice before each dispatch, plus every boundary, log, readback and EOF.
 This exercises `LabTurn` in the simulator. The asupersync LabRuntime binding
 still requires an admitted pin.
 
+### LAB.02 shared input and conflict histories
+
+For fos-vh0, treat a byte range as half open, including a possible final byte
+at address `u64::MAX`. Empty ranges share no bytes. Preserve program order,
+unknown aliases, synchronization and external dependencies. For the bounded
+two-actor comparison, keep separate storage for each object and incarnation.
+Check both the final bytes and every actor's ordered reads against exhaustive
+execution. Equal final bytes alone can hide a stale read. Compare representatives
+with the order of conflicting access pairs at small bounds.
+
+The `copy` profile of `fos-lab` uses the cooperative vCPU baton. CPU 0 reads
+a four-byte little-endian length and a payload, with an eight-byte ceiling.
+CPU 1 changes the low byte of the length from four to 32. From seeds 0
+through 63 take the first seed for each writer placement, using the first
+scheduler draw modulo the number of placements. Give the defective reader
+three reads and one publication turn, the snapshot reader one read and one
+publication turn. A write before the first read ends the copy at validation.
+Require five and three placements respectively, 30 turns and 24 accesses.
+Only a write between validation and refetch may make the defective subject
+return 32 bytes. Require a three-access read/write/read witness. A single
+private snapshot must give the original four bytes or refuse the request.
+Reject a short header or short payload without panicking, including at the
+largest caller ceiling. Record tree, fixture, order, vCPU turns, access
+identities, ranges, ordering, witness steps and result without payload bytes.
+Repeat from fresh state. Reject the first changed or missing line and any
+trailing input on replay. This is bounded Simulated evidence for FOS-INV-09.
+The runtime binding, weak memory and full LAB.05 campaign remain separate.
+
 ### LAB.01 and HST.01 shared vectors
 
 Only backend modules possess values of their concrete origin types. The public seam accepts a borrow of that producer to issue evidence. Neither a clock reading nor a copied payload exposes the producer. Compile-fail clients must try to construct the real producer, rewrap a simulated value as Hosted, and mix origins.

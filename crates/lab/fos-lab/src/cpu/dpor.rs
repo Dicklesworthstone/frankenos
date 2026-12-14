@@ -6,7 +6,10 @@
 //! and external dependencies conservatively as conflicts, cross-checks reduced
 //! vs exhaustive schedules at small bounds, and injects shared-memory mutations
 //! precisely between validation and use to expose double-fetch defects.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
+
+use super::{CpuTrace, Stop};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum AccessMode {
@@ -40,8 +43,9 @@ pub struct ConflictRecord {
 }
 
 impl ConflictRecord {
-    pub fn end(&self) -> u64 {
-        self.start.saturating_add(self.len)
+    // The exclusive end of even a valid one-byte access may be 2^64.
+    pub fn end(&self) -> u128 {
+        u128::from(self.start) + u128::from(self.len)
     }
 }
 
@@ -66,14 +70,7 @@ pub fn conflicts(a: &ConflictRecord, b: &ConflictRecord) -> bool {
     ) {
         return true;
     }
-    if a.object != b.object || a.incarnation != b.incarnation {
-        return false;
-    }
-    let overlaps = a.start < b.end() && b.start < a.end();
-    if !overlaps {
-        return false;
-    }
-    matches!(a.mode, AccessMode::Write) || matches!(b.mode, AccessMode::Write)
+    same_bytes(a, b) && (a.mode == AccessMode::Write || b.mode == AccessMode::Write)
 }
 
 /// One step in a bounded two-actor program used to cross-check exhaustive vs
@@ -90,56 +87,54 @@ pub struct StepSpec {
     pub write_byte: Option<u8>,
 }
 
+/// Reads are compared in program order, independent of how the actors interleave.
+#[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+pub struct History {
+    pub objects: BTreeMap<(u64, u64), Vec<u8>>,
+    pub reads: [Vec<Vec<u8>>; 2],
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExplorationComparison {
     pub exhaustive_schedules: Vec<Vec<usize>>,
     pub reduced_schedules: Vec<Vec<usize>>,
-    pub exhaustive_outcomes: BTreeSet<Vec<u8>>,
-    pub reduced_outcomes: BTreeSet<Vec<u8>>,
+    pub exhaustive_outcomes: BTreeSet<History>,
+    pub reduced_outcomes: BTreeSet<History>,
 }
 
-/// Execute a 2-actor bounded program exhaustively, then keep one representative
-/// per Mazurkiewicz trace class (adjacent non-conflicting steps commute). This
-/// is the small-bound oracle a DPOR search must match: it enumerates every
-/// history first, so it is not itself a DPOR search. Returns both schedule
-/// lists and all reachable final byte states for cross-checking.
+/// Compare two fixed streams of accesses at small bounds. The reduced search
+/// does not consume the exhaustive schedules. Both execute the same byte model.
 pub fn compare_exhaustive_vs_dpor(
     actor0: &[StepSpec],
     actor1: &[StepSpec],
     initial_buf: &[u8],
-) -> ExplorationComparison {
-    let mut exhaustive_schedules = Vec::new();
-    let mut exhaustive_outcomes = BTreeSet::new();
-    enumerate_all(
-        actor0,
-        actor1,
-        0,
-        0,
-        Vec::new(),
-        initial_buf.to_vec(),
-        &mut exhaustive_schedules,
-        &mut exhaustive_outcomes,
-    );
-
-    let mut reduced_schedules = Vec::new();
-    let mut reduced_outcomes = BTreeSet::new();
-    let mut canonical_seen = BTreeSet::new();
-
-    for sched in &exhaustive_schedules {
-        let canonical = canonicalize_mazurkiewicz(sched, actor0, actor1);
-        if canonical_seen.insert(canonical) {
-            let final_buf = run_schedule(sched, actor0, actor1, initial_buf);
-            reduced_outcomes.insert(final_buf);
-            reduced_schedules.push(sched.clone());
+) -> Result<ExplorationComparison, String> {
+    let programs = [actor0, actor1];
+    for (actor, program) in programs.iter().enumerate() {
+        for (index, spec) in program.iter().enumerate() {
+            if spec.actor != actor
+                || (spec.mode == AccessMode::Read && spec.write_byte.is_some())
+                || (spec.mode == AccessMode::Write && spec.write_byte.is_none())
+                || step_record(*spec, index).end() > initial_buf.len() as u128
+            {
+                return Err(format!("invalid access actor={actor} index={index}"));
+            }
         }
     }
-
-    ExplorationComparison {
+    let reduced_schedules = schedules(programs, true);
+    let exhaustive_schedules = schedules(programs, false);
+    let outcomes = |orders: &[Vec<usize>]| {
+        orders
+            .iter()
+            .map(|order| run_schedule(order, programs, initial_buf))
+            .collect()
+    };
+    Ok(ExplorationComparison {
+        exhaustive_outcomes: outcomes(&exhaustive_schedules),
+        reduced_outcomes: outcomes(&reduced_schedules),
         exhaustive_schedules,
         reduced_schedules,
-        exhaustive_outcomes,
-        reduced_outcomes,
-    }
+    })
 }
 
 fn step_record(spec: StepSpec, step: usize) -> ConflictRecord {
@@ -155,124 +150,62 @@ fn step_record(spec: StepSpec, step: usize) -> ConflictRecord {
     }
 }
 
-/// Compute the lexicographically minimal equivalent schedule under Mazurkiewicz
-/// trace equivalence (adjacent non-conflicting steps commute).
-fn canonicalize_mazurkiewicz(
-    sched: &[usize],
-    actor0: &[StepSpec],
-    actor1: &[StepSpec],
-) -> Vec<usize> {
-    let mut cur = sched.to_vec();
-    let mut changed = true;
-    while changed {
-        changed = false;
-        let mut p0 = 0usize;
-        let mut p1 = 0usize;
-        let mut specs = Vec::with_capacity(cur.len());
-        for &a in &cur {
-            if a == 0 {
-                specs.push(actor0[p0]);
-                p0 += 1;
-            } else {
-                specs.push(actor1[p1]);
-                p1 += 1;
-            }
+// Two fixed actors only. Visit 0 first. After choosing 1, suppress an
+// independent adjacent 0: the 01 branch already covers that prefix. Every
+// such swap decreases the word and two 10 swaps cannot overlap, so the
+// remaining words are unique representatives. Data-dependent programs must
+// supply their actual accesses, never predict a read from its final value.
+fn schedules(programs: [&[StepSpec]; 2], reduce: bool) -> Vec<Vec<usize>> {
+    let mut pending = vec![([0, 0], Vec::new())];
+    let mut orders = Vec::new();
+    while let Some((next, path)) = pending.pop() {
+        if next == programs.map(<[_]>::len) {
+            orders.push(path);
+            continue;
         }
-        for i in 0..cur.len().saturating_sub(1) {
-            if cur[i] > cur[i + 1] {
-                let ra = step_record(specs[i], i);
-                let rb = step_record(specs[i + 1], i + 1);
-                if !conflicts(&ra, &rb) {
-                    cur.swap(i, i + 1);
-                    changed = true;
-                    break;
+        for actor in [1, 0] {
+            let Some(&spec) = programs[actor].get(next[actor]) else {
+                continue;
+            };
+            if reduce && actor == 0 && path.last() == Some(&1) {
+                let prev = programs[1][next[1] - 1];
+                if !conflicts(
+                    &step_record(prev, path.len() - 1),
+                    &step_record(spec, path.len()),
+                ) {
+                    continue;
                 }
             }
+            let mut advanced = next;
+            advanced[actor] += 1;
+            let mut extended = path.clone();
+            extended.push(actor);
+            pending.push((advanced, extended));
         }
     }
-    cur
+    orders
 }
 
-fn apply_step(spec: StepSpec, buf: &mut [u8]) {
-    if let Some(byte) = spec.write_byte {
-        let len = buf.len();
-        let start = (spec.start as usize).min(len);
-        let end = (spec.start.saturating_add(spec.len) as usize).min(len);
-        for slot in &mut buf[start..end] {
-            *slot = byte;
+fn run_schedule(order: &[usize], programs: [&[StepSpec]; 2], initial: &[u8]) -> History {
+    let mut history = History::default();
+    let mut next = [0, 0];
+    for &actor in order {
+        let spec = programs[actor][next[actor]];
+        next[actor] += 1;
+        let buf = history
+            .objects
+            .entry((spec.object, spec.incarnation))
+            .or_insert_with(|| initial.to_vec());
+        // Both endpoints were checked against the actual buffer before search.
+        let start = spec.start as usize;
+        let bytes = &mut buf[start..start + spec.len as usize];
+        if let Some(byte) = spec.write_byte {
+            bytes.fill(byte);
+        } else if spec.mode == AccessMode::Read {
+            history.reads[actor].push(bytes.to_vec());
         }
     }
-}
-
-fn run_schedule(
-    sched: &[usize],
-    actor0: &[StepSpec],
-    actor1: &[StepSpec],
-    initial_buf: &[u8],
-) -> Vec<u8> {
-    let mut buf = initial_buf.to_vec();
-    let mut p0 = 0usize;
-    let mut p1 = 0usize;
-    for &a in sched {
-        if a == 0 {
-            apply_step(actor0[p0], &mut buf);
-            p0 += 1;
-        } else {
-            apply_step(actor1[p1], &mut buf);
-            p1 += 1;
-        }
-    }
-    buf
-}
-
-#[allow(clippy::too_many_arguments)]
-fn enumerate_all(
-    actor0: &[StepSpec],
-    actor1: &[StepSpec],
-    i0: usize,
-    i1: usize,
-    path: Vec<usize>,
-    buf: Vec<u8>,
-    schedules: &mut Vec<Vec<usize>>,
-    outcomes: &mut BTreeSet<Vec<u8>>,
-) {
-    if i0 == actor0.len() && i1 == actor1.len() {
-        schedules.push(path);
-        outcomes.insert(buf);
-        return;
-    }
-    if i0 < actor0.len() {
-        let mut next_path = path.clone();
-        next_path.push(0);
-        let mut next_buf = buf.clone();
-        apply_step(actor0[i0], &mut next_buf);
-        enumerate_all(
-            actor0,
-            actor1,
-            i0 + 1,
-            i1,
-            next_path,
-            next_buf,
-            schedules,
-            outcomes,
-        );
-    }
-    if i1 < actor1.len() {
-        let mut next_path = path;
-        next_path.push(1);
-        let mut next_buf = buf;
-        apply_step(actor1[i1], &mut next_buf);
-        enumerate_all(
-            actor0,
-            actor1,
-            i0,
-            i1 + 1,
-            next_path,
-            next_buf,
-            schedules,
-            outcomes,
-        );
-    }
+    history
 }
 
 /// Fault plan applying one hostile user-memory or shared-ring write when the
@@ -287,6 +220,8 @@ pub struct CopyFaultPlan {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CopyViolation {
     LengthExceedsBound { observed_len: usize, max_len: usize },
+    Truncated { available: usize },
+    Interrupted(Stop),
 }
 
 /// Simulated shared user buffer with copy-boundary fault injection and conflict logging.
@@ -341,9 +276,13 @@ impl SharedUserBuffer {
         let Some(plan) = self.fault.take_if(|plan| plan.at_yield == at) else {
             return;
         };
-        let start = plan.target_offset.min(self.bytes.len());
-        let end = (start + plan.replacement_bytes.len()).min(self.bytes.len());
-        self.bytes[start..end].copy_from_slice(&plan.replacement_bytes[..end - start]);
+        self.write_slice(plan.target_offset, &plan.replacement_bytes);
+    }
+
+    fn write_slice(&mut self, offset: usize, bytes: &[u8]) {
+        let start = offset.min(self.bytes.len());
+        let end = start.saturating_add(bytes.len()).min(self.bytes.len());
+        self.bytes[start..end].copy_from_slice(&bytes[..end - start]);
         self.record(1, start, end - start, AccessMode::Write);
     }
 
@@ -360,11 +299,60 @@ impl SharedUserBuffer {
     }
 }
 
-fn header_len(bytes: &[u8]) -> usize {
-    let mut word = [0; 4];
-    let n = bytes.len().min(4);
-    word[..n].copy_from_slice(&bytes[..n]);
-    u32::from_le_bytes(word) as usize
+fn header_len(bytes: &[u8]) -> Result<usize, CopyViolation> {
+    let header = bytes.first_chunk::<4>().ok_or(CopyViolation::Truncated {
+        available: bytes.len(),
+    })?;
+    Ok(u32::from_le_bytes(*header) as usize)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Subject {
+    DoubleFetch,
+    Snapshot,
+}
+
+// Both the inline fault plan and the vCPU driver execute this copy. Only the
+// source of scheduling decisions differs. No shared borrow survives a read.
+fn copy_from(
+    subject: Subject,
+    max_len: usize,
+    mut read: impl FnMut(usize, usize) -> Result<Vec<u8>, CopyViolation>,
+) -> Result<Vec<u8>, CopyViolation> {
+    let size = match subject {
+        Subject::DoubleFetch => 4,
+        Subject::Snapshot => max_len.saturating_add(4),
+    };
+    let first = read(0, size)?;
+    let validated = header_len(&first)?;
+    if validated > max_len {
+        return Err(CopyViolation::LengthExceedsBound {
+            observed_len: validated,
+            max_len,
+        });
+    }
+    match subject {
+        Subject::DoubleFetch => {
+            // Deliberate negative control. The second length can break the
+            // simulated bound, but never the Rust slice boundary.
+            let len = header_len(&read(0, 4)?)?;
+            let bytes = read(4, len)?;
+            if bytes.len() != len {
+                return Err(CopyViolation::Truncated {
+                    available: bytes.len(),
+                });
+            }
+            Ok(bytes)
+        }
+        Subject::Snapshot => {
+            first[4..]
+                .get(..validated)
+                .map(<[u8]>::to_vec)
+                .ok_or(CopyViolation::Truncated {
+                    available: first.len() - 4,
+                })
+        }
+    }
 }
 
 /// Defective copy subject: it validates the shared length, then fetches the
@@ -373,18 +361,10 @@ pub fn copy_double_fetch(
     shared: &mut SharedUserBuffer,
     max_len: usize,
 ) -> Result<Vec<u8>, CopyViolation> {
-    shared.yield_point();
-    let validated = header_len(&shared.read_slice(0, 4));
-    if validated > max_len {
-        return Err(CopyViolation::LengthExceedsBound {
-            observed_len: validated,
-            max_len,
-        });
-    }
-    shared.yield_point();
-    let len = header_len(&shared.read_slice(0, 4));
-    shared.yield_point();
-    Ok(shared.read_slice(4, len))
+    copy_from(Subject::DoubleFetch, max_len, |start, len| {
+        shared.yield_point();
+        Ok(shared.read_slice(start, len))
+    })
 }
 
 /// Repaired copy subject: one bounded snapshot, then validation and parsing
@@ -393,17 +373,12 @@ pub fn copy_snapshot_once(
     shared: &mut SharedUserBuffer,
     max_len: usize,
 ) -> Result<Vec<u8>, CopyViolation> {
+    let payload = copy_from(Subject::Snapshot, max_len, |start, len| {
+        shared.yield_point();
+        Ok(shared.read_slice(start, len))
+    })?;
     shared.yield_point();
-    let snapshot = shared.read_slice(0, 4 + max_len);
-    let len = header_len(&snapshot);
-    if len > max_len || 4 + len > snapshot.len() {
-        return Err(CopyViolation::LengthExceedsBound {
-            observed_len: len,
-            max_len,
-        });
-    }
-    shared.yield_point();
-    Ok(snapshot[4..4 + len].to_vec())
+    Ok(payload)
 }
 
 /// A double fetch found in a conflict trace: the validating actor read some
@@ -423,7 +398,11 @@ impl DoubleFetch {
 }
 
 fn same_bytes(a: &ConflictRecord, b: &ConflictRecord) -> bool {
-    (a.object, a.incarnation) == (b.object, b.incarnation) && a.start < b.end() && b.start < a.end()
+    (a.object, a.incarnation) == (b.object, b.incarnation)
+        && a.len != 0
+        && b.len != 0
+        && u128::from(a.start) < b.end()
+        && u128::from(b.start) < a.end()
 }
 
 /// Independent checker over a recorded trace. It knows nothing of the subject.
@@ -451,4 +430,185 @@ pub fn find_double_fetch(trace: &[ConflictRecord]) -> Option<DoubleFetch> {
                 })
             })
     })
+}
+
+/// Run every writer placement on fresh cooperative vCPUs.
+pub fn campaign(tree: &str) -> Result<fos_seam::Evidence<crate::Simulated, String>, String> {
+    copy_corpus(tree, None).map(crate::simulated)
+}
+
+pub fn replay(record: &str, tree: &str) -> Result<(), String> {
+    copy_corpus(tree, Some(record)).map(drop)
+}
+
+const LIMIT: usize = 8;
+const REPLACEMENT: u8 = 32;
+
+fn fixture() -> Vec<u8> {
+    let mut bytes = vec![0; 4 + usize::from(REPLACEMENT)];
+    bytes[..4].copy_from_slice(&4u32.to_le_bytes());
+    bytes[4..8].copy_from_slice(b"good");
+    bytes
+}
+
+// Re-execute just the recorded conflicting accesses from the original bytes.
+// Comparing final storage would miss the defect: the writer always wins there.
+fn replay_witness(witness: DoubleFetch) -> Result<(), String> {
+    let [first, store, last] = witness.schedule().map(|access| StepSpec {
+        actor: access.actor,
+        object: access.object,
+        incarnation: access.incarnation,
+        start: access.start,
+        len: access.len,
+        mode: access.mode,
+        ordering: access.ordering,
+        write_byte: (access.mode == AccessMode::Write).then_some(REPLACEMENT),
+    });
+    let reads = [first, last];
+    let writes = [store];
+    let initial = fixture();
+    let comparison = compare_exhaustive_vs_dpor(&reads, &writes, &initial)?;
+    let order = [first.actor, store.actor, last.actor];
+    if comparison.reduced_schedules.len() != 3
+        || !comparison.reduced_schedules.iter().any(|s| s == &order)
+        || comparison.reduced_outcomes.len() != 3
+        || comparison.reduced_outcomes != comparison.exhaustive_outcomes
+    {
+        return Err("lost conflicting header order".into());
+    }
+    let history = run_schedule(&order, [&reads, &writes], &initial);
+    if history.reads[0] != [[4, 0, 0, 0], [REPLACEMENT, 0, 0, 0]] {
+        return Err("minimal witness did not reproduce the changed length".into());
+    }
+    Ok(())
+}
+
+fn copy_case(
+    trace: &mut CpuTrace<'_>,
+    subject: Subject,
+    seed: u64,
+    placement: usize,
+    reader_turns: usize,
+) -> Result<usize, String> {
+    // An early write ends the reader at validation. Successful readers have
+    // one turn per read and a final publication turn.
+    let mut order = vec![0; if placement == 0 { 1 } else { reader_turns }];
+    order.insert(placement, 1);
+    let case = format!("{subject:?} seed={seed} writer={placement}");
+    let shared = Mutex::new(SharedUserBuffer::new(9, 1, fixture(), None));
+    let published = Mutex::new(None);
+    trace.run(&case, 2, &order, |cpu| {
+        let lock = || shared.lock().map_err(|_| Stop::Disconnected);
+        if cpu.id() == 1 {
+            lock()?.write_slice(0, &[REPLACEMENT]);
+            return Ok(());
+        }
+        let mut first = true;
+        let result = copy_from(subject, LIMIT, |offset, len| {
+            if !first {
+                cpu.yield_now().map_err(CopyViolation::Interrupted)?;
+            }
+            first = false;
+            Ok(lock()
+                .map_err(CopyViolation::Interrupted)?
+                .read_slice(offset, len))
+        });
+        if let Err(CopyViolation::Interrupted(stop)) = result {
+            return Err(stop);
+        }
+        if result.is_ok() {
+            cpu.yield_now()?;
+        }
+        *published.lock().map_err(|_| Stop::Disconnected)? = Some(result);
+        Ok(())
+    })?;
+    let shared = shared.into_inner().map_err(|_| "poisoned copy input")?;
+    let result = published
+        .into_inner()
+        .map_err(|_| "poisoned copy result")?
+        .ok_or("missing copy result")?;
+    let broken = subject == Subject::DoubleFetch && placement == 1;
+    let expected = if placement == 0 {
+        Err(CopyViolation::LengthExceedsBound {
+            observed_len: 32,
+            max_len: LIMIT,
+        })
+    } else if broken {
+        Ok(fixture()[4..].to_vec())
+    } else {
+        Ok(b"good".to_vec())
+    };
+    if result != expected {
+        return Err(format!(
+            "{case} expected {:?} observed {:?}",
+            expected.as_ref().map(Vec::len),
+            result.as_ref().map(Vec::len)
+        ));
+    }
+    let accesses = shared.trace();
+    for access in accesses {
+        trace.emit(format!(
+            "access={} cpu={} object={} incarnation={} start={} len={} {:?} {:?}",
+            access.step,
+            access.actor,
+            access.object,
+            access.incarnation,
+            access.start,
+            access.len,
+            access.mode,
+            access.ordering,
+        ))?;
+    }
+    let witness = find_double_fetch(accesses);
+    if witness.is_some() != broken {
+        return Err(format!(
+            "{case} expected double-fetch={broken} observed={witness:?}"
+        ));
+    }
+    if let Some(witness) = witness {
+        replay_witness(witness)?;
+        let [a, b, c] = witness.schedule().map(|record| record.step);
+        trace.emit(format!("double-fetch steps={a},{b},{c} reproduced=true"))?;
+    }
+    trace.emit(format!("result={:?}", result.as_ref().map(Vec::len)))?;
+    Ok(accesses.len())
+}
+
+fn copy_corpus(tree: &str, record: Option<&str>) -> Result<String, String> {
+    crate::validate_tree(tree)?;
+    let mut trace = CpuTrace {
+        input: record.map(|r| r.split_inclusive('\n')),
+        output: String::new(),
+        line: 0,
+        cases: 0,
+        turns: 0,
+    };
+    trace.emit(format!(
+        "copy-v1 Simulated tree={tree} initial=4 limit={LIMIT} replacement={REPLACEMENT}"
+    ))?;
+    let mut accesses = 0;
+    for (subject, turns) in [(Subject::DoubleFetch, 4), (Subject::Snapshot, 2)] {
+        let mut covered = BTreeSet::new();
+        for seed in 0..64 {
+            let mut state = seed;
+            let placement = (super::draw(&mut state) % (turns as u64 + 1)) as usize;
+            if covered.insert(placement) {
+                accesses += copy_case(&mut trace, subject, seed, placement, turns)?;
+            }
+        }
+        if covered.len() != turns + 1 {
+            return Err(format!("incomplete writer placements for {subject:?}"));
+        }
+    }
+    if (trace.cases, trace.turns, accesses) != (8, 30, 24) {
+        return Err("incomplete shared copy corpus".into());
+    }
+    trace.emit(format!(
+        "end cases={} turns={} accesses={accesses}",
+        trace.cases, trace.turns
+    ))?;
+    if trace.input.is_some_and(|mut lines| lines.next().is_some()) {
+        return Err(format!("copy replay diverged at line {}", trace.line + 1));
+    }
+    Ok(trace.output)
 }
