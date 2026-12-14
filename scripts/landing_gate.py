@@ -1071,6 +1071,19 @@ def execute(manifest, paths, *, timeout=600):
                                stdout=subprocess.PIPE, stderr=stderr, env=env)
             output = p.stderr if name in PYTHON_SUITES else p.stdout
             log, rc = output.decode(errors="replace"), p.returncode
+            if (not local and command and command[0] == "rch" and rc == 103
+                    and "requires a probe after budget release" in log
+                    and matching_overlay(paths)):
+                try:
+                    subprocess.run(["rch", "workers", "capabilities", "--refresh"],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   timeout=30)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+                p = subprocess.run(command, cwd=None, timeout=timeout,
+                                   stdout=subprocess.PIPE, stderr=stderr, env=env)
+                output = p.stdout
+                log, rc = output.decode(errors="replace"), p.returncode
             if not local and not matching_overlay(paths):
                 rc = None
                 log += "\nworking overlay changed during transfer"
