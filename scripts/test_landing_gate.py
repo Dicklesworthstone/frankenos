@@ -1,4 +1,5 @@
 """Run with python3 -B scripts/test_landing_gate.py."""
+import argparse
 import copy
 import hashlib
 import itertools
@@ -6,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -13,6 +15,9 @@ import uuid
 
 import cargo_inventory as cargo
 import landing_gate as gate
+import lab_cases
+import test_lab03_e2e as simdev
+import test_lab09_e2e as fuzz
 import test_landing_e2e as campaign
 import test_hst01_e2e as hosted
 
@@ -55,6 +60,55 @@ def signed(command, body, worker="worker"):
 
 
 class Landing(unittest.TestCase):
+    def test_lab_terminals_require_exact_case_inventory(self):
+        for cases, size in ((simdev.CASES, 28), (fuzz.CASES, 18)):
+            self.assertEqual(len(set(cases)), size)
+            rows = [dict(case=name, status="passed") for name in cases]
+            self.assertEqual(lab_cases.reconcile(cases, rows)[0], 0)
+            self.assertEqual(lab_cases.reconcile(cases, [])[1]["cases_unrun"], size)
+            for i, name in enumerate(cases):
+                code, result = lab_cases.reconcile(cases, rows[:i] + rows[i+1:])
+                self.assertEqual((code, result["unrun"]), (2, [name]))
+                for replacement, verdict in (
+                    (dict(status="did-not-run"), 2), (dict(status="unknown"), 1),
+                    (dict(status="failed", first_divergence="fault missed"), 1),
+                    (dict(case="foreign"), 1), (dict(case=cases[i-1]), 1),
+                ):
+                    changed = rows.copy()
+                    changed[i] = dict(rows[i], **replacement)
+                    self.assertEqual(lab_cases.reconcile(cases, changed)[0], verdict)
+
+    def test_lab_device_trace_requires_every_ordered_event(self):
+        for profile in ("clean", "empty", "short", *simdev.FAULTS):
+            plan, wanted = simdev.boot_fixture(profile)
+            self.assertEqual(wanted["plan_sha256"], hashlib.sha256(plan).hexdigest())
+            for i in range(len(wanted["events"])):
+                changed = copy.deepcopy(wanted)
+                changed["events"].pop(i)
+                changed["event_count"] -= 1
+                changed["trace_sha256"] = hashlib.sha256("\n".join(changed["events"]).encode()).hexdigest()
+                self.assertEqual(simdev.first_difference(wanted, changed), f"first differing event {i+1}")
+            for key in ("plan_sha256", "trace_sha256", "earliest_fault"):
+                changed = wanted.copy()
+                del changed[key]
+                self.assertIsNotNone(lab_cases.check_fields(wanted, changed))
+
+    def test_lab_runner_rejects_ambiguous_or_leaking_observations(self):
+        # Exercise the actual subprocess, JSON decoder and redacted terminal.
+        args = argparse.Namespace(bin=Path(sys.executable), tree="unbound")
+        run = lab_cases.Cases("lab09", __file__, args)
+        for index, (program, verdict) in enumerate((
+            ('print(\'{"status":"passed"}\')', "passed"),
+            ("pass", "did-not-run"),
+            ('print(\'{"status":"failed","status":"passed"}\')', "failed"),
+            ('print("[]")', "failed"),
+            ('import os; print(os.environ["FOS_LAB09_CANARY_TOKEN"])', "failed"),
+        )):
+            run.case(str(index), ["-IBc", program], b"decoder", 0, {"status": "passed"})
+            self.assertEqual(run.events[-1]["status"], verdict)
+        self.assertTrue(run.events[-1]["leaked_canary"])
+        self.assertNotIn("CANARY_LAB09_", json.dumps(run.events))
+
     def setUp(self):
         self.expected = dict(tree="a", lock="b", run="c", mode="fixture", subjects={},
                              files={"src": ["hash", 42, False]},

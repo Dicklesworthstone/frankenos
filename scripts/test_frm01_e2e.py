@@ -5,7 +5,7 @@ Joins `fos-ytk` (`BootInfo` ownership, alignment, overflow, overlap, and round-t
 and `fos-51l` (signed boot fixtures and 1-byte tamper matrix for both `x86_64` and `aarch64`).
 
 Honest C5 three-state verdicts:
-  - `--lane readiness-fixtures` (default): runs all 16 positive & negative fixture controls
+  - `--lane readiness-fixtures` (default) runs the positive and negative fixture controls
     across both ISAs, explicitly recording `evidence_class: "Simulated+Static"` and
     `qemu_native_integration: "did-not-run"`.
   - `--lane full-qemu`: exits `2` (`did-not-run`) because live QEMU guest boot integration
@@ -19,6 +19,7 @@ from collections import Counter
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -31,8 +32,21 @@ from typing import Callable
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 import check_frm01 as frm01  # noqa: E402
+import check_lab06 as lab06  # noqa: E402
 
 CHECKER_SCRIPT = ROOT / "scripts" / "check_frm01.py"
+LAYOUTS = (("x86_64", 4096), ("aarch64", 4096), ("aarch64", 16384))
+TRANSFER_ERRORS = {
+    "dumpable-transfer": "DumpableLoaderTransfer",
+    "oversized-transfer": "InvalidLoaderTransferSize",
+    "duplicate-transfer": "InvalidLoaderTransferSize",
+}
+TAMPER_ERRORS = {
+    "kernel-byte": "KernelTampered", "bootfs-byte": "BootfsTampered",
+    "bootinfo-byte": "BootInfoTampered", "manifest-byte": "SignatureMismatch",
+    "sig-byte": "SignatureMismatch", "wrong-arch": "ArchMismatch",
+}
+MARKERS = ["loader", "handoff", "mmu", "trap", "timer", "ready"]
 
 FROZEN_CASES: tuple[tuple[str, list[str], int], ...] = (
     ("fos-ytk-bootinfo-x86_64-4k-valid", ["bootinfo-check", "--arch", "x86_64", "--granule", "4096"], 0),
@@ -47,6 +61,9 @@ FROZEN_CASES: tuple[tuple[str, list[str], int], ...] = (
     ("fos-ytk-bootinfo-missing-fw-ptr-refused", ["bootinfo-check", "--arch", "x86_64", "--mutate", "missing-fw-ptr"], 1),
     ("fos-ytk-bootinfo-fw-in-usable-refused", ["bootinfo-check", "--arch", "aarch64", "--mutate", "fw-in-usable"], 1),
     ("fos-ytk-bootinfo-unknown-flags-refused", ["bootinfo-check", "--arch", "x86_64", "--mutate", "unknown-extent-flags"], 1),
+    *((f"fos-ytk-{arch}-{page}-{mutation}",
+       ["bootinfo-check", "--arch", arch, "--granule", str(page), "--mutate", mutation], 1)
+      for arch, page in LAYOUTS for mutation in TRANSFER_ERRORS),
     ("fos-51l-fixture-x86_64-valid", ["fixture-check", "--arch", "x86_64", "--tamper", "none"], 0),
     ("fos-51l-fixture-aarch64-valid", ["fixture-check", "--arch", "aarch64", "--tamper", "none"], 0),
     ("fos-51l-fixture-x86_64-kernel-tamper", ["fixture-check", "--arch", "x86_64", "--tamper", "kernel-byte"], 1),
@@ -54,6 +71,11 @@ FROZEN_CASES: tuple[tuple[str, list[str], int], ...] = (
     ("fos-51l-fixture-manifest-tamper", ["fixture-check", "--arch", "x86_64", "--tamper", "manifest-byte"], 1),
     ("fos-51l-fixture-sig-tamper", ["fixture-check", "--arch", "aarch64", "--tamper", "sig-byte"], 1),
     ("fos-51l-fixture-wrong-arch-refused", ["fixture-check", "--arch", "aarch64", "--tamper", "wrong-arch"], 1),
+    *((f"fos-51l-{arch}-{mutation}", ["fixture-check", "--arch", arch, "--tamper", mutation], 1)
+      for arch, mutations in (
+          ("x86_64", ("bootfs-byte", "bootinfo-byte", "sig-byte", "wrong-arch")),
+          ("aarch64", ("kernel-byte", "bootinfo-byte", "manifest-byte")),
+      ) for mutation in mutations),
 )
 
 
@@ -62,8 +84,10 @@ def sha256_bytes(data: bytes) -> str:
 
 
 def current_git_head() -> str:
+    if re.fullmatch("[0-9a-f]{40}", os.environ.get("FOS_SOURCE_TREE", "")):
+        return os.environ["FOS_SOURCE_TREE"]
     proc = subprocess.run(
-        ["git", "-C", str(ROOT), "rev-parse", "--short=12", "HEAD"],
+        ["git", "-C", str(ROOT), "rev-parse", "HEAD^{tree}"],
         capture_output=True,
         text=True,
         check=False,
@@ -92,17 +116,19 @@ def reconcile_events(
     failed = [
         str(e.get("case", ""))
         for e in events
-        if e.get("first_divergence") is not None or e.get("leaked_canary") is not False
+        if e.get("first_divergence", "absent") is not None or e.get("leaked_canary") is not False
     ]
     passed = [
         str(e.get("case", ""))
         for e in events
-        if e.get("first_divergence") is None
+        if e.get("first_divergence", "absent") is None
         and e.get("leaked_canary") is False
         and e.get("run") == expected_run
         and str(e.get("case", "")) in expected_cases
     ]
     errors: list[str] = []
+    if not expected_cases or len(set(expected_cases)) != len(expected_cases):
+        errors.append("empty or duplicate case inventory")
     if duplicates:
         errors.append(f"duplicate cases: {duplicates}")
     if foreign_runs:
@@ -126,6 +152,31 @@ def reconcile_events(
 
 
 def validate_case(case_id: str, payload: dict[str, object]) -> str | None:
+    unit = "fos-ytk" if case_id.startswith("fos-ytk-") else "fos-51l"
+    if payload.get("unit") != unit or payload.get("evidence_class") != "Simulated+Static":
+        return "wrong unit or embedding"
+    if not case_id.endswith("-valid") and (
+        payload.get("status") != "failed" or payload.get("handoff_admitted") is not False
+    ):
+        return "expected refusal before handoff"
+    for mutation, error in TRANSFER_ERRORS.items():
+        if case_id.endswith("-" + mutation):
+            return None if payload.get("error_code") == error else f"expected {error}"
+    if case_id.endswith("-valid"):
+        if payload.get("arch") != ("x86_64" if "x86_64" in case_id else "aarch64"):
+            return "architecture mismatch"
+        fields = ["bootinfo_sha256"]
+        if unit == "fos-51l":
+            if payload.get("expected_marker_stages") != MARKERS:
+                return "incorrect marker order"
+            fields.extend(("kernel_sha256", "bootfs_sha256"))
+        for name in fields:
+            value = payload.get(name)
+            if not isinstance(value, str) or not re.fullmatch("[a-f0-9]{64}", value):
+                return f"missing or invalid {name}"
+    for mutation, error in TAMPER_ERRORS.items():
+        if case_id.endswith("-" + mutation):
+            return None if payload.get("error_code") == error else f"expected {error}"
     checks: dict[str, Callable[[dict[str, object]], bool]] = {
         "fos-ytk-bootinfo-x86_64-4k-valid": lambda p: p.get("status") == "passed" and p.get("roundtrip_exact") is True and p.get("page_granule") == 4096,
         "fos-ytk-bootinfo-aarch64-4k-valid": lambda p: p.get("status") == "passed" and p.get("roundtrip_exact") is True and p.get("page_granule") == 4096,
@@ -150,7 +201,7 @@ def validate_case(case_id: str, payload: dict[str, object]) -> str | None:
     fn = checks.get(case_id)
     if fn is None:
         return f"no validator for {case_id}"
-    return None if fn(payload) else f"payload mismatch for {case_id}: {payload}"
+    return None if fn(payload) else f"payload mismatch for {case_id}"
 
 
 def run_e2e(events_path: Path | None, lane: str) -> int:
@@ -185,13 +236,25 @@ def run_e2e(events_path: Path | None, lane: str) -> int:
             payload = None
 
         divergence: str | None = None
-        if proc.returncode != expected_exit:
+        if leaked:
+            divergence = "canary leaked"
+        elif proc.returncode != expected_exit:
             divergence = f"exit expected {expected_exit}, observed {proc.returncode}"
         elif payload is None:
-            divergence = f"non-JSON stdout: {proc.stdout[:200]!r}"
+            divergence = "expected a JSON object"
         else:
             divergence = validate_case(case_id, payload)
 
+        observed = {"exit": proc.returncode, "stdout_sha256": sha256_bytes(proc.stdout.encode())}
+        if payload and not divergence:
+            observed["status"] = payload["status"]
+            if expected_exit == 0:
+                observed["bootinfo_sha256"] = payload["bootinfo_sha256"]
+                if case_id.startswith("fos-51l-"):
+                    for key in ("kernel_sha256", "bootfs_sha256", "expected_marker_stages"):
+                        observed[key] = payload[key]
+            else:
+                observed["error_code"] = payload["error_code"]
         events.append(
             {
                 "run": run_id,
@@ -199,12 +262,12 @@ def run_e2e(events_path: Path | None, lane: str) -> int:
                 "step": step,
                 "case": case_id,
                 "tree": tree,
+                "target": cli_args[cli_args.index("--arch") + 1],
+                "embedding": "Simulated+Static",
+                "checker_sha256": sha256_bytes(CHECKER_SCRIPT.read_bytes()),
                 "fixture": sha256_bytes(f"{case_id}:{' '.join(cli_args)}".encode())[:16],
                 "expected": {"exit": expected_exit},
-                "observed": {
-                    "exit": proc.returncode,
-                    "status": payload.get("status") if payload else None,
-                },
+                "observed": observed,
                 "first_divergence": divergence,
                 "leaked_canary": leaked,
                 "elapsed_ms": elapsed_ms,
@@ -215,7 +278,7 @@ def run_e2e(events_path: Path | None, lane: str) -> int:
     reconciliation = reconcile_events(events, [c[0] for c in FROZEN_CASES], run_id)
     out_events = events_path or (scratch / "events.jsonl")
     out_events.parent.mkdir(parents=True, exist_ok=True)
-    with out_events.open("w", encoding="utf-8") as fh:
+    with out_events.open("x", encoding="utf-8") as fh:
         for ev in events:
             fh.write(json.dumps(ev, sort_keys=True) + "\n")
 
@@ -248,6 +311,58 @@ def run_e2e(events_path: Path | None, lane: str) -> int:
 
 
 class Frm01UnitTests(unittest.TestCase):
+    def test_fos_5qk_signed_order_matches_lab06_judge(self) -> None:
+        for arch, page in LAYOUTS:
+            receipt = frm01.verify_signed_fixture(frm01.build_signed_fixture(arch, page), arch)
+            attempt = f"fixture-{arch}-{page}"
+            lines = [f"FOS_BOOT:{stage} arch={arch} attempt={attempt} ok"
+                     for stage in receipt["expected_marker_stages"]]
+            result = lab06.parse_and_judge_markers("\n".join(lines), arch, attempt)
+            self.assertEqual(result["status"], "passed")
+            self.assertEqual(result["stages_passed"], MARKERS)
+            # Keep a successful last marker. A skipped handoff must still
+            # be caught at the MMU marker, before the terminal result.
+            skipped = lab06.parse_and_judge_markers("\n".join(lines[:1] + lines[2:]), arch, attempt)
+            self.assertEqual(skipped["error_code"], "StageOutOfOrder")
+            self.assertEqual(skipped["first_bad_line"], 2)
+            foreign = lab06.parse_and_judge_markers("\n".join(lines), arch, "foreign")
+            self.assertEqual(foreign["error_code"], "ForeignAttemptMarker")
+            self.assertEqual(foreign["first_bad_line"], 1)
+
+    def test_fos_5qk_accounts_for_every_case(self) -> None:
+        names = [case for case, _, _ in FROZEN_CASES]
+        self.assertEqual(len(set(names)), 35)
+        events = [dict(run="a", case=name, first_divergence=None, leaked_canary=False) for name in names]
+        self.assertTrue(reconcile_events(events, names, "a")["ok"])
+        self.assertFalse(reconcile_events([], [], "a")["ok"])
+        for i, event in enumerate(events):
+            shortened = events[:i] + events[i + 1:]
+            self.assertEqual(reconcile_events(shortened, names, "a")["unrun"], 1)
+            for change in (dict(run="other"), dict(case="foreign"), dict(case=names[i - 1]),
+                           dict(first_divergence="missed"), dict(leaked_canary=True)):
+                self.assertFalse(reconcile_events(shortened + [dict(event, **change)], names, "a")["ok"])
+
+    def test_fos_ytk_single_protected_transfer_and_image_owners(self) -> None:
+        for arch, granule in LAYOUTS:
+            info = frm01.make_valid_boot_info(arch, granule)
+            page, = (e for e in info.extents if e.kind == frm01.KIND_LOADER_TRANSFER)
+            self.assertEqual((page.length, page.flags), (granule, frm01.FLAG_NO_DUMP))
+            other = tuple(e for e in info.extents if e.kind != page.kind)
+            extra = page._replace(base=page.base + granule)
+            for code, extents in (
+                ("MissingLoaderTransferPage", other),
+                ("DumpableLoaderTransfer", (*other, page._replace(flags=0))),
+                ("InvalidLoaderTransferSize", (*other, page._replace(length=granule * 2))),
+                ("InvalidLoaderTransferSize", (*other, page, extra)),
+                ("KernelNotCovered", (*info.extents, extra._replace(kind=frm01.KIND_KERNEL))),
+                ("BootfsNotCovered", (*info.extents, extra._replace(kind=frm01.KIND_BOOTFS))),
+            ):
+                with self.subTest(arch=arch, granule=granule, code=code):
+                    wire = frm01.encode_boot_info(info._replace(extents=extents))
+                    with self.assertRaises(frm01.ValidationError) as failure:
+                        frm01.decode_and_validate_boot_info(wire)
+                    self.assertEqual(failure.exception.code, code)
+
     def test_fos_ytk_roundtrip_and_hostile_rejections(self) -> None:
         for arch, granule in (("x86_64", 4096), ("aarch64", 4096), ("aarch64", 16384)):
             bi = frm01.make_valid_boot_info(arch, granule=granule)
@@ -284,6 +399,14 @@ class Frm01UnitTests(unittest.TestCase):
             res = frm01.verify_signed_fixture(fx, arch)
             self.assertEqual(res["status"], "passed")
             self.assertTrue(res["handoff_admitted"])
+            self.assertEqual(res["expected_marker_stages"], MARKERS)
+            for name in ("kernel", "bootfs", "bootinfo"):
+                self.assertEqual(res[f"{name}_sha256"], sha256_bytes(fx[name]))
+
+            changed = {**fx, "bootinfo": frm01.flip_byte(fx["bootinfo"], -1)}
+            with self.assertRaises(frm01.ValidationError) as failure:
+                frm01.verify_signed_fixture(changed, arch)
+            self.assertEqual(failure.exception.code, "BootInfoTampered")
 
             # 1-byte kernel tamper -> KernelTampered
             fx_k = {**fx, "kernel": frm01.flip_byte(bytes(fx["kernel"]), 4)}
@@ -303,6 +426,29 @@ class Frm01UnitTests(unittest.TestCase):
                 frm01.verify_signed_fixture(fx_m, arch)
             self.assertEqual(ctx_m.exception.code, "SignatureMismatch")
 
+    def test_fos_51l_signature_does_not_override_structure(self) -> None:
+        for arch, page in LAYOUTS:
+            fx = frm01.build_signed_fixture(arch, page)
+            info = frm01.decode_and_validate_boot_info(fx["bootinfo"])
+            extents = tuple(e._replace(flags=0) if e.kind == frm01.KIND_LOADER_TRANSFER else e
+                            for e in info.extents)
+            wire = frm01.encode_boot_info(info._replace(extents=extents))
+            manifest = json.loads(fx["manifest_bytes"])
+            manifest["bootinfo_sha256"] = sha256_bytes(wire)
+            updated = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+            duplicate = b'{"slot_id":1,' + fx["manifest_bytes"][1:]
+            for code, record in (
+                ("DumpableLoaderTransfer", dict(fx, bootinfo=wire, manifest_bytes=updated,
+                                                signature=frm01.sign_manifest(updated))),
+                ("MalformedManifest", dict(fx, manifest_bytes=duplicate,
+                                           signature=frm01.sign_manifest(duplicate))),
+                ("SignatureMismatch", dict(fx, signature="é" * 64)),
+            ):
+                with self.subTest(arch=arch, page=page, code=code):
+                    with self.assertRaises(frm01.ValidationError) as failure:
+                        frm01.verify_signed_fixture(record, arch)
+                    self.assertEqual(failure.exception.code, code)
+
     def test_fos_5qk_full_qemu_lane_exits_2_did_not_run(self) -> None:
         proc = subprocess.run(
             [sys.executable, "-IB", str(Path(__file__).resolve()), "--lane", "full-qemu"],
@@ -318,6 +464,8 @@ class Frm01UnitTests(unittest.TestCase):
         except json.JSONDecodeError as exc:
             self.fail(f"non-JSON summary: {exc}: {proc.stdout!r}")
         self.assertEqual(summary["status"], "did-not-run")
+        self.assertEqual(summary["reconciliation"]["passed"], 35)
+        self.assertEqual(summary["reconciliation"]["unrun"], 0)
         self.assertFalse(summary["qualifies_qemu_boot"])
 
 
@@ -328,7 +476,7 @@ def main(argv: list[str] | None = None) -> int:
         "--lane",
         choices=("readiness-fixtures", "full-qemu"),
         default="readiness-fixtures",
-        help="Execution lane: readiness-fixtures (16 fixture controls) or full-qemu (exit 2 did-not-run)",
+        help="Run readiness fixtures or request full-qemu (exit 2 if unavailable)",
     )
     parser.add_argument("--events", type=Path, default=None, help="Optional JSONL events path")
     args, rest = parser.parse_known_args(argv)
@@ -336,7 +484,12 @@ def main(argv: list[str] | None = None) -> int:
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(Frm01UnitTests)
         runner = unittest.TextTestRunner(verbosity=2 if "-v" in rest else 1)
         return 0 if runner.run(suite).wasSuccessful() else 1
-    return run_e2e(args.events, args.lane)
+    try:
+        return run_e2e(args.events, args.lane)
+    except (OSError, subprocess.TimeoutExpired):
+        print(json.dumps({"status": "did-not-run", "reason": "checker or new evidence path unavailable",
+                          "qualifies_qemu_boot": False}))
+        return 2
 
 
 if __name__ == "__main__":

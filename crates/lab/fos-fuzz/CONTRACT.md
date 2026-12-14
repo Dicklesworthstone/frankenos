@@ -4,7 +4,7 @@
 - **Layer:** Lab (`crates/lab/fos-fuzz`, standalone `std`-only workspace; zero external crates, zero wall clock, zero host entropy, zero C/C++).
 - **Principal:** Development and gate verification tool; never linked into shipped kernel or service images.
 - **Provided and consumed interfaces:**
-  - CLI subcommands: `corpus-replay`, `route-seed`, `minimize`, `fuzz-campaign`, `check-coverage`.
+  - The CLI runs `corpus-replay`, `route-seed`, `minimize`, `fuzz-campaign` and `emit-fixtures`. The corpus report includes coverage for both targets.
   - Consumes versioned binary seed fixtures (`FOSBOOT1` and `FOSHOPS1`) and deterministic `u64` seeds.
 - **Capabilities and reason:** Reads caller-specified seed/corpus files and writes optional crashpacks to caller-specified paths only.
 - **Effects, payers and budgets:** Read-only parsing and in-memory simulation (`R0`); optional crashpack export writes caller-selected scratch files (`R1`). All fuzz campaigns run under explicit iteration and byte-length bounds.
@@ -13,3 +13,28 @@
 - **Persistent state and restart behavior:** Stateless; crashpacks carry deterministic SHA-256 digests and replay commands.
 - **Evidence and determinism class:** `Simulated` / `Static` readiness fixtures only; never substitutes for Nucleus or bootloader integration evidence.
 - **Unsafe boundary and exclusions:** `#![forbid(unsafe_code)]` at crate root; excluded from all shipped images.
+
+## Replay the G0 grammar checks
+
+From the exported source tree, set `TREE` to its Git tree ID and `BIN` to the matching executable. Use Python 3.10+.
+
+```sh
+python3 -IB scripts/test_lab09_e2e.py --tree "$TREE" --bin "$BIN"
+```
+
+Each invocation starts in fresh scratch space and retains the seeds,
+minimized inputs and redacted JSONL with replay commands. Each process
+exits before the next starts. No service needs teardown. The harness tree
+and binary digest are separate. Verify the latter against the build receipt.
+Exit 0 requires all cases, 1 means a discrepancy and 2 means missing coverage.
+
+In `tests/lab09.rs`, `frozen_corpus_covers_both_targets_deterministically`
+covers the corpus and campaign controls.
+`fos_4rf_valid_4k_and_16k_boot_info_and_valid_handle_ops_pass` and
+`fos_4rf_overflowing_extent_and_stale_generation_route_to_distinct_parsers`
+cover the clean and defective seed routes.
+`pass1_fresh_eyes_regressions_boot_info_and_handle_ops` covers the
+64-bit value and range checks.
+`fos_2ii_padded_defects_minimize_preserving_classification_and_replay_digest`
+covers both minimizations and their fresh-process replays. The integrated
+test also checks one-byte truncations, rights and a missing corpus target.

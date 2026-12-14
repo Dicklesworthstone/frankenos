@@ -260,12 +260,18 @@ def decode_and_validate_boot_info(raw: bytes) -> BootInfo:
 
     if not any(e.kind == KIND_USABLE for e in extents):
         raise ValidationError("NoUsableMemory", "memory map contains no Usable extent")
-    if not any(e.kind == KIND_KERNEL and e.base == k_base and e.length == k_len for e in extents):
-        raise ValidationError("KernelNotCovered", "memory map lacks exact Kernel extent covering kernel span")
-    if not any(e.kind == KIND_BOOTFS and e.base == b_base and e.length == b_len for e in extents):
-        raise ValidationError("BootfsNotCovered", "memory map lacks exact Bootfs extent covering bootfs span")
-    if not any(e.kind == KIND_LOADER_TRANSFER for e in extents):
+    for kind, base, length in ((KIND_KERNEL, k_base, k_len), (KIND_BOOTFS, b_base, b_len)):
+        spans = [(e.base, e.length) for e in extents if e.kind == kind]
+        if spans != [(base, length)]:
+            name = KIND_NAMES[kind]
+            raise ValidationError(f"{name}NotCovered", f"expected one exact {name} extent")
+    transfer = [e for e in extents if e.kind == KIND_LOADER_TRANSFER]
+    if not transfer:
         raise ValidationError("MissingLoaderTransferPage", "memory map lacks protected LoaderTransfer extent")
+    if len(transfer) != 1 or transfer[0].length != granule:
+        raise ValidationError("InvalidLoaderTransferSize", "expected exactly one transfer page")
+    if not transfer[0].flags & FLAG_NO_DUMP:
+        raise ValidationError("DumpableLoaderTransfer", "transfer page must carry NO_DUMP")
     if not any(
         e.kind in (KIND_ACPI, KIND_RESERVED) and e.base <= fw_ptr < e.base + e.length
         for e in extents
@@ -311,7 +317,7 @@ def make_valid_boot_info(arch_name: str, granule: int | None = None, kernel_payl
         MemoryExtent(0x0010_0000, 0x0001_0000, KIND_ACPI),
         MemoryExtent(k_base, k_len, KIND_KERNEL),
         MemoryExtent(b_base, b_len, KIND_BOOTFS),
-        MemoryExtent(0x0060_0000, g, KIND_LOADER_TRANSFER),
+        MemoryExtent(0x0060_0000, g, KIND_LOADER_TRANSFER, FLAG_NO_DUMP),
         MemoryExtent(0x0100_0000, 0x0400_0000, KIND_USABLE),
     )
     fw_ptr = 0x0010_0000 if arch == ARCH_X86_64 else 0x0010_4000
@@ -372,6 +378,17 @@ def sign_manifest(manifest_bytes: bytes) -> str:
     return hmac.new(FIXTURE_TEST_KEY_BYTES, MANIFEST_SIG_DOMAIN + manifest_bytes, hashlib.sha256).hexdigest()
 
 
+def manifest_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValidationError("MalformedManifest", "duplicate manifest field")
+    return fields
+
+
+def digest_matches(value: object, expected: str) -> bool:
+    return isinstance(value, str) and value.isascii() and hmac.compare_digest(value, expected)
+
+
 def build_signed_fixture(arch_name: str, granule: int | None = None) -> dict[str, object]:
     kernel = make_synthetic_elf64(arch_name)
     bootfs = make_synthetic_bootfs(arch_name)
@@ -428,13 +445,13 @@ def verify_signed_fixture(fixture: dict[str, object], expected_arch: str) -> dic
         raise ValidationError("MalformedFixture", "fixture missing required byte payloads or signature")
 
     expected_sig = sign_manifest(manifest_bytes)
-    if not hmac.compare_digest(sig, expected_sig):
+    if not digest_matches(sig, expected_sig):
         raise ValidationError("SignatureMismatch", "manifest signature verification failed before handoff")
 
     try:
-        manifest = json.loads(manifest_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValidationError("MalformedManifest", f"invalid manifest JSON: {exc}") from exc
+        manifest = json.loads(manifest_bytes.decode("utf-8"), object_pairs_hook=manifest_fields)
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise ValidationError("MalformedManifest", "invalid manifest JSON") from exc
     if not isinstance(manifest, dict):
         raise ValidationError("MalformedManifest", "manifest root is not an object")
 
@@ -454,17 +471,17 @@ def verify_signed_fixture(fixture: dict[str, object], expected_arch: str) -> dic
 
     actual_k_sha = hashlib.sha256(kernel).hexdigest()
     manifest_k_sha = manifest.get("kernel_sha256")
-    if not isinstance(manifest_k_sha, str) or not hmac.compare_digest(manifest_k_sha, actual_k_sha):
-        raise ValidationError("KernelTampered", f"kernel sha256 mismatch: expected {manifest_k_sha}, got {actual_k_sha}")
+    if not digest_matches(manifest_k_sha, actual_k_sha):
+        raise ValidationError("KernelTampered", "kernel digest does not match signed manifest")
 
     actual_b_sha = hashlib.sha256(bootfs).hexdigest()
     manifest_b_sha = manifest.get("bootfs_sha256")
-    if not isinstance(manifest_b_sha, str) or not hmac.compare_digest(manifest_b_sha, actual_b_sha):
-        raise ValidationError("BootfsTampered", f"bootfs sha256 mismatch: expected {manifest_b_sha}, got {actual_b_sha}")
+    if not digest_matches(manifest_b_sha, actual_b_sha):
+        raise ValidationError("BootfsTampered", "bootfs digest does not match signed manifest")
 
     actual_bi_sha = hashlib.sha256(bootinfo_bytes).hexdigest()
     manifest_bi_sha = manifest.get("bootinfo_sha256")
-    if not isinstance(manifest_bi_sha, str) or not hmac.compare_digest(manifest_bi_sha, actual_bi_sha):
+    if not digest_matches(manifest_bi_sha, actual_bi_sha):
         raise ValidationError("BootInfoTampered", "bootinfo digest does not match signed manifest")
 
     decoded = decode_and_validate_boot_info(bootinfo_bytes)
@@ -541,6 +558,9 @@ def main(argv: list[str] | None = None) -> int:
             "missing-fw-ptr",
             "fw-in-usable",
             "unknown-extent-flags",
+            "dumpable-transfer",
+            "oversized-transfer",
+            "duplicate-transfer",
         ),
         default="none",
     )
@@ -549,7 +569,7 @@ def main(argv: list[str] | None = None) -> int:
     p_fx.add_argument("--arch", choices=("x86_64", "aarch64"), required=True)
     p_fx.add_argument(
         "--tamper",
-        choices=("none", "kernel-byte", "bootfs-byte", "manifest-byte", "sig-byte", "wrong-arch"),
+        choices=("none", "kernel-byte", "bootfs-byte", "bootinfo-byte", "manifest-byte", "sig-byte", "wrong-arch"),
         default="none",
     )
 
@@ -576,6 +596,17 @@ def main(argv: list[str] | None = None) -> int:
             elif args.mutate == "unknown-extent-flags":
                 e0 = info.extents[0]._replace(flags=0x80)
                 info = info._replace(extents=(e0, *info.extents[1:]))
+            elif args.mutate.endswith("-transfer"):
+                pages = list(info.extents)
+                index = next(i for i, e in enumerate(pages) if e.kind == KIND_LOADER_TRANSFER)
+                page = pages[index]
+                if args.mutate == "dumpable-transfer":
+                    pages[index] = page._replace(flags=0)
+                elif args.mutate == "oversized-transfer":
+                    pages[index] = page._replace(length=2 * info.page_granule)
+                else:
+                    pages.append(page._replace(base=page.base + info.page_granule))
+                info = info._replace(extents=tuple(pages))
 
             wire = encode_boot_info(info)
             if args.mutate == "truncate":
@@ -601,6 +632,8 @@ def main(argv: list[str] | None = None) -> int:
                 fx["kernel"] = flip_byte(bytes(fx["kernel"]), len(bytes(fx["kernel"])) - 1)
             elif args.tamper == "bootfs-byte":
                 fx["bootfs"] = flip_byte(bytes(fx["bootfs"]), 0)
+            elif args.tamper == "bootinfo-byte":
+                fx["bootinfo"] = flip_byte(bytes(fx["bootinfo"]), -1)
             elif args.tamper == "manifest-byte":
                 fx["manifest_bytes"] = flip_byte(bytes(fx["manifest_bytes"]), 2)
             elif args.tamper == "sig-byte":

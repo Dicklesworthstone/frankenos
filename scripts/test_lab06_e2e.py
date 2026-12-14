@@ -10,10 +10,21 @@ Joins:
     `complete-replay` on any lost or tampered boundary event.
 
 Honest C5 verdicts:
-  - `--lane readiness-fixtures` (default): runs all 19 positive & negative controls plus
+  - `--lane readiness-fixtures` (default): runs all positive & negative controls plus
     real host QEMU version probes, explicitly recording `qualifies_native_qemu_boot: false`.
-  - `--lane full-native`: exits `2` (`did-not-run`) until real `FRM.02`/`FRM.03` guest
-    images boot under QEMU (`fos-v3yem`).
+  - `--lane full-native` also boots both supplied raw ESP images under QEMU.
+    Missing guests exit 2. A paired marker pass covers these images only.
+
+Run with Python 3 from the repository root. Use a fresh output path per attempt.
+  python3 -IB scripts/test_lab06_e2e.py --unit -v
+  python3 -IB scripts/test_lab06_e2e.py --events "$BIG_SCRATCH/lab06-01.jsonl"
+  python3 -IB scripts/test_lab06_e2e.py --lane full-native \
+      --x86_64 x86.img x86-attempt --aarch64 arm.img arm-attempt
+Use the attempt IDs embedded in the images. The summary reports guest verdicts
+and image and firmware digests separately from the fixture event stream.
+Optional --lane qemu-smoke needs both QEMU system emulators and EDK2.
+Every child is waited for or reaped on timeout. No writable guest disk is used.
+The case prefixes name the marker, verdict and capsule unit controls below.
 """
 
 from __future__ import annotations
@@ -24,17 +35,19 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
 import uuid
-from typing import Callable
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 import check_lab06 as lab06  # noqa: E402
+from lab_cases import check_fields
+from oracle_readiness import Invalid, Unavailable, decode
 
 CHECKER_SCRIPT = ROOT / "scripts" / "check_lab06.py"
 
@@ -48,6 +61,7 @@ FROZEN_CASES: tuple[tuple[str, list[str], int], ...] = (
     ("fos-bf8-fail-then-ok-rejected", ["marker-check", "--arch", "aarch64", "--case", "fail-then-ok"], 1),
     ("fos-8cs-valid-fixture-passed", ["verdict-check", "--arch", "x86_64", "--case", "valid-fixture"], 0),
     ("fos-8cs-seeded-hang-is-failed", ["verdict-check", "--arch", "x86_64", "--case", "hang"], 1),
+    ("fos-8cs-unobserved-is-did-not-run", ["verdict-check", "--arch", "aarch64", "--case", "unobserved"], 2),
     ("fos-8cs-explicit-fail-is-failed", ["verdict-check", "--arch", "aarch64", "--case", "explicit-fail"], 1),
     ("fos-8cs-missing-image-is-did-not-run", ["verdict-check", "--arch", "x86_64", "--case", "missing-image"], 2),
     ("fos-8cs-unavailable-runner-is-did-not-run", ["verdict-check", "--arch", "aarch64", "--case", "unavailable-runner"], 2),
@@ -58,6 +72,9 @@ FROZEN_CASES: tuple[tuple[str, list[str], int], ...] = (
     ("fos-2ir-capsule-tail-gap-refused", ["capsule-check", "--arch", "aarch64", "--case", "drop-tail"], 1),
     ("fos-2ir-capsule-tamper-chain-refused", ["capsule-check", "--arch", "x86_64", "--case", "tamper-payload"], 1),
     ("fos-2ir-capsule-duplicate-seq-refused", ["capsule-check", "--arch", "aarch64", "--case", "duplicate-seq"], 1),
+    ("fos-2ir-capsule-reordered", ["capsule-check", "--arch", "x86_64", "--case", "reorder"], 1),
+    ("fos-2ir-capsule-foreign", ["capsule-check", "--arch", "aarch64", "--case", "foreign"], 1),
+    ("fos-2ir-capsule-loss", ["capsule-check", "--arch", "x86_64", "--case", "loss-marker"], 1),
 )
 
 
@@ -76,15 +93,17 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def current_git_head() -> str:
-    proc = subprocess.run(
-        ["git", "-C", str(ROOT), "rev-parse", "--short=12", "HEAD"],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=30,
-    )
-    return proc.stdout.strip() if proc.returncode == 0 else "unknown"
+def source_tree() -> str:
+    tree = os.environ.get("FOS_SOURCE_TREE", "")
+    if re.fullmatch("[a-f0-9]{40}", tree):
+        return tree
+    paths = ["scripts/" + name for name in ("check_lab06.py", "test_lab06_e2e.py",
+                                           "lab_cases.py", "oracle_readiness.py")]
+    if not (ROOT / ".git").exists():
+        return "unbound"
+    tree = subprocess.check_output(["git", "write-tree"], cwd=ROOT, text=True, timeout=30).strip()
+    matches = subprocess.run(["git", "diff", "--quiet", tree, "--", *paths], cwd=ROOT, timeout=30)
+    return tree if matches.returncode == 0 else "unbound"
 
 
 def make_scratch_dir() -> Path:
@@ -96,28 +115,38 @@ def make_scratch_dir() -> Path:
 
 def reconcile_events(
     events: list[dict[str, object]],
-    expected_cases: list[str],
     expected_run: str,
+    tree: str,
+    smoke: bool = False,
 ) -> dict[str, object]:
+    inventory = FROZEN_CASES + (QEMU_SMOKE_CASES if smoke else ())
+    subject = sha256_bytes(CHECKER_SCRIPT.read_bytes())
+    expected_cases = [case for case, _, _ in inventory]
+    if any(not isinstance(row, dict) for row in events):
+        raise Invalid("malformed event")
     seen = Counter(str(e.get("case", "")) for e in events)
     duplicates = sorted(c for c, n in seen.items() if n > 1)
     foreign_runs = [str(e.get("run", "")) for e in events if e.get("run") != expected_run]
     unexpected = sorted(set(seen) - set(expected_cases))
     missing = sorted(set(expected_cases) - set(seen))
-    failed = [
-        str(e.get("case", ""))
-        for e in events
-        if e.get("first_divergence") is not None or e.get("leaked_canary") is not False
-    ]
-    passed = [
-        str(e.get("case", ""))
-        for e in events
-        if e.get("first_divergence") is None
-        and e.get("leaked_canary") is False
-        and e.get("run") == expected_run
-        and str(e.get("case", "")) in expected_cases
-    ]
+    failed, passed = [], []
+    for step, ((case, args, code), row) in enumerate(zip(inventory, events), 1):
+        expected = dict(expected_fields(args, code), exit=code)
+        meta = dict(run=expected_run, tree=tree, step=step, case=case, target=args[2],
+                    subject_sha256=subject, fixture=sha256_bytes(json.dumps([subject, args]).encode()),
+                    embedding="HostQemuFirmwareProbe" if args[0] == "qemu-smoke" else "Simulated",
+                    replay_cmd=f"python3 -IB scripts/check_lab06.py {' '.join(args)}",
+                    attempt="attempt-1", expected=expected, first_divergence=None, leaked_canary=False)
+        if (seen[case] != 1 or check_fields(meta, row)
+                or type(row.get("elapsed_ms")) is not int or row["elapsed_ms"] < 0
+                or not isinstance(row.get("observed"), dict)
+                or check_fields(expected, row["observed"])):
+            failed.append(case)
+        else:
+            passed.append(case)
     errors: list[str] = []
+    if not expected_cases or len(expected_cases) != (26 if smoke else 23):
+        errors.append("incomplete case inventory")
     if duplicates:
         errors.append(f"duplicate cases: {duplicates}")
     if foreign_runs:
@@ -140,66 +169,91 @@ def reconcile_events(
     }
 
 
-def validate_case(case_id: str, payload: dict[str, object]) -> str | None:
-    checks: dict[str, Callable[[dict[str, object]], bool]] = {
-        "fos-bf8-x86_64-markers-valid": lambda p: p.get("verdict") == "passed" and p.get("stage_count") == 6,
-        "fos-bf8-aarch64-markers-valid": lambda p: p.get("verdict") == "passed" and p.get("stage_count") == 6,
-        "fos-bf8-missing-stage-rejected": lambda p: p.get("error_code") == "StageOutOfOrder",
-        "fos-bf8-stale-attempt-rejected": lambda p: p.get("error_code") == "ForeignAttemptMarker",
-        "fos-bf8-wrong-arch-rejected": lambda p: p.get("error_code") == "ArchMismatch",
-        "fos-bf8-malformed-then-ok-rejected": lambda p: p.get("error_code") == "MalformedMarker",
-        "fos-bf8-fail-then-ok-rejected": lambda p: p.get("error_code") == "SuccessAfterFailure",
-        "fos-8cs-valid-fixture-passed": lambda p: p.get("verdict") == "passed",
-        "fos-8cs-seeded-hang-is-failed": lambda p: p.get("verdict") == "failed" and p.get("error_code") == "GuestTimeoutHang",
-        "fos-8cs-explicit-fail-is-failed": lambda p: p.get("verdict") == "failed" and p.get("error_code") == "BootStageFailed",
-        "fos-8cs-missing-image-is-did-not-run": lambda p: p.get("verdict") == "did-not-run" and p.get("error_code") == "MissingBootImage",
-        "fos-8cs-unavailable-runner-is-did-not-run": lambda p: p.get("verdict") == "did-not-run" and p.get("error_code") == "UnavailableRunner",
-        "fos-8cs-mixed-pass-and-unrun-is-did-not-run": lambda p: p.get("verdict") == "did-not-run" and p.get("unrun") == ["aarch64"],
-        "fos-2ir-capsule-x86_64-complete": lambda p: p.get("verdict") == "complete-replay" and p.get("complete_replay") is True and p.get("gaps") == [],
-        "fos-2ir-capsule-aarch64-complete": lambda p: p.get("verdict") == "complete-replay" and p.get("complete_replay") is True and p.get("gaps") == [],
-        "fos-2ir-capsule-interior-gap-refuses-complete": lambda p: (
-            p.get("verdict") == "lossy-gap-detected"
-            and p.get("complete_replay") is False
-            and p.get("error_code") == "InteriorEventGap"
-            and isinstance(p.get("gaps"), list)
-            and any(isinstance(g, dict) and g.get("missing_seq") == 3 for g in p["gaps"])
-        ),
-        "fos-2ir-capsule-tail-gap-refused": lambda p: p.get("error_code") == "TailEventGap" and p.get("complete_replay") is False,
-        "fos-2ir-capsule-tamper-chain-refused": lambda p: p.get("error_code") == "CapsuleChainCorrupted" and p.get("complete_replay") is False,
-        "fos-2ir-capsule-duplicate-seq-refused": lambda p: p.get("error_code") == "DuplicateEventSeq",
-        "fos-8cs-live-qemu-x86_64-edk2-hang-is-failed": lambda p: (
-            p.get("verdict") == "failed"
-            and p.get("error_code") == "GuestTimeoutHang"
-            and p.get("evidence_class") == "HostQemuFirmwareProbe"
-            and p.get("firmware_banner_seen") is True
-            and isinstance(p.get("serial_bytes_captured"), int)
-            and p["serial_bytes_captured"] > 0
-            and p.get("qualifies_native_qemu_boot") is False
-        ),
-        "fos-8cs-live-qemu-aarch64-edk2-hang-is-failed": lambda p: (
-            p.get("verdict") == "failed"
-            and p.get("error_code") == "GuestTimeoutHang"
-            and p.get("evidence_class") == "HostQemuFirmwareProbe"
-            and p.get("firmware_banner_seen") is True
-            and isinstance(p.get("serial_bytes_captured"), int)
-            and p["serial_bytes_captured"] > 0
-            and p.get("qualifies_native_qemu_boot") is False
-        ),
-        "fos-8cs-live-qemu-missing-image-is-did-not-run": lambda p: (
-            p.get("verdict") == "did-not-run"
-            and p.get("error_code") == "MissingBootImage"
-        ),
-    }
-    fn = checks.get(case_id)
-    if fn is None:
-        return f"no validator for {case_id}"
-    return None if fn(payload) else f"payload mismatch for {case_id}: {payload}"
+def expected_fields(args: list[str], code: int) -> dict[str, object]:
+    """Freeze both the reason and the outcome, including negative controls."""
+    command, _, arch, _, case = args[:5]
+    stages = ["loader", "handoff", "mmu", "trap", "timer", "ready"]
+    verdict = ("passed", "failed", "did-not-run")[code]
+    if command == "marker-check":
+        marker = dict(unit="fos-bf8", status=verdict, verdict=verdict)
+        if case == "valid":
+            return dict(marker, arch=arch, attempt="boot-att-001", stages_passed=stages,
+                        stage_count=6, error_code=None, evidence_class="Simulated+Static")
+        error, line = {
+            "missing-stage": ("StageOutOfOrder", 3), "stale-attempt": ("ForeignAttemptMarker", 6),
+            "wrong-arch": ("ArchMismatch", 3), "malformed-then-ok": ("MalformedMarker", 3),
+            "fail-then-ok": ("SuccessAfterFailure", 2),
+        }[case]
+        return dict(marker, error_code=error, first_bad_line=line, stages_passed=stages[:line-1])
+    if command == "capsule-check":
+        capture = dict(unit="fos-2ir", status=verdict, complete_replay=code == 0, gaps=[])
+        if case == "valid":
+            # Independently encoded five-event boundary, capture cap-att-001.
+            heads = {
+                "x86_64": "0106a2e428e2e9eed788a6be8d80715340cacc760818b360c5e0919e55e41e96",
+                "aarch64": "728c499e5b0c4a6daab60bde9956f6302744f5629f3e08cba0d6fe9223197c0b",
+            }
+            return dict(capture, arch=arch, attempt="cap-att-001", verdict="complete-replay",
+                        head_sha256=heads[arch], imported_events=5, declared_total=5,
+                        error_code=None, evidence_class="Simulated+Static")
+        if case in ("drop-tail", "drop-interior"):
+            seq = 5 if case == "drop-tail" else 3
+            return dict(capture, verdict="lossy-gap-detected", imported_events=4, declared_total=5,
+                        gaps=[dict(missing_seq=seq, after_seq=seq-1, before_seq=seq+1)],
+                        error_code="TailEventGap" if seq == 5 else "InteriorEventGap")
+        if case == "loss-marker":
+            return dict(capture, verdict="lossy-gap-detected", error_code="ExplicitLoss", loss_markers=[3])
+        if case == "reorder":
+            capture["gaps"] = [dict(missing_seq=2, after_seq=1, before_seq=3)]
+        if case == "tamper-payload":
+            capture["first_bad_seq"] = 3
+        error = {"tamper-payload": "CapsuleChainCorrupted", "duplicate-seq": "DuplicateEventSeq",
+                 "reorder": "OutOfOrderEventSeq", "foreign": "ForeignCapture"}[case]
+        return dict(capture, verdict="refused", error_code=error)
+    boot = dict(unit="fos-8cs", exit_code=code, verdict=verdict)
+    if command == "qemu-smoke":
+        boot.update(arch=arch, attempt=f"qemu-smoke-{arch}")
+        if "--require-image" in args:
+            return dict(boot, error_code="MissingBootImage")
+        return dict(boot, error_code="GuestTimeoutHang", evidence_class="HostQemuFirmwareProbe",
+                    firmware_banner_seen=True, qualifies_native_qemu_boot=False)
+    if case == "mixed-unrun-other-arch":
+        return dict(boot, passed=["x86_64"], failed=[], unrun=["aarch64"])
+    if case in ("valid-fixture", "hang", "unobserved", "explicit-fail"):
+        prefix = {"valid-fixture": stages, "hang": ["loader"]}.get(case, [])
+        boot.update(stages_passed=prefix, stage_count=len(prefix))
+    error = {"valid-fixture": None, "hang": "GuestTimeoutHang", "unobserved": "NoGuestObservation",
+             "explicit-fail": "BootStageFailed", "missing-image": "MissingBootImage",
+             "unavailable-runner": "UnavailableRunner"}[case]
+    return dict(boot, arch=arch, attempt="boot-verdict-001", error_code=error)
 
 
-def run_e2e(events_path: Path | None, lane: str) -> int:
+def native_boots(guests: dict[str, list[str] | None]) -> dict[str, object]:
+    rows = {}
+    for arch in ("x86_64", "aarch64"):
+        spec = guests.get(arch)
+        if spec is None:
+            rows[arch] = dict(arch=arch, verdict="did-not-run", exit_code=2,
+                              error_code="MissingBootImage", qualifies_native_qemu_boot=False)
+            continue
+        image, attempt = spec
+        result = lab06.run_qemu_boot_attempt(arch, attempt, image, timeout_sec=20)
+        if result.get("verdict") == "passed" and (
+            result.get("qualifies_native_qemu_boot") is not True
+            or result.get("evidence_class") != "Native" or result.get("attempt") != attempt
+            or not all(re.fullmatch("[a-f0-9]{64}", result.get(key, ""))
+                       for key in ("image_sha256", "firmware_sha256"))
+        ):
+            raise Invalid("unbound native observation")
+        rows[arch] = result
+    return dict(lab06.aggregate_arch_verdicts(rows), per_arch=rows)
+
+
+def run_e2e(events_path: Path | None, lane: str, guests: dict[str, list[str] | None]) -> int:
     run_id = f"lab06-{uuid.uuid4().hex[:8]}"
     attempt = "attempt-1"
-    tree = current_git_head()
+    tree = source_tree()
+    subject = sha256_bytes(CHECKER_SCRIPT.read_bytes())
     scratch = make_scratch_dir()
     canary = f"CANARY_LAB06_{uuid.uuid4().hex[:10]}"
     events: list[dict[str, object]] = []
@@ -218,32 +272,34 @@ def run_e2e(events_path: Path | None, lane: str) -> int:
         env = os.environ.copy()
         env["FOS_LAB06_CANARY_TOKEN"] = canary
         t0 = time.monotonic()
-        proc = subprocess.run(
-            [sys.executable, "-IB", str(CHECKER_SCRIPT), *cli_args],
-            cwd=str(ROOT),
-            capture_output=True,
-            text=True,
-            env=env,
-            check=False,
-            timeout=30,
-        )
-        elapsed_ms = int((time.monotonic() - t0) * 1000)
-        leaked = (canary in proc.stdout) or (canary in proc.stderr)
-        payload: dict[str, object] | None = None
+        expected = expected_fields(cli_args, expected_exit)
+        observed = {}
+        leaked = False
+        divergence = None
         try:
-            parsed = json.loads(proc.stdout)
-            if isinstance(parsed, dict):
-                payload = parsed
-        except json.JSONDecodeError:
-            payload = None
-
-        divergence: str | None = None
-        if proc.returncode != expected_exit:
-            divergence = f"exit expected {expected_exit}, observed {proc.returncode}"
-        elif payload is None:
-            divergence = f"non-JSON stdout: {proc.stdout[:200]!r}"
-        else:
-            divergence = validate_case(case_id, payload)
+            proc = subprocess.run(
+                [sys.executable, "-IB", str(CHECKER_SCRIPT), *cli_args],
+                cwd=str(ROOT), capture_output=True, env=env, check=False, timeout=30,
+            )
+            leaked = canary.encode() in proc.stdout or canary.encode() in proc.stderr
+            observed["exit"] = proc.returncode
+            if leaked:
+                raise Invalid("canary in child output")
+            payload = decode(proc.stdout)
+            if not isinstance(payload, dict):
+                raise Invalid("expected JSON object")
+            if expected.get("firmware_banner_seen"):
+                size = payload.get("serial_bytes_captured")
+                if type(size) is not int or size <= 0:
+                    raise Invalid("missing firmware observation")
+            divergence = check_fields(expected, payload)
+            if not divergence:
+                observed.update({key: payload[key] for key in expected})
+            if proc.returncode != expected_exit:
+                divergence = f"exit expected {expected_exit}, observed {proc.returncode}"
+        except (Invalid, Unavailable) as exc:
+            divergence = str(exc)
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
 
         events.append(
             {
@@ -252,12 +308,12 @@ def run_e2e(events_path: Path | None, lane: str) -> int:
                 "step": step,
                 "case": case_id,
                 "tree": tree,
-                "fixture": sha256_bytes(f"{case_id}:{' '.join(cli_args)}".encode())[:16],
-                "expected": {"exit": expected_exit},
-                "observed": {
-                    "exit": proc.returncode,
-                    "verdict": payload.get("verdict") if payload else None,
-                },
+                "target": cli_args[2],
+                "embedding": "HostQemuFirmwareProbe" if cli_args[0] == "qemu-smoke" else "Simulated",
+                "subject_sha256": subject,
+                "fixture": sha256_bytes(json.dumps([subject, cli_args]).encode()),
+                "expected": dict(expected, exit=expected_exit),
+                "observed": observed,
                 "first_divergence": divergence,
                 "leaked_canary": leaked,
                 "elapsed_ms": elapsed_ms,
@@ -265,20 +321,22 @@ def run_e2e(events_path: Path | None, lane: str) -> int:
             }
         )
 
-    reconciliation = reconcile_events(events, [c[0] for c in active_cases], run_id)
-
     out_events = events_path or (scratch / "events.jsonl")
     out_events.parent.mkdir(parents=True, exist_ok=True)
-    with out_events.open("w", encoding="utf-8") as fh:
+    with out_events.open("x", encoding="utf-8") as fh:
         for ev in events:
             fh.write(json.dumps(ev, sort_keys=True) + "\n")
+    with out_events.open("rb") as fh:
+        saved = [decode(line) for line in fh]
+    reconciliation = reconcile_events(saved, run_id, tree, lane == "qemu-smoke" and not smoke_missing_prereq)
 
     missing_lanes: list[str] = []
-    if lane == "full-native":
+    native = native_boots(guests) if lane == "full-native" and reconciliation["ok"] else None
+    if native and native["unrun"]:
         missing_lanes.append("native_qemu_guest_boot")
     if smoke_missing_prereq:
         missing_lanes.append("host_qemu_or_edk2_firmware")
-    if not reconciliation["ok"]:
+    if not reconciliation["ok"] or (native and native["failed"]):
         overall_status = "failed"
         exit_code = 1
     elif missing_lanes:
@@ -299,7 +357,8 @@ def run_e2e(events_path: Path | None, lane: str) -> int:
             else "Simulated+Static+HostToolProbe"
         ),
         "status": overall_status,
-        "qualifies_native_qemu_boot": False,
+        "qualifies_native_qemu_boot": native is not None and exit_code == 0,
+        "native_boots": native,
         "host_qemu_probes": qemu_probes,
         "host_edk2_firmware": edk2_present,
         "missing_lanes": missing_lanes,
@@ -311,6 +370,40 @@ def run_e2e(events_path: Path | None, lane: str) -> int:
 
 
 class Lab06UnitTests(unittest.TestCase):
+    def test_fixed_stage_grammar_and_first_failure_on_both_targets(self) -> None:
+        for arch in ("x86_64", "aarch64"):
+            fields = f"arch={arch} attempt=serial.1"
+            stages = ["loader", "handoff", "mmu", "trap", "timer", "ready"]
+            lines = [f"FOS_BOOT:{s} {fields} token=CANARY ok" for s in stages]
+
+            def judge(records: list[str]) -> dict[str, object]:
+                result = lab06.parse_and_judge_markers(
+                    "firmware\r\n" + "\r\n".join(records), arch, "serial.1"
+                )
+                self.assertNotIn("CANARY", json.dumps(result))
+                return result
+
+            good = judge(lines)
+            self.assertEqual(good["verdict"], "passed")
+            self.assertEqual(good["stages_passed"], stages)
+            self.assertEqual([r["line"] for r in good["records"]], list(range(2, 8)))
+            for index, line in enumerate(lines):
+                for invalid in (
+                    line.replace(fields, f"attempt=serial.1 arch={arch}"),
+                    line.replace("token=", "arch="),
+                    line.replace(" ok", "\u3000ok"),
+                    line + "\vhidden",
+                    line.replace("token=", "broken"),
+                ):
+                    bad = judge(lines[:index] + [invalid] + lines[index:])
+                    self.assertEqual((bad["error_code"], bad["first_bad_line"]),
+                                     ("MalformedMarker", index + 2))
+                    self.assertEqual(bad["stages_passed"], stages[:index])
+                bad = judge(lines[:index] + [line[:-2] + "fail", "FOS_BOOT:bad"] + lines[index:])
+                self.assertEqual((bad["error_code"], bad["first_bad_line"]),
+                                 ("SuccessAfterFailure", index + 2))
+                self.assertEqual(judge(lines[:index])["missing_stages"], stages[index:])
+
     def test_fos_bf8_markers_valid_and_malformed_after_ok_rejected(self) -> None:
         for arch in ("x86_64", "aarch64"):
             stream = lab06.make_valid_marker_stream(arch, "att-1")
@@ -340,15 +433,71 @@ class Lab06UnitTests(unittest.TestCase):
         comma_res = lab06.run_qemu_boot_attempt("x86_64", "att-2", image_path="/tmp/a,format=qcow2", require_image=False)
         self.assertEqual((comma_res["verdict"], comma_res["error_code"]), ("failed", "InvalidImagePath"))
 
+    def test_serial_deadline_requires_observation_and_two_distinct_targets(self) -> None:
+        good = {}
+        for arch in ("x86_64", "aarch64"):
+            start = f"FOS_BOOT:loader arch={arch} attempt=observe ".encode()
+            for raw, code, error in (
+                (b"", 2, "NoGuestObservation"),
+                (b"UEFI started\n", 2, "NoGuestObservation"),
+                (start + b"ok\n", 1, "GuestTimeoutHang"),
+                (start + b"fail\n", 1, "BootStageFailed"),
+                (start.replace(b"observe", b"other") + b"ok\n", 1, "ForeignAttemptMarker"),
+            ):
+                row = lab06.judge_serial(arch, "observe", raw, timed_out=True)
+                self.assertEqual((row["exit_code"], row["error_code"]), (code, error))
+            good[arch] = lab06.classify_boot_outcome(arch, "observe", "valid-fixture")
+        self.assertEqual(lab06.aggregate_arch_verdicts(good)["verdict"], "passed")
+        self.assertEqual(lab06.aggregate_arch_verdicts({})["exit_code"], 2)
+        for replacement in (good["x86_64"], dict(good["aarch64"], stages_passed=[]),
+                            dict(good["aarch64"], exit_code=False)):
+            self.assertEqual(lab06.aggregate_arch_verdicts({**good, "aarch64": replacement})["exit_code"], 1)
+
+    def test_native_profile_requires_real_stage_fields(self) -> None:
+        profiles = {
+            "x86_64": (
+                "granule=4096 nx=1 smep=1 smap=1 x2apic=1 entropy_sources=2 transfer_wiped=1",
+                "granule=4096 levels=4 wx=enforced smep=1 smap=1 guard=unmapped",
+                "bp_vector=3 bp_count=1 pf_vector=14 pf_count=1 pf_err=0 cr2_matched=1",
+                "source=x2apic_oneshot irqs=1 deferred_while_masked=1 tsc_monotonic=1",
+            ),
+            "aarch64": (
+                "el=1 granule=4096 desc=acpi pan=1 lse=1 gic=3 entropy_sources=2 transfer_wiped=1",
+                "granule=4096 levels=3 pan=1 wx=enforced wxn=1 guard=unmapped",
+                "brk_ec=0x3c brk_count=1 abort_ec=0x25 abort_count=1 dfsc=7 far_matched=1",
+                "source=gicv3_generic_timer ppi=30 irqs=1 deferred_while_masked=1",
+            ),
+        }
+        for arch, details in profiles.items():
+            def judge(stream: str) -> dict[str, object]:
+                return lab06.judge_serial(arch, "profile", stream.encode(), timed_out=False,
+                                          frame_profile=True)
+
+            stages = ("loader", "handoff", "mmu", "trap", "timer", "ready")
+            fields = ("slot=0 trial=0 exit_boot_services=1", *details, "granule=4096 status=brought_up")
+            stream = "\n".join(f"FOS_BOOT:{stage} arch={arch} attempt=profile {data} ok"
+                               for stage, data in zip(stages, fields, strict=True))
+            self.assertEqual(judge(stream)["verdict"], "passed")
+            self.assertEqual(judge(lab06.make_valid_marker_stream(arch, "profile"))["verdict"], "failed")
+            for line, token in enumerate(("exit_boot_services", "transfer_wiped", "guard",
+                                          "bp_count" if arch == "x86_64" else "brk_count",
+                                          "deferred_while_masked", "status"), 1):
+                bad = judge(stream.replace(token + "=", "other="))
+                self.assertEqual((bad["first_bad_line"], bad["error_code"]), (line, "FrameObservationMismatch"))
+            if arch == "aarch64":
+                self.assertEqual(judge(stream.replace("desc=acpi", "desc=dtb"))["verdict"], "passed")
+                self.assertEqual(judge(stream.replace("gic=3", "gic=2"))["first_bad_line"], 2)
+
     def test_fos_2ir_replay_capsule_interior_gap_refuses_complete(self) -> None:
         cap = lab06.build_synthetic_replay_capsule("aarch64", "att-3")
-        ok = lab06.import_replay_capsule(cap)
+        expected = lab06.ExpectedCapture("aarch64", "att-3", 5, cap["head_sha256"])
+        ok = lab06.import_replay_capsule(cap, expected)
         self.assertEqual(ok["verdict"], "complete-replay")
         self.assertTrue(ok["complete_replay"])
 
         # Remove interior seq 3 -> MUST preserve gap and refuse complete-replay!
         gapped = {**cap, "events": [e for e in list(cap["events"]) if e["seq"] != 3]}
-        res = lab06.import_replay_capsule(gapped)
+        res = lab06.import_replay_capsule(gapped, expected)
         self.assertEqual(res["verdict"], "lossy-gap-detected")
         self.assertFalse(res["complete_replay"])
         self.assertEqual(res["error_code"], "InteriorEventGap")
@@ -356,12 +505,12 @@ class Lab06UnitTests(unittest.TestCase):
 
         # Extra event past declared total_events -> MUST refuse!
         over = {**cap, "total_events": 4}
-        res_over = lab06.import_replay_capsule(over)
+        res_over = lab06.import_replay_capsule(over, expected)
         self.assertEqual(res_over["error_code"], "SeqExceedsDeclaredTotal")
         self.assertFalse(res_over["complete_replay"])
 
         # Bool-as-int schema (True == 1 trap) -> MUST refuse!
-        res_bool = lab06.import_replay_capsule({**cap, "schema": True})
+        res_bool = lab06.import_replay_capsule({**cap, "schema": True}, expected)
         self.assertEqual(res_bool["error_code"], "UnsupportedCapsuleSchema")
 
         # Extra unknown arch target in aggregation -> MUST fail closed!
@@ -373,6 +522,37 @@ class Lab06UnitTests(unittest.TestCase):
             }
         )
         self.assertEqual((agg_extra["verdict"], agg_extra["exit_code"]), ("failed", 1))
+
+    def test_capture_identity_order_and_declared_losses(self) -> None:
+        for arch in ("aarch64", "x86_64"):
+            cap = lab06.build_synthetic_replay_capsule(arch, "original")
+            expected = lab06.ExpectedCapture(arch, "original", 5, cap["head_sha256"])
+            other = lab06.build_synthetic_replay_capsule(arch, "other")
+            events = cap["events"]
+            for bad, error in (
+                (other, "ForeignCapture"),
+                ({**other, "attempt": "original"}, "CapsuleChainCorrupted"),
+                ({**cap, "events": [events[1], events[0], *events[2:]]}, "OutOfOrderEventSeq"),
+                ({**cap, "total_events": 2**63}, "CaptureLengthMismatch"),
+                ({**cap, "events": events[:-1], "total_events": 4,
+                  "head_sha256": events[3]["sha256"]}, "CaptureLengthMismatch"),
+                ({**cap, "events": [dict(events[0], loss=True), *events[1:]]}, "MalformedEvent"),
+            ):
+                got = lab06.import_replay_capsule(bad, expected)
+                self.assertIs(got["complete_replay"], False)
+                self.assertEqual(got["error_code"], error)
+
+            # A correctly chained loss is still a gap in the observations.
+            events[2].update(kind="loss", payload="excluded")
+            prev = events[1]["sha256"]
+            for ev in events[2:]:
+                encoded = json.dumps([prev, ev["seq"], ev["kind"], ev["payload"]], separators=(",", ":"))
+                ev.update(prev_sha256=prev, sha256=sha256_bytes(encoded.encode()))
+                prev = ev["sha256"]
+            cap["head_sha256"] = prev
+            loss = lab06.import_replay_capsule(cap, lab06.ExpectedCapture(arch, "original", 5, prev))
+            self.assertIs(loss["complete_replay"], False)
+            self.assertEqual((loss["loss_markers"], loss["chain_broken_at"]), ([3], None))
 
     def test_fos_qd1_full_native_lane_exits_2_did_not_run(self) -> None:
         proc = subprocess.run(
@@ -390,6 +570,23 @@ class Lab06UnitTests(unittest.TestCase):
             self.fail(f"non-JSON summary: {exc}: {proc.stdout!r}")
         self.assertEqual(summary["status"], "did-not-run")
         self.assertFalse(summary["qualifies_native_qemu_boot"])
+        self.assertEqual(summary["missing_lanes"], ["native_qemu_guest_boot"])
+        self.assertEqual(summary["native_boots"]["unrun"], ["x86_64", "aarch64"])
+        self.assertEqual(summary["reconciliation"], dict(ok=True, expected=23, passed=23,
+                                                        failed=0, unrun=0, errors=[]))
+        with Path(summary["events_path"]).open("rb") as fh:
+            rows = [decode(line) for line in fh]
+        run, tree = summary["run"], summary["tree"]
+        self.assertTrue(reconcile_events(rows, run, tree)["ok"])
+        for bad in ([], rows[:-1], rows + rows[:1], rows[::-1],
+                    [dict(rows[0], run="foreign"), *rows[1:]],
+                    [dict(rows[0], step=True), *rows[1:]],
+                    [dict(rows[0], subject_sha256="0"*64), *rows[1:]]):
+            self.assertFalse(reconcile_events(bad, run, tree)["ok"])
+        for i, row in enumerate(rows):
+            changed = dict(row["observed"], verdict="passed" if row["observed"]["exit"] else "failed")
+            mutated = rows[:i] + [dict(row, observed=changed, expected=changed)] + rows[i+1:]
+            self.assertFalse(reconcile_events(mutated, run, tree)["ok"], row["case"])
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -399,15 +596,32 @@ def main(argv: list[str] | None = None) -> int:
         "--lane",
         choices=("readiness-fixtures", "qemu-smoke", "full-native"),
         default="readiness-fixtures",
-        help="Execution lane: readiness-fixtures (19 controls), qemu-smoke (19 + live x86_64/aarch64 QEMU EDK2 probes), or full-native (exit 2 did-not-run)",
+        help="Run fixtures, add QEMU EDK2 probes, or boot both supplied ESP images",
     )
+    for arch in ("x86_64", "aarch64"):
+        parser.add_argument("--" + arch, nargs=2, metavar=("IMAGE", "ATTEMPT"),
+                            help=f"Read-only {arch} raw ESP image and expected boot attempt")
     parser.add_argument("--events", type=Path, default=None, help="Optional JSONL events path")
     args, rest = parser.parse_known_args(argv)
+    guests = {"x86_64": args.x86_64, "aarch64": args.aarch64}
+    if any(guests.values()) and (args.unit or args.lane != "full-native"):
+        parser.error("guest images require --lane full-native")
     if args.unit:
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(Lab06UnitTests)
         runner = unittest.TextTestRunner(verbosity=2 if "-v" in rest else 1)
         return 0 if runner.run(suite).wasSuccessful() else 1
-    return run_e2e(args.events, args.lane)
+    if rest:
+        parser.error("unexpected arguments")
+    try:
+        return run_e2e(args.events, args.lane, guests)
+    except (OSError, subprocess.SubprocessError):
+        print(json.dumps(dict(status="did-not-run", lane=args.lane, qualifies_native_qemu_boot=False,
+                              reason="runner, source tree or fresh output unavailable")))
+        return 2
+    except (Invalid, Unavailable):
+        print(json.dumps(dict(status="failed", lane=args.lane, qualifies_native_qemu_boot=False,
+                              reason="unreadable case record")))
+        return 1
 
 
 if __name__ == "__main__":

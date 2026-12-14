@@ -4,8 +4,8 @@
 - **Layer:** Lab (`crates/lab/fos-simdev`, standalone `std`-only workspace; zero external crates, zero wall clock, zero host randomness, zero C/C++).
 - **Principal:** Development simulator and gate harness tool; excluded from all shipped kernel and service images.
 - **Provided and consumed interfaces:**
-  - CLI subcommands: `boot-clean`, `entropy-exhaust`, `drop-boot-response`, `replay-fault-plan`, `fault-table`, `simultaneous-timers`.
-  - Consumes and emits deterministic fault plans (`fault_plan.json`) and canonical SHA-256 trace digests.
+  - The CLI runs `boot-clean`, `entropy-exhaust`, `drop-boot-response`, `post-completion-fault`, `replay-fault-plan` and `fault-table`.
+  - Fault plans use canonical line-oriented text. Both timers expire at tick 10 during a clean boot.
 - **Capabilities and reason:** Reads/writes caller-specified fault-plan fixture files only; never accesses host clock or host entropy.
 - **Effects, payers and budgets:** Purely deterministic in-memory simulation (`R0`); optional fault-plan export writes caller-selected scratch files (`R1`).
 - **Invariants:** Enforces §29.2 determinism (`f(build, config, seed, fault_plan)`). Identical inputs produce bit-for-bit identical event traces and digests across independent processes. Exhausted entropy tape fails closed (`EntropyExhausted`) without ever consulting host randomness.
@@ -13,3 +13,25 @@
 - **Persistent state and restart behavior:** Stateless; replayable fault plans serialize the full seed, tape, and fault rules.
 - **Evidence and determinism class:** `Simulated` only; never claims hardware or QEMU evidence.
 - **Unsafe boundary and exclusions:** `#![forbid(unsafe_code)]` at crate root; excluded from shipped images.
+
+## Replay the G0 device checks
+
+From the exported source tree, set `TREE` to its Git tree ID and `BIN` to the matching executable. Use Python 3.10+.
+
+```sh
+python3 -IB scripts/test_lab03_e2e.py --tree "$TREE" --bin "$BIN"
+```
+
+Each run uses fresh scratch space and retains the plans and redacted JSONL
+with replay commands. Child processes exit before the next case starts.
+No service needs teardown. Exit 0 requires all cases, 1 means a discrepancy
+and 2 means missing observations. Verify the executable digest against the
+build receipt separately from the harness tree.
+
+In `tests/lab03.rs`, `fos_8x4_simultaneous_timers_delayed_irq_and_entropy_exhaustion`
+covers clean boot, timer ties, masking and the entropy cases.
+`fos_f7f_fault_table_and_saved_fault_plan_boot_replay` covers the table,
+dropped response and saved plan cases.
+`pass1_event_driven_ticks_short_deadline_and_post_completion_faults`
+checks time and completion boundaries. The integrated test exercises each
+of the ten faults twice and checks missing-plan refusal.

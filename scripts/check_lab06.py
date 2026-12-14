@@ -21,6 +21,7 @@ Evidence honesty (Doctrine C5):
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import hashlib
 import json
 import math
@@ -35,6 +36,30 @@ VALID_ARCHES = frozenset({"x86_64", "aarch64"})
 MARKER_PREFIX = "FOS_BOOT:"
 KEY_VAL_RE = re.compile(r"^[a-z][a-z0-9_]*=[A-Za-z0-9._:/-]+$")
 STAGE_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
+
+# Native Frame probes carry stronger observations than the G0 grammar fixtures.
+# Check fields at the stage that produced them, never by searching the whole console.
+FRAME_FIELDS = {
+    "x86_64": {
+        "handoff": dict(nx="1", smep="1", smap="1", x2apic="1"),
+        "mmu": dict(levels="4", smep="1", smap="1"),
+        "trap": dict(bp_vector="3", bp_count="1", pf_vector="14", pf_count="1", cr2_matched="1"),
+        "timer": dict(source="x2apic_oneshot", tsc_monotonic="1"),
+    },
+    "aarch64": {
+        "handoff": dict(el="1", pan="1", lse="1", gic="3"),
+        "mmu": dict(levels="3", pan="1", wxn="1"),
+        "trap": dict(brk_ec="0x3c", brk_count="1", abort_ec="0x25", abort_count="1", far_matched="1"),
+        "timer": dict(source="gicv3_generic_timer", ppi="30"),
+    },
+}
+COMMON_FIELDS = {
+    "loader": dict(exit_boot_services="1"),
+    "handoff": dict(granule="4096", transfer_wiped="1"),
+    "mmu": dict(granule="4096", wx="enforced", guard="unmapped"),
+    "timer": dict(irqs="1", deferred_while_masked="1"),
+    "ready": dict(granule="4096", status="brought_up"),
+}
 
 # Fixed allowlist of QEMU binaries and EDK2 firmware paths inspected on host.
 QEMU_BINARIES: dict[str, str] = {
@@ -69,8 +94,23 @@ def parse_and_judge_markers(
     console_text: str,
     expected_arch: str,
     expected_attempt: str,
-    required_stages: tuple[str, ...] = REQUIRED_STAGES,
+    *,
+    frame_profile: bool = False,
 ) -> dict[str, object]:
+    seen_stages: list[str] = []
+
+    def reject(code: str, line_no: int, detail: str) -> dict[str, object]:
+        # Only the location and trusted grammar belong in a failure report.
+        return {
+            "unit": "fos-bf8",
+            "status": "failed",
+            "verdict": "failed",
+            "error_code": code,
+            "detail": f"line {line_no}: {detail}",
+            "first_bad_line": line_no,
+            "stages_passed": seen_stages,
+        }
+
     if expected_arch not in VALID_ARCHES:
         return {
             "unit": "fos-bf8",
@@ -92,165 +132,77 @@ def parse_and_judge_markers(
             "stages_passed": [],
         }
 
-    seen_stages: list[str] = []
-    expected_idx = 0
-    saw_failure: tuple[int, str, str] | None = None
-    saw_malformed: tuple[int, str, str] | None = None
+    failed_line: int | None = None
     parsed_records: list[dict[str, object]] = []
 
-    for line_no, raw_line in enumerate(console_text.splitlines(), start=1):
-        line = raw_line.strip()
+    # Serial framing is LF or CRLF. Unicode splitlines()/split() also
+    # consume vertical tabs and other controls inside a damaged marker.
+    for line_no, raw_line in enumerate(console_text.split("\n"), start=1):
+        line = raw_line.removesuffix("\r").strip(" \t")
         if not line.startswith(MARKER_PREFIX):
+            if line.lstrip().startswith(MARKER_PREFIX) and failed_line is None:
+                return reject("MalformedMarker", line_no, "invalid marker prefix padding")
             continue
 
-        tokens = line.split()
-        stage = tokens[0][len(MARKER_PREFIX) :]
-        if not stage or not STAGE_RE.fullmatch(stage) or len(tokens) < 3:
-            if saw_malformed is None:
-                saw_malformed = (line_no, "MalformedMarker", f"malformed FOS_BOOT line: {line!r}")
+        tokens = line.split(" ")
+        if failed_line is not None:
+            if tokens[-1] == "ok":
+                return reject("SuccessAfterFailure", failed_line, f"success followed a failed stage at line {line_no}")
             continue
+        stage = tokens[0][len(MARKER_PREFIX) :]
+        if (not STAGE_RE.fullmatch(stage) or len(tokens) < 4
+                or not tokens[1].startswith("arch=") or not tokens[2].startswith("attempt=")):
+            return reject("MalformedMarker", line_no, "expected stage, arch and attempt in order")
 
         verdict_tok = tokens[-1]
         if verdict_tok not in ("ok", "fail"):
-            if saw_malformed is None:
-                saw_malformed = (
-                    line_no,
-                    "MalformedMarker",
-                    f"invalid terminal token `{verdict_tok}` on stage `{stage}`",
-                )
-            continue
+            return reject("MalformedMarker", line_no, "expected terminal ok or fail")
 
         kv: dict[str, str] = {}
-        kv_bad = False
         for tok in tokens[1:-1]:
             if not KEY_VAL_RE.fullmatch(tok):
-                if saw_malformed is None:
-                    saw_malformed = (line_no, "MalformedMarker", f"malformed field `{tok}` on stage `{stage}`")
-                kv_bad = True
-                break
+                return reject("MalformedMarker", line_no, "malformed field")
             k, v = tok.split("=", 1)
             if k in kv:
-                if saw_malformed is None:
-                    saw_malformed = (line_no, "MalformedMarker", f"duplicate field `{k}` on stage `{stage}`")
-                kv_bad = True
-                break
+                return reject("MalformedMarker", line_no, "duplicate field")
             kv[k] = v
-        if kv_bad:
-            continue
-
-        if "arch" not in kv or "attempt" not in kv:
-            if saw_malformed is None:
-                saw_malformed = (
-                    line_no,
-                    "MalformedMarker",
-                    f"stage `{stage}` missing mandatory arch/attempt fields",
-                )
-            continue
-
-        # Report an earlier malformed mandatory marker before inspecting subsequent markers.
-        if saw_malformed is not None:
-            bad_ln, code, detail = saw_malformed
-            return {
-                "unit": "fos-bf8",
-                "status": "failed",
-                "verdict": "failed",
-                "error_code": code,
-                "detail": f"line {bad_ln}: {detail} (later `{stage} {verdict_tok}` at line {line_no} rejected)",
-                "first_bad_line": bad_ln,
-                "stages_passed": seen_stages,
-            }
 
         if kv["arch"] != expected_arch:
-            return {
-                "unit": "fos-bf8",
-                "status": "failed",
-                "verdict": "failed",
-                "error_code": "ArchMismatch",
-                "detail": f"line {line_no}: marker arch `{kv['arch']}` != expected `{expected_arch}`",
-                "first_bad_line": line_no,
-                "stages_passed": seen_stages,
-            }
+            return reject("ArchMismatch", line_no, "marker belongs to another architecture")
 
         if kv["attempt"] != expected_attempt:
-            return {
-                "unit": "fos-bf8",
-                "status": "failed",
-                "verdict": "failed",
-                "error_code": "ForeignAttemptMarker",
-                "detail": f"line {line_no}: marker attempt `{kv['attempt']}` != expected `{expected_attempt}`",
-                "first_bad_line": line_no,
-                "stages_passed": seen_stages,
-            }
+            return reject("ForeignAttemptMarker", line_no, "marker belongs to another attempt")
 
         if verdict_tok == "fail":
-            if saw_failure is None:
-                saw_failure = (line_no, "BootStageFailed", f"stage `{stage}` reported fail (fields={kv})")
+            failed_line = line_no
             continue
 
-        if saw_failure is not None:
-            fail_ln, _code, detail = saw_failure
-            return {
-                "unit": "fos-bf8",
-                "status": "failed",
-                "verdict": "failed",
-                "error_code": "SuccessAfterFailure",
-                "detail": f"line {line_no}: `{stage} ok` appeared after failure at line {fail_ln} ({detail})",
-                "first_bad_line": fail_ln,
-                "stages_passed": seen_stages,
-            }
-
         if stage in seen_stages:
-            return {
-                "unit": "fos-bf8",
-                "status": "failed",
-                "verdict": "failed",
-                "error_code": "DuplicateStage",
-                "detail": f"line {line_no}: duplicate stage `{stage}`",
-                "first_bad_line": line_no,
-                "stages_passed": seen_stages,
-            }
+            return reject("DuplicateStage", line_no, "repeated stage")
 
-        if expected_idx >= len(required_stages) or stage != required_stages[expected_idx]:
-            exp = required_stages[expected_idx] if expected_idx < len(required_stages) else "<none>"
-            return {
-                "unit": "fos-bf8",
-                "status": "failed",
-                "verdict": "failed",
-                "error_code": "StageOutOfOrder",
-                "detail": f"line {line_no}: expected stage `{exp}`, observed `{stage}`",
-                "first_bad_line": line_no,
-                "stages_passed": seen_stages,
-            }
+        idx = len(seen_stages)
+        if idx >= len(REQUIRED_STAGES) or stage != REQUIRED_STAGES[idx]:
+            exp = REQUIRED_STAGES[idx] if idx < len(REQUIRED_STAGES) else "<end>"
+            return reject("StageOutOfOrder", line_no, f"expected stage {exp}")
 
+        if frame_profile:
+            fields = COMMON_FIELDS.get(stage, {}) | FRAME_FIELDS[expected_arch].get(stage, {})
+            for key, value in fields.items():
+                if kv.get(key) != value:
+                    return reject("FrameObservationMismatch", line_no, f"expected {stage} {key}={value}")
+            if stage == "handoff":
+                if not re.fullmatch("[1-9][0-9]*", kv.get("entropy_sources", "")):
+                    return reject("FrameObservationMismatch", line_no, "missing entropy source")
+                if expected_arch == "aarch64" and kv.get("desc") not in ("acpi", "dtb"):
+                    return reject("FrameObservationMismatch", line_no, "missing platform description")
         seen_stages.append(stage)
-        expected_idx += 1
-        parsed_records.append({"line": line_no, "stage": stage, "fields": kv, "verdict": verdict_tok})
+        parsed_records.append({"line": line_no, "stage": stage, "verdict": verdict_tok,
+                               "fields": {"arch": expected_arch, "attempt": expected_attempt}})
 
-    if saw_malformed is not None:
-        bad_ln, code, detail = saw_malformed
-        return {
-            "unit": "fos-bf8",
-            "status": "failed",
-            "verdict": "failed",
-            "error_code": code,
-            "detail": f"line {bad_ln}: {detail}",
-            "first_bad_line": bad_ln,
-            "stages_passed": seen_stages,
-        }
+    if failed_line is not None:
+        return reject("BootStageFailed", failed_line, "boot stage reported fail")
 
-    if saw_failure is not None:
-        fail_ln, code, detail = saw_failure
-        return {
-            "unit": "fos-bf8",
-            "status": "failed",
-            "verdict": "failed",
-            "error_code": code,
-            "detail": f"line {fail_ln}: {detail}",
-            "first_bad_line": fail_ln,
-            "stages_passed": seen_stages,
-        }
-
-    missing = list(required_stages[expected_idx:])
+    missing = list(REQUIRED_STAGES[len(seen_stages):])
     if missing:
         return {
             "unit": "fos-bf8",
@@ -316,7 +268,7 @@ def build_qemu_argv(
             "-machine",
             "q35",
             "-cpu",
-            cpu_override or "qemu64,+smep,+smap,+x2apic",
+            cpu_override or "qemu64,+smep,+smap,+x2apic,+rdrand",
             "-m",
             "128M",
             "-nographic",
@@ -332,7 +284,7 @@ def build_qemu_argv(
         argv = [
             qemu_bin,
             "-machine",
-            "virt",
+            "virt,gic-version=3",
             "-cpu",
             cpu_override or "max",
             "-m",
@@ -348,9 +300,35 @@ def build_qemu_argv(
         ]
     else:
         raise ValueError(f"unsupported arch {arch!r}")
+    argv.extend(["-nic", "none"])
     if image_path is not None:
         argv.extend(["-drive", f"if=virtio,format=raw,readonly=on,file={image_path}"])
     return argv
+
+
+def judge_serial(arch: str, attempt: str, raw: bytes, *, timed_out: bool,
+                 firmware_only: bool = False, frame_profile: bool = False) -> dict[str, object]:
+    """A deadline is a guest failure only after observing the requested target."""
+    text = ANSI_CSI_RE.sub("", raw.decode("utf-8", errors="replace"))
+    banner = any(tok in text for tok in ("UEFI", "EFI", "BdsDxe", "FOS_BOOT:"))
+    markers = parse_and_judge_markers(text, arch, attempt, frame_profile=frame_profile)
+    stages = markers["stages_passed"]
+    error = markers["error_code"]
+    if firmware_only:
+        # A firmware-only timeout exercises the launcher, never a kernel.
+        code, error = (1, "GuestTimeoutHang") if banner and timed_out else (2, "NoGuestObservation")
+    elif error and error != "MissingMandatoryStages":
+        code = 1
+    elif not stages:
+        code, error = 2, "NoGuestObservation"
+    elif timed_out:
+        code, error = 1, "GuestTimeoutHang" if error else "GuestShutdownTimeout"
+    else:
+        code = 1 if error else 0
+    return dict(unit="fos-8cs", arch=arch, attempt=attempt,
+                verdict=("passed", "failed", "did-not-run")[code], exit_code=code,
+                error_code=error, firmware_banner_seen=banner, serial_bytes_captured=len(raw),
+                stages_passed=stages, stage_count=len(stages), first_bad_line=markers.get("first_bad_line"))
 
 
 def run_qemu_boot_attempt(
@@ -365,8 +343,8 @@ def run_qemu_boot_attempt(
 
     Evidence honesty (C5):
       - Missing binary, missing firmware, or missing required image -> `did-not-run` (exit 2).
-      - Started QEMU process that times out without completing `FOS_BOOT:ready ok` -> `failed`
-        (`GuestTimeoutHang`, exit 1), never `did-not-run`.
+      - A matching loader marker followed by silence through the deadline fails.
+        A launcher failure or an unobserved guest supplies no hang evidence.
       - Without a real FrankenOS boot image (`require_image=False`), evidence is tagged
         `HostQemuFirmwareProbe` and never qualifies native kernel boot.
     """
@@ -443,7 +421,7 @@ def run_qemu_boot_attempt(
             "error_code": "MissingFirmware",
             "detail": f"EDK2 UEFI firmware for `{arch}` not found",
         }
-    if require_image and (image_path is None or not Path(image_path).is_file()):
+    if (require_image or image_path is not None) and (image_path is None or not Path(image_path).is_file()):
         return {
             "unit": "fos-8cs",
             "arch": arch,
@@ -451,12 +429,28 @@ def run_qemu_boot_attempt(
             "verdict": "did-not-run",
             "exit_code": 2,
             "error_code": "MissingBootImage",
-            "detail": f"boot image `{image_path}` does not exist (QEMU not launched)",
+            "detail": "a regular boot image is required (QEMU not launched)",
         }
 
+    if image_path is not None:
+        # Resolve as a local file before passing it to the QEMU drive parser.
+        image_path = str(Path(image_path).resolve())
+        if any(ch in image_path for ch in ",\n\r"):
+            return dict(unit="fos-8cs", arch=arch, attempt=attempt, verdict="failed",
+                        exit_code=1, error_code="InvalidImagePath", qualifies_native_qemu_boot=False)
     argv = build_qemu_argv(arch, qemu_bin, firmware_path, image_path=image_path, cpu_override=cpu_override)
     evidence_class = "Native" if image_path is not None else "HostQemuFirmwareProbe"
+
+    def inputs() -> dict[str, str]:
+        digests = {}
+        for name, path in (("image", image_path), ("firmware", firmware_path)):
+            if path:
+                with Path(path).open("rb") as source:
+                    digests[name + "_sha256"] = hashlib.file_digest(source, "sha256").hexdigest()
+        return digests
+
     try:
+        before = inputs()
         proc = subprocess.run(
             argv,
             stdin=subprocess.DEVNULL,
@@ -464,45 +458,25 @@ def run_qemu_boot_attempt(
             timeout=timeout_sec,
             check=False,
         )
-        raw_out = proc.stdout.decode("utf-8", errors="replace") if isinstance(proc.stdout, bytes) else str(proc.stdout or "")
-        clean_out = ANSI_CSI_RE.sub("", raw_out)
-        judged = parse_and_judge_markers(clean_out, arch, attempt)
-        banner_seen = any(tok in clean_out for tok in ("UEFI", "EFI", "BdsDxe", "FOS_BOOT:"))
-        passed = judged["verdict"] == "passed" and image_path is not None
-        return {
-            "unit": "fos-8cs",
-            "arch": arch,
-            "attempt": attempt,
-            "evidence_class": evidence_class,
-            "verdict": "passed" if passed else "failed",
-            "exit_code": 0 if passed else 1,
-            "error_code": None if passed else judged["error_code"],
-            "firmware_path": firmware_path,
-            "firmware_banner_seen": banner_seen,
-            "serial_bytes_captured": len(raw_out.encode("utf-8")),
-            "stages_passed": judged.get("stages_passed", []),
-            "qemu_returncode": proc.returncode,
-            "qualifies_native_qemu_boot": passed,
-        }
+        judged = judge_serial(arch, attempt, proc.stdout, timed_out=False,
+                              firmware_only=image_path is None, frame_profile=image_path is not None)
+        judged["qemu_returncode"] = proc.returncode
     except subprocess.TimeoutExpired as exc:
-        raw_bytes = exc.stdout if isinstance(exc.stdout, bytes) else (exc.stdout.encode("utf-8") if isinstance(exc.stdout, str) else b"")
-        raw_out = raw_bytes.decode("utf-8", errors="replace")
-        clean_out = ANSI_CSI_RE.sub("", raw_out)
-        banner_seen = any(tok in clean_out for tok in ("UEFI", "EFI", "BdsDxe", "FOS_BOOT:"))
-        return {
-            "unit": "fos-8cs",
-            "arch": arch,
-            "attempt": attempt,
-            "evidence_class": evidence_class,
-            "verdict": "failed",
-            "exit_code": 1,
-            "error_code": "GuestTimeoutHang",
-            "detail": f"live QEMU `{arch}` guest timed out after {timeout_sec:.2f}s without FOS_BOOT:ready ok",
-            "firmware_path": firmware_path,
-            "firmware_banner_seen": banner_seen,
-            "serial_bytes_captured": len(raw_bytes),
-            "qualifies_native_qemu_boot": False,
-        }
+        judged = judge_serial(arch, attempt, exc.stdout or b"", timed_out=True,
+                              firmware_only=image_path is None, frame_profile=image_path is not None)
+    except OSError:
+        return dict(unit="fos-8cs", arch=arch, attempt=attempt, verdict="did-not-run",
+                    exit_code=2, error_code="UnavailableRunner", qualifies_native_qemu_boot=False)
+    try:
+        if before != inputs():
+            return dict(unit="fos-8cs", arch=arch, attempt=attempt, verdict="failed",
+                        exit_code=1, error_code="BootInputChanged", qualifies_native_qemu_boot=False)
+    except OSError:
+        return dict(unit="fos-8cs", arch=arch, attempt=attempt, verdict="did-not-run",
+                    exit_code=2, error_code="BootInputUnavailable", qualifies_native_qemu_boot=False)
+    return dict(judged, **before, firmware_path=firmware_path, evidence_class=evidence_class,
+                machine=argv[2], cpu=argv[4], timeout_sec=timeout_sec,
+                qualifies_native_qemu_boot=judged["verdict"] == "passed")
 
 
 def probe_host_qemu(arch: str) -> dict[str, object]:
@@ -519,13 +493,11 @@ def probe_host_qemu(arch: str) -> dict[str, object]:
             "available": False,
             "error_code": "UnavailableRunner",
         }
-    proc = subprocess.run(
-        [resolved, "--version"],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=15,
-    )
+    try:
+        proc = subprocess.run([resolved, "--version"], capture_output=True, text=True,
+                              check=False, timeout=15)
+    except (OSError, subprocess.TimeoutExpired, UnicodeError):
+        return dict(arch=arch, status="did-not-run", available=False, error_code="RunnerProbeFailed")
     first_line = proc.stdout.splitlines()[0].strip() if proc.stdout.strip() else ""
     if proc.returncode != 0 or not first_line:
         return {
@@ -595,13 +567,17 @@ def classify_boot_outcome(
             "detail": f"boot image for {arch} does not exist (never launched)",
         }
 
+    if not re.fullmatch(r"[A-Za-z0-9._:/-]+", attempt):
+        return dict(unit="fos-8cs", arch=arch, attempt=attempt, verdict="failed",
+                    exit_code=1, error_code="InvalidAttemptId")
     if scenario == "hang":
-        # Exercise a REAL child process that hangs past the boot timeout -> MUST classify `failed`!
+        # Observe the intended simulated loader before exercising the deadline.
+        marker = f"FOS_BOOT:loader arch={arch} attempt={attempt} ok"
         try:
             subprocess.run(
-                [sys.executable, "-IB", "-c", "import time; time.sleep(5)"],
+                [sys.executable, "-ISB", "-c",
+                 "import sys, time; print(sys.argv[1], flush=True); time.sleep(5)", marker],
                 capture_output=True,
-                text=True,
                 check=False,
                 timeout=timeout_sec,
             )
@@ -614,42 +590,22 @@ def classify_boot_outcome(
                 "error_code": "UnexpectedEarlyExit",
                 "detail": "seeded hang guest exited without timing out",
             }
-        except subprocess.TimeoutExpired:
-            return {
-                "unit": "fos-8cs",
-                "arch": arch,
-                "attempt": attempt,
-                "verdict": "failed",
-                "exit_code": 1,
-                "error_code": "GuestTimeoutHang",
-                "detail": f"started guest hung past {timeout_sec:.2f}s deadline (failed boot, not did-not-run)",
-            }
+        except subprocess.TimeoutExpired as exc:
+            return judge_serial(arch, attempt, exc.stdout or b"", timed_out=True)
+        except OSError:
+            return dict(unit="fos-8cs", arch=arch, attempt=attempt, verdict="did-not-run",
+                        exit_code=2, error_code="UnavailableRunner")
+
+    if scenario == "unobserved":
+        return judge_serial(arch, attempt, b"UEFI firmware\r\n", timed_out=True)
 
     if scenario == "explicit-fail":
         stream = f"FOS_BOOT:loader arch={arch} attempt={attempt} reason=tamper_refused fail\n"
-        judged = parse_and_judge_markers(stream, arch, attempt)
-        return {
-            "unit": "fos-8cs",
-            "arch": arch,
-            "attempt": attempt,
-            "verdict": "failed",
-            "exit_code": 1,
-            "error_code": judged["error_code"],
-            "detail": judged["detail"],
-        }
+        return judge_serial(arch, attempt, stream.encode(), timed_out=False)
 
     if scenario == "valid-fixture":
         stream = make_valid_marker_stream(arch, attempt)
-        judged = parse_and_judge_markers(stream, arch, attempt)
-        return {
-            "unit": "fos-8cs",
-            "arch": arch,
-            "attempt": attempt,
-            "verdict": judged["verdict"],
-            "exit_code": 0 if judged["verdict"] == "passed" else 1,
-            "error_code": judged["error_code"],
-            "stage_count": judged.get("stage_count", 0),
-        }
+        return judge_serial(arch, attempt, stream.encode(), timed_out=False)
 
     return {
         "unit": "fos-8cs",
@@ -673,9 +629,17 @@ def aggregate_arch_verdicts(per_arch: dict[str, dict[str, object]]) -> dict[str,
         row = per_arch.get(arch)
         if row is None:
             unrun.append(arch)
+        elif (not isinstance(row, dict) or row.get("arch") != arch
+              or type(row.get("exit_code")) is not int):
+            failed.append(arch)
         elif row.get("verdict") == "passed":
-            passed.append(arch)
-        elif row.get("verdict") == "did-not-run":
+            if (row["exit_code"] == 0 and row.get("stages_passed") == list(REQUIRED_STAGES)
+                    and row.get("stage_count") == len(REQUIRED_STAGES)
+                    and row.get("error_code") is None and row.get("attempt")):
+                passed.append(arch)
+            else:
+                failed.append(arch)
+        elif row.get("verdict") == "did-not-run" and row["exit_code"] == 2:
             unrun.append(arch)
         else:
             failed.append(arch)
@@ -701,9 +665,18 @@ def aggregate_arch_verdicts(per_arch: dict[str, dict[str, object]]) -> dict[str,
 # ---------------------------------------------------------------------------
 
 
-def event_digest(prev_hash: str, seq: int, kind: str, payload: str) -> str:
-    raw = f"{prev_hash}|{seq}|{kind}|{payload}".encode("utf-8")
-    return hashlib.sha256(raw).hexdigest()
+@dataclass(frozen=True)
+class ExpectedCapture:
+    """The fixture owner retains this separately, before transport or fault injection."""
+    arch: str
+    attempt: str
+    total_events: int
+    head_sha256: str
+
+
+def boundary_digest(*fields: object) -> str:
+    # Frame the fields unambiguously even when a payload contains delimiters.
+    return hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode("ascii")).hexdigest()
 
 
 def build_synthetic_replay_capsule(arch: str, attempt: str) -> dict[str, object]:
@@ -714,10 +687,10 @@ def build_synthetic_replay_capsule(arch: str, attempt: str) -> dict[str, object]
         (4, "dma_completion", "virtio_blk:ring=0:bytes=4096"),
         (5, "boot_marker", f"ready:{arch}"),
     ]
-    prev = "0" * 64
+    prev = boundary_digest("lab06-boundary-v1", arch, attempt, len(raw_events))
     events: list[dict[str, object]] = []
     for seq, kind, payload in raw_events:
-        digest = event_digest(prev, seq, kind, payload)
+        digest = boundary_digest(prev, seq, kind, payload)
         events.append(
             {
                 "seq": seq,
@@ -738,8 +711,16 @@ def build_synthetic_replay_capsule(arch: str, attempt: str) -> dict[str, object]
     }
 
 
-def import_replay_capsule(capsule: dict[str, object]) -> dict[str, object]:
+def import_replay_capsule(capsule: dict[str, object], expected: ExpectedCapture) -> dict[str, object]:
     """Import a synthetic ReplayCapsule; preserve gaps and refuse complete-replay on any loss."""
+    def refuse(code: str, **details: object) -> dict[str, object]:
+        return dict(unit="fos-2ir", status="failed", verdict="refused",
+                    complete_replay=False, error_code=code, gaps=[], **details)
+
+    if not isinstance(capsule, dict) or set(capsule) != {
+        "schema", "arch", "attempt", "total_events", "head_sha256", "events"
+    }:
+        return refuse("MalformedCapsule")
     schema = capsule.get("schema")
     if type(schema) is not int or schema != 1:
         return {
@@ -761,7 +742,7 @@ def import_replay_capsule(capsule: dict[str, object]) -> dict[str, object]:
             "gaps": [],
         }
     attempt = capsule.get("attempt")
-    if not isinstance(attempt, str) or not attempt:
+    if not isinstance(attempt, str) or not re.fullmatch(r"[A-Za-z0-9._:/-]+", attempt):
         return {
             "unit": "fos-2ir",
             "status": "failed",
@@ -770,8 +751,10 @@ def import_replay_capsule(capsule: dict[str, object]) -> dict[str, object]:
             "error_code": "InvalidAttemptId",
             "gaps": [],
         }
+    if (arch, attempt) != (expected.arch, expected.attempt):
+        return refuse("ForeignCapture")
     head_sha = capsule.get("head_sha256")
-    if not isinstance(head_sha, str) or len(head_sha) != 64:
+    if not isinstance(head_sha, str) or not re.fullmatch("[0-9a-f]{64}", head_sha):
         return {
             "unit": "fos-2ir",
             "status": "failed",
@@ -792,14 +775,18 @@ def import_replay_capsule(capsule: dict[str, object]) -> dict[str, object]:
             "gaps": [],
         }
 
+    # Bound gap expansion by the approved capture, never a transport-supplied count.
+    if total_events > expected.total_events:
+        return refuse("CaptureLengthMismatch")
     gaps: list[dict[str, int]] = []
     seen_seqs: set[int] = set()
     prev_seq = 0
-    prev_hash = "0" * 64
+    prev_hash = boundary_digest("lab06-boundary-v1", arch, attempt, total_events)
     chain_broken_at: int | None = None
+    losses: list[int] = []
 
     for ev in events:
-        if not isinstance(ev, dict):
+        if not isinstance(ev, dict) or set(ev) != {"seq", "kind", "payload", "prev_sha256", "sha256"}:
             return {
                 "unit": "fos-2ir",
                 "status": "failed",
@@ -834,10 +821,13 @@ def import_replay_capsule(capsule: dict[str, object]) -> dict[str, object]:
             }
         if not (
             isinstance(kind, str)
-            and bool(kind)
+            and kind in ("boot_marker", "irq_boundary", "mmio_read", "dma_completion", "loss")
             and isinstance(payload, str)
+            and payload
             and isinstance(ev_prev, str)
+            and re.fullmatch("[0-9a-f]{64}", ev_prev)
             and isinstance(ev_sha, str)
+            and re.fullmatch("[0-9a-f]{64}", ev_sha)
         ):
             return {
                 "unit": "fos-2ir",
@@ -868,15 +858,17 @@ def import_replay_capsule(capsule: dict[str, object]) -> dict[str, object]:
                 "gaps": gaps,
             }
         seen_seqs.add(seq)
+        if kind == "loss":
+            losses.append(seq)
         if seq > prev_seq + 1:
             for missing_seq in range(prev_seq + 1, seq):
                 gaps.append({"missing_seq": missing_seq, "after_seq": prev_seq, "before_seq": seq})
             # Even after a gap, the event's own self-hash must match its recorded prev_sha256.
-            if ev_sha != event_digest(ev_prev, seq, kind, payload):
+            if ev_sha != boundary_digest(ev_prev, seq, kind, payload):
                 if chain_broken_at is None:
                     chain_broken_at = seq
         else:
-            expected_digest = event_digest(prev_hash, seq, kind, payload)
+            expected_digest = boundary_digest(prev_hash, seq, kind, payload)
             if ev_prev != prev_hash or ev_sha != expected_digest:
                 if chain_broken_at is None:
                     chain_broken_at = seq
@@ -887,28 +879,31 @@ def import_replay_capsule(capsule: dict[str, object]) -> dict[str, object]:
         for missing_seq in range(prev_seq + 1, total_events + 1):
             gaps.append({"missing_seq": missing_seq, "after_seq": prev_seq, "before_seq": total_events + 1})
 
-    if gaps:
+    if gaps or losses:
         interior = any(g["before_seq"] <= total_events for g in gaps)
         return {
             "unit": "fos-2ir",
             "status": "failed",
             "verdict": "lossy-gap-detected",
             "complete_replay": False,
-            "error_code": "InteriorEventGap" if interior else "TailEventGap",
+            "error_code": "InteriorEventGap" if interior else "TailEventGap" if gaps else "ExplicitLoss",
+            "loss_markers": losses,
             "imported_events": len(events),
             "declared_total": total_events,
             "chain_broken_at": chain_broken_at,
             "gaps": gaps,
         }
 
-    if chain_broken_at is not None or prev_hash != head_sha or len(events) != total_events:
+    if total_events != expected.total_events:
+        return refuse("CaptureLengthMismatch", first_bad_seq=total_events + 1)
+    if chain_broken_at is not None or prev_hash != head_sha or head_sha != expected.head_sha256:
         return {
             "unit": "fos-2ir",
             "status": "failed",
             "verdict": "refused",
             "complete_replay": False,
             "error_code": "CapsuleChainCorrupted",
-            "first_bad_seq": chain_broken_at,
+            "first_bad_seq": chain_broken_at or total_events,
             "gaps": [],
         }
 
@@ -951,7 +946,8 @@ def main(argv: list[str] | None = None) -> int:
     p_vr.add_argument("--arch", choices=("x86_64", "aarch64"), required=True)
     p_vr.add_argument(
         "--case",
-        choices=("valid-fixture", "hang", "explicit-fail", "missing-image", "unavailable-runner", "mixed-unrun-other-arch"),
+        choices=("valid-fixture", "hang", "unobserved", "explicit-fail", "missing-image",
+                 "unavailable-runner", "mixed-unrun-other-arch"),
         required=True,
     )
 
@@ -959,7 +955,8 @@ def main(argv: list[str] | None = None) -> int:
     p_cap.add_argument("--arch", choices=("x86_64", "aarch64"), required=True)
     p_cap.add_argument(
         "--case",
-        choices=("valid", "drop-interior", "drop-tail", "tamper-payload", "duplicate-seq"),
+        choices=("valid", "drop-interior", "drop-tail", "tamper-payload", "duplicate-seq",
+                 "reorder", "foreign", "loss-marker"),
         default="valid",
     )
 
@@ -1040,6 +1037,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "capsule-check":
         cap = build_synthetic_replay_capsule(args.arch, "cap-att-001")
+        expected = ExpectedCapture(args.arch, "cap-att-001", cap["total_events"], cap["head_sha256"])
         events = list(cap["events"])
         if args.case == "drop-interior":
             cap["events"] = [e for e in events if e["seq"] != 3]
@@ -1053,7 +1051,14 @@ def main(argv: list[str] | None = None) -> int:
         elif args.case == "duplicate-seq":
             events.insert(2, dict(events[1]))
             cap["events"] = events
-        res = import_replay_capsule(cap)
+        elif args.case == "reorder":
+            events[1], events[2] = events[2], events[1]
+            cap["events"] = events
+        elif args.case == "foreign":
+            cap = build_synthetic_replay_capsule(args.arch, "cap-att-002")
+        elif args.case == "loss-marker":
+            events[2]["kind"] = "loss"
+        res = import_replay_capsule(cap, expected)
         print(json.dumps(res, indent=2, sort_keys=True))
         return 0 if res["status"] == "passed" else 1
 
