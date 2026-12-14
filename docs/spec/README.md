@@ -9,6 +9,7 @@ These are proposed details under [the plan](../../COMPREHENSIVE_PLAN_FOR_FRANKEN
 * [Nerve](nerve.md) defines the bindings and rejection cases.
 * [Registry checks](registries.md) specifies the first GOV.02 failure controls.
 * [Security](security.md) maps principals and effect boundaries to independent observations.
+* [Boot and handoff](boot.md) defines `BootInfo` ownership, signed image verification, and early marker grammar.
 
 ## Specification template
 
