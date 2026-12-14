@@ -1174,13 +1174,12 @@ fn terminal_nmi_abandons_paired_carrier_without_running_drop() {
             !line.contains('\n'),
             "{mode}: one receipt line expected, got {stdout:?}"
         );
-        let fields: BTreeMap<_, _> = line
-            .strip_prefix("nmi-v1 ")
-            .unwrap()
-            .split(' ')
-            .map(|kv| kv.split_once('=').unwrap())
-            .map(|(k, v)| (k.to_owned(), v.to_owned()))
-            .collect();
+        assert!(out.stderr.is_empty());
+        let mut fields = BTreeMap::new();
+        for kv in line.strip_prefix("nmi-v1 ").unwrap().split(' ') {
+            let (k, v) = kv.split_once('=').unwrap();
+            assert!(fields.insert(k.to_owned(), v.to_owned()).is_none());
+        }
         assert_eq!(fields["holds"], holds.to_string());
         fields
     };
@@ -1195,7 +1194,23 @@ fn terminal_nmi_abandons_paired_carrier_without_running_drop() {
             && count(r, "retired_holds") == holds
             && count(r, "abandoned_carriers") == 1
             && count(r, "runnable_carriers") == 0
+            && count(r, "core_retired") == holds
+            && r["exact_holds"] == "true"
     };
+
+    let excess = Command::new(env!("CARGO_BIN_EXE_fos-lab"))
+        .args(["nmi-abandon", "--terminal-nmi", "4097"])
+        .output()
+        .unwrap();
+    let first = run("--terminal-nmi", 3);
+    assert!(
+        !excess.status.success() && excess.stdout.is_empty() && first.contains_key("interrupt"),
+        "over budget child {:?}, terminal receipt {first:?}",
+        excess.status
+    );
+    assert!(String::from_utf8_lossy(&excess.stderr).contains("4096"));
+    assert!(abandons_cleanly(&run("--terminal-nmi", 0), 0));
+    assert!(abandons_cleanly(&run("--terminal-nmi", 4096), 4096));
 
     for holds in [3, 5] {
         // Ordinary-return control: the component resumes once and drops its sentinel once.
@@ -1207,6 +1222,11 @@ fn terminal_nmi_abandons_paired_carrier_without_running_drop() {
         assert_eq!(count(&normal, "component_returns"), 1);
         assert_eq!(count(&normal, "retired_holds"), holds);
         assert_eq!(count(&normal, "abandoned_carriers"), 0);
+        assert_eq!(count(&normal, "core_retired"), 0);
+        assert_eq!(normal["mode"], "normal");
+        assert_eq!(normal["interrupt"], "Irq(5)");
+        assert_eq!(normal["saved_masked"], "false");
+        assert_eq!(normal["exact_holds"], "true");
         assert!(!abandons_cleanly(&normal, holds));
 
         let nmi = run("--terminal-nmi", holds);
@@ -1223,6 +1243,25 @@ fn terminal_nmi_abandons_paired_carrier_without_running_drop() {
             !abandons_cleanly(&mutant, holds),
             "mutant must be rejected: {mutant:?}"
         );
+        let duplicate = run("--duplicate-hold-mutant", holds);
+        assert_eq!(duplicate["exact_holds"], "false");
+        assert_eq!(count(&duplicate, "core_retired"), holds);
+        assert_eq!(count(&duplicate, "retired_holds"), holds);
+        assert!(!abandons_cleanly(&duplicate, holds));
+        assert_eq!(nmi["mode"], "terminal-nmi");
+        assert_eq!(mutant["mode"], "unwind-mutant");
+        assert_eq!(duplicate["mode"], "duplicate-hold-mutant");
+        for r in [&nmi, &mutant, &duplicate] {
+            assert_eq!(r["interrupt"], "Nmi");
+            assert_eq!(r["saved_masked"], "true");
+            assert_eq!(r["nested_refused"], "true");
+        }
+        for r in [&normal, &nmi, &mutant, &duplicate] {
+            assert_eq!(count(r, "cpu"), 0);
+            assert_eq!(count(r, "tick"), 1);
+            assert_eq!(count(r, "depth"), 1);
+            assert_eq!(count(r, "armed"), 1);
+        }
     }
 }
 

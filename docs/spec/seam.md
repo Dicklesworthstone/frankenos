@@ -46,6 +46,28 @@ At each turn release one scoped host thread for the named virtual CPU. The drive
 
 At an interrupt injection site a higher-priority enabled request may interrupt the current frame. A mask suppresses ordinary requests. An NMI can interrupt a masked frame, blocks recursion and takes priority over every ordinary request. Retain deferred inputs at the injector. Restore the interrupted state on return. Limit nesting to eight frames. Require a same-thread reentrant lock violation to be observable, and a masked control to defer it.
 
+### LAB.02 terminal interrupt and protected continuation
+
+In a disposable process, arm a destructor on CPU 0 and keep it live over
+one yield. At tick 1 deliver IRQ 5 unmasked or an NMI under a mask. Only
+the active handler can transfer the baton, including its actual entry
+frame, to the paired continuation. Refuse recursive NMI. Ordinary return
+must restore the saved mask, release the component's own holds, and drop
+the sentinel once. The terminal path must leave the component parked,
+retire every hold in core, emit the observation, and exit without returning
+through the component. The external supervisor waits for process exit.
+
+The `nmi` profile exercises three and five holds, numbered from zero.
+For each size pair both good paths with two defects. Resume the interrupted
+stack after core retirement, or substitute a duplicate hold for the last
+one without changing the count. Require detection of both. Reject more
+than 4096 holds before spawning a carrier. This is a fixture budget, not
+a limit on native arenas. Re-execute the fixed cases during replay. Check
+the tree, every observation, the terminal counts and exact end of input
+in order. This is a single-component Simulated check for FOS-INV-48.
+
+### LAB.02 scheduling and replay
+
 Run the two-CPU wake-up test over the same 64 seeds. CPU 0 samples readiness, yields, then queues a waiter. CPU 1 publishes readiness and wakes any queued waiter. Require all three orderings. The broken waiter must strand itself only when publication falls in the gap. For the repaired version recheck readiness before sleeping. Replay both versions in each recorded order. No host timing determines a verdict.
 
 For automatic exploration, choose only eligible CPUs in index order using a deterministic generator. Stop on complete retirement or a bounded turn limit. Test four CPUs, each yielding, sleeping and exiting, over seeds 0 through 15. Require all twelve turns per run, identical repeats, exact replay including wake ticks and more than one distinct schedule. Eleven turns must be insufficient. Exhausting the tick counter must stop the run before another callback.
