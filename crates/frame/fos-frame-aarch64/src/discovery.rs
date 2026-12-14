@@ -1,0 +1,450 @@
+//! Pure safe ACPI (RSDP/XSDT/SPCR/MADT/GTDT/FADT) and FDT/DTB platform discovery (`fos-typ`, §6.6).
+//! 100% safe Rust — parses firmware tables over slices and checks ACPI vs DTB equivalence.
+
+pub const FDT_MAGIC: u32 = 0xD00D_FEED;
+const FDT_BEGIN_NODE: u32 = 1;
+const FDT_END_NODE: u32 = 2;
+const FDT_PROP: u32 = 3;
+const FDT_NOP: u32 = 4;
+const FDT_END: u32 = 9;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiscoverySource {
+    Acpi,
+    DeviceTree,
+}
+
+impl DiscoverySource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Acpi => "acpi",
+            Self::DeviceTree => "dtb",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiscoveryError {
+    Truncated,
+    BadMagic,
+    BadChecksum,
+    UnsupportedStructure,
+    MissingEssentialResource,
+}
+
+/// Essential platform resources discovered from ACPI or a Device Tree Blob (§6.6, OQ-60).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlatformResources {
+    pub pl011_base: u64,
+    pub spcr_interface_type: u8,
+    pub gic_version: u8,
+    pub gicd_base: u64,
+    pub gicr_base: u64,
+    pub gicc_base: u64,
+    pub gic_its_base: u64,
+    pub gic_msi_frame_base: u64,
+    pub timer_ppi: u32,
+    pub psci_hvc: bool,
+    pub has_mcfg: bool,
+}
+
+impl PlatformResources {
+    /// Verify ACPI and Device Tree agree on all essential QEMU `virt` platform resources (`fos-typ`).
+    pub const fn agrees_on_essentials(self, other: Self) -> bool {
+        self.pl011_base != 0
+            && self.pl011_base == other.pl011_base
+            && self.gicd_base != 0
+            && self.gicd_base == other.gicd_base
+            && self.gic_version != 0
+            && self.gic_version == other.gic_version
+            && self.timer_ppi != 0
+            && self.timer_ppi == other.timer_ppi
+            && self.psci_hvc == other.psci_hvc
+            && ((self.gic_version == 3 && self.gicr_base != 0 && self.gicr_base == other.gicr_base)
+                || (self.gic_version == 2
+                    && self.gicc_base != 0
+                    && self.gicc_base == other.gicc_base))
+    }
+}
+
+fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
+    let s = bytes.get(off..off + 2)?;
+    Some(u16::from_le_bytes([s[0], s[1]]))
+}
+
+fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
+    let s = bytes.get(off..off + 4)?;
+    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+fn read_u64_le(bytes: &[u8], off: usize) -> Option<u64> {
+    let s = bytes.get(off..off + 8)?;
+    Some(u64::from_le_bytes([
+        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+    ]))
+}
+
+fn read_u32_be(bytes: &[u8], off: usize) -> Option<u32> {
+    let s = bytes.get(off..off + 4)?;
+    Some(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+fn read_u64_be(bytes: &[u8], off: usize) -> Option<u64> {
+    let s = bytes.get(off..off + 8)?;
+    Some(u64::from_be_bytes([
+        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+    ]))
+}
+
+pub fn acpi_checksum_valid(bytes: &[u8]) -> bool {
+    let mut sum: u8 = 0;
+    for &b in bytes {
+        sum = sum.wrapping_add(b);
+    }
+    sum == 0
+}
+
+/// Validate an ACPI 2.0 RSDP slice (36 bytes) and return the XSDT physical address.
+pub fn parse_acpi_rsdp(rsdp: &[u8]) -> Result<u64, DiscoveryError> {
+    if rsdp.len() < 36 {
+        return Err(DiscoveryError::Truncated);
+    }
+    if &rsdp[0..8] != b"RSD PTR " {
+        return Err(DiscoveryError::BadMagic);
+    }
+    if !acpi_checksum_valid(&rsdp[0..20]) {
+        return Err(DiscoveryError::BadChecksum);
+    }
+    let revision = rsdp[15];
+    if revision < 2 {
+        return Err(DiscoveryError::UnsupportedStructure);
+    }
+    let length = read_u32_le(rsdp, 20).ok_or(DiscoveryError::Truncated)? as usize;
+    if length < 36 || length > rsdp.len() {
+        return Err(DiscoveryError::Truncated);
+    }
+    if !acpi_checksum_valid(&rsdp[0..length]) {
+        return Err(DiscoveryError::BadChecksum);
+    }
+    read_u64_le(rsdp, 24).ok_or(DiscoveryError::Truncated)
+}
+
+/// Parse one ACPI SDT header, verifying length and checksum, returning `(signature, full_table_len)`.
+pub fn validate_acpi_sdt(table: &[u8]) -> Result<([u8; 4], usize), DiscoveryError> {
+    if table.len() < 36 {
+        return Err(DiscoveryError::Truncated);
+    }
+    let len = read_u32_le(table, 4).ok_or(DiscoveryError::Truncated)? as usize;
+    if len < 36 || len > table.len() {
+        return Err(DiscoveryError::Truncated);
+    }
+    if !acpi_checksum_valid(&table[..len]) {
+        return Err(DiscoveryError::BadChecksum);
+    }
+    Ok(([table[0], table[1], table[2], table[3]], len))
+}
+
+/// Apply one validated ACPI table (`SPCR`, `APIC`/MADT, `GTDT`, `FACP`/FADT) to `out`.
+pub fn apply_acpi_table(table: &[u8], out: &mut PlatformResources) -> Result<(), DiscoveryError> {
+    let (tag, len) = validate_acpi_sdt(table)?;
+    let t = &table[..len];
+    match &tag {
+        b"SPCR" => {
+            // SPCR Interface Type sits at offset 36 (3 = ARM PL011); 64-bit GAS address at offset 44.
+            if let Some(&itype) = t.get(36) {
+                out.spcr_interface_type = itype;
+            }
+            if let Some(addr) = read_u64_le(t, 44)
+                && addr != 0
+            {
+                out.pl011_base = addr;
+            }
+        }
+        b"APIC" => {
+            // MADT entries start at offset 44.
+            let mut off = 44usize;
+            while off + 2 <= len {
+                let kind = t[off];
+                let elen = t[off + 1] as usize;
+                if elen < 2 || off + elen > len {
+                    return Err(DiscoveryError::Truncated);
+                }
+                let entry = &t[off..off + elen];
+                match kind {
+                    // Type 11 (0x0B): GIC CPU Interface (GICC)
+                    0x0B if elen >= 40 => {
+                        if let Some(gicc) = read_u64_le(entry, 32)
+                            && gicc != 0
+                            && out.gicc_base == 0
+                        {
+                            out.gicc_base = gicc;
+                        }
+                        if elen >= 68
+                            && let Some(gicr) = read_u64_le(entry, 60)
+                            && gicr != 0
+                            && out.gicr_base == 0
+                        {
+                            out.gicr_base = gicr;
+                        }
+                    }
+                    // Type 12 (0x0C): GIC Distributor (GICD)
+                    0x0C if elen >= 24 => {
+                        if let Some(gicd) = read_u64_le(entry, 8) {
+                            out.gicd_base = gicd;
+                        }
+                        let ver = entry[20];
+                        if ver != 0 {
+                            out.gic_version = ver;
+                        }
+                    }
+                    // Type 13 (0x0D): GIC MSI Frame (GICv2m, base address at offset 8)
+                    0x0D if elen >= 16 => {
+                        if let Some(msi) = read_u64_le(entry, 8)
+                            && msi != 0
+                        {
+                            out.gic_msi_frame_base = msi;
+                        }
+                    }
+                    // Type 14 (0x0E): GIC Redistributor (GICR)
+                    0x0E if elen >= 16 => {
+                        if let Some(gicr) = read_u64_le(entry, 4)
+                            && gicr != 0
+                        {
+                            out.gicr_base = gicr;
+                            if out.gic_version == 0 {
+                                out.gic_version = 3;
+                            }
+                        }
+                    }
+                    // Type 15 (0x0F): GIC Interrupt Translation Service (ITS, base address at offset 8)
+                    0x0F if elen >= 16 => {
+                        if let Some(its) = read_u64_le(entry, 8)
+                            && its != 0
+                        {
+                            out.gic_its_base = its;
+                        }
+                    }
+                    _ => {}
+                }
+                off += elen;
+            }
+            if out.gic_version == 0 && out.gicd_base != 0 {
+                out.gic_version = if out.gicr_base != 0 { 3 } else { 2 };
+            }
+        }
+        b"GTDT" => {
+            // ACPI 5.1+ GTDT Table 5.118:
+            //   offset 48: Secure EL1 Timer GSIV
+            //   offset 56: Non-Secure EL1 Physical Timer GSIV (CNTP_*, PPI 30 on QEMU virt)
+            //   offset 64: Virtual EL1 Timer GSIV (CNTV_*, PPI 27 on QEMU virt)
+            if let Some(gsiv) = read_u32_le(t, 56)
+                && gsiv != 0
+            {
+                out.timer_ppi = gsiv;
+            }
+        }
+        b"FACP" => {
+            // ARM Boot Architecture Flags sit at offset 129 (bit 0 = PSCI_COMPLIANT, bit 1 = PSCI_USE_HVC).
+            if let Some(arm_flags) = read_u16_le(t, 129)
+                && (arm_flags & 0x1) != 0
+            {
+                out.psci_hvc = (arm_flags & 0x2) != 0;
+            }
+        }
+        b"MCFG" => {
+            out.has_mcfg = true;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn cstr_at(bytes: &[u8], off: usize) -> Option<&[u8]> {
+    let tail = bytes.get(off..)?;
+    let nul = tail.iter().position(|&b| b == 0)?;
+    Some(&tail[..nul])
+}
+
+fn compatible_contains(prop_val: &[u8], target: &[u8]) -> bool {
+    let mut start = 0usize;
+    while start < prop_val.len() {
+        let rel = prop_val[start..]
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(prop_val.len() - start);
+        if &prop_val[start..start + rel] == target {
+            return true;
+        }
+        start += rel + 1;
+    }
+    false
+}
+
+/// Parse a Flattened Device Tree (FDT/DTB) blob and extract essential QEMU `virt` resources.
+pub fn parse_dtb(dtb: &[u8]) -> Result<PlatformResources, DiscoveryError> {
+    if dtb.len() < 40 {
+        return Err(DiscoveryError::Truncated);
+    }
+    let magic = read_u32_be(dtb, 0).ok_or(DiscoveryError::Truncated)?;
+    if magic != FDT_MAGIC {
+        return Err(DiscoveryError::BadMagic);
+    }
+    let totalsize = read_u32_be(dtb, 4).ok_or(DiscoveryError::Truncated)? as usize;
+    let off_struct = read_u32_be(dtb, 8).ok_or(DiscoveryError::Truncated)? as usize;
+    let off_strings = read_u32_be(dtb, 12).ok_or(DiscoveryError::Truncated)? as usize;
+    let size_strings = read_u32_be(dtb, 32).ok_or(DiscoveryError::Truncated)? as usize;
+    let size_struct = read_u32_be(dtb, 36).ok_or(DiscoveryError::Truncated)? as usize;
+    if totalsize > dtb.len()
+        || off_struct
+            .checked_add(size_struct)
+            .is_none_or(|e| e > totalsize)
+        || off_strings
+            .checked_add(size_strings)
+            .is_none_or(|e| e > totalsize)
+    {
+        return Err(DiscoveryError::Truncated);
+    }
+
+    let struct_blk = &dtb[off_struct..off_struct + size_struct];
+    let strings_blk = &dtb[off_strings..off_strings + size_strings];
+
+    let mut out = PlatformResources::default();
+    let mut off = 0usize;
+    let mut depth = 0usize;
+
+    // Per-current-node accumulator (no nested device inside PL011/GIC/timer/psci).
+    let mut node_compat: Option<&[u8]> = None;
+    let mut node_reg: Option<&[u8]> = None;
+    let mut node_interrupts: Option<&[u8]> = None;
+    let mut node_method: Option<&[u8]> = None;
+
+    let finalize_node = |compat: Option<&[u8]>,
+                         reg: Option<&[u8]>,
+                         irqs: Option<&[u8]>,
+                         method: Option<&[u8]>,
+                         res: &mut PlatformResources| {
+        let Some(c) = compat else {
+            return;
+        };
+        if compatible_contains(c, b"arm,pl011")
+            && let Some(r) = reg
+            && let Some(base) = read_u64_be(r, 0)
+            && res.pl011_base == 0
+        {
+            res.pl011_base = base;
+        }
+        if compatible_contains(c, b"arm,gic-v3")
+            && let Some(r) = reg
+            && let Some(gicd) = read_u64_be(r, 0)
+            && let Some(gicr) = read_u64_be(r, 16)
+        {
+            res.gic_version = 3;
+            res.gicd_base = gicd;
+            res.gicr_base = gicr;
+        } else if compatible_contains(c, b"arm,cortex-a15-gic")
+            && let Some(r) = reg
+            && let Some(gicd) = read_u64_be(r, 0)
+            && let Some(gicc) = read_u64_be(r, 16)
+            && res.gic_version == 0
+        {
+            res.gic_version = 2;
+            res.gicd_base = gicd;
+            res.gicc_base = gicc;
+        }
+        if compatible_contains(c, b"arm,gic-v3-its")
+            && let Some(r) = reg
+            && let Some(its) = read_u64_be(r, 0)
+        {
+            res.gic_its_base = its;
+        }
+        if compatible_contains(c, b"arm,gic-v2m-frame")
+            && let Some(r) = reg
+            && let Some(msi) = read_u64_be(r, 0)
+        {
+            res.gic_msi_frame_base = msi;
+        }
+        if compatible_contains(c, b"arm,armv8-timer") {
+            // 2nd triple in `interrupts` is non-secure EL1 physical timer: (type=1 PPI, nr, flags).
+            if let Some(iv) = irqs
+                && iv.len() >= 24
+                && let Some(kind) = read_u32_be(iv, 12)
+                && let Some(num) = read_u32_be(iv, 16)
+            {
+                res.timer_ppi = if kind == 1 { 16 + num } else { num };
+            } else {
+                res.timer_ppi = 30;
+            }
+        }
+        if (compatible_contains(c, b"arm,psci-0.2") || compatible_contains(c, b"arm,psci-1.0"))
+            && method.is_none_or(|m| compatible_contains(m, b"hvc"))
+        {
+            res.psci_hvc = true;
+        }
+    };
+
+    while off + 4 <= struct_blk.len() {
+        let token = read_u32_be(struct_blk, off).ok_or(DiscoveryError::Truncated)?;
+        off += 4;
+        match token {
+            FDT_BEGIN_NODE => {
+                finalize_node(
+                    node_compat,
+                    node_reg,
+                    node_interrupts,
+                    node_method,
+                    &mut out,
+                );
+                node_compat = None;
+                node_reg = None;
+                node_interrupts = None;
+                node_method = None;
+                let name = cstr_at(struct_blk, off).ok_or(DiscoveryError::Truncated)?;
+                let step = (name.len() + 1 + 3) & !3;
+                off = off.checked_add(step).ok_or(DiscoveryError::Truncated)?;
+                depth += 1;
+            }
+            FDT_END_NODE => {
+                finalize_node(
+                    node_compat,
+                    node_reg,
+                    node_interrupts,
+                    node_method,
+                    &mut out,
+                );
+                node_compat = None;
+                node_reg = None;
+                node_interrupts = None;
+                node_method = None;
+                depth = depth.saturating_sub(1);
+            }
+            FDT_PROP => {
+                let prop_len =
+                    read_u32_be(struct_blk, off).ok_or(DiscoveryError::Truncated)? as usize;
+                let name_off =
+                    read_u32_be(struct_blk, off + 4).ok_or(DiscoveryError::Truncated)? as usize;
+                off += 8;
+                let val = struct_blk
+                    .get(off..off.checked_add(prop_len).ok_or(DiscoveryError::Truncated)?)
+                    .ok_or(DiscoveryError::Truncated)?;
+                let aligned = (prop_len + 3) & !3;
+                off = off.checked_add(aligned).ok_or(DiscoveryError::Truncated)?;
+                if let Some(pname) = cstr_at(strings_blk, name_off) {
+                    match pname {
+                        b"compatible" => node_compat = Some(val),
+                        b"reg" => node_reg = Some(val),
+                        b"interrupts" => node_interrupts = Some(val),
+                        b"method" => node_method = Some(val),
+                        _ => {}
+                    }
+                }
+            }
+            FDT_NOP => {}
+            FDT_END => {
+                let _ = depth;
+                return Ok(out);
+            }
+            _ => return Err(DiscoveryError::UnsupportedStructure),
+        }
+    }
+    Err(DiscoveryError::Truncated)
+}

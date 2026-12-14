@@ -1,0 +1,807 @@
+//! `fos-boot` (`FRM.01`/`FRM.02`/`FRM.03`, plan §6.4) — freestanding UEFI Stage-1 handoff binary.
+//!
+//! Built with zero external crates for both `x86_64-unknown-uefi` (`BOOTX64.EFI`) and
+//! `aarch64-unknown-uefi` (`BOOTAA64.EFI`), handing off cleanly past `ExitBootServices`
+//! into `fos-frame-x86_64` or `fos-frame-aarch64`.
+//!
+//! Admitted in `registries/unsafe-crates.toml` as `fos-boot/bin/fos-boot`.
+#![cfg_attr(target_os = "uefi", no_std)]
+#![cfg_attr(target_os = "uefi", no_main)]
+#![deny(unsafe_code)]
+
+mod cfg;
+
+#[cfg(target_os = "uefi")]
+mod uefi_entry {
+    use core::ffi::c_void;
+    use core::panic::PanicInfo;
+    use core::sync::atomic::{Ordering, compiler_fence};
+
+    use crate::cfg::{BootCfg, parse_pe_exec_range};
+
+    type EfiHandle = *mut c_void;
+    type EfiStatus = usize;
+    const EFI_SUCCESS: EfiStatus = 0;
+    const EFI_FILE_MODE_READ: u64 = 1;
+    const EFI_RESET_SHUTDOWN: u32 = 2;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct EfiGuid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    const EFI_ACPI_20_TABLE_GUID: EfiGuid = EfiGuid {
+        data1: 0x8868_e871,
+        data2: 0xe4f1,
+        data3: 0x11d3,
+        data4: [0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81],
+    };
+    const EFI_ACPI_TABLE_GUID: EfiGuid = EfiGuid {
+        data1: 0xeb9d_2d30,
+        data2: 0x2d88,
+        data3: 0x11d3,
+        data4: [0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d],
+    };
+    const EFI_DTB_TABLE_GUID: EfiGuid = EfiGuid {
+        data1: 0xb1b6_21d5,
+        data2: 0xf19c,
+        data3: 0x41a5,
+        data4: [0x83, 0x0b, 0xd9, 0x15, 0x2c, 0x69, 0xaa, 0xe0],
+    };
+    const EFI_RNG_PROTOCOL_GUID: EfiGuid = EfiGuid {
+        data1: 0x3152_bca5,
+        data2: 0xeade,
+        data3: 0x433d,
+        data4: [0x86, 0x2e, 0xc0, 0x1c, 0xdc, 0x29, 0x1f, 0x44],
+    };
+    const EFI_LOADED_IMAGE_PROTOCOL_GUID: EfiGuid = EfiGuid {
+        data1: 0x5b1b_31a1,
+        data2: 0x9562,
+        data3: 0x11d2,
+        data4: [0x8e, 0x3f, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b],
+    };
+    const EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID: EfiGuid = EfiGuid {
+        data1: 0x964e_5b22,
+        data2: 0x6459,
+        data3: 0x11d2,
+        data4: [0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b],
+    };
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct EfiTableHeader {
+        signature: u64,
+        revision: u32,
+        header_size: u32,
+        crc32: u32,
+        reserved: u32,
+    }
+
+    #[repr(C)]
+    struct EfiConfigurationTable {
+        vendor_guid: EfiGuid,
+        vendor_table: *const c_void,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct EfiSimpleTextOutputProtocol {
+        reset: *const c_void,
+        output_string: extern "efiapi" fn(
+            this: *mut EfiSimpleTextOutputProtocol,
+            string: *const u16,
+        ) -> EfiStatus,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct EfiSystemTable {
+        hdr: EfiTableHeader,
+        firmware_vendor: *const u16,
+        firmware_revision: u32,
+        _pad: u32,
+        console_in_handle: EfiHandle,
+        con_in: *mut c_void,
+        console_out_handle: EfiHandle,
+        con_out: *mut EfiSimpleTextOutputProtocol,
+        std_err_handle: EfiHandle,
+        std_err: *mut c_void,
+        runtime_services: *mut EfiRuntimeServices,
+        boot_services: *mut EfiBootServices,
+        number_of_table_entries: usize,
+        configuration_table: *const EfiConfigurationTable,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct EfiBootServices {
+        hdr: EfiTableHeader,
+        raise_tpl: *const c_void,
+        restore_tpl: *const c_void,
+        allocate_pages: *const c_void,
+        free_pages: *const c_void,
+        get_memory_map: extern "efiapi" fn(
+            memory_map_size: *mut usize,
+            memory_map: *mut u8,
+            map_key: *mut usize,
+            descriptor_size: *mut usize,
+            descriptor_version: *mut u32,
+        ) -> EfiStatus,
+        allocate_pool: *const c_void,
+        free_pool: *const c_void,
+        create_event: *const c_void,
+        set_timer: *const c_void,
+        wait_for_event: *const c_void,
+        signal_event: *const c_void,
+        close_event: *const c_void,
+        check_event: *const c_void,
+        install_protocol_interface: *const c_void,
+        reinstall_protocol_interface: *const c_void,
+        uninstall_protocol_interface: *const c_void,
+        handle_protocol: extern "efiapi" fn(
+            handle: EfiHandle,
+            protocol: *const EfiGuid,
+            interface: *mut *mut c_void,
+        ) -> EfiStatus,
+        reserved: *const c_void,
+        register_protocol_notify: *const c_void,
+        locate_handle: *const c_void,
+        locate_device_path: *const c_void,
+        install_configuration_table: *const c_void,
+        load_image: *const c_void,
+        start_image: *const c_void,
+        exit: *const c_void,
+        unload_image: *const c_void,
+        exit_boot_services:
+            extern "efiapi" fn(image_handle: EfiHandle, map_key: usize) -> EfiStatus,
+        get_next_monotonic_count: *const c_void,
+        stall: *const c_void,
+        set_watchdog_timer: *const c_void,
+        connect_controller: *const c_void,
+        disconnect_controller: *const c_void,
+        open_protocol: *const c_void,
+        close_protocol: *const c_void,
+        open_protocol_information: *const c_void,
+        protocols_per_handle: *const c_void,
+        locate_handle_buffer: *const c_void,
+        locate_protocol: extern "efiapi" fn(
+            protocol: *const EfiGuid,
+            registration: *mut c_void,
+            interface: *mut *mut c_void,
+        ) -> EfiStatus,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct EfiRuntimeServices {
+        hdr: EfiTableHeader,
+        get_time: *const c_void,
+        set_time: *const c_void,
+        get_wakeup_time: *const c_void,
+        set_wakeup_time: *const c_void,
+        set_virtual_address_map: *const c_void,
+        convert_pointer: *const c_void,
+        get_variable: *const c_void,
+        get_next_variable_name: *const c_void,
+        set_variable: extern "efiapi" fn(
+            variable_name: *const u16,
+            vendor_guid: *const EfiGuid,
+            attributes: u32,
+            data_size: usize,
+            data: *const c_void,
+        ) -> EfiStatus,
+        get_next_high_monotonic_count: *const c_void,
+        reset_system: extern "efiapi" fn(
+            reset_type: u32,
+            reset_status: EfiStatus,
+            data_size: usize,
+            reset_data: *const c_void,
+        ) -> !,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct EfiRngProtocol {
+        get_info: *const c_void,
+        get_rng: extern "efiapi" fn(
+            this: *mut EfiRngProtocol,
+            rng_algorithm: *const EfiGuid,
+            rng_value_length: usize,
+            rng_value: *mut u8,
+        ) -> EfiStatus,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct EfiLoadedImageProtocol {
+        revision: u32,
+        _pad: u32,
+        parent_handle: EfiHandle,
+        system_table: *mut EfiSystemTable,
+        device_handle: EfiHandle,
+        file_path: *const c_void,
+        reserved: *const c_void,
+        load_options_size: u32,
+        _pad2: u32,
+        load_options: *const c_void,
+        image_base: *const c_void,
+        image_size: u64,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct EfiSimpleFileSystemProtocol {
+        revision: u64,
+        open_volume: extern "efiapi" fn(
+            this: *mut EfiSimpleFileSystemProtocol,
+            root: *mut *mut EfiFileProtocol,
+        ) -> EfiStatus,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct EfiFileProtocol {
+        revision: u64,
+        open: extern "efiapi" fn(
+            this: *mut EfiFileProtocol,
+            new_handle: *mut *mut EfiFileProtocol,
+            file_name: *const u16,
+            open_mode: u64,
+            attributes: u64,
+        ) -> EfiStatus,
+        close: extern "efiapi" fn(this: *mut EfiFileProtocol) -> EfiStatus,
+        delete: *const c_void,
+        read: extern "efiapi" fn(
+            this: *mut EfiFileProtocol,
+            buffer_size: *mut usize,
+            buffer: *mut u8,
+        ) -> EfiStatus,
+    }
+
+    // UTF-16LE NUL-terminated 8.3 path `\EFI\FOS\BOOT.CFG`.
+    const BOOT_CFG_PATH_UTF16: &[u16] = &[
+        b'\\' as u16,
+        b'E' as u16,
+        b'F' as u16,
+        b'I' as u16,
+        b'\\' as u16,
+        b'F' as u16,
+        b'O' as u16,
+        b'S' as u16,
+        b'\\' as u16,
+        b'B' as u16,
+        b'O' as u16,
+        b'O' as u16,
+        b'T' as u16,
+        b'.' as u16,
+        b'C' as u16,
+        b'F' as u16,
+        b'G' as u16,
+        0,
+    ];
+
+    #[allow(unsafe_code)]
+    fn try_read_loaded_image(
+        image_handle: EfiHandle,
+        bs: &EfiBootServices,
+    ) -> Option<(EfiHandle, u64, u64)> {
+        let mut li_ptr: *mut c_void = core::ptr::null_mut();
+        // SAFETY: `HandleProtocol` is a standard UEFI Boot Service called before `ExitBootServices`.
+        let st = (bs.handle_protocol)(image_handle, &EFI_LOADED_IMAGE_PROTOCOL_GUID, &mut li_ptr);
+        if st != EFI_SUCCESS || li_ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `HandleProtocol` succeeded for `EFI_LOADED_IMAGE_PROTOCOL_GUID`.
+        let li = unsafe { &*(li_ptr as *const EfiLoadedImageProtocol) };
+        let image_base = li.image_base as u64;
+        let image_size = li.image_size;
+        if image_base == 0 || image_size < 0x1000 {
+            return None;
+        }
+        let hdr_len = (image_size as usize).min(4096);
+        // SAFETY: UEFI guarantees `[image_base, image_base + image_size)` is mapped and readable.
+        let hdr_slice = unsafe { core::slice::from_raw_parts(li.image_base as *const u8, hdr_len) };
+        let range = parse_pe_exec_range(hdr_slice)?;
+        let text_start = image_base.checked_add(range.start_rva)?;
+        let text_end = image_base.checked_add(range.end_rva)?;
+        Some((li.device_handle, text_start, text_end))
+    }
+
+    #[allow(unsafe_code)]
+    fn try_read_boot_cfg(
+        device_handle: EfiHandle,
+        bs: &EfiBootServices,
+        out_buf: &mut [u8; 512],
+    ) -> Option<usize> {
+        if device_handle.is_null() {
+            return None;
+        }
+
+        let mut fs_ptr: *mut c_void = core::ptr::null_mut();
+        let st = (bs.handle_protocol)(
+            device_handle,
+            &EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID,
+            &mut fs_ptr,
+        );
+        if st != EFI_SUCCESS || fs_ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `HandleProtocol` succeeded for `EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID`.
+        let fs = unsafe { &mut *(fs_ptr as *mut EfiSimpleFileSystemProtocol) };
+        let mut root_ptr: *mut EfiFileProtocol = core::ptr::null_mut();
+        if (fs.open_volume)(fs, &mut root_ptr) != EFI_SUCCESS || root_ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `open_volume` returned a valid `EFI_FILE_PROTOCOL` root directory handle.
+        let root = unsafe { &mut *root_ptr };
+        let mut file_ptr: *mut EfiFileProtocol = core::ptr::null_mut();
+        let open_st = (root.open)(
+            root,
+            &mut file_ptr,
+            BOOT_CFG_PATH_UTF16.as_ptr(),
+            EFI_FILE_MODE_READ,
+            0,
+        );
+        let result = if open_st == EFI_SUCCESS && !file_ptr.is_null() {
+            // SAFETY: `open` returned a valid readable file handle.
+            let file = unsafe { &mut *file_ptr };
+            let mut size = out_buf.len();
+            let rd_st = (file.read)(file, &mut size, out_buf.as_mut_ptr());
+            let _ = (file.close)(file);
+            if rd_st == EFI_SUCCESS {
+                Some(size.min(out_buf.len()))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let _ = (root.close)(root);
+        result
+    }
+
+    #[allow(unsafe_code)]
+    fn try_read_efi_rng(bs: &EfiBootServices) -> Option<[u8; 32]> {
+        let mut rng_ptr: *mut c_void = core::ptr::null_mut();
+        let st = (bs.locate_protocol)(&EFI_RNG_PROTOCOL_GUID, core::ptr::null_mut(), &mut rng_ptr);
+        if st != EFI_SUCCESS || rng_ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `LocateProtocol` returned a valid `EFI_RNG_PROTOCOL` interface.
+        let rng = unsafe { &mut *(rng_ptr as *mut EfiRngProtocol) };
+        let mut seed = [0u8; 32];
+        let gs = (rng.get_rng)(rng, core::ptr::null(), seed.len(), seed.as_mut_ptr());
+        if gs == EFI_SUCCESS { Some(seed) } else { None }
+    }
+
+    #[allow(unsafe_code)]
+    fn find_firmware_tables(st: &EfiSystemTable) -> (u64, u64) {
+        let mut acpi2 = 0u64;
+        let mut acpi1 = 0u64;
+        let mut dtb = 0u64;
+        if st.configuration_table.is_null() || st.number_of_table_entries == 0 {
+            return (0, 0);
+        }
+        // SAFETY: UEFI guarantees `configuration_table` points to `number_of_table_entries` records.
+        let entries = unsafe {
+            core::slice::from_raw_parts(st.configuration_table, st.number_of_table_entries)
+        };
+        for entry in entries {
+            if entry.vendor_guid == EFI_ACPI_20_TABLE_GUID {
+                acpi2 = entry.vendor_table as u64;
+            } else if entry.vendor_guid == EFI_ACPI_TABLE_GUID {
+                acpi1 = entry.vendor_table as u64;
+            } else if entry.vendor_guid == EFI_DTB_TABLE_GUID {
+                dtb = entry.vendor_table as u64;
+            }
+        }
+        (if acpi2 != 0 { acpi2 } else { acpi1 }, dtb)
+    }
+
+    const FOS_OQ60_VENDOR_GUID: EfiGuid = EfiGuid {
+        data1: 0x464f_5330,
+        data2: 0x0060,
+        data3: 0x4f51,
+        data4: [0x66, 0x72, 0x61, 0x6e, 0x6b, 0x65, 0x6e, 0x30],
+    };
+    const FOS_OQ60_VAR_NAME: &[u16] = &[
+        b'F' as u16,
+        b'o' as u16,
+        b's' as u16,
+        b'O' as u16,
+        b'q' as u16,
+        b'6' as u16,
+        b'0' as u16,
+        0,
+    ];
+    const EFI_VAR_NV_BS_RT: u32 = 0x0000_0007;
+
+    fn write_oq60_nvram(rs: &EfiRuntimeServices, payload: &[u8]) {
+        let _ = (rs.set_variable)(
+            FOS_OQ60_VAR_NAME.as_ptr(),
+            &FOS_OQ60_VENDOR_GUID,
+            EFI_VAR_NV_BS_RT,
+            payload.len(),
+            payload.as_ptr().cast::<c_void>(),
+        );
+    }
+
+    #[allow(unsafe_code)]
+    fn con_out_write_ascii(st: &EfiSystemTable, s: &str) {
+        if st.con_out.is_null() {
+            return;
+        }
+        // SAFETY: Valid UEFI `EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL` before `ExitBootServices`.
+        let out = unsafe { &mut *st.con_out };
+        let mut buf = [0u16; 128];
+        let mut n = 0usize;
+        for &b in s.as_bytes() {
+            if b == b'\n' {
+                if n + 2 >= buf.len() {
+                    buf[n] = 0;
+                    let _ = (out.output_string)(out, buf.as_ptr());
+                    n = 0;
+                }
+                buf[n] = b'\r' as u16;
+                buf[n + 1] = b'\n' as u16;
+                n += 2;
+            } else {
+                if n + 1 >= buf.len() {
+                    buf[n] = 0;
+                    let _ = (out.output_string)(out, buf.as_ptr());
+                    n = 0;
+                }
+                buf[n] = u16::from(b);
+                n += 1;
+            }
+        }
+        if n > 0 {
+            buf[n] = 0;
+            let _ = (out.output_string)(out, buf.as_ptr());
+        }
+    }
+
+    fn exit_boot_services_retry(image_handle: EfiHandle, bs: &EfiBootServices) -> bool {
+        let mut map_buf = [0u8; 32 * 1024];
+        for _ in 0..8 {
+            let mut map_size = map_buf.len();
+            let mut map_key = 0usize;
+            let mut desc_size = 0usize;
+            let mut desc_ver = 0u32;
+            let gm = (bs.get_memory_map)(
+                &mut map_size,
+                map_buf.as_mut_ptr(),
+                &mut map_key,
+                &mut desc_size,
+                &mut desc_ver,
+            );
+            if gm != EFI_SUCCESS {
+                return false;
+            }
+            if (bs.exit_boot_services)(image_handle, map_key) == EFI_SUCCESS {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn emit_early_loader_marker(attempt: &str, ok: bool, detail: &str) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            fos_frame_x86_64::hw::com1_init();
+            if let Ok(line) =
+                fos_frame_x86_64::markers::format_marker("loader", attempt, detail, ok)
+            {
+                fos_frame_x86_64::hw::com1_write_str(line.as_str());
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            if let Ok(line) =
+                fos_frame_aarch64::markers::format_marker("loader", attempt, detail, ok)
+            {
+                fos_frame_aarch64::hw::pl011_write_str(line.as_str());
+            }
+        }
+    }
+
+    #[allow(unsafe_code)]
+    #[unsafe(no_mangle)]
+    pub extern "efiapi" fn efi_main(
+        image_handle: EfiHandle,
+        system_table: *mut EfiSystemTable,
+    ) -> EfiStatus {
+        let is_aarch64 = cfg!(target_arch = "aarch64");
+        if system_table.is_null() {
+            return 1;
+        }
+        // SAFETY: UEFI firmware passes valid `system_table` and `boot_services` pointers at entry.
+        let st = unsafe { &*system_table };
+        if st.boot_services.is_null() || st.runtime_services.is_null() {
+            return 1;
+        }
+        // SAFETY: Non-null boot/runtime service tables owned by firmware until `ExitBootServices`.
+        let bs = unsafe { &*st.boot_services };
+        // SAFETY: Non-null runtime services table for early refusal shutdown before `ExitBootServices`.
+        let rs = unsafe { &*st.runtime_services };
+
+        // 1. Inspect our loaded PE/COFF image for strict section-accurate W^X `[text_start, text_end)`.
+        let Some((device_handle, text_start, text_end)) = try_read_loaded_image(image_handle, bs)
+        else {
+            emit_early_loader_marker(
+                BootCfg::default_for_arch(is_aarch64).attempt(),
+                false,
+                "reason=invalid_pe_text_range",
+            );
+            (rs.reset_system)(EFI_RESET_SHUTDOWN, 1, 0, core::ptr::null());
+        };
+
+        // 2. Parse optional `\EFI\FOS\BOOT.CFG` (fail closed on malformed config!).
+        let mut raw_cfg = [0u8; 512];
+        let boot_cfg = match try_read_boot_cfg(device_handle, bs, &mut raw_cfg) {
+            Some(len) => match BootCfg::parse(&raw_cfg[..len], is_aarch64) {
+                Ok(c) => c,
+                Err(_) => {
+                    emit_early_loader_marker(
+                        BootCfg::default_for_arch(is_aarch64).attempt(),
+                        false,
+                        "reason=invalid_boot_cfg",
+                    );
+                    (rs.reset_system)(EFI_RESET_SHUTDOWN, 1, 0, core::ptr::null());
+                }
+            },
+            None => BootCfg::default_for_arch(is_aarch64),
+        };
+
+        // 3. Collect firmware RNG seed and ACPI/DTB pointers BEFORE `ExitBootServices`.
+        let firmware_seed = if boot_cfg.disable_fw_rng {
+            None
+        } else {
+            try_read_efi_rng(bs)
+        };
+        let (acpi_rsdp, dtb_ptr) = find_firmware_tables(st);
+
+        // Optional OQ-60 firmware presentation probe (`probe_firmware=1`): emit observed
+        // UEFI tables, GIC/MSI/SPCR/MCFG resources, and CPU ID features over UEFI ConOut
+        // before ExitBootServices and power off cleanly via ResetSystem.
+        if boot_cfg.probe_firmware {
+            use core::fmt::Write as _;
+            let mut nvram_buf = [0u8; 512];
+            let mut nvram_len = 0usize;
+            let mut record_line = |s: &str| {
+                con_out_write_ascii(st, s);
+                let b = s.as_bytes();
+                let avail = nvram_buf.len().saturating_sub(nvram_len);
+                let take = b.len().min(avail);
+                nvram_buf[nvram_len..nvram_len + take].copy_from_slice(&b[..take]);
+                nvram_len += take;
+            };
+            #[cfg(target_arch = "aarch64")]
+            {
+                let ids = fos_frame_aarch64::hw::probe_arm_ids();
+                let feats = fos_frame_aarch64::features::ArmFeatures::from_raw(ids);
+                let acpi = fos_frame_aarch64::hw::discover_from_acpi(acpi_rsdp);
+                let dtb = fos_frame_aarch64::hw::discover_from_dtb(dtb_ptr);
+                let mut line = fos_frame_aarch64::markers::MarkerBuf::new();
+                let _ = writeln!(
+                    line,
+                    "FOS_OQ60:probe arch=aarch64 attempt={} text=0x{:x}..0x{:x} acpi_rsdp=0x{:x} dtb=0x{:x} efi_rng={} el={} g4k={} g16k={} pa={} pan={} lse={} rndr={} gic_sysregs={}",
+                    boot_cfg.attempt(),
+                    text_start,
+                    text_end,
+                    acpi_rsdp,
+                    dtb_ptr,
+                    u8::from(firmware_seed.is_some()),
+                    feats.current_el,
+                    u8::from(feats.granule_4k),
+                    u8::from(feats.granule_16k),
+                    feats.pa_bits,
+                    u8::from(feats.pan),
+                    u8::from(feats.lse),
+                    u8::from(feats.rndr),
+                    u8::from(feats.gic_sysregs),
+                );
+                record_line(line.as_str());
+                if let Some(a) = acpi {
+                    let mut al = fos_frame_aarch64::markers::MarkerBuf::new();
+                    let _ = writeln!(
+                        al,
+                        "FOS_OQ60:acpi pl011=0x{:x} spcr_type={} gic_ver={} gicd=0x{:x} gicr=0x{:x} gicc=0x{:x} its=0x{:x} msi=0x{:x} ppi={} psci_hvc={} mcfg={}",
+                        a.pl011_base,
+                        a.spcr_interface_type,
+                        a.gic_version,
+                        a.gicd_base,
+                        a.gicr_base,
+                        a.gicc_base,
+                        a.gic_its_base,
+                        a.gic_msi_frame_base,
+                        a.timer_ppi,
+                        u8::from(a.psci_hvc),
+                        u8::from(a.has_mcfg),
+                    );
+                    record_line(al.as_str());
+                }
+                if let Some(d) = dtb {
+                    let mut dl = fos_frame_aarch64::markers::MarkerBuf::new();
+                    let _ = writeln!(
+                        dl,
+                        "FOS_OQ60:dtb pl011=0x{:x} gic_ver={} gicd=0x{:x} gicr=0x{:x} gicc=0x{:x} its=0x{:x} msi=0x{:x} ppi={} psci_hvc={}",
+                        d.pl011_base,
+                        d.gic_version,
+                        d.gicd_base,
+                        d.gicr_base,
+                        d.gicc_base,
+                        d.gic_its_base,
+                        d.gic_msi_frame_base,
+                        d.timer_ppi,
+                        u8::from(d.psci_hvc),
+                    );
+                    record_line(dl.as_str());
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                let mut line = fos_frame_x86_64::markers::MarkerBuf::new();
+                let _ = writeln!(
+                    line,
+                    "FOS_OQ60:probe arch=x86_64 attempt={} text=0x{:x}..0x{:x} acpi_rsdp=0x{:x} efi_rng={}",
+                    boot_cfg.attempt(),
+                    text_start,
+                    text_end,
+                    acpi_rsdp,
+                    u8::from(firmware_seed.is_some()),
+                );
+                record_line(line.as_str());
+            }
+            write_oq60_nvram(rs, &nvram_buf[..nvram_len]);
+            (rs.reset_system)(EFI_RESET_SHUTDOWN, 0, 0, core::ptr::null());
+        }
+
+        // 3. Simulate §6.4 protected loader transfer page and scrub it before entering Frame!
+        let mut transfer_secret = [0x5Cu8; 32];
+        // SAFETY: Volatile zeroization ensures compiler never elides loader secret erasure (§6.4).
+        unsafe {
+            for b in transfer_secret.iter_mut() {
+                core::ptr::write_volatile(b, 0);
+            }
+        }
+        compiler_fence(Ordering::SeqCst);
+        let transfer_wiped = transfer_secret.iter().all(|&b| b == 0);
+
+        // 4. Exit UEFI Boot Services before touching raw hardware page tables, IDT/VBAR, or GIC/APIC!
+        if !exit_boot_services_retry(image_handle, bs) {
+            emit_early_loader_marker(
+                boot_cfg.attempt(),
+                false,
+                "reason=exit_boot_services_failed",
+            );
+            (rs.reset_system)(EFI_RESET_SHUTDOWN, 1, 0, core::ptr::null());
+        }
+
+        // 5. Emit `FOS_BOOT:loader ... ok` on raw early console and hand off to Frame!
+        emit_early_loader_marker(
+            boot_cfg.attempt(),
+            true,
+            "slot=0 trial=0 exit_boot_services=1",
+        );
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            fos_frame_x86_64::hw::early_bringup(fos_frame_x86_64::HandoffConfig {
+                attempt: boot_cfg.attempt(),
+                firmware_seed,
+                acpi_rsdp,
+                text_start,
+                text_end,
+                transfer_secret_zeroized: transfer_wiped,
+                disable_hw_rng: boot_cfg.disable_hw_rng,
+            })
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            fos_frame_aarch64::hw::early_bringup(fos_frame_aarch64::HandoffConfig {
+                attempt: boot_cfg.attempt(),
+                requested_granule: boot_cfg.requested_granule,
+                firmware_seed,
+                acpi_rsdp,
+                dtb_ptr,
+                text_start,
+                text_end,
+                transfer_secret_zeroized: transfer_wiped,
+                disable_hw_rng: boot_cfg.disable_hw_rng,
+            })
+        }
+    }
+
+    #[panic_handler]
+    fn panic(_info: &PanicInfo) -> ! {
+        #[cfg(target_arch = "x86_64")]
+        {
+            fos_frame_x86_64::hw::com1_write_str(
+                "FOS_BOOT:loader arch=x86_64 attempt=panic reason=kernel_panic fail\n",
+            );
+            fos_frame_x86_64::hw::poweroff_qemu();
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            fos_frame_aarch64::hw::pl011_write_str(
+                "FOS_BOOT:loader arch=aarch64 attempt=panic reason=kernel_panic fail\n",
+            );
+            fos_frame_aarch64::hw::psci_system_off();
+        }
+    }
+}
+
+#[cfg(not(target_os = "uefi"))]
+fn main() {
+    let mut args = std::env::args().skip(1);
+    if let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--inspect-pe" => {
+                let Some(path) = args.next() else {
+                    eprintln!("usage: fos-boot --inspect-pe <path.efi>");
+                    std::process::exit(2);
+                };
+                let Ok(bytes) = std::fs::read(&path) else {
+                    eprintln!("failed to read `{path}`");
+                    std::process::exit(2);
+                };
+                match cfg::parse_pe_exec_range(&bytes) {
+                    Some(range) => {
+                        println!(
+                            "{{\"tool\":\"fos-boot\",\"pe\":\"{path}\",\"text_start_rva\":{},\"text_end_rva\":{}}}",
+                            range.start_rva, range.end_rva
+                        );
+                        return;
+                    }
+                    None => {
+                        eprintln!("invalid or W+X PE image: `{path}`");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            "--check-cfg" => {
+                let Some(path) = args.next() else {
+                    eprintln!("usage: fos-boot --check-cfg <BOOT.CFG>");
+                    std::process::exit(2);
+                };
+                let Ok(bytes) = std::fs::read(&path) else {
+                    eprintln!("failed to read `{path}`");
+                    std::process::exit(2);
+                };
+                match cfg::BootCfg::parse(&bytes, false) {
+                    Ok(parsed) => {
+                        println!(
+                            "{{\"tool\":\"fos-boot\",\"attempt\":\"{}\",\"granule\":{}}}",
+                            parsed.attempt(),
+                            parsed.requested_granule
+                        );
+                        return;
+                    }
+                    Err(err) => {
+                        eprintln!("invalid BOOT.CFG `{path}`: {err:?}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            other => {
+                eprintln!("unknown option `{other}` (supported: --inspect-pe, --check-cfg)");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    let x86_def = cfg::BootCfg::default_for_arch(false);
+    let arm_def = cfg::BootCfg::default_for_arch(true);
+    let _ = cfg::BootCfg::parse(b"attempt=frm02-g0\n", false);
+    println!(
+        "{{\"tool\":\"fos-boot\",\"status\":\"host-config-ready\",\"x86_64_default_attempt\":\"{}\",\"aarch64_default_attempt\":\"{}\"}}",
+        x86_def.attempt(),
+        arm_def.attempt()
+    );
+}

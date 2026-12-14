@@ -1,0 +1,796 @@
+//! Bare-metal x86_64 UEFI/QEMU hardware bring-up layer (`FRM.02`, `fos-2u1kb`).
+//!
+//! Compiled ONLY for `x86_64-unknown-uefi`. Every `unsafe` site carries an explicit
+//! `#[allow(unsafe_code)]` attribute and `// SAFETY:` justification per Doctrine C1.
+
+use core::arch::asm;
+use core::cell::UnsafeCell;
+use core::fmt::Write as _;
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering, compiler_fence};
+
+use crate::HandoffConfig;
+use crate::cpuid::{RawCpuid, X86Features};
+use crate::entropy::condition_boot_entropy;
+use crate::idt::{Idt, VECTOR_BP, VECTOR_PF, VECTOR_SPURIOUS, VECTOR_TIMER};
+use crate::markers::{MarkerBuf, format_marker};
+use crate::paging::EarlyPageTables;
+
+const COM1_DATA: u16 = 0x3F8;
+const COM1_IER: u16 = 0x3F9;
+const COM1_FCR: u16 = 0x3FA;
+const COM1_LCR: u16 = 0x3FB;
+const COM1_MCR: u16 = 0x3FC;
+const COM1_LSR: u16 = 0x3FD;
+
+const MSR_IA32_APIC_BASE: u32 = 0x1B;
+const MSR_IA32_EFER: u32 = 0xC000_0080;
+const MSR_X2APIC_EOI: u32 = 0x80B;
+const MSR_X2APIC_SVR: u32 = 0x80F;
+const MSR_X2APIC_LVT_TIMER: u32 = 0x832;
+const MSR_X2APIC_INIT_CNT: u32 = 0x838;
+const MSR_X2APIC_DIV_CFG: u32 = 0x83E;
+
+const Q35_PM1A_CNT_PORT: u16 = 0x604;
+const Q35_ACPI_S5_SHUTDOWN: u16 = 0x2000;
+const PIIX4_PM1A_CNT_PORT: u16 = 0xB004;
+
+/// Single-core early-bring-up static container (avoids Rust 2024 `static_mut_refs`).
+#[repr(C, align(4096))]
+struct BootCell<T>(UnsafeCell<T>);
+
+// SAFETY: `FRM.02` early bring-up executes strictly single-core on the BSP before SMP start.
+#[allow(unsafe_code)]
+unsafe impl<T> Sync for BootCell<T> {}
+
+impl<T> BootCell<T> {
+    const fn new(val: T) -> Self {
+        Self(UnsafeCell::new(val))
+    }
+
+    fn get(&self) -> *mut T {
+        self.0.get()
+    }
+}
+
+#[repr(C, align(4096))]
+#[allow(dead_code)]
+struct AlignedPage([u8; 4096]);
+
+static EARLY_TABLES: BootCell<EarlyPageTables> = BootCell::new(EarlyPageTables::empty());
+static EARLY_IDT: BootCell<Idt> = BootCell::new(Idt::empty());
+static GUARD_PAGE: BootCell<AlignedPage> = BootCell::new(AlignedPage([0xA5; 4096]));
+static RW_DATA_PAGE: BootCell<AlignedPage> = BootCell::new(AlignedPage([0x5A; 4096]));
+
+static BP_COUNT: AtomicUsize = AtomicUsize::new(0);
+static BP_LAST_RIP: AtomicU64 = AtomicU64::new(0);
+
+static PF_COUNT: AtomicUsize = AtomicUsize::new(0);
+static PF_LAST_CR2: AtomicU64 = AtomicU64::new(0);
+static PF_LAST_ERR: AtomicU64 = AtomicU64::new(0);
+static PF_FIXUP_FAULT_RIP: AtomicU64 = AtomicU64::new(0);
+static PF_FIXUP_RECOVER_RIP: AtomicU64 = AtomicU64::new(0);
+
+static TIMER_IRQ_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+#[repr(C)]
+struct PfFrame {
+    err_code: u64,
+    rip: u64,
+}
+
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+extern "sysv64" fn fos_x86_bp_handler(rip: u64) {
+    BP_LAST_RIP.store(rip, Ordering::Release);
+    BP_COUNT.fetch_add(1, Ordering::AcqRel);
+}
+
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+extern "sysv64" fn fos_x86_pf_handler(frame: *mut PfFrame, cr2: u64) {
+    // SAFETY: `fos_x86_pf_stub` passes the live hardware exception frame pointer on the kernel stack.
+    let f = unsafe { &mut *frame };
+    let expected_fault = PF_FIXUP_FAULT_RIP.load(Ordering::Acquire);
+    let recover = PF_FIXUP_RECOVER_RIP.load(Ordering::Acquire);
+    if expected_fault != 0 && f.rip == expected_fault && recover != 0 {
+        PF_LAST_CR2.store(cr2, Ordering::Release);
+        PF_LAST_ERR.store(f.err_code, Ordering::Release);
+        PF_COUNT.fetch_add(1, Ordering::AcqRel);
+        f.rip = recover;
+        return;
+    }
+    // Unexpected page fault: emit fail marker on COM1 and power off cleanly (fail closed).
+    com1_write_str("FOS_BOOT:trap arch=x86_64 attempt=unhandled reason=unexpected_pf fail\n");
+    poweroff_qemu();
+}
+
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+extern "sysv64" fn fos_x86_timer_handler() {
+    TIMER_IRQ_COUNT.fetch_add(1, Ordering::AcqRel);
+    // Acknowledge x2APIC timer interrupt via EOI MSR (0x80B).
+    wrmsr(MSR_X2APIC_EOI, 0);
+}
+
+// SAFETY: Bare-metal x86_64 IDT entry stubs enforce `cld` + `clac` (SMAP §6.5), preserve all
+// caller-saved GPRs, maintain 16-byte stack alignment before `sysv64` calls, pop `#PF` error
+// code, and exit strictly through architectural `iretq`.
+#[allow(unsafe_code)]
+mod asm_stubs {
+    use super::{fos_x86_bp_handler, fos_x86_pf_handler, fos_x86_timer_handler};
+    use core::arch::global_asm;
+
+    global_asm!(
+        ".text",
+        ".global fos_x86_bp_stub",
+        "fos_x86_bp_stub:",
+        "cld",
+        "clac",
+        "push rax",
+        "push rcx",
+        "push rdx",
+        "push rsi",
+        "push rdi",
+        "push r8",
+        "push r9",
+        "push r10",
+        "push r11",
+        "mov rdi, [rsp + 72]",
+        "call {bp_handler}",
+        "pop r11",
+        "pop r10",
+        "pop r9",
+        "pop r8",
+        "pop rdi",
+        "pop rsi",
+        "pop rdx",
+        "pop rcx",
+        "pop rax",
+        "iretq",
+
+        ".global fos_x86_pf_stub",
+        "fos_x86_pf_stub:",
+        "cld",
+        "clac",
+        "push rax",
+        "push rcx",
+        "push rdx",
+        "push rsi",
+        "push rdi",
+        "push r8",
+        "push r9",
+        "push r10",
+        "push r11",
+        "lea rdi, [rsp + 72]",
+        "mov rsi, cr2",
+        "sub rsp, 8",
+        "call {pf_handler}",
+        "add rsp, 8",
+        "pop r11",
+        "pop r10",
+        "pop r9",
+        "pop r8",
+        "pop rdi",
+        "pop rsi",
+        "pop rdx",
+        "pop rcx",
+        "pop rax",
+        "add rsp, 8",
+        "iretq",
+
+        ".global fos_x86_timer_stub",
+        "fos_x86_timer_stub:",
+        "cld",
+        "clac",
+        "push rax",
+        "push rcx",
+        "push rdx",
+        "push rsi",
+        "push rdi",
+        "push r8",
+        "push r9",
+        "push r10",
+        "push r11",
+        "call {timer_handler}",
+        "pop r11",
+        "pop r10",
+        "pop r9",
+        "pop r8",
+        "pop rdi",
+        "pop rsi",
+        "pop rdx",
+        "pop rcx",
+        "pop rax",
+        "iretq",
+
+        ".global fos_x86_spurious_stub",
+        "fos_x86_spurious_stub:",
+        "iretq",
+
+        bp_handler = sym fos_x86_bp_handler,
+        pf_handler = sym fos_x86_pf_handler,
+        timer_handler = sym fos_x86_timer_handler,
+    );
+}
+
+#[allow(unsafe_code)]
+unsafe extern "C" {
+    fn fos_x86_bp_stub();
+    fn fos_x86_pf_stub();
+    fn fos_x86_timer_stub();
+    fn fos_x86_spurious_stub();
+}
+
+#[allow(unsafe_code)]
+#[inline(always)]
+fn outb(port: u16, val: u8) {
+    // SAFETY: Privileged ring-0 early serial/chipset port write.
+    unsafe {
+        asm!("out dx, al", in("dx") port, in("al") val, options(nomem, nostack, preserves_flags));
+    }
+}
+
+#[allow(unsafe_code)]
+#[inline(always)]
+fn outw(port: u16, val: u16) {
+    // SAFETY: Privileged ring-0 ACPI PM1a shutdown port write.
+    unsafe {
+        asm!("out dx, ax", in("dx") port, in("ax") val, options(nomem, nostack, preserves_flags));
+    }
+}
+
+#[allow(unsafe_code)]
+#[inline(always)]
+fn inb(port: u16) -> u8 {
+    let val: u8;
+    // SAFETY: Privileged ring-0 early serial LSR status poll.
+    unsafe {
+        asm!("in al, dx", in("dx") port, out("al") val, options(nomem, nostack, preserves_flags));
+    }
+    val
+}
+
+#[allow(unsafe_code)]
+#[inline(always)]
+fn rdmsr(msr: u32) -> u64 {
+    let lo: u32;
+    let hi: u32;
+    // SAFETY: Privileged ring-0 architectural MSR read (EFER / APIC_BASE).
+    unsafe {
+        asm!(
+            "rdmsr",
+            in("ecx") msr,
+            out("eax") lo,
+            out("edx") hi,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    ((hi as u64) << 32) | (lo as u64)
+}
+
+#[allow(unsafe_code)]
+#[inline(always)]
+fn wrmsr(msr: u32, val: u64) {
+    let lo = val as u32;
+    let hi = (val >> 32) as u32;
+    // SAFETY: Privileged ring-0 architectural MSR write (EFER / x2APIC).
+    unsafe {
+        asm!(
+            "wrmsr",
+            in("ecx") msr,
+            in("eax") lo,
+            in("edx") hi,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+}
+
+#[allow(unsafe_code)]
+#[inline(always)]
+fn cpuid_query(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
+    let eax: u32;
+    let ebx_wide: u64;
+    let ecx: u32;
+    let edx: u32;
+    // SAFETY: `cpuid` is always available in 64-bit long mode; `rbx` is preserved around LLVM's reserved reg.
+    unsafe {
+        asm!(
+            "mov {tmp}, rbx",
+            "cpuid",
+            "xchg {tmp}, rbx",
+            tmp = out(reg) ebx_wide,
+            inout("eax") leaf => eax,
+            inout("ecx") subleaf => ecx,
+            lateout("edx") edx,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    (eax, ebx_wide as u32, ecx, edx)
+}
+
+/// Read raw x86_64 CPUID leaves required by §6.5 and §6.8.
+pub fn probe_cpuid() -> RawCpuid {
+    let (max_basic_leaf, _, _, _) = cpuid_query(0, 0);
+    let (_, _, leaf1_ecx, leaf1_edx) = if max_basic_leaf >= 1 {
+        cpuid_query(1, 0)
+    } else {
+        (0, 0, 0, 0)
+    };
+    let (_, leaf7_ebx, leaf7_ecx, _) = if max_basic_leaf >= 7 {
+        cpuid_query(7, 0)
+    } else {
+        (0, 0, 0, 0)
+    };
+    let (max_ext_leaf, _, _, _) = cpuid_query(0x8000_0000, 0);
+    let (_, _, _, ext1_edx) = if max_ext_leaf >= 0x8000_0001 {
+        cpuid_query(0x8000_0001, 0)
+    } else {
+        (0, 0, 0, 0)
+    };
+    let (_, _, _, ext7_edx) = if max_ext_leaf >= 0x8000_0007 {
+        cpuid_query(0x8000_0007, 0)
+    } else {
+        (0, 0, 0, 0)
+    };
+    RawCpuid {
+        max_basic_leaf,
+        leaf1_ecx,
+        leaf1_edx,
+        leaf7_ebx,
+        leaf7_ecx,
+        max_ext_leaf,
+        ext1_edx,
+        ext7_edx,
+    }
+}
+
+#[allow(unsafe_code)]
+fn sample_rdrand_words() -> Option<[u64; 4]> {
+    let mut words = [0u64; 4];
+    for slot in &mut words {
+        let mut ok = false;
+        for _ in 0..16 {
+            let mut val: u64 = 0;
+            let cf: u8;
+            // SAFETY: Called only after `CPUID.01H:ECX[30]` confirms `RDRAND` support.
+            unsafe {
+                asm!(
+                    "rdrand {v}",
+                    "setc {c}",
+                    v = inout(reg) val,
+                    c = out(reg_byte) cf,
+                    options(nomem, nostack),
+                );
+            }
+            if cf != 0 {
+                *slot = val;
+                ok = true;
+                break;
+            }
+        }
+        if !ok {
+            return None;
+        }
+    }
+    Some(words)
+}
+
+#[allow(unsafe_code)]
+fn sample_rdseed_words() -> Option<[u64; 4]> {
+    let mut words = [0u64; 4];
+    for slot in &mut words {
+        let mut ok = false;
+        for _ in 0..16 {
+            let mut val: u64 = 0;
+            let cf: u8;
+            // SAFETY: Called only after `CPUID.07H.0:EBX[18]` confirms `RDSEED` support.
+            unsafe {
+                asm!(
+                    "rdseed {v}",
+                    "setc {c}",
+                    v = inout(reg) val,
+                    c = out(reg_byte) cf,
+                    options(nomem, nostack),
+                );
+            }
+            if cf != 0 {
+                *slot = val;
+                ok = true;
+                break;
+            }
+        }
+        if !ok {
+            return None;
+        }
+    }
+    Some(words)
+}
+
+/// Initialize polled 16550A COM1 serial console (`0x3F8`, 115200 8N1).
+pub fn com1_init() {
+    outb(COM1_IER, 0x00);
+    outb(COM1_LCR, 0x80);
+    outb(COM1_DATA, 0x01);
+    outb(COM1_IER, 0x00);
+    outb(COM1_LCR, 0x03);
+    outb(COM1_FCR, 0xC7);
+    outb(COM1_MCR, 0x0B);
+}
+
+pub fn com1_write_byte(byte: u8) {
+    for _ in 0..100_000 {
+        if (inb(COM1_LSR) & 0x20) != 0 {
+            break;
+        }
+    }
+    outb(COM1_DATA, byte);
+}
+
+pub fn com1_write_str(s: &str) {
+    for &b in s.as_bytes() {
+        if b == b'\n' {
+            com1_write_byte(b'\r');
+        }
+        com1_write_byte(b);
+    }
+}
+
+fn emit_marker(stage: &str, attempt: &str, details: &str, ok: bool) {
+    if let Ok(line) = format_marker(stage, attempt, details, ok) {
+        com1_write_str(line.as_str());
+    }
+}
+
+/// Cleanly power off QEMU Q35 / PIIX4 guest (never hangs on timeout).
+#[allow(unsafe_code)]
+pub fn poweroff_qemu() -> ! {
+    outw(Q35_PM1A_CNT_PORT, Q35_ACPI_S5_SHUTDOWN);
+    outw(PIIX4_PM1A_CNT_PORT, Q35_ACPI_S5_SHUTDOWN);
+    loop {
+        // SAFETY: Halted terminal loop after poweroff ports were signaled.
+        unsafe {
+            asm!("cli", "hlt", options(nomem, nostack));
+        }
+    }
+}
+
+#[allow(unsafe_code)]
+fn read_cs() -> u16 {
+    let cs: u16;
+    // SAFETY: Reading the active 64-bit code segment selector has no side effects.
+    unsafe {
+        asm!("mov {0:x}, cs", out(reg) cs, options(nomem, nostack, preserves_flags));
+    }
+    cs
+}
+
+#[allow(unsafe_code)]
+fn rdtsc() -> u64 {
+    let lo: u32;
+    let hi: u32;
+    // SAFETY: `rdtsc` reads the architectural timestamp counter.
+    unsafe {
+        asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags));
+    }
+    ((hi as u64) << 32) | (lo as u64)
+}
+
+#[allow(unsafe_code)]
+fn enable_paging_hardening_and_switch_cr3(
+    text_start: u64,
+    text_end: u64,
+) -> Result<u64, &'static str> {
+    let bp_stub = fos_x86_bp_stub as *const () as usize as u64;
+    if bp_stub < text_start || bp_stub >= text_end {
+        return Err("stubs_outside_text_range");
+    }
+
+    // 1. Mask IRQs and install our IDT before switching CR3 so any fault terminates fail-closed.
+    // SAFETY: Ring-0 interrupt mask during early CR3 switch.
+    unsafe {
+        asm!("cli", options(nomem, nostack));
+    }
+    install_idt()?;
+
+    // 2. Enable EFER.NXE (bit 11) BEFORE loading PTEs with bit 63 (NO_EXECUTE) set!
+    let efer = rdmsr(MSR_IA32_EFER);
+    wrmsr(MSR_IA32_EFER, efer | (1 << 11));
+
+    // 3. Enable CR0.WP (bit 16), CR4.SMEP (bit 20), CR4.SMAP (bit 21) and clear RFLAGS.AC.
+    // SAFETY: `X86Features::check_required` has already verified NX, SMEP, and SMAP via CPUID.
+    unsafe {
+        let mut cr0: u64;
+        asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack));
+        cr0 |= 1 << 16;
+        asm!("mov cr0, {}", in(reg) cr0, options(nomem, nostack));
+
+        let mut cr4: u64;
+        asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack));
+        cr4 |= (1 << 20) | (1 << 21);
+        asm!("mov cr4, {}", in(reg) cr4, options(nomem, nostack));
+        asm!("clac", options(nomem, nostack));
+    }
+
+    // 4. Populate our static 4-level strict W^X identity page tables (`RO+X` `.text`, unmapped guard).
+    let guard_addr = GUARD_PAGE.get() as u64;
+    let rw_addr = RW_DATA_PAGE.get() as u64;
+    // SAFETY: Single-core BSP early bring-up; `EARLY_TABLES` is 4 KiB aligned and uniquely owned here.
+    let pml4_phys = unsafe {
+        let tables = &mut *EARLY_TABLES.get();
+        let pml4_phys = &tables.pml4 as *const _ as u64;
+        let pdpt_phys = &tables.pdpt as *const _ as u64;
+        let pds_phys = [
+            &tables.pds[0] as *const _ as u64,
+            &tables.pds[1] as *const _ as u64,
+            &tables.pds[2] as *const _ as u64,
+            &tables.pds[3] as *const _ as u64,
+        ];
+        let pt_a_phys = &tables.pt_a as *const _ as u64;
+        let pt_b_phys = &tables.pt_b as *const _ as u64;
+        tables
+            .build_identity_4g(
+                pdpt_phys, pds_phys, pt_a_phys, pt_b_phys, text_start, text_end, guard_addr,
+                rw_addr,
+            )
+            .map_err(|_| "early_page_table_build_failed")?;
+        pml4_phys
+    };
+
+    // 5. Load our fresh PML4 into CR3 (flushes TLB and activates strict W^X + guard page!).
+    // SAFETY: `pml4_phys` is 4 KiB aligned and identity-maps `[text_start, text_end)` RO+X and RAM RW+NX.
+    unsafe {
+        asm!("mov cr3, {}", in(reg) pml4_phys, options(nostack));
+    }
+    Ok(guard_addr)
+}
+
+#[allow(unsafe_code)]
+fn install_idt() -> Result<(), &'static str> {
+    let cs = read_cs();
+    // SAFETY: Single-core BSP early bring-up; `EARLY_IDT` is static and lives forever.
+    unsafe {
+        let idt = &mut *EARLY_IDT.get();
+        idt.set_gate(
+            VECTOR_BP,
+            fos_x86_bp_stub as *const () as usize as u64,
+            cs,
+            0,
+        )?;
+        idt.set_gate(
+            VECTOR_PF,
+            fos_x86_pf_stub as *const () as usize as u64,
+            cs,
+            0,
+        )?;
+        idt.set_gate(
+            VECTOR_TIMER,
+            fos_x86_timer_stub as *const () as usize as u64,
+            cs,
+            0,
+        )?;
+        idt.set_gate(
+            VECTOR_SPURIOUS,
+            fos_x86_spurious_stub as *const () as usize as u64,
+            cs,
+            0,
+        )?;
+        let ptr = idt.pointer();
+        asm!("lidt [{}]", in(reg) &ptr, options(readonly, nostack, preserves_flags));
+    }
+    Ok(())
+}
+
+#[allow(unsafe_code)]
+fn trigger_breakpoint() {
+    // SAFETY: Vector 3 (`#BP`) handler is installed in our IDT and returns cleanly via `iretq`.
+    unsafe {
+        asm!("int3", options(nomem, nostack));
+    }
+}
+
+#[allow(unsafe_code)]
+fn trigger_guard_page_fault(guard_addr: u64) -> bool {
+    let fault_slot = &PF_FIXUP_FAULT_RIP as *const AtomicU64 as u64;
+    let recover_slot = &PF_FIXUP_RECOVER_RIP as *const AtomicU64 as u64;
+    let recovered: u32;
+    // SAFETY: Vector 14 (`#PF`) handler matches `2:` RIP against `PF_FIXUP_FAULT_RIP`,
+    // records CR2/error code, and redirects execution via `iretq` to `3:`.
+    unsafe {
+        asm!(
+            "lea {fip}, [rip + 2f]",
+            "lea {rip_rec}, [rip + 3f]",
+            "mov [{fslot}], {fip}",
+            "mov [{rslot}], {rip_rec}",
+            "2:",
+            "mov {scratch}, qword ptr [{guard}]",
+            "xor {rec:e}, {rec:e}",
+            "jmp 4f",
+            "3:",
+            "mov {rec:e}, 1",
+            "4:",
+            fip = out(reg) _,
+            rip_rec = out(reg) _,
+            fslot = in(reg) fault_slot,
+            rslot = in(reg) recover_slot,
+            guard = in(reg) guard_addr,
+            scratch = out(reg) _,
+            rec = out(reg) recovered,
+        );
+    }
+    PF_FIXUP_FAULT_RIP.store(0, Ordering::Release);
+    PF_FIXUP_RECOVER_RIP.store(0, Ordering::Release);
+    recovered == 1
+}
+
+#[allow(unsafe_code)]
+fn run_x2apic_oneshot_timer_check() -> Result<(usize, bool), &'static str> {
+    TIMER_IRQ_COUNT.store(0, Ordering::Release);
+
+    // Mask interrupts before arming x2APIC timer so we verify deferred delivery!
+    // SAFETY: Ring-0 interrupt mask during timer initialization.
+    unsafe {
+        asm!("cli", options(nomem, nostack));
+    }
+
+    let t0 = rdtsc();
+    // Enable xAPIC (bit 11) + x2APIC (bit 10) in IA32_APIC_BASE.
+    let apic_base = rdmsr(MSR_IA32_APIC_BASE);
+    wrmsr(MSR_IA32_APIC_BASE, apic_base | (1 << 11) | (1 << 10));
+
+    // Software-enable APIC with spurious vector 255.
+    wrmsr(MSR_X2APIC_SVR, 0x100 | (VECTOR_SPURIOUS as u64));
+    // Divide by 16; LVT Timer = vector 32, one-shot mode, unmasked.
+    wrmsr(MSR_X2APIC_DIV_CFG, 0x3);
+    wrmsr(MSR_X2APIC_LVT_TIMER, VECTOR_TIMER as u64);
+    wrmsr(MSR_X2APIC_INIT_CNT, 200_000);
+
+    // Busy-wait briefly while IF=0: zero IRQs may fire while masked!
+    for _ in 0..50_000 {
+        core::hint::spin_loop();
+    }
+    let masked_irqs = TIMER_IRQ_COUNT.load(Ordering::Acquire);
+    if masked_irqs != 0 {
+        return Err("irq_fired_while_masked");
+    }
+
+    // Unmask IRQs and wait for the one-shot x2APIC interrupt to fire!
+    // SAFETY: Vector 32 and vector 255 handlers are live in our IDT.
+    unsafe {
+        asm!("sti", options(nomem, nostack));
+    }
+    for _ in 0..50_000_000 {
+        if TIMER_IRQ_COUNT.load(Ordering::Acquire) >= 1 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    // SAFETY: Mask IRQs after timer verification completes.
+    unsafe {
+        asm!("cli", options(nomem, nostack));
+    }
+    let t1 = rdtsc();
+    let fired = TIMER_IRQ_COUNT.load(Ordering::Acquire);
+    if fired == 0 {
+        return Err("x2apic_timer_did_not_fire");
+    }
+    Ok((fired, t1 > t0))
+}
+
+/// Complete `FRM.02` G0 bare-metal bring-up after UEFI `ExitBootServices`.
+/// Emits strict `LAB.06` ordered `FOS_BOOT:` markers on COM1 and powers off QEMU cleanly.
+pub fn early_bringup(cfg: HandoffConfig<'_>) -> ! {
+    com1_init();
+    compiler_fence(Ordering::SeqCst);
+
+    // 1. Check required architectural CPU features via CPUID (§§6.5, 6.8).
+    let raw_cpuid = probe_cpuid();
+    let features = X86Features::from_raw(raw_cpuid);
+    if let Err(missing) = features.check_required() {
+        let mut details = MarkerBuf::new();
+        let _ = write!(details, "missing={}", missing.as_str());
+        emit_marker("handoff", cfg.attempt, details.as_str(), false);
+        poweroff_qemu();
+    }
+
+    // 2. Qualify first-boot entropy sources (§6.8 — zero constant-seed fallback!).
+    let rdrand_words = if !cfg.disable_hw_rng && features.rdrand {
+        sample_rdrand_words()
+    } else {
+        None
+    };
+    let rdseed_words = if !cfg.disable_hw_rng && features.rdseed {
+        sample_rdseed_words()
+    } else {
+        None
+    };
+    let mut seed = match condition_boot_entropy(cfg.firmware_seed, rdrand_words, rdseed_words) {
+        Ok(s) => s,
+        Err(_) => {
+            emit_marker("handoff", cfg.attempt, "reason=no_entropy_source", false);
+            poweroff_qemu();
+        }
+    };
+    // Exercise one draw (never printed!) and scrub seed before exiting early bring-up test.
+    let _canary_draw = seed.next_u64();
+    let sources = seed.provenance().source_count();
+    seed.zeroize();
+
+    let mut handoff_details = MarkerBuf::new();
+    let _ = write!(
+        handoff_details,
+        "granule=4096 nx=1 smep=1 smap=1 x2apic=1 tsc_deadline={} invtsc={} entropy_sources={} acpi={} transfer_wiped={}",
+        u8::from(features.tsc_deadline),
+        u8::from(features.invtsc),
+        sources,
+        u8::from(cfg.acpi_rsdp != 0),
+        u8::from(cfg.transfer_secret_zeroized),
+    );
+    emit_marker("handoff", cfg.attempt, handoff_details.as_str(), true);
+
+    // 3. Early 4-level strict W^X paging, SMEP/SMAP/NXE/WP enable, unmapped guard page (`mmu`).
+    let guard_addr = match enable_paging_hardening_and_switch_cr3(cfg.text_start, cfg.text_end) {
+        Ok(addr) => addr,
+        Err(reason) => {
+            let mut details = MarkerBuf::new();
+            let _ = write!(details, "reason={reason}");
+            emit_marker("mmu", cfg.attempt, details.as_str(), false);
+            poweroff_qemu();
+        }
+    };
+    emit_marker(
+        "mmu",
+        cfg.attempt,
+        "granule=4096 levels=4 wx=enforced smep=1 smap=1 guard=unmapped",
+        true,
+    );
+
+    // 4. Trigger real `#BP` (int3) and `#PF` (unmapped guard page read) through installed IDT (`fos-721`).
+    BP_COUNT.store(0, Ordering::Release);
+    PF_COUNT.store(0, Ordering::Release);
+
+    trigger_breakpoint();
+    let bp_hits = BP_COUNT.load(Ordering::Acquire);
+    let bp_rip_nonzero = BP_LAST_RIP.load(Ordering::Acquire) != 0;
+    if bp_hits != 1 || !bp_rip_nonzero {
+        emit_marker("trap", cfg.attempt, "reason=breakpoint_not_caught", false);
+        poweroff_qemu();
+    }
+
+    let pf_recovered = trigger_guard_page_fault(guard_addr);
+    let pf_hits = PF_COUNT.load(Ordering::Acquire);
+    let pf_cr2 = PF_LAST_CR2.load(Ordering::Acquire);
+    let pf_err = PF_LAST_ERR.load(Ordering::Acquire);
+    if !pf_recovered || pf_hits != 1 || pf_cr2 != guard_addr {
+        emit_marker("trap", cfg.attempt, "reason=page_fault_not_caught", false);
+        poweroff_qemu();
+    }
+
+    let mut trap_details = MarkerBuf::new();
+    let _ = write!(
+        trap_details,
+        "bp_vector=3 bp_count={bp_hits} pf_vector=14 pf_count={pf_hits} pf_err={pf_err} cr2_matched=1",
+    );
+    emit_marker("trap", cfg.attempt, trap_details.as_str(), true);
+
+    // 5. Bring up x2APIC one-shot timer with masked-during-init check (`timer`).
+    let (timer_irqs, tsc_monotonic) = match run_x2apic_oneshot_timer_check() {
+        Ok(res) => res,
+        Err(reason) => {
+            let mut details = MarkerBuf::new();
+            let _ = write!(details, "reason={reason}");
+            emit_marker("timer", cfg.attempt, details.as_str(), false);
+            poweroff_qemu();
+        }
+    };
+    let mut timer_details = MarkerBuf::new();
+    let _ = write!(
+        timer_details,
+        "source=x2apic_oneshot irqs={timer_irqs} deferred_while_masked=1 tsc_monotonic={}",
+        u8::from(tsc_monotonic),
+    );
+    emit_marker("timer", cfg.attempt, timer_details.as_str(), true);
+
+    // 6. Terminal success marker + clean QEMU poweroff!
+    emit_marker("ready", cfg.attempt, "granule=4096 status=brought_up", true);
+    poweroff_qemu();
+}

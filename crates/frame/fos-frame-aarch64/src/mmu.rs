@@ -1,0 +1,277 @@
+//! aarch64 EL1 translation-table encoding, W^X verification, and guard-page splitting (plan §6.6).
+//! 100% safe Rust.
+
+pub const PAGE_SIZE_4K: u64 = 4096;
+pub const PAGE_SIZE_2M: u64 = 2 * 1024 * 1024;
+pub const PAGE_SIZE_1G: u64 = 1024 * 1024 * 1024;
+pub const ENTRIES_PER_TABLE: usize = 512;
+
+pub const DESC_VALID: u64 = 1 << 0;
+pub const DESC_TABLE_OR_PAGE: u64 = 1 << 1; // Table at L1/L2, Page at L3
+pub const DESC_ATTR_DEVICE: u64 = 0 << 2; // MAIR AttrIdx 0 = Device-nGnRnE
+pub const DESC_ATTR_NORMAL: u64 = 1 << 2; // MAIR AttrIdx 1 = Normal WBWA
+pub const DESC_AP_RW_EL1: u64 = 0b00 << 6;
+pub const DESC_AP_RO_EL1: u64 = 0b10 << 6;
+pub const DESC_AP_USER: u64 = 0b01 << 6;
+pub const DESC_SH_INNER: u64 = 0b11 << 8;
+pub const DESC_AF: u64 = 1 << 10;
+pub const DESC_NG: u64 = 1 << 11;
+pub const DESC_PXN: u64 = 1 << 53;
+pub const DESC_UXN: u64 = 1 << 54;
+
+/// `MAIR_EL1`: Attr0 = 0x00 (Device-nGnRnE), Attr1 = 0xFF (Normal Inner/Outer WBWA).
+pub const MAIR_VALUE: u64 = 0x0000_0000_0000_FF00;
+
+/// `TCR_EL1` for 39-bit 3-level 4 KiB translation with `A1 = 0` (TTBR0 supplies ASID per §6.6):
+/// T0SZ=25 (39-bit VA), IRGN0=WBWA(1), ORGN0=WBWA(1), SH0=IS(3), TG0=4K(0), EPD1=1, IPS=40-bit(2).
+pub const TCR_VALUE_4K_39BIT: u64 =
+    25 | (0b01 << 8) | (0b01 << 10) | (0b11 << 12) | (1 << 23) | (0b010 << 32);
+
+pub const ADDR_MASK_4K: u64 = 0x0000_FFFF_FFFF_F000;
+pub const ADDR_MASK_2M: u64 = 0x0000_FFFF_FFE0_0000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MmuError {
+    MisalignedAddress,
+    WritableAndExecutable,
+    KernelUserExecMissing,
+    GuardPageMapped,
+    OutOfEarlyRange,
+}
+
+#[repr(C, align(4096))]
+#[derive(Clone, Copy)]
+pub struct TranslationTable {
+    pub entries: [u64; ENTRIES_PER_TABLE],
+}
+
+impl TranslationTable {
+    pub const fn empty() -> Self {
+        Self {
+            entries: [0; ENTRIES_PER_TABLE],
+        }
+    }
+}
+
+/// Build an EL1 4 KiB L3 page descriptor enforcing W^X and `UXN` on all kernel mappings (§6.6).
+pub const fn make_el1_page_4k(
+    paddr: u64,
+    writable: bool,
+    executable: bool,
+    device_mmio: bool,
+    non_global: bool,
+) -> Result<u64, MmuError> {
+    if (paddr & (PAGE_SIZE_4K - 1)) != 0 || (paddr & !ADDR_MASK_4K) != 0 {
+        return Err(MmuError::MisalignedAddress);
+    }
+    if writable && executable {
+        return Err(MmuError::WritableAndExecutable);
+    }
+    let mut flags = DESC_VALID | DESC_TABLE_OR_PAGE | DESC_AF | DESC_UXN;
+    if device_mmio {
+        flags |= DESC_ATTR_DEVICE | DESC_PXN | DESC_AP_RW_EL1;
+    } else {
+        flags |= DESC_ATTR_NORMAL | DESC_SH_INNER;
+        flags |= if writable {
+            DESC_AP_RW_EL1
+        } else {
+            DESC_AP_RO_EL1
+        };
+        if !executable {
+            flags |= DESC_PXN;
+        }
+    }
+    if non_global {
+        flags |= DESC_NG;
+    }
+    Ok(paddr | flags)
+}
+
+/// Validate a kernel EL1 leaf descriptor for W^X and `UXN` (§6.6, FOS-INV-11).
+pub const fn validate_el1_leaf(desc: u64) -> Result<(), MmuError> {
+    if (desc & DESC_VALID) == 0 {
+        return Ok(());
+    }
+    if (desc & DESC_UXN) == 0 {
+        return Err(MmuError::KernelUserExecMissing);
+    }
+    let ro = (desc & DESC_AP_RO_EL1) != 0;
+    let pxn = (desc & DESC_PXN) != 0;
+    if !ro && !pxn {
+        return Err(MmuError::WritableAndExecutable);
+    }
+    Ok(())
+}
+
+/// Static 3-level 4 KiB EL1 translation tables covering QEMU `virt` (`0..2 GiB`) with
+/// strict hardware-enforced W^X (`SCTLR_EL1.WXN = 1`, FOS-INV-11):
+/// - L1[0] (`0x0000_0000..0x4000_0000`): 1 GiB Device-nGnRnE MMIO block (PL011, GIC, flash) `RW + UXN + PXN`.
+/// - L1[1] (`0x4000_0000..0x8000_0000`): L2 table of 512 × 2 MiB Normal WBWA blocks, all `RW + UXN + PXN`.
+/// - Up to two 2 MiB blocks covering `[text_start, text_end)` and `guard_vaddr` are split into
+///   4 KiB L3 pages: `[text_start, text_end)` mapped strictly `RO + X + UXN` (`PXN = 0`),
+///   `guard_vaddr` unmapped (`0`), and all other pages strictly `RW + UXN + PXN`.
+#[repr(C, align(4096))]
+pub struct EarlyArmTables {
+    pub l1: TranslationTable,
+    pub l2_ram: TranslationTable,
+    pub l3_a: TranslationTable,
+    pub l3_b: TranslationTable,
+}
+
+impl EarlyArmTables {
+    pub const fn empty() -> Self {
+        Self {
+            l1: TranslationTable::empty(),
+            l2_ram: TranslationTable::empty(),
+            l3_a: TranslationTable::empty(),
+            l3_b: TranslationTable::empty(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_virt_early(
+        &mut self,
+        l2_ram_phys: u64,
+        l3_a_phys: u64,
+        l3_b_phys: u64,
+        text_start: u64,
+        text_end: u64,
+        guard_vaddr: u64,
+        rw_data_vaddr: u64,
+    ) -> Result<(), MmuError> {
+        if (guard_vaddr & 0xFFF) != 0
+            || (rw_data_vaddr & 0xFFF) != 0
+            || (text_start & 0xFFF) != 0
+            || (text_end & 0xFFF) != 0
+            || (l2_ram_phys & 0xFFF) != 0
+            || (l3_a_phys & 0xFFF) != 0
+            || (l3_b_phys & 0xFFF) != 0
+        {
+            return Err(MmuError::MisalignedAddress);
+        }
+        if text_start >= text_end {
+            return Err(MmuError::OutOfEarlyRange);
+        }
+        // Fail closed if executable `.text` overlaps `guard_vaddr` or `rw_data_vaddr`.
+        if (guard_vaddr >= text_start && guard_vaddr < text_end)
+            || (rw_data_vaddr >= text_start && rw_data_vaddr < text_end)
+        {
+            return Err(MmuError::WritableAndExecutable);
+        }
+        // QEMU `virt` RAM resides in L1[1] (`0x4000_0000..0x8000_0000`).
+        let ram_lo = PAGE_SIZE_1G;
+        let ram_hi = 2 * PAGE_SIZE_1G;
+        if !(ram_lo..ram_hi).contains(&guard_vaddr)
+            || !(ram_lo..ram_hi).contains(&rw_data_vaddr)
+            || !(ram_lo..ram_hi).contains(&text_start)
+            || text_end > ram_hi
+        {
+            return Err(MmuError::OutOfEarlyRange);
+        }
+
+        self.l1 = TranslationTable::empty();
+        self.l2_ram = TranslationTable::empty();
+        self.l3_a = TranslationTable::empty();
+        self.l3_b = TranslationTable::empty();
+
+        // L1[0]: 1 GiB Device-nGnRnE block (`0x0000_0000..0x3FFF_FFFF`), RW + UXN + PXN.
+        self.l1.entries[0] =
+            DESC_VALID | DESC_ATTR_DEVICE | DESC_AP_RW_EL1 | DESC_AF | DESC_PXN | DESC_UXN;
+        // L1[1]: Table pointer to L2 covering `0x4000_0000..0x7FFF_FFFF`.
+        self.l1.entries[1] = l2_ram_phys | DESC_VALID | DESC_TABLE_OR_PAGE;
+
+        // Populate every L2 2 MiB Normal WBWA block as strictly non-executable (`RW + UXN + PXN`).
+        for (i, slot) in self.l2_ram.entries.iter_mut().enumerate() {
+            let paddr = PAGE_SIZE_1G + (i as u64) * PAGE_SIZE_2M;
+            *slot = paddr
+                | DESC_VALID
+                | DESC_ATTR_NORMAL
+                | DESC_AP_RW_EL1
+                | DESC_SH_INNER
+                | DESC_AF
+                | DESC_PXN
+                | DESC_UXN;
+        }
+
+        // Collect the distinct 2 MiB L2 blocks needed for `guard_vaddr`, `rw_data_vaddr`, and `[text_start, text_end)`.
+        let mut split_l2 = [usize::MAX; 2];
+        let mut split_count = 0usize;
+        let mut push_l2 = |vaddr: u64| -> Result<(), MmuError> {
+            let idx = ((vaddr >> 21) & 0x1FF) as usize;
+            for &existing in &split_l2[..split_count] {
+                if existing == idx {
+                    return Ok(());
+                }
+            }
+            if split_count >= 2 {
+                return Err(MmuError::OutOfEarlyRange);
+            }
+            split_l2[split_count] = idx;
+            split_count += 1;
+            Ok(())
+        };
+        push_l2(guard_vaddr)?;
+        push_l2(rw_data_vaddr)?;
+        let mut cur = text_start;
+        while cur < text_end {
+            push_l2(cur)?;
+            cur = (cur & ADDR_MASK_2M).saturating_add(PAGE_SIZE_2M);
+        }
+
+        let fill_l3 = |table: &mut TranslationTable, l2_idx: usize| -> Result<(), MmuError> {
+            let split_base = PAGE_SIZE_1G + (l2_idx as u64) * PAGE_SIZE_2M;
+            for (i, slot) in table.entries.iter_mut().enumerate() {
+                let paddr = split_base + (i as u64) * PAGE_SIZE_4K;
+                if paddr == guard_vaddr {
+                    // Explicitly unmapped guard page -> guaranteed EL1 Data Abort!
+                    *slot = 0;
+                } else if paddr >= text_start && paddr < text_end {
+                    // Strictly Read-Only + Executable + UXN (`SCTLR_EL1.WXN = 1` safe!).
+                    *slot = make_el1_page_4k(paddr, false, true, false, false)?;
+                } else {
+                    let non_global = paddr == rw_data_vaddr;
+                    // Strictly Read-Write + PXN + UXN (non-executable).
+                    *slot = make_el1_page_4k(paddr, true, false, false, non_global)?;
+                }
+            }
+            Ok(())
+        };
+
+        if split_count >= 1 {
+            fill_l3(&mut self.l3_a, split_l2[0])?;
+            self.l2_ram.entries[split_l2[0]] = l3_a_phys | DESC_VALID | DESC_TABLE_OR_PAGE;
+        }
+        if split_count == 2 {
+            fill_l3(&mut self.l3_b, split_l2[1])?;
+            self.l2_ram.entries[split_l2[1]] = l3_b_phys | DESC_VALID | DESC_TABLE_OR_PAGE;
+        }
+
+        // Full-table W^X & UXN postcondition audit across every single leaf descriptor!
+        validate_el1_leaf(self.l1.entries[0])?;
+        for (idx, &entry) in self.l2_ram.entries.iter().enumerate() {
+            let is_split = split_l2[..split_count].contains(&idx);
+            if !is_split {
+                validate_el1_leaf(entry)?;
+            }
+        }
+        for &entry in &self.l3_a.entries {
+            validate_el1_leaf(entry)?;
+        }
+        for &entry in &self.l3_b.entries {
+            validate_el1_leaf(entry)?;
+        }
+
+        // Guard page MUST be unmapped (`DESC_VALID == 0`).
+        let guard_l2 = ((guard_vaddr >> 21) & 0x1FF) as usize;
+        let guard_l3 = ((guard_vaddr >> 12) & 0x1FF) as usize;
+        let guard_desc = if split_l2[0] == guard_l2 {
+            self.l3_a.entries[guard_l3]
+        } else {
+            self.l3_b.entries[guard_l3]
+        };
+        if (guard_desc & DESC_VALID) != 0 {
+            return Err(MmuError::GuardPageMapped);
+        }
+        Ok(())
+    }
+}

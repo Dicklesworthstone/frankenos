@@ -1,0 +1,37 @@
+//! `FRM.03` (`fos-whf6d`, plan §§6.4, 6.6, 6.8) — aarch64 Frame early bring-up.
+//!
+//! Pure safe Rust (`#![no_std]`) owns all ID-register feature decoding (4 KiB / 16 KiB
+//! granule, PAN, LSE, RNDR), ACPI (RSDP/XSDT/SPCR/MADT/GTDT/FADT) and FDT/DTB platform
+//! discovery + equivalence checking, EL1 translation-table construction and W^X verification,
+//! `ESR_EL1` syndrome decoding, entropy conditioning, and `FOS_BOOT:` marker formatting.
+//!
+//! Narrowly scoped `#[allow(unsafe_code)]` hardware sites live exclusively in `mod hw`,
+//! compiled only for freestanding `aarch64-unknown-uefi` targets (admitted in
+//! `registries/unsafe-crates.toml` as `fos-frame-aarch64/lib/fos_frame_aarch64`).
+#![no_std]
+#![deny(unsafe_code)]
+
+pub mod discovery;
+pub mod entropy;
+pub mod features;
+pub mod markers;
+pub mod mmu;
+pub mod vectors;
+
+#[cfg(all(target_arch = "aarch64", target_os = "uefi"))]
+pub mod hw;
+
+/// Boot-time handoff parameters passed by `fos-boot` after `ExitBootServices`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HandoffConfig<'a> {
+    pub attempt: &'a str,
+    pub requested_granule: u32,
+    pub firmware_seed: Option<[u8; 32]>,
+    pub acpi_rsdp: u64,
+    pub dtb_ptr: u64,
+    /// Page-aligned executable `.text` range `[text_start, text_end)` from the PE/COFF image.
+    pub text_start: u64,
+    pub text_end: u64,
+    pub transfer_secret_zeroized: bool,
+    pub disable_hw_rng: bool,
+}

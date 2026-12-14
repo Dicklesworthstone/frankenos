@@ -1,0 +1,39 @@
+//! `FRM.02` (`fos-2u1kb`, plan §§6.4, 6.5, 6.8) — x86_64 Frame early bring-up.
+//!
+//! Pure safe Rust (`#![no_std]`) owns all CPUID feature-policy decoding, 4-level
+//! page-table construction and W^X verification, 64-bit IDT descriptor encoding,
+//! canonicality checks, fault-fixup table lookup, first-boot entropy conditioning,
+//! and `FOS_BOOT:` marker formatting so every logic layer runs under host unit
+//! tests and Miri without touching hardware.
+//!
+//! Narrowly scoped `#[allow(unsafe_code)]` hardware sites live exclusively in
+//! `mod hw`, compiled only for freestanding `x86_64-unknown-uefi` targets
+//! (admitted in `registries/unsafe-crates.toml` as `fos-frame-x86_64/lib/fos_frame_x86_64`).
+#![no_std]
+#![deny(unsafe_code)]
+
+pub mod cpuid;
+pub mod entropy;
+pub mod idt;
+pub mod markers;
+pub mod paging;
+
+#[cfg(all(target_arch = "x86_64", target_os = "uefi"))]
+pub mod hw;
+
+/// Boot-time handoff parameters passed by `fos-boot` after `ExitBootServices`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HandoffConfig<'a> {
+    pub attempt: &'a str,
+    /// Optional 32-byte seed collected from UEFI `EFI_RNG_PROTOCOL` before `ExitBootServices`.
+    pub firmware_seed: Option<[u8; 32]>,
+    /// ACPI RSDP physical address discovered from UEFI Configuration Tables (0 if absent).
+    pub acpi_rsdp: u64,
+    /// Page-aligned executable `.text` range `[text_start, text_end)` from the PE/COFF image.
+    pub text_start: u64,
+    pub text_end: u64,
+    /// Protected loader transfer buffer address to zeroize immediately after handoff.
+    pub transfer_secret_zeroized: bool,
+    /// Optional test knob allowing `fos-boot` to verify entropy refusal even on CPUs with RDRAND.
+    pub disable_hw_rng: bool,
+}

@@ -1,0 +1,78 @@
+//! Fixed-grammar `FOS_BOOT:` marker formatter matching `LAB.06` (`scripts/check_lab06.py`).
+//! 100% safe `no_std` Rust.
+
+use core::fmt::{self, Write};
+
+/// Fixed-capacity stack buffer for formatting single `FOS_BOOT:` lines with zero heap allocation.
+pub struct MarkerBuf {
+    buf: [u8; 256],
+    len: usize,
+}
+
+impl MarkerBuf {
+    pub const fn new() -> Self {
+        Self {
+            buf: [0; 256],
+            len: 0,
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl Default for MarkerBuf {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Write for MarkerBuf {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let bytes = s.as_bytes();
+        let avail = self.buf.len().saturating_sub(self.len);
+        if bytes.len() > avail {
+            return Err(fmt::Error);
+        }
+        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+        Ok(())
+    }
+}
+
+/// Validate attempt identifier matches `LAB.06` (`[A-Za-z0-9._:/-]+`).
+pub fn is_valid_attempt(attempt: &str) -> bool {
+    !attempt.is_empty()
+        && attempt.len() <= 64
+        && attempt
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-'))
+}
+
+/// Format a `FOS_BOOT:<stage> arch=x86_64 attempt=<id> [<details>] <ok|fail>\n` line.
+pub fn format_marker(
+    stage: &str,
+    attempt: &str,
+    details: &str,
+    ok: bool,
+) -> Result<MarkerBuf, fmt::Error> {
+    let mut out = MarkerBuf::new();
+    let verdict = if ok { "ok" } else { "fail" };
+    if details.is_empty() {
+        writeln!(
+            out,
+            "FOS_BOOT:{stage} arch=x86_64 attempt={attempt} {verdict}"
+        )?;
+    } else {
+        writeln!(
+            out,
+            "FOS_BOOT:{stage} arch=x86_64 attempt={attempt} {details} {verdict}"
+        )?;
+    }
+    Ok(out)
+}

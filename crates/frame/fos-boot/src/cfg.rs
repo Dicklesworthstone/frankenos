@@ -1,0 +1,295 @@
+//! Pure safe `BOOT.CFG` parser for `fos-boot` (shared between UEFI and host tests).
+#![forbid(unsafe_code)]
+
+pub const DEFAULT_ATTEMPT_X86: &str = "frm02-g0";
+pub const DEFAULT_ATTEMPT_ARM: &str = "frm03-g0";
+pub const MAX_ATTEMPT_LEN: usize = 64;
+
+/// Parsed early-boot configuration loaded from `\EFI\FOS\BOOT.CFG` on the ESP.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BootCfg {
+    attempt_buf: [u8; MAX_ATTEMPT_LEN],
+    attempt_len: usize,
+    pub requested_granule: u32,
+    pub disable_hw_rng: bool,
+    pub disable_fw_rng: bool,
+    pub probe_firmware: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootCfgError {
+    InvalidUtf8,
+    InvalidLine,
+    InvalidAttempt,
+    InvalidGranule,
+    InvalidFlag,
+    UnknownKey,
+}
+
+impl BootCfg {
+    pub fn default_for_arch(is_aarch64: bool) -> Self {
+        let def = if is_aarch64 {
+            DEFAULT_ATTEMPT_ARM
+        } else {
+            DEFAULT_ATTEMPT_X86
+        };
+        let mut buf = [0u8; MAX_ATTEMPT_LEN];
+        buf[..def.len()].copy_from_slice(def.as_bytes());
+        Self {
+            attempt_buf: buf,
+            attempt_len: def.len(),
+            requested_granule: 4096,
+            disable_hw_rng: false,
+            disable_fw_rng: false,
+            probe_firmware: false,
+        }
+    }
+
+    pub fn attempt(&self) -> &str {
+        core::str::from_utf8(&self.attempt_buf[..self.attempt_len]).unwrap_or("invalid")
+    }
+
+    /// Parse key=value lines from `\EFI\FOS\BOOT.CFG` fail-closed.
+    pub fn parse(raw: &[u8], is_aarch64: bool) -> Result<Self, BootCfgError> {
+        let text = core::str::from_utf8(raw).map_err(|_| BootCfgError::InvalidUtf8)?;
+        let mut cfg = Self::default_for_arch(is_aarch64);
+        for raw_line in text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (k, v) = line.split_once('=').ok_or(BootCfgError::InvalidLine)?;
+            let key = k.trim();
+            let val = v.trim();
+            match key {
+                "attempt" => {
+                    if val.is_empty()
+                        || val.len() > MAX_ATTEMPT_LEN
+                        || !val.bytes().all(|b| {
+                            b.is_ascii_alphanumeric()
+                                || matches!(b, b'.' | b'_' | b':' | b'/' | b'-')
+                        })
+                    {
+                        return Err(BootCfgError::InvalidAttempt);
+                    }
+                    cfg.attempt_buf = [0u8; MAX_ATTEMPT_LEN];
+                    cfg.attempt_buf[..val.len()].copy_from_slice(val.as_bytes());
+                    cfg.attempt_len = val.len();
+                }
+                "granule" => {
+                    let g: u32 = val.parse().map_err(|_| BootCfgError::InvalidGranule)?;
+                    if g == 0 {
+                        return Err(BootCfgError::InvalidGranule);
+                    }
+                    cfg.requested_granule = g;
+                }
+                "disable_hw_rng" => {
+                    cfg.disable_hw_rng = parse_bool01(val)?;
+                }
+                "disable_fw_rng" => {
+                    cfg.disable_fw_rng = parse_bool01(val)?;
+                }
+                "probe_firmware" => {
+                    cfg.probe_firmware = parse_bool01(val)?;
+                }
+                _ => return Err(BootCfgError::UnknownKey),
+            }
+        }
+        Ok(cfg)
+    }
+}
+
+fn parse_bool01(val: &str) -> Result<bool, BootCfgError> {
+    match val {
+        "0" | "false" => Ok(false),
+        "1" | "true" => Ok(true),
+        _ => Err(BootCfgError::InvalidFlag),
+    }
+}
+
+/// Page-aligned executable `.text` RVA range extracted from a loaded PE/COFF UEFI image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeTextRange {
+    pub start_rva: u64,
+    pub end_rva: u64,
+}
+
+const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
+
+fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
+    let s = bytes.get(off..off + 2)?;
+    Some(u16::from_le_bytes([s[0], s[1]]))
+}
+
+fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
+    let s = bytes.get(off..off + 4)?;
+    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+/// Extract the page-aligned executable code range from a PE/COFF image header.
+///
+/// Fails closed (`None`) if:
+/// - the DOS/PE signatures or bounds are invalid,
+/// - any section is simultaneously writable and executable (W^X violation),
+/// - any writable section overlaps the executable page range, or
+/// - no non-empty executable section exists.
+pub fn parse_pe_exec_range(image_hdr: &[u8]) -> Option<PeTextRange> {
+    if image_hdr.len() < 0x40 || &image_hdr[0..2] != b"MZ" {
+        return None;
+    }
+    let pe_off = read_u32_le(image_hdr, 0x3C)? as usize;
+    if image_hdr.get(pe_off..pe_off + 4)? != b"PE\0\0" {
+        return None;
+    }
+    let num_sections = usize::from(read_u16_le(image_hdr, pe_off + 6)?);
+    let opt_hdr_size = usize::from(read_u16_le(image_hdr, pe_off + 20)?);
+    if num_sections == 0 || num_sections > 64 {
+        return None;
+    }
+    let sec_off = pe_off.checked_add(24)?.checked_add(opt_hdr_size)?;
+    let sec_bytes_end = sec_off.checked_add(num_sections.checked_mul(40)?)?;
+    if sec_bytes_end > image_hdr.len() {
+        return None;
+    }
+
+    let mut exec_start = u64::MAX;
+    let mut exec_end = 0u64;
+    for i in 0..num_sections {
+        let base = sec_off + i * 40;
+        let vsz = u64::from(read_u32_le(image_hdr, base + 8)?);
+        let rva = u64::from(read_u32_le(image_hdr, base + 12)?);
+        let rsz = u64::from(read_u32_le(image_hdr, base + 16)?);
+        let chars = read_u32_le(image_hdr, base + 36)?;
+        let is_exec = (chars & IMAGE_SCN_MEM_EXECUTE) != 0;
+        let is_write = (chars & IMAGE_SCN_MEM_WRITE) != 0;
+        if is_exec && is_write {
+            return None;
+        }
+        let span = vsz.max(rsz);
+        if is_exec && span > 0 {
+            let p_start = rva & !0xFFF;
+            let p_end = rva.checked_add(span)?.checked_add(0xFFF)? & !0xFFF;
+            if p_start < exec_start {
+                exec_start = p_start;
+            }
+            if p_end > exec_end {
+                exec_end = p_end;
+            }
+        }
+    }
+    if exec_start >= exec_end {
+        return None;
+    }
+
+    // Second pass: fail closed if ANY writable section shares a 4 KiB page with [exec_start, exec_end).
+    for i in 0..num_sections {
+        let base = sec_off + i * 40;
+        let vsz = u64::from(read_u32_le(image_hdr, base + 8)?);
+        let rva = u64::from(read_u32_le(image_hdr, base + 12)?);
+        let rsz = u64::from(read_u32_le(image_hdr, base + 16)?);
+        let chars = read_u32_le(image_hdr, base + 36)?;
+        let is_write = (chars & IMAGE_SCN_MEM_WRITE) != 0;
+        let span = vsz.max(rsz);
+        if is_write && span > 0 {
+            let w_start = rva & !0xFFF;
+            let w_end = rva.checked_add(span)?.checked_add(0xFFF)? & !0xFFF;
+            if w_start < exec_end && w_end > exec_start {
+                return None;
+            }
+        }
+    }
+
+    Some(PeTextRange {
+        start_rva: exec_start,
+        end_rva: exec_end,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_pe(sections: &[(u32, u32, u32)]) -> [u8; 512] {
+        let mut buf = [0u8; 512];
+        buf[0..2].copy_from_slice(b"MZ");
+        let pe_off: u32 = 0x80;
+        buf[0x3C..0x40].copy_from_slice(&pe_off.to_le_bytes());
+        buf[0x80..0x84].copy_from_slice(b"PE\0\0");
+        let nsec = sections.len() as u16;
+        buf[0x86..0x88].copy_from_slice(&nsec.to_le_bytes());
+        let opt_sz: u16 = 0x40;
+        buf[0x94..0x96].copy_from_slice(&opt_sz.to_le_bytes());
+        let sec_off = 0x80 + 24 + usize::from(opt_sz);
+        for (i, &(rva, vsz, chars)) in sections.iter().enumerate() {
+            let b = sec_off + i * 40;
+            buf[b + 8..b + 12].copy_from_slice(&vsz.to_le_bytes());
+            buf[b + 12..b + 16].copy_from_slice(&rva.to_le_bytes());
+            buf[b + 36..b + 40].copy_from_slice(&chars.to_le_bytes());
+        }
+        buf
+    }
+
+    #[test]
+    fn parses_valid_boot_cfg_and_rejects_malformed_inputs() {
+        let valid = b"# comment\nattempt = frm02-clean-1\ngranule = 4096\ndisable_hw_rng = 1\ndisable_fw_rng = false\nprobe_firmware = 1\n";
+        let parsed = BootCfg::parse(valid, false).unwrap();
+        assert_eq!(parsed.attempt(), "frm02-clean-1");
+        assert_eq!(parsed.requested_granule, 4096);
+        assert!(parsed.disable_hw_rng);
+        assert!(!parsed.disable_fw_rng);
+        assert!(parsed.probe_firmware);
+
+        assert_eq!(
+            BootCfg::parse(b"\xff\xfe", false),
+            Err(BootCfgError::InvalidUtf8)
+        );
+        assert_eq!(
+            BootCfg::parse(b"no_equals_here\n", false),
+            Err(BootCfgError::InvalidLine)
+        );
+        assert_eq!(
+            BootCfg::parse(b"attempt=bad space\n", false),
+            Err(BootCfgError::InvalidAttempt)
+        );
+        assert_eq!(
+            BootCfg::parse(b"granule=0\n", true),
+            Err(BootCfgError::InvalidGranule)
+        );
+        assert_eq!(
+            BootCfg::parse(b"disable_hw_rng=maybe\n", true),
+            Err(BootCfgError::InvalidFlag)
+        );
+        assert_eq!(
+            BootCfg::parse(b"surprise_key=1\n", true),
+            Err(BootCfgError::UnknownKey)
+        );
+    }
+
+    #[test]
+    fn parses_pe_exec_range_and_rejects_wx_or_overlapping_sections() {
+        let clean = synthetic_pe(&[
+            (0x1000, 0x67D4, 0x6000_0020), // .text (RX)
+            (0x8000, 0x0BCE, 0x4000_0040), // .rdata (RO)
+            (0x9000, 0x7040, 0xC000_0040), // .data (RW)
+        ]);
+        assert_eq!(
+            parse_pe_exec_range(&clean),
+            Some(PeTextRange {
+                start_rva: 0x1000,
+                end_rva: 0x8000,
+            })
+        );
+
+        // W+X section MUST fail closed!
+        let rwx = synthetic_pe(&[(0x1000, 0x2000, 0xE000_0020)]);
+        assert_eq!(parse_pe_exec_range(&rwx), None);
+
+        // Writable section sharing a 4 KiB page with executable section MUST fail closed!
+        let overlap = synthetic_pe(&[(0x1000, 0x1200, 0x6000_0020), (0x2800, 0x0400, 0xC000_0040)]);
+        assert_eq!(parse_pe_exec_range(&overlap), None);
+
+        // Non-PE header rejected cleanly.
+        assert_eq!(parse_pe_exec_range(b"not a pe"), None);
+    }
+}

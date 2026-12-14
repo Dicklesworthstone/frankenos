@@ -1,0 +1,389 @@
+//! Host & Miri unit/contract tests for `FRM.03` (`fos-frame-aarch64`, `fos-whf6d`).
+//! Strictly `#![forbid(unsafe_code)]` — verifies all safe aarch64 contracts before QEMU execution.
+#![forbid(unsafe_code)]
+
+use fos_frame_aarch64::discovery::{
+    DiscoveryError, FDT_MAGIC, PlatformResources, apply_acpi_table, parse_acpi_rsdp, parse_dtb,
+};
+use fos_frame_aarch64::entropy::{EntropyError, condition_boot_entropy};
+use fos_frame_aarch64::features::{
+    ArmFeatures, GRANULE_4K, GRANULE_16K, MissingArmFeature, RawArmIds,
+};
+use fos_frame_aarch64::markers::format_marker;
+use fos_frame_aarch64::mmu::{
+    DESC_AP_RW_EL1, DESC_PXN, DESC_UXN, DESC_VALID, EarlyArmTables, MmuError, TCR_VALUE_4K_39BIT,
+    make_el1_page_4k, validate_el1_leaf,
+};
+use fos_frame_aarch64::vectors::{
+    ArmFaultFixup, EC_BRK64, EC_DATA_ABORT_SAME_EL, ExceptionClass, decode_esr_el1,
+    is_translation_fault, is_valid_vbar_el1, lookup_fixup,
+};
+
+fn armv81_max_ids() -> RawArmIds {
+    RawArmIds {
+        current_el_raw: 1 << 2,                      // EL1
+        id_aa64mmfr0_el1: (0x1 << 20) | 0x2,         // 4K (TGran4=0) + 16K + 40-bit PA
+        id_aa64mmfr1_el1: 0x2 << 20,                 // PAN supported
+        id_aa64isar0_el1: (0x2 << 20) | (0x1 << 60), // LSE + RNDR
+        id_aa64pfr0_el1: 0x1 << 24,                  // GICv3 sysregs
+    }
+}
+
+fn finalize_acpi_checksum(table: &mut [u8]) {
+    table[9] = 0;
+    let sum: u8 = table.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+    table[9] = 0u8.wrapping_sub(sum);
+}
+
+fn build_synthetic_dtb() -> Vec<u8> {
+    let mut strings = Vec::new();
+    let add_str = |buf: &mut Vec<u8>, s: &[u8]| -> u32 {
+        let off = buf.len() as u32;
+        buf.extend_from_slice(s);
+        buf.push(0);
+        off
+    };
+    let s_compat = add_str(&mut strings, b"compatible");
+    let s_reg = add_str(&mut strings, b"reg");
+    let s_irqs = add_str(&mut strings, b"interrupts");
+    let s_method = add_str(&mut strings, b"method");
+
+    let mut st = Vec::new();
+    let push_u32 = |buf: &mut Vec<u8>, v: u32| buf.extend_from_slice(&v.to_be_bytes());
+    let begin_node = |buf: &mut Vec<u8>, name: &[u8]| {
+        push_u32(buf, 1);
+        buf.extend_from_slice(name);
+        buf.push(0);
+        while !buf.len().is_multiple_of(4) {
+            buf.push(0);
+        }
+    };
+    let add_prop = |buf: &mut Vec<u8>, name_off: u32, val: &[u8]| {
+        push_u32(buf, 3);
+        push_u32(buf, val.len() as u32);
+        push_u32(buf, name_off);
+        buf.extend_from_slice(val);
+        while !buf.len().is_multiple_of(4) {
+            buf.push(0);
+        }
+    };
+    let end_node = |buf: &mut Vec<u8>| push_u32(buf, 2);
+
+    begin_node(&mut st, b"");
+    // PL011
+    begin_node(&mut st, b"pl011@9000000");
+    add_prop(&mut st, s_compat, b"arm,pl011\0arm,primecell\0");
+    let mut reg_uart = Vec::new();
+    reg_uart.extend_from_slice(&0x0900_0000u64.to_be_bytes());
+    reg_uart.extend_from_slice(&0x1000u64.to_be_bytes());
+    add_prop(&mut st, s_reg, &reg_uart);
+    end_node(&mut st);
+
+    // GICv3
+    begin_node(&mut st, b"intc@8000000");
+    add_prop(&mut st, s_compat, b"arm,gic-v3\0");
+    let mut reg_gic = Vec::new();
+    reg_gic.extend_from_slice(&0x0800_0000u64.to_be_bytes());
+    reg_gic.extend_from_slice(&0x10000u64.to_be_bytes());
+    reg_gic.extend_from_slice(&0x080A_0000u64.to_be_bytes());
+    reg_gic.extend_from_slice(&0xF6_0000u64.to_be_bytes());
+    add_prop(&mut st, s_reg, &reg_gic);
+    end_node(&mut st);
+
+    // Arch timer (2nd triple: PPI=1, nr=14 -> 16+14=30)
+    begin_node(&mut st, b"timer");
+    add_prop(&mut st, s_compat, b"arm,armv8-timer\0");
+    let mut irqs = Vec::new();
+    for v in [1u32, 13, 0xF04, 1, 14, 0xF04] {
+        irqs.extend_from_slice(&v.to_be_bytes());
+    }
+    add_prop(&mut st, s_irqs, &irqs);
+    end_node(&mut st);
+
+    // PSCI
+    begin_node(&mut st, b"psci");
+    add_prop(&mut st, s_compat, b"arm,psci-1.0\0arm,psci-0.2\0");
+    add_prop(&mut st, s_method, b"hvc\0");
+    end_node(&mut st);
+
+    end_node(&mut st);
+    push_u32(&mut st, 9); // FDT_END
+
+    let off_struct = 40u32;
+    let off_strings = off_struct + st.len() as u32;
+    let totalsize = off_strings + strings.len() as u32;
+    let mut dtb = Vec::with_capacity(totalsize as usize);
+    for word in [
+        FDT_MAGIC,
+        totalsize,
+        off_struct,
+        off_strings,
+        40,
+        17,
+        16,
+        0,
+        strings.len() as u32,
+        st.len() as u32,
+    ] {
+        dtb.extend_from_slice(&word.to_be_bytes());
+    }
+    dtb.extend_from_slice(&st);
+    dtb.extend_from_slice(&strings);
+    dtb
+}
+
+#[test]
+fn fos_typ_arm_features_refuse_armv80_lacking_pan_or_lse_or_bad_granule() {
+    let f = ArmFeatures::from_raw(armv81_max_ids());
+    assert_eq!(f.check_required(GRANULE_4K), Ok(()));
+    assert_eq!(f.check_required(GRANULE_16K), Ok(()));
+    assert_eq!(
+        f.check_required(65536),
+        Err(MissingArmFeature::UnsupportedGranule)
+    );
+
+    // Armv8.0 profile (cortex-a53): PAN=0 -> MUST fail closed!
+    let mut v80 = armv81_max_ids();
+    v80.id_aa64mmfr1_el1 = 0;
+    assert_eq!(
+        ArmFeatures::from_raw(v80).check_required(GRANULE_4K),
+        Err(MissingArmFeature::Pan)
+    );
+
+    // Missing LSE -> MUST fail closed!
+    let mut no_lse = armv81_max_ids();
+    no_lse.id_aa64isar0_el1 = 0;
+    assert_eq!(
+        ArmFeatures::from_raw(no_lse).check_required(GRANULE_4K),
+        Err(MissingArmFeature::Lse)
+    );
+
+    // Unsupported 16 KiB granule on CPU with TGran16 = 0 -> MUST fail closed!
+    let mut no_16k = armv81_max_ids();
+    no_16k.id_aa64mmfr0_el1 &= !(0xF << 20);
+    assert_eq!(
+        ArmFeatures::from_raw(no_16k).check_required(GRANULE_16K),
+        Err(MissingArmFeature::UnsupportedGranule)
+    );
+}
+
+#[test]
+fn fos_typ_acpi_and_dtb_discovery_agree_on_qemu_virt_essentials() {
+    // 1. Parse synthetic DTB.
+    let dtb = build_synthetic_dtb();
+    let dtb_res = parse_dtb(&dtb).unwrap();
+    assert_eq!(dtb_res.pl011_base, 0x0900_0000);
+    assert_eq!(dtb_res.gic_version, 3);
+    assert_eq!(dtb_res.gicd_base, 0x0800_0000);
+    assert_eq!(dtb_res.gicr_base, 0x080A_0000);
+    assert_eq!(dtb_res.timer_ppi, 30);
+    assert!(dtb_res.psci_hvc);
+
+    // Bad DTB magic rejected cleanly.
+    let mut bad_dtb = dtb.clone();
+    bad_dtb[0] = 0;
+    assert_eq!(parse_dtb(&bad_dtb), Err(DiscoveryError::BadMagic));
+
+    // 2. Build matching ACPI RSDP, SPCR, MADT, GTDT, and FADT and verify equivalence!
+    let mut rsdp = [0u8; 36];
+    rsdp[0..8].copy_from_slice(b"RSD PTR ");
+    rsdp[15] = 2;
+    rsdp[20..24].copy_from_slice(&36u32.to_le_bytes());
+    rsdp[24..32].copy_from_slice(&0x4100_0000u64.to_le_bytes());
+    let sum20: u8 = rsdp[..20].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+    rsdp[8] = 0u8.wrapping_sub(sum20);
+    let sum36: u8 = rsdp.iter().fold(0u8, |a, &b| a.wrapping_add(b));
+    rsdp[32] = 0u8.wrapping_sub(sum36);
+    assert_eq!(parse_acpi_rsdp(&rsdp), Ok(0x4100_0000));
+
+    let mut acpi_res = PlatformResources::default();
+
+    let mut spcr = vec![0u8; 80];
+    spcr[0..4].copy_from_slice(b"SPCR");
+    spcr[4..8].copy_from_slice(&80u32.to_le_bytes());
+    spcr[36] = 3; // ARM PL011
+    spcr[44..52].copy_from_slice(&0x0900_0000u64.to_le_bytes());
+    finalize_acpi_checksum(&mut spcr);
+    apply_acpi_table(&spcr, &mut acpi_res).unwrap();
+    assert_eq!(acpi_res.spcr_interface_type, 3);
+
+    let mut madt = vec![0u8; 44 + 24 + 16 + 16 + 16];
+    let madt_len = madt.len() as u32;
+    madt[0..4].copy_from_slice(b"APIC");
+    madt[4..8].copy_from_slice(&madt_len.to_le_bytes());
+    // GICD entry (type 0x0C, len 24)
+    madt[44] = 0x0C;
+    madt[45] = 24;
+    madt[44 + 8..44 + 16].copy_from_slice(&0x0800_0000u64.to_le_bytes());
+    madt[44 + 20] = 3;
+    // GICR entry (type 0x0E, len 16)
+    madt[68] = 0x0E;
+    madt[69] = 16;
+    madt[68 + 4..68 + 12].copy_from_slice(&0x080A_0000u64.to_le_bytes());
+    // GIC ITS entry (type 0x0F, len 16, QEMU virt)
+    madt[84] = 0x0F;
+    madt[85] = 16;
+    madt[84 + 8..84 + 16].copy_from_slice(&0x0808_0000u64.to_le_bytes());
+    // GIC MSI Frame entry (type 0x0D, len 16, Apple VF GICv2m)
+    madt[100] = 0x0D;
+    madt[101] = 16;
+    madt[100 + 8..100 + 16].copy_from_slice(&0x1FFF_0000u64.to_le_bytes());
+    finalize_acpi_checksum(&mut madt);
+    apply_acpi_table(&madt, &mut acpi_res).unwrap();
+    assert_eq!(acpi_res.gic_its_base, 0x0808_0000);
+    assert_eq!(acpi_res.gic_msi_frame_base, 0x1FFF_0000);
+
+    let mut mcfg = vec![0u8; 60];
+    mcfg[0..4].copy_from_slice(b"MCFG");
+    mcfg[4..8].copy_from_slice(&60u32.to_le_bytes());
+    finalize_acpi_checksum(&mut mcfg);
+    apply_acpi_table(&mcfg, &mut acpi_res).unwrap();
+    assert!(acpi_res.has_mcfg);
+
+    let mut gtdt = vec![0u8; 96];
+    gtdt[0..4].copy_from_slice(b"GTDT");
+    gtdt[4..8].copy_from_slice(&96u32.to_le_bytes());
+    gtdt[48..52].copy_from_slice(&29u32.to_le_bytes()); // Secure EL1 Physical Timer
+    gtdt[56..60].copy_from_slice(&30u32.to_le_bytes()); // Non-Secure EL1 Physical Timer (CNTP_*)
+    gtdt[64..68].copy_from_slice(&27u32.to_le_bytes()); // Virtual EL1 Timer (CNTV_*)
+    finalize_acpi_checksum(&mut gtdt);
+    apply_acpi_table(&gtdt, &mut acpi_res).unwrap();
+
+    let mut fadt = vec![0u8; 140];
+    fadt[0..4].copy_from_slice(b"FACP");
+    fadt[4..8].copy_from_slice(&140u32.to_le_bytes());
+    fadt[129..131].copy_from_slice(&0x0003u16.to_le_bytes()); // PSCI_COMPLIANT | PSCI_USE_HVC
+    finalize_acpi_checksum(&mut fadt);
+    apply_acpi_table(&fadt, &mut acpi_res).unwrap();
+
+    assert!(acpi_res.agrees_on_essentials(dtb_res));
+    // Tampered checksum MUST fail closed!
+    fadt[129] ^= 1;
+    assert_eq!(
+        apply_acpi_table(&fadt, &mut acpi_res),
+        Err(DiscoveryError::BadChecksum)
+    );
+}
+
+#[test]
+fn fos_hoi_mmu_wx_esr_decoding_entropy_and_markers() {
+    // TCR_EL1.A1 == 0 (§6.6 One Active ASID).
+    assert_eq!(TCR_VALUE_4K_39BIT & (1 << 22), 0);
+
+    // W^X and UXN enforcement on EL1 leaf descriptors.
+    assert_eq!(
+        make_el1_page_4k(0x4100_0000, true, true, false, true),
+        Err(MmuError::WritableAndExecutable)
+    );
+    let rw = make_el1_page_4k(0x4100_0000, true, false, false, true).unwrap();
+    assert_eq!(validate_el1_leaf(rw), Ok(()));
+    assert_ne!(rw & DESC_UXN, 0);
+    assert_ne!(rw & DESC_PXN, 0);
+
+    // Missing UXN or RW+executable mutant rejected!
+    assert_eq!(
+        validate_el1_leaf(rw & !DESC_UXN),
+        Err(MmuError::KernelUserExecMissing)
+    );
+    assert_eq!(
+        validate_el1_leaf(0x4100_0000 | DESC_VALID | DESC_AP_RW_EL1 | DESC_UXN),
+        Err(MmuError::WritableAndExecutable)
+    );
+
+    // Early virt table splits `.text` (RO+X+UXN), guard page (unmapped), and RW data (RW+PXN+UXN)
+    // across BOTH single-block and 2-MiB-boundary-straddling layouts with 100% W^X!
+    let mut tables = EarlyArmTables::empty();
+    let text_start = 0x4420_1000;
+    let text_end = 0x4420_4000;
+    let guard = 0x4420_5000;
+    let rw_pg = 0x4420_6000;
+    tables
+        .build_virt_early(
+            0x4100_1000,
+            0x4100_2000,
+            0x4100_3000,
+            text_start,
+            text_end,
+            guard,
+            rw_pg,
+        )
+        .unwrap();
+    let text_i = ((text_start >> 12) & 0x1FF) as usize;
+    let guard_i = ((guard >> 12) & 0x1FF) as usize;
+    let rw_i = ((rw_pg >> 12) & 0x1FF) as usize;
+    assert_eq!(tables.l3_a.entries[guard_i] & DESC_VALID, 0);
+    assert_eq!(validate_el1_leaf(tables.l3_a.entries[text_i]), Ok(()));
+    assert_eq!(tables.l3_a.entries[text_i] & DESC_PXN, 0);
+    assert_eq!(validate_el1_leaf(tables.l3_a.entries[rw_i]), Ok(()));
+    assert_ne!(tables.l3_a.entries[rw_i] & DESC_PXN, 0);
+
+    // 2 MiB boundary straddle (`.text` in block N, `guard` in block N+1) MUST succeed cleanly!
+    tables
+        .build_virt_early(
+            0x4100_1000,
+            0x4100_2000,
+            0x4100_3000,
+            0x441F_E000,
+            0x4420_2000,
+            0x4420_5000,
+            0x4420_6000,
+        )
+        .unwrap();
+    // Overlapping `.text` and `guard_vaddr` MUST fail closed!
+    assert_eq!(
+        tables.build_virt_early(
+            0x4100_1000,
+            0x4100_2000,
+            0x4100_3000,
+            0x4420_1000,
+            0x4420_6000,
+            0x4420_5000,
+            0x4420_7000,
+        ),
+        Err(MmuError::WritableAndExecutable)
+    );
+
+    // ESR_EL1 decoding for BRK64 (0x3C) and L3 Translation Fault (0x25, DFSC=7).
+    let brk_esr = u64::from(EC_BRK64) << 26;
+    assert_eq!(decode_esr_el1(brk_esr), ExceptionClass::Brk64 { imm16: 0 });
+    let dabt_esr = (u64::from(EC_DATA_ABORT_SAME_EL) << 26) | 0b00_0111;
+    assert_eq!(
+        decode_esr_el1(dabt_esr),
+        ExceptionClass::DataAbortSameEl {
+            dfsc: 7,
+            write_not_read: false,
+        }
+    );
+    assert!(is_translation_fault(7));
+    assert!(!is_translation_fault(0));
+
+    assert!(is_valid_vbar_el1(0x4400_1800));
+    assert!(!is_valid_vbar_el1(0));
+    assert!(!is_valid_vbar_el1(0x4400_1804));
+
+    let fixups = [ArmFaultFixup {
+        fault_pc: 0x4400_1000,
+        recover_pc: 0x4400_100C,
+    }];
+    assert_eq!(lookup_fixup(&fixups, 0x4400_1000), Some(0x4400_100C));
+    assert_eq!(lookup_fixup(&fixups, 0x4400_1004), None);
+
+    // Fail-closed entropy check.
+    assert_eq!(
+        condition_boot_entropy(None, None).err(),
+        Some(EntropyError::NoQualifyingSource)
+    );
+    assert_eq!(
+        condition_boot_entropy(None, Some([0; 4])).err(),
+        Some(EntropyError::DegenerateInput)
+    );
+    let mut seed = condition_boot_entropy(None, Some([11, 22, 33, 44])).unwrap();
+    assert_ne!(seed.next_u64(), seed.next_u64());
+    seed.zeroize();
+
+    let line = format_marker("ready", "frm03-acpi-1", "granule=4096", true).unwrap();
+    assert_eq!(
+        line.as_str(),
+        "FOS_BOOT:ready arch=aarch64 attempt=frm03-acpi-1 granule=4096 ok\n"
+    );
+}
