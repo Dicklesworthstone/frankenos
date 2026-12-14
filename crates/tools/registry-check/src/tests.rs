@@ -112,6 +112,26 @@ fn expect(case: &str, rows: Observations<'_>, group: Group, row: usize, reason: 
 }
 
 #[test]
+fn workspace_lint_rejects_unsafe_probe() -> Result<(), Box<dyn std::error::Error>> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let output = std::process::Command::new("python3")
+        .args(["-IB", "scripts/gov01_scaffold.py"])
+        .current_dir(root)
+        .output()?;
+    let events = std::str::from_utf8(&output.stdout)?;
+    for line in events.lines() {
+        if !line.starts_with("row=gov01 ") {
+            return Err("unexpected GOV.01 output".into());
+        }
+        println!("{line}");
+    }
+    if !output.status.success() || events.lines().count() != 2 {
+        return Err(format!("GOV.01 workspace probe incomplete ({})", output.status).into());
+    }
+    Ok(())
+}
+
+#[test]
 fn live_cargo_edges_follow_the_scaffold_policy() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let output = std::process::Command::new("python3")

@@ -15,6 +15,7 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))  # Also load from the export under python -I.
+import gov01_scaffold as gov01
 import gov02_evidence as gov02
 import mir_evidence as mir
 import test_gov02_e2e as gov02_fixtures
@@ -22,8 +23,12 @@ import test_gov09_e2e as mir_fixtures
 import test_gov09_g1_e2e as mir_g1_fixtures
 import test_gov09_g2_e2e as mir_g2_fixtures
 import test_lab02_e2e as lab02
+import check_lab10 as models
+import test_lab10_e2e as lab10
 
 PASS, FAIL, MISSING = "passed", "failed", "did not run"
+GOV01_LANE = "GOV.01 workspace lint"
+LAB10_LANE = "LAB.10 bounded readiness"
 # GOV.09 G2 runs GenMC on this host, so it judges a host fos-mir-gate built from
 # exactly these bytes into the fresh export (fos-486xw). ts1 and vmi1152480 both
 # cross-build it through RCH's injected zigbuild configuration; hz3 and hz4
@@ -51,7 +56,7 @@ TARGETS = {
     "services": ("lab/fos-seam-hosted/tests/services.rs", 11, "Hosted+Simulated"),
     "Evidence": ("lab/fos-seam/src/lib.rs", 7, "CompileFail"),
     "Hosted": ("lab/fos-seam-hosted/src/lib.rs", 4, "CompileFail"),
-    "registry-check": ("tools/registry-check/src/tests.rs", 21, "Static"),
+    "registry-check": ("tools/registry-check/src/tests.rs", 22, "Static"),
     "gov02_e2e": ("tools/registry-check/tests/gov02_e2e.rs", 1, "Static"),
     "graft": ("tools/registry-check/tests/graft.rs", 4, "Hosted"),
 }
@@ -323,7 +328,7 @@ ISOLATED = {
     ),
 }
 PYTHON_SUITES = {
-    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 47),
+    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 60),
     "security-spec": ("scripts/test_security_spec.py", "SecuritySpec", 5),
     "graft-spec": ("scripts/test_graft_spec.py", "GraftSpec", 4),
     "spec-template": ("scripts/test_spec_template.py", "SpecTemplate", 16),
@@ -526,6 +531,7 @@ CASES = {
         "malformed_datagrams_never_count_as_success_or_allow_a_retry",
     ],
     "registry-check": [
+        "tests::workspace_lint_rejects_unsafe_probe",
         "tests::live_cargo_edges_follow_the_scaffold_policy",
         "tests::accepts_the_safe_scaffold_including_the_hosted_test_edge",
         "tests::unsafe_binary_cannot_borrow_its_library_policy",
@@ -713,6 +719,7 @@ def inventory(metadata):
             expected[relative] = ("test", name, name)
 
     require(Path(metadata["workspace_root"]).resolve() == ROOT, "foreign Cargo target workspace")
+    gov01.inspect(ROOT, metadata)
     harnesses = {}
     for package in metadata["packages"]:
         for target in package["targets"]:
@@ -1105,6 +1112,12 @@ def subjects(staged):
     rows = freeze_python()
     for row in rows.values():
         row["checker"] = "unittest"
+    rows[GOV01_LANE] = dict(embedding="Static", kind="compile", checker="gov01",
+                             fixture=sha(ROOT / "scripts/gov01_scaffold.py"), cases=["safe", "unsafe"])
+    cases = [case for case, _, _ in lab10.FROZEN_CASES]
+    require(len(cases) == 28 and cases == list(LAB10_FAULTS), "LAB.10 inventory mismatch")
+    rows[LAB10_LANE] = dict(embedding="Simulated+Static", kind="bounded", checker="lab10",
+                             fixture=sha(ROOT / "scripts/test_lab10_e2e.py"), cases=cases)
     cases = [case for case, _, _ in mir.CASES]
     require(len(set(cases)) == len(cases) == 22 and cases == list(mir_fixtures.CASES),
             "GOV.09 case inventory mismatch")
@@ -1217,6 +1230,113 @@ def gov09_g2_verdict(log, rc, expected):
     """Three-state verdict for the separate GOV.09 G2 GenMC lane."""
     interrupted = rc is None or rc in (102, 103, 120, 124) or rc < 0
     return mir.judge_g2(log, rc, expected, decode, interrupted)
+
+
+LAB10_FAULTS = {
+    "fos-9me-m1-clean": None,
+    "fos-9me-m1-premature-close-mutant": "FOS-INV-04/FOS-INV-06:InvQuiescenceAtClose",
+    "fos-9me-m1-duplicate-settle-mutant": "FOS-INV-06:InvObligationLinearity",
+    "fos-9me-m1-close-with-guest-mutant": "FOS-INV-04/FOS-INV-06:InvQuiescenceAtClose",
+    "fos-eo8-m2-clean": None,
+    "fos-eo8-m2-amplify-on-transfer-mutant": "FOS-INV-02:InvRightsNeverGrow",
+    "fos-eo8-m2-accept-stale-gen-mutant": "FOS-INV-03:InvNoStaleOrRevokedAccess",
+    "fos-eo8-m2-accept-revoked-object-mutant": "FOS-INV-03:InvNoStaleOrRevokedAccess",
+    "fos-lkr-wm-release-acquire-clean": None,
+    "fos-lkr-wm-release-relaxed-stale-witness": "stale",
+    "fos-wa8-manifest-valid": None,
+    **{case: "manifest" for case in lab10.MANIFEST_FAILURES},
+    "fos-czq-refine-valid-history": None,
+    "fos-czq-refine-empty-rejected": "EmptyOrIncompleteHistory",
+    "fos-czq-refine-drop-required-rejected": "EmptyOrIncompleteHistory",
+    "fos-czq-refine-premature-close-rejected": "PrematureClose",
+    "fos-czq-refine-duplicate-commit-rejected": "DuplicateCommit",
+    "fos-czq-refine-stale-accept-rejected": "ReorderedGeneration",
+}
+
+
+def lab10_observation(line, manifest):
+    """Compare the public case data before retaining it and again at replay."""
+    require(line.startswith("row=lab10 "), "unexpected LAB.10 output")
+    row = decode(line.partition(" ")[2])
+    step = row["step"]
+    require(type(step) is int and 1 <= step <= len(lab10.FROZEN_CASES), "invalid LAB.10 step")
+    case, args, code = lab10.FROZEN_CASES[step - 1]
+    fault = LAB10_FAULTS[case]
+    require(code == int(fault is not None), "wrong LAB.10 expectation")
+    if row.get("unavailable") is True:
+        require(row.get("leaked_canary") is False and row.get("run") == manifest["run"]
+                and row.get("tree") == manifest["tree"] and row.get("case") == case
+                and row.get("observed", {}).get("status") == "did-not-run", "wrong unavailable result")
+        return step, MISSING
+    wanted = dict(exit=code)
+    observed = dict(exit=code, status="failed" if code else "passed")
+    if args[0] in ("m1-check", "m2-check"):
+        model = args[0][:2].upper()
+        fixture = sha(models.MODEL_FILES[model])
+        check = models.check_m1 if model == "M1" else models.check_m2
+        replay = check(args[-1])
+        require(replay["violated_invariant"] == fault and replay["states_explored"] > 1
+                and replay["transitions_checked"] > 0, "vacuous or wrong model outcome")
+        observed.update(states=replay["states_explored"], transitions=replay["transitions_checked"], fault=fault)
+    elif args[0] == "weak-memory-check":
+        evidence = lab10.publication_expectation("relaxed" if code else "acquire")
+        fixture = evidence["model_sha256"]
+        wanted["publication"] = observed["publication"] = evidence
+    elif args[0] == "manifest-check":
+        fixture = sha(models.PROOF_MANIFEST_PATH)
+        wanted["mismatches"] = observed["mismatches"] = lab10.MANIFEST_FAILURES.get(case, [])
+    else:
+        fixture = hashlib.sha256(f"{case}:{' '.join(args)}".encode()).hexdigest()[:16]
+        observed["fault"] = fault
+    elapsed = row["elapsed_ms"]
+    require(type(elapsed) is int and elapsed >= 0, "invalid LAB.10 duration")
+    expected = dict(run=manifest["run"], tree=manifest["tree"], step=step, case=case,
+                    fixture=fixture, attempt="attempt-1", first_divergence=None,
+                    expected=wanted, observed=observed, unavailable=False, elapsed_ms=elapsed,
+                    leaked_canary=False, replay_cmd=f"python3 -IB scripts/check_lab10.py {' '.join(args)}")
+    require(json.dumps(row, sort_keys=True) == json.dumps(expected, sort_keys=True), "wrong LAB.10 evidence")
+    return step, PASS
+
+
+def lab10_verdict(log, rc, manifest):
+    steps = []
+    unrun = rc is None or rc in (2, 120, 124) or rc < 0
+    if rc != 0 and not unrun:
+        return FAIL
+    for line in log.splitlines():
+        try:
+            step, result = lab10_observation(line, manifest)
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            return FAIL
+        if steps and step <= steps[-1]:
+            return FAIL
+        steps.append(step)
+        unrun |= result == MISSING
+    return PASS if not unrun and len(steps) == len(LAB10_FAULTS) else MISSING
+
+
+def gov01_verdict(log, run, harness):
+    """A library attribute, another compile failure or a zero-test run cannot qualify."""
+    target = "crates/lab/fos-seam/tests/gov01_lint.rs"
+    controls = [
+        ("safe", b"pub fn gov01_probe() {}\n", dict(exit=0, artifacts=[target], errors=[])),
+        ("unsafe", b"pub unsafe fn gov01_probe() {}\n",
+         dict(exit=101, artifacts=[], errors=[dict(lint="unsafe_code", line=1, forbid=True)])),
+    ]
+    lines = [line for line in log.splitlines() if line.startswith("row=gov01")]
+    for step, line in enumerate(lines, 1):
+        if step > len(controls) or not line.startswith("row=gov01 "):
+            return FAIL
+        case, source, observation = controls[step - 1]
+        expected = dict(run=run, step=step, case=case, target=target, embedding="Static",
+                        fixture=hashlib.sha256(source).hexdigest(), observed=observation)
+        try:
+            actual = decode(line.partition(" ")[2])
+            if json.dumps(actual, sort_keys=True) != json.dumps(expected, sort_keys=True):
+                return FAIL
+        except (ValueError, RecursionError):
+            return FAIL
+    return PASS if len(lines) == len(controls) and harness == PASS else MISSING
 
 
 def gov02_verdict(log, rc, expected):
@@ -1347,7 +1467,9 @@ def judge(expected, report):
                 and rc == 0
                 and not verify_source(log, expected["commands"][target], expected["files"])):
             rc = None
-        if target == LAB02_LANE:
+        if target == LAB10_LANE:
+            results[target] = lab10_verdict(log, rc, expected)
+        elif target == LAB02_LANE:
             lab02_result = (log, rc)
         elif target == LAB02_BUILD:
             hashes = re.findall(r"(?m)^row=lab02-build ([a-f0-9]{64}) ([a-f0-9]{64})$", log)
@@ -1377,6 +1499,11 @@ def judge(expected, report):
             # It retains the unrun committed-tree obligation either way.
             results.update(tests(log, rc, expected["fixtures"], expected["harnesses"],
                                  expected.get("base"), "--overlay-path" in expected["commands"][target]))
+            if GOV01_LANE in lanes:
+                status = gov01_verdict(log, expected["run"], results.get("registry-check"))
+                results[GOV01_LANE] = status
+                if status == FAIL or results[target] == PASS:
+                    results[target] = status
         elif rc is None or rc in (102, 103, 120, 124) or rc < 0:
             lane = lanes.get(target)
             failed = (lane and lane["checker"] == "unittest"
@@ -1427,7 +1554,23 @@ def record(manifest, target, rc, log):
     canary = (hashlib.sha256(manifest["run"].encode()).hexdigest()
               if target in (mir.LANE, mir.G2_LANE, gov02.LANE) else None)
     for line in log.splitlines():
-        if target == LAB02_LANE:
+        if target == LAB10_LANE:
+            if rc is None and (line == "runner timeout" or not line.startswith("row=lab10 ")):
+                continue
+            try:
+                step, status = lab10_observation(line, manifest)
+                if status == PASS:
+                    lines.append(line)
+                else:
+                    # No arbitrary diagnostics or paths from a failed child.
+                    lines.append("row=lab10 " + json.dumps(dict(
+                        step=step, case=lab10.FROZEN_CASES[step - 1][0], run=manifest["run"],
+                        tree=manifest["tree"], unavailable=True, leaked_canary=False,
+                        observed=dict(status="did-not-run"))))
+            except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+                if rc is not None or line.endswith("}"):
+                    lines.append("row=lab10 {}")
+        elif target == LAB02_LANE:
             # Only the public objects-v1 fixture may appear in the report.
             # An unexpected line must invalidate the log even if 16 rows pass.
             try:
@@ -1489,13 +1632,16 @@ def lab02_products(directory):
     return hashes if len(set(hashes)) == len(products) else None
 
 
-def execute(manifest, paths, *, timeout=600):
+def execute(manifest, paths, *, timeout=600, static_only=False):
     records = []
     verified_lab02 = None
     for name, command in manifest["commands"].items():
+        if static_only and name not in ("fmt", LAB10_LANE) and name not in PYTHON_SUITES:
+            records.append(record(manifest, name, None, "not executed in --static-only mode"))
+            continue
         print(f"running {name}", flush=True)
         try:
-            local = name in ("fmt", mir.G2_LANE, LAB02_LANE) or name in PYTHON_SUITES
+            local = name in ("fmt", mir.G2_LANE, LAB02_LANE, LAB10_LANE) or name in PYTHON_SUITES
             if not local and not matching_overlay(paths):
                 raise OSError("working overlay differs from staged tree")
             # unittest owns stderr. Diagnostic stdout, including a partial
@@ -1608,7 +1754,10 @@ def main():
     parser.add_argument("base")
     parser.add_argument("tree")
     parser.add_argument("mode", choices=["committed", "staged"])
-    parser.add_argument("--verify", type=Path)
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--verify", type=Path)
+    selection.add_argument("--static-only", action="store_true",
+                           help="run local checks without builds, retaining every required lane")
     args = parser.parse_args()
     staged = args.mode == "staged"
     remote, paths = remote_cargo(args)
@@ -1618,7 +1767,6 @@ def main():
         "fmt": ["cargo", "fmt", "--all", "--check"],
         "check": remote + ["check", *flags, "--all-targets"],
         "clippy": remote + ["clippy", *flags, "--all-targets", "--", "-D", "warnings"],
-        "cargo-test": remote + ["test", *flags, "--no-fail-fast", "--", "--show-output"],
     }
     if args.verify:
         report = decode(args.verify.read_text())
@@ -1628,6 +1776,10 @@ def main():
         run = str(uuid.uuid4())
         arch = platform.machine().replace("arm64", "aarch64")
         lab02_target = arch + ("-apple-darwin" if sys.platform == "darwin" else "-unknown-linux-gnu")
+    commands["cargo-test"] = remote + ["test", *flags, "--no-fail-fast",
+                                        "--config", f'env.FOS_GOV01_RUN="{run}"', "--", "--show-output"]
+    commands[LAB10_LANE] = ["python3", "-IB", "scripts/test_lab10_e2e.py", "--tree", args.tree,
+                            "--lane", "bounded-readiness", "--landing-run", run]
     commands[LAB02_BUILD], commands[LAB02_LANE] = lab02_commands(
         remote, args.tree, run, lab02_target)
     # This isolated package has its own workspace and lock. Gate every target
@@ -1669,12 +1821,14 @@ def main():
                     files=exported_files(), subjects=subjects(staged))
     print(f"tree={args.tree} mode={args.mode} run={run}", flush=True)
     if not args.verify:
-        report = execute(manifest, paths)
+        report = execute(manifest, paths, static_only=args.static_only)
         dest = ROOT / f"{run}.json"
         with dest.open("x") as f:
             json.dump(report, f)
         print(f"report={dest}")
     results = judge(manifest, report)
+    if results[LAB10_LANE] == PASS:
+        print(f"lab10 bounded cases={len(LAB10_FAULTS)} passed={len(LAB10_FAULTS)}")
     if results[LAB02_LANE] == PASS:
         print("lab02 fresh schedules=8 attempts=2 steps=1024")
     if results[mir.LANE] == PASS:

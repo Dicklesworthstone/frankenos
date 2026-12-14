@@ -3,6 +3,7 @@ import copy
 import hashlib
 import itertools
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -12,6 +13,7 @@ import uuid
 
 import cargo_inventory as cargo
 import landing_gate as gate
+import test_landing_e2e as campaign
 import test_hst01_e2e as hosted
 
 
@@ -299,6 +301,127 @@ class Landing(unittest.TestCase):
         result = gate.tests(lost, None, {"fos-seam": {}}, {})
         self.assertEqual(result["fos-seam"], gate.FAIL)
         self.assertEqual(result["cargo-test"], gate.FAIL)
+
+    def test_workspace_lint_inheritance_and_fresh_cargo_target(self):
+        data = gate.cargo_metadata()
+        members = gate.gov01.inspect(gate.ROOT, data)
+        self.assertEqual(len(members), 5)
+        scratch = Path(tempfile.mkdtemp(prefix="gov01-check-", dir=os.getenv("BIG_SCRATCH"))).resolve()
+        clean = scratch / "clean"
+        gate.gov01.fixture(gate.ROOT, clean, members, b"pub fn gov01_probe() {}\n")
+        actual = cargo.metadata(clean / "Cargo.toml")
+        self.assertEqual(gate.gov01.inspect(clean, actual), members)
+        probes = [target for p in actual["packages"] for target in p["targets"]
+                  if target["name"] == "gov01_lint"]
+        self.assertEqual(len(probes), 1)
+        self.assertEqual(probes[0]["src_path"], str(clean / gate.gov01.PROBE))
+        self.assertEqual(probes[0]["kind"], ["test"])
+        # Cargo can still load a member that silently opts out of the root policy.
+        broken = scratch / "missing-lints"
+        for path in clean.rglob("*"):
+            if path.is_file():
+                relative = path.relative_to(clean)
+                contents = path.read_bytes()
+                if relative.as_posix() == "crates/lab/fos-seam/Cargo.toml":
+                    contents = contents.split(b"[lints]")[0]
+                dest = broken / relative
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with dest.open("xb") as out:
+                    out.write(contents)
+        observed = cargo.metadata(broken / "Cargo.toml")
+        with self.assertRaisesRegex(ValueError, "fos-seam/Cargo.toml: missing workspace lints"):
+            gate.gov01.inspect(broken, observed)
+
+    def test_workspace_lint_diagnostic_requires_the_primary_forbid_error(self):
+        directory = gate.ROOT
+        source = "crates/lab/fos-seam/tests/gov01_lint.rs"
+        target = dict(name="gov01_lint", kind=["test"], edition="2024", src_path=str(directory / source))
+        span = dict(file_name=source, line_start=1, line_end=1, is_primary=True,
+                    text=[dict(text="pub unsafe fn gov01_probe() {}")])
+        message = dict(code=dict(code="unsafe_code"), level="error", spans=[span],
+                       children=[dict(message="requested on the command line with -F unsafe-code")])
+        rejected = dict(reason="compiler-message", target=target, message=message)
+        clean = dict(reason="compiler-artifact", target=target, fresh=False)
+
+        def observe(code, *rows):
+            data = [*rows, dict(reason="build-finished", success=code == 0)]
+            return gate.gov01.observe(directory, code, "\n".join(map(json.dumps, data)).encode())
+
+        self.assertEqual(observe(0, clean), dict(exit=0, artifacts=[source], errors=[]))
+        self.assertEqual(observe(101, rejected), dict(exit=101, artifacts=[],
+                         errors=[dict(lint="unsafe_code", line=1, forbid=True)]))
+        for bad in (dict(rejected, target=dict(target, name="other")),
+                    dict(rejected, message=dict(message, spans=[dict(span, line_start=2)])),
+                    dict(rejected, message=dict(message, spans=[dict(span, is_primary=False)]))):
+            with self.assertRaises(ValueError):
+                observe(101, bad)
+        with self.assertRaises(ValueError):
+            observe(0, dict(clean, fresh=True))
+        with self.assertRaises(ValueError):
+            gate.gov01.observe(directory, 101, b"")
+
+    def test_gov01_transcript_and_aggregate_require_both_compiled_subjects(self):
+        path = "crates/lab/fos-seam/tests/gov01_lint.rs"
+        run = str(uuid.uuid4())
+        events = [
+            dict(case="safe", step=1, run=run, target=path, embedding="Static",
+                 fixture=hashlib.sha256(b"pub fn gov01_probe() {}\n").hexdigest(),
+                 observed=dict(exit=0, artifacts=[path], errors=[])),
+            dict(case="unsafe", step=2, run=run, target=path, embedding="Static",
+                 fixture=hashlib.sha256(b"pub unsafe fn gov01_probe() {}\n").hexdigest(),
+                 observed=dict(exit=101, artifacts=[], errors=[dict(lint="unsafe_code", line=1, forbid=True)])),
+        ]
+        manifest = dict(self.expected, run=run, subjects={gate.GOV01_LANE: dict(checker="gov01")},
+                        harnesses={"tests/controls.rs controls": "registry-check"},
+                        fixtures={"registry-check": self.expected["fixtures"]["controls"]})
+
+        def report(rows, log=self.log):
+            text = "".join("row=gov01 " + json.dumps(r) + "\n" for r in rows) + log
+            return dict(manifest=manifest, receipts=[gate.record(manifest, "cargo-test", 0, text)])
+
+        def results(data):
+            verdicts = gate.judge(manifest, data)
+            return verdicts[gate.GOV01_LANE], verdicts["cargo-test"]
+
+        good = report(events)
+        self.assertEqual(results(good), (gate.PASS, gate.PASS))
+        for case in ("gov01-zero", "gov01-missing", "gov01-stale", "gov01-duplicate", "gov01-substituted"):
+            expected = gate.MISSING if case in ("gov01-zero", "gov01-missing") else gate.FAIL
+            changed = gate.decode(campaign.variant(case, good, None, "private-value"))
+            self.assertEqual(results(changed), (expected, expected), case)
+        zero = self.log.replace("running 1 test", "running 0 tests").replace("test refuse ... ok\n", "")
+        self.assertEqual(results(report(events, zero.replace("1 passed", "0 passed"))),
+                         (gate.MISSING, gate.MISSING))
+        for field in (dict(step=True), dict(embedding="Hosted"), dict(fixture="old"),
+                      dict(observed=dict(exit=101, artifacts=[], errors=[dict(lint="other", line=1, forbid=True)]))):
+            self.assertEqual(results(report([events[0], dict(events[1], **field)])), (gate.FAIL, gate.FAIL))
+
+    def test_lab10_replays_actual_bounded_cases_and_redacts_foreign_rows(self):
+        run, tree = str(uuid.uuid4()), "b" * 40
+        cmd = ["python3", "-IB", "scripts/test_lab10_e2e.py", "--tree", tree, "--landing-run", run]
+        proc = subprocess.run(cmd, cwd=gate.ROOT, capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0)
+        lane = gate.LAB10_LANE
+        manifest = dict(self.expected, run=run, tree=tree, commands={lane: cmd},
+                        subjects={lane: gate.subjects(False)[lane]})
+        def verdict(log, rc=0):
+            row = gate.record(manifest, lane, rc, log)
+            self.assertNotIn("sensitive-value", row["log"])
+            return gate.judge(manifest, dict(manifest=manifest, receipts=[row]))[lane]
+        lines = proc.stdout.splitlines()
+        self.assertEqual(len(lines), 28)
+        self.assertEqual(verdict(proc.stdout), gate.PASS)
+        self.assertEqual(verdict("\n".join(lines[:-1])), gate.MISSING)
+        self.assertEqual(verdict("runner timeout", None), gate.MISSING)
+        self.assertEqual(verdict(proc.stdout, 2), gate.MISSING)
+        self.assertEqual(verdict("\n".join(reversed(lines))), gate.FAIL)
+        self.assertEqual(verdict(proc.stdout + "sensitive-value"), gate.FAIL)
+        for step in (0, 9, 11, 27):
+            row = gate.decode(lines[step].partition(" ")[2])
+            row["observed"]["status"] = "sensitive-value"
+            changed = list(lines)
+            changed[step] = "row=lab10 " + json.dumps(row)
+            self.assertEqual(verdict("\n".join(changed), None), gate.FAIL)
 
     def test_cargo_inventory_rejects_new_renamed_disabled_and_missing_targets(self):
         metadata = gate.cargo_metadata()

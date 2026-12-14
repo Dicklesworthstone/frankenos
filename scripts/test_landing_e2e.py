@@ -34,6 +34,17 @@ CASES = {
     "spec-foreign": (2, "did not run  spec-template"),
     "spec-duplicate": (1, "duplicate or foreign receipt"),
     "spec-stale": (1, "stale receipt"),
+    "gov01-zero": (2, "did not run  " + gate.GOV01_LANE),
+    "gov01-missing": (2, "did not run  " + gate.GOV01_LANE),
+    "gov01-duplicate": (1, "failed  " + gate.GOV01_LANE),
+    "gov01-stale": (1, "failed  " + gate.GOV01_LANE),
+    "gov01-substituted": (1, "failed  " + gate.GOV01_LANE),
+    "lab10-missing": (2, "did not run  " + gate.LAB10_LANE),
+    "lab10-zero": (2, "did not run  " + gate.LAB10_LANE),
+    "lab10-duplicate": (1, "failed  " + gate.LAB10_LANE),
+    "lab10-stale": (1, "failed  " + gate.LAB10_LANE),
+    "lab10-count": (1, "failed  " + gate.LAB10_LANE),
+    "lab10-substituted": (1, "failed  " + gate.LAB10_LANE),
     "seam-missing-poll": (2, "did not run  fos-seam"),
     "seam-erased-effect": (1, "failed  fos-seam"),
     "hosted-missing": (2, "did not run  services"),
@@ -80,6 +91,8 @@ CASES = {
 # A mutation must change an observed result. For example, changing the worker
 # name in an admission refusal cannot exercise the source-identity check.
 BASELINES = {
+    **{name: ("cargo-test", gate.GOV01_LANE) for name in CASES if name.startswith("gov01-")},
+    **{name: (gate.LAB10_LANE,) for name in CASES if name.startswith("lab10-")},
     "unavailable": ("check",),
     "timeout": ("cargo-test",),
     "failure-before-timeout": ("runner-controls",),
@@ -175,6 +188,42 @@ def variant(name, original, failure, canary):
         row = rows[index]
         other = dict(manifest, run=str(uuid.uuid4()))
         rows[index] = gate.record(other, row["target"], row["exit"], row["log"])
+    elif name.startswith("gov01-"):
+        lines = rows[by_name["cargo-test"]]["log"].splitlines()
+        safe, unsafe = [i for i, line in enumerate(lines) if line.startswith("row=gov01 ")]
+        if name == "gov01-zero":
+            lines = [s for i, s in enumerate(lines) if i not in (safe, unsafe)]
+        elif name == "gov01-missing":
+            lines.pop(unsafe)
+        elif name == "gov01-duplicate":
+            lines[unsafe] = lines[safe]
+        else:
+            event = gate.decode(lines[unsafe].partition(" ")[2])
+            if name == "gov01-stale":
+                event["run"] = str(uuid.uuid4())
+            else:
+                event["observed"] = gate.decode(lines[safe].partition(" ")[2])["observed"]
+            lines[unsafe] = "row=gov01 " + json.dumps(event)
+        replace("cargo-test", 0, "\n".join(lines))
+    elif name.startswith("lab10-"):
+        lines = rows[by_name[gate.LAB10_LANE]]["log"].splitlines()
+        gate.require(len(lines) == 28, "incomplete LAB.10 baseline")
+        if name == "lab10-missing":
+            lines.pop(1)
+        elif name == "lab10-zero":
+            lines.clear()
+        elif name == "lab10-duplicate":
+            lines[1] = lines[0]
+        else:
+            event = gate.decode(lines[1].partition(" ")[2])
+            if name == "lab10-stale":
+                event["run"] = str(uuid.uuid4())
+            elif name == "lab10-count":
+                event["observed"]["states"] += 1
+            else:
+                event["observed"] = gate.decode(lines[0].partition(" ")[2])["observed"]
+            lines[1] = "row=lab10 " + json.dumps(event)
+        replace(gate.LAB10_LANE, 0, "\n".join(lines))
     elif name == "lab02-missing":
         rows.pop(by_name[gate.LAB02_LANE])
     elif name == "lab02-zero":
@@ -401,6 +450,14 @@ def campaign(path):
                             if line.startswith(("passed  ", "failed  ", "did not run  "))]
                 if name == "original":
                     original_verdicts = verdicts
+                elif name.startswith("gov01-"):
+                    changed = {"passed  cargo-test", "passed  " + gate.GOV01_LANE}
+                    state_prefix = "failed  " if expected == 1 else "did not run  "
+                    valid &= verdicts == [line.replace("passed  ", state_prefix, 1)
+                                          if line in changed else line for line in original_verdicts]
+                elif name.startswith("lab10-"):
+                    valid &= verdicts == [diagnostic if line == "passed  " + gate.LAB10_LANE
+                                          else line for line in original_verdicts]
                 elif name.startswith("lab02-"):
                     valid &= verdicts == [diagnostic if line == "passed  " + gate.LAB02_LANE
                                           else line for line in original_verdicts]

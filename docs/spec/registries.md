@@ -77,6 +77,14 @@ invocation gets its own run identifier. Exit 2 means missing coverage.
 
 ### Bounded readiness receipts (§29.7, fos-wa8)
 
+Both the default landing check and `--static-only` run the bounded
+LAB.10 inventory on the exported tree. Preserve the ordered case rows
+and recheck the run, model inputs, expected faults and actual observations
+during offline verification. A missing case cannot pass. Substituting
+a clean run for a seeded failure must fail. This simulated readiness
+result grants no credit for standalone TLC, GenMC or the integrated
+NUC.01, NUC.02 and FRM.18 histories.
+
 Check schema 1 against the same two pending subjects and invariant
 sets required by GOV.02. The manifest cannot choose its own denominator.
 Preserve the producer's model identity, model digest and checker digest
@@ -145,6 +153,29 @@ to the lab's rights and quiescence observations for NUC.01 and NUC.02.
 M2 and M1 respectively exercise subject accounting. These bindings describe
 the modeled slice only. The separate `fos-reference` model takes no workspace
 dependencies, including for tests and builds (§32.1).
+
+## G0 workspace lint inheritance (§32.1, fos-u12)
+
+Inspect every root workspace member discovered by locked offline Cargo
+metadata. Require Rust 2024, the workspace licence, no publication,
+inherited lint settings and the pinned nightly. In particular, deleting a
+member's `[lints]` table must fail even if its library forbids unsafe code.
+
+The remote workspace test creates two private copies of the same scaffold
+with a new integration target under `fos-seam`. The target has no crate
+lint attributes. Change only `pub fn` to `pub unsafe fn` between the two
+inputs. Require a fresh Cargo artifact for the safe target and a primary
+`unsafe_code` error for the unsafe declaration with the command-line
+forbid setting. Reject unrelated compiler errors. Retain both target
+identities, input hashes and observed results in the landing report.
+The runner checks these observations again during offline replay.
+
+Use `bash scripts/check.sh` for the workspace build and tests. The
+`--static-only` option runs the local checks without compilation and
+retains the same required inventory. Verify its saved report with
+`bash scripts/check.sh --verify REPORT` on the same tree, adding
+`--staged` first to both commands for an index preview. Missing builds
+and a zero-test run remain unrun. The scaffold cannot qualify G0.
 
 ## Cargo inventory (§§32.1 and 32.3)
 
