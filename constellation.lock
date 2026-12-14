@@ -1,0 +1,3227 @@
+# FrankenOS Suite Convergence & Inventory Lock (`GOV.03`, `fos-wapqj`)
+# Normative sources: COMPREHENSIVE_PLAN_FOR_FRANKENOS.md §§3.6, 28, 32.3, 32.4.
+# Status honesty (C5): No suite crate is linked into the G0 trusted workspace yet.
+# `admitted_commit = ""` denotes unlinked/unadmitted at G0; `observed_*` fields record
+# static sibling-checkout probes from `fos-8wup8` (`scripts/cargo_inventory.py`) only.
+
+[meta]
+schema = 1
+gate = "G0"
+evidence_class = "Static"
+index_snapshot = "Dicklesworthstone@982860414797"
+status = "g0-inventory-unconverged"
+plan_sections = ["3.6", "28", "32.3", "32.4"]
+
+[convergence]
+target_asupersync_line = "0.7.0"
+target_raptorq_source = "asupersync-builtin"
+workspace_linked_suite_crates = []
+ucr19_open = true
+observed_asupersync_lines = ["0.5.0", "0.6.2", "0.7.0"]
+observed_asupersync_source_identities = 7
+unpublished_repository_count = 13
+
+# -----------------------------------------------------------------------------
+# Section 28 Suite Amalgamation Map Inventory (76 plan rows, unpacked)
+# -----------------------------------------------------------------------------
+
+[[project]]
+id = "asupersync"
+plan_row = 1
+class = "ADAPT"
+first_gate = "G1"
+owner = "RTM.03"
+role = "Runtime of every service; semantic model for Nucleus; base of `fos-lab`"
+audited = true
+admitted_commit = ""
+observed_commit = "48af8f9ca3b7da32841d5606b4847377984ebae4"
+observed_lock_sha256 = "6fffde5c326d1e26f0bcdcf4594e8f7cebe70b17b3dd582a7b5228e43df39bc3"
+asupersync_line = "0.7.0"
+raptorq_source = "asupersync-builtin"
+distance_from_target = "target-producer (path vs registry 0.7.0 split across consumers; UCR-01..05,19,21,23,34 open)"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = ["UCR-01", "UCR-02", "UCR-03", "UCR-04", "UCR-05", "UCR-19", "UCR-21", "UCR-23", "UCR-34"]
+aliases = []
+nested_crates = [{ crate = "franken_kernel", role = "Identifier vocabulary of Witness records", first_gate = "G0" }, { crate = "franken_evidence", role = "Evidence-ledger vocabulary", first_gate = "G0" }, { crate = "franken_decision", role = "C7 adaptive decision-contract crate", first_gate = "G0" }]
+
+[[project]]
+id = "franken_kernel"
+plan_row = 2
+class = "REUSE"
+first_gate = "G0"
+owner = "STA.01"
+role = "Vocabulary of Witness records and C7 controllers"
+audited = true
+parent_project = "asupersync"
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "0.7.0"
+raptorq_source = "none"
+distance_from_target = "nested-inside-asupersync (UCR-04 open)"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "franken_evidence"
+plan_row = 2
+class = "REUSE"
+first_gate = "G0"
+owner = "STA.01"
+role = "Vocabulary of Witness records and C7 controllers"
+audited = true
+parent_project = "asupersync"
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "0.7.0"
+raptorq_source = "none"
+distance_from_target = "nested-inside-asupersync"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "franken_decision"
+plan_row = 2
+class = "REUSE"
+first_gate = "G0"
+owner = "GOV.03"
+role = "Vocabulary of Witness records and C7 controllers"
+audited = true
+parent_project = "asupersync"
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "0.7.0"
+raptorq_source = "none"
+distance_from_target = "nested-inside-asupersync"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "asupersync_ansi_c"
+plan_row = 3
+class = "REFERENCE"
+first_gate = "none"
+owner = "reference-only"
+role = "Evidence of the minimum platform contract"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "atp"
+plan_row = 4
+class = "ADAPT"
+first_gate = "G3"
+owner = "GOV.03"
+role = "Transfer for Depot replication, updates and remote build and pool transfers (`NET.09`, `RUN.10`, `RUN.13`)"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "frankensqlite"
+plan_row = 5
+class = "ADAPT"
+first_gate = "G1 hosted, G2 native"
+owner = "STA.02"
+role = "Atlas engine; `sqld`"
+audited = true
+admitted_commit = ""
+observed_commit = "09f567258"
+observed_lock_sha256 = "ce979e7d"
+asupersync_line = "0.7.0"
+raptorq_source = "asupersync-builtin"
+distance_from_target = "registry-0.7.0 vs producer path-0.7.0 split; UCR-06,07,31,42 open"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = ["UCR-06", "UCR-07", "UCR-31", "UCR-42"]
+aliases = []
+nested_crates = [{ crate = "fsqlite", role = "FrankenSQLite public facade crate", first_gate = "G1" }, { crate = "fsqlite-core", role = "FrankenSQLite MVCC pager and query core", first_gate = "G1" }]
+
+[[project]]
+id = "frankenfs"
+plan_row = 6
+class = "ADAPT"
+first_gate = "G1"
+owner = "STO.09"
+role = "`ffsd`, the filesystem server"
+audited = true
+admitted_commit = ""
+observed_commit = "e20f2d372"
+observed_lock_sha256 = "453ac388"
+asupersync_line = "0.7.0"
+raptorq_source = "asupersync-builtin"
+distance_from_target = "registry-0.7.0 vs producer path-0.7.0 split; UCR-08,09,25,35,37 open"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = ["UCR-08", "UCR-09", "UCR-25", "UCR-35", "UCR-37"]
+aliases = []
+nested_crates = [{ crate = "ffs-core", role = "FrankenFS native core engine", first_gate = "G1" }, { crate = "ffs-fuse", role = "FrankenFS FUSE adapter", first_gate = "G1" }]
+
+[[project]]
+id = "frankengraphdb"
+plan_row = 7
+class = "REFERENCE, then REUSE"
+first_gate = "G4"
+owner = "reference-only"
+role = "Design source now; system-graph projection later"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "frankensearch"
+plan_row = 8
+class = "ADAPT"
+first_gate = "G3"
+owner = "GOV.03"
+role = "`searchd`; embedding and reranking drivers for `inferd`"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = ["UCR-29"]
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "frankenredis"
+plan_row = 9
+class = "APPLICATION"
+first_gate = "G2"
+owner = "zone-workload"
+role = "Zone workload for software that speaks its protocol"
+audited = true
+admitted_commit = ""
+observed_commit = "afecff36"
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "lock-update-required (zone workload)"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "sqlmodel_rust"
+plan_row = 10
+class = "ADAPT"
+first_gate = "G3"
+owner = "STA.09"
+role = "Schema layer for `sqld` databases"
+audited = true
+admitted_commit = ""
+observed_commit = "6e8f370d"
+observed_lock_sha256 = ""
+asupersync_line = "0.7.0+0.6.2-mixed"
+raptorq_source = "asupersync-builtin"
+distance_from_target = "mixed (direct 0.7.0 + transitive 0.6.2 via fsqlite)"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = [{ crate = "sqlmodel-frankensqlite", role = "FrankenSQLite driver crate", first_gate = "G3" }]
+
+[[project]]
+id = "beads_rust"
+plan_row = 11
+class = "ADAPT"
+first_gate = "G3"
+owner = "RUN.09"
+role = "Bundled tool; task source for swarms"
+audited = true
+admitted_commit = ""
+observed_commit = "18af2403"
+observed_lock_sha256 = "48689e89214353c19dd3ec26feede648fd786fbaf0c97ec8840ad0e2d07a05fa"
+asupersync_line = "0.6.2+0.5.0-mixed"
+raptorq_source = "asupersync-builtin"
+distance_from_target = "behind+mixed (direct registry 0.6.2 + mcp alias asupersync_mcp registry 0.5.0 vs 0.7.0)"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = ["UCR-19", "UCR-42"]
+aliases = [{ alias = "br", target_crate = "beads_rust", pinned_source = "git+https://github.com/Dicklesworthstone/beads_rust#0dcfa2bd", pinned_version = "0.6.2" }, { alias = "asupersync_mcp", target_crate = "asupersync", pinned_source = "registry+https://github.com/rust-lang/crates.io-index", pinned_version = "0.5.0" }]
+nested_crates = []
+
+[[project]]
+id = "franken_snowflake"
+plan_row = 12
+class = "APPLICATION"
+first_gate = "none"
+owner = "zone-workload"
+role = "Candidate connector (§23.15)"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "frankenlibc"
+plan_row = 13
+class = "ADAPT"
+first_gate = "G2 shadow, G4 primary"
+owner = "LBC.01"
+role = "libc and loader for Linux zones"
+audited = true
+admitted_commit = ""
+observed_commit = "fc3486d6"
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "lock-update-required (UCR-10,33 open)"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = ["UCR-10", "UCR-33"]
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "franken_firmware"
+plan_row = 14
+class = "REUSE; audio crates ADAPT"
+first_gate = "G1; G4 audio"
+owner = "STA.08"
+role = "`franken-journal`, `franken-update`; audio crates for `audiod`; driver patterns"
+audited = true
+admitted_commit = ""
+observed_commit = "151f9ca991e71fb18bf64b565ef5730e5f632440"
+observed_lock_sha256 = "b98d30b5cbb178a7c776e575a31217f7bcba61b054e8df8740cfd2d5fcffdbe5"
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "no-runtime-edge (UCR-20,30,36 open)"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = ["UCR-20", "UCR-30", "UCR-36"]
+aliases = []
+nested_crates = [{ crate = "franken-journal", role = "Boot journal crate", first_gate = "G1" }, { crate = "franken-update", role = "System update state-machine crate", first_gate = "G1" }, { crate = "franken-dsp", role = "64-bit audio DSP crate", first_gate = "G4" }, { crate = "franken-clock", role = "64-bit audio clock crate", first_gate = "G4" }, { crate = "franken-stream", role = "64-bit audio stream crate", first_gate = "G4" }, { crate = "franken-hal", role = "64-bit audio HAL crate", first_gate = "G4" }]
+
+[[project]]
+id = "frankensonos"
+plan_row = 15
+class = "ADAPT"
+first_gate = "G5"
+owner = "GOV.03"
+role = "Application plus codec extraction for NET.10"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = ["UCR-24"]
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "frankentui"
+plan_row = 16
+class = "ADAPT"
+first_gate = "G2"
+owner = "UIX.03"
+role = "Every text interface; `ftui-fos`; pane model for Glass"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "unconverged (UCR-11,27 open)"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = ["UCR-11", "UCR-27"]
+aliases = []
+nested_crates = [{ crate = "ftui-runtime", role = "FrankenTUI runtime executor adapter", first_gate = "G2" }, { crate = "ftui-extras", role = "Markdown/diagram extras migrated under UCR-27", first_gate = "G4" }]
+
+[[project]]
+id = "frankenterm"
+plan_row = 17
+class = "ADAPT"
+first_gate = "G2–G5"
+owner = "UIX.15"
+role = "Extract the system mux in `termd` and the guardian, integrate agent controls into `swarmd`"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "unconverged (UCR-17,41 open)"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = ["UCR-41", "UCR-17"]
+aliases = []
+nested_crates = [{ crate = "frankenterm-core", role = "Portable multiplexer core", first_gate = "G2" }]
+
+[[project]]
+id = "franken_markdown"
+plan_row = 18
+class = "ADAPT"
+first_gate = "G2 outlines, G3 RTL, G4 documents"
+owner = "UIX.02"
+role = "`docd`; font parsing and shaping; display list"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "unconverged (UCR-12 open)"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = ["UCR-12"]
+aliases = []
+nested_crates = [{ crate = "fmd-font", role = "Font parsing and outline extraction", first_gate = "G2" }, { crate = "fmd-math", role = "Math shaping and layout", first_gate = "G3" }]
+
+[[project]]
+id = "franken_manim"
+plan_row = 19
+class = "ADAPT"
+first_gate = "G2"
+owner = "UIX.02"
+role = "Glyph and vector coverage; software 3D reference; image codecs"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "no-runtime-edge (UCR-28 open)"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = ["UCR-28"]
+aliases = []
+nested_crates = [{ crate = "fmn-geom", role = "Lumen 2D fill path and cubic converter", first_gate = "G2" }, { crate = "fmn-codec", role = "Standalone image codec crate", first_gate = "G2" }]
+
+[[project]]
+id = "franken_manim_hoeffding_explainer"
+plan_row = 20
+class = "APPLICATION"
+first_gate = "G4"
+owner = "zone-workload"
+role = "Reproduce builds in zones and inspect rendered text and graphics with WF-11"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "franken_markdown_website"
+plan_row = 20
+class = "APPLICATION"
+first_gate = "G4"
+owner = "zone-workload"
+role = "Reproduce builds in zones and inspect rendered text and graphics with WF-11"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "frankensim_website"
+plan_row = 20
+class = "APPLICATION"
+first_gate = "G4"
+owner = "zone-workload"
+role = "Reproduce builds in zones and inspect rendered text and graphics with WF-11"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "frankensqlite_website"
+plan_row = 20
+class = "APPLICATION"
+first_gate = "G4"
+owner = "zone-workload"
+role = "Reproduce builds in zones and inspect rendered text and graphics with WF-11"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "frankentui_website"
+plan_row = 20
+class = "APPLICATION"
+first_gate = "G4"
+owner = "zone-workload"
+role = "Reproduce builds in zones and inspect rendered text and graphics with WF-11"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "frankenmermaid"
+plan_row = 21
+class = "ADAPT"
+first_gate = "G4"
+owner = "GOV.03"
+role = "Canonical diagram parser and layout"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = ["UCR-27"]
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "franken_threed"
+plan_row = 22
+class = "ADAPT; renderer NEW"
+first_gate = "G4"
+owner = "GOV.03"
+role = "Scene, math, shader and planning crates for `fos-3d`"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "franken_code_browser"
+plan_row = 23
+class = "REFERENCE"
+first_gate = "G4"
+owner = "UIX.06"
+role = "Colour, alpha and clip rules for Glass"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "reference-only (fcb-render)"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = [{ crate = "fcb-render", role = "CPU reference colour/alpha/clip rules for Glass", first_gate = "G4" }]
+
+[[project]]
+id = "franken_macos"
+plan_row = 24
+class = "NOT USED"
+first_gate = "none"
+owner = "none-not-used"
+role = "None"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "franken_remote"
+plan_row = 25
+class = "ADAPT"
+first_gate = "G4"
+owner = "UIX.12"
+role = "Portable crates; nine host hooks"
+audited = true
+admitted_commit = ""
+observed_commit = "3b7c333d"
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "unconverged (UCR-30 open)"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = ["UCR-30"]
+aliases = []
+nested_crates = [{ crate = "fr-core", role = "Portable remote-desktop protocol crate", first_gate = "G4" }, { crate = "fr-native", role = "Host native codec adapter (opt-in libopus confined)", first_gate = "G4" }]
+
+[[project]]
+id = "rich_rust"
+plan_row = 26
+class = "NOT USED"
+first_gate = "none"
+owner = "none-not-used"
+role = "None; FrankenTUI is the one UI framework"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "charmed_rust"
+plan_row = 26
+class = "NOT USED"
+first_gate = "none"
+owner = "none-not-used"
+role = "None; FrankenTUI is the one UI framework"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "opentui_rust"
+plan_row = 26
+class = "NOT USED"
+first_gate = "none"
+owner = "none-not-used"
+role = "None; FrankenTUI is the one UI framework"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "unpublished_group_row_27"
+plan_row = 27
+class = "APPLICATION"
+first_gate = "none"
+owner = "zone-workload"
+role = "Workload"
+audited = false
+unpublished_count = 1
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "franken_engine"
+plan_row = 28
+class = "ADAPT"
+first_gate = "G3, G5"
+owner = "GOV.03"
+role = "Extension runtime; later system JavaScript"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = ["UCR-14"]
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "franken_native_capsule"
+plan_row = 29
+class = "REFERENCE"
+first_gate = "After G5 review"
+owner = "reference-only"
+role = "Candidate two-phase JIT"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "franken_node"
+plan_row = 30
+class = "ADAPT"
+first_gate = "G5"
+owner = "RUN.04"
+role = "Compatibility bands and per-package registry"
+audited = true
+admitted_commit = ""
+observed_commit = "a6e4498d8"
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "unconverged (tree-sitter confined host-only)"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "frankengit"
+plan_row = 31
+class = "ADAPT; porcelain NEW"
+first_gate = "G2 SSH, G4 client"
+owner = "NET.08"
+role = "`fos-sshd` core; client libraries"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "unconverged (UCR-13,22 open)"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = ["UCR-13", "UCR-22"]
+aliases = []
+nested_crates = [{ crate = "fgit-ssh", role = "Memory-safe SSH server/client core", first_gate = "G2" }, { crate = "fgit-deflate", role = "Pure-Rust DEFLATE codec", first_gate = "G1" }]
+
+[[project]]
+id = "franken_lean"
+plan_row = 32
+class = "REUSE"
+first_gate = "G2"
+owner = "LAB.10"
+role = "Capsule judge for the formal models and at the release gate"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "fastapi_rust"
+plan_row = 33
+class = "ADAPT"
+first_gate = "G4"
+owner = "GOV.03"
+role = "Optional routing layer over asupersync HTTP"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "fastmcp_rust"
+plan_row = 34
+class = "ADAPT"
+first_gate = "G1 hosted"
+owner = "AGT.04"
+role = "MCP gateway over Nerve"
+audited = true
+admitted_commit = ""
+observed_commit = "83e918637222a98bffc568ef29e1b6ec9a69722a"
+observed_lock_sha256 = "7a94ad25c27e409f1a467c9f61bbb0e297a876188dccb4fdda1f2facffc57463"
+asupersync_line = "0.6.2"
+raptorq_source = "asupersync-builtin"
+distance_from_target = "behind (diagnostic nightly-2026-08-31 selects 0.6.2 vs 0.7.0; UCR-16 open)"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = ["UCR-16"]
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "toon_rust"
+plan_row = 35
+class = "REUSE (toon_rust only)"
+first_gate = "G1 hosted"
+owner = "AGT.01"
+role = "Default compact output format"
+audited = true
+admitted_commit = ""
+observed_commit = "37f2cfb5459ee710c73ff82647f4ee9eabef3dc6"
+observed_lock_sha256 = "88532168d33b899c2183e043af71ce05b24b7cbe3280558b367f8d1da6c46b3d"
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "no-runtime-edge (31 normal packages)"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "toon-go"
+plan_row = 35
+class = "REUSE (toon_rust only)"
+first_gate = "G1 hosted"
+owner = "GOV.03"
+role = "Default compact output format"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "toon_bend"
+plan_row = 35
+class = "REUSE (toon_rust only)"
+first_gate = "G1 hosted"
+owner = "GOV.03"
+role = "Default compact output format"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "beads_bend"
+plan_row = 36
+class = "NOT USED"
+first_gate = "none"
+owner = "none-not-used"
+role = "None"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "pi_agent_rust"
+plan_row = 37
+class = "ADAPT"
+first_gate = "G2"
+owner = "GOV.03"
+role = "System agent; provider clients for remote inference"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = ["UCR-15"]
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "franken_alignment"
+plan_row = 38
+class = "NEW-ON-TOP"
+first_gate = "G2"
+owner = "GOV.03"
+role = "Ordered consequences merged into Warden's ladder"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "flywheel_connectors"
+plan_row = 39
+class = "NEW-ON-TOP; connectors ADAPT"
+first_gate = "G2, G3"
+owner = "AGT.15"
+role = "Effect vocabulary; connector hosting"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "unverified"
+distance_from_target = "unconverged (check fcp-raptorq against asupersync-builtin; UCR-26 open)"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = ["UCR-26"]
+aliases = []
+nested_crates = [{ crate = "fcp-raptorq", role = "Connector RaptorQ framing (must converge on asupersync-builtin)", first_gate = "G2" }]
+
+[[project]]
+id = "destructive_command_guard"
+plan_row = 40
+class = "NEW-ON-TOP"
+first_gate = "G2"
+owner = "GOV.03"
+role = "Rule packs for Warden's effect typing"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = [{ alias = "dcg", target_crate = "destructive_command_guard", pinned_source = "plan-§28-alias+destructive_command_guard", pinned_version = "unpinned-g0" }]
+nested_crates = []
+
+[[project]]
+id = "slb"
+plan_row = 41
+class = "NEW-ON-TOP"
+first_gate = "G2"
+owner = "SEC.06"
+role = "Quorum approvals bound to an effect digest"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "mcp_agent_mail_rust"
+plan_row = 42
+class = "NEW-ON-TOP; storage model ADAPT"
+first_gate = "G1"
+owner = "AGT.06"
+role = "Mail and lease service"
+audited = true
+admitted_commit = ""
+observed_commit = "d2f2920f1334d8f13124076ad99f0f67fc0a2146"
+observed_lock_sha256 = "fbdd02daa2c43d80932bdebe1567a01a5a839b71eced28f3b497aa36e4dd6837"
+asupersync_line = "0.5.0"
+raptorq_source = "asupersync-builtin"
+distance_from_target = "behind (git 0.5.0 vs 0.7.0; UCR-32 open)"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = ["UCR-32"]
+aliases = []
+nested_crates = [{ crate = "mcp-agent-mail-db", role = "Mail storage model library target", first_gate = "G1" }]
+
+[[project]]
+id = "mcp_agent_mail"
+plan_row = 42
+class = "NEW-ON-TOP; storage model ADAPT"
+first_gate = "G1"
+owner = "AGT.06"
+role = "Mail and lease service"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = ["UCR-32"]
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "franken_agent_detection"
+plan_row = 43
+class = "REUSE"
+first_gate = "G3"
+owner = "GOV.03"
+role = "Session import"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "acip"
+plan_row = 44
+class = "REFERENCE"
+first_gate = "none"
+owner = "reference-only"
+role = "None; a document"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "franken_whisper"
+plan_row = 45
+class = "ADAPT"
+first_gate = "G4"
+owner = "GOV.03"
+role = "First `inferd` driver; source of the rollout ladder"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = ["UCR-18", "UCR-38"]
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "franken_tts"
+plan_row = 46
+class = "ADAPT"
+first_gate = "G4"
+owner = "AGT.13"
+role = "Driver; team and batching design"
+audited = true
+admitted_commit = ""
+observed_commit = "e47f7001"
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "unconverged (UCR-18 open)"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = ["UCR-18"]
+aliases = [{ alias = "frankentts", target_crate = "franken_tts", pinned_source = "local-tree+frankentts", pinned_version = "unpinned-g0" }]
+nested_crates = [{ crate = "ftts-kernels", role = "TTS inference kernel crate", first_gate = "G4" }]
+
+[[project]]
+id = "franken_ocr"
+plan_row = 47
+class = "ADAPT"
+first_gate = "G4"
+owner = "AGT.13"
+role = "Driver"
+audited = true
+admitted_commit = ""
+observed_commit = "190b5270"
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "lock-conflict (needs fsqlite ^0.4.0 vs local 0.6.0; UCR-18,38 open)"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = ["UCR-18", "UCR-38"]
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "franken_nlp"
+plan_row = 48
+class = "ADAPT"
+first_gate = "After G4"
+owner = "GOV.03"
+role = "Driver when unblocked; grammar-decoding design"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = ["UCR-18", "UCR-38"]
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "frankentorch"
+plan_row = 49
+class = "ADAPT"
+first_gate = "G4"
+owner = "AGT.19"
+role = "Seed of `fos-kernels`"
+audited = true
+admitted_commit = ""
+observed_commit = "e9920224"
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "lock-update-required (UCR-38 open)"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = [{ crate = "ft-kernel-cpu", role = "CPU tensor kernel seed for fos-kernels", first_gate = "G4" }]
+
+[[project]]
+id = "franken_networkx"
+plan_row = 50
+class = "REUSE"
+first_gate = "G3"
+owner = "STA.09"
+role = "System-graph analytics"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "frankenjax"
+plan_row = 51
+class = "APPLICATION"
+first_gate = "none"
+owner = "zone-workload"
+role = "Libraries; Python forms run in zones"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "franken_numpy"
+plan_row = 51
+class = "APPLICATION"
+first_gate = "none"
+owner = "zone-workload"
+role = "Libraries; Python forms run in zones"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "frankenscipy"
+plan_row = 51
+class = "APPLICATION"
+first_gate = "none"
+owner = "zone-workload"
+role = "Libraries; Python forms run in zones"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "frankenpandas"
+plan_row = 51
+class = "APPLICATION"
+first_gate = "none"
+owner = "zone-workload"
+role = "Libraries; Python forms run in zones"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "frankensympy"
+plan_row = 51
+class = "APPLICATION"
+first_gate = "none"
+owner = "zone-workload"
+role = "Libraries; Python forms run in zones"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "frankensim"
+plan_row = 52
+class = "APPLICATION"
+first_gate = "none"
+owner = "zone-workload"
+role = "Workload; `fs-img` as a codec peer"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "workload-only"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = [{ crate = "fs-img", role = "Image codec peer reference", first_gate = "none" }]
+
+[[project]]
+id = "frankenlife"
+plan_row = 53
+class = "REFERENCE"
+first_gate = "G4"
+owner = "reference-only"
+role = "Render-epoch slot pattern for Glass"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "franken_surveillance_system"
+plan_row = 54
+class = "ADAPT"
+first_gate = "G4"
+owner = "UIX.06"
+role = "H.264, H.265 and JPEG crates for `fos-codec-*`"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = ["UCR-30"]
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "franken_robotics"
+plan_row = 55
+class = "APPLICATION"
+first_gate = "none"
+owner = "zone-workload"
+role = "Workloads"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "franken_overlap"
+plan_row = 55
+class = "APPLICATION"
+first_gate = "none"
+owner = "zone-workload"
+role = "Workloads"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "FrankenCA"
+plan_row = 55
+class = "APPLICATION"
+first_gate = "none"
+owner = "zone-workload"
+role = "Workloads"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "franken_drone_geometry_reconstruction"
+plan_row = 56
+class = "APPLICATION"
+first_gate = "none"
+owner = "zone-workload"
+role = "Workloads"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "franken_doppler_finder"
+plan_row = 56
+class = "APPLICATION"
+first_gate = "none"
+owner = "zone-workload"
+role = "Workloads"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "franken_textiles"
+plan_row = 56
+class = "APPLICATION"
+first_gate = "none"
+owner = "zone-workload"
+role = "Workloads"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "franken_chemistry"
+plan_row = 56
+class = "APPLICATION"
+first_gate = "none"
+owner = "zone-workload"
+role = "Workloads"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "franken_accounting"
+plan_row = 57
+class = "APPLICATION"
+first_gate = "none"
+owner = "zone-workload"
+role = "Workloads"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "franken_mining"
+plan_row = 57
+class = "APPLICATION"
+first_gate = "none"
+owner = "zone-workload"
+role = "Workloads"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "franken_aggregates"
+plan_row = 57
+class = "APPLICATION"
+first_gate = "none"
+owner = "zone-workload"
+role = "Workloads"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "franken_concrete"
+plan_row = 57
+class = "APPLICATION"
+first_gate = "none"
+owner = "zone-workload"
+role = "Workloads"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "franken_deathcare"
+plan_row = 57
+class = "APPLICATION"
+first_gate = "none"
+owner = "zone-workload"
+role = "Workloads"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "franken_forestry"
+plan_row = 57
+class = "APPLICATION"
+first_gate = "none"
+owner = "zone-workload"
+role = "Workloads"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "franken_oil_refining"
+plan_row = 57
+class = "APPLICATION"
+first_gate = "none"
+owner = "zone-workload"
+role = "Workloads"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "franken_pipelines"
+plan_row = 57
+class = "APPLICATION"
+first_gate = "none"
+owner = "zone-workload"
+role = "Workloads"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "franken_railroads"
+plan_row = 57
+class = "APPLICATION"
+first_gate = "none"
+owner = "zone-workload"
+role = "Workloads"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "franken_waste_management"
+plan_row = 57
+class = "APPLICATION"
+first_gate = "none"
+owner = "zone-workload"
+role = "Workloads"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "unpublished_group_row_58"
+plan_row = 58
+class = "APPLICATION"
+first_gate = "none"
+owner = "zone-workload"
+role = "Workloads"
+audited = false
+unpublished_count = 8
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "agentic_coding_flywheel_setup"
+plan_row = 59
+class = "NEW-ON-TOP"
+first_gate = "G3"
+owner = "GOV.03"
+role = "Recipe for the default agent zone image"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "ntm"
+plan_row = 60
+class = "NEW-ON-TOP"
+first_gate = "G3"
+owner = "GOV.03"
+role = "Requirements for `swarmd` and `pane.*`"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "vibe_cockpit"
+plan_row = 61
+class = "NEW-ON-TOP"
+first_gate = "G3"
+owner = "GOV.03"
+role = "Views over Atlas including the scoped worker and contribution view (§31.8)"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "flywheel_gateway"
+plan_row = 62
+class = "NEW-ON-TOP"
+first_gate = "none"
+owner = "GOV.03"
+role = "Nerve is the typed control plane"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "coding_agent_session_search"
+plan_row = 63
+class = "NEW-ON-TOP; normalizers ADAPT"
+first_gate = "G3"
+owner = "AGT.10"
+role = "Session journal; a `searchd` source"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = ["UCR-32"]
+aliases = [{ alias = "cass", target_crate = "coding_agent_session_search", pinned_source = "plan-§28-alias+coding_agent_session_search", pinned_version = "unpinned-g0" }]
+nested_crates = []
+
+[[project]]
+id = "eidetic_engine_cli"
+plan_row = 64
+class = "ADAPT"
+first_gate = "G3"
+owner = "AGT.10"
+role = "Eidetic Engine in `memoryd`, Nerve and generated `ee` client"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = ["UCR-40"]
+aliases = [{ alias = "ee", target_crate = "eidetic_engine_cli", pinned_source = "plan-§28-alias+eidetic_engine_cli", pinned_version = "unpinned-g0" }]
+nested_crates = []
+
+[[project]]
+id = "cass_memory_system"
+plan_row = 65
+class = "NEW-ON-TOP"
+first_gate = "G3"
+owner = "AGT.10"
+role = "Evidence scoring and signed skill packages within Eidetic Engine"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = [{ alias = "cm", target_crate = "cass_memory_system", pinned_source = "plan-§28-alias+cass_memory_system", pinned_version = "unpinned-g0" }]
+nested_crates = []
+
+[[project]]
+id = "meta_skill"
+plan_row = 65
+class = "NEW-ON-TOP"
+first_gate = "G3"
+owner = "AGT.10"
+role = "Evidence scoring and signed skill packages within Eidetic Engine"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = [{ alias = "ms", target_crate = "meta_skill", pinned_source = "plan-§28-alias+meta_skill", pinned_version = "unpinned-g0" }]
+nested_crates = []
+
+[[project]]
+id = "beads_viewer"
+plan_row = 66
+class = "REUSE"
+first_gate = "G3"
+owner = "RUN.09"
+role = "Bundled tool (Rust port)"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "beads_viewer_rust"
+plan_row = 66
+class = "REUSE"
+first_gate = "G3"
+owner = "RUN.09"
+role = "Bundled tool (Rust port)"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = [{ alias = "bvr", target_crate = "beads_viewer_rust", pinned_source = "plan-§28-alias+beads_viewer_rust", pinned_version = "unpinned-g0" }]
+nested_crates = []
+
+[[project]]
+id = "process_triage"
+plan_row = 67
+class = "NEW-ON-TOP"
+first_gate = "G2"
+owner = "GOV.03"
+role = "Region lineage makes it a query"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = [{ alias = "pt", target_crate = "process_triage", pinned_source = "plan-§28-alias+process_triage", pinned_version = "unpinned-g0" }]
+nested_crates = []
+
+[[project]]
+id = "storage_ballast_helper"
+plan_row = 68
+class = "NEW-ON-TOP"
+first_gate = "G3"
+owner = "GOV.03"
+role = "Quotas, the regenerable class, quarantine"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = [{ alias = "sbh", target_crate = "storage_ballast_helper", pinned_source = "plan-§28-alias+storage_ballast_helper", pinned_version = "unpinned-g0" }]
+nested_crates = []
+
+[[project]]
+id = "remote_compilation_helper"
+plan_row = 69
+class = "ADAPT"
+first_gate = "G3"
+owner = "RUN.13"
+role = "Pool admission, execution and compatibility tests (§26.6)"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "unverified"
+distance_from_target = "unconverged (UCR-39 open; keep Tokio/SQLite outside native build)"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = ["UCR-39"]
+aliases = [{ alias = "RCH", target_crate = "remote_compilation_helper", pinned_source = "git+https://github.com/Dicklesworthstone/remote_compilation_helper", pinned_version = "unpinned-g0" }, { alias = "RABS", target_crate = "rabs-asupersync", pinned_source = "git+https://github.com/Dicklesworthstone/remote_compilation_helper", pinned_version = "unpinned-g0" }]
+nested_crates = [{ crate = "rabs-asupersync", role = "Portable asupersync RABS scheduler adapter", first_gate = "G3" }]
+
+[[project]]
+id = "rano"
+plan_row = 70
+class = "NEW-ON-TOP"
+first_gate = "G2"
+owner = "NET.06"
+role = "Flow accounting; egress routing classes"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "rust_proxy"
+plan_row = 70
+class = "NEW-ON-TOP"
+first_gate = "G2"
+owner = "NET.06"
+role = "Flow accounting; egress routing classes"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "system_resource_protection_script"
+plan_row = 71
+class = "NEW-ON-TOP"
+first_gate = "G2"
+owner = "GOV.03"
+role = "Scheduler lanes and budgets"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = [{ alias = "srps", target_crate = "system_resource_protection_script", pinned_source = "plan-§28-alias+system_resource_protection_script", pinned_version = "unpinned-g0" }]
+nested_crates = []
+
+[[project]]
+id = "ultimate_bug_scanner"
+plan_row = 72
+class = "APPLICATION"
+first_gate = "none"
+owner = "zone-workload"
+role = "Zone tool"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = [{ alias = "ubs", target_crate = "ultimate_bug_scanner", pinned_source = "plan-§28-alias+ultimate_bug_scanner", pinned_version = "unpinned-g0" }]
+nested_crates = []
+
+[[project]]
+id = "coding_agent_account_manager"
+plan_row = 73
+class = "NEW-ON-TOP"
+first_gate = "G2"
+owner = "SEC.05"
+role = "Secrets leases; token metering"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = [{ alias = "caam", target_crate = "coding_agent_account_manager", pinned_source = "plan-§28-alias+coding_agent_account_manager", pinned_version = "unpinned-g0" }]
+nested_crates = []
+
+[[project]]
+id = "coding_agent_usage_tracker"
+plan_row = 73
+class = "NEW-ON-TOP"
+first_gate = "G2"
+owner = "SEC.05"
+role = "Secrets leases; token metering"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = [{ alias = "caut", target_crate = "coding_agent_usage_tracker", pinned_source = "plan-§28-alias+coding_agent_usage_tracker", pinned_version = "unpinned-g0" }]
+nested_crates = []
+
+[[project]]
+id = "post_compact_reminder"
+plan_row = 74
+class = "NEW-ON-TOP"
+first_gate = "G3"
+owner = "GOV.03"
+role = "Context-lifecycle events"
+audited = true
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "unverified"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "cross_agent_session_resumer"
+plan_row = 75
+class = "APPLICATION"
+first_gate = "none"
+owner = "zone-workload"
+role = "Zone tools"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = [{ alias = "casr", target_crate = "cross_agent_session_resumer", pinned_source = "plan-§28-alias+cross_agent_session_resumer", pinned_version = "unpinned-g0" }]
+nested_crates = []
+
+[[project]]
+id = "repo_updater"
+plan_row = 75
+class = "APPLICATION"
+first_gate = "none"
+owner = "zone-workload"
+role = "Zone tools"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = [{ alias = "ru", target_crate = "repo_updater", pinned_source = "plan-§28-alias+repo_updater", pinned_version = "unpinned-g0" }]
+nested_crates = []
+
+[[project]]
+id = "doodlestein_self_releaser"
+plan_row = 75
+class = "APPLICATION"
+first_gate = "none"
+owner = "zone-workload"
+role = "Zone tools"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = [{ alias = "dsr", target_crate = "doodlestein_self_releaser", pinned_source = "plan-§28-alias+doodlestein_self_releaser", pinned_version = "unpinned-g0" }]
+nested_crates = []
+
+[[project]]
+id = "automated_plan_reviser_pro"
+plan_row = 75
+class = "APPLICATION"
+first_gate = "none"
+owner = "zone-workload"
+role = "Zone tools"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = [{ alias = "apr", target_crate = "automated_plan_reviser_pro", pinned_source = "plan-§28-alias+automated_plan_reviser_pro", pinned_version = "unpinned-g0" }]
+nested_crates = []
+
+[[project]]
+id = "agent_settings_backup_script"
+plan_row = 75
+class = "APPLICATION"
+first_gate = "none"
+owner = "zone-workload"
+role = "Zone tools"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "source_to_prompt_tui"
+plan_row = 75
+class = "APPLICATION"
+first_gate = "none"
+owner = "zone-workload"
+role = "Zone tools"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "giil"
+plan_row = 75
+class = "APPLICATION"
+first_gate = "none"
+owner = "zone-workload"
+role = "Zone tools"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "xf"
+plan_row = 75
+class = "APPLICATION"
+first_gate = "none"
+owner = "zone-workload"
+role = "Zone tools"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "aadc"
+plan_row = 75
+class = "APPLICATION"
+first_gate = "none"
+owner = "zone-workload"
+role = "Zone tools"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "skillranker"
+plan_row = 75
+class = "APPLICATION"
+first_gate = "none"
+owner = "zone-workload"
+role = "Zone tools"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "power_failure_resumer"
+plan_row = 75
+class = "APPLICATION"
+first_gate = "none"
+owner = "zone-workload"
+role = "Zone tools"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "chat_shared_conversation_to_file"
+plan_row = 75
+class = "APPLICATION"
+first_gate = "none"
+owner = "zone-workload"
+role = "Zone tools"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "markdown_web_browser"
+plan_row = 75
+class = "APPLICATION"
+first_gate = "none"
+owner = "zone-workload"
+role = "Zone tools"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "unpublished_group_row_75"
+plan_row = 75
+class = "APPLICATION"
+first_gate = "none"
+owner = "zone-workload"
+role = "Zone tools"
+audited = false
+unpublished_count = 1
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "claude_code_agent_farm"
+plan_row = 76
+class = "NOT USED"
+first_gate = "none"
+owner = "none-not-used"
+role = "None"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "brenner_bot"
+plan_row = 76
+class = "NOT USED"
+first_gate = "none"
+owner = "none-not-used"
+role = "None"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "useful_tmux_commands"
+plan_row = 76
+class = "NOT USED"
+first_gate = "none"
+owner = "none-not-used"
+role = "None"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "misc_coding_agent_tips_and_scripts"
+plan_row = 76
+class = "NOT USED"
+first_gate = "none"
+owner = "none-not-used"
+role = "None"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "curl_bash_one_liners_for_flywheel_tools"
+plan_row = 76
+class = "NOT USED"
+first_gate = "none"
+owner = "none-not-used"
+role = "None"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "agent_flywheel_clawdbot_skills_and_integrations"
+plan_row = 76
+class = "NOT USED"
+first_gate = "none"
+owner = "none-not-used"
+role = "None"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "automated_flywheel_setup_checker"
+plan_row = 76
+class = "NOT USED"
+first_gate = "none"
+owner = "none-not-used"
+role = "None"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "homebrew-tap"
+plan_row = 76
+class = "NOT USED"
+first_gate = "none"
+owner = "none-not-used"
+role = "None"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "homebrew-sbh"
+plan_row = 76
+class = "NOT USED"
+first_gate = "none"
+owner = "none-not-used"
+role = "None"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "scoop-bucket"
+plan_row = 76
+class = "NOT USED"
+first_gate = "none"
+owner = "none-not-used"
+role = "None"
+audited = false
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+[[project]]
+id = "unpublished_group_row_76"
+plan_row = 76
+class = "NOT USED"
+first_gate = "none"
+owner = "none-not-used"
+role = "None"
+audited = false
+unpublished_count = 3
+admitted_commit = ""
+observed_commit = ""
+observed_lock_sha256 = ""
+asupersync_line = "none"
+raptorq_source = "none"
+distance_from_target = "not-linked-g0"
+unsafe_census_sha256 = "did-not-run-g0"
+c_census_sha256 = "did-not-run-g0"
+open_ucrs = []
+aliases = []
+nested_crates = []
+
+# -----------------------------------------------------------------------------
+# Section 3.6 Upstream Change Requests (42 UCRs, 53 verified upstream issues)
+# -----------------------------------------------------------------------------
+
+[[ucr]]
+id = "UCR-01"
+state = "open"
+producers = ["asupersync"]
+consumers = ["RTM.03"]
+issue_urls = ["https://github.com/Dicklesworthstone/asupersync/issues/92"]
+summary = "Promote the private `RuntimeHostServices` hook and the worker pump step into a documented, stable embedding interface"
+fallback = "gate-blocked-unless-explicit-plan-fallback"
+
+[[ucr]]
+id = "UCR-02"
+state = "open"
+producers = ["asupersync"]
+consumers = ["RTM.03"]
+issue_urls = ["https://github.com/Dicklesworthstone/asupersync/issues/93"]
+summary = "A completion-based reactor backend (today: readiness polling; file I/O on a blocking pool)"
+fallback = "gate-blocked-unless-explicit-plan-fallback"
+
+[[ucr]]
+id = "UCR-03"
+state = "open"
+producers = ["asupersync"]
+consumers = ["RTM.03"]
+issue_urls = ["https://github.com/Dicklesworthstone/asupersync/issues/94"]
+summary = "A pinned thread-per-core executor mode; remove the single runtime-state mutex from the spawn and wake paths"
+fallback = "gate-blocked-unless-explicit-plan-fallback"
+
+[[ucr]]
+id = "UCR-04"
+state = "open"
+producers = ["asupersync"]
+consumers = ["RTM.03"]
+issue_urls = ["https://github.com/Dicklesworthstone/asupersync/issues/95"]
+summary = "Make `franken_kernel` the shared vocabulary; reconcile the two `Cx`/`Budget` types"
+fallback = "gate-blocked-unless-explicit-plan-fallback"
+
+[[ucr]]
+id = "UCR-05"
+state = "open"
+producers = ["asupersync"]
+consumers = ["NET.07"]
+issue_urls = ["https://github.com/Dicklesworthstone/asupersync/issues/96"]
+summary = "Move `atp-cli` off `tls` and replace the explicit `ring` selection in `src/bin/atp.rs`. Audit feature unification in all native consumers of `tls-core` at G2"
+fallback = "gate-blocked-unless-explicit-plan-fallback"
+
+[[ucr]]
+id = "UCR-06"
+state = "open"
+producers = ["frankensqlite"]
+consumers = ["STA.02", "STA.03"]
+issue_urls = ["https://github.com/Dicklesworthstone/frankensqlite/issues/544"]
+summary = "An open `PagerBackend` variant accepting a caller-supplied `Vfs`"
+fallback = "gate-blocked-unless-explicit-plan-fallback"
+
+[[ucr]]
+id = "UCR-07"
+state = "open"
+producers = ["frankensqlite"]
+consumers = ["STA.02", "STA.03"]
+issue_urls = ["https://github.com/Dicklesworthstone/frankensqlite/issues/545"]
+summary = "Close the open P0 lost-update report; publish a harness-backed contract at Atlas's writer count"
+fallback = "gate-blocked-unless-explicit-plan-fallback"
+
+[[ucr]]
+id = "UCR-08"
+state = "open"
+producers = ["frankenfs"]
+consumers = ["STO.09"]
+issue_urls = ["https://github.com/Dicklesworthstone/frankenfs/issues/9"]
+summary = "Native transport at `ffs-core`; sharded MVCC on the journaled ext4 write path; cache and I/O engine on the mount path; pure-Rust `mkfs`; remove `zstd-sys` and jemalloc"
+fallback = "gate-blocked-unless-explicit-plan-fallback"
+
+[[ucr]]
+id = "UCR-09"
+state = "open"
+producers = ["frankenfs"]
+consumers = ["STO.09"]
+issue_urls = ["https://github.com/Dicklesworthstone/frankenfs/issues/10"]
+summary = "Page-granular read/write and explicit permission inputs beside `FsOps`"
+fallback = "gate-blocked-unless-explicit-plan-fallback"
+
+[[ucr]]
+id = "UCR-10"
+state = "open"
+producers = ["frankenlibc"]
+consumers = ["LBC.01", "LBC.02", "LBC.03"]
+issue_urls = ["https://github.com/Dicklesworthstone/frankenlibc/issues/4"]
+summary = "Standalone operation: native start-up, allocator, threads, stdio, `dlopen`; real symbol-version nodes; headers; loader hardening"
+fallback = "gate-blocked-unless-explicit-plan-fallback"
+
+[[ucr]]
+id = "UCR-11"
+state = "open"
+producers = ["frankentui"]
+consumers = ["UIX.03"]
+issue_urls = ["https://github.com/Dicklesworthstone/frankentui/issues/126"]
+summary = "Route `Program` presentation through `BackendPresenter` on all hosts (its ADR-008 item G13)"
+fallback = "gate-blocked-unless-explicit-plan-fallback"
+
+[[ucr]]
+id = "UCR-12"
+state = "open"
+producers = ["franken_markdown"]
+consumers = ["UIX.02", "UIX.13", "UIX.05"]
+issue_urls = ["https://github.com/Dicklesworthstone/franken_markdown/issues/33"]
+summary = "UCR-12a exports `fmd-font` quadratic glyf and cubic CFF1 outlines at G2. UCR-12b supplies G3 RTL shaping, bidi and selection fixtures, then full G4 script and bidi coverage"
+fallback = "gate-blocked-unless-explicit-plan-fallback"
+
+[[ucr]]
+id = "UCR-13"
+state = "open"
+producers = ["frankengit"]
+consumers = ["RUN.03"]
+issue_urls = ["https://github.com/Dicklesworthstone/frankengit/issues/88"]
+summary = "A client porcelain crate family: index, worktree, clone/fetch/push, config, hooks, `git` argument compatibility"
+fallback = "gate-blocked-unless-explicit-plan-fallback"
+
+[[ucr]]
+id = "UCR-14"
+state = "open"
+producers = ["franken_engine"]
+consumers = ["RUN.04"]
+issue_urls = ["https://github.com/Dicklesworthstone/franken_engine/issues/12"]
+summary = "`HostIoProvider` and spawn provider over Nerve; remove mimalloc from the native build; conformance and performance gates"
+fallback = "gate-blocked-unless-explicit-plan-fallback"
+
+[[ucr]]
+id = "UCR-15"
+state = "open"
+producers = ["pi_agent_rust"]
+consumers = ["AGT.11"]
+issue_urls = ["https://github.com/Dicklesworthstone/pi_agent_rust/issues/298"]
+summary = "Map `Tool` and `Provider` onto Nerve; retarget the extension runtime from QuickJS when FrankenEngine's gate passes"
+fallback = "gate-blocked-unless-explicit-plan-fallback"
+
+[[ucr]]
+id = "UCR-16"
+state = "open"
+producers = ["fastmcp_rust"]
+consumers = ["AGT.04"]
+issue_urls = ["https://github.com/Dicklesworthstone/fastmcp_rust/issues/117"]
+summary = "A transport over Nerve channels; fix client-mode conformance"
+fallback = "gate-blocked-unless-explicit-plan-fallback"
+
+[[ucr]]
+id = "UCR-17"
+state = "open"
+producers = ["frankenterm"]
+consumers = ["AGT.12", "AGT.26"]
+issue_urls = ["https://github.com/Dicklesworthstone/frankenterm/issues/162"]
+summary = "Control-plane storage on FrankenSQLite (a stub exists), asupersync convergence, and export pinned `ft robot` contracts, wait predicates and redaction fixtures as portable libraries without host discovery. Bind to OS journal, policy and clock"
+fallback = "gate-blocked-unless-explicit-plan-fallback"
+
+[[ucr]]
+id = "UCR-18"
+state = "open"
+producers = ["franken_nlp", "franken_ocr", "franken_tts", "franken_whisper"]
+consumers = ["AGT.13"]
+issue_urls = ["https://github.com/Dicklesworthstone/franken_nlp/issues/1", "https://github.com/Dicklesworthstone/franken_ocr/issues/20", "https://github.com/Dicklesworthstone/franken_tts/issues/16", "https://github.com/Dicklesworthstone/franken_whisper/issues/22"]
+summary = "Shared model store, admission and mapping policy interface"
+fallback = "gate-blocked-unless-explicit-plan-fallback"
+
+[[ucr]]
+id = "UCR-19"
+state = "open"
+producers = ["asupersync", "beads_rust"]
+consumers = ["GOV.03"]
+issue_urls = ["https://github.com/Dicklesworthstone/asupersync/issues/97", "https://github.com/Dicklesworthstone/beads_rust/issues/646"]
+summary = "One asupersync version line; one RaptorQ source"
+fallback = "gate-blocked-unless-explicit-plan-fallback"
+
+[[ucr]]
+id = "UCR-20"
+state = "open"
+producers = ["franken_firmware"]
+consumers = ["STA.08", "STA.12"]
+issue_urls = ["https://github.com/Dicklesworthstone/franken_firmware/issues/2"]
+summary = "Extract `franken-journal` and `franken-update` as standalone crates that build for 64-bit targets; a `no_std` build of the journal for the boot loader"
+fallback = "gate-blocked-unless-explicit-plan-fallback"
+
+[[ucr]]
+id = "UCR-21"
+state = "open"
+producers = ["asupersync"]
+consumers = ["LAB.10"]
+issue_urls = ["https://github.com/Dicklesworthstone/asupersync/issues/98"]
+summary = "A kernel-profile annex to the formal semantics covering forced finalization, vector budgets and carve-time priority, so that the reference model and the formal models cite upstream rule names"
+fallback = "gate-blocked-unless-explicit-plan-fallback"
+
+[[ucr]]
+id = "UCR-22"
+state = "open"
+producers = ["frankengit"]
+consumers = ["NET.08"]
+issue_urls = ["https://github.com/Dicklesworthstone/frankengit/issues/89"]
+summary = "Publish `fgit-ssh` as a standalone crate on the converged asupersync line, with pluggable user authentication and channel handlers, external host signer, concurrent channels, forwarding/global requests and RFC 8308 `ext-info-s` negotiation"
+fallback = "gate-blocked-unless-explicit-plan-fallback"
+
+[[ucr]]
+id = "UCR-23"
+state = "open"
+producers = ["asupersync"]
+consumers = ["NET.09"]
+issue_urls = ["https://github.com/Dicklesworthstone/asupersync/issues/99"]
+summary = "Embedding entry points for a transfer service; an external signer hook; a size ceiling taken from the caller's budget; bounded send admission; version negotiation and migration of the ATP packet pump to `quic_native::ManagedQuicEndpoint`"
+fallback = "gate-blocked-unless-explicit-plan-fallback"
+
+[[ucr]]
+id = "UCR-24"
+state = "open"
+producers = ["frankensonos"]
+consumers = ["NET.10"]
+issue_urls = ["https://github.com/Dicklesworthstone/frankensonos/issues/11"]
+summary = "Extract the DNS codec and the mDNS browser into a product-neutral crate"
+fallback = "gate-blocked-unless-explicit-plan-fallback"
+
+[[ucr]]
+id = "UCR-25"
+state = "open"
+producers = ["frankenfs"]
+consumers = ["STO.09", "STO.16"]
+issue_urls = ["https://github.com/Dicklesworthstone/frankenfs/issues/11"]
+summary = "A redo log on a caller-supplied device without the single-lock downgrade; a mount option for a metadata-only cache; region-owned thread pools; a batched submission interface"
+fallback = "gate-blocked-unless-explicit-plan-fallback"
+
+[[ucr]]
+id = "UCR-26"
+state = "open"
+producers = ["flywheel_connectors"]
+consumers = ["AGT.15"]
+issue_urls = ["https://github.com/Dicklesworthstone/flywheel_connectors/issues/84"]
+summary = "A manifest extraction contract and a sandbox hand-off interface for connectors hosted by an operating system"
+fallback = "gate-blocked-unless-explicit-plan-fallback"
+
+[[ucr]]
+id = "UCR-27"
+state = "open"
+producers = ["frankenmermaid", "frankentui"]
+consumers = ["UIX.05"]
+issue_urls = ["https://github.com/Dicklesworthstone/frankenmermaid/issues/22", "https://github.com/Dicklesworthstone/frankentui/issues/127"]
+summary = "Move `ftui-extras` Markdown onto franken_markdown's parser and retire its in-tree Mermaid; a display-list emitter hook in frankenmermaid"
+fallback = "gate-blocked-unless-explicit-plan-fallback"
+
+[[ucr]]
+id = "UCR-28"
+state = "open"
+producers = ["franken_manim"]
+consumers = ["UIX.02", "UIX.06"]
+issue_urls = ["https://github.com/Dicklesworthstone/franken_manim/issues/11"]
+summary = "Expose Lumen's 2D fill path as a standalone crate and `fmn-geom::cubic` and `fmn-codec` independently of the offline pipeline"
+fallback = "gate-blocked-unless-explicit-plan-fallback"
+
+[[ucr]]
+id = "UCR-29"
+state = "open"
+producers = ["frankensearch"]
+consumers = ["RUN.08", "AGT.13"]
+issue_urls = ["https://github.com/Dicklesworthstone/frankensearch/issues/84"]
+summary = "A change-event feed instead of file watching; a runtime-owned CPU pool instead of `rayon`; a profile without ONNX; RaptorQ convergence; standalone `NativeEmbedder` and `NativeReranker` drivers with pure Rust tokenization and model parity"
+fallback = "gate-blocked-unless-explicit-plan-fallback"
+
+[[ucr]]
+id = "UCR-30"
+state = "open"
+producers = ["franken_firmware", "franken_remote", "franken_surveillance_system"]
+consumers = ["UIX.06", "UIX.11", "UIX.12"]
+issue_urls = ["https://github.com/Dicklesworthstone/franken_firmware/issues/3", "https://github.com/Dicklesworthstone/franken_remote/issues/1", "https://github.com/Dicklesworthstone/franken_surveillance_system/issues/4"]
+summary = "Media crates in standalone form: 64-bit audio crates (`franken-dsp`, `-clock`, `-stream`, `-hal`); the H.264, H.265 and JPEG codec crates; a codec-free remote profile with PCM audio, and a pluggable identity provider"
+fallback = "gate-blocked-unless-explicit-plan-fallback"
+
+[[ucr]]
+id = "UCR-31"
+state = "open"
+producers = ["frankensqlite"]
+consumers = ["STA.02"]
+issue_urls = ["https://github.com/Dicklesworthstone/frankensqlite/issues/546"]
+summary = "A strict mode that fails on unknown `PRAGMA` statements; virtual tables and recursive common table expressions in the qualification corpus"
+fallback = "gate-blocked-unless-explicit-plan-fallback"
+
+[[ucr]]
+id = "UCR-32"
+state = "open"
+producers = ["coding_agent_session_search", "mcp_agent_mail_rust"]
+consumers = ["AGT.06", "AGT.10"]
+issue_urls = ["https://github.com/Dicklesworthstone/coding_agent_session_search/issues/604", "https://github.com/Dicklesworthstone/mcp_agent_mail_rust/issues/429"]
+summary = "Library-form reuse of the mail storage model and of the session-transcript normalizers"
+fallback = "gate-blocked-unless-explicit-plan-fallback"
+
+[[ucr]]
+id = "UCR-33"
+state = "open"
+producers = ["frankenlibc"]
+consumers = ["LBC.03", "LBC.04", "LBC.05"]
+issue_urls = ["https://github.com/Dicklesworthstone/frankenlibc/issues/5"]
+summary = "Loader-side closure qualification with a re-execution request before any resolver or initializer runs; profiled reachable plugin closures and strict whole-image mode; qualify before binding, deny and learn on a `dlopen` miss, with opt-in Rung 1.5 isolated adapters; a per-action healing policy; detection of exported allocator symbols"
+fallback = "gate-blocked-unless-explicit-plan-fallback"
+
+[[ucr]]
+id = "UCR-34"
+state = "open"
+producers = ["asupersync"]
+consumers = ["NET.09"]
+issue_urls = ["https://github.com/Dicklesworthstone/asupersync/issues/100"]
+summary = "Authenticated encryption of both TCP control and UDP symbols, bound to the same authenticated session"
+fallback = "gate-blocked-unless-explicit-plan-fallback"
+
+[[ucr]]
+id = "UCR-35"
+state = "open"
+producers = ["frankenfs"]
+consumers = ["STO.17"]
+issue_urls = ["https://github.com/Dicklesworthstone/frankenfs/issues/12"]
+summary = "A request identifier and the reply recorded with each staged mutation in the redo log, monotone applied LSN coupled to JBD2 commit and recovery, an entry point that rebuilds the open-file table"
+fallback = "gate-blocked-unless-explicit-plan-fallback"
+
+[[ucr]]
+id = "UCR-36"
+state = "open"
+producers = ["franken_firmware"]
+consumers = ["STA.08"]
+issue_urls = ["https://github.com/Dicklesworthstone/franken_firmware/issues/4"]
+summary = "Raising the rollback floor as its own transition; a manifest table of formats read and written, with a security-release mark; a signed channel index with expiry"
+fallback = "gate-blocked-unless-explicit-plan-fallback"
+
+[[ucr]]
+id = "UCR-37"
+state = "open"
+producers = ["frankenfs"]
+consumers = ["STO.05"]
+issue_urls = ["https://github.com/Dicklesworthstone/frankenfs/issues/13"]
+summary = "Prepare private ext4 mutations and publish or discard by operation ID and mount generation. Expose the visibility boundary to `ffsd` including atomic batches, a kernel-owned single publication slot bound to the frozen redo and reply and recoverable transaction outcome (§18.5)"
+fallback = "gate-blocked-unless-explicit-plan-fallback"
+
+[[ucr]]
+id = "UCR-38"
+state = "open"
+producers = ["franken_nlp", "franken_ocr", "franken_whisper", "frankentorch"]
+consumers = ["AGT.19"]
+issue_urls = ["https://github.com/Dicklesworthstone/franken_nlp/issues/2", "https://github.com/Dicklesworthstone/franken_ocr/issues/21", "https://github.com/Dicklesworthstone/franken_whisper/issues/23", "https://github.com/Dicklesworthstone/frankentorch/issues/10"]
+summary = "Provide a versioned immutable encoder-state or attention-page interface with exact input identity, private continuation, batch- and page-invariant reductions, typed prefix keys, bit-exact parity vectors, allocation accounting and completion fences. Start with a qualified G4 encoder, then a local text decoder at G5"
+fallback = "gate-blocked-unless-explicit-plan-fallback"
+
+[[ucr]]
+id = "UCR-39"
+state = "open"
+producers = ["remote_compilation_helper"]
+consumers = ["RUN.13", "HST.06"]
+issue_urls = ["https://github.com/Dicklesworthstone/remote_compilation_helper/issues/173"]
+summary = "Expose a versioned, dependency-clean action and admission interface for §26.6. Include route constraints, negotiated platform classes, worker incarnation, isolated replica grants, delivery recovery, ACK and publication fences, provider hooks for storage, identity and ATP, plus executable compatibility vectors against actual peers"
+fallback = "gate-blocked-unless-explicit-plan-fallback"
+
+[[ucr]]
+id = "UCR-40"
+state = "open"
+producers = ["eidetic_engine_cli"]
+consumers = ["AGT.10", "AGT.21"]
+issue_urls = ["https://github.com/Dicklesworthstone/eidetic_engine_cli/issues/99"]
+summary = "Extract a dependency-clean library for memory types, selection and explanation, answer validation, context deltas, sentinels, outcomes and proof admission. Inject eligible records, clock, search, cancellation, digest and byte accounting. Supply versioned behavior and wire fixtures with negative cases against the pinned CLI. No ambient I/O, command execution or model fetch"
+fallback = "gate-blocked-unless-explicit-plan-fallback"
+
+[[ucr]]
+id = "UCR-41"
+state = "open"
+producers = ["frankenterm"]
+consumers = ["UIX.15"]
+issue_urls = ["https://github.com/Dicklesworthstone/frankenterm/issues/163"]
+summary = "Extract the upstream portable multiplexer core. Preserve identity, topology revisions, ordered streams, delivery accounting and guardian state transitions. Inject bounded PTY, time, persistence, authorization and renderer interfaces. Supply topology, crash, input and client wire differential fixtures. No host runtime or VT dependency (§24.7.1)"
+fallback = "gate-blocked-unless-explicit-plan-fallback"
+
+[[ucr]]
+id = "UCR-42"
+state = "open"
+producers = ["frankensqlite"]
+consumers = ["STA.02", "STA.03"]
+issue_urls = ["https://github.com/Dicklesworthstone/frankensqlite/issues/547"]
+summary = "Retire `stacker` → `psm` and its C build step from both facade and core with bounded, fallible explicit stacks and iterative execution. Preserve deep-query errors and cancellation"
+fallback = "gate-blocked-unless-explicit-plan-fallback"
+
+# -----------------------------------------------------------------------------
+# Section 32.4 Census of C and C++ Boundaries (21 plan rows)
+# -----------------------------------------------------------------------------
+
+[[c_census]]
+id = "C-01"
+instance = "musl and LLVM's unwinder, linked statically into hybrid system services"
+where_it_runs = "Trusted services, G1–G2"
+why = "A Linux-target Rust binary needs a C library and an unwinder (DEC-38)"
+exit_plan = "FrankenLibC once `Validated` (G3); none on the native target (G4). G3 criterion 9 requires this exit or a dated waiver"
+policy = "temporary-with-exit"
+
+[[c_census]]
+id = "C-02"
+instance = "`ring` under `rustls`"
+where_it_runs = "TLS and ATP feature graphs"
+why = "`atp-cli` and `src/bin/atp.rs` still select it. Check roots, remote-service and unified features"
+exit_plan = "UCR-05 and DEC-23. Reject it in native G2 builds by resolved graph and link map"
+policy = "temporary-with-exit"
+
+[[c_census]]
+id = "C-03"
+instance = "`ring`, `zstd-sys`, host adapters in stock `ee`"
+where_it_runs = "External comparison tool only"
+why = "Ordinary manifest dependencies, independent of the optional MCP feature"
+exit_plan = "Exclude from `memoryd` and `fos-ee` from first admission. Verify `UCR-40` target graph, feature union, build scripts and link map, including tokenizer and search dependencies"
+policy = "excluded-native"
+
+[[c_census]]
+id = "C-04"
+instance = "RCH and RABS host dependencies"
+where_it_runs = "Hosted adapters and worker comparison"
+why = "Check rusqlite, native SQLite and Tokio paths per feature graph"
+exit_plan = "UCR-39. No host dependency leakage into native poold or portable crates"
+policy = "excluded-native"
+
+[[c_census]]
+id = "C-05"
+instance = "`ring` in FrankenEngine or franken_remote"
+where_it_runs = "Transport and optional dependency closures"
+why = "Inspect feature unification, C tool calls and actual target linkage"
+exit_plan = "Require qualified pure-Rust routes before native admission. Confine comparison artifacts"
+policy = "temporary-with-exit"
+
+[[c_census]]
+id = "C-06"
+instance = "`zstd-sys` and jemalloc in FrankenFS"
+where_it_runs = "`ffsd`"
+why = "Present in FrankenFS's build today `[OBSERVED]`"
+exit_plan = "`UCR-08`; fallback is an ext4-only build of `ffsd` with those features disabled (§18.6)"
+policy = "temporary-with-exit"
+
+[[c_census]]
+id = "C-07"
+instance = "mimalloc in FrankenEngine"
+where_it_runs = "The extension runtime"
+why = "Present today `[OBSERVED]`"
+exit_plan = "`UCR-14`; `fos-alloc` on native builds"
+policy = "temporary-with-exit"
+
+[[c_census]]
+id = "C-08"
+instance = "QuickJS in pi_agent_rust"
+where_it_runs = "The system agent's extension runtime"
+why = "Present today `[OBSERVED]`"
+exit_plan = "FrankenEngine once its gate passes (`UCR-15`); until then extensions run in a confined helper zone or are disabled"
+policy = "temporary-with-exit"
+
+[[c_census]]
+id = "C-09"
+instance = "Bundled C SQLite in FrankenTerm's control plane"
+where_it_runs = "`swarmd`, if reused unchanged"
+why = "Present today `[OBSERVED]`"
+exit_plan = "`UCR-17`; storage moves to FrankenSQLite, or the reused code is limited to the parts that do not store"
+policy = "temporary-with-exit"
+
+[[c_census]]
+id = "C-10"
+instance = "Host `mux`, `frankenterm-term`, desktop, host PTY and SSH implementations"
+where_it_runs = "Reference and migration hosts only"
+why = "Unadmitted host integration and legacy native dependencies"
+exit_plan = "UCR-41 extracts topology and protocols upstream. `fos-mux-adapter` supplies Nerve, asupersync, `fos-vt` and FrankenTUI bindings. Check the native build closure separately"
+policy = "excluded-native"
+
+[[c_census]]
+id = "C-11"
+instance = "An ONNX runtime under frankensearch"
+where_it_runs = "`searchd`"
+why = "Optional embedding back end"
+exit_plan = "`UCR-29`: the profile without it is the only one admitted natively"
+policy = "temporary-with-exit"
+
+[[c_census]]
+id = "C-12"
+instance = "`onig_sys` (C), `esaxx-rs/cpp` (C++) via tokenizers"
+where_it_runs = "Search, embedding and reranking"
+why = "Feature hazards. At the §27.3 pin tokenizers 0.23.2 disables defaults and selects fancy-regex. Lockfile presence alone does not show a compiled C edge"
+exit_plan = "UCR-29 requires pure Rust tokenization. Reject unified onig, esaxx_fast or native build edges by target graph and link map. Test identical token IDs"
+policy = "temporary-with-exit"
+
+[[c_census]]
+id = "C-13"
+instance = "`stacker` → `psm` and `cc`"
+where_it_runs = "FrankenSQLite core and facade"
+why = "`edc53b778b75` non-wasm manifests pull stack growth and probe code"
+exit_plan = "`UCR-42`. Replace with bounded safe stack accounting and iterative execution preserving trigger and foreign-key depth limits. Gate Atlas and `sqld` on the trusted build"
+policy = "temporary-with-exit"
+
+[[c_census]]
+id = "C-14"
+instance = "`franken_remote` opt-in libopus ABI"
+where_it_runs = "`fr-native` at `3b7c333d`"
+why = "Feature-enabled native codec boundary"
+exit_plan = "Keep confined behind a helper until a qualified Rust codec replaces it (`UCR-30`)"
+policy = "temporary-with-exit"
+
+[[c_census]]
+id = "C-15"
+instance = "`frankentts` math and FFI"
+where_it_runs = "`ftts-kernels` at `e47f7001`"
+why = "Its `libm` 0.2 crate is Rust. Separately inspect emitted system math imports and optional FFI linkage"
+exit_plan = "Require clean target linkage. Isolate C consumers and reject unlisted system libraries"
+policy = "temporary-with-exit"
+
+[[c_census]]
+id = "C-16"
+instance = "`franken_node` tree-sitter and grammar builds"
+where_it_runs = "Module graph and migration tools at `a6e4498d8`"
+why = "Tool dependencies can bring native code independently of the runtime"
+exit_plan = "Keep host-only or confined until replaced. Reject them from native image linkage"
+policy = "excluded-native"
+
+[[c_census]]
+id = "C-17"
+instance = "BLAKE3 backend"
+where_it_runs = "All admitted builds"
+why = "Platform assembly or C may appear through unified features"
+exit_plan = "Pin pure Rust, audit build-script outputs and final objects on both architectures"
+policy = "temporary-with-exit"
+
+[[c_census]]
+id = "C-18"
+instance = "The image's libc, C++ runtime and unwinder"
+where_it_runs = "Inside Linux zones"
+why = "Rung 2 and the C++ exception stated in §15.7"
+exit_plan = "Not removed: confined by the zone. FrankenLibC replaces libc per binary as it qualifies"
+policy = "confined-zone"
+
+[[c_census]]
+id = "C-19"
+instance = "Unmodified Linux software (compilers, interpreters, tools)"
+where_it_runs = "Inside Linux zones"
+why = "It is the workload"
+exit_plan = "Not removed: confined by the zone; replaced component by component under DEC-24"
+policy = "confined-zone"
+
+[[c_census]]
+id = "C-20"
+instance = "The guest Linux kernel of Rung 3"
+where_it_runs = "Inside a microVM"
+why = "Rung 3 is real Linux by definition"
+exit_plan = "Not removed: confined by Vessel"
+policy = "confined-zone"
+
+[[c_census]]
+id = "C-21"
+instance = "Platform firmware"
+where_it_runs = "Below the kernel"
+why = "UEFI and device firmware are not ours"
+exit_plan = "Out of scope; measured where the platform allows (§22.9)"
+policy = "out-of-scope"

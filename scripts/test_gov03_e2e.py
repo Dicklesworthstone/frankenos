@@ -1,0 +1,878 @@
+#!/usr/bin/env python3
+"""GOV.03 (`fos-wapqj`) unit and end-to-end verification harness.
+
+Exercises `scripts/check_constellation.py` against the real `constellation.lock`,
+`COMPREHENSIVE_PLAN_FOR_FRANKENOS.md`, workspace `Cargo.toml` manifests, and
+isolated mutated fixtures in a scratch directory under `$BIG_SCRATCH` (or temp).
+Never mutates the repository working tree.
+
+Invocation:
+  python3 -IB scripts/test_gov03_e2e.py --unit -v
+  python3 -IB scripts/test_gov03_e2e.py [--events PATH]
+
+Exit codes:
+  0  every frozen case executed and matched expectations
+  1  any case failed, leaked a canary, or mutated the repository lock
+  2  required files unavailable / incomplete run
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+import unittest
+import uuid
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent
+CHECKER = ROOT / "scripts" / "check_constellation.py"
+LOCK_FILE = ROOT / "constellation.lock"
+PLAN_FILE = ROOT / "COMPREHENSIVE_PLAN_FOR_FRANKENOS.md"
+
+sys.path.insert(0, str(ROOT / "scripts"))
+import check_constellation as cc  # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# Unit tests (`--unit`)
+# ---------------------------------------------------------------------------
+
+
+class Gov03UnitTests(unittest.TestCase):
+    """Focused unit tests for GOV.03 parsing and attribution helpers."""
+
+    def test_split_outside_parens_preserves_multi_alias_clause(self) -> None:
+        parts = cc.split_outside_parens("remote_compilation_helper (RCH, RABS)")
+        self.assertEqual(parts, ["remote_compilation_helper (RCH, RABS)"])
+        items = cc.parse_sec28_items("remote_compilation_helper (RCH, RABS)", 69)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["id"], "remote_compilation_helper")
+        self.assertTrue(items[0]["audited"])
+        self.assertEqual(items[0]["inline_aliases"], ["RCH", "RABS"])
+
+    def test_parse_sec28_per_item_and_row_daggers(self) -> None:
+        row35 = cc.parse_sec28_items("toon_rust; toon-go \u2020, toon_bend \u2020", 35)
+        by_id35 = {i["id"]: i for i in row35}
+        self.assertTrue(by_id35["toon_rust"]["audited"])
+        self.assertFalse(by_id35["toon-go"]["audited"])
+        self.assertFalse(by_id35["toon_bend"]["audited"])
+
+        row66 = cc.parse_sec28_items("beads_viewer \u2020, beads_viewer_rust (`bvr`)", 66)
+        by_id66 = {i["id"]: i for i in row66}
+        self.assertFalse(by_id66["beads_viewer"]["audited"])
+        self.assertTrue(by_id66["beads_viewer_rust"]["audited"])
+        self.assertEqual(by_id66["beads_viewer_rust"]["inline_aliases"], ["bvr"])
+
+        row75 = cc.parse_sec28_items(
+            "aadc (an ASCII-diagram border fixer), and one unpublished utility \u2020", 75
+        )
+        by_id75 = {i["id"]: i for i in row75}
+        self.assertFalse(by_id75["aadc"]["audited"])
+        self.assertEqual(by_id75["aadc"]["inline_aliases"], [])
+        self.assertEqual(by_id75["unpublished_group_row_75"]["unpublished_count"], 1)
+
+    def test_parse_plan_exact_counts(self) -> None:
+        plan_text = PLAN_FILE.read_text(encoding="utf-8")
+        row_count, expected_projects = cc.parse_plan_sec28(plan_text)
+        expected_ucrs = cc.parse_plan_sec36(plan_text)
+        expected_c = cc.parse_plan_sec324(plan_text)
+
+        self.assertEqual(row_count, 76)
+        self.assertEqual(len(expected_projects), 132)
+        self.assertEqual(
+            sum(p["unpublished_count"] for p in expected_projects.values()), 13
+        )
+        self.assertEqual(len(expected_ucrs), 42)
+        self.assertEqual(
+            sum(len(u["issue_urls"]) for u in expected_ucrs.values()), 53
+        )
+        self.assertEqual(len(expected_c), 21)
+
+    def test_baseline_diff_emits_separate_nested_and_alias_attribution(self) -> None:
+        base_data = tomllib.loads(LOCK_FILE.read_text(encoding="utf-8"))
+        cand_data = tomllib.loads(LOCK_FILE.read_text(encoding="utf-8"))
+
+        for proj in cand_data["project"]:
+            if proj["id"] == "franken_firmware":
+                proj["nested_crates"] = [
+                    n for n in proj["nested_crates"] if n["crate"] != "franken-journal"
+                ]
+            if proj["id"] == "beads_rust":
+                for alias in proj["aliases"]:
+                    if alias["alias"] == "br":
+                        alias["pinned_source"] = "git+https://example.invalid/tampered-br"
+
+        errors = cc.check_baseline_lock_diff(base_data, cand_data)
+        codes = {e["code"] for e in errors}
+        self.assertEqual(codes, {"MissingNestedCrate", "AliasSourceMismatch"})
+        nested_err = next(e for e in errors if e["code"] == "MissingNestedCrate")
+        alias_err = next(e for e in errors if e["code"] == "AliasSourceMismatch")
+        self.assertEqual(nested_err["attribution"], "nested_crate")
+        self.assertEqual(nested_err["retained_pin"]["crate"], "franken-journal")
+        self.assertEqual(alias_err["attribution"], "alias_source")
+        self.assertEqual(
+            alias_err["retained_pin"]["pinned_source"],
+            "git+https://github.com/Dicklesworthstone/beads_rust#0dcfa2bd",
+        )
+
+    def test_image_convergence_checks_asupersync_and_raptorq_independently(self) -> None:
+        lock_data = tomllib.loads(LOCK_FILE.read_text(encoding="utf-8"))
+
+        asup_only_bad = {
+            "image": "g3-asup-only",
+            "asupersync_entries": [
+                {"consumer": "atlasd", "version": "0.7.0", "source": "git+asup#48af8f9"},
+                {"consumer": "br", "version": "0.6.2", "source": "crates-io"},
+            ],
+            "raptorq_entries": [
+                {"consumer": "atlasd", "crate": "asupersync", "source": "asupersync-builtin"},
+                {"consumer": "br", "crate": "asupersync", "source": "asupersync-builtin"},
+            ],
+        }
+        errs_a = cc.check_image_convergence(asup_only_bad, lock_data)
+        codes_a = {e["code"] for e in errs_a}
+        self.assertIn("MultipleAsupersyncLines", codes_a)
+        self.assertIn("AsupersyncVersionMismatch", codes_a)
+        self.assertNotIn("MultipleRaptorqSources", codes_a)
+        self.assertNotIn("NonTargetRaptorqSource", codes_a)
+
+        rq_only_bad = {
+            "image": "g3-rq-only",
+            "asupersync_entries": [
+                {"consumer": "atlasd", "version": "0.7.0", "source": "git+asup#48af8f9"},
+                {"consumer": "fcp", "version": "0.7.0", "source": "git+asup#48af8f9"},
+            ],
+            "raptorq_entries": [
+                {"consumer": "atlasd", "crate": "asupersync", "source": "asupersync-builtin"},
+                {"consumer": "fcp", "crate": "raptorq", "source": "crates-io-raptorq-2.0"},
+            ],
+        }
+        errs_r = cc.check_image_convergence(rq_only_bad, lock_data)
+        codes_r = {e["code"] for e in errs_r}
+        self.assertIn("MultipleRaptorqSources", codes_r)
+        self.assertIn("NonTargetRaptorqSource", codes_r)
+        self.assertNotIn("MultipleAsupersyncLines", codes_r)
+        self.assertNotIn("AsupersyncVersionMismatch", codes_r)
+
+
+# ---------------------------------------------------------------------------
+# E2E harness helpers
+# ---------------------------------------------------------------------------
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def current_git_head() -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(ROOT), "rev-parse", "--short=12", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    return proc.stdout.strip() if proc.returncode == 0 else "unknown"
+
+
+def make_scratch_dir() -> Path:
+    base = os.environ.get("BIG_SCRATCH") or tempfile.gettempdir()
+    path = Path(base) / f"gov03-e2e-{uuid.uuid4().hex[:10]}"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def copy_minimal_workspace(dest: Path) -> Path:
+    """Copy root Cargo.toml and crates/**/Cargo.toml into an isolated temp workspace."""
+    ws = dest / "workspace"
+    ws.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(ROOT / "Cargo.toml", ws / "Cargo.toml")
+    for manifest in sorted((ROOT / "crates").rglob("Cargo.toml")):
+        rel = manifest.relative_to(ROOT)
+        target = ws / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(manifest, target)
+    return ws
+
+
+def run_checker(args: list[str], env_extra: dict[str, str] | None = None) -> tuple[int, str, str, dict[str, Any] | None]:
+    env = os.environ.copy()
+    if env_extra:
+        env.update(env_extra)
+    proc = subprocess.run(
+        [sys.executable, "-IB", str(CHECKER), *args],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+        timeout=30,
+    )
+    parsed: dict[str, Any] | None = None
+    try:
+        parsed = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        parsed = None
+    return proc.returncode, proc.stdout, proc.stderr, parsed
+
+
+def _error_codes(payload: dict[str, Any] | None) -> list[str]:
+    if not isinstance(payload, dict):
+        return []
+    return [str(e.get("code", "")) for e in payload.get("errors", []) if isinstance(e, dict)]
+
+
+def run_e2e_suite(events_path: Path | None) -> int:
+    if not CHECKER.is_file() or not LOCK_FILE.is_file() or not PLAN_FILE.is_file():
+        print(
+            json.dumps(
+                {
+                    "status": "did-not-run",
+                    "reason": "Missing checker, constellation.lock, or COMPREHENSIVE_PLAN_FOR_FRANKENOS.md",
+                },
+                indent=2,
+            )
+        )
+        return 2
+
+    run_id = f"gov03-{uuid.uuid4().hex[:8]}"
+    tree = current_git_head()
+    initial_lock_sha = sha256_bytes(LOCK_FILE.read_bytes())
+    scratch = make_scratch_dir()
+    canary = f"CANARY_SECRET_{uuid.uuid4().hex[:12]}"
+    events: list[dict[str, Any]] = []
+    failures: list[str] = []
+
+    def record_case(
+        step: int,
+        case_id: str,
+        fixture_digest: str,
+        expected: dict[str, Any],
+        observed: dict[str, Any],
+        divergence: str | None,
+        leaked: bool,
+        elapsed_ms: int,
+        replay_cmd: str,
+    ) -> None:
+        ev = {
+            "run": run_id,
+            "step": step,
+            "case": case_id,
+            "tree": tree,
+            "fixture": fixture_digest,
+            "expected": expected,
+            "observed": observed,
+            "first_divergence": divergence,
+            "leaked_canary": leaked,
+            "elapsed_ms": elapsed_ms,
+            "replay_cmd": replay_cmd,
+        }
+        events.append(ev)
+        if divergence is not None or leaked:
+            failures.append(f"{case_id}: {divergence or 'canary leaked'}")
+
+    def exec_case(
+        step: int,
+        case_id: str,
+        cli_args: list[str],
+        fixture_bytes: bytes,
+        expected_exit: int,
+        validator: Any,
+    ) -> None:
+        t0 = time.monotonic()
+        rc, stdout, stderr, payload = run_checker(
+            cli_args, env_extra={"FOS_GOV03_CANARY_TOKEN": canary}
+        )
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        leaked = (canary in stdout) or (canary in stderr)
+        codes = _error_codes(payload)
+        divergence: str | None = None
+        if rc != expected_exit:
+            divergence = f"exit code expected {expected_exit}, observed {rc}"
+        elif payload is None:
+            divergence = f"non-JSON stdout: {stdout[:200]!r}"
+        else:
+            divergence = validator(payload, codes)
+
+        replay_cmd = " ".join(
+            ["python3", "-IB", "scripts/check_constellation.py", *cli_args]
+        )
+        record_case(
+            step=step,
+            case_id=case_id,
+            fixture_digest=sha256_bytes(fixture_bytes)[:16],
+            expected={"exit": expected_exit},
+            observed={
+                "exit": rc,
+                "status": payload.get("status") if isinstance(payload, dict) else None,
+                "error_codes": codes,
+            },
+            divergence=divergence,
+            leaked=leaked,
+            elapsed_ms=elapsed_ms,
+            replay_cmd=replay_cmd,
+        )
+
+    lock_text = LOCK_FILE.read_text(encoding="utf-8")
+
+    # 1. Clean live repo check
+    exec_case(
+        1,
+        "clean-live-repo-check",
+        ["--check"],
+        lock_text.encode("utf-8"),
+        0,
+        lambda p, _c: (
+            None
+            if (
+                p.get("status") == "pass"
+                and p.get("inventory", {}).get("plan_rows") == 76
+                and p.get("inventory", {}).get("projects") == 132
+                and p.get("inventory", {}).get("unpublished_repositories") == 13
+                and p.get("inventory", {}).get("ucrs") == 42
+                and p.get("inventory", {}).get("ucr_issue_urls") == 53
+                and p.get("inventory", {}).get("c_census_rows") == 21
+                and p.get("workspace_manifests", {}).get("sibling_path_escapes") == 0
+            )
+            else f"unexpected clean summary: {p.get('inventory')}"
+        ),
+    )
+
+    # 2. UCR-19 convergence ledger report
+    def validate_ucr19(p: dict[str, Any], _c: list[str]) -> str | None:
+        if p.get("target_asupersync_line") != "0.7.0":
+            return "target_asupersync_line != 0.7.0"
+        if p.get("target_raptorq_source") != "asupersync-builtin":
+            return "target_raptorq_source != asupersync-builtin"
+        if p.get("ucr19_open") is not True or p.get("converged") is not False:
+            return "UCR-19 must honestly report ucr19_open=true and converged=false at G0"
+        if not p.get("ucr19_upstream_trackers", {}).get(
+            "producer_only_not_integration_evidence"
+        ):
+            return "missing producer_only_not_integration_evidence flag"
+        br = next((c for c in p.get("consumers", []) if c["id"] == "beads_rust"), None)
+        if br is None or br.get("asupersync_line") != "0.6.2+0.5.0-mixed":
+            return f"unexpected beads_rust UCR-19 entry: {br}"
+        return None
+
+    exec_case(
+        2,
+        "ucr19-ledger-report",
+        ["--report-ucr19"],
+        lock_text.encode("utf-8"),
+        0,
+        validate_ucr19,
+    )
+
+    # 3. Missing §28 project rejected
+    c3_dir = scratch / "case03"
+    c3_dir.mkdir()
+    mut_missing = lock_text.replace('id = "frankensqlite"', 'id = "frankensqlite_renamed"', 1)
+    c3_lock = c3_dir / "constellation.lock"
+    c3_lock.write_text(mut_missing, encoding="utf-8")
+    exec_case(
+        3,
+        "missing-plan-project-rejected",
+        ["--check", "--lock", str(c3_lock)],
+        mut_missing.encode("utf-8"),
+        1,
+        lambda _p, c: (
+            None
+            if ("MissingPlanProject" in c and "UnclassifiedProject" in c)
+            else f"expected MissingPlanProject + UnclassifiedProject, got {c}"
+        ),
+    )
+
+    # 4. Unclassified newly discovered project in candidate inventory
+    c4_dir = scratch / "case04"
+    c4_dir.mkdir()
+    c4_probe = c4_dir / "candidate.json"
+    c4_payload = json.dumps(
+        {
+            "projects": [
+                {"id": "asupersync", "class": "ADAPT", "owner": "RTM.03"},
+                {"id": "franken_mystery_tool", "class": "", "owner": "", "role": ""},
+            ]
+        },
+        indent=2,
+    )
+    c4_probe.write_text(c4_payload, encoding="utf-8")
+    exec_case(
+        4,
+        "unclassified-candidate-project-rejected",
+        ["--check", "--candidate-inventory", str(c4_probe)],
+        c4_payload.encode("utf-8"),
+        1,
+        lambda p, c: (
+            None
+            if (
+                "UnclassifiedProject" in c
+                and any(
+                    e.get("project") == "franken_mystery_tool"
+                    for e in p.get("errors", [])
+                )
+            )
+            else f"expected UnclassifiedProject for franken_mystery_tool, got {c}"
+        ),
+    )
+
+    # 5. Missing owner/role in candidate inventory rejected with retained pin
+    c5_dir = scratch / "case05"
+    c5_dir.mkdir()
+    c5_probe = c5_dir / "candidate.json"
+    c5_payload = json.dumps(
+        {"projects": [{"id": "asupersync", "owner": "", "role": ""}]},
+        indent=2,
+    )
+    c5_probe.write_text(c5_payload, encoding="utf-8")
+    exec_case(
+        5,
+        "missing-owner-or-role-rejected",
+        ["--check", "--candidate-inventory", str(c5_probe)],
+        c5_payload.encode("utf-8"),
+        1,
+        lambda p, c: (
+            None
+            if (
+                c.count("MissingOwnerOrRole") == 2
+                and all("retained_pin" in e for e in p.get("errors", []))
+            )
+            else f"expected 2 MissingOwnerOrRole with retained_pin, got {c}"
+        ),
+    )
+
+    # 6. Core fos-wapqj control (via probes): remove a nested crate AND change
+    #    one source behind an alias in ONE run -> TWO separate attribution errors
+    #    with original pins retained!
+    c6_dir = scratch / "case06"
+    c6_dir.mkdir()
+    c6_nested = c6_dir / "nested_probe.json"
+    c6_alias = c6_dir / "alias_probe.json"
+    c6_nested_txt = json.dumps(
+        {
+            "projects": {
+                "franken_firmware": {
+                    "nested_crates": [
+                        "franken-update",
+                        "franken-dsp",
+                        "franken-clock",
+                        "franken-stream",
+                        "franken-hal",
+                    ]
+                }
+            }
+        },
+        indent=2,
+    )
+    c6_alias_txt = json.dumps(
+        {
+            "aliases": [
+                {
+                    "project": "beads_rust",
+                    "alias": "asupersync_mcp",
+                    "target_crate": "asupersync",
+                    "observed_source": "git+https://example.invalid/rogue-asupersync",
+                    "observed_version": "0.5.0",
+                }
+            ]
+        },
+        indent=2,
+    )
+    c6_nested.write_text(c6_nested_txt, encoding="utf-8")
+    c6_alias.write_text(c6_alias_txt, encoding="utf-8")
+
+    def validate_case6(p: dict[str, Any], c: list[str]) -> str | None:
+        if set(c) != {"MissingNestedCrate", "AliasSourceMismatch"}:
+            return f"expected exact pair MissingNestedCrate + AliasSourceMismatch, got {c}"
+        errs = p.get("errors", [])
+        n_err = next(e for e in errs if e["code"] == "MissingNestedCrate")
+        a_err = next(e for e in errs if e["code"] == "AliasSourceMismatch")
+        if n_err.get("attribution") != "nested_crate":
+            return f"wrong nested attribution: {n_err}"
+        if n_err.get("retained_pin", {}).get("crate") != "franken-journal":
+            return f"original nested pin not retained: {n_err}"
+        if a_err.get("attribution") != "alias_source":
+            return f"wrong alias attribution: {a_err}"
+        if (
+            a_err.get("retained_pin", {}).get("pinned_source")
+            != "registry+https://github.com/rust-lang/crates.io-index"
+            or a_err.get("retained_pin", {}).get("pinned_version") != "0.5.0"
+        ):
+            return f"original alias pin not retained: {a_err}"
+        return None
+
+    exec_case(
+        6,
+        "removed-nested-crate-and-changed-alias-probe",
+        [
+            "--check",
+            "--nested-probe",
+            str(c6_nested),
+            "--alias-probe",
+            str(c6_alias),
+        ],
+        (c6_nested_txt + c6_alias_txt).encode("utf-8"),
+        1,
+        validate_case6,
+    )
+
+    # 7. Core fos-wapqj control (via mutated candidate lock vs --baseline-lock):
+    #    remove nested crate `fsqlite` from frankensqlite AND change `br` alias source.
+    c7_dir = scratch / "case07"
+    c7_dir.mkdir()
+    c7_lock = c7_dir / "candidate_constellation.lock"
+    mut_c7 = lock_text.replace(
+        '{ crate = "fsqlite", role = "FrankenSQLite public facade crate", first_gate = "G1" }, ',
+        "",
+        1,
+    ).replace(
+        'pinned_source = "git+https://github.com/Dicklesworthstone/beads_rust#0dcfa2bd"',
+        'pinned_source = "git+https://example.invalid/forked-beads-rust#deadbeef"',
+        1,
+    )
+    assert mut_c7 != lock_text, "case07 mutation must modify lock"
+    c7_lock.write_text(mut_c7, encoding="utf-8")
+
+    def validate_case7(p: dict[str, Any], c: list[str]) -> str | None:
+        if set(c) != {"MissingNestedCrate", "AliasSourceMismatch"}:
+            return f"expected exact pair MissingNestedCrate + AliasSourceMismatch, got {c}"
+        errs = p.get("errors", [])
+        n_err = next(e for e in errs if e["code"] == "MissingNestedCrate")
+        a_err = next(e for e in errs if e["code"] == "AliasSourceMismatch")
+        if n_err.get("retained_pin", {}).get("crate") != "fsqlite":
+            return f"retained nested pin missing fsqlite: {n_err}"
+        if (
+            a_err.get("retained_pin", {}).get("pinned_source")
+            != "git+https://github.com/Dicklesworthstone/beads_rust#0dcfa2bd"
+        ):
+            return f"retained alias pin wrong: {a_err}"
+        return None
+
+    exec_case(
+        7,
+        "removed-nested-crate-and-changed-alias-baseline-lock",
+        ["--check", "--lock", str(c7_lock), "--baseline-lock", str(LOCK_FILE)],
+        mut_c7.encode("utf-8"),
+        1,
+        validate_case7,
+    )
+
+    # 8. Sibling-checkout relative path dependency escape rejected
+    c8_dir = scratch / "case08"
+    ws8 = copy_minimal_workspace(c8_dir)
+    escape_dir = ws8 / "crates" / "fake-escape"
+    escape_dir.mkdir(parents=True, exist_ok=True)
+    escape_toml = (
+        '[package]\nname = "fake-escape"\nversion = "0.1.0"\nedition = "2024"\n\n'
+        '[dependencies]\nasupersync = { path = "../../../asupersync" }\n'
+    )
+    (escape_dir / "Cargo.toml").write_text(escape_toml, encoding="utf-8")
+    exec_case(
+        8,
+        "sibling-checkout-path-dep-rejected",
+        ["--check", "--workspace-root", str(ws8)],
+        escape_toml.encode("utf-8"),
+        1,
+        lambda _p, c: (
+            None
+            if ("SiblingPathEscape" in c and "UnadmittedSuiteDependency" in c)
+            else f"expected SiblingPathEscape + UnadmittedSuiteDependency, got {c}"
+        ),
+    )
+
+    # 9. [patch.crates-io] sibling checkout smuggling rejected
+    c9_dir = scratch / "case09"
+    ws9 = copy_minimal_workspace(c9_dir)
+    patch_block = '\n[patch.crates-io]\nfrankenfs = { path = "../frankenfs" }\n'
+    ws9_root_toml = (ws9 / "Cargo.toml").read_text(encoding="utf-8") + patch_block
+    (ws9 / "Cargo.toml").write_text(ws9_root_toml, encoding="utf-8")
+    exec_case(
+        9,
+        "patch-crates-io-sibling-path-rejected",
+        ["--check", "--workspace-root", str(ws9)],
+        patch_block.encode("utf-8"),
+        1,
+        lambda _p, c: (
+            None
+            if "SiblingPathEscape" in c
+            else f"expected SiblingPathEscape for [patch.crates-io], got {c}"
+        ),
+    )
+
+    # 10. Unlinked admitted_commit honesty violation rejected
+    c10_dir = scratch / "case10"
+    c10_dir.mkdir()
+    c10_lock = c10_dir / "constellation.lock"
+    mut_c10 = lock_text.replace(
+        'admitted_commit = ""\nobserved_commit = "48af8f9ca3b7da32841d5606b4847377984ebae4"',
+        'admitted_commit = "48af8f9ca3b7da32841d5606b4847377984ebae4"\nobserved_commit = "48af8f9ca3b7da32841d5606b4847377984ebae4"',
+        1,
+    )
+    assert mut_c10 != lock_text, "case10 mutation must modify lock"
+    c10_lock.write_text(mut_c10, encoding="utf-8")
+    exec_case(
+        10,
+        "unlinked-admitted-commit-honesty-rejected",
+        ["--check", "--lock", str(c10_lock)],
+        mut_c10.encode("utf-8"),
+        1,
+        lambda _p, c: (
+            None
+            if "UnlinkedAdmittedCommit" in c
+            else f"expected UnlinkedAdmittedCommit, got {c}"
+        ),
+    )
+
+    # 11. Unproven UCR closure rejected (producer issue alone != integration evidence)
+    c11_dir = scratch / "case11"
+    c11_dir.mkdir()
+    c11_lock = c11_dir / "constellation.lock"
+    mut_c11 = lock_text.replace(
+        'id = "UCR-19"\nstate = "open"',
+        'id = "UCR-19"\nstate = "closed-with-consumer-evidence"',
+        1,
+    )
+    assert mut_c11 != lock_text, "case11 mutation must modify lock"
+    c11_lock.write_text(mut_c11, encoding="utf-8")
+    exec_case(
+        11,
+        "unproven-ucr-closure-rejected",
+        ["--check", "--lock", str(c11_lock)],
+        mut_c11.encode("utf-8"),
+        1,
+        lambda _p, c: (
+            None
+            if "UnprovenUcrClosure" in c
+            else f"expected UnprovenUcrClosure, got {c}"
+        ),
+    )
+
+    # 12. Mixed image: duplicate asupersync lines ONLY (independent of RaptorQ)
+    c12_dir = scratch / "case12"
+    c12_dir.mkdir()
+    c12_prof = c12_dir / "image.json"
+    c12_txt = json.dumps(
+        {
+            "image": "g3-mixed-asupersync",
+            "asupersync_entries": [
+                {"consumer": "atlasd", "version": "0.7.0", "source": "git+asup#48af8f9"},
+                {"consumer": "br", "version": "0.6.2", "source": "crates-io"},
+            ],
+            "raptorq_entries": [
+                {"consumer": "atlasd", "crate": "asupersync", "source": "asupersync-builtin"},
+                {"consumer": "br", "crate": "asupersync", "source": "asupersync-builtin"},
+            ],
+        },
+        indent=2,
+    )
+    c12_prof.write_text(c12_txt, encoding="utf-8")
+    exec_case(
+        12,
+        "mixed-image-duplicate-asupersync-only",
+        ["--check", "--enforce-image-convergence", "--image-profile", str(c12_prof)],
+        c12_txt.encode("utf-8"),
+        1,
+        lambda _p, c: (
+            None
+            if (
+                "MultipleAsupersyncLines" in c
+                and "AsupersyncVersionMismatch" in c
+                and "MultipleRaptorqSources" not in c
+                and "NonTargetRaptorqSource" not in c
+            )
+            else f"expected asupersync-only rejection, got {c}"
+        ),
+    )
+
+    # 13. Mixed image: duplicate/external RaptorQ ONLY (independent of asupersync)
+    c13_dir = scratch / "case13"
+    c13_dir.mkdir()
+    c13_prof = c13_dir / "image.json"
+    c13_txt = json.dumps(
+        {
+            "image": "g3-mixed-raptorq",
+            "asupersync_entries": [
+                {"consumer": "atlasd", "version": "0.7.0", "source": "git+asup#48af8f9"},
+                {"consumer": "fcp", "version": "0.7.0", "source": "git+asup#48af8f9"},
+            ],
+            "raptorq_entries": [
+                {"consumer": "atlasd", "crate": "asupersync", "source": "asupersync-builtin"},
+                {"consumer": "fcp", "crate": "raptorq", "source": "crates-io-raptorq-2.0"},
+            ],
+        },
+        indent=2,
+    )
+    c13_prof.write_text(c13_txt, encoding="utf-8")
+    exec_case(
+        13,
+        "mixed-image-external-raptorq-only",
+        ["--check", "--enforce-image-convergence", "--image-profile", str(c13_prof)],
+        c13_txt.encode("utf-8"),
+        1,
+        lambda _p, c: (
+            None
+            if (
+                "MultipleRaptorqSources" in c
+                and "NonTargetRaptorqSource" in c
+                and "MultipleAsupersyncLines" not in c
+                and "AsupersyncVersionMismatch" not in c
+            )
+            else f"expected raptorq-only rejection, got {c}"
+        ),
+    )
+
+    # 14. Converged image positive control
+    c14_dir = scratch / "case14"
+    c14_dir.mkdir()
+    c14_prof = c14_dir / "image.json"
+    c14_txt = json.dumps(
+        {
+            "image": "g3-converged-control",
+            "asupersync_entries": [
+                {"consumer": "atlasd", "version": "0.7.0", "source": "git+asup#48af8f9"},
+                {"consumer": "ffsd", "version": "0.7.0", "source": "git+asup#48af8f9"},
+                {"consumer": "br", "version": "0.7.0", "source": "git+asup#48af8f9"},
+            ],
+            "raptorq_entries": [
+                {"consumer": "atlasd", "crate": "asupersync", "source": "asupersync-builtin"},
+                {"consumer": "ffsd", "crate": "asupersync", "source": "asupersync-builtin"},
+                {"consumer": "br", "crate": "asupersync", "source": "asupersync-builtin"},
+            ],
+        },
+        indent=2,
+    )
+    c14_prof.write_text(c14_txt, encoding="utf-8")
+    exec_case(
+        14,
+        "converged-image-control",
+        ["--check", "--enforce-image-convergence", "--image-profile", str(c14_prof)],
+        c14_txt.encode("utf-8"),
+        0,
+        lambda p, c: (
+            None if (p.get("status") == "pass" and not c) else f"expected pass, got {c}"
+        ),
+    )
+
+    # 15. C/C++ census probe: unclassified lib + forbidden excluded-native on trusted-native
+    c15_dir = scratch / "case15"
+    c15_dir.mkdir()
+    c15_probe = c15_dir / "c_probe.json"
+    c15_txt = json.dumps(
+        {
+            "instances": [
+                {"instance": "librogue_c", "surface": "trusted-native"},
+                {
+                    "id": "C-16",
+                    "instance": "`franken_node` tree-sitter and grammar builds",
+                    "surface": "trusted-native",
+                },
+            ]
+        },
+        indent=2,
+    )
+    c15_probe.write_text(c15_txt, encoding="utf-8")
+    exec_case(
+        15,
+        "unclassified-and-forbidden-c-instance",
+        ["--check", "--c-census-probe", str(c15_probe)],
+        c15_txt.encode("utf-8"),
+        1,
+        lambda _p, c: (
+            None
+            if set(c) == {"UnclassifiedCInstance", "ForbiddenNativeCInstance"}
+            else f"expected UnclassifiedCInstance + ForbiddenNativeCInstance, got {c}"
+        ),
+    )
+
+    # 16. Missing input file yields exit 2 (three-state did-not-run contract)
+    missing_lock = scratch / "does-not-exist.lock"
+    exec_case(
+        16,
+        "missing-lock-unavailable-exit-2",
+        ["--check", "--lock", str(missing_lock)],
+        b"missing-lock",
+        2,
+        lambda p, c: (
+            None
+            if (p.get("status") == "did-not-run" and "MissingLockFile" in c)
+            else f"expected did-not-run + MissingLockFile, got {p}"
+        ),
+    )
+
+    # 17. Clean-fixture repeat + repository lock immutability verification
+    final_lock_sha = sha256_bytes(LOCK_FILE.read_bytes())
+    exec_case(
+        17,
+        "clean-fixture-repeat",
+        ["--check"],
+        LOCK_FILE.read_bytes(),
+        0,
+        lambda p, c: (
+            None
+            if (
+                p.get("status") == "pass"
+                and not c
+                and final_lock_sha == initial_lock_sha
+                and p.get("lock_sha256") == initial_lock_sha
+            )
+            else f"repeat mismatch or lock mutated: initial={initial_lock_sha} final={final_lock_sha}"
+        ),
+    )
+
+    out_events = events_path or (scratch / "events.jsonl")
+    out_events.parent.mkdir(parents=True, exist_ok=True)
+    with out_events.open("w", encoding="utf-8") as fh:
+        for ev in events:
+            fh.write(json.dumps(ev, sort_keys=True) + "\n")
+
+    summary = {
+        "run": run_id,
+        "tree": tree,
+        "status": "passed" if not failures else "failed",
+        "cases_total": len(events),
+        "cases_passed": len(events) - len(failures),
+        "cases_failed": len(failures),
+        "lock_sha256_unchanged": final_lock_sha == initial_lock_sha,
+        "lock_sha256": final_lock_sha,
+        "events_path": str(out_events),
+        "failures": failures,
+    }
+    print(json.dumps(summary, indent=2, sort_keys=True))
+    return 0 if not failures else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="GOV.03 unit and E2E test runner.")
+    parser.add_argument(
+        "--unit",
+        action="store_true",
+        help="Run Python unittest suite instead of full E2E subprocess suite",
+    )
+    parser.add_argument(
+        "--events",
+        type=Path,
+        default=None,
+        help="Optional output path for structured JSONL E2E events",
+    )
+    parser.add_argument("-v", "--verbose", action="store_true", help="Verbose unittest output")
+    args = parser.parse_args(argv)
+
+    if args.unit:
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(Gov03UnitTests)
+        runner = unittest.TextTestRunner(verbosity=2 if args.verbose else 1)
+        result = runner.run(suite)
+        return 0 if result.wasSuccessful() else 1
+
+    return run_e2e_suite(args.events)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
