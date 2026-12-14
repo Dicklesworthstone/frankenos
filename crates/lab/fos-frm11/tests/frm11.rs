@@ -92,5 +92,10 @@ fn fos_g2vf3_simd_kat_and_injected_mismatch_fallback_to_scalar() {
 
         let killed = run_simd_selftest(isa, true, false).expect("kill switch must select scalar");
         assert_eq!(killed.executed_route, "scalar");
+        assert!(!killed.differential_passed);
     }
+    assert!(
+        run_simd_selftest("riscv64", false, false).is_err(),
+        "unsupported ISA must fail closed"
+    );
 }

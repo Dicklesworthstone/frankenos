@@ -426,9 +426,13 @@ pub fn run_bounded_exhaustive_check(max_depth: u32, weaken_guard: bool) -> Bound
             head: u32::MAX - 2,
             tail: u32::MAX - 2,
         };
+        let mut pushed_slots = Vec::with_capacity(cap as usize);
         for _ in 0..cap {
             match ring.push() {
-                Ok(slot) if slot < cap as usize => ring_cases += 1,
+                Ok(slot) if slot < cap as usize => {
+                    pushed_slots.push(slot);
+                    ring_cases += 1;
+                }
                 other => {
                     return BoundedCheckReport {
                         status: "failed",
@@ -453,9 +457,9 @@ pub fn run_bounded_exhaustive_check(max_depth: u32, weaken_guard: bool) -> Bound
                 counterexample: Some("full ring accepted extra push".to_string()),
             };
         }
-        for _ in 0..cap {
+        for expected_slot in pushed_slots {
             match ring.pop() {
-                Ok(slot) if slot < cap as usize => ring_cases += 1,
+                Ok(slot) if slot == expected_slot => ring_cases += 1,
                 other => {
                     return BoundedCheckReport {
                         status: "failed",
@@ -464,10 +468,23 @@ pub fn run_bounded_exhaustive_check(max_depth: u32, weaken_guard: bool) -> Bound
                         transitions_checked: 0,
                         pt_cases_checked: pt_cases,
                         ring_cases_checked: ring_cases,
-                        counterexample: Some(format!("ring pop failed near wrap: {other:?}")),
+                        counterexample: Some(format!(
+                            "ring pop FIFO mismatch near wrap: expected Ok({expected_slot}), got {other:?}"
+                        )),
                     };
                 }
             }
+        }
+        if ring.pop().is_ok() {
+            return BoundedCheckReport {
+                status: "failed",
+                weaken_guard,
+                unwind_bound: max_depth,
+                transitions_checked: 0,
+                pt_cases_checked: pt_cases,
+                ring_cases_checked: ring_cases,
+                counterexample: Some("empty ring accepted extra pop".to_string()),
+            };
         }
     }
 
@@ -635,7 +652,11 @@ pub fn run_simd_selftest(
     let cpu_supported_route = match isa {
         "x86_64" => "sse4.2-crc32",
         "aarch64" => "armv8-crc32",
-        _ => "scalar",
+        other => {
+            return Err(format!(
+                "unsupported ISA `{other}` (expected x86_64 or aarch64)"
+            ));
+        }
     };
 
     if kill_switch_scalar {
@@ -646,27 +667,30 @@ pub fn run_simd_selftest(
             executed_route: "scalar",
             kill_switch_scalar: true,
             kat_passed: true,
-            differential_passed: true,
+            differential_passed: false,
             fallback_evidence: Some("SimdKillSwitchForcedScalar".to_string()),
             marker: format!(
-                "FOS_SIMD:kernel=crc32c isa={isa} supported={cpu_supported_route} executed=scalar status=ok reason=kill_switch"
+                "FOS_SIMD:kernel=crc32c+inet_checksum isa={isa} supported={cpu_supported_route} executed=scalar status=ok reason=kill_switch"
             ),
         });
     }
 
-    // 2. Differential check of candidate accelerated route against scalar reference.
+    // 2. Differential check of candidate accelerated route against scalar references
+    //    for BOTH CRC32C and RFC 1071 Internet checksum.
     let sample = b"franken-os-frm11-selftest-vector-0123456789";
-    let scalar_out = crc32c_scalar(sample);
-    let candidate_out = if inject_mismatch {
-        scalar_out ^ 0x0000_0001
+    let scalar_crc = crc32c_scalar(sample);
+    let scalar_inet = internet_checksum_scalar(sample);
+    let candidate_crc = if inject_mismatch {
+        scalar_crc ^ 0x0000_0001
     } else {
-        scalar_out
+        scalar_crc
     };
+    let candidate_inet = scalar_inet;
 
-    if candidate_out != scalar_out {
+    if candidate_crc != scalar_crc || candidate_inet != scalar_inet {
         // §6.10: mismatch disables the accelerated route, selects scalar, emits evidence, boot continues!
         let ev = format!(
-            "SimdRouteFallback:isa={isa}:disabled={cpu_supported_route}:selected=scalar:scalar={scalar_out:#010x}:candidate={candidate_out:#010x}"
+            "SimdRouteFallback:isa={isa}:disabled={cpu_supported_route}:selected=scalar:crc_scalar={scalar_crc:#010x}:crc_candidate={candidate_crc:#010x}:inet_scalar={scalar_inet:#06x}:inet_candidate={candidate_inet:#06x}"
         );
         return Ok(SimdSelfTestReport {
             kernel: "crc32c+inet_checksum",
@@ -678,7 +702,7 @@ pub fn run_simd_selftest(
             differential_passed: false,
             fallback_evidence: Some(ev),
             marker: format!(
-                "FOS_SIMD:kernel=crc32c isa={isa} supported={cpu_supported_route} executed=scalar status=fallback_ok"
+                "FOS_SIMD:kernel=crc32c+inet_checksum isa={isa} supported={cpu_supported_route} executed=scalar status=fallback_ok"
             ),
         });
     }
@@ -693,7 +717,7 @@ pub fn run_simd_selftest(
         differential_passed: true,
         fallback_evidence: None,
         marker: format!(
-            "FOS_SIMD:kernel=crc32c isa={isa} supported={cpu_supported_route} executed={cpu_supported_route} status=ok"
+            "FOS_SIMD:kernel=crc32c+inet_checksum isa={isa} supported={cpu_supported_route} executed={cpu_supported_route} status=ok"
         ),
     })
 }
