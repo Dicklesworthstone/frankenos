@@ -1,0 +1,7 @@
+//! Deterministic `LAB.09` G0 loader & handle fuzzer, minimizer, and corpus replay crate.
+#![forbid(unsafe_code)]
+
+pub mod boot_info;
+pub mod handle_ops;
+pub mod minimize;
+pub mod sha256;
