@@ -525,11 +525,12 @@ fn fos_58i_heu_selective_and_whole_object_revocation_and_concurrent_race() {
     for s in 0..half {
         atomic.quiesce_dma(s);
     }
-    let (_, c_drain, stalled_after) = atomic.revoke_whole_object();
+    let (drain_gen, c_drain, stalled_after) = atomic.revoke_whole_object();
     let (final_sel, c_sel2) = atomic.revoke_selective();
 
     let (tot_pub, tot_claimed) = atomic.totals();
-    assert!(gen_after >= 2);
+    assert_eq!(gen_after, 2);
+    assert_eq!(drain_gen, 2);
     assert_eq!(stalled_after, 0);
     assert_eq!(atomic.remaining_active_mappings(), 0);
     assert_eq!(tot_pub, half + pub_ok);
@@ -935,4 +936,96 @@ fn pass1_fresh_eyes_regressions_replace_io_buffer_drain_and_stalled_region_retir
         Ok(RevokeOutcome::Retired)
     );
     assert_eq!(mgr.census().active_consumers_on_revoked_objects, 0);
+
+    // Pass-2 fresh-eyes regressions:
+    // 1. Corrupt RetiredExhausted snapshot with high_water < max_generation MUST fail closed.
+    let mut bad_retired_slots = fos_nucleus_collections::FallibleVec::new();
+    bad_retired_slots
+        .try_push(
+            HandleSlot {
+                high_water_generation: 1,
+                state: SlotState::RetiredExhausted,
+            },
+            &mut budget,
+        )
+        .unwrap();
+    let bad_retired_snap = HandleTableSnapshot {
+        process_id: 1,
+        max_slots: 1,
+        max_generation: 5,
+        slots: bad_retired_slots,
+    };
+    assert_eq!(
+        HandleTable::restore(&bad_retired_snap, &mut budget),
+        Err(ObjectError::InvalidSnapshot)
+    );
+
+    // 2. ObjectManager::restore_table validates dangling object_id and reconciles refcount.
+    let t_ref = mgr.create_table(1, 4, u64::MAX, &mut budget).unwrap();
+    let h_ref = mgr
+        .create_object(
+            &mut ledger,
+            t_ref,
+            peer,
+            CreateOptions::value_cell(1234),
+            None,
+            &mut budget,
+        )
+        .unwrap();
+    let ref_oid = mgr
+        .table(t_ref)
+        .unwrap()
+        .lookup_raw(h_ref)
+        .unwrap()
+        .object_id;
+    assert_eq!(mgr.objects()[ref_oid].refcount, 1);
+    let good_snap = mgr.snapshot_table(t_ref, &mut budget).unwrap();
+    let restored_t = mgr.restore_table(&good_snap, &mut budget).unwrap();
+    assert_eq!(mgr.objects()[ref_oid].refcount, 2);
+    mgr.release(&mut ledger, restored_t, h_ref, &mut budget)
+        .unwrap();
+    // Releasing restored copy drops refcount 2 -> 1 without prematurely retiring live object in t_ref!
+    assert_eq!(mgr.objects()[ref_oid].refcount, 1);
+    assert!(!mgr.objects()[ref_oid].retired);
+
+    let mut dangling_snap = good_snap;
+    if let SlotState::Occupied(ref mut entry) = dangling_snap.slots.get_mut(0).unwrap().state {
+        entry.object_id = 9999;
+    }
+    assert_eq!(
+        mgr.restore_table(&dangling_snap, &mut budget),
+        Err(ObjectError::InvalidSnapshot)
+    );
+
+    // 3. ObjectKind::Region requires a valid existing region_target; non-Region rejects region_target.
+    let reg_opts = CreateOptions {
+        kind: ObjectKind::Region,
+        initial_rights: Rights::INSPECT,
+        initial_value: 0,
+        page_charge: 0,
+        label: 0,
+        pinned: false,
+        custody_bound: false,
+        sealed_executable: false,
+        entry_flags: EntryFlags::ordinary(),
+    };
+    assert_eq!(
+        mgr.create_object(&mut ledger, t_ref, peer, reg_opts, None, &mut budget),
+        Err(ObjectError::NoRegion)
+    );
+    assert_eq!(
+        mgr.create_object(&mut ledger, t_ref, peer, reg_opts, Some(9999), &mut budget),
+        Err(ObjectError::NoRegion)
+    );
+    assert_eq!(
+        mgr.create_object(
+            &mut ledger,
+            t_ref,
+            peer,
+            CreateOptions::value_cell(1),
+            Some(peer),
+            &mut budget,
+        ),
+        Err(ObjectError::WrongObjectKind)
+    );
 }

@@ -1051,6 +1051,12 @@ impl RegionRuntime {
         }
         self.core.open(owner)?;
         self.core.at_home(owner)?;
+        let next_escrow = self
+            .core
+            .account(owner)?
+            .escrow
+            .checked_add(amount)
+            .ok_or(RegionError::Exhausted)?;
         let id = self.obligations.len();
         self.obligations.try_push(
             ObligationRecord {
@@ -1068,7 +1074,7 @@ impl RegionRuntime {
             let _ = self.obligations.pop();
             return Err(err);
         }
-        payer.escrow = payer.escrow.saturating_add(amount);
+        payer.escrow = next_escrow;
         Ok(RegionReply::Permit(id))
     }
 
@@ -1344,9 +1350,6 @@ impl RegionRuntime {
                 let available_traffic = p.traffic_free.checked_add(acc.traffic_free)?;
                 let spent_traffic = p.traffic_spent.checked_add(acc.traffic_spent)?;
 
-                let cpu_return = acc.cpu_free + acc.cpu_grace.unwrap_or(0);
-                let remaining_protected = acc.cpu_protected.unwrap_or(0);
-                let cpu_spent_projected = acc.cpu_spent.saturating_add(remaining_protected);
                 let leaked_here = self
                     .obligations
                     .as_slice()
@@ -1359,16 +1362,18 @@ impl RegionRuntime {
                     None => RegionOutcome::Ok,
                 };
 
-                // Push closed event BEFORE retiring objects or mutating balances so OOM rolls back atomically.
+                // Pre-reserve the closed event slot BEFORE retiring objects or mutating balances
+                // so OOM rolls back atomically, then populate final balances from LIVE post-teardown state!
+                let event_idx = self.closed_events.len();
                 self.closed_events.try_push(
                     RegionClosedEvent {
                         region: id,
                         parent,
-                        returned_cost: acc.free,
-                        returned_cpu: cpu_return,
+                        returned_cost: 0,
+                        returned_cpu: 0,
                         returned_memory_guarantee: acc.grant.memory_guarantee,
-                        charged_cost_spent: acc.spent,
-                        charged_cpu_spent: cpu_spent_projected,
+                        charged_cost_spent: 0,
+                        charged_cpu_spent: 0,
                         outcome,
                     },
                     budget,
@@ -1376,18 +1381,30 @@ impl RegionRuntime {
 
                 // Retire all handles owned by `id` and whole-object-revoke all home objects via NUC.01!
                 let retire_outcome =
-                    self.objects
-                        .retire_region_objects(&mut self.core, id, usize::MAX, budget)?;
+                    match self
+                        .objects
+                        .retire_region_objects(&mut self.core, id, usize::MAX, budget)
+                    {
+                        Ok(out) => out,
+                        Err(err) => {
+                            let _ = self.closed_events.pop();
+                            return Err(err.into());
+                        }
+                    };
                 if retire_outcome != RevokeOutcome::Retired {
                     let _ = self.closed_events.pop();
                     return Err(RegionError::Busy);
                 }
 
-                let (free, spent) = (acc.free, acc.spent);
-                let guarantee = acc.grant.memory_guarantee;
-
-                let cpu_spent_final = {
+                // Re-read LIVE post-teardown balances so any teardown CPU spent by
+                // `retire_region_objects` (e.g. foreign consumer teardown) is reflected exactly.
+                let (free, spent, cpu_return, cpu_spent_final, guarantee) = {
                     let retiring = self.core.accounts.get_mut(id).expect("region checked");
+                    let free = retiring.free;
+                    let spent = retiring.spent;
+                    let guarantee = retiring.grant.memory_guarantee;
+                    let cpu_return = retiring.cpu_free + retiring.cpu_grace.unwrap_or(0);
+                    let remaining_protected = retiring.cpu_protected.unwrap_or(0);
                     retiring.traffic_free = Traffic::ZERO;
                     retiring.memory_local = 0;
                     retiring.memory_unassigned = 0;
@@ -1400,15 +1417,23 @@ impl RegionRuntime {
                         region: id,
                         parent: Some(parent),
                         outcome,
-                        first_cancel: acc.first_cancel,
-                        historical_grant: acc.grant,
+                        first_cancel: retiring.first_cancel,
+                        historical_grant: retiring.grant,
                         final_cost_spent: spent,
                         final_cpu_spent: cs,
-                        final_traffic_spent: acc.traffic_spent,
+                        final_traffic_spent: retiring.traffic_spent,
                         leaked_obligations: leaked_here,
                     });
-                    cs
+                    (free, spent, cpu_return, cs, guarantee)
                 };
+
+                if let Some(ev) = self.closed_events.get_mut(event_idx) {
+                    ev.returned_cost = free;
+                    ev.returned_cpu = cpu_return;
+                    ev.returned_memory_guarantee = guarantee;
+                    ev.charged_cost_spent = spent;
+                    ev.charged_cpu_spent = cpu_spent_final;
+                }
 
                 let p_mut = self.core.accounts.get_mut(parent).expect("parent checked");
                 p_mut.traffic_free = available_traffic;

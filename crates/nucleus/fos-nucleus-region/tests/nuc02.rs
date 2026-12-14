@@ -379,6 +379,111 @@ fn fos_8s40_5f7m_cooperative_close_cancellation_and_resurrection_refusal() {
         Err(RegionError::ClockRegression)
     );
 
+    // Regression: when `retire_region_objects` spends teardown CPU for a foreign consumer
+    // owned by the closing region, RegionClosedEvent and RegionTombstone must record LIVE
+    // post-teardown balances matching parent accounting (never stale pre-retire clones).
+    let mut rt_funded = RegionRuntime::with_budget(
+        Budget {
+            cost: 20,
+            cpu: 30,
+            traffic: Traffic::ZERO,
+            memory_guarantee: 16,
+            memory_limit: 16,
+            priority_ceiling: 4,
+            deadline: 100,
+        },
+        true,
+        4096,
+        &mut budget,
+    )
+    .unwrap();
+    let owner_r = match rt_funded
+        .step(
+            RegionOp::CarveBudget(
+                ROOT_REGION,
+                Budget {
+                    cost: 6,
+                    cpu: 10,
+                    traffic: Traffic::ZERO,
+                    memory_guarantee: 6,
+                    memory_limit: 10,
+                    priority_ceiling: 4,
+                    deadline: 100,
+                },
+            ),
+            &mut budget,
+        )
+        .unwrap()
+    {
+        RegionReply::Child(id) => id,
+        _ => panic!("owner_r"),
+    };
+    let consumer_r = match rt_funded
+        .step(
+            RegionOp::CarveBudget(
+                ROOT_REGION,
+                Budget {
+                    cost: 6,
+                    cpu: 10,
+                    traffic: Traffic::ZERO,
+                    memory_guarantee: 6,
+                    memory_limit: 10,
+                    priority_ceiling: 4,
+                    deadline: 100,
+                },
+            ),
+            &mut budget,
+        )
+        .unwrap()
+    {
+        RegionReply::Child(id) => id,
+        _ => panic!("consumer_r"),
+    };
+    let obj_h = match rt_funded
+        .step(RegionOp::Create(owner_r, 77), &mut budget)
+        .unwrap()
+    {
+        RegionReply::Handle(h) => h,
+        _ => panic!("obj_h"),
+    };
+    let table_id = rt_funded.table_id;
+    let _cid = rt_funded
+        .objects
+        .register_consumer(
+            &mut rt_funded.core,
+            fos_nucleus_object::ConsumerSpec {
+                table_id,
+                handle: obj_h,
+                consumer_region: consumer_r,
+                kind: fos_nucleus_object::ConsumerKind::IoBuffer,
+                dma_stalled: false,
+            },
+            &mut budget,
+        )
+        .unwrap();
+    // consumer_r now has cpu_protected = Some(2): 1 base region + 1 IoBuffer consumer!
+    assert_eq!(rt_funded.accounts()[consumer_r].cpu_protected, Some(2));
+    rt_funded
+        .step(RegionOp::Cancel(consumer_r), &mut budget)
+        .unwrap();
+    rt_funded
+        .step(RegionOp::Drain(consumer_r), &mut budget)
+        .unwrap();
+    rt_funded
+        .step(RegionOp::Finalize(consumer_r), &mut budget)
+        .unwrap();
+    rt_funded
+        .step(RegionOp::Close(consumer_r), &mut budget)
+        .unwrap();
+    let tomb = rt_funded.accounts()[consumer_r].tombstone.unwrap();
+    let ev = rt_funded.closed_events().last().unwrap();
+    assert_eq!(ev.region, consumer_r);
+    assert_eq!(ev.charged_cpu_spent, 2);
+    assert_eq!(tomb.final_cpu_spent, 2);
+    assert_eq!(rt_funded.accounts()[consumer_r].cpu_protected, Some(0));
+    assert_eq!(rt_funded.accounts()[ROOT_REGION].cpu_spent, 2);
+    rt_funded.verify_invariants().unwrap();
+
     rt.verify_invariants().unwrap();
 }
 

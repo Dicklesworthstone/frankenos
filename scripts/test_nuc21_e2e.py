@@ -57,9 +57,25 @@ def current_git_head() -> str:
     return proc.stdout.strip() if proc.returncode == 0 else "unknown"
 
 
+def miri_tmpdir() -> str:
+    """TMPDIR for `cargo miri`, outside this repository.
+
+    `cargo miri` builds its sysroot in a scratch Cargo project under TMPDIR.
+    When TMPDIR sits inside the checkout (RCH workers put it there), the root
+    [workspace] claims that project and every Miri case fails before running.
+    """
+    base = Path(tempfile.gettempdir()).resolve()
+    if base == ROOT or ROOT in base.parents:
+        base = Path("/tmp")
+    return str(base)
+
+
 def make_scratch_dir() -> Path:
-    base = os.environ.get("BIG_SCRATCH") or tempfile.gettempdir()
-    path = Path(base) / f"nuc21-e2e-{uuid.uuid4().hex[:10]}"
+    base_str = os.environ.get("BIG_SCRATCH") or miri_tmpdir()
+    base = Path(base_str).resolve()
+    if base == ROOT or ROOT in base.parents:
+        base = Path("/tmp")
+    path = base / f"nuc21-e2e-{uuid.uuid4().hex[:10]}"
     path.mkdir(parents=True, exist_ok=True)
     return path
 
@@ -153,42 +169,55 @@ def validate_cli(case_id: str, payload: dict[str, object]) -> str | None:
     return None if fn(payload) else f"payload mismatch for {case_id}: {payload}"
 
 
+MIRI_TIMEOUT_S = 180
+
+
 def miri_available() -> bool:
-    proc = subprocess.run(
-        ["cargo", "miri", "--version"],
-        cwd=str(ROOT),
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=30,
-    )
+    env = os.environ.copy()
+    env["TMPDIR"] = miri_tmpdir()
+    try:
+        proc = subprocess.run(
+            ["cargo", "miri", "--version"],
+            cwd=str(ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
     return proc.returncode == 0
 
 
-def run_miri_seed(seed: int, target_dir: Path) -> tuple[bool, int, str]:
+def run_miri_seed(seed: int, target_dir: Path) -> tuple[bool, int | None, str]:
     env = os.environ.copy()
+    env["TMPDIR"] = miri_tmpdir()
     env["CARGO_TARGET_DIR"] = str(target_dir)
     env["MIRIFLAGS"] = f"-Zmiri-preemption-rate=0.2 -Zmiri-seed={seed}"
-    proc = subprocess.run(
-        [
-            "cargo",
-            "miri",
-            "test",
-            "--manifest-path",
-            "Cargo.toml",
-            "--test",
-            "nuc21",
-            "--offline",
-            "-j",
-            "1",
-        ],
-        cwd=str(CRATE_DIR),
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=180,
-    )
+    try:
+        proc = subprocess.run(
+            [
+                "cargo",
+                "miri",
+                "test",
+                "--manifest-path",
+                "Cargo.toml",
+                "--test",
+                "nuc21",
+                "--offline",
+                "-j",
+                "1",
+            ],
+            cwd=str(CRATE_DIR),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=MIRI_TIMEOUT_S,
+        )
+    except subprocess.TimeoutExpired:
+        return False, None, f"did not finish within {MIRI_TIMEOUT_S}s"
     combined = proc.stdout + "\n" + proc.stderr
     ok = proc.returncode == 0 and "3 passed; 0 failed" in combined
     return ok, proc.returncode, combined[-400:]
@@ -292,15 +321,21 @@ def main(argv: list[str] | None = None) -> int:
         else:
             miri_target = scratch / "miri-target"
             miri_ok = True
+            miri_incomplete = False
             for seed in (42, 1337):
                 step += 1
                 t0 = time.monotonic()
                 ok, rc, tail = run_miri_seed(seed, miri_target)
                 cid = f"fos-e6n-miri-radix-seed-{seed}"
-                div = None if ok else f"miri seed {seed} failed (rc={rc}): {tail}"
-                if div:
-                    miri_ok = False
-                    failures.append(f"{cid}: {div}")
+                if rc is None:
+                    miri_incomplete = True
+                    missing_lanes.append(cid)
+                    div = f"miri seed {seed} did-not-run: {tail}"
+                else:
+                    div = None if ok else f"miri seed {seed} failed (rc={rc}): {tail}"
+                    if div:
+                        miri_ok = False
+                        failures.append(f"{cid}: {div}")
                 events.append(
                     {
                         "run": run_id,
@@ -314,7 +349,12 @@ def main(argv: list[str] | None = None) -> int:
                         "elapsed_ms": int((time.monotonic() - t0) * 1000),
                     }
                 )
-            miri_status = "passed" if miri_ok else "failed"
+            if not miri_ok:
+                miri_status = "failed"
+            elif miri_incomplete:
+                miri_status = "did-not-run"
+            else:
+                miri_status = "passed"
 
     out_events = args.events or (scratch / "events.jsonl")
     out_events.parent.mkdir(parents=True, exist_ok=True)

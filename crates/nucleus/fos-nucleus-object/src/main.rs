@@ -203,14 +203,15 @@ fn cmd_revocation_race(mappings: usize) -> Result<(), String> {
     for slot in 0..half {
         shared.quiesce_dma(slot);
     }
-    let (_, drain_claimed, drain_stalled) = shared.revoke_whole_object();
+    let (drain_gen, drain_claimed, drain_stalled) = shared.revoke_whole_object();
     let (final_sel_outcome, final_sel_claimed) = shared.revoke_selective();
 
     let (total_published, total_claimed) = shared.totals();
     let remaining = shared.remaining_active_mappings();
     let sum_claims = rev_claimed + sel_claimed + con_claimed + drain_claimed + final_sel_claimed;
 
-    if new_gen < 2
+    if new_gen != 2
+        || drain_gen != 2
         || drain_stalled != 0
         || remaining != 0
         || total_published != half + pub_ok

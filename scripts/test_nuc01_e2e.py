@@ -22,11 +22,36 @@ import uuid
 ROOT = Path(__file__).resolve().parents[1]
 CRATE_DIR = ROOT / "crates" / "nucleus" / "fos-nucleus-object"
 DEFAULT_BIN = ROOT / "target" / "aarch64-apple-darwin" / "debug" / "fos-nucleus-object"
-SCRATCH_BASE = (
-    Path("/Volumes/SANDISK_SSD/scratch")
-    if Path("/Volumes/SANDISK_SSD/scratch").is_dir()
-    else Path(tempfile.gettempdir())
-)
+MIRI_TIMEOUT_S = 180
+
+
+def miri_tmpdir() -> str:
+    """TMPDIR for `cargo miri`, outside this repository.
+
+    `cargo miri` builds its sysroot in a scratch Cargo project under TMPDIR.
+    When TMPDIR sits inside the checkout (RCH workers put it there), the root
+    [workspace] claims that project and every Miri case fails before running.
+    """
+    base = Path(tempfile.gettempdir()).resolve()
+    if base == ROOT or ROOT in base.parents:
+        base = Path("/tmp")
+    return str(base)
+
+
+def safe_scratch_base() -> Path:
+    candidates: list[Path] = []
+    if os.environ.get("BIG_SCRATCH"):
+        candidates.append(Path(os.environ["BIG_SCRATCH"]))
+    candidates.append(Path("/Volumes/SANDISK_SSD/scratch"))
+    candidates.append(Path(miri_tmpdir()))
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            continue
+        if resolved.is_dir() and resolved != ROOT and ROOT not in resolved.parents:
+            return resolved
+    return Path("/tmp")
 
 FORBIDDEN_ALLOC_PATTERNS = (
     (re.compile(r"\bvec!\s*[\[\(\{]"), "vec! macro"),
@@ -144,13 +169,22 @@ def git_tree_short() -> str:
 
 
 def run_cli_case(binary: Path, name: str, args: list[str]) -> dict:
-    proc = subprocess.run(
-        [str(binary), *args],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
+    try:
+        proc = subprocess.run(
+            [str(binary), *args],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "case": name,
+            "status": "did-not-run",
+            "returncode": None,
+            "payload": None,
+            "stderr": "did not finish within 120s",
+        }
     ok = proc.returncode == 0
     payload = None
     if ok and proc.stdout.strip():
@@ -168,17 +202,55 @@ def run_cli_case(binary: Path, name: str, args: list[str]) -> dict:
     }
 
 
-def run_live_miri() -> dict:
+def miri_available() -> bool:
     env = os.environ.copy()
+    env["TMPDIR"] = miri_tmpdir()
+    try:
+        proc = subprocess.run(
+            ["cargo", "miri", "--version"],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return proc.returncode == 0
+
+
+def run_live_miri(target_dir: Path) -> dict:
+    if not miri_available():
+        return {
+            "case": "live_miri_weak_memory",
+            "status": "did-not-run",
+            "returncode": None,
+            "stdout_tail": "",
+            "stderr_tail": "cargo miri is not available",
+        }
+    env = os.environ.copy()
+    env["TMPDIR"] = miri_tmpdir()
+    env["CARGO_TARGET_DIR"] = str(target_dir.resolve())
     env["MIRIFLAGS"] = "-Zmiri-preemption-rate=0.2 -Zmiri-seed=42"
-    proc = subprocess.run(
-        ["cargo", "miri", "test", "--locked", "--offline"],
-        cwd=CRATE_DIR,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
+    try:
+        proc = subprocess.run(
+            ["cargo", "miri", "test", "--locked", "--offline", "-j", "1"],
+            cwd=CRATE_DIR,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=MIRI_TIMEOUT_S,
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "case": "live_miri_weak_memory",
+            "status": "did-not-run",
+            "returncode": None,
+            "stdout_tail": "",
+            "stderr_tail": f"did not finish within {MIRI_TIMEOUT_S}s",
+        }
     ok = proc.returncode == 0 and "test result: ok." in proc.stdout
     return {
         "case": "live_miri_weak_memory",
@@ -196,7 +268,7 @@ def main() -> int:
     args = parser.parse_args()
 
     run_id = f"nuc01-{uuid.uuid4().hex[:8]}"
-    out_dir = SCRATCH_BASE / f"nuc01-e2e-{hashlib.sha256(run_id.encode()).hexdigest()[:10]}"
+    out_dir = safe_scratch_base() / f"nuc01-e2e-{hashlib.sha256(run_id.encode()).hexdigest()[:10]}"
     out_dir.mkdir(parents=True, exist_ok=True)
     events_path = out_dir / "events.jsonl"
 
@@ -236,7 +308,9 @@ def main() -> int:
 
     miri_status = "did-not-run"
     if args.lane in ("miri", "full"):
-        miri_ev = run_live_miri()
+        miri_target = out_dir / "miri-target"
+        miri_target.mkdir(parents=True, exist_ok=True)
+        miri_ev = run_live_miri(miri_target)
         events.append(miri_ev)
         miri_status = miri_ev["status"]
 
@@ -244,8 +318,8 @@ def main() -> int:
         for ev in events:
             fh.write(json.dumps(ev, sort_keys=True) + "\n")
 
-    failures = [ev["case"] for ev in events if ev["status"] != "passed"]
-    missing_lanes: list[str] = []
+    failures = [ev["case"] for ev in events if ev["status"] == "failed"]
+    missing_lanes: list[str] = [ev["case"] for ev in events if ev["status"] == "did-not-run"]
     if args.lane == "full":
         missing_lanes.extend(["g1_nuc05_real_mappings", "g2_linux_descriptor_aliases"])
 

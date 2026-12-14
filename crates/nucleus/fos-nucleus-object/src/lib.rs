@@ -1155,10 +1155,12 @@ impl HandleTable {
                         *raw
                     }
                 }
-                SlotState::RetiredExhausted => HandleSlot {
-                    high_water_generation: snapshot.max_generation,
-                    state: SlotState::RetiredExhausted,
-                },
+                SlotState::RetiredExhausted => {
+                    if raw.high_water_generation != snapshot.max_generation {
+                        return Err(ObjectError::InvalidSnapshot);
+                    }
+                    *raw
+                }
                 SlotState::Occupied(entry) => {
                     if entry.slot_generation.0 == 0
                         || entry.slot_generation.0 != raw.high_water_generation
@@ -1410,8 +1412,33 @@ impl ObjectManager {
         budget: &mut AllocBudget,
     ) -> Result<TableId, ObjectError> {
         let restored = HandleTable::restore(snapshot, budget)?;
+        for slot in restored.slots.as_slice() {
+            if let SlotState::Occupied(entry) = slot.state {
+                let obj = self
+                    .objects
+                    .get(entry.object_id)
+                    .ok_or(ObjectError::InvalidSnapshot)?;
+                if entry.object_generation.0 == 0 || entry.object_generation.0 > obj.generation.0 {
+                    return Err(ObjectError::InvalidSnapshot);
+                }
+                for &cell_id in entry.revocation_chain.as_slice() {
+                    if cell_id >= self.cells.len() {
+                        return Err(ObjectError::InvalidSnapshot);
+                    }
+                }
+            }
+        }
         let id = self.tables.len();
         self.tables.try_push(restored, budget)?;
+        let slot_count = self.tables.as_slice()[id].slots.len();
+        for idx in 0..slot_count {
+            if let SlotState::Occupied(entry) =
+                self.tables.as_slice()[id].slots.as_slice()[idx].state
+                && let Some(obj) = self.objects.get_mut(entry.object_id)
+            {
+                obj.refcount = obj.refcount.saturating_add(1);
+            }
+        }
         Ok(id)
     }
 
@@ -1464,6 +1491,12 @@ impl ObjectManager {
             return Err(ObjectError::Busy);
         }
         let rights = Self::sanitize_creation_rights(&opts)?;
+        if opts.kind == ObjectKind::Region {
+            let target = region_target.ok_or(ObjectError::NoRegion)?;
+            let _ = accounting.region_phase(target)?;
+        } else if region_target.is_some() {
+            return Err(ObjectError::WrongObjectKind);
+        }
         let _ = self.table(table_id)?;
 
         // Base 1 unit for object + page_charge + 1 unit for initial handle entry.
@@ -2775,6 +2808,7 @@ const TICKET_CELL: u8 = 3;
 /// generation bump and selective cell fence under real multi-threaded Miri races (`fos-heu`).
 pub struct AtomicRevocationObject {
     transition_lock: AtomicBool,
+    object_revoked: AtomicBool,
     object_generation: AtomicU64,
     cell_active: AtomicBool,
     cell_retired_sticky: AtomicBool,
@@ -2795,6 +2829,7 @@ impl AtomicRevocationObject {
         }
         Ok(Self {
             transition_lock: AtomicBool::new(false),
+            object_revoked: AtomicBool::new(false),
             object_generation: AtomicU64::new(1),
             cell_active: AtomicBool::new(true),
             cell_retired_sticky: AtomicBool::new(false),
@@ -2895,7 +2930,11 @@ impl AtomicRevocationObject {
 
     pub fn revoke_whole_object(&self) -> (u64, usize, usize) {
         self.lock_guard();
-        let next_gen = self.object_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let next_gen = if !self.object_revoked.swap(true, Ordering::AcqRel) {
+            self.object_generation.fetch_add(1, Ordering::AcqRel) + 1
+        } else {
+            self.object_generation.load(Ordering::Acquire)
+        };
         self.cell_active.store(false, Ordering::Release);
         self.unlock_guard();
 

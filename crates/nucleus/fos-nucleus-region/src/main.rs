@@ -255,9 +255,8 @@ fn cmd_scenario() -> Result<(), String> {
 /// Expected exact split: 24 commits + 34 aborts (24 before cancel + 10 during drain) + 15 leaks + 47 cutoff wins = 120!
 fn cmd_permit_matrix() -> Result<(), String> {
     let mut perms = Vec::new();
-    let mut items = [0u8, 1, 2, 3, 4]; // 0=Cancel, 1=DrainUntil(10), 2=ExitMember, 3=Commit, 4=Abort... wait:
-    // Wait: Cancel < DrainUntil < ExitMember stay ordered; interleave Commit, Abort, AdvanceTo(10)!
-    // 6 operations with 3 fixed in relative order => 6! / 3! = 120 orders!
+    // Cancel < DrainUntil < ExitMember stay ordered; interleave Commit, Abort, AdvanceTo(10):
+    // 6 operations with 3 fixed in relative order => 6! / 3! = 120 orders.
     fn gen_orders(ordered_pos: usize, rem_mask: u8, cur: &mut Vec<u8>, out: &mut Vec<Vec<u8>>) {
         if ordered_pos == 3 && rem_mask == 0 {
             out.push(cur.clone());
@@ -276,7 +275,6 @@ fn cmd_permit_matrix() -> Result<(), String> {
             }
         }
     }
-    let _ = &mut items;
     let mut scratch = Vec::with_capacity(6);
     gen_orders(0, 0b111, &mut scratch, &mut perms);
     if perms.len() != 120 {

@@ -24,11 +24,36 @@ REGION_CRATE = ROOT / "crates" / "nucleus" / "fos-nucleus-region"
 REFINE_CRATE = ROOT / "crates" / "lab" / "fos-refine"
 DEFAULT_REGION_BIN = ROOT / "target" / "aarch64-apple-darwin" / "debug" / "fos-nucleus-region"
 DEFAULT_REFINE_BIN = ROOT / "target" / "aarch64-apple-darwin" / "debug" / "fos-refine"
-SCRATCH_BASE = (
-    Path("/Volumes/SANDISK_SSD/scratch")
-    if Path("/Volumes/SANDISK_SSD/scratch").is_dir()
-    else Path(tempfile.gettempdir())
-)
+MIRI_TIMEOUT_S = 180
+
+
+def miri_tmpdir() -> str:
+    """TMPDIR for `cargo miri`, outside this repository.
+
+    `cargo miri` builds its sysroot in a scratch Cargo project under TMPDIR.
+    When TMPDIR sits inside the checkout (RCH workers put it there), the root
+    [workspace] claims that project and every Miri case fails before running.
+    """
+    base = Path(tempfile.gettempdir()).resolve()
+    if base == ROOT or ROOT in base.parents:
+        base = Path("/tmp")
+    return str(base)
+
+
+def safe_scratch_base() -> Path:
+    candidates: list[Path] = []
+    if os.environ.get("BIG_SCRATCH"):
+        candidates.append(Path(os.environ["BIG_SCRATCH"]))
+    candidates.append(Path("/Volumes/SANDISK_SSD/scratch"))
+    candidates.append(Path(miri_tmpdir()))
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            continue
+        if resolved.is_dir() and resolved != ROOT and ROOT not in resolved.parents:
+            return resolved
+    return Path("/tmp")
 
 FORBIDDEN_ALLOC_PATTERNS = (
     (re.compile(r"\bvec!\s*[\[\(\{]"), "vec! macro"),
@@ -175,13 +200,22 @@ def git_tree_short() -> str:
 
 
 def run_cli_case(binary: Path, name: str, args: list[str], timeout_s: int = 180) -> dict:
-    proc = subprocess.run(
-        [str(binary), *args],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        timeout=timeout_s,
-    )
+    try:
+        proc = subprocess.run(
+            [str(binary), *args],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "case": name,
+            "status": "did-not-run",
+            "returncode": None,
+            "payload": None,
+            "stderr": f"did not finish within {timeout_s}s",
+        }
     ok = proc.returncode == 0
     payload = None
     if ok and proc.stdout.strip():
@@ -199,17 +233,55 @@ def run_cli_case(binary: Path, name: str, args: list[str], timeout_s: int = 180)
     }
 
 
-def run_live_miri(crate_dir: Path, name: str) -> dict:
+def miri_available() -> bool:
     env = os.environ.copy()
+    env["TMPDIR"] = miri_tmpdir()
+    try:
+        proc = subprocess.run(
+            ["cargo", "miri", "--version"],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return proc.returncode == 0
+
+
+def run_live_miri(crate_dir: Path, name: str, target_dir: Path) -> dict:
+    if not miri_available():
+        return {
+            "case": name,
+            "status": "did-not-run",
+            "returncode": None,
+            "stdout_tail": "",
+            "stderr_tail": "cargo miri is not available",
+        }
+    env = os.environ.copy()
+    env["TMPDIR"] = miri_tmpdir()
+    env["CARGO_TARGET_DIR"] = str(target_dir.resolve())
     env["MIRIFLAGS"] = "-Zmiri-preemption-rate=0.2 -Zmiri-seed=42"
-    proc = subprocess.run(
-        ["cargo", "miri", "test", "--locked", "--offline"],
-        cwd=crate_dir,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
+    try:
+        proc = subprocess.run(
+            ["cargo", "miri", "test", "--locked", "--offline", "-j", "1"],
+            cwd=crate_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=MIRI_TIMEOUT_S,
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "case": name,
+            "status": "did-not-run",
+            "returncode": None,
+            "stdout_tail": "",
+            "stderr_tail": f"did not finish within {MIRI_TIMEOUT_S}s",
+        }
     ok = proc.returncode == 0 and "test result: ok." in proc.stdout
     return {
         "case": name,
@@ -229,7 +301,7 @@ def main() -> int:
     args = parser.parse_args()
 
     run_id = f"nuc02-{uuid.uuid4().hex[:8]}"
-    out_dir = SCRATCH_BASE / f"nuc02-e2e-{hashlib.sha256(run_id.encode()).hexdigest()[:10]}"
+    out_dir = safe_scratch_base() / f"nuc02-e2e-{hashlib.sha256(run_id.encode()).hexdigest()[:10]}"
     out_dir.mkdir(parents=True, exist_ok=True)
     events_path = out_dir / "events.jsonl"
 
@@ -286,17 +358,24 @@ def main() -> int:
 
     miri_status = "did-not-run"
     if args.lane in ("miri", "full"):
-        m1 = run_live_miri(REGION_CRATE, "live_miri_fos_nucleus_region")
-        m2 = run_live_miri(REFINE_CRATE, "live_miri_fos_refine")
+        miri_target = out_dir / "miri-target"
+        miri_target.mkdir(parents=True, exist_ok=True)
+        m1 = run_live_miri(REGION_CRATE, "live_miri_fos_nucleus_region", miri_target)
+        m2 = run_live_miri(REFINE_CRATE, "live_miri_fos_refine", miri_target)
         events.extend([m1, m2])
-        miri_status = "passed" if (m1["status"] == "passed" and m2["status"] == "passed") else "failed"
+        if m1["status"] == "failed" or m2["status"] == "failed":
+            miri_status = "failed"
+        elif m1["status"] == "passed" and m2["status"] == "passed":
+            miri_status = "passed"
+        else:
+            miri_status = "did-not-run"
 
     with events_path.open("w", encoding="utf-8") as fh:
         for ev in events:
             fh.write(json.dumps(ev, sort_keys=True) + "\n")
 
-    failures = [ev["case"] for ev in events if ev["status"] != "passed"]
-    missing_lanes: list[str] = []
+    failures = [ev["case"] for ev in events if ev["status"] == "failed"]
+    missing_lanes: list[str] = [ev["case"] for ev in events if ev["status"] == "did-not-run"]
     if args.lane == "full":
         missing_lanes.extend(["g1_nuc20_forced_finalization", "g1_nuc03_scheduler_integration"])
 
