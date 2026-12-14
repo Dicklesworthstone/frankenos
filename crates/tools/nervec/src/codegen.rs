@@ -525,6 +525,9 @@ pub fn write_bundle(bundle: &GeneratedBundle, out_dir: &Path) -> Result<(), Stri
         )
     })?;
     for (name, content) in &bundle.files {
+        if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+            return Err(format!("refusing unsafe generated filename {name:?}"));
+        }
         let dest = out_dir.join(name);
         fs::write(&dest, content.as_bytes())
             .map_err(|e| format!("failed to write {}: {e}", dest.display()))?;
@@ -650,7 +653,7 @@ pub fn verify_wire_against_generated(
     for (pname, encoding, optional) in params {
         allowed.insert(pname, (encoding, optional));
     }
-    for (k, _) in args_map {
+    for k in args_map.keys() {
         if k != "dry_run" && k != "idempotency_key" && !allowed.contains_key(k) {
             return Err(format!(
                 "surface `{surface}` method `{method}` rejected unknown request field `{k}`"

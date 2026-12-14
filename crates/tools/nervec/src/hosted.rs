@@ -321,10 +321,7 @@ impl LeaseState {
         if dry_run {
             let preview = LeaseRecord {
                 id: "lease-dry-run".to_string(),
-                target: format!(
-                    "obj-dir-{}",
-                    sha256_hex(rel_path.as_bytes())[..8].to_string()
-                ),
+                target: format!("obj-dir-{}", &sha256_hex(rel_path.as_bytes())[..8]),
                 path: rel_path.to_string(),
                 holder: principal.to_string(),
                 token: self.next_token,
@@ -732,7 +729,10 @@ pub fn run_hosted_sample(sock_path: &Path) -> Result<JsonValue, String> {
                 break;
             };
             let mut line = String::new();
-            let mut reader = BufReader::new(stream.try_clone().expect("clone unix stream"));
+            let Ok(cloned) = stream.try_clone() else {
+                continue;
+            };
+            let mut reader = BufReader::new(cloned);
             if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
                 continue;
             }
