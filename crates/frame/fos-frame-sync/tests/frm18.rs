@@ -206,6 +206,15 @@ fn fos_tv9_epoch_reclamation_oracle_and_lock_order_refusals() {
 
     let guard = domain.pin(0, hook.as_ref()).expect("pin reader 0");
     assert_eq!(guard.read_slot(0, gen0), Ok(0xCAFE_0001));
+    assert!(guard.belongs_to(&domain));
+
+    // A duplicate/concurrent publish_slot against a LIVE slot MUST fail closed without
+    // corrupting the live slot's payload!
+    assert_eq!(
+        domain.publish_slot(0, 0xBAD0_DEAD, hook.as_ref()),
+        Err(SyncError::SlotNotLive { slot: 0 })
+    );
+    assert_eq!(guard.read_slot(0, gen0), Ok(0xCAFE_0001));
 
     // Writer retires slot 0 in another thread while reader 0 stays pinned.
     let dom_w = Arc::clone(&domain);

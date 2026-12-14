@@ -298,6 +298,7 @@ const SLOT_FREE: u8 = 0;
 const SLOT_LIVE: u8 = 1;
 const SLOT_RETIRED: u8 = 2;
 const SLOT_RECLAIMING: u8 = 3;
+const SLOT_CLAIMING: u8 = 4;
 const MAX_SAFE_GENERATION: u64 = (1u64 << 47) - 1;
 
 /// Generation-checked epoch reclamation domain shared by lock-free readers and writers.
@@ -323,6 +324,11 @@ impl<'a> ReadGuard<'a> {
 
     pub fn reader_slot(&self) -> usize {
         self.reader_slot
+    }
+
+    /// True if this guard pins `domain` (prevents cross-domain lookup confusion).
+    pub fn belongs_to(&self, domain: &EpochDomain) -> bool {
+        core::ptr::eq(self.domain, domain)
     }
 
     /// Read a generation-checked published slot while pinned.
@@ -515,6 +521,8 @@ impl EpochDomain {
     }
 
     /// Publish a payload into a free slot, returning its current generation.
+    /// Claims exclusive ownership (`SLOT_FREE -> SLOT_CLAIMING`) BEFORE writing
+    /// the payload so a concurrent or duplicate call can never overwrite a live slot.
     pub fn publish_slot(
         &self,
         slot_idx: usize,
@@ -524,15 +532,22 @@ impl EpochDomain {
         if slot_idx >= self.slot_states.len() {
             return Err(SyncError::InvalidSlotIndex);
         }
+        self.slot_states[slot_idx]
+            .compare_exchange(
+                SLOT_FREE,
+                SLOT_CLAIMING,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            )
+            .map_err(|_| SyncError::SlotNotLive { slot: slot_idx })?;
         let generation = self.slot_generations[slot_idx].load(Ordering::Acquire);
         if generation == 0 || generation > MAX_SAFE_GENERATION {
+            self.slot_states[slot_idx].store(SLOT_FREE, Ordering::Release);
             return Err(SyncError::GenerationExhausted);
         }
         self.slot_payloads[slot_idx].store(payload, Ordering::Relaxed);
         hook.yield_at("epoch_publish_slot");
-        self.slot_states[slot_idx]
-            .compare_exchange(SLOT_FREE, SLOT_LIVE, Ordering::Release, Ordering::Relaxed)
-            .map_err(|_| SyncError::SlotNotLive { slot: slot_idx })?;
+        self.slot_states[slot_idx].store(SLOT_LIVE, Ordering::Release);
         Ok(generation)
     }
 
@@ -542,7 +557,7 @@ impl EpochDomain {
         }
         let state = self.slot_states[slot_idx].load(Ordering::Acquire);
         let actual_gen = self.slot_generations[slot_idx].load(Ordering::Acquire);
-        if state == SLOT_FREE || state == SLOT_RECLAIMING {
+        if state == SLOT_FREE || state == SLOT_RECLAIMING || state == SLOT_CLAIMING {
             return Err(SyncError::UseAfterReclaim {
                 slot: slot_idx,
                 expected_gen,
@@ -561,7 +576,7 @@ impl EpochDomain {
         fence(Ordering::Acquire);
         let state2 = self.slot_states[slot_idx].load(Ordering::Acquire);
         let gen2 = self.slot_generations[slot_idx].load(Ordering::Acquire);
-        if state2 == SLOT_FREE || state2 == SLOT_RECLAIMING {
+        if state2 == SLOT_FREE || state2 == SLOT_RECLAIMING || state2 == SLOT_CLAIMING {
             return Err(SyncError::UseAfterReclaim {
                 slot: slot_idx,
                 expected_gen,

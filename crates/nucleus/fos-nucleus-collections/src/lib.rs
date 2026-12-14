@@ -245,6 +245,9 @@ const GEN_MASK: u64 = (1u64 << 47) - 1;
 static NEXT_DIR_ID: AtomicU64 = AtomicU64::new(1);
 
 fn pack_dir_entry(slot_idx: usize, generation: u64) -> Result<u64, CollectionError> {
+    if (slot_idx as u64) > SLOT_IDX_MASK {
+        return Err(CollectionError::Sync(SyncError::InvalidSlotIndex));
+    }
     if generation == 0 || generation > GEN_MASK {
         return Err(CollectionError::GenerationExhausted);
     }
@@ -363,6 +366,9 @@ impl RadixDirectory {
         key: usize,
         hook: &dyn YieldHook,
     ) -> Result<Option<u64>, CollectionError> {
+        if !guard.belongs_to(&self.domain) {
+            return Err(CollectionError::DirectoryMismatch);
+        }
         if key >= self.key_limit {
             return Err(CollectionError::KeyOutOfRange);
         }

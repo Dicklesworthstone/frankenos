@@ -274,4 +274,12 @@ fn fos_4sup2_radix_oom_rollback_and_key_bounds_refused() {
     );
     let g2 = dir.pin(0, &NoopYield).expect("pin 2");
     assert_eq!(dir.lookup(&g2, 1, &NoopYield), Ok(Some(555)));
+
+    // A ReadGuard pinned on another RadixDirectory MUST be rejected fail-closed so
+    // lookup can never read from a foreign EpochDomain without pinning `dir.domain`!
+    let foreign_guard = other_dir.pin(0, &NoopYield).expect("foreign pin");
+    assert_eq!(
+        dir.lookup(&foreign_guard, 1, &NoopYield),
+        Err(CollectionError::DirectoryMismatch)
+    );
 }
