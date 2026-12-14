@@ -147,29 +147,23 @@ class Landing(unittest.TestCase):
         self.assertEqual(judge(log.replace(cases[0], cases[1])), gate.FAIL)
 
     def service_lines(self):
-        lines = []
-
-        def add(origin, case, *states):
-            for i, value in enumerate(states):
-                lines.append(f"row=service os=linux origin={origin} case={case} step={i} "
-                             f"expected={value} observed={value}")
-
-        for origin in ("Simulated", "Hosted"):
-            add(origin, "clock", "monotone")
-            add(origin, "entropy", "filled")
-            add(origin, "network", "roundtrip")
-            add(origin, "process", "exited")
-            add(origin, "ipc", "consumed")
-        add("Simulated", "storage", "eof")
-        add("Hosted", "storage", "eof", "reopened")
-        add("Hosted", "queued", "released", "released")
-        add("Hosted", "probe", "retained", "released", "extra_request", "extra_request")
-        add("Hosted", "lost_reply", "unknown", "consumed")
-        add("Hosted", "cancel_before", "pending", "cancelled", "released")
-        add("Hosted", "cancel_after", "pending", "reply", "released")
-        add("Hosted", "reply_first", "pending", "reply", "released")
-        add("Hosted", "cancel_malformed", "pending", "unknown", "released")
-        return lines
+        shared = [("clock", "monotone"), ("entropy", "filled"), ("network", "roundtrip"),
+                  ("process", "exited"), ("ipc", "consumed")]
+        fixtures = [(origin, case, value) for origin in ("Simulated", "Hosted") for case, value in shared]
+        fixtures += [
+            ("Simulated", "storage", "eof"),
+            ("Hosted", "storage", "eof", "reopened"),
+            ("Hosted", "queued", "released", "released"),
+            ("Hosted", "probe", "retained", "released", "extra_request", "extra_request"),
+            ("Hosted", "lost_reply", "unknown", "consumed"),
+            ("Hosted", "cancel_before", "pending", "cancelled", "released"),
+            ("Hosted", "cancel_after", "pending", "reply", "released"),
+            ("Hosted", "reply_first", "pending", "reply", "released"),
+            ("Hosted", "cancel_malformed", "pending", "unknown", "released"),
+        ]
+        return [f"row=service os=linux origin={origin} case={case} step={i} "
+                f"expected={value} observed={value}"
+                for origin, case, *states in fixtures for i, value in enumerate(states)]
 
     def test_services_require_both_origins_and_every_cleanup(self):
         lines = self.service_lines()
