@@ -213,11 +213,17 @@ def m1_next_states(
             )
         )
 
+    if st.r1_phase == "Open" and st.r1_guests == 0:
+        out.append(("EnterGuest(1)", st._replace(r1_guests=1)))
+
+    if st.r1_guests > 0 and st.r1_phase in ("Open", "CancelRequested", "Draining"):
+        out.append(("LeaveGuest(1)", st._replace(r1_guests=st.r1_guests - 1)))
+
     if st.r1_phase == "Open":
         out.append(("RequestCancel(1)", st._replace(r1_phase="CancelRequested")))
     elif st.r1_phase == "CancelRequested":
         out.append(("EnterDrain(1)", st._replace(r1_phase="Draining")))
-    elif st.r1_phase == "Draining" and st.r1_guests == 0:
+    elif st.r1_phase == "Draining" and (st.r1_guests == 0 or mutant == "close-with-guest"):
         out.append(("EnterFinalize(1)", st._replace(r1_phase="Finalizing")))
     elif st.r1_phase == "Finalizing":
         if st.r1_cleanup > 0 and st.obl_state == "Reserved":
@@ -233,7 +239,7 @@ def m1_next_states(
                     ),
                 )
             )
-        can_close = st.r1_guests == 0 and (
+        can_close = (st.r1_guests == 0 or mutant == "close-with-guest") and (
             mutant == "premature-close" or st.obl_state != "Reserved"
         )
         if can_close:
@@ -254,8 +260,10 @@ def m1_next_states(
 
 
 def check_m1(mutant: str = "none", max_depth: int = 8) -> dict[str, object]:
-    if mutant not in ("none", "premature-close", "duplicate-settle"):
+    if mutant not in ("none", "premature-close", "duplicate-settle", "close-with-guest"):
         raise ValueError(f"unsupported M1 mutant: {mutant}")
+    if not (1 <= max_depth <= 12):
+        raise ValueError(f"max_depth {max_depth} outside allowed 1..=12")
     root_budget = 6
     carve_amt = 3
     reserve_amt = 1
@@ -281,6 +289,7 @@ def check_m1(mutant: str = "none", max_depth: int = 8) -> dict[str, object]:
     transitions_checked = 0
     closed_states = 0
     forced_finalize_steps = 0
+    guests_exercised = 0
 
     while queue:
         cur, trace = queue.popleft()
@@ -292,6 +301,8 @@ def check_m1(mutant: str = "none", max_depth: int = 8) -> dict[str, object]:
             transitions_checked += 1
             if action.startswith("ForcedFinalizeStep"):
                 forced_finalize_steps += 1
+            elif action.startswith("EnterGuest"):
+                guests_exercised += 1
             viol = m1_check_invariants(nxt, root_budget, cleanup_reserve)
             if viol is not None:
                 inv_name, detail = viol
@@ -317,6 +328,7 @@ def check_m1(mutant: str = "none", max_depth: int = 8) -> dict[str, object]:
                     "transitions_checked": transitions_checked,
                     "closed_states_reached": closed_states,
                     "forced_finalize_reached": forced_finalize_steps,
+                    "guests_exercised": guests_exercised,
                     "violated_invariant": inv_name,
                     "first_bad_transition": action,
                     "detail": detail,
@@ -327,7 +339,12 @@ def check_m1(mutant: str = "none", max_depth: int = 8) -> dict[str, object]:
                 visited.add(nxt)
                 queue.append((nxt, [*trace, action]))
 
-    non_vacuous = len(visited) > 10 and closed_states > 0 and forced_finalize_steps > 0
+    non_vacuous = (
+        len(visited) > 10
+        and closed_states > 0
+        and forced_finalize_steps > 0
+        and guests_exercised > 0
+    )
     return {
         "model": "M1",
         "unit": "fos-9me",
@@ -350,6 +367,7 @@ def check_m1(mutant: str = "none", max_depth: int = 8) -> dict[str, object]:
         "transitions_checked": transitions_checked,
         "closed_states_reached": closed_states,
         "forced_finalize_reached": forced_finalize_steps,
+        "guests_exercised": guests_exercised,
         "violated_invariant": None if non_vacuous else "VacuousExploration",
         "first_bad_transition": None,
         "detail": "all bounded M1 invariants held" if non_vacuous else "vacuous state space",
@@ -505,14 +523,22 @@ def m2_next_states(st: M2State, max_gen: int, mutant: str) -> list[tuple[str, M2
                 )
             )
 
-    # 5. Stale / revoked handle access probe (catches `accept-stale-gen` mutant!)
+    # 5. Stale-generation AND Tier-2 revoked-object access probes!
     for s, g, o in sorted(st.issued):
         cur_s = st.slots[s]
         is_stale_on_reused_slot = cur_s.live and cur_s.gen > g
+        is_live_but_revoked = cur_s.live and cur_s.gen == g and st.obj_revoked[cur_s.obj]
         if mutant == "accept-stale-gen" and is_stale_on_reused_slot:
             out.append(
                 (
                     f"Access_MUTANT_STALE(slot={s},old_gen={g},cur_gen={cur_s.gen},old_obj={o})",
+                    st._replace(bad_access=True),
+                )
+            )
+        elif mutant == "accept-revoked-object" and is_live_but_revoked:
+            out.append(
+                (
+                    f"Access_MUTANT_REVOKED(slot={s},gen={g},obj={cur_s.obj})",
                     st._replace(bad_access=True),
                 )
             )
@@ -521,8 +547,10 @@ def m2_next_states(st: M2State, max_gen: int, mutant: str) -> list[tuple[str, M2
 
 
 def check_m2(mutant: str = "none", max_depth: int = 7) -> dict[str, object]:
-    if mutant not in ("none", "amplify-on-transfer", "accept-stale-gen"):
+    if mutant not in ("none", "amplify-on-transfer", "accept-stale-gen", "accept-revoked-object"):
         raise ValueError(f"unsupported M2 mutant: {mutant}")
+    if not (1 <= max_depth <= 12):
+        raise ValueError(f"max_depth {max_depth} outside allowed 1..=12")
     max_gen = 3
     model_path = MODEL_FILES["M2"]
     model_sha = sha256_file(model_path)
@@ -542,9 +570,18 @@ def check_m2(mutant: str = "none", max_depth: int = 7) -> dict[str, object]:
     slot_reuses = 0
     tier1_releases = 0
     tier2_revocations = 0
+    stale_probes_refused = 0
+    revoked_probes_refused = 0
 
     while queue:
         cur, trace = queue.popleft()
+        # Actively verify clean refusal of stale-generation & Tier-2 revoked handles at every state.
+        for s, g, _o in cur.issued:
+            cs = cur.slots[s]
+            if cs.live and cs.gen > g:
+                stale_probes_refused += 1
+            elif cs.live and cs.gen == g and cur.obj_revoked[cs.obj]:
+                revoked_probes_refused += 1
         if len(trace) >= max_depth:
             continue
         for action, nxt in m2_next_states(cur, max_gen, mutant):
@@ -585,6 +622,8 @@ def check_m2(mutant: str = "none", max_depth: int = 7) -> dict[str, object]:
                     "slot_reuses_explored": slot_reuses,
                     "tier1_releases_explored": tier1_releases,
                     "tier2_revocations_explored": tier2_revocations,
+                    "stale_probes_refused": stale_probes_refused,
+                    "revoked_probes_refused": revoked_probes_refused,
                     "violated_invariant": inv_name,
                     "first_bad_transition": action,
                     "detail": detail,
@@ -600,6 +639,8 @@ def check_m2(mutant: str = "none", max_depth: int = 7) -> dict[str, object]:
         and slot_reuses > 0
         and tier1_releases > 0
         and tier2_revocations > 0
+        and stale_probes_refused > 0
+        and revoked_probes_refused > 0
     )
     return {
         "model": "M2",
@@ -625,6 +666,8 @@ def check_m2(mutant: str = "none", max_depth: int = 7) -> dict[str, object]:
         "slot_reuses_explored": slot_reuses,
         "tier1_releases_explored": tier1_releases,
         "tier2_revocations_explored": tier2_revocations,
+        "stale_probes_refused": stale_probes_refused,
+        "revoked_probes_refused": revoked_probes_refused,
         "violated_invariant": None if non_vacuous else "VacuousExploration",
         "first_bad_transition": None,
         "detail": "all bounded M2 invariants held" if non_vacuous else "vacuous state space",
@@ -805,12 +848,33 @@ def check_manifest(
     raw = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
     models = raw.get("models", [])
     due_g0 = [m for m in models if isinstance(m, dict) and m.get("due_gate") == "G0"]
+    due_ids = {str(m["id"]) for m in due_g0}
 
     by_id: dict[str, dict[str, object]] = {}
     mismatches: list[dict[str, object]] = []
 
+    if not due_g0:
+        mismatches.append(
+            {
+                "code": "EmptyManifest",
+                "model_id": "*",
+                "expected": "at least one due G0 model",
+                "observed": "0 due G0 models",
+            }
+        )
+
     for rec in receipts:
         rid = str(rec.get("id", ""))
+        if rid not in due_ids:
+            mismatches.append(
+                {
+                    "code": "UnexpectedSubject",
+                    "model_id": rid,
+                    "expected": f"one of {sorted(due_ids)}",
+                    "observed": rid,
+                }
+            )
+            continue
         if rid in by_id:
             mismatches.append(
                 {
@@ -878,6 +942,17 @@ def check_manifest(
                     "model_id": mid,
                     "expected": input_rel,
                     "observed": "not found or outside root",
+                }
+            )
+            continue
+        expected_model_file = MODEL_FILES.get(mid)
+        if expected_model_file is not None and input_file != (resolved_root / expected_model_file.relative_to(ROOT)).resolve():
+            mismatches.append(
+                {
+                    "code": "WrongModelInputPath",
+                    "model_id": mid,
+                    "expected": expected_model_file.relative_to(ROOT).as_posix(),
+                    "observed": input_rel,
                 }
             )
             continue
@@ -993,9 +1068,10 @@ def check_refinement(history: list[dict[str, object]], max_consecutive_stutters:
     # Abstract M1 + M2 state maintained independently by fos-refine.
     r1_phase = "Unallocated"
     tickets: dict[int, str] = {}
-    slots: dict[int, tuple[bool, int, int]] = {}  # slot -> (live, gen, rights)
+    slots: dict[int, tuple[bool, int, int, int]] = {}  # slot -> (live, gen, owner, rights)
     seen_kinds: set[str] = set()
     consecutive_stutters = 0
+    prev_step = 0
 
     def fail(step: int, code: str, detail: str) -> dict[str, object]:
         return {
@@ -1009,8 +1085,23 @@ def check_refinement(history: list[dict[str, object]], max_consecutive_stutters:
             "missing_required_kinds": sorted(REQUIRED_REFINEMENT_KINDS - seen_kinds),
         }
 
+    def req_int(ev: dict[str, object], key: str) -> int:
+        if key not in ev or type(ev[key]) is not int:
+            raise ValueError(f"missing or non-int field `{key}`")
+        return int(ev[key])
+
     for idx, ev in enumerate(history, start=1):
-        step = int(ev.get("step", idx))
+        if not isinstance(ev, dict):
+            return fail(idx, "MalformedHistoryEvent", "history entry is not a dict")
+        raw_step = ev.get("step", idx)
+        if type(raw_step) is not int or raw_step <= prev_step:
+            return fail(
+                idx,
+                "NonMonotoneStep",
+                f"step {raw_step!r} is not strictly greater than previous step {prev_step}",
+            )
+        step = raw_step
+        prev_step = step
         kind = str(ev.get("kind", ""))
         if kind == "Stutter":
             consecutive_stutters += 1
@@ -1020,96 +1111,107 @@ def check_refinement(history: list[dict[str, object]], max_consecutive_stutters:
         consecutive_stutters = 0
         seen_kinds.add(kind)
 
-        if kind == "CarveChild":
-            if r1_phase != "Unallocated":
-                return fail(step, "InvalidPhase", f"CarveChild from phase {r1_phase}")
-            r1_phase = "Open"
-        elif kind == "ReserveObligation":
-            if r1_phase != "Open":
-                return fail(step, "InvalidPhase", f"ReserveObligation from phase {r1_phase}")
-            tid = int(ev["ticket"])
-            if tid in tickets:
-                return fail(step, "DuplicateReservation", f"ticket {tid} already allocated")
-            tickets[tid] = "Reserved"
-        elif kind in ("CommitObligation", "AbortObligation"):
-            tid = int(ev["ticket"])
-            cur = tickets.get(tid)
-            if cur != "Reserved":
-                return fail(step, "DuplicateCommit", f"{kind} on ticket {tid} in state {cur}")
-            tickets[tid] = "Committed" if kind == "CommitObligation" else "Aborted"
-        elif kind == "RequestCancel":
-            if r1_phase != "Open":
-                return fail(step, "InvalidPhase", f"RequestCancel from {r1_phase}")
-            r1_phase = "CancelRequested"
-        elif kind == "EnterDrain":
-            if r1_phase != "CancelRequested":
-                return fail(step, "InvalidPhase", f"EnterDrain from {r1_phase}")
-            r1_phase = "Draining"
-        elif kind == "EnterFinalize":
-            if r1_phase != "Draining":
-                return fail(step, "InvalidPhase", f"EnterFinalize from {r1_phase}")
-            r1_phase = "Finalizing"
-        elif kind == "CloseRegion":
-            if r1_phase != "Finalizing":
-                return fail(step, "PrematureClose", f"CloseRegion from {r1_phase} (expected Finalizing)")
-            unresolved = [t for t, st in tickets.items() if st == "Reserved"]
-            if unresolved:
-                return fail(step, "PrematureClose", f"CloseRegion with unresolved tickets {unresolved}")
-            r1_phase = "Closed"
-        elif kind == "CreateHandle":
-            slot = int(ev["slot"])
-            gen = int(ev["gen"])
-            rights = int(ev["rights"])
-            prev = slots.get(slot)
-            if prev is not None and (prev[0] or gen <= prev[1]):
-                return fail(step, "ReorderedGeneration", f"slot {slot} create gen {gen} violates previous {prev}")
-            slots[slot] = (True, gen, rights)
-        elif kind == "DuplicateHandle":
-            src = int(ev["src_slot"])
-            dst = int(ev["dst_slot"])
-            gen = int(ev["gen"])
-            rights = int(ev["rights"])
-            sp = slots.get(src)
-            if sp is None or not sp[0] or (sp[2] & RIGHT_DUPLICATE) == 0:
-                return fail(step, "InvalidSourceHandle", f"cannot duplicate slot {src}")
-            if (rights & ~sp[2]) != 0:
-                return fail(step, "RightsAmplification", f"duplicate rights {rights:#x} exceed source {sp[2]:#x}")
-            dp = slots.get(dst)
-            if dp is not None and (dp[0] or gen <= dp[1]):
-                return fail(step, "ReorderedGeneration", f"duplicate dst slot {dst} gen {gen} violates {dp}")
-            slots[dst] = (True, gen, rights)
-        elif kind == "TransferHandle":
-            src = int(ev["src_slot"])
-            dst = int(ev["dst_slot"])
-            gen = int(ev["gen"])
-            rights = int(ev["rights"])
-            sp = slots.get(src)
-            if sp is None or not sp[0] or (sp[2] & RIGHT_TRANSFER) == 0:
-                return fail(step, "InvalidSourceHandle", f"cannot transfer slot {src}")
-            if (rights & ~sp[2]) != 0:
-                return fail(step, "RightsAmplification", f"transfer rights {rights:#x} exceed source {sp[2]:#x}")
-            dp = slots.get(dst)
-            if dp is not None and (dp[0] or gen <= dp[1]):
-                return fail(step, "ReorderedGeneration", f"transfer dst slot {dst} gen {gen} violates {dp}")
-            slots[src] = (False, sp[1], 0)
-            slots[dst] = (True, gen, rights)
-        elif kind == "ReleaseHandle":
-            slot = int(ev["slot"])
-            gen = int(ev["gen"])
-            sp = slots.get(slot)
-            if sp is None or not sp[0] or sp[1] != gen:
-                return fail(step, "ReorderedGeneration", f"release slot {slot} gen {gen} mismatches {sp}")
-            slots[slot] = (False, sp[1], 0)
-        elif kind == "RejectStaleAccess":
-            slot = int(ev["slot"])
-            attempted_gen = int(ev["attempted_gen"])
-            sp = slots.get(slot)
-            if sp is None or sp[1] <= attempted_gen:
-                return fail(step, "ReorderedGeneration", f"expected stale gen < live gen on slot {slot}")
-        elif kind == "AcceptStaleAccess":
-            return fail(step, "ReorderedGeneration", "concrete trace accepted a stale handle generation")
-        else:
-            return fail(step, "UnknownHistoryEvent", f"unmapped concrete event kind `{kind}`")
+        try:
+            if kind == "CarveChild":
+                if r1_phase != "Unallocated":
+                    return fail(step, "InvalidPhase", f"CarveChild from phase {r1_phase}")
+                r1_phase = "Open"
+            elif kind == "ReserveObligation":
+                if r1_phase != "Open":
+                    return fail(step, "InvalidPhase", f"ReserveObligation from phase {r1_phase}")
+                tid = req_int(ev, "ticket")
+                if tid in tickets:
+                    return fail(step, "DuplicateReservation", f"ticket {tid} already allocated")
+                tickets[tid] = "Reserved"
+            elif kind in ("CommitObligation", "AbortObligation"):
+                tid = req_int(ev, "ticket")
+                cur = tickets.get(tid)
+                if cur != "Reserved":
+                    return fail(step, "DuplicateCommit", f"{kind} on ticket {tid} in state {cur}")
+                tickets[tid] = "Committed" if kind == "CommitObligation" else "Aborted"
+            elif kind == "RequestCancel":
+                if r1_phase != "Open":
+                    return fail(step, "InvalidPhase", f"RequestCancel from {r1_phase}")
+                r1_phase = "CancelRequested"
+            elif kind == "EnterDrain":
+                if r1_phase != "CancelRequested":
+                    return fail(step, "InvalidPhase", f"EnterDrain from {r1_phase}")
+                r1_phase = "Draining"
+            elif kind == "EnterFinalize":
+                if r1_phase != "Draining":
+                    return fail(step, "InvalidPhase", f"EnterFinalize from {r1_phase}")
+                r1_phase = "Finalizing"
+            elif kind == "CloseRegion":
+                if r1_phase != "Finalizing":
+                    return fail(step, "PrematureClose", f"CloseRegion from {r1_phase} (expected Finalizing)")
+                unresolved = [t for t, st in tickets.items() if st == "Reserved"]
+                if unresolved:
+                    return fail(step, "PrematureClose", f"CloseRegion with unresolved tickets {unresolved}")
+                r1_phase = "Closed"
+                # Closing region 1 retires all handle entries owned by region 1 (M1+M2 coupling).
+                for s_id, (s_live, s_gen, s_owner, _s_rights) in list(slots.items()):
+                    if s_live and s_owner == 1:
+                        slots[s_id] = (False, s_gen, s_owner, 0)
+            elif kind == "CreateHandle":
+                owner = req_int(ev, "region")
+                slot = req_int(ev, "slot")
+                gen = req_int(ev, "gen")
+                rights = req_int(ev, "rights")
+                if owner == 1 and r1_phase != "Open":
+                    return fail(step, "InvalidPhase", f"CreateHandle in region 1 while {r1_phase}")
+                prev = slots.get(slot)
+                if prev is not None and (prev[0] or gen <= prev[1]):
+                    return fail(step, "ReorderedGeneration", f"slot {slot} create gen {gen} violates previous {prev}")
+                slots[slot] = (True, gen, owner, rights)
+            elif kind == "DuplicateHandle":
+                src = req_int(ev, "src_slot")
+                dst = req_int(ev, "dst_slot")
+                gen = req_int(ev, "gen")
+                rights = req_int(ev, "rights")
+                sp = slots.get(src)
+                if sp is None or not sp[0] or (sp[3] & RIGHT_DUPLICATE) == 0:
+                    return fail(step, "InvalidSourceHandle", f"cannot duplicate slot {src}")
+                if (rights & ~sp[3]) != 0:
+                    return fail(step, "RightsAmplification", f"duplicate rights {rights:#x} exceed source {sp[3]:#x}")
+                dp = slots.get(dst)
+                if dp is not None and (dp[0] or gen <= dp[1]):
+                    return fail(step, "ReorderedGeneration", f"duplicate dst slot {dst} gen {gen} violates {dp}")
+                slots[dst] = (True, gen, sp[2], rights)
+            elif kind == "TransferHandle":
+                src = req_int(ev, "src_slot")
+                dst = req_int(ev, "dst_slot")
+                target = req_int(ev, "target_region")
+                gen = req_int(ev, "gen")
+                rights = req_int(ev, "rights")
+                sp = slots.get(src)
+                if sp is None or not sp[0] or (sp[3] & RIGHT_TRANSFER) == 0:
+                    return fail(step, "InvalidSourceHandle", f"cannot transfer slot {src}")
+                if (rights & ~sp[3]) != 0:
+                    return fail(step, "RightsAmplification", f"transfer rights {rights:#x} exceed source {sp[3]:#x}")
+                dp = slots.get(dst)
+                if dp is not None and (dp[0] or gen <= dp[1]):
+                    return fail(step, "ReorderedGeneration", f"transfer dst slot {dst} gen {gen} violates {dp}")
+                slots[src] = (False, sp[1], sp[2], 0)
+                slots[dst] = (True, gen, target, rights)
+            elif kind == "ReleaseHandle":
+                slot = req_int(ev, "slot")
+                gen = req_int(ev, "gen")
+                sp = slots.get(slot)
+                if sp is None or not sp[0] or sp[1] != gen:
+                    return fail(step, "ReorderedGeneration", f"release slot {slot} gen {gen} mismatches {sp}")
+                slots[slot] = (False, sp[1], sp[2], 0)
+            elif kind == "RejectStaleAccess":
+                slot = req_int(ev, "slot")
+                attempted_gen = req_int(ev, "attempted_gen")
+                sp = slots.get(slot)
+                if sp is None or (sp[0] and sp[1] <= attempted_gen):
+                    return fail(step, "ReorderedGeneration", f"expected stale/retired handle on slot {slot}")
+            elif kind == "AcceptStaleAccess":
+                return fail(step, "ReorderedGeneration", "concrete trace accepted a stale handle generation")
+            else:
+                return fail(step, "UnknownHistoryEvent", f"unmapped concrete event kind `{kind}`")
+        except ValueError as exc:
+            return fail(step, "MalformedHistoryEvent", str(exc))
 
     missing = sorted(REQUIRED_REFINEMENT_KINDS - seen_kinds)
     if missing:
@@ -1142,11 +1244,19 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_m1 = sub.add_parser("m1-check")
-    p_m1.add_argument("--mutant", choices=("none", "premature-close", "duplicate-settle"), default="none")
+    p_m1.add_argument(
+        "--mutant",
+        choices=("none", "premature-close", "duplicate-settle", "close-with-guest"),
+        default="none",
+    )
     p_m1.add_argument("--max-depth", type=int, default=8)
 
     p_m2 = sub.add_parser("m2-check")
-    p_m2.add_argument("--mutant", choices=("none", "amplify-on-transfer", "accept-stale-gen"), default="none")
+    p_m2.add_argument(
+        "--mutant",
+        choices=("none", "amplify-on-transfer", "accept-stale-gen", "accept-revoked-object"),
+        default="none",
+    )
     p_m2.add_argument("--max-depth", type=int, default=7)
 
     p_wm = sub.add_parser("weak-memory-check")
@@ -1155,7 +1265,16 @@ def main(argv: list[str] | None = None) -> int:
     p_man = sub.add_parser("manifest-check")
     p_man.add_argument(
         "--mutate",
-        choices=("none", "drop-m1", "wrong-gate", "wrong-owner", "stale-input", "stale-tool"),
+        choices=(
+            "none",
+            "drop-m1",
+            "wrong-gate",
+            "wrong-owner",
+            "stale-input",
+            "stale-tool",
+            "wrong-input-path",
+            "unexpected-subject",
+        ),
         default="none",
     )
 
@@ -1170,8 +1289,14 @@ def main(argv: list[str] | None = None) -> int:
     ext = probe_external_tools()
 
     if args.cmd == "m1-check":
+        if not (1 <= args.max_depth <= 12):
+            print(json.dumps({"status": "unavailable", "error": "max-depth must be in 1..=12"}))
+            return 2
         res = check_m1(args.mutant, args.max_depth)
     elif args.cmd == "m2-check":
+        if not (1 <= args.max_depth <= 12):
+            print(json.dumps({"status": "unavailable", "error": "max-depth must be in 1..=12"}))
+            return 2
         res = check_m2(args.mutant, args.max_depth)
     elif args.cmd == "weak-memory-check":
         res = check_weak_memory(args.ordering)
@@ -1189,6 +1314,12 @@ def main(argv: list[str] | None = None) -> int:
             receipts[0]["input_sha256"] = "0" * 64
         elif args.mutate == "stale-tool":
             receipts[1]["tool_digest"] = "tla-drifted-version"
+        elif args.mutate == "wrong-input-path":
+            # Confused-subject substitution: point M1 at M2's real file with M2's valid hash!
+            receipts[0]["input_path"] = "models/M2_handles.tla"
+            receipts[0]["input_sha256"] = sha256_file(MODEL_FILES["M2"])
+        elif args.mutate == "unexpected-subject":
+            receipts.append({**receipts[0], "id": "M99"})
         res = check_manifest(PROOF_MANIFEST_PATH, receipts)
     elif args.cmd == "refine-check":
         hist = canonical_valid_history()

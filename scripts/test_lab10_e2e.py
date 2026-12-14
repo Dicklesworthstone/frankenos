@@ -46,9 +46,11 @@ FROZEN_CASES: tuple[tuple[str, list[str], int], ...] = (
     ("fos-9me-m1-clean", ["m1-check", "--mutant", "none"], 0),
     ("fos-9me-m1-premature-close-mutant", ["m1-check", "--mutant", "premature-close"], 1),
     ("fos-9me-m1-duplicate-settle-mutant", ["m1-check", "--mutant", "duplicate-settle"], 1),
+    ("fos-9me-m1-close-with-guest-mutant", ["m1-check", "--mutant", "close-with-guest"], 1),
     ("fos-eo8-m2-clean", ["m2-check", "--mutant", "none"], 0),
     ("fos-eo8-m2-amplify-on-transfer-mutant", ["m2-check", "--mutant", "amplify-on-transfer"], 1),
     ("fos-eo8-m2-accept-stale-gen-mutant", ["m2-check", "--mutant", "accept-stale-gen"], 1),
+    ("fos-eo8-m2-accept-revoked-object-mutant", ["m2-check", "--mutant", "accept-revoked-object"], 1),
     ("fos-lkr-wm-release-acquire-clean", ["weak-memory-check", "--ordering", "release-acquire"], 0),
     ("fos-lkr-wm-release-relaxed-stale-witness", ["weak-memory-check", "--ordering", "release-relaxed"], 1),
     ("fos-wa8-manifest-valid", ["manifest-check", "--mutate", "none"], 0),
@@ -57,6 +59,8 @@ FROZEN_CASES: tuple[tuple[str, list[str], int], ...] = (
     ("fos-wa8-manifest-wrong-owner", ["manifest-check", "--mutate", "wrong-owner"], 1),
     ("fos-wa8-manifest-stale-input", ["manifest-check", "--mutate", "stale-input"], 1),
     ("fos-wa8-manifest-stale-tool", ["manifest-check", "--mutate", "stale-tool"], 1),
+    ("fos-wa8-manifest-wrong-input-path", ["manifest-check", "--mutate", "wrong-input-path"], 1),
+    ("fos-wa8-manifest-unexpected-subject", ["manifest-check", "--mutate", "unexpected-subject"], 1),
     ("fos-czq-refine-valid-history", ["refine-check", "--case", "valid"], 0),
     ("fos-czq-refine-empty-rejected", ["refine-check", "--case", "empty"], 1),
     ("fos-czq-refine-drop-required-rejected", ["refine-check", "--case", "drop-required"], 1),
@@ -102,7 +106,7 @@ def reconcile_events(
     failed_cases = [
         str(e.get("case", ""))
         for e in events
-        if e.get("first_divergence") is not None or e.get("leaked_canary") is True
+        if e.get("first_divergence") is not None or e.get("leaked_canary") is not False
     ]
     passed_cases = [
         str(e.get("case", ""))
@@ -123,6 +127,8 @@ def reconcile_events(
         errors.append(f"missing cases: {missing_cases}")
     if failed_cases:
         errors.append(f"failed cases: {failed_cases}")
+    if len(passed_cases) != len(expected_cases) and not errors:
+        errors.append(f"passed count {len(passed_cases)} != expected {len(expected_cases)}")
     return {
         "ok": not errors,
         "expected": len(expected_cases),
@@ -144,6 +150,7 @@ def validate_case(case_id: str, payload: dict[str, object]) -> str | None:
             and int(p["states_explored"]) > 10
             and int(p.get("closed_states_reached", 0)) > 0
             and int(p.get("forced_finalize_reached", 0)) > 0
+            and int(p.get("guests_exercised", 0)) > 0
         ),
         "fos-9me-m1-premature-close-mutant": lambda p: (
             p.get("status") == "failed"
@@ -156,11 +163,19 @@ def validate_case(case_id: str, payload: dict[str, object]) -> str | None:
             and "InvObligationLinearity" in str(p.get("violated_invariant", ""))
             and bool(p.get("minimized_trace"))
         ),
+        "fos-9me-m1-close-with-guest-mutant": lambda p: (
+            p.get("status") == "failed"
+            and "InvQuiescenceAtClose" in str(p.get("violated_invariant", ""))
+            and p.get("first_bad_transition") == "CloseRegion(1)"
+            and bool(p.get("minimized_trace"))
+        ),
         "fos-eo8-m2-clean": lambda p: (
             p.get("status") == "passed"
             and int(p.get("transfers_explored", 0)) > 0
             and int(p.get("slot_reuses_explored", 0)) > 0
             and int(p.get("tier2_revocations_explored", 0)) > 0
+            and int(p.get("stale_probes_refused", 0)) > 0
+            and int(p.get("revoked_probes_refused", 0)) > 0
         ),
         "fos-eo8-m2-amplify-on-transfer-mutant": lambda p: (
             p.get("status") == "failed"
@@ -170,6 +185,12 @@ def validate_case(case_id: str, payload: dict[str, object]) -> str | None:
         "fos-eo8-m2-accept-stale-gen-mutant": lambda p: (
             p.get("status") == "failed"
             and "InvNoStaleOrRevokedAccess" in str(p.get("violated_invariant", ""))
+            and bool(p.get("minimized_trace"))
+        ),
+        "fos-eo8-m2-accept-revoked-object-mutant": lambda p: (
+            p.get("status") == "failed"
+            and "InvNoStaleOrRevokedAccess" in str(p.get("violated_invariant", ""))
+            and "Access_MUTANT_REVOKED" in str(p.get("first_bad_transition", ""))
             and bool(p.get("minimized_trace"))
         ),
         "fos-lkr-wm-release-acquire-clean": lambda p: (
@@ -209,6 +230,14 @@ def validate_case(case_id: str, payload: dict[str, object]) -> str | None:
         "fos-wa8-manifest-stale-tool": lambda p: (
             isinstance(p.get("first_mismatch"), dict)
             and p["first_mismatch"].get("code") == "StaleToolDigest"
+        ),
+        "fos-wa8-manifest-wrong-input-path": lambda p: (
+            isinstance(p.get("first_mismatch"), dict)
+            and p["first_mismatch"].get("code") == "WrongModelInputPath"
+        ),
+        "fos-wa8-manifest-unexpected-subject": lambda p: (
+            isinstance(p.get("first_mismatch"), dict)
+            and p["first_mismatch"].get("code") == "UnexpectedSubject"
         ),
         "fos-czq-refine-valid-history": lambda p: (
             p.get("status") == "passed"
@@ -413,6 +442,24 @@ class Lab10UnitTests(unittest.TestCase):
         no_abort = [e for e in lab10.canonical_valid_history() if e["kind"] != "AbortObligation"]
         self.assertEqual(lab10.check_refinement(no_abort)["error_code"], "PrematureClose")
 
+        # Non-monotone step numbers and malformed missing-key events must fail closed.
+        bad_step = [
+            {"step": 5, "kind": "CarveChild"},
+            {"step": 2, "kind": "RequestCancel"},
+        ]
+        self.assertEqual(lab10.check_refinement(bad_step)["error_code"], "NonMonotoneStep")
+        malformed = [
+            {"step": 1, "kind": "CarveChild"},
+            {"step": 2, "kind": "ReserveObligation"},  # missing ticket
+        ]
+        self.assertEqual(lab10.check_refinement(malformed)["error_code"], "MalformedHistoryEvent")
+        # Post-close use of a region-1 handle must fail (CloseRegion fences region-1 entries).
+        post_close_dup = [
+            *lab10.canonical_valid_history(),
+            {"step": 15, "kind": "DuplicateHandle", "src_slot": 0, "dst_slot": 3, "gen": 1, "rights": 1},
+        ]
+        self.assertEqual(lab10.check_refinement(post_close_dup)["error_code"], "InvalidSourceHandle")
+
     def test_fos_gsp_reconciler_rejects_missing_duplicate_and_foreign_rows(self) -> None:
         expected = ["a", "b"]
         good = [
@@ -424,6 +471,9 @@ class Lab10UnitTests(unittest.TestCase):
         self.assertFalse(reconcile_events([*good, good[0]], expected, "r1")["ok"])
         foreign = [good[0], {**good[1], "run": "r-foreign"}]
         self.assertFalse(reconcile_events(foreign, expected, "r1")["ok"])
+        # Omitted leaked_canary (None) must fail closed, never pass!
+        missing_canary = [good[0], {"run": "r1", "case": "b", "first_divergence": None}]
+        self.assertFalse(reconcile_events(missing_canary, expected, "r1")["ok"])
 
     def test_full_external_lane_exits_2_when_tlc_or_genmc_unrun(self) -> None:
         proc = subprocess.run(
