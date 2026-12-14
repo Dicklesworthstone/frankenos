@@ -11,25 +11,87 @@ fn frm11_e2e_harness_passes_controls() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let bin = env!("CARGO_BIN_EXE_fos-frm11");
 
-    // In cargo test (e.g. on Linux RCH workers without local miri), run the deterministic
-    // 9 CLI cases unless `cargo miri` is installed; `scripts/test_frm11_e2e.py` automatically
-    // detects `cargo miri` and adds the 4 live Miri controls (13/13) whenever Miri is present!
+    // 1. Run the explicit `cli-controls` scope (9 deterministic CLI/bounded/Kani-pin/SIMD controls).
+    //    This verifies the CLI surface without claiming full FRM.11 live-Miri/Kani qualification.
     let output = Command::new("python3")
-        .args(["-IB", "scripts/test_frm11_e2e.py", "--bin"])
+        .args([
+            "-IB",
+            "scripts/test_frm11_e2e.py",
+            "--lane",
+            "cli-controls",
+            "--bin",
+        ])
         .arg(bin)
         .current_dir(&root)
         .output()
-        .expect("launch FRM.11 E2E harness");
+        .expect("launch FRM.11 CLI controls harness");
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         output.status.success(),
-        "FRM.11 E2E harness failed (exit {:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        "FRM.11 cli-controls harness failed (exit {:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
         output.status.code()
     );
     assert!(
-        stdout.contains("\"status\": \"passed\"") && stdout.contains("\"cases_failed\": 0"),
-        "FRM.11 E2E summary did not report clean pass:\n{stdout}"
+        stdout.contains("\"status\": \"passed\"")
+            && stdout.contains("\"cases_passed\": 9")
+            && stdout.contains("\"cases_failed\": 0")
+            && stdout.contains("\"qualifies_frm11\": false"),
+        "FRM.11 cli-controls summary did not report honest scoped pass:\n{stdout}"
+    );
+
+    // 2. C5 three-state negative control: default `full` lane with live Miri/Kani unrun MUST
+    //    return exit 2 (`did-not-run`), NEVER exit 0!
+    let full_unrun = Command::new("python3")
+        .args([
+            "-IB",
+            "scripts/test_frm11_e2e.py",
+            "--skip-live-miri",
+            "--bin",
+        ])
+        .arg(bin)
+        .current_dir(&root)
+        .output()
+        .expect("launch FRM.11 full did-not-run control");
+    let full_out = String::from_utf8_lossy(&full_unrun.stdout);
+    assert_eq!(
+        full_unrun.status.code(),
+        Some(2),
+        "FRM.11 full lane with unrun Miri/Kani must exit 2 (did-not-run), got {:?}:\n{full_out}",
+        full_unrun.status.code()
+    );
+    assert!(
+        full_out.contains("\"status\": \"did-not-run\"")
+            && full_out.contains("\"live_miri\"")
+            && full_out.contains("\"live_kani\"")
+            && full_out.contains("\"qualifies_frm11\": false"),
+        "FRM.11 full did-not-run control missing expected fields:\n{full_out}"
+    );
+
+    // 3. C5 three-state negative control: `--lane miri` with Miri unrun MUST exit 2 (`did-not-run`)!
+    let miri_unrun = Command::new("python3")
+        .args([
+            "-IB",
+            "scripts/test_frm11_e2e.py",
+            "--lane",
+            "miri",
+            "--skip-live-miri",
+            "--bin",
+        ])
+        .arg(bin)
+        .current_dir(&root)
+        .output()
+        .expect("launch FRM.11 miri did-not-run control");
+    let miri_out = String::from_utf8_lossy(&miri_unrun.stdout);
+    assert_eq!(
+        miri_unrun.status.code(),
+        Some(2),
+        "FRM.11 miri lane with unrun Miri must exit 2 (did-not-run), got {:?}:\n{miri_out}",
+        miri_unrun.status.code()
+    );
+    assert!(
+        miri_out.contains("\"status\": \"did-not-run\"") && miri_out.contains("\"live_miri\""),
+        "FRM.11 miri did-not-run control missing expected fields:\n{miri_out}"
     );
 }

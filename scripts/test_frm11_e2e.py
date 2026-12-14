@@ -129,7 +129,12 @@ def write_scratch_miri_fixture(parent: Path, name: str, test_body: str) -> Path:
     return crate_dir / "Cargo.toml"
 
 
-def run_suite(bin_path: Path, events_path: Path | None, skip_live_miri: bool) -> int:
+def run_suite(
+    bin_path: Path,
+    events_path: Path | None,
+    skip_live_miri: bool,
+    lane: str = "full",
+) -> int:
     if not bin_path.is_file():
         print(
             json.dumps(
@@ -331,9 +336,9 @@ def run_suite(bin_path: Path, events_path: Path | None, skip_live_miri: bool) ->
         ),
     )
 
-    # 10-12. LIVE MIRI CONTROLS (`fos-m69`): run real `cargo miri test` when available on host!
+    # 10-13. LIVE MIRI CONTROLS (`fos-m69`): run real `cargo miri test` unless lane is `cli-controls`.
     miri_available = False
-    if not skip_live_miri:
+    if lane != "cli-controls" and not skip_live_miri:
         probe = subprocess.run(
             ["cargo", "miri", "--version"],
             cwd=str(ROOT),
@@ -479,6 +484,23 @@ def run_suite(bin_path: Path, events_path: Path | None, skip_live_miri: bool) ->
     kani_bin = shutil.which("cargo-kani") or shutil.which("kani")
     live_kani_status = "did-not-run"
 
+    # C5 strict three-state verdict: the exit code IS the verdict (0=passed, 1=failed, 2=did-not-run).
+    missing_lanes: list[str] = []
+    if lane in ("full", "miri") and live_miri_status == "did-not-run":
+        missing_lanes.append("live_miri")
+    if lane == "full" and live_kani_status == "did-not-run":
+        missing_lanes.append("live_kani")
+
+    if failures:
+        overall_status = "failed"
+        exit_code = 1
+    elif missing_lanes:
+        overall_status = "did-not-run"
+        exit_code = 2
+    else:
+        overall_status = "passed"
+        exit_code = 0
+
     out_events = events_path or (scratch / "events.jsonl")
     out_events.parent.mkdir(parents=True, exist_ok=True)
     with out_events.open("w", encoding="utf-8") as fh:
@@ -488,18 +510,22 @@ def run_suite(bin_path: Path, events_path: Path | None, skip_live_miri: bool) ->
     summary = {
         "run": run_id,
         "tree": tree,
-        "status": "passed" if not failures else "failed",
+        "lane": lane,
+        "status": overall_status,
+        "qualifies_frm11": lane == "full" and exit_code == 0,
+        "qualifies_miri_lane": lane in ("full", "miri") and live_miri_status == "passed" and not failures,
         "cases_total": len(events),
         "cases_passed": len(events) - len(failures),
         "cases_failed": len(failures),
         "live_miri_lane": live_miri_status,
         "live_kani_solver_lane": live_kani_status,
         "kani_binary_detected": bool(kani_bin),
+        "missing_lanes": missing_lanes,
         "events_path": str(out_events),
         "failures": failures,
     }
     print(json.dumps(summary, indent=2, sort_keys=True))
-    return 0 if not failures else 1
+    return exit_code
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -517,12 +543,18 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional JSONL events output path",
     )
     parser.add_argument(
+        "--lane",
+        choices=("full", "miri", "cli-controls"),
+        default="full",
+        help="Execution scope: full (requires live Miri+Kani, exit 2 if unrun), miri (requires live Miri), or cli-controls (9 deterministic CLI/bounded/SIMD controls only; never certifies FRM.11)",
+    )
+    parser.add_argument(
         "--skip-live-miri",
         action="store_true",
-        help="Skip live cargo miri invocations (for hosts without miri component)",
+        help="Skip live cargo miri invocations (causes full/miri lanes to exit 2 did-not-run)",
     )
     args = parser.parse_args(argv)
-    return run_suite(args.bin, args.events, args.skip_live_miri)
+    return run_suite(args.bin, args.events, args.skip_live_miri, args.lane)
 
 
 if __name__ == "__main__":
