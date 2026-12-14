@@ -295,11 +295,11 @@ fn run_chacha20poly1305(args: &[String]) -> ExitCode {
         eprintln!("fos-kernel-crypto status=unavailable reason=InvalidHexInput");
         return ExitCode::from(2);
     };
-    let (Ok(key), Ok(nonce), Ok(exp_tag)): (
-        Result<[u8; 32], _>,
-        Result<[u8; 12], _>,
-        Result<[u8; 16], _>,
-    ) = (key_v.try_into(), nonce_v.try_into(), tag_v.try_into()) else {
+    let (Ok(key), Ok(nonce), Ok(exp_tag)) = (
+        <[u8; 32]>::try_from(key_v),
+        <[u8; 12]>::try_from(nonce_v),
+        <[u8; 16]>::try_from(tag_v),
+    ) else {
         eprintln!("fos-kernel-crypto status=unavailable reason=InvalidKeyOrTagLength");
         return ExitCode::from(2);
     };
@@ -423,11 +423,11 @@ fn run_hpke(args: &[String]) -> ExitCode {
         eprintln!("fos-kernel-crypto status=unavailable reason=InvalidHexInput");
         return ExitCode::from(2);
     };
-    let (Ok(sk_r), Ok(pk_r), Ok(exp_enc)): (
-        Result<[u8; 32], _>,
-        Result<[u8; 32], _>,
-        Result<[u8; 32], _>,
-    ) = (skr_v.try_into(), pkr_v.try_into(), enc_v.try_into()) else {
+    let (Ok(sk_r), Ok(pk_r), Ok(exp_enc)) = (
+        <[u8; 32]>::try_from(skr_v),
+        <[u8; 32]>::try_from(pkr_v),
+        <[u8; 32]>::try_from(enc_v),
+    ) else {
         eprintln!("fos-kernel-crypto status=unavailable reason=InvalidKeyLength");
         return ExitCode::from(2);
     };
