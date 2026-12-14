@@ -26,6 +26,7 @@ pub mod hw;
 pub struct HandoffConfig<'a> {
     pub attempt: &'a str,
     pub requested_granule: u32,
+    pub probe_unmapped_vectors: bool,
     pub firmware_seed: Option<[u8; 32]>,
     pub acpi_rsdp: u64,
     pub dtb_ptr: u64,

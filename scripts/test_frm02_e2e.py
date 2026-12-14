@@ -15,8 +15,10 @@ Strict Doctrine C5 three-state verdict contract:
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -29,9 +31,17 @@ import uuid
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
+import check_frm01 as frm01  # noqa: E402
 import check_lab06 as lab06  # noqa: E402
 
 DEFAULT_EFI = ROOT / "target" / "x86_64-unknown-uefi" / "release" / "fos-boot.efi"
+EXPECTED = (
+    "fos-64e-721-clean-boot-rdrand", "fos-64e-masked-smap-refused", "fos-64e-masked-nx-refused",
+    "fos-64e-no-entropy-refused", "fos-64e-efi-virtio-rng-without-rdrand",
+    "fos-how-clean-repeat-fresh-attempt", "fos-64e-truncated-boot-info", "fos-n2tl3-usable-overlaps-kernel",
+    "fos-721-judge-rejects-dropped-trap", "fos-721-judge-rejects-stale-attempt",
+    "fos-721-judge-rejects-silent-exit",
+)
 
 
 def safe_scratch_base() -> Path:
@@ -51,14 +61,32 @@ def safe_scratch_base() -> Path:
 
 
 def current_git_tree() -> str:
+    # check.sh runs in a git-archive export. The parent verifies all exported
+    # files against the worker receipt independently of this correlation tag.
+    if not (ROOT / ".git").exists() and os.environ.get("FOS_FRAME_RUN"):
+        return os.environ.get("FOS_SOURCE_TREE", "unbound")
+    # The EFI is a separate input identified by its full digest. Only
+    # attribute the runner and its sources to a matching index snapshot.
     proc = subprocess.run(
-        ["git", "-C", str(ROOT), "rev-parse", "HEAD^{tree}"],
+        ["git", "-C", str(ROOT), "write-tree"],
         capture_output=True,
         text=True,
         check=False,
         timeout=15,
     )
-    return proc.stdout.strip()[:12] if proc.returncode == 0 else "unbound"
+    if proc.returncode:
+        return "unbound"
+    tree = proc.stdout.strip()
+    paths = ["crates/frame", "scripts/check_lab06.py", "scripts/check_frm01.py",
+             "scripts/test_frm02_e2e.py", "scripts/test_frm03_e2e.py"]
+    matches = subprocess.run(["git", "-C", str(ROOT), "diff", "--quiet", tree, "--", *paths],
+                             capture_output=True, timeout=15)
+    return tree if matches.returncode == 0 else "unbound"
+
+
+def suite_run(prefix: str) -> str:
+    landing = os.environ.get("FOS_FRAME_RUN")
+    return prefix + "-" + (uuid.UUID(landing).hex if landing else uuid.uuid4().hex[:8])
 
 
 def build_fat16_esp_image(
@@ -66,6 +94,7 @@ def build_fat16_esp_image(
     efi_bytes: bytes,
     efi_filename_83: bytes,
     boot_cfg_bytes: bytes,
+    boot_info: bytes | None = None,
 ) -> Path:
     """Create a 4 MiB MBR + FAT16 EFI System Partition disk image in pure Python."""
     assert len(efi_filename_83) == 11, "8.3 filename must be 11 ASCII bytes"
@@ -166,6 +195,9 @@ def build_fat16_esp_image(
 
     efi_file_c = alloc_chain(efi_bytes)
     cfg_file_c = alloc_chain(boot_cfg_bytes)
+    info_entry = b""
+    if boot_info is not None:
+        info_entry = dir_entry(b"BOOTINFOBIN", 0x20, alloc_chain(boot_info), len(boot_info))
 
     def write_cluster(c: int, data: bytes) -> None:
         lba = part_start_lba + data_start_rel + (c - 2)
@@ -197,6 +229,7 @@ def build_fat16_esp_image(
         dir_entry(b".          ", 0x10, fos_dir_c, 0)
         + dir_entry(b"..         ", 0x10, efi_dir_c, 0)
         + dir_entry(b"BOOT    CFG", 0x20, cfg_file_c, len(boot_cfg_bytes))
+        + info_entry
     )
     write_cluster(fos_dir_c, fos_dir)
 
@@ -206,11 +239,14 @@ def build_fat16_esp_image(
         f_off = (part_start_lba + rsvd_sectors + copy_idx * fat_sectors) * sector_size
         img[f_off : f_off + len(fat_bytes)] = fat_bytes
 
-    dest.write_bytes(img)
+    with dest.open("xb") as f:
+        f.write(img)
     return dest
 
 
-def run_qemu_x86_case(
+def run_qemu_case(
+    arch: str,
+    machine: str,
     qemu_bin: str,
     firmware_path: str,
     img_path: Path,
@@ -219,10 +255,14 @@ def run_qemu_x86_case(
     attempt: str,
     timeout_s: float = 20.0,
 ) -> dict[str, object]:
+    if not math.isfinite(timeout_s) or timeout_s <= 0:
+        raise ValueError("expected a positive finite timeout")
+    if any(ch in str(img_path) for ch in ",\n\r"):
+        raise ValueError("invalid QEMU drive filename")
     argv = [
         qemu_bin,
         "-machine",
-        "q35",
+        machine,
         "-cpu",
         cpu_arg,
         "-m",
@@ -233,6 +273,8 @@ def run_qemu_x86_case(
         "-monitor",
         "none",
         "-no-reboot",
+        "-nic",
+        "none",
         "-drive",
         f"if=pflash,format=raw,readonly=on,file={firmware_path}",
         "-drive",
@@ -257,10 +299,14 @@ def run_qemu_x86_case(
         raw_out = raw_bytes.decode("utf-8", errors="replace")
         rc = None
     elapsed_ms = int((time.monotonic() - t0) * 1000)
-    clean_out = lab06.ANSI_CSI_RE.sub("", raw_out).replace("\r\n", "\n").replace("\r", "\n")
-    marker_lines = [ln.strip() for ln in clean_out.splitlines() if ln.strip().startswith("FOS_BOOT:")]
-    judged = lab06.parse_and_judge_markers("\n".join(marker_lines), "x86_64", attempt)
+    clean_out = lab06.ANSI_CSI_RE.sub("", raw_out)
+    # Judge the original framing, before filtering firmware noise for the log.
+    judged = lab06.parse_and_judge_markers(clean_out, arch, attempt, frame_profile=True,
+                                           gicv2_compat=arch == "aarch64" and machine == "virt")
+    marker_lines = [ln.removesuffix("\r").strip(" \t") for ln in clean_out.split("\n")
+                    if ln.lstrip(" \t").startswith("FOS_BOOT:")]
     return {
+        "argv": argv,
         "timed_out": timed_out,
         "returncode": rc,
         "elapsed_ms": elapsed_ms,
@@ -269,19 +315,126 @@ def run_qemu_x86_case(
     }
 
 
+def case_divergence(res: dict, arch: str, attempt: str, mode: str, required: tuple[str, ...]) -> str | None:
+    if res["timed_out"]:
+        return "guest shutdown timed out"
+    if res["returncode"] != 0:
+        return f"QEMU exit {res['returncode']}"
+    judged = res["judged"]
+    lines = res["marker_lines"]
+    if judged["stages_passed"] and "bootinfo_validated=1" not in lines[0].split(" "):
+        return "loader did not validate the BootInfo fixture"
+    if mode == "pass":
+        if judged["verdict"] != "passed":
+            return f"{judged['error_code']} at line {judged['first_bad_line']}"
+        for token in required:
+            # General Frame observations were checked at their own stages.
+            # These additional case-specific constraints belong to handoff.
+            if token.startswith(("desc=", "entropy_sources=")):
+                present = token in lines[1].split(" ")
+            else:
+                present = any(token in line.split(" ") for line in lines)
+            if not present:
+                return f"missing {token}"
+        return None
+    if mode != "refuse" or len(required) != 3:
+        return "invalid expectation"
+    prefix, reason, verdict = required
+    stage = prefix.removeprefix("FOS_BOOT:")
+    previous = list(lab06.REQUIRED_STAGES[:lab06.REQUIRED_STAGES.index(stage)])
+    expected = f"{prefix} arch={arch} attempt={attempt} {reason} fail"
+    if (verdict != "fail" or judged["error_code"] != "BootStageFailed"
+            or judged["stages_passed"] != previous or len(lines) != len(previous) + 1
+            or lines[-1] != expected):
+        return f"expected only {previous} followed by {expected}, got {judged['error_code']}"
+    return None
+
+
+def reconcile(expected: tuple[str, ...], events: list[dict], run: str, tree: str) -> dict:
+    """Require exactly one ordered terminal observation for each frozen case."""
+    counts = Counter(ev["case"] for ev in events)
+    missing = [cid for cid in expected if not counts[cid]]
+    errors = []
+    if not expected or len(set(expected)) != len(expected):
+        errors.append("empty or duplicate case roster")
+    if [ev["case"] for ev in events] != list(expected):
+        errors.append("missing, reordered, duplicate or foreign case")
+    if tree == "unbound":
+        errors.append("runner source tree is unbound")
+    passed = 0
+    for step, ev in enumerate(events, 1):
+        cid = ev["case"]
+        if ((ev["run"], ev["tree"], ev["step"]) != (run, tree, step) or counts[cid] != 1
+                or cid not in expected or not ev["attempt"].endswith("-" + run)):
+            errors.append(f"unexpected event {step} for {cid}")
+        elif ev["first_divergence"] is not None:
+            errors.append(f"{cid}: {ev['first_divergence']}")
+        elif ev["judged_verdict"] != ("passed" if ev.get("mode") == "pass" else "failed"):
+            errors.append(f"unexpected terminal verdict for {cid}")
+        elif "mode" not in ev and ev["error_code"] != ev["expected"]:
+            errors.append(f"wrong negative control for {cid}")
+        else:
+            passed += 1
+    return dict(cases_total=len(expected), cases_passed=passed, cases_failed=len(expected) - passed - len(missing),
+                cases_unrun=len(missing), missing=missing, failures=errors)
+
+
+def finish_suite(path: Path, events: list[dict], expected: tuple[str, ...], run: str, tree: str,
+                 arch: str, clean_id: str, markers: list[str], omitted: str) -> dict:
+    """Mutate only the accepted capture. Keep replay controls distinct from guest boots."""
+    for event in events:
+        event["embedding"] = "Native"
+    controls = (
+        (clean_id, [line for line in markers if not line.startswith(f"FOS_BOOT:{omitted} ")], "StageOutOfOrder"),
+        ("foreign-" + run, markers, "ForeignAttemptMarker"),
+        ("silent-" + run, [], "MissingMandatoryStages"),
+    )
+    for cid, (attempt, lines, error) in zip(expected[-3:], controls, strict=True):
+        stream = "\n".join(lines)
+        start = time.monotonic_ns()
+        result = lab06.parse_and_judge_markers(stream, arch, attempt, frame_profile=True)
+        elapsed = (time.monotonic_ns() - start) / 1_000_000
+        matched = result["verdict"] == "failed" and result["error_code"] == error
+        if error != "MissingMandatoryStages" and not markers:
+            matched = False
+        events.append(dict(run=run, tree=tree, step=len(events) + 1, case=cid, arch=arch,
+                           attempt=attempt, embedding="Simulated", expected=error,
+                           marker_lines=lines, fixture_sha256=hashlib.sha256(stream.encode()).hexdigest(),
+                           judged_verdict=result["verdict"], error_code=result["error_code"],
+                           first_bad_line=result["first_bad_line"], elapsed_ms=elapsed,
+                           first_divergence=None if matched else f"expected {error} from captured stream"))
+    encoded = b"".join((json.dumps(ev, sort_keys=True) + "\n").encode() for ev in events)
+    with path.open("xb") as fh:
+        fh.write(encoded)
+    counts = reconcile(expected, events, run, tree)
+    if path.read_bytes() != encoded:
+        counts["failures"].append("saved event log differs from observed results")
+    if current_git_tree() != tree:
+        counts["failures"].append("index snapshot changed during execution")
+    if os.environ.get("FOS_FRAME_RUN"):
+        keys = ("run", "tree", "arch", "case", "step", "attempt", "machine", "cpu",
+                "efi_sha256", "image_sha256", "returncode", "marker_lines", "embedding")
+        for event in events:
+            if event["embedding"] == "Native":
+                print("row=frame " + json.dumps({k: event[k] for k in keys}, sort_keys=True))
+    return counts
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="FRM.02 live QEMU x86_64 E2E harness (fos-2u1kb).")
     parser.add_argument("--efi", type=Path, default=DEFAULT_EFI)
     parser.add_argument("--timeout", type=float, default=20.0)
     args = parser.parse_args()
 
-    run_id = f"frm02-{uuid.uuid4().hex[:8]}"
+    run_id = suite_run("frm02")
     tree = current_git_tree()
     qemu_bin = shutil.which("qemu-system-x86_64")
     firmware_path = lab06.find_edk2_firmware("x86_64")
 
-    if qemu_bin is None or firmware_path is None or not args.efi.is_file():
+    if qemu_bin is None or firmware_path is None or not args.efi.is_file() or tree == "unbound":
         missing = []
+        if tree == "unbound":
+            missing.append("matching index snapshot for Frame and scripts")
         if qemu_bin is None:
             missing.append("qemu-system-x86_64")
         if firmware_path is None:
@@ -294,6 +447,8 @@ def main() -> int:
                     "run": run_id,
                     "tree": tree,
                     "status": "did-not-run",
+                    "cases_total": len(EXPECTED), "cases_passed": 0, "cases_failed": 0,
+                    "cases_unrun": len(EXPECTED), "missing": EXPECTED,
                     "evidence_class": "Native",
                     "qualifies_frm02_qemu_x86_64": False,
                     "missing_prerequisites": missing,
@@ -343,7 +498,7 @@ def main() -> int:
             "frm02-no-rng",
             "qemu64,+smep,+smap,+x2apic,-rdrand,-rdseed",
             [],
-            "attempt=frm02-no-rng\n",
+            "attempt=frm02-no-rng\ndisable_fw_rng=1\ndisable_hw_rng=1\n",
             "refuse",
             ("FOS_BOOT:handoff", "reason=no_entropy_source", "fail"),
         ),
@@ -363,52 +518,56 @@ def main() -> int:
             [],
             "attempt=frm02-repeat-2\n",
             "pass",
-            ("attempt=frm02-repeat-2", "bp_count=1", "pf_count=1"),
+            (f"attempt=frm02-repeat-2-{run_id}", "bp_count=1", "pf_count=1"),
+        ),
+        (
+            "fos-64e-truncated-boot-info",
+            "frm02-bad-info",
+            "qemu64,+smep,+smap,+x2apic,+rdrand",
+            [],
+            "attempt=frm02-bad-info\n",
+            "refuse",
+            ("FOS_BOOT:loader", "reason=invalid_boot_info_probe", "fail"),
+        ),
+        (
+            "fos-n2tl3-usable-overlaps-kernel", "frm02-overlap",
+            "qemu64,+smep,+smap,+x2apic,+rdrand", [], "attempt=frm02-overlap\n",
+            "refuse", ("FOS_BOOT:loader", "reason=extent_overlap", "fail"),
         ),
     ]
 
     events: list[dict[str, object]] = []
-    failures: list[str] = []
     clean_markers_for_corrupt_check: list[str] = []
+    info = frm01.make_valid_boot_info("x86_64")
+    wire = frm01.encode_boot_info(info)
+    frm01.decode_and_validate_boot_info(wire)
+    overlap = tuple(e._replace(base=info.kernel_base) if e.kind == frm01.KIND_USABLE else e
+                    for e in info.extents)
+    bad_wires = {
+        "fos-64e-truncated-boot-info": wire[:-1],
+        "fos-n2tl3-usable-overlaps-kernel": frm01.encode_boot_info(info._replace(extents=overlap)),
+    }
 
     for step, (cid, attempt, cpu_arg, extra_args, cfg_text, mode, req_tokens) in enumerate(cases, 1):
+        cfg_text = cfg_text.replace(f"attempt={attempt}\n", f"attempt={attempt}-{run_id}\n", 1)
+        attempt += "-" + run_id
         img = build_fat16_esp_image(
             scratch / f"{cid}.img",
             efi_bytes,
             b"BOOTX64 EFI",
-            cfg_text.encode("utf-8"),
+            (cfg_text + "probe_boot_info=1\n").encode("utf-8"),
+            bad_wires.get(cid, wire),
         )
-        res = run_qemu_x86_case(
-            qemu_bin, firmware_path, img, cpu_arg, extra_args, attempt, timeout_s=args.timeout
+        res = run_qemu_case(
+            "x86_64", "q35", qemu_bin, firmware_path, img, cpu_arg, extra_args, attempt, timeout_s=args.timeout
         )
         markers: list[str] = res["marker_lines"]  # type: ignore[assignment]
-        joined = "\n".join(markers)
         judged: dict[str, object] = res["judged"]  # type: ignore[assignment]
-        div: str | None = None
-        if res["timed_out"]:
-            div = f"guest hung past {args.timeout}s (markers={markers})"
-        elif mode == "pass":
-            if judged.get("verdict") != "passed":
-                div = f"expected LAB.06 pass, got {judged} (markers={markers})"
-            else:
-                for tok in req_tokens:
-                    if tok not in joined:
-                        div = f"missing required marker token {tok!r} in {markers}"
-                        break
-            if cid == "fos-64e-721-clean-boot-rdrand" and div is None:
-                clean_markers_for_corrupt_check = list(markers)
-        else:
-            if judged.get("verdict") == "passed":
-                div = f"refusal case unexpectedly passed LAB.06 judge (markers={markers})"
-            elif any("FOS_BOOT:ready" in m for m in markers):
-                div = f"refusal case emitted ready marker (markers={markers})"
-            else:
-                for tok in req_tokens:
-                    if tok not in joined:
-                        div = f"missing refusal token {tok!r} in {markers}"
-                        break
-        if div is not None:
-            failures.append(f"{cid}: {div}")
+        div = case_divergence(res, "x86_64", attempt, mode, req_tokens)
+        if mode == "pass" and div is None and "bootinfo_bytes=296" not in markers[2].split(" "):
+            div = "expected all 296 BootInfo fixture bytes preserved at mmu"
+        if cid == "fos-64e-721-clean-boot-rdrand" and div is None:
+            clean_markers_for_corrupt_check = list(markers)
         events.append(
             {
                 "run": run_id,
@@ -417,101 +576,24 @@ def main() -> int:
                 "tree": tree,
                 "arch": "x86_64",
                 "cpu": cpu_arg,
+                "machine": "q35",
                 "attempt": attempt,
-                "efi_sha256": efi_sha[:16],
+                "efi_sha256": efi_sha,
+                "image_sha256": hashlib.sha256(img.read_bytes()).hexdigest(),
+                "replay_argv": res["argv"], "returncode": res["returncode"],
+                "expected": req_tokens, "error_code": judged.get("error_code"),
                 "mode": mode,
                 "judged_verdict": judged.get("verdict"),
                 "stages_passed": judged.get("stages_passed"),
-                "marker_lines": markers,
+                "marker_lines": markers if div is None else [],
                 "elapsed_ms": res["elapsed_ms"],
                 "first_divergence": div,
             }
         )
 
-    # Step 7: Negative controls on LAB.06 judge (`fos-721`):
-    #   - dropping `trap` from real captured output MUST fail,
-    #   - foreign/repeated old attempt ID MUST fail,
-    #   - silent exit (empty stream) MUST fail.
-    corrupt_stream = "\n".join(
-        m for m in clean_markers_for_corrupt_check if not m.startswith("FOS_BOOT:trap")
-    )
-    corrupt_judged = lab06.parse_and_judge_markers(corrupt_stream, "x86_64", "frm02-clean-1")
-    corrupt_div = (
-        None
-        if (clean_markers_for_corrupt_check and corrupt_judged.get("verdict") == "failed")
-        else f"judge failed to reject dropped trap marker: {corrupt_judged}"
-    )
-    if corrupt_div is not None:
-        failures.append(f"fos-721-judge-rejects-dropped-trap: {corrupt_div}")
-    events.append(
-        {
-            "run": run_id,
-            "step": len(cases) + 1,
-            "case": "fos-721-judge-rejects-dropped-trap",
-            "tree": tree,
-            "arch": "x86_64",
-            "judged_verdict": corrupt_judged.get("verdict"),
-            "error_code": corrupt_judged.get("error_code"),
-            "first_divergence": corrupt_div,
-        }
-    )
-
-    stale_judged = lab06.parse_and_judge_markers(
-        "\n".join(clean_markers_for_corrupt_check), "x86_64", "frm02-fresh-new-attempt"
-    )
-    stale_div = (
-        None
-        if (
-            clean_markers_for_corrupt_check
-            and stale_judged.get("verdict") == "failed"
-            and stale_judged.get("error_code") == "ForeignAttemptMarker"
-        )
-        else f"judge failed to reject stale/foreign attempt stream: {stale_judged}"
-    )
-    if stale_div is not None:
-        failures.append(f"fos-721-judge-rejects-stale-attempt: {stale_div}")
-    events.append(
-        {
-            "run": run_id,
-            "step": len(cases) + 2,
-            "case": "fos-721-judge-rejects-stale-attempt",
-            "tree": tree,
-            "arch": "x86_64",
-            "judged_verdict": stale_judged.get("verdict"),
-            "error_code": stale_judged.get("error_code"),
-            "first_divergence": stale_div,
-        }
-    )
-
-    silent_judged = lab06.parse_and_judge_markers("", "x86_64", "frm02-silent-exit")
-    silent_div = (
-        None
-        if (
-            silent_judged.get("verdict") == "failed"
-            and silent_judged.get("error_code") == "MissingMandatoryStages"
-        )
-        else f"judge failed to reject silent exit stream: {silent_judged}"
-    )
-    if silent_div is not None:
-        failures.append(f"fos-721-judge-rejects-silent-exit: {silent_div}")
-    events.append(
-        {
-            "run": run_id,
-            "step": len(cases) + 3,
-            "case": "fos-721-judge-rejects-silent-exit",
-            "tree": tree,
-            "arch": "x86_64",
-            "judged_verdict": silent_judged.get("verdict"),
-            "error_code": silent_judged.get("error_code"),
-            "first_divergence": silent_div,
-        }
-    )
-
-    with events_path.open("w", encoding="utf-8") as fh:
-        for ev in events:
-            fh.write(json.dumps(ev, sort_keys=True) + "\n")
-
-    passed = len(events) - len(failures)
+    counts = finish_suite(events_path, events, EXPECTED, run_id, tree, "x86_64",
+                          "frm02-clean-1-" + run_id, clean_markers_for_corrupt_check, "trap")
+    failures = counts["failures"]
     status = "passed" if not failures else "failed"
     summary = {
         "run": run_id,
@@ -523,10 +605,7 @@ def main() -> int:
         "qemu_bin": qemu_bin,
         "status": status,
         "qualifies_frm02_qemu_x86_64": not failures,
-        "cases_total": len(events),
-        "cases_passed": passed,
-        "cases_failed": len(failures),
-        "failures": failures,
+        **counts,
         "events_path": str(events_path),
     }
     print(json.dumps(summary, indent=2, sort_keys=True))

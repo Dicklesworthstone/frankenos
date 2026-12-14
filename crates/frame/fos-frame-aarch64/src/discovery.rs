@@ -57,7 +57,8 @@ impl PlatformResources {
             && self.gicd_base == other.gicd_base
             && self.gic_version != 0
             && self.gic_version == other.gic_version
-            && self.timer_ppi != 0
+            && self.timer_ppi >= 16
+            && self.timer_ppi < 32
             && self.timer_ppi == other.timer_ppi
             && self.psci_hvc == other.psci_hvc
             && ((self.gic_version == 3 && self.gicr_base != 0 && self.gicr_base == other.gicr_base)
@@ -237,11 +238,11 @@ pub fn apply_acpi_table(table: &[u8], out: &mut PlatformResources) -> Result<(),
             //   offset 48: Secure EL1 Timer GSIV
             //   offset 56: Non-Secure EL1 Physical Timer GSIV (CNTP_*, PPI 30 on QEMU virt)
             //   offset 64: Virtual EL1 Timer GSIV (CNTV_*, PPI 27 on QEMU virt)
-            if let Some(gsiv) = read_u32_le(t, 56)
-                && gsiv != 0
-            {
-                out.timer_ppi = gsiv;
+            let gsiv = read_u32_le(t, 56).ok_or(DiscoveryError::Truncated)?;
+            if !(16..32).contains(&gsiv) {
+                return Err(DiscoveryError::MissingEssentialResource);
             }
+            out.timer_ppi = gsiv;
         }
         b"FACP" => {
             // ARM Boot Architecture Flags sit at offset 129 (bit 0 = PSCI_COMPLIANT, bit 1 = PSCI_USE_HVC).
@@ -365,18 +366,14 @@ pub fn parse_dtb(dtb: &[u8]) -> Result<PlatformResources, DiscoveryError> {
         }
         if compatible_contains(c, b"arm,armv8-timer") {
             // 2nd triple in `interrupts` is non-secure EL1 physical timer: (type=1 PPI, nr, flags).
-            if let Some(iv) = irqs
-                && iv.len() >= 24
-                && let Some(kind) = read_u32_be(iv, 12)
-                && let Some(num) = read_u32_be(iv, 16)
-            {
-                res.timer_ppi = if kind == 1 { 16 + num } else { num };
-            } else {
-                res.timer_ppi = 30;
-            }
+            res.timer_ppi = irqs
+                .filter(|iv| iv.len() >= 24 && read_u32_be(iv, 12) == Some(1))
+                .and_then(|iv| read_u32_be(iv, 16))
+                .filter(|&num| num < 16)
+                .map_or(0, |num| 16 + num);
         }
         if (compatible_contains(c, b"arm,psci-0.2") || compatible_contains(c, b"arm,psci-1.0"))
-            && method.is_none_or(|m| compatible_contains(m, b"hvc"))
+            && method.is_some_and(|m| compatible_contains(m, b"hvc"))
         {
             res.psci_hvc = true;
         }
@@ -415,7 +412,9 @@ pub fn parse_dtb(dtb: &[u8]) -> Result<PlatformResources, DiscoveryError> {
                 node_reg = None;
                 node_interrupts = None;
                 node_method = None;
-                depth = depth.saturating_sub(1);
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or(DiscoveryError::UnsupportedStructure)?;
             }
             FDT_PROP => {
                 let prop_len =
@@ -440,7 +439,12 @@ pub fn parse_dtb(dtb: &[u8]) -> Result<PlatformResources, DiscoveryError> {
             }
             FDT_NOP => {}
             FDT_END => {
-                let _ = depth;
+                if depth != 0 {
+                    return Err(DiscoveryError::UnsupportedStructure);
+                }
+                if out.timer_ppi == 0 {
+                    return Err(DiscoveryError::MissingEssentialResource);
+                }
                 return Ok(out);
             }
             _ => return Err(DiscoveryError::UnsupportedStructure),

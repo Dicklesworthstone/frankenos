@@ -184,6 +184,20 @@ fn fos_64e_paging_wx_non_global_canonicality_and_guard_page_unmap() {
     assert_eq!(tables.pt_a.entries[text_idx] & PTE_NO_EXECUTE, 0);
     assert_eq!(validate_leaf_pte(tables.pt_a.entries[rw_idx]), Ok(()));
     assert_ne!(tables.pt_a.entries[rw_idx] & PTE_NO_EXECUTE, 0);
+    let root = 0x000f_f000;
+    assert!(tables.maps_boot_data(root, rw_vaddr, 4097));
+    assert!(tables.maps_boot_data(root, 0x3fff_ffff, 2));
+    assert!(tables.maps_boot_data(root, guard_vaddr - 1, 1));
+    assert!(!tables.maps_boot_data(root, guard_vaddr - 1, 2));
+    assert!(!tables.maps_boot_data(root, text_start, 1));
+    assert!(!tables.maps_boot_data(root, 3 << 30, 1));
+    assert!(!tables.maps_boot_data(root, u64::MAX, 2));
+    assert!(!tables.maps_boot_data(root, rw_vaddr, 0));
+    assert!(!tables.maps_boot_data(root + 4096, rw_vaddr, 1));
+    tables.pt_a.entries[rw_idx] ^= 4096;
+    assert!(!tables.maps_boot_data(root, rw_vaddr, 1));
+    tables.pdpt.entries[1] = 0;
+    assert!(!tables.maps_boot_data(root, 0x3fff_ffff, 2));
 
     // 2 MiB boundary straddle (`.text` in window N, `guard` in window N+1) MUST succeed!
     tables
@@ -198,6 +212,8 @@ fn fos_64e_paging_wx_non_global_canonicality_and_guard_page_unmap() {
             0x0620_6000,
         )
         .unwrap();
+    assert!(tables.maps_boot_data(root, 0x061f_d000, 4096));
+    assert!(!tables.maps_boot_data(root, 0x061f_d000, 4097));
     // Overlapping `.text` and `guard_vaddr` MUST fail closed!
     assert_eq!(
         tables.build_identity_4g(

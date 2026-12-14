@@ -1821,13 +1821,69 @@ class Landing(unittest.TestCase):
             self.assertEqual(calls, [build, lane] if launched else [build])
             self.assertEqual(gate.judge(manifest, report)[gate.LAB02_LANE], gate.MISSING)
 
+    def test_frame_rechecks_guest_identity_and_first_divergence(self):
+        manifest = dict(self.expected, run=str(uuid.uuid4()))
+        loader = "loader slot=0 trial=0 exit_boot_services=1 bootinfo_validated=1"
+        ready = "ready granule=4096 status=brought_up"
+        streams = {
+            "x86_64": (
+                "frm02", "clean-1", "fos-64e-721-clean-boot-rdrand", "q35", "qemu64,+smep,+smap,+x2apic,+rdrand",
+                [loader, "handoff granule=4096 nx=1 smep=1 smap=1 x2apic=1 tsc_deadline=0 invtsc=0 "
+                 "entropy_sources=2 acpi=1 transfer_wiped=1",
+                 "mmu granule=4096 levels=4 wx=enforced smep=1 smap=1 guard=unmapped stack_mapped=1 "
+                 "handoff_mapped=1 bootinfo_bytes=296",
+                 "trap bp_vector=3 bp_count=1 pf_vector=14 pf_count=1 pf_err=0 cr2_matched=1",
+                 "timer source=x2apic_oneshot irqs=1 deferred_while_masked=1 tsc_monotonic=1", ready]),
+            "aarch64": (
+                "frm03", "acpi-max", "fos-typ-hoi-acpi-gicv3-max", "virt,gic-version=3", "max",
+                [loader, "handoff el=1 granule=4096 desc=acpi pan=1 lse=1 gic=3 entropy_sources=2 transfer_wiped=1",
+                 "mmu granule=4096 levels=3 pan=1 wx=enforced wxn=1 guard=unmapped pl011=9000000 "
+                 "gicd=8000000 gicr=80a0000 hvc=1",
+                 "trap vectors_mapped=1 brk_ec=0x3c brk_count=1 abort_ec=0x25 abort_count=1 dfsc=7 far_matched=1",
+                 "timer source=gicv3_generic_timer ppi=30 irqs=1 deferred_while_masked=1", ready]),
+        }
+        rows = {}
+        for arch, (prefix, suffix, case, machine, cpu, stages) in streams.items():
+            run = prefix + "-" + uuid.UUID(manifest["run"]).hex
+            attempt = f"{prefix}-{suffix}-{run}"
+            markers = []
+            for line in stages:
+                stage, fields = line.split(" ", 1)
+                markers.append(f"FOS_BOOT:{stage} arch={arch} attempt={attempt} {fields} ok")
+            row = dict(arch=arch, run=run, tree="a", case=case, step=1, machine=machine, cpu=cpu,
+                       attempt=attempt, marker_lines=markers, embedding="Native", returncode=0,
+                       image_sha256="b" * 64, efi_sha256="c" * 64)
+            rows[arch] = row
+            log = "row=frame " + json.dumps(row)
+            self.assertEqual(gate.frame_row(log, manifest, arch, 1), row)
+            for partial in ("", log):
+                self.assertEqual(gate.frame_verdict(partial, 0, manifest, arch, "c" * 64), gate.MISSING)
+            for bad, digest in ((log, "d" * 64), (log + "\n" + log, "c" * 64)):
+                self.assertEqual(gate.frame_verdict(bad, 0, manifest, arch, digest), gate.FAIL)
+            for field in (dict(tree="old"), dict(step=True), dict(returncode=False), dict(embedding="Simulated")):
+                with self.assertRaises(ValueError):
+                    gate.frame.observation(row | field, manifest, arch, 1)
+        x86, arm = rows.values()
+        with self.assertRaisesRegex(ValueError, "loader identity"):
+            gate.frame.observation(x86 | dict(marker_lines=arm["marker_lines"]), manifest, "x86_64", 1)
+        arm["marker_lines"][3] = arm["marker_lines"][3].replace("acpi-max", "dtb-max")
+        with self.assertRaisesRegex(ValueError, "trap identity"):
+            gate.frame.observation(arm, manifest, "aarch64", 1)
+        line = "row=frame " + json.dumps(arm)
+        safe = gate.record(manifest, "FRM.03 QEMU aarch64", 0, line + "\nprivate path")
+        self.assertEqual(safe["log"], "row=invalid-frame step=1 mismatch=trap identity")
+
     def test_product_rejects_smaller_or_self_approved_inventory(self):
         lanes = gate.subjects(False)
         self.assertEqual({k for k in lanes if lanes[k]["checker"] is None}, {
             "NUC.01/02 differential", "LAB.04 kernel oracles", "LAB.09 fuzz replay",
-            "FRM.02 QEMU x86_64", "FRM.03 QEMU aarch64", "AGT.01 Nerve surfaces",
+            "AGT.01 Nerve surfaces",
             "GOV.04 G0 specifications", "Appendix C G0 checkers",
         })
+        for name, count in (("FRM.02 QEMU x86_64", 8), ("FRM.03 QEMU aarch64", 10)):
+            self.assertEqual(lanes[name]["checker"], "frame")
+            self.assertEqual(lanes[name]["embedding"], "Native")
+            self.assertEqual(len(set(lanes[name]["cases"])), count)
         self.assertEqual(lanes["LAB.02 fresh seeds"]["checker"], "lab02")
         self.assertEqual(lanes["LAB.02 fresh seeds"]["cases"], [f"objects-v1/{i}" for i in range(8)])
         self.assertEqual(lanes["GOV.09 MIR verification"]["checker"], "gov09")

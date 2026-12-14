@@ -1,0 +1,105 @@
+"""Offline GOV.05 expectations for the native Frame guests, independent of their runners."""
+import re
+import uuid
+
+
+LANES = {"FRM.02 QEMU x86_64": "x86_64", "FRM.03 QEMU aarch64": "aarch64"}
+BUILDS = {"efi-" + arch: arch for arch in LANES.values()}
+PREFIX = {"x86_64": "frm02", "aarch64": "frm03"}
+Q35 = "qemu64,+smep,+smap,+x2apic,+rdrand"
+NO_HW_RNG = "qemu64,+smep,+smap,+x2apic,-rdrand,-rdseed"
+VIRT = "virt,gic-version=3"
+# Case, attempt suffix, machine, CPU, expected terminal refusal (otherwise ready).
+CASES = {
+    "x86_64": (
+        ("fos-64e-721-clean-boot-rdrand", "clean-1", "q35", Q35, None),
+        ("fos-64e-masked-smap-refused", "no-smap", "q35",
+         "qemu64,+smep,-smap,+x2apic,+rdrand", ("handoff", "missing=smap")),
+        ("fos-64e-masked-nx-refused", "no-nx", "q35",
+         "qemu64,-nx,+smep,+smap,+x2apic,+rdrand", ("handoff", "missing=nx")),
+        ("fos-64e-no-entropy-refused", "no-rng", "q35", NO_HW_RNG, ("handoff", "reason=no_entropy_source")),
+        ("fos-64e-efi-virtio-rng-without-rdrand", "efi-rng", "q35", NO_HW_RNG, None),
+        ("fos-how-clean-repeat-fresh-attempt", "repeat-2", "q35", Q35, None),
+        ("fos-64e-truncated-boot-info", "bad-info", "q35", Q35, ("loader", "reason=invalid_boot_info_probe")),
+        ("fos-n2tl3-usable-overlaps-kernel", "overlap", "q35", Q35, ("loader", "reason=extent_overlap")),
+    ),
+    "aarch64": (
+        ("fos-typ-hoi-acpi-gicv3-max", "acpi-max", VIRT, "max", None),
+        ("fos-typ-hoi-dtb-gicv3-max", "dtb-max", VIRT + ",acpi=off", "max", None),
+        ("fos-typ-neoverse-n1-efi-rng", "n1-rng", VIRT, "neoverse-n1", None),
+        ("fos-typ-armv80-cortex-a53-refused", "a53-refuse", VIRT, "cortex-a53", ("handoff", "missing=pan")),
+        ("fos-typ-unsupported-granule-refused", "bad-granule", VIRT, "max", ("handoff", "missing=unsupported_granule")),
+        ("fos-typ-no-entropy-refused", "no-rng", VIRT, "neoverse-n1", ("handoff", "reason=no_entropy_source")),
+        ("fos-typ-unmapped-vectors", "bad-vectors", VIRT, "max", ("trap", "reason=vector_mapping_invalid")),
+        ("fos-91l-default-lab06-virt-compat", "default-virt", "virt", "max", None),
+        ("fos-n2tl3-dumpable-transfer", "dumpable", VIRT, "max", ("loader", "reason=unprotected_transfer")),
+        ("fos-n2tl3-foreign-isa", "foreign-isa", VIRT, "max", ("loader", "reason=boot_info_isa")),
+    ),
+}
+
+
+def product(arch):
+    return f"target-frame-{arch}/{arch}-unknown-uefi/release/fos-boot.efi"
+
+
+def script(arch):
+    return f"scripts/test_{PREFIX[arch]}_e2e.py"
+
+
+def stages(arch, machine, cpu):
+    yield "loader", "slot=0 trial=0 exit_boot_services=1 bootinfo_validated=1"
+    if arch == "x86_64":
+        entropy = "1" if cpu == NO_HW_RNG else "[12]"
+        yield "handoff", ("granule=4096 nx=1 smep=1 smap=1 x2apic=1 tsc_deadline=[01] invtsc=[01] "
+                          f"entropy_sources={entropy} acpi=1 transfer_wiped=1")
+        yield "mmu", ("granule=4096 levels=4 wx=enforced smep=1 smap=1 guard=unmapped "
+                      "stack_mapped=1 handoff_mapped=1 bootinfo_bytes=296")
+        yield "trap", "bp_vector=3 bp_count=1 pf_vector=14 pf_count=1 pf_err=0 cr2_matched=1"
+        yield "timer", "source=x2apic_oneshot irqs=1 deferred_while_masked=1 tsc_monotonic=1"
+    else:
+        desc = "dtb" if machine.endswith(",acpi=off") else "acpi"
+        gic, redistributor = (2, "0") if machine == "virt" else (3, "80a0000")
+        entropy = "1" if cpu == "neoverse-n1" else "[12]"
+        yield "handoff", (f"el=1 granule=4096 desc={desc} pan=1 lse=1 gic={gic} "
+                          f"entropy_sources={entropy} transfer_wiped=1")
+        yield "mmu", ("granule=4096 levels=3 pan=1 wx=enforced wxn=1 guard=unmapped "
+                      f"pl011=9000000 gicd=8000000 gicr={redistributor} hvc=1")
+        yield "trap", ("vectors_mapped=1 brk_ec=0x3c brk_count=1 abort_ec=0x25 "
+                       "abort_count=1 dfsc=7 far_matched=1")
+        yield "timer", f"source=gicv{gic}_generic_timer ppi=30 irqs=1 deferred_while_masked=1"
+    yield "ready", "granule=4096 status=brought_up"
+
+
+def observation(row, manifest, arch, step):
+    """Accept only the fixed public fields. Errors identify the first mismatch without echoing guest bytes."""
+    if not isinstance(row, dict) or not 1 <= step <= len(CASES[arch]):
+        raise ValueError("unexpected row")
+    case, suffix, machine, cpu, refusal = CASES[arch][step - 1]
+    run = PREFIX[arch] + "-" + uuid.UUID(manifest["run"]).hex
+    attempt = f"{PREFIX[arch]}-{suffix}-{run}"
+    expected = dict(arch=arch, run=run, tree=manifest["tree"], case=case, step=step,
+                    machine=machine, cpu=cpu, attempt=attempt, embedding="Native", returncode=0)
+    if set(row) != expected.keys() | {"marker_lines", "efi_sha256", "image_sha256"}:
+        raise ValueError("row schema")
+    for key, value in expected.items():
+        if type(row[key]) is not type(value) or row[key] != value:
+            raise ValueError(key)
+    for key in ("efi_sha256", "image_sha256"):
+        digest = row[key]
+        if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest) or digest == "0" * 64:
+            raise ValueError(key)
+    lines = row["marker_lines"]
+    if not isinstance(lines, list):
+        raise ValueError("marker stream")
+    for i, (stage, fields) in enumerate(stages(arch, machine, cpu)):
+        prefix = f"FOS_BOOT:{stage} arch={arch} attempt={attempt} "
+        if i >= len(lines) or not isinstance(lines[i], str) or not lines[i].startswith(prefix):
+            raise ValueError(stage + " identity")
+        if refusal and stage == refusal[0]:
+            if lines[i] != prefix + refusal[1] + " fail" or len(lines) != i + 1:
+                raise ValueError(stage + " refusal")
+            return
+        if not re.fullmatch(fields + " ok", lines[i][len(prefix):]):
+            raise ValueError(stage + " fields")
+    if refusal or len(lines) != 6:
+        raise ValueError("terminal stage")

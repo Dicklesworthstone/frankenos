@@ -9,6 +9,8 @@
 #![cfg_attr(target_os = "uefi", no_main)]
 #![deny(unsafe_code)]
 
+#[cfg(any(test, target_os = "uefi"))]
+mod boot_info;
 mod cfg;
 
 #[cfg(target_os = "uefi")]
@@ -306,18 +308,22 @@ mod uefi_entry {
         // SAFETY: UEFI guarantees `[image_base, image_base + image_size)` is mapped and readable.
         let hdr_slice = unsafe { core::slice::from_raw_parts(li.image_base as *const u8, hdr_len) };
         let range = parse_pe_exec_range(hdr_slice)?;
+        if range.end_rva > image_size {
+            return None;
+        }
         let text_start = image_base.checked_add(range.start_rva)?;
         let text_end = image_base.checked_add(range.end_rva)?;
         Some((li.device_handle, text_start, text_end))
     }
 
     #[allow(unsafe_code)]
-    fn try_read_boot_cfg(
+    fn try_read_esp_file(
         device_handle: EfiHandle,
         bs: &EfiBootServices,
-        out_buf: &mut [u8; 512],
+        path: &[u16],
+        out_buf: &mut [u8],
     ) -> Option<usize> {
-        if device_handle.is_null() {
+        if device_handle.is_null() || path.last() != Some(&0) {
             return None;
         }
 
@@ -339,21 +345,15 @@ mod uefi_entry {
         // SAFETY: `open_volume` returned a valid `EFI_FILE_PROTOCOL` root directory handle.
         let root = unsafe { &mut *root_ptr };
         let mut file_ptr: *mut EfiFileProtocol = core::ptr::null_mut();
-        let open_st = (root.open)(
-            root,
-            &mut file_ptr,
-            BOOT_CFG_PATH_UTF16.as_ptr(),
-            EFI_FILE_MODE_READ,
-            0,
-        );
+        let open_st = (root.open)(root, &mut file_ptr, path.as_ptr(), EFI_FILE_MODE_READ, 0);
         let result = if open_st == EFI_SUCCESS && !file_ptr.is_null() {
             // SAFETY: `open` returned a valid readable file handle.
             let file = unsafe { &mut *file_ptr };
             let mut size = out_buf.len();
             let rd_st = (file.read)(file, &mut size, out_buf.as_mut_ptr());
             let _ = (file.close)(file);
-            if rd_st == EFI_SUCCESS {
-                Some(size.min(out_buf.len()))
+            if rd_st == EFI_SUCCESS && size <= out_buf.len() {
+                Some(size)
             } else {
                 None
             }
@@ -511,7 +511,7 @@ mod uefi_entry {
 
     #[allow(unsafe_code)]
     #[unsafe(no_mangle)]
-    pub extern "efiapi" fn efi_main(
+    extern "efiapi" fn efi_main(
         image_handle: EfiHandle,
         system_table: *mut EfiSystemTable,
     ) -> EfiStatus {
@@ -541,8 +541,18 @@ mod uefi_entry {
         };
 
         // 2. Parse optional `\EFI\FOS\BOOT.CFG` (fail closed on malformed config!).
-        let mut raw_cfg = [0u8; 512];
-        let boot_cfg = match try_read_boot_cfg(device_handle, bs, &mut raw_cfg) {
+        // One byte beyond the admitted size detects a truncated valid prefix.
+        let mut raw_cfg = [0u8; 513];
+        let cfg_len = try_read_esp_file(device_handle, bs, BOOT_CFG_PATH_UTF16, &mut raw_cfg);
+        let boot_cfg = match cfg_len {
+            Some(513..) => {
+                emit_early_loader_marker(
+                    BootCfg::default_for_arch(is_aarch64).attempt(),
+                    false,
+                    "reason=oversize_boot_cfg",
+                );
+                (rs.reset_system)(EFI_RESET_SHUTDOWN, 1, 0, core::ptr::null());
+            }
             Some(len) => match BootCfg::parse(&raw_cfg[..len], is_aarch64) {
                 Ok(c) => c,
                 Err(_) => {
@@ -557,13 +567,29 @@ mod uefi_entry {
             None => BootCfg::default_for_arch(is_aarch64),
         };
 
+        let mut wire = [0u8; 513];
+        let probe_len = if boot_cfg.probe_boot_info {
+            let path = b"\\EFI\\FOS\\BOOTINFO.BIN\0".map(u16::from);
+            let len = try_read_esp_file(device_handle, bs, &path, &mut wire).unwrap_or(0);
+            if let Err(reason) = crate::boot_info::validate_probe(&wire[..len], is_aarch64) {
+                emit_early_loader_marker(boot_cfg.attempt(), false, reason);
+                (rs.reset_system)(EFI_RESET_SHUTDOWN, 1, 0, core::ptr::null());
+            }
+            len
+        } else {
+            0
+        };
+
         // 3. Collect firmware RNG seed and ACPI/DTB pointers BEFORE `ExitBootServices`.
         let firmware_seed = if boot_cfg.disable_fw_rng {
             None
         } else {
             try_read_efi_rng(bs)
         };
-        let (acpi_rsdp, dtb_ptr) = find_firmware_tables(st);
+        let firmware_tables = find_firmware_tables(st);
+        let acpi_rsdp = firmware_tables.0;
+        #[cfg(target_arch = "aarch64")]
+        let dtb_ptr = firmware_tables.1;
 
         // Optional OQ-60 firmware presentation probe (`probe_firmware=1`): emit observed
         // UEFI tables, GIC/MSI/SPCR/MCFG resources, and CPU ID features over UEFI ConOut
@@ -683,18 +709,35 @@ mod uefi_entry {
         }
 
         // 5. Emit `FOS_BOOT:loader ... ok` on raw early console and hand off to Frame!
+        // The injected hang is restricted to a separate test image. No
+        // configuration file can activate it in an ordinary loader.
+        if cfg!(feature = "lab-stall") {
+            emit_early_loader_marker(
+                boot_cfg.attempt(),
+                true,
+                "slot=0 trial=0 exit_boot_services=1 fault=stall_after_loader",
+            );
+            loop {
+                core::hint::spin_loop();
+            }
+        }
         emit_early_loader_marker(
             boot_cfg.attempt(),
             true,
-            "slot=0 trial=0 exit_boot_services=1",
+            if probe_len != 0 {
+                "slot=0 trial=0 exit_boot_services=1 bootinfo_validated=1"
+            } else {
+                "slot=0 trial=0 exit_boot_services=1"
+            },
         );
 
         #[cfg(target_arch = "x86_64")]
         {
             fos_frame_x86_64::hw::early_bringup(fos_frame_x86_64::HandoffConfig {
                 attempt: boot_cfg.attempt(),
+                boot_info_probe: (probe_len != 0).then_some(&wire[..probe_len]),
                 firmware_seed,
-                acpi_rsdp,
+                acpi_rsdp: core::num::NonZeroU64::new(acpi_rsdp),
                 text_start,
                 text_end,
                 transfer_secret_zeroized: transfer_wiped,
@@ -707,6 +750,7 @@ mod uefi_entry {
             fos_frame_aarch64::hw::early_bringup(fos_frame_aarch64::HandoffConfig {
                 attempt: boot_cfg.attempt(),
                 requested_granule: boot_cfg.requested_granule,
+                probe_unmapped_vectors: boot_cfg.probe_unmapped_vectors,
                 firmware_seed,
                 acpi_rsdp,
                 dtb_ptr,

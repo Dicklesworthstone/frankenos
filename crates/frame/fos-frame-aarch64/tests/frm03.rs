@@ -11,8 +11,8 @@ use fos_frame_aarch64::features::{
 };
 use fos_frame_aarch64::markers::format_marker;
 use fos_frame_aarch64::mmu::{
-    DESC_AP_RW_EL1, DESC_PXN, DESC_UXN, DESC_VALID, EarlyArmTables, MmuError, TCR_VALUE_4K_39BIT,
-    make_el1_page_4k, validate_el1_leaf,
+    DESC_AP_RO_EL1, DESC_AP_RW_EL1, DESC_AP_USER, DESC_PXN, DESC_UXN, DESC_VALID, EarlyArmTables,
+    MmuError, PAGE_SIZE_1G, TCR_VALUE_4K_39BIT, make_el1_page_4k, validate_el1_leaf,
 };
 use fos_frame_aarch64::vectors::{
     ArmFaultFixup, EC_BRK64, EC_DATA_ABORT_SAME_EL, ExceptionClass, decode_esr_el1,
@@ -178,6 +178,25 @@ fn fos_typ_acpi_and_dtb_discovery_agree_on_qemu_virt_essentials() {
     assert_eq!(dtb_res.gicr_base, 0x080A_0000);
     assert_eq!(dtb_res.timer_ppi, 30);
     assert!(dtb_res.psci_hvc);
+    let timer = dtb
+        .windows(12)
+        .position(|s| s == [0, 0, 0, 1, 0, 0, 0, 14, 0, 0, 15, 4])
+        .unwrap();
+    for (offset, value) in [(0, 0_u32), (4, 16), (4, u32::MAX)] {
+        let mut invalid = dtb.clone();
+        invalid[timer + offset..timer + offset + 4].copy_from_slice(&value.to_be_bytes());
+        assert_eq!(
+            parse_dtb(&invalid),
+            Err(DiscoveryError::MissingEssentialResource)
+        );
+    }
+    let mut absent = dtb.clone();
+    let prop = dtb.windows(10).position(|s| s == b"interrupts").unwrap();
+    absent[prop] = b'x';
+    assert_eq!(
+        parse_dtb(&absent),
+        Err(DiscoveryError::MissingEssentialResource)
+    );
 
     // Bad DTB magic rejected cleanly.
     let mut bad_dtb = dtb.clone();
@@ -248,6 +267,14 @@ fn fos_typ_acpi_and_dtb_discovery_agree_on_qemu_virt_essentials() {
     gtdt[64..68].copy_from_slice(&27u32.to_le_bytes()); // Virtual EL1 Timer (CNTV_*)
     finalize_acpi_checksum(&mut gtdt);
     apply_acpi_table(&gtdt, &mut acpi_res).unwrap();
+    for invalid in [0_u32, 15, 32, u32::MAX] {
+        gtdt[56..60].copy_from_slice(&invalid.to_le_bytes());
+        finalize_acpi_checksum(&mut gtdt);
+        assert_eq!(
+            apply_acpi_table(&gtdt, &mut PlatformResources::default()),
+            Err(DiscoveryError::MissingEssentialResource)
+        );
+    }
 
     let mut fadt = vec![0u8; 140];
     fadt[0..4].copy_from_slice(b"FACP");
@@ -316,6 +343,25 @@ fn fos_hoi_mmu_wx_esr_decoding_entropy_and_markers() {
     assert_eq!(tables.l3_a.entries[text_i] & DESC_PXN, 0);
     assert_eq!(validate_el1_leaf(tables.l3_a.entries[rw_i]), Ok(()));
     assert_ne!(tables.l3_a.entries[rw_i] & DESC_PXN, 0);
+    let root = 0x4100_0000;
+    assert!(tables.maps_vectors(root, text_start + 2048));
+    for bad in [guard, rw_pg, text_start + 4, text_start + PAGE_SIZE_1G] {
+        assert!(!tables.maps_vectors(root, bad));
+    }
+    let saved = tables.l3_a.entries[text_i];
+    for mask in [
+        DESC_VALID,
+        DESC_PXN,
+        DESC_UXN,
+        DESC_AP_RO_EL1,
+        DESC_AP_USER,
+        4096,
+    ] {
+        tables.l3_a.entries[text_i] = saved ^ mask;
+        assert!(!tables.maps_vectors(root, text_start));
+    }
+    tables.l3_a.entries[text_i] = saved;
+    assert!(!tables.maps_vectors(root + 4096, text_start));
 
     // 2 MiB boundary straddle (`.text` in block N, `guard` in block N+1) MUST succeed cleanly!
     tables
@@ -329,6 +375,9 @@ fn fos_hoi_mmu_wx_esr_decoding_entropy_and_markers() {
             0x4420_6000,
         )
         .unwrap();
+    assert!(tables.maps_vectors(root, 0x441F_F800));
+    tables.l2_ram.entries[0x20] = 0;
+    assert!(!tables.maps_vectors(root, 0x441F_F800));
     // Overlapping `.text` and `guard_vaddr` MUST fail closed!
     assert_eq!(
         tables.build_virt_early(

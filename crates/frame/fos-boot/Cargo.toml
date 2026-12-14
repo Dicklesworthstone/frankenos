@@ -7,6 +7,10 @@ edition = "2024"
 license-file = "../../../LICENSE"
 publish = false
 
+[features]
+# Dedicated LAB.06 negative image. Never enable on a normal guest.
+lab-stall = []
+
 [dependencies]
 fos-frame-x86_64 = { path = "../fos-frame-x86_64" }
 fos-frame-aarch64 = { path = "../fos-frame-aarch64" }

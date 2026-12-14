@@ -42,14 +42,15 @@ STAGE_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
 FRAME_FIELDS = {
     "x86_64": {
         "handoff": dict(nx="1", smep="1", smap="1", x2apic="1"),
-        "mmu": dict(levels="4", smep="1", smap="1"),
-        "trap": dict(bp_vector="3", bp_count="1", pf_vector="14", pf_count="1", cr2_matched="1"),
+        "mmu": dict(levels="4", smep="1", smap="1", stack_mapped="1", handoff_mapped="1"),
+        "trap": dict(bp_vector="3", bp_count="1", pf_vector="14", pf_count="1", pf_err="0", cr2_matched="1"),
         "timer": dict(source="x2apic_oneshot", tsc_monotonic="1"),
     },
     "aarch64": {
         "handoff": dict(el="1", pan="1", lse="1", gic="3"),
-        "mmu": dict(levels="3", pan="1", wxn="1"),
-        "trap": dict(brk_ec="0x3c", brk_count="1", abort_ec="0x25", abort_count="1", far_matched="1"),
+        "mmu": dict(levels="3", pan="1", wxn="1", pl011="9000000", gicd="8000000", gicr="80a0000", hvc="1"),
+        "trap": dict(vectors_mapped="1", brk_ec="0x3c", brk_count="1", abort_ec="0x25", abort_count="1",
+                     dfsc="7", far_matched="1"),
         "timer": dict(source="gicv3_generic_timer", ppi="30"),
     },
 }
@@ -96,6 +97,7 @@ def parse_and_judge_markers(
     expected_attempt: str,
     *,
     frame_profile: bool = False,
+    gicv2_compat: bool = False,
 ) -> dict[str, object]:
     seen_stages: list[str] = []
 
@@ -187,6 +189,10 @@ def parse_and_judge_markers(
 
         if frame_profile:
             fields = COMMON_FIELDS.get(stage, {}) | FRAME_FIELDS[expected_arch].get(stage, {})
+            if gicv2_compat and expected_arch == "aarch64":
+                # Only the explicitly selected legacy virt fixture uses GICv2.
+                fields.update({"handoff": {"gic": "2"}, "mmu": {"gicr": "0"},
+                               "timer": {"source": "gicv2_generic_timer"}}.get(stage, {}))
             for key, value in fields.items():
                 if kv.get(key) != value:
                     return reject("FrameObservationMismatch", line_no, f"expected {stage} {key}={value}")
@@ -307,7 +313,8 @@ def build_qemu_argv(
 
 
 def judge_serial(arch: str, attempt: str, raw: bytes, *, timed_out: bool,
-                 firmware_only: bool = False, frame_profile: bool = False) -> dict[str, object]:
+                 firmware_only: bool = False, frame_profile: bool = False,
+                 returncode: int = 0) -> dict[str, object]:
     """A deadline is a guest failure only after observing the requested target."""
     text = ANSI_CSI_RE.sub("", raw.decode("utf-8", errors="replace"))
     banner = any(tok in text for tok in ("UEFI", "EFI", "BdsDxe", "FOS_BOOT:"))
@@ -323,12 +330,17 @@ def judge_serial(arch: str, attempt: str, raw: bytes, *, timed_out: bool,
         code, error = 2, "NoGuestObservation"
     elif timed_out:
         code, error = 1, "GuestTimeoutHang" if error else "GuestShutdownTimeout"
+    elif returncode != 0:
+        code, error = 1, "GuestAbnormalExit"
     else:
         code = 1 if error else 0
+    stall_marker = (f"FOS_BOOT:loader arch={arch} attempt={attempt} slot=0 trial=0 "
+                    "exit_boot_services=1 fault=stall_after_loader ok")
     return dict(unit="fos-8cs", arch=arch, attempt=attempt,
                 verdict=("passed", "failed", "did-not-run")[code], exit_code=code,
                 error_code=error, firmware_banner_seen=banner, serial_bytes_captured=len(raw),
-                stages_passed=stages, stage_count=len(stages), first_bad_line=markers.get("first_bad_line"))
+                stages_passed=stages, stage_count=len(stages), first_bad_line=markers.get("first_bad_line"),
+                stall_observed=timed_out and stages == ["loader"] and stall_marker in text.splitlines())
 
 
 def run_qemu_boot_attempt(
@@ -459,7 +471,8 @@ def run_qemu_boot_attempt(
             check=False,
         )
         judged = judge_serial(arch, attempt, proc.stdout, timed_out=False,
-                              firmware_only=image_path is None, frame_profile=image_path is not None)
+                              firmware_only=image_path is None, frame_profile=image_path is not None,
+                              returncode=proc.returncode)
         judged["qemu_returncode"] = proc.returncode
     except subprocess.TimeoutExpired as exc:
         judged = judge_serial(arch, attempt, exc.stdout or b"", timed_out=True,
@@ -475,7 +488,7 @@ def run_qemu_boot_attempt(
         return dict(unit="fos-8cs", arch=arch, attempt=attempt, verdict="did-not-run",
                     exit_code=2, error_code="BootInputUnavailable", qualifies_native_qemu_boot=False)
     return dict(judged, **before, firmware_path=firmware_path, evidence_class=evidence_class,
-                machine=argv[2], cpu=argv[4], timeout_sec=timeout_sec,
+                machine=argv[2], cpu=argv[4], timeout_sec=timeout_sec, replay_argv=argv,
                 qualifies_native_qemu_boot=judged["verdict"] == "passed")
 
 

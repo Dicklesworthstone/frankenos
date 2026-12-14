@@ -119,6 +119,38 @@ pub struct EarlyArmTables {
 }
 
 impl EarlyArmTables {
+    /// Walk only known links in the contiguous early table bundle. A 2 KiB
+    /// aligned VBAR spans exactly one 4 KiB leaf, including the upper half.
+    pub fn maps_vectors(&self, root: u64, vbar: u64) -> bool {
+        if !crate::vectors::is_valid_vbar_el1(vbar)
+            || !(PAGE_SIZE_1G..2 * PAGE_SIZE_1G).contains(&vbar)
+            || root & !ADDR_MASK_4K != 0
+        {
+            return false;
+        }
+        let link = |offset: usize| (root + offset as u64) | DESC_VALID | DESC_TABLE_OR_PAGE;
+        if self.l1.entries[1] != link(core::mem::offset_of!(Self, l2_ram)) {
+            return false;
+        }
+        let entry = self.l2_ram.entries[((vbar >> 21) & 511) as usize];
+        let table = if entry == link(core::mem::offset_of!(Self, l3_a)) {
+            &self.l3_a
+        } else if entry == link(core::mem::offset_of!(Self, l3_b)) {
+            &self.l3_b
+        } else {
+            return false;
+        };
+        let expected = (vbar & ADDR_MASK_4K)
+            | DESC_VALID
+            | DESC_TABLE_OR_PAGE
+            | DESC_AF
+            | DESC_UXN
+            | DESC_ATTR_NORMAL
+            | DESC_SH_INNER
+            | DESC_AP_RO_EL1;
+        table.entries[((vbar >> 12) & 511) as usize] == expected
+    }
+
     pub const fn empty() -> Self {
         Self {
             l1: TranslationTable::empty(),

@@ -14,6 +14,8 @@ pub struct BootCfg {
     pub disable_hw_rng: bool,
     pub disable_fw_rng: bool,
     pub probe_firmware: bool,
+    pub probe_unmapped_vectors: bool,
+    pub probe_boot_info: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +44,8 @@ impl BootCfg {
             disable_hw_rng: false,
             disable_fw_rng: false,
             probe_firmware: false,
+            probe_unmapped_vectors: false,
+            probe_boot_info: false,
         }
     }
 
@@ -91,6 +95,12 @@ impl BootCfg {
                 }
                 "probe_firmware" => {
                     cfg.probe_firmware = parse_bool01(val)?;
+                }
+                "probe_unmapped_vectors" if is_aarch64 => {
+                    cfg.probe_unmapped_vectors = parse_bool01(val)?;
+                }
+                "probe_boot_info" => {
+                    cfg.probe_boot_info = parse_bool01(val)?;
                 }
                 _ => return Err(BootCfgError::UnknownKey),
             }
@@ -239,6 +249,13 @@ mod tests {
         assert!(parsed.disable_hw_rng);
         assert!(!parsed.disable_fw_rng);
         assert!(parsed.probe_firmware);
+        assert!(!parsed.probe_unmapped_vectors);
+        let probe = b"probe_unmapped_vectors=1";
+        assert!(BootCfg::parse(probe, true).unwrap().probe_unmapped_vectors);
+        assert_eq!(BootCfg::parse(probe, false), Err(BootCfgError::UnknownKey));
+        let probe = b"probe_boot_info=1";
+        assert!(BootCfg::parse(probe, false).unwrap().probe_boot_info);
+        assert!(BootCfg::parse(probe, true).unwrap().probe_boot_info);
 
         assert_eq!(
             BootCfg::parse(b"\xff\xfe", false),

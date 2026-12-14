@@ -23,6 +23,9 @@ The principal for this contract is the early boot chain prior to Frame initializ
 3. **Early-Console Marker Stream (`FOS_BOOT`):** Owned by the running boot stage on the early serial console and judged externally by `LAB.06`.
    - *Grammar:* `FOS_BOOT:<stage> arch=<x86_64|aarch64> attempt=<id> [<key=value>...] <ok|fail>`
    - *Ordered G0 stages:* `loader` -> `handoff` -> `mmu` -> `trap` -> `timer` -> `ready`. Every mandatory stage must emit `ok` in strict order for the single matching boot attempt and architecture before the host judge may accept the boot.
+   - On the Arm QEMU profile, check the full 2 KiB vector table against the new EL1 translation tables before installing them. Require an aligned, identity-mapped, EL1-only executable, read-only page and verify VBAR readback. The `probe_unmapped_vectors` control proposes the unmapped guard page as a replacement vector base. Refuse at `trap` without installing it or starting a timer. Compare the observed PL011, GIC, PSCI and timer resources across ACPI and DT boots.
+   - Both QEMU loaders can exercise the FRM.01 v1 `BootInfo` parser on an immutable ESP fixture before exiting boot services. The probe accepts at most one FAT sector and requires slot and trial zero. Check the ISA, spans, ownership, protected transfer page and firmware pointer as above. Never follow fixture addresses. On x86, also check the live stack and handoff spans against the candidate CR3 and check their contents again after switching. Signed payload admission and allocator handoff require separate evidence.
+   - LAB.06 uses a separate `lab-stall` EFI build for the observed-hang control. Only this build stops after emitting the matching loader marker with `fault=stall_after_loader`. The host must observe this marker, a deadline and no further progress. An unobserved guest is unrun. A nonzero QEMU exit after successful markers is a failure.
 
 ## Invariants
 

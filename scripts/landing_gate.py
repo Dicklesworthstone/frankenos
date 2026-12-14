@@ -15,6 +15,7 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))  # Also load from the export under python -I.
+import frame_evidence as frame
 import gov01_scaffold as gov01
 import gov02_evidence as gov02
 import mir_evidence as mir
@@ -363,6 +364,8 @@ ISOLATED = {
         },
         cases={
             "fos-boot": [
+                "boot_info::tests::agrees_with_frm01_on_each_wire_bit",
+                "boot_info::tests::rejects_partial_or_ambiguous_handoffs_before_use",
                 "cfg::tests::parses_valid_boot_cfg_and_rejects_malformed_inputs",
                 "cfg::tests::parses_pe_exec_range_and_rejects_wx_or_overlapping_sections",
             ],
@@ -373,7 +376,7 @@ ISOLATED = {
     ),
 }
 PYTHON_SUITES = {
-    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 63),
+    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 64),
     "security-spec": ("scripts/test_security_spec.py", "SecuritySpec", 5),
     "graft-spec": ("scripts/test_graft_spec.py", "GraftSpec", 10),
     # The default GOV.07 command also compiles for two targets. Keep the
@@ -388,8 +391,6 @@ G0 = {
     "NUC.01/02 differential": ("Simulated", "differential"),
     "LAB.04 kernel oracles": ("Simulated", "oracle"),
     "LAB.09 fuzz replay": ("Simulated", "corpus"),
-    "FRM.02 QEMU x86_64": ("Native", "qemu-x86_64"),
-    "FRM.03 QEMU aarch64": ("Native", "qemu-aarch64"),
     "AGT.01 Nerve surfaces": ("Contract", "bindings"),
     # spec-template cannot qualify GFT.01, SEC.01 and FRM.18 (fos-z8knu).
     "GOV.04 G0 specifications": ("Static", "specifications"),
@@ -1191,6 +1192,9 @@ def subjects(staged):
     rows[LAB02_LANE] = dict(embedding="Simulated", kind="seeds", checker="lab02",
                             fixture=sha(ROOT / "scripts/test_lab02_e2e.py"),
                             cases=[f"objects-v1/{slot}" for slot in range(8)])
+    for name, arch in frame.LANES.items():
+        rows[name] = dict(embedding="Native", kind="qemu-" + arch, checker="frame",
+                          fixture=sha(ROOT / frame.script(arch)), cases=[c[0] for c in frame.CASES[arch]])
     for name, (embedding, kind) in G0.items():
         require(name not in rows, "G0 obligation shadows an available command")
         rows[name] = dict(embedding=embedding, kind=kind, checker=None, fixture=None, cases=[])
@@ -1495,6 +1499,34 @@ def lab02_verdict(log, rc, manifest, binaries):
     return PASS
 
 
+def frame_row(line, manifest, arch, step):
+    if not line.startswith("row=frame "):
+        raise ValueError("row prefix")
+    try:
+        row = decode(line.removeprefix("row=frame "))
+    except (ValueError, RecursionError):
+        raise ValueError("row encoding") from None
+    frame.observation(row, manifest, arch, step)
+    return row
+
+
+def frame_verdict(log, rc, manifest, arch, efi):
+    if rc is None or rc in (2, 102, 103, 120, 124) or rc < 0:
+        return MISSING
+    if rc != 0:
+        return FAIL
+    images = set()
+    for step, line in enumerate(log.splitlines(), 1):
+        try:
+            row = frame_row(line, manifest, arch, step)
+        except ValueError:
+            return FAIL
+        if (efi and row["efi_sha256"] != efi) or row["image_sha256"] in images:
+            return FAIL
+        images.add(row["image_sha256"])
+    return PASS if efi and images and len(images) == len(frame.CASES[arch]) else MISSING
+
+
 def judge(expected, report):
     require(report["manifest"] == expected, "foreign or incomplete manifest")
     lanes = expected["subjects"]
@@ -1505,6 +1537,7 @@ def judge(expected, report):
     isolated = expected.get("isolated", {})
     isolated_tests = {f"{crate}-test": crate for crate in isolated}
     lab02_result, lab02_binaries = ("", None), None
+    frame_logs, efi = {}, {}
     seen = set()
     for receipt in report["receipts"]:
         target = receipt["target"]
@@ -1518,7 +1551,22 @@ def judge(expected, report):
                 and rc == 0
                 and not verify_source(log, expected["commands"][target], expected["files"])):
             rc = None
-        if target == LAB10_LANE:
+        if target in frame.LANES:
+            frame_logs[target] = (log, rc)
+        elif target in frame.BUILDS:
+            hashes = [line for line in log.splitlines() if line.startswith("row=")]
+            if rc is None or rc in (102, 103, 120, 124) or rc < 0:
+                results[target] = MISSING
+            elif rc != 0 or len(hashes) > 1:
+                results[target] = FAIL
+            elif not hashes or "Finished " not in log or "profile" not in log:
+                results[target] = MISSING
+            elif not re.fullmatch("row=efi [a-f0-9]{64}", hashes[0]) or hashes[0] == "row=efi " + "0" * 64:
+                results[target] = FAIL
+            else:
+                efi[frame.BUILDS[target]] = hashes[0].split()[1]
+                results[target] = PASS
+        elif target == LAB10_LANE:
             results[target] = lab10_verdict(log, rc, expected)
         elif target == LAB02_LANE:
             lab02_result = (log, rc)
@@ -1576,6 +1624,9 @@ def judge(expected, report):
         results[mir.G2_LANE] = MISSING
     if LAB02_LANE in expected["commands"]:
         results[LAB02_LANE] = lab02_verdict(*lab02_result, expected, lab02_binaries)
+    for name, (log, rc) in frame_logs.items():
+        arch = frame.LANES[name]
+        results[name] = frame_verdict(log, rc, expected, arch, efi.get(arch))
     extra = ([*expected["mir_fixtures"], "fos-mir-gate-test"]
              if "mir_fixtures" in expected else [])
     for target, crate in isolated_tests.items():
@@ -1605,7 +1656,16 @@ def record(manifest, target, rc, log):
     canary = (hashlib.sha256(manifest["run"].encode()).hexdigest()
               if target in (mir.LANE, mir.G2_LANE, gov02.LANE) else None)
     for line in log.splitlines():
-        if target == LAB10_LANE:
+        if target in frame.LANES:
+            if not line.startswith("row="):
+                continue
+            step = len(lines) + 1
+            try:
+                row = frame_row(line, manifest, frame.LANES[target], step)
+                lines.append("row=frame " + json.dumps(row, sort_keys=True))
+            except ValueError as exc:
+                lines.append(f"row=invalid-frame step={step} mismatch={exc}")
+        elif target == LAB10_LANE:
             if rc is None and (line == "runner timeout" or not line.startswith("row=lab10 ")):
                 continue
             try:
@@ -1683,16 +1743,26 @@ def lab02_products(directory):
     return hashes if len(set(hashes)) == len(products) else None
 
 
-def execute(manifest, paths, *, timeout=600, static_only=False):
+def efi_product(arch):
+    path = ROOT / frame.product(arch)
+    return sha(path) if path.is_file() and path.resolve() == path and path.stat().st_size else None
+
+
+def execute(manifest, paths, *, timeout=600, static_only=False, frame_only=False):
     records = []
     verified_lab02 = None
+    verified_efi = {}
     for name, command in manifest["commands"].items():
+        if frame_only and name not in frame.BUILDS and name not in frame.LANES:
+            records.append(record(manifest, name, None, "not executed in --frame-only mode"))
+            continue
         if static_only and name not in ("fmt", LAB10_LANE) and name not in PYTHON_SUITES:
             records.append(record(manifest, name, None, "not executed in --static-only mode"))
             continue
         print(f"running {name}", flush=True)
         try:
-            local = name in ("fmt", mir.G2_LANE, LAB02_LANE, LAB10_LANE) or name in PYTHON_SUITES
+            local = (name in ("fmt", mir.G2_LANE, LAB02_LANE, LAB10_LANE)
+                     or name in PYTHON_SUITES or name in frame.LANES)
             if not local and not matching_overlay(paths):
                 raise OSError("working overlay differs from staged tree")
             # unittest owns stderr. Diagnostic stdout, including a partial
@@ -1700,6 +1770,17 @@ def execute(manifest, paths, *, timeout=600, static_only=False):
             stderr = subprocess.PIPE if name in PYTHON_SUITES else subprocess.STDOUT
             env = None
             cwd = ROOT if local else None
+            if name in frame.BUILDS:
+                arch = frame.BUILDS[name]
+                directory = ROOT / ("target-frame-" + arch)
+                if directory.exists() or directory.is_symlink():
+                    raise OSError("Frame requires a fresh export")
+                env = {**os.environ, "CARGO_TARGET_DIR": str(directory)}
+            if name in frame.LANES:
+                arch = frame.LANES[name]
+                if arch not in verified_efi or efi_product(arch) != verified_efi[arch]:
+                    raise OSError("EFI unavailable or changed")
+                env = {**os.environ, "FOS_FRAME_RUN": manifest["run"], "FOS_SOURCE_TREE": manifest["tree"]}
             if name in (LAB02_BUILD, LAB02_LANE):
                 lab_dir = ROOT / LAB02_DIR
                 bin_dir = lab_dir / manifest["lab02_target"] / "debug"
@@ -1739,6 +1820,15 @@ def execute(manifest, paths, *, timeout=600, static_only=False):
             if not local and not matching_overlay(paths):
                 rc = None
                 log += "\nworking overlay changed during transfer"
+            if name in frame.BUILDS and rc == 0:
+                digest = efi_product(arch)
+                if not digest or not verify_source(log, command, manifest["files"]):
+                    rc = None
+                else:
+                    verified_efi[arch] = digest
+                    log += "\nrow=efi " + digest
+            if name in frame.LANES and efi_product(arch) != verified_efi[arch]:
+                rc = 1
             if name == LAB02_BUILD and rc == 0:
                 # The export starts without build products. Bind the names in
                 # order and compare them to both attempts, including offline.
@@ -1809,6 +1899,8 @@ def main():
     selection.add_argument("--verify", type=Path)
     selection.add_argument("--static-only", action="store_true",
                            help="run local checks without builds, retaining every required lane")
+    selection.add_argument("--frame-only", action="store_true",
+                           help="build and boot both EFI targets, retaining every required lane")
     args = parser.parse_args()
     staged = args.mode == "staged"
     remote, paths = remote_cargo(args)
@@ -1834,6 +1926,12 @@ def main():
                             "--lane", "bounded-readiness", "--landing-run", run]
     commands[LAB02_BUILD], commands[LAB02_LANE] = lab02_commands(
         remote, args.tree, run, lab02_target)
+    for name, isa in frame.LANES.items():
+        commands["efi-" + isa] = remote + [
+            "build", "-j", "1", "--manifest-path", "crates/frame/fos-boot/Cargo.toml",
+            "--target", isa + "-unknown-uefi", "--release", "-Zbuild-std=core,compiler_builtins",
+            "-Zbuild-std-features=compiler-builtins-mem", "--config", "unstable.build-dir-new-layout=false"]
+        commands[name] = ["python3", "-IB", frame.script(isa), "--efi", frame.product(isa)]
     # This isolated package has its own workspace and lock. Gate every target
     # and clippy, leaving only the kit-dependent live GenMC test ignored.
     commands["fos-mir-gate-clippy"] = remote + [
@@ -1873,12 +1971,15 @@ def main():
                     files=exported_files(), subjects=subjects(staged))
     print(f"tree={args.tree} mode={args.mode} run={run}", flush=True)
     if not args.verify:
-        report = execute(manifest, paths, static_only=args.static_only)
+        report = execute(manifest, paths, static_only=args.static_only, frame_only=args.frame_only)
         dest = ROOT / f"{run}.json"
         with dest.open("x") as f:
             json.dump(report, f)
         print(f"report={dest}")
     results = judge(manifest, report)
+    for name, isa in frame.LANES.items():
+        if results[name] == PASS:
+            print(f"{name} native guests={len(frame.CASES[isa])} passed={len(frame.CASES[isa])}")
     if results[LAB10_LANE] == PASS:
         print(f"lab10 bounded cases={len(LAB10_FAULTS)} passed={len(LAB10_FAULTS)}")
     if results[LAB02_LANE] == PASS:

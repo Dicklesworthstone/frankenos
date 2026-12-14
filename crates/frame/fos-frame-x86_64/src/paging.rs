@@ -117,6 +117,51 @@ pub struct EarlyPageTables {
 }
 
 impl EarlyPageTables {
+    /// Check the complete byte span before loading CR3. Only follow links
+    /// into our own contiguous bundle, never dereference a PTE as a pointer.
+    pub fn maps_boot_data(&self, root: u64, start: u64, len: u64) -> bool {
+        let Some(end) = start.checked_add(len) else {
+            return false;
+        };
+        // The last GiB of the early identity map is reserved for MMIO.
+        if len == 0 || end > (3 << 30) || root & !ADDR_MASK_4K != 0 {
+            return false;
+        }
+        let link = |offset: usize| (root + offset as u64) | PTE_PRESENT | PTE_WRITABLE;
+        if self.pml4.entries[0] != link(core::mem::offset_of!(Self, pdpt)) {
+            return false;
+        }
+        let mut addr = start & ADDR_MASK_4K;
+        while addr < end {
+            let gb = (addr >> 30) as usize;
+            let pd = core::mem::offset_of!(Self, pds) + gb * core::mem::size_of::<PageTable>();
+            if self.pdpt.entries[gb] != link(pd) {
+                return false;
+            }
+            let entry = self.pds[gb].entries[((addr >> 21) & 511) as usize];
+            let flags = PTE_PRESENT | PTE_WRITABLE | PTE_NO_EXECUTE;
+            if entry & PTE_HUGE != 0 {
+                if entry != (addr & ADDR_MASK_2M) | flags | PTE_HUGE {
+                    return false;
+                }
+                addr = (addr & ADDR_MASK_2M) + PAGE_SIZE_2M;
+                continue;
+            }
+            let pt = if entry == link(core::mem::offset_of!(Self, pt_a)) {
+                &self.pt_a
+            } else if entry == link(core::mem::offset_of!(Self, pt_b)) {
+                &self.pt_b
+            } else {
+                return false;
+            };
+            if pt.entries[((addr >> 12) & 511) as usize] != addr | flags {
+                return false;
+            }
+            addr += PAGE_SIZE_4K;
+        }
+        true
+    }
+
     pub const fn empty() -> Self {
         Self {
             pml4: PageTable::empty(),

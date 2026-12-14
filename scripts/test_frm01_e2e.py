@@ -469,9 +469,27 @@ class Frm01UnitTests(unittest.TestCase):
         self.assertFalse(summary["qualifies_qemu_boot"])
 
 
+def emit_probe_corpus() -> None:
+    """Fixed-size records for the host test of the exact no_std EFI parser."""
+    for arch, page in LAYOUTS:
+        seed = frm01.encode_boot_info(frm01.make_valid_boot_info(arch, page))
+        for bit in range(-1, 8 * len(seed)):
+            wire = bytearray(seed)
+            if bit >= 0:
+                wire[bit // 8] ^= 1 << (bit % 8)
+            try:
+                info = frm01.decode_and_validate_boot_info(bytes(wire))
+                accepted = (info.arch == frm01.ARCH_BY_NAME[arch] and info.slot_id == 0
+                            and info.trial_counter == 0)
+            except frm01.ValidationError:
+                accepted = False
+            sys.stdout.buffer.write(bytes([accepted]) + wire)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="FRM.01 G0 readiness harness (fos-5qk).")
     parser.add_argument("--unit", action="store_true", help="Run focused unittest suite")
+    parser.add_argument("--probe-corpus", action="store_true", help="Emit binary FRM.01 differential inputs")
     parser.add_argument(
         "--lane",
         choices=("readiness-fixtures", "full-qemu"),
@@ -480,6 +498,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--events", type=Path, default=None, help="Optional JSONL events path")
     args, rest = parser.parse_known_args(argv)
+    if args.probe_corpus:
+        emit_probe_corpus()
+        return 0
     if args.unit:
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(Frm01UnitTests)
         runner = unittest.TextTestRunner(verbosity=2 if "-v" in rest else 1)

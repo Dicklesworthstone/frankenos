@@ -476,10 +476,8 @@ fn rdtsc() -> u64 {
 }
 
 #[allow(unsafe_code)]
-fn enable_paging_hardening_and_switch_cr3(
-    text_start: u64,
-    text_end: u64,
-) -> Result<u64, &'static str> {
+fn enable_paging_hardening_and_switch_cr3(cfg: &HandoffConfig<'_>) -> Result<u64, &'static str> {
+    let (text_start, text_end) = (cfg.text_start, cfg.text_end);
     let bp_stub = fos_x86_bp_stub as *const () as usize as u64;
     if bp_stub < text_start || bp_stub >= text_end {
         return Err("stubs_outside_text_range");
@@ -514,6 +512,13 @@ fn enable_paging_hardening_and_switch_cr3(
     // 4. Populate our static 4-level strict W^X identity page tables (`RO+X` `.text`, unmapped guard).
     let guard_addr = GUARD_PAGE.get() as u64;
     let rw_addr = RW_DATA_PAGE.get() as u64;
+    let wire = cfg.boot_info_probe.unwrap_or_default();
+    let mut saved = [0u8; 512];
+    let Some(snapshot) = saved.get_mut(..wire.len()) else {
+        return Err("oversize_boot_info_probe");
+    };
+    snapshot.copy_from_slice(wire);
+    let stack_before: u64;
     // SAFETY: Single-core BSP early bring-up; `EARLY_TABLES` is 4 KiB aligned and uniquely owned here.
     let pml4_phys = unsafe {
         let tables = &mut *EARLY_TABLES.get();
@@ -533,13 +538,46 @@ fn enable_paging_hardening_and_switch_cr3(
                 rw_addr,
             )
             .map_err(|_| "early_page_table_build_failed")?;
+        asm!("mov {}, rsp", out(reg) stack_before, options(nomem, nostack, preserves_flags));
+        let mapped = |start, len| tables.maps_boot_data(pml4_phys, start, len);
+        let cfg_addr = core::ptr::from_ref(cfg) as u64;
+        let cfg_end = cfg_addr + core::mem::size_of_val(cfg) as u64;
+        // Include all intervening stack pages, not just the page holding RSP.
+        if !mapped(stack_before, cfg_end.saturating_sub(stack_before))
+            || !mapped(cfg_addr, core::mem::size_of_val(cfg) as u64)
+            || !mapped(cfg.attempt.as_ptr() as u64, cfg.attempt.len() as u64)
+            || (!wire.is_empty()
+                && (!mapped(wire.as_ptr() as u64, wire.len() as u64)
+                    || !mapped(snapshot.as_ptr() as u64, snapshot.len() as u64)))
+        {
+            return Err("handoff_mapping_invalid");
+        }
         pml4_phys
     };
 
     // 5. Load our fresh PML4 into CR3 (flushes TLB and activates strict W^X + guard page!).
     // SAFETY: `pml4_phys` is 4 KiB aligned and identity-maps `[text_start, text_end)` RO+X and RAM RW+NX.
+    let active: u64;
+    let stack_after: u64;
     unsafe {
-        asm!("mov cr3, {}", in(reg) pml4_phys, options(nostack));
+        asm!(
+            "mov cr3, {root}",
+            "mov {active}, cr3",
+            "mov {stack}, rsp",
+            root = in(reg) pml4_phys,
+            active = out(reg) active,
+            stack = out(reg) stack_after,
+            options(nostack),
+        );
+    }
+    let retained = core::hint::black_box(cfg);
+    if active != pml4_phys
+        || stack_before != stack_after
+        || retained.text_start != text_start
+        || retained.text_end != text_end
+        || retained.boot_info_probe.unwrap_or_default() != core::hint::black_box(snapshot)
+    {
+        return Err("handoff_changed_across_cr3");
     }
     Ok(guard_addr)
 }
@@ -722,13 +760,13 @@ pub fn early_bringup(cfg: HandoffConfig<'_>) -> ! {
         u8::from(features.tsc_deadline),
         u8::from(features.invtsc),
         sources,
-        u8::from(cfg.acpi_rsdp != 0),
+        u8::from(cfg.acpi_rsdp.is_some()),
         u8::from(cfg.transfer_secret_zeroized),
     );
     emit_marker("handoff", cfg.attempt, handoff_details.as_str(), true);
 
     // 3. Early 4-level strict W^X paging, SMEP/SMAP/NXE/WP enable, unmapped guard page (`mmu`).
-    let guard_addr = match enable_paging_hardening_and_switch_cr3(cfg.text_start, cfg.text_end) {
+    let guard_addr = match enable_paging_hardening_and_switch_cr3(&cfg) {
         Ok(addr) => addr,
         Err(reason) => {
             let mut details = MarkerBuf::new();
@@ -737,12 +775,13 @@ pub fn early_bringup(cfg: HandoffConfig<'_>) -> ! {
             poweroff_qemu();
         }
     };
-    emit_marker(
-        "mmu",
-        cfg.attempt,
-        "granule=4096 levels=4 wx=enforced smep=1 smap=1 guard=unmapped",
-        true,
+    let mut mmu_details = MarkerBuf::new();
+    let _ = write!(
+        mmu_details,
+        "granule=4096 levels=4 wx=enforced smep=1 smap=1 guard=unmapped stack_mapped=1 handoff_mapped=1 bootinfo_bytes={}",
+        cfg.boot_info_probe.map_or(0, <[u8]>::len),
     );
+    emit_marker("mmu", cfg.attempt, mmu_details.as_str(), true);
 
     // 4. Trigger real `#BP` (int3) and `#PF` (unmapped guard page read) through installed IDT (`fos-721`).
     BP_COUNT.store(0, Ordering::Release);
@@ -760,7 +799,7 @@ pub fn early_bringup(cfg: HandoffConfig<'_>) -> ! {
     let pf_hits = PF_COUNT.load(Ordering::Acquire);
     let pf_cr2 = PF_LAST_CR2.load(Ordering::Acquire);
     let pf_err = PF_LAST_ERR.load(Ordering::Acquire);
-    if !pf_recovered || pf_hits != 1 || pf_cr2 != guard_addr {
+    if !pf_recovered || pf_hits != 1 || pf_cr2 != guard_addr || pf_err != 0 {
         emit_marker("trap", cfg.attempt, "reason=page_fault_not_caught", false);
         poweroff_qemu();
     }

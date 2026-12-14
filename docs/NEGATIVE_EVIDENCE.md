@@ -19,6 +19,14 @@
 <!-- DO-NOT-RETRY: DNR-003 | non-durable-benchmark-mode | Non-durable mode cannot produce benchmark credit (C5/C9) -->
 <!-- DO-NOT-RETRY: DNR-004 | wildcard-unsafe-allowlist | Exact target tuple admission required (C1/FOS-INV-01) -->
 
+## Frame bring-up
+
+- C1 / `fos-aw9zc` remains open. The isolated Frame and EFI targets contain
+  unsafe sites while the GOV.02 inventory is empty. QEMU boot evidence cannot
+  qualify the unsafe ledger.
+- C8 / `fos-typ` fixed an invented timer interrupt on incomplete Arm descriptions.
+  Refuse a missing or invalid physical timer PPI before programming the GIC.
+
 ## Abandoned Optimizations and Killed Hypotheses
 
 No performance optimization campaigns (`LAB.08` / §30.5) have run yet on G0.

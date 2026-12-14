@@ -434,12 +434,9 @@ pub fn discover_from_acpi(rsdp_addr: u64) -> Option<PlatformResources> {
         }
         // SAFETY: `tlen` is bounded and checksum-verified inside `apply_acpi_table`.
         let tbl = unsafe { core::slice::from_raw_parts(ptr as *const u8, tlen) };
-        let _ = apply_acpi_table(tbl, &mut res);
+        apply_acpi_table(tbl, &mut res).ok()?;
     }
     if res.gicd_base != 0 || res.pl011_base != 0 {
-        if res.timer_ppi == 0 {
-            res.timer_ppi = 30;
-        }
         Some(res)
     } else {
         None
@@ -472,9 +469,10 @@ pub fn discover_from_dtb(dtb_addr: u64) -> Option<PlatformResources> {
 }
 
 #[allow(unsafe_code)]
-fn enable_pan_and_el1_mmu(text_start: u64, text_end: u64) -> Result<u64, &'static str> {
+fn enable_pan_and_el1_mmu(cfg: &HandoffConfig<'_>) -> Result<(u64, bool), &'static str> {
+    let (text_start, text_end) = (cfg.text_start, cfg.text_end);
     let vbar = &raw const fos_aarch64_vectors as u64;
-    if !is_valid_vbar_el1(vbar) || vbar < text_start || vbar >= text_end {
+    if !is_valid_vbar_el1(vbar) || vbar < text_start || text_end.saturating_sub(vbar) < 2048 {
         return Err("vectors_outside_text_range");
     }
 
@@ -483,7 +481,6 @@ fn enable_pan_and_el1_mmu(text_start: u64, text_end: u64) -> Result<u64, &'stati
     unsafe {
         asm!("msr daifset, #0xf", "isb", options(nomem, nostack));
     }
-    install_vbar_el1();
 
     // Enable PAN via architectural system register S3_0_C4_C2_3 (bit 22 = PAN).
     // SAFETY: `ArmFeatures::check_required` already verified `ID_AA64MMFR1_EL1.PAN >= 1`.
@@ -507,15 +504,19 @@ fn enable_pan_and_el1_mmu(text_start: u64, text_end: u64) -> Result<u64, &'stati
                 l2_phys, l3_a_phys, l3_b_phys, text_start, text_end, guard_addr, rw_addr,
             )
             .map_err(|_| "early_arm_mmu_build_failed")?;
+        if !tables.maps_vectors(l1_phys, vbar) {
+            return Err("vector_mapping_invalid");
+        }
         l1_phys
     };
+    install_vbar_el1();
 
     // Switch TTBR0_EL1 cleanly to our strict W^X 3-level 4 KiB tables and enforce SCTLR_EL1.WXN=1, SPAN=0.
     // ARMv8 Break-Before-Make: briefly clear SCTLR_EL1.M while running at 1:1 identity PC (zero memory
     // accesses, all operands in registers, DAIF masked) so changing TCR_EL1.T0SZ + TTBR0_EL1 + MAIR_EL1
     // cannot fault against EDK2's old table depth.
     // SAFETY: `l1_phys` identity-maps `[text_start, text_end)` as RO+X+UXN and all RAM/MMIO as RW+PXN+UXN.
-    unsafe {
+    let vectors_valid = unsafe {
         let mut sctlr: u64;
         asm!("mrs {}, sctlr_el1", out(reg) sctlr, options(nomem, nostack));
         sctlr |= (1 << 0) | (1 << 2) | (1 << 12) | (1 << 19); // M | C | I | WXN
@@ -540,8 +541,21 @@ fn enable_pan_and_el1_mmu(text_start: u64, text_end: u64) -> Result<u64, &'stati
             on = in(reg) sctlr,
             options(nostack),
         );
-    }
-    Ok(guard_addr)
+        // SAFETY: read back the installed EL1 registers on the BSP. Only
+        // inspect our own tables. Never install a probe's invalid vector base.
+        let active: u64;
+        let installed: u64;
+        asm!("mrs {}, ttbr0_el1", "mrs {}, vbar_el1", out(reg) active, out(reg) installed, options(nostack));
+        let candidate = if cfg.probe_unmapped_vectors {
+            guard_addr
+        } else {
+            installed
+        };
+        active == l1_phys
+            && installed == vbar
+            && (&*EARLY_TABLES.get()).maps_vectors(active, candidate)
+    };
+    Ok((guard_addr, vectors_valid))
 }
 
 #[allow(unsafe_code)]
@@ -602,11 +616,10 @@ fn run_gic_and_generic_timer_check(
     features: ArmFeatures,
 ) -> Result<(&'static str, usize), &'static str> {
     TIMER_IRQ_COUNT.store(0, Ordering::Release);
-    let ppi = if res.timer_ppi != 0 {
-        res.timer_ppi
-    } else {
-        30
-    };
+    let ppi = res.timer_ppi;
+    if !(16..32).contains(&ppi) {
+        return Err("invalid_timer_ppi");
+    }
     TIMER_PPI_ACTIVE.store(ppi, Ordering::Release);
 
     // Mask IRQs and silence any residual UEFI timer before configuring GIC (`fos-hoi`).
@@ -826,7 +839,7 @@ pub fn early_bringup(cfg: HandoffConfig<'_>) -> ! {
     emit_marker("handoff", cfg.attempt, handoff_details.as_str(), true);
 
     // 4. Enable PAN and load strict W^X EL1 translation tables (`SCTLR_EL1.WXN = 1`, guard unmapped).
-    let guard_addr = match enable_pan_and_el1_mmu(cfg.text_start, cfg.text_end) {
+    let (guard_addr, vectors_valid) = match enable_pan_and_el1_mmu(&cfg) {
         Ok(addr) => addr,
         Err(reason) => {
             let mut details = MarkerBuf::new();
@@ -835,14 +848,22 @@ pub fn early_bringup(cfg: HandoffConfig<'_>) -> ! {
             psci_system_off();
         }
     };
-    emit_marker(
-        "mmu",
-        cfg.attempt,
-        "granule=4096 levels=3 pan=1 wx=enforced wxn=1 guard=unmapped",
-        true,
+    let mut mmu_details = MarkerBuf::new();
+    let _ = write!(
+        mmu_details,
+        "granule=4096 levels=3 pan=1 wx=enforced wxn=1 guard=unmapped pl011={:x} gicd={:x} gicr={:x} hvc={}",
+        resources.pl011_base,
+        resources.gicd_base,
+        resources.gicr_base,
+        u8::from(resources.psci_hvc),
     );
+    emit_marker("mmu", cfg.attempt, mmu_details.as_str(), true);
 
     // 5. Trigger real `brk #0` + guard-page Data Abort through our installed `VBAR_EL1` (`fos-hoi`).
+    if !vectors_valid {
+        emit_marker("trap", cfg.attempt, "reason=vector_mapping_invalid", false);
+        psci_system_off();
+    }
     BP_COUNT.store(0, Ordering::Release);
     PF_COUNT.store(0, Ordering::Release);
 
@@ -870,7 +891,7 @@ pub fn early_bringup(cfg: HandoffConfig<'_>) -> ! {
     let mut trap_details = MarkerBuf::new();
     let _ = write!(
         trap_details,
-        "brk_ec=0x3c brk_count={bp_hits} abort_ec=0x25 abort_count={pf_hits} dfsc={pf_dfsc} far_matched=1",
+        "vectors_mapped=1 brk_ec=0x3c brk_count={bp_hits} abort_ec=0x25 abort_count={pf_hits} dfsc={pf_dfsc} far_matched=1",
     );
     emit_marker("trap", cfg.attempt, trap_details.as_str(), true);
 

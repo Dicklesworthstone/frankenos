@@ -25,10 +25,12 @@ pub mod hw;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HandoffConfig<'a> {
     pub attempt: &'a str,
+    /// Optional FRM.01 wire fixture, carried as opaque bytes for the CR3 probe.
+    pub boot_info_probe: Option<&'a [u8]>,
     /// Optional 32-byte seed collected from UEFI `EFI_RNG_PROTOCOL` before `ExitBootServices`.
     pub firmware_seed: Option<[u8; 32]>,
-    /// ACPI RSDP physical address discovered from UEFI Configuration Tables (0 if absent).
-    pub acpi_rsdp: u64,
+    /// ACPI RSDP physical address, when supplied by UEFI.
+    pub acpi_rsdp: Option<core::num::NonZeroU64>,
     /// Page-aligned executable `.text` range `[text_start, text_end)` from the PE/COFF image.
     pub text_start: u64,
     pub text_end: u64,
