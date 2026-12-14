@@ -15,6 +15,31 @@ pub struct GeneratedBundle {
     pub source_sha256: String,
 }
 
+/// Exact eight required outputs of `nervec generate` (§23.2, `fos-5pe`).
+pub const REQUIRED_EIGHT_ARTIFACTS: [&str; 8] = [
+    "ipc_binding.rs",
+    "mcp_tools.json",
+    "cli_surface.json",
+    "contract_tests.json",
+    "fuzz_grammar.json",
+    "confused_deputy.json",
+    "reference.md",
+    "manifest.json",
+];
+
+/// Independent eight-artifact bundle inventory verification report (`fos-5pe`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BundleInventoryReport {
+    pub expected: usize,
+    pub present: Vec<String>,
+    pub missing: Vec<String>,
+    pub digest_mismatches: Vec<String>,
+    pub unexpected_files: Vec<String>,
+    pub interface: Option<String>,
+    pub manifest_sha256: Option<String>,
+    pub first_mismatch: Option<String>,
+}
+
 fn jstr(s: &str) -> JsonValue {
     JsonValue::Str(s.to_string())
 }
@@ -565,6 +590,148 @@ pub fn write_bundle(bundle: &GeneratedBundle, out_dir: &Path) -> Result<(), Stri
             .map_err(|e| format!("failed to write {}: {e}", dest.display()))?;
     }
     Ok(())
+}
+
+/// Independently verify all eight generated Nerve outputs in `out_dir` (`fos-5pe`, §23.2).
+/// Checks presence and non-emptiness of all eight artifacts independently of `manifest.json`
+/// (so dropping `manifest.json` itself is diagnosed cleanly), verifies SHA-256 digests of the
+/// seven sibling artifacts against `manifest.json`, and rejects unexpected/foreign files.
+pub fn verify_bundle_inventory(
+    out_dir: &Path,
+) -> Result<BundleInventoryReport, Box<BundleInventoryReport>> {
+    let mut present = Vec::new();
+    let mut missing = Vec::new();
+    let mut digest_mismatches = Vec::new();
+    let mut unexpected_files = Vec::new();
+    let mut first_mismatch: Option<String> = None;
+
+    let mut set_first = |msg: String| {
+        if first_mismatch.is_none() {
+            first_mismatch = Some(msg);
+        }
+    };
+
+    // 1. Check all eight required files independently by canonical filename.
+    let mut file_bytes: BTreeMap<&'static str, Vec<u8>> = BTreeMap::new();
+    for &artifact in &REQUIRED_EIGHT_ARTIFACTS {
+        let p = out_dir.join(artifact);
+        match fs::read(&p) {
+            Ok(bytes) if !bytes.is_empty() => {
+                present.push(artifact.to_string());
+                file_bytes.insert(artifact, bytes);
+            }
+            Ok(_) => {
+                missing.push(artifact.to_string());
+                set_first(format!("EmptyArtifact:{artifact}"));
+            }
+            Err(_) => {
+                missing.push(artifact.to_string());
+                set_first(format!("MissingArtifact:{artifact}"));
+            }
+        }
+    }
+
+    // 2. Reject any unexpected/foreign files inside `out_dir`.
+    if let Ok(entries) = fs::read_dir(out_dir) {
+        let mut names: Vec<String> = entries
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        for name in names {
+            if !REQUIRED_EIGHT_ARTIFACTS.contains(&name.as_str()) {
+                set_first(format!("UnexpectedArtifact:{name}"));
+                unexpected_files.push(name);
+            }
+        }
+    }
+
+    // 3. Validate manifest.json structure, artifact_count == 8, and exact SHA-256 digests.
+    let mut interface = None;
+    let mut manifest_sha256 = None;
+    if let Some(mbytes) = file_bytes.get("manifest.json") {
+        manifest_sha256 = Some(sha256_hex(mbytes));
+        match std::str::from_utf8(mbytes)
+            .ok()
+            .and_then(|s| parse_json(s).ok())
+        {
+            Some(manifest) => {
+                interface = manifest
+                    .get("interface")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_string);
+                if manifest.get("artifact_count").and_then(JsonValue::as_i64)
+                    != Some(REQUIRED_EIGHT_ARTIFACTS.len() as i64)
+                {
+                    set_first("ManifestArtifactCountMismatch".to_string());
+                    digest_mismatches.push("manifest.json:artifact_count".to_string());
+                }
+                match manifest.get("artifacts").and_then(JsonValue::as_object) {
+                    Some(art_map) => {
+                        for &artifact in &REQUIRED_EIGHT_ARTIFACTS {
+                            if artifact == "manifest.json" {
+                                continue;
+                            }
+                            let expected_hex = art_map.get(artifact).and_then(JsonValue::as_str);
+                            match (expected_hex, file_bytes.get(artifact)) {
+                                (Some(exp), Some(bytes)) => {
+                                    let obs = sha256_hex(bytes);
+                                    if obs != exp {
+                                        set_first(format!("DigestMismatch:{artifact}"));
+                                        digest_mismatches.push(artifact.to_string());
+                                    }
+                                }
+                                (None, _) => {
+                                    set_first(format!("ManifestOmitsArtifact:{artifact}"));
+                                    digest_mismatches.push(artifact.to_string());
+                                }
+                                (Some(_), None) => {
+                                    // Already recorded in `missing` above.
+                                }
+                            }
+                        }
+                        for key in art_map.keys() {
+                            if !REQUIRED_EIGHT_ARTIFACTS.contains(&key.as_str())
+                                || key == "manifest.json"
+                            {
+                                set_first(format!("ManifestUnexpectedArtifact:{key}"));
+                                digest_mismatches.push(format!("manifest.json:{key}"));
+                            }
+                        }
+                    }
+                    None => {
+                        set_first("MalformedManifest:missing_artifacts_map".to_string());
+                        digest_mismatches.push("manifest.json:artifacts".to_string());
+                    }
+                }
+            }
+            None => {
+                set_first("MalformedManifest:invalid_json".to_string());
+                digest_mismatches.push("manifest.json".to_string());
+            }
+        }
+    }
+
+    let report = BundleInventoryReport {
+        expected: REQUIRED_EIGHT_ARTIFACTS.len(),
+        present,
+        missing,
+        digest_mismatches,
+        unexpected_files,
+        interface,
+        manifest_sha256,
+        first_mismatch,
+    };
+    if report.missing.is_empty()
+        && report.digest_mismatches.is_empty()
+        && report.unexpected_files.is_empty()
+        && report.present.len() == REQUIRED_EIGHT_ARTIFACTS.len()
+        && report.first_mismatch.is_none()
+    {
+        Ok(report)
+    } else {
+        Err(Box::new(report))
+    }
 }
 
 fn is_canonical_signed_int_str<T: std::str::FromStr>(s: &str) -> bool {

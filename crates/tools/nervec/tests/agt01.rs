@@ -2,8 +2,14 @@
 #![forbid(unsafe_code)]
 
 use nervec::check::check_evolution;
-use nervec::codegen::{generate_bundle, verify_wire_against_generated, write_bundle};
-use nervec::hosted::{Exchange, compare_hosted_transcript, run_hosted_sample_transcript};
+use nervec::codegen::{
+    REQUIRED_EIGHT_ARTIFACTS, generate_bundle, verify_bundle_inventory,
+    verify_wire_against_generated, write_bundle,
+};
+use nervec::hosted::{
+    Exchange, check_vector_pair_parity, compare_hosted_transcript, compare_lab_and_hosted_vectors,
+    run_hosted_sample_transcript,
+};
 use nervec::json::{JsonValue, decode_strict_u64, parse_json};
 use nervec::parser::parse_and_validate;
 use nervec::validator::validate_binding_trace_json;
@@ -111,6 +117,65 @@ fn fos_ixi_generates_eight_artifacts_and_all_three_surfaces_reject_old_wire_type
 
     let dir_v1 = temp_dir("gen-v1");
     write_bundle(&b1, &dir_v1).expect("write v1 bundle");
+
+    // `fos-5pe` (AGT.01 G1): Complete eight-artifact inventory control passes, AND dropping
+    // EACH of the eight artifacts in turn MUST fail closed naming the exact missing output!
+    let clean_inv = verify_bundle_inventory(&dir_v1).expect("clean 8-artifact bundle must pass");
+    assert_eq!(clean_inv.expected, 8);
+    assert_eq!(clean_inv.present.len(), 8);
+    assert!(clean_inv.missing.is_empty());
+    assert!(clean_inv.digest_mismatches.is_empty());
+    assert_eq!(
+        clean_inv.manifest_sha256.as_deref(),
+        Some(b1.manifest_sha256.as_str())
+    );
+    let cli_ok = std::process::Command::new(env!("CARGO_BIN_EXE_nervec"))
+        .args(["verify-bundle", "--dir"])
+        .arg(&dir_v1)
+        .output()
+        .expect("run nervec verify-bundle");
+    assert_eq!(cli_ok.status.code(), Some(0));
+
+    for &dropped in &REQUIRED_EIGHT_ARTIFACTS {
+        let drop_dir = temp_dir(&format!("drop-{}", dropped.replace('.', "_")));
+        for (name, content) in &b1.files {
+            if name != dropped {
+                fs::write(drop_dir.join(name), content.as_bytes()).expect("write remaining file");
+            }
+        }
+        let err = verify_bundle_inventory(&drop_dir)
+            .expect_err(&format!("dropping `{dropped}` MUST fail bundle inventory"));
+        assert_eq!(err.missing, vec![dropped.to_string()]);
+        assert_eq!(err.present.len(), 7);
+        assert_eq!(
+            err.first_mismatch.as_deref(),
+            Some(format!("MissingArtifact:{dropped}").as_str())
+        );
+        let cli_drop = std::process::Command::new(env!("CARGO_BIN_EXE_nervec"))
+            .args(["verify-bundle", "--dir"])
+            .arg(&drop_dir)
+            .output()
+            .expect("run nervec verify-bundle on dropped artifact");
+        assert_eq!(cli_drop.status.code(), Some(1));
+        let out_str = String::from_utf8_lossy(&cli_drop.stdout);
+        assert!(
+            out_str.contains(&format!("MissingArtifact:{dropped}")),
+            "CLI verify-bundle must identify dropped `{dropped}`: {out_str}"
+        );
+    }
+
+    // Seeded tamper control: corrupting one generated artifact trips DigestMismatch!
+    let tamper_dir = temp_dir("tamper-mcp");
+    write_bundle(&b1, &tamper_dir).expect("write tamper bundle");
+    fs::write(tamper_dir.join("mcp_tools.json"), b"{\"tampered\":true}").expect("overwrite mcp");
+    let tamper_err =
+        verify_bundle_inventory(&tamper_dir).expect_err("tampered artifact must fail inventory");
+    assert!(tamper_err.missing.is_empty());
+    assert_eq!(tamper_err.digest_mismatches, vec!["mcp_tools.json"]);
+    assert_eq!(
+        tamper_err.first_mismatch.as_deref(),
+        Some("DigestMismatch:mcp_tools.json")
+    );
 
     // Old valid wire payload for `revoke` with `expected_token: u64` (quoted decimal > 2^53).
     let old_payload =
@@ -299,6 +364,69 @@ fn fos_jdt_hosted_sample_agrees_across_ipc_mcp_cli() {
         }
     }
     rejects(&no_cli, "zero test denominator");
+
+    // `fos-hao` (AGT.01 G1): Feed identical contract vectors AND the exact same rejected opaque
+    // channel to BOTH real Lab (`Simulated`) and real Hosted (`Hosted` Unix-domain socket)
+    // transports; verify identical refusal, zero delivered opaque bytes, and seeded divergence detection!
+    let parity_sock = socket_dir("hao-parity").join("lease-parity.sock");
+    let parity = compare_lab_and_hosted_vectors(&parity_sock)
+        .expect("real lab and hosted contract vectors + opaque channel refusal must match");
+    assert_eq!(parity.vectors_compared, 6);
+    assert_eq!(parity.lab_embedding, "Simulated");
+    assert_eq!(parity.hosted_embedding, "Hosted");
+    assert_eq!(parity.opaque_refusal_code, "OPAQUE_CHANNEL_FORBIDDEN");
+    assert_eq!(parity.lab_opaque_delivered_bytes, 0);
+    assert_eq!(parity.hosted_opaque_delivered_bytes, 0);
+    assert!(parity.lab_delivered_bytes > 0);
+    assert!(parity.hosted_delivered_bytes > 0);
+    assert_eq!(parity.lab_faults_verified, 4);
+    assert_eq!(parity.first_divergence, None);
+
+    // Seeded negative controls (`fos-hao`): mutating Hosted error code or leaking opaque canary fails parity!
+    let mut lab_err_sample = transcript[0].response.clone().expect("sample response");
+    set_str(&mut lab_err_sample, &["meta", "embedding"], "Simulated");
+    let mut hosted_mutated = transcript[0].response.clone().expect("sample response");
+    set_str(&mut hosted_mutated, &["error", "code"], "WRONG_CODE");
+    assert!(
+        check_vector_pair_parity(1, &lab_err_sample, &hosted_mutated, "CANARY").is_err(),
+        "mutated hosted error code must fail lab/hosted vector parity"
+    );
+    let mut canary_leak = transcript[0].response.clone().expect("sample response");
+    set_str(&mut canary_leak, &["error", "message"], "leaked CANARY");
+    assert!(
+        check_vector_pair_parity(2, &lab_err_sample, &canary_leak, "CANARY").is_err(),
+        "leaked opaque canary in hosted reply must fail parity"
+    );
+
+    // `fos-ofk` (AGT.01 G1 integrated scripted E2E): execute scripts/test_agt01_g1_e2e.py
+    // against the compiled `nervec` CLI binary and verify all 12 frozen G1 cases pass!
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let g1_out = std::process::Command::new("python3")
+        .args([
+            "-IB",
+            "scripts/test_agt01_g1_e2e.py",
+            "--bin",
+            env!("CARGO_BIN_EXE_nervec"),
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("launch AGT.01 G1 E2E harness");
+    let g1_stdout = String::from_utf8_lossy(&g1_out.stdout);
+    let g1_stderr = String::from_utf8_lossy(&g1_out.stderr);
+    assert!(
+        g1_out.status.success(),
+        "AGT.01 G1 E2E harness failed ({:?})\nstdout:\n{g1_stdout}\nstderr:\n{g1_stderr}",
+        g1_out.status.code()
+    );
+    assert!(
+        g1_stdout.contains("\"expected\": 12")
+            && g1_stdout.contains("\"passed\": 12")
+            && g1_stdout.contains("\"failed\": []")
+            && g1_stdout.contains("\"unrun\": []")
+            && g1_stdout.contains("\"duplicates\": []")
+            && g1_stdout.contains("\"foreign\": []"),
+        "AGT.01 G1 summary mismatch:\n{g1_stdout}"
+    );
 }
 
 /// One method of the hand-worked `fos.lease@1` transcript (fos-ixi).

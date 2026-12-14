@@ -2,8 +2,10 @@
 #![forbid(unsafe_code)]
 
 use nervec::check::check_evolution;
-use nervec::codegen::{generate_bundle, verify_wire_against_generated, write_bundle};
-use nervec::hosted::run_hosted_sample;
+use nervec::codegen::{
+    generate_bundle, verify_bundle_inventory, verify_wire_against_generated, write_bundle,
+};
+use nervec::hosted::{compare_lab_and_hosted_vectors, run_hosted_sample};
 use nervec::json::JsonValue;
 use nervec::parser::parse_and_validate;
 use nervec::validator::validate_binding_trace_json;
@@ -307,6 +309,129 @@ fn cmd_verify_wire(args: &[String]) -> ExitCode {
     }
 }
 
+fn cmd_verify_bundle(args: &[String]) -> ExitCode {
+    if args.len() < 2 || args[0] != "--dir" {
+        eprintln!("usage: nervec verify-bundle --dir <generated-dir>");
+        return ExitCode::from(2);
+    }
+    let dir = PathBuf::from(&args[1]);
+    if !dir.is_dir() {
+        print_json(&jobj(vec![
+            ("status", jstr("unavailable")),
+            ("code", jstr("IO_ERROR")),
+            (
+                "message",
+                jstr(&format!("bundle directory not found: {}", dir.display())),
+            ),
+        ]));
+        return ExitCode::from(2);
+    }
+    let format_report = |status: &str, r: &nervec::codegen::BundleInventoryReport| {
+        jobj(vec![
+            ("status", jstr(status)),
+            ("expected", JsonValue::Int(r.expected as i64)),
+            (
+                "present",
+                JsonValue::Array(r.present.iter().map(|s| jstr(s)).collect()),
+            ),
+            (
+                "missing",
+                JsonValue::Array(r.missing.iter().map(|s| jstr(s)).collect()),
+            ),
+            (
+                "digest_mismatches",
+                JsonValue::Array(r.digest_mismatches.iter().map(|s| jstr(s)).collect()),
+            ),
+            (
+                "unexpected_files",
+                JsonValue::Array(r.unexpected_files.iter().map(|s| jstr(s)).collect()),
+            ),
+            (
+                "interface",
+                match &r.interface {
+                    Some(i) => jstr(i),
+                    None => JsonValue::Null,
+                },
+            ),
+            (
+                "manifest_sha256",
+                match &r.manifest_sha256 {
+                    Some(h) => jstr(h),
+                    None => JsonValue::Null,
+                },
+            ),
+            (
+                "first_mismatch",
+                match &r.first_mismatch {
+                    Some(m) => jstr(m),
+                    None => JsonValue::Null,
+                },
+            ),
+        ])
+    };
+    match verify_bundle_inventory(&dir) {
+        Ok(report) => {
+            print_json(&format_report("passed", &report));
+            ExitCode::SUCCESS
+        }
+        Err(report) => {
+            print_json(&format_report("failed", &report));
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cmd_verify_parity(args: &[String]) -> ExitCode {
+    if args.len() < 2 || args[0] != "--socket" {
+        eprintln!("usage: nervec verify-parity --socket <path.sock>");
+        return ExitCode::from(2);
+    }
+    let sock_path = PathBuf::from(&args[1]);
+    match compare_lab_and_hosted_vectors(&sock_path) {
+        Ok(report) => {
+            print_json(&jobj(vec![
+                ("status", jstr("passed")),
+                (
+                    "vectors_compared",
+                    JsonValue::Int(report.vectors_compared as i64),
+                ),
+                ("lab_embedding", jstr(&report.lab_embedding)),
+                ("hosted_embedding", jstr(&report.hosted_embedding)),
+                (
+                    "lab_delivered_bytes",
+                    jstr(&report.lab_delivered_bytes.to_string()),
+                ),
+                (
+                    "hosted_delivered_bytes",
+                    jstr(&report.hosted_delivered_bytes.to_string()),
+                ),
+                (
+                    "lab_opaque_delivered_bytes",
+                    jstr(&report.lab_opaque_delivered_bytes.to_string()),
+                ),
+                (
+                    "hosted_opaque_delivered_bytes",
+                    jstr(&report.hosted_opaque_delivered_bytes.to_string()),
+                ),
+                ("opaque_refusal_code", jstr(&report.opaque_refusal_code)),
+                (
+                    "lab_faults_verified",
+                    JsonValue::Int(report.lab_faults_verified as i64),
+                ),
+            ]));
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            print_json(&jobj(vec![
+                ("status", jstr("failed")),
+                ("code", jstr("PARITY_DIVERGENCE")),
+                ("message", jstr(&e)),
+            ]));
+            ExitCode::from(1)
+        }
+    }
+}
+
 fn cmd_hosted_sample(args: &[String]) -> ExitCode {
     if args.len() < 2 || args[0] != "--socket" {
         eprintln!("usage: nervec hosted-sample --socket <path.sock>");
@@ -333,7 +458,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some((cmd, rest)) = args.split_first() else {
         eprintln!(
-            "usage: nervec <parse|generate|check|validate-binding|verify-wire|hosted-sample> ..."
+            "usage: nervec <parse|generate|check|validate-binding|verify-wire|verify-bundle|verify-parity|hosted-sample> ..."
         );
         return ExitCode::from(2);
     };
@@ -343,6 +468,8 @@ fn main() -> ExitCode {
         "check" => cmd_check(rest),
         "validate-binding" => cmd_validate_binding(rest),
         "verify-wire" => cmd_verify_wire(rest),
+        "verify-bundle" => cmd_verify_bundle(rest),
+        "verify-parity" => cmd_verify_parity(rest),
         "hosted-sample" => cmd_hosted_sample(rest),
         other => {
             eprintln!("unknown subcommand `{other}`");

@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
 fn jstr(s: &str) -> JsonValue {
@@ -44,6 +46,7 @@ struct IdemEntry {
 }
 
 struct LeaseState {
+    embedding: &'static str,
     next_id: u64,
     next_token: u64,
     next_req: u64,
@@ -54,7 +57,12 @@ struct LeaseState {
 
 impl LeaseState {
     fn new() -> Self {
+        Self::new_for("Hosted")
+    }
+
+    fn new_for(embedding: &'static str) -> Self {
         Self {
+            embedding,
             next_id: 1,
             // Start above 2^53 to exercise lossless wide-integer string transport (Appendix D).
             next_token: 9_007_199_254_740_993,
@@ -128,11 +136,16 @@ impl LeaseState {
     ) -> JsonValue {
         let req_id = self.alloc_request_id();
         let data_hash = sha256_hex(data.to_canonical_string().as_bytes());
+        let anchor = if self.embedding == "Hosted" {
+            "hosted-live-cut-1"
+        } else {
+            "lab-simulated-cut-1"
+        };
         let meta = jobj(vec![
             ("schema", jstr(&format!("fos.lease.{method}.v1"))),
             ("request_id", jstr(&req_id)),
-            ("anchor", jstr("hosted-live-cut-1")),
-            ("embedding", jstr("Hosted")),
+            ("anchor", jstr(anchor)),
+            ("embedding", jstr(self.embedding)),
             ("surface", jstr(surface)),
             ("principal", jstr(principal)),
             ("data_hash", jstr(&data_hash)),
@@ -163,11 +176,16 @@ impl LeaseState {
         retryable: bool,
     ) -> JsonValue {
         let req_id = self.alloc_request_id();
+        let anchor = if self.embedding == "Hosted" {
+            "hosted-live-cut-1"
+        } else {
+            "lab-simulated-cut-1"
+        };
         let meta = jobj(vec![
             ("schema", jstr(&format!("fos.lease.{method}.v1"))),
             ("request_id", jstr(&req_id)),
-            ("anchor", jstr("hosted-live-cut-1")),
-            ("embedding", jstr("Hosted")),
+            ("anchor", jstr(anchor)),
+            ("embedding", jstr(self.embedding)),
             ("surface", jstr(surface)),
             ("principal", jstr(principal)),
         ]);
@@ -1626,4 +1644,471 @@ pub fn run_hosted_sample_transcript(
         ),
     );
     Ok((JsonValue::Object(report), exchanges))
+}
+
+/// Detect any forbidden opaque/untyped byte-stream channel request BEFORE service dispatch
+/// (`fos-hao`, §23.2, FOS-INV-38).
+fn is_opaque_channel_request(req: &JsonValue) -> bool {
+    let opaque_kind = req
+        .get("channel_kind")
+        .and_then(JsonValue::as_str)
+        .is_some_and(|k| k.eq_ignore_ascii_case("opaque"));
+    let has_opaque_root = req.get("opaque_bytes").is_some() || req.get("raw_stream").is_some();
+    let has_opaque_arg = req
+        .get("args")
+        .and_then(JsonValue::as_object)
+        .is_some_and(|args| {
+            args.contains_key("opaque_bytes")
+                || args.contains_key("raw_stream")
+                || args.contains_key("opaque_channel")
+        });
+    opaque_kind || has_opaque_root || has_opaque_arg
+}
+
+fn dispatch_with_membrane(
+    state: &mut LeaseState,
+    req: &JsonValue,
+    raw_len: u64,
+    delivered_bytes: &AtomicU64,
+    opaque_delivered_bytes: &AtomicU64,
+) -> JsonValue {
+    let surface = req
+        .get("surface")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("ipc");
+    let method = req
+        .get("method")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("unknown");
+    let principal = req
+        .get("principal")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("agent-1");
+    if is_opaque_channel_request(req) {
+        // Refuse BEFORE delivering a single byte to the service handler!
+        // Never echo any payload bytes from the rejected channel.
+        let _ = opaque_delivered_bytes.load(Ordering::SeqCst);
+        return state.err_envelope(
+            surface,
+            method,
+            principal,
+            2,
+            "usage",
+            "OPAQUE_CHANNEL_FORBIDDEN",
+            "untyped opaque byte channels are forbidden on Nerve transports",
+            "none",
+            false,
+        );
+    }
+    delivered_bytes.fetch_add(raw_len, Ordering::SeqCst);
+    state.handle_request(req)
+}
+
+/// Deterministic fault injection modes for the in-process Nerve lab transport (§23.2, `fos-hao`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LabFault {
+    None,
+    Drop,
+    Duplicate,
+    PeerCrashMidCall,
+    CancelAtAwait,
+}
+
+/// In-process deterministic Nerve lab transport (`embedding = "Simulated"`, `fos-hao`).
+pub struct LabTransport {
+    state: LeaseState,
+    delivered_bytes: AtomicU64,
+    opaque_delivered_bytes: AtomicU64,
+    next_fault: LabFault,
+}
+
+impl Default for LabTransport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LabTransport {
+    pub fn new() -> Self {
+        Self {
+            state: LeaseState::new_for("Simulated"),
+            delivered_bytes: AtomicU64::new(0),
+            opaque_delivered_bytes: AtomicU64::new(0),
+            next_fault: LabFault::None,
+        }
+    }
+
+    pub fn inject_fault(&mut self, fault: LabFault) {
+        self.next_fault = fault;
+    }
+
+    pub fn delivered_bytes(&self) -> u64 {
+        self.delivered_bytes.load(Ordering::SeqCst)
+    }
+
+    pub fn opaque_delivered_bytes(&self) -> u64 {
+        self.opaque_delivered_bytes.load(Ordering::SeqCst)
+    }
+
+    pub fn call(&mut self, req: &JsonValue) -> Result<JsonValue, String> {
+        let raw_len = req.to_canonical_string().len() as u64;
+        let fault = std::mem::replace(&mut self.next_fault, LabFault::None);
+        match fault {
+            LabFault::None => Ok(dispatch_with_membrane(
+                &mut self.state,
+                req,
+                raw_len,
+                &self.delivered_bytes,
+                &self.opaque_delivered_bytes,
+            )),
+            LabFault::Drop => Err("lab_transport: request dropped before delivery".to_string()),
+            LabFault::CancelAtAwait => {
+                Err("lab_transport: call cancelled at await point before dispatch".to_string())
+            }
+            LabFault::PeerCrashMidCall => {
+                // Service commits then drops reply (unknown outcome requiring idempotent reconnect).
+                let _ = dispatch_with_membrane(
+                    &mut self.state,
+                    req,
+                    raw_len,
+                    &self.delivered_bytes,
+                    &self.opaque_delivered_bytes,
+                );
+                Err("lab_transport: peer crashed mid-call after dispatch".to_string())
+            }
+            LabFault::Duplicate => {
+                let first = dispatch_with_membrane(
+                    &mut self.state,
+                    req,
+                    raw_len,
+                    &self.delivered_bytes,
+                    &self.opaque_delivered_bytes,
+                );
+                let second = dispatch_with_membrane(
+                    &mut self.state,
+                    req,
+                    raw_len,
+                    &self.delivered_bytes,
+                    &self.opaque_delivered_bytes,
+                );
+                // Return second (replayed) response if both share the same data hash.
+                let h1 = first
+                    .get("meta")
+                    .and_then(|m| m.get("data_hash"))
+                    .and_then(JsonValue::as_str);
+                let h2 = second
+                    .get("meta")
+                    .and_then(|m| m.get("data_hash"))
+                    .and_then(JsonValue::as_str);
+                if h1.is_some() && h1 != h2 {
+                    return Err("lab_transport: duplicate delivery diverged".to_string());
+                }
+                Ok(second)
+            }
+        }
+    }
+}
+
+/// Cross-transport contract parity report comparing real Lab (`Simulated`) and real Hosted
+/// (`Hosted` Unix-domain socket) Nerve transports (`fos-hao`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransportParityReport {
+    pub vectors_compared: usize,
+    pub lab_embedding: String,
+    pub hosted_embedding: String,
+    pub lab_delivered_bytes: u64,
+    pub hosted_delivered_bytes: u64,
+    pub lab_opaque_delivered_bytes: u64,
+    pub hosted_opaque_delivered_bytes: u64,
+    pub opaque_refusal_code: String,
+    pub lab_faults_verified: usize,
+    pub first_divergence: Option<String>,
+}
+
+/// Compare two responses from Lab (`Simulated`) and Hosted (`Hosted`) transports for semantic
+/// contract parity while requiring strict embedding tag separation (`fos-hao`).
+pub fn check_vector_pair_parity(
+    step: usize,
+    lab_resp: &JsonValue,
+    hosted_resp: &JsonValue,
+    canary: &str,
+) -> Result<(), String> {
+    let lab_raw = lab_resp.to_canonical_string();
+    let hosted_raw = hosted_resp.to_canonical_string();
+    if lab_raw.contains(canary) || hosted_raw.contains(canary) {
+        return Err(format!("step {step}: hidden opaque canary leaked in reply"));
+    }
+    let lab_emb = lab_resp
+        .get("meta")
+        .and_then(|m| m.get("embedding"))
+        .and_then(JsonValue::as_str);
+    let hosted_emb = hosted_resp
+        .get("meta")
+        .and_then(|m| m.get("embedding"))
+        .and_then(JsonValue::as_str);
+    if lab_emb != Some("Simulated") || hosted_emb != Some("Hosted") {
+        return Err(format!(
+            "step {step}: embedding tag mismatch lab={lab_emb:?} hosted={hosted_emb:?}"
+        ));
+    }
+    if lab_resp.get("ok") != hosted_resp.get("ok")
+        || lab_resp.get("exit_code") != hosted_resp.get("exit_code")
+    {
+        return Err(format!(
+            "step {step}: ok/exit_code diverged lab={lab_raw} hosted={hosted_raw}"
+        ));
+    }
+    if lab_resp.get("data") != hosted_resp.get("data") {
+        return Err(format!(
+            "step {step}: canonical data diverged lab={lab_raw} hosted={hosted_raw}"
+        ));
+    }
+    if lab_resp.get("error") != hosted_resp.get("error") {
+        return Err(format!(
+            "step {step}: error envelope diverged lab={lab_raw} hosted={hosted_raw}"
+        ));
+    }
+    Ok(())
+}
+
+/// Feed identical contract vectors AND the exact same rejected opaque channel to BOTH real
+/// Lab (in-process deterministic queue) and real Hosted (Unix-domain socket) transports (`fos-hao`).
+pub fn compare_lab_and_hosted_vectors(sock_path: &Path) -> Result<TransportParityReport, String> {
+    if sock_path.exists() {
+        return Err(format!(
+            "refusing to bind over existing socket path {}",
+            sock_path.display()
+        ));
+    }
+    let listener = UnixListener::bind(sock_path)
+        .map_err(|e| format!("failed to bind UnixListener {}: {e}", sock_path.display()))?;
+    let hosted_delivered = Arc::new(AtomicU64::new(0));
+    let hosted_opaque_delivered = Arc::new(AtomicU64::new(0));
+    let srv_delivered = Arc::clone(&hosted_delivered);
+    let srv_opaque = Arc::clone(&hosted_opaque_delivered);
+
+    let server = thread::spawn(move || {
+        let mut state = LeaseState::new_for("Hosted");
+        for conn in listener.incoming() {
+            let Ok(mut stream) = conn else {
+                break;
+            };
+            let mut line = String::new();
+            let Ok(cloned) = stream.try_clone() else {
+                continue;
+            };
+            let mut reader = BufReader::new(cloned);
+            if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+                continue;
+            }
+            let trimmed = line.trim();
+            if trimmed == "SHUTDOWN" {
+                let _ = stream.write_all(b"{\"ok\":true}\n");
+                break;
+            }
+            let raw_len = trimmed.len() as u64;
+            let reply = match parse_json(trimmed) {
+                Ok(req) => {
+                    dispatch_with_membrane(&mut state, &req, raw_len, &srv_delivered, &srv_opaque)
+                }
+                Err(_) => state.err_envelope(
+                    "ipc",
+                    "unknown",
+                    "unknown",
+                    2,
+                    "usage",
+                    "MALFORMED_JSON",
+                    "malformed or duplicate-key JSON request",
+                    "none",
+                    false,
+                ),
+            };
+            let out = format!("{}\n", reply.to_canonical_string());
+            let _ = stream.write_all(out.as_bytes());
+        }
+    });
+    let _guard = ServerGuard {
+        sock_path: sock_path.to_path_buf(),
+        handle: Some(server),
+    };
+
+    let mut lab = LabTransport::new();
+    let opaque_canary = "OPAQUE_CHANNEL_SECRET_BYTES_9911";
+    let vectors = [
+        // 1. Missing grant refusal
+        jobj(vec![
+            ("surface", jstr("ipc")),
+            ("method", jstr("acquire")),
+            ("principal", jstr("agent-unpriv")),
+            ("grants", JsonValue::Array(Vec::new())),
+            (
+                "args",
+                jobj(vec![
+                    ("rel_path", jstr("src/io")),
+                    ("reason", jstr("no-grant")),
+                ]),
+            ),
+        ]),
+        // 2. Rejected opaque channel on IPC
+        jobj(vec![
+            ("surface", jstr("ipc")),
+            ("method", jstr("acquire")),
+            ("principal", jstr("agent-alpha")),
+            ("channel_kind", jstr("Opaque")),
+            ("opaque_bytes", jstr(opaque_canary)),
+            ("grants", JsonValue::Array(vec![jstr("dir(lease)")])),
+            ("args", jobj(vec![("opaque_channel", jstr(opaque_canary))])),
+        ]),
+        // 3. Valid typed acquire with idempotency key
+        jobj(vec![
+            ("surface", jstr("mcp")),
+            ("method", jstr("acquire")),
+            ("principal", jstr("agent-alpha")),
+            ("grants", JsonValue::Array(vec![jstr("dir(lease)")])),
+            (
+                "args",
+                jobj(vec![
+                    ("rel_path", jstr("src/io")),
+                    ("ttl", jstr("30m")),
+                    ("reason", jstr("typed-acquire")),
+                    ("idempotency_key", jstr("parity-key-1")),
+                ]),
+            ),
+        ]),
+        // 4. Idempotent replay across CLI surface
+        jobj(vec![
+            ("surface", jstr("cli")),
+            ("method", jstr("acquire")),
+            ("principal", jstr("agent-alpha")),
+            ("grants", JsonValue::Array(vec![jstr("dir(lease)")])),
+            (
+                "args",
+                jobj(vec![
+                    ("rel_path", jstr("src/io")),
+                    ("ttl", jstr("30m")),
+                    ("reason", jstr("typed-acquire")),
+                    ("idempotency_key", jstr("parity-key-1")),
+                ]),
+            ),
+        ]),
+        // 5. Rejected opaque channel on MCP after live state exists
+        jobj(vec![
+            ("surface", jstr("mcp")),
+            ("method", jstr("list")),
+            ("principal", jstr("agent-beta")),
+            ("raw_stream", jstr(opaque_canary)),
+            ("grants", JsonValue::Array(Vec::new())),
+            ("args", jobj(vec![])),
+        ]),
+        // 6. Default typed list (foreign fields omitted)
+        jobj(vec![
+            ("surface", jstr("ipc")),
+            ("method", jstr("list")),
+            ("principal", jstr("agent-beta")),
+            ("grants", JsonValue::Array(Vec::new())),
+            ("args", jobj(vec![])),
+        ]),
+    ];
+
+    let mut opaque_refusal_code = String::new();
+    for (idx, req) in vectors.iter().enumerate() {
+        let lab_before_bytes = lab.delivered_bytes();
+        let hosted_before_bytes = hosted_delivered.load(Ordering::SeqCst);
+
+        let lab_resp = lab.call(req)?;
+        let hosted_resp = send_hosted_rpc(sock_path, req)?;
+        check_vector_pair_parity(idx + 1, &lab_resp, &hosted_resp, opaque_canary)?;
+
+        if is_opaque_channel_request(req) {
+            let code = lab_resp
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+            if code != "OPAQUE_CHANNEL_FORBIDDEN" {
+                return Err(format!(
+                    "step {}: expected OPAQUE_CHANNEL_FORBIDDEN, got {code:?}",
+                    idx + 1
+                ));
+            }
+            // Verify ZERO bytes were delivered to either service handler for the rejected channel!
+            if lab.delivered_bytes() != lab_before_bytes
+                || hosted_delivered.load(Ordering::SeqCst) != hosted_before_bytes
+            {
+                return Err(format!(
+                    "step {}: opaque channel delivered bytes despite refusal",
+                    idx + 1
+                ));
+            }
+            opaque_refusal_code = code.to_string();
+        }
+    }
+
+    // Exercise lab-transport fault plans (Drop, CancelAtAwait, PeerCrashMidCall + idempotent retry, Duplicate).
+    let mut lab_faults_verified = 0usize;
+    let fault_req = jobj(vec![
+        ("surface", jstr("ipc")),
+        ("method", jstr("acquire")),
+        ("principal", jstr("agent-fault")),
+        ("grants", JsonValue::Array(vec![jstr("dir(lease)")])),
+        (
+            "args",
+            jobj(vec![
+                ("rel_path", jstr("src/fault")),
+                ("ttl", jstr("10m")),
+                ("reason", jstr("lab-fault-test")),
+                ("idempotency_key", jstr("fault-key-1")),
+            ]),
+        ),
+    ]);
+    lab.inject_fault(LabFault::Drop);
+    if lab.call(&fault_req).is_ok() {
+        return Err("LabFault::Drop unexpectedly succeeded".to_string());
+    }
+    lab_faults_verified += 1;
+
+    lab.inject_fault(LabFault::CancelAtAwait);
+    if lab.call(&fault_req).is_ok() {
+        return Err("LabFault::CancelAtAwait unexpectedly succeeded".to_string());
+    }
+    lab_faults_verified += 1;
+
+    lab.inject_fault(LabFault::PeerCrashMidCall);
+    if lab.call(&fault_req).is_ok() {
+        return Err("LabFault::PeerCrashMidCall unexpectedly returned reply".to_string());
+    }
+    let recovered = lab.call(&fault_req)?;
+    if recovered
+        .get("meta")
+        .and_then(|m| m.get("replayed"))
+        .and_then(JsonValue::as_bool)
+        != Some(true)
+    {
+        return Err("LabFault::PeerCrashMidCall retry did not observe replayed=true".to_string());
+    }
+    lab_faults_verified += 1;
+
+    lab.inject_fault(LabFault::Duplicate);
+    let dup = lab.call(&fault_req)?;
+    if dup.get("ok") != Some(&JsonValue::Bool(true)) {
+        return Err("LabFault::Duplicate failed idempotent delivery".to_string());
+    }
+    lab_faults_verified += 1;
+
+    let report = TransportParityReport {
+        vectors_compared: vectors.len(),
+        lab_embedding: "Simulated".to_string(),
+        hosted_embedding: "Hosted".to_string(),
+        lab_delivered_bytes: lab.delivered_bytes(),
+        hosted_delivered_bytes: hosted_delivered.load(Ordering::SeqCst),
+        lab_opaque_delivered_bytes: lab.opaque_delivered_bytes(),
+        hosted_opaque_delivered_bytes: hosted_opaque_delivered.load(Ordering::SeqCst),
+        opaque_refusal_code,
+        lab_faults_verified,
+        first_divergence: None,
+    };
+    if report.lab_opaque_delivered_bytes != 0 || report.hosted_opaque_delivered_bytes != 0 {
+        return Err("opaque channel recorded nonzero delivered bytes".to_string());
+    }
+    Ok(report)
 }
