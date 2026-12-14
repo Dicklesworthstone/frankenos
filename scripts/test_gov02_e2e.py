@@ -41,7 +41,7 @@ REGISTRIES = (
 
 # Frozen case inventory: case_id -> (expected_exit, required diagnostic fields)
 CASES = {
-    "clean-live-workspace-scan": (0, ("status=passed", "invariants=8", "models=2", "abi_paths=4", "unsafe_sites=0")),
+    "clean-live-workspace-scan": (0, ("status=passed", "invariants=8", "models=2", "abi_paths=4", "ledger_sites=71", "unsafe_sites=71")),
     "clean-workspace": (0, ("status=passed", "invariants=8", "models=2", "abi_paths=4")),
     "wct-duplicate-id": (1, ("group=Invariants", "row=9", "key=FOS-INV-01", "reason=DuplicateId")),
     "wct-missing-referenced-invariant": (
@@ -100,6 +100,26 @@ CASES = {
             "row=2",
             "key=fos-frame-mm/lib/fos_frame_mm:crates/frame/fos-frame-mm/src/lib.rs:14",
             "reason=UnledgeredUnsafeSite",
+        ),
+    ),
+    "fn3-freestanding-dropped-site": (
+        1,
+        (
+            "status=failed",
+            "group=UnsafeLedger",
+            "row=71",
+            "key=fos-frame-x86_64/lib/fos_frame_x86_64:crates/frame/fos-frame-x86_64/src/hw.rs:720",
+            "reason=UnledgeredUnsafeSite",
+        ),
+    ),
+    "fn3-freestanding-orphan-ledger-row": (
+        1,
+        (
+            "status=failed",
+            "group=UnsafeLedger",
+            "row=72",
+            "key=SITE-ARM-ORPHAN",
+            "reason=StaleLedgerRow",
         ),
     ),
     "fn3-forbidden-allowlist-facade": (
@@ -168,39 +188,61 @@ def live_edges() -> str:
     return result.stdout
 
 
+FREESTANDING_MANIFESTS = (
+    "crates/frame/fos-boot/Cargo.toml",
+    "crates/frame/fos-frame-x86_64/Cargo.toml",
+    "crates/frame/fos-frame-aarch64/Cargo.toml",
+)
+
+
 def live_targets() -> str:
-    result = subprocess.run(
-        ["cargo", "metadata", "--locked", "--offline", "--no-deps", "--format-version", "1"],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    if result.returncode != 0:
-        raise RuntimeError(f"failed to collect live Cargo targets: rc={result.returncode}")
-    try:
-        data = json.loads(result.stdout)
-    except json.JSONDecodeError as exc:
-        raise RuntimeError("invalid Cargo metadata JSON") from exc
-    rows = []
-    for pkg in data["packages"]:
-        for tgt in pkg["targets"]:
-            kind = tgt["kind"][0]
-            src = Path(tgt["src_path"]).resolve().relative_to(ROOT).as_posix()
-            rows.append(f"{pkg['name']}\t{kind}\t{tgt['name']}\t{src}")
-    rows.sort()
+    manifests = [None, *FREESTANDING_MANIFESTS]
+    rows_set: set[str] = set()
+    for manifest in manifests:
+        cmd = ["cargo", "metadata", "--locked", "--offline", "--no-deps", "--format-version", "1"]
+        if manifest is not None:
+            cmd.extend(["--manifest-path", manifest])
+        result = subprocess.run(
+            cmd,
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(f"failed to collect live Cargo targets ({manifest}): rc={result.returncode}")
+        try:
+            data = json.loads(result.stdout)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError("invalid Cargo metadata JSON") from exc
+        for pkg in data["packages"]:
+            for tgt in pkg["targets"]:
+                kind = tgt["kind"][0]
+                src = Path(tgt["src_path"]).resolve().relative_to(ROOT).as_posix()
+                rows_set.add(f"{pkg['name']}\t{kind}\t{tgt['name']}\t{src}")
+    rows = sorted(rows_set)
     if not rows:
         raise RuntimeError("empty Cargo target inventory")
     return "\n".join(rows) + "\n"
 
 
-def copy_clean_fixture(dest: Path, base_edges: str, omit: set[str] | None = None) -> tuple[Path, Path]:
+def copy_clean_fixture(
+    dest: Path,
+    base_edges: str,
+    omit: set[str] | None = None,
+    *,
+    live_ledger: bool = False,
+) -> tuple[Path, Path]:
     reg_dir = dest / "registries"
     reg_dir.mkdir(parents=True)
     for name in REGISTRIES:
         if omit and name in omit:
             continue
-        shutil.copy2(ROOT / "registries" / name, reg_dir / name)
+        if name == "unsafe_ledger.toml" and not live_ledger:
+            # Preserve synthetic host-only fixture gates with zero baseline unsafe sites.
+            (reg_dir / name).write_text("schema = 1\n", encoding="utf-8")
+        else:
+            shutil.copy2(ROOT / "registries" / name, reg_dir / name)
     edges_file = dest / "edges.tsv"
     edges_file.write_text(base_edges, encoding="utf-8")
     sites_file = dest / "unsafe_sites.tsv"
@@ -337,7 +379,10 @@ def prepare_case(
         ]
 
     omit = {"unsafe-crates.toml"} if case == "missing-required-registry" else None
-    edges_file, sites_file = copy_clean_fixture(case_dir, base_edges, omit=omit)
+    use_live_ledger = case in ("fn3-freestanding-dropped-site", "fn3-freestanding-orphan-ledger-row")
+    edges_file, sites_file = copy_clean_fixture(
+        case_dir, base_edges, omit=omit, live_ledger=use_live_ledger
+    )
     reg = case_dir / "registries"
     extra_args: list[str] = []
 
@@ -473,6 +518,52 @@ def prepare_case(
         targets_file = case_dir / "targets.tsv"
         targets_file.write_text(
             "fos-frame-mm\tlib\tfos_frame_mm\tcrates/frame/fos-frame-mm/src/lib.rs\n",
+            encoding="utf-8",
+        )
+        return [
+            "--root",
+            str(case_dir),
+            "--edges-tsv",
+            str(edges_file),
+            "--scan-targets-tsv",
+            str(targets_file),
+        ]
+    elif case in ("fn3-freestanding-dropped-site", "fn3-freestanding-orphan-ledger-row"):
+        for rel_dir in (
+            "crates/frame/fos-boot/src",
+            "crates/frame/fos-frame-aarch64/src",
+            "crates/frame/fos-frame-x86_64/src",
+        ):
+            shutil.copytree(ROOT / rel_dir, case_dir / rel_dir)
+        ledger = reg / "unsafe_ledger.toml"
+        text = ledger.read_text(encoding="utf-8")
+        if case == "fn3-freestanding-dropped-site":
+            marker = '\n[[sites]]\nid = "SITE-X86-028"\n'
+            idx = text.index(marker)
+            next_idx = text.find("\n[[sites]]", idx + len(marker))
+            mutated = text[:idx] + (text[next_idx:] if next_idx != -1 else "\n")
+            ledger.write_text(mutated, encoding="utf-8")
+        else:
+            orphan = (
+                "\n[[sites]]\n"
+                'id = "SITE-ARM-ORPHAN"\n'
+                'package = "fos-frame-aarch64"\n'
+                'target_kind = "lib"\n'
+                'target_name = "fos_frame_aarch64"\n'
+                'path = "crates/frame/fos-frame-aarch64/src/hw.rs"\n'
+                "line = 9999\n"
+                'invariant = "FOS-INV-01"\n'
+                f'safety_invariant = "orphan row control {canary}"\n'
+                'evidence = "negative-control:orphan"\n'
+                'fallback = "none"\n'
+                'no_claim = "Synthetic orphan site"\n'
+            )
+            ledger.write_text(text + orphan, encoding="utf-8")
+        targets_file = case_dir / "targets.tsv"
+        targets_file.write_text(
+            "fos-boot\tbin\tfos-boot\tcrates/frame/fos-boot/src/main.rs\n"
+            "fos-frame-aarch64\tlib\tfos_frame_aarch64\tcrates/frame/fos-frame-aarch64/src/lib.rs\n"
+            "fos-frame-x86_64\tlib\tfos_frame_x86_64\tcrates/frame/fos-frame-x86_64/src/lib.rs\n",
             encoding="utf-8",
         )
         return [

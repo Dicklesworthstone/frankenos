@@ -15,10 +15,12 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))  # Also load from the export under python -I.
+import agt01_evidence as agt01
 import frame_evidence as frame
 import gov01_scaffold as gov01
 import gov02_evidence as gov02
 import mir_evidence as mir
+import test_agt01_e2e as agt01_fixtures
 import test_gov02_e2e as gov02_fixtures
 import test_gov09_e2e as mir_fixtures
 import test_gov09_g1_e2e as mir_g1_fixtures
@@ -171,6 +173,7 @@ ISOLATED = {
         },
         cases={
             "lab09": [
+                "final_efi_map_owns_each_bootstrap_frame_once",
                 "fos_4rf_valid_4k_and_16k_boot_info_and_valid_handle_ops_pass",
                 "fos_4rf_overflowing_extent_and_stale_generation_route_to_distinct_parsers",
                 "fos_2ii_padded_defects_minimize_preserving_classification_and_replay_digest",
@@ -327,6 +330,14 @@ ISOLATED = {
             "refine_e2e": ["refine_e2e_harness_passes_controls"],
         },
     ),
+    "fos-frame-mm": dict(
+        root="frame/fos-frame-mm",
+        targets={"src/lib.rs": ("lib", "fos_frame_mm", "fos-frame-mm")},
+        cases={"fos-frame-mm": [
+            "tests::holes_exhaustion_and_reuse",
+            "tests::refuses_bad_ranges_and_detects_lost_page",
+        ]},
+    ),
     "fos-frame-x86_64": dict(
         root="frame/fos-frame-x86_64",
         targets={
@@ -375,6 +386,7 @@ ISOLATED = {
             ],
             "boot": [
                 "fos_boot_links_both_frame_arch_crates_safely",
+                "only_successful_exit_can_supply_frames",
             ],
         },
     ),
@@ -395,7 +407,6 @@ G0 = {
     "NUC.01/02 differential": ("Simulated", "differential"),
     "LAB.04 kernel oracles": ("Simulated", "oracle"),
     "LAB.09 fuzz replay": ("Simulated", "corpus"),
-    "AGT.01 Nerve surfaces": ("Contract", "bindings"),
     # spec-template cannot qualify GFT.01, SEC.01 and FRM.18 (fos-z8knu).
     "GOV.04 G0 specifications": ("Static", "specifications"),
     "Appendix C G0 checkers": ("Static", "invariants"),
@@ -1189,11 +1200,17 @@ def subjects(staged):
     rows[mir.G2_LANE] = dict(embedding="Static", kind="genmc", checker="gov09-g2",
                              fixture=sha(ROOT / "scripts/test_gov09_g2_e2e.py"), cases=g2_cases)
     gov02_cases = [case for case, _, _ in gov02.CASES]
-    require(len(set(gov02_cases)) == len(gov02_cases) == 40
+    require(len(set(gov02_cases)) == len(gov02_cases) == 42
             and gov02_cases == list(gov02_fixtures.CASES),
             "GOV.02 case inventory mismatch")
     rows[gov02.LANE] = dict(embedding="Static", kind="registry", checker="gov02",
                             fixture=sha(ROOT / "scripts/test_gov02_e2e.py"), cases=gov02_cases)
+    agt01_cases = [case for case, _, _ in agt01.CASES]
+    require(len(set(agt01_cases)) == len(agt01_cases) == 23
+            and agt01_cases == list(agt01_fixtures.FROZEN_CASES),
+            "AGT.01 case inventory mismatch")
+    rows[agt01.LANE] = dict(embedding=agt01.EMBEDDING, kind="bindings", checker="agt01",
+                            fixture=sha(ROOT / "scripts/test_agt01_e2e.py"), cases=agt01_cases)
     rows[LAB02_LANE] = dict(embedding="Simulated", kind="seeds", checker="lab02",
                             fixture=sha(ROOT / "scripts/test_lab02_e2e.py"),
                             cases=[f"objects-v1/{slot}" for slot in range(8)])
@@ -1414,6 +1431,21 @@ def gov02_verdict(log, rc, expected):
     return result if complete or result == FAIL else MISSING
 
 
+def agt01_verdict(log, rc, expected):
+    """Require a successful AGT.01 Nerve harness and complete IPC/MCP/CLI surface evidence."""
+    interrupted = rc is None or rc in (102, 103, 120, 124) or rc < 0
+    if rc != 0 and not interrupted:
+        return FAIL
+    try:
+        complete = agt01.complete(log, expected, decode, interrupted)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return FAIL
+    verdicts = tests(log, rc, {agt01.LANE: dict(cases=[agt01.TEST])},
+                     {"tests/agt01_e2e.rs agt01_e2e": agt01.LANE})
+    result = verdicts["cargo-test"]
+    return result if complete or result == FAIL else MISSING
+
+
 def lab02_observation(line, manifest):
     """Recompute each public stimulus and the settlement race from the challenge."""
     require(line.startswith(lab02.FRESH_PREFIX), "missing LAB.02 prefix")
@@ -1552,7 +1584,7 @@ def judge(expected, report):
         require((rc is None or type(rc) is int) and isinstance(log, str), "malformed output")
         require(receipt["binding"] == binding(expected, target, rc, log), "stale receipt")
         if (target not in ("fmt", mir.G2_LANE)
-                and (target not in lanes or target in (mir.LANE, gov02.LANE))
+                and (target not in lanes or target in (mir.LANE, gov02.LANE, agt01.LANE))
                 and rc == 0
                 and not verify_source(log, expected["commands"][target], expected["files"])):
             rc = None
@@ -1595,6 +1627,8 @@ def judge(expected, report):
             results[target] = gov09_g2_verdict(log, rc, expected)
         elif target == gov02.LANE:
             results[target] = gov02_verdict(log, rc, expected)
+        elif target == agt01.LANE:
+            results[target] = agt01_verdict(log, rc, expected)
         elif target in isolated_tests:
             crate = isolated[isolated_tests[target]]
             results.update(tests(log, rc, crate["fixtures"], crate["harnesses"], aggregate=target))
@@ -1659,7 +1693,7 @@ def record(manifest, target, rc, log):
         r"|\{\"status\": \"unavailable\")")
     lines = []
     canary = (hashlib.sha256(manifest["run"].encode()).hexdigest()
-              if target in (mir.LANE, mir.G2_LANE, gov02.LANE) else None)
+              if target in (mir.LANE, mir.G2_LANE, gov02.LANE, agt01.LANE) else None)
     for line in log.splitlines():
         if target in frame.LANES:
             if not line.startswith("row="):
@@ -1699,6 +1733,8 @@ def record(manifest, target, rc, log):
                 lines.append("row=gov09 {}")
             elif target == mir.G2_LANE:
                 lines.append("row=gov09-g2 {}")
+            elif target == agt01.LANE:
+                lines.append("row=agt01 {}")
             else:
                 lines.append("row=gov02 {}")
         elif line.startswith("AssertionError"):
@@ -1753,11 +1789,14 @@ def efi_product(arch):
     return sha(path) if path.is_file() and path.resolve() == path and path.stat().st_size else None
 
 
-def execute(manifest, paths, *, timeout=600, static_only=False, frame_only=False):
+def execute(manifest, paths, *, timeout=600, static_only=False, frame_only=False, agt01_only=False):
     records = []
     verified_lab02 = None
     verified_efi = {}
     for name, command in manifest["commands"].items():
+        if agt01_only and name != agt01.LANE:
+            records.append(record(manifest, name, None, "not executed in --agt01-only mode"))
+            continue
         if frame_only and name not in frame.BUILDS and name not in frame.LANES:
             records.append(record(manifest, name, None, "not executed in --frame-only mode"))
             continue
@@ -1906,6 +1945,8 @@ def main():
                            help="run local checks without builds, retaining every required lane")
     selection.add_argument("--frame-only", action="store_true",
                            help="build and boot both EFI targets, retaining every required lane")
+    selection.add_argument("--agt01-only", action="store_true",
+                           help="run the AGT.01 Nerve lane only, retaining every required lane")
     args = parser.parse_args()
     staged = args.mode == "staged"
     remote, paths = remote_cargo(args)
@@ -1955,6 +1996,11 @@ def main():
         "--test", "gov02_e2e", "--config", f'env.FOS_GOV02_RUN="{run}"',
         "--", "--show-output",
     ]
+    commands[agt01.LANE] = remote + [
+        "test", "--manifest-path", "crates/tools/nervec/Cargo.toml",
+        "--locked", "--offline", "-j", "1", "--test", "agt01_e2e",
+        "--config", f'env.FOS_AGT01_RUN="{run}"', "--", "--show-output",
+    ]
     mir_harnesses, mir_ignored = mir_inventory(mir_cargo_metadata())
     unreviewed = unreviewed_workspaces()
     require(not unreviewed, f"unreviewed separate Cargo workspaces {unreviewed}")
@@ -1972,11 +2018,13 @@ def main():
                     mir_inputs=mir_fixtures.fixture_digests(run),
                     mir_lock=sha(ROOT / "crates/lab/fos-mir-gate/Cargo.lock"),
                     gov02_inputs=gov02_fixtures.fixture_digests(run),
+                    agt01_inputs=agt01_fixtures.fixture_digests(ROOT / "nerve/lease.nerve"),
                     lock=sha(ROOT / "Cargo.lock"), commands=commands, fixtures=freeze(),
                     files=exported_files(), subjects=subjects(staged))
     print(f"tree={args.tree} mode={args.mode} run={run}", flush=True)
     if not args.verify:
-        report = execute(manifest, paths, static_only=args.static_only, frame_only=args.frame_only)
+        report = execute(manifest, paths, static_only=args.static_only,
+                         frame_only=args.frame_only, agt01_only=args.agt01_only)
         dest = ROOT / f"{run}.json"
         with dest.open("x") as f:
             json.dump(report, f)
@@ -1997,6 +2045,8 @@ def main():
         print(f"gov09_g2 cases={len(mir.G2_CASES)} passed={len(mir.G2_CASES)}")
     if results[gov02.LANE] == PASS:
         print(f"gov02 cases={len(gov02.CASES)} passed={len(gov02.CASES)}")
+    if results[agt01.LANE] == PASS:
+        print(f"agt01 cases={len(agt01.CASES)} passed={len(agt01.CASES)}")
     for name, result in results.items():
         print(f"{result}  {name}")
     counts = Counter(results.values())

@@ -200,10 +200,15 @@ fn scan_targets(
     let mut sites = Vec::new();
     for (target, resolved) in targets.iter().zip(resolved_paths) {
         let mut files = Vec::new();
-        if target.target_kind == "lib"
-            && resolved.file_name().and_then(|s| s.to_str()) == Some("lib.rs")
-            && let Some(parent) = resolved.parent()
-        {
+        let is_crate_dir_root = (target.target_kind == "lib"
+            && resolved.file_name().and_then(|s| s.to_str()) == Some("lib.rs"))
+            || (target.target_kind == "bin"
+                && resolved.file_name().and_then(|s| s.to_str()) == Some("main.rs")
+                && resolved.parent().is_some_and(|p| {
+                    p.file_name().and_then(|s| s.to_str()) == Some("src")
+                        && !p.join("lib.rs").exists()
+                }));
+        if is_crate_dir_root && let Some(parent) = resolved.parent() {
             let mut other = all_roots.clone();
             other.remove(&resolved);
             collect_module_files(parent, &other, &mut files)?;

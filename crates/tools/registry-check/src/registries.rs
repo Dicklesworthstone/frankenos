@@ -762,6 +762,14 @@ pub fn scan_rust_unsafe_lines(source: &str) -> Vec<u64> {
             }
             if &bytes[start..i] == b"unsafe" {
                 hits.push(line);
+            } else if &bytes[start..i] == b"global_asm" {
+                let mut k = i;
+                while k < len && matches!(bytes[k], b' ' | b'\t') {
+                    k += 1;
+                }
+                if k < len && bytes[k] == b'!' {
+                    hits.push(line);
+                }
             }
             continue;
         }

@@ -301,7 +301,7 @@ class Landing(unittest.TestCase):
         self.assertEqual(len(builds), 2)
 
     def test_registry_cli_requires_current_complete_events(self):
-        self.assertEqual(len(set(case for case, _, _ in gate.GOV02_CASES)), 40)
+        self.assertEqual(len(set(case for case, _, _ in gate.GOV02_CASES)), 42)
         base = "9" * 40
         run = "00000000-1111-2222-3333-444444444444"
         common = dict(tree=base, run=run, embedding="Static",
@@ -315,7 +315,7 @@ class Landing(unittest.TestCase):
                  diagnostic=gate.gov02_diagnostic(code, fields))
             for i, (case, code, fields) in enumerate(gate.GOV02_CASES, 1)
         ]
-        summary = dict(common, attempt="fos-gov02-e2e-fixture", expected=40, passed=40,
+        summary = dict(common, attempt="fos-gov02-e2e-fixture", expected=42, passed=42,
                        failed=[], unrun=[], duplicates=[], foreign=[], events="events.jsonl")
 
         def judge(rows, terminal=summary):
@@ -1061,7 +1061,7 @@ class Landing(unittest.TestCase):
     def test_gov02_attempt_inputs_overlay_and_incomplete_evidence(self):
         run = "cf38b934-d853-44c9-8390-baea7f455184"
         inputs = gate.gov02_fixtures.fixture_digests(run)
-        self.assertEqual(len(inputs), 40)
+        self.assertEqual(len(inputs), 42)
         self.assertEqual(inputs, gate.gov02_fixtures.fixture_digests(run))
         self.assertNotEqual(
             inputs["fn3-omitted-compiled-unsafe-site"],
@@ -1162,8 +1162,8 @@ class Landing(unittest.TestCase):
             attempt=attempt,
             tree=base,
             embedding="Static",
-            expected=40,
-            passed=40,
+            expected=42,
+            passed=42,
             failed=[],
             unrun=[],
             duplicates=[],
@@ -1831,7 +1831,7 @@ class Landing(unittest.TestCase):
     def test_frame_rechecks_guest_identity_and_first_divergence(self):
         manifest = dict(self.expected, run=str(uuid.uuid4()))
         loader = "loader slot=0 trial=0 exit_boot_services=1 bootinfo_validated=1 probe_signature=1"
-        ready = "ready granule=4096 status=brought_up"
+        ready = "ready granule=4096 status=brought_up frames=7153 restored=7153 passes=2"
         streams = {
             "x86_64": (
                 "frm02", "clean-1", "fos-64e-721-clean-boot-rdrand", "q35", "qemu64,+smep,+smap,+x2apic,+rdrand",
@@ -1863,6 +1863,10 @@ class Landing(unittest.TestCase):
             rows[arch] = row
             log = "row=frame " + json.dumps(row)
             self.assertEqual(gate.frame_row(log, manifest, arch, 1), row)
+            for damaged in (log.replace("restored=7153", "restored=7152"), log.replace("7153", "32768"),
+                            log.replace(" frames=7153", ""), log.replace("passes=2", "passes=1")):
+                with self.assertRaises(ValueError):
+                    gate.frame_row(damaged, manifest, arch, 1)
             for field in ("bootinfo_bytes=296", "bootinfo_ro=1", "stack_mapped=1", "handoff_mapped=1"):
                 with self.assertRaises(ValueError):
                     gate.frame_row(log.replace(" " + field, ""), manifest, arch, 1)
@@ -1887,7 +1891,6 @@ class Landing(unittest.TestCase):
         lanes = gate.subjects(False)
         self.assertEqual({k for k in lanes if lanes[k]["checker"] is None}, {
             "NUC.01/02 differential", "LAB.04 kernel oracles", "LAB.09 fuzz replay",
-            "AGT.01 Nerve surfaces",
             "GOV.04 G0 specifications", "Appendix C G0 checkers",
         })
         for name, count in (("FRM.02 QEMU x86_64", 15), ("FRM.03 QEMU aarch64", 16)):
@@ -1901,7 +1904,10 @@ class Landing(unittest.TestCase):
         self.assertEqual(lanes["GOV.09 G2 GenMC verification"]["checker"], "gov09-g2")
         self.assertEqual(len(lanes["GOV.09 G2 GenMC verification"]["cases"]), 16)
         self.assertEqual(lanes["GOV.02 registries and unsafe ledger"]["checker"], "gov02")
-        self.assertEqual(len(lanes["GOV.02 registries and unsafe ledger"]["cases"]), 40)
+        self.assertEqual(len(lanes["GOV.02 registries and unsafe ledger"]["cases"]), 42)
+        self.assertEqual(lanes["AGT.01 Nerve surfaces"]["checker"], "agt01")
+        self.assertEqual(lanes["AGT.01 Nerve surfaces"]["embedding"], "Hosted+Contract")
+        self.assertEqual(len(lanes["AGT.01 Nerve surfaces"]["cases"]), 23)
         self.assertIsNone(lanes["GOV.04 G0 specifications"]["checker"])
         spec = lanes["spec-template"]
         self.assertEqual(spec["checker"], "unittest")
@@ -1936,6 +1942,182 @@ class Landing(unittest.TestCase):
         self.assertTrue(gate.linux_probes(a + "\n" + b, cases))
         for other in (a, "", b.replace("x86_64", "aarch64"), b.replace("Some(2)", "None")):
             self.assertFalse(gate.linux_probes(a + "\n" + other, cases))
+
+    def test_agt01_lane_requires_complete_surfaces_and_rejects_omitted_mcp_foreign_and_zero(self):
+        run = "00000000-0000-0000-0000-00000000a601"
+        base = "a" * 40
+        attempt = "fos-agt01-e2e-complete"
+        inputs = gate.agt01_fixtures.fixture_digests()
+        self.assertEqual(len(inputs), 23)
+        manifest = dict(
+            self.expected,
+            mode="committed",
+            base=base,
+            run=run,
+            commands={gate.agt01.LANE: ["--no-overlay"]},
+            agt01_inputs=inputs,
+            subjects={
+                gate.agt01.LANE: gate.subjects(False)[gate.agt01.LANE],
+                "GOV.04 G0 specifications": gate.subjects(False)["GOV.04 G0 specifications"],
+            },
+        )
+        harness = (
+            "     Running tests/agt01_e2e.rs (target/debug/deps/agt01_e2e-deadbeef)\n"
+            "running 1 test\n"
+            f"test {gate.agt01.TEST} ... ok\n"
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"
+            "[RCH] remote worker (1.0s)\n"
+        )
+        rows = [
+            dict(
+                run=run,
+                attempt=attempt,
+                step=i,
+                case=case,
+                surface_scope=scope,
+                surfaces=dict(ipc=8, mcp=5, cli=6) if case in gate.agt01.HOSTED_CASES else None,
+                embedding=gate.agt01.EMBEDDING,
+                target="nervec",
+                tree=base,
+                fixture=inputs[case],
+                expected=code,
+                observed=code,
+                matched=True,
+                first_divergence=None,
+                leaked_canary=False,
+                elapsed_ms=2,
+                replay_cmd=gate.agt01.REPLAY,
+            )
+            for i, (case, code, scope) in enumerate(gate.agt01.CASES, 1)
+        ]
+        summary = dict(
+            run=run,
+            attempt=attempt,
+            tree=base,
+            embedding=gate.agt01.EMBEDDING,
+            expected=23,
+            passed=23,
+            failed=[],
+            unrun=[],
+            duplicates=[],
+            foreign=[],
+            events="events.jsonl",
+            replay_cmd=gate.agt01.REPLAY,
+            source_sha256_unchanged=True,
+        )
+
+        def render(selected_rows, terminal=summary, banner=harness):
+            out = banner + "".join("row=agt01 " + json.dumps(r, sort_keys=True) + "\n" for r in selected_rows)
+            if terminal is not None:
+                out += "row=agt01-summary " + json.dumps(terminal, sort_keys=True) + "\n"
+            return out
+
+        # 1. Valid complete 23-case AGT.01 receipt passes.
+        full_log = render(rows)
+        self.assertEqual(gate.agt01_verdict(full_log, 0, manifest), gate.PASS)
+
+        # 2. fos-o8h0r specific control: omit JUST MCP wire cases while keeping IPC and CLI.
+        no_mcp_rows = [r for r in rows if r["surface_scope"] != "mcp"]
+        self.assertEqual(len(no_mcp_rows), 21)
+        honest_unrun_summary = dict(
+            summary,
+            passed=21,
+            unrun=["fos-ixi-v1-wire-accept-mcp", "fos-ixi-mutated-wire-reject-mcp"],
+        )
+        self.assertEqual(
+            gate.agt01_verdict(render(no_mcp_rows, honest_unrun_summary), 0, manifest),
+            gate.MISSING,
+        )
+        self.assertEqual(
+            gate.agt01_verdict(render(no_mcp_rows, None), 0, manifest),
+            gate.MISSING,
+        )
+        # Lying summary claiming 23 passed when MCP rows were omitted fails!
+        self.assertEqual(
+            gate.agt01_verdict(render(no_mcp_rows, summary), 0, manifest),
+            gate.FAIL,
+        )
+
+        # 3. Hosted surface denominator missing MCP (mcp=0 while ipc>0, cli>0) -> MISSING!
+        zero_mcp_hosted = copy.deepcopy(rows)
+        for r in zero_mcp_hosted:
+            if r["case"] == "fos-jdt-hosted-sample-three-surfaces":
+                r["surfaces"] = dict(ipc=8, mcp=0, cli=6)
+        self.assertEqual(
+            gate.agt01_verdict(render(zero_mcp_hosted), 0, manifest),
+            gate.MISSING,
+        )
+
+        # 4. Zero executed cases never passes!
+        zero_harness = (
+            "     Running tests/agt01_e2e.rs (target/debug/deps/agt01_e2e-deadbeef)\n"
+            "running 0 tests\n"
+            "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"
+            "[RCH] remote worker (1.0s)\n"
+        )
+        self.assertEqual(gate.agt01_verdict(zero_harness, 0, manifest), gate.MISSING)
+        self.assertEqual(
+            gate.agt01_verdict(render([], summary, zero_harness), 0, manifest),
+            gate.FAIL,
+        )
+
+        # 5. Foreign, stale, wrong-embedding, duplicate, and unredacted canary receipts fail!
+        for mutation in (
+            dict(target="foreign-bin"),
+            dict(embedding="Simulated"),
+            dict(run="00000000-0000-0000-0000-00000000ffff"),
+            dict(tree="b" * 40),
+            dict(fixture="0" * 64),
+            dict(case="foreign-case"),
+            dict(matched=False),
+            dict(leaked_canary=True),
+        ):
+            bad_rows = copy.deepcopy(rows)
+            bad_rows[0] = bad_rows[0] | mutation
+            self.assertEqual(
+                gate.agt01_verdict(render(bad_rows), 0, manifest),
+                gate.FAIL,
+                mutation,
+            )
+        # Duplicate step fails.
+        self.assertEqual(
+            gate.agt01_verdict(render([*rows, rows[0]]), 0, manifest),
+            gate.FAIL,
+        )
+        # Unredacted canary fails both directly and through record() redaction.
+        canary = hashlib.sha256(run.encode()).hexdigest()
+        self.assertEqual(
+            gate.agt01_verdict(full_log + f"leaked={canary}\n", 0, manifest),
+            gate.FAIL,
+        )
+        redacted = gate.record(manifest, gate.agt01.LANE, 0, full_log + f"leaked={canary}\n")
+        self.assertNotIn(canary, redacted["log"])
+        self.assertEqual(gate.agt01_verdict(redacted["log"], 0, manifest), gate.FAIL)
+
+        # 6. Staged overlay tree binding check.
+        preview = dict(manifest, mode="staged", commands={gate.agt01.LANE: ["--overlay-path", "nerve/lease.nerve"]})
+        self.assertEqual(gate.agt01_verdict(full_log, 0, preview), gate.FAIL)
+        overlay_tree = f"{base}-overlay-{'c' * 64}"
+        overlay_rows = [r | dict(tree=overlay_tree) for r in rows]
+        overlay_summary = summary | dict(tree=overlay_tree)
+        self.assertEqual(
+            gate.agt01_verdict(render(overlay_rows, overlay_summary), 0, preview),
+            gate.PASS,
+        )
+
+        # 7. Omitting the AGT.01 receipt leaves it MISSING while preserving unrelated missing G0 lanes.
+        full_manifest = dict(
+            manifest,
+            subjects=gate.subjects(False),
+            files={},
+        )
+        omitted_verdicts = gate.judge(
+            full_manifest,
+            dict(manifest=full_manifest, receipts=[]),
+        )
+        self.assertEqual(omitted_verdicts[gate.agt01.LANE], gate.MISSING)
+        self.assertEqual(omitted_verdicts["GOV.04 G0 specifications"], gate.MISSING)
+        self.assertEqual(gate.verdict(list(omitted_verdicts.values())), 2)
 
 
 if __name__ == "__main__":

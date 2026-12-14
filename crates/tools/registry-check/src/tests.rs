@@ -426,6 +426,7 @@ mod gov02_tests {
     };
     use crate::toml;
 
+    #[derive(Clone)]
     struct OwnedRegistries {
         invariants: String,
         unsafe_crates: String,
@@ -452,7 +453,7 @@ mod gov02_tests {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
     }
 
-    fn load_repo_registries() -> OwnedRegistries {
+    fn load_live_repo_registries() -> OwnedRegistries {
         let dir = repo_root().join("registries");
         OwnedRegistries {
             invariants: fs::read_to_string(dir.join("invariants.toml")).expect("invariants.toml"),
@@ -466,6 +467,13 @@ mod gov02_tests {
             linux_observations: fs::read_to_string(dir.join("linux_abi_observations.json"))
                 .expect("paired Linux observations"),
         }
+    }
+
+    /// Host-only synthetic fixture registries (zero unsafe sites) preserving host-only unit gates.
+    fn load_repo_registries() -> OwnedRegistries {
+        let mut regs = load_live_repo_registries();
+        regs.unsafe_ledger = "schema = 1\n".to_owned();
+        regs
     }
 
     fn live_scaffold_edges() -> Vec<CargoEdgeObservation> {
@@ -495,17 +503,143 @@ mod gov02_tests {
 
     #[test]
     fn real_workspace_registries_and_sources_pass_gov02() {
-        let regs = load_repo_registries();
-        let report = check_registry_texts(&regs.as_texts(), &[], &live_scaffold_edges())
-            .expect("workspace registries must pass");
+        let root = repo_root();
+        let live_regs = load_live_repo_registries();
+
+        // Collect all freestanding UEFI and Frame unsafe sites across both architectures.
+        let mut freestanding_sites = Vec::new();
+        for (pkg, kind, name, rel) in [
+            (
+                "fos-boot",
+                "bin",
+                "fos-boot",
+                "crates/frame/fos-boot/src/cfg.rs",
+            ),
+            (
+                "fos-boot",
+                "bin",
+                "fos-boot",
+                "crates/frame/fos-boot/src/main.rs",
+            ),
+            (
+                "fos-frame-aarch64",
+                "lib",
+                "fos_frame_aarch64",
+                "crates/frame/fos-frame-aarch64/src/discovery.rs",
+            ),
+            (
+                "fos-frame-aarch64",
+                "lib",
+                "fos_frame_aarch64",
+                "crates/frame/fos-frame-aarch64/src/hw.rs",
+            ),
+            (
+                "fos-frame-aarch64",
+                "lib",
+                "fos_frame_aarch64",
+                "crates/frame/fos-frame-aarch64/src/lib.rs",
+            ),
+            (
+                "fos-frame-aarch64",
+                "lib",
+                "fos_frame_aarch64",
+                "crates/frame/fos-frame-aarch64/src/markers.rs",
+            ),
+            (
+                "fos-frame-aarch64",
+                "lib",
+                "fos_frame_aarch64",
+                "crates/frame/fos-frame-aarch64/src/mmu.rs",
+            ),
+            (
+                "fos-frame-aarch64",
+                "lib",
+                "fos_frame_aarch64",
+                "crates/frame/fos-frame-aarch64/src/vectors.rs",
+            ),
+            (
+                "fos-frame-x86_64",
+                "lib",
+                "fos_frame_x86_64",
+                "crates/frame/fos-frame-x86_64/src/hw.rs",
+            ),
+            (
+                "fos-frame-x86_64",
+                "lib",
+                "fos_frame_x86_64",
+                "crates/frame/fos-frame-x86_64/src/idt.rs",
+            ),
+            (
+                "fos-frame-x86_64",
+                "lib",
+                "fos_frame_x86_64",
+                "crates/frame/fos-frame-x86_64/src/lib.rs",
+            ),
+            (
+                "fos-frame-x86_64",
+                "lib",
+                "fos_frame_x86_64",
+                "crates/frame/fos-frame-x86_64/src/markers.rs",
+            ),
+            (
+                "fos-frame-x86_64",
+                "lib",
+                "fos_frame_x86_64",
+                "crates/frame/fos-frame-x86_64/src/paging.rs",
+            ),
+        ] {
+            let src = fs::read_to_string(root.join(rel)).expect("read freestanding source");
+            for line in scan_rust_unsafe_lines(&src) {
+                freestanding_sites.push(UnsafeSiteObservation {
+                    package: pkg.into(),
+                    target_kind: kind.into(),
+                    target_name: name.into(),
+                    path: rel.into(),
+                    line,
+                });
+            }
+        }
+
+        let report = check_registry_texts(
+            &live_regs.as_texts(),
+            &freestanding_sites,
+            &live_scaffold_edges(),
+        )
+        .expect("live workspace + freestanding registries must pass");
         assert_eq!(report.invariants, 8);
         assert_eq!(report.allowlist, 16);
-        assert_eq!(report.ledger_sites, 0);
+        assert_eq!(report.ledger_sites, 71);
+        assert_eq!(report.unsafe_sites, 71);
         assert_eq!(report.models, 2);
         assert_eq!(report.abi_paths, 4);
 
-        // Verify real workspace crate source files contain zero code-level `unsafe` tokens.
-        let root = repo_root();
+        // Negative control 1 (fos-aw9zc): an unledgered/dropped ledger row fails closed.
+        let cut = live_regs
+            .unsafe_ledger
+            .rfind("\n[[sites]]")
+            .expect("last ledger row");
+        let mut dropped_ledger = live_regs.clone();
+        dropped_ledger.unsafe_ledger.truncate(cut);
+        let err_dropped = check_registry_texts(
+            &dropped_ledger.as_texts(),
+            &freestanding_sites,
+            &live_scaffold_edges(),
+        )
+        .expect_err("dropped ledger row must fail");
+        assert_eq!(err_dropped.group, RegistryGroup::UnsafeLedger);
+        assert_eq!(err_dropped.reason, RegistryReason::UnledgeredUnsafeSite);
+
+        // Negative control 2 (fos-aw9zc): an orphan ledger row whose site is absent fails closed.
+        let err_orphan = check_registry_texts(
+            &live_regs.as_texts(),
+            &freestanding_sites[..freestanding_sites.len() - 1],
+            &live_scaffold_edges(),
+        )
+        .expect_err("orphan ledger row must fail");
+        assert_eq!(err_orphan.group, RegistryGroup::UnsafeLedger);
+        assert_eq!(err_orphan.reason, RegistryReason::StaleLedgerRow);
+
+        // Verify real root-workspace crate source files still contain zero code-level unsafe tokens.
         for rel in [
             "crates/lab/fos-seam/src/lib.rs",
             "crates/lab/fos-reference/src/lib.rs",
@@ -870,6 +1004,12 @@ fn real() {
         assert_eq!(
             scan_rust_unsafe_lines("unsafe fn f() { unsafe {} }"),
             vec![1, 1]
+        );
+        assert_eq!(
+            scan_rust_unsafe_lines(
+                "const global_asm: u8 = 0;\ncore::arch::global_asm!(\"nop\");\n"
+            ),
+            vec![2]
         );
         assert!(check_cargo_edges(&[]).is_err());
     }
