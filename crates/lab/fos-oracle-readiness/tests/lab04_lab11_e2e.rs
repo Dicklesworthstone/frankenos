@@ -1,0 +1,40 @@
+//! Integrated E2E Rust test wrapper verifying `scripts/test_lab11_e2e.py` (`fos-t6oo6`)
+//! and `scripts/test_lab04_e2e.py` (`fos-wse` / `fos-3iml4`) against the freshly built
+//! `fos-oracle-readiness` binary.
+#![forbid(unsafe_code)]
+
+use std::path::Path;
+use std::process::Command;
+
+#[test]
+fn lab11_and_lab04_e2e_harnesses_pass_all_cases() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let bin = env!("CARGO_BIN_EXE_fos-oracle-readiness");
+
+    for (script, expected_cases) in [
+        ("scripts/test_lab11_e2e.py", 6usize),
+        ("scripts/test_lab04_e2e.py", 12usize),
+    ] {
+        let output = Command::new("python3")
+            .args(["-IB", script, "--bin"])
+            .arg(bin)
+            .current_dir(&root)
+            .output()
+            .expect("launch E2E harness");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "{script} failed (exit {:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status.code()
+        );
+        let total_needle = format!("\"cases_total\": {expected_cases}");
+        let passed_needle = format!("\"cases_passed\": {expected_cases}");
+        assert!(
+            stdout.contains(&total_needle)
+                && stdout.contains(&passed_needle)
+                && stdout.contains("\"cases_failed\": 0"),
+            "{script} did not report {expected_cases}/{expected_cases} clean passes:\n{stdout}"
+        );
+    }
+}

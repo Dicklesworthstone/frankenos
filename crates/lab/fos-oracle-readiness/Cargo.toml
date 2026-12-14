@@ -1,0 +1,14 @@
+[workspace]
+
+[package]
+name = "fos-oracle-readiness"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+fos-reference = { path = "../fos-reference" }
+fos-lab = { path = "../fos-lab" }
+
+[lints.rust]
+unsafe_code = "forbid"
