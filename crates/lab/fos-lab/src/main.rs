@@ -24,6 +24,7 @@ fn main() -> Result<(), String> {
     let trace = match args.as_slice() {
         [] => fos_lab::campaign(tree)?,
         [cmd] if cmd == "cpu" => fos_lab::cpu::campaign(tree)?,
+        [cmd] if cmd == "unified" => fos_lab::cpu::scheduler::campaign(tree)?,
         [cmd] if cmd == "budgets" => fos_lab::budget_campaign(tree)?,
         [cmd, flag] if cmd == "budgets" && flag == "--leak" => fos_lab::budget_leak(tree)?,
         [cmd] if cmd == "objects" => fos_lab::objects::campaign(tree, None)?,
@@ -36,7 +37,7 @@ fn main() -> Result<(), String> {
         }
         _ => {
             return Err(
-                "usage: fos-lab [cpu | budgets [--leak] | objects [SEED] | nmi-abandon MODE HOLDS]"
+                "usage: fos-lab [cpu | unified | budgets [--leak] | objects [SEED] | nmi-abandon MODE HOLDS]"
                     .into(),
             );
         }

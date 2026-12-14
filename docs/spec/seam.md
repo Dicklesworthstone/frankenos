@@ -60,6 +60,24 @@ and fail the run even if the caller discards the error.
 On failure or unwind revoke the baton and drop undispatched
 callbacks, including callbacks that captured a copy of the handle.
 
+The `unified` campaign runs seeds 0 through 31. Queue a borrowed one-byte
+write of B over A, then park CPU 0. At tick 50 make a cancellation timer,
+the I/O turn and a task wake eligible together. Dispatch one per tick.
+The CPU must recheck after a wake and park again if the result is pending.
+Either wake can find a CPU already runnable. Cancellation before I/O must
+leave A untouched and skip the write callback. Cancellation after I/O must
+preserve the successful count and B, even if the CPU has yet to collect it.
+Give the root two CPU units and three one-byte I/O operations. While the
+scheduler holds service ticket 0, both teardown units must be protected.
+Both outcomes must retire the ticket and refund exactly one unit. Including
+setup and readback, charge two bytes and operations on cancellation, three
+on success. Reject any mismatch in the owner, balances or storage clock.
+Require both outcomes, a re-park and all six relative orders of the tied
+events. Replay in another process, checking the tree, seed, ready identities
+and choice before each dispatch, plus every boundary, log, readback and EOF.
+This exercises `LabTurn` in the simulator. The asupersync LabRuntime binding
+still requires an admitted pin.
+
 ### LAB.01 and HST.01 shared vectors
 
 Only backend modules possess values of their concrete origin types. The public seam accepts a borrow of that producer to issue evidence. Neither a clock reading nor a copied payload exposes the producer. Compile-fail clients must try to construct the real producer, rewrap a simulated value as Hosted, and mix origins.

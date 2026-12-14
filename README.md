@@ -609,6 +609,20 @@ cargo run --quiet --locked --offline -p fos-lab --bin fos-lab |
   cargo run --quiet --locked --offline -p fos-lab --bin spark-replay
 ```
 
+The `unified` experiment queues a write of B over A. At tick 50 a cancellation
+timer, the write and a task wake all become eligible. In seed 0 the CPU wakes
+early, finds no result and parks again. The timer has already cancelled the
+write, so the file still contains A (byte 65). In seed 1 the write wins and
+the file contains B (byte 66). Both paths return the CPU unit reserved for
+the pending write. Only the successful write spends an I/O operation.
+Replay checks the balances, file contents and ready sets across 32 seeds.
+This uses the simulated storage backend.
+
+```sh
+cargo run --quiet --locked --offline -p fos-lab -- unified |
+  cargo run --quiet --locked --offline -p fos-lab --bin spark-replay -- unified
+```
+
 To see what happens when a deadline falls between reservation and commit, run the budget experiment. In the first six cases the helper gets 5 cost units and 4 CPU units. Its priority request of 9 is capped at 4. A commit at tick 69 stands. At tick 70 the work deadline wins, and the helper can still roll back. If cleanup expires at tick 72 with a member still present, the trace retains the outstanding reservation in Draining. Forced termination requires the future kernel.
 
 Three of those cases reserve two of the helper's four CPU units for cleanup. In `GraceReturned` the helper uses one and returns the other at close. In `GraceExhausted` it uses both at tick 70, so rollback is already blocked before the timer fires. The trace shows ordinary CPU remaining separately from `grace`. In `MemberExit` the helper rolls back, exits with zero leaks and leaves its parent with 10 free cost units and 4 free CPU units.

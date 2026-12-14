@@ -18,6 +18,115 @@ fn replay_at(tree: &str, args: &[&str], record: &[u8]) -> std::process::Output {
     child.wait_with_output().unwrap()
 }
 
+fn unified_replay_binds_the_tied_wakes_and_the_actual_storage_result() {
+    let record = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_fos-lab"))
+            .env("FOS_SOURCE_TREE", "unbound")
+            .arg("unified")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let trace = record();
+    assert_eq!(trace, record());
+    let prefix = "unified-io-v1 Simulated tree=unbound\n\
+                  case seed=0\n\
+                  ticket=0 decision=Reserved protected=2 bytes=1 ops=1\n\
+                  step=0 tick=0 eligible=1 ready=cpu:0 chosen=cpu:0 outcome=Cpu(Park)\n\
+                  step=1 tick=50 eligible=3 ready=timer:1,io:0,wake:1 chosen=timer:1 outcome=TimerFired\n\
+                  step=2 tick=51 eligible=2 ready=io:0,wake:1 chosen=wake:1 outcome=TaskWoken\n\
+                  step=3 tick=52 eligible=2 ready=cpu:0,io:0 chosen=cpu:0 outcome=Cpu(Park)\n\
+                  step=4 tick=53 eligible=1 ready=io:0 chosen=io:0 outcome=IoCompleted\n\
+                  step=5 tick=54 eligible=1 ready=cpu:0 chosen=cpu:0 outcome=Cpu(Exit)\n";
+    assert!(trace.starts_with(prefix));
+    assert_eq!(trace.matches("result=Cancelled byte=65").count(), 17);
+    assert_eq!(trace.matches("result=Written(1) byte=66").count(), 15);
+    assert_eq!(trace.matches("outcome=Cpu(Park)\n").count(), 39);
+    assert_eq!(
+        trace
+            .matches("decision=Retired protected=1 bytes=2 ops=2\nresult=Cancelled")
+            .count(),
+        17
+    );
+    assert_eq!(
+        trace
+            .matches("decision=Retired protected=1 bytes=3 ops=3\nresult=Written")
+            .count(),
+        15
+    );
+    assert_eq!(
+        trace.matches("event=collected Err(Cancelled)\n").count(),
+        17
+    );
+    assert_eq!(trace.matches("event=collected Ok(1)\n").count(), 15);
+    assert!(trace.ends_with("end cases=32 turns=167 orders=6 cancelled=17 written=15 reparks=7\n"));
+    let replay = replay_process(&["unified"], trace.as_bytes());
+    assert!(
+        replay.status.success(),
+        "{}",
+        String::from_utf8_lossy(&replay.stderr)
+    );
+    assert_eq!(
+        replay.stdout,
+        b"Simulated campaign replayed byte for byte\n"
+    );
+    assert!(!replay_process(&["cpu"], trace.as_bytes()).status.success());
+    for (from, to) in [
+        ("tree=unbound", "tree=other"),
+        ("seed=0", "seed=1"),
+        ("timer:1,io:0,wake:1", "timer:1,io:0,wake:2"),
+        ("chosen=timer:1", "chosen=io:0"),
+        ("ticket=0", "ticket=1"),
+        ("Reserved protected=2", "Reserved protected=1"),
+        ("Retired", "Leaked"),
+        ("bytes=2 ops=2", "bytes=3 ops=3"),
+        ("tick=53", "tick=52"),
+        ("Cpu(Park)", "Cpu(Exit)"),
+        ("task woke=true", "task woke=false"),
+        ("collected Err(Cancelled)", "collected Ok(1)"),
+        ("result=Cancelled", "result=Written(1)"),
+        ("byte=66", "byte=65"),
+        ("reparks=7\n", "reparks=7"),
+        ("reparks=7\n", "reparks=7\nX"),
+    ] {
+        let changed = trace.replacen(from, to, 1);
+        assert_ne!(changed, trace);
+        let line = trace
+            .split_inclusive('\n')
+            .zip(changed.split_inclusive('\n'))
+            .take_while(|(a, b)| a == b)
+            .count()
+            + 1;
+        let rejected = replay_process(&["unified"], changed.as_bytes());
+        assert!(
+            !rejected.status.success() && rejected.stdout.is_empty(),
+            "{from}"
+        );
+        let message = String::from_utf8(rejected.stderr).unwrap();
+        assert!(
+            message
+                .split("line ")
+                .nth(1)
+                .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
+                == Some(line.to_string().as_str()),
+            "{from}: {message}"
+        );
+    }
+    // A later invalid choice must not hide an earlier wrong seed or boundary.
+    let bad_choice = trace.replacen("chosen=timer:1", "chosen=io:0", 1);
+    for (from, to, line) in [("seed=0", "seed=1", 2), ("Cpu(Park)", "Cpu(Exit)", 4)] {
+        let changed = bad_choice.replacen(from, to, 1);
+        let rejected = replay_process(&["unified"], changed.as_bytes());
+        assert!(!rejected.status.success() && rejected.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains(&format!("line {line}")));
+    }
+}
+
 #[test]
 fn cpu_corpus_replays_the_pinned_lost_wake_in_a_fresh_process() {
     let record = || {
@@ -799,4 +908,5 @@ fn pipe_real_driver_output_into_a_separate_replayer() {
         verified.stdout,
         b"Simulated campaign replayed byte for byte\n"
     );
+    unified_replay_binds_the_tied_wakes_and_the_actual_storage_result();
 }

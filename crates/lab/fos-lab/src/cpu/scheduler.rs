@@ -182,6 +182,16 @@ impl RunnerProbe {
 
 type RuntimeAction = Box<dyn FnOnce(u64, &SchedulerHandle) -> Result<(), SchedulerStop> + Send>;
 
+// A seam ticket can borrow its request, file and backend. Keep those callbacks
+// on the driver stack, out of the Send queue shared with the CPU carriers.
+type DriverAction<'a> = Box<dyn FnOnce(u64, &SchedulerHandle) -> Result<(), SchedulerStop> + 'a>;
+
+struct IoTurn<'a> {
+    id: u64,
+    due_tick: u64,
+    complete: DriverAction<'a>,
+}
+
 #[derive(Default)]
 struct QueueState {
     pending: BTreeMap<EventKind, u64>,
@@ -326,6 +336,22 @@ pub struct UnifiedRun {
     pub log: Vec<(u64, String)>,
 }
 
+fn choice_prefix(step: usize, tick: u64, eligible: &[EventKind], chosen: EventKind) -> String {
+    let ready = eligible.iter().map(ToString::to_string).collect::<Vec<_>>();
+    format!(
+        "step={step} tick={tick} eligible={} ready={} chosen={chosen} outcome=",
+        ready.len(),
+        ready.join(","),
+    )
+}
+
+impl Decision {
+    fn trace_line(&self) -> String {
+        let prefix = choice_prefix(self.step, self.tick, &self.eligible, self.chosen);
+        format!("{prefix}{:?}", self.outcome)
+    }
+}
+
 impl UnifiedRun {
     pub fn final_tick(&self) -> Option<u64> {
         self.decisions.last().map(|d| d.tick)
@@ -337,20 +363,8 @@ impl UnifiedRun {
             self.decisions.len()
         );
         for d in &self.decisions {
-            let ready = d
-                .eligible
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>();
-            out.push_str(&format!(
-                "step={} tick={} eligible={} ready={} chosen={} outcome={:?}\n",
-                d.step,
-                d.tick,
-                ready.len(),
-                ready.join(","),
-                d.chosen,
-                d.outcome
-            ));
+            out.push_str(&d.trace_line());
+            out.push('\n');
         }
         for (tick, msg) in &self.log {
             out.push_str(&format!("log tick={tick} event={msg}\n"));
@@ -376,9 +390,10 @@ pub fn explore_unified(
 ) -> Result<UnifiedRun, SchedulerStop> {
     drive_unified(
         cpu_count,
+        [],
         setup,
-        |step, _tick, eligible| {
-            if step >= max_steps {
+        |history, _tick, eligible| {
+            if history.len() >= max_steps {
                 return Err(Stop::TurnLimit.into());
             }
             let choice = (draw(&mut seed) % eligible.len() as u64) as usize;
@@ -400,8 +415,10 @@ pub fn replay_unified(
 ) -> Result<UnifiedRun, SchedulerStop> {
     drive_unified(
         cpu_count,
+        [],
         setup,
-        |step, tick, eligible| {
+        |history, tick, eligible| {
+            let step = history.len();
             let Some(rec) = expected.get(step) else {
                 return Err(SchedulerStop::ReplayMismatch {
                     step,
@@ -442,10 +459,11 @@ pub fn replay_unified(
     )
 }
 
-fn drive_unified(
+fn drive_unified<'a>(
     cpu_count: usize,
+    io: impl IntoIterator<Item = IoTurn<'a>>,
     setup: impl FnOnce(&SchedulerHandle) -> Result<(), SchedulerStop>,
-    mut choose: impl FnMut(usize, u64, &[EventKind]) -> Result<EventKind, SchedulerStop>,
+    mut choose: impl FnMut(&[Decision], u64, &[EventKind]) -> Result<EventKind, SchedulerStop>,
     expected_replay: Option<&[Decision]>,
     work: impl Fn(&mut UnifiedCpu) -> Result<(), SchedulerStop> + Sync,
 ) -> Result<UnifiedRun, SchedulerStop> {
@@ -460,10 +478,18 @@ fn drive_unified(
         probe: probe.clone(),
     };
 
+    let mut borrowed = BTreeMap::new();
     {
         let mut q = state.lock().map_err(|_| Stop::Disconnected)?;
         for id in 0..cpu_count {
             q.pending.insert(EventKind::Cpu(id), 0);
+        }
+        for turn in io {
+            let kind = EventKind::IoCompletion(turn.id);
+            if q.pending.insert(kind, turn.due_tick).is_some() {
+                return Err(SchedulerStop::DuplicateEvent(kind));
+            }
+            borrowed.insert(kind, turn.complete);
         }
     }
     let driver = thread::current().id();
@@ -523,7 +549,7 @@ fn drive_unified(
             };
             let tick = earliest;
             let step = decisions.len();
-            let chosen = choose(step, tick, &eligible)?;
+            let chosen = choose(&decisions, tick, &eligible)?;
 
             if !eligible.contains(&chosen) {
                 return Err(Stop::Sleeping.into());
@@ -564,10 +590,13 @@ fn drive_unified(
                 EventKind::RuntimeTimer(_)
                 | EventKind::IoCompletion(_)
                 | EventKind::TaskWake(_) => {
-                    let action = {
+                    let action: DriverAction<'_> = {
                         let mut q = state.lock().map_err(|_| Stop::Disconnected)?;
                         q.pending.remove(&chosen);
-                        q.actions.remove(&chosen).ok_or(Stop::Disconnected)?
+                        match borrowed.remove(&chosen) {
+                            Some(local) => local,
+                            None => q.actions.remove(&chosen).ok_or(Stop::Disconnected)?,
+                        }
                     };
                     let _guard = probe.enter(chosen)?;
                     let _baton = probe.hand_to(driver, Some(chosen))?;
@@ -625,4 +654,289 @@ fn drive_unified(
 
     let log = state.lock().map_err(|_| Stop::Disconnected)?.log.clone();
     Ok(UnifiedRun { decisions, log })
+}
+
+/// Run the tied cancellation, storage and task-wake cases in fresh worlds.
+pub fn campaign(tree: &str) -> Result<fos_seam::Evidence<crate::Simulated, String>, String> {
+    io_corpus(tree, None).map(crate::simulated)
+}
+
+/// Check each recorded choice against the seed before dispatching it.
+pub fn replay(record: &str, tree: &str) -> Result<(), String> {
+    io_corpus(tree, Some(record)).map(drop)
+}
+
+const DUE: u64 = 50;
+
+struct IoCase {
+    order: Vec<EventKind>,
+    cancelled: bool,
+    reparked: bool,
+}
+
+// The root owes one teardown unit even when the driver owes nothing. A
+// cancelled turn still needs a receipt, but must not spend the write budget.
+fn check_ticket(
+    trace: &mut super::CpuTrace<'_>,
+    state: &fos_reference::State,
+    decision: fos_reference::Decision,
+    transfers: u64,
+) -> Result<(), String> {
+    use fos_reference::{Holder, ObligationKind, Payer, ROOT, Reservation};
+
+    let expected = Reservation {
+        owner: ROOT,
+        holder: Holder::Scheduler(Payer::Member(ROOT)),
+        kind: ObligationKind::ServiceTurn,
+        amount: 0,
+        decision,
+    };
+    let protected = if decision == fos_reference::Decision::Reserved {
+        2
+    } else {
+        1
+    };
+    let account = &state.accounts[ROOT];
+    if state.tickets != [expected]
+        || account.cpu_protected != Some(protected)
+        || account.cpu_free != 2 - protected
+        || account.cpu_spent != 0
+        || account.traffic_spent != crate::traffic(transfers, transfers, 0, 0)
+        || account.traffic_free != crate::traffic(3 - transfers, 3 - transfers, 0, 0)
+    {
+        return Err(format!(
+            "expected ticket 0 {decision:?}, {transfers} transfers, observed {state:?}"
+        ));
+    }
+    trace.emit(format!(
+        "ticket=0 decision={decision:?} protected={protected} bytes={} ops={}",
+        account.traffic_spent.io_bytes, account.traffic_spent.io_ops
+    ))
+}
+
+fn io_case(seed: u64, trace: &mut super::CpuTrace<'_>) -> Result<IoCase, String> {
+    use crate::services::{File, LabTurn, Payer, Services};
+    use fos_reference::{
+        Budget,
+        Decision::{Reserved, Retired},
+        Model, ROOT,
+    };
+    use fos_seam::{Clock, Failure, Pending, Request, Storage, Submit};
+    use std::cell::Cell;
+    use std::sync::OnceLock;
+
+    trace.emit(format!("case seed={seed}"))?;
+    let file = File::default();
+    let mut model = Model::with_funded_close(Budget {
+        cpu: 2,
+        traffic: crate::traffic(3, 3, 0, 0),
+        ..Budget::cost(0)
+    })
+    .map_err(|reason| format!("unfunded root: {reason:?}"))?;
+    let mut service = Services::metered(seed, &mut model, Payer::Member(ROOT));
+    let request = Arc::new(Request::new(1));
+    if service.write_at(&request, &file, 0, b"A").value() != &Ok(1) {
+        return Err("initial write failed".into());
+    }
+    let called_at = Cell::new(None);
+    let job = LabTurn.submit(&mut service, &request, |s, cx| {
+        called_at.set(Some(*s.now().value()));
+        s.write_at(cx, &file, 0, b"B")
+    });
+    let mut pending = job
+        .try_complete()
+        .err()
+        .ok_or("write completed before dispatch")?;
+    let id = pending.ticket_id().ok_or("missing service ticket")?;
+    let io_id = u64::try_from(id).map_err(|_| "ticket outside event ID range")?;
+    let queued = pending.pending_state().ok_or("missing queue state")?;
+    check_ticket(trace, &queued, Reserved, 1)?;
+    let completion = OnceLock::new();
+    let slot = &completion;
+    let io = IoTurn {
+        id: io_id,
+        due_tick: DUE,
+        complete: Box::new(move |tick, h| {
+            pending.advance_to(tick).map_err(|_| Stop::Incomplete)?;
+            pending.run();
+            let result = pending.try_complete().map_err(|_| Stop::Incomplete)?;
+            slot.set(result).map_err(|_| Stop::Incomplete)?;
+            let woke = h.wake_cpu(0, tick)?;
+            h.note(tick, format!("io woke={woke}"))
+        }),
+    };
+
+    let cancel = Arc::clone(&request);
+    let mut rng = seed;
+    let run = drive_unified(
+        1,
+        [io],
+        |h| {
+            h.schedule_timer(1, DUE, move |tick, h| {
+                cancel.cancel();
+                h.note(tick, "cancel")
+            })?;
+            h.schedule_task_wake(1, DUE, |tick, h| {
+                let woke = h.wake_cpu(0, tick)?;
+                h.note(tick, format!("task woke={woke}"))
+            })
+        },
+        |history, tick, eligible| {
+            // Finish checking the previous boundary before looking ahead at
+            // the next choice. A second edit must not mask the first one.
+            if let Some(previous) = history.last() {
+                trace.emit(previous.trace_line()).map_err(|detail| {
+                    SchedulerStop::ReplayMismatch {
+                        step: previous.step,
+                        detail,
+                    }
+                })?;
+            }
+            let step = history.len();
+            if step >= 6 {
+                return Err(Stop::TurnLimit.into());
+            }
+            let chosen = eligible[(draw(&mut rng) % eligible.len() as u64) as usize];
+            if let Some(mut lines) = trace.input.clone() {
+                let prefix = choice_prefix(step, tick, eligible, chosen);
+                if !lines.next().is_some_and(|line| line.starts_with(&prefix)) {
+                    return Err(SchedulerStop::ReplayMismatch {
+                        step,
+                        detail: format!("line {} decision {step}", trace.line + 1),
+                    });
+                }
+            }
+            Ok(chosen)
+        },
+        None,
+        |cpu| {
+            loop {
+                if let Some(done) = slot.get() {
+                    return cpu
+                        .scheduler()
+                        .note(cpu.tick(), format!("collected {:?}", done.value()));
+                }
+                cpu.scheduler().note(cpu.tick(), "pending")?;
+                cpu.park()?;
+            }
+        },
+    )
+    .map_err(|e| format!("unified seed={seed}: {e:?}"))?;
+
+    trace.emit(run.decisions.last().ok_or("no decisions")?.trace_line())?;
+    for (tick, event) in &run.log {
+        trace.emit(format!("log tick={tick} event={event}"))?;
+    }
+    // Derive the expected effect from dispatch order, independently of
+    // the request flag (which is always cancelled by the end of the run).
+    let order: Vec<_> = run
+        .decisions
+        .iter()
+        .map(|d| d.chosen)
+        .filter(|kind| !matches!(kind, EventKind::Cpu(_)))
+        .collect();
+    let parks = run
+        .decisions
+        .iter()
+        .filter(|d| d.outcome == EventOutcome::Cpu(CarrierBoundary::Park))
+        .count();
+    let tied = [
+        EventKind::RuntimeTimer(1),
+        EventKind::IoCompletion(io_id),
+        EventKind::TaskWake(1),
+    ];
+    if !run
+        .decisions
+        .get(1)
+        .is_some_and(|d| d.tick == DUE && d.eligible == tied)
+        || order.len() != tied.len()
+        || !(1..=2).contains(&parks)
+    {
+        return Err(format!(
+            "seed={seed} invalid timer/I/O/wake race: {:?}",
+            run.decisions
+        ));
+    }
+    let position = |kind| {
+        run.decisions
+            .iter()
+            .find(|d| d.chosen == kind)
+            .map(|d| d.tick)
+            .ok_or_else(|| format!("seed={seed} missing {kind}"))
+    };
+    let io_tick = position(EventKind::IoCompletion(io_id))?;
+    let cancelled = position(EventKind::RuntimeTimer(1))? < io_tick;
+    position(EventKind::TaskWake(1))?;
+    let result = completion.get().ok_or("missing completion")?.value();
+    let clock = *service.now().value();
+    let mut byte = [0];
+    let read = service.read_at(&Request::new(1), &file, 0, &mut byte);
+    drop(service);
+    check_ticket(trace, model.state(), Retired, if cancelled { 2 } else { 3 })?;
+    let (expected, contents) = if cancelled {
+        (Err(Failure::Cancelled), b'A')
+    } else {
+        (Ok(1), b'B')
+    };
+    if clock != io_tick
+        || result != &expected
+        || called_at.get() != (!cancelled).then_some(io_tick)
+        || read.value() != &Ok(1)
+        || byte != [contents]
+    {
+        return Err(format!(
+            "unified seed={seed} io_tick={io_tick} clock={clock} expected={expected:?}/{contents} observed={result:?}/{byte:?} callback={:?}",
+            called_at.get()
+        ));
+    }
+    let outcome = match result {
+        Ok(n) => format!("Written({n})"),
+        Err(reason) => format!("{reason:?}"),
+    };
+    trace.emit(format!("result={outcome} byte={}", byte[0]))?;
+    trace.cases += 1;
+    trace.turns += run.decisions.len();
+    Ok(IoCase {
+        order,
+        cancelled,
+        reparked: parks == 2,
+    })
+}
+
+fn io_corpus(tree: &str, record: Option<&str>) -> Result<String, String> {
+    crate::validate_tree(tree)?;
+    let mut trace = super::CpuTrace {
+        input: record.map(|r| r.split_inclusive('\n')),
+        output: String::new(),
+        line: 0,
+        cases: 0,
+        turns: 0,
+    };
+    trace.emit(format!("unified-io-v1 Simulated tree={tree}"))?;
+    let mut orders = BTreeSet::new();
+    let mut cancelled = 0;
+    let mut reparks = 0;
+    for seed in 0..32 {
+        let case = io_case(seed, &mut trace)?;
+        orders.insert(case.order);
+        cancelled += usize::from(case.cancelled);
+        reparks += usize::from(case.reparked);
+    }
+    let written = trace.cases - cancelled;
+    if orders.len() != 6 || cancelled == 0 || written == 0 || reparks == 0 {
+        return Err("incomplete unified scheduling coverage".into());
+    }
+    trace.emit(format!(
+        "end cases={} turns={} orders={} cancelled={cancelled} written={written} reparks={reparks}",
+        trace.cases,
+        trace.turns,
+        orders.len()
+    ))?;
+    if trace.input.is_some_and(|mut lines| lines.next().is_some()) {
+        return Err(format!(
+            "unified replay diverged at line {}",
+            trace.line + 1
+        ));
+    }
+    Ok(trace.output)
 }
