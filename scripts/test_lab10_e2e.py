@@ -16,8 +16,9 @@ Honest C5 three-state verdicts:
     the frozen bounded/axiomatic/manifest/refinement controls and explicitly records
     `external_tlc_lane: "did-not-run"`, `external_genmc_lane: "did-not-run"`, and
     `qualifies_external_tlc_genmc: false`.
-  - `--lane full-external` runs the bounded TLC trace controls with FOS_TLC_JAR.
-    Standalone state-space exhaustion and GenMC remain separate requirements.
+  - `--lane full-external` also runs the TLC trace controls with FOS_TLC_JAR
+    and the RC11 publication pair with FOS_GENMC. Standalone TLC state-space
+    exhaustion remains a separate requirement.
 """
 
 from __future__ import annotations
@@ -40,6 +41,7 @@ from typing import Callable
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 import check_lab10 as lab10  # noqa: E402
+import genmc_publication as genmc
 import oracle_readiness as oracle
 
 CHECKER_SCRIPT = ROOT / "scripts" / "check_lab10.py"
@@ -133,7 +135,56 @@ def reconcile_events(
     }
 
 
+WM_CASES = {
+    "fos-lkr-wm-release-acquire-clean": "acquire",
+    "fos-lkr-wm-release-relaxed-stale-witness": "relaxed",
+}
+
+
+def publication_expectation(order: str) -> dict:
+    """Use the published litmus outcomes independently of the enumerator."""
+    program = lab10.publication(lab10.read_publication(), "release-" + order)
+    stale = order == "relaxed"
+    outcomes = [dict(r0_ready=0, r1_payload=None), dict(r0_ready=1, r1_payload=42)]
+    witness = None
+    if stale:
+        outcomes.append(dict(r0_ready=1, r1_payload=0))
+        witness = dict(
+            r0_ready=1, r1_payload=0, rf={"R_r": "W_r", "R_p": "I_p"}, sw=[],
+            co=[["I_p", "W_p"], ["I_r", "W_r"]], fr=[["R_p", "W_p"]],
+            schedule=["I_p: W(payload=0)", "I_r: W(ready=0)", "P0: W_rlx(payload=42)",
+                      "P0: W_rel(ready=1)", "P1: R_relaxed(ready)->1 [rf=W_r]",
+                      "P1: R_rlx(payload)->0 [rf=I_p]"],
+        )
+    return dict(
+        model="WM-MP", unit="fos-lkr", evidence_class="Simulated",
+        model_sha256=program.source_sha256, effective_sha256=sha256_bytes(program.effective),
+        bounds=dict(threads=2, locations=["payload", "ready"], values=dict(payload=[0, 42], ready=[0, 1])),
+        ordering="release-" + order, reader_ready_order=order, candidates_explored=3,
+        consistent_executions=len(outcomes), consistent_outcomes=outcomes,
+        status="failed" if stale else "passed", stale_witness_count=int(stale),
+        first_mismatch_step=6 if stale else None, stale_witness=witness,
+    )
+
+
+def validate_publication(expected: dict, payload: dict) -> str | None:
+    # Exact JSON types matter here. Python otherwise equates false with zero.
+    for key, value in expected.items():
+        try:
+            if json.dumps(payload[key], sort_keys=True, allow_nan=False) == json.dumps(value, sort_keys=True):
+                continue
+        except (KeyError, ValueError, TypeError, RecursionError):
+            pass
+        return f"publication mismatch in {key}"
+    return None
+
+
 def validate_case(case_id: str, payload: dict[str, object]) -> str | None:
+    if case_id in WM_CASES:
+        try:
+            return validate_publication(publication_expectation(WM_CASES[case_id]), payload)
+        except (OSError, ValueError):
+            return "missing or invalid publication fixture"
     checks: dict[str, Callable[[dict[str, object]], bool]] = {
         "fos-9me-m1-clean": lambda p: (
             p.get("status") == "passed"
@@ -183,18 +234,6 @@ def validate_case(case_id: str, payload: dict[str, object]) -> str | None:
             and "InvNoStaleOrRevokedAccess" in str(p.get("violated_invariant", ""))
             and "Access_MUTANT_REVOKED" in str(p.get("first_bad_transition", ""))
             and bool(p.get("minimized_trace"))
-        ),
-        "fos-lkr-wm-release-acquire-clean": lambda p: (
-            p.get("status") == "passed"
-            and int(p.get("consistent_executions", 0)) == 2
-            and int(p.get("stale_witness_count", -1)) == 0
-        ),
-        "fos-lkr-wm-release-relaxed-stale-witness": lambda p: (
-            p.get("status") == "failed"
-            and int(p.get("stale_witness_count", 0)) == 1
-            and isinstance(p.get("stale_witness"), dict)
-            and p["stale_witness"].get("r0_ready") == 1
-            and p["stale_witness"].get("r1_payload") == 0
         ),
         "fos-wa8-manifest-valid": lambda p: (
             p.get("status") == "passed"
@@ -323,6 +362,7 @@ def run_e2e(events_path: Path | None, lane: str, tree: str) -> int:
     scratch = make_scratch_dir()
     canary = f"CANARY_LAB10_{uuid.uuid4().hex[:10]}"
     events: list[dict[str, object]] = []
+    publications = {}
     manifest_before = lab10.sha256_file(lab10.PROOF_MANIFEST_PATH)
 
     for step, (case_id, cli_args, expected_exit) in enumerate(FROZEN_CASES, start=1):
@@ -349,8 +389,25 @@ def run_e2e(events_path: Path | None, lane: str, tree: str) -> int:
             payload = None
 
         divergence: str | None = None
+        expected = {"exit": expected_exit}
+        observed = {"exit": proc.returncode}
+        fixture = sha256_bytes(f"{case_id}:{' '.join(cli_args)}".encode())[:16]
         if leaked:
             divergence = "canary leaked"
+        elif case_id in WM_CASES:
+            order = WM_CASES[case_id]
+            try:
+                wanted = publication_expectation(order)
+                expected["publication"] = wanted
+                fixture = wanted["model_sha256"]
+                divergence = validate_publication(wanted, payload or {})
+                if proc.returncode != expected_exit:
+                    divergence = f"exit expected {expected_exit}, observed {proc.returncode}"
+                if divergence is None and payload:
+                    publications[order] = {key: payload[key] for key in wanted}
+                    observed["publication"] = publications[order]
+            except (OSError, ValueError):
+                divergence = "missing or invalid publication fixture"
         elif proc.returncode != expected_exit:
             divergence = f"exit expected {expected_exit}, observed {proc.returncode}"
         elif payload is None:
@@ -365,10 +422,10 @@ def run_e2e(events_path: Path | None, lane: str, tree: str) -> int:
                 "step": step,
                 "case": case_id,
                 "tree": tree,
-                "fixture": sha256_bytes(f"{case_id}:{' '.join(cli_args)}".encode())[:16],
-                "expected": {"exit": expected_exit},
+                "fixture": fixture,
+                "expected": expected,
                 "observed": {
-                    "exit": proc.returncode,
+                    **observed,
                     "status": payload.get("status") if payload and not divergence else None,
                 },
                 "first_divergence": divergence,
@@ -390,17 +447,22 @@ def run_e2e(events_path: Path | None, lane: str, tree: str) -> int:
 
     missing_lanes: list[str] = []
     traces = None
+    publication = None
     if lane == "full-external":
         traces = run_tlc_traces(scratch)
+        publication = genmc.run_pair(scratch, publications)
+        ext["external_genmc_lane"] = publication["status"]
+        ext["external_genmc_scope"] = publication["scope"]
         if traces["status"] == "did-not-run":
             missing_lanes.append("tlc_traces")
         if ext["external_tlc_lane"] != "passed":
             missing_lanes.append("external_tlc")
-        if ext["external_genmc_lane"] != "passed":
+        if ext["external_genmc_lane"] == "did-not-run":
             missing_lanes.append("external_genmc")
 
     if (not reconciliation["ok"] or manifest_before != manifest_after
-            or (traces and traces["status"] == "failed")):
+            or (traces and traces["status"] == "failed")
+            or (publication and publication["status"] == "failed")):
         overall_status = "failed"
         exit_code = 1
     elif missing_lanes:
@@ -422,6 +484,7 @@ def run_e2e(events_path: Path | None, lane: str, tree: str) -> int:
         "reconciliation": reconciliation,
         "external_tools": ext,
         "tlc_traces": traces,
+        "genmc_publication": publication,
         "missing_lanes": missing_lanes,
         "events_path": str(out_events),
     }
@@ -472,6 +535,81 @@ class Lab10UnitTests(unittest.TestCase):
         if not isinstance(witness, dict):
             self.fail(f"expected dict stale_witness, got {witness!r}")
         self.assertEqual((witness["r0_ready"], witness["r1_payload"]), (1, 0))
+
+    def test_publication_checks_the_executed_program_and_forbidden_outcome(self) -> None:
+        scratch = make_scratch_dir()
+        raw = lab10.read_publication()
+        clean = lab10.publication(raw, "release-acquire")
+        weak = lab10.publication(raw, "release-relaxed")
+        self.assertEqual(clean.effective.count(b"memory_order_acquire"), 1)
+        self.assertEqual(weak.effective, clean.effective.replace(b"memory_order_acquire", b"memory_order_relaxed"))
+        self.assertEqual(lab10.check_weak_memory(fixture=scratch / "missing")["error_code"], "MissingFixture")
+        for name, data, verdict in (
+            ("original", raw, "passed"),
+            ("empty", b"", "did-not-run"),
+            ("oversize", raw + b" " * 65536, "failed"),
+            ("weak", raw.replace(b"memory_order_acquire", b"memory_order_relaxed"), "failed"),
+            ("store", raw.replace(b"memory_order_release", b"memory_order_relaxed"), "failed"),
+            ("initial", raw.replace(b"payload = 0;", b"payload = 1;"), "failed"),
+            ("skip", raw.replace(b"if (r0 == 1)", b"if (r0 == 0)"), "failed"),
+            ("exists", raw.replace(b"1:r1=0", b"1:r1=42"), "failed"),
+            ("extra", raw + b"\natomic_thread_fence(memory_order_seq_cst);", "failed"),
+        ):
+            with self.subTest(name=name):
+                path = scratch / name
+                with path.open("xb") as out:
+                    out.write(data)
+                result = lab10.check_weak_memory(fixture=path)
+                self.assertEqual(result["status"], verdict)
+                if verdict != "passed":
+                    self.assertNotIn("consistent_executions", result)
+                    self.assertNotIn("stale_witness", result)
+
+    def test_publication_rejects_forged_receipts_even_with_matching_counts(self) -> None:
+        for case, order in WM_CASES.items():
+            p = lab10.check_weak_memory("release-" + order)
+            self.assertIsNone(validate_case(case, p))
+            for field in publication_expectation(order):
+                missing = p.copy()
+                del missing[field]
+                self.assertIsNotNone(validate_case(case, missing), field)
+            for bad in (dict(p, model_sha256="0" * 64), dict(p, effective_sha256=p["model_sha256"]),
+                        dict(p, first_mismatch_step=5), dict(p, bounds={"threads": 2}),
+                        dict(p, consistent_outcomes=[p["consistent_outcomes"][0]] * p["consistent_executions"]),
+                        dict(p, stale_witness_count=bool(p["stale_witness_count"]))):
+                self.assertIsNotNone(validate_case(case, bad))
+            w = p["stale_witness"]
+            if w:
+                for bad in (dict(w, rf={"R_r": "W_r", "R_p": "W_p"}), dict(w, fr=[]),
+                            dict(w, sw=[["W_r", "R_r"]]), dict(w, schedule=w["schedule"][:-1])):
+                    self.assertIsNotNone(validate_case(case, dict(p, stale_witness=bad)))
+
+    @unittest.skipUnless(os.environ.get("FOS_GENMC"), "set FOS_GENMC for the live RC11 controls")
+    def test_genmc_checks_real_graphs_loaded_ir_and_fresh_writer(self) -> None:
+        traces = {order: lab10.check_weak_memory("release-" + order) for order in WM_CASES.values()}
+        result = genmc.run_pair(make_scratch_dir(), traces)
+        self.assertEqual((result["status"], result["matched"]), ("passed", 2), result)
+        clean, weak = result["cases"]
+        self.assertEqual(clean["outcomes"], [[0, None], [1, 42]])
+        self.assertEqual(weak["witness"]["rf"], {"R_r": "W_r", "R_p": "I_p"})
+        for case in (clean, weak):
+            cwd = Path(case["directory"])
+            source = (cwd / "publication.ll").read_text()
+            loaded = (cwd / "loaded.ll").read_text()
+            with self.assertRaises(oracle.Invalid):
+                genmc.check_loaded(source, loaded.replace("@ready release", "@ready monotonic"))
+            stdout, stderr = (cwd / "stdout").read_text(), (cwd / "stderr").read_text()
+            writer, code = case["writer"], case["exit"]
+            for args in (("other", code, stdout, stderr), (writer, 1, stdout, stderr),
+                         (writer, code, "", stderr), (writer, code, stdout, stderr + stderr),
+                         (writer, code, stdout.replace("[(1, 2)]", "[INIT]"),
+                          stderr.replace("[(1, 2)]", "[INIT]"))):
+                with self.assertRaises(oracle.Invalid):
+                    genmc.judge(case["order"], *args)
+        with self.assertRaises(oracle.Invalid):
+            genmc.judge("relaxed", writer, 0, stdout, stderr)
+        traces["relaxed"]["effective_sha256"] = traces["acquire"]["effective_sha256"]
+        self.assertEqual(genmc.run_pair(make_scratch_dir(), traces)["status"], "failed")
 
     def test_fos_wa8_manifest_rejects_each_stale_dimension(self) -> None:
         m1 = lab10.check_m1("none")
@@ -555,7 +693,7 @@ class Lab10UnitTests(unittest.TestCase):
         proc = subprocess.run(
             [sys.executable, "-IB", str(Path(__file__).resolve()), "--lane", "full-external"],
             cwd=str(ROOT),
-            env=dict(os.environ, FOS_TLC_JAR=""),
+            env=dict(os.environ, FOS_TLC_JAR="", FOS_GENMC=str(make_scratch_dir() / "missing")),
             capture_output=True,
             text=True,
             check=False,
@@ -571,6 +709,8 @@ class Lab10UnitTests(unittest.TestCase):
         self.assertIn("external_tlc", summary["missing_lanes"])
         self.assertIn("tlc_traces", summary["missing_lanes"])
         self.assertEqual(summary["tlc_traces"]["matched"], 0)
+        self.assertIn("external_genmc", summary["missing_lanes"])
+        self.assertEqual(summary["genmc_publication"]["matched"], 0)
 
 
 def main(argv: list[str] | None = None) -> int:
