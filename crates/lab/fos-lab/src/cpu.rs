@@ -93,7 +93,7 @@ impl Cpu {
     }
 
     pub fn is_masked(&self) -> bool {
-        self.masked
+        self.irq_masked()
     }
 
     pub fn active_interrupt(&self) -> Option<Interrupt> {
@@ -133,7 +133,7 @@ impl Cpu {
             depth: self.depth,
             request,
             interrupted: self.active,
-            saved_masked: self.masked,
+            saved_masked: self.is_masked(),
             held_guards: self.holds.len(),
         });
         self.active = Some(request);
@@ -169,9 +169,13 @@ impl Cpu {
     ) -> Result<usize, Stop> {
         let mut delivered = 0;
         while let Some(idx) = (0..self.deferred.len()).max_by_key(|&i| self.deferred[i]) {
-            let prio = self.deferred.remove(idx);
-            if !self.inject(Interrupt::Irq(prio), |cpu| handler(cpu, prio))? {
-                self.deferred.insert(idx, prio);
+            let prio = self.deferred[idx];
+            if !self.inject(Interrupt::Irq(prio), |cpu| {
+                // Consume only on entry. Even a nesting-limit refusal leaves
+                // the queue intact, and a nested drain cannot redeliver it.
+                cpu.deferred.remove(idx);
+                handler(cpu, prio)
+            })? {
                 break;
             }
             delivered += 1;

@@ -45,6 +45,7 @@ pub(super) struct Hold {
     guard: Guard,
     frame: u8,
     reverse: bool,
+    saved_mask: bool,
 }
 
 impl Cpu {
@@ -120,6 +121,7 @@ impl Cpu {
             guard: requested,
             frame: self.depth,
             reverse,
+            saved_mask: self.masked,
         });
         Ok(true)
     }
@@ -133,7 +135,13 @@ impl Cpu {
             }
             .into());
         }
-        self.holds.pop();
+        if let Some(hold) = self.holds.pop()
+            && hold.guard == Guard::MaskIrq
+        {
+            // Guard-derived masking follows the remaining hold list. Only
+            // restore the explicit bit, or an inner guard could pin it on.
+            self.masked = hold.saved_mask;
+        }
         Ok(())
     }
 

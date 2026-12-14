@@ -1,5 +1,5 @@
 use fos_lab::cpu::locking::{Guard::*, Violation::*, Wait::*};
-use fos_lab::cpu::{Boundary, Interrupt::*, Stop::Lock, run};
+use fos_lab::cpu::{Boundary, Cpu, Interrupt::*, Stop, Stop::Lock, run};
 
 #[test]
 fn cursor_reentry_and_reverse_edges_preserve_the_outer_guard() {
@@ -105,8 +105,91 @@ fn a_simulator_cut_preserves_the_cursor_but_parking_requires_release() {
     assert_eq!(turns[3].tick, 12);
 }
 
+fn drain_at_limit(cpu: &mut Cpu, level: u8) -> Result<(), Stop> {
+    assert!(cpu.inject(Irq(level), |cpu| {
+        if level < 8 {
+            return drain_at_limit(cpu, level + 1);
+        }
+        cpu.mask(true);
+        for priority in [1, 10, 9] {
+            assert!(!cpu.post_irq(Irq(priority), |_| unreachable!())?);
+        }
+        cpu.mask(false);
+        assert_eq!(
+            cpu.drain_deferred(|_, _| unreachable!()),
+            Err(Stop::NestingLimit)
+        );
+        assert_eq!(cpu.active_interrupt(), Some(Irq(8)));
+        Ok(())
+    })?);
+    Ok(())
+}
+
+fn check_deferred_return() {
+    let replay = || {
+        run(1, &[0, 0], |cpu| {
+            drain_at_limit(cpu, 1)?;
+            let pending = cpu.deferred_irqs().to_vec();
+            cpu.enter(MaskIrq)?;
+            let guarded = cpu.is_masked();
+            assert!(cpu.inject(Nmi, |cpu| {
+                cpu.mask(true);
+                Ok(())
+            })?);
+            let saved = cpu.irq_trace().last().unwrap().saved_masked;
+            cpu.mask(true);
+            cpu.enter(MaskIrq)?;
+            cpu.mask(false);
+            cpu.leave(MaskIrq)?;
+            cpu.mask(true);
+            cpu.leave(MaskIrq)?;
+            assert_eq!(
+                (pending, guarded, saved, cpu.is_masked()),
+                (vec![1, 10, 9], true, true, false),
+            );
+            cpu.mask(true);
+            cpu.enter(MaskIrq)?;
+            cpu.mask(false);
+            cpu.leave(MaskIrq)?;
+            assert!(cpu.is_masked());
+            assert_eq!(cpu.drain_deferred(|_, _| unreachable!())?, 0);
+            cpu.mask(false);
+            cpu.yield_now()?;
+            // Failure after entry must not resurrect an already delivered IRQ.
+            let mut delivered = Vec::new();
+            assert_eq!(
+                cpu.drain_deferred(|cpu, priority| {
+                    delivered.push(priority);
+                    assert_eq!(cpu.deferred_irqs(), &[1, 9]);
+                    assert_eq!(cpu.drain_deferred(|_, _| unreachable!())?, 0);
+                    cpu.mask(true);
+                    Err(Stop::NestingLimit)
+                }),
+                Err(Stop::NestingLimit)
+            );
+            assert!(!cpu.is_masked());
+            assert_eq!(cpu.active_interrupt(), None);
+            assert_eq!(
+                cpu.drain_deferred(|cpu, priority| {
+                    assert_eq!(cpu.active_interrupt(), Some(Irq(priority)));
+                    delivered.push(priority);
+                    Ok(())
+                })?,
+                2
+            );
+            assert!(cpu.deferred_irqs().is_empty());
+            assert_eq!(delivered, [10, 9, 1]);
+            assert_eq!(cpu.irq_trace().len(), 12);
+            Ok(())
+        })
+        .unwrap()
+    };
+    assert_eq!(replay(), replay());
+}
+
 #[test]
 fn nested_masks_and_interrupt_frames_protect_interrupted_guards() {
+    check_deferred_return();
     run(1, &[0], |cpu| {
         cpu.enter(PageTable(2))?;
         assert!(cpu.inject(Irq(1), |cpu| {

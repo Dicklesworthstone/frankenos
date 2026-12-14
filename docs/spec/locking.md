@@ -42,6 +42,13 @@ Use stable object keys for identity, never host pointer order.
   inside bounded pinned sections. A lab scheduling cut may let another
   CPU run while the original stack stays pinned.
 
+The CPU reports the effective IRQ mask, including held guards, to a nested
+NMI. Each mask guard restores the explicit mask bit it saved at acquisition.
+For a deferred IRQ, delivery begins at handler entry. Refusal at the nesting
+limit leaves the pending queue intact. A handler error after entry cannot
+requeue a delivered request. A nested drain must see only the remaining
+requests.
+
 ## Invariants
 
 The CPU checks order, release, wait and exit on every transition. The
@@ -80,6 +87,12 @@ and successful reclaim, a second queue, nested masks, interrupted release,
 NMI entry and a leaked guard. Replay the same CPU schedule and compare
 the entire turn sequence. Fail on the first unexpected result or depth.
 Evidence is Simulated. No real interrupt, page table or shootdown runs.
+
+Queue priorities 1, 10 and 9 under a mask at interrupt depth eight. Unmask
+and try to drain. Require a depth refusal before any handler runs. After
+unwinding, repeat a drain under a mask, then unmask and yield. Let priority
+10 fail after entry. Check that 9 and 1 run once in that order and no
+request survives. Repeat from a fresh CPU.
 
 ## Open questions
 
