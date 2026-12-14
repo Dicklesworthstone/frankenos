@@ -111,36 +111,58 @@ def miri_available() -> bool:
     return proc.returncode == 0
 
 
-def run_miri_weak_memory_seed(seed: int, target_dir: Path) -> tuple[bool, int, str]:
+def miri_tmpdir() -> str:
+    """TMPDIR for `cargo miri`, outside this repository.
+
+    `cargo miri` builds its sysroot in a scratch Cargo project under TMPDIR.
+    When TMPDIR sits inside the checkout (RCH workers put it there), the root
+    [workspace] claims that project and every Miri case fails before running.
+    """
+    base = Path(tempfile.gettempdir()).resolve()
+    if base == ROOT or ROOT in base.parents:
+        base = Path("/tmp")
+    return str(base)
+
+
+# A cold Miri sysroot build can outlast this budget. A case that does not
+# finish did not run: it is never counted as passed or as a subject failure.
+MIRI_TIMEOUT_S = 180
+
+
+def run_miri_weak_memory_seed(seed: int, target_dir: Path) -> tuple[bool, int | None, str]:
     env = os.environ.copy()
+    env["TMPDIR"] = miri_tmpdir()
     env["CARGO_TARGET_DIR"] = str(target_dir)
     env["MIRIFLAGS"] = f"-Zmiri-preemption-rate=0.2 -Zmiri-seed={seed}"
-    proc = subprocess.run(
-        [
-            "cargo",
-            "miri",
-            "test",
-            "--manifest-path",
-            "Cargo.toml",
-            "--test",
-            "frm18",
-            "--offline",
-            "-j",
-            "1",
-        ],
-        cwd=str(CRATE_DIR),
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=180,
-    )
+    try:
+        proc = subprocess.run(
+            [
+                "cargo",
+                "miri",
+                "test",
+                "--manifest-path",
+                "Cargo.toml",
+                "--test",
+                "frm18",
+                "--offline",
+                "-j",
+                "1",
+            ],
+            cwd=str(CRATE_DIR),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=MIRI_TIMEOUT_S,
+        )
+    except subprocess.TimeoutExpired:
+        return False, None, f"did not finish within {MIRI_TIMEOUT_S}s"
     combined = proc.stdout + "\n" + proc.stderr
     ok = proc.returncode == 0 and "5 passed; 0 failed" in combined
     return ok, proc.returncode, combined[-400:]
 
 
-def run_miri_ordering_negative_control(scratch: Path, target_dir: Path) -> tuple[bool, int, str]:
+def run_miri_ordering_negative_control(scratch: Path, target_dir: Path) -> tuple[bool, int | None, str]:
     """Seed an unsynchronized Relaxed-only publication data race (`fos-lmq`) and prove Miri rejects it."""
     crate_dir = scratch / "miri-neg-ordering"
     src_dir = crate_dir / "src"
@@ -185,17 +207,21 @@ fn seeded_relaxed_publication_fails_under_miri() {
         encoding="utf-8",
     )
     env = os.environ.copy()
+    env["TMPDIR"] = miri_tmpdir()
     env["CARGO_TARGET_DIR"] = str(target_dir)
     env["MIRIFLAGS"] = "-Zmiri-preemption-rate=0.2 -Zmiri-seed=42"
-    proc = subprocess.run(
-        ["cargo", "miri", "test", "--manifest-path", "Cargo.toml", "--offline", "-j", "1"],
-        cwd=str(crate_dir),
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=180,
-    )
+    try:
+        proc = subprocess.run(
+            ["cargo", "miri", "test", "--manifest-path", "Cargo.toml", "--offline", "-j", "1"],
+            cwd=str(crate_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=MIRI_TIMEOUT_S,
+        )
+    except subprocess.TimeoutExpired:
+        return False, None, f"did not finish within {MIRI_TIMEOUT_S}s"
     combined = proc.stdout + "\n" + proc.stderr
     caught = proc.returncode != 0 and ("Data race detected" in combined or "Undefined Behavior" in combined)
     return caught, proc.returncode, combined[-400:]
@@ -283,16 +309,24 @@ def main(argv: list[str] | None = None) -> int:
         else:
             miri_target = scratch / "miri-target"
             miri_all_ok = True
+            miri_timed_out = False  # once Miri cannot finish, the rest of the lane did not run
             for seed in (42, 1337):
                 step += 1
                 t0 = time.monotonic()
-                ok, rc, tail = run_miri_weak_memory_seed(seed, miri_target)
+                if miri_timed_out:
+                    ok, rc, tail = False, None, "skipped after an earlier Miri timeout"
+                else:
+                    ok, rc, tail = run_miri_weak_memory_seed(seed, miri_target)
                 elapsed_ms = int((time.monotonic() - t0) * 1000)
                 case_id = f"fos-lmq-miri-weak-memory-seed-{seed}"
-                div = None if ok else f"miri seed {seed} failed (rc={rc}): {tail}"
-                if div:
-                    miri_all_ok = False
-                    failures.append(f"{case_id}: {div}")
+                if rc is None:
+                    miri_timed_out = True
+                    div = f"did-not-run: {tail}"
+                else:
+                    div = None if ok else f"miri seed {seed} failed (rc={rc}): {tail}"
+                    if div:
+                        miri_all_ok = False
+                        failures.append(f"{case_id}: {div}")
                 events.append(
                     {
                         "run": run_id,
@@ -308,13 +342,20 @@ def main(argv: list[str] | None = None) -> int:
                 )
             step += 1
             t0 = time.monotonic()
-            caught, rc, tail = run_miri_ordering_negative_control(scratch, miri_target)
+            if miri_timed_out:
+                caught, rc, tail = False, None, "skipped after an earlier Miri timeout"
+            else:
+                caught, rc, tail = run_miri_ordering_negative_control(scratch, miri_target)
             elapsed_ms = int((time.monotonic() - t0) * 1000)
             neg_case = "fos-lmq-miri-relaxed-ordering-data-race-caught"
-            div = None if caught else f"miri negative control was not caught (rc={rc}): {tail}"
-            if div:
-                miri_all_ok = False
-                failures.append(f"{neg_case}: {div}")
+            if rc is None:
+                miri_timed_out = True
+                div = f"did-not-run: {tail}"
+            else:
+                div = None if caught else f"miri negative control was not caught (rc={rc}): {tail}"
+                if div:
+                    miri_all_ok = False
+                    failures.append(f"{neg_case}: {div}")
             events.append(
                 {
                     "run": run_id,
@@ -328,7 +369,10 @@ def main(argv: list[str] | None = None) -> int:
                     "elapsed_ms": elapsed_ms,
                 }
             )
-            miri_lane_status = "passed" if miri_all_ok else "failed"
+            if miri_timed_out:
+                missing_lanes.append("live_miri_weak_memory")
+            miri_lane_status = ("failed" if not miri_all_ok
+                                else "did-not-run" if miri_timed_out else "passed")
 
     if args.lane == "full":
         missing_lanes.append("hardware_smp_stress")

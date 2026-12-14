@@ -23,6 +23,19 @@ fn temp_dir(tag: &str) -> PathBuf {
     dir
 }
 
+/// A Unix socket path must fit in `sockaddr_un.sun_path` (104 bytes on macOS,
+/// 108 on Linux). RCH workers put TMPDIR deep inside the synced checkout, so
+/// bind the hosted sample's socket under /tmp instead.
+fn socket_dir(tag: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let dir = PathBuf::from("/tmp").join(format!("nervec-{tag}-{}-{nanos}", std::process::id()));
+    fs::create_dir_all(&dir).expect("create socket dir");
+    dir
+}
+
 #[test]
 fn fos_gad_parses_d10_lease_and_rejects_missing_effect_class() {
     let iface = parse_and_validate(LEASE_NERVE).expect("lease.nerve must parse cleanly");
@@ -137,7 +150,7 @@ fn appendix_d_lossless_json_and_wide_integers() {
 
 #[test]
 fn fos_jdt_hosted_sample_agrees_across_ipc_mcp_cli() {
-    let dir = temp_dir("hosted");
+    let dir = socket_dir("hosted");
     let sock = dir.join("lease.sock");
     let report = run_hosted_sample(&sock).expect("hosted sample must pass");
     assert_eq!(
