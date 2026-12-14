@@ -39,6 +39,11 @@ CASES = {
     "hosted-missing": (2, "did not run  services"),
     "hosted-substitution": (1, "failed  services"),
     "hosted-retained": (1, "failed  services"),
+    "lab02-missing": (2, "did not run  " + gate.LAB02_LANE),
+    "lab02-zero": (2, "did not run  " + gate.LAB02_LANE),
+    "lab02-omit-attempt": (2, "did not run  " + gate.LAB02_LANE),
+    "lab02-foreign": (1, "failed  " + gate.LAB02_LANE),
+    "lab02-prior-seed": (1, "failed  " + gate.LAB02_LANE),
     "registry-missing": (2, "did not run  gov02_e2e"),
     "registry-zero": (2, "did not run  gov02_e2e"),
     "registry-foreign": (2, "did not run  gov02_e2e"),
@@ -89,6 +94,7 @@ BASELINES = {
     "hosted-missing": ("cargo-test", "services"),
     "hosted-substitution": ("cargo-test", "services"),
     "hosted-retained": ("cargo-test", "services"),
+    **{name: (gate.LAB02_LANE,) for name in CASES if name.startswith("lab02-")},
     "registry-missing": ("cargo-test", "gov02_e2e"),
     "registry-zero": ("cargo-test", "gov02_e2e"),
     "registry-foreign": ("cargo-test", "gov02_e2e"),
@@ -168,6 +174,29 @@ def variant(name, original, failure, canary):
         row = rows[index]
         other = dict(manifest, run=str(uuid.uuid4()))
         rows[index] = gate.record(other, row["target"], row["exit"], row["log"])
+    elif name == "lab02-missing":
+        rows.pop(by_name[gate.LAB02_LANE])
+    elif name == "lab02-zero":
+        replace(gate.LAB02_LANE, 0)
+    elif name in ("lab02-omit-attempt", "lab02-foreign", "lab02-prior-seed"):
+        lines = rows[by_name[gate.LAB02_LANE]]["log"].splitlines()
+        if name == "lab02-omit-attempt":
+            lines.pop()
+        else:
+            prefix = gate.lab02.FRESH_PREFIX
+            data = gate.decode(lines[0].removeprefix(prefix))
+            other = str(uuid.uuid5(uuid.UUID(manifest["run"]), "other attempt"))
+            if name == "lab02-foreign":
+                data["run"] = other
+            else:
+                # Keep the current identity and case count. Transplant the
+                # actual schedule and result of the other challenge.
+                seed = gate.lab02.object_seed(manifest["tree"], other, data["slot"])
+                trace, count = gate.lab02.object_trace(manifest["tree"], seed, gate.lab02.object_inputs(seed))
+                data.update(seed=seed, trace_sha256=hashlib.sha256(trace).hexdigest(),
+                            accepted=count, refused=64-count)
+            lines[0] = prefix + json.dumps(data)
+        replace(gate.LAB02_LANE, 0, "\n".join(lines))
     elif name in ("seam-missing-poll", "seam-erased-effect"):
         log = rows[by_name["cargo-test"]]["log"]
         if name == "seam-missing-poll":
@@ -363,6 +392,9 @@ def campaign(path):
                             if line.startswith(("passed  ", "failed  ", "did not run  "))]
                 if name == "original":
                     original_verdicts = verdicts
+                elif name.startswith("lab02-"):
+                    valid &= verdicts == [diagnostic if line == "passed  " + gate.LAB02_LANE
+                                          else line for line in original_verdicts]
                 elif name.startswith("gov02-"):
                     valid &= verdicts == [diagnostic if line == "passed  " + gate.gov02.LANE
                                           else line for line in original_verdicts]
