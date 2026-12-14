@@ -83,7 +83,7 @@ fn gov06_e2e_harness_passes_all_cases() {
         "GOV.06 E2E harness exited with {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
         output.status.code()
     );
-    assert_eq!(count, 30, "missing or extra GOV.06 E2E cases");
+    assert_eq!(count, 42, "missing or extra GOV.06 E2E cases");
     assert_eq!(summaries, 1);
     assert!(
         stdout.contains("\"failed\": []")

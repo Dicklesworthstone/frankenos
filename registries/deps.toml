@@ -13,18 +13,18 @@ schema = 1
 [[decisions]]
 id = "DEP-KERNEL-CRYPTO"
 area = "kernel-crypto"
-need = "BLAKE3 bootfs verification and Ed25519 sealed-artifact signature verification"
+need = "BLAKE3 bootfs verification, Ed25519 sealed-artifact signature verification, scalar SHA-256/ChaCha20-Poly1305 references, boot-scoped swap AEAD (§19.6), and prearmed HPKE crash sealing (§31.5)"
 status = "decided"
 reviewer = "plan-C2-zero-external-crates"
-review_evidence = "known-answer-vectors-only:blake3-b3sum-1.8.7,ed25519-rfc8032-openssl-4.1.0;independent-crypto-audit-pending"
+review_evidence = "known-answer-vectors-only:blake3-b3sum-1.8.7,ed25519-rfc8032,sha256-fips180-4,hkdf-rfc5869,chacha20poly1305-rfc8439,x25519-rfc7748,hpke-rfc9180-a21-openssl-4.1.0;independent-crypto-audit-pending"
 scope = "kernel"
-why_no_suite = "Kernel admits no external crates (C2); in-house no_std safe Rust scalar verifier checked against published BLAKE3 and RFC 8032 vectors (separate from independent cryptographic review)."
+why_no_suite = "Kernel admits no external crates (C2); in-house no_std safe Rust scalar primitives checked against published BLAKE3, RFC 8032, FIPS 180-4, RFC 5869, RFC 8439, RFC 7748, and RFC 9180 vectors plus OpenSSL 4.1.0 cross-checks (separate from independent cryptographic review and volatile zeroize audit)."
 admitted_crates = []
 transitive_closure = []
 unsafe_digest = "none"
 no_c = true
 removal_path = "first-party-no-std-in-house"
-plan_ref = "§32.5,§31.5"
+plan_ref = "§32.5,§31.5,§19.6,§6.10"
 
 [[decisions]]
 id = "DEP-SVC-CRYPTO"

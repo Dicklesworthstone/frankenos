@@ -228,6 +228,116 @@ CASES: dict[str, tuple[int, tuple[str, ...], str]] = {
         ("status=failed", "primitive=ed25519", "reason=NonCanonicalScalar"),
         "fos-kernel-crypto",
     ),
+    "gov06-kernel-chacha20poly1305-rfc8439-valid": (
+        0,
+        ("status=passed", "primitive=chacha20poly1305", "len=114"),
+        "fos-kernel-crypto",
+    ),
+    "gov06-kernel-chacha20poly1305-tampered-tag-rejected": (
+        1,
+        (
+            "status=failed",
+            "primitive=chacha20poly1305",
+            "reason=AeadAuthenticationFailed",
+        ),
+        "fos-kernel-crypto",
+    ),
+    "gov06-kernel-hpke-rfc9180-a21-valid": (
+        0,
+        (
+            "status=passed",
+            "primitive=hpke",
+            "suite=X25519-HKDF-SHA256-ChaCha20Poly1305",
+            "len=29",
+        ),
+        "fos-kernel-crypto",
+    ),
+    "gov06-kernel-swap-aead-roundtrip-valid": (
+        0,
+        ("status=passed", "primitive=swap-aead", "mode=roundtrip"),
+        "fos-kernel-crypto",
+    ),
+    "gov06-kernel-swap-aead-slot-swap-rejected": (
+        1,
+        (
+            "status=failed",
+            "primitive=swap-aead",
+            "mode=slot-swap",
+            "reason=SwapIntegrityFault",
+        ),
+        "fos-kernel-crypto",
+    ),
+    "gov06-kernel-swap-aead-reboot-mismatch-rejected": (
+        1,
+        (
+            "status=failed",
+            "primitive=swap-aead",
+            "mode=reboot-mismatch",
+            "reason=SwapBootIncarnationMismatch",
+        ),
+        "fos-kernel-crypto",
+    ),
+    "gov06-kernel-swap-aead-gen-exhausted-rejected": (
+        1,
+        (
+            "status=failed",
+            "primitive=swap-aead",
+            "mode=gen-exhausted",
+            "reason=SwapGenerationExhausted",
+        ),
+        "fos-kernel-crypto",
+    ),
+    "gov06-kernel-crash-seal-prearmed-roundtrip-valid": (
+        0,
+        (
+            "status=passed",
+            "primitive=crash-seal",
+            "mode=roundtrip",
+            "wiped=true",
+            "record_id=9001",
+        ),
+        "fos-kernel-crypto",
+    ),
+    "gov06-kernel-crash-seal-nested-fault-rejected": (
+        1,
+        (
+            "status=failed",
+            "primitive=crash-seal",
+            "mode=nested-fault",
+            "reason=CrashSlotAlreadyConsumed",
+        ),
+        "fos-kernel-crypto",
+    ),
+    "gov06-kernel-crash-seal-corrupt-marker-rejected": (
+        1,
+        (
+            "status=failed",
+            "primitive=crash-seal",
+            "mode=corrupt-marker",
+            "reason=CrashCorruptCompletionMarker",
+        ),
+        "fos-kernel-crypto",
+    ),
+    "gov06-kernel-crash-seal-incomplete-record-rejected": (
+        1,
+        (
+            "status=failed",
+            "primitive=crash-seal",
+            "mode=incomplete-record",
+            "reason=CrashIncompleteRecord",
+        ),
+        "fos-kernel-crypto",
+    ),
+    "gov06-kernel-crash-seal-wrong-recipient-rejected": (
+        1,
+        (
+            "status=failed",
+            "primitive=crash-seal",
+            "mode=wrong-recipient",
+            "reason=CrashInnerAuthenticationFailed",
+        ),
+        "fos-kernel-crypto",
+    ),
     "gov09-g2-tool-genmc-record-matches-open-ledger": (
         0,
         (
@@ -412,6 +522,40 @@ RFC8032_NONCANON_SCALAR = (
     "message=\n"
     "signature=e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
     "edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010\n"
+)
+
+# RFC 8439 §2.8.2 AEAD_CHACHA20_POLY1305 official test vector (cross-verified with OpenSSL 4.1.0).
+RFC8439_AEAD_VALID = (
+    "# canary: {canary}\n"
+    "key=808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f\n"
+    "nonce=070000004041424344454647\n"
+    "aad=50515253c0c1c2c3c4c5c6c7\n"
+    "plaintext="
+    + b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.".hex()
+    + "\n"
+    "ciphertext=d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d6"
+    "3dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b36"
+    "92ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc"
+    "3ff4def08e4b7a9de576d26586cec64b6116\n"
+    "tag=1ae10b594f09e26a7e902ecbd0600691\n"
+)
+
+RFC8439_AEAD_BAD_TAG = RFC8439_AEAD_VALID.replace(
+    "tag=1ae10b594f09e26a7e902ecbd0600691",
+    "tag=1ae10b594f09e26a7e902ecbd0600690",
+)
+
+# RFC 9180 Appendix A.2.1 (DHKEM(X25519, HKDF-SHA256) / HKDF-SHA256 / ChaCha20Poly1305, seq=0).
+RFC9180_A21_HPKE = (
+    "# canary: {canary}\n"
+    "ikm_e=909a9b35d3dc4713a5e72a4da274b55d3d3821a37e5d099e74a647db583a904b\n"
+    "sk_r=8057991eef8f1f1af18f4a9491d16a1ce333f695d4db8e38da75975c4478e0fb\n"
+    "pk_r=4310ee97d88cc1f088a5576c77ab0cf5c3ac797f3d95139c6c84b5429c59662a\n"
+    "info=4f6465206f6e2061204772656369616e2055726e\n"
+    "aad=436f756e742d30\n"
+    "plaintext=" + b"Beauty is truth, truth beauty".hex() + "\n"
+    "expected_enc=1afa08d3dec047a643885163f1180476fa7ddb54c6a8029ea33f95796bf2ac4a\n"
+    "expected_ct_tag=1c5250d8034ec2b784ba2cfd69dbdb8af406cfe3ff938e131f0def8c8b60b4db21993c62ce81883d2dd1b51a28\n"
 )
 
 
@@ -615,6 +759,57 @@ def prepare_case(
                 "--expected",
                 "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8445",
             ]
+        if case == "gov06-kernel-chacha20poly1305-rfc8439-valid":
+            vec_file = case_dir / "chacha20poly1305.vec"
+            vec_file.write_text(RFC8439_AEAD_VALID.format(canary=canary), encoding="utf-8")
+            return [str(crypto_bin), "chacha20poly1305", "--vector-file", str(vec_file)]
+        if case == "gov06-kernel-chacha20poly1305-tampered-tag-rejected":
+            vec_file = case_dir / "chacha20poly1305.vec"
+            vec_file.write_text(RFC8439_AEAD_BAD_TAG.format(canary=canary), encoding="utf-8")
+            return [str(crypto_bin), "chacha20poly1305", "--vector-file", str(vec_file)]
+        if case == "gov06-kernel-hpke-rfc9180-a21-valid":
+            vec_file = case_dir / "hpke.vec"
+            vec_file.write_text(RFC9180_A21_HPKE.format(canary=canary), encoding="utf-8")
+            return [str(crypto_bin), "hpke", "--vector-file", str(vec_file)]
+        if case.startswith("gov06-kernel-swap-aead-"):
+            payload_file = case_dir / "swap_page.bin"
+            payload_file.write_bytes(
+                f"swap-page-canary:{canary}:".encode("utf-8") + (b"S" * 3968)
+            )
+            mode_map = {
+                "gov06-kernel-swap-aead-roundtrip-valid": "roundtrip",
+                "gov06-kernel-swap-aead-slot-swap-rejected": "slot-swap",
+                "gov06-kernel-swap-aead-reboot-mismatch-rejected": "reboot-mismatch",
+                "gov06-kernel-swap-aead-gen-exhausted-rejected": "gen-exhausted",
+            }
+            return [
+                str(crypto_bin),
+                "swap-aead",
+                "--mode",
+                mode_map[case],
+                "--payload-file",
+                str(payload_file),
+            ]
+        if case.startswith("gov06-kernel-crash-seal-"):
+            payload_file = case_dir / "crash_payload.bin"
+            payload_file.write_bytes(
+                f"crash-record-canary:{canary}:sanitized-panic-frame".encode("utf-8")
+            )
+            mode_map = {
+                "gov06-kernel-crash-seal-prearmed-roundtrip-valid": "roundtrip",
+                "gov06-kernel-crash-seal-nested-fault-rejected": "nested-fault",
+                "gov06-kernel-crash-seal-corrupt-marker-rejected": "corrupt-marker",
+                "gov06-kernel-crash-seal-incomplete-record-rejected": "incomplete-record",
+                "gov06-kernel-crash-seal-wrong-recipient-rejected": "wrong-recipient",
+            }
+            return [
+                str(crypto_bin),
+                "crash-seal",
+                "--mode",
+                mode_map[case],
+                "--payload-file",
+                str(payload_file),
+            ]
         vec_file = case_dir / "ed25519.vec"
         if case == "gov06-kernel-ed25519-rfc8032-test1-valid":
             vec_file.write_text(RFC8032_TEST1.format(canary=canary), encoding="utf-8")
@@ -711,7 +906,7 @@ def prepare_case(
         text = f"# canary: {canary}\n" + deps_path.read_text(encoding="utf-8")
         deps_path.write_text(
             text.replace(
-                'review_evidence = "known-answer-vectors-only:blake3-b3sum-1.8.7,ed25519-rfc8032-openssl-4.1.0;independent-crypto-audit-pending"',
+                'review_evidence = "known-answer-vectors-only:blake3-b3sum-1.8.7,ed25519-rfc8032,sha256-fips180-4,hkdf-rfc5869,chacha20poly1305-rfc8439,x25519-rfc7748,hpke-rfc9180-a21-openssl-4.1.0;independent-crypto-audit-pending"',
                 'review_evidence = ""',
                 1,
             ),

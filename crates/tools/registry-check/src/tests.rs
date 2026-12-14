@@ -1094,7 +1094,7 @@ unsafe_digest = \"22222222222222222222222222222222222222222222222222222222222222
 
         // Seeded fault 6: Decided row missing review_evidence fails closed.
         let no_evidence = deps.replacen(
-            "review_evidence = \"known-answer-vectors-only:blake3-b3sum-1.8.7,ed25519-rfc8032-openssl-4.1.0;independent-crypto-audit-pending\"",
+            "review_evidence = \"known-answer-vectors-only:blake3-b3sum-1.8.7,ed25519-rfc8032,sha256-fips180-4,hkdf-rfc5869,chacha20poly1305-rfc8439,x25519-rfc7748,hpke-rfc9180-a21-openssl-4.1.0;independent-crypto-audit-pending\"",
             "review_evidence = \"\"",
             1,
         );
