@@ -32,6 +32,8 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 LEASE_NERVE = ROOT / "nerve" / "lease.nerve"
+REPLAY_CMD = "python3 -IB scripts/test_agt01_e2e.py --bin crates/tools/nervec/target/debug/nervec"
+EMBEDDING = "Hosted+Contract"
 
 FROZEN_CASES: tuple[str, ...] = (
     "clean-lease-parse",
@@ -58,6 +60,183 @@ FROZEN_CASES: tuple[str, ...] = (
     "fos-mqo-clean-binding-trace-accepted",
     "clean-fixture-repeat-hosted-sample",
 )
+
+SURFACE_SCOPES: dict[str, str] = {
+    "clean-lease-parse": "parser",
+    "fos-gad-missing-effect-class": "parser",
+    "fos-gad-opaque-channel-rejected": "parser",
+    "fos-gad-unsafe-open-enum-fallback-rejected": "parser",
+    "fos-ixi-generate-eight-artifacts-a": "codegen",
+    "fos-ixi-generate-eight-artifacts-deterministic": "codegen",
+    "fos-ixi-v1-wire-accept-ipc": "ipc",
+    "fos-ixi-v1-wire-accept-mcp": "mcp",
+    "fos-ixi-v1-wire-accept-cli": "cli",
+    "fos-ixi-generate-mutated-arg-type": "codegen",
+    "fos-ixi-mutated-wire-reject-ipc": "ipc",
+    "fos-ixi-mutated-wire-reject-mcp": "mcp",
+    "fos-ixi-mutated-wire-reject-cli": "cli",
+    "fos-jdt-hosted-sample-three-surfaces": "hosted",
+    "fos-mqo-evolution-breaking-rejected": "evolution",
+    "fos-mqo-evolution-compatible-accepted": "evolution",
+    "fos-mqo-freeze-as-durable-rejected": "binding",
+    "fos-mqo-cancelled-authority-reuse-rejected": "binding",
+    "fos-mqo-collapsed-syncpending-ready-rejected": "binding",
+    "fos-mqo-bare-u64-precision-loss-rejected": "binding",
+    "fos-mqo-duplicate-json-key-rejected": "binding",
+    "fos-mqo-clean-binding-trace-accepted": "binding",
+    "clean-fixture-repeat-hosted-sample": "hosted",
+}
+
+
+def build_case_fixtures(lease_text: str) -> dict[str, bytes]:
+    """Deterministic fixture bytes for every frozen AGT.01 case."""
+    no_eff = lease_text.replace("    effect R2;\n", "", 1)
+    opaque_txt = "interface fos.bad@1;\nservice Bad { method send(raw: Opaque) -> Text { effect R1; } }\n"
+    bad_enum_txt = (
+        "interface fos.badenum@1;\n"
+        "open enum State { Ready, Pending, unknown_fallback Ready; }\n"
+        "service S { method status() -> State { effect R0; } }\n"
+    )
+    old_payload = json.dumps(
+        {
+            "expected_token": str((1 << 53) + 1),
+            "lease": "lease-0001",
+            "reason": "fence",
+        }
+    )
+    mut_lease = lease_text.replace("expected_token: u64", "expected_token: Duration", 1)
+    compat_txt = lease_text.replace(
+        "  /// Show one lease visible to the caller.",
+        "  method ping() -> bool { effect R0; tier core; }\n  /// Show one lease visible to the caller.",
+        1,
+    )
+    freeze_txt = json.dumps(
+        {
+            "interface": "fos.lease@1",
+            "events": [
+                {
+                    "kind": "buffer_freeze",
+                    "frozen": True,
+                    "publication_certified": False,
+                    "reported_outcome": "Durable",
+                }
+            ],
+        }
+    )
+    reuse_txt = json.dumps(
+        {
+            "interface": "fos.lease@1",
+            "events": [
+                {
+                    "kind": "cancel_activation",
+                    "activation_id": "act-99",
+                    "after_fence": True,
+                    "mount_funds_pending_sync": True,
+                },
+                {
+                    "kind": "use_authority",
+                    "activation_id": "act-99",
+                    "binding_allowed": True,
+                },
+            ],
+        }
+    )
+    collapsed_txt = json.dumps(
+        {
+            "interface": "fos.lease@1",
+            "events": [
+                {
+                    "kind": "revoke_receipt",
+                    "lease_id": "lease-0001",
+                    "previous_fence": "9007199254740993",
+                    "advanced_fence": "9007199254740994",
+                    "server_handoff": "SyncPending",
+                    "adapter_handoff": "Ready",
+                    "idempotency_key": "k-dec87",
+                }
+            ],
+        }
+    )
+    bare_u64_txt = json.dumps(
+        {
+            "interface": "fos.lease@1",
+            "events": [
+                {
+                    "kind": "revoke_receipt",
+                    "lease_id": "lease-0001",
+                    "previous_fence": 42,
+                    "advanced_fence": "43",
+                    "server_handoff": "SyncPending",
+                    "adapter_handoff": "SyncPending",
+                }
+            ],
+        }
+    )
+    dup_json = '{"interface":"fos.lease@1","events":[],"events":[]}'
+    clean_trace_txt = json.dumps(
+        {
+            "interface": "fos.lease@1",
+            "events": [
+                {
+                    "kind": "buffer_freeze",
+                    "frozen": True,
+                    "publication_certified": False,
+                    "reported_outcome": "Pending",
+                },
+                {
+                    "kind": "revoke_receipt",
+                    "lease_id": "lease-0001",
+                    "previous_fence": "9007199254740993",
+                    "advanced_fence": "9007199254740994",
+                    "server_handoff": "SyncPending",
+                    "adapter_handoff": "SyncPending",
+                    "idempotency_key": "k-clean",
+                },
+                {
+                    "kind": "cancel_activation",
+                    "activation_id": "act-99",
+                    "after_fence": True,
+                    "mount_funds_pending_sync": True,
+                },
+                {
+                    "kind": "use_authority",
+                    "activation_id": "act-99",
+                    "binding_allowed": False,
+                },
+            ],
+        }
+    )
+    return {
+        "clean-lease-parse": lease_text.encode("utf-8"),
+        "fos-gad-missing-effect-class": no_eff.encode("utf-8"),
+        "fos-gad-opaque-channel-rejected": opaque_txt.encode("utf-8"),
+        "fos-gad-unsafe-open-enum-fallback-rejected": bad_enum_txt.encode("utf-8"),
+        "fos-ixi-generate-eight-artifacts-a": lease_text.encode("utf-8"),
+        "fos-ixi-generate-eight-artifacts-deterministic": lease_text.encode("utf-8"),
+        "fos-ixi-v1-wire-accept-ipc": old_payload.encode("utf-8"),
+        "fos-ixi-v1-wire-accept-mcp": old_payload.encode("utf-8"),
+        "fos-ixi-v1-wire-accept-cli": old_payload.encode("utf-8"),
+        "fos-ixi-generate-mutated-arg-type": mut_lease.encode("utf-8"),
+        "fos-ixi-mutated-wire-reject-ipc": old_payload.encode("utf-8"),
+        "fos-ixi-mutated-wire-reject-mcp": old_payload.encode("utf-8"),
+        "fos-ixi-mutated-wire-reject-cli": old_payload.encode("utf-8"),
+        "fos-jdt-hosted-sample-three-surfaces": b"hosted-sample-1",
+        "fos-mqo-evolution-breaking-rejected": mut_lease.encode("utf-8"),
+        "fos-mqo-evolution-compatible-accepted": compat_txt.encode("utf-8"),
+        "fos-mqo-freeze-as-durable-rejected": freeze_txt.encode("utf-8"),
+        "fos-mqo-cancelled-authority-reuse-rejected": reuse_txt.encode("utf-8"),
+        "fos-mqo-collapsed-syncpending-ready-rejected": collapsed_txt.encode("utf-8"),
+        "fos-mqo-bare-u64-precision-loss-rejected": bare_u64_txt.encode("utf-8"),
+        "fos-mqo-duplicate-json-key-rejected": dup_json.encode("utf-8"),
+        "fos-mqo-clean-binding-trace-accepted": clean_trace_txt.encode("utf-8"),
+        "clean-fixture-repeat-hosted-sample": b"hosted-sample-repeat",
+    }
+
+
+def fixture_digests(lease_path: Path = LEASE_NERVE) -> dict[str, str]:
+    """Materialize deterministic 64-hex fixture digests before launch and on offline verify."""
+    fixtures = build_case_fixtures(lease_path.read_text(encoding="utf-8"))
+    return {case: sha256_bytes(fixtures[case]) for case in FROZEN_CASES}
 
 
 def reconcile_events(
@@ -113,7 +292,7 @@ def sha256_bytes(data: bytes) -> str:
 
 def current_git_head() -> str:
     proc = subprocess.run(
-        ["git", "-C", str(ROOT), "rev-parse", "--short=12", "HEAD"],
+        ["git", "-C", str(ROOT), "rev-parse", "HEAD"],
         capture_output=True,
         text=True,
         check=False,
@@ -154,7 +333,7 @@ def run_nervec(
     return proc.returncode, proc.stdout, proc.stderr, parsed
 
 
-def run_suite(bin_path: Path, events_path: Path | None) -> int:
+def run_suite(bin_path: Path, events_path: Path | None, emit_rows: bool = False) -> int:
     if not bin_path.is_file() or not LEASE_NERVE.is_file():
         print(
             json.dumps(
@@ -167,12 +346,15 @@ def run_suite(bin_path: Path, events_path: Path | None) -> int:
         )
         return 2
 
-    run_id = f"agt01-{uuid.uuid4().hex[:8]}"
-    tree = current_git_head()
+    gate_run = os.environ.get("FOS_AGT01_RUN")
+    run_id = gate_run or f"agt01-{uuid.uuid4().hex[:8]}"
+    attempt = f"fos-agt01-e2e-{uuid.uuid4().hex[:8]}"
+    tree = os.environ.get("RCH_BUILD_SOURCE") or current_git_head()
     initial_sha = sha256_bytes(LEASE_NERVE.read_bytes())
     lease_text = LEASE_NERVE.read_text(encoding="utf-8")
     scratch = make_scratch_dir()
-    canary = f"CANARY_AGT01_{uuid.uuid4().hex[:10]}"
+    canary = sha256_bytes(run_id.encode("utf-8")) if gate_run else f"CANARY_AGT01_{uuid.uuid4().hex[:10]}"
+    show_rows = emit_rows or bool(gate_run)
     events: list[dict[str, Any]] = []
     failures: list[str] = []
 
@@ -196,23 +378,36 @@ def run_suite(bin_path: Path, events_path: Path | None) -> int:
         else:
             divergence = validator(payload)
 
+        fixture_digest = sha256_bytes(fixture_bytes)
+        surfaces = None
+        if case_id in ("fos-jdt-hosted-sample-three-surfaces", "clean-fixture-repeat-hosted-sample"):
+            if isinstance(payload, dict) and isinstance(payload.get("report"), dict):
+                raw_denoms = payload["report"].get("surface_denominators")
+                if isinstance(raw_denoms, dict):
+                    surfaces = raw_denoms
+
         ev = {
             "run": run_id,
+            "attempt": attempt,
             "step": step,
             "case": case_id,
+            "surface_scope": SURFACE_SCOPES[case_id],
+            "surfaces": surfaces,
+            "embedding": EMBEDDING,
+            "target": "nervec",
             "tree": tree,
-            "fixture": sha256_bytes(fixture_bytes)[:16],
-            "expected": {"exit": expected_exit},
-            "observed": {
-                "exit": rc,
-                "status": payload.get("status") if isinstance(payload, dict) else None,
-            },
-            "first_divergence": divergence,
+            "fixture": fixture_digest,
+            "expected": expected_exit,
+            "observed": rc,
+            "matched": divergence is None and not leaked,
+            "first_divergence": None if divergence is None else "mismatch",
             "leaked_canary": leaked,
             "elapsed_ms": elapsed_ms,
-            "replay_cmd": " ".join([str(bin_path), *args]),
+            "replay_cmd": REPLAY_CMD,
         }
         events.append(ev)
+        if show_rows:
+            print("row=agt01 " + json.dumps(ev, sort_keys=True), flush=True)
         if divergence is not None or leaked:
             failures.append(f"{case_id}: {divergence or 'canary leaked'}")
         return payload
@@ -658,6 +853,23 @@ def run_suite(bin_path: Path, events_path: Path | None) -> int:
             fh.write(json.dumps(ev, sort_keys=True) + "\n")
 
     rc_rec, reconciled = reconcile_events(events, FROZEN_CASES)
+    if show_rows:
+        row_summary = {
+            "run": run_id,
+            "attempt": attempt,
+            "tree": tree,
+            "embedding": EMBEDDING,
+            "expected": reconciled["cases_expected"],
+            "passed": reconciled["cases_passed"],
+            "failed": reconciled["failures"],
+            "unrun": reconciled["missing"],
+            "duplicates": reconciled["duplicates"],
+            "foreign": reconciled["foreign"],
+            "events": "events.jsonl",
+            "replay_cmd": REPLAY_CMD,
+            "source_sha256_unchanged": final_sha == initial_sha,
+        }
+        print("row=agt01-summary " + json.dumps(row_summary, sort_keys=True), flush=True)
     summary = {
         "run": run_id,
         "tree": tree,
@@ -690,6 +902,19 @@ class Agt01ReconciliationUnitTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(rec["cases_passed"], len(FROZEN_CASES))
         self.assertEqual(rec["cases_unrun"], 0)
+
+    def test_omitting_only_mcp_reports_did_not_run(self) -> None:
+        no_mcp = [
+            ev for ev in self._clean_events() if SURFACE_SCOPES[ev["case"]] != "mcp"
+        ]
+        rc, rec = reconcile_events(no_mcp, FROZEN_CASES)
+        self.assertEqual(rc, 2)
+        self.assertEqual(rec["status"], "did-not-run")
+        self.assertEqual(rec["cases_unrun"], 2)
+        self.assertEqual(
+            rec["missing"],
+            ["fos-ixi-v1-wire-accept-mcp", "fos-ixi-mutated-wire-reject-mcp"],
+        )
 
     def test_missing_case_reports_did_not_run(self) -> None:
         rc, rec = reconcile_events(self._clean_events()[:-1], FROZEN_CASES)
@@ -726,6 +951,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional JSONL events output path",
     )
     parser.add_argument(
+        "--emit-rows",
+        action="store_true",
+        help="Emit bounded row=agt01 and row=agt01-summary lines for landing_gate",
+    )
+    parser.add_argument(
         "--unit",
         action="store_true",
         help="Run unit tests for the frozen case reconciliation logic",
@@ -735,7 +965,7 @@ def main(argv: list[str] | None = None) -> int:
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(Agt01ReconciliationUnitTests)
         res = unittest.TextTestRunner(verbosity=2).run(suite)
         return 0 if res.wasSuccessful() else 1
-    return run_suite(args.bin, args.events)
+    return run_suite(args.bin, args.events, emit_rows=args.emit_rows)
 
 
 if __name__ == "__main__":
