@@ -326,6 +326,51 @@ ISOLATED = {
             "refine_e2e": ["refine_e2e_harness_passes_controls"],
         },
     ),
+    "fos-frame-x86_64": dict(
+        root="frame/fos-frame-x86_64",
+        targets={
+            "src/lib.rs": ("lib", "fos_frame_x86_64", None),
+            "tests/frm02.rs": ("test", "frm02", "frm02"),
+        },
+        cases={
+            "frm02": [
+                "fos_64e_cpuid_required_features_and_individual_mask_refusals",
+                "fos_64e_entropy_refuses_no_source_and_degenerate_inputs_and_scrubs_transfer",
+                "fos_64e_paging_wx_non_global_canonicality_and_guard_page_unmap",
+                "fos_721_idt_descriptors_fixup_lookup_and_markers",
+            ],
+        },
+    ),
+    "fos-frame-aarch64": dict(
+        root="frame/fos-frame-aarch64",
+        targets={
+            "src/lib.rs": ("lib", "fos_frame_aarch64", None),
+            "tests/frm03.rs": ("test", "frm03", "frm03"),
+        },
+        cases={
+            "frm03": [
+                "fos_typ_arm_features_refuse_armv80_lacking_pan_or_lse_or_bad_granule",
+                "fos_typ_acpi_and_dtb_discovery_agree_on_qemu_virt_essentials",
+                "fos_hoi_mmu_wx_esr_decoding_entropy_and_markers",
+            ],
+        },
+    ),
+    "fos-boot": dict(
+        root="frame/fos-boot",
+        targets={
+            "src/main.rs": ("bin", "fos-boot", "fos-boot"),
+            "tests/boot.rs": ("test", "boot", "boot"),
+        },
+        cases={
+            "fos-boot": [
+                "cfg::tests::parses_valid_boot_cfg_and_rejects_malformed_inputs",
+                "cfg::tests::parses_pe_exec_range_and_rejects_wx_or_overlapping_sections",
+            ],
+            "boot": [
+                "fos_boot_links_both_frame_arch_crates_safely",
+            ],
+        },
+    ),
 }
 PYTHON_SUITES = {
     "runner-controls": ("scripts/test_landing_gate.py", "Landing", 63),
@@ -335,6 +380,7 @@ PYTHON_SUITES = {
     # independent generator controls runnable on a static-only preview.
     "graft-generator": ("scripts/test_gov07_e2e.py", "Gov07UnitControls", 8, "--unit"),
     "boot-fixtures": ("scripts/test_frm01_e2e.py", "Frm01UnitTests", 7, "--unit"),
+    "boot-judge": ("scripts/test_lab06_e2e.py", "Lab06UnitTests", 8, "--unit"),
     "spec-template": ("scripts/test_spec_template.py", "SpecTemplate", 16),
 }
 # These G0 obligations still lack complete evidence from a qualified verifier.
