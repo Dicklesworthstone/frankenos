@@ -75,6 +75,16 @@ also requires the GenMC publication pair.
 Compare the history, mapper and model hashes across runs. Each new
 invocation gets its own run identifier. Exit 2 means missing coverage.
 
+### Bounded readiness receipts (§29.7, fos-wa8)
+
+Check schema 1 against the same two pending subjects and invariant
+sets required by GOV.02. The manifest cannot choose its own denominator.
+Preserve the producer's model identity, model digest and checker digest
+in each local receipt. Compare the digests with the actual files and
+check the reported scope, exclusions and state count against a fresh
+bounded replay. These Python checks exercise subject accounting. Only
+the separate TLC runs execute the TLA+ specifications.
+
 ### Two-thread publication (§29.7, fos-lkr)
 
 Read `models/weak_memory_pub.litmus` as the two-atomic message-passing

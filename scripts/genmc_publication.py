@@ -127,6 +127,8 @@ def invoke(tool: Path, tool_digest: str, args: list[str], cwd: Path):
 def run_pair(scratch: Path, traces: dict) -> dict:
     result = dict(status="did-not-run", scope="G0 direct LLVM publication", expected=2,
                   matched=0, cases=[], directory=str(scratch))
+    if not {"acquire", "relaxed"}.issubset(traces):
+        return dict(result, reason="both local publication results required")
     selected = os.environ.get("FOS_GENMC") or shutil.which("genmc")
     if not selected:
         return dict(result, reason="provide FOS_GENMC")

@@ -263,6 +263,26 @@ ISOLATED = {
             "nuc21_e2e": ["nuc21_e2e_harness_passes_controls"],
         },
     ),
+    "fos-nucleus-object": dict(
+        root="nucleus/fos-nucleus-object",
+        targets={
+            "src/lib.rs": ("lib", "fos_nucleus_object", None),
+            "src/main.rs": ("bin", "fos-nucleus-object", None),
+            "tests/nuc01.rs": ("test", "nuc01", "nuc01"),
+            "tests/nuc01_e2e.rs": ("test", "nuc01_e2e", "nuc01_e2e"),
+        },
+        cases={
+            "nuc01": [
+                "fos_vet_s4e_object_kinds_slot_generation_exhaustion_and_restore",
+                "fos_07u_umt_lookup_order_attenuation_transfer_and_oom_rollback",
+                "fos_58i_heu_selective_and_whole_object_revocation_and_concurrent_race",
+                "fos_574_object_rehome_and_handle_rehome_separation",
+                "fos_93u_fuzz_handle_calls_finds_no_rights_gain_and_preserves_census",
+                "pass1_fresh_eyes_regressions_replace_io_buffer_drain_and_stalled_region_retire",
+            ],
+            "nuc01_e2e": ["nuc01_e2e_harness_passes_controls"],
+        },
+    ),
 }
 PYTHON_SUITES = {
     "runner-controls": ("scripts/test_landing_gate.py", "Landing", 47),

@@ -31,18 +31,11 @@ ROOT = Path(__file__).resolve().parent.parent
 MODELS_DIR = ROOT / "models"
 PROOF_MANIFEST_PATH = ROOT / "registries" / "proof_manifest.toml"
 
-PINNED_TOOLS: dict[str, dict[str, str]] = {
-    "TLA+": {
-        "tool": "TLA+",
-        "engine": "fos-lab10-bounded-tla-v1",
-        "tool_digest": "tla-kernel-profile-g0-pin-v1",
-    },
-    "RC11": {
-        "tool": "RC11",
-        "engine": "fos-lab10-rc11-axiomatic-v1",
-        "tool_digest": "rc11-weak-memory-g0-pin-v1",
-    },
+G0_SUBJECTS = {
+    "M1": ("NUC.02", ["FOS-INV-04", "FOS-INV-06", "FOS-INV-07"]),
+    "M2": ("NUC.01", ["FOS-INV-02", "FOS-INV-03"]),
 }
+BOUNDED_ENGINE = "fos-lab10-bounded-tla-v1"
 
 MODEL_FILES: dict[str, Path] = {
     "M1": MODELS_DIR / "M1_regions.tla",
@@ -271,6 +264,7 @@ def check_m1(mutant: str = "none", max_depth: int = 8) -> dict[str, object]:
     cleanup_reserve = 2
     model_path = MODEL_FILES["M1"]
     model_sha = sha256_file(model_path)
+    checker_sha = sha256_file(Path(__file__))
 
     init = M1State(
         r1_phase="Unallocated",
@@ -314,6 +308,7 @@ def check_m1(mutant: str = "none", max_depth: int = 8) -> dict[str, object]:
                     "status": "failed",
                     "mutant": mutant,
                     "model_sha256": model_sha,
+                    "checker_sha256": checker_sha,
                     "bounds": {
                         "regions": [0, 1],
                         "obligations": [0],
@@ -353,6 +348,7 @@ def check_m1(mutant: str = "none", max_depth: int = 8) -> dict[str, object]:
         "status": "passed" if non_vacuous else "failed",
         "mutant": mutant,
         "model_sha256": model_sha,
+        "checker_sha256": checker_sha,
         "bounds": {
             "regions": [0, 1],
             "obligations": [0],
@@ -555,6 +551,7 @@ def check_m2(mutant: str = "none", max_depth: int = 7) -> dict[str, object]:
     max_gen = 3
     model_path = MODEL_FILES["M2"]
     model_sha = sha256_file(model_path)
+    checker_sha = sha256_file(Path(__file__))
 
     empty = SlotEntry(False, 0, 1, 0, 0, 0)
     init = M2State(
@@ -606,6 +603,7 @@ def check_m2(mutant: str = "none", max_depth: int = 7) -> dict[str, object]:
                     "status": "failed",
                     "mutant": mutant,
                     "model_sha256": model_sha,
+                    "checker_sha256": checker_sha,
                     "bounds": {
                         "regions": [1, 2],
                         "slots": [0, 1],
@@ -650,6 +648,7 @@ def check_m2(mutant: str = "none", max_depth: int = 7) -> dict[str, object]:
         "status": "passed" if non_vacuous else "failed",
         "mutant": mutant,
         "model_sha256": model_sha,
+        "checker_sha256": checker_sha,
         "bounds": {
             "regions": [1, 2],
             "slots": [0, 1],
@@ -875,33 +874,24 @@ def check_weak_memory(ordering: str = "release-acquire", *, fixture: Path | None
 
 
 def build_valid_g0_receipts(m1_res: dict[str, object], m2_res: dict[str, object]) -> list[dict[str, object]]:
+    # Rehashing at packaging time would attribute stale observations to new files.
     return [
         {
-            "id": "M1",
-            "owner": "NUC.02",
+            "id": result.get("model"),
+            "owner": G0_SUBJECTS[mid][0],
             "due_gate": "G0",
             "tool": "TLA+",
-            "tool_digest": PINNED_TOOLS["TLA+"]["tool_digest"],
-            "input_path": "models/M1_regions.tla",
-            "input_sha256": sha256_file(MODEL_FILES["M1"]),
-            "bounds": m1_res["bounds"],
-            "non_claims": m1_res["non_claims"],
-            "checked_states": m1_res["states_explored"],
-            "status": m1_res["status"],
-        },
-        {
-            "id": "M2",
-            "owner": "NUC.01",
-            "due_gate": "G0",
-            "tool": "TLA+",
-            "tool_digest": PINNED_TOOLS["TLA+"]["tool_digest"],
-            "input_path": "models/M2_handles.tla",
-            "input_sha256": sha256_file(MODEL_FILES["M2"]),
-            "bounds": m2_res["bounds"],
-            "non_claims": m2_res["non_claims"],
-            "checked_states": m2_res["states_explored"],
-            "status": m2_res["status"],
-        },
+            "engine": BOUNDED_ENGINE,
+            "tool_digest": result.get("checker_sha256"),
+            "input_path": MODEL_FILES[mid].relative_to(ROOT).as_posix(),
+            "input_sha256": result.get("model_sha256"),
+            "bounds": result.get("bounds"),
+            "non_claims": result.get("non_claims"),
+            "checked_states": result.get("states_explored"),
+            "mutant": result.get("mutant"),
+            "status": result.get("status"),
+        }
+        for mid, result in (("M1", m1_res), ("M2", m2_res))
     ]
 
 
@@ -910,23 +900,37 @@ def check_manifest(
     receipts: list[dict[str, object]],
     root: Path = ROOT,
 ) -> dict[str, object]:
-    raw = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
-    models = raw.get("models", [])
-    due_g0 = [m for m in models if isinstance(m, dict) and m.get("due_gate") == "G0"]
-    due_ids = {str(m["id"]) for m in due_g0}
+    data = manifest_path.read_bytes()
+    try:
+        raw = tomllib.loads(data.decode())
+    except ValueError:
+        raw = {}
+    models = raw.get("models")
+    due_g0 = models if isinstance(models, list) else []
+    due_ids = set(G0_SUBJECTS)
 
     by_id: dict[str, dict[str, object]] = {}
     mismatches: list[dict[str, object]] = []
 
-    if not due_g0:
-        mismatches.append(
-            {
-                "code": "EmptyManifest",
-                "model_id": "*",
-                "expected": "at least one due G0 model",
-                "observed": "0 due G0 models",
-            }
-        )
+    if type(raw.get("schema")) is not int or raw["schema"] != 1:
+        mismatches.append(dict(code="InvalidSchema", model_id="*", expected=1, observed="invalid"))
+    ids = [row.get("id") for row in due_g0 if isinstance(row, dict) and isinstance(row.get("id"), str)]
+    if len(due_g0) != len(due_ids) or sorted(ids) != sorted(due_ids):
+        mismatches.append(dict(code="ManifestInventory" if due_g0 else "EmptyManifest", model_id="*",
+                               expected=sorted(due_ids), observed=ids))
+    for row in due_g0:
+        if not isinstance(row, dict) or not isinstance(row.get("id"), str) or row["id"] not in due_ids:
+            continue
+        mid = row["id"]
+        owner, invariants = G0_SUBJECTS[mid]
+        required = dict(owner=owner, task=owner, tool="TLA+", receipt_status="pending",
+                        due_gate="G0", receipt_gate="G0")
+        refs = row.get("invariants")
+        if (any(row.get(key) != value for key, value in required.items())
+                or not isinstance(refs, list) or not all(isinstance(ref, str) for ref in refs)
+                or sorted(refs) != invariants):
+            mismatches.append(dict(code="ManifestBinding", model_id=mid,
+                                   expected="pending G0 subject with required links", observed="mismatch"))
 
     for rec in receipts:
         rid = str(rec.get("id", ""))
@@ -952,8 +956,8 @@ def check_manifest(
         else:
             by_id[rid] = rec
 
-    for row in due_g0:
-        mid = str(row["id"])
+    checker_digest = sha256_file(Path(__file__))
+    for mid, (owner, _) in G0_SUBJECTS.items():
         rec = by_id.get(mid)
         if rec is None:
             mismatches.append(
@@ -965,34 +969,33 @@ def check_manifest(
                 }
             )
             continue
-        if rec.get("owner") != row.get("owner"):
+        if rec.get("owner") != owner:
             mismatches.append(
                 {
                     "code": "OwnerMismatch",
                     "model_id": mid,
-                    "expected": row.get("owner"),
+                    "expected": owner,
                     "observed": rec.get("owner"),
                 }
             )
             continue
-        if rec.get("due_gate") != row.get("due_gate"):
+        if rec.get("due_gate") != "G0":
             mismatches.append(
                 {
                     "code": "GateMismatch",
                     "model_id": mid,
-                    "expected": row.get("due_gate"),
+                    "expected": "G0",
                     "observed": rec.get("due_gate"),
                 }
             )
             continue
-        expected_tool = str(row.get("tool", ""))
-        pinned = PINNED_TOOLS.get(expected_tool)
-        if rec.get("tool") != expected_tool or pinned is None or rec.get("tool_digest") != pinned["tool_digest"]:
+        if (rec.get("tool") != "TLA+" or rec.get("engine") != BOUNDED_ENGINE
+                or rec.get("tool_digest") != checker_digest):
             mismatches.append(
                 {
                     "code": "StaleToolDigest",
                     "model_id": mid,
-                    "expected": pinned["tool_digest"] if pinned else expected_tool,
+                    "expected": checker_digest,
                     "observed": f"{rec.get('tool')}:{rec.get('tool_digest')}",
                 }
             )
@@ -1052,13 +1055,20 @@ def check_manifest(
                     "observed": f"status={rec.get('status')}, checked_states={states}",
                 }
             )
+            continue
+        replay = check_m1() if mid == "M1" else check_m2()
+        if (replay["status"] != "passed" or rec.get("mutant") != "none"
+                or states != replay["states_explored"] or rec["non_claims"] != replay["non_claims"]
+                or json.dumps(rec["bounds"], sort_keys=True) != json.dumps(replay["bounds"], sort_keys=True)):
+            mismatches.append(dict(code="ReplayMismatch", model_id=mid,
+                                   expected="clean bounded replay with exact scope and count", observed="mismatch"))
 
     return {
         "unit": "fos-wa8",
         "evidence_class": "Static",
         "status": "passed" if not mismatches else "failed",
-        "manifest_sha256": sha256_file(manifest_path),
-        "due_models_checked": [str(r["id"]) for r in due_g0],
+        "manifest_sha256": hashlib.sha256(data).hexdigest(),
+        "due_models_checked": sorted(ids),
         "mismatch_count": len(mismatches),
         "first_mismatch": mismatches[0] if mismatches else None,
         "mismatches": mismatches,
@@ -1339,6 +1349,10 @@ def main(argv: list[str] | None = None) -> int:
             "stale-tool",
             "wrong-input-path",
             "unexpected-subject",
+            "stale-producer",
+            "swap-models",
+            "reduced-depth",
+            "false-count",
         ),
         default="none",
     )
@@ -1385,6 +1399,14 @@ def main(argv: list[str] | None = None) -> int:
             receipts[0]["input_sha256"] = sha256_file(MODEL_FILES["M2"])
         elif args.mutate == "unexpected-subject":
             receipts.append({**receipts[0], "id": "M99"})
+        elif args.mutate == "stale-producer":
+            receipts = build_valid_g0_receipts(dict(m1, model_sha256="0" * 64), m2)
+        elif args.mutate == "swap-models":
+            receipts = build_valid_g0_receipts(m2, m1)
+        elif args.mutate == "reduced-depth":
+            receipts[0]["bounds"] = dict(m1["bounds"], max_depth=1)
+        elif args.mutate == "false-count":
+            receipts[1]["checked_states"] = 1
         res = check_manifest(PROOF_MANIFEST_PATH, receipts)
     elif args.cmd == "refine-check":
         hist = canonical_valid_history()
