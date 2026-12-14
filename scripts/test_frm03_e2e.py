@@ -30,7 +30,7 @@ import check_frm01 as frm01  # noqa: E402
 import check_lab06 as lab06  # noqa: E402
 from test_frm02_e2e import (  # noqa: E402
     build_fat16_esp_image, case_divergence, current_git_tree, finish_suite, run_qemu_case, safe_scratch_base,
-    suite_run,
+    suite_run, probe_inputs, TAMPERS,
 )
 
 DEFAULT_EFI = ROOT / "target" / "aarch64-unknown-uefi" / "release" / "fos-boot.efi"
@@ -41,6 +41,8 @@ EXPECTED = (
     "fos-typ-armv80-cortex-a53-refused", "fos-typ-unsupported-granule-refused",
     "fos-typ-no-entropy-refused", "fos-typ-unmapped-vectors", "fos-91l-default-lab06-virt-compat",
     "fos-n2tl3-dumpable-transfer", "fos-n2tl3-foreign-isa",
+    "fos-n2tl3-aarch64-kernel", "fos-n2tl3-aarch64-bootfs", "fos-n2tl3-aarch64-manifest",
+    "fos-n2tl3-aarch64-signature", "fos-n2tl3-aarch64-handoff", "fos-n2tl3-aarch64-unsigned",
     "fos-hoi-judge-rejects-suppressed-timer", "fos-91l-judge-rejects-stale-attempt",
     "fos-91l-judge-rejects-silent-exit",
 )
@@ -183,6 +185,10 @@ def main() -> int:
         ),
     ]
 
+    for name, (_, _, reason) in TAMPERS.items():
+        cases.append((f"fos-n2tl3-aarch64-{name}", f"frm03-{name}", "virt,gic-version=3", "max",
+                      [], f"attempt=frm03-{name}\n", "refuse", ("FOS_BOOT:loader", f"reason={reason}", "fail")))
+
     info = frm01.make_valid_boot_info("aarch64", granule=4096)
     wire = frm01.encode_boot_info(info)
     frm01.decode_and_validate_boot_info(wire)
@@ -203,7 +209,7 @@ def main() -> int:
             efi_bytes,
             b"BOOTAA64EFI",
             (cfg_text + "probe_boot_info=1\n").encode("utf-8"),
-            bad_wires.get(cid, wire),
+            probe_inputs("aarch64", bad_wires.get(cid, wire), cid),
         )
         res = run_qemu_case(
             "aarch64", mach, qemu_bin, firmware_path, img, cpu_arg, extra_args, attempt, timeout_s=args.timeout

@@ -1823,7 +1823,7 @@ class Landing(unittest.TestCase):
 
     def test_frame_rechecks_guest_identity_and_first_divergence(self):
         manifest = dict(self.expected, run=str(uuid.uuid4()))
-        loader = "loader slot=0 trial=0 exit_boot_services=1 bootinfo_validated=1"
+        loader = "loader slot=0 trial=0 exit_boot_services=1 bootinfo_validated=1 probe_signature=1"
         ready = "ready granule=4096 status=brought_up"
         streams = {
             "x86_64": (
@@ -1880,7 +1880,7 @@ class Landing(unittest.TestCase):
             "AGT.01 Nerve surfaces",
             "GOV.04 G0 specifications", "Appendix C G0 checkers",
         })
-        for name, count in (("FRM.02 QEMU x86_64", 8), ("FRM.03 QEMU aarch64", 10)):
+        for name, count in (("FRM.02 QEMU x86_64", 15), ("FRM.03 QEMU aarch64", 16)):
             self.assertEqual(lanes[name]["checker"], "frame")
             self.assertEqual(lanes[name]["embedding"], "Native")
             self.assertEqual(len(set(lanes[name]["cases"])), count)

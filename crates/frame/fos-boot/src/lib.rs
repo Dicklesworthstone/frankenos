@@ -1,0 +1,8 @@
+//! The same bounded, allocation-free decoder runs in the EFI loader and LAB.09.
+#![no_std]
+#![forbid(unsafe_code)]
+
+#[cfg(test)]
+extern crate std;
+
+pub mod boot_info;

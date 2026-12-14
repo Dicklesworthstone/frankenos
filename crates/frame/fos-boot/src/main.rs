@@ -9,8 +9,6 @@
 #![cfg_attr(target_os = "uefi", no_main)]
 #![deny(unsafe_code)]
 
-#[cfg(any(test, target_os = "uefi"))]
-mod boot_info;
 mod cfg;
 
 #[cfg(target_os = "uefi")]
@@ -19,11 +17,13 @@ mod uefi_entry {
     use core::panic::PanicInfo;
     use core::sync::atomic::{Ordering, compiler_fence};
 
-    use crate::cfg::{BootCfg, parse_pe_exec_range};
+    use crate::cfg::{BootCfg, MAX_CFG_BYTES, parse_pe_exec_range, read_bounded};
+    use fos_boot::boot_info::{MAX_PROBE_BYTES, verify_probe_bundle};
 
     type EfiHandle = *mut c_void;
     type EfiStatus = usize;
     const EFI_SUCCESS: EfiStatus = 0;
+    const EFI_NOT_FOUND: EfiStatus = (1usize << (usize::BITS - 1)) | 14;
     const EFI_FILE_MODE_READ: u64 = 1;
     const EFI_RESET_SHUTDOWN: u32 = 2;
 
@@ -322,9 +322,9 @@ mod uefi_entry {
         bs: &EfiBootServices,
         path: &[u16],
         out_buf: &mut [u8],
-    ) -> Option<usize> {
+    ) -> Result<Option<usize>, ()> {
         if device_handle.is_null() || path.last() != Some(&0) {
-            return None;
+            return Err(());
         }
 
         let mut fs_ptr: *mut c_void = core::ptr::null_mut();
@@ -334,13 +334,13 @@ mod uefi_entry {
             &mut fs_ptr,
         );
         if st != EFI_SUCCESS || fs_ptr.is_null() {
-            return None;
+            return Err(());
         }
         // SAFETY: `HandleProtocol` succeeded for `EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID`.
         let fs = unsafe { &mut *(fs_ptr as *mut EfiSimpleFileSystemProtocol) };
         let mut root_ptr: *mut EfiFileProtocol = core::ptr::null_mut();
         if (fs.open_volume)(fs, &mut root_ptr) != EFI_SUCCESS || root_ptr.is_null() {
-            return None;
+            return Err(());
         }
         // SAFETY: `open_volume` returned a valid `EFI_FILE_PROTOCOL` root directory handle.
         let root = unsafe { &mut *root_ptr };
@@ -349,19 +349,52 @@ mod uefi_entry {
         let result = if open_st == EFI_SUCCESS && !file_ptr.is_null() {
             // SAFETY: `open` returned a valid readable file handle.
             let file = unsafe { &mut *file_ptr };
-            let mut size = out_buf.len();
-            let rd_st = (file.read)(file, &mut size, out_buf.as_mut_ptr());
-            let _ = (file.close)(file);
-            if rd_st == EFI_SUCCESS && size <= out_buf.len() {
-                Some(size)
+            let size = read_bounded(out_buf, |dst| {
+                let mut count = dst.len();
+                let status = (file.read)(file, &mut count, dst.as_mut_ptr());
+                (status == EFI_SUCCESS).then_some(count)
+            });
+            if (file.close)(file) == EFI_SUCCESS {
+                size.map(Some).ok_or(())
             } else {
-                None
+                Err(())
             }
+        } else if open_st == EFI_NOT_FOUND {
+            Ok(None)
         } else {
-            None
+            Err(())
         };
-        let _ = (root.close)(root);
+        if (root.close)(root) != EFI_SUCCESS {
+            return Err(());
+        }
         result
+    }
+
+    fn read_probe(
+        device: EfiHandle,
+        bs: &EfiBootServices,
+        wire: &mut [u8; MAX_PROBE_BYTES + 1],
+    ) -> Result<usize, &'static str> {
+        let read = |path: &[u16], buf: &mut [u8]| {
+            try_read_esp_file(device, bs, path, buf)
+                .map_err(|()| "reason=probe_read_failed")?
+                .ok_or("reason=missing_probe_file")
+        };
+        let mut kernel = [0; MAX_PROBE_BYTES + 1];
+        let mut bootfs = [0; MAX_PROBE_BYTES + 1];
+        let mut signed = [0; 177];
+        let n = read(&b"\\EFI\\FOS\\BOOTINFO.BIN\0".map(u16::from), wire)?;
+        let k = read(&b"\\EFI\\FOS\\KERNEL.ELF\0".map(u16::from), &mut kernel)?;
+        let b = read(&b"\\EFI\\FOS\\BOOTFS.BIN\0".map(u16::from), &mut bootfs)?;
+        let s = read(&b"\\EFI\\FOS\\BOOT.SIG\0".map(u16::from), &mut signed)?;
+        verify_probe_bundle(
+            &wire[..n],
+            cfg!(target_arch = "aarch64"),
+            &kernel[..k],
+            &bootfs[..b],
+            &signed[..s],
+        )?;
+        Ok(n)
     }
 
     #[allow(unsafe_code)]
@@ -542,10 +575,18 @@ mod uefi_entry {
 
         // 2. Parse optional `\EFI\FOS\BOOT.CFG` (fail closed on malformed config!).
         // One byte beyond the admitted size detects a truncated valid prefix.
-        let mut raw_cfg = [0u8; 513];
+        let mut raw_cfg = [0u8; MAX_CFG_BYTES + 1];
         let cfg_len = try_read_esp_file(device_handle, bs, BOOT_CFG_PATH_UTF16, &mut raw_cfg);
         let boot_cfg = match cfg_len {
-            Some(513..) => {
+            Err(()) => {
+                emit_early_loader_marker(
+                    BootCfg::default_for_arch(is_aarch64).attempt(),
+                    false,
+                    "reason=boot_cfg_read_failed",
+                );
+                (rs.reset_system)(EFI_RESET_SHUTDOWN, 1, 0, core::ptr::null());
+            }
+            Ok(Some(len)) if len > MAX_CFG_BYTES => {
                 emit_early_loader_marker(
                     BootCfg::default_for_arch(is_aarch64).attempt(),
                     false,
@@ -553,7 +594,7 @@ mod uefi_entry {
                 );
                 (rs.reset_system)(EFI_RESET_SHUTDOWN, 1, 0, core::ptr::null());
             }
-            Some(len) => match BootCfg::parse(&raw_cfg[..len], is_aarch64) {
+            Ok(Some(len)) => match BootCfg::parse(&raw_cfg[..len], is_aarch64) {
                 Ok(c) => c,
                 Err(_) => {
                     emit_early_loader_marker(
@@ -564,18 +605,22 @@ mod uefi_entry {
                     (rs.reset_system)(EFI_RESET_SHUTDOWN, 1, 0, core::ptr::null());
                 }
             },
-            None => BootCfg::default_for_arch(is_aarch64),
+            Ok(None) => BootCfg::default_for_arch(is_aarch64),
         };
 
-        let mut wire = [0u8; 513];
+        if !is_aarch64 && boot_cfg.requested_granule != 4096 {
+            emit_early_loader_marker(boot_cfg.attempt(), false, "reason=unsupported_granule");
+            (rs.reset_system)(EFI_RESET_SHUTDOWN, 1, 0, core::ptr::null());
+        }
+        let mut wire = [0u8; MAX_PROBE_BYTES + 1];
         let probe_len = if boot_cfg.probe_boot_info {
-            let path = b"\\EFI\\FOS\\BOOTINFO.BIN\0".map(u16::from);
-            let len = try_read_esp_file(device_handle, bs, &path, &mut wire).unwrap_or(0);
-            if let Err(reason) = crate::boot_info::validate_probe(&wire[..len], is_aarch64) {
-                emit_early_loader_marker(boot_cfg.attempt(), false, reason);
-                (rs.reset_system)(EFI_RESET_SHUTDOWN, 1, 0, core::ptr::null());
+            match read_probe(device_handle, bs, &mut wire) {
+                Ok(len) => len,
+                Err(reason) => {
+                    emit_early_loader_marker(boot_cfg.attempt(), false, reason);
+                    (rs.reset_system)(EFI_RESET_SHUTDOWN, 1, 0, core::ptr::null());
+                }
             }
-            len
         } else {
             0
         };
@@ -725,7 +770,7 @@ mod uefi_entry {
             boot_cfg.attempt(),
             true,
             if probe_len != 0 {
-                "slot=0 trial=0 exit_boot_services=1 bootinfo_validated=1"
+                "slot=0 trial=0 exit_boot_services=1 bootinfo_validated=1 probe_signature=1"
             } else {
                 "slot=0 trial=0 exit_boot_services=1"
             },
@@ -814,11 +859,18 @@ fn main() {
                     eprintln!("usage: fos-boot --check-cfg <BOOT.CFG>");
                     std::process::exit(2);
                 };
-                let Ok(bytes) = std::fs::read(&path) else {
+                let Ok(mut file) = std::fs::File::open(&path) else {
                     eprintln!("failed to read `{path}`");
                     std::process::exit(2);
                 };
-                match cfg::BootCfg::parse(&bytes, false) {
+                let mut bytes = [0; cfg::MAX_CFG_BYTES + 1];
+                let Some(len) =
+                    cfg::read_bounded(&mut bytes, |dst| std::io::Read::read(&mut file, dst).ok())
+                else {
+                    eprintln!("BOOT.CFG read failed");
+                    std::process::exit(2);
+                };
+                match cfg::BootCfg::parse(&bytes[..len], false) {
                     Ok(parsed) => {
                         println!(
                             "{{\"tool\":\"fos-boot\",\"attempt\":\"{}\",\"granule\":{}}}",

@@ -4,6 +4,7 @@
 pub const DEFAULT_ATTEMPT_X86: &str = "frm02-g0";
 pub const DEFAULT_ATTEMPT_ARM: &str = "frm03-g0";
 pub const MAX_ATTEMPT_LEN: usize = 64;
+pub const MAX_CFG_BYTES: usize = 512;
 
 /// Parsed early-boot configuration loaded from `\EFI\FOS\BOOT.CFG` on the ESP.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,6 +27,8 @@ pub enum BootCfgError {
     InvalidGranule,
     InvalidFlag,
     UnknownKey,
+    DuplicateKey,
+    Oversize,
 }
 
 impl BootCfg {
@@ -55,8 +58,12 @@ impl BootCfg {
 
     /// Parse key=value lines from `\EFI\FOS\BOOT.CFG` fail-closed.
     pub fn parse(raw: &[u8], is_aarch64: bool) -> Result<Self, BootCfgError> {
+        if raw.len() > MAX_CFG_BYTES {
+            return Err(BootCfgError::Oversize);
+        }
         let text = core::str::from_utf8(raw).map_err(|_| BootCfgError::InvalidUtf8)?;
         let mut cfg = Self::default_for_arch(is_aarch64);
+        let mut seen = 0u8;
         for raw_line in text.lines() {
             let line = raw_line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -65,7 +72,7 @@ impl BootCfg {
             let (k, v) = line.split_once('=').ok_or(BootCfgError::InvalidLine)?;
             let key = k.trim();
             let val = v.trim();
-            match key {
+            let flag = match key {
                 "attempt" => {
                     if val.is_empty()
                         || val.len() > MAX_ATTEMPT_LEN
@@ -79,6 +86,7 @@ impl BootCfg {
                     cfg.attempt_buf = [0u8; MAX_ATTEMPT_LEN];
                     cfg.attempt_buf[..val.len()].copy_from_slice(val.as_bytes());
                     cfg.attempt_len = val.len();
+                    1
                 }
                 "granule" => {
                     let g: u32 = val.parse().map_err(|_| BootCfgError::InvalidGranule)?;
@@ -86,27 +94,57 @@ impl BootCfg {
                         return Err(BootCfgError::InvalidGranule);
                     }
                     cfg.requested_granule = g;
+                    1 << 1
                 }
                 "disable_hw_rng" => {
                     cfg.disable_hw_rng = parse_bool01(val)?;
+                    1 << 2
                 }
                 "disable_fw_rng" => {
                     cfg.disable_fw_rng = parse_bool01(val)?;
+                    1 << 3
                 }
                 "probe_firmware" => {
                     cfg.probe_firmware = parse_bool01(val)?;
+                    1 << 4
                 }
                 "probe_unmapped_vectors" if is_aarch64 => {
                     cfg.probe_unmapped_vectors = parse_bool01(val)?;
+                    1 << 5
                 }
                 "probe_boot_info" => {
                     cfg.probe_boot_info = parse_bool01(val)?;
+                    1 << 6
                 }
                 _ => return Err(BootCfgError::UnknownKey),
+            };
+            if seen & flag != 0 {
+                return Err(BootCfgError::DuplicateKey);
             }
+            seen |= flag;
         }
         Ok(cfg)
     }
+}
+
+/// A short successful read need not be EOF. The caller reserves one byte
+/// beyond the maximum file size so that a valid prefix cannot hide a suffix.
+pub fn read_bounded(
+    buf: &mut [u8],
+    mut read: impl FnMut(&mut [u8]) -> Option<usize>,
+) -> Option<usize> {
+    let mut used = 0;
+    while used < buf.len() {
+        let count = read(&mut buf[used..])?;
+        if count > buf.len() - used {
+            return None;
+        }
+        if count == 0 {
+            break;
+        }
+        used += count;
+    }
+    Some(used)
 }
 
 fn parse_bool01(val: &str) -> Result<bool, BootCfgError> {
@@ -256,6 +294,46 @@ mod tests {
         let probe = b"probe_boot_info=1";
         assert!(BootCfg::parse(probe, false).unwrap().probe_boot_info);
         assert!(BootCfg::parse(probe, true).unwrap().probe_boot_info);
+        for key in [
+            "attempt",
+            "granule",
+            "disable_hw_rng",
+            "disable_fw_rng",
+            "probe_firmware",
+            "probe_unmapped_vectors",
+            "probe_boot_info",
+        ] {
+            let input = format!("{key}=1\n # comment\n {key} = 1\r\n");
+            assert_eq!(
+                BootCfg::parse(input.as_bytes(), true),
+                Err(BootCfgError::DuplicateKey)
+            );
+        }
+        assert_eq!(
+            BootCfg::parse(b"probe_boot_info=1\nprobe_boot_info=0", false),
+            Err(BootCfgError::DuplicateKey)
+        );
+        let mut buf = [0u8; MAX_CFG_BYTES + 1];
+        for size in [0, 1, 511, 512, 513, 1024] {
+            let mut remaining = size;
+            let len = read_bounded(&mut buf, |dst| {
+                let n = remaining.min(31).min(dst.len());
+                dst[..n].fill(b' ');
+                remaining -= n;
+                Some(n)
+            })
+            .unwrap();
+            assert_eq!(len, size.min(buf.len()));
+            assert_eq!(
+                BootCfg::parse(&buf[..len], false).is_ok(),
+                size <= MAX_CFG_BYTES
+            );
+        }
+        assert_eq!(read_bounded(&mut buf, |dst| Some(dst.len() + 1)), None);
+        assert_eq!(
+            read_bounded(&mut buf, |dst| (dst.len() == 513).then_some(12)),
+            None
+        );
 
         assert_eq!(
             BootCfg::parse(b"\xff\xfe", false),

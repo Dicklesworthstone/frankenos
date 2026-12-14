@@ -5,7 +5,8 @@
 - **Principal:** Development and gate verification tool; never linked into shipped kernel or service images.
 - **Provided and consumed interfaces:**
   - The CLI runs `corpus-replay`, `route-seed`, `minimize`, `fuzz-campaign` and `emit-fixtures`. The corpus report includes coverage for both targets.
-  - Consumes versioned binary seed fixtures (`FOSBOOT1` and `FOSHOPS1`) and deterministic `u64` seeds.
+  - Consumes the original readiness fixtures (`FOSBOOT1` and `FOSHOPS1`) and deterministic `u64` seeds. The distinct `loader-replay <x86_64|aarch64> <file>` command exercises the safe `fos-boot` decoder used in EFI on actual `FOSBINFO` v1 bytes. It confers no image authority.
+  - A loader corpus begins with `FOSLAB09` and a little-endian u16 count (1 to 4096). Each record contains a little-endian u16 length (0 to 536), the expected acceptance byte (0 or 1) and those wire bytes. Report the first disagreement with its one-based position, input hash and actual reason. Reject malformed framing. The Python driver owns the expected outcomes, coverage and mutation controls. The trace digest covers ordered acceptance bytes.
 - **Capabilities and reason:** Reads caller-specified seed/corpus files and writes optional crashpacks to caller-specified paths only.
 - **Effects, payers and budgets:** Read-only parsing and in-memory simulation (`R0`); optional crashpack export writes caller-selected scratch files (`R1`). All fuzz campaigns run under explicit iteration and byte-length bounds.
 - **Invariants:** Enforces §29.8 determinism (`f(build, config, seed)`) and coverage denominator honesty (a target with zero executed inputs or missing denominator is reported `UnfuzzedTarget`, never clean). Independent failure signatures (`target`, `error_code`, semantic replay digest) remain invariant under delta minimization.

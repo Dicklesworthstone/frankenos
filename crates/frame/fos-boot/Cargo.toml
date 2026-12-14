@@ -12,6 +12,7 @@ publish = false
 lab-stall = []
 
 [dependencies]
+fos-kernel-crypto = { path = "../../lab/fos-kernel-crypto" }
 fos-frame-x86_64 = { path = "../fos-frame-x86_64" }
 fos-frame-aarch64 = { path = "../fos-frame-aarch64" }
 

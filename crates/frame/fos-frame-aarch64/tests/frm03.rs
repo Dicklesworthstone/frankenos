@@ -284,6 +284,71 @@ fn fos_typ_acpi_and_dtb_discovery_agree_on_qemu_virt_essentials() {
     apply_acpi_table(&fadt, &mut acpi_res).unwrap();
 
     assert!(acpi_res.agrees_on_essentials(dtb_res));
+    assert!(acpi_res.supports_early_mmio());
+    assert!(dtb_res.supports_early_mmio());
+    for bad in [
+        PlatformResources {
+            psci_hvc: false,
+            ..dtb_res
+        },
+        PlatformResources {
+            gicr_base: 0,
+            ..dtb_res
+        },
+        PlatformResources {
+            timer_ppi: 32,
+            ..dtb_res
+        },
+        PlatformResources {
+            gicd_base: dtb_res.pl011_base,
+            ..dtb_res
+        },
+        PlatformResources {
+            pl011_base: 0x9000001,
+            ..dtb_res
+        },
+        PlatformResources {
+            gicr_base: 0x3fff_0000,
+            ..dtb_res
+        },
+        PlatformResources {
+            gicr_base: u64::MAX - 4095,
+            ..dtb_res
+        },
+        PlatformResources {
+            gic_version: 2,
+            ..dtb_res
+        },
+    ] {
+        assert!(!bad.supports_early_mmio());
+    }
+    assert!(
+        PlatformResources {
+            gic_version: 2,
+            gicc_base: 0x0801_0000,
+            gicr_base: 0,
+            ..dtb_res
+        }
+        .supports_early_mmio()
+    );
+    let mut malformed = dtb.clone();
+    malformed[12..16].copy_from_slice(&40u32.to_be_bytes());
+    assert_eq!(
+        parse_dtb(&malformed),
+        Err(DiscoveryError::UnsupportedStructure)
+    );
+    let mut malformed = dtb.clone();
+    let hvc = dtb.windows(4).position(|s| s == b"hvc\0").unwrap();
+    malformed[hvc + 3] = b'!';
+    assert!(!parse_dtb(&malformed).unwrap().supports_early_mmio());
+    let mut partial = madt.clone();
+    partial.push(0x0c);
+    partial[4..8].copy_from_slice(&(madt_len + 1).to_le_bytes());
+    finalize_acpi_checksum(&mut partial);
+    assert_eq!(
+        apply_acpi_table(&partial, &mut PlatformResources::default()),
+        Err(DiscoveryError::Truncated)
+    );
     // Tampered checksum MUST fail closed!
     fadt[129] ^= 1;
     assert_eq!(

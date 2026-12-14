@@ -16,6 +16,7 @@ use fos_fuzz::sha256::sha256_hex;
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
+use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -427,16 +428,91 @@ fn cmd_fuzz_campaign(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Use the EFI decoder itself. Expected decisions are supplied independently
+/// by the FRM.01 model, never inferred from the target's previous output.
+fn cmd_loader_replay(args: &[String]) -> ExitCode {
+    let unavailable = || {
+        println!(r#"{{"status":"unavailable","code":"LoaderCorpusUnavailable"}}"#);
+        ExitCode::from(2)
+    };
+    let malformed = || {
+        println!(r#"{{"status":"failed","code":"InvalidLoaderCorpus"}}"#);
+        ExitCode::FAILURE
+    };
+    let [arch, path] = args else {
+        return unavailable();
+    };
+    let arm = match arch.as_str() {
+        "aarch64" => true,
+        "x86_64" => false,
+        _ => return unavailable(),
+    };
+    const MAX_RECORDS: usize = 4096;
+    // Include the first extent beyond the single-sector limit.
+    const MAX_LEN: usize = fos_boot::boot_info::MAX_PROBE_BYTES + 24;
+    const LIMIT: usize = 10 + MAX_RECORDS * (3 + MAX_LEN);
+    let Ok(file) = fs::File::open(path) else {
+        return unavailable();
+    };
+    let mut bytes = Vec::new();
+    if file.take(LIMIT as u64 + 1).read_to_end(&mut bytes).is_err() {
+        return unavailable();
+    }
+    if bytes.len() > LIMIT || bytes.len() < 10 || !bytes.starts_with(b"FOSLAB09") {
+        return malformed();
+    }
+    let count = usize::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+    if !(1..=MAX_RECORDS).contains(&count) {
+        return malformed();
+    }
+    let mut rest = &bytes[10..];
+    let mut trace = Vec::with_capacity(count);
+    for step in 1..=count {
+        let [lo, hi, expected @ 0..=1, body @ ..] = rest else {
+            return malformed();
+        };
+        let len = usize::from(u16::from_le_bytes([*lo, *hi]));
+        if len > MAX_LEN || len > body.len() {
+            return malformed();
+        }
+        let wire = &body[..len];
+        rest = &body[len..];
+        let result = fos_boot::boot_info::validate_probe(wire, arm);
+        let actual = u8::from(result.is_ok());
+        if actual != *expected {
+            let reason = result.err().unwrap_or("accepted");
+            println!(
+                r#"{{"status":"failed","code":"LoaderDivergence","arch":"{arch}","step":{step},"expected":{expected},"observed":{actual},"reason":"{reason}","input_sha256":"{}"}}"#,
+                sha256_hex(wire)
+            );
+            return ExitCode::FAILURE;
+        }
+        trace.push(actual);
+    }
+    if !rest.is_empty() {
+        return malformed();
+    }
+    let accepted = trace.iter().filter(|&&b| b == 1).count();
+    println!(
+        r#"{{"status":"passed","target":"fos-boot","arch":"{arch}","cases_run":{count},"accepted":{accepted},"rejected":{},"corpus_sha256":"{}","trace_sha256":"{}"}}"#,
+        count - accepted,
+        sha256_hex(&bytes),
+        sha256_hex(&trace),
+    );
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some((cmd, rest)) = args.split_first() else {
         eprintln!(
-            "usage: fos-fuzz <corpus-replay|route-seed|minimize|emit-fixtures|fuzz-campaign> ..."
+            "usage: fos-fuzz <corpus-replay|loader-replay|route-seed|minimize|emit-fixtures|fuzz-campaign> ..."
         );
         return ExitCode::from(2);
     };
     match cmd.as_str() {
         "corpus-replay" => cmd_corpus_replay(rest),
+        "loader-replay" => cmd_loader_replay(rest),
         "route-seed" => cmd_route_seed(rest),
         "minimize" => cmd_minimize(rest),
         "emit-fixtures" => cmd_emit_fixtures(rest),

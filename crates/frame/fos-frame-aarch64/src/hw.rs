@@ -50,7 +50,7 @@ static RW_DATA_PAGE: BootCell<AlignedPage> = BootCell::new(AlignedPage([0x5A; 40
 static PL011_BASE: AtomicU64 = AtomicU64::new(DEFAULT_PL011_BASE);
 static GIC_ACTIVE_VER: AtomicU8 = AtomicU8::new(0);
 static GICC_BASE_ACTIVE: AtomicU64 = AtomicU64::new(0);
-static TIMER_PPI_ACTIVE: AtomicU32 = AtomicU32::new(30);
+static TIMER_PPI_ACTIVE: AtomicU32 = AtomicU32::new(0);
 
 static BP_COUNT: AtomicUsize = AtomicUsize::new(0);
 static PF_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -406,7 +406,7 @@ pub fn discover_from_acpi(rsdp_addr: u64) -> Option<PlatformResources> {
     // SAFETY: `xsdt_len` is bounded and verified by ACPI checksum below.
     let xsdt = unsafe { core::slice::from_raw_parts(xsdt_addr as *const u8, xsdt_len) };
     let (tag, valid_len) = validate_acpi_sdt(xsdt).ok()?;
-    if &tag != b"XSDT" {
+    if &tag != b"XSDT" || !(valid_len - 36).is_multiple_of(8) {
         return None;
     }
     let mut res = PlatformResources::default();
@@ -424,13 +424,13 @@ pub fn discover_from_acpi(rsdp_addr: u64) -> Option<PlatformResources> {
         ]);
         off += 8;
         if ptr == 0 {
-            continue;
+            return None;
         }
         // SAFETY: Each XSDT entry points to a firmware-resident ACPI SDT with bounded length.
         let hdr = unsafe { core::slice::from_raw_parts(ptr as *const u8, 36) };
         let tlen = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
         if !(36..=1024 * 1024).contains(&tlen) {
-            continue;
+            return None;
         }
         // SAFETY: `tlen` is bounded and checksum-verified inside `apply_acpi_table`.
         let tbl = unsafe { core::slice::from_raw_parts(ptr as *const u8, tlen) };
@@ -649,6 +649,9 @@ fn run_gic_and_generic_timer_check(
                 break;
             }
         }
+        if mmio_read32(waker_addr) & (1 << 2) != 0 {
+            return Err("redistributor_asleep");
+        }
 
         // Configure PPI in Redistributor SGI_base (+0x10000); clear any stale pending/active state.
         let sgi = res.gicr_base + 0x1_0000;
@@ -673,13 +676,9 @@ fn run_gic_and_generic_timer_check(
             asm!("msr s3_0_c12_c12_7, {}", "isb", in(reg) en, options(nomem, nostack));
         }
         "gicv3_generic_timer"
-    } else {
+    } else if res.gic_version == 2 && res.gicc_base != 0 {
         GIC_ACTIVE_VER.store(2, Ordering::Release);
-        let gicc = if res.gicc_base != 0 {
-            res.gicc_base
-        } else {
-            0x0801_0000
-        };
+        let gicc = res.gicc_base;
         GICC_BASE_ACTIVE.store(gicc, Ordering::Release);
         mmio_write32(res.gicd_base + 0x0280, 1u32 << ppi); // GICD_ICPENDR0
         mmio_write32(res.gicd_base + 0x0380, 1u32 << ppi); // GICD_ICACTIVER0
@@ -689,6 +688,8 @@ fn run_gic_and_generic_timer_check(
         mmio_write32(gicc + 0x0004, 0xFF);
         mmio_write32(gicc, 1);
         "gicv2_generic_timer"
+    } else {
+        return Err("unsupported_gic_interface");
     };
 
     // Read CNTFRQ_EL0 and arm physical timer (~5ms) while IRQ is MASKED!
@@ -746,34 +747,19 @@ fn run_gic_and_generic_timer_check(
 pub fn early_bringup(cfg: HandoffConfig<'_>) -> ! {
     compiler_fence(Ordering::SeqCst);
 
-    // 1. Discover platform resources from ACPI and/or DTB (updates PL011_BASE immediately if present).
+    // 1. Validate the description before using any address as an MMIO register.
     let acpi_res = discover_from_acpi(cfg.acpi_rsdp);
     let dtb_res = discover_from_dtb(cfg.dtb_ptr);
     let (desc_label, resources) = match (acpi_res, dtb_res) {
         (Some(a), Some(d)) => {
-            if a.pl011_base != 0 {
-                PL011_BASE.store(a.pl011_base, Ordering::Release);
-            }
             if !a.agrees_on_essentials(d) {
                 emit_marker("handoff", cfg.attempt, "reason=acpi_dtb_mismatch", false);
                 psci_system_off();
             }
             ("acpi_and_dtb", a)
         }
-        (Some(a), None) => {
-            if a.pl011_base == 0 || a.gicd_base == 0 {
-                psci_system_off();
-            }
-            PL011_BASE.store(a.pl011_base, Ordering::Release);
-            (DiscoverySource::Acpi.as_str(), a)
-        }
-        (None, Some(d)) => {
-            if d.pl011_base == 0 || d.gicd_base == 0 {
-                psci_system_off();
-            }
-            PL011_BASE.store(d.pl011_base, Ordering::Release);
-            (DiscoverySource::DeviceTree.as_str(), d)
-        }
+        (Some(a), None) => (DiscoverySource::Acpi.as_str(), a),
+        (None, Some(d)) => (DiscoverySource::DeviceTree.as_str(), d),
         (None, None) => {
             emit_marker(
                 "handoff",
@@ -784,6 +770,17 @@ pub fn early_bringup(cfg: HandoffConfig<'_>) -> ! {
             psci_system_off();
         }
     };
+
+    if !resources.supports_early_mmio() {
+        emit_marker(
+            "handoff",
+            cfg.attempt,
+            "reason=invalid_platform_resources",
+            false,
+        );
+        psci_system_off();
+    }
+    PL011_BASE.store(resources.pl011_base, Ordering::Release);
 
     // 2. Check required ARMv8.1+ features and requested granule (§§6.6, 6.8).
     let raw_ids = probe_arm_ids();

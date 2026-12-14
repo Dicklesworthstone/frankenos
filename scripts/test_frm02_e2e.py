@@ -39,6 +39,9 @@ EXPECTED = (
     "fos-64e-721-clean-boot-rdrand", "fos-64e-masked-smap-refused", "fos-64e-masked-nx-refused",
     "fos-64e-no-entropy-refused", "fos-64e-efi-virtio-rng-without-rdrand",
     "fos-how-clean-repeat-fresh-attempt", "fos-64e-truncated-boot-info", "fos-n2tl3-usable-overlaps-kernel",
+    "fos-n2tl3-x86_64-granule", "fos-n2tl3-x86_64-kernel", "fos-n2tl3-x86_64-bootfs",
+    "fos-n2tl3-x86_64-manifest", "fos-n2tl3-x86_64-signature", "fos-n2tl3-x86_64-handoff",
+    "fos-n2tl3-x86_64-unsigned",
     "fos-721-judge-rejects-dropped-trap", "fos-721-judge-rejects-stale-attempt",
     "fos-721-judge-rejects-silent-exit",
 )
@@ -89,15 +92,40 @@ def suite_run(prefix: str) -> str:
     return prefix + "-" + (uuid.UUID(landing).hex if landing else uuid.uuid4().hex[:8])
 
 
+TAMPERS = {
+    "kernel": ("KERNEL  ELF", -1, "kernel_digest"),
+    "bootfs": ("BOOTFS  BIN", -1, "bootfs_digest"),
+    "manifest": ("BOOT    SIG", 16, "probe_signature_invalid"),
+    "signature": ("BOOT    SIG", -1, "probe_signature_invalid"),
+    "handoff": ("BOOTINFOBIN", 120, "boot_info_digest"),
+    "unsigned": ("BOOT    SIG", None, "missing_probe_file"),
+}
+
+
+def probe_inputs(arch, wire, case):
+    files = frm01.probe_files(arch)
+    files["BOOTINFOBIN"] = wire
+    for name, (filename, offset, _) in TAMPERS.items():
+        if case == f"fos-n2tl3-{arch}-{name}":
+            if offset is None:
+                files.pop(filename)
+            else:
+                altered = bytearray(files[filename])
+                altered[offset] ^= 1
+                files[filename] = bytes(altered)
+    return files
+
+
 def build_fat16_esp_image(
     dest: Path,
     efi_bytes: bytes,
     efi_filename_83: bytes,
     boot_cfg_bytes: bytes,
-    boot_info: bytes | None = None,
+    probe: dict[str, bytes] | None = None,
 ) -> Path:
     """Create a 4 MiB MBR + FAT16 EFI System Partition disk image in pure Python."""
-    assert len(efi_filename_83) == 11, "8.3 filename must be 11 ASCII bytes"
+    if efi_filename_83 not in (b"BOOTX64 EFI", b"BOOTAA64EFI"):
+        raise ValueError("wrong EFI boot filename")
     sector_size = 512
     part_start_lba = 2048
     part_sectors = 6144  # 3 MiB -> 6063 data clusters (valid FAT16 range 4085..65524)
@@ -165,6 +193,8 @@ def build_fat16_esp_image(
         nonlocal next_cluster
         n_clus = max(1, (len(payload) + sector_size - 1) // sector_size)
         first = next_cluster
+        if first + n_clus > part_sectors - data_start_rel + 2:
+            raise ValueError("ESP payload exceeds FAT data area")
         for i in range(n_clus):
             c = first + i
             fat[c] = (c + 1) if i + 1 < n_clus else 0xFFFF
@@ -196,8 +226,10 @@ def build_fat16_esp_image(
     efi_file_c = alloc_chain(efi_bytes)
     cfg_file_c = alloc_chain(boot_cfg_bytes)
     info_entry = b""
-    if boot_info is not None:
-        info_entry = dir_entry(b"BOOTINFOBIN", 0x20, alloc_chain(boot_info), len(boot_info))
+    for name, data in (probe or {}).items():
+        if name not in ("BOOTINFOBIN", "BOOTFS  BIN", "KERNEL  ELF", "BOOT    SIG"):
+            raise ValueError("unsupported probe file")
+        info_entry += dir_entry(name.encode("ascii"), 0x20, alloc_chain(data), len(data))
 
     def write_cluster(c: int, data: bytes) -> None:
         lba = part_start_lba + data_start_rel + (c - 2)
@@ -291,15 +323,14 @@ def run_qemu_case(
             timeout=timeout_s,
             check=False,
         )
-        raw_out = proc.stdout.decode("utf-8", errors="replace")
+        raw_out = proc.stdout
         rc: int | None = proc.returncode
     except subprocess.TimeoutExpired as exc:
         timed_out = True
-        raw_bytes = exc.stdout if isinstance(exc.stdout, bytes) else b""
-        raw_out = raw_bytes.decode("utf-8", errors="replace")
+        raw_out = exc.stdout if isinstance(exc.stdout, bytes) else b""
         rc = None
     elapsed_ms = int((time.monotonic() - t0) * 1000)
-    clean_out = lab06.ANSI_CSI_RE.sub("", raw_out)
+    clean_out = lab06.serial_text(raw_out)
     # Judge the original framing, before filtering firmware noise for the log.
     judged = lab06.parse_and_judge_markers(clean_out, arch, attempt, frame_profile=True,
                                            gicv2_compat=arch == "aarch64" and machine == "virt")
@@ -322,8 +353,8 @@ def case_divergence(res: dict, arch: str, attempt: str, mode: str, required: tup
         return f"QEMU exit {res['returncode']}"
     judged = res["judged"]
     lines = res["marker_lines"]
-    if judged["stages_passed"] and "bootinfo_validated=1" not in lines[0].split(" "):
-        return "loader did not validate the BootInfo fixture"
+    if judged["stages_passed"] and not {"bootinfo_validated=1", "probe_signature=1"} <= set(lines[0].split(" ")):
+        return "loader did not validate the signed BootInfo fixture"
     if mode == "pass":
         if judged["verdict"] != "passed":
             return f"{judged['error_code']} at line {judged['first_bad_line']}"
@@ -534,7 +565,13 @@ def main() -> int:
             "qemu64,+smep,+smap,+x2apic,+rdrand", [], "attempt=frm02-overlap\n",
             "refuse", ("FOS_BOOT:loader", "reason=extent_overlap", "fail"),
         ),
+        ("fos-n2tl3-x86_64-granule", "frm02-bad-page", "qemu64,+smep,+smap,+x2apic,+rdrand", [],
+         "attempt=frm02-bad-page\ngranule=16384\n", "refuse",
+         ("FOS_BOOT:loader", "reason=unsupported_granule", "fail")),
     ]
+    for name, (_, _, reason) in TAMPERS.items():
+        cases.append((f"fos-n2tl3-x86_64-{name}", f"frm02-{name}", "qemu64,+smep,+smap,+x2apic,+rdrand",
+                      [], f"attempt=frm02-{name}\n", "refuse", ("FOS_BOOT:loader", f"reason={reason}", "fail")))
 
     events: list[dict[str, object]] = []
     clean_markers_for_corrupt_check: list[str] = []
@@ -556,7 +593,7 @@ def main() -> int:
             efi_bytes,
             b"BOOTX64 EFI",
             (cfg_text + "probe_boot_info=1\n").encode("utf-8"),
-            bad_wires.get(cid, wire),
+            probe_inputs("x86_64", bad_wires.get(cid, wire), cid),
         )
         res = run_qemu_case(
             "x86_64", "q35", qemu_bin, firmware_path, img, cpu_arg, extra_args, attempt, timeout_s=args.timeout

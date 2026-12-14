@@ -469,21 +469,29 @@ class Frm01UnitTests(unittest.TestCase):
         self.assertFalse(summary["qualifies_qemu_boot"])
 
 
+def probe_decision(arch: str, wire: bytes) -> bool:
+    try:
+        info = frm01.decode_and_validate_boot_info(wire)
+        return (len(wire) <= 512 and info.arch == frm01.ARCH_BY_NAME[arch] and info.slot_id == 0
+                and info.trial_counter == 0)
+    except frm01.ValidationError:
+        return False
+
+
+def probe_bit_inputs(seed: bytes):
+    yield seed
+    for bit in range(8 * len(seed)):
+        wire = bytearray(seed)
+        wire[bit // 8] ^= 1 << (bit % 8)
+        yield bytes(wire)
+
+
 def emit_probe_corpus() -> None:
     """Fixed-size records for the host test of the exact no_std EFI parser."""
     for arch, page in LAYOUTS:
         seed = frm01.encode_boot_info(frm01.make_valid_boot_info(arch, page))
-        for bit in range(-1, 8 * len(seed)):
-            wire = bytearray(seed)
-            if bit >= 0:
-                wire[bit // 8] ^= 1 << (bit % 8)
-            try:
-                info = frm01.decode_and_validate_boot_info(bytes(wire))
-                accepted = (info.arch == frm01.ARCH_BY_NAME[arch] and info.slot_id == 0
-                            and info.trial_counter == 0)
-            except frm01.ValidationError:
-                accepted = False
-            sys.stdout.buffer.write(bytes([accepted]) + wire)
+        for wire in probe_bit_inputs(seed):
+            sys.stdout.buffer.write(bytes([probe_decision(arch, wire)]) + wire)
 
 
 def main(argv: list[str] | None = None) -> int:

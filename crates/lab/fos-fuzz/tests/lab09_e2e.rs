@@ -25,9 +25,9 @@ fn lab09_e2e_harness_passes_all_cases() {
         output.status.code()
     );
     assert!(
-        stdout.contains("\"cases_total\": 18")
-            && stdout.contains("\"cases_passed\": 18")
+        stdout.contains("\"cases_total\": 29")
+            && stdout.contains("\"cases_passed\": 29")
             && stdout.contains("\"cases_failed\": 0"),
-        "LAB.09 E2E summary did not report 18/18 clean passes:\n{stdout}"
+        "LAB.09 E2E summary did not report 29/29 clean passes:\n{stdout}"
     );
 }

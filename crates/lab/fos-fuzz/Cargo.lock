@@ -3,5 +3,29 @@
 version = 4
 
 [[package]]
+name = "fos-boot"
+version = "0.1.0"
+dependencies = [
+ "fos-frame-aarch64",
+ "fos-frame-x86_64",
+ "fos-kernel-crypto",
+]
+
+[[package]]
+name = "fos-frame-aarch64"
+version = "0.1.0"
+
+[[package]]
+name = "fos-frame-x86_64"
+version = "0.1.0"
+
+[[package]]
 name = "fos-fuzz"
+version = "0.1.0"
+dependencies = [
+ "fos-boot",
+]
+
+[[package]]
+name = "fos-kernel-crypto"
 version = "0.1.0"

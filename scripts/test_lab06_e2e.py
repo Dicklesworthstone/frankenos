@@ -233,8 +233,10 @@ def expected_fields(args: list[str], code: int) -> dict[str, object]:
 def validate_native(result: dict, arch: str, attempt: str) -> None:
     if (result.get("qualifies_native_qemu_boot") is not True
             or result.get("evidence_class") != "Native" or result.get("attempt") != attempt
-            or result.get("arch") != arch or result.get("qemu_returncode") != 0
-            or not all(re.fullmatch("[a-f0-9]{64}", result.get(key, ""))
+            or result.get("arch") != arch or type(result.get("qemu_returncode")) is not int
+            or result["qemu_returncode"] != 0
+            or not all(isinstance(result.get(key), str) and re.fullmatch("[a-f0-9]{64}", result[key])
+                       and result[key] != "0" * 64
                        for key in ("image_sha256", "firmware_sha256"))):
         raise Invalid("unbound native observation")
 
@@ -393,7 +395,7 @@ class Lab06UnitTests(unittest.TestCase):
         import test_frm02_e2e as x86
         import test_frm03_e2e as arm
 
-        for arch, inventory, count in (("x86_64", x86.EXPECTED, 11), ("aarch64", arm.EXPECTED, 13)):
+        for arch, inventory, count in (("x86_64", x86.EXPECTED, 18), ("aarch64", arm.EXPECTED, 19)):
             self.assertEqual(len(inventory), count)
             events = [dict(case=cid, step=i, run="current", tree="t", attempt=f"{i}-current",
                            mode="pass", judged_verdict="passed", first_divergence=None)
@@ -407,11 +409,13 @@ class Lab06UnitTests(unittest.TestCase):
                 self.assertTrue(x86.reconcile(inventory, replacement, "current", "t")["failures"])
 
             required = ("FOS_BOOT:handoff", "reason=no_entropy_source", "fail")
-            loader = f"FOS_BOOT:loader arch={arch} attempt=one exit_boot_services=1 bootinfo_validated=1 ok"
+            loader = (f"FOS_BOOT:loader arch={arch} attempt=one slot=0 trial=0 exit_boot_services=1 "
+                      "bootinfo_validated=1 probe_signature=1 ok")
             refusal = f"FOS_BOOT:handoff arch={arch} attempt=one reason=no_entropy_source fail"
             for lines, rc, good in (
                 ([loader, refusal], 0, True), ([loader, refusal], 1, False),
                 ([loader.replace(" bootinfo_validated=1", ""), refusal], 0, False),
+                ([loader.replace(" probe_signature=1", ""), refusal], 0, False),
                 ([loader, refusal.replace("one", "old")], 0, False),
                 ([loader, refusal.replace("source", "source_extra")], 0, False),
                 ([loader, refusal.replace("handoff", "timer")], 0, False),
@@ -503,6 +507,8 @@ class Lab06UnitTests(unittest.TestCase):
             injected = start + b"slot=0 trial=0 exit_boot_services=1 fault=stall_after_loader ok\n"
             for serial, caught in ((start + b"ok\n", False), (injected, True)):
                 self.assertIs(lab06.judge_serial(arch, "observe", serial, timed_out=True)["stall_observed"], caught)
+            self.assertFalse(lab06.judge_serial(arch, "observe", injected + injected,
+                                                timed_out=True, frame_profile=True)["stall_observed"])
         self.assertEqual(lab06.aggregate_arch_verdicts(good)["verdict"], "passed")
         self.assertEqual(lab06.aggregate_arch_verdicts({})["exit_code"], 2)
         for replacement in (good["x86_64"], dict(good["aarch64"], stages_passed=[]),
@@ -534,6 +540,16 @@ class Lab06UnitTests(unittest.TestCase):
             stream = "\n".join(f"FOS_BOOT:{stage} arch={arch} attempt=profile {data} ok"
                                for stage, data in zip(stages, fields, strict=True))
             self.assertEqual(judge(stream)["verdict"], "passed")
+            for damaged in (
+                stream.replace("wx=enforced", "wx=enforced private=CANARY"),
+                stream.replace("entropy_sources=2", "entropy_sources=10000"),
+                stream.replace("exit_boot_services=1", "exit_boot_services=1 fault=stall_after_loader"),
+                stream.replace("status=brought_up", "status=brought_\x1b[31mup"),
+                "noise\rFOS_BOOT:loader arch=x86_64 attempt=foreign fail\n" + stream,
+            ):
+                result = judge(damaged)
+                self.assertEqual(result["verdict"], "failed")
+                self.assertNotIn("CANARY", json.dumps(result))
             self.assertEqual(lab06.judge_serial(arch, "profile", stream.encode(), timed_out=False,
                                                 frame_profile=True, returncode=1)["error_code"],
                              "GuestAbnormalExit")

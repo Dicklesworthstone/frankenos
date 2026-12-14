@@ -4,6 +4,7 @@
 const HEADER: usize = 152;
 const EXTENT: usize = 24;
 const FRAMING: &str = "reason=invalid_boot_info_probe";
+pub const MAX_PROBE_BYTES: usize = 512;
 
 type Check<T> = Result<T, &'static str>;
 
@@ -42,7 +43,7 @@ impl Span {
 }
 
 pub fn validate_probe(bytes: &[u8], arm: bool) -> Check<()> {
-    if bytes.len() > 512 || !bytes.starts_with(b"FOSBINFO\x01\0") {
+    if bytes.len() > MAX_PROBE_BYTES || !bytes.starts_with(b"FOSBINFO\x01\0") {
         return Err(FRAMING);
     }
     let arch = u16::from_le_bytes(field(bytes, 10)?);
@@ -57,7 +58,7 @@ pub fn validate_probe(bytes: &[u8], arm: bool) -> Check<()> {
     // Only the fixed G0 slot is available. No trial or reserved flags.
     let count = word(bytes, 144)? as usize;
     if count == 0
-        || count > (512 - HEADER) / EXTENT
+        || count > (MAX_PROBE_BYTES - HEADER) / EXTENT
         || bytes.len() != HEADER + count * EXTENT
         || word(bytes, 136)? != 0
         || word(bytes, 140)? != 0
@@ -111,9 +112,90 @@ pub fn validate_probe(bytes: &[u8], arm: bool) -> Check<()> {
     Ok(())
 }
 
+/// Authenticate a G0 probe only. The fixed public test key has no authority
+/// over executable images, slot state, or any address in the fixture.
+pub fn verify_probe_bundle(
+    wire: &[u8],
+    arm: bool,
+    kernel: &[u8],
+    bootfs: &[u8],
+    signed: &[u8],
+) -> Check<()> {
+    use fos_kernel_crypto::{ed25519, sha256::sha256};
+    const TEST_KEY: [u8; 32] = [
+        0xe2, 0x68, 0x23, 0xd8, 0x8b, 0x96, 0xa2, 0xde, 0xee, 0x62, 0xc4, 0xc1, 0x42, 0x39, 0x58,
+        0x40, 0x6f, 0x32, 0x4b, 0x6f, 0x9e, 0x27, 0x68, 0xa1, 0x68, 0x82, 0x6f, 0x8e, 0x83, 0xe0,
+        0x71, 0x15,
+    ];
+    validate_probe(wire, arm)?;
+    if signed.len() != 176
+        || !signed.starts_with(b"FOS-G0-PROBE-V1\0")
+        || !(1..=MAX_PROBE_BYTES).contains(&kernel.len())
+        || !(1..=MAX_PROBE_BYTES).contains(&bootfs.len())
+    {
+        return Err("reason=invalid_probe_bundle");
+    }
+    ed25519::verify(&TEST_KEY, &signed[..112], &field(signed, 112)?)
+        .map_err(|_| "reason=probe_signature_invalid")?;
+    if sha256(wire) != signed[16..48] {
+        return Err("reason=boot_info_digest");
+    }
+    let kernel_hash = sha256(kernel);
+    if kernel_hash != signed[48..80] || kernel_hash != wire[32..64] {
+        return Err("reason=kernel_digest");
+    }
+    let bootfs_hash = sha256(bootfs);
+    if bootfs_hash != signed[80..112] || bootfs_hash != wire[80..112] {
+        return Err("reason=bootfs_digest");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_probe_binds_all_inputs_before_handoff() {
+        for (arch, arm) in [("x86_64", false), ("aarch64", true)] {
+            let output = std::process::Command::new("python3")
+                .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts"))
+                .args(["-B", "-c", "import sys, check_frm01 as f\nfor b in f.probe_files(sys.argv[1]).values(): sys.stdout.buffer.write(len(b).to_bytes(2, 'little') + b)", arch])
+                .output().unwrap();
+            assert!(output.status.success());
+            let mut rest = output.stdout.as_slice();
+            let mut files = core::array::from_fn::<_, 4, _>(|_| {
+                let n = usize::from(u16::from_le_bytes(field(rest, 0).unwrap()));
+                let (bytes, tail) = rest[2..].split_at(n);
+                rest = tail;
+                bytes.to_vec()
+            });
+            assert!(rest.is_empty());
+            let verify = |[wire, kernel, fs, sig]: &[std::vec::Vec<u8>; 4]| {
+                verify_probe_bundle(wire, arm, kernel, fs, sig)
+            };
+            assert_eq!(verify(&files), Ok(()));
+            for (index, byte, reason) in [
+                (0, 120, "reason=boot_info_digest"),
+                (1, 0, "reason=kernel_digest"),
+                (2, 0, "reason=bootfs_digest"),
+                (3, 16, "reason=probe_signature_invalid"),
+                (3, 175, "reason=probe_signature_invalid"),
+            ] {
+                files[index][byte] ^= 1;
+                assert_eq!(verify(&files), Err(reason));
+                files[index][byte] ^= 1;
+            }
+            for i in 0..4 {
+                let original = files[i].clone();
+                files[i].clear();
+                assert!(verify(&files).is_err());
+                files[i].resize(MAX_PROBE_BYTES + 1, 0);
+                assert!(verify(&files).is_err());
+                files[i] = original;
+            }
+        }
+    }
 
     #[test]
     fn agrees_with_frm01_on_each_wire_bit() {

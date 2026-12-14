@@ -8,6 +8,7 @@ version = "0.1.0"
 dependencies = [
  "fos-frame-aarch64",
  "fos-frame-x86_64",
+ "fos-kernel-crypto",
 ]
 
 [[package]]
@@ -16,4 +17,8 @@ version = "0.1.0"
 
 [[package]]
 name = "fos-frame-x86_64"
+version = "0.1.0"
+
+[[package]]
+name = "fos-kernel-crypto"
 version = "0.1.0"

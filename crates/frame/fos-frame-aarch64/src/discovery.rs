@@ -49,6 +49,33 @@ pub struct PlatformResources {
 }
 
 impl PlatformResources {
+    /// The G0 translation tables map only the low GiB as device memory.
+    /// Check the complete register windows before any discovered MMIO access.
+    pub fn supports_early_mmio(self) -> bool {
+        let (cpu, span) = match self.gic_version {
+            2 => (self.gicc_base, 0x1000),
+            3 => (self.gicr_base, 0x20000),
+            _ => return false,
+        };
+        let windows = [
+            (self.pl011_base, 0x1000),
+            (self.gicd_base, 0x1000),
+            (cpu, span),
+        ];
+        for (i, &(base, len)) in windows.iter().enumerate() {
+            if base == 0 || !base.is_multiple_of(4096) || base > (1 << 30) - len {
+                return false;
+            }
+            if windows[..i]
+                .iter()
+                .any(|&(b, n)| base < b + n && b < base + len)
+            {
+                return false;
+            }
+        }
+        self.psci_hvc && (16..32).contains(&self.timer_ppi)
+    }
+
     /// Verify ACPI and Device Tree agree on all essential QEMU `virt` platform resources (`fos-typ`).
     pub const fn agrees_on_essentials(self, other: Self) -> bool {
         self.pl011_base != 0
@@ -60,7 +87,8 @@ impl PlatformResources {
             && self.timer_ppi >= 16
             && self.timer_ppi < 32
             && self.timer_ppi == other.timer_ppi
-            && self.psci_hvc == other.psci_hvc
+            && self.psci_hvc
+            && other.psci_hvc
             && ((self.gic_version == 3 && self.gicr_base != 0 && self.gicr_base == other.gicr_base)
                 || (self.gic_version == 2
                     && self.gicc_base != 0
@@ -229,8 +257,11 @@ pub fn apply_acpi_table(table: &[u8], out: &mut PlatformResources) -> Result<(),
                 }
                 off += elen;
             }
-            if out.gic_version == 0 && out.gicd_base != 0 {
-                out.gic_version = if out.gicr_base != 0 { 3 } else { 2 };
+            if off != len {
+                return Err(DiscoveryError::Truncated);
+            }
+            if out.gic_version == 0 && out.gicd_base != 0 && out.gicc_base != 0 {
+                out.gic_version = 2;
             }
         }
         b"GTDT" => {
@@ -306,12 +337,21 @@ pub fn parse_dtb(dtb: &[u8]) -> Result<PlatformResources, DiscoveryError> {
         return Err(DiscoveryError::Truncated);
     }
 
+    if off_struct < 40
+        || off_strings < 40
+        || !off_struct.is_multiple_of(4)
+        || (off_struct < off_strings + size_strings && off_strings < off_struct + size_struct)
+    {
+        return Err(DiscoveryError::UnsupportedStructure);
+    }
     let struct_blk = &dtb[off_struct..off_struct + size_struct];
     let strings_blk = &dtb[off_strings..off_strings + size_strings];
 
     let mut out = PlatformResources::default();
     let mut off = 0usize;
     let mut depth = 0usize;
+    let mut root_seen = false;
+    let mut properties_allowed = false;
 
     // Per-current-node accumulator (no nested device inside PL011/GIC/timer/psci).
     let mut node_compat: Option<&[u8]> = None;
@@ -367,13 +407,15 @@ pub fn parse_dtb(dtb: &[u8]) -> Result<PlatformResources, DiscoveryError> {
         if compatible_contains(c, b"arm,armv8-timer") {
             // 2nd triple in `interrupts` is non-secure EL1 physical timer: (type=1 PPI, nr, flags).
             res.timer_ppi = irqs
-                .filter(|iv| iv.len() >= 24 && read_u32_be(iv, 12) == Some(1))
+                .filter(|iv| {
+                    iv.len() >= 24 && iv.len().is_multiple_of(12) && read_u32_be(iv, 12) == Some(1)
+                })
                 .and_then(|iv| read_u32_be(iv, 16))
                 .filter(|&num| num < 16)
                 .map_or(0, |num| 16 + num);
         }
         if (compatible_contains(c, b"arm,psci-0.2") || compatible_contains(c, b"arm,psci-1.0"))
-            && method.is_some_and(|m| compatible_contains(m, b"hvc"))
+            && method == Some(b"hvc\0")
         {
             res.psci_hvc = true;
         }
@@ -384,6 +426,9 @@ pub fn parse_dtb(dtb: &[u8]) -> Result<PlatformResources, DiscoveryError> {
         off += 4;
         match token {
             FDT_BEGIN_NODE => {
+                if depth == 0 && root_seen {
+                    return Err(DiscoveryError::UnsupportedStructure);
+                }
                 finalize_node(
                     node_compat,
                     node_reg,
@@ -396,11 +441,17 @@ pub fn parse_dtb(dtb: &[u8]) -> Result<PlatformResources, DiscoveryError> {
                 node_interrupts = None;
                 node_method = None;
                 let name = cstr_at(struct_blk, off).ok_or(DiscoveryError::Truncated)?;
+                if name.is_empty() != (depth == 0) {
+                    return Err(DiscoveryError::UnsupportedStructure);
+                }
+                root_seen = true;
+                properties_allowed = true;
                 let step = (name.len() + 1 + 3) & !3;
                 off = off.checked_add(step).ok_or(DiscoveryError::Truncated)?;
                 depth += 1;
             }
             FDT_END_NODE => {
+                properties_allowed = false;
                 finalize_node(
                     node_compat,
                     node_reg,
@@ -417,6 +468,9 @@ pub fn parse_dtb(dtb: &[u8]) -> Result<PlatformResources, DiscoveryError> {
                     .ok_or(DiscoveryError::UnsupportedStructure)?;
             }
             FDT_PROP => {
+                if !properties_allowed {
+                    return Err(DiscoveryError::UnsupportedStructure);
+                }
                 let prop_len =
                     read_u32_be(struct_blk, off).ok_or(DiscoveryError::Truncated)? as usize;
                 let name_off =
@@ -427,19 +481,24 @@ pub fn parse_dtb(dtb: &[u8]) -> Result<PlatformResources, DiscoveryError> {
                     .ok_or(DiscoveryError::Truncated)?;
                 let aligned = (prop_len + 3) & !3;
                 off = off.checked_add(aligned).ok_or(DiscoveryError::Truncated)?;
-                if let Some(pname) = cstr_at(strings_blk, name_off) {
-                    match pname {
-                        b"compatible" => node_compat = Some(val),
-                        b"reg" => node_reg = Some(val),
-                        b"interrupts" => node_interrupts = Some(val),
-                        b"method" => node_method = Some(val),
-                        _ => {}
+                let pname = cstr_at(strings_blk, name_off).ok_or(DiscoveryError::Truncated)?;
+                let slot = match pname {
+                    b"compatible" if val.last() != Some(&0) => {
+                        return Err(DiscoveryError::Truncated);
                     }
+                    b"compatible" => &mut node_compat,
+                    b"reg" => &mut node_reg,
+                    b"interrupts" => &mut node_interrupts,
+                    b"method" => &mut node_method,
+                    _ => continue,
+                };
+                if slot.replace(val).is_some() {
+                    return Err(DiscoveryError::UnsupportedStructure);
                 }
             }
             FDT_NOP => {}
             FDT_END => {
-                if depth != 0 {
+                if depth != 0 || !root_seen || off != struct_blk.len() {
                     return Err(DiscoveryError::UnsupportedStructure);
                 }
                 if out.timer_ppi == 0 {

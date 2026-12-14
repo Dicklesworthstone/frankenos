@@ -7,6 +7,9 @@ edition = "2024"
 license = "MIT"
 publish = false
 
+[dependencies]
+fos-boot = { path = "../../frame/fos-boot" }
+
 [lints.rust]
 unsafe_code = "forbid"
 

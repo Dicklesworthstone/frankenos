@@ -359,13 +359,17 @@ ISOLATED = {
     "fos-boot": dict(
         root="frame/fos-boot",
         targets={
+            "src/lib.rs": ("lib", "fos_boot", "boot-info"),
             "src/main.rs": ("bin", "fos-boot", "fos-boot"),
             "tests/boot.rs": ("test", "boot", "boot"),
         },
         cases={
-            "fos-boot": [
+            "boot-info": [
                 "boot_info::tests::agrees_with_frm01_on_each_wire_bit",
                 "boot_info::tests::rejects_partial_or_ambiguous_handoffs_before_use",
+                "boot_info::tests::signed_probe_binds_all_inputs_before_handoff",
+            ],
+            "fos-boot": [
                 "cfg::tests::parses_valid_boot_cfg_and_rejects_malformed_inputs",
                 "cfg::tests::parses_pe_exec_range_and_rejects_wx_or_overlapping_sections",
             ],
@@ -383,7 +387,7 @@ PYTHON_SUITES = {
     # independent generator controls runnable on a static-only preview.
     "graft-generator": ("scripts/test_gov07_e2e.py", "Gov07UnitControls", 8, "--unit"),
     "boot-fixtures": ("scripts/test_frm01_e2e.py", "Frm01UnitTests", 7, "--unit"),
-    "boot-judge": ("scripts/test_lab06_e2e.py", "Lab06UnitTests", 8, "--unit"),
+    "boot-judge": ("scripts/test_lab06_e2e.py", "Lab06UnitTests", 9, "--unit"),
     "spec-template": ("scripts/test_spec_template.py", "SpecTemplate", 16),
 }
 # These G0 obligations still lack complete evidence from a qualified verifier.

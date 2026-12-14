@@ -374,6 +374,26 @@ def make_synthetic_bootfs(arch_name: str) -> bytes:
     return f"FOS_BOOTFS_FIXTURE_{arch_name}_V1:init,devd,blockd,witnessd,ffsd".encode("ascii")
 
 
+def probe_files(arch: str) -> dict[str, bytes]:
+    """FAT short names and signed G0 inputs. Never sign the bytes under test.
+
+    Detached Ed25519 test vectors for the canonical 4K fixtures below. The
+    public test seed is SHA-256 of ASCII 'frankenos public probe test seed v1'.
+    This trust domain is separate from the JSON/HMAC readiness model.
+    """
+    signatures = {
+        "x86_64": "992bdb62f4845369c4bdd5128508b3b5f3541cc17d9801c149885d6a67a18ca4"
+                  "40aa84b5f3d0fd586648e94ccd7ba8fde9c2fb8212b78e8082884200e97b3700",
+        "aarch64": "9cc8be96696d0bfa62b6db2427e2eff19407affa1b5de641ecab72758221fdcc"
+                   "42b57f4d11d2137c5d59c57d9046a6277a3a75ffa58dfdecc27fd7ecf921b301",
+    }
+    files = {"BOOTINFOBIN": encode_boot_info(make_valid_boot_info(arch, 4096)),
+             "KERNEL  ELF": make_synthetic_elf64(arch), "BOOTFS  BIN": make_synthetic_bootfs(arch)}
+    message = b"FOS-G0-PROBE-V1\0" + b"".join(sha256_bytes(data) for data in files.values())
+    files["BOOT    SIG"] = message + bytes.fromhex(signatures[arch])
+    return files
+
+
 def sign_manifest(manifest_bytes: bytes) -> str:
     return hmac.new(FIXTURE_TEST_KEY_BYTES, MANIFEST_SIG_DOMAIN + manifest_bytes, hashlib.sha256).hexdigest()
 

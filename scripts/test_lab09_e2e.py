@@ -14,6 +14,7 @@ Exercises `fos-fuzz` across:
 
 from __future__ import annotations
 
+import hashlib
 import re
 import struct
 import sys
@@ -22,8 +23,11 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lab_cases import Cases, digest as sha256_bytes, main
+import check_frm01 as frm01
+from test_frm01_e2e import probe_bit_inputs, probe_decision
 
 
+LOADER_LAYOUTS = (("x86_64", 4096), ("aarch64", 4096), ("aarch64", 16384))
 CASES = (
     "corpus-replay-both-targets", "unfuzzed-target-rejected", "emit-deterministic-seed-fixtures",
     "fos-4rf-route-overflowing-loader-extent", "fos-4rf-route-stale-handle-generation",
@@ -32,7 +36,83 @@ CASES = (
     "seeded-fuzz-campaign-run-a", "seeded-fuzz-campaign-determinism-b",
     "clean-fixture-repeat-corpus-replay", "fos-4rf-valid-extent", "fos-4rf-current-generation",
     "fos-4rf-short-boot", "fos-4rf-short-handle", "fos-4rf-invalid-rights", "fos-4rf-wide-spend",
+    *(f"efi-{arch}-{page}-{attempt}" for arch, page in LOADER_LAYOUTS for attempt in (1, 2)),
+    "efi-divergence", "efi-reduced-divergence", "efi-missing", "efi-truncated", "efi-trailing",
 )
+
+
+def loader_inputs(arch, page):
+    info = frm01.make_valid_boot_info(arch, page)
+    seed = frm01.encode_boot_info(info)
+    yield from probe_bit_inputs(seed)
+    for size in range(len(seed)):
+        yield seed[:size]
+    ext = info.extents
+    for pivot in range(1, len(ext)):
+        yield frm01.encode_boot_info(info._replace(extents=ext[pivot:] + ext[:pivot]))
+    for i in range(len(ext)):
+        yield frm01.encode_boot_info(info._replace(extents=ext[:i] + ext[i+1:]))
+    # Grow up to the final legal sector and the first full extent beyond it.
+    extra = ()
+    for i in range(10):
+        extra += (frm01.MemoryExtent(0x80000000 + i * page, page, frm01.KIND_RESERVED),)
+        yield frm01.encode_boot_info(info._replace(extents=ext + extra))
+    for pages in (1, 2):
+        high = frm01.MemoryExtent(2**64 - page, pages * page, frm01.KIND_USABLE)
+        yield frm01.encode_boot_info(info._replace(extents=ext + (high,)))
+    for owner in (frm01.KIND_KERNEL, frm01.KIND_BOOTFS, frm01.KIND_LOADER_TRANSFER):
+        duplicate = frm01.MemoryExtent(0x80000000, page, owner, frm01.FLAG_NO_DUMP)
+        yield frm01.encode_boot_info(info._replace(extents=ext + (duplicate,)))
+    # Reproducible multi-byte changes, with a fixed seed per layout and iteration.
+    for i in range(256):
+        mask = hashlib.sha256(f"fos-i9eez/{arch}/{page}/{i}".encode()).digest()
+        wire = bytearray(seed)
+        for pos in range(0, 12, 3):
+            offset = int.from_bytes(mask[pos:pos+2], "little") % len(wire)
+            wire[offset] ^= mask[pos+2] | 1
+        yield bytes(wire)
+
+
+def loader_corpus(rows):
+    return (b"FOSLAB09" + struct.pack("<H", len(rows)) +
+            b"".join(struct.pack("<HB", len(wire), expected) + wire for expected, wire in rows))
+
+
+def replay_loader(run):
+    for arch, page in LOADER_LAYOUTS:
+        rows = [(probe_decision(arch, wire), wire) for wire in loader_inputs(arch, page)]
+        trace = bytes(decision for decision, _ in rows)
+        if len(rows) != 2947 or trace[0] != 1 or not 0 < sum(trace) < len(rows):
+            raise ValueError("incomplete EFI corpus")
+        data = loader_corpus(rows)
+        path = run.scratch / f"{arch}-{page}.corpus"
+        path.write_bytes(data)
+        expected = dict(status="passed", target="fos-boot", arch=arch, cases_run=len(rows),
+                        accepted=sum(trace), rejected=len(trace) - sum(trace),
+                        trace_sha256=sha256_bytes(trace), corpus_sha256=sha256_bytes(data))
+        for attempt in (1, 2):
+            run.case(f"efi-{arch}-{page}-{attempt}", ["loader-replay", arch, str(path)],
+                     data, 0, expected, attempt=attempt)
+
+    # Substituting the old readiness grammar must be detectable even when a
+    # later record is clean. Replay the disagreeing record on its own.
+    seed = frm01.probe_files("x86_64")["BOOTINFOBIN"]
+    legacy = seed_fixtures()["boot_overflow.bin"]
+    divergence = dict(status="failed", code="LoaderDivergence", arch="x86_64",
+                      expected=1, observed=0, reason="reason=invalid_boot_info_probe",
+                      input_sha256=sha256_bytes(legacy))
+    clean = loader_corpus([(1, seed)])
+    bad = dict(status="failed", code="InvalidLoaderCorpus")
+    for name, data, expected in (
+        ("efi-divergence", loader_corpus([(1, seed), (1, legacy), (1, seed)]), dict(divergence, step=2)),
+        ("efi-reduced-divergence", loader_corpus([(1, legacy)]), dict(divergence, step=1)),
+        ("efi-missing", loader_corpus([]), bad),
+        ("efi-truncated", clean[:-1], bad),
+        ("efi-trailing", clean + b"\0", bad),
+    ):
+        path = run.scratch / f"{name}.corpus"
+        path.write_bytes(data)
+        run.case(name, ["loader-replay", "x86_64", str(path)], data, 1, expected)
 
 
 # Hand-packed v1 vectors, independent of the Rust encoder and its coverage
@@ -209,6 +289,7 @@ def run_suite(run: Cases) -> None:
             expected.update(signature(target, defect), semantic_witness=defect[1])
         exec_case(f"fos-4rf-{name}", ["route-seed", str(path)], bytes(data), int(bool(defect)),
                   expected)
+    replay_loader(run)
 
 
 if __name__ == "__main__":

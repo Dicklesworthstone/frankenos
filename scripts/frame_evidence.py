@@ -9,6 +9,10 @@ PREFIX = {"x86_64": "frm02", "aarch64": "frm03"}
 Q35 = "qemu64,+smep,+smap,+x2apic,+rdrand"
 NO_HW_RNG = "qemu64,+smep,+smap,+x2apic,-rdrand,-rdseed"
 VIRT = "virt,gic-version=3"
+SIGNED_REFUSALS = (
+    ("kernel", "kernel_digest"), ("bootfs", "bootfs_digest"), ("manifest", "probe_signature_invalid"),
+    ("signature", "probe_signature_invalid"), ("handoff", "boot_info_digest"), ("unsigned", "missing_probe_file"),
+)
 # Case, attempt suffix, machine, CPU, expected terminal refusal (otherwise ready).
 CASES = {
     "x86_64": (
@@ -22,6 +26,9 @@ CASES = {
         ("fos-how-clean-repeat-fresh-attempt", "repeat-2", "q35", Q35, None),
         ("fos-64e-truncated-boot-info", "bad-info", "q35", Q35, ("loader", "reason=invalid_boot_info_probe")),
         ("fos-n2tl3-usable-overlaps-kernel", "overlap", "q35", Q35, ("loader", "reason=extent_overlap")),
+        ("fos-n2tl3-x86_64-granule", "bad-page", "q35", Q35, ("loader", "reason=unsupported_granule")),
+        *((f"fos-n2tl3-x86_64-{key}", key, "q35", Q35, ("loader", "reason=" + reason))
+          for key, reason in SIGNED_REFUSALS),
     ),
     "aarch64": (
         ("fos-typ-hoi-acpi-gicv3-max", "acpi-max", VIRT, "max", None),
@@ -34,6 +41,8 @@ CASES = {
         ("fos-91l-default-lab06-virt-compat", "default-virt", "virt", "max", None),
         ("fos-n2tl3-dumpable-transfer", "dumpable", VIRT, "max", ("loader", "reason=unprotected_transfer")),
         ("fos-n2tl3-foreign-isa", "foreign-isa", VIRT, "max", ("loader", "reason=boot_info_isa")),
+        *((f"fos-n2tl3-aarch64-{key}", key, VIRT, "max", ("loader", "reason=" + reason))
+          for key, reason in SIGNED_REFUSALS),
     ),
 }
 
@@ -47,7 +56,7 @@ def script(arch):
 
 
 def stages(arch, machine, cpu):
-    yield "loader", "slot=0 trial=0 exit_boot_services=1 bootinfo_validated=1"
+    yield "loader", "slot=0 trial=0 exit_boot_services=1 bootinfo_validated=1 probe_signature=1"
     if arch == "x86_64":
         entropy = "1" if cpu == NO_HW_RNG else "[12]"
         yield "handoff", ("granule=4096 nx=1 smep=1 smap=1 x2apic=1 tsc_deadline=[01] invtsc=[01] "
