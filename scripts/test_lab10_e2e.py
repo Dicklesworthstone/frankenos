@@ -16,9 +16,8 @@ Honest C5 three-state verdicts:
     the frozen bounded/axiomatic/manifest/refinement controls and explicitly records
     `external_tlc_lane: "did-not-run"`, `external_genmc_lane: "did-not-run"`, and
     `qualifies_external_tlc_genmc: false`.
-  - `--lane full-external` also runs the TLC trace controls with FOS_TLC_JAR
-    and the RC11 publication pair with FOS_GENMC. Standalone TLC state-space
-    exhaustion remains a separate requirement.
+  - `--lane full-external` also runs the TLC trace controls and both standalone
+    searches with FOS_TLC_JAR and the RC11 publication pair with FOS_GENMC.
 """
 
 from __future__ import annotations
@@ -30,6 +29,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -41,6 +41,7 @@ from typing import Callable
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 import check_lab10 as lab10  # noqa: E402
+import fos_refine as refine
 import genmc_publication as genmc
 import oracle_readiness as oracle
 
@@ -96,20 +97,23 @@ def reconcile_events(
     foreign_runs = [str(e.get("run", "")) for e in events if e.get("run") != expected_run]
     unexpected_cases = sorted(set(seen) - set(expected_cases))
     missing_cases = sorted(set(expected_cases) - set(seen))
-    failed_cases = [
-        str(e.get("case", ""))
-        for e in events
-        if e.get("first_divergence") is not None or e.get("leaked_canary") is not False
-    ]
-    passed_cases = [
-        str(e.get("case", ""))
-        for e in events
-        if e.get("first_divergence") is None
-        and e.get("leaked_canary") is False
-        and e.get("run") == expected_run
-        and str(e.get("case", "")) in expected_cases
-    ]
+    failed_cases, passed_cases, unavailable = [], [], []
+    for e in events:
+        case = str(e.get("case", ""))
+        if case not in expected_cases or seen[case] != 1:
+            continue
+        if (e.get("leaked_canary") is not False or e.get("run") != expected_run
+                or "first_divergence" not in e):
+            failed_cases.append(case)
+        elif e.get("unavailable") is True:
+            unavailable.append(case)
+        elif e["first_divergence"] is not None:
+            failed_cases.append(case)
+        else:
+            passed_cases.append(case)
     errors: list[str] = []
+    if not expected_cases or len(set(expected_cases)) != len(expected_cases):
+        errors.append("empty or duplicate expected case inventory")
     if duplicates:
         errors.append(f"duplicate cases: {duplicates}")
     if foreign_runs:
@@ -120,14 +124,16 @@ def reconcile_events(
         errors.append(f"missing cases: {missing_cases}")
     if failed_cases:
         errors.append(f"failed cases: {failed_cases}")
-    if len(passed_cases) != len(expected_cases) and not errors:
+    if len(passed_cases) + len(unavailable) != len(expected_cases) and not errors:
         errors.append(f"passed count {len(passed_cases)} != expected {len(expected_cases)}")
     return {
-        "ok": not errors,
+        "ok": not errors and not unavailable,
+        "status": "failed" if errors else "did-not-run" if unavailable else "passed",
         "expected": len(expected_cases),
         "passed": len(passed_cases),
-        "failed": len(failed_cases),
-        "unrun": len(missing_cases),
+        "failed": len(failed_cases) + len(set(duplicates).intersection(expected_cases)),
+        "unrun": len(missing_cases) + len(unavailable),
+        "unavailable": unavailable,
         "duplicates": duplicates,
         "foreign_runs": sorted(set(foreign_runs)),
         "missing": missing_cases,
@@ -356,7 +362,111 @@ def run_tlc_traces(scratch: Path) -> dict:
     return dict(summary, status="passed")
 
 
-def run_e2e(events_path: Path | None, lane: str, tree: str) -> int:
+# An exhausted search with fewer participants, invariants or generations
+# cannot stand in for the G0 search even if TLC itself reports success.
+SEARCH_CONFIG = {
+    "M1": """SPECIFICATION Spec CONSTANTS Regions = {0, 1, 2} Obligations = {0, 1}
+             RootBudget = 6 CleanupReserve = 2 INVARIANTS TypeOK InvQuiescenceAtClose
+             InvObligationLinearity InvBudgetConservation InvCleanupBounded""",
+    "M2": """SPECIFICATION Spec CONSTANTS Regions = {1, 2} Slots = {0, 1} Objects = {0, 1}
+             MaxGen = 3 INVARIANTS TypeOK InvRightsNeverGrow InvNoStaleOrRevokedAccess""",
+}
+
+
+def check_search_config(model: str, config: bytes) -> None:
+    if config.split() != SEARCH_CONFIG[model].encode().split():
+        raise oracle.Invalid("unexpected standalone TLC bounds or invariants")
+
+
+def search_counts(log: str, source: Path) -> dict:
+    """Validate TLC's machine messages and bind the run to its private input."""
+    messages = re.findall(r"(?ms)^@!@!@STARTMSG (\d+):0 @!@!@\n(.*?)\n@!@!@ENDMSG \1 @!@!@$", log)
+    fixed = [int(k) for k, _ in messages if k != "2200"]
+    if (len(messages) != log.count("@!@!@STARTMSG") or len(messages) != log.count("@!@!@ENDMSG")
+            or fixed != [2262, 2187, 2220, 2219, 2185, 2189, 2190, 2193, 2199, 2194, 2268, 2186]
+            or not log.rstrip().endswith("@!@!@ENDMSG 2186 @!@!@")):
+        raise oracle.Invalid("unexpected, incomplete or duplicate TLC messages")
+    body = dict(messages)
+    if (body["2262"] != "TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)"
+            or not body["2187"].startswith("Running breadth-first search Model-Checking with fp 0 and seed 17 with 1 worker ")
+            or log.splitlines().count(f"Parsing file {source}") != 1
+            or log.splitlines().count(f"Semantic processing of module {source.stem}") != 1
+            or not body["2190"].startswith("Finished computing initial states: 1 distinct state generated at ")
+            or not body["2193"].startswith("Model checking completed. No error has been found.")):
+        raise oracle.Invalid("foreign standalone TLC run or incomplete search")
+    counts = re.fullmatch(r"(\d+) states generated, (\d+) distinct states found, 0 states left on queue\.", body["2199"])
+    depth = re.fullmatch(r"The depth of the complete state graph search is (\d+)\.", body["2194"])
+    if not counts or not depth:
+        raise oracle.Invalid("missing search totals or unfinished queue")
+    generated, distinct = map(int, counts.groups())
+    level = int(depth[1])
+    if not 1 < level <= distinct <= generated:
+        raise oracle.Invalid("vacuous or inconsistent TLC search")
+    return dict(generated=generated, distinct=distinct, depth=level, queued=0)
+
+
+def execute_search(work: Path, java: str, jar: bytes, source: Path, config: bytes, seconds: int) -> dict:
+    """Execute one search. The caller checks the exact admission bounds."""
+    work.mkdir()
+    inputs = {source.name: source.read_bytes(), source.stem + ".cfg": config, "tla2tools.jar": jar}
+    for name, data in inputs.items():
+        with (work / name).open("xb") as out:
+            out.write(data)
+    command = [java, "-Djava.io.tmpdir=.", "-XX:+UseParallelGC", "-XX:ActiveProcessorCount=2",
+               "-Xmx256m", "-jar", "tla2tools.jar", "-workers", "1", "-tool", "-seed", "17",
+               "-fp", "0", "-config", source.stem + ".cfg", source.name]
+    row = dict(directory=str(work), command=command, timeout_seconds=seconds,
+               inputs={name: sha256_bytes(data) for name, data in inputs.items()})
+    started = time.monotonic()
+    with (work / "tlc.log").open("xb") as out:
+        try:
+            code = subprocess.run(command, cwd=work, env={"HOME": str(work), "LANG": "C"},
+                                  stdout=out, stderr=subprocess.STDOUT, timeout=seconds).returncode
+        except subprocess.TimeoutExpired:
+            code = None
+    log = (work / "tlc.log").read_bytes()
+    row.update(exit=code, log_sha256=sha256_bytes(log), elapsed_ms=int(1000 * (time.monotonic() - started)))
+    if any((work / name).read_bytes() != data for name, data in inputs.items()):
+        return dict(row, status="failed", reason="changed standalone TLC input")
+    if code not in (0, None) or re.search(rb"@!@!@STARTMSG \d+:1 ", log):
+        return dict(row, status="failed", reason="TLC reported a model or tool error")
+    if code is None or not log.strip():
+        return dict(row, status="did-not-run", reason="search timed out or no TLC observations")
+    try:
+        return dict(row, status="passed", **search_counts(log.decode(), work / source.name))
+    except (UnicodeError, oracle.Invalid):
+        return dict(row, status="failed", reason="invalid standalone TLC transcript")
+
+
+def run_searches(scratch: Path, seconds: int) -> dict:
+    results = []
+    java = shutil.which("java")
+    archive = os.environ.get("FOS_TLC_JAR")
+    for model in SEARCH_CONFIG:
+        row = dict(model=model, status="did-not-run")
+        results.append(row)
+        if not java or not archive:
+            row.update(reason="provide Java and FOS_TLC_JAR")
+            continue
+        try:
+            jar = Path(archive).read_bytes()
+            ledger = (ROOT / "registries/deps.toml").read_text()
+            row.update(tool_decision=refine.check_tool(ledger, jar), ledger_sha256=sha256_bytes(ledger.encode()))
+            source = lab10.MODEL_FILES[model]
+            config = source.with_suffix(".cfg").read_bytes()
+            check_search_config(model, config)
+            row.update(execute_search(scratch.resolve() / model, java, jar, source, config, seconds))
+        except OSError:
+            row.update(reason="unavailable TLC, model or private scratch")
+        except (KeyError, TypeError, ValueError):
+            row.update(status="failed", reason="invalid TLC tool, model or configuration")
+    matched = sum(row["status"] == "passed" for row in results)
+    failed = any(row["status"] == "failed" for row in results)
+    return dict(status="failed" if failed else "passed" if matched == 2 else "did-not-run",
+                expected=2, matched=matched, cases=results)
+
+
+def run_e2e(events_path: Path | None, lane: str, tree: str, search_seconds: int) -> int:
     run_id = f"lab10-{uuid.uuid4().hex[:8]}"
     attempt = "attempt-1"
     scratch = make_scratch_dir()
@@ -369,20 +479,21 @@ def run_e2e(events_path: Path | None, lane: str, tree: str) -> int:
         env = os.environ.copy()
         env["FOS_LAB10_CANARY_TOKEN"] = canary
         t0 = time.monotonic()
-        proc = subprocess.run(
-            [sys.executable, "-IB", str(CHECKER_SCRIPT), *cli_args],
-            cwd=str(ROOT),
-            capture_output=True,
-            text=True,
-            env=env,
-            check=False,
-            timeout=30,
-        )
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-IB", str(CHECKER_SCRIPT), *cli_args],
+                cwd=str(ROOT), capture_output=True, env=env, check=False, timeout=30,
+            )
+            code, stdout, stderr = proc.returncode, proc.stdout, proc.stderr
+        except subprocess.TimeoutExpired as exc:
+            code, stdout, stderr = None, exc.stdout or b"", exc.stderr or b""
+        except OSError:
+            code, stdout, stderr = None, b"", b""
         elapsed_ms = int((time.monotonic() - t0) * 1000)
-        leaked = (canary in proc.stdout) or (canary in proc.stderr)
+        leaked = canary.encode() in stdout or canary.encode() in stderr
         payload: dict[str, object] | None = None
         try:
-            parsed = json.loads(proc.stdout, object_pairs_hook=oracle.unique)
+            parsed = json.loads(stdout, object_pairs_hook=oracle.unique)
             if isinstance(parsed, dict):
                 payload = parsed
         except (ValueError, RecursionError):
@@ -390,30 +501,35 @@ def run_e2e(events_path: Path | None, lane: str, tree: str) -> int:
 
         divergence: str | None = None
         expected = {"exit": expected_exit}
-        observed = {"exit": proc.returncode}
+        observed = {"exit": code}
+        unavailable = code is None or (code == 2 and payload is not None
+                                       and payload.get("status") in ("did-not-run", "unavailable"))
         fixture = sha256_bytes(f"{case_id}:{' '.join(cli_args)}".encode())[:16]
         if leaked:
             divergence = "canary leaked"
+        elif unavailable:
+            divergence = "checker unavailable or timed out" if code is None else "fixture unavailable"
+        elif code != expected_exit:
+            divergence = f"exit expected {expected_exit}, observed {code}"
+        elif payload is None:
+            divergence = "missing or invalid JSON object"
         elif case_id in WM_CASES:
             order = WM_CASES[case_id]
             try:
                 wanted = publication_expectation(order)
                 expected["publication"] = wanted
                 fixture = wanted["model_sha256"]
-                divergence = validate_publication(wanted, payload or {})
-                if proc.returncode != expected_exit:
-                    divergence = f"exit expected {expected_exit}, observed {proc.returncode}"
-                if divergence is None and payload:
+                divergence = validate_publication(wanted, payload)
+                if divergence is None:
                     publications[order] = {key: payload[key] for key in wanted}
                     observed["publication"] = publications[order]
             except (OSError, ValueError):
                 divergence = "missing or invalid publication fixture"
-        elif proc.returncode != expected_exit:
-            divergence = f"exit expected {expected_exit}, observed {proc.returncode}"
-        elif payload is None:
-            divergence = "missing or invalid JSON object"
         else:
-            divergence = validate_case(case_id, payload)
+            try:
+                divergence = validate_case(case_id, payload)
+            except (TypeError, ValueError, OverflowError):
+                divergence = "invalid case evidence"
 
         events.append(
             {
@@ -426,8 +542,9 @@ def run_e2e(events_path: Path | None, lane: str, tree: str) -> int:
                 "expected": expected,
                 "observed": {
                     **observed,
-                    "status": payload.get("status") if payload and not divergence else None,
+                    "status": "did-not-run" if unavailable else payload.get("status") if payload and not divergence else None,
                 },
+                "unavailable": unavailable,
                 "first_divergence": divergence,
                 "leaked_canary": leaked,
                 "elapsed_ms": elapsed_ms,
@@ -445,23 +562,27 @@ def run_e2e(events_path: Path | None, lane: str, tree: str) -> int:
         for ev in events:
             fh.write(json.dumps(ev, sort_keys=True) + "\n")
 
-    missing_lanes: list[str] = []
+    missing_lanes = ["bounded-readiness"] if reconciliation["unavailable"] else []
     traces = None
     publication = None
+    searches = None
     if lane == "full-external":
         traces = run_tlc_traces(scratch)
         publication = genmc.run_pair(scratch, publications)
+        searches = run_searches(scratch, search_seconds)
+        ext["external_tlc_lane"] = searches["status"]
         ext["external_genmc_lane"] = publication["status"]
         ext["external_genmc_scope"] = publication["scope"]
         if traces["status"] == "did-not-run":
             missing_lanes.append("tlc_traces")
-        if ext["external_tlc_lane"] != "passed":
+        if ext["external_tlc_lane"] == "did-not-run":
             missing_lanes.append("external_tlc")
         if ext["external_genmc_lane"] == "did-not-run":
             missing_lanes.append("external_genmc")
 
-    if (not reconciliation["ok"] or manifest_before != manifest_after
+    if (reconciliation["status"] == "failed" or manifest_before != manifest_after
             or (traces and traces["status"] == "failed")
+            or (searches and searches["status"] == "failed")
             or (publication and publication["status"] == "failed")):
         overall_status = "failed"
         exit_code = 1
@@ -484,6 +605,7 @@ def run_e2e(events_path: Path | None, lane: str, tree: str) -> int:
         "reconciliation": reconciliation,
         "external_tools": ext,
         "tlc_traces": traces,
+        "tlc_searches": searches,
         "genmc_publication": publication,
         "missing_lanes": missing_lanes,
         "events_path": str(out_events),
@@ -586,6 +708,8 @@ class Lab10UnitTests(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("FOS_GENMC"), "set FOS_GENMC for the live RC11 controls")
     def test_genmc_checks_real_graphs_loaded_ir_and_fresh_writer(self) -> None:
+        with self.assertRaises(oracle.Invalid):
+            genmc.invoke(Path(os.environ["FOS_GENMC"]).resolve(), "0" * 64, ["--version"], make_scratch_dir())
         traces = {order: lab10.check_weak_memory("release-" + order) for order in WM_CASES.values()}
         result = genmc.run_pair(make_scratch_dir(), traces)
         self.assertEqual((result["status"], result["matched"]), ("passed", 2), result)
@@ -677,6 +801,19 @@ class Lab10UnitTests(unittest.TestCase):
         # Omitted leaked_canary (None) must fail closed, never pass!
         missing_canary = [good[0], {"run": "r1", "case": "b", "first_divergence": None}]
         self.assertFalse(reconcile_events(missing_canary, expected, "r1")["ok"])
+        self.assertFalse(reconcile_events([], [], "r1")["ok"])
+        self.assertFalse(reconcile_events([dict(run="r1", case="a", leaked_canary=False)], ["a"], "r1")["ok"])
+        absent = dict(good[0], unavailable=True, first_divergence="fixture unavailable")
+        partial = reconcile_events([absent, good[1]], expected, "r1")
+        self.assertFalse(partial["ok"])
+        self.assertEqual((partial["status"], partial["passed"], partial["failed"], partial["unrun"]),
+                         ("did-not-run", 1, 0, 1))
+        failure = dict(good[1], first_divergence="unexpected success")
+        mixed = reconcile_events([absent, failure], expected, "r1")
+        self.assertEqual((mixed["status"], mixed["failed"], mixed["unrun"]), ("failed", 1, 1))
+        self.assertEqual(reconcile_events([dict(absent, leaked_canary=True), good[1]], expected, "r1")["status"],
+                         "failed")
+        self.assertEqual(genmc.run_pair(make_scratch_dir(), {})["status"], "did-not-run")
 
     def test_trace_verdict_binds_first_mismatch_and_denominator(self) -> None:
         clean = dict(case="lt0-clean", expected_steps=9, steps=9, states=10, status="passed", exit=0)
@@ -688,6 +825,45 @@ class Lab10UnitTests(unittest.TestCase):
                     dict(clean, case="foreign"), dict(stale, first_mismatch_step=8),
                     dict(stale, exit=1), dict(stale, reason="tool error"), dict(stale, states=0)):
             self.assertFalse(trace_matches(row))
+
+    def test_standalone_rejects_reduced_bounds_and_missing_invariants(self) -> None:
+        for model, bound, reduced in (("M1", b"RootBudget = 6", b"RootBudget = 2"),
+                                      ("M2", b"MaxGen = 3", b"MaxGen = 2")):
+            config = lab10.MODEL_FILES[model].with_suffix(".cfg").read_bytes()
+            check_search_config(model, config)
+            for changed in (config.replace(bound, reduced), config.replace(b"TypeOK", b""),
+                            config + b"\nCHECK_DEADLOCK FALSE\n"):
+                with self.assertRaises(oracle.Invalid):
+                    check_search_config(model, changed)
+
+    @unittest.skipUnless(os.environ.get("FOS_TLC_JAR"), "set FOS_TLC_JAR for the live TLC controls")
+    def test_live_tlc_search_parser_rejects_replay_and_unfinished_queues(self) -> None:
+        jar = Path(os.environ["FOS_TLC_JAR"]).read_bytes()
+        refine.check_tool((ROOT / "registries/deps.toml").read_text(), jar)
+        java = shutil.which("java")
+        self.assertIsNotNone(java)
+        scratch = make_scratch_dir().resolve()
+        # Exercise TLC's real completion path cheaply. Neither diagnostic
+        # configuration is admissible as a standalone G0 result.
+        for model, bound in (("M1", b"RootBudget = 6"), ("M2", b"MaxGen = 3")):
+            source = lab10.MODEL_FILES[model]
+            config = source.with_suffix(".cfg").read_bytes().replace(bound, bound[:-1] + b"1")
+            with self.assertRaises(oracle.Invalid):
+                check_search_config(model, config)
+            work = scratch / model
+            row = execute_search(work, java, jar, source, config, 30)
+            self.assertEqual(row["status"], "passed", row)
+            self.assertGreater(row["distinct"], 1)
+            self.assertEqual(row["queued"], 0)
+            log = (work / "tlc.log").read_text()
+            with self.assertRaises(oracle.Invalid):
+                search_counts(log, source)
+            for changed in (log + log, log[:len(log) // 2],
+                            log.replace("0 states left on queue.", "1 states left on queue."),
+                            log.replace("seed 17", "seed 18"),
+                            log.replace(f'{row["distinct"]} distinct states found', "0 distinct states found")):
+                with self.assertRaises(oracle.Invalid):
+                    search_counts(changed, work / source.name)
 
     def test_full_external_lane_exits_2_when_tlc_or_genmc_unrun(self) -> None:
         proc = subprocess.run(
@@ -707,6 +883,8 @@ class Lab10UnitTests(unittest.TestCase):
         self.assertEqual(summary["status"], "did-not-run")
         self.assertFalse(summary["qualifies_external_tlc_genmc"])
         self.assertIn("external_tlc", summary["missing_lanes"])
+        self.assertEqual(summary["tlc_searches"]["matched"], 0)
+        self.assertEqual([c["model"] for c in summary["tlc_searches"]["cases"]], ["M1", "M2"])
         self.assertIn("tlc_traces", summary["missing_lanes"])
         self.assertEqual(summary["tlc_traces"]["matched"], 0)
         self.assertIn("external_genmc", summary["missing_lanes"])
@@ -724,15 +902,19 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--events", type=Path, default=None, help="Optional JSONL events output path")
     parser.add_argument("--tree", default="unbound", help="Full harness tree label from the snapshot export")
-    args, rest = parser.parse_known_args(argv)
+    parser.add_argument("--search-seconds", type=int, default=60, help="Wall time budget per standalone TLC search")
+    parser.add_argument("-v", "--verbose", action="store_true", help="Verbose unit test output")
+    args = parser.parse_args(argv)
+    if not 1 <= args.search_seconds <= 86400:
+        parser.error("expected 1 to 86400 seconds per search")
     if not re.fullmatch(r"(unbound|[0-9a-f]{40}|[0-9a-f]{64})", args.tree):
         parser.error("expected a full tree id")
     if args.unit:
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(Lab10UnitTests)
-        runner = unittest.TextTestRunner(verbosity=2 if "-v" in rest else 1)
+        runner = unittest.TextTestRunner(verbosity=2 if args.verbose else 1)
         result = runner.run(suite)
         return 0 if result.wasSuccessful() else 1
-    return run_e2e(args.events, args.lane, args.tree)
+    return run_e2e(args.events, args.lane, args.tree, args.search_seconds)
 
 
 if __name__ == "__main__":

@@ -64,8 +64,14 @@ models and typed inputs. Replay the LAB.10 history with
 Run `python3 -IB scripts/test_fos_refine.py Trace.test_exhaustion_is_distinct_from_stuck_work`
 for the standalone terminal conditions. The LAB.10 runner's
 `--lane full-external` checks the exact trace inventory and the expected
-first failure for each corrupted history. Its overall verdict remains
-incomplete without the standalone searches and GenMC.
+first failure for each corrupted history. In the same invocation run
+both checked-in standalone configurations with seed 17, one worker
+and deadlock detection enabled. Use `--search-seconds N` to set the
+time budget per model. Keep partial logs on timeout. Require the full
+bounds and invariant lists, a single initial state, nontrivial search
+and an empty final queue for each model. A completed trace or a search
+at reduced bounds cannot fill either position. The overall verdict
+also requires the GenMC publication pair.
 Compare the history, mapper and model hashes across runs. Each new
 invocation gets its own run identifier. Exit 2 means missing coverage.
 
@@ -89,7 +95,10 @@ The fixed fixture excludes fences, read-modify-write, non-atomic
 access, DMA, page walks and target-specific execution.
 
 For the G0 external control, set `FOS_GENMC` to the development
-executable in the GOV.09 kit and run
+executable in the GOV.09 kit. Before launching even the version
+probe, verify the executable against the recorded development build
+digest or the independently supplied `FOS_GENMC_SHA256` for a different
+build of the same pinned revision. Run
 `python3 -IB scripts/test_lab10_e2e.py --lane full-external`.
 Translate this fixed program directly to LLVM input. Check the
 version, commit, LLVM release, loaded instructions and each execution
