@@ -5,7 +5,7 @@
 
 use fos_oracle_readiness::{
     CensusDrift, VALID_PAGE_SIZES, first_census_break, run_fos_1iq_double_refund,
-    run_fos_lt0_controls, run_fos_lt0_revoked_ancestor, run_fos_ofj_controls,
+    run_fos_lt0_controls, run_fos_lt0_rehome, run_fos_lt0_revoked_ancestor, run_fos_ofj_controls,
     run_fos_vfw_foreign_reference_survival, run_fos_vfw_omitted_retained_mapping,
     run_hand_worked_12_unit_trace,
 };
@@ -108,6 +108,20 @@ fn fos_lt0_attenuated_transferred_handle_and_obsolete_generation_controls() {
         assert_eq!(forged_read.failing_step, 7);
         assert!(unrevoked.detected, "{unrevoked:?}");
         assert_eq!(unrevoked.failing_step, 6);
+
+        // Valid rehome with unchanged holder and rights (`fos-3xbya`), plus seeded
+        // missing-right, forged-holder, omitted-home, unfunded, and closing controls.
+        let rehome_reports = run_fos_lt0_rehome(page_size).expect("fos-lt0 rehome controls");
+        for (rep, expected_step, expected_fault) in rehome_reports
+            .iter()
+            .zip([9, 10, 10, 14, 16])
+            .zip(["Authority", "Rights", "Ownership", "Budget", "Phase"])
+            .map(|((r, s), f)| (r, s, f))
+        {
+            assert!(rep.detected, "{rep:?}");
+            assert_eq!(rep.failing_step, expected_step, "{rep:?}");
+            assert_eq!(rep.observed_fault, expected_fault, "{rep:?}");
+        }
     }
 }
 

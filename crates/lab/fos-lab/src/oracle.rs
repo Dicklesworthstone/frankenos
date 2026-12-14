@@ -336,6 +336,7 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
         | Op::Write(h, _)
         | Op::Duplicate(h, _)
         | Op::Transfer(h, _)
+        | Op::Rehome(h)
         | Op::Release(h)
         | Op::Revoke(h) => {
             let src = s
@@ -351,6 +352,7 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
                 Op::Duplicate(..) => (4, false),
                 Op::Revoke(_) => (8, true),
                 Op::Transfer(..) => (16, false),
+                Op::Rehome(_) => (32, false),
                 _ => {
                     let owner = account(src.owner)?;
                     return match owner.phase {
@@ -389,6 +391,9 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
             } else if matches!(op, Op::Duplicate(..)) {
                 capacity(src.owner, 1)?;
                 fits(src.owner, 1, None)?;
+            } else if matches!(op, Op::Rehome(_)) && src.owner != obj.home {
+                capacity(src.owner, 1)?;
+                fits(src.owner, 1, Some(obj.home))?;
             }
         }
     }
@@ -802,22 +807,28 @@ pub fn check(
             }
         }
     }
-    // Entry custody changes on transfer. Object homes never change implicitly.
+    // Entry custody changes on transfer. Object homes move only via explicit Op::Rehome.
     if after.objects.len()
         != before.objects.len() + usize::from(matches!(op, Op::Create(..)) && reply.is_ok())
     {
         return Err(Fault::Ownership);
     }
     for (id, object) in after.objects.iter().enumerate() {
-        if object.home >= after.accounts.len()
-            || before
-                .objects
-                .get(id)
-                .is_some_and(|old| old.home != object.home)
-        {
+        if object.home >= after.accounts.len() {
             return Err(Fault::Ownership);
         }
         if let Some(old) = before.objects.get(id) {
+            let expected_home = match (op, reply) {
+                (Op::Rehome(h), Ok(_))
+                    if before.entries.get(&h.slot).is_some_and(|e| e.object == id) =>
+                {
+                    before.entries[&h.slot].owner
+                }
+                _ => old.home,
+            };
+            if object.home != expected_home {
+                return Err(Fault::Ownership);
+            }
             let revoked = old.revoked
                 || matches!((op, reply), (Op::Close(r), Ok(_)) if r == old.home)
                 || matches!((op, reply), (Op::Revoke(h), Ok(_)) if before.entries.get(&h.slot).is_some_and(|e| e.object == id));
@@ -950,6 +961,7 @@ fn check_access(before: &State, op: Op, reply: Reply, after: &State) -> Result<(
         | (Op::Read(_), Reply::Value(_))
         | (
             Op::AdvanceTo(_)
+            | Op::Rehome(_)
             | Op::Release(_)
             | Op::Write(..)
             | Op::Revoke(_)
@@ -987,7 +999,7 @@ fn check_access(before: &State, op: Op, reply: Reply, after: &State) -> Result<(
             || obj.value != value
             || obj.revoked
             || entry.generation != target.generation
-            || entry.rights.bits() != 31
+            || entry.rights.bits() != 63
             || before
                 .accounts
                 .get(owner)

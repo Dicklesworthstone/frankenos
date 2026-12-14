@@ -14,7 +14,7 @@ use fos_frame_sync::{AllocBudget, CpuLockState, LockClass, NoopYield, SyncError}
 use fos_nucleus_collections::{CollectionError, FallibleVec};
 use fos_nucleus_object::{
     CreateOptions, HandleValue, ObjectError, ObjectManager, RegionAccounting, RegionId,
-    RegionPhase, RevokeOutcome, Rights, TableId, TransferSpec,
+    RegionPhase, RevokeOutcome, Rights, SlotState, TableId, TransferSpec,
 };
 
 /// Root region coordinate (always index 0).
@@ -452,6 +452,7 @@ pub enum RegionOp {
     Create(RegionId, u64),
     Duplicate(HandleValue, Rights),
     Transfer(HandleValue, RegionId),
+    Rehome(HandleValue),
     Read(HandleValue),
     Write(HandleValue, u64),
     Revoke(HandleValue),
@@ -1563,11 +1564,13 @@ impl RegionRuntime {
                 Ok(RegionReply::Done)
             }
             RegionOp::Create(home, value) => {
+                let mut opts = CreateOptions::memory_object(value, 0);
+                opts.initial_rights = Rights::MODEL_ALL.union(Rights::REHOME);
                 let handle = self.objects.create_object(
                     &mut self.core,
                     self.table_id,
                     home,
-                    CreateOptions::value_cell(value),
+                    opts,
                     None,
                     budget,
                 )?;
@@ -1592,6 +1595,23 @@ impl RegionRuntime {
                     budget,
                 )?;
                 Ok(RegionReply::Handle(handle))
+            }
+            RegionOp::Rehome(h) => {
+                let new_home = self
+                    .objects
+                    .table(self.table_id)
+                    .ok()
+                    .and_then(|table| table.slots().get(h.slot))
+                    .and_then(|slot| match slot.state {
+                        SlotState::Occupied(e) if e.slot_generation == h.generation => {
+                            Some(e.owner)
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(ROOT_REGION);
+                self.objects
+                    .object_rehome(&mut self.core, self.table_id, h, new_home, budget)?;
+                Ok(RegionReply::Done)
             }
             RegionOp::Read(h) => {
                 let value = self.objects.read_value(&self.core, self.table_id, h)?;

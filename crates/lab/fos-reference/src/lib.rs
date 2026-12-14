@@ -271,7 +271,8 @@ impl Rights {
     pub const DUPLICATE: Self = Self(4);
     pub const REVOKE: Self = Self(8);
     pub const TRANSFER: Self = Self(16);
-    pub const ALL: Self = Self(31);
+    pub const REHOME: Self = Self(32);
+    pub const ALL: Self = Self(63);
 
     pub const fn bits(self) -> u8 {
         self.0
@@ -340,6 +341,9 @@ pub enum Op {
     Create(Region, u64),
     Duplicate(Handle, Rights),
     Transfer(Handle, Region),
+    /// Move the object's home and its one home-unit memory/teardown charge to
+    /// the handle holder's region (§7.3, DEC-52). Holder and rights do not change.
+    Rehome(Handle),
     Read(Handle),
     Write(Handle, u64),
     Revoke(Handle),
@@ -986,6 +990,18 @@ impl Model {
                 let moved = self.allocate(target, entry.object, entry.rights);
                 self.0.entries.remove(&h.slot);
                 return Ok(moved);
+            }
+            Op::Rehome(h) => {
+                let entry = self.authorize(h, Rights::REHOME)?;
+                let home = self.0.objects[entry.object].home;
+                if entry.owner != home {
+                    self.check_memory(entry.owner, 1, Some(home))?;
+                    self.0.accounts[entry.owner].admit(0, 1)?;
+                    self.0.accounts[entry.owner].memory_local += 1;
+                    self.0.accounts[home].memory_local -= 1;
+                    self.0.accounts[home].refund_teardown();
+                    self.0.objects[entry.object].home = entry.owner;
+                }
             }
             Op::Read(h) => {
                 let e = self.authorize(h, Rights::READ)?;

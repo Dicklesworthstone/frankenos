@@ -989,6 +989,88 @@ fn slot_reuse_and_revocation_do_not_resurrect_rights() {
     assert_eq!(m.step(Revoke(first)), Ok(Reply::Done));
     rejected(&mut m, Read(limited), Refusal::Revoked);
     assert_eq!(m.step(Read(fresh)), Ok(Reply::Value(4)));
+
+    // Rehome moves object home, memory_local, and teardown reserve without changing holder/rights;
+    // refuses missing REHOME right, unfunded destination, closing region, and revoked objects.
+    let mut rm = Model::with_funded_close(Budget {
+        cost: 12,
+        cpu: 12,
+        memory_guarantee: 4,
+        memory_limit: 8,
+        ..Budget::cost(12)
+    })
+    .unwrap();
+    assert_eq!(
+        rm.step(CarveBudget(
+            ROOT,
+            Budget {
+                cost: 4,
+                cpu: 4,
+                memory_guarantee: 2,
+                memory_limit: 4,
+                ..Budget::cost(4)
+            }
+        )),
+        Ok(Reply::Child(1))
+    );
+    assert_eq!(
+        rm.step(CarveBudget(
+            ROOT,
+            Budget {
+                cost: 4,
+                cpu: 4,
+                memory_guarantee: 1,
+                memory_limit: 3,
+                ..Budget::cost(4)
+            }
+        )),
+        Ok(Reply::Child(2))
+    );
+    assert_eq!(
+        rm.step(CarveBudget(
+            ROOT,
+            Budget {
+                cost: 2,
+                cpu: 2,
+                memory_guarantee: 0,
+                memory_limit: 1,
+                ..Budget::cost(2)
+            }
+        )),
+        Ok(Reply::Child(3))
+    );
+    let obj_h = handle(rm.step(Create(1, 99)));
+    let no_rehome = handle(rm.step(Duplicate(obj_h, Rights::READ.with(Rights::TRANSFER))));
+    let can_rehome = handle(rm.step(Transfer(obj_h, 2)));
+    let moved_no_rehome = handle(rm.step(Transfer(no_rehome, 3)));
+    rejected(&mut rm, Rehome(moved_no_rehome), Refusal::Denied);
+    let before_entry = rm.state().entries[&can_rehome.slot];
+    assert_eq!(rm.step(Rehome(can_rehome)), Ok(Reply::Done));
+    assert_eq!(rm.state().objects[0].home, 2);
+    assert_eq!(rm.state().entries[&can_rehome.slot], before_entry);
+    assert_eq!(
+        (
+            rm.state().accounts[1].memory_local,
+            rm.state().accounts[2].memory_local
+        ),
+        (0, 2)
+    );
+    assert_eq!(
+        (
+            rm.state().accounts[1].cpu_protected,
+            rm.state().accounts[2].cpu_protected
+        ),
+        (Some(1), Some(3))
+    );
+    // Same-home rehome is an idempotent no-op.
+    assert_eq!(rm.step(Rehome(can_rehome)), Ok(Reply::Done));
+    // Unfunded destination (region 3 has memory_limit = 1, already used by the entry) refuses Exhausted.
+    assert_eq!(rm.step(Release(moved_no_rehome)), Ok(Reply::Done));
+    let in_poor = handle(rm.step(Transfer(can_rehome, 3)));
+    rejected(&mut rm, Rehome(in_poor), Refusal::Exhausted);
+    // Closing target refuses Closing.
+    assert_eq!(rm.step(Cancel(3)), Ok(Reply::Done));
+    rejected(&mut rm, Rehome(in_poor), Refusal::Closing);
 }
 
 #[test]

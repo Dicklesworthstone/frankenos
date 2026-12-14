@@ -186,7 +186,21 @@ fn to_ref_budget(b: NucBudget) -> RefBudget {
 }
 
 fn to_nuc_rights(r: RefRights) -> NucRights {
-    NucRights::from_bits(u64::from(r.bits()))
+    let bits = r.bits();
+    let mut out = NucRights::NONE;
+    for (ref_flag, nuc_flag) in [
+        (RefRights::READ, NucRights::READ),
+        (RefRights::WRITE, NucRights::WRITE),
+        (RefRights::DUPLICATE, NucRights::DUPLICATE),
+        (RefRights::REVOKE, NucRights::REVOKE),
+        (RefRights::TRANSFER, NucRights::TRANSFER),
+        (RefRights::REHOME, NucRights::REHOME),
+    ] {
+        if bits & ref_flag.bits() != 0 {
+            out = out.union(nuc_flag);
+        }
+    }
+    out
 }
 
 fn empty_ref_rights() -> RefRights {
@@ -219,6 +233,7 @@ fn to_ref_rights(r: NucRights) -> RefRights {
         (NucRights::DUPLICATE, RefRights::DUPLICATE),
         (NucRights::REVOKE, RefRights::REVOKE),
         (NucRights::TRANSFER, RefRights::TRANSFER),
+        (NucRights::REHOME, RefRights::REHOME),
     ] {
         if bits & nuc_flag.bits() != 0 {
             built = Some(match built {
@@ -278,6 +293,7 @@ pub fn to_nuc_op(op: RefOp) -> RegionOp {
         RefOp::Create(r, v) => RegionOp::Create(r, v),
         RefOp::Duplicate(h, m) => RegionOp::Duplicate(to_nuc_handle(h), to_nuc_rights(m)),
         RefOp::Transfer(h, dst) => RegionOp::Transfer(to_nuc_handle(h), dst),
+        RefOp::Rehome(h) => RegionOp::Rehome(to_nuc_handle(h)),
         RefOp::Read(h) => RegionOp::Read(to_nuc_handle(h)),
         RefOp::Write(h, v) => RegionOp::Write(to_nuc_handle(h), v),
         RefOp::Revoke(h) => RegionOp::Revoke(to_nuc_handle(h)),
@@ -830,6 +846,170 @@ pub fn run_hand_worked_and_seeded_faults() -> Result<(), String> {
             return Err(
                 "oracle failed to catch seeded Authority fault on stale handle read".into(),
             );
+        }
+        // Differential lockstep rehome check (`fos-3xbya`): valid move preserves holder/rights
+        // and moves home/memory/teardown; missing REHOME and unfunded/closing targets refuse identically.
+        let mut rehome = DifferentialPair::with_budget(
+            RefBudget {
+                cost: 12,
+                cpu: 14,
+                memory_guarantee: 4,
+                memory_limit: 8,
+                priority_ceiling: 4,
+                deadline: 90,
+                ..RefBudget::cost(12)
+            },
+            true,
+            page_size,
+        )?;
+        let _ = rehome
+            .step_checked(
+                2,
+                1,
+                RefOp::CarveBudget(
+                    ROOT,
+                    RefBudget {
+                        cost: 4,
+                        cpu: 5,
+                        memory_guarantee: 2,
+                        memory_limit: 4,
+                        ..RefBudget::cost(4)
+                    },
+                ),
+                true,
+            )
+            .map_err(|d| format!("{d:?}"))?;
+        let _ = rehome
+            .step_checked(
+                2,
+                2,
+                RefOp::CarveBudget(
+                    ROOT,
+                    RefBudget {
+                        cost: 4,
+                        cpu: 4,
+                        memory_guarantee: 1,
+                        memory_limit: 3,
+                        ..RefBudget::cost(4)
+                    },
+                ),
+                true,
+            )
+            .map_err(|d| format!("{d:?}"))?;
+        let _ = rehome
+            .step_checked(
+                2,
+                3,
+                RefOp::CarveBudget(
+                    ROOT,
+                    RefBudget {
+                        cost: 2,
+                        cpu: 2,
+                        memory_guarantee: 0,
+                        memory_limit: 1,
+                        ..RefBudget::cost(2)
+                    },
+                ),
+                true,
+            )
+            .map_err(|d| format!("{d:?}"))?;
+        let Ok(RefReply::Handle(orig)) = rehome
+            .step_checked(2, 4, RefOp::Create(1, 55), true)
+            .map_err(|d| format!("{d:?}"))?
+        else {
+            return Err("expected Handle from rehome Create".into());
+        };
+        let Ok(RefReply::Handle(ro_h)) = rehome
+            .step_checked(
+                2,
+                5,
+                RefOp::Duplicate(orig, RefRights::READ.with(RefRights::TRANSFER)),
+                true,
+            )
+            .map_err(|d| format!("{d:?}"))?
+        else {
+            return Err("expected Handle from rehome attenuated Duplicate".into());
+        };
+        let Ok(RefReply::Handle(rehome_h)) = rehome
+            .step_checked(
+                2,
+                6,
+                RefOp::Duplicate(
+                    orig,
+                    RefRights::READ
+                        .with(RefRights::TRANSFER)
+                        .with(RefRights::REHOME),
+                ),
+                true,
+            )
+            .map_err(|d| format!("{d:?}"))?
+        else {
+            return Err("expected Handle from rehome-capable Duplicate".into());
+        };
+        let Ok(RefReply::Handle(moved_ok)) = rehome
+            .step_checked(2, 7, RefOp::Transfer(rehome_h, 2), true)
+            .map_err(|d| format!("{d:?}"))?
+        else {
+            return Err("expected Handle from Transfer to region 2".into());
+        };
+        let Ok(RefReply::Handle(moved_no_right)) = rehome
+            .step_checked(2, 8, RefOp::Transfer(ro_h, 3), true)
+            .map_err(|d| format!("{d:?}"))?
+        else {
+            return Err("expected Handle from Transfer to region 3".into());
+        };
+        // Missing REHOME right -> Denied.
+        let r_denied = rehome
+            .step_checked(2, 9, RefOp::Rehome(moved_no_right), true)
+            .map_err(|d| format!("{d:?}"))?;
+        if r_denied != Err(Refusal::Denied) {
+            return Err(format!("expected Denied without REHOME, got {r_denied:?}"));
+        }
+        // Valid rehome to region 2 -> Done; home moves 1 -> 2 with unchanged holder & rights.
+        let r_ok = rehome
+            .step_checked(2, 10, RefOp::Rehome(moved_ok), true)
+            .map_err(|d| format!("{d:?}"))?;
+        if r_ok != Ok(RefReply::Done) || rehome.reference.state().objects[0].home != 2 {
+            return Err(format!("expected valid rehome to region 2, got {r_ok:?}"));
+        }
+        // Same-home rehome -> no-op Done.
+        let r_noop = rehome
+            .step_checked(2, 11, RefOp::Rehome(moved_ok), true)
+            .map_err(|d| format!("{d:?}"))?;
+        if r_noop != Ok(RefReply::Done) {
+            return Err(format!(
+                "expected same-home rehome no-op Done, got {r_noop:?}"
+            ));
+        }
+        // Transfer to unfunded region 3 (memory_limit=1 already full after transfer) -> Exhausted.
+        let _ = rehome
+            .step_checked(2, 12, RefOp::Release(moved_no_right), true)
+            .map_err(|d| format!("{d:?}"))?;
+        let Ok(RefReply::Handle(in_poor)) = rehome
+            .step_checked(2, 13, RefOp::Transfer(moved_ok, 3), true)
+            .map_err(|d| format!("{d:?}"))?
+        else {
+            return Err("expected Handle from Transfer to region 3".into());
+        };
+        let r_exh = rehome
+            .step_checked(2, 14, RefOp::Rehome(in_poor), true)
+            .map_err(|d| format!("{d:?}"))?;
+        if r_exh != Err(Refusal::Exhausted) {
+            return Err(format!(
+                "expected Exhausted on unfunded rehome target, got {r_exh:?}"
+            ));
+        }
+        // Closing target -> Closing.
+        let _ = rehome
+            .step_checked(2, 15, RefOp::Cancel(3), true)
+            .map_err(|d| format!("{d:?}"))?;
+        let r_cls = rehome
+            .step_checked(2, 16, RefOp::Rehome(in_poor), true)
+            .map_err(|d| format!("{d:?}"))?;
+        if r_cls != Err(Refusal::Closing) {
+            return Err(format!(
+                "expected Closing on cancelled rehome target, got {r_cls:?}"
+            ));
         }
     }
     Ok(())

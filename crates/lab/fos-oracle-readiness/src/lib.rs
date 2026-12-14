@@ -528,6 +528,216 @@ pub fn run_fos_lt0_revoked_ancestor(
     ))
 }
 
+/// `fos-3xbya` / `fos-lt0`: Exercise valid object rehome with unchanged holder and rights,
+/// same-home no-op rehome, and refusals for missing `REHOME` right (`Denied`), unfunded target
+/// (`Exhausted`), and closing target (`Closing`).
+///
+/// Seeds five defects and verifies `fos_lab::oracle::check` catches each at its exact step:
+/// 1. rehome accepted without `REHOME` right -> `Authority` (step 9),
+/// 2. valid rehome mutating the handle holder -> `Rights` (step 10),
+/// 3. valid rehome leaving `object.home` unchanged -> `Ownership` (step 10),
+/// 4. rehome accepted on an unfunded target -> `Budget` (step 14),
+/// 5. rehome accepted on a closing target -> `Phase` (step 16).
+pub fn run_fos_lt0_rehome(page_size: u32) -> Result<[SeededFaultReport; 5], String> {
+    validate_page_size(page_size)?;
+    let mut model = Model::with_funded_close(Budget {
+        cost: 12,
+        cpu: 14,
+        memory_guarantee: 4,
+        memory_limit: 8,
+        priority_ceiling: 4,
+        deadline: 90,
+        ..Budget::cost(12)
+    })
+    .map_err(|e| format!("failed to construct funded rehome model: {e:?}"))?;
+
+    let rehome_rights = Rights::READ.with(Rights::TRANSFER).with(Rights::REHOME);
+    let no_rehome_rights = Rights::READ.with(Rights::TRANSFER);
+
+    let (mut original, mut rehome_child, mut no_rehome_child) = (None, None, None);
+    let (mut moved_ok, mut moved_no_right, mut in_unfunded) = (None, None, None);
+    let (mut missing_right_fault, mut forged_holder_fault, mut omitted_home_fault) =
+        (None, None, None);
+    let (mut unfunded_fault, mut closing_fault) = (None, None);
+
+    for step in 1..=16usize {
+        let op = match step {
+            1 => Op::CarveBudget(
+                ROOT,
+                Budget {
+                    cost: 4,
+                    cpu: 5,
+                    memory_guarantee: 2,
+                    memory_limit: 4,
+                    ..Budget::cost(4)
+                },
+            ),
+            2 => Op::CarveBudget(
+                ROOT,
+                Budget {
+                    cost: 4,
+                    cpu: 4,
+                    memory_guarantee: 1,
+                    memory_limit: 3,
+                    ..Budget::cost(4)
+                },
+            ),
+            3 => Op::CarveBudget(
+                ROOT,
+                Budget {
+                    cost: 2,
+                    cpu: 2,
+                    memory_guarantee: 0,
+                    memory_limit: 1,
+                    ..Budget::cost(2)
+                },
+            ),
+            4 => Op::Create(1, 100),
+            5 => Op::Duplicate(original.ok_or("no original handle")?, rehome_rights),
+            6 => Op::Duplicate(original.ok_or("no original handle")?, no_rehome_rights),
+            7 => Op::Transfer(rehome_child.ok_or("no rehome child")?, 2),
+            8 => Op::Transfer(no_rehome_child.ok_or("no attenuated child")?, 3),
+            9 => Op::Rehome(moved_no_right.ok_or("no moved attenuated handle")?),
+            10 => Op::Rehome(moved_ok.ok_or("no moved rehome handle")?),
+            11 => Op::Rehome(moved_ok.ok_or("no moved rehome handle")?),
+            12 => Op::Release(moved_no_right.ok_or("no moved attenuated handle")?),
+            13 => Op::Transfer(moved_ok.ok_or("no moved rehome handle")?, 3),
+            14 => Op::Rehome(in_unfunded.ok_or("no unfunded handle")?),
+            15 => Op::Cancel(3),
+            _ => Op::Rehome(in_unfunded.ok_or("no unfunded handle")?),
+        };
+        let before = model.state().clone();
+        let reply = model.step(op);
+        match (step, reply) {
+            (1, Ok(Reply::Child(1))) | (2, Ok(Reply::Child(2))) | (3, Ok(Reply::Child(3))) => {}
+            (4, Ok(Reply::Handle(h))) => original = Some(h),
+            (5, Ok(Reply::Handle(h))) => rehome_child = Some(h),
+            (6, Ok(Reply::Handle(h))) => no_rehome_child = Some(h),
+            (7, Ok(Reply::Handle(h))) => moved_ok = Some(h),
+            (8, Ok(Reply::Handle(h))) => moved_no_right = Some(h),
+            (9, Err(Refusal::Denied))
+            | (10 | 11 | 12 | 15, Ok(Reply::Done))
+            | (14, Err(Refusal::Exhausted))
+            | (16, Err(Refusal::Closing)) => {}
+            (13, Ok(Reply::Handle(h))) => in_unfunded = Some(h),
+            (_, other) => return Err(format!("step {step} ({op:?}): unexpected {other:?}")),
+        }
+        let after = model.state();
+        check(&before, op, reply, after)
+            .map_err(|f| format!("step {step} ({op:?}): clean oracle fault {f:?}"))?;
+        verify_live_census(after)
+            .map_err(|(owner, _, _)| format!("step {step}: census mismatch for {owner}"))?;
+
+        if step == 9 {
+            missing_right_fault = Some(check(&before, op, Ok(Reply::Done), after).err());
+        }
+        if step == 10 {
+            let h = moved_ok.ok_or("no moved rehome handle")?;
+            let prev_entry = before.entries[&h.slot];
+            let next_entry = after.entries[&h.slot];
+            if next_entry != prev_entry
+                || after.objects[0].home != 2
+                || before.accounts[1].memory_local != 2
+                || after.accounts[1].memory_local != 1
+                || before.accounts[2].memory_local != 1
+                || after.accounts[2].memory_local != 2
+                || before.accounts[1].cpu_protected != Some(3)
+                || after.accounts[1].cpu_protected != Some(2)
+                || before.accounts[2].cpu_protected != Some(2)
+                || after.accounts[2].cpu_protected != Some(3)
+            {
+                return Err(format!(
+                    "step 10: valid rehome failed state assertions: entry={next_entry:?}, home={}, mem=({}, {}), td=({:?}, {:?})",
+                    after.objects[0].home,
+                    after.accounts[1].memory_local,
+                    after.accounts[2].memory_local,
+                    after.accounts[1].cpu_protected,
+                    after.accounts[2].cpu_protected,
+                ));
+            }
+            // Seed 2: budget-balanced forged holder change (owner 2 -> 1 with matching
+            // memory/teardown shift so conservation alone cannot catch it) -> Fault::Rights.
+            let mut changed_holder = after.clone();
+            changed_holder.entries.get_mut(&h.slot).unwrap().owner = 1;
+            changed_holder.accounts[1].memory_local += 1;
+            changed_holder.accounts[2].memory_local -= 1;
+            if let Some(p1) = changed_holder.accounts[1].cpu_protected.as_mut() {
+                *p1 += 1;
+                changed_holder.accounts[1].cpu_free -= 1;
+            }
+            if let Some(p2) = changed_holder.accounts[2].cpu_protected.as_mut() {
+                *p2 -= 1;
+                changed_holder.accounts[2].cpu_free += 1;
+            }
+            forged_holder_fault = Some(check(&before, op, reply, &changed_holder).err());
+            // Seed 3: budget-balanced omitted home move (returns Done while leaving
+            // object.home and its charges at region 1) -> Fault::Ownership.
+            omitted_home_fault = Some(check(&before, op, reply, &before).err());
+        }
+        if step == 11 && after != &before {
+            return Err("step 11: same-home rehome must be a no-op".to_string());
+        }
+        if step == 14 {
+            unfunded_fault = Some(check(&before, op, Ok(Reply::Done), after).err());
+        }
+        if step == 16 {
+            closing_fault = Some(check(&before, op, Ok(Reply::Done), after).err());
+        }
+    }
+
+    let report =
+        |control: &'static str, step: usize, expected: &'static str, fault: Option<Fault>| {
+            let observed = fault.map(fault_label).unwrap_or("NONE").to_string();
+            SeededFaultReport {
+                unit: "fos-lt0",
+                control_id: control,
+                page_size,
+                detected: fault.is_some_and(|f| fault_label(f) == expected),
+                failing_step: step,
+                expected_fault: expected,
+                trace_sha256: sha256_hex(
+                    format!("fos-lt0|{control}|page={page_size}|step={step}|fault={observed}")
+                        .as_bytes(),
+                ),
+                observed_fault: observed,
+                missing_owner: None,
+            }
+        };
+
+    Ok([
+        report(
+            "rehome-without-right",
+            9,
+            "Authority",
+            missing_right_fault.ok_or("no step 9")?,
+        ),
+        report(
+            "rehome-forged-holder-change",
+            10,
+            "Rights",
+            forged_holder_fault.ok_or("no step 10 holder seed")?,
+        ),
+        report(
+            "rehome-omitted-home-move",
+            10,
+            "Ownership",
+            omitted_home_fault.ok_or("no step 10 home seed")?,
+        ),
+        report(
+            "rehome-unfunded-target",
+            14,
+            "Budget",
+            unfunded_fault.ok_or("no step 14")?,
+        ),
+        report(
+            "rehome-closing-target",
+            16,
+            "Phase",
+            closing_fault.ok_or("no step 16")?,
+        ),
+    ])
+}
+
 /// A seeded drift in the observed live census (`fos-vfw`): from step `at` (1-based) onward,
 /// region `region`'s `memory_local` is off by `delta` units. A retirement with no live entry
 /// to match is `delta = -1` on its owner; a reference the census never tracked is `-1` on the
