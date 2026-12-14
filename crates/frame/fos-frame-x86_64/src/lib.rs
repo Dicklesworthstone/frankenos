@@ -22,7 +22,7 @@ pub mod paging;
 pub mod hw;
 
 /// Boot-time handoff parameters passed by `fos-boot` after `ExitBootServices`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Contains raw firmware entropy. Keep it out of diagnostics and move it once.
 pub struct HandoffConfig<'a> {
     pub attempt: &'a str,
     /// Optional FRM.01 wire fixture, carried as opaque bytes for the CR3 probe.
@@ -34,7 +34,7 @@ pub struct HandoffConfig<'a> {
     /// Page-aligned executable `.text` range `[text_start, text_end)` from the PE/COFF image.
     pub text_start: u64,
     pub text_end: u64,
-    /// Protected loader transfer buffer address to zeroize immediately after handoff.
+    /// Result of the G0 test buffer wipe. No real transfer page is admitted yet.
     pub transfer_secret_zeroized: bool,
     /// Optional test knob allowing `fos-boot` to verify entropy refusal even on CPUs with RDRAND.
     pub disable_hw_rng: bool,

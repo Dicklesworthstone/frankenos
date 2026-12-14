@@ -30,6 +30,7 @@ pub enum DiscoveryError {
     BadChecksum,
     UnsupportedStructure,
     MissingEssentialResource,
+    InvalidTableRange,
 }
 
 /// Essential platform resources discovered from ACPI or a Device Tree Blob (§6.6, OQ-60).
@@ -133,6 +134,120 @@ pub fn acpi_checksum_valid(bytes: &[u8]) -> bool {
     sum == 0
 }
 
+/// Check an entire table read against the live EFI memory map. Descriptors can
+/// have implementation-specific padding. Never join adjacent allocations.
+pub fn table_memory_type(map: &[u8], stride: usize, address: u64, len: usize) -> Option<u32> {
+    const READ_PROTECT: u64 = 0x2000;
+    if address == 0 || len == 0 || stride < 40 || !map.len().is_multiple_of(stride) {
+        return None;
+    }
+    let end = address.checked_add(len as u64)?;
+    let mut found = None;
+    for desc in map.chunks_exact(stride) {
+        let base = read_u64_le(desc, 8)?;
+        let pages = read_u64_le(desc, 24)?;
+        let limit = base.checked_add(pages.checked_mul(4096)?)?;
+        if base >= end || limit <= address {
+            continue;
+        }
+        if found.is_some()
+            || base > address
+            || limit < end
+            || !base.is_multiple_of(4096)
+            || read_u64_le(desc, 32)? & READ_PROTECT != 0
+        {
+            return None;
+        }
+        found = Some(read_u32_le(desc, 0)?);
+    }
+    found
+}
+
+/// Only the blob installed directly under EFI_DTB_TABLE_GUID can reside
+/// in boot-services data, and only during the boot-services lifetime.
+pub fn table_range_allowed(
+    map: &[u8],
+    stride: usize,
+    address: u64,
+    len: usize,
+    source: DiscoverySource,
+) -> bool {
+    const BOOT_SERVICES_DATA: u32 = 4;
+    const ACPI_RECLAIM: u32 = 9;
+    const ACPI_NVS: u32 = 10;
+    match table_memory_type(map, stride, address, len) {
+        Some(ACPI_RECLAIM | ACPI_NVS) => true,
+        Some(BOOT_SERVICES_DATA) => source == DiscoverySource::DeviceTree,
+        _ => false,
+    }
+}
+
+/// Read only the requested bytes. The loader owns the physical mapping. Host
+/// tests resolve the same references against ordinary byte slices.
+pub fn discover_acpi<'a>(
+    rsdp: u64,
+    read: impl Fn(u64, usize) -> Option<&'a [u8]>,
+) -> Result<PlatformResources, DiscoveryError> {
+    use DiscoveryError::{InvalidTableRange, Truncated, UnsupportedStructure};
+    let table = |addr| {
+        let header = read(addr, 36).ok_or(InvalidTableRange)?;
+        let len = read_u32_le(header, 4).ok_or(Truncated)? as usize;
+        if !(36..=1024 * 1024).contains(&len) {
+            return Err(UnsupportedStructure);
+        }
+        read(addr, len)
+            .filter(|bytes| bytes.len() == len)
+            .ok_or(InvalidTableRange)
+    };
+    let xsdt = table(parse_acpi_rsdp(read(rsdp, 36).ok_or(InvalidTableRange)?)?)?;
+    let (tag, len) = validate_acpi_sdt(xsdt)?;
+    let (entries, rest) = xsdt[36..len].as_chunks::<8>();
+    if &tag != b"XSDT" || entries.is_empty() || entries.len() > 256 || !rest.is_empty() {
+        return Err(UnsupportedStructure);
+    }
+    let mut resources = PlatformResources::default();
+    let mut seen = 0u8;
+    for entry in entries {
+        let addr = u64::from_le_bytes(*entry);
+        if addr == 0 {
+            return Err(InvalidTableRange);
+        }
+        let child = table(addr)?;
+        // SSDTs can repeat. Each essential resource has a single authority.
+        let bit = match &child[..4] {
+            b"SPCR" => 1,
+            b"APIC" => 2,
+            b"GTDT" => 4,
+            b"FACP" => 8,
+            _ => 0,
+        };
+        if seen & bit != 0 {
+            return Err(UnsupportedStructure);
+        }
+        seen |= bit;
+        apply_acpi_table(child, &mut resources)?;
+    }
+    if seen != 15 {
+        return Err(DiscoveryError::MissingEssentialResource);
+    }
+    Ok(resources)
+}
+
+pub fn discover_dtb<'a>(
+    address: u64,
+    read: impl Fn(u64, usize) -> Option<&'a [u8]>,
+) -> Result<PlatformResources, DiscoveryError> {
+    let hdr = read(address, 40).ok_or(DiscoveryError::InvalidTableRange)?;
+    if read_u32_be(hdr, 0) != Some(FDT_MAGIC) {
+        return Err(DiscoveryError::BadMagic);
+    }
+    let len = read_u32_be(hdr, 4).ok_or(DiscoveryError::Truncated)? as usize;
+    if !(40..=2 * 1024 * 1024).contains(&len) {
+        return Err(DiscoveryError::UnsupportedStructure);
+    }
+    parse_dtb(read(address, len).ok_or(DiscoveryError::InvalidTableRange)?)
+}
+
 /// Validate an ACPI 2.0 RSDP slice (36 bytes) and return the XSDT physical address.
 pub fn parse_acpi_rsdp(rsdp: &[u8]) -> Result<u64, DiscoveryError> {
     if rsdp.len() < 36 {
@@ -180,14 +295,11 @@ pub fn apply_acpi_table(table: &[u8], out: &mut PlatformResources) -> Result<(),
     match &tag {
         b"SPCR" => {
             // SPCR Interface Type sits at offset 36 (3 = ARM PL011); 64-bit GAS address at offset 44.
-            if let Some(&itype) = t.get(36) {
-                out.spcr_interface_type = itype;
+            if t.get(36) != Some(&3) || t.get(40) != Some(&0) {
+                return Err(DiscoveryError::UnsupportedStructure);
             }
-            if let Some(addr) = read_u64_le(t, 44)
-                && addr != 0
-            {
-                out.pl011_base = addr;
-            }
+            out.spcr_interface_type = 3;
+            out.pl011_base = read_u64_le(t, 44).ok_or(DiscoveryError::Truncated)?;
         }
         b"APIC" => {
             // MADT entries start at offset 44.
@@ -236,6 +348,9 @@ pub fn apply_acpi_table(table: &[u8], out: &mut PlatformResources) -> Result<(),
                     }
                     // Type 14 (0x0E): GIC Redistributor (GICR)
                     0x0E if elen >= 16 => {
+                        if read_u32_le(entry, 12).is_none_or(|len| len < 0x2_0000) {
+                            return Err(DiscoveryError::MissingEssentialResource);
+                        }
                         if let Some(gicr) = read_u64_le(entry, 4)
                             && gicr != 0
                         {
@@ -253,6 +368,7 @@ pub fn apply_acpi_table(table: &[u8], out: &mut PlatformResources) -> Result<(),
                             out.gic_its_base = its;
                         }
                     }
+                    0x0B | 0x0C | 0x0E => return Err(DiscoveryError::Truncated),
                     _ => {}
                 }
                 off += elen;
@@ -359,6 +475,14 @@ pub fn parse_dtb(dtb: &[u8]) -> Result<PlatformResources, DiscoveryError> {
     let mut node_interrupts: Option<&[u8]> = None;
     let mut node_method: Option<&[u8]> = None;
 
+    // G0 virt uses two address cells and two size cells. Never touch a
+    // register outside the range advertised by the device itself.
+    let window = |reg: &[u8], offset, required| {
+        let base = read_u64_be(reg, offset)?;
+        let len = read_u64_be(reg, offset + 8)?;
+        base.checked_add(len)?;
+        (len >= required).then_some(base)
+    };
     let finalize_node = |compat: Option<&[u8]>,
                          reg: Option<&[u8]>,
                          irqs: Option<&[u8]>,
@@ -369,23 +493,23 @@ pub fn parse_dtb(dtb: &[u8]) -> Result<PlatformResources, DiscoveryError> {
         };
         if compatible_contains(c, b"arm,pl011")
             && let Some(r) = reg
-            && let Some(base) = read_u64_be(r, 0)
+            && let Some(base) = window(r, 0, 0x1000)
             && res.pl011_base == 0
         {
             res.pl011_base = base;
         }
         if compatible_contains(c, b"arm,gic-v3")
             && let Some(r) = reg
-            && let Some(gicd) = read_u64_be(r, 0)
-            && let Some(gicr) = read_u64_be(r, 16)
+            && let Some(gicd) = window(r, 0, 0x1000)
+            && let Some(gicr) = window(r, 16, 0x2_0000)
         {
             res.gic_version = 3;
             res.gicd_base = gicd;
             res.gicr_base = gicr;
         } else if compatible_contains(c, b"arm,cortex-a15-gic")
             && let Some(r) = reg
-            && let Some(gicd) = read_u64_be(r, 0)
-            && let Some(gicc) = read_u64_be(r, 16)
+            && let Some(gicd) = window(r, 0, 0x1000)
+            && let Some(gicc) = window(r, 16, 0x1000)
             && res.gic_version == 0
         {
             res.gic_version = 2;

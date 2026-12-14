@@ -61,7 +61,14 @@ def signed(command, body, worker="worker"):
 
 class Landing(unittest.TestCase):
     def test_lab_terminals_require_exact_case_inventory(self):
-        for cases, size in ((simdev.CASES, 28), (fuzz.CASES, 18)):
+        self.assertEqual(len(set(fuzz.CASES[:18])), 18)
+        self.assertEqual(fuzz.CASES[18:], (
+            "efi-x86_64-4096-1", "efi-x86_64-4096-2",
+            "efi-aarch64-4096-1", "efi-aarch64-4096-2",
+            "efi-aarch64-16384-1", "efi-aarch64-16384-2",
+            "efi-divergence", "efi-reduced-divergence", "efi-missing", "efi-truncated", "efi-trailing",
+        ))
+        for cases, size in ((simdev.CASES, 28), (fuzz.CASES, 29)):
             self.assertEqual(len(set(cases)), size)
             rows = [dict(case=name, status="passed") for name in cases]
             self.assertEqual(lab_cases.reconcile(cases, rows)[0], 0)
@@ -1831,14 +1838,14 @@ class Landing(unittest.TestCase):
                 [loader, "handoff granule=4096 nx=1 smep=1 smap=1 x2apic=1 tsc_deadline=0 invtsc=0 "
                  "entropy_sources=2 acpi=1 transfer_wiped=1",
                  "mmu granule=4096 levels=4 wx=enforced smep=1 smap=1 guard=unmapped stack_mapped=1 "
-                 "handoff_mapped=1 bootinfo_bytes=296",
+                 "handoff_mapped=1 bootinfo_bytes=296 bootinfo_ro=1",
                  "trap bp_vector=3 bp_count=1 pf_vector=14 pf_count=1 pf_err=0 cr2_matched=1",
                  "timer source=x2apic_oneshot irqs=1 deferred_while_masked=1 tsc_monotonic=1", ready]),
             "aarch64": (
                 "frm03", "acpi-max", "fos-typ-hoi-acpi-gicv3-max", "virt,gic-version=3", "max",
                 [loader, "handoff el=1 granule=4096 desc=acpi pan=1 lse=1 gic=3 entropy_sources=2 transfer_wiped=1",
                  "mmu granule=4096 levels=3 pan=1 wx=enforced wxn=1 guard=unmapped pl011=9000000 "
-                 "gicd=8000000 gicr=80a0000 hvc=1",
+                 "gicd=8000000 gicr=80a0000 hvc=1 stack_mapped=1 handoff_mapped=1 bootinfo_bytes=296 bootinfo_ro=1",
                  "trap vectors_mapped=1 brk_ec=0x3c brk_count=1 abort_ec=0x25 abort_count=1 dfsc=7 far_matched=1",
                  "timer source=gicv3_generic_timer ppi=30 irqs=1 deferred_while_masked=1", ready]),
         }
@@ -1856,6 +1863,9 @@ class Landing(unittest.TestCase):
             rows[arch] = row
             log = "row=frame " + json.dumps(row)
             self.assertEqual(gate.frame_row(log, manifest, arch, 1), row)
+            for field in ("bootinfo_bytes=296", "bootinfo_ro=1", "stack_mapped=1", "handoff_mapped=1"):
+                with self.assertRaises(ValueError):
+                    gate.frame_row(log.replace(" " + field, ""), manifest, arch, 1)
             for partial in ("", log):
                 self.assertEqual(gate.frame_verdict(partial, 0, manifest, arch, "c" * 64), gate.MISSING)
             for bad, digest in ((log, "d" * 64), (log + "\n" + log, "c" * 64)):

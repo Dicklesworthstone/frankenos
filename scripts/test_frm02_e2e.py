@@ -355,6 +355,8 @@ def case_divergence(res: dict, arch: str, attempt: str, mode: str, required: tup
     lines = res["marker_lines"]
     if judged["stages_passed"] and not {"bootinfo_validated=1", "probe_signature=1"} <= set(lines[0].split(" ")):
         return "loader did not validate the signed BootInfo fixture"
+    if "mmu" in judged["stages_passed"] and "bootinfo_bytes=296" not in lines[2].split(" "):
+        return "expected all 296 BootInfo fixture bytes preserved at mmu"
     if mode == "pass":
         if judged["verdict"] != "passed":
             return f"{judged['error_code']} at line {judged['first_bad_line']}"
@@ -395,8 +397,9 @@ def reconcile(expected: tuple[str, ...], events: list[dict], run: str, tree: str
     passed = 0
     for step, ev in enumerate(events, 1):
         cid = ev["case"]
-        if ((ev["run"], ev["tree"], ev["step"]) != (run, tree, step) or counts[cid] != 1
-                or cid not in expected or not ev["attempt"].endswith("-" + run)):
+        if (type(ev.get("step")) is not int or (ev["run"], ev["tree"], ev["step"]) != (run, tree, step)
+                or counts[cid] != 1 or step > len(expected) or cid != expected[step - 1]
+                or not ev["attempt"].endswith("-" + run)):
             errors.append(f"unexpected event {step} for {cid}")
         elif ev["first_divergence"] is not None:
             errors.append(f"{cid}: {ev['first_divergence']}")
@@ -601,8 +604,6 @@ def main() -> int:
         markers: list[str] = res["marker_lines"]  # type: ignore[assignment]
         judged: dict[str, object] = res["judged"]  # type: ignore[assignment]
         div = case_divergence(res, "x86_64", attempt, mode, req_tokens)
-        if mode == "pass" and div is None and "bootinfo_bytes=296" not in markers[2].split(" "):
-            div = "expected all 296 BootInfo fixture bytes preserved at mmu"
         if cid == "fos-64e-721-clean-boot-rdrand" and div is None:
             clean_markers_for_corrupt_check = list(markers)
         events.append(

@@ -62,7 +62,7 @@ def stages(arch, machine, cpu):
         yield "handoff", ("granule=4096 nx=1 smep=1 smap=1 x2apic=1 tsc_deadline=[01] invtsc=[01] "
                           f"entropy_sources={entropy} acpi=1 transfer_wiped=1")
         yield "mmu", ("granule=4096 levels=4 wx=enforced smep=1 smap=1 guard=unmapped "
-                      "stack_mapped=1 handoff_mapped=1 bootinfo_bytes=296")
+                      "stack_mapped=1 handoff_mapped=1 bootinfo_bytes=296 bootinfo_ro=1")
         yield "trap", "bp_vector=3 bp_count=1 pf_vector=14 pf_count=1 pf_err=0 cr2_matched=1"
         yield "timer", "source=x2apic_oneshot irqs=1 deferred_while_masked=1 tsc_monotonic=1"
     else:
@@ -72,7 +72,8 @@ def stages(arch, machine, cpu):
         yield "handoff", (f"el=1 granule=4096 desc={desc} pan=1 lse=1 gic={gic} "
                           f"entropy_sources={entropy} transfer_wiped=1")
         yield "mmu", ("granule=4096 levels=3 pan=1 wx=enforced wxn=1 guard=unmapped "
-                      f"pl011=9000000 gicd=8000000 gicr={redistributor} hvc=1")
+                      f"pl011=9000000 gicd=8000000 gicr={redistributor} hvc=1 "
+                      "stack_mapped=1 handoff_mapped=1 bootinfo_bytes=296 bootinfo_ro=1")
         yield "trap", ("vectors_mapped=1 brk_ec=0x3c brk_count=1 abort_ec=0x25 "
                        "abort_count=1 dfsc=7 far_matched=1")
         yield "timer", f"source=gicv{gic}_generic_timer ppi=30 irqs=1 deferred_while_masked=1"

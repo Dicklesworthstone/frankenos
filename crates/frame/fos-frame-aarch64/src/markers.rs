@@ -4,14 +4,14 @@
 use core::fmt::{self, Write};
 
 pub struct MarkerBuf {
-    buf: [u8; 256],
+    buf: [u8; 320],
     len: usize,
 }
 
 impl MarkerBuf {
     pub const fn new() -> Self {
         Self {
-            buf: [0; 256],
+            buf: [0; 320],
             len: 0,
         }
     }

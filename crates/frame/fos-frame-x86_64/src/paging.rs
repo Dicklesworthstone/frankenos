@@ -105,8 +105,8 @@ pub const fn validate_leaf_pte(pte: u64) -> Result<(), PagingError> {
 /// across every single leaf descriptor (FOS-INV-11, plan §6.5):
 /// - All unsplit 2 MiB pages are `RW + NX` (non-global, `PTE.G == 0`).
 /// - Up to two 2 MiB windows covering `[text_start, text_end)`, `guard_vaddr`, and
-///   `rw_data_vaddr` are split into 4 KiB pages: `[text_start, text_end)` is `RO + X`,
-///   `guard_vaddr` is unmapped (`0`), and every other 4 KiB page is `RW + NX`.
+///   `boot_info` are split into 4 KiB pages. Text is RO + X, the guard is
+///   unmapped, BootInfo is RO + NX and every other 4 KiB page is RW + NX.
 #[repr(C, align(4096))]
 pub struct EarlyPageTables {
     pub pml4: PageTable,
@@ -120,6 +120,14 @@ impl EarlyPageTables {
     /// Check the complete byte span before loading CR3. Only follow links
     /// into our own contiguous bundle, never dereference a PTE as a pointer.
     pub fn maps_boot_data(&self, root: u64, start: u64, len: u64) -> bool {
+        self.maps_data(root, start, len, true)
+    }
+
+    pub fn maps_boot_info(&self, root: u64, page: u64) -> bool {
+        page.is_multiple_of(PAGE_SIZE_4K) && self.maps_data(root, page, PAGE_SIZE_4K, false)
+    }
+
+    fn maps_data(&self, root: u64, start: u64, len: u64, writable: bool) -> bool {
         let Some(end) = start.checked_add(len) else {
             return false;
         };
@@ -141,7 +149,7 @@ impl EarlyPageTables {
             let entry = self.pds[gb].entries[((addr >> 21) & 511) as usize];
             let flags = PTE_PRESENT | PTE_WRITABLE | PTE_NO_EXECUTE;
             if entry & PTE_HUGE != 0 {
-                if entry != (addr & ADDR_MASK_2M) | flags | PTE_HUGE {
+                if !writable || entry != (addr & ADDR_MASK_2M) | flags | PTE_HUGE {
                     return false;
                 }
                 addr = (addr & ADDR_MASK_2M) + PAGE_SIZE_2M;
@@ -154,7 +162,9 @@ impl EarlyPageTables {
             } else {
                 return false;
             };
-            if pt.entries[((addr >> 12) & 511) as usize] != addr | flags {
+            let leaf =
+                addr | PTE_PRESENT | PTE_NO_EXECUTE | if writable { PTE_WRITABLE } else { 0 };
+            if pt.entries[((addr >> 12) & 511) as usize] != leaf {
                 return false;
             }
             addr += PAGE_SIZE_4K;
@@ -173,7 +183,7 @@ impl EarlyPageTables {
     }
 
     /// Populate early identity tables for `0..4 GiB` with section-accurate W^X (`RO + X` for
-    /// `[text_start, text_end)`, unmapped `guard_vaddr`, `RW + NX` everywhere else) and verify
+    /// `[text_start, text_end)`, unmapped guard, RO + NX BootInfo, RW + NX elsewhere) and verify
     /// every leaf PTE against `validate_leaf_pte`.
     #[allow(clippy::too_many_arguments)]
     pub fn build_identity_4g(
@@ -185,10 +195,10 @@ impl EarlyPageTables {
         text_start: u64,
         text_end: u64,
         guard_vaddr: u64,
-        rw_data_vaddr: u64,
+        boot_info: u64,
     ) -> Result<(), PagingError> {
         if (guard_vaddr & (PAGE_SIZE_4K - 1)) != 0
-            || (rw_data_vaddr & (PAGE_SIZE_4K - 1)) != 0
+            || (boot_info & (PAGE_SIZE_4K - 1)) != 0
             || (text_start & (PAGE_SIZE_4K - 1)) != 0
             || (text_end & (PAGE_SIZE_4K - 1)) != 0
             || (pdpt_phys & 0xFFF) != 0
@@ -201,15 +211,16 @@ impl EarlyPageTables {
             return Err(PagingError::OutOfEarlyIdentityRange);
         }
         if (guard_vaddr >= text_start && guard_vaddr < text_end)
-            || (rw_data_vaddr >= text_start && rw_data_vaddr < text_end)
+            || (text_start..text_end).contains(&boot_info)
         {
             return Err(PagingError::WritableAndExecutable);
         }
-        const FOUR_GIB: u64 = 4 * 1024 * 1024 * 1024;
-        if guard_vaddr >= FOUR_GIB
-            || rw_data_vaddr >= FOUR_GIB
-            || text_start >= FOUR_GIB
-            || text_end > FOUR_GIB
+        // Splitting an MMIO block would also change the cache type of its neighbours.
+        const RAM_END: u64 = 3 << 30;
+        if guard_vaddr >= RAM_END
+            || boot_info >= RAM_END
+            || boot_info == guard_vaddr
+            || text_end > RAM_END
         {
             return Err(PagingError::OutOfEarlyIdentityRange);
         }
@@ -244,7 +255,7 @@ impl EarlyPageTables {
             }
         }
 
-        // Collect distinct (pdpt_i, pd_i) 2 MiB blocks covering guard, rw_data, and `[text_start, text_end)`.
+        // Collect distinct 2 MiB blocks covering guard, BootInfo and text.
         let mut split_slots: [(usize, usize); 2] = [(usize::MAX, usize::MAX); 2];
         let mut split_count = 0usize;
         let mut push_window = |vaddr: u64| -> Result<(), PagingError> {
@@ -265,7 +276,7 @@ impl EarlyPageTables {
             Ok(())
         };
         push_window(guard_vaddr)?;
-        push_window(rw_data_vaddr)?;
+        push_window(boot_info)?;
         let mut cur = text_start;
         while cur < text_end {
             push_window(cur)?;
@@ -279,6 +290,8 @@ impl EarlyPageTables {
                 if paddr == guard_vaddr {
                     // Explicitly unmapped guard page -> guaranteed hardware #PF on read/write.
                     *slot = 0;
+                } else if paddr == boot_info {
+                    *slot = make_leaf_4k(paddr, false, false, false)?;
                 } else if paddr >= text_start && paddr < text_end {
                     // Strictly Read-Only + Executable (`CR0.WP = 1`, `EFER.NXE = 1`).
                     *slot = make_leaf_4k(paddr, false, true, false)?;

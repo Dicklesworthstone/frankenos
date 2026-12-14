@@ -3,7 +3,8 @@
 #![forbid(unsafe_code)]
 
 use fos_frame_aarch64::discovery::{
-    DiscoveryError, FDT_MAGIC, PlatformResources, apply_acpi_table, parse_acpi_rsdp, parse_dtb,
+    DiscoveryError, DiscoverySource, FDT_MAGIC, PlatformResources, apply_acpi_table, discover_acpi,
+    discover_dtb, parse_acpi_rsdp, parse_dtb, table_range_allowed,
 };
 use fos_frame_aarch64::entropy::{EntropyError, condition_boot_entropy};
 use fos_frame_aarch64::features::{
@@ -178,6 +179,22 @@ fn fos_typ_acpi_and_dtb_discovery_agree_on_qemu_virt_essentials() {
     assert_eq!(dtb_res.gicr_base, 0x080A_0000);
     assert_eq!(dtb_res.timer_ppi, 30);
     assert!(dtb_res.psci_hvc);
+    for (base, span, minimum) in [
+        (0x0900_0000_u64, 0x1000_u64, 0x1000_u64),
+        (0x0800_0000, 0x1_0000, 0x1000),
+        (0x080A_0000, 0xF6_0000, 0x2_0000),
+    ] {
+        let size = dtb
+            .windows(16)
+            .position(|s| s[..8] == base.to_be_bytes() && s[8..] == span.to_be_bytes())
+            .unwrap()
+            + 8;
+        for invalid in [minimum - 1, u64::MAX] {
+            let mut short = dtb.clone();
+            short[size..size + 8].copy_from_slice(&invalid.to_be_bytes());
+            assert!(!parse_dtb(&short).unwrap().supports_early_mmio());
+        }
+    }
     let timer = dtb
         .windows(12)
         .position(|s| s == [0, 0, 0, 1, 0, 0, 0, 14, 0, 0, 15, 4])
@@ -225,6 +242,15 @@ fn fos_typ_acpi_and_dtb_discovery_agree_on_qemu_virt_essentials() {
     finalize_acpi_checksum(&mut spcr);
     apply_acpi_table(&spcr, &mut acpi_res).unwrap();
     assert_eq!(acpi_res.spcr_interface_type, 3);
+    for index in [36, 40] {
+        let mut wrong = spcr.clone();
+        wrong[index] = 1;
+        finalize_acpi_checksum(&mut wrong);
+        assert_eq!(
+            apply_acpi_table(&wrong, &mut PlatformResources::default()),
+            Err(DiscoveryError::UnsupportedStructure)
+        );
+    }
 
     let mut madt = vec![0u8; 44 + 24 + 16 + 16 + 16];
     let madt_len = madt.len() as u32;
@@ -239,6 +265,7 @@ fn fos_typ_acpi_and_dtb_discovery_agree_on_qemu_virt_essentials() {
     madt[68] = 0x0E;
     madt[69] = 16;
     madt[68 + 4..68 + 12].copy_from_slice(&0x080A_0000u64.to_le_bytes());
+    madt[68 + 12..68 + 16].copy_from_slice(&0xF6_0000_u32.to_le_bytes());
     // GIC ITS entry (type 0x0F, len 16, QEMU virt)
     madt[84] = 0x0F;
     madt[85] = 16;
@@ -249,6 +276,13 @@ fn fos_typ_acpi_and_dtb_discovery_agree_on_qemu_virt_essentials() {
     madt[100 + 8..100 + 16].copy_from_slice(&0x1FFF_0000u64.to_le_bytes());
     finalize_acpi_checksum(&mut madt);
     apply_acpi_table(&madt, &mut acpi_res).unwrap();
+    let mut short = madt.clone();
+    short[80..84].copy_from_slice(&0x1_ffff_u32.to_le_bytes());
+    finalize_acpi_checksum(&mut short);
+    assert_eq!(
+        apply_acpi_table(&short, &mut PlatformResources::default()),
+        Err(DiscoveryError::MissingEssentialResource)
+    );
     assert_eq!(acpi_res.gic_its_base, 0x0808_0000);
     assert_eq!(acpi_res.gic_msi_frame_base, 0x1FFF_0000);
 
@@ -283,9 +317,103 @@ fn fos_typ_acpi_and_dtb_discovery_agree_on_qemu_virt_essentials() {
     finalize_acpi_checksum(&mut fadt);
     apply_acpi_table(&fadt, &mut acpi_res).unwrap();
 
+    // The actual EFI path follows this chain. A valid checksum on the
+    // directory never authorizes an out-of-map or truncated child read.
+    gtdt[56..60].copy_from_slice(&30u32.to_le_bytes());
+    finalize_acpi_checksum(&mut gtdt);
+    let mut xsdt = [0u8; 76];
+    xsdt[..4].copy_from_slice(b"XSDT");
+    xsdt[4..8].copy_from_slice(&76u32.to_le_bytes());
+    for (i, addr) in [0x1000_u64, 0x2000, 0x3000, 0x4000, 0x5000]
+        .iter()
+        .enumerate()
+    {
+        xsdt[36 + i * 8..44 + i * 8].copy_from_slice(&addr.to_le_bytes());
+    }
+    finalize_acpi_checksum(&mut xsdt);
+    let resolve = |directory: &[u8], timer: &[u8]| {
+        discover_acpi(0x6000, |addr, size| {
+            let bytes = match addr {
+                0x6000 => &rsdp[..],
+                0x4100_0000 => directory,
+                0x1000 => &spcr,
+                0x2000 => &madt,
+                0x3000 => &mcfg,
+                0x4000 => timer,
+                0x5000 => &fadt,
+                _ => return None,
+            };
+            bytes.get(..size)
+        })
+    };
+    assert_eq!(resolve(&xsdt, &gtdt), Ok(acpi_res));
+    for short in [35, 36, gtdt.len() - 1] {
+        assert_eq!(
+            resolve(&xsdt, &gtdt[..short]),
+            Err(DiscoveryError::InvalidTableRange)
+        );
+    }
+    for foreign in [0, 0x7000, u64::MAX, 0x2000] {
+        let mut bad = xsdt;
+        bad[60..68].copy_from_slice(&foreign.to_le_bytes());
+        finalize_acpi_checksum(&mut bad);
+        let reason = if foreign == 0x2000 {
+            DiscoveryError::UnsupportedStructure
+        } else {
+            DiscoveryError::InvalidTableRange
+        };
+        assert_eq!(resolve(&bad, &gtdt), Err(reason));
+    }
+    let resolve_tree = |available: usize| {
+        discover_dtb(0x8000, |addr, size| {
+            (addr == 0x8000 && size <= available).then(|| &dtb[..size])
+        })
+    };
+    assert_eq!(resolve_tree(dtb.len()), Ok(dtb_res));
+    assert_eq!(
+        resolve_tree(dtb.len() - 1),
+        Err(DiscoveryError::InvalidTableRange)
+    );
+
     assert!(acpi_res.agrees_on_essentials(dtb_res));
     assert!(acpi_res.supports_early_mmio());
     assert!(dtb_res.supports_early_mmio());
+    // Stride includes padding. The next descriptor is adjacent but cannot
+    // supply the last byte of a table owned by the first one.
+    let mut map = [0_u8; 96];
+    for (idx, record) in map.as_chunks_mut::<48>().0.iter_mut().enumerate() {
+        record[0] = 9 + idx as u8;
+        record[8..16].copy_from_slice(&(0x1000 + idx as u64 * 4096).to_le_bytes());
+        record[24] = 1;
+    }
+    let acpi = DiscoverySource::Acpi;
+    let tree = DiscoverySource::DeviceTree;
+    assert!(table_range_allowed(&map, 48, 0x1fdc, 36, acpi));
+    assert!(table_range_allowed(&map, 48, 0x2000, 4096, acpi));
+    let mut installed = map;
+    installed[0] = 4;
+    assert!(table_range_allowed(&installed, 48, 0x1000, 4096, tree));
+    assert!(!table_range_allowed(&installed, 48, 0x1000, 4096, acpi));
+    assert!(!table_range_allowed(&installed, 48, 0x1000, 4097, tree));
+    for (addr, len) in [
+        (0, 1),
+        (0x1000, 0),
+        (0xfff, 2),
+        (0x1fdc, 37),
+        (0x3000, 1),
+        (u64::MAX, 1),
+    ] {
+        assert!(!table_range_allowed(&map, 48, addr, len, acpi));
+    }
+    for stride in [0, 32, 47, 96 + 8] {
+        assert!(!table_range_allowed(&map, stride, 0x1000, 36, acpi));
+    }
+    for (offset, byte) in [(0, 7), (0, 11), (33, 0x20), (31, 255), (48 + 9, 0x10)] {
+        let mut bad = map;
+        bad[offset] = byte;
+        assert!(!table_range_allowed(&bad, 48, 0x1000, 36, acpi));
+        assert!(!table_range_allowed(&bad, 48, 0x1000, 36, tree));
+    }
     for bad in [
         PlatformResources {
             psci_hvc: false,
@@ -389,6 +517,7 @@ fn fos_hoi_mmu_wx_esr_decoding_entropy_and_markers() {
     let text_end = 0x4420_4000;
     let guard = 0x4420_5000;
     let rw_pg = 0x4420_6000;
+    let info = 0x4420_8000;
     tables
         .build_virt_early(
             0x4100_1000,
@@ -397,7 +526,7 @@ fn fos_hoi_mmu_wx_esr_decoding_entropy_and_markers() {
             text_start,
             text_end,
             guard,
-            rw_pg,
+            info,
         )
         .unwrap();
     let text_i = ((text_start >> 12) & 0x1FF) as usize;
@@ -409,6 +538,40 @@ fn fos_hoi_mmu_wx_esr_decoding_entropy_and_markers() {
     assert_eq!(validate_el1_leaf(tables.l3_a.entries[rw_i]), Ok(()));
     assert_ne!(tables.l3_a.entries[rw_i] & DESC_PXN, 0);
     let root = 0x4100_0000;
+    assert!(tables.maps_boot_info(root, info));
+    assert!(tables.maps_boot_data(root, rw_pg, 4097));
+    assert!(tables.maps_boot_data(root, info - 1, 1));
+    assert!(tables.maps_boot_data(root, info + 4096, 1));
+    assert!(tables.maps_boot_data(root, 0x441f_ffff, 2));
+    for (addr, len) in [
+        (info - 1, 2),
+        (guard - 1, 2),
+        (text_start, 1),
+        (rw_pg, 0),
+        (0x3fff_ffff, 2),
+        (0x7fff_ffff, 2),
+        (u64::MAX, 1),
+    ] {
+        assert!(!tables.maps_boot_data(root, addr, len));
+    }
+    for bad in [info + 1, guard, text_start, rw_pg, 0x4000_0000, 0x8000_0000] {
+        assert!(!tables.maps_boot_info(root, bad));
+    }
+    let info_i = ((info >> 12) & 511) as usize;
+    let original = tables.l3_a.entries[info_i];
+    for bit in [
+        DESC_VALID,
+        DESC_PXN,
+        DESC_UXN,
+        DESC_AP_RO_EL1,
+        DESC_AP_USER,
+        4096,
+    ] {
+        tables.l3_a.entries[info_i] = original ^ bit;
+        assert!(!tables.maps_boot_info(root, info));
+    }
+    tables.l3_a.entries[info_i] = original;
+    assert!(!tables.maps_boot_info(root + 4096, info));
     assert!(tables.maps_vectors(root, text_start + 2048));
     for bad in [guard, rw_pg, text_start + 4, text_start + PAGE_SIZE_1G] {
         assert!(!tables.maps_vectors(root, bad));
@@ -441,8 +604,24 @@ fn fos_hoi_mmu_wx_esr_decoding_entropy_and_markers() {
         )
         .unwrap();
     assert!(tables.maps_vectors(root, 0x441F_F800));
+    assert!(tables.maps_boot_info(root, 0x4420_6000));
     tables.l2_ram.entries[0x20] = 0;
     assert!(!tables.maps_vectors(root, 0x441F_F800));
+    for bad in [guard, 0x8000_0000, u64::MAX, text_start] {
+        assert!(
+            tables
+                .build_virt_early(
+                    0x4100_1000,
+                    0x4100_2000,
+                    0x4100_3000,
+                    text_start,
+                    text_end,
+                    guard,
+                    bad,
+                )
+                .is_err()
+        );
+    }
     // Overlapping `.text` and `guard_vaddr` MUST fail closed!
     assert_eq!(
         tables.build_virt_early(

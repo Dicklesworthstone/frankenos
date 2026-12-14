@@ -10,7 +10,7 @@ use fos_frame_x86_64::idt::{
 };
 use fos_frame_x86_64::markers::{format_marker, is_valid_attempt};
 use fos_frame_x86_64::paging::{
-    EarlyPageTables, PAGE_SIZE_4K, PTE_GLOBAL, PTE_NO_EXECUTE, PTE_PRESENT, PTE_WRITABLE,
+    EarlyPageTables, PAGE_SIZE_4K, PTE_GLOBAL, PTE_NO_EXECUTE, PTE_PRESENT, PTE_USER, PTE_WRITABLE,
     PagingError, is_canonical_48, make_leaf_4k, split_vaddr, validate_leaf_pte,
 };
 
@@ -163,6 +163,7 @@ fn fos_64e_paging_wx_non_global_canonicality_and_guard_page_unmap() {
     let text_end = 0x0620_4000;
     let guard_vaddr = 0x0620_5000;
     let rw_vaddr = 0x0620_6000;
+    let info = 0x0620_8000;
     tables
         .build_identity_4g(
             0x0010_0000,
@@ -172,7 +173,7 @@ fn fos_64e_paging_wx_non_global_canonicality_and_guard_page_unmap() {
             text_start,
             text_end,
             guard_vaddr,
-            rw_vaddr,
+            info,
         )
         .unwrap();
     let (_, _, _, text_idx) = split_vaddr(text_start).unwrap();
@@ -185,6 +186,35 @@ fn fos_64e_paging_wx_non_global_canonicality_and_guard_page_unmap() {
     assert_eq!(validate_leaf_pte(tables.pt_a.entries[rw_idx]), Ok(()));
     assert_ne!(tables.pt_a.entries[rw_idx] & PTE_NO_EXECUTE, 0);
     let root = 0x000f_f000;
+    let idx = split_vaddr(info).unwrap().3;
+    assert!(tables.maps_boot_info(root, info));
+    assert!(!tables.maps_boot_data(root, info - 1, 2));
+    assert!(tables.maps_boot_data(root, info - 1, 1));
+    assert!(tables.maps_boot_data(root, info + PAGE_SIZE_4K, 1));
+    for addr in [
+        info + 1,
+        guard_vaddr,
+        text_start,
+        rw_vaddr,
+        0x2000_0000,
+        3 << 30,
+    ] {
+        assert!(!tables.maps_boot_info(root, addr));
+    }
+    let original = tables.pt_a.entries[idx];
+    for bit in [
+        PTE_PRESENT,
+        PTE_NO_EXECUTE,
+        PTE_WRITABLE,
+        PTE_USER,
+        PTE_GLOBAL,
+        PAGE_SIZE_4K,
+    ] {
+        tables.pt_a.entries[idx] = original ^ bit;
+        assert!(!tables.maps_boot_info(root, info));
+    }
+    tables.pt_a.entries[idx] = original;
+    assert!(!tables.maps_boot_info(root + PAGE_SIZE_4K, info));
     assert!(tables.maps_boot_data(root, rw_vaddr, 4097));
     assert!(tables.maps_boot_data(root, 0x3fff_ffff, 2));
     assert!(tables.maps_boot_data(root, guard_vaddr - 1, 1));
@@ -214,6 +244,23 @@ fn fos_64e_paging_wx_non_global_canonicality_and_guard_page_unmap() {
         .unwrap();
     assert!(tables.maps_boot_data(root, 0x061f_d000, 4096));
     assert!(!tables.maps_boot_data(root, 0x061f_d000, 4097));
+    assert!(tables.maps_boot_info(root, 0x0620_6000));
+    for bad in [guard_vaddr, 3 << 30, u64::MAX, text_start] {
+        assert!(
+            tables
+                .build_identity_4g(
+                    0x0010_0000,
+                    [0x0010_1000, 0x0010_2000, 0x0010_3000, 0x0010_4000],
+                    0x0010_5000,
+                    0x0010_6000,
+                    text_start,
+                    text_end,
+                    guard_vaddr,
+                    bad,
+                )
+                .is_err()
+        );
+    }
     // Overlapping `.text` and `guard_vaddr` MUST fail closed!
     assert_eq!(
         tables.build_identity_4g(

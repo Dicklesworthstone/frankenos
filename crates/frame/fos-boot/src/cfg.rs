@@ -5,6 +5,7 @@ pub const DEFAULT_ATTEMPT_X86: &str = "frm02-g0";
 pub const DEFAULT_ATTEMPT_ARM: &str = "frm03-g0";
 pub const MAX_ATTEMPT_LEN: usize = 64;
 pub const MAX_CFG_BYTES: usize = 512;
+pub const PE_HEADER_BYTES: usize = 4096;
 
 /// Parsed early-boot configuration loaded from `\EFI\FOS\BOOT.CFG` on the ESP.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +55,15 @@ impl BootCfg {
 
     pub fn attempt(&self) -> &str {
         core::str::from_utf8(&self.attempt_buf[..self.attempt_len]).unwrap_or("invalid")
+    }
+
+    /// Check after parsing to retain the attempt ID for a typed refusal.
+    /// Arm checks the request against its actual CPU features during handoff.
+    pub fn check_granule(&self, is_aarch64: bool) -> Result<(), BootCfgError> {
+        if !is_aarch64 && self.requested_granule != 4096 {
+            return Err(BootCfgError::InvalidGranule);
+        }
+        Ok(())
     }
 
     /// Parse key=value lines from `\EFI\FOS\BOOT.CFG` fail-closed.
@@ -180,14 +190,15 @@ fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
 /// Fails closed (`None`) if:
 /// - the DOS/PE signatures or bounds are invalid,
 /// - any section is simultaneously writable and executable (W^X violation),
-/// - any writable section overlaps the executable page range, or
+/// - the executable pages are disjoint, unordered, overlap headers or share
+///   a page with a non-executable section, or
 /// - no non-empty executable section exists.
 pub fn parse_pe_exec_range(image_hdr: &[u8]) -> Option<PeTextRange> {
     if image_hdr.len() < 0x40 || &image_hdr[0..2] != b"MZ" {
         return None;
     }
     let pe_off = read_u32_le(image_hdr, 0x3C)? as usize;
-    if image_hdr.get(pe_off..pe_off + 4)? != b"PE\0\0" {
+    if pe_off < 0x40 || image_hdr.get(pe_off..pe_off.checked_add(4)?)? != b"PE\0\0" {
         return None;
     }
     let num_sections = usize::from(read_u16_le(image_hdr, pe_off + 6)?);
@@ -197,7 +208,7 @@ pub fn parse_pe_exec_range(image_hdr: &[u8]) -> Option<PeTextRange> {
     }
     let sec_off = pe_off.checked_add(24)?.checked_add(opt_hdr_size)?;
     let sec_bytes_end = sec_off.checked_add(num_sections.checked_mul(40)?)?;
-    if sec_bytes_end > image_hdr.len() {
+    if sec_bytes_end > image_hdr.len() || sec_bytes_end > PE_HEADER_BYTES {
         return None;
     }
 
@@ -216,35 +227,38 @@ pub fn parse_pe_exec_range(image_hdr: &[u8]) -> Option<PeTextRange> {
         }
         let span = vsz.max(rsz);
         if is_exec && span > 0 {
-            let p_start = rva & !0xFFF;
             let p_end = rva.checked_add(span)?.checked_add(0xFFF)? & !0xFFF;
-            if p_start < exec_start {
-                exec_start = p_start;
+            // Frame maps exactly one interval RX. Never grant execution to
+            // a gap between sections, the header, or a partial leading page.
+            if rva < PE_HEADER_BYTES as u64
+                || !rva.is_multiple_of(4096)
+                || p_end > 1 << 32
+                || (exec_end != 0 && rva != exec_end)
+            {
+                return None;
             }
-            if p_end > exec_end {
-                exec_end = p_end;
-            }
+            exec_start = exec_start.min(rva);
+            exec_end = p_end;
         }
     }
     if exec_start >= exec_end {
         return None;
     }
 
-    // Second pass: fail closed if ANY writable section shares a 4 KiB page with [exec_start, exec_end).
+    // A non-executable section must stay NX even if it is read-only.
     for i in 0..num_sections {
         let base = sec_off + i * 40;
         let vsz = u64::from(read_u32_le(image_hdr, base + 8)?);
         let rva = u64::from(read_u32_le(image_hdr, base + 12)?);
         let rsz = u64::from(read_u32_le(image_hdr, base + 16)?);
         let chars = read_u32_le(image_hdr, base + 36)?;
-        let is_write = (chars & IMAGE_SCN_MEM_WRITE) != 0;
         let span = vsz.max(rsz);
-        if is_write && span > 0 {
-            let w_start = rva & !0xFFF;
-            let w_end = rva.checked_add(span)?.checked_add(0xFFF)? & !0xFFF;
-            if w_start < exec_end && w_end > exec_start {
-                return None;
-            }
+        if chars & IMAGE_SCN_MEM_EXECUTE == 0
+            && span != 0
+            && rva < exec_end
+            && rva.checked_add(span)? > exec_start
+        {
+            return None;
         }
     }
 
@@ -284,6 +298,14 @@ mod tests {
         let parsed = BootCfg::parse(valid, false).unwrap();
         assert_eq!(parsed.attempt(), "frm02-clean-1");
         assert_eq!(parsed.requested_granule, 4096);
+        assert_eq!(parsed.check_granule(false), Ok(()));
+        let unsupported = BootCfg::parse(b"attempt=x86-16k\ngranule=16384", false).unwrap();
+        assert_eq!(unsupported.attempt(), "x86-16k");
+        assert_eq!(
+            unsupported.check_granule(false),
+            Err(BootCfgError::InvalidGranule)
+        );
+        assert_eq!(unsupported.check_granule(true), Ok(()));
         assert!(parsed.disable_hw_rng);
         assert!(!parsed.disable_fw_rng);
         assert!(parsed.probe_firmware);
@@ -363,6 +385,10 @@ mod tests {
 
     #[test]
     fn parses_pe_exec_range_and_rejects_wx_or_overlapping_sections() {
+        assert_eq!(
+            crate::json_path("path/é\"\\\n\t\0"),
+            r#"path/é\"\\\u000a\u0009\u0000"#
+        );
         let clean = synthetic_pe(&[
             (0x1000, 0x67D4, 0x6000_0020), // .text (RX)
             (0x8000, 0x0BCE, 0x4000_0040), // .rdata (RO)
@@ -383,6 +409,29 @@ mod tests {
         // Writable section sharing a 4 KiB page with executable section MUST fail closed!
         let overlap = synthetic_pe(&[(0x1000, 0x1200, 0x6000_0020), (0x2800, 0x0400, 0xC000_0040)]);
         assert_eq!(parse_pe_exec_range(&overlap), None);
+
+        let rx = 0x6000_0020;
+        let ro = 0x4000_0040;
+        let joined = synthetic_pe(&[(0x1000, 0x830, rx), (0x2000, 0x1000, rx)]);
+        assert_eq!(
+            parse_pe_exec_range(&joined),
+            Some(PeTextRange {
+                start_rva: 0x1000,
+                end_rva: 0x3000,
+            })
+        );
+        for sections in [
+            &[(0, 4096, rx)][..],
+            &[(0x1001, 4095, rx)],
+            &[(0x1000, 4096, rx), (0x3000, 4096, rx)],
+            &[(0x1000, 4096, rx), (0x2000, 4096, ro), (0x3000, 4096, rx)],
+            &[(0x1000, 1, rx), (0x1fff, 1, ro)],
+            &[(0x2000, 4096, rx), (0x1000, 4096, rx)],
+            &[(0x1000, 4097, rx), (0x2000, 4096, rx)],
+            &[(0xffff_f000, 4097, rx)],
+        ] {
+            assert_eq!(parse_pe_exec_range(&synthetic_pe(sections)), None);
+        }
 
         // Non-PE header rejected cleanly.
         assert_eq!(parse_pe_exec_range(b"not a pe"), None);

@@ -109,7 +109,7 @@ pub const fn validate_el1_leaf(desc: u64) -> Result<(), MmuError> {
 /// - L1[1] (`0x4000_0000..0x8000_0000`): L2 table of 512 × 2 MiB Normal WBWA blocks, all `RW + UXN + PXN`.
 /// - Up to two 2 MiB blocks covering `[text_start, text_end)` and `guard_vaddr` are split into
 ///   4 KiB L3 pages: `[text_start, text_end)` mapped strictly `RO + X + UXN` (`PXN = 0`),
-///   `guard_vaddr` unmapped (`0`), and all other pages strictly `RW + UXN + PXN`.
+///   `guard_vaddr` unmapped, BootInfo RO + UXN + PXN, other pages RW + UXN + PXN.
 #[repr(C, align(4096))]
 pub struct EarlyArmTables {
     pub l1: TranslationTable,
@@ -119,27 +119,31 @@ pub struct EarlyArmTables {
 }
 
 impl EarlyArmTables {
-    /// Walk only known links in the contiguous early table bundle. A 2 KiB
-    /// aligned VBAR spans exactly one 4 KiB leaf, including the upper half.
-    pub fn maps_vectors(&self, root: u64, vbar: u64) -> bool {
-        if !crate::vectors::is_valid_vbar_el1(vbar)
-            || !(PAGE_SIZE_1G..2 * PAGE_SIZE_1G).contains(&vbar)
-            || root & !ADDR_MASK_4K != 0
-        {
-            return false;
+    /// Follow only known links in this bundle. Never dereference a descriptor.
+    fn ram_entry(&self, root: u64, addr: u64) -> Option<(u64, u64)> {
+        if !(PAGE_SIZE_1G..2 * PAGE_SIZE_1G).contains(&addr) || root & !ADDR_MASK_4K != 0 {
+            return None;
         }
         let link = |offset: usize| (root + offset as u64) | DESC_VALID | DESC_TABLE_OR_PAGE;
         if self.l1.entries[1] != link(core::mem::offset_of!(Self, l2_ram)) {
-            return false;
+            return None;
         }
-        let entry = self.l2_ram.entries[((vbar >> 21) & 511) as usize];
+        let entry = self.l2_ram.entries[((addr >> 21) & 511) as usize];
+        if entry & DESC_TABLE_OR_PAGE == 0 {
+            return Some((entry, PAGE_SIZE_2M));
+        }
         let table = if entry == link(core::mem::offset_of!(Self, l3_a)) {
             &self.l3_a
         } else if entry == link(core::mem::offset_of!(Self, l3_b)) {
             &self.l3_b
         } else {
-            return false;
+            return None;
         };
+        Some((table.entries[((addr >> 12) & 511) as usize], PAGE_SIZE_4K))
+    }
+
+    /// An aligned 2 KiB VBAR fits in a single 4 KiB leaf.
+    pub fn maps_vectors(&self, root: u64, vbar: u64) -> bool {
         let expected = (vbar & ADDR_MASK_4K)
             | DESC_VALID
             | DESC_TABLE_OR_PAGE
@@ -148,7 +152,55 @@ impl EarlyArmTables {
             | DESC_ATTR_NORMAL
             | DESC_SH_INNER
             | DESC_AP_RO_EL1;
-        table.entries[((vbar >> 12) & 511) as usize] == expected
+        crate::vectors::is_valid_vbar_el1(vbar)
+            && self.ram_entry(root, vbar) == Some((expected, PAGE_SIZE_4K))
+    }
+
+    pub fn maps_boot_info(&self, root: u64, page: u64) -> bool {
+        let flags = DESC_VALID
+            | DESC_TABLE_OR_PAGE
+            | DESC_AF
+            | DESC_UXN
+            | DESC_PXN
+            | DESC_ATTR_NORMAL
+            | DESC_SH_INNER
+            | DESC_AP_RO_EL1
+            | DESC_NG;
+        page.is_multiple_of(PAGE_SIZE_4K)
+            && self.ram_entry(root, page) == Some((page | flags, PAGE_SIZE_4K))
+    }
+
+    /// Verify every page or block of a writable, non-executable EL1 data span.
+    pub fn maps_boot_data(&self, root: u64, start: u64, len: u64) -> bool {
+        let Some(end) = start.checked_add(len) else {
+            return false;
+        };
+        if len == 0 || end > 2 * PAGE_SIZE_1G {
+            return false;
+        }
+        let mut addr = start;
+        while addr < end {
+            let Some((entry, size)) = self.ram_entry(root, addr) else {
+                return false;
+            };
+            let base = addr & !(size - 1);
+            let mut expected = base
+                | DESC_VALID
+                | DESC_AF
+                | DESC_ATTR_NORMAL
+                | DESC_SH_INNER
+                | DESC_UXN
+                | DESC_PXN
+                | DESC_AP_RW_EL1;
+            if size == PAGE_SIZE_4K {
+                expected |= DESC_TABLE_OR_PAGE;
+            }
+            if entry != expected {
+                return false;
+            }
+            addr = base + size;
+        }
+        true
     }
 
     pub const fn empty() -> Self {
@@ -169,10 +221,10 @@ impl EarlyArmTables {
         text_start: u64,
         text_end: u64,
         guard_vaddr: u64,
-        rw_data_vaddr: u64,
+        boot_info: u64,
     ) -> Result<(), MmuError> {
         if (guard_vaddr & 0xFFF) != 0
-            || (rw_data_vaddr & 0xFFF) != 0
+            || (boot_info & 0xFFF) != 0
             || (text_start & 0xFFF) != 0
             || (text_end & 0xFFF) != 0
             || (l2_ram_phys & 0xFFF) != 0
@@ -184,9 +236,9 @@ impl EarlyArmTables {
         if text_start >= text_end {
             return Err(MmuError::OutOfEarlyRange);
         }
-        // Fail closed if executable `.text` overlaps `guard_vaddr` or `rw_data_vaddr`.
+        // Text, guard and the protected copy must be distinct.
         if (guard_vaddr >= text_start && guard_vaddr < text_end)
-            || (rw_data_vaddr >= text_start && rw_data_vaddr < text_end)
+            || (text_start..text_end).contains(&boot_info)
         {
             return Err(MmuError::WritableAndExecutable);
         }
@@ -194,7 +246,8 @@ impl EarlyArmTables {
         let ram_lo = PAGE_SIZE_1G;
         let ram_hi = 2 * PAGE_SIZE_1G;
         if !(ram_lo..ram_hi).contains(&guard_vaddr)
-            || !(ram_lo..ram_hi).contains(&rw_data_vaddr)
+            || !(ram_lo..ram_hi).contains(&boot_info)
+            || boot_info == guard_vaddr
             || !(ram_lo..ram_hi).contains(&text_start)
             || text_end > ram_hi
         {
@@ -225,7 +278,7 @@ impl EarlyArmTables {
                 | DESC_UXN;
         }
 
-        // Collect the distinct 2 MiB L2 blocks needed for `guard_vaddr`, `rw_data_vaddr`, and `[text_start, text_end)`.
+        // Collect the distinct 2 MiB blocks for guard, BootInfo and text.
         let mut split_l2 = [usize::MAX; 2];
         let mut split_count = 0usize;
         let mut push_l2 = |vaddr: u64| -> Result<(), MmuError> {
@@ -243,7 +296,7 @@ impl EarlyArmTables {
             Ok(())
         };
         push_l2(guard_vaddr)?;
-        push_l2(rw_data_vaddr)?;
+        push_l2(boot_info)?;
         let mut cur = text_start;
         while cur < text_end {
             push_l2(cur)?;
@@ -260,10 +313,11 @@ impl EarlyArmTables {
                 } else if paddr >= text_start && paddr < text_end {
                     // Strictly Read-Only + Executable + UXN (`SCTLR_EL1.WXN = 1` safe!).
                     *slot = make_el1_page_4k(paddr, false, true, false, false)?;
+                } else if paddr == boot_info {
+                    *slot = make_el1_page_4k(paddr, false, false, false, true)?;
                 } else {
-                    let non_global = paddr == rw_data_vaddr;
                     // Strictly Read-Write + PXN + UXN (non-executable).
-                    *slot = make_el1_page_4k(paddr, true, false, false, non_global)?;
+                    *slot = make_el1_page_4k(paddr, true, false, false, false)?;
                 }
             }
             Ok(())

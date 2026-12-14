@@ -13,14 +13,15 @@ Honest C5 verdicts:
   - `--lane readiness-fixtures` (default): runs all positive & negative controls plus
     real host QEMU version probes, explicitly recording `qualifies_native_qemu_boot: false`.
   - `--lane full-native` also boots both supplied raw ESP images under QEMU.
-    Missing guests exit 2. A paired marker pass covers these images only.
+    Missing guests or a missing stall control exit 2. A pass covers these images only.
 
 Run with Python 3 from the repository root. Use a fresh output path per attempt.
   python3 -IB scripts/test_lab06_e2e.py --unit -v
   python3 -IB scripts/test_lab06_e2e.py --events "$BIG_SCRATCH/lab06-01.jsonl"
   python3 -IB scripts/test_lab06_e2e.py --lane full-native \
-      --x86_64 x86.img x86-attempt --aarch64 arm.img arm-attempt
-Add --stall-x86_64 stall.img stall-attempt to exercise the LAB.06 deadline
+      --x86_64 x86.img x86-attempt --aarch64 arm.img arm-attempt \
+      --stall-x86_64 stall.img stall-attempt
+The third image exercises the LAB.06 deadline
 against an ESP built with the separate fos-boot --features lab-stall binary.
 Use the attempt IDs embedded in the images. The summary reports guest verdicts
 and image and firmware digests separately from the fixture event stream.
@@ -97,12 +98,10 @@ def sha256_bytes(data: bytes) -> str:
 
 def source_tree() -> str:
     tree = os.environ.get("FOS_SOURCE_TREE", "")
-    if re.fullmatch("[a-f0-9]{40}", tree):
-        return tree
     paths = ["scripts/" + name for name in ("check_lab06.py", "test_lab06_e2e.py",
                                            "lab_cases.py", "oracle_readiness.py")]
     if not (ROOT / ".git").exists():
-        return "unbound"
+        return tree if re.fullmatch("[a-f0-9]{40}", tree) else "unbound"
     tree = subprocess.check_output(["git", "write-tree"], cwd=ROOT, text=True, timeout=30).strip()
     matches = subprocess.run(["git", "diff", "--quiet", tree, "--", *paths], cwd=ROOT, timeout=30)
     return tree if matches.returncode == 0 else "unbound"
@@ -139,9 +138,11 @@ def reconcile_events(
                     embedding="HostQemuFirmwareProbe" if args[0] == "qemu-smoke" else "Simulated",
                     replay_cmd=f"python3 -IB scripts/check_lab06.py {' '.join(args)}",
                     attempt="attempt-1", expected=expected, first_divergence=None, leaked_canary=False)
-        if (seen[case] != 1 or check_fields(meta, row)
+        if (seen[case] != 1 or row.keys() != meta.keys() | {"elapsed_ms", "observed"}
+                or check_fields(meta, row)
                 or type(row.get("elapsed_ms")) is not int or row["elapsed_ms"] < 0
                 or not isinstance(row.get("observed"), dict)
+                or row["observed"].keys() != expected.keys()
                 or check_fields(expected, row["observed"])):
             failed.append(case)
         else:
@@ -230,15 +231,24 @@ def expected_fields(args: list[str], code: int) -> dict[str, object]:
     return dict(boot, arch=arch, attempt="boot-verdict-001", error_code=error)
 
 
-def validate_native(result: dict, arch: str, attempt: str) -> None:
-    if (result.get("qualifies_native_qemu_boot") is not True
-            or result.get("evidence_class") != "Native" or result.get("attempt") != attempt
-            or result.get("arch") != arch or type(result.get("qemu_returncode")) is not int
-            or result["qemu_returncode"] != 0
+def validate_native(result: dict, arch: str, attempt: str, *, stall: bool = False) -> None:
+    if (result.get("evidence_class") != "Native" or result.get("attempt") != attempt
+            or result.get("arch") != arch or type(result.get("exit_code")) is not int
             or not all(isinstance(result.get(key), str) and re.fullmatch("[a-f0-9]{64}", result[key])
                        and result[key] != "0" * 64
                        for key in ("image_sha256", "firmware_sha256"))):
         raise Invalid("unbound native observation")
+    if stall:
+        if (result.get("qualifies_native_qemu_boot") is not False or "qemu_returncode" in result
+                or result["exit_code"] != 1 or result.get("verdict") != "failed"
+                or result.get("error_code") != "GuestTimeoutHang" or result.get("stall_observed") is not True
+                or result.get("stages_passed") != ["loader"]):
+            raise Invalid("expected an observed loader stall")
+    elif (result.get("qualifies_native_qemu_boot") is not True or result["exit_code"] != 0
+          or result.get("verdict") != "passed" or result.get("error_code") is not None
+          or type(result.get("qemu_returncode")) is not int or result["qemu_returncode"] != 0
+          or result.get("stages_passed") != list(lab06.REQUIRED_STAGES)):
+        raise Invalid("incomplete native boot")
 
 
 def native_boots(guests: dict[str, list[str] | None]) -> dict[str, object]:
@@ -336,6 +346,8 @@ def run_e2e(events_path: Path | None, lane: str, guests: dict[str, list[str] | N
             fh.write(json.dumps(ev, sort_keys=True) + "\n")
     with out_events.open("rb") as fh:
         saved = [decode(line) for line in fh]
+    if json.dumps(saved, sort_keys=True) != json.dumps(events, sort_keys=True):
+        raise Invalid("event log differs from child observations")
     reconciliation = reconcile_events(saved, run_id, tree, lane == "qemu-smoke" and not smoke_missing_prereq)
 
     missing_lanes: list[str] = []
@@ -345,13 +357,23 @@ def run_e2e(events_path: Path | None, lane: str, guests: dict[str, list[str] | N
     if native and guests.get("stall"):
         image, attempt_id = guests["stall"]
         stall = lab06.run_qemu_boot_attempt("x86_64", attempt_id, image, timeout_sec=10)
-        stall_caught = (stall.get("evidence_class") == "Native" and stall.get("exit_code") == 1
-                        and stall.get("verdict") == "failed" and stall.get("stall_observed") is True
-                        and stall.get("error_code") == "GuestTimeoutHang")
         if stall.get("exit_code") == 2:
             missing_lanes.append("stall_after_loader")
+        else:
+            baseline = native["per_arch"]["x86_64"]
+            try:
+                validate_native(stall, "x86_64", attempt_id, stall=True)
+                stall_caught = (baseline["verdict"] != "passed" or (
+                    baseline["attempt"] != attempt_id and baseline["image_sha256"] != stall["image_sha256"]
+                    and baseline["firmware_sha256"] == stall["firmware_sha256"]))
+            except Invalid:
+                stall_caught = False
+    elif native and not native["unrun"]:
+        missing_lanes.append("stall_after_loader")
     if native and native["unrun"]:
         missing_lanes.append("native_qemu_guest_boot")
+    if native and not native["unrun"] and (tree == "unbound" or source_tree() != tree):
+        missing_lanes.append("stable_source_tree")
     if smoke_missing_prereq:
         missing_lanes.append("host_qemu_or_edk2_firmware")
     if (not reconciliation["ok"] or (native and native["failed"])
@@ -402,6 +424,7 @@ class Lab06UnitTests(unittest.TestCase):
                       for i, cid in enumerate(inventory, 1)]
             self.assertFalse(x86.reconcile(inventory, events, "current", "t")["failures"])
             for replacement in ([], events[1:], events + [events[0]],
+                                [dict(events[0], step=True), *events[1:]],
                                 [dict(events[0], case="other"), *events[1:]],
                                 [dict(events[0], attempt="old"), *events[1:]],
                                 [dict(events[0], tree="stale"), *events[1:]],
@@ -476,6 +499,7 @@ class Lab06UnitTests(unittest.TestCase):
     def test_fos_8cs_three_state_classification_and_aggregation(self) -> None:
         hang = lab06.classify_boot_outcome("x86_64", "att-2", "hang", timeout_sec=0.1)
         self.assertEqual((hang["verdict"], hang["exit_code"]), ("failed", 1))
+        self.assertEqual((hang["error_code"], hang["stages_passed"]), ("GuestTimeoutHang", ["loader"]))
         missing = lab06.classify_boot_outcome("x86_64", "att-2", "valid-fixture", image_exists=False)
         self.assertEqual((missing["verdict"], missing["exit_code"]), ("did-not-run", 2))
         unavail = lab06.classify_boot_outcome("aarch64", "att-2", "valid-fixture", runner_available=False)
@@ -518,14 +542,15 @@ class Lab06UnitTests(unittest.TestCase):
     def test_native_profile_requires_real_stage_fields(self) -> None:
         profiles = {
             "x86_64": (
-                "granule=4096 nx=1 smep=1 smap=1 x2apic=1 entropy_sources=2 transfer_wiped=1",
-                "granule=4096 levels=4 wx=enforced smep=1 smap=1 guard=unmapped stack_mapped=1 handoff_mapped=1",
+                "granule=4096 nx=1 smep=1 smap=1 x2apic=1 tsc_deadline=0 invtsc=0 entropy_sources=2 acpi=1 transfer_wiped=1",
+                "granule=4096 levels=4 wx=enforced smep=1 smap=1 guard=unmapped stack_mapped=1 handoff_mapped=1 bootinfo_bytes=0 bootinfo_ro=1",
                 "bp_vector=3 bp_count=1 pf_vector=14 pf_count=1 pf_err=0 cr2_matched=1",
                 "source=x2apic_oneshot irqs=1 deferred_while_masked=1 tsc_monotonic=1",
             ),
             "aarch64": (
                 "el=1 granule=4096 desc=acpi pan=1 lse=1 gic=3 entropy_sources=2 transfer_wiped=1",
-                "granule=4096 levels=3 pan=1 wx=enforced wxn=1 guard=unmapped pl011=9000000 gicd=8000000 gicr=80a0000 hvc=1",
+                "granule=4096 levels=3 pan=1 wx=enforced wxn=1 guard=unmapped pl011=9000000 gicd=8000000 gicr=80a0000 hvc=1 "
+                "stack_mapped=1 handoff_mapped=1 bootinfo_bytes=0 bootinfo_ro=1",
                 "vectors_mapped=1 brk_ec=0x3c brk_count=1 abort_ec=0x25 abort_count=1 dfsc=7 far_matched=1",
                 "source=gicv3_generic_timer ppi=30 irqs=1 deferred_while_masked=1",
             ),
@@ -559,6 +584,13 @@ class Lab06UnitTests(unittest.TestCase):
                                           "deferred_while_masked", "status"), 1):
                 bad = judge(stream.replace(token + "=", "other="))
                 self.assertEqual((bad["first_bad_line"], bad["error_code"]), (line, "FrameObservationMismatch"))
+            signed = stream.replace("exit_boot_services=1", "exit_boot_services=1 bootinfo_validated=1 probe_signature=1")
+            self.assertEqual(judge(signed)["first_bad_line"], 3)
+            self.assertEqual(judge(signed.replace("bootinfo_bytes=0", "bootinfo_bytes=296"))["verdict"], "passed")
+            self.assertEqual(judge(stream.replace("bootinfo_bytes=0", "bootinfo_bytes=296"))["first_bad_line"], 3)
+            for field in ("bootinfo_ro=1", "bootinfo_bytes=0", "stack_mapped=1", "handoff_mapped=1"):
+                self.assertEqual(judge(stream.replace(" " + field, ""))["first_bad_line"], 3)
+                self.assertEqual(judge(stream.replace(field, field + "1"))["first_bad_line"], 3)
             if arch == "aarch64":
                 self.assertEqual(judge(stream.replace("desc=acpi", "desc=dtb"))["verdict"], "passed")
                 self.assertEqual(judge(stream.replace("gic=3", "gic=2"))["first_bad_line"], 2)
@@ -566,9 +598,10 @@ class Lab06UnitTests(unittest.TestCase):
                     self.assertEqual(judge(stream.replace(key + "=", "other="))["error_code"],
                                      "FrameObservationMismatch")
             else:
-                for token in ("stack_mapped=1", "handoff_mapped=1", "pf_err=0"):
-                    self.assertEqual(judge(stream.replace(token, token + "1"))["error_code"],
-                                     "FrameObservationMismatch")
+                for field in ("tsc_deadline=0", "invtsc=0", "acpi=1"):
+                    self.assertEqual(judge(stream.replace(" " + field, ""))["error_code"], "FrameObservationMismatch")
+                self.assertEqual(judge(stream.replace("pf_err=0", "pf_err=01"))["error_code"],
+                                 "FrameObservationMismatch")
 
     def test_fos_2ir_replay_capsule_interior_gap_refuses_complete(self) -> None:
         cap = lab06.build_synthetic_replay_capsule("aarch64", "att-3")
@@ -662,6 +695,8 @@ class Lab06UnitTests(unittest.TestCase):
         self.assertTrue(reconcile_events(rows, run, tree)["ok"])
         for bad in ([], rows[:-1], rows + rows[:1], rows[::-1],
                     [dict(rows[0], run="foreign"), *rows[1:]],
+                    [dict(rows[0], private="CANARY"), *rows[1:]],
+                    [dict(rows[0], observed=dict(rows[0]["observed"], private="CANARY")), *rows[1:]],
                     [dict(rows[0], step=True), *rows[1:]],
                     [dict(rows[0], subject_sha256="0"*64), *rows[1:]]):
             self.assertFalse(reconcile_events(bad, run, tree)["ok"])

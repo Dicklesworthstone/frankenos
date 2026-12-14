@@ -566,44 +566,69 @@ def run_rch(
     expected_files: dict[str, list[Any]],
     *,
     env: dict[str, str] | None = None,
+    worker_candidates: list[str] | None = None,
     timeout_s: int = 600,
+    max_attempts: int = 4,
 ) -> tuple[int | None, str, dict[str, Any] | None, str]:
     """Run one remote Cargo command via RCH and verify its source-content receipt."""
     if cmd[:3] != ["rch", "exec", "--require-remote"]:
         raise ValueError("expected rch exec --require-remote command")
-    try:
-        proc = subprocess.run(
-            ["rch", "exec", "--require-remote", *cmd[3:]],
-            cwd=str(ROOT),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            timeout=timeout_s,
-            env=env,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        out = getattr(exc, "stdout", b"") or b""
-        return None, out.decode(errors="replace"), None, f"rch_{type(exc).__name__}"
-    log = proc.stdout.decode(errors="replace")
-    if proc.returncode != 0:
+    base_env = dict(os.environ if env is None else env)
+    base_env.setdefault("RCH_QUEUE_WHEN_BUSY", "1")
+    base_env.setdefault("RCH_MAX_REMOTE_ATTEMPTS", "4")
+    candidates = [w for w in (worker_candidates or []) if w]
+    attempts = max(max_attempts, len(candidates)) if candidates else max_attempts
+    last_rc: int | None = None
+    last_log = ""
+    last_reason = "rch_unrun"
+    for attempt in range(1, attempts + 1):
+        run_env = dict(base_env)
+        if candidates:
+            run_env["RCH_WORKER"] = candidates[(attempt - 1) % len(candidates)]
+        try:
+            proc = subprocess.run(
+                ["rch", "exec", "--require-remote", *cmd[3:]],
+                cwd=str(ROOT),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=timeout_s,
+                env=run_env,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            out = getattr(exc, "stdout", b"") or b""
+            return None, out.decode(errors="replace"), None, f"rch_{type(exc).__name__}"
+        log = proc.stdout.decode(errors="replace")
+        if proc.returncode == 0:
+            try:
+                ok = gate.verify_source(log, cmd, expected_files)
+            except Exception as exc:  # noqa: BLE001
+                return 1, log, None, f"source_receipt_invalid:{type(exc).__name__}"
+            if not ok:
+                return None, log, None, "missing_source_receipt"
+            m = re.search(r"(?m)^\[RCH\] source content receipt: (.+)$", log)
+            if not m:
+                return None, log, None, "missing_source_receipt"
+            receipt = gate.decode(m[1])
+            source_meta = {
+                "worker": receipt["worker_id"],
+                "build": receipt["build_id"],
+                "receipt_root": receipt["receipt_root"],
+            }
+            return 0, log, source_meta, "ok"
         code = re.search(r"\bRCH-[A-Z][0-9]{3}\b", log)
-        return proc.returncode, log, None, code[0] if code else f"rch_exit_{proc.returncode}"
-    try:
-        ok = gate.verify_source(log, cmd, expected_files)
-    except Exception as exc:  # noqa: BLE001
-        return 1, log, None, f"source_receipt_invalid:{type(exc).__name__}"
-    if not ok:
-        return None, log, None, "missing_source_receipt"
-    m = re.search(r"(?m)^\[RCH\] source content receipt: (.+)$", log)
-    if not m:
-        return None, log, None, "missing_source_receipt"
-    receipt = gate.decode(m[1])
-    source_meta = {
-        "worker": receipt["worker_id"],
-        "build": receipt["build_id"],
-        "receipt_root": receipt["receipt_root"],
-    }
-    return 0, log, source_meta, "ok"
+        last_rc = proc.returncode
+        last_log = log
+        last_reason = code[0] if code else f"rch_exit_{proc.returncode}"
+        transient = (
+            proc.returncode in (102, 103, 120, 124)
+            or last_reason in ("RCH-E330", "RCH-I001", "RCH-E100", "RCH-E301")
+        )
+        if transient and attempt < attempts:
+            time.sleep(2)
+            continue
+        break
+    return last_rc, last_log, None, last_reason
 
 
 def verify_and_copy_macho(binary: Path, dest: Path) -> str:
@@ -1126,23 +1151,62 @@ def execute_e2e(mode: str, events_out: Path | None) -> int:
     remote = make_remote_prefix(base, overlay_paths)
     expected_digests: dict[str, str] = {}
     receipts: list[dict[str, Any]] = []
-    darwin_workers = os.environ.get("FOS_MACOS_CROSS_WORKER", "ts1,vmi1152480")
+    darwin_workers = os.environ.get("FOS_MACOS_CROSS_WORKER", "vmi1152480,ts1")
+    linux_raw = os.environ.get(
+        "FOS_LINUX_RCH_WORKERS",
+        os.environ.get(
+            "RCH_WORKER",
+            "vmi1264463,vmi1153651,vmi1293453,vmi1156319,ovh-a,vmi1227854,vmi1152480",
+        ),
+    )
+    linux_workers = [w.strip() for w in linux_raw.split(",") if w.strip()]
 
     # -----------------------------------------------------------------------
-    # Cell 1: LAB.01-ready (`fos-orevf`, Contract)
+    # Cells 1-4 (Linux): Single `-j 1` remote build+test covering:
+    #   - LAB.01-ready (`fos-orevf`: 3 fos-seam unit tests + 18 `row=seam` steps)
+    #   - LAB.01-seam-compile-fail (`fos-oul`: 7 fos-seam + 4 fos-seam-hosted doctests)
+    #   - LAB.01-seam-simulated (`fos-oul`: 6 `origin=Simulated` service family steps)
+    #   - HST.01-G0-linux (`fos-ch2`: 27 `origin=Hosted` Linux service steps + 11 tests)
+    # Running one `-j 1` RCH command avoids triple disk-budget contention while verifying
+    # every target against the exact same source-content receipt.
     # -----------------------------------------------------------------------
     t0 = time.monotonic()
-    cmd_ready = remote + ["test", "--locked", "--offline", "-p", "fos-seam", "-j", "2", "--", "--show-output"]
-    rc, log, src_meta, reason = run_rch(cmd_ready, expected_files)
+    cmd_linux = remote + [
+        "test", "--locked", "--offline", "-p", "fos-seam", "-p", "fos-seam-hosted",
+        "-j", "1", "--", "--show-output",
+    ]
+    rc, log, src_meta, reason = run_rch(
+        cmd_linux, expected_files, worker_candidates=linux_workers
+    )
+    elapsed_linux = int((time.monotonic() - t0) * 1000)
+
     seam_sha = sha256_file(export_dir / "crates/lab/fos-seam/src/lib.rs")
+    hosted_lib_sha = sha256_file(export_dir / "crates/lab/fos-seam-hosted/src/lib.rs")
+    doc_digest = sha256_bytes(f"{seam_sha}:{hosted_lib_sha}".encode())
+    svc_sha = sha256_file(export_dir / "crates/lab/fos-seam-hosted/tests/services.rs")
     expected_digests["LAB.01-ready"] = seam_sha
+    expected_digests["LAB.01-seam-compile-fail"] = doc_digest
+    expected_digests["LAB.01-seam-simulated"] = svc_sha
+    expected_digests["HST.01-G0-linux"] = svc_sha
+
+    fallback_st = MISSING if rc in (None, 102, 103, 120, 124) else FAIL
     if rc == 0 and src_meta is not None:
-        st, seam_obs, mm = extract_seam_observations(log)
-        # Also verify the 3 fos-seam unit tests passed cleanly.
-        if st == PASS and "test result: ok. 3 passed; 0 failed; 0 ignored;" not in log:
-            st, mm = FAIL, "fos_seam_unit_count_mismatch"
+        st_ready, seam_obs, mm_ready = extract_seam_observations(log)
+        if st_ready == PASS and "test result: ok. 3 passed; 0 failed; 0 ignored;" not in log:
+            st_ready, mm_ready = FAIL, "fos_seam_unit_count_mismatch"
+        st_cf, cf_obs, mm_cf = extract_compile_fail_observations(log)
+        if "test result: ok. 11 passed; 0 failed; 0 ignored;" in log:
+            st_sim, obs_sim, mm_sim = extract_service_origin_observations(log, "linux", "Simulated")
+            st_hst, obs_hst, mm_hst = extract_service_origin_observations(log, "linux", "Hosted")
+        else:
+            st_sim, obs_sim, mm_sim = FAIL, [], "services_unit_count_mismatch"
+            st_hst, obs_hst, mm_hst = FAIL, [], "services_unit_count_mismatch"
     else:
-        st, seam_obs, mm = (MISSING if rc in (None, 102, 103, 120, 124) else FAIL), [], reason
+        st_ready, seam_obs, mm_ready = fallback_st, [], reason
+        st_cf, cf_obs, mm_cf = fallback_st, [], reason
+        st_sim, obs_sim, mm_sim = fallback_st, [], reason
+        st_hst, obs_hst, mm_hst = fallback_st, [], reason
+
     receipts.append(
         {
             "subject_id": "LAB.01-ready",
@@ -1154,35 +1218,19 @@ def execute_e2e(mode: str, events_out: Path | None) -> int:
             "target": REQUIRED_SUBJECTS["LAB.01-ready"]["target"],
             "embedding": "Contract",
             "os": "linux",
-            "command": " ".join(cmd_ready),
+            "command": " ".join(cmd_linux),
             "subject_digest": seam_sha,
             "fixture_digest": seam_sha,
             "expected_count": 18,
             "observed_count": len(seam_obs),
             "observations": seam_obs,
             "source": src_meta,
-            "elapsed_ms": int((time.monotonic() - t0) * 1000),
+            "elapsed_ms": elapsed_linux,
             "replay_cmd": replay_cmd,
-            "status": st,
-            "first_mismatch": mm,
+            "status": st_ready,
+            "first_mismatch": mm_ready,
         }
     )
-
-    # -----------------------------------------------------------------------
-    # Cell 2: LAB.01-seam-compile-fail (`fos-oul`, CompileFail)
-    # -----------------------------------------------------------------------
-    t0 = time.monotonic()
-    cmd_doc = remote + [
-        "test", "--locked", "--offline", "-p", "fos-seam", "-p", "fos-seam-hosted", "--doc", "-j", "2"
-    ]
-    rc, log, src_meta, reason = run_rch(cmd_doc, expected_files)
-    hosted_lib_sha = sha256_file(export_dir / "crates/lab/fos-seam-hosted/src/lib.rs")
-    doc_digest = sha256_bytes(f"{seam_sha}:{hosted_lib_sha}".encode())
-    expected_digests["LAB.01-seam-compile-fail"] = doc_digest
-    if rc == 0 and src_meta is not None:
-        st, cf_obs, mm = extract_compile_fail_observations(log)
-    else:
-        st, cf_obs, mm = (MISSING if rc in (None, 102, 103, 120, 124) else FAIL), [], reason
     receipts.append(
         {
             "subject_id": "LAB.01-seam-compile-fail",
@@ -1194,43 +1242,19 @@ def execute_e2e(mode: str, events_out: Path | None) -> int:
             "target": REQUIRED_SUBJECTS["LAB.01-seam-compile-fail"]["target"],
             "embedding": "CompileFail",
             "os": "linux",
-            "command": " ".join(cmd_doc),
+            "command": " ".join(cmd_linux),
             "subject_digest": doc_digest,
             "fixture_digest": doc_digest,
             "expected_count": 11,
             "observed_count": len(cf_obs),
             "observations": cf_obs,
             "source": src_meta,
-            "elapsed_ms": int((time.monotonic() - t0) * 1000),
+            "elapsed_ms": elapsed_linux,
             "replay_cmd": replay_cmd,
-            "status": st,
-            "first_mismatch": mm,
+            "status": st_cf,
+            "first_mismatch": mm_cf,
         }
     )
-
-    # -----------------------------------------------------------------------
-    # Cells 3 & 4: LAB.01-seam-simulated + HST.01-G0-linux (real Linux run)
-    # -----------------------------------------------------------------------
-    t0 = time.monotonic()
-    cmd_linux = remote + [
-        "test", "--locked", "--offline", "-p", "fos-seam-hosted", "--test", "services",
-        "-j", "2", "--", "--show-output",
-    ]
-    rc, log, src_meta, reason = run_rch(cmd_linux, expected_files)
-    elapsed_linux = int((time.monotonic() - t0) * 1000)
-    svc_sha = sha256_file(export_dir / "crates/lab/fos-seam-hosted/tests/services.rs")
-    expected_digests["LAB.01-seam-simulated"] = svc_sha
-    expected_digests["HST.01-G0-linux"] = svc_sha
-    linux_all_ok = rc == 0 and src_meta is not None and "test result: ok. 11 passed; 0 failed; 0 ignored;" in log
-
-    if linux_all_ok:
-        st_sim, obs_sim, mm_sim = extract_service_origin_observations(log, "linux", "Simulated")
-        st_hst, obs_hst, mm_hst = extract_service_origin_observations(log, "linux", "Hosted")
-    else:
-        fallback_st = MISSING if rc in (None, 102, 103, 120, 124) else FAIL
-        st_sim, obs_sim, mm_sim = fallback_st, [], reason
-        st_hst, obs_hst, mm_hst = fallback_st, [], reason
-
     receipts.append(
         {
             "subject_id": "LAB.01-seam-simulated",
@@ -1289,7 +1313,7 @@ def execute_e2e(mode: str, events_out: Path | None) -> int:
     mac_scratch.mkdir(mode=0o700)
     cmd_mac = remote + [
         "zigbuild", "--target", DARWIN, "--locked", "--offline",
-        "-p", "fos-seam-hosted", "--test", "services", "-j", "2",
+        "-p", "fos-seam-hosted", "--test", "services", "-j", "1",
         "--message-format=json", "--config", "unstable.build-dir-new-layout=false",
     ]
     if not is_apple_silicon:

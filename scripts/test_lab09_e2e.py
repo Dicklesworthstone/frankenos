@@ -97,7 +97,7 @@ def replay_loader(run):
     # Substituting the old readiness grammar must be detectable even when a
     # later record is clean. Replay the disagreeing record on its own.
     seed = frm01.probe_files("x86_64")["BOOTINFOBIN"]
-    legacy = seed_fixtures()["boot_overflow.bin"]
+    legacy = valid_legacy_boot(seed_fixtures())
     divergence = dict(status="failed", code="LoaderDivergence", arch="x86_64",
                       expected=1, observed=0, reason="reason=invalid_boot_info_probe",
                       input_sha256=sha256_bytes(legacy))
@@ -113,6 +113,12 @@ def replay_loader(run):
         path = run.scratch / f"{name}.corpus"
         path.write_bytes(data)
         run.case(name, ["loader-replay", "x86_64", str(path)], data, 1, expected)
+
+
+def valid_legacy_boot(fixtures):
+    boot = bytearray(fixtures["boot_overflow.bin"])
+    struct.pack_into("<Q", boot, 96 + 3 * 24, 0x2000000)
+    return bytes(boot)
 
 
 # Hand-packed v1 vectors, independent of the Rust encoder and its coverage
@@ -266,8 +272,7 @@ def run_suite(run: Cases) -> None:
 
     # Correct only the bad extent or stale generation. Truncations and rights
     # mutations start from the corrected inputs so the first fault is unique.
-    boot = bytearray(fixtures["boot_overflow.bin"])
-    struct.pack_into("<Q", boot, 96 + 3 * 24, 0x2000000)
+    boot = valid_legacy_boot(fixtures)
     handles = bytearray(fixtures["handle_stale_gen.bin"])
     struct.pack_into("<Q", handles, 20 + 3 * 28 + 12, 2)
     bad_rights = handles.copy()

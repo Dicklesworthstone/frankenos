@@ -9,10 +9,7 @@ use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, compiler_fence};
 
 use crate::HandoffConfig;
-use crate::discovery::{
-    DiscoverySource, FDT_MAGIC, PlatformResources, apply_acpi_table, parse_acpi_rsdp, parse_dtb,
-    validate_acpi_sdt,
-};
+use crate::discovery::{DiscoverySource, PlatformResources};
 use crate::entropy::condition_boot_entropy;
 use crate::features::{ArmFeatures, RawArmIds};
 use crate::markers::{MarkerBuf, format_marker};
@@ -40,12 +37,11 @@ impl<T> BootCell<T> {
 }
 
 #[repr(C, align(4096))]
-#[allow(dead_code)]
 struct AlignedPage([u8; 4096]);
 
 static EARLY_TABLES: BootCell<EarlyArmTables> = BootCell::new(EarlyArmTables::empty());
 static GUARD_PAGE: BootCell<AlignedPage> = BootCell::new(AlignedPage([0xA5; 4096]));
-static RW_DATA_PAGE: BootCell<AlignedPage> = BootCell::new(AlignedPage([0x5A; 4096]));
+static BOOT_INFO_PAGE: BootCell<AlignedPage> = BootCell::new(AlignedPage([0; 4096]));
 
 static PL011_BASE: AtomicU64 = AtomicU64::new(DEFAULT_PL011_BASE);
 static GIC_ACTIVE_VER: AtomicU8 = AtomicU8::new(0);
@@ -386,89 +382,6 @@ fn sample_rndr_words() -> Option<[u64; 4]> {
 }
 
 #[allow(unsafe_code)]
-pub fn discover_from_acpi(rsdp_addr: u64) -> Option<PlatformResources> {
-    if rsdp_addr == 0 {
-        return None;
-    }
-    // SAFETY: `rsdp_addr` was handed over by UEFI Configuration Table (`EFI_ACPI_20_TABLE_GUID`).
-    let rsdp_bytes = unsafe { core::slice::from_raw_parts(rsdp_addr as *const u8, 36) };
-    let xsdt_addr = parse_acpi_rsdp(rsdp_bytes).ok()?;
-    if xsdt_addr == 0 {
-        return None;
-    }
-    // SAFETY: `xsdt_addr` is validated by RSDP checksum.
-    let xsdt_hdr = unsafe { core::slice::from_raw_parts(xsdt_addr as *const u8, 36) };
-    let xsdt_len =
-        u32::from_le_bytes([xsdt_hdr[4], xsdt_hdr[5], xsdt_hdr[6], xsdt_hdr[7]]) as usize;
-    if !(36..=1024 * 1024).contains(&xsdt_len) {
-        return None;
-    }
-    // SAFETY: `xsdt_len` is bounded and verified by ACPI checksum below.
-    let xsdt = unsafe { core::slice::from_raw_parts(xsdt_addr as *const u8, xsdt_len) };
-    let (tag, valid_len) = validate_acpi_sdt(xsdt).ok()?;
-    if &tag != b"XSDT" || !(valid_len - 36).is_multiple_of(8) {
-        return None;
-    }
-    let mut res = PlatformResources::default();
-    let mut off = 36usize;
-    while off + 8 <= valid_len {
-        let ptr = u64::from_le_bytes([
-            xsdt[off],
-            xsdt[off + 1],
-            xsdt[off + 2],
-            xsdt[off + 3],
-            xsdt[off + 4],
-            xsdt[off + 5],
-            xsdt[off + 6],
-            xsdt[off + 7],
-        ]);
-        off += 8;
-        if ptr == 0 {
-            return None;
-        }
-        // SAFETY: Each XSDT entry points to a firmware-resident ACPI SDT with bounded length.
-        let hdr = unsafe { core::slice::from_raw_parts(ptr as *const u8, 36) };
-        let tlen = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
-        if !(36..=1024 * 1024).contains(&tlen) {
-            return None;
-        }
-        // SAFETY: `tlen` is bounded and checksum-verified inside `apply_acpi_table`.
-        let tbl = unsafe { core::slice::from_raw_parts(ptr as *const u8, tlen) };
-        apply_acpi_table(tbl, &mut res).ok()?;
-    }
-    if res.gicd_base != 0 || res.pl011_base != 0 {
-        Some(res)
-    } else {
-        None
-    }
-}
-
-#[allow(unsafe_code)]
-pub fn discover_from_dtb(dtb_addr: u64) -> Option<PlatformResources> {
-    if dtb_addr == 0 {
-        return None;
-    }
-    // SAFETY: `dtb_addr` was handed over by UEFI Configuration Table (`EFI_DTB_TABLE_GUID`).
-    let hdr = unsafe { core::slice::from_raw_parts(dtb_addr as *const u8, 40) };
-    let magic = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
-    if magic != FDT_MAGIC {
-        return None;
-    }
-    let total = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
-    if !(40..=2 * 1024 * 1024).contains(&total) {
-        return None;
-    }
-    // SAFETY: `total` is bounded and parsed safely by `parse_dtb`.
-    let blob = unsafe { core::slice::from_raw_parts(dtb_addr as *const u8, total) };
-    let res = parse_dtb(blob).ok()?;
-    if res.pl011_base != 0 && res.gicd_base != 0 {
-        Some(res)
-    } else {
-        None
-    }
-}
-
-#[allow(unsafe_code)]
 fn enable_pan_and_el1_mmu(cfg: &HandoffConfig<'_>) -> Result<(u64, bool), &'static str> {
     let (text_start, text_end) = (cfg.text_start, cfg.text_end);
     let vbar = &raw const fos_aarch64_vectors as u64;
@@ -490,10 +403,19 @@ fn enable_pan_and_el1_mmu(cfg: &HandoffConfig<'_>) -> Result<(u64, bool), &'stat
     }
 
     let guard_addr = GUARD_PAGE.get() as u64;
-    let rw_addr = RW_DATA_PAGE.get() as u64;
+    let info_addr = BOOT_INFO_PAGE.get() as u64;
+    let wire = cfg.boot_info_probe.unwrap_or_default();
+    if wire.len() > 512 {
+        return Err("oversize_boot_info_probe");
+    }
+    let stack_before: u64;
 
-    // SAFETY: Single-core BSP bring-up; `EARLY_TABLES` is 4 KiB aligned and uniquely owned here.
-    let l1_phys = unsafe {
+    // SAFETY: Only the BSP owns the two aligned statics. Initialize the
+    // copy under the firmware map. Only a shared borrow survives the switch.
+    let (l1_phys, snapshot) = unsafe {
+        let page = &mut (*BOOT_INFO_PAGE.get()).0;
+        page.fill(0);
+        page[..wire.len()].copy_from_slice(wire);
         let tables = &mut *EARLY_TABLES.get();
         let l1_phys = &tables.l1 as *const _ as u64;
         let l2_phys = &tables.l2_ram as *const _ as u64;
@@ -501,13 +423,27 @@ fn enable_pan_and_el1_mmu(cfg: &HandoffConfig<'_>) -> Result<(u64, bool), &'stat
         let l3_b_phys = &tables.l3_b as *const _ as u64;
         tables
             .build_virt_early(
-                l2_phys, l3_a_phys, l3_b_phys, text_start, text_end, guard_addr, rw_addr,
+                l2_phys, l3_a_phys, l3_b_phys, text_start, text_end, guard_addr, info_addr,
             )
             .map_err(|_| "early_arm_mmu_build_failed")?;
         if !tables.maps_vectors(l1_phys, vbar) {
             return Err("vector_mapping_invalid");
         }
-        l1_phys
+        asm!("mov {}, sp", out(reg) stack_before, options(nomem, nostack, preserves_flags));
+        let mapped = |start, len| tables.maps_boot_data(l1_phys, start, len);
+        let cfg_addr = core::ptr::from_ref(cfg) as u64;
+        let cfg_len = core::mem::size_of_val(cfg) as u64;
+        if !mapped(
+            stack_before,
+            (cfg_addr + cfg_len).saturating_sub(stack_before),
+        ) || !mapped(cfg_addr, cfg_len)
+            || !mapped(cfg.attempt.as_ptr() as u64, cfg.attempt.len() as u64)
+            || (!wire.is_empty() && !mapped(wire.as_ptr() as u64, wire.len() as u64))
+            || !tables.maps_boot_info(l1_phys, info_addr)
+        {
+            return Err("handoff_mapping_invalid");
+        }
+        (l1_phys, &*page)
     };
     install_vbar_el1();
 
@@ -515,7 +451,7 @@ fn enable_pan_and_el1_mmu(cfg: &HandoffConfig<'_>) -> Result<(u64, bool), &'stat
     // ARMv8 Break-Before-Make: briefly clear SCTLR_EL1.M while running at 1:1 identity PC (zero memory
     // accesses, all operands in registers, DAIF masked) so changing TCR_EL1.T0SZ + TTBR0_EL1 + MAIR_EL1
     // cannot fault against EDK2's old table depth.
-    // SAFETY: `l1_phys` identity-maps `[text_start, text_end)` as RO+X+UXN and all RAM/MMIO as RW+PXN+UXN.
+    // SAFETY: The checked root maps text RO+X, the copy RO+NX and the live stack RW+NX.
     let vectors_valid = unsafe {
         let mut sctlr: u64;
         asm!("mrs {}, sctlr_el1", out(reg) sctlr, options(nomem, nostack));
@@ -545,15 +481,29 @@ fn enable_pan_and_el1_mmu(cfg: &HandoffConfig<'_>) -> Result<(u64, bool), &'stat
         // inspect our own tables. Never install a probe's invalid vector base.
         let active: u64;
         let installed: u64;
-        asm!("mrs {}, ttbr0_el1", "mrs {}, vbar_el1", out(reg) active, out(reg) installed, options(nostack));
+        let stack_after: u64;
+        let control: u64;
+        asm!("mrs {}, ttbr0_el1", "mrs {}, vbar_el1", "mov {}, sp", "mrs {}, sctlr_el1",
+            out(reg) active, out(reg) installed, out(reg) stack_after, out(reg) control, options(nostack));
+        let retained = core::hint::black_box(cfg);
+        let page = core::hint::black_box(snapshot);
+        const MMU_WXN: u64 = 1 | (1 << 19);
+        if active != l1_phys
+            || control & MMU_WXN != MMU_WXN
+            || stack_before != stack_after
+            || retained.text_start != text_start
+            || retained.text_end != text_end
+            || retained.boot_info_probe.unwrap_or_default() != &page[..wire.len()]
+            || page[wire.len()..].iter().any(|&byte| byte != 0)
+        {
+            return Err("handoff_changed_across_ttbr0");
+        }
         let candidate = if cfg.probe_unmapped_vectors {
             guard_addr
         } else {
             installed
         };
-        active == l1_phys
-            && installed == vbar
-            && (&*EARLY_TABLES.get()).maps_vectors(active, candidate)
+        installed == vbar && (&*EARLY_TABLES.get()).maps_vectors(active, candidate)
     };
     Ok((guard_addr, vectors_valid))
 }
@@ -748,9 +698,7 @@ pub fn early_bringup(cfg: HandoffConfig<'_>) -> ! {
     compiler_fence(Ordering::SeqCst);
 
     // 1. Validate the description before using any address as an MMIO register.
-    let acpi_res = discover_from_acpi(cfg.acpi_rsdp);
-    let dtb_res = discover_from_dtb(cfg.dtb_ptr);
-    let (desc_label, resources) = match (acpi_res, dtb_res) {
+    let (desc_label, resources) = match (cfg.acpi, cfg.dtb) {
         (Some(a), Some(d)) => {
             if !a.agrees_on_essentials(d) {
                 emit_marker("handoff", cfg.attempt, "reason=acpi_dtb_mismatch", false);
@@ -848,11 +796,12 @@ pub fn early_bringup(cfg: HandoffConfig<'_>) -> ! {
     let mut mmu_details = MarkerBuf::new();
     let _ = write!(
         mmu_details,
-        "granule=4096 levels=3 pan=1 wx=enforced wxn=1 guard=unmapped pl011={:x} gicd={:x} gicr={:x} hvc={}",
+        "granule=4096 levels=3 pan=1 wx=enforced wxn=1 guard=unmapped pl011={:x} gicd={:x} gicr={:x} hvc={} stack_mapped=1 handoff_mapped=1 bootinfo_bytes={} bootinfo_ro=1",
         resources.pl011_base,
         resources.gicd_base,
         resources.gicr_base,
         u8::from(resources.psci_hvc),
+        cfg.boot_info_probe.map_or(0, <[u8]>::len),
     );
     emit_marker("mmu", cfg.attempt, mmu_details.as_str(), true);
 

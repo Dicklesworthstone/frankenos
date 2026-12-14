@@ -22,14 +22,16 @@ pub mod vectors;
 pub mod hw;
 
 /// Boot-time handoff parameters passed by `fos-boot` after `ExitBootServices`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Contains raw firmware entropy. Keep it out of diagnostics and move it once.
 pub struct HandoffConfig<'a> {
     pub attempt: &'a str,
+    /// Authenticated fixture bytes only. Never follow the physical addresses inside.
+    pub boot_info_probe: Option<&'a [u8]>,
     pub requested_granule: u32,
     pub probe_unmapped_vectors: bool,
     pub firmware_seed: Option<[u8; 32]>,
-    pub acpi_rsdp: u64,
-    pub dtb_ptr: u64,
+    pub acpi: Option<discovery::PlatformResources>,
+    pub dtb: Option<discovery::PlatformResources>,
     /// Page-aligned executable `.text` range `[text_start, text_end)` from the PE/COFF image.
     pub text_start: u64,
     pub text_end: u64,

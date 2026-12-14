@@ -53,13 +53,12 @@ impl<T> BootCell<T> {
 }
 
 #[repr(C, align(4096))]
-#[allow(dead_code)]
 struct AlignedPage([u8; 4096]);
 
 static EARLY_TABLES: BootCell<EarlyPageTables> = BootCell::new(EarlyPageTables::empty());
 static EARLY_IDT: BootCell<Idt> = BootCell::new(Idt::empty());
 static GUARD_PAGE: BootCell<AlignedPage> = BootCell::new(AlignedPage([0xA5; 4096]));
-static RW_DATA_PAGE: BootCell<AlignedPage> = BootCell::new(AlignedPage([0x5A; 4096]));
+static BOOT_INFO_PAGE: BootCell<AlignedPage> = BootCell::new(AlignedPage([0; 4096]));
 
 static BP_COUNT: AtomicUsize = AtomicUsize::new(0);
 static BP_LAST_RIP: AtomicU64 = AtomicU64::new(0);
@@ -504,23 +503,26 @@ fn enable_paging_hardening_and_switch_cr3(cfg: &HandoffConfig<'_>) -> Result<u64
 
         let mut cr4: u64;
         asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack));
-        cr4 |= (1 << 20) | (1 << 21);
+        // Drop global firmware translations before relying on the new permissions.
+        cr4 = (cr4 | (1 << 20) | (1 << 21)) & !(1 << 7);
         asm!("mov cr4, {}", in(reg) cr4, options(nomem, nostack));
         asm!("clac", options(nomem, nostack));
     }
 
     // 4. Populate our static 4-level strict W^X identity page tables (`RO+X` `.text`, unmapped guard).
     let guard_addr = GUARD_PAGE.get() as u64;
-    let rw_addr = RW_DATA_PAGE.get() as u64;
+    let info_addr = BOOT_INFO_PAGE.get() as u64;
     let wire = cfg.boot_info_probe.unwrap_or_default();
-    let mut saved = [0u8; 512];
-    let Some(snapshot) = saved.get_mut(..wire.len()) else {
+    if wire.len() > 512 {
         return Err("oversize_boot_info_probe");
-    };
-    snapshot.copy_from_slice(wire);
+    }
     let stack_before: u64;
-    // SAFETY: Single-core BSP early bring-up; `EARLY_TABLES` is 4 KiB aligned and uniquely owned here.
-    let pml4_phys = unsafe {
+    // SAFETY: The BSP exclusively owns both aligned statics. Initialize the
+    // copy under the firmware map. Only a shared borrow survives the switch.
+    let (pml4_phys, snapshot) = unsafe {
+        let page = &mut (*BOOT_INFO_PAGE.get()).0;
+        page.fill(0);
+        page[..wire.len()].copy_from_slice(wire);
         let tables = &mut *EARLY_TABLES.get();
         let pml4_phys = &tables.pml4 as *const _ as u64;
         let pdpt_phys = &tables.pdpt as *const _ as u64;
@@ -535,7 +537,7 @@ fn enable_paging_hardening_and_switch_cr3(cfg: &HandoffConfig<'_>) -> Result<u64
         tables
             .build_identity_4g(
                 pdpt_phys, pds_phys, pt_a_phys, pt_b_phys, text_start, text_end, guard_addr,
-                rw_addr,
+                info_addr,
             )
             .map_err(|_| "early_page_table_build_failed")?;
         asm!("mov {}, rsp", out(reg) stack_before, options(nomem, nostack, preserves_flags));
@@ -546,36 +548,42 @@ fn enable_paging_hardening_and_switch_cr3(cfg: &HandoffConfig<'_>) -> Result<u64
         if !mapped(stack_before, cfg_end.saturating_sub(stack_before))
             || !mapped(cfg_addr, core::mem::size_of_val(cfg) as u64)
             || !mapped(cfg.attempt.as_ptr() as u64, cfg.attempt.len() as u64)
-            || (!wire.is_empty()
-                && (!mapped(wire.as_ptr() as u64, wire.len() as u64)
-                    || !mapped(snapshot.as_ptr() as u64, snapshot.len() as u64)))
+            || (!wire.is_empty() && !mapped(wire.as_ptr() as u64, wire.len() as u64))
+            || !tables.maps_boot_info(pml4_phys, info_addr)
         {
             return Err("handoff_mapping_invalid");
         }
-        pml4_phys
+        (pml4_phys, &*page)
     };
 
     // 5. Load our fresh PML4 into CR3 (flushes TLB and activates strict W^X + guard page!).
-    // SAFETY: `pml4_phys` is 4 KiB aligned and identity-maps `[text_start, text_end)` RO+X and RAM RW+NX.
+    // SAFETY: The checked root maps text RO+X, the copy RO+NX and the live stack RW+NX.
     let active: u64;
     let stack_after: u64;
+    let cr0_after: u64;
     unsafe {
         asm!(
             "mov cr3, {root}",
             "mov {active}, cr3",
             "mov {stack}, rsp",
+            "mov {wp}, cr0",
             root = in(reg) pml4_phys,
             active = out(reg) active,
             stack = out(reg) stack_after,
+            wp = out(reg) cr0_after,
             options(nostack),
         );
     }
     let retained = core::hint::black_box(cfg);
+    let page = core::hint::black_box(snapshot);
     if active != pml4_phys
+        || cr0_after & (1 << 16) == 0
+        || rdmsr(MSR_IA32_EFER) & (1 << 11) == 0
         || stack_before != stack_after
         || retained.text_start != text_start
         || retained.text_end != text_end
-        || retained.boot_info_probe.unwrap_or_default() != core::hint::black_box(snapshot)
+        || retained.boot_info_probe.unwrap_or_default() != &page[..wire.len()]
+        || page[wire.len()..].iter().any(|&byte| byte != 0)
     {
         return Err("handoff_changed_across_cr3");
     }
@@ -778,7 +786,7 @@ pub fn early_bringup(cfg: HandoffConfig<'_>) -> ! {
     let mut mmu_details = MarkerBuf::new();
     let _ = write!(
         mmu_details,
-        "granule=4096 levels=4 wx=enforced smep=1 smap=1 guard=unmapped stack_mapped=1 handoff_mapped=1 bootinfo_bytes={}",
+        "granule=4096 levels=4 wx=enforced smep=1 smap=1 guard=unmapped stack_mapped=1 handoff_mapped=1 bootinfo_bytes={} bootinfo_ro=1",
         cfg.boot_info_probe.map_or(0, <[u8]>::len),
     );
     emit_marker("mmu", cfg.attempt, mmu_details.as_str(), true);

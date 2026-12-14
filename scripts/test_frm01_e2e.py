@@ -8,8 +8,8 @@ Honest C5 three-state verdicts:
   - `--lane readiness-fixtures` (default) runs the positive and negative fixture controls
     across both ISAs, explicitly recording `evidence_class: "Simulated+Static"` and
     `qemu_native_integration: "did-not-run"`.
-  - `--lane full-qemu`: exits `2` (`did-not-run`) because live QEMU guest boot integration
-    belongs to `FRM.02` / `FRM.03` / `LAB.06` integration (`fos-n2tl3`).
+  - The full-qemu lane exits 2 until verified kernel entry and allocator isolation
+    are exercised. The signed probes used in FRM.02 and FRM.03 never execute their payloads.
 """
 
 from __future__ import annotations
@@ -33,6 +33,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 import check_frm01 as frm01  # noqa: E402
 import check_lab06 as lab06  # noqa: E402
+from lab_cases import check_fields
+from oracle_readiness import Invalid, Unavailable, decode
 
 CHECKER_SCRIPT = ROOT / "scripts" / "check_frm01.py"
 LAYOUTS = (("x86_64", 4096), ("aarch64", 4096), ("aarch64", 16384))
@@ -83,17 +85,15 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def current_git_head() -> str:
-    if re.fullmatch("[0-9a-f]{40}", os.environ.get("FOS_SOURCE_TREE", "")):
-        return os.environ["FOS_SOURCE_TREE"]
-    proc = subprocess.run(
-        ["git", "-C", str(ROOT), "rev-parse", "HEAD^{tree}"],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=30,
-    )
-    return proc.stdout.strip() if proc.returncode == 0 else "unknown"
+def source_tree() -> str:
+    if not (ROOT / ".git").exists():
+        tree = os.environ.get("FOS_SOURCE_TREE", "")
+        return tree if re.fullmatch("[a-f0-9]{40}", tree) else "unbound"
+    tree = subprocess.check_output(["git", "write-tree"], cwd=ROOT, text=True, timeout=30).strip()
+    paths = ["scripts/" + name for name in ("check_frm01.py", "test_frm01_e2e.py",
+                                           "check_lab06.py", "lab_cases.py", "oracle_readiness.py")]
+    matches = subprocess.run(["git", "diff", "--quiet", tree, "--", *paths], cwd=ROOT, timeout=30)
+    return tree if matches.returncode == 0 else "unbound"
 
 
 def make_scratch_dir() -> Path:
@@ -105,30 +105,53 @@ def make_scratch_dir() -> Path:
 
 def reconcile_events(
     events: list[dict[str, object]],
-    expected_cases: list[str],
     expected_run: str,
+    tree: str,
 ) -> dict[str, object]:
+    if any(not isinstance(row, dict) for row in events):
+        raise Invalid("malformed event")
+    expected_cases = [case for case, _, _ in FROZEN_CASES]
+    subject = sha256_bytes(CHECKER_SCRIPT.read_bytes())
     seen = Counter(str(e.get("case", "")) for e in events)
     duplicates = sorted(c for c, n in seen.items() if n > 1)
     foreign_runs = [str(e.get("run", "")) for e in events if e.get("run") != expected_run]
     unexpected = sorted(set(seen) - set(expected_cases))
     missing = sorted(set(expected_cases) - set(seen))
-    failed = [
-        str(e.get("case", ""))
-        for e in events
-        if e.get("first_divergence", "absent") is not None or e.get("leaked_canary") is not False
-    ]
-    passed = [
-        str(e.get("case", ""))
-        for e in events
-        if e.get("first_divergence", "absent") is None
-        and e.get("leaked_canary") is False
-        and e.get("run") == expected_run
-        and str(e.get("case", "")) in expected_cases
-    ]
+    failed, passed = [], []
+    for step, (case, args, code) in enumerate(FROZEN_CASES, 1):
+        if not seen[case]:
+            continue
+        meta = dict(run=expected_run, tree=tree, case=case, step=step, attempt="attempt-1",
+                    first_divergence=None, leaked_canary=False, target=args[2], embedding="Simulated+Static",
+                    fixture=sha256_bytes(f"{case}:{' '.join(args)}".encode())[:16],
+                    checker_sha256=subject, expected={"exit": code},
+                    replay_cmd=f"python3 -IB scripts/check_frm01.py {' '.join(args)}")
+        row = events[step-1] if step <= len(events) else {}
+        observed = row.get("observed")
+        fields = {"exit", "stdout_sha256", "status", "unit", "evidence_class"}
+        if code:
+            fields.update(("error_code", "handoff_admitted"))
+        else:
+            fields.update(("arch", "bootinfo_sha256"))
+            if case.startswith("fos-51l-"):
+                fields.update(("kernel_sha256", "bootfs_sha256", "expected_marker_stages", "handoff_admitted"))
+            else:
+                fields.update(("roundtrip_exact", "page_granule"))
+        if (seen[case] != 1 or row.keys() != meta.keys() | {"elapsed_ms", "observed"}
+                or check_fields(meta, row)
+                or type(row.get("elapsed_ms")) is not int or row["elapsed_ms"] < 0
+                or not isinstance(observed, dict) or observed.keys() != fields
+                or check_fields({"exit": code}, observed)
+                or not isinstance(observed["stdout_sha256"], str)
+                or not re.fullmatch("[a-f0-9]{64}", observed["stdout_sha256"])
+                or observed["stdout_sha256"] == "0" * 64
+                or validate_case(case, observed)):
+            failed.append(case)
+        else:
+            passed.append(case)
     errors: list[str] = []
-    if not expected_cases or len(set(expected_cases)) != len(expected_cases):
-        errors.append("empty or duplicate case inventory")
+    if len(expected_cases) != 35 or len(set(expected_cases)) != 35:
+        errors.append("incomplete or duplicate case inventory")
     if duplicates:
         errors.append(f"duplicate cases: {duplicates}")
     if foreign_runs:
@@ -172,7 +195,7 @@ def validate_case(case_id: str, payload: dict[str, object]) -> str | None:
             fields.extend(("kernel_sha256", "bootfs_sha256"))
         for name in fields:
             value = payload.get(name)
-            if not isinstance(value, str) or not re.fullmatch("[a-f0-9]{64}", value):
+            if not isinstance(value, str) or not re.fullmatch("[a-f0-9]{64}", value) or value == "0" * 64:
                 return f"missing or invalid {name}"
     for mutation, error in TAMPER_ERRORS.items():
         if case_id.endswith("-" + mutation):
@@ -207,7 +230,7 @@ def validate_case(case_id: str, payload: dict[str, object]) -> str | None:
 def run_e2e(events_path: Path | None, lane: str) -> int:
     run_id = f"frm01-{uuid.uuid4().hex[:8]}"
     attempt = "attempt-1"
-    tree = current_git_head()
+    tree = source_tree()
     scratch = make_scratch_dir()
     canary = f"CANARY_FRM01_{uuid.uuid4().hex[:10]}"
     events: list[dict[str, object]] = []
@@ -220,19 +243,18 @@ def run_e2e(events_path: Path | None, lane: str) -> int:
             [sys.executable, "-IB", str(CHECKER_SCRIPT), *cli_args],
             cwd=str(ROOT),
             capture_output=True,
-            text=True,
             env=env,
             check=False,
             timeout=30,
         )
         elapsed_ms = int((time.monotonic() - t0) * 1000)
-        leaked = (canary in proc.stdout) or (canary in proc.stderr)
+        leaked = canary.encode() in proc.stdout or canary.encode() in proc.stderr
         payload: dict[str, object] | None = None
         try:
-            parsed = json.loads(proc.stdout)
+            parsed = decode(proc.stdout)
             if isinstance(parsed, dict):
                 payload = parsed
-        except json.JSONDecodeError:
+        except (Invalid, Unavailable):
             payload = None
 
         divergence: str | None = None
@@ -245,16 +267,22 @@ def run_e2e(events_path: Path | None, lane: str) -> int:
         else:
             divergence = validate_case(case_id, payload)
 
-        observed = {"exit": proc.returncode, "stdout_sha256": sha256_bytes(proc.stdout.encode())}
+        observed = {"exit": proc.returncode, "stdout_sha256": sha256_bytes(proc.stdout)}
         if payload and not divergence:
-            observed["status"] = payload["status"]
+            for key in ("status", "unit", "evidence_class"):
+                observed[key] = payload[key]
             if expected_exit == 0:
+                observed["arch"] = payload["arch"]
                 observed["bootinfo_sha256"] = payload["bootinfo_sha256"]
                 if case_id.startswith("fos-51l-"):
-                    for key in ("kernel_sha256", "bootfs_sha256", "expected_marker_stages"):
+                    for key in ("kernel_sha256", "bootfs_sha256", "expected_marker_stages", "handoff_admitted"):
+                        observed[key] = payload[key]
+                else:
+                    for key in ("roundtrip_exact", "page_granule"):
                         observed[key] = payload[key]
             else:
                 observed["error_code"] = payload["error_code"]
+                observed["handoff_admitted"] = payload["handoff_admitted"]
         events.append(
             {
                 "run": run_id,
@@ -275,12 +303,16 @@ def run_e2e(events_path: Path | None, lane: str) -> int:
             }
         )
 
-    reconciliation = reconcile_events(events, [c[0] for c in FROZEN_CASES], run_id)
     out_events = events_path or (scratch / "events.jsonl")
     out_events.parent.mkdir(parents=True, exist_ok=True)
     with out_events.open("x", encoding="utf-8") as fh:
         for ev in events:
             fh.write(json.dumps(ev, sort_keys=True) + "\n")
+    with out_events.open("rb") as fh:
+        saved = [decode(line) for line in fh]
+    if json.dumps(saved, sort_keys=True) != json.dumps(events, sort_keys=True):
+        raise Invalid("event log differs from child observations")
+    reconciliation = reconcile_events(saved, run_id, tree)
 
     missing_lanes = ["qemu_native_integration"] if lane == "full-qemu" else []
     if not reconciliation["ok"]:
@@ -332,15 +364,10 @@ class Frm01UnitTests(unittest.TestCase):
     def test_fos_5qk_accounts_for_every_case(self) -> None:
         names = [case for case, _, _ in FROZEN_CASES]
         self.assertEqual(len(set(names)), 35)
-        events = [dict(run="a", case=name, first_divergence=None, leaked_canary=False) for name in names]
-        self.assertTrue(reconcile_events(events, names, "a")["ok"])
-        self.assertFalse(reconcile_events([], [], "a")["ok"])
-        for i, event in enumerate(events):
-            shortened = events[:i] + events[i + 1:]
-            self.assertEqual(reconcile_events(shortened, names, "a")["unrun"], 1)
-            for change in (dict(run="other"), dict(case="foreign"), dict(case=names[i - 1]),
-                           dict(first_divergence="missed"), dict(leaked_canary=True)):
-                self.assertFalse(reconcile_events(shortened + [dict(event, **change)], names, "a")["ok"])
+        self.assertFalse(reconcile_events([], "a", "t")["ok"])
+        for malformed in (b'{"exit":0,"exit":1}', b'{"arch":"x86_64","arch":"aarch64"}'):
+            with self.assertRaises(Invalid):
+                decode(malformed)
 
     def test_fos_ytk_single_protected_transfer_and_image_owners(self) -> None:
         for arch, granule in LAYOUTS:
@@ -467,6 +494,20 @@ class Frm01UnitTests(unittest.TestCase):
         self.assertEqual(summary["reconciliation"]["passed"], 35)
         self.assertEqual(summary["reconciliation"]["unrun"], 0)
         self.assertFalse(summary["qualifies_qemu_boot"])
+        with Path(summary["events_path"]).open("rb") as fh:
+            events = [decode(line) for line in fh]
+        run, tree = summary["run"], summary["tree"]
+        self.assertTrue(reconcile_events(events, run, tree)["ok"])
+        for i, ev in enumerate(events):
+            self.assertEqual(reconcile_events(events[:i] + events[i+1:], run, tree)["unrun"], 1)
+            for change in (dict(run="foreign"), dict(case=events[i-1]["case"]), dict(step=True),
+                           dict(tree="foreign"), dict(checker_sha256="0"*64), dict(leaked_canary=True),
+                           dict(first_divergence="lost"), dict(private="CANARY"),
+                           dict(observed=dict(ev["observed"], private="CANARY")),
+                           dict(observed=dict(ev["observed"], stdout_sha256="0" * 64)),
+                           dict(observed=dict(ev["observed"], status="unknown"))):
+                rows = events[:i] + [dict(ev, **change)] + events[i+1:]
+                self.assertFalse(reconcile_events(rows, run, tree)["ok"])
 
 
 def probe_decision(arch: str, wire: bytes) -> bool:
@@ -506,6 +547,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--events", type=Path, default=None, help="Optional JSONL events path")
     args, rest = parser.parse_known_args(argv)
+    if rest and not args.unit:
+        parser.error("unexpected arguments")
     if args.probe_corpus:
         emit_probe_corpus()
         return 0
@@ -515,7 +558,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if runner.run(suite).wasSuccessful() else 1
     try:
         return run_e2e(args.events, args.lane)
-    except (OSError, subprocess.TimeoutExpired):
+    except (Invalid, Unavailable):
+        print(json.dumps({"status": "failed", "reason": "invalid evidence", "qualifies_qemu_boot": False}))
+        return 1
+    except (OSError, subprocess.SubprocessError):
         print(json.dumps({"status": "did-not-run", "reason": "checker or new evidence path unavailable",
                           "qualifies_qemu_boot": False}))
         return 2

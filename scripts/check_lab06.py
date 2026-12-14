@@ -27,6 +27,7 @@ import json
 import math
 from pathlib import Path
 import re
+import selectors
 import shutil
 import subprocess
 import sys
@@ -42,7 +43,7 @@ STAGE_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
 FRAME_FIELDS = {
     "x86_64": {
         "handoff": dict(nx="1", smep="1", smap="1", x2apic="1"),
-        "mmu": dict(levels="4", smep="1", smap="1", stack_mapped="1", handoff_mapped="1"),
+        "mmu": dict(levels="4", smep="1", smap="1"),
         "trap": dict(bp_vector="3", bp_count="1", pf_vector="14", pf_count="1", pf_err="0", cr2_matched="1"),
         "timer": dict(source="x2apic_oneshot", tsc_monotonic="1"),
     },
@@ -55,9 +56,10 @@ FRAME_FIELDS = {
     },
 }
 COMMON_FIELDS = {
-    "loader": dict(exit_boot_services="1"),
+    "loader": dict(slot="0", trial="0", exit_boot_services="1"),
     "handoff": dict(granule="4096", transfer_wiped="1"),
-    "mmu": dict(granule="4096", wx="enforced", guard="unmapped"),
+    "mmu": dict(granule="4096", wx="enforced", guard="unmapped", stack_mapped="1",
+                handoff_mapped="1", bootinfo_ro="1"),
     "timer": dict(irqs="1", deferred_while_masked="1"),
     "ready": dict(granule="4096", status="brought_up"),
 }
@@ -84,6 +86,35 @@ EDK2_FIRMWARE_CANDIDATES: dict[str, tuple[str, ...]] = {
     ),
 }
 ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?=]*[A-Za-z]")
+
+
+def serial_text(raw: bytes) -> str:
+    """Allow firmware escape sequences before a marker, never repair damaged fields."""
+    lines = []
+    for line in raw.decode("utf-8", errors="replace").split("\n"):
+        before, prefix, tail = line.partition(MARKER_PREFIX)
+        lines.append(ANSI_CSI_RE.sub("", before) + prefix + tail)
+    return "\n".join(lines)
+
+
+def valid_frame_extras(arch, stage, extra):
+    """Only allow public values before serial lines can enter a saved replay."""
+    if stage == "loader":
+        return extra in ({}, {"bootinfo_validated": "1", "probe_signature": "1"},
+                         {"fault": "stall_after_loader"})
+    if stage == "handoff":
+        if arch == "aarch64":
+            return (set(extra) == {"desc", "entropy_sources"}
+                    and extra["desc"] in ("acpi", "dtb", "acpi_and_dtb")
+                    and extra["entropy_sources"] in ("1", "2"))
+        return (set(extra) == {"tsc_deadline", "invtsc", "acpi", "entropy_sources"}
+                and extra["entropy_sources"] in ("1", "2", "3")
+                and all(extra[k] in ("0", "1") for k in ("tsc_deadline", "invtsc", "acpi")))
+    if stage == "mmu":
+        size = extra.get("bootinfo_bytes")
+        return (set(extra) == {"bootinfo_bytes"} and
+                (size == "0" or (re.fullmatch("[1-5][0-9]{2}", size) and int(size) in range(272, 513, 24))))
+    return not extra
 
 
 # ---------------------------------------------------------------------------
@@ -135,6 +166,8 @@ def parse_and_judge_markers(
         }
 
     failed_line: int | None = None
+    stalled = False
+    signed_probe = False
     parsed_records: list[dict[str, object]] = []
 
     # Serial framing is LF or CRLF. Unicode splitlines()/split() also
@@ -142,10 +175,12 @@ def parse_and_judge_markers(
     for line_no, raw_line in enumerate(console_text.split("\n"), start=1):
         line = raw_line.removesuffix("\r").strip(" \t")
         if not line.startswith(MARKER_PREFIX):
-            if line.lstrip().startswith(MARKER_PREFIX) and failed_line is None:
+            if MARKER_PREFIX in line and failed_line is None:
                 return reject("MalformedMarker", line_no, "invalid marker prefix padding")
             continue
 
+        if stalled:
+            return reject("ProgressAfterStall", line_no, "marker after injected halt")
         tokens = line.split(" ")
         if failed_line is not None:
             if tokens[-1] == "ok":
@@ -196,11 +231,14 @@ def parse_and_judge_markers(
             for key, value in fields.items():
                 if kv.get(key) != value:
                     return reject("FrameObservationMismatch", line_no, f"expected {stage} {key}={value}")
-            if stage == "handoff":
-                if not re.fullmatch("[1-9][0-9]*", kv.get("entropy_sources", "")):
-                    return reject("FrameObservationMismatch", line_no, "missing entropy source")
-                if expected_arch == "aarch64" and kv.get("desc") not in ("acpi", "dtb"):
-                    return reject("FrameObservationMismatch", line_no, "missing platform description")
+            extra = {k: v for k, v in kv.items() if k not in fields and k not in ("arch", "attempt")}
+            if not valid_frame_extras(expected_arch, stage, extra):
+                return reject("FrameObservationMismatch", line_no, "unexpected or missing public fields")
+            stalled = stage == "loader" and "fault" in extra
+            if stage == "loader":
+                signed_probe = "probe_signature" in extra
+            if stage == "mmu" and signed_probe != (extra["bootinfo_bytes"] != "0"):
+                return reject("FrameObservationMismatch", line_no, "BootInfo size disagrees with loader")
         seen_stages.append(stage)
         parsed_records.append({"line": line_no, "stage": stage, "verdict": verdict_tok,
                                "fields": {"arch": expected_arch, "attempt": expected_attempt}})
@@ -316,7 +354,7 @@ def judge_serial(arch: str, attempt: str, raw: bytes, *, timed_out: bool,
                  firmware_only: bool = False, frame_profile: bool = False,
                  returncode: int = 0) -> dict[str, object]:
     """A deadline is a guest failure only after observing the requested target."""
-    text = ANSI_CSI_RE.sub("", raw.decode("utf-8", errors="replace"))
+    text = serial_text(raw)
     banner = any(tok in text for tok in ("UEFI", "EFI", "BdsDxe", "FOS_BOOT:"))
     markers = parse_and_judge_markers(text, arch, attempt, frame_profile=frame_profile)
     stages = markers["stages_passed"]
@@ -336,11 +374,14 @@ def judge_serial(arch: str, attempt: str, raw: bytes, *, timed_out: bool,
         code = 1 if error else 0
     stall_marker = (f"FOS_BOOT:loader arch={arch} attempt={attempt} slot=0 trial=0 "
                     "exit_boot_services=1 fault=stall_after_loader ok")
+    stall_observed = (not firmware_only and timed_out and error == "GuestTimeoutHang"
+                      and stages == ["loader"] and any(line.removesuffix("\r") == stall_marker
+                                                       for line in text.split("\n")))
     return dict(unit="fos-8cs", arch=arch, attempt=attempt,
                 verdict=("passed", "failed", "did-not-run")[code], exit_code=code,
                 error_code=error, firmware_banner_seen=banner, serial_bytes_captured=len(raw),
                 stages_passed=stages, stage_count=len(stages), first_bad_line=markers.get("first_bad_line"),
-                stall_observed=timed_out and stages == ["loader"] and stall_marker in text.splitlines())
+                stall_observed=stall_observed)
 
 
 def run_qemu_boot_attempt(
@@ -584,16 +625,30 @@ def classify_boot_outcome(
         return dict(unit="fos-8cs", arch=arch, attempt=attempt, verdict="failed",
                     exit_code=1, error_code="InvalidAttemptId")
     if scenario == "hang":
-        # Observe the intended simulated loader before exercising the deadline.
+        # Python startup isn't part of the simulated guest's hang deadline.
+        # Require actual child output before starting that clock. A launcher
+        # that never prints anything cannot satisfy the hang control.
         marker = f"FOS_BOOT:loader arch={arch} attempt={attempt} ok"
         try:
-            subprocess.run(
+            with subprocess.Popen(
                 [sys.executable, "-ISB", "-c",
                  "import sys, time; print(sys.argv[1], flush=True); time.sleep(5)", marker],
-                capture_output=True,
-                check=False,
-                timeout=timeout_sec,
-            )
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            ) as child, selectors.DefaultSelector() as ready:
+                try:
+                    ready.register(child.stdout, selectors.EVENT_READ)
+                    if not ready.select(timeout=5):
+                        return judge_serial(arch, attempt, b"", timed_out=True)
+                    output, _ = child.communicate(timeout=timeout_sec)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    output, _ = child.communicate()
+                    return judge_serial(arch, attempt, output, timed_out=True)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                if not output:
+                    return judge_serial(arch, attempt, output, timed_out=False)
             return {
                 "unit": "fos-8cs",
                 "arch": arch,
@@ -603,8 +658,6 @@ def classify_boot_outcome(
                 "error_code": "UnexpectedEarlyExit",
                 "detail": "seeded hang guest exited without timing out",
             }
-        except subprocess.TimeoutExpired as exc:
-            return judge_serial(arch, attempt, exc.stdout or b"", timed_out=True)
         except OSError:
             return dict(unit="fos-8cs", arch=arch, attempt=attempt, verdict="did-not-run",
                         exit_code=2, error_code="UnavailableRunner")

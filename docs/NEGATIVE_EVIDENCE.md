@@ -21,11 +21,33 @@
 
 ## Frame bring-up
 
+- C8 / `fos-n2tl3` found that taking the minimum and maximum executable
+  section addresses could mark a gap or read-only data executable. Reject
+  those layouts before constructing the early identity tables.
+
+- C5 / `fos-n2tl3` found that the signed Arm probe ended at the loader.
+  x86 preserved a writable snapshot across CR3. Neither old marker stream
+  demonstrates a protected Frame copy. Require the MMU observations on both
+  architectures and reject a signed loader followed by an empty copy.
+
 - C1 / `fos-aw9zc` remains open. The isolated Frame and EFI targets contain
   unsafe sites while the GOV.02 inventory is empty. QEMU boot evidence cannot
   qualify the unsafe ledger.
 - C8 / `fos-typ` fixed an invented timer interrupt on incomplete Arm descriptions.
   Refuse a missing or invalid physical timer PPI before programming the GIC.
+- C1 / C8 / `fos-n2tl3` found seven raw Arm table reads that trusted firmware
+  pointers or checksums as bounds. The EFI loader now checks the header and
+  full span in one live EFI descriptor before reading. Requiring ACPI memory
+  for the installed device tree rejected QEMU's type 4 blob. Allow type 4 only
+  at the installed DT address before exiting boot services. The remaining private
+  read assumes initialized, stable firmware memory. Reject unmapped spans.
+  Its compiled inventory and unsafe-ledger coverage still require `fos-aw9zc`.
+- C5 / `fos-n2tl3` found that a healthy marker stream could carry unknown
+  fields or continue after a claimed stall. The judge rejects both. The
+  full-native lane requires a separate observed stall before it can pass.
+- C8 / `fos-n2tl3` corrected optional ESP settings that could silently default
+  on read errors, accept duplicate keys or ignore an x86 granule request.
+  Only a missing config selects file-level defaults.
 
 ## Abandoned Optimizations and Killed Hypotheses
 

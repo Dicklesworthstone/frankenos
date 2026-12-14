@@ -301,10 +301,14 @@ mod uefi_entry {
         let li = unsafe { &*(li_ptr as *const EfiLoadedImageProtocol) };
         let image_base = li.image_base as u64;
         let image_size = li.image_size;
-        if image_base == 0 || image_size < 0x1000 {
+        if image_base == 0
+            || !image_base.is_multiple_of(4096)
+            || image_size < crate::cfg::PE_HEADER_BYTES as u64
+            || image_base.checked_add(image_size).is_none()
+        {
             return None;
         }
-        let hdr_len = (image_size as usize).min(4096);
+        let hdr_len = crate::cfg::PE_HEADER_BYTES;
         // SAFETY: UEFI guarantees `[image_base, image_base + image_size)` is mapped and readable.
         let hdr_slice = unsafe { core::slice::from_raw_parts(li.image_base as *const u8, hdr_len) };
         let range = parse_pe_exec_range(hdr_slice)?;
@@ -498,23 +502,92 @@ mod uefi_entry {
         }
     }
 
-    fn exit_boot_services_retry(image_handle: EfiHandle, bs: &EfiBootServices) -> bool {
-        let mut map_buf = [0u8; 32 * 1024];
-        for _ in 0..8 {
-            let mut map_size = map_buf.len();
-            let mut map_key = 0usize;
-            let mut desc_size = 0usize;
-            let mut desc_ver = 0u32;
-            let gm = (bs.get_memory_map)(
-                &mut map_size,
-                map_buf.as_mut_ptr(),
-                &mut map_key,
-                &mut desc_size,
-                &mut desc_ver,
+    #[repr(align(8))]
+    struct MapBuffer([u8; 32 * 1024]);
+
+    fn memory_map<'a>(
+        bs: &EfiBootServices,
+        buf: &'a mut MapBuffer,
+    ) -> Option<(&'a [u8], usize, usize)> {
+        let mut size = buf.0.len();
+        let (mut key, mut stride, mut version) = (0, 0, 0);
+        if (bs.get_memory_map)(
+            &mut size,
+            buf.0.as_mut_ptr(),
+            &mut key,
+            &mut stride,
+            &mut version,
+        ) != EFI_SUCCESS
+            || version != 1
+            || stride < 40
+            || size == 0
+            || !size.is_multiple_of(stride)
+        {
+            return None;
+        }
+        Some((buf.0.get(..size)?, stride, key))
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline(never)]
+    fn arm_resources(
+        bs: &EfiBootServices,
+        rsdp: u64,
+        dtb: u64,
+        probe: bool,
+    ) -> Option<[Option<fos_frame_aarch64::discovery::PlatformResources>; 2]> {
+        use fos_frame_aarch64::discovery::{
+            DiscoverySource, discover_acpi, discover_dtb, table_memory_type, table_range_allowed,
+        };
+        let mut buf = MapBuffer([0; 32 * 1024]);
+        let (map, stride, _) = memory_map(bs, &mut buf)?;
+        if probe {
+            use core::fmt::Write as _;
+            let mut line = fos_frame_aarch64::markers::MarkerBuf::new();
+            let _ = writeln!(
+                line,
+                "FOS_OQ60:table_memory rsdp={:?} dtb={:?}",
+                table_memory_type(map, stride, rsdp, 36),
+                table_memory_type(map, stride, dtb, 40)
             );
-            if gm != EFI_SUCCESS {
-                return false;
+            fos_frame_aarch64::hw::pl011_write_str(line.as_str());
+        }
+        let read = |source, addr: u64, len: usize| {
+            if (source == DiscoverySource::DeviceTree && addr != dtb)
+                || !table_range_allowed(map, stride, addr, len, source)
+            {
+                return None;
             }
+            // SAFETY: The live UEFI mapping must expose initialized, immutable
+            // configuration tables. Require one readable table descriptor for
+            // the entire nonzero span, including headers. No firmware call or
+            // allocation intervenes and only decoded scalars escape this scope.
+            #[allow(unsafe_code)]
+            let bytes = unsafe { core::slice::from_raw_parts(addr as *const u8, len) };
+            Some(bytes)
+        };
+        let acpi = (rsdp != 0)
+            .then(|| discover_acpi(rsdp, |addr, len| read(DiscoverySource::Acpi, addr, len)))
+            .transpose()
+            .ok()?;
+        let tree = (dtb != 0)
+            .then(|| {
+                discover_dtb(dtb, |addr, len| {
+                    read(DiscoverySource::DeviceTree, addr, len)
+                })
+            })
+            .transpose()
+            .ok()?;
+        Some([acpi, tree])
+    }
+
+    #[inline(never)]
+    fn exit_boot_services_retry(image_handle: EfiHandle, bs: &EfiBootServices) -> bool {
+        let mut map_buf = MapBuffer([0; 32 * 1024]);
+        for _ in 0..8 {
+            let Some((_, _, map_key)) = memory_map(bs, &mut map_buf) else {
+                return false;
+            };
             if (bs.exit_boot_services)(image_handle, map_key) == EFI_SUCCESS {
                 return true;
             }
@@ -608,7 +681,7 @@ mod uefi_entry {
             Ok(None) => BootCfg::default_for_arch(is_aarch64),
         };
 
-        if !is_aarch64 && boot_cfg.requested_granule != 4096 {
+        if boot_cfg.check_granule(is_aarch64).is_err() {
             emit_early_loader_marker(boot_cfg.attempt(), false, "reason=unsupported_granule");
             (rs.reset_system)(EFI_RESET_SHUTDOWN, 1, 0, core::ptr::null());
         }
@@ -635,6 +708,12 @@ mod uefi_entry {
         let acpi_rsdp = firmware_tables.0;
         #[cfg(target_arch = "aarch64")]
         let dtb_ptr = firmware_tables.1;
+        #[cfg(target_arch = "aarch64")]
+        let Some([acpi, dtb]) = arm_resources(bs, acpi_rsdp, dtb_ptr, boot_cfg.probe_firmware)
+        else {
+            emit_early_loader_marker(boot_cfg.attempt(), false, "reason=invalid_firmware_tables");
+            (rs.reset_system)(EFI_RESET_SHUTDOWN, 1, 0, core::ptr::null());
+        };
 
         // Optional OQ-60 firmware presentation probe (`probe_firmware=1`): emit observed
         // UEFI tables, GIC/MSI/SPCR/MCFG resources, and CPU ID features over UEFI ConOut
@@ -655,8 +734,6 @@ mod uefi_entry {
             {
                 let ids = fos_frame_aarch64::hw::probe_arm_ids();
                 let feats = fos_frame_aarch64::features::ArmFeatures::from_raw(ids);
-                let acpi = fos_frame_aarch64::hw::discover_from_acpi(acpi_rsdp);
-                let dtb = fos_frame_aarch64::hw::discover_from_dtb(dtb_ptr);
                 let mut line = fos_frame_aarch64::markers::MarkerBuf::new();
                 let _ = writeln!(
                     line,
@@ -794,11 +871,12 @@ mod uefi_entry {
         {
             fos_frame_aarch64::hw::early_bringup(fos_frame_aarch64::HandoffConfig {
                 attempt: boot_cfg.attempt(),
+                boot_info_probe: (probe_len != 0).then_some(&wire[..probe_len]),
                 requested_granule: boot_cfg.requested_granule,
                 probe_unmapped_vectors: boot_cfg.probe_unmapped_vectors,
                 firmware_seed,
-                acpi_rsdp,
-                dtb_ptr,
+                acpi,
+                dtb,
                 text_start,
                 text_end,
                 transfer_secret_zeroized: transfer_wiped,
@@ -827,8 +905,31 @@ mod uefi_entry {
 }
 
 #[cfg(not(target_os = "uefi"))]
+fn json_path(path: &str) -> String {
+    use std::fmt::Write;
+    let mut escaped = String::new();
+    for c in path.chars() {
+        match c {
+            '"' | '\\' => {
+                escaped.push('\\');
+                escaped.push(c);
+            }
+            '\0'..='\x1f' => {
+                let _ = write!(escaped, "\\u{:04x}", u32::from(c));
+            }
+            _ => escaped.push(c),
+        }
+    }
+    escaped
+}
+
+#[cfg(not(target_os = "uefi"))]
 fn main() {
     let mut args = std::env::args().skip(1);
+    if args.len() > 2 {
+        eprintln!("expected a single option and path");
+        std::process::exit(2);
+    }
     if let Some(flag) = args.next() {
         match flag.as_str() {
             "--inspect-pe" => {
@@ -836,12 +937,20 @@ fn main() {
                     eprintln!("usage: fos-boot --inspect-pe <path.efi>");
                     std::process::exit(2);
                 };
-                let Ok(bytes) = std::fs::read(&path) else {
+                let Ok(mut file) = std::fs::File::open(&path) else {
                     eprintln!("failed to read `{path}`");
                     std::process::exit(2);
                 };
-                match cfg::parse_pe_exec_range(&bytes) {
+                let mut bytes = [0; cfg::PE_HEADER_BYTES];
+                let Some(len) =
+                    cfg::read_bounded(&mut bytes, |dst| std::io::Read::read(&mut file, dst).ok())
+                else {
+                    eprintln!("PE header read failed");
+                    std::process::exit(2);
+                };
+                match cfg::parse_pe_exec_range(&bytes[..len]) {
                     Some(range) => {
+                        let path = json_path(&path);
                         println!(
                             "{{\"tool\":\"fos-boot\",\"pe\":\"{path}\",\"text_start_rva\":{},\"text_end_rva\":{}}}",
                             range.start_rva, range.end_rva
@@ -870,7 +979,10 @@ fn main() {
                     eprintln!("BOOT.CFG read failed");
                     std::process::exit(2);
                 };
-                match cfg::BootCfg::parse(&bytes[..len], false) {
+                match cfg::BootCfg::parse(&bytes[..len], false).and_then(|cfg| {
+                    cfg.check_granule(false)?;
+                    Ok(cfg)
+                }) {
                     Ok(parsed) => {
                         println!(
                             "{{\"tool\":\"fos-boot\",\"attempt\":\"{}\",\"granule\":{}}}",
