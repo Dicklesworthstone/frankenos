@@ -99,6 +99,35 @@ MIR_CASES = {
     ],
     mir.LANE: [mir.TEST],
 }
+# Other separate-workspace crates whose own suites and clippy gate landings
+# (fos-5fah8). Each target source maps to (kind, Cargo name, suite); a None
+# suite is a harness that must still run and report zero tests.
+ISOLATED = {
+    "fos-kernel-crypto": dict(
+        root="lab/fos-kernel-crypto",
+        targets={
+            "src/lib.rs": ("lib", "fos_kernel_crypto", "fos-kernel-crypto"),
+            "src/main.rs": ("bin", "fos-kernel-crypto", None),
+            "tests/vectors.rs": ("test", "vectors", "vectors"),
+            "tests/gov06_e2e.rs": ("test", "gov06_e2e", "gov06_e2e"),
+        },
+        cases={
+            "fos-kernel-crypto": ["hpke::tests::rfc9180_appendix_a21_internal_key_schedule_matches"],
+            "vectors": [
+                "blake3_official_published_vectors_and_streaming_equivalence",
+                "sha512_fips_180_4_published_vectors",
+                "ed25519_rfc8032_published_vectors_and_bad_signature_negative_controls",
+                "sha256_hmac_hkdf_published_vectors_and_controls",
+                "chacha20_poly1305_rfc8439_published_vectors_and_negative_controls",
+                "x25519_rfc7748_published_vectors_and_low_order_rejection",
+                "hpke_rfc9180_appendix_a21_base_mode_vectors_and_controls",
+                "swap_aead_plan_19_6_roundtrip_and_hostile_block_service_controls",
+                "crash_seal_plan_31_5_prearmed_single_use_and_rel06_controls",
+            ],
+            "gov06_e2e": ["gov06_e2e_harness_passes_all_cases"],
+        },
+    ),
+}
 PYTHON_SUITES = {
     "runner-controls": ("scripts/test_landing_gate.py", "Landing", 47),
     "security-spec": ("scripts/test_security_spec.py", "SecuritySpec", 5),
@@ -395,6 +424,57 @@ def freeze_mir():
     names = [case for row in fixtures.values() for case in row["cases"]]
     require(names and len(names) == len(set(names)), "empty or ambiguous fos-mir-gate inventory")
     return fixtures
+
+
+def isolated_inventory(crate, metadata):
+    """Match every Cargo target of a separate-workspace crate to its reviewed suite."""
+    spec = ISOLATED[crate]
+    root = (ROOT / "crates" / spec["root"]).resolve()
+    require(Path(metadata["workspace_root"]).resolve() == root, f"foreign {crate} Cargo workspace")
+    expected = dict(spec["targets"])
+    harnesses = {}
+    for package in metadata["packages"]:
+        require(package["name"] == crate, f"foreign {crate} package")
+        for target in package["targets"]:
+            source = Path(target["src_path"]).resolve().relative_to(root).as_posix()
+            require(source in expected, f"unreviewed or repeated {crate} target {source}")
+            kind, name, suite = expected.pop(source)
+            require((target["kind"], target["name"], target["test"], target["doctest"])
+                    == ([kind], name, True, kind == "lib"), f"changed {crate} target {source}")
+            stem = name.replace("-", "_")
+            banner = f"{source} {stem}" if kind == "test" else f"unittests {source} {stem}"
+            require(banner not in harnesses, f"ambiguous {crate} target {banner}")
+            harnesses[banner] = suite
+            if kind == "lib":
+                harnesses[f"Doc-tests {stem}"] = None
+    require(not expected, f"omitted {crate} targets {sorted(expected)}")
+    return harnesses
+
+
+def freeze_isolated(crate):
+    """Freeze the reviewed test names and source digest of each suite."""
+    spec = ISOLATED[crate]
+    suites = {suite: source for source, (_, _, suite) in spec["targets"].items() if suite}
+    require(set(suites) == set(spec["cases"]), f"missing or unreviewed {crate} suites")
+    fixtures = {}
+    for suite, source in suites.items():
+        cases = spec["cases"][suite]
+        require(cases and len(cases) == len(set(cases)), f"empty or duplicate {crate} cases")
+        fixtures[suite] = dict(embedding="Static", cases=cases,
+                               fixture=sha(ROOT / "crates" / spec["root"] / source))
+    return fixtures
+
+
+def isolated_commands(remote):
+    """Each crate's whole test suite and clippy, on the same verified remote rails."""
+    commands = {}
+    for crate, spec in ISOLATED.items():
+        manifest = f"crates/{spec['root']}/Cargo.toml"
+        common = ["--manifest-path", manifest, "--locked", "--offline", "-j", "2"]
+        commands[f"{crate}-clippy"] = remote + ["clippy", *common, "--all-targets",
+                                                "--", "-D", "warnings"]
+        commands[f"{crate}-test"] = remote + ["test", *common, "--no-fail-fast"]
+    return commands
 
 
 # Empty harnesses are still required in Cargo's output. They cannot supply
@@ -946,6 +1026,8 @@ def judge(expected, report):
         require(lanes == subjects(expected["mode"] == "staged"), "invalid subject inventory")
         require(G0 and set(G0).isdisjoint(expected["commands"]), "unverified G0 producer")
     results = dict.fromkeys(lanes, MISSING)
+    isolated = expected.get("isolated", {})
+    isolated_tests = {f"{crate}-test": crate for crate in isolated}
     seen = set()
     for receipt in report["receipts"]:
         target = receipt["target"]
@@ -968,6 +1050,9 @@ def judge(expected, report):
             results[target] = gov09_g2_verdict(log, rc, expected)
         elif target == gov02.LANE:
             results[target] = gov02_verdict(log, rc, expected)
+        elif target in isolated_tests:
+            crate = isolated[isolated_tests[target]]
+            results.update(tests(log, rc, crate["fixtures"], crate["harnesses"], aggregate=target))
         elif target == "cargo-test":
             # A staged preview with no changed paths still runs --no-overlay.
             # It retains the unrun committed-tree obligation either way.
@@ -994,6 +1079,8 @@ def judge(expected, report):
         results[mir.G2_LANE] = MISSING
     extra = ([*expected["mir_fixtures"], "fos-mir-gate-test"]
              if "mir_fixtures" in expected else [])
+    for target, crate in isolated_tests.items():
+        extra += [*isolated[crate]["fixtures"], target]
     for name in [*expected["commands"], *expected["fixtures"], *extra]:
         results.setdefault(name, MISSING)
     return results
@@ -1171,14 +1258,21 @@ def main():
         "--config", f'env.FOS_MIR_RUN="{run}"', "--", "--show-output",
     ]
     commands[G2_BUILD], commands[mir.G2_LANE] = g2_commands(remote)
+    commands.update(isolated_commands(remote))
     commands[gov02.LANE] = remote + [
         "test", "--locked", "--offline", "-j", "2", "-p", "registry-check",
         "--test", "gov02_e2e", "--config", f'env.FOS_GOV02_RUN="{run}"',
         "--", "--show-output",
     ]
     mir_harnesses, mir_ignored = mir_inventory(mir_cargo_metadata())
+    isolated = {crate: dict(fixtures=freeze_isolated(crate), harnesses=isolated_inventory(
+                    crate, cargo_metadata(ROOT / "crates" / spec["root"] / "Cargo.toml")))
+                for crate, spec in ISOLATED.items()}
+    suites = [s for c in isolated.values() for s in c["fixtures"]]
+    require(len(suites) == len(set(suites))
+            and set(suites).isdisjoint([*TARGETS, *MIR_TARGETS, *commands]), "ambiguous suite name")
     manifest = dict(tree=args.tree, base=args.base, mode=args.mode, run=run,
-                    harnesses=inventory(cargo_metadata()),
+                    harnesses=inventory(cargo_metadata()), isolated=isolated,
                     mir_harnesses=mir_harnesses,
                     mir_ignored=mir_ignored,
                     mir_fixtures=freeze_mir(),

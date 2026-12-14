@@ -39,6 +39,17 @@ def source_graph(edges, optional=()):
     return dict(version=1, packages=packages, resolve=dict(nodes=nodes), workspace_members=["a"])
 
 
+def signed(command, body, worker="worker"):
+    """A Cargo log for `command` with a worker receipt over the fixture file set."""
+    cargo = " ".join(f"'{arg}'" if "=" in arg else arg for arg in command[command.index("--") + 1:])
+    source = dict(schema="rch.source_content_receipt.v1", root_count=1, worker_id=worker,
+                  command_exit_code=0, command_sha256=hashlib.sha256(cargo.encode()).hexdigest(),
+                  roots=[dict(is_primary=True, file_count=1, files=[
+                      dict(path="src", sha256="hash", byte_count=42, executable=False)])])
+    source["receipt_root"] = hashlib.sha256(json.dumps(source, separators=(",", ":")).encode()).hexdigest()
+    return f"{body}[RCH] remote {worker} (1.0s)\n[RCH] source content receipt: {json.dumps(source)}\n"
+
+
 class Landing(unittest.TestCase):
     def setUp(self):
         self.expected = dict(tree="a", lock="b", run="c", mode="fixture", subjects={},
@@ -1389,6 +1400,79 @@ class Landing(unittest.TestCase):
         # A failure stays a failure, and a verified build never promotes an unrun lane.
         self.assertEqual(judged(None, gate.FAIL)[1], gate.FAIL)
         self.assertEqual(judged(built, gate.MISSING), (gate.PASS, gate.MISSING))
+
+    def test_isolated_crate_inventory_rejects_unreviewed_renamed_doctest_and_missing_targets(self):
+        crate = "fos-kernel-crypto"
+        metadata = gate.cargo_metadata(gate.ROOT / "crates" / gate.ISOLATED[crate]["root"] / "Cargo.toml")
+        self.assertEqual(gate.isolated_inventory(crate, metadata), {
+            "unittests src/lib.rs fos_kernel_crypto": crate,
+            "Doc-tests fos_kernel_crypto": None,
+            "unittests src/main.rs fos_kernel_crypto": None,
+            "tests/vectors.rs vectors": "vectors",
+            "tests/gov06_e2e.rs gov06_e2e": "gov06_e2e",
+        })
+        for change in ("extra", "renamed", "doctest", "missing", "foreign"):
+            data = copy.deepcopy(metadata)
+            targets = data["packages"][0]["targets"]
+            vectors = next(t for t in targets if t["name"] == "vectors")
+            if change == "extra":
+                targets.append(dict(vectors, name="more",
+                                    src_path=vectors["src_path"].replace("vectors.rs", "more.rs")))
+            elif change == "renamed":
+                vectors["name"] = "other"
+            elif change == "doctest":
+                vectors["doctest"] = True
+            elif change == "missing":
+                targets.remove(vectors)
+            else:
+                data["workspace_root"] = str(gate.ROOT)
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, crate):
+                gate.isolated_inventory(crate, data)
+
+    def test_isolated_crate_suites_gate_on_every_frozen_case(self):
+        crate = "fos-kernel-crypto"
+        remote = ["rch", "exec", "--require-remote", "--", "cargo"]
+        commands = gate.isolated_commands(remote)
+        clippy, target = commands[f"{crate}-clippy"], f"{crate}-test"
+        self.assertEqual(clippy[clippy.index("--all-targets"):], ["--all-targets", "--", "-D", "warnings"])
+        self.assertIn("crates/lab/fos-kernel-crypto/Cargo.toml", commands[target])
+        fixtures = gate.freeze_isolated(crate)
+        harnesses = {
+            "unittests src/lib.rs fos_kernel_crypto": crate,
+            "unittests src/main.rs fos_kernel_crypto": None,
+            "tests/vectors.rs vectors": "vectors",
+            "tests/gov06_e2e.rs gov06_e2e": "gov06_e2e",
+            "Doc-tests fos_kernel_crypto": None,
+        }
+        blocks = []
+        for banner, suite in harnesses.items():
+            cases = fixtures[suite]["cases"] if suite else []
+            if banner.startswith("Doc-tests "):
+                head = f"   {banner}\n"
+            else:
+                path, stem = banner.rsplit(" ", 1)
+                head = f"     Running {path} (target/debug/deps/{stem}-0123abcd)\n"
+            body = "".join(f"test {case} ... ok\n" for case in cases)
+            blocks.append(f"{head}running {len(cases)} tests\n{body}test result: ok. {len(cases)} passed; "
+                          "0 failed; 0 ignored; 0 measured; 0 filtered out;\n")
+        complete = "".join(blocks)
+        expected = dict(self.expected, commands={target: commands[target]},
+                        isolated={crate: dict(fixtures=fixtures, harnesses=harnesses)})
+
+        def judged(rc, log):
+            row = gate.record(expected, target, rc, signed(commands[target], log))
+            result = gate.judge(expected, dict(manifest=expected, receipts=[row]))
+            return {k: result[k] for k in (crate, "vectors", "gov06_e2e", target)}
+
+        self.assertEqual(set(judged(0, complete).values()), {gate.PASS})
+        one = "test sha256_hmac_hkdf_published_vectors_and_controls ... ok"
+        failed = judged(101, complete.replace(one, one.replace("ok", "FAILED")))
+        self.assertEqual((failed["vectors"], failed[target]), (gate.FAIL, gate.FAIL))
+        dropped = judged(0, complete.replace(one + "\n", ""))
+        self.assertEqual((dropped["vectors"], dropped[target]), (gate.MISSING, gate.MISSING))
+        no_doc = judged(0, complete.split("   Doc-tests ")[0])
+        self.assertEqual(no_doc[target], gate.MISSING)
+        self.assertEqual(judged(None, "runner timeout")[target], gate.MISSING)
 
     def test_product_rejects_smaller_or_self_approved_inventory(self):
         lanes = gate.subjects(False)

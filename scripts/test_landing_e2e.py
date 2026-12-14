@@ -62,6 +62,8 @@ CASES = {
     "mir-g1-e2e-forged": (1, "failed  gov09_g1_e2e"),
     "mir-g2-lane-fail": (1, "failed  " + gate.mir.G2_LANE),
     "mir-g2-build-missing": (2, "did not run  " + gate.G2_BUILD),
+    "crypto-clippy-fail": (1, "failed  fos-kernel-crypto-clippy"),
+    "crypto-vector-fail": (1, "failed  vectors"),
     "mixed": (1, "failed  runner-controls"),
     "wrong-worker": (1, "remote worker mismatch"),
     "interrupted": (1, "malformed receipt JSON"),
@@ -103,6 +105,8 @@ BASELINES = {
     "mir-g1-e2e-forged": ("gov09_g1_e2e", "fos-mir-gate-test"),
     "mir-g2-lane-fail": (),
     "mir-g2-build-missing": (gate.G2_BUILD,),
+    "crypto-clippy-fail": ("fos-kernel-crypto-clippy",),
+    "crypto-vector-fail": ("vectors", "fos-kernel-crypto-test"),
     "mixed": ("runner-controls", "check", "cargo-test"),
     "wrong-worker": ("check",),
     "forged": ("cargo-test",),
@@ -259,6 +263,13 @@ def variant(name, original, failure, canary):
         replace(gate.mir.G2_LANE, 1, 'row=gov09-g2 {"case":"hosted-escape-rejected","status":"failed"}')
     elif name == "mir-g2-build-missing":
         rows.pop(by_name[gate.G2_BUILD])
+    elif name == "crypto-clippy-fail":
+        replace("fos-kernel-crypto-clippy", 101, "error: clippy denied warning")
+    elif name == "crypto-vector-fail":
+        log = rows[by_name["fos-kernel-crypto-test"]]["log"]
+        old = "test sha256_hmac_hkdf_published_vectors_and_controls ... ok"
+        gate.require(log.count(old) == 1, "missing fos-kernel-crypto vectors test line")
+        replace("fos-kernel-crypto-test", 101, log.replace(old, old.replace("... ok", "... FAILED")))
     elif name == "mir-missing":
         rows.pop(by_name[gate.mir.LANE])
     elif name.startswith("mir-"):
@@ -363,6 +374,13 @@ def campaign(path):
                     g2 = {state + gate.mir.G2_LANE for state in ("passed  ", "did not run  ")}
                     valid &= verdicts == ["failed  " + gate.mir.G2_LANE if line in g2
                                           else line for line in original_verdicts]
+                elif name == "crypto-clippy-fail":
+                    valid &= verdicts == ["failed  fos-kernel-crypto-clippy"
+                                          if line == "passed  fos-kernel-crypto-clippy"
+                                          else line for line in original_verdicts]
+                elif name == "crypto-vector-fail":
+                    valid &= ("failed  vectors" in verdicts
+                              and "failed  fos-kernel-crypto-test" in verdicts)
                 elif name == "mir-g2-build-missing":
                     # Without its build, the G2 lane cannot keep a pass.
                     # The build is a command, not a lane: its unrun cell is listed last.
