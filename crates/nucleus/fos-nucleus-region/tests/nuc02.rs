@@ -1,0 +1,455 @@
+//! Unit and Miri suite for `NUC.02` (`fos-yvfi6` and all 8 child units).
+#![forbid(unsafe_code)]
+
+use fos_frame_sync::AllocBudget;
+use fos_nucleus_object::{HandleValue, RegionPhase, Rights};
+use fos_nucleus_region::{
+    Budget, CancelKind, CleanupState, ObligationDecision, ObligationKind, Payer, ROOT_REGION,
+    RegionError, RegionOp, RegionOutcome, RegionReply, RegionRuntime, SUPPORTED_PAGE_SIZES,
+    Traffic,
+};
+
+/// `fos-7t7q` + `fos-u2qg`: funded close reserves, multi-dimensional carving, attribute meet,
+/// memory guarantees/limits, failed reservation rollback, and OOM atomicity.
+#[test]
+fn fos_7t7q_u2qg_funded_tree_carving_memory_guarantees_and_rollback() {
+    let mut budget = AllocBudget::unlimited();
+    let root_grant = Budget {
+        cost: 12,
+        cpu: 10,
+        traffic: Traffic {
+            io_bytes: 500,
+            io_ops: 10,
+            network_bytes: 200,
+            audit_bytes: 100,
+        },
+        memory_guarantee: 8,
+        memory_limit: 10,
+        priority_ceiling: 4,
+        deadline: 90,
+    };
+    let mut rt = RegionRuntime::with_budget(root_grant, true, 4096, &mut budget).unwrap();
+    // Root withholds 1 protected CPU unit at creation.
+    assert_eq!(rt.accounts()[ROOT_REGION].cpu_protected, Some(1));
+    assert_eq!(rt.accounts()[ROOT_REGION].cpu_free, 9);
+
+    // Guarantee > limit rejected cleanly.
+    let bad_guar = Budget {
+        cost: 1,
+        cpu: 2,
+        traffic: Traffic::ZERO,
+        memory_guarantee: 5,
+        memory_limit: 4,
+        priority_ceiling: 8,
+        deadline: 80,
+    };
+    assert_eq!(
+        rt.step(RegionOp::CarveBudget(ROOT_REGION, bad_guar), &mut budget),
+        Err(RegionError::Exhausted)
+    );
+
+    // Valid carve caps priority_ceiling (9 -> 4) and deadline (120 -> 90), withholds 1 CPU teardown.
+    let child_grant = Budget {
+        cost: 5,
+        cpu: 4,
+        traffic: Traffic {
+            io_bytes: 100,
+            io_ops: 2,
+            network_bytes: 50,
+            audit_bytes: 25,
+        },
+        memory_guarantee: 4,
+        memory_limit: 20, // capped to root's 10
+        priority_ceiling: 9,
+        deadline: 120,
+    };
+    let c1 = match rt
+        .step(
+            RegionOp::CarveWithGrace(ROOT_REGION, child_grant, 2),
+            &mut budget,
+        )
+        .unwrap()
+    {
+        RegionReply::Child(id) => id,
+        _ => panic!("expected Child"),
+    };
+    assert_eq!(rt.accounts()[c1].grant.priority_ceiling, 4);
+    assert_eq!(rt.accounts()[c1].grant.deadline, 90);
+    assert_eq!(rt.accounts()[c1].grant.memory_limit, 10);
+    assert_eq!(rt.accounts()[c1].cpu_protected, Some(1));
+    assert_eq!(rt.accounts()[c1].cpu_grace, Some(2));
+    assert_eq!(rt.accounts()[c1].cpu_free, 1);
+
+    // Carve failing on any single dimension (e.g., cost=8 or cpu=6 or traffic.io_ops=99) leaves root untouched.
+    let snap_root = rt.accounts()[ROOT_REGION].clone();
+    assert_eq!(
+        rt.step(RegionOp::Carve(ROOT_REGION, 8), &mut budget),
+        Err(RegionError::Exhausted)
+    );
+    let bad_traffic = Budget {
+        cost: 1,
+        cpu: 1,
+        traffic: Traffic {
+            io_bytes: 0,
+            io_ops: 99,
+            network_bytes: 0,
+            audit_bytes: 0,
+        },
+        memory_guarantee: 0,
+        memory_limit: 10,
+        priority_ceiling: 4,
+        deadline: 80,
+    };
+    assert_eq!(
+        rt.step(RegionOp::CarveBudget(ROOT_REGION, bad_traffic), &mut budget),
+        Err(RegionError::Exhausted)
+    );
+    assert_eq!(rt.accounts()[ROOT_REGION], snap_root);
+
+    // Exhaust spare Vec capacity, then inject OOM on allocation #1 and #2 to prove exact rollback
+    // of both `scratch_load` and `accounts` plus parent balances!
+    let mut hit_oom = false;
+    let mut oom_probe_rt = RegionRuntime::new_cost(100, 4096, &mut budget).unwrap();
+    for step_idx in 0..8 {
+        let before = oom_probe_rt.accounts()[ROOT_REGION].clone();
+        let len_before = oom_probe_rt.accounts().len();
+        let mut oom = AllocBudget::fail_on(1);
+        match oom_probe_rt.step(RegionOp::Carve(ROOT_REGION, 1), &mut oom) {
+            Err(RegionError::OutOfMemory) => {
+                assert_eq!(oom_probe_rt.accounts()[ROOT_REGION], before);
+                assert_eq!(oom_probe_rt.accounts().len(), len_before);
+                hit_oom = true;
+                break;
+            }
+            Ok(RegionReply::Child(_)) => {
+                // Spare capacity absorbed this carve; keep filling until growth hits OOM.
+                let _ = step_idx;
+            }
+            other => panic!("unexpected carve outcome during OOM probe: {other:?}"),
+        }
+    }
+    assert!(hit_oom, "must trigger real Vec growth OOM during carve");
+    oom_probe_rt.verify_invariants().unwrap();
+    rt.verify_invariants().unwrap();
+}
+
+/// `fos-we21` + `fos-r8g6`: cooperative guest scopes, stack ordering, scheduler service turns,
+/// linear obligation settlement, and non-silent `ObligationLeaked` fault reporting.
+#[test]
+fn fos_we21_r8g6_guests_obligations_and_injected_leaks() {
+    let mut budget = AllocBudget::unlimited();
+    let root_grant = Budget {
+        cost: 30,
+        cpu: 30,
+        traffic: Traffic {
+            io_bytes: 400,
+            io_ops: 20,
+            network_bytes: 400,
+            audit_bytes: 200,
+        },
+        memory_guarantee: 16,
+        memory_limit: 16,
+        priority_ceiling: 8,
+        deadline: 100,
+    };
+    let mut rt = RegionRuntime::with_budget(root_grant, true, 4096, &mut budget).unwrap();
+    let sub = Budget {
+        cost: 8,
+        cpu: 10,
+        traffic: Traffic {
+            io_bytes: 100,
+            io_ops: 5,
+            network_bytes: 100,
+            audit_bytes: 50,
+        },
+        memory_guarantee: 4,
+        memory_limit: 10,
+        priority_ceiling: 8,
+        deadline: 100,
+    };
+    let a = match rt
+        .step(RegionOp::CarveBudget(ROOT_REGION, sub), &mut budget)
+        .unwrap()
+    {
+        RegionReply::Child(id) => id,
+        _ => panic!("child a"),
+    };
+    let b = match rt
+        .step(RegionOp::CarveBudget(ROOT_REGION, sub), &mut budget)
+        .unwrap()
+    {
+        RegionReply::Child(id) => id,
+        _ => panic!("child b"),
+    };
+
+    // Self-entry denied.
+    assert_eq!(
+        rt.step(RegionOp::EnterGuest { home: a, region: a }, &mut budget),
+        Err(RegionError::Denied)
+    );
+
+    // Enter guest a -> b: while away, home operations in `a` return Busy; guest spends b's CPU.
+    let g1 = match rt
+        .step(RegionOp::EnterGuest { home: a, region: b }, &mut budget)
+        .unwrap()
+    {
+        RegionReply::Entered(g) => g,
+        _ => panic!("guest"),
+    };
+    assert_eq!(
+        rt.step(RegionOp::Spend(a, 1), &mut budget),
+        Err(RegionError::Busy)
+    );
+    rt.step(RegionOp::SpendGuestCpu(g1, 2), &mut budget)
+        .unwrap();
+
+    // Queue a scheduler-custodied service turn while visiting `b`, then abandon it -> ObligationLeaked!
+    let svc = match rt
+        .step(RegionOp::QueueService(Payer::Guest(g1)), &mut budget)
+        .unwrap()
+    {
+        RegionReply::Queued(t) => t,
+        _ => panic!("queued"),
+    };
+    rt.step(RegionOp::AbandonService(svc), &mut budget).unwrap();
+    assert_eq!(rt.obligations()[svc].decision, ObligationDecision::Leaked);
+    assert_eq!(rt.leak_faults().len(), 1);
+    assert_eq!(rt.leak_faults()[0].ticket, svc);
+    // Double settlement rejected cleanly.
+    assert_eq!(
+        rt.step(RegionOp::FinishService(svc), &mut budget),
+        Err(RegionError::Settled)
+    );
+
+    // Visiting guest keeps `b` from Finalizing even after `b` cancels and drains!
+    rt.step(RegionOp::Cancel(b), &mut budget).unwrap();
+    rt.step(RegionOp::DrainUntil(b, 50), &mut budget).unwrap();
+    rt.step(RegionOp::FinishCleanup(b), &mut budget).unwrap();
+    assert_eq!(rt.accounts()[b].cleanup, CleanupState::GuestsUntil(50));
+    assert_eq!(
+        rt.step(RegionOp::Finalize(b), &mut budget),
+        Err(RegionError::Busy)
+    );
+
+    // Departing guest completes `b`'s `GuestsUntil` wait -> `Finished` -> `Finalize` + `Close` succeed!
+    rt.step(RegionOp::LeaveGuest(g1), &mut budget).unwrap();
+    assert_eq!(rt.accounts()[b].cleanup, CleanupState::Finished);
+    // Repeated return is Stale.
+    assert_eq!(
+        rt.step(RegionOp::LeaveGuest(g1), &mut budget),
+        Err(RegionError::Stale)
+    );
+    rt.step(RegionOp::Finalize(b), &mut budget).unwrap();
+    rt.step(RegionOp::Close(b), &mut budget).unwrap();
+
+    // Test user obligation leak on `ExitMember` for a zero-cost `Lease` obligation!
+    let lease_ticket = match rt
+        .step(
+            RegionOp::ReserveKind(a, ObligationKind::Lease, 0),
+            &mut budget,
+        )
+        .unwrap()
+    {
+        RegionReply::Permit(t) => t,
+        _ => panic!("permit"),
+    };
+    rt.step(RegionOp::Cancel(a), &mut budget).unwrap();
+    rt.step(RegionOp::DrainUntil(a, 60), &mut budget).unwrap();
+    // Voluntary FinishCleanup refuses even a zero-cost reservation!
+    assert_eq!(
+        rt.step(RegionOp::FinishCleanup(a), &mut budget),
+        Err(RegionError::Busy)
+    );
+    assert_eq!(
+        rt.step(RegionOp::ExitMember(a), &mut budget),
+        Ok(RegionReply::Exited { leaked: 1 })
+    );
+    assert_eq!(rt.leak_faults().len(), 2);
+    assert_eq!(rt.leak_faults()[1].ticket, lease_ticket);
+    assert_eq!(rt.leak_faults()[1].kind, ObligationKind::Lease);
+
+    rt.step(RegionOp::Finalize(a), &mut budget).unwrap();
+    rt.step(RegionOp::Close(a), &mut budget).unwrap();
+    rt.verify_invariants().unwrap();
+}
+
+/// `fos-8s40` + `fos-5f7m`: cooperative close phases, cancellation propagation, grace exhaustion
+/// (`ForcedFinalizationRequired`), clock regression refusal, resurrection refusal, and tombstones.
+#[test]
+fn fos_8s40_5f7m_cooperative_close_cancellation_and_resurrection_refusal() {
+    let mut budget = AllocBudget::unlimited();
+    let root_b = Budget {
+        cost: 20,
+        cpu: 20,
+        traffic: Traffic::ZERO,
+        memory_guarantee: 10,
+        memory_limit: 10,
+        priority_ceiling: 5,
+        deadline: 100,
+    };
+    let mut rt = RegionRuntime::with_budget(root_b, false, 16384, &mut budget).unwrap();
+    let parent_c = match rt
+        .step(
+            RegionOp::CarveWithGrace(
+                ROOT_REGION,
+                Budget {
+                    cost: 8,
+                    cpu: 6,
+                    ..Budget::cost(8)
+                },
+                2,
+            ),
+            &mut budget,
+        )
+        .unwrap()
+    {
+        RegionReply::Child(id) => id,
+        _ => panic!("parent_c"),
+    };
+    let grand_c = match rt.step(RegionOp::Carve(parent_c, 3), &mut budget).unwrap() {
+        RegionReply::Child(id) => id,
+        _ => panic!("grand_c"),
+    };
+    let sibling = match rt
+        .step(RegionOp::Carve(ROOT_REGION, 4), &mut budget)
+        .unwrap()
+    {
+        RegionReply::Child(id) => id,
+        _ => panic!("sibling"),
+    };
+
+    // Root cannot be user-cancelled.
+    assert_eq!(
+        rt.step(RegionOp::Cancel(ROOT_REGION), &mut budget),
+        Err(RegionError::Denied)
+    );
+    // Cancel parent_c -> User on parent_c, ParentCancelled on grand_c, sibling untouched!
+    rt.step(RegionOp::Cancel(parent_c), &mut budget).unwrap();
+    assert_eq!(rt.accounts()[parent_c].first_cancel, Some(CancelKind::User));
+    assert_eq!(
+        rt.accounts()[grand_c].first_cancel,
+        Some(CancelKind::ParentCancelled)
+    );
+    assert_eq!(rt.accounts()[sibling].phase, RegionPhase::Open);
+
+    // Metered parent_c cannot bypass cutoff via untimed Drain.
+    assert_eq!(
+        rt.step(RegionOp::Drain(parent_c), &mut budget),
+        Err(RegionError::WrongPhase)
+    );
+    rt.step(RegionOp::DrainUntil(parent_c, 50), &mut budget)
+        .unwrap();
+    // Spend last 2 units of cleanup grace -> immediate Expired -> ForcedFinalizationRequired!
+    rt.step(RegionOp::SpendCleanup(parent_c, 1), &mut budget)
+        .unwrap();
+    assert_eq!(
+        rt.step(RegionOp::SpendCleanup(parent_c, 2), &mut budget),
+        Err(RegionError::Exhausted)
+    );
+    rt.step(RegionOp::SpendCleanup(parent_c, 1), &mut budget)
+        .unwrap();
+    assert_eq!(rt.accounts()[parent_c].cleanup, CleanupState::Expired);
+    assert_eq!(
+        rt.step(RegionOp::Finalize(parent_c), &mut budget),
+        Err(RegionError::ForcedFinalizationRequired)
+    );
+
+    // Close grandchild cleanly and verify resurrection is impossible + tombstone preserved.
+    rt.step(RegionOp::Drain(grand_c), &mut budget).unwrap();
+    rt.step(RegionOp::Finalize(grand_c), &mut budget).unwrap();
+    rt.step(RegionOp::Close(grand_c), &mut budget).unwrap();
+    assert_eq!(rt.accounts()[grand_c].phase, RegionPhase::Closed);
+    assert_eq!(
+        rt.accounts()[grand_c].tombstone.unwrap().outcome,
+        RegionOutcome::Cancelled(CancelKind::ParentCancelled)
+    );
+    assert_eq!(
+        rt.step(RegionOp::Spend(grand_c, 1), &mut budget),
+        Err(RegionError::Closing)
+    );
+    assert_eq!(
+        rt.step(RegionOp::Create(grand_c, 7), &mut budget),
+        Err(RegionError::Closing)
+    );
+
+    // Clock regression refused cleanly.
+    rt.step(RegionOp::AdvanceTo(25), &mut budget).unwrap();
+    assert_eq!(
+        rt.step(RegionOp::AdvanceTo(24), &mut budget),
+        Err(RegionError::ClockRegression)
+    );
+
+    rt.verify_invariants().unwrap();
+}
+
+/// `fos-vn5h`: exact two-granule (4 KiB and 16 KiB) hand-worked 12-unit cost trace replay.
+#[test]
+fn fos_vn5h_two_granule_hand_worked_12_unit_cost_trace() {
+    let mut snapshots = Vec::new();
+    for page_size in SUPPORTED_PAGE_SIZES {
+        let mut budget = AllocBudget::unlimited();
+        let mut rt = RegionRuntime::new_cost(12, page_size, &mut budget).unwrap();
+        assert_eq!(rt.page_size(), page_size);
+
+        assert_eq!(
+            rt.step(RegionOp::Carve(ROOT_REGION, 5), &mut budget),
+            Ok(RegionReply::Child(1))
+        );
+        assert_eq!(
+            rt.step(RegionOp::Carve(ROOT_REGION, 8), &mut budget),
+            Err(RegionError::Exhausted)
+        );
+        assert_eq!(
+            rt.step(RegionOp::Spend(1, 2), &mut budget),
+            Ok(RegionReply::Done)
+        );
+        assert_eq!(
+            rt.step(RegionOp::Reserve(1, 1), &mut budget),
+            Ok(RegionReply::Permit(0))
+        );
+        let h0 = match rt.step(RegionOp::Create(1, 42), &mut budget).unwrap() {
+            RegionReply::Handle(h) => h,
+            _ => panic!("handle"),
+        };
+        assert_eq!(h0, HandleValue::new(0, 1));
+        let h1 = match rt
+            .step(RegionOp::Duplicate(h0, Rights::READ), &mut budget)
+            .unwrap()
+        {
+            RegionReply::Handle(h) => h,
+            _ => panic!("dup"),
+        };
+        assert_eq!(h1, HandleValue::new(1, 1));
+        assert_eq!(
+            rt.step(RegionOp::Write(h1, 99), &mut budget),
+            Err(RegionError::Denied)
+        );
+        assert_eq!(
+            rt.step(RegionOp::Read(h1), &mut budget),
+            Ok(RegionReply::Value(42))
+        );
+        rt.step(RegionOp::Cancel(1), &mut budget).unwrap();
+        rt.step(RegionOp::Drain(1), &mut budget).unwrap();
+        rt.step(RegionOp::Abort(0), &mut budget).unwrap();
+        rt.step(RegionOp::Finalize(1), &mut budget).unwrap();
+        rt.step(RegionOp::Close(1), &mut budget).unwrap();
+
+        assert_eq!(
+            rt.step(RegionOp::Read(h0), &mut budget),
+            Err(RegionError::Stale)
+        );
+        assert_eq!(
+            rt.step(RegionOp::Read(h1), &mut budget),
+            Err(RegionError::Stale)
+        );
+        rt.verify_invariants().unwrap();
+
+        let root = &rt.accounts()[ROOT_REGION];
+        assert_eq!((root.free, root.spent, root.escrow), (10, 2, 0));
+        assert_eq!(rt.census().live_regions, 1);
+        assert_eq!(rt.census().closed_tombstones, 1);
+        assert_eq!(rt.census().live_handles, 0);
+        snapshots.push((root.free, root.spent, rt.accounts()[1].tombstone));
+    }
+    assert_eq!(snapshots[0], snapshots[1]);
+}

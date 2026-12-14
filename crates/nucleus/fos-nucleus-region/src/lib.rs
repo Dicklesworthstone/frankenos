@@ -1,0 +1,1852 @@
+//! `NUC.02` (`fos-yvfi6`): FrankenOS Nucleus region, obligation, budget, and
+//! cancellation state machines driven in the lab without a scheduler.
+//!
+//! Strictly `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, zero external
+//! crates, fallible allocation discipline, and direct composition over
+//! `fos-nucleus-object` (`NUC.01`), `fos-nucleus-collections` (`NUC.21`), and
+//! `fos-frame-sync` (`FRM.18`).
+#![no_std]
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+
+use fos_frame_sync::{AllocBudget, CpuLockState, LockClass, NoopYield, SyncError};
+use fos_nucleus_collections::{CollectionError, FallibleVec};
+use fos_nucleus_object::{
+    CreateOptions, HandleValue, ObjectError, ObjectManager, RegionAccounting, RegionId,
+    RegionPhase, RevokeOutcome, Rights, TableId, TransferSpec,
+};
+
+/// Root region coordinate (always index 0).
+pub const ROOT_REGION: RegionId = 0;
+
+/// Supported architectural page sizes for two-granule trace replay (`fos-vn5h`, §6).
+pub const SUPPORTED_PAGE_SIZES: [u32; 2] = [4096, 16384];
+
+/// Opaque obligation ticket identifier (append-only, never reused).
+pub type TicketId = usize;
+
+/// Opaque cooperative guest-scope identifier (append-only, never reused).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GuestId(pub usize);
+
+/// Caller scope paying for a service turn (`docs/spec/nucleus-objects.md`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Payer {
+    Member(RegionId),
+    Guest(GuestId),
+}
+
+/// Active or retired guest-scope entry (DEC-52, `fos-we21`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuestFrame {
+    pub home: RegionId,
+    pub region: RegionId,
+    pub active: bool,
+}
+
+/// First recorded cancellation cause for a region (§7.3, §7.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CancelKind {
+    User,
+    ParentCancelled,
+    Deadline,
+    CostBudget,
+}
+
+/// Four-valued outcome preserved on a closed region's tombstone (§7.3, `fos-5f7m`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegionOutcome {
+    Ok,
+    Cancelled(CancelKind),
+    Faulted,
+    Panicked,
+}
+
+/// Timed or untimed cooperative drain state (`docs/spec/nucleus-objects.md`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CleanupState {
+    Untimed,
+    PendingUntil(u64),
+    /// The local member finished; only inbound guests still owe departure.
+    GuestsUntil(u64),
+    Finished,
+    Expired,
+}
+
+impl CleanupState {
+    fn sample(&mut self, now: u64) {
+        if matches!(
+            *self,
+            Self::PendingUntil(deadline) | Self::GuestsUntil(deadline) if now >= deadline
+        ) {
+            *self = Self::Expired;
+        }
+    }
+
+    pub const fn fenced(self) -> bool {
+        matches!(self, Self::GuestsUntil(_) | Self::Finished | Self::Expired)
+    }
+}
+
+/// Four consumable traffic dimensions (§7.5, DEC-51).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Traffic {
+    pub io_bytes: u64,
+    pub io_ops: u64,
+    pub network_bytes: u64,
+    pub audit_bytes: u64,
+}
+
+impl Traffic {
+    pub const ZERO: Self = Self {
+        io_bytes: 0,
+        io_ops: 0,
+        network_bytes: 0,
+        audit_bytes: 0,
+    };
+
+    pub fn checked_sub(self, other: Self) -> Result<Self, RegionError> {
+        Ok(Self {
+            io_bytes: self
+                .io_bytes
+                .checked_sub(other.io_bytes)
+                .ok_or(RegionError::Exhausted)?,
+            io_ops: self
+                .io_ops
+                .checked_sub(other.io_ops)
+                .ok_or(RegionError::Exhausted)?,
+            network_bytes: self
+                .network_bytes
+                .checked_sub(other.network_bytes)
+                .ok_or(RegionError::Exhausted)?,
+            audit_bytes: self
+                .audit_bytes
+                .checked_sub(other.audit_bytes)
+                .ok_or(RegionError::Exhausted)?,
+        })
+    }
+
+    pub fn checked_add(self, other: Self) -> Result<Self, RegionError> {
+        Ok(Self {
+            io_bytes: self
+                .io_bytes
+                .checked_add(other.io_bytes)
+                .ok_or(RegionError::Exhausted)?,
+            io_ops: self
+                .io_ops
+                .checked_add(other.io_ops)
+                .ok_or(RegionError::Exhausted)?,
+            network_bytes: self
+                .network_bytes
+                .checked_add(other.network_bytes)
+                .ok_or(RegionError::Exhausted)?,
+            audit_bytes: self
+                .audit_bytes
+                .checked_add(other.audit_bytes)
+                .ok_or(RegionError::Exhausted)?,
+        })
+    }
+}
+
+/// Multi-dimensional region budget (DEC-51, §7.5, `fos-u2qg`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Budget {
+    pub cost: u64,
+    pub cpu: u64,
+    pub traffic: Traffic,
+    pub memory_guarantee: u64,
+    pub memory_limit: u64,
+    pub priority_ceiling: u8,
+    pub deadline: u64,
+}
+
+impl Budget {
+    pub const fn cost(cost: u64) -> Self {
+        Self {
+            cost,
+            cpu: 0,
+            traffic: Traffic::ZERO,
+            memory_guarantee: 0,
+            memory_limit: u64::MAX,
+            priority_ceiling: u8::MAX,
+            deadline: u64::MAX,
+        }
+    }
+}
+
+/// Asupersync + kernel obligation kinds (§7.4, `fos-r8g6`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObligationKind {
+    SendPermit,
+    Ack,
+    Lease,
+    IoOp,
+    SemaphorePermit,
+    Transaction,
+    ServiceTurn,
+}
+
+/// Linear obligation disposition (`Reserved` -> exactly one terminal state, FOS-INV-06).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObligationDecision {
+    Reserved,
+    Committed,
+    Aborted,
+    /// Scheduler-custodied service turn finished cleanly.
+    Retired,
+    /// Holder abandoned the obligation (fault, never silently repaired).
+    Leaked,
+}
+
+/// Obligation custodian (`fos-r8g6`, `fos-we21`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObligationHolder {
+    SoleMember(RegionId),
+    Scheduler(Payer),
+}
+
+/// Obligation ledger record (retained terminally for duplicate-settlement & leak detection).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObligationRecord {
+    pub id: TicketId,
+    pub owner: RegionId,
+    pub holder: ObligationHolder,
+    pub kind: ObligationKind,
+    pub amount: u64,
+    pub decision: ObligationDecision,
+}
+
+/// Explicit non-silent fault record emitted whenever an obligation leaks (FOS-INV-06).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObligationLeakRecord {
+    pub ticket: TicketId,
+    pub kind: ObligationKind,
+    pub holder: ObligationHolder,
+    pub region: RegionId,
+    pub amount: u64,
+}
+
+/// Tombstone retained separately from active region counts after `Closed` (`fos-5f7m`, §7.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegionTombstone {
+    pub region: RegionId,
+    pub parent: Option<RegionId>,
+    pub outcome: RegionOutcome,
+    pub first_cancel: Option<CancelKind>,
+    pub historical_grant: Budget,
+    pub final_cost_spent: u64,
+    pub final_cpu_spent: u64,
+    pub final_traffic_spent: Traffic,
+    pub leaked_obligations: usize,
+}
+
+/// Evidence record emitted when a region completes `Finalizing -> Closed` (§7.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegionClosedEvent {
+    pub region: RegionId,
+    pub parent: RegionId,
+    pub returned_cost: u64,
+    pub returned_cpu: u64,
+    pub returned_memory_guarantee: u64,
+    pub charged_cost_spent: u64,
+    pub charged_cpu_spent: u64,
+    pub outcome: RegionOutcome,
+}
+
+/// Per-region accounting record (live or tombstoned).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegionAccount {
+    pub parent: Option<RegionId>,
+    pub process_id: u64,
+    pub phase: RegionPhase,
+    pub first_cancel: Option<CancelKind>,
+    pub cleanup: CleanupState,
+    pub grant: Budget,
+    pub free: u64,
+    pub spent: u64,
+    pub escrow: u64,
+    pub memory_unassigned: u64,
+    pub memory_local: u64,
+    pub cpu_free: u64,
+    pub cpu_grace: Option<u64>,
+    pub cpu_protected: Option<u64>,
+    pub cpu_spent: u64,
+    pub traffic_free: Traffic,
+    pub traffic_spent: Traffic,
+    pub tombstone: Option<RegionTombstone>,
+}
+
+impl RegionAccount {
+    fn new(parent: Option<RegionId>, process_id: u64, grant: Budget) -> Self {
+        Self {
+            parent,
+            process_id,
+            phase: RegionPhase::Open,
+            first_cancel: None,
+            cleanup: CleanupState::Untimed,
+            grant,
+            free: grant.cost,
+            spent: 0,
+            escrow: 0,
+            memory_unassigned: grant.memory_guarantee,
+            memory_local: 0,
+            cpu_free: grant.cpu,
+            cpu_grace: None,
+            cpu_protected: None,
+            cpu_spent: 0,
+            traffic_free: grant.traffic,
+            traffic_spent: Traffic::ZERO,
+            tombstone: None,
+        }
+    }
+
+    fn request_cancel(&mut self, kind: CancelKind) {
+        if self.phase == RegionPhase::Open {
+            self.phase = RegionPhase::Closing;
+            self.first_cancel = Some(kind);
+        }
+    }
+
+    pub fn user_fenced(&self) -> bool {
+        self.cleanup.fenced() || (self.cpu_grace.is_some() && self.phase == RegionPhase::Closing)
+    }
+
+    fn debit(&mut self, cost: u64, cpu: u64) -> Result<(), RegionError> {
+        let free = self.free.checked_sub(cost).ok_or(RegionError::Exhausted)?;
+        let cpu_free = self
+            .cpu_free
+            .checked_sub(cpu)
+            .ok_or(RegionError::Exhausted)?;
+        self.free = free;
+        self.cpu_free = cpu_free;
+        Ok(())
+    }
+
+    fn charge_traffic(&mut self, amount: Traffic) -> Result<(), RegionError> {
+        let free = self.traffic_free.checked_sub(amount)?;
+        let spent = self.traffic_spent.checked_add(amount)?;
+        self.traffic_free = free;
+        self.traffic_spent = spent;
+        Ok(())
+    }
+
+    fn admit(&mut self, cost: u64, items: u64) -> Result<(), RegionError> {
+        if let Some(held) = self.cpu_protected {
+            self.debit(cost, items)?;
+            self.cpu_protected = Some(held.checked_add(items).ok_or(RegionError::Exhausted)?);
+            Ok(())
+        } else {
+            self.debit(cost, 0)
+        }
+    }
+
+    fn refund_teardown(&mut self, units: u64) {
+        if let Some(held) = &mut self.cpu_protected {
+            let r = units.min(*held);
+            *held -= r;
+            self.cpu_free = self.cpu_free.saturating_add(r);
+        }
+    }
+
+    fn charge_teardown(&mut self, units: u64) {
+        if let Some(held) = &mut self.cpu_protected {
+            let s = units.min(*held);
+            *held -= s;
+            self.cpu_spent = self.cpu_spent.saturating_add(s);
+        }
+    }
+}
+
+/// Typed fail-closed errors aligning directly with `fos-reference::Refusal` and `ObjectError`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegionError {
+    Exhausted,
+    DeadlineElapsed,
+    ClockRegression,
+    Closing,
+    Busy,
+    ForcedFinalizationRequired,
+    WrongPhase,
+    NoRegion,
+    NoTicket,
+    Settled,
+    Stale,
+    Revoked,
+    Denied,
+    OutOfMemory,
+    InvalidPageSize,
+    LockOrderViolation,
+}
+
+impl From<CollectionError> for RegionError {
+    fn from(err: CollectionError) -> Self {
+        match err {
+            CollectionError::AllocFailed => Self::OutOfMemory,
+            _ => Self::Busy,
+        }
+    }
+}
+
+impl From<SyncError> for RegionError {
+    fn from(err: SyncError) -> Self {
+        match err {
+            SyncError::AllocFailed => Self::OutOfMemory,
+            SyncError::LockOrderViolation { .. } => Self::LockOrderViolation,
+            _ => Self::Busy,
+        }
+    }
+}
+
+impl From<ObjectError> for RegionError {
+    fn from(err: ObjectError) -> Self {
+        match err {
+            ObjectError::StaleHandle => Self::Stale,
+            ObjectError::Revoked => Self::Revoked,
+            ObjectError::RegionClosing => Self::Closing,
+            ObjectError::Busy => Self::Busy,
+            ObjectError::RightsDenied
+            | ObjectError::WrongObjectKind
+            | ObjectError::ExecuteDenied
+            | ObjectError::NotRehomeable
+            | ObjectError::RehomeDeniedByRevocationCell
+            | ObjectError::EntryNotRehomeable
+            | ObjectError::UnmapsRequired => Self::Denied,
+            ObjectError::BudgetExhausted => Self::Exhausted,
+            ObjectError::NoRegion => Self::NoRegion,
+            ObjectError::OutOfMemory => Self::OutOfMemory,
+            ObjectError::LockOrderViolation => Self::LockOrderViolation,
+            ObjectError::SlotsExhausted
+            | ObjectError::NoTable
+            | ObjectError::InvalidSnapshot
+            | ObjectError::RevocationDepthExceeded
+            | ObjectError::ForeignConsumerLimitExceeded
+            | ObjectError::NoConsumer
+            | ObjectError::DmaStalled => Self::Exhausted,
+        }
+    }
+}
+
+/// Unified operation command matching `fos-reference::Op` for direct differential replay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegionOp {
+    AdvanceTo(u64),
+    Carve(RegionId, u64),
+    CarveBudget(RegionId, Budget),
+    CarveWithGrace(RegionId, Budget, u64),
+    Spend(RegionId, u64),
+    SpendCpu(RegionId, u64),
+    Charge(RegionId, Traffic),
+    SpendCleanup(RegionId, u64),
+    EnterGuest { home: RegionId, region: RegionId },
+    SpendGuestCpu(GuestId, u64),
+    ChargeGuest(GuestId, Traffic),
+    LeaveGuest(GuestId),
+    Reserve(RegionId, u64),
+    ReserveKind(RegionId, ObligationKind, u64),
+    Commit(TicketId),
+    Abort(TicketId),
+    QueueService(Payer),
+    FinishService(TicketId),
+    AbandonService(TicketId),
+    Create(RegionId, u64),
+    Duplicate(HandleValue, Rights),
+    Transfer(HandleValue, RegionId),
+    Read(HandleValue),
+    Write(HandleValue, u64),
+    Revoke(HandleValue),
+    Release(HandleValue),
+    Cancel(RegionId),
+    Drain(RegionId),
+    DrainUntil(RegionId, u64),
+    FinishCleanup(RegionId),
+    ExitMember(RegionId),
+    ExpireDrain(RegionId),
+    Finalize(RegionId),
+    Close(RegionId),
+}
+
+/// Operation reply matching `fos-reference::Reply`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegionReply {
+    Done,
+    Exited { leaked: usize },
+    Child(RegionId),
+    Permit(TicketId),
+    Queued(TicketId),
+    Entered(GuestId),
+    Handle(HandleValue),
+    Value(u64),
+}
+
+/// Independent verification fault reported by `RegionRuntime::verify_invariants`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InvariantViolation {
+    QuiescenceChildLive(RegionId),
+    QuiescenceGuestPresent(RegionId),
+    QuiescenceObligationPending(RegionId),
+    QuiescenceHandleSurviving(RegionId),
+    QuiescenceHomeObjectUnrevoked(RegionId),
+    QuiescenceClosedBalanceNonZero(RegionId),
+    BudgetCostConservation(RegionId),
+    BudgetCpuConservation(RegionId),
+    BudgetTrafficConservation(RegionId),
+    BudgetMemoryGuaranteeConservation(RegionId),
+    OwnershipCensusMismatch {
+        region: RegionId,
+        expected: u64,
+        observed: u64,
+    },
+    ObligationLeakUnrecorded(TicketId),
+    TombstoneMissing(RegionId),
+}
+
+/// Independent census of active regions vs tombstones (`fos-5f7m`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegionCensus {
+    pub live_regions: usize,
+    pub closed_tombstones: usize,
+    pub active_guests: usize,
+    pub reserved_obligations: usize,
+    pub leaked_obligations: usize,
+    pub live_handles: usize,
+    pub active_consumers_on_revoked: usize,
+}
+
+/// Disjoint region-accounting core implementing `fos_nucleus_object::RegionAccounting`
+/// so `RegionRuntime` delegates all object/handle ops directly to `ObjectManager`.
+pub struct RegionCore {
+    pub now: u64,
+    pub page_size: u32,
+    accounts: FallibleVec<RegionAccount>,
+    scratch_load: FallibleVec<u128>,
+    guests: FallibleVec<GuestFrame>,
+    lock_state: CpuLockState,
+}
+
+impl RegionCore {
+    fn new(
+        grant: Budget,
+        funded_close: bool,
+        page_size: u32,
+        budget: &mut AllocBudget,
+    ) -> Result<Self, RegionError> {
+        if !SUPPORTED_PAGE_SIZES.contains(&page_size) {
+            return Err(RegionError::InvalidPageSize);
+        }
+        if grant.memory_guarantee > grant.memory_limit {
+            return Err(RegionError::Exhausted);
+        }
+        let mut root = RegionAccount::new(None, 0, grant);
+        if grant.deadline == 0 {
+            root.request_cancel(CancelKind::Deadline);
+        }
+        if funded_close {
+            root.cpu_protected = Some(0);
+            root.admit(0, 1)?;
+        }
+        let lock_state = CpuLockState::try_new(0, 8, 4)?;
+        let mut accounts = FallibleVec::new();
+        accounts.try_push(root, budget)?;
+        let mut scratch_load = FallibleVec::new();
+        scratch_load.try_push(0, budget)?;
+        Ok(Self {
+            now: 0,
+            page_size,
+            accounts,
+            scratch_load,
+            guests: FallibleVec::new(),
+            lock_state,
+        })
+    }
+
+    pub fn accounts(&self) -> &[RegionAccount] {
+        self.accounts.as_slice()
+    }
+
+    pub fn guests(&self) -> &[GuestFrame] {
+        self.guests.as_slice()
+    }
+
+    pub fn account(&self, id: RegionId) -> Result<&RegionAccount, RegionError> {
+        self.accounts.get(id).ok_or(RegionError::NoRegion)
+    }
+
+    fn open(&self, id: RegionId) -> Result<(), RegionError> {
+        if self.account(id)?.phase != RegionPhase::Open {
+            return Err(RegionError::Closing);
+        }
+        Ok(())
+    }
+
+    fn top_guest(&self, home: RegionId) -> Option<usize> {
+        self.guests
+            .as_slice()
+            .iter()
+            .rposition(|g| g.active && g.home == home)
+    }
+
+    fn at_home(&self, id: RegionId) -> Result<(), RegionError> {
+        if self.top_guest(id).is_some() {
+            return Err(RegionError::Busy);
+        }
+        Ok(())
+    }
+
+    fn has_visitors(&self, region: RegionId) -> bool {
+        self.guests
+            .as_slice()
+            .iter()
+            .any(|g| g.active && g.region == region)
+    }
+
+    fn payer_mut(&mut self, id: RegionId) -> Result<&mut RegionAccount, RegionError> {
+        self.open(id)?;
+        self.at_home(id)?;
+        self.accounts.get_mut(id).ok_or(RegionError::NoRegion)
+    }
+
+    fn current_guest(&self, id: GuestId) -> Result<GuestFrame, RegionError> {
+        let g = self
+            .guests
+            .get(id.0)
+            .copied()
+            .filter(|g| g.active)
+            .ok_or(RegionError::Stale)?;
+        if self.top_guest(g.home) != Some(id.0) {
+            return Err(RegionError::Busy);
+        }
+        Ok(g)
+    }
+
+    fn guest_region(&self, id: GuestId) -> Result<RegionId, RegionError> {
+        let guest = self.current_guest(id)?;
+        self.open(guest.home)?;
+        self.open(guest.region)?;
+        Ok(guest.region)
+    }
+
+    fn guest_payer_mut(&mut self, id: GuestId) -> Result<&mut RegionAccount, RegionError> {
+        let region = self.guest_region(id)?;
+        self.accounts.get_mut(region).ok_or(RegionError::NoRegion)
+    }
+
+    fn retire_guest(&mut self, index: usize) {
+        let region = {
+            let frame = match self.guests.get_mut(index) {
+                Some(f) => f,
+                None => return,
+            };
+            frame.active = false;
+            frame.region
+        };
+        if matches!(
+            self.accounts.get(region).map(|a| a.cleanup),
+            Some(CleanupState::GuestsUntil(_))
+        ) && !self.has_visitors(region)
+            && let Some(acc) = self.accounts.get_mut(region)
+        {
+            acc.cleanup = CleanupState::Finished;
+        }
+    }
+
+    /// Zero-allocation hierarchical memory guarantee/limit projection (DEC-51).
+    fn project_memory(
+        &mut self,
+        dest: RegionId,
+        add_units: u64,
+        src: Option<RegionId>,
+        sub_units: u64,
+    ) -> Result<(), RegionError> {
+        let count = self.accounts.len();
+        debug_assert_eq!(self.scratch_load.len(), count);
+        for id in 0..count {
+            let local = u128::from(self.accounts.as_slice()[id].memory_local);
+            if let Some(slot) = self.scratch_load.get_mut(id) {
+                *slot = local;
+            }
+        }
+        if let Some(owner) = src {
+            let slot = self
+                .scratch_load
+                .get_mut(owner)
+                .ok_or(RegionError::NoRegion)?;
+            *slot = slot
+                .checked_sub(u128::from(sub_units))
+                .ok_or(RegionError::Exhausted)?;
+        }
+        {
+            let slot = self
+                .scratch_load
+                .get_mut(dest)
+                .ok_or(RegionError::NoRegion)?;
+            *slot = slot
+                .checked_add(u128::from(add_units))
+                .ok_or(RegionError::Exhausted)?;
+        }
+        // Children are always allocated after their parents.
+        for id in (0..count).rev() {
+            let acc = &self.accounts.as_slice()[id];
+            if acc.phase == RegionPhase::Closed {
+                continue;
+            }
+            let cur = self.scratch_load.as_slice()[id];
+            if cur > u128::from(acc.grant.memory_limit) {
+                return Err(RegionError::Exhausted);
+            }
+            if let Some(parent) = acc.parent {
+                let contrib = cur.max(u128::from(acc.grant.memory_guarantee));
+                let pslot = self
+                    .scratch_load
+                    .get_mut(parent)
+                    .ok_or(RegionError::NoRegion)?;
+                *pslot = pslot.checked_add(contrib).ok_or(RegionError::Exhausted)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl RegionAccounting for RegionCore {
+    fn region_phase(&self, region: RegionId) -> Result<RegionPhase, ObjectError> {
+        Ok(self
+            .accounts
+            .get(region)
+            .ok_or(ObjectError::NoRegion)?
+            .phase)
+    }
+
+    fn is_cleanup_fenced(&self, region: RegionId) -> Result<bool, ObjectError> {
+        Ok(self
+            .accounts
+            .get(region)
+            .ok_or(ObjectError::NoRegion)?
+            .user_fenced())
+    }
+
+    fn is_member_at_home(&self, region: RegionId) -> Result<bool, ObjectError> {
+        let _ = self.accounts.get(region).ok_or(ObjectError::NoRegion)?;
+        Ok(self.top_guest(region).is_none())
+    }
+
+    fn is_same_process_ancestor(
+        &self,
+        child: RegionId,
+        ancestor: RegionId,
+    ) -> Result<bool, ObjectError> {
+        let c = self.accounts.get(child).ok_or(ObjectError::NoRegion)?;
+        let a = self.accounts.get(ancestor).ok_or(ObjectError::NoRegion)?;
+        if child == ancestor || c.process_id != a.process_id {
+            return Ok(false);
+        }
+        let mut cursor = c.parent;
+        let mut hops = 0usize;
+        while let Some(p) = cursor {
+            if p == ancestor {
+                return Ok(true);
+            }
+            hops += 1;
+            if hops > self.accounts.len() {
+                return Ok(false);
+            }
+            cursor = self.accounts.get(p).ok_or(ObjectError::NoRegion)?.parent;
+        }
+        Ok(false)
+    }
+
+    fn charge_local(
+        &mut self,
+        region: RegionId,
+        memory_units: u64,
+        teardown_units: u64,
+    ) -> Result<(), ObjectError> {
+        let _ = self.accounts.get(region).ok_or(ObjectError::NoRegion)?;
+        if memory_units > 0 {
+            self.project_memory(region, memory_units, None, 0)
+                .map_err(|_| ObjectError::BudgetExhausted)?;
+        }
+        let acc = self.accounts.get_mut(region).ok_or(ObjectError::NoRegion)?;
+        acc.admit(0, teardown_units)
+            .map_err(|_| ObjectError::BudgetExhausted)?;
+        acc.memory_local = acc
+            .memory_local
+            .checked_add(memory_units)
+            .ok_or(ObjectError::BudgetExhausted)?;
+        Ok(())
+    }
+
+    fn refund_local(&mut self, region: RegionId, memory_units: u64, teardown_units: u64) {
+        if let Some(acc) = self.accounts.get_mut(region) {
+            acc.memory_local = acc.memory_local.saturating_sub(memory_units);
+            acc.refund_teardown(teardown_units);
+        }
+    }
+
+    fn spend_teardown(&mut self, region: RegionId, teardown_units: u64) {
+        if let Some(acc) = self.accounts.get_mut(region) {
+            acc.charge_teardown(teardown_units);
+        }
+    }
+
+    fn move_charge(
+        &mut self,
+        src: RegionId,
+        dst: RegionId,
+        memory_units: u64,
+        teardown_units: u64,
+    ) -> Result<(), ObjectError> {
+        if src == dst {
+            let _ = self.accounts.get(src).ok_or(ObjectError::NoRegion)?;
+            return Ok(());
+        }
+        // Strict ascending `RegionId` lock ordering via CpuLockState (§7.3, DEC-52).
+        let (first, second) = if src < dst { (src, dst) } else { (dst, src) };
+        let mut lock_budget = AllocBudget::unlimited();
+        self.lock_state.acquire(
+            LockClass::PageTable(first as u64),
+            &mut lock_budget,
+            &NoopYield,
+        )?;
+        if let Err(e) = self.lock_state.acquire(
+            LockClass::PageTable(second as u64),
+            &mut lock_budget,
+            &NoopYield,
+        ) {
+            let _ = self
+                .lock_state
+                .release(LockClass::PageTable(first as u64), &NoopYield);
+            return Err(e.into());
+        }
+
+        let res = (|| {
+            let src_local = self
+                .accounts
+                .get(src)
+                .ok_or(ObjectError::NoRegion)?
+                .memory_local;
+            let _ = self.accounts.get(dst).ok_or(ObjectError::NoRegion)?;
+            if src_local < memory_units {
+                return Err(ObjectError::BudgetExhausted);
+            }
+            if memory_units > 0 {
+                self.project_memory(dst, memory_units, Some(src), memory_units)
+                    .map_err(|_| ObjectError::BudgetExhausted)?;
+            }
+            // Receiver pays BEFORE source is refunded (§7.5).
+            {
+                let dst_mut = self.accounts.get_mut(dst).ok_or(ObjectError::NoRegion)?;
+                dst_mut
+                    .admit(0, teardown_units)
+                    .map_err(|_| ObjectError::BudgetExhausted)?;
+                dst_mut.memory_local = dst_mut
+                    .memory_local
+                    .checked_add(memory_units)
+                    .ok_or(ObjectError::BudgetExhausted)?;
+            }
+            {
+                let src_mut = self.accounts.get_mut(src).ok_or(ObjectError::NoRegion)?;
+                src_mut.memory_local -= memory_units;
+                src_mut.refund_teardown(teardown_units);
+            }
+            Ok(())
+        })();
+
+        let _ = self
+            .lock_state
+            .release(LockClass::PageTable(second as u64), &NoopYield);
+        let _ = self
+            .lock_state
+            .release(LockClass::PageTable(first as u64), &NoopYield);
+        res
+    }
+}
+
+/// Complete scheduler-free Nucleus Region + Obligation + Budget + Object runtime (`NUC.02`).
+pub struct RegionRuntime {
+    pub core: RegionCore,
+    pub objects: ObjectManager,
+    pub table_id: TableId,
+    obligations: FallibleVec<ObligationRecord>,
+    leak_faults: FallibleVec<ObligationLeakRecord>,
+    closed_events: FallibleVec<RegionClosedEvent>,
+}
+
+impl RegionRuntime {
+    /// Construct a new runtime with cost-only root grant (`fos-reference::Model::new`).
+    pub fn new_cost(
+        cost_grant: u64,
+        page_size: u32,
+        budget: &mut AllocBudget,
+    ) -> Result<Self, RegionError> {
+        Self::with_budget(Budget::cost(cost_grant), false, page_size, budget)
+    }
+
+    /// Construct a new runtime with full `Budget` and optional funded close reserves (`fos-7t7q`).
+    pub fn with_budget(
+        grant: Budget,
+        funded_close: bool,
+        page_size: u32,
+        budget: &mut AllocBudget,
+    ) -> Result<Self, RegionError> {
+        let core = RegionCore::new(grant, funded_close, page_size, budget)?;
+        let mut objects = ObjectManager::new(false);
+        let table_id = objects.create_table(0, usize::MAX, u64::MAX, budget)?;
+        Ok(Self {
+            core,
+            objects,
+            table_id,
+            obligations: FallibleVec::new(),
+            leak_faults: FallibleVec::new(),
+            closed_events: FallibleVec::new(),
+        })
+    }
+
+    pub fn obligations(&self) -> &[ObligationRecord] {
+        self.obligations.as_slice()
+    }
+
+    pub fn leak_faults(&self) -> &[ObligationLeakRecord] {
+        self.leak_faults.as_slice()
+    }
+
+    pub fn closed_events(&self) -> &[RegionClosedEvent] {
+        self.closed_events.as_slice()
+    }
+
+    pub fn accounts(&self) -> &[RegionAccount] {
+        self.core.accounts()
+    }
+
+    pub fn guests(&self) -> &[GuestFrame] {
+        self.core.guests()
+    }
+
+    pub fn now(&self) -> u64 {
+        self.core.now
+    }
+
+    pub fn page_size(&self) -> u32 {
+        self.core.page_size
+    }
+
+    fn has_reservations(&self, region: RegionId) -> bool {
+        self.obligations
+            .as_slice()
+            .iter()
+            .any(|t| t.owner == region && t.decision == ObligationDecision::Reserved)
+    }
+
+    fn carve(
+        &mut self,
+        parent: RegionId,
+        mut grant: Budget,
+        grace: Option<u64>,
+        budget: &mut AllocBudget,
+    ) -> Result<RegionReply, RegionError> {
+        let now = self.core.now;
+        self.core.open(parent)?;
+        self.core.at_home(parent)?;
+        let payer = self.core.account(parent)?.clone();
+        grant.priority_ceiling = grant.priority_ceiling.min(payer.grant.priority_ceiling);
+        grant.deadline = grant.deadline.min(payer.grant.deadline);
+        grant.memory_limit = grant.memory_limit.min(payer.grant.memory_limit);
+        if grant.deadline <= now {
+            return Err(RegionError::DeadlineElapsed);
+        }
+        if grant.memory_guarantee > grant.memory_limit
+            || grant.memory_guarantee > payer.memory_unassigned.saturating_sub(payer.memory_local)
+        {
+            return Err(RegionError::Exhausted);
+        }
+        if grant.memory_guarantee != 0 {
+            self.core
+                .project_memory(parent, grant.memory_guarantee, None, 0)?;
+        }
+        let mut child = RegionAccount::new(Some(parent), payer.process_id, grant);
+        if payer.cpu_protected.is_some() {
+            child.cpu_protected = Some(0);
+            child.admit(0, 1)?;
+        }
+        if let Some(units) = grace {
+            child.debit(0, units)?;
+            child.cpu_grace = grace;
+        }
+        let traffic = payer.traffic_free.checked_sub(grant.traffic)?;
+        // Validate parent debit BEFORE allocating or mutating parent.
+        let new_parent_free = payer
+            .free
+            .checked_sub(grant.cost)
+            .ok_or(RegionError::Exhausted)?;
+        let new_parent_cpu = payer
+            .cpu_free
+            .checked_sub(grant.cpu)
+            .ok_or(RegionError::Exhausted)?;
+
+        // Allocate vectors fallibly with rollback before modifying parent balances.
+        self.core.scratch_load.try_push(0, budget)?;
+        let id = self.core.accounts.len();
+        if let Err(err) = self.core.accounts.try_push(child, budget) {
+            let _ = self.core.scratch_load.pop();
+            return Err(err.into());
+        }
+
+        let parent_mut = self.core.accounts.get_mut(parent).expect("parent checked");
+        parent_mut.free = new_parent_free;
+        parent_mut.cpu_free = new_parent_cpu;
+        parent_mut.traffic_free = traffic;
+        parent_mut.memory_unassigned -= grant.memory_guarantee;
+        Ok(RegionReply::Child(id))
+    }
+
+    fn enter_guest(
+        &mut self,
+        home: RegionId,
+        region: RegionId,
+        budget: &mut AllocBudget,
+    ) -> Result<RegionReply, RegionError> {
+        self.core.open(home)?;
+        self.core.open(region)?;
+        let target = self.core.account(region)?;
+        if region == home || target.cpu_protected.is_none() {
+            return Err(RegionError::Denied);
+        }
+        if let Some(index) = self.core.top_guest(home) {
+            let outer = self.core.guests.as_slice()[index].region;
+            self.core.open(outer)?;
+            if target.parent != Some(outer) {
+                return Err(RegionError::Denied);
+            }
+        }
+        let id = GuestId(self.core.guests.len());
+        self.core.guests.try_push(
+            GuestFrame {
+                home,
+                region,
+                active: true,
+            },
+            budget,
+        )?;
+        if let Err(err) = self
+            .core
+            .accounts
+            .get_mut(region)
+            .expect("target checked")
+            .admit(0, 1)
+        {
+            let _ = self.core.guests.pop();
+            return Err(err);
+        }
+        Ok(RegionReply::Entered(id))
+    }
+
+    fn reserve_obligation(
+        &mut self,
+        owner: RegionId,
+        kind: ObligationKind,
+        amount: u64,
+        budget: &mut AllocBudget,
+    ) -> Result<RegionReply, RegionError> {
+        if kind == ObligationKind::ServiceTurn {
+            return Err(RegionError::Denied);
+        }
+        self.core.open(owner)?;
+        self.core.at_home(owner)?;
+        let id = self.obligations.len();
+        self.obligations.try_push(
+            ObligationRecord {
+                id,
+                owner,
+                holder: ObligationHolder::SoleMember(owner),
+                kind,
+                amount,
+                decision: ObligationDecision::Reserved,
+            },
+            budget,
+        )?;
+        let payer = self.core.accounts.get_mut(owner).expect("owner checked");
+        if let Err(err) = payer.admit(amount, 1) {
+            let _ = self.obligations.pop();
+            return Err(err);
+        }
+        payer.escrow = payer.escrow.saturating_add(amount);
+        Ok(RegionReply::Permit(id))
+    }
+
+    fn settle(&mut self, id: TicketId, commit: bool) -> Result<(), RegionError> {
+        let ticket = *self.obligations.get(id).ok_or(RegionError::NoTicket)?;
+        if ticket.kind == ObligationKind::ServiceTurn {
+            return Err(RegionError::Denied);
+        }
+        if ticket.decision != ObligationDecision::Reserved {
+            return Err(RegionError::Settled);
+        }
+        let acc = self.core.account(ticket.owner)?;
+        if acc.user_fenced() || (commit && acc.phase != RegionPhase::Open) {
+            return Err(RegionError::Closing);
+        }
+        self.core.at_home(ticket.owner)?;
+
+        let rec = self.obligations.get_mut(id).expect("ticket checked");
+        let acc_mut = self
+            .core
+            .accounts
+            .get_mut(ticket.owner)
+            .expect("owner checked");
+        acc_mut.escrow -= ticket.amount;
+        acc_mut.refund_teardown(1);
+        if commit {
+            acc_mut.spent += ticket.amount;
+            rec.decision = ObligationDecision::Committed;
+        } else {
+            acc_mut.free += ticket.amount;
+            rec.decision = ObligationDecision::Aborted;
+        }
+        Ok(())
+    }
+
+    fn queue_service(
+        &mut self,
+        payer: Payer,
+        budget: &mut AllocBudget,
+    ) -> Result<RegionReply, RegionError> {
+        let owner = match payer {
+            Payer::Member(home) => {
+                self.core.open(home)?;
+                self.core.at_home(home)?;
+                home
+            }
+            Payer::Guest(gid) => self.core.guest_region(gid)?,
+        };
+        if self.core.account(owner)?.cpu_protected.is_none() {
+            return Err(RegionError::Denied);
+        }
+        let id = self.obligations.len();
+        self.obligations.try_push(
+            ObligationRecord {
+                id,
+                owner,
+                holder: ObligationHolder::Scheduler(payer),
+                kind: ObligationKind::ServiceTurn,
+                amount: 0,
+                decision: ObligationDecision::Reserved,
+            },
+            budget,
+        )?;
+        if let Err(err) = self
+            .core
+            .accounts
+            .get_mut(owner)
+            .expect("owner checked")
+            .admit(0, 1)
+        {
+            let _ = self.obligations.pop();
+            return Err(err);
+        }
+        Ok(RegionReply::Queued(id))
+    }
+
+    fn retire_service(
+        &mut self,
+        id: TicketId,
+        abandoned: bool,
+        budget: &mut AllocBudget,
+    ) -> Result<(), RegionError> {
+        let ticket = *self.obligations.get(id).ok_or(RegionError::NoTicket)?;
+        if ticket.kind != ObligationKind::ServiceTurn {
+            return Err(RegionError::Denied);
+        }
+        if ticket.decision != ObligationDecision::Reserved {
+            return Err(RegionError::Settled);
+        }
+        if abandoned {
+            self.leak_faults.try_push(
+                ObligationLeakRecord {
+                    ticket: id,
+                    kind: ticket.kind,
+                    holder: ticket.holder,
+                    region: ticket.owner,
+                    amount: ticket.amount,
+                },
+                budget,
+            )?;
+            self.core
+                .accounts
+                .get_mut(ticket.owner)
+                .expect("owner checked")
+                .charge_teardown(1);
+            self.obligations
+                .get_mut(id)
+                .expect("ticket checked")
+                .decision = ObligationDecision::Leaked;
+        } else {
+            self.core
+                .accounts
+                .get_mut(ticket.owner)
+                .expect("owner checked")
+                .refund_teardown(1);
+            self.obligations
+                .get_mut(id)
+                .expect("ticket checked")
+                .decision = ObligationDecision::Retired;
+        }
+        Ok(())
+    }
+
+    fn cancel_subtree(&mut self, id: RegionId) -> Result<(), RegionError> {
+        self.core.open(id)?;
+        self.core
+            .accounts
+            .get_mut(id)
+            .expect("region checked")
+            .request_cancel(CancelKind::User);
+        let count = self.core.accounts.len();
+        for child in id + 1..count {
+            let parent_closing = self.core.accounts.as_slice()[child]
+                .parent
+                .is_some_and(|p| self.core.accounts.as_slice()[p].phase != RegionPhase::Open);
+            if parent_closing && let Some(acc) = self.core.accounts.get_mut(child) {
+                acc.request_cancel(CancelKind::ParentCancelled);
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_member(
+        &mut self,
+        id: RegionId,
+        exiting: bool,
+        budget: &mut AllocBudget,
+    ) -> Result<RegionReply, RegionError> {
+        let acc = self.core.account(id)?;
+        let (RegionPhase::Draining, CleanupState::PendingUntil(deadline)) =
+            (acc.phase, acc.cleanup)
+        else {
+            return Err(RegionError::WrongPhase);
+        };
+        if !exiting && (self.has_reservations(id) || self.core.top_guest(id).is_some()) {
+            return Err(RegionError::Busy);
+        }
+        let mut leaked = 0usize;
+        if exiting {
+            // Phase 1: pre-record all ObligationLeakRecords fallibly BEFORE mutating any guest,
+            // account, or obligation so OOM rolls back atomically with zero partial state!
+            let mut pushed_leaks = 0usize;
+            let total_tickets = self.obligations.len();
+            for tid in 0..total_tickets {
+                let t = self.obligations.as_slice()[tid];
+                if t.holder == ObligationHolder::SoleMember(id)
+                    && t.decision == ObligationDecision::Reserved
+                {
+                    if let Err(err) = self.leak_faults.try_push(
+                        ObligationLeakRecord {
+                            ticket: tid,
+                            kind: t.kind,
+                            holder: t.holder,
+                            region: t.owner,
+                            amount: t.amount,
+                        },
+                        budget,
+                    ) {
+                        for _ in 0..pushed_leaks {
+                            let _ = self.leak_faults.pop();
+                        }
+                        return Err(err.into());
+                    }
+                    pushed_leaks += 1;
+                }
+            }
+
+            // Phase 2 (100% infallible): unwind guest frames in LIFO order and settle leaked permits.
+            for idx in (0..self.core.guests.len()).rev() {
+                let g = self.core.guests.as_slice()[idx];
+                if g.active && g.home == id {
+                    if let Some(entered) = self.core.accounts.get_mut(g.region) {
+                        entered.charge_teardown(1);
+                    }
+                    self.core.retire_guest(idx);
+                }
+            }
+            for tid in 0..total_tickets {
+                let t = self.obligations.as_slice()[tid];
+                if t.holder == ObligationHolder::SoleMember(id)
+                    && t.decision == ObligationDecision::Reserved
+                {
+                    if let Some(payer) = self.core.accounts.get_mut(t.owner) {
+                        payer.escrow -= t.amount;
+                        payer.free += t.amount;
+                        payer.charge_teardown(1);
+                    }
+                    if let Some(rec) = self.obligations.get_mut(tid) {
+                        rec.decision = ObligationDecision::Leaked;
+                    }
+                    leaked += 1;
+                }
+            }
+            debug_assert_eq!(leaked, pushed_leaks);
+        }
+        let has_visitors = self.core.has_visitors(id);
+        if let Some(acc_mut) = self.core.accounts.get_mut(id) {
+            acc_mut.cleanup = if has_visitors {
+                CleanupState::GuestsUntil(deadline)
+            } else {
+                CleanupState::Finished
+            };
+        }
+        if exiting {
+            Ok(RegionReply::Exited { leaked })
+        } else {
+            Ok(RegionReply::Done)
+        }
+    }
+
+    fn advance_phase(
+        &mut self,
+        id: RegionId,
+        expected: RegionPhase,
+        budget: &mut AllocBudget,
+    ) -> Result<(), RegionError> {
+        let acc = self.core.account(id)?.clone();
+        if acc.phase != expected {
+            return Err(RegionError::WrongPhase);
+        }
+        let next = match expected {
+            RegionPhase::Closing => RegionPhase::Draining,
+            RegionPhase::Draining => {
+                if acc.cleanup == CleanupState::Expired {
+                    return Err(RegionError::ForcedFinalizationRequired);
+                }
+                let live_children = self
+                    .core
+                    .accounts
+                    .as_slice()
+                    .iter()
+                    .any(|c| c.parent == Some(id) && c.phase != RegionPhase::Closed);
+                let active_guest_link = self
+                    .core
+                    .guests
+                    .as_slice()
+                    .iter()
+                    .any(|g| g.active && (g.home == id || g.region == id));
+                if matches!(
+                    acc.cleanup,
+                    CleanupState::PendingUntil(_) | CleanupState::GuestsUntil(_)
+                ) || live_children
+                    || self.has_reservations(id)
+                    || active_guest_link
+                {
+                    return Err(RegionError::Busy);
+                }
+                RegionPhase::Finalizing
+            }
+            RegionPhase::Finalizing => {
+                let parent = acc.parent.ok_or(RegionError::Denied)?;
+                let p = self.core.account(parent)?;
+                let available_traffic = p.traffic_free.checked_add(acc.traffic_free)?;
+                let spent_traffic = p.traffic_spent.checked_add(acc.traffic_spent)?;
+
+                let cpu_return = acc.cpu_free + acc.cpu_grace.unwrap_or(0);
+                let remaining_protected = acc.cpu_protected.unwrap_or(0);
+                let cpu_spent_projected = acc.cpu_spent.saturating_add(remaining_protected);
+                let leaked_here = self
+                    .obligations
+                    .as_slice()
+                    .iter()
+                    .filter(|t| t.owner == id && t.decision == ObligationDecision::Leaked)
+                    .count();
+                let outcome = match acc.first_cancel {
+                    Some(kind) => RegionOutcome::Cancelled(kind),
+                    None if leaked_here > 0 => RegionOutcome::Faulted,
+                    None => RegionOutcome::Ok,
+                };
+
+                // Push closed event BEFORE retiring objects or mutating balances so OOM rolls back atomically.
+                self.closed_events.try_push(
+                    RegionClosedEvent {
+                        region: id,
+                        parent,
+                        returned_cost: acc.free,
+                        returned_cpu: cpu_return,
+                        returned_memory_guarantee: acc.grant.memory_guarantee,
+                        charged_cost_spent: acc.spent,
+                        charged_cpu_spent: cpu_spent_projected,
+                        outcome,
+                    },
+                    budget,
+                )?;
+
+                // Retire all handles owned by `id` and whole-object-revoke all home objects via NUC.01!
+                let retire_outcome =
+                    self.objects
+                        .retire_region_objects(&mut self.core, id, usize::MAX, budget)?;
+                if retire_outcome != RevokeOutcome::Retired {
+                    let _ = self.closed_events.pop();
+                    return Err(RegionError::Busy);
+                }
+
+                let (free, spent) = (acc.free, acc.spent);
+                let guarantee = acc.grant.memory_guarantee;
+
+                let cpu_spent_final = {
+                    let retiring = self.core.accounts.get_mut(id).expect("region checked");
+                    retiring.traffic_free = Traffic::ZERO;
+                    retiring.memory_local = 0;
+                    retiring.memory_unassigned = 0;
+                    retiring.charge_teardown(remaining_protected);
+                    let cs = retiring.cpu_spent;
+                    retiring.free = 0;
+                    retiring.cpu_free = 0;
+                    retiring.cpu_grace = None;
+                    retiring.tombstone = Some(RegionTombstone {
+                        region: id,
+                        parent: Some(parent),
+                        outcome,
+                        first_cancel: acc.first_cancel,
+                        historical_grant: acc.grant,
+                        final_cost_spent: spent,
+                        final_cpu_spent: cs,
+                        final_traffic_spent: acc.traffic_spent,
+                        leaked_obligations: leaked_here,
+                    });
+                    cs
+                };
+
+                let p_mut = self.core.accounts.get_mut(parent).expect("parent checked");
+                p_mut.traffic_free = available_traffic;
+                p_mut.traffic_spent = spent_traffic;
+                p_mut.free += free;
+                p_mut.memory_unassigned += guarantee;
+                p_mut.spent += spent;
+                p_mut.cpu_free += cpu_return;
+                p_mut.cpu_spent += cpu_spent_final;
+                RegionPhase::Closed
+            }
+            _ => return Err(RegionError::WrongPhase),
+        };
+        self.core
+            .accounts
+            .get_mut(id)
+            .expect("region checked")
+            .phase = next;
+        Ok(())
+    }
+
+    /// Execute one deterministic transition against the integrated `NUC.01` + `NUC.02` runtime.
+    pub fn step(
+        &mut self,
+        op: RegionOp,
+        budget: &mut AllocBudget,
+    ) -> Result<RegionReply, RegionError> {
+        match op {
+            RegionOp::AdvanceTo(now) => {
+                if now < self.core.now {
+                    return Err(RegionError::ClockRegression);
+                }
+                self.core.now = now;
+                let count = self.core.accounts.len();
+                for id in 0..count {
+                    if let Some(acc) = self.core.accounts.get_mut(id) {
+                        if acc.grant.deadline <= now {
+                            acc.request_cancel(CancelKind::Deadline);
+                        }
+                        acc.cleanup.sample(now);
+                    }
+                }
+                Ok(RegionReply::Done)
+            }
+            RegionOp::Carve(parent, cost) => self.carve(parent, Budget::cost(cost), None, budget),
+            RegionOp::CarveBudget(parent, grant) => self.carve(parent, grant, None, budget),
+            RegionOp::CarveWithGrace(parent, grant, units) => {
+                self.carve(parent, grant, Some(units), budget)
+            }
+            RegionOp::Spend(id, amount) => {
+                let payer = self.core.payer_mut(id)?;
+                payer.debit(amount, 0)?;
+                payer.spent += amount;
+                Ok(RegionReply::Done)
+            }
+            RegionOp::SpendCpu(id, amount) => {
+                let payer = self.core.payer_mut(id)?;
+                payer.debit(0, amount)?;
+                payer.cpu_spent += amount;
+                Ok(RegionReply::Done)
+            }
+            RegionOp::Charge(id, amount) => {
+                self.core.payer_mut(id)?.charge_traffic(amount)?;
+                Ok(RegionReply::Done)
+            }
+            RegionOp::SpendCleanup(id, amount) => {
+                self.core.at_home(id)?;
+                let acc = self
+                    .core
+                    .accounts
+                    .get_mut(id)
+                    .ok_or(RegionError::NoRegion)?;
+                if !matches!(acc.cleanup, CleanupState::PendingUntil(_)) {
+                    return Err(RegionError::WrongPhase);
+                }
+                let grace = acc.cpu_grace.as_mut().ok_or(RegionError::WrongPhase)?;
+                *grace = grace.checked_sub(amount).ok_or(RegionError::Exhausted)?;
+                acc.cpu_spent += amount;
+                if *grace == 0 {
+                    acc.cleanup = CleanupState::Expired;
+                }
+                Ok(RegionReply::Done)
+            }
+            RegionOp::EnterGuest { home, region } => self.enter_guest(home, region, budget),
+            RegionOp::SpendGuestCpu(gid, units) => {
+                let payer = self.core.guest_payer_mut(gid)?;
+                payer.debit(0, units)?;
+                payer.cpu_spent += units;
+                Ok(RegionReply::Done)
+            }
+            RegionOp::ChargeGuest(gid, amount) => {
+                self.core.guest_payer_mut(gid)?.charge_traffic(amount)?;
+                Ok(RegionReply::Done)
+            }
+            RegionOp::LeaveGuest(gid) => {
+                let g = self.core.current_guest(gid)?;
+                if self.core.account(g.home)?.cleanup == CleanupState::Expired {
+                    return Err(RegionError::Closing);
+                }
+                if let Some(entered) = self.core.accounts.get_mut(g.region) {
+                    entered.refund_teardown(1);
+                }
+                self.core.retire_guest(gid.0);
+                Ok(RegionReply::Done)
+            }
+            RegionOp::Reserve(owner, amount) => {
+                self.reserve_obligation(owner, ObligationKind::SemaphorePermit, amount, budget)
+            }
+            RegionOp::ReserveKind(owner, kind, amount) => {
+                self.reserve_obligation(owner, kind, amount, budget)
+            }
+            RegionOp::Commit(id) => {
+                self.settle(id, true)?;
+                Ok(RegionReply::Done)
+            }
+            RegionOp::Abort(id) => {
+                self.settle(id, false)?;
+                Ok(RegionReply::Done)
+            }
+            RegionOp::QueueService(payer) => self.queue_service(payer, budget),
+            RegionOp::FinishService(id) => {
+                self.retire_service(id, false, budget)?;
+                Ok(RegionReply::Done)
+            }
+            RegionOp::AbandonService(id) => {
+                self.retire_service(id, true, budget)?;
+                Ok(RegionReply::Done)
+            }
+            RegionOp::Create(home, value) => {
+                let handle = self.objects.create_object(
+                    &mut self.core,
+                    self.table_id,
+                    home,
+                    CreateOptions::value_cell(value),
+                    None,
+                    budget,
+                )?;
+                Ok(RegionReply::Handle(handle))
+            }
+            RegionOp::Duplicate(h, mask) => {
+                let handle =
+                    self.objects
+                        .duplicate(&mut self.core, self.table_id, h, mask, budget)?;
+                Ok(RegionReply::Handle(handle))
+            }
+            RegionOp::Transfer(h, target) => {
+                let handle = self.objects.transfer(
+                    &mut self.core,
+                    TransferSpec {
+                        src_table: self.table_id,
+                        handle: h,
+                        dst_table: self.table_id,
+                        dst_region: target,
+                        mask: None,
+                    },
+                    budget,
+                )?;
+                Ok(RegionReply::Handle(handle))
+            }
+            RegionOp::Read(h) => {
+                let value = self.objects.read_value(&self.core, self.table_id, h)?;
+                Ok(RegionReply::Value(value))
+            }
+            RegionOp::Write(h, value) => {
+                self.objects
+                    .write_value(&self.core, self.table_id, h, value)?;
+                Ok(RegionReply::Done)
+            }
+            RegionOp::Revoke(h) => {
+                let _ = self.objects.revoke_whole_object(
+                    &mut self.core,
+                    self.table_id,
+                    h,
+                    usize::MAX,
+                    budget,
+                )?;
+                Ok(RegionReply::Done)
+            }
+            RegionOp::Release(h) => {
+                self.objects
+                    .release(&mut self.core, self.table_id, h, budget)?;
+                Ok(RegionReply::Done)
+            }
+            RegionOp::Cancel(id) => {
+                if id == ROOT_REGION {
+                    return Err(RegionError::Denied);
+                }
+                self.cancel_subtree(id)?;
+                Ok(RegionReply::Done)
+            }
+            RegionOp::Drain(id) => {
+                if self.core.account(id)?.cpu_grace.is_some() {
+                    return Err(RegionError::WrongPhase);
+                }
+                self.advance_phase(id, RegionPhase::Closing, budget)?;
+                Ok(RegionReply::Done)
+            }
+            RegionOp::DrainUntil(id, deadline) => {
+                self.advance_phase(id, RegionPhase::Closing, budget)?;
+                let now = self.core.now;
+                let acc = self.core.accounts.get_mut(id).expect("region checked");
+                acc.cleanup = if acc.cpu_grace == Some(0) {
+                    CleanupState::Expired
+                } else {
+                    CleanupState::PendingUntil(deadline)
+                };
+                acc.cleanup.sample(now);
+                Ok(RegionReply::Done)
+            }
+            RegionOp::FinishCleanup(id) => self.finish_member(id, false, budget),
+            RegionOp::ExitMember(id) => self.finish_member(id, true, budget),
+            RegionOp::ExpireDrain(id) => {
+                let acc = self
+                    .core
+                    .accounts
+                    .get_mut(id)
+                    .ok_or(RegionError::NoRegion)?;
+                if acc.phase != RegionPhase::Draining
+                    || matches!(acc.cleanup, CleanupState::Finished | CleanupState::Expired)
+                    || acc.cpu_grace.is_some()
+                {
+                    return Err(RegionError::WrongPhase);
+                }
+                acc.cleanup = CleanupState::Expired;
+                Ok(RegionReply::Done)
+            }
+            RegionOp::Finalize(id) => {
+                self.advance_phase(id, RegionPhase::Draining, budget)?;
+                Ok(RegionReply::Done)
+            }
+            RegionOp::Close(id) => {
+                self.advance_phase(id, RegionPhase::Finalizing, budget)?;
+                Ok(RegionReply::Done)
+            }
+        }
+    }
+
+    /// Independent census walking active regions, tombstones, guests, obligations, and handles (`fos-5f7m`).
+    pub fn census(&self) -> RegionCensus {
+        let mut live_regions = 0usize;
+        let mut closed_tombstones = 0usize;
+        for acc in self.core.accounts() {
+            if acc.phase == RegionPhase::Closed {
+                closed_tombstones += 1;
+            } else {
+                live_regions += 1;
+            }
+        }
+        let active_guests = self.core.guests().iter().filter(|g| g.active).count();
+        let reserved_obligations = self
+            .obligations
+            .as_slice()
+            .iter()
+            .filter(|t| t.decision == ObligationDecision::Reserved)
+            .count();
+        let leaked_obligations = self
+            .obligations
+            .as_slice()
+            .iter()
+            .filter(|t| t.decision == ObligationDecision::Leaked)
+            .count();
+        let obj_census = self.objects.census();
+        RegionCensus {
+            live_regions,
+            closed_tombstones,
+            active_guests,
+            reserved_obligations,
+            leaked_obligations,
+            live_handles: obj_census.total_live_handles,
+            active_consumers_on_revoked: obj_census.active_consumers_on_revoked_objects
+                + obj_census.active_consumers_on_revoked_cells,
+        }
+    }
+
+    /// Independent verification of FOS-INV-04 (quiescence), FOS-INV-05 (ownership census),
+    /// FOS-INV-06 (obligation linearity/leak recording), and FOS-INV-07 (budget conservation).
+    pub fn verify_invariants(&self) -> Result<(), InvariantViolation> {
+        let accounts = self.core.accounts();
+        let table = self
+            .objects
+            .table(self.table_id)
+            .expect("runtime table exists");
+
+        for (id, acc) in accounts.iter().enumerate() {
+            if acc.phase == RegionPhase::Closed {
+                if acc.tombstone.is_none() {
+                    return Err(InvariantViolation::TombstoneMissing(id));
+                }
+                if accounts
+                    .iter()
+                    .any(|c| c.parent == Some(id) && c.phase != RegionPhase::Closed)
+                {
+                    return Err(InvariantViolation::QuiescenceChildLive(id));
+                }
+                if self
+                    .core
+                    .guests()
+                    .iter()
+                    .any(|g| g.active && (g.home == id || g.region == id))
+                {
+                    return Err(InvariantViolation::QuiescenceGuestPresent(id));
+                }
+                if self
+                    .obligations
+                    .as_slice()
+                    .iter()
+                    .any(|t| t.owner == id && t.decision == ObligationDecision::Reserved)
+                {
+                    return Err(InvariantViolation::QuiescenceObligationPending(id));
+                }
+                if table.slots().iter().any(|s| {
+                    matches!(s.state, fos_nucleus_object::SlotState::Occupied(e) if e.owner == id)
+                }) {
+                    return Err(InvariantViolation::QuiescenceHandleSurviving(id));
+                }
+                if self
+                    .objects
+                    .objects()
+                    .iter()
+                    .any(|o| o.home == id && !o.revoked)
+                {
+                    return Err(InvariantViolation::QuiescenceHomeObjectUnrevoked(id));
+                }
+                if acc.free != 0
+                    || acc.escrow != 0
+                    || acc.cpu_free != 0
+                    || acc.cpu_grace.is_some()
+                    || acc.cpu_protected.unwrap_or(0) != 0
+                    || acc.traffic_free != Traffic::ZERO
+                    || acc.memory_local != 0
+                    || acc.memory_unassigned != 0
+                {
+                    return Err(InvariantViolation::QuiescenceClosedBalanceNonZero(id));
+                }
+                continue;
+            }
+
+            // Live region conservation (FOS-INV-07) across cost, CPU, all 4 traffic dims, and memory guarantee.
+            let mut child_cost: u128 = 0;
+            let mut child_cpu: u128 = 0;
+            let mut child_mem_guar: u128 = 0;
+            let mut child_io_bytes: u128 = 0;
+            let mut child_io_ops: u128 = 0;
+            let mut child_net_bytes: u128 = 0;
+            let mut child_audit_bytes: u128 = 0;
+            for c in accounts {
+                if c.parent == Some(id) && c.phase != RegionPhase::Closed {
+                    child_cost += u128::from(c.grant.cost);
+                    child_cpu += u128::from(c.grant.cpu);
+                    child_mem_guar += u128::from(c.grant.memory_guarantee);
+                    child_io_bytes += u128::from(c.grant.traffic.io_bytes);
+                    child_io_ops += u128::from(c.grant.traffic.io_ops);
+                    child_net_bytes += u128::from(c.grant.traffic.network_bytes);
+                    child_audit_bytes += u128::from(c.grant.traffic.audit_bytes);
+                }
+            }
+            if u128::from(acc.grant.cost)
+                != child_cost
+                    + u128::from(acc.free)
+                    + u128::from(acc.escrow)
+                    + u128::from(acc.spent)
+            {
+                return Err(InvariantViolation::BudgetCostConservation(id));
+            }
+            if u128::from(acc.grant.cpu)
+                != child_cpu
+                    + u128::from(acc.cpu_free)
+                    + u128::from(acc.cpu_grace.unwrap_or(0))
+                    + u128::from(acc.cpu_protected.unwrap_or(0))
+                    + u128::from(acc.cpu_spent)
+            {
+                return Err(InvariantViolation::BudgetCpuConservation(id));
+            }
+            if u128::from(acc.grant.memory_guarantee)
+                != child_mem_guar + u128::from(acc.memory_unassigned)
+            {
+                return Err(InvariantViolation::BudgetMemoryGuaranteeConservation(id));
+            }
+            let traffic_ok = u128::from(acc.grant.traffic.io_bytes)
+                == child_io_bytes
+                    + u128::from(acc.traffic_free.io_bytes)
+                    + u128::from(acc.traffic_spent.io_bytes)
+                && u128::from(acc.grant.traffic.io_ops)
+                    == child_io_ops
+                        + u128::from(acc.traffic_free.io_ops)
+                        + u128::from(acc.traffic_spent.io_ops)
+                && u128::from(acc.grant.traffic.network_bytes)
+                    == child_net_bytes
+                        + u128::from(acc.traffic_free.network_bytes)
+                        + u128::from(acc.traffic_spent.network_bytes)
+                && u128::from(acc.grant.traffic.audit_bytes)
+                    == child_audit_bytes
+                        + u128::from(acc.traffic_free.audit_bytes)
+                        + u128::from(acc.traffic_spent.audit_bytes);
+            if !traffic_ok {
+                return Err(InvariantViolation::BudgetTrafficConservation(id));
+            }
+
+            // Independent ownership census (FOS-INV-05): home objects + owned entries + active consumers.
+            let expected_homes: u64 = self
+                .objects
+                .objects()
+                .iter()
+                .filter(|o| o.home == id)
+                .map(|o| o.memory_charge())
+                .sum();
+            let expected_entries: u64 = table
+                .slots()
+                .iter()
+                .filter(|s| {
+                    matches!(s.state, fos_nucleus_object::SlotState::Occupied(e) if e.owner == id)
+                })
+                .count() as u64;
+            let expected_consumers: u64 = self
+                .objects
+                .consumers()
+                .iter()
+                .filter(|c| c.active && c.consumer_region == id)
+                .count() as u64;
+            let expected_local = expected_homes + expected_entries + expected_consumers;
+            if acc.memory_local != expected_local {
+                return Err(InvariantViolation::OwnershipCensusMismatch {
+                    region: id,
+                    expected: expected_local,
+                    observed: acc.memory_local,
+                });
+            }
+        }
+
+        // Every leaked obligation must be recorded in `leak_faults` (FOS-INV-06).
+        for t in self.obligations.as_slice() {
+            if t.decision == ObligationDecision::Leaked
+                && !self.leak_faults.as_slice().iter().any(|f| f.ticket == t.id)
+            {
+                return Err(InvariantViolation::ObligationLeakUnrecorded(t.id));
+            }
+        }
+
+        Ok(())
+    }
+}

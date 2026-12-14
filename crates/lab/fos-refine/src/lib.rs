@@ -1,0 +1,803 @@
+//! `NUC.01` + `NUC.02` differential refinement and `LAB.04` kernel-oracle harness
+//! (`CrateFamily::Lab`, §29.3, §29.4, §32.1).
+//!
+//! Drives the real Nucleus crates (`fos-nucleus-object` + `fos-nucleus-region`)
+//! side-by-side against the independent specification (`fos-reference::Model`)
+//! and validates every projected Nucleus transition with `fos-lab::oracle::check`.
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+
+use fos_frame_sync::AllocBudget;
+use fos_lab::oracle::{self, Fault};
+use fos_nucleus_object::{HandleValue, RegionPhase, Rights as NucRights, SlotState};
+use fos_nucleus_region::{
+    Budget as NucBudget, CancelKind as NucCancel, CleanupState as NucCleanup,
+    GuestId as NucGuestId, ObligationDecision as NucDecision, ObligationHolder as NucHolder,
+    ObligationKind as NucObKind, Payer as NucPayer, RegionError, RegionOp, RegionReply,
+    RegionRuntime, SUPPORTED_PAGE_SIZES, Traffic as NucTraffic,
+};
+use fos_reference::{
+    Account as RefAccount, Budget as RefBudget, CancelKind as RefCancel, Cleanup as RefCleanup,
+    Decision as RefDecision, Entry as RefEntry, Guest as RefGuest, GuestId as RefGuestId,
+    Handle as RefHandle, Holder as RefHolder, Model as RefModel, Object as RefObject,
+    ObligationKind as RefObKind, Op as RefOp, Payer as RefPayer, Phase as RefPhase, ROOT, Refusal,
+    Reply as RefReply, Reservation as RefReservation, Rights as RefRights, State as RefState,
+    Traffic as RefTraffic,
+};
+
+pub const OBJECTS_V1_SEEDS: u64 = 16_384;
+pub const OBJECTS_V1_STEPS: usize = 64;
+
+fn draw(seed: &mut u64) -> u64 {
+    *seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *seed;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// Exact `objects-v1` 64-step schedule matching `crates/lab/fos-lab/src/objects.rs`.
+pub fn objects_v1_schedule(mut seed: u64) -> [RefOp; OBJECTS_V1_STEPS] {
+    use RefOp::*;
+    let mut next = || draw(&mut seed);
+    let mut mask = RefRights::READ;
+    for bit in [RefRights::WRITE, RefRights::TRANSFER, RefRights::REVOKE] {
+        if next() & 1 != 0 {
+            mask = mask.with(bit);
+        }
+    }
+    let original = RefHandle {
+        slot: 0,
+        generation: 1,
+    };
+    let alias = RefHandle {
+        slot: 1,
+        generation: 1,
+    };
+    let reused = RefHandle {
+        slot: 0,
+        generation: 2,
+    };
+    let foreign = RefHandle {
+        slot: 2,
+        generation: 1,
+    };
+    let mut ops = vec![
+        Carve(ROOT, 8 + next() % 9),
+        Carve(ROOT, 8),
+        Carve(1, 4),
+        Create(1, next()),
+        Duplicate(original, mask),
+        Transfer(original, 2),
+        Create(3, next()),
+        Reserve(3, 1 + next() % 4),
+        Reserve(2, 0),
+    ];
+    let start = ops.len();
+    ops.extend([
+        Commit(0),
+        Cancel(1),
+        Write(alias, next()),
+        Transfer(alias, 3),
+        Revoke(alias),
+        Read(original),
+    ]);
+    for _ in 0..34 {
+        let id = 1 + (next() % 4) as usize;
+        let h = [
+            original,
+            alias,
+            reused,
+            RefHandle {
+                slot: 3,
+                generation: 1,
+            },
+        ][(next() % 4) as usize];
+        ops.push(match next() % 14 {
+            0 => Create(id, next()),
+            1 => Duplicate(h, mask),
+            2 => Release(h),
+            3 => Transfer(h, id),
+            4 => Write(h, next()),
+            5 => Spend(id, next() % 10),
+            6 => Reserve(id, u64::MAX),
+            7 => Abort(2),
+            8 => Cancel(ROOT),
+            9 => Close(id),
+            10 => Revoke(h),
+            11 => Read(foreign),
+            _ => Read(h),
+        });
+    }
+    for i in (start + 1..ops.len()).rev() {
+        ops.swap(i, start + (next() % (i - start + 1) as u64) as usize);
+    }
+    ops.extend([
+        Drain(1),
+        Drain(3),
+        Finalize(1),
+        Abort(0),
+        Finalize(3),
+        Close(3),
+    ]);
+    let home = [Finalize(1), Close(1)];
+    let receiver = [
+        Cancel(2),
+        Drain(2),
+        Finalize(2),
+        Abort(1),
+        Finalize(2),
+        Close(2),
+    ];
+    if next() & 1 == 0 {
+        ops.extend(home);
+        ops.push(Read(foreign));
+        ops.extend(receiver);
+    } else {
+        ops.extend(receiver);
+        ops.push(Read(foreign));
+        ops.extend(home);
+    }
+    ops.try_into().expect("objects-v1 schedule length")
+}
+
+fn to_nuc_traffic(t: RefTraffic) -> NucTraffic {
+    NucTraffic {
+        io_bytes: t.io_bytes,
+        io_ops: t.io_ops,
+        network_bytes: t.network_bytes,
+        audit_bytes: t.audit_bytes,
+    }
+}
+
+fn to_ref_traffic(t: NucTraffic) -> RefTraffic {
+    RefTraffic {
+        io_bytes: t.io_bytes,
+        io_ops: t.io_ops,
+        network_bytes: t.network_bytes,
+        audit_bytes: t.audit_bytes,
+    }
+}
+
+pub fn to_nuc_budget(b: RefBudget) -> NucBudget {
+    NucBudget {
+        cost: b.cost,
+        cpu: b.cpu,
+        traffic: to_nuc_traffic(b.traffic),
+        memory_guarantee: b.memory_guarantee,
+        memory_limit: b.memory_limit,
+        priority_ceiling: b.priority_ceiling,
+        deadline: b.deadline,
+    }
+}
+
+fn to_ref_budget(b: NucBudget) -> RefBudget {
+    RefBudget {
+        cost: b.cost,
+        cpu: b.cpu,
+        traffic: to_ref_traffic(b.traffic),
+        memory_guarantee: b.memory_guarantee,
+        memory_limit: b.memory_limit,
+        priority_ceiling: b.priority_ceiling,
+        deadline: b.deadline,
+    }
+}
+
+fn to_nuc_rights(r: RefRights) -> NucRights {
+    NucRights::from_bits(u64::from(r.bits()))
+}
+
+fn to_ref_rights(r: NucRights) -> RefRights {
+    let bits = r.bits();
+    let mut built: Option<RefRights> = None;
+    for (nuc_flag, ref_flag) in [
+        (NucRights::READ, RefRights::READ),
+        (NucRights::WRITE, RefRights::WRITE),
+        (NucRights::DUPLICATE, RefRights::DUPLICATE),
+        (NucRights::REVOKE, RefRights::REVOKE),
+        (NucRights::TRANSFER, RefRights::TRANSFER),
+    ] {
+        if bits & nuc_flag.bits() != 0 {
+            built = Some(match built {
+                None => ref_flag,
+                Some(prev) => prev.with(ref_flag),
+            });
+        }
+    }
+    built
+        .expect("fos-reference::Rights cannot represent empty rights outside internal intersection")
+}
+
+fn to_nuc_handle(h: RefHandle) -> HandleValue {
+    HandleValue::new(h.slot, h.generation)
+}
+
+fn to_ref_handle(h: HandleValue) -> RefHandle {
+    RefHandle {
+        slot: h.slot,
+        generation: h.generation.0,
+    }
+}
+
+fn to_nuc_payer(p: RefPayer) -> NucPayer {
+    match p {
+        RefPayer::Member(r) => NucPayer::Member(r),
+        RefPayer::Guest(g) => NucPayer::Guest(NucGuestId(g.0)),
+    }
+}
+
+fn to_ref_payer(p: NucPayer) -> RefPayer {
+    match p {
+        NucPayer::Member(r) => RefPayer::Member(r),
+        NucPayer::Guest(g) => RefPayer::Guest(RefGuestId(g.0)),
+    }
+}
+
+pub fn to_nuc_op(op: RefOp) -> RegionOp {
+    match op {
+        RefOp::AdvanceTo(t) => RegionOp::AdvanceTo(t),
+        RefOp::Carve(r, c) => RegionOp::Carve(r, c),
+        RefOp::CarveBudget(r, b) => RegionOp::CarveBudget(r, to_nuc_budget(b)),
+        RefOp::CarveWithGrace(r, b, g) => RegionOp::CarveWithGrace(r, to_nuc_budget(b), g),
+        RefOp::Spend(r, a) => RegionOp::Spend(r, a),
+        RefOp::SpendCpu(r, a) => RegionOp::SpendCpu(r, a),
+        RefOp::Charge(r, t) => RegionOp::Charge(r, to_nuc_traffic(t)),
+        RefOp::SpendCleanup(r, a) => RegionOp::SpendCleanup(r, a),
+        RefOp::EnterGuest { home, region } => RegionOp::EnterGuest { home, region },
+        RefOp::SpendGuestCpu(g, u) => RegionOp::SpendGuestCpu(NucGuestId(g.0), u),
+        RefOp::ChargeGuest(g, t) => RegionOp::ChargeGuest(NucGuestId(g.0), to_nuc_traffic(t)),
+        RefOp::LeaveGuest(g) => RegionOp::LeaveGuest(NucGuestId(g.0)),
+        RefOp::Reserve(r, a) => RegionOp::Reserve(r, a),
+        RefOp::Commit(t) => RegionOp::Commit(t),
+        RefOp::Abort(t) => RegionOp::Abort(t),
+        RefOp::QueueService(p) => RegionOp::QueueService(to_nuc_payer(p)),
+        RefOp::FinishService(t) => RegionOp::FinishService(t),
+        RefOp::AbandonService(t) => RegionOp::AbandonService(t),
+        RefOp::Create(r, v) => RegionOp::Create(r, v),
+        RefOp::Duplicate(h, m) => RegionOp::Duplicate(to_nuc_handle(h), to_nuc_rights(m)),
+        RefOp::Transfer(h, dst) => RegionOp::Transfer(to_nuc_handle(h), dst),
+        RefOp::Read(h) => RegionOp::Read(to_nuc_handle(h)),
+        RefOp::Write(h, v) => RegionOp::Write(to_nuc_handle(h), v),
+        RefOp::Revoke(h) => RegionOp::Revoke(to_nuc_handle(h)),
+        RefOp::Release(h) => RegionOp::Release(to_nuc_handle(h)),
+        RefOp::Cancel(r) => RegionOp::Cancel(r),
+        RefOp::Drain(r) => RegionOp::Drain(r),
+        RefOp::DrainUntil(r, d) => RegionOp::DrainUntil(r, d),
+        RefOp::FinishCleanup(r) => RegionOp::FinishCleanup(r),
+        RefOp::ExitMember(r) => RegionOp::ExitMember(r),
+        RefOp::ExpireDrain(r) => RegionOp::ExpireDrain(r),
+        RefOp::Finalize(r) => RegionOp::Finalize(r),
+        RefOp::Close(r) => RegionOp::Close(r),
+    }
+}
+
+pub fn to_ref_result(res: Result<RegionReply, RegionError>) -> Result<RefReply, Refusal> {
+    match res {
+        Ok(RegionReply::Done) => Ok(RefReply::Done),
+        Ok(RegionReply::Exited { leaked }) => Ok(RefReply::Exited { leaked }),
+        Ok(RegionReply::Child(id)) => Ok(RefReply::Child(id)),
+        Ok(RegionReply::Permit(t)) => Ok(RefReply::Permit(t)),
+        Ok(RegionReply::Queued(t)) => Ok(RefReply::Queued(t)),
+        Ok(RegionReply::Entered(g)) => Ok(RefReply::Entered(RefGuestId(g.0))),
+        Ok(RegionReply::Handle(h)) => Ok(RefReply::Handle(to_ref_handle(h))),
+        Ok(RegionReply::Value(v)) => Ok(RefReply::Value(v)),
+        Err(RegionError::Exhausted) => Err(Refusal::Exhausted),
+        Err(RegionError::DeadlineElapsed) => Err(Refusal::DeadlineElapsed),
+        Err(RegionError::ClockRegression) => Err(Refusal::ClockRegression),
+        Err(RegionError::Closing) => Err(Refusal::Closing),
+        Err(RegionError::Busy) => Err(Refusal::Busy),
+        Err(RegionError::ForcedFinalizationRequired) => Err(Refusal::ForcedFinalizationRequired),
+        Err(RegionError::WrongPhase) => Err(Refusal::WrongPhase),
+        Err(RegionError::NoRegion) => Err(Refusal::NoRegion),
+        Err(RegionError::NoTicket) => Err(Refusal::NoTicket),
+        Err(RegionError::Settled) => Err(Refusal::Settled),
+        Err(RegionError::Stale) => Err(Refusal::Stale),
+        Err(RegionError::Revoked) => Err(Refusal::Revoked),
+        Err(RegionError::Denied) => Err(Refusal::Denied),
+        Err(
+            RegionError::OutOfMemory
+            | RegionError::InvalidPageSize
+            | RegionError::LockOrderViolation,
+        ) => Err(Refusal::Exhausted),
+    }
+}
+
+/// Project live Nucleus (`fos-nucleus-object` + `fos-nucleus-region`) state into an
+/// exact `fos_reference::State` observation for step-level equality and `fos_lab::oracle::check`.
+pub fn project_state(rt: &RegionRuntime) -> RefState {
+    let accounts = rt
+        .accounts()
+        .iter()
+        .map(|a| RefAccount {
+            parent: a.parent,
+            phase: match a.phase {
+                RegionPhase::Open => RefPhase::Open,
+                RegionPhase::Closing => RefPhase::Closing,
+                RegionPhase::Draining => RefPhase::Draining,
+                RegionPhase::Finalizing => RefPhase::Finalizing,
+                RegionPhase::Closed => RefPhase::Closed,
+            },
+            first_cancel: a.first_cancel.map(|c| match c {
+                NucCancel::User => RefCancel::User,
+                NucCancel::ParentCancelled => RefCancel::ParentCancelled,
+                NucCancel::Deadline | NucCancel::CostBudget => RefCancel::Deadline,
+            }),
+            cleanup: match a.cleanup {
+                NucCleanup::Untimed => RefCleanup::Untimed,
+                NucCleanup::PendingUntil(d) => RefCleanup::PendingUntil(d),
+                NucCleanup::GuestsUntil(d) => RefCleanup::GuestsUntil(d),
+                NucCleanup::Finished => RefCleanup::Finished,
+                NucCleanup::Expired => RefCleanup::Expired,
+            },
+            grant: to_ref_budget(a.grant),
+            free: a.free,
+            spent: a.spent,
+            escrow: a.escrow,
+            memory_unassigned: a.memory_unassigned,
+            memory_local: a.memory_local,
+            cpu_free: a.cpu_free,
+            cpu_grace: a.cpu_grace,
+            cpu_protected: a.cpu_protected,
+            cpu_spent: a.cpu_spent,
+            traffic_free: to_ref_traffic(a.traffic_free),
+            traffic_spent: to_ref_traffic(a.traffic_spent),
+        })
+        .collect();
+
+    let tickets = rt
+        .obligations()
+        .iter()
+        .map(|t| RefReservation {
+            owner: t.owner,
+            holder: match t.holder {
+                NucHolder::SoleMember(r) => RefHolder::SoleMember(r),
+                NucHolder::Scheduler(p) => RefHolder::Scheduler(to_ref_payer(p)),
+            },
+            kind: match t.kind {
+                NucObKind::ServiceTurn => RefObKind::ServiceTurn,
+                _ => RefObKind::SemaphorePermit,
+            },
+            amount: t.amount,
+            decision: match t.decision {
+                NucDecision::Reserved => RefDecision::Reserved,
+                NucDecision::Committed => RefDecision::Committed,
+                NucDecision::Aborted => RefDecision::Aborted,
+                NucDecision::Retired => RefDecision::Retired,
+                NucDecision::Leaked => RefDecision::Leaked,
+            },
+        })
+        .collect();
+
+    let guests = rt
+        .guests()
+        .iter()
+        .map(|g| RefGuest {
+            home: g.home,
+            region: g.region,
+            active: g.active,
+        })
+        .collect();
+
+    let table = rt
+        .objects
+        .table(rt.table_id)
+        .expect("runtime handle table exists");
+    let mut entries = BTreeMap::new();
+    let mut generations = Vec::with_capacity(table.slots().len());
+    for (idx, slot) in table.slots().iter().enumerate() {
+        generations.push(slot.high_water_generation);
+        if let SlotState::Occupied(e) = slot.state {
+            entries.insert(
+                idx,
+                RefEntry {
+                    owner: e.owner,
+                    object: e.object_id,
+                    generation: e.slot_generation.0,
+                    rights: to_ref_rights(e.rights),
+                },
+            );
+        }
+    }
+
+    let objects = rt
+        .objects
+        .objects()
+        .iter()
+        .map(|o| RefObject {
+            home: o.home,
+            value: o.value,
+            revoked: o.revoked,
+        })
+        .collect();
+
+    RefState {
+        now: rt.now(),
+        accounts,
+        tickets,
+        guests,
+        entries,
+        generations,
+        objects,
+    }
+}
+
+/// First divergence or oracle fault recorded during differential refinement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Divergence {
+    pub seed: u64,
+    pub step: usize,
+    pub op: RefOp,
+    pub detail: String,
+}
+
+/// Lockstep differential pair running Nucleus (`NUC.01` + `NUC.02`) alongside `fos-reference::Model`
+/// and checking every step with `fos_lab::oracle::check`.
+pub struct DifferentialPair {
+    pub reference: RefModel,
+    pub nucleus: RegionRuntime,
+    budget: AllocBudget,
+}
+
+impl DifferentialPair {
+    pub fn new_cost(grant: u64, page_size: u32) -> Result<Self, String> {
+        let mut budget = AllocBudget::unlimited();
+        let nucleus = RegionRuntime::new_cost(grant, page_size, &mut budget)
+            .map_err(|e| format!("nucleus init failed: {e:?}"))?;
+        let reference = RefModel::new(grant);
+        Ok(Self {
+            reference,
+            nucleus,
+            budget,
+        })
+    }
+
+    pub fn with_budget(
+        grant: RefBudget,
+        funded_close: bool,
+        page_size: u32,
+    ) -> Result<Self, String> {
+        let mut budget = AllocBudget::unlimited();
+        let reference = if funded_close {
+            RefModel::with_funded_close(grant)
+        } else {
+            RefModel::with_budget(grant)
+        }
+        .map_err(|e| format!("ref init failed: {e:?}"))?;
+        let nucleus =
+            RegionRuntime::with_budget(to_nuc_budget(grant), funded_close, page_size, &mut budget)
+                .map_err(|e| format!("nucleus init failed: {e:?}"))?;
+        Ok(Self {
+            reference,
+            nucleus,
+            budget,
+        })
+    }
+
+    /// Execute one operation on both `fos-reference` and Nucleus, enforcing:
+    /// 1. Exact reply/refusal agreement,
+    /// 2. Exact full state equality,
+    /// 3. `fos_lab::oracle::check` on the projected Nucleus transition,
+    /// 4. `nucleus.verify_invariants()`.
+    pub fn step_checked(
+        &mut self,
+        seed: u64,
+        step: usize,
+        op: RefOp,
+        allow_obligation_leaked: bool,
+    ) -> Result<Result<RefReply, Refusal>, Box<Divergence>> {
+        let before_nuc = project_state(&self.nucleus);
+        let ref_reply = self.reference.step(op);
+        let nuc_reply = to_ref_result(self.nucleus.step(to_nuc_op(op), &mut self.budget));
+        let after_nuc = project_state(&self.nucleus);
+
+        if nuc_reply != ref_reply {
+            return Err(Box::new(Divergence {
+                seed,
+                step,
+                op,
+                detail: format!("reply mismatch: ref={ref_reply:?} nuc={nuc_reply:?}"),
+            }));
+        }
+        if after_nuc != *self.reference.state() {
+            return Err(Box::new(Divergence {
+                seed,
+                step,
+                op,
+                detail: format!(
+                    "state mismatch:\nref={:?}\nnuc={:?}",
+                    self.reference.state(),
+                    after_nuc
+                ),
+            }));
+        }
+        match oracle::check(&before_nuc, op, nuc_reply, &after_nuc) {
+            Ok(()) => {}
+            Err(Fault::ObligationLeaked { .. }) if allow_obligation_leaked => {}
+            Err(fault) => {
+                return Err(Box::new(Divergence {
+                    seed,
+                    step,
+                    op,
+                    detail: format!("LAB.04 oracle rejected Nucleus transition: {fault:?}"),
+                }));
+            }
+        }
+        if let Err(v) = self.nucleus.verify_invariants() {
+            return Err(Box::new(Divergence {
+                seed,
+                step,
+                op,
+                detail: format!("Nucleus internal invariant violation: {v:?}"),
+            }));
+        }
+        Ok(nuc_reply)
+    }
+}
+
+/// Summary of the `objects-v1` differential campaign against Nucleus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CampaignStats {
+    pub seeds: u64,
+    pub total_steps: u64,
+    pub commits: u64,
+    pub aborts: u64,
+    pub home_first_revoked: u64,
+    pub receiver_first_stale: u64,
+}
+
+/// Run the exact `objects-v1` schedule across `seed_count` seeds (16,384 => 1,048,576 steps!)
+/// comparing real `fos-nucleus-object` + `fos-nucleus-region` vs `fos-reference::Model`
+/// and running `fos-lab::oracle::check` on EVERY step.
+pub fn run_objects_v1_differential(
+    seed_count: u64,
+    page_size: u32,
+) -> Result<CampaignStats, Box<Divergence>> {
+    let mut stats = CampaignStats {
+        seeds: seed_count,
+        total_steps: 0,
+        commits: 0,
+        aborts: 0,
+        home_first_revoked: 0,
+        receiver_first_stale: 0,
+    };
+
+    for seed in 0..seed_count {
+        let ops = objects_v1_schedule(seed);
+        let mut pair = DifferentialPair::new_cost(32, page_size).map_err(|detail| {
+            Box::new(Divergence {
+                seed,
+                step: 0,
+                op: RefOp::AdvanceTo(0),
+                detail,
+            })
+        })?;
+        for (idx, op) in ops.into_iter().enumerate() {
+            let reply = pair.step_checked(seed, idx + 1, op, false)?;
+            stats.total_steps += 1;
+            if idx + 1 >= 57
+                && matches!(
+                    op,
+                    RefOp::Read(RefHandle {
+                        slot: 2,
+                        generation: 1
+                    })
+                )
+            {
+                match reply {
+                    Err(Refusal::Revoked) => stats.home_first_revoked += 1,
+                    Err(Refusal::Stale) => stats.receiver_first_stale += 1,
+                    _ => {}
+                }
+            }
+        }
+        match pair.reference.state().tickets[0].decision {
+            RefDecision::Committed => stats.commits += 1,
+            RefDecision::Aborted => stats.aborts += 1,
+            _ => {}
+        }
+    }
+    Ok(stats)
+}
+
+/// Run the two-granule (4 KiB & 16 KiB) hand-worked 12-unit cost trace differential +
+/// seeded fault sensitivity checks on real Nucleus state!
+pub fn run_hand_worked_and_seeded_faults() -> Result<(), String> {
+    for page_size in SUPPORTED_PAGE_SIZES {
+        let mut pair = DifferentialPair::new_cost(12, page_size)?;
+        let ops = [
+            RefOp::Carve(ROOT, 5),
+            RefOp::Carve(ROOT, 8),
+            RefOp::Spend(1, 2),
+            RefOp::Reserve(1, 1),
+            RefOp::Create(1, 42),
+            RefOp::Duplicate(
+                RefHandle {
+                    slot: 0,
+                    generation: 1,
+                },
+                RefRights::READ,
+            ),
+            RefOp::Write(
+                RefHandle {
+                    slot: 1,
+                    generation: 1,
+                },
+                99,
+            ),
+            RefOp::Read(RefHandle {
+                slot: 1,
+                generation: 1,
+            }),
+            RefOp::Cancel(1),
+            RefOp::Drain(1),
+            RefOp::Abort(0),
+            RefOp::Finalize(1),
+            RefOp::Close(1),
+            RefOp::Read(RefHandle {
+                slot: 0,
+                generation: 1,
+            }),
+            RefOp::Read(RefHandle {
+                slot: 1,
+                generation: 1,
+            }),
+        ];
+        for (idx, op) in ops.into_iter().enumerate() {
+            // Seeded fault checks on projected Nucleus state!
+            if idx == 5 {
+                // Inject rights resurrection (WRITE bit resurrected on READ-only Duplicate) into a copy!
+                let before = project_state(&pair.nucleus);
+                let reply = pair
+                    .step_checked(0, idx + 1, op, false)
+                    .map_err(|d| format!("{d:?}"))?;
+                let mut corrupted = project_state(&pair.nucleus);
+                corrupted.entries.get_mut(&1).unwrap().rights =
+                    RefRights::READ.with(RefRights::WRITE);
+                if oracle::check(&before, op, reply, &corrupted) != Err(Fault::Rights) {
+                    return Err(
+                        "oracle failed to catch seeded rights resurrection on Nucleus".into(),
+                    );
+                }
+                continue;
+            }
+            if idx == 12 {
+                // Inject double refund on Close into a copy!
+                let before = project_state(&pair.nucleus);
+                let reply = pair
+                    .step_checked(0, idx + 1, op, false)
+                    .map_err(|d| format!("{d:?}"))?;
+                let mut corrupted = project_state(&pair.nucleus);
+                corrupted.accounts[ROOT].free += 1;
+                if oracle::check(&before, op, reply, &corrupted) != Err(Fault::Budget) {
+                    return Err("oracle failed to catch seeded double refund on Nucleus".into());
+                }
+                continue;
+            }
+            let _ = pair
+                .step_checked(0, idx + 1, op, false)
+                .map_err(|d| format!("{d:?}"))?;
+        }
+        let root = &pair.nucleus.accounts()[ROOT];
+        if (root.free, root.spent, root.escrow) != (10, 2, 0) {
+            return Err(format!("page_size={page_size}: wrong final root {root:?}"));
+        }
+    }
+    Ok(())
+}
+
+/// Differential verification of funded-close, guest scopes, metered grace, deadlines,
+/// service turns, memory guarantees, and leak detection (`ObligationLeaked`) against `fos-reference`.
+pub fn run_funded_guests_grace_differential() -> Result<(), String> {
+    let root_b = RefBudget {
+        cost: 24,
+        cpu: 32,
+        traffic: RefTraffic {
+            io_bytes: 1000,
+            io_ops: 20,
+            network_bytes: 600,
+            audit_bytes: 300,
+        },
+        memory_guarantee: 16,
+        memory_limit: 16,
+        priority_ceiling: 4,
+        deadline: 100,
+    };
+    let mut pair = DifferentialPair::with_budget(root_b, true, 4096)?;
+    let child_b = RefBudget {
+        cost: 6,
+        cpu: 10,
+        traffic: RefTraffic {
+            io_bytes: 200,
+            io_ops: 4,
+            network_bytes: 100,
+            audit_bytes: 50,
+        },
+        memory_guarantee: 4,
+        memory_limit: 10,
+        priority_ceiling: 9,
+        deadline: 80,
+    };
+
+    let ops = [
+        RefOp::CarveWithGrace(ROOT, child_b, 2),
+        RefOp::CarveBudget(ROOT, child_b),
+        RefOp::Spend(1, 2),
+        RefOp::SpendCpu(1, 1),
+        RefOp::Charge(
+            1,
+            RefTraffic {
+                io_bytes: 40,
+                io_ops: 1,
+                network_bytes: 20,
+                audit_bytes: 10,
+            },
+        ),
+        RefOp::EnterGuest { home: 1, region: 2 },
+        RefOp::Spend(1, 1), // Busy while away
+        RefOp::SpendGuestCpu(RefGuestId(0), 1),
+        RefOp::ChargeGuest(
+            RefGuestId(0),
+            RefTraffic {
+                io_bytes: 10,
+                io_ops: 1,
+                network_bytes: 5,
+                audit_bytes: 5,
+            },
+        ),
+        RefOp::QueueService(RefPayer::Guest(RefGuestId(0))),
+        RefOp::LeaveGuest(RefGuestId(0)),
+        RefOp::Reserve(1, 2),
+        RefOp::Cancel(1),
+        RefOp::DrainUntil(1, 50),
+        RefOp::SpendCleanup(1, 1),
+        RefOp::FinishCleanup(1), // Busy due to permit
+        RefOp::ExitMember(1),    // Leaks permit #1 -> ObligationLeaked!
+        RefOp::Finalize(1),
+        RefOp::Close(1),
+        RefOp::FinishService(0),
+        RefOp::AdvanceTo(80),     // Cancels region 2 via Deadline!
+        RefOp::DrainUntil(2, 80), // Already past deadline -> Expired!
+        RefOp::Finalize(2),       // ForcedFinalizationRequired!
+    ];
+
+    let mut saw_oracle_leak_at_exit = false;
+    let mut saw_persistent_leak_at_close = false;
+    for (idx, op) in ops.into_iter().enumerate() {
+        let before = project_state(&pair.nucleus);
+        // Once ExitMember(1) leaks ticket #1 at idx 16, fos_lab::oracle::check intentionally
+        // reports ObligationLeaked on every subsequent transition ("retirement cannot hide the fault").
+        let leak_already_present = idx >= 16;
+        let reply = pair
+            .step_checked(42, idx + 1, op, leak_already_present)
+            .map_err(|d| format!("{d:?}"))?;
+        if idx == 16 || matches!(op, RefOp::Close(1)) {
+            let after = project_state(&pair.nucleus);
+            match oracle::check(&before, op, reply, &after) {
+                Err(Fault::ObligationLeaked {
+                    ticket: 1,
+                    kind: RefObKind::SemaphorePermit,
+                    region: 1,
+                    amount: 2,
+                    ..
+                }) => {
+                    if idx == 16 {
+                        saw_oracle_leak_at_exit = true;
+                    } else {
+                        saw_persistent_leak_at_close = true;
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "expected LAB.04 ObligationLeaked at step {} ({op:?}), got {other:?}",
+                        idx + 1
+                    ));
+                }
+            }
+        }
+    }
+    if !saw_oracle_leak_at_exit || !saw_persistent_leak_at_close {
+        return Err("did not verify both exit and post-close ObligationLeaked persistence".into());
+    }
+    Ok(())
+}

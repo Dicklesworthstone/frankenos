@@ -1,0 +1,121 @@
+//! Integrated E2E contract test for `NUC.02` (`fos-wcev`).
+#![forbid(unsafe_code)]
+
+use fos_frame_sync::AllocBudget;
+use fos_nucleus_object::Rights;
+use fos_nucleus_region::{
+    Budget, CancelKind, ROOT_REGION, RegionError, RegionOp, RegionReply, RegionRuntime, Traffic,
+};
+
+#[test]
+fn nuc02_e2e_harness_passes_controls() {
+    let mut budget = AllocBudget::unlimited();
+    let root = Budget {
+        cost: 20,
+        cpu: 24,
+        traffic: Traffic {
+            io_bytes: 1024,
+            io_ops: 16,
+            network_bytes: 512,
+            audit_bytes: 256,
+        },
+        memory_guarantee: 12,
+        memory_limit: 12,
+        priority_ceiling: 4,
+        deadline: 100,
+    };
+    let mut rt = RegionRuntime::with_budget(root, true, 4096, &mut budget).unwrap();
+
+    let c1 = match rt
+        .step(
+            RegionOp::CarveBudget(
+                ROOT_REGION,
+                Budget {
+                    cost: 8,
+                    cpu: 10,
+                    traffic: Traffic {
+                        io_bytes: 256,
+                        io_ops: 4,
+                        network_bytes: 128,
+                        audit_bytes: 64,
+                    },
+                    memory_guarantee: 4,
+                    memory_limit: 8,
+                    priority_ceiling: 8,
+                    deadline: 90,
+                },
+            ),
+            &mut budget,
+        )
+        .unwrap()
+    {
+        RegionReply::Child(id) => id,
+        _ => panic!("c1"),
+    };
+    let c2 = match rt
+        .step(
+            RegionOp::CarveBudget(
+                ROOT_REGION,
+                Budget {
+                    cost: 6,
+                    cpu: 8,
+                    traffic: Traffic::ZERO,
+                    memory_guarantee: 4,
+                    memory_limit: 8,
+                    priority_ceiling: 6,
+                    deadline: 90,
+                },
+            ),
+            &mut budget,
+        )
+        .unwrap()
+    {
+        RegionReply::Child(id) => id,
+        _ => panic!("c2"),
+    };
+
+    // Create in c1, attenuate, transfer to c2 (home remains c1!), close c1 -> foreign alias in c2 returns Revoked!
+    let h0 = match rt.step(RegionOp::Create(c1, 77), &mut budget).unwrap() {
+        RegionReply::Handle(h) => h,
+        _ => panic!("h0"),
+    };
+    let h1 = match rt
+        .step(
+            RegionOp::Duplicate(h0, Rights::READ.union(Rights::TRANSFER)),
+            &mut budget,
+        )
+        .unwrap()
+    {
+        RegionReply::Handle(h) => h,
+        _ => panic!("h1"),
+    };
+    let foreign = match rt.step(RegionOp::Transfer(h1, c2), &mut budget).unwrap() {
+        RegionReply::Handle(h) => h,
+        _ => panic!("foreign"),
+    };
+    rt.step(RegionOp::Cancel(c1), &mut budget).unwrap();
+    rt.step(RegionOp::Drain(c1), &mut budget).unwrap();
+    rt.step(RegionOp::Finalize(c1), &mut budget).unwrap();
+    rt.step(RegionOp::Close(c1), &mut budget).unwrap();
+
+    assert_eq!(
+        rt.step(RegionOp::Read(foreign), &mut budget),
+        Err(RegionError::Revoked)
+    );
+    // Foreign owner c2 can still release its inert revoked entry, freeing memory & teardown reserve!
+    rt.step(RegionOp::Release(foreign), &mut budget).unwrap();
+    assert_eq!(rt.accounts()[c2].memory_local, 0);
+
+    // Advance past deadline (90) -> c2 cancels with Deadline!
+    rt.step(RegionOp::AdvanceTo(90), &mut budget).unwrap();
+    assert_eq!(rt.accounts()[c2].first_cancel, Some(CancelKind::Deadline));
+    rt.step(RegionOp::Drain(c2), &mut budget).unwrap();
+    rt.step(RegionOp::Finalize(c2), &mut budget).unwrap();
+    rt.step(RegionOp::Close(c2), &mut budget).unwrap();
+
+    rt.verify_invariants().unwrap();
+    let census = rt.census();
+    assert_eq!(census.live_regions, 1);
+    assert_eq!(census.closed_tombstones, 2);
+    assert_eq!(census.live_handles, 0);
+}

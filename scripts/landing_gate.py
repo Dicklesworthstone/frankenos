@@ -283,6 +283,41 @@ ISOLATED = {
             "nuc01_e2e": ["nuc01_e2e_harness_passes_controls"],
         },
     ),
+    "fos-nucleus-region": dict(
+        root="nucleus/fos-nucleus-region",
+        targets={
+            "src/lib.rs": ("lib", "fos_nucleus_region", None),
+            "src/main.rs": ("bin", "fos-nucleus-region", None),
+            "tests/nuc02.rs": ("test", "nuc02", "nuc02"),
+            "tests/nuc02_e2e.rs": ("test", "nuc02_e2e", "nuc02_e2e"),
+        },
+        cases={
+            "nuc02": [
+                "fos_7t7q_u2qg_funded_tree_carving_memory_guarantees_and_rollback",
+                "fos_we21_r8g6_guests_obligations_and_injected_leaks",
+                "fos_8s40_5f7m_cooperative_close_cancellation_and_resurrection_refusal",
+                "fos_vn5h_two_granule_hand_worked_12_unit_cost_trace",
+            ],
+            "nuc02_e2e": ["nuc02_e2e_harness_passes_controls"],
+        },
+    ),
+    "fos-refine": dict(
+        root="lab/fos-refine",
+        targets={
+            "src/lib.rs": ("lib", "fos_refine", None),
+            "src/main.rs": ("bin", "fos-refine", None),
+            "tests/refine.rs": ("test", "refine", "refine"),
+            "tests/refine_e2e.rs": ("test", "refine_e2e", "refine_e2e"),
+        },
+        cases={
+            "refine": [
+                "nuc01_nuc02_hand_worked_two_granule_and_seeded_faults_agree_with_reference_and_lab04",
+                "nuc01_nuc02_funded_guests_grace_and_leak_oracle_agree_with_reference_and_lab04",
+                "nuc01_nuc02_objects_v1_differential_campaign_matches_reference_and_passes_lab04",
+            ],
+            "refine_e2e": ["refine_e2e_harness_passes_controls"],
+        },
+    ),
 }
 PYTHON_SUITES = {
     "runner-controls": ("scripts/test_landing_gate.py", "Landing", 47),
