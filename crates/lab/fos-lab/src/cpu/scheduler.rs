@@ -58,6 +58,8 @@ pub struct Decision {
     pub eligible: Vec<EventKind>,
     pub chosen: EventKind,
     pub outcome: EventOutcome,
+    /// In emission order, all at this decision's virtual tick.
+    pub notes: Vec<String>,
 }
 
 /// Errors emitted by the unified seeded scheduler and its exact-trace replayer.
@@ -197,7 +199,7 @@ struct QueueState {
     pending: BTreeMap<EventKind, u64>,
     actions: BTreeMap<EventKind, RuntimeAction>,
     parked_cpus: BTreeSet<usize>,
-    log: Vec<(u64, String)>,
+    notes: Vec<String>,
 }
 
 /// Thread-safe handle exposed to vCPUs and runtime callbacks (timers, I/O, wakes)
@@ -274,12 +276,12 @@ impl SchedulerHandle {
         }
     }
 
-    /// Record an ordered observable event at the current virtual tick.
-    pub fn note(&self, tick: u64, event: impl Into<String>) -> Result<(), SchedulerStop> {
+    /// The driver attaches observations to the active turn or setup phase.
+    pub fn note(&self, event: impl Into<String>) -> Result<(), SchedulerStop> {
         let state = self.queue("note")?;
         let message = event.into();
         let mut q = state.lock().map_err(|_| Stop::Disconnected)?;
-        q.log.push((tick, message));
+        q.notes.push(message);
         Ok(())
     }
 }
@@ -332,8 +334,9 @@ impl UnifiedCpu {
 /// Complete deterministic output of a unified scheduler run.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UnifiedRun {
+    pub seed: u64,
+    pub setup_notes: Vec<String>,
     pub decisions: Vec<Decision>,
-    pub log: Vec<(u64, String)>,
 }
 
 fn choice_prefix(step: usize, tick: u64, eligible: &[EventKind], chosen: EventKind) -> String {
@@ -357,17 +360,21 @@ impl UnifiedRun {
         self.decisions.last().map(|d| d.tick)
     }
 
-    pub fn format_trace(&self, seed: u64) -> String {
+    pub fn format_trace(&self) -> String {
         let mut out = format!(
-            "unified-v2 Simulated seed={seed} decisions={}\n",
+            "unified-v3 Simulated seed={} decisions={}\n",
+            self.seed,
             self.decisions.len()
         );
+        for note in &self.setup_notes {
+            out.push_str(&format!("setup event={note:?}\n"));
+        }
         for d in &self.decisions {
             out.push_str(&d.trace_line());
             out.push('\n');
-        }
-        for (tick, msg) in &self.log {
-            out.push_str(&format!("log tick={tick} event={msg}\n"));
+            for note in &d.notes {
+                out.push_str(&format!("log tick={} event={note:?}\n", d.tick));
+            }
         }
         out.push_str(&format!(
             "end steps={} final_tick={}\n",
@@ -383,88 +390,157 @@ impl UnifiedRun {
 /// or by participants during execution.
 pub fn explore_unified(
     cpu_count: usize,
-    mut seed: u64,
+    seed: u64,
     max_steps: usize,
     setup: impl FnOnce(&SchedulerHandle) -> Result<(), SchedulerStop>,
     work: impl Fn(&mut UnifiedCpu) -> Result<(), SchedulerStop> + Sync,
 ) -> Result<UnifiedRun, SchedulerStop> {
-    drive_unified(
-        cpu_count,
-        [],
-        setup,
-        |history, _tick, eligible| {
-            if history.len() >= max_steps {
-                return Err(Stop::TurnLimit.into());
-            }
-            let choice = (draw(&mut seed) % eligible.len() as u64) as usize;
-            Ok(eligible[choice])
-        },
-        None,
-        work,
-    )
+    drive_unified(cpu_count, seed, [], setup, Mode::Explore(max_steps), work)
 }
 
-/// Replay a previously recorded `expected` decision stream on the exact same
-/// workload, failing at the first differing step, tick, eligible set, chosen
-/// event, or outcome (including dropped, reordered, or foreign wake events).
+/// Recompute the schedule from the requested seed. A recording is an
+/// expectation, never permission to dispatch another eligible participant.
 pub fn replay_unified(
     cpu_count: usize,
-    expected: &[Decision],
+    seed: u64,
+    expected: &UnifiedRun,
     setup: impl FnOnce(&SchedulerHandle) -> Result<(), SchedulerStop>,
     work: impl Fn(&mut UnifiedCpu) -> Result<(), SchedulerStop> + Sync,
 ) -> Result<UnifiedRun, SchedulerStop> {
-    drive_unified(
-        cpu_count,
-        [],
-        setup,
-        |history, tick, eligible| {
-            let step = history.len();
-            let Some(rec) = expected.get(step) else {
-                return Err(SchedulerStop::ReplayMismatch {
-                    step,
-                    detail: format!("unexpected extra step at tick={tick} eligible={eligible:?}"),
-                });
-            };
-            if rec.step != step {
-                return Err(SchedulerStop::ReplayMismatch {
-                    step,
-                    detail: format!("recorded step={} != expected step={step}", rec.step),
-                });
+    if seed != expected.seed {
+        return Err(SchedulerStop::ReplayMismatch {
+            step: 0,
+            detail: format!("requested seed={seed}, recorded={}", expected.seed),
+        });
+    }
+    drive_unified(cpu_count, seed, [], setup, Mode::Replay(expected), work)
+}
+
+enum Mode<'a, 'input> {
+    Explore(usize),
+    Replay(&'a UnifiedRun),
+    IoTrace(&'a mut super::CpuTrace<'input>),
+}
+
+fn check_notes(
+    step: usize,
+    phase: &str,
+    expected: &[String],
+    observed: &[String],
+) -> Result<(), SchedulerStop> {
+    let index = expected
+        .iter()
+        .zip(observed)
+        .take_while(|(a, b)| a == b)
+        .count();
+    if index != expected.len() || index != observed.len() {
+        return Err(SchedulerStop::ReplayMismatch {
+            step,
+            detail: format!(
+                "{phase} observation {index} differs (recorded={}, observed={})",
+                expected.len(),
+                observed.len()
+            ),
+        });
+    }
+    Ok(())
+}
+
+impl Mode<'_, '_> {
+    fn before(
+        &self,
+        step: usize,
+        tick: u64,
+        eligible: &[EventKind],
+        chosen: EventKind,
+    ) -> Result<(), SchedulerStop> {
+        let mismatch = |detail| SchedulerStop::ReplayMismatch { step, detail };
+        match self {
+            Self::Explore(limit) if step >= *limit => return Err(Stop::TurnLimit.into()),
+            Self::Replay(run) => {
+                let rec = run
+                    .decisions
+                    .get(step)
+                    .ok_or_else(|| mismatch(format!("unexpected extra step at tick={tick}")))?;
+                if rec.step != step
+                    || rec.tick != tick
+                    || rec.eligible != eligible
+                    || rec.chosen != chosen
+                {
+                    return Err(mismatch(format!(
+                        "recorded step={} tick={} ready={:?} chosen={}, observed tick={tick} ready={eligible:?} chosen={chosen}",
+                        rec.step, rec.tick, rec.eligible, rec.chosen
+                    )));
+                }
             }
-            if rec.tick != tick {
-                return Err(SchedulerStop::ReplayMismatch {
-                    step,
-                    detail: format!("tick mismatch: recorded={} observed={tick}", rec.tick),
-                });
+            Self::IoTrace(trace) => {
+                if step >= 6 {
+                    return Err(Stop::TurnLimit.into());
+                }
+                if let Some(mut lines) = trace.input.clone() {
+                    let prefix = choice_prefix(step, tick, eligible, chosen);
+                    if !lines.next().is_some_and(|line| line.starts_with(&prefix)) {
+                        return Err(mismatch(format!("line {} decision {step}", trace.line + 1)));
+                    }
+                }
             }
-            if rec.eligible != eligible {
-                return Err(SchedulerStop::ReplayMismatch {
-                    step,
-                    detail: format!(
-                        "eligible set mismatch: recorded={:?} observed={eligible:?}",
-                        rec.eligible
-                    ),
-                });
+            Self::Explore(_) => {}
+        }
+        Ok(())
+    }
+
+    fn after(&mut self, decision: &Decision) -> Result<(), SchedulerStop> {
+        let step = decision.step;
+        let mismatch = |detail| SchedulerStop::ReplayMismatch { step, detail };
+        match self {
+            Self::Replay(run) => {
+                // before() already matched the entire decision prefix.
+                let rec = &run.decisions[step];
+                if rec.outcome != decision.outcome {
+                    return Err(mismatch(format!(
+                        "outcome recorded={:?} observed={:?}",
+                        rec.outcome, decision.outcome
+                    )));
+                }
+                check_notes(step, "turn", &rec.notes, &decision.notes)?;
             }
-            if !eligible.contains(&rec.chosen) {
-                return Err(SchedulerStop::ReplayMismatch {
-                    step,
-                    detail: format!("chosen event {} not eligible in {:?}", rec.chosen, eligible),
-                });
+            Self::IoTrace(trace) => {
+                trace.emit(decision.trace_line()).map_err(mismatch)?;
+                // Every participant in this particular campaign must report
+                // exactly one result, including a CPU that parks again.
+                let [event] = decision.notes.as_slice() else {
+                    return Err(mismatch(format!(
+                        "expected one I/O campaign observation, got {}",
+                        decision.notes.len()
+                    )));
+                };
+                trace
+                    .emit(format!("log tick={} event={event}", decision.tick))
+                    .map_err(|detail| mismatch(format!("{detail} observation 0")))?;
+                if trace
+                    .input
+                    .clone()
+                    .and_then(|mut lines| lines.next())
+                    .is_some_and(|line| line.starts_with("log "))
+                {
+                    return Err(mismatch(format!(
+                        "line {} extra observation 1",
+                        trace.line + 1
+                    )));
+                }
             }
-            Ok(rec.chosen)
-        },
-        Some(expected),
-        work,
-    )
+            Self::Explore(_) => {}
+        }
+        Ok(())
+    }
 }
 
 fn drive_unified<'a>(
     cpu_count: usize,
+    seed: u64,
     io: impl IntoIterator<Item = IoTurn<'a>>,
     setup: impl FnOnce(&SchedulerHandle) -> Result<(), SchedulerStop>,
-    mut choose: impl FnMut(&[Decision], u64, &[EventKind]) -> Result<EventKind, SchedulerStop>,
-    expected_replay: Option<&[Decision]>,
+    mut mode: Mode<'_, '_>,
     work: impl Fn(&mut UnifiedCpu) -> Result<(), SchedulerStop> + Sync,
 ) -> Result<UnifiedRun, SchedulerStop> {
     if !(1..=256).contains(&cpu_count) {
@@ -501,6 +577,18 @@ fn drive_unified<'a>(
         return Err(stop);
     }
 
+    let take_notes = || -> Result<Vec<String>, SchedulerStop> {
+        let mut q = state.lock().map_err(|_| Stop::Disconnected)?;
+        Ok(std::mem::take(&mut q.notes))
+    };
+    let setup_notes = take_notes()?;
+    match &mode {
+        Mode::Replay(run) => check_notes(0, "setup", &run.setup_notes, &setup_notes)?,
+        Mode::IoTrace(_) => check_notes(0, "setup", &[], &setup_notes)?,
+        Mode::Explore(_) => {}
+    }
+
+    let mut rng = seed;
     let decisions = thread::scope(|scope| {
         let mut workers = Vec::with_capacity(cpu_count);
         for id in 0..cpu_count {
@@ -549,11 +637,10 @@ fn drive_unified<'a>(
             };
             let tick = earliest;
             let step = decisions.len();
-            let chosen = choose(&decisions, tick, &eligible)?;
-
-            if !eligible.contains(&chosen) {
-                return Err(Stop::Sleeping.into());
-            }
+            // The minimum pending deadline is <= tick, so at least one
+            // participant is eligible. Consume one draw even for a singleton.
+            let chosen = eligible[(draw(&mut rng) % eligible.len() as u64) as usize];
+            mode.before(step, tick, &eligible, chosen)?;
 
             let outcome = match chosen {
                 EventKind::Cpu(id) => {
@@ -619,29 +706,22 @@ fn drive_unified<'a>(
                 eligible,
                 chosen,
                 outcome,
+                notes: take_notes()?,
             };
-            if let Some(exp_slice) = expected_replay
-                && let Some(exp) = exp_slice.get(step)
-                && exp != &decision
-            {
-                return Err(SchedulerStop::ReplayMismatch {
-                    step,
-                    detail: format!("decision mismatch: recorded={exp:?} observed={decision:?}"),
-                });
-            }
+            mode.after(&decision)?;
             decisions.push(decision);
             next_tick = tick.checked_add(1);
         }
 
-        if let Some(exp_slice) = expected_replay
-            && decisions.len() != exp_slice.len()
+        if let Mode::Replay(run) = &mode
+            && decisions.len() != run.decisions.len()
         {
             return Err(SchedulerStop::ReplayMismatch {
                 step: decisions.len(),
                 detail: format!(
                     "truncated replay: observed {} steps, expected {}",
                     decisions.len(),
-                    exp_slice.len()
+                    run.decisions.len()
                 ),
             });
         }
@@ -652,8 +732,11 @@ fn drive_unified<'a>(
         return Err(stop);
     }
 
-    let log = state.lock().map_err(|_| Stop::Disconnected)?.log.clone();
-    Ok(UnifiedRun { decisions, log })
+    Ok(UnifiedRun {
+        seed,
+        setup_notes,
+        decisions,
+    })
 }
 
 /// Run the tied cancellation, storage and task-wake cases in fresh worlds.
@@ -762,71 +845,40 @@ fn io_case(seed: u64, trace: &mut super::CpuTrace<'_>) -> Result<IoCase, String>
             let result = pending.try_complete().map_err(|_| Stop::Incomplete)?;
             slot.set(result).map_err(|_| Stop::Incomplete)?;
             let woke = h.wake_cpu(0, tick)?;
-            h.note(tick, format!("io woke={woke}"))
+            h.note(format!("io woke={woke}"))
         }),
     };
 
     let cancel = Arc::clone(&request);
-    let mut rng = seed;
     let run = drive_unified(
         1,
+        seed,
         [io],
         |h| {
-            h.schedule_timer(1, DUE, move |tick, h| {
+            h.schedule_timer(1, DUE, move |_, h| {
                 cancel.cancel();
-                h.note(tick, "cancel")
+                h.note("cancel")
             })?;
             h.schedule_task_wake(1, DUE, |tick, h| {
                 let woke = h.wake_cpu(0, tick)?;
-                h.note(tick, format!("task woke={woke}"))
+                h.note(format!("task woke={woke}"))
             })
         },
-        |history, tick, eligible| {
-            // Finish checking the previous boundary before looking ahead at
-            // the next choice. A second edit must not mask the first one.
-            if let Some(previous) = history.last() {
-                trace.emit(previous.trace_line()).map_err(|detail| {
-                    SchedulerStop::ReplayMismatch {
-                        step: previous.step,
-                        detail,
-                    }
-                })?;
-            }
-            let step = history.len();
-            if step >= 6 {
-                return Err(Stop::TurnLimit.into());
-            }
-            let chosen = eligible[(draw(&mut rng) % eligible.len() as u64) as usize];
-            if let Some(mut lines) = trace.input.clone() {
-                let prefix = choice_prefix(step, tick, eligible, chosen);
-                if !lines.next().is_some_and(|line| line.starts_with(&prefix)) {
-                    return Err(SchedulerStop::ReplayMismatch {
-                        step,
-                        detail: format!("line {} decision {step}", trace.line + 1),
-                    });
-                }
-            }
-            Ok(chosen)
-        },
-        None,
+        Mode::IoTrace(trace),
         |cpu| {
             loop {
                 if let Some(done) = slot.get() {
                     return cpu
                         .scheduler()
-                        .note(cpu.tick(), format!("collected {:?}", done.value()));
+                        .note(format!("collected {:?}", done.value()));
                 }
-                cpu.scheduler().note(cpu.tick(), "pending")?;
+                cpu.scheduler().note("pending")?;
                 cpu.park()?;
             }
         },
     )
     .map_err(|e| format!("unified seed={seed}: {e:?}"))?;
 
-    trace.emit(run.decisions.last().ok_or("no decisions")?.trace_line())?;
-    for (tick, event) in &run.log {
-        trace.emit(format!("log tick={tick} event={event}"))?;
-    }
     // Derive the expected effect from dispatch order, independently of
     // the request flag (which is always cancelled by the end of the run).
     let order: Vec<_> = run
@@ -912,7 +964,7 @@ fn io_corpus(tree: &str, record: Option<&str>) -> Result<String, String> {
         cases: 0,
         turns: 0,
     };
-    trace.emit(format!("unified-io-v1 Simulated tree={tree}"))?;
+    trace.emit(format!("unified-io-v2 Simulated tree={tree}"))?;
     let mut orders = BTreeSet::new();
     let mut cancelled = 0;
     let mut reparks = 0;

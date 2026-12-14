@@ -294,16 +294,23 @@ fn unified_replay_binds_the_tied_wakes_and_the_actual_storage_result() {
     };
     let trace = record();
     assert_eq!(trace, record());
-    let prefix = "unified-io-v1 Simulated tree=unbound\n\
+    let prefix = "unified-io-v2 Simulated tree=unbound\n\
                   case seed=0\n\
                   ticket=0 decision=Reserved protected=2 bytes=1 ops=1\n\
                   step=0 tick=0 eligible=1 ready=cpu:0 chosen=cpu:0 outcome=Cpu(Park)\n\
+                  log tick=0 event=pending\n\
                   step=1 tick=50 eligible=3 ready=timer:1,io:0,wake:1 chosen=timer:1 outcome=TimerFired\n\
+                  log tick=50 event=cancel\n\
                   step=2 tick=51 eligible=2 ready=io:0,wake:1 chosen=wake:1 outcome=TaskWoken\n\
+                  log tick=51 event=task woke=true\n\
                   step=3 tick=52 eligible=2 ready=cpu:0,io:0 chosen=cpu:0 outcome=Cpu(Park)\n\
+                  log tick=52 event=pending\n\
                   step=4 tick=53 eligible=1 ready=io:0 chosen=io:0 outcome=IoCompleted\n\
-                  step=5 tick=54 eligible=1 ready=cpu:0 chosen=cpu:0 outcome=Cpu(Exit)\n";
+                  log tick=53 event=io woke=true\n\
+                  step=5 tick=54 eligible=1 ready=cpu:0 chosen=cpu:0 outcome=Cpu(Exit)\n\
+                  log tick=54 event=collected Err(Cancelled)\n";
     assert!(trace.starts_with(prefix));
+    assert_eq!(trace.matches("log tick=").count(), 167);
     assert_eq!(trace.matches("result=Cancelled byte=65").count(), 17);
     assert_eq!(trace.matches("result=Written(1) byte=66").count(), 15);
     assert_eq!(trace.matches("outcome=Cpu(Park)\n").count(), 39);
@@ -337,6 +344,7 @@ fn unified_replay_binds_the_tied_wakes_and_the_actual_storage_result() {
     );
     assert!(!replay_process(&["cpu"], trace.as_bytes()).status.success());
     for (from, to) in [
+        ("unified-io-v2", "unified-io-v1"),
         ("tree=unbound", "tree=other"),
         ("seed=0", "seed=1"),
         ("timer:1,io:0,wake:1", "timer:1,io:0,wake:2"),
@@ -347,6 +355,9 @@ fn unified_replay_binds_the_tied_wakes_and_the_actual_storage_result() {
         ("bytes=2 ops=2", "bytes=3 ops=3"),
         ("tick=53", "tick=52"),
         ("Cpu(Park)", "Cpu(Exit)"),
+        ("log tick=0 event=pending\n", ""),
+        ("log tick=50", "log tick=51"),
+        ("event=cancel\n", "event=cancel\nlog tick=50 event=cancel\n"),
         ("task woke=true", "task woke=false"),
         ("collected Err(Cancelled)", "collected Ok(1)"),
         ("result=Cancelled", "result=Written(1)"),
@@ -377,13 +388,19 @@ fn unified_replay_binds_the_tied_wakes_and_the_actual_storage_result() {
             "{from}: {message}"
         );
     }
-    // A later invalid choice must not hide an earlier wrong seed or boundary.
+    // A later invalid choice must not hide an earlier wrong seed, boundary or note.
     let bad_choice = trace.replacen("chosen=timer:1", "chosen=io:0", 1);
-    for (from, to, line) in [("seed=0", "seed=1", 2), ("Cpu(Park)", "Cpu(Exit)", 4)] {
+    for (from, to, line) in [
+        ("seed=0", "seed=1", 2),
+        ("Cpu(Park)", "Cpu(Exit)", 4),
+        ("event=pending", "event=private-marker", 5),
+    ] {
         let changed = bad_choice.replacen(from, to, 1);
         let rejected = replay_process(&["unified"], changed.as_bytes());
         assert!(!rejected.status.success() && rejected.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&rejected.stderr).contains(&format!("line {line}")));
+        let message = String::from_utf8_lossy(&rejected.stderr);
+        assert!(message.contains(&format!("line {line}")), "{message}");
+        assert!(!message.contains("private-marker"));
     }
 }
 

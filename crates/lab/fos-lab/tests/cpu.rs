@@ -159,18 +159,18 @@ fn unified_timer_io_and_cpu_wake_explore_both_orders_and_replay_exact() {
             seed,
             32,
             |sched| {
-                sched.schedule_timer(1, 50, |tick, h| h.note(tick, "timer-1"))?;
+                sched.schedule_timer(1, 50, |_, h| h.note("timer-1"))?;
                 sched.schedule_io(1, 50, |tick, h| {
-                    h.note(tick, "io-1")?;
-                    h.schedule_task_wake(1, tick, |t, h2| h2.note(t, "wake-1"))?;
+                    h.note("io-1")?;
+                    h.schedule_task_wake(1, tick, |_, h2| h2.note("wake-1"))?;
                     h.wake_cpu(0, tick)?;
                     Ok(())
                 })
             },
             |cpu| {
-                cpu.scheduler().note(cpu.tick(), "cpu0-park")?;
+                cpu.scheduler().note("cpu0-park")?;
                 cpu.park()?;
-                cpu.scheduler().note(cpu.tick(), "cpu0-resumed")?;
+                cpu.scheduler().note("cpu0-resumed")?;
                 Ok(())
             },
         )
@@ -185,25 +185,27 @@ fn unified_timer_io_and_cpu_wake_explore_both_orders_and_replay_exact() {
         let run1 = scenario(seed).unwrap();
         let run2 = scenario(seed).unwrap();
         assert_eq!(run1, run2);
-        assert_eq!(run1.format_trace(seed), run2.format_trace(seed));
+        assert_eq!(run1.seed, seed);
+        assert_eq!(run1.format_trace(), run2.format_trace());
 
         // Exact replay on the recorded decision script must match identically.
         let replayed = replay_unified(
             1,
-            &run1.decisions,
+            seed,
+            &run1,
             |sched| {
-                sched.schedule_timer(1, 50, |tick, h| h.note(tick, "timer-1"))?;
+                sched.schedule_timer(1, 50, |_, h| h.note("timer-1"))?;
                 sched.schedule_io(1, 50, |tick, h| {
-                    h.note(tick, "io-1")?;
-                    h.schedule_task_wake(1, tick, |t, h2| h2.note(t, "wake-1"))?;
+                    h.note("io-1")?;
+                    h.schedule_task_wake(1, tick, |_, h2| h2.note("wake-1"))?;
                     h.wake_cpu(0, tick)?;
                     Ok(())
                 })
             },
             |cpu| {
-                cpu.scheduler().note(cpu.tick(), "cpu0-park")?;
+                cpu.scheduler().note("cpu0-park")?;
                 cpu.park()?;
-                cpu.scheduler().note(cpu.tick(), "cpu0-resumed")?;
+                cpu.scheduler().note("cpu0-resumed")?;
                 Ok(())
             },
         )
@@ -245,8 +247,8 @@ fn unified_timer_io_and_cpu_wake_explore_both_orders_and_replay_exact() {
 
     // Negative control: splice a foreign wake between valid events -> rejected at that exact index.
     let good = scenario(io_first_seed.unwrap()).unwrap();
-    let mut spliced = good.decisions.clone();
-    spliced.insert(
+    let mut spliced = good.clone();
+    spliced.decisions.insert(
         2,
         Decision {
             step: 2,
@@ -254,24 +256,26 @@ fn unified_timer_io_and_cpu_wake_explore_both_orders_and_replay_exact() {
             eligible: good.decisions[2].eligible.clone(),
             chosen: EventKind::TaskWake(999),
             outcome: EventOutcome::TaskWoken,
+            notes: vec![],
         },
     );
     let err = replay_unified(
         1,
+        io_first_seed.unwrap(),
         &spliced,
         |sched| {
-            sched.schedule_timer(1, 50, |tick, h| h.note(tick, "timer-1"))?;
+            sched.schedule_timer(1, 50, |_, h| h.note("timer-1"))?;
             sched.schedule_io(1, 50, |tick, h| {
-                h.note(tick, "io-1")?;
-                h.schedule_task_wake(1, tick, |t, h2| h2.note(t, "wake-1"))?;
+                h.note("io-1")?;
+                h.schedule_task_wake(1, tick, |_, h2| h2.note("wake-1"))?;
                 h.wake_cpu(0, tick)?;
                 Ok(())
             })
         },
         |cpu| {
-            cpu.scheduler().note(cpu.tick(), "cpu0-park")?;
+            cpu.scheduler().note("cpu0-park")?;
             cpu.park()?;
-            cpu.scheduler().note(cpu.tick(), "cpu0-resumed")?;
+            cpu.scheduler().note("cpu0-resumed")?;
             Ok(())
         },
     )
@@ -304,15 +308,15 @@ fn unified_rejects_a_swapped_ready_wake_before_dispatch() {
         [EventKind::Cpu(0), EventKind::TaskWake(1)]
     );
     assert!(
-        good.format_trace(2)
+        good.format_trace()
             .contains("tick=0 eligible=2 ready=cpu:0,wake:1 chosen=cpu:0")
     );
     assert_eq!(
-        replay_unified(1, &good.decisions, setup(0, 1), |_| Ok(())),
+        replay_unified(1, 2, &good, setup(0, 1), |_| Ok(())),
         Ok(good.clone())
     );
     let dispatched = AtomicBool::new(false);
-    let changed = replay_unified(1, &good.decisions, setup(1, 0), |_| {
+    let changed = replay_unified(1, 2, &good, setup(1, 0), |_| {
         dispatched.store(true, Ordering::Relaxed);
         Ok(())
     });
@@ -354,7 +358,7 @@ fn unified_failure_revokes_saved_handles_and_drops_pending_actions() {
         let handle = saved.unwrap();
         assert_eq!(handle.runner_probe().active_count(), 0);
         assert!(matches!(
-            handle.note(21, "after failure"),
+            handle.note("after failure"),
             Err(SchedulerStop::ForeignRunner { holder: None, .. })
         ));
         assert!(
@@ -374,23 +378,23 @@ fn unified_single_runner_rejects_extra_concurrent_host_participant() {
     let scenario = |rogue: bool| {
         move |cpu: &mut UnifiedCpu| {
             let handle = cpu.scheduler().clone();
-            let tick = cpu.tick();
             if rogue {
-                let refused = std::thread::spawn(move || handle.note(tick, "rogue"))
+                let refused = std::thread::spawn(move || handle.note("rogue"))
                     .join()
                     .unwrap();
                 assert!(matches!(refused, Err(SchedulerStop::ForeignRunner { .. })));
             }
-            cpu.scheduler().note(tick, "cpu0")?;
+            cpu.scheduler().note("cpu0")?;
             cpu.yield_now()
         }
     };
     let setup = |s: &fos_lab::cpu::scheduler::SchedulerHandle| {
-        s.schedule_timer(1, 1, |t, h| h.note(t, "timer-1"))
+        s.schedule_timer(1, 1, |_, h| h.note("timer-1"))
     };
 
     let control = explore_unified(1, 7, 8, setup, scenario(false)).unwrap();
-    assert_eq!(control.log.len(), 2);
+    let notes: Vec<_> = control.decisions.iter().flat_map(|d| &d.notes).collect();
+    assert_eq!(notes, ["cpu0", "timer-1"]);
     let err = explore_unified(1, 7, 8, setup, scenario(true)).unwrap_err();
     assert_eq!(
         err,
@@ -1265,6 +1269,91 @@ fn terminal_nmi_abandons_paired_carrier_without_running_drop() {
     }
 }
 
+fn check_seeded_observations() {
+    use fos_lab::cpu::scheduler::{
+        EventKind, SchedulerHandle, SchedulerStop, UnifiedRun, explore_unified, replay_unified,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // After CPU 0 exits, two timers tie at tick 40. Either order finishes
+    // at 41 with the same final note. Count actual callback entries.
+    let fired = Arc::new(AtomicUsize::new(0));
+    let setup = |h: &SchedulerHandle| {
+        h.note("boot")?;
+        for id in [1, 2] {
+            let count = Arc::clone(&fired);
+            h.schedule_timer(id, 40, move |_, h| {
+                count.fetch_add(1, Ordering::Relaxed);
+                h.note(format!("timer-{id}"))?;
+                h.note("done")
+            })?;
+        }
+        Ok(())
+    };
+    let record = |seed| explore_unified(1, seed, 3, setup, |_| Ok(())).unwrap();
+    let good = record(0);
+    assert_eq!(good.setup_notes, ["boot"]);
+    assert_eq!(good.decisions[1].chosen, EventKind::RuntimeTimer(1));
+    assert_eq!(good.decisions[1].notes, ["timer-1", "done"]);
+    assert_eq!(good.decisions[2].notes, ["timer-2", "done"]);
+    assert_eq!(good.final_tick(), Some(41));
+    let alternate = record(1);
+    assert_eq!(alternate.decisions[1].chosen, EventKind::RuntimeTimer(2));
+    assert_eq!(alternate.decisions[1].eligible, good.decisions[1].eligible);
+    assert_eq!(alternate.final_tick(), good.final_tick());
+    for run in [&good, &alternate] {
+        assert_eq!(
+            replay_unified(1, run.seed, run, setup, |_| Ok(())).unwrap(),
+            *run
+        );
+    }
+
+    // Even a seed producing identical decisions must be rejected before setup.
+    let identical = record(2);
+    assert_eq!(identical.decisions, good.decisions);
+    assert!(matches!(
+        replay_unified(1, 0, &identical, |_| panic!("foreign setup"), |_| Ok(())),
+        Err(SchedulerStop::ReplayMismatch { step: 0, .. })
+    ));
+    let reject = |run: &UnifiedRun, at, calls, reason: &str| {
+        fired.store(0, Ordering::Relaxed);
+        let error = replay_unified(1, 0, run, setup, |_| Ok(())).unwrap_err();
+        let SchedulerStop::ReplayMismatch { step, detail } = error else {
+            panic!("wrong failure: {error:?}");
+        };
+        assert_eq!(step, at);
+        assert!(detail.contains(reason), "{detail}");
+        assert!(!detail.contains("private-marker"));
+        assert_eq!(fired.load(Ordering::Relaxed), calls);
+    };
+    let mut spliced = good.clone();
+    spliced.decisions = alternate.decisions;
+    reject(&spliced, 1, 0, "chosen=timer:1");
+
+    let mut changed = good.clone();
+    changed.setup_notes.clear();
+    reject(&changed, 0, 0, "setup observation 0");
+    for (notes, position) in [
+        (vec!["done", "timer-1"], "observation 0"),
+        (vec!["timer-1"], "observation 1"),
+        (vec!["timer-1", "private-marker"], "observation 1"),
+        (vec!["timer-1", "done", "done"], "observation 2"),
+    ] {
+        let mut changed = good.clone();
+        changed.decisions[1].notes = notes.into_iter().map(String::from).collect();
+        // A second bad choice cannot hide the earlier observation defect.
+        changed.decisions[2].chosen = EventKind::Cpu(0);
+        reject(&changed, 1, 1, position);
+    }
+    let mut terminal = good.clone();
+    terminal.decisions[2].notes.pop();
+    reject(&terminal, 2, 2, "observation 1");
+    let mut extra = good.clone();
+    extra.decisions.push(good.decisions[2].clone());
+    reject(&extra, 3, 2, "truncated replay");
+}
+
 #[test]
 fn replay_rejects_dropped_duplicated_reordered_and_foreign_seed_events() {
     use fos_lab::cpu::scheduler::{
@@ -1272,70 +1361,84 @@ fn replay_rejects_dropped_duplicated_reordered_and_foreign_seed_events() {
     };
 
     let setup = |sched: &fos_lab::cpu::scheduler::SchedulerHandle| {
-        sched.schedule_timer(1, 20, |t, h| h.note(t, "t1"))?;
-        sched.schedule_timer(2, 20, |t, h| h.note(t, "t2"))?;
+        sched.schedule_timer(1, 20, |_, h| h.note("t1"))?;
+        sched.schedule_timer(2, 20, |_, h| h.note("t2"))?;
         sched.schedule_io(1, 20, |t, h| {
-            h.note(t, "io1")?;
+            h.note("io1")?;
             h.wake_cpu(0, t)?;
             Ok(())
         })
     };
     let work = |cpu: &mut fos_lab::cpu::scheduler::UnifiedCpu| {
         cpu.park()?;
-        cpu.scheduler().note(cpu.tick(), "cpu0-done")?;
+        cpu.scheduler().note("cpu0-done")?;
         Ok(())
     };
 
     let good = explore_unified(1, 3, 16, setup, work).unwrap();
-    assert_eq!(
-        replay_unified(1, &good.decisions, setup, work),
-        Ok(good.clone())
+    assert_eq!(replay_unified(1, 3, &good, setup, work), Ok(good.clone()));
+
+    // Keep every boundary identical but change what the CPU observed.
+    // The parked CPU's first note differs, so no later turn may run.
+    let resumed = std::sync::atomic::AtomicBool::new(false);
+    let changed = replay_unified(1, 3, &good, setup, |cpu| {
+        cpu.scheduler().note("unexpected")?;
+        cpu.park()?;
+        resumed.store(true, std::sync::atomic::Ordering::Relaxed);
+        cpu.scheduler().note("cpu0-done")
+    });
+    assert!(
+        matches!(changed, Err(SchedulerStop::ReplayMismatch { step: 0, .. }))
+            && !resumed.load(std::sync::atomic::Ordering::Relaxed),
+        "changed observations accepted={}, CPU resumed={}",
+        changed.is_ok(),
+        resumed.load(std::sync::atomic::Ordering::Relaxed)
     );
 
     // 1. Drop an interior event -> rejected at that index.
-    let mut dropped = good.decisions.clone();
-    dropped.remove(2);
-    let err_drop = replay_unified(1, &dropped, setup, work).unwrap_err();
+    let mut dropped = good.clone();
+    dropped.decisions.remove(2);
+    let err_drop = replay_unified(1, 3, &dropped, setup, work).unwrap_err();
     assert!(matches!(
         err_drop,
         SchedulerStop::ReplayMismatch { step: 2, .. }
     ));
 
     // 2. Drop the final event -> rejected as truncated at the terminal index.
-    let mut truncated = good.decisions.clone();
-    truncated.pop();
-    let last_idx = truncated.len();
-    let err_trunc = replay_unified(1, &truncated, setup, work).unwrap_err();
+    let mut truncated = good.clone();
+    truncated.decisions.pop();
+    let last_idx = truncated.decisions.len();
+    let err_trunc = replay_unified(1, 3, &truncated, setup, work).unwrap_err();
     assert!(matches!(
         err_trunc,
         SchedulerStop::ReplayMismatch { step, .. } if step == last_idx
     ));
 
     // 3. Duplicate step 1 at step 2 -> rejected at step 2.
-    let mut duplicated = good.decisions.clone();
-    let mut dup = duplicated[1].clone();
+    let mut duplicated = good.clone();
+    let mut dup = duplicated.decisions[1].clone();
     dup.step = 2;
-    duplicated.insert(2, dup);
-    let err_dup = replay_unified(1, &duplicated, setup, work).unwrap_err();
+    duplicated.decisions.insert(2, dup);
+    let err_dup = replay_unified(1, 3, &duplicated, setup, work).unwrap_err();
     assert!(matches!(
         err_dup,
         SchedulerStop::ReplayMismatch { step: 2, .. }
     ));
 
     // 4. Reorder steps 1 and 2 -> rejected at step 1.
-    let mut reordered = good.decisions.clone();
-    reordered.swap(1, 2);
-    reordered[1].step = 1;
-    reordered[2].step = 2;
-    let err_reord = replay_unified(1, &reordered, setup, work).unwrap_err();
+    let mut reordered = good.clone();
+    reordered.decisions.swap(1, 2);
+    reordered.decisions[1].step = 1;
+    reordered.decisions[2].step = 2;
+    let err_reord = replay_unified(1, 3, &reordered, setup, work).unwrap_err();
     assert!(matches!(
         err_reord,
         SchedulerStop::ReplayMismatch { step: 1, .. }
     ));
 
-    // 5. Splice a foreign event from another seed between valid events -> rejected at splice index.
-    let mut foreign = good.decisions.clone();
-    foreign.insert(
+    // 5. Splice an ineligible event between valid events.
+    let mut foreign = good.clone();
+    foreign.decisions.insert(
         2,
         Decision {
             step: 2,
@@ -1343,11 +1446,13 @@ fn replay_rejects_dropped_duplicated_reordered_and_foreign_seed_events() {
             eligible: good.decisions[2].eligible.clone(),
             chosen: EventKind::TaskWake(777),
             outcome: EventOutcome::TaskWoken,
+            notes: vec![],
         },
     );
-    let err_foreign = replay_unified(1, &foreign, setup, work).unwrap_err();
+    let err_foreign = replay_unified(1, 3, &foreign, setup, work).unwrap_err();
     assert!(matches!(
         err_foreign,
         SchedulerStop::ReplayMismatch { step: 2, .. }
     ));
+    check_seeded_observations();
 }

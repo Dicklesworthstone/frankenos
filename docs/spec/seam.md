@@ -82,6 +82,16 @@ and fail the run even if the caller discards the error.
 On failure or unwind revoke the baton and drop undispatched
 callbacks, including callbacks that captured a copy of the handle.
 
+Bind each unified run to its initial seed. On replay require the requested
+seed before setup. At every step draw again from the ordered ready set,
+including singleton sets. A legal choice from a different schedule must
+fail before it runs. Compare setup observations separately, then check
+each boundary and its ordered observations before the next dispatch.
+The scheduler supplies the tick. A caller cannot move a note to another
+turn. Report the first differing step and observation index without
+including observation contents. Reject missing and trailing events,
+including at the final turn.
+
 The `unified` campaign runs seeds 0 through 31. Queue a borrowed one-byte
 write of B over A, then park CPU 0. At tick 50 make a cancellation timer,
 the I/O turn and a task wake eligible together. Dispatch one per tick.
@@ -97,6 +107,8 @@ on success. Reject any mismatch in the owner, balances or storage clock.
 Require both outcomes, a re-park and all six relative orders of the tied
 events. Replay in another process, checking the tree, seed, ready identities
 and choice before each dispatch, plus every boundary, log, readback and EOF.
+In `unified-io-v2` each turn's log immediately follows its boundary so
+an earlier observation mismatch takes precedence over a later bad choice.
 This exercises `LabTurn` in the simulator. The asupersync LabRuntime binding
 still requires an admitted pin.
 

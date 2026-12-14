@@ -7,6 +7,16 @@ Replay checks the choices against their seed before dispatch, then compares each
 observed tick, runnable mask and boundary through the end of the input. This is
 cooperative Simulated evidence only.
 
+Run `fos-lab unified | spark-replay unified` with the same tree label.
+The `unified-io-v2` profile interleaves each decision with its observation.
+It covers the cancellation, queued write and wake race over seeds 0 to 31.
+Replay derives each choice from its seed before dispatch. It checks the
+outcome and observation before releasing the baton again. The older grouped
+log lacks that ordering and requires a new capture. In the library, pass the
+requested seed and complete `UnifiedRun` to `replay_unified`. The driver
+associates each `note` with setup or the active virtual tick. Keep private
+data out of notes. Mismatch diagnostics identify the position only.
+
 Run `fos-lab nmi | spark-replay nmi` with the same tree label. Each program
 runs eight disposable children of its own executable and waits for each
 exit before judging the interrupt frame, destructor count and hold list.
