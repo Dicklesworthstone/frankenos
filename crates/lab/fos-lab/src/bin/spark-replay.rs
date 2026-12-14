@@ -5,6 +5,7 @@ use std::io::{self, Read, Write};
 enum Profile {
     Spark,
     Cpu,
+    Nmi,
     Mmu,
     Copy,
     Unified,
@@ -17,6 +18,10 @@ fn main() -> Result<(), String> {
     let profile = match args.as_slice() {
         [] => Profile::Spark,
         [cmd] if cmd == "cpu" => Profile::Cpu,
+        [cmd] if cmd == "nmi" => Profile::Nmi,
+        [cmd, flag, holds] if cmd == "nmi-abandon" => {
+            return fos_lab::cpu::abandon::child(flag, holds);
+        }
         [cmd] if cmd == "mmu" => Profile::Mmu,
         [cmd] if cmd == "copy" => Profile::Copy,
         [cmd] if cmd == "unified" => Profile::Unified,
@@ -30,7 +35,8 @@ fn main() -> Result<(), String> {
         }
         _ => {
             return Err(
-                "usage: spark-replay [cpu | mmu | copy | unified | budgets | objects SEED]".into(),
+                "usage: spark-replay [cpu | nmi | mmu | copy | unified | budgets | objects SEED]"
+                    .into(),
             );
         }
     };
@@ -48,6 +54,7 @@ fn main() -> Result<(), String> {
     match profile {
         Profile::Spark => fos_lab::replay(&record, tree)?,
         Profile::Cpu => fos_lab::cpu::replay(&record, tree)?,
+        Profile::Nmi => fos_lab::cpu::abandon::replay(&record, tree)?,
         Profile::Mmu => fos_lab::cpu::mmu::replay(&record, tree)?,
         Profile::Copy => fos_lab::cpu::dpor::replay(&record, tree)?,
         Profile::Unified => fos_lab::cpu::scheduler::replay(&record, tree)?,

@@ -9,21 +9,12 @@ fn main() -> Result<(), String> {
     if let [cmd, flag, holds] = args.as_slice()
         && cmd == "nmi-abandon"
     {
-        use fos_lab::cpu::abandon::AbandonMode;
-        let usage =
-            "usage: fos-lab nmi-abandon --control-normal|--terminal-nmi|--unwind-mutant HOLDS";
-        let mode = match flag.to_str() {
-            Some("--control-normal") => AbandonMode::ControlNormal,
-            Some("--terminal-nmi") => AbandonMode::TerminalNmi,
-            Some("--unwind-mutant") => AbandonMode::UnwindMutant,
-            _ => return Err(usage.into()),
-        };
-        let holds = holds.to_str().and_then(|s| s.parse().ok()).ok_or(usage)?;
-        return fos_lab::cpu::abandon::run_disposable_carrier(mode, holds);
+        return fos_lab::cpu::abandon::child(flag, holds);
     }
     let trace = match args.as_slice() {
         [] => fos_lab::campaign(tree)?,
         [cmd] if cmd == "cpu" => fos_lab::cpu::campaign(tree)?,
+        [cmd] if cmd == "nmi" => fos_lab::cpu::abandon::campaign(tree)?,
         [cmd] if cmd == "mmu" => fos_lab::cpu::mmu::campaign(tree)?,
         [cmd] if cmd == "copy" => fos_lab::cpu::dpor::campaign(tree)?,
         [cmd] if cmd == "unified" => fos_lab::cpu::scheduler::campaign(tree)?,
@@ -39,7 +30,7 @@ fn main() -> Result<(), String> {
         }
         _ => {
             return Err(
-                "usage: fos-lab [cpu | mmu | copy | unified | budgets [--leak] | objects [SEED] | nmi-abandon MODE HOLDS]"
+                "usage: fos-lab [cpu | nmi | mmu | copy | unified | budgets [--leak] | objects [SEED] | nmi-abandon MODE HOLDS]"
                     .into(),
             );
         }

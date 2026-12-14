@@ -18,6 +18,74 @@ fn replay_at(tree: &str, args: &[&str], record: &[u8]) -> std::process::Output {
     child.wait_with_output().unwrap()
 }
 
+fn nmi_replay_checks_the_frame_and_the_retiring_carrier() {
+    let tree = "aabbccddaabbccddaabbccddaabbccddaabbccdd";
+    let capture = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_fos-lab"))
+            .env("FOS_SOURCE_TREE", tree)
+            .arg("nmi")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        assert!(output.stderr.is_empty());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let trace = capture();
+    assert_eq!(trace, capture());
+    let lines: Vec<_> = trace.split_inclusive('\n').collect();
+    assert_eq!(lines.len(), 10);
+    assert_eq!(lines[0], format!("nmi-campaign-v1 Simulated tree={tree}\n"));
+    assert_eq!(lines[9], "end reaped=8 rejected=4\n");
+    for (rows, holds) in lines[1..9].as_chunks::<4>().0.iter().zip([3, 5]) {
+        for (row, (mode, verdict)) in rows.iter().zip([
+            ("normal", "returned"),
+            ("terminal-nmi", "abandoned"),
+            ("unwind-mutant", "rejected-return"),
+            ("duplicate-hold-mutant", "rejected-holds"),
+        ]) {
+            assert!(row.starts_with(&format!("nmi-v1 mode={mode} holds={holds} ")));
+            assert!(row.contains("armed=1 cpu=0 tick=1"));
+            assert!(row.ends_with(&format!(" verdict={verdict}\n")));
+        }
+        assert!(rows[0].contains("interrupt=Irq(5) depth=1 saved_masked=false"));
+        assert!(rows[1].contains("drops=0 core_resumes=1 component_returns=0"));
+        assert!(rows[2].contains("drops=1 core_resumes=1 component_returns=1"));
+        assert!(rows[3].contains(&format!("core_retired={holds} exact_holds=false")));
+    }
+    let ok = replay_at(tree, &["nmi"], trace.as_bytes());
+    assert!(ok.status.success(), "{:?}", ok.stderr);
+    assert_eq!(ok.stdout, b"Simulated campaign replayed byte for byte\n");
+    let reject = |candidate: String, line: usize| {
+        let output = replay_at(tree, &["nmi"], candidate.as_bytes());
+        assert!(!output.status.success() && output.stdout.is_empty());
+        let diagnostic = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            diagnostic.contains(&format!("diverged at line {line}\"")),
+            "{diagnostic}"
+        );
+    };
+    for (before, after, first) in [
+        (tree, "unbound", 1),
+        ("mode=normal", "mode=terminal-nmi", 2),
+        ("saved_masked=true", "saved_masked=false", 3),
+        ("core_retired=3", "core_retired=0", 3),
+        ("verdict=rejected-return", "verdict=abandoned", 4),
+        ("exact_holds=false", "exact_holds=true", 5),
+        ("holds=5", "holds=3", 6),
+        ("rejected=4", "rejected=0", 10),
+    ] {
+        reject(trace.replacen(before, after, 1), first);
+    }
+    let mut copy = lines.clone();
+    copy.swap(2, 3);
+    reject(copy.concat(), 3);
+    reject(trace.replacen(lines[2], "", 1), 3);
+    reject(trace.replacen(lines[2], &lines[2].repeat(2), 1), 4);
+    reject(lines[..9].concat(), 10);
+    reject(format!("{trace}extra\n"), 11);
+    assert!(!replay_at(tree, &["cpu"], trace.as_bytes()).status.success());
+}
+
 fn mmu_replay_binds_irq_order_frame_reuse_and_first_stale_access() {
     let tree = "0123456789abcdef0123456789abcdef01234567";
     let capture = || {
@@ -1103,4 +1171,5 @@ fn pipe_real_driver_output_into_a_separate_replayer() {
     unified_replay_binds_the_tied_wakes_and_the_actual_storage_result();
     copy_replay_checks_access_history_and_the_minimal_witness();
     mmu_replay_binds_irq_order_frame_reuse_and_first_stale_access();
+    nmi_replay_checks_the_frame_and_the_retiring_carrier();
 }

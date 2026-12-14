@@ -7,6 +7,17 @@ Replay checks the choices against their seed before dispatch, then compares each
 observed tick, runnable mask and boundary through the end of the input. This is
 cooperative Simulated evidence only.
 
+Run `fos-lab nmi | spark-replay nmi` with the same tree label. Each program
+runs eight disposable children of its own executable and waits for each
+exit before judging the interrupt frame, destructor count and hold list.
+The terminal NMI transfers control under a mask while the component stack
+is parked. The controls catch re-entry and a duplicate retirement that
+preserves the total count. To inspect a single child run `fos-lab nmi-abandon
+--terminal-nmi 3`. Child modes are `--control-normal`, `--terminal-nmi`,
+`--unwind-mutant` and `--duplicate-hold-mutant`. The last needs at least
+two holds. All modes accept at most 4096. A child observation alone does
+not qualify abandonment. This profile models one simulated component.
+
 Run `fos-lab mmu | spark-replay mmu` with the same tree label. In `mmu-v1`,
 seeds 0 and 2 choose opposite shootdown orders. CPU 1 buffers a write and
 defers its interrupt. CPU 2 parks until publication. Four ten-turn runs
@@ -25,7 +36,7 @@ histories and final bytes per object incarnation. It assumes sequential
 consistency and fixed accesses. The live copy runs all placements, including
 the early refusal, without using that assumption to prune a branch.
 
-This safe development tool runs the [seam campaign](../../../docs/spec/seam.md) using fos-reference and a simulated clock. The host operator owns its memory and CPU. The only I/O of the command binaries is reading a replay on stdin and writing results or errors to stdout or stderr. No OS authority or external effects are modeled beyond the simulated account.
+This safe development tool runs the [seam campaign](../../../docs/spec/seam.md) using fos-reference and a simulated clock. The host operator owns its memory and CPU. The commands use standard streams for replay, results and errors. Only the NMI profile spawns disposable processes. No OS authority or external effects are modeled beyond the simulated account.
 
 The cooperative CPU executor runs trusted callbacks on scoped host threads. Its channels carry the execution token, virtual time and turn completion. All modeled waits yield to the executor. No callback may wait for a physical peer, retain the execution token indefinitely or use a host clock for a decision. Invalid scripts stop the run and release parked workers.
 

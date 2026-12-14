@@ -170,7 +170,7 @@ fn cmd_lab04_row(args: &[String]) -> ExitCode {
             }
             Err(e) => {
                 println!(
-                    "{{\"status\":\"failed\",\"unit\":\"fos-vfw\",\"message\":{}}}",
+                    "{{\"status\":\"failed\",\"evidence_class\":\"Simulated\",\"unit\":\"fos-vfw\",\"message\":{}}}",
                     jesc(&e)
                 );
                 ExitCode::from(1)
@@ -188,7 +188,7 @@ fn cmd_lab04_row(args: &[String]) -> ExitCode {
             }
             Err(e) => {
                 println!(
-                    "{{\"status\":\"failed\",\"unit\":\"fos-1iq\",\"message\":{}}}",
+                    "{{\"status\":\"failed\",\"evidence_class\":\"Simulated\",\"unit\":\"fos-1iq\",\"message\":{}}}",
                     jesc(&e)
                 );
                 ExitCode::from(1)
@@ -211,7 +211,7 @@ fn cmd_lab04_row(args: &[String]) -> ExitCode {
             }
             Err(e) => {
                 println!(
-                    "{{\"status\":\"failed\",\"unit\":\"fos-lt0\",\"message\":{}}}",
+                    "{{\"status\":\"failed\",\"evidence_class\":\"Simulated\",\"unit\":\"fos-lt0\",\"message\":{}}}",
                     jesc(&e)
                 );
                 ExitCode::from(1)
@@ -235,7 +235,7 @@ fn cmd_lab04_row(args: &[String]) -> ExitCode {
             }
             Err(e) => {
                 println!(
-                    "{{\"status\":\"failed\",\"unit\":\"fos-ofj\",\"message\":{}}}",
+                    "{{\"status\":\"failed\",\"evidence_class\":\"Simulated\",\"unit\":\"fos-ofj\",\"message\":{}}}",
                     jesc(&e)
                 );
                 ExitCode::from(1)
