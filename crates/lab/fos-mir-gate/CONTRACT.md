@@ -112,6 +112,14 @@ The live lane is `tests/gov09_g2_genmc.rs` (ignored by default; its header
 lists the variables and the replay command). Runs that share a kit must not
 overlap.
 
+`fos-mir-gate --source-digest`, given alone, prints
+`fos-mir-gate source_sha256=<hex> files=<paths>`. The digest covers the
+`Cargo.lock`, `Cargo.toml` and `src/*.rs` bytes compiled into the binary; each
+file is hashed as its path, a NUL, the 8-byte big-endian length, the bytes and
+`0xff`, in path order. `scripts/test_gov09_g2_e2e.py` recomputes the digest
+from the tree it judges. If the binary was built from other bytes, every case
+is reported as did not run (`missing=current-binary`) (fos-goupx).
+
 ## Error, cancellation, and restart behavior
 
 - Exit `0`: all checks passed and expected receipt (if provided) matched.

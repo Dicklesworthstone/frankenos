@@ -3,7 +3,10 @@ GenMC/MIR independent trace comparison and stale-record refusal, driven through
 the `fos-mir-gate` CLI exactly as a gate would run it.
 
 Prerequisites:
-  - Python 3.11+ and a `fos-mir-gate` binary for this host (`--bin`).
+  - Python 3.11+ and a `fos-mir-gate` binary for this host (`--bin`), built
+    from this tree's `crates/lab/fos-mir-gate` bytes. Its `--source-digest`
+    must match those bytes; any other binary makes every case did-not-run
+    (`missing=current-binary`), never passed or failed (fos-goupx).
   - The pinned nightly `rustc` (`--pinned-rustc`, default `$FOS_PINNED_RUSTC`,
     else `rustc` resolved through `rust-toolchain.toml`).
   - The G2 GenMC kit from `crates/lab/fos-mir-gate/CONTRACT.md` ("G2 GenMC kit"):
@@ -44,6 +47,8 @@ CASE_TIMEOUT_S = 900
 
 KIT = "kit"  # GenMC and the proof rustc
 OTHER = "other-rustc"  # a second nightly for the compiler change
+CURRENT = "current-binary"  # --bin was built from this tree's crate bytes
+CRATE = ROOT / "crates/lab/fos-mir-gate"
 
 UNIT = "crates/lab/fos-mir-gate/tests/gov09_g2_unit.rs::"
 LANE = "crates/lab/fos-mir-gate/tests/gov09_g2_genmc.rs (live lane case {})"
@@ -224,6 +229,33 @@ def sha_tree(directory: Path) -> str:
     return h.hexdigest()
 
 
+def crate_sources() -> str:
+    """The digest `fos-mir-gate --source-digest` must report for this tree."""
+    files = sorted([CRATE / "Cargo.lock", CRATE / "Cargo.toml", *(CRATE / "src").rglob("*.rs")],
+                   key=lambda p: p.relative_to(CRATE).as_posix())
+    h = hashlib.sha256()
+    for path in files:
+        data = path.read_bytes()
+        h.update(path.relative_to(CRATE).as_posix().encode() + b"\0"
+                 + len(data).to_bytes(8, "big") + data + b"\xff")
+    names = ",".join(p.relative_to(CRATE).as_posix() for p in files)
+    return f"fos-mir-gate source_sha256={h.hexdigest()} files={names}"
+
+
+def binary_provenance(binary: Path) -> str:
+    """current, stale (other sources) or unverified (no usable digest)."""
+    try:
+        proc = subprocess.run([str(binary), "--source-digest"], capture_output=True, text=True,
+                              timeout=60)
+        expected = crate_sources()
+    except (OSError, subprocess.TimeoutExpired):
+        return "unverified"
+    lines = proc.stdout.splitlines()
+    if proc.returncode != 0 or len(lines) != 1 or not lines[0].startswith("fos-mir-gate source_sha256="):
+        return "unverified"
+    return "current" if lines[0] == expected else "stale"
+
+
 def git(*args: str) -> str:
     try:
         proc = subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True,
@@ -391,6 +423,7 @@ def main() -> int:
         return 2
 
     kit = Kit(args)
+    provenance = binary_provenance(binary)
     tree = tree_identity()
     run_id = (str(uuid.UUID(os.environ["FOS_GENMC_RUN"])) if "FOS_GENMC_RUN" in os.environ
               else str(uuid.uuid4()))
@@ -401,7 +434,7 @@ def main() -> int:
                   "crates/lab/fos-mir-gate/target/debug/fos-mir-gate")
     print(f"run={run_id} tree={tree} embedding=Static events={events_path.name} "
           f"kit={'present' if kit.has(KIT) else 'absent'} "
-          f"other_rustc={'present' if kit.has(OTHER) else 'absent'}", flush=True)
+          f"other_rustc={'present' if kit.has(OTHER) else 'absent'} binary={provenance}", flush=True)
 
     failed: list[str] = []
     unrun: list[str] = []
@@ -412,7 +445,9 @@ def main() -> int:
                 started = time.monotonic()
                 case_dir = work_dir / case
                 case_dir.mkdir()
-                missing = sorted(n for n in needs if not kit.has(n))
+                # Without the current binary no case, kit-free or not, can run.
+                missing = sorted([*(n for n in needs if not kit.has(n)),
+                                  *([] if provenance == "current" else [CURRENT])])
                 event = {
                     "run": run_id, "attempt": work_dir.name, "case": case, "step": step,
                     "tree": tree, "target": "fos-mir-gate", "embedding": "Static",

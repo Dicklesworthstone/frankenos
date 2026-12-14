@@ -11,7 +11,38 @@ use std::process::ExitCode;
 use fos_mir_gate::genmc::{
     GenmcKit, HarnessOutcome, Verdict, last_read_before, run_harness, stale_fields,
 };
+use fos_mir_gate::sha256::Sha256;
 use fos_mir_gate::{GateConfig, verify_source};
+
+/// Every source file this binary is compiled from, in path order. A caller
+/// compares `--source-digest` against the tree it judges, so a binary built
+/// from other bytes is never taken for this tree's verifier (fos-goupx).
+const BUILD_SOURCES: [(&str, &[u8]); 10] = [
+    ("Cargo.lock", include_bytes!("../Cargo.lock")),
+    ("Cargo.toml", include_bytes!("../Cargo.toml")),
+    ("src/analysis.rs", include_bytes!("analysis.rs")),
+    ("src/genmc.rs", include_bytes!("genmc.rs")),
+    ("src/json.rs", include_bytes!("json.rs")),
+    ("src/ledger.rs", include_bytes!("ledger.rs")),
+    ("src/lib.rs", include_bytes!("lib.rs")),
+    ("src/main.rs", include_bytes!("main.rs")),
+    ("src/mir.rs", include_bytes!("mir.rs")),
+    ("src/sha256.rs", include_bytes!("sha256.rs")),
+];
+
+/// `source_sha256=<digest> files=<paths>`, each file length-prefixed by path.
+fn source_digest_line() -> String {
+    let mut hash = Sha256::new();
+    for (path, bytes) in BUILD_SOURCES {
+        hash.update_len_prefixed(path, bytes);
+    }
+    let files: Vec<&str> = BUILD_SOURCES.iter().map(|(path, _)| *path).collect();
+    format!(
+        "fos-mir-gate source_sha256={} files={}",
+        hash.finalize_hex(),
+        files.join(",")
+    )
+}
 
 fn write_new(path: &Path, body: &str) -> io::Result<()> {
     File::create_new(path)?.write_all(body.as_bytes())
@@ -151,6 +182,14 @@ fn run_genmc_mode(
 }
 
 fn run() -> ExitCode {
+    // Only on its own: combined with other flags it is an invalid argument.
+    let mut argv = env::args_os().skip(1);
+    if let (Some(only), None) = (argv.next(), argv.next())
+        && only == "--source-digest"
+    {
+        println!("{}", source_digest_line());
+        return ExitCode::SUCCESS;
+    }
     let mut args = env::args_os().skip(1);
     let mut config = GateConfig::default();
     let mut source_set = false;
