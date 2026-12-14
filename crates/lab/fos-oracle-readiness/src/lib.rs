@@ -442,6 +442,91 @@ pub fn run_fos_vfw_foreign_reference_survival() -> Result<(), String> {
     Ok(())
 }
 
+/// A seeded drift in the observed live census (`fos-vfw`): from step `at` (1-based) onward,
+/// region `region`'s `memory_local` is off by `delta` units. A retirement with no live entry
+/// to match is `delta = -1` on its owner; a reference the census never tracked is `-1` on the
+/// receiver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CensusDrift {
+    pub at: usize,
+    pub region: Region,
+    pub delta: i64,
+}
+
+/// The first step whose observed census the independent walk rejected.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CensusBreak {
+    pub step: usize,
+    pub op: String,
+    pub owner: Region,
+    pub expected: u64,
+    pub observed: u64,
+    /// What `fos_lab::oracle::check` said about the same observed transition.
+    pub oracle_fault: Option<&'static str>,
+}
+
+/// `fos-vfw`: run the seven-step foreign-reference trace, apply `drift` to the observed state
+/// from its step onward, verify the live census after every step against the independent
+/// walk, and return the first break. `None` means every step matched.
+///
+/// Trace: carve regions 1 and 2, create a home object in 1, duplicate it with
+/// `READ | TRANSFER`, transfer the alias to 2, release the sender's entry, read through 2.
+pub fn first_census_break(
+    page_size: u32,
+    drift: Option<CensusDrift>,
+) -> Result<Option<CensusBreak>, String> {
+    validate_page_size(page_size)?;
+    let mut model = Model::new(12);
+    let mut previous = model.state().clone();
+    let (mut src, mut alias, mut foreign) = (None, None, None);
+    for step in 1..=7usize {
+        let op = match step {
+            1 | 2 => Op::Carve(ROOT, 5),
+            3 => Op::Create(1, 55),
+            4 => Op::Duplicate(
+                src.ok_or("no source handle")?,
+                Rights::READ.with(Rights::TRANSFER),
+            ),
+            5 => Op::Transfer(alias.ok_or("no alias handle")?, 2),
+            6 => Op::Release(src.ok_or("no source handle")?),
+            _ => Op::Read(foreign.ok_or("no foreign handle")?),
+        };
+        let reply = model.step(op);
+        match (step, reply) {
+            (3, Ok(Reply::Handle(h))) => src = Some(h),
+            (4, Ok(Reply::Handle(h))) => alias = Some(h),
+            (5, Ok(Reply::Handle(h))) => foreign = Some(h),
+            (1 | 2 | 6, Ok(_)) | (7, Ok(Reply::Value(55))) => {}
+            (_, other) => return Err(format!("step {step} ({op:?}): unexpected {other:?}")),
+        }
+        let mut observed = model.state().clone();
+        if let Some(d) = drift.filter(|d| step >= d.at) {
+            let account = observed
+                .accounts
+                .get_mut(d.region)
+                .ok_or_else(|| format!("step {step}: drift names no region {}", d.region))?;
+            account.memory_local = account
+                .memory_local
+                .checked_add_signed(d.delta)
+                .ok_or_else(|| format!("step {step}: drift leaves region {} negative", d.region))?;
+        }
+        if let Err((owner, expected, observed_units)) = verify_live_census(&observed) {
+            return Ok(Some(CensusBreak {
+                step,
+                op: format!("{op:?}"),
+                owner,
+                expected,
+                observed: observed_units,
+                oracle_fault: check(&previous, op, reply, &observed)
+                    .err()
+                    .map(fault_label),
+            }));
+        }
+        previous = observed;
+    }
+    Ok(None)
+}
+
 /// `fos-1iq`: Seed a double refund on the 12-unit cancellation trace; oracle MUST catch `Fault::Budget`!
 pub fn run_fos_1iq_double_refund(page_size: u32) -> Result<SeededFaultReport, String> {
     validate_page_size(page_size)?;

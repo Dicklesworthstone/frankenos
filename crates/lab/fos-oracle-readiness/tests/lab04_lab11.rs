@@ -4,9 +4,9 @@
 #![forbid(unsafe_code)]
 
 use fos_oracle_readiness::{
-    VALID_PAGE_SIZES, run_fos_1iq_double_refund, run_fos_lt0_controls, run_fos_ofj_controls,
-    run_fos_vfw_foreign_reference_survival, run_fos_vfw_omitted_retained_mapping,
-    run_hand_worked_12_unit_trace,
+    CensusDrift, VALID_PAGE_SIZES, first_census_break, run_fos_1iq_double_refund,
+    run_fos_lt0_controls, run_fos_ofj_controls, run_fos_vfw_foreign_reference_survival,
+    run_fos_vfw_omitted_retained_mapping, run_hand_worked_12_unit_trace,
 };
 
 #[test]
@@ -34,6 +34,37 @@ fn fos_vfw_live_census_and_foreign_reference_survival() {
         assert!(rep.detected, "omitted retained mapping must be caught");
         assert_eq!(rep.missing_owner, Some(2));
         assert_eq!(rep.observed_fault, "Budget");
+
+        // The census is checked after every step of the foreign-reference trace.
+        let clean = first_census_break(page_size, None).expect("clean walk");
+        assert_eq!(
+            clean, None,
+            "page {page_size}: the clean trace broke the census"
+        );
+        let first = |at, region, delta| {
+            first_census_break(page_size, Some(CensusDrift { at, region, delta }))
+                .expect("walk")
+                .unwrap_or_else(|| panic!("page {page_size}: drift at step {at} went unseen"))
+        };
+        // Unmatched retirement: releasing the sender's entry (step 6) retires a second,
+        // nonexistent entry. The walk stops there, naming the sender's region.
+        let retire = first(6, 1, -1);
+        assert_eq!((retire.step, retire.owner), (6, 1), "{retire:?}");
+        assert_eq!((retire.expected, retire.observed), (1, 0), "{retire:?}");
+        assert!(retire.oracle_fault.is_some(), "oracle missed {retire:?}");
+        // Untracked reference: the transfer (step 5) never reaches the receiver's census.
+        let untracked = first(5, 2, -1);
+        assert_eq!((untracked.step, untracked.owner), (5, 2), "{untracked:?}");
+        assert!(
+            untracked.oracle_fault.is_some(),
+            "oracle missed {untracked:?}"
+        );
+        // At its first occurrence: a drift seeded at any step is reported at that step,
+        // never earlier and never later.
+        for at in 1..=7 {
+            let hit = first(at, 1, 1);
+            assert_eq!((hit.step, hit.owner), (at, 1), "{hit:?}");
+        }
     }
 }
 
