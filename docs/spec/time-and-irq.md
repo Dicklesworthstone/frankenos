@@ -1,0 +1,73 @@
+# Timers, clocks and interrupt context
+
+## Scope
+
+This specification fixes the `FRM.06` safe Frame contract for `Clock`, `DeadlineTimer`, `TimerWheel`, `IrqLine` and `IrqCx` (`fos-qoppz`, `fos-1kc`, `fos-dan`, `fos-qhr`) under [the plan](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md) §§6.2, 6.5, 6.6 and 8.10, `DEC-02` and `DEC-30`. First gate: `G1`.
+
+* **Principal:** Kernel Frame (`fos-frame-api` safe calibration, deadline, wheel and `IrqCx` contracts; hardware register access isolated in `fos-frame-x86_64` and `fos-frame-aarch64`), called by Nucleus scheduler ([sched.md](sched.md)) and device drivers via MSI/MSI-X vectors.
+* **Supported increment:** Provenance-tagged monotonic `Clock`, TSC-deadline vs calibrated LAPIC one-shot fallback (`CPUID.01H:ECX[24]` masked, calibrated against HPET / ACPI PM timer / paravirtual clock / AArch64 `CNTFRQ_EL0`, `fos-1kc`), per-CPU one-shot `DeadlineTimer` with masked already-due delivery firing **exactly once** on unmask (`fos-dan`), tickless idle with zero periodic ticks (§8.10), generation-checked O(1) timer cancellation and slack coalescing, MSI/MSI-X vector allocation (`0..=254`, reserving `0xff` broadcast, §6.5), and allocation-free/non-blocking `IrqCx`.
+* **Exclusions:** Legacy PIC/IOAPIC IRQ routing (`DEC-30`), hardware reference-machine jitter certification (`LAB.12`, `G3`), and runtime firmware `GetTime` quarantine (`FRM.13`).
+
+## Objects and transitions
+
+1. **Calibrated clock (`MonotonicClock`, `ClockSource`, `Timestamp`).**
+   * *Owner:* Frame time subsystem, shared read-only across CPUs with per-CPU monotonic watermarks.
+   * *Precondition:* Calibration selects `X86TscDeadline` when `CPUID.01H:ECX[24]=1` and invariant TSC is present, falls back deterministically to `X86CalibratedLapicHpet` or `X86CalibratedLapicAcpiPm` when `CPUID.01H:ECX[24]=0` (`fos-1kc`), uses `X86Paravirtual` when a hypervisor hides invariant TSC, or `Arm64GenericTimer` (`CNTFRQ_EL0`) on aarch64. Rejects zero-frequency, uncalibrated, or out-of-tolerance reference clocks fail-closed.
+   * *Linearization point:* Each `sample(cpu, raw_ticks)` converts ticks via 128-bit arithmetic, enforces per-CPU and cross-CPU monotonic order, and emits a `Timestamp { ns, source, provenance }`.
+   * *Terminal state:* Clock remains monotonic across the lifetime of the boot; backward raw jumps fail closed with `TimeError::ClockRegressed`.
+   * *Recovery path:* Uncalibrated or failed reference sources prevent timer bring-up before scheduling starts (`FOS_BOOT:timer ... fail`).
+
+2. **One-shot deadline timer (`DeadlineTimer`).**
+   * *Owner:* Single CPU (paired with its `CpuRunQueue` in [sched.md](sched.md)).
+   * *Precondition:* Calibrated clock frequency > 0; one-shot hardware countdown or deadline comparator programmed to earliest of wheel expiry, timeslice end, and timed-lane deadline (§8.10).
+   * *Linearization point:* `arm(deadline_ns, now_ns)`:
+     * If `deadline_ns > now_ns`: stores `armed_deadline_ns = Some(deadline_ns)`.
+     * If `deadline_ns <= now_ns` (already due) and `irq_masked`: latches `pending_due_irq = true` and emits zero wakes until `set_masked(false, now_ns)` fires **exactly one** wake (`fos-dan`).
+     * If `deadline_ns <= now_ns` and `!irq_masked`: fires immediately and disarms.
+   * *Terminal state:* Idle CPU with `armed_deadline_ns == None && !pending_due_irq` programs no periodic tick.
+   * *Recovery path:* Re-arming overwrites any prior pending deadline cleanly without leaking duplicate deliveries.
+
+3. **Generation-checked timer wheel (`TimerWheel`, `TimerToken`).**
+   * *Owner:* Per-CPU timer queue (`#![no_std]`, zero heap allocations).
+   * *Precondition:* Callers insert `(deadline_ns, slack_ns, payload)` and receive a linear-generation `TimerToken { slot, generation }`.
+   * *Linearization point:* `cancel(token)` validates `generation` in O(1) and marks the slot inactive; `pop_due(now_ns)` returns expired timers in strictly non-decreasing deadline order (coalescing timers within `slack_ns` ONLY when `now_ns >= deadline_ns` — never early!).
+   * *Terminal state:* Fired or cancelled entries never fire again; stale `TimerToken` cancellation fails closed with `TimeError::StaleTimerToken`.
+
+4. **MSI/MSI-X vector and interrupt context (`IrqController`, `IrqLine`, `IrqCx`).**
+   * *Owner:* Frame interrupt controller (`0..=254` assignable physical vectors; `0xff` permanently rejected as broadcast, §6.5).
+   * *Precondition:* Handler closures take `&mut IrqCx<'_>` whose surface is restricted to `acknowledge()`, `mask_line()`, and bounded lock-free/alloc-free `enqueue_deferred(tag)`.
+   * *Linearization point:* Interrupt delivery invokes the bound handler with `IrqCx`, records acknowledgement, and leaves deferred tags in the CPU-local bounded ring for post-IRQ draining.
+   * *Terminal state:* Masked lines suppress re-delivery until explicitly unmasked; deferred ring overflow fails closed with `TimeError::DeferredQueueFull` without blocking or allocating.
+
+## Invariants
+
+| ID | Enforcement site | Independent check |
+|---|---|---|
+| `FOS-INV-01` | `fos-frame-api::time` is `#![forbid(unsafe_code)]`; hardware MSR/LAPIC/GIC accesses live strictly inside ledgered `fos-frame-x86_64`/`fos-frame-aarch64` `hw.rs`. | `registry-check` (`GOV.02`). |
+| `FOS-INV-08` | One-shot deadlines fire in order and never stall behind masked unmask transitions, guaranteeing bounded scheduler preemption turns. | `fos-1kc`, `fos-dan`, and [sched.md](sched.md) preemption tests. |
+| `FOS-INV-09` | `IrqCx` exposes zero blocking, sleeping-lock, or heap-allocation methods (`docs/spec/locking.md` IRQ context discipline). | Type-system enforcement + `TimeOracle` + allocation-free probe (`docs/spec/memory.md`). |
+
+## Failures
+
+* **Missing or uncalibrated reference clock (`fos-1kc`):** Masking both TSC-deadline and all trusted calibration references (HPET, ACPI PM, paravirtual, AArch64 `CNTFRQ_EL0`) fails closed with `TimeError::NoTrustedClockSource`.
+* **Excessive calibration drift:** A reference calibration sample yielding zero ticks or drifting past configured tolerance fails closed with `TimeError::CalibrationDriftExceeded`.
+* **Backward clock regression:** A raw counter moving backwards fails closed with `TimeError::ClockRegressed` rather than emitting non-monotonic timestamps.
+* **Early firing or duplicate masked wake (`fos-dan`):** A seeded early fire (`fired_at_ns < deadline_ns`) or duplicate wake after unmasking is caught by `TimeOracle::verify` (`TimeOracleFault::EarlyTimerFire` / `TimeOracleFault::SpuriousMaskedDelivery`).
+* **Broadcast vector or invalid MSI target:** Attempting to allocate vector `0xff` or an out-of-range vector fails closed with `TimeError::ReservedBroadcastVector` / `TimeError::InvalidVector`.
+
+## Nerve interface
+
+`FRM.06` is an internal Frame clock and interrupt mechanism with no external Nerve RPC surface.
+
+* **Caller:** Kernel scheduler (`fos-nucleus-sched`), early boot bring-up (`fos-boot`), and device IRQ routing.
+* **Rights & effects:** Kernel-internal (`R1` confined to CPU-local timer and deferred IRQ state).
+* **Evidence & fields exposed:** Clock readings carry `Provenance::{Native, Hosted, Simulated}`; calibration diagnostics report `isa`, `source`, `cpuid_tsc_deadline`, `calibrated_hz`, and tolerance error — never secret entropy state or untrusted user payloads.
+
+## Lab scenarios
+
+1. **Masked TSC-deadline fallback and reference calibration (`fos-1kc`):** Mask `CPUID.01H:ECX[24] = 0`, calibrate the LAPIC one-shot timer against HPET and ACPI PM timer references, arm ordered one-shot deadlines, compare firing times against the independent reference clock within tolerance, verify AArch64 `CNTFRQ_EL0` route and paravirtual fallback, verify zero-reference refusal, and confirm `TimeOracle` catches a seeded early fire and a seeded backward clock jump.
+2. **Masked already-due delivery and tickless idle (`fos-dan`):** Mask timer delivery, arm an already-due deadline (`deadline_ns <= now_ns`), advance time, verify **0** deliveries while masked, unmask and require **exact 1** wake, verify repeated unmasking/advancing produces **0** extra wakes, exercise O(1) generation cancellation and slack coalescing in `TimerWheel`, verify idle CPU requests no periodic tick (`next_hardware_deadline() == None`), and verify `IrqCx` enqueue/ack/mask runs with zero heap allocations inside `AllocProbe`.
+
+## Open questions
+
+* **`OQ-TIME-01` (default, owner: kernel):** Default calibration drift tolerance in parts per million (ppm) for simulated and QEMU timer lanes (`G1`). Default: `5_000` ppm (`0.5%`) for virtualized QEMU guests (`G1`), tightened independently for bare-metal `LAB.12` (`G3`).

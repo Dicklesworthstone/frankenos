@@ -13,6 +13,7 @@ These are proposed details under [the plan](../../COMPREHENSIVE_PLAN_FOR_FRANKEN
 * [Boot and handoff](boot.md) defines `BootInfo` ownership, signed image verification, and early marker grammar.
 * [Physical memory, slab and fallible kernel heap](memory.md) fixes typed frame range accounting, fallible size-class slabs, and allocation-free probes.
 * [Context switch, user entry and trap boundary](trap-and-user.md) fixes `UserContext` validation, gateway routing, extended-state migration, and SMAP/SWAPGS/NMI entry windows.
+* [Timers, clocks and interrupt context](time-and-irq.md) fixes trusted clock calibration, one-shot masked deadlines, timer wheels, and allocation-free `IrqCx`.
 
 ## Specification template
 
