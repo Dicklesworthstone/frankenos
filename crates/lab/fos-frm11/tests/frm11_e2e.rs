@@ -13,7 +13,7 @@ fn frm11_e2e_harness_passes_controls() {
 
     // In cargo test (e.g. on Linux RCH workers without local miri), run the deterministic
     // 9 CLI cases unless `cargo miri` is installed; `scripts/test_frm11_e2e.py` automatically
-    // detects `cargo miri` and adds the 3 live Miri controls (12/12) whenever Miri is present!
+    // detects `cargo miri` and adds the 4 live Miri controls (13/13) whenever Miri is present!
     let output = Command::new("python3")
         .args(["-IB", "scripts/test_frm11_e2e.py", "--bin"])
         .arg(bin)

@@ -85,14 +85,15 @@ def run_miri_cmd(
 ) -> tuple[int, str, str]:
     env = os.environ.copy()
     env["FOS_FRM11_CANARY_TOKEN"] = canary
-    env["CARGO_TARGET_DIR"] = str(target_dir)
+    env["CARGO_TARGET_DIR"] = str(target_dir.resolve())
     env["MIRIFLAGS"] = miri_flags
+    crate_dir = manifest_path.resolve().parent
     cmd = [
         "cargo",
         "miri",
         "test",
         "--manifest-path",
-        str(manifest_path),
+        "Cargo.toml",
         "--offline",
         "-j",
         "1",
@@ -101,6 +102,7 @@ def run_miri_cmd(
         cmd.extend(["--test", test_target])
     proc = subprocess.run(
         cmd,
+        cwd=str(crate_dir),
         capture_output=True,
         text=True,
         env=env,
@@ -114,6 +116,11 @@ def write_scratch_miri_fixture(parent: Path, name: str, test_body: str) -> Path:
     crate_dir = parent / name
     src_dir = crate_dir / "src"
     src_dir.mkdir(parents=True, exist_ok=True)
+    toolchain = ROOT / "rust-toolchain.toml"
+    if toolchain.is_file():
+        (crate_dir / "rust-toolchain.toml").write_text(
+            toolchain.read_text(encoding="utf-8"), encoding="utf-8"
+        )
     (crate_dir / "Cargo.toml").write_text(
         f'[workspace]\n[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2024"\npublish = false\n',
         encoding="utf-8",
@@ -329,6 +336,7 @@ def run_suite(bin_path: Path, events_path: Path | None, skip_live_miri: bool) ->
     if not skip_live_miri:
         probe = subprocess.run(
             ["cargo", "miri", "--version"],
+            cwd=str(ROOT),
             capture_output=True,
             text=True,
             check=False,
@@ -469,7 +477,7 @@ def run_suite(bin_path: Path, events_path: Path | None, skip_live_miri: bool) ->
 
     # Honest three-state live Kani tool availability report (never fabricate a Kani solver pass!).
     kani_bin = shutil.which("cargo-kani") or shutil.which("kani")
-    live_kani_status = "available" if kani_bin else "did-not-run"
+    live_kani_status = "did-not-run"
 
     out_events = events_path or (scratch / "events.jsonl")
     out_events.parent.mkdir(parents=True, exist_ok=True)
@@ -486,6 +494,7 @@ def run_suite(bin_path: Path, events_path: Path | None, skip_live_miri: bool) ->
         "cases_failed": len(failures),
         "live_miri_lane": live_miri_status,
         "live_kani_solver_lane": live_kani_status,
+        "kani_binary_detected": bool(kani_bin),
         "events_path": str(out_events),
         "failures": failures,
     }
