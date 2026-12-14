@@ -8,341 +8,176 @@ table on both sides of completion + boot missing-completion fault-plan replay).
 
 from __future__ import annotations
 
-import argparse
-import hashlib
-import json
-import os
-import subprocess
 import sys
-import tempfile
-import time
-import uuid
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any
 
-ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from lab_cases import Cases, digest as sha256_bytes, main
 
 
-def sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
+CASES = (
+    "boot-clean-simultaneous-timers-and-entropy", "fos-f7f-fault-class-table-both-sides",
+    "fos-8x4-entropy-exhaust-run-a", "fos-8x4-entropy-exhaust-reproducible-b",
+    "fos-f7f-drop-boot-response-save-plan", "fos-f7f-replay-saved-fault-plan",
+    "fos-f7f-post-completion-torn-write-save-plan", "fos-f7f-replay-post-completion-fault-plan",
+    "missing-fault-plan-unavailable-exit-2", "clean-fixture-repeat-boot-clean",
+    *(f"fos-8x4-{name}-{i}" for name in ("empty", "delayed") for i in (1, 2)),
+    *(f"fos-f7f-{name}-{i}" for name in ("spurious", "jump", "exhaust", "gone", "flush", "flip", "packet")
+      for i in (1, 2)),
+)
 
 
-def current_git_head() -> str:
-    proc = subprocess.run(
-        ["git", "-C", str(ROOT), "rev-parse", "--short=12", "HEAD"],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=30,
-    )
-    return proc.stdout.strip() if proc.returncode == 0 else "unknown"
+# Each row is exercised on a boot plan as well as checked in the CLI table.
+# These cases are defined independently of the simulator's response table.
+FAULTS = {
+    "lost": ("LostCompletion", "pre-completion", "MissingCompletion"),
+    "spurious": ("SpuriousIrq", "pre-completion", "SpuriousInterrupt"),
+    "jump": ("ClockJump", "pre-completion", "ClockJumpObserved"),
+    "exhaust": ("EntropyExhausted", "pre-completion", "EntropyExhausted"),
+    "gone": ("DeviceDisappeared", "pre-completion", "DeviceGone"),
+    "delayed": ("DelayedIrq", "post-completion", "DelayedDelivery"),
+    "torn": ("TornWrite", "post-completion", "IntegrityMismatch"),
+    "flush": ("LostFlush", "post-completion", "DurabilityRegression"),
+    "flip": ("BitFlip", "post-completion", "BitFlipDetected"),
+    "packet": ("CorruptPacket", "post-completion", "CorruptFrame"),
+}
 
 
-def make_scratch_dir() -> Path:
-    base = os.environ.get("BIG_SCRATCH") or tempfile.gettempdir()
-    path = Path(base) / f"lab03-e2e-{uuid.uuid4().hex[:10]}"
-    path.mkdir(parents=True, exist_ok=True)
-    return path
-
-
-def run_simdev(
-    bin_path: Path, args: list[str], canary: str
-) -> tuple[int, str, str, dict[str, Any] | None]:
-    env = os.environ.copy()
-    env["FOS_LAB03_CANARY_TOKEN"] = canary
-    proc = subprocess.run(
-        [str(bin_path), *args],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=False,
-        timeout=30,
-    )
-    parsed: dict[str, Any] | None = None
-    try:
-        parsed = json.loads(proc.stdout)
-    except json.JSONDecodeError:
-        parsed = None
-    return proc.returncode, proc.stdout, proc.stderr, parsed
-
-
-def run_suite(bin_path: Path, events_path: Path | None) -> int:
-    if not bin_path.is_file():
-        print(
-            json.dumps(
-                {
-                    "status": "did-not-run",
-                    "reason": f"Missing fos-simdev binary at {bin_path}",
-                },
-                indent=2,
-            )
-        )
-        return 2
-
-    run_id = f"lab03-{uuid.uuid4().hex[:8]}"
-    tree = current_git_head()
-    scratch = make_scratch_dir()
-    canary = f"CANARY_LAB03_{uuid.uuid4().hex[:10]}"
-    events: list[dict[str, Any]] = []
-    failures: list[str] = []
-
-    def exec_case(
-        step: int,
-        case_id: str,
-        args: list[str],
-        fixture_bytes: bytes,
-        expected_exit: int,
-        validator: Any,
-    ) -> dict[str, Any] | None:
-        t0 = time.monotonic()
-        rc, stdout, stderr, payload = run_simdev(bin_path, args, canary)
-        elapsed_ms = int((time.monotonic() - t0) * 1000)
-        leaked = (canary in stdout) or (canary in stderr)
-        divergence: str | None = None
-        if rc != expected_exit:
-            divergence = f"exit expected {expected_exit}, observed {rc} (stdout={stdout[:200]!r})"
-        elif payload is None:
-            divergence = f"non-JSON stdout: {stdout[:200]!r}"
+# Independent schedule for the small boot fixture. A replay must satisfy this
+# schedule even when the original and replay report the same incorrect result.
+def boot_fixture(profile: str) -> tuple[bytes, dict[str, Any]]:
+    tape = bytes.fromhex("00112233445566778899aabbccddeeff")
+    if profile == "short":
+        tape = tape[:8]
+    elif profile == "empty":
+        tape = b""
+    elif profile != "clean" and profile not in FAULTS:
+        raise ValueError("unknown boot fixture")
+    seed = 0x4C414233
+    plan = f"schema=1\nseed={seed}\nentropy_hex={tape.hex()}\ndeadline_tick=20\n"
+    events = [f"t=0:boot:start:seed={seed}", "t=5:dev=boot-block:submit:req=1"]
+    fault = None
+    if profile in FAULTS:
+        kind, side, _ = FAULTS[profile]
+        delay = {"delayed": 5, "jump": 7}.get(profile, 0)
+        plan += f"rule=boot-block|1|{kind}|{side}|{delay}\n"
+        if profile == "spurious":
+            events.append("t=5:fault:inject:class=SpuriousIrq:vec=0x7f")
         else:
-            divergence = validator(payload)
-
-        events.append(
-            {
-                "run": run_id,
-                "step": step,
-                "case": case_id,
-                "tree": tree,
-                "fixture": sha256_bytes(fixture_bytes)[:16],
-                "expected": {"exit": expected_exit},
-                "observed": {
-                    "exit": rc,
-                    "status": payload.get("status") if isinstance(payload, dict) else None,
-                },
-                "first_divergence": divergence,
-                "leaked_canary": leaked,
-                "elapsed_ms": elapsed_ms,
-                "replay_cmd": " ".join([str(bin_path), *args]),
-            }
-        )
-        if divergence is not None or leaked:
-            failures.append(f"{case_id}: {divergence or 'canary leaked'}")
-        return payload
-
-    # 1. Clean boot fixture passes with simultaneous timers firing in canonical order (id 1 then id 2).
-    p1 = exec_case(
-        1,
-        "boot-clean-simultaneous-timers-and-entropy",
-        ["boot-clean"],
-        b"boot-clean-1",
-        0,
-        lambda p: (
-            None
-            if (
-                p.get("status") == "passed"
-                and p.get("evidence_class") == "Simulated"
-                and p.get("missing_completions") == []
-                and "t=10:timer:fire:id=1:vec=0x21" in p.get("events", [])
-                and "t=10:timer:fire:id=2:vec=0x22" in p.get("events", [])
-                and p["events"].index("t=10:timer:fire:id=1:vec=0x21")
-                < p["events"].index("t=10:timer:fire:id=2:vec=0x22")
-            )
-            else f"unexpected clean boot report: {p}"
-        ),
-    )
-
-    # 2. Fault-class response table covers both pre-completion and post-completion faults.
-    exec_case(
-        2,
-        "fos-f7f-fault-class-table-both-sides",
-        ["fault-table"],
-        b"fault-table",
-        0,
-        lambda p: (
-            None
-            if (
-                p.get("row_count") == 10
-                and int(p.get("pre_completion", 0)) >= 4
-                and int(p.get("post_completion", 0)) >= 4
-            )
-            else f"incomplete fault table: {p}"
-        ),
-    )
-
-    # 3-4. fos-8x4: exhaust entropy tape during scheduled IRQ -> reproducible refusal across two fresh runs!
-    p3 = exec_case(
-        3,
-        "fos-8x4-entropy-exhaust-run-a",
-        ["entropy-exhaust"],
-        b"entropy-exhaust-a",
-        1,
-        lambda p: (
-            None
-            if (
-                p.get("status") == "faulted"
-                and str(p.get("earliest_fault", "")).startswith("EntropyExhausted:")
-            )
-            else f"expected EntropyExhausted refusal: {p}"
-        ),
-    )
-    exec_case(
-        4,
-        "fos-8x4-entropy-exhaust-reproducible-b",
-        ["entropy-exhaust"],
-        b"entropy-exhaust-b",
-        1,
-        lambda p: (
-            None
-            if (
-                p3 is not None
-                and p.get("trace_sha256") == p3.get("trace_sha256")
-                and p.get("earliest_fault") == p3.get("earliest_fault")
-            )
-            else f"entropy exhaustion trace drifted (host randomness leaked?): {p} vs {p3}"
-        ),
-    )
-
-    # 5-6. fos-f7f: drop scheduled boot response, save fault plan, replay in fresh process -> identical trace!
-    saved_plan = scratch / "boot_drop_fault_plan.txt"
-    p5 = exec_case(
-        5,
-        "fos-f7f-drop-boot-response-save-plan",
-        ["drop-boot-response", "--save-plan", str(saved_plan)],
-        b"drop-boot-response",
-        1,
-        lambda p: (
-            None
-            if (
-                p.get("status") == "faulted"
-                and p.get("missing_completions") == [1]
-                and saved_plan.is_file()
-                and str(p.get("earliest_fault", "")).startswith("MissingCompletion:")
-            )
-            else f"expected MissingCompletion + saved plan: {p}"
-        ),
-    )
-    exec_case(
-        6,
-        "fos-f7f-replay-saved-fault-plan",
-        ["replay-fault-plan", str(saved_plan)],
-        saved_plan.read_bytes() if saved_plan.is_file() else b"",
-        1,
-        lambda p: (
-            None
-            if (
-                p5 is not None
-                and p.get("trace_sha256") == p5.get("trace_sha256")
-                and p.get("plan_sha256") == p5.get("plan_sha256")
-                and p.get("missing_completions") == [1]
-            )
-            else f"replayed fault plan diverged: {p} vs {p5}"
-        ),
-    )
-
-    # 7-8. fos-f7f: post-completion TornWrite fault plan save + replay -> IntegrityMismatch!
-    saved_post = scratch / "post_completion_fault_plan.txt"
-    p7 = exec_case(
-        7,
-        "fos-f7f-post-completion-torn-write-save-plan",
-        ["post-completion-fault", "--save-plan", str(saved_post)],
-        b"post-completion-torn-write",
-        1,
-        lambda p: (
-            None
-            if (
-                p.get("status") == "faulted"
-                and p.get("missing_completions") == []
-                and saved_post.is_file()
-                and str(p.get("earliest_fault", "")).startswith("IntegrityMismatch:")
-            )
-            else f"expected IntegrityMismatch + saved post-completion plan: {p}"
-        ),
-    )
-    exec_case(
-        8,
-        "fos-f7f-replay-post-completion-fault-plan",
-        ["replay-fault-plan", str(saved_post)],
-        saved_post.read_bytes() if saved_post.is_file() else b"",
-        1,
-        lambda p: (
-            None
-            if (
-                p7 is not None
-                and p.get("trace_sha256") == p7.get("trace_sha256")
-                and p.get("plan_sha256") == p7.get("plan_sha256")
-                and str(p.get("earliest_fault", "")).startswith("IntegrityMismatch:")
-            )
-            else f"replayed post-completion fault plan diverged: {p} vs {p7}"
-        ),
-    )
-
-    # 9. Missing fault plan returns exit 2 (three-state unavailable contract).
-    missing_plan = scratch / "does-not-exist.txt"
-    exec_case(
-        9,
-        "missing-fault-plan-unavailable-exit-2",
-        ["replay-fault-plan", str(missing_plan)],
-        b"missing-plan",
-        2,
-        lambda p: (
-            None if p.get("status") == "unavailable" else f"expected unavailable: {p}"
-        ),
-    )
-
-    # 10. Clean-fixture repeat verifying bit-for-bit identical trace_sha256.
-    exec_case(
-        10,
-        "clean-fixture-repeat-boot-clean",
-        ["boot-clean"],
-        b"boot-clean-repeat",
-        0,
-        lambda p: (
-            None
-            if (
-                p.get("status") == "passed"
-                and p1 is not None
-                and p.get("trace_sha256") == p1.get("trace_sha256")
-            )
-            else f"clean repeat drifted: {p} vs {p1}"
-        ),
-    )
-
-    out_events = events_path or (scratch / "events.jsonl")
-    out_events.parent.mkdir(parents=True, exist_ok=True)
-    with out_events.open("w", encoding="utf-8") as fh:
-        for ev in events:
-            fh.write(json.dumps(ev, sort_keys=True) + "\n")
-
-    summary = {
-        "run": run_id,
-        "tree": tree,
-        "status": "passed" if not failures else "failed",
-        "cases_total": len(events),
-        "cases_passed": len(events) - len(failures),
-        "cases_failed": len(failures),
-        "events_path": str(out_events),
-        "failures": failures,
+            detail = {"delayed": "delay=5", "jump": "target=12"}.get(profile, f"side={side}")
+            events.append(f"t=5:fault:inject:dev=boot-block:req=1:class={kind}:{detail}")
+        if profile == "gone":
+            fault = "DeviceGone:dev=boot-block:req=1:tick=5"
+            events.append(f"t=5:dev=boot-block:quarantined:{fault}")
+        elif profile == "exhaust":
+            tape = b""
+    events.append("t=5:irq:deliver:vec=0x30:prio=5:spurious=false")
+    if len(tape) < 16:
+        fault = f"EntropyExhausted:tick=5:irq=0x30:req=16:rem={len(tape)}"
+        events.append(f"t=5:entropy:refused:{fault}")
+    else:
+        events.append(f"t=5:entropy:ok:bytes=16:digest={sha256_bytes(tape)[:16]}")
+    timers = ["t=10:timer:fire:id=1:vec=0x21", "t=10:timer:fire:id=2:vec=0x22"]
+    if profile == "lost":
+        fault = "MissingCompletion:dev=boot-block:req=1:deadline=20"
+        events.extend([*timers, f"t=20:boot:fault:{fault}"])
+    elif profile == "gone":
+        events.extend(timers)
+    elif profile == "jump":
+        fault = "ClockJumpObserved:from=5:to=12"
+        events.extend(["t=12:timer:fire:id=1:vec=0x21", "t=12:timer:fire:id=2:vec=0x22",
+                       f"t=12:clock:jump:{fault}", "t=12:irq:deliver:vec=0x31:prio=6:spurious=false",
+                       "t=12:dev=boot-block:complete:req=1"])
+    elif profile == "delayed":
+        events.extend([*timers, "t=13:irq:deliver:vec=0x31:prio=6:spurious=false",
+                       "t=13:dev=boot-block:complete:req=1", "t=20:boot:ok"])
+    else:
+        if profile == "spurious":
+            events.append("t=6:irq:deliver:vec=0x7f:prio=3:spurious=true")
+        events.extend(["t=8:irq:deliver:vec=0x31:prio=6:spurious=false",
+                       "t=8:dev=boot-block:complete:req=1"])
+        if profile in ("torn", "flush", "flip", "packet"):
+            kind, _, code = FAULTS[profile]
+            fault = f"{code}:dev=boot-block:req=1:class={kind}:tick=8"
+            events.append(f"t=8:post-completion:fault:{fault}")
+        events.extend(timers)
+        if fault is None:
+            events.append("t=20:boot:ok")
+    return plan.encode(), {
+        "status": "faulted" if fault else "passed", "evidence_class": "Simulated",
+        "earliest_fault": fault, "missing_completions": [1] if profile in ("lost", "gone") else [],
+        "event_count": len(events), "events": events, "plan_sha256": sha256_bytes(plan.encode()),
+        "trace_sha256": sha256_bytes("\n".join(events).encode()),
     }
-    print(json.dumps(summary, indent=2, sort_keys=True))
-    return 0 if not failures else 1
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="LAB.03 G0 E2E harness (fos-beg).")
-    parser.add_argument(
-        "--bin",
-        type=Path,
-        default=ROOT / "crates" / "lab" / "fos-simdev" / "target" / "debug" / "fos-simdev",
-        help="Path to compiled fos-simdev binary",
-    )
-    parser.add_argument(
-        "--events",
-        type=Path,
-        default=None,
-        help="Optional JSONL events output path",
-    )
-    args = parser.parse_args(argv)
-    return run_suite(args.bin, args.events)
+def first_difference(expected: dict[str, Any], observed: dict[str, Any]) -> str | None:
+    if "events" in expected:
+        trace = observed.get("events")
+        if not isinstance(trace, list):
+            return "missing event sequence"
+        for step, (want, got) in enumerate(zip_longest(expected["events"], trace, fillvalue=object()), 1):
+            if want != got:
+                return f"first differing event {step}"
+    if "row_count" in expected:
+        rows = observed.get("rows")
+        if not isinstance(rows, list) or len(rows) != 10 or not all(isinstance(r, dict) for r in rows):
+            return "missing fault responses"
+        for name, side, code in FAULTS.values():
+            if not any(r.get("class") == name and r.get("side") == side
+                       and r.get("typed_error") == code
+                       and isinstance(r.get("earliest_visible_response"), str)
+                       and r["earliest_visible_response"].strip() for r in rows):
+                return f"missing or incorrect {name} response"
+    return None
+
+
+def run_suite(run: Cases) -> None:
+    scratch = run.scratch
+
+    def boot(case: str, profile: str, args: list[str], saved: Path | None = None, attempt=1) -> None:
+        fixture, expected = boot_fixture(profile)
+
+        def verify(payload):
+            if saved is not None and (not saved.is_file() or saved.read_bytes() != fixture):
+                return "missing or different saved plan"
+            return first_difference(expected, payload)
+
+        run.case(case, args, fixture, int(expected["status"] == "faulted"), expected, verify,
+                 attempt=attempt)
+
+    boot("boot-clean-simultaneous-timers-and-entropy", "clean", ["boot-clean"])
+    table = {"status": "passed", "row_count": 10, "pre_completion": 5, "post_completion": 5}
+    run.case("fos-f7f-fault-class-table-both-sides", ["fault-table"], b"fault-table", 0,
+             table, lambda payload: first_difference(table, payload))
+    boot("fos-8x4-entropy-exhaust-run-a", "short", ["entropy-exhaust"])
+    boot("fos-8x4-entropy-exhaust-reproducible-b", "short", ["entropy-exhaust"], attempt=2)
+
+    for profile, command, capture, replay in (
+        ("lost", "drop-boot-response", "fos-f7f-drop-boot-response-save-plan",
+         "fos-f7f-replay-saved-fault-plan"),
+        ("torn", "post-completion-fault", "fos-f7f-post-completion-torn-write-save-plan",
+         "fos-f7f-replay-post-completion-fault-plan"),
+    ):
+        saved = scratch / f"{profile}.txt"
+        boot(capture, profile, [command, "--save-plan", str(saved)], saved)
+        boot(replay, profile, ["replay-fault-plan", str(saved)], saved, attempt=2)
+    run.case("missing-fault-plan-unavailable-exit-2",
+             ["replay-fault-plan", str(scratch / "missing.txt")], b"missing-plan", 2,
+             {"status": "unavailable", "code": "IO_ERROR"})
+    boot("clean-fixture-repeat-boot-clean", "clean", ["boot-clean"], attempt=2)
+
+    # The two built-in fault plans above are captured and replayed by the CLI.
+    # Supply the other plans independently and run each in two fresh processes.
+    for profile in ("empty", *(name for name in FAULTS if name not in ("lost", "torn"))):
+        plan = scratch / f"{profile}.txt"
+        plan.write_bytes(boot_fixture(profile)[0])
+        for attempt in (1, 2):
+            case = "fos-8x4" if profile in ("empty", "delayed") else "fos-f7f"
+            boot(f"{case}-{profile}-{attempt}", profile, ["replay-fault-plan", str(plan)], plan, attempt)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main("lab03", __file__, "fos-simdev", CASES, run_suite))
