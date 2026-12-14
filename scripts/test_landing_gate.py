@@ -1361,7 +1361,9 @@ class Landing(unittest.TestCase):
                   "--source-content-receipt", "--no-overlay", "--", "cargo"]
         build, lane = gate.g2_commands(remote)
         split = build.index("--")
-        self.assertEqual(build[:split], remote[:-2] + ["--worker", gate.G2_WORKER])
+        # The worker set travels in RCH_WORKER (execute), not as a single --worker pin.
+        self.assertEqual(build[:split], remote[:-2])
+        self.assertEqual(set(gate.G2_WORKERS.split(",")), {"ts1", "vmi1152480"})
         self.assertEqual(build[split + 1:split + 3], ["cargo", "zigbuild"])
         self.assertEqual(build[build.index("--target") + 1], "aarch64-apple-darwin")
         self.assertEqual(lane[lane.index("--bin") + 1], gate.G2_BIN)

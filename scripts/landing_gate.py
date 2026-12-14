@@ -25,10 +25,13 @@ import test_lab02_e2e as lab02
 
 PASS, FAIL, MISSING = "passed", "failed", "did not run"
 # GOV.09 G2 runs GenMC on this host, so it judges a host fos-mir-gate built from
-# exactly these bytes into the fresh export (fos-486xw). vmi1152480 is the only
-# worker whose cargo-zigbuild accepts RCH's injected configuration.
+# exactly these bytes into the fresh export (fos-486xw). ts1 and vmi1152480 both
+# cross-build it through RCH's injected zigbuild configuration; hz3 and hz4
+# reject it. The G2 build may use either (RCH_WORKER), so one busy worker no
+# longer leaves G2 unrun. G2_WORKER remains the single pin LAB.02 uses.
 G2_BUILD = "fos-mir-gate-darwin-build"
 G2_WORKER = "vmi1152480"
+G2_WORKERS = "ts1,vmi1152480"
 G2_TARGET_DIR = "target-g2"
 G2_BIN = f"{G2_TARGET_DIR}/aarch64-apple-darwin/debug/fos-mir-gate"
 LAB02_BUILD = "fos-lab-host-build"
@@ -1512,8 +1515,10 @@ def execute(manifest, paths, *, timeout=600):
                         raise OSError("LAB.02 products unavailable or changed")
                     cwd = bin_dir
             if name == G2_BUILD:
-                # RCH returns the artifacts here, inside this run's fresh export.
-                env = {**os.environ, "CARGO_TARGET_DIR": str(ROOT / G2_TARGET_DIR)}
+                # RCH returns the artifacts here, inside this run's fresh export,
+                # from whichever darwin-capable worker is free.
+                env = {**os.environ, "CARGO_TARGET_DIR": str(ROOT / G2_TARGET_DIR),
+                       "RCH_WORKER": G2_WORKERS}
             if name == mir.G2_LANE:
                 env = {**os.environ, "FOS_GENMC_RUN": manifest["run"],
                        "RCH_BUILD_SOURCE": manifest["tree"]}
@@ -1576,8 +1581,8 @@ def lab02_commands(remote, tree, run, target):
 def g2_commands(remote):
     """Cross-build the host verifier from the selected tree, then run G2 against it."""
     require(remote[-2:] == ["--", "cargo"], "unexpected remote command")
-    build = remote[:-2] + [
-        "--worker", G2_WORKER, "--", "cargo", "zigbuild", "--bins", "-j", "2",
+    build = remote + [
+        "zigbuild", "--bins", "-j", "2",
         "--target", "aarch64-apple-darwin", "--manifest-path", "crates/lab/fos-mir-gate/Cargo.toml",
         "--locked", "--offline", "--config", "unstable.build-dir-new-layout=false",
     ]
