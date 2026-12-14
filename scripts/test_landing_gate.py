@@ -1579,6 +1579,33 @@ class Landing(unittest.TestCase):
         self.assertNotIn("private-canary", gate.record(manifest, gate.LAB02_LANE, 0, bad)["log"])
         self.assertEqual(judged(build, bad), gate.FAIL)
 
+    def test_fresh_object_failure_survives_interruption_without_child_output(self):
+        manifest, binaries, rows = self.lab02_sample()
+        sample = rows[0]
+        challenge = {k: sample[k] for k in ("slot", "attempt", "seed", "tree", "run", "target", "embedding")}
+
+        def capture(**fields):
+            line = "row=lab02 " + json.dumps(dict(challenge, **fields, stderr="private-canary"))
+            log = gate.record(manifest, gate.LAB02_LANE, None, line + "\nrunner timeout")["log"]
+            self.assertNotIn("private-canary", log)
+            return log, gate.lab02_verdict(log, None, manifest, binaries)
+
+        changed = hashlib.sha256(b"changed trace").hexdigest()
+        log, status = capture(status="failed", reason="transition", first_divergence=14,
+                              expected="private-canary", observed=changed)
+        self.assertEqual(status, gate.FAIL)
+        details = gate.decode(log.splitlines()[0].removeprefix("row=lab02 failed "))
+        self.assertEqual(details, dict(attempt=1, slot=0, seed=sample["seed"], reason="transition",
+                                       first_divergence=14, expected=sample["trace_sha256"], observed=changed))
+        log, status = capture(status="failed", reason="altered", exit=0, expected_line="private-canary")
+        self.assertEqual(status, gate.FAIL)
+        details = gate.decode(log.splitlines()[0].removeprefix("row=lab02 failed "))
+        self.assertEqual((details["exit"], details["expected_exit"], details["expected_line"]), (0, 1, 2))
+        _, status = capture(status="unrun", reason="process unavailable")
+        self.assertEqual(status, gate.MISSING)
+        _, status = capture(status="failed", reason="private-canary")
+        self.assertEqual(status, gate.MISSING)
+
     def test_unverified_or_replaced_lab_binaries_never_launch(self):
         manifest, binaries, _ = self.lab02_sample()
         build, lane = manifest["commands"].values()

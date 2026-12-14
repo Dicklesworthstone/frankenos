@@ -44,6 +44,7 @@ CASES = {
     "lab02-omit-attempt": (2, "did not run  " + gate.LAB02_LANE),
     "lab02-foreign": (1, "failed  " + gate.LAB02_LANE),
     "lab02-prior-seed": (1, "failed  " + gate.LAB02_LANE),
+    "lab02-interrupted-failure": (1, "failed  " + gate.LAB02_LANE),
     "registry-missing": (2, "did not run  gov02_e2e"),
     "registry-zero": (2, "did not run  gov02_e2e"),
     "registry-foreign": (2, "did not run  gov02_e2e"),
@@ -178,6 +179,14 @@ def variant(name, original, failure, canary):
         rows.pop(by_name[gate.LAB02_LANE])
     elif name == "lab02-zero":
         replace(gate.LAB02_LANE, 0)
+    elif name == "lab02-interrupted-failure":
+        prefix = gate.lab02.FRESH_PREFIX
+        first = rows[by_name[gate.LAB02_LANE]]["log"].splitlines()[0]
+        sample = gate.decode(first.removeprefix(prefix))
+        failed = {k: sample[k] for k in ("tree", "target", "run", "embedding", "subjects",
+                                        "attempt", "slot", "seed")}
+        failed.update(status="failed", reason="altered", exit=0, expected_line=2, stderr=canary)
+        replace(gate.LAB02_LANE, None, prefix + json.dumps(failed) + "\nrunner timeout")
     elif name in ("lab02-omit-attempt", "lab02-foreign", "lab02-prior-seed"):
         lines = rows[by_name[gate.LAB02_LANE]]["log"].splitlines()
         if name == "lab02-omit-attempt":

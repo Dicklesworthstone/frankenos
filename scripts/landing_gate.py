@@ -1074,22 +1074,46 @@ def lab02_observation(line, manifest):
     return (attempt, slot), lab02.order_of(inputs), row["trace_sha256"], binaries
 
 
-def lab02_diagnostic(line):
+def lab02_diagnostic(line, manifest):
     """Keep only bounded public fixture coordinates, never unexpected child output."""
     try:
-        row = decode(line.removeprefix(lab02.FRESH_PREFIX))
-        limits = {"attempt": 2, "slot": 7, "first_divergence": 67}
-        coords = {key: row[key] for key, limit in limits.items()
-                  if type(row.get(key)) is int and 0 <= row[key] <= limit}
-        if row.get("reason") in ("capture", "transition", "clean replay", "altered", "foreign",
-                                 "missing executable", "repeated order", "process unavailable"):
-            coords["reason"] = row["reason"]
+        require(line.startswith(lab02.FRESH_PREFIX), "missing LAB.02 prefix")
+        row = decode(line[len(lab02.FRESH_PREFIX):])
+        limits = {"attempt": (1, 2), "slot": (0, 7), "first_divergence": (1, 67)}
+        coords = {key: row[key] for key, (low, high) in limits.items()
+                  if type(row.get(key)) is int and low <= row[key] <= high}
+        reason = row.get("reason")
+        if reason in ("missing executable", "repeated order", "process unavailable"):
+            coords["reason"] = reason
+        if (row.get("status") == "failed" and row.get("embedding") == "Simulated"
+                and reason in ("capture", "transition", "clean replay", "altered", "foreign")
+                and "attempt" in coords and "slot" in coords
+                and (row.get("tree"), row.get("run"), row.get("target"))
+                == (manifest["tree"], manifest["run"], manifest["lab02_target"])):
+            seed = lab02.object_seed(manifest["tree"], manifest["run"], coords["slot"])
+            require(type(row.get("seed")) is int and row["seed"] == seed, "foreign LAB.02 seed")
+            coords.update(seed=seed, reason=reason)
+            if reason == "transition":
+                trace, _ = lab02.object_trace(manifest["tree"], seed, lab02.object_inputs(seed))
+                coords["expected"] = hashlib.sha256(trace).hexdigest()
+                if re.fullmatch("[0-9a-f]{64}", row.get("observed", "")):
+                    coords["observed"] = row["observed"]
+            else:
+                coords["expected_exit"] = int(reason in ("altered", "foreign"))
+                if type(row.get("exit")) is int and -255 <= row["exit"] <= 255:
+                    coords["exit"] = row["exit"]
+                if reason in ("altered", "foreign"):
+                    coords["expected_line"] = 2 if reason == "altered" else 1
+            return "row=lab02 failed " + json.dumps(coords)
         return "row=lab02 invalid " + json.dumps(coords)
-    except (TypeError, ValueError, AttributeError):
+    except (KeyError, TypeError, ValueError, AttributeError):
         return "row=lab02 invalid observation"
 
 
 def lab02_verdict(log, rc, manifest, binaries):
+    # A completed failure can precede an outer runner interruption.
+    if any(line.startswith("row=lab02 failed ") for line in log.splitlines()):
+        return FAIL
     if rc is None or rc in (2, 102, 103, 120, 124) or rc < 0:
         return MISSING
     if rc != 0:
@@ -1222,7 +1246,7 @@ def record(manifest, target, rc, log):
                 lab02_observation(line, manifest)
                 lines.append(line)
             except (KeyError, TypeError, ValueError, AttributeError):
-                lines.append(lab02_diagnostic(line))
+                lines.append(lab02_diagnostic(line, manifest))
         elif canary and canary in line:
             if target == mir.LANE:
                 lines.append("row=gov09 {}")
