@@ -133,6 +133,100 @@ ISOLATED = {
             "gov06_e2e": ["gov06_e2e_harness_passes_all_cases"],
         },
     ),
+    # Frozen from a clean-overlay run of 3ceb11f, unchanged at 921ef39 (fos-gjpjm).
+    # None of these libraries has unit tests, so each lib is an empty harness.
+    "fos-frm11": dict(
+        root="lab/fos-frm11",
+        targets={
+            "src/lib.rs": ("lib", "fos_frm11", None),
+            "src/main.rs": ("bin", "fos-frm11", None),
+            "tests/frm11.rs": ("test", "frm11", "frm11"),
+            "tests/frm11_e2e.rs": ("test", "frm11_e2e", "frm11_e2e"),
+        },
+        cases={
+            "frm11": [
+                "fos_m69_miri_surface_dispositions_and_release_acquire_publication",
+                "fos_tdm_bounded_models_pass_clean_and_catch_weakened_guard_plus_pin_checks",
+                "fos_g2vf3_simd_kat_and_injected_mismatch_fallback_to_scalar",
+            ],
+            "frm11_e2e": ["frm11_e2e_harness_passes_controls"],
+        },
+    ),
+    "fos-fuzz": dict(
+        root="lab/fos-fuzz",
+        targets={
+            "src/lib.rs": ("lib", "fos_fuzz", None),
+            "src/main.rs": ("bin", "fos-fuzz", None),
+            "tests/lab09.rs": ("test", "lab09", "lab09"),
+            "tests/lab09_e2e.rs": ("test", "lab09_e2e", "lab09_e2e"),
+        },
+        cases={
+            "lab09": [
+                "fos_4rf_valid_4k_and_16k_boot_info_and_valid_handle_ops_pass",
+                "fos_4rf_overflowing_extent_and_stale_generation_route_to_distinct_parsers",
+                "fos_2ii_padded_defects_minimize_preserving_classification_and_replay_digest",
+                "frozen_corpus_covers_both_targets_deterministically",
+                "pass1_fresh_eyes_regressions_boot_info_and_handle_ops",
+            ],
+            "lab09_e2e": ["lab09_e2e_harness_passes_all_cases"],
+        },
+    ),
+    "fos-oracle-readiness": dict(
+        root="lab/fos-oracle-readiness",
+        targets={
+            "src/lib.rs": ("lib", "fos_oracle_readiness", None),
+            "src/main.rs": ("bin", "fos-oracle-readiness", None),
+            "tests/lab04_lab11.rs": ("test", "lab04_lab11", "lab04_lab11"),
+            "tests/lab04_lab11_e2e.rs": ("test", "lab04_lab11_e2e", "lab04_lab11_e2e"),
+        },
+        cases={
+            "lab04_lab11": [
+                "fos_t6oo6_hand_worked_12_unit_trace_passes_at_4k_and_16k_with_tombstone_check",
+                "fos_vfw_live_census_and_foreign_reference_survival",
+                "fos_1iq_budget_terms_and_double_refund_detection",
+                "fos_lt0_attenuated_transferred_handle_and_obsolete_generation_controls",
+                "fos_ofj_quiescence_and_obligation_linearity_controls",
+            ],
+            "lab04_lab11_e2e": ["lab11_and_lab04_e2e_harnesses_pass_all_cases"],
+        },
+    ),
+    "fos-simdev": dict(
+        root="lab/fos-simdev",
+        targets={
+            "src/lib.rs": ("lib", "fos_simdev", None),
+            "src/main.rs": ("bin", "fos-simdev", None),
+            "tests/lab03.rs": ("test", "lab03", "lab03"),
+            "tests/lab03_e2e.rs": ("test", "lab03_e2e", "lab03_e2e"),
+        },
+        cases={
+            "lab03": [
+                "fos_8x4_simultaneous_timers_delayed_irq_and_entropy_exhaustion",
+                "fos_f7f_fault_table_and_saved_fault_plan_boot_replay",
+                "pass1_event_driven_ticks_short_deadline_and_post_completion_faults",
+            ],
+            "lab03_e2e": ["lab03_e2e_harness_passes_all_cases"],
+        },
+    ),
+    "nervec": dict(
+        root="tools/nervec",
+        targets={
+            "src/lib.rs": ("lib", "nervec", None),
+            "src/main.rs": ("bin", "nervec", None),
+            "tests/agt01.rs": ("test", "agt01", "agt01"),
+            "tests/agt01_e2e.rs": ("test", "agt01_e2e", "agt01_e2e"),
+        },
+        cases={
+            "agt01": [
+                "fos_gad_parses_d10_lease_and_rejects_missing_effect_class",
+                "fos_ixi_generates_eight_artifacts_and_all_three_surfaces_reject_old_wire_type",
+                "appendix_d_lossless_json_and_wide_integers",
+                "fos_jdt_hosted_sample_agrees_across_ipc_mcp_cli",
+                "fos_mqo_evolution_checker_and_independent_binding_validator",
+                "pass1_fresh_eyes_regressions_in_json_check_codegen_validator_and_hosted",
+            ],
+            "agt01_e2e": ["agt01_e2e_harness_passes_all_23_cases"],
+        },
+    ),
 }
 PYTHON_SUITES = {
     "runner-controls": ("scripts/test_landing_gate.py", "Landing", 47),
