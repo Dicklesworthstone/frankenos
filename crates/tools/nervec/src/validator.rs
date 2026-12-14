@@ -26,6 +26,15 @@ pub fn validate_binding_trace_json(input: &str) -> Result<Vec<BindingViolation>,
         .ok_or_else(|| "binding trace must contain an `events` array".to_string())?;
 
     let mut violations = Vec::new();
+    if events.is_empty() {
+        violations.push(BindingViolation {
+            code: "EmptyBindingTrace",
+            step: 0,
+            invariant: "FOS-INV-57",
+            message: "binding trace `events` array must be non-empty".to_string(),
+        });
+        return Ok(violations);
+    }
     let mut cancelled_activations: BTreeSet<String> = BTreeSet::new();
     let mut fenced_tokens: BTreeMap<String, u64> = BTreeMap::new();
     let mut revoke_keys: BTreeMap<String, u64> = BTreeMap::new();
@@ -60,7 +69,7 @@ pub fn validate_binding_trace_json(input: &str) -> Result<Vec<BindingViolation>,
             }
         }
 
-        // Check FOS-INV-38 foreign untrusted text isolation.
+        // Check FOS-INV-38 foreign untrusted text isolation across flat and nested error/command fields.
         if let Some(foreign_canary) = map
             .get("foreign_untrusted_text")
             .and_then(JsonValue::as_str)
@@ -79,6 +88,32 @@ pub fn validate_binding_trace_json(input: &str) -> Result<Vec<BindingViolation>,
                         ),
                     });
                 }
+            }
+            if let Some(err_obj) = map.get("error").and_then(JsonValue::as_object) {
+                for key in ["message", "fix", "safe_alternative", "did_you_mean"] {
+                    if let Some(val) = err_obj.get(key)
+                        && value_contains_str(val, foreign_canary)
+                    {
+                        violations.push(BindingViolation {
+                            code: "HostileForeignTextLeak",
+                            step: idx,
+                            invariant: "FOS-INV-38",
+                            message: format!(
+                                "foreign untrusted text surfaced in `error.{key}` outside Epistemic<Untrusted<Text>>"
+                            ),
+                        });
+                    }
+                }
+            }
+            if let Some(cmds) = map.get("commands")
+                && value_contains_str(cmds, foreign_canary)
+            {
+                violations.push(BindingViolation {
+                    code: "HostileForeignTextLeak",
+                    step: idx,
+                    invariant: "FOS-INV-38",
+                    message: "foreign untrusted text surfaced in `commands` outside Epistemic<Untrusted<Text>>".to_string(),
+                });
             }
         }
 
@@ -123,7 +158,7 @@ pub fn validate_binding_trace_json(input: &str) -> Result<Vec<BindingViolation>,
                     && !map
                         .get("mount_funds_pending_sync")
                         .and_then(JsonValue::as_bool)
-                        .unwrap_or(true)
+                        .unwrap_or(false)
                 {
                     violations.push(BindingViolation {
                         code: "UnfundedPostFenceSync",
@@ -187,19 +222,33 @@ pub fn validate_binding_trace_json(input: &str) -> Result<Vec<BindingViolation>,
                     .and_then(JsonValue::as_str)
                     .unwrap_or("");
 
-                if server_handoff == "SyncPending" && adapter_handoff == "Ready" {
+                if matches!(server_handoff, "SyncPending" | "Failed") && adapter_handoff == "Ready"
+                {
                     violations.push(BindingViolation {
                         code: "CollapsedHandoffState",
                         step: idx,
                         invariant: "FOS-INV-57",
                         message: format!(
-                            "binding adapter mapped server SyncPending to Ready on lease `{lease_id}` (DEC-87 violation)"
+                            "binding adapter mapped server {server_handoff} to Ready on lease `{lease_id}` (DEC-87 violation)"
                         ),
                     });
                 }
                 if let Some(adv_val) = map.get("advanced_fence")
                     && let Ok(adv) = decode_strict_u64(adv_val, "advanced_fence")
                 {
+                    if let Some(prev_val) = map.get("previous_fence")
+                        && let Ok(prev) = decode_strict_u64(prev_val, "previous_fence")
+                        && adv <= prev
+                    {
+                        violations.push(BindingViolation {
+                            code: "FenceDidNotAdvance",
+                            step: idx,
+                            invariant: "FOS-INV-57",
+                            message: format!(
+                                "revoke receipt on lease `{lease_id}` did not strictly advance fence ({prev} -> {adv})"
+                            ),
+                        });
+                    }
                     let prev_floor = fenced_tokens.entry(lease_id.to_string()).or_insert(0);
                     if adv > *prev_floor {
                         *prev_floor = adv;
@@ -228,4 +277,13 @@ pub fn validate_binding_trace_json(input: &str) -> Result<Vec<BindingViolation>,
     }
 
     Ok(violations)
+}
+
+fn value_contains_str(val: &JsonValue, needle: &str) -> bool {
+    match val {
+        JsonValue::Str(s) => s.contains(needle),
+        JsonValue::Array(items) => items.iter().any(|item| value_contains_str(item, needle)),
+        JsonValue::Object(map) => map.values().any(|item| value_contains_str(item, needle)),
+        _ => false,
+    }
 }

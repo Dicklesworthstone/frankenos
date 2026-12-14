@@ -470,7 +470,7 @@ def validate_lock_and_plan(
                 )
 
         plan_row = proj.get("plan_row")
-        if isinstance(plan_row, int) and 1 <= plan_row <= plan_row_count:
+        if isinstance(plan_row, int) and not isinstance(plan_row, bool) and 1 <= plan_row <= plan_row_count:
             rows_covered.add(plan_row)
         else:
             errors.append(
@@ -482,7 +482,7 @@ def validate_lock_and_plan(
             )
 
         unpub_count = proj.get("unpublished_count", 0)
-        if isinstance(unpub_count, int) and unpub_count > 0:
+        if isinstance(unpub_count, int) and not isinstance(unpub_count, bool) and unpub_count > 0:
             unpublished_sum += unpub_count
             if not pid.startswith("unpublished_group_row_"):
                 errors.append(
@@ -794,6 +794,29 @@ def validate_lock_and_plan(
             )
         )
 
+    # Cross-check project.open_ucrs references against reconciled §3.6 UCRs.
+    for pid, proj in sorted(projects_by_id.items()):
+        open_ucrs = proj.get("open_ucrs", [])
+        if not isinstance(open_ucrs, list):
+            errors.append(
+                make_error(
+                    "MalformedOpenUcrs",
+                    f"project {pid!r} open_ucrs must be a list",
+                    project=pid,
+                )
+            )
+            continue
+        for uid in open_ucrs:
+            if not isinstance(uid, str) or uid not in expected_ucrs:
+                errors.append(
+                    make_error(
+                        "UnknownProjectUcr",
+                        f"project {pid!r} references unknown open_ucrs entry {uid!r}",
+                        project=pid,
+                        ucr=uid,
+                    )
+                )
+
     # Reconcile §32.4 C/C++ census (21 rows).
     expected_c = parse_plan_sec324(plan_text)
     raw_c = lock_data.get("c_census")
@@ -948,12 +971,13 @@ def scan_workspace_manifests(
     )
 
     manifests: list[Path] = []
-    root_manifest = workspace_root / "Cargo.toml"
-    if root_manifest.is_file():
-        manifests.append(root_manifest)
-    crates_dir = workspace_root / "crates"
-    if crates_dir.is_dir():
-        manifests.extend(sorted(crates_dir.rglob("Cargo.toml")))
+    skip_dirs = {".git", "target", ".beads", ".venv", "node_modules"}
+    for candidate in sorted(workspace_root.rglob("Cargo.toml")):
+        rel_parts = candidate.relative_to(workspace_root).parts
+        if any(part in skip_dirs for part in rel_parts[:-1]):
+            continue
+        if candidate.is_file():
+            manifests.append(candidate)
 
     observed_suite_links: set[str] = set()
     sibling_path_escapes = 0
@@ -1500,8 +1524,24 @@ def check_image_convergence(
         rq_entries = []
 
     asup_identities: dict[tuple[str, str], list[str]] = {}
-    for entry in asup_entries:
+    if not asup_entries:
+        errors.append(
+            make_error(
+                "EmptyAsupersyncEntries",
+                f"Image {image_name!r} has empty asupersync_entries (cannot pass vacuously)",
+                attribution="asupersync_runtime",
+                image=image_name,
+            )
+        )
+    for idx, entry in enumerate(asup_entries):
         if not isinstance(entry, dict):
+            errors.append(
+                make_error(
+                    "MalformedImageProfile",
+                    f"image_profile.asupersync_entries[{idx}] must be an object",
+                    image=image_name,
+                )
+            )
             continue
         ver = str(entry.get("version", ""))
         src = str(entry.get("source", ""))
@@ -1539,8 +1579,24 @@ def check_image_convergence(
             )
 
     rq_identities: dict[tuple[str, str], list[str]] = {}
-    for entry in rq_entries:
+    if not rq_entries:
+        errors.append(
+            make_error(
+                "EmptyRaptorqEntries",
+                f"Image {image_name!r} has empty raptorq_entries (cannot pass vacuously)",
+                attribution="raptorq_codec",
+                image=image_name,
+            )
+        )
+    for idx, entry in enumerate(rq_entries):
         if not isinstance(entry, dict):
+            errors.append(
+                make_error(
+                    "MalformedImageProfile",
+                    f"image_profile.raptorq_entries[{idx}] must be an object",
+                    image=image_name,
+                )
+            )
             continue
         crate = str(entry.get("crate", ""))
         src = str(entry.get("source", ""))
@@ -1621,6 +1677,18 @@ def check_c_census_probe(
         row = None
         if isinstance(cid, str) and cid in census_by_id:
             row = census_by_id[cid]
+            if inst_name and inst_name != row.get("instance"):
+                errors.append(
+                    make_error(
+                        "CCensusInstanceMismatch",
+                        f"C/C++ probe id {cid!r} refers to {row.get('instance')!r}, not {inst_name!r}",
+                        attribution="c_census",
+                        id=cid,
+                        expected_instance=row.get("instance"),
+                        observed_instance=inst_name,
+                    )
+                )
+                continue
         elif inst_name in census_by_instance:
             row = census_by_instance[inst_name]
 

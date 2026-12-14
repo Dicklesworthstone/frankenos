@@ -89,17 +89,37 @@ fn method_schema_json(iface: &InterfaceDef, svc_name: &str, m: &MethodDef) -> Js
 fn rust_type_for(ty: &TypeExpr) -> String {
     match ty {
         TypeExpr::Named(n) => match n.as_str() {
-            "u64" => "u64".to_string(),
-            "u32" => "u32".to_string(),
-            "bool" => "bool".to_string(),
-            "Text" | "RelPath" | "Duration" | "Timestamp" | "FieldSet" | "PrincipalRef"
-            | "ObjectAlias" | "LeaseId" | "DirHandle" | "LeaseAdminHandle" => "String".to_string(),
+            "u8" | "u16" | "u32" | "u64" | "u128" | "i32" | "i64" | "i128" | "bool" => {
+                n.to_string()
+            }
+            "Text" | "Hash" | "RelPath" | "Duration" | "Timestamp" | "FieldSet"
+            | "PrincipalRef" | "ObjectAlias" | "LeaseId" | "DirHandle" | "LeaseAdminHandle" => {
+                "String".to_string()
+            }
             other => other.to_string(),
         },
         TypeExpr::Option(inner) => format!("Option<{}>", rust_type_for(inner)),
         TypeExpr::Page(inner) | TypeExpr::List(inner) => format!("Vec<{}>", rust_type_for(inner)),
         TypeExpr::Epistemic(inner) => format!("Epistemic<{}>", rust_type_for(inner)),
         TypeExpr::Untrusted(inner) => format!("Untrusted<{}>", rust_type_for(inner)),
+    }
+}
+
+fn type_contains_untrusted(
+    ty: &TypeExpr,
+    records: &BTreeMap<&str, &crate::ast::RecordDef>,
+) -> bool {
+    match ty {
+        TypeExpr::Untrusted(_) => true,
+        TypeExpr::Option(inner)
+        | TypeExpr::Page(inner)
+        | TypeExpr::List(inner)
+        | TypeExpr::Epistemic(inner) => type_contains_untrusted(inner, records),
+        TypeExpr::Named(n) => records.get(n.as_str()).is_some_and(|r| {
+            r.fields
+                .iter()
+                .any(|f| type_contains_untrusted(&f.ty, records))
+        }),
     }
 }
 
@@ -140,6 +160,11 @@ fn generate_ipc_rust(iface: &InterfaceDef, source_sha256: &str) -> String {
     out.push_str("pub const IPC_WIRE_SCHEMA_JSON: &str = r#\"");
     out.push_str(&ipc_meta.to_canonical_string());
     out.push_str("\"#;\n\n");
+
+    out.push_str("#[derive(Clone, Debug, PartialEq, Eq)]\n");
+    out.push_str("pub enum Epistemic<T> {\n    Known(T),\n    Absent,\n    Withheld(String),\n    Unknown,\n    Stale(T),\n    Unavailable,\n}\n\n");
+    out.push_str("#[derive(Clone, Debug, PartialEq, Eq)]\n");
+    out.push_str("pub struct Untrusted<T> {\n    pub value: T,\n    pub origin: String,\n}\n\n");
 
     for e in &iface.enums {
         out.push_str("#[derive(Clone, Debug, PartialEq, Eq)]\n");
@@ -194,13 +219,16 @@ fn generate_mcp_tools(iface: &InterfaceDef) -> String {
                 field_schema.insert("nerve_type".to_string(), jstr(&p.ty.canonical_name()));
                 field_schema.insert("wire_encoding".to_string(), jstr(wire));
                 let json_ty = match wire {
-                    "u32-integer" => "integer",
+                    "u32-integer" | "i32-integer" => "integer",
                     "boolean" => "boolean",
+                    "array" => "array",
                     _ => "string",
                 };
                 field_schema.insert("type".to_string(), jstr(json_ty));
-                if wire == "u64-decimal-string" {
+                if matches!(wire, "u64-decimal-string" | "u128-decimal-string") {
                     field_schema.insert("pattern".to_string(), jstr("^(0|[1-9][0-9]*)$"));
+                } else if matches!(wire, "i64-decimal-string" | "i128-decimal-string") {
+                    field_schema.insert("pattern".to_string(), jstr("^(0|-?[1-9][0-9]*)$"));
                 }
                 props.insert(p.name.clone(), JsonValue::Object(field_schema));
                 if !p.ty.is_optional() && p.default_value.is_none() {
@@ -400,6 +428,8 @@ fn generate_fuzz_grammar(iface: &InterfaceDef) -> String {
 }
 
 fn generate_confused_deputy(iface: &InterfaceDef) -> String {
+    let records: BTreeMap<&str, &crate::ast::RecordDef> =
+        iface.records.iter().map(|r| (r.name.as_str(), r)).collect();
     let mut cases = Vec::new();
     for svc in &iface.services {
         for m in &svc.methods {
@@ -413,17 +443,19 @@ fn generate_confused_deputy(iface: &InterfaceDef) -> String {
                     ("expected_class", jstr("denied")),
                 ]));
             }
+            if type_contains_untrusted(&m.ret, &records) {
+                cases.push(jobj(vec![
+                    ("method", jstr(&m.name)),
+                    ("attack", jstr("foreign-untrusted-text-prompt-injection")),
+                    ("invariant", jstr("FOS-INV-38")),
+                    (
+                        "rule",
+                        jstr("foreign text omitted by default and never enters error.message or commands"),
+                    ),
+                ]));
+            }
         }
     }
-    cases.push(jobj(vec![
-        ("method", jstr("list")),
-        ("attack", jstr("foreign-untrusted-text-prompt-injection")),
-        ("invariant", jstr("FOS-INV-38")),
-        (
-            "rule",
-            jstr("foreign text omitted by default and never enters error.message or commands"),
-        ),
-    ]));
     jobj(vec![
         (
             "interface",
@@ -535,12 +567,73 @@ pub fn write_bundle(bundle: &GeneratedBundle, out_dir: &Path) -> Result<(), Stri
     Ok(())
 }
 
-fn check_wire_value(name: &str, encoding: &str, val: &JsonValue) -> Result<(), String> {
+fn is_canonical_signed_int_str<T: std::str::FromStr>(s: &str) -> bool {
+    if s == "0" {
+        return true;
+    }
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    if digits.is_empty() || digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    s.parse::<T>().is_ok()
+}
+
+fn is_canonical_u128_str(s: &str) -> bool {
+    if s == "0" {
+        return true;
+    }
+    if s.is_empty() || s.starts_with('0') || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    s.parse::<u128>().is_ok()
+}
+
+pub fn is_valid_duration_str(s: &str) -> bool {
+    let (digits, ok_unit) = if let Some(d) = s.strip_suffix("ms") {
+        (d, true)
+    } else if let Some(d) = s.strip_suffix(['s', 'm', 'h', 'd']) {
+        (d, true)
+    } else {
+        ("", false)
+    };
+    ok_unit
+        && !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && digits.parse::<u64>().is_ok_and(|n| n > 0)
+}
+
+fn check_wire_value(
+    name: &str,
+    encoding: &str,
+    optional: bool,
+    val: &JsonValue,
+) -> Result<(), String> {
+    if optional && matches!(val, JsonValue::Null) {
+        return Ok(());
+    }
     match encoding {
         "u64-decimal-string" => match val {
             JsonValue::Str(s) => parse_canonical_u64_str(s).map(|_| ()),
             _ => Err(format!(
                 "argument `{name}` expected quoted canonical u64 decimal string, got {val:?}"
+            )),
+        },
+        "i64-decimal-string" => match val {
+            JsonValue::Str(s) if is_canonical_signed_int_str::<i64>(s) => Ok(()),
+            _ => Err(format!(
+                "argument `{name}` expected quoted canonical i64 decimal string, got {val:?}"
+            )),
+        },
+        "u128-decimal-string" => match val {
+            JsonValue::Str(s) if is_canonical_u128_str(s) => Ok(()),
+            _ => Err(format!(
+                "argument `{name}` expected quoted canonical u128 decimal string, got {val:?}"
+            )),
+        },
+        "i128-decimal-string" => match val {
+            JsonValue::Str(s) if is_canonical_signed_int_str::<i128>(s) => Ok(()),
+            _ => Err(format!(
+                "argument `{name}` expected quoted canonical i128 decimal string, got {val:?}"
             )),
         },
         "u32-integer" => match val {
@@ -549,33 +642,56 @@ fn check_wire_value(name: &str, encoding: &str, val: &JsonValue) -> Result<(), S
                 "argument `{name}` expected unsigned u32 integer, got {val:?}"
             )),
         },
+        "i32-integer" => match val {
+            JsonValue::Int(n) if *n >= i64::from(i32::MIN) && *n <= i64::from(i32::MAX) => Ok(()),
+            _ => Err(format!(
+                "argument `{name}` expected signed i32 integer, got {val:?}"
+            )),
+        },
         "boolean" => match val {
             JsonValue::Bool(_) => Ok(()),
             _ => Err(format!("argument `{name}` expected boolean, got {val:?}")),
         },
         "duration-string" => match val {
-            JsonValue::Str(s)
-                if s.len() >= 2
-                    && matches!(s.as_bytes().last(), Some(b's' | b'm' | b'h'))
-                    && s[..s.len() - 1].bytes().all(|b| b.is_ascii_digit()) =>
-            {
-                Ok(())
-            }
+            JsonValue::Str(s) if is_valid_duration_str(s) => Ok(()),
             _ => Err(format!(
-                "argument `{name}` expected duration string like \"30m\", got {val:?}"
+                "argument `{name}` expected positive duration string like \"30m\", got {val:?}"
             )),
         },
-        "utf8-string" | "identifier-string" | "capability-handle" | "rfc3339-timestamp" => {
-            match val {
-                JsonValue::Str(s) if !s.is_empty() => Ok(()),
-                _ => Err(format!(
-                    "argument `{name}` expected non-empty string ({encoding}), got {val:?}"
-                )),
-            }
-        }
-        "optional" => Ok(()),
-        _ => Ok(()),
+        "utf8-string" | "untrusted-string" => match val {
+            JsonValue::Str(_) => Ok(()),
+            _ => Err(format!(
+                "argument `{name}` expected string ({encoding}), got {val:?}"
+            )),
+        },
+        "identifier-string" | "capability-handle" | "rfc3339-timestamp" => match val {
+            JsonValue::Str(s) if !s.is_empty() => Ok(()),
+            _ => Err(format!(
+                "argument `{name}` expected non-empty string ({encoding}), got {val:?}"
+            )),
+        },
+        "array" => match val {
+            JsonValue::Array(_) => Ok(()),
+            _ => Err(format!(
+                "argument `{name}` expected JSON array, got {val:?}"
+            )),
+        },
+        "record-or-enum" | "epistemic-tagged-record" | "page" => match val {
+            JsonValue::Object(_) | JsonValue::Str(_) => Ok(()),
+            _ => Err(format!(
+                "argument `{name}` expected object or enum string ({encoding}), got {val:?}"
+            )),
+        },
+        other => Err(format!(
+            "argument `{name}` has unrecognized wire encoding `{other}`"
+        )),
     }
+}
+
+struct ExtractedMethodSchema {
+    params: Vec<(String, String, bool)>,
+    dry_run: bool,
+    idempotency_key: bool,
 }
 
 /// Validate a wire payload against the generated artifact for `surface` (`ipc`, `mcp`, `cli`).
@@ -592,7 +708,7 @@ pub fn verify_wire_against_generated(
         .as_object()
         .ok_or_else(|| "wire payload root must be a JSON object".to_string())?;
 
-    let params: Vec<(String, String, bool)> = match surface {
+    let extracted = match surface {
         "ipc" => {
             let src = fs::read_to_string(out_dir.join("ipc_binding.rs"))
                 .map_err(|e| format!("failed to read ipc_binding.rs: {e}"))?;
@@ -606,7 +722,7 @@ pub fn verify_wire_against_generated(
                 .ok_or_else(|| "unterminated IPC_WIRE_SCHEMA_JSON".to_string())?;
             let schema = parse_json(&src[start..start + end])
                 .map_err(|e| format!("invalid IPC schema JSON: {e}"))?;
-            extract_method_params(&schema, "methods", method)?
+            extract_method_schema(&schema, "methods", method)?
         }
         "mcp" => {
             let src = fs::read_to_string(out_dir.join("mcp_tools.json"))
@@ -623,7 +739,7 @@ pub fn verify_wire_against_generated(
             let method_schema = tool
                 .get("schema")
                 .ok_or_else(|| "missing tool.schema".to_string())?;
-            extract_params_from_schema(method_schema)?
+            extract_from_method_schema(method_schema)?
         }
         "cli" => {
             let src = fs::read_to_string(out_dir.join("cli_surface.json"))
@@ -640,7 +756,7 @@ pub fn verify_wire_against_generated(
             let method_schema = cmd
                 .get("schema")
                 .ok_or_else(|| "missing command.schema".to_string())?;
-            extract_params_from_schema(method_schema)?
+            extract_from_method_schema(method_schema)?
         }
         other => {
             return Err(format!(
@@ -650,11 +766,33 @@ pub fn verify_wire_against_generated(
     };
 
     let mut allowed = BTreeMap::new();
-    for (pname, encoding, optional) in params {
+    for (pname, encoding, optional) in extracted.params {
         allowed.insert(pname, (encoding, optional));
     }
-    for k in args_map.keys() {
-        if k != "dry_run" && k != "idempotency_key" && !allowed.contains_key(k) {
+    for (k, val) in args_map {
+        if k == "dry_run" {
+            if !extracted.dry_run {
+                return Err(format!(
+                    "surface `{surface}` method `{method}` does not declare `dry_run`"
+                ));
+            }
+            check_wire_value("dry_run", "boolean", false, val).map_err(|e| {
+                format!("surface `{surface}` method `{method}` wire type mismatch: {e}")
+            })?;
+            continue;
+        }
+        if k == "idempotency_key" {
+            if !extracted.idempotency_key {
+                return Err(format!(
+                    "surface `{surface}` method `{method}` does not declare `idempotency key`"
+                ));
+            }
+            check_wire_value("idempotency_key", "identifier-string", false, val).map_err(|e| {
+                format!("surface `{surface}` method `{method}` wire type mismatch: {e}")
+            })?;
+            continue;
+        }
+        if !allowed.contains_key(k) {
             return Err(format!(
                 "surface `{surface}` method `{method}` rejected unknown request field `{k}`"
             ));
@@ -662,7 +800,7 @@ pub fn verify_wire_against_generated(
     }
     for (pname, (encoding, optional)) in &allowed {
         match args_map.get(pname) {
-            Some(val) => check_wire_value(pname, encoding, val).map_err(|e| {
+            Some(val) => check_wire_value(pname, encoding, *optional, val).map_err(|e| {
                 format!("surface `{surface}` method `{method}` wire type mismatch: {e}")
             })?,
             None if !optional => {
@@ -676,11 +814,11 @@ pub fn verify_wire_against_generated(
     Ok(())
 }
 
-fn extract_method_params(
+fn extract_method_schema(
     root: &JsonValue,
     list_key: &str,
     method: &str,
-) -> Result<Vec<(String, String, bool)>, String> {
+) -> Result<ExtractedMethodSchema, String> {
     let arr = root
         .get(list_key)
         .and_then(JsonValue::as_array)
@@ -689,10 +827,10 @@ fn extract_method_params(
         .iter()
         .find(|item| item.get("method").and_then(JsonValue::as_str) == Some(method))
         .ok_or_else(|| format!("method `{method}` not found in `{list_key}`"))?;
-    extract_params_from_schema(m)
+    extract_from_method_schema(m)
 }
 
-fn extract_params_from_schema(m: &JsonValue) -> Result<Vec<(String, String, bool)>, String> {
+fn extract_from_method_schema(m: &JsonValue) -> Result<ExtractedMethodSchema, String> {
     let params = m
         .get("params")
         .and_then(JsonValue::as_array)
@@ -715,5 +853,17 @@ fn extract_params_from_schema(m: &JsonValue) -> Result<Vec<(String, String, bool
             .unwrap_or(false);
         out.push((name, encoding, optional));
     }
-    Ok(out)
+    let dry_run = m
+        .get("dry_run")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let idempotency_key = m
+        .get("idempotency_key")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    Ok(ExtractedMethodSchema {
+        params: out,
+        dry_run,
+        idempotency_key,
+    })
 }

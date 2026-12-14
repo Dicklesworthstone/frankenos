@@ -113,3 +113,90 @@ fn frozen_corpus_covers_both_targets_deterministically() {
         .any(|(_, t, _, _)| *t == TargetKind::HandleOps);
     assert!(has_boot && has_handle);
 }
+
+#[test]
+fn pass1_fresh_eyes_regressions_boot_info_and_handle_ops() {
+    use fos_fuzz::handle_ops::{HANDLE_OPS_VERSION, HandleOp, HandleOpStream, OpCode, RIGHTS_ALL};
+
+    // 1. Unaligned kernel_base rejected (UnalignedKernelOrBootFs).
+    let mut bcov = BootInfoCoverage::default();
+    let mut unaligned = valid_boot_info(4096);
+    unaligned.kernel_base += 128;
+    let err = parse_boot_info(&encode_boot_info(&unaligned), &mut bcov)
+        .expect_err("unaligned kernel_base must fail");
+    assert_eq!(err.code, "UnalignedKernelOrBootFs");
+
+    // 2. Overlapping kernel and bootfs rejected (KernelBootFsOverlap).
+    let mut overlapping = valid_boot_info(4096);
+    overlapping.bootfs_base = overlapping.kernel_base + 4096;
+    let err2 = parse_boot_info(&encode_boot_info(&overlapping), &mut bcov)
+        .expect_err("overlapping kernel/bootfs must fail");
+    assert_eq!(err2.code, "KernelBootFsOverlap");
+
+    // 3. Full 64-bit Spend value > u32::MAX does NOT silently truncate!
+    let mut hcov = HandleOpsCoverage::default();
+    let big_spend = HandleOpStream {
+        version: HANDLE_OPS_VERSION,
+        initial_budget: 1u64 << 33,
+        ops: vec![HandleOp {
+            opcode: OpCode::Spend,
+            slot: 0,
+            generation: 0,
+            rights: 0,
+            value: (1u64 << 32) + 5,
+        }],
+    };
+    let sum = parse_and_replay_handle_ops(&encode_handle_ops(&big_spend), &mut hcov)
+        .expect("64-bit spend within budget must succeed");
+    assert_eq!(sum.remaining_budget, (1u64 << 32) - 5);
+
+    // 4. Zero-rights Create fails closed (does NOT silently grant RIGHTS_ALL).
+    let zero_rights = HandleOpStream {
+        version: HANDLE_OPS_VERSION,
+        initial_budget: 10,
+        ops: vec![
+            HandleOp {
+                opcode: OpCode::Create,
+                slot: 0,
+                generation: 1,
+                rights: 0,
+                value: 0,
+            },
+            HandleOp {
+                opcode: OpCode::Read,
+                slot: 0,
+                generation: 1,
+                rights: 0,
+                value: 0,
+            },
+        ],
+    };
+    let err3 = parse_and_replay_handle_ops(&encode_handle_ops(&zero_rights), &mut hcov)
+        .expect_err("zero-rights handle must refuse Read");
+    assert_eq!(err3.code, "RightsEscalation");
+
+    // 5. Overwriting a live slot fails closed (SlotAlreadyLive).
+    let overwrite_live = HandleOpStream {
+        version: HANDLE_OPS_VERSION,
+        initial_budget: 10,
+        ops: vec![
+            HandleOp {
+                opcode: OpCode::Create,
+                slot: 0,
+                generation: 1,
+                rights: RIGHTS_ALL,
+                value: 0,
+            },
+            HandleOp {
+                opcode: OpCode::Create,
+                slot: 0,
+                generation: 2,
+                rights: RIGHTS_ALL,
+                value: 0,
+            },
+        ],
+    };
+    let err4 = parse_and_replay_handle_ops(&encode_handle_ops(&overwrite_live), &mut hcov)
+        .expect_err("creating on live slot must fail");
+    assert_eq!(err4.code, "SlotAlreadyLive");
+}

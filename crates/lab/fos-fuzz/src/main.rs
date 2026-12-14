@@ -29,6 +29,7 @@ fn json_escape(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
             c => out.push(c),
         }
     }
@@ -37,10 +38,36 @@ fn json_escape(s: &str) -> String {
 }
 
 fn cmd_corpus_replay(args: &[String]) -> ExitCode {
-    let skip_target = args
-        .windows(2)
-        .find(|w| w[0] == "--omit-target")
-        .map(|w| w[1].as_str());
+    let mut skip_target: Option<&str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--omit-target" => {
+                let Some(val) = args.get(i + 1).map(String::as_str) else {
+                    println!(
+                        "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":\"--omit-target requires a value\"}}"
+                    );
+                    return ExitCode::from(2);
+                };
+                if !matches!(val, "boot_info" | "handle_ops") {
+                    println!(
+                        "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":{}}}",
+                        json_escape(&format!("unknown --omit-target `{val}`"))
+                    );
+                    return ExitCode::from(2);
+                }
+                skip_target = Some(val);
+                i += 2;
+            }
+            other => {
+                println!(
+                    "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":{}}}",
+                    json_escape(&format!("unknown argument `{other}`"))
+                );
+                return ExitCode::from(2);
+            }
+        }
+    }
 
     let mut boot_cov = BootInfoCoverage::default();
     let mut handle_cov = HandleOpsCoverage::default();
@@ -291,16 +318,58 @@ fn cmd_emit_fixtures(args: &[String]) -> ExitCode {
 }
 
 fn cmd_fuzz_campaign(args: &[String]) -> ExitCode {
-    let seed = args
-        .windows(2)
-        .find(|w| w[0] == "--seed")
-        .and_then(|w| w[1].parse::<u64>().ok())
-        .unwrap_or(0x464f_5339);
-    let iterations = args
-        .windows(2)
-        .find(|w| w[0] == "--iterations")
-        .and_then(|w| w[1].parse::<usize>().ok())
-        .unwrap_or(128);
+    let mut seed = 0x464f_5339u64;
+    let mut iterations = 128usize;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--seed" => {
+                let Some(raw) = args.get(i + 1) else {
+                    println!(
+                        "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":\"--seed requires a u64 value\"}}"
+                    );
+                    return ExitCode::from(2);
+                };
+                match raw.parse::<u64>() {
+                    Ok(v) => seed = v,
+                    Err(_) => {
+                        println!(
+                            "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":{}}}",
+                            json_escape(&format!("invalid --seed `{raw}`"))
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            "--iterations" => {
+                let Some(raw) = args.get(i + 1) else {
+                    println!(
+                        "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":\"--iterations requires a positive integer\"}}"
+                    );
+                    return ExitCode::from(2);
+                };
+                match raw.parse::<usize>() {
+                    Ok(v) if v > 0 => iterations = v,
+                    _ => {
+                        println!(
+                            "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":{}}}",
+                            json_escape(&format!("invalid --iterations `{raw}` (must be >= 1)"))
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            other => {
+                println!(
+                    "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":{}}}",
+                    json_escape(&format!("unknown argument `{other}`"))
+                );
+                return ExitCode::from(2);
+            }
+        }
+    }
 
     let mut rng = DetRng::new(seed);
     let mut boot_cov = BootInfoCoverage::default();

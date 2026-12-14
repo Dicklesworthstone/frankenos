@@ -125,8 +125,14 @@ pub fn minimize_failure(target: TargetKind, original: &[u8]) -> Result<Minimizat
                 let cmd_len =
                     u32::from_le_bytes([current[60], current[61], current[62], current[63]])
                         as usize;
-                let ext_end = HEADER_FIXED_LEN + ext_count * EXTENT_LEN;
-                if cmd_len > 0 && current.len() >= ext_end + cmd_len {
+                let ext_end = ext_count
+                    .checked_mul(EXTENT_LEN)
+                    .and_then(|n| HEADER_FIXED_LEN.checked_add(n));
+                if let Some(ext_end) = ext_end
+                    && cmd_len > 0
+                    && let Some(total_needed) = ext_end.checked_add(cmd_len)
+                    && current.len() >= total_needed
+                {
                     let mut cand = current[..ext_end].to_vec();
                     cand[60..64].copy_from_slice(&0u32.to_le_bytes());
                     if let Some(cls) = classify_failure(target, &cand)
@@ -142,7 +148,13 @@ pub fn minimize_failure(target: TargetKind, original: &[u8]) -> Result<Minimizat
                     break;
                 }
                 let ext_count = u16::from_le_bytes([current[10], current[11]]) as usize;
-                if ext_count <= 1 || current.len() < HEADER_FIXED_LEN + ext_count * EXTENT_LEN {
+                let Some(min_needed) = ext_count
+                    .checked_mul(EXTENT_LEN)
+                    .and_then(|n| HEADER_FIXED_LEN.checked_add(n))
+                else {
+                    break;
+                };
+                if ext_count <= 1 || current.len() < min_needed {
                     break;
                 }
                 let mut shrank = false;
@@ -174,7 +186,13 @@ pub fn minimize_failure(target: TargetKind, original: &[u8]) -> Result<Minimizat
                     break;
                 }
                 let op_count = u16::from_le_bytes([current[10], current[11]]) as usize;
-                if op_count <= 1 || current.len() < HANDLE_HEADER_LEN + op_count * HANDLE_OP_LEN {
+                let Some(min_needed) = op_count
+                    .checked_mul(HANDLE_OP_LEN)
+                    .and_then(|n| HANDLE_HEADER_LEN.checked_add(n))
+                else {
+                    break;
+                };
+                if op_count <= 1 || current.len() < min_needed {
                     break;
                 }
                 let mut shrank = false;

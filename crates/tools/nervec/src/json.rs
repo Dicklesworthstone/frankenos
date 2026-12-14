@@ -338,31 +338,51 @@ impl<'a> Parser<'a> {
                     b'r' => out.push('\r'),
                     b't' => out.push('\t'),
                     b'u' => {
-                        if self.pos + 4 > self.bytes.len() {
-                            return Err(JsonError {
+                        let code = self.parse_hex4()?;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            // RFC 8259 UTF-16 surrogate pair: must be followed by \uDC00..\uDFFF.
+                            if self.pos + 2 > self.bytes.len()
+                                || self.bytes[self.pos] != b'\\'
+                                || self.bytes[self.pos + 1] != b'u'
+                            {
+                                return Err(JsonError {
+                                    code: "InvalidUnicodeEscape",
+                                    message: format!("unpaired high surrogate 0x{code:04x}"),
+                                    offset: self.pos,
+                                });
+                            }
+                            self.pos += 2;
+                            let low = self.parse_hex4()?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return Err(JsonError {
+                                    code: "InvalidUnicodeEscape",
+                                    message: format!(
+                                        "invalid low surrogate 0x{low:04x} after 0x{code:04x}"
+                                    ),
+                                    offset: self.pos,
+                                });
+                            }
+                            let combined = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
+                            let ch = char::from_u32(combined).ok_or(JsonError {
                                 code: "InvalidUnicodeEscape",
-                                message: "short \\u escape".to_string(),
-                                offset: self.pos,
-                            });
-                        }
-                        let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-                            .map_err(|_| JsonError {
-                                code: "InvalidUnicodeEscape",
-                                message: "non-UTF-8 \\u escape".to_string(),
+                                message: format!("invalid surrogate scalar 0x{combined:06x}"),
                                 offset: self.pos,
                             })?;
-                        let code = u32::from_str_radix(hex, 16).map_err(|_| JsonError {
-                            code: "InvalidUnicodeEscape",
-                            message: format!("invalid hex in \\u{hex}"),
-                            offset: self.pos,
-                        })?;
-                        self.pos += 4;
-                        let ch = char::from_u32(code).ok_or(JsonError {
-                            code: "InvalidUnicodeEscape",
-                            message: format!("invalid unicode scalar 0x{code:04x}"),
-                            offset: self.pos,
-                        })?;
-                        out.push(ch);
+                            out.push(ch);
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            return Err(JsonError {
+                                code: "InvalidUnicodeEscape",
+                                message: format!("unpaired low surrogate 0x{code:04x}"),
+                                offset: self.pos,
+                            });
+                        } else {
+                            let ch = char::from_u32(code).ok_or(JsonError {
+                                code: "InvalidUnicodeEscape",
+                                message: format!("invalid unicode scalar 0x{code:04x}"),
+                                offset: self.pos,
+                            })?;
+                            out.push(ch);
+                        }
                     }
                     other => {
                         return Err(JsonError {
@@ -398,6 +418,29 @@ impl<'a> Parser<'a> {
             message: "unterminated JSON string".to_string(),
             offset: start,
         })
+    }
+
+    fn parse_hex4(&mut self) -> Result<u32, JsonError> {
+        if self.pos + 4 > self.bytes.len() {
+            return Err(JsonError {
+                code: "InvalidUnicodeEscape",
+                message: "short \\u escape".to_string(),
+                offset: self.pos,
+            });
+        }
+        let hex =
+            std::str::from_utf8(&self.bytes[self.pos..self.pos + 4]).map_err(|_| JsonError {
+                code: "InvalidUnicodeEscape",
+                message: "non-UTF-8 \\u escape".to_string(),
+                offset: self.pos,
+            })?;
+        let code = u32::from_str_radix(hex, 16).map_err(|_| JsonError {
+            code: "InvalidUnicodeEscape",
+            message: format!("invalid hex in \\u{hex}"),
+            offset: self.pos,
+        })?;
+        self.pos += 4;
+        Ok(code)
     }
 
     fn parse_array(&mut self, depth: usize) -> Result<JsonValue, JsonError> {

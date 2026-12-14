@@ -160,15 +160,42 @@ fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
                 if c == b'\n' {
                     break;
                 }
-                if c == b'\\' && i + 1 < bytes.len() {
+                if c == b'\\' {
+                    if i + 1 >= bytes.len() {
+                        break;
+                    }
                     i += 1;
                     col += 1;
-                    val.push(bytes[i] as char);
+                    let esc = match bytes[i] {
+                        b'"' => '"',
+                        b'\\' => '\\',
+                        b'n' => '\n',
+                        b'r' => '\r',
+                        b't' => '\t',
+                        other => {
+                            return Err(Diagnostic {
+                                code: "InvalidStringEscape",
+                                span: Span { line, col },
+                                method: None,
+                                message: format!("unknown string escape \\{}", other as char),
+                            });
+                        }
+                    };
+                    val.push(esc);
                     i += 1;
                     col += 1;
                 } else {
-                    val.push(c as char);
-                    i += 1;
+                    let s = std::str::from_utf8(&bytes[i..]).map_err(|_| Diagnostic {
+                        code: "InvalidUtf8",
+                        span: Span { line, col },
+                        method: None,
+                        message: "invalid UTF-8 inside string literal".to_string(),
+                    })?;
+                    let Some(ch) = s.chars().next() else {
+                        break;
+                    };
+                    val.push(ch);
+                    i += ch.len_utf8();
                     col += 1;
                 }
             }
@@ -639,12 +666,21 @@ impl Parser {
         let major = match maj_tok.kind {
             TokKind::Number(n) => {
                 self.pos += 1;
-                n.parse::<u32>().map_err(|_| Diagnostic {
+                let parsed = n.parse::<u32>().map_err(|_| Diagnostic {
                     code: "InvalidMajorVersion",
                     span: maj_tok.span,
                     method: None,
                     message: format!("invalid major version `{n}`"),
-                })?
+                })?;
+                if parsed == 0 {
+                    return Err(Diagnostic {
+                        code: "InvalidMajorVersion",
+                        span: maj_tok.span,
+                        method: None,
+                        message: "interface major version must be >= 1".to_string(),
+                    });
+                }
+                parsed
             }
             _ => {
                 return Err(Diagnostic {
@@ -746,6 +782,17 @@ pub fn validate_interface(iface: &InterfaceDef) -> Vec<Diagnostic> {
                 message: format!("enum `{}` must declare at least one variant", e.name),
             });
         }
+        let mut seen_variants = BTreeSet::new();
+        for v in &e.variants {
+            if !seen_variants.insert(v.as_str()) {
+                diags.push(Diagnostic {
+                    code: "DuplicateEnumVariant",
+                    span: e.span,
+                    method: None,
+                    message: format!("duplicate variant `{v}` in enum `{}`", e.name),
+                });
+            }
+        }
         if e.is_open {
             match &e.unknown_fallback {
                 None => diags.push(Diagnostic {
@@ -836,7 +883,16 @@ pub fn validate_interface(iface: &InterfaceDef) -> Vec<Diagnostic> {
     }
 
     for err in &iface.errors {
+        let mut seen = BTreeSet::new();
         for f in &err.fields {
+            if !seen.insert(&f.name) {
+                diags.push(Diagnostic {
+                    code: "DuplicateErrorField",
+                    span: f.span,
+                    method: None,
+                    message: format!("duplicate field `{}` in error `{}`", f.name, err.name),
+                });
+            }
             check_type(&f.ty, f.span, None, &mut diags);
         }
     }

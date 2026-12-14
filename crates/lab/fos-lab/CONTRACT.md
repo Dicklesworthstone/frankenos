@@ -7,6 +7,15 @@ Replay checks the choices against their seed before dispatch, then compares each
 observed tick, runnable mask and boundary through the end of the input. This is
 cooperative Simulated evidence only.
 
+Run `fos-lab mmu | spark-replay mmu` with the same tree label. In `mmu-v1`,
+seeds 0 and 2 choose opposite shootdown orders. CPU 1 buffers a write and
+defers its interrupt. CPU 2 parks until publication. Four ten-turn runs
+pair each order with an omitted fence. Replay must catch both stale reads
+and the stale drain when the writer acknowledges last. The good runs require
+the old store to reach the old generation before reuse. The checker models
+single-owner frames and refuses overlapping claims. It gives no hardware
+or instruction-cache evidence.
+
 Run `fos-lab copy | spark-replay copy` with the same tree label. The
 `copy-v1` profile schedules the hostile length write on a second virtual
 CPU. Of eight placements only `DoubleFetch` seed 10 may exceed the limit.

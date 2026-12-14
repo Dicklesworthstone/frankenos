@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 pub const HANDLE_OPS_MAGIC: [u8; 8] = *b"FOSHOPS1";
 pub const HANDLE_OPS_VERSION: u16 = 1;
 pub const HANDLE_HEADER_LEN: usize = 20;
-pub const HANDLE_OP_LEN: usize = 24;
+pub const HANDLE_OP_LEN: usize = 28;
 pub const MAX_OPS: usize = 256;
 pub const HANDLE_OPS_BRANCH_TOTAL: u32 = 12;
 
@@ -112,7 +112,7 @@ pub fn encode_handle_ops(stream: &HandleOpStream) -> Vec<u8> {
         out.extend_from_slice(&op.slot.to_le_bytes());
         out.extend_from_slice(&op.rights.to_le_bytes());
         out.extend_from_slice(&op.generation.to_le_bytes());
-        out.extend_from_slice(&(op.value as u32).to_le_bytes());
+        out.extend_from_slice(&op.value.to_le_bytes());
     }
     out
 }
@@ -220,7 +220,7 @@ pub fn parse_and_replay_handle_ops(
         let slot = read_u32(bytes, off + 4).unwrap_or(0);
         let rights = read_u32(bytes, off + 8).unwrap_or(0);
         let generation = read_u64(bytes, off + 12).unwrap_or(0);
-        let value = u64::from(read_u32(bytes, off + 20).unwrap_or(0));
+        let value = read_u64(bytes, off + 20).unwrap_or(0);
 
         if rights & !RIGHTS_ALL != 0 {
             cov.hit(5);
@@ -234,14 +234,26 @@ pub fn parse_and_replay_handle_ops(
 
         match opcode {
             OpCode::Create => {
+                if let Some(existing) = slots.get(&slot)
+                    && existing.live
+                {
+                    cov.hit(7);
+                    return Err(HandleOpFailure {
+                        code: "SlotAlreadyLive",
+                        step_index: idx,
+                        semantic_witness: format!("slot={slot}:already-live"),
+                        message: format!("create attempted to overwrite live slot {slot}"),
+                    });
+                }
                 cov.hit(6);
                 let next_gen = high_gen.get(&slot).copied().unwrap_or(0) + 1;
                 high_gen.insert(slot, next_gen);
+                // Fail closed: preserve exact requested rights (never silently upgrade 0 to RIGHTS_ALL).
                 slots.insert(
                     slot,
                     SlotEntry {
                         generation: next_gen,
-                        rights: if rights == 0 { RIGHTS_ALL } else { rights },
+                        rights,
                         revoked: false,
                         live: true,
                     },
@@ -293,7 +305,28 @@ pub fn parse_and_replay_handle_ops(
                         message: format!("duplicate attempted rights escalation on slot {slot}"),
                     });
                 }
-                let target_slot = value as u32;
+                let Ok(target_slot) = u32::try_from(value) else {
+                    cov.hit(5);
+                    return Err(HandleOpFailure {
+                        code: "InvalidTargetSlot",
+                        step_index: idx,
+                        semantic_witness: format!("target_slot={value}"),
+                        message: format!("duplicate target slot {value} exceeds u32::MAX"),
+                    });
+                };
+                if let Some(existing) = slots.get(&target_slot)
+                    && existing.live
+                {
+                    cov.hit(7);
+                    return Err(HandleOpFailure {
+                        code: "SlotAlreadyLive",
+                        step_index: idx,
+                        semantic_witness: format!("slot={target_slot}:already-live"),
+                        message: format!(
+                            "duplicate attempted to overwrite live target slot {target_slot}"
+                        ),
+                    });
+                }
                 let next_gen = high_gen.get(&target_slot).copied().unwrap_or(0) + 1;
                 high_gen.insert(target_slot, next_gen);
                 slots.insert(

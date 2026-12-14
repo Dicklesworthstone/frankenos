@@ -1,0 +1,184 @@
+//! LAB.03 G0 unit tests covering fos-8x4 and fos-f7f.
+#![forbid(unsafe_code)]
+
+use fos_simdev::clock::{EntropyTape, VirtualClock, VirtualIrqController};
+use fos_simdev::faults::{
+    CompletionSide, FAULT_RESPONSE_TABLE, FaultClass, FaultPlan, FaultRule, execute_boot_plan,
+};
+
+#[test]
+fn fos_8x4_simultaneous_timers_delayed_irq_and_entropy_exhaustion() {
+    let mut clock = VirtualClock::new();
+    // Insert out of timer_id order; simultaneous expiry at tick 10 must fire id 1 then id 2.
+    clock.schedule_timer(2, 10, 0x22);
+    clock.schedule_timer(1, 10, 0x21);
+    let fired = clock.advance_to(10).expect("advance to 10");
+    assert_eq!(fired.len(), 2);
+    assert_eq!(fired[0].timer_id, 1);
+    assert_eq!(fired[1].timer_id, 2);
+    assert_eq!(clock.advance_to(9), Err("BackwardsClockTick"));
+
+    // Delayed & masked IRQ ordering.
+    let mut irqc = VirtualIrqController::new();
+    irqc.enqueue(5, 0x30, 4, false);
+    irqc.enqueue(5, 0x31, 8, false);
+    irqc.set_mask_floor(6);
+    let first = irqc.poll_deliverable(5);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].vector, 0x31);
+    assert_eq!(irqc.deferred_count(), 1);
+    irqc.set_mask_floor(0);
+    let second = irqc.poll_deliverable(5);
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].vector, 0x30);
+
+    // Exhaust scenario entropy tape during scheduled IRQ -> deterministic refusal, zero host RNG.
+    let mut tape = EntropyTape::new(vec![0xaa, 0xbb, 0xcc, 0xdd]);
+    let mut ok_buf = [0u8; 4];
+    tape.fill(&mut ok_buf, 5, Some(0x30))
+        .expect("4 bytes available");
+    assert_eq!(ok_buf, [0xaa, 0xbb, 0xcc, 0xdd]);
+    let mut next_buf = [0u8; 4];
+    let refusal = tape
+        .fill(&mut next_buf, 5, Some(0x30))
+        .expect_err("exhausted tape must refuse");
+    assert_eq!(refusal.code, "EntropyExhausted");
+    assert_eq!(refusal.remaining, 0);
+    assert_eq!(refusal.irq_vector, Some(0x30));
+}
+
+#[test]
+fn fos_f7f_fault_table_and_saved_fault_plan_boot_replay() {
+    let pre_count = FAULT_RESPONSE_TABLE
+        .iter()
+        .filter(|r| r.side == CompletionSide::PreCompletion)
+        .count();
+    let post_count = FAULT_RESPONSE_TABLE
+        .iter()
+        .filter(|r| r.side == CompletionSide::PostCompletion)
+        .count();
+    assert!(pre_count >= 4 && post_count >= 4);
+
+    let plan = FaultPlan {
+        schema: 1,
+        seed: 42,
+        entropy_hex: "00112233445566778899aabbccddeeff".to_string(),
+        deadline_tick: 20,
+        rules: vec![FaultRule {
+            device: "boot-block".to_string(),
+            request_id: 1,
+            class: FaultClass::LostCompletion,
+            side: CompletionSide::PreCompletion,
+            delay_ticks: 0,
+        }],
+    };
+    let rep1 = execute_boot_plan(&plan).expect("execute drop plan");
+    assert_eq!(rep1.status, "faulted");
+    assert_eq!(rep1.missing_completions, vec![1]);
+
+    // Round-trip fault plan through canonical text and replay -> bit-for-bit identical trace!
+    let serialized = plan.to_canonical_text();
+    let reloaded = FaultPlan::from_canonical_text(&serialized).expect("reload plan");
+    assert_eq!(reloaded, plan);
+    let rep2 = execute_boot_plan(&reloaded).expect("replay reloaded plan");
+    assert_eq!(rep1.trace_sha256, rep2.trace_sha256);
+    assert_eq!(rep1.events, rep2.events);
+}
+
+#[test]
+fn pass1_event_driven_ticks_short_deadline_and_post_completion_faults() {
+    // 1. DelayedIrq (+5 ticks) MUST deliver at exact tick 13 (not wait for deadline tick 20)!
+    let delayed_plan = FaultPlan {
+        schema: 1,
+        seed: 7,
+        entropy_hex: "00112233445566778899aabbccddeeff".to_string(),
+        deadline_tick: 20,
+        rules: vec![FaultRule {
+            device: "boot-block".to_string(),
+            request_id: 1,
+            class: FaultClass::DelayedIrq,
+            side: CompletionSide::PostCompletion,
+            delay_ticks: 5,
+        }],
+    };
+    let rep_del = execute_boot_plan(&delayed_plan).expect("delayed plan");
+    assert_eq!(rep_del.status, "passed");
+    assert!(
+        rep_del
+            .events
+            .iter()
+            .any(|e| e == "t=13:dev=boot-block:complete:req=1"),
+        "expected completion at exact tick 13, got {:?}",
+        rep_del.events
+    );
+
+    // 2. Short deadline_tick = 7 MUST NOT step past deadline to tick 8!
+    let short_plan = FaultPlan {
+        schema: 1,
+        seed: 7,
+        entropy_hex: "00112233445566778899aabbccddeeff".to_string(),
+        deadline_tick: 7,
+        rules: Vec::new(),
+    };
+    let rep_short = execute_boot_plan(&short_plan).expect("short deadline plan");
+    assert_eq!(rep_short.status, "faulted");
+    assert_eq!(rep_short.missing_completions, vec![1]);
+    assert!(
+        !rep_short.events.iter().any(|e| e.starts_with("t=8:")),
+        "simulation stepped past deadline_tick=7: {:?}",
+        rep_short.events
+    );
+
+    // 3. Post-completion TornWrite actually faults with IntegrityMismatch after completion!
+    let torn_plan = FaultPlan {
+        schema: 1,
+        seed: 7,
+        entropy_hex: "00112233445566778899aabbccddeeff".to_string(),
+        deadline_tick: 20,
+        rules: vec![FaultRule {
+            device: "boot-block".to_string(),
+            request_id: 1,
+            class: FaultClass::TornWrite,
+            side: CompletionSide::PostCompletion,
+            delay_ticks: 0,
+        }],
+    };
+    let rep_torn = execute_boot_plan(&torn_plan).expect("torn write plan");
+    assert_eq!(rep_torn.status, "faulted");
+    assert!(rep_torn.missing_completions.is_empty());
+    assert!(
+        rep_torn
+            .earliest_fault
+            .as_deref()
+            .is_some_and(|f| f.starts_with("IntegrityMismatch:")),
+        "expected IntegrityMismatch, got {:?}",
+        rep_torn.earliest_fault
+    );
+
+    // 4. DeviceDisappeared faults with DeviceGone (not generic MissingCompletion).
+    let gone_plan = FaultPlan {
+        schema: 1,
+        seed: 7,
+        entropy_hex: "00112233445566778899aabbccddeeff".to_string(),
+        deadline_tick: 20,
+        rules: vec![FaultRule {
+            device: "boot-block".to_string(),
+            request_id: 1,
+            class: FaultClass::DeviceDisappeared,
+            side: CompletionSide::PreCompletion,
+            delay_ticks: 0,
+        }],
+    };
+    let rep_gone = execute_boot_plan(&gone_plan).expect("device gone plan");
+    assert_eq!(rep_gone.status, "faulted");
+    assert!(
+        rep_gone
+            .earliest_fault
+            .as_deref()
+            .is_some_and(|f| f.starts_with("DeviceGone:"))
+    );
+
+    // 5. Duplicate header key rejected on parse.
+    let dup = "schema=1\nschema=1\nseed=1\nentropy_hex=aa\ndeadline_tick=10\n";
+    assert!(FaultPlan::from_canonical_text(dup).is_err());
+}

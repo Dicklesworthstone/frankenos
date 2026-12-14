@@ -163,6 +163,36 @@ class Gov03UnitTests(unittest.TestCase):
         self.assertNotIn("MultipleAsupersyncLines", codes_r)
         self.assertNotIn("AsupersyncVersionMismatch", codes_r)
 
+    def test_pass1_fresh_eyes_hardening(self) -> None:
+        lock_data = tomllib.loads(LOCK_FILE.read_text(encoding="utf-8"))
+        plan_text = PLAN_FILE.read_text(encoding="utf-8")
+
+        # 1. Empty image profile cannot pass vacuously.
+        empty_errs = cc.check_image_convergence(
+            {"image": "empty", "asupersync_entries": [], "raptorq_entries": []},
+            lock_data,
+        )
+        self.assertEqual(
+            {e["code"] for e in empty_errs},
+            {"EmptyAsupersyncEntries", "EmptyRaptorqEntries"},
+        )
+
+        # 2. Mismatched id vs instance in C census probe is caught.
+        c_errs = cc.check_c_census_probe(
+            {"instances": [{"id": "C-16", "instance": "librogue_c", "surface": "confined-zone"}]},
+            lock_data,
+        )
+        self.assertEqual([e["code"] for e in c_errs], ["CCensusInstanceMismatch"])
+
+        # 3. Dangling open_ucrs and bool plan_row rejected.
+        mut_lock = tomllib.loads(LOCK_FILE.read_text(encoding="utf-8"))
+        mut_lock["project"][0]["open_ucrs"] = ["UCR-999"]
+        mut_lock["project"][0]["plan_row"] = True
+        lock_errs, _ = cc.validate_lock_and_plan(mut_lock, plan_text)
+        codes = {e["code"] for e in lock_errs}
+        self.assertIn("UnknownProjectUcr", codes)
+        self.assertIn("InvalidPlanRow", codes)
+
 
 # ---------------------------------------------------------------------------
 # E2E harness helpers

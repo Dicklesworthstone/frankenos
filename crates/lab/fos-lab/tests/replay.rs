@@ -18,6 +18,100 @@ fn replay_at(tree: &str, args: &[&str], record: &[u8]) -> std::process::Output {
     child.wait_with_output().unwrap()
 }
 
+fn mmu_replay_binds_irq_order_frame_reuse_and_first_stale_access() {
+    let tree = "0123456789abcdef0123456789abcdef01234567";
+    let capture = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_fos-lab"))
+            .env("FOS_SOURCE_TREE", tree)
+            .arg("mmu")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let trace = capture();
+    assert_eq!(trace, capture());
+    assert!(trace.starts_with(&format!(
+        "mmu-v1 Simulated tree={tree} asid=3 page=6 frame=7 offset=3\n"
+    )));
+    assert!(trace.ends_with("end cases=4 turns=40\n"));
+    let cases: Vec<_> = trace.split("\ncase=").skip(1).collect();
+    assert_eq!(cases.len(), 4);
+    for (block, (seed, order, last, mutant)) in cases.iter().zip([
+        (0, "0101210002", 0, false),
+        (0, "0101210002", 0, true),
+        (2, "0101200102", 1, false),
+        (2, "0101200102", 1, true),
+    ]) {
+        assert!(block.starts_with(&format!(
+            "shootdown seed={seed} mutant={mutant} schedule={order}\n"
+        )));
+        assert_eq!(block.matches("\nstep=").count(), 10);
+        assert!(block.contains("access=3 cpu=1 deferred=(false, [5])"));
+        assert!(block.contains("access=4 cpu=2 park=Err(ParkedOnInvalidDescriptor"));
+        assert!(block.contains("access=9 cpu=2 retry=(0, Ok(0), Err(PermissionFault"));
+        assert_eq!(block.matches("stale-read=").count(), usize::from(mutant));
+        assert_eq!(
+            block.matches("stale-drain=").count(),
+            usize::from(mutant && last == 1)
+        );
+        if mutant {
+            assert!(block.contains(&format!(
+                "access=6 cpu=0 unfenced=Ok(2)\naccess=7 cpu={last} stale-read=Err(StaleTranslationAccess"
+            )));
+            assert!(block.contains("frame: PhysFrame(7), cached_gen: 1, live_gen: 2"));
+            assert!(block.contains("access=8 cpu=0 publish=Err(UnknownShootdown(1))"));
+        } else {
+            assert!(block.contains(&format!("ticket_id: 1, unacked_cores: [{last}]")));
+            assert!(
+                block
+                    .contains("access=8 cpu=0 drained=(Some(91), 0)\naccess=8 cpu=0 publish=Ok(2)")
+            );
+        }
+    }
+    let replay = replay_at(tree, &["mmu"], trace.as_bytes());
+    assert!(replay.status.success(), "{:?}", replay.stderr);
+    assert_eq!(
+        replay.stdout,
+        b"Simulated campaign replayed byte for byte\n"
+    );
+    let lines: Vec<_> = trace.split_inclusive('\n').collect();
+    let reject = |candidate: String, line: usize| {
+        let output = replay_at(tree, &["mmu"], candidate.as_bytes());
+        assert!(!output.status.success() && output.stdout.is_empty());
+        let diagnostic = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            diagnostic.contains(&format!("diverged at line {line}\""))
+                || diagnostic.contains(&format!("diverged at line {line} decision ")),
+            "{diagnostic}"
+        );
+    };
+    for (before, after) in [
+        (tree, "unbound"),
+        ("seed=0", "seed=2"),
+        ("0101210002", "0101200102"),
+        ("deferred=(false", "deferred=(true"),
+        ("unacked_cores: [0]", "unacked_cores: []"),
+        ("cached_gen: 1", "cached_gen: 2"),
+        ("stale-drain", "drain"),
+        ("publish=Ok(2)", "publish=Ok(1)"),
+    ] {
+        let first = lines.iter().position(|s| s.contains(before)).unwrap();
+        reject(trace.replacen(before, after, 1), first + 1);
+    }
+    let i = lines.iter().position(|s| s.contains("stale-read")).unwrap();
+    let mut changed = lines.clone();
+    changed.swap(i, i + 1);
+    reject(changed.concat(), i + 1);
+    let mut changed = lines.clone();
+    changed.insert(i, lines[i]);
+    reject(changed.concat(), i + 2);
+    reject(trace.replacen(lines[i], "", 1), i + 1);
+    reject(lines[..lines.len() - 1].concat(), lines.len());
+    reject(format!("{trace}extra\n"), lines.len() + 1);
+    assert!(!replay_at(tree, &["cpu"], trace.as_bytes()).status.success());
+}
+
 fn copy_replay_checks_access_history_and_the_minimal_witness() {
     let record = || {
         let output = Command::new(env!("CARGO_BIN_EXE_fos-lab"))
@@ -1008,4 +1102,5 @@ fn pipe_real_driver_output_into_a_separate_replayer() {
     );
     unified_replay_binds_the_tied_wakes_and_the_actual_storage_result();
     copy_replay_checks_access_history_and_the_minimal_witness();
+    mmu_replay_binds_irq_order_frame_reuse_and_first_stale_access();
 }

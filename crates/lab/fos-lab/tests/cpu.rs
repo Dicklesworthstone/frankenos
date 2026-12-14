@@ -438,8 +438,141 @@ fn unified_foreign_thread_cannot_suspend_a_borrowed_cpu() {
     }
 }
 
+fn check_shootdown_authority() {
+    use fos_lab::cpu::mmu::{Asid, MmuError, MmuModel, Perms, PhysFrame, VirtPage};
+    let (a, b, p, f, g) = (Asid(3), Asid(4), VirtPage(6), PhysFrame(7), PhysFrame(8));
+    let make = || {
+        let mut m = MmuModel::new(3);
+        m.map_initial(a, p, f, Perms::RW).unwrap();
+        m
+    };
+    let mut m = make();
+    m.write_user(1, a, p, 3, 91).unwrap();
+    m.read_user(2, a, p, 3).unwrap();
+    let t = m.bbm_begin(a, p, &[0, 0]).unwrap();
+    m.ack_shootdown(0, t).unwrap();
+    let omitted = m.bbm_publish_replacement(t, g, Perms::RO);
+
+    let mut m = make();
+    let t = m.bbm_begin(a, p, &[0]).unwrap();
+    m.ack_shootdown(0, t).unwrap();
+    m.bbm_publish_replacement(t, g, Perms::RW).unwrap();
+    m.write_user(0, a, p, 3, 31).unwrap();
+    let late_ack = m.ack_shootdown(0, t);
+    let pending = m.pending_stores(0);
+    let next = m.bbm_begin(a, p, &[0]).unwrap();
+    let _ = m.read_user(2, a, p, 3);
+    let stale_publish = m.bbm_publish_replacement(t, f, Perms::RW);
+    let parked = m.parked_faults(2).to_vec();
+
+    let mut other = make();
+    other.write_user(0, a, p, 3, 42).unwrap();
+    other.drain_store_buffer(0).unwrap();
+    let remap = other.map_initial(a, p, g, Perms::RO);
+    let theft = other.map_initial(b, p, f, Perms::RW);
+    let mut racing = make();
+    racing.map_initial(b, p, g, Perms::RW).unwrap();
+    let first = racing.bbm_begin(a, p, &[0]).unwrap();
+    racing.write_user(1, b, p, 0, 17).unwrap();
+    let foreign = racing.ack_shootdown(1, first);
+    racing.ack_shootdown(0, first).unwrap();
+    racing.write_user(0, b, p, 1, 23).unwrap();
+    let duplicate = racing.ack_shootdown(0, first);
+    let second = racing.bbm_begin(b, p, &[]).unwrap();
+    let active_page = racing.map_initial(a, p, PhysFrame(9), Perms::RO);
+    let active_frame = racing.map_initial(Asid(5), p, f, Perms::RW);
+    let contested = racing.bbm_publish_replacement(first, g, Perms::RO);
+    assert_eq!(
+        (
+            omitted,
+            late_ack,
+            pending,
+            stale_publish,
+            parked,
+            remap.is_err(),
+            theft.is_err(),
+            other.read_phys(f, 3)
+        ),
+        (
+            Err(MmuError::PrematurePublication {
+                ticket_id: 1,
+                unacked_cores: vec![1, 2]
+            }),
+            Err(MmuError::UnknownShootdown(t)),
+            1,
+            Err(MmuError::UnknownShootdown(t)),
+            vec![(a, p)],
+            true,
+            true,
+            Some(42)
+        )
+    );
+    for result in [foreign, duplicate] {
+        assert!(result.is_err());
+    }
+    assert_eq!((racing.pending_stores(0), racing.pending_stores(1)), (1, 1));
+    assert!(active_page.is_err() && active_frame.is_err() && contested.is_err());
+    // Rejections must not spend a ticket or a generation.
+    assert_eq!(racing.bbm_publish_replacement(first, f, Perms::RO), Ok(3));
+    racing.ack_shootdown(1, second).unwrap();
+    racing.ack_shootdown(0, second).unwrap();
+    assert_eq!(
+        (racing.read_phys(g, 0), racing.read_phys(g, 1)),
+        (Some(17), Some(23))
+    );
+    assert!(
+        racing
+            .bbm_publish_replacement(second, f, Perms::RW)
+            .is_err()
+    );
+    assert_eq!(racing.bbm_publish_replacement(second, g, Perms::RO), Ok(4));
+    assert_eq!(racing.read_user(2, b, p, 0), Ok(0));
+    m.ack_shootdown(0, next).unwrap();
+    assert_eq!(m.read_phys(g, 3), Some(31));
+    m.bbm_publish_replacement(next, f, Perms::RO).unwrap();
+    assert_eq!(m.read_user(2, a, p, 3), Ok(0));
+
+    // A fault late in the buffer must leave the entire acknowledgement
+    // uncommitted, even when the first store still belongs to a live frame.
+    let mut mixed = make();
+    let generation = mixed.map_initial(b, p, g, Perms::RW).unwrap();
+    mixed.write_user(1, a, p, 0, 17).unwrap();
+    mixed.write_user(1, b, p, 1, 23).unwrap();
+    let retiring = mixed.bbm_begin(b, p, &[1]).unwrap();
+    let reused = mixed
+        .premature_publish_mutant(retiring, g, Perms::RO)
+        .unwrap();
+    let valid = mixed.bbm_begin(a, p, &[1]).unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            mixed.ack_shootdown(1, valid),
+            Err(MmuError::StaleTranslationAccess {
+                core: 1,
+                asid: b,
+                page: p,
+                frame: g,
+                cached_gen: generation,
+                live_gen: reused,
+            })
+        );
+        assert_eq!(
+            (mixed.pending_stores(1), mixed.read_phys(f, 0)),
+            (2, Some(0))
+        );
+        assert_eq!(mixed.read_user(1, a, p, 0), Ok(17));
+        assert_eq!(
+            mixed.bbm_publish_replacement(valid, f, Perms::RO),
+            Err(MmuError::PrematurePublication {
+                ticket_id: valid,
+                unacked_cores: vec![1]
+            })
+        );
+    }
+}
+
 #[test]
 fn mmu_break_before_make_fences_stale_tlb_and_parks_competing_fault() {
+    check_shootdown_authority();
     use fos_lab::cpu::mmu::{
         Asid, MAX_STORE_BUFFER, MmuError, MmuModel, Perms, PhysFrame, VirtPage,
     };
@@ -554,8 +687,28 @@ fn mmu_premature_publication_mutant_catches_stale_translation_at_access() {
         "expected immediate stale-translation detection on access, got {access_err:?}"
     );
 
+    // Reclaim the retired frame in a different address space. A current
+    // translation must not forward the previous owner's buffered byte.
+    let next = Asid(8);
+    let live_gen = mmu.map_initial(next, page, old_frame, Perms::RW).unwrap();
+    assert_eq!(
+        mmu.read_user(1, next, page, 3),
+        Err(MmuError::StaleTranslationAccess {
+            core: 1,
+            asid,
+            page,
+            frame: old_frame,
+            cached_gen: g1,
+            live_gen,
+        })
+    );
+    assert_eq!(mmu.read_user(0, next, page, 3), Ok(0));
+
     // Draining core 1's pre-existing buffered write against the reassigned frame also faults immediately.
     let drain_err = mmu.drain_one_store(1).unwrap_err();
+    assert_eq!(mmu.read_phys(old_frame, 3), Some(0));
+    assert_eq!(mmu.pending_stores(1), 1);
+    assert_eq!(mmu.drain_one_store(1), Err(drain_err.clone()));
     assert!(
         matches!(
             drain_err,

@@ -206,22 +206,63 @@ pub fn parse_boot_info(
         .and_then(|s| s.try_into().ok())
         .unwrap_or([0u8; 32]);
 
-    if kernel_size == 0 || kernel_base.checked_add(kernel_size).is_none() {
+    let Some(kernel_end) = kernel_base.checked_add(kernel_size) else {
         cov.hit(7);
         return Err(BootInfoFailure {
             code: "ExtentOverflow",
             byte_offset: 16,
             semantic_witness: format!("kernel:{kernel_base:#x}+{kernel_size:#x}"),
-            message: "kernel image range overflows u64 address space or is empty".to_string(),
+            message: "kernel image range overflows u64 address space".to_string(),
+        });
+    };
+    if kernel_size == 0 {
+        cov.hit(7);
+        return Err(BootInfoFailure {
+            code: "ExtentOverflow",
+            byte_offset: 16,
+            semantic_witness: format!("kernel:{kernel_base:#x}+0x0"),
+            message: "kernel image range is empty".to_string(),
         });
     }
-    if bootfs_size == 0 || bootfs_base.checked_add(bootfs_size).is_none() {
+    let Some(bootfs_end) = bootfs_base.checked_add(bootfs_size) else {
         cov.hit(7);
         return Err(BootInfoFailure {
             code: "ExtentOverflow",
             byte_offset: 32,
             semantic_witness: format!("bootfs:{bootfs_base:#x}+{bootfs_size:#x}"),
-            message: "bootfs range overflows u64 address space or is empty".to_string(),
+            message: "bootfs range overflows u64 address space".to_string(),
+        });
+    };
+    if bootfs_size == 0 {
+        cov.hit(7);
+        return Err(BootInfoFailure {
+            code: "ExtentOverflow",
+            byte_offset: 32,
+            semantic_witness: format!("bootfs:{bootfs_base:#x}+0x0"),
+            message: "bootfs range is empty".to_string(),
+        });
+    }
+    let g = u64::from(granule);
+    if !kernel_base.is_multiple_of(g)
+        || !kernel_size.is_multiple_of(g)
+        || !bootfs_base.is_multiple_of(g)
+        || !bootfs_size.is_multiple_of(g)
+    {
+        cov.hit(9);
+        return Err(BootInfoFailure {
+            code: "UnalignedKernelOrBootFs",
+            byte_offset: 16,
+            semantic_witness: format!("unaligned-kb:g={granule}"),
+            message: format!("kernel or bootfs range is not aligned to granule {granule}"),
+        });
+    }
+    if kernel_base < bootfs_end && bootfs_base < kernel_end {
+        cov.hit(10);
+        return Err(BootInfoFailure {
+            code: "KernelBootFsOverlap",
+            byte_offset: 16,
+            semantic_witness: format!("kb-overlap:{kernel_base:#x}..{kernel_end:#x}"),
+            message: "kernel image and bootfs physical ranges overlap".to_string(),
         });
     }
     if cmdline_len > MAX_CMDLINE_LEN {

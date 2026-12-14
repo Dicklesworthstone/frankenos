@@ -47,7 +47,7 @@ pub fn check_evolution(old: &InterfaceDef, new: &InterfaceDef) -> Vec<BreakingCh
                     new_r.fields.iter().map(|f| (f.name.as_str(), f)).collect();
                 let old_field_names: BTreeMap<&str, _> =
                     old_r.fields.iter().map(|f| (f.name.as_str(), f)).collect();
-                for of in &old_r.fields {
+                for (idx, of) in old_r.fields.iter().enumerate() {
                     match new_fields.get(of.name.as_str()) {
                         None => findings.push(BreakingChange {
                             code: "RemovedRecordField",
@@ -55,6 +55,21 @@ pub fn check_evolution(old: &InterfaceDef, new: &InterfaceDef) -> Vec<BreakingCh
                             message: format!("field `{}.{}` removed", old_r.name, of.name),
                         }),
                         Some(nf) => {
+                            let new_pos = new_r
+                                .fields
+                                .iter()
+                                .position(|f| f.name == of.name)
+                                .unwrap_or(idx);
+                            if new_pos != idx {
+                                findings.push(BreakingChange {
+                                    code: "ReorderedRecordFields",
+                                    subject: format!("{}.{}", old_r.name, of.name),
+                                    message: format!(
+                                        "field `{}.{}` moved from index {idx} to {new_pos} (Appendix D freezes field order)",
+                                        old_r.name, of.name
+                                    ),
+                                });
+                            }
                             if of.ty.canonical_name() != nf.ty.canonical_name() {
                                 findings.push(BreakingChange {
                                     code: "ChangedFieldType",
@@ -97,6 +112,29 @@ pub fn check_evolution(old: &InterfaceDef, new: &InterfaceDef) -> Vec<BreakingCh
                 message: format!("enum `{}` removed within same major version", old_e.name),
             }),
             Some(new_e) => {
+                if old_e.is_open && !new_e.is_open {
+                    findings.push(BreakingChange {
+                        code: "OpenedToClosedEnum",
+                        subject: old_e.name.clone(),
+                        message: format!(
+                            "open enum `{}` cannot become closed within same major version",
+                            old_e.name
+                        ),
+                    });
+                }
+                if old_e.is_open
+                    && new_e.is_open
+                    && old_e.unknown_fallback != new_e.unknown_fallback
+                {
+                    findings.push(BreakingChange {
+                        code: "ChangedUnknownFallback",
+                        subject: old_e.name.clone(),
+                        message: format!(
+                            "open enum `{}` changed unknown_fallback from {:?} to {:?}",
+                            old_e.name, old_e.unknown_fallback, new_e.unknown_fallback
+                        ),
+                    });
+                }
                 for v in &old_e.variants {
                     if !new_e.variants.contains(v) {
                         findings.push(BreakingChange {
@@ -114,6 +152,76 @@ pub fn check_evolution(old: &InterfaceDef, new: &InterfaceDef) -> Vec<BreakingCh
                             message: format!(
                                 "cannot add variant `{}::{v}` to closed enum without open+unknown_fallback (§23.2)",
                                 new_e.name
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Check error definitions: cannot remove error, change error class, or break error fields.
+    let new_errors: BTreeMap<&str, _> = new.errors.iter().map(|e| (e.name.as_str(), e)).collect();
+    for old_err in &old.errors {
+        match new_errors.get(old_err.name.as_str()) {
+            None => findings.push(BreakingChange {
+                code: "RemovedErrorDef",
+                subject: old_err.name.clone(),
+                message: format!("error `{}` removed within same major version", old_err.name),
+            }),
+            Some(new_err) => {
+                if old_err.class != new_err.class {
+                    findings.push(BreakingChange {
+                        code: "ChangedErrorClass",
+                        subject: old_err.name.clone(),
+                        message: format!(
+                            "error `{}` changed class from `{}` to `{}`",
+                            old_err.name, old_err.class, new_err.class
+                        ),
+                    });
+                }
+                let new_fields: BTreeMap<&str, _> = new_err
+                    .fields
+                    .iter()
+                    .map(|f| (f.name.as_str(), f))
+                    .collect();
+                let old_fields: BTreeMap<&str, _> = old_err
+                    .fields
+                    .iter()
+                    .map(|f| (f.name.as_str(), f))
+                    .collect();
+                for of in &old_err.fields {
+                    match new_fields.get(of.name.as_str()) {
+                        None => findings.push(BreakingChange {
+                            code: "RemovedErrorField",
+                            subject: format!("{}.{}", old_err.name, of.name),
+                            message: format!("error field `{}.{}` removed", old_err.name, of.name),
+                        }),
+                        Some(nf) => {
+                            if of.ty.canonical_name() != nf.ty.canonical_name() {
+                                findings.push(BreakingChange {
+                                    code: "ChangedErrorFieldType",
+                                    subject: format!("{}.{}", old_err.name, of.name),
+                                    message: format!(
+                                        "error field `{}.{}` changed type from `{}` to `{}`",
+                                        old_err.name,
+                                        of.name,
+                                        of.ty.canonical_name(),
+                                        nf.ty.canonical_name()
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+                for nf in &new_err.fields {
+                    if !old_fields.contains_key(nf.name.as_str()) && !nf.ty.is_optional() {
+                        findings.push(BreakingChange {
+                            code: "AddedRequiredErrorField",
+                            subject: format!("{}.{}", new_err.name, nf.name),
+                            message: format!(
+                                "new error field `{}.{}` must be Option<T> within same major version",
+                                new_err.name, nf.name
                             ),
                         });
                     }
@@ -179,7 +287,7 @@ fn check_method(svc: &str, om: &MethodDef, nm: &MethodDef, findings: &mut Vec<Br
     }
     let old_params: BTreeMap<&str, _> = om.params.iter().map(|p| (p.name.as_str(), p)).collect();
     let new_params: BTreeMap<&str, _> = nm.params.iter().map(|p| (p.name.as_str(), p)).collect();
-    for op in &om.params {
+    for (idx, op) in om.params.iter().enumerate() {
         match new_params.get(op.name.as_str()) {
             None => findings.push(BreakingChange {
                 code: "RemovedParam",
@@ -187,6 +295,21 @@ fn check_method(svc: &str, om: &MethodDef, nm: &MethodDef, findings: &mut Vec<Br
                 message: format!("parameter `{}` removed from `{mpath}`", op.name),
             }),
             Some(np) => {
+                let new_pos = nm
+                    .params
+                    .iter()
+                    .position(|p| p.name == op.name)
+                    .unwrap_or(idx);
+                if new_pos != idx {
+                    findings.push(BreakingChange {
+                        code: "ReorderedMethodParams",
+                        subject: format!("{mpath}({})", op.name),
+                        message: format!(
+                            "parameter `{}` on `{mpath}` moved from index {idx} to {new_pos} (Appendix D freezes field order)",
+                            op.name
+                        ),
+                    });
+                }
                 if op.ty.canonical_name() != np.ty.canonical_name() {
                     findings.push(BreakingChange {
                         code: "ChangedParamType",
@@ -228,6 +351,22 @@ fn check_method(svc: &str, om: &MethodDef, nm: &MethodDef, findings: &mut Vec<Br
                 subject: mpath.clone(),
                 message: format!(
                     "capability requirement `{}: {}({})` altered on `{mpath}`",
+                    req.param, req.kind, req.right
+                ),
+            });
+        }
+    }
+    for req in &nm.requires {
+        let was_required = om
+            .requires
+            .iter()
+            .any(|r| r.param == req.param && r.kind == req.kind && r.right == req.right);
+        if !was_required {
+            findings.push(BreakingChange {
+                code: "AddedRequiredCapability",
+                subject: mpath.clone(),
+                message: format!(
+                    "new capability requirement `{}: {}({})` added to `{mpath}` within same major version",
                     req.param, req.kind, req.right
                 ),
             });

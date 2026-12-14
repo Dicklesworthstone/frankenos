@@ -106,6 +106,28 @@ Repeat from fresh state. Reject the first changed or missing line and any
 trailing input on replay. This is bounded Simulated evidence for FOS-INV-09.
 The runtime binding, weak memory and full LAB.05 campaign remain separate.
 
+### LAB.02 translation changes and delayed interrupts
+
+In the single-owner frame model, initial installation acquires an unused
+page and frame. A break reserves both until publication. The caller's CPU
+list can add obligations but cannot omit a cached translation or pending
+store. Only a targeted CPU may acknowledge, once, after draining stores and
+invalidating its translation. A refused acknowledgement has no side effects.
+Successful publication consumes the ticket. A stale ticket cannot release
+another break's waiters or evict a newer mapping. A retry may use the same
+frame or a free one. No pending store may forward into another incarnation.
+
+Run the `mmu` profile on three cooperative CPUs. Two cache a writable mapping
+and one buffers a store. Break with only CPU 0 listed. A fresh CPU must park
+on the invalid descriptor. Exercise both acknowledgement orders, including
+an interrupt deferred while masked on CPU 1. After the first acknowledgement
+try to reuse the frame. Require an exact outstanding CPU on refusal, then
+drain, publish and retry the parked access. In paired negative controls
+omit the fence and require a stale access on the unacknowledged CPU, including
+the buffered store when its owner was delayed. Check the first changed line
+and exact end of the trace in a fresh process. This bounded FOS-INV-27 check
+does not model shared aliases, architecture barriers or instruction caches.
+
 ### LAB.01 and HST.01 shared vectors
 
 Only backend modules possess values of their concrete origin types. The public seam accepts a borrow of that producer to issue evidence. Neither a clock reading nor a copied payload exposes the producer. Compile-fail clients must try to construct the real producer, rewrap a simulated value as Hosted, and mix origins.

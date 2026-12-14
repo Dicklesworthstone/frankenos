@@ -76,19 +76,24 @@ impl TypeExpr {
     pub fn wire_encoding(&self) -> &'static str {
         match self {
             Self::Named(n) => match n.as_str() {
-                "u64" | "i64" | "u128" | "i128" => "u64-decimal-string",
-                "u32" | "i32" | "u16" | "u8" => "u32-integer",
+                "u64" => "u64-decimal-string",
+                "i64" => "i64-decimal-string",
+                "u128" => "u128-decimal-string",
+                "i128" => "i128-decimal-string",
+                "u32" | "u16" | "u8" => "u32-integer",
+                "i32" => "i32-integer",
                 "bool" => "boolean",
                 "Duration" => "duration-string",
                 "Timestamp" => "rfc3339-timestamp",
-                "Text" | "RelPath" | "FieldSet" => "utf8-string",
+                "Text" | "RelPath" | "FieldSet" | "Hash" => "utf8-string",
                 s if s.ends_with("Handle") => "capability-handle",
                 s if s.ends_with("Id") || s.ends_with("Alias") || s.ends_with("Ref") => {
                     "identifier-string"
                 }
                 _ => "record-or-enum",
             },
-            Self::Option(_) => "optional",
+            // Optionality is tracked separately (`optional: true`); wire encoding reflects the inner type.
+            Self::Option(inner) => inner.wire_encoding(),
             Self::Page(_) => "page",
             Self::List(_) => "array",
             Self::Epistemic(_) => "epistemic-tagged-record",

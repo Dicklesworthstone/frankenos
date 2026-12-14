@@ -3,12 +3,13 @@
 //!
 //! Every observation is typed `Hosted` and never claims native kernel enforcement.
 
+use crate::codegen::is_valid_duration_str;
 use crate::json::{JsonValue, decode_strict_u64, parse_json};
 use crate::sha256::sha256_hex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
 
 fn jstr(s: &str) -> JsonValue {
@@ -70,10 +71,7 @@ impl LeaseState {
         id
     }
 
-    fn epistemic_untrusted(value: &str, origin: &str, include: bool, cleared: bool) -> JsonValue {
-        if !include {
-            return jobj(vec![("state", jstr("Absent"))]);
-        }
+    fn epistemic_untrusted(value: &str, origin: &str, cleared: bool) -> JsonValue {
         if !cleared {
             return jobj(vec![
                 ("state", jstr("Withheld")),
@@ -93,25 +91,31 @@ impl LeaseState {
         ])
     }
 
+    /// Per Appendix D.4, unselected foreign fields are omitted from the projection
+    /// (distinct from `Absent`, which means the authoritative source says there is no value).
+    /// Explicitly selected foreign fields without clearance return `Withheld`.
     fn lease_to_json(rec: &LeaseRecord, include_foreign: bool, cleared: bool) -> JsonValue {
-        jobj(vec![
+        let mut fields = vec![
             ("id", jstr(&rec.id)),
             ("target", jstr(&rec.target)),
-            (
-                "path",
-                Self::epistemic_untrusted(&rec.path, &rec.holder, include_foreign, cleared),
-            ),
             (
                 "holder",
                 jobj(vec![("state", jstr("Known")), ("value", jstr(&rec.holder))]),
             ),
             ("token", jstr(&rec.token.to_string())),
             ("expires", jstr(&rec.expires)),
-            (
+        ];
+        if include_foreign {
+            fields.push((
+                "path",
+                Self::epistemic_untrusted(&rec.path, &rec.holder, cleared),
+            ));
+            fields.push((
                 "reason",
-                Self::epistemic_untrusted(&rec.reason, &rec.holder, include_foreign, cleared),
-            ),
-        ])
+                Self::epistemic_untrusted(&rec.reason, &rec.holder, cleared),
+            ));
+        }
+        jobj(fields)
     }
 
     fn ok_envelope(
@@ -272,6 +276,19 @@ impl LeaseState {
             .and_then(JsonValue::as_str)
             .unwrap_or("unspecified");
         let ttl = args.get("ttl").and_then(JsonValue::as_str).unwrap_or("30m");
+        if !is_valid_duration_str(ttl) {
+            return self.err_envelope(
+                surface,
+                "acquire",
+                principal,
+                2,
+                "usage",
+                "INVALID_ARGUMENT",
+                "ttl must be a positive duration string like 30m",
+                "none",
+                false,
+            );
+        }
         let dry_run = args
             .get("dry_run")
             .and_then(JsonValue::as_bool)
@@ -303,19 +320,48 @@ impl LeaseState {
 
         if let Some(existing_id) = self.by_path.get(rel_path)
             && let Some(rec) = self.leases.get(existing_id)
-            && !rec.fenced
         {
-            return self.err_envelope(
-                surface,
-                "acquire",
-                principal,
-                4,
-                "conflict",
-                "LEASE_HELD",
-                "exclusive lease is already held on target subtree",
-                "none",
-                false,
-            );
+            if !rec.fenced {
+                return self.err_envelope(
+                    surface,
+                    "acquire",
+                    principal,
+                    4,
+                    "conflict",
+                    "LEASE_HELD",
+                    "exclusive lease is already held on target subtree",
+                    "none",
+                    false,
+                );
+            }
+            // DEC-87 / Appendix D.10: a fenced lease whose handoff is SyncPending or Failed
+            // must NOT grant a successor until handoff transitions to Ready.
+            if rec.handoff == "SyncPending" {
+                return self.err_envelope(
+                    surface,
+                    "acquire",
+                    principal,
+                    12,
+                    "pending",
+                    "HANDOFF_SYNC_PENDING",
+                    "previous lease is fenced but post-fence sync is still pending; wait for Ready",
+                    "none",
+                    true,
+                );
+            }
+            if rec.handoff != "Ready" {
+                return self.err_envelope(
+                    surface,
+                    "acquire",
+                    principal,
+                    4,
+                    "conflict",
+                    "HANDOFF_FAILED",
+                    "previous lease post-fence sync failed; successor grant is refused (DEC-87)",
+                    "none",
+                    false,
+                );
+            }
         }
 
         if dry_run {
@@ -508,10 +554,14 @@ impl LeaseState {
             .get("reason")
             .and_then(JsonValue::as_str)
             .unwrap_or("admin-revoke");
+        let dry_run = args
+            .get("dry_run")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
         let ikey = args.get("idempotency_key").and_then(JsonValue::as_str);
 
         let payload_digest = sha256_hex(
-            format!("revoke|{principal}|{lease_id}|{expected_token}|{reason}").as_bytes(),
+            format!("revoke|{principal}|{lease_id}|{expected_token}|{reason}|{dry_run}").as_bytes(),
         );
         if let Some(k) = ikey {
             let scoped = format!("{principal}|revoke|{k}");
@@ -558,6 +608,17 @@ impl LeaseState {
                 "none",
                 false,
             );
+        }
+
+        if dry_run {
+            let preview = jobj(vec![
+                ("lease", jstr(lease_id)),
+                ("previous", jstr(&rec.token.to_string())),
+                ("advanced", jstr(&self.next_token.to_string())),
+                ("handoff", jstr("SyncPending")),
+                ("dry_run", JsonValue::Bool(true)),
+            ]);
+            return self.ok_envelope(surface, "revoke", principal, preview, false);
         }
 
         let previous = rec.token;
@@ -618,8 +679,30 @@ impl LeaseState {
                 false,
             );
         };
-        rec.handoff = "Ready".to_string();
-        let data = jobj(vec![("lease", jstr(lease_id)), ("handoff", jstr("Ready"))]);
+        if !rec.fenced || rec.handoff != "SyncPending" {
+            return self.err_envelope(
+                surface,
+                "complete_sync",
+                principal,
+                4,
+                "conflict",
+                "INVALID_HANDOFF_STATE",
+                "complete_sync requires a fenced lease in SyncPending state",
+                "none",
+                false,
+            );
+        }
+        let outcome = if args
+            .get("failed")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false)
+        {
+            "Failed"
+        } else {
+            "Ready"
+        };
+        rec.handoff = outcome.to_string();
+        let data = jobj(vec![("lease", jstr(lease_id)), ("handoff", jstr(outcome))]);
         self.ok_envelope(surface, "complete_sync", principal, data, false)
     }
 
@@ -710,6 +793,23 @@ fn send_hosted_rpc(sock_path: &Path, request: &JsonValue) -> Result<JsonValue, S
     parse_json(reply.trim()).map_err(|e| format!("invalid reply JSON from hosted service: {e}"))
 }
 
+struct ServerGuard {
+    sock_path: PathBuf,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for ServerGuard {
+    fn drop(&mut self) {
+        if let Ok(mut stream) = UnixStream::connect(&self.sock_path) {
+            let _ = stream.write_all(b"SHUTDOWN\n");
+            let _ = stream.flush();
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 /// Run the integrated hosted `fos.lease@1` sample over a real Unix-domain socket
 /// across IPC, MCP, and CLI surfaces (`fos-jdt`).
 pub fn run_hosted_sample(sock_path: &Path) -> Result<JsonValue, String> {
@@ -759,6 +859,10 @@ pub fn run_hosted_sample(sock_path: &Path) -> Result<JsonValue, String> {
             let _ = stream.write_all(out.as_bytes());
         }
     });
+    let _server_guard = ServerGuard {
+        sock_path: sock_path.to_path_buf(),
+        handle: Some(server),
+    };
 
     let mut report = BTreeMap::new();
     let surfaces = ["ipc", "mcp", "cli"];
@@ -875,6 +979,19 @@ pub fn run_hosted_sample(sock_path: &Path) -> Result<JsonValue, String> {
                 "FOS-INV-38 leak: foreign text appeared in default list on {surface}"
             ));
         }
+        // Appendix D.4: omitted projection fields must be omitted, never misrepresented as Absent.
+        let first_item = resp
+            .get("data")
+            .and_then(|d| d.get("items"))
+            .and_then(JsonValue::as_array)
+            .and_then(|a| a.first());
+        if first_item.and_then(|item| item.get("reason")).is_some()
+            || first_item.and_then(|item| item.get("path")).is_some()
+        {
+            return Err(format!(
+                "Appendix D.4 violation: unselected foreign fields should be omitted on {surface}"
+            ));
+        }
         let dhash = resp
             .get("meta")
             .and_then(|m| m.get("data_hash"))
@@ -916,8 +1033,70 @@ pub fn run_hosted_sample(sock_path: &Path) -> Result<JsonValue, String> {
         return Err("canonical show data diverged across IPC/MCP/CLI".to_string());
     }
 
-    // 5. Revoke (DEC-87): advances fence once -> SyncPending; retry same key returns SAME advanced fence;
-    //    old token immediately fails check_write with StaleFence; complete_sync transitions to Ready!
+    // 4b. Show requesting foreign fields WITHOUT clearance -> Withheld (never Absent, never leaks canary).
+    let show_withheld = send_hosted_rpc(
+        sock_path,
+        &jobj(vec![
+            ("surface", jstr("cli")),
+            ("method", jstr("show")),
+            ("principal", jstr("agent-beta")),
+            ("grants", JsonValue::Array(Vec::new())),
+            (
+                "args",
+                jobj(vec![
+                    ("id", jstr(&acquired_lease_id)),
+                    ("fields", jstr("path,reason")),
+                ]),
+            ),
+        ]),
+    )?;
+    if show_withheld
+        .to_canonical_string()
+        .contains("HOSTILE_FOREIGN_TEXT_CANARY")
+        || show_withheld
+            .get("data")
+            .and_then(|d| d.get("reason"))
+            .and_then(|r| r.get("state"))
+            .and_then(JsonValue::as_str)
+            != Some("Withheld")
+    {
+        return Err(format!(
+            "Appendix D.4 violation: requested uncleared foreign field did not return Withheld: {show_withheld:?}"
+        ));
+    }
+
+    // 5a. Revoke with dry_run=true previews fence without mutating or fencing the live token!
+    let revoke_dry = send_hosted_rpc(
+        sock_path,
+        &jobj(vec![
+            ("surface", jstr("cli")),
+            ("method", jstr("revoke")),
+            ("principal", jstr("agent-admin")),
+            ("grants", JsonValue::Array(vec![jstr("lease(revoke)")])),
+            (
+                "args",
+                jobj(vec![
+                    ("lease", jstr(&acquired_lease_id)),
+                    ("expected_token", jstr(&acquired_token)),
+                    ("reason", jstr("dry-run-check")),
+                    ("dry_run", JsonValue::Bool(true)),
+                ]),
+            ),
+        ]),
+    )?;
+    if revoke_dry.get("ok") != Some(&JsonValue::Bool(true))
+        || revoke_dry
+            .get("data")
+            .and_then(|d| d.get("dry_run"))
+            .and_then(JsonValue::as_bool)
+            != Some(true)
+    {
+        return Err(format!("revoke dry_run preview failed: {revoke_dry:?}"));
+    }
+
+    // 5b. Revoke (DEC-87): advances fence once -> SyncPending; retry same key returns SAME advanced fence;
+    //     old token immediately fails check_write with StaleFence; successor acquire is REFUSED during
+    //     SyncPending (exit 12); complete_sync transitions to Ready; then successor acquire succeeds!
     let revoke_req = jobj(vec![
         ("surface", jstr("cli")),
         ("method", jstr("revoke")),
@@ -944,6 +1123,36 @@ pub fn run_hosted_sample(sock_path: &Path) -> Result<JsonValue, String> {
         .and_then(JsonValue::as_str);
     if handoff != Some("SyncPending") {
         return Err(format!("expected SyncPending on revoke, got {handoff:?}"));
+    }
+
+    let premature_reacquire = send_hosted_rpc(
+        sock_path,
+        &jobj(vec![
+            ("surface", jstr("mcp")),
+            ("method", jstr("acquire")),
+            ("principal", jstr("agent-successor")),
+            ("grants", JsonValue::Array(vec![jstr("dir(lease)")])),
+            (
+                "args",
+                jobj(vec![
+                    ("rel_path", jstr("src/net")),
+                    ("ttl", jstr("30m")),
+                    ("reason", jstr("too-early-before-ready")),
+                ]),
+            ),
+        ]),
+    )?;
+    if premature_reacquire.get("ok") != Some(&JsonValue::Bool(false))
+        || premature_reacquire.get("exit_code") != Some(&JsonValue::Int(12))
+        || premature_reacquire
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str)
+            != Some("HANDOFF_SYNC_PENDING")
+    {
+        return Err(format!(
+            "DEC-87 violation: acquire during SyncPending was not refused with HANDOFF_SYNC_PENDING: {premature_reacquire:?}"
+        ));
     }
 
     let write_old = send_hosted_rpc(
@@ -993,7 +1202,7 @@ pub fn run_hosted_sample(sock_path: &Path) -> Result<JsonValue, String> {
         return Err("complete_sync did not transition to Ready".to_string());
     }
 
-    // Reacquire succeeds cleanly after revoke.
+    // Reacquire succeeds cleanly ONLY after handoff is Ready.
     let reacquire = send_hosted_rpc(
         sock_path,
         &jobj(vec![
@@ -1015,11 +1224,91 @@ pub fn run_hosted_sample(sock_path: &Path) -> Result<JsonValue, String> {
         return Err(format!("reacquire failed after revoke: {reacquire:?}"));
     }
 
-    // Graceful shutdown over socket.
-    if let Ok(mut stream) = UnixStream::connect(sock_path) {
-        let _ = stream.write_all(b"SHUTDOWN\n");
+    // 6. Failed-sync DEC-87 check: revoke successor -> complete_sync(failed=true) -> new acquire MUST fail!
+    let succ_id = reacquire
+        .get("data")
+        .and_then(|d| d.get("id"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .to_string();
+    let succ_tok = reacquire
+        .get("data")
+        .and_then(|d| d.get("token"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .to_string();
+    let rev_succ = send_hosted_rpc(
+        sock_path,
+        &jobj(vec![
+            ("surface", jstr("ipc")),
+            ("method", jstr("revoke")),
+            ("principal", jstr("agent-admin")),
+            ("grants", JsonValue::Array(vec![jstr("lease(revoke)")])),
+            (
+                "args",
+                jobj(vec![
+                    ("lease", jstr(&succ_id)),
+                    ("expected_token", jstr(&succ_tok)),
+                    ("reason", jstr("fail-sync-test")),
+                ]),
+            ),
+        ]),
+    )?;
+    if rev_succ.get("ok") != Some(&JsonValue::Bool(true)) {
+        return Err(format!("revoke successor failed: {rev_succ:?}"));
     }
-    let _ = server.join();
+    let sync_fail = send_hosted_rpc(
+        sock_path,
+        &jobj(vec![
+            ("surface", jstr("ipc")),
+            ("method", jstr("complete_sync")),
+            ("principal", jstr("mount-daemon")),
+            ("grants", JsonValue::Array(Vec::new())),
+            (
+                "args",
+                jobj(vec![
+                    ("lease", jstr(&succ_id)),
+                    ("failed", JsonValue::Bool(true)),
+                ]),
+            ),
+        ]),
+    )?;
+    if sync_fail
+        .get("data")
+        .and_then(|d| d.get("handoff"))
+        .and_then(JsonValue::as_str)
+        != Some("Failed")
+    {
+        return Err(format!("expected Failed handoff outcome: {sync_fail:?}"));
+    }
+    let after_failed_sync = send_hosted_rpc(
+        sock_path,
+        &jobj(vec![
+            ("surface", jstr("cli")),
+            ("method", jstr("acquire")),
+            ("principal", jstr("agent-third")),
+            ("grants", JsonValue::Array(vec![jstr("dir(lease)")])),
+            (
+                "args",
+                jobj(vec![
+                    ("rel_path", jstr("src/net")),
+                    ("ttl", jstr("30m")),
+                    ("reason", jstr("must-fail-after-failed-sync")),
+                ]),
+            ),
+        ]),
+    )?;
+    if after_failed_sync.get("ok") != Some(&JsonValue::Bool(false))
+        || after_failed_sync
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str)
+            != Some("HANDOFF_FAILED")
+    {
+        return Err(format!(
+            "DEC-87 violation: failed sync still granted a successor: {after_failed_sync:?}"
+        ));
+    }
 
     report.insert("embedding".to_string(), jstr("Hosted"));
     report.insert("interface".to_string(), jstr("fos.lease@1"));
@@ -1050,6 +1339,14 @@ pub fn run_hosted_sample(sock_path: &Path) -> Result<JsonValue, String> {
         rev1.get("data").cloned().unwrap_or(JsonValue::Null),
     );
     report.insert("old_token_fenced".to_string(), JsonValue::Bool(true));
+    report.insert(
+        "sync_pending_blocked_successor".to_string(),
+        JsonValue::Bool(true),
+    );
+    report.insert(
+        "failed_sync_blocked_successor".to_string(),
+        JsonValue::Bool(true),
+    );
     report.insert("reacquire_ok".to_string(), JsonValue::Bool(true));
     Ok(JsonValue::Object(report))
 }

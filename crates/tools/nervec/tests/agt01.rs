@@ -221,3 +221,98 @@ fn fos_mqo_evolution_checker_and_independent_binding_validator() {
     let v4 = validate_binding_trace_json(clean_trace).expect("parse");
     assert!(v4.is_empty(), "clean trace must pass: {v4:?}");
 }
+
+#[test]
+fn pass1_fresh_eyes_regressions_in_json_check_codegen_validator_and_hosted() {
+    // 1. RFC 8259 UTF-16 surrogate pair decoding + lone surrogate rejection.
+    let emoji = parse_json(r#""\uD83D\uDE00""#).expect("valid surrogate pair must decode");
+    assert_eq!(emoji.as_str(), Some("😀"));
+    assert!(parse_json(r#""\uD83D""#).is_err());
+    assert!(parse_json(r#""\uDE00""#).is_err());
+
+    // 2. Wire verification checks Option<T> inner type and rejects undeclared dry_run!
+    let iface = parse_and_validate(LEASE_NERVE).expect("parse lease");
+    let bundle = generate_bundle(&iface, LEASE_NERVE);
+    let dir = temp_dir("pass1-wire");
+    write_bundle(&bundle, &dir).expect("write bundle");
+    // `list` has `holder: Option<PrincipalRef>`, no `dry_run`.
+    assert!(verify_wire_against_generated(&dir, "ipc", "list", r#"{"holder":null}"#).is_ok());
+    assert!(verify_wire_against_generated(&dir, "ipc", "list", r#"{"holder":123}"#).is_err());
+    assert!(verify_wire_against_generated(&dir, "mcp", "list", r#"{"dry_run":true}"#).is_err());
+    // `revoke` declares `dry_run`, so boolean is allowed, string is rejected.
+    assert!(
+        verify_wire_against_generated(
+            &dir,
+            "cli",
+            "revoke",
+            r#"{"expected_token":"42","lease":"lease-1","reason":"ok","dry_run":true}"#
+        )
+        .is_ok()
+    );
+    assert!(
+        verify_wire_against_generated(
+            &dir,
+            "cli",
+            "revoke",
+            r#"{"expected_token":"42","lease":"lease-1","reason":"ok","dry_run":"yes"}"#
+        )
+        .is_err()
+    );
+
+    // 3. Evolution checker catches AddedRequiredCapability, ReorderedRecordFields, and ChangedErrorClass.
+    let reordered_src = LEASE_NERVE.replacen(
+        "  previous: u64,\n  advanced: u64,",
+        "  advanced: u64,\n  previous: u64,",
+        1,
+    );
+    let reordered = parse_and_validate(&reordered_src).expect("reordered parses");
+    assert!(
+        check_evolution(&iface, &reordered)
+            .iter()
+            .any(|b| b.code == "ReorderedRecordFields")
+    );
+    let err_cls_src =
+        LEASE_NERVE.replacen("error LeaseHeld: conflict", "error LeaseHeld: denied", 1);
+    let err_cls = parse_and_validate(&err_cls_src).expect("err_cls parses");
+    assert!(
+        check_evolution(&iface, &err_cls)
+            .iter()
+            .any(|b| b.code == "ChangedErrorClass")
+    );
+
+    // 4. Independent validator: fail-closed omitted mount_funds_pending_sync, empty trace,
+    //    Failed->Ready collapse, non-advancing fence, and nested error.message leak!
+    let empty_v = validate_binding_trace_json(r#"{"events":[]}"#).expect("parse");
+    assert!(empty_v.iter().any(|v| v.code == "EmptyBindingTrace"));
+
+    let unfunded_v = validate_binding_trace_json(
+        r#"{"events":[{"kind":"cancel_activation","activation_id":"a1","after_fence":true}]}"#,
+    )
+    .expect("parse");
+    assert!(unfunded_v.iter().any(|v| v.code == "UnfundedPostFenceSync"));
+
+    let failed_collapse = validate_binding_trace_json(
+        r#"{"events":[{"kind":"revoke_receipt","lease_id":"l1","previous_fence":"10","advanced_fence":"10","server_handoff":"Failed","adapter_handoff":"Ready"}]}"#,
+    )
+    .expect("parse");
+    assert!(
+        failed_collapse
+            .iter()
+            .any(|v| v.code == "CollapsedHandoffState")
+    );
+    assert!(
+        failed_collapse
+            .iter()
+            .any(|v| v.code == "FenceDidNotAdvance")
+    );
+
+    let nested_leak = validate_binding_trace_json(
+        r#"{"events":[{"kind":"show","foreign_untrusted_text":"INJECT_PROMPT","error":{"message":"failed near INJECT_PROMPT"}}]}"#,
+    )
+    .expect("parse");
+    assert!(
+        nested_leak
+            .iter()
+            .any(|v| v.code == "HostileForeignTextLeak")
+    );
+}

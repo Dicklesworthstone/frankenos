@@ -314,6 +314,8 @@ def run_suite(bin_path: Path, events_path: Path | None) -> int:
             if (
                 p.get("report", {}).get("embedding") == "Hosted"
                 and p.get("report", {}).get("old_token_fenced") is True
+                and p.get("report", {}).get("sync_pending_blocked_successor") is True
+                and p.get("report", {}).get("failed_sync_blocked_successor") is True
                 and p.get("report", {}).get("reacquire_ok") is True
                 and p.get("report", {}).get("revoke_receipt", {}).get("handoff") == "SyncPending"
             )
