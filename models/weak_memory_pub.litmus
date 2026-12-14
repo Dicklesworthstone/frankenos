@@ -1,0 +1,43 @@
+C MP_release_acquire_publication
+(*
+ * FrankenOS LAB.10 G0 Weak-Memory Publication Fixture (fos-lkr, plan §29.7).
+ * Architecture-independent RC11 / C11 message-passing publication litmus test.
+ *
+ * Bounds:
+ *   threads = 2 (P0 writer, P1 reader)
+ *   locations = 2 (payload, ready)
+ *   values = {0, 42} for payload; {0, 1} for ready
+ *
+ * Valid ordering (Release/Acquire):
+ *   P0: payload.store(42, Relaxed); ready.store(1, Release);
+ *   P1: r0 = ready.load(Acquire); if r0 == 1 { r1 = payload.load(Relaxed); }
+ *   Expected forbidden outcome: r0 == 1 /\ r1 == 0  (UNREACHABLE under RC11)
+ *
+ * Seeded mutant (Acquire weakened to Relaxed):
+ *   P1: r0 = ready.load(Relaxed); if r0 == 1 { r1 = payload.load(Relaxed); }
+ *   Expected mutant outcome:    r0 == 1 /\ r1 == 0  (REACHABLE stale-read witness)
+ *
+ * NON-CLAIMS:
+ *   Axiomatic RC11 model does not certify physical microarchitecture barriers;
+ *   native ARM/x86_64 validation requires separate GenMC / herd7 / HIL evidence.
+ *)
+
+{
+    payload = 0;
+    ready = 0;
+}
+
+P0(atomic_int* payload, atomic_int* ready) {
+    atomic_store_explicit(payload, 42, memory_order_relaxed);
+    atomic_store_explicit(ready, 1, memory_order_release);
+}
+
+P1(atomic_int* payload, atomic_int* ready) {
+    int r0 = atomic_load_explicit(ready, memory_order_acquire);
+    int r1 = -1;
+    if (r0 == 1) {
+        r1 = atomic_load_explicit(payload, memory_order_relaxed);
+    }
+}
+
+exists (1:r0=1 /\ 1:r1=0)
