@@ -1,0 +1,109 @@
+//! EFI 2.x §7.2.3 and §7.4.6. Only the successful exit transfers RAM.
+use fos_frame_mm::{BootFrames, PAGE};
+
+pub enum Exit {
+    Done,
+    StaleKey,
+    Failed,
+}
+
+pub fn exit_with_map(
+    bytes: &mut [u8],
+    mut read: impl FnMut(&mut [u8]) -> Option<(usize, usize, usize)>,
+    mut exit: impl FnMut(usize) -> Exit,
+) -> Option<(&[u8], usize)> {
+    for _ in 0..8 {
+        let (size, stride, key) = read(bytes)?;
+        if size == 0
+            || size > bytes.len()
+            || stride < 40
+            || !stride.is_multiple_of(8)
+            || !size.is_multiple_of(stride)
+        {
+            return None;
+        }
+        match exit(key) {
+            Exit::Done => return Some((&bytes[..size], stride)),
+            Exit::StaleKey => continue,
+            Exit::Failed => return None,
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy)]
+pub enum BootRam {
+    X86,
+    ArmVirt,
+}
+
+struct Descriptor {
+    start: u64,
+    end: u64,
+    usable: bool,
+}
+
+fn descriptor(bytes: &[u8]) -> Option<Descriptor> {
+    let kind = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?);
+    let start = u64::from_le_bytes(bytes.get(8..16)?.try_into().ok()?);
+    let pages = u64::from_le_bytes(bytes.get(24..32)?.try_into().ok()?);
+    let attr = u64::from_le_bytes(bytes.get(32..40)?.try_into().ok()?);
+    if pages == 0 || !start.is_multiple_of(PAGE) {
+        return None;
+    }
+    // EfiConventionalMemory supporting WB. Admit only normal cacheability
+    // bits. In particular NV, runtime, protected and unknown attributes wait.
+    Some(Descriptor {
+        start,
+        end: start.checked_add(pages.checked_mul(PAGE)?)?,
+        usable: kind == 7 && attr & 8 != 0 && attr & !0xf == 0,
+    })
+}
+
+/// Validate *all* owners, including reserved and out-of-window spans. The
+/// firmware descriptor stride may be larger than the fields defined in v1.
+pub fn free_frames(
+    map: &[u8],
+    stride: usize,
+    ram: BootRam,
+    live: &[core::ops::Range<u64>],
+) -> Result<BootFrames, &'static str> {
+    if stride < 40
+        || !stride.is_multiple_of(8)
+        || map.is_empty()
+        || map.len() > 32 * 1024
+        || !map.len().is_multiple_of(stride)
+    {
+        return Err("invalid_map_size");
+    }
+    if live.iter().any(|range| range.is_empty()) {
+        return Err("invalid_live_range");
+    }
+    for (i, row) in map.chunks_exact(stride).enumerate() {
+        let span = descriptor(row).ok_or("invalid_map_descriptor")?;
+        if span.usable
+            && live
+                .iter()
+                .any(|range| span.start < range.end && range.start < span.end)
+        {
+            return Err("live_boot_memory");
+        }
+        for prior in map[..i * stride].chunks_exact(stride) {
+            let other = descriptor(prior).ok_or("invalid_map_descriptor")?;
+            if span.start < other.end && other.start < span.end {
+                return Err("overlapping_map_descriptors");
+            }
+        }
+    }
+    let (base, floor) = match ram {
+        BootRam::X86 => (0, 1 << 20),
+        BootRam::ArmVirt => (1 << 30, 1 << 30),
+    };
+    let usable = map.chunks_exact(stride).filter_map(|row| {
+        // Immutable and already validated above. Only RAM in the early
+        // identity window can back a bootstrap page.
+        let span = descriptor(row)?;
+        (span.usable && span.end > floor).then(|| span.start.max(floor)..span.end)
+    });
+    BootFrames::from_ranges(base, usable)
+}

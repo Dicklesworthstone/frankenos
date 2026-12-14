@@ -1,0 +1,14 @@
+[workspace]
+
+[package]
+name = "fos-frame-mm"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../../LICENSE"
+publish = false
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "deny"

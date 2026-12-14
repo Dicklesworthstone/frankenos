@@ -26,6 +26,9 @@ const MSR_IA32_APIC_BASE: u32 = 0x1B;
 const MSR_IA32_EFER: u32 = 0xC000_0080;
 const MSR_X2APIC_EOI: u32 = 0x80B;
 const MSR_X2APIC_SVR: u32 = 0x80F;
+// Intel SDM vol. 4, IA32_X2APIC_IRR0..7. Each MSR exposes 32 vector bits.
+const MSR_X2APIC_TIMER_IRR: u32 = 0x820 + (VECTOR_TIMER / 32) as u32;
+const TIMER_IRR_BIT: u64 = 1 << (VECTOR_TIMER % 32);
 const MSR_X2APIC_LVT_TIMER: u32 = 0x832;
 const MSR_X2APIC_INIT_CNT: u32 = 0x838;
 const MSR_X2APIC_DIV_CFG: u32 = 0x83E;
@@ -254,7 +257,7 @@ fn inb(port: u16) -> u8 {
 fn rdmsr(msr: u32) -> u64 {
     let lo: u32;
     let hi: u32;
-    // SAFETY: Privileged ring-0 architectural MSR read (EFER / APIC_BASE).
+    // SAFETY: Ring-0 MSR read. IRR is read only after x2APIC enablement.
     unsafe {
         asm!(
             "rdmsr",
@@ -544,8 +547,8 @@ fn enable_paging_hardening_and_switch_cr3(cfg: &HandoffConfig<'_>) -> Result<u64
         let mapped = |start, len| tables.maps_boot_data(pml4_phys, start, len);
         let cfg_addr = core::ptr::from_ref(cfg) as u64;
         let cfg_end = cfg_addr + core::mem::size_of_val(cfg) as u64;
-        // Include all intervening stack pages, not just the page holding RSP.
         if !mapped(stack_before, cfg_end.saturating_sub(stack_before))
+            || !cfg.frames.storage_mapped(mapped)
             || !mapped(cfg_addr, core::mem::size_of_val(cfg) as u64)
             || !mapped(cfg.attempt.as_ptr() as u64, cfg.attempt.len() as u64)
             || (!wire.is_empty() && !mapped(wire.as_ptr() as u64, wire.len() as u64))
@@ -670,13 +673,11 @@ fn trigger_guard_page_fault(guard_addr: u64) -> bool {
 
 #[allow(unsafe_code)]
 fn run_x2apic_oneshot_timer_check() -> Result<(usize, bool), &'static str> {
-    TIMER_IRQ_COUNT.store(0, Ordering::Release);
-
-    // Mask interrupts before arming x2APIC timer so we verify deferred delivery!
     // SAFETY: Ring-0 interrupt mask during timer initialization.
     unsafe {
-        asm!("cli", options(nomem, nostack));
+        asm!("cli", options(nostack));
     }
+    TIMER_IRQ_COUNT.store(0, Ordering::Release);
 
     let t0 = rdtsc();
     // Enable xAPIC (bit 11) + x2APIC (bit 10) in IA32_APIC_BASE.
@@ -685,14 +686,19 @@ fn run_x2apic_oneshot_timer_check() -> Result<(usize, bool), &'static str> {
 
     // Software-enable APIC with spurious vector 255.
     wrmsr(MSR_X2APIC_SVR, 0x100 | (VECTOR_SPURIOUS as u64));
+    // Disarm any firmware countdown. A stale vector cannot prove a new expiry.
+    wrmsr(MSR_X2APIC_INIT_CNT, 0);
+    if rdmsr(MSR_X2APIC_TIMER_IRR) & TIMER_IRR_BIT != 0 {
+        return Err("x2apic_timer_already_pending");
+    }
     // Divide by 16; LVT Timer = vector 32, one-shot mode, unmasked.
     wrmsr(MSR_X2APIC_DIV_CFG, 0x3);
     wrmsr(MSR_X2APIC_LVT_TIMER, VECTOR_TIMER as u64);
     wrmsr(MSR_X2APIC_INIT_CNT, 200_000);
 
-    // Busy-wait briefly while IF=0: zero IRQs may fire while masked!
-    for _ in 0..50_000 {
-        core::hint::spin_loop();
+    // IF is clear. Wait for the vector itself, independent of CPU spin speed.
+    if !(0..1_000_000).any(|_| rdmsr(MSR_X2APIC_TIMER_IRR) & TIMER_IRR_BIT != 0) {
+        return Err("x2apic_timer_not_pending");
     }
     let masked_irqs = TIMER_IRQ_COUNT.load(Ordering::Acquire);
     if masked_irqs != 0 {
@@ -702,7 +708,7 @@ fn run_x2apic_oneshot_timer_check() -> Result<(usize, bool), &'static str> {
     // Unmask IRQs and wait for the one-shot x2APIC interrupt to fire!
     // SAFETY: Vector 32 and vector 255 handlers are live in our IDT.
     unsafe {
-        asm!("sti", options(nomem, nostack));
+        asm!("sti", options(nostack));
     }
     for _ in 0..50_000_000 {
         if TIMER_IRQ_COUNT.load(Ordering::Acquire) >= 1 {
@@ -712,12 +718,15 @@ fn run_x2apic_oneshot_timer_check() -> Result<(usize, bool), &'static str> {
     }
     // SAFETY: Mask IRQs after timer verification completes.
     unsafe {
-        asm!("cli", options(nomem, nostack));
+        asm!("cli", options(nostack));
     }
     let t1 = rdtsc();
     let fired = TIMER_IRQ_COUNT.load(Ordering::Acquire);
     if fired == 0 {
         return Err("x2apic_timer_did_not_fire");
+    }
+    if fired != 1 {
+        return Err("x2apic_timer_multiple_irqs");
     }
     Ok((fired, t1 > t0))
 }
@@ -837,7 +846,11 @@ pub fn early_bringup(cfg: HandoffConfig<'_>) -> ! {
     );
     emit_marker("timer", cfg.attempt, timer_details.as_str(), true);
 
-    // 6. Terminal success marker + clean QEMU poweroff!
-    emit_marker("ready", cfg.attempt, "granule=4096 status=brought_up", true);
+    // Exercise the live pool with the new root active and IRQs masked.
+    let mut ready = MarkerBuf::new();
+    match cfg.frames.check_bootstrap(&mut ready) {
+        Ok(()) => emit_marker("ready", cfg.attempt, ready.as_str(), true),
+        Err(reason) => emit_marker("ready", cfg.attempt, reason, false),
+    }
     poweroff_qemu();
 }

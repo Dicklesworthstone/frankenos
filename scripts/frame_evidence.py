@@ -77,7 +77,7 @@ def stages(arch, machine, cpu):
         yield "trap", ("vectors_mapped=1 brk_ec=0x3c brk_count=1 abort_ec=0x25 "
                        "abort_count=1 dfsc=7 far_matched=1")
         yield "timer", f"source=gicv{gic}_generic_timer ppi=30 irqs=1 deferred_while_masked=1"
-    yield "ready", "granule=4096 status=brought_up"
+    yield "ready", r"granule=4096 status=brought_up frames=([1-9][0-9]{0,5}) restored=\1 passes=2"
 
 
 def observation(row, manifest, arch, step):
@@ -109,7 +109,12 @@ def observation(row, manifest, arch, step):
             if lines[i] != prefix + refusal[1] + " fail" or len(lines) != i + 1:
                 raise ValueError(stage + " refusal")
             return
-        if not re.fullmatch(fields + " ok", lines[i][len(prefix):]):
+        match = re.fullmatch(fields + " ok", lines[i][len(prefix):])
+        if not match:
             raise ValueError(stage + " fields")
+        # These guests all boot with 128 MiB. Firmware and the loader occupy
+        # part of that RAM, so a completely free machine is impossible.
+        if stage == "ready" and int(match[1]) >= 128 * 1024 * 1024 // 4096:
+            raise ValueError("impossible frame count")
     if refusal or len(lines) != 6:
         raise ValueError("terminal stage")

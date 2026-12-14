@@ -7,6 +7,7 @@ name = "fos-boot"
 version = "0.1.0"
 dependencies = [
  "fos-frame-aarch64",
+ "fos-frame-mm",
  "fos-frame-x86_64",
  "fos-kernel-crypto",
 ]
@@ -14,10 +15,20 @@ dependencies = [
 [[package]]
 name = "fos-frame-aarch64"
 version = "0.1.0"
+dependencies = [
+ "fos-frame-mm",
+]
+
+[[package]]
+name = "fos-frame-mm"
+version = "0.1.0"
 
 [[package]]
 name = "fos-frame-x86_64"
 version = "0.1.0"
+dependencies = [
+ "fos-frame-mm",
+]
 
 [[package]]
 name = "fos-kernel-crypto"

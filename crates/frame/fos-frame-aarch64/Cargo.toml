@@ -8,6 +8,7 @@ license-file = "../../../LICENSE"
 publish = false
 
 [dependencies]
+fos-frame-mm = { path = "../fos-frame-mm" }
 
 [lints.rust]
 unsafe_code = "deny"

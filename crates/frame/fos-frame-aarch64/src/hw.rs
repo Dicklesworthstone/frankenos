@@ -433,10 +433,10 @@ fn enable_pan_and_el1_mmu(cfg: &HandoffConfig<'_>) -> Result<(u64, bool), &'stat
         let mapped = |start, len| tables.maps_boot_data(l1_phys, start, len);
         let cfg_addr = core::ptr::from_ref(cfg) as u64;
         let cfg_len = core::mem::size_of_val(cfg) as u64;
-        if !mapped(
-            stack_before,
-            (cfg_addr + cfg_len).saturating_sub(stack_before),
-        ) || !mapped(cfg_addr, cfg_len)
+        let span = (cfg_addr + cfg_len).saturating_sub(stack_before);
+        if !mapped(stack_before, span)
+            || !mapped(cfg_addr, cfg_len)
+            || !cfg.frames.storage_mapped(mapped)
             || !mapped(cfg.attempt.as_ptr() as u64, cfg.attempt.len() as u64)
             || (!wire.is_empty() && !mapped(wire.as_ptr() as u64, wire.len() as u64))
             || !tables.maps_boot_info(l1_phys, info_addr)
@@ -565,7 +565,6 @@ fn run_gic_and_generic_timer_check(
     res: PlatformResources,
     features: ArmFeatures,
 ) -> Result<(&'static str, usize), &'static str> {
-    TIMER_IRQ_COUNT.store(0, Ordering::Release);
     let ppi = res.timer_ppi;
     if !(16..32).contains(&ppi) {
         return Err("invalid_timer_ppi");
@@ -580,9 +579,10 @@ fn run_gic_and_generic_timer_check(
             "msr cntp_ctl_el0, xzr",
             "msr cntv_ctl_el0, xzr",
             "isb",
-            options(nomem, nostack),
+            options(nostack),
         );
     }
+    TIMER_IRQ_COUNT.store(0, Ordering::Release);
 
     let source_name = if res.gic_version == 3 && res.gicr_base != 0 && features.gic_sysregs {
         GIC_ACTIVE_VER.store(3, Ordering::Release);
@@ -653,14 +653,16 @@ fn run_gic_and_generic_timer_check(
         asm!("msr cntp_ctl_el0, {}", "isb", in(reg) ctl, options(nomem, nostack));
     }
 
-    // Spin until ISTATUS (bit 2 of CNTP_CTL_EL0) asserts while IRQs remain masked!
+    // Require ISTATUS=1, IMASK=0, ENABLE=1 before allowing handler entry.
+    let mut expired = false;
     for _ in 0..20_000_000 {
         let ctl: u64;
         // SAFETY: Read-only status poll of CNTP_CTL_EL0.
         unsafe {
             asm!("mrs {}, cntp_ctl_el0", out(reg) ctl, options(nomem, nostack));
         }
-        if (ctl & (1 << 2)) != 0 {
+        if ctl & 0b111 == 0b101 {
+            expired = true;
             break;
         }
         core::hint::spin_loop();
@@ -668,11 +670,14 @@ fn run_gic_and_generic_timer_check(
     if TIMER_IRQ_COUNT.load(Ordering::Acquire) != 0 {
         return Err("timer_irq_delivered_while_masked");
     }
+    if !expired {
+        return Err("generic_timer_not_pending");
+    }
 
     // Now unmask IRQs -> deferred PPI MUST fire immediately!
     // SAFETY: `VBAR_EL1` IRQ handler acknowledges and disables timer cleanly.
     unsafe {
-        asm!("msr daifclr, #2", "isb", options(nomem, nostack));
+        asm!("msr daifclr, #2", "isb", options(nostack));
     }
     for _ in 0..10_000_000 {
         if TIMER_IRQ_COUNT.load(Ordering::Acquire) >= 1 {
@@ -682,12 +687,15 @@ fn run_gic_and_generic_timer_check(
     }
     // SAFETY: Re-mask IRQs after timer delivery is verified.
     unsafe {
-        asm!("msr daifset, #2", "isb", options(nomem, nostack));
+        asm!("msr daifset, #2", "isb", options(nostack));
     }
 
     let fired = TIMER_IRQ_COUNT.load(Ordering::Acquire);
     if fired == 0 {
         return Err("generic_timer_irq_did_not_fire");
+    }
+    if fired != 1 {
+        return Err("generic_timer_multiple_irqs");
     }
     Ok((source_name, fired))
 }
@@ -859,7 +867,11 @@ pub fn early_bringup(cfg: HandoffConfig<'_>) -> ! {
     );
     emit_marker("timer", cfg.attempt, timer_details.as_str(), true);
 
-    // 7. Terminal success marker + clean PSCI SYSTEM_OFF!
-    emit_marker("ready", cfg.attempt, "granule=4096 status=brought_up", true);
+    // Exercise the live pool with the new root active and IRQs masked.
+    let mut ready = MarkerBuf::new();
+    match cfg.frames.check_bootstrap(&mut ready) {
+        Ok(()) => emit_marker("ready", cfg.attempt, ready.as_str(), true),
+        Err(reason) => emit_marker("ready", cfg.attempt, reason, false),
+    }
     psci_system_off();
 }

@@ -290,7 +290,7 @@ mod uefi_entry {
     fn try_read_loaded_image(
         image_handle: EfiHandle,
         bs: &EfiBootServices,
-    ) -> Option<(EfiHandle, u64, u64)> {
+    ) -> Option<(EfiHandle, u64, u64, core::ops::Range<u64>)> {
         let mut li_ptr: *mut c_void = core::ptr::null_mut();
         // SAFETY: `HandleProtocol` is a standard UEFI Boot Service called before `ExitBootServices`.
         let st = (bs.handle_protocol)(image_handle, &EFI_LOADED_IMAGE_PROTOCOL_GUID, &mut li_ptr);
@@ -301,10 +301,10 @@ mod uefi_entry {
         let li = unsafe { &*(li_ptr as *const EfiLoadedImageProtocol) };
         let image_base = li.image_base as u64;
         let image_size = li.image_size;
+        let image_end = image_base.checked_add(image_size)?;
         if image_base == 0
             || !image_base.is_multiple_of(4096)
             || image_size < crate::cfg::PE_HEADER_BYTES as u64
-            || image_base.checked_add(image_size).is_none()
         {
             return None;
         }
@@ -315,9 +315,9 @@ mod uefi_entry {
         if range.end_rva > image_size {
             return None;
         }
-        let text_start = image_base.checked_add(range.start_rva)?;
-        let text_end = image_base.checked_add(range.end_rva)?;
-        Some((li.device_handle, text_start, text_end))
+        let start = image_base.checked_add(range.start_rva)?;
+        let end = image_base.checked_add(range.end_rva)?;
+        Some((li.device_handle, start, end, image_base..image_end))
     }
 
     #[allow(unsafe_code)]
@@ -505,15 +505,15 @@ mod uefi_entry {
     #[repr(align(8))]
     struct MapBuffer([u8; 32 * 1024]);
 
-    fn memory_map<'a>(
-        bs: &EfiBootServices,
-        buf: &'a mut MapBuffer,
-    ) -> Option<(&'a [u8], usize, usize)> {
-        let mut size = buf.0.len();
+    // EFI 2.x §7.2.3. Both discovery and the final exit use the returned
+    // byte count and stride. Padding and any stale tail of an older snapshot
+    // are outside the descriptor fields consumed by the loader.
+    fn memory_map<'a>(bs: &EfiBootServices, buf: &'a mut [u8]) -> Option<(&'a [u8], usize, usize)> {
+        let mut size = buf.len();
         let (mut key, mut stride, mut version) = (0, 0, 0);
         if (bs.get_memory_map)(
             &mut size,
-            buf.0.as_mut_ptr(),
+            buf.as_mut_ptr(),
             &mut key,
             &mut stride,
             &mut version,
@@ -525,7 +525,7 @@ mod uefi_entry {
         {
             return None;
         }
-        Some((buf.0.get(..size)?, stride, key))
+        Some((buf.get(..size)?, stride, key))
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -540,7 +540,7 @@ mod uefi_entry {
             DiscoverySource, discover_acpi, discover_dtb, table_memory_type, table_range_allowed,
         };
         let mut buf = MapBuffer([0; 32 * 1024]);
-        let (map, stride, _) = memory_map(bs, &mut buf)?;
+        let (map, stride, _) = memory_map(bs, &mut buf.0)?;
         if probe {
             use core::fmt::Write as _;
             let mut line = fos_frame_aarch64::markers::MarkerBuf::new();
@@ -581,18 +581,18 @@ mod uefi_entry {
         Some([acpi, tree])
     }
 
-    #[inline(never)]
-    fn exit_boot_services_retry(image_handle: EfiHandle, bs: &EfiBootServices) -> bool {
-        let mut map_buf = MapBuffer([0; 32 * 1024]);
-        for _ in 0..8 {
-            let Some((_, _, map_key)) = memory_map(bs, &mut map_buf) else {
-                return false;
-            };
-            if (bs.exit_boot_services)(image_handle, map_key) == EFI_SUCCESS {
-                return true;
-            }
+    // EFI_INVALID_PARAMETER means the map key went stale. After the first
+    // attempt only GetMemoryMap and ExitBootServices are used for retries.
+    // No descriptor from a refused key survives into the bootstrap allocator.
+    fn try_exit(image: EfiHandle, bs: &EfiBootServices, key: usize) -> fos_boot::memory_map::Exit {
+        use fos_boot::memory_map::Exit;
+        const EFI_INVALID_PARAMETER: EfiStatus = (1usize << (usize::BITS - 1)) | 2;
+
+        match (bs.exit_boot_services)(image, key) {
+            EFI_SUCCESS => Exit::Done,
+            EFI_INVALID_PARAMETER => Exit::StaleKey,
+            _ => Exit::Failed,
         }
-        false
     }
 
     fn emit_early_loader_marker(attempt: &str, ok: bool, detail: &str) {
@@ -635,8 +635,8 @@ mod uefi_entry {
         // SAFETY: Non-null runtime services table for early refusal shutdown before `ExitBootServices`.
         let rs = unsafe { &*st.runtime_services };
 
-        // 1. Inspect our loaded PE/COFF image for strict section-accurate W^X `[text_start, text_end)`.
-        let Some((device_handle, text_start, text_end)) = try_read_loaded_image(image_handle, bs)
+        let Some((device_handle, text_start, text_end, loaded_image)) =
+            try_read_loaded_image(image_handle, bs)
         else {
             emit_early_loader_marker(
                 BootCfg::default_for_arch(is_aarch64).attempt(),
@@ -820,15 +820,15 @@ mod uefi_entry {
         compiler_fence(Ordering::SeqCst);
         let transfer_wiped = transfer_secret.iter().all(|&b| b == 0);
 
-        // 4. Exit UEFI Boot Services before touching raw hardware page tables, IDT/VBAR, or GIC/APIC!
-        if !exit_boot_services_retry(image_handle, bs) {
-            emit_early_loader_marker(
-                boot_cfg.attempt(),
-                false,
-                "reason=exit_boot_services_failed",
-            );
-            (rs.reset_system)(EFI_RESET_SHUTDOWN, 1, 0, core::ptr::null());
-        }
+        // 4. The final EFI snapshot owns the allocator input. The opt-in
+        // signature probe can never grant ownership over physical memory.
+        let mut frames = match exit_to_frames(image_handle, bs, rs, loaded_image) {
+            Ok(frames) => frames,
+            Err(reason) => {
+                emit_early_loader_marker(boot_cfg.attempt(), false, reason);
+                (rs.reset_system)(EFI_RESET_SHUTDOWN, 1, 0, core::ptr::null());
+            }
+        };
 
         // 5. Emit `FOS_BOOT:loader ... ok` on raw early console and hand off to Frame!
         // The injected hang is restricted to a separate test image. No
@@ -856,6 +856,7 @@ mod uefi_entry {
         #[cfg(target_arch = "x86_64")]
         {
             fos_frame_x86_64::hw::early_bringup(fos_frame_x86_64::HandoffConfig {
+                frames: &mut frames,
                 attempt: boot_cfg.attempt(),
                 boot_info_probe: (probe_len != 0).then_some(&wire[..probe_len]),
                 firmware_seed,
@@ -870,6 +871,7 @@ mod uefi_entry {
         #[cfg(target_arch = "aarch64")]
         {
             fos_frame_aarch64::hw::early_bringup(fos_frame_aarch64::HandoffConfig {
+                frames: &mut frames,
                 attempt: boot_cfg.attempt(),
                 boot_info_probe: (probe_len != 0).then_some(&wire[..probe_len]),
                 requested_granule: boot_cfg.requested_granule,
@@ -883,6 +885,39 @@ mod uefi_entry {
                 disable_hw_rng: boot_cfg.disable_hw_rng,
             })
         }
+    }
+
+    // Keep the map scratch off the stack during the earlier Arm discovery
+    // and the later paging, exception and frame allocation paths.
+    #[inline(never)]
+    fn exit_to_frames(
+        image: EfiHandle,
+        bs: &EfiBootServices,
+        rs: &EfiRuntimeServices,
+        loaded_image: core::ops::Range<u64>,
+    ) -> Result<fos_frame_mm::BootFrames, &'static str> {
+        use fos_boot::memory_map::{BootRam, exit_with_map, free_frames};
+
+        let mut scratch = MapBuffer([0; 32 * 1024]);
+        let buffer = scratch.0.as_ptr_range();
+        let runtime = core::ptr::from_ref(rs) as u64;
+        let live = [
+            loaded_image,
+            buffer.start as u64..buffer.end as u64,
+            runtime..runtime + core::mem::size_of_val(rs) as u64,
+        ];
+        let (map, stride) = exit_with_map(
+            &mut scratch.0,
+            |buf| memory_map(bs, buf).map(|(map, stride, key)| (map.len(), stride, key)),
+            |key| try_exit(image, bs, key),
+        )
+        .ok_or("reason=exit_boot_services_failed")?;
+        let ram = if cfg!(target_arch = "aarch64") {
+            BootRam::ArmVirt
+        } else {
+            BootRam::X86
+        };
+        free_frames(map, stride, ram, &live).map_err(|_| "reason=invalid_boot_memory_map")
     }
 
     #[panic_handler]

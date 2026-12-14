@@ -78,9 +78,15 @@ success** — one line, revert, next lever, no retraction narrative.
 
 ---
 
-## Current State (read this before assuming anything exists)
+## Current priority — boot through to userspace
 
-**The G0 lab is under development.** The owner requested execution of the first tasks. The workspace includes `fos-seam`, `fos-reference`, `fos-lab` and `fos-seam-hosted`. The `registry-check` library currently checks in-memory fixtures only. Read [the specifications](docs/spec/README.md) and the local Beads queue. Model results are Simulated. Host operations are Hosted and require evidence per platform. No kernel, native service or boot image exists yet. Keep the full conversion and subsystem rollout subject to the owner's steady-state decision and `GOV.08` (§36).
+**The owner approved moving from plan review to OS implementation on 2026-12-14 (§36.7).** Start now. The first milestone is a QEMU guest that enters the kernel, initializes memory and Nucleus, switches between two independently scheduled threads, then runs an unprivileged program that makes a system call and exits.
+
+Both EFI guests already exercise early paging, faults and timers. The signed test bundle exercises validation only. Follow the execution path past Frame's `ready` marker. In dependency order, prioritize the live firmware memory map and authenticated kernel handoff, physical frame allocation and fallible heap, the existing Nucleus object and region runtimes, context switching and timer-driven scheduling, then user entry and syscall return. Follow with virtio storage, filesystem, networking and a shell.
+
+Choose the next change by what the guest can do afterwards. Keep the simulator ahead of each mechanism and build the fault control that can disprove it. Start independent implementation once its real inputs are available. Work on broader qualification in parallel. Preserve every Beads dependency, safety check and gate criterion for closure and promotion. An unfinished benchmark, tracker conversion or unrelated checker need not stall independent implementation. Keep the detailed TODO and evidence on the relevant bead. Avoid another review or reporting cycle unless it resolves a concrete blocker.
+
+Read [the specifications](docs/spec/README.md) and the local Beads queue. Keep Simulated, Hosted and Native observations separate. This decision authorizes implementation and grants no gate, release or hardware approval.
 
 Sections below that describe checks, scripts and registries describe what this repository **will** enforce. Each names the plan task that creates it. Until that task lands, say that the check does not exist; never report it as passed.
 

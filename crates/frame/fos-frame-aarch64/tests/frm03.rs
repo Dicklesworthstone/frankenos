@@ -679,4 +679,16 @@ fn fos_hoi_mmu_wx_esr_decoding_entropy_and_markers() {
         line.as_str(),
         "FOS_BOOT:ready arch=aarch64 attempt=frm03-acpi-1 granule=4096 ok\n"
     );
+
+    // A maximum-length attempt and signed probe exceeded the old 256-byte buffer.
+    let attempt = "x".repeat(64);
+    let mmu = "granule=4096 levels=3 pan=1 wx=enforced wxn=1 guard=unmapped \
+               pl011=9000000 gicd=8000000 gicr=80a0000 hvc=1 stack_mapped=1 \
+               handoff_mapped=1 bootinfo_bytes=296 bootinfo_ro=1";
+    let line = format_marker("mmu", &attempt, mmu, true).unwrap();
+    assert_eq!(
+        line.as_str(),
+        format!("FOS_BOOT:mmu arch=aarch64 attempt={attempt} {mmu} ok\n")
+    );
+    assert!(format_marker("mmu", &attempt, &mmu.repeat(2), true).is_err());
 }

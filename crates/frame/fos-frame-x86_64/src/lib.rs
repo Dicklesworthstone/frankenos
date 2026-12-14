@@ -24,6 +24,7 @@ pub mod hw;
 /// Boot-time handoff parameters passed by `fos-boot` after `ExitBootServices`.
 /// Contains raw firmware entropy. Keep it out of diagnostics and move it once.
 pub struct HandoffConfig<'a> {
+    pub frames: &'a mut fos_frame_mm::BootFrames,
     pub attempt: &'a str,
     /// Optional FRM.01 wire fixture, carried as opaque bytes for the CR3 probe.
     pub boot_info_probe: Option<&'a [u8]>,
