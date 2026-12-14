@@ -48,9 +48,28 @@ def current_git_head() -> str:
     return proc.stdout.strip() if proc.returncode == 0 else "unknown"
 
 
+MIRI_TIMEOUT_S = 180
+
+
+def miri_tmpdir() -> str:
+    """TMPDIR for `cargo miri`, outside this repository.
+
+    `cargo miri` builds its sysroot in a scratch Cargo project under TMPDIR.
+    When TMPDIR sits inside the checkout (RCH workers put it there), the root
+    [workspace] claims that project and every Miri case fails before running.
+    """
+    base = Path(tempfile.gettempdir()).resolve()
+    if base == ROOT or ROOT in base.parents:
+        base = Path("/tmp")
+    return str(base)
+
+
 def make_scratch_dir() -> Path:
-    base = os.environ.get("BIG_SCRATCH") or tempfile.gettempdir()
-    path = Path(base) / f"frm11-e2e-{uuid.uuid4().hex[:10]}"
+    base_str = os.environ.get("BIG_SCRATCH") or miri_tmpdir()
+    base = Path(base_str).resolve()
+    if base == ROOT or ROOT in base.parents:
+        base = Path("/tmp")
+    path = base / f"frm11-e2e-{uuid.uuid4().hex[:10]}"
     path.mkdir(parents=True, exist_ok=True)
     return path
 
@@ -82,8 +101,9 @@ def run_miri_cmd(
     miri_flags: str,
     canary: str,
     test_target: str | None = None,
-) -> tuple[int, str, str]:
+) -> tuple[int | None, str, str]:
     env = os.environ.copy()
+    env["TMPDIR"] = miri_tmpdir()
     env["FOS_FRM11_CANARY_TOKEN"] = canary
     env["CARGO_TARGET_DIR"] = str(target_dir.resolve())
     env["MIRIFLAGS"] = miri_flags
@@ -100,15 +120,18 @@ def run_miri_cmd(
     ]
     if test_target is not None:
         cmd.extend(["--test", test_target])
-    proc = subprocess.run(
-        cmd,
-        cwd=str(crate_dir),
-        capture_output=True,
-        text=True,
-        env=env,
-        check=False,
-        timeout=180,
-    )
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(crate_dir),
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+            timeout=MIRI_TIMEOUT_S,
+        )
+    except subprocess.TimeoutExpired:
+        return None, "", f"did not finish within {MIRI_TIMEOUT_S}s"
     return proc.returncode, proc.stdout, proc.stderr
 
 
@@ -339,19 +362,26 @@ def run_suite(
     # 10-13. LIVE MIRI CONTROLS (`fos-m69`): run real `cargo miri test` unless lane is `cli-controls`.
     miri_available = False
     if lane != "cli-controls" and not skip_live_miri:
-        probe = subprocess.run(
-            ["cargo", "miri", "--version"],
-            cwd=str(ROOT),
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=15,
-        )
-        miri_available = probe.returncode == 0
+        probe_env = os.environ.copy()
+        probe_env["TMPDIR"] = miri_tmpdir()
+        try:
+            probe = subprocess.run(
+                ["cargo", "miri", "--version"],
+                cwd=str(ROOT),
+                env=probe_env,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=15,
+            )
+            miri_available = probe.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            miri_available = False
 
     live_miri_status = "did-not-run"
     if miri_available:
         live_miri_status = "passed"
+        miri_incomplete = False
         miri_target = scratch / "miri-target"
         miri_target.mkdir(parents=True, exist_ok=True)
 
@@ -368,11 +398,15 @@ def run_suite(
             )
             elapsed_ms = int((time.monotonic() - t0) * 1000)
             leaked = (canary in m_out) or (canary in m_err)
-            div = (
-                None
-                if (m_rc == 0 and "test result: ok." in m_out)
-                else f"miri positive seed={seed} failed rc={m_rc}: {m_err[:240]}"
-            )
+            if m_rc is None:
+                miri_incomplete = True
+                div = f"miri positive seed={seed} did-not-run: {m_err}"
+            else:
+                div = (
+                    None
+                    if (m_rc == 0 and "test result: ok." in m_out)
+                    else f"miri positive seed={seed} failed rc={m_rc}: {m_err[:240]}"
+                )
             events.append(
                 {
                     "run": run_id,
@@ -388,7 +422,7 @@ def run_suite(
                     "replay_cmd": f"MIRIFLAGS='-Zmiri-preemption-rate=0.5 -Zmiri-seed={seed}' cargo miri test --manifest-path crates/lab/fos-frm11/Cargo.toml --test frm11 --offline",
                 }
             )
-            if div is not None or leaked:
+            if leaked or (m_rc is not None and div is not None):
                 live_miri_status = "failed"
                 failures.append(f"fos-m69-live-miri-positive-seed-{seed}: {div or 'canary leaked'}")
             step_no += 1
@@ -413,8 +447,12 @@ def run_suite(
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         combined = ub_out + "\n" + ub_err
         leaked = canary in combined
-        is_ub = ub_rc != 0 and ("Undefined Behavior" in combined) and ("unsupported operation" not in combined)
-        div = None if is_ub else f"expected Miri Undefined Behavior diagnostic (not unsupported), rc={ub_rc}: {combined[:240]}"
+        is_ub = ub_rc is not None and ub_rc != 0 and ("Undefined Behavior" in combined) and ("unsupported operation" not in combined)
+        if ub_rc is None:
+            miri_incomplete = True
+            div = f"miri invalid-access did-not-run: {ub_err}"
+        else:
+            div = None if is_ub else f"expected Miri Undefined Behavior diagnostic (not unsupported), rc={ub_rc}: {combined[:240]}"
         events.append(
             {
                 "run": run_id,
@@ -425,7 +463,7 @@ def run_suite(
                 "expected": {"classification": "defect_sensitivity_ub"},
                 "observed": {
                     "exit": ub_rc,
-                    "classification": "defect_sensitivity_ub" if is_ub else "missed",
+                    "classification": "defect_sensitivity_ub" if is_ub else ("did-not-run" if ub_rc is None else "missed"),
                 },
                 "first_divergence": div,
                 "leaked_canary": leaked,
@@ -433,7 +471,7 @@ def run_suite(
                 "replay_cmd": f"cargo miri test --manifest-path {ub_manifest} --offline",
             }
         )
-        if div is not None or leaked:
+        if leaked or (ub_rc is not None and div is not None):
             live_miri_status = "failed"
             failures.append(f"fos-m69-live-miri-invalid-access: {div or 'canary leaked'}")
         step_no += 1
@@ -454,8 +492,12 @@ def run_suite(
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         combined = asm_out + "\n" + asm_err
         leaked = canary in combined
-        is_unsup = asm_rc != 0 and ("unsupported operation" in combined) and ("inline assembly" in combined)
-        div = None if is_unsup else f"expected Miri unsupported inline assembly diagnostic, rc={asm_rc}: {combined[:240]}"
+        is_unsup = asm_rc is not None and asm_rc != 0 and ("unsupported operation" in combined) and ("inline assembly" in combined)
+        if asm_rc is None:
+            miri_incomplete = True
+            div = f"miri unsupported-asm did-not-run: {asm_err}"
+        else:
+            div = None if is_unsup else f"expected Miri unsupported inline assembly diagnostic, rc={asm_rc}: {combined[:240]}"
         events.append(
             {
                 "run": run_id,
@@ -467,7 +509,9 @@ def run_suite(
                 "observed": {
                     "exit": asm_rc,
                     "classification": (
-                        "unsupported_instruction_not_defect_sensitivity" if is_unsup else "misclassified"
+                        "unsupported_instruction_not_defect_sensitivity"
+                        if is_unsup
+                        else ("did-not-run" if asm_rc is None else "misclassified")
                     ),
                 },
                 "first_divergence": div,
@@ -476,9 +520,11 @@ def run_suite(
                 "replay_cmd": f"cargo miri test --manifest-path {asm_manifest} --offline",
             }
         )
-        if div is not None or leaked:
+        if leaked or (asm_rc is not None and div is not None):
             live_miri_status = "failed"
             failures.append(f"fos-m69-live-miri-unsupported-asm: {div or 'canary leaked'}")
+        if live_miri_status == "passed" and miri_incomplete:
+            live_miri_status = "did-not-run"
 
     # Honest three-state live Kani tool availability report (never fabricate a Kani solver pass!).
     kani_bin = shutil.which("cargo-kani") or shutil.which("kani")

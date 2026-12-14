@@ -472,8 +472,9 @@ def manifest_digest() -> str | None:
         return None
 
 
-def run_e2e(events_path: Path | None, lane: str, tree: str, search_seconds: int) -> int:
-    run_id = f"lab10-{uuid.uuid4().hex[:8]}"
+def run_e2e(events_path: Path | None, lane: str, tree: str, search_seconds: int,
+            landing_run: uuid.UUID | None = None) -> int:
+    run_id = str(landing_run) if landing_run else f"lab10-{uuid.uuid4().hex[:8]}"
     attempt = "attempt-1"
     scratch = make_scratch_dir()
     canary = f"CANARY_LAB10_{uuid.uuid4().hex[:10]}"
@@ -541,6 +542,18 @@ def run_e2e(events_path: Path | None, lane: str, tree: str, search_seconds: int)
                 expected["mismatches"] = MANIFEST_FAILURES.get(case_id, [])
                 if not divergence:
                     observed["mismatches"] = [(m["code"], m["model_id"]) for m in payload["mismatches"]]
+            elif not divergence and cli_args[0] in ("m1-check", "m2-check"):
+                model = cli_args[0][:2].upper()
+                fixture = lab10.sha256_file(lab10.MODEL_FILES[model])
+                if (payload.get("model_sha256") != fixture or payload.get("model") != model
+                        or payload.get("mutant") != cli_args[-1]
+                        or payload.get("checker_sha256") != lab10.sha256_file(CHECKER_SCRIPT)):
+                    divergence = "wrong model input or checker"
+                else:
+                    observed.update(states=payload["states_explored"], transitions=payload["transitions_checked"],
+                                    fault=payload["violated_invariant"])
+            elif not divergence and cli_args[0] == "refine-check":
+                observed["fault"] = payload.get("error_code")
 
         events.append(
             {
@@ -623,7 +636,11 @@ def run_e2e(events_path: Path | None, lane: str, tree: str, search_seconds: int)
         "missing_lanes": missing_lanes,
         "events_path": str(out_events),
     }
-    print(json.dumps(summary, indent=2, sort_keys=True))
+    if landing_run:
+        for event in events:
+            print("row=lab10 " + json.dumps(event, sort_keys=True))
+    else:
+        print(json.dumps(summary, indent=2, sort_keys=True))
     return exit_code
 
 
@@ -946,9 +963,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--events", type=Path, default=None, help="Optional JSONL events output path")
     parser.add_argument("--tree", default="unbound", help="Full harness tree label from the snapshot export")
+    parser.add_argument("--landing-run", type=uuid.UUID, help="Emit bounded case rows for an exported landing run")
     parser.add_argument("--search-seconds", type=int, default=60, help="Wall time budget per standalone TLC search")
     parser.add_argument("-v", "--verbose", action="store_true", help="Verbose unit test output")
     args = parser.parse_args(argv)
+    if args.landing_run and (args.lane != "bounded-readiness" or args.tree == "unbound" or args.unit):
+        parser.error("--landing-run requires a tree-bound bounded-readiness run")
     if not 1 <= args.search_seconds <= 86400:
         parser.error("expected 1 to 86400 seconds per search")
     if not re.fullmatch(r"(unbound|[0-9a-f]{40}|[0-9a-f]{64})", args.tree):
@@ -958,7 +978,7 @@ def main(argv: list[str] | None = None) -> int:
         runner = unittest.TextTestRunner(verbosity=2 if args.verbose else 1)
         result = runner.run(suite)
         return 0 if result.wasSuccessful() else 1
-    return run_e2e(args.events, args.lane, args.tree, args.search_seconds)
+    return run_e2e(args.events, args.lane, args.tree, args.search_seconds, args.landing_run)
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 use fos_frame_sync::AllocBudget;
 use fos_lab::oracle::{self, Fault};
@@ -188,6 +189,27 @@ fn to_nuc_rights(r: RefRights) -> NucRights {
     NucRights::from_bits(u64::from(r.bits()))
 }
 
+fn empty_ref_rights() -> RefRights {
+    static EMPTY: OnceLock<RefRights> = OnceLock::new();
+    *EMPTY.get_or_init(|| {
+        let mut m = RefModel::new(4);
+        let _ = m.step(RefOp::Carve(ROOT, 2));
+        let Ok(RefReply::Handle(h0)) = m.step(RefOp::Create(1, 0)) else {
+            unreachable!("empty_ref_rights seed create");
+        };
+        let Ok(RefReply::Handle(h1)) = m.step(RefOp::Duplicate(
+            h0,
+            RefRights::READ.with(RefRights::DUPLICATE),
+        )) else {
+            unreachable!("empty_ref_rights seed dup1");
+        };
+        let Ok(RefReply::Handle(h2)) = m.step(RefOp::Duplicate(h1, RefRights::WRITE)) else {
+            unreachable!("empty_ref_rights seed dup2");
+        };
+        m.state().entries[&h2.slot].rights
+    })
+}
+
 fn to_ref_rights(r: NucRights) -> RefRights {
     let bits = r.bits();
     let mut built: Option<RefRights> = None;
@@ -205,8 +227,7 @@ fn to_ref_rights(r: NucRights) -> RefRights {
             });
         }
     }
-    built
-        .expect("fos-reference::Rights cannot represent empty rights outside internal intersection")
+    built.unwrap_or_else(empty_ref_rights)
 }
 
 fn to_nuc_handle(h: RefHandle) -> HandleValue {
@@ -644,9 +665,22 @@ pub fn run_hand_worked_and_seeded_faults() -> Result<(), String> {
             }),
         ];
         for (idx, op) in ops.into_iter().enumerate() {
-            // Seeded fault checks on projected Nucleus state!
+            // Seeded fault checks on projected Nucleus state across all LAB.04 fault classes!
+            if idx == 1 {
+                // RefusalMutated: refused Carve(ROOT, 8) mutates free balance in a corrupted copy!
+                let before = project_state(&pair.nucleus);
+                let reply = pair
+                    .step_checked(0, idx + 1, op, false)
+                    .map_err(|d| format!("{d:?}"))?;
+                let mut corrupted = project_state(&pair.nucleus);
+                corrupted.accounts[ROOT].free -= 1;
+                if oracle::check(&before, op, reply, &corrupted) != Err(Fault::RefusalMutated) {
+                    return Err("oracle failed to catch seeded RefusalMutated on Nucleus".into());
+                }
+                continue;
+            }
             if idx == 5 {
-                // Inject rights resurrection (WRITE bit resurrected on READ-only Duplicate) into a copy!
+                // Rights: rights resurrection (WRITE bit resurrected on READ-only Duplicate) into a copy!
                 let before = project_state(&pair.nucleus);
                 let reply = pair
                     .step_checked(0, idx + 1, op, false)
@@ -661,16 +695,38 @@ pub fn run_hand_worked_and_seeded_faults() -> Result<(), String> {
                 }
                 continue;
             }
-            if idx == 12 {
-                // Inject double refund on Close into a copy!
+            if idx == 11 {
+                // Settlement: forging a second transition on already-Aborted ticket #0!
                 let before = project_state(&pair.nucleus);
                 let reply = pair
                     .step_checked(0, idx + 1, op, false)
                     .map_err(|d| format!("{d:?}"))?;
                 let mut corrupted = project_state(&pair.nucleus);
-                corrupted.accounts[ROOT].free += 1;
-                if oracle::check(&before, op, reply, &corrupted) != Err(Fault::Budget) {
+                corrupted.tickets[0].decision = RefDecision::Committed;
+                if oracle::check(&before, op, reply, &corrupted) != Err(Fault::Settlement) {
+                    return Err(
+                        "oracle failed to catch seeded Settlement mutation on Nucleus".into(),
+                    );
+                }
+                continue;
+            }
+            if idx == 12 {
+                // Budget (double refund) AND Quiescence (unrevoked home object surviving Close)!
+                let before = project_state(&pair.nucleus);
+                let reply = pair
+                    .step_checked(0, idx + 1, op, false)
+                    .map_err(|d| format!("{d:?}"))?;
+                let mut bad_budget = project_state(&pair.nucleus);
+                bad_budget.accounts[ROOT].free += 1;
+                if oracle::check(&before, op, reply, &bad_budget) != Err(Fault::Budget) {
                     return Err("oracle failed to catch seeded double refund on Nucleus".into());
+                }
+                let mut bad_quiescence = project_state(&pair.nucleus);
+                bad_quiescence.objects[0].revoked = false;
+                if oracle::check(&before, op, reply, &bad_quiescence) != Err(Fault::Quiescence) {
+                    return Err(
+                        "oracle failed to catch seeded Quiescence violation on Nucleus".into(),
+                    );
                 }
                 continue;
             }
@@ -681,6 +737,99 @@ pub fn run_hand_worked_and_seeded_faults() -> Result<(), String> {
         let root = &pair.nucleus.accounts()[ROOT];
         if (root.free, root.spent, root.escrow) != (10, 2, 0) {
             return Err(format!("page_size={page_size}: wrong final root {root:?}"));
+        }
+
+        // Exact `docs/spec/nucleus-objects.md` transferred-handle + stale-reuse vector,
+        // PLUS Ownership (implicit home move), Authority (stale read returning Ok),
+        // AND empty-rights Duplicate (`(READ|DUPLICATE) & WRITE == 0`) with zero panic!
+        let mut xfer = DifferentialPair::new_cost(16, page_size)?;
+        let _ = xfer
+            .step_checked(1, 1, RefOp::Carve(ROOT, 6), false)
+            .map_err(|d| format!("{d:?}"))?;
+        let _ = xfer
+            .step_checked(1, 2, RefOp::Carve(ROOT, 6), false)
+            .map_err(|d| format!("{d:?}"))?;
+        let Ok(RefReply::Handle(h0)) = xfer
+            .step_checked(1, 3, RefOp::Create(1, 77), false)
+            .map_err(|d| format!("{d:?}"))?
+        else {
+            return Err("expected Handle from Create".into());
+        };
+        let Ok(RefReply::Handle(h1)) = xfer
+            .step_checked(
+                1,
+                4,
+                RefOp::Duplicate(
+                    h0,
+                    RefRights::READ
+                        .with(RefRights::TRANSFER)
+                        .with(RefRights::DUPLICATE),
+                ),
+                false,
+            )
+            .map_err(|d| format!("{d:?}"))?
+        else {
+            return Err("expected Handle from Duplicate".into());
+        };
+        // Step 5: Transfer slot 1 -> slot 2 (region 1 -> region 2); verify seeded Ownership fault!
+        let before_xfer = project_state(&xfer.nucleus);
+        let xfer_op = RefOp::Transfer(h1, 2);
+        let xfer_reply = xfer
+            .step_checked(1, 5, xfer_op, false)
+            .map_err(|d| format!("{d:?}"))?;
+        let Ok(RefReply::Handle(h2)) = xfer_reply else {
+            return Err("expected Handle from Transfer".into());
+        };
+        let mut bad_owner = project_state(&xfer.nucleus);
+        bad_owner.objects[0].home = 2;
+        if oracle::check(&before_xfer, xfer_op, xfer_reply, &bad_owner) != Err(Fault::Ownership) {
+            return Err("oracle failed to catch seeded Ownership mutation on Transfer".into());
+        }
+        // Also verify empty-rights Duplicate (`(READ|TRANSFER|DUPLICATE) & WRITE == 0`) works cleanly!
+        let Ok(RefReply::Handle(empty_h)) = xfer
+            .step_checked(1, 6, RefOp::Duplicate(h2, RefRights::WRITE), false)
+            .map_err(|d| format!("{d:?}"))?
+        else {
+            return Err("expected Handle from empty-rights Duplicate".into());
+        };
+        if xfer.reference.state().entries[&empty_h.slot].rights.bits() != 0 {
+            return Err("expected empty rights bits == 0".into());
+        }
+        let _ = xfer
+            .step_checked(1, 7, RefOp::Release(empty_h), false)
+            .map_err(|d| format!("{d:?}"))?;
+        // Release slot 2 (h2), then Create twice to reuse slots 1 & 2 at generation 2!
+        let _ = xfer
+            .step_checked(1, 8, RefOp::Release(h2), false)
+            .map_err(|d| format!("{d:?}"))?;
+        let _ = xfer
+            .step_checked(1, 9, RefOp::Create(1, 100), false)
+            .map_err(|d| format!("{d:?}"))?;
+        let _ = xfer
+            .step_checked(1, 10, RefOp::Create(2, 200), false)
+            .map_err(|d| format!("{d:?}"))?;
+        // Stale read of h2 (slot 2, gen 1) MUST return Err(Stale); forging Ok(Value(77)) triggers Authority!
+        let before_stale = project_state(&xfer.nucleus);
+        let stale_op = RefOp::Read(h2);
+        let stale_reply = xfer
+            .step_checked(1, 11, stale_op, false)
+            .map_err(|d| format!("{d:?}"))?;
+        if stale_reply != Err(Refusal::Stale) {
+            return Err(format!(
+                "expected Stale on reused slot read, got {stale_reply:?}"
+            ));
+        }
+        let after_stale = project_state(&xfer.nucleus);
+        if oracle::check(
+            &before_stale,
+            stale_op,
+            Ok(RefReply::Value(77)),
+            &after_stale,
+        ) != Err(Fault::Authority)
+        {
+            return Err(
+                "oracle failed to catch seeded Authority fault on stale handle read".into(),
+            );
         }
     }
     Ok(())

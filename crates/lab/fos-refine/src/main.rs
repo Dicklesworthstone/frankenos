@@ -14,7 +14,7 @@ fn main() -> ExitCode {
     let res: Result<(), String> = match args.get(1).map(String::as_str) {
         Some("hand-worked") => run_hand_worked_and_seeded_faults().map(|()| {
             println!(
-                "{{\"check\":\"hand-worked-diff\",\"status\":\"passed\",\"page_sizes\":[4096,16384],\"seeded_faults_caught\":[\"Rights\",\"Budget\"]}}"
+                "{{\"check\":\"hand-worked-diff\",\"status\":\"passed\",\"page_sizes\":[4096,16384],\"empty_rights_intersection_verified\":true,\"seeded_faults_caught\":[\"RefusalMutated\",\"Rights\",\"Settlement\",\"Budget\",\"Quiescence\",\"Ownership\",\"Authority\"]}}"
             );
         }),
         Some("funded-guests-grace") => run_funded_guests_grace_differential().map(|()| {
