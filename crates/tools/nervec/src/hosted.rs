@@ -793,6 +793,89 @@ fn send_hosted_rpc(sock_path: &Path, request: &JsonValue) -> Result<JsonValue, S
     parse_json(reply.trim()).map_err(|e| format!("invalid reply JSON from hosted service: {e}"))
 }
 
+/// One request sent to the hosted service and the completion it returned, if any.
+#[derive(Clone, Debug)]
+pub struct Exchange {
+    pub request: JsonValue,
+    pub response: Option<JsonValue>,
+}
+
+/// Send `request` and record the exchange for the transcript comparison.
+fn rpc(
+    exchanges: &mut Vec<Exchange>,
+    sock_path: &Path,
+    request: &JsonValue,
+) -> Result<JsonValue, String> {
+    let response = send_hosted_rpc(sock_path, request)?;
+    exchanges.push(Exchange {
+        request: request.clone(),
+        response: Some(response.clone()),
+    });
+    Ok(response)
+}
+
+/// Judge a hosted transcript on its own (`fos-jdt`).
+///
+/// Every surface must carry a nonzero denominator. Every invocation must have
+/// exactly its own completion: the receipt must name the request's surface
+/// and method, and the service's request ids must run without a gap, so a
+/// dropped or swapped completion fails. Every receipt must be typed `Hosted`,
+/// never `Simulated`. Returns the exchange count per surface.
+pub fn compare_hosted_transcript(exchanges: &[Exchange]) -> Result<BTreeMap<String, i64>, String> {
+    let mut counts: BTreeMap<String, i64> = ["ipc", "mcp", "cli"]
+        .iter()
+        .map(|s| (s.to_string(), 0))
+        .collect();
+    let mut previous: Option<u64> = None;
+    for (i, exchange) in exchanges.iter().enumerate() {
+        let sent = |key: &str| exchange.request.get(key).and_then(JsonValue::as_str);
+        let (Some(surface), Some(method)) = (sent("surface"), sent("method")) else {
+            return Err(format!("exchange {i}: request names no surface or method"));
+        };
+        let Some(response) = &exchange.response else {
+            return Err(format!(
+                "exchange {i}: dropped completion for {surface} {method}"
+            ));
+        };
+        let Some(meta) = response.get("meta") else {
+            return Err(format!("exchange {i}: completion carries no receipt"));
+        };
+        let field = |key: &str| meta.get(key).and_then(JsonValue::as_str).unwrap_or("");
+        if field("surface") != surface || field("schema") != format!("fos.lease.{method}.v1") {
+            return Err(format!(
+                "exchange {i}: swapped invocation: sent {surface} {method}, completion is {} {}",
+                field("surface"),
+                field("schema")
+            ));
+        }
+        if field("embedding") != "Hosted" {
+            return Err(format!(
+                "exchange {i}: receipt typed {:?}, not Hosted",
+                field("embedding")
+            ));
+        }
+        let Some(id) = field("request_id")
+            .strip_prefix("req-")
+            .and_then(|n| n.parse::<u64>().ok())
+        else {
+            return Err(format!("exchange {i}: receipt has no request id"));
+        };
+        if let Some(prev) = previous
+            && id != prev + 1
+        {
+            return Err(format!(
+                "exchange {i}: dropped completion between request ids {prev} and {id}"
+            ));
+        }
+        previous = Some(id);
+        *counts.entry(surface.to_string()).or_insert(0) += 1;
+    }
+    if let Some((surface, _)) = counts.iter().find(|(_, n)| **n == 0) {
+        return Err(format!("surface {surface} has a zero test denominator"));
+    }
+    Ok(counts)
+}
+
 struct ServerGuard {
     sock_path: PathBuf,
     handle: Option<thread::JoinHandle<()>>,
@@ -813,6 +896,15 @@ impl Drop for ServerGuard {
 /// Run the integrated hosted `fos.lease@1` sample over a real Unix-domain socket
 /// across IPC, MCP, and CLI surfaces (`fos-jdt`).
 pub fn run_hosted_sample(sock_path: &Path) -> Result<JsonValue, String> {
+    run_hosted_sample_transcript(sock_path).map(|(report, _)| report)
+}
+
+/// [`run_hosted_sample`], also returning every exchange. The transcript has
+/// already passed [`compare_hosted_transcript`].
+pub fn run_hosted_sample_transcript(
+    sock_path: &Path,
+) -> Result<(JsonValue, Vec<Exchange>), String> {
+    let mut exchanges = Vec::new();
     if sock_path.exists() {
         return Err(format!(
             "refusing to bind over existing socket path {}",
@@ -883,7 +975,7 @@ pub fn run_hosted_sample(sock_path: &Path) -> Result<JsonValue, String> {
                 ]),
             ),
         ]);
-        let resp = send_hosted_rpc(sock_path, &req)?;
+        let resp = rpc(&mut exchanges, sock_path, &req)?;
         if resp.get("ok") != Some(&JsonValue::Bool(false))
             || resp.get("exit_code") != Some(&JsonValue::Int(5))
             || resp
@@ -930,7 +1022,7 @@ pub fn run_hosted_sample(sock_path: &Path) -> Result<JsonValue, String> {
                 ]),
             ),
         ]);
-        let resp = send_hosted_rpc(sock_path, &req)?;
+        let resp = rpc(&mut exchanges, sock_path, &req)?;
         if resp.get("ok") != Some(&JsonValue::Bool(true)) {
             return Err(format!("acquire failed on {surface}: {resp:?}"));
         }
@@ -972,7 +1064,7 @@ pub fn run_hosted_sample(sock_path: &Path) -> Result<JsonValue, String> {
             ("grants", JsonValue::Array(Vec::new())),
             ("args", jobj(vec![])),
         ]);
-        let resp = send_hosted_rpc(sock_path, &req)?;
+        let resp = rpc(&mut exchanges, sock_path, &req)?;
         let raw = resp.to_canonical_string();
         if raw.contains("HOSTILE_FOREIGN_TEXT_CANARY") {
             return Err(format!(
@@ -1015,7 +1107,7 @@ pub fn run_hosted_sample(sock_path: &Path) -> Result<JsonValue, String> {
             ("grants", JsonValue::Array(Vec::new())),
             ("args", jobj(vec![("id", jstr(&acquired_lease_id))])),
         ]);
-        let resp = send_hosted_rpc(sock_path, &req)?;
+        let resp = rpc(&mut exchanges, sock_path, &req)?;
         let dhash = resp
             .get("meta")
             .and_then(|m| m.get("data_hash"))
@@ -1034,7 +1126,8 @@ pub fn run_hosted_sample(sock_path: &Path) -> Result<JsonValue, String> {
     }
 
     // 4b. Show requesting foreign fields WITHOUT clearance -> Withheld (never Absent, never leaks canary).
-    let show_withheld = send_hosted_rpc(
+    let show_withheld = rpc(
+        &mut exchanges,
         sock_path,
         &jobj(vec![
             ("surface", jstr("cli")),
@@ -1066,7 +1159,8 @@ pub fn run_hosted_sample(sock_path: &Path) -> Result<JsonValue, String> {
     }
 
     // 5a. Revoke with dry_run=true previews fence without mutating or fencing the live token!
-    let revoke_dry = send_hosted_rpc(
+    let revoke_dry = rpc(
+        &mut exchanges,
         sock_path,
         &jobj(vec![
             ("surface", jstr("cli")),
@@ -1112,8 +1206,8 @@ pub fn run_hosted_sample(sock_path: &Path) -> Result<JsonValue, String> {
             ]),
         ),
     ]);
-    let rev1 = send_hosted_rpc(sock_path, &revoke_req)?;
-    let rev2 = send_hosted_rpc(sock_path, &revoke_req)?;
+    let rev1 = rpc(&mut exchanges, sock_path, &revoke_req)?;
+    let rev2 = rpc(&mut exchanges, sock_path, &revoke_req)?;
     if rev1.get("data") != rev2.get("data") {
         return Err("idempotent revoke retry changed RevokeReceipt".to_string());
     }
@@ -1125,7 +1219,8 @@ pub fn run_hosted_sample(sock_path: &Path) -> Result<JsonValue, String> {
         return Err(format!("expected SyncPending on revoke, got {handoff:?}"));
     }
 
-    let premature_reacquire = send_hosted_rpc(
+    let premature_reacquire = rpc(
+        &mut exchanges,
         sock_path,
         &jobj(vec![
             ("surface", jstr("mcp")),
@@ -1155,7 +1250,8 @@ pub fn run_hosted_sample(sock_path: &Path) -> Result<JsonValue, String> {
         ));
     }
 
-    let write_old = send_hosted_rpc(
+    let write_old = rpc(
+        &mut exchanges,
         sock_path,
         &jobj(vec![
             ("surface", jstr("ipc")),
@@ -1183,7 +1279,8 @@ pub fn run_hosted_sample(sock_path: &Path) -> Result<JsonValue, String> {
         ));
     }
 
-    let sync_done = send_hosted_rpc(
+    let sync_done = rpc(
+        &mut exchanges,
         sock_path,
         &jobj(vec![
             ("surface", jstr("ipc")),
@@ -1203,7 +1300,8 @@ pub fn run_hosted_sample(sock_path: &Path) -> Result<JsonValue, String> {
     }
 
     // Reacquire succeeds cleanly ONLY after handoff is Ready.
-    let reacquire = send_hosted_rpc(
+    let reacquire = rpc(
+        &mut exchanges,
         sock_path,
         &jobj(vec![
             ("surface", jstr("mcp")),
@@ -1237,7 +1335,8 @@ pub fn run_hosted_sample(sock_path: &Path) -> Result<JsonValue, String> {
         .and_then(JsonValue::as_str)
         .unwrap_or("")
         .to_string();
-    let rev_succ = send_hosted_rpc(
+    let rev_succ = rpc(
+        &mut exchanges,
         sock_path,
         &jobj(vec![
             ("surface", jstr("ipc")),
@@ -1257,7 +1356,8 @@ pub fn run_hosted_sample(sock_path: &Path) -> Result<JsonValue, String> {
     if rev_succ.get("ok") != Some(&JsonValue::Bool(true)) {
         return Err(format!("revoke successor failed: {rev_succ:?}"));
     }
-    let sync_fail = send_hosted_rpc(
+    let sync_fail = rpc(
+        &mut exchanges,
         sock_path,
         &jobj(vec![
             ("surface", jstr("ipc")),
@@ -1281,7 +1381,8 @@ pub fn run_hosted_sample(sock_path: &Path) -> Result<JsonValue, String> {
     {
         return Err(format!("expected Failed handoff outcome: {sync_fail:?}"));
     }
-    let after_failed_sync = send_hosted_rpc(
+    let after_failed_sync = rpc(
+        &mut exchanges,
         sock_path,
         &jobj(vec![
             ("surface", jstr("cli")),
@@ -1348,5 +1449,15 @@ pub fn run_hosted_sample(sock_path: &Path) -> Result<JsonValue, String> {
         JsonValue::Bool(true),
     );
     report.insert("reacquire_ok".to_string(), JsonValue::Bool(true));
-    Ok(JsonValue::Object(report))
+    let denominators = compare_hosted_transcript(&exchanges)?;
+    report.insert(
+        "surface_denominators".to_string(),
+        JsonValue::Object(
+            denominators
+                .into_iter()
+                .map(|(surface, n)| (surface, JsonValue::Int(n)))
+                .collect(),
+        ),
+    );
+    Ok((JsonValue::Object(report), exchanges))
 }

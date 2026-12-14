@@ -3,8 +3,8 @@
 
 use nervec::check::check_evolution;
 use nervec::codegen::{generate_bundle, verify_wire_against_generated, write_bundle};
-use nervec::hosted::run_hosted_sample;
-use nervec::json::{decode_strict_u64, parse_json};
+use nervec::hosted::{Exchange, compare_hosted_transcript, run_hosted_sample_transcript};
+use nervec::json::{JsonValue, decode_strict_u64, parse_json};
 use nervec::parser::parse_and_validate;
 use nervec::validator::validate_binding_trace_json;
 use std::fs;
@@ -174,7 +174,8 @@ fn appendix_d_lossless_json_and_wide_integers() {
 fn fos_jdt_hosted_sample_agrees_across_ipc_mcp_cli() {
     let dir = socket_dir("hosted");
     let sock = dir.join("lease.sock");
-    let report = run_hosted_sample(&sock).expect("hosted sample must pass");
+    let (report, transcript) =
+        run_hosted_sample_transcript(&sock).expect("hosted sample must pass");
     assert_eq!(
         report.get("embedding").and_then(|v| v.as_str()),
         Some("Hosted")
@@ -187,6 +188,63 @@ fn fos_jdt_hosted_sample_agrees_across_ipc_mcp_cli() {
         report.get("reacquire_ok").and_then(|v| v.as_bool()),
         Some(true)
     );
+
+    // The transcript is judged on its own: a nonzero denominator per surface.
+    let counts = compare_hosted_transcript(&transcript).expect("real transcript must compare");
+    for surface in ["ipc", "mcp", "cli"] {
+        assert!(counts[surface] > 0, "zero denominator on {surface}");
+    }
+    let rejects = |mutated: &[Exchange], reason: &str| {
+        let err = compare_hosted_transcript(mutated).expect_err(reason);
+        assert!(err.contains(reason), "expected {reason:?}, got {err:?}");
+    };
+    // A dropped completion fails, whether missing outright or absent from the stream.
+    let mut dropped = transcript.clone();
+    dropped[3].response = None;
+    rejects(&dropped, "dropped completion");
+    let mut removed = transcript.clone();
+    removed.remove(3);
+    rejects(&removed, "dropped completion between request ids");
+    // A swapped invocation fails: completions exchanged between two different calls.
+    let mut swapped = transcript.clone();
+    let second = swapped[1].response.take();
+    swapped[1].response = swapped[0].response.take();
+    swapped[0].response = second;
+    rejects(&swapped, "swapped invocation");
+    // A simulated receipt fails the hosted comparison.
+    let mut simulated = transcript.clone();
+    set_str(
+        simulated[0].response.as_mut().expect("completion"),
+        &["meta", "embedding"],
+        "Simulated",
+    );
+    rejects(&simulated, "not Hosted");
+    // A surface with no exchanges fails even when every other check holds.
+    let mut no_cli = transcript.clone();
+    for exchange in &mut no_cli {
+        if exchange.request.get("surface").and_then(JsonValue::as_str) == Some("cli") {
+            set_str(&mut exchange.request, &["surface"], "ipc");
+            let response = exchange.response.as_mut().expect("completion");
+            set_str(response, &["meta", "surface"], "ipc");
+        }
+    }
+    rejects(&no_cli, "zero test denominator");
+}
+
+/// Replace the string at `path` in a JSON object tree.
+fn set_str(value: &mut JsonValue, path: &[&str], new: &str) {
+    let (last, parents) = path.split_last().expect("non-empty path");
+    let mut current = value;
+    for key in parents {
+        let JsonValue::Object(map) = current else {
+            panic!("{key}: not an object")
+        };
+        current = map.get_mut(*key).expect("present key");
+    }
+    let JsonValue::Object(map) = current else {
+        panic!("{last}: not an object")
+    };
+    map.insert((*last).to_string(), JsonValue::Str(new.to_string()));
 }
 
 #[test]
