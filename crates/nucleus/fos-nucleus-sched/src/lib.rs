@@ -940,7 +940,10 @@ impl Scheduler {
         }
         {
             let rq = self.cpus.get_mut(cpu).ok_or(SchedError::InvalidCpu)?;
-            if let Err(err) = rq.lock_state.acquire(LockClass::RunQueue(cpu), budget, hook) {
+            if let Err(err) = rq
+                .lock_state
+                .acquire(LockClass::RunQueue(cpu), budget, hook)
+            {
                 if let Some(old_cpu) = was_on_cpu
                     && let Some(old_rq) = self.cpus.get_mut(old_cpu)
                 {
@@ -1037,11 +1040,12 @@ impl Scheduler {
         };
         // Prevent a long-sleeping group from hoarding unlimited virtual-runtime credit on wake.
         if woke_from_blocked {
-            let other_active_in_group = self.threads.as_slice().iter().any(|&(other_id, ref rec)| {
-                other_id != tid
-                    && rec.group == gid
-                    && matches!(rec.state, ThreadState::Ready | ThreadState::Running { .. })
-            });
+            let other_active_in_group =
+                self.threads.as_slice().iter().any(|&(other_id, ref rec)| {
+                    other_id != tid
+                        && rec.group == gid
+                        && matches!(rec.state, ThreadState::Ready | ThreadState::Running { .. })
+                });
             if !other_active_in_group
                 && let Some(min_active) = self
                     .groups
@@ -1103,7 +1107,10 @@ impl Scheduler {
                 continue;
             }
             let rq = self.cpus.get_mut(cpu).ok_or(SchedError::InvalidCpu)?;
-            if let Err(err) = rq.lock_state.acquire(LockClass::RunQueue(cpu), budget, hook) {
+            if let Err(err) = rq
+                .lock_state
+                .acquire(LockClass::RunQueue(cpu), budget, hook)
+            {
                 let _ = rq.inbox.push(ticket, hook);
                 return Err(err.into());
             }
@@ -1612,7 +1619,10 @@ impl Scheduler {
 
         let mut item = {
             let rq = self.cpus.get_mut(cpu).ok_or(SchedError::InvalidCpu)?;
-            if let Err(err) = rq.lock_state.acquire(LockClass::RunQueue(cpu), budget, hook) {
+            if let Err(err) = rq
+                .lock_state
+                .acquire(LockClass::RunQueue(cpu), budget, hook)
+            {
                 let _ = self.debited_finalizer_tickets.pop();
                 return Err(err.into());
             }
@@ -1919,7 +1929,10 @@ impl Scheduler {
 
         {
             let rq = self.cpus.get_mut(cpu).ok_or(SchedError::InvalidCpu)?;
-            if let Err(err) = rq.lock_state.acquire(LockClass::RunQueue(cpu), budget, hook) {
+            if let Err(err) = rq
+                .lock_state
+                .acquire(LockClass::RunQueue(cpu), budget, hook)
+            {
                 if let Some((slot_id, slot_gen)) = slot
                     && let Some(grp) = self.groups.get_mut(&gid)
                 {
@@ -2183,9 +2196,7 @@ impl SchedulerOracle {
                     if let Some((sid, sgen)) = slot {
                         let slot_ok = sched.group(rec.group).ok().is_some_and(|grp| {
                             grp.slots.slots.as_slice().get(sid).is_some_and(|s| {
-                                s.occupant == Some(tid)
-                                    && s.generation == sgen
-                                    && !s.relinquishing
+                                s.occupant == Some(tid) && s.generation == sgen && !s.relinquishing
                             })
                         });
                         if !slot_ok {
