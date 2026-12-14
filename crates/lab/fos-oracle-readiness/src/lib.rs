@@ -493,104 +493,106 @@ pub fn run_fos_lt0_controls(
 ) -> Result<(SeededFaultReport, SeededFaultReport), String> {
     validate_page_size(page_size)?;
     let mut model = Model::new(12);
-    model
-        .step(Op::Carve(ROOT, 5))
-        .map_err(|e| format!("{e:?}"))?;
-    model
-        .step(Op::Carve(ROOT, 5))
-        .map_err(|e| format!("{e:?}"))?;
-    let Ok(Reply::Handle(h0)) = model.step(Op::Create(1, 100)) else {
-        return Err("create failed".to_string());
+    let original = Handle {
+        slot: 0,
+        generation: 1,
     };
-    let Ok(Reply::Handle(ro)) = model.step(Op::Duplicate(h0, Rights::READ.with(Rights::TRANSFER)))
-    else {
-        return Err("dup failed".to_string());
+    let sender = Handle {
+        slot: 1,
+        generation: 1,
     };
-    // Transfer attenuated read-only handle to region 2 (holder != home!).
-    let before_xfer = model.state().clone();
-    let op_xfer = Op::Transfer(ro, 2);
-    let reply_xfer = model.step(op_xfer);
-    let Ok(Reply::Handle(moved_ro)) = reply_xfer else {
-        return Err(format!("transfer failed: {reply_xfer:?}"));
+    let moved = Handle {
+        slot: 2,
+        generation: 1,
     };
-    check(&before_xfer, op_xfer, reply_xfer, model.state())
-        .map_err(|f| format!("clean transfer fault: {f:?}"))?;
-
-    // Defect A: Revive WRITE right on the attenuated transferred handle!
-    let mut revived = model.state().clone();
-    if let Some(entry) = revived.entries.get_mut(&moved_ro.slot) {
-        entry.rights = Rights::ALL;
+    let mask = Rights::READ.with(Rights::TRANSFER);
+    // Transfer installs in a distinct slot before retiring the sender. After
+    // Release, both slots are vacant and the sender's is allocated first.
+    let trace = [
+        (Op::Carve(ROOT, 5), Ok(Reply::Child(1))),
+        (Op::Carve(ROOT, 5), Ok(Reply::Child(2))),
+        (Op::Create(1, 100), Ok(Reply::Handle(original))),
+        (Op::Duplicate(original, mask), Ok(Reply::Handle(sender))),
+        (Op::Transfer(sender, 2), Ok(Reply::Handle(moved))),
+        (Op::Release(moved), Ok(Reply::Done)),
+        (
+            Op::Create(2, 200),
+            Ok(Reply::Handle(Handle {
+                generation: 2,
+                ..sender
+            })),
+        ),
+        (
+            Op::Create(2, 201),
+            Ok(Reply::Handle(Handle {
+                generation: 2,
+                ..moved
+            })),
+        ),
+        (Op::Read(moved), Err(Refusal::Stale)),
+    ];
+    let mut rights_fault = None;
+    let mut stale_fault = None;
+    for (index, (op, expected)) in trace.into_iter().enumerate() {
+        let step = index + 1;
+        let before = model.state().clone();
+        let reply = model.step(op);
+        if reply != expected {
+            return Err(format!("step {step}: expected {expected:?}, got {reply:?}"));
+        }
+        let after = model.state();
+        check(&before, op, reply, after)
+            .map_err(|f| format!("step {step}: clean oracle fault {f:?}"))?;
+        verify_live_census(after)
+            .map_err(|(owner, _, _)| format!("step {step}: census mismatch for {owner}"))?;
+        match op {
+            Op::Transfer(..) => {
+                let mut revived = after.clone();
+                let entry = revived
+                    .entries
+                    .get_mut(&moved.slot)
+                    .ok_or_else(|| format!("step {step}: missing transferred handle"))?;
+                entry.rights = Rights::ALL;
+                rights_fault = Some((step, check(&before, op, reply, &revived).err()));
+            }
+            Op::Read(_) => {
+                // Return the replacement object's value for the stale token.
+                let forged = Ok(Reply::Value(201));
+                stale_fault = Some((step, check(&before, op, forged, after).err()));
+            }
+            _ => {}
+        }
     }
-    let err_a = check(&before_xfer, op_xfer, reply_xfer, &revived).err();
+    let (transfer_step, err_a) = rights_fault.ok_or("missing transfer control")?;
+    let (read_step, err_b) = stale_fault.ok_or("missing stale read control")?;
     let obs_a = err_a.map(fault_label).unwrap_or("NONE").to_string();
+    let obs_b = err_b.map(fault_label).unwrap_or("NONE").to_string();
     let rep_a = SeededFaultReport {
         unit: "fos-lt0",
         control_id: "revived-rights-on-attenuated-handle",
         page_size,
         detected: err_a == Some(Fault::Rights),
-        failing_step: 5,
+        failing_step: transfer_step,
         expected_fault: "Rights",
         observed_fault: obs_a.clone(),
         missing_owner: None,
         trace_sha256: sha256_hex(
-            format!("fos-lt0|revived-rights|page={page_size}|step=5|fault={obs_a}").as_bytes(),
+            format!("fos-lt0|revived-rights|page={page_size}|step={transfer_step}|fault={obs_a}")
+                .as_bytes(),
         ),
     };
-
-    // Release `moved_ro` (freeing slot 2; slot 1 was already freed by Transfer(ro, 2)) and allocate
-    // fresh handles until `moved_ro.slot` is reused at a higher generation!
-    model
-        .step(Op::Release(moved_ro))
-        .map_err(|e| format!("{e:?}"))?;
-    let Ok(Reply::Handle(reused_sender_slot)) = model.step(Op::Create(2, 200)) else {
-        return Err("recreate sender slot failed".to_string());
-    };
-    let reused = if reused_sender_slot.slot == moved_ro.slot {
-        reused_sender_slot
-    } else {
-        let Ok(Reply::Handle(second)) = model.step(Op::Create(2, 201)) else {
-            return Err("recreate moved slot failed".to_string());
-        };
-        second
-    };
-    if reused.slot != moved_ro.slot || reused.generation <= moved_ro.generation {
-        return Err(format!(
-            "expected slot reuse with higher generation: old={moved_ro:?} new={reused:?}"
-        ));
-    }
-
-    // Defect B: Attempt to accept obsolete generation `moved_ro` on the reused slot!
-    let before_stale = model.state().clone();
-    let op_stale = Op::Read(moved_ro);
-    let real_reply = model.step(op_stale);
-    if real_reply != Err(Refusal::Stale) {
-        return Err(format!(
-            "model must refuse obsolete generation: {real_reply:?}"
-        ));
-    }
-    check(&before_stale, op_stale, real_reply, model.state())
-        .map_err(|f| format!("clean stale refusal fault: {f:?}"))?;
-    // Mutate reply to falsely accept the stale generation with the reused object's value!
-    let reused_val = model.state().objects[model.state().entries[&reused.slot].object].value;
-    let err_b = check(
-        &before_stale,
-        op_stale,
-        Ok(Reply::Value(reused_val)),
-        model.state(),
-    )
-    .err();
-    let obs_b = err_b.map(fault_label).unwrap_or("NONE").to_string();
     let rep_b = SeededFaultReport {
         unit: "fos-lt0",
         control_id: "obsolete-generation-accepted-after-reuse",
         page_size,
         detected: err_b == Some(Fault::Authority),
-        failing_step: 8,
+        failing_step: read_step,
         expected_fault: "Authority",
         observed_fault: obs_b.clone(),
         missing_owner: None,
         trace_sha256: sha256_hex(
-            format!("fos-lt0|obsolete-gen|page={page_size}|step=8|fault={obs_b}").as_bytes(),
+            format!("fos-lt0|obsolete-gen|page={page_size}|step={read_step}|fault={obs_b}")
+                .as_bytes(),
         ),
     };
 

@@ -927,14 +927,23 @@ fn real() {
 
         let deps = fs::read_to_string(repo_root().join("registries/deps.toml")).expect("deps.toml");
 
-        // 1. Live registries/deps.toml carries 4 zero-dep decided rows and 6 honest [OPEN] rows
-        // (4 §32.5 areas + 2 GOV.09 G2 dev-tool rows until owner review and constellation.lock pins).
+        // Four open §32.5 areas, two GOV.09 tools and the LAB.10 TLC jar.
         let live_rep = check_deps_text(&deps, &[]).expect("live deps.toml must pass GOV.06");
-        assert_eq!(live_rep.decisions, 10);
+        assert_eq!(live_rep.decisions, 11);
         assert_eq!(live_rep.decided, 4);
-        assert_eq!(live_rep.open, 6);
-        assert_eq!(live_rep.tools, 2);
+        assert_eq!(live_rep.open, 7);
+        assert_eq!(live_rep.tools, 3);
         assert_eq!(live_rep.closure_edges, 0);
+
+        for wrong in [
+            deps.replacen("jar_sha256 = ", "llvm = ", 1),
+            deps.replacen("jar_sha256 = \"", "jar_sha256 = \"z", 1),
+            deps.replacen("tool = \"tlc\"", "tool = \"other\"", 1),
+        ] {
+            let err = check_deps_text(&wrong, &[]).unwrap_err();
+            assert_eq!(err.key, "DEP-TOOL-TLC");
+            assert_eq!(err.reason, RegistryReason::InvalidToolRow);
+        }
 
         // Smuggling crates under live [OPEN] rows (DEP-CERTS or DEP-COMPRESS) fails closed.
         let open_smuggle = vec![DepClosureObservation {
@@ -1032,10 +1041,10 @@ unsafe_digest = \"22222222222222222222222222222222222222222222222222222222222222
         ];
         let rep = check_deps_text(&reviewed_deps, &clean_edges)
             .expect("synthetic reviewed fixture must pass GOV.06");
-        assert_eq!(rep.decisions, 10);
+        assert_eq!(rep.decisions, 11);
         assert_eq!(rep.decided, 6);
-        assert_eq!(rep.open, 4);
-        assert_eq!(rep.tools, 2);
+        assert_eq!(rep.open, 5);
+        assert_eq!(rep.tools, 3);
         assert_eq!(rep.closure_edges, 3);
 
         // Seeded fault 1 (fos-oiv1l Notes): substitute an unreviewed transitive dep in a permitted family.

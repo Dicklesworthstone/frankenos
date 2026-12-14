@@ -13,6 +13,62 @@ directories) and locked Cargo edges from `scripts/cargo_inventory.py`. This
 static checker cannot replace MIR macro-expansion analysis (`GOV.09`) or formal
 model execution (`LAB.10`).
 
+### TLC trace checks (§29.7, fos-czq)
+
+The development tool row for TLC pins the Java archive by SHA-256.
+The GenMC and proof compiler rows still require their LLVM versions.
+An open tool row permits a development run only. The checker must match
+the pinned bytes before launching Java and must never mark a pending
+proof or a native implementation qualified.
+
+For each supplied history, constrain the checked-in M1 and M2 actions
+to that sequence. Use the independent 12-unit fixture with regions
+0–2, two tickets, cleanup reserve 2, three slots, two objects and
+generations 1–3. Region 2 is the external receiver in M2. The M1
+projection checks the lifetime of child 1. Require every step, at
+most two consecutive explicit scheduler yields, and a final close.
+Check the earlier issued token against actual enabled access after
+slot reuse and object revocation. Only the complete trace may loop at
+its terminal state. A deadlock before then identifies the first
+impossible event. Require one initial state, one new state per event,
+all eight model invariants and an exhausted queue.
+
+For the cost projection of the LAB.11 example, grant 5 of 12,
+reject an 8-unit carve into an unused child and spend 2. Observe
+free, spent and escrow balances independently. The root must have
+10 free and 2 spent after the child closes. An observed refusal
+requires the underlying action to be disabled for that reason.
+Balance observations may follow close. They cannot advance the model.
+
+This is a bounded trace query. The standalone model configurations
+have different bounds and terminal conditions. Their search results
+and implementation histories require separate evidence.
+
+Keep standalone deadlock detection enabled. A fully spent root can
+idle only when every child is absent or closed, every reservation is
+settled and no guest remains. An empty handle table can idle only if
+no fresh object or no reusable generation remains. In either case
+require that no protocol transition is enabled. This makes the final
+stutter explicit without introducing any new reachable state. A
+disabled protocol with a live reservation or entry must still deadlock.
+The transfer fixture for LAB.04 uses three objects for the original
+and both replacements, and leaves the two-object LAB.10 bounds intact.
+
+With Java and Python 3.11+ installed, set `FOS_TLC_JAR` to the local
+archive pinned by `DEP-TOOL-TLC` in `registries/deps.toml`. Run
+`python3 -IB scripts/fos_refine.py` for the hand-worked history or
+`python3 -IB scripts/test_fos_refine.py -v` for the full trace suite.
+Every completed query prints the directory containing its TLC log,
+models and typed inputs. Replay the LAB.10 history with
+`python3 -IB scripts/fos_refine.py --history "$directory/history.json"`.
+Run `python3 -IB scripts/test_fos_refine.py Trace.test_exhaustion_is_distinct_from_stuck_work`
+for the standalone terminal conditions. The LAB.10 runner's
+`--lane full-external` checks the exact trace inventory and the expected
+first failure for each corrupted history. Its overall verdict remains
+incomplete without the standalone searches and GenMC.
+Compare the history, mapper and model hashes across runs. Each new
+invocation gets its own run identifier. Exit 2 means missing coverage.
+
 ## Objects and transitions
 
 The runner owns both inputs. Keep the reviewed requirements separate from the

@@ -127,12 +127,21 @@ Access(h, reqRight) ==
           /\ reqRight \in slotRights[s]
           /\ UNCHANGED vars
 
-Next ==
+Protocol ==
     \/ \E r \in Regions, o \in Objects, s \in Slots : Create(r, o, s)
     \/ \E src, dst \in Slots, mask \in SUBSET RightsSet : Duplicate(src, dst, mask)
     \/ \E src, dst \in Slots, target \in Regions : Transfer(src, dst, target)
     \/ \E s \in Slots : ReleaseEntry(s) \/ RevokeObject(s)
     \/ \E h \in issuedLog, req \in {"READ", "WRITE"} : Access(h, req)
+
+\* Release retires an entry, never an object id or a spent generation.
+\* Only an empty table with no remaining capacity can end the run.
+Terminal ==
+    /\ \A s \in Slots : ~slotLive[s]
+    /\ ((\A o \in Objects : objLive[o]) \/ (\A s \in Slots : slotGen[s] = MaxGen))
+
+Idle == Terminal /\ ~ENABLED Protocol /\ UNCHANGED vars
+Next == Protocol \/ Idle
 
 \* Safety Invariants (FOS-INV-02, FOS-INV-03)
 TypeOK ==

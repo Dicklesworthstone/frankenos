@@ -177,7 +177,7 @@ CloseRegion(r) ==
           /\ spentCost' = [spentCost EXCEPT ![r] = 0, ![p] = @ + remSpent]
           /\ UNCHANGED <<parent, escrowCost, cleanupLeft, oblState, oblOwner, oblCost, oblSettleCount, activeGuests>>
 
-Next ==
+Protocol ==
     \/ \E p, c \in Regions, amt \in 1..RootBudget : CarveChild(p, c, amt)
     \/ \E r \in Regions, amt \in 1..RootBudget : Spend(r, amt)
     \/ \E r \in Regions : EnterGuest(r) \/ LeaveGuest(r)
@@ -185,6 +185,17 @@ Next ==
     \/ \E o \in Obligations : CommitObligation(o) \/ AbortObligation(o)
     \/ \E r \in Regions : RequestCancel(r) \/ EnterDrain(r) \/ EnterFinalize(r) \/ CloseRegion(r)
     \/ \E r \in Regions, o \in Obligations : ForcedFinalizeStep(r, o)
+
+\* Spend can exhaust the finite experiment even without a child.
+\* A reserved ticket, guest or unfinished close can never end it.
+Terminal ==
+    /\ phase[0] = "Open" /\ spentCost[0] = RootBudget
+    /\ \A r \in Regions : freeCost[r] = 0 /\ escrowCost[r] = 0 /\ activeGuests[r] = 0
+    /\ \A r \in Regions \ {0} : phase[r] \in {"Unallocated", "Closed"}
+    /\ \A o \in Obligations : oblState[o] # "Reserved"
+
+Idle == Terminal /\ ~ENABLED Protocol /\ UNCHANGED vars
+Next == Protocol \/ Idle
 
 \* Safety Invariants (FOS-INV-04, FOS-INV-06, FOS-INV-07)
 TypeOK ==

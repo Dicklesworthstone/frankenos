@@ -185,3 +185,25 @@ unsafe_digest = "none"
 no_c = false
 removal_path = "retire-when-genmc-supports-workspace-llvm-never-ships"
 plan_ref = "§29.7,§29.11,§32.2"
+
+[[decisions]]
+id = "DEP-TOOL-TLC"
+area = "dev-tool"
+tool = "tlc"
+pin = "v1.7.4 5a47802"
+jar_sha256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
+source = "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar"
+ships = false
+need = "Run the M1 and M2 TLA+ transition relations on independent LAB.10 histories"
+status = "open"
+owner = "owner"
+review_due = "2026-12-31"
+deciding_gate = "G0"
+scope = "tool"
+why_no_suite = "[OPEN] The bounded Python checks do not execute TLA+ actions. TLC is a development tool pending review."
+admitted_crates = []
+transitive_closure = []
+unsafe_digest = "none"
+no_c = true
+removal_path = "retire-when-replaced-by-reviewed-tla-trace-checker"
+plan_ref = "§29.7,§32.2"

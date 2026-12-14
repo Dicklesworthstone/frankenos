@@ -2055,10 +2055,19 @@ fn parse_and_validate_deps(
             let pin = table.get_str("pin").unwrap_or("").trim();
             let llvm = table.get_str("llvm").unwrap_or("").trim();
             let source = table.get_str("source").unwrap_or("").trim();
+            // Pin the TLC jar separately from the tools that consume LLVM IR.
+            let valid_runtime = if tool == "tlc" || id == "DEP-TOOL-TLC" {
+                tool == "tlc"
+                    && id == "DEP-TOOL-TLC"
+                    && !table.fields.contains_key("llvm")
+                    && table.get_str("jar_sha256").is_some_and(is_valid_hex64)
+            } else {
+                is_valid_llvm_version(llvm) && !table.fields.contains_key("jar_sha256")
+            };
             if !is_valid_tool_ident(tool)
                 || is_placeholder_value(pin)
                 || pin.bytes().any(|b| b < 0x20 || b == 0x7f)
-                || !is_valid_llvm_version(llvm)
+                || !valid_runtime
                 || !is_valid_tool_source(source)
             {
                 return Err(finding(

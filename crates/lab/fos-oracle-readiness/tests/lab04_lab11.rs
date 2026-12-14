@@ -52,11 +52,20 @@ fn fos_lt0_attenuated_transferred_handle_and_obsolete_generation_controls() {
         let (revived, stale_gen) = run_fos_lt0_controls(page_size).expect("fos-lt0 controls");
         assert!(revived.detected, "revived rights must trip Rights oracle");
         assert_eq!(revived.observed_fault, "Rights");
+        assert_eq!(revived.failing_step, 5);
         assert!(
             stale_gen.detected,
             "obsolete generation after slot reuse must trip Authority oracle"
         );
         assert_eq!(stale_gen.observed_fault, "Authority");
+        // Both vacant slots are filled before the stale read, at steps 7 and 8.
+        assert_eq!(stale_gen.failing_step, 9);
+        assert_eq!(
+            stale_gen.trace_sha256,
+            fos_oracle_readiness::sha256::sha256_hex(
+                format!("fos-lt0|obsolete-gen|page={page_size}|step=9|fault=Authority").as_bytes()
+            )
+        );
     }
 }
 
