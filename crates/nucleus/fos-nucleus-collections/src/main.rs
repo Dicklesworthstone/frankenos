@@ -34,8 +34,10 @@ fn cmd_vec_check() -> ExitCode {
     model.extend_from_slice(&slice);
     let popped = fvec.pop();
     let m_popped = model.pop();
-    let sw = fvec.try_swap_remove(5).ok();
-    let m_sw = Some(model.swap_remove(5));
+    let Ok(sw) = fvec.try_swap_remove(5) else {
+        return ExitCode::from(1);
+    };
+    let m_sw = model.swap_remove(5);
     let oob_refused = fvec.try_swap_remove(9999) == Err(CollectionError::IndexOutOfBounds);
 
     let ok = fvec.as_slice() == model.as_slice() && popped == m_popped && sw == m_sw && oob_refused;
@@ -67,7 +69,12 @@ fn cmd_map_check() -> ExitCode {
         let val = state & 0xFFFF_FFFF;
         match op {
             0 | 1 => {
-                let r1 = fmap.try_insert(key, val, &mut budget).ok().flatten();
+                let Ok(r1) = fmap.try_insert(key, val, &mut budget) else {
+                    println!(
+                        "{{\"unit\":\"fos-c6l\",\"status\":\"failed\",\"reason\":\"unexpected_insert_error\"}}"
+                    );
+                    return ExitCode::from(1);
+                };
                 let r2 = model.insert(key, val);
                 if r1 != r2 {
                     println!(
@@ -173,13 +180,16 @@ fn cmd_alloc_fail_sweep() -> ExitCode {
 
 fn cmd_radix_check() -> ExitCode {
     let mut budget = AllocBudget::unlimited();
-    let dir = Arc::new(RadixDirectory::try_new(64, 4, 128, &mut budget).expect("dir"));
-    let mut writer = RadixWriter::try_new(128, &mut budget).expect("writer");
+    let dir = Arc::new(RadixDirectory::try_new(256, 4, 128, &mut budget).expect("dir"));
+    let mut writer = RadixWriter::try_for_directory(&dir, &mut budget).expect("writer");
     let hook = Arc::new(CountingYield::default());
     let mut model: BTreeMap<usize, u64> = BTreeMap::new();
 
-    // Seed keys 0..16
-    for k in 0..16 {
+    // Seed keys across two sparse root buckets (0..8 and 192..200).
+    let keys: [usize; 16] = [
+        0, 1, 2, 3, 4, 5, 6, 7, 192, 193, 194, 195, 196, 197, 198, 199,
+    ];
+    for &k in &keys {
         let v = (k as u64) * 100 + 1;
         writer
             .try_insert(&dir, k, v, &mut budget, hook.as_ref())
@@ -187,7 +197,7 @@ fn cmd_radix_check() -> ExitCode {
         model.insert(k, v);
     }
 
-    // Concurrent lock-free readers while writer mutates, deletes, reclaims, and reuses slots.
+    // Concurrent lock-free readers verifying every observed value is valid for that exact key!
     let done = Arc::new(AtomicBool::new(false));
     let mut readers = Vec::new();
     for reader_id in 1usize..=2 {
@@ -198,8 +208,16 @@ fn cmd_radix_check() -> ExitCode {
             let mut reads = 0usize;
             while !flag.load(Ordering::Acquire) {
                 let guard = d.pin(reader_id, h.as_ref())?;
-                for k in 0..16 {
-                    let _ = d.lookup(&guard, k, h.as_ref())?;
+                for &k in &keys {
+                    if let Some(v) = d.lookup(&guard, k, h.as_ref())? {
+                        let is_seed = v == (k as u64) * 100 + 1;
+                        let is_round = v >= 10_000
+                            && (1..=8).contains(&(v / 10_000))
+                            && (v % 10_000) == (k as u64);
+                        if !is_seed && !is_round {
+                            return Err(CollectionError::KeyOutOfRange);
+                        }
+                    }
                     reads += 1;
                 }
                 drop(guard);
@@ -210,7 +228,7 @@ fn cmd_radix_check() -> ExitCode {
     }
 
     for round in 1u64..=8 {
-        for k in 0..16 {
+        for &k in &keys {
             if (k as u64 + round).is_multiple_of(3) {
                 let _ = writer
                     .remove(&dir, k, &mut budget, hook.as_ref())
@@ -243,7 +261,7 @@ fn cmd_radix_check() -> ExitCode {
     // Final quiescent check against independent BTreeMap sequential model.
     let _ = writer.reclaim(&dir, &NoopYield);
     let guard = dir.pin(0, &NoopYield).expect("final pin");
-    for k in 0..16 {
+    for &k in &keys {
         let got = dir.lookup(&guard, k, &NoopYield).expect("final lookup");
         let exp = model.get(&k).copied();
         if got != exp {
@@ -255,12 +273,14 @@ fn cmd_radix_check() -> ExitCode {
     }
     drop(guard);
 
-    let ok = writer.reclaim(&dir, &NoopYield) == 0 || writer.pending_reclaim_len() == 0;
+    let _ = writer.reclaim(&dir, &NoopYield);
+    let ok = writer.pending_reclaim_len() == 0 && dir.allocated_leaf_count() == 2;
     println!(
-        "{{\"unit\":\"fos-e6n\",\"status\":\"{}\",\"concurrent_reads\":{},\"pending_reclaim\":{},\"model_equal\":true}}",
+        "{{\"unit\":\"fos-e6n\",\"status\":\"{}\",\"concurrent_reads\":{},\"pending_reclaim\":{},\"allocated_leaves\":{},\"model_equal\":true}}",
         if ok { "passed" } else { "failed" },
         total_reads,
-        writer.pending_reclaim_len()
+        writer.pending_reclaim_len(),
+        dir.allocated_leaf_count()
     );
     if ok {
         ExitCode::SUCCESS

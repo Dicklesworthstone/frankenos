@@ -96,6 +96,8 @@ pub enum SyncError {
     NotInIrqFrame,
     NotInNmiFrame,
     AlreadyInNmiFrame,
+    IrqMasked,
+    GenerationExhausted,
     CancelledBeforeAcquire,
     AlreadyWaiting(u64),
     NotWaiting(u64),
@@ -111,7 +113,8 @@ pub enum SyncError {
 // ---------------------------------------------------------------------------
 
 const PUB_EMPTY: u8 = 0;
-const PUB_READY: u8 = 1;
+const PUB_CLAIMING: u8 = 1;
+const PUB_READY: u8 = 2;
 
 /// Single-shot atomic publication cell verifying Release/Acquire happens-before
 /// of non-synchronized payload stores on weak memory models.
@@ -130,17 +133,21 @@ impl PubCell {
         }
     }
 
-    /// Correct Release publication: payload and tag stores happen-before the Release store.
+    /// Correct Release publication: claims exclusive writer state via CAS BEFORE storing
+    /// payload and tag (preventing concurrent-publisher tearing), then publishes with Release.
     pub fn publish(&self, payload: u64, tag: u64, hook: &dyn YieldHook) -> Result<(), SyncError> {
-        if self.state.load(Ordering::Acquire) != PUB_EMPTY {
-            return Err(SyncError::AlreadyPublished);
-        }
+        self.state
+            .compare_exchange(
+                PUB_EMPTY,
+                PUB_CLAIMING,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            )
+            .map_err(|_| SyncError::AlreadyPublished)?;
         self.payload.store(payload, Ordering::Relaxed);
         self.tag.store(tag, Ordering::Relaxed);
         hook.yield_at("pub_before_release");
-        self.state
-            .compare_exchange(PUB_EMPTY, PUB_READY, Ordering::Release, Ordering::Relaxed)
-            .map_err(|_| SyncError::AlreadyPublished)?;
+        self.state.store(PUB_READY, Ordering::Release);
         Ok(())
     }
 
@@ -290,6 +297,8 @@ const EPOCH_MASK: u64 = !PIN_BIT;
 const SLOT_FREE: u8 = 0;
 const SLOT_LIVE: u8 = 1;
 const SLOT_RETIRED: u8 = 2;
+const SLOT_RECLAIMING: u8 = 3;
+const MAX_SAFE_GENERATION: u64 = (1u64 << 47) - 1;
 
 /// Generation-checked epoch reclamation domain shared by lock-free readers and writers.
 pub struct EpochDomain {
@@ -350,8 +359,50 @@ impl ReclaimQueue {
         }
     }
 
+    pub fn try_with_capacity(capacity: usize, budget: &mut AllocBudget) -> Result<Self, SyncError> {
+        let mut retired = Vec::new();
+        if capacity > 0 {
+            budget.charge()?;
+            retired
+                .try_reserve_exact(capacity)
+                .map_err(|_| SyncError::AllocFailed)?;
+        }
+        Ok(Self { retired })
+    }
+
     pub fn pending_len(&self) -> usize {
         self.retired.len()
+    }
+
+    /// Reserve space for one additional retired entry up front (fallible, before unlink).
+    pub fn try_reserve_one(&mut self, budget: &mut AllocBudget) -> Result<(), SyncError> {
+        budget.charge()?;
+        if self.retired.len() == self.retired.capacity() {
+            self.retired
+                .try_reserve(1)
+                .map_err(|_| SyncError::AllocFailed)?;
+        }
+        Ok(())
+    }
+
+    /// Retire a slot using already-reserved queue headroom (never allocates after unlink).
+    pub fn retire_reserved(
+        &mut self,
+        domain: &EpochDomain,
+        slot_idx: usize,
+        generation: u64,
+        hook: &dyn YieldHook,
+    ) -> Result<u64, SyncError> {
+        if self.retired.len() == self.retired.capacity() {
+            return Err(SyncError::AllocFailed);
+        }
+        let retire_epoch = domain.mark_retired(slot_idx, generation, hook)?;
+        self.retired.push(RetiredEntry {
+            slot_idx,
+            generation,
+            retire_epoch,
+        });
+        Ok(retire_epoch)
     }
 
     /// Retire a live slot and advance the domain epoch.
@@ -363,17 +414,8 @@ impl ReclaimQueue {
         budget: &mut AllocBudget,
         hook: &dyn YieldHook,
     ) -> Result<u64, SyncError> {
-        budget.charge()?;
-        self.retired
-            .try_reserve(1)
-            .map_err(|_| SyncError::AllocFailed)?;
-        let retire_epoch = domain.mark_retired(slot_idx, generation, hook)?;
-        self.retired.push(RetiredEntry {
-            slot_idx,
-            generation,
-            retire_epoch,
-        });
-        Ok(retire_epoch)
+        self.try_reserve_one(budget)?;
+        self.retire_reserved(domain, slot_idx, generation, hook)
     }
 
     /// Reclaim every retired slot whose `retire_epoch < min_pinned_epoch`.
@@ -438,6 +480,10 @@ impl EpochDomain {
         self.global_epoch.load(Ordering::Acquire)
     }
 
+    pub fn slot_count(&self) -> usize {
+        self.slot_states.len()
+    }
+
     /// Pin `reader_slot` at the current global epoch, returning a lifetime-bound guard.
     pub fn pin(
         &self,
@@ -479,6 +525,9 @@ impl EpochDomain {
             return Err(SyncError::InvalidSlotIndex);
         }
         let generation = self.slot_generations[slot_idx].load(Ordering::Acquire);
+        if generation == 0 || generation > MAX_SAFE_GENERATION {
+            return Err(SyncError::GenerationExhausted);
+        }
         self.slot_payloads[slot_idx].store(payload, Ordering::Relaxed);
         hook.yield_at("epoch_publish_slot");
         self.slot_states[slot_idx]
@@ -493,7 +542,7 @@ impl EpochDomain {
         }
         let state = self.slot_states[slot_idx].load(Ordering::Acquire);
         let actual_gen = self.slot_generations[slot_idx].load(Ordering::Acquire);
-        if state == SLOT_FREE {
+        if state == SLOT_FREE || state == SLOT_RECLAIMING {
             return Err(SyncError::UseAfterReclaim {
                 slot: slot_idx,
                 expected_gen,
@@ -507,7 +556,26 @@ impl EpochDomain {
                 actual_gen,
             });
         }
-        Ok(self.slot_payloads[slot_idx].load(Ordering::Relaxed))
+        let payload = self.slot_payloads[slot_idx].load(Ordering::Relaxed);
+        // Post-read validation rejects a stale/unpinned reader racing with finish_reclaim.
+        fence(Ordering::Acquire);
+        let state2 = self.slot_states[slot_idx].load(Ordering::Acquire);
+        let gen2 = self.slot_generations[slot_idx].load(Ordering::Acquire);
+        if state2 == SLOT_FREE || state2 == SLOT_RECLAIMING {
+            return Err(SyncError::UseAfterReclaim {
+                slot: slot_idx,
+                expected_gen,
+                actual_gen: gen2,
+            });
+        }
+        if gen2 != expected_gen {
+            return Err(SyncError::StaleGeneration {
+                slot: slot_idx,
+                expected_gen,
+                actual_gen: gen2,
+            });
+        }
+        Ok(payload)
     }
 
     fn mark_retired(
@@ -551,12 +619,27 @@ impl EpochDomain {
     }
 
     fn finish_reclaim(&self, slot_idx: usize, expected_gen: u64) {
-        let cur = self.slot_generations[slot_idx].load(Ordering::Acquire);
-        if cur == expected_gen {
-            self.slot_generations[slot_idx].store(cur.wrapping_add(1), Ordering::Release);
-            self.slot_payloads[slot_idx].store(0, Ordering::Relaxed);
-            self.slot_states[slot_idx].store(SLOT_FREE, Ordering::Release);
+        if self.slot_states[slot_idx]
+            .compare_exchange(
+                SLOT_RETIRED,
+                SLOT_RECLAIMING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return;
         }
+        let cur = self.slot_generations[slot_idx].load(Ordering::Acquire);
+        if cur != expected_gen || cur >= MAX_SAFE_GENERATION {
+            // Do not wrap generation or free a mismatched slot; leave permanently retired.
+            self.slot_states[slot_idx].store(SLOT_RETIRED, Ordering::Release);
+            return;
+        }
+        fence(Ordering::SeqCst);
+        self.slot_generations[slot_idx].store(cur + 1, Ordering::Release);
+        self.slot_payloads[slot_idx].store(0, Ordering::Relaxed);
+        self.slot_states[slot_idx].store(SLOT_FREE, Ordering::Release);
     }
 
     pub fn slot_is_free(&self, slot_idx: usize) -> Option<bool> {
@@ -752,6 +835,9 @@ impl CpuLockState {
     pub fn enter_irq(&mut self) -> Result<(), SyncError> {
         if self.current_frame() == ExecFrame::Nmi {
             return Err(SyncError::AlreadyInNmiFrame);
+        }
+        if self.effective_irq_masked() {
+            return Err(SyncError::IrqMasked);
         }
         if self.irq_depth() >= self.max_irq_depth {
             return Err(SyncError::IrqNestingOverflow {

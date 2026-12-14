@@ -17,7 +17,7 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use fos_frame_sync::{AllocBudget, EpochDomain, ReadGuard, ReclaimQueue, SyncError, YieldHook};
 
@@ -27,6 +27,8 @@ pub enum CollectionError {
     IndexOutOfBounds,
     KeyOutOfRange,
     SlotsExhausted,
+    DirectoryMismatch,
+    GenerationExhausted,
     Sync(SyncError),
 }
 
@@ -231,16 +233,22 @@ impl<K: Ord, V> FallibleMap<K, V> {
 }
 
 // ---------------------------------------------------------------------------
-// Lock-Free Lookup Radix Tree with Epoch Reclamation (`fos-e6n`, plan §9.11)
+// 2-Level Sparse Lock-Free Lookup Radix Tree with Epoch Reclamation (`fos-e6n`)
 // ---------------------------------------------------------------------------
 
+pub const RADIX_FANOUT: usize = 64;
 const ENTRY_PRESENT: u64 = 1u64 << 63;
 const SLOT_IDX_BITS: u32 = 16;
 const SLOT_IDX_MASK: u64 = (1u64 << SLOT_IDX_BITS) - 1;
 const GEN_MASK: u64 = (1u64 << 47) - 1;
 
-fn pack_dir_entry(slot_idx: usize, generation: u64) -> u64 {
-    ENTRY_PRESENT | ((generation & GEN_MASK) << SLOT_IDX_BITS) | ((slot_idx as u64) & SLOT_IDX_MASK)
+static NEXT_DIR_ID: AtomicU64 = AtomicU64::new(1);
+
+fn pack_dir_entry(slot_idx: usize, generation: u64) -> Result<u64, CollectionError> {
+    if generation == 0 || generation > GEN_MASK {
+        return Err(CollectionError::GenerationExhausted);
+    }
+    Ok(ENTRY_PRESENT | (generation << SLOT_IDX_BITS) | ((slot_idx as u64) & SLOT_IDX_MASK))
 }
 
 fn unpack_dir_entry(raw: u64) -> Option<(usize, u64)> {
@@ -252,11 +260,25 @@ fn unpack_dir_entry(raw: u64) -> Option<(usize, u64)> {
     Some((slot_idx, generation))
 }
 
-/// Shared read-capable half of the radix tree (`Sync`, lock-free `lookup` under `ReadGuard`).
-/// Fixed radix fan-out: `FANOUT` root entries x `FANOUT` leaf entries per subtree.
+struct RadixLeaf {
+    entries: [AtomicU64; RADIX_FANOUT],
+}
+
+impl RadixLeaf {
+    fn new_empty() -> Self {
+        Self {
+            entries: core::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+}
+
+/// Shared read-capable half of the 2-level sparse 64x64 radix tree (`Sync`, lock-free
+/// zero-allocation `lookup` under `ReadGuard`).
 pub struct RadixDirectory {
+    id: u64,
     key_limit: usize,
-    entries: Box<[AtomicU64]>,
+    root: Box<[AtomicUsize]>,
+    leaves: Box<[RadixLeaf]>,
     domain: EpochDomain,
 }
 
@@ -267,27 +289,58 @@ impl RadixDirectory {
         max_slots: usize,
         budget: &mut AllocBudget,
     ) -> Result<Self, CollectionError> {
-        if key_limit == 0 || key_limit > 4096 || max_slots == 0 || max_slots > 4096 {
+        if key_limit == 0
+            || key_limit > RADIX_FANOUT * RADIX_FANOUT
+            || max_slots == 0
+            || max_slots > 4096
+        {
             return Err(CollectionError::Sync(SyncError::InvalidCapacity));
         }
+        let num_roots = key_limit.div_ceil(RADIX_FANOUT);
+        let max_leaves = num_roots;
+
         budget.charge()?;
-        let mut dir = Vec::new();
-        dir.try_reserve_exact(key_limit)
+        let mut root = Vec::new();
+        root.try_reserve_exact(num_roots)
             .map_err(|_| CollectionError::AllocFailed)?;
-        for _ in 0..key_limit {
-            dir.push(AtomicU64::new(0));
+        for _ in 0..num_roots {
+            root.push(AtomicUsize::new(0));
         }
+
+        budget.charge()?;
+        let mut leaves = Vec::new();
+        leaves
+            .try_reserve_exact(max_leaves)
+            .map_err(|_| CollectionError::AllocFailed)?;
+        for _ in 0..max_leaves {
+            leaves.push(RadixLeaf::new_empty());
+        }
+
         budget.charge()?;
         let domain = EpochDomain::try_new(max_readers, max_slots)?;
+        let id = NEXT_DIR_ID.fetch_add(1, Ordering::Relaxed);
         Ok(Self {
+            id,
             key_limit,
-            entries: dir.into_boxed_slice(),
+            root: root.into_boxed_slice(),
+            leaves: leaves.into_boxed_slice(),
             domain,
         })
     }
 
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
     pub fn key_limit(&self) -> usize {
         self.key_limit
+    }
+
+    pub fn allocated_leaf_count(&self) -> usize {
+        self.root
+            .iter()
+            .filter(|r| r.load(Ordering::Acquire) != 0)
+            .count()
     }
 
     pub fn domain(&self) -> &EpochDomain {
@@ -303,10 +356,7 @@ impl RadixDirectory {
         Ok(self.domain.pin(reader_slot, hook)?)
     }
 
-    /// Lock-free, ZERO-ALLOCATION lookup of `key` under a pinned `ReadGuard`.
-    /// Reads the packed `(slot_idx, generation)` directory word with `Acquire` and
-    /// validates the payload through `ReadGuard::read_slot`, proving no reader ever
-    /// observes a freed or reclaimed slot (`fos-e6n`).
+    /// Lock-free, ZERO-ALLOCATION 2-level sparse lookup of `key` under a pinned `ReadGuard`.
     pub fn lookup(
         &self,
         guard: &ReadGuard<'_>,
@@ -316,8 +366,15 @@ impl RadixDirectory {
         if key >= self.key_limit {
             return Err(CollectionError::KeyOutOfRange);
         }
-        hook.yield_at("radix_lookup_dir");
-        let raw = self.entries[key].load(Ordering::Acquire);
+        let root_idx = key / RADIX_FANOUT;
+        let leaf_off = key % RADIX_FANOUT;
+        hook.yield_at("radix_lookup_root");
+        let leaf_tag = self.root[root_idx].load(Ordering::Acquire);
+        if leaf_tag == 0 {
+            return Ok(None);
+        }
+        hook.yield_at("radix_lookup_leaf");
+        let raw = self.leaves[leaf_tag - 1].entries[leaf_off].load(Ordering::Acquire);
         let Some((slot_idx, expected_gen)) = unpack_dir_entry(raw) else {
             return Ok(None);
         };
@@ -327,26 +384,32 @@ impl RadixDirectory {
     }
 }
 
-/// Single-writer mutator paired with a shared `&RadixDirectory` (or `Arc<RadixDirectory>`).
-/// Manages slot allocation, epoch-deferred retirement, and generation-safe slot reuse.
+/// Single-writer mutator bound by unique `dir_id` to a `RadixDirectory`.
+/// Manages lazy leaf activation, slot allocation, pre-reserved epoch retirement,
+/// and generation-safe slot reuse.
 pub struct RadixWriter {
+    dir_id: u64,
     free_slots: Vec<usize>,
     slot_values: Box<[u64]>,
     reclaim_queue: ReclaimQueue,
+    next_leaf: usize,
+    max_leaves: usize,
     max_slots: usize,
 }
 
 impl RadixWriter {
-    pub fn try_new(max_slots: usize, budget: &mut AllocBudget) -> Result<Self, CollectionError> {
-        if max_slots == 0 || max_slots > 4096 {
-            return Err(CollectionError::Sync(SyncError::InvalidCapacity));
-        }
+    /// Construct a writer bound to `dir`, pre-allocating slot tracking and reclaim headroom.
+    pub fn try_for_directory(
+        dir: &RadixDirectory,
+        budget: &mut AllocBudget,
+    ) -> Result<Self, CollectionError> {
+        let max_slots = dir.domain.slot_count();
+        let max_leaves = dir.leaves.len();
         budget.charge()?;
         let mut free_slots = Vec::new();
         free_slots
             .try_reserve_exact(max_slots)
             .map_err(|_| CollectionError::AllocFailed)?;
-        // Push in reverse so slot 0 pops first deterministically.
         for idx in (0..max_slots).rev() {
             free_slots.push(idx);
         }
@@ -356,10 +419,14 @@ impl RadixWriter {
             .try_reserve_exact(max_slots)
             .map_err(|_| CollectionError::AllocFailed)?;
         slot_values.extend(core::iter::repeat_n(0, max_slots));
+        let reclaim_queue = ReclaimQueue::try_with_capacity(max_slots, budget)?;
         Ok(Self {
+            dir_id: dir.id,
             free_slots,
             slot_values: slot_values.into_boxed_slice(),
-            reclaim_queue: ReclaimQueue::new(),
+            reclaim_queue,
+            next_leaf: 0,
+            max_leaves,
             max_slots,
         })
     }
@@ -372,9 +439,9 @@ impl RadixWriter {
         self.free_slots.len()
     }
 
-    /// Insert or replace `key -> value`. On replacement, publishes the new slot BEFORE
-    /// swapping the atomic directory entry, then retires the old slot into `ReclaimQueue`
-    /// so any concurrent paused reader continues reading the old slot safely.
+    /// Insert or replace `key -> value`. Lazily activates the target 64-entry leaf bucket,
+    /// reserves retirement headroom BEFORE swapping the atomic leaf word, and retires any
+    /// replaced slot into `ReclaimQueue` with zero post-swap allocation.
     pub fn try_insert(
         &mut self,
         dir: &RadixDirectory,
@@ -383,29 +450,48 @@ impl RadixWriter {
         budget: &mut AllocBudget,
         hook: &dyn YieldHook,
     ) -> Result<Option<u64>, CollectionError> {
+        if dir.id != self.dir_id {
+            return Err(CollectionError::DirectoryMismatch);
+        }
         if key >= dir.key_limit {
             return Err(CollectionError::KeyOutOfRange);
         }
-        // First reclaim any safely retired slots to replenish free_slots (zero allocations!).
         self.reclaim(dir, hook);
 
         let Some(new_slot) = self.free_slots.last().copied() else {
             return Err(CollectionError::SlotsExhausted);
         };
-        let old_raw = dir.entries[key].load(Ordering::Acquire);
-        let old_entry = unpack_dir_entry(old_raw);
 
-        // If replacing an existing key, verify retirement budget BEFORE publishing/swapping
-        // so allocation failure leaves the directory and old slot 100% unchanged!
-        let old_val = if let Some((old_slot, _old_gen)) = old_entry {
-            if budget.fail_at == Some(budget.allocations.saturating_add(1)) {
-                budget.charge()?;
+        let root_idx = key / RADIX_FANOUT;
+        let leaf_off = key % RADIX_FANOUT;
+        let existing_leaf_tag = dir.root[root_idx].load(Ordering::Acquire);
+
+        let old_entry = if existing_leaf_tag != 0 {
+            let old_raw =
+                dir.leaves[existing_leaf_tag - 1].entries[leaf_off].load(Ordering::Acquire);
+            unpack_dir_entry(old_raw)
+        } else {
+            None
+        };
+
+        // Check lazy leaf activation capacity & budget BEFORE any mutation!
+        let need_new_leaf = existing_leaf_tag == 0;
+        if need_new_leaf {
+            if self.next_leaf >= self.max_leaves {
+                return Err(CollectionError::SlotsExhausted);
             }
+            budget.charge()?;
+        }
+
+        // Pre-reserve retirement queue entry BEFORE publishing or swapping the leaf entry!
+        let old_val = if let Some((old_slot, _old_gen)) = old_entry {
+            self.reclaim_queue.try_reserve_one(budget)?;
             Some(self.slot_values[old_slot])
         } else {
             None
         };
 
+        // Publish new value slot first (still invisible in radix directory if this fails).
         self.free_slots.pop();
         let new_gen = match dir.domain.publish_slot(new_slot, value, hook) {
             Ok(g) => g,
@@ -414,20 +500,41 @@ impl RadixWriter {
                 return Err(err.into());
             }
         };
+        let packed = match pack_dir_entry(new_slot, new_gen) {
+            Ok(p) => p,
+            Err(err) => {
+                // Slot was published but never exposed; retire cleanly.
+                let _ = self
+                    .reclaim_queue
+                    .retire_reserved(&dir.domain, new_slot, new_gen, hook);
+                return Err(err);
+            }
+        };
         self.slot_values[new_slot] = value;
-        let packed = pack_dir_entry(new_slot, new_gen);
-        hook.yield_at("radix_insert_swap");
-        dir.entries[key].store(packed, Ordering::Release);
+
+        let leaf_idx = if need_new_leaf {
+            let lid = self.next_leaf;
+            self.next_leaf += 1;
+            dir.leaves[lid].entries[leaf_off].store(packed, Ordering::Release);
+            hook.yield_at("radix_publish_leaf");
+            dir.root[root_idx].store(lid + 1, Ordering::Release);
+            lid
+        } else {
+            let lid = existing_leaf_tag - 1;
+            hook.yield_at("radix_insert_swap");
+            dir.leaves[lid].entries[leaf_off].store(packed, Ordering::Release);
+            lid
+        };
+        let _ = leaf_idx;
 
         if let Some((old_slot, old_gen)) = old_entry {
-            // Retire old slot into deferred queue (reclaim happens only after active readers exit).
             self.reclaim_queue
-                .retire(&dir.domain, old_slot, old_gen, budget, hook)?;
+                .retire_reserved(&dir.domain, old_slot, old_gen, hook)?;
         }
         Ok(old_val)
     }
 
-    /// Delete `key` if present, retiring its slot for deferred epoch reclamation.
+    /// Delete `key` if present, reserving retirement headroom BEFORE unlinking.
     pub fn remove(
         &mut self,
         dir: &RadixDirectory,
@@ -435,27 +542,37 @@ impl RadixWriter {
         budget: &mut AllocBudget,
         hook: &dyn YieldHook,
     ) -> Result<bool, CollectionError> {
+        if dir.id != self.dir_id {
+            return Err(CollectionError::DirectoryMismatch);
+        }
         if key >= dir.key_limit {
             return Err(CollectionError::KeyOutOfRange);
         }
-        let old_raw = dir.entries[key].load(Ordering::Acquire);
+        let root_idx = key / RADIX_FANOUT;
+        let leaf_off = key % RADIX_FANOUT;
+        let leaf_tag = dir.root[root_idx].load(Ordering::Acquire);
+        if leaf_tag == 0 {
+            return Ok(false);
+        }
+        let old_raw = dir.leaves[leaf_tag - 1].entries[leaf_off].load(Ordering::Acquire);
         let Some((old_slot, old_gen)) = unpack_dir_entry(old_raw) else {
             return Ok(false);
         };
-        // Pre-check retirement allocation budget before unlinking from directory!
-        if budget.fail_at == Some(budget.allocations.saturating_add(1)) {
-            budget.charge()?;
-        }
+        // Pre-reserve retirement queue entry BEFORE unlinking from leaf!
+        self.reclaim_queue.try_reserve_one(budget)?;
         hook.yield_at("radix_remove_unlink");
-        dir.entries[key].store(0, Ordering::Release);
+        dir.leaves[leaf_tag - 1].entries[leaf_off].store(0, Ordering::Release);
         self.reclaim_queue
-            .retire(&dir.domain, old_slot, old_gen, budget, hook)?;
+            .retire_reserved(&dir.domain, old_slot, old_gen, hook)?;
         Ok(true)
     }
 
     /// Reclaim every safely retired slot whose `retire_epoch < min_pinned_epoch` and
     /// return freed slot indices to `self.free_slots`. Zero heap allocations!
     pub fn reclaim(&mut self, dir: &RadixDirectory, hook: &dyn YieldHook) -> usize {
+        if dir.id != self.dir_id {
+            return 0;
+        }
         let count = self.reclaim_queue.try_reclaim(&dir.domain, hook);
         if count > 0 {
             for idx in 0..self.max_slots {

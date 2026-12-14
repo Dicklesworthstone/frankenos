@@ -114,18 +114,30 @@ fn fos_c6l_fallible_vec_and_map_match_std_models_and_rollback_on_alloc_failure()
 #[test]
 fn fos_e6n_radix_tree_concurrent_lookup_reclamation_and_linearizable_model() {
     let mut budget = AllocBudget::unlimited();
-    let dir = Arc::new(RadixDirectory::try_new(32, 4, 64, &mut budget).expect("dir"));
-    let mut writer = RadixWriter::try_new(64, &mut budget).expect("writer");
+    let dir = Arc::new(RadixDirectory::try_new(256, 4, 64, &mut budget).expect("dir"));
+    let mut writer = RadixWriter::try_for_directory(&dir, &mut budget).expect("writer");
     let hook = Arc::new(CountingYield::default());
     let mut model = BTreeMap::new();
 
-    // Insert initial entries and verify paused reader sees old value safely across replacement & delete!
+    // Sparse insert at key 131 (root bucket 2, leaf offset 3) activates exactly 1 leaf bucket!
+    assert_eq!(dir.allocated_leaf_count(), 0);
+    assert_eq!(
+        writer
+            .try_insert(&dir, 131, 0x9999, &mut budget, hook.as_ref())
+            .expect("sparse ins 131"),
+        None
+    );
+    assert_eq!(dir.allocated_leaf_count(), 1);
+    model.insert(131usize, 0x9999u64);
+
+    // Insert into root bucket 0 as well -> 2 leaves allocated.
     assert_eq!(
         writer
             .try_insert(&dir, 3, 0x1111, &mut budget, hook.as_ref())
             .expect("ins 3"),
         None
     );
+    assert_eq!(dir.allocated_leaf_count(), 2);
     model.insert(3usize, 0x1111u64);
 
     // Pause reader 0 BEFORE writer replaces key 3, proving reader 0 never hits UseAfterReclaim
@@ -211,20 +223,39 @@ fn fos_e6n_radix_tree_concurrent_lookup_reclamation_and_linearizable_model() {
 #[test]
 fn fos_4sup2_radix_oom_rollback_and_key_bounds_refused() {
     let mut budget = AllocBudget::unlimited();
-    let dir = RadixDirectory::try_new(8, 2, 8, &mut budget).expect("dir");
-    let mut writer = RadixWriter::try_new(8, &mut budget).expect("writer");
+    let dir = RadixDirectory::try_new(128, 2, 8, &mut budget).expect("dir");
+    let other_dir = RadixDirectory::try_new(128, 2, 8, &mut budget).expect("other dir");
+    let mut writer = RadixWriter::try_for_directory(&dir, &mut budget).expect("writer");
+
+    // Cross-directory mismatch MUST fail closed with DirectoryMismatch!
+    assert_eq!(
+        writer.try_insert(&other_dir, 1, 42, &mut budget, &NoopYield),
+        Err(CollectionError::DirectoryMismatch)
+    );
+    assert_eq!(
+        writer.remove(&other_dir, 1, &mut budget, &NoopYield),
+        Err(CollectionError::DirectoryMismatch)
+    );
 
     // Out-of-range key refused fail-closed.
     assert_eq!(
-        writer.try_insert(&dir, 8, 99, &mut budget, &NoopYield),
+        writer.try_insert(&dir, 128, 99, &mut budget, &NoopYield),
         Err(CollectionError::KeyOutOfRange)
     );
     let guard = dir.pin(0, &NoopYield).expect("pin");
     assert_eq!(
-        dir.lookup(&guard, 8, &NoopYield),
+        dir.lookup(&guard, 128, &NoopYield),
         Err(CollectionError::KeyOutOfRange)
     );
     drop(guard);
+
+    // OOM during lazy leaf activation leaves allocated_leaf_count at 0!
+    let mut fail_leaf = AllocBudget::fail_on(1);
+    assert_eq!(
+        writer.try_insert(&dir, 1, 555, &mut fail_leaf, &NoopYield),
+        Err(CollectionError::AllocFailed)
+    );
+    assert_eq!(dir.allocated_leaf_count(), 0);
 
     // Insert key 1, then inject OOM on replace and on remove -> tree stays unchanged!
     assert_eq!(

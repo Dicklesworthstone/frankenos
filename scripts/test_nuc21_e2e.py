@@ -64,17 +64,60 @@ def make_scratch_dir() -> Path:
     return path
 
 
-def strip_line_comments(text: str) -> str:
-    out_lines: list[str] = []
-    for line in text.splitlines():
-        idx = line.find("//")
-        out_lines.append(line[:idx] if idx >= 0 else line)
-    return "\n".join(out_lines)
+def strip_comments_and_strings(text: str) -> str:
+    """Strip Rust // line comments, /* */ block comments (nested), and string literals."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    block_depth = 0
+    in_str = False
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if block_depth > 0:
+            if ch == "/" and nxt == "*":
+                block_depth += 1
+                i += 2
+            elif ch == "*" and nxt == "/":
+                block_depth -= 1
+                i += 2
+            else:
+                if ch == "\n":
+                    out.append("\n")
+                i += 1
+            continue
+        if in_str:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            block_depth = 1
+            i += 2
+            continue
+        if ch == "'" and i + 2 < n and (text[i + 2] == "'" or (text[i + 1] == "\\" and i + 3 < n and text[i + 3] == "'")):
+            i += 4 if text[i + 1] == "\\" else 3
+            continue
+        if ch == '"':
+            in_str = True
+            out.append('"')
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def check_infallible_alloc_lint(path: Path) -> tuple[bool, list[str]]:
     raw = path.read_text(encoding="utf-8")
-    code = strip_line_comments(raw)
+    code = strip_comments_and_strings(raw)
     violations: list[str] = []
     if "#![no_std]" not in code:
         violations.append("missing #![no_std]")

@@ -36,6 +36,32 @@ fn fos_3s1_release_acquire_publication_and_mpsc_inbox_conservation() {
         );
     }
 
+    // Concurrent dual-publisher race: exactly one wins, payload/tag never tear!
+    let race_cell = Arc::new(PubCell::new());
+    let c1 = Arc::clone(&race_cell);
+    let c2 = Arc::clone(&race_cell);
+    let h1 = Arc::clone(&hook);
+    let h2 = Arc::clone(&hook);
+    let t1 = thread::spawn(move || c1.publish(0x1111_1111, 0xAAAA, h1.as_ref()));
+    let t2 = thread::spawn(move || c2.publish(0x2222_2222, 0xBBBB, h2.as_ref()));
+    let got_race = loop {
+        if let Some(pair) = race_cell.try_consume(hook.as_ref()) {
+            break pair;
+        }
+        thread::yield_now();
+    };
+    let r1 = t1.join().expect("join t1");
+    let r2 = t2.join().expect("join t2");
+    assert!(
+        (r1.is_ok() && r2 == Err(SyncError::AlreadyPublished))
+            || (r2.is_ok() && r1 == Err(SyncError::AlreadyPublished))
+    );
+    if r1.is_ok() {
+        assert_eq!(got_race, (0x1111_1111, 0xAAAA));
+    } else {
+        assert_eq!(got_race, (0x2222_2222, 0xBBBB));
+    }
+
     // Lock-free MPSC wake inbox with 2 concurrent producers + 1 consumer under weak memory.
     let inbox = Arc::new(MpscInbox::try_new(16).expect("inbox"));
     let items_per_prod = 12usize;
@@ -105,32 +131,9 @@ fn fos_e4g_irq_safe_locks_nested_delivery_and_nmi_controls() {
         })
     );
 
-    // Nested IRQ delivery: handler cannot release outer guard, cannot take VM/queue locks,
-    // and cannot leak a guard on interrupt return.
-    cpu.enter_irq().expect("irq 1");
-    assert_eq!(
-        cpu.release(LockClass::IrqShared(1), &hook),
-        Err(SyncError::ReleaseWrongFrame {
-            guard_frame: 0,
-            current_frame: 1,
-        })
-    );
-    assert_eq!(
-        cpu.acquire(LockClass::PageTable(2), &mut budget, &hook),
-        Err(SyncError::LockContextRefused(LockClass::PageTable(2)))
-    );
-    cpu.acquire(LockClass::MaskIrq, &mut budget, &hook)
-        .expect("nested irq mask");
-    assert_eq!(
-        cpu.exit_irq(),
-        Err(SyncError::LeakedGuard(LockClass::MaskIrq))
-    );
-    cpu.release(LockClass::MaskIrq, &hook)
-        .expect("release nested mask");
-    cpu.exit_irq().expect("clean irq exit");
-
-    // NMI observes effective IRQ mask (true because outer MaskIrq+IrqShared still held)
-    // and refuses every lock acquisition.
+    // While IRQs are masked (MaskIrq + IrqShared), normal IRQ delivery MUST be refused,
+    // while NMI STILL enters and observes effective_irq_masked() == true.
+    assert_eq!(cpu.enter_irq(), Err(SyncError::IrqMasked));
     assert_eq!(cpu.enter_nmi(), Ok(true));
     assert_eq!(
         cpu.acquire(LockClass::MaskIrq, &mut budget, &hook),
@@ -142,11 +145,39 @@ fn fos_e4g_irq_safe_locks_nested_delivery_and_nmi_controls() {
     );
     cpu.exit_nmi().expect("exit nmi");
 
-    // Unwind outer guards and confirm explicit mask restored to false.
+    // Unwind outer mask+irq guards and confirm explicit mask restored to false.
     cpu.release(LockClass::IrqShared(1), &hook)
         .expect("rel irq");
     cpu.release(LockClass::MaskIrq, &hook).expect("rel mask");
     assert!(!cpu.effective_irq_masked());
+
+    // Nested IRQ delivery interrupting an unmasked PageTable guard: handler cannot release
+    // outer guard, cannot take VM/queue locks, and cannot leak a guard on interrupt return.
+    cpu.acquire(LockClass::PageTable(2), &mut budget, &hook)
+        .expect("outer pt");
+    cpu.enter_irq().expect("irq 1");
+    assert_eq!(
+        cpu.release(LockClass::PageTable(2), &hook),
+        Err(SyncError::ReleaseWrongFrame {
+            guard_frame: 0,
+            current_frame: 1,
+        })
+    );
+    assert_eq!(
+        cpu.acquire(LockClass::PageTable(5), &mut budget, &hook),
+        Err(SyncError::LockContextRefused(LockClass::PageTable(5)))
+    );
+    cpu.acquire(LockClass::MaskIrq, &mut budget, &hook)
+        .expect("nested irq mask");
+    assert_eq!(cpu.enter_irq(), Err(SyncError::IrqMasked));
+    assert_eq!(
+        cpu.exit_irq(),
+        Err(SyncError::LeakedGuard(LockClass::MaskIrq))
+    );
+    cpu.release(LockClass::MaskIrq, &hook)
+        .expect("release nested mask");
+    cpu.exit_irq().expect("clean irq exit");
+    cpu.release(LockClass::PageTable(2), &hook).expect("rel pt");
     cpu.check_thread_exit().expect("clean exit");
 
     // Verify IRQ nesting limit (8) refuses 9th entry without corrupting depth.
