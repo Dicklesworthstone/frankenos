@@ -5,8 +5,9 @@
 
 use fos_oracle_readiness::{
     CensusDrift, VALID_PAGE_SIZES, first_census_break, run_fos_1iq_double_refund,
-    run_fos_lt0_controls, run_fos_ofj_controls, run_fos_vfw_foreign_reference_survival,
-    run_fos_vfw_omitted_retained_mapping, run_hand_worked_12_unit_trace,
+    run_fos_lt0_controls, run_fos_lt0_revoked_ancestor, run_fos_ofj_controls,
+    run_fos_vfw_foreign_reference_survival, run_fos_vfw_omitted_retained_mapping,
+    run_hand_worked_12_unit_trace,
 };
 
 #[test]
@@ -97,6 +98,16 @@ fn fos_lt0_attenuated_transferred_handle_and_obsolete_generation_controls() {
                 format!("fos-lt0|obsolete-gen|page={page_size}|step=9|fault=Authority").as_bytes()
             )
         );
+
+        // Revoked-ancestor reuse: the moved child's first use after the ancestor's revoke
+        // is refused; a forged success there and an un-revoke at the revoke are both caught
+        // at that step.
+        let (forged_read, unrevoked) =
+            run_fos_lt0_revoked_ancestor(page_size).expect("fos-lt0 revoked-ancestor control");
+        assert!(forged_read.detected, "{forged_read:?}");
+        assert_eq!(forged_read.failing_step, 7);
+        assert!(unrevoked.detected, "{unrevoked:?}");
+        assert_eq!(unrevoked.failing_step, 6);
     }
 }
 

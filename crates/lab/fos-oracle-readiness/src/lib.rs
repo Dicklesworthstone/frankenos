@@ -442,6 +442,92 @@ pub fn run_fos_vfw_foreign_reference_survival() -> Result<(), String> {
     Ok(())
 }
 
+/// `fos-lt0`: revoked-ancestor reuse. Create an object, derive a `READ | TRANSFER` child, move
+/// the child to region 2, then revoke through the ancestor (step 6). The child's first use
+/// (step 7) must be refused `Revoked`. Seeded defects, each caught by the oracle at that step:
+/// a forged successful read through the child, and an un-revoke that clears the object's
+/// revoked flag at the revoke itself. Returns `(forged_read, unrevoked)`.
+pub fn run_fos_lt0_revoked_ancestor(
+    page_size: u32,
+) -> Result<(SeededFaultReport, SeededFaultReport), String> {
+    validate_page_size(page_size)?;
+    let mut model = Model::new(12);
+    let (mut original, mut moved, mut object) = (None, None, None);
+    let (mut forged, mut unrevoked) = (None, None);
+    for step in 1..=7usize {
+        let op = match step {
+            1 | 2 => Op::Carve(ROOT, 5),
+            3 => Op::Create(1, 100),
+            4 => Op::Duplicate(
+                original.ok_or("no ancestor handle")?,
+                Rights::READ.with(Rights::TRANSFER),
+            ),
+            5 => Op::Transfer(moved.ok_or("no child handle")?, 2),
+            6 => Op::Revoke(original.ok_or("no ancestor handle")?),
+            _ => Op::Read(moved.ok_or("no moved handle")?),
+        };
+        let before = model.state().clone();
+        let reply = model.step(op);
+        match (step, reply) {
+            (3, Ok(Reply::Handle(h))) => {
+                original = Some(h);
+                object = Some(model.state().objects.len() - 1);
+            }
+            (4 | 5, Ok(Reply::Handle(h))) => moved = Some(h),
+            (1 | 2 | 6, Ok(_)) | (7, Err(Refusal::Revoked)) => {}
+            (_, other) => return Err(format!("step {step} ({op:?}): unexpected {other:?}")),
+        }
+        check(&before, op, reply, model.state())
+            .map_err(|f| format!("step {step} ({op:?}): clean oracle fault {f:?}"))?;
+        verify_live_census(model.state())
+            .map_err(|(owner, _, _)| format!("step {step}: census mismatch for {owner}"))?;
+        if step == 6 {
+            // Seed: the revoke "succeeds" but leaves the object usable.
+            let mut damaged = model.state().clone();
+            let id = object.ok_or("no object")?;
+            damaged.objects[id].revoked = false;
+            unrevoked = Some(check(&before, op, reply, &damaged).err());
+        }
+        if step == 7 {
+            // Seed: the child's first use after the ancestor's revoke is served anyway.
+            let served = Ok(Reply::Value(100));
+            forged = Some(check(&before, op, served, model.state()).err());
+        }
+    }
+    let report =
+        |control: &'static str, step: usize, expected: &'static str, fault: Option<Fault>| {
+            let observed = fault.map(fault_label).unwrap_or("NONE").to_string();
+            SeededFaultReport {
+                unit: "fos-lt0",
+                control_id: control,
+                page_size,
+                detected: fault.is_some_and(|f| fault_label(f) == expected),
+                failing_step: step,
+                expected_fault: expected,
+                trace_sha256: sha256_hex(
+                    format!("fos-lt0|{control}|page={page_size}|step={step}|fault={observed}")
+                        .as_bytes(),
+                ),
+                observed_fault: observed,
+                missing_owner: None,
+            }
+        };
+    Ok((
+        report(
+            "revoked-ancestor-forged-read",
+            7,
+            "Authority",
+            forged.ok_or("no step 7")?,
+        ),
+        report(
+            "revoked-ancestor-unrevoked",
+            6,
+            "Authority",
+            unrevoked.ok_or("no step 6")?,
+        ),
+    ))
+}
+
 /// A seeded drift in the observed live census (`fos-vfw`): from step `at` (1-based) onward,
 /// region `region`'s `memory_local` is off by `delta` units. A retirement with no live entry
 /// to match is `delta = -1` on its owner; a reference the census never tracked is `-1` on the
