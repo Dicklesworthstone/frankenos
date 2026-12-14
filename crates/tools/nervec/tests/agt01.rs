@@ -53,6 +53,28 @@ fn fos_gad_parses_d10_lease_and_rejects_missing_effect_class() {
             .any(|d| d.code == "MissingEffectClass" && d.method.as_deref() == Some("revoke")),
         "expected MissingEffectClass naming `revoke`, got {diags:?}"
     );
+    // The real generator must refuse before emitting any stub for that interface.
+    let dir = temp_dir("gad-no-stub");
+    let broken_path = dir.join("no_effect.nerve");
+    fs::write(&broken_path, &broken).expect("write broken interface");
+    let out = dir.join("out");
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_nervec"))
+        .arg("generate")
+        .arg(&broken_path)
+        .arg("--out")
+        .arg(&out)
+        .output()
+        .expect("run nervec generate");
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert_eq!(run.status.code(), Some(1), "generate must fail: {stdout}");
+    assert!(
+        stdout.contains("MissingEffectClass"),
+        "no diagnostic: {stdout}"
+    );
+    assert!(
+        !out.exists() || fs::read_dir(&out).expect("read out dir").next().is_none(),
+        "a stub was emitted for an interface missing its effect class"
+    );
 
     // Reject opaque channel types and unsafe open enum fallback.
     let opaque_src = r#"
