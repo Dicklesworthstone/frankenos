@@ -22,6 +22,13 @@ import test_gov09_g1_e2e as mir_g1_fixtures
 import test_gov09_g2_e2e as mir_g2_fixtures
 
 PASS, FAIL, MISSING = "passed", "failed", "did not run"
+# GOV.09 G2 runs GenMC on this host, so it judges a host fos-mir-gate built from
+# exactly these bytes into the fresh export (fos-486xw). vmi1152480 is the only
+# worker whose cargo-zigbuild accepts RCH's injected configuration.
+G2_BUILD = "fos-mir-gate-darwin-build"
+G2_WORKER = "vmi1152480"
+G2_TARGET_DIR = "target-g2"
+G2_BIN = f"{G2_TARGET_DIR}/aarch64-apple-darwin/debug/fos-mir-gate"
 # Target -> (source, minimum tests, embedding). Empty bin harnesses earn no credit.
 TARGETS = {
     "fos-lab": ("lab/fos-lab/src/lib.rs", 1, "Simulated"),
@@ -981,6 +988,10 @@ def judge(expected, report):
             results[target] = PASS if (
                 re.search(r"(?m)^\[RCH\] remote \S+ \([\d.]+s\)$", log)
                 and "Finished " in log and "profile" in log) else MISSING
+    # G2 judged whatever binary it found. Only a verified build of these bytes
+    # makes that binary this tree's verifier.
+    if results.get(mir.G2_LANE) == PASS and results.get(G2_BUILD) != PASS:
+        results[mir.G2_LANE] = MISSING
     extra = ([*expected["mir_fixtures"], "fos-mir-gate-test"]
              if "mir_fixtures" in expected else [])
     for name in [*expected["commands"], *expected["fixtures"], *extra]:
@@ -1064,6 +1075,9 @@ def execute(manifest, paths, *, timeout=600):
             # line at interruption, must never create or obscure a verdict.
             stderr = subprocess.PIPE if name in PYTHON_SUITES else subprocess.STDOUT
             env = None
+            if name == G2_BUILD:
+                # RCH returns the artifacts here, inside this run's fresh export.
+                env = {**os.environ, "CARGO_TARGET_DIR": str(ROOT / G2_TARGET_DIR)}
             if name == mir.G2_LANE:
                 env = {**os.environ, "FOS_GENMC_RUN": manifest["run"],
                        "RCH_BUILD_SOURCE": manifest["tree"]}
@@ -1096,6 +1110,17 @@ def execute(manifest, paths, *, timeout=600):
         if rc != 0:
             print(f"{name} exit={rc}", file=sys.stderr)
     return dict(manifest=manifest, receipts=records)
+
+
+def g2_commands(remote):
+    """Cross-build the host verifier from the selected tree, then run G2 against it."""
+    require(remote[-2:] == ["--", "cargo"], "unexpected remote command")
+    build = remote[:-2] + [
+        "--worker", G2_WORKER, "--", "cargo", "zigbuild", "--bins", "-j", "2",
+        "--target", "aarch64-apple-darwin", "--manifest-path", "crates/lab/fos-mir-gate/Cargo.toml",
+        "--locked", "--offline", "--config", "unstable.build-dir-new-layout=false",
+    ]
+    return build, ["python3", "-B", "scripts/test_gov09_g2_e2e.py", "--bin", G2_BIN]
 
 
 def remote_cargo(args):
@@ -1145,10 +1170,7 @@ def main():
         "--locked", "--offline", "-j", "2", "--no-fail-fast",
         "--config", f'env.FOS_MIR_RUN="{run}"', "--", "--show-output",
     ]
-    commands[mir.G2_LANE] = [
-        "python3", "-B", "scripts/test_gov09_g2_e2e.py",
-        "--bin", "crates/lab/fos-mir-gate/target/debug/fos-mir-gate",
-    ]
+    commands[G2_BUILD], commands[mir.G2_LANE] = g2_commands(remote)
     commands[gov02.LANE] = remote + [
         "test", "--locked", "--offline", "-j", "2", "-p", "registry-check",
         "--test", "gov02_e2e", "--config", f'env.FOS_GOV02_RUN="{run}"',

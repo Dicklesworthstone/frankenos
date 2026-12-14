@@ -430,8 +430,7 @@ def main() -> int:
     canary = hashlib.sha256(run_id.encode()).hexdigest()
     work_dir = Path(tempfile.mkdtemp(prefix="fos-gov09-g2-e2e-", dir=os.getenv("BIG_SCRATCH") or None))
     events_path = work_dir / "events.jsonl"
-    replay_cmd = (f"FOS_GENMC_RUN={run_id} python3 -IB scripts/test_gov09_g2_e2e.py --bin "
-                  "crates/lab/fos-mir-gate/target/debug/fos-mir-gate")
+    replay_cmd = f"FOS_GENMC_RUN={run_id} python3 -IB scripts/test_gov09_g2_e2e.py --bin {args.binary}"
     print(f"run={run_id} tree={tree} embedding=Static events={events_path.name} "
           f"kit={'present' if kit.has(KIT) else 'absent'} "
           f"other_rustc={'present' if kit.has(OTHER) else 'absent'} binary={provenance}", flush=True)

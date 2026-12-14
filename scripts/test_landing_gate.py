@@ -5,6 +5,7 @@ import itertools
 import json
 import subprocess
 import unittest
+from unittest import mock
 import uuid
 
 import cargo_inventory as cargo
@@ -1271,9 +1272,10 @@ class Landing(unittest.TestCase):
     def test_mir_g2_lane_reports_did_not_run_without_kit_and_fails_on_defect_or_forgery(self):
         run = str(uuid.uuid4())
         tree = "c" * 40
-        manifest = dict(run=run, tree=tree, base=tree, mode="committed")
-        replay = (f"FOS_GENMC_RUN={run} python3 -IB scripts/test_gov09_g2_e2e.py --bin "
-                  "crates/lab/fos-mir-gate/target/debug/fos-mir-gate")
+        _, lane = gate.g2_commands(["rch", "exec", "--", "cargo"])
+        manifest = dict(run=run, tree=tree, base=tree, mode="committed",
+                        commands={gate.mir.G2_LANE: lane})
+        replay = f"FOS_GENMC_RUN={run} python3 -IB scripts/test_gov09_g2_e2e.py --bin {gate.G2_BIN}"
 
         # 1. Missing binary (exit 2) -> did not run.
         unavail = '{"status": "unavailable", "error": "fos-mir-gate binary not found"}'
@@ -1345,6 +1347,48 @@ class Landing(unittest.TestCase):
         rec = gate.record(manifest, gate.mir.G2_LANE, 0, "row=gov09-g2 " + secret)
         self.assertNotIn(secret, rec["log"])
         self.assertEqual(gate.gov09_g2_verdict(rec["log"], 0, manifest), gate.FAIL)
+
+    def test_g2_lane_counts_only_with_a_verified_build_of_these_bytes(self):
+        remote = ["rch", "exec", "--require-remote", "--base", "b" * 40, "--clean-overlay",
+                  "--source-content-receipt", "--no-overlay", "--", "cargo"]
+        build, lane = gate.g2_commands(remote)
+        split = build.index("--")
+        self.assertEqual(build[:split], remote[:-2] + ["--worker", gate.G2_WORKER])
+        self.assertEqual(build[split + 1:split + 3], ["cargo", "zigbuild"])
+        self.assertEqual(build[build.index("--target") + 1], "aarch64-apple-darwin")
+        self.assertEqual(lane[lane.index("--bin") + 1], gate.G2_BIN)
+        self.assertTrue(gate.G2_BIN.startswith(gate.G2_TARGET_DIR + "/aarch64-apple-darwin/"))
+        with self.assertRaisesRegex(ValueError, "unexpected remote command"):
+            gate.g2_commands(remote[:-1])
+
+        # A receipt for exactly this build command and these bytes.
+        cargo = " ".join(f"'{arg}'" if "=" in arg else arg for arg in build[split + 1:])
+        source = dict(schema="rch.source_content_receipt.v1", root_count=1, worker_id=gate.G2_WORKER,
+                      command_exit_code=0, command_sha256=hashlib.sha256(cargo.encode()).hexdigest(),
+                      roots=[dict(is_primary=True, file_count=1, files=[
+                          dict(path="src", sha256="hash", byte_count=42, executable=False)])])
+        source["receipt_root"] = hashlib.sha256(json.dumps(source, separators=(",", ":")).encode()).hexdigest()
+        built = (f"    Finished `dev` profile [unoptimized + debuginfo] target(s) in 9.4s\n"
+                 f"[RCH] remote {gate.G2_WORKER} (63.4s)\n"
+                 f"[RCH] source content receipt: {json.dumps(source)}\n")
+        expected = dict(self.expected, commands={gate.G2_BUILD: build, gate.mir.G2_LANE: lane})
+
+        def judged(build_log, lane_verdict):
+            rows = [gate.record(expected, gate.mir.G2_LANE, 0, "row=gov09-g2-summary {}")]
+            if build_log is not None:
+                rows.append(gate.record(expected, gate.G2_BUILD, 0, build_log))
+            with mock.patch.object(gate, "gov09_g2_verdict", return_value=lane_verdict):
+                result = gate.judge(expected, dict(manifest=expected, receipts=rows))
+            return result[gate.G2_BUILD], result[gate.mir.G2_LANE]
+
+        self.assertEqual(judged(built, gate.PASS), (gate.PASS, gate.PASS))
+        # No build, or a build without its worker receipt, cannot vouch for the binary.
+        self.assertEqual(judged(None, gate.PASS), (gate.MISSING, gate.MISSING))
+        unverified = built.replace("[RCH] source content receipt: ", "")
+        self.assertEqual(judged(unverified, gate.PASS), (gate.MISSING, gate.MISSING))
+        # A failure stays a failure, and a verified build never promotes an unrun lane.
+        self.assertEqual(judged(None, gate.FAIL)[1], gate.FAIL)
+        self.assertEqual(judged(built, gate.MISSING), (gate.PASS, gate.MISSING))
 
     def test_product_rejects_smaller_or_self_approved_inventory(self):
         lanes = gate.subjects(False)

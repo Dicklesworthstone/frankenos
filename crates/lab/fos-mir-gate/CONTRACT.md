@@ -118,7 +118,10 @@ overlap.
 file is hashed as its path, a NUL, the 8-byte big-endian length, the bytes and
 `0xff`, in path order. `scripts/test_gov09_g2_e2e.py` recomputes the digest
 from the tree it judges. If the binary was built from other bytes, every case
-is reported as did not run (`missing=current-binary`) (fos-goupx).
+is reported as did not run (`missing=current-binary`) (fos-goupx). The landing
+gate obtains the binary by cross-building it from its own export through RCH
+(`fos-mir-gate-darwin-build`, with a verified source receipt). The G2 lane
+cannot pass unless that build cell passed (fos-486xw).
 
 ## Error, cancellation, and restart behavior
 

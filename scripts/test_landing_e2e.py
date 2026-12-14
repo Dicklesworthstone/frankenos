@@ -61,6 +61,7 @@ CASES = {
     "mir-g1-unit-missing": (2, "did not run  gov09_g1_unit"),
     "mir-g1-e2e-forged": (1, "failed  gov09_g1_e2e"),
     "mir-g2-lane-fail": (1, "failed  " + gate.mir.G2_LANE),
+    "mir-g2-build-missing": (2, "did not run  " + gate.G2_BUILD),
     "mixed": (1, "failed  runner-controls"),
     "wrong-worker": (1, "remote worker mismatch"),
     "interrupted": (1, "malformed receipt JSON"),
@@ -101,6 +102,7 @@ BASELINES = {
     "mir-g1-unit-missing": ("gov09_g1_unit", "fos-mir-gate-test"),
     "mir-g1-e2e-forged": ("gov09_g1_e2e", "fos-mir-gate-test"),
     "mir-g2-lane-fail": (),
+    "mir-g2-build-missing": (gate.G2_BUILD,),
     "mixed": ("runner-controls", "check", "cargo-test"),
     "wrong-worker": ("check",),
     "forged": ("cargo-test",),
@@ -255,6 +257,8 @@ def variant(name, original, failure, canary):
         replace(gate.mir.LANE, 0, "\n".join(lines))
     elif name == "mir-g2-lane-fail":
         replace(gate.mir.G2_LANE, 1, 'row=gov09-g2 {"case":"hosted-escape-rejected","status":"failed"}')
+    elif name == "mir-g2-build-missing":
+        rows.pop(by_name[gate.G2_BUILD])
     elif name == "mir-missing":
         rows.pop(by_name[gate.mir.LANE])
     elif name.startswith("mir-"):
@@ -356,9 +360,16 @@ def campaign(path):
                                           if line == "passed  fos-mir-gate-clippy"
                                           else line for line in original_verdicts]
                 elif name == "mir-g2-lane-fail":
-                    valid &= verdicts == ["failed  " + gate.mir.G2_LANE
-                                          if line == "did not run  " + gate.mir.G2_LANE
+                    g2 = {state + gate.mir.G2_LANE for state in ("passed  ", "did not run  ")}
+                    valid &= verdicts == ["failed  " + gate.mir.G2_LANE if line in g2
                                           else line for line in original_verdicts]
+                elif name == "mir-g2-build-missing":
+                    # Without its build, the G2 lane cannot keep a pass.
+                    # The build is a command, not a lane: its unrun cell is listed last.
+                    unrun = {"passed  " + gate.G2_BUILD, "passed  " + gate.mir.G2_LANE}
+                    valid &= sorted(verdicts) == sorted(
+                        line.replace("passed  ", "did not run  ", 1) if line in unrun else line
+                        for line in original_verdicts)
                 elif name == "mir-missing":
                     mir_cells = {f"passed  {k}" for k in (*manifest["mir_fixtures"], "fos-mir-gate-test")}
                     valid &= verdicts == [line.replace("passed  ", "did not run  ", 1)

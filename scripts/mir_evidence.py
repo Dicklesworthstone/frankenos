@@ -317,8 +317,10 @@ def judge_g2(log, rc, manifest, decode, interrupted):
     attempt = None
     matched_cases = 0
     unrun_cases = []
-    replay = (f"FOS_GENMC_RUN={run} python3 -IB scripts/test_gov09_g2_e2e.py --bin "
-              "crates/lab/fos-mir-gate/target/debug/fos-mir-gate")
+    # The replay names the binary this lane actually ran (fos-486xw).
+    command = manifest["commands"][G2_LANE]
+    binary = command[command.index("--bin") + 1]
+    replay = f"FOS_GENMC_RUN={run} python3 -IB scripts/test_gov09_g2_e2e.py --bin {binary}"
     for position, line in enumerate(lines, 1):
         if not line.startswith("row=gov09-g2 "):
             return "failed"
