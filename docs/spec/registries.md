@@ -69,6 +69,25 @@ incomplete without the standalone searches and GenMC.
 Compare the history, mapper and model hashes across runs. Each new
 invocation gets its own run identifier. Exit 2 means missing coverage.
 
+### Two-thread publication (§29.7, fos-lkr)
+
+Read `models/weak_memory_pub.litmus` as the two-atomic message-passing
+fixture. Both locations start at zero. The writer stores 42 to payload
+with relaxed ordering, then publishes 1 to ready with release ordering.
+The reader acquires ready and reads payload only when ready equals 1.
+Reject other programs, reordered operations, extra participants and
+changes to the forbidden outcome. For the negative control change
+only the ready load to relaxed and retain both input digests.
+
+Enumerate both possible sources of each executed load. The valid
+fixture permits (0, unread) and (1, 42). The mutant additionally permits
+(1, 0). In the witness, the ready load reads the release and the payload
+load reads the initial write. Count the two initial writes as events
+1 and 2. Event 5 changes ordering and event 6 first observes stale data.
+Keep the reads-from edges and the event sequence with the verdict.
+The fixed fixture excludes fences, read-modify-write, non-atomic
+access, DMA, page walks and target-specific execution.
+
 ## Objects and transitions
 
 The runner owns both inputs. Keep the reviewed requirements separate from the
