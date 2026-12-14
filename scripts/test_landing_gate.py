@@ -3,7 +3,9 @@ import copy
 import hashlib
 import itertools
 import json
+from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 from unittest import mock
 import uuid
@@ -1412,6 +1414,20 @@ class Landing(unittest.TestCase):
             partial = gate.judge(expected, dict(manifest=expected, receipts=rows[1:]))
         self.assertEqual(list(full), list(partial))
         self.assertEqual((full["cargo-test"], partial[gate.G2_BUILD]), (gate.PASS, gate.MISSING))
+
+    def test_every_separate_workspace_needs_a_reviewed_gate_row(self):
+        self.assertEqual(gate.unreviewed_workspaces(), [])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for relative, text in (
+                    ("lab/new-crate", '[workspace]\n\n[package]\nname = "new-crate"\n'),
+                    ("lab/member", '[package]\nname = "member"\n'),
+                    ("lab/fos-mir-gate", "[workspace]\n"),
+                    ("lab/new-crate/target/debug/build/dep", "[workspace]\n")):
+                folder = root / "crates" / relative
+                folder.mkdir(parents=True)
+                (folder / "Cargo.toml").write_text(text)
+            self.assertEqual(gate.unreviewed_workspaces(root), ["lab/new-crate"])
 
     def test_isolated_crate_inventory_rejects_unreviewed_renamed_doctest_and_missing_targets(self):
         crate = "fos-kernel-crypto"

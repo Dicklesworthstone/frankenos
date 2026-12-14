@@ -451,6 +451,25 @@ def isolated_inventory(crate, metadata):
     return harnesses
 
 
+def unreviewed_workspaces(root=None):
+    """Separate Cargo workspaces under crates/ that no gate row covers.
+
+    A crate that declares its own [workspace] is invisible to the workspace
+    cargo-test and clippy cells. Unless it has a reviewed row, its suites
+    would never gate a landing.
+    """
+    crates = (root or ROOT) / "crates"
+    found = set()
+    for manifest in crates.rglob("Cargo.toml"):
+        relative = manifest.parent.relative_to(crates)
+        if any(part.startswith("target") for part in relative.parts):
+            continue
+        if re.search(r"(?m)^\[workspace\]", manifest.read_text()):
+            found.add(relative.as_posix())
+    reviewed = {"lab/fos-mir-gate", *(spec["root"] for spec in ISOLATED.values())}
+    return sorted(found - reviewed)
+
+
 def freeze_isolated(crate):
     """Freeze the reviewed test names and source digest of each suite."""
     spec = ISOLATED[crate]
@@ -1267,6 +1286,8 @@ def main():
         "--", "--show-output",
     ]
     mir_harnesses, mir_ignored = mir_inventory(mir_cargo_metadata())
+    unreviewed = unreviewed_workspaces()
+    require(not unreviewed, f"unreviewed separate Cargo workspaces {unreviewed}")
     isolated = {crate: dict(fixtures=freeze_isolated(crate), harnesses=isolated_inventory(
                     crate, cargo_metadata(ROOT / "crates" / spec["root"] / "Cargo.toml")))
                 for crate, spec in ISOLATED.items()}
