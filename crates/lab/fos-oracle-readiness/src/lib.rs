@@ -192,7 +192,7 @@ pub fn run_hand_worked_12_unit_trace(page_size: u32) -> Result<HandWorkedReport,
     let mut apply = |model: &mut Model,
                      op: Op,
                      expected: Result<Reply, Refusal>|
-     -> Result<Result<Reply, Refusal>, String> {
+     -> Result<(), String> {
         step_no += 1;
         let before = model.state().clone();
         let reply = model.step(op);
@@ -228,7 +228,7 @@ pub fn run_hand_worked_12_unit_trace(page_size: u32) -> Result<HandWorkedReport,
             child_phase,
             oracle_verdict: "ok".to_string(),
         });
-        Ok(reply)
+        Ok(())
     };
 
     // 1. Carve 5 cost units + 5 CPU units for child 1.

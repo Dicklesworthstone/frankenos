@@ -557,8 +557,7 @@ pub fn kani_prove_ring_index_bounds() {
         tail: start,
     };
     for _ in 0..cap {
-        let slot = ring.push().expect("within capacity");
-        assert!(slot < cap as usize);
+        assert!(matches!(ring.push(), Ok(slot) if slot < cap as usize));
     }
     assert!(ring.is_full());
     assert!(ring.push().is_err());

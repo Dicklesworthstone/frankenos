@@ -6,6 +6,7 @@ use std::path::Path;
 use std::process::Command;
 
 #[test]
+#[cfg(not(miri))]
 fn frm11_e2e_harness_passes_controls() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let bin = env!("CARGO_BIN_EXE_fos-frm11");

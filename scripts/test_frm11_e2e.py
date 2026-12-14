@@ -77,23 +77,30 @@ def run_cli(
 
 
 def run_miri_cmd(
-    manifest_path: Path, target_dir: Path, miri_flags: str, canary: str
+    manifest_path: Path,
+    target_dir: Path,
+    miri_flags: str,
+    canary: str,
+    test_target: str | None = None,
 ) -> tuple[int, str, str]:
     env = os.environ.copy()
     env["FOS_FRM11_CANARY_TOKEN"] = canary
     env["CARGO_TARGET_DIR"] = str(target_dir)
     env["MIRIFLAGS"] = miri_flags
+    cmd = [
+        "cargo",
+        "miri",
+        "test",
+        "--manifest-path",
+        str(manifest_path),
+        "--offline",
+        "-j",
+        "1",
+    ]
+    if test_target is not None:
+        cmd.extend(["--test", test_target])
     proc = subprocess.run(
-        [
-            "cargo",
-            "miri",
-            "test",
-            "--manifest-path",
-            str(manifest_path),
-            "--offline",
-            "-j",
-            "1",
-        ],
+        cmd,
         capture_output=True,
         text=True,
         env=env,
@@ -335,37 +342,45 @@ def run_suite(bin_path: Path, events_path: Path | None, skip_live_miri: bool) ->
         miri_target = scratch / "miri-target"
         miri_target.mkdir(parents=True, exist_ok=True)
 
-        # 10. Positive Miri multi-seed weak-memory run on fos-frm11 safe crate!
-        t0 = time.monotonic()
-        m_rc, m_out, m_err = run_miri_cmd(
-            FRM11_MANIFEST,
-            miri_target,
-            "-Zmiri-preemption-rate=0.5 -Zmiri-seed=42",
-            canary,
-        )
-        elapsed_ms = int((time.monotonic() - t0) * 1000)
-        leaked = (canary in m_out) or (canary in m_err)
-        div = None if (m_rc == 0 and "test result: ok." in m_out) else f"miri positive failed rc={m_rc}: {m_err[:240]}"
-        events.append(
-            {
-                "run": run_id,
-                "step": 10,
-                "case": "fos-m69-live-miri-positive-weak-memory-seed-42",
-                "tree": tree,
-                "fixture": sha256_bytes(b"miri-pos-seed-42")[:16],
-                "expected": {"exit": 0, "lane": "Miri"},
-                "observed": {"exit": m_rc, "lane": "Miri"},
-                "first_divergence": div,
-                "leaked_canary": leaked,
-                "elapsed_ms": elapsed_ms,
-                "replay_cmd": "MIRIFLAGS='-Zmiri-preemption-rate=0.5 -Zmiri-seed=42' cargo miri test --manifest-path crates/lab/fos-frm11/Cargo.toml --offline",
-            }
-        )
-        if div is not None or leaked:
-            live_miri_status = "failed"
-            failures.append(f"fos-m69-live-miri-positive: {div or 'canary leaked'}")
+        # 10-11. Positive Miri multi-seed weak-memory runs on fos-frm11 safe crate (`--test frm11`)!
+        step_no = 10
+        for seed in (42, 1337):
+            t0 = time.monotonic()
+            m_rc, m_out, m_err = run_miri_cmd(
+                FRM11_MANIFEST,
+                miri_target,
+                f"-Zmiri-preemption-rate=0.5 -Zmiri-seed={seed}",
+                canary,
+                test_target="frm11",
+            )
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            leaked = (canary in m_out) or (canary in m_err)
+            div = (
+                None
+                if (m_rc == 0 and "test result: ok." in m_out)
+                else f"miri positive seed={seed} failed rc={m_rc}: {m_err[:240]}"
+            )
+            events.append(
+                {
+                    "run": run_id,
+                    "step": step_no,
+                    "case": f"fos-m69-live-miri-positive-weak-memory-seed-{seed}",
+                    "tree": tree,
+                    "fixture": sha256_bytes(f"miri-pos-seed-{seed}".encode())[:16],
+                    "expected": {"exit": 0, "lane": "Miri", "seed": seed},
+                    "observed": {"exit": m_rc, "lane": "Miri", "seed": seed},
+                    "first_divergence": div,
+                    "leaked_canary": leaked,
+                    "elapsed_ms": elapsed_ms,
+                    "replay_cmd": f"MIRIFLAGS='-Zmiri-preemption-rate=0.5 -Zmiri-seed={seed}' cargo miri test --manifest-path crates/lab/fos-frm11/Cargo.toml --test frm11 --offline",
+                }
+            )
+            if div is not None or leaked:
+                live_miri_status = "failed"
+                failures.append(f"fos-m69-live-miri-positive-seed-{seed}: {div or 'canary leaked'}")
+            step_no += 1
 
-        # 11. Negative Miri defect-sensitivity control: supported invalid aliasing UB in isolated scratch crate!
+        # 12. Negative Miri defect-sensitivity control: supported invalid aliasing UB in isolated scratch crate!
         ub_src = (
             "#[test]\n"
             "fn seeded_aliasing_violation() {\n"
@@ -390,7 +405,7 @@ def run_suite(bin_path: Path, events_path: Path | None, skip_live_miri: bool) ->
         events.append(
             {
                 "run": run_id,
-                "step": 11,
+                "step": step_no,
                 "case": "fos-m69-live-miri-invalid-access-ub-detected",
                 "tree": tree,
                 "fixture": sha256_bytes(ub_src.encode())[:16],
@@ -408,8 +423,9 @@ def run_suite(bin_path: Path, events_path: Path | None, skip_live_miri: bool) ->
         if div is not None or leaked:
             live_miri_status = "failed"
             failures.append(f"fos-m69-live-miri-invalid-access: {div or 'canary leaked'}")
+        step_no += 1
 
-        # 12. Separate Miri unsupported-instruction fixture (inline asm!): MUST be classified as
+        # 13. Separate Miri unsupported-instruction fixture (inline asm!): MUST be classified as
         #     `unsupported_instruction`, NEVER as defect sensitivity!
         asm_src = (
             "#[test]\n"
@@ -430,7 +446,7 @@ def run_suite(bin_path: Path, events_path: Path | None, skip_live_miri: bool) ->
         events.append(
             {
                 "run": run_id,
-                "step": 12,
+                "step": step_no,
                 "case": "fos-m69-live-miri-unsupported-asm-classified-distinctly",
                 "tree": tree,
                 "fixture": sha256_bytes(asm_src.encode())[:16],
