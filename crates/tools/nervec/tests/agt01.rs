@@ -246,6 +246,18 @@ fn fos_jdt_hosted_sample_agrees_across_ipc_mcp_cli() {
         report.get("reacquire_ok").and_then(|v| v.as_bool()),
         Some(true)
     );
+    assert_eq!(
+        report
+            .get("narrower_grant_withheld")
+            .and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert_eq!(
+        report
+            .get("unknown_preserved_across_reconnect")
+            .and_then(|v| v.as_bool()),
+        Some(true)
+    );
 
     // The transcript is judged on its own: a nonzero denominator per surface.
     let counts = compare_hosted_transcript(&transcript).expect("real transcript must compare");

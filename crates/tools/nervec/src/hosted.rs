@@ -219,8 +219,8 @@ impl LeaseState {
 
         match method {
             "acquire" => self.handle_acquire(surface, principal, &grants, &args),
-            "list" => self.handle_list(surface, principal, &args),
-            "show" => self.handle_show(surface, principal, &args),
+            "list" => self.handle_list(surface, principal, &grants, &args),
+            "show" => self.handle_show(surface, principal, &grants, &args),
             "revoke" => self.handle_revoke(surface, principal, &grants, &args),
             "complete_sync" => self.handle_complete_sync(surface, principal, &args),
             "check_write" => self.handle_check_write(surface, principal, &args),
@@ -296,7 +296,16 @@ impl LeaseState {
         let ikey = args.get("idempotency_key").and_then(JsonValue::as_str);
 
         let payload_digest = sha256_hex(
-            format!("acquire|{principal}|{rel_path}|{ttl}|{reason}|{dry_run}").as_bytes(),
+            jobj(vec![
+                ("method", jstr("acquire")),
+                ("principal", jstr(principal)),
+                ("rel_path", jstr(rel_path)),
+                ("ttl", jstr(ttl)),
+                ("reason", jstr(reason)),
+                ("dry_run", JsonValue::Bool(dry_run)),
+            ])
+            .to_canonical_string()
+            .as_bytes(),
         );
         if let Some(k) = ikey {
             let scoped = format!("{principal}|acquire|{k}");
@@ -416,6 +425,7 @@ impl LeaseState {
         &mut self,
         surface: &str,
         principal: &str,
+        grants: &BTreeSet<String>,
         args: &BTreeMap<String, JsonValue>,
     ) -> JsonValue {
         let holder_filter = args.get("holder").and_then(JsonValue::as_str);
@@ -423,10 +433,11 @@ impl LeaseState {
             .get("fields")
             .and_then(JsonValue::as_str)
             .is_some_and(|f| f.contains("path") || f.contains("reason"));
-        let cleared = args
+        let requested_clearance = args
             .get("clearance")
             .and_then(JsonValue::as_bool)
             .unwrap_or(false);
+        let has_foreign_grant = grants.contains("lease(foreign_text)");
 
         let mut items = Vec::new();
         for rec in self.leases.values() {
@@ -435,6 +446,7 @@ impl LeaseState {
             {
                 continue;
             }
+            let cleared = requested_clearance && (has_foreign_grant || rec.holder == principal);
             items.push(Self::lease_to_json(rec, include_foreign, cleared));
         }
         let data = jobj(vec![("items", JsonValue::Array(items))]);
@@ -445,6 +457,7 @@ impl LeaseState {
         &mut self,
         surface: &str,
         principal: &str,
+        grants: &BTreeSet<String>,
         args: &BTreeMap<String, JsonValue>,
     ) -> JsonValue {
         let Some(lease_id) = args.get("id").and_then(JsonValue::as_str) else {
@@ -464,13 +477,15 @@ impl LeaseState {
             .get("fields")
             .and_then(JsonValue::as_str)
             .is_some_and(|f| f.contains("path") || f.contains("reason"));
-        let cleared = args
+        let requested_clearance = args
             .get("clearance")
             .and_then(JsonValue::as_bool)
             .unwrap_or(false);
+        let has_foreign_grant = grants.contains("lease(foreign_text)");
 
         match self.leases.get(lease_id) {
             Some(rec) => {
+                let cleared = requested_clearance && (has_foreign_grant || rec.holder == principal);
                 let data = Self::lease_to_json(rec, include_foreign, cleared);
                 self.ok_envelope(surface, "show", principal, data, false)
             }
@@ -561,7 +576,16 @@ impl LeaseState {
         let ikey = args.get("idempotency_key").and_then(JsonValue::as_str);
 
         let payload_digest = sha256_hex(
-            format!("revoke|{principal}|{lease_id}|{expected_token}|{reason}|{dry_run}").as_bytes(),
+            jobj(vec![
+                ("method", jstr("revoke")),
+                ("principal", jstr(principal)),
+                ("lease", jstr(lease_id)),
+                ("expected_token", jstr(&expected_token.to_string())),
+                ("reason", jstr(reason)),
+                ("dry_run", JsonValue::Bool(dry_run)),
+            ])
+            .to_canonical_string()
+            .as_bytes(),
         );
         if let Some(k) = ikey {
             let scoped = format!("{principal}|revoke|{k}");
@@ -933,8 +957,15 @@ pub fn run_hosted_sample_transcript(
                 let _ = stream.write_all(b"{\"ok\":true}\n");
                 break;
             }
+            let mut drop_reply = false;
             let reply = match parse_json(trimmed) {
-                Ok(req) => state.handle_request(&req),
+                Ok(req) => {
+                    drop_reply = req
+                        .get("drop_reply")
+                        .and_then(JsonValue::as_bool)
+                        .unwrap_or(false);
+                    state.handle_request(&req)
+                }
                 Err(_) => state.err_envelope(
                     "ipc",
                     "unknown",
@@ -947,6 +978,12 @@ pub fn run_hosted_sample_transcript(
                     false,
                 ),
             };
+            if drop_reply {
+                // Simulate a mid-flight disconnect AFTER the server commits the effect:
+                // close the stream without writing a reply so the client observes Unknown
+                // and must reconnect with its idempotency key rather than guessing.
+                continue;
+            }
             let out = format!("{}\n", reply.to_canonical_string());
             let _ = stream.write_all(out.as_bytes());
         }
@@ -1125,7 +1162,8 @@ pub fn run_hosted_sample_transcript(
         return Err("canonical show data diverged across IPC/MCP/CLI".to_string());
     }
 
-    // 4b. Show requesting foreign fields WITHOUT clearance -> Withheld (never Absent, never leaks canary).
+    // 4b. Show requesting foreign fields WITHOUT grant -> Withheld EVEN when passing clearance=true
+    //     (prevents ambient clearance escalation), while authorized grant observes Known + labeled foreign text.
     let show_withheld = rpc(
         &mut exchanges,
         sock_path,
@@ -1139,6 +1177,7 @@ pub fn run_hosted_sample_transcript(
                 jobj(vec![
                     ("id", jstr(&acquired_lease_id)),
                     ("fields", jstr("path,reason")),
+                    ("clearance", JsonValue::Bool(true)),
                 ]),
             ),
         ]),
@@ -1154,7 +1193,46 @@ pub fn run_hosted_sample_transcript(
             != Some("Withheld")
     {
         return Err(format!(
-            "Appendix D.4 violation: requested uncleared foreign field did not return Withheld: {show_withheld:?}"
+            "Appendix D.4 / C12 violation: narrower-grant observer bypassed Withheld: {show_withheld:?}"
+        ));
+    }
+    let show_authorized = rpc(
+        &mut exchanges,
+        sock_path,
+        &jobj(vec![
+            ("surface", jstr("cli")),
+            ("method", jstr("show")),
+            ("principal", jstr("agent-auditor")),
+            (
+                "grants",
+                JsonValue::Array(vec![jstr("lease(foreign_text)")]),
+            ),
+            (
+                "args",
+                jobj(vec![
+                    ("id", jstr(&acquired_lease_id)),
+                    ("fields", jstr("path,reason")),
+                    ("clearance", JsonValue::Bool(true)),
+                ]),
+            ),
+        ]),
+    )?;
+    if show_authorized
+        .get("data")
+        .and_then(|d| d.get("reason"))
+        .and_then(|r| r.get("state"))
+        .and_then(JsonValue::as_str)
+        != Some("Known")
+        || show_authorized
+            .get("data")
+            .and_then(|d| d.get("reason"))
+            .and_then(|r| r.get("value"))
+            .and_then(|v| v.get("untrusted"))
+            .and_then(JsonValue::as_str)
+            != Some("HOSTILE_FOREIGN_TEXT_CANARY")
+    {
+        return Err(format!(
+            "authorized foreign_text grant did not observe Known labeled value: {show_authorized:?}"
         ));
     }
 
@@ -1450,6 +1528,94 @@ pub fn run_hosted_sample_transcript(
     );
     report.insert("reacquire_ok".to_string(), JsonValue::Bool(true));
     let denominators = compare_hosted_transcript(&exchanges)?;
+
+    // 7. Interrupted-reply reconnect check (`fos-a6k` / `fos-e3vio`):
+    //    Commit a fresh lease acquire whose reply is dropped in transit (EOF -> Unknown outcome),
+    //    verify the client observes an Unknown/disconnected error rather than guessing, then
+    //    reconnect on a fresh Unix socket with the SAME idempotency key and recover the exact
+    //    committed lease (`meta.replayed == true`), while a mutated payload with the same key
+    //    fails closed with `IDEMPOTENCY_CONFLICT` without leaking foreign text!
+    let dropped_req = jobj(vec![
+        ("surface", jstr("ipc")),
+        ("method", jstr("acquire")),
+        ("principal", jstr("agent-reconnect")),
+        ("grants", JsonValue::Array(vec![jstr("dir(lease)")])),
+        ("drop_reply", JsonValue::Bool(true)),
+        (
+            "args",
+            jobj(vec![
+                ("rel_path", jstr("src/reconnect")),
+                ("ttl", jstr("15m")),
+                ("reason", jstr("RECONNECT_HIDDEN_CANARY")),
+                ("idempotency_key", jstr("reconnect-key-001")),
+            ]),
+        ),
+    ]);
+    if send_hosted_rpc(sock_path, &dropped_req).is_ok() {
+        return Err("dropped-reply probe unexpectedly returned a completion".to_string());
+    }
+    let reconnect_req = jobj(vec![
+        ("surface", jstr("mcp")),
+        ("method", jstr("acquire")),
+        ("principal", jstr("agent-reconnect")),
+        ("grants", JsonValue::Array(vec![jstr("dir(lease)")])),
+        (
+            "args",
+            jobj(vec![
+                ("rel_path", jstr("src/reconnect")),
+                ("ttl", jstr("15m")),
+                ("reason", jstr("RECONNECT_HIDDEN_CANARY")),
+                ("idempotency_key", jstr("reconnect-key-001")),
+            ]),
+        ),
+    ]);
+    let recovered = send_hosted_rpc(sock_path, &reconnect_req)?;
+    if recovered.get("ok") != Some(&JsonValue::Bool(true))
+        || recovered
+            .get("meta")
+            .and_then(|m| m.get("replayed"))
+            .and_then(JsonValue::as_bool)
+            != Some(true)
+    {
+        return Err(format!(
+            "reconnect retry did not recover committed idempotent result: {recovered:?}"
+        ));
+    }
+    let conflict_req = jobj(vec![
+        ("surface", jstr("cli")),
+        ("method", jstr("acquire")),
+        ("principal", jstr("agent-reconnect")),
+        ("grants", JsonValue::Array(vec![jstr("dir(lease)")])),
+        (
+            "args",
+            jobj(vec![
+                ("rel_path", jstr("src/reconnect")),
+                ("ttl", jstr("20m")),
+                ("reason", jstr("RECONNECT_HIDDEN_CANARY")),
+                ("idempotency_key", jstr("reconnect-key-001")),
+            ]),
+        ),
+    ]);
+    let conflict = send_hosted_rpc(sock_path, &conflict_req)?;
+    let conflict_raw = conflict.to_canonical_string();
+    if conflict.get("ok") != Some(&JsonValue::Bool(false))
+        || conflict
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str)
+            != Some("IDEMPOTENCY_CONFLICT")
+        || conflict_raw.contains("RECONNECT_HIDDEN_CANARY")
+    {
+        return Err(format!(
+            "conflicting reconnect retry failed contract or leaked hidden text: {conflict:?}"
+        ));
+    }
+
+    report.insert("narrower_grant_withheld".to_string(), JsonValue::Bool(true));
+    report.insert(
+        "unknown_preserved_across_reconnect".to_string(),
+        JsonValue::Bool(true),
+    );
     report.insert(
         "surface_denominators".to_string(),
         JsonValue::Object(

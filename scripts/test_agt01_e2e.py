@@ -25,12 +25,86 @@ import subprocess
 import sys
 import tempfile
 import time
+import unittest
 import uuid
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 LEASE_NERVE = ROOT / "nerve" / "lease.nerve"
+
+FROZEN_CASES: tuple[str, ...] = (
+    "clean-lease-parse",
+    "fos-gad-missing-effect-class",
+    "fos-gad-opaque-channel-rejected",
+    "fos-gad-unsafe-open-enum-fallback-rejected",
+    "fos-ixi-generate-eight-artifacts-a",
+    "fos-ixi-generate-eight-artifacts-deterministic",
+    "fos-ixi-v1-wire-accept-ipc",
+    "fos-ixi-v1-wire-accept-mcp",
+    "fos-ixi-v1-wire-accept-cli",
+    "fos-ixi-generate-mutated-arg-type",
+    "fos-ixi-mutated-wire-reject-ipc",
+    "fos-ixi-mutated-wire-reject-mcp",
+    "fos-ixi-mutated-wire-reject-cli",
+    "fos-jdt-hosted-sample-three-surfaces",
+    "fos-mqo-evolution-breaking-rejected",
+    "fos-mqo-evolution-compatible-accepted",
+    "fos-mqo-freeze-as-durable-rejected",
+    "fos-mqo-cancelled-authority-reuse-rejected",
+    "fos-mqo-collapsed-syncpending-ready-rejected",
+    "fos-mqo-bare-u64-precision-loss-rejected",
+    "fos-mqo-duplicate-json-key-rejected",
+    "fos-mqo-clean-binding-trace-accepted",
+    "clean-fixture-repeat-hosted-sample",
+)
+
+
+def reconcile_events(
+    events: list[dict[str, Any]], expected_cases: tuple[str, ...] = FROZEN_CASES
+) -> tuple[int, dict[str, Any]]:
+    """Reconcile terminal E2E events against the frozen AGT.01 case list."""
+    expected_set = set(expected_cases)
+    seen: set[str] = set()
+    passed: list[str] = []
+    failed: list[str] = []
+    duplicates: list[str] = []
+    foreign: list[str] = []
+    for ev in events:
+        cid = str(ev.get("case", ""))
+        if cid not in expected_set:
+            foreign.append(cid)
+            continue
+        if cid in seen:
+            duplicates.append(cid)
+            continue
+        seen.add(cid)
+        if ev.get("first_divergence") is not None or ev.get("leaked_canary"):
+            failed.append(f"{cid}: {ev.get('first_divergence') or 'canary leaked'}")
+        else:
+            passed.append(cid)
+    missing = [cid for cid in expected_cases if cid not in seen]
+    if failed or duplicates or foreign:
+        status = "failed"
+        rc = 1
+    elif missing or not expected_cases:
+        status = "did-not-run"
+        rc = 2
+    else:
+        status = "passed"
+        rc = 0
+    return rc, {
+        "status": status,
+        "cases_expected": len(expected_cases),
+        "cases_total": len(events),
+        "cases_passed": len(passed),
+        "cases_failed": len(failed) + len(duplicates) + len(foreign),
+        "cases_unrun": len(missing),
+        "missing": missing,
+        "duplicates": duplicates,
+        "foreign": foreign,
+        "failures": failed,
+    }
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -317,6 +391,8 @@ def run_suite(bin_path: Path, events_path: Path | None) -> int:
                 and p.get("report", {}).get("sync_pending_blocked_successor") is True
                 and p.get("report", {}).get("failed_sync_blocked_successor") is True
                 and p.get("report", {}).get("reacquire_ok") is True
+                and p.get("report", {}).get("narrower_grant_withheld") is True
+                and p.get("report", {}).get("unknown_preserved_across_reconnect") is True
                 and p.get("report", {}).get("revoke_receipt", {}).get("handoff") == "SyncPending"
             )
             else f"unexpected hosted sample report: {p}"
@@ -581,19 +657,58 @@ def run_suite(bin_path: Path, events_path: Path | None) -> int:
         for ev in events:
             fh.write(json.dumps(ev, sort_keys=True) + "\n")
 
+    rc_rec, reconciled = reconcile_events(events, FROZEN_CASES)
     summary = {
         "run": run_id,
         "tree": tree,
-        "status": "passed" if not failures else "failed",
-        "cases_total": len(events),
-        "cases_passed": len(events) - len(failures),
-        "cases_failed": len(failures),
+        "status": reconciled["status"],
+        "cases_expected": reconciled["cases_expected"],
+        "cases_total": reconciled["cases_total"],
+        "cases_passed": reconciled["cases_passed"],
+        "cases_failed": reconciled["cases_failed"],
+        "cases_unrun": reconciled["cases_unrun"],
+        "missing": reconciled["missing"],
+        "duplicates": reconciled["duplicates"],
+        "foreign": reconciled["foreign"],
         "source_sha256_unchanged": final_sha == initial_sha,
         "events_path": str(out_events),
         "failures": failures,
     }
     print(json.dumps(summary, indent=2, sort_keys=True))
-    return 0 if not failures else 1
+    return rc_rec
+
+
+class Agt01ReconciliationUnitTests(unittest.TestCase):
+    def _clean_events(self) -> list[dict[str, Any]]:
+        return [
+            {"case": cid, "first_divergence": None, "leaked_canary": False}
+            for cid in FROZEN_CASES
+        ]
+
+    def test_complete_inventory_passes(self) -> None:
+        rc, rec = reconcile_events(self._clean_events(), FROZEN_CASES)
+        self.assertEqual(rc, 0)
+        self.assertEqual(rec["cases_passed"], len(FROZEN_CASES))
+        self.assertEqual(rec["cases_unrun"], 0)
+
+    def test_missing_case_reports_did_not_run(self) -> None:
+        rc, rec = reconcile_events(self._clean_events()[:-1], FROZEN_CASES)
+        self.assertEqual(rc, 2)
+        self.assertEqual(rec["status"], "did-not-run")
+        self.assertEqual(rec["cases_unrun"], 1)
+
+    def test_duplicate_and_foreign_cases_fail(self) -> None:
+        ev = self._clean_events()
+        ev.append({"case": FROZEN_CASES[0], "first_divergence": None, "leaked_canary": False})
+        rc_dup, rec_dup = reconcile_events(ev, FROZEN_CASES)
+        self.assertEqual(rc_dup, 1)
+        self.assertEqual(rec_dup["duplicates"], [FROZEN_CASES[0]])
+
+        ev_for = self._clean_events()
+        ev_for.append({"case": "foreign-case-id", "first_divergence": None, "leaked_canary": False})
+        rc_for, rec_for = reconcile_events(ev_for, FROZEN_CASES)
+        self.assertEqual(rc_for, 1)
+        self.assertEqual(rec_for["foreign"], ["foreign-case-id"])
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -610,7 +725,16 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional JSONL events output path",
     )
+    parser.add_argument(
+        "--unit",
+        action="store_true",
+        help="Run unit tests for the frozen case reconciliation logic",
+    )
     args = parser.parse_args(argv)
+    if args.unit:
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(Agt01ReconciliationUnitTests)
+        res = unittest.TextTestRunner(verbosity=2).run(suite)
+        return 0 if res.wasSuccessful() else 1
     return run_suite(args.bin, args.events)
 
 

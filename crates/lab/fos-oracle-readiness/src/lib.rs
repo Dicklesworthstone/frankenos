@@ -829,7 +829,25 @@ pub fn run_fos_ofj_controls(
     m3.step(Op::LeaveGuest(GuestId(0)))
         .map_err(|e| format!("{e:?}"))?;
     m3.step(Op::Finalize(1)).map_err(|e| format!("{e:?}"))?;
-    m3.step(Op::Close(1)).map_err(|e| format!("{e:?}"))?;
+    // The correctly drained trace closes once: the close is clean, and a second close of
+    // the same region is refused, changes nothing, and is itself a correct transition.
+    let before_close = m3.state().clone();
+    let closed = m3.step(Op::Close(1));
+    if closed.is_err() {
+        return Err(format!("drained close refused: {closed:?}"));
+    }
+    check(&before_close, Op::Close(1), closed, m3.state())
+        .map_err(|f| format!("clean drained close oracle fault: {f:?}"))?;
+    let after_close = m3.state().clone();
+    let again = m3.step(Op::Close(1));
+    if again.is_ok() || m3.state() != &after_close {
+        return Err(format!(
+            "a closed region closed again: {again:?} (state changed: {})",
+            m3.state() != &after_close
+        ));
+    }
+    check(&after_close, Op::Close(1), again, m3.state())
+        .map_err(|f| format!("refused second close oracle fault: {f:?}"))?;
     let rep3 = SeededFaultReport {
         unit: "fos-ofj",
         control_id: "premature-finalize-with-active-guest",
