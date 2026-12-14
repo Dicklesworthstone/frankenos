@@ -88,6 +88,27 @@ For the extended `objects-v1` run, freeze all inputs before the first transition
 
 Start with 12, carve 5, refuse 8, spend 2 and reserve 1. Create a writable object, duplicate read-only, deny a write and preserve the original value. Cancel, drain, abort, finalize, close and probe the retired handle. Require 10 free, 2 spent, zero outstanding charges and one child tombstone. If commit wins before cancel, require 9 free and 3 spent. The [seam campaign](seam.md) checks all orders. Vary amounts, exhaust a budget, reuse a slot, revoke aliases and close nested children out of order.
 
+### Fresh schedules for LAB.02 (§29.4)
+
+For the landing sample require eight distinct `objects-v1` operation
+orders, 64 steps each, with zero oracle failures [TARGET, G0]. Freeze
+the eight seeds before dispatch. For slots 0 through 7 hash the ASCII
+string `objects-v1/TREE/RUN/SLOT` with SHA-256 using the lowercase Git
+tree, canonical run UUID and decimal slot. Interpret the first eight
+bytes as big endian and set the high bit to exclude the fixed corpus.
+Use the same SplitMix64 draws and shuffle as the single-seed fixture.
+Count operation orders without operands, seed labels or results.
+An order collision leaves coverage incomplete. Do not resample.
+
+Require two fresh captures per seed and byte-identical replay. Refuse a
+different requested seed at the header and an altered first grant at
+step one. Recompute the schedule, check the initial allocations and
+settlement race, and distinguish revocation after home close from a stale
+handle after receiver close. Recount every reply and check terminal
+balances of the two tickets. The fixed corpus separately requires both
+race outcomes. A single fresh sample need not contain both. This exercises
+the reference model under the simulator, independent of the Nucleus lane.
+
 ## Open questions
 
 NUC.01 must set the revocation-chain bound and qualify generation exhaustion under restore before enabling selective derivation. No simulated success implies such admission.

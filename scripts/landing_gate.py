@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import subprocess
 import sys
@@ -20,6 +21,7 @@ import test_gov02_e2e as gov02_fixtures
 import test_gov09_e2e as mir_fixtures
 import test_gov09_g1_e2e as mir_g1_fixtures
 import test_gov09_g2_e2e as mir_g2_fixtures
+import test_lab02_e2e as lab02
 
 PASS, FAIL, MISSING = "passed", "failed", "did not run"
 # GOV.09 G2 runs GenMC on this host, so it judges a host fos-mir-gate built from
@@ -29,6 +31,10 @@ G2_BUILD = "fos-mir-gate-darwin-build"
 G2_WORKER = "vmi1152480"
 G2_TARGET_DIR = "target-g2"
 G2_BIN = f"{G2_TARGET_DIR}/aarch64-apple-darwin/debug/fos-mir-gate"
+LAB02_BUILD = "fos-lab-host-build"
+LAB02_LANE = "LAB.02 fresh seeds"
+LAB02_DIR = "target-lab02"
+LAB02_BINARIES = ("fos-lab", "spark-replay")
 # Target -> (source, minimum tests, embedding). Empty bin harnesses earn no credit.
 TARGETS = {
     "fos-lab": ("lab/fos-lab/src/lib.rs", 1, "Simulated"),
@@ -139,7 +145,6 @@ G0 = {
     "NUC.01/02 differential": ("Simulated", "differential"),
     "LAB.04 kernel oracles": ("Simulated", "oracle"),
     "LAB.09 fuzz replay": ("Simulated", "corpus"),
-    "LAB.02 fresh seeds": ("Simulated", "seeds"),
     "FRM.02 QEMU x86_64": ("Native", "qemu-x86_64"),
     "FRM.03 QEMU aarch64": ("Native", "qemu-aarch64"),
     "AGT.01 Nerve surfaces": ("Contract", "bindings"),
@@ -931,6 +936,9 @@ def subjects(staged):
             "GOV.02 case inventory mismatch")
     rows[gov02.LANE] = dict(embedding="Static", kind="registry", checker="gov02",
                             fixture=sha(ROOT / "scripts/test_gov02_e2e.py"), cases=gov02_cases)
+    rows[LAB02_LANE] = dict(embedding="Simulated", kind="seeds", checker="lab02",
+                            fixture=sha(ROOT / "scripts/test_lab02_e2e.py"),
+                            cases=[f"objects-v1/{slot}" for slot in range(8)])
     for name, (embedding, kind) in G0.items():
         require(name not in rows, "G0 obligation shadows an available command")
         rows[name] = dict(embedding=embedding, kind=kind, checker=None, fixture=None, cases=[])
@@ -1038,6 +1046,72 @@ def gov02_verdict(log, rc, expected):
     return result if complete or result == FAIL else MISSING
 
 
+def lab02_observation(line, manifest):
+    """Recompute each public stimulus and the settlement race from the challenge."""
+    require(line.startswith(lab02.FRESH_PREFIX), "missing LAB.02 prefix")
+    row = decode(line[len(lab02.FRESH_PREFIX):])
+    tree, run = manifest["tree"], manifest["run"]
+    slot, attempt = row["slot"], row["attempt"]
+    require(type(slot) is int and 0 <= slot < 8 and type(attempt) is int and attempt in (1, 2),
+            "invalid LAB.02 position")
+    seed = lab02.object_seed(tree, run, slot)
+    inputs = lab02.object_inputs(seed)
+    trace, accepted = lab02.object_trace(tree, seed, inputs)
+    require(type(row["elapsed_ms"]) is int and row["elapsed_ms"] >= 0, "invalid elapsed time")
+    binaries = row["subjects"]
+    require(set(binaries) == set(LAB02_BINARIES)
+            and all(re.fullmatch("[0-9a-f]{64}", d) for d in binaries.values())
+            and len(set(binaries.values())) == 2, "wrong LAB.02 binaries")
+    expected = dict(tree=tree, target=manifest["lab02_target"], run=run, embedding="Simulated",
+                    slot=slot, attempt=attempt, seed=seed, status="passed", subjects=binaries,
+                    trace_sha256=hashlib.sha256(trace).hexdigest(), elapsed_ms=row["elapsed_ms"],
+                    accepted=accepted, refused=64-accepted, replay_exit=0,
+                    foreign_seed=lab02.object_seed(tree, run, (slot+1) % 8),
+                    altered_error='Error: "object replay diverged at line 2"\n',
+                    foreign_error='Error: "object replay diverged at line 1"\n')
+    require(json.dumps(row, sort_keys=True) == json.dumps(expected, sort_keys=True),
+            "wrong LAB.02 evidence")
+    return (attempt, slot), lab02.order_of(inputs), row["trace_sha256"], binaries
+
+
+def lab02_diagnostic(line):
+    """Keep only bounded public fixture coordinates, never unexpected child output."""
+    try:
+        row = decode(line.removeprefix(lab02.FRESH_PREFIX))
+        limits = {"attempt": 2, "slot": 7, "first_divergence": 67}
+        coords = {key: row[key] for key, limit in limits.items()
+                  if type(row.get(key)) is int and 0 <= row[key] <= limit}
+        if row.get("reason") in ("capture", "transition", "clean replay", "altered", "foreign",
+                                 "missing executable", "repeated order", "process unavailable"):
+            coords["reason"] = row["reason"]
+        return "row=lab02 invalid " + json.dumps(coords)
+    except (TypeError, ValueError, AttributeError):
+        return "row=lab02 invalid observation"
+
+
+def lab02_verdict(log, rc, manifest, binaries):
+    if rc is None or rc in (2, 102, 103, 120, 124) or rc < 0:
+        return MISSING
+    if rc != 0:
+        return FAIL
+    seen, orders, traces = set(), set(), {}
+    try:
+        for line in log.splitlines():
+            key, order, trace, subjects_seen = lab02_observation(line, manifest)
+            _, slot = key
+            if key in seen or (binaries is not None and binaries != subjects_seen):
+                return FAIL
+            if traces.setdefault(slot, trace) != trace:
+                return FAIL
+            seen.add(key)
+            orders.add(order)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return FAIL
+    if len(seen) != 16 or len(orders) != 8 or binaries is None:
+        return MISSING
+    return PASS
+
+
 def judge(expected, report):
     require(report["manifest"] == expected, "foreign or incomplete manifest")
     lanes = expected["subjects"]
@@ -1047,6 +1121,7 @@ def judge(expected, report):
     results = dict.fromkeys(lanes, MISSING)
     isolated = expected.get("isolated", {})
     isolated_tests = {f"{crate}-test": crate for crate in isolated}
+    lab02_result, lab02_binaries = ("", None), None
     seen = set()
     for receipt in report["receipts"]:
         target = receipt["target"]
@@ -1060,7 +1135,20 @@ def judge(expected, report):
                 and rc == 0
                 and not verify_source(log, expected["commands"][target], expected["files"])):
             rc = None
-        if target == mir.LANE:
+        if target == LAB02_LANE:
+            lab02_result = (log, rc)
+        elif target == LAB02_BUILD:
+            hashes = re.findall(r"(?m)^row=lab02-build ([a-f0-9]{64}) ([a-f0-9]{64})$", log)
+            if rc is None or rc in (102, 103, 120, 124) or rc < 0:
+                results[target] = MISSING
+            elif rc != 0 or len(hashes) > 1:
+                results[target] = FAIL
+            elif not hashes or "Finished " not in log or "profile" not in log:
+                results[target] = MISSING
+            else:
+                lab02_binaries = dict(zip(LAB02_BINARIES, hashes[0], strict=True))
+                results[target] = PASS
+        elif target == mir.LANE:
             if "mir_fixtures" in expected:
                 results.update(mir_suite_verdicts(log, rc, expected))
             else:
@@ -1096,6 +1184,8 @@ def judge(expected, report):
     # makes that binary this tree's verifier.
     if results.get(mir.G2_LANE) == PASS and results.get(G2_BUILD) != PASS:
         results[mir.G2_LANE] = MISSING
+    if LAB02_LANE in expected["commands"]:
+        results[LAB02_LANE] = lab02_verdict(*lab02_result, expected, lab02_binaries)
     extra = ([*expected["mir_fixtures"], "fos-mir-gate-test"]
              if "mir_fixtures" in expected else [])
     for target, crate in isolated_tests.items():
@@ -1125,7 +1215,15 @@ def record(manifest, target, rc, log):
     canary = (hashlib.sha256(manifest["run"].encode()).hexdigest()
               if target in (mir.LANE, mir.G2_LANE, gov02.LANE) else None)
     for line in log.splitlines():
-        if canary and canary in line:
+        if target == LAB02_LANE:
+            # Only the public objects-v1 fixture may appear in the report.
+            # An unexpected line must invalidate the log even if 16 rows pass.
+            try:
+                lab02_observation(line, manifest)
+                lines.append(line)
+            except (KeyError, TypeError, ValueError, AttributeError):
+                lines.append(lab02_diagnostic(line))
+        elif canary and canary in line:
             if target == mir.LANE:
                 lines.append("row=gov09 {}")
             elif target == mir.G2_LANE:
@@ -1171,25 +1269,46 @@ def matching_overlay(paths):
     return True
 
 
+def lab02_products(directory):
+    products = [directory / item for item in LAB02_BINARIES]
+    if not all(p.is_file() and p.resolve() == p and os.access(p, os.X_OK) for p in products):
+        return None
+    hashes = [sha(path) for path in products]
+    return hashes if len(set(hashes)) == len(products) else None
+
+
 def execute(manifest, paths, *, timeout=600):
     records = []
+    verified_lab02 = None
     for name, command in manifest["commands"].items():
         print(f"running {name}", flush=True)
         try:
-            local = name == "fmt" or name in PYTHON_SUITES or name == mir.G2_LANE
+            local = name in ("fmt", mir.G2_LANE, LAB02_LANE) or name in PYTHON_SUITES
             if not local and not matching_overlay(paths):
                 raise OSError("working overlay differs from staged tree")
             # unittest owns stderr. Diagnostic stdout, including a partial
             # line at interruption, must never create or obscure a verdict.
             stderr = subprocess.PIPE if name in PYTHON_SUITES else subprocess.STDOUT
             env = None
+            cwd = ROOT if local else None
+            if name in (LAB02_BUILD, LAB02_LANE):
+                lab_dir = ROOT / LAB02_DIR
+                bin_dir = lab_dir / manifest["lab02_target"] / "debug"
+                if name == LAB02_BUILD:
+                    if lab_dir.exists() or lab_dir.is_symlink():
+                        raise OSError("LAB.02 requires a fresh export")
+                    env = {**os.environ, "CARGO_TARGET_DIR": str(lab_dir)}
+                else:
+                    if not verified_lab02 or verified_lab02 != lab02_products(bin_dir):
+                        raise OSError("LAB.02 products unavailable or changed")
+                    cwd = bin_dir
             if name == G2_BUILD:
                 # RCH returns the artifacts here, inside this run's fresh export.
                 env = {**os.environ, "CARGO_TARGET_DIR": str(ROOT / G2_TARGET_DIR)}
             if name == mir.G2_LANE:
                 env = {**os.environ, "FOS_GENMC_RUN": manifest["run"],
                        "RCH_BUILD_SOURCE": manifest["tree"]}
-            p = subprocess.run(command, cwd=ROOT if local else None, timeout=timeout,
+            p = subprocess.run(command, cwd=cwd, timeout=timeout,
                                stdout=subprocess.PIPE, stderr=stderr, env=env)
             output = p.stderr if name in PYTHON_SUITES else p.stdout
             log, rc = output.decode(errors="replace"), p.returncode
@@ -1209,6 +1328,15 @@ def execute(manifest, paths, *, timeout=600):
             if not local and not matching_overlay(paths):
                 rc = None
                 log += "\nworking overlay changed during transfer"
+            if name == LAB02_BUILD and rc == 0:
+                # The export starts without build products. Bind the names in
+                # order and compare them to both attempts, including offline.
+                hashes = lab02_products(bin_dir)
+                if not hashes or not verify_source(log, command, manifest["files"]):
+                    rc = None
+                else:
+                    verified_lab02 = hashes
+                    log += "\nrow=lab02-build " + " ".join(hashes)
         except subprocess.TimeoutExpired as exc:
             output = exc.stderr if name in PYTHON_SUITES else exc.stdout
             log, rc = (output or b"").decode(errors="replace") + "\nrunner timeout", None
@@ -1218,6 +1346,22 @@ def execute(manifest, paths, *, timeout=600):
         if rc != 0:
             print(f"{name} exit={rc}", file=sys.stderr)
     return dict(manifest=manifest, receipts=records)
+
+
+def lab02_commands(remote, tree, run, target):
+    """Build a matched driver/replayer pair and run inside the exported target directory."""
+    require(remote[-2:] == ["--", "cargo"], "unexpected remote command")
+    require(re.fullmatch(r"(x86_64|aarch64)-(unknown-linux-gnu|apple-darwin)", target),
+            "unsupported LAB.02 host")
+    if target.endswith("-darwin"):
+        build = remote[:-2] + ["--worker", G2_WORKER, "--", "cargo", "zigbuild"]
+    else:
+        build = remote + ["build"]
+    build += ["--bins", "--target", target, "--locked", "--offline", "-p", "fos-lab",
+              "-j", "1", "--config", "unstable.build-dir-new-layout=false"]
+    lane = ["python3", "-IB", "../../../scripts/test_lab02_e2e.py",
+            "--tree", tree, "--target", target, "--fresh-run", run]
+    return build, lane
 
 
 def g2_commands(remote):
@@ -1265,8 +1409,13 @@ def main():
     if args.verify:
         report = decode(args.verify.read_text())
         run = str(uuid.UUID(args.verify.stem))
+        lab02_target = report["manifest"]["lab02_target"]
     else:
         run = str(uuid.uuid4())
+        arch = platform.machine().replace("arm64", "aarch64")
+        lab02_target = arch + ("-apple-darwin" if sys.platform == "darwin" else "-unknown-linux-gnu")
+    commands[LAB02_BUILD], commands[LAB02_LANE] = lab02_commands(
+        remote, args.tree, run, lab02_target)
     # This isolated package has its own workspace and lock. Gate every target
     # and clippy, leaving only the kit-dependent live GenMC test ignored.
     commands["fos-mir-gate-clippy"] = remote + [
@@ -1294,7 +1443,7 @@ def main():
     suites = [s for c in isolated.values() for s in c["fixtures"]]
     require(len(suites) == len(set(suites))
             and set(suites).isdisjoint([*TARGETS, *MIR_TARGETS, *commands]), "ambiguous suite name")
-    manifest = dict(tree=args.tree, base=args.base, mode=args.mode, run=run,
+    manifest = dict(tree=args.tree, base=args.base, mode=args.mode, run=run, lab02_target=lab02_target,
                     harnesses=inventory(cargo_metadata()), isolated=isolated,
                     mir_harnesses=mir_harnesses,
                     mir_ignored=mir_ignored,
@@ -1312,6 +1461,8 @@ def main():
             json.dump(report, f)
         print(f"report={dest}")
     results = judge(manifest, report)
+    if results[LAB02_LANE] == PASS:
+        print("lab02 fresh schedules=8 attempts=2 steps=1024")
     if results[mir.LANE] == PASS:
         print(f"gov09 cases={len(mir.CASES)} passed={len(mir.CASES)}")
     if results.get("gov09_g1_e2e") == PASS:

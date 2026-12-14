@@ -1,0 +1,713 @@
+"""Run the seven LAB.02 Simulated cases (fos-lwh). See fos-lab/CONTRACT.md."""
+
+import argparse
+import json
+import platform
+import re
+import subprocess
+import time
+import uuid
+from collections import Counter
+from hashlib import sha256
+from itertools import zip_longest
+from pathlib import Path
+
+# Freeze the denominator separately from the executors. The NMI supervisor
+# launches and checks its own children, even in a relocated build directory.
+CASES = ("fos-tc2", "fos-ule", "fos-d1q", "fos-525", "fos-dji", "fos-vh0", "fos-z12")
+CONTROLS = {
+    "fos-tc2": ("cpu", [
+        "discover_and_replay_lost_wakeup_then_verify_the_recheck",
+        "jump_to_timer_deadlines_and_fail_closed_on_invalid_replay",
+        "seeded_four_cpu_execution_replays_each_boundary_and_deadline",
+        "virtual_time_never_reuses_the_last_tick",
+    ]),
+    "fos-ule": ("unified", [
+        "unified_timer_io_and_cpu_wake_explore_both_orders_and_replay_exact",
+        "unified_single_runner_rejects_extra_concurrent_host_participant",
+        "unified_foreign_thread_cannot_suspend_a_borrowed_cpu",
+        "unified_failure_revokes_saved_handles_and_drops_pending_actions",
+    ]),
+    "fos-d1q": (None, [
+        "irq_nested_yield_site_saves_state_delivers_deferred_and_catches_reentrant_lock",
+        "actual_same_stack_reentrancy_masking_and_priority",
+        "nesting_limit_restores_the_interrupted_cpu_on_error",
+    ]),
+    "fos-525": ("nmi", []),
+    "fos-dji": ("mmu", [
+        "mmu_break_before_make_fences_stale_tlb_and_parks_competing_fault",
+        "mmu_premature_publication_mutant_catches_stale_translation_at_access",
+    ]),
+    "fos-vh0": ("copy", ["dpor_conflict_reduction_and_hostile_copy_boundary_double_fetch"]),
+    "fos-z12": ("unified", [
+        "replay_rejects_dropped_duplicated_reordered_and_foreign_seed_events",
+        "unified_rejects_a_swapped_ready_wake_before_dispatch",
+    ]),
+}
+
+
+def draws(seed):
+    """SplitMix64. Consume a draw even for a singleton ready set."""
+    mask = (1 << 64) - 1
+    while True:
+        seed = (seed + 0x9E3779B97F4A7C15) & mask
+        x = ((seed ^ (seed >> 30)) * 0xBF58476D1CE4E5B9) & mask
+        x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & mask
+        yield x ^ (x >> 31)
+
+
+def cooperative(case, order):
+    """For non-sleeping fixtures each CPU exits on its last turn."""
+    yield f"case={case} schedule={order}"
+    for step, cpu in enumerate(order):
+        ready = sum(1 << int(i) for i in set(order[step:]))
+        boundary = "Yield" if cpu in order[step + 1:] else "Exit"
+        yield f"step={step} tick={step} ready={ready:x} cpu={cpu} {boundary}"
+
+
+def cpu(tree):
+    yield f"cpu-v1 Simulated tree={tree}"
+    for seed in range(64):
+        order = ("100", "010", "001")[next(draws(seed)) % 3]
+        for kind in ("lost-wake", "recheck"):
+            yield from cooperative(f"{kind} seed={seed}", order)
+            lost = kind == "lost-wake" and order == "010"
+            yield "end published=true waiter=" + ("lost-wake@2" if lost else "awake")
+    yield "case=timers schedule=0110"
+    yield "step=0 tick=0 ready=3 cpu=0 SleepUntil(90)"
+    yield "step=1 tick=1 ready=2 cpu=1 SleepUntil(50)"
+    yield "step=2 tick=50 ready=2 cpu=1 Exit"
+    yield "step=3 tick=90 ready=1 cpu=0 Exit"
+    for seed in range(16):
+        # All four have gone to sleep by tick 7, well before any deadline.
+        choices = draws(seed)
+        ready = list(range(4))
+        order = ""
+        turns = []
+        for step in range(8):
+            chosen = ready[next(choices) % len(ready)]
+            mask = sum(1 << i for i in ready)
+            boundary = "Yield"
+            if str(chosen) in order:
+                ready.remove(chosen)
+                boundary = f"SleepUntil({50 + chosen})"
+            turns.append(f"step={step} tick={step} ready={mask:x} cpu={chosen} {boundary}")
+            order += str(chosen)
+        yield f"case=four seed={seed} schedule={order}0123"
+        yield from turns
+        for i in range(4):
+            yield f"step={8+i} tick={50+i} ready={1 << i:x} cpu={i} Exit"
+    yield "end cases=145 turns=580 lost=22"
+
+
+def unified(tree):
+    yield f"unified-io-v2 Simulated tree={tree}"
+    for seed in range(32):
+        yield f"case seed={seed}"
+        yield "ticket=0 decision=Reserved protected=2 bytes=1 ops=1"
+        choices = draws(seed)
+        pending = ["timer:1", "io:0", "wake:1"]
+        runnable, collected = True, False
+        result = None
+        step = 0
+        while pending or runnable:
+            ready = (["cpu:0"] if runnable else []) + (pending if step else [])
+            chosen = ready[next(choices) % len(ready)]
+            tick = 49 + step if step else 0
+            if chosen == "cpu:0":
+                runnable = False
+                collected = result is not None
+                boundary = "Cpu(Exit)" if collected else "Cpu(Park)"
+                note = f"collected {result}" if collected else "pending"
+            else:
+                pending.remove(chosen)
+                if chosen == "timer:1":
+                    boundary, note = "TimerFired", "cancel"
+                else:
+                    if chosen == "io:0":
+                        result = "Ok(1)" if "timer:1" in pending else "Err(Cancelled)"
+                        boundary, note = "IoCompleted", "io"
+                    else:
+                        boundary, note = "TaskWoken", "task"
+                    note += " woke=" + str(not (runnable or collected)).lower()
+                    runnable = not collected
+            yield (f"step={step} tick={tick} eligible={len(ready)} ready={','.join(ready)} "
+                   f"chosen={chosen} outcome={boundary}")
+            yield f"log tick={tick} event={note}"
+            step += 1
+        written = result == "Ok(1)"
+        debit = 3 if written else 2
+        yield f"ticket=0 decision=Retired protected=1 bytes={debit} ops={debit}"
+        yield "result=Written(1) byte=66" if written else "result=Cancelled byte=65"
+    yield "end cases=32 turns=167 orders=6 cancelled=17 written=15 reparks=7"
+
+
+def nmi_receipt(mode, holds):
+    irq = mode == "normal"
+    returned = int(irq or mode == "unwind-mutant")
+    masked = str(not irq).lower()
+    exact = str(mode != "duplicate-hold-mutant").lower()
+    return (f"nmi-v1 mode={mode} holds={holds} drops={returned} core_resumes={int(not irq)} "
+            f"component_returns={returned} retired_holds={holds} abandoned_carriers={1-returned} "
+            f"runnable_carriers=0 core_retired={0 if irq else holds} exact_holds={exact} "
+            f"armed=1 cpu=0 tick=1 interrupt={'Irq(5)' if irq else 'Nmi'} depth=1 "
+            f"saved_masked={masked} nested_refused={masked}")
+
+
+def nmi(tree):
+    yield f"nmi-campaign-v1 Simulated tree={tree}"
+    for holds in (3, 5):
+        for mode, verdict in (
+            ("normal", "returned"), ("terminal-nmi", "abandoned"),
+            ("unwind-mutant", "rejected-return"), ("duplicate-hold-mutant", "rejected-holds"),
+        ):
+            yield f"{nmi_receipt(mode, holds)} verdict={verdict}"
+    yield "end reaped=8 rejected=4"
+
+
+def mmu(tree):
+    yield f"mmu-v1 Simulated tree={tree} asid=3 page=6 frame=7 offset=3"
+    page = "asid: Asid(3), page: VirtPage(6)"
+    for seed, order in ((0, "0101210002"), (2, "0101200102")):
+        first, last = int(order[5]), int(order[7])
+        for mutant in ("false", "true"):
+            yield from cooperative(f"shootdown seed={seed} mutant={mutant}", order)
+            yield "access=0 cpu=0 warm=Ok(0)"
+            yield "access=1 cpu=1 buffer=(Ok(()), Ok(91), Some(0))"
+            yield "access=2 cpu=0 break=Ok(1)"
+            yield "access=3 cpu=1 deferred=(false, [5])"
+            yield f"access=4 cpu=2 park=Err(ParkedOnInvalidDescriptor {{ core: 2, {page} }})"
+            yield f"access=5 cpu={first} ack=(1, Some(Ok(())), [])"
+            # Only the writer (CPU 1) can make its buffered value visible.
+            yield f"access=6 cpu=0 before-reuse=(Some({91*first}), {last}, [(Asid(3), VirtPage(6))])"
+            if mutant == "true":
+                yield "access=6 cpu=0 unfenced=Ok(2)"
+                stale = (f"Err(StaleTranslationAccess {{ core: {last}, {page}, "
+                         "frame: PhysFrame(7), cached_gen: 1, live_gen: 2 })")
+                yield f"access=7 cpu={last} stale-read={stale}"
+                if last == 1:
+                    yield f"access=7 cpu=1 stale-drain={stale}"
+                yield f"access=7 cpu={last} ack=(1, Some(Err(UnknownShootdown(1))), [])"
+                yield "access=8 cpu=0 publish=Err(UnknownShootdown(1))"
+            else:
+                yield ("access=6 cpu=0 fenced=Err(PrematurePublication "
+                       f"{{ ticket_id: 1, unacked_cores: [{last}] }})")
+                yield f"access=7 cpu={last} ack=(1, Some(Ok(())), [])"
+                yield "access=8 cpu=0 drained=(Some(91), 0)"
+                yield "access=8 cpu=0 publish=Ok(2)"
+            yield f"access=9 cpu=2 retry=(0, Ok(0), Err(PermissionFault {{ core: 2, {page} }}))"
+    yield "end cases=4 turns=40"
+
+
+def copy_trace(tree):
+    yield f"copy-v1 Simulated tree={tree} initial=4 limit=8 replacement=32"
+    for kind, seeds in (("DoubleFetch", [0, 10, 6, 3, 17]), ("Snapshot", [3, 0, 1])):
+        for seed, writer in sorted((s, i) for i, s in enumerate(seeds)):
+            size = 32 if kind == "DoubleFetch" and writer == 1 else 4
+            reads = [(0, 12)] if kind == "Snapshot" else [(0, 4), (0, 4), (4, size)]
+            if writer == 0:
+                reads = reads[:1]  # validation refuses, no publication turn
+            order = "0" * writer + "1" + "0" * (len(reads) + int(writer != 0) - writer)
+            yield from cooperative(f"{kind} seed={seed} writer={writer}", order)
+            # Publication consumes a turn without touching shared memory.
+            accesses = [(0, f"{start} len={n} Read Acquire") for start, n in reads]
+            accesses.insert(writer, (1, "0 len=1 Write Release"))
+            for step, (actor, access) in enumerate(accesses):
+                yield f"access={step} cpu={actor} object=9 incarnation=1 start={access}"
+            if size == 32:
+                yield "double-fetch steps=0,1,2 reproduced=true"
+            if writer == 0:
+                yield "result=Err(LengthExceedsBound { observed_len: 32, max_len: 8 })"
+            else:
+                yield f"result=Ok({size})"
+    yield "end cases=8 turns=30 accesses=24"
+
+
+PROFILES = {"cpu": cpu, "unified": unified, "mmu": mmu, "nmi": nmi, "copy": copy_trace}
+
+
+def mutations(case, trace):
+    """Keep the reference fixed. Line numbers are one-based, decisions zero-based."""
+    if case == "fos-z12":
+        # At seed 0 step 2 the timer has just fired. Insert seed 2's wake
+        # between two valid events without changing the final observations.
+        rows = trace.splitlines(keepends=True)
+        other = rows.index(b"case seed=2\n") + 4
+        wake, park = rows[7:9], rows[9:11]
+        for name, replacement in (
+            ("foreign-wake", rows[other:other+2] + wake + park),
+            ("drop", park),
+            ("duplicate", wake + wake + park),
+            ("reorder", park + wake),
+            ("splice", rows[other:other+4]),
+        ):
+            yield name, b"".join(rows[:7] + replacement + rows[11:])
+        yield "foreign-identity", trace.replace(b"chosen=wake:1", b"chosen=wake:9", 1)
+        yield "drop-final-decision", b"".join(rows[:-5] + rows[-3:])
+        yield "missing-footer", b"".join(rows[:-1])
+        yield "after-footer", trace + b"extra\n"
+    else:
+        name, old, new = {
+            "fos-tc2": ("conceal-lost-wake", b"lost-wake@2", b"awake"),
+            "fos-525": ("forged-retirement", b"exact_holds=false", b"exact_holds=true"),
+            "fos-dji": ("hide-stale-read", b"cached_gen: 1", b"cached_gen: 2"),
+            "fos-vh0": ("deny-double-fetch", b"reproduced=true", b"reproduced=false"),
+            "fos-ule": ("false-wake", b"task woke=true", b"task woke=false"),
+        }[case]
+        yield name, trace.replace(old, new, 1)
+
+
+def first_difference(expected, actual):
+    pairs = zip_longest(expected.splitlines(True), actual.splitlines(True))
+    return next((n for n, (a, b) in enumerate(pairs, 1) if a != b), None)
+
+
+def rejection(profile, trace, line):
+    """Match the entire redacted error, including the virtual step where applicable."""
+    detail = f"cpu replay diverged at line {line}"
+    if line > len(trace.splitlines()):
+        detail = f"{profile} replay diverged at line {line}"
+    elif profile == "unified":
+        rows = trace.splitlines()
+        row = rows[line - 1]
+        if row.startswith((b"step=", b"log ")):
+            seed = next(r[10:].decode() for r in reversed(rows[:line]) if r.startswith(b"case seed="))
+            decision = row if row.startswith(b"step=") else rows[line - 2]
+            step = int(decision.split()[0][5:])
+            reason = f"line {line} decision {step}" if row == decision else detail + " observation 0"
+            detail = f'unified seed={seed}: ReplayMismatch {{ step: {step}, detail: "{reason}" }}'
+    return ("Error: " + json.dumps(detail) + "\n").encode()
+
+
+def digest(data):
+    return sha256(data).hexdigest()
+
+
+FRESH_SLOTS = 8
+FRESH_PREFIX = "row=lab02 "
+
+
+def object_seed(tree, run, slot):
+    key = f"objects-v1/{tree}/{run}/{slot}".encode("ascii")
+    return int.from_bytes(sha256(key).digest()[:8], "big") | (1 << 63)
+
+
+def object_inputs(seed):
+    """Predict the public stimuli without consulting the recorder or its replies."""
+    stream = draws(seed)
+    mask = 1 + sum(bit for bit in (2, 16, 8) if next(stream) & 1)
+    original, alias, reused, fourth, foreign = (
+        f"Handle {{ slot: {slot}, generation: {generation} }}"
+        for slot, generation in ((0, 1), (1, 1), (0, 2), (3, 1), (2, 1))
+    )
+    setup = [
+        f"Carve(0, {8 + next(stream) % 9})", "Carve(0, 8)", "Carve(1, 4)",
+        f"Create(1, {next(stream)})", f"Duplicate({original}, Rights({mask}))",
+        f"Transfer({original}, 2)", f"Create(3, {next(stream)})",
+        f"Reserve(3, {1 + next(stream) % 4})", "Reserve(2, 0)",
+    ]
+    race = ["Commit(0)", "Cancel(1)", f"Write({alias}, {next(stream)})",
+            f"Transfer({alias}, 3)", f"Revoke({alias})", f"Read({original})"]
+    for _ in range(34):
+        region = 1 + next(stream) % 4
+        handle = (original, alias, reused, fourth)[next(stream) % 4]
+        choice = next(stream) % 14
+        amount = next(stream) if choice in (0, 4, 5) else 0
+        race.append((
+            f"Create({region}, {amount})", f"Duplicate({handle}, Rights({mask}))",
+            f"Release({handle})", f"Transfer({handle}, {region})", f"Write({handle}, {amount})",
+            f"Spend({region}, {amount % 10})", f"Reserve({region}, 18446744073709551615)",
+            "Abort(2)", "Cancel(0)", f"Close({region})", f"Revoke({handle})",
+            f"Read({foreign})", f"Read({handle})", f"Read({handle})",
+        )[choice])
+    # Freeze the stimulus list. Only permute positions, never the operations.
+    order = list(range(len(race)))
+    for end in range(len(order) - 1, 0, -1):
+        index = next(stream) % (end + 1)
+        order[index], order[end] = order[end], order[index]
+    drain = ["Drain(1)", "Drain(3)", "Finalize(1)", "Abort(0)", "Finalize(3)", "Close(3)"]
+    home = ["Finalize(1)", "Close(1)"]
+    receiver = ["Cancel(2)", "Drain(2)", "Finalize(2)", "Abort(1)", "Finalize(2)", "Close(2)"]
+    first, last = (receiver, home) if next(stream) & 1 else (home, receiver)
+    return setup + [race[i] for i in order] + drain + first + [f"Read({foreign})"] + last
+
+
+def order_of(inputs):
+    return tuple(op.partition("(")[0] for op in inputs)
+
+
+def race_replies(inputs):
+    """Small independent ledger for the 40 shuffled cost-only operations.
+
+    The setup leaves one live alias in region 1, a foreign reference in 2,
+    and the reused slot in 3. In this interval the only legal cancellation
+    affects 1 and 3. No operation can finish a region or allocate a ticket.
+    """
+    def numbers(op):
+        return list(map(int, re.findall(r"[0-9]+", op)))
+
+    free = {1: numbers(inputs[0])[1] - 4, 2: 8, 3: 4 - numbers(inputs[7])[1]}
+    rights = numbers(inputs[4])[-1]
+    # Object identity is the index of the creating operation, independent
+    # of both the current slot and the holder of an attenuated reference.
+    entries = {0: (3, 6, 31), 1: (1, 3, rights), 2: (2, 3, 31)}
+    generations = Counter({0: 2, 1: 1, 2: 1})
+    values = {n: numbers(inputs[n])[1] for n in (3, 6)}
+    homes = {3: 1, 6: 3}
+    revoked, closing = set(), set()
+    required = {"Read": 1, "Write": 2, "Duplicate": 4, "Revoke": 8, "Transfer": 16}
+
+    def allocate(owner, obj, mask):
+        slot = next(i for i in range(len(entries) + 1) if i not in entries)
+        generations[slot] += 1
+        entries[slot] = (owner, obj, mask)
+        return f"Ok(Handle(Handle {{ slot: {slot}, generation: {generations[slot]} }}))"
+
+    def apply(index, name, args):
+        if name == "Cancel":
+            if args[0] == 0:
+                return "Err(Denied)"
+            closing.update((1, 3))
+            return "Ok(Done)"
+        if name == "Commit":
+            return "Err(Closing)" if 3 in closing else "Ok(Done)"
+        if name == "Abort":
+            return "Err(NoTicket)"  # Only ticket 2 is probed in the shuffle.
+        if name in ("Close", "Create", "Reserve", "Spend"):
+            region = args[0]
+            if region not in free:
+                return "Err(NoRegion)"
+            if name == "Close":
+                return "Err(WrongPhase)"
+            if region in closing:
+                return "Err(Closing)"
+            if name == "Create":
+                values[index], homes[index] = args[1], region
+                return allocate(region, index, 31)
+            if args[1] > free[region]:
+                return "Err(Exhausted)"
+            free[region] -= args[1]
+            return "Ok(Done)"
+        slot, generation = args[:2]
+        if slot not in entries or generations[slot] != generation:
+            return "Err(Stale)"
+        if name == "Release":
+            del entries[slot]
+            return "Ok(Done)"
+        owner, obj, mask = entries[slot]
+        if obj in revoked:
+            return "Err(Revoked)"
+        if owner in closing or homes[obj] in closing:
+            return "Err(Closing)"
+        if not mask & required[name]:
+            return "Err(Denied)"
+        if name == "Read":
+            return f"Ok(Value({values[obj]}))"
+        if name == "Duplicate":
+            return allocate(owner, obj, mask & args[2])
+        if name == "Transfer":
+            if args[2] not in free:
+                return "Err(NoRegion)"
+            if args[2] in closing:
+                return "Err(Closing)"
+            moved = allocate(args[2], obj, mask)
+            del entries[slot]
+            return moved
+        if name == "Write":
+            values[obj] = args[2]
+        elif name == "Revoke":
+            revoked.add(obj)
+        return "Ok(Done)"
+
+    return [apply(i, op.partition("(")[0], numbers(op)) for i, op in enumerate(inputs[9:49], 9)]
+
+
+def object_trace(tree, seed, inputs):
+    """Reconstruct the complete public recording independently of either binary."""
+    header = f"objects-v1 Simulated subject=fos-reference tree={tree} seed={seed}"
+    committed = inputs.index("Commit(0)") < inputs.index("Cancel(1)")
+    home_first = inputs[-1] == "Close(2)"
+    setup = ["Ok(Child(1))", "Ok(Child(2))", "Ok(Child(3))"]
+    setup += [f"Ok(Handle(Handle {{ slot: {s}, generation: {g} }}))"
+              for s, g in ((0, 1), (1, 1), (2, 1), (0, 2))]
+    setup += ["Ok(Permit(0))", "Ok(Permit(1))"]
+    done = "Ok(Done)"
+    # The live child blocks home finalization. Even a zero-value reservation
+    # blocks the receiver until its one and only rollback.
+    replies = setup + race_replies(inputs)
+    replies += [done, done, "Err(Busy)", "Err(Settled)" if committed else done, done, done]
+    home, receiver = [done, done], [done, done, "Err(Busy)", done, done, done]
+    if home_first:
+        replies.extend(home + ["Err(Revoked)"] + receiver)
+    else:
+        replies.extend(receiver + ["Err(Stale)"] + home)
+    accepted = sum(reply.startswith("Ok(") for reply in replies)
+    footer = (f"seeds=1 steps=64 accepted={accepted} refused={64-accepted} "
+              f"committed={int(committed)} aborted={int(not committed)} "
+              f"home_first={int(home_first)} receiver_first={int(not home_first)}")
+    rows = [f"seed={seed} step={i} {op} {reply}"
+            for i, (op, reply) in enumerate(zip(inputs, replies, strict=True), 1)]
+    return ("\n".join([header, *rows, footer]) + "\n").encode(), accepted
+
+
+class StopCase(Exception):
+    """The failed or missing observation was already logged."""
+
+
+class Attempt:
+    def __init__(self, run, number, case, tree):
+        self.key = {"run": run, "attempt": number, "case": case}
+        self.tree = tree
+        self.start = time.monotonic()
+        self.step = 0
+        self.status = "unrun"
+        self.first = None
+
+    def event(self, kind, **fields):
+        self.step += 1
+        print(json.dumps(dict(self.key, step=self.step, kind=kind,
+                              elapsed_ms=int((time.monotonic() - self.start) * 1000),
+                              **fields)), flush=True)
+
+    def check(self, reason, expected, observed, *, missing=False, line=None, **fields):
+        if missing or observed != expected:
+            self.status = "unrun" if missing else "failed"
+            self.first = {"step": self.step + 1, "reason": reason, "line": line}
+        self.event("check", reason=reason, expected=expected, observed=observed,
+                   first_divergence=self.first, **fields)
+        if self.first:
+            raise StopCase
+
+    def invoke(self, binary, *args, data=b""):
+        # Some controls must exit with 1. Check every result at its call site.
+        options = {"input": data, "capture_output": True,
+                   "env": {"FOS_SOURCE_TREE": self.tree}}
+        try:
+            if binary == "cpu-test":
+                return subprocess.run(["./cpu-test", *args], timeout=30, check=False, **options)
+            if binary == "fos-lab":
+                return subprocess.run(["./fos-lab", *args], timeout=30, check=False, **options)
+            if binary == "spark-replay":
+                return subprocess.run(["./spark-replay", *args], timeout=30, check=False, **options)
+            raise ValueError("unknown LAB.02 executable")
+        except (OSError, subprocess.TimeoutExpired) as error:
+            self.check(binary, "process completed", type(error).__name__, missing=True)
+
+    def focused(self, tests):
+        result = self.invoke("cpu-test", "--exact", "--test-threads=1", *tests)
+        passed = re.findall(rb"^test (\S+) \.\.\. ok$", result.stdout, re.MULTILINE)
+        count = len(tests)
+        total = re.findall(
+            rb"^test result: ok\. (\d+) passed; 0 failed; 0 ignored; 0 measured; \d+ filtered out;",
+            result.stdout, re.MULTILINE,
+        )
+        names = Counter(test.encode() for test in tests)
+        missing = names - Counter(passed)
+        foreign = Counter(passed) - names
+        self.check("focused controls",
+                   {"exit": 0, "quiet": True, "passed": count, "unexpected": 0, "totals": True},
+                   {"exit": result.returncode, "quiet": not result.stderr, "passed": len(passed),
+                    "unexpected": sum(foreign.values()), "totals": total == [str(count).encode()]},
+                   missing=bool(missing and not foreign and not result.returncode),
+                   tests=tests, absent=[name.decode() for name in missing])
+
+    def nmi_bounds(self):
+        for holds in (0, 4096, 4097):
+            result = self.invoke("fos-lab", "nmi-abandon", "--terminal-nmi", str(holds))
+            excess = holds > 4096
+            receipt = b"" if excess else (nmi_receipt("terminal-nmi", holds) + "\n").encode()
+            diagnostic = b'Error: "hold count exceeds 4096"\n' if excess else b""
+            self.check("terminal NMI hold limit",
+                       {"exit": int(excess), "receipt": True, "diagnostic": True},
+                       {"exit": result.returncode, "receipt": result.stdout == receipt,
+                        "diagnostic": result.stderr == diagnostic}, holds=holds)
+
+    def campaign(self, case, profile):
+        expected = ("\n".join(PROFILES[profile](self.tree)) + "\n").encode()
+        record = self.invoke("fos-lab", profile)
+        trace = record.stdout
+        self.check("capture", {"exit": 0, "quiet": True, "sha256": digest(expected)},
+                   {"exit": record.returncode, "quiet": not record.stderr, "sha256": digest(trace)},
+                   line=first_difference(expected, trace), lines=len(trace.splitlines()),
+                   missing=not trace and not record.returncode)
+        replay = self.invoke("spark-replay", profile, data=trace)
+        self.check("clean replay", {"exit": 0, "quiet": True, "confirmed": True},
+                   {"exit": replay.returncode, "quiet": not replay.stderr,
+                    "confirmed": replay.stdout == b"Simulated campaign replayed byte for byte\n"})
+        faults = list(mutations(case, trace))
+        required = 9 if case == "fos-z12" else 1
+        self.check("distinct replay defects", {"total": required, "unique": required},
+                   {"total": len(faults), "unique": len({data for _, data in faults} - {trace})},
+                   missing=len(faults) < required)
+        for name, changed in faults:
+            line = first_difference(trace, changed)
+            result = self.invoke("spark-replay", profile, data=changed)
+            diagnostic = rejection(profile, trace, line)
+            found = re.search(rb"\bline (\d+)\b", result.stderr)
+            observed = int(found[1]) if found and len(found[1]) <= 6 else None
+            self.check(name, {"exit": 1, "silent": True, "line": line, "diagnostic": True},
+                       {"exit": result.returncode, "silent": not result.stdout, "line": observed,
+                        "diagnostic": result.stderr == diagnostic},
+                       line=line, fixture_sha256=digest(changed))
+
+    def execute(self, subjects):
+        case = self.key["case"]
+        profile, tests = CONTROLS[case]
+        if not tests and profile != "nmi":
+            self.check("focused controls", "non-empty", "none", missing=True)
+        needed = (["cpu-test"] if tests else []) + (["fos-lab", "spark-replay"] if profile else [])
+        absent = [binary for binary in needed if not subjects[binary]]
+        self.check("executables", [], absent, missing=bool(absent), profile=profile,
+                   fixture_sha256=digest(json.dumps([profile, tests]).encode()))
+        if tests:
+            self.focused(tests)
+        if profile == "nmi":
+            self.nmi_bounds()
+        if profile:
+            self.campaign(case, profile)
+        self.status = "passed"
+
+
+def reconcile(terminals):
+    remaining = {(case, attempt) for case in CASES for attempt in (1, 2)}
+    failed, unrun = set(), set()
+    invalid = 0
+    for case, attempt, status in terminals:
+        key = (case, attempt)
+        if key not in remaining or status not in ("passed", "failed", "unrun"):
+            invalid += 1
+            if case in CASES:
+                failed.add(case)
+            continue
+        remaining.remove(key)
+        if status == "failed":
+            failed.add(case)
+        elif status == "unrun":
+            unrun.add(case)
+    unrun.update(case for case, _ in remaining)
+    unrun -= failed
+    passed = set(CASES) - failed - unrun
+    code = 1 if failed or invalid else 2 if unrun or not passed else 0
+    return code, {"expected": len(CASES), "passed": len(passed), "failed": len(failed),
+                  "unrun": len(unrun), "failures": sorted(failed), "gaps": sorted(unrun),
+                  "missing": sorted(remaining), "invalid_terminals": invalid}
+
+
+def fresh_objects(tree, target, run, subjects):
+    """Exercise run-specific schedules, retaining enough to rejudge offline."""
+    seeds = [object_seed(tree, run, n) for n in range(FRESH_SLOTS)]
+    inputs = [object_inputs(seed) for seed in seeds]
+    context = {"tree": tree, "target": target, "run": run, "embedding": "Simulated",
+               "subjects": {k: subjects[k] for k in ("fos-lab", "spark-replay")}}
+
+    def emit(**fields):
+        print(FRESH_PREFIX + json.dumps({**context, **fields}, separators=(",", ":")), flush=True)
+
+    if not all(context["subjects"].values()):
+        emit(status="unrun", reason="missing executable")
+        return 2
+    if len(set(map(order_of, inputs))) != FRESH_SLOTS:
+        emit(status="unrun", reason="repeated order")
+        return 2
+    first = {}
+    for attempt in (1, 2):
+        for slot, seed in enumerate(seeds):
+            test = Attempt(run, attempt, "objects-v1", tree)
+            key = {"attempt": attempt, "slot": slot, "seed": seed}
+            args = ("objects", str(seed))
+            try:
+                record = test.invoke("fos-lab", *args)
+                trace = record.stdout
+                if record.returncode or record.stderr or not trace:
+                    code = 1 if record.returncode or record.stderr else 2
+                    marker = re.search(rb"objects-v1 seed=(\d{1,20}) step=(\d{1,2}) ", record.stderr)
+                    line = int(marker[2]) + 1 if marker and int(marker[1]) == seed else None
+                    emit(**key, status="failed" if code == 1 else "unrun",
+                         reason="capture", exit=record.returncode, first_divergence=line)
+                    return code
+                expected, accepted = object_trace(tree, seed, inputs[slot])
+                if expected != trace or first.setdefault(seed, trace) != trace:
+                    emit(**key, status="failed", reason="transition",
+                         first_divergence=first_difference(expected, trace),
+                         expected=digest(expected), observed=digest(trace))
+                    return 1
+                clean = test.invoke("spark-replay", *args, data=trace)
+                changed = trace.replace(b"Ok(Child(1))", b"Err(Exhausted)", 1)
+                altered = test.invoke("spark-replay", *args, data=changed)
+                other = seeds[(slot + 1) % len(seeds)]
+                foreign = test.invoke("spark-replay", "objects", str(other), data=trace)
+            except StopCase:
+                emit(**key, status="unrun", reason="process unavailable")
+                return 2
+            if (clean.returncode or clean.stderr
+                    or clean.stdout != b"Simulated campaign replayed byte for byte\n"):
+                emit(**key, status="failed", reason="clean replay", exit=clean.returncode)
+                return 1
+            for name, result, line in (("altered", altered, 2), ("foreign", foreign, 1)):
+                diagnostic = f'Error: "object replay diverged at line {line}"\n'.encode()
+                if result.returncode != 1 or result.stdout or result.stderr != diagnostic:
+                    emit(**key, status="failed", reason=name, expected_line=line, exit=result.returncode)
+                    return 1
+            emit(**key, status="passed", trace_sha256=digest(trace), accepted=accepted,
+                 refused=64-accepted, replay_exit=clean.returncode, foreign_seed=other,
+                 altered_error=altered.stderr.decode("ascii"), foreign_error=foreign.stderr.decode("ascii"),
+                 elapsed_ms=int((time.monotonic() - test.start) * 1000))
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tree", required=True)
+    parser.add_argument("--target", required=True)
+    parser.add_argument("--fresh-run", help="sample objects-v1 with a new UUID or replay an existing one")
+    args = parser.parse_args()
+    if not re.fullmatch("[0-9a-f]{40}", args.tree) or not re.fullmatch(
+        r"(x86_64|aarch64)-(unknown-linux-(gnu|musl)|apple-darwin)", args.target
+    ):
+        parser.error("expected a lowercase Git tree ID and a Rust target triple")
+    machine = {"arm64": "aarch64"}.get(platform.machine(), platform.machine())
+    target_os = "Linux" if "-linux-" in args.target else "Darwin"
+    run = uuid.uuid4().hex
+    subjects = {}
+    for name in ("cpu-test", "fos-lab", "spark-replay"):
+        if args.fresh_run is not None and name == "cpu-test":
+            continue
+        try:
+            subjects[name] = digest(Path(name).read_bytes())
+        except OSError:
+            subjects[name] = None
+    if args.fresh_run is not None:
+        try:
+            challenge = str(uuid.UUID(args.fresh_run))
+        except ValueError:
+            parser.error("expected a run UUID")
+        if challenge != args.fresh_run:
+            parser.error("expected a canonical run UUID")
+        if (target_os, args.target.split("-")[0]) != (platform.system(), machine):
+            return 1
+        return fresh_objects(args.tree, args.target, challenge, subjects)
+    print(json.dumps({
+        "kind": "start", "schema": 1, "run": run, "tree": args.tree, "target": args.target,
+        "host": [platform.system(), platform.machine()], "embedding": "Simulated",
+        "cases": CASES, "attempts": 2, "subjects": subjects, "runner": digest(Path(__file__).read_bytes()),
+        "replay": f"python3 -IB test_lab02_e2e.py --tree {args.tree} --target {args.target}",
+    }), flush=True)
+    terminals = []
+    for attempt in (1, 2):
+        for case in CONTROLS:
+            test = Attempt(run, attempt, case, args.tree)
+            try:
+                test.check("execution host", [target_os, args.target.split("-")[0]],
+                           [platform.system(), machine])
+                test.execute(subjects)
+            except StopCase:
+                pass
+            test.event("terminal", status=test.status, first_divergence=test.first)
+            terminals.append((case, attempt, test.status))
+    code, summary = reconcile(terminals)
+    print(json.dumps(dict(kind="summary", run=run, exit=code, **summary)), flush=True)
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

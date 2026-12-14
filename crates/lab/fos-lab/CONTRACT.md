@@ -46,6 +46,60 @@ histories and final bytes per object incarnation. It assumes sequential
 consistency and fixed accesses. The live copy runs all placements, including
 the early refusal, without using that assumption to prune a branch.
 
+## Reproduce the integrated LAB.02 run
+
+Use Python 3.10+ and one exported source tree. Set `TREE` to its Git tree
+ID and `TARGET` to the worker's Rust target triple. From the exported tree
+build the test and its binaries together.
+
+```sh
+rch exec --require-remote -- cargo test --locked -p fos-lab --test cpu \
+    --no-run --target "$TARGET" --message-format=json
+```
+
+Use the executable from the `cpu` test artifact and the
+matching `fos-lab` and `spark-replay` binaries. In a fresh directory put
+them under the names `cpu-test`, `fos-lab` and `spark-replay`, respectively,
+beside a copy of `scripts/test_lab02_e2e.py`. Run from that directory.
+
+```sh
+rch exec --require-remote --job -- python3 -IB test_lab02_e2e.py --tree "$TREE" --target "$TARGET"
+```
+
+Retain stdout as JSONL with the build receipt. The labels are supplied by
+the operator. Compare the logged binary digests with the build artifacts.
+Each attempt starts fresh processes and uses in-memory traces. The runner
+waits for exit and needs no fixture cleanup. It prints the exact focused
+test names for each case. The NMI case runs the disposable children
+directly through the campaign. The IRQ case uses the CPU test executable
+to inspect the interrupted stack. Exit 0 covers the seven Simulated cases,
+1 indicates a discrepancy and 2 indicates missing coverage. This command
+does not certify the full G0 gate.
+
+## Replay a landing sample
+
+The landing runner builds the host pair in the exported tree and records
+their SHA-256 digests. It derives eight schedules from the tree and the
+run UUID. To reproduce them with the same pair, use the same setup as
+above and take `RUN` from the report manifest.
+
+```sh
+rch exec --require-remote --job -- python3 -IB test_lab02_e2e.py \
+    --tree "$TREE" --target "$TARGET" --fresh-run "$RUN"
+```
+
+This mode uses only `fos-lab` and `spark-replay`. It records each seed
+twice, replays each trace, changes the first grant and requests the
+neighboring seed. The independent checker reconstructs all 64 operations
+and replies per seed. A failure identifies the slot, attempt and first
+divergent line when available. To inspect an individual recording run
+`FOS_SOURCE_TREE="$TREE" ./fos-lab objects "$SEED"` beside the pair.
+A rerun with the same UUID adds no fresh coverage. Use the original
+`scripts/check.sh` tree selector with `--verify REPORT` for offline
+verification. Standalone replay cannot establish build provenance.
+
+## Seam and budget campaigns
+
 This safe development tool runs the [seam campaign](../../../docs/spec/seam.md) using fos-reference and a simulated clock. The host operator owns its memory and CPU. The commands use standard streams for replay, results and errors. Only the NMI profile spawns disposable processes. No OS authority or external effects are modeled beyond the simulated account.
 
 The cooperative CPU executor runs trusted callbacks on scoped host threads. Its channels carry the execution token, virtual time and turn completion. All modeled waits yield to the executor. No callback may wait for a physical peer, retain the execution token indefinitely or use a host clock for a decision. Invalid scripts stop the run and release parked workers.

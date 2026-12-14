@@ -150,8 +150,9 @@ class Landing(unittest.TestCase):
         lines = []
 
         def add(origin, case, *states):
-            lines.extend(f"row=service os=linux origin={origin} case={case} step={i} "
-                         f"expected={value} observed={value}" for i, value in enumerate(states))
+            for i, value in enumerate(states):
+                lines.append(f"row=service os=linux origin={origin} case={case} step={i} "
+                             f"expected={value} observed={value}")
 
         for origin in ("Simulated", "Hosted"):
             add(origin, "clock", "monotone")
@@ -1502,9 +1503,133 @@ class Landing(unittest.TestCase):
         self.assertEqual(no_doc[target], gate.MISSING)
         self.assertEqual(judged(None, "runner timeout")[target], gate.MISSING)
 
+    def lab02_sample(self):
+        # Frozen from independent fos-lab CLI captures on x86_64 Linux. Do
+        # not ask the receipt decoder for the values it is meant to check.
+        run = "96ecf3f9-ba60-4fb1-8a88-25df1337ae24"
+        tree = "740dada564e8e8e15afacbe3574efc09adc12090"
+        target = "x86_64-unknown-linux-gnu"
+        fixtures = [
+            (15222595539429194207, 37, "52a119386259f7d66c62dbd08ffaf4570e0156804f0a4cf220305ae048284095"),
+            (11121656196805696927, 34, "97b9d73ffd5f1ec2e9df6448b7a916c8e037149bcdd4483fa95ac30c31f2970c"),
+            (11718516964254115212, 32, "843fe67bffdd84a57258fad141333aeb3c68241d1993e13f563647d439339672"),
+            (13063708034688550927, 27, "404fb76f98f461aabdacd934f6c1943fe8b77484095108de07d9a65fa13e0a57"),
+            (9944825326746918081, 35, "ed6ef049edcc5fbac34f6be3c24817b3099bcd6424a9a1be408632b888d13cd3"),
+            (12991812049329642232, 25, "ae6f3d34b4a49eb21941d104d822af07a577181bd8ea3c0a7d3eb84d8f5ca055"),
+            (9405696399327673823, 29, "6dbd11fb0b30c90fe8a0adefa929d4a6cb414cb716c00b1c6d0ac0abb5500432"),
+            (10764679244222893267, 29, "fda8be3d54ed200f35155a27e29ed116102c1289822592a86ff5ab79adc13f49"),
+        ]
+        commands = gate.lab02_commands(["rch", "exec", "--", "cargo"], tree, run, target)
+        expected = dict(self.expected, run=run, tree=tree, lab02_target=target,
+                        commands={gate.LAB02_BUILD: commands[0], gate.LAB02_LANE: commands[1]},
+                        subjects={gate.LAB02_LANE: {}, "unrelated": {}})
+        binaries = {"fos-lab": "a"*64, "spark-replay": "b"*64}
+        rows = [
+            dict(tree=tree, target=target, run=run, embedding="Simulated", subjects=binaries,
+                 slot=i, seed=seed, attempt=attempt, status="passed", accepted=n, refused=64-n,
+                 trace_sha256=trace, elapsed_ms=1, replay_exit=0, foreign_seed=fixtures[(i+1) % 8][0],
+                 altered_error='Error: "object replay diverged at line 2"\n',
+                 foreign_error='Error: "object replay diverged at line 1"\n')
+            for attempt in (1, 2) for i, (seed, n, trace) in enumerate(fixtures)
+        ]
+        return expected, binaries, rows
+
+    def test_fresh_objects_require_both_attempts_and_every_current_seed(self):
+        manifest, binaries, rows = self.lab02_sample()
+
+        def verdict(data, rc=0):
+            log = "\n".join("row=lab02 " + json.dumps(row) for row in data)
+            return gate.lab02_verdict(log, rc, manifest, binaries)
+
+        self.assertEqual(verdict(rows), gate.PASS)
+        for data in ([], rows[1:], rows[:8], rows[:-1]):
+            self.assertEqual(verdict(data), gate.MISSING)
+        self.assertEqual(verdict(rows + rows[:1]), gate.FAIL)
+        self.assertEqual(verdict(rows, 1), gate.FAIL)
+        self.assertEqual(verdict(rows, 2), gate.MISSING)
+        for key, value in [
+            ("target", "aarch64-apple-darwin"), ("embedding", "Native"), ("tree", "a"*40),
+            ("run", "00000000-0000-4000-8000-000000000001"), ("attempt", True), ("slot", 8), ("seed", 42),
+            ("accepted", 0), ("refused", 0), ("replay_exit", False), ("status", "unrun"),
+            ("foreign_seed", rows[0]["seed"]), ("altered_error", ""), ("foreign_error", ""),
+            ("trace_sha256", rows[1]["trace_sha256"]), ("subjects", binaries | {"fos-lab": "c"*64}),
+        ]:
+            with self.subTest(field=key):
+                self.assertEqual(verdict([dict(rows[0], **{key: value}), *rows[1:]]), gate.FAIL)
+        # Even relabeling the entire prior run can't make its schedules current.
+        manifest["run"] = "e5990f5a-fb97-4b8d-933d-b95cfaca2084"
+        self.assertEqual(verdict([dict(r, run=manifest["run"]) for r in rows]), gate.FAIL)
+
+    def test_fresh_objects_need_a_matching_build_and_preserve_other_verdicts(self):
+        manifest, binaries, rows = self.lab02_sample()
+        command = manifest["commands"][gate.LAB02_BUILD]
+        worker_log = signed(command, "    Finished dev profile\n")
+        build = worker_log + "row=lab02-build " + " ".join(binaries.values())
+        log = "\n".join("row=lab02 " + json.dumps(row) for row in rows)
+
+        def judged(compiled, observed):
+            receipts = [gate.record(manifest, target, 0, output) for target, output in (
+                (gate.LAB02_LANE, observed), (gate.LAB02_BUILD, compiled)) if output is not None]
+            report = gate.decode(json.dumps(dict(manifest=manifest, receipts=receipts)))
+            result = gate.judge(manifest, report)
+            self.assertEqual(result["unrelated"], gate.MISSING)
+            return result[gate.LAB02_LANE]
+
+        self.assertEqual(judged(build, log), gate.PASS)
+        self.assertEqual(judged(build, None), gate.MISSING)
+        self.assertEqual(judged(None, log), gate.MISSING)
+        self.assertEqual(judged(worker_log, log), gate.MISSING)
+        self.assertEqual(judged(build.replace("[RCH] source content receipt:", ""), log), gate.MISSING)
+        self.assertEqual(judged(build.replace("a"*64, "c"*64), log), gate.FAIL)
+        bad = log + "\nrow=lab02 private-canary"
+        self.assertNotIn("private-canary", gate.record(manifest, gate.LAB02_LANE, 0, bad)["log"])
+        self.assertEqual(judged(build, bad), gate.FAIL)
+
+    def test_unverified_or_replaced_lab_binaries_never_launch(self):
+        manifest, binaries, _ = self.lab02_sample()
+        build, lane = manifest["commands"].values()
+        outputs = list(binaries.values())
+        self.assertEqual(build[2:5], ["--", "cargo", "build"])
+        self.assertEqual(lane[-2:], ["--fresh-run", manifest["run"]])
+        darwin, _ = gate.lab02_commands(["rch", "exec", "--", "cargo"],
+                                       manifest["tree"], manifest["run"], "aarch64-apple-darwin")
+        self.assertEqual(darwin[2:7], ["--worker", gate.G2_WORKER, "--", "cargo", "zigbuild"])
+        source = signed(build, "    Finished dev profile\n")
+        for log, products, launched in (
+            ("    Finished dev profile\n", [outputs], False),
+            (source, [None], False),
+            (source, [outputs, outputs[::-1]], False),
+            (source, [outputs, outputs], True),
+        ):
+            # Unit controls for dispatch only. No simulated verdict is issued.
+            calls = []
+
+            def invoke(command, **options):
+                calls.append(command)
+                if command == build:
+                    self.assertEqual(Path(options["env"]["CARGO_TARGET_DIR"]), gate.ROOT / gate.LAB02_DIR)
+                    return subprocess.CompletedProcess(command, 0, log.encode())
+                script = options["cwd"] / command[2]
+                self.assertEqual(script.resolve(), gate.ROOT / "scripts/test_lab02_e2e.py")
+                return subprocess.CompletedProcess(command, 2, b"")
+
+            with mock.patch.object(gate, "LAB02_DIR", f"target-lab02-test-{uuid.uuid4().hex}"), \
+                    mock.patch.object(gate, "lab02_products", side_effect=products), \
+                    mock.patch.object(gate.subprocess, "run", side_effect=invoke), \
+                    mock.patch("builtins.print"):
+                report = gate.execute(manifest, [])
+            self.assertEqual(calls, [build, lane] if launched else [build])
+            self.assertEqual(gate.judge(manifest, report)[gate.LAB02_LANE], gate.MISSING)
+
     def test_product_rejects_smaller_or_self_approved_inventory(self):
         lanes = gate.subjects(False)
-        self.assertEqual(len([k for k in lanes if lanes[k]["checker"] is None]), 9)
+        self.assertEqual({k for k in lanes if lanes[k]["checker"] is None}, {
+            "NUC.01/02 differential", "LAB.04 kernel oracles", "LAB.09 fuzz replay",
+            "FRM.02 QEMU x86_64", "FRM.03 QEMU aarch64", "AGT.01 Nerve surfaces",
+            "GOV.04 G0 specifications", "Appendix C G0 checkers",
+        })
+        self.assertEqual(lanes["LAB.02 fresh seeds"]["checker"], "lab02")
+        self.assertEqual(lanes["LAB.02 fresh seeds"]["cases"], [f"objects-v1/{i}" for i in range(8)])
         self.assertEqual(lanes["GOV.09 MIR verification"]["checker"], "gov09")
         self.assertEqual(len(lanes["GOV.09 MIR verification"]["cases"]), 22)
         self.assertEqual(lanes["GOV.09 G2 GenMC verification"]["checker"], "gov09-g2")

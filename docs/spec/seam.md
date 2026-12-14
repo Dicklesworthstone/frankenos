@@ -162,6 +162,23 @@ the buffered store when its owner was delayed. Check the first changed line
 and exact end of the trace in a fresh process. This bounded FOS-INV-27 check
 does not model shared aliases, architecture barriers or instruction caches.
 
+### LAB.02 integrated replay
+
+Run the five profiles above and the nested IRQ controls twice from clean
+processes. Compare the complete traces, checking the pinned waiter and timer
+schedules, interrupt frames, first stale access, copy witness and tied wake
+order independently of the replay verdict. In a seventh case, insert a
+foreign wake inside a valid trace. Also omit, repeat, reorder and splice
+events separately. Each mutation must fail at its first differing line,
+even if the rest of the trace and final balances agree.
+
+Require one terminal observation per case per attempt. A missing executable,
+timeout or empty selection leaves coverage incomplete. A wrong result,
+unexpected acceptance, duplicate or foreign observation fails the run.
+Keep only public fixture identifiers, digests, positions and verdicts in
+the run log. These cases cover the cooperative Simulated model. They do
+not qualify the asupersync binding, Nucleus or native interrupt handling.
+
 ### LAB.01 and HST.01 shared vectors
 
 Only backend modules possess values of their concrete origin types. The public seam accepts a borrow of that producer to issue evidence. Neither a clock reading nor a copied payload exposes the producer. Compile-fail clients must try to construct the real producer, rewrap a simulated value as Hosted, and mix origins.
