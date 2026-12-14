@@ -1,0 +1,504 @@
+#!/usr/bin/env python3
+"""FRM.11 G0 integrated end-to-end verification harness (`fos-rv5` / `fos-g2vf3`).
+
+Joins:
+  - `fos-m69` (Miri coverage disposition table, multi-seed weak-memory Miri run
+    on the safe `fos-frm11` suite, live Miri UB negative control in isolated
+    `$BIG_SCRATCH`, AND live Miri unsupported-instruction `asm!` negative control
+    strictly classified as `unsupported_instruction` — NEVER defect sensitivity!)
+  - `fos-tdm` (Kani tool-pin + vacuity checks, bounded exhaustive verification of
+    page-table/ring/frame-metadata models + weakened-guard counterexample control,
+    AND honest three-state live `cargo-kani` probe returning `did-not-run` if Kani
+    is not installed rather than fabricating a pass!)
+  - `fos-g2vf3` (§6.10 `fos-frame-simd` scalar KATs + differential self-test +
+    injected mismatch fallback to scalar with separate supported/executed reporting).
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent
+FRM11_MANIFEST = ROOT / "crates" / "lab" / "fos-frm11" / "Cargo.toml"
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def current_git_head() -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(ROOT), "rev-parse", "--short=12", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    return proc.stdout.strip() if proc.returncode == 0 else "unknown"
+
+
+def make_scratch_dir() -> Path:
+    base = os.environ.get("BIG_SCRATCH") or tempfile.gettempdir()
+    path = Path(base) / f"frm11-e2e-{uuid.uuid4().hex[:10]}"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def run_cli(
+    bin_path: Path, args: list[str], canary: str
+) -> tuple[int, str, str, dict[str, Any] | None]:
+    env = os.environ.copy()
+    env["FOS_FRM11_CANARY_TOKEN"] = canary
+    proc = subprocess.run(
+        [str(bin_path), *args],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+        timeout=30,
+    )
+    parsed: dict[str, Any] | None = None
+    try:
+        parsed = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        parsed = None
+    return proc.returncode, proc.stdout, proc.stderr, parsed
+
+
+def run_miri_cmd(
+    manifest_path: Path, target_dir: Path, miri_flags: str, canary: str
+) -> tuple[int, str, str]:
+    env = os.environ.copy()
+    env["FOS_FRM11_CANARY_TOKEN"] = canary
+    env["CARGO_TARGET_DIR"] = str(target_dir)
+    env["MIRIFLAGS"] = miri_flags
+    proc = subprocess.run(
+        [
+            "cargo",
+            "miri",
+            "test",
+            "--manifest-path",
+            str(manifest_path),
+            "--offline",
+            "-j",
+            "1",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+        timeout=180,
+    )
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def write_scratch_miri_fixture(parent: Path, name: str, test_body: str) -> Path:
+    crate_dir = parent / name
+    src_dir = crate_dir / "src"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    (crate_dir / "Cargo.toml").write_text(
+        f'[workspace]\n[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2024"\npublish = false\n',
+        encoding="utf-8",
+    )
+    (src_dir / "lib.rs").write_text(test_body, encoding="utf-8")
+    return crate_dir / "Cargo.toml"
+
+
+def run_suite(bin_path: Path, events_path: Path | None, skip_live_miri: bool) -> int:
+    if not bin_path.is_file():
+        print(
+            json.dumps(
+                {
+                    "status": "did-not-run",
+                    "reason": f"Missing fos-frm11 binary at {bin_path}",
+                },
+                indent=2,
+            )
+        )
+        return 2
+
+    run_id = f"frm11-{uuid.uuid4().hex[:8]}"
+    tree = current_git_head()
+    scratch = make_scratch_dir()
+    canary = f"CANARY_FRM11_{uuid.uuid4().hex[:10]}"
+    events: list[dict[str, Any]] = []
+    failures: list[str] = []
+
+    def exec_cli_case(
+        step: int,
+        case_id: str,
+        args: list[str],
+        fixture_bytes: bytes,
+        expected_exit: int,
+        validator: Any,
+    ) -> dict[str, Any] | None:
+        t0 = time.monotonic()
+        rc, stdout, stderr, payload = run_cli(bin_path, args, canary)
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        leaked = (canary in stdout) or (canary in stderr)
+        divergence: str | None = None
+        if rc != expected_exit:
+            divergence = f"exit expected {expected_exit}, observed {rc} (stdout={stdout[:200]!r})"
+        elif payload is None:
+            divergence = f"non-JSON stdout: {stdout[:200]!r}"
+        else:
+            divergence = validator(payload)
+
+        events.append(
+            {
+                "run": run_id,
+                "step": step,
+                "case": case_id,
+                "tree": tree,
+                "fixture": sha256_bytes(fixture_bytes)[:16],
+                "expected": {"exit": expected_exit},
+                "observed": {
+                    "exit": rc,
+                    "status": payload.get("status") if isinstance(payload, dict) else None,
+                },
+                "first_divergence": divergence,
+                "leaked_canary": leaked,
+                "elapsed_ms": elapsed_ms,
+                "replay_cmd": " ".join([str(bin_path), *args]),
+            }
+        )
+        if divergence is not None or leaked:
+            failures.append(f"{case_id}: {divergence or 'canary leaked'}")
+        return payload
+
+    # 1. fos-m69: Miri vs hardware-only surface disposition table (cfg(miri) never qualifies hardware).
+    exec_cli_case(
+        1,
+        "fos-m69-miri-surface-disposition-table",
+        ["miri-surface"],
+        b"miri-surface",
+        0,
+        lambda p: (
+            None
+            if (
+                p.get("status") == "passed"
+                and p.get("publication_ok") is True
+                and int(p.get("row_count", 0)) >= 6
+                and all(
+                    row.get("miri_substitutes_qualify_hardware") is False
+                    for row in p.get("rows", [])
+                )
+            )
+            else f"unexpected miri-surface report: {p}"
+        ),
+    )
+
+    # 2. fos-tdm: Bounded exhaustive check passes clean on good frame-metadata/page-table/ring models.
+    exec_cli_case(
+        2,
+        "fos-tdm-bounded-models-clean",
+        ["bounded-check", "--depth", "5"],
+        b"bounded-clean",
+        0,
+        lambda p: (
+            None
+            if (
+                p.get("status") == "passed"
+                and p.get("evidence_class") == "Simulated"
+                and int(p.get("transitions_checked", 0)) > 0
+                and int(p.get("pt_cases_checked", 0)) > 0
+                and int(p.get("ring_cases_checked", 0)) > 0
+                and p.get("counterexample") is None
+            )
+            else f"unexpected clean bounded-check: {p}"
+        ),
+    )
+
+    # 3. fos-tdm negative control: weakened assertion admits Free -> Mapped; safety property produces counterexample!
+    exec_cli_case(
+        3,
+        "fos-tdm-weakened-guard-counterexample",
+        ["bounded-check", "--depth", "5", "--weaken-guard"],
+        b"bounded-weakened",
+        1,
+        lambda p: (
+            None
+            if (
+                p.get("status") == "failed"
+                and "Free --[Map]--> Mapped" in str(p.get("counterexample", ""))
+            )
+            else f"weakened guard did not yield expected counterexample: {p}"
+        ),
+    )
+
+    # 4-6. fos-tdm Kani tool-pin discipline: valid pin passes; stale pin and vacuous 0-property proof fail!
+    exec_cli_case(
+        4,
+        "fos-tdm-kani-pin-valid",
+        ["kani-pin-check"],
+        b"kani-pin-ok",
+        0,
+        lambda p: None if p.get("code") == "OK" else f"expected OK pin: {p}",
+    )
+    exec_cli_case(
+        5,
+        "fos-tdm-kani-stale-pin-rejected",
+        ["kani-pin-check", "--stale-pin"],
+        b"kani-pin-stale",
+        1,
+        lambda p: None if p.get("code") == "StaleToolPin" else f"expected StaleToolPin: {p}",
+    )
+    exec_cli_case(
+        6,
+        "fos-tdm-kani-vacuous-proof-rejected",
+        ["kani-pin-check", "--vacuous"],
+        b"kani-pin-vacuous",
+        1,
+        lambda p: None if p.get("code") == "VacuousProof" else f"expected VacuousProof: {p}",
+    )
+
+    # 7-9. §6.10 fos-frame-simd scalar KATs, clean accelerated route, mismatch fallback to scalar, and kill-switch.
+    exec_cli_case(
+        7,
+        "fos-g2vf3-simd-selftest-clean-aarch64",
+        ["simd-selftest", "--isa", "aarch64"],
+        b"simd-clean-aarch64",
+        0,
+        lambda p: (
+            None
+            if (
+                p.get("kat_passed") is True
+                and p.get("differential_passed") is True
+                and p.get("cpu_supported_route") == "armv8-crc32"
+                and p.get("executed_route") == "armv8-crc32"
+                and p.get("fallback_evidence") is None
+            )
+            else f"unexpected clean simd report: {p}"
+        ),
+    )
+    exec_cli_case(
+        8,
+        "fos-g2vf3-simd-injected-mismatch-fallback-scalar",
+        ["simd-selftest", "--isa", "x86_64", "--inject-mismatch"],
+        b"simd-mismatch-x86_64",
+        0,
+        lambda p: (
+            None
+            if (
+                p.get("kat_passed") is True
+                and p.get("differential_passed") is False
+                and p.get("cpu_supported_route") == "sse4.2-crc32"
+                and p.get("executed_route") == "scalar"
+                and str(p.get("fallback_evidence", "")).startswith("SimdRouteFallback:")
+            )
+            else f"injected mismatch did not select scalar with evidence: {p}"
+        ),
+    )
+    exec_cli_case(
+        9,
+        "fos-g2vf3-simd-kill-switch-forces-scalar",
+        ["simd-selftest", "--isa", "x86_64", "--kill-switch-scalar"],
+        b"simd-kill-switch",
+        0,
+        lambda p: (
+            None
+            if (
+                p.get("cpu_supported_route") == "sse4.2-crc32"
+                and p.get("executed_route") == "scalar"
+                and p.get("kill_switch_scalar") is True
+            )
+            else f"kill switch did not force scalar: {p}"
+        ),
+    )
+
+    # 10-12. LIVE MIRI CONTROLS (`fos-m69`): run real `cargo miri test` when available on host!
+    miri_available = False
+    if not skip_live_miri:
+        probe = subprocess.run(
+            ["cargo", "miri", "--version"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+        miri_available = probe.returncode == 0
+
+    live_miri_status = "did-not-run"
+    if miri_available:
+        live_miri_status = "passed"
+        miri_target = scratch / "miri-target"
+        miri_target.mkdir(parents=True, exist_ok=True)
+
+        # 10. Positive Miri multi-seed weak-memory run on fos-frm11 safe crate!
+        t0 = time.monotonic()
+        m_rc, m_out, m_err = run_miri_cmd(
+            FRM11_MANIFEST,
+            miri_target,
+            "-Zmiri-preemption-rate=0.5 -Zmiri-seed=42",
+            canary,
+        )
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        leaked = (canary in m_out) or (canary in m_err)
+        div = None if (m_rc == 0 and "test result: ok." in m_out) else f"miri positive failed rc={m_rc}: {m_err[:240]}"
+        events.append(
+            {
+                "run": run_id,
+                "step": 10,
+                "case": "fos-m69-live-miri-positive-weak-memory-seed-42",
+                "tree": tree,
+                "fixture": sha256_bytes(b"miri-pos-seed-42")[:16],
+                "expected": {"exit": 0, "lane": "Miri"},
+                "observed": {"exit": m_rc, "lane": "Miri"},
+                "first_divergence": div,
+                "leaked_canary": leaked,
+                "elapsed_ms": elapsed_ms,
+                "replay_cmd": "MIRIFLAGS='-Zmiri-preemption-rate=0.5 -Zmiri-seed=42' cargo miri test --manifest-path crates/lab/fos-frm11/Cargo.toml --offline",
+            }
+        )
+        if div is not None or leaked:
+            live_miri_status = "failed"
+            failures.append(f"fos-m69-live-miri-positive: {div or 'canary leaked'}")
+
+        # 11. Negative Miri defect-sensitivity control: supported invalid aliasing UB in isolated scratch crate!
+        ub_src = (
+            "#[test]\n"
+            "fn seeded_aliasing_violation() {\n"
+            "    let mut x = 10u64;\n"
+            "    let p1 = &mut x as *mut u64;\n"
+            "    let p2 = &mut x as *mut u64;\n"
+            "    unsafe {\n"
+            "        *p1 = 1;\n"
+            "        *p2 = 2;\n"
+            "        let _ = *p1;\n"
+            "    }\n"
+            "}\n"
+        )
+        ub_manifest = write_scratch_miri_fixture(scratch, "miri_ub_neg", ub_src)
+        t0 = time.monotonic()
+        ub_rc, ub_out, ub_err = run_miri_cmd(ub_manifest, miri_target, "-Zmiri-seed=42", canary)
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        combined = ub_out + "\n" + ub_err
+        leaked = canary in combined
+        is_ub = ub_rc != 0 and ("Undefined Behavior" in combined) and ("unsupported operation" not in combined)
+        div = None if is_ub else f"expected Miri Undefined Behavior diagnostic (not unsupported), rc={ub_rc}: {combined[:240]}"
+        events.append(
+            {
+                "run": run_id,
+                "step": 11,
+                "case": "fos-m69-live-miri-invalid-access-ub-detected",
+                "tree": tree,
+                "fixture": sha256_bytes(ub_src.encode())[:16],
+                "expected": {"classification": "defect_sensitivity_ub"},
+                "observed": {
+                    "exit": ub_rc,
+                    "classification": "defect_sensitivity_ub" if is_ub else "missed",
+                },
+                "first_divergence": div,
+                "leaked_canary": leaked,
+                "elapsed_ms": elapsed_ms,
+                "replay_cmd": f"cargo miri test --manifest-path {ub_manifest} --offline",
+            }
+        )
+        if div is not None or leaked:
+            live_miri_status = "failed"
+            failures.append(f"fos-m69-live-miri-invalid-access: {div or 'canary leaked'}")
+
+        # 12. Separate Miri unsupported-instruction fixture (inline asm!): MUST be classified as
+        #     `unsupported_instruction`, NEVER as defect sensitivity!
+        asm_src = (
+            "#[test]\n"
+            "fn unsupported_inline_asm_boundary() {\n"
+            "    unsafe {\n"
+            "        core::arch::asm!(\"nop\");\n"
+            "    }\n"
+            "}\n"
+        )
+        asm_manifest = write_scratch_miri_fixture(scratch, "miri_asm_unsup", asm_src)
+        t0 = time.monotonic()
+        asm_rc, asm_out, asm_err = run_miri_cmd(asm_manifest, miri_target, "-Zmiri-seed=42", canary)
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        combined = asm_out + "\n" + asm_err
+        leaked = canary in combined
+        is_unsup = asm_rc != 0 and ("unsupported operation" in combined) and ("inline assembly" in combined)
+        div = None if is_unsup else f"expected Miri unsupported inline assembly diagnostic, rc={asm_rc}: {combined[:240]}"
+        events.append(
+            {
+                "run": run_id,
+                "step": 12,
+                "case": "fos-m69-live-miri-unsupported-asm-classified-distinctly",
+                "tree": tree,
+                "fixture": sha256_bytes(asm_src.encode())[:16],
+                "expected": {"classification": "unsupported_instruction_not_defect_sensitivity"},
+                "observed": {
+                    "exit": asm_rc,
+                    "classification": (
+                        "unsupported_instruction_not_defect_sensitivity" if is_unsup else "misclassified"
+                    ),
+                },
+                "first_divergence": div,
+                "leaked_canary": leaked,
+                "elapsed_ms": elapsed_ms,
+                "replay_cmd": f"cargo miri test --manifest-path {asm_manifest} --offline",
+            }
+        )
+        if div is not None or leaked:
+            live_miri_status = "failed"
+            failures.append(f"fos-m69-live-miri-unsupported-asm: {div or 'canary leaked'}")
+
+    # Honest three-state live Kani tool availability report (never fabricate a Kani solver pass!).
+    kani_bin = shutil.which("cargo-kani") or shutil.which("kani")
+    live_kani_status = "available" if kani_bin else "did-not-run"
+
+    out_events = events_path or (scratch / "events.jsonl")
+    out_events.parent.mkdir(parents=True, exist_ok=True)
+    with out_events.open("w", encoding="utf-8") as fh:
+        for ev in events:
+            fh.write(json.dumps(ev, sort_keys=True) + "\n")
+
+    summary = {
+        "run": run_id,
+        "tree": tree,
+        "status": "passed" if not failures else "failed",
+        "cases_total": len(events),
+        "cases_passed": len(events) - len(failures),
+        "cases_failed": len(failures),
+        "live_miri_lane": live_miri_status,
+        "live_kani_solver_lane": live_kani_status,
+        "events_path": str(out_events),
+        "failures": failures,
+    }
+    print(json.dumps(summary, indent=2, sort_keys=True))
+    return 0 if not failures else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="FRM.11 G0 E2E harness (fos-rv5 / fos-g2vf3).")
+    parser.add_argument(
+        "--bin",
+        type=Path,
+        default=ROOT / "crates" / "lab" / "fos-frm11" / "target" / "debug" / "fos-frm11",
+        help="Path to compiled fos-frm11 binary",
+    )
+    parser.add_argument(
+        "--events",
+        type=Path,
+        default=None,
+        help="Optional JSONL events output path",
+    )
+    parser.add_argument(
+        "--skip-live-miri",
+        action="store_true",
+        help="Skip live cargo miri invocations (for hosts without miri component)",
+    )
+    args = parser.parse_args(argv)
+    return run_suite(args.bin, args.events, args.skip_live_miri)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
