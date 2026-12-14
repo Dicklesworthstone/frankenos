@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 import tomllib
@@ -698,12 +699,76 @@ def transitive_closure(nodes: set[str], edges: set[tuple[str, str]]) -> set[tupl
     return closure
 
 
-def check_weak_memory(ordering: str = "release-acquire") -> dict[str, object]:
+# This is a single frozen litmus dialect, not a C interpreter. Match the whole
+# program after the optional leading documentation comment. Never search for a
+# plausible instruction inside a different program or a comment.
+PUBLICATION = re.compile(b" ".join(rb"""
+    C MP_release_acquire_publication
+    \{ payload = (?P<initial_payload>0); ready = (?P<initial_ready>0); \}
+    P0\(atomic_int\* payload, atomic_int\* ready\) \{
+        atomic_store_explicit\(payload, (?P<payload>42), memory_order_relaxed\);
+        atomic_store_explicit\(ready, (?P<ready>1), memory_order_release\);
+    \}
+    P1\(atomic_int\* payload, atomic_int\* ready\) \{
+        int r0 = atomic_load_explicit\(ready, memory_order_(?P<load>acquire|relaxed)\);
+        int r1 = -1;
+        if \(r0 == (?P=ready)\) \{
+            r1 = atomic_load_explicit\(payload, memory_order_relaxed\);
+        \}
+    \}
+    exists \(1:r0=(?P=ready) /\\ 1:r1=(?P=initial_payload)\)
+""".split()))
+
+
+class Publication(NamedTuple):
+    source_sha256: str
+    effective: bytes
+    initial_payload: int
+    initial_ready: int
+    payload: int
+    ready: int
+    load: str
+
+
+def publication(raw: bytes, ordering: str) -> Publication:
     if ordering not in ("release-acquire", "release-relaxed"):
         raise ValueError(f"unsupported ordering: {ordering}")
-    model_path = MODEL_FILES["WM-MP"]
-    model_sha = sha256_file(model_path)
-    reader_ready_order = "acquire" if ordering == "release-acquire" else "relaxed"
+    if not raw or len(raw) > 65536:
+        raise ValueError("missing or oversized publication fixture")
+    program = re.sub(rb"\A(C MP_release_acquire_publication\s+)\(\*.*?\*\)", rb"\1", raw,
+                     count=1, flags=re.DOTALL)
+    source = b" ".join(program.split())
+    match = PUBLICATION.fullmatch(source)
+    if not match or match["load"] != b"acquire":
+        raise ValueError("unsupported publication fixture or ordering")
+    if ordering == "release-relaxed":
+        start, end = match.span("load")
+        source = source[:start] + b"relaxed" + source[end:]
+        match = PUBLICATION.fullmatch(source)
+        if not match:
+            raise ValueError("invalid ready-load mutation")
+    return Publication(hashlib.sha256(raw).hexdigest(), source,
+                       int(match["initial_payload"]), int(match["initial_ready"]),
+                       int(match["payload"]), int(match["ready"]), match["load"].decode("ascii"))
+
+
+def read_publication(fixture: Path | None = None) -> bytes:
+    with (fixture or MODEL_FILES["WM-MP"]).open("rb") as stream:
+        return stream.read(65537)
+
+
+def check_weak_memory(ordering: str = "release-acquire", *, fixture: Path | None = None) -> dict[str, object]:
+    try:
+        raw = read_publication(fixture)
+    except OSError:
+        return dict(model="WM-MP", unit="fos-lkr", status="did-not-run", error_code="MissingFixture")
+    if len(raw) <= 65536 and not raw.strip():
+        return dict(model="WM-MP", unit="fos-lkr", status="did-not-run", error_code="EmptyFixture")
+    try:
+        program = publication(raw, ordering)
+    except ValueError:
+        return dict(model="WM-MP", unit="fos-lkr", status="failed", error_code="UnsupportedPublication")
+    reader_ready_order = program.load
 
     # Candidate executions over Message-Passing (MP):
     #   I_p: W(payload, 0), I_r: W(ready, 0)
@@ -712,11 +777,13 @@ def check_weak_memory(ordering: str = "release-acquire") -> dict[str, object]:
     consistent: list[dict[str, object]] = []
     stale_witnesses: list[dict[str, object]] = []
 
-    candidates: list[tuple[str, int, str | None, int | None]] = [
-        ("I_r", 0, None, None),
-        ("W_r", 1, "W_p", 42),
-        ("W_r", 1, "I_p", 0),
-    ]
+    candidates = []
+    for source, value in (("I_r", program.initial_ready), ("W_r", program.ready)):
+        if value != program.ready:
+            candidates.append((source, value, None, None))
+        else:
+            for writer, data in (("W_p", program.payload), ("I_p", program.initial_payload)):
+                candidates.append((source, value, writer, data))
 
     for rf_ready, r0, rf_payload, r1 in candidates:
         nodes = {"I_p", "I_r", "W_p", "W_r", "R_r"}
@@ -740,18 +807,12 @@ def check_weak_memory(ordering: str = "release-acquire") -> dict[str, object]:
 
         hb = transitive_closure(nodes, sb | sw)
 
-        # RC11 coherence check:
-        # 1. hb must be irreflexive.
-        # 2. For every read R reading write W0 on location x, there must NOT exist another
-        #    write W1 on x with (W0, W1) in co and (W1, R) in hb (Write-Read coherence).
-        coherent = True
-        for n in nodes:
-            if (n, n) in hb:
-                coherent = False
-        if rf_ready == "I_r" and ("W_r", "R_r") in hb:
-            coherent = False
-        if rf_payload == "I_p" and ("W_p", "R_p") in hb:
-            coherent = False
+        # A read cannot see an older write if a newer one happens before
+        # the read. With one non-initial store per location this suffices.
+        fr = {(read, later) for read, source in rf.items()
+              for earlier, later in co if earlier == source}
+        coherent = (not any((n, n) in hb for n in nodes)
+                    and not any((later, read) in hb for read, later in fr))
 
         if coherent:
             rec: dict[str, object] = {
@@ -760,6 +821,7 @@ def check_weak_memory(ordering: str = "release-acquire") -> dict[str, object]:
                 "rf": rf,
                 "sw": sorted([list(e) for e in sw]),
                 "co": sorted([list(e) for e in co]),
+                "fr": sorted([list(e) for e in fr]),
                 "schedule": [
                     "I_p: W(payload=0)",
                     "I_r: W(ready=0)",
@@ -774,10 +836,10 @@ def check_weak_memory(ordering: str = "release-acquire") -> dict[str, object]:
                 ],
             }
             consistent.append(rec)
-            if r0 == 1 and r1 == 0:
+            if r0 == program.ready and r1 == program.initial_payload:
                 stale_witnesses.append(rec)
 
-    passed = len(consistent) > 0 and len(stale_witnesses) == 0
+    passed = len(consistent) == 2 and len(stale_witnesses) == 0
     return {
         "model": "WM-MP",
         "unit": "fos-lkr",
@@ -785,11 +847,14 @@ def check_weak_memory(ordering: str = "release-acquire") -> dict[str, object]:
         "ordering": ordering,
         "reader_ready_order": reader_ready_order,
         "status": "passed" if passed else "failed",
-        "model_sha256": model_sha,
+        "model_sha256": program.source_sha256,
+        "effective_sha256": hashlib.sha256(program.effective).hexdigest(),
+        "first_mismatch_step": 6 if stale_witnesses else None,
         "bounds": {
             "threads": 2,
             "locations": ["payload", "ready"],
-            "values": {"payload": [0, 42], "ready": [0, 1]},
+            "values": {"payload": [program.initial_payload, program.payload],
+                       "ready": [program.initial_ready, program.ready]},
         },
         "non_claims": [
             "Abstract axiomatic RC11 model; native microarchitecture requires separate GenMC/herd7/HIL evidence",
@@ -1344,7 +1409,7 @@ def main(argv: list[str] | None = None) -> int:
 
     res["external_tools"] = ext
     print(json.dumps(res, indent=2, sort_keys=True))
-    return 0 if res.get("status") == "passed" else 1
+    return {"passed": 0, "did-not-run": 2}.get(res.get("status"), 1)
 
 
 if __name__ == "__main__":

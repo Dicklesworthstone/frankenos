@@ -88,6 +88,18 @@ Keep the reads-from edges and the event sequence with the verdict.
 The fixed fixture excludes fences, read-modify-write, non-atomic
 access, DMA, page walks and target-specific execution.
 
+For the G0 external control, set `FOS_GENMC` to the development
+executable in the GOV.09 kit and run
+`python3 -IB scripts/test_lab10_e2e.py --lane full-external`.
+Translate this fixed program directly to LLVM input. Check the
+version, commit, LLVM release, loaded instructions and each execution
+graph. The clean run must finish both outcomes. The negative control
+must stop on the stale assertion with the specified reads-from edges.
+Require a fresh writer identity in every graph. Retain the input,
+transcripts and replay command. This checks the architecture-independent
+fixture only. Rust compiler output and MIR agreement remain separate
+GOV.09 obligations.
+
 ## Objects and transitions
 
 The runner owns both inputs. Keep the reviewed requirements separate from the
