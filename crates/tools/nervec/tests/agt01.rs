@@ -120,6 +120,64 @@ fn fos_ixi_generates_eight_artifacts_and_all_three_surfaces_reject_old_wire_type
             .unwrap_or_else(|e| panic!("v1 {surface} should accept valid u64 wire payload: {e}"));
     }
 
+    // Hand-worked expected transcript, written from nerve/lease.nerve independently of the
+    // generator. Every surface must carry these arguments, result and effect class, accept the
+    // valid request and refuse the refused one, naming the field at fault.
+    for e in HAND_WORKED {
+        for surface in ["ipc", "mcp", "cli"] {
+            let schemas = surface_methods(&dir_v1, surface);
+            let m = schemas
+                .iter()
+                .find(|s| s.get("method").and_then(JsonValue::as_str) == Some(e.method))
+                .unwrap_or_else(|| panic!("{surface} has no `{}`", e.method));
+            let text = |k: &str| m.get(k).and_then(JsonValue::as_str).map(str::to_string);
+            let flag = |k: &str| m.get(k).and_then(JsonValue::as_bool);
+            let at = format!("{surface} {}", e.method);
+            assert_eq!(text("effect").as_deref(), Some(e.effect), "{at} effect");
+            assert_eq!(text("returns").as_deref(), Some(e.returns), "{at} result");
+            assert_eq!(
+                flag("idempotency_key"),
+                Some(e.idempotency),
+                "{at} idempotency"
+            );
+            assert_eq!(flag("dry_run"), Some(e.dry_run), "{at} dry run");
+            let params: Vec<(String, String, bool)> = m
+                .get("params")
+                .and_then(JsonValue::as_array)
+                .expect("params")
+                .iter()
+                .map(|p| {
+                    let s = |k: &str| p.get(k).and_then(JsonValue::as_str).unwrap_or("");
+                    let optional = p.get("optional").and_then(JsonValue::as_bool);
+                    (s("name").into(), s("type").into(), optional == Some(true))
+                })
+                .collect();
+            let want: Vec<(String, String, bool)> = e
+                .params
+                .iter()
+                .map(|(n, t, o)| ((*n).into(), (*t).into(), *o))
+                .collect();
+            assert_eq!(params, want, "{at} arguments");
+            let errors: Vec<&str> = m
+                .get("errors")
+                .and_then(JsonValue::as_array)
+                .expect("errors")
+                .iter()
+                .filter_map(JsonValue::as_str)
+                .collect();
+            assert_eq!(errors, e.errors, "{at} errors");
+            verify_wire_against_generated(&dir_v1, surface, e.method, e.valid)
+                .unwrap_or_else(|err| panic!("{at} must accept the valid request: {err}"));
+            let err = verify_wire_against_generated(&dir_v1, surface, e.method, e.refused)
+                .expect_err(&format!("{at} must refuse the refused request"));
+            assert!(
+                err.contains(e.refused_field),
+                "{at} refusal must name `{}`: {err}",
+                e.refused_field
+            );
+        }
+    }
+
     // Mutate sample argument type: `expected_token: u64` -> `expected_token: Duration`.
     let mutated_src = LEASE_NERVE.replacen("expected_token: u64", "expected_token: Duration", 1);
     let mutated_iface = parse_and_validate(&mutated_src).expect("mutated interface parses");
@@ -229,6 +287,127 @@ fn fos_jdt_hosted_sample_agrees_across_ipc_mcp_cli() {
         }
     }
     rejects(&no_cli, "zero test denominator");
+}
+
+/// One method of the hand-worked `fos.lease@1` transcript (fos-ixi).
+struct HandWorked {
+    method: &'static str,
+    params: &'static [(&'static str, &'static str, bool)],
+    returns: &'static str,
+    effect: &'static str,
+    idempotency: bool,
+    dry_run: bool,
+    errors: &'static [&'static str],
+    valid: &'static str,
+    refused: &'static str,
+    refused_field: &'static str,
+}
+
+/// Written by hand from nerve/lease.nerve, never from generator output.
+const HAND_WORKED: &[HandWorked] = &[
+    HandWorked {
+        method: "acquire",
+        params: &[
+            ("dir", "DirHandle", false),
+            ("rel_path", "RelPath", false),
+            ("ttl", "Duration", true),
+            ("reason", "Text", false),
+        ],
+        returns: "Lease",
+        effect: "R1",
+        idempotency: true,
+        dry_run: true,
+        errors: &[
+            "LeaseHeld",
+            "NotFound",
+            "BudgetExhausted",
+            "IdempotencyConflict",
+        ],
+        valid: r#"{"dir":"cap-workspace","rel_path":"src/net","ttl":"30m","reason":"FOS-123","idempotency_key":"acq-1","dry_run":true}"#,
+        refused: r#"{"dir":"cap-workspace","rel_path":"src/net","ttl":30,"reason":"FOS-123"}"#,
+        refused_field: "ttl",
+    },
+    HandWorked {
+        method: "list",
+        params: &[
+            ("holder", "Option<PrincipalRef>", true),
+            ("fields", "Option<FieldSet>", true),
+        ],
+        returns: "page<Lease>",
+        effect: "R0",
+        idempotency: false,
+        dry_run: false,
+        errors: &[],
+        valid: r#"{"holder":"agent-alpha"}"#,
+        refused: r#"{"holder":"agent-alpha","dry_run":true}"#,
+        refused_field: "dry_run",
+    },
+    HandWorked {
+        method: "show",
+        params: &[
+            ("id", "LeaseId", false),
+            ("fields", "Option<FieldSet>", true),
+        ],
+        returns: "Lease",
+        effect: "R0",
+        idempotency: false,
+        dry_run: false,
+        errors: &[],
+        valid: r#"{"id":"lease-0001","fields":"id,token"}"#,
+        refused: r#"{"fields":"id"}"#,
+        refused_field: "id",
+    },
+    HandWorked {
+        method: "revoke",
+        params: &[
+            ("lease", "LeaseAdminHandle", false),
+            ("expected_token", "u64", false),
+            ("reason", "Text", false),
+        ],
+        returns: "RevokeReceipt",
+        effect: "R2",
+        idempotency: true,
+        dry_run: true,
+        errors: &["NotFound", "StaleFence", "IdempotencyConflict"],
+        valid: r#"{"lease":"lease-0001","expected_token":"9007199254740993","reason":"fence","idempotency_key":"rev-1"}"#,
+        refused: r#"{"lease":"lease-0001","expected_token":9007199254740993,"reason":"fence"}"#,
+        refused_field: "expected_token",
+    },
+];
+
+/// Every method schema a generated surface carries, read straight from its artifact.
+fn surface_methods(dir: &std::path::Path, surface: &str) -> Vec<JsonValue> {
+    let read = |file: &str| fs::read_to_string(dir.join(file)).expect(file);
+    let list = |root: JsonValue, key: &str| -> Vec<JsonValue> {
+        root.get(key)
+            .and_then(JsonValue::as_array)
+            .expect(key)
+            .to_vec()
+    };
+    match surface {
+        "ipc" => {
+            let src = read("ipc_binding.rs");
+            let marker = "pub const IPC_WIRE_SCHEMA_JSON: &str = r#\"";
+            let start = src.find(marker).expect("ipc schema") + marker.len();
+            let end = src[start..].find("\"#;").expect("ipc schema end");
+            list(
+                parse_json(&src[start..start + end]).expect("ipc json"),
+                "methods",
+            )
+        }
+        "mcp" | "cli" => {
+            let (file, key) = if surface == "mcp" {
+                ("mcp_tools.json", "tools")
+            } else {
+                ("cli_surface.json", "commands")
+            };
+            list(parse_json(&read(file)).expect(file), key)
+                .into_iter()
+                .map(|entry| entry.get("schema").expect("schema").clone())
+                .collect()
+        }
+        other => panic!("unknown surface {other}"),
+    }
 }
 
 /// Replace the string at `path` in a JSON object tree.
