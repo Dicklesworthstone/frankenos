@@ -1,0 +1,75 @@
+# Physical memory, slab and fallible kernel heap
+
+## Scope
+
+This specification fixes the `FRM.04` physical frame allocator and fallible kernel heap contract (`fos-vxx35`, `fos-a1jl`, `fos-8yod`, `fos-uuj3`) under [the plan](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md) §§6.2, 6.11 and 9.11, `DEC-02`, `DEC-04`, `DEC-19` and `DEC-28`. First gate: `G1` (with `FRM.01` bootstrap `BootFrames` already exercising live order-zero ownership under `G0`).
+
+* **Principal:** Kernel Frame (`fos-frame-mm`, `fos-frame-api`), invoked by Nucleus subsystems (`fos-nucleus-object`, `fos-nucleus-region`, `fos-nucleus-sched`, `fos-nucleus-vm`) and early bring-up after `ExitBootServices`.
+* **Supported increment:** Typed `FrameKind` ownership (`Untyped`, `Anon`, `PageTable`, `Dma`, `Sealed`, `Guest`), reserved/boot/free range accounting without double admission (`fos-a1jl`), per-CPU order-zero frame caches, size-class slab allocator with per-CPU magazines and per-node pools over any `FrameSource`, fallible allocation with zero panics under refill exhaustion (`fos-8yod`), counting-allocator allocation-free probe for hot paths (§9.11), and an independent frame-census oracle verifying zero leaks, zero double-frees, and zero published allocations on failed refills.
+* **Exclusions:** Multi-order buddy compaction, automatic NUMA page migration, swap/compression (`STO.13`, `G4`), and hardware MTE tag assignment (`FRM.13`). Direct physical-address-to-reference casts never cross above Frame (§6.2).
+
+## Objects and transitions
+
+1. **Frame range ledger (`FrameRange`, `BootFrames`, `TypedFramePool`).**
+   * *Owner:* Frame physical memory manager (`fos-frame-mm` / `fos-frame-api`).
+   * *Precondition:* Every admitted conventional RAM range is page-aligned (`4 KiB` or `16 KiB` granule per active architecture), non-empty, disjoint from every reserved, loader, runtime, MMIO and non-WB range, and within the configured physical window (`fos-a1jl`). Overlapping or unaligned ranges fail closed before publishing a single frame.
+   * *Linearization point:* Atomic or CPU-local bitmap bit clear on `allocate(kind)` and bit set on `release(frame)` after zeroing when transitioning kinds.
+   * *Terminal state:* All frames returned to the free set; census total equals `free + allocated + quarantined` at every quiescent boundary.
+   * *Recovery path:* Any allocation failure leaves `available` and bitmap state unchanged.
+
+2. **Typed frame token (`FrameToken<K>` / `TypedFrame`).**
+   * *Owner:* Caller region or kernel slab backing store.
+   * *Precondition:* Acquired from a live `FrameSource` with matching granule and `FrameKind`. Kind transitions (`Untyped -> Anon | PageTable | Dma | Sealed | Guest`, or reuse back to `Untyped`) require prior zeroing (`§6.2`) and, for mapped frames, prior TLB shootdown (`FOS-INV-27`).
+   * *Linearization point:* Transition from `Free` -> `Allocated(kind)` -> `Retired` -> `Free`.
+   * *Terminal state:* Released exactly once back to its issuing pool; double-release is detected and rejected fail-closed.
+
+3. **Size-class slab cache (`SlabClass`, `SlabPage`, `CpuMagazine`, `KernelSlabHeap`).**
+   * *Owner:* Per-CPU `CpuMagazine` (lock-free CPU-local fast path) backed by per-node slab pools (`LockClass::Pool` under [locking.md](locking.md)).
+   * *Precondition:* Request size fits within supported power-of-two/size classes (`16, 32, 64, 128, 256, 512, 1024, 2048` bytes for 4 KiB pages; larger allocations acquire whole frames directly). Callers supply an `AllocBudget` / `Cx` budget check before refill.
+   * *Linearization point:* Magazine pop/push on the fast path; slab refill acquires one backing `FrameToken` from `FrameSource` BEFORE carving object slots and publishes the slab to the class only after full initialization.
+   * *Terminal state:* Empty slabs return backing frames to `FrameSource` on drain/teardown so total frame capacity is conserved (`fos-8yod`).
+   * *Recovery path:* If `FrameSource::alloc_frame` or `AllocBudget::charge` fails during a slab refill, no partial slab is published, no object pointer/handle is returned, and every previously reserved slot or frame is rolled back cleanly.
+
+4. **Allocation counter (`AllocProbeGuard`).**
+   * *Owner:* Caller hot path (`page-cache hit`, `ring submission`, `direct-switch call`, IRQ handlers).
+   * *Precondition:* Enters a scoped zero-allocation window on the current CPU.
+   * *Linearization point:* Any slab or frame allocation attempted while `forbid_alloc_depth > 0` increments the violation counter and fails closed with `AllocError::AllocationForbidden`.
+
+## Invariants
+
+| ID | Enforcement site | Independent check |
+|---|---|---|
+| `FOS-INV-01` | `fos-frame-api` is `#![forbid(unsafe_code)]`; any raw backing-memory access lives solely inside ledgered `fos-frame-mm` (`registries/unsafe-crates.toml`). | `registry-check` (`GOV.02`) and MIR post-expansion unsafe audit (`GOV.09`). |
+| `FOS-INV-07` | Every slab refill and frame request checks budget before allocating and rolls back completely on failure. | Exhaustion & refill-failure tests (`fos-8yod`) verifying zero leaked frames and exact conservation. |
+| `FOS-INV-09` | Per-CPU magazines take no cross-CPU lock; per-node refills respect `LockClass` ordering in [locking.md](locking.md). | `CpuLockState` enforcement + Miri tests. |
+| `FOS-INV-11` | `FrameKind::PageTable` and writable slab/anon frames are never simultaneously executable; W^X forbids RWX transitions. | Mapping audit and typed kind-transition oracle. |
+| `FOS-INV-27` | Frames marked mapped or DMA-pinned enter quarantine until TLB/DMA retirement is acknowledged before returning to `Free`. | Stale-reuse negative control in `FrameCensusOracle`. |
+| `FOS-INV-48` | Component/arena teardown releases each slab object and backing frame at most once and leaks zero frames across repeated abandonment cycles. | `FrameCensusOracle` census equality check before and after repeated alloc/free/refill-fail cycles. |
+
+## Failures
+
+* **Overlapping or reserved range admission (`fos-a1jl`):** Any overlap between reserved/boot ranges and free conventional RAM fails range construction with `MmError::OverlappingRange` (or excludes the exact reserved subrange before admitting free pages so every frame is accounted for at most once).
+* **Slab refill exhaustion (`fos-8yod`):** Every slab refill path returns `Err(MmError::OutOfMemory)` without panicking, without publishing a half-initialized slab, and without losing any frame capacity.
+* **Double free or foreign frame release:** Returning a frame or slab slot that is already free, belongs to another class, or has an invalid generation returns `Err(MmError::DoubleFree)` / `Err(MmError::InvalidSlot)` and is caught by `FrameCensusOracle`.
+* **Allocation inside a forbidden hot path:** Attempting to allocate inside an `AllocProbeGuard` window returns `Err(MmError::AllocationForbidden)` without consuming backing frames.
+* **Interrupted/partial refill:** Refill is staged locally and linked into the pool only after backing frame acquisition and metadata initialization succeed; interruption before publication frees the backing frame back to `FrameSource`.
+
+## Nerve interface
+
+`FRM.04` is an internal Frame memory mechanism with no direct external Nerve RPC surface.
+
+* **Caller:** Kernel Nucleus (`fos-nucleus-*`) and Frame bring-up (`fos-boot`, `fos-frame-x86_64`, `fos-frame-aarch64`).
+* **Rights & effects:** Kernel-internal only; effects are memory-budget-bounded (`R1` reversible within the caller's region).
+* **Evidence & fields exposed:** Diagnostic and boot markers (`FOS_BOOT:mm granule=... frames=... restored=... passes=2 ok|fail`) expose frame counts, granule size, and slab class occupancy only — never raw physical addresses, raw pointers, or untrusted payload bytes (`docs/spec/boot.md`).
+
+## Lab scenarios
+
+1. **Reserved/boot overlap accounting (`fos-a1jl`):** Feed overlapping reserved, loader, and conventional RAM ranges into the range normalizer; assert every physical frame is classified into at most one disjoint state (reserved, boot-used, or free), invalid overlaps are refused or carved deterministically, and a seeded double-counted range fails `FrameCensusOracle`.
+2. **Slab refill failure & exhaustion (`fos-8yod`):** Configure a bounded `FrameSource` and inject failure at every single slab refill site (`1..=N`) across all size classes (`16..=2048` B) plus per-CPU magazine flush/drain; verify zero published allocations on failure, zero lost frames after full free, exact byte-pattern integrity across reuse, and Miri clean (zero UB, zero leaks).
+3. **Hot-path zero-allocation probe (§9.11):** Enter `AllocProbeGuard` and verify hot-path operations allocate zero times while a seeded allocation attempt inside the guard is refused and reported.
+4. **Native QEMU census (`fos-uuj3`):** Exhaust and restore all live free frames twice on both `x86_64` and `aarch64` guests, then exercise the slab allocator over live `BootFrames` with exact before/after frame restoration. Keep Simulated (lab/Miri) and Native (QEMU) observations strictly separated.
+
+## Open questions
+
+* **`OQ-MM-01` (default, owner: kernel):** Whether 16 KiB granule builds (`FRM.15`) add a `4096`-byte slab class in addition to `16..=2048` bytes. Default for `G1` (`4 KiB` granule): size classes `16, 32, 64, 128, 256, 512, 1024, 2048` bytes, with `> 2048` bytes served directly by whole frames.
+* **`OQ-MM-02` (default, owner: kernel):** Per-CPU magazine batch size (`16` objects default for `G1`; tunable later under adaptive decision contract C7 with fixed `16` as deterministic fallback).

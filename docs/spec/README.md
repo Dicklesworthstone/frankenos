@@ -11,6 +11,8 @@ These are proposed details under [the plan](../../COMPREHENSIVE_PLAN_FOR_FRANKEN
 * [Registry checks](registries.md) specifies the first GOV.02 failure controls.
 * [Security](security.md) maps principals and effect boundaries to independent observations.
 * [Boot and handoff](boot.md) defines `BootInfo` ownership, signed image verification, and early marker grammar.
+* [Physical memory, slab and fallible kernel heap](memory.md) fixes typed frame range accounting, fallible size-class slabs, and allocation-free probes.
+* [Context switch, user entry and trap boundary](trap-and-user.md) fixes `UserContext` validation, gateway routing, extended-state migration, and SMAP/SWAPGS/NMI entry windows.
 
 ## Specification template
 
