@@ -414,7 +414,9 @@ pub fn run_fos_vfw_foreign_reference_survival() -> Result<(), String> {
     let Ok(Reply::Handle(src)) = model.step(Op::Create(1, 55)) else {
         return Err("create failed".to_string());
     };
-    let Ok(Reply::Handle(alias)) = model.step(Op::Duplicate(src, Rights::READ)) else {
+    let Ok(Reply::Handle(alias)) =
+        model.step(Op::Duplicate(src, Rights::READ.with(Rights::TRANSFER)))
+    else {
         return Err("dup failed".to_string());
     };
     let Ok(Reply::Handle(foreign)) = model.step(Op::Transfer(alias, 2)) else {
@@ -500,7 +502,8 @@ pub fn run_fos_lt0_controls(
     let Ok(Reply::Handle(h0)) = model.step(Op::Create(1, 100)) else {
         return Err("create failed".to_string());
     };
-    let Ok(Reply::Handle(ro)) = model.step(Op::Duplicate(h0, Rights::READ)) else {
+    let Ok(Reply::Handle(ro)) = model.step(Op::Duplicate(h0, Rights::READ.with(Rights::TRANSFER)))
+    else {
         return Err("dup failed".to_string());
     };
     // Transfer attenuated read-only handle to region 2 (holder != home!).
@@ -534,12 +537,21 @@ pub fn run_fos_lt0_controls(
         ),
     };
 
-    // Release `moved_ro` (slot reused at next generation) and allocate fresh handle in same slot!
+    // Release `moved_ro` (freeing slot 2; slot 1 was already freed by Transfer(ro, 2)) and allocate
+    // fresh handles until `moved_ro.slot` is reused at a higher generation!
     model
         .step(Op::Release(moved_ro))
         .map_err(|e| format!("{e:?}"))?;
-    let Ok(Reply::Handle(reused)) = model.step(Op::Create(2, 200)) else {
-        return Err("recreate failed".to_string());
+    let Ok(Reply::Handle(reused_sender_slot)) = model.step(Op::Create(2, 200)) else {
+        return Err("recreate sender slot failed".to_string());
+    };
+    let reused = if reused_sender_slot.slot == moved_ro.slot {
+        reused_sender_slot
+    } else {
+        let Ok(Reply::Handle(second)) = model.step(Op::Create(2, 201)) else {
+            return Err("recreate moved slot failed".to_string());
+        };
+        second
     };
     if reused.slot != moved_ro.slot || reused.generation <= moved_ro.generation {
         return Err(format!(
@@ -559,10 +571,11 @@ pub fn run_fos_lt0_controls(
     check(&before_stale, op_stale, real_reply, model.state())
         .map_err(|f| format!("clean stale refusal fault: {f:?}"))?;
     // Mutate reply to falsely accept the stale generation with the reused object's value!
+    let reused_val = model.state().objects[model.state().entries[&reused.slot].object].value;
     let err_b = check(
         &before_stale,
         op_stale,
-        Ok(Reply::Value(200)),
+        Ok(Reply::Value(reused_val)),
         model.state(),
     )
     .err();
