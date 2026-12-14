@@ -116,27 +116,75 @@ fn cmd_bounded_check(args: &[String]) -> ExitCode {
 }
 
 fn cmd_kani_pin_check(args: &[String]) -> ExitCode {
+    let invalid = |message: String| {
+        println!(
+            "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":{}}}",
+            jesc(&message)
+        );
+        ExitCode::from(2)
+    };
     let mut stale_pin = false;
     let mut vacuous = false;
-    for arg in args {
-        match arg.as_str() {
+    // A live receipt: the versions and check count a real Kani run reported.
+    let (mut kani, mut rustc, mut cbmc) = (None, None, None);
+    let (mut checks, mut unwind) = (None, None);
+    let mut i = 0;
+    while i < args.len() {
+        let value = args.get(i + 1).cloned();
+        match args[i].as_str() {
             "--stale-pin" => stale_pin = true,
             "--vacuous" => vacuous = true,
-            other => {
-                println!(
-                    "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":{}}}",
-                    jesc(&format!("unknown arg `{other}`"))
-                );
-                return ExitCode::from(2);
+            flag @ ("--observed-kani" | "--observed-rustc" | "--observed-cbmc" | "--checks"
+            | "--unwind") => {
+                let Some(value) = value else {
+                    return invalid(format!("{flag} needs a value"));
+                };
+                match flag {
+                    "--observed-kani" => kani = Some(value),
+                    "--observed-rustc" => rustc = Some(value),
+                    "--observed-cbmc" => cbmc = Some(value),
+                    _ => {
+                        let Ok(n) = value.parse::<u32>() else {
+                            return invalid(format!("{flag} needs an integer, got `{value}`"));
+                        };
+                        if flag == "--checks" {
+                            checks = Some(n);
+                        } else {
+                            unwind = Some(n);
+                        }
+                    }
+                }
+                i += 1;
             }
+            other => return invalid(format!("unknown arg `{other}`")),
         }
+        i += 1;
     }
     let expected = expected_g0_kani_pin("0123456789abcdef");
     let mut observed = expected.clone();
+    let live = kani.is_some() || rustc.is_some() || cbmc.is_some();
+    if live {
+        let (Some(k), Some(r), Some(c), Some(_), Some(u)) = (kani, rustc, cbmc, checks, unwind)
+        else {
+            return invalid(
+                "a live receipt needs --observed-kani, --observed-rustc, --observed-cbmc, \
+                 --checks and --unwind"
+                    .to_string(),
+            );
+        };
+        observed.kani_version = k;
+        observed.rustc_driver = r;
+        observed.cbmc_solver = c;
+        observed.unwind_bound = u;
+    }
     if stale_pin {
         observed.kani_version = "0.58.0-stale".to_string();
     }
-    let props = if vacuous { 0 } else { 2 };
+    let props = match (live, checks) {
+        (true, Some(n)) => n as usize,
+        _ if vacuous => 0,
+        _ => 2,
+    };
     let res = verify_kani_pin(&expected, &observed, props);
     println!(
         "{{\"status\":{},\"evidence_class\":\"Static\",\"code\":{},\"message\":{}}}",

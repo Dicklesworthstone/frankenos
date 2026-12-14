@@ -20,6 +20,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -150,6 +151,165 @@ def write_scratch_miri_fixture(parent: Path, name: str, test_body: str) -> Path:
     )
     (src_dir / "lib.rs").write_text(test_body, encoding="utf-8")
     return crate_dir / "Cargo.toml"
+
+
+KANI_TIMEOUT_S = 900
+# (harness, declared unwind bound, expectation). The weakened harness must fail on the
+# independent safety property and yield a concrete counterexample.
+KANI_HARNESSES = (
+    ("kani_prove_frame_metadata_safety", 6, "verified"),
+    ("kani_prove_ring_index_bounds", 9, "verified"),
+    ("kani_refute_weakened_frame_guard", 6, "counterexample"),
+)
+KANI_SAFETY_ASSERTION = "assertion failed: independent_frame_safety_property(st, next)"
+
+
+def first_match(pattern: str, text: str) -> str | None:
+    found = re.search(pattern, text)
+    return found.group(1) if found else None
+
+
+def kani_counterexample(text: str) -> list[int]:
+    """The concrete `kani::any()` bytes from Kani's concrete-playback output."""
+    block = text.split("concrete_vals", 1)[-1] if "concrete_vals" in text else ""
+    return [int(v) for v in re.findall(r"vec!\[(\d+)\]", block)]
+
+
+def replays_weakened_violation(choices: list[int]) -> bool:
+    """Independently replay a counterexample: weakened transitions until the first unsafe one."""
+    ops = ("Alloc", "Map", "Unmap", "Retire", "Reclaim")
+    allowed = {
+        ("Free", "Alloc"): "Allocated",
+        ("Allocated", "Map"): "Mapped",
+        ("Free", "Map"): "Mapped",  # the seeded weakened guard
+        ("Mapped", "Unmap"): "Allocated",
+        ("Allocated", "Retire"): "Retired",
+        ("Retired", "Reclaim"): "Free",
+    }
+    unsafe = {("Free", "Mapped"), ("Free", "Retired"), ("Mapped", "Free"),
+              ("Mapped", "Retired"), ("Retired", "Mapped")}
+    state = "Free"
+    for choice in choices:
+        nxt = allowed.get((state, ops[choice % 5]))
+        if nxt is None:
+            continue
+        if (state, nxt) in unsafe:
+            return True
+        state = nxt
+    return False
+
+
+def run_live_kani(
+    kani_bin: Path,
+    bin_path: Path,
+    scratch: Path,
+    run_id: str,
+    tree: str,
+    canary: str,
+    events: list[dict[str, Any]],
+    failures: list[str],
+) -> str:
+    """Run the pinned Kani lane. Returns passed, failed or did-not-run."""
+    def run(cmd: list[str], **kw: Any) -> tuple[int | None, str]:
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False,
+                                  timeout=KANI_TIMEOUT_S, **kw)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return None, f"{type(exc).__name__}: {exc}"
+        return proc.returncode, proc.stdout + "\n" + proc.stderr
+
+    # 1. Observe the tool actually installed: Kani, its rustc driver and its CBMC.
+    rc, out = run([str(kani_bin), "--version"])
+    version = first_match(r"(\d+\.\d+\.\d+)", out) if rc == 0 else None
+    kani_home = Path(os.environ.get("KANI_HOME") or Path.home() / ".kani")
+    bundle = kani_home / f"kani-{version}"
+    rustc_rc, rustc_out = run([str(bundle / "toolchain" / "bin" / "rustc"), "--version"])
+    cbmc_rc, cbmc_out = run([str(bundle / "bin" / "cbmc"), "--version"])
+    rustc = rustc_out.strip().splitlines()[0] if rustc_rc == 0 and rustc_out.strip() else None
+    cbmc = first_match(r"\((cbmc-[\d.]+)\)", cbmc_out) if cbmc_rc == 0 else None
+    if not (version and rustc and cbmc):
+        events.append({"run": run_id, "step": 100, "case": "fos-tdm-live-kani-tool-probe",
+                       "tree": tree, "expected": {"tool": "pinned Kani bundle"},
+                       "observed": {"kani": version, "rustc": rustc, "cbmc": cbmc,
+                                    "kani_home": str(kani_home)},
+                       "first_divergence": "did-not-run: Kani tool or bundle unavailable",
+                       "leaked_canary": False, "elapsed_ms": 0, "replay_cmd": f"{kani_bin} --version"})
+        return "did-not-run"
+
+    # 2. Run each harness in the fos-frm11 crate. CBMC's goto-cc preprocesses Kani's C
+    #    library with the host C compiler; on macOS use Apple's toolchain, whose headers
+    #    goto-cc parses (a GCC 16 C23 stddef.h is rejected).
+    env = dict(os.environ, KANI_HOME=str(kani_home),
+               CARGO_TARGET_DIR=str(scratch / "kani-target"))
+    if sys.platform == "darwin":
+        env["PATH"] = "/usr/bin:" + env.get("PATH", "")
+    status = "passed"
+    total_checks = 0
+    for step, (harness, bound, expectation) in enumerate(KANI_HARNESSES, start=101):
+        cmd = [str(kani_bin), "--harness", harness]
+        if expectation == "counterexample":
+            cmd += ["-Z", "concrete-playback", "--concrete-playback=print"]
+        t0 = time.monotonic()
+        rc, out = run(cmd, cwd=str(FRM11_MANIFEST.parent), env=env)
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        failed_n = first_match(r"\*\* (\d+) of \d+ failed", out)
+        checks_n = first_match(r"\*\* \d+ of (\d+) failed", out)
+        verdict = first_match(r"VERIFICATION:- (SUCCESSFUL|FAILED)", out)
+        choices: list[int] = []
+        if rc is None:
+            divergence = f"did-not-run: {out[:200]}"
+            if status == "passed":
+                status = "did-not-run"
+        elif expectation == "verified":
+            divergence = None if (rc == 0 and verdict == "SUCCESSFUL" and failed_n == "0"
+                                  and checks_n and int(checks_n) > 0) else (
+                f"expected a non-vacuous proof, observed rc={rc} verdict={verdict} "
+                f"failed={failed_n} checks={checks_n}")
+            if divergence is None:
+                total_checks += int(checks_n)
+        else:
+            choices = kani_counterexample(out)
+            divergence = None if (rc != 0 and verdict == "FAILED"
+                                  and KANI_SAFETY_ASSERTION in out
+                                  and replays_weakened_violation(choices)) else (
+                f"expected a safety counterexample, observed rc={rc} verdict={verdict} "
+                f"choices={choices}")
+        leaked = canary in out
+        events.append({
+            "run": run_id, "step": step, "case": f"fos-tdm-live-kani-{harness}", "tree": tree,
+            "fixture": sha256_bytes(f"{harness}|unwind={bound}".encode())[:16],
+            "expected": {"lane": "Kani", "harness": harness, "unwind": bound,
+                         "outcome": expectation},
+            "observed": {"exit": rc, "verdict": verdict, "checks": checks_n,
+                         "failed_checks": failed_n, "counterexample": choices or None},
+            "first_divergence": divergence, "leaked_canary": leaked, "elapsed_ms": elapsed_ms,
+            "replay_cmd": (f"KANI_HOME={kani_home} cargo kani --manifest-path "
+                           f"crates/lab/fos-frm11/Cargo.toml {' '.join(cmd[1:])}"),
+        })
+        if rc is not None and (divergence is not None or leaked):
+            status = "failed"
+            failures.append(f"fos-tdm-live-kani-{harness}: {divergence or 'canary leaked'}")
+
+    # 3. Check the observed tool and live check count against the frozen pin.
+    if status == "passed":
+        pin_args = ["kani-pin-check", "--observed-kani", version, "--observed-rustc", rustc,
+                    "--observed-cbmc", cbmc, "--checks", str(total_checks),
+                    "--unwind", str(min(b for _, b, _ in KANI_HARNESSES))]
+        rc, stdout, stderr, payload = run_cli(bin_path, pin_args, canary)
+        code = payload.get("code") if isinstance(payload, dict) else None
+        divergence = None if (rc == 0 and code == "OK") else f"pin check rc={rc} code={code}"
+        events.append({
+            "run": run_id, "step": 104, "case": "fos-tdm-live-kani-pin", "tree": tree,
+            "expected": {"code": "OK"},
+            "observed": {"exit": rc, "code": code, "kani": version, "rustc": rustc,
+                         "cbmc": cbmc, "checks": total_checks},
+            "first_divergence": divergence, "leaked_canary": canary in stdout + stderr,
+            "elapsed_ms": 0, "replay_cmd": " ".join([str(bin_path), *pin_args]),
+        })
+        if divergence is not None:
+            status = "failed"
+            failures.append(f"fos-tdm-live-kani-pin: {divergence}")
+    return status
 
 
 def run_suite(
@@ -526,15 +686,20 @@ def run_suite(
         if live_miri_status == "passed" and miri_incomplete:
             live_miri_status = "did-not-run"
 
-    # Honest three-state live Kani tool availability report (never fabricate a Kani solver pass!).
-    kani_bin = shutil.which("cargo-kani") or shutil.which("kani")
+    # Live pinned Kani lane (fos-tdm). Every verdict comes from Kani's own output for this
+    # run; a missing tool, bundle or timeout is did-not-run, never a pass.
+    kani_bin = os.environ.get("FOS_CARGO_KANI") or shutil.which("cargo-kani")
     live_kani_status = "did-not-run"
+    if lane in ("full", "kani") and kani_bin:
+        live_kani_status = run_live_kani(
+            Path(kani_bin), bin_path, scratch, run_id, tree, canary, events, failures
+        )
 
     # C5 strict three-state verdict: the exit code IS the verdict (0=passed, 1=failed, 2=did-not-run).
     missing_lanes: list[str] = []
     if lane in ("full", "miri") and live_miri_status == "did-not-run":
         missing_lanes.append("live_miri")
-    if lane == "full" and live_kani_status == "did-not-run":
+    if lane in ("full", "kani") and live_kani_status == "did-not-run":
         missing_lanes.append("live_kani")
 
     if failures:
@@ -560,6 +725,9 @@ def run_suite(
         "status": overall_status,
         "qualifies_frm11": lane == "full" and exit_code == 0,
         "qualifies_miri_lane": lane in ("full", "miri") and live_miri_status == "passed" and not failures,
+        "qualifies_kani_lane": lane in ("full", "kani") and live_kani_status == "passed" and not failures,
+        # The Kani harnesses check fos-frm11's bounded models, never the later Frame subject proofs.
+        "kani_subject": "fos-frm11 bounded models (not Frame subject proofs)",
         "cases_total": len(events),
         "cases_passed": len(events) - len(failures),
         "cases_failed": len(failures),
@@ -590,9 +758,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--lane",
-        choices=("full", "miri", "cli-controls"),
+        choices=("full", "miri", "kani", "cli-controls"),
         default="full",
-        help="Execution scope: full (requires live Miri+Kani, exit 2 if unrun), miri (requires live Miri), or cli-controls (9 deterministic CLI/bounded/SIMD controls only; never certifies FRM.11)",
+        help="Execution scope: full (requires live Miri+Kani, exit 2 if unrun), miri (requires live Miri), kani (requires live pinned Kani: cargo-kani on PATH or FOS_CARGO_KANI, bundle under KANI_HOME), or cli-controls (9 deterministic CLI/bounded/SIMD controls only; never certifies FRM.11)",
     )
     parser.add_argument(
         "--skip-live-miri",

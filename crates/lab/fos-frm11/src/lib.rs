@@ -168,9 +168,11 @@ pub struct KaniPinCheckResult {
 
 pub fn expected_g0_kani_pin(source_sha256: &str) -> KaniToolPin {
     KaniToolPin {
+        // Observed from the installed kani-verifier 0.59.0 bundle: its toolchain's
+        // `rustc --version` and `bin/cbmc --version`.
         kani_version: "0.59.0".to_string(),
-        rustc_driver: "rustc 1.85.0-nightly (kani-pinned)".to_string(),
-        cbmc_solver: "cbmc-6.3.1".to_string(),
+        rustc_driver: "rustc 1.86.0-nightly (2f348cb7c 2025-01-27)".to_string(),
+        cbmc_solver: "cbmc-6.4.1".to_string(),
         unwind_bound: 8,
         target_pointer_width: 64,
         source_sha256: source_sha256.to_string(),
@@ -554,6 +556,31 @@ pub fn kani_prove_frame_metadata_safety() {
             _ => FrameOp::Reclaim,
         };
         if let Ok(next) = step_frame_metadata(st, op, false) {
+            assert!(independent_frame_safety_property(st, next));
+            st = next;
+        }
+    }
+}
+
+/// Seeded negative control (`fos-tdm`): the same bounded trace over the model with its
+/// `Free -> Map` guard weakened, so it admits an invalid transition. The independent
+/// safety property must give a counterexample. If this harness verifies, the proof
+/// lane is not sensitive and the live Kani lane fails.
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(6)]
+pub fn kani_refute_weakened_frame_guard() {
+    let mut st = FrameState::Free;
+    for _ in 0..4 {
+        let choice: u8 = kani::any();
+        let op = match choice % 5 {
+            0 => FrameOp::Alloc,
+            1 => FrameOp::Map,
+            2 => FrameOp::Unmap,
+            3 => FrameOp::Retire,
+            _ => FrameOp::Reclaim,
+        };
+        if let Ok(next) = step_frame_metadata(st, op, true) {
             assert!(independent_frame_safety_property(st, next));
             st = next;
         }
