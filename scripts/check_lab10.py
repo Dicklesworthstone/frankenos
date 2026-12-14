@@ -900,7 +900,11 @@ def check_manifest(
     receipts: list[dict[str, object]],
     root: Path = ROOT,
 ) -> dict[str, object]:
-    data = manifest_path.read_bytes()
+    try:
+        data = manifest_path.read_bytes()
+    except OSError:
+        return dict(unit="fos-wa8", evidence_class="Static", status="did-not-run",
+                    error_code="ManifestUnavailable", due_models_checked=[], manifest_sha256=None)
     try:
         raw = tomllib.loads(data.decode())
     except ValueError:
@@ -1435,4 +1439,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except OSError:
+        print(json.dumps(dict(status="did-not-run", error_code="InputUnavailable")))
+        sys.exit(2)

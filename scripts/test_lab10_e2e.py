@@ -66,6 +66,10 @@ FROZEN_CASES: tuple[tuple[str, list[str], int], ...] = (
     ("fos-wa8-manifest-stale-tool", ["manifest-check", "--mutate", "stale-tool"], 1),
     ("fos-wa8-manifest-wrong-input-path", ["manifest-check", "--mutate", "wrong-input-path"], 1),
     ("fos-wa8-manifest-unexpected-subject", ["manifest-check", "--mutate", "unexpected-subject"], 1),
+    ("fos-wa8-manifest-stale-producer", ["manifest-check", "--mutate", "stale-producer"], 1),
+    ("fos-wa8-manifest-swap-models", ["manifest-check", "--mutate", "swap-models"], 1),
+    ("fos-wa8-manifest-reduced-depth", ["manifest-check", "--mutate", "reduced-depth"], 1),
+    ("fos-wa8-manifest-false-count", ["manifest-check", "--mutate", "false-count"], 1),
     ("fos-czq-refine-valid-history", ["refine-check", "--case", "valid"], 0),
     ("fos-czq-refine-empty-rejected", ["refine-check", "--case", "empty"], 1),
     ("fos-czq-refine-drop-required-rejected", ["refine-check", "--case", "drop-required"], 1),
@@ -146,6 +150,20 @@ WM_CASES = {
     "fos-lkr-wm-release-relaxed-stale-witness": "relaxed",
 }
 
+MANIFEST_FAILURES = {
+    "fos-wa8-manifest-drop-m1": [("MissingSubject", "M1")],
+    "fos-wa8-manifest-wrong-gate": [("GateMismatch", "M1")],
+    "fos-wa8-manifest-wrong-owner": [("OwnerMismatch", "M2")],
+    "fos-wa8-manifest-stale-input": [("StaleInputDigest", "M1")],
+    "fos-wa8-manifest-stale-tool": [("StaleToolDigest", "M2")],
+    "fos-wa8-manifest-wrong-input-path": [("WrongModelInputPath", "M1")],
+    "fos-wa8-manifest-unexpected-subject": [("UnexpectedSubject", "M99")],
+    "fos-wa8-manifest-stale-producer": [("StaleInputDigest", "M1")],
+    "fos-wa8-manifest-swap-models": [("OwnerMismatch", "M1"), ("OwnerMismatch", "M2")],
+    "fos-wa8-manifest-reduced-depth": [("ReplayMismatch", "M1")],
+    "fos-wa8-manifest-false-count": [("ReplayMismatch", "M2")],
+}
+
 
 def publication_expectation(order: str) -> dict:
     """Use the published litmus outcomes independently of the enumerator."""
@@ -186,6 +204,21 @@ def validate_publication(expected: dict, payload: dict) -> str | None:
 
 
 def validate_case(case_id: str, payload: dict[str, object]) -> str | None:
+    if case_id in MANIFEST_FAILURES or case_id == "fos-wa8-manifest-valid":
+        expected = MANIFEST_FAILURES.get(case_id, [])
+        observed = payload.get("mismatches")
+        if (payload.get("status") != ("failed" if expected else "passed")
+                or payload.get("manifest_sha256") != lab10.sha256_file(lab10.PROOF_MANIFEST_PATH)
+                or payload.get("due_models_checked") != ["M1", "M2"]
+                or type(payload.get("mismatch_count")) is not int
+                or payload["mismatch_count"] != len(expected)
+                or not isinstance(observed, list) or len(observed) != len(expected)
+                or not all(isinstance(m, dict) for m in observed)
+                or [(m.get("code"), m.get("model_id")) for m in observed] != expected
+                or "first_mismatch" not in payload
+                or payload["first_mismatch"] != (observed[0] if observed else None)):
+            return "manifest evidence mismatch"
+        return None
     if case_id in WM_CASES:
         try:
             return validate_publication(publication_expectation(WM_CASES[case_id]), payload)
@@ -240,40 +273,6 @@ def validate_case(case_id: str, payload: dict[str, object]) -> str | None:
             and "InvNoStaleOrRevokedAccess" in str(p.get("violated_invariant", ""))
             and "Access_MUTANT_REVOKED" in str(p.get("first_bad_transition", ""))
             and bool(p.get("minimized_trace"))
-        ),
-        "fos-wa8-manifest-valid": lambda p: (
-            p.get("status") == "passed"
-            and p.get("due_models_checked") == ["M1", "M2"]
-            and p.get("mismatch_count") == 0
-        ),
-        "fos-wa8-manifest-drop-m1": lambda p: (
-            isinstance(p.get("first_mismatch"), dict)
-            and p["first_mismatch"].get("code") == "MissingSubject"
-            and p["first_mismatch"].get("model_id") == "M1"
-        ),
-        "fos-wa8-manifest-wrong-gate": lambda p: (
-            isinstance(p.get("first_mismatch"), dict)
-            and p["first_mismatch"].get("code") == "GateMismatch"
-        ),
-        "fos-wa8-manifest-wrong-owner": lambda p: (
-            isinstance(p.get("first_mismatch"), dict)
-            and p["first_mismatch"].get("code") == "OwnerMismatch"
-        ),
-        "fos-wa8-manifest-stale-input": lambda p: (
-            isinstance(p.get("first_mismatch"), dict)
-            and p["first_mismatch"].get("code") == "StaleInputDigest"
-        ),
-        "fos-wa8-manifest-stale-tool": lambda p: (
-            isinstance(p.get("first_mismatch"), dict)
-            and p["first_mismatch"].get("code") == "StaleToolDigest"
-        ),
-        "fos-wa8-manifest-wrong-input-path": lambda p: (
-            isinstance(p.get("first_mismatch"), dict)
-            and p["first_mismatch"].get("code") == "WrongModelInputPath"
-        ),
-        "fos-wa8-manifest-unexpected-subject": lambda p: (
-            isinstance(p.get("first_mismatch"), dict)
-            and p["first_mismatch"].get("code") == "UnexpectedSubject"
         ),
         "fos-czq-refine-valid-history": lambda p: (
             p.get("status") == "passed"
@@ -466,6 +465,13 @@ def run_searches(scratch: Path, seconds: int) -> dict:
                 expected=2, matched=matched, cases=results)
 
 
+def manifest_digest() -> str | None:
+    try:
+        return lab10.sha256_file(lab10.PROOF_MANIFEST_PATH)
+    except OSError:
+        return None
+
+
 def run_e2e(events_path: Path | None, lane: str, tree: str, search_seconds: int) -> int:
     run_id = f"lab10-{uuid.uuid4().hex[:8]}"
     attempt = "attempt-1"
@@ -473,7 +479,7 @@ def run_e2e(events_path: Path | None, lane: str, tree: str, search_seconds: int)
     canary = f"CANARY_LAB10_{uuid.uuid4().hex[:10]}"
     events: list[dict[str, object]] = []
     publications = {}
-    manifest_before = lab10.sha256_file(lab10.PROOF_MANIFEST_PATH)
+    manifest_before = manifest_digest()
 
     for step, (case_id, cli_args, expected_exit) in enumerate(FROZEN_CASES, start=1):
         env = os.environ.copy()
@@ -528,8 +534,13 @@ def run_e2e(events_path: Path | None, lane: str, tree: str, search_seconds: int)
         else:
             try:
                 divergence = validate_case(case_id, payload)
-            except (TypeError, ValueError, OverflowError):
+            except (OSError, TypeError, ValueError, OverflowError):
                 divergence = "invalid case evidence"
+            if cli_args[0] == "manifest-check":
+                fixture = manifest_before
+                expected["mismatches"] = MANIFEST_FAILURES.get(case_id, [])
+                if not divergence:
+                    observed["mismatches"] = [(m["code"], m["model_id"]) for m in payload["mismatches"]]
 
         events.append(
             {
@@ -552,7 +563,7 @@ def run_e2e(events_path: Path | None, lane: str, tree: str, search_seconds: int)
             }
         )
 
-    manifest_after = lab10.sha256_file(lab10.PROOF_MANIFEST_PATH)
+    manifest_after = manifest_digest()
     reconciliation = reconcile_events(events, [c[0] for c in FROZEN_CASES], run_id)
     ext = lab10.probe_external_tools()
 
@@ -563,6 +574,8 @@ def run_e2e(events_path: Path | None, lane: str, tree: str, search_seconds: int)
             fh.write(json.dumps(ev, sort_keys=True) + "\n")
 
     missing_lanes = ["bounded-readiness"] if reconciliation["unavailable"] else []
+    if manifest_before is None:
+        missing_lanes.append("proof_manifest")
     traces = None
     publication = None
     searches = None
@@ -601,7 +614,7 @@ def run_e2e(events_path: Path | None, lane: str, tree: str, search_seconds: int)
         "evidence_class": "Simulated+Static",
         "status": overall_status,
         "qualifies_external_tlc_genmc": lane == "full-external" and exit_code == 0,
-        "proof_manifest_sha256_unchanged": manifest_before == manifest_after,
+        "proof_manifest_sha256_unchanged": manifest_before is not None and manifest_before == manifest_after,
         "reconciliation": reconciliation,
         "external_tools": ext,
         "tlc_traces": traces,
@@ -748,6 +761,12 @@ class Lab10UnitTests(unittest.TestCase):
             ("StaleInputDigest", lambda rs: [{**rs[0], "input_sha256": "f" * 64}, rs[1]]),
             ("StaleToolDigest", lambda rs: [rs[0], {**rs[1], "tool_digest": "other-tool"}]),
             ("MissingScopeOrNonClaims", lambda rs: [{**rs[0], "non_claims": []}, rs[1]]),
+            ("ReplayMismatch", lambda rs: [dict(rs[0], bounds={"max_depth": 1}), rs[1]]),
+            ("ReplayMismatch", lambda rs: [rs[0], dict(rs[1], checked_states=1)]),
+            ("ReplayMismatch", lambda rs: [dict(rs[0], non_claims=["none"]), rs[1]]),
+            ("OwnerMismatch", lambda rs: lab10.build_valid_g0_receipts(m2, m1)),
+            ("StaleInputDigest", lambda rs: lab10.build_valid_g0_receipts(dict(m1, model_sha256="0"*64), m2)),
+            ("StaleToolDigest", lambda rs: lab10.build_valid_g0_receipts(m1, dict(m2, checker_sha256="0"*64))),
         ):
             res = lab10.check_manifest(lab10.PROOF_MANIFEST_PATH, mutator(base))
             self.assertEqual(res["status"], "failed", expected_code)
@@ -755,6 +774,31 @@ class Lab10UnitTests(unittest.TestCase):
             if not isinstance(fm, dict):
                 self.fail(f"expected dict first_mismatch, got {fm!r}")
             self.assertEqual(fm["code"], expected_code)
+
+    def test_manifest_cannot_choose_its_own_required_subjects(self) -> None:
+        base = lab10.build_valid_g0_receipts(lab10.check_m1(), lab10.check_m2())
+        original = lab10.PROOF_MANIFEST_PATH.read_text()
+        scratch = make_scratch_dir()
+        missing = lab10.check_manifest(scratch / "missing", base)
+        self.assertEqual((missing["status"], missing["due_models_checked"]), ("did-not-run", []))
+        last = original.rindex("[[models]]")
+        for name, text, rows, code in (
+            ("removed-together", original[:last], base[:1], "ManifestInventory"),
+            ("duplicate-model", original + original[last:], base, "ManifestInventory"),
+            ("unknown-schema", original.replace("schema = 1", "schema = true"), base, "InvalidSchema"),
+            ("broken", "[[models", base, "InvalidSchema"),
+            ("claimed", original.replace('receipt_status = "pending"', 'receipt_status = "passed"'), base, "ManifestBinding"),
+            ("wrong-task", original.replace('task = "NUC.01"', 'task = "NUC.02"'), base, "ManifestBinding"),
+            ("wrong-link", original.replace("FOS-INV-04", "FOS-INV-06"), base, "ManifestBinding"),
+            ("late", original.replace('receipt_gate = "G0"', 'receipt_gate = "G1"'), base, "ManifestBinding"),
+        ):
+            with self.subTest(name=name):
+                path = scratch / name
+                with path.open("x") as out:
+                    out.write(text)
+                result = lab10.check_manifest(path, rows)
+                self.assertEqual(result["status"], "failed")
+                self.assertEqual(result["first_mismatch"]["code"], code)
 
     def test_fos_czq_refinement_accepts_valid_and_rejects_vacuity_and_faults(self) -> None:
         valid = lab10.check_refinement(lab10.canonical_valid_history())
