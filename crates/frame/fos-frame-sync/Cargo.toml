@@ -1,0 +1,18 @@
+[workspace]
+
+[package]
+name = "fos-frame-sync"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../../LICENSE"
+publish = false
+
+[features]
+default = []
+std = []
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "deny"

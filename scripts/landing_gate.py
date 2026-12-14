@@ -227,6 +227,42 @@ ISOLATED = {
             "agt01_e2e": ["agt01_e2e_harness_passes_all_23_cases"],
         },
     ),
+    "fos-frame-sync": dict(
+        root="frame/fos-frame-sync",
+        targets={
+            "src/lib.rs": ("lib", "fos_frame_sync", None),
+            "src/main.rs": ("bin", "fos-frame-sync", None),
+            "tests/frm18.rs": ("test", "frm18", "frm18"),
+            "tests/frm18_e2e.rs": ("test", "frm18_e2e", "frm18_e2e"),
+        },
+        cases={
+            "frm18": [
+                "fos_3s1_release_acquire_publication_and_mpsc_inbox_conservation",
+                "fos_e4g_irq_safe_locks_nested_delivery_and_nmi_controls",
+                "fos_tv9_epoch_reclamation_oracle_and_lock_order_refusals",
+                "fos_pkf_allocator_failure_injection_cancellation_and_pi_donation",
+                "fos_lmq_capacity_backpressure_and_reclaim_budget_failure",
+            ],
+            "frm18_e2e": ["frm18_e2e_harness_passes_controls"],
+        },
+    ),
+    "fos-nucleus-collections": dict(
+        root="nucleus/fos-nucleus-collections",
+        targets={
+            "src/lib.rs": ("lib", "fos_nucleus_collections", None),
+            "src/main.rs": ("bin", "fos-nucleus-collections", None),
+            "tests/nuc21.rs": ("test", "nuc21", "nuc21"),
+            "tests/nuc21_e2e.rs": ("test", "nuc21_e2e", "nuc21_e2e"),
+        },
+        cases={
+            "nuc21": [
+                "fos_c6l_fallible_vec_and_map_match_std_models_and_rollback_on_alloc_failure",
+                "fos_e6n_radix_tree_concurrent_lookup_reclamation_and_linearizable_model",
+                "fos_4sup2_radix_oom_rollback_and_key_bounds_refused",
+            ],
+            "nuc21_e2e": ["nuc21_e2e_harness_passes_controls"],
+        },
+    ),
 }
 PYTHON_SUITES = {
     "runner-controls": ("scripts/test_landing_gate.py", "Landing", 47),
