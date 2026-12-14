@@ -61,7 +61,7 @@ COMMON_FIELDS = {
     "mmu": dict(granule="4096", wx="enforced", guard="unmapped", stack_mapped="1",
                 handoff_mapped="1", bootinfo_ro="1"),
     "timer": dict(irqs="1", deferred_while_masked="1"),
-    "ready": dict(granule="4096", status="brought_up"),
+    "ready": dict(granule="4096", status="brought_up", passes="2"),
 }
 
 # Fixed allowlist of QEMU binaries and EDK2 firmware paths inspected on host.
@@ -99,6 +99,12 @@ def serial_text(raw: bytes) -> str:
 
 def valid_frame_extras(arch, stage, extra):
     """Only allow public values before serial lines can enter a saved replay."""
+    if stage == "ready":
+        frames = extra.get("frames", "")
+        return (set(extra) == {"frames", "restored"} and frames == extra["restored"]
+                and re.fullmatch("[1-9][0-9]{0,5}", frames) is not None
+                # Both QEMU profiles have 128 MiB, including the live image.
+                and int(frames) < 128 * 256)
     if stage == "loader":
         return extra in ({}, {"bootinfo_validated": "1", "probe_signature": "1"},
                          {"fault": "stall_after_loader"})

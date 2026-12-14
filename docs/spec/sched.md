@@ -1,0 +1,159 @@
+# Threads and scheduling
+
+## Scope
+
+[NUC.03, G1](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md) (`fos-8jmrg`, `fos-7dr8`,
+`fos-dej1`, `fos-htx4`, `fos-lwt2`, `fos-5gru`, `fos-2pri`, §§8.1–8.13, DEC-19,
+DEC-33, DEC-55 and DEC-60) defines the per-CPU kernel scheduler (`fos-nucleus-sched`)
+above [locking and preemption](locking.md) (`fos-frame-sync`) and
+`fos-nucleus-collections`. It covers per-CPU run queues, lock-free cross-CPU wake
+inboxes, finalizer floors and ceilings, effective priority with inheritance boost,
+three-lane group dispatch (`Cancel`, `Timed`, `Ready`), capped-demand fair-share
+rebalancing, CPU budget charging with donated-budget non-throttling, wake
+placement, try-lock work stealing, tickless timer deadlines, direct-switch hooks,
+and the G1 virtual-CPU concurrency-slot model.
+
+Exclusions: bare-metal assembly context switching and trap frames live in `FRM.08`
+(`fos-frame-x86_64`, `fos-frame-aarch64`); Linux `rseq` and full virtual-CPU slot
+reporting live in `NUC.04` (G3); gang teams and core-lease controllers calibrate
+under `PL-sched` (G3).
+
+## Objects and transitions
+
+Fixed constants for G1:
+
+* `PRIORITY_LEVELS = 8` (`0..=7`, higher integer means higher priority).
+* `CANCEL_STREAK_LIMIT = 16` consecutive cancel-lane dispatches before a group
+  must serve an eligible `Timed` or `Ready` thread.
+* `DEFAULT_TIMESLICE_NS = 4_000_000` (4 ms base quantum, normalized by core
+  capacity where `1024 = 1.0x`).
+* `BALANCE_INTERVAL_NS = 10_000_000` (10 ms group-weight rebalancing interval).
+* Finalizer floor `1/10` (10%) of per-CPU service under saturation and contention
+  ceiling `C_max = 6/10` (60%, leaving `R_crit >= 4/10` for critical system
+  services such as `witnessd`, `blockd`, and `netd`).
+
+Per-CPU run queues hold no global scheduler lock (DEC-19). Every per-CPU queue
+mutation acquires `LockClass::RunQueue(cpu)` through `CpuLockState` and releases
+it before touching any other CPU.
+
+* **Remote wake (`enqueue_remote_wake`):** A waker increments the thread's
+  `wake_gen` and posts a packed `(thread_id, wake_gen)` ticket into the target
+  CPU's lock-free `MpscInbox` (`fos-frame-sync`) without taking the remote
+  run-queue lock. The target drains its inbox before dispatching or entering idle
+  and ignores stale or already-queued tickets so each thread has at most one
+  runnable instance (`fos-7dr8`).
+* **Dispatch order (DEC-55):**
+  1. Drain the local `MpscInbox`.
+  2. Admit due kernel finalizers at inherited priority when the guaranteed floor
+     is owed or when no higher-priority work conflicts, respecting `C_max` under
+     contention and sharing idle capacity freely. Debit each protected ticket
+     exactly once (`fos-lwt2`).
+  3. Select the highest non-empty effective priority level
+     `min(base_priority, budget_ceiling).max(pi_boost)`.
+  4. Within the level, pick the next eligible `SchedulingGroup` by deficit
+     round-robin using capped local demand `min(eligible_runnable, 1) * capacity`
+     normalized across eligible CPUs, preserving fractional credit (`fos-htx4`).
+  5. Within the group turn, serve `Cancel` (frozen sweep cohort ordered by
+     severity then FIFO, bounded by `CANCEL_STREAK_LIMIT`), then `Timed`
+     (earliest deadline first), then `Ready` (round-robin on `slice_remaining_ns`).
+     Inside a one-slot group, a PI-boosted lock holder outranks non-boosted
+     cancel threads so the holder clears its lock while the frozen cancel cohort
+     still drains (`fos-2pri`, `fos-dej1`).
+  6. If the local CPU has no eligible work, steal via try-lock in topology order
+     (cache sibling, home NUMA node, imbalanced remote node), taking `Cancel`,
+     then `Timed`, then at most half the cold end of `Ready`, never stealing
+     pinned, direct-switch, leased-core, or team threads.
+  7. Compute the tickless next deadline as the minimum of slice expiry, earliest
+     timed deadline, and earliest finalizer deadline.
+* **Slot handoff (DEC-60, `fos-5gru`):** A concurrency-capped group assigns
+  exclusive `(slot_id, generation)` tokens. Relinquishment enters a pending state
+  and invalidates the prior generation; simultaneous dispatch into a relinquishing
+  slot or a stale-generation handoff fails closed until relinquishment is
+  acknowledged.
+* **Budget charging:** Elapsed execution normalized by core capacity debits the
+  active `BudgetMode`. Under `BudgetMode::Own`, exhaustion throttles, cancels
+  (`CostBudget`), or fails per policy at a safe preemption boundary. Under
+  `BudgetMode::Donated`, caller exhaustion cancels the call with `CostBudget`,
+  charges execution once to reserved server grace, and records admission debt on
+  the caller without ever throttling the server thread.
+
+## Invariants
+
+* `FOS-INV-08` (bounded cancellation): cancel-lane threads use frozen cohorts and
+  kernel finalizers carry admission-bounded liabilities so no cancelled region
+  starves behind unbounded new cancels or ready work.
+* `FOS-INV-09` (lock hierarchy): every run-queue transition checks `CpuLockState`
+  and never holds two `LockClass::RunQueue` guards simultaneously.
+* `FOS-INV-25` (lane starvation bound): within an eligible scheduling group,
+  `Cancel` work runs before `Timed` and `Ready` up to `CANCEL_STREAK_LIMIT`,
+  finalizer floor guarantees minimum progress under saturation, and contention
+  ceiling `C_max` protects critical services.
+* `FOS-INV-34` (no server throttling on donated budget): a thread running under
+  `BudgetMode::Donated` is never moved to `Throttled`; caller exhaustion cancels
+  the call and records caller debt.
+
+Every transition is checked by `SchedulerOracle::verify` for single runnable
+instance per thread, slot exclusivity, single protected-ticket debit, empty lock
+hold lists at quiescent boundaries, and donated-budget non-throttling.
+
+## Failures
+
+* Full remote `MpscInbox` returns `SchedError::InboxFull` without corrupting
+  thread state; the caller retries or falls back to local placement.
+* Fallible container growth failures under `AllocBudget` return
+  `SchedError::OutOfMemory` with zero partial queue publication.
+* Simultaneous dispatch into an occupied or relinquishing virtual-CPU slot
+  returns `SchedError::SlotBusy`; outdated handoff tokens return
+  `SchedError::StaleSlotHandoff`.
+* Attempting to acquire a second run-queue lock fails closed via `CpuLockState`
+  (`SchedError::LockOrder`).
+* Finalizer admission that would breach the CPU floor deadline window fails
+  closed with `SchedError::FinalizerOvercommitted`, rejecting only the
+  overcommitting group.
+
+## Nerve interface
+
+`fos-nucleus-sched` is an internal `#![no_std]` Nucleus mechanism crate with no
+ambient authority and no direct external Nerve endpoint. Future R0 inspection
+(`NUC.12`) requires `INSPECT` and clearance and exposes only bounded per-CPU
+counts, group service deficits, and anonymous thread/region identifiers—never raw
+kernel pointers or secrets.
+
+## Lab scenarios
+
+Run `rch exec --require-remote -- cargo test --manifest-path crates/nucleus/fos-nucleus-sched/Cargo.toml --locked --offline -j 1`
+and `MIRIFLAGS="-Zmiri-preemption-rate=0.5 -Zmiri-seed=42" cargo +nightly miri test --manifest-path crates/nucleus/fos-nucleus-sched/Cargo.toml --locked --offline`.
+
+Focused scenarios and seeded negative controls (Simulated evidence only; native
+QEMU multiprocessor stress remains due under `NUC.03` integration):
+
+* Two-thread timer-driven preemption: two independent ready threads alternate
+  cleanly across `on_timer_tick` switches, conserving runtime and tickless
+  deadlines.
+* `fos-7dr8`: race remote `MpscInbox` wake against queue removal and idle entry;
+  require exactly one runnable instance and eventual dispatch, and verify the
+  oracle catches a seeded duplicate instance.
+* `fos-dej1`: queue a PI-boosted holder, cancel-lane thread, and two timed
+  deadlines; verify effective priority, then `Cancel` -> `Timed` (EDF) -> `Ready`,
+  and reject a seeded out-of-order dispatch.
+* `fos-htx4`: run skewed thread counts `(97, 1, 1, 1)` vs `(1, 1, 1, 1)` across
+  four CPUs for two equal-weight groups; verify machine-wide share lag stays
+  within bound under capped-demand weight division.
+* `fos-lwt2`: saturate a CPU with simultaneous closes alongside critical service
+  threads; verify finalizer floor, contention ceiling `C_max`, and single debit
+  per protected ticket, catching a seeded double debit.
+* `fos-5gru`: delay virtual-CPU slot relinquishment; reject simultaneous direct
+  dispatch and stale handoff generations before acknowledgment.
+* `fos-2pri`: flood a one-slot group with cancels behind a PI-boosted lock holder;
+  verify holder progress and bounded service of the original frozen cancel cohort.
+* `FOS-INV-34`: exhaust a donated caller budget; verify call cancellation and
+  caller debt without throttling the server, catching a seeded server throttle.
+
+## Open questions
+
+* `OQ-58` (owner, G3): if `PL-sched` on the 128-core reference machine misses the
+  machine-wide group lag bound at `BALANCE_INTERVAL_NS = 10_000_000`, shorten the
+  rebalance interval or restate DEC-33 as per-CPU fairness with published lag.
+* `NUC.04` (G3) owns Linux `rseq` abort binding and real virtual-CPU slot
+  enumeration; until then G1 reports physical CPU counts and returns `ENOSYS` for
+  `rseq`.

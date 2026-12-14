@@ -1,0 +1,703 @@
+//! `NUC.03` (`fos-8jmrg`) executable verification and seeded negative fault controls
+//! covering two-thread timer-driven preemption plus all six unit contracts
+//! (`fos-7dr8`, `fos-dej1`, `fos-htx4`, `fos-lwt2`, `fos-5gru`, `fos-2pri`) and `FOS-INV-34`.
+#![forbid(unsafe_code)]
+
+use fos_frame_sync::{AllocBudget, LockClass, NoopYield, SyncError};
+use fos_nucleus_sched::{
+    BudgetEvent, BudgetMode, CANCEL_STREAK_LIMIT, CpuTopology, DEFAULT_TIMESLICE_NS,
+    DispatchAction, ExhaustionPolicy, FinalizerWork, LaneKind, OracleFault, SchedError, Scheduler,
+    SchedulerOracle, ThreadSpec, ThreadState,
+};
+
+fn unlimited_own_budget() -> BudgetMode {
+    BudgetMode::Own {
+        remaining_ns: u64::MAX / 4,
+        exhaustion: ExhaustionPolicy::Throttle,
+    }
+}
+
+fn spec(
+    id: u64,
+    group: u64,
+    prio: u8,
+    lane: LaneKind,
+    cpu: usize,
+    deadline_ns: Option<u64>,
+) -> ThreadSpec {
+    ThreadSpec {
+        id,
+        home_region: group as usize,
+        group,
+        base_priority: prio,
+        budget_ceiling: 7,
+        lane,
+        deadline_ns,
+        cancel_severity: 1,
+        initial_cpu: cpu,
+        home_node: 0,
+        pinned: false,
+        budget: unlimited_own_budget(),
+    }
+}
+
+/// Guest milestone contract (§36.7): two independently scheduled threads on one CPU
+/// alternate cleanly across timer ticks with exact runtime accounting and tickless deadlines.
+#[test]
+fn two_thread_timer_driven_preemption_and_tickless_deadlines() {
+    let mut budget = AllocBudget::unlimited();
+    let hook = NoopYield;
+    let mut sched = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 16, &mut budget).unwrap();
+    sched.add_group(1, 100, None, &mut budget).unwrap();
+    sched
+        .spawn_thread(spec(1, 1, 4, LaneKind::Ready, 0, None), &mut budget, &hook)
+        .unwrap();
+    sched
+        .spawn_thread(spec(2, 1, 4, LaneKind::Ready, 0, None), &mut budget, &hook)
+        .unwrap();
+
+    // First dispatch selects thread 1 (FIFO).
+    let first = sched.dispatch_cpu(0, &mut budget, &hook).unwrap();
+    assert_eq!(
+        first,
+        DispatchAction::Switch {
+            from: None,
+            to: 1,
+            lane: LaneKind::Ready,
+            next_deadline_ns: Some(DEFAULT_TIMESLICE_NS),
+        }
+    );
+    SchedulerOracle::verify(&sched).unwrap();
+
+    // Mid-slice tick continues thread 1 without premature preemption.
+    let half = DEFAULT_TIMESLICE_NS / 2;
+    let mid = sched.on_timer_tick(0, half, &mut budget, &hook).unwrap();
+    assert_eq!(mid.charged_ns, half);
+    assert_eq!(
+        mid.action,
+        DispatchAction::Continue {
+            thread: 1,
+            lane: LaneKind::Ready,
+            next_deadline_ns: Some(DEFAULT_TIMESLICE_NS),
+        }
+    );
+    SchedulerOracle::verify(&sched).unwrap();
+
+    // Full slice expiry switches thread 1 -> thread 2, then thread 2 -> thread 1 across 6 slices.
+    let mut observed = Vec::new();
+    let mut now = DEFAULT_TIMESLICE_NS;
+    for _ in 0..6 {
+        let tick = sched.on_timer_tick(0, now, &mut budget, &hook).unwrap();
+        match tick.action {
+            DispatchAction::Switch { to, .. } => observed.push(to),
+            other => panic!("expected switch at slice expiry, got {other:?}"),
+        }
+        SchedulerOracle::verify(&sched).unwrap();
+        now += DEFAULT_TIMESLICE_NS;
+    }
+    assert_eq!(observed, vec![2, 1, 2, 1, 2, 1]);
+    assert_eq!(
+        sched.thread(1).unwrap().total_runtime_ns,
+        3 * DEFAULT_TIMESLICE_NS
+    );
+    assert_eq!(
+        sched.thread(2).unwrap().total_runtime_ns,
+        3 * DEFAULT_TIMESLICE_NS
+    );
+}
+
+/// `fos-7dr8`: Race a remote lock-free `MpscInbox` wake with queue removal and idle entry;
+/// require one runnable instance and eventual dispatch, and prove the oracle catches a seeded
+/// duplicate runnable instance.
+#[test]
+fn fos_7dr8_remote_wake_queue_removal_idle_race_and_duplicate_oracle() {
+    let mut budget = AllocBudget::unlimited();
+    let hook = NoopYield;
+    let topo = [CpuTopology::uniform(0, 0, 0), CpuTopology::uniform(1, 0, 0)];
+    let mut sched = Scheduler::try_new(&topo, 16, &mut budget).unwrap();
+    sched.add_group(1, 100, None, &mut budget).unwrap();
+    sched
+        .spawn_thread(spec(10, 1, 4, LaneKind::Ready, 0, None), &mut budget, &hook)
+        .unwrap();
+
+    // Start thread 10 on CPU 0, then block it so CPU 0 is idle.
+    let _ = sched.dispatch_cpu(0, &mut budget, &hook).unwrap();
+    let (blocked_id, _) = sched.block_current(0, false, &mut budget, &hook).unwrap();
+    assert_eq!(blocked_id, 10);
+    assert!(sched.cpu(0).unwrap().idle);
+    SchedulerOracle::verify(&sched).unwrap();
+
+    // Simulate duplicate/racy remote wakes from CPU 1 while CPU 0 is entering idle:
+    // first wake posts gen=2, second concurrent wake posts gen=3 (making gen=2 stale).
+    let (target1, ipi1, gen1) = sched.wake_remote(10, &hook).unwrap();
+    let (target2, ipi2, gen2) = sched.wake_remote(10, &hook).unwrap();
+    assert_eq!(target1, 0);
+    assert_eq!(target2, 0);
+    assert!(ipi1 && ipi2);
+    assert!(gen2 > gen1);
+
+    // CPU 0 drains both inbox tickets; only the current generation is admitted once.
+    let admitted = sched.drain_inbox(0, &mut budget, &hook).unwrap();
+    assert_eq!(admitted, 1);
+    assert_eq!(sched.cpu(0).unwrap().local_threads.len(), 1);
+    SchedulerOracle::verify(&sched).unwrap();
+
+    // Dispatch runs thread 10 cleanly with zero duplicates.
+    let act = sched.dispatch_cpu(0, &mut budget, &hook).unwrap();
+    assert!(matches!(act, DispatchAction::Switch { to: 10, .. }));
+    SchedulerOracle::verify(&sched).unwrap();
+
+    // Seeded negative control: duplicate thread 10 into CPU 1's queue while running on CPU 0.
+    sched
+        .cpu_mut(1)
+        .unwrap()
+        .local_threads
+        .try_push(10, &mut budget)
+        .unwrap();
+    assert_eq!(
+        SchedulerOracle::verify(&sched),
+        Err(OracleFault::RunningThreadStillQueued(10))
+    );
+}
+
+/// `fos-dej1`: Queue a PI-boosted holder, cancellation, and two timed deadlines;
+/// verify effective priority first, then `Cancel` -> `Timed` (EDF) -> `Ready` + streak bound.
+#[test]
+fn fos_dej1_effective_priority_pi_boost_cancel_timed_edf_ready_order() {
+    let mut budget = AllocBudget::unlimited();
+    let hook = NoopYield;
+    let mut sched = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 16, &mut budget).unwrap();
+    sched.add_group(1, 100, None, &mut budget).unwrap();
+
+    // Thread 1: low base priority (2), PI-boosted to 6 (lock holder).
+    sched
+        .spawn_thread(spec(1, 1, 2, LaneKind::Ready, 0, None), &mut budget, &hook)
+        .unwrap();
+    sched.set_pi_boost(1, Some(6)).unwrap();
+
+    // Threads 2, 3, 4, 5: all priority 4 in Ready, Timed(late), Timed(early), Cancel.
+    sched
+        .spawn_thread(spec(2, 1, 4, LaneKind::Ready, 0, None), &mut budget, &hook)
+        .unwrap();
+    sched
+        .spawn_thread(
+            spec(3, 1, 4, LaneKind::Timed, 0, Some(9_000_000)),
+            &mut budget,
+            &hook,
+        )
+        .unwrap();
+    sched
+        .spawn_thread(
+            spec(4, 1, 4, LaneKind::Timed, 0, Some(3_000_000)),
+            &mut budget,
+            &hook,
+        )
+        .unwrap();
+    sched
+        .spawn_thread(spec(5, 1, 4, LaneKind::Cancel, 0, None), &mut budget, &hook)
+        .unwrap();
+
+    // 1. Highest effective priority wins first: PI-boosted thread 1 (effective prio 6).
+    let d1 = sched.dispatch_cpu(0, &mut budget, &hook).unwrap();
+    assert!(matches!(d1, DispatchAction::Switch { to: 1, .. }));
+    let _ = sched.block_current(0, false, &mut budget, &hook).unwrap();
+
+    // 2. At priority 4: Cancel (thread 5) beats Timed and Ready.
+    let d2 = sched.dispatch_cpu(0, &mut budget, &hook).unwrap();
+    assert!(matches!(
+        d2,
+        DispatchAction::Switch {
+            to: 5,
+            lane: LaneKind::Cancel,
+            ..
+        }
+    ));
+    let _ = sched.block_current(0, false, &mut budget, &hook).unwrap();
+
+    // 3. Next is Timed EDF: earlier deadline 3ms (thread 4) beats later deadline 9ms (thread 3).
+    let d3 = sched.dispatch_cpu(0, &mut budget, &hook).unwrap();
+    assert!(matches!(
+        d3,
+        DispatchAction::Switch {
+            to: 4,
+            lane: LaneKind::Timed,
+            ..
+        }
+    ));
+    let _ = sched.block_current(0, false, &mut budget, &hook).unwrap();
+
+    let d4 = sched.dispatch_cpu(0, &mut budget, &hook).unwrap();
+    assert!(matches!(
+        d4,
+        DispatchAction::Switch {
+            to: 3,
+            lane: LaneKind::Timed,
+            ..
+        }
+    ));
+    let _ = sched.block_current(0, false, &mut budget, &hook).unwrap();
+
+    // 4. Finally Ready (thread 2).
+    let d5 = sched.dispatch_cpu(0, &mut budget, &hook).unwrap();
+    assert!(matches!(
+        d5,
+        DispatchAction::Switch {
+            to: 2,
+            lane: LaneKind::Ready,
+            ..
+        }
+    ));
+    SchedulerOracle::verify(&sched).unwrap();
+
+    // Verify CANCEL_STREAK_LIMIT forces a non-cancel turn after 16 consecutive cancels.
+    let mut s2 = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 16, &mut budget).unwrap();
+    s2.add_group(1, 100, None, &mut budget).unwrap();
+    for i in 1..=(u64::from(CANCEL_STREAK_LIMIT) + 2) {
+        s2.spawn_thread(spec(i, 1, 4, LaneKind::Cancel, 0, None), &mut budget, &hook)
+            .unwrap();
+    }
+    s2.spawn_thread(
+        spec(999, 1, 4, LaneKind::Ready, 0, None),
+        &mut budget,
+        &hook,
+    )
+    .unwrap();
+    for _ in 0..CANCEL_STREAK_LIMIT {
+        let act = s2.dispatch_cpu(0, &mut budget, &hook).unwrap();
+        assert!(matches!(
+            act,
+            DispatchAction::Switch {
+                lane: LaneKind::Cancel,
+                ..
+            }
+        ));
+        let _ = s2.block_current(0, false, &mut budget, &hook).unwrap();
+    }
+    // 17th dispatch MUST break the cancel streak and serve the Ready thread 999!
+    let break_act = s2.dispatch_cpu(0, &mut budget, &hook).unwrap();
+    assert!(matches!(
+        break_act,
+        DispatchAction::Switch {
+            to: 999,
+            lane: LaneKind::Ready,
+            ..
+        }
+    ));
+    SchedulerOracle::verify(&s2).unwrap();
+}
+
+/// `fos-htx4`: Multiply threads in one equal-weight group across four CPUs:
+/// Group 1 has `(97, 1, 1, 1)` threads vs Group 2 with `(1, 1, 1, 1)` threads.
+/// Capped-demand weight division MUST keep machine-wide service equal within 1 slice per CPU!
+#[test]
+fn fos_htx4_capped_demand_weight_division_fairness_under_skewed_threads() {
+    let mut budget = AllocBudget::unlimited();
+    let hook = NoopYield;
+    let topo = [
+        CpuTopology::uniform(0, 0, 0),
+        CpuTopology::uniform(1, 0, 0),
+        CpuTopology::uniform(2, 1, 0),
+        CpuTopology::uniform(3, 1, 0),
+    ];
+    let mut sched = Scheduler::try_new(&topo, 32, &mut budget).unwrap();
+    sched.add_group(1, 100, None, &mut budget).unwrap();
+    sched.add_group(2, 100, None, &mut budget).unwrap();
+
+    // Group 1: 97 threads on CPU 0, 1 each on CPUs 1, 2, 3.
+    let mut next_tid = 1u64;
+    for _ in 0..97 {
+        sched
+            .spawn_thread(
+                spec(next_tid, 1, 4, LaneKind::Ready, 0, None),
+                &mut budget,
+                &hook,
+            )
+            .unwrap();
+        next_tid += 1;
+    }
+    for cpu in 1..4 {
+        sched
+            .spawn_thread(
+                spec(next_tid, 1, 4, LaneKind::Ready, cpu, None),
+                &mut budget,
+                &hook,
+            )
+            .unwrap();
+        next_tid += 1;
+    }
+    // Group 2: 1 thread on each of CPUs 0, 1, 2, 3.
+    for cpu in 0..4 {
+        sched
+            .spawn_thread(
+                spec(next_tid, 2, 4, LaneKind::Ready, cpu, None),
+                &mut budget,
+                &hook,
+            )
+            .unwrap();
+        next_tid += 1;
+    }
+
+    sched.rebalance(0, &mut budget).unwrap();
+    assert_eq!(
+        sched.group(1).unwrap().per_cpu_share.as_slice(),
+        sched.group(2).unwrap().per_cpu_share.as_slice(),
+        "capped local demand must give (97,1,1,1) and (1,1,1,1) identical per-CPU shares"
+    );
+
+    // Simulate 40 timeslices across all 4 CPUs.
+    for cpu in 0..4 {
+        let _ = sched.dispatch_cpu(cpu, &mut budget, &hook).unwrap();
+    }
+    for step in 1..=40u64 {
+        let now = step * DEFAULT_TIMESLICE_NS;
+        for cpu in 0..4 {
+            let _ = sched.on_timer_tick(cpu, now, &mut budget, &hook).unwrap();
+        }
+    }
+    SchedulerOracle::verify(&sched).unwrap();
+
+    let svc1 = sched.group(1).unwrap().total_service_ns;
+    let svc2 = sched.group(2).unwrap().total_service_ns;
+    let diff = svc1.abs_diff(svc2);
+    assert!(
+        diff <= 4 * DEFAULT_TIMESLICE_NS,
+        "equal-weight skewed groups diverged beyond lag bound: g1={svc1}, g2={svc2}, diff={diff}"
+    );
+}
+
+/// `fos-lwt2`: Saturate a CPU during simultaneous closes alongside critical service threads;
+/// verify finalizer floor (>= 10%), contention ceiling (<= 60%), overcommit refusal, and
+/// single debit per protected ticket.
+#[test]
+fn fos_lwt2_finalizer_floor_ceiling_and_single_ticket_debit() {
+    let mut budget = AllocBudget::unlimited();
+    let hook = NoopYield;
+    let mut sched = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 16, &mut budget).unwrap();
+    sched.add_group(1, 100, None, &mut budget).unwrap();
+    // Critical service thread (e.g., witnessd) at priority 6.
+    sched
+        .spawn_thread(spec(1, 1, 6, LaneKind::Ready, 0, None), &mut budget, &hook)
+        .unwrap();
+
+    // Admit 10 bounded finalizers (1 ms each, deadline 200 ms -> floor budget = 20 ms >= 10 ms).
+    for ticket in 1..=10u64 {
+        sched
+            .admit_finalizer(
+                0,
+                FinalizerWork {
+                    region: ticket as usize,
+                    group: 1,
+                    inherited_priority: 7,
+                    protected_ticket_id: ticket,
+                    work_ns: 1_000_000,
+                    deadline_ns: 200_000_000,
+                    debited: false,
+                },
+                &mut budget,
+                &hook,
+            )
+            .unwrap();
+    }
+
+    // Overcommitting finalizer whose deadline window cannot fit inside 10% floor is refused!
+    let over = sched.admit_finalizer(
+        0,
+        FinalizerWork {
+            region: 99,
+            group: 1,
+            inherited_priority: 7,
+            protected_ticket_id: 99,
+            work_ns: 5_000_000,
+            deadline_ns: 20_000_000, // floor = 2 ms < 15 ms pending
+            debited: false,
+        },
+        &mut budget,
+        &hook,
+    );
+    assert_eq!(over, Err(SchedError::FinalizerOvercommitted));
+
+    // Run interleaved dispatches under saturation: finalizers run but NEVER starve critical service!
+    let mut fin_runs = 0u64;
+    let mut crit_runs = 0u64;
+    for _ in 0..20 {
+        match sched.dispatch_cpu(0, &mut budget, &hook).unwrap() {
+            DispatchAction::RunFinalizer { .. } => fin_runs += 1,
+            DispatchAction::Switch { to: 1, .. } | DispatchAction::Continue { thread: 1, .. } => {
+                crit_runs += 1;
+                let now = sched.cpu(0).unwrap().now_ns + 1_000_000;
+                sched.cpu_mut(0).unwrap().now_ns = now;
+                let _ = sched.charge_running(0, 1_000_000).unwrap();
+            }
+            other => panic!("unexpected action under close storm: {other:?}"),
+        }
+        SchedulerOracle::verify(&sched).unwrap();
+    }
+    assert!(fin_runs >= 2, "finalizer floor not met: fin={fin_runs}");
+    assert!(
+        crit_runs >= 8,
+        "critical service starved past C_max=60%: crit={crit_runs}, fin={fin_runs}"
+    );
+    // Re-admitting an already-debited ticket is rejected fail-closed.
+    let debited_ticket = sched.debited_tickets()[0];
+    assert_eq!(
+        sched.admit_finalizer(
+            0,
+            FinalizerWork {
+                region: 1,
+                group: 1,
+                inherited_priority: 7,
+                protected_ticket_id: debited_ticket,
+                work_ns: 1_000_000,
+                deadline_ns: u64::MAX,
+                debited: false,
+            },
+            &mut budget,
+            &hook,
+        ),
+        Err(SchedError::DuplicateTicketDebit)
+    );
+}
+
+/// `fos-5gru`: Delay virtual-CPU slot relinquishment; reject simultaneous direct dispatch into
+/// the relinquishing slot (`SlotBusy`) and reject stale handoff generations (`StaleSlotHandoff`).
+#[test]
+fn fos_5gru_delayed_slot_relinquishment_rejects_simultaneous_and_stale_handoff() {
+    let mut budget = AllocBudget::unlimited();
+    let hook = NoopYield;
+    let topo = [CpuTopology::uniform(0, 0, 0), CpuTopology::uniform(1, 0, 0)];
+    let mut sched = Scheduler::try_new(&topo, 16, &mut budget).unwrap();
+    // Concurrency-capped group with exactly 1 virtual-CPU slot.
+    sched.add_group(1, 100, Some(1), &mut budget).unwrap();
+    sched
+        .spawn_thread(spec(1, 1, 4, LaneKind::Ready, 0, None), &mut budget, &hook)
+        .unwrap();
+    sched
+        .spawn_thread(spec(2, 1, 4, LaneKind::Ready, 1, None), &mut budget, &hook)
+        .unwrap();
+
+    // Thread 1 takes slot 0 on CPU 0.
+    let _ = sched.dispatch_cpu(0, &mut budget, &hook).unwrap();
+    let old_gen = match sched.thread(1).unwrap().state {
+        ThreadState::Running {
+            slot: Some((0, g)), ..
+        } => g,
+        other => panic!("expected thread 1 holding slot 0, got {other:?}"),
+    };
+    // CPU 1 cannot run thread 2 while slot 0 is occupied!
+    assert!(matches!(
+        sched.dispatch_cpu(1, &mut budget, &hook).unwrap(),
+        DispatchAction::Idle { .. }
+    ));
+
+    // Thread 1 blocks with DELAYED slot relinquishment.
+    let (_, pending) = sched.block_current(0, true, &mut budget, &hook).unwrap();
+    let (gid, slot_id, rel_gen) = pending.expect("delayed relinquish token");
+    assert_eq!((gid, slot_id), (1, 0));
+    SchedulerOracle::verify(&sched).unwrap();
+
+    // Simultaneous direct dispatch into the still-relinquishing slot MUST be rejected!
+    assert_eq!(
+        sched.direct_dispatch_slot(1, 2, 0, rel_gen, &mut budget, &hook),
+        Err(SchedError::SlotBusy)
+    );
+    // Ordinary dispatch on CPU 1 also stays Idle while slot is relinquishing.
+    assert!(matches!(
+        sched.dispatch_cpu(1, &mut budget, &hook).unwrap(),
+        DispatchAction::Idle { .. }
+    ));
+
+    // Wrong generation acknowledgment is rejected.
+    assert_eq!(
+        sched.ack_slot_relinquish(1, 0, old_gen),
+        Err(SchedError::StaleSlotHandoff)
+    );
+    // Acknowledge relinquishment -> fresh generation issued!
+    let fresh_gen = sched.ack_slot_relinquish(1, 0, rel_gen).unwrap();
+    // Stale handoff using old_gen or rel_gen is rejected!
+    assert_eq!(
+        sched.direct_dispatch_slot(1, 2, 0, old_gen, &mut budget, &hook),
+        Err(SchedError::StaleSlotHandoff)
+    );
+    assert_eq!(
+        sched.direct_dispatch_slot(1, 2, 0, rel_gen, &mut budget, &hook),
+        Err(SchedError::StaleSlotHandoff)
+    );
+    // Fresh authoritative generation succeeds!
+    let act = sched
+        .direct_dispatch_slot(1, 2, 0, fresh_gen, &mut budget, &hook)
+        .unwrap();
+    assert!(matches!(act, DispatchAction::Switch { to: 2, .. }));
+    SchedulerOracle::verify(&sched).unwrap();
+}
+
+/// `fos-2pri`: Flood a one-slot group with cancels behind a PI-boosted lock holder;
+/// verify holder progress first and bounded service of the frozen original cancel cohort
+/// despite newly arriving higher-severity cancels.
+#[test]
+fn fos_2pri_one_slot_cancel_storm_holder_progress_and_frozen_cohort() {
+    let mut budget = AllocBudget::unlimited();
+    let hook = NoopYield;
+    let mut sched = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 16, &mut budget).unwrap();
+    sched.add_group(1, 100, Some(1), &mut budget).unwrap();
+
+    // Lock holder (tid 1) base prio 3, PI-boosted to 4 (same level as cancel flood).
+    sched
+        .spawn_thread(spec(1, 1, 3, LaneKind::Ready, 0, None), &mut budget, &hook)
+        .unwrap();
+    sched.set_pi_boost(1, Some(4)).unwrap();
+
+    // Original cohort of 3 cancel threads (tids 10, 11, 12) at prio 4.
+    for tid in 10..=12u64 {
+        sched
+            .spawn_thread(
+                spec(tid, 1, 4, LaneKind::Cancel, 0, None),
+                &mut budget,
+                &hook,
+            )
+            .unwrap();
+    }
+
+    // 1. Boosted lock holder MUST run first despite cancel flood in the 1-slot group!
+    let first = sched.dispatch_cpu(0, &mut budget, &hook).unwrap();
+    assert!(matches!(first, DispatchAction::Switch { to: 1, .. }));
+    sched.set_pi_boost(1, None).unwrap();
+    let _ = sched.block_current(0, false, &mut budget, &hook).unwrap();
+
+    // 2. First cancel dispatch freezes cohort {10, 11, 12} and runs tid 10.
+    let c1 = sched.dispatch_cpu(0, &mut budget, &hook).unwrap();
+    assert!(matches!(c1, DispatchAction::Switch { to: 10, .. }));
+    let _ = sched.block_current(0, false, &mut budget, &hook).unwrap();
+
+    // 3. Flood in a new high-severity cancel (tid 20, severity 9) mid-sweep!
+    // It MUST NOT jump ahead of the frozen original cohort {11, 12}!
+    let mut storm = spec(20, 1, 4, LaneKind::Cancel, 0, None);
+    storm.cancel_severity = 9;
+    sched.spawn_thread(storm, &mut budget, &hook).unwrap();
+
+    let c2 = sched.dispatch_cpu(0, &mut budget, &hook).unwrap();
+    assert!(matches!(c2, DispatchAction::Switch { to: 11, .. }));
+    let _ = sched.block_current(0, false, &mut budget, &hook).unwrap();
+
+    let c3 = sched.dispatch_cpu(0, &mut budget, &hook).unwrap();
+    assert!(matches!(c3, DispatchAction::Switch { to: 12, .. }));
+    let _ = sched.block_current(0, false, &mut budget, &hook).unwrap();
+
+    // 4. Only after original cohort completes does tid 20 enter the next sweep!
+    let c4 = sched.dispatch_cpu(0, &mut budget, &hook).unwrap();
+    assert!(matches!(c4, DispatchAction::Switch { to: 20, .. }));
+    SchedulerOracle::verify(&sched).unwrap();
+}
+
+/// `FOS-INV-34`: A server thread running on a donated/adopted budget is NEVER throttled
+/// when the caller's budget exhausts; caller is cancelled (`CostBudget`), server grace
+/// is debited once, caller debt is recorded, and the oracle catches a seeded throttle.
+#[test]
+fn fos_inv_34_donated_budget_never_throttles_server_and_records_caller_debt() {
+    let mut budget = AllocBudget::unlimited();
+    let hook = NoopYield;
+    let mut sched = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 16, &mut budget).unwrap();
+    sched.add_group(1, 100, None, &mut budget).unwrap();
+
+    let mut srv = spec(50, 1, 5, LaneKind::Ready, 0, None);
+    srv.budget = BudgetMode::Donated {
+        caller_region: 7,
+        caller_remaining_ns: 1_000_000,
+        server_grace_ns: 2_000_000,
+        caller_debt_ns: 0,
+        call_cancelled: false,
+    };
+    sched.spawn_thread(srv, &mut budget, &hook).unwrap();
+    let _ = sched.dispatch_cpu(0, &mut budget, &hook).unwrap();
+
+    // Tick consumes 2.5 ms: exhausts caller's 1 ms + charges 1.5 ms to server grace & debt.
+    let outcome = sched
+        .on_timer_tick(0, 2_500_000, &mut budget, &hook)
+        .unwrap();
+    assert_eq!(
+        outcome.budget_event,
+        BudgetEvent::DonatedCallCancelledCostBudget {
+            server_thread: 50,
+            caller_region: 7,
+            grace_charged_ns: 1_500_000,
+            debt_recorded_ns: 1_500_000,
+        }
+    );
+    // Server thread is STILL running — NEVER throttled!
+    assert!(matches!(
+        sched.thread(50).unwrap().state,
+        ThreadState::Running { cpu: 0, .. }
+    ));
+    assert!(!sched.group(1).unwrap().throttled);
+    SchedulerOracle::verify(&sched).unwrap();
+
+    // Seeded negative control: forcing Throttled on a donated-budget thread trips FOS-INV-34 oracle!
+    sched.thread_mut(50).unwrap().state = ThreadState::Throttled;
+    assert_eq!(
+        SchedulerOracle::verify(&sched),
+        Err(OracleFault::DonatedBudgetThrottled(50))
+    );
+}
+
+/// Work stealing (§8.5): idle CPU steals in topology order, takes Cancel before Ready,
+/// refuses pinned/leased/team threads, and preserves empty lock hold lists.
+#[test]
+fn work_stealing_respects_topology_cancel_first_and_unstealable_flags() {
+    let mut budget = AllocBudget::unlimited();
+    let hook = NoopYield;
+    let topo = [CpuTopology::uniform(0, 0, 0), CpuTopology::uniform(1, 0, 0)];
+    let mut sched = Scheduler::try_new(&topo, 16, &mut budget).unwrap();
+    sched.add_group(1, 100, None, &mut budget).unwrap();
+
+    // On CPU 0: pinned thread 1 (unstealable), ready thread 2, cancel thread 3.
+    let mut pinned = spec(1, 1, 7, LaneKind::Ready, 0, None);
+    pinned.pinned = true;
+    sched.spawn_thread(pinned, &mut budget, &hook).unwrap();
+    sched
+        .spawn_thread(spec(2, 1, 4, LaneKind::Ready, 0, None), &mut budget, &hook)
+        .unwrap();
+    sched
+        .spawn_thread(spec(3, 1, 4, LaneKind::Cancel, 0, None), &mut budget, &hook)
+        .unwrap();
+
+    // Idle CPU 1 steals from cache sibling CPU 0: skips pinned prio-7 thread 1,
+    // picks Cancel thread 3 ahead of Ready thread 2!
+    let stolen = sched.dispatch_cpu(1, &mut budget, &hook).unwrap();
+    assert!(matches!(
+        stolen,
+        DispatchAction::Switch {
+            to: 3,
+            lane: LaneKind::Cancel,
+            ..
+        }
+    ));
+    assert_eq!(sched.thread(1).unwrap().on_queue_cpu, Some(0));
+    SchedulerOracle::verify(&sched).unwrap();
+}
+
+/// Fallible allocation rollback (`AllocBudget`) and `FOS-INV-09` double-runqueue lock refusal.
+#[test]
+fn fallible_allocation_failure_and_double_runqueue_lock_order_refusals() {
+    let mut zero = AllocBudget::fail_on(1);
+    assert_eq!(
+        Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 16, &mut zero).err(),
+        Some(SchedError::OutOfMemory)
+    );
+
+    let mut budget = AllocBudget::unlimited();
+    let hook = NoopYield;
+    let topo = [CpuTopology::uniform(0, 0, 0), CpuTopology::uniform(1, 0, 0)];
+    let mut sched = Scheduler::try_new(&topo, 16, &mut budget).unwrap();
+    // Acquiring two RunQueue locks simultaneously MUST fail closed via CpuLockState!
+    let err = sched
+        .probe_double_runqueue_lock(0, 1, &mut budget, &hook)
+        .unwrap_err();
+    assert_eq!(
+        err,
+        SchedError::LockOrder(SyncError::LockContextRefused(LockClass::RunQueue(1))),
+        "expected LockContextRefused(RunQueue(1)), got {err:?}"
+    );
+    // And verify the lock hold list was cleanly unwound.
+    SchedulerOracle::verify(&sched).unwrap();
+    assert_eq!(sched.cpu(0).unwrap().lock_state.hold_count(), 0);
+    assert!(matches!(LockClass::RunQueue(0), LockClass::RunQueue(0)));
+}

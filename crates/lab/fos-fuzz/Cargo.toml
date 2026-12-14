@@ -10,6 +10,9 @@ publish = false
 [dependencies]
 fos-boot = { path = "../../frame/fos-boot" }
 
+[dev-dependencies]
+fos-lab = { path = "../fos-lab" }
+
 [lints.rust]
 unsafe_code = "forbid"
 

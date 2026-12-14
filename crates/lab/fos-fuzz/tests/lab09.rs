@@ -14,6 +14,106 @@ use fos_fuzz::minimize::{
 };
 
 #[test]
+fn final_efi_map_owns_each_bootstrap_frame_once() {
+    use fos_boot::memory_map::{BootRam, Exit, exit_with_map, free_frames};
+    use std::collections::BTreeSet;
+
+    // One boot CPU. The first key goes stale when firmware reserves two pages.
+    // The two maps have different descriptor strides and neither is sorted.
+    let trace = fos_lab::cpu::run(1, &[0, 0, 0], |cpu| {
+        let page = 4096u64;
+        let base = 0x4000_0000;
+        let encode = |bytes: &mut [u8], stride: usize, rows: &[(u32, u64, u64, u64)]| {
+            for (desc, &(kind, first, count, attr)) in bytes.chunks_exact_mut(stride).zip(rows) {
+                desc.fill(0);
+                desc[..4].copy_from_slice(&kind.to_le_bytes());
+                desc[8..16].copy_from_slice(&(base + first * page).to_le_bytes());
+                desc[24..32].copy_from_slice(&count.to_le_bytes());
+                desc[32..40].copy_from_slice(&attr.to_le_bytes());
+            }
+            stride * rows.len()
+        };
+        let rows = [
+            (7, 64, 2, 8),
+            (2, 3, 2, 8),
+            (7, 0, 3, 8),
+            (0, 5, 59, 8),
+            (7, 66, 1, 8 | (1 << 63)),
+            (7, 67, 1, 0),
+            (7, 131071, 2, 8),
+        ];
+        let mut bytes = [0; 512];
+        let mut calls = 0;
+        let (map, stride) = exit_with_map(
+            &mut bytes,
+            |buf| {
+                calls += 1;
+                if calls == 1 {
+                    Some((encode(buf, 40, &[(7, 0, 66, 8)]), 40, 19))
+                } else {
+                    Some((encode(buf, 48, &rows), 48, 20))
+                }
+            },
+            |key| match key {
+                19 => Exit::StaleKey,
+                20 => Exit::Done,
+                _ => panic!("unexpected key"),
+            },
+        )
+        .unwrap();
+        assert_eq!((calls, stride), (2, 48));
+        let loader = base + 3 * page..base + 5 * page;
+        let mut pool = free_frames(
+            map,
+            stride,
+            BootRam::ArmVirt,
+            core::slice::from_ref(&loader),
+        )
+        .unwrap();
+        let expected: BTreeSet<_> = [0, 1, 2, 64, 65, 131071]
+            .map(|index| base + index * page)
+            .into();
+        let census = |seen: &[u64]| {
+            seen.len() == expected.len()
+                && seen.iter().copied().collect::<BTreeSet<_>>() == expected
+        };
+        for _ in 0..2 {
+            let mut live = Vec::new();
+            while let Some(frame) = pool.allocate() {
+                live.push(frame);
+                assert!(live.len() <= expected.len());
+            }
+            let mut seen: Vec<_> = live.iter().map(|f| f.address()).collect();
+            assert!(census(&seen));
+            seen[1] = seen[0];
+            assert!(!census(&seen), "duplicate owner hid a missing page");
+            seen[1] = base + 3 * page;
+            assert!(!census(&seen), "loader memory was reclaimed");
+            cpu.yield_now()?;
+            drop(live.swap_remove(2));
+            let returned = pool.allocate().unwrap();
+            assert_eq!(returned.address(), base + 2 * page);
+            assert!(pool.allocate().is_none());
+        }
+        assert_eq!(pool.census_twice(), Ok(6));
+        let mut overlap = rows;
+        overlap[1].1 = 2;
+        let len = encode(&mut bytes, 48, &overlap);
+        assert!(free_frames(&bytes[..len], 48, BootRam::ArmVirt, &[]).is_err());
+        let mut reclaimed = rows;
+        reclaimed[1].0 = 7;
+        let len = encode(&mut bytes, 48, &reclaimed);
+        assert_eq!(
+            free_frames(&bytes[..len], 48, BootRam::ArmVirt, &[loader]).err(),
+            Some("live_boot_memory")
+        );
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(trace.len(), 3);
+}
+
+#[test]
 fn fos_4rf_valid_4k_and_16k_boot_info_and_valid_handle_ops_pass() {
     let mut bcov = BootInfoCoverage::default();
     for granule in [4096u32, 16384u32] {

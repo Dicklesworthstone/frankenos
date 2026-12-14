@@ -561,10 +561,16 @@ class Lab06UnitTests(unittest.TestCase):
                                           frame_profile=True)
 
             stages = ("loader", "handoff", "mmu", "trap", "timer", "ready")
-            fields = ("slot=0 trial=0 exit_boot_services=1", *details, "granule=4096 status=brought_up")
+            fields = ("slot=0 trial=0 exit_boot_services=1", *details,
+                      "granule=4096 status=brought_up frames=7153 restored=7153 passes=2")
             stream = "\n".join(f"FOS_BOOT:{stage} arch={arch} attempt=profile {data} ok"
                                for stage, data in zip(stages, fields, strict=True))
             self.assertEqual(judge(stream)["verdict"], "passed")
+            for damaged in (stream.replace(" restored=7153", ""), stream.replace("restored=7153", "restored=7152"),
+                            stream.replace("7153", "0"), stream.replace("7153", "07153"),
+                            stream.replace("7153", "32768"), stream.replace("passes=2", "passes=1")):
+                result = judge(damaged)
+                self.assertEqual((result["error_code"], result["first_bad_line"]), ("FrameObservationMismatch", 6))
             for damaged in (
                 stream.replace("wx=enforced", "wx=enforced private=CANARY"),
                 stream.replace("entropy_sources=2", "entropy_sources=10000"),
@@ -589,8 +595,14 @@ class Lab06UnitTests(unittest.TestCase):
             self.assertEqual(judge(signed.replace("bootinfo_bytes=0", "bootinfo_bytes=296"))["verdict"], "passed")
             self.assertEqual(judge(stream.replace("bootinfo_bytes=0", "bootinfo_bytes=296"))["first_bad_line"], 3)
             for field in ("bootinfo_ro=1", "bootinfo_bytes=0", "stack_mapped=1", "handoff_mapped=1"):
-                self.assertEqual(judge(stream.replace(" " + field, ""))["first_bad_line"], 3)
-                self.assertEqual(judge(stream.replace(field, field + "1"))["first_bad_line"], 3)
+                for damaged in (stream.replace(" " + field, ""), stream.replace(field, field + "1")):
+                    rejected = judge(damaged)
+                    self.assertEqual((rejected["error_code"], rejected["first_bad_line"]),
+                                     ("FrameObservationMismatch", 3))
+            for field in ("deferred_while_masked=0", "irqs=0", "irqs=2"):
+                key = field.split("=")[0]
+                bad = judge(stream.replace(key + "=1", field))
+                self.assertEqual((bad["error_code"], bad["first_bad_line"]), ("FrameObservationMismatch", 5))
             if arch == "aarch64":
                 self.assertEqual(judge(stream.replace("desc=acpi", "desc=dtb"))["verdict"], "passed")
                 self.assertEqual(judge(stream.replace("gic=3", "gic=2"))["first_bad_line"], 2)

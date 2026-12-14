@@ -21,6 +21,11 @@
 
 ## Frame bring-up
 
+- C5 / `fos-n2tl3` found that x86 assumed a spin delay implied timer
+  expiry and Arm ignored exhaustion of the status poll. Older boots
+  demonstrate delivery only. Require a fresh pending vector or an asserted
+  timer condition before unmasking and one handler entry afterwards.
+
 - C8 / `fos-n2tl3` found that taking the minimum and maximum executable
   section addresses could mark a gap or read-only data executable. Reject
   those layouts before constructing the early identity tables.
