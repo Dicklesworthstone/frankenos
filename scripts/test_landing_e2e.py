@@ -383,11 +383,9 @@ def campaign(path):
                               and "failed  fos-kernel-crypto-test" in verdicts)
                 elif name == "mir-g2-build-missing":
                     # Without its build, the G2 lane cannot keep a pass.
-                    # The build is a command, not a lane: its unrun cell is listed last.
                     unrun = {"passed  " + gate.G2_BUILD, "passed  " + gate.mir.G2_LANE}
-                    valid &= sorted(verdicts) == sorted(
-                        line.replace("passed  ", "did not run  ", 1) if line in unrun else line
-                        for line in original_verdicts)
+                    valid &= verdicts == [line.replace("passed  ", "did not run  ", 1)
+                                          if line in unrun else line for line in original_verdicts]
                 elif name == "mir-missing":
                     mir_cells = {f"passed  {k}" for k in (*manifest["mir_fixtures"], "fos-mir-gate-test")}
                     valid &= verdicts == [line.replace("passed  ", "did not run  ", 1)

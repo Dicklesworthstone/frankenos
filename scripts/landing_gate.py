@@ -1081,9 +1081,11 @@ def judge(expected, report):
              if "mir_fixtures" in expected else [])
     for target, crate in isolated_tests.items():
         extra += [*isolated[crate]["fixtures"], target]
-    for name in [*expected["commands"], *expected["fixtures"], *extra]:
+    order = [*lanes, *expected["commands"], *expected["fixtures"], *extra]
+    for name in order:
         results.setdefault(name, MISSING)
-    return results
+    # One canonical order whichever receipts arrived, so reports compare line by line.
+    return {name: results[name] for name in dict.fromkeys([*order, *results])}
 
 
 def binding(manifest, target, rc, log):

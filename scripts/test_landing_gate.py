@@ -1401,6 +1401,18 @@ class Landing(unittest.TestCase):
         self.assertEqual(judged(None, gate.FAIL)[1], gate.FAIL)
         self.assertEqual(judged(built, gate.MISSING), (gate.PASS, gate.MISSING))
 
+    def test_verdict_order_does_not_depend_on_which_receipts_arrived(self):
+        build, lane = gate.g2_commands(["rch", "exec", "--", "cargo"])
+        expected = dict(self.expected, commands={
+            gate.G2_BUILD: build, gate.mir.G2_LANE: lane, "cargo-test": self.expected["commands"]["cargo-test"]})
+        rows = [gate.record(expected, target, 0, log) for target, log in (
+            (gate.G2_BUILD, "no receipt"), (gate.mir.G2_LANE, "no rows"), ("cargo-test", self.log))]
+        with mock.patch.object(gate, "gov09_g2_verdict", return_value=gate.MISSING):
+            full = gate.judge(expected, dict(manifest=expected, receipts=rows))
+            partial = gate.judge(expected, dict(manifest=expected, receipts=rows[1:]))
+        self.assertEqual(list(full), list(partial))
+        self.assertEqual((full["cargo-test"], partial[gate.G2_BUILD]), (gate.PASS, gate.MISSING))
+
     def test_isolated_crate_inventory_rejects_unreviewed_renamed_doctest_and_missing_targets(self):
         crate = "fos-kernel-crypto"
         metadata = gate.cargo_metadata(gate.ROOT / "crates" / gate.ISOLATED[crate]["root"] / "Cargo.toml")
