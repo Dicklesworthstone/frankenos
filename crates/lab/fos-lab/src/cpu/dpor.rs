@@ -102,6 +102,20 @@ pub struct ExplorationComparison {
     pub reduced_outcomes: BTreeSet<History>,
 }
 
+/// A dependence relation between two recorded accesses: `true` keeps both
+/// orders. [`conflicts`] is the conservative one; a weaker relation is a
+/// seeded defect that the comparison against full enumeration must expose.
+pub type ConflictRelation = fn(&ConflictRecord, &ConflictRecord) -> bool;
+
+impl ExplorationComparison {
+    /// Outcomes full enumeration reaches that the reduced search lost.
+    pub fn lost(&self) -> Vec<&History> {
+        self.exhaustive_outcomes
+            .difference(&self.reduced_outcomes)
+            .collect()
+    }
+}
+
 /// Compare two fixed streams of accesses at small bounds. The reduced search
 /// does not consume the exhaustive schedules. Both execute the same byte model.
 pub fn compare_exhaustive_vs_dpor(
@@ -109,7 +123,98 @@ pub fn compare_exhaustive_vs_dpor(
     actor1: &[StepSpec],
     initial_buf: &[u8],
 ) -> Result<ExplorationComparison, String> {
+    compare_exhaustive_vs_reduction(actor0, actor1, initial_buf, conflicts)
+}
+
+/// [`compare_exhaustive_vs_dpor`] under an explicit dependence relation, so a
+/// relation that calls dependent events independent can be shown to lose an
+/// outcome (LAB.05, `fos-gbe`).
+pub fn compare_exhaustive_vs_reduction(
+    actor0: &[StepSpec],
+    actor1: &[StepSpec],
+    initial_buf: &[u8],
+    relation: ConflictRelation,
+) -> Result<ExplorationComparison, String> {
     let programs = [actor0, actor1];
+    validate(programs, initial_buf)?;
+    let reduced_schedules = schedules(programs, Some(relation));
+    let exhaustive_schedules = schedules(programs, None);
+    Ok(ExplorationComparison {
+        exhaustive_outcomes: outcomes(&exhaustive_schedules, programs, initial_buf),
+        reduced_outcomes: outcomes(&reduced_schedules, programs, initial_buf),
+        exhaustive_schedules,
+        reduced_schedules,
+    })
+}
+
+/// Bounded-preemption exploration checked against full enumeration
+/// (LAB.05 §29.4, `fos-gbe`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BoundedComparison {
+    pub bound: usize,
+    pub schedules: Vec<Vec<usize>>,
+    pub outcomes: BTreeSet<History>,
+    pub exhaustive_schedules: Vec<Vec<usize>>,
+    pub exhaustive_outcomes: BTreeSet<History>,
+}
+
+impl BoundedComparison {
+    /// Outcomes full enumeration reaches that the bounded search did not.
+    pub fn missing(&self) -> Vec<&History> {
+        self.exhaustive_outcomes
+            .difference(&self.outcomes)
+            .collect()
+    }
+}
+
+/// Forced context switches in a two-actor order. A switch counts only when the
+/// actor that ran last still had a step left, so the first step and a switch
+/// after an actor finishes are free. `None` for an order that names an actor
+/// other than 0 or 1, or runs an actor past its length.
+pub fn preemptions(order: &[usize], lens: [usize; 2]) -> Option<usize> {
+    let mut done = [0usize; 2];
+    let mut count = 0;
+    let mut last: Option<usize> = None;
+    for &actor in order {
+        // `actor < 2` from here on, and so is every earlier `prev`.
+        if *lens.get(actor)? <= done[actor] {
+            return None;
+        }
+        if let Some(prev) = last
+            && prev != actor
+            && done[prev] < lens[prev]
+        {
+            count += 1;
+        }
+        done[actor] += 1;
+        last = Some(actor);
+    }
+    Some(count)
+}
+
+/// Every interleaving of the two programs with at most `bound` preemptions.
+/// The bounded search never reduces, so it keeps every order of dependent
+/// events that fits the bound.
+pub fn compare_bounded_preemptions(
+    actor0: &[StepSpec],
+    actor1: &[StepSpec],
+    initial_buf: &[u8],
+    bound: usize,
+) -> Result<BoundedComparison, String> {
+    let programs = [actor0, actor1];
+    validate(programs, initial_buf)?;
+    let bounded = bounded_schedules(programs.map(<[_]>::len), bound);
+    let exhaustive_schedules = schedules(programs, None);
+    Ok(BoundedComparison {
+        bound,
+        outcomes: outcomes(&bounded, programs, initial_buf),
+        schedules: bounded,
+        exhaustive_outcomes: outcomes(&exhaustive_schedules, programs, initial_buf),
+        exhaustive_schedules,
+    })
+}
+
+fn validate(programs: [&[StepSpec]; 2], initial_buf: &[u8]) -> Result<(), String> {
     for (actor, program) in programs.iter().enumerate() {
         for (index, spec) in program.iter().enumerate() {
             if spec.actor != actor
@@ -121,20 +226,47 @@ pub fn compare_exhaustive_vs_dpor(
             }
         }
     }
-    let reduced_schedules = schedules(programs, true);
-    let exhaustive_schedules = schedules(programs, false);
-    let outcomes = |orders: &[Vec<usize>]| {
-        orders
-            .iter()
-            .map(|order| run_schedule(order, programs, initial_buf))
-            .collect()
-    };
-    Ok(ExplorationComparison {
-        exhaustive_outcomes: outcomes(&exhaustive_schedules),
-        reduced_outcomes: outcomes(&reduced_schedules),
-        exhaustive_schedules,
-        reduced_schedules,
-    })
+    Ok(())
+}
+
+fn outcomes(
+    orders: &[Vec<usize>],
+    programs: [&[StepSpec]; 2],
+    initial_buf: &[u8],
+) -> BTreeSet<History> {
+    orders
+        .iter()
+        .map(|order| run_schedule(order, programs, initial_buf))
+        .collect()
+}
+
+fn bounded_schedules(lens: [usize; 2], bound: usize) -> Vec<Vec<usize>> {
+    let mut pending = vec![([0usize, 0], Vec::new(), 0usize)];
+    let mut orders = Vec::new();
+    while let Some((next, path, used)) = pending.pop() {
+        if next == lens {
+            orders.push(path);
+            continue;
+        }
+        for actor in [1, 0] {
+            if next[actor] == lens[actor] {
+                continue;
+            }
+            let forced = path
+                .last()
+                .is_some_and(|&prev: &usize| prev != actor && next[prev] < lens[prev]);
+            let cost = used + usize::from(forced);
+            if cost > bound {
+                continue;
+            }
+            let mut advanced = next;
+            advanced[actor] += 1;
+            let mut extended = path.clone();
+            extended.push(actor);
+            pending.push((advanced, extended, cost));
+        }
+    }
+    orders
 }
 
 fn step_record(spec: StepSpec, step: usize) -> ConflictRecord {
@@ -155,7 +287,7 @@ fn step_record(spec: StepSpec, step: usize) -> ConflictRecord {
 // such swap decreases the word and two 10 swaps cannot overlap, so the
 // remaining words are unique representatives. Data-dependent programs must
 // supply their actual accesses, never predict a read from its final value.
-fn schedules(programs: [&[StepSpec]; 2], reduce: bool) -> Vec<Vec<usize>> {
+fn schedules(programs: [&[StepSpec]; 2], reduce: Option<ConflictRelation>) -> Vec<Vec<usize>> {
     let mut pending = vec![([0, 0], Vec::new())];
     let mut orders = Vec::new();
     while let Some((next, path)) = pending.pop() {
@@ -167,9 +299,12 @@ fn schedules(programs: [&[StepSpec]; 2], reduce: bool) -> Vec<Vec<usize>> {
             let Some(&spec) = programs[actor].get(next[actor]) else {
                 continue;
             };
-            if reduce && actor == 0 && path.last() == Some(&1) {
+            if let Some(relation) = reduce
+                && actor == 0
+                && path.last() == Some(&1)
+            {
                 let prev = programs[1][next[1] - 1];
-                if !conflicts(
+                if !relation(
                     &step_record(prev, path.len() - 1),
                     &step_record(spec, path.len()),
                 ) {

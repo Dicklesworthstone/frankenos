@@ -1456,3 +1456,143 @@ fn replay_rejects_dropped_duplicated_reordered_and_foreign_seed_events() {
     ));
     check_seeded_observations();
 }
+
+#[test]
+fn bounded_preemptions_find_the_race_and_false_independence_loses_an_outcome() {
+    use fos_lab::cpu::dpor::{
+        AccessMode::*, ConflictRecord, OrderingKind, StepSpec, compare_bounded_preemptions,
+        compare_exhaustive_vs_dpor, compare_exhaustive_vs_reduction, conflicts, preemptions,
+    };
+    // Hand-computed (LAB.05 §29.4): a switch away from an actor with a step left is forced.
+    assert_eq!(preemptions(&[], [0, 0]), Some(0));
+    assert_eq!(preemptions(&[0, 0, 1], [2, 1]), Some(0));
+    assert_eq!(preemptions(&[1, 0, 0], [2, 1]), Some(0));
+    assert_eq!(preemptions(&[0, 1, 0], [2, 1]), Some(1));
+    assert_eq!(preemptions(&[0, 1, 1, 0], [2, 2]), Some(1));
+    assert_eq!(preemptions(&[0, 1, 0, 1], [2, 2]), Some(2));
+    // Malformed orders fail closed: an unknown actor, or an actor run past its length.
+    assert_eq!(preemptions(&[0, 2], [1, 1]), None);
+    assert_eq!(preemptions(&[0, 0], [1, 1]), None);
+
+    let read = StepSpec {
+        actor: 0,
+        object: 1,
+        incarnation: 1,
+        start: 0,
+        len: 1,
+        mode: Read,
+        ordering: OrderingKind::Relaxed,
+        write_byte: None,
+    };
+    let write = |actor, start, len, byte| StepSpec {
+        actor,
+        start,
+        len,
+        mode: Write,
+        write_byte: Some(byte),
+        ..read
+    };
+    let binomial = |n: usize, k: usize| (0..k).fold(1, |acc, i| acc * (n - i) / (i + 1));
+
+    // 1. The bounded set is exactly full enumeration filtered by the bound, with no
+    //    duplicates: zero preemptions leaves only the serial orders, and a large
+    //    enough bound keeps all C(m+n, m) interleavings.
+    for (m, n) in [(0, 0), (0, 2), (1, 1), (2, 1), (2, 2), (3, 2), (3, 3)] {
+        let left = vec![read; m];
+        let right = vec![StepSpec { actor: 1, ..read }; n];
+        for bound in 0..=6 {
+            let run = compare_bounded_preemptions(&left, &right, &[0], bound).unwrap();
+            assert_eq!(run.exhaustive_schedules.len(), binomial(m + n, m));
+            let want: BTreeSet<Vec<usize>> = run
+                .exhaustive_schedules
+                .iter()
+                .filter(|order| preemptions(order, [m, n]).is_some_and(|p| p <= bound))
+                .cloned()
+                .collect();
+            let got: BTreeSet<Vec<usize>> = run.schedules.iter().cloned().collect();
+            assert_eq!(
+                got.len(),
+                run.schedules.len(),
+                "duplicate schedule m={m} n={n}"
+            );
+            assert_eq!(got, want, "m={m} n={n} bound={bound}");
+            if bound == 0 && m > 0 && n > 0 {
+                let serial = |first: usize, a: usize, b: usize| {
+                    [vec![first; a], vec![1 - first; b]].concat()
+                };
+                assert_eq!(got, BTreeSet::from([serial(0, m, n), serial(1, n, m)]));
+            }
+            if bound >= 2 * m.min(n) {
+                assert_eq!(got.len(), binomial(m + n, m), "m={m} n={n} bound={bound}");
+            }
+        }
+    }
+
+    // 2. A known race needs exactly one preemption. Actor 0 writes 1 then reads;
+    //    actor 1 writes 2. Only 0,1,0 lets actor 0 read 2. Bound 0 misses that
+    //    outcome and names it; bound 1 reaches every outcome.
+    let racer = [write(0, 0, 1, 1), read];
+    let rival = [write(1, 0, 1, 2)];
+    let serial_only = compare_bounded_preemptions(&racer, &rival, &[0], 0).unwrap();
+    let missed = serial_only.missing();
+    assert_eq!(
+        missed.len(),
+        1,
+        "bound 0 outcomes {:?}",
+        serial_only.outcomes
+    );
+    assert_eq!(missed[0].reads[0], [vec![2]]);
+    assert_eq!(missed[0].objects[&(1, 1)], [2]);
+    let one = compare_bounded_preemptions(&racer, &rival, &[0], 1).unwrap();
+    assert!(
+        one.missing().is_empty(),
+        "bound 1 missed {:?}",
+        one.missing()
+    );
+    let first: BTreeSet<_> = serial_only.schedules.iter().collect();
+    let witness: Vec<_> = one
+        .schedules
+        .iter()
+        .filter(|s| !first.contains(s))
+        .collect();
+    assert_eq!(
+        witness,
+        [&vec![0, 1, 0]],
+        "the race's first preempted schedule"
+    );
+
+    // 3. Two overlapping writes are dependent. The conservative relation keeps both
+    //    orders; a seeded relation that marks them independent drops 1,0 and loses
+    //    the history it alone reaches. The comparison with full enumeration names it.
+    fn false_independence(a: &ConflictRecord, b: &ConflictRecord) -> bool {
+        let both_write = a.mode == Write && b.mode == Write;
+        !(both_write && a.actor != b.actor) && conflicts(a, b)
+    }
+    let first_write = [write(0, 0, 2, 1)];
+    let second_write = [write(1, 1, 2, 2)];
+    let sound = compare_exhaustive_vs_dpor(&first_write, &second_write, &[0, 0, 0]).unwrap();
+    assert_eq!(sound.reduced_schedules.len(), 2);
+    assert!(
+        sound.lost().is_empty(),
+        "sound relation lost {:?}",
+        sound.lost()
+    );
+    let defect = compare_exhaustive_vs_reduction(
+        &first_write,
+        &second_write,
+        &[0, 0, 0],
+        false_independence,
+    )
+    .unwrap();
+    assert_eq!(defect.reduced_schedules, [vec![0, 1]]);
+    let lost = defect.lost();
+    assert_eq!(lost.len(), 1, "expected one lost history, got {lost:?}");
+    assert_eq!(lost[0].objects[&(1, 1)], [1, 1, 2], "the 1,0 order's bytes");
+    // The bounded search never reduces: even bound 0 keeps both dependent orders.
+    let bounded = compare_bounded_preemptions(&first_write, &second_write, &[0, 0, 0], 0).unwrap();
+    assert!(
+        bounded.missing().is_empty(),
+        "bound 0 missed {:?}",
+        bounded.missing()
+    );
+}

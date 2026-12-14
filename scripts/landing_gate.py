@@ -509,6 +509,7 @@ CASES = {
         "dpor_conflict_reduction_and_hostile_copy_boundary_double_fetch",
         "terminal_nmi_abandons_paired_carrier_without_running_drop",
         "replay_rejects_dropped_duplicated_reordered_and_foreign_seed_events",
+        "bounded_preemptions_find_the_race_and_false_independence_loses_an_outcome",
     ],
     "locking": [
         "cursor_reentry_and_reverse_edges_preserve_the_outer_guard",
