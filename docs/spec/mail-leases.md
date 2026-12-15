@@ -1,0 +1,56 @@
+# Agent mail and enforced path leases
+
+## Scope
+
+This specification covers work item `AGT.06`, design decision `DEC-10`, and first gate `G1` under [the plan](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md) (§23.7, §18.10).
+
+* **Principal:** `maild` mailbox and thread store backed by Witness plus enforced object-handle path leases and resource build slots.
+* **Supported increment:** Kernel-`Cx`-authenticated sender identity (forged sender claims refused), recipient-scoped durable inbox event cursors surviving drop, duplication, and pre-acknowledgement restart without loss or duplicate delivery, label propagation on tainted mail read, object-ID-backed path leases enforcing authority across path aliases/bind mounts, clearance-safe lease conflict errors omitting holder reason and redacting protected holder metadata, boot-generation lease invalidation across reboot, compensable R2 forced revoke returning a fence receipt without transferring ownership, and explicit hosted mediation-level reporting (`KernelEnforced`, `CooperativeGate`, `ObserveOnly`).
+* **Exclusions:** External `mcp_agent_mail_rust` storage library linking (`UCR-32`) and cross-host mail federation (`AGT.16`).
+
+## Objects and transitions
+
+* **`Mailbox` & `MailEvent`:**
+  * Owned by a principal with durable `acked_cursor: u64`, `taint_label: u8`, and contact policy (`Open`, `ContactsOnly`, `BlockAll`).
+  * `send_message(cx_principal, claimed_sender, recipient, client_msg_key, label, body_hash)`: rejects `claimed_sender != cx_principal` (`ForgedSenderDenied`), deduplicates `(cx_principal, client_msg_key)` so retried/duplicated transport deliveries produce exactly one recipient event (`event_seq`).
+  * `poll_inbox(recipient)` returns events strictly above `acked_cursor`; restarting after delivery before `ack_cursor(seq)` replays unacknowledged events from the durable cursor without re-delivering acknowledged events or losing unacknowledged ones.
+* **`PathAliasTable` & `ObjectLease`:**
+  * Resolves distinct path hashes (aliases, hardlinks, bind mounts) to canonical `object_id: u64`.
+  * `acquire_lease(holder_principal, holder_clearance, path_hash, reason_hash, expiry)` checks actual `object_id` conflict regardless of alias path, minting `(boot_gen, lease_id, fence_token)`.
+  * Contention returns `LeaseConflict` with `reason_omitted = true`, redacting `holder_principal` whenever `caller_clearance < holder_clearance`.
+  * `validate_mutation(path_hash, presented_boot_gen, presented_token)` resolves `path_hash -> object_id` and enforces active lease token and `boot_gen` (`FOS-INV-18`).
+  * `force_revoke_lease(object_id)` returns a fence receipt advancing `fence_token` without granting a live lease to the revoker.
+  * `reboot()` increments `boot_gen`, invalidating every pre-reboot lease token and requiring fresh acquisition.
+
+## Invariants
+
+* **`FOS-INV-18` (G1):** Every mutating operation on a leased object validates the active object lease's `(boot_gen, fence_token)` across all path aliases; reboot invalidates all prior tokens. Enforced by `MailLeaseRuntime` and checked by `verify_invariants`.
+* **`FOS-INV-02` / `FOS-INV-25` (G1):** Message senders are strictly authenticated from `Cx` (never self-asserted); duplicate delivery never creates duplicate inbox events; conflict errors never expose holder reasons or out-of-clearance metadata.
+
+## Failures
+
+* **Forged sender (`ForgedSenderDenied`):** Any send where `claimed_sender != cx_principal` fails closed with zero event emission.
+* **Lease held / alias conflict (`LeaseHeld(LeaseConflict)`):** Conflicting mutation or lease contention through an aliased path fails closed with reason omitted and out-of-clearance metadata redacted.
+* **Stale token or post-reboot token (`StaleLeaseToken` / `StaleBootGeneration`):** Old fence tokens and pre-reboot leases fail closed until re-acquired under the current `boot_gen`.
+* **Contact policy denial (`ContactBlocked`):** Messages violating recipient contact policy fail closed.
+
+## Nerve interface
+
+* **Caller:** Agent sessions via `fos mail.*` / `fos lease.*` and MCP compatibility aliases under delegated `Cx`.
+* **Rights:** Authenticated `Cx` principal for mail; directory/object write capability for lease acquisition; R2 authority for forced revocation.
+* **Effects:** R0 (`mail.inbox`, `lease.check`), R1 (`mail.send`, `mail.ack`, `lease.acquire`, `lease.release`), R2 (`lease.revoke`).
+* **Evidence:** Structured per-case records logging `boot_gen`, `mediation_level`, `acked_cursor`, `delivered_events`, `forged_sender_refused`, `alias_mutation_refused`, and `conflict_reason_omitted` with sensitive reasons and payloads redacted.
+
+## Lab scenarios
+
+Executed via `fos-nucleus-region agt06` and orchestrated by `scripts/test_agt06_e2e.py` (`Simulated` embedding):
+
+* **`fos-fz7l`:** Resolve a second path alias to the same leased object and verify conflicting mutations check actual object authority while the holder's valid token succeeds.
+* **`fos-iucp`:** Restart after message delivery before acknowledgement, resume from the recipient cursor without duplicates, advance `boot_gen` on reboot, and require fresh lease authority.
+* **`fos-rf41`:** Contend for a lease across clearances; verify the conflict omits the holder's reason and redacts protected holder metadata, and verify forced revoke returns a fence receipt without granting a live lease.
+* **`fos-s37n`:** Supply a forged sender ID and duplicate a valid delivery; verify authenticated attribution, exact single recipient event, and taint-label propagation on read.
+* **`fos-808v`:** Integrated E2E reconciliation joining all four unit rows, hosted mediation-level reporting, and clean-fixture replay.
+
+## Open questions
+
+* **Owner (`UCR-32`):** Library-form reuse of `mcp_agent_mail_rust`'s storage backend is tracked under `UCR-32`; G1 enforces the exact cursor, authentication, object-handle lease, and clearance-safe conflict semantics in `fos-nucleus-region`.

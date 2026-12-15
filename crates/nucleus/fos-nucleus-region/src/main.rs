@@ -9382,8 +9382,8 @@ fn cmd_agt04(case_id: &str) -> Result<(), String> {
                     arg_value: 9,
                 },
             );
-            let discovery_narrowed = before_core.as_slice() == &[1, 2] && after_core.as_slice() == &[1];
-            let search_narrowed = before_cat.as_slice() == &[2, 3] && after_cat.is_empty();
+            let discovery_narrowed = before_core.as_slice() == [1, 2] && after_core.as_slice() == [1];
+            let search_narrowed = before_cat.as_slice() == [2, 3] && after_cat.is_empty();
             let invoke_refused = matches!(
                 invoke_mail,
                 McpResponse::ToolResult { is_error: true, envelope }
