@@ -18,6 +18,7 @@ pub mod evidence;
 pub mod finalizer;
 pub mod gateway;
 pub mod labels;
+pub mod page_cache;
 pub mod process;
 pub mod ring;
 pub mod virtqueue_guard;

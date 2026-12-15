@@ -41,6 +41,10 @@ use fos_nucleus_region::labels::{
     Integrity, LabelError, LabelPolicyEngine, SinkPolicy, TAINT_EXTERNAL_TEXT, TAINT_NONE,
     TAINT_PII,
 };
+use fos_nucleus_region::page_cache::{
+    CACHE_PAGE_BYTES, CacheError, FaultAction, FrameLifecycle, PageCacheRuntime, VmoKind,
+    WaiterState, WritebackOutcome,
+};
 use fos_nucleus_region::process::{
     MAPPING_BYTES, ProcessError, ProcessHygiene, ProcessManager, ProcessMapping, SpawnHandleEntry,
     SpawnParent, SpawnSpec,
@@ -4147,6 +4151,518 @@ fn cmd_sec04(case_id: &str) -> Result<(), String> {
     }
 }
 
+fn cmd_nuc09(case_id: &str) -> Result<(), String> {
+    let mut alloc = AllocBudget::unlimited();
+    match case_id {
+        "fos-4izm-sealed-aliases-refuse-write-truncate-preserve-home" => {
+            let mut pc = PageCacheRuntime::try_new(16, 4, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            pc.register_zone(10, 8, 8, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let vmo = pc
+                .create_vmo(VmoKind::Anonymous, 401, 2, 10, 1, true, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            // Open a writable handle BEFORE sealing to prove even pre-existing aliases cannot write/truncate!
+            let pre_seal_h = pc
+                .open_handle(vmo, true, true, false, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let orig = b"SEALED-IMMUTABLE-PAYLOAD";
+            pc.write_via_handle(pre_seal_h, 0, 0, orig, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let charged_before = pc.zone(10).map_err(|e| format!("{e:?}"))?.frames_charged;
+
+            pc.seal_anonymous(vmo).map_err(|e| format!("{e:?}"))?;
+            // Writable alias open on sealed VMO MUST fail; pre-seal handle write & truncate MUST fail!
+            if pc.open_handle(vmo, true, true, false, &mut alloc) != Err(CacheError::SealedImmutable)
+                || pc.write_via_handle(pre_seal_h, 0, 0, b"CORRUPTED", &mut alloc)
+                    != Err(CacheError::SealedImmutable)
+                || pc.truncate_via_handle(pre_seal_h, 1) != Err(CacheError::SealedImmutable)
+            {
+                return Err("sealed alias allowed write or truncate".into());
+            }
+            let ro_h = pc
+                .open_handle(vmo, false, false, true, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let (_, bytes) = pc.read_via_handle(ro_h, 0).map_err(|e| format!("{e:?}"))?;
+            let charged_after = pc.zone(10).map_err(|e| format!("{e:?}"))?.frames_charged;
+            if &bytes[..orig.len()] != orig || charged_after != charged_before || charged_after != 1 {
+                return Err("sealed bytes corrupted or home attribution lost".into());
+            }
+            pc.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-4izm\",\"case\":\"{case_id}\",\"write_refused\":true,\"truncate_refused\":true,\"home_frames_preserved\":{charged_after}}}"
+            );
+            Ok(())
+        }
+        "fos-unu8-remount-reused-object-reject-stale-pager-reply" => {
+            let mut pc = PageCacheRuntime::try_new(16, 4, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            pc.register_zone(1, 8, 8, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let mgen1 = pc
+                .register_mount(7, 8, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let v1 = pc
+                .create_vmo(
+                    VmoKind::PagerBacked {
+                        mount_id: 7,
+                        mount_gen: mgen1,
+                        inode_id: 99,
+                    },
+                    99,
+                    2,
+                    1,
+                    1,
+                    false,
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let obj_gen1 = pc.vmo(v1).map_err(|e| format!("{e:?}"))?.object_gen;
+            let FaultAction::IssuePagerIpc(req_old) = pc
+                .begin_page_fault(v1, 0, 1001, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?
+            else {
+                return Err("expected IssuePagerIpc".into());
+            };
+            // Remount mount 7 (bumping mount_gen) and reuse the SAME object number 99!
+            let mgen2 = pc.remount(7).map_err(|e| format!("{e:?}"))?;
+            let v2 = pc
+                .create_vmo(
+                    VmoKind::PagerBacked {
+                        mount_id: 7,
+                        mount_gen: mgen2,
+                        inode_id: 99,
+                    },
+                    99,
+                    2,
+                    1,
+                    1,
+                    false,
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let FaultAction::IssuePagerIpc(req_new) = pc
+                .begin_page_fault(v2, 0, 1002, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?
+            else {
+                return Err("expected second IssuePagerIpc".into());
+            };
+            // Deliver stale pager reply for old mount/object generation to BOTH req_old AND req_new!
+            let stale_bytes = [0xDE; CACHE_PAGE_BYTES];
+            if pc.deliver_pager_fill(req_old, 99, obj_gen1, mgen1, stale_bytes)
+                != Err(CacheError::StalePagerGeneration)
+                || pc.deliver_pager_fill(req_new, 99, obj_gen1, mgen1, stale_bytes)
+                    != Err(CacheError::StalePagerGeneration)
+            {
+                return Err("stale pager reply was not rejected before mapping".into());
+            }
+            // Fresh request on v2 can now be filled ONLY with exact current (object_id, obj_gen2, mgen2)!
+            let FaultAction::IssuePagerIpc(req_fresh) = pc
+                .begin_page_fault(v2, 0, 1003, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?
+            else {
+                return Err("expected fresh IssuePagerIpc".into());
+            };
+            let obj_gen2 = pc.vmo(v2).map_err(|e| format!("{e:?}"))?.object_gen;
+            let good_bytes = [0x42; CACHE_PAGE_BYTES];
+            pc.deliver_pager_fill(req_fresh, 99, obj_gen2, mgen2, good_bytes)
+                .map_err(|e| format!("{e:?}"))?;
+            let h2 = pc
+                .open_handle(v2, false, false, false, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let (_, got) = pc.read_via_handle(h2, 0).map_err(|e| format!("{e:?}"))?;
+            if got != good_bytes {
+                return Err("fresh page contents mismatch".into());
+            }
+            pc.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-unu8\",\"case\":\"{case_id}\",\"stale_rejected\":true,\"mount_gen\":{mgen2},\"fresh_ok\":true}}"
+            );
+            Ok(())
+        }
+        "fos-5njt-coalesce-faults-cancel-waiter-no-lock-over-ipc" => {
+            let mut pc = PageCacheRuntime::try_new(16, 4, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            pc.register_zone(1, 8, 8, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let mgen = pc
+                .register_mount(1, 8, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let vmo = pc
+                .create_vmo(
+                    VmoKind::PagerBacked {
+                        mount_id: 1,
+                        mount_gen: mgen,
+                        inode_id: 50,
+                    },
+                    50,
+                    2,
+                    1,
+                    1,
+                    false,
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let ogen = pc.vmo(vmo).map_err(|e| format!("{e:?}"))?.object_gen;
+            // Two concurrent waiters fault on the SAME missing page -> coalesced into ONE pager IPC!
+            let FaultAction::IssuePagerIpc(req1) = pc
+                .begin_page_fault(vmo, 0, 10, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?
+            else {
+                return Err("first fault did not issue pager IPC".into());
+            };
+            let FaultAction::Coalesced(req2) = pc
+                .begin_page_fault(vmo, 0, 20, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?
+            else {
+                return Err("second fault did not coalesce".into());
+            };
+            if req1 != req2 || pc.pager_ipc_issued() != 1 || pc.max_lock_depth_across_ipc() != 0 {
+                return Err("fault coalescing or lock-free IPC invariant violated".into());
+            }
+            // Cancel waiter 10 -> surviving waiter 20 STILL completes cleanly when pager replies!
+            pc.cancel_fault_waiter(10).map_err(|e| format!("{e:?}"))?;
+            let payload = [0x77; CACHE_PAGE_BYTES];
+            let fid = pc
+                .deliver_pager_fill(req1, 50, ogen, mgen, payload)
+                .map_err(|e| format!("{e:?}"))?;
+            if pc.waiter_state(10).map_err(|e| format!("{e:?}"))? != WaiterState::Cancelled
+                || pc.waiter_state(20).map_err(|e| format!("{e:?}"))? != WaiterState::Completed(fid)
+            {
+                return Err("waiter cancellation broke surviving waiter".into());
+            }
+            pc.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-5njt\",\"case\":\"{case_id}\",\"pager_ipcs\":1,\"max_lock_depth_across_ipc\":0,\"surviving_waiter_ok\":true}}"
+            );
+            Ok(())
+        }
+        "fos-zr6d-shared-mapping-and-descriptor-single-cache-frame" => {
+            let mut pc = PageCacheRuntime::try_new(16, 4, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            pc.register_zone(1, 8, 8, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let mgen = pc
+                .register_mount(1, 8, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let vmo = pc
+                .create_vmo(
+                    VmoKind::PagerBacked {
+                        mount_id: 1,
+                        mount_gen: mgen,
+                        inode_id: 60,
+                    },
+                    60,
+                    2,
+                    1,
+                    1,
+                    false,
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let shared_map = pc
+                .open_handle(vmo, true, true, false, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let fd_reader = pc
+                .open_handle(vmo, false, false, false, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            pc.write_via_handle(shared_map, 0, 0, b"VERSION-ONE", &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            // Fork a private COW copy BEFORE second write -> private COW keeps VERSION-ONE!
+            let cow = pc
+                .fork_private_cow(vmo, 0, 1, 1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let cow_h = pc
+                .open_handle(cow, false, false, false, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+
+            // Modify shared mapping -> descriptor reader observes exact SAME frame_id & VERSION-TWO!
+            pc.write_via_handle(shared_map, 0, 0, b"VERSION-TWO", &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let (f_map, b_map) = pc
+                .read_via_handle(shared_map, 0)
+                .map_err(|e| format!("{e:?}"))?;
+            let (f_fd, b_fd) = pc
+                .read_via_handle(fd_reader, 0)
+                .map_err(|e| format!("{e:?}"))?;
+            let (f_cow, b_cow) = pc.read_via_handle(cow_h, 0).map_err(|e| format!("{e:?}"))?;
+            if f_map != f_fd
+                || &b_fd[..11] != b"VERSION-TWO"
+                || b_map != b_fd
+                || f_cow == f_map
+                || &b_cow[..11] != b"VERSION-ONE"
+            {
+                return Err("page cache coherence or COW isolation violated".into());
+            }
+            pc.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-zr6d\",\"case\":\"{case_id}\",\"single_frame_id\":{f_map},\"coherent\":true,\"cow_isolated\":true}}"
+            );
+            Ok(())
+        }
+        "fos-a5k7-redirty-during-stalled-writeback-preserves-successor" => {
+            let mut pc = PageCacheRuntime::try_new(16, 4, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            pc.register_zone(1, 8, 8, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let mgen = pc
+                .register_mount(1, 8, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let vmo = pc
+                .create_vmo(
+                    VmoKind::PagerBacked {
+                        mount_id: 1,
+                        mount_gen: mgen,
+                        inode_id: 70,
+                    },
+                    70,
+                    2,
+                    1,
+                    1,
+                    false,
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let h = pc
+                .open_handle(vmo, true, true, false, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            pc.write_via_handle(h, 0, 0, b"GEN-1-BYTES", &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let wb1 = pc
+                .begin_writeback(vmo, 0, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            // Redirty SAME page while wb1 is stalled in flight!
+            pc.write_via_handle(h, 0, 0, b"GEN-2-BYTES", &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            // Frozen image inside wb1 MUST still be GEN-1-BYTES!
+            if &pc.writeback(wb1).map_err(|e| format!("{e:?}"))?.frozen_bytes[..11] != b"GEN-1-BYTES"
+            {
+                return Err("frozen writeback image mutated on redirty".into());
+            }
+            // Completing old wb1 MUST NOT clear dirty state of GEN-2!
+            let out1 = pc.complete_writeback(wb1, true).map_err(|e| format!("{e:?}"))?;
+            let (fid, cur_bytes) = pc.read_via_handle(h, 0).map_err(|e| format!("{e:?}"))?;
+            let f_after_wb1 = pc.frame(fid).map_err(|e| format!("{e:?}"))?;
+            if out1 != WritebackOutcome::RedirtiedPreserved
+                || !f_after_wb1.dirty
+                || f_after_wb1.dirty_gen != 2
+                || &cur_bytes[..11] != b"GEN-2-BYTES"
+            {
+                return Err("old writeback ACK cleared second dirty generation".into());
+            }
+            // Second writeback covering GEN-2 cleanly discharges dirty state!
+            let wb2 = pc
+                .begin_writeback(vmo, 0, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let out2 = pc.complete_writeback(wb2, true).map_err(|e| format!("{e:?}"))?;
+            if out2 != WritebackOutcome::Cleaned || pc.frame(fid).map_err(|e| format!("{e:?}"))?.dirty
+            {
+                return Err("second writeback failed to clean GEN-2".into());
+            }
+            pc.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-a5k7\",\"case\":\"{case_id}\",\"frozen_stable\":true,\"redirty_preserved\":true,\"second_wb_cleaned\":true}}"
+            );
+            Ok(())
+        }
+        "fos-ivw8-out-of-order-writeback-withholds-sync-until-prefix" => {
+            let mut pc = PageCacheRuntime::try_new(16, 4, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            pc.register_zone(1, 8, 8, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let mgen = pc
+                .register_mount(1, 8, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let vmo = pc
+                .create_vmo(
+                    VmoKind::PagerBacked {
+                        mount_id: 1,
+                        mount_gen: mgen,
+                        inode_id: 80,
+                    },
+                    80,
+                    4,
+                    1,
+                    1,
+                    false,
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let h = pc
+                .open_handle(vmo, true, false, false, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let ep1 = pc
+                .write_via_handle(h, 0, 0, b"FIRST-WRITE", &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let ep2 = pc
+                .write_via_handle(h, 1, 0, b"SECOND-WRITE", &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let wb_first = pc
+                .begin_writeback(vmo, 0, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let wb_second = pc
+                .begin_writeback(vmo, 1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+
+            // Complete LATER write (ep2) BEFORE predecessor (ep1) -> durable_epoch MUST stay 0!
+            pc.complete_writeback(wb_second, true)
+                .map_err(|e| format!("{e:?}"))?;
+            if pc.vmo(vmo).map_err(|e| format!("{e:?}"))?.durable_epoch != 0
+                || pc.sync_via_handle(h, ep2) != Err(CacheError::PrefixNotYetDurable)
+            {
+                return Err("sync succeeded before predecessor write became durable".into());
+            }
+            // Now complete predecessor (ep1) -> durable_epoch jumps atomically to ep2!
+            pc.complete_writeback(wb_first, true)
+                .map_err(|e| format!("{e:?}"))?;
+            let synced = pc.sync_via_handle(h, ep2).map_err(|e| format!("{e:?}"))?;
+            if ep1 != 1 || ep2 != 2 || synced != 2 {
+                return Err("contiguous durable prefix did not advance after predecessor".into());
+            }
+            pc.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-ivw8\",\"case\":\"{case_id}\",\"out_of_order_withheld\":true,\"durable_epoch\":{synced}}}"
+            );
+            Ok(())
+        }
+        "fos-ejlt-truncate-revoke-pinned-frame-fenced-no-reuse" => {
+            let mut pc = PageCacheRuntime::try_new(8, 2, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            pc.register_zone(1, 8, 8, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let mgen = pc
+                .register_mount(1, 8, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let vmo = pc
+                .create_vmo(
+                    VmoKind::PagerBacked {
+                        mount_id: 1,
+                        mount_gen: mgen,
+                        inode_id: 90,
+                    },
+                    90,
+                    2,
+                    1,
+                    1,
+                    true, // NO_DUMP -> must scrub on final release!
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let h = pc
+                .open_handle(vmo, true, true, false, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            pc.write_via_handle(h, 1, 0, b"PINNED-SENSITIVE", &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let pinned_fid = pc.pin_frame(vmo, 1).map_err(|e| format!("{e:?}"))?;
+
+            // Truncate past page 1 AND revoke while frame is still pinned!
+            let q1 = pc.truncate_via_handle(h, 1).map_err(|e| format!("{e:?}"))?;
+            let _ = pc.revoke_vmo(vmo).map_err(|e| format!("{e:?}"))?;
+            if q1 != 1
+                || pc.read_via_handle(h, 1) != Err(CacheError::AccessFenced)
+                || pc.frame(pinned_fid).map_err(|e| format!("{e:?}"))?.lifecycle
+                    != FrameLifecycle::QuarantinedPinned
+                || pc.free_frame_count() != 7
+            {
+                return Err("pinned truncated frame was not fenced and quarantined".into());
+            }
+            // Even under reclaim pressure, pinned quarantined frame MUST NOT be reused!
+            let _ = pc.reclaim_under_pressure_zero_alloc(8, &mut AllocBudget::fail_on(1));
+            if pc.frame(pinned_fid).map_err(|e| format!("{e:?}"))?.lifecycle
+                != FrameLifecycle::QuarantinedPinned
+            {
+                return Err("quarantined pinned frame was reused before unpin".into());
+            }
+            // Once final pin retires, frame is scrubbed and returned to free list!
+            let freed = pc.unpin_frame(pinned_fid).map_err(|e| format!("{e:?}"))?;
+            if !freed
+                || pc.free_frame_count() != 8
+                || pc.scrubbed_frames() != 1
+                || pc.frame(pinned_fid).map_err(|e| format!("{e:?}"))?.lifecycle
+                    != FrameLifecycle::Free
+            {
+                return Err("unpinned quarantined frame was not scrubbed and freed".into());
+            }
+            pc.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-ejlt\",\"case\":\"{case_id}\",\"quarantined\":true,\"scrubbed\":true,\"free_restored\":8}}"
+            );
+            Ok(())
+        }
+        "fos-fu4x-dirty-ram-saturation-zero-alloc-reclaim-preserves-sealed" => {
+            // 6 total frames: 1 SealedAnonymous frame + 5 dirty PagerBacked frames -> 0 free frames!
+            let mut pc = PageCacheRuntime::try_new(6, 4, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            pc.register_zone(1, 6, 6, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let mgen = pc
+                .register_mount(1, 6, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let sealed_vmo = pc
+                .create_vmo(VmoKind::Anonymous, 500, 1, 1, 1, false, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let sh = pc
+                .open_handle(sealed_vmo, true, false, false, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            pc.write_via_handle(sh, 0, 0, b"PRESERVE-SEALED-ANON", &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            pc.seal_anonymous(sealed_vmo)
+                .map_err(|e| format!("{e:?}"))?;
+
+            let file_vmo = pc
+                .create_vmo(
+                    VmoKind::PagerBacked {
+                        mount_id: 1,
+                        mount_gen: mgen,
+                        inode_id: 501,
+                    },
+                    501,
+                    5,
+                    1,
+                    1,
+                    false,
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let fh = pc
+                .open_handle(file_vmo, true, false, false, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            for p in 0..5u64 {
+                pc.write_via_handle(fh, p, 0, &[0xA0 + p as u8; 8], &mut alloc)
+                    .map_err(|e| format!("{e:?}"))?;
+            }
+            if pc.free_frame_count() != 0 {
+                return Err("expected 0 free frames at saturation".into());
+            }
+            // Deny ALL heap allocations (`AllocBudget::fail_on(1)`) and drain dirty RAM via preallocated reserve!
+            let mut zero_budget = AllocBudget::fail_on(1);
+            let rep = pc
+                .reclaim_under_pressure_zero_alloc(5, &mut zero_budget)
+                .map_err(|e| format!("{e:?}"))?;
+            // Verify SealedAnonymous frame STILL intact & 5 dirty frames reclaimed with 0 heap allocations!
+            let ro_sealed = pc
+                .open_handle(sealed_vmo, false, false, true, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let (_, sealed_bytes) = pc
+                .read_via_handle(ro_sealed, 0)
+                .map_err(|e| format!("{e:?}"))?;
+            if rep.frames_reclaimed != 5
+                || rep.heap_alloc_bytes != 0
+                || rep.sealed_anon_preserved != 1
+                || pc.free_frame_count() != 5
+                || &sealed_bytes[..20] != b"PRESERVE-SEALED-ANON"
+            {
+                return Err(format!("zero-alloc saturation reclaim failed: {rep:?}"));
+            }
+            // Attempting to reclaim the last (SealedAnonymous) frame MUST refuse with NoEvictableFrames!
+            if pc.reclaim_under_pressure_zero_alloc(6, &mut zero_budget)
+                != Err(CacheError::NoEvictableFrames)
+            {
+                return Err("reclaim evicted SealedAnonymous frame".into());
+            }
+            pc.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-fu4x\",\"case\":\"{case_id}\",\"frames_reclaimed\":{},\"heap_alloc_bytes\":0,\"sealed_anon_preserved\":1}}",
+                rep.frames_reclaimed
+            );
+            Ok(())
+        }
+        other => Err(format!("unknown nuc09 case `{other}`")),
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     let res = match args.get(1).map(String::as_str) {
@@ -4201,8 +4717,12 @@ fn main() -> ExitCode {
             Some(c) => cmd_sec04(c),
             None => Err("usage: fos-nucleus-region sec04 <case>".into()),
         },
+        Some("nuc09") => match args.get(2).map(String::as_str) {
+            Some(c) => cmd_nuc09(c),
+            None => Err("usage: fos-nucleus-region nuc09 <case>".into()),
+        },
         _ => Err(
-            "usage: fos-nucleus-region <hand-worked|scenario|permit-matrix|nuc13|nuc07|nuc08|nuc17|nuc11|nuc20|nuc12|sec02|sto02|nuc19|nuc16|sec04>"
+            "usage: fos-nucleus-region <hand-worked|scenario|permit-matrix|nuc13|nuc07|nuc08|nuc17|nuc11|nuc20|nuc12|sec02|sto02|nuc19|nuc16|sec04|nuc09>"
                 .into(),
         ),
     };

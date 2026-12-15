@@ -2187,4 +2187,84 @@ fn verify_sec04_unit_suite() {
         Err(LabelError::EndorsementScopeDenied)
     );
     eng.verify_invariants().unwrap();
+
+    // NUC.09 G1 (`fos-hs0yo`): sticky writeback error reported to EVERY live holder, Physical
+    // executable denial, SealedFileSnapshot isolation after parent overwrite, and per-zone dirty
+    // quota enforcement across repeated child open/dirty/close cycles!
+    verify_nuc09_unit_suite();
+}
+
+fn verify_nuc09_unit_suite() {
+    use fos_nucleus_region::page_cache::{
+        CacheError, PageCacheRuntime, VmoKind, WritebackOutcome,
+    };
+    let mut alloc = AllocBudget::unlimited();
+    let mut pc = PageCacheRuntime::try_new(16, 4, &mut alloc).unwrap();
+    pc.register_zone(1, 16, 3, &mut alloc).unwrap();
+    let mgen = pc.register_mount(1, 16, &mut alloc).unwrap();
+
+    // 1. Physical VMO cannot be mapped executable; unsealed Anonymous cannot be mapped executable!
+    let phys = pc
+        .create_vmo(VmoKind::Physical { device_grant: 9 }, 1, 1, 1, 1, false, &mut alloc)
+        .unwrap();
+    assert_eq!(
+        pc.open_handle(phys, false, true, true, &mut alloc),
+        Err(CacheError::PhysicalExecutableDenied)
+    );
+    let anon = pc
+        .create_vmo(VmoKind::Anonymous, 2, 1, 1, 1, false, &mut alloc)
+        .unwrap();
+    assert_eq!(
+        pc.open_handle(anon, false, true, true, &mut alloc),
+        Err(CacheError::ExecutableRequiresSealed)
+    );
+
+    // 2. Sticky writeback error (`FOS-INV-31`): dirty bit NEVER discarded on I/O failure AND EVERY
+    //    live holder observes StickyWritebackError independently!
+    let file = pc
+        .create_vmo(
+            VmoKind::PagerBacked {
+                mount_id: 1,
+                mount_gen: mgen,
+                inode_id: 10,
+            },
+            10,
+            4,
+            1,
+            1,
+            true,
+            &mut alloc,
+        )
+        .unwrap();
+    let h1 = pc.open_handle(file, true, false, false, &mut alloc).unwrap();
+    let h2 = pc.open_handle(file, false, false, false, &mut alloc).unwrap();
+    let ep1 = pc.write_via_handle(h1, 0, 0, b"ORIG-SNAP", &mut alloc).unwrap();
+    // Take SealedFileSnapshot (inherits NO_DUMP=true & keeps ORIG-SNAP independent of overwrites!)
+    let snap = pc.seal_file_snapshot(file, 1, 1, &mut alloc).unwrap();
+    assert!(pc.vmo(snap).unwrap().no_dump);
+    let snap_h = pc.open_handle(snap, false, false, false, &mut alloc).unwrap();
+
+    // Fail writeback -> dirty bit retained, BOTH h1 and h2 observe StickyWritebackError!
+    let wb_fail = pc.begin_writeback(file, 0, &mut alloc).unwrap();
+    assert_eq!(
+        pc.complete_writeback(wb_fail, false),
+        Ok(WritebackOutcome::IoErrorSticky)
+    );
+    let (fid, _) = pc.read_via_handle(h1, 0).unwrap();
+    assert!(pc.frame(fid).unwrap().dirty);
+    assert_eq!(pc.sync_via_handle(h1, ep1), Err(CacheError::StickyWritebackError));
+    assert_eq!(pc.sync_via_handle(h2, ep1), Err(CacheError::StickyWritebackError));
+    // Overwrite parent file -> snapshot STILL reads exact ORIG-SNAP!
+    let _ = pc.write_via_handle(h1, 0, 0, b"OVERWRITTEN", &mut alloc).unwrap();
+    let (_, snap_bytes) = pc.read_via_handle(snap_h, 0).unwrap();
+    assert_eq!(&snap_bytes[..9], b"ORIG-SNAP");
+
+    // 3. Zone dirty quota (limit=3; 2 dirty pages currently charged: file page 0 + snap page 0):
+    //    3rd dirty page succeeds, 4th MUST fail with DirtyQuotaExceeded!
+    let _ = pc.write_via_handle(h1, 1, 0, b"DIRTY-3", &mut alloc).unwrap();
+    assert_eq!(
+        pc.write_via_handle(h1, 2, 0, b"OVER-QUOTA", &mut alloc),
+        Err(CacheError::DirtyQuotaExceeded)
+    );
+    pc.verify_invariants().unwrap();
 }

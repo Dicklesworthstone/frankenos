@@ -73,3 +73,34 @@ This specification fixes the `FRM.04` physical frame allocator and fallible kern
 
 * **`OQ-MM-01` (default, owner: kernel):** Whether 16 KiB granule builds (`FRM.15`) add a `4096`-byte slab class in addition to `16..=2048` bytes. Default for `G1` (`4 KiB` granule): size classes `16, 32, 64, 128, 256, 512, 1024, 2048` bytes, with `> 2048` bytes served directly by whole frames.
 * **`OQ-MM-02` (default, owner: kernel):** Per-CPU magazine batch size (`16` objects default for `G1`; tunable later under adaptive decision contract C7 with fixed `16` as deterministic fallback).
+
+---
+
+## NUC.09 — Memory objects, pager protocol and single page cache
+
+### Scope
+
+Fixes the `NUC.09 G1` contract (`fos-hs0yo`: `fos-4izm`, `fos-unu8`, `fos-5njt`, `fos-zr6d`, `fos-a5k7`, `fos-ivw8`, `fos-ejlt`, `fos-fu4x`, `fos-hpjh`) under [the plan](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md) §§9.2, 9.7, 9.8, 9.9 and 9.10, `DEC-12`, `FOS-INV-16`, and `FOS-INV-31`.
+
+* **Owner:** Kernel Nucleus (`fos-nucleus-region::page_cache`), strictly `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, zero external crates.
+* **Supported G1 increment:** Typed memory objects (`Anonymous`, `PagerBacked`, `Physical`, `SealedDepot`, `SealedFileSnapshot`, `SealedAnonymous`) with monotone `NO_DUMP` and preserved creator `home_zone` attribution (`fos-4izm`); generation-bound pager faults `(object_id, object_gen, mount_gen)` rejecting stale remount replies (`fos-unu8`); fault coalescing without holding cache locks over pager IPC plus single-waiter cancellation (`fos-5njt`); single coherent page cache uniting shared mappings and descriptor reads with distinct private COW and snapshot versions (`fos-zr6d`); stable frozen writeback images that preserve concurrent redirties and propagate sticky writeback errors to every holder (`fos-a5k7`); contiguous prefix durability `staged >= visible >= durable` (`fos-ivw8`); truncate/revocation access fencing with pinned-frame quarantine until all references retire (`fos-ejlt`); and preallocated zero-allocation S3-FIFO + reserved-writeback reclaim under dirty-RAM saturation without ever evicting `SealedAnonymous` frames (`fos-fu4x`).
+* **Exclusions:** G4 swap/compression (`STO.13`), adaptive reclaim/readahead tuning (`NUC.15` G2), and multi-node NUMA migration.
+
+### Invariants (`NUC.09`)
+
+| ID | Enforcement site | Independent check |
+|---|---|---|
+| `FOS-INV-16` | Single `CacheFrame` per `(vmo_id, page_index)` shared across `read` and coherent mappings; private COW and `SealedFileSnapshot` retain distinct frames; `durable_epoch` advances only across contiguous durable write prefixes (`staged >= visible >= durable`). | `PageCacheRuntime::verify_invariants()` + `fos-zr6d` / `fos-ivw8` lab controls. |
+| `FOS-INV-31` | Failed writeback keeps `dirty = true` and bumps `sticky_error_epoch` until reported to every live holder; redirty during stalled writeback (`dirty_gen > frozen_dirty_gen`) prevents old ACK from clearing dirty debt; `SealedAnonymous` and unbacked `SealedFileSnapshot` frames are never discarded clean or evicted. | Dirty-page census in `verify_invariants()` + `fos-a5k7` / `fos-4izm` / `fos-fu4x` controls. |
+
+### Failure, cancellation and zero-allocation rules (`NUC.09`)
+
+* **Sealed immutability:** Writes and truncates through any sealed VMO or alias (including handles created prior to sealing) return `CacheError::SealedImmutable` while preserving exact bytes and `home_zone` charge.
+* **Stale pager reply:** A reply whose `(object_id, object_gen, mount_gen)` disagrees with the live VMO or pending request returns `CacheError::StalePagerGeneration` without publishing any frame.
+* **Fault waiter cancellation:** Cancelling one waiter on a coalesced page fault leaves surviving waiters intact and never holds any cache lock across pager IPC.
+* **Truncate/revocation quarantine:** Truncated or revoked frames with `pin_count > 0` enter `QuarantinedPinned`, fail all new accesses with `CacheError::AccessFenced`, and cannot be reused until `pin_count` drops to zero (scrubbing `no_dump` frames before returning to the free list).
+* **Dirty-RAM saturation (§9.10):** Emergency reclaim executes solely over preallocated reserve writeback slots and preallocated S3-FIFO / free-frame storage with zero heap allocations (`AllocBudget::new(0)`), respecting per-zone dirty quotas and preserving `SealedAnonymous` frames.
+
+### Lab scenarios (`fos-hpjh`)
+
+Joined by `scripts/test_nuc09_e2e.py` (clean-fixture double-run deterministic replay) covering all eight frozen rows: `fos-4izm`, `fos-unu8`, `fos-5njt`, `fos-zr6d`, `fos-a5k7`, `fos-ivw8`, `fos-ejlt`, and `fos-fu4x`.
