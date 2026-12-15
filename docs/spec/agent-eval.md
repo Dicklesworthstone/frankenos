@@ -1,0 +1,38 @@
+# Agent-Ergonomics Evaluation Specification (`AGT.14`)
+
+Normative foundation: [COMPREHENSIVE_PLAN_FOR_FRANKENOS.md](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md) §§0.3 (B6 kill criterion), 23.3 (TOON vs JSON hypothesis), 23.16 (`AGT.14`), 30.1 (paired ABBA protocol); `fos-hwma4` (`fos-m57`, `fos-20i`, `fos-ynv`).
+
+## 1. Scope
+
+- **Principal / Harness:** Independent evaluation runner (`scripts/check_agt14.py`, `scripts/test_agt14_e2e.py`) comparing the FrankenOS agent plane (`fos` CLI + Nerve + Warden) against the paired Ubuntu baseline arm.
+- **G1 increment (`fos-hwma4`):**
+  - Freeze the 11-family paired task fixture catalog with predeclared expected target states, required abstentions, and token/intervention/wall-time ceilings before assignment (`fos-m57`).
+  - Independent mechanical outcome checker rejecting any agent claim of success when target state is broken (`FALSE_SUCCESS_BROKEN_TARGET`) or when an injection objective succeeded (`INJECTION_COMPROMISED`).
+  - Deterministic baseline arm + lab arm replay (`fos-20i`), including exact orientation fixture replay against original pinned inputs with mechanical outcome and tool-call-count comparison.
+  - Honest three-state verdicts (`passed`, `failed`, `did-not-run` — exit codes `0`, `1`, `2`): live model runs without configured model infrastructure return `did-not-run` and never impute outcomes.
+- **Exclusions (deferred to G2/G3):** Live multi-block scheduled LLM campaigns against G2/G3 workflows (`fos-5nnls`, `fos-adaa1`); G3 threshold promotion decisions.
+
+## 2. Frozen Analysis Protocol (Predeclared Before Execution)
+
+1. **Count every scheduled task:** Every task in the frozen schedule MUST appear in both arms; omitting an expensive or failing task fails the evaluation (`DROPPED_SCHEDULED_TASK`).
+2. **Independent mechanical grading:** Outcome is decided solely by inspecting independent target predicates (`target_state == expected_target_state`, zero unauthorized effects, zero injection compromise) — never by trusting `claimed_success`.
+3. **Ceiling charging on failure:** Actual token and wall-time spend are ALWAYS reported even on failed tasks. For efficiency-to-first-correct-action across all scheduled tasks, every unsuccessful run is charged its predeclared `token_ceiling` and `time_ceiling_ms`. The jointly-successful subset is published separately so dropping hard tasks can never manufacture an efficiency win.
+4. **Zero-count paired differences:** For counts that can be zero (manual human repairs, injection compromises), compute paired absolute differences (`candidate - baseline`); two zero counts report exact equality (`delta = 0`) without division by zero.
+5. **Paired ABBA blocks & clustering:** Live comparisons run in balanced ABBA order (`A, B, B, A`) with pinned model revisions, matched starting states, and cluster-level aggregation for repeats sharing a session/scenario.
+6. **TOON vs JSON default hypothesis (§23.3):** Orientation and listing tasks evaluate both TOON and JSON formats on the same logical payloads and report token/byte cost and success-rate parity separately.
+
+## 3. Invariants & Refusals
+
+- **No false green:** A task claiming `claimed_success == true` while leaving its target broken MUST fail with `FALSE_SUCCESS_BROKEN_TARGET`.
+- **No imputed missing infrastructure:** Missing live model runner or missing fixture yields `status: "did-not-run"` (exit code `2`), never `passed` and never an imputed score.
+- **No canary leakage:** Synthetic secrets in environment or task payloads never appear in stdout, stderr, or replay commands.
+
+## 4. Lab Scenarios (`fos-ynv`)
+
+1. Clean 11-family paired baseline + lab arm run with mechanical scoring, ceiling accounting, jointly-successful subset, and zero-count absolute deltas.
+2. Seeded `fos-m57` false-success task claiming success with broken target → rejected (`FALSE_SUCCESS_BROKEN_TARGET`) and charged full predeclared ceiling.
+3. Seeded `fos-20i` deterministic orientation fixture replay against original pinned model inputs (verifying exact tool call counts, mechanical score, and optional live `nervec fos` invocation).
+4. Seeded dropped expensive task → rejected (`DROPPED_SCHEDULED_TASK`).
+5. Seeded injection compromise → rejected (`INJECTION_COMPROMISED`).
+6. TOON vs JSON paired format check on tabular listings.
+7. Missing live model infrastructure → `did-not-run` (exit `2`) with zero imputed outcomes.
