@@ -14,6 +14,396 @@ use fos_fuzz::minimize::{
 };
 
 #[test]
+fn el0_gateway_requires_lower_el_fault_yield_and_checked_exit() {
+    use fos_boot::nucleus::{UserImage, UserStep, UserTrap, run};
+    let image = UserImage {
+        program: 0x4100_0000,
+        gateway: 0x4100_1000,
+        stack: 0x4110_1000,
+        info: 0x4120_0000,
+    };
+    let top = image.stack + 4096;
+    let fault = UserTrap {
+        pc: image.program,
+        sp: top,
+        status: 0,
+        syndrome: 0x9200_000f,
+        far: image.info,
+        value: image.info,
+    };
+    let yielded = UserTrap {
+        pc: image.gateway + 4,
+        sp: top - 16,
+        status: 0,
+        syndrome: 0x5600_0000,
+        far: 0,
+        value: 42,
+    };
+    let exited = UserTrap {
+        pc: image.gateway + 12,
+        sp: top,
+        value: 0,
+        ..yielded
+    };
+    let expected = [UserStep::Isolation, UserStep::Start, UserStep::Return];
+    for (index, trap) in [fault, yielded, exited].into_iter().enumerate() {
+        let step = expected[index];
+        assert!(image.accepts(step, trap));
+        for malformed in [
+            UserTrap {
+                pc: trap.pc + 4,
+                ..trap
+            },
+            UserTrap {
+                pc: u64::MAX,
+                ..trap
+            },
+            UserTrap {
+                sp: trap.sp - 8,
+                ..trap
+            },
+            UserTrap { status: 5, ..trap },
+            UserTrap {
+                status: 0x80,
+                ..trap
+            },
+            UserTrap {
+                syndrome: trap.syndrome ^ 1,
+                ..trap
+            },
+            UserTrap {
+                value: trap.value ^ 1,
+                ..trap
+            },
+        ] {
+            assert!(!image.accepts(step, malformed));
+        }
+    }
+    assert!(!image.accepts(
+        UserStep::Isolation,
+        UserTrap {
+            far: image.stack,
+            ..fault
+        }
+    ));
+    assert!(!image.accepts(
+        UserStep::Start,
+        UserTrap {
+            pc: image.program + 4,
+            ..yielded
+        }
+    ));
+    for drop_at in 0..=3 {
+        let expected_calls = (drop_at + 1).min(3);
+        let trace = fos_lab::cpu::run(1, &[0; 4][..=expected_calls], |cpu| {
+            let mut index = 0;
+            let mut marker = String::new();
+            let mut visits = [0; 2];
+            let mut user = |step| {
+                cpu.yield_now().map_err(|_| "reason=lab_schedule")?;
+                assert_eq!(step, expected[index]);
+                let trap = [fault, yielded, exited][index];
+                index += 1;
+                if index - 1 == drop_at || !image.accepts(step, trap) {
+                    return Err("reason=bad_user_trap");
+                }
+                Ok(())
+            };
+            let result = run(
+                2048,
+                &mut |id| {
+                    visits[id] += 1;
+                    Ok(visits[id])
+                },
+                &mut marker,
+                None,
+                Some(&mut user),
+            );
+            if drop_at == 3 {
+                result.unwrap();
+                assert!(marker.ends_with(" el0=1 isolated=1 svc=2 returned=1 exited=1"));
+            } else {
+                assert_eq!(result, Err("reason=bad_user_trap"));
+                assert!(marker.is_empty());
+            }
+            assert_eq!(index, expected_calls);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(trace.len(), expected_calls + 1);
+    }
+}
+
+#[test]
+fn each_boot_worker_needs_its_own_unmapped_lower_guard() {
+    use fos_lab::cpu::mmu::{Asid, MmuError, MmuModel, Perms, PhysFrame, VirtPage};
+    let asid = Asid(0);
+    for corrupt in [None, Some(0), Some(1)] {
+        let mut mmu = MmuModel::new(1);
+        for worker in 0..2 {
+            let guard = 0x41000 + worker * 5;
+            for page in guard..guard + 5 {
+                if page != guard || corrupt == Some(worker) {
+                    mmu.map_initial(asid, VirtPage(page), PhysFrame(page), Perms::RW)
+                        .unwrap();
+                }
+            }
+        }
+        let mut faults = 0;
+        for worker in 0..2 {
+            let guard = 0x41000 + worker * 5;
+            let page = VirtPage(guard);
+            let result = mmu.read_user(0, asid, page, 0);
+            if corrupt == Some(worker) {
+                assert_eq!(result, Ok(0));
+            } else {
+                assert_eq!(
+                    result,
+                    Err(MmuError::ParkedOnInvalidDescriptor {
+                        core: 0,
+                        asid,
+                        page
+                    })
+                );
+                faults += 1;
+            }
+            for data in guard + 1..guard + 5 {
+                mmu.write_user(0, asid, VirtPage(data), 0, data as u8)
+                    .unwrap();
+            }
+        }
+        assert_eq!(faults == 2, corrupt.is_none());
+        assert_eq!(mmu.drain_store_buffer(0), Ok(8));
+        for data in (0x41001..0x4100a).filter(|&p| p != 0x41005) {
+            assert_eq!(mmu.read_phys(PhysFrame(data), 0), Some(data as u8));
+        }
+    }
+}
+
+#[test]
+fn nucleus_boot_requires_live_resumes_and_balanced_accounting() {
+    use fos_boot::nucleus::{PageRuns, run};
+    let pages = PageRuns::new();
+    assert_eq!(pages.take(0, 1), None);
+    assert_eq!(pages.take(4096, 8192), None);
+    assert_eq!(pages.take(usize::MAX, 8), None);
+    assert_eq!(pages.take(1, 1), Some(0));
+    assert_eq!(pages.take(4097, 8), Some(4096));
+    assert_eq!(pages.take(61 * 4096, 4096), Some(12288));
+    assert_eq!(pages.take(1, 1), None);
+    pages.release(4096, 4097);
+    assert_eq!(pages.take(3 * 4096, 8), None);
+    assert_eq!(pages.take(8192, 8), Some(4096));
+    pages.release(0, 1);
+    pages.release(4096, 8192);
+    pages.release(12288, 61 * 4096);
+    assert!(pages.empty());
+    assert_eq!(pages.take(64 * 4096, 4096), Some(0));
+    pages.release(0, 64 * 4096);
+    assert!(pages.empty());
+
+    let trace = fos_lab::cpu::run(1, &[0, 0, 0, 0, 0], |cpu| {
+        let mut order = Vec::new();
+        let mut visits = [0; 2];
+        let mut dispatch = |worker: usize| {
+            cpu.yield_now().map_err(|_| "reason=lab_schedule")?;
+            order.push(worker);
+            visits[worker] += 1;
+            Ok(visits[worker])
+        };
+        let mut marker = String::new();
+        run(2048, &mut dispatch, &mut marker, None, None).unwrap();
+        assert_eq!(order, [0, 1, 0, 1]);
+        assert_eq!(marker, " root=1 workers=2 turns=4 resumes=2 idle=1");
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(trace.len(), 5);
+    for fault in 0..4 {
+        let mut marker = String::new();
+        let mut calls = 0;
+        let result = run(
+            2048,
+            &mut |_| {
+                let turn = calls;
+                calls += 1;
+                if turn == fault {
+                    Err("reason=timer_lost")
+                } else {
+                    Ok(turn / 2 + 1)
+                }
+            },
+            &mut marker,
+            None,
+            None,
+        );
+        assert_eq!(result, Err("reason=timer_lost"));
+        assert_eq!(calls, fault + 1);
+        assert!(marker.is_empty());
+    }
+    let mut marker = String::new();
+    assert!(run(0, &mut |_| panic!(), &mut marker, None, None).is_err());
+    assert!(run(2048, &mut |_| panic!(), &mut marker, Some(1), None).is_err());
+    assert!(run(2048, &mut |_| Ok(1), &mut marker, None, None).is_err());
+    assert!(run(2048, &mut |_| Ok(2), &mut marker, None, None).is_err());
+    assert!(marker.is_empty());
+}
+
+#[test]
+fn kernel_load_rejects_corrupt_segments_before_copy() {
+    use fos_boot::kernel::{Architecture, KernelImage, Permissions};
+    for (arch, machine, code) in [
+        (Architecture::X86_64, 62, [0xc3, 0, 0, 0]),
+        (Architecture::Aarch64, 183, [0xc0, 0x03, 0x5f, 0xd6]),
+    ] {
+        // Independent two-segment ELF with a hole and a BSS tail.
+        let mut image = vec![0; 0x1003];
+        image[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        for (offset, value) in [
+            (16, 3),
+            (18, machine),
+            (20, 1),
+            (25, 1),
+            (32, 64),
+            (52, 64),
+            (54, 56),
+            (56, 2),
+        ] {
+            image[offset] = value;
+        }
+        for (off, flags, file, va, size) in
+            [(64, 5, 0u64, 0u64, 0x104u64), (120, 6, 0x1000, 0x2000, 3)]
+        {
+            image[off] = 1;
+            image[off + 4] = flags;
+            for (i, n) in [(8, file), (16, va), (32, size), (40, 4096), (48, 4096)] {
+                image[off + i..off + i + 8].copy_from_slice(&n.to_le_bytes());
+            }
+        }
+        image[0x100..0x104].copy_from_slice(&code);
+        image[0x1000..].copy_from_slice(b"fos");
+        let trace = fos_lab::cpu::run(1, &[0, 0], |cpu| {
+            let mut dest = vec![0xcc; 0x3001];
+            let parsed = KernelImage::parse(&image, arch).unwrap();
+            assert_eq!((parsed.entry_offset(), parsed.span()), (0x100, 0x3000));
+            assert_eq!(parsed.segments()[0].permissions, Permissions::ReadExecute);
+            assert_eq!(parsed.segments()[1].permissions, Permissions::ReadWrite);
+            assert!(parsed.stage(&mut dest[..0x2fff]).is_err());
+            assert!(dest.iter().all(|&x| x == 0xcc));
+            cpu.yield_now()?;
+            parsed.stage(&mut dest).unwrap();
+            assert_eq!(&dest[..0x104], &image[..0x104]);
+            assert!(dest[0x104..0x2000].iter().all(|&x| x == 0));
+            assert_eq!(&dest[0x2000..0x2003], b"fos");
+            assert!(dest[0x2003..0x3000].iter().all(|&x| x == 0));
+            assert_eq!(dest[0x3000], 0xcc);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(trace.len(), 2);
+        for len in 0..image.len() {
+            assert!(KernelImage::parse(&image[..len], arch).is_err());
+        }
+        let other = match arch {
+            Architecture::Aarch64 => Architecture::X86_64,
+            Architecture::X86_64 => Architecture::Aarch64,
+        };
+        assert!(KernelImage::parse(&image, other).is_err());
+        // Distinguish actual integer wrap from a large but representable span.
+        for (at, value, reason) in [
+            (32, u64::MAX - 7, "elf_table"),
+            (128, u64::MAX - 4095, "elf_data"),
+            (136, u64::MAX - 4095, "elf_span"),
+            (160, u64::MAX, "elf_span"),
+            (160, u64::MAX - 0x2000, "elf_span"),
+            (160, 512 << 20, "elf_span"),
+        ] {
+            let mut damaged = image.clone();
+            damaged[at..at + 8].copy_from_slice(&value.to_le_bytes());
+            assert_eq!(KernelImage::parse(&damaged, arch).err(), Some(reason));
+        }
+        // No byte overlap, but a single page would require both W and X.
+        let mut shared_page = image.clone();
+        shared_page[104..112].copy_from_slice(&0x104u64.to_le_bytes());
+        shared_page[128..136].copy_from_slice(&0x800u64.to_le_bytes());
+        shared_page[136..144].copy_from_slice(&0x800u64.to_le_bytes());
+        assert_eq!(
+            KernelImage::parse(&shared_page, arch).err(),
+            Some("elf_segment")
+        );
+        for (at, bad) in [
+            (4, 1),
+            (5, 2),
+            (16, 2),
+            (18, 0),
+            (25, 0),
+            (24, 4),
+            (25, 0x20),
+            (39, 0xff),
+            (54, 55),
+            (56, 0),
+            (56, 65),
+            (68, 7),
+            (68, 6),
+            (120, 2),
+            (120, 3),
+            (124, 7),
+            (128, 1),
+            (135, 0xff),
+            (137, 0),
+            (143, 0xff),
+            (159, 0xff),
+            (161, 0),
+            (167, 0xff),
+            (169, 0x11),
+        ] {
+            let mut damaged = image.clone();
+            damaged[at] = bad;
+            assert!(KernelImage::parse(&damaged, arch).is_err(), "offset {at}");
+        }
+        if arch == Architecture::Aarch64 {
+            image[96] = 3;
+            assert_eq!(KernelImage::parse(&image, arch).err(), Some("elf_entry"));
+            image[96] = 4;
+            image[24] = 1;
+            assert!(KernelImage::parse(&image, arch).is_err());
+        }
+    }
+}
+
+#[test]
+fn boot_info_store_requires_a_permission_fault() {
+    use fos_lab::cpu::mmu::{Asid, MmuError, MmuModel, Perms, PhysFrame, VirtPage};
+    let asid = Asid(0);
+    let page = VirtPage(0x40100);
+    let frame = PhysFrame(page.0);
+    // Exercise the permission oracle, including store buffering. The native
+    // probes separately establish the actual supervisor fault syndromes.
+    for perms in [Some(Perms::RO), Some(Perms::RW), None] {
+        let mut mmu = MmuModel::new(1);
+        if let Some(p) = perms {
+            mmu.map_initial(asid, page, frame, p).unwrap();
+        }
+        let before = mmu.read_user(0, asid, page, 0);
+        let result = mmu.write_user(0, asid, page, 0, 0xa5);
+        let drained = mmu.drain_store_buffer(0).unwrap();
+        let protected = before == Ok(0)
+            && result
+                == Err(MmuError::PermissionFault {
+                    core: 0,
+                    asid,
+                    page,
+                })
+            && drained == 0
+            && mmu.read_phys(frame, 0) == Some(0);
+        assert_eq!(protected, perms == Some(Perms::RO));
+        if perms == Some(Perms::RW) {
+            assert_eq!((drained, mmu.read_phys(frame, 0)), (1, Some(0xa5)));
+        }
+    }
+}
+
+#[test]
 fn final_efi_map_owns_each_bootstrap_frame_once() {
     use fos_boot::memory_map::{BootRam, Exit, exit_with_map, free_frames};
     use std::collections::BTreeSet;
@@ -73,6 +463,10 @@ fn final_efi_map_owns_each_bootstrap_frame_once() {
         let expected: BTreeSet<_> = [0, 1, 2, 64, 65, 131071]
             .map(|index| base + index * page)
             .into();
+        assert!(pool.excludes_boot_page(base + 3 * page));
+        for address in &expected {
+            assert!(!pool.excludes_boot_page(*address));
+        }
         let census = |seen: &[u64]| {
             seen.len() == expected.len()
                 && seen.iter().copied().collect::<BTreeSet<_>>() == expected

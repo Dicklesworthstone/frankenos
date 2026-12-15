@@ -8,8 +8,11 @@ version = "0.1.0"
 dependencies = [
  "fos-frame-aarch64",
  "fos-frame-mm",
+ "fos-frame-sync",
  "fos-frame-x86_64",
  "fos-kernel-crypto",
+ "fos-nucleus-region",
+ "fos-nucleus-sched",
 ]
 
 [[package]]
@@ -21,6 +24,10 @@ dependencies = [
 
 [[package]]
 name = "fos-frame-mm"
+version = "0.1.0"
+
+[[package]]
+name = "fos-frame-sync"
 version = "0.1.0"
 
 [[package]]
@@ -48,6 +55,38 @@ version = "0.1.0"
 dependencies = [
  "fos-reference",
  "fos-seam",
+]
+
+[[package]]
+name = "fos-nucleus-collections"
+version = "0.1.0"
+dependencies = [
+ "fos-frame-sync",
+]
+
+[[package]]
+name = "fos-nucleus-object"
+version = "0.1.0"
+dependencies = [
+ "fos-frame-sync",
+ "fos-nucleus-collections",
+]
+
+[[package]]
+name = "fos-nucleus-region"
+version = "0.1.0"
+dependencies = [
+ "fos-frame-sync",
+ "fos-nucleus-collections",
+ "fos-nucleus-object",
+]
+
+[[package]]
+name = "fos-nucleus-sched"
+version = "0.1.0"
+dependencies = [
+ "fos-frame-sync",
+ "fos-nucleus-collections",
 ]
 
 [[package]]
