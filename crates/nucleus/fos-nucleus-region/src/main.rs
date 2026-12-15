@@ -850,6 +850,35 @@ fn cmd_nuc07(case_id: &str) -> Result<(), String> {
             let _ = ipc
                 .cx_exit_finish(server, act2)
                 .map_err(|e| format!("{e:?}"))?;
+
+            // Scenario C: Call-only timeout BEFORE adoption (while queued, both regions open):
+            // later receive + adopt and late reply MUST fail with StaleToken, 0 guests!
+            let (call3, _) = ipc
+                .channel_call(c_ep2, b"req3-pre-adopt", &[], 150, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let timed_out_pre = ipc.advance_clock(150);
+            let msg3 = ipc
+                .channel_receive(s_ep2, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?
+                .ok_or("missing req3")?;
+            let adopt_after_to = ipc.adopt_received_message(server, &msg3, &mut alloc);
+            let reply_after_to = ipc.channel_reply(
+                server,
+                msg3.reply_token.ok_or("tok3")?,
+                b"late3",
+                &[],
+                &mut alloc,
+            );
+            if timed_out_pre != 1
+                || ipc.call_terminal(call3).map_err(|e| format!("{e:?}"))?
+                    != Some(&CallTerminal::TimedOut)
+                || adopt_after_to != Err(ChannelError::StaleToken)
+                || reply_after_to != Err(ChannelError::StaleToken)
+                || ipc.region_guest_count(1) != 0
+            {
+                return Err("pre-adoption timeout did not fence adoption & late reply".into());
+            }
+
             ipc.verify_invariants().map_err(|e| format!("{e:?}"))?;
             println!(
                 "{{\"status\":\"passed\",\"unit\":\"fos-wwtn\",\"case\":\"{case_id}\",\"peer_closed_single_decision\":true,\"transferred_late_rejected\":true,\"post_timeout_guests\":0}}"

@@ -2099,7 +2099,18 @@ impl IpcRuntime {
             return Err(ChannelError::StaleToken);
         }
         if let Some(act_id) = act_opt {
-            self.retire_activation_cleanly(act_id);
+            let same_server = self
+                .activations
+                .as_slice()
+                .get(act_id.index)
+                .is_some_and(|a| a.server_thread == replier);
+            if same_server {
+                self.retire_activation_cleanly(act_id);
+            } else {
+                // Transferred reply committed by another thread: fence the original server's
+                // activation so it cannot continue under donor charges or ambient home rights!
+                self.fence_activation_tree(act_id);
+            }
         }
         Ok(())
     }
