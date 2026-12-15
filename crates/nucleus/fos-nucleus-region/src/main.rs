@@ -5,10 +5,15 @@ use std::env;
 use std::process::ExitCode;
 
 use fos_frame_sync::AllocBudget;
-use fos_nucleus_object::{HandleValue, RegionPhase, Rights};
+use fos_nucleus_object::{HandleValue, ObjectKind, RegionPhase, Rights};
+use fos_nucleus_region::channel::{
+    ActivationPhase, CallTerminal, ChannelError, DirectSwitchDecline, DispatchPath,
+    HandleTransferItem, IpcRuntime, PortKey, ReceiveScope, SealedDispatcherProfile,
+    SharedRingMode, SharedRingUpgradeRequest, ThreadConfig,
+};
 use fos_nucleus_region::cx::{
     CxError, CxManager, CxWire, DEADLINE_NEVER, DeriveRequest, EffectMask, EnforcementMode,
-    LabelSet, PrincipalKind, reference_derive_limits,
+    LabelSet, PrincipalKind, PrincipalRef, reference_derive_limits,
 };
 use fos_nucleus_region::{
     Budget, CancelKind, CleanupState, ObligationDecision, Payer, ROOT_REGION, RegionError,
@@ -585,6 +590,684 @@ fn cmd_nuc13(case_id: &str) -> Result<(), String> {
     }
 }
 
+fn default_dispatcher(unit_id: u64, cont: u64, grace: u64) -> SealedDispatcherProfile {
+    SealedDispatcherProfile {
+        adopt_on_receive: true,
+        recovery_unit_id: unit_id,
+        supervisor_continuation: cont,
+        reserved_grace_cpu: grace,
+        supervisory_grace_window: 1000,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn thread_cfg(
+    slot: u32,
+    region: usize,
+    cpu: u32,
+    tag: u64,
+    prio: u8,
+    cost: u64,
+    cpu_b: u64,
+    dispatcher: Option<SealedDispatcherProfile>,
+) -> ThreadConfig {
+    ThreadConfig {
+        principal: PrincipalRef {
+            slot,
+            generation: 1,
+            stable_id: 1000 + u64::from(slot),
+        },
+        home_region: region,
+        cpu_id: cpu,
+        affinity_mask: 0xFF,
+        security_tag: tag,
+        smt_sibling_tag: Some(tag),
+        team_id: 1,
+        lease_epoch: 1,
+        priority: prio,
+        budget_cost: cost,
+        budget_cpu: cpu_b,
+        label: LabelSet::new(1, 8, 0, 1),
+        dispatcher,
+    }
+}
+
+fn cmd_nuc07(case_id: &str) -> Result<(), String> {
+    let mut alloc = AllocBudget::unlimited();
+    match case_id {
+        "fos-s2ye-atomic-nontransferable-handle-rejection" => {
+            let mut ipc = IpcRuntime::new(1);
+            let client = ipc
+                .spawn_thread(thread_cfg(0, 1, 0, 10, 5, 100, 1000, None), &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let server = ipc
+                .spawn_thread(
+                    thread_cfg(1, 2, 0, 10, 2, 100, 1000, Some(default_dispatcher(1, 0xA000, 50))),
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let (c_ep, s_ep) = ipc
+                .create_channel(client, server, 8, 4096, 8, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+
+            let valid_h = ipc
+                .insert_handle(
+                    client,
+                    ObjectKind::File,
+                    Rights::READ.union(Rights::WRITE).union(Rights::TRANSFER),
+                    LabelSet::new(1, 8, 0, 1),
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            // Lease objects are non-transferable by ObjectKind AND lack Rights::TRANSFER!
+            let nontransferable_h = ipc
+                .insert_handle(
+                    client,
+                    ObjectKind::Lease,
+                    Rights::READ,
+                    LabelSet::new(1, 8, 0, 1),
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+
+            let before_valid = ipc.inspect_handle(client, valid_h).map_err(|e| format!("{e:?}"))?;
+            let before_nt = ipc
+                .inspect_handle(client, nontransferable_h)
+                .map_err(|e| format!("{e:?}"))?;
+
+            let send_err = ipc.channel_send_one_way(
+                None,
+                c_ep,
+                b"must-not-deliver",
+                &[
+                    HandleTransferItem {
+                        handle: valid_h,
+                        requested_rights: Rights::READ,
+                    },
+                    HandleTransferItem {
+                        handle: nontransferable_h,
+                        requested_rights: Rights::READ,
+                    },
+                ],
+                &mut alloc,
+            );
+            if send_err != Err(ChannelError::HandleNotTransferable) {
+                return Err(format!("expected HandleNotTransferable, got {send_err:?}"));
+            }
+            // BOTH handles must remain completely intact at original generations, and NO payload delivered!
+            let after_valid = ipc.inspect_handle(client, valid_h).map_err(|e| format!("{e:?}"))?;
+            let after_nt = ipc
+                .inspect_handle(client, nontransferable_h)
+                .map_err(|e| format!("{e:?}"))?;
+            let recv_empty = ipc.channel_receive(s_ep, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            if after_valid != before_valid || after_nt != before_nt || recv_empty.is_some() {
+                return Err("failed atomic rollback on nontransferable handle".into());
+            }
+
+            // Passing control: attenuated valid transfer via SendPermit succeeds; one-way cannot be adopted!
+            let permit = ipc
+                .reserve_send_permit(c_ep, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let seq = ipc
+                .channel_send_one_way(
+                    Some(permit),
+                    c_ep,
+                    b"ok-payload",
+                    &[HandleTransferItem {
+                        handle: valid_h,
+                        requested_rights: Rights::READ,
+                    }],
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            if ipc.inspect_handle(client, valid_h) != Err(ChannelError::StaleHandle) {
+                return Err("sender handle still live after move".into());
+            }
+            let msg = ipc
+                .channel_receive(s_ep, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?
+                .ok_or("expected delivered message")?;
+            if msg.payload.as_slice() != b"ok-payload" || msg.handles.len() != 1 {
+                return Err("delivered message mismatch".into());
+            }
+            let rx_slot = ipc
+                .inspect_handle(server, msg.handles.as_slice()[0])
+                .map_err(|e| format!("{e:?}"))?;
+            if rx_slot.rights != Rights::READ {
+                return Err("transferred handle rights not attenuated".into());
+            }
+            if ipc.adopt_received_message(server, &msg, &mut alloc)
+                != Err(ChannelError::OneWayCannotAdopt)
+            {
+                return Err("one-way message unexpectedly allowed adoption".into());
+            }
+            ipc.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-s2ye\",\"case\":\"{case_id}\",\"seq\":{seq},\"atomic_rollback\":true,\"one_way_adopt_refused\":true}}"
+            );
+            Ok(())
+        }
+        "fos-wwtn-peer-close-single-result-and-late-token-rejected" => {
+            let mut ipc = IpcRuntime::new(1);
+            let client = ipc
+                .spawn_thread(thread_cfg(0, 1, 0, 10, 6, 100, 1000, None), &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let server = ipc
+                .spawn_thread(
+                    thread_cfg(1, 2, 0, 10, 2, 100, 1000, Some(default_dispatcher(1, 0xB000, 50))),
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let helper = ipc
+                .spawn_thread(
+                    thread_cfg(2, 2, 1, 10, 2, 100, 1000, Some(default_dispatcher(2, 0xB100, 50))),
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let (c_ep, s_ep) = ipc
+                .create_channel(client, server, 8, 4096, 8, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+
+            // Scenario A: Peer closes before reply commit -> single PEER_CLOSED result, late token fails!
+            let (call_id, _) = ipc
+                .channel_call(c_ep, b"req1", &[], 500, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let msg = ipc
+                .channel_receive(s_ep, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?
+                .ok_or("missing req1")?;
+            let tok = msg.reply_token.ok_or("missing reply token")?;
+            let settled = ipc
+                .close_endpoint(s_ep, false)
+                .map_err(|e| format!("{e:?}"))?;
+            if settled != 1
+                || ipc.call_terminal(call_id).map_err(|e| format!("{e:?}"))?
+                    != Some(&CallTerminal::PeerClosed)
+                || ipc.call_decision_count(call_id).map_err(|e| format!("{e:?}"))? != 1
+            {
+                return Err("expected single PeerClosed decision".into());
+            }
+            let late = ipc.channel_reply(server, tok, b"late", &[], &mut alloc);
+            if late != Err(ChannelError::StaleToken) {
+                return Err(format!("expected StaleToken on late reply, got {late:?}"));
+            }
+            // Dropping a retired token is NOT a leak!
+            let leaked_retired = ipc
+                .drop_reply_token(server, tok, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if leaked_retired || !ipc.leaks().is_empty() {
+                return Err("retired token drop falsely recorded as leak".into());
+            }
+
+            // Scenario B: Call-only timeout AFTER adoption & reply token transfer leaves 0 guests,
+            // stops caller charges, and rejects transferred late reply with StaleToken!
+            let (c_ep2, s_ep2) = ipc
+                .create_channel(client, server, 8, 4096, 8, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            ipc.park_receive(server, ReceiveScope::Endpoint(s_ep2))
+                .map_err(|e| format!("{e:?}"))?;
+            let (call2, path2) = ipc
+                .channel_call(c_ep2, b"req2", &[], 100, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let act2 = match path2 {
+                DispatchPath::DirectSwitch { activation, .. } => activation,
+                other => return Err(format!("expected DirectSwitch, got {other:?}")),
+            };
+            let msg2 = ipc
+                .channel_receive(s_ep2, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?
+                .ok_or("missing req2")?;
+            let tok2 = msg2.reply_token.ok_or("missing tok2")?;
+            let xfer_tok = ipc
+                .transfer_reply_token(server, helper, tok2)
+                .map_err(|e| format!("{e:?}"))?;
+            // Charge donor before timeout succeeds!
+            let payer = ipc
+                .charge_work(server, 4, 40, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if payer != client || ipc.region_guest_count(1) != 1 {
+                return Err("expected active adopted guest charging client".into());
+            }
+            // Call-only timeout while BOTH regions stay open!
+            let timed_out = ipc.advance_clock(100);
+            if timed_out != 1
+                || ipc.call_terminal(call2).map_err(|e| format!("{e:?}"))?
+                    != Some(&CallTerminal::TimedOut)
+                || ipc.region_guest_count(1) != 0
+            {
+                return Err("call-only timeout did not fence guest & settle TimedOut".into());
+            }
+            // Transferred token late reply & post-timeout charge MUST fail!
+            let xfer_late = ipc.channel_reply(helper, xfer_tok, b"late2", &[], &mut alloc);
+            let post_charge = ipc.charge_work(server, 1, 10, &mut alloc);
+            if xfer_late != Err(ChannelError::StaleToken)
+                || post_charge != Err(ChannelError::DetachedCancelledOnlyReleaseAllowed)
+            {
+                return Err(format!(
+                    "expected StaleToken & fenced post-charge: late={xfer_late:?} charge={post_charge:?}"
+                ));
+            }
+            let _ = ipc
+                .cx_exit_finish(server, act2)
+                .map_err(|e| format!("{e:?}"))?;
+            ipc.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-wwtn\",\"case\":\"{case_id}\",\"peer_closed_single_decision\":true,\"transferred_late_rejected\":true,\"post_timeout_guests\":0}}"
+            );
+            Ok(())
+        }
+        "fos-qf1j-incompatible-tag-declines-direct-switch-and-donor-charging" => {
+            let mut ipc = IpcRuntime::new(1);
+            // Same CPU (0), DIFFERENT security tags (10 vs 20)!
+            let client = ipc
+                .spawn_thread(thread_cfg(0, 1, 0, 10, 7, 200, 2000, None), &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let server_diff_tag = ipc
+                .spawn_thread(
+                    thread_cfg(1, 2, 0, 20, 2, 200, 2000, Some(default_dispatcher(1, 0xC000, 50))),
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let (c_ep, s_ep) = ipc
+                .create_channel(client, server_diff_tag, 8, 4096, 8, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            ipc.park_receive(server_diff_tag, ReceiveScope::Endpoint(s_ep))
+                .map_err(|e| format!("{e:?}"))?;
+
+            let (call_id, path) = ipc
+                .channel_call(c_ep, b"cross-tag", &[], 500, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if path
+                != (DispatchPath::QueuedFallback {
+                    caller: client,
+                    reason: DirectSwitchDecline::IncompatibleSecurityTag,
+                })
+            {
+                return Err(format!(
+                    "expected QueuedFallback(IncompatibleSecurityTag), got {path:?}"
+                ));
+            }
+            // Later explicit receive & adoption charges DONOR (client), NOT server!
+            let msg = ipc
+                .channel_receive(s_ep, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?
+                .ok_or("missing queued msg")?;
+            let _act = ipc
+                .adopt_received_message(server_diff_tag, &msg, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let payer = ipc
+                .charge_work(server_diff_tag, 12, 120, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let client_b = ipc.thread_budget(client).map_err(|e| format!("{e:?}"))?;
+            let server_b = ipc
+                .thread_budget(server_diff_tag)
+                .map_err(|e| format!("{e:?}"))?;
+            if payer != client || client_b != (188, 1880) || server_b != (200, 2000) {
+                return Err(format!(
+                    "donor charging mismatch: payer={payer:?} client={client_b:?} server={server_b:?}"
+                ));
+            }
+            let rtok = msg.reply_token.ok_or("missing reply token")?;
+            ipc.channel_reply(server_diff_tag, rtok, b"done", &[], &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let _ = call_id;
+
+            // Matching security tag + bound port + consecutive `channel_reply_and_receive` loop -> 100% DirectSwitch (`PL-ipc`)!
+            let server_same_tag = ipc
+                .spawn_thread(
+                    thread_cfg(2, 3, 0, 10, 2, 200, 2000, Some(default_dispatcher(2, 0xC100, 50))),
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let (c_fast, s_fast) = ipc
+                .create_channel(client, server_same_tag, 8, 4096, 8, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let port = PortKey(77);
+            ipc.bind_endpoint_to_port(s_fast, port)
+                .map_err(|e| format!("{e:?}"))?;
+            // Bare port_wait MUST decline direct switch!
+            ipc.park_receive(server_same_tag, ReceiveScope::BarePortWait(port))
+                .map_err(|e| format!("{e:?}"))?;
+            let (_cb, bare_path) = ipc
+                .channel_call(c_fast, b"bare", &[], 500, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if bare_path
+                != (DispatchPath::QueuedFallback {
+                    caller: client,
+                    reason: DirectSwitchDecline::BarePortWaitOnly,
+                })
+            {
+                return Err(format!("expected BarePortWaitOnly, got {bare_path:?}"));
+            }
+            let bare_msg = ipc
+                .channel_receive(s_fast, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?
+                .ok_or("missing bare msg")?;
+            ipc.channel_reply(
+                server_same_tag,
+                bare_msg.reply_token.ok_or("tok")?,
+                b"ok",
+                &[],
+                &mut alloc,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+
+            // PL-ipc: 32 consecutive calls via `channel_reply_and_receive` on bound port = 100% DirectSwitch!
+            let pl = ipc
+                .run_pl_ipc_direct_switch_loop(
+                    c_fast,
+                    s_fast,
+                    server_same_tag,
+                    ReceiveScope::Port(port),
+                    32,
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            if pl.calls_completed != 32 || pl.direct_switches != 32 || pl.queued_fallbacks != 0 {
+                return Err(format!("PL-ipc missed direct switch path: {pl:?}"));
+            }
+
+            // DEC-53 shared ring upgrade: refused unless BOTH manifests name peer; once active, non-transferable!
+            let bad_req = SharedRingUpgradeRequest {
+                schema_hash: 0x5151,
+                max_messages: 64,
+                max_bytes: 4096,
+                pairing_nonce: 9001,
+                mode: SharedRingMode::Ordinary,
+                peer_named_in_manifest: false,
+                admitted_explicit_multi_level: false,
+            };
+            if ipc.ring_channel_upgrade(c_fast, bad_req) != Err(ChannelError::ManifestPeerDenied) {
+                return Err("shared ring allowed unnamed peer".into());
+            }
+            let ok_req = SharedRingUpgradeRequest {
+                peer_named_in_manifest: true,
+                ..bad_req
+            };
+            let first = ipc
+                .ring_channel_upgrade(c_fast, ok_req)
+                .map_err(|e| format!("{e:?}"))?;
+            let second = ipc
+                .ring_channel_upgrade(s_fast, ok_req)
+                .map_err(|e| format!("{e:?}"))?;
+            if first
+                || !second
+                || ipc.transfer_endpoint(c_fast) != Err(ChannelError::SharedRingNonTransferable)
+            {
+                return Err("DEC-53 shared ring handshake/non-transferable rule failed".into());
+            }
+            ipc.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-qf1j\",\"case\":\"{case_id}\",\"incompatible_tag_declined\":true,\"donor_charged\":true,\"pl_ipc_direct_switches\":{},\"pl_ipc_pct\":{},\"dec53_enforced\":true}}",
+                pl.direct_switches, pl.direct_switch_pct
+            );
+            Ok(())
+        }
+        "fos-hh7k-suspend-cancel-resume-refused-no-home-fallback" => {
+            let mut ipc = IpcRuntime::new(1);
+            let client = ipc
+                .spawn_thread(thread_cfg(0, 1, 0, 10, 6, 100, 1000, None), &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let server = ipc
+                .spawn_thread(
+                    thread_cfg(1, 2, 0, 10, 2, 100, 1000, Some(default_dispatcher(1, 0xD000, 20))),
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            ipc.register_private_release_key(server, 0xCAFE_1234, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let (c_ep, s_ep) = ipc
+                .create_channel(client, server, 8, 4096, 8, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            ipc.park_receive(server, ReceiveScope::Endpoint(s_ep))
+                .map_err(|e| format!("{e:?}"))?;
+            let (call_id, path) = ipc
+                .channel_call(c_ep, b"async-poll", &[], 500, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let act = match path {
+                DispatchPath::DirectSwitch { activation, .. } => activation,
+                other => return Err(format!("expected DirectSwitch, got {other:?}")),
+            };
+            // Suspension inside unregistered critical section MUST be refused!
+            ipc.set_critical_section(act, true)
+                .map_err(|e| format!("{e:?}"))?;
+            if ipc.cx_exit_suspend(server, act) != Err(ChannelError::SuspensionInCriticalSection) {
+                return Err("allowed suspension inside critical section".into());
+            }
+            ipc.set_critical_section(act, false)
+                .map_err(|e| format!("{e:?}"))?;
+            // Clean suspend -> 0 active guests while parked!
+            let _cont = ipc
+                .cx_exit_suspend(server, act)
+                .map_err(|e| format!("{e:?}"))?;
+            if ipc.region_guest_count(1) != 0 {
+                return Err("suspended activation still counted as guest".into());
+            }
+            // Cancel caller while server activation is parked!
+            let won = ipc
+                .cancel_call(call_id, CancelKind::User)
+                .map_err(|e| format!("{e:?}"))?;
+            if !won {
+                return Err("cancel did not win pending call".into());
+            }
+            // Worker tries to resume stale activation -> MUST fail with ActivationFenced, NOT fall back to home privileges!
+            if ipc.cx_enter_activation(server, act, &mut alloc)
+                != Err(ChannelError::ActivationFenced)
+            {
+                return Err("stale activation resume was not refused".into());
+            }
+            // Route cleanup strictly through fenced tombstone continuation!
+            let (tomb_id, fenced_cont) = ipc
+                .enter_fenced_cleanup(server, act.index, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if fenced_cont != 0xD000 {
+                return Err("wrong fenced continuation".into());
+            }
+            // Under tombstone: ordinary send & donor charge are DENIED; registered private mutex release SUCCEEDS on server grace!
+            let send_under_tomb = ipc.channel_send_one_way(None, s_ep, b"escape", &[], &mut alloc);
+            let charge_under_tomb = ipc.charge_work(server, 1, 10, &mut alloc);
+            if send_under_tomb != Err(ChannelError::DetachedCancelledOnlyReleaseAllowed)
+                || charge_under_tomb != Err(ChannelError::DetachedCancelledOnlyReleaseAllowed)
+            {
+                return Err(format!(
+                    "tombstone leaked ordinary ops: send={send_under_tomb:?} charge={charge_under_tomb:?}"
+                ));
+            }
+            // Unregistered release key refused; registered private mutex key succeeds!
+            if ipc.tombstone_private_release(server, act.index, 0xBAD, 5)
+                != Err(ChannelError::DetachedCancelledOnlyReleaseAllowed)
+            {
+                return Err("unregistered release key allowed".into());
+            }
+            ipc.tombstone_private_release(server, act.index, 0xCAFE_1234, 5)
+                .map_err(|e| format!("{e:?}"))?;
+            let sup_cont = ipc
+                .cx_exit_finish(server, tomb_id)
+                .map_err(|e| format!("{e:?}"))?;
+            if sup_cont != 0xD000 || ipc.region_guest_count(1) != 0 {
+                return Err("fenced finish did not return cleanly to supervisor continuation".into());
+            }
+            ipc.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-hh7k\",\"case\":\"{case_id}\",\"stale_resume_refused\":true,\"tombstone_send_denied\":true,\"private_release_ok\":true,\"supervisor_cont\":{sup_cont}}}"
+            );
+            Ok(())
+        }
+        "fos-bvo4-nested-outer-timeout-fences-inner-and-sibling-isolated" => {
+            let mut ipc = IpcRuntime::new(1);
+            let client_a = ipc
+                .spawn_thread(thread_cfg(0, 1, 0, 10, 8, 500, 5000, None), &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let server_b = ipc
+                .spawn_thread(
+                    thread_cfg(1, 2, 0, 10, 3, 500, 5000, Some(default_dispatcher(1, 0xE000, 30))),
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let server_c = ipc
+                .spawn_thread(
+                    thread_cfg(2, 3, 0, 10, 2, 500, 5000, Some(default_dispatcher(2, 0xE100, 30))),
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let sibling_d = ipc
+                .spawn_thread(thread_cfg(3, 4, 0, 10, 5, 500, 5000, None), &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+
+            let (a_ep, b_ep) = ipc
+                .create_channel(client_a, server_b, 8, 4096, 8, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let (b_to_c, c_ep) = ipc
+                .create_channel(server_b, server_c, 8, 4096, 8, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let (d_ep, b_from_d) = ipc
+                .create_channel(sibling_d, server_b, 8, 4096, 8, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+
+            // Nested adoption chain: A -> B (deadline=200) -> C (deadline=900)!
+            ipc.park_receive(server_b, ReceiveScope::Endpoint(b_ep))
+                .map_err(|e| format!("{e:?}"))?;
+            let (outer_call, outer_path) = ipc
+                .channel_call(a_ep, b"outer", &[], 200, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let act_b = match outer_path {
+                DispatchPath::DirectSwitch { activation, .. } => activation,
+                other => return Err(format!("expected outer DirectSwitch, got {other:?}")),
+            };
+            let _msg_b = ipc
+                .channel_receive(b_ep, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?
+                .ok_or("missing outer msg")?;
+
+            ipc.park_receive(server_c, ReceiveScope::Endpoint(c_ep))
+                .map_err(|e| format!("{e:?}"))?;
+            let (inner_call, inner_path) = ipc
+                .channel_call(b_to_c, b"inner", &[], 900, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let act_c = match inner_path {
+                DispatchPath::DirectSwitch { activation, .. } => activation,
+                other => return Err(format!("expected inner DirectSwitch, got {other:?}")),
+            };
+            let msg_c = ipc
+                .channel_receive(c_ep, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?
+                .ok_or("missing inner msg")?;
+            let inner_tok = msg_c.reply_token.ok_or("missing inner token")?;
+
+            // Nested work on C charges ROOT donor A along the adoption chain!
+            let root_payer = ipc
+                .charge_work(server_c, 7, 70, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if root_payer != client_a
+                || ipc.region_guest_count(1) != 1
+                || ipc.region_guest_count(2) != 1
+            {
+                return Err("nested chain did not attribute to root donor A / count both guests".into());
+            }
+
+            // Outer call times out at t=200 -> fences BOTH act_b AND act_c, removes each guest ONCE,
+            // settles inner_call with ParentCancelled, and stops ALL donor charges!
+            let expired = ipc.advance_clock(200);
+            if expired != 1
+                || ipc.call_terminal(outer_call).map_err(|e| format!("{e:?}"))?
+                    != Some(&CallTerminal::TimedOut)
+                || ipc.call_terminal(inner_call).map_err(|e| format!("{e:?}"))?
+                    != Some(&CallTerminal::Cancelled(CancelKind::ParentCancelled))
+                || ipc.region_guest_count(1) != 0
+                || ipc.region_guest_count(2) != 0
+            {
+                return Err("outer timeout did not transitively fence inner activation & zero both guests".into());
+            }
+            // Late inner reply and late charges MUST fail closed!
+            if ipc.channel_reply(server_c, inner_tok, b"late-inner", &[], &mut alloc)
+                != Err(ChannelError::DetachedCancelledOnlyReleaseAllowed)
+                || ipc.charge_work(server_c, 1, 10, &mut alloc)
+                    != Err(ChannelError::DetachedCancelledOnlyReleaseAllowed)
+                || ipc.charge_work(server_b, 1, 10, &mut alloc)
+                    != Err(ChannelError::DetachedCancelledOnlyReleaseAllowed)
+            {
+                return Err("nested tombstone failed to fence late reply/charges".into());
+            }
+            let _ = ipc
+                .cx_exit_finish(server_c, act_c)
+                .map_err(|e| format!("{e:?}"))?;
+            let _ = ipc
+                .cx_exit_finish(server_b, act_b)
+                .map_err(|e| format!("{e:?}"))?;
+
+            // Multiplexed sibling D survives 10 suspensions + 100 zero-grace cancels on A with 0 collateral restarts!
+            ipc.park_receive(server_b, ReceiveScope::Endpoint(b_from_d))
+                .map_err(|e| format!("{e:?}"))?;
+            let (sib_call, sib_path) = ipc
+                .channel_call(d_ep, b"sibling-survives", &[], 5000, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let sib_act = match sib_path {
+                DispatchPath::DirectSwitch { activation, .. } => activation,
+                other => return Err(format!("expected sibling DirectSwitch, got {other:?}")),
+            };
+            let sib_msg = ipc
+                .channel_receive(b_from_d, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?
+                .ok_or("missing sibling msg")?;
+            let sib_tok = sib_msg.reply_token.ok_or("missing sib tok")?;
+
+            // Suspend sibling across 10 poll cycles while firing 100 zero-grace cancels from client A!
+            let mut zero_grace_cancels = 0u32;
+            for round in 0..10u32 {
+                let _ = ipc
+                    .cx_exit_suspend(server_b, sib_act)
+                    .map_err(|e| format!("{e:?}"))?;
+                for _ in 0..10 {
+                    let (zc, _) = ipc
+                        .channel_call(a_ep, b"cancel-me", &[], 5000, &mut alloc)
+                        .map_err(|e| format!("{e:?}"))?;
+                    let zmsg = ipc
+                        .channel_receive(b_ep, &mut alloc)
+                        .map_err(|e| format!("{e:?}"))?
+                        .ok_or("missing zmsg")?;
+                    let zact = ipc
+                        .adopt_received_message(server_b, &zmsg, &mut alloc)
+                        .map_err(|e| format!("{e:?}"))?;
+                    let _ = ipc
+                        .cancel_call(zc, CancelKind::User)
+                        .map_err(|e| format!("{e:?}"))?;
+                    let _ = ipc
+                        .cx_exit_finish(server_b, zact)
+                        .map_err(|e| format!("{e:?}"))?;
+                    zero_grace_cancels += 1;
+                }
+                let _ = ipc
+                    .cx_enter_activation(server_b, sib_act, &mut alloc)
+                    .map_err(|e| format!("{e:?}"))?;
+                let _ = round;
+            }
+            ipc.channel_reply(server_b, sib_tok, b"sibling-ok", &[], &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            match ipc.call_terminal(sib_call).map_err(|e| format!("{e:?}"))? {
+                Some(CallTerminal::Replied { payload, .. })
+                    if payload.as_slice() == b"sibling-ok" => {}
+                other => return Err(format!("sibling call did not complete cleanly: {other:?}")),
+            }
+            let restarts = ipc
+                .thread_quarantined_restarts(server_b)
+                .map_err(|e| format!("{e:?}"))?;
+            if restarts != 0 || ipc.region_guest_count(1) != 0 || ipc.region_guest_count(4) != 0 {
+                return Err("collateral restart or leaked guest during sibling stress".into());
+            }
+            ipc.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-bvo4\",\"case\":\"{case_id}\",\"outer_fenced_inner\":true,\"zero_grace_cancels\":{zero_grace_cancels},\"sibling_completed\":true,\"collateral_restarts\":{restarts},\"activation_phase_finished\":{}}}",
+                matches!(
+                    ipc.activation_phase(sib_act),
+                    Err(ChannelError::ActivationFenced) | Ok(ActivationPhase::Finished)
+                )
+            );
+            Ok(())
+        }
+        other => Err(format!("unknown nuc07 case `{other}`")),
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     let res = match args.get(1).map(String::as_str) {
@@ -595,7 +1278,11 @@ fn main() -> ExitCode {
             Some(c) => cmd_nuc13(c),
             None => Err("usage: fos-nucleus-region nuc13 <case>".into()),
         },
-        _ => Err("usage: fos-nucleus-region <hand-worked|scenario|permit-matrix|nuc13>".into()),
+        Some("nuc07") => match args.get(2).map(String::as_str) {
+            Some(c) => cmd_nuc07(c),
+            None => Err("usage: fos-nucleus-region nuc07 <case>".into()),
+        },
+        _ => Err("usage: fos-nucleus-region <hand-worked|scenario|permit-matrix|nuc13|nuc07>".into()),
     };
     match res {
         Ok(()) => ExitCode::SUCCESS,

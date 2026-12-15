@@ -842,6 +842,24 @@ impl Scheduler {
         Ok((tid, pending_relinquish))
     }
 
+    /// Relinquish only the caller's current slice. Reuse normal queue placement,
+    /// accounting and slot release without advancing the scheduler clock.
+    pub fn yield_current(
+        &mut self,
+        cpu: CpuId,
+        caller: ThreadId,
+        budget: &mut AllocBudget,
+        hook: &dyn YieldHook,
+    ) -> Result<DispatchAction, SchedError> {
+        if self.cpu(cpu)?.current != Some(caller)
+            || !matches!(self.thread(caller)?.state, ThreadState::Running { cpu: owner, .. } if owner == cpu)
+        {
+            return Err(SchedError::WrongState);
+        }
+        self.preempt_current_to_queue(cpu, budget, hook)?;
+        self.dispatch_cpu(cpu, budget, hook)
+    }
+
     /// Exit the currently running thread on `cpu`, immediately releasing any held
     /// virtual-CPU slot and marking the thread `ThreadState::Exited` (§36.7 guest milestone).
     pub fn exit_current(

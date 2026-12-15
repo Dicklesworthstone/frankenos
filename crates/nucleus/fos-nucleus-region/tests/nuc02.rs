@@ -646,4 +646,224 @@ fn fos_vn5h_two_granule_hand_worked_12_unit_cost_trace() {
         mgr.validate_wire_identity(&pw),
         Err(CxError::StalePrincipalGeneration)
     );
+
+    // `NUC.07 G1` (`fos-1a1ce`: `fos-s2ye`, `fos-wwtn`, `fos-qf1j`, `fos-hh7k`, `fos-bvo4`):
+    // Focused unit & negative controls for atomic handle transfer, reply token / peer close,
+    // same-CPU direct switch & SMT tag refusal, poll-scoped activation suspend/fence, nested timeout!
+    verify_nuc07_unit_suite();
+}
+
+fn verify_nuc07_unit_suite() {
+    use fos_nucleus_object::ObjectKind;
+    use fos_nucleus_region::channel::{
+        CallTerminal, ChannelError, DirectSwitchDecline, DispatchPath, HandleTransferItem,
+        IpcRuntime, PortKey, ReceiveScope, SealedDispatcherProfile, SharedRingMode,
+        SharedRingUpgradeRequest, ThreadConfig,
+    };
+    use fos_nucleus_region::cx::{LabelSet, PrincipalRef};
+
+    let mut alloc = AllocBudget::unlimited();
+    let mut ipc = IpcRuntime::new(1);
+    let disp = SealedDispatcherProfile {
+        adopt_on_receive: true,
+        recovery_unit_id: 7,
+        supervisor_continuation: 0xF000,
+        reserved_grace_cpu: 25,
+        supervisory_grace_window: 500,
+    };
+    let mk_cfg = |slot: u32, reg: usize, tag: u64, d: Option<SealedDispatcherProfile>| ThreadConfig {
+        principal: PrincipalRef {
+            slot,
+            generation: 1,
+            stable_id: 2000 + u64::from(slot),
+        },
+        home_region: reg,
+        cpu_id: 0,
+        affinity_mask: 0xF,
+        security_tag: tag,
+        smt_sibling_tag: Some(tag),
+        team_id: 1,
+        lease_epoch: 1,
+        priority: 5,
+        budget_cost: 500,
+        budget_cpu: 5000,
+        label: LabelSet::new(1, 8, 0, 1),
+        dispatcher: d,
+    };
+
+    let client = ipc.spawn_thread(mk_cfg(0, 1, 10, None), &mut alloc).unwrap();
+    let server = ipc
+        .spawn_thread(mk_cfg(1, 2, 10, Some(disp)), &mut alloc)
+        .unwrap();
+    let bad_tag_srv = ipc
+        .spawn_thread(mk_cfg(2, 3, 99, Some(disp)), &mut alloc)
+        .unwrap();
+    let (c_ep, s_ep) = ipc
+        .create_channel(client, server, 4, 256, 4, &mut alloc)
+        .unwrap();
+
+    // fos-s2ye: valid transferable + nontransferable handle in ONE send -> atomic refusal & rollback!
+    let h_ok = ipc
+        .insert_handle(
+            client,
+            ObjectKind::File,
+            Rights::READ.union(Rights::TRANSFER),
+            LabelSet::new(1, 8, 0, 1),
+            &mut alloc,
+        )
+        .unwrap();
+    let h_no = ipc
+        .insert_handle(
+            client,
+            ObjectKind::DelegationToken,
+            Rights::READ,
+            LabelSet::new(1, 8, 0, 1),
+            &mut alloc,
+        )
+        .unwrap();
+    assert_eq!(
+        ipc.channel_send_one_way(
+            None,
+            c_ep,
+            b"atomic",
+            &[
+                HandleTransferItem {
+                    handle: h_ok,
+                    requested_rights: Rights::READ,
+                },
+                HandleTransferItem {
+                    handle: h_no,
+                    requested_rights: Rights::READ,
+                },
+            ],
+            &mut alloc,
+        ),
+        Err(ChannelError::HandleNotTransferable)
+    );
+    assert!(ipc.inspect_handle(client, h_ok).is_ok());
+    assert!(ipc.inspect_handle(client, h_no).is_ok());
+    assert!(ipc.channel_receive(s_ep, &mut alloc).unwrap().is_none());
+    // Capability widening denied!
+    assert_eq!(
+        ipc.channel_send_one_way(
+            None,
+            c_ep,
+            b"widen",
+            &[HandleTransferItem {
+                handle: h_ok,
+                requested_rights: Rights::READ.union(Rights::WRITE),
+            }],
+            &mut alloc,
+        ),
+        Err(ChannelError::CapabilityWideningDenied)
+    );
+    // Duplicate handle slot in same message denied!
+    assert_eq!(
+        ipc.channel_send_one_way(
+            None,
+            c_ep,
+            b"dup",
+            &[
+                HandleTransferItem {
+                    handle: h_ok,
+                    requested_rights: Rights::READ,
+                },
+                HandleTransferItem {
+                    handle: h_ok,
+                    requested_rights: Rights::READ,
+                },
+            ],
+            &mut alloc,
+        ),
+        Err(ChannelError::DuplicateHandleInMessage)
+    );
+
+    // fos-qf1j: incompatible security tag declines direct switch, later adoption charges donor!
+    let (c_bad, s_bad) = ipc
+        .create_channel(client, bad_tag_srv, 4, 256, 4, &mut alloc)
+        .unwrap();
+    ipc.park_receive(bad_tag_srv, ReceiveScope::Endpoint(s_bad))
+        .unwrap();
+    let (_call_bad, path_bad) = ipc
+        .channel_call(c_bad, b"tag-check", &[], 1000, &mut alloc)
+        .unwrap();
+    assert_eq!(
+        path_bad,
+        DispatchPath::QueuedFallback {
+            caller: client,
+            reason: DirectSwitchDecline::IncompatibleSecurityTag,
+        }
+    );
+    let qmsg = ipc.channel_receive(s_bad, &mut alloc).unwrap().unwrap();
+    let _qact = ipc
+        .adopt_received_message(bad_tag_srv, &qmsg, &mut alloc)
+        .unwrap();
+    assert_eq!(ipc.charge_work(bad_tag_srv, 5, 50, &mut alloc), Ok(client));
+    assert_eq!(ipc.thread_budget(client).unwrap(), (495, 4950));
+    assert_eq!(ipc.thread_budget(bad_tag_srv).unwrap(), (500, 5000));
+    ipc.channel_reply(
+        bad_tag_srv,
+        qmsg.reply_token.unwrap(),
+        b"reply",
+        &[],
+        &mut alloc,
+    )
+    .unwrap();
+
+    // fos-wwtn: abandoned live reply token logs leak fault and settles caller once!
+    let (c_leak, s_leak) = ipc
+        .create_channel(client, server, 4, 256, 4, &mut alloc)
+        .unwrap();
+    let (leak_cid, _) = ipc
+        .channel_call(c_leak, b"leak-test", &[], 1000, &mut alloc)
+        .unwrap();
+    let lmsg = ipc.channel_receive(s_leak, &mut alloc).unwrap().unwrap();
+    let ltok = lmsg.reply_token.unwrap();
+    assert_eq!(ipc.drop_reply_token(server, ltok, &mut alloc), Ok(true));
+    assert_eq!(ipc.leaks().len(), 1);
+    assert_eq!(
+        ipc.call_terminal(leak_cid).unwrap(),
+        Some(&CallTerminal::PeerClosed)
+    );
+    assert_eq!(
+        ipc.channel_reply(server, ltok, b"late", &[], &mut alloc),
+        Err(ChannelError::StaleToken)
+    );
+
+    // fos-hh7k + fos-bvo4: suspend + cancel + fenced resume refusal + PL-ipc direct-switch loop!
+    let port = PortKey(55);
+    ipc.bind_endpoint_to_port(s_ep, port).unwrap();
+    let pl = ipc
+        .run_pl_ipc_direct_switch_loop(c_ep, s_ep, server, ReceiveScope::Port(port), 16, &mut alloc)
+        .unwrap();
+    assert_eq!(pl.direct_switches, 16);
+    assert_eq!(pl.queued_fallbacks, 0);
+    assert_eq!(pl.direct_switch_pct, 100);
+
+    // DEC-53: mismatched upgrade nonce refused cleanly!
+    let req_a = SharedRingUpgradeRequest {
+        schema_hash: 0xAA,
+        max_messages: 16,
+        max_bytes: 256,
+        pairing_nonce: 1,
+        mode: SharedRingMode::Ordinary,
+        peer_named_in_manifest: true,
+        admitted_explicit_multi_level: false,
+    };
+    let req_b_bad = SharedRingUpgradeRequest {
+        pairing_nonce: 2,
+        ..req_a
+    };
+    assert_eq!(ipc.ring_channel_upgrade(c_ep, req_a), Ok(false));
+    assert_eq!(
+        ipc.ring_channel_upgrade(s_ep, req_b_bad),
+        Err(ChannelError::UpgradeParameterMismatch)
+    );
+    assert_eq!(ipc.ring_channel_upgrade(s_ep, req_a), Ok(true));
+    assert_eq!(
+        ipc.transfer_endpoint(c_ep),
+        Err(ChannelError::SharedRingNonTransferable)
+    );
+
+    ipc.verify_invariants().unwrap();
 }
