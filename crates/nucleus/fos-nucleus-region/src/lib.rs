@@ -12,7 +12,9 @@ extern crate alloc;
 
 pub mod channel;
 pub mod cx;
+pub mod finalizer;
 pub mod gateway;
+pub mod process;
 pub mod ring;
 
 use fos_frame_sync::{AllocBudget, CpuLockState, LockClass, NoopYield, SyncError};

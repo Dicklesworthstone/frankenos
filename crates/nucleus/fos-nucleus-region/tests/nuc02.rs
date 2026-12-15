@@ -1229,4 +1229,249 @@ fn verify_fresh_eyes_hardening_regressions() {
         }
     );
     assert_eq!(gdisp.privileged_dispatches(), 0);
+
+    // NUC.11 G1 (`fos-fn8tz`) & NUC.20 G1 (`fos-l1jou`) focused unit & negative controls!
+    verify_nuc11_and_nuc20_unit_suite();
+}
+
+fn verify_nuc11_and_nuc20_unit_suite() {
+    use fos_nucleus_region::cx::LabelSet;
+    use fos_nucleus_region::finalizer::{
+        BudgetPacer, FinalizerError, FinalizerRuntime, GuestPhase, PREEMPTION_POINT_BOUND,
+        PerCpuEscrow, TEARDOWN_RESERVE_PER_MAPPING,
+    };
+    use fos_nucleus_region::gateway::Personality;
+    use fos_nucleus_region::process::{
+        MAPPING_BYTES, ProcessError, ProcessHygiene, ProcessManager, ProcessMapping,
+        SpawnHandleEntry, SpawnParent, SpawnSpec,
+    };
+
+    let mut alloc = AllocBudget::unlimited();
+    let lbl = LabelSet::new(1, 0xFF, 1, 1);
+
+    // NUC.11: parent cannot exit while child process under its root_region is still live;
+    // NO_DUMP mapping forbids template_create; duplicate target slot refused; distinct unbacked (0)
+    // mappings are NOT accidentally wiped when another unbacked mapping has wipe_on_clone = true!
+    let mut pm = ProcessManager::try_new(ROOT_REGION, &mut alloc).unwrap();
+    let (g1, g1_gen) = pm.register_grant(50, Rights::READ, lbl, &mut alloc).unwrap();
+    let dup_handles = [
+        SpawnHandleEntry {
+            target_slot: 0,
+            grant_id: g1,
+            expected_gen: g1_gen,
+            requested_rights: Rights::READ,
+        },
+        SpawnHandleEntry {
+            target_slot: 0,
+            grant_id: g1,
+            expected_gen: g1_gen,
+            requested_rights: Rights::READ,
+        },
+    ];
+    let mappings_with_nodump = [ProcessMapping {
+        va: 0x1000,
+        backing_id: 0,
+        wipe_on_clone: false,
+        no_dump: true,
+        is_alias_of_wipe: false,
+        bytes: [0xEE; MAPPING_BYTES],
+    }];
+    let spec_dup = SpawnSpec {
+        executable_digest: 0x55,
+        executable_sealed: true,
+        depot_admitted: true,
+        personality: Personality::Native,
+        isolation_domain: 1,
+        parent: SpawnParent::CallerRegion(ROOT_REGION),
+        spawner_label: lbl,
+        derived_cx_label: lbl,
+        args_label: lbl,
+        handles: &dup_handles,
+        mappings: &mappings_with_nodump,
+        deadline_ns: 100,
+        cancelled: false,
+    };
+    assert_eq!(
+        pm.process_spawn(&spec_dup, &mut alloc),
+        Err(ProcessError::DuplicateHandleSlot)
+    );
+    let parent_pid = pm
+        .process_spawn(
+            &SpawnSpec {
+                handles: &dup_handles[..1],
+                ..spec_dup.clone()
+            },
+            &mut alloc,
+        )
+        .unwrap();
+    // NO_DUMP forbids template_create!
+    assert_eq!(
+        pm.template_create(parent_pid, true, &mut alloc),
+        Err(ProcessError::NoDumpStateForbidden)
+    );
+    // Child spawned under parent's root_region prevents parent from exiting first!
+    let parent_root = pm.process(parent_pid).unwrap().root_region;
+    let anon_maps = [
+        ProcessMapping {
+            va: 0x2000,
+            backing_id: 0,
+            wipe_on_clone: false,
+            no_dump: false,
+            is_alias_of_wipe: false,
+            bytes: [0x33; MAPPING_BYTES],
+        },
+        ProcessMapping {
+            va: 0x3000,
+            backing_id: 0,
+            wipe_on_clone: true,
+            no_dump: false,
+            is_alias_of_wipe: false,
+            bytes: [0x77; MAPPING_BYTES],
+        },
+    ];
+    let child_pid = pm
+        .process_spawn(
+            &SpawnSpec {
+                parent: SpawnParent::ExplicitRegion {
+                    region: parent_root,
+                    has_open_child: true,
+                },
+                handles: &dup_handles[..1],
+                mappings: &anon_maps,
+                ..spec_dup
+            },
+            &mut alloc,
+        )
+        .unwrap();
+    assert_eq!(
+        pm.exit_process(parent_pid, RegionOutcome::Ok, 0),
+        Err(ProcessError::LiveChildrenRemain)
+    );
+    // Template from child preserves non-wipe unbacked mapping [0x33] while zeroing wipe unbacked mapping!
+    pm.set_hygiene(
+        child_pid,
+        ProcessHygiene {
+            declared_snapshot_safe: false,
+            ..ProcessHygiene::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        pm.template_create(child_pid, true, &mut alloc),
+        Err(ProcessError::NotDeclaredSnapshotSafe)
+    );
+    pm.set_hygiene(child_pid, ProcessHygiene::default()).unwrap();
+    let tpl = pm.template_create(child_pid, true, &mut alloc).unwrap();
+    let clone_pid = pm
+        .template_spawn(
+            tpl,
+            &SpawnSpec {
+                executable_digest: 0x55,
+                executable_sealed: true,
+                depot_admitted: true,
+                personality: Personality::Native,
+                isolation_domain: 1,
+                parent: SpawnParent::CallerRegion(ROOT_REGION),
+                spawner_label: lbl,
+                derived_cx_label: lbl,
+                args_label: lbl,
+                handles: &dup_handles[..1],
+                mappings: &[],
+                deadline_ns: 100,
+                cancelled: false,
+            },
+            false,
+            &mut alloc,
+        )
+        .unwrap();
+    let cloned = pm.process(clone_pid).unwrap();
+    assert_eq!(cloned.mappings.as_slice()[0].bytes, [0x33; MAPPING_BYTES]);
+    assert_eq!(cloned.mappings.as_slice()[1].bytes, [0u8; MAPPING_BYTES]);
+    assert_ne!(cloned.clone_generation, pm.process(child_pid).unwrap().clone_generation);
+    // Template spawn with empty handle manifest MUST inherit ZERO handles from source process!
+    let empty_clone = pm
+        .template_spawn(
+            tpl,
+            &SpawnSpec {
+                executable_digest: 0x55,
+                executable_sealed: true,
+                depot_admitted: true,
+                personality: Personality::Native,
+                isolation_domain: 1,
+                parent: SpawnParent::CallerRegion(ROOT_REGION),
+                spawner_label: lbl,
+                derived_cx_label: lbl,
+                args_label: lbl,
+                handles: &[],
+                mappings: &[],
+                deadline_ns: 100,
+                cancelled: false,
+            },
+            false,
+            &mut alloc,
+        )
+        .unwrap();
+    assert!(pm.process(empty_clone).unwrap().handles.is_empty());
+    assert_ne!(
+        pm.process(empty_clone).unwrap().clone_generation,
+        pm.process(clone_pid).unwrap().clone_generation
+    );
+    pm.exit_process(empty_clone, RegionOutcome::Ok, 0).unwrap();
+    pm.exit_process(clone_pid, RegionOutcome::Ok, 0).unwrap();
+    pm.exit_process(child_pid, RegionOutcome::Ok, 7).unwrap();
+    // First exit code wins!
+    assert_eq!(
+        pm.exit_process(child_pid, RegionOutcome::Faulted, 99),
+        Ok((RegionOutcome::Ok, 7))
+    );
+    pm.exit_process(parent_pid, RegionOutcome::Ok, 0).unwrap();
+    pm.verify_invariants().unwrap();
+
+    // NUC.20: BudgetPacer at u64::MAX saturation never double-releases; PerCpuEscrow rejects overdraw;
+    // atomic drive_forced_finalization leaves member intact when guest exceeds PREEMPTION_POINT_BOUND!
+    let mut pacer = BudgetPacer::new(100, 10, 1000, u64::MAX).unwrap();
+    assert_eq!(pacer.tick(u64::MAX), 10);
+    assert_eq!(pacer.tick(u64::MAX), 0);
+    let mut esc = PerCpuEscrow::new(4, 100).unwrap();
+    assert_eq!(esc.draw(0, 101), Err(FinalizerError::InsufficientEscrow));
+    assert_eq!(esc.draw(4, 1), Err(FinalizerError::InvalidCpu));
+    esc.draw(1, 40).unwrap();
+    esc.spend_local(1, 15).unwrap();
+    assert_eq!(esc.recall_cpu(1), Ok(25));
+    esc.verify_conservation().unwrap();
+
+    let mut fin = FinalizerRuntime::new();
+    let reg = fin
+        .create_region(TEARDOWN_RESERVE_PER_MAPPING, 0, &mut alloc)
+        .unwrap();
+    fin.register_foreign_mapping(1, reg, &mut alloc).unwrap();
+    fin.add_member(1, reg, false, 4, &mut alloc).unwrap();
+    fin.add_guest(
+        2,
+        reg,
+        1,
+        true,
+        false,
+        GuestPhase::Destructor,
+        false,
+        5,
+        PREEMPTION_POINT_BOUND + 5,
+        &mut alloc,
+    )
+    .unwrap();
+    fin.cancel_region(reg, CancelKind::User).unwrap();
+    assert_eq!(
+        fin.drive_forced_finalization(reg, &mut alloc),
+        Err(FinalizerError::PreemptionBoundExceeded {
+            steps_without_yield: PREEMPTION_POINT_BOUND + 5,
+            bound: PREEMPTION_POINT_BOUND,
+        })
+    );
+    // Atomic failure preserved exact region state and protected teardown CPU!
+    assert_eq!(fin.region(reg).unwrap().phase, RegionPhase::Draining);
+    assert_eq!(
+        fin.region(reg).unwrap().protected_teardown_cpu,
+        TEARDOWN_RESERVE_PER_MAPPING
+    );
+    fin.verify_invariants().unwrap();
 }

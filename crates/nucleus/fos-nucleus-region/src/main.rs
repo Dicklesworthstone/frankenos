@@ -15,11 +15,19 @@ use fos_nucleus_region::cx::{
     CxError, CxManager, CxWire, DEADLINE_NEVER, DeriveRequest, EffectMask, EnforcementMode,
     LabelSet, PrincipalKind, PrincipalRef, reference_derive_limits,
 };
+use fos_nucleus_region::finalizer::{
+    ActorDisposition, BudgetPacer, FinalizerError, FinalizerRuntime, GuestPhase,
+    PREEMPTION_POINT_BOUND, PerCpuEscrow, TEARDOWN_RESERVE_PER_MAPPING,
+};
 use fos_nucleus_region::gateway::{
     AbiErr, AbiOutcome, ControlPage, GATEWAY_STUB_STRIDE, GatewayDispatcher, GatewayMapping,
     NATIVE_ABI_VERSION, NATIVE_CALL_TABLE, Personality, ProcessSpace, RetryClass, TeamPage,
     TrapDisposition, TrapRequest, bounded_team_deferral_ns, gateway_checkpoint, gateway_clock_read,
     run_abi_fuzz_campaign,
+};
+use fos_nucleus_region::process::{
+    MAPPING_BYTES, ProcessError, ProcessHygiene, ProcessManager, ProcessMapping, SpawnHandleEntry,
+    SpawnParent, SpawnSpec,
 };
 use fos_nucleus_region::ring::{
     CompletionRing, CqeStatus, DelegatedCxSlot, OpId, PollingBinding, RegBufState, RingError,
@@ -2290,6 +2298,542 @@ fn cmd_nuc17(case_id: &str) -> Result<(), String> {
     }
 }
 
+fn cmd_nuc11(case_id: &str) -> Result<(), String> {
+    let mut alloc = AllocBudget::unlimited();
+    let mut pm = ProcessManager::try_new(ROOT_REGION, &mut alloc).map_err(|e| format!("{e:?}"))?;
+    let lbl_base = LabelSet::new(0x01, 0x0F, 0x01, 0x01);
+    let lbl_h1 = LabelSet::new(0x02, 0x0F, 0x01, 0x01);
+    let lbl_h2 = LabelSet::new(0x04, 0x0F, 0x01, 0x01);
+
+    let (g1, g1_gen) = pm
+        .register_grant(101, Rights::READ.union(Rights::WRITE), lbl_h1, &mut alloc)
+        .map_err(|e| format!("{e:?}"))?;
+    let (g2, g2_gen) = pm
+        .register_grant(202, Rights::READ, lbl_h2, &mut alloc)
+        .map_err(|e| format!("{e:?}"))?;
+
+    let base_mappings = [
+        ProcessMapping {
+            va: 0x0040_0000,
+            backing_id: 10,
+            wipe_on_clone: false,
+            no_dump: false,
+            is_alias_of_wipe: false,
+            bytes: [0x11; MAPPING_BYTES],
+        },
+        ProcessMapping {
+            va: 0x0060_0000,
+            backing_id: 20,
+            wipe_on_clone: true,
+            no_dump: false,
+            is_alias_of_wipe: false,
+            bytes: [0x00; MAPPING_BYTES],
+        },
+        ProcessMapping {
+            va: 0x0070_0000,
+            backing_id: 20, // alias of backing_id 20 (WIPE_ON_CLONE)!
+            wipe_on_clone: false,
+            no_dump: false,
+            is_alias_of_wipe: false,
+            bytes: [0x00; MAPPING_BYTES],
+        },
+    ];
+
+    match case_id {
+        "fos-nwsa-stale-grant-refuses-spawn-no-partial-table" => {
+            // Revoke g2 so manifest contains 1 valid grant + 1 stale grant!
+            pm.revoke_grant(g2).map_err(|e| format!("{e:?}"))?;
+            let stale_handles = [
+                SpawnHandleEntry {
+                    target_slot: 0,
+                    grant_id: g1,
+                    expected_gen: g1_gen,
+                    requested_rights: Rights::READ,
+                },
+                SpawnHandleEntry {
+                    target_slot: 1,
+                    grant_id: g2,
+                    expected_gen: g2_gen,
+                    requested_rights: Rights::READ,
+                },
+            ];
+            let stale_spec = SpawnSpec {
+                executable_digest: 0xABCD_1101,
+                executable_sealed: true,
+                depot_admitted: true,
+                personality: Personality::Native,
+                isolation_domain: 1,
+                parent: SpawnParent::CallerRegion(ROOT_REGION),
+                spawner_label: lbl_base,
+                derived_cx_label: lbl_base,
+                args_label: lbl_base,
+                handles: &stale_handles,
+                mappings: &base_mappings,
+                deadline_ns: 1000,
+                cancelled: false,
+            };
+            let before_procs = pm.process_count();
+            let before_regs = pm.open_region_count();
+            if pm.process_spawn(&stale_spec, &mut alloc) != Err(ProcessError::StaleGrant) {
+                return Err("stale grant in spawn manifest was not refused".into());
+            }
+            if pm.process_count() != before_procs || pm.open_region_count() != before_regs {
+                return Err("failed stale-grant spawn published partial process or region".into());
+            }
+
+            // Unsealed/unadmitted executable (`FOS-INV-22`), missing `OPEN_CHILD`, missing `SPAWN_IN`,
+            // duplicate slots, cancelled & timed-out spawns MUST all refuse without leaking a process!
+            let valid_handles = [SpawnHandleEntry {
+                target_slot: 3,
+                grant_id: g1,
+                expected_gen: g1_gen,
+                requested_rights: Rights::READ,
+            }];
+            let valid_spec = SpawnSpec {
+                handles: &valid_handles,
+                ..stale_spec
+            };
+            let unsealed = SpawnSpec {
+                executable_sealed: false,
+                ..valid_spec.clone()
+            };
+            let no_open_child = SpawnSpec {
+                parent: SpawnParent::ExplicitRegion {
+                    region: ROOT_REGION,
+                    has_open_child: false,
+                },
+                ..valid_spec.clone()
+            };
+            let no_spawn_in = SpawnSpec {
+                parent: SpawnParent::ZoneRoot {
+                    zone_id: 7,
+                    root_region: ROOT_REGION,
+                    has_spawn_in: false,
+                },
+                ..valid_spec.clone()
+            };
+            if pm.process_spawn(&unsealed, &mut alloc)
+                != Err(ProcessError::ExecutableNotSealedOrAdmitted)
+                || pm.process_spawn(&no_open_child, &mut alloc)
+                    != Err(ProcessError::MissingParentRight)
+                || pm.process_spawn(&no_spawn_in, &mut alloc)
+                    != Err(ProcessError::MissingParentRight)
+            {
+                return Err("executable sealing or parent-right check failed".into());
+            }
+
+            // Valid spawn under explicit ZoneRoot with SPAWN_IN creates exact handle table + label floor!
+            let zone_spec = SpawnSpec {
+                parent: SpawnParent::ZoneRoot {
+                    zone_id: 7,
+                    root_region: ROOT_REGION,
+                    has_spawn_in: true,
+                },
+                ..valid_spec
+            };
+            let pid = pm
+                .process_spawn(&zone_spec, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let p = pm.process(pid).map_err(|e| format!("{e:?}"))?;
+            let expected_floor = lbl_base.join(lbl_h1);
+            if p.handles.len() != 1
+                || p.handles.as_slice()[0].slot != 3
+                || p.handles.as_slice()[0].object_id != 101
+                || p.handles.as_slice()[0].rights != Rights::READ
+                || p.effective_label != expected_floor
+            {
+                return Err("spawned handle table or FOS-INV-12 label floor mismatch".into());
+            }
+            pm.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            let exit = pm
+                .exit_process(pid, RegionOutcome::Ok, 0)
+                .map_err(|e| format!("{e:?}"))?;
+            if exit != (RegionOutcome::Ok, 0) {
+                return Err("unexpected process exit outcome".into());
+            }
+            pm.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-nwsa\",\"case\":\"{case_id}\",\"stale_grant_refused\":true,\"no_partial_table\":true,\"exact_handles\":1,\"label_floor_ok\":true}}"
+            );
+            Ok(())
+        }
+        "fos-s8qu-wipe-on-clone-sentinel-and-cold-template-parity" => {
+            let handles = [
+                SpawnHandleEntry {
+                    target_slot: 0,
+                    grant_id: g1,
+                    expected_gen: g1_gen,
+                    requested_rights: Rights::READ,
+                },
+                SpawnHandleEntry {
+                    target_slot: 1,
+                    grant_id: g2,
+                    expected_gen: g2_gen,
+                    requested_rights: Rights::READ,
+                },
+            ];
+            let spec = SpawnSpec {
+                executable_digest: 0xABCD_1102,
+                executable_sealed: true,
+                depot_admitted: true,
+                personality: Personality::Native,
+                isolation_domain: 1,
+                parent: SpawnParent::ExplicitRegion {
+                    region: ROOT_REGION,
+                    has_open_child: true,
+                },
+                spawner_label: lbl_base,
+                derived_cx_label: lbl_base,
+                args_label: lbl_base,
+                handles: &handles,
+                mappings: &base_mappings,
+                deadline_ns: 1000,
+                cancelled: false,
+            };
+
+            // 1. Spawn template source process, seed non-zero sentinel 0xA5 in BOTH WIPE_ON_CLONE and its alias!
+            let src_pid = pm
+                .process_spawn(&spec, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            pm.write_mapping_bytes(src_pid, 1, 0xA5)
+                .map_err(|e| format!("{e:?}"))?;
+            pm.write_mapping_bytes(src_pid, 2, 0xA5)
+                .map_err(|e| format!("{e:?}"))?;
+
+            // 2. Kernel quiescence checks MUST reject multi-threaded or obligated process EVEN when
+            //    `declared_snapshot_safe == true`!
+            pm.set_hygiene(
+                src_pid,
+                ProcessHygiene {
+                    thread_count: 2,
+                    declared_snapshot_safe: true,
+                    ..ProcessHygiene::default()
+                },
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            if pm.template_create(src_pid, true, &mut alloc) != Err(ProcessError::NotSingleThreaded)
+            {
+                return Err("multi-thread template was not rejected".into());
+            }
+            pm.set_hygiene(
+                src_pid,
+                ProcessHygiene {
+                    in_flight_obligations: 1,
+                    declared_snapshot_safe: true,
+                    ..ProcessHygiene::default()
+                },
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            if pm.template_create(src_pid, true, &mut alloc)
+                != Err(ProcessError::ObligationsInFlight)
+            {
+                return Err("obligated template was not rejected".into());
+            }
+            // Restore clean quiescence and refuse without snapshot right!
+            pm.set_hygiene(src_pid, ProcessHygiene::default())
+                .map_err(|e| format!("{e:?}"))?;
+            if pm.template_create(src_pid, false, &mut alloc)
+                != Err(ProcessError::MissingSnapshotRight)
+            {
+                return Err("missing snapshot right was not rejected".into());
+            }
+
+            let tpl = pm
+                .template_create(src_pid, true, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+
+            // 3. Cross-domain reuse MUST fail without recheck OR when caller label does not dominate retained floor!
+            let cross_spec = SpawnSpec {
+                isolation_domain: 2,
+                handles: &[], // does NOT carry lbl_h1 | lbl_h2!
+                ..spec.clone()
+            };
+            if pm.template_spawn(tpl, &cross_spec, false, &mut alloc)
+                != Err(ProcessError::CrossDomainTemplateDenied)
+                || pm.template_spawn(tpl, &cross_spec, true, &mut alloc)
+                    != Err(ProcessError::TemplateLabelFloorViolated)
+            {
+                return Err("cross-domain template floor guard failed".into());
+            }
+
+            // 4. Cold spawn vs Template spawn of ONE specification:
+            //    handles, unaffected mappings, labels identical; WIPE_ON_CLONE + alias 100% zeroed;
+            //    clone_generation strictly distinct!
+            let cold_pid = pm
+                .process_spawn(&spec, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let tpl_pid = pm
+                .template_spawn(tpl, &spec, false, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let rep = pm
+                .compare_cold_vs_template(cold_pid, tpl_pid)
+                .map_err(|e| format!("{e:?}"))?;
+            let tpl_proc = pm.process(tpl_pid).map_err(|e| format!("{e:?}"))?;
+            let alias_zero = tpl_proc.mappings.as_slice()[2].bytes == [0u8; MAPPING_BYTES];
+            if !rep.handles_identical
+                || !rep.unaffected_mappings_identical
+                || !rep.wipe_ranges_all_zero
+                || !alias_zero
+                || !rep.labels_identical
+                || !rep.clone_generations_distinct
+            {
+                return Err(format!(
+                    "cold vs template mismatch: rep={rep:?} alias_zero={alias_zero}"
+                ));
+            }
+            pm.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-s8qu\",\"case\":\"{case_id}\",\"wipe_ranges_all_zero\":true,\"alias_zeroed\":true,\"cold_template_parity\":true,\"clone_generations_distinct\":true}}"
+            );
+            Ok(())
+        }
+        other => Err(format!("unknown nuc11 case `{other}`")),
+    }
+}
+
+fn cmd_nuc20(case_id: &str) -> Result<(), String> {
+    let mut alloc = AllocBudget::unlimited();
+    match case_id {
+        "fos-24zq-zero-grace-noncooperative-guest-bounded-detach" => {
+            let mut rt = FinalizerRuntime::new();
+            // Cancelled caller region with ZERO user grace (`user_grace_cpu = 0`)!
+            let r_cancel = rt
+                .create_region(100, 0, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            // Unrelated healthy client region on the SAME isolated server domain (dom 10)!
+            let r_other = rt
+                .create_region(100, 10, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+
+            // Non-cooperative spinning member + non-cooperative isolated guest (during mutation)
+            // + nested child guest + unrelated healthy client guest!
+            rt.add_member(1, r_cancel, false, 16, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.add_guest(
+                100,
+                r_cancel,
+                10,
+                true,
+                false,
+                GuestPhase::DuringMutation,
+                false,
+                25,
+                24,
+                &mut alloc,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            rt.add_guest(
+                101,
+                r_other, // nested adoption carried on behalf of guest 100!
+                11,
+                true,
+                false,
+                GuestPhase::NestedAdoption {
+                    parent_guest_id: 100,
+                },
+                false,
+                15,
+                20,
+                &mut alloc,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            rt.add_guest(
+                200,
+                r_other,
+                10, // same isolated server domain as guest 100!
+                true,
+                true,
+                GuestPhase::Normal,
+                false,
+                25,
+                4,
+                &mut alloc,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+
+            rt.cancel_region(r_cancel, CancelKind::User)
+                .map_err(|e| format!("{e:?}"))?;
+            let rep = rt
+                .drive_forced_finalization(r_cancel, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if rep.steps_taken > PREEMPTION_POINT_BOUND
+                || rep.members_terminated != 1
+                || rep.guests_detached != 2
+                || rep.server_faulted
+                || rt.region(r_cancel).map_err(|e| format!("{e:?}"))?.phase != RegionPhase::Closed
+                || rt.guest_disposition(100)
+                    != Ok(ActorDisposition::DetachedCancelledTombstone {
+                        server_grace_cpu: 25,
+                    })
+                || rt.guest_disposition(101)
+                    != Ok(ActorDisposition::DetachedCancelledTombstone {
+                        server_grace_cpu: 15,
+                    })
+            {
+                return Err(format!("unexpected forced finalization report: {rep:?}"));
+            }
+
+            // Unrelated healthy client on same isolated domain completes cleanly with ZERO collateral damage!
+            rt.complete_client_guest(200)
+                .map_err(|e| format!("{e:?}"))?;
+            if rt.completed_unrelated_clients() != 1 {
+                return Err("unrelated client progress was blocked".into());
+            }
+
+            // §10.4 unisolated shared-heap lock-holding guest fences ONLY its own domain (dom 99)!
+            let r_uniso = rt
+                .create_region(100, 0, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.add_guest(
+                300,
+                r_uniso,
+                99,
+                false, // unisolated shared heap!
+                false,
+                GuestPhase::HoldingLock,
+                true,
+                10,
+                12,
+                &mut alloc,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            rt.cancel_region(r_uniso, CancelKind::Deadline)
+                .map_err(|e| format!("{e:?}"))?;
+            let rep_u = rt
+                .drive_forced_finalization(r_uniso, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if !rep_u.server_faulted {
+                return Err("unisolated lock-holding guest did not fence shared domain".into());
+            }
+
+            // Negative control (`FOS-INV-08`): actor exceeding PREEMPTION_POINT_BOUND MUST trip error
+            // atomically WITHOUT leaving the region partially mutated!
+            let r_over = rt
+                .create_region(100, 0, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.add_member(9, r_over, false, PREEMPTION_POINT_BOUND + 1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.cancel_region(r_over, CancelKind::User)
+                .map_err(|e| format!("{e:?}"))?;
+            if rt.drive_forced_finalization(r_over, &mut alloc)
+                != Err(FinalizerError::PreemptionBoundExceeded {
+                    steps_without_yield: PREEMPTION_POINT_BOUND + 1,
+                    bound: PREEMPTION_POINT_BOUND,
+                })
+                || rt.region(r_over).map_err(|e| format!("{e:?}"))?.phase != RegionPhase::Draining
+            {
+                return Err("over-bound actor did not trip atomic PreemptionBoundExceeded".into());
+            }
+
+            rt.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-24zq\",\"case\":\"{case_id}\",\"steps_taken\":{},\"bound\":{PREEMPTION_POINT_BOUND},\"guests_detached\":{},\"unrelated_clients_completed\":1,\"unisolated_fenced\":true,\"over_bound_caught\":true}}",
+                rep.steps_taken, rep.guests_detached
+            );
+            Ok(())
+        }
+        "fos-qp8s-foreign-mapping-reserve-escrow-recall-and-pacer" => {
+            let mut rt = FinalizerRuntime::new();
+            // Fixed object_id = 1, zero refill, exact budget for K = 6 foreign mappings (6 * 2 = 12 CPU)!
+            let k_max = 6u64;
+            let reg = rt
+                .create_region(k_max * TEARDOWN_RESERVE_PER_MAPPING, 0, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            for _ in 0..k_max {
+                rt.register_foreign_mapping(1, reg, &mut alloc)
+                    .map_err(|e| format!("{e:?}"))?;
+            }
+            // Mapping K+1 MUST be refused cleanly as UnfundedTeardownRefused!
+            if rt.register_foreign_mapping(1, reg, &mut alloc)
+                != Err(FinalizerError::UnfundedTeardownRefused)
+            {
+                return Err("unfunded foreign mapping K+1 was not refused".into());
+            }
+            rt.verify_invariants().map_err(|e| format!("{e:?}"))?;
+
+            // Cancel and forcibly finalize -> all K foreign mappings retire via pre-reserved protected CPU!
+            rt.cancel_region(reg, CancelKind::CostBudget)
+                .map_err(|e| format!("{e:?}"))?;
+            let rep = rt
+                .drive_forced_finalization(reg, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if rep.foreign_mappings_retired != k_max as u32
+                || rt.region(reg).map_err(|e| format!("{e:?}"))?.teardown_spent_cpu
+                    != k_max * TEARDOWN_RESERVE_PER_MAPPING
+            {
+                return Err(format!("foreign mapping retirement mismatch: {rep:?}"));
+            }
+            rt.verify_invariants().map_err(|e| format!("{e:?}"))?;
+
+            // Seeded fault control: inject missing reservation -> verify_invariants() MUST catch it!
+            let mut fault_rt = FinalizerRuntime::new();
+            let freg = fault_rt
+                .create_region(10, 0, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            fault_rt
+                .inject_unfunded_mapping_for_test(1, freg, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if fault_rt.verify_invariants()
+                != Err(FinalizerError::InvariantViolation(
+                    "missing foreign teardown reservation",
+                ))
+            {
+                return Err("seeded unfunded foreign mapping was NOT caught by oracle".into());
+            }
+
+            // Per-CPU escrow conservation across 8 CPUs with draws, spends, single-CPU & global recalls!
+            let mut escrow = PerCpuEscrow::new(8, 10_000).map_err(|e| format!("{e:?}"))?;
+            for cpu in 0..8usize {
+                escrow
+                    .draw(cpu, 500 + (cpu as u64) * 50)
+                    .map_err(|e| format!("{e:?}"))?;
+                escrow
+                    .spend_local(cpu, 120 + (cpu as u64) * 10)
+                    .map_err(|e| format!("{e:?}"))?;
+                escrow.verify_conservation().map_err(|e| format!("{e:?}"))?;
+            }
+            let _ = escrow.recall_cpu(3).map_err(|e| format!("{e:?}"))?;
+            escrow.verify_conservation().map_err(|e| format!("{e:?}"))?;
+            let _ = escrow.recall_all();
+            escrow.verify_conservation().map_err(|e| format!("{e:?}"))?;
+            if escrow.cpu_balance.iter().any(|&b| b != 0) {
+                return Err("recall_all left non-zero CPU escrow balance".into());
+            }
+
+            // BudgetPacer property check over 200 deterministic seeded tuples: sum(refills) == total_carve!
+            let mut seed = 0x2020_F051_0000_0001_u64;
+            for _ in 0..200 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let total_carve = (seed % 5000) + 1;
+                let per_period = ((seed >> 16) % 97) + 1;
+                let period_ns = ((seed >> 32) % 250) + 1;
+                let start_ns = (seed >> 48) % 1000;
+                let mut pacer = BudgetPacer::new(total_carve, per_period, period_ns, start_ns)
+                    .map_err(|e| format!("{e:?}"))?;
+                let mut now = start_ns;
+                let mut sum = 0u64;
+                while pacer.remaining() > 0 {
+                    sum += pacer.tick(now);
+                    now = now.saturating_add(period_ns * (((seed >> 8) % 3) + 1));
+                }
+                // Extra ticks after exhaustion MUST release 0!
+                sum += pacer.tick(now.saturating_add(period_ns * 10));
+                if sum != total_carve {
+                    return Err(format!(
+                        "pacer sum {sum} != total_carve {total_carve} (per={per_period}, period={period_ns})"
+                    ));
+                }
+            }
+
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-qp8s\",\"case\":\"{case_id}\",\"foreign_mappings_retired\":{k_max},\"unfunded_refused\":true,\"fault_control_caught\":true,\"escrow_cpus\":8,\"pacer_trials\":200}}"
+            );
+            Ok(())
+        }
+        other => Err(format!("unknown nuc20 case `{other}`")),
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     let res = match args.get(1).map(String::as_str) {
@@ -2312,8 +2856,16 @@ fn main() -> ExitCode {
             Some(c) => cmd_nuc17(c),
             None => Err("usage: fos-nucleus-region nuc17 <case>".into()),
         },
+        Some("nuc11") => match args.get(2).map(String::as_str) {
+            Some(c) => cmd_nuc11(c),
+            None => Err("usage: fos-nucleus-region nuc11 <case>".into()),
+        },
+        Some("nuc20") => match args.get(2).map(String::as_str) {
+            Some(c) => cmd_nuc20(c),
+            None => Err("usage: fos-nucleus-region nuc20 <case>".into()),
+        },
         _ => Err(
-            "usage: fos-nucleus-region <hand-worked|scenario|permit-matrix|nuc13|nuc07|nuc08|nuc17>"
+            "usage: fos-nucleus-region <hand-worked|scenario|permit-matrix|nuc13|nuc07|nuc08|nuc17|nuc11|nuc20>"
                 .into(),
         ),
     };
