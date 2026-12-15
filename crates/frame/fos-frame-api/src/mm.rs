@@ -635,6 +635,11 @@ impl KernelSlabHeap {
         self.slabs.iter().filter(|s| s.is_some()).count()
     }
 
+    pub fn has_cached_slot(&self, cpu: usize, bytes: usize) -> bool {
+        cpu < self.cpu_count
+            && Self::size_class_for(bytes).is_ok_and(|class| self.magazine_lens[cpu][class] != 0)
+    }
+
     pub fn cached_in_magazines(&self) -> usize {
         let mut total = 0usize;
         for per_cpu in self.magazine_lens.iter().take(self.cpu_count) {

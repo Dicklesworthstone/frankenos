@@ -117,14 +117,13 @@ impl Inbound {
         }
         self.rx.release(slot);
         Ok(Data {
-            len: buffer.len,
+            len: done.written,
             ..buffer
         })
     }
 
     fn reset(&mut self, buffer: impl FnMut(Data)) {
         self.rx.drain(buffer);
-        self.stopped = None;
     }
 }
 

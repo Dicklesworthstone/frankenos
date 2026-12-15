@@ -7,10 +7,12 @@ name = "fos-boot"
 version = "0.1.0"
 dependencies = [
  "fos-frame-aarch64",
+ "fos-frame-api",
  "fos-frame-mm",
  "fos-frame-sync",
  "fos-frame-x86_64",
  "fos-kernel-crypto",
+ "fos-nucleus-object",
  "fos-nucleus-region",
  "fos-nucleus-sched",
 ]
@@ -19,8 +21,13 @@ dependencies = [
 name = "fos-frame-aarch64"
 version = "0.1.0"
 dependencies = [
+ "fos-frame-api",
  "fos-frame-mm",
 ]
+
+[[package]]
+name = "fos-frame-api"
+version = "0.1.0"
 
 [[package]]
 name = "fos-frame-mm"
@@ -34,6 +41,7 @@ version = "0.1.0"
 name = "fos-frame-x86_64"
 version = "0.1.0"
 dependencies = [
+ "fos-frame-api",
  "fos-frame-mm",
 ]
 

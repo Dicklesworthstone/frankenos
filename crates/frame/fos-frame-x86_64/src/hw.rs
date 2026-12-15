@@ -912,7 +912,7 @@ fn install_checked_cr3(cfg: &HandoffConfig<'_>, heap: (u64, u64)) -> Result<u64,
         // Validate pristine entries before the CPU sets accessed and dirty bits.
         if !mapped(stack_before, cfg_end.saturating_sub(stack_before))
             || !BootStacks::check_backing(STACKS.get(), heap, cfg.frames, mapped)
-            || !cfg.frames.storage_mapped(mapped)
+            || !cfg.frames.prepare_heap(mapped)
             || !mapped(cfg_addr, core::mem::size_of_val(cfg) as u64)
             || !mapped(cfg.attempt.as_ptr() as u64, cfg.attempt.len() as u64)
             || cfg.boot.is_some_and(|input| !input.mapped(mapped))
@@ -1275,7 +1275,7 @@ pub fn early_bringup(cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEntry<'
 }
 
 pub type BspEntry<'a> = &'a mut dyn FnMut(
-    usize,
+    &fos_frame_mm::BootFrames,
     &mut dyn FnMut(usize) -> Result<u64, &'static str>,
     &mut dyn core::fmt::Write,
     &mut user::UserEntry<'_>,
@@ -1298,7 +1298,7 @@ fn run_workers(
     }
     let mut saved = [None; 2];
     enter(
-        cfg.frames.available(),
+        cfg.frames,
         &mut |id| {
             let context = saved.get_mut(id).ok_or("reason=worker_id")?;
             let top = BootStacks::top(STACKS.get(), id).ok_or("reason=worker_id")?;

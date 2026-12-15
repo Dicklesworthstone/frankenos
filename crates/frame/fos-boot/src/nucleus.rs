@@ -264,7 +264,7 @@ pub struct BootHeap {
     whole: [u8; HEAP_PAGES],
     slabs: KernelSlabHeap,
     budget: HeapBudget,
-    failed: bool,
+    closed: bool,
 }
 
 impl BootHeap {
@@ -279,12 +279,12 @@ impl BootHeap {
             whole: [0; HEAP_PAGES],
             slabs: KernelSlabHeap::single_cpu(),
             budget: HeapBudget::unlimited(),
-            failed: false,
+            closed: false,
         }
     }
 
     pub fn start(&mut self, base: usize, budget: HeapBudget) -> Result<(), &'static str> {
-        if self.frames.base != 0 || self.failed || self.frames.generation != 0 {
+        if self.frames.base != 0 || self.closed {
             return Err("reason=heap_reentry");
         }
         if base == 0 || !base.is_multiple_of(PAGE) || base.checked_add(HEAP_SIZE).is_none() {
@@ -297,7 +297,7 @@ impl BootHeap {
 
     pub fn allocate(&mut self, layout: core::alloc::Layout) -> Option<usize> {
         if self.frames.base == 0
-            || self.failed
+            || self.closed
             || layout.size() == 0
             || layout.size() > HEAP_SIZE
             || layout.align() > PAGE
@@ -318,7 +318,12 @@ impl BootHeap {
             self.whole[offset / PAGE] = layout.size().div_ceil(PAGE) as u8;
             return Some(self.frames.base + offset);
         }
-        if self.frames.available_frames() == 0 && self.slabs.cached_in_magazines() != 0 {
+        // Keep a matching cached slot even under pressure. Reclaiming its
+        // backing could require a refill after the last funded refill.
+        if self.frames.available_frames() == 0
+            && self.slabs.cached_in_magazines() != 0
+            && !self.slabs.has_cached_slot(0, size)
+        {
             self.slabs.drain_magazines(&mut self.frames).ok()?;
         }
         let handle = self
@@ -384,7 +389,7 @@ impl BootHeap {
 
     pub fn deallocate(&mut self, addr: usize, layout: core::alloc::Layout) {
         if self.release(addr, layout).is_err() {
-            self.failed = true;
+            self.closed = true;
         }
     }
 
@@ -395,7 +400,7 @@ impl BootHeap {
     /// Disable allocation even on failure. Never recycle a leaked window.
     pub fn finish(&mut self) -> Result<bool, &'static str> {
         if self.frames.base == 0
-            || self.failed
+            || self.closed
             || self.slabs.live_objects() != 0
             || self.slabs.drain_magazines(&mut self.frames).is_err()
             || self.slabs.active_slab_count() != 0
@@ -404,9 +409,10 @@ impl BootHeap {
             || self.whole.iter().any(|&n| n != 0)
             || self.frames.tags.iter().any(|&tag| tag != 0)
         {
-            self.failed = true;
+            self.closed = true;
             return Err("reason=heap_leak");
         }
+        self.closed = true;
         self.frames.base = 0;
         Ok(self.slabs.probe.total_allocs() > 0 && self.slabs.probe.total_refills() > 0)
     }

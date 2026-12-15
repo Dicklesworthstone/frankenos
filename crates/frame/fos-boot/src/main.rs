@@ -952,51 +952,62 @@ mod uefi_entry {
     }
 }
 
-// The bootstrap heap lives in reserved image data. Frame validates the
-// complete mapping under the installed root before the first allocation.
+// Only the allocation metadata lives in the image. Frame lends the BSP
+// a checked window of conventional RAM after the live census.
 #[cfg(target_os = "uefi")]
 #[repr(C, align(4096))]
 struct BspHeap {
-    pages: core::cell::UnsafeCell<[u8; fos_boot::nucleus::HEAP_SIZE]>,
-    runs: fos_boot::nucleus::PageRuns,
-    enabled: core::sync::atomic::AtomicBool,
+    state: core::cell::UnsafeCell<fos_boot::nucleus::BootHeap>,
+    busy: core::sync::atomic::AtomicBool,
 }
 
 #[cfg(target_os = "uefi")]
 #[global_allocator]
 static BSP_HEAP: BspHeap = BspHeap {
-    pages: core::cell::UnsafeCell::new([0; fos_boot::nucleus::HEAP_SIZE]),
-    runs: fos_boot::nucleus::PageRuns::new(),
-    enabled: core::sync::atomic::AtomicBool::new(false),
+    state: core::cell::UnsafeCell::new(fos_boot::nucleus::BootHeap::disabled()),
+    busy: core::sync::atomic::AtomicBool::new(false),
 };
 
 #[cfg(target_os = "uefi")]
-// SAFETY: No references to pages are exposed. Atomic claims are disjoint
-// and the final release synchronizes with any subsequent use of a run.
+// SAFETY: All access to the metadata goes through the atomic claim below.
+// No references into it escape and the interrupt handlers never allocate.
 #[allow(unsafe_code)]
 unsafe impl Sync for BspHeap {}
 
 #[cfg(target_os = "uefi")]
-// SAFETY: The first field is page aligned and has static lifetime. A live
-// run cannot be used by another allocation until dealloc releases its bits.
+impl BspHeap {
+    fn access<T>(&self, op: impl FnOnce(&mut fos_boot::nucleus::BootHeap) -> T) -> Option<T> {
+        use core::sync::atomic::Ordering;
+        self.busy
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()?;
+        // SAFETY: Only the successful claimant borrows state. Reentry refuses
+        // immediately. The borrow ends before the release publishes updates.
+        #[allow(unsafe_code)]
+        let result = unsafe { op(&mut *self.state.get()) };
+        self.busy.store(false, Ordering::Release);
+        Some(result)
+    }
+}
+
+#[cfg(target_os = "uefi")]
+// SAFETY: The only activation is within Frame's exclusive RAM loan. Slab
+// slots and whole runs are disjoint and all must drain before its return.
 #[allow(unsafe_code)]
 unsafe impl core::alloc::GlobalAlloc for BspHeap {
-    // SAFETY: Return only a claimed range respecting both size and alignment.
+    // SAFETY: The claimed address is aligned for the layout in identity-mapped
+    // physical RAM, outside Rust objects, and remains live until deallocation.
     unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
-        if !self.enabled.load(core::sync::atomic::Ordering::Acquire) {
-            return core::ptr::null_mut();
-        }
-        match self.runs.take(layout.size(), layout.align()) {
-            Some(offset) => self.pages.get().cast::<u8>().wrapping_add(offset),
-            None => core::ptr::null_mut(),
-        }
+        self.access(|heap| heap.allocate(layout)).flatten().map_or(
+            core::ptr::null_mut(),
+            core::ptr::with_exposed_provenance_mut,
+        )
     }
 
-    // SAFETY: GlobalAlloc requires the same layout and a live pointer
-    // returned by this allocator. All offsets are relative to pages.
+    // SAFETY: GlobalAlloc supplies the original layout and live pointer.
+    // A refused claim retains the allocation and prevents successful drain.
     unsafe fn dealloc(&self, ptr: *mut u8, layout: core::alloc::Layout) {
-        self.runs
-            .release(ptr.addr() - self.pages.get().addr(), layout.size());
+        let _ = self.access(|heap| heap.deallocate(ptr.addr(), layout));
     }
 }
 
@@ -1010,27 +1021,65 @@ fn heap_range() -> (u64, u64) {
 
 #[cfg(target_os = "uefi")]
 fn enter_nucleus(
-    pages: usize,
+    frames: &fos_frame_mm::BootFrames,
     resume: &mut dyn FnMut(usize) -> Result<u64, &'static str>,
     marker: &mut dyn core::fmt::Write,
     user: &mut fos_boot::nucleus::UserEntry<'_>,
     images: &fos_frame_mm::BootPages,
     seal: Option<&fos_boot::boot_info::BootSeal>,
 ) -> Result<(), &'static str> {
-    use core::sync::atomic::Ordering;
-    if BSP_HEAP.enabled.swap(true, Ordering::AcqRel) {
-        return Err("reason=heap_reentry");
+    use fos_boot::nucleus::{HEAP_PAGES, HEAP_SIZE, HeapBudget};
+    let (result, slab, remaining) = frames.with_heap(|base, pages| {
+        let base = usize::try_from(base).map_err(|_| "reason=heap_range")?;
+        let scrub = || {
+            let words = core::ptr::with_exposed_provenance_mut::<u64>(base);
+            // SAFETY: Both BSP entries use the final firmware map and Frame's
+            // checked supervisor RW+NX identity mapping. The loan covers this
+            // entire page-aligned range outside the image and all reservations.
+            // start checks arithmetic before the first scrub. No allocation is
+            // live here, either before publication or after successful drain.
+            #[allow(unsafe_code)]
+            unsafe {
+                for i in 0..HEAP_SIZE / 8 {
+                    words.add(i).write_volatile(0);
+                }
+                if !(0..HEAP_SIZE / 8).all(|i| words.add(i).read_volatile() == 0) {
+                    return Err("reason=heap_scrub");
+                }
+            }
+            Ok(())
+        };
+        BSP_HEAP
+            .access(|heap| {
+                heap.start(base, HeapBudget::unlimited())?;
+                if let Err(reason) = scrub() {
+                    heap.finish()?;
+                    return Err(reason);
+                }
+                Ok(())
+            })
+            .ok_or("reason=heap_reentry")??;
+        let program = fos_boot::nucleus::UserProgram {
+            enter: user,
+            handoff: seal.map(|seal| (seal, images)),
+        };
+        let result = fos_boot::nucleus::run(pages, resume, marker, None, Some(program));
+        let slab = BSP_HEAP
+            .access(|heap| heap.finish())
+            .ok_or("reason=heap_busy")??;
+        scrub()?;
+        Ok((result, slab, pages))
+    })?;
+    result?;
+    let reclaimed = frames
+        .available()
+        .checked_sub(remaining)
+        .ok_or("reason=heap_restore")?;
+    if !slab || reclaimed != HEAP_PAGES {
+        return Err("reason=heap_accounting");
     }
-    let program = fos_boot::nucleus::UserProgram {
-        enter: user,
-        handoff: seal.map(|seal| (seal, images)),
-    };
-    let result = fos_boot::nucleus::run(pages, resume, marker, None, Some(program));
-    BSP_HEAP.enabled.store(false, Ordering::Release);
-    if !BSP_HEAP.runs.empty() {
-        return Err("reason=heap_leak");
-    }
-    result
+    write!(marker, " heap={HEAP_PAGES} slab=1 reclaimed={reclaimed}")
+        .map_err(|_| "reason=heap_marker")
 }
 
 #[cfg(not(target_os = "uefi"))]

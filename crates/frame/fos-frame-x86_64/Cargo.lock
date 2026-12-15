@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "fos-frame-api"
+version = "0.1.0"
+
+[[package]]
 name = "fos-frame-mm"
 version = "0.1.0"
 
@@ -10,5 +14,6 @@ version = "0.1.0"
 name = "fos-frame-x86_64"
 version = "0.1.0"
 dependencies = [
+ "fos-frame-api",
  "fos-frame-mm",
 ]

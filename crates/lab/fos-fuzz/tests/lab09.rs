@@ -560,6 +560,29 @@ fn exercise_boot_heap(base: usize) {
     assert_eq!(heap.available_pages(), HEAP_PAGES);
     assert_eq!(heap.allocate(small), None);
 
+    // With no spare page or refill credit the matching cached slot is
+    // still usable. An eager drain here would destroy usable capacity.
+    let mut cached = BootHeap::disabled();
+    cached
+        .start(base, HeapBudget::with_refill_limit(1))
+        .unwrap();
+    let one = cached.allocate(small).unwrap();
+    let others = cached.allocate(large).unwrap();
+    cached.deallocate(one, small);
+    assert_eq!(cached.available_pages(), 0);
+    assert_eq!(cached.allocate(small), Some(one));
+    cached.deallocate(one, small);
+    cached.deallocate(others, large);
+    assert_eq!(cached.finish(), Ok(true));
+
+    let mut unused = BootHeap::disabled();
+    unused.start(base, HeapBudget::unlimited()).unwrap();
+    assert_eq!(unused.finish(), Ok(false));
+    assert_eq!(
+        unused.start(base, HeapBudget::unlimited()),
+        Err("reason=heap_reentry")
+    );
+
     for fail_at in 1..=8 {
         let mut heap = BootHeap::disabled();
         heap.start(base, HeapBudget::fail_on_refill(fail_at))
