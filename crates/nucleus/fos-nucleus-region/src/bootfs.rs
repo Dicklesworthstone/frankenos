@@ -81,7 +81,13 @@ fn b3_permute(m: &mut [u32; 16]) {
     *m = out;
 }
 
-fn b3_compress(cv: &[u32; 8], block_words: &[u32; 16], counter: u64, len: u32, flags: u32) -> [u32; 16] {
+fn b3_compress(
+    cv: &[u32; 8],
+    block_words: &[u32; 16],
+    counter: u64,
+    len: u32,
+    flags: u32,
+) -> [u32; 16] {
     let mut s = [
         cv[0],
         cv[1],
@@ -155,11 +161,23 @@ struct B3Out {
 
 impl B3Out {
     fn cv(&self) -> [u32; 8] {
-        b3_first8(b3_compress(&self.cv, &self.block_words, self.counter, self.block_len, self.flags))
+        b3_first8(b3_compress(
+            &self.cv,
+            &self.block_words,
+            self.counter,
+            self.block_len,
+            self.flags,
+        ))
     }
 
     fn root_digest(&self) -> [u8; BLAKE3_OUT_LEN] {
-        let words = b3_compress(&self.cv, &self.block_words, 0, self.block_len, self.flags | B3_ROOT);
+        let words = b3_compress(
+            &self.cv,
+            &self.block_words,
+            0,
+            self.block_len,
+            self.flags | B3_ROOT,
+        );
         let mut out = [0u8; BLAKE3_OUT_LEN];
         let mut i = 0;
         while i < 8 {
@@ -404,8 +422,8 @@ pub fn build_bootfs(
     budget: &mut AllocBudget,
 ) -> Result<BuiltBootfs, BootfsError> {
     // 1. Sort input indices lexicographically by path bytes (insertion sort, zero external crates!).
-    let mut order: FallibleVec<usize> =
-        FallibleVec::try_with_capacity(inputs.len(), budget).map_err(|_| BootfsError::OutOfMemory)?;
+    let mut order: FallibleVec<usize> = FallibleVec::try_with_capacity(inputs.len(), budget)
+        .map_err(|_| BootfsError::OutOfMemory)?;
     for (idx, inp) in inputs.iter().enumerate() {
         validate_path(inp.path)?;
         validate_sealed_mode(inp.mode)?;
@@ -478,7 +496,9 @@ pub fn build_bootfs(
     let mut image = FallibleVec::try_with_capacity(total_size as usize, budget)
         .map_err(|_| BootfsError::OutOfMemory)?;
     for _ in 0..(total_size as usize) {
-        image.try_push(0u8, budget).map_err(|_| BootfsError::OutOfMemory)?;
+        image
+            .try_push(0u8, budget)
+            .map_err(|_| BootfsError::OutOfMemory)?;
     }
 
     // Helper to copy a byte slice into `image` at offset.
@@ -527,12 +547,20 @@ pub fn build_bootfs(
         }
         let file_hash = compute_file_hash(per_file_hashes.as_slice());
 
-        write_at(&mut image, tbl_cursor, &(inp.path.len() as u16).to_le_bytes());
+        write_at(
+            &mut image,
+            tbl_cursor,
+            &(inp.path.len() as u16).to_le_bytes(),
+        );
         write_at(&mut image, tbl_cursor + 2, &inp.mode.to_le_bytes());
         write_at(&mut image, tbl_cursor + 4, &hash_idx.to_le_bytes());
         write_at(&mut image, tbl_cursor + 8, &page_count.to_le_bytes());
         write_at(&mut image, tbl_cursor + 12, &body_cursor.to_le_bytes());
-        write_at(&mut image, tbl_cursor + 20, &(inp.body.len() as u64).to_le_bytes());
+        write_at(
+            &mut image,
+            tbl_cursor + 20,
+            &(inp.body.len() as u64).to_le_bytes(),
+        );
         write_at(&mut image, tbl_cursor + 28, &file_hash);
         write_at(&mut image, tbl_cursor + 60, inp.path.as_bytes());
 
@@ -907,7 +935,7 @@ impl BootfsArchive {
         }
         let valid_len = ((e.body_len as usize)
             .saturating_sub((page_index as usize) * BOOTFS_PAGE_SIZE))
-            .min(BOOTFS_PAGE_SIZE);
+        .min(BOOTFS_PAGE_SIZE);
         Ok(&page_bytes[..valid_len])
     }
 

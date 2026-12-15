@@ -567,7 +567,12 @@ impl EvidenceRuntime {
     ) -> Result<bool, EvidenceError> {
         // Phase 1: Reserve audit slot BEFORE inspecting flow or moving handle!
         let res = self.try_reserve_ordinary_sync(zone_id, budget)?;
-        if !self.regions.as_slice().iter().any(|r| r.region == to_region) {
+        if !self
+            .regions
+            .as_slice()
+            .iter()
+            .any(|r| r.region == to_region)
+        {
             let _ = self.release_reservation(res.id);
             return Err(EvidenceError::InvalidRegion);
         }
@@ -584,7 +589,13 @@ impl EvidenceRuntime {
             }
         };
         if deny_controlled {
-            self.commit_ordinary_audit(res.id, from_region, AuditKind::FlowDenial, handle_id, budget)?;
+            self.commit_ordinary_audit(
+                res.id,
+                from_region,
+                AuditKind::FlowDenial,
+                handle_id,
+                budget,
+            )?;
             return Ok(false);
         }
         // Permitted move: update handle owner & bump generation, release unused denial reservation!
@@ -794,10 +805,20 @@ impl EvidenceRuntime {
         kind: ObjectKind,
         budget: &mut AllocBudget,
     ) -> Result<(), EvidenceError> {
-        if !self.regions.as_slice().iter().any(|r| r.region == owner_region) {
+        if !self
+            .regions
+            .as_slice()
+            .iter()
+            .any(|r| r.region == owner_region)
+        {
             return Err(EvidenceError::InvalidRegion);
         }
-        if self.handles.as_slice().iter().any(|h| h.handle_id == handle_id) {
+        if self
+            .handles
+            .as_slice()
+            .iter()
+            .any(|h| h.handle_id == handle_id)
+        {
             return Err(EvidenceError::HandleNotOwnedByCaller);
         }
         self.handles
@@ -898,7 +919,9 @@ impl EvidenceRuntime {
     /// Independent oracle validating subtree isolation on a returned `EnumerationCut` AND ring bounds!
     pub fn verify_enumeration_cut(&self, cut: &EnumerationCut) -> Result<(), EvidenceError> {
         if cut.obs_end_seq < cut.obs_start_seq {
-            return Err(EvidenceError::InvariantViolation("inverted obs seq bracket"));
+            return Err(EvidenceError::InvariantViolation(
+                "inverted obs seq bracket",
+            ));
         }
         for rec in cut.records.as_slice() {
             if !self.is_in_subtree(rec.region, cut.anchor_region) {
@@ -926,7 +949,9 @@ impl EvidenceRuntime {
             return Err(EvidenceError::InvariantViolation("teardown ring overflow"));
         }
         if self.supervision_ring.len() > self.supervision_cap {
-            return Err(EvidenceError::InvariantViolation("supervision ring overflow"));
+            return Err(EvidenceError::InvariantViolation(
+                "supervision ring overflow",
+            ));
         }
         if self.telemetry_ring.len() > self.telemetry_cap {
             return Err(EvidenceError::InvariantViolation("telemetry ring overflow"));
@@ -936,7 +961,8 @@ impl EvidenceRuntime {
                 "ordinary_reserved diverged from active_reservations",
             ));
         }
-        let any_drops = self.audit_drops_by_kind.iter().any(|&c| c > 0) || self.supervision_drops > 0;
+        let any_drops =
+            self.audit_drops_by_kind.iter().any(|&c| c > 0) || self.supervision_drops > 0;
         if any_drops && !self.audit_degraded {
             return Err(EvidenceError::InvariantViolation(
                 "unacknowledged audit drops without sticky audit_degraded (FOS-INV-33)",

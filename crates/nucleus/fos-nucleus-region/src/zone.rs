@@ -313,7 +313,12 @@ impl ZoneManager {
             if spec.budget.deadline > p.granted_budget.deadline {
                 return Err(ZoneError::DeadlineExceedsParent);
             }
-            (p.policy_epoch, p.free_cost, p.free_cpu, p.free_mem_guarantee)
+            (
+                p.policy_epoch,
+                p.free_cost,
+                p.free_cpu,
+                p.free_mem_guarantee,
+            )
         };
 
         // Pre-allocate child capability vector fallibly before mutating parent!
@@ -379,12 +384,7 @@ impl ZoneManager {
         Ok(child_id)
     }
 
-    pub fn spend_zone_budget(
-        &mut self,
-        id: ZoneId,
-        cost: u64,
-        cpu: u64,
-    ) -> Result<(), ZoneError> {
+    pub fn spend_zone_budget(&mut self, id: ZoneId, cost: u64, cpu: u64) -> Result<(), ZoneError> {
         let z = self.zones.get_mut(id.0).ok_or(ZoneError::InvalidZone)?;
         if z.phase != RegionPhase::Open {
             return Err(ZoneError::ZoneNotOpen);
@@ -437,7 +437,13 @@ impl ZoneManager {
         if new_epoch <= old_epoch {
             return Err(ZoneError::InvariantViolation("policy epoch must advance"));
         }
-        self.record_witness(id, parent, new_epoch, ZoneEventKind::DescriptorUpdated, alloc)?;
+        self.record_witness(
+            id,
+            parent,
+            new_epoch,
+            ZoneEventKind::DescriptorUpdated,
+            alloc,
+        )?;
         if let Some(z) = self.zones.get_mut(id.0) {
             z.policy_epoch = new_epoch;
         }

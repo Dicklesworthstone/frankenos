@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""RTM.07 G1 (`fos-i83f3` / `fos-5jsv`) integrated E2E harness for `init` supervision:
+- `fos-k82z`: reverse edge in bootstrap service graph rejects cycle before starting any affected
+  service; clean graph starts in exact dependency order with attenuated handles
+- `fos-psn9`: stop `witnessd`, fill ordinary audit slots, fault `blockd` -> refuse overlapping
+  restart before predecessor region closure, preserve non-borrowable `init` audit reserve with
+  zero recursive wait on Witness, restart cleanly after closure, and drain scrubbed G1 serial
+  audit with `audit-volatile` posture
+
+Prerequisites:
+  - Python 3.11+
+  - Compiled `fos-nucleus-region` binary (`--bin PATH`)
+
+Invocation:
+  python3 -IB scripts/test_rtm07_e2e.py --bin <path-to-fos-nucleus-region>
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+import uuid
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent
+
+FROZEN_CASES: tuple[tuple[str, str], ...] = (
+    ("fos-k82z-reject-cycle-and-start-bootstrap-graph-in-order", "fos-k82z"),
+    ("fos-psn9-non-overlapping-restart-under-tight-audit-reserve", "fos-psn9"),
+)
+
+
+def invoke(bin_path: Path, case_id: str, canary: str) -> tuple[int, str, str, int, bool]:
+    env = os.environ.copy()
+    env["FOS_RTM07_CANARY"] = canary
+    t0 = time.monotonic()
+    proc = subprocess.run(
+        [str(bin_path), "rtm07", case_id],
+        cwd=str(ROOT),
+        capture_output=True,
+        env=env,
+        check=False,
+        timeout=30,
+    )
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
+    out = proc.stdout.decode("utf-8", errors="replace")
+    err = proc.stderr.decode("utf-8", errors="replace")
+    leaked = canary in out or canary in err
+    return proc.returncode, out, err, elapsed_ms, leaked
+
+
+def check_unit_invariants(unit: str, p: dict[str, Any]) -> str | None:
+    if unit == "fos-k82z":
+        if not (
+            p.get("cycle_rejected")
+            and p.get("started_on_cycle") == 0
+            and p.get("ambient_escalation_refused")
+            and p.get("early_order_valid")
+            and p.get("handles_attenuated")
+        ):
+            return f"missing fos-k82z invariants: {p}"
+    elif unit == "fos-psn9":
+        if not (
+            p.get("ordinary_full_refused")
+            and p.get("overlap_refused")
+            and p.get("restarted_after_closure")
+            and p.get("recursive_witness_waits") == 0
+            and p.get("posture_audit_volatile")
+            and p.get("drained_serial_lines", 0) > 0
+            and p.get("max_concurrent_instances") == 1
+        ):
+            return f"missing fos-psn9 invariants: {p}"
+    return None
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="RTM.07 G1 init supervision E2E harness")
+    parser.add_argument("--bin", required=True, help="Path to compiled fos-nucleus-region binary")
+    args = parser.parse_args()
+    bin_path = Path(args.bin).resolve()
+    if not bin_path.is_file():
+        print(json.dumps({"status": "did-not-run", "reason": f"missing binary {bin_path}"}))
+        return 2
+
+    run_id = f"rtm07-{uuid.uuid4().hex[:10]}"
+    canary = f"CANARY_RTM07_{uuid.uuid4().hex[:10]}"
+    events: list[dict[str, Any]] = []
+
+    for case_id, unit in FROZEN_CASES:
+        rc1, out1, err1, ms1, lk1 = invoke(bin_path, case_id, canary)
+        rc2, out2, _, ms2, lk2 = invoke(bin_path, case_id, canary)
+        leaked = lk1 or lk2
+        replay = f"fos-nucleus-region rtm07 {case_id}"
+        ok = False
+        detail = "ok"
+        try:
+            p1 = json.loads(out1)
+            p2 = json.loads(out2)
+            if rc1 != 0 or rc2 != 0:
+                detail = f"exit codes rc1={rc1} rc2={rc2} err={err1[:200]!r}"
+            elif p1 != p2:
+                detail = "non-deterministic replay"
+            elif p1.get("status") != "passed" or p1.get("unit") != unit or p1.get("case") != case_id:
+                detail = f"unexpected payload: {p1}"
+            else:
+                inv_err = check_unit_invariants(unit, p1)
+                if inv_err is not None:
+                    detail = inv_err
+                else:
+                    ok = True
+        except Exception as exc:
+            detail = f"parse error: {exc}; stdout={out1[:200]!r}; stderr={err1[:200]!r}"
+
+        events.append({
+            "run": run_id,
+            "attempt": "attempt-1",
+            "step": len(events) + 1,
+            "case": case_id,
+            "unit": unit,
+            "evidence_class": "Simulated",
+            "fixture": hashlib.sha256(f"{case_id}:rtm07".encode()).hexdigest()[:16],
+            "first_divergence": "canary leaked" if leaked else (None if ok else detail),
+            "leaked_canary": leaked,
+            "elapsed_ms": ms1 + ms2,
+            "replay_cmd": replay,
+        })
+
+    expected_names = tuple(c[0] for c in FROZEN_CASES)
+    seen = Counter(e["case"] for e in events)
+    passed = sum(1 for e in events if e["first_divergence"] is None and not e["leaked_canary"])
+    failed = len(events) - passed
+    missing = sorted(set(expected_names) - set(seen))
+    unexpected = sorted(set(seen) - set(expected_names))
+    duplicates = sorted(c for c, n in seen.items() if n > 1)
+    ok_all = (
+        failed == 0
+        and not missing
+        and not unexpected
+        and not duplicates
+        and passed == len(FROZEN_CASES)
+    )
+
+    summary = {
+        "run": run_id,
+        "evidence_class": "Simulated",
+        "cases_total": len(FROZEN_CASES),
+        "cases_passed": passed,
+        "cases_failed": failed,
+        "missing": missing,
+        "unexpected": unexpected,
+        "duplicates": duplicates,
+        "status": "passed" if ok_all else "failed",
+        "events": events,
+    }
+    print(json.dumps(summary, indent=2, sort_keys=True))
+    return 0 if ok_all else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

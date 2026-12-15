@@ -459,12 +459,14 @@ impl PolicySnapshot {
         let mut sg = FallibleVec::try_with_capacity(self.standing_grants.len(), budget)
             .map_err(|_| WardenError::OutOfMemory)?;
         for &g in self.standing_grants.as_slice() {
-            sg.try_push(g, budget).map_err(|_| WardenError::OutOfMemory)?;
+            sg.try_push(g, budget)
+                .map_err(|_| WardenError::OutOfMemory)?;
         }
         let mut ag = FallibleVec::try_with_capacity(self.approval_grants.len(), budget)
             .map_err(|_| WardenError::OutOfMemory)?;
         for &g in self.approval_grants.as_slice() {
-            ag.try_push(g, budget).map_err(|_| WardenError::OutOfMemory)?;
+            ag.try_push(g, budget)
+                .map_err(|_| WardenError::OutOfMemory)?;
         }
         Ok(Self {
             snapshot_seq: self.snapshot_seq,
@@ -593,6 +595,7 @@ pub fn pure_decide(
         }
         if max_units == 0
             || max_bytes == 0
+            || ctx.qty_calls > max_units
             || ctx.qty_bytes > max_bytes
             || ctx.qty_cost > max_cost
         {
@@ -751,7 +754,10 @@ pub fn pure_decide(
     let (outcome, reason) = if saw_session_mismatch {
         (DecisionOutcome::Deny, DecisionReason::DeniedSessionMismatch)
     } else if saw_scope_sub {
-        (DecisionOutcome::Deny, DecisionReason::DeniedScopeSubstitution)
+        (
+            DecisionOutcome::Deny,
+            DecisionReason::DeniedScopeSubstitution,
+        )
     } else if saw_identity_mismatch {
         (
             DecisionOutcome::Deny,
@@ -920,8 +926,14 @@ impl Default for IndependentReceiver {
 /// Outcome of an idempotent operation-key retry lookup (`fos-bzti`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RetryResolution {
-    FreshReservation { permit_id: u64, intent_id: u64 },
-    ExistingIntent { intent_id: u64, receipt: Option<ReceiptOutcome> },
+    FreshReservation {
+        permit_id: u64,
+        intent_id: u64,
+    },
+    ExistingIntent {
+        intent_id: u64,
+        receipt: Option<ReceiptOutcome>,
+    },
 }
 
 /// `SEC.03 G1` Warden Engine + Broker Permit/Intent/Receipt State Machine (`FOS-INV-13`, `FOS-INV-29`, `FOS-INV-39`).
@@ -984,7 +996,10 @@ impl WardenEngine {
     }
 
     /// Capture an immutable snapshot of current policy inputs for pure decision replay (`fos-vtzj`).
-    pub fn capture_snapshot(&self, budget: &mut AllocBudget) -> Result<PolicySnapshot, WardenError> {
+    pub fn capture_snapshot(
+        &self,
+        budget: &mut AllocBudget,
+    ) -> Result<PolicySnapshot, WardenError> {
         self.snapshot.try_clone(budget)
     }
 
@@ -1127,7 +1142,9 @@ impl WardenEngine {
                 DecisionReason::DeniedSessionMismatch => WardenError::SessionMismatch,
                 DecisionReason::DeniedIdentityHashMismatch => WardenError::IdentityHashMismatch,
                 DecisionReason::DeniedScopeSubstitution => WardenError::ScopeSubstitutionDenied,
-                DecisionReason::DeniedIncompleteCoverage => WardenError::IncompleteExecutionCoverage,
+                DecisionReason::DeniedIncompleteCoverage => {
+                    WardenError::IncompleteExecutionCoverage
+                }
                 DecisionReason::DeniedStaleAuthority => WardenError::StaleAuthorityGeneration,
                 DecisionReason::DeniedAllowanceExhausted => WardenError::GrantAllowanceExhausted,
                 DecisionReason::DeniedMissingCompensation => WardenError::MissingCompensationForR2,
@@ -1336,26 +1353,6 @@ impl WardenEngine {
             return Err(WardenError::IntentNotDurable);
         }
 
-        // Spend concrete permit atomically BEFORE external release!
-        if let Some(pm) = self.permits.get_mut(ppos) {
-            pm.state = PermitState::Spent;
-        }
-        if let Some(im) = self.intents.get_mut(ipos) {
-            im.dispatched_externally = true;
-        }
-
-        receiver.observe(
-            ObservedDispatch {
-                intent_id: intent.intent_id,
-                permit_id: permit.permit_id,
-                broker_id,
-                identity_hash: permit.identity_hash,
-                dispatch_hash: permit.dispatch_hash,
-                mediation: self.mediation,
-            },
-            budget,
-        )?;
-
         let outcome = if simulate_lost_reply {
             ReceiptOutcome::Unknown
         } else {
@@ -1370,9 +1367,39 @@ impl WardenEngine {
             probe_deadline_ns,
             resolves_receipt_id: None,
         };
+        // Stage receipt slot BEFORE external dispatch so OOM can NEVER leave an unreceipted external effect!
         self.receipts
             .try_push(receipt, budget)
             .map_err(|_| WardenError::OutOfMemory)?;
+
+        // Spend concrete permit atomically BEFORE external release, rolling back both permit & receipt
+        // if receiver staging fails with OOM before external delivery!
+        if let Some(pm) = self.permits.get_mut(ppos) {
+            pm.state = PermitState::Spent;
+        }
+        if let Some(im) = self.intents.get_mut(ipos) {
+            im.dispatched_externally = true;
+        }
+        if let Err(e) = receiver.observe(
+            ObservedDispatch {
+                intent_id: intent.intent_id,
+                permit_id: permit.permit_id,
+                broker_id,
+                identity_hash: permit.identity_hash,
+                dispatch_hash: permit.dispatch_hash,
+                mediation: self.mediation,
+            },
+            budget,
+        ) {
+            let _ = self.receipts.pop();
+            if let Some(pm) = self.permits.get_mut(ppos) {
+                pm.state = PermitState::Live;
+            }
+            if let Some(im) = self.intents.get_mut(ipos) {
+                im.dispatched_externally = false;
+            }
+            return Err(e);
+        }
         self.next_receipt_id += 1;
         Ok(receipt)
     }
@@ -1551,7 +1578,10 @@ impl HostedPolicyAdapter {
         if !self.running {
             return Err(WardenError::PolicyAdapterUnavailable);
         }
-        let (permit_id, intent_id) = match self.engine.reserve_permit_and_intent(proposal, now_ns, budget)? {
+        let (permit_id, intent_id) = match self
+            .engine
+            .reserve_permit_and_intent(proposal, now_ns, budget)?
+        {
             RetryResolution::FreshReservation {
                 permit_id,
                 intent_id,

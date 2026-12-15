@@ -145,7 +145,9 @@ pub struct ComponentLintProfile {
 /// Check the mandatory component lint set (`NUC.16` acceptance criterion).
 pub const fn check_component_lint(profile: ComponentLintProfile) -> Result<(), ContainmentError> {
     if profile.has_recursion {
-        return Err(ContainmentError::LintRejected("recursion forbidden in component"));
+        return Err(ContainmentError::LintRejected(
+            "recursion forbidden in component",
+        ));
     }
     if profile.has_shared_mutable_static {
         return Err(ContainmentError::LintRejected(
@@ -245,11 +247,9 @@ impl ContainmentRuntime {
     ) -> Result<InstanceId, ContainmentError> {
         if protection_key == 0
             || arena_pages == 0
-            || self
-                .instances
-                .as_slice()
-                .iter()
-                .any(|inst| inst.state == InstanceState::Active && inst.protection_key == protection_key)
+            || self.instances.as_slice().iter().any(|inst| {
+                inst.state == InstanceState::Active && inst.protection_key == protection_key
+            })
         {
             return Err(ContainmentError::DuplicateProtectionKey);
         }
@@ -526,7 +526,12 @@ impl ContainmentRuntime {
             return Err(ContainmentError::InstanceFaulted);
         }
         if t.core_depth == 0 {
-            self.inject_component_fault(t.instance, thread_id, ComponentFaultKind::HandlerTimeout, budget)?;
+            self.inject_component_fault(
+                t.instance,
+                thread_id,
+                ComponentFaultKind::HandlerTimeout,
+                budget,
+            )?;
             return Ok(true);
         }
         if can_finish_safely {

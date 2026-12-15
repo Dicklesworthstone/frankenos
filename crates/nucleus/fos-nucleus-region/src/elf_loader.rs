@@ -187,7 +187,14 @@ pub fn load_static_elf64(
     ledger: &mut LoaderResourceLedger,
     budget: &mut AllocBudget,
 ) -> Result<StagedElfImage, ElfError> {
-    let res = parse_elf64_inner(image, expected_isa, page_size, pie_load_bias, allow_exec_stack, budget);
+    let res = parse_elf64_inner(
+        image,
+        expected_isa,
+        page_size,
+        pie_load_bias,
+        allow_exec_stack,
+        budget,
+    );
     match res {
         Ok(staged) => {
             ledger.live_images += 1;
@@ -324,7 +331,9 @@ fn parse_elf64_inner(
                 if p_align != 0 && !p_align.is_power_of_two() {
                     return Err(ElfError::SegmentAlignmentMismatch);
                 }
-                if (p_offset % page_size) != (p_vaddr % page_size) {
+                if (p_offset % page_size) != (p_vaddr % page_size)
+                    || (p_align > 1 && (p_offset % p_align) != (p_vaddr % p_align))
+                {
                     return Err(ElfError::SegmentAlignmentMismatch);
                 }
                 let mapped_va = p_vaddr
@@ -334,7 +343,8 @@ fn parse_elf64_inner(
                     .checked_add(p_memsz)
                     .ok_or(ElfError::InvalidSegmentBounds)?;
                 let va_start = page_down(mapped_va, page_size);
-                let va_end = page_up(mapped_end, page_size).ok_or(ElfError::InvalidSegmentBounds)?;
+                let va_end =
+                    page_up(mapped_end, page_size).ok_or(ElfError::InvalidSegmentBounds)?;
                 if va_start == 0 || va_end > USER_VA_LIMIT || va_end <= va_start {
                     return Err(ElfError::InvalidSegmentBounds);
                 }
@@ -380,11 +390,19 @@ fn parse_elf64_inner(
         return Err(ElfError::InvalidSegmentBounds);
     }
 
+    let resolved_phdr_va = match phdr_va {
+        Some(v) => v,
+        None => segments.as_slice()[0]
+            .va_start
+            .checked_add(e_phoff)
+            .ok_or(ElfError::InvalidPhdrTable)?,
+    };
+
     Ok(StagedElfImage {
         isa: expected_isa,
         is_pie,
         entry_va,
-        phdr_va: phdr_va.unwrap_or(segments.as_slice()[0].va_start + e_phoff),
+        phdr_va: resolved_phdr_va,
         phnum: e_phnum,
         page_size,
         segments,
@@ -448,28 +466,77 @@ pub fn build_initial_stack(
     sp &= !15;
 
     let auxv_pairs: [AuxvEntry; 14] = [
-        AuxvEntry { tag: AT_PHDR, val: staged.phdr_va },
-        AuxvEntry { tag: AT_PHENT, val: ELF64_PHDR_SIZE as u64 },
-        AuxvEntry { tag: AT_PHNUM, val: u64::from(staged.phnum) },
-        AuxvEntry { tag: AT_PAGESZ, val: staged.page_size },
-        AuxvEntry { tag: AT_BASE, val: 0 },
-        AuxvEntry { tag: AT_FLAGS, val: 0 },
-        AuxvEntry { tag: AT_ENTRY, val: staged.entry_va },
-        AuxvEntry { tag: AT_UID, val: 0 },
-        AuxvEntry { tag: AT_EUID, val: 0 },
-        AuxvEntry { tag: AT_GID, val: 0 },
-        AuxvEntry { tag: AT_EGID, val: 0 },
-        AuxvEntry { tag: AT_SECURE, val: 0 },
-        AuxvEntry { tag: AT_RANDOM, val: random_va },
-        AuxvEntry { tag: AT_SYSINFO_EHDR, val: vdso_base },
+        AuxvEntry {
+            tag: AT_PHDR,
+            val: staged.phdr_va,
+        },
+        AuxvEntry {
+            tag: AT_PHENT,
+            val: ELF64_PHDR_SIZE as u64,
+        },
+        AuxvEntry {
+            tag: AT_PHNUM,
+            val: u64::from(staged.phnum),
+        },
+        AuxvEntry {
+            tag: AT_PAGESZ,
+            val: staged.page_size,
+        },
+        AuxvEntry {
+            tag: AT_BASE,
+            val: 0,
+        },
+        AuxvEntry {
+            tag: AT_FLAGS,
+            val: 0,
+        },
+        AuxvEntry {
+            tag: AT_ENTRY,
+            val: staged.entry_va,
+        },
+        AuxvEntry {
+            tag: AT_UID,
+            val: 0,
+        },
+        AuxvEntry {
+            tag: AT_EUID,
+            val: 0,
+        },
+        AuxvEntry {
+            tag: AT_GID,
+            val: 0,
+        },
+        AuxvEntry {
+            tag: AT_EGID,
+            val: 0,
+        },
+        AuxvEntry {
+            tag: AT_SECURE,
+            val: 0,
+        },
+        AuxvEntry {
+            tag: AT_RANDOM,
+            val: random_va,
+        },
+        AuxvEntry {
+            tag: AT_SYSINFO_EHDR,
+            val: vdso_base,
+        },
     ];
-    let mut auxv =
-        FallibleVec::try_with_capacity(auxv_pairs.len() + 1, budget).map_err(|_| ElfError::OutOfMemory)?;
-    for entry in auxv_pairs {
-        auxv.try_push(entry, budget).map_err(|_| ElfError::OutOfMemory)?;
-    }
-    auxv.try_push(AuxvEntry { tag: AT_NULL, val: 0 }, budget)
+    let mut auxv = FallibleVec::try_with_capacity(auxv_pairs.len() + 1, budget)
         .map_err(|_| ElfError::OutOfMemory)?;
+    for entry in auxv_pairs {
+        auxv.try_push(entry, budget)
+            .map_err(|_| ElfError::OutOfMemory)?;
+    }
+    auxv.try_push(
+        AuxvEntry {
+            tag: AT_NULL,
+            val: 0,
+        },
+        budget,
+    )
+    .map_err(|_| ElfError::OutOfMemory)?;
 
     // Count exact u64 words: 1 (argc) + argv.len() + 1 (NULL) + envp.len() + 1 (NULL) + 2*auxv.len().
     let word_count = 1 + argv.len() + 1 + envp.len() + 1 + auxv.len() * 2;
@@ -480,7 +547,9 @@ pub fn build_initial_stack(
     }
     sp = sp.checked_sub(frame_bytes).ok_or(ElfError::StackOverflow)?;
     if !sp.is_multiple_of(16) {
-        return Err(ElfError::InvariantViolation("initial_sp not 16-byte aligned"));
+        return Err(ElfError::InvariantViolation(
+            "initial_sp not 16-byte aligned",
+        ));
     }
 
     let mut words =
@@ -489,16 +558,28 @@ pub fn build_initial_stack(
         .try_push(argv.len() as u64, budget)
         .map_err(|_| ElfError::OutOfMemory)?;
     for &p in argv_ptrs.as_slice() {
-        words.try_push(p, budget).map_err(|_| ElfError::OutOfMemory)?;
+        words
+            .try_push(p, budget)
+            .map_err(|_| ElfError::OutOfMemory)?;
     }
-    words.try_push(0, budget).map_err(|_| ElfError::OutOfMemory)?;
+    words
+        .try_push(0, budget)
+        .map_err(|_| ElfError::OutOfMemory)?;
     for &p in envp_ptrs.as_slice() {
-        words.try_push(p, budget).map_err(|_| ElfError::OutOfMemory)?;
+        words
+            .try_push(p, budget)
+            .map_err(|_| ElfError::OutOfMemory)?;
     }
-    words.try_push(0, budget).map_err(|_| ElfError::OutOfMemory)?;
+    words
+        .try_push(0, budget)
+        .map_err(|_| ElfError::OutOfMemory)?;
     for a in auxv.as_slice() {
-        words.try_push(a.tag, budget).map_err(|_| ElfError::OutOfMemory)?;
-        words.try_push(a.val, budget).map_err(|_| ElfError::OutOfMemory)?;
+        words
+            .try_push(a.tag, budget)
+            .map_err(|_| ElfError::OutOfMemory)?;
+        words
+            .try_push(a.val, budget)
+            .map_err(|_| ElfError::OutOfMemory)?;
     }
 
     Ok(InitialUserStack {
@@ -552,10 +633,32 @@ impl TlsThreadRuntime {
         initial_sentinel: u64,
         budget: &mut AllocBudget,
     ) -> Result<ThreadTlsBlock, ElfError> {
+        if self.threads.as_slice().iter().any(|t| t.tid == tid) {
+            return Err(ElfError::InvalidThread);
+        }
+        if template.align == 0 || !template.align.is_power_of_two() {
+            return Err(ElfError::InvalidTlsTemplate);
+        }
         let align = template.align.max(16);
-        let aligned_data = (template.mem_size + align - 1) & !(align - 1);
-        let base = (self.next_tls_va + align - 1) & !(align - 1);
+        let aligned_data = template
+            .mem_size
+            .checked_add(align - 1)
+            .ok_or(ElfError::InvalidTlsTemplate)?
+            & !(align - 1);
+        let base = self
+            .next_tls_va
+            .checked_add(align - 1)
+            .ok_or(ElfError::InvalidTlsTemplate)?
+            & !(align - 1);
         let tcb_size = 64u64;
+        let next_va = base
+            .checked_add(aligned_data)
+            .and_then(|v| v.checked_add(tcb_size))
+            .and_then(|v| v.checked_add(64))
+            .ok_or(ElfError::InvalidTlsTemplate)?;
+        if next_va > USER_VA_LIMIT {
+            return Err(ElfError::InvalidTlsTemplate);
+        }
         // System V Variant II (`x86_64`): TP points AFTER TLS data (to TCB);
         // System V Variant I (`aarch64`): TP points AT TCB immediately BEFORE TLS data!
         let tp = match self.isa {
@@ -572,7 +675,7 @@ impl TlsThreadRuntime {
         self.threads
             .try_push(blk, budget)
             .map_err(|_| ElfError::OutOfMemory)?;
-        self.next_tls_va = base + aligned_data + tcb_size + 64;
+        self.next_tls_va = next_va;
         Ok(blk)
     }
 
@@ -613,7 +716,9 @@ impl TlsThreadRuntime {
             .copied()
             .ok_or(ElfError::InvalidThread)?;
         if t.thread_pointer != self.active_tp_reg {
-            return Err(ElfError::InvariantViolation("active TP register diverged from current thread"));
+            return Err(ElfError::InvariantViolation(
+                "active TP register diverged from current thread",
+            ));
         }
         Ok(t.sentinel_slot)
     }
@@ -644,7 +749,8 @@ pub fn build_minimal_elf64_image(
     let phnum: u16 = 1 + u16::from(include_tls) + u16::from(exec_stack);
     let code_off = 0x1000u64;
     let total_len = (code_off as usize) + code_bytes.len().max(64);
-    let mut img = FallibleVec::try_with_capacity(total_len, budget).map_err(|_| ElfError::OutOfMemory)?;
+    let mut img =
+        FallibleVec::try_with_capacity(total_len, budget).map_err(|_| ElfError::OutOfMemory)?;
     for _ in 0..total_len {
         img.try_push(0, budget).map_err(|_| ElfError::OutOfMemory)?;
     }

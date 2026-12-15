@@ -739,19 +739,11 @@ impl CompletionRing {
     }
 
     /// `fos-71r7`: Add credits to a live multishot op; rejects retired/stale ops without reviving!
-    pub fn add_credits(
-        &mut self,
-        op_id: OpId,
-        op_gen: u64,
-        delta: u32,
-    ) -> Result<u32, RingError> {
+    pub fn add_credits(&mut self, op_id: OpId, op_gen: u64, delta: u32) -> Result<u32, RingError> {
         if delta == 0 {
             return Err(RingError::InvalidCredits);
         }
-        let op = self
-            .ops
-            .get_mut(op_id.0)
-            .ok_or(RingError::StaleOperation)?;
+        let op = self.ops.get_mut(op_id.0).ok_or(RingError::StaleOperation)?;
         if !op.is_multishot || op.terminal_emitted || op.generation != op_gen {
             return Err(RingError::StaleOperation);
         }
@@ -775,9 +767,7 @@ impl CompletionRing {
         default_label: LabelSet,
     ) -> Result<(RegionId, Rights, LabelSet), RingError> {
         if (sqe.flags & SQE_FLAG_EXPLICIT_CX) != 0 {
-            let slot_ref = sqe
-                .explicit_cx
-                .ok_or(RingError::RevokedDelegationSlot)?;
+            let slot_ref = sqe.explicit_cx.ok_or(RingError::RevokedDelegationSlot)?;
             let slot = self
                 .delegated_slots
                 .as_slice()
@@ -1040,10 +1030,7 @@ impl CompletionRing {
         budget: &mut AllocBudget,
     ) -> Result<(), RingError> {
         let (is_pre_cancelled, op_kind) = {
-            let rec = self
-                .ops
-                .get_mut(op_id.0)
-                .ok_or(RingError::StaleOperation)?;
+            let rec = self.ops.get_mut(op_id.0).ok_or(RingError::StaleOperation)?;
             if rec.terminal_emitted || rec.dispatched {
                 return Ok(());
             }

@@ -24,6 +24,7 @@ pub mod page_cache;
 pub mod process;
 pub mod ring;
 pub mod vfs;
+pub mod virtio_pci;
 pub mod virtqueue_guard;
 pub mod warden;
 pub mod zone;

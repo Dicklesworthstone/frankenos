@@ -376,10 +376,10 @@ impl PageCacheRuntime {
         if total_frames == 0 || reserve_wb_slots == 0 {
             return Err(CacheError::InvalidRange);
         }
-        let mut frames =
-            FallibleVec::try_with_capacity(total_frames, budget).map_err(|_| CacheError::OutOfMemory)?;
-        let mut free_frames =
-            FallibleVec::try_with_capacity(total_frames, budget).map_err(|_| CacheError::OutOfMemory)?;
+        let mut frames = FallibleVec::try_with_capacity(total_frames, budget)
+            .map_err(|_| CacheError::OutOfMemory)?;
+        let mut free_frames = FallibleVec::try_with_capacity(total_frames, budget)
+            .map_err(|_| CacheError::OutOfMemory)?;
         for i in 0..total_frames {
             frames
                 .try_push(CacheFrame::empty(i), budget)
@@ -389,12 +389,12 @@ impl PageCacheRuntime {
                 .try_push(total_frames - 1 - i, budget)
                 .map_err(|_| CacheError::OutOfMemory)?;
         }
-        let s3_small =
-            FallibleVec::try_with_capacity(total_frames, budget).map_err(|_| CacheError::OutOfMemory)?;
-        let s3_main =
-            FallibleVec::try_with_capacity(total_frames, budget).map_err(|_| CacheError::OutOfMemory)?;
-        let s3_ghost =
-            FallibleVec::try_with_capacity(total_frames, budget).map_err(|_| CacheError::OutOfMemory)?;
+        let s3_small = FallibleVec::try_with_capacity(total_frames, budget)
+            .map_err(|_| CacheError::OutOfMemory)?;
+        let s3_main = FallibleVec::try_with_capacity(total_frames, budget)
+            .map_err(|_| CacheError::OutOfMemory)?;
+        let s3_ghost = FallibleVec::try_with_capacity(total_frames, budget)
+            .map_err(|_| CacheError::OutOfMemory)?;
         let mut reserve_wb = FallibleVec::try_with_capacity(reserve_wb_slots, budget)
             .map_err(|_| CacheError::OutOfMemory)?;
         for _ in 0..reserve_wb_slots {
@@ -527,7 +527,12 @@ impl PageCacheRuntime {
         dirty_quota_limit: u64,
         budget: &mut AllocBudget,
     ) -> Result<u64, CacheError> {
-        if self.mounts.as_slice().iter().any(|m| m.mount_id == mount_id) {
+        if self
+            .mounts
+            .as_slice()
+            .iter()
+            .any(|m| m.mount_id == mount_id)
+        {
             return Err(CacheError::InvalidMount);
         }
         self.mounts
@@ -612,9 +617,7 @@ impl PageCacheRuntime {
         }
         let kind = match kind {
             VmoKind::PagerBacked {
-                mount_id,
-                inode_id,
-                ..
+                mount_id, inode_id, ..
             } => {
                 let m = self.mount(mount_id)?;
                 VmoKind::PagerBacked {
@@ -681,6 +684,15 @@ impl PageCacheRuntime {
         if src.revoked {
             return Err(CacheError::AccessFenced);
         }
+        // Collect live source pages BEFORE creating `snap_id` so OOM leaves ZERO orphaned VMOs!
+        let mut to_copy: FallibleVec<(u64, bool, [u8; CACHE_PAGE_BYTES])> = FallibleVec::new();
+        for f in self.frames.as_slice() {
+            if f.lifecycle == FrameLifecycle::Live && f.owner_vmo == Some(source_vmo) && !f.fenced {
+                to_copy
+                    .try_push((f.page_index, f.dirty, f.bytes), budget)
+                    .map_err(|_| CacheError::OutOfMemory)?;
+            }
+        }
         let snap_id = self.create_vmo(
             VmoKind::SealedFileSnapshot {
                 source_vmo,
@@ -694,15 +706,6 @@ impl PageCacheRuntime {
             src.no_dump, // monotone NO_DUMP!
             budget,
         )?;
-        // Copy every live page of `source_vmo` into snapshot-owned distinct frames!
-        let mut to_copy: FallibleVec<(u64, bool, [u8; CACHE_PAGE_BYTES])> = FallibleVec::new();
-        for f in self.frames.as_slice() {
-            if f.lifecycle == FrameLifecycle::Live && f.owner_vmo == Some(source_vmo) && !f.fenced {
-                to_copy
-                    .try_push((f.page_index, f.dirty, f.bytes), budget)
-                    .map_err(|_| CacheError::OutOfMemory)?;
-            }
-        }
         for &(pidx, was_dirty, bytes) in to_copy.as_slice() {
             let fid = match self.alloc_frame_for_vmo(snap_id, pidx, was_dirty) {
                 Ok(f) => f,
@@ -749,7 +752,13 @@ impl PageCacheRuntime {
             src.no_dump,
             budget,
         )?;
-        let dst_fid = self.alloc_frame_for_vmo(child, page_index, false)?;
+        let dst_fid = match self.alloc_frame_for_vmo(child, page_index, false) {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = self.revoke_vmo(child);
+                return Err(e);
+            }
+        };
         if let Some(fm) = self.frames.get_mut(dst_fid) {
             fm.bytes = src_bytes;
         }
@@ -923,7 +932,10 @@ impl PageCacheRuntime {
                 bytes: [0u8; CACHE_PAGE_BYTES],
             };
         }
-        if matches!(v.kind, VmoKind::PagerBacked { .. } | VmoKind::SealedDepot { .. }) {
+        if matches!(
+            v.kind,
+            VmoKind::PagerBacked { .. } | VmoKind::SealedDepot { .. }
+        ) {
             self.s3_insert_preallocated(vmo_id, page_index, fid);
         }
         Ok(fid)
@@ -974,7 +986,12 @@ impl PageCacheRuntime {
         waiter_id: u64,
         budget: &mut AllocBudget,
     ) -> Result<FaultAction, CacheError> {
-        if self.waiters.as_slice().iter().any(|w| w.waiter_id == waiter_id) {
+        if self
+            .waiters
+            .as_slice()
+            .iter()
+            .any(|w| w.waiter_id == waiter_id)
+        {
             return Err(CacheError::InvalidRequest);
         }
         // Brief metadata lock ONLY for lookup/registration; ALWAYS dropped BEFORE emitting pager IPC!
@@ -1136,11 +1153,14 @@ impl PageCacheRuntime {
             return Err(CacheError::StalePagerGeneration);
         }
 
-        let fid = match self.find_live_frame(req.vmo_id, req.page_index) {
-            Some(existing) => existing,
-            None => self.alloc_frame_for_vmo(req.vmo_id, req.page_index, false)?,
+        let (fid, preserve_dirty) = match self.find_live_frame(req.vmo_id, req.page_index) {
+            Some(existing) => (existing, self.frames.as_slice()[existing].dirty),
+            None => (
+                self.alloc_frame_for_vmo(req.vmo_id, req.page_index, false)?,
+                false,
+            ),
         };
-        if let Some(fm) = self.frames.get_mut(fid) {
+        if !preserve_dirty && let Some(fm) = self.frames.get_mut(fid) {
             fm.bytes = bytes;
         }
         if let Some(rm) = self.pager_reqs.get_mut(req_id.0) {
@@ -1184,7 +1204,9 @@ impl PageCacheRuntime {
         if !h.writable {
             return Err(CacheError::ReadOnlyHandle);
         }
-        let end = offset.checked_add(data.len()).ok_or(CacheError::InvalidRange)?;
+        let end = offset
+            .checked_add(data.len())
+            .ok_or(CacheError::InvalidRange)?;
         if end > CACHE_PAGE_BYTES {
             return Err(CacheError::InvalidRange);
         }
@@ -1604,7 +1626,48 @@ impl PageCacheRuntime {
         let mut reclaimed = 0usize;
         let mut reserve_used = 0usize;
 
-        // Pass 1: Evict any already-clean reclaimable frames (S3-FIFO small first, then main).
+        // Pass 1: S3-FIFO clean eviction — scan Small queue first (promoting hot pages with
+        // `access_freq >= 2` to Main), then Main queue, then fallback scan of remaining clean frames!
+        let mut idx = 0usize;
+        while idx < self.s3_small.len() && self.free_frames.len() < target_free_frames {
+            let fid = self.s3_small.as_slice()[idx];
+            let f = self.frames.as_slice()[fid];
+            if self.is_frame_reclaimable(&f) && !f.dirty {
+                if f.access_freq >= 2 {
+                    remove_at(&mut self.s3_small, idx);
+                    let mut noop = AllocBudget::fail_on(1);
+                    if self.s3_main.len() < self.total_frames {
+                        let _ = self.s3_main.try_push(fid, &mut noop);
+                    }
+                    if let Some(fm) = self.frames.get_mut(fid) {
+                        fm.access_freq = 0;
+                        fm.s3_queue = S3Queue::Main;
+                    }
+                    continue;
+                }
+                if let Some(vid) = f.owner_vmo {
+                    self.s3_record_ghost_preallocated(vid, f.page_index);
+                }
+                self.release_frame_to_free(fid);
+                reclaimed += 1;
+                continue;
+            }
+            idx += 1;
+        }
+        let mut midx = 0usize;
+        while midx < self.s3_main.len() && self.free_frames.len() < target_free_frames {
+            let fid = self.s3_main.as_slice()[midx];
+            let f = self.frames.as_slice()[fid];
+            if self.is_frame_reclaimable(&f) && !f.dirty {
+                if let Some(vid) = f.owner_vmo {
+                    self.s3_record_ghost_preallocated(vid, f.page_index);
+                }
+                self.release_frame_to_free(fid);
+                reclaimed += 1;
+                continue;
+            }
+            midx += 1;
+        }
         for fid in 0..self.total_frames {
             if self.free_frames.len() >= target_free_frames {
                 break;

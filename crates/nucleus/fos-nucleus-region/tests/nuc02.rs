@@ -671,27 +671,30 @@ fn verify_nuc07_unit_suite() {
         reserved_grace_cpu: 25,
         supervisory_grace_window: 500,
     };
-    let mk_cfg = |slot: u32, reg: usize, tag: u64, d: Option<SealedDispatcherProfile>| ThreadConfig {
-        principal: PrincipalRef {
-            slot,
-            generation: 1,
-            stable_id: 2000 + u64::from(slot),
-        },
-        home_region: reg,
-        cpu_id: 0,
-        affinity_mask: 0xF,
-        security_tag: tag,
-        smt_sibling_tag: Some(tag),
-        team_id: 1,
-        lease_epoch: 1,
-        priority: 5,
-        budget_cost: 500,
-        budget_cpu: 5000,
-        label: LabelSet::new(1, 8, 0, 1),
-        dispatcher: d,
-    };
+    let mk_cfg =
+        |slot: u32, reg: usize, tag: u64, d: Option<SealedDispatcherProfile>| ThreadConfig {
+            principal: PrincipalRef {
+                slot,
+                generation: 1,
+                stable_id: 2000 + u64::from(slot),
+            },
+            home_region: reg,
+            cpu_id: 0,
+            affinity_mask: 0xF,
+            security_tag: tag,
+            smt_sibling_tag: Some(tag),
+            team_id: 1,
+            lease_epoch: 1,
+            priority: 5,
+            budget_cost: 500,
+            budget_cpu: 5000,
+            label: LabelSet::new(1, 8, 0, 1),
+            dispatcher: d,
+        };
 
-    let client = ipc.spawn_thread(mk_cfg(0, 1, 10, None), &mut alloc).unwrap();
+    let client = ipc
+        .spawn_thread(mk_cfg(0, 1, 10, None), &mut alloc)
+        .unwrap();
     let server = ipc
         .spawn_thread(mk_cfg(1, 2, 10, Some(disp)), &mut alloc)
         .unwrap();
@@ -899,7 +902,8 @@ fn verify_nuc08_unit_suite() {
 
     // Linked chain failure cascade: pre-cancel entry 0 of 2-op LINK chain -> BOTH receive Cancelled,
     // NEITHER is dispatched!
-    let mut ring = CompletionRing::try_new(layout, 4, 4, 3, 1, 1, u32::MAX - 1, &mut alloc).unwrap();
+    let mut ring =
+        CompletionRing::try_new(layout, 4, 4, 3, 1, 1, u32::MAX - 1, &mut alloc).unwrap();
     let s0 = ring.user_publish_sqe(Sqe::nop(1, SQE_FLAG_LINK)).unwrap();
     let _s1 = ring.user_publish_sqe(Sqe::nop(2, 0)).unwrap();
     assert_eq!(ring.cancel_position(3, s0, 0, &mut alloc), Ok(true));
@@ -911,8 +915,14 @@ fn verify_nuc08_unit_suite() {
     assert!(!ring.op_dispatched(OpId(0)).unwrap());
     assert!(!ring.op_dispatched(OpId(1)).unwrap());
     assert_eq!(ring.unread_cqes(), 2);
-    assert_eq!(ring.peek_unread_cqe(0).unwrap().status, CqeStatus::Cancelled);
-    assert_eq!(ring.peek_unread_cqe(1).unwrap().status, CqeStatus::Cancelled);
+    assert_eq!(
+        ring.peek_unread_cqe(0).unwrap().status,
+        CqeStatus::Cancelled
+    );
+    assert_eq!(
+        ring.peek_unread_cqe(1).unwrap().status,
+        CqeStatus::Cancelled
+    );
     // Corrupt proposed sq_tail beyond capacity refused!
     ring.user_index.sq_tail.value = ring.header().sq_head.wrapping_add(9);
     assert_eq!(
@@ -941,7 +951,10 @@ fn verify_nuc08_unit_suite() {
     ring.ring_enter(1, 1, 1, Rights::READ, lbl, 0, &mut alloc)
         .unwrap();
     let op_gen = ring.op_generation(OpId(2)).unwrap();
-    assert_eq!(ring.add_credits(OpId(2), op_gen, 0), Err(RingError::InvalidCredits));
+    assert_eq!(
+        ring.add_credits(OpId(2), op_gen, 0),
+        Err(RingError::InvalidCredits)
+    );
     assert_eq!(ring.add_credits(OpId(2), op_gen, 2), Ok(3));
     assert_eq!(ring.op_credits_remaining(OpId(2)), Ok(3));
     ring.close_and_drain(0, &mut alloc).unwrap();
@@ -989,7 +1002,13 @@ fn verify_nuc17_unit_suite() {
         }
     );
     assert_eq!(
-        disp.dispatch_trap(&mut native, &TrapRequest { handle: 99, ..exit_req }),
+        disp.dispatch_trap(
+            &mut native,
+            &TrapRequest {
+                handle: 99,
+                ..exit_req
+            }
+        ),
         TrapDisposition::NativeDispatched {
             call_name: "process_exit",
             outcome: AbiOutcome::Ok(42),
@@ -1153,7 +1172,13 @@ fn verify_fresh_eyes_hardening_regressions() {
         .unwrap();
     let (ep_a, ep_b) = ipc.create_channel(a, b, 4, 256, 4, &mut alloc).unwrap();
     let h = ipc
-        .insert_handle(a, ObjectKind::File, Rights::READ.union(Rights::TRANSFER), lbl, &mut alloc)
+        .insert_handle(
+            a,
+            ObjectKind::File,
+            Rights::READ.union(Rights::TRANSFER),
+            lbl,
+            &mut alloc,
+        )
         .unwrap();
     ipc.channel_send_one_way(
         None,
@@ -1178,7 +1203,9 @@ fn verify_fresh_eyes_hardening_regressions() {
 
     // 4. Tombstone supervisory_deadline expiry quarantines the activation!
     ipc.park_receive(b, ReceiveScope::Endpoint(ep_b)).unwrap();
-    let (cid, path) = ipc.channel_call(ep_a, b"sup-dead", &[], 500, &mut alloc).unwrap();
+    let (cid, path) = ipc
+        .channel_call(ep_a, b"sup-dead", &[], 500, &mut alloc)
+        .unwrap();
     assert!(matches!(path, DispatchPath::DirectSwitch { .. }));
     ipc.cancel_call(cid, CancelKind::User).unwrap();
     let tomb = ipc.current_activation(b).unwrap().unwrap();
@@ -1197,7 +1224,10 @@ fn verify_fresh_eyes_hardening_regressions() {
 
     // 5. Linux ProcessSpace refuses attach_handle AND trapping onto CallKind::NoTrap (`clock_read`) returns Unsupported!
     let mut linux = ProcessSpace::new(10, Personality::Linux, None).unwrap();
-    assert_eq!(linux.attach_handle(1, &mut alloc), Err(AbiErr::AccessDenied));
+    assert_eq!(
+        linux.attach_handle(1, &mut alloc),
+        Err(AbiErr::AccessDenied)
+    );
     let gw = GatewayMapping {
         base_va: 0x0000_7FFF_F000_0000,
         mapping_id: 0x1234,
@@ -1253,7 +1283,9 @@ fn verify_nuc11_and_nuc20_unit_suite() {
     // NO_DUMP mapping forbids template_create; duplicate target slot refused; distinct unbacked (0)
     // mappings are NOT accidentally wiped when another unbacked mapping has wipe_on_clone = true!
     let mut pm = ProcessManager::try_new(ROOT_REGION, &mut alloc).unwrap();
-    let (g1, g1_gen) = pm.register_grant(50, Rights::READ, lbl, &mut alloc).unwrap();
+    let (g1, g1_gen) = pm
+        .register_grant(50, Rights::READ, lbl, &mut alloc)
+        .unwrap();
     let dup_handles = [
         SpawnHandleEntry {
             target_slot: 0,
@@ -1360,7 +1392,8 @@ fn verify_nuc11_and_nuc20_unit_suite() {
         pm.template_create(child_pid, true, &mut alloc),
         Err(ProcessError::NotDeclaredSnapshotSafe)
     );
-    pm.set_hygiene(child_pid, ProcessHygiene::default()).unwrap();
+    pm.set_hygiene(child_pid, ProcessHygiene::default())
+        .unwrap();
     let tpl = pm.template_create(child_pid, true, &mut alloc).unwrap();
     let clone_pid = pm
         .template_spawn(
@@ -1387,7 +1420,10 @@ fn verify_nuc11_and_nuc20_unit_suite() {
     let cloned = pm.process(clone_pid).unwrap();
     assert_eq!(cloned.mappings.as_slice()[0].bytes, [0x33; MAPPING_BYTES]);
     assert_eq!(cloned.mappings.as_slice()[1].bytes, [0u8; MAPPING_BYTES]);
-    assert_ne!(cloned.clone_generation, pm.process(child_pid).unwrap().clone_generation);
+    assert_ne!(
+        cloned.clone_generation,
+        pm.process(child_pid).unwrap().clone_generation
+    );
     // Template spawn with empty handle manifest MUST inherit ZERO handles from source process!
     let empty_clone = pm
         .template_spawn(
@@ -1649,10 +1685,9 @@ fn verify_sto02_and_nuc19_unit_suite() {
 
     // 1. Official BLAKE3-256 test vector for empty input `""`!
     let expected_empty_blake3: [u8; 32] = [
-        0xaf, 0x13, 0x49, 0xb9, 0xf5, 0xf9, 0xa1, 0xa6,
-        0xa0, 0x40, 0x4d, 0xea, 0x36, 0xdc, 0xc9, 0x49,
-        0x9b, 0xcb, 0x25, 0xc9, 0xad, 0xc1, 0x12, 0xb7,
-        0xcc, 0x9a, 0x93, 0xca, 0xe4, 0x1f, 0x32, 0x62,
+        0xaf, 0x13, 0x49, 0xb9, 0xf5, 0xf9, 0xa1, 0xa6, 0xa0, 0x40, 0x4d, 0xea, 0x36, 0xdc, 0xc9,
+        0x49, 0x9b, 0xcb, 0x25, 0xc9, 0xad, 0xc1, 0x12, 0xb7, 0xcc, 0x9a, 0x93, 0xca, 0xe4, 0x1f,
+        0x32, 0x62,
     ];
     assert_eq!(blake3_hash(b""), expected_empty_blake3);
 
@@ -1683,8 +1718,8 @@ fn verify_sto02_and_nuc19_unit_suite() {
         },
     ];
     let built = build_bootfs(&empty_and_file, &mut alloc).unwrap();
-    let mut ar = BootfsArchive::mount(built.image.as_slice(), Some(built.root_digest), &mut alloc)
-        .unwrap();
+    let mut ar =
+        BootfsArchive::mount(built.image.as_slice(), Some(built.root_digest), &mut alloc).unwrap();
     let empty_obj = ar.open_sealed("/empty", &mut alloc).unwrap();
     assert_eq!(empty_obj.page_count, 0);
     assert_eq!(empty_obj.file_hash, expected_empty_blake3);
@@ -1708,9 +1743,12 @@ fn verify_sto02_and_nuc19_unit_suite() {
         &mut alloc,
     )
     .unwrap();
-    let mut other_ar =
-        BootfsArchive::mount(other_built.image.as_slice(), Some(other_built.root_digest), &mut alloc)
-            .unwrap();
+    let mut other_ar = BootfsArchive::mount(
+        other_built.image.as_slice(),
+        Some(other_built.root_digest),
+        &mut alloc,
+    )
+    .unwrap();
     assert_eq!(
         other_ar.fault_page_from_image(&hello, 0, other_built.image.as_slice(), &mut alloc),
         Err(BootfsError::FileNotFound)
@@ -2023,8 +2061,12 @@ fn verify_nuc16_unit_suite() {
     };
     let mut alloc = AllocBudget::unlimited();
     let mut rt = ContainmentRuntime::new(128);
-    let a = rt.create_instance(1, 1, 0x1000_0000, 8, 500, &mut alloc).unwrap();
-    let b = rt.create_instance(2, 2, 0x2000_0000, 8, 500, &mut alloc).unwrap();
+    let a = rt
+        .create_instance(1, 1, 0x1000_0000, 8, 500, &mut alloc)
+        .unwrap();
+    let b = rt
+        .create_instance(2, 2, 0x2000_0000, 8, 500, &mut alloc)
+        .unwrap();
     // Overlapping arena with active instance `a` (`0x1000_0000..0x1000_8000`) MUST be denied!
     assert_eq!(
         rt.create_instance(3, 3, 0x1000_4000, 4, 500, &mut alloc),
@@ -2043,7 +2085,10 @@ fn verify_nuc16_unit_suite() {
     );
     // Recursive self-acquire by current owner MUST be refused!
     assert_eq!(rt.lock_acquire_or_wait(1, 1, 5), Ok(true));
-    assert_eq!(rt.lock_acquire_or_wait(1, 1, 5), Err(ContainmentError::InvalidLock));
+    assert_eq!(
+        rt.lock_acquire_or_wait(1, 1, 5),
+        Err(ContainmentError::InvalidLock)
+    );
     assert_eq!(
         rt.lock_acquire_or_wait(1, 2, 1),
         Err(ContainmentError::CrossArenaAccessDenied)
@@ -2195,9 +2240,7 @@ fn verify_sec04_unit_suite() {
 }
 
 fn verify_nuc09_unit_suite() {
-    use fos_nucleus_region::page_cache::{
-        CacheError, PageCacheRuntime, VmoKind, WritebackOutcome,
-    };
+    use fos_nucleus_region::page_cache::{CacheError, PageCacheRuntime, VmoKind, WritebackOutcome};
     let mut alloc = AllocBudget::unlimited();
     let mut pc = PageCacheRuntime::try_new(16, 4, &mut alloc).unwrap();
     pc.register_zone(1, 16, 3, &mut alloc).unwrap();
@@ -2205,7 +2248,15 @@ fn verify_nuc09_unit_suite() {
 
     // 1. Physical VMO cannot be mapped executable; unsealed Anonymous cannot be mapped executable!
     let phys = pc
-        .create_vmo(VmoKind::Physical { device_grant: 9 }, 1, 1, 1, 1, false, &mut alloc)
+        .create_vmo(
+            VmoKind::Physical { device_grant: 9 },
+            1,
+            1,
+            1,
+            1,
+            false,
+            &mut alloc,
+        )
         .unwrap();
     assert_eq!(
         pc.open_handle(phys, false, true, true, &mut alloc),
@@ -2236,13 +2287,21 @@ fn verify_nuc09_unit_suite() {
             &mut alloc,
         )
         .unwrap();
-    let h1 = pc.open_handle(file, true, false, false, &mut alloc).unwrap();
-    let h2 = pc.open_handle(file, false, false, false, &mut alloc).unwrap();
-    let ep1 = pc.write_via_handle(h1, 0, 0, b"ORIG-SNAP", &mut alloc).unwrap();
+    let h1 = pc
+        .open_handle(file, true, false, false, &mut alloc)
+        .unwrap();
+    let h2 = pc
+        .open_handle(file, false, false, false, &mut alloc)
+        .unwrap();
+    let ep1 = pc
+        .write_via_handle(h1, 0, 0, b"ORIG-SNAP", &mut alloc)
+        .unwrap();
     // Take SealedFileSnapshot (inherits NO_DUMP=true & keeps ORIG-SNAP independent of overwrites!)
     let snap = pc.seal_file_snapshot(file, 1, 1, &mut alloc).unwrap();
     assert!(pc.vmo(snap).unwrap().no_dump);
-    let snap_h = pc.open_handle(snap, false, false, false, &mut alloc).unwrap();
+    let snap_h = pc
+        .open_handle(snap, false, false, false, &mut alloc)
+        .unwrap();
 
     // Fail writeback -> dirty bit retained, BOTH h1 and h2 observe StickyWritebackError!
     let wb_fail = pc.begin_writeback(file, 0, &mut alloc).unwrap();
@@ -2252,16 +2311,26 @@ fn verify_nuc09_unit_suite() {
     );
     let (fid, _) = pc.read_via_handle(h1, 0).unwrap();
     assert!(pc.frame(fid).unwrap().dirty);
-    assert_eq!(pc.sync_via_handle(h1, ep1), Err(CacheError::StickyWritebackError));
-    assert_eq!(pc.sync_via_handle(h2, ep1), Err(CacheError::StickyWritebackError));
+    assert_eq!(
+        pc.sync_via_handle(h1, ep1),
+        Err(CacheError::StickyWritebackError)
+    );
+    assert_eq!(
+        pc.sync_via_handle(h2, ep1),
+        Err(CacheError::StickyWritebackError)
+    );
     // Overwrite parent file -> snapshot STILL reads exact ORIG-SNAP!
-    let _ = pc.write_via_handle(h1, 0, 0, b"OVERWRITTEN", &mut alloc).unwrap();
+    let _ = pc
+        .write_via_handle(h1, 0, 0, b"OVERWRITTEN", &mut alloc)
+        .unwrap();
     let (_, snap_bytes) = pc.read_via_handle(snap_h, 0).unwrap();
     assert_eq!(&snap_bytes[..9], b"ORIG-SNAP");
 
     // 3. Zone dirty quota (limit=3; 2 dirty pages currently charged: file page 0 + snap page 0):
     //    3rd dirty page succeeds, 4th MUST fail with DirtyQuotaExceeded!
-    let _ = pc.write_via_handle(h1, 1, 0, b"DIRTY-3", &mut alloc).unwrap();
+    let _ = pc
+        .write_via_handle(h1, 1, 0, b"DIRTY-3", &mut alloc)
+        .unwrap();
     assert_eq!(
         pc.write_via_handle(h1, 2, 0, b"OVER-QUOTA", &mut alloc),
         Err(CacheError::DirtyQuotaExceeded)
@@ -2370,7 +2439,10 @@ fn verify_sec03_unit_suite() {
         Err(WardenError::IncompleteExecutionCoverage)
     );
     // Reserve + sync + broker mismatch refused + lost-reply dispatch -> Unknown -> second spend refused!
-    let RetryResolution::FreshReservation { permit_id, intent_id } = eng
+    let RetryResolution::FreshReservation {
+        permit_id,
+        intent_id,
+    } = eng
         .reserve_permit_and_intent(&base, 100, &mut alloc)
         .unwrap()
     else {
@@ -2411,33 +2483,90 @@ fn verify_sto03_unit_suite() {
     let mut vfs = VfsRuntime::new();
     let root = vfs.mount_zone_root(1, 1, &mut alloc).unwrap();
     let _ = vfs
-        .create_entry(root, "loop_a", 2, NodeKind::Symlink, Some("loop_b"), 0, 0, 0o777, 0, &mut alloc)
+        .create_entry(
+            root,
+            "loop_a",
+            2,
+            NodeKind::Symlink,
+            Some("loop_b"),
+            0,
+            0,
+            0o777,
+            0,
+            &mut alloc,
+        )
         .unwrap();
     let _ = vfs
-        .create_entry(root, "loop_b", 3, NodeKind::Symlink, Some("loop_a"), 0, 0, 0o777, 0, &mut alloc)
+        .create_entry(
+            root,
+            "loop_b",
+            3,
+            NodeKind::Symlink,
+            Some("loop_a"),
+            0,
+            0,
+            0o777,
+            0,
+            &mut alloc,
+        )
         .unwrap();
-    let r_cap = vfs.open_node(1, 1, root, Rights::READ, 0, None, &mut alloc).unwrap();
-    assert_eq!(vfs.resolve_beneath(r_cap, "loop_a"), Err(VfsError::SymlinkLoop));
+    let r_cap = vfs
+        .open_node(1, 1, root, Rights::READ, 0, None, &mut alloc)
+        .unwrap();
+    assert_eq!(
+        vfs.resolve_beneath(r_cap, "loop_a"),
+        Err(VfsError::SymlinkLoop)
+    );
     // Label clearance check (`FOS-INV-12`): secret file (`label_conf = 0x4`) refused under `max_conf = 0x1`!
     let sec = vfs
-        .create_entry(root, "secret.key", 4, NodeKind::File, None, 0, 0, 0o644, 0x4, &mut alloc)
+        .create_entry(
+            root,
+            "secret.key",
+            4,
+            NodeKind::File,
+            None,
+            0,
+            0,
+            0o644,
+            0x4,
+            &mut alloc,
+        )
         .unwrap();
     assert_eq!(
         vfs.open_node(1, 1, sec, Rights::READ, 0x1, None, &mut alloc),
         Err(VfsError::LabelDenied)
     );
     let h1 = vfs
-        .open_node(1, 1, sec, Rights::READ.union(Rights::WRITE), 0x7, None, &mut alloc)
+        .open_node(
+            1,
+            1,
+            sec,
+            Rights::READ.union(Rights::WRITE),
+            0x7,
+            None,
+            &mut alloc,
+        )
         .unwrap();
     let h2 = vfs
-        .open_node(2, 1, sec, Rights::READ.union(Rights::WRITE), 0x7, None, &mut alloc)
+        .open_node(
+            2,
+            1,
+            sec,
+            Rights::READ.union(Rights::WRITE),
+            0x7,
+            None,
+            &mut alloc,
+        )
         .unwrap();
     let _ = vfs.acquire_lock(h1, true, true, &mut alloc).unwrap();
     assert_eq!(
         vfs.acquire_lock(h2, true, false, &mut alloc),
         Err(VfsError::LockConflict)
     );
-    assert_eq!(vfs.set_xattr(h1, "fos.label", false), Err(VfsError::ReservedNamespaceDenied));
+    assert_eq!(
+        vfs.set_xattr(h1, "fos.label", false),
+        Err(VfsError::ReservedNamespaceDenied)
+    );
     assert_eq!(vfs.set_xattr(h1, "fos.label", true), Ok(()));
     vfs.verify_invariants().unwrap();
 
@@ -2477,11 +2606,35 @@ fn verify_net01_unit_suite() {
     // Non-overlapping out-of-order reassembly succeeds and reconciles charge to 0!
     let mut rt = ReassemblyTable::new(256);
     assert_eq!(
-        rt.insert_fragment(IpFamily::V4, &ip_a, &ip_b, 42, PROTO_UDP, 8, false, b"WORLD!!!", 10, 500, &mut alloc),
+        rt.insert_fragment(
+            IpFamily::V4,
+            &ip_a,
+            &ip_b,
+            42,
+            PROTO_UDP,
+            8,
+            false,
+            b"WORLD!!!",
+            10,
+            500,
+            &mut alloc
+        ),
         Ok(None)
     );
     let done = rt
-        .insert_fragment(IpFamily::V4, &ip_a, &ip_b, 42, PROTO_UDP, 0, true, b"HELLO---", 20, 500, &mut alloc)
+        .insert_fragment(
+            IpFamily::V4,
+            &ip_a,
+            &ip_b,
+            42,
+            PROTO_UDP,
+            0,
+            true,
+            b"HELLO---",
+            20,
+            500,
+            &mut alloc,
+        )
         .unwrap()
         .unwrap();
     assert_eq!(done.0, 16);
@@ -2509,7 +2662,16 @@ fn verify_gft02_unit_suite() {
     let mut alloc = AllocBudget::unlimited();
     let mut ledger = LoaderResourceLedger::default();
     assert_eq!(
-        load_static_elf64(&[0u8; 64], TargetIsa::X86_64, 4096, DEFAULT_PIE_LOAD_BIAS, false, &mut ledger, &mut alloc).err(),
+        load_static_elf64(
+            &[0u8; 64],
+            TargetIsa::X86_64,
+            4096,
+            DEFAULT_PIE_LOAD_BIAS,
+            false,
+            &mut ledger,
+            &mut alloc
+        )
+        .err(),
         Some(ElfError::InvalidMagic)
     );
     // Entry point outside executable segment (`PF_R` only) MUST be rejected!
@@ -2527,7 +2689,16 @@ fn verify_gft02_unit_suite() {
     )
     .unwrap();
     assert_eq!(
-        load_static_elf64(no_exec.as_slice(), TargetIsa::X86_64, 4096, DEFAULT_PIE_LOAD_BIAS, false, &mut ledger, &mut alloc).err(),
+        load_static_elf64(
+            no_exec.as_slice(),
+            TargetIsa::X86_64,
+            4096,
+            DEFAULT_PIE_LOAD_BIAS,
+            false,
+            &mut ledger,
+            &mut alloc
+        )
+        .err(),
         Some(ElfError::InvalidSegmentBounds)
     );
     // PIE image relocates entry_va by exact pie_load_bias!

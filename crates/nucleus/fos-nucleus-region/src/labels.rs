@@ -300,8 +300,17 @@ impl LabelPolicyEngine {
         Ok(eid)
     }
 
-    pub fn add_sink(&mut self, sink: SinkPolicy, budget: &mut AllocBudget) -> Result<(), LabelError> {
-        if self.sinks.as_slice().iter().any(|s| s.sink_id == sink.sink_id) {
+    pub fn add_sink(
+        &mut self,
+        sink: SinkPolicy,
+        budget: &mut AllocBudget,
+    ) -> Result<(), LabelError> {
+        if self
+            .sinks
+            .as_slice()
+            .iter()
+            .any(|s| s.sink_id == sink.sink_id)
+        {
             return Err(LabelError::InvalidNode);
         }
         self.sinks

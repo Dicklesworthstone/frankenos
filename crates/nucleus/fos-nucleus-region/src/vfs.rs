@@ -354,7 +354,12 @@ impl VfsRuntime {
         zone_id: u64,
         budget: &mut AllocBudget,
     ) -> Result<NodeKey, VfsError> {
-        if self.mounts.as_slice().iter().any(|m| m.mount_id == mount_id) {
+        if self
+            .mounts
+            .as_slice()
+            .iter()
+            .any(|m| m.mount_id == mount_id)
+        {
             return Err(VfsError::InvalidMount);
         }
         let root_key = NodeKey {
@@ -483,7 +488,11 @@ impl VfsRuntime {
     }
 
     /// `fos-7q3l`: Duplicate `handle_id` sharing the SAME `OpenFileDesc` (`ref_count += 1`)!
-    pub fn dup_handle(&mut self, handle_id: u64, budget: &mut AllocBudget) -> Result<u64, VfsError> {
+    pub fn dup_handle(
+        &mut self,
+        handle_id: u64,
+        budget: &mut AllocBudget,
+    ) -> Result<u64, VfsError> {
         let (h, _) = self.validate_live_handle(handle_id)?;
         let opos = self
             .ofds
@@ -511,7 +520,9 @@ impl VfsRuntime {
     fn invalidate_name_cache_entry(&mut self, parent: NodeKey, name: FixedName) {
         for i in 0..self.name_cache.len() {
             let e = self.name_cache.as_slice()[i];
-            if e.valid && e.parent == parent && e.name == name
+            if e.valid
+                && e.parent == parent
+                && e.name == name
                 && let Some(em) = self.name_cache.get_mut(i)
             {
                 em.valid = false;
@@ -639,6 +650,16 @@ impl VfsRuntime {
             .position(|e| e.parent == parent_key && e.name == fname)
             .ok_or(VfsError::NotFound)?;
         let child_key = self.entries.as_slice()[epos].child;
+        if let Ok(cn) = self.node(child_key)
+            && cn.kind == NodeKind::Directory
+            && self
+                .entries
+                .as_slice()
+                .iter()
+                .any(|e| e.parent == child_key)
+        {
+            return Err(VfsError::InvalidName);
+        }
         // Shift-remove entry without allocating!
         let len = self.entries.len();
         for i in epos..(len - 1) {
@@ -671,7 +692,8 @@ impl VfsRuntime {
         dst_parent: NodeKey,
         dst_name: &str,
     ) -> Result<NodeKey, VfsError> {
-        if src_parent.mount_id != dst_parent.mount_id || src_parent.mount_gen != dst_parent.mount_gen
+        if src_parent.mount_id != dst_parent.mount_id
+            || src_parent.mount_gen != dst_parent.mount_gen
         {
             return Err(VfsError::StaleMountGeneration);
         }
@@ -684,6 +706,23 @@ impl VfsRuntime {
             .position(|e| e.parent == src_parent && e.name == sname)
             .ok_or(VfsError::NotFound)?;
         let moved_key = self.entries.as_slice()[spos].child;
+        // Refuse moving a directory into itself or any of its own descendants (prevents parent cycles!).
+        if let Ok(mn) = self.node(moved_key)
+            && mn.kind == NodeKind::Directory
+        {
+            let mut walk = Some(dst_parent);
+            let mut steps = 0usize;
+            while let Some(cur) = walk {
+                if cur == moved_key {
+                    return Err(VfsError::InvalidName);
+                }
+                steps += 1;
+                if steps > 64 {
+                    return Err(VfsError::InvalidName);
+                }
+                walk = self.node(cur).ok().and_then(|n| n.parent);
+            }
+        }
         // If destination already exists, unlink overwritten target atomically!
         if let Some(dpos) = self
             .entries
@@ -850,7 +889,8 @@ impl VfsRuntime {
         if path.starts_with('/') {
             return Err(VfsError::EscapeAboveCapability);
         }
-        self.resolve_beneath_inner(h.node_key, h.node_key, 0, path, 0)
+        let mut hops = 0usize;
+        self.resolve_beneath_inner(h.node_key, h.node_key, 0, path, &mut hops)
     }
 
     fn resolve_beneath_inner(
@@ -859,18 +899,17 @@ impl VfsRuntime {
         start_dir: NodeKey,
         start_depth: usize,
         rel_path: &str,
-        symlink_hops: usize,
+        hops: &mut usize,
     ) -> Result<NodeKey, VfsError> {
         let mut cur = start_dir;
         let mut depth = start_depth;
-        let mut hops = symlink_hops;
         for comp in rel_path.split('/') {
             if comp.is_empty() || comp == "." {
                 continue;
             }
             if comp == ".." {
                 if depth == 0 || cur == cap_root {
-                    return Err(if hops > 0 {
+                    return Err(if *hops > 0 {
                         VfsError::SymlinkEscapeRefused
                     } else {
                         VfsError::EscapeAboveCapability
@@ -899,8 +938,8 @@ impl VfsRuntime {
             }
             match child.kind {
                 NodeKind::Symlink => {
-                    hops += 1;
-                    if hops > MAX_SYMLINK_HOPS {
+                    *hops += 1;
+                    if *hops > MAX_SYMLINK_HOPS {
                         return Err(VfsError::SymlinkLoop);
                     }
                     let target = child.symlink_target.ok_or(VfsError::InvalidName)?;
@@ -1048,7 +1087,9 @@ impl VfsRuntime {
             .copied()
             .ok_or(VfsError::InvalidHandle)?;
         let (_, n) = self.validate_live_handle(m.handle_id)?;
-        if m.mapped_trunc_epoch < n.trunc_epoch || m.offset + m.len > n.size_bytes {
+        if m.mapped_trunc_epoch < n.trunc_epoch
+            || m.offset.saturating_add(m.len) > n.size_bytes
+        {
             return Err(VfsError::TruncatedTailInvalidated);
         }
         let nbytes = out.len().min(m.len);
@@ -1147,7 +1188,11 @@ impl VfsRuntime {
         }
         // 2. OFD rule: drop OFD locks ONLY when `ofd.ref_count` hits 0 (last duplicate closed)!
         let mut ofd_dead = false;
-        if let Some(opos) = self.ofds.as_slice().iter().position(|o| o.ofd_id == h.ofd_id)
+        if let Some(opos) = self
+            .ofds
+            .as_slice()
+            .iter()
+            .position(|o| o.ofd_id == h.ofd_id)
             && let Some(om) = self.ofds.get_mut(opos)
         {
             om.ref_count = om.ref_count.saturating_sub(1);
@@ -1157,10 +1202,7 @@ impl VfsRuntime {
             for i in 0..self.locks.len() {
                 let l = self.locks.as_slice()[i];
                 if l.active
-                    && l.kind
-                        == (FileLockKind::OpenFileDescription {
-                            ofd_id: h.ofd_id,
-                        })
+                    && l.kind == (FileLockKind::OpenFileDescription { ofd_id: h.ofd_id })
                     && let Some(lm) = self.locks.get_mut(i)
                 {
                     lm.active = false;

@@ -149,9 +149,12 @@ impl PerCpuEscrow {
         if self.central_pool < amount {
             return Err(FinalizerError::InsufficientEscrow);
         }
-        let next_bal = self.cpu_balance[cpu]
-            .checked_add(amount)
-            .ok_or(FinalizerError::InvariantViolation("escrow cpu balance overflow"))?;
+        let next_bal =
+            self.cpu_balance[cpu]
+                .checked_add(amount)
+                .ok_or(FinalizerError::InvariantViolation(
+                    "escrow cpu balance overflow",
+                ))?;
         self.central_pool -= amount;
         self.cpu_balance[cpu] = next_bal;
         Ok(())
@@ -164,9 +167,12 @@ impl PerCpuEscrow {
         if self.cpu_balance[cpu] < amount {
             return Err(FinalizerError::InsufficientEscrow);
         }
-        let next_spent = self.cpu_spent[cpu]
-            .checked_add(amount)
-            .ok_or(FinalizerError::InvariantViolation("escrow cpu spent overflow"))?;
+        let next_spent =
+            self.cpu_spent[cpu]
+                .checked_add(amount)
+                .ok_or(FinalizerError::InvariantViolation(
+                    "escrow cpu spent overflow",
+                ))?;
         self.cpu_balance[cpu] -= amount;
         self.cpu_spent[cpu] = next_spent;
         Ok(())
@@ -177,10 +183,12 @@ impl PerCpuEscrow {
             return Err(FinalizerError::InvalidCpu);
         }
         let unspent = self.cpu_balance[cpu];
-        let next_central = self
-            .central_pool
-            .checked_add(unspent)
-            .ok_or(FinalizerError::InvariantViolation("escrow central overflow"))?;
+        let next_central =
+            self.central_pool
+                .checked_add(unspent)
+                .ok_or(FinalizerError::InvariantViolation(
+                    "escrow central overflow",
+                ))?;
         self.cpu_balance[cpu] = 0;
         self.central_pool = next_central;
         self.recalls_completed += 1;
@@ -606,10 +614,16 @@ impl FinalizerRuntime {
             }
             let unsafe_shared = !g.isolated
                 && (g.holds_private_lock
-                    || matches!(g.phase, GuestPhase::HoldingLock | GuestPhase::DuringMutation));
+                    || matches!(
+                        g.phase,
+                        GuestPhase::HoldingLock | GuestPhase::DuringMutation
+                    ));
             if unsafe_shared {
                 server_faulted = true;
-                if !self.fenced_shared_domains.as_slice().contains(&g.server_domain)
+                if !self
+                    .fenced_shared_domains
+                    .as_slice()
+                    .contains(&g.server_domain)
                     && !new_fenced_domains.as_slice().contains(&g.server_domain)
                 {
                     new_fenced_domains
@@ -747,7 +761,9 @@ impl FinalizerRuntime {
                     .guests
                     .as_slice()
                     .iter()
-                    .filter(|g| g.caller_region == r.id && g.disposition == ActorDisposition::Running)
+                    .filter(|g| {
+                        g.caller_region == r.id && g.disposition == ActorDisposition::Running
+                    })
                     .count();
                 if live_members != 0 || live_guests != 0 || live_mapping_count != 0 {
                     return Err(FinalizerError::InvariantViolation(

@@ -156,10 +156,12 @@ pub struct MsgPayload {
 
 impl MsgPayload {
     pub fn try_from_slice(data: &[u8], budget: &mut AllocBudget) -> Result<Self, ChannelError> {
-        let mut bytes =
-            FallibleVec::try_with_capacity(data.len(), budget).map_err(|_| ChannelError::OutOfMemory)?;
+        let mut bytes = FallibleVec::try_with_capacity(data.len(), budget)
+            .map_err(|_| ChannelError::OutOfMemory)?;
         for &b in data {
-            bytes.try_push(b, budget).map_err(|_| ChannelError::OutOfMemory)?;
+            bytes
+                .try_push(b, budget)
+                .map_err(|_| ChannelError::OutOfMemory)?;
         }
         Ok(Self { bytes })
     }
@@ -694,11 +696,7 @@ impl IpcRuntime {
         Ok(HandleValue::new(idx, 1))
     }
 
-    pub fn inspect_handle(
-        &self,
-        owner: ThreadId,
-        h: HandleValue,
-    ) -> Result<CapSlot, ChannelError> {
+    pub fn inspect_handle(&self, owner: ThreadId, h: HandleValue) -> Result<CapSlot, ChannelError> {
         let t = self
             .threads
             .as_slice()
@@ -1451,7 +1449,9 @@ impl IpcRuntime {
             }
             let first = &st.queue.as_slice()[0];
             if first.meta.seq != st.next_recv_seq {
-                return Err(ChannelError::InvariantViolation("non-monotonic channel seq"));
+                return Err(ChannelError::InvariantViolation(
+                    "non-monotonic channel seq",
+                ));
             }
             let mut copy = FallibleVec::try_with_capacity(first.handles.len(), budget)
                 .map_err(|_| ChannelError::OutOfMemory)?;
@@ -1578,9 +1578,7 @@ impl IpcRuntime {
             )
             .is_err()
         {
-            if enter_immediately
-                && let Some(st) = self.threads.get_mut(server_thread.0)
-            {
+            if enter_immediately && let Some(st) = self.threads.get_mut(server_thread.0) {
                 let _ = st.active_stack.pop();
             }
             return Err(ChannelError::OutOfMemory);
@@ -1658,7 +1656,14 @@ impl IpcRuntime {
                     };
                     let was_counted = act.counted_as_guest;
                     act.counted_as_guest = false;
-                    (if was_counted { Some(act.donor_region) } else { None }, poll_cookie)
+                    (
+                        if was_counted {
+                            Some(act.donor_region)
+                        } else {
+                            None
+                        },
+                        poll_cookie,
+                    )
                 }
                 _ => return Err(ChannelError::ActivationFenced),
             }
@@ -2559,9 +2564,13 @@ impl IpcRuntime {
                         // Check uniqueness against later handles in same/later queues.
                         for (cj, och) in self.channels.as_slice().iter().enumerate().skip(ci) {
                             let start_e = if cj == ci { ei } else { 0 };
-                            for (ej, oep) in [&och.ep_a, &och.ep_b].into_iter().enumerate().skip(start_e) {
+                            for (ej, oep) in
+                                [&och.ep_a, &och.ep_b].into_iter().enumerate().skip(start_e)
+                            {
                                 let start_m = if cj == ci && ej == ei { mi } else { 0 };
-                                for (mj, omsg) in oep.queue.as_slice().iter().enumerate().skip(start_m) {
+                                for (mj, omsg) in
+                                    oep.queue.as_slice().iter().enumerate().skip(start_m)
+                                {
                                     let start_h = if cj == ci && ej == ei && mj == mi {
                                         hi + 1
                                     } else {

@@ -110,8 +110,8 @@ pub struct PacketPool {
 
 impl PacketPool {
     pub fn try_new(capacity: usize, budget: &mut AllocBudget) -> Result<Self, NetError> {
-        let mut slots = FallibleVec::try_with_capacity(capacity, budget)
-            .map_err(|_| NetError::OutOfMemory)?;
+        let mut slots =
+            FallibleVec::try_with_capacity(capacity, budget).map_err(|_| NetError::OutOfMemory)?;
         for _ in 0..capacity {
             slots
                 .try_push(PacketSlot::empty(), budget)
@@ -280,7 +280,14 @@ pub fn decode_eth(frame: &[u8]) -> Result<(EthHeader, &[u8]), NetError> {
     dst.copy_from_slice(&frame[0..6]);
     src.copy_from_slice(&frame[6..12]);
     let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
-    Ok((EthHeader { dst, src, ethertype }, &frame[ETH_HEADER_LEN..]))
+    Ok((
+        EthHeader {
+            dst,
+            src,
+            ethertype,
+        },
+        &frame[ETH_HEADER_LEN..],
+    ))
 }
 
 pub fn encode_eth(hdr: EthHeader, payload: &[u8], out: &mut [u8]) -> Result<usize, NetError> {
@@ -993,7 +1000,8 @@ pub fn decode_udp_ipv4(
         return Err(NetError::TruncatedPacket);
     }
     let csum_field = u16::from_be_bytes([bytes[6], bytes[7]]);
-    if csum_field != 0 && ipv4_transport_checksum(src_ip, dst_ip, PROTO_UDP, &bytes[..declared]) != 0
+    if csum_field != 0
+        && ipv4_transport_checksum(src_ip, dst_ip, PROTO_UDP, &bytes[..declared]) != 0
     {
         return Err(NetError::BadChecksum);
     }
@@ -1224,14 +1232,15 @@ impl TcpEndpoint {
         })
     }
 
-    pub fn connect(&mut self, now_ms: u64, budget: &mut AllocBudget) -> Result<TcpSegment, NetError> {
+    pub fn connect(
+        &mut self,
+        now_ms: u64,
+        budget: &mut AllocBudget,
+    ) -> Result<TcpSegment, NetError> {
         if self.state != TcpState::Closed {
             return Err(NetError::InvalidTcpState);
         }
         let seq = self.snd_nxt;
-        self.snd_nxt = self.snd_nxt.wrapping_add(1);
-        self.state = TcpState::SynSent;
-        self.rto_deadline_ms = Some(now_ms.saturating_add(self.rto_ms));
         self.sent_queue
             .try_push(
                 SentSeg {
@@ -1245,6 +1254,9 @@ impl TcpEndpoint {
                 budget,
             )
             .map_err(|_| NetError::OutOfMemory)?;
+        self.snd_nxt = self.snd_nxt.wrapping_add(1);
+        self.state = TcpState::SynSent;
+        self.rto_deadline_ms = Some(now_ms.saturating_add(self.rto_ms));
         self.make_seg(seq, TCP_SYN, &[])
     }
 
@@ -1261,7 +1273,6 @@ impl TcpEndpoint {
             return Err(NetError::OversizedLength);
         }
         let seq = self.snd_nxt;
-        self.snd_nxt = self.snd_nxt.wrapping_add(data.len() as u32);
         let mut payload = [0u8; 128];
         payload[..data.len()].copy_from_slice(data);
         self.sent_queue
@@ -1277,6 +1288,7 @@ impl TcpEndpoint {
                 budget,
             )
             .map_err(|_| NetError::OutOfMemory)?;
+        self.snd_nxt = self.snd_nxt.wrapping_add(data.len() as u32);
         if self.rto_deadline_ms.is_none() {
             self.rto_deadline_ms = Some(now_ms.saturating_add(self.rto_ms));
         }
@@ -1288,12 +1300,6 @@ impl TcpEndpoint {
             return Err(NetError::InvalidTcpState);
         }
         let seq = self.snd_nxt;
-        self.snd_nxt = self.snd_nxt.wrapping_add(1);
-        self.state = if self.state == TcpState::CloseWait {
-            TcpState::Closed
-        } else {
-            TcpState::FinWait1
-        };
         self.sent_queue
             .try_push(
                 SentSeg {
@@ -1307,6 +1313,12 @@ impl TcpEndpoint {
                 budget,
             )
             .map_err(|_| NetError::OutOfMemory)?;
+        self.snd_nxt = self.snd_nxt.wrapping_add(1);
+        self.state = if self.state == TcpState::CloseWait {
+            TcpState::Closed
+        } else {
+            TcpState::FinWait1
+        };
         if self.rto_deadline_ms.is_none() {
             self.rto_deadline_ms = Some(now_ms.saturating_add(self.rto_ms));
         }
@@ -1320,8 +1332,7 @@ impl TcpEndpoint {
             for i in 0..self.sent_queue.len() {
                 let s = self.sent_queue.as_slice()[i];
                 if !s.acked {
-                    let seg_span = (s.len as u32)
-                        + u32::from((s.flags & (TCP_SYN | TCP_FIN)) != 0);
+                    let seg_span = (s.len as u32) + u32::from((s.flags & (TCP_SYN | TCP_FIN)) != 0);
                     let seg_end = s.seq.wrapping_add(seg_span);
                     if seq_le(seg_end, self.snd_una) {
                         if let Some(sm) = self.sent_queue.get_mut(i) {
@@ -1358,10 +1369,14 @@ impl TcpEndpoint {
                 }
                 if seq_le(seg.seq, self.rcv_nxt) && seq_lt(self.rcv_nxt, seg_end) {
                     let skip = self.rcv_nxt.wrapping_sub(seg.seq) as usize;
+                    let before_len = self.delivered.len();
                     for &b in &seg.payload[skip..seg.len] {
-                        self.delivered
-                            .try_push(b, budget)
-                            .map_err(|_| NetError::OutOfMemory)?;
+                        if self.delivered.try_push(b, budget).is_err() {
+                            while self.delivered.len() > before_len {
+                                let _ = self.delivered.pop();
+                            }
+                            return Err(NetError::OutOfMemory);
+                        }
                     }
                     self.rcv_nxt = seg_end;
                     if let Some(om) = self.ooo_queue.get_mut(i) {
@@ -1389,11 +1404,7 @@ impl TcpEndpoint {
         match self.state {
             TcpState::Listen => {
                 if (h.flags & TCP_SYN) != 0 && (h.flags & TCP_ACK) == 0 {
-                    self.rcv_nxt = h.seq.wrapping_add(1);
                     let seq = self.snd_nxt;
-                    self.snd_nxt = self.snd_nxt.wrapping_add(1);
-                    self.state = TcpState::SynReceived;
-                    self.rto_deadline_ms = Some(now_ms.saturating_add(self.rto_ms));
                     self.sent_queue
                         .try_push(
                             SentSeg {
@@ -1407,6 +1418,10 @@ impl TcpEndpoint {
                             budget,
                         )
                         .map_err(|_| NetError::OutOfMemory)?;
+                    self.rcv_nxt = h.seq.wrapping_add(1);
+                    self.snd_nxt = self.snd_nxt.wrapping_add(1);
+                    self.state = TcpState::SynReceived;
+                    self.rto_deadline_ms = Some(now_ms.saturating_add(self.rto_ms));
                     return Ok(Some(self.make_seg(seq, TCP_SYN | TCP_ACK, &[])?));
                 }
                 Ok(None)
@@ -1438,12 +1453,16 @@ impl TcpEndpoint {
                         // Exact or older duplicate -> do NOT redeliver bytes, just re-ACK!
                         need_ack = true;
                     } else if seq_le(h.seq, self.rcv_nxt) {
-                        // In-order (or partially overlapping) prefix -> deliver new tail!
+                        // In-order (or partially overlapping) prefix -> deliver new tail atomically!
                         let skip = self.rcv_nxt.wrapping_sub(h.seq) as usize;
+                        let before_len = self.delivered.len();
                         for &b in &seg.payload[skip..seg.len] {
-                            self.delivered
-                                .try_push(b, budget)
-                                .map_err(|_| NetError::OutOfMemory)?;
+                            if self.delivered.try_push(b, budget).is_err() {
+                                while self.delivered.len() > before_len {
+                                    let _ = self.delivered.pop();
+                                }
+                                return Err(NetError::OutOfMemory);
+                            }
                         }
                         self.rcv_nxt = seg_end;
                         self.drain_ooo(budget)?;

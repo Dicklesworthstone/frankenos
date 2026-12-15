@@ -12,8 +12,8 @@ use fos_nucleus_region::bootfs::{
 };
 use fos_nucleus_region::channel::{
     ActivationPhase, CallTerminal, ChannelError, DirectSwitchDecline, DispatchPath,
-    HandleTransferItem, IpcRuntime, PortKey, ReceiveScope, SealedDispatcherProfile,
-    SharedRingMode, SharedRingUpgradeRequest, ThreadConfig,
+    HandleTransferItem, IpcRuntime, PortKey, ReceiveScope, SealedDispatcherProfile, SharedRingMode,
+    SharedRingUpgradeRequest, ThreadConfig,
 };
 use fos_nucleus_region::containment::{
     ComponentFaultKind, ComponentLintProfile, ContainmentError, ContainmentRuntime, InstanceState,
@@ -68,15 +68,15 @@ use fos_nucleus_region::ring::{
 use fos_nucleus_region::vfs::{NodeKind, PosixCred, ProbeState, VfsError, VfsRuntime};
 use fos_nucleus_region::virtqueue_guard::{
     DmaDirection, GuardDescRequest, GuardError, MAX_GPU_SG_PAGES, MsixWindow, TransportMode,
-    VIRTIO_F_ACCESS_PLATFORM, VIRTIO_F_RING_INDIRECT_DESC, VIRTIO_F_RING_PACKED, VIRTIO_F_VERSION_1,
-    VirtioDeviceClass, VirtqueueGuard,
+    VIRTIO_F_ACCESS_PLATFORM, VIRTIO_F_RING_INDIRECT_DESC, VIRTIO_F_RING_PACKED,
+    VIRTIO_F_VERSION_1, VirtioDeviceClass, VirtqueueGuard,
 };
 use fos_nucleus_region::warden::{
-    ApprovalGrant, DecisionContext, DecisionOutcome, DecisionReason, EffectClass as WardenEffectClass,
-    EffectCommitment, EffectFamily, EffectIdentity, EffectProposal, ExecutionProvenance,
-    HostedPolicyAdapter, IndependentReceiver, MediationPosture, ReceiptOutcome, RepoRefScope,
-    ResolvedTarget, RetryResolution, StandingGrant, WardenEngine, WardenError,
-    compute_identity_hash, pure_decide,
+    ApprovalGrant, DecisionContext, DecisionOutcome, DecisionReason,
+    EffectClass as WardenEffectClass, EffectCommitment, EffectFamily, EffectIdentity,
+    EffectProposal, ExecutionProvenance, HostedPolicyAdapter, IndependentReceiver,
+    MediationPosture, ReceiptOutcome, RepoRefScope, ResolvedTarget, RetryResolution, StandingGrant,
+    WardenEngine, WardenError, compute_identity_hash, pure_decide,
 };
 use fos_nucleus_region::zone::{
     ChildZoneSpec, ZoneCapGrant, ZoneError, ZoneEventKind, ZoneId, ZoneManager, ZoneRole,
@@ -708,7 +708,16 @@ fn cmd_nuc07(case_id: &str) -> Result<(), String> {
                 .map_err(|e| format!("{e:?}"))?;
             let server = ipc
                 .spawn_thread(
-                    thread_cfg(1, 2, 0, 10, 2, 100, 1000, Some(default_dispatcher(1, 0xA000, 50))),
+                    thread_cfg(
+                        1,
+                        2,
+                        0,
+                        10,
+                        2,
+                        100,
+                        1000,
+                        Some(default_dispatcher(1, 0xA000, 50)),
+                    ),
                     &mut alloc,
                 )
                 .map_err(|e| format!("{e:?}"))?;
@@ -736,7 +745,9 @@ fn cmd_nuc07(case_id: &str) -> Result<(), String> {
                 )
                 .map_err(|e| format!("{e:?}"))?;
 
-            let before_valid = ipc.inspect_handle(client, valid_h).map_err(|e| format!("{e:?}"))?;
+            let before_valid = ipc
+                .inspect_handle(client, valid_h)
+                .map_err(|e| format!("{e:?}"))?;
             let before_nt = ipc
                 .inspect_handle(client, nontransferable_h)
                 .map_err(|e| format!("{e:?}"))?;
@@ -761,11 +772,15 @@ fn cmd_nuc07(case_id: &str) -> Result<(), String> {
                 return Err(format!("expected HandleNotTransferable, got {send_err:?}"));
             }
             // BOTH handles must remain completely intact at original generations, and NO payload delivered!
-            let after_valid = ipc.inspect_handle(client, valid_h).map_err(|e| format!("{e:?}"))?;
+            let after_valid = ipc
+                .inspect_handle(client, valid_h)
+                .map_err(|e| format!("{e:?}"))?;
             let after_nt = ipc
                 .inspect_handle(client, nontransferable_h)
                 .map_err(|e| format!("{e:?}"))?;
-            let recv_empty = ipc.channel_receive(s_ep, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let recv_empty = ipc
+                .channel_receive(s_ep, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
             if after_valid != before_valid || after_nt != before_nt || recv_empty.is_some() {
                 return Err("failed atomic rollback on nontransferable handle".into());
             }
@@ -820,13 +835,31 @@ fn cmd_nuc07(case_id: &str) -> Result<(), String> {
                 .map_err(|e| format!("{e:?}"))?;
             let server = ipc
                 .spawn_thread(
-                    thread_cfg(1, 2, 0, 10, 2, 100, 1000, Some(default_dispatcher(1, 0xB000, 50))),
+                    thread_cfg(
+                        1,
+                        2,
+                        0,
+                        10,
+                        2,
+                        100,
+                        1000,
+                        Some(default_dispatcher(1, 0xB000, 50)),
+                    ),
                     &mut alloc,
                 )
                 .map_err(|e| format!("{e:?}"))?;
             let helper = ipc
                 .spawn_thread(
-                    thread_cfg(2, 2, 1, 10, 2, 100, 1000, Some(default_dispatcher(2, 0xB100, 50))),
+                    thread_cfg(
+                        2,
+                        2,
+                        1,
+                        10,
+                        2,
+                        100,
+                        1000,
+                        Some(default_dispatcher(2, 0xB100, 50)),
+                    ),
                     &mut alloc,
                 )
                 .map_err(|e| format!("{e:?}"))?;
@@ -849,7 +882,10 @@ fn cmd_nuc07(case_id: &str) -> Result<(), String> {
             if settled != 1
                 || ipc.call_terminal(call_id).map_err(|e| format!("{e:?}"))?
                     != Some(&CallTerminal::PeerClosed)
-                || ipc.call_decision_count(call_id).map_err(|e| format!("{e:?}"))? != 1
+                || ipc
+                    .call_decision_count(call_id)
+                    .map_err(|e| format!("{e:?}"))?
+                    != 1
             {
                 return Err("expected single PeerClosed decision".into());
             }
@@ -971,7 +1007,16 @@ fn cmd_nuc07(case_id: &str) -> Result<(), String> {
                 .map_err(|e| format!("{e:?}"))?;
             let server_diff_tag = ipc
                 .spawn_thread(
-                    thread_cfg(1, 2, 0, 20, 2, 200, 2000, Some(default_dispatcher(1, 0xC000, 50))),
+                    thread_cfg(
+                        1,
+                        2,
+                        0,
+                        20,
+                        2,
+                        200,
+                        2000,
+                        Some(default_dispatcher(1, 0xC000, 50)),
+                    ),
                     &mut alloc,
                 )
                 .map_err(|e| format!("{e:?}"))?;
@@ -1022,7 +1067,16 @@ fn cmd_nuc07(case_id: &str) -> Result<(), String> {
             // Matching security tag + bound port + consecutive `channel_reply_and_receive` loop -> 100% DirectSwitch (`PL-ipc`)!
             let server_same_tag = ipc
                 .spawn_thread(
-                    thread_cfg(2, 3, 0, 10, 2, 200, 2000, Some(default_dispatcher(2, 0xC100, 50))),
+                    thread_cfg(
+                        2,
+                        3,
+                        0,
+                        10,
+                        2,
+                        200,
+                        2000,
+                        Some(default_dispatcher(2, 0xC100, 50)),
+                    ),
                     &mut alloc,
                 )
                 .map_err(|e| format!("{e:?}"))?;
@@ -1117,7 +1171,16 @@ fn cmd_nuc07(case_id: &str) -> Result<(), String> {
                 .map_err(|e| format!("{e:?}"))?;
             let server = ipc
                 .spawn_thread(
-                    thread_cfg(1, 2, 0, 10, 2, 100, 1000, Some(default_dispatcher(1, 0xD000, 20))),
+                    thread_cfg(
+                        1,
+                        2,
+                        0,
+                        10,
+                        2,
+                        100,
+                        1000,
+                        Some(default_dispatcher(1, 0xD000, 20)),
+                    ),
                     &mut alloc,
                 )
                 .map_err(|e| format!("{e:?}"))?;
@@ -1194,7 +1257,9 @@ fn cmd_nuc07(case_id: &str) -> Result<(), String> {
                 .cx_exit_finish(server, tomb_id)
                 .map_err(|e| format!("{e:?}"))?;
             if sup_cont != 0xD000 || ipc.region_guest_count(1) != 0 {
-                return Err("fenced finish did not return cleanly to supervisor continuation".into());
+                return Err(
+                    "fenced finish did not return cleanly to supervisor continuation".into(),
+                );
             }
             ipc.verify_invariants().map_err(|e| format!("{e:?}"))?;
             println!(
@@ -1209,13 +1274,31 @@ fn cmd_nuc07(case_id: &str) -> Result<(), String> {
                 .map_err(|e| format!("{e:?}"))?;
             let server_b = ipc
                 .spawn_thread(
-                    thread_cfg(1, 2, 0, 10, 3, 500, 5000, Some(default_dispatcher(1, 0xE000, 30))),
+                    thread_cfg(
+                        1,
+                        2,
+                        0,
+                        10,
+                        3,
+                        500,
+                        5000,
+                        Some(default_dispatcher(1, 0xE000, 30)),
+                    ),
                     &mut alloc,
                 )
                 .map_err(|e| format!("{e:?}"))?;
             let server_c = ipc
                 .spawn_thread(
-                    thread_cfg(2, 3, 0, 10, 2, 500, 5000, Some(default_dispatcher(2, 0xE100, 30))),
+                    thread_cfg(
+                        2,
+                        3,
+                        0,
+                        10,
+                        2,
+                        500,
+                        5000,
+                        Some(default_dispatcher(2, 0xE100, 30)),
+                    ),
                     &mut alloc,
                 )
                 .map_err(|e| format!("{e:?}"))?;
@@ -1271,21 +1354,30 @@ fn cmd_nuc07(case_id: &str) -> Result<(), String> {
                 || ipc.region_guest_count(1) != 1
                 || ipc.region_guest_count(2) != 1
             {
-                return Err("nested chain did not attribute to root donor A / count both guests".into());
+                return Err(
+                    "nested chain did not attribute to root donor A / count both guests".into(),
+                );
             }
 
             // Outer call times out at t=200 -> fences BOTH act_b AND act_c, removes each guest ONCE,
             // settles inner_call with ParentCancelled, and stops ALL donor charges!
             let expired = ipc.advance_clock(200);
             if expired != 1
-                || ipc.call_terminal(outer_call).map_err(|e| format!("{e:?}"))?
+                || ipc
+                    .call_terminal(outer_call)
+                    .map_err(|e| format!("{e:?}"))?
                     != Some(&CallTerminal::TimedOut)
-                || ipc.call_terminal(inner_call).map_err(|e| format!("{e:?}"))?
+                || ipc
+                    .call_terminal(inner_call)
+                    .map_err(|e| format!("{e:?}"))?
                     != Some(&CallTerminal::Cancelled(CancelKind::ParentCancelled))
                 || ipc.region_guest_count(1) != 0
                 || ipc.region_guest_count(2) != 0
             {
-                return Err("outer timeout did not transitively fence inner activation & zero both guests".into());
+                return Err(
+                    "outer timeout did not transitively fence inner activation & zero both guests"
+                        .into(),
+                );
             }
             // Late inner reply and late charges MUST fail closed!
             if ipc.channel_reply(server_c, inner_tok, b"late-inner", &[], &mut alloc)
@@ -1444,11 +1536,25 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
             }
 
             // Publish 3 NOPs across u32::MAX wraparound!
-            let _ = ring.user_publish_sqe(Sqe::nop(11, 0)).map_err(|e| format!("{e:?}"))?;
-            let _ = ring.user_publish_sqe(Sqe::nop(22, 0)).map_err(|e| format!("{e:?}"))?;
-            let _ = ring.user_publish_sqe(Sqe::nop(33, 0)).map_err(|e| format!("{e:?}"))?;
+            let _ = ring
+                .user_publish_sqe(Sqe::nop(11, 0))
+                .map_err(|e| format!("{e:?}"))?;
+            let _ = ring
+                .user_publish_sqe(Sqe::nop(22, 0))
+                .map_err(|e| format!("{e:?}"))?;
+            let _ = ring
+                .user_publish_sqe(Sqe::nop(33, 0))
+                .map_err(|e| format!("{e:?}"))?;
             let enter = ring
-                .ring_enter(10, 1, 1, Rights::READ.union(Rights::WRITE), lbl, 0, &mut alloc)
+                .ring_enter(
+                    10,
+                    1,
+                    1,
+                    Rights::READ.union(Rights::WRITE),
+                    lbl,
+                    0,
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
             if enter.admitted != 3 || ring.unread_cqes() != 3 || ring.free_cqe_slots() != 5 {
                 return Err(format!("unexpected enter state: {enter:?}"));
@@ -1466,13 +1572,20 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
                 || ring.peek_unread_cqe(0).map(|c| c.user_data) != Some(11)
                 || ring.peek_unread_cqe(2).map(|c| c.user_data) != Some(33)
             {
-                return Err(format!("corrupt cq_head inflated capacity or lost CQEs: {corrupt_res:?}"));
+                return Err(format!(
+                    "corrupt cq_head inflated capacity or lost CQEs: {corrupt_res:?}"
+                ));
             }
 
             // Restore valid advance of 2 -> consumes 2 CQEs cleanly across u32 wrap!
             ring.user_index.cq_head.value = khead_before.wrapping_add(2);
-            let adv = ring.reconcile_user_cq_head().map_err(|e| format!("{e:?}"))?;
-            if adv != 2 || ring.unread_cqes() != 1 || ring.peek_unread_cqe(0).map(|c| c.user_data) != Some(33) {
+            let adv = ring
+                .reconcile_user_cq_head()
+                .map_err(|e| format!("{e:?}"))?;
+            if adv != 2
+                || ring.unread_cqes() != 1
+                || ring.peek_unread_cqe(0).map(|c| c.user_data) != Some(33)
+            {
                 return Err("valid cq_head advance failed across wrap".into());
             }
             ring.verify_invariants(true).map_err(|e| format!("{e:?}"))?;
@@ -1487,12 +1600,19 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
                 CompletionRing::try_new(default_ring_layout(4096), 4, 4, 1, 10, 1, 3, &mut alloc)
                     .map_err(|e| format!("{e:?}"))?;
             // Occupy 2 CQE slots with 2 unread NOPs so only 2 terminal CQE slots remain free!
-            let _ = ring.user_publish_sqe(Sqe::nop(1, 0)).map_err(|e| format!("{e:?}"))?;
-            let _ = ring.user_publish_sqe(Sqe::nop(2, 0)).map_err(|e| format!("{e:?}"))?;
+            let _ = ring
+                .user_publish_sqe(Sqe::nop(1, 0))
+                .map_err(|e| format!("{e:?}"))?;
+            let _ = ring
+                .user_publish_sqe(Sqe::nop(2, 0))
+                .map_err(|e| format!("{e:?}"))?;
             ring.ring_enter(10, 1, 1, Rights::READ, lbl, 0, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             if ring.free_cqe_slots() != 2 {
-                return Err(format!("expected 2 free CQE slots, got {}", ring.free_cqe_slots()));
+                return Err(format!(
+                    "expected 2 free CQE slots, got {}",
+                    ring.free_cqe_slots()
+                ));
             }
             // Now publish a 3-op wrapped LINK chain (needs 3 terminal slots, 1 missing!).
             let head_before = ring.header().sq_head;
@@ -1527,12 +1647,17 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
             }
             // Verify zero RING_FULL CQEs anywhere & split-batch behavior!
             ring.user_index.cq_head.value = ring.header().cq_tail;
-            ring.reconcile_user_cq_head().map_err(|e| format!("{e:?}"))?;
+            ring.reconcile_user_cq_head()
+                .map_err(|e| format!("{e:?}"))?;
             // Fill 1 unread CQE + leave 3 free; publish 1 standalone + 3-op LINK (total 4 > 3) -> split batch!
-            let _ = ring.user_publish_sqe(Sqe::nop(200, 0)).map_err(|e| format!("{e:?}"))?;
+            let _ = ring
+                .user_publish_sqe(Sqe::nop(200, 0))
+                .map_err(|e| format!("{e:?}"))?;
             ring.ring_enter(10, 1, 1, Rights::READ, lbl, 0, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
-            let _ = ring.user_publish_sqe(Sqe::nop(201, 0)).map_err(|e| format!("{e:?}"))?;
+            let _ = ring
+                .user_publish_sqe(Sqe::nop(201, 0))
+                .map_err(|e| format!("{e:?}"))?;
             let _ = ring
                 .user_publish_sqe(Sqe::nop(202, SQE_FLAG_LINK))
                 .map_err(|e| format!("{e:?}"))?;
@@ -1546,7 +1671,9 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
                 .ring_enter(10, 1, 1, Rights::READ, lbl, 0, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             if split.admitted != 1 || !split.stopped_by_ring_full {
-                return Err(format!("expected split batch admitting 1 then stopping: {split:?}"));
+                return Err(format!(
+                    "expected split batch admitting 1 then stopping: {split:?}"
+                ));
             }
             ring.verify_invariants(true).map_err(|e| format!("{e:?}"))?;
             println!(
@@ -1573,7 +1700,9 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
                 .user_publish_sqe(Sqe {
                     user_data: 500,
                     flags: 0,
-                    op: SqeOp::TimerOneShot { deadline_ns: 99_999 },
+                    op: SqeOp::TimerOneShot {
+                        deadline_ns: 99_999,
+                    },
                     explicit_cx: None,
                 })
                 .map_err(|e| format!("{e:?}"))?;
@@ -1626,7 +1755,9 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
             }
             // Stalled earlier op `seq0` did NOT block `seq1`! Now close & recreate ring at gen=8:
             // old ring_generation=7 MUST be rejected!
-            let _ = ring.close_and_drain(1, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let _ = ring
+                .close_and_drain(1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
             ring.verify_invariants(true).map_err(|e| format!("{e:?}"))?;
             let mut ring2 = CompletionRing::try_new(
                 default_ring_layout(4096),
@@ -1692,7 +1823,8 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
                 return Err("stale buffer return was not rejected".into());
             }
             let slot_now = ring.buffer_slot(buf_slot).map_err(|e| format!("{e:?}"))?;
-            if slot_now.state != RegBufState::DeliveredToReader || slot_now.generation != reader_gen {
+            if slot_now.state != RegBufState::DeliveredToReader || slot_now.generation != reader_gen
+            {
                 return Err("stale return corrupted reader's live buffer".into());
             }
             // Attempt to reuse delivered buffer in a new SQE -> MUST be refused!
@@ -1835,8 +1967,14 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
             ring_batch
                 .poller_consume(2, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
-            if ring_batch.op_effective_region(OpId(0)).map_err(|e| format!("{e:?}"))? != 77
-                || ring_batch.op_effective_region(OpId(1)).map_err(|e| format!("{e:?}"))? != 2
+            if ring_batch
+                .op_effective_region(OpId(0))
+                .map_err(|e| format!("{e:?}"))?
+                != 77
+                || ring_batch
+                    .op_effective_region(OpId(1))
+                    .map_err(|e| format!("{e:?}"))?
+                    != 2
             {
                 return Err("delegated slot leaked across batch entries".into());
             }
@@ -1862,7 +2000,9 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
             {
                 return Err("mismatched pairing nonce installed shared ring".into());
             }
-            ring_batch.verify_invariants(true).map_err(|e| format!("{e:?}"))?;
+            ring_batch
+                .verify_invariants(true)
+                .map_err(|e| format!("{e:?}"))?;
             println!(
                 "{{\"status\":\"passed\",\"unit\":\"fos-r83j\",\"case\":\"{case_id}\",\"revoked_delegation_refused\":true,\"batch_isolation_ok\":true,\"mismatched_nonce_refused\":true}}"
             );
@@ -1890,9 +2030,15 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
                 .map_err(|e| format!("{e:?}"))?;
 
             // Fire all 3 credits across CPUs 0, 1, 2 -> 3 ordered progress CQEs!
-            let p1 = ring.emit_multishot_progress(OpId(0), 0, 10, &mut alloc).map_err(|e| format!("{e:?}"))?;
-            let p2 = ring.emit_multishot_progress(OpId(0), 1, 20, &mut alloc).map_err(|e| format!("{e:?}"))?;
-            let p3 = ring.emit_multishot_progress(OpId(0), 2, 30, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let p1 = ring
+                .emit_multishot_progress(OpId(0), 0, 10, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let p2 = ring
+                .emit_multishot_progress(OpId(0), 1, 20, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let p3 = ring
+                .emit_multishot_progress(OpId(0), 2, 30, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
             // 4th progress MUST fail with NoCreditsRemaining!
             if (p1, p2, p3) != (1, 2, 3)
                 || ring.emit_multishot_progress(OpId(0), 2, 40, &mut alloc)
@@ -1904,11 +2050,16 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
             // Owner is STALLED (cq_head unchanged!). 3 unread progress + 1 reserved terminal = 4 used -> 4 free!
             // Fill ALL 4 remaining ordinary CQE slots with NOPs on CPU 3 -> 0 free slots left!
             for i in 0..4u64 {
-                let _ = ring.user_publish_sqe(Sqe::nop(910 + i, 0)).map_err(|e| format!("{e:?}"))?;
+                let _ = ring
+                    .user_publish_sqe(Sqe::nop(910 + i, 0))
+                    .map_err(|e| format!("{e:?}"))?;
             }
             ring.ring_enter(10, 1, 1, Rights::READ, lbl, 3, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
-            if ring.free_cqe_slots() != 0 || ring.unread_cqes() != 7 || ring.reserved_terminal_cqes() != 1 {
+            if ring.free_cqe_slots() != 0
+                || ring.unread_cqes() != 7
+                || ring.reserved_terminal_cqes() != 1
+            {
                 return Err(format!(
                     "ring not saturated as expected: free={} unread={} res={}",
                     ring.free_cqe_slots(),
@@ -1917,8 +2068,11 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
                 ));
             }
             // Extra ordinary SQE under saturation MUST return synchronous RingFull!
-            let _ = ring.user_publish_sqe(Sqe::nop(999, 0)).map_err(|e| format!("{e:?}"))?;
-            if ring.ring_enter(10, 1, 1, Rights::READ, lbl, 3, &mut alloc) != Err(RingError::RingFull)
+            let _ = ring
+                .user_publish_sqe(Sqe::nop(999, 0))
+                .map_err(|e| format!("{e:?}"))?;
+            if ring.ring_enter(10, 1, 1, Rights::READ, lbl, 3, &mut alloc)
+                != Err(RingError::RingFull)
             {
                 return Err("expected synchronous RingFull under saturation".into());
             }
@@ -2003,7 +2157,9 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
             {
                 return Err("timer/commit race violated exact-once terminal".into());
             }
-            race_ring.verify_invariants(true).map_err(|e| format!("{e:?}"))?;
+            race_ring
+                .verify_invariants(true)
+                .map_err(|e| format!("{e:?}"))?;
             println!(
                 "{{\"status\":\"passed\",\"unit\":\"fos-mw0o\",\"case\":\"{case_id}\",\"progress_emitted\":3,\"terminal_under_saturation\":true,\"both_timer_commit_orders_ok\":true}}"
             );
@@ -2070,12 +2226,14 @@ fn cmd_nuc17(case_id: &str) -> Result<(), String> {
                 }
             ) || disp.privileged_dispatches() != 0
             {
-                return Err(format!("Linux gateway probe leaked dispatch: r1={r1:?} r2={r2:?}"));
+                return Err(format!(
+                    "Linux gateway probe leaked dispatch: r1={r1:?} r2={r2:?}"
+                ));
             }
 
             // 2. Native process: unknown native ABI version -> AbiMismatch; copied stub -> FaultOffGateway!
-            let mut native_space =
-                ProcessSpace::new(2, Personality::Native, Some(gw)).map_err(|e| format!("{e:?}"))?;
+            let mut native_space = ProcessSpace::new(2, Personality::Native, Some(gw))
+                .map_err(|e| format!("{e:?}"))?;
             let bad_ver = TrapRequest {
                 trap_pc: gw.base_va,
                 observed_mapping_id: gw.mapping_id,
@@ -2111,10 +2269,14 @@ fn cmd_nuc17(case_id: &str) -> Result<(), String> {
 
             // 3. Hybrid process: rejects Linux sandbox (`seccomp`/`Landlock`), allows authorized gateway stub,
             // routes off-gateway to Graft, and clean Linux exec downgrade fences gateway, rings & handles!
-            let mut hybrid =
-                ProcessSpace::new(3, Personality::Hybrid, Some(gw)).map_err(|e| format!("{e:?}"))?;
-            hybrid.attach_ring(42, &mut alloc).map_err(|e| format!("{e:?}"))?;
-            hybrid.attach_handle(7, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let mut hybrid = ProcessSpace::new(3, Personality::Hybrid, Some(gw))
+                .map_err(|e| format!("{e:?}"))?;
+            hybrid
+                .attach_ring(42, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            hybrid
+                .attach_handle(7, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
             if hybrid.install_linux_sandbox() != AbiOutcome::Err(AbiErr::Unsupported) {
                 return Err("Hybrid accepted Linux-only sandbox".into());
             }
@@ -2146,7 +2308,8 @@ fn cmd_nuc17(case_id: &str) -> Result<(), String> {
             if hybrid.gateway.is_some()
                 || !hybrid.live_ring_gens.is_empty()
                 || !hybrid.live_native_handles.is_empty()
-                || hybrid.attempt_promote(Personality::Hybrid) != AbiOutcome::Err(AbiErr::AccessDenied)
+                || hybrid.attempt_promote(Personality::Hybrid)
+                    != AbiOutcome::Err(AbiErr::AccessDenied)
             {
                 return Err("Hybrid -> Linux downgrade did not fence native state".into());
             }
@@ -2155,7 +2318,9 @@ fn cmd_nuc17(case_id: &str) -> Result<(), String> {
             if !matches!(post_down, TrapDisposition::RouteToGraft { .. })
                 || disp.privileged_dispatches() != 1
             {
-                return Err(format!("post-downgrade gateway trap dispatched: {post_down:?}"));
+                return Err(format!(
+                    "post-downgrade gateway trap dispatched: {post_down:?}"
+                ));
             }
             println!(
                 "{{\"status\":\"passed\",\"unit\":\"fos-fp06\",\"case\":\"{case_id}\",\"linux_routed_to_graft\":true,\"unknown_version_refused\":true,\"hybrid_downgrade_fenced\":true,\"privileged_dispatches\":1}}"
@@ -2163,8 +2328,8 @@ fn cmd_nuc17(case_id: &str) -> Result<(), String> {
             Ok(())
         }
         "fos-0wgt-sync-refusal-vs-consumed-invalid-ring-entry" => {
-            let mut space =
-                ProcessSpace::new(4, Personality::Native, Some(gw)).map_err(|e| format!("{e:?}"))?;
+            let mut space = ProcessSpace::new(4, Personality::Native, Some(gw))
+                .map_err(|e| format!("{e:?}"))?;
             let mut ring =
                 CompletionRing::try_new(default_ring_layout(4096), 8, 8, 1, 10, 1, 0, &mut alloc)
                     .map_err(|e| format!("{e:?}"))?;
@@ -2806,7 +2971,10 @@ fn cmd_nuc20(case_id: &str) -> Result<(), String> {
                 .drive_forced_finalization(reg, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             if rep.foreign_mappings_retired != k_max as u32
-                || rt.region(reg).map_err(|e| format!("{e:?}"))?.teardown_spent_cpu
+                || rt
+                    .region(reg)
+                    .map_err(|e| format!("{e:?}"))?
+                    .teardown_spent_cpu
                     != k_max * TEARDOWN_RESERVE_PER_MAPPING
             {
                 return Err(format!("foreign mapping retirement mismatch: {rep:?}"));
@@ -2851,7 +3019,9 @@ fn cmd_nuc20(case_id: &str) -> Result<(), String> {
             // BudgetPacer property check over 200 deterministic seeded tuples: sum(refills) == total_carve!
             let mut seed = 0x2020_F051_0000_0001_u64;
             for _ in 0..200 {
-                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 let total_carve = (seed % 5000) + 1;
                 let per_period = ((seed >> 16) % 97) + 1;
                 let period_ns = ((seed >> 32) % 250) + 1;
@@ -2887,8 +3057,8 @@ fn cmd_nuc12(case_id: &str) -> Result<(), String> {
     match case_id {
         "fos-3c5l-saturate-ordinary-preserve-handle-allow-teardown" => {
             // 2 ordinary slots, 2 teardown reserve slots, 2 supervision reserve slots, 4 telemetry slots!
-            let mut rt = EvidenceRuntime::try_new(2, 2, 2, 4, &mut alloc)
-                .map_err(|e| format!("{e:?}"))?;
+            let mut rt =
+                EvidenceRuntime::try_new(2, 2, 2, 4, &mut alloc).map_err(|e| format!("{e:?}"))?;
             rt.add_region_node(0, None, 0, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             rt.add_region_node(1, Some(0), 1, &mut alloc)
@@ -2958,10 +3128,7 @@ fn cmd_nuc12(case_id: &str) -> Result<(), String> {
             let moved = rt
                 .audited_sync_handle_move(1, 501, 1, 2, true, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
-            if moved
-                || rt.ordinary_len() != 1
-                || rt.handle(501).ok_or("h")?.owner_region != 1
-            {
+            if moved || rt.ordinary_len() != 1 || rt.handle(501).ok_or("h")?.owner_region != 1 {
                 return Err("retry after drain did not record exact single denial".into());
             }
 
@@ -2998,8 +3165,8 @@ fn cmd_nuc12(case_id: &str) -> Result<(), String> {
             Ok(())
         }
         "fos-14yn-telemetry-overflow-audit-degraded-and-scoped-enum" => {
-            let mut rt = EvidenceRuntime::try_new(2, 1, 1, 3, &mut alloc)
-                .map_err(|e| format!("{e:?}"))?;
+            let mut rt =
+                EvidenceRuntime::try_new(2, 1, 1, 3, &mut alloc).map_err(|e| format!("{e:?}"))?;
             // Region tree: root(0) -> branch_a(1) -> leaf_a(3); root(0) -> sibling_b(2) -> leaf_b(4)
             rt.add_region_node(0, None, 0, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
@@ -3068,7 +3235,9 @@ fn cmd_nuc12(case_id: &str) -> Result<(), String> {
                 .map_err(|e| format!("{e:?}"))?;
             let ids: Vec<u64> = cut.records.as_slice().iter().map(|r| r.object_id).collect();
             if ids != [1001, 1002] {
-                return Err(format!("scoped enumeration returned wrong objects: {ids:?}"));
+                return Err(format!(
+                    "scoped enumeration returned wrong objects: {ids:?}"
+                ));
             }
 
             // 4. Drain WITHOUT gap record keeps audit_degraded sticky; drain WITH gap record clears it!
@@ -3410,12 +3579,9 @@ fn cmd_sto02(case_id: &str) -> Result<(), String> {
         }
         "fos-omq9-reject-malformed-offset-and-evicted-page-reread-tamper" => {
             let built = build_bootfs(&order_a, &mut alloc).map_err(|e| format!("{e:?}"))?;
-            let mut archive = BootfsArchive::mount(
-                built.image.as_slice(),
-                Some(built.root_digest),
-                &mut alloc,
-            )
-            .map_err(|(e, _)| format!("{e:?}"))?;
+            let mut archive =
+                BootfsArchive::mount(built.image.as_slice(), Some(built.root_digest), &mut alloc)
+                    .map_err(|(e, _)| format!("{e:?}"))?;
 
             // 1. Flip a table body_offset BEYOND the archive length -> MUST refuse BEFORE exposing bytes
             //    with typed MalformedOffset + failure evidence!
@@ -3424,7 +3590,8 @@ fn cmd_sto02(case_id: &str) -> Result<(), String> {
             // Entry 0 starts at byte 64; body_offset is at +12 = byte 76..84!
             bad_offset_img[76..84].copy_from_slice(&oob_off.to_le_bytes());
             match BootfsArchive::mount(&bad_offset_img, None, &mut alloc) {
-                Err((BootfsError::MalformedOffset, ev)) if ev.error == BootfsError::MalformedOffset => {}
+                Err((BootfsError::MalformedOffset, ev))
+                    if ev.error == BootfsError::MalformedOffset => {}
                 other => return Err(format!("OOB table offset not refused cleanly: {other:?}")),
             }
 
@@ -3478,17 +3645,11 @@ fn cmd_nuc19(case_id: &str) -> Result<(), String> {
         pba_pa: 0xFEB0_3000,
         pba_len: 0x1000,
     };
-    let mk_guard = |cls: VirtioDeviceClass, alloc: &mut AllocBudget| -> Result<VirtqueueGuard, String> {
-        let mut g = VirtqueueGuard::negotiate(
-            cls,
-            false,
-            VIRTIO_F_VERSION_1,
-            true,
-            false,
-            msix,
-            4,
-        )
-        .map_err(|e| format!("{e:?}"))?;
+    let mk_guard = |cls: VirtioDeviceClass,
+                    alloc: &mut AllocBudget|
+     -> Result<VirtqueueGuard, String> {
+        let mut g = VirtqueueGuard::negotiate(cls, false, VIRTIO_F_VERSION_1, true, false, msix, 4)
+            .map_err(|e| format!("{e:?}"))?;
         let rw = Rights::READ.union(Rights::WRITE);
         g.register_buffer(1, 0x100, 4096, rw, false, false, alloc)
             .map_err(|e| format!("{e:?}"))?;
@@ -3742,7 +3903,16 @@ fn cmd_nuc19(case_id: &str) -> Result<(), String> {
 
             // Attach 8,192-page discontiguous backing to resource 1 on queue 0!
             let sg_count = g
-                .gpu_attach_backing(1, 0, 40, 0, 32 * 1024 * 1024, MAX_GPU_SG_PAGES, true, &mut alloc)
+                .gpu_attach_backing(
+                    1,
+                    0,
+                    40,
+                    0,
+                    32 * 1024 * 1024,
+                    MAX_GPU_SG_PAGES,
+                    true,
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
             if sg_count != MAX_GPU_SG_PAGES {
                 return Err("expected 8192 SG pages".into());
@@ -3824,7 +3994,11 @@ fn cmd_nuc16(case_id: &str) -> Result<(), String> {
                 .map_err(|e| format!("{e:?}"))?;
             if rt.current_free_frames() != frames_with_only_b
                 || rt.instance(inst_b).map_err(|e| format!("{e:?}"))?.state != InstanceState::Active
-                || rt.instance(inst_b).map_err(|e| format!("{e:?}"))?.heap_bytes_allocated != 8 * 4096
+                || rt
+                    .instance(inst_b)
+                    .map_err(|e| format!("{e:?}"))?
+                    .heap_bytes_allocated
+                    != 8 * 4096
             {
                 return Err("partial hold reclaim leaked frames or damaged sibling arena".into());
             }
@@ -3849,13 +4023,24 @@ fn cmd_nuc16(case_id: &str) -> Result<(), String> {
                 .map_err(|e| format!("{e:?}"))?;
 
             // Thread 1 acquires sleeping lock 77; threads 2 and 3 queue with priority inheritance!
-            if !rt.lock_acquire_or_wait(77, 1, 5).map_err(|e| format!("{e:?}"))?
-                || rt.lock_acquire_or_wait(77, 2, 2).map_err(|e| format!("{e:?}"))?
-                || rt.lock_acquire_or_wait(77, 3, 1).map_err(|e| format!("{e:?}"))?
+            if !rt
+                .lock_acquire_or_wait(77, 1, 5)
+                .map_err(|e| format!("{e:?}"))?
+                || rt
+                    .lock_acquire_or_wait(77, 2, 2)
+                    .map_err(|e| format!("{e:?}"))?
+                || rt
+                    .lock_acquire_or_wait(77, 3, 1)
+                    .map_err(|e| format!("{e:?}"))?
             {
                 return Err("lock acquisition/wait queue setup failed".into());
             }
-            if rt.lock(77).map_err(|e| format!("{e:?}"))?.inherited_priority != Some(1) {
+            if rt
+                .lock(77)
+                .map_err(|e| format!("{e:?}"))?
+                .inherited_priority
+                != Some(1)
+            {
                 return Err("priority inheritance not recorded".into());
             }
 
@@ -3873,7 +4058,9 @@ fn cmd_nuc16(case_id: &str) -> Result<(), String> {
                 || !t3.woken_with_fault
                 || rt.lock_acquire_or_wait(77, 2, 2) != Err(ContainmentError::InstanceFaulted)
             {
-                return Err("sleeping lock fault did not wake waiters or forbid reacquisition".into());
+                return Err(
+                    "sleeping lock fault did not wake waiters or forbid reacquisition".into(),
+                );
             }
             rt.verify_invariants().map_err(|e| format!("{e:?}"))?;
             println!(
@@ -3941,7 +4128,9 @@ fn cmd_nuc16(case_id: &str) -> Result<(), String> {
             if rt.core_state_dirty()
                 || rt.instance(inst1).map_err(|e| format!("{e:?}"))?.state != InstanceState::Retired
             {
-                return Err("safe-completion nested timeout exposed dirty state or failed retire".into());
+                return Err(
+                    "safe-completion nested timeout exposed dirty state or failed retire".into(),
+                );
             }
 
             // Path B: Unresolvable expiry at core_depth > 0 -> escalates to CoreFaultCrashpack with
@@ -3980,7 +4169,14 @@ fn cmd_nuc16(case_id: &str) -> Result<(), String> {
             {
                 let key = (idx as u16) + 1;
                 let inst = rt
-                    .create_instance(idx + 1, key, 0x1000_0000 * ((idx as u64) + 1), 16, 1000, &mut alloc)
+                    .create_instance(
+                        idx + 1,
+                        key,
+                        0x1000_0000 * ((idx as u64) + 1),
+                        16,
+                        1000,
+                        &mut alloc,
+                    )
                     .map_err(|e| format!("{e:?}"))?;
                 let tid = 100 + (idx as u64);
                 rt.register_thread(tid, inst, 0xD000 + tid, &mut alloc)
@@ -3993,7 +4189,10 @@ fn cmd_nuc16(case_id: &str) -> Result<(), String> {
                     return Err(format!("baseline drifted after {kind:?}"));
                 }
             }
-            if rt.instance(healthy_zone).map_err(|e| format!("{e:?}"))?.state
+            if rt
+                .instance(healthy_zone)
+                .map_err(|e| format!("{e:?}"))?
+                .state
                 != InstanceState::Active
             {
                 return Err("healthy zone affected by sibling component faults".into());
@@ -4077,8 +4276,18 @@ fn cmd_sec04(case_id: &str) -> Result<(), String> {
                 .private_read_and_propagate(1, secret, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             if rep.edges_cut != 1
-                || eng.node(2).map_err(|e| format!("{e:?}"))?.effective_label.conf != CAT_SECRET_CRED
-                || eng.node(3).map_err(|e| format!("{e:?}"))?.effective_label.conf != CAT_PUBLIC
+                || eng
+                    .node(2)
+                    .map_err(|e| format!("{e:?}"))?
+                    .effective_label
+                    .conf
+                    != CAT_SECRET_CRED
+                || eng
+                    .node(3)
+                    .map_err(|e| format!("{e:?}"))?
+                    .effective_label
+                    .conf
+                    != CAT_PUBLIC
                 || eng.attempt_publish_on_edge(e12).is_err()
                 || eng.attempt_publish_on_edge(e23) != Err(LabelError::FlowDeniedByClearance)
             {
@@ -4175,7 +4384,8 @@ fn cmd_nuc09(case_id: &str) -> Result<(), String> {
     let mut alloc = AllocBudget::unlimited();
     match case_id {
         "fos-4izm-sealed-aliases-refuse-write-truncate-preserve-home" => {
-            let mut pc = PageCacheRuntime::try_new(16, 4, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let mut pc =
+                PageCacheRuntime::try_new(16, 4, &mut alloc).map_err(|e| format!("{e:?}"))?;
             pc.register_zone(10, 8, 8, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             let vmo = pc
@@ -4192,7 +4402,8 @@ fn cmd_nuc09(case_id: &str) -> Result<(), String> {
 
             pc.seal_anonymous(vmo).map_err(|e| format!("{e:?}"))?;
             // Writable alias open on sealed VMO MUST fail; pre-seal handle write & truncate MUST fail!
-            if pc.open_handle(vmo, true, true, false, &mut alloc) != Err(CacheError::SealedImmutable)
+            if pc.open_handle(vmo, true, true, false, &mut alloc)
+                != Err(CacheError::SealedImmutable)
                 || pc.write_via_handle(pre_seal_h, 0, 0, b"CORRUPTED", &mut alloc)
                     != Err(CacheError::SealedImmutable)
                 || pc.truncate_via_handle(pre_seal_h, 1) != Err(CacheError::SealedImmutable)
@@ -4204,7 +4415,8 @@ fn cmd_nuc09(case_id: &str) -> Result<(), String> {
                 .map_err(|e| format!("{e:?}"))?;
             let (_, bytes) = pc.read_via_handle(ro_h, 0).map_err(|e| format!("{e:?}"))?;
             let charged_after = pc.zone(10).map_err(|e| format!("{e:?}"))?.frames_charged;
-            if &bytes[..orig.len()] != orig || charged_after != charged_before || charged_after != 1 {
+            if &bytes[..orig.len()] != orig || charged_after != charged_before || charged_after != 1
+            {
                 return Err("sealed bytes corrupted or home attribution lost".into());
             }
             pc.verify_invariants().map_err(|e| format!("{e:?}"))?;
@@ -4214,7 +4426,8 @@ fn cmd_nuc09(case_id: &str) -> Result<(), String> {
             Ok(())
         }
         "fos-unu8-remount-reused-object-reject-stale-pager-reply" => {
-            let mut pc = PageCacheRuntime::try_new(16, 4, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let mut pc =
+                PageCacheRuntime::try_new(16, 4, &mut alloc).map_err(|e| format!("{e:?}"))?;
             pc.register_zone(1, 8, 8, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             let mgen1 = pc
@@ -4299,7 +4512,8 @@ fn cmd_nuc09(case_id: &str) -> Result<(), String> {
             Ok(())
         }
         "fos-5njt-coalesce-faults-cancel-waiter-no-lock-over-ipc" => {
-            let mut pc = PageCacheRuntime::try_new(16, 4, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let mut pc =
+                PageCacheRuntime::try_new(16, 4, &mut alloc).map_err(|e| format!("{e:?}"))?;
             pc.register_zone(1, 8, 8, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             let mgen = pc
@@ -4355,7 +4569,8 @@ fn cmd_nuc09(case_id: &str) -> Result<(), String> {
             Ok(())
         }
         "fos-zr6d-shared-mapping-and-descriptor-single-cache-frame" => {
-            let mut pc = PageCacheRuntime::try_new(16, 4, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let mut pc =
+                PageCacheRuntime::try_new(16, 4, &mut alloc).map_err(|e| format!("{e:?}"))?;
             pc.register_zone(1, 8, 8, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             let mgen = pc
@@ -4417,7 +4632,8 @@ fn cmd_nuc09(case_id: &str) -> Result<(), String> {
             Ok(())
         }
         "fos-a5k7-redirty-during-stalled-writeback-preserves-successor" => {
-            let mut pc = PageCacheRuntime::try_new(16, 4, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let mut pc =
+                PageCacheRuntime::try_new(16, 4, &mut alloc).map_err(|e| format!("{e:?}"))?;
             pc.register_zone(1, 8, 8, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             let mgen = pc
@@ -4450,12 +4666,18 @@ fn cmd_nuc09(case_id: &str) -> Result<(), String> {
             pc.write_via_handle(h, 0, 0, b"GEN-2-BYTES", &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             // Frozen image inside wb1 MUST still be GEN-1-BYTES!
-            if &pc.writeback(wb1).map_err(|e| format!("{e:?}"))?.frozen_bytes[..11] != b"GEN-1-BYTES"
+            if &pc
+                .writeback(wb1)
+                .map_err(|e| format!("{e:?}"))?
+                .frozen_bytes[..11]
+                != b"GEN-1-BYTES"
             {
                 return Err("frozen writeback image mutated on redirty".into());
             }
             // Completing old wb1 MUST NOT clear dirty state of GEN-2!
-            let out1 = pc.complete_writeback(wb1, true).map_err(|e| format!("{e:?}"))?;
+            let out1 = pc
+                .complete_writeback(wb1, true)
+                .map_err(|e| format!("{e:?}"))?;
             let (fid, cur_bytes) = pc.read_via_handle(h, 0).map_err(|e| format!("{e:?}"))?;
             let f_after_wb1 = pc.frame(fid).map_err(|e| format!("{e:?}"))?;
             if out1 != WritebackOutcome::RedirtiedPreserved
@@ -4469,8 +4691,11 @@ fn cmd_nuc09(case_id: &str) -> Result<(), String> {
             let wb2 = pc
                 .begin_writeback(vmo, 0, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
-            let out2 = pc.complete_writeback(wb2, true).map_err(|e| format!("{e:?}"))?;
-            if out2 != WritebackOutcome::Cleaned || pc.frame(fid).map_err(|e| format!("{e:?}"))?.dirty
+            let out2 = pc
+                .complete_writeback(wb2, true)
+                .map_err(|e| format!("{e:?}"))?;
+            if out2 != WritebackOutcome::Cleaned
+                || pc.frame(fid).map_err(|e| format!("{e:?}"))?.dirty
             {
                 return Err("second writeback failed to clean GEN-2".into());
             }
@@ -4481,7 +4706,8 @@ fn cmd_nuc09(case_id: &str) -> Result<(), String> {
             Ok(())
         }
         "fos-ivw8-out-of-order-writeback-withholds-sync-until-prefix" => {
-            let mut pc = PageCacheRuntime::try_new(16, 4, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let mut pc =
+                PageCacheRuntime::try_new(16, 4, &mut alloc).map_err(|e| format!("{e:?}"))?;
             pc.register_zone(1, 8, 8, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             let mgen = pc
@@ -4540,7 +4766,8 @@ fn cmd_nuc09(case_id: &str) -> Result<(), String> {
             Ok(())
         }
         "fos-ejlt-truncate-revoke-pinned-frame-fenced-no-reuse" => {
-            let mut pc = PageCacheRuntime::try_new(8, 2, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let mut pc =
+                PageCacheRuntime::try_new(8, 2, &mut alloc).map_err(|e| format!("{e:?}"))?;
             pc.register_zone(1, 8, 8, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             let mgen = pc
@@ -4573,7 +4800,10 @@ fn cmd_nuc09(case_id: &str) -> Result<(), String> {
             let _ = pc.revoke_vmo(vmo).map_err(|e| format!("{e:?}"))?;
             if q1 != 1
                 || pc.read_via_handle(h, 1) != Err(CacheError::AccessFenced)
-                || pc.frame(pinned_fid).map_err(|e| format!("{e:?}"))?.lifecycle
+                || pc
+                    .frame(pinned_fid)
+                    .map_err(|e| format!("{e:?}"))?
+                    .lifecycle
                     != FrameLifecycle::QuarantinedPinned
                 || pc.free_frame_count() != 7
             {
@@ -4581,7 +4811,10 @@ fn cmd_nuc09(case_id: &str) -> Result<(), String> {
             }
             // Even under reclaim pressure, pinned quarantined frame MUST NOT be reused!
             let _ = pc.reclaim_under_pressure_zero_alloc(8, &mut AllocBudget::fail_on(1));
-            if pc.frame(pinned_fid).map_err(|e| format!("{e:?}"))?.lifecycle
+            if pc
+                .frame(pinned_fid)
+                .map_err(|e| format!("{e:?}"))?
+                .lifecycle
                 != FrameLifecycle::QuarantinedPinned
             {
                 return Err("quarantined pinned frame was reused before unpin".into());
@@ -4591,7 +4824,10 @@ fn cmd_nuc09(case_id: &str) -> Result<(), String> {
             if !freed
                 || pc.free_frame_count() != 8
                 || pc.scrubbed_frames() != 1
-                || pc.frame(pinned_fid).map_err(|e| format!("{e:?}"))?.lifecycle
+                || pc
+                    .frame(pinned_fid)
+                    .map_err(|e| format!("{e:?}"))?
+                    .lifecycle
                     != FrameLifecycle::Free
             {
                 return Err("unpinned quarantined frame was not scrubbed and freed".into());
@@ -4604,7 +4840,8 @@ fn cmd_nuc09(case_id: &str) -> Result<(), String> {
         }
         "fos-fu4x-dirty-ram-saturation-zero-alloc-reclaim-preserves-sealed" => {
             // 6 total frames: 1 SealedAnonymous frame + 5 dirty PagerBacked frames -> 0 free frames!
-            let mut pc = PageCacheRuntime::try_new(6, 4, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let mut pc =
+                PageCacheRuntime::try_new(6, 4, &mut alloc).map_err(|e| format!("{e:?}"))?;
             pc.register_zone(1, 6, 6, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             let mgen = pc
@@ -4893,7 +5130,9 @@ fn cmd_sec03(case_id: &str) -> Result<(), String> {
             if eng.reserve_permit_and_intent(&prop_s200, 500, &mut alloc)
                 != Err(WardenError::SessionMismatch)
             {
-                return Err("sibling session grant reuse was not rejected before permit creation".into());
+                return Err(
+                    "sibling session grant reuse was not rejected before permit creation".into(),
+                );
             }
 
             // 3. Staging-only standing grant MUST refuse a main-branch request before any effect escapes!
@@ -4942,7 +5181,9 @@ fn cmd_sec03(case_id: &str) -> Result<(), String> {
                 != Err(WardenError::ScopeSubstitutionDenied)
                 || !eng.permits().is_empty()
             {
-                return Err("staging-only grant allowed main-branch request or minted permit".into());
+                return Err(
+                    "staging-only grant allowed main-branch request or minted permit".into(),
+                );
             }
             eng.verify_invariants(&recv).map_err(|e| format!("{e:?}"))?;
             println!(
@@ -5001,14 +5242,18 @@ fn cmd_sec03(case_id: &str) -> Result<(), String> {
                 return Err("expected fresh reservation".into());
             };
             // Withhold covering Witness Sync -> dispatch MUST fail with IntentNotDurable right up to deadline!
-            let r_mid = eng.broker_dispatch(permit_id, 9, 3_000, false, 9_000, &mut recv, &mut alloc);
+            let r_mid =
+                eng.broker_dispatch(permit_id, 9, 3_000, false, 9_000, &mut recv, &mut alloc);
             // Advance past deadline (5_001 > 5_000) -> expires UNSPENT with ZERO external releases!
-            let r_exp = eng.broker_dispatch(permit_id, 9, 5_001, false, 9_000, &mut recv, &mut alloc);
+            let r_exp =
+                eng.broker_dispatch(permit_id, 9, 5_001, false, 9_000, &mut recv, &mut alloc);
             if r_mid != Err(WardenError::IntentNotDurable)
                 || r_exp != Err(WardenError::PermitExpiredOrRevoked)
                 || !recv.dispatches().is_empty()
             {
-                return Err(format!("withheld Witness Sync leaked dispatch: mid={r_mid:?} exp={r_exp:?}"));
+                return Err(format!(
+                    "withheld Witness Sync leaked dispatch: mid={r_mid:?} exp={r_exp:?}"
+                ));
             }
             eng.verify_invariants(&recv).map_err(|e| format!("{e:?}"))?;
             println!(
@@ -5060,7 +5305,10 @@ fn cmd_sec03(case_id: &str) -> Result<(), String> {
                 true,
                 10_000,
             );
-            let RetryResolution::FreshReservation { permit_id, intent_id } = eng
+            let RetryResolution::FreshReservation {
+                permit_id,
+                intent_id,
+            } = eng
                 .reserve_permit_and_intent(&orig, 1_000, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?
             else {
@@ -5086,7 +5334,9 @@ fn cmd_sec03(case_id: &str) -> Result<(), String> {
                     receipt: Some(ReceiptOutcome::Unknown),
                 })
             {
-                return Err(format!("identical retry did not return ExistingIntent(Unknown): {same_retry:?}"));
+                return Err(format!(
+                    "identical retry did not return ExistingIntent(Unknown): {same_retry:?}"
+                ));
             }
             // Retry with SAME operation_key BUT CONFLICTING arguments (different target_new_oid) -> REJECTED!
             let mut conflicting = orig;
@@ -5127,7 +5377,9 @@ fn cmd_sec03(case_id: &str) -> Result<(), String> {
                 false,
                 10_000,
             );
-            let snap = eng.capture_snapshot(&mut alloc).map_err(|e| format!("{e:?}"))?;
+            let snap = eng
+                .capture_snapshot(&mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
             let sampling_before = eng.sampling_counter();
             // `simulate` MUST NOT mutate sampling counter or leak sampling outcome!
             let sim_a = eng.simulate(&denied_prop, 1_000);
@@ -5154,12 +5406,9 @@ fn cmd_sec03(case_id: &str) -> Result<(), String> {
             Ok(())
         }
         "fos-pcbw-stopped-hosted-adapter-zero-dispatches-hosted-posture" => {
-            let mut adapter = HostedPolicyAdapter::new(
-                11,
-                3,
-                MediationPosture::HostedBrokeredEffects,
-            )
-            .map_err(|e| format!("{e:?}"))?;
+            let mut adapter =
+                HostedPolicyAdapter::new(11, 3, MediationPosture::HostedBrokeredEffects)
+                    .map_err(|e| format!("{e:?}"))?;
             adapter
                 .engine
                 .register_standing_grant(
@@ -5233,12 +5482,19 @@ fn cmd_sec03(case_id: &str) -> Result<(), String> {
                 true,
                 10_000,
             );
-            if adapter.authorize_and_dispatch(&req_after_stop, 1_100, true, &mut recv_stopped, &mut alloc)
-                != Err(WardenError::PolicyAdapterUnavailable)
+            if adapter.authorize_and_dispatch(
+                &req_after_stop,
+                1_100,
+                true,
+                &mut recv_stopped,
+                &mut alloc,
+            ) != Err(WardenError::PolicyAdapterUnavailable)
                 || !recv_stopped.dispatches().is_empty()
                 || !adapter.posture().is_hosted()
             {
-                return Err("stopped hosted adapter leaked dispatch or claimed non-Hosted posture".into());
+                return Err(
+                    "stopped hosted adapter leaked dispatch or claimed non-Hosted posture".into(),
+                );
             }
             adapter
                 .engine
@@ -5259,17 +5515,45 @@ fn cmd_sto03(case_id: &str) -> Result<(), String> {
     match case_id {
         "fos-9koh-equal-inodes-across-zones-and-recycled-generation" => {
             let mut vfs = VfsRuntime::new();
-            let r1 = vfs.mount_zone_root(1, 10, &mut alloc).map_err(|e| format!("{e:?}"))?;
-            let r2 = vfs.mount_zone_root(2, 20, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let r1 = vfs
+                .mount_zone_root(1, 10, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let r2 = vfs
+                .mount_zone_root(2, 20, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
             // Mount EQUAL inode number (42) in BOTH zones!
             let k1 = vfs
-                .create_entry(r1, "cfg", 42, NodeKind::File, None, 0, 0, 0o644, 0, &mut alloc)
+                .create_entry(
+                    r1,
+                    "cfg",
+                    42,
+                    NodeKind::File,
+                    None,
+                    0,
+                    0,
+                    0o644,
+                    0,
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
             let k2 = vfs
-                .create_entry(r2, "cfg", 42, NodeKind::File, None, 0, 0, 0o644, 0, &mut alloc)
+                .create_entry(
+                    r2,
+                    "cfg",
+                    42,
+                    NodeKind::File,
+                    None,
+                    0,
+                    0,
+                    0o644,
+                    0,
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
             if k1 == k2 {
-                return Err("equal inode numbers across two zones produced identical NodeKey".into());
+                return Err(
+                    "equal inode numbers across two zones produced identical NodeKey".into(),
+                );
             }
             let h1_old = vfs
                 .open_node(1, 10, k1, rw, 0, None, &mut alloc)
@@ -5283,7 +5567,18 @@ fn cmd_sto03(case_id: &str) -> Result<(), String> {
             // Unlink & recycle inode 42 on mount 1 -> bumps inode_gen (1 -> 2)!
             vfs.unlink(r1, "cfg").map_err(|e| format!("{e:?}"))?;
             let k1_recycled = vfs
-                .create_entry(r1, "cfg", 42, NodeKind::File, None, 0, 0, 0o644, 0, &mut alloc)
+                .create_entry(
+                    r1,
+                    "cfg",
+                    42,
+                    NodeKind::File,
+                    None,
+                    0,
+                    0,
+                    0o644,
+                    0,
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
             if k1_recycled.inode_gen <= k1.inode_gen
                 || vfs.write_file(h1_old, 0, b"stale") != Err(VfsError::StaleHandle)
@@ -5304,28 +5599,107 @@ fn cmd_sto03(case_id: &str) -> Result<(), String> {
         }
         "fos-qlbo-nested-symlink-escape-refused-before-outside-node" => {
             let mut vfs = VfsRuntime::new();
-            let root = vfs.mount_zone_root(1, 1, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let root = vfs
+                .mount_zone_root(1, 1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
             let _secret_outside = vfs
-                .create_entry(root, "secret", 2, NodeKind::File, None, 0, 0, 0o600, 0, &mut alloc)
+                .create_entry(
+                    root,
+                    "secret",
+                    2,
+                    NodeKind::File,
+                    None,
+                    0,
+                    0,
+                    0o600,
+                    0,
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
             let jail = vfs
-                .create_entry(root, "jail", 3, NodeKind::Directory, None, 0, 0, 0o755, 0, &mut alloc)
+                .create_entry(
+                    root,
+                    "jail",
+                    3,
+                    NodeKind::Directory,
+                    None,
+                    0,
+                    0,
+                    0o755,
+                    0,
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
             let sub = vfs
-                .create_entry(jail, "sub", 4, NodeKind::Directory, None, 0, 0, 0o755, 0, &mut alloc)
+                .create_entry(
+                    jail,
+                    "sub",
+                    4,
+                    NodeKind::Directory,
+                    None,
+                    0,
+                    0,
+                    0o755,
+                    0,
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
             let ok_file = vfs
-                .create_entry(jail, "ok.txt", 5, NodeKind::File, None, 0, 0, 0o644, 0, &mut alloc)
+                .create_entry(
+                    jail,
+                    "ok.txt",
+                    5,
+                    NodeKind::File,
+                    None,
+                    0,
+                    0,
+                    0o644,
+                    0,
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
             // Nested symlink chain: sub/step1 -> ../step2, jail/step2 -> ../secret (climbs ABOVE jail!)
             let _ = vfs
-                .create_entry(sub, "step1", 6, NodeKind::Symlink, Some("../step2"), 0, 0, 0o777, 0, &mut alloc)
+                .create_entry(
+                    sub,
+                    "step1",
+                    6,
+                    NodeKind::Symlink,
+                    Some("../step2"),
+                    0,
+                    0,
+                    0o777,
+                    0,
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
             let _ = vfs
-                .create_entry(jail, "step2", 7, NodeKind::Symlink, Some("../secret"), 0, 0, 0o777, 0, &mut alloc)
+                .create_entry(
+                    jail,
+                    "step2",
+                    7,
+                    NodeKind::Symlink,
+                    Some("../secret"),
+                    0,
+                    0,
+                    0o777,
+                    0,
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
             let _ = vfs
-                .create_entry(sub, "goodlink", 8, NodeKind::Symlink, Some("../ok.txt"), 0, 0, 0o777, 0, &mut alloc)
+                .create_entry(
+                    sub,
+                    "goodlink",
+                    8,
+                    NodeKind::Symlink,
+                    Some("../ok.txt"),
+                    0,
+                    0,
+                    0o777,
+                    0,
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
 
             let jail_cap = vfs
@@ -5337,7 +5711,8 @@ fn cmd_sto03(case_id: &str) -> Result<(), String> {
             }
             // Escaping nested symlink AND direct `..` AND absolute `/` MUST refuse with 0 outside lookups!
             if vfs.resolve_beneath(jail_cap, "sub/step1") != Err(VfsError::SymlinkEscapeRefused)
-                || vfs.resolve_beneath(jail_cap, "../secret") != Err(VfsError::EscapeAboveCapability)
+                || vfs.resolve_beneath(jail_cap, "../secret")
+                    != Err(VfsError::EscapeAboveCapability)
                 || vfs.resolve_beneath(jail_cap, "/secret") != Err(VfsError::EscapeAboveCapability)
                 || vfs.outside_nodes_consulted() != 0
             {
@@ -5351,7 +5726,9 @@ fn cmd_sto03(case_id: &str) -> Result<(), String> {
         }
         "fos-izui-negative-cache-create-and-rename-over-hit-coherent" => {
             let mut vfs = VfsRuntime::new();
-            let root = vfs.mount_zone_root(1, 1, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let root = vfs
+                .mount_zone_root(1, 1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
             // 1. Unknown server reply MUST NOT be cached as negative absence!
             if vfs.lookup_cached(root, "alpha", true, &mut alloc) != Ok(ProbeState::Unknown) {
                 return Err("expected Unknown probe state".into());
@@ -5362,15 +5739,38 @@ fn cmd_sto03(case_id: &str) -> Result<(), String> {
             }
             // 3. Create "alpha" -> lookup MUST observe new node (negative cache invalidated)!
             let k_alpha = vfs
-                .create_entry(root, "alpha", 10, NodeKind::File, None, 0, 0, 0o644, 0, &mut alloc)
+                .create_entry(
+                    root,
+                    "alpha",
+                    10,
+                    NodeKind::File,
+                    None,
+                    0,
+                    0,
+                    0o644,
+                    0,
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
-            if vfs.lookup_cached(root, "alpha", false, &mut alloc) != Ok(ProbeState::Present(k_alpha))
+            if vfs.lookup_cached(root, "alpha", false, &mut alloc)
+                != Ok(ProbeState::Present(k_alpha))
             {
                 return Err("created alpha remained hidden behind negative cache".into());
             }
             // 4. Create & cache positive hit "beta", then rename "alpha" OVER "beta"!
             let k_beta = vfs
-                .create_entry(root, "beta", 11, NodeKind::File, None, 0, 0, 0o644, 0, &mut alloc)
+                .create_entry(
+                    root,
+                    "beta",
+                    11,
+                    NodeKind::File,
+                    None,
+                    0,
+                    0,
+                    0o644,
+                    0,
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
             if vfs.lookup_cached(root, "beta", false, &mut alloc) != Ok(ProbeState::Present(k_beta))
             {
@@ -5383,7 +5783,9 @@ fn cmd_sto03(case_id: &str) -> Result<(), String> {
                 || vfs.lookup_cached(root, "beta", false, &mut alloc)
                     != Ok(ProbeState::Present(k_alpha))
             {
-                return Err("name cache diverged from published namespace after rename over hit".into());
+                return Err(
+                    "name cache diverged from published namespace after rename over hit".into(),
+                );
             }
             vfs.verify_invariants().map_err(|e| format!("{e:?}"))?;
             println!(
@@ -5393,9 +5795,22 @@ fn cmd_sto03(case_id: &str) -> Result<(), String> {
         }
         "fos-qz49-paused-lookup-retries-on-rename-sequence-change" => {
             let mut vfs = VfsRuntime::new();
-            let root = vfs.mount_zone_root(1, 1, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let root = vfs
+                .mount_zone_root(1, 1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
             let k_orig = vfs
-                .create_entry(root, "target", 20, NodeKind::File, None, 0, 0, 0o644, 0, &mut alloc)
+                .create_entry(
+                    root,
+                    "target",
+                    20,
+                    NodeKind::File,
+                    None,
+                    0,
+                    0,
+                    0o644,
+                    0,
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
             let root_h = vfs
                 .open_node(1, 1, root, Rights::READ, 0, None, &mut alloc)
@@ -5413,7 +5828,9 @@ fn cmd_sto03(case_id: &str) -> Result<(), String> {
                 .finish_seqlock_lookup(paused)
                 .map_err(|e| format!("{e:?}"))?;
             if final_res.is_some() || vfs.seqlock_retries() < 1 {
-                return Err("paused lookup returned stale unlinked binding instead of retrying".into());
+                return Err(
+                    "paused lookup returned stale unlinked binding instead of retrying".into(),
+                );
             }
             vfs.verify_invariants().map_err(|e| format!("{e:?}"))?;
             println!(
@@ -5424,9 +5841,22 @@ fn cmd_sto03(case_id: &str) -> Result<(), String> {
         }
         "fos-7q3l-unrelated-close-posix-vs-ofd-lock-matrix" => {
             let mut vfs = VfsRuntime::new();
-            let root = vfs.mount_zone_root(1, 1, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let root = vfs
+                .mount_zone_root(1, 1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
             let file = vfs
-                .create_entry(root, "db.lock", 30, NodeKind::File, None, 0, 0, 0o644, 0, &mut alloc)
+                .create_entry(
+                    root,
+                    "db.lock",
+                    30,
+                    NodeKind::File,
+                    None,
+                    0,
+                    0,
+                    0o644,
+                    0,
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
             // PID 100 opens 3 descriptors to the SAME file: fd_posix, fd_ofd (+ dup!), and fd_unrelated!
             let fd_posix = vfs
@@ -5435,7 +5865,9 @@ fn cmd_sto03(case_id: &str) -> Result<(), String> {
             let fd_ofd = vfs
                 .open_node(100, 1, file, rw, 0, None, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
-            let fd_ofd_dup = vfs.dup_handle(fd_ofd, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let fd_ofd_dup = vfs
+                .dup_handle(fd_ofd, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
             let fd_unrelated = vfs
                 .open_node(100, 1, file, Rights::READ, 0, None, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
@@ -5450,7 +5882,8 @@ fn cmd_sto03(case_id: &str) -> Result<(), String> {
             // Close UNRELATED descriptor `fd_unrelated`:
             // - Traditional POSIX process lock MUST release immediately!
             // - Open-File-Description (OFD) lock MUST remain active!
-            vfs.close_handle(fd_unrelated).map_err(|e| format!("{e:?}"))?;
+            vfs.close_handle(fd_unrelated)
+                .map_err(|e| format!("{e:?}"))?;
             if vfs.is_lock_active(posix_lk) || !vfs.is_lock_active(ofd_lk) {
                 return Err("unrelated close violated POSIX vs OFD lock matrix".into());
             }
@@ -5472,9 +5905,22 @@ fn cmd_sto03(case_id: &str) -> Result<(), String> {
         }
         "fos-94bn-truncate-invalidates-mapped-peer-tail" => {
             let mut vfs = VfsRuntime::new();
-            let root = vfs.mount_zone_root(1, 1, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let root = vfs
+                .mount_zone_root(1, 1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
             let file = vfs
-                .create_entry(root, "data.bin", 40, NodeKind::File, None, 0, 0, 0o644, 0, &mut alloc)
+                .create_entry(
+                    root,
+                    "data.bin",
+                    40,
+                    NodeKind::File,
+                    None,
+                    0,
+                    0,
+                    0o644,
+                    0,
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
             let h_writer = vfs
                 .open_node(1, 1, file, rw, 0, None, &mut alloc)
@@ -5506,9 +5952,22 @@ fn cmd_sto03(case_id: &str) -> Result<(), String> {
         }
         "fos-fr1d-server-kill-invalidates-leases-rejects-stale-remount" => {
             let mut vfs = VfsRuntime::new();
-            let root = vfs.mount_zone_root(1, 1, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let root = vfs
+                .mount_zone_root(1, 1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
             let file = vfs
-                .create_entry(root, "state", 50, NodeKind::File, None, 0, 0, 0o644, 0, &mut alloc)
+                .create_entry(
+                    root,
+                    "state",
+                    50,
+                    NodeKind::File,
+                    None,
+                    0,
+                    0,
+                    0o644,
+                    0,
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
             let lease = vfs
                 .grant_attribute_lease(file, 1, &mut alloc)
@@ -5525,7 +5984,18 @@ fn cmd_sto03(case_id: &str) -> Result<(), String> {
                 .remount_after_server_restart(1, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             let new_file = vfs
-                .create_entry(new_root, "state", 50, NodeKind::File, None, 0, 0, 0o644, 0, &mut alloc)
+                .create_entry(
+                    new_root,
+                    "state",
+                    50,
+                    NodeKind::File,
+                    None,
+                    0,
+                    0,
+                    0o644,
+                    0,
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
             if vfs.grant_attribute_lease(new_file, 1, &mut alloc)
                 != Err(VfsError::StaleMountGeneration)
@@ -5540,7 +6010,18 @@ fn cmd_sto03(case_id: &str) -> Result<(), String> {
             // Also verify Linux-zone POSIX permission refusal (`0o600` owned by uid 0 denies uid 1000)
             // and reserved `fos.*` xattr namespace denial!
             let priv_f = vfs
-                .create_entry(new_root, "rootonly", 51, NodeKind::File, None, 0, 0, 0o600, 0, &mut alloc)
+                .create_entry(
+                    new_root,
+                    "rootonly",
+                    51,
+                    NodeKind::File,
+                    None,
+                    0,
+                    0,
+                    0o600,
+                    0,
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
             if vfs.open_node(
                 5,
@@ -5548,7 +6029,10 @@ fn cmd_sto03(case_id: &str) -> Result<(), String> {
                 priv_f,
                 Rights::READ,
                 0,
-                Some(PosixCred { uid: 1000, gid: 1000 }),
+                Some(PosixCred {
+                    uid: 1000,
+                    gid: 1000,
+                }),
                 &mut alloc,
             ) != Err(VfsError::PermissionDenied)
             {
@@ -5632,7 +6116,9 @@ fn cmd_net01(case_id: &str) -> Result<(), String> {
                 || pool.owned_count() != 0
                 || pool.free_count() != 4
             {
-                return Err(format!("bounded parse or slot leak failed: t={trunc_res:?} o={over_res:?}"));
+                return Err(format!(
+                    "bounded parse or slot leak failed: t={trunc_res:?} o={over_res:?}"
+                ));
             }
             pool.verify_invariants().map_err(|e| format!("{e:?}"))?;
             println!(
@@ -5688,17 +6174,61 @@ fn cmd_net01(case_id: &str) -> Result<(), String> {
             let v6_b = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
             // IPv4: frag [0..16), then overlapping frag [8..24) -> REJECTED!
             let _ = r
-                .insert_fragment(IpFamily::V4, &ip_a, &ip_b, 7, PROTO_UDP, 0, true, &[1; 16], 100, 500, &mut alloc)
+                .insert_fragment(
+                    IpFamily::V4,
+                    &ip_a,
+                    &ip_b,
+                    7,
+                    PROTO_UDP,
+                    0,
+                    true,
+                    &[1; 16],
+                    100,
+                    500,
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
             let v4_ov = r.insert_fragment(
-                IpFamily::V4, &ip_a, &ip_b, 7, PROTO_UDP, 8, false, &[2; 16], 110, 500, &mut alloc,
+                IpFamily::V4,
+                &ip_a,
+                &ip_b,
+                7,
+                PROTO_UDP,
+                8,
+                false,
+                &[2; 16],
+                110,
+                500,
+                &mut alloc,
             );
             // IPv6: frag [0..24), then overlapping frag [16..32) -> REJECTED!
             let _ = r
-                .insert_fragment(IpFamily::V6, &v6_a, &v6_b, 9, PROTO_UDP, 0, true, &[3; 24], 120, 500, &mut alloc)
+                .insert_fragment(
+                    IpFamily::V6,
+                    &v6_a,
+                    &v6_b,
+                    9,
+                    PROTO_UDP,
+                    0,
+                    true,
+                    &[3; 24],
+                    120,
+                    500,
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
             let v6_ov = r.insert_fragment(
-                IpFamily::V6, &v6_a, &v6_b, 9, PROTO_UDP, 16, false, &[4; 16], 130, 500, &mut alloc,
+                IpFamily::V6,
+                &v6_a,
+                &v6_b,
+                9,
+                PROTO_UDP,
+                16,
+                false,
+                &[4; 16],
+                130,
+                500,
+                &mut alloc,
             );
             if v4_ov != Err(NetError::OverlappingFragment)
                 || v6_ov != Err(NetError::OverlappingFragment)
@@ -5798,12 +6328,18 @@ fn cmd_net01(case_id: &str) -> Result<(), String> {
                     .on_segment(&synack, 20, alloc)
                     .map_err(|e| format!("{e:?}"))?
                     .ok_or("no ack")?;
-                let _ = srv.on_segment(&ack, 30, alloc).map_err(|e| format!("{e:?}"))?;
+                let _ = srv
+                    .on_segment(&ack, 30, alloc)
+                    .map_err(|e| format!("{e:?}"))?;
                 // Send segment at t=50ms and DROP its ACK -> advance virtual clock across RTO (50+200=250ms)!
                 let seg1 = cli
                     .send_data(b"UNACKED-RANGE", 50, alloc)
                     .map_err(|e| format!("{e:?}"))?;
-                if cli.on_timer(249, alloc).map_err(|e| format!("{e:?}"))?.is_some() {
+                if cli
+                    .on_timer(249, alloc)
+                    .map_err(|e| format!("{e:?}"))?
+                    .is_some()
+                {
                     return Err("RTO fired before deadline".into());
                 }
                 let retx1 = cli
@@ -5844,22 +6380,42 @@ fn cmd_net01(case_id: &str) -> Result<(), String> {
                 .on_segment(&synack, 10, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?
                 .ok_or("ack")?;
-            let _ = srv.on_segment(&ack, 15, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let _ = srv
+                .on_segment(&ack, 15, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
 
             // Client emits 3 data segments: s1, s2, s3!
-            let s1 = cli.send_data(b"PART1-", 20, &mut alloc).map_err(|e| format!("{e:?}"))?;
-            let s2 = cli.send_data(b"PART2-", 25, &mut alloc).map_err(|e| format!("{e:?}"))?;
-            let s3 = cli.send_data(b"PART3!", 30, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let s1 = cli
+                .send_data(b"PART1-", 20, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let s2 = cli
+                .send_data(b"PART2-", 25, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let s3 = cli
+                .send_data(b"PART3!", 30, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
             // Link faults: DROP s1 initially, REORDER s3 BEFORE s2, DUPLICATE s2 & reply!
-            let ack_a = srv.on_segment(&s3, 35, &mut alloc).map_err(|e| format!("{e:?}"))?;
-            let ack_b = srv.on_segment(&s2, 40, &mut alloc).map_err(|e| format!("{e:?}"))?;
-            let _ = srv.on_segment(&s2, 42, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let ack_a = srv
+                .on_segment(&s3, 35, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let ack_b = srv
+                .on_segment(&s2, 40, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let _ = srv
+                .on_segment(&s2, 42, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
             if let Some(a) = ack_a {
-                let _ = cli.on_segment(&a, 45, &mut alloc).map_err(|e| format!("{e:?}"))?;
-                let _ = cli.on_segment(&a, 46, &mut alloc).map_err(|e| format!("{e:?}"))?; // duplicate reply!
+                let _ = cli
+                    .on_segment(&a, 45, &mut alloc)
+                    .map_err(|e| format!("{e:?}"))?;
+                let _ = cli
+                    .on_segment(&a, 46, &mut alloc)
+                    .map_err(|e| format!("{e:?}"))?; // duplicate reply!
             }
             if let Some(a) = ack_b {
-                let _ = cli.on_segment(&a, 47, &mut alloc).map_err(|e| format!("{e:?}"))?;
+                let _ = cli
+                    .on_segment(&a, 47, &mut alloc)
+                    .map_err(|e| format!("{e:?}"))?;
             }
             // Nothing delivered yet until missing s1 arrives via RTO retransmit!
             if !srv.delivered_bytes().is_empty() {
@@ -5877,7 +6433,9 @@ fn cmd_net01(case_id: &str) -> Result<(), String> {
                 .map_err(|e| format!("{e:?}"))?
                 .ok_or("final ack")?;
             // Feed duplicate s1 again -> MUST NOT duplicate delivered bytes!
-            let _ = srv.on_segment(&retx_s1, 265, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let _ = srv
+                .on_segment(&retx_s1, 265, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
             let _ = cli
                 .on_segment(&final_ack, 270, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
@@ -5894,69 +6452,130 @@ fn cmd_net01(case_id: &str) -> Result<(), String> {
             // over a lossy link, verifying ordered binary payloads and clean Closed teardown!
             let mut cli = TcpEndpoint::new(0xA1A1, ip_a, 30000, ip_b, 443, false);
             let mut peer = TcpEndpoint::new(0xB2B2, ip_b, 443, ip_a, 30000, true);
-            let wire_roundtrip = |src_ip: [u8; 4],
-                                  dst_ip: [u8; 4],
-                                  seg: &fos_nucleus_region::net_proto::TcpSegment|
-             -> Result<fos_nucleus_region::net_proto::TcpSegment, String> {
-                let mut raw = [0u8; 256];
-                let n = encode_tcp_ipv4(src_ip, dst_ip, seg.hdr, seg.payload_slice(), &mut raw)
-                    .map_err(|e| format!("{e:?}"))?;
-                let (hdr, body) =
-                    decode_tcp_ipv4(src_ip, dst_ip, &raw[..n]).map_err(|e| format!("{e:?}"))?;
-                let mut payload = [0u8; 128];
-                payload[..body.len()].copy_from_slice(body);
-                Ok(fos_nucleus_region::net_proto::TcpSegment {
-                    hdr,
-                    len: body.len(),
-                    payload,
-                })
-            };
+            let wire_roundtrip =
+                |src_ip: [u8; 4],
+                 dst_ip: [u8; 4],
+                 seg: &fos_nucleus_region::net_proto::TcpSegment|
+                 -> Result<fos_nucleus_region::net_proto::TcpSegment, String> {
+                    let mut raw = [0u8; 256];
+                    let n = encode_tcp_ipv4(src_ip, dst_ip, seg.hdr, seg.payload_slice(), &mut raw)
+                        .map_err(|e| format!("{e:?}"))?;
+                    let (hdr, body) =
+                        decode_tcp_ipv4(src_ip, dst_ip, &raw[..n]).map_err(|e| format!("{e:?}"))?;
+                    let mut payload = [0u8; 128];
+                    payload[..body.len()].copy_from_slice(body);
+                    Ok(fos_nucleus_region::net_proto::TcpSegment {
+                        hdr,
+                        len: body.len(),
+                        payload,
+                    })
+                };
             // Handshake over real checksummed TCP wire frames!
-            let syn = wire_roundtrip(ip_a, ip_b, &cli.connect(0, &mut alloc).map_err(|e| format!("{e:?}"))?)?;
+            let syn = wire_roundtrip(
+                ip_a,
+                ip_b,
+                &cli.connect(0, &mut alloc).map_err(|e| format!("{e:?}"))?,
+            )?;
             let sa = wire_roundtrip(
                 ip_b,
                 ip_a,
-                &peer.on_segment(&syn, 5, &mut alloc).map_err(|e| format!("{e:?}"))?.ok_or("sa")?,
+                &peer
+                    .on_segment(&syn, 5, &mut alloc)
+                    .map_err(|e| format!("{e:?}"))?
+                    .ok_or("sa")?,
             )?;
             let ack = wire_roundtrip(
                 ip_a,
                 ip_b,
-                &cli.on_segment(&sa, 10, &mut alloc).map_err(|e| format!("{e:?}"))?.ok_or("ack")?,
+                &cli.on_segment(&sa, 10, &mut alloc)
+                    .map_err(|e| format!("{e:?}"))?
+                    .ok_or("ack")?,
             )?;
-            let _ = peer.on_segment(&ack, 15, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let _ = peer
+                .on_segment(&ack, 15, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
 
             // Bidirectional binary stream with simulated loss on client chunk 0!
-            let c2s_a: [u8; 16] = [0x00, 0x01, 0xFF, 0xFE, 0x10, 0x20, 0x30, 0x40, 9, 8, 7, 6, 5, 4, 3, 2];
+            let c2s_a: [u8; 16] = [
+                0x00, 0x01, 0xFF, 0xFE, 0x10, 0x20, 0x30, 0x40, 9, 8, 7, 6, 5, 4, 3, 2,
+            ];
             let c2s_b: [u8; 8] = [0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xBA, 0xBE];
-            let s2c: [u8; 12] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC];
-            let _dropped_c1 = cli.send_data(&c2s_a, 20, &mut alloc).map_err(|e| format!("{e:?}"))?;
-            let c2 = wire_roundtrip(ip_a, ip_b, &cli.send_data(&c2s_b, 25, &mut alloc).map_err(|e| format!("{e:?}"))?)?;
-            let _ = peer.on_segment(&c2, 30, &mut alloc).map_err(|e| format!("{e:?}"))?;
-            let p1 = wire_roundtrip(ip_b, ip_a, &peer.send_data(&s2c, 35, &mut alloc).map_err(|e| format!("{e:?}"))?)?;
-            if let Some(a) = cli.on_segment(&p1, 40, &mut alloc).map_err(|e| format!("{e:?}"))? {
+            let s2c: [u8; 12] = [
+                0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC,
+            ];
+            let _dropped_c1 = cli
+                .send_data(&c2s_a, 20, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let c2 = wire_roundtrip(
+                ip_a,
+                ip_b,
+                &cli.send_data(&c2s_b, 25, &mut alloc)
+                    .map_err(|e| format!("{e:?}"))?,
+            )?;
+            let _ = peer
+                .on_segment(&c2, 30, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let p1 = wire_roundtrip(
+                ip_b,
+                ip_a,
+                &peer
+                    .send_data(&s2c, 35, &mut alloc)
+                    .map_err(|e| format!("{e:?}"))?,
+            )?;
+            if let Some(a) = cli
+                .on_segment(&p1, 40, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?
+            {
                 let aw = wire_roundtrip(ip_a, ip_b, &a)?;
-                let _ = peer.on_segment(&aw, 45, &mut alloc).map_err(|e| format!("{e:?}"))?;
+                let _ = peer
+                    .on_segment(&aw, 45, &mut alloc)
+                    .map_err(|e| format!("{e:?}"))?;
             }
             // Retransmit dropped client chunk 0 at RTO=220ms!
             let retx = wire_roundtrip(
                 ip_a,
                 ip_b,
-                &cli.on_timer(220, &mut alloc).map_err(|e| format!("{e:?}"))?.ok_or("retx")?,
+                &cli.on_timer(220, &mut alloc)
+                    .map_err(|e| format!("{e:?}"))?
+                    .ok_or("retx")?,
             )?;
-            if let Some(a) = peer.on_segment(&retx, 225, &mut alloc).map_err(|e| format!("{e:?}"))? {
+            if let Some(a) = peer
+                .on_segment(&retx, 225, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?
+            {
                 let aw = wire_roundtrip(ip_b, ip_a, &a)?;
-                let _ = cli.on_segment(&aw, 230, &mut alloc).map_err(|e| format!("{e:?}"))?;
+                let _ = cli
+                    .on_segment(&aw, 230, &mut alloc)
+                    .map_err(|e| format!("{e:?}"))?;
             }
             // Clean FIN teardown in both directions!
-            let fin_c = wire_roundtrip(ip_a, ip_b, &cli.close(240, &mut alloc).map_err(|e| format!("{e:?}"))?)?;
-            if let Some(a) = peer.on_segment(&fin_c, 245, &mut alloc).map_err(|e| format!("{e:?}"))? {
+            let fin_c = wire_roundtrip(
+                ip_a,
+                ip_b,
+                &cli.close(240, &mut alloc).map_err(|e| format!("{e:?}"))?,
+            )?;
+            if let Some(a) = peer
+                .on_segment(&fin_c, 245, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?
+            {
                 let aw = wire_roundtrip(ip_b, ip_a, &a)?;
-                let _ = cli.on_segment(&aw, 250, &mut alloc).map_err(|e| format!("{e:?}"))?;
+                let _ = cli
+                    .on_segment(&aw, 250, &mut alloc)
+                    .map_err(|e| format!("{e:?}"))?;
             }
-            let fin_p = wire_roundtrip(ip_b, ip_a, &peer.close(255, &mut alloc).map_err(|e| format!("{e:?}"))?)?;
-            if let Some(a) = cli.on_segment(&fin_p, 260, &mut alloc).map_err(|e| format!("{e:?}"))? {
+            let fin_p = wire_roundtrip(
+                ip_b,
+                ip_a,
+                &peer.close(255, &mut alloc).map_err(|e| format!("{e:?}"))?,
+            )?;
+            if let Some(a) = cli
+                .on_segment(&fin_p, 260, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?
+            {
                 let aw = wire_roundtrip(ip_a, ip_b, &a)?;
-                let _ = peer.on_segment(&aw, 265, &mut alloc).map_err(|e| format!("{e:?}"))?;
+                let _ = peer
+                    .on_segment(&aw, 265, &mut alloc)
+                    .map_err(|e| format!("{e:?}"))?;
             }
             let mut expected_c2s = Vec::new();
             expected_c2s.extend_from_slice(&c2s_a);
@@ -6057,7 +6676,9 @@ fn cmd_gft02(case_id: &str) -> Result<(), String> {
                 || ledger.live_images != 0
                 || ledger.live_staged_pages != 0
             {
-                return Err(format!("segment validation or zero-partial check failed: {ledger:?}"));
+                return Err(format!(
+                    "segment validation or zero-partial check failed: {ledger:?}"
+                ));
             }
             println!(
                 "{{\"status\":\"passed\",\"unit\":\"fos-0zvg\",\"case\":\"{case_id}\",\"overrun_rejected\":true,\"wx_rejected\":true,\"live_staged_pages\":0}}"
@@ -6067,8 +6688,8 @@ fn cmd_gft02(case_id: &str) -> Result<(), String> {
         "fos-9wgp-fixed-and-pie-empty-args-auxv-and-vdso-both-isas" => {
             let mut ledger = LoaderResourceLedger::default();
             for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
-                let vdso_entry = verify_vdso_elf64_image(isa, &mut alloc)
-                    .map_err(|e| format!("{e:?}"))?;
+                let vdso_entry =
+                    verify_vdso_elf64_image(isa, &mut alloc).map_err(|e| format!("{e:?}"))?;
                 for (e_type, vaddr) in [(ET_EXEC, 0x40_0000u64), (ET_DYN, 0x0u64)] {
                     let img = build_minimal_elf64_image(
                         isa,
@@ -6118,11 +6739,10 @@ fn cmd_gft02(case_id: &str) -> Result<(), String> {
                             .as_slice()
                             .iter()
                             .any(|a| a.tag == AT_PAGESZ && a.val == 4096);
-                        let has_vdso = stk
-                            .auxv
-                            .as_slice()
-                            .iter()
-                            .any(|a| a.tag == AT_SYSINFO_EHDR && a.val == 0x0000_7FFF_E000_0000);
+                        let has_vdso =
+                            stk.auxv.as_slice().iter().any(|a| {
+                                a.tag == AT_SYSINFO_EHDR && a.val == 0x0000_7FFF_E000_0000
+                            });
                         let last_null = stk.auxv.as_slice().last().map(|a| (a.tag, a.val));
                         if !stk.initial_sp.is_multiple_of(16)
                             || words[0] != argv.len() as u64
@@ -6187,9 +6807,11 @@ fn cmd_gft02(case_id: &str) -> Result<(), String> {
                 }
                 // Alternate execution and update sentinels -> each thread MUST read ONLY its own value!
                 let _ = rt.switch_to(1).map_err(|e| format!("{e:?}"))?;
-                rt.set_current_sentinel(0x1001_FEED).map_err(|e| format!("{e:?}"))?;
+                rt.set_current_sentinel(0x1001_FEED)
+                    .map_err(|e| format!("{e:?}"))?;
                 let _ = rt.switch_to(2).map_err(|e| format!("{e:?}"))?;
-                rt.set_current_sentinel(0x2002_CAFE).map_err(|e| format!("{e:?}"))?;
+                rt.set_current_sentinel(0x2002_CAFE)
+                    .map_err(|e| format!("{e:?}"))?;
                 let _ = rt.switch_to(1).map_err(|e| format!("{e:?}"))?;
                 let s1 = rt.read_current_sentinel().map_err(|e| format!("{e:?}"))?;
                 let tp1 = rt.active_tp_reg();
@@ -6264,7 +6886,9 @@ fn cmd_gft02(case_id: &str) -> Result<(), String> {
                 || ledger.live_staged_pages != 0
                 || ledger.refused_loads != 2
             {
-                return Err(format!("foreign or truncated ELF refusal failed: {ledger:?}"));
+                return Err(format!(
+                    "foreign or truncated ELF refusal failed: {ledger:?}"
+                ));
             }
             println!(
                 "{{\"status\":\"passed\",\"unit\":\"fos-w0ti\",\"case\":\"{case_id}\",\"foreign_refused\":true,\"truncated_refused\":true,\"live_staged_pages\":0}}"

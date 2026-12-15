@@ -158,33 +158,222 @@ pub struct NativeCallDescriptor {
 }
 
 pub const NATIVE_CALL_TABLE: [NativeCallDescriptor; 27] = [
-    NativeCallDescriptor { number: 0, name: "abi_query", kind: CallKind::Sync, stub_offset: 0, expected_arg_bytes: 16, exempt_from_audit_degraded: true },
-    NativeCallDescriptor { number: 1, name: "handle_close", kind: CallKind::Sync, stub_offset: 16, expected_arg_bytes: 16, exempt_from_audit_degraded: true },
-    NativeCallDescriptor { number: 2, name: "handle_duplicate", kind: CallKind::Sync, stub_offset: 32, expected_arg_bytes: 24, exempt_from_audit_degraded: false },
-    NativeCallDescriptor { number: 3, name: "handle_replace", kind: CallKind::Sync, stub_offset: 48, expected_arg_bytes: 24, exempt_from_audit_degraded: false },
-    NativeCallDescriptor { number: 4, name: "handle_revoke", kind: CallKind::Sync, stub_offset: 64, expected_arg_bytes: 16, exempt_from_audit_degraded: true },
-    NativeCallDescriptor { number: 5, name: "region_open", kind: CallKind::Sync, stub_offset: 80, expected_arg_bytes: 64, exempt_from_audit_degraded: false },
-    NativeCallDescriptor { number: 6, name: "region_close", kind: CallKind::Sync, stub_offset: 96, expected_arg_bytes: 16, exempt_from_audit_degraded: true },
-    NativeCallDescriptor { number: 7, name: "thread_control_page", kind: CallKind::Sync, stub_offset: 112, expected_arg_bytes: 8, exempt_from_audit_degraded: true },
-    NativeCallDescriptor { number: 8, name: "process_exit", kind: CallKind::Sync, stub_offset: 128, expected_arg_bytes: 8, exempt_from_audit_degraded: true },
-    NativeCallDescriptor { number: 9, name: "thread_exit", kind: CallKind::Sync, stub_offset: 144, expected_arg_bytes: 8, exempt_from_audit_degraded: true },
-    NativeCallDescriptor { number: 10, name: "thread_yield", kind: CallKind::Sync, stub_offset: 160, expected_arg_bytes: 8, exempt_from_audit_degraded: true },
-    NativeCallDescriptor { number: 11, name: "ring_create", kind: CallKind::Sync, stub_offset: 176, expected_arg_bytes: 32, exempt_from_audit_degraded: false },
-    NativeCallDescriptor { number: 12, name: "ring_enter", kind: CallKind::Blocking, stub_offset: 192, expected_arg_bytes: 32, exempt_from_audit_degraded: false },
-    NativeCallDescriptor { number: 13, name: "ring_control", kind: CallKind::Sync, stub_offset: 208, expected_arg_bytes: 32, exempt_from_audit_degraded: false },
-    NativeCallDescriptor { number: 14, name: "channel_create", kind: CallKind::Sync, stub_offset: 224, expected_arg_bytes: 24, exempt_from_audit_degraded: false },
-    NativeCallDescriptor { number: 15, name: "channel_send", kind: CallKind::Sync, stub_offset: 240, expected_arg_bytes: 40, exempt_from_audit_degraded: false },
-    NativeCallDescriptor { number: 16, name: "channel_receive", kind: CallKind::Blocking, stub_offset: 256, expected_arg_bytes: 40, exempt_from_audit_degraded: false },
-    NativeCallDescriptor { number: 17, name: "channel_call", kind: CallKind::Blocking, stub_offset: 272, expected_arg_bytes: 48, exempt_from_audit_degraded: false },
-    NativeCallDescriptor { number: 18, name: "channel_reply", kind: CallKind::Sync, stub_offset: 288, expected_arg_bytes: 40, exempt_from_audit_degraded: false },
-    NativeCallDescriptor { number: 19, name: "channel_reply_and_receive", kind: CallKind::Blocking, stub_offset: 304, expected_arg_bytes: 56, exempt_from_audit_degraded: false },
-    NativeCallDescriptor { number: 20, name: "port_create", kind: CallKind::Sync, stub_offset: 320, expected_arg_bytes: 16, exempt_from_audit_degraded: false },
-    NativeCallDescriptor { number: 21, name: "port_wait", kind: CallKind::Blocking, stub_offset: 336, expected_arg_bytes: 32, exempt_from_audit_degraded: false },
-    NativeCallDescriptor { number: 22, name: "wait", kind: CallKind::Blocking, stub_offset: 352, expected_arg_bytes: 32, exempt_from_audit_degraded: false },
-    NativeCallDescriptor { number: 23, name: "wake", kind: CallKind::Sync, stub_offset: 368, expected_arg_bytes: 32, exempt_from_audit_degraded: false },
-    NativeCallDescriptor { number: 24, name: "entropy_read", kind: CallKind::Sync, stub_offset: 384, expected_arg_bytes: 16, exempt_from_audit_degraded: false },
-    NativeCallDescriptor { number: 25, name: "clock_read", kind: CallKind::NoTrap, stub_offset: 400, expected_arg_bytes: 8, exempt_from_audit_degraded: true },
-    NativeCallDescriptor { number: 26, name: "checkpoint", kind: CallKind::NoTrap, stub_offset: 416, expected_arg_bytes: 8, exempt_from_audit_degraded: true },
+    NativeCallDescriptor {
+        number: 0,
+        name: "abi_query",
+        kind: CallKind::Sync,
+        stub_offset: 0,
+        expected_arg_bytes: 16,
+        exempt_from_audit_degraded: true,
+    },
+    NativeCallDescriptor {
+        number: 1,
+        name: "handle_close",
+        kind: CallKind::Sync,
+        stub_offset: 16,
+        expected_arg_bytes: 16,
+        exempt_from_audit_degraded: true,
+    },
+    NativeCallDescriptor {
+        number: 2,
+        name: "handle_duplicate",
+        kind: CallKind::Sync,
+        stub_offset: 32,
+        expected_arg_bytes: 24,
+        exempt_from_audit_degraded: false,
+    },
+    NativeCallDescriptor {
+        number: 3,
+        name: "handle_replace",
+        kind: CallKind::Sync,
+        stub_offset: 48,
+        expected_arg_bytes: 24,
+        exempt_from_audit_degraded: false,
+    },
+    NativeCallDescriptor {
+        number: 4,
+        name: "handle_revoke",
+        kind: CallKind::Sync,
+        stub_offset: 64,
+        expected_arg_bytes: 16,
+        exempt_from_audit_degraded: true,
+    },
+    NativeCallDescriptor {
+        number: 5,
+        name: "region_open",
+        kind: CallKind::Sync,
+        stub_offset: 80,
+        expected_arg_bytes: 64,
+        exempt_from_audit_degraded: false,
+    },
+    NativeCallDescriptor {
+        number: 6,
+        name: "region_close",
+        kind: CallKind::Sync,
+        stub_offset: 96,
+        expected_arg_bytes: 16,
+        exempt_from_audit_degraded: true,
+    },
+    NativeCallDescriptor {
+        number: 7,
+        name: "thread_control_page",
+        kind: CallKind::Sync,
+        stub_offset: 112,
+        expected_arg_bytes: 8,
+        exempt_from_audit_degraded: true,
+    },
+    NativeCallDescriptor {
+        number: 8,
+        name: "process_exit",
+        kind: CallKind::Sync,
+        stub_offset: 128,
+        expected_arg_bytes: 8,
+        exempt_from_audit_degraded: true,
+    },
+    NativeCallDescriptor {
+        number: 9,
+        name: "thread_exit",
+        kind: CallKind::Sync,
+        stub_offset: 144,
+        expected_arg_bytes: 8,
+        exempt_from_audit_degraded: true,
+    },
+    NativeCallDescriptor {
+        number: 10,
+        name: "thread_yield",
+        kind: CallKind::Sync,
+        stub_offset: 160,
+        expected_arg_bytes: 8,
+        exempt_from_audit_degraded: true,
+    },
+    NativeCallDescriptor {
+        number: 11,
+        name: "ring_create",
+        kind: CallKind::Sync,
+        stub_offset: 176,
+        expected_arg_bytes: 32,
+        exempt_from_audit_degraded: false,
+    },
+    NativeCallDescriptor {
+        number: 12,
+        name: "ring_enter",
+        kind: CallKind::Blocking,
+        stub_offset: 192,
+        expected_arg_bytes: 32,
+        exempt_from_audit_degraded: false,
+    },
+    NativeCallDescriptor {
+        number: 13,
+        name: "ring_control",
+        kind: CallKind::Sync,
+        stub_offset: 208,
+        expected_arg_bytes: 32,
+        exempt_from_audit_degraded: false,
+    },
+    NativeCallDescriptor {
+        number: 14,
+        name: "channel_create",
+        kind: CallKind::Sync,
+        stub_offset: 224,
+        expected_arg_bytes: 24,
+        exempt_from_audit_degraded: false,
+    },
+    NativeCallDescriptor {
+        number: 15,
+        name: "channel_send",
+        kind: CallKind::Sync,
+        stub_offset: 240,
+        expected_arg_bytes: 40,
+        exempt_from_audit_degraded: false,
+    },
+    NativeCallDescriptor {
+        number: 16,
+        name: "channel_receive",
+        kind: CallKind::Blocking,
+        stub_offset: 256,
+        expected_arg_bytes: 40,
+        exempt_from_audit_degraded: false,
+    },
+    NativeCallDescriptor {
+        number: 17,
+        name: "channel_call",
+        kind: CallKind::Blocking,
+        stub_offset: 272,
+        expected_arg_bytes: 48,
+        exempt_from_audit_degraded: false,
+    },
+    NativeCallDescriptor {
+        number: 18,
+        name: "channel_reply",
+        kind: CallKind::Sync,
+        stub_offset: 288,
+        expected_arg_bytes: 40,
+        exempt_from_audit_degraded: false,
+    },
+    NativeCallDescriptor {
+        number: 19,
+        name: "channel_reply_and_receive",
+        kind: CallKind::Blocking,
+        stub_offset: 304,
+        expected_arg_bytes: 56,
+        exempt_from_audit_degraded: false,
+    },
+    NativeCallDescriptor {
+        number: 20,
+        name: "port_create",
+        kind: CallKind::Sync,
+        stub_offset: 320,
+        expected_arg_bytes: 16,
+        exempt_from_audit_degraded: false,
+    },
+    NativeCallDescriptor {
+        number: 21,
+        name: "port_wait",
+        kind: CallKind::Blocking,
+        stub_offset: 336,
+        expected_arg_bytes: 32,
+        exempt_from_audit_degraded: false,
+    },
+    NativeCallDescriptor {
+        number: 22,
+        name: "wait",
+        kind: CallKind::Blocking,
+        stub_offset: 352,
+        expected_arg_bytes: 32,
+        exempt_from_audit_degraded: false,
+    },
+    NativeCallDescriptor {
+        number: 23,
+        name: "wake",
+        kind: CallKind::Sync,
+        stub_offset: 368,
+        expected_arg_bytes: 32,
+        exempt_from_audit_degraded: false,
+    },
+    NativeCallDescriptor {
+        number: 24,
+        name: "entropy_read",
+        kind: CallKind::Sync,
+        stub_offset: 384,
+        expected_arg_bytes: 16,
+        exempt_from_audit_degraded: false,
+    },
+    NativeCallDescriptor {
+        number: 25,
+        name: "clock_read",
+        kind: CallKind::NoTrap,
+        stub_offset: 400,
+        expected_arg_bytes: 8,
+        exempt_from_audit_degraded: true,
+    },
+    NativeCallDescriptor {
+        number: 26,
+        name: "checkpoint",
+        kind: CallKind::NoTrap,
+        stub_offset: 416,
+        expected_arg_bytes: 8,
+        exempt_from_audit_degraded: true,
+    },
 ];
 
 const _: () = {
@@ -636,7 +825,9 @@ impl GatewayDispatcher {
             .cqe_history()
             .last()
             .copied()
-            .ok_or(RingError::InvariantViolation("missing CQE for consumed invalid SQE"))?;
+            .ok_or(RingError::InvariantViolation(
+                "missing CQE for consumed invalid SQE",
+            ))?;
         if cqe.user_data != invalid_sqe.user_data
             || cqe.sq_seq != seq
             || cqe.status != CqeStatus::InvalidOperand
@@ -729,15 +920,10 @@ pub fn run_abi_fuzz_campaign(seed: u64, iterations: u32) -> Result<u32, &'static
         if must_not_dispatch && priv_after != priv_before {
             return Err("ABI fuzz detected unauthorized privileged dispatch!");
         }
-        if pers == Personality::Linux
-            && !matches!(out, TrapDisposition::RouteToGraft { .. })
-        {
+        if pers == Personality::Linux && !matches!(out, TrapDisposition::RouteToGraft { .. }) {
             return Err("Linux trap did not route to Graft");
         }
-        if pers == Personality::Native
-            && copied_stub
-            && out != TrapDisposition::FaultOffGateway
-        {
+        if pers == Personality::Native && copied_stub && out != TrapDisposition::FaultOffGateway {
             return Err("Native copied stub did not fault off-gateway");
         }
         tested += 1;

@@ -498,7 +498,13 @@ impl VirtqueueGuard {
         executable: bool,
         budget: &mut AllocBudget,
     ) -> Result<(), GuardError> {
-        if len_bytes == 0 || self.buffers.as_slice().iter().any(|b| b.handle_id == handle_id) {
+        if len_bytes == 0
+            || self
+                .buffers
+                .as_slice()
+                .iter()
+                .any(|b| b.handle_id == handle_id)
+        {
             return Err(GuardError::BufferHandleInvalid);
         }
         self.buffers
@@ -1070,7 +1076,11 @@ impl VirtqueueGuard {
         };
         let b = self.buffers.as_slice()[bpos];
         if b.pinned_by_queue {
-            self.record_refusal(GuardError::DuplicateOrInteriorPublication, buf_handle, budget);
+            self.record_refusal(
+                GuardError::DuplicateOrInteriorPublication,
+                buf_handle,
+                budget,
+            );
             return Err(GuardError::DuplicateOrInteriorPublication);
         }
         let end = match offset.checked_add(len) {

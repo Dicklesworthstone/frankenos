@@ -241,7 +241,11 @@ impl ProcessManager {
             .ok_or(ProcessError::InvalidProcess)
     }
 
-    pub fn set_hygiene(&mut self, id: ProcessId, hygiene: ProcessHygiene) -> Result<(), ProcessError> {
+    pub fn set_hygiene(
+        &mut self,
+        id: ProcessId,
+        hygiene: ProcessHygiene,
+    ) -> Result<(), ProcessError> {
         let p = self
             .processes
             .get_mut(id.0)
@@ -293,10 +297,7 @@ impl ProcessManager {
     }
 
     pub fn revoke_grant(&mut self, gid: GrantId) -> Result<(), ProcessError> {
-        let g = self
-            .grants
-            .get_mut(gid.0)
-            .ok_or(ProcessError::StaleGrant)?;
+        let g = self.grants.get_mut(gid.0).ok_or(ProcessError::StaleGrant)?;
         g.revoked = true;
         g.generation += 1;
         Ok(())
@@ -685,7 +686,10 @@ impl ProcessManager {
                 if cm.va != tm.va || cm.backing_id != tm.backing_id {
                     unaffected_mappings_identical = false;
                 }
-                if cm.wipe_on_clone || cm.is_alias_of_wipe || tm.wipe_on_clone || tm.is_alias_of_wipe
+                if cm.wipe_on_clone
+                    || cm.is_alias_of_wipe
+                    || tm.wipe_on_clone
+                    || tm.is_alias_of_wipe
                 {
                     if tm.bytes != [0u8; MAPPING_BYTES] {
                         wipe_ranges_all_zero = false;
