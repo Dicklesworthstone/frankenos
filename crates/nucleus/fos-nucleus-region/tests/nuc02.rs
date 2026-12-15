@@ -2267,4 +2267,295 @@ fn verify_nuc09_unit_suite() {
         Err(CacheError::DirtyQuotaExceeded)
     );
     pc.verify_invariants().unwrap();
+
+    // SEC.03 G1 (`fos-s85xr`): R2 missing compensation denied, incomplete coverage denied, double
+    // spend refused, IrrecoverablyUnknown escalation past probe deadline, and at-most-one final receipt!
+    verify_sec03_unit_suite();
+}
+
+fn verify_sec03_unit_suite() {
+    use fos_nucleus_region::warden::{
+        DecisionContext, EffectClass, EffectCommitment, EffectFamily, EffectIdentity,
+        EffectProposal, ExecutionProvenance, HostedPolicyAdapter, IndependentReceiver,
+        MediationPosture, ReceiptOutcome, RepoRefScope, ResolvedTarget, RetryResolution,
+        StandingGrant, WardenEngine, WardenError,
+    };
+    let mut alloc = AllocBudget::unlimited();
+    // HostedPolicyAdapter refuses non-Hosted posture!
+    assert_eq!(
+        HostedPolicyAdapter::new(1, 1, MediationPosture::NativeBrokeredEffects).err(),
+        Some(WardenError::InvalidConfig)
+    );
+    let mut eng = WardenEngine::new(5, 2, MediationPosture::HostedBrokeredEffects);
+    let mut recv = IndependentReceiver::new();
+    eng.register_standing_grant(
+        StandingGrant {
+            grant_id: 1,
+            family: EffectFamily::RepoPublish,
+            broker_id: 9,
+            session_principal: 42,
+            session_id: 1,
+            zone_id: 1,
+            repo_scope_filter: Some(RepoRefScope::Staging),
+            max_conf: 0x0F,
+            forbidden_taint: 0xFF,
+            policy_epoch: 5,
+            principal_generation: 2,
+            requires_full_coverage: true,
+            max_uses: 2,
+            uses_remaining: 2,
+            max_bytes: 1024,
+            bytes_remaining: 1024,
+            max_cost: 50,
+            cost_remaining: 50,
+            expires_ns: 10_000,
+            revoked: false,
+        },
+        &mut alloc,
+    )
+    .unwrap();
+    let base = EffectProposal {
+        identity: EffectIdentity {
+            family: EffectFamily::RepoPublish,
+            class: EffectClass::R2,
+            session_principal: 42,
+            session_id: 1,
+            zone_id: 1,
+            execution: ExecutionProvenance {
+                principal_generation: 2,
+                manifest_digest: [1; 32],
+                execution_generation: 1,
+                full_coverage: true,
+            },
+            target: ResolvedTarget::RepoRef {
+                repo_id: 1,
+                ref_scope: RepoRefScope::Staging,
+                ref_name_hash: 1,
+                expected_old_oid: 1,
+                target_new_oid: 2,
+            },
+            commitment: EffectCommitment::FrozenEffect {
+                payload_digest: [2; 32],
+                payload_size: 128,
+            },
+            broker_id: 9,
+            contract_version: 1,
+        },
+        context: DecisionContext {
+            region_id: 1,
+            trace_id: 1,
+            effective_label_conf: 1,
+            effective_label_taint: 0,
+            qty_bytes: 128,
+            qty_calls: 1,
+            qty_cost: 5,
+            operation_key: [7; 32],
+            has_compensation: true,
+            deadline_ns: 9_000,
+            policy_epoch: 5,
+            decision_snapshot_seq: 1,
+        },
+    };
+    // R2 without compensation refused; incomplete execution coverage refused!
+    let mut no_comp = base;
+    no_comp.context.has_compensation = false;
+    assert_eq!(
+        eng.reserve_permit_and_intent(&no_comp, 100, &mut alloc),
+        Err(WardenError::MissingCompensationForR2)
+    );
+    let mut inc_cov = base;
+    inc_cov.identity.execution.full_coverage = false;
+    assert_eq!(
+        eng.reserve_permit_and_intent(&inc_cov, 100, &mut alloc),
+        Err(WardenError::IncompleteExecutionCoverage)
+    );
+    // Reserve + sync + broker mismatch refused + lost-reply dispatch -> Unknown -> second spend refused!
+    let RetryResolution::FreshReservation { permit_id, intent_id } = eng
+        .reserve_permit_and_intent(&base, 100, &mut alloc)
+        .unwrap()
+    else {
+        panic!("expected fresh reservation");
+    };
+    eng.witness_sync_intent(intent_id).unwrap();
+    assert_eq!(
+        eng.broker_dispatch(permit_id, 999, 200, false, 1_000, &mut recv, &mut alloc),
+        Err(WardenError::BrokerMismatch)
+    );
+    let unk = eng
+        .broker_dispatch(permit_id, 9, 200, true, 1_000, &mut recv, &mut alloc)
+        .unwrap();
+    assert_eq!(unk.outcome, ReceiptOutcome::Unknown);
+    assert_eq!(
+        eng.broker_dispatch(permit_id, 9, 201, false, 1_000, &mut recv, &mut alloc),
+        Err(WardenError::PermitAlreadySpent)
+    );
+    // Resolving past probe deadline escalates to IrrecoverablyUnknown; second final receipt refused!
+    let irrec = eng
+        .resolve_unknown_receipt(intent_id, ReceiptOutcome::Confirmed, 1_500, &mut alloc)
+        .unwrap();
+    assert_eq!(irrec.outcome, ReceiptOutcome::IrrecoverablyUnknown);
+    assert_eq!(
+        eng.resolve_unknown_receipt(intent_id, ReceiptOutcome::Confirmed, 1_600, &mut alloc),
+        Err(WardenError::AtMostOneFinalReceipt)
+    );
+    eng.verify_invariants(&recv).unwrap();
+
+    // STO.03 G1 (`fos-sukll`): symlink loop refusal, exclusive lock conflict, label clearance
+    // denial (`FOS-INV-12`), and system-authorized `fos.*` xattr allowed vs non-system refused!
+    verify_sto03_unit_suite();
+}
+
+fn verify_sto03_unit_suite() {
+    use fos_nucleus_region::vfs::{NodeKind, VfsError, VfsRuntime};
+    let mut alloc = AllocBudget::unlimited();
+    let mut vfs = VfsRuntime::new();
+    let root = vfs.mount_zone_root(1, 1, &mut alloc).unwrap();
+    let _ = vfs
+        .create_entry(root, "loop_a", 2, NodeKind::Symlink, Some("loop_b"), 0, 0, 0o777, 0, &mut alloc)
+        .unwrap();
+    let _ = vfs
+        .create_entry(root, "loop_b", 3, NodeKind::Symlink, Some("loop_a"), 0, 0, 0o777, 0, &mut alloc)
+        .unwrap();
+    let r_cap = vfs.open_node(1, 1, root, Rights::READ, 0, None, &mut alloc).unwrap();
+    assert_eq!(vfs.resolve_beneath(r_cap, "loop_a"), Err(VfsError::SymlinkLoop));
+    // Label clearance check (`FOS-INV-12`): secret file (`label_conf = 0x4`) refused under `max_conf = 0x1`!
+    let sec = vfs
+        .create_entry(root, "secret.key", 4, NodeKind::File, None, 0, 0, 0o644, 0x4, &mut alloc)
+        .unwrap();
+    assert_eq!(
+        vfs.open_node(1, 1, sec, Rights::READ, 0x1, None, &mut alloc),
+        Err(VfsError::LabelDenied)
+    );
+    let h1 = vfs
+        .open_node(1, 1, sec, Rights::READ.union(Rights::WRITE), 0x7, None, &mut alloc)
+        .unwrap();
+    let h2 = vfs
+        .open_node(2, 1, sec, Rights::READ.union(Rights::WRITE), 0x7, None, &mut alloc)
+        .unwrap();
+    let _ = vfs.acquire_lock(h1, true, true, &mut alloc).unwrap();
+    assert_eq!(
+        vfs.acquire_lock(h2, true, false, &mut alloc),
+        Err(VfsError::LockConflict)
+    );
+    assert_eq!(vfs.set_xattr(h1, "fos.label", false), Err(VfsError::ReservedNamespaceDenied));
+    assert_eq!(vfs.set_xattr(h1, "fos.label", true), Ok(()));
+    vfs.verify_invariants().unwrap();
+
+    // NET.01 G1 (`fos-5cdmi`): IPv4 bad checksum rejection, IPv6 fragment header decode, non-overlapping
+    // reassembly success, and deterministic ISN reproducibility!
+    verify_net01_unit_suite();
+}
+
+fn verify_net01_unit_suite() {
+    use fos_nucleus_region::net_proto::{
+        IPV6_NEXT_FRAGMENT, IpFamily, NetError, PROTO_UDP, ReassemblyTable, decode_ipv4,
+        decode_ipv6_fragment, derive_deterministic_isn, encode_ipv4,
+    };
+    let mut alloc = AllocBudget::unlimited();
+    let ip_a = [10, 0, 0, 1];
+    let ip_b = [10, 0, 0, 2];
+    let mut ip_buf = [0u8; 64];
+    let n = encode_ipv4(ip_a, ip_b, PROTO_UDP, 5, 0, false, b"ok", &mut ip_buf).unwrap();
+    ip_buf[11] ^= 0xFF; // corrupt IPv4 header checksum!
+    assert_eq!(decode_ipv4(&ip_buf[..n]), Err(NetError::BadChecksum));
+
+    // Real IPv6 base header (40B) + Fragment Extension Header (8B, offset=16, M=0, id=0x12345678)!
+    let mut v6 = [0u8; 56];
+    v6[0] = 0x60; // version 6
+    v6[4..6].copy_from_slice(&16u16.to_be_bytes()); // payload_len = 8 frag hdr + 8 data
+    v6[6] = IPV6_NEXT_FRAGMENT;
+    v6[40] = PROTO_UDP;
+    v6[42..44].copy_from_slice(&16u16.to_be_bytes()); // offset 16, M=0
+    v6[44..48].copy_from_slice(&0x1234_5678u32.to_be_bytes());
+    v6[48..56].copy_from_slice(b"V6FRAG!!");
+    let (fh, fdata) = decode_ipv6_fragment(&v6).unwrap();
+    assert_eq!(fh.frag_offset_bytes, 16);
+    assert!(!fh.more_fragments);
+    assert_eq!(fh.ident, 0x1234_5678);
+    assert_eq!(fdata, b"V6FRAG!!");
+
+    // Non-overlapping out-of-order reassembly succeeds and reconciles charge to 0!
+    let mut rt = ReassemblyTable::new(256);
+    assert_eq!(
+        rt.insert_fragment(IpFamily::V4, &ip_a, &ip_b, 42, PROTO_UDP, 8, false, b"WORLD!!!", 10, 500, &mut alloc),
+        Ok(None)
+    );
+    let done = rt
+        .insert_fragment(IpFamily::V4, &ip_a, &ip_b, 42, PROTO_UDP, 0, true, b"HELLO---", 20, 500, &mut alloc)
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.0, 16);
+    assert_eq!(&done.1[..16], b"HELLO---WORLD!!!");
+    assert_eq!(rt.budget_bytes_used(), 0);
+    rt.verify_invariants().unwrap();
+
+    // Deterministic ISN depends strictly on seed + 4-tuple!
+    let i1 = derive_deterministic_isn(7, ip_a, 1000, ip_b, 80);
+    let i2 = derive_deterministic_isn(7, ip_a, 1000, ip_b, 80);
+    let i3 = derive_deterministic_isn(8, ip_a, 1000, ip_b, 80);
+    assert_eq!(i1, i2);
+    assert_ne!(i1, i3);
+
+    // GFT.02 G1 (`fos-d5mun`): bad ELF magic refused, non-executable entry refused, and PIE load
+    // bias shifts entry_va cleanly on both architectures!
+    verify_gft02_unit_suite();
+}
+
+fn verify_gft02_unit_suite() {
+    use fos_nucleus_region::elf_loader::{
+        DEFAULT_PIE_LOAD_BIAS, ET_DYN, ET_EXEC, ElfError, LoaderResourceLedger, PF_R, PF_X,
+        TargetIsa, build_minimal_elf64_image, load_static_elf64, release_staged_elf,
+    };
+    let mut alloc = AllocBudget::unlimited();
+    let mut ledger = LoaderResourceLedger::default();
+    assert_eq!(
+        load_static_elf64(&[0u8; 64], TargetIsa::X86_64, 4096, DEFAULT_PIE_LOAD_BIAS, false, &mut ledger, &mut alloc).err(),
+        Some(ElfError::InvalidMagic)
+    );
+    // Entry point outside executable segment (`PF_R` only) MUST be rejected!
+    let no_exec = build_minimal_elf64_image(
+        TargetIsa::X86_64,
+        ET_EXEC,
+        0x40_0000,
+        0x1000,
+        &[0xC3; 16],
+        PF_R,
+        false,
+        false,
+        None,
+        &mut alloc,
+    )
+    .unwrap();
+    assert_eq!(
+        load_static_elf64(no_exec.as_slice(), TargetIsa::X86_64, 4096, DEFAULT_PIE_LOAD_BIAS, false, &mut ledger, &mut alloc).err(),
+        Some(ElfError::InvalidSegmentBounds)
+    );
+    // PIE image relocates entry_va by exact pie_load_bias!
+    let pie = build_minimal_elf64_image(
+        TargetIsa::Aarch64,
+        ET_DYN,
+        0x0,
+        0x1000,
+        &[0xD6; 16],
+        PF_R | PF_X,
+        false,
+        false,
+        None,
+        &mut alloc,
+    )
+    .unwrap();
+    let staged = load_static_elf64(
+        pie.as_slice(),
+        TargetIsa::Aarch64,
+        4096,
+        DEFAULT_PIE_LOAD_BIAS,
+        false,
+        &mut ledger,
+        &mut alloc,
+    )
+    .unwrap();
+    assert_eq!(staged.entry_va, DEFAULT_PIE_LOAD_BIAS + 0x1000);
+    assert!(staged.is_pie);
+    release_staged_elf(staged, &mut ledger);
+    assert_eq!(ledger.live_staged_pages, 0);
 }

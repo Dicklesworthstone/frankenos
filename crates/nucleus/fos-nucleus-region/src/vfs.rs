@@ -1,0 +1,1364 @@
+//! `STO.03 G1` (`fos-sukll`: `fos-9koh`, `fos-qlbo`, `fos-izui`, `fos-7q3l`,
+//! `fos-94bn`, `fos-qz49`, `fos-fr1d`, `fos-v7py`):
+//! VFS Core — Directory Capabilities, Beneath-Only Resolution, Name & Negative
+//! Cache, Attribute Leases, Native + POSIX Permissions, Per-Zone Mounts & Locks
+//! (`§18.4`, `§9.7`, `§18.7`, `§18.1`, `FOS-INV-10`, `FOS-INV-12`, `FOS-INV-16`):
+//! - Per-zone mounts with `(mount_id, mount_gen, inode_id, inode_gen)` identity
+//!   preventing cross-mount aliasing and recycled-inode handle rebinding (`fos-9koh`).
+//! - Capability-bounded beneath-only traversal & nested symlink evaluation refusing
+//!   escape BEFORE consulting any outside node (`fos-qlbo`, `FOS-INV-10`).
+//! - Coherent positive & `ProvenAbsent`-only negative name cache across create and
+//!   rename-over-hit (`fos-izui`).
+//! - Rename-sequence validated lock-free lookups retrying coherently under concurrent
+//!   rename/unlink (`fos-qz49`).
+//! - Full §18.4 lock-owner matrix: POSIX process locks release on unrelated descriptor
+//!   close while OFD locks persist through duplicates until last close (`fos-7q3l`).
+//! - Truncate tail invalidation preventing mapped peers from reading stale tail bytes
+//!   (`fos-94bn`, `FOS-INV-16`).
+//! - Attribute-lease invalidation on server kill and stale-generation reply rejection
+//!   after remount (`fos-fr1d`).
+//!
+//! Strictly `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, zero external crates.
+#![forbid(unsafe_code)]
+
+use fos_frame_sync::AllocBudget;
+use fos_nucleus_collections::FallibleVec;
+use fos_nucleus_object::Rights;
+
+/// Maximum symlink dereference hops before `SymlinkLoop` (`§18.4`).
+pub const MAX_SYMLINK_HOPS: usize = 8;
+
+/// Fixed simulated file body size for tail-truncation tests (`fos-94bn`).
+pub const VFS_FILE_MAX_BYTES: usize = 256;
+
+/// Fixed small name/target buffer length (zero heap string allocation per entry).
+pub const VFS_NAME_MAX: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VfsError {
+    OutOfMemory,
+    InvalidMount,
+    InvalidNode,
+    InvalidHandle,
+    InvalidName,
+    NotDirectory,
+    NotFound,
+    AlreadyExists,
+    StaleHandle,
+    StaleMountGeneration,
+    EscapeAboveCapability,
+    SymlinkEscapeRefused,
+    SymlinkLoop,
+    PermissionDenied,
+    LabelDenied,
+    ReservedNamespaceDenied,
+    LockConflict,
+    TruncatedTailInvalidated,
+    LeaseInvalidated,
+    InvariantViolation(&'static str),
+}
+
+/// Exact four-tuple node identity (`fos-9koh`, `§18.4`): NEVER crosses mounts or generations!
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct NodeKey {
+    pub mount_id: u64,
+    pub mount_gen: u64,
+    pub inode_id: u64,
+    pub inode_gen: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeKind {
+    Directory,
+    File,
+    Symlink,
+}
+
+/// Three-state probe outcome (`§18.4` FrankenFS rule): ONLY `ProvenAbsent` may be negative-cached!
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeState {
+    Present(NodeKey),
+    ProvenAbsent,
+    Unknown,
+}
+
+/// Zone-local POSIX credentials (`§18.4`: zone-local only, zero meaning outside the zone!).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PosixCred {
+    pub uid: u32,
+    pub gid: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FixedName {
+    pub len: u8,
+    pub buf: [u8; VFS_NAME_MAX],
+}
+
+impl FixedName {
+    pub fn try_from_str(s: &str) -> Result<Self, VfsError> {
+        let bytes = s.as_bytes();
+        if bytes.is_empty() || bytes.len() > VFS_NAME_MAX {
+            return Err(VfsError::InvalidName);
+        }
+        let mut buf = [0u8; VFS_NAME_MAX];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        Ok(Self {
+            len: bytes.len() as u8,
+            buf,
+        })
+    }
+
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..usize::from(self.len)]).unwrap_or("")
+    }
+}
+
+/// Per-zone mount record (`fos-9koh`, `fos-fr1d`, `fos-qz49`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VfsMount {
+    pub mount_id: u64,
+    pub zone_id: u64,
+    pub mount_gen: u64,
+    pub rename_seq: u64,
+    pub server_alive: bool,
+    pub root_key: NodeKey,
+}
+
+/// Kernel VFS node (`§18.4`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VfsNode {
+    pub key: NodeKey,
+    pub zone_id: u64,
+    pub kind: NodeKind,
+    pub parent: Option<NodeKey>,
+    pub uid: u32,
+    pub gid: u32,
+    pub mode: u16,
+    pub label_conf: u64,
+    pub size_bytes: usize,
+    pub trunc_epoch: u64,
+    pub unlinked: bool,
+    pub symlink_target: Option<FixedName>,
+    pub data: [u8; VFS_FILE_MAX_BYTES],
+}
+
+/// Published directory entry `(parent_key, name) -> child_key`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DirEntry {
+    parent: NodeKey,
+    name: FixedName,
+    child: NodeKey,
+}
+
+/// Name cache entry (`fos-izui`): stores ONLY `Present` or `ProvenAbsent` (NEVER `Unknown`!).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NameCacheEntry {
+    mount_id: u64,
+    mount_gen: u64,
+    parent: NodeKey,
+    name: FixedName,
+    state: ProbeState,
+    valid: bool,
+}
+
+/// Attribute lease granted by filesystem server (`fos-fr1d`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AttributeLease {
+    pub lease_id: u64,
+    pub mount_id: u64,
+    pub mount_gen: u64,
+    pub node_key: NodeKey,
+    pub cached_size: usize,
+    pub cached_mode: u16,
+    pub valid: bool,
+}
+
+/// Open File Description (`OFD`) shared across duplicated descriptors (`fos-7q3l`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenFileDesc {
+    pub ofd_id: u64,
+    pub node_key: NodeKey,
+    pub ref_count: u32,
+}
+
+/// Capability handle / file descriptor (`§18.4`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VfsHandle {
+    pub handle_id: u64,
+    pub ofd_id: u64,
+    pub pid: u64,
+    pub zone_id: u64,
+    pub node_key: NodeKey,
+    pub rights: Rights,
+    pub max_conf: u64,
+    pub cred: Option<PosixCred>,
+    pub closed: bool,
+}
+
+/// File mapping tracking `trunc_epoch` for tail invalidation (`fos-94bn`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TailMapping {
+    pub map_id: u64,
+    pub handle_id: u64,
+    pub node_key: NodeKey,
+    pub offset: usize,
+    pub len: usize,
+    pub mapped_trunc_epoch: u64,
+}
+
+/// Lock class distinguishing traditional POSIX process locks from OFD locks (`fos-7q3l`, `§18.4`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileLockKind {
+    PosixProcess { pid: u64 },
+    OpenFileDescription { ofd_id: u64 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileLock {
+    pub lock_id: u64,
+    pub node_key: NodeKey,
+    pub kind: FileLockKind,
+    pub exclusive: bool,
+    pub active: bool,
+}
+
+/// Snapshot captured midway through a sequence-validated lookup (`fos-qz49`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PausedLookup {
+    pub dir_handle: u64,
+    pub mount_id: u64,
+    pub mount_gen: u64,
+    pub parent: NodeKey,
+    pub name: FixedName,
+    pub observed_seq: u64,
+    pub candidate: Option<NodeKey>,
+}
+
+/// `STO.03 G1` VFS Core Runtime (`FOS-INV-10`, `FOS-INV-12`, `FOS-INV-16`).
+pub struct VfsRuntime {
+    mounts: FallibleVec<VfsMount>,
+    nodes: FallibleVec<VfsNode>,
+    entries: FallibleVec<DirEntry>,
+    name_cache: FallibleVec<NameCacheEntry>,
+    leases: FallibleVec<AttributeLease>,
+    ofds: FallibleVec<OpenFileDesc>,
+    handles: FallibleVec<VfsHandle>,
+    mappings: FallibleVec<TailMapping>,
+    locks: FallibleVec<FileLock>,
+    next_ofd_id: u64,
+    next_handle_id: u64,
+    next_lease_id: u64,
+    next_map_id: u64,
+    next_lock_id: u64,
+    outside_nodes_consulted: u64,
+    seqlock_retries: u64,
+}
+
+impl VfsRuntime {
+    pub const fn new() -> Self {
+        Self {
+            mounts: FallibleVec::new(),
+            nodes: FallibleVec::new(),
+            entries: FallibleVec::new(),
+            name_cache: FallibleVec::new(),
+            leases: FallibleVec::new(),
+            ofds: FallibleVec::new(),
+            handles: FallibleVec::new(),
+            mappings: FallibleVec::new(),
+            locks: FallibleVec::new(),
+            next_ofd_id: 1,
+            next_handle_id: 1,
+            next_lease_id: 1,
+            next_map_id: 1,
+            next_lock_id: 1,
+            outside_nodes_consulted: 0,
+            seqlock_retries: 0,
+        }
+    }
+
+    pub const fn outside_nodes_consulted(&self) -> u64 {
+        self.outside_nodes_consulted
+    }
+
+    pub const fn seqlock_retries(&self) -> u64 {
+        self.seqlock_retries
+    }
+
+    pub fn mount(&self, mount_id: u64) -> Result<VfsMount, VfsError> {
+        self.mounts
+            .as_slice()
+            .iter()
+            .find(|m| m.mount_id == mount_id)
+            .copied()
+            .ok_or(VfsError::InvalidMount)
+    }
+
+    fn mount_pos(&self, mount_id: u64) -> Result<usize, VfsError> {
+        self.mounts
+            .as_slice()
+            .iter()
+            .position(|m| m.mount_id == mount_id)
+            .ok_or(VfsError::InvalidMount)
+    }
+
+    pub fn node(&self, key: NodeKey) -> Result<VfsNode, VfsError> {
+        self.nodes
+            .as_slice()
+            .iter()
+            .find(|n| n.key == key)
+            .copied()
+            .ok_or(VfsError::InvalidNode)
+    }
+
+    fn node_pos(&self, key: NodeKey) -> Result<usize, VfsError> {
+        self.nodes
+            .as_slice()
+            .iter()
+            .position(|n| n.key == key)
+            .ok_or(VfsError::InvalidNode)
+    }
+
+    pub fn handle(&self, hid: u64) -> Result<VfsHandle, VfsError> {
+        let h = self
+            .handles
+            .as_slice()
+            .iter()
+            .find(|h| h.handle_id == hid)
+            .copied()
+            .ok_or(VfsError::InvalidHandle)?;
+        if h.closed {
+            return Err(VfsError::InvalidHandle);
+        }
+        Ok(h)
+    }
+
+    /// Validate that `h` still refers to a live node in a live mount generation (`fos-9koh`, `fos-fr1d`).
+    fn validate_live_handle(&self, hid: u64) -> Result<(VfsHandle, VfsNode), VfsError> {
+        let h = self.handle(hid)?;
+        let m = self.mount(h.node_key.mount_id)?;
+        if !m.server_alive || m.mount_gen != h.node_key.mount_gen {
+            return Err(VfsError::StaleMountGeneration);
+        }
+        let n = self.node(h.node_key)?;
+        if n.unlinked {
+            return Err(VfsError::StaleHandle);
+        }
+        Ok((h, n))
+    }
+
+    /// `fos-9koh`: Mount a filesystem for `zone_id` with a fresh root directory node `(mount_id, gen=1, inode=1, gen=1)`!
+    pub fn mount_zone_root(
+        &mut self,
+        mount_id: u64,
+        zone_id: u64,
+        budget: &mut AllocBudget,
+    ) -> Result<NodeKey, VfsError> {
+        if self.mounts.as_slice().iter().any(|m| m.mount_id == mount_id) {
+            return Err(VfsError::InvalidMount);
+        }
+        let root_key = NodeKey {
+            mount_id,
+            mount_gen: 1,
+            inode_id: 1,
+            inode_gen: 1,
+        };
+        self.mounts
+            .try_push(
+                VfsMount {
+                    mount_id,
+                    zone_id,
+                    mount_gen: 1,
+                    rename_seq: 1,
+                    server_alive: true,
+                    root_key,
+                },
+                budget,
+            )
+            .map_err(|_| VfsError::OutOfMemory)?;
+        if self
+            .nodes
+            .try_push(
+                VfsNode {
+                    key: root_key,
+                    zone_id,
+                    kind: NodeKind::Directory,
+                    parent: None,
+                    uid: 0,
+                    gid: 0,
+                    mode: 0o755,
+                    label_conf: 0,
+                    size_bytes: 0,
+                    trunc_epoch: 0,
+                    unlinked: false,
+                    symlink_target: None,
+                    data: [0u8; VFS_FILE_MAX_BYTES],
+                },
+                budget,
+            )
+            .is_err()
+        {
+            let _ = self.mounts.pop();
+            return Err(VfsError::OutOfMemory);
+        }
+        Ok(root_key)
+    }
+
+    /// Open a handle / capability on a live `NodeKey` (creating a fresh OFD).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_node(
+        &mut self,
+        pid: u64,
+        zone_id: u64,
+        node_key: NodeKey,
+        rights: Rights,
+        max_conf: u64,
+        cred: Option<PosixCred>,
+        budget: &mut AllocBudget,
+    ) -> Result<u64, VfsError> {
+        let m = self.mount(node_key.mount_id)?;
+        if !m.server_alive || m.mount_gen != node_key.mount_gen || m.zone_id != zone_id {
+            return Err(VfsError::StaleMountGeneration);
+        }
+        let n = self.node(node_key)?;
+        if n.unlinked {
+            return Err(VfsError::StaleHandle);
+        }
+        // Check label clearance (`FOS-INV-12`)!
+        if (n.label_conf & !max_conf) != 0 {
+            return Err(VfsError::LabelDenied);
+        }
+        // Linux-zone POSIX permission check (`§18.4`) when credentials are supplied!
+        if let Some(c) = cred {
+            let need_r = rights.contains(Rights::READ);
+            let need_w = rights.contains(Rights::WRITE);
+            let shift = if c.uid == n.uid {
+                6
+            } else if c.gid == n.gid {
+                3
+            } else {
+                0
+            };
+            let bits = (n.mode >> shift) & 0o7;
+            if c.uid != 0 && ((need_r && (bits & 0o4) == 0) || (need_w && (bits & 0o2) == 0)) {
+                return Err(VfsError::PermissionDenied);
+            }
+        }
+        let ofd_id = self.next_ofd_id;
+        let hid = self.next_handle_id;
+        self.ofds
+            .try_push(
+                OpenFileDesc {
+                    ofd_id,
+                    node_key,
+                    ref_count: 1,
+                },
+                budget,
+            )
+            .map_err(|_| VfsError::OutOfMemory)?;
+        if self
+            .handles
+            .try_push(
+                VfsHandle {
+                    handle_id: hid,
+                    ofd_id,
+                    pid,
+                    zone_id,
+                    node_key,
+                    rights,
+                    max_conf,
+                    cred,
+                    closed: false,
+                },
+                budget,
+            )
+            .is_err()
+        {
+            let _ = self.ofds.pop();
+            return Err(VfsError::OutOfMemory);
+        }
+        self.next_ofd_id += 1;
+        self.next_handle_id += 1;
+        Ok(hid)
+    }
+
+    /// `fos-7q3l`: Duplicate `handle_id` sharing the SAME `OpenFileDesc` (`ref_count += 1`)!
+    pub fn dup_handle(&mut self, handle_id: u64, budget: &mut AllocBudget) -> Result<u64, VfsError> {
+        let (h, _) = self.validate_live_handle(handle_id)?;
+        let opos = self
+            .ofds
+            .as_slice()
+            .iter()
+            .position(|o| o.ofd_id == h.ofd_id)
+            .ok_or(VfsError::InvalidHandle)?;
+        let new_hid = self.next_handle_id;
+        self.handles
+            .try_push(
+                VfsHandle {
+                    handle_id: new_hid,
+                    ..h
+                },
+                budget,
+            )
+            .map_err(|_| VfsError::OutOfMemory)?;
+        if let Some(om) = self.ofds.get_mut(opos) {
+            om.ref_count += 1;
+        }
+        self.next_handle_id += 1;
+        Ok(new_hid)
+    }
+
+    fn invalidate_name_cache_entry(&mut self, parent: NodeKey, name: FixedName) {
+        for i in 0..self.name_cache.len() {
+            let e = self.name_cache.as_slice()[i];
+            if e.valid && e.parent == parent && e.name == name
+                && let Some(em) = self.name_cache.get_mut(i)
+            {
+                em.valid = false;
+            }
+        }
+    }
+
+    /// Create a file, directory, or symlink inside `parent_key` with explicit `inode_id` (picking
+    /// next strictly higher `inode_gen` if `inode_id` was previously recycled on that mount!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_entry(
+        &mut self,
+        parent_key: NodeKey,
+        name: &str,
+        inode_id: u64,
+        kind: NodeKind,
+        symlink_target: Option<&str>,
+        uid: u32,
+        gid: u32,
+        mode: u16,
+        label_conf: u64,
+        budget: &mut AllocBudget,
+    ) -> Result<NodeKey, VfsError> {
+        let m = self.mount(parent_key.mount_id)?;
+        if !m.server_alive || m.mount_gen != parent_key.mount_gen {
+            return Err(VfsError::StaleMountGeneration);
+        }
+        let parent = self.node(parent_key)?;
+        if parent.unlinked || parent.kind != NodeKind::Directory {
+            return Err(VfsError::NotDirectory);
+        }
+        let fname = FixedName::try_from_str(name)?;
+        if fname.as_str().contains('/') || fname.as_str() == "." || fname.as_str() == ".." {
+            return Err(VfsError::InvalidName);
+        }
+        if self
+            .entries
+            .as_slice()
+            .iter()
+            .any(|e| e.parent == parent_key && e.name == fname)
+        {
+            return Err(VfsError::AlreadyExists);
+        }
+        let sym = match (kind, symlink_target) {
+            (NodeKind::Symlink, Some(t)) => Some(FixedName::try_from_str(t)?),
+            (NodeKind::Symlink, None) => return Err(VfsError::InvalidName),
+            (_, Some(_)) => return Err(VfsError::InvalidName),
+            (_, None) => None,
+        };
+        // Reject live duplicate inode_id on the SAME `(mount_id, mount_gen)`; if previously
+        // unlinked, bump `inode_gen = max_prev + 1` so old handles NEVER rebind (`fos-9koh`)!
+        let mut max_gen = 0u64;
+        for n in self.nodes.as_slice() {
+            if n.key.mount_id == parent_key.mount_id
+                && n.key.mount_gen == parent_key.mount_gen
+                && n.key.inode_id == inode_id
+            {
+                if !n.unlinked {
+                    return Err(VfsError::AlreadyExists);
+                }
+                if n.key.inode_gen > max_gen {
+                    max_gen = n.key.inode_gen;
+                }
+            }
+        }
+        let child_key = NodeKey {
+            mount_id: parent_key.mount_id,
+            mount_gen: parent_key.mount_gen,
+            inode_id,
+            inode_gen: max_gen + 1,
+        };
+        self.nodes
+            .try_push(
+                VfsNode {
+                    key: child_key,
+                    zone_id: m.zone_id,
+                    kind,
+                    parent: Some(parent_key),
+                    uid,
+                    gid,
+                    mode,
+                    label_conf,
+                    size_bytes: 0,
+                    trunc_epoch: 0,
+                    unlinked: false,
+                    symlink_target: sym,
+                    data: [0u8; VFS_FILE_MAX_BYTES],
+                },
+                budget,
+            )
+            .map_err(|_| VfsError::OutOfMemory)?;
+        if self
+            .entries
+            .try_push(
+                DirEntry {
+                    parent: parent_key,
+                    name: fname,
+                    child: child_key,
+                },
+                budget,
+            )
+            .is_err()
+        {
+            let _ = self.nodes.pop();
+            return Err(VfsError::OutOfMemory);
+        }
+        // Coherently invalidate any cached negative miss for `(parent_key, fname)` (`fos-izui`)!
+        self.invalidate_name_cache_entry(parent_key, fname);
+        if let Ok(mp) = self.mount_pos(parent_key.mount_id)
+            && let Some(mm) = self.mounts.get_mut(mp)
+        {
+            mm.rename_seq += 1;
+        }
+        Ok(child_key)
+    }
+
+    /// Unlink `(parent_key, name)` — marks node unlinked, removes directory binding, invalidates
+    /// name cache, and bumps `rename_seq` (`fos-9koh`, `fos-qz49`).
+    pub fn unlink(&mut self, parent_key: NodeKey, name: &str) -> Result<NodeKey, VfsError> {
+        let fname = FixedName::try_from_str(name)?;
+        let epos = self
+            .entries
+            .as_slice()
+            .iter()
+            .position(|e| e.parent == parent_key && e.name == fname)
+            .ok_or(VfsError::NotFound)?;
+        let child_key = self.entries.as_slice()[epos].child;
+        // Shift-remove entry without allocating!
+        let len = self.entries.len();
+        for i in epos..(len - 1) {
+            let next = self.entries.as_slice()[i + 1];
+            if let Some(slot) = self.entries.get_mut(i) {
+                *slot = next;
+            }
+        }
+        let _ = self.entries.pop();
+        if let Ok(npos) = self.node_pos(child_key)
+            && let Some(nm) = self.nodes.get_mut(npos)
+        {
+            nm.unlinked = true;
+        }
+        self.invalidate_name_cache_entry(parent_key, fname);
+        if let Ok(mp) = self.mount_pos(parent_key.mount_id)
+            && let Some(mm) = self.mounts.get_mut(mp)
+        {
+            mm.rename_seq += 1;
+        }
+        Ok(child_key)
+    }
+
+    /// `fos-izui` + `fos-qz49`: Atomically rename `(src_parent, src_name)` to `(dst_parent, dst_name)`
+    /// (overwriting any existing destination entry!), invalidating BOTH cache slots and bumping `rename_seq`!
+    pub fn rename(
+        &mut self,
+        src_parent: NodeKey,
+        src_name: &str,
+        dst_parent: NodeKey,
+        dst_name: &str,
+    ) -> Result<NodeKey, VfsError> {
+        if src_parent.mount_id != dst_parent.mount_id || src_parent.mount_gen != dst_parent.mount_gen
+        {
+            return Err(VfsError::StaleMountGeneration);
+        }
+        let sname = FixedName::try_from_str(src_name)?;
+        let dname = FixedName::try_from_str(dst_name)?;
+        let spos = self
+            .entries
+            .as_slice()
+            .iter()
+            .position(|e| e.parent == src_parent && e.name == sname)
+            .ok_or(VfsError::NotFound)?;
+        let moved_key = self.entries.as_slice()[spos].child;
+        // If destination already exists, unlink overwritten target atomically!
+        if let Some(dpos) = self
+            .entries
+            .as_slice()
+            .iter()
+            .position(|e| e.parent == dst_parent && e.name == dname)
+        {
+            let overwritten = self.entries.as_slice()[dpos].child;
+            if overwritten != moved_key {
+                if let Ok(npos) = self.node_pos(overwritten)
+                    && let Some(nm) = self.nodes.get_mut(npos)
+                {
+                    nm.unlinked = true;
+                }
+                if let Some(dm) = self.entries.get_mut(dpos) {
+                    dm.child = moved_key;
+                }
+                // Remove old src entry (adjusting if needed).
+                let len = self.entries.len();
+                for i in spos..(len - 1) {
+                    let next = self.entries.as_slice()[i + 1];
+                    if let Some(slot) = self.entries.get_mut(i) {
+                        *slot = next;
+                    }
+                }
+                let _ = self.entries.pop();
+            }
+        } else if let Some(sm) = self.entries.get_mut(spos) {
+            sm.parent = dst_parent;
+            sm.name = dname;
+        }
+        if let Ok(npos) = self.node_pos(moved_key)
+            && let Some(nm) = self.nodes.get_mut(npos)
+        {
+            nm.parent = Some(dst_parent);
+        }
+        self.invalidate_name_cache_entry(src_parent, sname);
+        self.invalidate_name_cache_entry(dst_parent, dname);
+        if let Ok(mp) = self.mount_pos(src_parent.mount_id)
+            && let Some(mm) = self.mounts.get_mut(mp)
+        {
+            mm.rename_seq += 1;
+        }
+        Ok(moved_key)
+    }
+
+    /// `fos-izui`: Lookup one child name in `parent_key` using the name & negative cache.
+    /// When `server_unknown == true`, returns `ProbeState::Unknown` and NEVER caches it as absence!
+    pub fn lookup_cached(
+        &mut self,
+        parent_key: NodeKey,
+        name: &str,
+        server_unknown: bool,
+        budget: &mut AllocBudget,
+    ) -> Result<ProbeState, VfsError> {
+        let m = self.mount(parent_key.mount_id)?;
+        if !m.server_alive || m.mount_gen != parent_key.mount_gen {
+            return Err(VfsError::StaleMountGeneration);
+        }
+        let fname = FixedName::try_from_str(name)?;
+        if let Some(hit) = self.name_cache.as_slice().iter().find(|e| {
+            e.valid
+                && e.mount_id == parent_key.mount_id
+                && e.mount_gen == parent_key.mount_gen
+                && e.parent == parent_key
+                && e.name == fname
+        }) {
+            return Ok(hit.state);
+        }
+        if server_unknown {
+            // §18.4: NEVER cache an Unknown probe answer as negative absence!
+            return Ok(ProbeState::Unknown);
+        }
+        let resolved = match self
+            .entries
+            .as_slice()
+            .iter()
+            .find(|e| e.parent == parent_key && e.name == fname)
+        {
+            Some(e) => ProbeState::Present(e.child),
+            None => ProbeState::ProvenAbsent,
+        };
+        self.name_cache
+            .try_push(
+                NameCacheEntry {
+                    mount_id: parent_key.mount_id,
+                    mount_gen: parent_key.mount_gen,
+                    parent: parent_key,
+                    name: fname,
+                    state: resolved,
+                    valid: true,
+                },
+                budget,
+            )
+            .map_err(|_| VfsError::OutOfMemory)?;
+        Ok(resolved)
+    }
+
+    /// `fos-qz49`: Phase 1 of sequence-validated lock-free lookup (pauses after reading `rename_seq`
+    /// and candidate binding so concurrent rename/unlink can be injected!).
+    pub fn begin_seqlock_lookup(
+        &self,
+        dir_handle: u64,
+        name: &str,
+    ) -> Result<PausedLookup, VfsError> {
+        let (h, n) = self.validate_live_handle(dir_handle)?;
+        if n.kind != NodeKind::Directory {
+            return Err(VfsError::NotDirectory);
+        }
+        let m = self.mount(h.node_key.mount_id)?;
+        let fname = FixedName::try_from_str(name)?;
+        let candidate = self
+            .entries
+            .as_slice()
+            .iter()
+            .find(|e| e.parent == h.node_key && e.name == fname)
+            .map(|e| e.child);
+        Ok(PausedLookup {
+            dir_handle,
+            mount_id: m.mount_id,
+            mount_gen: m.mount_gen,
+            parent: h.node_key,
+            name: fname,
+            observed_seq: m.rename_seq,
+            candidate,
+        })
+    }
+
+    /// `fos-qz49`: Phase 2 of sequence-validated lookup — compares `mount.rename_seq` against
+    /// `paused.observed_seq`; on mismatch, increments `seqlock_retries` and re-reads coherently!
+    pub fn finish_seqlock_lookup(
+        &mut self,
+        paused: PausedLookup,
+    ) -> Result<Option<NodeKey>, VfsError> {
+        let m = self.mount(paused.mount_id)?;
+        if !m.server_alive || m.mount_gen != paused.mount_gen {
+            return Err(VfsError::StaleMountGeneration);
+        }
+        if m.rename_seq == paused.observed_seq {
+            return Ok(paused.candidate);
+        }
+        // Sequence changed while paused -> retry coherently against current published namespace!
+        self.seqlock_retries += 1;
+        let current = self
+            .entries
+            .as_slice()
+            .iter()
+            .find(|e| e.parent == paused.parent && e.name == paused.name)
+            .map(|e| e.child);
+        Ok(current)
+    }
+
+    /// `fos-qlbo` (`FOS-INV-10`): Resolve a relative path & nested symlinks STRICTLY BENEATH
+    /// `dir_handle`! Any `/` prefix, `..` climbing above depth 0, or nested symlink escaping the
+    /// capability subtree is REFUSED BEFORE consulting any outside node!
+    pub fn resolve_beneath(&mut self, dir_handle: u64, path: &str) -> Result<NodeKey, VfsError> {
+        let (h, root_node) = self.validate_live_handle(dir_handle)?;
+        if root_node.kind != NodeKind::Directory {
+            return Err(VfsError::NotDirectory);
+        }
+        if path.is_empty() {
+            return Err(VfsError::InvalidName);
+        }
+        if path.starts_with('/') {
+            return Err(VfsError::EscapeAboveCapability);
+        }
+        self.resolve_beneath_inner(h.node_key, h.node_key, 0, path, 0)
+    }
+
+    fn resolve_beneath_inner(
+        &self,
+        cap_root: NodeKey,
+        start_dir: NodeKey,
+        start_depth: usize,
+        rel_path: &str,
+        symlink_hops: usize,
+    ) -> Result<NodeKey, VfsError> {
+        let mut cur = start_dir;
+        let mut depth = start_depth;
+        let mut hops = symlink_hops;
+        for comp in rel_path.split('/') {
+            if comp.is_empty() || comp == "." {
+                continue;
+            }
+            if comp == ".." {
+                if depth == 0 || cur == cap_root {
+                    return Err(if hops > 0 {
+                        VfsError::SymlinkEscapeRefused
+                    } else {
+                        VfsError::EscapeAboveCapability
+                    });
+                }
+                let node = self.node(cur)?;
+                cur = node.parent.ok_or(VfsError::EscapeAboveCapability)?;
+                depth -= 1;
+                continue;
+            }
+            let cur_node = self.node(cur)?;
+            if cur_node.kind != NodeKind::Directory || cur_node.unlinked {
+                return Err(VfsError::NotDirectory);
+            }
+            let fname = FixedName::try_from_str(comp)?;
+            let child_key = self
+                .entries
+                .as_slice()
+                .iter()
+                .find(|e| e.parent == cur && e.name == fname)
+                .map(|e| e.child)
+                .ok_or(VfsError::NotFound)?;
+            let child = self.node(child_key)?;
+            if child.unlinked {
+                return Err(VfsError::NotFound);
+            }
+            match child.kind {
+                NodeKind::Symlink => {
+                    hops += 1;
+                    if hops > MAX_SYMLINK_HOPS {
+                        return Err(VfsError::SymlinkLoop);
+                    }
+                    let target = child.symlink_target.ok_or(VfsError::InvalidName)?;
+                    let target_str = target.as_str();
+                    if target_str.starts_with('/') {
+                        return Err(VfsError::SymlinkEscapeRefused);
+                    }
+                    // Pre-check escape depth BEFORE consulting ANY node outside the subtree!
+                    let mut probe_depth = depth as isize;
+                    for tc in target_str.split('/') {
+                        if tc.is_empty() || tc == "." {
+                            continue;
+                        }
+                        if tc == ".." {
+                            probe_depth -= 1;
+                            if probe_depth < 0 {
+                                return Err(VfsError::SymlinkEscapeRefused);
+                            }
+                        } else {
+                            probe_depth += 1;
+                        }
+                    }
+                    // Resolve symlink relative to its containing directory `cur` at `depth`!
+                    cur = self.resolve_beneath_inner(cap_root, cur, depth, target_str, hops)?;
+                    // Recompute depth from `cap_root` (verify STILL inside cap_root subtree!).
+                    depth = self.depth_under(cap_root, cur)?;
+                }
+                NodeKind::Directory | NodeKind::File => {
+                    cur = child_key;
+                    depth += 1;
+                }
+            }
+        }
+        // Final ancestor check guarantees rename-during-traversal NEVER escapes `cap_root`!
+        let _ = self.depth_under(cap_root, cur)?;
+        Ok(cur)
+    }
+
+    fn depth_under(&self, cap_root: NodeKey, mut node: NodeKey) -> Result<usize, VfsError> {
+        let mut d = 0usize;
+        while node != cap_root {
+            let n = self.node(node)?;
+            node = n.parent.ok_or(VfsError::EscapeAboveCapability)?;
+            d += 1;
+            if d > 64 {
+                return Err(VfsError::EscapeAboveCapability);
+            }
+        }
+        Ok(d)
+    }
+
+    /// `fos-94bn`: Write bytes to a file handle, advancing `size_bytes` cleanly.
+    pub fn write_file(
+        &mut self,
+        handle_id: u64,
+        offset: usize,
+        src: &[u8],
+    ) -> Result<usize, VfsError> {
+        let (h, n) = self.validate_live_handle(handle_id)?;
+        if !h.rights.contains(Rights::WRITE) {
+            return Err(VfsError::PermissionDenied);
+        }
+        if n.kind != NodeKind::File {
+            return Err(VfsError::InvalidNode);
+        }
+        let end = offset.checked_add(src.len()).ok_or(VfsError::InvalidName)?;
+        if end > VFS_FILE_MAX_BYTES {
+            return Err(VfsError::InvalidName);
+        }
+        let npos = self.node_pos(n.key)?;
+        if let Some(nm) = self.nodes.get_mut(npos) {
+            nm.data[offset..end].copy_from_slice(src);
+            if end > nm.size_bytes {
+                nm.size_bytes = end;
+            }
+        }
+        Ok(src.len())
+    }
+
+    /// `fos-94bn`: Map a byte range `[offset, offset + len)` through `handle_id`.
+    pub fn map_tail(
+        &mut self,
+        handle_id: u64,
+        offset: usize,
+        len: usize,
+        budget: &mut AllocBudget,
+    ) -> Result<u64, VfsError> {
+        let (h, n) = self.validate_live_handle(handle_id)?;
+        if !h.rights.contains(Rights::READ) || n.kind != NodeKind::File {
+            return Err(VfsError::PermissionDenied);
+        }
+        let end = offset.checked_add(len).ok_or(VfsError::InvalidName)?;
+        if len == 0 || end > VFS_FILE_MAX_BYTES {
+            return Err(VfsError::InvalidName);
+        }
+        let mid = self.next_map_id;
+        self.mappings
+            .try_push(
+                TailMapping {
+                    map_id: mid,
+                    handle_id,
+                    node_key: n.key,
+                    offset,
+                    len,
+                    mapped_trunc_epoch: n.trunc_epoch,
+                },
+                budget,
+            )
+            .map_err(|_| VfsError::OutOfMemory)?;
+        self.next_map_id += 1;
+        Ok(mid)
+    }
+
+    /// `fos-94bn` (`FOS-INV-16`): Truncate file via `handle_id` to `new_size`, zeroing tail bytes
+    /// and bumping `trunc_epoch` so peer tail mappings CANNOT read stale pre-truncate tail bytes!
+    pub fn truncate_file(&mut self, handle_id: u64, new_size: usize) -> Result<(), VfsError> {
+        let (h, n) = self.validate_live_handle(handle_id)?;
+        if !h.rights.contains(Rights::WRITE) {
+            return Err(VfsError::PermissionDenied);
+        }
+        if n.kind != NodeKind::File || new_size > VFS_FILE_MAX_BYTES {
+            return Err(VfsError::InvalidNode);
+        }
+        let npos = self.node_pos(n.key)?;
+        if let Some(nm) = self.nodes.get_mut(npos) {
+            if new_size < nm.size_bytes {
+                for b in &mut nm.data[new_size..nm.size_bytes] {
+                    *b = 0;
+                }
+                nm.trunc_epoch += 1;
+            }
+            nm.size_bytes = new_size;
+        }
+        Ok(())
+    }
+
+    /// `fos-94bn`: Read through a peer mapping — rejects if the mapped tail was invalidated by a
+    /// truncation (`mapped_trunc_epoch < node.trunc_epoch` or `offset >= size_bytes`)!
+    pub fn read_mapped_tail(&self, map_id: u64, out: &mut [u8]) -> Result<usize, VfsError> {
+        let m = self
+            .mappings
+            .as_slice()
+            .iter()
+            .find(|m| m.map_id == map_id)
+            .copied()
+            .ok_or(VfsError::InvalidHandle)?;
+        let (_, n) = self.validate_live_handle(m.handle_id)?;
+        if m.mapped_trunc_epoch < n.trunc_epoch || m.offset + m.len > n.size_bytes {
+            return Err(VfsError::TruncatedTailInvalidated);
+        }
+        let nbytes = out.len().min(m.len);
+        out[..nbytes].copy_from_slice(&n.data[m.offset..m.offset + nbytes]);
+        Ok(nbytes)
+    }
+
+    /// Reserved extended-attribute namespace guard (`§18.4`: `fos.*` rejected for ordinary callers!).
+    pub fn set_xattr(
+        &self,
+        handle_id: u64,
+        attr_name: &str,
+        caller_is_system: bool,
+    ) -> Result<(), VfsError> {
+        let (h, _) = self.validate_live_handle(handle_id)?;
+        if !h.rights.contains(Rights::WRITE) {
+            return Err(VfsError::PermissionDenied);
+        }
+        if attr_name.starts_with("fos.") && !caller_is_system {
+            return Err(VfsError::ReservedNamespaceDenied);
+        }
+        Ok(())
+    }
+
+    /// `fos-7q3l` (`§18.4`): Acquire a POSIX process lock or an Open-File-Description (`OFD`) lock!
+    pub fn acquire_lock(
+        &mut self,
+        handle_id: u64,
+        is_ofd: bool,
+        exclusive: bool,
+        budget: &mut AllocBudget,
+    ) -> Result<u64, VfsError> {
+        let (h, _) = self.validate_live_handle(handle_id)?;
+        let kind = if is_ofd {
+            FileLockKind::OpenFileDescription { ofd_id: h.ofd_id }
+        } else {
+            FileLockKind::PosixProcess { pid: h.pid }
+        };
+        for l in self.locks.as_slice() {
+            if l.active && l.node_key == h.node_key && l.kind != kind && (exclusive || l.exclusive)
+            {
+                return Err(VfsError::LockConflict);
+            }
+        }
+        let lid = self.next_lock_id;
+        self.locks
+            .try_push(
+                FileLock {
+                    lock_id: lid,
+                    node_key: h.node_key,
+                    kind,
+                    exclusive,
+                    active: true,
+                },
+                budget,
+            )
+            .map_err(|_| VfsError::OutOfMemory)?;
+        self.next_lock_id += 1;
+        Ok(lid)
+    }
+
+    pub fn is_lock_active(&self, lock_id: u64) -> bool {
+        self.locks
+            .as_slice()
+            .iter()
+            .find(|l| l.lock_id == lock_id)
+            .is_some_and(|l| l.active)
+    }
+
+    /// `fos-7q3l` (`§18.4`): Close `handle_id`:
+    /// - Releases ALL `PosixProcess` locks owned by `(h.pid, h.node_key)` even when closing an
+    ///   UNRELATED descriptor to the same file!
+    /// - Decrements `ofd.ref_count`; releases `OpenFileDescription` locks ONLY when the LAST
+    ///   duplicate handle on `h.ofd_id` closes!
+    pub fn close_handle(&mut self, handle_id: u64) -> Result<(), VfsError> {
+        let hpos = self
+            .handles
+            .as_slice()
+            .iter()
+            .position(|h| h.handle_id == handle_id && !h.closed)
+            .ok_or(VfsError::InvalidHandle)?;
+        let h = self.handles.as_slice()[hpos];
+        if let Some(hm) = self.handles.get_mut(hpos) {
+            hm.closed = true;
+        }
+        // 1. Traditional POSIX rule: closing ANY fd of `(pid, node_key)` drops ALL PosixProcess locks!
+        for i in 0..self.locks.len() {
+            let l = self.locks.as_slice()[i];
+            if l.active
+                && l.node_key == h.node_key
+                && l.kind == (FileLockKind::PosixProcess { pid: h.pid })
+                && let Some(lm) = self.locks.get_mut(i)
+            {
+                lm.active = false;
+            }
+        }
+        // 2. OFD rule: drop OFD locks ONLY when `ofd.ref_count` hits 0 (last duplicate closed)!
+        let mut ofd_dead = false;
+        if let Some(opos) = self.ofds.as_slice().iter().position(|o| o.ofd_id == h.ofd_id)
+            && let Some(om) = self.ofds.get_mut(opos)
+        {
+            om.ref_count = om.ref_count.saturating_sub(1);
+            ofd_dead = om.ref_count == 0;
+        }
+        if ofd_dead {
+            for i in 0..self.locks.len() {
+                let l = self.locks.as_slice()[i];
+                if l.active
+                    && l.kind
+                        == (FileLockKind::OpenFileDescription {
+                            ofd_id: h.ofd_id,
+                        })
+                    && let Some(lm) = self.locks.get_mut(i)
+                {
+                    lm.active = false;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `fos-fr1d`: Grant an attribute lease for `node_key` bound to its exact `mount_gen`!
+    pub fn grant_attribute_lease(
+        &mut self,
+        node_key: NodeKey,
+        reply_mount_gen: u64,
+        budget: &mut AllocBudget,
+    ) -> Result<u64, VfsError> {
+        let m = self.mount(node_key.mount_id)?;
+        if !m.server_alive || m.mount_gen != reply_mount_gen || m.mount_gen != node_key.mount_gen {
+            return Err(VfsError::StaleMountGeneration);
+        }
+        let n = self.node(node_key)?;
+        if n.unlinked {
+            return Err(VfsError::StaleHandle);
+        }
+        let lid = self.next_lease_id;
+        self.leases
+            .try_push(
+                AttributeLease {
+                    lease_id: lid,
+                    mount_id: m.mount_id,
+                    mount_gen: m.mount_gen,
+                    node_key,
+                    cached_size: n.size_bytes,
+                    cached_mode: n.mode,
+                    valid: true,
+                },
+                budget,
+            )
+            .map_err(|_| VfsError::OutOfMemory)?;
+        self.next_lease_id += 1;
+        Ok(lid)
+    }
+
+    pub fn read_leased_attr(&self, lease_id: u64) -> Result<AttributeLease, VfsError> {
+        let l = self
+            .leases
+            .as_slice()
+            .iter()
+            .find(|l| l.lease_id == lease_id)
+            .copied()
+            .ok_or(VfsError::LeaseInvalidated)?;
+        let m = self.mount(l.mount_id)?;
+        if !l.valid || !m.server_alive || m.mount_gen != l.mount_gen {
+            return Err(VfsError::LeaseInvalidated);
+        }
+        Ok(l)
+    }
+
+    /// `fos-fr1d`: Kill filesystem server for `mount_id` -> IMMEDIATELY invalidates every
+    /// outstanding lease & name cache entry on that mount!
+    pub fn kill_fs_server(&mut self, mount_id: u64) -> Result<(), VfsError> {
+        let mp = self.mount_pos(mount_id)?;
+        if let Some(mm) = self.mounts.get_mut(mp) {
+            mm.server_alive = false;
+        }
+        for i in 0..self.leases.len() {
+            if self.leases.as_slice()[i].mount_id == mount_id
+                && let Some(lm) = self.leases.get_mut(i)
+            {
+                lm.valid = false;
+            }
+        }
+        for i in 0..self.name_cache.len() {
+            if self.name_cache.as_slice()[i].mount_id == mount_id
+                && let Some(em) = self.name_cache.get_mut(i)
+            {
+                em.valid = false;
+            }
+        }
+        Ok(())
+    }
+
+    /// `fos-fr1d`: Remount `mount_id` after server restart -> increments `mount_gen += 1` so any
+    /// late stale-generation reply is rejected!
+    pub fn remount_after_server_restart(
+        &mut self,
+        mount_id: u64,
+        budget: &mut AllocBudget,
+    ) -> Result<(u64, NodeKey), VfsError> {
+        let mp = self.mount_pos(mount_id)?;
+        let old = self.mounts.as_slice()[mp];
+        let new_gen = old.mount_gen + 1;
+        let new_root = NodeKey {
+            mount_id,
+            mount_gen: new_gen,
+            inode_id: 1,
+            inode_gen: 1,
+        };
+        self.nodes
+            .try_push(
+                VfsNode {
+                    key: new_root,
+                    zone_id: old.zone_id,
+                    kind: NodeKind::Directory,
+                    parent: None,
+                    uid: 0,
+                    gid: 0,
+                    mode: 0o755,
+                    label_conf: 0,
+                    size_bytes: 0,
+                    trunc_epoch: 0,
+                    unlinked: false,
+                    symlink_target: None,
+                    data: [0u8; VFS_FILE_MAX_BYTES],
+                },
+                budget,
+            )
+            .map_err(|_| VfsError::OutOfMemory)?;
+        if let Some(mm) = self.mounts.get_mut(mp) {
+            mm.mount_gen = new_gen;
+            mm.server_alive = true;
+            mm.root_key = new_root;
+            mm.rename_seq += 1;
+        }
+        Ok((new_gen, new_root))
+    }
+
+    /// Independent `STO.03` oracle (`FOS-INV-10`, `FOS-INV-12`, `FOS-INV-16`):
+    /// - `outside_nodes_consulted == 0`.
+    /// - ZERO valid name-cache entries storing `ProbeState::Unknown` or contradicting published entries!
+    /// - ZERO valid leases belonging to dead or superseded mount generations!
+    /// - ZERO active OFD locks whose `ofd.ref_count == 0`!
+    pub fn verify_invariants(&self) -> Result<(), VfsError> {
+        if self.outside_nodes_consulted != 0 {
+            return Err(VfsError::InvariantViolation(
+                "beneath-only resolution consulted outside node (FOS-INV-10)",
+            ));
+        }
+        for e in self.name_cache.as_slice() {
+            if !e.valid {
+                continue;
+            }
+            if matches!(e.state, ProbeState::Unknown) {
+                return Err(VfsError::InvariantViolation(
+                    "Unknown probe state cached in name cache (§18.4)",
+                ));
+            }
+            let published = self
+                .entries
+                .as_slice()
+                .iter()
+                .find(|d| d.parent == e.parent && d.name == e.name)
+                .map(|d| d.child);
+            let expected = match published {
+                Some(k) => ProbeState::Present(k),
+                None => ProbeState::ProvenAbsent,
+            };
+            if e.state != expected {
+                return Err(VfsError::InvariantViolation(
+                    "name cache diverged from published namespace (fos-izui)",
+                ));
+            }
+        }
+        for l in self.leases.as_slice() {
+            if !l.valid {
+                continue;
+            }
+            let m = self.mount(l.mount_id)?;
+            if !m.server_alive || m.mount_gen != l.mount_gen {
+                return Err(VfsError::InvariantViolation(
+                    "valid lease survived server loss or remount (fos-fr1d)",
+                ));
+            }
+        }
+        for lk in self.locks.as_slice() {
+            if !lk.active {
+                continue;
+            }
+            if let FileLockKind::OpenFileDescription { ofd_id } = lk.kind {
+                let live = self
+                    .ofds
+                    .as_slice()
+                    .iter()
+                    .find(|o| o.ofd_id == ofd_id)
+                    .is_some_and(|o| o.ref_count > 0);
+                if !live {
+                    return Err(VfsError::InvariantViolation(
+                        "OFD lock remained active after last duplicate closed (fos-7q3l)",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Default for VfsRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}

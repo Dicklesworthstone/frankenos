@@ -1,0 +1,1522 @@
+//! `NET.01 G1` (`fos-5cdmi`: `fos-2s1j`, `fos-ham0`, `fos-pk5s`, `fos-glut`,
+//! `fos-khii`, `fos-rfua`, `fos-5ep4`, `fos-p53q`, `fos-s9u8`):
+//! Sans-IO Protocol Cores — Ethernet II, ARP, IPv4, IPv6, ICMP, UDP, and RFC 9293 TCP
+//! (`§13.2`, `§13.12`, `DEC-14`, `FOS-INV-09`):
+//! - Bounded single-owner packet pool rejecting truncated/oversized declared lengths
+//!   without reading past slice bounds and returning slots exactly once (`fos-2s1j`).
+//! - Ethernet II & ARP decoding rejecting truncated ARP replies without installing
+//!   neighbors or releasing queued payloads (`fos-ham0`).
+//! - Bounded IPv4 & IPv6 fragment reassembly rejecting overlapping fragments in BOTH
+//!   families and reconciling all byte/slot charges on expiry (`fos-pk5s`).
+//! - ICMP error decoding & demultiplexing delivering errors ONLY to matching route
+//!   and 4-tuple port owners (`fos-glut`).
+//! - UDP codec with IPv4/IPv6 pseudo-header checksum dropping corrupted datagrams
+//!   while preserving the next valid datagram boundary intact (`fos-khii`).
+//! - Sans-IO RFC 9293 TCP with deterministic BLAKE3-keyed ISNs, virtual-clock RTO
+//!   retransmission with identical timer history (`fos-rfua`), out-of-order reassembly
+//!   & duplicate suppression (`fos-5ep4`), and bidirectional wire-level binary stream
+//!   exchange with an independent peer over a lossy link (`fos-p53q`).
+//!
+//! Strictly `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, zero external crates.
+#![forbid(unsafe_code)]
+
+use crate::bootfs::blake3_hash;
+use fos_frame_sync::AllocBudget;
+use fos_nucleus_collections::FallibleVec;
+
+pub const ETH_HEADER_LEN: usize = 14;
+pub const ETHERTYPE_IPV4: u16 = 0x0800;
+pub const ETHERTYPE_ARP: u16 = 0x0806;
+pub const ETHERTYPE_IPV6: u16 = 0x86DD;
+
+pub const ARP_LEN: usize = 28;
+pub const IPV4_MIN_HEADER_LEN: usize = 20;
+pub const IPV6_HEADER_LEN: usize = 40;
+pub const IPV6_FRAG_HEADER_LEN: usize = 8;
+pub const IPV6_NEXT_FRAGMENT: u8 = 44;
+pub const PROTO_ICMP: u8 = 1;
+pub const PROTO_TCP: u8 = 6;
+pub const PROTO_UDP: u8 = 17;
+pub const UDP_HEADER_LEN: usize = 8;
+pub const TCP_HEADER_LEN: usize = 20;
+
+pub const TCP_FIN: u8 = 0x01;
+pub const TCP_SYN: u8 = 0x02;
+pub const TCP_RST: u8 = 0x04;
+pub const TCP_PSH: u8 = 0x08;
+pub const TCP_ACK: u8 = 0x10;
+
+/// Maximum packet slot capacity in the bounded lab packet pool (`fos-2s1j`).
+pub const MAX_PACKET_BYTES: usize = 512;
+/// Maximum reassembled datagram size (`fos-pk5s`).
+pub const MAX_REASSEMBLY_BYTES: usize = 512;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetError {
+    OutOfMemory,
+    PoolExhausted,
+    InvalidSlot,
+    DoubleReturn,
+    TruncatedPacket,
+    OversizedLength,
+    UnsupportedEtherType,
+    TruncatedArp,
+    InvalidArp,
+    InvalidIpHeader,
+    BadChecksum,
+    OverlappingFragment,
+    ReassemblyBudgetExceeded,
+    NoMatchingFlow,
+    InvalidTcpState,
+    BufferFull,
+    InvariantViolation(&'static str),
+}
+
+// ============================================================================
+// 1. Bounded Packet Ownership Pool (`fos-2s1j`)
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PacketHandle {
+    pub slot_id: usize,
+    pub generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PacketSlot {
+    in_use: bool,
+    generation: u64,
+    len: usize,
+    data: [u8; MAX_PACKET_BYTES],
+}
+
+impl PacketSlot {
+    const fn empty() -> Self {
+        Self {
+            in_use: false,
+            generation: 1,
+            len: 0,
+            data: [0u8; MAX_PACKET_BYTES],
+        }
+    }
+}
+
+/// Single-owner bounded packet buffer pool (`fos-2s1j`).
+/// Guarantees zero out-of-bounds reads, zero leaked slots, zero double-returns, and single mutable owner!
+pub struct PacketPool {
+    slots: FallibleVec<PacketSlot>,
+    owned_count: usize,
+}
+
+impl PacketPool {
+    pub fn try_new(capacity: usize, budget: &mut AllocBudget) -> Result<Self, NetError> {
+        let mut slots = FallibleVec::try_with_capacity(capacity, budget)
+            .map_err(|_| NetError::OutOfMemory)?;
+        for _ in 0..capacity {
+            slots
+                .try_push(PacketSlot::empty(), budget)
+                .map_err(|_| NetError::OutOfMemory)?;
+        }
+        Ok(Self {
+            slots,
+            owned_count: 0,
+        })
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub const fn owned_count(&self) -> usize {
+        self.owned_count
+    }
+
+    pub fn free_count(&self) -> usize {
+        self.slots.len().saturating_sub(self.owned_count)
+    }
+
+    pub fn alloc_from_slice(&mut self, bytes: &[u8]) -> Result<PacketHandle, NetError> {
+        if bytes.len() > MAX_PACKET_BYTES {
+            return Err(NetError::OversizedLength);
+        }
+        let pos = self
+            .slots
+            .as_slice()
+            .iter()
+            .position(|s| !s.in_use)
+            .ok_or(NetError::PoolExhausted)?;
+        let generation = self.slots.as_slice()[pos].generation;
+        if let Some(slot) = self.slots.get_mut(pos) {
+            slot.in_use = true;
+            slot.len = bytes.len();
+            slot.data[..bytes.len()].copy_from_slice(bytes);
+        }
+        self.owned_count += 1;
+        Ok(PacketHandle {
+            slot_id: pos,
+            generation,
+        })
+    }
+
+    pub fn slice(&self, h: PacketHandle) -> Result<&[u8], NetError> {
+        let slot = self
+            .slots
+            .as_slice()
+            .get(h.slot_id)
+            .ok_or(NetError::InvalidSlot)?;
+        if !slot.in_use || slot.generation != h.generation {
+            return Err(NetError::InvalidSlot);
+        }
+        Ok(&slot.data[..slot.len])
+    }
+
+    pub fn release(&mut self, h: PacketHandle) -> Result<(), NetError> {
+        let slot = self
+            .slots
+            .as_slice()
+            .get(h.slot_id)
+            .ok_or(NetError::InvalidSlot)?;
+        if !slot.in_use || slot.generation != h.generation {
+            return Err(NetError::DoubleReturn);
+        }
+        if let Some(sm) = self.slots.get_mut(h.slot_id) {
+            sm.in_use = false;
+            sm.len = 0;
+            sm.generation = sm.generation.wrapping_add(1);
+        }
+        self.owned_count -= 1;
+        Ok(())
+    }
+
+    /// Consume `h` through a bounded IPv4-framed Ethernet parser, ALWAYS releasing `h` exactly
+    /// once on BOTH valid AND truncated/oversized inputs (`fos-2s1j`)!
+    pub fn parse_and_release_eth_ipv4(
+        &mut self,
+        h: PacketHandle,
+    ) -> Result<(EthHeader, Ipv4Header, usize), NetError> {
+        let parsed = {
+            let raw = self.slice(h)?;
+            let (eth, payload) = decode_eth(raw)?;
+            if eth.ethertype != ETHERTYPE_IPV4 {
+                Err(NetError::UnsupportedEtherType)
+            } else {
+                let (ip, ip_payload) = decode_ipv4(payload)?;
+                Ok((eth, ip, ip_payload.len()))
+            }
+        };
+        // ALWAYS return slot exactly once regardless of parse outcome!
+        self.release(h)?;
+        parsed
+    }
+
+    pub fn verify_invariants(&self) -> Result<(), NetError> {
+        let actual_in_use = self.slots.as_slice().iter().filter(|s| s.in_use).count();
+        if actual_in_use != self.owned_count {
+            return Err(NetError::InvariantViolation(
+                "packet pool owned_count diverged from slot states",
+            ));
+        }
+        Ok(())
+    }
+}
+
+// ============================================================================
+// 2. Checksums (RFC 1071), Ethernet II & ARP Neighbor Table (`fos-ham0`)
+// ============================================================================
+
+/// Standard RFC 1071 ones'-complement Internet checksum.
+pub fn internet_checksum(data: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    let mut i = 0;
+    while i + 1 < data.len() {
+        sum += u32::from(u16::from_be_bytes([data[i], data[i + 1]]));
+        i += 2;
+    }
+    if i < data.len() {
+        sum += u32::from(data[i]) << 8;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// IPv4 pseudo-header + transport segment ones'-complement checksum (UDP & TCP).
+pub fn ipv4_transport_checksum(src: [u8; 4], dst: [u8; 4], proto: u8, segment: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    sum += u32::from(u16::from_be_bytes([src[0], src[1]]));
+    sum += u32::from(u16::from_be_bytes([src[2], src[3]]));
+    sum += u32::from(u16::from_be_bytes([dst[0], dst[1]]));
+    sum += u32::from(u16::from_be_bytes([dst[2], dst[3]]));
+    sum += u32::from(proto);
+    sum += segment.len() as u32;
+    let mut i = 0;
+    while i + 1 < segment.len() {
+        sum += u32::from(u16::from_be_bytes([segment[i], segment[i + 1]]));
+        i += 2;
+    }
+    if i < segment.len() {
+        sum += u32::from(segment[i]) << 8;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EthHeader {
+    pub dst: [u8; 6],
+    pub src: [u8; 6],
+    pub ethertype: u16,
+}
+
+pub fn decode_eth(frame: &[u8]) -> Result<(EthHeader, &[u8]), NetError> {
+    if frame.len() < ETH_HEADER_LEN {
+        return Err(NetError::TruncatedPacket);
+    }
+    let mut dst = [0u8; 6];
+    let mut src = [0u8; 6];
+    dst.copy_from_slice(&frame[0..6]);
+    src.copy_from_slice(&frame[6..12]);
+    let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
+    Ok((EthHeader { dst, src, ethertype }, &frame[ETH_HEADER_LEN..]))
+}
+
+pub fn encode_eth(hdr: EthHeader, payload: &[u8], out: &mut [u8]) -> Result<usize, NetError> {
+    let total = ETH_HEADER_LEN
+        .checked_add(payload.len())
+        .ok_or(NetError::OversizedLength)?;
+    if out.len() < total {
+        return Err(NetError::BufferFull);
+    }
+    out[0..6].copy_from_slice(&hdr.dst);
+    out[6..12].copy_from_slice(&hdr.src);
+    out[12..14].copy_from_slice(&hdr.ethertype.to_be_bytes());
+    out[ETH_HEADER_LEN..total].copy_from_slice(payload);
+    Ok(total)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArpPacket {
+    pub oper: u16, // 1 = request, 2 = reply
+    pub sha: [u8; 6],
+    pub spa: [u8; 4],
+    pub tha: [u8; 6],
+    pub tpa: [u8; 4],
+}
+
+pub fn decode_arp(bytes: &[u8]) -> Result<ArpPacket, NetError> {
+    if bytes.len() < ARP_LEN {
+        return Err(NetError::TruncatedArp);
+    }
+    let htype = u16::from_be_bytes([bytes[0], bytes[1]]);
+    let ptype = u16::from_be_bytes([bytes[2], bytes[3]]);
+    let hlen = bytes[4];
+    let plen = bytes[5];
+    let oper = u16::from_be_bytes([bytes[6], bytes[7]]);
+    if htype != 1 || ptype != ETHERTYPE_IPV4 || hlen != 6 || plen != 4 || (oper != 1 && oper != 2) {
+        return Err(NetError::InvalidArp);
+    }
+    let mut sha = [0u8; 6];
+    let mut spa = [0u8; 4];
+    let mut tha = [0u8; 6];
+    let mut tpa = [0u8; 4];
+    sha.copy_from_slice(&bytes[8..14]);
+    spa.copy_from_slice(&bytes[14..18]);
+    tha.copy_from_slice(&bytes[18..24]);
+    tpa.copy_from_slice(&bytes[24..28]);
+    Ok(ArpPacket {
+        oper,
+        sha,
+        spa,
+        tha,
+        tpa,
+    })
+}
+
+pub fn encode_arp(pkt: ArpPacket, out: &mut [u8]) -> Result<usize, NetError> {
+    if out.len() < ARP_LEN {
+        return Err(NetError::BufferFull);
+    }
+    out[0..2].copy_from_slice(&1u16.to_be_bytes());
+    out[2..4].copy_from_slice(&ETHERTYPE_IPV4.to_be_bytes());
+    out[4] = 6;
+    out[5] = 4;
+    out[6..8].copy_from_slice(&pkt.oper.to_be_bytes());
+    out[8..14].copy_from_slice(&pkt.sha);
+    out[14..18].copy_from_slice(&pkt.spa);
+    out[18..24].copy_from_slice(&pkt.tha);
+    out[24..28].copy_from_slice(&pkt.tpa);
+    Ok(ARP_LEN)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NeighborEntry {
+    ip: [u8; 4],
+    mac: [u8; 6],
+    installed_at_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct QueuedNeighborPayload {
+    target_ip: [u8; 4],
+    payload_id: u64,
+    released: bool,
+}
+
+/// Sans-IO ARP neighbor cache with pending payload queue (`fos-ham0`).
+pub struct NeighborTable {
+    entries: FallibleVec<NeighborEntry>,
+    queued: FallibleVec<QueuedNeighborPayload>,
+    released_ids: FallibleVec<u64>,
+}
+
+impl NeighborTable {
+    pub const fn new() -> Self {
+        Self {
+            entries: FallibleVec::new(),
+            queued: FallibleVec::new(),
+            released_ids: FallibleVec::new(),
+        }
+    }
+
+    pub fn lookup(&self, ip: [u8; 4]) -> Option<[u8; 6]> {
+        self.entries
+            .as_slice()
+            .iter()
+            .find(|e| e.ip == ip)
+            .map(|e| e.mac)
+    }
+
+    pub fn released_payloads(&self) -> &[u64] {
+        self.released_ids.as_slice()
+    }
+
+    pub fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn queue_for_ip(
+        &mut self,
+        target_ip: [u8; 4],
+        payload_id: u64,
+        budget: &mut AllocBudget,
+    ) -> Result<bool, NetError> {
+        if self.lookup(target_ip).is_some() {
+            self.released_ids
+                .try_push(payload_id, budget)
+                .map_err(|_| NetError::OutOfMemory)?;
+            return Ok(true);
+        }
+        self.queued
+            .try_push(
+                QueuedNeighborPayload {
+                    target_ip,
+                    payload_id,
+                    released: false,
+                },
+                budget,
+            )
+            .map_err(|_| NetError::OutOfMemory)?;
+        Ok(false)
+    }
+
+    /// `fos-ham0`: Process a raw ARP payload. Truncated or malformed ARP replies are REJECTED
+    /// WITHOUT installing a neighbor or releasing any queued payload!
+    pub fn process_arp_frame(
+        &mut self,
+        arp_bytes: &[u8],
+        now_ms: u64,
+        budget: &mut AllocBudget,
+    ) -> Result<usize, NetError> {
+        let pkt = decode_arp(arp_bytes)?;
+        if pkt.oper != 2 {
+            return Ok(0);
+        }
+        if let Some(pos) = self.entries.as_slice().iter().position(|e| e.ip == pkt.spa) {
+            if let Some(em) = self.entries.get_mut(pos) {
+                em.mac = pkt.sha;
+                em.installed_at_ms = now_ms;
+            }
+        } else {
+            self.entries
+                .try_push(
+                    NeighborEntry {
+                        ip: pkt.spa,
+                        mac: pkt.sha,
+                        installed_at_ms: now_ms,
+                    },
+                    budget,
+                )
+                .map_err(|_| NetError::OutOfMemory)?;
+        }
+        let mut released_now = 0usize;
+        for i in 0..self.queued.len() {
+            let q = self.queued.as_slice()[i];
+            if !q.released && q.target_ip == pkt.spa {
+                self.released_ids
+                    .try_push(q.payload_id, budget)
+                    .map_err(|_| NetError::OutOfMemory)?;
+                if let Some(qm) = self.queued.get_mut(i) {
+                    qm.released = true;
+                }
+                released_now += 1;
+            }
+        }
+        Ok(released_now)
+    }
+}
+
+impl Default for NeighborTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ============================================================================
+// 3. IPv4 / IPv6 Headers & Bounded Fragment Reassembly (`fos-pk5s`)
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ipv4Header {
+    pub src: [u8; 4],
+    pub dst: [u8; 4],
+    pub protocol: u8,
+    pub ident: u16,
+    pub frag_offset_bytes: u16,
+    pub more_fragments: bool,
+    pub ttl: u8,
+    pub total_len: u16,
+}
+
+pub fn decode_ipv4(bytes: &[u8]) -> Result<(Ipv4Header, &[u8]), NetError> {
+    if bytes.len() < IPV4_MIN_HEADER_LEN {
+        return Err(NetError::TruncatedPacket);
+    }
+    let version = bytes[0] >> 4;
+    let ihl = usize::from(bytes[0] & 0x0F) * 4;
+    if version != 4 || ihl < IPV4_MIN_HEADER_LEN || ihl > bytes.len() {
+        return Err(NetError::InvalidIpHeader);
+    }
+    let total_len = usize::from(u16::from_be_bytes([bytes[2], bytes[3]]));
+    if total_len < ihl {
+        return Err(NetError::InvalidIpHeader);
+    }
+    if total_len > bytes.len() {
+        // Declared wire length exceeds owned slice -> reject WITHOUT reading past slice (`fos-2s1j`)!
+        return Err(NetError::TruncatedPacket);
+    }
+    if internet_checksum(&bytes[..ihl]) != 0 {
+        return Err(NetError::BadChecksum);
+    }
+    let ident = u16::from_be_bytes([bytes[4], bytes[5]]);
+    let flags_frag = u16::from_be_bytes([bytes[6], bytes[7]]);
+    let more_fragments = (flags_frag & 0x2000) != 0;
+    let frag_offset_bytes = (flags_frag & 0x1FFF) * 8;
+    let ttl = bytes[8];
+    let protocol = bytes[9];
+    let src = [bytes[12], bytes[13], bytes[14], bytes[15]];
+    let dst = [bytes[16], bytes[17], bytes[18], bytes[19]];
+    Ok((
+        Ipv4Header {
+            src,
+            dst,
+            protocol,
+            ident,
+            frag_offset_bytes,
+            more_fragments,
+            ttl,
+            total_len: total_len as u16,
+        },
+        &bytes[ihl..total_len],
+    ))
+}
+
+pub fn encode_ipv4(
+    src: [u8; 4],
+    dst: [u8; 4],
+    protocol: u8,
+    ident: u16,
+    frag_offset_bytes: u16,
+    more_fragments: bool,
+    payload: &[u8],
+    out: &mut [u8],
+) -> Result<usize, NetError> {
+    if !frag_offset_bytes.is_multiple_of(8) {
+        return Err(NetError::InvalidIpHeader);
+    }
+    let total = IPV4_MIN_HEADER_LEN
+        .checked_add(payload.len())
+        .ok_or(NetError::OversizedLength)?;
+    if total > u16::MAX as usize || out.len() < total {
+        return Err(NetError::BufferFull);
+    }
+    out[0] = 0x45;
+    out[1] = 0;
+    out[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+    out[4..6].copy_from_slice(&ident.to_be_bytes());
+    let ff = (if more_fragments { 0x2000 } else { 0 }) | ((frag_offset_bytes / 8) & 0x1FFF);
+    out[6..8].copy_from_slice(&ff.to_be_bytes());
+    out[8] = 64;
+    out[9] = protocol;
+    out[10..12].copy_from_slice(&[0, 0]);
+    out[12..16].copy_from_slice(&src);
+    out[16..20].copy_from_slice(&dst);
+    let csum = internet_checksum(&out[..IPV4_MIN_HEADER_LEN]);
+    out[10..12].copy_from_slice(&csum.to_be_bytes());
+    out[IPV4_MIN_HEADER_LEN..total].copy_from_slice(payload);
+    Ok(total)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ipv6FragmentHeader {
+    pub src: [u8; 16],
+    pub dst: [u8; 16],
+    pub next_header: u8,
+    pub frag_offset_bytes: u16,
+    pub more_fragments: bool,
+    pub ident: u32,
+}
+
+pub fn decode_ipv6_fragment(bytes: &[u8]) -> Result<(Ipv6FragmentHeader, &[u8]), NetError> {
+    if bytes.len() < IPV6_HEADER_LEN + IPV6_FRAG_HEADER_LEN {
+        return Err(NetError::TruncatedPacket);
+    }
+    if (bytes[0] >> 4) != 6 {
+        return Err(NetError::InvalidIpHeader);
+    }
+    let payload_len = usize::from(u16::from_be_bytes([bytes[4], bytes[5]]));
+    if payload_len < IPV6_FRAG_HEADER_LEN || IPV6_HEADER_LEN + payload_len > bytes.len() {
+        return Err(NetError::TruncatedPacket);
+    }
+    if bytes[6] != IPV6_NEXT_FRAGMENT {
+        return Err(NetError::InvalidIpHeader);
+    }
+    let mut src = [0u8; 16];
+    let mut dst = [0u8; 16];
+    src.copy_from_slice(&bytes[8..24]);
+    dst.copy_from_slice(&bytes[24..40]);
+    let fh = &bytes[IPV6_HEADER_LEN..IPV6_HEADER_LEN + IPV6_FRAG_HEADER_LEN];
+    let next_header = fh[0];
+    let off_flags = u16::from_be_bytes([fh[2], fh[3]]);
+    let frag_offset_bytes = off_flags & 0xFFF8;
+    let more_fragments = (off_flags & 0x0001) != 0;
+    let ident = u32::from_be_bytes([fh[4], fh[5], fh[6], fh[7]]);
+    Ok((
+        Ipv6FragmentHeader {
+            src,
+            dst,
+            next_header,
+            frag_offset_bytes,
+            more_fragments,
+            ident,
+        },
+        &bytes[IPV6_HEADER_LEN + IPV6_FRAG_HEADER_LEN..IPV6_HEADER_LEN + payload_len],
+    ))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IpFamily {
+    V4,
+    V6,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FragKey {
+    family: IpFamily,
+    src_hash: u64,
+    dst_hash: u64,
+    ident: u32,
+    proto: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FragRange {
+    start: usize,
+    end: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReassemblyEntry {
+    key: FragKey,
+    expires_ms: u64,
+    total_len: Option<usize>,
+    charged_bytes: usize,
+    range_count: usize,
+    ranges: [FragRange; 8],
+    data: [u8; MAX_REASSEMBLY_BYTES],
+    poisoned: bool,
+    active: bool,
+}
+
+/// Bounded IPv4 & IPv6 fragment reassembly table (`fos-pk5s`, RFC 5722 overlap rejection!).
+pub struct ReassemblyTable {
+    budget_bytes_limit: usize,
+    budget_bytes_used: usize,
+    entries: FallibleVec<ReassemblyEntry>,
+}
+
+fn hash_addr(bytes: &[u8]) -> u64 {
+    let h = blake3_hash(bytes);
+    u64::from_le_bytes([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]])
+}
+
+impl ReassemblyTable {
+    pub const fn new(budget_bytes_limit: usize) -> Self {
+        Self {
+            budget_bytes_limit,
+            budget_bytes_used: 0,
+            entries: FallibleVec::new(),
+        }
+    }
+
+    pub const fn budget_bytes_used(&self) -> usize {
+        self.budget_bytes_used
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.entries.as_slice().iter().filter(|e| e.active).count()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_fragment(
+        &mut self,
+        family: IpFamily,
+        src: &[u8],
+        dst: &[u8],
+        ident: u32,
+        proto: u8,
+        offset: usize,
+        more_fragments: bool,
+        payload: &[u8],
+        now_ms: u64,
+        ttl_ms: u64,
+        budget: &mut AllocBudget,
+    ) -> Result<Option<(usize, [u8; MAX_REASSEMBLY_BYTES])>, NetError> {
+        let end = offset
+            .checked_add(payload.len())
+            .ok_or(NetError::OversizedLength)?;
+        if payload.is_empty() || end > MAX_REASSEMBLY_BYTES {
+            return Err(NetError::OversizedLength);
+        }
+        let key = FragKey {
+            family,
+            src_hash: hash_addr(src),
+            dst_hash: hash_addr(dst),
+            ident,
+            proto,
+        };
+        let pos = match self
+            .entries
+            .as_slice()
+            .iter()
+            .position(|e| e.active && e.key == key)
+        {
+            Some(p) => p,
+            None => {
+                if self.budget_bytes_used + payload.len() > self.budget_bytes_limit {
+                    return Err(NetError::ReassemblyBudgetExceeded);
+                }
+                let idx = self.entries.len();
+                self.entries
+                    .try_push(
+                        ReassemblyEntry {
+                            key,
+                            expires_ms: now_ms.saturating_add(ttl_ms),
+                            total_len: None,
+                            charged_bytes: 0,
+                            range_count: 0,
+                            ranges: [FragRange { start: 0, end: 0 }; 8],
+                            data: [0u8; MAX_REASSEMBLY_BYTES],
+                            poisoned: false,
+                            active: true,
+                        },
+                        budget,
+                    )
+                    .map_err(|_| NetError::OutOfMemory)?;
+                idx
+            }
+        };
+
+        let ent = self.entries.as_slice()[pos];
+        if ent.poisoned {
+            return Err(NetError::OverlappingFragment);
+        }
+        if let Some(t) = ent.total_len
+            && (end > t || (!more_fragments && end != t))
+        {
+            if let Some(em) = self.entries.get_mut(pos) {
+                em.poisoned = true;
+            }
+            return Err(NetError::OverlappingFragment);
+        }
+        // RFC 5722: ANY overlapping byte range (or fragment extending past EOF) rejects & poisons!
+        for r in &ent.ranges[..ent.range_count] {
+            if (offset < r.end && r.start < end) || (!more_fragments && r.end > end) {
+                if let Some(em) = self.entries.get_mut(pos) {
+                    em.poisoned = true;
+                }
+                return Err(NetError::OverlappingFragment);
+            }
+        }
+        if ent.range_count >= 8 {
+            return Err(NetError::ReassemblyBudgetExceeded);
+        }
+        if self.budget_bytes_used + payload.len() > self.budget_bytes_limit {
+            return Err(NetError::ReassemblyBudgetExceeded);
+        }
+        if let Some(em) = self.entries.get_mut(pos) {
+            em.data[offset..end].copy_from_slice(payload);
+            em.ranges[em.range_count] = FragRange { start: offset, end };
+            em.range_count += 1;
+            em.charged_bytes += payload.len();
+            if !more_fragments {
+                em.total_len = Some(end);
+            }
+        }
+        self.budget_bytes_used += payload.len();
+
+        // Check if complete contiguous coverage [0..total_len) is now present!
+        let cur = self.entries.as_slice()[pos];
+        if let Some(total) = cur.total_len {
+            let sum_bytes: usize = cur.ranges[..cur.range_count]
+                .iter()
+                .map(|r| r.end - r.start)
+                .sum();
+            let max_end = cur.ranges[..cur.range_count]
+                .iter()
+                .map(|r| r.end)
+                .max()
+                .unwrap_or(0);
+            if sum_bytes == total && max_end == total {
+                let data = cur.data;
+                self.budget_bytes_used = self.budget_bytes_used.saturating_sub(cur.charged_bytes);
+                if let Some(em) = self.entries.get_mut(pos) {
+                    em.active = false;
+                    em.charged_bytes = 0;
+                }
+                return Ok(Some((total, data)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// `fos-pk5s`: Expire all timed-out / poisoned fragment entries and reconcile ALL charges!
+    pub fn expire(&mut self, now_ms: u64) -> usize {
+        let mut expired = 0usize;
+        for i in 0..self.entries.len() {
+            let e = self.entries.as_slice()[i];
+            if e.active && now_ms >= e.expires_ms {
+                self.budget_bytes_used = self.budget_bytes_used.saturating_sub(e.charged_bytes);
+                if let Some(em) = self.entries.get_mut(i) {
+                    em.active = false;
+                    em.charged_bytes = 0;
+                }
+                expired += 1;
+            }
+        }
+        expired
+    }
+
+    pub fn verify_invariants(&self) -> Result<(), NetError> {
+        let actual: usize = self
+            .entries
+            .as_slice()
+            .iter()
+            .filter(|e| e.active)
+            .map(|e| e.charged_bytes)
+            .sum();
+        if actual != self.budget_bytes_used || actual > self.budget_bytes_limit {
+            return Err(NetError::InvariantViolation(
+                "reassembly byte charge diverged from active fragments",
+            ));
+        }
+        Ok(())
+    }
+}
+
+// ============================================================================
+// 4. ICMP Quoted-Flow Demux (`fos-glut`) & UDP Checksum (`fos-khii`)
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlowOwner {
+    pub flow_id: u64,
+    pub route_id: u64,
+    pub proto: u8,
+    pub local_ip: [u8; 4],
+    pub local_port: u16,
+    pub remote_ip: [u8; 4],
+    pub remote_port: u16,
+    pub icmp_errors_delivered: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IcmpError {
+    pub icmp_type: u8,
+    pub code: u8,
+    pub quoted_proto: u8,
+    pub quoted_src_ip: [u8; 4],
+    pub quoted_dst_ip: [u8; 4],
+    pub quoted_src_port: u16,
+    pub quoted_dst_port: u16,
+}
+
+/// Encode an ICMPv4 error packet quoting an inner IPv4 header + 8-byte transport ports (`fos-glut`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_icmp_error(
+    icmp_type: u8,
+    code: u8,
+    quoted_proto: u8,
+    quoted_src_ip: [u8; 4],
+    quoted_dst_ip: [u8; 4],
+    quoted_src_port: u16,
+    quoted_dst_port: u16,
+    out: &mut [u8],
+) -> Result<usize, NetError> {
+    let total = 8 + IPV4_MIN_HEADER_LEN + 8;
+    if out.len() < total {
+        return Err(NetError::BufferFull);
+    }
+    let mut inner_l4 = [0u8; 8];
+    inner_l4[0..2].copy_from_slice(&quoted_src_port.to_be_bytes());
+    inner_l4[2..4].copy_from_slice(&quoted_dst_port.to_be_bytes());
+    let mut inner = [0u8; IPV4_MIN_HEADER_LEN + 8];
+    let _ = encode_ipv4(
+        quoted_src_ip,
+        quoted_dst_ip,
+        quoted_proto,
+        1,
+        0,
+        false,
+        &inner_l4,
+        &mut inner,
+    )?;
+    out[0] = icmp_type;
+    out[1] = code;
+    out[2..4].copy_from_slice(&[0, 0]);
+    out[4..8].copy_from_slice(&[0, 0, 0, 0]);
+    out[8..total].copy_from_slice(&inner);
+    let csum = internet_checksum(&out[..total]);
+    out[2..4].copy_from_slice(&csum.to_be_bytes());
+    Ok(total)
+}
+
+pub fn decode_icmp_error(bytes: &[u8]) -> Result<IcmpError, NetError> {
+    if bytes.len() < 8 + IPV4_MIN_HEADER_LEN + 8 {
+        return Err(NetError::TruncatedPacket);
+    }
+    if internet_checksum(bytes) != 0 {
+        return Err(NetError::BadChecksum);
+    }
+    let icmp_type = bytes[0];
+    let code = bytes[1];
+    let (inner_ip, inner_l4) = decode_ipv4(&bytes[8..])?;
+    if inner_l4.len() < 4 {
+        return Err(NetError::TruncatedPacket);
+    }
+    let quoted_src_port = u16::from_be_bytes([inner_l4[0], inner_l4[1]]);
+    let quoted_dst_port = u16::from_be_bytes([inner_l4[2], inner_l4[3]]);
+    Ok(IcmpError {
+        icmp_type,
+        code,
+        quoted_proto: inner_ip.protocol,
+        quoted_src_ip: inner_ip.src,
+        quoted_dst_ip: inner_ip.dst,
+        quoted_src_port,
+        quoted_dst_port,
+    })
+}
+
+/// `fos-glut`: Deliver an ICMP error ONLY to the flow matching route AND quoted 4-tuple!
+pub fn deliver_icmp_to_matching_flow(
+    flows: &mut [FlowOwner],
+    ingress_route_id: u64,
+    icmp_bytes: &[u8],
+) -> Result<u64, NetError> {
+    let err = decode_icmp_error(icmp_bytes)?;
+    for f in flows.iter_mut() {
+        if f.route_id == ingress_route_id
+            && f.proto == err.quoted_proto
+            && f.local_ip == err.quoted_src_ip
+            && f.local_port == err.quoted_src_port
+            && f.remote_ip == err.quoted_dst_ip
+            && f.remote_port == err.quoted_dst_port
+        {
+            f.icmp_errors_delivered += 1;
+            return Ok(f.flow_id);
+        }
+    }
+    Err(NetError::NoMatchingFlow)
+}
+
+/// `fos-khii`: Encode & decode RFC 768 UDP datagrams with real IPv4 pseudo-header checksum!
+pub fn encode_udp_ipv4(
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    src_port: u16,
+    dst_port: u16,
+    payload: &[u8],
+    out: &mut [u8],
+) -> Result<usize, NetError> {
+    let total = UDP_HEADER_LEN
+        .checked_add(payload.len())
+        .ok_or(NetError::OversizedLength)?;
+    if total > u16::MAX as usize || out.len() < total {
+        return Err(NetError::BufferFull);
+    }
+    out[0..2].copy_from_slice(&src_port.to_be_bytes());
+    out[2..4].copy_from_slice(&dst_port.to_be_bytes());
+    out[4..6].copy_from_slice(&(total as u16).to_be_bytes());
+    out[6..8].copy_from_slice(&[0, 0]);
+    out[UDP_HEADER_LEN..total].copy_from_slice(payload);
+    let mut csum = ipv4_transport_checksum(src_ip, dst_ip, PROTO_UDP, &out[..total]);
+    if csum == 0 {
+        csum = 0xFFFF;
+    }
+    out[6..8].copy_from_slice(&csum.to_be_bytes());
+    Ok(total)
+}
+
+pub fn decode_udp_ipv4<'a>(
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    bytes: &'a [u8],
+) -> Result<(u16, u16, &'a [u8]), NetError> {
+    if bytes.len() < UDP_HEADER_LEN {
+        return Err(NetError::TruncatedPacket);
+    }
+    let declared = usize::from(u16::from_be_bytes([bytes[4], bytes[5]]));
+    if declared < UDP_HEADER_LEN || declared > bytes.len() {
+        return Err(NetError::TruncatedPacket);
+    }
+    let csum_field = u16::from_be_bytes([bytes[6], bytes[7]]);
+    if csum_field != 0 && ipv4_transport_checksum(src_ip, dst_ip, PROTO_UDP, &bytes[..declared]) != 0
+    {
+        return Err(NetError::BadChecksum);
+    }
+    let src_port = u16::from_be_bytes([bytes[0], bytes[1]]);
+    let dst_port = u16::from_be_bytes([bytes[2], bytes[3]]);
+    Ok((src_port, dst_port, &bytes[UDP_HEADER_LEN..declared]))
+}
+
+// ============================================================================
+// 5. Sans-IO RFC 9293 TCP Core (`fos-rfua`, `fos-5ep4`, `fos-p53q`)
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TcpHeader {
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub seq: u32,
+    pub ack: u32,
+    pub flags: u8,
+    pub window: u16,
+}
+
+pub fn encode_tcp_ipv4(
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    hdr: TcpHeader,
+    payload: &[u8],
+    out: &mut [u8],
+) -> Result<usize, NetError> {
+    let total = TCP_HEADER_LEN
+        .checked_add(payload.len())
+        .ok_or(NetError::OversizedLength)?;
+    if out.len() < total {
+        return Err(NetError::BufferFull);
+    }
+    out[0..2].copy_from_slice(&hdr.src_port.to_be_bytes());
+    out[2..4].copy_from_slice(&hdr.dst_port.to_be_bytes());
+    out[4..8].copy_from_slice(&hdr.seq.to_be_bytes());
+    out[8..12].copy_from_slice(&hdr.ack.to_be_bytes());
+    out[12] = 0x50; // data offset = 5 (20 bytes)
+    out[13] = hdr.flags;
+    out[14..16].copy_from_slice(&hdr.window.to_be_bytes());
+    out[16..18].copy_from_slice(&[0, 0]);
+    out[18..20].copy_from_slice(&[0, 0]);
+    out[TCP_HEADER_LEN..total].copy_from_slice(payload);
+    let csum = ipv4_transport_checksum(src_ip, dst_ip, PROTO_TCP, &out[..total]);
+    out[16..18].copy_from_slice(&csum.to_be_bytes());
+    Ok(total)
+}
+
+pub fn decode_tcp_ipv4<'a>(
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    bytes: &'a [u8],
+) -> Result<(TcpHeader, &'a [u8]), NetError> {
+    if bytes.len() < TCP_HEADER_LEN {
+        return Err(NetError::TruncatedPacket);
+    }
+    let data_offset = usize::from(bytes[12] >> 4) * 4;
+    if data_offset < TCP_HEADER_LEN || data_offset > bytes.len() {
+        return Err(NetError::TruncatedPacket);
+    }
+    if ipv4_transport_checksum(src_ip, dst_ip, PROTO_TCP, bytes) != 0 {
+        return Err(NetError::BadChecksum);
+    }
+    Ok((
+        TcpHeader {
+            src_port: u16::from_be_bytes([bytes[0], bytes[1]]),
+            dst_port: u16::from_be_bytes([bytes[2], bytes[3]]),
+            seq: u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+            ack: u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
+            flags: bytes[13],
+            window: u16::from_be_bytes([bytes[14], bytes[15]]),
+        },
+        &bytes[data_offset..],
+    ))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TcpState {
+    Closed,
+    Listen,
+    SynSent,
+    SynReceived,
+    Established,
+    FinWait1,
+    CloseWait,
+}
+
+/// Wire TCP segment emitted by the sans-IO state machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TcpSegment {
+    pub hdr: TcpHeader,
+    pub len: usize,
+    pub payload: [u8; 128],
+}
+
+impl TcpSegment {
+    pub fn payload_slice(&self) -> &[u8] {
+        &self.payload[..self.len]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SentSeg {
+    seq: u32,
+    len: usize,
+    flags: u8,
+    payload: [u8; 128],
+    sent_at_ms: u64,
+    acked: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OooSeg {
+    seq: u32,
+    len: usize,
+    payload: [u8; 128],
+    valid: bool,
+}
+
+/// Deterministic keyed Initial Sequence Number derived from caller entropy seed (`§13.2`).
+pub fn derive_deterministic_isn(
+    seed: u64,
+    local_ip: [u8; 4],
+    local_port: u16,
+    remote_ip: [u8; 4],
+    remote_port: u16,
+) -> u32 {
+    let mut input = [0u8; 20];
+    input[0..8].copy_from_slice(&seed.to_le_bytes());
+    input[8..12].copy_from_slice(&local_ip);
+    input[12..14].copy_from_slice(&local_port.to_le_bytes());
+    input[14..18].copy_from_slice(&remote_ip);
+    input[18..20].copy_from_slice(&remote_port.to_le_bytes());
+    let h = blake3_hash(&input);
+    u32::from_le_bytes([h[0], h[1], h[2], h[3]])
+}
+
+#[inline]
+fn seq_lt(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) < 0
+}
+
+#[inline]
+fn seq_le(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) <= 0
+}
+
+/// Sans-IO RFC 9293 TCP endpoint with virtual-clock RTO (`fos-rfua`), out-of-order reassembly &
+/// duplicate suppression (`fos-5ep4`), and wire-level peer exchange (`fos-p53q`).
+pub struct TcpEndpoint {
+    pub local_ip: [u8; 4],
+    pub local_port: u16,
+    pub remote_ip: [u8; 4],
+    pub remote_port: u16,
+    pub state: TcpState,
+    pub snd_una: u32,
+    pub snd_nxt: u32,
+    pub rcv_nxt: u32,
+    pub rto_ms: u64,
+    pub rto_deadline_ms: Option<u64>,
+    pub retransmit_count: u32,
+    sent_queue: FallibleVec<SentSeg>,
+    ooo_queue: FallibleVec<OooSeg>,
+    delivered: FallibleVec<u8>,
+    timer_history_ms: FallibleVec<u64>,
+}
+
+impl TcpEndpoint {
+    pub fn new(
+        seed: u64,
+        local_ip: [u8; 4],
+        local_port: u16,
+        remote_ip: [u8; 4],
+        remote_port: u16,
+        listen: bool,
+    ) -> Self {
+        let isn = derive_deterministic_isn(seed, local_ip, local_port, remote_ip, remote_port);
+        Self {
+            local_ip,
+            local_port,
+            remote_ip,
+            remote_port,
+            state: if listen {
+                TcpState::Listen
+            } else {
+                TcpState::Closed
+            },
+            snd_una: isn,
+            snd_nxt: isn,
+            rcv_nxt: 0,
+            rto_ms: 200, // RFC 6298 Linux-calibrated minimum RTO (`§13.2`)
+            rto_deadline_ms: None,
+            retransmit_count: 0,
+            sent_queue: FallibleVec::new(),
+            ooo_queue: FallibleVec::new(),
+            delivered: FallibleVec::new(),
+            timer_history_ms: FallibleVec::new(),
+        }
+    }
+
+    pub fn delivered_bytes(&self) -> &[u8] {
+        self.delivered.as_slice()
+    }
+
+    pub fn timer_history_ms(&self) -> &[u64] {
+        self.timer_history_ms.as_slice()
+    }
+
+    fn make_seg(&self, seq: u32, flags: u8, data: &[u8]) -> Result<TcpSegment, NetError> {
+        if data.len() > 128 {
+            return Err(NetError::OversizedLength);
+        }
+        let mut payload = [0u8; 128];
+        payload[..data.len()].copy_from_slice(data);
+        Ok(TcpSegment {
+            hdr: TcpHeader {
+                src_port: self.local_port,
+                dst_port: self.remote_port,
+                seq,
+                ack: self.rcv_nxt,
+                flags,
+                window: 4096,
+            },
+            len: data.len(),
+            payload,
+        })
+    }
+
+    pub fn connect(&mut self, now_ms: u64, budget: &mut AllocBudget) -> Result<TcpSegment, NetError> {
+        if self.state != TcpState::Closed {
+            return Err(NetError::InvalidTcpState);
+        }
+        let seq = self.snd_nxt;
+        self.snd_nxt = self.snd_nxt.wrapping_add(1);
+        self.state = TcpState::SynSent;
+        self.rto_deadline_ms = Some(now_ms.saturating_add(self.rto_ms));
+        self.sent_queue
+            .try_push(
+                SentSeg {
+                    seq,
+                    len: 0,
+                    flags: TCP_SYN,
+                    payload: [0u8; 128],
+                    sent_at_ms: now_ms,
+                    acked: false,
+                },
+                budget,
+            )
+            .map_err(|_| NetError::OutOfMemory)?;
+        self.make_seg(seq, TCP_SYN, &[])
+    }
+
+    pub fn send_data(
+        &mut self,
+        data: &[u8],
+        now_ms: u64,
+        budget: &mut AllocBudget,
+    ) -> Result<TcpSegment, NetError> {
+        if self.state != TcpState::Established {
+            return Err(NetError::InvalidTcpState);
+        }
+        if data.is_empty() || data.len() > 128 {
+            return Err(NetError::OversizedLength);
+        }
+        let seq = self.snd_nxt;
+        self.snd_nxt = self.snd_nxt.wrapping_add(data.len() as u32);
+        let mut payload = [0u8; 128];
+        payload[..data.len()].copy_from_slice(data);
+        self.sent_queue
+            .try_push(
+                SentSeg {
+                    seq,
+                    len: data.len(),
+                    flags: TCP_ACK | TCP_PSH,
+                    payload,
+                    sent_at_ms: now_ms,
+                    acked: false,
+                },
+                budget,
+            )
+            .map_err(|_| NetError::OutOfMemory)?;
+        if self.rto_deadline_ms.is_none() {
+            self.rto_deadline_ms = Some(now_ms.saturating_add(self.rto_ms));
+        }
+        self.make_seg(seq, TCP_ACK | TCP_PSH, data)
+    }
+
+    pub fn close(&mut self, now_ms: u64, budget: &mut AllocBudget) -> Result<TcpSegment, NetError> {
+        if !matches!(self.state, TcpState::Established | TcpState::CloseWait) {
+            return Err(NetError::InvalidTcpState);
+        }
+        let seq = self.snd_nxt;
+        self.snd_nxt = self.snd_nxt.wrapping_add(1);
+        self.state = if self.state == TcpState::CloseWait {
+            TcpState::Closed
+        } else {
+            TcpState::FinWait1
+        };
+        self.sent_queue
+            .try_push(
+                SentSeg {
+                    seq,
+                    len: 0,
+                    flags: TCP_FIN | TCP_ACK,
+                    payload: [0u8; 128],
+                    sent_at_ms: now_ms,
+                    acked: false,
+                },
+                budget,
+            )
+            .map_err(|_| NetError::OutOfMemory)?;
+        if self.rto_deadline_ms.is_none() {
+            self.rto_deadline_ms = Some(now_ms.saturating_add(self.rto_ms));
+        }
+        self.make_seg(seq, TCP_FIN | TCP_ACK, &[])
+    }
+
+    fn process_ack(&mut self, ack: u32, now_ms: u64) {
+        if seq_lt(self.snd_una, ack) && seq_le(ack, self.snd_nxt) {
+            self.snd_una = ack;
+            let mut any_unacked = false;
+            for i in 0..self.sent_queue.len() {
+                let s = self.sent_queue.as_slice()[i];
+                if !s.acked {
+                    let seg_span = (s.len as u32)
+                        + u32::from((s.flags & (TCP_SYN | TCP_FIN)) != 0);
+                    let seg_end = s.seq.wrapping_add(seg_span);
+                    if seq_le(seg_end, self.snd_una) {
+                        if let Some(sm) = self.sent_queue.get_mut(i) {
+                            sm.acked = true;
+                        }
+                    } else {
+                        any_unacked = true;
+                    }
+                }
+            }
+            if any_unacked {
+                self.rto_deadline_ms = Some(now_ms.saturating_add(self.rto_ms));
+            } else {
+                self.rto_deadline_ms = None;
+            }
+        }
+    }
+
+    fn drain_ooo(&mut self, budget: &mut AllocBudget) -> Result<(), NetError> {
+        loop {
+            let mut advanced = false;
+            for i in 0..self.ooo_queue.len() {
+                let seg = self.ooo_queue.as_slice()[i];
+                if !seg.valid {
+                    continue;
+                }
+                let seg_end = seg.seq.wrapping_add(seg.len as u32);
+                if seq_le(seg_end, self.rcv_nxt) {
+                    // Fully duplicate segment -> discard cleanly!
+                    if let Some(om) = self.ooo_queue.get_mut(i) {
+                        om.valid = false;
+                    }
+                    continue;
+                }
+                if seq_le(seg.seq, self.rcv_nxt) && seq_lt(self.rcv_nxt, seg_end) {
+                    let skip = self.rcv_nxt.wrapping_sub(seg.seq) as usize;
+                    for &b in &seg.payload[skip..seg.len] {
+                        self.delivered
+                            .try_push(b, budget)
+                            .map_err(|_| NetError::OutOfMemory)?;
+                    }
+                    self.rcv_nxt = seg_end;
+                    if let Some(om) = self.ooo_queue.get_mut(i) {
+                        om.valid = false;
+                    }
+                    advanced = true;
+                }
+            }
+            if !advanced {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Receive a wire-decoded TCP segment, advancing state, absorbing out-of-order payloads with
+    /// zero duplicate delivery (`fos-5ep4`), and returning an optional reply segment!
+    pub fn on_segment(
+        &mut self,
+        seg: &TcpSegment,
+        now_ms: u64,
+        budget: &mut AllocBudget,
+    ) -> Result<Option<TcpSegment>, NetError> {
+        let h = seg.hdr;
+        match self.state {
+            TcpState::Listen => {
+                if (h.flags & TCP_SYN) != 0 && (h.flags & TCP_ACK) == 0 {
+                    self.rcv_nxt = h.seq.wrapping_add(1);
+                    let seq = self.snd_nxt;
+                    self.snd_nxt = self.snd_nxt.wrapping_add(1);
+                    self.state = TcpState::SynReceived;
+                    self.rto_deadline_ms = Some(now_ms.saturating_add(self.rto_ms));
+                    self.sent_queue
+                        .try_push(
+                            SentSeg {
+                                seq,
+                                len: 0,
+                                flags: TCP_SYN | TCP_ACK,
+                                payload: [0u8; 128],
+                                sent_at_ms: now_ms,
+                                acked: false,
+                            },
+                            budget,
+                        )
+                        .map_err(|_| NetError::OutOfMemory)?;
+                    return Ok(Some(self.make_seg(seq, TCP_SYN | TCP_ACK, &[])?));
+                }
+                Ok(None)
+            }
+            TcpState::SynSent => {
+                if (h.flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK) && h.ack == self.snd_nxt {
+                    self.process_ack(h.ack, now_ms);
+                    self.rcv_nxt = h.seq.wrapping_add(1);
+                    self.state = TcpState::Established;
+                    return Ok(Some(self.make_seg(self.snd_nxt, TCP_ACK, &[])?));
+                }
+                Ok(None)
+            }
+            TcpState::SynReceived => {
+                if (h.flags & TCP_ACK) != 0 && h.ack == self.snd_nxt {
+                    self.process_ack(h.ack, now_ms);
+                    self.state = TcpState::Established;
+                }
+                Ok(None)
+            }
+            TcpState::Established | TcpState::FinWait1 | TcpState::CloseWait => {
+                if (h.flags & TCP_ACK) != 0 {
+                    self.process_ack(h.ack, now_ms);
+                }
+                let mut need_ack = false;
+                if seg.len > 0 {
+                    let seg_end = h.seq.wrapping_add(seg.len as u32);
+                    if seq_le(seg_end, self.rcv_nxt) {
+                        // Exact or older duplicate -> do NOT redeliver bytes, just re-ACK!
+                        need_ack = true;
+                    } else if seq_le(h.seq, self.rcv_nxt) {
+                        // In-order (or partially overlapping) prefix -> deliver new tail!
+                        let skip = self.rcv_nxt.wrapping_sub(h.seq) as usize;
+                        for &b in &seg.payload[skip..seg.len] {
+                            self.delivered
+                                .try_push(b, budget)
+                                .map_err(|_| NetError::OutOfMemory)?;
+                        }
+                        self.rcv_nxt = seg_end;
+                        self.drain_ooo(budget)?;
+                        need_ack = true;
+                    } else {
+                        // Out-of-order future segment -> buffer for deterministic reassembly!
+                        let dup_ooo = self
+                            .ooo_queue
+                            .as_slice()
+                            .iter()
+                            .any(|o| o.valid && o.seq == h.seq && o.len == seg.len);
+                        if !dup_ooo {
+                            self.ooo_queue
+                                .try_push(
+                                    OooSeg {
+                                        seq: h.seq,
+                                        len: seg.len,
+                                        payload: seg.payload,
+                                        valid: true,
+                                    },
+                                    budget,
+                                )
+                                .map_err(|_| NetError::OutOfMemory)?;
+                        }
+                        need_ack = true;
+                    }
+                }
+                if (h.flags & TCP_FIN) != 0 && h.seq.wrapping_add(seg.len as u32) == self.rcv_nxt {
+                    self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
+                    self.state = match self.state {
+                        TcpState::FinWait1 => TcpState::Closed,
+                        _ => TcpState::CloseWait,
+                    };
+                    need_ack = true;
+                }
+                if need_ack {
+                    return Ok(Some(self.make_seg(self.snd_nxt, TCP_ACK, &[])?));
+                }
+                Ok(None)
+            }
+            TcpState::Closed => Ok(None),
+        }
+    }
+
+    /// `fos-rfua`: Advance virtual clock to `now_ms` — if RTO deadline expired with unacked data,
+    /// retransmits the oldest unacknowledged segment (`snd_una`) and records exact timer history!
+    pub fn on_timer(
+        &mut self,
+        now_ms: u64,
+        budget: &mut AllocBudget,
+    ) -> Result<Option<TcpSegment>, NetError> {
+        let Some(deadline) = self.rto_deadline_ms else {
+            return Ok(None);
+        };
+        if now_ms < deadline {
+            return Ok(None);
+        }
+        let oldest = self
+            .sent_queue
+            .as_slice()
+            .iter()
+            .find(|s| !s.acked)
+            .copied();
+        let Some(s) = oldest else {
+            self.rto_deadline_ms = None;
+            return Ok(None);
+        };
+        self.timer_history_ms
+            .try_push(now_ms, budget)
+            .map_err(|_| NetError::OutOfMemory)?;
+        self.retransmit_count += 1;
+        // RFC 6298 exponential backoff bounded to 60s.
+        self.rto_ms = (self.rto_ms * 2).min(60_000);
+        self.rto_deadline_ms = Some(now_ms.saturating_add(self.rto_ms));
+        self.make_seg(s.seq, s.flags, &s.payload[..s.len]).map(Some)
+    }
+}

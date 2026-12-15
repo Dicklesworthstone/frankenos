@@ -856,8 +856,7 @@ impl Scheduler {
         {
             return Err(SchedError::WrongState);
         }
-        self.preempt_current_to_queue(cpu, budget, hook)?;
-        self.dispatch_cpu(cpu, budget, hook)
+        self.reschedule(cpu, true, budget, hook)
     }
 
     /// Exit the currently running thread on `cpu`, immediately releasing any held
@@ -1412,6 +1411,16 @@ impl Scheduler {
         budget: &mut AllocBudget,
         hook: &dyn YieldHook,
     ) -> Result<DispatchAction, SchedError> {
+        self.reschedule(cpu, false, budget, hook)
+    }
+
+    fn reschedule(
+        &mut self,
+        cpu: CpuId,
+        voluntary_yield: bool,
+        budget: &mut AllocBudget,
+        hook: &dyn YieldHook,
+    ) -> Result<DispatchAction, SchedError> {
         let _ = self.drain_inbox(cpu, budget, hook)?;
 
         // Check if current thread was throttled or slice expired, or if higher-priority work awaits.
@@ -1421,7 +1430,7 @@ impl Scheduler {
                 Some(t) => t.state == ThreadState::Throttled || t.slice_remaining_ns == 0,
                 None => true,
             };
-            if cur_throttled_or_expired {
+            if voluntary_yield || cur_throttled_or_expired {
                 self.preempt_current_to_queue(cpu, budget, hook)?;
             }
         }
@@ -1505,58 +1514,54 @@ impl Scheduler {
         budget: &mut AllocBudget,
         hook: &dyn YieldHook,
     ) -> Result<(), SchedError> {
-        let cur = {
-            let rq = self.cpus.get_mut(cpu).ok_or(SchedError::InvalidCpu)?;
-            rq.lock_state
-                .acquire(LockClass::RunQueue(cpu), budget, hook)?;
-            let c = rq.current.take();
-            rq.slice_deadline_ns = None;
-            let _ = rq.lock_state.release(LockClass::RunQueue(cpu), hook);
-            c
-        };
-        let Some(tid) = cur else {
+        let rq = self.cpus.get_mut(cpu).ok_or(SchedError::InvalidCpu)?;
+        let Some(tid) = rq.current else {
             return Ok(());
         };
-        let next_seq = self.next_seq;
-        let (group_id, held_slot, requeue) = {
-            let t = self.thread_mut(tid)?;
-            let held = match t.state {
-                ThreadState::Running { slot, .. } => slot,
-                _ => None,
-            };
-            let should_requeue =
-                t.state != ThreadState::Throttled && t.state != ThreadState::Exited;
-            if should_requeue {
+        let t = self
+            .threads
+            .get_mut(&tid)
+            .ok_or(SchedError::InvalidThread)?;
+        let requeue = !matches!(t.state, ThreadState::Throttled | ThreadState::Exited);
+        let lock = LockClass::RunQueue(cpu);
+        rq.lock_state.acquire(lock, budget, hook)?;
+        // Keep the caller running until its queue cell is guaranteed. In
+        // particular, a failed growth must not strand a Ready thread off-queue.
+        let result = (|| {
+            let insert = requeue && !rq.contains_thread(tid);
+            if insert {
+                rq.local_threads.try_push(tid, budget)?;
+            }
+            if let ThreadState::Running {
+                slot: Some((id, generation)),
+                ..
+            } = t.state
+                && let Err(err) = self
+                    .groups
+                    .get_mut(&t.group)
+                    .ok_or(SchedError::InvalidGroup)
+                    .and_then(|g| g.slots.release_immediate(id, generation, tid))
+            {
+                if insert {
+                    let _ = rq.local_threads.pop();
+                }
+                return Err(err);
+            }
+            rq.current = None;
+            rq.slice_deadline_ns = None;
+            if requeue {
                 t.state = ThreadState::Ready;
                 t.slice_remaining_ns = DEFAULT_TIMESLICE_NS;
-                // Advance enqueue_seq for Ready round-robin fairness.
+                t.on_queue_cpu = Some(cpu);
                 if let Lane::Ready { enqueue_seq } = &mut t.lane {
-                    *enqueue_seq = next_seq;
+                    *enqueue_seq = self.next_seq;
                 }
             }
-            (t.group, held, should_requeue)
-        };
-        self.next_seq = self.next_seq.wrapping_add(1);
-        if let Some((slot_id, slot_gen)) = held_slot {
-            let grp = self.group_mut(group_id)?;
-            let _ = grp.slots.release_immediate(slot_id, slot_gen, tid)?;
-        }
-        if requeue {
-            let rq = self.cpus.get_mut(cpu).ok_or(SchedError::InvalidCpu)?;
-            rq.lock_state
-                .acquire(LockClass::RunQueue(cpu), budget, hook)?;
-            let res = if !rq.contains_thread(tid) {
-                rq.local_threads.try_push(tid, budget)
-            } else {
-                Ok(())
-            };
-            let _ = rq.lock_state.release(LockClass::RunQueue(cpu), hook);
-            res?;
-            if let Some(t) = self.threads.get_mut(&tid) {
-                t.on_queue_cpu = Some(cpu);
-            }
-        }
-        Ok(())
+            self.next_seq = self.next_seq.wrapping_add(1);
+            Ok(())
+        })();
+        rq.lock_state.release(lock, hook)?;
+        result
     }
 
     fn try_dispatch_finalizer(

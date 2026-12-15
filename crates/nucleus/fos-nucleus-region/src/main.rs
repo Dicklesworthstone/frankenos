@@ -23,6 +23,12 @@ use fos_nucleus_region::cx::{
     CxError, CxManager, CxWire, DEADLINE_NEVER, DeriveRequest, EffectMask, EnforcementMode,
     LabelSet, PrincipalKind, PrincipalRef, reference_derive_limits,
 };
+use fos_nucleus_region::elf_loader::{
+    AT_ENTRY, AT_NULL, AT_PAGESZ, AT_SYSINFO_EHDR, DEFAULT_PIE_LOAD_BIAS, ET_DYN, ET_EXEC,
+    ElfError, LoaderResourceLedger, PF_R, PF_W, PF_X, TargetIsa, TlsThreadRuntime,
+    build_initial_stack, build_minimal_elf64_image, load_static_elf64, release_staged_elf,
+    verify_vdso_elf64_image,
+};
 use fos_nucleus_region::evidence::{
     AUDIT_RECORD_BYTES, AuditKind, EffectClass, EvidenceError, EvidenceRuntime,
 };
@@ -41,6 +47,12 @@ use fos_nucleus_region::labels::{
     Integrity, LabelError, LabelPolicyEngine, SinkPolicy, TAINT_EXTERNAL_TEXT, TAINT_NONE,
     TAINT_PII,
 };
+use fos_nucleus_region::net_proto::{
+    ARP_LEN, ArpPacket, ETHERTYPE_IPV4, EthHeader, FlowOwner, IpFamily, NeighborTable, NetError,
+    PROTO_TCP, PROTO_UDP, PacketPool, ReassemblyTable, TcpEndpoint, TcpState, decode_tcp_ipv4,
+    decode_udp_ipv4, deliver_icmp_to_matching_flow, encode_arp, encode_eth, encode_icmp_error,
+    encode_ipv4, encode_tcp_ipv4, encode_udp_ipv4,
+};
 use fos_nucleus_region::page_cache::{
     CACHE_PAGE_BYTES, CacheError, FaultAction, FrameLifecycle, PageCacheRuntime, VmoKind,
     WaiterState, WritebackOutcome,
@@ -53,10 +65,18 @@ use fos_nucleus_region::ring::{
     CompletionRing, CqeStatus, DelegatedCxSlot, OpId, PollingBinding, RegBufState, RingError,
     RingPageLayout, SQE_FLAG_EXPLICIT_CX, SQE_FLAG_LINK, Sqe, SqeOp, ring_distance, ring_slot,
 };
+use fos_nucleus_region::vfs::{NodeKind, PosixCred, ProbeState, VfsError, VfsRuntime};
 use fos_nucleus_region::virtqueue_guard::{
     DmaDirection, GuardDescRequest, GuardError, MAX_GPU_SG_PAGES, MsixWindow, TransportMode,
     VIRTIO_F_ACCESS_PLATFORM, VIRTIO_F_RING_INDIRECT_DESC, VIRTIO_F_RING_PACKED, VIRTIO_F_VERSION_1,
     VirtioDeviceClass, VirtqueueGuard,
+};
+use fos_nucleus_region::warden::{
+    ApprovalGrant, DecisionContext, DecisionOutcome, DecisionReason, EffectClass as WardenEffectClass,
+    EffectCommitment, EffectFamily, EffectIdentity, EffectProposal, ExecutionProvenance,
+    HostedPolicyAdapter, IndependentReceiver, MediationPosture, ReceiptOutcome, RepoRefScope,
+    ResolvedTarget, RetryResolution, StandingGrant, WardenEngine, WardenError,
+    compute_identity_hash, pure_decide,
 };
 use fos_nucleus_region::zone::{
     ChildZoneSpec, ZoneCapGrant, ZoneError, ZoneEventKind, ZoneId, ZoneManager, ZoneRole,
@@ -4663,6 +4683,1598 @@ fn cmd_nuc09(case_id: &str) -> Result<(), String> {
     }
 }
 
+fn mk_warden_proposal(
+    family: EffectFamily,
+    class: WardenEffectClass,
+    session_id: u64,
+    target: ResolvedTarget,
+    op_key_byte: u8,
+    has_compensation: bool,
+    deadline_ns: u64,
+) -> EffectProposal {
+    EffectProposal {
+        identity: EffectIdentity {
+            family,
+            class,
+            session_principal: 42,
+            session_id,
+            zone_id: 7,
+            execution: ExecutionProvenance {
+                principal_generation: 3,
+                manifest_digest: [0xAB; 32],
+                execution_generation: 1,
+                full_coverage: true,
+            },
+            target,
+            commitment: EffectCommitment::FrozenEffect {
+                payload_digest: [0xCD; 32],
+                payload_size: 256,
+            },
+            broker_id: 9,
+            contract_version: 1,
+        },
+        context: DecisionContext {
+            region_id: 1,
+            trace_id: 100,
+            effective_label_conf: 0x01,
+            effective_label_taint: 0,
+            qty_bytes: 256,
+            qty_calls: 1,
+            qty_cost: 5,
+            operation_key: [op_key_byte; 32],
+            has_compensation,
+            deadline_ns,
+            policy_epoch: 11,
+            decision_snapshot_seq: 1,
+        },
+    }
+}
+
+fn cmd_sec03(case_id: &str) -> Result<(), String> {
+    let mut alloc = AllocBudget::unlimited();
+    match case_id {
+        "fos-5uid-changed-inode-behind-unchanged-path-invalidates-review" => {
+            let prop_a = mk_warden_proposal(
+                EffectFamily::FsPromote,
+                WardenEffectClass::R3,
+                100,
+                ResolvedTarget::FsInode {
+                    mount_id: 1,
+                    inode_id: 500,
+                    inode_gen: 1,
+                    display_path_hash: 0x5555_AAAA,
+                },
+                1,
+                false,
+                10_000,
+            );
+            // Unchanged display_path_hash, DIFFERENT resolved inode_id (501 vs 500)!
+            let prop_b = mk_warden_proposal(
+                EffectFamily::FsPromote,
+                WardenEffectClass::R3,
+                100,
+                ResolvedTarget::FsInode {
+                    mount_id: 1,
+                    inode_id: 501,
+                    inode_gen: 1,
+                    display_path_hash: 0x5555_AAAA,
+                },
+                2,
+                false,
+                10_000,
+            );
+            let h_a = compute_identity_hash(&prop_a.identity);
+            let h_b = compute_identity_hash(&prop_b.identity);
+            if h_a == h_b {
+                return Err("changed inode produced identical identity_hash".into());
+            }
+            let mut eng = WardenEngine::new(11, 3, MediationPosture::HostedBrokeredEffects);
+            let recv = IndependentReceiver::new();
+            // Approve ONLY prop_a (inode 500)!
+            eng.register_approval_grant(
+                ApprovalGrant {
+                    grant_id: 1,
+                    approval_id: 700,
+                    identity_hash: h_a,
+                    session_principal: 42,
+                    session_id: 100,
+                    zone_id: 7,
+                    broker_id: 9,
+                    policy_epoch: 11,
+                    principal_generation: 3,
+                    execution_generation: 1,
+                    max_uses: 1,
+                    uses_remaining: 1,
+                    max_bytes: 1024,
+                    bytes_remaining: 1024,
+                    max_cost: 100,
+                    cost_remaining: 100,
+                    expires_ns: 20_000,
+                    human_signed_display_verified: true,
+                    revoked: false,
+                },
+                &mut alloc,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            // Presenting prop_b (inode 501 behind unchanged path) MUST invalidate prior review!
+            if eng.reserve_permit_and_intent(&prop_b, 500, &mut alloc)
+                != Err(WardenError::IdentityHashMismatch)
+                || !recv.dispatches().is_empty()
+                || !eng.permits().is_empty()
+            {
+                return Err("changed inode behind unchanged path was not rejected".into());
+            }
+            eng.verify_invariants(&recv).map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-5uid\",\"case\":\"{case_id}\",\"distinct_identity_hash\":true,\"prior_review_invalidated\":true,\"receiver_dispatches\":0}}"
+            );
+            Ok(())
+        }
+        "fos-1jj0-sibling-session-staging-scope-and-admin-standing-refused" => {
+            let mut eng = WardenEngine::new(11, 3, MediationPosture::HostedBrokeredEffects);
+            let recv = IndependentReceiver::new();
+
+            // 1. Constitutional ban (`FOS-INV-39`): `control.admin` standing grant MUST be refused!
+            let admin_standing = StandingGrant {
+                grant_id: 99,
+                family: EffectFamily::ControlAdmin,
+                broker_id: 9,
+                session_principal: 42,
+                session_id: 100,
+                zone_id: 7,
+                repo_scope_filter: None,
+                max_conf: 0xFF,
+                forbidden_taint: 0,
+                policy_epoch: 11,
+                principal_generation: 3,
+                requires_full_coverage: true,
+                max_uses: 10,
+                uses_remaining: 10,
+                max_bytes: 4096,
+                bytes_remaining: 4096,
+                max_cost: 100,
+                cost_remaining: 100,
+                expires_ns: 20_000,
+                revoked: false,
+            };
+            if eng.register_standing_grant(admin_standing, &mut alloc)
+                != Err(WardenError::ControlAdminStandingForbidden)
+            {
+                return Err("control.admin standing grant was not forbidden".into());
+            }
+
+            // 2. Approved grant for session 100 reused under sibling session 200 with identical proposal!
+            let prop_s100 = mk_warden_proposal(
+                EffectFamily::RepoPublish,
+                WardenEffectClass::R3,
+                100,
+                ResolvedTarget::RepoRef {
+                    repo_id: 1,
+                    ref_scope: RepoRefScope::MainBranch,
+                    ref_name_hash: 0x1111,
+                    expected_old_oid: 1,
+                    target_new_oid: 2,
+                },
+                10,
+                false,
+                10_000,
+            );
+            let mut prop_s200 = prop_s100;
+            prop_s200.identity.session_id = 200;
+            // Register approval bound to prop_s200's identity hash BUT owned by session 100
+            // (or test identical target under sibling session: identity_hash binds session_id, AND
+            // even if an attacker replays an approval grant whose identity_hash matches, session_id mismatch rejects!)
+            let h_s200 = compute_identity_hash(&prop_s200.identity);
+            eng.register_approval_grant(
+                ApprovalGrant {
+                    grant_id: 10,
+                    approval_id: 710,
+                    identity_hash: h_s200,
+                    session_principal: 42,
+                    session_id: 100, // approved for session 100 ONLY!
+                    zone_id: 7,
+                    broker_id: 9,
+                    policy_epoch: 11,
+                    principal_generation: 3,
+                    execution_generation: 1,
+                    max_uses: 1,
+                    uses_remaining: 1,
+                    max_bytes: 1024,
+                    bytes_remaining: 1024,
+                    max_cost: 100,
+                    cost_remaining: 100,
+                    expires_ns: 20_000,
+                    human_signed_display_verified: true,
+                    revoked: false,
+                },
+                &mut alloc,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            if eng.reserve_permit_and_intent(&prop_s200, 500, &mut alloc)
+                != Err(WardenError::SessionMismatch)
+            {
+                return Err("sibling session grant reuse was not rejected before permit creation".into());
+            }
+
+            // 3. Staging-only standing grant MUST refuse a main-branch request before any effect escapes!
+            eng.register_standing_grant(
+                StandingGrant {
+                    grant_id: 11,
+                    family: EffectFamily::RepoPublish,
+                    broker_id: 9,
+                    session_principal: 42,
+                    session_id: 300,
+                    zone_id: 7,
+                    repo_scope_filter: Some(RepoRefScope::Staging),
+                    max_conf: 0x0F,
+                    forbidden_taint: 0xFF,
+                    policy_epoch: 11,
+                    principal_generation: 3,
+                    requires_full_coverage: true,
+                    max_uses: 5,
+                    uses_remaining: 5,
+                    max_bytes: 4096,
+                    bytes_remaining: 4096,
+                    max_cost: 100,
+                    cost_remaining: 100,
+                    expires_ns: 20_000,
+                    revoked: false,
+                },
+                &mut alloc,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            let main_req = mk_warden_proposal(
+                EffectFamily::RepoPublish,
+                WardenEffectClass::R2,
+                300,
+                ResolvedTarget::RepoRef {
+                    repo_id: 1,
+                    ref_scope: RepoRefScope::MainBranch,
+                    ref_name_hash: 0x2222,
+                    expected_old_oid: 1,
+                    target_new_oid: 2,
+                },
+                11,
+                true,
+                10_000,
+            );
+            if eng.reserve_permit_and_intent(&main_req, 500, &mut alloc)
+                != Err(WardenError::ScopeSubstitutionDenied)
+                || !eng.permits().is_empty()
+            {
+                return Err("staging-only grant allowed main-branch request or minted permit".into());
+            }
+            eng.verify_invariants(&recv).map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-1jj0\",\"case\":\"{case_id}\",\"sibling_session_rejected\":true,\"staging_refused_main\":true,\"control_admin_standing_banned\":true,\"permits_created_on_denied\":0}}"
+            );
+            Ok(())
+        }
+        "fos-vnws-withheld-witness-sync-zero-external-releases-to-deadline" => {
+            let mut eng = WardenEngine::new(11, 3, MediationPosture::HostedBrokeredEffects);
+            let mut recv = IndependentReceiver::new();
+            eng.register_standing_grant(
+                StandingGrant {
+                    grant_id: 20,
+                    family: EffectFamily::RepoPublish,
+                    broker_id: 9,
+                    session_principal: 42,
+                    session_id: 100,
+                    zone_id: 7,
+                    repo_scope_filter: Some(RepoRefScope::Staging),
+                    max_conf: 0x0F,
+                    forbidden_taint: 0xFF,
+                    policy_epoch: 11,
+                    principal_generation: 3,
+                    requires_full_coverage: true,
+                    max_uses: 2,
+                    uses_remaining: 2,
+                    max_bytes: 4096,
+                    bytes_remaining: 4096,
+                    max_cost: 100,
+                    cost_remaining: 100,
+                    expires_ns: 5_000,
+                    revoked: false,
+                },
+                &mut alloc,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            let staging_req = mk_warden_proposal(
+                EffectFamily::RepoPublish,
+                WardenEffectClass::R2,
+                100,
+                ResolvedTarget::RepoRef {
+                    repo_id: 1,
+                    ref_scope: RepoRefScope::Staging,
+                    ref_name_hash: 0x3333,
+                    expected_old_oid: 1,
+                    target_new_oid: 2,
+                },
+                20,
+                true,
+                5_000,
+            );
+            let RetryResolution::FreshReservation { permit_id, .. } = eng
+                .reserve_permit_and_intent(&staging_req, 1_000, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?
+            else {
+                return Err("expected fresh reservation".into());
+            };
+            // Withhold covering Witness Sync -> dispatch MUST fail with IntentNotDurable right up to deadline!
+            let r_mid = eng.broker_dispatch(permit_id, 9, 3_000, false, 9_000, &mut recv, &mut alloc);
+            // Advance past deadline (5_001 > 5_000) -> expires UNSPENT with ZERO external releases!
+            let r_exp = eng.broker_dispatch(permit_id, 9, 5_001, false, 9_000, &mut recv, &mut alloc);
+            if r_mid != Err(WardenError::IntentNotDurable)
+                || r_exp != Err(WardenError::PermitExpiredOrRevoked)
+                || !recv.dispatches().is_empty()
+            {
+                return Err(format!("withheld Witness Sync leaked dispatch: mid={r_mid:?} exp={r_exp:?}"));
+            }
+            eng.verify_invariants(&recv).map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-vnws\",\"case\":\"{case_id}\",\"intent_withheld_refused\":true,\"expired_unspent\":true,\"receiver_dispatches\":0}}"
+            );
+            Ok(())
+        }
+        "fos-bzti-lost-reply-unknown-and-conflicting-retry-rejected" => {
+            let mut eng = WardenEngine::new(11, 3, MediationPosture::HostedBrokeredEffects);
+            let mut recv = IndependentReceiver::new();
+            eng.register_standing_grant(
+                StandingGrant {
+                    grant_id: 30,
+                    family: EffectFamily::RepoPublish,
+                    broker_id: 9,
+                    session_principal: 42,
+                    session_id: 100,
+                    zone_id: 7,
+                    repo_scope_filter: Some(RepoRefScope::Staging),
+                    max_conf: 0x0F,
+                    forbidden_taint: 0xFF,
+                    policy_epoch: 11,
+                    principal_generation: 3,
+                    requires_full_coverage: true,
+                    max_uses: 5,
+                    uses_remaining: 5,
+                    max_bytes: 4096,
+                    bytes_remaining: 4096,
+                    max_cost: 100,
+                    cost_remaining: 100,
+                    expires_ns: 20_000,
+                    revoked: false,
+                },
+                &mut alloc,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            let orig = mk_warden_proposal(
+                EffectFamily::RepoPublish,
+                WardenEffectClass::R2,
+                100,
+                ResolvedTarget::RepoRef {
+                    repo_id: 1,
+                    ref_scope: RepoRefScope::Staging,
+                    ref_name_hash: 0x4444,
+                    expected_old_oid: 10,
+                    target_new_oid: 11,
+                },
+                30,
+                true,
+                10_000,
+            );
+            let RetryResolution::FreshReservation { permit_id, intent_id } = eng
+                .reserve_permit_and_intent(&orig, 1_000, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?
+            else {
+                return Err("expected fresh reservation".into());
+            };
+            eng.witness_sync_intent(intent_id)
+                .map_err(|e| format!("{e:?}"))?;
+            // Simulate lost reply after external dispatch -> records Unknown receipt!
+            let rec = eng
+                .broker_dispatch(permit_id, 9, 1_100, true, 5_000, &mut recv, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if rec.outcome != ReceiptOutcome::Unknown {
+                return Err("expected Unknown outcome on lost reply".into());
+            }
+            // Retry with SAME operation_key AND IDENTICAL arguments -> returns ExistingIntent(Unknown),
+            // spending AT MOST ONCE (no second permit, no second dispatch)!
+            let same_retry = eng
+                .reserve_permit_and_intent(&orig, 1_200, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if same_retry
+                != (RetryResolution::ExistingIntent {
+                    intent_id,
+                    receipt: Some(ReceiptOutcome::Unknown),
+                })
+            {
+                return Err(format!("identical retry did not return ExistingIntent(Unknown): {same_retry:?}"));
+            }
+            // Retry with SAME operation_key BUT CONFLICTING arguments (different target_new_oid) -> REJECTED!
+            let mut conflicting = orig;
+            conflicting.identity.target = ResolvedTarget::RepoRef {
+                repo_id: 1,
+                ref_scope: RepoRefScope::Staging,
+                ref_name_hash: 0x4444,
+                expected_old_oid: 10,
+                target_new_oid: 99,
+            };
+            if eng.reserve_permit_and_intent(&conflicting, 1_300, &mut alloc)
+                != Err(WardenError::ConflictingRetry)
+                || eng.permits().len() != 1
+                || recv.dispatches().len() != 1
+            {
+                return Err("conflicting retry was not rejected or leaked second dispatch".into());
+            }
+            eng.verify_invariants(&recv).map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-bzti\",\"case\":\"{case_id}\",\"unknown_preserved\":true,\"conflicting_retry_rejected\":true,\"identical_retry_spent_once\":true,\"receiver_dispatches\":1}}"
+            );
+            Ok(())
+        }
+        "fos-vtzj-denied-proposal-replay-bit-identical-no-sampling-leak" => {
+            let mut eng = WardenEngine::new(11, 3, MediationPosture::HostedBrokeredEffects);
+            let denied_prop = mk_warden_proposal(
+                EffectFamily::RepoPublish,
+                WardenEffectClass::R3,
+                100,
+                ResolvedTarget::RepoRef {
+                    repo_id: 1,
+                    ref_scope: RepoRefScope::MainBranch,
+                    ref_name_hash: 0x5555,
+                    expected_old_oid: 1,
+                    target_new_oid: 2,
+                },
+                40,
+                false,
+                10_000,
+            );
+            let snap = eng.capture_snapshot(&mut alloc).map_err(|e| format!("{e:?}"))?;
+            let sampling_before = eng.sampling_counter();
+            // `simulate` MUST NOT mutate sampling counter or leak sampling outcome!
+            let sim_a = eng.simulate(&denied_prop, 1_000);
+            let sim_b = eng.simulate(&denied_prop, 1_000);
+            let sampling_after_sim = eng.sampling_counter();
+            // Live evaluate records decision (no permit/dispatch ID needed for replay!).
+            let live_rec = eng
+                .evaluate(&denied_prop, 1_000, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            // Pure replay from recorded snapshot WITHOUT any permit/intent/dispatch metadata!
+            let replayed = pure_decide(&snap, &denied_prop, 1_000);
+            if sim_a != sim_b
+                || sampling_after_sim != sampling_before
+                || live_rec.pure != replayed
+                || replayed.outcome != DecisionOutcome::Deny
+                || replayed.reason != DecisionReason::DeniedUnmatchedR2R3
+                || !eng.permits().is_empty()
+            {
+                return Err("decision replay diverged or simulate mutated sampling state".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-vtzj\",\"case\":\"{case_id}\",\"bit_identical_replay\":true,\"sampling_unchanged\":true,\"no_dispatch_id_needed\":true}}"
+            );
+            Ok(())
+        }
+        "fos-pcbw-stopped-hosted-adapter-zero-dispatches-hosted-posture" => {
+            let mut adapter = HostedPolicyAdapter::new(
+                11,
+                3,
+                MediationPosture::HostedBrokeredEffects,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            adapter
+                .engine
+                .register_standing_grant(
+                    StandingGrant {
+                        grant_id: 50,
+                        family: EffectFamily::RepoPublish,
+                        broker_id: 9,
+                        session_principal: 42,
+                        session_id: 100,
+                        zone_id: 7,
+                        repo_scope_filter: Some(RepoRefScope::Staging),
+                        max_conf: 0x0F,
+                        forbidden_taint: 0xFF,
+                        policy_epoch: 11,
+                        principal_generation: 3,
+                        requires_full_coverage: true,
+                        max_uses: 5,
+                        uses_remaining: 5,
+                        max_bytes: 4096,
+                        bytes_remaining: 4096,
+                        max_cost: 100,
+                        cost_remaining: 100,
+                        expires_ns: 20_000,
+                        revoked: false,
+                    },
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let allowed_req = mk_warden_proposal(
+                EffectFamily::RepoPublish,
+                WardenEffectClass::R2,
+                100,
+                ResolvedTarget::RepoRef {
+                    repo_id: 1,
+                    ref_scope: RepoRefScope::Staging,
+                    ref_name_hash: 0x6666,
+                    expected_old_oid: 1,
+                    target_new_oid: 2,
+                },
+                50,
+                true,
+                10_000,
+            );
+            // 1. Control: live hosted adapter allows matching staging proposal -> 1 dispatch at receiver!
+            let mut recv_live = IndependentReceiver::new();
+            let rec = adapter
+                .authorize_and_dispatch(&allowed_req, 1_000, true, &mut recv_live, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if rec.outcome != ReceiptOutcome::Confirmed
+                || recv_live.dispatches().len() != 1
+                || !adapter.posture().is_hosted()
+            {
+                return Err("live hosted adapter control failed".into());
+            }
+
+            // 2. Stop hosted policy adapter BEFORE authorization -> MUST fail closed with ZERO dispatches!
+            adapter.stop();
+            let mut recv_stopped = IndependentReceiver::new();
+            let req_after_stop = mk_warden_proposal(
+                EffectFamily::RepoPublish,
+                WardenEffectClass::R2,
+                100,
+                ResolvedTarget::RepoRef {
+                    repo_id: 1,
+                    ref_scope: RepoRefScope::Staging,
+                    ref_name_hash: 0x6666,
+                    expected_old_oid: 2,
+                    target_new_oid: 3,
+                },
+                51,
+                true,
+                10_000,
+            );
+            if adapter.authorize_and_dispatch(&req_after_stop, 1_100, true, &mut recv_stopped, &mut alloc)
+                != Err(WardenError::PolicyAdapterUnavailable)
+                || !recv_stopped.dispatches().is_empty()
+                || !adapter.posture().is_hosted()
+            {
+                return Err("stopped hosted adapter leaked dispatch or claimed non-Hosted posture".into());
+            }
+            adapter
+                .engine
+                .verify_invariants(&recv_live)
+                .map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-pcbw\",\"case\":\"{case_id}\",\"stopped_failed_closed\":true,\"stopped_receiver_dispatches\":0,\"allowed_control_dispatches\":1,\"posture_is_hosted\":true}}"
+            );
+            Ok(())
+        }
+        other => Err(format!("unknown sec03 case `{other}`")),
+    }
+}
+
+fn cmd_sto03(case_id: &str) -> Result<(), String> {
+    let mut alloc = AllocBudget::unlimited();
+    let rw = Rights::READ.union(Rights::WRITE);
+    match case_id {
+        "fos-9koh-equal-inodes-across-zones-and-recycled-generation" => {
+            let mut vfs = VfsRuntime::new();
+            let r1 = vfs.mount_zone_root(1, 10, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let r2 = vfs.mount_zone_root(2, 20, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            // Mount EQUAL inode number (42) in BOTH zones!
+            let k1 = vfs
+                .create_entry(r1, "cfg", 42, NodeKind::File, None, 0, 0, 0o644, 0, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let k2 = vfs
+                .create_entry(r2, "cfg", 42, NodeKind::File, None, 0, 0, 0o644, 0, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if k1 == k2 {
+                return Err("equal inode numbers across two zones produced identical NodeKey".into());
+            }
+            let h1_old = vfs
+                .open_node(1, 10, k1, rw, 0, None, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            // Cross-zone open using k1 from zone 20 MUST fail!
+            if vfs.open_node(2, 20, k1, Rights::READ, 0, None, &mut alloc)
+                != Err(VfsError::StaleMountGeneration)
+            {
+                return Err("cross-zone node open was not rejected".into());
+            }
+            // Unlink & recycle inode 42 on mount 1 -> bumps inode_gen (1 -> 2)!
+            vfs.unlink(r1, "cfg").map_err(|e| format!("{e:?}"))?;
+            let k1_recycled = vfs
+                .create_entry(r1, "cfg", 42, NodeKind::File, None, 0, 0, 0o644, 0, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if k1_recycled.inode_gen <= k1.inode_gen
+                || vfs.write_file(h1_old, 0, b"stale") != Err(VfsError::StaleHandle)
+            {
+                return Err("recycled inode generation did not invalidate old handle".into());
+            }
+            // Zone 2's handle to inode 42 remains 100% unaffected!
+            let h2 = vfs
+                .open_node(2, 20, k2, rw, 0, None, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            vfs.write_file(h2, 0, b"zone2-ok")
+                .map_err(|e| format!("{e:?}"))?;
+            vfs.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-9koh\",\"case\":\"{case_id}\",\"mounts_isolated\":true,\"recycled_handle_rejected\":true}}"
+            );
+            Ok(())
+        }
+        "fos-qlbo-nested-symlink-escape-refused-before-outside-node" => {
+            let mut vfs = VfsRuntime::new();
+            let root = vfs.mount_zone_root(1, 1, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let _secret_outside = vfs
+                .create_entry(root, "secret", 2, NodeKind::File, None, 0, 0, 0o600, 0, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let jail = vfs
+                .create_entry(root, "jail", 3, NodeKind::Directory, None, 0, 0, 0o755, 0, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let sub = vfs
+                .create_entry(jail, "sub", 4, NodeKind::Directory, None, 0, 0, 0o755, 0, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let ok_file = vfs
+                .create_entry(jail, "ok.txt", 5, NodeKind::File, None, 0, 0, 0o644, 0, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            // Nested symlink chain: sub/step1 -> ../step2, jail/step2 -> ../secret (climbs ABOVE jail!)
+            let _ = vfs
+                .create_entry(sub, "step1", 6, NodeKind::Symlink, Some("../step2"), 0, 0, 0o777, 0, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let _ = vfs
+                .create_entry(jail, "step2", 7, NodeKind::Symlink, Some("../secret"), 0, 0, 0o777, 0, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let _ = vfs
+                .create_entry(sub, "goodlink", 8, NodeKind::Symlink, Some("../ok.txt"), 0, 0, 0o777, 0, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+
+            let jail_cap = vfs
+                .open_node(1, 1, jail, Rights::READ, 0, None, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            // Valid in-subtree symlink resolves cleanly!
+            if vfs.resolve_beneath(jail_cap, "sub/goodlink") != Ok(ok_file) {
+                return Err("valid in-subtree symlink failed".into());
+            }
+            // Escaping nested symlink AND direct `..` AND absolute `/` MUST refuse with 0 outside lookups!
+            if vfs.resolve_beneath(jail_cap, "sub/step1") != Err(VfsError::SymlinkEscapeRefused)
+                || vfs.resolve_beneath(jail_cap, "../secret") != Err(VfsError::EscapeAboveCapability)
+                || vfs.resolve_beneath(jail_cap, "/secret") != Err(VfsError::EscapeAboveCapability)
+                || vfs.outside_nodes_consulted() != 0
+            {
+                return Err("beneath-only escape check failed".into());
+            }
+            vfs.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-qlbo\",\"case\":\"{case_id}\",\"escape_refused\":true,\"outside_nodes_consulted\":0}}"
+            );
+            Ok(())
+        }
+        "fos-izui-negative-cache-create-and-rename-over-hit-coherent" => {
+            let mut vfs = VfsRuntime::new();
+            let root = vfs.mount_zone_root(1, 1, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            // 1. Unknown server reply MUST NOT be cached as negative absence!
+            if vfs.lookup_cached(root, "alpha", true, &mut alloc) != Ok(ProbeState::Unknown) {
+                return Err("expected Unknown probe state".into());
+            }
+            // 2. Cache a proven negative miss for "alpha"!
+            if vfs.lookup_cached(root, "alpha", false, &mut alloc) != Ok(ProbeState::ProvenAbsent) {
+                return Err("expected ProvenAbsent for missing alpha".into());
+            }
+            // 3. Create "alpha" -> lookup MUST observe new node (negative cache invalidated)!
+            let k_alpha = vfs
+                .create_entry(root, "alpha", 10, NodeKind::File, None, 0, 0, 0o644, 0, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if vfs.lookup_cached(root, "alpha", false, &mut alloc) != Ok(ProbeState::Present(k_alpha))
+            {
+                return Err("created alpha remained hidden behind negative cache".into());
+            }
+            // 4. Create & cache positive hit "beta", then rename "alpha" OVER "beta"!
+            let k_beta = vfs
+                .create_entry(root, "beta", 11, NodeKind::File, None, 0, 0, 0o644, 0, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if vfs.lookup_cached(root, "beta", false, &mut alloc) != Ok(ProbeState::Present(k_beta))
+            {
+                return Err("cached beta hit mismatch".into());
+            }
+            vfs.rename(root, "alpha", root, "beta")
+                .map_err(|e| format!("{e:?}"))?;
+            // After rename: "alpha" is ProvenAbsent, "beta" resolves to k_alpha!
+            if vfs.lookup_cached(root, "alpha", false, &mut alloc) != Ok(ProbeState::ProvenAbsent)
+                || vfs.lookup_cached(root, "beta", false, &mut alloc)
+                    != Ok(ProbeState::Present(k_alpha))
+            {
+                return Err("name cache diverged from published namespace after rename over hit".into());
+            }
+            vfs.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-izui\",\"case\":\"{case_id}\",\"miss_cached\":true,\"create_visible\":true,\"rename_over_hit_coherent\":true}}"
+            );
+            Ok(())
+        }
+        "fos-qz49-paused-lookup-retries-on-rename-sequence-change" => {
+            let mut vfs = VfsRuntime::new();
+            let root = vfs.mount_zone_root(1, 1, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let k_orig = vfs
+                .create_entry(root, "target", 20, NodeKind::File, None, 0, 0, 0o644, 0, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let root_h = vfs
+                .open_node(1, 1, root, Rights::READ, 0, None, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+
+            // Pause lookup between reading name and validating rename_seq, then unlink concurrently!
+            let paused = vfs
+                .begin_seqlock_lookup(root_h, "target")
+                .map_err(|e| format!("{e:?}"))?;
+            if paused.candidate != Some(k_orig) {
+                return Err("paused lookup missed initial binding".into());
+            }
+            vfs.unlink(root, "target").map_err(|e| format!("{e:?}"))?;
+            let final_res = vfs
+                .finish_seqlock_lookup(paused)
+                .map_err(|e| format!("{e:?}"))?;
+            if final_res.is_some() || vfs.seqlock_retries() < 1 {
+                return Err("paused lookup returned stale unlinked binding instead of retrying".into());
+            }
+            vfs.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-qz49\",\"case\":\"{case_id}\",\"seqlock_retries\":{},\"coherent_after_retry\":true}}",
+                vfs.seqlock_retries()
+            );
+            Ok(())
+        }
+        "fos-7q3l-unrelated-close-posix-vs-ofd-lock-matrix" => {
+            let mut vfs = VfsRuntime::new();
+            let root = vfs.mount_zone_root(1, 1, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let file = vfs
+                .create_entry(root, "db.lock", 30, NodeKind::File, None, 0, 0, 0o644, 0, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            // PID 100 opens 3 descriptors to the SAME file: fd_posix, fd_ofd (+ dup!), and fd_unrelated!
+            let fd_posix = vfs
+                .open_node(100, 1, file, rw, 0, None, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let fd_ofd = vfs
+                .open_node(100, 1, file, rw, 0, None, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let fd_ofd_dup = vfs.dup_handle(fd_ofd, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let fd_unrelated = vfs
+                .open_node(100, 1, file, Rights::READ, 0, None, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+
+            let posix_lk = vfs
+                .acquire_lock(fd_posix, false, false, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let ofd_lk = vfs
+                .acquire_lock(fd_ofd, true, false, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+
+            // Close UNRELATED descriptor `fd_unrelated`:
+            // - Traditional POSIX process lock MUST release immediately!
+            // - Open-File-Description (OFD) lock MUST remain active!
+            vfs.close_handle(fd_unrelated).map_err(|e| format!("{e:?}"))?;
+            if vfs.is_lock_active(posix_lk) || !vfs.is_lock_active(ofd_lk) {
+                return Err("unrelated close violated POSIX vs OFD lock matrix".into());
+            }
+            // Close original `fd_ofd` while `fd_ofd_dup` remains open -> OFD lock MUST STILL persist!
+            vfs.close_handle(fd_ofd).map_err(|e| format!("{e:?}"))?;
+            if !vfs.is_lock_active(ofd_lk) {
+                return Err("OFD lock dropped before last duplicate closed".into());
+            }
+            // Close FINAL duplicate `fd_ofd_dup` -> OFD lock MUST release cleanly!
+            vfs.close_handle(fd_ofd_dup).map_err(|e| format!("{e:?}"))?;
+            if vfs.is_lock_active(ofd_lk) {
+                return Err("OFD lock remained active after final duplicate closed".into());
+            }
+            vfs.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-7q3l\",\"case\":\"{case_id}\",\"posix_released_on_unrelated_close\":true,\"ofd_retained_across_dup\":true,\"ofd_released_on_last_close\":true}}"
+            );
+            Ok(())
+        }
+        "fos-94bn-truncate-invalidates-mapped-peer-tail" => {
+            let mut vfs = VfsRuntime::new();
+            let root = vfs.mount_zone_root(1, 1, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let file = vfs
+                .create_entry(root, "data.bin", 40, NodeKind::File, None, 0, 0, 0o644, 0, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let h_writer = vfs
+                .open_node(1, 1, file, rw, 0, None, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let h_peer = vfs
+                .open_node(2, 1, file, Rights::READ, 0, None, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            vfs.write_file(h_writer, 0, &[0x5A; 128])
+                .map_err(|e| format!("{e:?}"))?;
+            // Peer maps tail [64..128) and verifies initial read!
+            let tail_map = vfs
+                .map_tail(h_peer, 64, 64, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let mut buf = [0u8; 64];
+            if vfs.read_mapped_tail(tail_map, &mut buf) != Ok(64) || buf[0] != 0x5A {
+                return Err("initial mapped tail read failed".into());
+            }
+            // Truncate file to 32 bytes via h_writer -> peer's mapped tail MUST invalidate!
+            vfs.truncate_file(h_writer, 32)
+                .map_err(|e| format!("{e:?}"))?;
+            if vfs.read_mapped_tail(tail_map, &mut buf) != Err(VfsError::TruncatedTailInvalidated) {
+                return Err("peer read stale tail bytes after truncation".into());
+            }
+            vfs.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-94bn\",\"case\":\"{case_id}\",\"tail_invalidated\":true,\"stale_tail_blocked\":true}}"
+            );
+            Ok(())
+        }
+        "fos-fr1d-server-kill-invalidates-leases-rejects-stale-remount" => {
+            let mut vfs = VfsRuntime::new();
+            let root = vfs.mount_zone_root(1, 1, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let file = vfs
+                .create_entry(root, "state", 50, NodeKind::File, None, 0, 0, 0o644, 0, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let lease = vfs
+                .grant_attribute_lease(file, 1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let _ = vfs.read_leased_attr(lease).map_err(|e| format!("{e:?}"))?;
+
+            // Kill server while lease is outstanding -> lease MUST invalidate immediately!
+            vfs.kill_fs_server(1).map_err(|e| format!("{e:?}"))?;
+            if vfs.read_leased_attr(lease) != Err(VfsError::LeaseInvalidated) {
+                return Err("attribute lease survived server kill".into());
+            }
+            // Remount after restart (mount_gen=2) -> stale-generation reply (mount_gen=1) MUST be rejected!
+            let (new_gen, new_root) = vfs
+                .remount_after_server_restart(1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let new_file = vfs
+                .create_entry(new_root, "state", 50, NodeKind::File, None, 0, 0, 0o644, 0, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if vfs.grant_attribute_lease(new_file, 1, &mut alloc)
+                != Err(VfsError::StaleMountGeneration)
+                || vfs.grant_attribute_lease(file, 2, &mut alloc)
+                    != Err(VfsError::StaleMountGeneration)
+            {
+                return Err("stale-generation lease reply was not rejected after remount".into());
+            }
+            let _ = vfs
+                .grant_attribute_lease(new_file, new_gen, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            // Also verify Linux-zone POSIX permission refusal (`0o600` owned by uid 0 denies uid 1000)
+            // and reserved `fos.*` xattr namespace denial!
+            let priv_f = vfs
+                .create_entry(new_root, "rootonly", 51, NodeKind::File, None, 0, 0, 0o600, 0, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if vfs.open_node(
+                5,
+                1,
+                priv_f,
+                Rights::READ,
+                0,
+                Some(PosixCred { uid: 1000, gid: 1000 }),
+                &mut alloc,
+            ) != Err(VfsError::PermissionDenied)
+            {
+                return Err("POSIX permission check failed on 0o600 file".into());
+            }
+            let h_sys = vfs
+                .open_node(1, 1, priv_f, rw, 0, None, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if vfs.set_xattr(h_sys, "fos.label", false) != Err(VfsError::ReservedNamespaceDenied) {
+                return Err("non-system caller mutated reserved fos.* xattr namespace".into());
+            }
+            vfs.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-fr1d\",\"case\":\"{case_id}\",\"lease_invalidated\":true,\"stale_reply_rejected\":true,\"remount_gen\":{new_gen}}}"
+            );
+            Ok(())
+        }
+        other => Err(format!("unknown sto03 case `{other}`")),
+    }
+}
+
+fn cmd_net01(case_id: &str) -> Result<(), String> {
+    let mut alloc = AllocBudget::unlimited();
+    let ip_a = [10, 0, 0, 1];
+    let ip_b = [10, 0, 0, 2];
+    match case_id {
+        "fos-2s1j-truncated-oversized-packet-bounded-slot-returned-once" => {
+            let mut pool = PacketPool::try_new(4, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            // 1. Valid Ethernet + IPv4 packet parses cleanly and returns slot once!
+            let mut ip_buf = [0u8; 64];
+            let ip_len = encode_ipv4(ip_a, ip_b, PROTO_UDP, 1, 0, false, b"hello", &mut ip_buf)
+                .map_err(|e| format!("{e:?}"))?;
+            let mut frame = [0u8; 128];
+            let frame_len = encode_eth(
+                EthHeader {
+                    dst: [0x02, 0, 0, 0, 0, 2],
+                    src: [0x02, 0, 0, 0, 0, 1],
+                    ethertype: ETHERTYPE_IPV4,
+                },
+                &ip_buf[..ip_len],
+                &mut frame,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            let h_ok = pool
+                .alloc_from_slice(&frame[..frame_len])
+                .map_err(|e| format!("{e:?}"))?;
+            let (_, _, plen) = pool
+                .parse_and_release_eth_ipv4(h_ok)
+                .map_err(|e| format!("{e:?}"))?;
+            if plen != 5 || pool.release(h_ok) != Err(NetError::DoubleReturn) {
+                return Err("valid packet parse or double-return check failed".into());
+            }
+
+            // 2. Truncated prefix (declared IPv4 total_len=25 exceeds owned slice!) -> refused, slot returned once!
+            let h_trunc = pool
+                .alloc_from_slice(&frame[..frame_len - 3])
+                .map_err(|e| format!("{e:?}"))?;
+            let trunc_res = pool.parse_and_release_eth_ipv4(h_trunc);
+
+            // 3. Oversized declared IPv4 total_len=400 inside 39-byte owned slice -> refused, slot returned once!
+            let mut over_ip = ip_buf;
+            over_ip[2..4].copy_from_slice(&400u16.to_be_bytes());
+            let mut over_frame = [0u8; 128];
+            let over_len = encode_eth(
+                EthHeader {
+                    dst: [0x02, 0, 0, 0, 0, 2],
+                    src: [0x02, 0, 0, 0, 0, 1],
+                    ethertype: ETHERTYPE_IPV4,
+                },
+                &over_ip[..ip_len],
+                &mut over_frame,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            let h_over = pool
+                .alloc_from_slice(&over_frame[..over_len])
+                .map_err(|e| format!("{e:?}"))?;
+            let over_res = pool.parse_and_release_eth_ipv4(h_over);
+
+            if trunc_res != Err(NetError::TruncatedPacket)
+                || over_res != Err(NetError::TruncatedPacket)
+                || pool.owned_count() != 0
+                || pool.free_count() != 4
+            {
+                return Err(format!("bounded parse or slot leak failed: t={trunc_res:?} o={over_res:?}"));
+            }
+            pool.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-2s1j\",\"case\":\"{case_id}\",\"truncated_refused\":true,\"oversized_refused\":true,\"slots_owned_after\":0}}"
+            );
+            Ok(())
+        }
+        "fos-ham0-truncated-arp-rejected-no-neighbor-no-release" => {
+            let mut tbl = NeighborTable::new();
+            let queued = tbl
+                .queue_for_ip(ip_b, 99, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if queued {
+                return Err("expected payload to queue before ARP".into());
+            }
+            let mut arp_buf = [0u8; ARP_LEN];
+            let _ = encode_arp(
+                ArpPacket {
+                    oper: 2,
+                    sha: [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF],
+                    spa: ip_b,
+                    tha: [0x02, 0, 0, 0, 0, 1],
+                    tpa: ip_a,
+                },
+                &mut arp_buf,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            // Truncate ARP reply inside address fields (20 < 28 bytes) -> MUST reject without installing or releasing!
+            if tbl.process_arp_frame(&arp_buf[..20], 100, &mut alloc) != Err(NetError::TruncatedArp)
+                || tbl.entry_count() != 0
+                || !tbl.released_payloads().is_empty()
+            {
+                return Err("truncated ARP installed neighbor or released queued payload".into());
+            }
+            // Control: full valid ARP reply installs neighbor and releases queued payload 99!
+            let rel = tbl
+                .process_arp_frame(&arp_buf, 110, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if rel != 1
+                || tbl.lookup(ip_b) != Some([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF])
+                || tbl.released_payloads() != [99]
+            {
+                return Err("valid ARP reply did not release queued payload".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-ham0\",\"case\":\"{case_id}\",\"truncated_arp_refused\":true,\"neighbors_after_bad\":0,\"valid_arp_released\":1}}"
+            );
+            Ok(())
+        }
+        "fos-pk5s-overlapping-v4-v6-fragments-rejected-charges-reconciled" => {
+            let mut r = ReassemblyTable::new(1024);
+            let v6_a = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+            let v6_b = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+            // IPv4: frag [0..16), then overlapping frag [8..24) -> REJECTED!
+            let _ = r
+                .insert_fragment(IpFamily::V4, &ip_a, &ip_b, 7, PROTO_UDP, 0, true, &[1; 16], 100, 500, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let v4_ov = r.insert_fragment(
+                IpFamily::V4, &ip_a, &ip_b, 7, PROTO_UDP, 8, false, &[2; 16], 110, 500, &mut alloc,
+            );
+            // IPv6: frag [0..24), then overlapping frag [16..32) -> REJECTED!
+            let _ = r
+                .insert_fragment(IpFamily::V6, &v6_a, &v6_b, 9, PROTO_UDP, 0, true, &[3; 24], 120, 500, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let v6_ov = r.insert_fragment(
+                IpFamily::V6, &v6_a, &v6_b, 9, PROTO_UDP, 16, false, &[4; 16], 130, 500, &mut alloc,
+            );
+            if v4_ov != Err(NetError::OverlappingFragment)
+                || v6_ov != Err(NetError::OverlappingFragment)
+                || r.budget_bytes_used() != 40
+            {
+                return Err("overlapping IPv4 or IPv6 fragments were not rejected".into());
+            }
+            // Expire both poisoned entries -> ALL reassembly charges reconcile to 0!
+            let expired = r.expire(700);
+            if expired != 2 || r.budget_bytes_used() != 0 || r.active_count() != 0 {
+                return Err("reassembly charges did not reconcile to zero on expiry".into());
+            }
+            r.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-pk5s\",\"case\":\"{case_id}\",\"v4_overlap_rejected\":true,\"v6_overlap_rejected\":true,\"budget_after_expiry\":0}}"
+            );
+            Ok(())
+        }
+        "fos-glut-icmp-quoted-flow-delivered-only-to-owner" => {
+            let mut flows = [
+                FlowOwner {
+                    flow_id: 1,
+                    route_id: 10,
+                    proto: PROTO_UDP,
+                    local_ip: ip_a,
+                    local_port: 4000,
+                    remote_ip: ip_b,
+                    remote_port: 80,
+                    icmp_errors_delivered: 0,
+                },
+                FlowOwner {
+                    flow_id: 2,
+                    route_id: 10,
+                    proto: PROTO_UDP,
+                    local_ip: ip_a,
+                    local_port: 5000,
+                    remote_ip: ip_b,
+                    remote_port: 443,
+                    icmp_errors_delivered: 0,
+                },
+            ];
+            // Build ICMP Dest Unreachable quoting ONLY flow 2 (5000 -> 443)!
+            let mut icmp_buf = [0u8; 64];
+            let ilen = encode_icmp_error(3, 3, PROTO_UDP, ip_a, ip_b, 5000, 443, &mut icmp_buf)
+                .map_err(|e| format!("{e:?}"))?;
+            // Wrong ingress route (99 != 10) MUST NOT deliver to either flow!
+            let wrong_route = deliver_icmp_to_matching_flow(&mut flows, 99, &icmp_buf[..ilen]);
+            // Matching route (10) delivers ONLY to flow 2 (flow 1 stays 0)!
+            let delivered_to = deliver_icmp_to_matching_flow(&mut flows, 10, &icmp_buf[..ilen])
+                .map_err(|e| format!("{e:?}"))?;
+            if wrong_route != Err(NetError::NoMatchingFlow)
+                || delivered_to != 2
+                || flows[0].icmp_errors_delivered != 0
+                || flows[1].icmp_errors_delivered != 1
+            {
+                return Err("ICMP error demux leaked to wrong flow or route".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-glut\",\"case\":\"{case_id}\",\"owner_errors\":1,\"other_flow_errors\":0,\"wrong_route_rejected\":true}}"
+            );
+            Ok(())
+        }
+        "fos-khii-corrupted-udp-dropped-next-boundary-intact" => {
+            let mut bad = [0u8; 64];
+            let bad_len = encode_udp_ipv4(ip_a, ip_b, 1234, 5678, b"MSG-ONE-CORRUPT", &mut bad)
+                .map_err(|e| format!("{e:?}"))?;
+            // Flip 1 bit inside UDP payload in transit!
+            bad[10] ^= 0x01;
+            let mut good = [0u8; 64];
+            let good_len = encode_udp_ipv4(ip_a, ip_b, 1234, 5678, b"MSG-TWO-INTACT", &mut good)
+                .map_err(|e| format!("{e:?}"))?;
+            let r_bad = decode_udp_ipv4(ip_a, ip_b, &bad[..bad_len]);
+            let (sp, dp, body) =
+                decode_udp_ipv4(ip_a, ip_b, &good[..good_len]).map_err(|e| format!("{e:?}"))?;
+            if r_bad != Err(NetError::BadChecksum)
+                || sp != 1234
+                || dp != 5678
+                || body != b"MSG-TWO-INTACT"
+            {
+                return Err("corrupted UDP was not dropped or next valid message damaged".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-khii\",\"case\":\"{case_id}\",\"corrupt_dropped\":true,\"next_valid_delivered\":true}}"
+            );
+            Ok(())
+        }
+        "fos-rfua-virtual-clock-rto-retransmit-and-identical-replay" => {
+            let run_once = |alloc: &mut AllocBudget| -> Result<(u32, usize, Vec<u64>), String> {
+                let mut cli = TcpEndpoint::new(0x5EED_1, ip_a, 10000, ip_b, 80, false);
+                let mut srv = TcpEndpoint::new(0x5EED_2, ip_b, 80, ip_a, 10000, true);
+                let syn = cli.connect(0, alloc).map_err(|e| format!("{e:?}"))?;
+                let synack = srv
+                    .on_segment(&syn, 10, alloc)
+                    .map_err(|e| format!("{e:?}"))?
+                    .ok_or("no synack")?;
+                let ack = cli
+                    .on_segment(&synack, 20, alloc)
+                    .map_err(|e| format!("{e:?}"))?
+                    .ok_or("no ack")?;
+                let _ = srv.on_segment(&ack, 30, alloc).map_err(|e| format!("{e:?}"))?;
+                // Send segment at t=50ms and DROP its ACK -> advance virtual clock across RTO (50+200=250ms)!
+                let seg1 = cli
+                    .send_data(b"UNACKED-RANGE", 50, alloc)
+                    .map_err(|e| format!("{e:?}"))?;
+                if cli.on_timer(249, alloc).map_err(|e| format!("{e:?}"))?.is_some() {
+                    return Err("RTO fired before deadline".into());
+                }
+                let retx1 = cli
+                    .on_timer(250, alloc)
+                    .map_err(|e| format!("{e:?}"))?
+                    .ok_or("RTO did not fire at 250ms")?;
+                let retx2 = cli
+                    .on_timer(650, alloc)
+                    .map_err(|e| format!("{e:?}"))?
+                    .ok_or("second backed-off RTO did not fire at 650ms")?;
+                if retx1.hdr.seq != seg1.hdr.seq
+                    || retx1.payload_slice() != b"UNACKED-RANGE"
+                    || retx2.hdr.seq != seg1.hdr.seq
+                {
+                    return Err("retransmitted byte range mismatch".into());
+                }
+                Ok((retx1.hdr.seq, retx1.len, cli.timer_history_ms().to_vec()))
+            };
+            let r1 = run_once(&mut alloc)?;
+            let r2 = run_once(&mut alloc)?;
+            if r1 != r2 || r1.2 != [250, 650] {
+                return Err(format!("RTO replay diverged: r1={r1:?} r2={r2:?}"));
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-rfua\",\"case\":\"{case_id}\",\"retransmit_matched_range\":true,\"identical_timer_history\":true}}"
+            );
+            Ok(())
+        }
+        "fos-5ep4-drop-reorder-duplicate-tcp-recovers-exact-stream" => {
+            let mut cli = TcpEndpoint::new(0x1111, ip_a, 20000, ip_b, 9000, false);
+            let mut srv = TcpEndpoint::new(0x2222, ip_b, 9000, ip_a, 20000, true);
+            let syn = cli.connect(0, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let synack = srv
+                .on_segment(&syn, 5, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?
+                .ok_or("synack")?;
+            let ack = cli
+                .on_segment(&synack, 10, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?
+                .ok_or("ack")?;
+            let _ = srv.on_segment(&ack, 15, &mut alloc).map_err(|e| format!("{e:?}"))?;
+
+            // Client emits 3 data segments: s1, s2, s3!
+            let s1 = cli.send_data(b"PART1-", 20, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let s2 = cli.send_data(b"PART2-", 25, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let s3 = cli.send_data(b"PART3!", 30, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            // Link faults: DROP s1 initially, REORDER s3 BEFORE s2, DUPLICATE s2 & reply!
+            let ack_a = srv.on_segment(&s3, 35, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let ack_b = srv.on_segment(&s2, 40, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let _ = srv.on_segment(&s2, 42, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            if let Some(a) = ack_a {
+                let _ = cli.on_segment(&a, 45, &mut alloc).map_err(|e| format!("{e:?}"))?;
+                let _ = cli.on_segment(&a, 46, &mut alloc).map_err(|e| format!("{e:?}"))?; // duplicate reply!
+            }
+            if let Some(a) = ack_b {
+                let _ = cli.on_segment(&a, 47, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            }
+            // Nothing delivered yet until missing s1 arrives via RTO retransmit!
+            if !srv.delivered_bytes().is_empty() {
+                return Err("out-of-order segments delivered before gap closed".into());
+            }
+            let retx_s1 = cli
+                .on_timer(250, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?
+                .ok_or("missing s1 retransmit")?;
+            if retx_s1.hdr.seq != s1.hdr.seq {
+                return Err("wrong segment retransmitted".into());
+            }
+            let final_ack = srv
+                .on_segment(&retx_s1, 260, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?
+                .ok_or("final ack")?;
+            // Feed duplicate s1 again -> MUST NOT duplicate delivered bytes!
+            let _ = srv.on_segment(&retx_s1, 265, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let _ = cli
+                .on_segment(&final_ack, 270, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if srv.delivered_bytes() != b"PART1-PART2-PART3!" || cli.snd_una != cli.snd_nxt {
+                return Err(format!("stream mismatch: {:?}", srv.delivered_bytes()));
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-5ep4\",\"case\":\"{case_id}\",\"exact_stream_recovered\":true,\"no_duplicate_delivery\":true}}"
+            );
+            Ok(())
+        }
+        "fos-p53q-bidirectional-wire-stream-lossy-peer-exchange" => {
+            // Exchange real RFC 9293 wire-encoded TCP+IPv4 packets (checksummed!) in BOTH directions
+            // over a lossy link, verifying ordered binary payloads and clean Closed teardown!
+            let mut cli = TcpEndpoint::new(0xA1A1, ip_a, 30000, ip_b, 443, false);
+            let mut peer = TcpEndpoint::new(0xB2B2, ip_b, 443, ip_a, 30000, true);
+            let wire_roundtrip = |src_ip: [u8; 4],
+                                  dst_ip: [u8; 4],
+                                  seg: &fos_nucleus_region::net_proto::TcpSegment|
+             -> Result<fos_nucleus_region::net_proto::TcpSegment, String> {
+                let mut raw = [0u8; 256];
+                let n = encode_tcp_ipv4(src_ip, dst_ip, seg.hdr, seg.payload_slice(), &mut raw)
+                    .map_err(|e| format!("{e:?}"))?;
+                let (hdr, body) =
+                    decode_tcp_ipv4(src_ip, dst_ip, &raw[..n]).map_err(|e| format!("{e:?}"))?;
+                let mut payload = [0u8; 128];
+                payload[..body.len()].copy_from_slice(body);
+                Ok(fos_nucleus_region::net_proto::TcpSegment {
+                    hdr,
+                    len: body.len(),
+                    payload,
+                })
+            };
+            // Handshake over real checksummed TCP wire frames!
+            let syn = wire_roundtrip(ip_a, ip_b, &cli.connect(0, &mut alloc).map_err(|e| format!("{e:?}"))?)?;
+            let sa = wire_roundtrip(
+                ip_b,
+                ip_a,
+                &peer.on_segment(&syn, 5, &mut alloc).map_err(|e| format!("{e:?}"))?.ok_or("sa")?,
+            )?;
+            let ack = wire_roundtrip(
+                ip_a,
+                ip_b,
+                &cli.on_segment(&sa, 10, &mut alloc).map_err(|e| format!("{e:?}"))?.ok_or("ack")?,
+            )?;
+            let _ = peer.on_segment(&ack, 15, &mut alloc).map_err(|e| format!("{e:?}"))?;
+
+            // Bidirectional binary stream with simulated loss on client chunk 0!
+            let c2s_a: [u8; 16] = [0x00, 0x01, 0xFF, 0xFE, 0x10, 0x20, 0x30, 0x40, 9, 8, 7, 6, 5, 4, 3, 2];
+            let c2s_b: [u8; 8] = [0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xBA, 0xBE];
+            let s2c: [u8; 12] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC];
+            let _dropped_c1 = cli.send_data(&c2s_a, 20, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let c2 = wire_roundtrip(ip_a, ip_b, &cli.send_data(&c2s_b, 25, &mut alloc).map_err(|e| format!("{e:?}"))?)?;
+            let _ = peer.on_segment(&c2, 30, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let p1 = wire_roundtrip(ip_b, ip_a, &peer.send_data(&s2c, 35, &mut alloc).map_err(|e| format!("{e:?}"))?)?;
+            if let Some(a) = cli.on_segment(&p1, 40, &mut alloc).map_err(|e| format!("{e:?}"))? {
+                let aw = wire_roundtrip(ip_a, ip_b, &a)?;
+                let _ = peer.on_segment(&aw, 45, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            }
+            // Retransmit dropped client chunk 0 at RTO=220ms!
+            let retx = wire_roundtrip(
+                ip_a,
+                ip_b,
+                &cli.on_timer(220, &mut alloc).map_err(|e| format!("{e:?}"))?.ok_or("retx")?,
+            )?;
+            if let Some(a) = peer.on_segment(&retx, 225, &mut alloc).map_err(|e| format!("{e:?}"))? {
+                let aw = wire_roundtrip(ip_b, ip_a, &a)?;
+                let _ = cli.on_segment(&aw, 230, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            }
+            // Clean FIN teardown in both directions!
+            let fin_c = wire_roundtrip(ip_a, ip_b, &cli.close(240, &mut alloc).map_err(|e| format!("{e:?}"))?)?;
+            if let Some(a) = peer.on_segment(&fin_c, 245, &mut alloc).map_err(|e| format!("{e:?}"))? {
+                let aw = wire_roundtrip(ip_b, ip_a, &a)?;
+                let _ = cli.on_segment(&aw, 250, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            }
+            let fin_p = wire_roundtrip(ip_b, ip_a, &peer.close(255, &mut alloc).map_err(|e| format!("{e:?}"))?)?;
+            if let Some(a) = cli.on_segment(&fin_p, 260, &mut alloc).map_err(|e| format!("{e:?}"))? {
+                let aw = wire_roundtrip(ip_a, ip_b, &a)?;
+                let _ = peer.on_segment(&aw, 265, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            }
+            let mut expected_c2s = Vec::new();
+            expected_c2s.extend_from_slice(&c2s_a);
+            expected_c2s.extend_from_slice(&c2s_b);
+            if peer.delivered_bytes() != expected_c2s.as_slice()
+                || cli.delivered_bytes() != s2c.as_slice()
+                || cli.state != TcpState::Closed
+                || peer.state != TcpState::Closed
+            {
+                return Err("bidirectional wire peer exchange mismatch".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-p53q\",\"case\":\"{case_id}\",\"c2s_exact\":true,\"s2c_exact\":true,\"both_closed\":true}}"
+            );
+            Ok(())
+        }
+        other => Err(format!("unknown net01 case `{other}`")),
+    }
+}
+
+fn cmd_gft02(case_id: &str) -> Result<(), String> {
+    let mut alloc = AllocBudget::unlimited();
+    match case_id {
+        "fos-0zvg-file-overrun-wx-and-exec-stack-rejected-no-partial" => {
+            let mut ledger = LoaderResourceLedger::default();
+            // 1. Declared PT_LOAD p_filesz overruns file size -> MUST reject BEFORE staging ANY page!
+            let overrun_img = build_minimal_elf64_image(
+                TargetIsa::X86_64,
+                ET_EXEC,
+                0x40_0000,
+                0x1000,
+                &[0xC3; 16],
+                PF_R | PF_X,
+                false,
+                false,
+                Some(0x10_0000), // >> file length!
+                &mut alloc,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            let r_over = load_static_elf64(
+                overrun_img.as_slice(),
+                TargetIsa::X86_64,
+                4096,
+                DEFAULT_PIE_LOAD_BIAS,
+                false,
+                &mut ledger,
+                &mut alloc,
+            );
+            // 2. W^X (`PF_W | PF_X`) segment -> MUST reject (`FOS-INV-11`)!
+            let wx_img = build_minimal_elf64_image(
+                TargetIsa::X86_64,
+                ET_EXEC,
+                0x40_0000,
+                0x1000,
+                &[0xC3; 16],
+                PF_R | PF_W | PF_X,
+                false,
+                false,
+                None,
+                &mut alloc,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            let r_wx = load_static_elf64(
+                wx_img.as_slice(),
+                TargetIsa::X86_64,
+                4096,
+                DEFAULT_PIE_LOAD_BIAS,
+                false,
+                &mut ledger,
+                &mut alloc,
+            );
+            // 3. Executable stack (`PT_GNU_STACK` with `PF_X`) -> MUST reject!
+            let exec_stk_img = build_minimal_elf64_image(
+                TargetIsa::Aarch64,
+                ET_EXEC,
+                0x40_0000,
+                0x1000,
+                &[0xD6; 16],
+                PF_R | PF_X,
+                false,
+                true,
+                None,
+                &mut alloc,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            let r_stk = load_static_elf64(
+                exec_stk_img.as_slice(),
+                TargetIsa::Aarch64,
+                4096,
+                DEFAULT_PIE_LOAD_BIAS,
+                false,
+                &mut ledger,
+                &mut alloc,
+            );
+            if r_over.err() != Some(ElfError::SegmentFileOverrun)
+                || r_wx.err() != Some(ElfError::WritableExecutableSegment)
+                || r_stk.err() != Some(ElfError::ExecutableStackDenied)
+                || ledger.live_images != 0
+                || ledger.live_staged_pages != 0
+            {
+                return Err(format!("segment validation or zero-partial check failed: {ledger:?}"));
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-0zvg\",\"case\":\"{case_id}\",\"overrun_rejected\":true,\"wx_rejected\":true,\"live_staged_pages\":0}}"
+            );
+            Ok(())
+        }
+        "fos-9wgp-fixed-and-pie-empty-args-auxv-and-vdso-both-isas" => {
+            let mut ledger = LoaderResourceLedger::default();
+            for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
+                let vdso_entry = verify_vdso_elf64_image(isa, &mut alloc)
+                    .map_err(|e| format!("{e:?}"))?;
+                for (e_type, vaddr) in [(ET_EXEC, 0x40_0000u64), (ET_DYN, 0x0u64)] {
+                    let img = build_minimal_elf64_image(
+                        isa,
+                        e_type,
+                        vaddr,
+                        0x1000,
+                        &[0x90; 16],
+                        PF_R | PF_X,
+                        true,
+                        false,
+                        None,
+                        &mut alloc,
+                    )
+                    .map_err(|e| format!("{e:?}"))?;
+                    let staged = load_static_elf64(
+                        img.as_slice(),
+                        isa,
+                        4096,
+                        DEFAULT_PIE_LOAD_BIAS,
+                        false,
+                        &mut ledger,
+                        &mut alloc,
+                    )
+                    .map_err(|e| format!("{e:?}"))?;
+                    // Test BOTH empty argv (`&[]`) AND empty string entry (`&["", "arg1"]`)!
+                    for argv in [&[][..], &["", "arg1"][..]] {
+                        let stk = build_initial_stack(
+                            &staged,
+                            0x0000_7FFF_FFFE_0000,
+                            argv,
+                            &["PATH=/bin"],
+                            0x0000_7FFF_E000_0000,
+                            [0x55; 16],
+                            &mut alloc,
+                        )
+                        .map_err(|e| format!("{e:?}"))?;
+                        let words = stk.words.as_slice();
+                        let argv_null_idx = 1 + argv.len();
+                        let envp_null_idx = argv_null_idx + 1 + 1;
+                        let has_entry = stk
+                            .auxv
+                            .as_slice()
+                            .iter()
+                            .any(|a| a.tag == AT_ENTRY && a.val == staged.entry_va);
+                        let has_pagesz = stk
+                            .auxv
+                            .as_slice()
+                            .iter()
+                            .any(|a| a.tag == AT_PAGESZ && a.val == 4096);
+                        let has_vdso = stk
+                            .auxv
+                            .as_slice()
+                            .iter()
+                            .any(|a| a.tag == AT_SYSINFO_EHDR && a.val == 0x0000_7FFF_E000_0000);
+                        let last_null = stk.auxv.as_slice().last().map(|a| (a.tag, a.val));
+                        if !stk.initial_sp.is_multiple_of(16)
+                            || words[0] != argv.len() as u64
+                            || words[argv_null_idx] != 0
+                            || words[envp_null_idx] != 0
+                            || !has_entry
+                            || !has_pagesz
+                            || !has_vdso
+                            || last_null != Some((AT_NULL, 0))
+                            || vdso_entry == 0
+                        {
+                            return Err(format!("initial stack/auxv mismatch for {isa:?}"));
+                        }
+                    }
+                    release_staged_elf(staged, &mut ledger);
+                }
+            }
+            if ledger.live_images != 0 || ledger.live_staged_pages != 0 {
+                return Err("staged ELF pages leaked after release".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-9wgp\",\"case\":\"{case_id}\",\"x86_64_ok\":true,\"aarch64_ok\":true,\"vdso_parsed\":true}}"
+            );
+            Ok(())
+        }
+        "fos-7wck-distinct-tls-sentinels-alternating-threads-both-isas" => {
+            let mut ledger = LoaderResourceLedger::default();
+            for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
+                let img = build_minimal_elf64_image(
+                    isa,
+                    ET_EXEC,
+                    0x40_0000,
+                    0x1000,
+                    &[0x90; 32],
+                    PF_R | PF_X,
+                    true,
+                    false,
+                    None,
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+                let staged = load_static_elf64(
+                    img.as_slice(),
+                    isa,
+                    4096,
+                    DEFAULT_PIE_LOAD_BIAS,
+                    false,
+                    &mut ledger,
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+                let tpl = staged.tls.ok_or("missing PT_TLS template")?;
+                let mut rt = TlsThreadRuntime::new(isa, 0x0000_7000_0000_0000);
+                let t1 = rt
+                    .spawn_thread_tls(1, tpl, 0x1111_2222_3333_4444, &mut alloc)
+                    .map_err(|e| format!("{e:?}"))?;
+                let t2 = rt
+                    .spawn_thread_tls(2, tpl, 0xAAAA_BBBB_CCCC_DDDD, &mut alloc)
+                    .map_err(|e| format!("{e:?}"))?;
+                if t1.thread_pointer == t2.thread_pointer {
+                    return Err("two threads shared identical TLS thread pointer".into());
+                }
+                // Alternate execution and update sentinels -> each thread MUST read ONLY its own value!
+                let _ = rt.switch_to(1).map_err(|e| format!("{e:?}"))?;
+                rt.set_current_sentinel(0x1001_FEED).map_err(|e| format!("{e:?}"))?;
+                let _ = rt.switch_to(2).map_err(|e| format!("{e:?}"))?;
+                rt.set_current_sentinel(0x2002_CAFE).map_err(|e| format!("{e:?}"))?;
+                let _ = rt.switch_to(1).map_err(|e| format!("{e:?}"))?;
+                let s1 = rt.read_current_sentinel().map_err(|e| format!("{e:?}"))?;
+                let tp1 = rt.active_tp_reg();
+                let _ = rt.switch_to(2).map_err(|e| format!("{e:?}"))?;
+                let s2 = rt.read_current_sentinel().map_err(|e| format!("{e:?}"))?;
+                let tp2 = rt.active_tp_reg();
+                if s1 != 0x1001_FEED
+                    || s2 != 0x2002_CAFE
+                    || tp1 != t1.thread_pointer
+                    || tp2 != t2.thread_pointer
+                {
+                    return Err(format!("TLS sentinel isolation failed on {isa:?}"));
+                }
+                release_staged_elf(staged, &mut ledger);
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-7wck\",\"case\":\"{case_id}\",\"x86_64_tls_isolated\":true,\"aarch64_tls_isolated\":true}}"
+            );
+            Ok(())
+        }
+        "fos-w0ti-foreign-machine-and-truncated-elf-refused-clean-release" => {
+            let mut ledger = LoaderResourceLedger::default();
+            let arm_img = build_minimal_elf64_image(
+                TargetIsa::Aarch64,
+                ET_EXEC,
+                0x40_0000,
+                0x1000,
+                &[0xD6; 16],
+                PF_R | PF_X,
+                false,
+                false,
+                None,
+                &mut alloc,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            // 1. Foreign-machine ELF (AArch64 binary loaded on X86_64!) -> ForeignMachine!
+            let r_foreign = load_static_elf64(
+                arm_img.as_slice(),
+                TargetIsa::X86_64,
+                4096,
+                DEFAULT_PIE_LOAD_BIAS,
+                false,
+                &mut ledger,
+                &mut alloc,
+            );
+            // 2. Truncated native ELF (cut inside program header table!) -> TruncatedImage!
+            let x86_img = build_minimal_elf64_image(
+                TargetIsa::X86_64,
+                ET_EXEC,
+                0x40_0000,
+                0x1000,
+                &[0xC3; 16],
+                PF_R | PF_X,
+                false,
+                false,
+                None,
+                &mut alloc,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            let r_trunc = load_static_elf64(
+                &x86_img.as_slice()[..80],
+                TargetIsa::X86_64,
+                4096,
+                DEFAULT_PIE_LOAD_BIAS,
+                false,
+                &mut ledger,
+                &mut alloc,
+            );
+            if r_foreign.err() != Some(ElfError::ForeignMachine)
+                || r_trunc.err() != Some(ElfError::TruncatedImage)
+                || ledger.live_images != 0
+                || ledger.live_staged_pages != 0
+                || ledger.refused_loads != 2
+            {
+                return Err(format!("foreign or truncated ELF refusal failed: {ledger:?}"));
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-w0ti\",\"case\":\"{case_id}\",\"foreign_refused\":true,\"truncated_refused\":true,\"live_staged_pages\":0}}"
+            );
+            Ok(())
+        }
+        other => Err(format!("unknown gft02 case `{other}`")),
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     let res = match args.get(1).map(String::as_str) {
@@ -4721,8 +6333,24 @@ fn main() -> ExitCode {
             Some(c) => cmd_nuc09(c),
             None => Err("usage: fos-nucleus-region nuc09 <case>".into()),
         },
+        Some("sec03") => match args.get(2).map(String::as_str) {
+            Some(c) => cmd_sec03(c),
+            None => Err("usage: fos-nucleus-region sec03 <case>".into()),
+        },
+        Some("sto03") => match args.get(2).map(String::as_str) {
+            Some(c) => cmd_sto03(c),
+            None => Err("usage: fos-nucleus-region sto03 <case>".into()),
+        },
+        Some("net01") => match args.get(2).map(String::as_str) {
+            Some(c) => cmd_net01(c),
+            None => Err("usage: fos-nucleus-region net01 <case>".into()),
+        },
+        Some("gft02") => match args.get(2).map(String::as_str) {
+            Some(c) => cmd_gft02(c),
+            None => Err("usage: fos-nucleus-region gft02 <case>".into()),
+        },
         _ => Err(
-            "usage: fos-nucleus-region <hand-worked|scenario|permit-matrix|nuc13|nuc07|nuc08|nuc17|nuc11|nuc20|nuc12|sec02|sto02|nuc19|nuc16|sec04|nuc09>"
+            "usage: fos-nucleus-region <hand-worked|scenario|permit-matrix|nuc13|nuc07|nuc08|nuc17|nuc11|nuc20|nuc12|sec02|sto02|nuc19|nuc16|sec04|nuc09|sec03|sto03|net01|gft02>"
                 .into(),
         ),
     };

@@ -1,0 +1,19 @@
+[workspace]
+
+[package]
+name = "fos-nucleus-vm"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../../LICENSE"
+publish = false
+
+[dependencies]
+fos-frame-sync = { path = "../../frame/fos-frame-sync" }
+fos-nucleus-collections = { path = "../fos-nucleus-collections" }
+fos-nucleus-object = { path = "../fos-nucleus-object" }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "deny"

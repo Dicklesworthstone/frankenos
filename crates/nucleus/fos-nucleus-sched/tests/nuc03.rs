@@ -105,6 +105,34 @@ fn two_thread_timer_driven_preemption_and_tickless_deadlines() {
         3 * DEFAULT_TIMESLICE_NS
     );
 
+    // Only the running thread may yield. A refused call must preserve its
+    // slice, and each accepted call must identify both ends of the switch.
+    let clock = sched.cpu(0).unwrap().now_ns;
+    let deadline = sched.cpu(0).unwrap().slice_deadline_ns;
+    assert_eq!(
+        sched.yield_current(0, 2, &mut budget, &hook),
+        Err(SchedError::WrongState)
+    );
+    assert_eq!(sched.cpu(0).unwrap().current, Some(1));
+    assert_eq!(sched.cpu(0).unwrap().slice_deadline_ns, deadline);
+    for (caller, next) in [(1, 2), (2, 1)] {
+        assert_eq!(
+            sched.yield_current(0, caller, &mut budget, &hook).unwrap(),
+            DispatchAction::Switch {
+                from: Some(caller),
+                to: next,
+                lane: LaneKind::Ready,
+                next_deadline_ns: deadline,
+            }
+        );
+        assert_eq!(sched.cpu(0).unwrap().now_ns, clock);
+        assert_eq!(
+            sched.thread(caller).unwrap().total_runtime_ns,
+            3 * DEFAULT_TIMESLICE_NS
+        );
+        SchedulerOracle::verify(&sched).unwrap();
+    }
+
     // Cleanly exit both threads (guest milestone exit path) and verify Idle + exited wake refusal.
     let exited_first = sched.exit_current(0, &mut budget, &hook).unwrap();
     assert_eq!(exited_first, 1);
@@ -781,6 +809,44 @@ fn fallible_allocation_failure_and_double_runqueue_lock_order_refusals() {
     SchedulerOracle::verify(&sched).unwrap();
     assert_eq!(sched.cpu(0).unwrap().lock_state.hold_count(), 0);
     assert!(matches!(LockClass::RunQueue(0), LockClass::RunQueue(0)));
+
+    // A full queue needs a new cell before the caller can relinquish its
+    // only vCPU slot. Fail that allocation after acquiring the queue lock.
+    sched.add_group(1, 100, Some(1), &mut budget).unwrap();
+    sched
+        .spawn_thread(spec(1, 1, 4, LaneKind::Ready, 0, None), &mut budget, &hook)
+        .unwrap();
+    sched.dispatch_cpu(0, &mut budget, &hook).unwrap();
+    let capacity = sched.cpu(0).unwrap().local_threads.capacity();
+    assert!(capacity > 0);
+    for id in 2..=capacity as u64 + 1 {
+        sched
+            .spawn_thread(spec(id, 1, 4, LaneKind::Ready, 0, None), &mut budget, &hook)
+            .unwrap();
+    }
+    let state = sched.thread(1).unwrap().state;
+    let deadline = sched.cpu(0).unwrap().slice_deadline_ns;
+    assert_eq!(
+        sched.yield_current(0, 1, &mut AllocBudget::fail_on(2), &hook),
+        Err(SchedError::OutOfMemory)
+    );
+    let rq = sched.cpu(0).unwrap();
+    assert_eq!(rq.current, Some(1));
+    assert_eq!(rq.slice_deadline_ns, deadline);
+    assert_eq!(rq.local_threads.len(), capacity);
+    assert_eq!(rq.lock_state.hold_count(), 0);
+    assert_eq!(sched.thread(1).unwrap().state, state);
+    assert!(!sched.group(1).unwrap().slots.has_free_slot());
+    SchedulerOracle::verify(&sched).unwrap();
+    assert!(matches!(
+        sched.yield_current(0, 1, &mut budget, &hook),
+        Ok(DispatchAction::Switch {
+            from: Some(1),
+            to: 2,
+            ..
+        })
+    ));
+    SchedulerOracle::verify(&sched).unwrap();
 
     // `NUC.10 G1` (`fos-2d5ua`): Per-CPU hierarchical 256-slot timer wheel, near-deadline heap,
     // overflow heap, O(1) generation-stamped cancel, slack coalescing, and tickless idle synthesis!
