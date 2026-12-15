@@ -345,6 +345,9 @@ ISOLATED = {
                 "nuc19_block_probe_multi_sector_fails_closed",
                 "nuc19_block_probe_writes_durably",
                 "nuc19_block_probe_write_fails_closed",
+                "nuc19_blockd_volume_io_reaches_the_virtio_disk",
+                "nuc19_blockd_sim_disk_round_trips",
+                "nuc19_blockd_backend_refusals_fail_closed",
                 "nuc19_console_probe_writes_port0",
                 "nuc19_net_probe_exchanges_a_frame",
                 "nuc19_net_probe_fails_closed",
@@ -596,11 +599,18 @@ ISOLATED = {
         targets={
             "src/lib.rs": ("lib", "hosted_plane", None),
             "src/main.rs": ("bin", "hosted-plane", None),
+            "tests/agt08_agt09.rs": ("test", "agt08_agt09", "agt08_agt09"),
             "tests/hst02.rs": ("test", "hst02", "hst02"),
             "tests/hst03.rs": ("test", "hst03", "hst03"),
             "tests/hst04.rs": ("test", "hst04", "hst04"),
+            "tests/sta10_sta11.rs": ("test", "sta10_sta11", "sta10_sta11"),
         },
         cases={
+            "agt08_agt09": [
+                "fos_ocvk_fos_dbon_budget_carve_race_cleanup_protection_and_cancel_reconcile",
+                "fos_gy2p_fos_iqra_four_epistemic_states_and_live_capture_vs_old_receipt",
+                "fos_ilfr_fos_6ybf_python_e2e_harness_passes",
+            ],
             "hst02": [
                 "fos_b327_isolated_witness_depot_and_empty_atlas_rebuild",
                 "fos_m58s_mismatched_request_id_rejected_on_both_unix_clients",
@@ -620,6 +630,11 @@ ISOLATED = {
                 "fos_koil_omitting_one_interval_from_two_week_shadow_run_withholds_credit",
                 "fos_074o_integrated_two_attempts_and_python_e2e_harness",
             ],
+            "sta10_sta11": [
+                "fos_kv9h_fos_ppr6_as_of_anchor_replay_divergent_chain_and_unknown_reasons",
+                "fos_2abt_fos_c42v_deterministic_export_omitted_component_and_lost_reply_restore",
+                "fos_2s7k_fos_ntyj_python_e2e_harness_passes",
+            ],
         },
     ),
     "ffsd": dict(
@@ -628,7 +643,9 @@ ISOLATED = {
             "src/lib.rs": ("lib", "ffsd", None),
             "src/main.rs": ("bin", "ffsd", None),
             "tests/sto05.rs": ("test", "sto05", "sto05"),
+            "tests/sto08.rs": ("test", "sto08", "sto08"),
             "tests/sto10.rs": ("test", "sto10", "sto10"),
+            "tests/sto14.rs": ("test", "sto14", "sto14"),
         },
         cases={
             "sto05": [
@@ -638,11 +655,22 @@ ISOLATED = {
                 "fos_x7yw_fos_ea7s_fos_g6br_ucr37_private_abort_and_journal_prefix_recovery",
                 "fos_mhng_fos_3gdx_hosted_ext4_remount_and_python_e2e_harness",
             ],
+            "sto08": [
+                "fos_o63d_fos_0ro0_stable_virtual_inodes_origin_index_and_metadata_only_copyup",
+                "fos_l0zx_fos_6lnc_quota_copyup_refusal_and_open_unlinked_snapshot_handle",
+                "fos_8mri_fos_hfox_whiteout_rename_crash_and_incremental_diff_merge",
+                "fos_awys_fos_ispp_funded_seal_handoff_compaction_crash_and_e2e_harness",
+            ],
             "sto10": [
                 "fos_zhab_corpus_alteration_or_removal_detected_before_credit",
                 "fos_iyxc_exhaustive_write_and_flush_cuts_pass_and_omitted_cut_fails",
                 "fos_8het_dishonest_flush_same_device_replica_rejected_vs_independent_replica",
                 "fos_vt0q_integrated_campaign_and_python_e2e_harness",
+            ],
+            "sto14": [
+                "fos_isds_bind_alias_ancestor_rename_hardlink_and_frozen_base_fenced",
+                "fos_ynad_delayed_mapped_write_survives_expiry_and_blocks_successor_until_sync",
+                "fos_ae5k_region_close_reboot_token_fence_lost_cli_retry_and_e2e_harness",
             ],
         },
     ),

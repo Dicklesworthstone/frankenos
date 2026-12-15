@@ -12,6 +12,12 @@ VIRT = "virt,gic-version=3"
 SIGNED_REFUSALS = (
     ("kernel", "kernel_digest"), ("bootfs", "bootfs_digest"), ("manifest", "probe_signature_invalid"),
     ("signature", "probe_signature_invalid"), ("handoff", "boot_info_digest"), ("unsigned", "missing_probe_file"),
+    ("certificate", "certificate_signature"), ("release", "release_signature"),
+    ("other-slot", "release_slot"), ("rollback", "release_rollback"), ("unselected", "release_selection"),
+    ("cross-isa", "release_isa"), ("no-chain", "release_framing"), ("oversize", "release_framing"),
+    ("journal-mac", "journal_mac"), ("no-journal", "missing_probe_file"),
+    ("journal-gen", "journal_generation"), ("journal-floor", "journal_floor"),
+    ("journal-image", "journal_payload"), ("journal-trial", "journal_state"),
 )
 # Case, attempt suffix, machine, CPU, expected terminal refusal (otherwise ready).
 CASES = {
@@ -56,7 +62,8 @@ def script(arch):
 
 
 def stages(arch, machine, cpu):
-    yield "loader", "slot=0 trial=0 exit_boot_services=1 bootinfo_validated=1 probe_signature=1"
+    yield "loader", ("slot=0 trial=0 exit_boot_services=1 bootinfo_validated=1 "
+                     "probe_signature=1 probe_chain=1 probe_journal=1")
     if arch == "x86_64":
         entropy = "1" if cpu == NO_HW_RNG else "[12]"
         yield "handoff", ("granule=4096 nx=1 smep=1 smap=1 x2apic=1 tsc_deadline=[01] invtsc=[01] "
@@ -80,7 +87,7 @@ def stages(arch, machine, cpu):
         yield "timer", f"source=gicv{gic}_generic_timer ppi=30 irqs=1 deferred_while_masked=1"
     yield "ready", (r"granule=4096 status=brought_up frames=([1-9][0-9]{0,5}) restored=\1 passes=2 "
                     r"elf=1 bootfs=1 file=1 root=1 workers=2 turns=4 resumes=2 idle=1 "
-                    r"user=1 isolated=1 calls=6 dup=1 closed=2 stale=1 returned=1 exited=1 retired=1 "
+                    r"user=1 isolated=1 table=1 calls=8 dup=1 replace=1 closed=2 stale=2 returned=1 exited=1 retired=1 "
                     r"heap=64 slab=1 reclaimed=64 ticks=4 guards=2")
 
 

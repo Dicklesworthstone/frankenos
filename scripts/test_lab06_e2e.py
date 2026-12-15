@@ -417,7 +417,7 @@ class Lab06UnitTests(unittest.TestCase):
         import test_frm02_e2e as x86
         import test_frm03_e2e as arm
 
-        for arch, inventory, count in (("x86_64", x86.EXPECTED, 18), ("aarch64", arm.EXPECTED, 19)):
+        for arch, inventory, count in (("x86_64", x86.EXPECTED, 32), ("aarch64", arm.EXPECTED, 33)):
             self.assertEqual(len(inventory), count)
             events = [dict(case=cid, step=i, run="current", tree="t", attempt=f"{i}-current",
                            mode="pass", judged_verdict="passed", first_divergence=None)
@@ -433,12 +433,14 @@ class Lab06UnitTests(unittest.TestCase):
 
             required = ("FOS_BOOT:handoff", "reason=no_entropy_source", "fail")
             loader = (f"FOS_BOOT:loader arch={arch} attempt=one slot=0 trial=0 exit_boot_services=1 "
-                      "bootinfo_validated=1 probe_signature=1 ok")
+                      "bootinfo_validated=1 probe_signature=1 probe_chain=1 probe_journal=1 ok")
             refusal = f"FOS_BOOT:handoff arch={arch} attempt=one reason=no_entropy_source fail"
             for lines, rc, good in (
                 ([loader, refusal], 0, True), ([loader, refusal], 1, False),
                 ([loader.replace(" bootinfo_validated=1", ""), refusal], 0, False),
                 ([loader.replace(" probe_signature=1", ""), refusal], 0, False),
+                ([loader.replace(" probe_chain=1", ""), refusal], 0, False),
+                ([loader.replace(" probe_journal=1", ""), refusal], 0, False),
                 ([loader, refusal.replace("one", "old")], 0, False),
                 ([loader, refusal.replace("source", "source_extra")], 0, False),
                 ([loader, refusal.replace("handoff", "timer")], 0, False),
@@ -558,7 +560,7 @@ class Lab06UnitTests(unittest.TestCase):
             ),
         }
         for arch, details in profiles.items():
-            user = ("user=1", "isolated=1", "calls=6", "dup=1", "closed=2", "stale=1", "returned=1", "exited=1", "retired=1")
+            user = ("user=1", "isolated=1", "table=1", "calls=8", "dup=1", "replace=1", "closed=2", "stale=2", "returned=1", "exited=1", "retired=1")
             def judge(stream: str) -> dict[str, object]:
                 return lab06.judge_serial(arch, "profile", stream.encode(), timed_out=False,
                                           frame_profile=True)
@@ -571,8 +573,10 @@ class Lab06UnitTests(unittest.TestCase):
             stream = "\n".join(f"FOS_BOOT:{stage} arch={arch} attempt=profile {data} ok"
                                for stage, data in zip(stages, fields, strict=True))
             self.assertEqual(judge(stream)["verdict"], "passed")
-            for bad in ("calls=4 closed=1", "calls=6 dup=0 closed=2", "calls=6 dup=1 closed=1"):
-                self.assertEqual(judge(stream.replace("calls=6 dup=1 closed=2", bad))["verdict"], "failed")
+            for bad in ("calls=4 closed=1", "calls=6 dup=1 closed=2", "calls=8 dup=0 replace=1 closed=2",
+                        "calls=8 dup=1 replace=0 closed=2", "calls=8 dup=1 replace=1 closed=1"):
+                self.assertEqual(judge(stream.replace("calls=8 dup=1 replace=1 closed=2", bad))["verdict"], "failed")
+            self.assertEqual(judge(stream.replace("stale=2", "stale=1"))["verdict"], "failed")
             syndrome = "info_err=3" if arch == "x86_64" else "info_dfsc=15"
             for field in ("info_write_fault=1", syndrome, "info_unchanged=1", "protected=4"):
                 for damaged in (stream.replace(" " + field, ""), stream.replace(field, field.split("=")[0] + "=0")):
@@ -608,12 +612,16 @@ class Lab06UnitTests(unittest.TestCase):
                                           "deferred_while_masked", "status"), 1):
                 bad = judge(stream.replace(token + "=", "other="))
                 self.assertEqual((bad["first_bad_line"], bad["error_code"]), (line, "FrameObservationMismatch"))
-            signed = stream.replace("exit_boot_services=1", "exit_boot_services=1 bootinfo_validated=1 probe_signature=1")
+            signed = stream.replace("exit_boot_services=1",
+                                    "exit_boot_services=1 bootinfo_validated=1 probe_signature=1 probe_chain=1 probe_journal=1")
             self.assertEqual(judge(signed)["first_bad_line"], 3)
             signed = signed.replace("bootinfo_bytes=0", "bootinfo_bytes=296")
             self.assertEqual(judge(signed)["first_bad_line"], 6)
             mounted = signed.replace("passes=2", "passes=2 elf=1 bootfs=1 file=1")
             self.assertEqual(judge(mounted)["verdict"], "passed")
+            for field in (" probe_chain=", " probe_journal="):
+                for replacement in ("", field + "0", (field + "1") * 2):
+                    self.assertEqual(judge(mounted.replace(field + "1", replacement))["first_bad_line"], 1)
             for count in ("1", "3", "5"):
                 self.assertEqual(judge(mounted.replace("protected=4", "protected=" + count))["first_bad_line"], 4)
             for token in ("elf=1", "bootfs=1", "file=1"):

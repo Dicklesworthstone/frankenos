@@ -65,7 +65,7 @@ COMMON_FIELDS = {
     "timer": dict(irqs="1", deferred_while_masked="1"),
     "ready": dict(granule="4096", status="brought_up", passes="2", root="1",
                   workers="2", turns="4", resumes="2", idle="1", ticks="4", guards="2",
-                  user="1", isolated="1", calls="6", dup="1", closed="2", stale="1", returned="1", exited="1",
+                  user="1", isolated="1", table="1", calls="8", dup="1", replace="1", closed="2", stale="2", returned="1", exited="1",
                   retired="1", heap="64", slab="1", reclaimed="64"),
 }
 
@@ -111,7 +111,8 @@ def valid_frame_extras(arch, stage, extra):
                 # Both QEMU profiles have 128 MiB, including the live image.
                 and 64 < int(frames) < 128 * 256)
     if stage == "loader":
-        return extra in ({}, {"bootinfo_validated": "1", "probe_signature": "1"},
+        return extra in ({}, {"bootinfo_validated": "1", "probe_signature": "1",
+                              "probe_chain": "1", "probe_journal": "1"},
                          {"fault": "stall_after_loader"})
     if stage == "handoff":
         if arch == "aarch64":
