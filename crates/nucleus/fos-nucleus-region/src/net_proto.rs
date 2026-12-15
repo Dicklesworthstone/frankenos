@@ -533,6 +533,7 @@ pub fn decode_ipv4(bytes: &[u8]) -> Result<(Ipv4Header, &[u8]), NetError> {
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn encode_ipv4(
     src: [u8; 4],
     dst: [u8; 4],
@@ -979,11 +980,11 @@ pub fn encode_udp_ipv4(
     Ok(total)
 }
 
-pub fn decode_udp_ipv4<'a>(
+pub fn decode_udp_ipv4(
     src_ip: [u8; 4],
     dst_ip: [u8; 4],
-    bytes: &'a [u8],
-) -> Result<(u16, u16, &'a [u8]), NetError> {
+    bytes: &[u8],
+) -> Result<(u16, u16, &[u8]), NetError> {
     if bytes.len() < UDP_HEADER_LEN {
         return Err(NetError::TruncatedPacket);
     }
@@ -1043,11 +1044,11 @@ pub fn encode_tcp_ipv4(
     Ok(total)
 }
 
-pub fn decode_tcp_ipv4<'a>(
+pub fn decode_tcp_ipv4(
     src_ip: [u8; 4],
     dst_ip: [u8; 4],
-    bytes: &'a [u8],
-) -> Result<(TcpHeader, &'a [u8]), NetError> {
+    bytes: &[u8],
+) -> Result<(TcpHeader, &[u8]), NetError> {
     if bytes.len() < TCP_HEADER_LEN {
         return Err(NetError::TruncatedPacket);
     }

@@ -49,7 +49,7 @@ use fos_nucleus_region::labels::{
 };
 use fos_nucleus_region::net_proto::{
     ARP_LEN, ArpPacket, ETHERTYPE_IPV4, EthHeader, FlowOwner, IpFamily, NeighborTable, NetError,
-    PROTO_TCP, PROTO_UDP, PacketPool, ReassemblyTable, TcpEndpoint, TcpState, decode_tcp_ipv4,
+    PROTO_UDP, PacketPool, ReassemblyTable, TcpEndpoint, TcpState, decode_tcp_ipv4,
     decode_udp_ipv4, deliver_icmp_to_matching_flow, encode_arp, encode_eth, encode_icmp_error,
     encode_ipv4, encode_tcp_ipv4, encode_udp_ipv4,
 };
@@ -5787,8 +5787,8 @@ fn cmd_net01(case_id: &str) -> Result<(), String> {
         }
         "fos-rfua-virtual-clock-rto-retransmit-and-identical-replay" => {
             let run_once = |alloc: &mut AllocBudget| -> Result<(u32, usize, Vec<u64>), String> {
-                let mut cli = TcpEndpoint::new(0x5EED_1, ip_a, 10000, ip_b, 80, false);
-                let mut srv = TcpEndpoint::new(0x5EED_2, ip_b, 80, ip_a, 10000, true);
+                let mut cli = TcpEndpoint::new(0x5EED_0001, ip_a, 10000, ip_b, 80, false);
+                let mut srv = TcpEndpoint::new(0x5EED_0002, ip_b, 80, ip_a, 10000, true);
                 let syn = cli.connect(0, alloc).map_err(|e| format!("{e:?}"))?;
                 let synack = srv
                     .on_segment(&syn, 10, alloc)
