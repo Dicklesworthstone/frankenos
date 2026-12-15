@@ -123,6 +123,21 @@ pub struct GuardDescRequest {
     pub direction: DmaDirection,
 }
 
+/// Split-ring descriptor flag: the chain continues at `next`.
+pub const DESC_F_NEXT: u16 = 1;
+/// Split-ring descriptor flag: the device writes this buffer.
+pub const DESC_F_WRITE: u16 = 2;
+
+/// One authorized split-ring descriptor, as the guard would have the device read it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RingDesc {
+    pub slot: u16,
+    pub addr: u64,
+    pub len: u32,
+    pub flags: u16,
+    pub next: u16,
+}
+
 /// Live published descriptor tracked by the guard (`fos-tjzk`, `fos-3kd9`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LiveDescriptor {
@@ -481,6 +496,60 @@ impl VirtqueueGuard {
             .iter()
             .find(|q| q.meta.queue_id == queue_id)
             .map(|q| q.meta)
+    }
+
+    /// The exact split-ring descriptors the guard authorized for the live chain at `head`, in
+    /// chain order, for byte-level publication (`fos-sv7a`): each buffer's physical base plus
+    /// offset, the length, `NEXT`/`WRITE` flags and the private `next` link. `None` when `head` is
+    /// not a live chain head on `queue_id`.
+    pub fn chain_entries(
+        &self,
+        queue_id: u16,
+        head: u16,
+        out: &mut [RingDesc; MAX_CHAIN_LEN],
+    ) -> Option<usize> {
+        let q = self
+            .queues
+            .as_slice()
+            .iter()
+            .find(|q| q.meta.queue_id == queue_id)?;
+        let chain = (*q.chains.as_slice().get(usize::from(head))?)?;
+        let len = usize::from(chain.len);
+        if len == 0 || len > MAX_CHAIN_LEN {
+            return None;
+        }
+        let mut cursor = head;
+        for (k, entry) in out.iter_mut().enumerate().take(len) {
+            let pos = (*q.slot_pos.as_slice().get(usize::from(cursor))?)?;
+            let d = self.live_descs.as_slice().get(pos)?;
+            if d.queue_id != queue_id
+                || d.desc_index != cursor
+                || d.generation != chain.generation
+            {
+                return None;
+            }
+            let b = self
+                .buffers
+                .as_slice()
+                .iter()
+                .find(|b| b.handle_id == d.buf_handle)?;
+            let last = k + 1 == len;
+            let next = if last {
+                0
+            } else {
+                *q.next_link.as_slice().get(usize::from(cursor))?
+            };
+            let write = d.direction == DmaDirection::DeviceWrite;
+            *entry = RingDesc {
+                slot: cursor,
+                addr: b.base_pfn.checked_mul(4096)?.checked_add(d.offset)?,
+                len: u32::try_from(d.len).ok()?,
+                flags: if last { 0 } else { DESC_F_NEXT } | if write { DESC_F_WRITE } else { 0 },
+                next,
+            };
+            cursor = next;
+        }
+        Some(len)
     }
 
     fn record_refusal(&mut self, error: GuardError, detail: u64, budget: &mut AllocBudget) {
