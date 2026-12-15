@@ -364,6 +364,7 @@ struct NeighborEntry {
     ip: [u8; 4],
     mac: [u8; 6],
     installed_at_ms: u64,
+    active: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -393,7 +394,7 @@ impl NeighborTable {
         self.entries
             .as_slice()
             .iter()
-            .find(|e| e.ip == ip)
+            .find(|e| e.active && e.ip == ip)
             .map(|e| e.mac)
     }
 
@@ -402,7 +403,23 @@ impl NeighborTable {
     }
 
     pub fn entry_count(&self) -> usize {
-        self.entries.len()
+        self.entries.as_slice().iter().filter(|e| e.active).count()
+    }
+
+    /// Explicitly expire/invalidate a cached neighbor so a subsequent `queue_for_ip`
+    /// can solicit a fresh ARP resolution.
+    pub fn invalidate(&mut self, ip: [u8; 4]) -> bool {
+        if let Some(pos) = self
+            .entries
+            .as_slice()
+            .iter()
+            .position(|e| e.active && e.ip == ip)
+            && let Some(em) = self.entries.get_mut(pos)
+        {
+            em.active = false;
+            return true;
+        }
+        false
     }
 
     pub fn queue_for_ip(
@@ -430,8 +447,12 @@ impl NeighborTable {
         Ok(false)
     }
 
-    /// `fos-ham0`: Process a raw ARP payload. Truncated or malformed ARP replies are REJECTED
-    /// WITHOUT installing a neighbor or releasing any queued payload!
+    /// `fos-ham0`: Process a raw ARP payload.
+    /// - Truncated or malformed ARP replies (including zero/multicast sender MAC) are REJECTED
+    ///   without installing a neighbor or releasing any queued payload.
+    /// - Unsolicited ARP replies (no outstanding unreleased query for `pkt.spa`) are IGNORED
+    ///   (`Ok(0)`) — never installing a new entry and never overwriting an existing entry
+    ///   (prevents unsolicited ARP cache poisoning / gateway redirection).
     pub fn process_arp_frame(
         &mut self,
         arp_bytes: &[u8],
@@ -442,10 +463,22 @@ impl NeighborTable {
         if pkt.oper != 2 {
             return Ok(0);
         }
+        if pkt.sha == [0u8; 6] || (pkt.sha[0] & 1) != 0 {
+            return Err(NetError::InvalidArp);
+        }
+        let has_pending_query = self
+            .queued
+            .as_slice()
+            .iter()
+            .any(|q| !q.released && q.target_ip == pkt.spa);
+        if !has_pending_query {
+            return Ok(0);
+        }
         if let Some(pos) = self.entries.as_slice().iter().position(|e| e.ip == pkt.spa) {
             if let Some(em) = self.entries.get_mut(pos) {
                 em.mac = pkt.sha;
                 em.installed_at_ms = now_ms;
+                em.active = true;
             }
         } else {
             self.entries
@@ -454,6 +487,7 @@ impl NeighborTable {
                         ip: pkt.spa,
                         mac: pkt.sha,
                         installed_at_ms: now_ms,
+                        active: true,
                     },
                     budget,
                 )

@@ -6128,6 +6128,27 @@ fn cmd_net01(case_id: &str) -> Result<(), String> {
         }
         "fos-ham0-truncated-arp-rejected-no-neighbor-no-release" => {
             let mut tbl = NeighborTable::new();
+            // Negative control 1: unsolicited ARP reply for an unqueried IP MUST be ignored!
+            let mut unsol_buf = [0u8; ARP_LEN];
+            let unsol_ip = [10, 0, 0, 99];
+            let _ = encode_arp(
+                ArpPacket {
+                    oper: 2,
+                    sha: [0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01],
+                    spa: unsol_ip,
+                    tha: [0x02, 0, 0, 0, 0, 1],
+                    tpa: ip_a,
+                },
+                &mut unsol_buf,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            if tbl.process_arp_frame(&unsol_buf, 90, &mut alloc) != Ok(0)
+                || tbl.entry_count() != 0
+                || tbl.lookup(unsol_ip).is_some()
+            {
+                return Err("unsolicited ARP reply installed neighbor without pending query".into());
+            }
+
             let queued = tbl
                 .queue_for_ip(ip_b, 99, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
@@ -6153,7 +6174,7 @@ fn cmd_net01(case_id: &str) -> Result<(), String> {
             {
                 return Err("truncated ARP installed neighbor or released queued payload".into());
             }
-            // Control: full valid ARP reply installs neighbor and releases queued payload 99!
+            // Control: full valid solicited ARP reply installs neighbor and releases queued payload 99!
             let rel = tbl
                 .process_arp_frame(&arp_buf, 110, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
@@ -6163,8 +6184,35 @@ fn cmd_net01(case_id: &str) -> Result<(), String> {
             {
                 return Err("valid ARP reply did not release queued payload".into());
             }
+            // Negative control 2: unsolicited spoofed ARP reply after resolution MUST NOT overwrite cached MAC!
+            let mut poison_buf = [0u8; ARP_LEN];
+            let _ = encode_arp(
+                ArpPacket {
+                    oper: 2,
+                    sha: [0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x02],
+                    spa: ip_b,
+                    tha: [0x02, 0, 0, 0, 0, 1],
+                    tpa: ip_a,
+                },
+                &mut poison_buf,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            if tbl.process_arp_frame(&poison_buf, 120, &mut alloc) != Ok(0)
+                || tbl.lookup(ip_b) != Some([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF])
+            {
+                return Err("unsolicited ARP reply poisoned existing cached neighbor".into());
+            }
+            // Explicit invalidation + re-solicitation permits a refreshed neighbor!
+            if !tbl.invalidate(ip_b)
+                || tbl.lookup(ip_b).is_some()
+                || tbl.queue_for_ip(ip_b, 100, &mut alloc) != Ok(false)
+                || tbl.process_arp_frame(&poison_buf, 130, &mut alloc) != Ok(1)
+                || tbl.lookup(ip_b) != Some([0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x02])
+            {
+                return Err("invalidated neighbor could not be re-solicited cleanly".into());
+            }
             println!(
-                "{{\"status\":\"passed\",\"unit\":\"fos-ham0\",\"case\":\"{case_id}\",\"truncated_arp_refused\":true,\"neighbors_after_bad\":0,\"valid_arp_released\":1}}"
+                "{{\"status\":\"passed\",\"unit\":\"fos-ham0\",\"case\":\"{case_id}\",\"truncated_arp_refused\":true,\"unsolicited_arp_refused\":true,\"cache_poison_blocked\":true,\"neighbors_after_bad\":0,\"valid_arp_released\":1}}"
             );
             Ok(())
         }
