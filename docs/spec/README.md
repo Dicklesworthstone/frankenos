@@ -8,6 +8,7 @@ These are proposed details under [the plan](../../COMPREHENSIVE_PLAN_FOR_FRANKEN
 * [Threads and scheduling](sched.md) fixes per-CPU run queues, three-lane dispatch, fair-share balancing, slots and budget charging.
 * [Graft](graft.md) fixes the first clean-room Linux probes and their coverage limits.
 * [Nerve](nerve.md) defines the bindings and rejection cases.
+* [Agent evaluation](agent-eval.md) defines the paired baseline, independent outcome checks and orientation replay (`AGT.14`).
 * [Registry checks](registries.md) specifies the first GOV.02 failure controls.
 * [Security](security.md) maps principals and effect boundaries to independent observations.
 * [Boot and handoff](boot.md) defines `BootInfo` ownership, signed image verification, and early marker grammar.

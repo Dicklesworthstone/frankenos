@@ -6,6 +6,37 @@
 
 The principal for this contract is the early boot chain prior to Frame initialization; `fos-boot` has no post-handoff execution lifetime. This G0 readiness increment specifies the `BootInfo` wire layout, overlap and alignment rejections, signed fixture verification, and marker grammar before guest startup. It excludes production slot-switching (`STA.08`), hardware TPM unsealing (`SEC.06`), and live QEMU kernel bring-up (`FRM.02`, `FRM.03`, `LAB.06`).
 
+## BSP entry into Nucleus
+
+After the Frame timer and physical frame checks, the EFI build calls the linked
+Nucleus code with interrupts masked. Frame owns the timer and two disjoint
+kernel stacks. Each worker owns four writable, non-executable pages with an
+unmapped page immediately below. Check the exact fault address and translation
+syndrome independently for each guard before dispatch. Reject any overlap
+between the allocator's free pages and the stacks, guards or BSP heap.
+The BSP heap uses 64 page-aligned pages in the reserved image,
+outside conventional RAM. Each live allocation owns whole pages. Refuse an
+unsupported alignment or a fragmented or exhausted run without publishing it.
+Check all backing pages for writable, non-executable identity mappings before
+use. The heap must be empty at shutdown.
+
+Initialize the real root region, its handle table and a CPU-local run queue.
+Charge a bounded CPU grant and bind the memory limit to the frame census.
+Dispatch two equal priority kernel workers. A worker returns to the scheduler
+at a bounded checkpoint after one delivered timer interrupt, preserving its
+private stack across turns. Use the next scheduler deadline as logical time
+until FRM.06 supplies calibrated elapsed time. Require two turns per worker,
+four timer deliveries, correct object readback, balanced charges and an idle
+queue after both exits. Refuse a lost or duplicate tick, lost stack state,
+budget failure or any result other than a stale handle on read after release.
+Include this evidence in the terminal ready marker. After the integer workers
+exit, the Arm profile runs the [FRM.08 EL0 program](trap-and-user.md) on a
+third scheduler thread. Require the isolation fault, both native calls, the
+return to EL0 and an idle queue after exit. The x86 profile still ends after
+the kernel workers. FRM.08 owns general register migration and arbitrary
+interrupted contexts.
+This path never executes an ESP payload or grants the public G0 key authority.
+
 ## Objects and transitions
 
 1. **Signed Boot Bundle (`BootFixture` / `BootManifest`):** Owned by `fos-boot` during firmware boot services. Contains a versioned header, architecture tag (`x86_64` or `aarch64`), slot identity and trial counter, statically linked position-independent ELF64 kernel payload, early `bootfs` payload, `BootInfo` handoff structure, and a domain-separated manifest signature over the SHA-256 digests of the kernel, `bootfs`, and `BootInfo`.
@@ -13,6 +44,10 @@ The principal for this contract is the early boot chain prior to Frame initializ
    - *Linearization point:* Manifest signature verification succeeds and every payload digest matches its declared SHA-256 before `ExitBootServices` or kernel entry.
    - *Terminal state:* Either `VerifiedHandoff` (loader transfers control to Frame entry with immutable `BootInfo`) or `Refused` (loader prints `FOS_BOOT:loader ... fail` and halts without invoking the kernel).
    - *Recovery path:* On refusal, firmware remains in control or falls back to the committed slot once `STA.08` lands; no kernel code executes from an unverified payload.
+
+   **Initial ELF load profile for both 4 KiB guests.** Follow the [ELF64 program header layout](https://gabi.xinuos.com/elf/07-pheader.html). Accept little-endian System V `ET_DYN` for the target ISA with 1–64 program headers. Support self-contained images that need no interpreter, runtime relocations or TLS. Require ascending, page-disjoint `PT_LOAD` segments starting at virtual base zero, power-of-two alignment of at least 4096, congruent file and virtual offsets, and only R, RX or RW permissions. Bound the file and occupied span by the bootstrap window. Permit null entries, a read-only program table descriptor and a non-executable GNU stack declaration. Require a file-backed executable entry outside the headers, with a complete aligned instruction on Arm.
+
+   Validate the whole layout before changing destination memory. Clear the staging span including gaps and zero-fill tails, then copy file bytes. Only the declared page ranges may be mapped, with their recorded permissions. `fos-boot --inspect-kernel <path>` exercises this in host data memory. Neither a valid layout nor a G0 test signature authorizes execution. Stage-1 requires independent manifest and slot checks before installing mappings or transferring control.
 
 2. **`BootInfo` Handoff Record:** Owned by `fos-boot` until `ExitBootServices`, then transferred immutably to Frame (`fos-frame-*`) and exposed read-only to Nucleus. Every physical memory extent in `BootInfo.memory_map` declares `(base, len, kind)` with explicit ownership: `Usable` (allocatable by the frame allocator), `Reserved` (firmware/platform owned, never allocated), `Kernel` (immutable kernel image mapping), `Bootfs` (read-only early bootfs archive), `LoaderTransfer` (protected non-DMA `NO_DUMP` transfer page outside general `BootInfo` for journal authenticator material), `Acpi` (ACPI/DTB tables), or `Mmio` (device registers).
    - *Precondition:* Every extent has non-zero length, granule alignment (`4096` on `x86_64`; `4096` or `16384` on `aarch64`), no `u64` address wrap (`base + len <= 2^64`), pairwise disjointness (no overlap between any two ranges, especially between `Reserved`/`Kernel`/`Bootfs`/`LoaderTransfer` and `Usable`), and valid firmware handoff pointer (`acpi_rsdp != 0` on `x86_64`, `dtb_ptr != 0` on `aarch64`).
@@ -30,6 +65,7 @@ The principal for this contract is the early boot chain prior to Frame initializ
    - *Grammar:* `FOS_BOOT:<stage> arch=<x86_64|aarch64> attempt=<id> [<key=value>...] <ok|fail>`
    - *Ordered G0 stages:* `loader` -> `handoff` -> `mmu` -> `trap` -> `timer` -> `ready`. Every mandatory stage must emit `ok` in strict order for the single matching boot attempt and architecture before the host judge may accept the boot.
    - Report `deferred_while_masked=1` only after observing a fresh pending x2APIC timer vector or an expired, enabled Arm physical timer with its output unmasked while CPU interrupts remain masked. Require zero handler entries before unmasking and exactly one afterwards. A polling timeout fails the timer stage.
+   - After the unmapped guard read and before timer setup, check that the bootstrap pool excludes the aligned Frame-owned handoff page while all its frames are free. Attempt a supervisor byte store to the first byte of this page. Require a second, distinct trap at the store PC and exact page address, a present supervisor write fault on x86 (error 3) or same-EL level-3 write permission abort on Arm (DFSC 15), and the original byte on readback. A missing translation cannot satisfy this check. Record `info_write_fault=1`, the architecture syndrome and `info_unchanged=1` in the trap marker. A successful store or mismatched evidence stops boot.
    - On the Arm QEMU profile, check the full 2 KiB vector table against the new EL1 translation tables before installing them. Require an aligned, identity-mapped, EL1-only executable, read-only page and verify VBAR readback. The `probe_unmapped_vectors` control proposes the unmapped guard page as a replacement vector base. Refuse at `trap` without installing it or starting a timer. Compare the observed PL011, GIC, PSCI and timer resources across ACPI and DT boots.
    - Both QEMU loaders can exercise the FRM.01 v1 `BootInfo` parser on an ESP fixture before exiting boot services. The probe accepts at most one FAT sector and requires slot and trial zero. Check the ISA, spans, ownership, protected transfer page and firmware pointer as above. Never follow fixture addresses.
    - Frame copies the validated probe into its own aligned 4 KiB page and clears the remaining bytes. This is separate from the journal transfer page. Before switching CR3 or TTBR0, walk the proposed tables to check the live stack, arguments and input spans, and require an identity-mapped supervisor-only read-only non-executable page for the copy. After switching, check the active root, stack pointer, copy and padding. The MMU marker reports `bootinfo_ro=1` and the byte count. With the probe disabled the page is still protected and empty. This covers only the Frame copy. The EFI input buffer is scratch, and production signed payload admission and allocator handoff require separate evidence.

@@ -173,6 +173,11 @@ ISOLATED = {
         },
         cases={
             "lab09": [
+                "boot_info_store_requires_a_permission_fault",
+                "kernel_load_rejects_corrupt_segments_before_copy",
+                "each_boot_worker_needs_its_own_unmapped_lower_guard",
+                "el0_gateway_requires_lower_el_fault_yield_and_checked_exit",
+                "nucleus_boot_requires_live_resumes_and_balanced_accounting",
                 "final_efi_map_owns_each_bootstrap_frame_once",
                 "fos_4rf_valid_4k_and_16k_boot_info_and_valid_handle_ops_pass",
                 "fos_4rf_overflowing_extent_and_stale_generation_route_to_distinct_parsers",
@@ -313,6 +318,27 @@ ISOLATED = {
             "nuc02_e2e": ["nuc02_e2e_harness_passes_controls"],
         },
     ),
+    "fos-nucleus-sched": dict(
+        root="nucleus/fos-nucleus-sched",
+        targets={
+            "src/lib.rs": ("lib", "fos_nucleus_sched", None),
+            "tests/nuc03.rs": ("test", "nuc03", "nuc03"),
+        },
+        cases={
+            "nuc03": [
+                "two_thread_timer_driven_preemption_and_tickless_deadlines",
+                "fos_7dr8_remote_wake_queue_removal_idle_race_and_duplicate_oracle",
+                "fos_dej1_effective_priority_pi_boost_cancel_timed_edf_ready_order",
+                "fos_htx4_capped_demand_weight_division_fairness_under_skewed_threads",
+                "fos_lwt2_finalizer_floor_ceiling_and_single_ticket_debit",
+                "fos_5gru_delayed_slot_relinquishment_rejects_simultaneous_and_stale_handoff",
+                "fos_2pri_one_slot_cancel_storm_holder_progress_and_frozen_cohort",
+                "fos_inv_34_donated_budget_never_throttles_server_and_records_caller_debt",
+                "work_stealing_respects_topology_cancel_first_and_unstealable_flags",
+                "fallible_allocation_failure_and_double_runqueue_lock_order_refusals",
+            ],
+        },
+    ),
     "fos-refine": dict(
         root="lab/fos-refine",
         targets={
@@ -361,6 +387,7 @@ ISOLATED = {
         },
         cases={
             "frm03": [
+                "el0_image_rejects_aliases_and_permission_drift",
                 "fos_typ_arm_features_refuse_armv80_lacking_pan_or_lse_or_bad_granule",
                 "fos_typ_acpi_and_dtb_discovery_agree_on_qemu_virt_essentials",
                 "fos_hoi_mmu_wx_esr_decoding_entropy_and_markers",
@@ -387,6 +414,7 @@ ISOLATED = {
             "boot": [
                 "fos_boot_links_both_frame_arch_crates_safely",
                 "only_successful_exit_can_supply_frames",
+                "kernel_inspection_stages_bytes_and_rejects_probe",
             ],
         },
     ),
@@ -1975,7 +2003,7 @@ def main():
     for name, isa in frame.LANES.items():
         commands["efi-" + isa] = remote + [
             "build", "-j", "1", "--manifest-path", "crates/frame/fos-boot/Cargo.toml",
-            "--target", isa + "-unknown-uefi", "--release", "-Zbuild-std=core,compiler_builtins",
+            "--target", isa + "-unknown-uefi", "--release", "-Zbuild-std=core,alloc,compiler_builtins",
             "-Zbuild-std-features=compiler-builtins-mem", "--config", "unstable.build-dir-new-layout=false"]
         commands[name] = ["python3", "-IB", frame.script(isa), "--efi", frame.product(isa)]
     # This isolated package has its own workspace and lock. Gate every target

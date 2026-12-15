@@ -1831,7 +1831,8 @@ class Landing(unittest.TestCase):
     def test_frame_rechecks_guest_identity_and_first_divergence(self):
         manifest = dict(self.expected, run=str(uuid.uuid4()))
         loader = "loader slot=0 trial=0 exit_boot_services=1 bootinfo_validated=1 probe_signature=1"
-        ready = "ready granule=4096 status=brought_up frames=7153 restored=7153 passes=2"
+        ready = ("ready granule=4096 status=brought_up frames=7153 restored=7153 passes=2 "
+                 "root=1 workers=2 turns=4 resumes=2 idle=1 ticks=4 guards=2")
         streams = {
             "x86_64": (
                 "frm02", "clean-1", "fos-64e-721-clean-boot-rdrand", "q35", "qemu64,+smep,+smap,+x2apic,+rdrand",
@@ -1839,15 +1840,18 @@ class Landing(unittest.TestCase):
                  "entropy_sources=2 acpi=1 transfer_wiped=1",
                  "mmu granule=4096 levels=4 wx=enforced smep=1 smap=1 guard=unmapped stack_mapped=1 "
                  "handoff_mapped=1 bootinfo_bytes=296 bootinfo_ro=1",
-                 "trap bp_vector=3 bp_count=1 pf_vector=14 pf_count=1 pf_err=0 cr2_matched=1",
+                 "trap bp_vector=3 bp_count=1 pf_vector=14 pf_count=1 pf_err=0 cr2_matched=1 "
+                 "info_write_fault=1 info_err=3 info_unchanged=1",
                  "timer source=x2apic_oneshot irqs=1 deferred_while_masked=1 tsc_monotonic=1", ready]),
             "aarch64": (
                 "frm03", "acpi-max", "fos-typ-hoi-acpi-gicv3-max", "virt,gic-version=3", "max",
                 [loader, "handoff el=1 granule=4096 desc=acpi pan=1 lse=1 gic=3 entropy_sources=2 transfer_wiped=1",
                  "mmu granule=4096 levels=3 pan=1 wx=enforced wxn=1 guard=unmapped pl011=9000000 "
                  "gicd=8000000 gicr=80a0000 hvc=1 stack_mapped=1 handoff_mapped=1 bootinfo_bytes=296 bootinfo_ro=1",
-                 "trap vectors_mapped=1 brk_ec=0x3c brk_count=1 abort_ec=0x25 abort_count=1 dfsc=7 far_matched=1",
-                 "timer source=gicv3_generic_timer ppi=30 irqs=1 deferred_while_masked=1", ready]),
+                 "trap vectors_mapped=1 brk_ec=0x3c brk_count=1 abort_ec=0x25 abort_count=1 dfsc=7 far_matched=1 "
+                 "info_write_fault=1 info_dfsc=15 info_unchanged=1",
+                 "timer source=gicv3_generic_timer ppi=30 irqs=1 deferred_while_masked=1",
+                 ready.replace("ticks=4", "el0=1 isolated=1 svc=2 returned=1 exited=1 ticks=4")]),
         }
         rows = {}
         for arch, (prefix, suffix, case, machine, cpu, stages) in streams.items():
@@ -1867,7 +1871,11 @@ class Landing(unittest.TestCase):
                             log.replace(" frames=7153", ""), log.replace("passes=2", "passes=1")):
                 with self.assertRaises(ValueError):
                     gate.frame_row(damaged, manifest, arch, 1)
-            for field in ("bootinfo_bytes=296", "bootinfo_ro=1", "stack_mapped=1", "handoff_mapped=1"):
+            syndrome = "info_err=3" if arch == "x86_64" else "info_dfsc=15"
+            user = ("el0=1", "isolated=1", "svc=2", "returned=1", "exited=1") if arch == "aarch64" else ()
+            for field in ("bootinfo_bytes=296", "bootinfo_ro=1", "stack_mapped=1", "handoff_mapped=1",
+                          "info_write_fault=1", syndrome, "info_unchanged=1",
+                          "root=1", "workers=2", "turns=4", "resumes=2", "idle=1", *user, "ticks=4", "guards=2"):
                 with self.assertRaises(ValueError):
                     gate.frame_row(log.replace(" " + field, ""), manifest, arch, 1)
             for partial in ("", log):

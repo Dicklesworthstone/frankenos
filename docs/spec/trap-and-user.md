@@ -10,6 +10,23 @@ This specification fixes the `FRM.08` safe Frame contract for `UserContext`, ker
 
 ## Objects and transitions
 
+The first Arm guest uses one linked, fixed image on the boot CPU. Its only
+EL0 pages are the program and sealed gateway (RX), a zeroed stack (RW, NX)
+and a read-only control page (NX). All four are non-global and privileged
+execute-never. The active root and its mapping generation stay pinned until
+shutdown. There is no external program input or user-controlled return PC.
+
+First run a separate EL0 read of the privileged BootInfo page. Require a
+lower-level read permission fault at the exact instruction and address, then
+discard that context. Nucleus dispatches the first native thread. It reads
+its CPU number from the control page, saves a word on its own stack and calls
+`thread_yield`. Validate the saved EL0t state and exact SVC site on the EL1
+stack. Only after redispatch may Frame return success at the sealed continuation.
+The program checks the result and its stack word before calling `thread_exit`.
+Reject unexpected traps, operands, stack positions or call order. End with
+the thread exited and no work runnable. Each accepted call costs one logical
+root CPU unit. The program uses integer registers only.
+
 1. **Validated user execution context (`UserContext`, `UserReturnPlan`).**
    * *Owner:* Active thread record (entered by Frame `UserContext::enter()`).
    * *Precondition:* Before entering or returning to unprivileged mode:

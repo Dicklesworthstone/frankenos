@@ -20,6 +20,10 @@ under `PL-sched` (G3).
 
 ## Objects and transitions
 
+On a voluntary yield, verify the caller is current on that CPU, relinquish
+the remaining slice and run the ordinary dispatch path. A sole ready thread
+may immediately run again. Yield creates no synthetic timer interrupt.
+
 Fixed constants for G1:
 
 * `PRIORITY_LEVELS = 8` (`0..=7`, higher integer means higher priority).

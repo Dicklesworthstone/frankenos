@@ -340,7 +340,7 @@ Never restart, stop, "repair" or kill the mail service or its processes. If it m
 
 ## Beads (br) — Dependency-Aware Issue Tracking
 
-The local [beads_rust](https://github.com/Dicklesworthstone/beads_rust) queue tracks the first G0 tasks. Confirm `br where` points inside this checkout. Preserve these IDs when `GOV.08` converts the full plan. Issues live in `.beads/` and are tracked in git. **`br` is non-invasive — it NEVER runs git.**
+The local [beads_rust](https://github.com/Dicklesworthstone/beads_rust) queue spans the implementation gates. Confirm `br where` points inside this checkout. Use the existing subsystem IDs and preserve them as `GOV.08` completes the graph. Issues live in `.beads/` and are tracked in git. **`br` is non-invasive — it NEVER runs git.**
 
 ```bash
 br ready                 # issues ready to work (no blockers)

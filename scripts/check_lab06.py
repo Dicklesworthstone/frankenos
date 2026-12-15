@@ -44,15 +44,17 @@ FRAME_FIELDS = {
     "x86_64": {
         "handoff": dict(nx="1", smep="1", smap="1", x2apic="1"),
         "mmu": dict(levels="4", smep="1", smap="1"),
-        "trap": dict(bp_vector="3", bp_count="1", pf_vector="14", pf_count="1", pf_err="0", cr2_matched="1"),
+        "trap": dict(bp_vector="3", bp_count="1", pf_vector="14", pf_count="1", pf_err="0", cr2_matched="1",
+                     info_write_fault="1", info_err="3", info_unchanged="1"),
         "timer": dict(source="x2apic_oneshot", tsc_monotonic="1"),
     },
     "aarch64": {
         "handoff": dict(el="1", pan="1", lse="1", gic="3"),
         "mmu": dict(levels="3", pan="1", wxn="1", pl011="9000000", gicd="8000000", gicr="80a0000", hvc="1"),
         "trap": dict(vectors_mapped="1", brk_ec="0x3c", brk_count="1", abort_ec="0x25", abort_count="1",
-                     dfsc="7", far_matched="1"),
+                     dfsc="7", far_matched="1", info_write_fault="1", info_dfsc="15", info_unchanged="1"),
         "timer": dict(source="gicv3_generic_timer", ppi="30"),
+        "ready": dict(el0="1", isolated="1", svc="2", returned="1", exited="1"),
     },
 }
 COMMON_FIELDS = {
@@ -61,7 +63,8 @@ COMMON_FIELDS = {
     "mmu": dict(granule="4096", wx="enforced", guard="unmapped", stack_mapped="1",
                 handoff_mapped="1", bootinfo_ro="1"),
     "timer": dict(irqs="1", deferred_while_masked="1"),
-    "ready": dict(granule="4096", status="brought_up", passes="2"),
+    "ready": dict(granule="4096", status="brought_up", passes="2", root="1",
+                  workers="2", turns="4", resumes="2", idle="1", ticks="4", guards="2"),
 }
 
 # Fixed allowlist of QEMU binaries and EDK2 firmware paths inspected on host.

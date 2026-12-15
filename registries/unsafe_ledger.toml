@@ -7,8 +7,8 @@
 schema = 1
 
 # ============================================================================
-# fos-boot / bin / fos-boot (crates/frame/fos-boot/src/main.rs) — 14 sites
-# Compiled per-target inventory: 13 on x86_64-unknown-uefi, 14 on aarch64-unknown-uefi (union: 14)
+# fos-boot / bin / fos-boot (crates/frame/fos-boot/src/main.rs) — 18 sites
+# Source inventory: 17 on x86_64-unknown-uefi, 18 on aarch64-unknown-uefi (union: 18)
 # ============================================================================
 
 [[sites]]
@@ -194,8 +194,8 @@ fallback = "none (volatile write required to prevent compiler elision of secret 
 no_claim = "Does not prove microarchitectural register or cache-line erasure; QEMU execution is separate from C1 proof"
 
 # ============================================================================
-# fos-frame-x86_64 / lib / fos_frame_x86_64 (crates/frame/fos-frame-x86_64/src/hw.rs) — 28 sites
-# Compiled per-target inventory: 28 on x86_64-unknown-uefi, 0 on aarch64-unknown-uefi (union: 28)
+# fos-frame-x86_64 / lib / fos_frame_x86_64 (crates/frame/fos-frame-x86_64/src/hw.rs) — 30 sites
+# Source inventory: 30 on x86_64-unknown-uefi, 0 on aarch64-unknown-uefi (union: 30)
 # ============================================================================
 
 [[sites]]
@@ -477,7 +477,7 @@ package = "fos-frame-x86_64"
 target_kind = "lib"
 target_name = "fos_frame_x86_64"
 path = "crates/frame/fos-frame-x86_64/src/hw.rs"
-line = 567
+line = 568
 invariant = "FOS-INV-01"
 safety_invariant = "Validated PML4 root identity-maps text RO+X, boot-info page RO+NX, and live stack RW+NX before loading CR3 and verifying active CR3 and CR0.WP"
 evidence = "compiled:rustc-force-warn-unsafe-code:x86_64-unknown-uefi;unit:fos-frame-x86_64-paging"
@@ -490,7 +490,7 @@ package = "fos-frame-x86_64"
 target_kind = "lib"
 target_name = "fos_frame_x86_64"
 path = "crates/frame/fos-frame-x86_64/src/hw.rs"
-line = 600
+line = 601
 invariant = "FOS-INV-01"
 safety_invariant = "Single-core BSP exclusively populates static EARLY_IDT with valid CS selector and resident stub addresses before executing lidt"
 evidence = "compiled:rustc-force-warn-unsafe-code:x86_64-unknown-uefi;unit:fos-frame-x86_64-idt"
@@ -503,7 +503,7 @@ package = "fos-frame-x86_64"
 target_kind = "lib"
 target_name = "fos_frame_x86_64"
 path = "crates/frame/fos-frame-x86_64/src/hw.rs"
-line = 635
+line = 636
 invariant = "FOS-INV-01"
 safety_invariant = "Vector 3 (#BP) gate and resident stub fos_x86_bp_stub are installed in EARLY_IDT before issuing int3"
 evidence = "compiled:rustc-force-warn-unsafe-code:x86_64-unknown-uefi;static:registry-check"
@@ -516,9 +516,9 @@ package = "fos-frame-x86_64"
 target_kind = "lib"
 target_name = "fos_frame_x86_64"
 path = "crates/frame/fos-frame-x86_64/src/hw.rs"
-line = 647
+line = 656
 invariant = "FOS-INV-01"
-safety_invariant = "Vector 14 (#PF) handler validates faulting RIP against PF_FIXUP_FAULT_RIP and redirects iretq to label 3: before dereferencing unmapped guard_addr"
+safety_invariant = "Only the boot CPU owns the two BootCells. No surviving borrows. The probe reads an unmapped guard or attempts one byte store between volatile reads of the live handoff page. Vector 14 resumes only the registered instruction at label 3 via iretq. The caller verifies CR2, error and count."
 evidence = "compiled:rustc-force-warn-unsafe-code:x86_64-unknown-uefi;static:registry-check"
 fallback = "unexpected fault RIP powers off fail-closed inside fos_x86_pf_handler"
 no_claim = "Does not verify arbitrary kernel page-fault recovery; QEMU execution is separate from C1 proof"
@@ -529,7 +529,7 @@ package = "fos-frame-x86_64"
 target_kind = "lib"
 target_name = "fos_frame_x86_64"
 path = "crates/frame/fos-frame-x86_64/src/hw.rs"
-line = 677
+line = 691
 invariant = "FOS-INV-01"
 safety_invariant = "Ring-0 cli (without nomem so compiler respects interrupt-boundary memory ordering) masks IRQs before resetting TIMER_IRQ_COUNT and programming x2APIC"
 evidence = "compiled:rustc-force-warn-unsafe-code:x86_64-unknown-uefi;static:registry-check"
@@ -542,7 +542,7 @@ package = "fos-frame-x86_64"
 target_kind = "lib"
 target_name = "fos_frame_x86_64"
 path = "crates/frame/fos-frame-x86_64/src/hw.rs"
-line = 710
+line = 724
 invariant = "FOS-INV-01"
 safety_invariant = "Vector 32 timer handler and vector 255 spurious handler are installed and IRR confirmed pending before ring-0 sti unmasks interrupts"
 evidence = "compiled:rustc-force-warn-unsafe-code:x86_64-unknown-uefi;static:registry-check"
@@ -555,7 +555,7 @@ package = "fos-frame-x86_64"
 target_kind = "lib"
 target_name = "fos_frame_x86_64"
 path = "crates/frame/fos-frame-x86_64/src/hw.rs"
-line = 720
+line = 734
 invariant = "FOS-INV-01"
 safety_invariant = "Ring-0 cli re-masks IRQs with memory clobber after x2APIC one-shot timer delivery completes"
 evidence = "compiled:rustc-force-warn-unsafe-code:x86_64-unknown-uefi;static:registry-check"
@@ -563,8 +563,8 @@ fallback = "none (architectural interrupt mask)"
 no_claim = "Does not verify subsequent scheduler interrupt re-enablement; QEMU execution is separate from C1 proof"
 
 # ============================================================================
-# fos-frame-aarch64 / lib / fos_frame_aarch64 (crates/frame/fos-frame-aarch64/src/hw.rs) — 29 sites
-# Compiled per-target inventory: 0 on x86_64-unknown-uefi, 29 on aarch64-unknown-uefi (union: 29)
+# fos-frame-aarch64 / lib / fos_frame_aarch64 (crates/frame/fos-frame-aarch64/src/hw.rs) — 31 sites
+# Source inventory: 0 on x86_64-unknown-uefi, 31 on aarch64-unknown-uefi (union: 31)
 # ============================================================================
 
 [[sites]]
@@ -820,7 +820,7 @@ package = "fos-frame-aarch64"
 target_kind = "lib"
 target_name = "fos_frame_aarch64"
 path = "crates/frame/fos-frame-aarch64/src/hw.rs"
-line = 455
+line = 466
 invariant = "FOS-INV-01"
 safety_invariant = "Break-Before-Make disables SCTLR_EL1.M at 1:1 identity PC with DAIF masked, installs checked MAIR/TCR/TTBR0/WXN, flushes TLBI VMALLE1, and re-enables MMU"
 evidence = "compiled:rustc-force-warn-unsafe-code:aarch64-unknown-uefi;unit:fos-frame-aarch64-mmu"
@@ -833,7 +833,7 @@ package = "fos-frame-aarch64"
 target_kind = "lib"
 target_name = "fos_frame_aarch64"
 path = "crates/frame/fos-frame-aarch64/src/hw.rs"
-line = 515
+line = 526
 invariant = "FOS-INV-01"
 safety_invariant = "fos_aarch64_vectors is 2048-byte aligned and mapped RO+X before writing VBAR_EL1 and synchronizing with isb"
 evidence = "compiled:rustc-force-warn-unsafe-code:aarch64-unknown-uefi;static:registry-check"
@@ -846,7 +846,7 @@ package = "fos-frame-aarch64"
 target_kind = "lib"
 target_name = "fos_frame_aarch64"
 path = "crates/frame/fos-frame-aarch64/src/hw.rs"
-line = 523
+line = 534
 invariant = "FOS-INV-01"
 safety_invariant = "VBAR_EL1 synchronous handler is installed and decodes EC=0x3C (BRK #0) advancing ELR_EL1 by 4 bytes cleanly"
 evidence = "compiled:rustc-force-warn-unsafe-code:aarch64-unknown-uefi;unit:fos-frame-aarch64-vectors"
@@ -859,9 +859,9 @@ package = "fos-frame-aarch64"
 target_kind = "lib"
 target_name = "fos_frame_aarch64"
 path = "crates/frame/fos-frame-aarch64/src/hw.rs"
-line = 535
+line = 554
 invariant = "FOS-INV-01"
-safety_invariant = "VBAR_EL1 Data Abort handler matches faulting PC against PF_FIXUP_FAULT_PC and redirects ELR_EL1 to recovery label 3: via eret"
+safety_invariant = "Only the boot CPU owns the two BootCells. No surviving borrows. The probe reads an unmapped guard or attempts one byte store between volatile reads of the live handoff page. The same-EL Data Abort handler resumes only the registered instruction at label 3 via eret. The caller verifies FAR, syndrome and count."
 evidence = "compiled:rustc-force-warn-unsafe-code:aarch64-unknown-uefi;unit:fos-frame-aarch64-vectors"
 fallback = "unmatched Data Abort PC powers off fail-closed in fos_aarch64_sync_handler"
 no_claim = "Does not prove arbitrary kernel Data Abort recovery; QEMU execution is separate from C1 proof"
@@ -872,7 +872,7 @@ package = "fos-frame-aarch64"
 target_kind = "lib"
 target_name = "fos_frame_aarch64"
 path = "crates/frame/fos-frame-aarch64/src/hw.rs"
-line = 576
+line = 601
 invariant = "FOS-INV-01"
 safety_invariant = "Masks DAIF.I and zeroes CNTP_CTL_EL0/CNTV_CTL_EL0 with memory clobber before resetting TIMER_IRQ_COUNT and programming GIC"
 evidence = "compiled:rustc-force-warn-unsafe-code:aarch64-unknown-uefi;static:registry-check"
@@ -885,7 +885,7 @@ package = "fos-frame-aarch64"
 target_kind = "lib"
 target_name = "fos_frame_aarch64"
 path = "crates/frame/fos-frame-aarch64/src/hw.rs"
-line = 617
+line = 642
 invariant = "FOS-INV-01"
 safety_invariant = "features.gic_sysregs verified ID_AA64PFR0_EL1.GIC >= 1 before enabling ICC_SRE_EL1, ICC_PMR_EL1, and ICC_IGRPEN1_EL1"
 evidence = "compiled:rustc-force-warn-unsafe-code:aarch64-unknown-uefi;unit:fos-frame-aarch64-features"
@@ -898,7 +898,7 @@ package = "fos-frame-aarch64"
 target_kind = "lib"
 target_name = "fos_frame_aarch64"
 path = "crates/frame/fos-frame-aarch64/src/hw.rs"
-line = 648
+line = 673
 invariant = "FOS-INV-01"
 safety_invariant = "Reads architectural CNTFRQ_EL0 and programs CNTP_TVAL_EL0/CNTP_CTL_EL0 for a bounded ~5ms one-shot expiry while DAIF.I is masked"
 evidence = "compiled:rustc-force-warn-unsafe-code:aarch64-unknown-uefi;static:registry-check"
@@ -911,7 +911,7 @@ package = "fos-frame-aarch64"
 target_kind = "lib"
 target_name = "fos_frame_aarch64"
 path = "crates/frame/fos-frame-aarch64/src/hw.rs"
-line = 661
+line = 686
 invariant = "FOS-INV-01"
 safety_invariant = "Read-only poll of CNTP_CTL_EL0 waiting for ISTATUS=1, IMASK=0, ENABLE=1 while DAIF.I remains masked"
 evidence = "compiled:rustc-force-warn-unsafe-code:aarch64-unknown-uefi;static:registry-check"
@@ -924,7 +924,7 @@ package = "fos-frame-aarch64"
 target_kind = "lib"
 target_name = "fos_frame_aarch64"
 path = "crates/frame/fos-frame-aarch64/src/hw.rs"
-line = 679
+line = 704
 invariant = "FOS-INV-01"
 safety_invariant = "VBAR_EL1 IRQ handler is installed and physical timer ISTATUS confirmed pending before daifclr #2 unmasks IRQs with memory clobber"
 evidence = "compiled:rustc-force-warn-unsafe-code:aarch64-unknown-uefi;static:registry-check"
@@ -937,9 +937,126 @@ package = "fos-frame-aarch64"
 target_kind = "lib"
 target_name = "fos_frame_aarch64"
 path = "crates/frame/fos-frame-aarch64/src/hw.rs"
-line = 689
+line = 714
 invariant = "FOS-INV-01"
 safety_invariant = "Re-masks DAIF.I (daifset #2; isb) with memory clobber after verifying single physical timer IRQ delivery"
 evidence = "compiled:rustc-force-warn-unsafe-code:aarch64-unknown-uefi;static:registry-check"
 fallback = "none (architectural IRQ mask)"
 no_claim = "Does not cover subsequent scheduler IRQ unmasking; QEMU execution is separate from C1 proof"
+
+[[sites]]
+id = "SITE-BOOT-015"
+package = "fos-boot"
+target_kind = "bin"
+target_name = "fos-boot"
+path = "crates/frame/fos-boot/src/main.rs"
+line = 972
+invariant = "FOS-INV-01"
+safety_invariant = "BspHeap shares only atomic metadata while exclusive disjoint page runs are owned by live allocations"
+evidence = "static:registry-check;lab09:nucleus_boot_requires_live_resumes_and_balanced_accounting"
+fallback = "Refuse allocation until the root mapping has been checked"
+no_claim = "No general SMP heap or IRQ allocator"
+
+[[sites]]
+id = "SITE-BOOT-016"
+package = "fos-boot"
+target_kind = "bin"
+target_name = "fos-boot"
+path = "crates/frame/fos-boot/src/main.rs"
+line = 978
+invariant = "FOS-INV-01"
+safety_invariant = "BspHeap has permanent aligned backing in the reserved boot image disjoint from conventional memory"
+evidence = "static:registry-check;lab09:nucleus_boot_requires_live_resumes_and_balanced_accounting"
+fallback = "Refuse entry when the active page tables do not cover all backing pages RW and NX"
+no_claim = "No general slab or dynamic growth support"
+
+[[sites]]
+id = "SITE-BOOT-017"
+package = "fos-boot"
+target_kind = "bin"
+target_name = "fos-boot"
+path = "crates/frame/fos-boot/src/main.rs"
+line = 980
+invariant = "FOS-INV-01"
+safety_invariant = "Each layout fits an aligned atomic claim of whole pages before deriving an in-bounds pointer with provenance from the backing UnsafeCell"
+evidence = "static:registry-check;lab09:nucleus_boot_requires_live_resumes_and_balanced_accounting"
+fallback = "Return null on unsupported alignment, exhaustion or fragmentation"
+no_claim = "No infallible allocation"
+
+[[sites]]
+id = "SITE-BOOT-018"
+package = "fos-boot"
+target_kind = "bin"
+target_name = "fos-boot"
+path = "crates/frame/fos-boot/src/main.rs"
+line = 992
+invariant = "FOS-INV-01"
+safety_invariant = "GlobalAlloc caller transfers a live pointer and matching original layout, release publishes its exact page mask after the last use"
+evidence = "static:registry-check;lab09:nucleus_boot_requires_live_resumes_and_balanced_accounting"
+fallback = "Refuse ready on any outstanding allocation"
+no_claim = "No protection from invalid unsafe callers"
+
+[[sites]]
+id = "SITE-X86-029"
+package = "fos-frame-x86_64"
+target_kind = "lib"
+target_name = "fos_frame_x86_64"
+path = "crates/frame/fos-frame-x86_64/src/hw.rs"
+line = 931
+invariant = "FOS-INV-01"
+safety_invariant = "Only a two-word integer worker frame and bounded timer interrupt use each aligned private stack. IF is clear across both SP transitions, the IDT preserves worker GPRs and dispatcher RSP is restored on every return"
+evidence = "static:registry-check;FRM.02:ready"
+fallback = "Stop on lost stack identity, lost or duplicate timer delivery or missing progress"
+no_claim = "No arbitrary context preemption, migration, user return or FP state switch"
+
+[[sites]]
+id = "SITE-ARM-030"
+package = "fos-frame-aarch64"
+target_kind = "lib"
+target_name = "fos_frame_aarch64"
+path = "crates/frame/fos-frame-aarch64/src/hw.rs"
+line = 965
+invariant = "FOS-INV-01"
+safety_invariant = "EL1 uses disjoint aligned stacks for two integer workers. DAIF.I is set across SP transitions, IRQ saves the live GPRs below each local frame and every path restores dispatcher SP"
+evidence = "static:registry-check;FRM.03:ready"
+fallback = "Stop on invalid frequency, lost stack identity, lost or duplicate PPI or missing progress"
+no_claim = "No arbitrary context preemption, migration, user return or FP state switch"
+
+[[sites]]
+id = "SITE-ARM-031"
+package = "fos-frame-aarch64"
+target_kind = "lib"
+target_name = "fos_frame_aarch64"
+path = "crates/frame/fos-frame-aarch64/src/hw.rs"
+line = 1032
+invariant = "FOS-INV-01"
+safety_invariant = "Only the static addresses of the two linked and aligned RX symbols are used. No dereference or untrusted entry symbol"
+evidence = "static:registry-check;FRM.03:ready"
+fallback = "Refuse an unaligned, overlapping or wrongly mapped pair"
+no_claim = "No authority to load external executable bytes"
+
+[[sites]]
+id = "SITE-ARM-032"
+package = "fos-frame-aarch64"
+target_kind = "lib"
+target_name = "fos_frame_aarch64"
+path = "crates/frame/fos-frame-aarch64/src/hw.rs"
+line = 1057
+invariant = "FOS-INV-01"
+safety_invariant = "The BSP pins and checks the sole active translation root, entry sites and reserved user stack. The fixed integer program cannot modify the EL1 frame"
+evidence = "static:registry-check;FRM.03:ready;LAB.09:el0_gateway"
+fallback = "Stop before an invalid transition or on mismatched trap metadata"
+no_claim = "No arbitrary user contexts or runtime remapping"
+
+[[sites]]
+id = "SITE-ARM-033"
+package = "fos-frame-aarch64"
+target_kind = "lib"
+target_name = "fos_frame_aarch64"
+path = "crates/frame/fos-frame-aarch64/src/hw.rs"
+line = 1100
+invariant = "FOS-INV-01"
+safety_invariant = "Separate padded RX pages. The fixed integer path saves EL1 nonvolatile registers and LR on inaccessible SP_EL1 and returns via masked EL1h with PAN set"
+evidence = "static:registry-check;FRM.03:ready"
+fallback = "Unexpected vectors stop the guest. Unrecognized calls never resume"
+no_claim = "No FP, PAC, debug migration or general exception return"
