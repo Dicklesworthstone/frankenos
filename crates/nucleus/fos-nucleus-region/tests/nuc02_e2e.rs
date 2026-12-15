@@ -210,4 +210,34 @@ fn nuc02_e2e_harness_passes_controls() {
         String::from_utf8_lossy(&out_20.stdout),
         String::from_utf8_lossy(&out_20.stderr),
     );
+
+    // Invoke `NUC.12 G1` (`fos-1m35`) integrated E2E harness against compiled `fos-nucleus-region`.
+    let out_12 = std::process::Command::new("python3")
+        .args(["-IB", "scripts/test_nuc12_e2e.py", "--bin"])
+        .arg(bin)
+        .current_dir(&root_dir)
+        .output()
+        .expect("run scripts/test_nuc12_e2e.py");
+    assert!(
+        out_12.status.success(),
+        "scripts/test_nuc12_e2e.py failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+        out_12.status.code(),
+        String::from_utf8_lossy(&out_12.stdout),
+        String::from_utf8_lossy(&out_12.stderr),
+    );
+
+    // Invoke `SEC.02 G1` (`fos-rbpb`) integrated E2E harness against compiled `fos-nucleus-region`.
+    let out_sec02 = std::process::Command::new("python3")
+        .args(["-IB", "scripts/test_sec02_e2e.py", "--bin"])
+        .arg(bin)
+        .current_dir(&root_dir)
+        .output()
+        .expect("run scripts/test_sec02_e2e.py");
+    assert!(
+        out_sec02.status.success(),
+        "scripts/test_sec02_e2e.py failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+        out_sec02.status.code(),
+        String::from_utf8_lossy(&out_sec02.stdout),
+        String::from_utf8_lossy(&out_sec02.stderr),
+    );
 }

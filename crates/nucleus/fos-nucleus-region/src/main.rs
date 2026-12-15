@@ -15,6 +15,9 @@ use fos_nucleus_region::cx::{
     CxError, CxManager, CxWire, DEADLINE_NEVER, DeriveRequest, EffectMask, EnforcementMode,
     LabelSet, PrincipalKind, PrincipalRef, reference_derive_limits,
 };
+use fos_nucleus_region::evidence::{
+    AUDIT_RECORD_BYTES, AuditKind, EffectClass, EvidenceError, EvidenceRuntime,
+};
 use fos_nucleus_region::finalizer::{
     ActorDisposition, BudgetPacer, FinalizerError, FinalizerRuntime, GuestPhase,
     PREEMPTION_POINT_BOUND, PerCpuEscrow, TEARDOWN_RESERVE_PER_MAPPING,
@@ -32,6 +35,9 @@ use fos_nucleus_region::process::{
 use fos_nucleus_region::ring::{
     CompletionRing, CqeStatus, DelegatedCxSlot, OpId, PollingBinding, RegBufState, RingError,
     RingPageLayout, SQE_FLAG_EXPLICIT_CX, SQE_FLAG_LINK, Sqe, SqeOp, ring_distance, ring_slot,
+};
+use fos_nucleus_region::zone::{
+    ChildZoneSpec, ZoneCapGrant, ZoneError, ZoneEventKind, ZoneId, ZoneManager, ZoneRole,
 };
 use fos_nucleus_region::{
     Budget, CancelKind, CleanupState, ObligationDecision, Payer, ROOT_REGION, RegionError,
@@ -2834,6 +2840,455 @@ fn cmd_nuc20(case_id: &str) -> Result<(), String> {
     }
 }
 
+fn cmd_nuc12(case_id: &str) -> Result<(), String> {
+    let mut alloc = AllocBudget::unlimited();
+    match case_id {
+        "fos-3c5l-saturate-ordinary-preserve-handle-allow-teardown" => {
+            // 2 ordinary slots, 2 teardown reserve slots, 2 supervision reserve slots, 4 telemetry slots!
+            let mut rt = EvidenceRuntime::try_new(2, 2, 2, 4, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.add_region_node(0, None, 0, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.add_region_node(1, Some(0), 1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.add_region_node(2, Some(0), 2, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.register_handle(501, 1, ObjectKind::File, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            // Two zones on CPU 0: Zone 1 funded for 3 denials, Zone 2 funded for 3 denials!
+            rt.register_zone(1, 0, 3 * AUDIT_RECORD_BYTES, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.register_zone(2, 0, 3 * AUDIT_RECORD_BYTES, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+
+            // Rule 2 fair-share: Zone 1 claims slot 1, then attempts slot 2 -> MUST leave Zone 2 its 1st slot!
+            let r1 = rt
+                .try_reserve_ordinary_sync(1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.commit_ordinary_audit(r1.id, 1, AuditKind::FlowDenial, 10, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if rt.try_reserve_ordinary_sync(1, &mut alloc)
+                != Err(EvidenceError::WouldBlockAuditCapacity)
+            {
+                return Err("Zone 1 stole Zone 2's protected 1st ordinary slot".into());
+            }
+            // Zone 2 claims its 1st slot -> ordinary ring is now 2/2 FULL!
+            let r2 = rt
+                .try_reserve_ordinary_sync(2, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.commit_ordinary_audit(r2.id, 2, AuditKind::FlowDenial, 20, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+
+            // Kind-S audited synchronous handle move under full ordinary ring ->
+            // MUST return WouldBlockAuditCapacity IMMEDIATELY and preserve handle owner & generation!
+            if rt.audited_sync_handle_move(1, 501, 1, 2, true, &mut alloc)
+                != Err(EvidenceError::WouldBlockAuditCapacity)
+            {
+                return Err("kind-S move did not return WouldBlockAuditCapacity".into());
+            }
+            let h_after = rt.handle(501).ok_or("missing handle 501")?;
+            if h_after.owner_region != 1 || h_after.generation != 1 {
+                return Err("refused kind-S move mutated handle ownership or generation!".into());
+            }
+
+            // Blocking call waits cancellably; cancelling before admission emits ZERO audit records!
+            let wid = rt
+                .enqueue_blocking_audit_wait(1, AuditKind::FlowDenial, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.cancel_blocking_wait(wid).map_err(|e| format!("{e:?}"))?;
+            if rt.ordinary_len() != 2 {
+                return Err("cancelled pre-admission waiter emitted audit record".into());
+            }
+
+            // Rule 3 (`FOS-INV-33`): Teardown & Supervision restart proceed via dedicated reserves!
+            let td_ok = rt
+                .emit_teardown_audit(1, 1, AuditKind::ForcedFinalization, 1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let sup_ok = rt
+                .emit_supervision_restart(0, 0xB10C, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if !td_ok || !sup_ok || rt.audit_degraded() {
+                return Err("reserved teardown or supervision restart failed unexpectedly".into());
+            }
+
+            // Drain rings, then retry the controlled denial -> records EXACTLY 1 denial & preserves handle!
+            let _ = rt.witnessd_drain_and_record_gap(true);
+            let moved = rt
+                .audited_sync_handle_move(1, 501, 1, 2, true, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if moved
+                || rt.ordinary_len() != 1
+                || rt.handle(501).ok_or("h")?.owner_region != 1
+            {
+                return Err("retry after drain did not record exact single denial".into());
+            }
+
+            // Looping zone exhausts its own budget & latches tombstone while neighbour still succeeds!
+            let _ = rt.witnessd_drain_and_record_gap(true);
+            let r1_last = rt
+                .try_reserve_ordinary_sync(1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.commit_ordinary_audit(r1_last.id, 1, AuditKind::FlowDenial, 30, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if rt.try_reserve_ordinary_sync(1, &mut alloc) != Err(EvidenceError::BudgetExhausted)
+                || !rt.zone(1).map_err(|e| format!("{e:?}"))?.tombstone_latched
+            {
+                return Err("exhausted zone did not fail with BudgetExhausted + tombstone".into());
+            }
+            // Neighbour Zone 2 STILL proceeds!
+            let r2_next = rt
+                .try_reserve_ordinary_sync(2, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.release_reservation(r2_next.id)
+                .map_err(|e| format!("{e:?}"))?;
+
+            // Migrate 100 zones across 128 CPUs with paused consumer -> ZERO placement stalls!
+            for zid in 100..200u64 {
+                rt.register_zone(zid, (zid % 128) as u16, 128, &mut alloc)
+                    .map_err(|e| format!("{e:?}"))?;
+                rt.migrate_zone(zid, ((zid + 37) % 128) as u16)
+                    .map_err(|e| format!("{e:?}"))?;
+            }
+            rt.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-3c5l\",\"case\":\"{case_id}\",\"handle_preserved\":true,\"teardown_allowed\":true,\"supervision_allowed\":true,\"single_denial_on_retry\":true,\"migrated_zones\":100}}"
+            );
+            Ok(())
+        }
+        "fos-14yn-telemetry-overflow-audit-degraded-and-scoped-enum" => {
+            let mut rt = EvidenceRuntime::try_new(2, 1, 1, 3, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            // Region tree: root(0) -> branch_a(1) -> leaf_a(3); root(0) -> sibling_b(2) -> leaf_b(4)
+            rt.add_region_node(0, None, 0, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.add_region_node(1, Some(0), 1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.add_region_node(2, Some(0), 2, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.add_region_node(3, Some(1), 1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.add_region_node(4, Some(2), 2, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.register_handle(1001, 1, ObjectKind::File, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.register_handle(1002, 3, ObjectKind::ChannelEndpoint, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.register_handle(2001, 2, ObjectKind::File, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.register_handle(2002, 4, ObjectKind::Port, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+
+            // 1. Stop consumer through telemetry overflow (cap=3, emit 8 -> exact 5 gaps)!
+            for i in 0..8u64 {
+                rt.emit_telemetry(0x7ACE, i + 1, 1, 10, 0, &mut alloc)
+                    .map_err(|e| format!("{e:?}"))?;
+            }
+            if rt.telemetry_dropped_total() != 5 {
+                return Err(format!(
+                    "expected 5 telemetry drops, got {}",
+                    rt.telemetry_dropped_total()
+                ));
+            }
+
+            // 2. Overflow teardown reserve (cap=1, emit 3 -> 1 queued, 2 counted drops, sticky audit_degraded)!
+            let td1 = rt
+                .emit_teardown_audit(1, 1, AuditKind::ForcedFinalization, 1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let td2 = rt
+                .emit_teardown_audit(1, 1, AuditKind::Revocation, 2, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let td3 = rt
+                .emit_teardown_audit(1, 1, AuditKind::Revocation, 3, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let drops = rt.audit_drops_by_kind();
+            if !td1
+                || td2
+                || td3
+                || !rt.audit_degraded()
+                || drops[AuditKind::Revocation as usize] != 2
+                || rt.check_permit_allowed(EffectClass::R2) != Err(EvidenceError::AuditDegraded)
+                || rt.check_permit_allowed(EffectClass::R3) != Err(EvidenceError::AuditDegraded)
+                || rt.check_permit_allowed(EffectClass::R1).is_err()
+            {
+                return Err("audit-degraded drops or R2/R3 permit gate failed".into());
+            }
+
+            // 3. Scoped enumeration under region 1 requires INSPECT and strictly EXCLUDES siblings (2, 4)!
+            if rt.enumerate_subtree(1, false, &mut alloc).err()
+                != Some(EvidenceError::MissingInspectRight)
+            {
+                return Err("enumerate_subtree succeeded without INSPECT right".into());
+            }
+            let cut = rt
+                .enumerate_subtree(1, true, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.verify_enumeration_cut(&cut)
+                .map_err(|e| format!("{e:?}"))?;
+            let ids: Vec<u64> = cut.records.as_slice().iter().map(|r| r.object_id).collect();
+            if ids != [1001, 1002] {
+                return Err(format!("scoped enumeration returned wrong objects: {ids:?}"));
+            }
+
+            // 4. Drain WITHOUT gap record keeps audit_degraded sticky; drain WITH gap record clears it!
+            let d1 = rt.witnessd_drain_and_record_gap(false);
+            if d1.degraded_cleared || !rt.audit_degraded() {
+                return Err("audit_degraded cleared without explicit gap record!".into());
+            }
+            let d2 = rt.witnessd_drain_and_record_gap(true);
+            if !d2.degraded_cleared
+                || rt.audit_degraded()
+                || d2.telemetry_gaps_recorded != 5
+                || d2.audit_drops_recorded[AuditKind::Revocation as usize] != 2
+                || rt.check_permit_allowed(EffectClass::R3).is_err()
+            {
+                return Err(format!("gap drain did not clear degraded cleanly: {d2:?}"));
+            }
+            rt.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-14yn\",\"case\":\"{case_id}\",\"telemetry_gaps\":5,\"revocation_drops\":2,\"siblings_excluded\":true,\"degraded_cleared_after_gap\":true}}"
+            );
+            Ok(())
+        }
+        other => Err(format!("unknown nuc12 case `{other}`")),
+    }
+}
+
+fn cmd_sec02(case_id: &str) -> Result<(), String> {
+    let mut alloc = AllocBudget::unlimited();
+    let root_caps = [
+        ZoneCapGrant {
+            object_id: 10,
+            rights: Rights::READ.union(Rights::WRITE),
+            path_hash: 0x1111,
+            standing_grant: false,
+        },
+        ZoneCapGrant {
+            object_id: 20,
+            rights: Rights::READ,
+            path_hash: 0x2222,
+            standing_grant: true,
+        },
+    ];
+    let root_budget = Budget {
+        cost: 1000,
+        cpu: 5000,
+        traffic: Traffic::ZERO,
+        memory_guarantee: 256,
+        memory_limit: 512,
+        priority_ceiling: 2,
+        deadline: 10_000,
+    };
+    let root_clear = LabelSet::new(0x000F, 0x00FF, 0x000F, 0x000F);
+    let root_init = LabelSet::new(0x0001, 0x00FF, 0x0001, 0x0001);
+    let mut zm = ZoneManager::try_new_root(
+        ROOT_REGION,
+        1,
+        &root_caps,
+        root_budget,
+        root_clear,
+        root_init,
+        &mut alloc,
+    )
+    .map_err(|e| format!("{e:?}"))?;
+
+    match case_id {
+        "fos-gu1g-reject-capability-outside-parent-preserve-balance" => {
+            let outside_caps = [ZoneCapGrant {
+                object_id: 99, // NOT in parent descriptor!
+                rights: Rights::READ,
+                path_hash: 0x9999,
+                standing_grant: false,
+            }];
+            let wider_rights_caps = [ZoneCapGrant {
+                object_id: 20,
+                rights: Rights::READ.union(Rights::WRITE), // parent only has READ!
+                path_hash: 0x2222,
+                standing_grant: false,
+            }];
+            let child_budget = Budget {
+                cost: 300,
+                cpu: 1200,
+                traffic: Traffic::ZERO,
+                memory_guarantee: 64,
+                memory_limit: 256,
+                priority_ceiling: 4,
+                deadline: 8000,
+            };
+            let base_spec = ChildZoneSpec {
+                name_hash: 0xA001,
+                template_hash: 0x7001,
+                owner_principal: 2,
+                personality: Personality::Native,
+                role: ZoneRole::AgentHarness,
+                depot_image_digest: 0xD001,
+                capabilities: &outside_caps,
+                budget: child_budget,
+                clearance: LabelSet::new(0x0003, 0x00FF, 0x0003, 0x0003),
+                initial_label: root_init,
+                allow_zone_create: true,
+                mediation_level: 1,
+            };
+            let before_cost = zm.zone(ZoneId(0)).map_err(|e| format!("{e:?}"))?.free_cost;
+            let before_cpu = zm.zone(ZoneId(0)).map_err(|e| format!("{e:?}"))?.free_cpu;
+            let before_zones = zm.zone_count();
+
+            if zm.create_child_zone(ZoneId(0), &base_spec, &mut alloc)
+                != Err(ZoneError::CapabilityExceedsParent)
+                || zm.create_child_zone(
+                    ZoneId(0),
+                    &ChildZoneSpec {
+                        capabilities: &wider_rights_caps,
+                        ..base_spec.clone()
+                    },
+                    &mut alloc,
+                ) != Err(ZoneError::CapabilityExceedsParent)
+            {
+                return Err("out-of-parent capability or rights escalation was not refused".into());
+            }
+            // Verify parent funded balance & zone count are 100% preserved!
+            let p_after = zm.zone(ZoneId(0)).map_err(|e| format!("{e:?}"))?;
+            if p_after.free_cost != before_cost
+                || p_after.free_cpu != before_cpu
+                || zm.zone_count() != before_zones
+            {
+                return Err("failed child creation altered parent funded balance".into());
+            }
+
+            // Attenuated child succeeds, carves exact budget, and emits Witness record!
+            let atten_caps = [ZoneCapGrant {
+                object_id: 10,
+                rights: Rights::READ, // strictly attenuated from READ|WRITE!
+                path_hash: 0x1111,
+                standing_grant: false,
+            }];
+            let child_id = zm
+                .create_child_zone(
+                    ZoneId(0),
+                    &ChildZoneSpec {
+                        capabilities: &atten_caps,
+                        ..base_spec
+                    },
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            zm.bump_policy_epoch(child_id, 2, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if zm.zone(ZoneId(0)).map_err(|e| format!("{e:?}"))?.free_cost != 700
+                || zm.witness_log().len() != 3
+                || zm.witness_log()[2].event_kind != ZoneEventKind::DescriptorUpdated
+            {
+                return Err("attenuated child carve or Witness descriptor log mismatch".into());
+            }
+            zm.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-gu1g\",\"case\":\"{case_id}\",\"outside_cap_refused\":true,\"parent_balance_preserved\":true,\"witness_events\":{}}}",
+                zm.witness_log().len()
+            );
+            Ok(())
+        }
+        "fos-4gf0-refuse-clearance-elevation-and-sibling-close-isolation" => {
+            let valid_caps = [ZoneCapGrant {
+                object_id: 10,
+                rights: Rights::READ,
+                path_hash: 0x1111,
+                standing_grant: false,
+            }];
+            let sib_budget = Budget {
+                cost: 250,
+                cpu: 1000,
+                traffic: Traffic::ZERO,
+                memory_guarantee: 64,
+                memory_limit: 256,
+                priority_ceiling: 4,
+                deadline: 8000,
+            };
+            // 1. Request clearance ABOVE parent's ceiling (0x001F > 0x000F) -> REFUSED!
+            let elev_spec = ChildZoneSpec {
+                name_hash: 0xB001,
+                template_hash: 0x7002,
+                owner_principal: 3,
+                personality: Personality::Native,
+                role: ZoneRole::Helper,
+                depot_image_digest: 0xD002,
+                capabilities: &valid_caps,
+                budget: sib_budget,
+                clearance: LabelSet::new(0x001F, 0x00FF, 0x000F, 0x000F),
+                initial_label: root_init,
+                allow_zone_create: false,
+                mediation_level: 1,
+            };
+            if zm.create_child_zone(ZoneId(0), &elev_spec, &mut alloc)
+                != Err(ZoneError::ClearanceExceedsParent)
+            {
+                return Err("clearance elevation above parent ceiling was not refused".into());
+            }
+
+            // 2. Create two funded sibling zones A and B; open an obligation on B, spend partial budget on A!
+            let ok_spec = ChildZoneSpec {
+                clearance: LabelSet::new(0x0007, 0x00FF, 0x0007, 0x0007),
+                ..elev_spec
+            };
+            let sib_a = zm
+                .create_child_zone(ZoneId(0), &ok_spec, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let sib_b = zm
+                .create_child_zone(
+                    ZoneId(0),
+                    &ChildZoneSpec {
+                        name_hash: 0xB002,
+                        ..ok_spec
+                    },
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            zm.spend_zone_budget(sib_a, 80, 300)
+                .map_err(|e| format!("{e:?}"))?;
+            zm.spend_zone_budget(sib_b, 40, 100)
+                .map_err(|e| format!("{e:?}"))?;
+            zm.open_obligation(sib_b).map_err(|e| format!("{e:?}"))?;
+            // Closing sib_b with live obligation MUST fail!
+            if zm.close_zone(sib_b, &mut alloc) != Err(ZoneError::PendingObligationsRemain) {
+                return Err("zone closed with pending obligation".into());
+            }
+
+            // 3. Close funded sibling A -> refunds 170 cost & 700 cpu to root, charges 80 cost & 300 cpu;
+            //    sibling B retains exact balance (210 free, 40 spent) & 1 pending obligation!
+            zm.close_zone(sib_a, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let p_now = zm.zone(ZoneId(0)).map_err(|e| format!("{e:?}"))?;
+            let b_now = zm.zone(sib_b).map_err(|e| format!("{e:?}"))?;
+            if p_now.free_cost != 670
+                || p_now.spent_cost != 80
+                || b_now.free_cost != 210
+                || b_now.spent_cost != 40
+                || b_now.pending_obligations != 1
+            {
+                return Err("sibling close violated parent refund or sibling isolation".into());
+            }
+            zm.verify_invariants().map_err(|e| format!("{e:?}"))?;
+
+            // 4. Negative control: seeded clearance corruption MUST be caught by monotonicity oracle!
+            zm.corrupt_child_clearance_for_test(
+                sib_b,
+                LabelSet::new(0x00FF, 0x00FF, 0x00FF, 0x00FF),
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            if zm.verify_invariants()
+                != Err(ZoneError::InvariantViolation(
+                    "child clearance exceeds parent ceiling",
+                ))
+            {
+                return Err("monotonicity oracle missed seeded clearance elevation".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-4gf0\",\"case\":\"{case_id}\",\"elevation_refused\":true,\"sibling_budget_intact\":true,\"sibling_obligations\":1,\"seeded_fault_caught\":true}}"
+            );
+            Ok(())
+        }
+        other => Err(format!("unknown sec02 case `{other}`")),
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     let res = match args.get(1).map(String::as_str) {
@@ -2864,8 +3319,16 @@ fn main() -> ExitCode {
             Some(c) => cmd_nuc20(c),
             None => Err("usage: fos-nucleus-region nuc20 <case>".into()),
         },
+        Some("nuc12") => match args.get(2).map(String::as_str) {
+            Some(c) => cmd_nuc12(c),
+            None => Err("usage: fos-nucleus-region nuc12 <case>".into()),
+        },
+        Some("sec02") => match args.get(2).map(String::as_str) {
+            Some(c) => cmd_sec02(c),
+            None => Err("usage: fos-nucleus-region sec02 <case>".into()),
+        },
         _ => Err(
-            "usage: fos-nucleus-region <hand-worked|scenario|permit-matrix|nuc13|nuc07|nuc08|nuc17|nuc11|nuc20>"
+            "usage: fos-nucleus-region <hand-worked|scenario|permit-matrix|nuc13|nuc07|nuc08|nuc17|nuc11|nuc20|nuc12|sec02>"
                 .into(),
         ),
     };

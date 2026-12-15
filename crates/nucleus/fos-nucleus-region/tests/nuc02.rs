@@ -1474,4 +1474,156 @@ fn verify_nuc11_and_nuc20_unit_suite() {
         TEARDOWN_RESERVE_PER_MAPPING
     );
     fin.verify_invariants().unwrap();
+
+    // NUC.12 G1 (`fos-u5o0i`) & SEC.02 G1 (`fos-b9wwz`) focused unit controls!
+    verify_nuc12_and_sec02_unit_suite();
+}
+
+fn verify_nuc12_and_sec02_unit_suite() {
+    use fos_nucleus_object::ObjectKind;
+    use fos_nucleus_region::cx::LabelSet;
+    use fos_nucleus_region::evidence::{
+        AUDIT_RECORD_BYTES, EffectClass, EvidenceError, EvidenceRuntime,
+    };
+    use fos_nucleus_region::gateway::Personality;
+    use fos_nucleus_region::zone::{
+        ChildZoneSpec, ZoneCapGrant, ZoneError, ZoneId, ZoneManager, ZoneRole,
+    };
+
+    let mut alloc = AllocBudget::unlimited();
+
+    // NUC.12: telemetry overwrite cursor resets cleanly after drain; invalid target region releases
+    // reserved audit slot; supervision reserve saturation latches audit_degraded and blocks R2/R3!
+    let mut ev = EvidenceRuntime::try_new(2, 1, 1, 2, &mut alloc).unwrap();
+    ev.add_region_node(0, None, 0, &mut alloc).unwrap();
+    ev.register_zone(1, 0, 4 * AUDIT_RECORD_BYTES, &mut alloc)
+        .unwrap();
+    ev.register_handle(1, 0, ObjectKind::File, &mut alloc)
+        .unwrap();
+    assert_eq!(
+        ev.audited_sync_handle_move(1, 1, 0, 999, false, &mut alloc),
+        Err(EvidenceError::InvalidRegion)
+    );
+    // Reservation was cleanly released -> both ordinary slots still free!
+    let r = ev.try_reserve_ordinary_sync(1, &mut alloc).unwrap();
+    ev.release_reservation(r.id).unwrap();
+    // Saturate supervision reserve (cap=1, emit 2) -> audit_degraded set & R2/R3 denied!
+    assert_eq!(ev.emit_supervision_restart(0, 1, &mut alloc), Ok(true));
+    assert_eq!(ev.emit_supervision_restart(0, 2, &mut alloc), Ok(false));
+    assert!(ev.audit_degraded());
+    assert_eq!(ev.supervision_drops(), 1);
+    assert_eq!(
+        ev.check_permit_allowed(EffectClass::R2),
+        Err(EvidenceError::AuditDegraded)
+    );
+    // Telemetry ring overwrite cursor resets after drain!
+    for i in 0..3 {
+        ev.emit_telemetry(1, i, 1, 1, 0, &mut alloc).unwrap();
+    }
+    let rep = ev.witnessd_drain_and_record_gap(true);
+    assert!(rep.degraded_cleared);
+    assert_eq!(rep.supervision_drops_recorded, 1);
+    assert_eq!(rep.telemetry_gaps_recorded, 1);
+    ev.emit_telemetry(1, 10, 1, 1, 0, &mut alloc).unwrap();
+    ev.emit_telemetry(1, 11, 1, 1, 0, &mut alloc).unwrap();
+    ev.emit_telemetry(1, 12, 1, 1, 0, &mut alloc).unwrap();
+    ev.verify_invariants().unwrap();
+
+    // SEC.02: AgentExec MUST reject standing grants (§22.4 session pair); parent cannot close while
+    // child zone is still open; child cannot exceed parent's deadline or priority ceiling!
+    let caps = [ZoneCapGrant {
+        object_id: 1,
+        rights: Rights::READ,
+        path_hash: 0xAA,
+        standing_grant: true,
+    }];
+    let root_b = Budget {
+        cost: 100,
+        cpu: 200,
+        traffic: Traffic::ZERO,
+        memory_guarantee: 16,
+        memory_limit: 32,
+        priority_ceiling: 3,
+        deadline: 500,
+    };
+    let clr = LabelSet::new(0xF, 0xFF, 0xF, 0xF);
+    let init = LabelSet::new(0x1, 0xFF, 0x1, 0x1);
+    let mut zm = ZoneManager::try_new_root(0, 1, &caps, root_b, clr, init, &mut alloc).unwrap();
+    let exec_standing = ChildZoneSpec {
+        name_hash: 1,
+        template_hash: 1,
+        owner_principal: 2,
+        personality: Personality::Native,
+        role: ZoneRole::AgentExec,
+        depot_image_digest: 1,
+        capabilities: &caps,
+        budget: Budget {
+            cost: 20,
+            cpu: 40,
+            traffic: Traffic::ZERO,
+            memory_guarantee: 4,
+            memory_limit: 16,
+            priority_ceiling: 5,
+            deadline: 400,
+        },
+        clearance: clr,
+        initial_label: init,
+        allow_zone_create: false,
+        mediation_level: 1,
+    };
+    assert_eq!(
+        zm.create_child_zone(ZoneId(0), &exec_standing, &mut alloc),
+        Err(ZoneError::SessionSplitViolated)
+    );
+    let non_standing = [ZoneCapGrant {
+        standing_grant: false,
+        ..caps[0]
+    }];
+    // Priority ceiling lower (more privileged) than parent or deadline later than parent refused!
+    assert_eq!(
+        zm.create_child_zone(
+            ZoneId(0),
+            &ChildZoneSpec {
+                capabilities: &non_standing,
+                budget: Budget {
+                    priority_ceiling: 1,
+                    ..exec_standing.budget
+                },
+                ..exec_standing.clone()
+            },
+            &mut alloc,
+        ),
+        Err(ZoneError::PriorityCeilingInvalid)
+    );
+    assert_eq!(
+        zm.create_child_zone(
+            ZoneId(0),
+            &ChildZoneSpec {
+                capabilities: &non_standing,
+                budget: Budget {
+                    deadline: 600,
+                    ..exec_standing.budget
+                },
+                ..exec_standing.clone()
+            },
+            &mut alloc,
+        ),
+        Err(ZoneError::DeadlineExceedsParent)
+    );
+    let c = zm
+        .create_child_zone(
+            ZoneId(0),
+            &ChildZoneSpec {
+                capabilities: &non_standing,
+                ..exec_standing
+            },
+            &mut alloc,
+        )
+        .unwrap();
+    assert_eq!(
+        zm.close_zone(ZoneId(0), &mut alloc),
+        Err(ZoneError::LiveChildZonesRemain)
+    );
+    zm.close_zone(c, &mut alloc).unwrap();
+    zm.verify_invariants().unwrap();
 }
