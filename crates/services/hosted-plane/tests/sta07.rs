@@ -1,0 +1,189 @@
+//! `STA.07 G2` (`fos-qbvtt`: `fos-vezt`, `fos-ckj7`, `fos-a2p2`) integration tests.
+#![forbid(unsafe_code)]
+
+use hosted_plane::config::{
+    BatchKind, ConfigError, ConfigTransactor, ConfigValue, TrialOutcome,
+};
+use hosted_plane::witness::{HostedWitness, ProfileJail};
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
+
+fn temp_profile(label: &str) -> PathBuf {
+    let n = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+    let dir = env::temp_dir().join(format!("fos-sta07-{label}-{}-{n}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+#[test]
+fn fos_vezt_race_authority_head_schema_owner_and_one_way_generated_views() {
+    let root = temp_profile("vezt");
+    let jail = ProfileJail::open(&root).unwrap();
+    let mut witness = HostedWitness::open(&jail, "witness.jsonl").unwrap();
+    let mut tx = ConfigTransactor::new(ConfigTransactor::default_system_schema());
+
+    let head0 = tx.authority_head().to_string();
+    let mut a = BTreeMap::new();
+    a.insert("net.dns.nameserver".into(), ConfigValue::Text("10.10.0.53".into()));
+    let mut b = BTreeMap::new();
+    b.insert("net.dns.nameserver".into(), ConfigValue::Text("10.20.0.53".into()));
+
+    // First commit wins; second with same predecessor fails with rebase info & views unchanged!
+    let rev1 = tx
+        .commit_batch(&mut witness, "op-a", "admin:net", &head0, a)
+        .unwrap();
+    let views1 = tx.generated_views().clone();
+    assert!(views1.resolv_conf.contains("nameserver 10.10.0.53"));
+
+    match tx.commit_batch(&mut witness, "op-b", "admin:net", &head0, b) {
+        Err(ConfigError::AuthorityHeadMismatch {
+            expected,
+            current,
+            intervening,
+        }) => {
+            assert_eq!(expected, head0);
+            assert_eq!(current, rev1.new_head);
+            assert_eq!(intervening.len(), 1);
+            assert_eq!(intervening[0].revision, 1);
+        }
+        other => panic!("expected AuthorityHeadMismatch, got {other:?}"),
+    }
+    assert_eq!(tx.generated_views(), &views1);
+
+    // Schema bounds & owner enforcement fail closed!
+    let mut bad_range = BTreeMap::new();
+    bad_range.insert("service.ffsd.max_dirty_mb".into(), ConfigValue::Uint(1));
+    assert!(matches!(
+        tx.commit_batch(&mut witness, "op-range", "admin:sys", &rev1.new_head, bad_range),
+        Err(ConfigError::SchemaViolation(_))
+    ));
+    let mut wrong_owner = BTreeMap::new();
+    wrong_owner.insert("service.ffsd.max_dirty_mb".into(), ConfigValue::Uint(128));
+    assert!(matches!(
+        tx.commit_batch(&mut witness, "op-owner", "admin:net", &rev1.new_head, wrong_owner),
+        Err(ConfigError::OwnerPermissionDenied { .. })
+    ));
+
+    // Rollback appends a new revision restoring prior values WITHOUT rewriting history!
+    tx.spend_authority(&mut witness, "op-spend", "admin:net", 4).unwrap();
+    let rb = tx.rollback_to_revision(&mut witness, "op-rb", "admin:sys", 0).unwrap();
+    assert_eq!(rb.kind, BatchKind::Rollback);
+    assert_eq!(tx.revision(), 2);
+    assert_eq!(tx.history().len(), 2);
+    assert_eq!(
+        tx.effective("net.dns.nameserver"),
+        Some(&ConfigValue::Text("10.0.0.53".into()))
+    );
+    assert_eq!(tx.spent_authority_units(), 4, "rollback MUST NOT rewind spent authority");
+
+    // Generated views NEVER flow back!
+    assert!(matches!(
+        tx.attempt_reverse_import_generated_view("/etc/hosts", "1.2.3.4 evil"),
+        Err(ConfigError::GeneratedViewReadOnly(_))
+    ));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn fos_ckj7_config_trial_withheld_health_reverts_advancing_history_and_retaining_authority() {
+    let root = temp_profile("ckj7");
+    let jail = ProfileJail::open(&root).unwrap();
+    let mut witness = HostedWitness::open(&jail, "witness.jsonl").unwrap();
+    let mut tx = ConfigTransactor::new(ConfigTransactor::default_system_schema());
+
+    // Freeze shared early config during an image trial!
+    tx.set_image_trial_active(true);
+    let h0 = tx.authority_head().to_string();
+    let mut early = BTreeMap::new();
+    early.insert("boot.early.serial_baud".into(), ConfigValue::Uint(230_400));
+    assert!(matches!(
+        tx.commit_batch(&mut witness, "op-early", "admin:sys", &h0, early),
+        Err(ConfigError::SharedEarlyConfigFrozenDuringImageTrial(_))
+    ));
+    tx.set_image_trial_active(false);
+
+    // Commit baseline DNS, spend authority, start trial, spend MORE authority, withhold health!
+    let mut good = BTreeMap::new();
+    good.insert("net.dns.nameserver".into(), ConfigValue::Text("10.1.0.53".into()));
+    let r1 = tx.commit_batch(&mut witness, "op-good", "admin:net", &h0, good).unwrap();
+    tx.spend_authority(&mut witness, "op-auth-a", "admin:net", 7).unwrap();
+
+    let mut risky = BTreeMap::new();
+    risky.insert("net.dns.nameserver".into(), ConfigValue::Text("10.250.0.53".into()));
+    let trial = tx
+        .start_config_trial(&mut witness, "t-1", "admin:net", &r1.new_head, risky, 100)
+        .unwrap();
+    assert_eq!(tx.revision(), 2);
+    tx.spend_authority(&mut witness, "op-auth-b", "admin:net", 3).unwrap();
+
+    // Cut BEFORE health credit (withhold health) -> automatic guarded revert!
+    let res = tx
+        .evaluate_trial_cut(&mut witness, "op-t1-cut", "admin:net", 101, false)
+        .unwrap();
+    assert_eq!(res, TrialOutcome::Reverted);
+    assert_eq!(tx.revision(), 3, "revert must advance history");
+    assert_ne!(tx.authority_head(), trial.lkg_head);
+    assert_eq!(tx.history().last().unwrap().kind, BatchKind::GuardedTrialRevert);
+    assert_eq!(
+        tx.effective("net.dns.nameserver"),
+        Some(&ConfigValue::Text("10.1.0.53".into()))
+    );
+    assert_eq!(tx.spent_authority_units(), 10, "spent authority MUST be retained across revert");
+    assert!(tx.generated_views().resolv_conf.contains("nameserver 10.1.0.53"));
+
+    // Cut AFTER health credit -> trial confirms cleanly!
+    let h3 = tx.authority_head().to_string();
+    let mut good2 = BTreeMap::new();
+    good2.insert("net.dns.nameserver".into(), ConfigValue::Text("10.7.0.53".into()));
+    tx.start_config_trial(&mut witness, "t-2", "admin:net", &h3, good2, 200)
+        .unwrap();
+    let res2 = tx
+        .evaluate_trial_cut(&mut witness, "op-t2-cut", "admin:net", 150, true)
+        .unwrap();
+    assert_eq!(res2, TrialOutcome::Confirmed);
+    assert_eq!(
+        tx.effective("net.dns.nameserver"),
+        Some(&ConfigValue::Text("10.7.0.53".into()))
+    );
+    assert_eq!(tx.spent_authority_units(), 10);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn fos_a2p2_python_e2e_harness_passes() {
+    let bin = env::var("FOS_TEST_BIN")
+        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_hosted-plane").to_string());
+    let repo_root = env::var("FOS_REPO_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .and_then(|p| p.parent())
+                .and_then(|p| p.parent())
+                .expect("repo root")
+                .to_path_buf()
+        });
+    let out = Command::new("python3")
+        .arg("-IB")
+        .arg(repo_root.join("scripts/test_sta07_e2e.py"))
+        .arg("--bin")
+        .arg(&bin)
+        .current_dir(&repo_root)
+        .output()
+        .expect("invoke test_sta07_e2e.py");
+    assert!(
+        out.status.success(),
+        "test_sta07_e2e.py failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

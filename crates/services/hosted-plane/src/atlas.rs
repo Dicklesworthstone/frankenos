@@ -107,6 +107,15 @@ impl HostedAtlas {
         atlas
     }
 
+    /// Rebuild an in-memory Atlas view strictly from a verified slice of Witness records.
+    pub fn rebuild_from_records(records: &[WitnessRecord]) -> Result<Self, PlaneError> {
+        let mut atlas = Self::empty();
+        for rec in records {
+            atlas.apply(rec)?;
+        }
+        Ok(atlas)
+    }
+
     /// Rebuild a fresh Atlas view strictly from the verified Witness log inside `jail`
     /// and persist the canonical view snapshot atomically (`fos-b327`).
     pub fn rebuild_from_witness(
@@ -115,10 +124,7 @@ impl HostedAtlas {
         atlas_file: &str,
     ) -> Result<Self, PlaneError> {
         let records = HostedWitness::verify_and_read_all(jail, witness_file)?;
-        let mut atlas = Self::empty();
-        for rec in &records {
-            atlas.apply(rec)?;
-        }
+        let atlas = Self::rebuild_from_records(&records)?;
         atlas.persist(jail, atlas_file)?;
         Ok(atlas)
     }
