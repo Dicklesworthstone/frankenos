@@ -125,7 +125,13 @@ pub fn verify_probe_bundle(
 }
 
 pub const ARCHIVE_BYTES: usize = 8192;
-pub const STAGE_SIGNATURE_BYTES: usize = 240;
+pub const COLD_SEGMENT_BYTES: usize = 512;
+const STAGE_RECORD_BYTES: usize = 240;
+pub const STAGE_SIGNATURE_BYTES: usize = STAGE_RECORD_BYTES + crate::release::CHAIN_BYTES;
+pub(crate) const PROBE_KEY: [u8; 32] = [
+    0xe2, 0x68, 0x23, 0xd8, 0x8b, 0x96, 0xa2, 0xde, 0xee, 0x62, 0xc4, 0xc1, 0x42, 0x39, 0x58, 0x40,
+    0x6f, 0x32, 0x4b, 0x6f, 0x9e, 0x27, 0x68, 0xa1, 0x68, 0x82, 0x6f, 0x8e, 0x83, 0xe0, 0x71, 0x15,
+];
 
 /// A verified borrow cannot outlive the buffers read before ExitBootServices.
 /// There is deliberately no API for jumping to a test-key-signed address.
@@ -170,8 +176,15 @@ impl<'a> Staging<'a> {
         kernel: &'a [u8],
         archive: &'a [u8],
         signed: &[u8],
+        cold: &[u8],
     ) -> Check<Self> {
-        authenticate(wire, arm, kernel, archive, signed, true)?;
+        let (stage, chain) = signed
+            .split_first_chunk::<STAGE_RECORD_BYTES>()
+            .ok_or("reason=release_framing")?;
+        authenticate(wire, arm, kernel, archive, stage, true)?;
+        let selection = crate::release::Selection::probe(arm);
+        selection.verify(word(wire, 136)?, stage, chain)?;
+        selection.verify_cold(cold, kernel, archive)?;
         if u64::from_le_bytes(field(wire, 24)?) != 4096
             || u64::from_le_bytes(field(wire, 72)?) != ARCHIVE_BYTES as u64
         {
@@ -184,10 +197,10 @@ impl<'a> Staging<'a> {
             archive: archive.try_into().map_err(|_| "reason=stage_extent")?,
             seal: BootSeal {
                 info_len: wire.len(),
-                info_hash: field(signed, 16)?,
-                root: field(signed, 112)?,
-                archive_hash: field(signed, 80)?,
-                staged_hash: field(signed, 144)?,
+                info_hash: field(stage, 16)?,
+                root: field(stage, 112)?,
+                archive_hash: field(stage, 80)?,
+                staged_hash: field(stage, 144)?,
             },
         })
     }
@@ -227,16 +240,11 @@ fn authenticate(
     stage: bool,
 ) -> Check<()> {
     use fos_kernel_crypto::{ed25519, sha256::sha256};
-    const TEST_KEY: [u8; 32] = [
-        0xe2, 0x68, 0x23, 0xd8, 0x8b, 0x96, 0xa2, 0xde, 0xee, 0x62, 0xc4, 0xc1, 0x42, 0x39, 0x58,
-        0x40, 0x6f, 0x32, 0x4b, 0x6f, 0x9e, 0x27, 0x68, 0xa1, 0x68, 0x82, 0x6f, 0x8e, 0x83, 0xe0,
-        0x71, 0x15,
-    ];
     validate_probe(wire, arm)?;
     let (tag, message_len, valid_archive) = if stage {
         (
             b"FOS-G1-STAGE-V1\0",
-            STAGE_SIGNATURE_BYTES - 64,
+            STAGE_RECORD_BYTES - 64,
             bootfs.len() == ARCHIVE_BYTES,
         )
     } else {
@@ -254,7 +262,7 @@ fn authenticate(
         return Err("reason=invalid_probe_bundle");
     }
     ed25519::verify(
-        &TEST_KEY,
+        &PROBE_KEY,
         &signed[..message_len],
         &field(signed, message_len)?,
     )
@@ -325,14 +333,66 @@ mod tests {
                 .output().unwrap();
             assert!(output.status.success());
             let mut rest = output.stdout.as_slice();
-            let [wire, kernel, archive, signed] = core::array::from_fn(|_| {
+            let [wire, kernel, archive, signed, cold] = core::array::from_fn(|_| {
                 let len = usize::from(u16::from_le_bytes(field(rest, 0).unwrap()));
                 let (data, tail) = rest[2..].split_at(len);
                 rest = tail;
                 data
             });
             assert!(rest.is_empty());
-            let verified = || Staging::verify(wire, arm, kernel, archive, signed).unwrap();
+            let verified = || Staging::verify(wire, arm, kernel, archive, signed, cold).unwrap();
+            let selection = crate::release::Selection::probe(arm);
+            for len in 0..512 {
+                assert_eq!(
+                    selection.verify_cold(&cold[..len], kernel, archive),
+                    Err("reason=journal_framing")
+                );
+            }
+            let mut extra = cold.to_vec();
+            extra.push(0);
+            assert_eq!(
+                selection.verify_cold(&extra, kernel, archive),
+                Err("reason=journal_framing")
+            );
+            assert_eq!(
+                selection.verify_cold(cold, archive, kernel),
+                Err("reason=journal_payload")
+            );
+            assert_eq!(
+                selection.verify_cold(cold, kernel, &archive[1..]),
+                Err("reason=journal_payload")
+            );
+            for at in [0, 8, 24, 32, 111, 143, 479, 480, 511] {
+                let mut bad = cold.to_vec();
+                bad[at] ^= 1;
+                assert_eq!(
+                    selection.verify_cold(&bad, kernel, archive),
+                    Err("reason=journal_mac")
+                );
+            }
+            let (stage, chain) = signed.split_at(STAGE_RECORD_BYTES);
+            crate::release::check_selection_boundaries(arm, stage, chain);
+            assert!(matches!(
+                Staging::verify(wire, arm, kernel, archive, stage, cold),
+                Err("reason=release_framing")
+            ));
+            for (at, reason) in [
+                (240, "reason=certificate_signature"),
+                (264, "reason=certificate_signature"),
+                (312, "reason=certificate_signature"),
+                (375, "reason=certificate_signature"),
+                (376, "reason=release_signature"),
+                (408, "reason=release_signature"),
+                (448, "reason=release_signature"),
+                (511, "reason=release_signature"),
+            ] {
+                let mut altered = signed.to_vec();
+                altered[at] ^= 1;
+                assert_eq!(
+                    Staging::verify(wire, arm, kernel, archive, &altered, cold).err(),
+                    Some(reason)
+                );
+            }
             let mut scratch = [0xa5; 4096];
             let (input, seal) = verified().prepare(&mut scratch).unwrap();
             let mut pages = fos_frame_mm::BootPages::EMPTY;
@@ -365,13 +425,13 @@ mod tests {
                 assert_eq!(check(&seal, &pages, None), Err("reason=boot_info_digest"));
             }
             pages.install(Some(input)).unwrap();
-            assert!(Staging::verify(wire, !arm, kernel, archive, signed).is_err());
-            assert!(Staging::verify(wire, arm, kernel, archive, &signed[..176]).is_err());
+            assert!(Staging::verify(wire, !arm, kernel, archive, signed, cold).is_err());
+            assert!(Staging::verify(wire, arm, kernel, archive, &signed[..176], cold).is_err());
             for at in [112, 144, 239] {
                 let mut bad = signed.to_vec();
                 bad[at] ^= 1;
                 assert!(matches!(
-                    Staging::verify(wire, arm, kernel, archive, &bad),
+                    Staging::verify(wire, arm, kernel, archive, &bad, cold),
                     Err("reason=probe_signature_invalid")
                 ));
             }

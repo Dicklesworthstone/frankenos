@@ -320,7 +320,11 @@ fn fos_10ij_reject_noncanonical_return_state_and_off_gateway_traps() {
     for (step, depth, value) in [
         (UserStep::Start { handle: 0 }, 16, 42),
         (UserStep::AfterYield { handle: 0 }, 16, 0),
-        (UserStep::AfterDuplicate { handle: 0 }, 48, 0),
+        (UserStep::AfterDuplicate { handle: 0 }, 64, 0),
+        (UserStep::AfterReplace { old: 0, handle: 1 }, 64, 0),
+        (UserStep::AfterReplace { old: 1, handle: 0 }, 64, 1),
+        (UserStep::AfterReplace { old: 2, handle: 2 }, 64, 2),
+        (UserStep::AfterStaleCopy { handle: 0 }, 48, 0),
         (UserStep::AfterDuplicateClose { handle: 0 }, 16, 0),
         (UserStep::AfterClose { handle: 0 }, 32, 0),
     ] {
@@ -339,6 +343,14 @@ fn fos_10ij_reject_noncanonical_return_state_and_off_gateway_traps() {
         );
         assert_eq!(
             UserStep::AfterDuplicate { handle: 2 }.accepts_site(0x7000, ip),
+            delta == 48
+        );
+        assert_eq!(
+            UserStep::AfterReplace { old: 2, handle: 3 }.accepts_site(0x7000, ip),
+            delta == 16
+        );
+        assert_eq!(
+            UserStep::AfterStaleCopy { handle: 3 }.accepts_site(0x7000, ip),
             delta == 16
         );
         assert_eq!(

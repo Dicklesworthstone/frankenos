@@ -9,6 +9,7 @@ dependencies = [
  "fos-frame-aarch64",
  "fos-frame-api",
  "fos-frame-mm",
+ "fos-frame-pci",
  "fos-frame-sync",
  "fos-frame-x86_64",
  "fos-kernel-crypto",

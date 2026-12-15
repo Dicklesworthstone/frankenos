@@ -365,7 +365,7 @@ mod user_stubs {
     use core::arch::global_asm;
     use core::mem::offset_of;
     use fos_frame_api::trap::{
-        BAD_HANDLE_RESULT, HANDLE_CLOSE_OFFSET, HANDLE_DUPLICATE_OFFSET, MAILBOX_READ_MASK,
+        BAD_HANDLE_RESULT, HANDLE_CLOSE_OFFSET, HANDLE_REPLACE_OFFSET, MAILBOX_READ_MASK,
         THREAD_EXIT_OFFSET, THREAD_YIELD_OFFSET,
     };
 
@@ -447,9 +447,10 @@ mod user_stubs {
         "fos_x86_duplicate_continuation:",
         "test rdx, rdx",
         "jnz 3f",
-        "sub rsp, 32",
-        "mov qword ptr [rsp], 41",
-        "jmp fos_x86_user_close", // RAX is still the kernel's returned handle
+        "sub rsp, 48",
+        "mov qword ptr [rsp], 44",
+        "mov [rsp + 8], rax",
+        "jmp fos_x86_user_replace", // RAX is the copy, RDX requests no rights
         "fos_x86_close_continuation:",
         "test rax, rax",
         "jnz 4f",
@@ -471,6 +472,8 @@ mod user_stubs {
         "movabs rcx, {bad_handle}",
         "cmp rax, rcx",
         "jne 3f",
+        "cmp qword ptr [rsp], 44",
+        "je 9f",
         "cmp qword ptr [rsp], 43",
         "jne 3f",
         "add rsp, 32",
@@ -492,6 +495,20 @@ mod user_stubs {
         "ud2",
         "7:",
         ".ascii \"NAME=FrankenOS\\nID=frankenos\\n\"",
+        "fos_x86_replace_continuation:",
+        "test rdx, rdx",
+        "jnz 3b",
+        "mov rcx, [rsp + 8]",
+        "cmp rax, rcx",
+        "je 3b",
+        "mov [rsp + 8], rax", // preserve the successor across the stale close
+        "mov rax, rcx",
+        "jmp fos_x86_user_close",
+        "9:",
+        "mov rax, [rsp + 8]",
+        "add rsp, 16",
+        "mov qword ptr [rsp], 41",
+        "jmp fos_x86_user_close",
         ".balign 4096, 0xcc",
         ".global fos_x86_user_gateway",
         "fos_x86_user_gateway:",
@@ -503,6 +520,10 @@ mod user_stubs {
         "fos_x86_user_duplicate:",
         "syscall",
         "jmp fos_x86_duplicate_continuation",
+        ".balign 16, 0xcc",
+        "fos_x86_user_replace:",
+        "syscall",
+        "jmp fos_x86_replace_continuation",
         ".balign 16, 0xcc",
         ".fill {exit_gap}, 1, 0xcc",
         "fos_x86_user_exit:",
@@ -532,7 +553,7 @@ mod user_stubs {
         bad_handle = const BAD_HANDLE_RESULT,
         close_offset = const HANDLE_CLOSE_OFFSET,
         read_mask = const MAILBOX_READ_MASK,
-        exit_gap = const THREAD_EXIT_OFFSET - HANDLE_DUPLICATE_OFFSET - 16,
+        exit_gap = const THREAD_EXIT_OFFSET - HANDLE_REPLACE_OFFSET - 16,
         // The exit stub is SYSCALL then UD2: four bytes.
         yield_gap = const THREAD_YIELD_OFFSET - THREAD_EXIT_OFFSET - 4,
     );
@@ -1450,7 +1471,9 @@ fn enter_user(step: UserStep, boot_file: bool) -> Result<UserStop, &'static str>
         UserStep::BootFile => "reason=ring3_file",
         UserStep::Start { .. } => "reason=ring3_yield",
         UserStep::AfterYield { .. } => "reason=ring3_duplicate",
-        UserStep::AfterDuplicate { .. } => "reason=ring3_close_copy",
+        UserStep::AfterDuplicate { .. } => "reason=ring3_replace",
+        UserStep::AfterReplace { .. } => "reason=ring3_stale_copy",
+        UserStep::AfterStaleCopy { .. } => "reason=ring3_close_copy",
         UserStep::AfterDuplicateClose { .. } => "reason=ring3_close",
         UserStep::AfterClose { .. } => "reason=ring3_retry",
         UserStep::AfterBadHandle => "reason=ring3_exit",

@@ -30,7 +30,7 @@ import check_frm01 as frm01  # noqa: E402
 import check_lab06 as lab06  # noqa: E402
 from test_frm02_e2e import (  # noqa: E402
     build_fat16_esp_image, case_divergence, current_git_tree, finish_suite, run_qemu_case, safe_scratch_base,
-    suite_run, probe_inputs, TAMPERS,
+    suite_run, probe_inputs, REFUSALS,
 )
 
 DEFAULT_EFI = ROOT / "target" / "aarch64-unknown-uefi" / "release" / "fos-boot.efi"
@@ -43,6 +43,11 @@ EXPECTED = (
     "fos-n2tl3-dumpable-transfer", "fos-n2tl3-foreign-isa",
     "fos-n2tl3-aarch64-kernel", "fos-n2tl3-aarch64-bootfs", "fos-n2tl3-aarch64-manifest",
     "fos-n2tl3-aarch64-signature", "fos-n2tl3-aarch64-handoff", "fos-n2tl3-aarch64-unsigned",
+    "fos-n2tl3-aarch64-certificate", "fos-n2tl3-aarch64-release", "fos-n2tl3-aarch64-other-slot",
+    "fos-n2tl3-aarch64-rollback", "fos-n2tl3-aarch64-unselected", "fos-n2tl3-aarch64-cross-isa",
+    "fos-n2tl3-aarch64-no-chain", "fos-n2tl3-aarch64-oversize",
+    "fos-n2tl3-aarch64-journal-mac", "fos-n2tl3-aarch64-no-journal", "fos-n2tl3-aarch64-journal-gen",
+    "fos-n2tl3-aarch64-journal-floor", "fos-n2tl3-aarch64-journal-image", "fos-n2tl3-aarch64-journal-trial",
     "fos-hoi-judge-rejects-suppressed-timer", "fos-91l-judge-rejects-stale-attempt",
     "fos-91l-judge-rejects-silent-exit",
 )
@@ -185,7 +190,7 @@ def main() -> int:
         ),
     ]
 
-    for name, (_, _, reason) in TAMPERS.items():
+    for name, reason in REFUSALS.items():
         cases.append((f"fos-n2tl3-aarch64-{name}", f"frm03-{name}", "virt,gic-version=3", "max",
                       [], f"attempt=frm03-{name}\n", "refuse", ("FOS_BOOT:loader", f"reason={reason}", "fail")))
 

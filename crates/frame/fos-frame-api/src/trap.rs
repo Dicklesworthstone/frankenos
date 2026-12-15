@@ -281,6 +281,8 @@ pub const HANDLE_CLOSE_ID: u16 = 1;
 pub const HANDLE_CLOSE_OFFSET: u64 = 16 * HANDLE_CLOSE_ID as u64;
 pub const HANDLE_DUPLICATE_ID: u16 = 2;
 pub const HANDLE_DUPLICATE_OFFSET: u64 = 16 * HANDLE_DUPLICATE_ID as u64;
+pub const HANDLE_REPLACE_ID: u16 = 3;
+pub const HANDLE_REPLACE_OFFSET: u64 = 16 * HANDLE_REPLACE_ID as u64;
 pub const MAILBOX_READ_MASK: u64 = 1;
 pub const BAD_HANDLE_RESULT: u64 = (1 << 32) | 16;
 pub const THREAD_EXIT_ID: u16 = 9;
@@ -304,8 +306,17 @@ pub enum UserStep {
     AfterYield {
         handle: u64,
     },
-    /// Return this fresh handle to the program. Its next close must use it.
+    /// Return the read-only copy. Replace it while the table is full.
     AfterDuplicate {
+        handle: u64,
+    },
+    /// Return the successor. The program retries the retired generation first.
+    AfterReplace {
+        old: u64,
+        handle: u64,
+    },
+    /// The old generation was refused. Now close the saved successor.
+    AfterStaleCopy {
         handle: u64,
     },
     /// The program resumes with its original grant still on its stack.
@@ -325,9 +336,9 @@ pub struct UserStop {
     pub root: u64,
     pub gateway: u64,
     pub instruction: u64,
-    /// Actual handle operand at duplicate and close. Zero for other stops.
+    /// Actual handle operand at duplicate, replace and close.
     pub handle: u64,
-    /// Requested rights at duplicate. Reserved zero on every other call.
+    /// READ at duplicate, no rights at replace, reserved zero elsewhere.
     pub mask: u64,
 }
 
@@ -341,14 +352,16 @@ impl UserStep {
             Self::Start { handle }
             | Self::AfterYield { handle }
             | Self::AfterDuplicate { handle }
+            | Self::AfterStaleCopy { handle }
             | Self::AfterDuplicateClose { handle }
             | Self::AfterClose { handle } => handle != 0,
+            Self::AfterReplace { old, handle } => old != 0 && handle != 0 && old != handle,
             Self::Isolation | Self::BootFile | Self::AfterBadHandle => true,
         }
     }
 
     /// Both architectures use the same stack layout in the linked program.
-    /// The three close traps each have a distinct stack depth.
+    /// The four close traps each have a distinct stack depth.
     pub fn accepts_operands(self, top: u64, sp: u64, value: u64, mask: u64) -> bool {
         let Some(depth) = top.checked_sub(sp) else {
             return false;
@@ -366,7 +379,9 @@ impl UserStep {
             Self::AfterYield { handle } | Self::AfterDuplicateClose { handle } => {
                 depth == 16 && value == handle
             }
-            Self::AfterDuplicate { handle } => depth == 48 && value == handle,
+            Self::AfterDuplicate { handle } => depth == 64 && value == handle,
+            Self::AfterReplace { old, .. } => depth == 64 && value == old,
+            Self::AfterStaleCopy { handle } => depth == 48 && value == handle,
             Self::AfterClose { handle } => depth == 32 && value == handle,
             Self::AfterBadHandle => depth == 0 && value == 0,
             Self::Isolation | Self::BootFile => false,
@@ -377,6 +392,8 @@ impl UserStep {
         match self {
             Self::AfterYield { .. }
             | Self::AfterDuplicate { .. }
+            | Self::AfterReplace { .. }
+            | Self::AfterStaleCopy { .. }
             | Self::AfterDuplicateClose { .. }
             | Self::AfterClose { .. } => value,
             _ => 0,
@@ -404,6 +421,10 @@ impl UserStep {
             stub_id: HANDLE_DUPLICATE_ID,
             trap_ip: gateway + HANDLE_DUPLICATE_OFFSET,
         });
+        stubs[4] = Some(GatewayStub {
+            stub_id: HANDLE_REPLACE_ID,
+            trap_ip: gateway + HANDLE_REPLACE_OFFSET,
+        });
         let pinned = GatewayDescriptor {
             base: gateway,
             len: 4096,
@@ -424,7 +445,11 @@ impl UserStep {
                 Self::AfterYield { .. },
                 Ok(SyscallRoute::Native(HANDLE_DUPLICATE_ID))
             ) | (
-                Self::AfterDuplicate { .. }
+                Self::AfterDuplicate { .. },
+                Ok(SyscallRoute::Native(HANDLE_REPLACE_ID))
+            ) | (
+                Self::AfterReplace { .. }
+                    | Self::AfterStaleCopy { .. }
                     | Self::AfterDuplicateClose { .. }
                     | Self::AfterClose { .. },
                 Ok(SyscallRoute::Native(HANDLE_CLOSE_ID))

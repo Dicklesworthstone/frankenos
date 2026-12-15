@@ -42,6 +42,11 @@ EXPECTED = (
     "fos-n2tl3-x86_64-granule", "fos-n2tl3-x86_64-kernel", "fos-n2tl3-x86_64-bootfs",
     "fos-n2tl3-x86_64-manifest", "fos-n2tl3-x86_64-signature", "fos-n2tl3-x86_64-handoff",
     "fos-n2tl3-x86_64-unsigned",
+    "fos-n2tl3-x86_64-certificate", "fos-n2tl3-x86_64-release", "fos-n2tl3-x86_64-other-slot",
+    "fos-n2tl3-x86_64-rollback", "fos-n2tl3-x86_64-unselected", "fos-n2tl3-x86_64-cross-isa",
+    "fos-n2tl3-x86_64-no-chain", "fos-n2tl3-x86_64-oversize",
+    "fos-n2tl3-x86_64-journal-mac", "fos-n2tl3-x86_64-no-journal", "fos-n2tl3-x86_64-journal-gen",
+    "fos-n2tl3-x86_64-journal-floor", "fos-n2tl3-x86_64-journal-image", "fos-n2tl3-x86_64-journal-trial",
     "fos-721-judge-rejects-dropped-trap", "fos-721-judge-rejects-stale-attempt",
     "fos-721-judge-rejects-silent-exit",
 )
@@ -92,27 +97,55 @@ def suite_run(prefix: str) -> str:
     return prefix + "-" + (uuid.UUID(landing).hex if landing else uuid.uuid4().hex[:8])
 
 
-TAMPERS = {
+STAGING_TAMPERS = {
     "kernel": ("KERNEL  ELF", -1, "kernel_digest"),
     "bootfs": ("BOOTFS  BIN", -1, "bootfs_digest"),
     "manifest": ("BOOT    SIG", 16, "probe_signature_invalid"),
-    "signature": ("BOOT    SIG", -1, "probe_signature_invalid"),
+    "signature": ("BOOT    SIG", 239, "probe_signature_invalid"),
     "handoff": ("BOOTINFOBIN", 120, "boot_info_digest"),
     "unsigned": ("BOOT    SIG", None, "missing_probe_file"),
+    "certificate": ("BOOT    SIG", 312, "certificate_signature"),
+    "release": ("BOOT    SIG", 511, "release_signature"),
+}
+JOURNAL_TAMPERS = {
+    "journal-mac": ("COLD    BIN", 511, "journal_mac"),
+    "no-journal": ("COLD    BIN", None, "missing_probe_file"),
+}
+TAMPERS = {**STAGING_TAMPERS, **JOURNAL_TAMPERS}
+# Preserve the boot sequence in the receipt, regardless of mutation technique.
+REFUSALS = {
+    **{name: reason for name, (_, _, reason) in STAGING_TAMPERS.items()},
+    "other-slot": "release_slot", "rollback": "release_rollback", "unselected": "release_selection",
+    "cross-isa": "release_isa", "no-chain": "release_framing", "oversize": "release_framing",
+    **{name: reason for name, (_, _, reason) in JOURNAL_TAMPERS.items()},
+    "journal-gen": "journal_generation", "journal-floor": "journal_floor",
+    "journal-image": "journal_payload", "journal-trial": "journal_state",
 }
 
 
 def probe_inputs(arch, wire, case):
-    files = frm01.staging_files(arch)
+    variant = case.removeprefix(f"fos-n2tl3-{arch}-")
+    signed_variant = variant if variant in ("other-slot", "rollback", "unselected") else "selected"
+    files = frm01.staging_files(arch, signed_variant)
     files["BOOTINFOBIN"] = wire
-    for name, (filename, offset, _) in TAMPERS.items():
-        if case == f"fos-n2tl3-{arch}-{name}":
-            if offset is None:
-                files.pop(filename)
-            else:
-                altered = bytearray(files[filename])
-                altered[offset] ^= 1
-                files[filename] = bytes(altered)
+    signed = files["BOOT    SIG"]
+    if variant == "cross-isa":
+        other = frm01.staging_files("aarch64" if arch == "x86_64" else "x86_64")
+        files["BOOT    SIG"] = signed[:240] + other["BOOT    SIG"][240:]
+    elif variant == "no-chain":
+        files["BOOT    SIG"] = signed[:240]
+    elif variant == "oversize":
+        files["BOOT    SIG"] = signed + b"\0"
+    elif variant in ("journal-gen", "journal-floor", "journal-image", "journal-trial"):
+        files["COLD    BIN"] = frm01.cold_segment(files["KERNEL  ELF"], files["BOOTFS  BIN"], variant)
+    elif variant in TAMPERS:
+        filename, offset, _ = TAMPERS[variant]
+        if offset is None:
+            files.pop(filename)
+        else:
+            altered = bytearray(files[filename])
+            altered[offset] ^= 1
+            files[filename] = bytes(altered)
     return files
 
 
@@ -227,7 +260,7 @@ def build_fat16_esp_image(
     cfg_file_c = alloc_chain(boot_cfg_bytes)
     info_entry = b""
     for name, data in (probe or {}).items():
-        if name not in ("BOOTINFOBIN", "BOOTFS  BIN", "KERNEL  ELF", "BOOT    SIG"):
+        if name not in ("BOOTINFOBIN", "BOOTFS  BIN", "KERNEL  ELF", "BOOT    SIG", "COLD    BIN"):
             raise ValueError("unsupported probe file")
         info_entry += dir_entry(name.encode("ascii"), 0x20, alloc_chain(data), len(data))
 
@@ -353,7 +386,8 @@ def case_divergence(res: dict, arch: str, attempt: str, mode: str, required: tup
         return f"QEMU exit {res['returncode']}"
     judged = res["judged"]
     lines = res["marker_lines"]
-    if judged["stages_passed"] and not {"bootinfo_validated=1", "probe_signature=1"} <= set(lines[0].split(" ")):
+    validation = {"bootinfo_validated=1", "probe_signature=1", "probe_chain=1", "probe_journal=1"}
+    if judged["stages_passed"] and not validation <= set(lines[0].split(" ")):
         return "loader did not validate the signed BootInfo fixture"
     if "mmu" in judged["stages_passed"] and "bootinfo_bytes=296" not in lines[2].split(" "):
         return "expected all 296 BootInfo fixture bytes preserved at mmu"
@@ -572,7 +606,7 @@ def main() -> int:
          "attempt=frm02-bad-page\ngranule=16384\n", "refuse",
          ("FOS_BOOT:loader", "reason=unsupported_granule", "fail")),
     ]
-    for name, (_, _, reason) in TAMPERS.items():
+    for name, reason in REFUSALS.items():
         cases.append((f"fos-n2tl3-x86_64-{name}", f"frm02-{name}", "qemu64,+smep,+smap,+x2apic,+rdrand",
                       [], f"attempt=frm02-{name}\n", "refuse", ("FOS_BOOT:loader", f"reason={reason}", "fail")))
 

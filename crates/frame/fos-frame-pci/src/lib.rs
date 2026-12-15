@@ -4,6 +4,17 @@
 //! sizing protocol run over [`ConfigSpace`], which Frame implements with
 //! volatile access to the uncached ECAM mapping and the lab implements with a
 //! bus model. Nothing here touches memory directly.
+//!
+//! [`set_command`] is how a granted function's decoding and bus mastering are
+//! switched on, and how bus mastering is switched off before reset or
+//! retirement: one named bit set at a time, confirmed by readback.
+//!
+//! [`isolation`] derives from the topology what DRV.01 needs to decide which
+//! functions must be granted together.
+//!
+//! [`discover_mcfg`] finds the ECAM windows a UEFI system describes in ACPI,
+//! for a loader that has only the RSDP (x86_64; Arm's discovery applies MCFG
+//! itself).
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -32,7 +43,10 @@ pub enum PciError {
     Length,
     TooManyWindows,
     EcamBase(u64),
-    BusRange { start: u8, end: u8 },
+    BusRange {
+        start: u8,
+        end: u8,
+    },
     ReservedBarType(usize),
     UpperHalfMissing(usize),
     BarSize(usize),
@@ -40,6 +54,28 @@ pub enum PciError {
     BarWraps(usize),
     Unassigned(usize),
     NotType0(Function),
+    /// Command bits outside I/O, memory, bus master and interrupt disable.
+    CommandBits(u16),
+    /// The function reads as absent: all ones.
+    Absent(Function),
+    /// The command register did not take the change. After a failed clear of
+    /// bus mastering the function may still issue DMA.
+    CommandStuck {
+        at: Function,
+        wanted: u16,
+        read: u16,
+    },
+    /// No bridge leads to this function's bus, two bridges claim it, or the
+    /// bridge that claims it sits on the same or a later bus.
+    Topology(Function),
+    /// The firmware table reader refused this range or returned it short.
+    Unreadable(u64),
+    /// The RSDP predates ACPI 2.0, so there is no XSDT.
+    AcpiRevision(u8),
+    /// More than one MCFG, an MCFG listing no window, or windows sharing
+    /// physical pages or (segment, bus) pairs: no single owner for a
+    /// function's configuration space.
+    EcamAmbiguous,
 }
 
 /// One ECAM window from the MCFG table.
@@ -83,7 +119,8 @@ fn le<const N: usize>(b: &[u8], at: usize) -> Option<[u8; N]> {
 }
 
 /// Parse an ACPI MCFG table: signature, length, checksum, then 16-byte
-/// allocations of base, segment and bus range.
+/// allocations of base, segment and bus range. No two windows may share a
+/// physical page or a (segment, bus) pair.
 pub fn parse_mcfg(table: &[u8]) -> Result<([Option<Ecam>; MAX_ECAM], usize), PciError> {
     if table.get(..4) != Some(b"MCFG".as_slice()) {
         return Err(PciError::Signature);
@@ -135,6 +172,19 @@ pub fn parse_mcfg(table: &[u8]) -> Result<([Option<Ecam>; MAX_ECAM], usize), Pci
             return Err(PciError::EcamBase(raw));
         }
         *slot = Some(ecam);
+    }
+    // Both physical pages and (segment, bus) pairs need unique owners.
+    for (i, window) in out.iter().flatten().enumerate() {
+        for prior in out.iter().take(i).flatten() {
+            let same_bus = window.segment == prior.segment
+                && window.start_bus <= prior.end_bus
+                && prior.start_bus <= window.end_bus;
+            let alias =
+                window.base < prior.base + prior.span() && prior.base < window.base + window.span();
+            if same_bus || alias {
+                return Err(PciError::EcamAmbiguous);
+            }
+        }
     }
     Ok((out, count))
 }
@@ -210,6 +260,57 @@ pub struct Bar {
 
 const COMMAND: u16 = 0x04;
 const DECODE: u32 = 0b11;
+
+/// Command register bits [`set_command`] may change.
+pub const COMMAND_IO: u16 = 1 << 0;
+pub const COMMAND_MEMORY: u16 = 1 << 1;
+pub const COMMAND_BUS_MASTER: u16 = 1 << 2;
+pub const COMMAND_INTX_DISABLE: u16 = 1 << 10;
+const COMMAND_CONTROLLED: u16 =
+    COMMAND_IO | COMMAND_MEMORY | COMMAND_BUS_MASTER | COMMAND_INTX_DISABLE;
+
+/// The low half of a dword: the command register at offset 4.
+const fn low_half(dword: u32) -> u16 {
+    let [lo, hi, _, _] = dword.to_le_bytes();
+    u16::from_le_bytes([lo, hi])
+}
+
+/// Set (`on`) or clear `bits` of `f`'s command register and confirm the
+/// change by readback, returning the command register read back. Every other
+/// command bit is written as it was read, and the status half is written as
+/// zeros, which leaves its write-one-to-clear error bits pending. Only I/O
+/// and memory decoding, bus mastering and the legacy interrupt disable may
+/// change. A function that reads as absent before or after the write is
+/// refused, and so is a readback that does not show the change.
+pub fn set_command(
+    cfg: &mut impl ConfigSpace,
+    f: Function,
+    bits: u16,
+    on: bool,
+) -> Result<u16, PciError> {
+    if bits == 0 || bits & !COMMAND_CONTROLLED != 0 {
+        return Err(PciError::CommandBits(bits));
+    }
+    if cfg.read32(f, 0) & 0xFFFF == 0xFFFF {
+        return Err(PciError::Absent(f));
+    }
+    let command = low_half(cfg.read32(f, COMMAND));
+    let wanted = if on { command | bits } else { command & !bits };
+    cfg.write32(f, COMMAND, u32::from(wanted));
+    let dword = cfg.read32(f, COMMAND);
+    if dword == u32::MAX {
+        return Err(PciError::Absent(f));
+    }
+    let read = low_half(dword);
+    if read & bits != wanted & bits {
+        return Err(PciError::CommandStuck {
+            at: f,
+            wanted,
+            read,
+        });
+    }
+    Ok(read)
+}
 
 fn probe(cfg: &mut impl ConfigSpace, f: Function, offset: u16) -> (u32, u32) {
     let original = cfg.read32(f, offset);
@@ -325,4 +426,288 @@ fn check(
         memory,
         prefetchable,
     })
+}
+
+/// A function's routing ID: bus, device and function.
+pub const fn requester_id(f: Function) -> u16 {
+    ((f.bus as u16) << 8) | (((f.device & 0x1F) as u16) << 3) | ((f.function & 0x7) as u16)
+}
+
+/// What DRV.01 needs about one function (`DriverFramework::discover_function`).
+/// Two functions must be granted together when they share a requester ID or
+/// a reset domain, or share a peer group with either not ACS-isolated. Every
+/// field errs toward grouping: an error only refuses more.
+///
+/// Assumed: the root complex translates every request that reaches it, so a
+/// function on the root bus is alone unless its device has several
+/// functions, and two root ports are apart only when both enforce ACS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Isolation {
+    pub at: Function,
+    /// Its own ID, or below a conventional bridge (one without PCI Express
+    /// port semantics), the topmost such bridge's: that bridge takes
+    /// ownership of the requests it forwards.
+    pub requester_id: u16,
+    /// What one reset reaches. Below a conventional bridge: everything below
+    /// that bridge. In a device of several functions that are not all
+    /// capable of function-level reset: the whole device. Otherwise itself.
+    pub reset_domain: u16,
+    /// Who may reach it without the root complex translating. Below a root
+    /// port that enforces ACS: that port's subtree. Below any other root-bus
+    /// bridge: the subtrees of all of them together. On the root bus: its
+    /// device.
+    pub peer_group: u16,
+    /// Every port above it, except a switch's upstream port, enforces source
+    /// validation, request and completion redirect and upstream forwarding;
+    /// in a device of several functions, the function itself also enforces
+    /// request and completion redirect.
+    pub acs_isolated: bool,
+}
+
+const STATUS_CAPS: u32 = 1 << 20;
+const CAP_PCIE: u8 = 0x10;
+const EXT_ACS: u32 = 0x000D;
+/// ACS source validation, request redirect, completion redirect and
+/// upstream forwarding.
+const PORT_ACS: u32 = 0b1_1101;
+/// ACS request and completion redirect.
+const FUNCTION_ACS: u32 = 0b1100;
+const FLR: u32 = 1 << 28;
+const PORT_ROOT: u8 = 4;
+const PORT_UPSTREAM: u8 = 5;
+const PORT_DOWNSTREAM: u8 = 6;
+
+/// The PCI Express capability's device/port type and whether function-level
+/// reset is supported, or `None` for a conventional function. The capability
+/// list walk is bounded.
+fn pcie(cfg: &mut impl ConfigSpace, f: Function) -> Option<(u8, bool)> {
+    if cfg.read32(f, COMMAND) & STATUS_CAPS == 0 {
+        return None;
+    }
+    let mut at = (cfg.read32(f, 0x34) & 0xFC) as u16;
+    for _ in 0..48 {
+        if at < 0x40 {
+            return None;
+        }
+        let [id, next, caps, _] = cfg.read32(f, at).to_le_bytes();
+        if id == CAP_PCIE {
+            return Some((caps >> 4, cfg.read32(f, at + 4) & FLR != 0));
+        }
+        at = u16::from(next & 0xFC);
+    }
+    None
+}
+
+/// Whether the ACS extended capability is present with every `required`
+/// control bit set. The extended capability list walk is bounded.
+fn acs(cfg: &mut impl ConfigSpace, f: Function, required: u32) -> bool {
+    let mut at: u16 = 0x100;
+    for _ in 0..(0x1000 - 0x100) / 4 {
+        let head = cfg.read32(f, at);
+        if head == 0 || head == u32::MAX {
+            return false;
+        }
+        if head & 0xFFFF == EXT_ACS {
+            let control = cfg.read32(f, at + 4) >> 16;
+            return control & required == required;
+        }
+        let next = (head >> 20) as u16;
+        if next < 0x100 {
+            return false;
+        }
+        at = next & 0xFFC;
+    }
+    false
+}
+
+/// A root port that enforces ACS on everything below it.
+fn isolating_root(cfg: &mut impl ConfigSpace, f: Function) -> bool {
+    matches!(pcie(cfg, f), Some((PORT_ROOT, _))) && acs(cfg, f, PORT_ACS)
+}
+
+/// The one bridge whose secondary bus is `bus`; it must sit on an earlier
+/// bus.
+fn parent(
+    cfg: &mut impl ConfigSpace,
+    present: &[Present],
+    bus: u8,
+) -> Result<Option<Function>, PciError> {
+    let mut found = None;
+    for b in present.iter().filter(|p| matches!(p.header & 0x7F, 1 | 2)) {
+        let [_, secondary, _, _] = cfg.read32(b.at, 0x18).to_le_bytes();
+        if secondary != bus {
+            continue;
+        }
+        if found.is_some() || b.at.bus >= bus {
+            return Err(PciError::Topology(b.at));
+        }
+        found = Some(b.at);
+    }
+    Ok(found)
+}
+
+/// Whether every present function of `f`'s device can reset alone.
+fn device_flr(cfg: &mut impl ConfigSpace, f: Function) -> bool {
+    for function in 0..8 {
+        let g = Function { function, ..f };
+        let present = cfg.read32(g, 0) & 0xFFFF != 0xFFFF;
+        if present && !pcie(cfg, g).is_some_and(|(_, flr)| flr) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Derive [`Isolation`] for each function in `present`, the functions
+/// [`enumerate`] found on `ecam`, into `out` in the same order. Returns how
+/// many were derived: no more than `out` holds. Only reads configuration
+/// space. Refused with [`PciError::Topology`] when a function is off the
+/// root bus and no single earlier bridge leads to it, as when `present`
+/// misses a bridge or another host bridge roots a second bus.
+pub fn isolation(
+    cfg: &mut impl ConfigSpace,
+    ecam: &Ecam,
+    present: &[Present],
+    out: &mut [Option<Isolation>],
+) -> Result<usize, PciError> {
+    let mut shared_root = None;
+    for b in present.iter().filter(|p| matches!(p.header & 0x7F, 1 | 2)) {
+        if b.at.bus == ecam.start_bus && !isolating_root(cfg, b.at) {
+            shared_root = shared_root.or(Some(b.at));
+        }
+    }
+    let mut derived = 0;
+    for (slot, p) in out.iter_mut().zip(present) {
+        let f = p.at;
+        let own = requester_id(f);
+        let head = requester_id(Function { function: 0, ..f });
+        let multi = f.function != 0 || p.header & 0x80 != 0;
+        let mut conventional = None;
+        let mut top = None;
+        let mut ports_isolate = true;
+        let mut bus = f.bus;
+        while bus != ecam.start_bus {
+            let bridge = parent(cfg, present, bus)?.ok_or(PciError::Topology(f))?;
+            match pcie(cfg, bridge) {
+                Some((PORT_UPSTREAM, _)) => {}
+                Some((PORT_ROOT | PORT_DOWNSTREAM, _)) => {
+                    ports_isolate &= acs(cfg, bridge, PORT_ACS);
+                }
+                _ => {
+                    conventional = Some(bridge);
+                    ports_isolate = false;
+                }
+            }
+            top = Some(bridge);
+            bus = bridge.bus;
+        }
+        *slot = Some(Isolation {
+            at: f,
+            requester_id: conventional.map_or(own, requester_id),
+            reset_domain: match conventional {
+                Some(bridge) => requester_id(bridge),
+                None if multi && !device_flr(cfg, f) => head,
+                None => own,
+            },
+            peer_group: match top {
+                Some(root) if isolating_root(cfg, root) => requester_id(root),
+                Some(root) => requester_id(shared_root.unwrap_or(root)),
+                None if multi => head,
+                None => own,
+            },
+            acs_isolated: ports_isolate && (!multi || acs(cfg, f, FUNCTION_ACS)),
+        });
+        derived += 1;
+    }
+    Ok(derived)
+}
+
+const SDT_HEADER: usize = 36;
+const MAX_TABLE: usize = 1 << 20;
+const MAX_XSDT_ENTRIES: usize = 256;
+
+fn checksum_ok(bytes: &[u8]) -> bool {
+    bytes.iter().fold(0u8, |sum, b| sum.wrapping_add(*b)) == 0
+}
+
+/// The ECAM windows a UEFI system describes in ACPI. The 2.0-or-later RSDP
+/// at `rsdp` names the XSDT, and at most one of the XSDT's tables is an MCFG
+/// listing the windows ([`parse_mcfg`]). `read(address, len)` returns exactly
+/// `len` bytes or nothing, after the caller has checked the range against
+/// the firmware memory map; a range that wraps is refused unread. Only the RSDP, the XSDT, each listed table's
+/// header and the MCFG are read. No MCFG yields no windows; an MCFG listing
+/// none is refused.
+pub fn discover_mcfg<'a>(
+    rsdp: u64,
+    read: impl Fn(u64, usize) -> Option<&'a [u8]>,
+) -> Result<([Option<Ecam>; MAX_ECAM], usize), PciError> {
+    // A range that wraps is refused before the reader sees it.
+    let fetch = |at: u64, len: usize| {
+        at.checked_add(len as u64)
+            .and_then(|_| read(at, len))
+            .filter(|bytes| bytes.len() == len)
+            .ok_or(PciError::Unreadable(at))
+    };
+    let root = fetch(rsdp, SDT_HEADER)?;
+    if root.get(..8) != Some(b"RSD PTR ".as_slice()) {
+        return Err(PciError::Signature);
+    }
+    let [revision] = le::<1>(root, 15).ok_or(PciError::Length)?;
+    if revision < 2 {
+        return Err(PciError::AcpiRevision(revision));
+    }
+    if le::<4>(root, 20).map(u32::from_le_bytes) != Some(SDT_HEADER as u32) {
+        return Err(PciError::Length);
+    }
+    if !root.get(..20).is_some_and(checksum_ok) || !checksum_ok(root) {
+        return Err(PciError::Checksum);
+    }
+    let table = |at: u64| {
+        let header = fetch(at, SDT_HEADER)?;
+        let len = le::<4>(header, 4)
+            .map(u32::from_le_bytes)
+            .ok_or(PciError::Length)? as usize;
+        if !(SDT_HEADER..=MAX_TABLE).contains(&len) {
+            return Err(PciError::Length);
+        }
+        fetch(at, len)
+    };
+    let xsdt_at = le::<8>(root, 24)
+        .map(u64::from_le_bytes)
+        .ok_or(PciError::Length)?;
+    let xsdt = table(xsdt_at)?;
+    if xsdt.get(..4) != Some(b"XSDT".as_slice()) {
+        return Err(PciError::Signature);
+    }
+    if !checksum_ok(xsdt) {
+        return Err(PciError::Checksum);
+    }
+    let (entries, rest) = xsdt
+        .get(SDT_HEADER..)
+        .ok_or(PciError::Length)?
+        .as_chunks::<8>();
+    if entries.is_empty() || entries.len() > MAX_XSDT_ENTRIES || !rest.is_empty() {
+        return Err(PciError::Length);
+    }
+    let mut found = None;
+    for entry in entries {
+        let at = u64::from_le_bytes(*entry);
+        if at == 0 {
+            return Err(PciError::Unreadable(0));
+        }
+        if fetch(at, SDT_HEADER)?.get(..4) != Some(b"MCFG".as_slice()) {
+            continue;
+        }
+        if found.is_some() {
+            return Err(PciError::EcamAmbiguous);
+        }
+        found = Some(parse_mcfg(table(at)?)?);
+    }
+    let Some((windows, count)) = found else {
+        return Ok(([None; MAX_ECAM], 0));
+    };
+    if count == 0 {
+        return Err(PciError::EcamAmbiguous);
+    }
+    Ok((windows, count))
 }

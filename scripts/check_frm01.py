@@ -394,8 +394,76 @@ def staging_inputs(arch: str) -> tuple[BootInfo, bytes, bytes]:
     return make_valid_boot_info(arch, 4096, bytes(kernel), bootfs), bytes(kernel), bootfs
 
 
-def staging_files(arch: str) -> dict[str, bytes]:
-    """Detached public test vectors, created offline with the G0 test seed."""
+def slot_chain(arch: str, stage: bytes, variant: str) -> bytes:
+    """Independent, fixed Ed25519 vectors. Never sign the data under test.
+
+    The two public test seeds are SHA-256 of ASCII 'frankenos public qemu
+    {root,release} test seed v1' with the indicated role substituted.
+    """
+    key = bytes.fromhex("8687884fec18fec6bab115ea03844bc4ec918f015ab70def0fd263f881266484")
+    certificate = struct.pack("<16s8s32sQQ", b"FOS-QEMU-CERT-1\0", b"qemu-dev", key, 100, 200)
+    root_sig = bytes.fromhex(
+        "e54788dd96924c32ad1d0ec82ebc1636c4dec4b1058191e9511a4dbb60e774c7"
+        "2d9d2aa59a17e662f739919a88da56f3af6da54069a1c9f85302898cc115fd0c")
+    # Each variant has a valid signature, even when policy must refuse it.
+    signatures = {
+        "x86_64": {
+            "selected":   "172678320bbe96b19ebe6795a5703d32b1eb514421051ccc22bedd7fc9689276"
+                          "c991153bed0785281701a72010425afc824b170bf05fbbdc3792067c76052005",
+            "other-slot": "00294ac81f5fdf4050aea4ebf46a7782343851f40b4bef4b2772668eaaf70d6d"
+                          "62f2ab11f7102bb86c87d4962fcd558014c6cf0500d098cfc6a6f4bc3e6b0407",
+            "rollback":   "4239facd581b0e65d2ea979bdc956d68454ee2c4283a1507d4ffa9a8e7eab87d"
+                          "3ca8e7a54a512c0dfc4b409cdcdf434dd497bdb48844ca83b09b7d3fbc42490d",
+            "unselected": "6778b43577e412047f6c18f150631e40d0acc94703a4c09a34b28b3b44862d95"
+                          "16f78f68762c516241ec861ffbf49fab981a062585be16534463bb7c0c049701",
+        },
+        "aarch64": {
+            "selected":   "b29b9cd913c15692be0e5809c9d4f196b72a0b20fe9482e91cfb16744b19d8fd"
+                          "e59014b49e2173159b7eb23206e7e7e27714900a8bfb927833769f3b62154c07",
+            "other-slot": "1394ab24313cac9e988ab48cf698decf8209fccf9de9e658484cf6b6b3c3e106"
+                          "055b4abc6b0a4ab4dd9fb5421eceff2093c8235000349630ff71c0804632030f",
+            "rollback":   "6d161910ea2f67524b3ce88e2f0ba35766151bf63b541c110200de711d6e3d71"
+                          "3ae9e6383a41dc57d017dc7e44348a6a583f254b28cc06d1c4f42b2ccbba980e",
+            "unselected": "a533bb620087f6f1a3bf3b130e24af8f62e1af491dcfadf7d961bc02c989b7f1"
+                          "facc791dd84e888f971abcc876ada3405e2ce2a6491f3fed5a23c843741b6502",
+        },
+    }
+    slot, epoch = {"selected": (0, 7), "other-slot": (1, 7),
+                   "rollback": (0, 6), "unselected": (0, 8)}[variant]
+    isa = {"x86_64": ARCH_X86_64, "aarch64": ARCH_AARCH64}[arch]
+    statement = struct.pack("<16sIIQQ32s", b"FOS-QEMU-SLOT-1\0", isa, slot, 4, epoch, sha256_bytes(stage))
+    return certificate + root_sig + statement + bytes.fromhex(signatures[arch][variant])
+
+
+def cold_segment(kernel: bytes, bootfs: bytes, variant: str = "idle") -> bytes:
+    """Independent encoding of REL.01's initial ColdUpdateJournal sector."""
+    payload = struct.pack("<I", len(kernel)) + kernel + struct.pack("<I", len(bootfs)) + bootfs
+    digest = sha256_bytes(payload)
+    record = bytearray(480)
+    struct.pack_into("<8sQQ4B", record, 0, b"FOSJRNL1", 1, 7, 1, 0, 2, 1)
+    record[32:64] = record[112:144] = digest
+    struct.pack_into("<Q", record, 104, 7)
+    # Policy controls carry valid MACs. Only journal-mac corrupts the tag.
+    if variant == "journal-gen":
+        struct.pack_into("<Q", record, 8, 2)
+    elif variant == "journal-floor":
+        struct.pack_into("<Q", record, 16, 6)
+        struct.pack_into("<Q", record, 104, 6)
+    elif variant == "journal-image":
+        record[32:64] = record[112:144] = sha256_bytes(payload[:-1])
+    elif variant == "journal-trial":
+        record[25] = 2
+        record[28:30] = bytes([1, 3])
+        struct.pack_into("<Q", record, 64, 1)
+        record[72:104] = sha256_bytes(b"trial")
+    elif variant != "idle":
+        raise ValueError("unknown cold journal control")
+    key = sha256_bytes(b"frankenos public qemu journal test seed v1")
+    return bytes(record) + hmac.digest(key, b"FOS-COLD-JOURNAL-V1\0" + record, "sha256")
+
+
+def staging_files(arch: str, variant: str = "selected") -> dict[str, bytes]:
+    """The original G0 key covers staging only. Slot selection needs the separate chain."""
     signatures = {
         "x86_64": "e65883d84260098b8c2cdf78d772476bce68413c5def32c3c2aad9bae00d525c"
                   "b600d72c67624b7a21e059b80a7b9ae358796449818e6c9a34b54299de4d9306",
@@ -406,7 +474,9 @@ def staging_files(arch: str) -> dict[str, bytes]:
     files = {"BOOTINFOBIN": encode_boot_info(info), "KERNEL  ELF": kernel, "BOOTFS  BIN": bootfs}
     root = bytes.fromhex("84e78e6afa30d7f8468f5512c63c6f430c1c72d4c226b09d33db26b6a50b00d7")
     message = b"FOS-G1-STAGE-V1\0" + b"".join(sha256_bytes(data) for data in files.values())
-    files["BOOT    SIG"] = message + root + sha256_bytes(kernel.ljust(4096, b"\0")) + bytes.fromhex(signatures[arch])
+    stage = message + root + sha256_bytes(kernel.ljust(4096, b"\0")) + bytes.fromhex(signatures[arch])
+    files["BOOT    SIG"] = stage + slot_chain(arch, stage, variant)
+    files["COLD    BIN"] = cold_segment(kernel, bootfs)
     return files
 
 

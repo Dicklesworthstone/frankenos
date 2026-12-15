@@ -18,7 +18,9 @@ mod uefi_entry {
     use core::sync::atomic::{Ordering, compiler_fence};
 
     use crate::cfg::{BootCfg, MAX_CFG_BYTES, parse_pe_exec_range, read_bounded};
-    use fos_boot::boot_info::{ARCHIVE_BYTES, MAX_PROBE_BYTES, STAGE_SIGNATURE_BYTES, Staging};
+    use fos_boot::boot_info::{
+        ARCHIVE_BYTES, COLD_SEGMENT_BYTES, MAX_PROBE_BYTES, STAGE_SIGNATURE_BYTES, Staging,
+    };
     use fos_frame_mm::LoaderScratch;
 
     type EfiHandle = *mut c_void;
@@ -419,14 +421,17 @@ mod uefi_entry {
         let k = read(&b"\\EFI\\FOS\\KERNEL.ELF\0".map(u16::from), kernel)?;
         let b = read(&b"\\EFI\\FOS\\BOOTFS.BIN\0".map(u16::from), bootfs)?;
         with_scratch(scratch, move |page| {
-            let signed = &mut page[..=STAGE_SIGNATURE_BYTES];
+            let (signed, rest) = page.split_at_mut(STAGE_SIGNATURE_BYTES + 1);
             let s = read(&b"\\EFI\\FOS\\BOOT.SIG\0".map(u16::from), signed)?;
+            let cold = &mut rest[..=COLD_SEGMENT_BYTES];
+            let c = read(&b"\\EFI\\FOS\\COLD.BIN\0".map(u16::from), cold)?;
             Staging::verify(
                 &wire[..n],
                 cfg!(target_arch = "aarch64"),
                 &kernel[..k],
                 &bootfs[..b],
                 &signed[..s],
+                &cold[..c],
             )
         })
     }
@@ -558,6 +563,49 @@ mod uefi_entry {
         Some((buf.get(..size)?, stride, key))
     }
 
+    /// One ACPI or device-tree table, read in place before `ExitBootServices`.
+    /// The span must be nonzero and lie inside one readable UEFI descriptor of
+    /// a type `source` allows. Anything else reads as absent.
+    fn firmware_table<'a>(
+        map: &[u8],
+        stride: usize,
+        addr: u64,
+        len: usize,
+        source: fos_frame_aarch64::discovery::DiscoverySource,
+    ) -> Option<&'a [u8]> {
+        if !fos_frame_aarch64::discovery::table_range_allowed(map, stride, addr, len, source) {
+            return None;
+        }
+        // SAFETY: The live UEFI mapping must expose initialized, immutable
+        // configuration tables. Require one readable table descriptor for
+        // the entire nonzero span, including headers. No firmware call or
+        // allocation intervenes and only decoded scalars escape this scope.
+        #[allow(unsafe_code)]
+        let bytes = unsafe { core::slice::from_raw_parts(addr as *const u8, len) };
+        Some(bytes)
+    }
+
+    // FRM.10 on x86_64: ACPI is the only platform description, and its one
+    // MCFG names the ECAM windows. No RSDP or no MCFG gives no windows. A
+    // malformed or ambiguous table refuses the boot, as Arm's discovery does.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(never)]
+    fn x86_ecam(
+        bs: &EfiBootServices,
+        rsdp: u64,
+    ) -> Option<([Option<fos_frame_pci::Ecam>; fos_frame_pci::MAX_ECAM], usize)> {
+        use fos_frame_aarch64::discovery::DiscoverySource;
+        if rsdp == 0 {
+            return Some(([None; fos_frame_pci::MAX_ECAM], 0));
+        }
+        let mut buf = MapBuffer([0; 32 * 1024]);
+        let (map, stride, _) = memory_map(bs, &mut buf.0)?;
+        fos_frame_pci::discover_mcfg(rsdp, |addr, len| {
+            firmware_table(map, stride, addr, len, DiscoverySource::Acpi)
+        })
+        .ok()
+    }
+
     #[cfg(target_arch = "aarch64")]
     #[inline(never)]
     fn arm_resources(
@@ -567,7 +615,7 @@ mod uefi_entry {
         probe: bool,
     ) -> Option<[Option<fos_frame_aarch64::discovery::PlatformResources>; 2]> {
         use fos_frame_aarch64::discovery::{
-            DiscoverySource, discover_acpi, discover_dtb, table_memory_type, table_range_allowed,
+            DiscoverySource, discover_acpi, discover_dtb, table_memory_type,
         };
         let mut buf = MapBuffer([0; 32 * 1024]);
         let (map, stride, _) = memory_map(bs, &mut buf.0)?;
@@ -583,18 +631,10 @@ mod uefi_entry {
             fos_frame_aarch64::hw::pl011_write_str(line.as_str());
         }
         let read = |source, addr: u64, len: usize| {
-            if (source == DiscoverySource::DeviceTree && addr != dtb)
-                || !table_range_allowed(map, stride, addr, len, source)
-            {
+            if source == DiscoverySource::DeviceTree && addr != dtb {
                 return None;
             }
-            // SAFETY: The live UEFI mapping must expose initialized, immutable
-            // configuration tables. Require one readable table descriptor for
-            // the entire nonzero span, including headers. No firmware call or
-            // allocation intervenes and only decoded scalars escape this scope.
-            #[allow(unsafe_code)]
-            let bytes = unsafe { core::slice::from_raw_parts(addr as *const u8, len) };
-            Some(bytes)
+            firmware_table(map, stride, addr, len, source)
         };
         let acpi = (rsdp != 0)
             .then(|| discover_acpi(rsdp, |addr, len| read(DiscoverySource::Acpi, addr, len)))
@@ -739,6 +779,11 @@ mod uefi_entry {
         };
         let firmware_tables = find_firmware_tables(st);
         let acpi_rsdp = firmware_tables.0;
+        #[cfg(target_arch = "x86_64")]
+        let Some((ecam, ecam_windows)) = x86_ecam(bs, acpi_rsdp) else {
+            emit_early_loader_marker(boot_cfg.attempt(), false, "reason=invalid_firmware_tables");
+            (rs.reset_system)(EFI_RESET_SHUTDOWN, 1, 0, core::ptr::null());
+        };
         #[cfg(target_arch = "aarch64")]
         let dtb_ptr = firmware_tables.1;
         #[cfg(target_arch = "aarch64")]
@@ -829,12 +874,14 @@ mod uefi_entry {
                 let mut line = fos_frame_x86_64::markers::MarkerBuf::new();
                 let _ = writeln!(
                     line,
-                    "FOS_OQ60:probe arch=x86_64 attempt={} text=0x{:x}..0x{:x} acpi_rsdp=0x{:x} efi_rng={}",
+                    "FOS_OQ60:probe arch=x86_64 attempt={} text=0x{:x}..0x{:x} acpi_rsdp=0x{:x} efi_rng={} ecam={} ecam_base=0x{:x}",
                     boot_cfg.attempt(),
                     text_start,
                     text_end,
                     acpi_rsdp,
                     u8::from(firmware_seed.is_some()),
+                    ecam_windows,
+                    ecam[0].map_or(0, |e| e.base),
                 );
                 record_line(line.as_str());
             }
@@ -869,7 +916,7 @@ mod uefi_entry {
             boot_cfg.attempt(),
             true,
             if boot.is_some() {
-                "slot=0 trial=0 exit_boot_services=1 bootinfo_validated=1 probe_signature=1"
+                "slot=0 trial=0 exit_boot_services=1 bootinfo_validated=1 probe_signature=1 probe_chain=1 probe_journal=1"
             } else {
                 "slot=0 trial=0 exit_boot_services=1"
             },

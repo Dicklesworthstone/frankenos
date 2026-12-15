@@ -6,13 +6,13 @@
 //! program page and a sealed gateway page (both RX), a zeroed stack page and a
 //! read-only control page (both NX). There is no external program input and no
 //! user-controlled return address. The fault probes and program launch take
-//! `IRETQ`. Only the sealed continuations after yield, duplicate and close
+//! `IRETQ`. Only the sealed continuations after yield, duplicate, replace and close
 //! use `SYSRET`. `X86UserContext::validate` chooses the transfer on the
 //! trusted kernel stack before either instruction runs.
 
 use fos_frame_api::trap::{
     AddrWidth, BAD_HANDLE_RESULT, HANDLE_CLOSE_OFFSET, HANDLE_DUPLICATE_OFFSET,
-    THREAD_YIELD_OFFSET, UserReturnPlan, X86UserContext,
+    HANDLE_REPLACE_OFFSET, THREAD_YIELD_OFFSET, UserReturnPlan, X86UserContext,
 };
 pub use fos_frame_api::trap::{UserEntry, UserStep, UserStop};
 
@@ -162,6 +162,18 @@ impl UserImage {
                 self.gateway + HANDLE_DUPLICATE_OFFSET + SYSCALL_LEN,
                 top - 16,
                 handle,
+                UserReturnPlan::Sysret,
+            ),
+            UserStep::AfterReplace { handle, .. } => (
+                self.gateway + HANDLE_REPLACE_OFFSET + SYSCALL_LEN,
+                top - 64,
+                handle,
+                UserReturnPlan::Sysret,
+            ),
+            UserStep::AfterStaleCopy { .. } => (
+                self.gateway + HANDLE_CLOSE_OFFSET + SYSCALL_LEN,
+                top - 64,
+                BAD_HANDLE_RESULT,
                 UserReturnPlan::Sysret,
             ),
             UserStep::AfterDuplicateClose { .. } => (
