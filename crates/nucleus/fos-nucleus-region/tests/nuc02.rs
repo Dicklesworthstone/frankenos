@@ -557,4 +557,93 @@ fn fos_vn5h_two_granule_hand_worked_12_unit_cost_trace() {
         snapshots.push((root.free, root.spent, rt.accounts()[1].tombstone));
     }
     assert_eq!(snapshots[0], snapshots[1]);
+
+    // `NUC.13 G1` (`fos-u7st2`: `fos-7lj5`, `fos-mowf`): Principals, Cx derivation monotonicity,
+    // delegation adoption, guest counting, CxWire round-trip, stale slot reuse fencing, and FOS-INV-19!
+    use fos_nucleus_region::cx::{
+        CxError, CxManager, CxWire, DeriveRequest, EffectMask, EnforcementMode, LabelSet,
+        PrincipalKind, reference_derive_limits,
+    };
+    let mut cx_alloc = AllocBudget::unlimited();
+    let mut mgr = CxManager::try_new(11);
+    let p_agent = mgr
+        .create_principal(PrincipalKind::Agent, 501, 0x1234, None, &mut cx_alloc)
+        .unwrap();
+    let p_svc = mgr
+        .create_principal(PrincipalKind::Service, 601, 0x5678, None, &mut cx_alloc)
+        .unwrap();
+    let root_cx = mgr
+        .create_root_cx(
+            p_agent,
+            42,
+            1,
+            ROOT_REGION,
+            1000,
+            6,
+            50,
+            500,
+            LabelSet::new(1, 9, 0x04, 1),
+            EffectMask::TIME.union(EffectMask::IO),
+            EnforcementMode::Strict,
+            &mut cx_alloc,
+        )
+        .unwrap();
+    let wide_req = DeriveRequest {
+        child_region: 1,
+        effects: EffectMask::ALL,
+        deadline: 2000,
+        priority: 10,
+        budget_cost: 99,
+        budget_cpu: 999,
+        extra_labels: LabelSet::new(0, 10, 0, 1),
+        mode: EnforcementMode::Hardened,
+    };
+    assert_eq!(
+        mgr.derive_strict(root_cx, &wide_req, &mut cx_alloc),
+        Err(CxError::WideningRefused)
+    );
+    let clamped = mgr
+        .derive_clamped(root_cx, &wide_req, &mut cx_alloc)
+        .unwrap();
+    let pw = mgr.project_wire(root_cx).unwrap();
+    let cw = mgr.project_wire(clamped).unwrap();
+    let rl = reference_derive_limits(&pw, &wide_req);
+    assert_eq!(cw.effects, rl.effects);
+    assert_eq!(cw.deadline, rl.deadline);
+    assert_eq!(cw.priority, rl.priority);
+    assert_eq!(cw.budget_cost, rl.budget_cost);
+    assert_eq!(cw.budget_cpu, rl.budget_cpu);
+    assert_eq!(cw.labels, rl.labels);
+    assert_eq!(cw.mode, rl.mode);
+    // Wire encode/decode round-trip + stale slot reuse fencing
+    let bytes = pw.encode_bytes();
+    assert_eq!(CxWire::decode_bytes(&bytes).unwrap(), pw);
+    let tok = mgr
+        .mint_delegation(root_cx, p_svc, 7, &mut cx_alloc)
+        .unwrap();
+    let adopted = mgr
+        .cx_adopt(tok, p_svc, 2, LabelSet::new(2, 7, 0x08, 2), &mut cx_alloc)
+        .unwrap();
+    assert_eq!(mgr.region_guest_count(ROOT_REGION), 0);
+    mgr.cx_enter(0, adopted, &mut cx_alloc).unwrap();
+    assert_eq!(mgr.region_guest_count(ROOT_REGION), 1);
+    mgr.charge_current(0, 10, 120, &mut cx_alloc).unwrap();
+    assert_eq!(mgr.remaining_budget(root_cx).unwrap(), (40, 380));
+    mgr.cx_exit(0).unwrap();
+    assert_eq!(mgr.region_guest_count(ROOT_REGION), 0);
+    assert_eq!(
+        mgr.verify_attribution_completeness()
+            .unwrap()
+            .attributed_cost,
+        10
+    );
+    mgr.retire_principal(p_agent).unwrap();
+    let p_new = mgr
+        .create_principal(PrincipalKind::Agent, 999, 0xABCD, None, &mut cx_alloc)
+        .unwrap();
+    assert_eq!(p_new.slot, p_agent.slot);
+    assert_eq!(
+        mgr.validate_wire_identity(&pw),
+        Err(CxError::StalePrincipalGeneration)
+    );
 }

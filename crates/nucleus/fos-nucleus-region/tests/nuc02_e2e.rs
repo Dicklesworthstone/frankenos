@@ -118,4 +118,21 @@ fn nuc02_e2e_harness_passes_controls() {
     assert_eq!(census.live_regions, 1);
     assert_eq!(census.closed_tombstones, 2);
     assert_eq!(census.live_handles, 0);
+
+    // Invoke `NUC.13 G1` (`fos-2sxk`) integrated E2E harness against compiled `fos-nucleus-region`.
+    let root_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let bin = env!("CARGO_BIN_EXE_fos-nucleus-region");
+    let out = std::process::Command::new("python3")
+        .args(["-IB", "scripts/test_nuc13_e2e.py", "--bin"])
+        .arg(bin)
+        .current_dir(&root_dir)
+        .output()
+        .expect("run scripts/test_nuc13_e2e.py");
+    assert!(
+        out.status.success(),
+        "scripts/test_nuc13_e2e.py failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
 }

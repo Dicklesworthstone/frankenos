@@ -6,6 +6,10 @@ use std::process::ExitCode;
 
 use fos_frame_sync::AllocBudget;
 use fos_nucleus_object::{HandleValue, RegionPhase, Rights};
+use fos_nucleus_region::cx::{
+    CxError, CxManager, CxWire, DEADLINE_NEVER, DeriveRequest, EffectMask, EnforcementMode,
+    LabelSet, PrincipalKind, reference_derive_limits,
+};
 use fos_nucleus_region::{
     Budget, CancelKind, CleanupState, ObligationDecision, Payer, ROOT_REGION, RegionError,
     RegionOp, RegionOutcome, RegionReply, RegionRuntime, SUPPORTED_PAGE_SIZES, Traffic,
@@ -352,13 +356,246 @@ fn cmd_permit_matrix() -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_nuc13(case_id: &str) -> Result<(), String> {
+    let mut alloc = AllocBudget::unlimited();
+    let mut mgr = CxManager::try_new(7);
+    let alice = mgr
+        .create_principal(PrincipalKind::Agent, 1001, 0xA11C, None, &mut alloc)
+        .map_err(|e| format!("{e:?}"))?;
+    let svc = mgr
+        .create_principal(PrincipalKind::Service, 2001, 0x5E7C, None, &mut alloc)
+        .map_err(|e| format!("{e:?}"))?;
+    let root_cx = mgr
+        .create_root_cx(
+            alice,
+            0xDEAD_BEEF_CAFE_0001u128,
+            10,
+            ROOT_REGION,
+            500,
+            5,
+            100,
+            1000,
+            LabelSet::new(2, 8, 0x01, 1),
+            EffectMask::TIME.union(EffectMask::IO),
+            EnforcementMode::Strict,
+            &mut alloc,
+        )
+        .map_err(|e| format!("{e:?}"))?;
+
+    match case_id {
+        "fos-7lj5-strict-widening-refused" => {
+            let req = DeriveRequest {
+                child_region: 1,
+                effects: EffectMask::ALL, // broader than TIME|IO!
+                deadline: 900,            // later than 500!
+                priority: 9,              // higher than 5!
+                budget_cost: 200,
+                budget_cpu: 2000,
+                extra_labels: LabelSet::new(1, 10, 0, 1),
+                mode: EnforcementMode::Hardened,
+            };
+            let refused =
+                mgr.derive_strict(root_cx, &req, &mut alloc) == Err(CxError::WideningRefused);
+            let clamped_id = mgr
+                .derive_clamped(root_cx, &req, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let parent_w = mgr.project_wire(root_cx).map_err(|e| format!("{e:?}"))?;
+            let child_w = mgr.project_wire(clamped_id).map_err(|e| format!("{e:?}"))?;
+            let ref_lim = reference_derive_limits(&parent_w, &req);
+            let matches_ref = child_w.effects == ref_lim.effects
+                && child_w.deadline == ref_lim.deadline
+                && child_w.priority == ref_lim.priority
+                && child_w.budget_cost == ref_lim.budget_cost
+                && child_w.budget_cpu == ref_lim.budget_cpu
+                && child_w.labels == ref_lim.labels
+                && child_w.mode == ref_lim.mode;
+            if !refused || !matches_ref {
+                return Err(format!(
+                    "widening/clamp mismatch: refused={refused} matches_ref={matches_ref}"
+                ));
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-7lj5\",\"case\":\"{case_id}\",\"widening_refused\":true,\"matches_reference\":true}}"
+            );
+            Ok(())
+        }
+        "fos-7lj5-property-1000-derived-never-exceeds-parent" => {
+            let parent_w = mgr.project_wire(root_cx).map_err(|e| format!("{e:?}"))?;
+            let mut seed: u64 = 0x517C_C1B7_2722_0A95;
+            for _ in 0..1000 {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let req = DeriveRequest {
+                    child_region: 1,
+                    effects: EffectMask((seed as u32) & 0x1F),
+                    deadline: (seed >> 8) % 1200,
+                    priority: ((seed >> 20) % 16) as u8,
+                    budget_cost: (seed >> 24) % 250,
+                    budget_cpu: (seed >> 32) % 2500,
+                    extra_labels: LabelSet::new(
+                        ((seed >> 40) % 8) as u16,
+                        ((seed >> 44) % 12) as u16,
+                        ((seed >> 48) as u32) & 0xFF,
+                        2,
+                    ),
+                    mode: if (seed & 1) == 0 {
+                        EnforcementMode::Strict
+                    } else {
+                        EnforcementMode::Hardened
+                    },
+                };
+                let cid = mgr
+                    .derive_clamped(root_cx, &req, &mut alloc)
+                    .map_err(|e| format!("{e:?}"))?;
+                let cw = mgr.project_wire(cid).map_err(|e| format!("{e:?}"))?;
+                let rf = reference_derive_limits(&parent_w, &req);
+                if cw.effects != rf.effects
+                    || cw.deadline != rf.deadline
+                    || cw.priority != rf.priority
+                    || cw.budget_cost != rf.budget_cost
+                    || cw.budget_cpu != rf.budget_cpu
+                    || cw.labels != rf.labels
+                    || cw.mode != rf.mode
+                    || !parent_w.effects.contains(cw.effects)
+                    || cw.deadline > parent_w.deadline
+                    || cw.priority > parent_w.priority
+                    || cw.budget_cost > parent_w.budget_cost
+                    || cw.budget_cpu > parent_w.budget_cpu
+                    || !cw.labels.dominates(parent_w.labels)
+                {
+                    return Err(format!("property violation at seed {seed}"));
+                }
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-7lj5\",\"case\":\"{case_id}\",\"iterations\":1000}}"
+            );
+            Ok(())
+        }
+        "fos-7lj5-delegation-adoption-guest-and-caller-budget" => {
+            let tok = mgr
+                .mint_delegation(root_cx, svc, 42, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let adopted = mgr
+                .cx_adopt(tok, svc, 2, LabelSet::new(1, 9, 0x02, 2), &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            // Double adoption MUST fail!
+            let double_rejected = mgr.cx_adopt(tok, svc, 2, LabelSet::default(), &mut alloc)
+                == Err(CxError::TokenAlreadyConsumed);
+            // Parked adopted Cx does NOT count as active guest yet!
+            let parked_guests = mgr.region_guest_count(ROOT_REGION);
+            mgr.cx_enter(0, adopted, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let active_guests = mgr.region_guest_count(ROOT_REGION);
+            mgr.charge_current(0, 15, 250, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let (rem_cost, rem_cpu) = mgr
+                .remaining_budget(root_cx)
+                .map_err(|e| format!("{e:?}"))?;
+            let _ = mgr.cx_exit(0).map_err(|e| format!("{e:?}"))?;
+            let exited_guests = mgr.region_guest_count(ROOT_REGION);
+            mgr.end_call_adoption(42);
+            let post_end_rejected = mgr.cx_enter(0, adopted, &mut alloc) == Err(CxError::CxRevoked);
+            let summary = mgr
+                .verify_attribution_completeness()
+                .map_err(|e| format!("{e:?}"))?;
+            mgr.verify_zero_active_guests()
+                .map_err(|e| format!("{e:?}"))?;
+            if !double_rejected
+                || parked_guests != 0
+                || active_guests != 1
+                || exited_guests != 0
+                || rem_cost != 85
+                || rem_cpu != 750
+                || !post_end_rejected
+                || summary.attributed_cost != 15
+                || summary.attributed_cpu != 250
+            {
+                return Err("delegation accounting mismatch".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-7lj5\",\"case\":\"{case_id}\",\"caller_remaining_cost\":{rem_cost},\"caller_remaining_cpu\":{rem_cpu},\"active_guests\":{active_guests},\"exited_guests\":{exited_guests}}}"
+            );
+            Ok(())
+        }
+        "fos-mowf-stale-principal-slot-reuse-fenced" => {
+            let wire = mgr.send_one_way(root_cx).map_err(|e| format!("{e:?}"))?;
+            let encoded = wire.encode_bytes();
+            let decoded = CxWire::decode_bytes(&encoded).map_err(|e| format!("{e:?}"))?;
+            mgr.validate_wire_identity(&decoded)
+                .map_err(|e| format!("{e:?}"))?;
+            // Retire alice and reuse the exact same principal slot for mallory!
+            mgr.retire_principal(alice).map_err(|e| format!("{e:?}"))?;
+            let mallory = mgr
+                .create_principal(PrincipalKind::Agent, 9999, 0xBAD, None, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if mallory.slot != alice.slot || mallory.generation <= alice.generation {
+                return Err("expected slot reuse with bumped generation".into());
+            }
+            let stale_wire_rejected =
+                mgr.validate_wire_identity(&decoded) == Err(CxError::StalePrincipalGeneration);
+            // Forged wire claiming mallory's generation with alice's stable_id MUST fail!
+            let mut forged = decoded;
+            forged.principal_chain.entries[0].generation = mallory.generation;
+            let forged_rejected =
+                mgr.validate_wire_identity(&forged) == Err(CxError::ForgedWireIdentity);
+            // Ambient CxWire NEVER confers authority!
+            let ambient_rejected =
+                mgr.adopt_from_wire_rejected(&decoded) == Err(CxError::WireConfersNoAuthority);
+            if !stale_wire_rejected || !forged_rejected || !ambient_rejected {
+                return Err(format!(
+                    "fencing failed: stale={stale_wire_rejected} forged={forged_rejected} ambient={ambient_rejected}"
+                ));
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-mowf\",\"case\":\"{case_id}\",\"reused_slot\":{},\"new_gen\":{},\"stale_rejected\":true,\"forged_rejected\":true,\"ambient_rejected\":true}}",
+                mallory.slot, mallory.generation
+            );
+            Ok(())
+        }
+        "fos-mowf-policy-epoch-and-unattributed-charge-oracle" => {
+            let wire = mgr.project_wire(root_cx).map_err(|e| format!("{e:?}"))?;
+            mgr.advance_policy_epoch(8);
+            let epoch_fenced = mgr.validate_wire_identity(&wire)
+                == Err(CxError::PolicyEpochMismatch)
+                && mgr.mint_delegation(root_cx, svc, 99, &mut alloc)
+                    == Err(CxError::PolicyEpochMismatch);
+            // Seeded unattributed charge MUST trip FOS-INV-19 attribution oracle!
+            mgr.inject_unattributed_charge_for_test(5, 50);
+            let oracle_caught = matches!(
+                mgr.verify_attribution_completeness(),
+                Err(CxError::AttributionMismatch {
+                    attributed_cost: 0,
+                    total_cost: 5,
+                    attributed_cpu: 0,
+                    total_cpu: 50
+                })
+            );
+            if !epoch_fenced || !oracle_caught || DEADLINE_NEVER != u64::MAX {
+                return Err(format!(
+                    "epoch/oracle control failed: epoch={epoch_fenced} oracle={oracle_caught}"
+                ));
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-mowf\",\"case\":\"{case_id}\",\"policy_epoch_fenced\":true,\"unattributed_charge_caught\":true}}"
+            );
+            Ok(())
+        }
+        other => Err(format!("unknown nuc13 case `{other}`")),
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     let res = match args.get(1).map(String::as_str) {
         Some("hand-worked") => cmd_hand_worked(),
         Some("scenario") => cmd_scenario(),
         Some("permit-matrix") => cmd_permit_matrix(),
-        _ => Err("usage: fos-nucleus-region <hand-worked|scenario|permit-matrix>".into()),
+        Some("nuc13") => match args.get(2).map(String::as_str) {
+            Some(c) => cmd_nuc13(c),
+            None => Err("usage: fos-nucleus-region nuc13 <case>".into()),
+        },
+        _ => Err("usage: fos-nucleus-region <hand-worked|scenario|permit-matrix|nuc13>".into()),
     };
     match res {
         Ok(()) => ExitCode::SUCCESS,
