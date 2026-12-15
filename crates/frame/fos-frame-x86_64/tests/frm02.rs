@@ -15,8 +15,8 @@ use fos_frame_x86_64::idt::{
 use fos_frame_x86_64::markers::{format_marker, is_valid_attempt};
 use fos_frame_x86_64::paging::{
     EarlyPageTables, PAGE_SIZE_4K, PTE_ACCESSED, PTE_DIRTY, PTE_GLOBAL, PTE_NO_EXECUTE,
-    PTE_PRESENT, PTE_USER, PTE_WRITABLE, PagingError, is_canonical_48, make_leaf_4k, split_vaddr,
-    validate_leaf_pte,
+    PTE_PRESENT, PTE_USER, PTE_WRITABLE, PageTable, PagingError, is_canonical_48, make_leaf_4k,
+    split_vaddr, validate_leaf_pte,
 };
 use fos_frame_x86_64::user::{self, EntryPlan, Tss, UserImage, UserStep, UserTrap};
 
@@ -1050,4 +1050,252 @@ fn fos_10ij_x86_gdt_tss_and_syscall_msrs_encode_the_ring_split() {
     // SYSCALL masks IF, TF, DF, AC, NT and IOPL; ring 3 starts with IF alone.
     assert_eq!(user::FMASK, 0x4_7700);
     assert_eq!(user::USER_RFLAGS, 0x202);
+}
+
+fn copy_tables(tables: &EarlyPageTables) -> EarlyPageTables {
+    let mut copy = EarlyPageTables::empty();
+    copy.pml4 = PageTable {
+        entries: tables.pml4.entries,
+    };
+    copy.pdpt = PageTable {
+        entries: tables.pdpt.entries,
+    };
+    for (to, from) in copy.pds.iter_mut().zip(&tables.pds) {
+        to.entries = from.entries;
+    }
+    copy
+}
+
+/// A q35-shaped configuration space: host bridge, virtio block function and
+/// the multifunction ICH9 device. Keyed by ECAM address.
+fn q35_config(base: u64) -> std::collections::BTreeMap<u64, u32> {
+    let mut space = std::collections::BTreeMap::new();
+    for (dev, func, id, class, header) in [
+        (0u64, 0u64, 0x29c0_8086u32, 0x06_0000u32, 0x00u32),
+        (2, 0, 0x1001_1af4, 0x01_0000, 0x00),
+        (31, 0, 0x2918_8086, 0x06_0100, 0x80),
+        (31, 2, 0x2922_8086, 0x01_0601, 0x00),
+        (31, 3, 0x2930_8086, 0x0c_0500, 0x00),
+    ] {
+        let page = base | (dev << 15) | (func << 12);
+        space.insert(page, id);
+        space.insert(page | 8, (class << 8) | 2);
+        space.insert(page | 0xC, header << 16);
+    }
+    space
+}
+
+#[test]
+fn fos_op9q_ecam_scan_reads_only_checked_uncached_windows() {
+    use fos_frame_pci::{Ecam, Function};
+    use fos_frame_x86_64::ecam::{MAX_FUNCTIONS, ScanError, function_line, inventory_line, scan};
+
+    let (tables, root) = early_tables();
+    // Power-on PAT: PA3, which PWT and PCD select, is uncached.
+    let pat = 0x0007_0406_0007_0406;
+    let q35 = Ecam {
+        base: 0xE000_0000,
+        segment: 0,
+        start_bus: 0,
+        end_bus: 255,
+    };
+    let second = Ecam {
+        base: 0xD000_0000,
+        segment: 1,
+        start_bus: 0,
+        end_bus: 0,
+    };
+    let mut space = q35_config(q35.base);
+    space.extend(q35_config(second.base));
+    let run = |tables: &EarlyPageTables, root: u64, pat: u64, windows: &[Option<Ecam>]| {
+        let mut reads = Vec::new();
+        let mut found = Vec::new();
+        let result = scan(
+            windows,
+            tables,
+            root,
+            pat,
+            |addr| {
+                reads.push(addr);
+                space.get(&addr).copied().unwrap_or(u32::MAX)
+            },
+            |ecam, p| found.push((ecam.segment, p.at, p.vendor, p.device, p.class)),
+        );
+        (result, reads, found)
+    };
+
+    let (result, reads, found) = run(&tables, root, pat, &[Some(q35), None]);
+    assert_eq!(result, Ok(5));
+    let at = |device, function| Function {
+        bus: 0,
+        device,
+        function,
+    };
+    assert_eq!(
+        found,
+        [
+            (0, at(0, 0), 0x8086, 0x29c0, 0x06_0000),
+            (0, at(2, 0), 0x1af4, 0x1001, 0x01_0000),
+            (0, at(31, 0), 0x8086, 0x2918, 0x06_0100),
+            (0, at(31, 2), 0x8086, 0x2922, 0x01_0601),
+            (0, at(31, 3), 0x8086, 0x2930, 0x0c_0500),
+        ]
+    );
+    // Identity, class and header dwords only, all inside the window.
+    assert!(reads.iter().all(
+        |&a| (q35.base..q35.base + q35.span()).contains(&a) && matches!(a & 0xFFF, 0 | 8 | 0xC)
+    ));
+    // Every device of every bus answers its identity read once.
+    assert_eq!(reads.iter().filter(|&&a| a & 0x7FFF == 0).count(), 256 * 32);
+
+    // Each refusal comes before the first read, whichever window is bad.
+    let ram = Ecam {
+        base: 0xB000_0000,
+        ..q35
+    };
+    let past_4g = Ecam {
+        base: 0xF800_0000,
+        ..q35
+    };
+    let below = Ecam {
+        base: 0xBFF0_0000,
+        end_bus: 0,
+        ..q35
+    };
+    for (windows, pat, root, want) in [
+        (
+            [Some(q35), None],
+            0x0007_0406_0707_0406,
+            root,
+            ScanError::Pat,
+        ),
+        (
+            [Some(q35), None],
+            0x0007_0406_0607_0406,
+            root,
+            ScanError::Pat,
+        ),
+        ([Some(ram), None], pat, root, ScanError::Unmapped(ram)),
+        (
+            [Some(past_4g), None],
+            pat,
+            root,
+            ScanError::Unmapped(past_4g),
+        ),
+        ([Some(below), None], pat, root, ScanError::Unmapped(below)),
+        ([Some(q35), Some(ram)], pat, root, ScanError::Unmapped(ram)),
+        (
+            [Some(q35), None],
+            pat,
+            root + 0x1000,
+            ScanError::Unmapped(q35),
+        ),
+    ] {
+        let (result, reads, found) = run(&tables, root, pat, &windows);
+        assert_eq!(result, Err(want));
+        assert!(reads.is_empty() && found.is_empty(), "{want:?}");
+    }
+    let (result, reads, _) = run(&tables, root, pat, &[None, None]);
+    assert_eq!((result, reads.len()), (Ok(0), 0));
+    // Windows are listed in table order and their counts add up.
+    let (result, _, found) = run(&tables, root, pat, &[Some(q35), Some(second)]);
+    assert_eq!(result, Ok(10));
+    assert_eq!(
+        found.iter().map(|f| f.0).collect::<Vec<_>>(),
+        [0, 0, 0, 0, 0, 1, 1, 1, 1, 1]
+    );
+
+    // The last block of the window must keep the exact uncached leaf.
+    let last = (((q35.base + q35.span() - 1) >> 21) & 511) as usize;
+    let entry = tables.pds[3].entries[last];
+    for (damaged, ok) in [
+        (entry | PTE_ACCESSED | PTE_DIRTY, true),
+        (entry & !(1 << 4), false),
+        (entry & !(1 << 3), false),
+        (entry & !PTE_NO_EXECUTE, false),
+        (entry & !PTE_WRITABLE, false),
+        (entry | PTE_USER, false),
+        (entry | PTE_GLOBAL, false),
+        (entry ^ (1 << 21), false),
+    ] {
+        let mut tampered = copy_tables(&tables);
+        tampered.pds[3].entries[last] = damaged;
+        let (result, reads, _) = run(&tampered, root, pat, &[Some(q35)]);
+        assert_eq!(result.is_ok(), ok, "{damaged:#x}");
+        assert_eq!(reads.is_empty(), !ok);
+    }
+    // The walk must reach that directory: a last-gigabyte link to the RAM
+    // directory, or a top link elsewhere, is refused before any read.
+    for (pml4, pdpt) in [
+        (tables.pml4.entries[0], tables.pdpt.entries[2]),
+        (tables.pml4.entries[0] + 0x1000, tables.pdpt.entries[3]),
+    ] {
+        let mut tampered = copy_tables(&tables);
+        tampered.pml4.entries[0] = pml4;
+        tampered.pdpt.entries[3] = pdpt;
+        let (result, reads, _) = run(&tampered, root, pat, &[Some(q35)]);
+        assert_eq!((result, reads.len()), (Err(ScanError::Unmapped(q35)), 0));
+    }
+    assert!(tables.maps_mmio(root, 0xFFFF_F000, 0x1000));
+    // A misaligned root would otherwise hide in the links' flag bits.
+    assert!(!tables.maps_mmio(root + 1, 0xFFFF_F000, 0x1000));
+    assert!(!tables.maps_mmio(root, 0xFFFF_F000, 0x1001));
+    assert!(!tables.maps_mmio(root, 0xC000_0000, 0));
+    assert!(!tables.maps_mmio(root, u64::MAX - 0xFFF, 0x1000));
+
+    // A window holding more functions than the list is refused unlisted.
+    let crowded = |functions: u64| {
+        let mut space = std::collections::BTreeMap::new();
+        for n in 0..functions {
+            let page = q35.base | ((n / 32) << 20) | ((n % 32) << 15);
+            space.insert(page, 0x1000_1af4u32);
+            space.insert(page | 0xC, 0);
+        }
+        space
+    };
+    for (functions, want) in [
+        (MAX_FUNCTIONS as u64, Ok(MAX_FUNCTIONS)),
+        (MAX_FUNCTIONS as u64 + 1, Err(ScanError::Full(q35))),
+    ] {
+        let space = crowded(functions);
+        let mut listed = 0;
+        let result = scan(
+            &[Some(q35)],
+            &tables,
+            root,
+            pat,
+            |addr| space.get(&addr).copied().unwrap_or(u32::MAX),
+            |_, _| listed += 1,
+        );
+        assert_eq!(result, want);
+        assert_eq!(listed, if want.is_ok() { functions } else { 0 });
+    }
+
+    // One line per function, then the count or the reason; never another id.
+    let blk = fos_frame_pci::Present {
+        at: at(2, 0),
+        vendor: 0x1af4,
+        device: 0x1001,
+        class: 0x01_0000,
+        header: 0,
+    };
+    assert_eq!(
+        function_line("t1", &Ecam { segment: 1, ..q35 }, &blk)
+            .unwrap()
+            .as_str(),
+        "FOS_PCI:function arch=x86_64 attempt=t1 at=0001:00:02.0 id=1af4:1001 class=010000 ok\n"
+    );
+    for (result, line) in [
+        (Ok(5), "windows=1 functions=5 ok"),
+        (Err(ScanError::Pat), "reason=pat fail"),
+        (Err(ScanError::Unmapped(q35)), "reason=window_unmapped fail"),
+        (Err(ScanError::Full(q35)), "reason=inventory_full fail"),
+    ] {
+        assert_eq!(
+            inventory_line("t1", 1, result).unwrap().as_str(),
+            format!("FOS_PCI:inventory arch=x86_64 attempt=t1 {line}\n")
+        );
+    }
+    assert!(function_line("bad id", &q35, &blk).is_err());
+    assert!(inventory_line("", 1, Ok(0)).is_err());
 }

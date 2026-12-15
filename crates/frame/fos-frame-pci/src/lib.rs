@@ -1,9 +1,10 @@
 //! `FRM.10` (`fos-op9q`): PCI discovery over ECAM, safe and bounded.
 //!
-//! The MCFG table names each ECAM window. Function enumeration and the BAR
-//! sizing protocol run over [`ConfigSpace`], which Frame implements with
-//! volatile access to the uncached ECAM mapping and the lab implements with a
-//! bus model. Nothing here touches memory directly.
+//! The MCFG table names each ECAM window. Enumeration and isolation only read
+//! configuration space, through [`ConfigRead`]; BAR sizing and command
+//! changes also write it, through [`ConfigSpace`]. Frame reads with volatile
+//! access to the uncached ECAM mapping and the lab implements both with a bus
+//! model. Nothing here touches memory directly.
 //!
 //! [`set_command`] is how a granted function's decoding and bus mastering are
 //! switched on, and how bus mastering is switched off before reset or
@@ -14,9 +15,16 @@
 //!
 //! [`discover_mcfg`] finds the ECAM windows a UEFI system describes in ACPI,
 //! for a loader that has only the RSDP (x86_64; Arm's discovery applies MCFG
-//! itself).
+//! itself). [`dt_window`] checks a device tree's `pci-host-ecam-generic`
+//! window.
+//!
+//! [`inventory`] lists every window's functions through a physical reader,
+//! and [`write_function`] and [`write_inventory`] format the `FOS_PCI:`
+//! lines both ISAs print before Nucleus runs.
 #![no_std]
 #![forbid(unsafe_code)]
+
+use core::fmt;
 
 pub const MAX_ECAM: usize = 8;
 const MCFG_HEADER: usize = 44;
@@ -30,9 +38,14 @@ pub struct Function {
     pub function: u8,
 }
 
-/// 32-bit configuration access at a dword-aligned offset below 4096.
-pub trait ConfigSpace {
+/// 32-bit configuration reads at a dword-aligned offset below 4096. An
+/// absent function reads as all ones.
+pub trait ConfigRead {
     fn read32(&mut self, f: Function, offset: u16) -> u32;
+}
+
+/// Configuration reads and writes.
+pub trait ConfigSpace: ConfigRead {
     fn write32(&mut self, f: Function, offset: u16, value: u32);
 }
 
@@ -173,9 +186,14 @@ pub fn parse_mcfg(table: &[u8]) -> Result<([Option<Ecam>; MAX_ECAM], usize), Pci
         }
         *slot = Some(ecam);
     }
-    // Both physical pages and (segment, bus) pairs need unique owners.
-    for (i, window) in out.iter().flatten().enumerate() {
-        for prior in out.iter().take(i).flatten() {
+    distinct(&out)?;
+    Ok((out, count))
+}
+
+/// Both physical pages and (segment, bus) pairs need unique owners.
+pub fn distinct(windows: &[Option<Ecam>]) -> Result<(), PciError> {
+    for (i, window) in windows.iter().flatten().enumerate() {
+        for prior in windows.iter().flatten().take(i) {
             let same_bus = window.segment == prior.segment
                 && window.start_bus <= prior.end_bus
                 && prior.start_bus <= window.end_bus;
@@ -186,7 +204,39 @@ pub fn parse_mcfg(table: &[u8]) -> Result<([Option<Ecam>; MAX_ECAM], usize), Pci
             }
         }
     }
-    Ok((out, count))
+    Ok(())
+}
+
+/// A device tree `pci-host-ecam-generic` node's window. Unlike MCFG, `reg`
+/// names the first bus of `bus-range`, and its length must be exactly the
+/// buses' span. The base must be nonzero and 1 MiB aligned, and the window
+/// must not wrap.
+pub fn dt_window(
+    base: u64,
+    len: u64,
+    segment: u16,
+    start_bus: u8,
+    end_bus: u8,
+) -> Result<Ecam, PciError> {
+    if start_bus > end_bus {
+        return Err(PciError::BusRange {
+            start: start_bus,
+            end: end_bus,
+        });
+    }
+    let ecam = Ecam {
+        base,
+        segment,
+        start_bus,
+        end_bus,
+    };
+    if base == 0 || !base.is_multiple_of(1 << 20) || base.checked_add(len).is_none() {
+        return Err(PciError::EcamBase(base));
+    }
+    if len != ecam.span() {
+        return Err(PciError::Length);
+    }
+    Ok(ecam)
 }
 
 /// A present function's identity.
@@ -202,7 +252,7 @@ pub struct Present {
 /// Every present function on `ecam`'s buses, in address order, into `out`.
 /// Returns how many were found; more than `out` holds are counted but not
 /// stored.
-pub fn enumerate(cfg: &mut impl ConfigSpace, ecam: &Ecam, out: &mut [Option<Present>]) -> usize {
+pub fn enumerate(cfg: &mut impl ConfigRead, ecam: &Ecam, out: &mut [Option<Present>]) -> usize {
     let mut found = 0;
     for bus in ecam.start_bus..=ecam.end_bus {
         for device in 0..32 {
@@ -242,12 +292,106 @@ pub fn enumerate(cfg: &mut impl ConfigSpace, ecam: &Ecam, out: &mut [Option<Pres
 }
 
 /// The first 256 bytes of a function's configuration space.
-pub fn config_bytes(cfg: &mut impl ConfigSpace, f: Function) -> [u8; 256] {
+pub fn config_bytes(cfg: &mut impl ConfigRead, f: Function) -> [u8; 256] {
     let mut out = [0u8; 256];
     for (i, chunk) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         *chunk = cfg.read32(f, (i * 4) as u16).to_le_bytes();
     }
     out
+}
+
+/// Functions [`inventory`] lists per window. A window holding more is refused.
+pub const MAX_FUNCTIONS: usize = 64;
+
+/// Reads confined to one window. An address outside it reads as absent.
+struct Window<'r, R> {
+    ecam: Ecam,
+    read: &'r mut R,
+}
+
+impl<R: FnMut(u64) -> u32> ConfigRead for Window<'_, R> {
+    fn read32(&mut self, f: Function, offset: u16) -> u32 {
+        self.ecam
+            .address(f, offset)
+            .map_or(u32::MAX, |addr| (self.read)(addr))
+    }
+}
+
+/// Enumerate every window in order, reading physical addresses through
+/// `read`, and pass each present function to `found` with its window.
+/// Returns how many were found, or the first window holding more than
+/// [`MAX_FUNCTIONS`]; none of that window's functions is passed on. The
+/// caller has checked that every window is mapped for reading.
+pub fn inventory(
+    windows: &[Option<Ecam>],
+    mut read: impl FnMut(u64) -> u32,
+    mut found: impl FnMut(&Ecam, &Present),
+) -> Result<usize, Ecam> {
+    let mut total = 0;
+    for ecam in windows.iter().flatten() {
+        let mut list = [None; MAX_FUNCTIONS];
+        let mut cfg = Window {
+            ecam: *ecam,
+            read: &mut read,
+        };
+        let count = enumerate(&mut cfg, ecam, &mut list);
+        if count > MAX_FUNCTIONS {
+            return Err(*ecam);
+        }
+        list.iter().flatten().for_each(|p| found(ecam, p));
+        total += count;
+    }
+    Ok(total)
+}
+
+/// A marker attempt id: 1 to 64 ASCII letters, digits or `._:/-`.
+fn valid_attempt(attempt: &str) -> bool {
+    (1..=64).contains(&attempt.len())
+        && attempt
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-'))
+}
+
+/// `FOS_PCI:function arch=<arch> attempt=<id> at=<seg:bus:dev.fn>
+/// id=<vendor:device> class=<class> ok`, one per present function.
+pub fn write_function(
+    out: &mut impl fmt::Write,
+    arch: &str,
+    attempt: &str,
+    ecam: &Ecam,
+    p: &Present,
+) -> fmt::Result {
+    if !valid_attempt(attempt) {
+        return Err(fmt::Error);
+    }
+    writeln!(
+        out,
+        "FOS_PCI:function arch={arch} attempt={attempt} at={:04x}:{:02x}:{:02x}.{} id={:04x}:{:04x} class={:06x} ok",
+        ecam.segment, p.at.bus, p.at.device, p.at.function, p.vendor, p.device, p.class,
+    )
+}
+
+/// The closing line: how many windows and functions, or why none was read.
+pub fn write_inventory(
+    out: &mut impl fmt::Write,
+    arch: &str,
+    attempt: &str,
+    windows: usize,
+    result: Result<usize, &str>,
+) -> fmt::Result {
+    if !valid_attempt(attempt) {
+        return Err(fmt::Error);
+    }
+    match result {
+        Ok(functions) => writeln!(
+            out,
+            "FOS_PCI:inventory arch={arch} attempt={attempt} windows={windows} functions={functions} ok"
+        ),
+        Err(reason) => writeln!(
+            out,
+            "FOS_PCI:inventory arch={arch} attempt={attempt} reason={reason} fail"
+        ),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -480,7 +624,7 @@ const PORT_DOWNSTREAM: u8 = 6;
 /// The PCI Express capability's device/port type and whether function-level
 /// reset is supported, or `None` for a conventional function. The capability
 /// list walk is bounded.
-fn pcie(cfg: &mut impl ConfigSpace, f: Function) -> Option<(u8, bool)> {
+fn pcie(cfg: &mut impl ConfigRead, f: Function) -> Option<(u8, bool)> {
     if cfg.read32(f, COMMAND) & STATUS_CAPS == 0 {
         return None;
     }
@@ -500,7 +644,7 @@ fn pcie(cfg: &mut impl ConfigSpace, f: Function) -> Option<(u8, bool)> {
 
 /// Whether the ACS extended capability is present with every `required`
 /// control bit set. The extended capability list walk is bounded.
-fn acs(cfg: &mut impl ConfigSpace, f: Function, required: u32) -> bool {
+fn acs(cfg: &mut impl ConfigRead, f: Function, required: u32) -> bool {
     let mut at: u16 = 0x100;
     for _ in 0..(0x1000 - 0x100) / 4 {
         let head = cfg.read32(f, at);
@@ -521,14 +665,14 @@ fn acs(cfg: &mut impl ConfigSpace, f: Function, required: u32) -> bool {
 }
 
 /// A root port that enforces ACS on everything below it.
-fn isolating_root(cfg: &mut impl ConfigSpace, f: Function) -> bool {
+fn isolating_root(cfg: &mut impl ConfigRead, f: Function) -> bool {
     matches!(pcie(cfg, f), Some((PORT_ROOT, _))) && acs(cfg, f, PORT_ACS)
 }
 
 /// The one bridge whose secondary bus is `bus`; it must sit on an earlier
 /// bus.
 fn parent(
-    cfg: &mut impl ConfigSpace,
+    cfg: &mut impl ConfigRead,
     present: &[Present],
     bus: u8,
 ) -> Result<Option<Function>, PciError> {
@@ -547,7 +691,7 @@ fn parent(
 }
 
 /// Whether every present function of `f`'s device can reset alone.
-fn device_flr(cfg: &mut impl ConfigSpace, f: Function) -> bool {
+fn device_flr(cfg: &mut impl ConfigRead, f: Function) -> bool {
     for function in 0..8 {
         let g = Function { function, ..f };
         let present = cfg.read32(g, 0) & 0xFFFF != 0xFFFF;
@@ -565,7 +709,7 @@ fn device_flr(cfg: &mut impl ConfigSpace, f: Function) -> bool {
 /// root bus and no single earlier bridge leads to it, as when `present`
 /// misses a bridge or another host bridge roots a second bus.
 pub fn isolation(
-    cfg: &mut impl ConfigSpace,
+    cfg: &mut impl ConfigRead,
     ecam: &Ecam,
     present: &[Present],
     out: &mut [Option<Isolation>],

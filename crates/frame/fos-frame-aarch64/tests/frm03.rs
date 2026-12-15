@@ -12,13 +12,15 @@ use fos_frame_aarch64::features::{
 };
 use fos_frame_aarch64::markers::format_marker;
 use fos_frame_aarch64::mmu::{
-    DESC_AP_RO_EL1, DESC_AP_RW_EL1, DESC_AP_USER, DESC_PXN, DESC_UXN, DESC_VALID, EarlyArmTables,
-    MmuError, PAGE_SIZE_1G, PAGE_SIZE_4K, TCR_VALUE_4K_39BIT, make_el1_page_4k, validate_el1_leaf,
+    DESC_AF, DESC_AP_RO_EL1, DESC_AP_RW_EL1, DESC_AP_USER, DESC_ATTR_NORMAL, DESC_PXN,
+    DESC_TABLE_OR_PAGE, DESC_UXN, DESC_VALID, EarlyArmTables, MAIR_VALUE, MmuError, PAGE_SIZE_1G,
+    PAGE_SIZE_4K, TCR_VALUE_4K_39BIT, make_el1_page_4k, validate_el1_leaf,
 };
 use fos_frame_aarch64::vectors::{
     ArmFaultFixup, EC_BRK64, EC_DATA_ABORT_SAME_EL, ExceptionClass, decode_esr_el1,
     is_translation_fault, is_valid_vbar_el1, lookup_fixup,
 };
+use std::collections::BTreeMap;
 
 fn armv81_max_ids() -> RawArmIds {
     RawArmIds {
@@ -37,6 +39,11 @@ fn finalize_acpi_checksum(table: &mut [u8]) {
 }
 
 fn build_synthetic_dtb() -> Vec<u8> {
+    build_dtb_with(&[])
+}
+
+/// The synthetic tree plus one node per entry, each a list of properties.
+fn build_dtb_with(nodes: &[Vec<(&[u8], Vec<u8>)>]) -> Vec<u8> {
     let mut strings = Vec::new();
     let add_str = |buf: &mut Vec<u8>, s: &[u8]| -> u32 {
         let off = buf.len() as u32;
@@ -106,6 +113,15 @@ fn build_synthetic_dtb() -> Vec<u8> {
     add_prop(&mut st, s_compat, b"arm,psci-1.0\0arm,psci-0.2\0");
     add_prop(&mut st, s_method, b"hvc\0");
     end_node(&mut st);
+
+    for node in nodes {
+        begin_node(&mut st, b"pcie");
+        for (name, value) in node {
+            let name = add_str(&mut strings, name);
+            add_prop(&mut st, name, value);
+        }
+        end_node(&mut st);
+    }
 
     end_node(&mut st);
     push_u32(&mut st, 9); // FDT_END
@@ -656,6 +672,7 @@ fn el0_image_rejects_aliases_and_permission_drift() {
         l2_ram: tables.l2_ram,
         l3_a: tables.l3_a,
         l3_b: tables.l3_b,
+        l2_dev: tables.l2_dev,
     };
     empty.install_user_image(root, bare).unwrap();
     assert_eq!(empty.l3_a.entries[3], 0);
@@ -981,4 +998,505 @@ fn fos_hoi_mmu_wx_esr_decoding_entropy_and_markers() {
             .as_str(),
         format!("FOS_BOOT:ready arch=aarch64 attempt={attempt} {ready} ok\n")
     );
+}
+
+fn copy_arm(t: &EarlyArmTables) -> EarlyArmTables {
+    EarlyArmTables {
+        l1: t.l1,
+        l2_ram: t.l2_ram,
+        l3_a: t.l3_a,
+        l3_b: t.l3_b,
+        l2_dev: t.l2_dev,
+    }
+}
+
+fn same_arm(a: &EarlyArmTables, b: &EarlyArmTables) -> bool {
+    let all = |t: &EarlyArmTables| [t.l1, t.l2_ram, t.l3_a, t.l3_b, t.l2_dev].map(|x| x.entries);
+    all(a) == all(b)
+}
+
+/// QEMU virt's functions: the host bridge at 00:00.0 and virtio-blk at 00:01.0.
+fn virt_config(base: u64) -> BTreeMap<u64, u32> {
+    let mut space = BTreeMap::new();
+    for (device, id, class) in [
+        (0u64, 0x0008_1b36u32, 0x0600_0000u32),
+        (1, 0x1001_1af4, 0x0100_0000),
+    ] {
+        let page = base + (device << 15);
+        space.insert(page, id);
+        space.insert(page + 8, class);
+        space.insert(page + 0xC, 0);
+    }
+    space
+}
+
+#[test]
+fn fos_op9q_arm_ecam_windows_map_read_only_and_list_virt() {
+    use fos_frame_aarch64::ecam::{ScanError, function_line, inventory_line, scan};
+    use fos_frame_pci::{Ecam, Function, MAX_FUNCTIONS, Present};
+
+    // The device tree names virt's window like MCFG; a malformed one refuses discovery.
+    let virt = Ecam {
+        base: 0x40_1000_0000,
+        segment: 0,
+        start_bus: 0,
+        end_bus: 255,
+    };
+    let be64 = |v: &[u64]| v.iter().flat_map(|x| x.to_be_bytes()).collect::<Vec<u8>>();
+    let be32 = |v: &[u32]| v.iter().flat_map(|x| x.to_be_bytes()).collect::<Vec<u8>>();
+    let node = |reg: Option<Vec<u8>>, bus: Option<Vec<u8>>, domain: Option<Vec<u8>>| {
+        let mut props: Vec<(&[u8], Vec<u8>)> =
+            vec![(b"compatible", b"pci-host-ecam-generic\0".to_vec())];
+        props.extend(reg.map(|r| (b"reg".as_slice(), r)));
+        props.extend(bus.map(|b| (b"bus-range".as_slice(), b)));
+        props.extend(domain.map(|d| (b"linux,pci-domain".as_slice(), d)));
+        props
+    };
+    let reg = be64(&[virt.base, 0x1000_0000]);
+    let buses = be32(&[0, 255]);
+    let good = node(Some(reg.clone()), Some(buses.clone()), Some(be32(&[0])));
+    let plain = parse_dtb(&build_synthetic_dtb()).unwrap();
+    let parsed = parse_dtb(&build_dtb_with(std::slice::from_ref(&good))).unwrap();
+    assert_eq!(parsed.ecam[0], Some(virt));
+    assert!(parsed.ecam[1..].iter().all(Option::is_none));
+    assert_eq!(
+        PlatformResources {
+            ecam: plain.ecam,
+            ..parsed
+        },
+        plain
+    );
+    let no_domain = node(Some(reg.clone()), Some(buses.clone()), None);
+    assert_eq!(
+        parse_dtb(&build_dtb_with(&[no_domain])).unwrap().ecam[0],
+        Some(virt)
+    );
+    let second = Ecam {
+        base: 0x40_2000_0000,
+        segment: 1,
+        start_bus: 16,
+        end_bus: 31,
+    };
+    let two = [
+        good.clone(),
+        node(
+            Some(be64(&[second.base, 0x100_0000])),
+            Some(be32(&[16, 31])),
+            Some(be32(&[1])),
+        ),
+    ];
+    assert_eq!(
+        parse_dtb(&build_dtb_with(&two)).unwrap().ecam[..2],
+        [Some(virt), Some(second)]
+    );
+    for (name, bad) in [
+        (
+            "short span",
+            node(
+                Some(be64(&[virt.base, 0x800_0000])),
+                Some(buses.clone()),
+                None,
+            ),
+        ),
+        (
+            "misaligned",
+            node(
+                Some(be64(&[virt.base + 0x8_0000, 0x1000_0000])),
+                Some(buses.clone()),
+                None,
+            ),
+        ),
+        (
+            "zero base",
+            node(Some(be64(&[0, 0x1000_0000])), Some(buses.clone()), None),
+        ),
+        (
+            "wraps",
+            node(
+                Some(be64(&[0xFFFF_FFFF_FFF0_0000, 0x1000_0000])),
+                Some(buses.clone()),
+                None,
+            ),
+        ),
+        (
+            "two regions",
+            node(
+                Some(be64(&[virt.base, 0x1000_0000, 0])),
+                Some(buses.clone()),
+                None,
+            ),
+        ),
+        (
+            "short reg",
+            node(Some(be64(&[virt.base])), Some(buses.clone()), None),
+        ),
+        ("no reg", node(None, Some(buses.clone()), None)),
+        (
+            "reversed buses",
+            node(
+                Some(be64(&[virt.base, 0x10_0000])),
+                Some(be32(&[5, 4])),
+                None,
+            ),
+        ),
+        // Truncating 256 to a byte would give one bus, which fits this span.
+        (
+            "bus past 255",
+            node(
+                Some(be64(&[virt.base, 0x10_0000])),
+                Some(be32(&[0, 256])),
+                None,
+            ),
+        ),
+        (
+            "start past 255",
+            node(Some(reg.clone()), Some(be32(&[256, 255])), None),
+        ),
+        (
+            "one bus cell",
+            node(Some(reg.clone()), Some(be32(&[0])), None),
+        ),
+        (
+            "three bus cells",
+            node(Some(reg.clone()), Some(be32(&[0, 255, 0])), None),
+        ),
+        ("no buses", node(Some(reg.clone()), None, None)),
+        (
+            "wide domain",
+            node(
+                Some(reg.clone()),
+                Some(buses.clone()),
+                Some(be32(&[0x1_0000])),
+            ),
+        ),
+        (
+            "two domain cells",
+            node(Some(reg.clone()), Some(buses.clone()), Some(be32(&[0, 0]))),
+        ),
+    ] {
+        assert_eq!(
+            parse_dtb(&build_dtb_with(&[bad])),
+            Err(DiscoveryError::UnsupportedStructure),
+            "{name}"
+        );
+    }
+    // Two owners for one bus or one page, and a ninth window, are refused.
+    let alias = node(Some(reg.clone()), Some(buses.clone()), Some(be32(&[1])));
+    let same_bus = node(
+        Some(be64(&[0x40_3000_0000, 0x10_0000])),
+        Some(be32(&[255, 255])),
+        None,
+    );
+    let nine: Vec<_> = (0..9u64)
+        .map(|i| {
+            node(
+                Some(be64(&[0x40_0000_0000 + (i << 20), 1 << 20])),
+                Some(be32(&[0, 0])),
+                Some(be32(&[i as u32])),
+            )
+        })
+        .collect();
+    assert_eq!(
+        parse_dtb(&build_dtb_with(&nine[..8]))
+            .unwrap()
+            .ecam
+            .iter()
+            .flatten()
+            .count(),
+        8
+    );
+    for (name, nodes) in [
+        ("alias", vec![good.clone(), alias]),
+        ("same bus", vec![good.clone(), same_bus]),
+        ("nine", nine),
+    ] {
+        assert_eq!(
+            parse_dtb(&build_dtb_with(&nodes)),
+            Err(DiscoveryError::UnsupportedStructure),
+            "{name}"
+        );
+    }
+
+    // The early root reaches the window only once the device directory maps it.
+    let root = 0x4100_0000;
+    let mut tables = EarlyArmTables::empty();
+    tables
+        .build_virt_early(
+            root + 4096,
+            root + 8192,
+            root + 12288,
+            0x4420_1000,
+            0x4420_4000,
+            [0x4420_5000, 0x4420_a000],
+            0x4421_0000,
+        )
+        .unwrap();
+    // `highmem=off` puts the window in the low device gigabyte instead.
+    let low = Ecam {
+        base: 0x3F00_0000,
+        segment: 1,
+        start_bus: 0,
+        end_bus: 15,
+    };
+    let mut space = virt_config(virt.base);
+    space.extend(virt_config(low.base));
+    let run = |tables: &EarlyArmTables, root: u64, mair: u64, windows: &[Option<Ecam>]| {
+        let mut reads = Vec::new();
+        let mut found = Vec::new();
+        let result = scan(
+            windows,
+            tables,
+            root,
+            mair,
+            |addr| {
+                reads.push(addr);
+                space.get(&addr).copied().unwrap_or(u32::MAX)
+            },
+            |ecam, p| found.push((ecam.segment, p.at, p.vendor, p.device, p.class)),
+        );
+        (result, reads, found)
+    };
+    let at = |device| Function {
+        bus: 0,
+        device,
+        function: 0,
+    };
+    let virt_found = |segment| {
+        vec![
+            (segment, at(0), 0x1b36, 0x0008, 0x06_0000),
+            (segment, at(1), 0x1af4, 0x1001, 0x01_0000),
+        ]
+    };
+    let (result, reads, _) = run(&tables, root, MAIR_VALUE, &[Some(virt)]);
+    assert_eq!((result, reads.len()), (Err(ScanError::Unmapped(virt)), 0));
+    let (result, _, found) = run(&tables, root, MAIR_VALUE, &[Some(low)]);
+    assert_eq!((result, found), (Ok(2), virt_found(1)));
+
+    let fresh = copy_arm(&tables);
+    tables.map_device(root, virt.base, virt.span()).unwrap();
+    let link = (root + 4 * 4096) | DESC_VALID | DESC_TABLE_OR_PAGE;
+    assert_eq!(tables.l1.entries[256], link);
+    for (i, &entry) in tables.l2_dev.entries.iter().enumerate() {
+        let want = (128..256).contains(&i).then(|| {
+            (0x40_0000_0000 + ((i as u64) << 21))
+                | DESC_VALID
+                | DESC_AF
+                | DESC_AP_RO_EL1
+                | DESC_PXN
+                | DESC_UXN
+        });
+        assert_eq!(entry, want.unwrap_or(0), "{i}");
+    }
+    // A rebuild starts with an empty directory.
+    let mut rebuilt = copy_arm(&tables);
+    rebuilt
+        .build_virt_early(
+            root + 4096,
+            root + 8192,
+            root + 12288,
+            0x4420_1000,
+            0x4420_4000,
+            [0x4420_5000, 0x4420_a000],
+            0x4421_0000,
+        )
+        .unwrap();
+    assert!(same_arm(&rebuilt, &fresh));
+    let mut changed = copy_arm(&tables);
+    changed.l1.entries[256] = 0;
+    changed.l2_dev = fresh.l2_dev;
+    assert!(same_arm(&changed, &fresh));
+    let (result, reads, found) = run(&tables, root, MAIR_VALUE, &[Some(virt), None, Some(low)]);
+    assert_eq!(result, Ok(4));
+    assert_eq!(found, [virt_found(0), virt_found(1)].concat());
+    assert!(reads.iter().all(|&a| {
+        [0, 8, 0xC].contains(&(a & 0xFFF))
+            && [virt, low]
+                .iter()
+                .any(|w| (w.base..w.base + w.span()).contains(&a))
+    }));
+    // One identity read per empty slot, three per present function.
+    assert_eq!(reads.len(), 256 * 32 + 16 * 32 + 2 * 2 * 2);
+
+    // Each refuses before any read.
+    let mut refusals: Vec<(&str, EarlyArmTables, u64, u64, Ecam)> = Vec::new();
+    for (name, mair) in [
+        ("nGnRE", MAIR_VALUE | 0x04),
+        ("normal", 0xFF),
+        ("attr0 only", 0x44),
+    ] {
+        refusals.push((name, copy_arm(&tables), root, mair, virt));
+    }
+    refusals.push((
+        "misaligned root",
+        copy_arm(&tables),
+        root + 8,
+        MAIR_VALUE,
+        low,
+    ));
+    refusals.push((
+        "other root",
+        copy_arm(&tables),
+        root + 0x1000,
+        MAIR_VALUE,
+        virt,
+    ));
+    for (name, f) in [
+        ("writable", (|e| e & !DESC_AP_RO_EL1) as fn(u64) -> u64),
+        ("user", |e| e | DESC_AP_USER),
+        ("executable", |e| e & !DESC_PXN),
+        ("user executable", |e| e & !DESC_UXN),
+        ("normal memory", |e| e | DESC_ATTR_NORMAL),
+        ("no access flag", |e| e & !DESC_AF),
+        ("table", |e| e | DESC_TABLE_OR_PAGE),
+        ("address", |e| e ^ (1 << 21)),
+        ("invalid", |e| e & !DESC_VALID),
+    ] {
+        // The window's first and last blocks.
+        for leaf in [128, 255] {
+            let mut t = copy_arm(&tables);
+            t.l2_dev.entries[leaf] = f(t.l2_dev.entries[leaf]);
+            refusals.push((name, t, root, MAIR_VALUE, virt));
+        }
+        // The low block is already writable.
+        if name != "writable" {
+            let mut t = copy_arm(&tables);
+            t.l1.entries[0] = f(t.l1.entries[0]);
+            refusals.push((name, t, root, MAIR_VALUE, low));
+        }
+    }
+    let mut t = copy_arm(&tables);
+    t.l1.entries[256] += 0x1000;
+    refusals.push(("link", t, root, MAIR_VALUE, virt));
+    for (name, t, root, mair, window) in refusals {
+        let (result, reads, _) = run(&t, root, mair, &[Some(low), Some(virt)]);
+        let want = if mair == MAIR_VALUE {
+            ScanError::Unmapped(window)
+        } else {
+            ScanError::Mair
+        };
+        assert_eq!((result, reads.len()), (Err(want), 0), "{name}");
+    }
+    for (start, len) in [
+        (virt.base, 0),
+        (virt.base, u64::MAX),
+        (0x4000_0000, 0x1000),
+        (0x80_0000_0000, 0x1000),
+        (virt.base + virt.span(), 0x1000),
+    ] {
+        assert!(!tables.maps_device(root, start, len), "{start:#x}");
+    }
+
+    // One gigabyte per directory, every entry checked before any is written.
+    let before = copy_arm(&tables);
+    for (pa, len, want) in [
+        (low.base, low.span(), MmuError::OutOfEarlyRange),
+        (0x4000_0000, 0x1000, MmuError::OutOfEarlyRange),
+        (0x7FFF_F000, 0x2000, MmuError::OutOfEarlyRange),
+        (0x40_3FF0_0000, 0x20_0000, MmuError::OutOfEarlyRange),
+        (virt.base, 0, MmuError::OutOfEarlyRange),
+        (0x80_0000_0000, 0x1000, MmuError::OutOfEarlyRange),
+        (0x7F_FFFF_F000, 0x2000, MmuError::OutOfEarlyRange),
+        (u64::MAX - 0xFFF, 0x2000, MmuError::OutOfEarlyRange),
+        (0x41_0000_0000, 0x1000, MmuError::DeviceWindowInUse),
+    ] {
+        assert_eq!(tables.map_device(root, pa, len), Err(want), "{pa:#x}");
+        assert!(same_arm(&tables, &before), "{pa:#x}");
+    }
+    assert_eq!(
+        tables.map_device(root + 1, virt.base, 0x1000),
+        Err(MmuError::MisalignedAddress)
+    );
+    tables.map_device(root, virt.base, virt.span()).unwrap();
+    assert!(same_arm(&tables, &before));
+    let mut conflict = copy_arm(&tables);
+    conflict.l2_dev.entries[127] =
+        (0x40_0FE0_0000 | DESC_VALID | DESC_AF | DESC_PXN | DESC_UXN) & !DESC_AP_RO_EL1;
+    let held = copy_arm(&conflict);
+    assert_eq!(
+        conflict.map_device(root, virt.base - 0x20_0000, 0x40_0000),
+        Err(MmuError::DeviceWindowInUse)
+    );
+    assert!(same_arm(&conflict, &held));
+    let mut elsewhere = copy_arm(&tables);
+    elsewhere.l1.entries[256] = 0;
+    let held = copy_arm(&elsewhere);
+    assert_eq!(
+        elsewhere.map_device(root, virt.base, 0x1000),
+        Err(MmuError::DeviceWindowInUse)
+    );
+    assert!(same_arm(&elsewhere, &held));
+    let mut squatted = copy_arm(&fresh);
+    squatted.l1.entries[256] = 0x40_0000_0000 | DESC_VALID | DESC_AF;
+    assert_eq!(
+        squatted.map_device(root, virt.base, 0x1000),
+        Err(MmuError::DeviceWindowInUse)
+    );
+    tables
+        .map_device(root, virt.base + virt.span(), 0x1000)
+        .unwrap();
+    assert!(tables.maps_device(root, virt.base, virt.span() + 0x20_0000));
+    let mut other = copy_arm(&fresh);
+    other.map_device(root, 0x10_0000_0000, 0x1000).unwrap();
+    assert_eq!(other.l1.entries[64], link);
+
+    // Exactly 64 functions are listed; 65 are refused unlisted.
+    for (count, want) in [
+        (MAX_FUNCTIONS as u64, Ok(MAX_FUNCTIONS)),
+        (MAX_FUNCTIONS as u64 + 1, Err(ScanError::Full(low))),
+    ] {
+        let space: BTreeMap<u64, u32> = (0..count)
+            .flat_map(|i| {
+                let page = low.base + ((i / 32) << 20) + ((i % 32) << 15);
+                [
+                    (page, 0x1001_1af4),
+                    (page + 8, 0x0100_0000),
+                    (page + 0xC, 0),
+                ]
+            })
+            .collect();
+        let mut found = 0;
+        let result = scan(
+            &[Some(low)],
+            &tables,
+            root,
+            MAIR_VALUE,
+            |addr| space.get(&addr).copied().unwrap_or(u32::MAX),
+            |_, _| found += 1,
+        );
+        assert_eq!(result, want);
+        assert_eq!(found, want.unwrap_or(0));
+    }
+
+    // One line per function, then the count or the reason; never another id.
+    let blk = Present {
+        at: at(1),
+        vendor: 0x1af4,
+        device: 0x1001,
+        class: 0x01_0000,
+        header: 0,
+    };
+    assert_eq!(
+        function_line("frm03-acpi-max", &second, &blk)
+            .unwrap()
+            .as_str(),
+        "FOS_PCI:function arch=aarch64 attempt=frm03-acpi-max at=0001:00:01.0 id=1af4:1001 class=010000 ok\n"
+    );
+    for (result, tail) in [
+        (Ok(2), "windows=1 functions=2 ok"),
+        (Err(ScanError::Mair), "reason=mair fail"),
+        (
+            Err(ScanError::Unmapped(virt)),
+            "reason=window_unmapped fail",
+        ),
+        (Err(ScanError::Full(virt)), "reason=inventory_full fail"),
+    ] {
+        assert_eq!(
+            inventory_line("a", 1, result).unwrap().as_str(),
+            format!("FOS_PCI:inventory arch=aarch64 attempt=a {tail}\n")
+        );
+    }
+    for attempt in ["", "a b", "a\n", &"x".repeat(65)] {
+        assert!(function_line(attempt, &virt, &blk).is_err());
+        assert!(inventory_line(attempt, 1, Ok(2)).is_err());
+    }
 }

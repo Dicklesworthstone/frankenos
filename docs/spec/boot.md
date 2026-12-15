@@ -76,7 +76,27 @@ including the previous digest and all unused bytes. Refuse trial, fallback,
 wrong floor, wrong generation, truncation, extra bytes or digest mismatch
 before staging. Scrub both records from the loader scratch page. No guest
 writes the ESP or a journal. Raw partition discovery, independent selector
-freshness, protected keys, two-segment recovery and trial debits remain open.
+freshness, protected keys and trial debits remain open.
+
+### Cold selector recovery (UCR-20, fos-8anmv)
+
+For the REL.01 record format, the selector comes from outside the partition.
+It names a nonzero generation and SHA-256 of the complete 512-byte sector
+including its MAC. Read the sector at offset 0 for even generations and 8192
+for odd ones. Verify framing, domain MAC, generation, floor and exact digest.
+A different authenticated body at the same generation in the spare is a
+conflict. Neither a torn spare nor a fully written next generation supersedes
+the published selector. Losing the selected sector requires recovery even if
+an older sector still authenticates. Never infer the selector from disk.
+
+The fixed guest checks just its selected sector against the canonical
+generation-one state and the signed payload above. The partition reader runs
+in the lab with an independently supplied selector and confers no authority
+to launch a trial. Exercise all byte cuts of a spare write with the selector
+on either side of publication, and corrupt the active sector after debit.
+Compare the host and allocation-free loader at each step. This covers the
+FrankenOS record layer only. The upstream journal storage, protected
+publication and recovery on a real device still require separate checks.
 
 [FRM.01, G0](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md) (`fos-hb9ap`, §§6.4, 21.3, 22.9, 31.5 and DEC-01 / DEC-02) defines the UEFI loader (`fos-boot`) hand-off contract, content-addressed signed image bundle format, `BootInfo` ownership and memory-map invariants, and fixed early-console marker grammar for both `x86_64` (4 KiB granule) and `aarch64` (4 KiB and 16 KiB granules).
 

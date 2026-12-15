@@ -382,7 +382,11 @@ fn sample_rndr_words() -> Option<[u64; 4]> {
 }
 
 #[allow(unsafe_code)]
-fn install_el1(cfg: &HandoffConfig<'_>, heap: (u64, u64)) -> Result<(u64, bool), &'static str> {
+fn install_el1(
+    cfg: &HandoffConfig<'_>,
+    heap: (u64, u64),
+    ecam: &[Option<fos_frame_pci::Ecam>],
+) -> Result<(u64, bool), &'static str> {
     let (text_start, text_end) = (cfg.text_start, cfg.text_end);
     let vbar = &raw const fos_aarch64_vectors as u64;
     if !is_valid_vbar_el1(vbar) || vbar < text_start || text_end.saturating_sub(vbar) < 2048 {
@@ -437,6 +441,11 @@ fn install_el1(cfg: &HandoffConfig<'_>, heap: (u64, u64)) -> Result<(u64, bool),
         tables
             .install_user_image(l1_phys, user)
             .map_err(|_| "user_mappings")?;
+        // FRM.10: map each PCI window read-only. The scan reads none that
+        // failed to map, and says why.
+        for w in ecam.iter().flatten() {
+            let _ = tables.map_device(l1_phys, w.base, w.span());
+        }
         asm!("mov {}, sp", out(reg) stack_before, options(nomem, nostack, preserves_flags));
         let mapped = |start, len| tables.maps_boot_data(l1_phys, start, len);
         let cfg_addr = core::ptr::from_ref(cfg) as u64;
@@ -819,7 +828,7 @@ pub fn early_bringup(cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEntry<'
     emit_marker("handoff", cfg.attempt, handoff_details.as_str(), true);
 
     // 4. Enable PAN and load strict W^X EL1 translation tables (`SCTLR_EL1.WXN = 1`, guard unmapped).
-    let (guard_addr, vectors_valid) = match install_el1(&cfg, heap) {
+    let (guard_addr, vectors_valid) = match install_el1(&cfg, heap, &resources.ecam) {
         Ok(addr) => addr,
         Err(reason) => {
             let mut details = MarkerBuf::new();
@@ -915,6 +924,9 @@ pub fn early_bringup(cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEntry<'
         resources.timer_ppi,
     );
     emit_marker("timer", cfg.attempt, timer_details.as_str(), true);
+
+    // FRM.10: list the PCI functions on `FOS_PCI:` lines before Nucleus runs.
+    scan_pci(&cfg, &resources.ecam);
 
     // Exercise the live pool with the new root active and IRQs masked.
     let mut ready = MarkerBuf::new();
@@ -1356,4 +1368,35 @@ mod user_stubs {
         exit_gap = const fos_frame_api::trap::THREAD_EXIT_OFFSET - fos_frame_api::trap::HANDLE_REPLACE_OFFSET - 8,
         padding = const fos_frame_api::trap::THREAD_YIELD_OFFSET - fos_frame_api::trap::THREAD_EXIT_OFFSET - 8,
     );
+}
+
+#[allow(unsafe_code)]
+fn scan_pci(cfg: &HandoffConfig<'_>, windows: &[Option<fos_frame_pci::Ecam>]) {
+    let found = |ecam: &fos_frame_pci::Ecam, p: &fos_frame_pci::Present| {
+        if let Ok(line) = crate::ecam::function_line(cfg.attempt, ecam, p) {
+            pl011_write_str(line.as_str());
+        }
+    };
+    let (root, mair): (u64, u64);
+    // SAFETY: Reading TTBR0_EL1 and MAIR_EL1 has no side effects. `scan`
+    // reads ECAM only after the root they name maps every byte of every
+    // window as read-only Device-nGnRnE memory or the low device block, and
+    // attribute 0 is Device-nGnRnE. It reads aligned dwords at offsets 0, 8
+    // and 0xC of a function's page inside its window; configuration reads
+    // change no device state. EARLY_TABLES is only read here.
+    let result = unsafe {
+        asm!("mrs {}, ttbr0_el1", "mrs {}, mair_el1", out(reg) root, out(reg) mair, options(nomem, nostack, preserves_flags));
+        crate::ecam::scan(
+            windows,
+            &*EARLY_TABLES.get(),
+            root & crate::mmu::ADDR_MASK_4K,
+            mair,
+            |addr| core::ptr::read_volatile(addr as *const u32),
+            found,
+        )
+    };
+    let count = windows.iter().flatten().count();
+    if let Ok(line) = crate::ecam::inventory_line(cfg.attempt, count, result) {
+        pl011_write_str(line.as_str());
+    }
 }

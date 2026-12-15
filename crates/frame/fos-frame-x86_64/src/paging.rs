@@ -164,6 +164,44 @@ impl EarlyPageTables {
             && self.maps_data(root, page, fos_frame_mm::BootPages::BYTES, false)
     }
 
+    /// Whether every byte of `[start, start + len)` lies in a 2 MiB block of
+    /// the last gigabyte that `root` maps to itself uncached, writable and
+    /// never executable. The CPU may since have set accessed and dirty bits.
+    pub fn maps_mmio(&self, root: u64, start: u64, len: u64) -> bool {
+        const MMIO: u64 = 3 << 30;
+        let Some(end) = start.checked_add(len) else {
+            return false;
+        };
+        let pd = core::mem::offset_of!(Self, pds) + 3 * core::mem::size_of::<PageTable>();
+        if len == 0
+            || start < MMIO
+            || end > MMIO << 1
+            || root & !ADDR_MASK_4K != 0
+            || !links(
+                self.pml4.entries[0],
+                root + core::mem::offset_of!(Self, pdpt) as u64,
+            )
+            || !links(self.pdpt.entries[3], root + pd as u64)
+        {
+            return false;
+        }
+        let uncached = PTE_PRESENT
+            | PTE_WRITABLE
+            | PTE_HUGE
+            | PTE_WRITE_THROUGH
+            | PTE_CACHE_DISABLE
+            | PTE_NO_EXECUTE;
+        let mut addr = start & ADDR_MASK_2M;
+        while addr < end {
+            let entry = self.pds[3].entries[((addr >> 21) & 511) as usize];
+            if entry & !(PTE_ACCESSED | PTE_DIRTY) != addr | uncached {
+                return false;
+            }
+            addr += PAGE_SIZE_2M;
+        }
+        true
+    }
+
     fn maps_data(&self, root: u64, start: u64, len: u64, writable: bool) -> bool {
         let Some(end) = start.checked_add(len) else {
             return false;

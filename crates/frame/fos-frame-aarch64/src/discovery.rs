@@ -494,6 +494,8 @@ pub fn parse_dtb(dtb: &[u8]) -> Result<PlatformResources, DiscoveryError> {
     let mut node_reg: Option<&[u8]> = None;
     let mut node_interrupts: Option<&[u8]> = None;
     let mut node_method: Option<&[u8]> = None;
+    let mut node_bus_range: Option<&[u8]> = None;
+    let mut node_domain: Option<&[u8]> = None;
 
     // G0 virt uses two address cells and two size cells. Never touch a
     // register outside the range advertised by the device itself.
@@ -507,10 +509,42 @@ pub fn parse_dtb(dtb: &[u8]) -> Result<PlatformResources, DiscoveryError> {
                          reg: Option<&[u8]>,
                          irqs: Option<&[u8]>,
                          method: Option<&[u8]>,
+                         pci: [Option<&[u8]>; 2],
                          res: &mut PlatformResources| {
         let Some(c) = compat else {
-            return;
+            return Ok(());
         };
+        // One ECAM window: a single `reg` pair, a two-cell `bus-range`
+        // and at most a one-cell 16-bit domain; anything else is refused.
+        if compatible_contains(c, b"pci-host-ecam-generic") {
+            let [bus, domain] = pci;
+            let window = || {
+                let (r, b) = (
+                    reg.filter(|r| r.len() == 16)?,
+                    bus.filter(|b| b.len() == 8)?,
+                );
+                let segment = match domain {
+                    None => 0,
+                    Some(d) if d.len() == 4 => u16::try_from(read_u32_be(d, 0)?).ok()?,
+                    Some(_) => return None,
+                };
+                let start = u8::try_from(read_u32_be(b, 0)?).ok()?;
+                let end = u8::try_from(read_u32_be(b, 4)?).ok()?;
+                fos_frame_pci::dt_window(
+                    read_u64_be(r, 0)?,
+                    read_u64_be(r, 8)?,
+                    segment,
+                    start,
+                    end,
+                )
+                .ok()
+            };
+            let slot = res.ecam.iter_mut().find(|w| w.is_none());
+            match (window(), slot) {
+                (Some(w), Some(slot)) => *slot = Some(w),
+                _ => return Err(DiscoveryError::UnsupportedStructure),
+            }
+        }
         if compatible_contains(c, b"arm,pl011")
             && let Some(r) = reg
             && let Some(base) = window(r, 0, 0x1000)
@@ -563,6 +597,7 @@ pub fn parse_dtb(dtb: &[u8]) -> Result<PlatformResources, DiscoveryError> {
         {
             res.psci_hvc = true;
         }
+        Ok(())
     };
 
     while off + 4 <= struct_blk.len() {
@@ -578,12 +613,15 @@ pub fn parse_dtb(dtb: &[u8]) -> Result<PlatformResources, DiscoveryError> {
                     node_reg,
                     node_interrupts,
                     node_method,
+                    [node_bus_range, node_domain],
                     &mut out,
-                );
+                )?;
                 node_compat = None;
                 node_reg = None;
                 node_interrupts = None;
                 node_method = None;
+                node_bus_range = None;
+                node_domain = None;
                 let name = cstr_at(struct_blk, off).ok_or(DiscoveryError::Truncated)?;
                 if name.is_empty() != (depth == 0) {
                     return Err(DiscoveryError::UnsupportedStructure);
@@ -601,12 +639,15 @@ pub fn parse_dtb(dtb: &[u8]) -> Result<PlatformResources, DiscoveryError> {
                     node_reg,
                     node_interrupts,
                     node_method,
+                    [node_bus_range, node_domain],
                     &mut out,
-                );
+                )?;
                 node_compat = None;
                 node_reg = None;
                 node_interrupts = None;
                 node_method = None;
+                node_bus_range = None;
+                node_domain = None;
                 depth = depth
                     .checked_sub(1)
                     .ok_or(DiscoveryError::UnsupportedStructure)?;
@@ -634,6 +675,8 @@ pub fn parse_dtb(dtb: &[u8]) -> Result<PlatformResources, DiscoveryError> {
                     b"reg" => &mut node_reg,
                     b"interrupts" => &mut node_interrupts,
                     b"method" => &mut node_method,
+                    b"bus-range" => &mut node_bus_range,
+                    b"linux,pci-domain" => &mut node_domain,
                     _ => continue,
                 };
                 if slot.replace(val).is_some() {
@@ -648,6 +691,8 @@ pub fn parse_dtb(dtb: &[u8]) -> Result<PlatformResources, DiscoveryError> {
                 if out.timer_ppi == 0 {
                     return Err(DiscoveryError::MissingEssentialResource);
                 }
+                fos_frame_pci::distinct(&out.ecam)
+                    .map_err(|_| DiscoveryError::UnsupportedStructure)?;
                 return Ok(out);
             }
             _ => return Err(DiscoveryError::UnsupportedStructure),

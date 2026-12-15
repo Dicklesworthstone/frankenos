@@ -4,9 +4,9 @@
 //! restored. Simulated evidence only.
 
 use fos_frame_pci::{
-    Bar, COMMAND_BUS_MASTER, COMMAND_INTX_DISABLE, COMMAND_IO, COMMAND_MEMORY, ConfigSpace, Ecam,
-    Function, Isolation, MAX_ECAM, PciError, Present, config_bytes, discover_mcfg, enumerate,
-    isolation, parse_mcfg, requester_id, set_command, size_bars,
+    Bar, COMMAND_BUS_MASTER, COMMAND_INTX_DISABLE, COMMAND_IO, COMMAND_MEMORY, ConfigRead,
+    ConfigSpace, Ecam, Function, Isolation, MAX_ECAM, PciError, Present, config_bytes,
+    discover_mcfg, enumerate, isolation, parse_mcfg, requester_id, set_command, size_bars,
 };
 use std::collections::BTreeMap;
 
@@ -105,7 +105,7 @@ struct Bus {
     violations: Vec<String>,
 }
 
-impl ConfigSpace for Bus {
+impl ConfigRead for Bus {
     fn read32(&mut self, f: Function, offset: u16) -> u32 {
         self.reads += 1;
         if !offset.is_multiple_of(4) {
@@ -126,7 +126,9 @@ impl ConfigSpace for Bus {
             _ => func.regs.get(reg).copied().unwrap_or(u32::MAX),
         }
     }
+}
 
+impl ConfigSpace for Bus {
     fn write32(&mut self, f: Function, offset: u16, value: u32) {
         self.writes += 1;
         let Some(func) = self.funcs.get_mut(&f) else {

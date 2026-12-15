@@ -1310,6 +1310,9 @@ pub fn early_bringup(cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEntry<'
     );
     emit_marker("timer", cfg.attempt, timer_details.as_str(), true);
 
+    // FRM.10: list the PCI functions on `FOS_PCI:` lines before Nucleus runs.
+    scan_pci(&cfg);
+
     // Exercise the live pool with the new root active and IRQs masked.
     let mut ready = MarkerBuf::new();
     let result = cfg
@@ -1478,4 +1481,41 @@ fn enter_user(step: UserStep, boot_file: bool) -> Result<UserStop, &'static str>
         UserStep::AfterClose { .. } => "reason=ring3_retry",
         UserStep::AfterBadHandle => "reason=ring3_exit",
     })
+}
+
+/// FRM.10: list every PCI function the MCFG windows name. The scan refuses
+/// before any read unless the active root maps each window to itself
+/// uncached and the PAT keeps PWT and PCD uncached. Nothing claims a device
+/// yet, so a refusal only ends the list.
+#[allow(unsafe_code)]
+fn scan_pci(cfg: &HandoffConfig<'_>) {
+    const MSR_IA32_PAT: u32 = 0x277;
+    let pat = rdmsr(MSR_IA32_PAT);
+    let found = |ecam: &fos_frame_pci::Ecam, p: &fos_frame_pci::Present| {
+        if let Ok(line) = crate::ecam::function_line(cfg.attempt, ecam, p) {
+            com1_write_str(line.as_str());
+        }
+    };
+    let active: u64;
+    // SAFETY: Reading CR3 has no side effects. The BSP owns the early root
+    // and nothing changes it during the scan. Before its first read,
+    // `ecam::scan` requires the root CR3 names to be this bundle and to map
+    // every byte of each window to itself uncached and never executable. It
+    // then reads only aligned identity, class and header dwords inside a
+    // checked window; reading them changes no device state.
+    let result = unsafe {
+        asm!("mov {}, cr3", out(reg) active, options(nomem, nostack, preserves_flags));
+        crate::ecam::scan(
+            &cfg.ecam,
+            &*EARLY_TABLES.get(),
+            active & ADDR_MASK_4K,
+            pat,
+            |addr| core::ptr::read_volatile(addr as *const u32),
+            found,
+        )
+    };
+    let windows = cfg.ecam.iter().flatten().count();
+    if let Ok(line) = crate::ecam::inventory_line(cfg.attempt, windows, result) {
+        com1_write_str(line.as_str());
+    }
 }

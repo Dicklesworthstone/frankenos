@@ -21,6 +21,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -369,17 +370,50 @@ def run_qemu_case(
                                            gicv2_compat=arch == "aarch64" and machine == "virt")
     marker_lines = [ln.removesuffix("\r").strip(" \t") for ln in clean_out.split("\n")
                     if ln.lstrip(" \t").startswith("FOS_BOOT:")]
+    pci_lines = [ln.removesuffix("\r").strip(" \t") for ln in clean_out.split("\n")
+                 if ln.lstrip(" \t").startswith("FOS_PCI:")]
     return {
         "argv": argv,
         "timed_out": timed_out,
         "returncode": rc,
         "elapsed_ms": elapsed_ms,
         "marker_lines": marker_lines,
+        "pci_lines": pci_lines,
         "judged": judged,
     }
 
 
-def case_divergence(res: dict, arch: str, attempt: str, mode: str, required: tuple[str, ...]) -> str | None:
+# QEMU q35 as this harness starts it: host bridge, VGA, the boot disk and the
+# ICH9 LPC, AHCI and SMBus functions. Identity and class only; QEMU picks the
+# slots.
+Q35_INVENTORY = ("8086:29c0 060000", "1234:1111 030000", "1af4:1001 010000",
+                 "8086:2918 060100", "8086:2922 010601", "8086:2930 0c0500")
+VIRTIO_RNG = "1af4:1005 00ff00"
+PCI_FUNCTION = re.compile(r"at=0000:00:([01][0-9a-f])\.([0-7]) id=([0-9a-f]{4}:[0-9a-f]{4}) class=([0-9a-f]{6}) ok")
+
+
+def inventory_divergence(lines: list[str], arch: str, attempt: str, expected: tuple[str, ...]) -> str | None:
+    """The guest names each PCI function once, in address order, and exactly the machine's."""
+    head = f"arch={arch} attempt={attempt} "
+    *functions, last = lines or ["missing"]
+    if last != f"FOS_PCI:inventory {head}windows=1 functions={len(functions)} ok":
+        return "PCI inventory missing, refused or miscounted"
+    found = []
+    for line in functions:
+        match = PCI_FUNCTION.fullmatch(line.removeprefix(f"FOS_PCI:function {head}"))
+        if match is None:
+            return "malformed PCI function line"
+        found.append(((int(match[1], 16), int(match[2])), f"{match[3]} {match[4]}"))
+    addresses = [at for at, _ in found]
+    if addresses != sorted(set(addresses)):
+        return "PCI functions repeated or out of order"
+    if sorted(ident for _, ident in found) != sorted(expected):
+        return "PCI inventory differs from the machine"
+    return None
+
+
+def case_divergence(res: dict, arch: str, attempt: str, mode: str, required: tuple[str, ...],
+                    inventory: tuple[str, ...] | None = None) -> str | None:
     if res["timed_out"]:
         return "guest shutdown timed out"
     if res["returncode"] != 0:
@@ -403,6 +437,8 @@ def case_divergence(res: dict, arch: str, attempt: str, mode: str, required: tup
                 present = any(token in line.split(" ") for line in lines)
             if not present:
                 return f"missing {token}"
+        if inventory is not None:
+            return inventory_divergence(res.get("pci_lines", []), arch, attempt, inventory)
         return None
     if mode != "refuse" or len(required) != 3:
         return "invalid expectation"
@@ -637,7 +673,8 @@ def main() -> int:
         )
         markers: list[str] = res["marker_lines"]  # type: ignore[assignment]
         judged: dict[str, object] = res["judged"]  # type: ignore[assignment]
-        div = case_divergence(res, "x86_64", attempt, mode, req_tokens)
+        inventory = Q35_INVENTORY + (VIRTIO_RNG,) * extra_args.count("virtio-rng-pci") if mode == "pass" else None
+        div = case_divergence(res, "x86_64", attempt, mode, req_tokens, inventory)
         if cid == "fos-64e-721-clean-boot-rdrand" and div is None:
             clean_markers_for_corrupt_check = list(markers)
         events.append(
@@ -658,6 +695,7 @@ def main() -> int:
                 "judged_verdict": judged.get("verdict"),
                 "stages_passed": judged.get("stages_passed"),
                 "marker_lines": markers if div is None else [],
+                "pci_lines": res["pci_lines"] if div is None else [],
                 "elapsed_ms": res["elapsed_ms"],
                 "first_divergence": div,
             }

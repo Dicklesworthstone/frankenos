@@ -30,10 +30,13 @@ import check_frm01 as frm01  # noqa: E402
 import check_lab06 as lab06  # noqa: E402
 from test_frm02_e2e import (  # noqa: E402
     build_fat16_esp_image, case_divergence, current_git_tree, finish_suite, run_qemu_case, safe_scratch_base,
-    suite_run, probe_inputs, REFUSALS,
+    suite_run, probe_inputs, REFUSALS, VIRTIO_RNG,
 )
 
 DEFAULT_EFI = ROOT / "target" / "aarch64-unknown-uefi" / "release" / "fos-boot.efi"
+# QEMU virt as this harness starts it, under ACPI or the device tree: the
+# generic host bridge and the boot disk. Identity and class only.
+VIRT_INVENTORY = ("1b36:0008 060000", "1af4:1001 010000")
 
 
 EXPECTED = (
@@ -221,7 +224,8 @@ def main() -> int:
         )
         markers: list[str] = res["marker_lines"]  # type: ignore[assignment]
         judged: dict[str, object] = res["judged"]  # type: ignore[assignment]
-        div = case_divergence(res, "aarch64", attempt, mode, req_tokens)
+        inventory = VIRT_INVENTORY + (VIRTIO_RNG,) * extra_args.count("virtio-rng-pci") if mode == "pass" else None
+        div = case_divergence(res, "aarch64", attempt, mode, req_tokens, inventory)
         if cid == "fos-typ-hoi-acpi-gicv3-max" and div is None:
             acpi_markers = list(markers)
         events.append(
@@ -242,6 +246,7 @@ def main() -> int:
                 "judged_verdict": judged.get("verdict"),
                 "stages_passed": judged.get("stages_passed"),
                 "marker_lines": markers if div is None else [],
+                "pci_lines": res["pci_lines"] if div is None else [],
                 "elapsed_ms": res["elapsed_ms"],
                 "first_divergence": div,
             }

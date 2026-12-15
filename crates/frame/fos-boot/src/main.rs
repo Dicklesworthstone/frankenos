@@ -931,6 +931,7 @@ mod uefi_entry {
                     boot,
                     firmware_seed,
                     acpi_rsdp: core::num::NonZeroU64::new(acpi_rsdp),
+                    ecam,
                     text_start,
                     text_end,
                     loader_scratch: &scratch,

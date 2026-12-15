@@ -13,6 +13,7 @@
 #![deny(unsafe_code)]
 
 pub mod cpuid;
+pub mod ecam;
 pub mod entropy;
 pub mod idt;
 pub mod markers;
@@ -33,6 +34,9 @@ pub struct HandoffConfig<'a> {
     pub firmware_seed: Option<[u8; 32]>,
     /// ACPI RSDP physical address, when supplied by UEFI.
     pub acpi_rsdp: Option<core::num::NonZeroU64>,
+    /// The MCFG's ECAM windows, read through the ACPI root before
+    /// `ExitBootServices`. None without ACPI or MCFG.
+    pub ecam: [Option<fos_frame_pci::Ecam>; fos_frame_pci::MAX_ECAM],
     /// Page-aligned executable `.text` range `[text_start, text_end)` from the PE/COFF image.
     pub text_start: u64,
     pub text_end: u64,

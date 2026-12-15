@@ -12,6 +12,7 @@
 #![deny(unsafe_code)]
 
 pub mod discovery;
+pub mod ecam;
 pub mod entropy;
 pub mod features;
 pub mod markers;
