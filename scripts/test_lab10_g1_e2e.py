@@ -1,0 +1,372 @@
+#!/usr/bin/env python3
+"""LAB.10 G1 readiness integrated unit + E2E harness (`fos-znmx` / `fos-98ty9`).
+
+Joins every required LAB.10 G1 readiness unit row against `models/M3..M22`
+via `scripts/check_lab10_g1.py`:
+  - `fos-5j7e` (`M3`):  Completion rings & channel calls (park/wake & double-reply controls)
+  - `fos-09ht` (`M4`):  Pager epochs & write-back (out-of-order prefix-hole & sticky error)
+  - `fos-p8wr` (`M5`):  Effect state machine, permits & receipts (lost-reply Unknown + M1 close)
+  - `fos-4onb` (`M7`):  Label algebra (incomparable LUB commutativity & downward flow gate)
+  - `fos-f0zn` (`M17`): VM & CodeVault (stale RX translation across writable alias)
+  - `fos-o5nk` (`M18`): Dynamic label propagation (retained floor after context pop)
+  - `fos-lykt` (`M19`): Guarded DMA & IRQ handoff (delayed DMA past same-slot queue reset)
+  - `fos-l4ew` (`M20`): Filesystem publication (cancel one of two staged mutations)
+  - `fos-37m9` (`M22`): Contract composition (adapter losing cleanup payer on one outcome)
+  - `fos-znmx`:         Proof receipt bundle + stale input/tool/missing/forged/gate controls
+
+Prerequisites:
+  - Python 3.11+ (stdlib only)
+
+Invocation:
+  python3 -IB scripts/test_lab10_g1_e2e.py --unit
+  python3 -IB scripts/test_lab10_g1_e2e.py --e2e
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import uuid
+from typing import Any, Callable
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+import check_lab10_g1 as lab10_g1  # noqa: E402
+
+CHECKER_SCRIPT = ROOT / "scripts" / "check_lab10_g1.py"
+
+FROZEN_CASES: tuple[tuple[str, list[str], int], ...] = (
+    ("fos-5j7e-m3-clean", ["model-check", "--model", "M3", "--mutant", "none"], 0),
+    ("fos-5j7e-m3-sleep-past-wake", ["model-check", "--model", "M3", "--mutant", "sleep-past-wake"], 1),
+    ("fos-5j7e-m3-double-consume-reply", ["model-check", "--model", "M3", "--mutant", "double-consume-reply"], 1),
+    ("fos-5j7e-m3-complete-after-close", ["model-check", "--model", "M3", "--mutant", "complete-after-close"], 1),
+    ("fos-09ht-m4-clean", ["model-check", "--model", "M4", "--mutant", "none"], 0),
+    ("fos-09ht-m4-sync-across-hole", ["model-check", "--model", "M4", "--mutant", "sync-across-hole"], 1),
+    ("fos-09ht-m4-false-clean-on-error", ["model-check", "--model", "M4", "--mutant", "false-clean-on-error"], 1),
+    ("fos-p8wr-m5-clean", ["model-check", "--model", "M5", "--mutant", "none"], 0),
+    ("fos-p8wr-m5-redispatch-on-unknown", ["model-check", "--model", "M5", "--mutant", "redispatch-on-unknown"], 1),
+    ("fos-p8wr-m5-spend-stale-gen", ["model-check", "--model", "M5", "--mutant", "spend-stale-gen"], 1),
+    ("fos-p8wr-m5-dispatch-without-intent", ["model-check", "--model", "M5", "--mutant", "dispatch-without-intent"], 1),
+    ("fos-4onb-m7-clean", ["model-check", "--model", "M7", "--mutant", "none"], 0),
+    ("fos-4onb-m7-asymmetric-join", ["model-check", "--model", "M7", "--mutant", "asymmetric-join"], 1),
+    ("fos-4onb-m7-unauthorized-downward-flow", ["model-check", "--model", "M7", "--mutant", "unauthorized-downward-flow"], 1),
+    ("fos-f0zn-m17-clean", ["model-check", "--model", "M17", "--mutant", "none"], 0),
+    ("fos-f0zn-m17-stale-exec-alias-wx", ["model-check", "--model", "M17", "--mutant", "stale-exec-alias-wx"], 1),
+    ("fos-f0zn-m17-retire-before-shootdown", ["model-check", "--model", "M17", "--mutant", "retire-before-shootdown"], 1),
+    ("fos-o5nk-m18-clean", ["model-check", "--model", "M18", "--mutant", "none"], 0),
+    ("fos-o5nk-m18-restore-lower-floor-on-pop", ["model-check", "--model", "M18", "--mutant", "restore-lower-floor-on-pop"], 1),
+    ("fos-o5nk-m18-release-before-copier-ack", ["model-check", "--model", "M18", "--mutant", "release-before-copier-ack"], 1),
+    ("fos-lykt-m19-clean", ["model-check", "--model", "M19", "--mutant", "none"], 0),
+    ("fos-lykt-m19-reuse-pinned-after-reset", ["model-check", "--model", "M19", "--mutant", "reuse-pinned-after-reset"], 1),
+    ("fos-lykt-m19-arm-with-pending-edge", ["model-check", "--model", "M19", "--mutant", "arm-with-pending-edge"], 1),
+    ("fos-l4ew-m20-clean", ["model-check", "--model", "M20", "--mutant", "none"], 0),
+    ("fos-l4ew-m20-visible-after-cancel", ["model-check", "--model", "M20", "--mutant", "visible-after-cancel"], 1),
+    ("fos-l4ew-m20-abandoned-pin", ["model-check", "--model", "M20", "--mutant", "abandoned-pin"], 1),
+    ("fos-37m9-m22-clean", ["model-check", "--model", "M22", "--mutant", "none"], 0),
+    ("fos-37m9-m22-lose-cleanup-payer", ["model-check", "--model", "M22", "--mutant", "lose-cleanup-payer"], 1),
+    ("fos-37m9-m22-rewind-spent-unit", ["model-check", "--model", "M22", "--mutant", "rewind-spent-unit"], 1),
+    ("fos-znmx-receipts-valid", ["receipt-check", "--mutate", "none"], 0),
+    ("fos-znmx-receipts-stale-input", ["receipt-check", "--mutate", "stale-input"], 1),
+    ("fos-znmx-receipts-stale-tool", ["receipt-check", "--mutate", "stale-tool"], 1),
+    ("fos-znmx-receipts-drop-m22", ["receipt-check", "--mutate", "drop-m22"], 1),
+    ("fos-znmx-receipts-forged-count", ["receipt-check", "--mutate", "forged-count"], 1),
+    ("fos-znmx-receipts-wrong-gate", ["receipt-check", "--mutate", "wrong-gate"], 1),
+    ("fos-znmx-invalid-mutant-exit-2", ["model-check", "--model", "M3", "--mutant", "not-a-mutant"], 2),
+)
+
+EXPECTED_VIOLATIONS: dict[str, str] = {
+    "fos-5j7e-m3-sleep-past-wake": "M3:InvNoLostWake",
+    "fos-5j7e-m3-double-consume-reply": "M3:InvSingleTerminalReply",
+    "fos-5j7e-m3-complete-after-close": "M3:InvNoCompletionAfterClose",
+    "fos-09ht-m4-sync-across-hole": "M4:InvCompletePrefix",
+    "fos-09ht-m4-false-clean-on-error": "M4:InvNoFalseClean",
+    "fos-p8wr-m5-redispatch-on-unknown": "M5:InvOneUsePerPermit",
+    "fos-p8wr-m5-spend-stale-gen": "M5:InvCurrentGenSpend",
+    "fos-p8wr-m5-dispatch-without-intent": "M5:InvIntentBeforeDispatch",
+    "fos-4onb-m7-asymmetric-join": "M7:InvJoinCommutative",
+    "fos-4onb-m7-unauthorized-downward-flow": "M7:InvOnlyDeclassificationFlowsDown",
+    "fos-f0zn-m17-stale-exec-alias-wx": "M17:InvFrameWxorX",
+    "fos-f0zn-m17-retire-before-shootdown": "M17:InvNoRetireWhileLiveOrStale",
+    "fos-o5nk-m18-restore-lower-floor-on-pop": "M18:InvRetainedFloorMonotone",
+    "fos-o5nk-m18-release-before-copier-ack": "M18:InvJoinBeforeRelease",
+    "fos-lykt-m19-reuse-pinned-after-reset": "M19:InvNoPrematureDmaReuse",
+    "fos-lykt-m19-arm-with-pending-edge": "M19:InvNoLostIrqEdge",
+    "fos-l4ew-m20-visible-after-cancel": "M20:InvTx1Agreement",
+    "fos-l4ew-m20-abandoned-pin": "M20:InvNoAbandonedPin",
+    "fos-37m9-m22-lose-cleanup-payer": "M22:InvCleanupPayerPreserved",
+    "fos-37m9-m22-rewind-spent-unit": "M22:InvMonotoneSpend",
+}
+
+EXPECTED_RECEIPT_ERRORS: dict[str, str] = {
+    "fos-znmx-receipts-stale-input": "StaleInputDigest",
+    "fos-znmx-receipts-stale-tool": "StaleToolDigest",
+    "fos-znmx-receipts-drop-m22": "MissingSubject",
+    "fos-znmx-receipts-forged-count": "ReplayMismatch",
+    "fos-znmx-receipts-wrong-gate": "GateMismatch",
+}
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def make_scratch_dir() -> Path:
+    base = os.environ.get("BIG_SCRATCH") or tempfile.gettempdir()
+    path = Path(base) / f"lab10-g1-e2e-{uuid.uuid4().hex[:10]}"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def validate_case(case_id: str, payload: dict[str, Any]) -> str | None:
+    if case_id == "fos-znmx-invalid-mutant-exit-2":
+        if payload.get("status") != "unavailable" or payload.get("code") != "INVALID_ARG":
+            return f"expected unavailable/INVALID_ARG, got {payload}"
+        return None
+    if payload.get("evidence_class") != "FixtureReadiness":
+        return f"wrong evidence_class: {payload.get('evidence_class')}"
+    if payload.get("qualifies_product_integration") is not False:
+        return "qualifies_product_integration must be False"
+    if payload.get("qualifies_native_evidence") is not False:
+        return "qualifies_native_evidence must be False"
+
+    if case_id == "fos-znmx-receipts-valid":
+        if payload.get("status") != "passed" or payload.get("mismatch_count") != 0:
+            return f"expected valid receipts, got {payload}"
+        if payload.get("due_models_checked") != list(lab10_g1.G1_MODEL_META.keys()):
+            return "due_models_checked mismatch"
+        return None
+
+    if case_id in EXPECTED_RECEIPT_ERRORS:
+        expected_code = EXPECTED_RECEIPT_ERRORS[case_id]
+        fm = payload.get("first_mismatch")
+        if payload.get("status") != "failed" or not isinstance(fm, dict) or fm.get("code") != expected_code:
+            return f"expected {expected_code}, got {fm}"
+        return None
+
+    if case_id in EXPECTED_VIOLATIONS:
+        expected_inv = EXPECTED_VIOLATIONS[case_id]
+        if (
+            payload.get("status") != "failed"
+            or payload.get("violated_invariant") != expected_inv
+            or not payload.get("first_bad_transition")
+            or not payload.get("minimized_trace")
+        ):
+            return f"expected violation {expected_inv}, got {payload.get('violated_invariant')}"
+        return None
+
+    # Clean model cases
+    checks: dict[str, Callable[[dict[str, Any]], bool]] = {
+        "fos-5j7e-m3-clean": lambda p: p.get("status") == "passed" and int(p.get("park_races_checked", 0)) > 0 and int(p.get("closed_states_reached", 0)) > 0,
+        "fos-09ht-m4-clean": lambda p: p.get("status") == "passed" and int(p.get("out_of_order_states", 0)) > 0 and int(p.get("full_sync_states", 0)) > 0,
+        "fos-p8wr-m5-clean": lambda p: p.get("status") == "passed" and int(p.get("unknown_caller_closed_reconciled", 0)) > 0,
+        "fos-4onb-m7-clean": lambda p: p.get("status") == "passed" and p.get("incomparable_lub_ab") == 3 and p.get("incomparable_lub_ba") == 3 and int(p.get("unauthorized_downward_flows_blocked", 0)) > 0,
+        "fos-f0zn-m17-clean": lambda p: p.get("status") == "passed" and int(p.get("flips_reached", 0)) > 0 and int(p.get("retires_reached", 0)) > 0 and int(p.get("pins_exercised", 0)) > 0,
+        "fos-o5nk-m18-clean": lambda p: p.get("status") == "passed" and int(p.get("popped_with_retained_floor", 0)) > 0 and int(p.get("peer_acked", 0)) > 0,
+        "fos-lykt-m19-clean": lambda p: p.get("status") == "passed" and int(p.get("delayed_dma_past_reset_states", 0)) > 0 and int(p.get("safe_reuses", 0)) > 0,
+        "fos-l4ew-m20-clean": lambda p: p.get("status") == "passed" and int(p.get("cancel_boundary_reconciled", 0)) > 0,
+        "fos-37m9-m22-clean": lambda p: p.get("status") == "passed" and int(p.get("fair_recovered_success_states", 0)) > 0,
+    }
+    fn = checks.get(case_id)
+    if fn is None:
+        return f"no validator for {case_id}"
+    return None if fn(payload) else f"clean check failed for {case_id}: {payload}"
+
+
+def reconcile_events(events: list[dict[str, Any]], expected_cases: list[str], expected_run: str) -> dict[str, Any]:
+    seen = Counter(str(e.get("case", "")) for e in events)
+    duplicates = sorted(c for c, n in seen.items() if n > 1)
+    foreign_runs = sorted({str(e.get("run", "")) for e in events if e.get("run") != expected_run})
+    unexpected = sorted(set(seen) - set(expected_cases))
+    missing = sorted(set(expected_cases) - set(seen))
+    passed = [str(e["case"]) for e in events if e.get("first_divergence") is None and e.get("leaked_canary") is False]
+    failed = [str(e["case"]) for e in events if e.get("first_divergence") is not None or e.get("leaked_canary") is not False]
+    errors: list[str] = []
+    if duplicates:
+        errors.append(f"duplicates: {duplicates}")
+    if foreign_runs:
+        errors.append(f"foreign_runs: {foreign_runs}")
+    if unexpected:
+        errors.append(f"unexpected: {unexpected}")
+    if missing:
+        errors.append(f"missing: {missing}")
+    if failed:
+        errors.append(f"failed: {failed}")
+    return {
+        "ok": not errors,
+        "status": "passed" if not errors else "failed",
+        "expected": len(expected_cases),
+        "passed": len(passed),
+        "failed": len(failed),
+        "unrun": len(missing),
+        "errors": errors,
+    }
+
+
+def run_e2e() -> int:
+    run_id = f"lab10-g1-{uuid.uuid4().hex[:10]}"
+    attempt = "attempt-1"
+    scratch = make_scratch_dir()
+    canary = f"CANARY_LAB10_G1_{uuid.uuid4().hex[:10]}"
+    events: list[dict[str, Any]] = []
+
+    for step, (case_id, cli_args, expected_exit) in enumerate(FROZEN_CASES, start=1):
+        env = os.environ.copy()
+        env["FOS_LAB10_G1_CANARY"] = canary
+        t0 = time.monotonic()
+        proc = subprocess.run(
+            [sys.executable, "-IB", str(CHECKER_SCRIPT), *cli_args],
+            cwd=str(ROOT),
+            capture_output=True,
+            env=env,
+            check=False,
+            timeout=30,
+        )
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        leaked = canary.encode() in proc.stdout or canary.encode() in proc.stderr
+        payload: dict[str, Any] | None = None
+        try:
+            parsed = json.loads(proc.stdout.decode("utf-8"))
+            if isinstance(parsed, dict):
+                payload = parsed
+        except (ValueError, UnicodeDecodeError):
+            payload = None
+
+        divergence: str | None = None
+        if leaked:
+            divergence = "canary leaked"
+        elif proc.returncode != expected_exit:
+            divergence = f"exit expected {expected_exit}, observed {proc.returncode}"
+        elif payload is None:
+            divergence = "missing or invalid JSON object"
+        else:
+            divergence = validate_case(case_id, payload)
+
+        events.append({
+            "run": run_id,
+            "attempt": attempt,
+            "step": step,
+            "case": case_id,
+            "fixture": sha256_bytes(f"{case_id}:{' '.join(cli_args)}".encode())[:16],
+            "expected": {"exit": expected_exit},
+            "observed": {
+                "exit": proc.returncode,
+                "status": payload.get("status") if payload else None,
+                "violated_invariant": payload.get("violated_invariant") if payload else None,
+            },
+            "first_divergence": divergence,
+            "leaked_canary": leaked,
+            "elapsed_ms": elapsed_ms,
+            "replay_cmd": f"python3 -IB scripts/check_lab10_g1.py {' '.join(cli_args)}",
+        })
+
+    reconciliation = reconcile_events(events, [c[0] for c in FROZEN_CASES], run_id)
+    events_path = scratch / "events.jsonl"
+    with events_path.open("w", encoding="utf-8") as fh:
+        for ev in events:
+            fh.write(json.dumps(ev, sort_keys=True) + "\n")
+
+    summary = {
+        "run": run_id,
+        "attempt": attempt,
+        "evidence_class": "FixtureReadiness",
+        "qualifies_product_integration": False,
+        "qualifies_native_evidence": False,
+        "status": reconciliation["status"],
+        "reconciliation": reconciliation,
+        "external_tools": lab10_g1.probe_external_tools(),
+        "events_path": str(events_path),
+    }
+    print(json.dumps(summary, indent=2, sort_keys=True))
+    return 0 if reconciliation["ok"] else 1
+
+
+class Lab10G1UnitTests(unittest.TestCase):
+    def test_all_nine_g1_models_clean_and_corrupted_counterparts(self) -> None:
+        for mid, fn in lab10_g1.CHECKERS.items():
+            clean = fn("none")
+            self.assertEqual(clean["status"], "passed", f"{mid} clean failed: {clean}")
+            self.assertEqual(clean["evidence_class"], "FixtureReadiness")
+            self.assertFalse(clean["qualifies_product_integration"])
+            self.assertGreater(int(clean["states_explored"]), 0)
+
+        for case_id, expected_inv in EXPECTED_VIOLATIONS.items():
+            # Find CLI args for this mutant case
+            args = next(a for c, a, _ in FROZEN_CASES if c == case_id)
+            mid = args[2]
+            mutant = args[4]
+            res = lab10_g1.CHECKERS[mid](mutant)
+            self.assertEqual(res["status"], "failed", f"{case_id} should fail")
+            self.assertEqual(res["violated_invariant"], expected_inv)
+            self.assertTrue(res["minimized_trace"])
+
+    def test_g1_receipts_and_stale_receipt_rejection(self) -> None:
+        valid = lab10_g1.build_valid_g1_receipts()
+        self.assertEqual(len(valid), 9)
+        ok = lab10_g1.check_g1_receipts(valid)
+        self.assertEqual(ok["status"], "passed")
+        self.assertEqual(ok["mismatch_count"], 0)
+
+        stale_input = [dict(r) for r in valid]
+        stale_input[0]["input_sha256"] = "0" * 64
+        bad = lab10_g1.check_g1_receipts(stale_input)
+        self.assertEqual(bad["status"], "failed")
+        self.assertEqual(bad["first_mismatch"]["code"], "StaleInputDigest")
+
+        stale_tool = [dict(r) for r in valid]
+        stale_tool[1]["tool_digest"] = "f" * 64
+        bad2 = lab10_g1.check_g1_receipts(stale_tool)
+        self.assertEqual(bad2["status"], "failed")
+        self.assertEqual(bad2["first_mismatch"]["code"], "StaleToolDigest")
+
+        dropped = [r for r in valid if r["id"] != "M22"]
+        bad3 = lab10_g1.check_g1_receipts(dropped)
+        self.assertEqual(bad3["status"], "failed")
+        self.assertEqual(bad3["first_mismatch"]["code"], "MissingSubject")
+
+        bool_forged = [dict(r) for r in valid]
+        bool_forged[0]["checked_states"] = True
+        bad4 = lab10_g1.check_g1_receipts(bool_forged)
+        self.assertEqual(bad4["status"], "failed")
+        self.assertEqual(bad4["first_mismatch"]["code"], "ReplayMismatch")
+
+    def test_reconciler_rejects_missing_duplicate_foreign_and_canary_leak(self) -> None:
+        base = [
+            {"run": "r1", "case": "c1", "first_divergence": None, "leaked_canary": False},
+            {"run": "r1", "case": "c2", "first_divergence": None, "leaked_canary": False},
+        ]
+        self.assertTrue(reconcile_events(base, ["c1", "c2"], "r1")["ok"])
+        self.assertFalse(reconcile_events(base[:1], ["c1", "c2"], "r1")["ok"])
+        self.assertFalse(reconcile_events(base + [base[0]], ["c1", "c2"], "r1")["ok"])
+        self.assertFalse(reconcile_events([dict(base[0], run="foreign"), base[1]], ["c1", "c2"], "r1")["ok"])
+        self.assertFalse(reconcile_events([dict(base[0], leaked_canary=True), base[1]], ["c1", "c2"], "r1")["ok"])
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="LAB.10 G1 readiness unit + E2E harness")
+    parser.add_argument("--unit", action="store_true", help="Run unit tests")
+    parser.add_argument("--e2e", action="store_true", help="Run 36-case CLI E2E suite")
+    args = parser.parse_args()
+    if not args.unit and not args.e2e:
+        args.unit = True
+        args.e2e = True
+    if args.unit:
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(Lab10G1UnitTests)
+        res = unittest.TextTestRunner(verbosity=2).run(suite)
+        if not res.wasSuccessful():
+            return 1
+    if args.e2e:
+        return run_e2e()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
