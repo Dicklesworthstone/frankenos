@@ -181,4 +181,54 @@ fn pass1_event_driven_ticks_short_deadline_and_post_completion_faults() {
     // 5. Duplicate header key rejected on parse.
     let dup = "schema=1\nschema=1\nseed=1\nentropy_hex=aa\ndeadline_tick=10\n";
     assert!(FaultPlan::from_canonical_text(dup).is_err());
+
+    // 6. `fos-mmz` (LAB.03 G1): Tear last unflushed block, reorder uncommitted write, drop
+    // flush + write completions, inject bit-flip, verify recovery against independent durable
+    // prefix model, round-trip canonical storage plan, and confirm seeded bad recovery fails!
+    use fos_simdev::devices_g1::{
+        NetScenarioPlan, StorageScenarioPlan, run_net_scenario, run_storage_scenario,
+    };
+    let splan = StorageScenarioPlan::default_g1();
+    let sraw = splan.to_canonical_text();
+    let srel = StorageScenarioPlan::from_canonical_text(&sraw).expect("reload storage plan");
+    assert_eq!(srel, splan);
+    let srep1 = run_storage_scenario(&splan).expect("storage scenario 1");
+    let srep2 = run_storage_scenario(&srel).expect("storage scenario 2");
+    assert_eq!(srep1, srep2);
+    assert_eq!(srep1.status, "passed");
+    assert!(srep1.oracle_match);
+    assert_eq!(srep1.recovered_sha256, srep1.expected_durable_sha256);
+    assert_eq!(srep1.committed_epoch, 1);
+    assert_eq!(srep1.dropped_flush_epochs, vec![2]);
+    assert!(srep1.dropped_write_completions.contains(&4));
+    assert!(srep1.raw_corrupted_lbas.contains(&0));
+    assert!(srep1.raw_corrupted_lbas.contains(&2));
+    // Seeded negative control: exposing uncommitted block MUST fail independent durable-prefix oracle.
+    let mut bad_splan = splan.clone();
+    bad_splan.seed_bad_recovery = true;
+    let bad_srep = run_storage_scenario(&bad_splan).expect("seeded bad storage");
+    assert_eq!(bad_srep.status, "faulted");
+    assert!(!bad_srep.oracle_match);
+    assert!(bad_srep.first_mismatch.is_some());
+
+    // 7. `fos-uwx` (LAB.03 G1): Reorder two packets, delay IRQ, drop, duplicate, corrupt,
+    // flap link, round-trip canonical net plan, verify identical peer observations on replay,
+    // and verify seeded delivery-order perturbation diverges!
+    let nplan = NetScenarioPlan::default_g1();
+    let nraw = nplan.to_canonical_text();
+    let nrel = NetScenarioPlan::from_canonical_text(&nraw).expect("reload net plan");
+    assert_eq!(nrel, nplan);
+    let nrep1 = run_net_scenario(&nplan).expect("net scenario 1");
+    let nrep2 = run_net_scenario(&nrel).expect("net scenario 2");
+    assert_eq!(nrep1, nrep2);
+    assert_eq!(nrep1.status, "passed");
+    assert!(nrep1.wire_reordered);
+    assert!(nrep1.irq_delay_shifted_order);
+    assert_eq!(nrep1.delivery_order_seqs, vec![4, 1, 4, 5, 2]);
+    assert_eq!(nrep1.flap_refused_seqs, vec![6]);
+    let mut bad_nplan = nplan;
+    bad_nplan.perturb_swap = true;
+    let bad_nrep = run_net_scenario(&bad_nplan).expect("perturbed net");
+    assert_eq!(bad_nrep.status, "faulted");
+    assert_ne!(bad_nrep.delivery_order_seqs, nrep1.delivery_order_seqs);
 }

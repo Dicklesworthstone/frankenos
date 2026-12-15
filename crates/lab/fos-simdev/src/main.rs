@@ -1,6 +1,10 @@
 //! `fos-simdev` CLI entrypoint (`LAB.03` G0: `fos-e26jf`, `fos-8x4`, `fos-f7f`, `fos-beg`).
 #![forbid(unsafe_code)]
 
+use fos_simdev::devices_g1::{
+    NetScenarioPlan, NetScenarioReport, StorageScenarioPlan, StorageScenarioReport,
+    run_net_scenario, run_storage_scenario,
+};
 use fos_simdev::faults::{
     CompletionSide, FAULT_RESPONSE_TABLE, FaultClass, FaultPlan, FaultRule, execute_boot_plan,
 };
@@ -204,6 +208,132 @@ fn cmd_fault_table() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn join_usize(xs: &[usize]) -> String {
+    xs.iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn join_u64(xs: &[u64]) -> String {
+    xs.iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn print_storage_report(rep: &StorageScenarioReport) {
+    let evs: Vec<String> = rep.events.iter().map(|e| jesc(e)).collect();
+    let fm = match &rep.first_mismatch {
+        Some(m) => jesc(m),
+        None => "null".to_string(),
+    };
+    println!(
+        "{{\"status\":{},\"evidence_class\":\"Simulated\",\"plan_sha256\":{},\"trace_sha256\":{},\"recovered_sha256\":{},\"expected_durable_sha256\":{},\"committed_epoch\":{},\"device_disappeared\":{},\"torn_lbas\":[{}],\"raw_corrupted_lbas\":[{}],\"dropped_write_completions\":[{}],\"dropped_flush_epochs\":[{}],\"oracle_match\":{},\"first_mismatch\":{},\"event_count\":{},\"events\":[{}]}}",
+        jesc(rep.status),
+        jesc(&rep.plan_sha256),
+        jesc(&rep.trace_sha256),
+        jesc(&rep.recovered_sha256),
+        jesc(&rep.expected_durable_sha256),
+        rep.committed_epoch,
+        rep.device_disappeared,
+        join_usize(&rep.torn_lbas),
+        join_usize(&rep.raw_corrupted_lbas),
+        join_u64(&rep.dropped_write_completions),
+        join_u64(&rep.dropped_flush_epochs),
+        rep.oracle_match,
+        fm,
+        rep.events.len(),
+        evs.join(","),
+    );
+}
+
+fn print_net_report(rep: &NetScenarioReport) {
+    let obs: Vec<String> = rep
+        .observations
+        .iter()
+        .map(|o| {
+            format!(
+                "{{\"delivery_order\":{},\"seq\":{},\"deliver_tick\":{},\"irq_tick\":{},\"accepted\":{},\"payload_crc\":{}}}",
+                o.delivery_order, o.seq, o.deliver_tick, o.irq_tick, o.accepted, o.payload_crc
+            )
+        })
+        .collect();
+    println!(
+        "{{\"status\":{},\"evidence_class\":\"Simulated\",\"plan_sha256\":{},\"observations_sha256\":{},\"delivery_order_seqs\":[{}],\"flap_refused_seqs\":[{}],\"wire_reordered\":{},\"irq_delay_shifted_order\":{},\"observation_count\":{},\"observations\":[{}]}}",
+        jesc(rep.status),
+        jesc(&rep.plan_sha256),
+        jesc(&rep.observations_sha256),
+        join_u64(&rep.delivery_order_seqs),
+        join_u64(&rep.flap_refused_seqs),
+        rep.wire_reordered,
+        rep.irq_delay_shifted_order,
+        rep.observations.len(),
+        obs.join(","),
+    );
+}
+
+fn cmd_storage_plan(plan: &StorageScenarioPlan, save_path: Option<PathBuf>) -> ExitCode {
+    if let Some(dest) = save_path
+        && let Err(e) = fs::write(&dest, plan.to_canonical_text().as_bytes())
+    {
+        println!(
+            "{{\"status\":\"unavailable\",\"code\":\"IO_ERROR\",\"message\":{}}}",
+            jesc(&format!(
+                "failed to save storage plan {}: {e}",
+                dest.display()
+            ))
+        );
+        return ExitCode::from(2);
+    }
+    match run_storage_scenario(plan) {
+        Ok(rep) => {
+            print_storage_report(&rep);
+            if rep.status == "passed" {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        Err(e) => {
+            println!(
+                "{{\"status\":\"unavailable\",\"code\":\"PLAN_ERROR\",\"message\":{}}}",
+                jesc(&e)
+            );
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn cmd_net_plan(plan: &NetScenarioPlan, save_path: Option<PathBuf>) -> ExitCode {
+    if let Some(dest) = save_path
+        && let Err(e) = fs::write(&dest, plan.to_canonical_text().as_bytes())
+    {
+        println!(
+            "{{\"status\":\"unavailable\",\"code\":\"IO_ERROR\",\"message\":{}}}",
+            jesc(&format!("failed to save net plan {}: {e}", dest.display()))
+        );
+        return ExitCode::from(2);
+    }
+    match run_net_scenario(plan) {
+        Ok(rep) => {
+            print_net_report(&rep);
+            if rep.status == "passed" {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        Err(e) => {
+            println!(
+                "{{\"status\":\"unavailable\",\"code\":\"PLAN_ERROR\",\"message\":{}}}",
+                jesc(&e)
+            );
+            ExitCode::from(2)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some((cmd, rest)) = args.split_first() else {
@@ -250,6 +380,130 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
             cmd_fault_table()
+        }
+        "storage-fault-replay" => {
+            let mut plan = StorageScenarioPlan::default_g1();
+            let mut save_path: Option<PathBuf> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--save-plan" => {
+                        if i + 1 >= rest.len() {
+                            println!(
+                                "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":\"--save-plan requires a path\"}}"
+                            );
+                            return ExitCode::from(2);
+                        }
+                        save_path = Some(PathBuf::from(&rest[i + 1]));
+                        i += 2;
+                    }
+                    "--seed-bad-recovery" => {
+                        plan.seed_bad_recovery = true;
+                        i += 1;
+                    }
+                    "--disappear" => {
+                        plan.disappear_after_writes = Some(1);
+                        i += 1;
+                    }
+                    other => {
+                        println!(
+                            "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":{}}}",
+                            jesc(&format!("unknown flag `{other}`"))
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            cmd_storage_plan(&plan, save_path)
+        }
+        "replay-storage-plan" => {
+            if rest.len() != 1 {
+                println!(
+                    "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":\"replay-storage-plan takes exactly one <plan.txt> path\"}}"
+                );
+                return ExitCode::from(2);
+            }
+            let path = PathBuf::from(&rest[0]);
+            let text = match fs::read_to_string(&path) {
+                Ok(t) => t,
+                Err(e) => {
+                    println!(
+                        "{{\"status\":\"unavailable\",\"code\":\"IO_ERROR\",\"message\":{}}}",
+                        jesc(&format!("failed to read {}: {e}", path.display()))
+                    );
+                    return ExitCode::from(2);
+                }
+            };
+            match StorageScenarioPlan::from_canonical_text(&text) {
+                Ok(plan) => cmd_storage_plan(&plan, None),
+                Err(e) => {
+                    println!(
+                        "{{\"status\":\"unavailable\",\"code\":\"INVALID_PLAN\",\"message\":{}}}",
+                        jesc(&e)
+                    );
+                    ExitCode::from(2)
+                }
+            }
+        }
+        "net-fault-replay" => {
+            let mut plan = NetScenarioPlan::default_g1();
+            let mut save_path: Option<PathBuf> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--save-plan" => {
+                        if i + 1 >= rest.len() {
+                            println!(
+                                "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":\"--save-plan requires a path\"}}"
+                            );
+                            return ExitCode::from(2);
+                        }
+                        save_path = Some(PathBuf::from(&rest[i + 1]));
+                        i += 2;
+                    }
+                    "--perturb-swap" => {
+                        plan.perturb_swap = true;
+                        i += 1;
+                    }
+                    other => {
+                        println!(
+                            "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":{}}}",
+                            jesc(&format!("unknown flag `{other}`"))
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            cmd_net_plan(&plan, save_path)
+        }
+        "replay-net-plan" => {
+            if rest.len() != 1 {
+                println!(
+                    "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":\"replay-net-plan takes exactly one <plan.txt> path\"}}"
+                );
+                return ExitCode::from(2);
+            }
+            let path = PathBuf::from(&rest[0]);
+            let text = match fs::read_to_string(&path) {
+                Ok(t) => t,
+                Err(e) => {
+                    println!(
+                        "{{\"status\":\"unavailable\",\"code\":\"IO_ERROR\",\"message\":{}}}",
+                        jesc(&format!("failed to read {}: {e}", path.display()))
+                    );
+                    return ExitCode::from(2);
+                }
+            };
+            match NetScenarioPlan::from_canonical_text(&text) {
+                Ok(plan) => cmd_net_plan(&plan, None),
+                Err(e) => {
+                    println!(
+                        "{{\"status\":\"unavailable\",\"code\":\"INVALID_PLAN\",\"message\":{}}}",
+                        jesc(&e)
+                    );
+                    ExitCode::from(2)
+                }
+            }
         }
         other => {
             eprintln!("unknown subcommand `{other}`");

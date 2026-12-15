@@ -503,6 +503,86 @@ fn metered_storage_charges_once_at_dispatch_and_preserves_the_sync_point() {
     file.crash();
     assert_eq!(probe.read_at(&cx, &file, 0, &mut dst).value(), &Ok(3));
     assert_eq!(&dst, b"abc\xcc");
+
+    // `fos-mmz` (LAB.03 G1): Tear the last unflushed block, reorder unflushed writes, drop
+    // completion, inject bit-flip & device disappearance, and compare recovery against the
+    // independent `DurablePrefixOracle` (plus seeded negative control).
+    use fos_lab::devices::{
+        BlockFaultPlan, DeviceError, DurablePrefixOracle, FlushOutcome, SimulatedBlockDevice,
+    };
+    let plan = BlockFaultPlan {
+        tear_last_unflushed_at: Some(40),
+        reorder_unflushed_writes: true,
+        drop_next_flush_completion: false,
+        bit_flip: Some((0, 32, 0x01)),
+        disappear_after_writes: None,
+    };
+    let mut dev = SimulatedBlockDevice::new(4, 128, plan);
+    let mut oracle = DurablePrefixOracle::new();
+    let cap = dev.payload_capacity();
+
+    let b0_v1 = vec![0x11u8; cap];
+    let b1_v1 = vec![0x22u8; cap];
+    dev.write_block(0, &b0_v1).unwrap();
+    oracle.record_write(0, &b0_v1);
+    dev.write_block(1, &b1_v1).unwrap();
+    oracle.record_write(1, &b1_v1);
+    assert_eq!(dev.flush(), Ok(FlushOutcome::Committed { epoch: 1 }));
+    oracle.record_flush_committed();
+
+    // Stage two unflushed writes; then drop a flush completion and inject power loss!
+    let b1_unflushed = vec![0xAAu8; cap];
+    let b2_unflushed = vec![0xBBu8; cap];
+    dev.write_block(1, &b1_unflushed).unwrap();
+    let last_seq = dev.write_block(2, &b2_unflushed).unwrap();
+    dev.fault_plan.drop_next_flush_completion = true;
+    assert_eq!(
+        dev.flush(),
+        Ok(FlushOutcome::CompletionLost { epoch_attempted: 2 })
+    );
+
+    let torn = dev.inject_power_loss();
+    assert!(!torn.is_empty());
+    assert!(dev.dropped_completions.contains(&last_seq));
+    assert_eq!(dev.dropped_flush_epochs, vec![2]);
+    // Raw verified read detects BOTH the torn block (LBA 2) and bit-flipped durable media (LBA 0),
+    // while observing the reordered uncommitted block on LBA 1 at epoch 2 (> committed epoch 1)!
+    assert_eq!(
+        dev.raw_read_verified(0),
+        Err(DeviceError::CorruptedBlockChecksum { lba: 0 })
+    );
+    assert_eq!(
+        dev.raw_read_verified(2),
+        Err(DeviceError::CorruptedBlockChecksum { lba: 2 })
+    );
+    let lba1 = dev.raw_read_verified(1).unwrap().unwrap();
+    assert_eq!(lba1.epoch, 2);
+    let recovered = dev.recover_durable_prefix().unwrap();
+    oracle.verify_recovery(&recovered).unwrap();
+
+    // Seeded negative control: exposing an uncommitted torn block or missing a flushed block fails oracle!
+    let mut forged = recovered.clone();
+    forged.insert(2, b2_unflushed);
+    assert!(oracle.verify_recovery(&forged).is_err());
+    let mut missing_committed = recovered;
+    missing_committed.remove(&0);
+    assert!(oracle.verify_recovery(&missing_committed).is_err());
+
+    // Device disappearance fails closed on subsequent writes and flushes.
+    let mut vanishing = SimulatedBlockDevice::new(
+        2,
+        128,
+        BlockFaultPlan {
+            disappear_after_writes: Some(1),
+            ..BlockFaultPlan::default()
+        },
+    );
+    vanishing.write_block(0, &b0_v1).unwrap();
+    assert_eq!(
+        vanishing.write_block(1, &b1_v1),
+        Err(DeviceError::DeviceDisappeared)
+    );
+    assert_eq!(vanishing.flush(), Err(DeviceError::DeviceDisappeared));
 }
 
 #[test]
@@ -539,6 +619,49 @@ fn metered_streams_charge_short_transfers_and_preserve_refused_bytes() {
     let mut remaining = [0; 4096];
     assert_eq!(probe.receive(&cx, &rx, &mut remaining).value(), &Ok(4094));
     assert_eq!(&remaining[4093..], &[b'x', 0, 0]);
+
+    // `fos-uwx` (LAB.03 G1): Reorder two packets, delay the associated IRQ, inject drop,
+    // duplicate, corruption, and link flap; require identical peer observations and delivery
+    // order on deterministic replay (plus seeded divergence control).
+    use fos_lab::devices::{DeviceError, NetFaultPlan, SimulatedNetLink, verify_net_replay_parity};
+    let run_net = |seed: u64| {
+        let plan = NetFaultPlan {
+            drop_seq: Some(3),
+            duplicate_seq: Some(4),
+            reorder_pair: Some((1, 2)),
+            corrupt_seq: Some((5, 0, 0xFF)),
+            delay_irq_for_seq: Some((2, 6)),
+            link_flap_window: Some((20, 25)),
+        };
+        let mut link = SimulatedNetLink::new(seed, plan);
+        link.send(1, 10, b"pkt-one".to_vec()).unwrap();
+        link.send(2, 10, b"pkt-two".to_vec()).unwrap();
+        link.send(3, 11, b"pkt-dropped".to_vec()).unwrap();
+        link.send(4, 12, b"pkt-dup".to_vec()).unwrap();
+        link.send(5, 13, b"pkt-corrupt".to_vec()).unwrap();
+        assert_eq!(
+            link.send(6, 22, b"during-flap".to_vec()),
+            Err(DeviceError::LinkDown)
+        );
+        link.drain_all().to_vec()
+    };
+    let obs_a = run_net(0x5EED_1031);
+    let obs_b = run_net(0x5EED_1031);
+    verify_net_replay_parity(&obs_a, &obs_b).unwrap();
+
+    // Packet 2 had delayed IRQ (+6 -> irq_tick=17) while reordered packet 1 arrived at tick 14!
+    let p1 = obs_a.iter().find(|o| o.seq == 1).unwrap();
+    let p2 = obs_a.iter().find(|o| o.seq == 2).unwrap();
+    assert!(p2.deliver_tick < p1.deliver_tick); // reordered on wire!
+    assert!(p2.irq_tick > p1.irq_tick); // delayed IRQ shifts observation order cleanly!
+    assert!(obs_a.iter().all(|o| o.seq != 3)); // dropped!
+    assert_eq!(obs_a.iter().filter(|o| o.seq == 4).count(), 2); // duplicated!
+    assert!(!obs_a.iter().find(|o| o.seq == 5).unwrap().accepted); // corruption detected!
+
+    // Seeded negative control: swapping delivery order fails replay parity!
+    let mut mutated = obs_b;
+    mutated.swap(0, 1);
+    assert!(verify_net_replay_parity(&obs_a, &mutated).is_err());
 }
 
 #[test]
