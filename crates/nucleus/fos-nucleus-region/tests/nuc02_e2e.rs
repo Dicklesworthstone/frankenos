@@ -285,4 +285,19 @@ fn nuc02_e2e_harness_passes_controls() {
         String::from_utf8_lossy(&out_nuc16.stdout),
         String::from_utf8_lossy(&out_nuc16.stderr),
     );
+
+    // Invoke `SEC.04 G1` (`fos-t0tp`) integrated E2E harness against compiled `fos-nucleus-region`.
+    let out_sec04 = std::process::Command::new("python3")
+        .args(["-IB", "scripts/test_sec04_e2e.py", "--bin"])
+        .arg(bin)
+        .current_dir(&root_dir)
+        .output()
+        .expect("run scripts/test_sec04_e2e.py");
+    assert!(
+        out_sec04.status.success(),
+        "scripts/test_sec04_e2e.py failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+        out_sec04.status.code(),
+        String::from_utf8_lossy(&out_sec04.stdout),
+        String::from_utf8_lossy(&out_sec04.stderr),
+    );
 }

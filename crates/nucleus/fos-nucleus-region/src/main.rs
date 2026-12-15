@@ -36,6 +36,11 @@ use fos_nucleus_region::gateway::{
     TrapDisposition, TrapRequest, bounded_team_deferral_ns, gateway_checkpoint, gateway_clock_read,
     run_abi_fuzz_campaign,
 };
+use fos_nucleus_region::labels::{
+    CAT_PUBLIC, CAT_REPO_FIRST_PARTY, CAT_SECRET_CRED, Clearance, EndorsementReceipt, InfoLabel,
+    Integrity, LabelError, LabelPolicyEngine, SinkPolicy, TAINT_EXTERNAL_TEXT, TAINT_NONE,
+    TAINT_PII,
+};
 use fos_nucleus_region::process::{
     MAPPING_BYTES, ProcessError, ProcessHygiene, ProcessManager, ProcessMapping, SpawnHandleEntry,
     SpawnParent, SpawnSpec,
@@ -4008,6 +4013,140 @@ fn cmd_nuc16(case_id: &str) -> Result<(), String> {
     }
 }
 
+fn cmd_sec04(case_id: &str) -> Result<(), String> {
+    let mut alloc = AllocBudget::unlimited();
+    match case_id {
+        "fos-ifso-private-read-vs-shared-writable-alias-closure" => {
+            let mut eng = LabelPolicyEngine::new(1);
+            let public_agent = InfoLabel::new(CAT_PUBLIC, Integrity::Agent, TAINT_NONE);
+            let wide_clear = Clearance {
+                max_conf: CAT_REPO_FIRST_PARTY | CAT_SECRET_CRED,
+                min_integrity: Integrity::Untrusted,
+                allowed_taint: TAINT_EXTERNAL_TEXT | TAINT_PII,
+            };
+            let narrow_clear = Clearance {
+                max_conf: CAT_REPO_FIRST_PARTY, // CANNOT absorb CAT_SECRET_CRED!
+                min_integrity: Integrity::Agent,
+                allowed_taint: TAINT_NONE,
+            };
+            // Three-thread S1 alias race:
+            // Node 1 (private reader, wide clearance) <-> writable alias <-> Node 2 (shared heap, wide)
+            // Node 2 -> readable mapping -> Node 3 (narrow egress sibling that MUST NOT see secret!).
+            eng.add_node(1, public_agent, wide_clear, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            eng.add_node(2, public_agent, wide_clear, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            eng.add_node(3, public_agent, narrow_clear, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let e12 = eng
+                .add_edge(1, 2, true, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let e23 = eng
+                .add_edge(2, 3, false, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+
+            // Node 1 performs a private read of a secret credential (`CAT_SECRET_CRED`)!
+            // DEC-61 transitive closure raises Node 1 AND shared writable alias Node 2 to SECRET,
+            // AND synchronously cuts edge e23 to narrow Node 3 BEFORE any forbidden publication!
+            let secret = InfoLabel::new(CAT_SECRET_CRED, Integrity::Operator, TAINT_NONE);
+            let rep = eng
+                .private_read_and_propagate(1, secret, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if rep.edges_cut != 1
+                || eng.node(2).map_err(|e| format!("{e:?}"))?.effective_label.conf != CAT_SECRET_CRED
+                || eng.node(3).map_err(|e| format!("{e:?}"))?.effective_label.conf != CAT_PUBLIC
+                || eng.attempt_publish_on_edge(e12).is_err()
+                || eng.attempt_publish_on_edge(e23) != Err(LabelError::FlowDeniedByClearance)
+            {
+                return Err(format!("DEC-61 alias closure failed: rep={rep:?}"));
+            }
+            eng.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-ifso\",\"case\":\"{case_id}\",\"nodes_raised\":{},\"edges_cut\":{},\"forbidden_publish_blocked\":true}}",
+                rep.nodes_raised, rep.edges_cut
+            );
+            Ok(())
+        }
+        "fos-yevt-untrusted-ancestry-sink-endorsement-and-mismatch" => {
+            let mut eng = LabelPolicyEngine::new(7);
+            let untrusted_lbl = InfoLabel::new(
+                CAT_REPO_FIRST_PARTY,
+                Integrity::Untrusted,
+                TAINT_EXTERNAL_TEXT,
+            );
+            let clear = Clearance {
+                max_conf: CAT_REPO_FIRST_PARTY,
+                min_integrity: Integrity::Untrusted,
+                allowed_taint: TAINT_EXTERNAL_TEXT,
+            };
+            eng.add_node(1, untrusted_lbl, clear, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            eng.add_sink(
+                SinkPolicy {
+                    sink_id: 10,
+                    max_conf: CAT_REPO_FIRST_PARTY,
+                    min_integrity: Integrity::Vetted,
+                    forbidden_taint: TAINT_EXTERNAL_TEXT,
+                    allows_endorsement: true,
+                },
+                &mut alloc,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+
+            // 1. Submit untrusted ancestry to sink 10 WITHOUT endorsement -> DENIED, 0 sink outputs!
+            let artifact_ok = 0xAA11_BB22_CC33_DD44_u64;
+            let artifact_bad = 0x9999_9999_9999_9999_u64;
+            if eng.evaluate_sink(1, 10, artifact_ok, None, &mut alloc)
+                != Err(LabelError::SinkDeniedUntrustedAncestry)
+                || eng.sink_outputs_emitted() != 0
+            {
+                return Err("untrusted ancestry was not denied at sink".into());
+            }
+
+            // 2. Issue scoped endorsement receipt bound to `artifact_ok` & policy_revision=7 (1 use)!
+            eng.issue_endorsement(
+                EndorsementReceipt {
+                    receipt_id: 500,
+                    sink_id: 10,
+                    artifact_digest: artifact_ok,
+                    policy_revision: 7,
+                    clears_taint: TAINT_EXTERNAL_TEXT,
+                    endorses_to_integrity: Integrity::Vetted,
+                    releases_conf: 0,
+                    remaining_uses: 1,
+                },
+                &mut alloc,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+
+            // 3. Present receipt 500 with MISMATCHED artifact digest -> DENIED, 0 outputs, receipt NOT burned!
+            if eng.evaluate_sink(1, 10, artifact_bad, Some(500), &mut alloc)
+                != Err(LabelError::EndorsementArtifactMismatch)
+                || eng.sink_outputs_emitted() != 0
+            {
+                return Err("mismatched artifact endorsement was not refused".into());
+            }
+
+            // 4. Present receipt 500 with MATCHING `artifact_ok` -> ALLOWED (exact 1 sink output);
+            //    replay reuse of exhausted 1-use receipt -> DENIED!
+            eng.evaluate_sink(1, 10, artifact_ok, Some(500), &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if eng.sink_outputs_emitted() != 1
+                || eng.evaluate_sink(1, 10, artifact_ok, Some(500), &mut alloc)
+                    != Err(LabelError::EndorsementBudgetExhausted)
+            {
+                return Err("scoped endorsement allow or replay exhaustion check failed".into());
+            }
+            eng.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-yevt\",\"case\":\"{case_id}\",\"untrusted_denied\":true,\"mismatch_denied\":true,\"scoped_endorsement_allowed\":true,\"sink_outputs\":1}}"
+            );
+            Ok(())
+        }
+        other => Err(format!("unknown sec04 case `{other}`")),
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     let res = match args.get(1).map(String::as_str) {
@@ -4058,8 +4197,12 @@ fn main() -> ExitCode {
             Some(c) => cmd_nuc16(c),
             None => Err("usage: fos-nucleus-region nuc16 <case>".into()),
         },
+        Some("sec04") => match args.get(2).map(String::as_str) {
+            Some(c) => cmd_sec04(c),
+            None => Err("usage: fos-nucleus-region sec04 <case>".into()),
+        },
         _ => Err(
-            "usage: fos-nucleus-region <hand-worked|scenario|permit-matrix|nuc13|nuc07|nuc08|nuc17|nuc11|nuc20|nuc12|sec02|sto02|nuc19|nuc16>"
+            "usage: fos-nucleus-region <hand-worked|scenario|permit-matrix|nuc13|nuc07|nuc08|nuc17|nuc11|nuc20|nuc12|sec02|sto02|nuc19|nuc16|sec04>"
                 .into(),
         ),
     };

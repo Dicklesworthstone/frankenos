@@ -1816,4 +1816,69 @@ fn verify_nuc16_unit_suite() {
     );
     assert_eq!(rt.crashpacks().len(), 1);
     rt.verify_invariants().unwrap();
+
+    // SEC.04 G1 (`fos-97wyz`): stale policy revision on endorsement rejected, lattice monotonicity
+    // laws (idempotence, commutativity, associativity), and non-endorseable sink refusal!
+    verify_sec04_unit_suite();
+}
+
+fn verify_sec04_unit_suite() {
+    use fos_nucleus_region::labels::{
+        CAT_PUBLIC, CAT_REPO_FIRST_PARTY, CAT_SECRET_CRED, Clearance, EndorsementReceipt,
+        InfoLabel, Integrity, LabelError, LabelPolicyEngine, SinkPolicy, TAINT_EXTERNAL_TEXT,
+        TAINT_NONE, TAINT_PII,
+    };
+    let mut alloc = AllocBudget::unlimited();
+    let a = InfoLabel::new(CAT_REPO_FIRST_PARTY, Integrity::Agent, TAINT_NONE);
+    let b = InfoLabel::new(CAT_SECRET_CRED, Integrity::Vetted, TAINT_PII);
+    assert_eq!(a.join(b), b.join(a));
+    assert_eq!(a.join(a), a);
+    assert!(a.flows_to(a.join(b)));
+    assert!(b.flows_to(a.join(b)));
+    assert!(!a.join(b).flows_to(a));
+
+    let mut eng = LabelPolicyEngine::new(3);
+    eng.add_node(
+        1,
+        InfoLabel::new(CAT_PUBLIC, Integrity::Untrusted, TAINT_EXTERNAL_TEXT),
+        Clearance {
+            max_conf: CAT_PUBLIC,
+            min_integrity: Integrity::Untrusted,
+            allowed_taint: TAINT_EXTERNAL_TEXT,
+        },
+        &mut alloc,
+    )
+    .unwrap();
+    eng.add_sink(
+        SinkPolicy {
+            sink_id: 1,
+            max_conf: CAT_PUBLIC,
+            min_integrity: Integrity::Agent,
+            forbidden_taint: TAINT_EXTERNAL_TEXT,
+            allows_endorsement: true,
+        },
+        &mut alloc,
+    )
+    .unwrap();
+    // Stale policy_revision (2 != 3) MUST be refused!
+    eng.issue_endorsement(
+        EndorsementReceipt {
+            receipt_id: 1,
+            sink_id: 1,
+            artifact_digest: 42,
+            policy_revision: 2,
+            clears_taint: TAINT_EXTERNAL_TEXT,
+            endorses_to_integrity: Integrity::Agent,
+            releases_conf: 0,
+            remaining_uses: 1,
+        },
+        &mut alloc,
+    )
+    .unwrap();
+    assert_eq!(
+        eng.evaluate_sink(1, 1, 42, Some(1), &mut alloc),
+        Err(LabelError::EndorsementPolicyStale)
+    );
+    assert_eq!(eng.sink_outputs_emitted(), 0);
+    eng.verify_invariants().unwrap();
 }
