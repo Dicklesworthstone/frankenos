@@ -569,6 +569,16 @@ impl IpcRuntime {
         Ok(rec.phase)
     }
 
+    /// Return the current stack-top activation or tombstone ID for `tid` (carries live generation!).
+    pub fn current_activation(&self, tid: ThreadId) -> Result<Option<ActivationId>, ChannelError> {
+        let t = self
+            .threads
+            .as_slice()
+            .get(tid.0)
+            .ok_or(ChannelError::InvalidThread)?;
+        Ok(t.active_stack.as_slice().last().copied())
+    }
+
     fn ensure_region_slot(
         &mut self,
         region: RegionId,
@@ -1385,6 +1395,8 @@ impl IpcRuntime {
         self.commit_remove_handles(caller_tid, handles);
 
         // Evaluate §8.6 direct switch!
+        // Note: message & call are committed above, so if direct-switch allocation fails on OOM
+        // we preserve server's wait state and fall back cleanly to `QueuedFallback` (zero lost calls!).
         let dispatch = match self.check_direct_switch_eligibility(
             caller_tid,
             server_tid,
@@ -1392,55 +1404,68 @@ impl IpcRuntime {
             server_bound_port,
             depth,
         ) {
-            Ok(cpu) => {
-                // Hand off server's blocked slot EXACTLY ONCE and install activation BEFORE first instruction!
-                if let Some(st) = self.threads.get_mut(server_tid.0)
-                    && let Some(ref mut w) = st.waiting
-                {
-                    w.slot_handed_off = true;
+            Ok(cpu) => match self.install_adoption(server_tid, call_id, true, budget) {
+                Ok(act) => {
+                    // Hand off server's blocked slot EXACTLY ONCE now that activation is installed!
+                    if let Some(st) = self.threads.get_mut(server_tid.0) {
+                        if let Some(ref mut w) = st.waiting {
+                            w.slot_handed_off = true;
+                        }
+                        st.waiting = None;
+                        st.cpu_id = cpu;
+                        st.last_cpu = cpu;
+                    }
+                    DispatchPath::DirectSwitch {
+                        caller: caller_tid,
+                        server: server_tid,
+                        cpu,
+                        activation: act,
+                    }
                 }
-                if let Some(st) = self.threads.get_mut(server_tid.0) {
-                    st.waiting = None;
-                    st.cpu_id = cpu;
-                    st.last_cpu = cpu;
-                }
-                let act = self.install_adoption(server_tid, call_id, true, budget)?;
-                DispatchPath::DirectSwitch {
+                Err(_) => DispatchPath::QueuedFallback {
                     caller: caller_tid,
-                    server: server_tid,
-                    cpu,
-                    activation: act,
-                }
-            }
+                    reason: DirectSwitchDecline::InsufficientCallerBudget,
+                },
+            },
             Err(reason) => DispatchPath::QueuedFallback {
                 caller: caller_tid,
                 reason,
             },
         };
-        self.dispatch_trace
-            .try_push(dispatch, budget)
-            .map_err(|_| ChannelError::OutOfMemory)?;
+        // Best-effort lab trace push (call is already durably queued/dispatched; never fail after commit!).
+        let _ = self.dispatch_trace.try_push(dispatch, budget);
         Ok((call_id, dispatch))
     }
 
     /// Receive the next message on `receiver_ep`, installing transferred handles atomically.
+    /// Installs handles BEFORE dequeuing or bumping `next_recv_seq` so OOM never drops a message!
     pub fn channel_receive(
         &mut self,
         receiver_ep: EndpointRef,
         budget: &mut AllocBudget,
     ) -> Result<Option<ReceivedMessage>, ChannelError> {
-        let (owner_tid, expected_seq) = {
+        let (owner_tid, expected_seq, first_handles_copy) = {
             let st = self.endpoint(receiver_ep)?;
             if st.queue.is_empty() {
                 return Ok(None);
             }
-            (st.owner, st.next_recv_seq)
+            let first = &st.queue.as_slice()[0];
+            if first.meta.seq != st.next_recv_seq {
+                return Err(ChannelError::InvariantViolation("non-monotonic channel seq"));
+            }
+            let mut copy = FallibleVec::try_with_capacity(first.handles.len(), budget)
+                .map_err(|_| ChannelError::OutOfMemory)?;
+            for &h in first.handles.as_slice() {
+                copy.try_push(h, budget)
+                    .map_err(|_| ChannelError::OutOfMemory)?;
+            }
+            (st.owner, st.next_recv_seq, copy)
         };
-        // FIFO dequeue (index 0); queue is bounded (<= 16 msgs typical).
+        // Install handles FIRST: on OOM, queue[0] and `next_recv_seq` remain 100% intact!
+        let handles = self.install_handles(owner_tid, first_handles_copy.as_slice(), budget)?;
         let msg = {
             let st = self.endpoint_mut(receiver_ep)?;
             let first = st.queue.as_slice()[0].clone();
-            // Shift left preserving strict FIFO order.
             let n = st.queue.len();
             for i in 1..n {
                 let next_val = st.queue.as_slice()[i].clone();
@@ -1449,13 +1474,10 @@ impl IpcRuntime {
                 }
             }
             let _ = st.queue.pop();
-            if first.meta.seq != expected_seq {
-                return Err(ChannelError::InvariantViolation("non-monotonic channel seq"));
-            }
+            debug_assert_eq!(first.meta.seq, expected_seq);
             st.next_recv_seq += 1;
             first
         };
-        let handles = self.install_handles(owner_tid, msg.handles.as_slice(), budget)?;
         let direct_activation = msg
             .call_id
             .and_then(|cid| self.calls.as_slice().get(cid.0))
@@ -1526,7 +1548,17 @@ impl IpcRuntime {
             index: idx,
             generation: 1,
         };
-        self.activations
+        // Pre-allocate region slot AND active_stack BEFORE mutating guest count or call link (OOM atomic!).
+        if enter_immediately {
+            self.ensure_region_slot(donor_region, budget)?;
+            if let Some(st) = self.threads.get_mut(server_thread.0) {
+                st.active_stack
+                    .try_push(act_id, budget)
+                    .map_err(|_| ChannelError::OutOfMemory)?;
+            }
+        }
+        if self
+            .activations
             .try_push(
                 ActivationRecord {
                     generation: 1,
@@ -1544,23 +1576,27 @@ impl IpcRuntime {
                 },
                 budget,
             )
-            .map_err(|_| ChannelError::OutOfMemory)?;
+            .is_err()
+        {
+            if enter_immediately
+                && let Some(st) = self.threads.get_mut(server_thread.0)
+            {
+                let _ = st.active_stack.pop();
+            }
+            return Err(ChannelError::OutOfMemory);
+        }
 
         if let Some(c) = self.calls.get_mut(call_id.0) {
             c.adopted_activation = Some(act_id);
         }
         if enter_immediately {
-            self.ensure_region_slot(donor_region, budget)?;
             if let Some(g) = self.region_guests.get_mut(donor_region) {
                 *g += 1;
             }
-            if let Some(st) = self.threads.get_mut(server_thread.0) {
-                st.active_stack
-                    .try_push(act_id, budget)
-                    .map_err(|_| ChannelError::OutOfMemory)?;
-                if donated_prio > st.effective_priority {
-                    st.effective_priority = donated_prio;
-                }
+            if let Some(st) = self.threads.get_mut(server_thread.0)
+                && donated_prio > st.effective_priority
+            {
+                st.effective_priority = donated_prio;
             }
         }
         Ok(act_id)
@@ -1700,8 +1736,8 @@ impl IpcRuntime {
         Ok(cookie)
     }
 
-    /// `cx_exit(FINISH)` (`§10.4`): requires a terminal call decision (or sealed reply handoff)
-    /// and returns to the kernel-held supervisor continuation.
+    /// `cx_exit(FINISH)` (`§10.4`): validates activation generation & terminal/tombstone state,
+    /// prevents double-finish, and returns ONLY to the kernel-held supervisor continuation.
     pub fn cx_exit_finish(
         &mut self,
         server: ThreadId,
@@ -1716,7 +1752,7 @@ impl IpcRuntime {
             .ok_or(ChannelError::NoSealedDispatcher)?
             .supervisor_continuation;
 
-        let (call_id, donor_region) = {
+        let donor_region = {
             let act = self
                 .activations
                 .as_slice()
@@ -1724,6 +1760,15 @@ impl IpcRuntime {
                 .ok_or(ChannelError::InvalidActivation)?;
             if act.server_thread != server {
                 return Err(ChannelError::InvalidThread);
+            }
+            // Strictly validate generation and forbid finishing an already-Finished/Quarantined activation!
+            if act.generation != act_id.generation
+                || matches!(
+                    act.phase,
+                    ActivationPhase::Finished | ActivationPhase::Quarantined
+                )
+            {
+                return Err(ChannelError::ActivationFenced);
             }
             let call = self
                 .calls
@@ -1734,16 +1779,12 @@ impl IpcRuntime {
             if call.terminal.is_none() && !is_tombstone {
                 return Err(ChannelError::FinishRequiresTerminalOrHandoff);
             }
-            (
-                act.call_id,
-                if act.counted_as_guest {
-                    Some(act.donor_region)
-                } else {
-                    None
-                },
-            )
+            if act.counted_as_guest {
+                Some(act.donor_region)
+            } else {
+                None
+            }
         };
-        let _ = call_id;
         if let Some(reg) = donor_region
             && let Some(g) = self.region_guests.get_mut(reg)
         {
@@ -1752,17 +1793,19 @@ impl IpcRuntime {
         if let Some(act) = self.activations.get_mut(act_id.index) {
             act.counted_as_guest = false;
             act.phase = ActivationPhase::Finished;
+            act.generation += 1;
         }
         self.pop_activation_from_thread(server, act_id);
         Ok(supervisor_cont)
     }
 
     /// Under a `DetachedCancelled` tombstone, allow ONLY registered private release operations
-    /// (e.g. releasing a server mutex key during Rust Drop), spending ONLY server reserved grace!
+    /// (e.g. releasing a server mutex key during Rust Drop), validating generation + supervisory
+    /// progress deadline and spending ONLY server reserved grace!
     pub fn tombstone_private_release(
         &mut self,
         server: ThreadId,
-        act_index: usize,
+        tomb_id: ActivationId,
         release_key: u64,
         grace_cpu_cost: u64,
     ) -> Result<(), ChannelError> {
@@ -1777,19 +1820,26 @@ impl IpcRuntime {
         if !allowed {
             return Err(ChannelError::DetachedCancelledOnlyReleaseAllowed);
         }
+        let now = self.now_ns;
         let act = self
             .activations
-            .get_mut(act_index)
+            .get_mut(tomb_id.index)
             .ok_or(ChannelError::InvalidActivation)?;
         if act.server_thread != server {
             return Err(ChannelError::InvalidThread);
         }
+        if act.generation != tomb_id.generation {
+            return Err(ChannelError::ActivationFenced);
+        }
         match &mut act.phase {
             ActivationPhase::DetachedCancelled {
-                grace_remaining, ..
+                grace_remaining,
+                supervisory_deadline,
+                ..
             } => {
-                if *grace_remaining < grace_cpu_cost {
+                if now >= *supervisory_deadline || *grace_remaining < grace_cpu_cost {
                     act.phase = ActivationPhase::Quarantined;
+                    act.generation += 1;
                     if let Some(st) = self.threads.get_mut(server.0) {
                         st.quarantined_restarts += 1;
                     }

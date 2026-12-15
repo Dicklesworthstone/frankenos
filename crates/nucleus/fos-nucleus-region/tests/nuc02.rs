@@ -1038,4 +1038,195 @@ fn verify_nuc17_unit_suite() {
     );
     assert_eq!(NATIVE_CALL_TABLE.len(), 27);
     assert_eq!(run_abi_fuzz_campaign(0x1234_5678, 512), Ok(512));
+
+    // Fresh-eyes hardening regressions across channel.rs, ring.rs, and gateway.rs!
+    verify_fresh_eyes_hardening_regressions();
+}
+
+fn verify_fresh_eyes_hardening_regressions() {
+    use fos_nucleus_object::ObjectKind;
+    use fos_nucleus_region::channel::{
+        ChannelError, DispatchPath, HandleTransferItem, IpcRuntime, ReceiveScope,
+        SealedDispatcherProfile, ThreadConfig,
+    };
+    use fos_nucleus_region::cx::{LabelSet, PrincipalRef};
+    use fos_nucleus_region::gateway::{
+        AbiErr, AbiOutcome, GATEWAY_STUB_STRIDE, GatewayDispatcher, GatewayMapping,
+        NATIVE_ABI_VERSION, Personality, ProcessSpace, TrapDisposition, TrapRequest,
+    };
+    use fos_nucleus_region::ring::{
+        CompletionRing, CqeStatus, OpId, RegBufState, RingError, RingPageLayout, Sqe, SqeOp,
+    };
+
+    let mut alloc = AllocBudget::unlimited();
+    let lbl = LabelSet::new(1, 8, 0, 1);
+
+    // 1. Multi-page writable alias bypass MUST be refused (`pfn=0x0F`, `len=8192` hits `kernel_header_pfn=0x10`)!
+    let layout = RingPageLayout {
+        page_size: 4096,
+        kernel_header_pfn: 0x10,
+        cqe_ring_pfn: 0x11,
+        user_index_pfn: 0x20,
+        sqe_ring_pfn: 0x21,
+    };
+    let mut ring = CompletionRing::try_new(layout, 4, 4, 1, 1, 1, 0, &mut alloc).unwrap();
+    assert_eq!(
+        ring.register_buffer(0x0F, 8192, true, &mut alloc),
+        Err(RingError::WritableAliasToAuthoritativePage)
+    );
+    assert_eq!(
+        ring.register_buffer(0x50, 0, true, &mut alloc),
+        Err(RingError::InvalidCapacity)
+    );
+    // 2. Cancelled InFlight ReadRegisteredBuf MUST release its slot back to Free with bumped generation!
+    let (bslot, bgen) = ring.register_buffer(0x50, 4096, true, &mut alloc).unwrap();
+    let _ = ring
+        .user_publish_sqe(Sqe {
+            user_data: 77,
+            flags: 0,
+            op: SqeOp::ReadRegisteredBuf {
+                buf_slot: bslot,
+                buf_gen: bgen,
+            },
+            explicit_cx: None,
+        })
+        .unwrap();
+    ring.ring_enter(1, 1, 1, Rights::READ, lbl, 0, &mut alloc)
+        .unwrap();
+    assert_eq!(
+        ring.buffer_slot(bslot).unwrap().state,
+        RegBufState::InFlight(OpId(0))
+    );
+    // Second concurrent read into the same InFlight buffer MUST be refused!
+    let _ = ring
+        .user_publish_sqe(Sqe {
+            user_data: 78,
+            flags: 0,
+            op: SqeOp::ReadRegisteredBuf {
+                buf_slot: bslot,
+                buf_gen: bgen,
+            },
+            explicit_cx: None,
+        })
+        .unwrap();
+    assert_eq!(
+        ring.ring_enter(1, 1, 1, Rights::READ, lbl, 0, &mut alloc),
+        Err(RingError::BufferInUseByReader)
+    );
+    ring.complete_op(OpId(0), 0, CqeStatus::Cancelled, 0, &mut alloc)
+        .unwrap();
+    let after_cancel = ring.buffer_slot(bslot).unwrap();
+    assert_eq!(after_cancel.state, RegBufState::Free);
+    assert_eq!(after_cancel.generation, bgen + 1);
+
+    // 3. channel_receive OOM during handle installation MUST NOT drop the message or advance seq!
+    let mut ipc = IpcRuntime::new(1);
+    let disp = SealedDispatcherProfile {
+        adopt_on_receive: true,
+        recovery_unit_id: 1,
+        supervisor_continuation: 0x1111,
+        reserved_grace_cpu: 10,
+        supervisory_grace_window: 50,
+    };
+    let mk = |slot: u32, reg: usize, d: Option<SealedDispatcherProfile>| ThreadConfig {
+        principal: PrincipalRef {
+            slot,
+            generation: 1,
+            stable_id: 3000 + u64::from(slot),
+        },
+        home_region: reg,
+        cpu_id: 0,
+        affinity_mask: 0xF,
+        security_tag: 10,
+        smt_sibling_tag: Some(10),
+        team_id: 1,
+        lease_epoch: 1,
+        priority: 4,
+        budget_cost: 100,
+        budget_cpu: 1000,
+        label: lbl,
+        dispatcher: d,
+    };
+    let a = ipc.spawn_thread(mk(0, 1, None), &mut alloc).unwrap();
+    let b = ipc.spawn_thread(mk(1, 2, Some(disp)), &mut alloc).unwrap();
+    ipc.register_private_release_key(b, 0x99, &mut alloc)
+        .unwrap();
+    let (ep_a, ep_b) = ipc.create_channel(a, b, 4, 256, 4, &mut alloc).unwrap();
+    let h = ipc
+        .insert_handle(a, ObjectKind::File, Rights::READ.union(Rights::TRANSFER), lbl, &mut alloc)
+        .unwrap();
+    ipc.channel_send_one_way(
+        None,
+        ep_a,
+        b"oom-safe",
+        &[HandleTransferItem {
+            handle: h,
+            requested_rights: Rights::READ,
+        }],
+        &mut alloc,
+    )
+    .unwrap();
+    let mut oom = AllocBudget::fail_on(1);
+    assert_eq!(
+        ipc.channel_receive(ep_b, &mut oom).err(),
+        Some(ChannelError::OutOfMemory)
+    );
+    // Retry with budget succeeds and delivers the exact intact message + handle!
+    let msg = ipc.channel_receive(ep_b, &mut alloc).unwrap().unwrap();
+    assert_eq!(msg.payload.as_slice(), b"oom-safe");
+    assert_eq!(msg.handles.len(), 1);
+
+    // 4. Tombstone supervisory_deadline expiry quarantines the activation!
+    ipc.park_receive(b, ReceiveScope::Endpoint(ep_b)).unwrap();
+    let (cid, path) = ipc.channel_call(ep_a, b"sup-dead", &[], 500, &mut alloc).unwrap();
+    assert!(matches!(path, DispatchPath::DirectSwitch { .. }));
+    ipc.cancel_call(cid, CancelKind::User).unwrap();
+    let tomb = ipc.current_activation(b).unwrap().unwrap();
+    // Advance clock past supervisory_grace_window (50) -> tombstone_private_release MUST quarantine!
+    ipc.advance_clock(60);
+    assert_eq!(
+        ipc.tombstone_private_release(b, tomb, 0x99, 1),
+        Err(ChannelError::BudgetExhausted)
+    );
+    assert_eq!(ipc.thread_quarantined_restarts(b), Ok(1));
+    assert_eq!(
+        ipc.cx_exit_finish(b, tomb),
+        Err(ChannelError::ActivationFenced)
+    );
+    ipc.verify_invariants().unwrap();
+
+    // 5. Linux ProcessSpace refuses attach_handle AND trapping onto CallKind::NoTrap (`clock_read`) returns Unsupported!
+    let mut linux = ProcessSpace::new(10, Personality::Linux, None).unwrap();
+    assert_eq!(linux.attach_handle(1, &mut alloc), Err(AbiErr::AccessDenied));
+    let gw = GatewayMapping {
+        base_va: 0x0000_7FFF_F000_0000,
+        mapping_id: 0x1234,
+        sealed: true,
+        pinned: true,
+    };
+    let mut native = ProcessSpace::new(11, Personality::Native, Some(gw)).unwrap();
+    let mut gdisp = GatewayDispatcher::new();
+    let trap_clock = TrapRequest {
+        trap_pc: gw.base_va + 25 * GATEWAY_STUB_STRIDE,
+        observed_mapping_id: gw.mapping_id,
+        observed_as_gen: native.as_generation,
+        abi_version: NATIVE_ABI_VERSION,
+        call_number: 25,
+        handle: 0,
+        arg_size_bytes: 8,
+        unknown_tail_nonzero: false,
+        reserved_flags: 0,
+        call_deadline_expired: false,
+        cx_deadline_expired: false,
+        audit_degraded: false,
+        ring_gen_operand: None,
+    };
+    assert_eq!(
+        gdisp.dispatch_trap(&mut native, &trap_clock),
+        TrapDisposition::NativeDispatched {
+            call_name: "clock_read",
+            outcome: AbiOutcome::Err(AbiErr::Unsupported),
+        }
+    );
+    assert_eq!(gdisp.privileged_dispatches(), 0);
 }

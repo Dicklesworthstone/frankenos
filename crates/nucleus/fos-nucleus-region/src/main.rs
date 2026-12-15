@@ -857,9 +857,21 @@ fn cmd_nuc07(case_id: &str) -> Result<(), String> {
                     "expected StaleToken & fenced post-charge: late={xfer_late:?} charge={post_charge:?}"
                 ));
             }
+            // Stale pre-fence `act2` MUST be rejected by `cx_exit_finish`; live tombstone ID finishes cleanly!
+            if ipc.cx_exit_finish(server, act2) != Err(ChannelError::ActivationFenced) {
+                return Err("cx_exit_finish accepted stale pre-fence activation".into());
+            }
+            let tomb2 = ipc
+                .current_activation(server)
+                .map_err(|e| format!("{e:?}"))?
+                .ok_or("missing live tombstone on server stack")?;
             let _ = ipc
-                .cx_exit_finish(server, act2)
+                .cx_exit_finish(server, tomb2)
                 .map_err(|e| format!("{e:?}"))?;
+            // Double finish MUST be rejected!
+            if ipc.cx_exit_finish(server, tomb2) != Err(ChannelError::ActivationFenced) {
+                return Err("double cx_exit_finish was not rejected".into());
+            }
 
             // Scenario C: Call-only timeout BEFORE adoption (while queued, both regions open):
             // later receive + adopt and late reply MUST fail with StaleToken, 0 guests!
@@ -1112,13 +1124,15 @@ fn cmd_nuc07(case_id: &str) -> Result<(), String> {
                     "tombstone leaked ordinary ops: send={send_under_tomb:?} charge={charge_under_tomb:?}"
                 ));
             }
-            // Unregistered release key refused; registered private mutex key succeeds!
-            if ipc.tombstone_private_release(server, act.index, 0xBAD, 5)
+            // Unregistered release key AND stale pre-fence `act` refused; registered private mutex key with live `tomb_id` succeeds!
+            if ipc.tombstone_private_release(server, tomb_id, 0xBAD, 5)
                 != Err(ChannelError::DetachedCancelledOnlyReleaseAllowed)
+                || ipc.tombstone_private_release(server, act, 0xCAFE_1234, 5)
+                    != Err(ChannelError::ActivationFenced)
             {
-                return Err("unregistered release key allowed".into());
+                return Err("unregistered release key or stale tombstone gen allowed".into());
             }
-            ipc.tombstone_private_release(server, act.index, 0xCAFE_1234, 5)
+            ipc.tombstone_private_release(server, tomb_id, 0xCAFE_1234, 5)
                 .map_err(|e| format!("{e:?}"))?;
             let sup_cont = ipc
                 .cx_exit_finish(server, tomb_id)
@@ -1227,11 +1241,24 @@ fn cmd_nuc07(case_id: &str) -> Result<(), String> {
             {
                 return Err("nested tombstone failed to fence late reply/charges".into());
             }
+            if ipc.cx_exit_finish(server_c, act_c) != Err(ChannelError::ActivationFenced)
+                || ipc.cx_exit_finish(server_b, act_b) != Err(ChannelError::ActivationFenced)
+            {
+                return Err("stale pre-fence nested activation accepted by cx_exit_finish".into());
+            }
+            let tomb_c = ipc
+                .current_activation(server_c)
+                .map_err(|e| format!("{e:?}"))?
+                .ok_or("missing server_c tombstone")?;
+            let tomb_b = ipc
+                .current_activation(server_b)
+                .map_err(|e| format!("{e:?}"))?
+                .ok_or("missing server_b tombstone")?;
             let _ = ipc
-                .cx_exit_finish(server_c, act_c)
+                .cx_exit_finish(server_c, tomb_c)
                 .map_err(|e| format!("{e:?}"))?;
             let _ = ipc
-                .cx_exit_finish(server_b, act_b)
+                .cx_exit_finish(server_b, tomb_b)
                 .map_err(|e| format!("{e:?}"))?;
 
             // Multiplexed sibling D survives 10 suspensions + 100 zero-grace cancels on A with 0 collateral restarts!
@@ -1264,14 +1291,18 @@ fn cmd_nuc07(case_id: &str) -> Result<(), String> {
                         .channel_receive(b_ep, &mut alloc)
                         .map_err(|e| format!("{e:?}"))?
                         .ok_or("missing zmsg")?;
-                    let zact = ipc
+                    let _zact = ipc
                         .adopt_received_message(server_b, &zmsg, &mut alloc)
                         .map_err(|e| format!("{e:?}"))?;
                     let _ = ipc
                         .cancel_call(zc, CancelKind::User)
                         .map_err(|e| format!("{e:?}"))?;
+                    let ztomb = ipc
+                        .current_activation(server_b)
+                        .map_err(|e| format!("{e:?}"))?
+                        .ok_or("missing zero-grace tombstone")?;
                     let _ = ipc
-                        .cx_exit_finish(server_b, zact)
+                        .cx_exit_finish(server_b, ztomb)
                         .map_err(|e| format!("{e:?}"))?;
                     zero_grace_cancels += 1;
                 }
@@ -2237,6 +2268,21 @@ fn cmd_nuc17(case_id: &str) -> Result<(), String> {
                 "{{\"status\":\"passed\",\"unit\":\"fos-0wgt\",\"case\":\"{case_id}\",\"sync_cqes\":0,\"ring_admitted\":1,\"cqe_user_data\":{},\"fuzz_iterations\":{fuzz_iters},\"call_count\":{}}}",
                 cmp.ring_cqe.user_data,
                 NATIVE_CALL_TABLE.len()
+            );
+            Ok(())
+        }
+        "abi-table" => {
+            let mut entries = Vec::with_capacity(NATIVE_CALL_TABLE.len());
+            for d in &NATIVE_CALL_TABLE {
+                entries.push(format!(
+                    "{{\"number\":{},\"name\":\"{}\",\"stub_offset\":{}}}",
+                    d.number, d.name, d.stub_offset
+                ));
+            }
+            println!(
+                "{{\"version\":{},\"calls\":[{}]}}",
+                NATIVE_ABI_VERSION,
+                entries.join(",")
             );
             Ok(())
         }

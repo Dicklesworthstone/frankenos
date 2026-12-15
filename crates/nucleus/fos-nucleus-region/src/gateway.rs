@@ -187,6 +187,15 @@ pub const NATIVE_CALL_TABLE: [NativeCallDescriptor; 27] = [
     NativeCallDescriptor { number: 26, name: "checkpoint", kind: CallKind::NoTrap, stub_offset: 416, expected_arg_bytes: 8, exempt_from_audit_degraded: true },
 ];
 
+const _: () = {
+    let mut i = 0usize;
+    while i < NATIVE_CALL_TABLE.len() {
+        assert!(NATIVE_CALL_TABLE[i].number == i as u32);
+        assert!(NATIVE_CALL_TABLE[i].stub_offset == (i as u64) * GATEWAY_STUB_STRIDE);
+        i += 1;
+    }
+};
+
 /// §10.1 per-thread read-only control page (written by kernel, read by user without trapping!).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ControlPage {
@@ -290,6 +299,9 @@ impl ProcessSpace {
     }
 
     pub fn attach_handle(&mut self, handle: u64, budget: &mut AllocBudget) -> Result<(), AbiErr> {
+        if self.personality == Personality::Linux {
+            return Err(AbiErr::AccessDenied);
+        }
         if handle == 0 {
             return Err(AbiErr::BadHandle);
         }
@@ -535,11 +547,20 @@ impl GatewayDispatcher {
         }
 
         // 10. Handle-bearing calls MUST reject zero handle (`§A.2`: zero is never a valid handle)!
-        let needs_handle = matches!(desc.number, 1..=4 | 6 | 12 | 13 | 15..=19 | 21);
+        let needs_handle = matches!(desc.number, 1..=6 | 12 | 13 | 15..=19 | 21);
         if needs_handle && req.handle == 0 {
             return TrapDisposition::NativeDispatched {
                 call_name: desc.name,
                 outcome: AbiOutcome::Err(AbiErr::BadHandle),
+            };
+        }
+
+        // 11. No-trap control-page entry points (`clock_read`, `checkpoint`) never execute privileged
+        //     kernel transitions; trapping onto them returns Unsupported cleanly!
+        if desc.kind == CallKind::NoTrap {
+            return TrapDisposition::NativeDispatched {
+                call_name: desc.name,
+                outcome: AbiOutcome::Err(AbiErr::Unsupported),
             };
         }
 
@@ -703,7 +724,8 @@ pub fn run_abi_fuzz_campaign(seed: u64, iterations: u32) -> Result<u32, &'static
             || bad_version
             || bad_reserved
             || bad_tail
-            || call_num >= NATIVE_CALL_COUNT;
+            || call_num >= NATIVE_CALL_COUNT
+            || NATIVE_CALL_TABLE[call_num as usize].kind == CallKind::NoTrap;
         if must_not_dispatch && priv_after != priv_before {
             return Err("ABI fuzz detected unauthorized privileged dispatch!");
         }

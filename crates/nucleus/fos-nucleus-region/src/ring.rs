@@ -536,8 +536,8 @@ impl CompletionRing {
         Ok(advance)
     }
 
-    /// Register a buffer slot (`fos-3f4p`, `fos-71r7`), refusing any writable backdoor into
-    /// kernel-authoritative header or CQE pages!
+    /// Register a buffer slot (`fos-3f4p`, `fos-71r7`), refusing zero-length, overflowing ranges,
+    /// or ANY multi-page writable backdoor overlapping kernel-authoritative header or CQE pages!
     pub fn register_buffer(
         &mut self,
         pfn: u64,
@@ -545,8 +545,20 @@ impl CompletionRing {
         writable: bool,
         budget: &mut AllocBudget,
     ) -> Result<(usize, u64), RingError> {
-        if writable && self.layout.overlaps_authoritative(pfn) {
+        if len == 0 {
+            return Err(RingError::InvalidCapacity);
+        }
+        let page_sz = u64::from(self.layout.page_size);
+        let page_count = u64::from(len).div_ceil(page_sz);
+        if pfn.checked_add(page_count).is_none() {
             return Err(RingError::WritableAliasToAuthoritativePage);
+        }
+        if writable {
+            for off in 0..page_count {
+                if self.layout.overlaps_authoritative(pfn + off) {
+                    return Err(RingError::WritableAliasToAuthoritativePage);
+                }
+            }
         }
         let idx = self.reg_bufs.len();
         self.reg_bufs
@@ -917,7 +929,7 @@ impl CompletionRing {
                     if b.generation != buf_gen {
                         return Err(RingError::StaleBufferGeneration);
                     }
-                    if b.state == RegBufState::DeliveredToReader {
+                    if b.state != RegBufState::Free {
                         return Err(RingError::BufferInUseByReader);
                     }
                 }
@@ -927,8 +939,11 @@ impl CompletionRing {
             }
 
             // 3. Commit the whole chain atomically BEFORE dispatching or cascading any op!
-            // (Ensures all `linked_next` OpIds exist in `self.ops` before any synchronous completion!)
+            // Roll back partial `self.ops` pushes on OOM so a LINK chain NEVER commits partially!
             let first_op_idx = self.ops.len();
+            let mut chain_pre_cancel_indices: FallibleVec<Option<usize>> =
+                FallibleVec::try_with_capacity(chain_len, budget)
+                    .map_err(|_| RingError::OutOfMemory)?;
             for offset in 0..chain_len {
                 let (seq, sqe) = snapshot.as_slice()[cursor + offset];
                 let op_id = OpId(first_op_idx + offset);
@@ -945,26 +960,19 @@ impl CompletionRing {
                     None
                 };
 
-                // Check if this SQ position was cancelled BEFORE consumption (`fos-hfgw`)!
-                let was_pre_cancelled = {
-                    let mut hit = false;
-                    for pc_i in 0..self.pre_cancels.len() {
-                        if let Some(pc) = self.pre_cancels.get_mut(pc_i)
-                            && !pc.consumed
-                            && pc.sq_seq == seq
-                        {
-                            pc.consumed = true;
-                            hit = true;
-                            break;
-                        }
-                    }
-                    hit
-                };
-                if was_pre_cancelled {
-                    pre_cancelled += 1;
-                }
+                // Look up pre-cancel without marking consumed until ALL `chain_len` ops push cleanly!
+                let pc_match = self
+                    .pre_cancels
+                    .as_slice()
+                    .iter()
+                    .position(|pc| !pc.consumed && pc.sq_seq == seq);
+                let was_pre_cancelled = pc_match.is_some();
+                chain_pre_cancel_indices
+                    .try_push(pc_match, budget)
+                    .map_err(|_| RingError::OutOfMemory)?;
 
-                self.ops
+                if self
+                    .ops
                     .try_push(
                         OpRecord {
                             id: op_id,
@@ -990,10 +998,26 @@ impl CompletionRing {
                         },
                         budget,
                     )
-                    .map_err(|_| RingError::OutOfMemory)?;
-                self.reserved_terminal_cqes += 1;
+                    .is_err()
+                {
+                    // Atomic rollback of partial chain on OOM!
+                    for _ in 0..offset {
+                        let _ = self.ops.pop();
+                    }
+                    return Err(RingError::OutOfMemory);
+                }
             }
 
+            // All `chain_len` records pushed cleanly: commit reservations, pre-cancel flags, & sq_head!
+            for pc_opt in chain_pre_cancel_indices.as_slice() {
+                if let Some(pc_i) = *pc_opt
+                    && let Some(pc) = self.pre_cancels.get_mut(pc_i)
+                {
+                    pc.consumed = true;
+                    pre_cancelled += 1;
+                }
+            }
+            self.reserved_terminal_cqes += chain_len;
             self.header.sq_head = self.header.sq_head.wrapping_add(chain_len as u32);
             admitted += chain_len;
 
@@ -1077,19 +1101,20 @@ impl CompletionRing {
     }
 
     fn push_cqe(&mut self, cqe: Cqe, budget: &mut AllocBudget) -> Result<(), RingError> {
+        // Append history FIRST so OOM never mutates `cq_slots` or `header.cq_tail`!
+        self.cqe_history
+            .try_push(cqe, budget)
+            .map_err(|_| RingError::OutOfMemory)?;
         let slot = ring_slot(self.header.cq_tail, self.header.cq_capacity);
         if let Some(cell) = self.cq_slots.get_mut(slot) {
             *cell = cqe;
         }
         self.header.cq_tail = self.header.cq_tail.wrapping_add(1);
-        self.cqe_history
-            .try_push(cqe, budget)
-            .map_err(|_| RingError::OutOfMemory)?;
         Ok(())
     }
 
     /// Emit one ordered multishot progress CQE (`fos-mw0o`, `FOS-INV-28`).
-    /// Never steals from `reserved_terminal_cqes`!
+    /// Never steals from `reserved_terminal_cqes` and rolls back cleanly on OOM!
     pub fn emit_multishot_progress(
         &mut self,
         op_id: OpId,
@@ -1101,10 +1126,11 @@ impl CompletionRing {
         if self.free_cqe_slots() == 0 {
             return Err(RingError::CqeProgressBackpressure);
         }
-        let (user_data, sq_seq, progress_seq) = {
+        let (user_data, sq_seq, next_seq) = {
             let op = self
                 .ops
-                .get_mut(op_id.0)
+                .as_slice()
+                .get(op_id.0)
                 .ok_or(RingError::StaleOperation)?;
             if !op.is_multishot || op.terminal_emitted {
                 return Err(RingError::StaleOperation);
@@ -1112,10 +1138,9 @@ impl CompletionRing {
             if op.credits_remaining == 0 {
                 return Err(RingError::NoCreditsRemaining);
             }
-            op.credits_remaining -= 1;
-            op.progress_emitted += 1;
-            (op.user_data, op.sq_seq, op.progress_emitted)
+            (op.user_data, op.sq_seq, op.progress_emitted + 1)
         };
+        // Push CQE BEFORE mutating op credits/progress so OOM leaves ledger 100% consistent!
         self.push_cqe(
             Cqe {
                 user_data,
@@ -1124,12 +1149,16 @@ impl CompletionRing {
                 status: CqeStatus::Ok,
                 flags: CQE_FLAG_MORE,
                 value,
-                progress_seq,
+                progress_seq: next_seq,
                 completed_on_cpu: cpu_id,
             },
             budget,
         )?;
-        Ok(progress_seq)
+        if let Some(op) = self.ops.get_mut(op_id.0) {
+            op.credits_remaining -= 1;
+            op.progress_emitted = next_seq;
+        }
+        Ok(next_seq)
     }
 
     /// Emit the single terminal CQE for `op_id` (`FOS-INV-28`), consuming its pre-reserved terminal
@@ -1142,21 +1171,18 @@ impl CompletionRing {
         value: u64,
         budget: &mut AllocBudget,
     ) -> Result<(), RingError> {
-        let (user_data, sq_seq, linked_next) = {
+        let (user_data, sq_seq, linked_next, op_kind) = {
             let op = self
                 .ops
-                .get_mut(op_id.0)
+                .as_slice()
+                .get(op_id.0)
                 .ok_or(RingError::StaleOperation)?;
             if op.terminal_emitted {
                 return Err(RingError::AlreadyCompleted);
             }
-            op.terminal_emitted = true;
-            op.terminal_count += 1;
-            op.generation += 1;
-            op.lifecycle = OpLifecycle::Terminal(status);
-            (op.user_data, op.sq_seq, op.linked_next)
+            (op.user_data, op.sq_seq, op.linked_next, op.op)
         };
-        self.reserved_terminal_cqes = self.reserved_terminal_cqes.saturating_sub(1);
+        // Push CQE FIRST so OOM never mutates op terminal state or `reserved_terminal_cqes`!
         self.push_cqe(
             Cqe {
                 user_data,
@@ -1170,13 +1196,31 @@ impl CompletionRing {
             },
             budget,
         )?;
+        if let Some(op) = self.ops.get_mut(op_id.0) {
+            op.terminal_emitted = true;
+            op.terminal_count += 1;
+            op.generation += 1;
+            op.lifecycle = OpLifecycle::Terminal(status);
+        }
+        self.reserved_terminal_cqes = self.reserved_terminal_cqes.saturating_sub(1);
+
+        // If a ReadRegisteredBuf op was cancelled/errored while still InFlight, release its buffer slot
+        // (bumping generation) so cancelled I/O never leaks a registered buffer!
+        if status != CqeStatus::Ok
+            && let SqeOp::ReadRegisteredBuf { buf_slot, .. } = op_kind
+            && let Some(slot) = self.reg_bufs.get_mut(buf_slot)
+            && slot.state == RegBufState::InFlight(op_id)
+        {
+            slot.generation += 1;
+            slot.state = RegBufState::Free;
+        }
 
         if let Some(next_id) = linked_next {
             if status == CqeStatus::Ok {
                 self.dispatch_op_if_ready(next_id, cpu_id, budget)?;
             } else {
                 // Linked chain broken: cascade Cancelled terminal without dispatching!
-                let _ = self.complete_op(next_id, cpu_id, CqeStatus::Cancelled, 0, budget);
+                self.complete_op(next_id, cpu_id, CqeStatus::Cancelled, 0, budget)?;
             }
         }
         Ok(())

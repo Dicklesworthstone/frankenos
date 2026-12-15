@@ -80,6 +80,10 @@ def validate_native_toml() -> tuple[bool, str, dict[str, Any]]:
     return True, "ok", {
         "abi_toml_sha256": hashlib.sha256(raw).hexdigest()[:16],
         "calls": len(calls),
+        "call_entries": [
+            {"number": c["number"], "name": c["name"], "stub_offset": c["stub_offset"]}
+            for c in calls
+        ],
         "ring_ops": len(doc.get("ring_ops", [])),
         "errors": len(errors),
     }
@@ -117,6 +121,20 @@ def main() -> int:
     if not toml_ok:
         print(json.dumps({"status": "failed", "reason": toml_detail}))
         return 1
+
+    # Independently cross-check EVERY (number, name, stub_offset) entry against compiled Rust NATIVE_CALL_TABLE!
+    rc_tbl, out_tbl, err_tbl, _, _ = invoke(bin_path, "abi-table", "UNUSED")
+    if rc_tbl != 0:
+        print(json.dumps({"status": "failed", "reason": f"abi-table failed: {err_tbl[:200]}"}))
+        return 1
+    rust_tbl = json.loads(out_tbl)
+    if rust_tbl.get("version") != 0 or rust_tbl.get("calls") != toml_meta["call_entries"]:
+        print(json.dumps({
+            "status": "failed",
+            "reason": "abi/native.toml diverged from compiled Rust NATIVE_CALL_TABLE",
+        }))
+        return 1
+    toml_meta.pop("call_entries", None)
 
     run_id = f"nuc17-{uuid.uuid4().hex[:10]}"
     canary = f"CANARY_NUC17_{uuid.uuid4().hex[:10]}"
