@@ -14,6 +14,7 @@ These are proposed details under [the plan](../../COMPREHENSIVE_PLAN_FOR_FRANKEN
 * [Physical memory, slab and fallible kernel heap](memory.md) fixes typed frame range accounting, fallible size-class slabs, and allocation-free probes.
 * [Context switch, user entry and trap boundary](trap-and-user.md) fixes `UserContext` validation, gateway routing, extended-state migration, and SMAP/SWAPGS/NMI entry windows.
 * [Timers, clocks and interrupt context](time-and-irq.md) fixes trusted clock calibration, one-shot masked deadlines, timer wheels, and allocation-free `IrqCx`.
+* [Depot content-addressed store](depot.md) fixes BLAKE3 sealing, sharing domains, provisional pin WAL recovery, `ReopenDepotPins` fencing, and mark/sweep collection (`STA.05`).
 
 ## Specification template
 

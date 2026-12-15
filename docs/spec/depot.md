@@ -1,0 +1,71 @@
+# Depot: Content-Addressed Store, Sealing, Roots, Pins, and Collection (`STA.05`)
+
+Normative foundation: [COMPREHENSIVE_PLAN_FOR_FRANKENOS.md](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md) §§21.1, 21.2, 20.9, 19.2, 18.3, 22.9, 22.11; DEC-25, DEC-26; Appendix C (`FOS-INV-22`).
+
+## 1. Scope
+
+- **Principal:** `depotd` (service principal identified by manifest and binary hash; holds zero network capabilities — external fetches route through the egress broker `NET.06` at G2+).
+- **Supported G1 increment (`fos-n9d38`):**
+  - Algorithm-tagged BLAKE3 content addressing (`blake3:<64-hex>`) with sharing-domain isolation (a content digest identifies bytes and never authorizes reading across incompatible sharing domains).
+  - Immutable object kinds (`Blob`, `Tree`, `Manifest`, `SealedExecutable`, `NativePackage`, `OciImage`, `Model`), stage-1 fan-out durable storage (temp file → sync → atomic rename → dir sync), and per-page hash sealing (`depot.seal`) rejecting any post-digest payload byte mutation before exposing a manifest or mapping (`fos-fxx`).
+  - Authenticated local pin WAL with `Provisional` holds (`StorageTxId`, owner, sharing scope, object incarnations, closure digest, `depot_gc_epoch`) surviving crash cuts on both sides of provisional pin transfer (`fos-s6s`).
+  - Collector-visible generation pins, `last_touched_gc_epoch` refresh on every `depot.put` including dedup hits, and barrier-serialized mark/sweep preventing stale sweeps from reclaiming a recreated digest generation (`fos-uuz`).
+  - Two-source pin recovery on restart: durable pin WAL + `ReopenDepotPins` live kernel-pin census fencing sweep until gap-free reopening completes (`fos-o51`).
+  - Budgeted background reclamation reclaiming orphaned objects after last pin release on cancelled installs while preserving independently rooted neighbors (`fos-ls4`).
+  - Both `Simulated` (`fos-lab` deterministic fault-cut storage) and `Hosted` (real Unix filesystem fan-out + durable WAL) embeddings kept strictly separated by `fos-seam::Evidence<Origin, T>`.
+- **Exclusions (deferred to G2/G3):**
+  - Signed quarantine, OCI image import matching reference trees, and `SEC.09` native executable admission (`STA.05 G2`, `fos-ywn27`).
+  - Native boot-order bring-up alongside `witnessd` and `atlasd` (`STA.12`, G2) and installer crash acceptance (`STA.13`, G2).
+  - Native FFS-N content-addressed extents and ATP delta transfers (`STA.08`, `NET.09`, G3).
+
+## 2. Objects and Transitions
+
+| Object | Owner | Precondition | Linearization Point | Terminal State | Recovery Path |
+|---|---|---|---|---|---|
+| `ObjectRecord` | `depotd` per sharing domain | Bytes hashed with BLAKE3; temp file written & synced | Atomic rename into fan-out path + parent dir sync | `Immutable` → `Deleted` (only when unreachable & epoch-safe) | Incomplete temp files discarded on restart; verified bytes intact |
+| `SealedObject` | `depotd` (handed to Nucleus VMO / caller) | Every 4 KiB page hash & full BLAKE3 digest verified against stored payload | `Seal` succeeds only if full digest + all per-page hashes match | `Sealed` (immutable forever; no write/truncate/replace) | Any byte mismatch fails closed (`DigestMismatch`) and leaves manifest unreachable |
+| `ProvisionalPin` | `depotd` pin WAL + publishing owner | Closure objects durable; `depot_gc_epoch` recorded under GC barrier | Authenticated WAL sync containing `(pub_id, tx_id, domain, closure, gen, epoch)` | `TransferredToRoot` or `Aborted` (single terminal decision) | On crash before Witness/owner decision, hold stays pinned until authoritative resolution; on crash after decision, transfer to root or release & reclaim |
+| `LiveKernelPin` | Nucleus (or Hosted reader custodian) | Registration precedes reader exposure | `ReopenDepotPins` gap-free census + delta barrier | `Released` (after last use/eviction & retirement) | Disconnect invalidates collector authority; restart fences sweep until `ReopenDepotPins` completes under fresh collector generation |
+| `RootEntry` | Authoritative owner (Witness/Atlas/Depot) | Closure pinned at current generation; conditional generation & digest match | Authoritative root commit | `Active` → `Removed` | Replayed from durable root store before sweep enablement |
+| `SweepRun` | `depotd` GC region (budgeted) | `sweep_fenced == false` (WAL + `ReopenDepotPins` complete); fresh `collector_gen` | Barrier recheck of `last_touched_gc_epoch`, roots, provisional pins, and live kernel pins before unlink | `Completed` or `Fenced/Invalidated` | Stale sweep generation refused at barrier; restart invalidates pre-crash sweep |
+
+## 3. Invariants
+
+- **`FOS-INV-22` (Content-addressed verified artifacts):** Every sealed or executed artifact matches its recorded BLAKE3 digest and per-page hash list; a single altered payload byte fails sealing closed and leaves the manifest unreachable (`fos-fxx`).
+- **Sharing-domain isolation (§21.1, §22.11):** A digest never authorizes cross-domain reads; existence, lookup, dedup hits, and quota accounting are strictly partitioned per sharing domain.
+- **No reachable loss under publish/collect/dedup races:** Every `put` (including dedup hits) refreshes `last_touched_gc_epoch` and acquires a closure pin under the GC barrier before returning. Sweep only unlinks candidates untouched in `last_touched_gc_epoch < sweep_mark_epoch` that hold zero roots, zero unresolved provisional pins, and zero live kernel pins under the same barrier (`fos-uuz`, `fos-s6s`).
+- **Two-source restart fencing:** After restart, `sweep_fenced` starts `true` and cannot clear until both the local pin WAL is replayed and `ReopenDepotPins` completes gap-free under a fresh collector generation (`fos-o51`).
+- **Eventual reclamation under fairness:** Once the last root/provisional/kernel pin on an unreachable object is released and quiescence holds, a clean sweep reclaims the orphan while preserving every independently rooted neighbor (`fos-ls4`).
+
+## 4. Failures
+
+- **Tampered payload (`DigestMismatch`):** Fail closed at `seal` or `scrub`; refuse to expose manifest or sealed mapping; emit audit record.
+- **Crash before WAL sync:** No publishable receipt was acknowledged; temp artifact is unreferenced and eligible for safe cleanup.
+- **Crash between WAL sync and owner root decision (`fos-s6s`):** Provisional hold persists across restart and blocks collection until authoritative `commit` (transfers to durable root) or `abort` (releases hold).
+- **Crash after root commit before provisional drop:** Recovery observes authoritative root, drops redundant provisional hold, and preserves the closure.
+- **Collector disconnect / stale sweep generation (`fos-uuz`, `fos-o51`):** Stale collector generation is invalidated; sweep refuses deletion (`SweepFenced` / `StaleCollectorGeneration`).
+- **Cancelled install (`fos-ls4`):** Cancellation resolves by publication ID, makes later commit impossible, releases provisional holds after active readers drain, and permits reclamation.
+
+## 5. Nerve Interface
+
+Defined by `fos.depot@1` (exposed through `nervec` contract kit and `fos depot` commands):
+- `depot.put` (R1, idempotency `key`, dry-run): store immutable bytes in caller's sharing domain, sync provisional WAL hold, return `(digest, generation, gc_epoch, pub_id)`.
+- `depot.seal` (R0/R1, requires domain read + seal grant): verify full BLAKE3 digest and per-page hashes, return sealed object handle.
+- `depot.publish_root` (R1, idempotency `key`, dry-run): conditionally transfer a live provisional hold into a named durable root on matching `(digest, generation)`.
+- `depot.cancel_publish` (R1, idempotency `key`): irreversibly abort an unresolved publication ID and release provisional holds.
+- `depot.reopen_pins` (S / system custodian): transfer generation-bound live kernel pin census and clear `sweep_fenced` under a new collector generation.
+- `depot.sweep` (R1, budgeted): mark from durable roots + provisional pins + reopened kernel pins, recheck barrier, reclaim eligible orphans.
+
+## 6. Lab Scenarios (C4 — Simulator Before Feature)
+
+Each scenario executes deterministically on `Simulated` (with injected crash cuts) and on `Hosted` (real fan-out filesystem + WAL), reconciled by `scripts/test_sta05_e2e.py` (`fos-zot`):
+1. **`fos-fxx` (Tamper at seal):** Store payload + manifest, mutate 1 payload byte after digest recording → `seal` returns `DigestMismatch` and manifest remains unreachable.
+2. **`fos-ls4` (Reclamation after cancelled install):** Stage install + independently rooted neighbor, cancel install, release last pin, run sweep → orphan reclaimed, independently rooted neighbor intact and readable byte-for-byte.
+3. **`fos-o51` (Restart with live kernel pin absent from roots):** Remove package root while live kernel pin holds sealed mapping, restart `depotd` → sweep refused while `sweep_fenced == true`; after `ReopenDepotPins` census, sweep preserves mapped object and every refaulted byte matches; after kernel pin release, subsequent sweep reclaims it.
+4. **`fos-s6s` (Crash on both sides of provisional pin transfer):** (a) Crash after WAL sync before owner root commit → restart preserves object through sweep until owner commits or aborts; (b) crash after owner root commit before provisional pin drop → restart reconciles root, drops provisional pin, preserves object through sweep.
+5. **`fos-uuz` (Mark/dedup/sweep race with restart):** Start mark phase on unrooted digest `D`, pause sweep after marking `D` candidate, recreate `D` via `put` (dedup/recreate under new owner & bumped `last_touched_gc_epoch`), restart, attempt stale sweep continuation → stale sweep refused and fresh generation preserved.
+6. **Domain isolation negative control:** Put identical bytes in domain A and domain B → domain B cannot read domain A's root or observe domain A's existence/quota.
+
+## 7. Open Questions
+
+- **Owner:** None blocking G1. Content-defined chunk tree thresholds and Ed25519 signature trust-root rotation follow §21.1 defaults (whole-object BLAKE3 + 4 KiB page hashes at G1; signed quarantine & OCI alias index at G2).
