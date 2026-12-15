@@ -1428,11 +1428,11 @@ impl FosRuntime {
             let req = jobj(vec![
                 ("method", jstr("acquire")),
                 ("surface", jstr("cli")),
-                ("request_id", jstr("rq_cli_hosted_1")),
+                ("principal", jstr(&self.principal)),
+                ("grants", JsonValue::Array(vec![jstr("dir(lease)")])),
                 (
-                    "params",
+                    "args",
                     jobj(vec![
-                        ("dir", jstr("cap-workspace")),
                         ("rel_path", jstr(rel_path)),
                         ("ttl", jstr("30m")),
                         ("reason", jstr(reason)),
@@ -1456,8 +1456,17 @@ impl FosRuntime {
                     .map_err(|e| format!("client read failed: {e}"))?;
                 let parsed = parse_json(reply_line.trim())
                     .map_err(|e| format!("invalid hosted reply: {e:?}"))?;
-                if parsed.get("ok").and_then(JsonValue::as_bool) != Some(true) {
-                    return Err("hosted transport rejected acquire request".to_string());
+                if parsed.get("ok").and_then(JsonValue::as_bool) != Some(true)
+                    || parsed
+                        .get("data")
+                        .and_then(|d| d.get("id"))
+                        .and_then(JsonValue::as_str)
+                        .is_none()
+                {
+                    return Err(format!(
+                        "hosted transport rejected acquire request: {}",
+                        reply_line.trim()
+                    ));
                 }
                 Ok(())
             })();
