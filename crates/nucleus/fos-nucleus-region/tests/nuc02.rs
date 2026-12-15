@@ -866,4 +866,84 @@ fn verify_nuc07_unit_suite() {
     );
 
     ipc.verify_invariants().unwrap();
+    verify_nuc08_unit_suite();
+}
+
+fn verify_nuc08_unit_suite() {
+    use fos_nucleus_region::cx::LabelSet;
+    use fos_nucleus_region::ring::{
+        CompletionRing, CqeStatus, OpId, RingError, RingPageLayout, SQE_FLAG_LINK, Sqe, SqeOp,
+        ring_distance, ring_slot,
+    };
+
+    // Exhaustive wraparound ring-index arithmetic check across u32::MAX boundary!
+    for cap in [2u32, 4, 8, 16, 64] {
+        for base in [0u32, 1, cap - 1, u32::MAX - cap, u32::MAX - 1, u32::MAX] {
+            for len in 0..=cap {
+                let tail = base.wrapping_add(len);
+                assert_eq!(ring_distance(tail, base), len);
+                assert!(ring_slot(tail, cap) < cap as usize);
+            }
+        }
+    }
+
+    let mut alloc = AllocBudget::unlimited();
+    let layout = RingPageLayout {
+        page_size: 4096,
+        kernel_header_pfn: 0x10,
+        cqe_ring_pfn: 0x11,
+        user_index_pfn: 0x20,
+        sqe_ring_pfn: 0x21,
+    };
+    let lbl = LabelSet::new(1, 8, 0, 1);
+
+    // Linked chain failure cascade: pre-cancel entry 0 of 2-op LINK chain -> BOTH receive Cancelled,
+    // NEITHER is dispatched!
+    let mut ring = CompletionRing::try_new(layout, 4, 4, 3, 1, 1, u32::MAX - 1, &mut alloc).unwrap();
+    let s0 = ring.user_publish_sqe(Sqe::nop(1, SQE_FLAG_LINK)).unwrap();
+    let _s1 = ring.user_publish_sqe(Sqe::nop(2, 0)).unwrap();
+    assert_eq!(ring.cancel_position(3, s0, 0, &mut alloc), Ok(true));
+    let out = ring
+        .ring_enter(1, 1, 1, Rights::READ, lbl, 0, &mut alloc)
+        .unwrap();
+    assert_eq!(out.admitted, 2);
+    assert_eq!(out.pre_cancelled, 1);
+    assert!(!ring.op_dispatched(OpId(0)).unwrap());
+    assert!(!ring.op_dispatched(OpId(1)).unwrap());
+    assert_eq!(ring.unread_cqes(), 2);
+    assert_eq!(ring.peek_unread_cqe(0).unwrap().status, CqeStatus::Cancelled);
+    assert_eq!(ring.peek_unread_cqe(1).unwrap().status, CqeStatus::Cancelled);
+    // Corrupt proposed sq_tail beyond capacity refused!
+    ring.user_index.sq_tail.value = ring.header().sq_head.wrapping_add(9);
+    assert_eq!(
+        ring.ring_enter(1, 1, 1, Rights::READ, lbl, 0, &mut alloc),
+        Err(RingError::CorruptProposedSqTail)
+    );
+    // Address-space incarnation mismatch refused!
+    ring.user_index.sq_tail.value = ring.header().sq_head;
+    assert_eq!(
+        ring.ring_enter(99, 1, 1, Rights::READ, lbl, 0, &mut alloc),
+        Err(RingError::AddressSpaceIncarnationMismatch)
+    );
+    // Multishot ADD_CREDITS live op succeeds; zero credits fails!
+    let _ = ring
+        .user_publish_sqe(Sqe {
+            user_data: 50,
+            flags: 0,
+            op: SqeOp::TimerMultishot {
+                interval_ns: 5,
+                initial_credits: 1,
+            },
+            explicit_cx: None,
+        })
+        .unwrap();
+    ring.user_index.cq_head.value = ring.header().cq_tail;
+    ring.ring_enter(1, 1, 1, Rights::READ, lbl, 0, &mut alloc)
+        .unwrap();
+    let op_gen = ring.op_generation(OpId(2)).unwrap();
+    assert_eq!(ring.add_credits(OpId(2), op_gen, 0), Err(RingError::InvalidCredits));
+    assert_eq!(ring.add_credits(OpId(2), op_gen, 2), Ok(3));
+    assert_eq!(ring.op_credits_remaining(OpId(2)), Ok(3));
+    ring.close_and_drain(0, &mut alloc).unwrap();
+    ring.verify_invariants(true).unwrap();
 }

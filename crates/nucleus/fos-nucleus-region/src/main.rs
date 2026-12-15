@@ -15,6 +15,10 @@ use fos_nucleus_region::cx::{
     CxError, CxManager, CxWire, DEADLINE_NEVER, DeriveRequest, EffectMask, EnforcementMode,
     LabelSet, PrincipalKind, PrincipalRef, reference_derive_limits,
 };
+use fos_nucleus_region::ring::{
+    CompletionRing, CqeStatus, DelegatedCxSlot, OpId, PollingBinding, RegBufState, RingError,
+    RingPageLayout, SQE_FLAG_EXPLICIT_CX, SQE_FLAG_LINK, Sqe, SqeOp, ring_distance, ring_slot,
+};
 use fos_nucleus_region::{
     Budget, CancelKind, CleanupState, ObligationDecision, Payer, ROOT_REGION, RegionError,
     RegionOp, RegionOutcome, RegionReply, RegionRuntime, SUPPORTED_PAGE_SIZES, Traffic,
@@ -1297,6 +1301,625 @@ fn cmd_nuc07(case_id: &str) -> Result<(), String> {
     }
 }
 
+fn default_ring_layout(page_size: u32) -> RingPageLayout {
+    RingPageLayout {
+        page_size,
+        kernel_header_pfn: 0x100,
+        cqe_ring_pfn: 0x101,
+        user_index_pfn: 0x200,
+        sqe_ring_pfn: 0x201,
+    }
+}
+
+fn cmd_nuc08(case_id: &str) -> Result<(), String> {
+    let mut alloc = AllocBudget::unlimited();
+    let lbl = LabelSet::new(1, 8, 0, 1);
+    match case_id {
+        "fos-3f4p-corrupt-proposed-head-and-page-separation" => {
+            // Overlapping writable & authoritative pages MUST be rejected at construction!
+            let bad_layout = RingPageLayout {
+                page_size: 4096,
+                kernel_header_pfn: 0x100,
+                cqe_ring_pfn: 0x101,
+                user_index_pfn: 0x101, // aliases CQE page!
+                sqe_ring_pfn: 0x201,
+            };
+            if CompletionRing::try_new(bad_layout, 8, 8, 1, 10, 1, 0, &mut alloc).is_ok() {
+                return Err("overlapping authoritative/user page was not rejected".into());
+            }
+
+            // Initialize near u32::MAX to also prove wraparound modular index safety!
+            let base = u32::MAX - 2;
+            let mut ring = CompletionRing::try_new(
+                default_ring_layout(16384),
+                8,
+                8,
+                1,
+                10,
+                1,
+                base,
+                &mut alloc,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+
+            // Writable registered buffer aliasing kernel header/CQE page MUST be rejected!
+            if ring.register_buffer(0x100, 4096, true, &mut alloc)
+                != Err(RingError::WritableAliasToAuthoritativePage)
+                || ring.transfer_ring() != Err(RingError::RingNonTransferable)
+            {
+                return Err("writable alias or transfer guard failed".into());
+            }
+
+            // Publish 3 NOPs across u32::MAX wraparound!
+            let _ = ring.user_publish_sqe(Sqe::nop(11, 0)).map_err(|e| format!("{e:?}"))?;
+            let _ = ring.user_publish_sqe(Sqe::nop(22, 0)).map_err(|e| format!("{e:?}"))?;
+            let _ = ring.user_publish_sqe(Sqe::nop(33, 0)).map_err(|e| format!("{e:?}"))?;
+            let enter = ring
+                .ring_enter(10, 1, 1, Rights::READ.union(Rights::WRITE), lbl, 0, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if enter.admitted != 3 || ring.unread_cqes() != 3 || ring.free_cqe_slots() != 5 {
+                return Err(format!("unexpected enter state: {enter:?}"));
+            }
+
+            // Corrupt proposed `cq_head` BEYOND `cq_tail`!
+            let free_before = ring.free_cqe_slots();
+            let khead_before = ring.kernel_cq_head();
+            ring.user_index.cq_head.value = ring.header().cq_tail.wrapping_add(2);
+            let corrupt_res = ring.reconcile_user_cq_head();
+            if corrupt_res != Err(RingError::CorruptProposedCqHead)
+                || ring.kernel_cq_head() != khead_before
+                || ring.free_cqe_slots() != free_before
+                || ring.unread_cqes() != 3
+                || ring.peek_unread_cqe(0).map(|c| c.user_data) != Some(11)
+                || ring.peek_unread_cqe(2).map(|c| c.user_data) != Some(33)
+            {
+                return Err(format!("corrupt cq_head inflated capacity or lost CQEs: {corrupt_res:?}"));
+            }
+
+            // Restore valid advance of 2 -> consumes 2 CQEs cleanly across u32 wrap!
+            ring.user_index.cq_head.value = khead_before.wrapping_add(2);
+            let adv = ring.reconcile_user_cq_head().map_err(|e| format!("{e:?}"))?;
+            if adv != 2 || ring.unread_cqes() != 1 || ring.peek_unread_cqe(0).map(|c| c.user_data) != Some(33) {
+                return Err("valid cq_head advance failed across wrap".into());
+            }
+            ring.verify_invariants(true).map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-3f4p\",\"case\":\"{case_id}\",\"corrupt_head_rejected\":true,\"capacity_preserved\":true,\"wrap_base\":{base}}}"
+            );
+            Ok(())
+        }
+        "fos-ks0q-wrapped-link-chain-ring-full-no-prefix" => {
+            // SQ cap=4, CQ cap=4, start at seq=3 so a 3-op LINK chain wraps slots 3 -> 0 -> 1!
+            let mut ring =
+                CompletionRing::try_new(default_ring_layout(4096), 4, 4, 1, 10, 1, 3, &mut alloc)
+                    .map_err(|e| format!("{e:?}"))?;
+            // Occupy 2 CQE slots with 2 unread NOPs so only 2 terminal CQE slots remain free!
+            let _ = ring.user_publish_sqe(Sqe::nop(1, 0)).map_err(|e| format!("{e:?}"))?;
+            let _ = ring.user_publish_sqe(Sqe::nop(2, 0)).map_err(|e| format!("{e:?}"))?;
+            ring.ring_enter(10, 1, 1, Rights::READ, lbl, 0, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if ring.free_cqe_slots() != 2 {
+                return Err(format!("expected 2 free CQE slots, got {}", ring.free_cqe_slots()));
+            }
+            // Now publish a 3-op wrapped LINK chain (needs 3 terminal slots, 1 missing!).
+            let head_before = ring.header().sq_head;
+            let hist_before = ring.cqe_history().len();
+            let _ = ring
+                .user_publish_sqe(Sqe::nop(100, SQE_FLAG_LINK))
+                .map_err(|e| format!("{e:?}"))?;
+            let _ = ring
+                .user_publish_sqe(Sqe::nop(101, SQE_FLAG_LINK))
+                .map_err(|e| format!("{e:?}"))?;
+            let _ = ring
+                .user_publish_sqe(Sqe::nop(102, 0))
+                .map_err(|e| format!("{e:?}"))?;
+
+            let res = ring.ring_enter(10, 1, 1, Rights::READ, lbl, 0, &mut alloc);
+            if res != Err(RingError::RingFull)
+                || ring.header().sq_head != head_before
+                || ring.cqe_history().len() != hist_before
+                || ring.reserved_terminal_cqes() != 0
+            {
+                return Err(format!(
+                    "expected atomic RingFull with zero prefix consumed: res={res:?}"
+                ));
+            }
+            // Advance user cq_head by 1 -> now 3 free CQE slots -> ENTIRE 3-op wrapped LINK chain succeeds!
+            ring.user_index.cq_head.value = ring.kernel_cq_head().wrapping_add(1);
+            let ok = ring
+                .ring_enter(10, 1, 1, Rights::READ, lbl, 0, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if ok.admitted != 3 || ok.stopped_by_ring_full {
+                return Err(format!("expected full 3-op wrapped chain commit: {ok:?}"));
+            }
+            // Verify zero RING_FULL CQEs anywhere & split-batch behavior!
+            ring.user_index.cq_head.value = ring.header().cq_tail;
+            ring.reconcile_user_cq_head().map_err(|e| format!("{e:?}"))?;
+            // Fill 1 unread CQE + leave 3 free; publish 1 standalone + 3-op LINK (total 4 > 3) -> split batch!
+            let _ = ring.user_publish_sqe(Sqe::nop(200, 0)).map_err(|e| format!("{e:?}"))?;
+            ring.ring_enter(10, 1, 1, Rights::READ, lbl, 0, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let _ = ring.user_publish_sqe(Sqe::nop(201, 0)).map_err(|e| format!("{e:?}"))?;
+            let _ = ring
+                .user_publish_sqe(Sqe::nop(202, SQE_FLAG_LINK))
+                .map_err(|e| format!("{e:?}"))?;
+            let _ = ring
+                .user_publish_sqe(Sqe::nop(203, SQE_FLAG_LINK))
+                .map_err(|e| format!("{e:?}"))?;
+            let _ = ring
+                .user_publish_sqe(Sqe::nop(204, 0))
+                .map_err(|e| format!("{e:?}"))?;
+            let split = ring
+                .ring_enter(10, 1, 1, Rights::READ, lbl, 0, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if split.admitted != 1 || !split.stopped_by_ring_full {
+                return Err(format!("expected split batch admitting 1 then stopping: {split:?}"));
+            }
+            ring.verify_invariants(true).map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-ks0q\",\"case\":\"{case_id}\",\"ring_full_no_prefix\":true,\"wrapped_chain_committed\":true,\"split_batch_ok\":true}}"
+            );
+            Ok(())
+        }
+        "fos-hfgw-pre-consumption-cancel-and-stale-gen-refusal" => {
+            let base = u32::MAX - 1;
+            let mut ring = CompletionRing::try_new(
+                default_ring_layout(4096),
+                8,
+                8,
+                7,
+                10,
+                1,
+                base,
+                &mut alloc,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            // Publish SQE 0 (long timer -> stalled earlier op) and SQE 1 (unconsumed target to cancel!)
+            // across u32 wrap!
+            let seq0 = ring
+                .user_publish_sqe(Sqe {
+                    user_data: 500,
+                    flags: 0,
+                    op: SqeOp::TimerOneShot { deadline_ns: 99_999 },
+                    explicit_cx: None,
+                })
+                .map_err(|e| format!("{e:?}"))?;
+            let seq1 = ring
+                .user_publish_sqe(Sqe {
+                    user_data: 501,
+                    flags: 0,
+                    op: SqeOp::WaitTimed {
+                        key: 42,
+                        deadline_ns: 99_999,
+                    },
+                    explicit_cx: None,
+                })
+                .map_err(|e| format!("{e:?}"))?;
+            // Poller park check MUST see pending submissions (returns false -> zero lost wakes)!
+            if ring.poller_try_park() {
+                return Err("poller parked with unconsumed submissions".into());
+            }
+            // Reject FUTURE unpublished sequence!
+            let future_seq = seq1.wrapping_add(1);
+            if ring.cancel_position(7, future_seq, 0, &mut alloc)
+                != Err(RingError::FutureSequenceRejected)
+            {
+                return Err("future sequence cancellation was not rejected".into());
+            }
+            // Pause immediately after publication: cancel unconsumed `seq1` BEFORE consumption!
+            let accepted = ring
+                .cancel_position(7, seq1, 0, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if !accepted {
+                return Err("pre-consumption cancel was not accepted".into());
+            }
+            // Now consume both SQEs: `seq0` dispatches & stalls; `seq1` dispatches NOTHING and emits 1 Cancelled CQE!
+            let out = ring
+                .ring_enter(10, 1, 1, Rights::READ, lbl, 1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let op0_dispatched = ring.op_dispatched(OpId(0)).map_err(|e| format!("{e:?}"))?;
+            let op1_dispatched = ring.op_dispatched(OpId(1)).map_err(|e| format!("{e:?}"))?;
+            let cqe1 = ring.peek_unread_cqe(0).ok_or("missing pre-cancel CQE")?;
+            if out.admitted != 2
+                || out.pre_cancelled != 1
+                || !op0_dispatched
+                || op1_dispatched
+                || cqe1.user_data != 501
+                || cqe1.status != CqeStatus::Cancelled
+            {
+                return Err(format!(
+                    "pre-consumption cancel mismatch: out={out:?} d0={op0_dispatched} d1={op1_dispatched} cqe={cqe1:?}"
+                ));
+            }
+            // Stalled earlier op `seq0` did NOT block `seq1`! Now close & recreate ring at gen=8:
+            // old ring_generation=7 MUST be rejected!
+            let _ = ring.close_and_drain(1, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            ring.verify_invariants(true).map_err(|e| format!("{e:?}"))?;
+            let mut ring2 = CompletionRing::try_new(
+                default_ring_layout(4096),
+                8,
+                8,
+                8,
+                10,
+                1,
+                seq0,
+                &mut alloc,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            if ring2.cancel_position(7, seq0, 0, &mut alloc) != Err(RingError::StaleRingGeneration)
+            {
+                return Err("stale ring generation cancel was not rejected".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-hfgw\",\"case\":\"{case_id}\",\"pre_cancelled\":1,\"dispatched_target\":false,\"future_rejected\":true,\"stale_gen_rejected\":true}}"
+            );
+            Ok(())
+        }
+        "fos-71r7-stale-buf-gen-and-retired-credits-fenced" => {
+            let mut ring =
+                CompletionRing::try_new(default_ring_layout(4096), 8, 8, 1, 10, 1, 0, &mut alloc)
+                    .map_err(|e| format!("{e:?}"))?;
+            let (buf_slot, old_gen) = ring
+                .register_buffer(0x400, 4096, true, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            // Submit a registered-buffer read + a multishot timer!
+            let _ = ring
+                .user_publish_sqe(Sqe {
+                    user_data: 700,
+                    flags: 0,
+                    op: SqeOp::ReadRegisteredBuf {
+                        buf_slot,
+                        buf_gen: old_gen,
+                    },
+                    explicit_cx: None,
+                })
+                .map_err(|e| format!("{e:?}"))?;
+            let _ = ring
+                .user_publish_sqe(Sqe {
+                    user_data: 701,
+                    flags: 0,
+                    op: SqeOp::TimerMultishot {
+                        interval_ns: 10,
+                        initial_credits: 1,
+                    },
+                    explicit_cx: None,
+                })
+                .map_err(|e| format!("{e:?}"))?;
+            ring.ring_enter(10, 1, 1, Rights::READ, lbl, 0, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+
+            // Deliver buffer to reader (bumps generation old_gen=1 -> new_gen=2!).
+            let reader_gen = ring
+                .deliver_buffer_to_reader(buf_slot)
+                .map_err(|e| format!("{e:?}"))?;
+            // Attempt to return buffer with OLD generation -> MUST fail WITHOUT freeing reader's buffer!
+            if ring.return_buffer_from_reader(buf_slot, old_gen)
+                != Err(RingError::StaleBufferGeneration)
+            {
+                return Err("stale buffer return was not rejected".into());
+            }
+            let slot_now = ring.buffer_slot(buf_slot).map_err(|e| format!("{e:?}"))?;
+            if slot_now.state != RegBufState::DeliveredToReader || slot_now.generation != reader_gen {
+                return Err("stale return corrupted reader's live buffer".into());
+            }
+            // Attempt to reuse delivered buffer in a new SQE -> MUST be refused!
+            let _ = ring
+                .user_publish_sqe(Sqe {
+                    user_data: 702,
+                    flags: 0,
+                    op: SqeOp::ReadRegisteredBuf {
+                        buf_slot,
+                        buf_gen: reader_gen,
+                    },
+                    explicit_cx: None,
+                })
+                .map_err(|e| format!("{e:?}"))?;
+            if ring.ring_enter(10, 1, 1, Rights::READ, lbl, 0, &mut alloc)
+                != Err(RingError::BufferInUseByReader)
+            {
+                return Err("reuse of delivered buffer was not rejected".into());
+            }
+
+            // Retire multishot op 1, then try ADD_CREDITS on the retired op -> MUST fail!
+            let op1_gen = ring.op_generation(OpId(1)).map_err(|e| format!("{e:?}"))?;
+            ring.complete_op(OpId(1), 0, CqeStatus::Cancelled, 0, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if ring.add_credits(OpId(1), op1_gen, 5) != Err(RingError::StaleOperation) {
+                return Err("add_credits on retired op was not rejected".into());
+            }
+            // Valid reader return frees buffer cleanly!
+            ring.return_buffer_from_reader(buf_slot, reader_gen)
+                .map_err(|e| format!("{e:?}"))?;
+            ring.complete_op(OpId(0), 0, CqeStatus::Ok, 4096, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            ring.verify_invariants(true).map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-71r7\",\"case\":\"{case_id}\",\"stale_buf_rejected\":true,\"reader_preserved\":true,\"retired_credits_rejected\":true}}"
+            );
+            Ok(())
+        }
+        "fos-r83j-revoked-delegation-and-mismatched-upgrade-nonce" => {
+            let mut ring =
+                CompletionRing::try_new(default_ring_layout(4096), 8, 8, 1, 10, 1, 0, &mut alloc)
+                    .map_err(|e| format!("{e:?}"))?;
+            // Polling on non-private multi-client heap MUST fail!
+            let bad_poll = PollingBinding {
+                binding_gen: 1,
+                activation_gen: 1,
+                region: 2,
+                max_rights: Rights::READ.union(Rights::WRITE),
+                label_floor: lbl,
+                private_pages_only: false,
+                revoked: false,
+            };
+            if ring.enable_kernel_polling(bad_poll) != Err(RingError::PollingRequiresPrivatePages) {
+                return Err("polling on non-private pages was not rejected".into());
+            }
+            let good_poll = PollingBinding {
+                private_pages_only: true,
+                ..bad_poll
+            };
+            ring.enable_kernel_polling(good_poll)
+                .map_err(|e| format!("{e:?}"))?;
+
+            // Register 2 delegated Cx slots; revoke slot 0!
+            let slot_revoked = ring
+                .register_delegated_slot(
+                    DelegatedCxSlot {
+                        channel_gen: 5,
+                        slot_gen: 1,
+                        region: 42,
+                        rights: Rights::READ,
+                        label: lbl,
+                        revoked: false,
+                    },
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let slot_live = ring
+                .register_delegated_slot(
+                    DelegatedCxSlot {
+                        channel_gen: 5,
+                        slot_gen: 1,
+                        region: 77,
+                        rights: Rights::READ,
+                        label: lbl,
+                        revoked: false,
+                    },
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            ring.revoke_delegated_slot(slot_revoked.slot_index)
+                .map_err(|e| format!("{e:?}"))?;
+
+            // Submit entry naming revoked delegation slot -> MUST refuse without borrowing poller rights!
+            let _ = ring
+                .user_publish_sqe(Sqe {
+                    user_data: 800,
+                    flags: SQE_FLAG_EXPLICIT_CX,
+                    op: SqeOp::ChannelSend {
+                        required_rights: Rights::READ,
+                    },
+                    explicit_cx: Some(slot_revoked),
+                })
+                .map_err(|e| format!("{e:?}"))?;
+            if ring.poller_consume(2, &mut alloc) != Err(RingError::RevokedDelegationSlot) {
+                return Err("revoked delegation slot was not rejected by poller".into());
+            }
+
+            // Prove slot delegation on entry 0 NEVER leaks onto entry 1 in the same batch!
+            let mut ring_batch =
+                CompletionRing::try_new(default_ring_layout(4096), 8, 8, 2, 10, 1, 0, &mut alloc)
+                    .map_err(|e| format!("{e:?}"))?;
+            ring_batch
+                .enable_kernel_polling(good_poll)
+                .map_err(|e| format!("{e:?}"))?;
+            let live_ref = ring_batch
+                .register_delegated_slot(
+                    DelegatedCxSlot {
+                        channel_gen: 5,
+                        slot_gen: 1,
+                        region: 77,
+                        rights: Rights::READ,
+                        label: lbl,
+                        revoked: false,
+                    },
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let _ = slot_live;
+            let _ = ring_batch
+                .user_publish_sqe(Sqe {
+                    user_data: 810,
+                    flags: SQE_FLAG_EXPLICIT_CX,
+                    op: SqeOp::Nop,
+                    explicit_cx: Some(live_ref),
+                })
+                .map_err(|e| format!("{e:?}"))?;
+            let _ = ring_batch
+                .user_publish_sqe(Sqe::nop(811, 0))
+                .map_err(|e| format!("{e:?}"))?;
+            ring_batch
+                .poller_consume(2, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if ring_batch.op_effective_region(OpId(0)).map_err(|e| format!("{e:?}"))? != 77
+                || ring_batch.op_effective_region(OpId(1)).map_err(|e| format!("{e:?}"))? != 2
+            {
+                return Err("delegated slot leaked across batch entries".into());
+            }
+
+            // DEC-53 shared ring upgrade: mismatched pairing nonce refuses upgrade without installing endpoints!
+            let req_a = SharedRingUpgradeRequest {
+                schema_hash: 0x1234,
+                max_messages: 32,
+                max_bytes: 4096,
+                pairing_nonce: 111,
+                mode: SharedRingMode::Ordinary,
+                peer_named_in_manifest: true,
+                admitted_explicit_multi_level: false,
+            };
+            let req_b_mismatch = SharedRingUpgradeRequest {
+                pairing_nonce: 222,
+                ..req_a
+            };
+            if ring.shared_ring_upgrade_step(req_a, lbl, lbl) != Ok(false)
+                || ring.shared_ring_upgrade_step(req_b_mismatch, lbl, lbl)
+                    != Err(RingError::UpgradeParameterMismatch)
+                || ring.shared_ring_installed()
+            {
+                return Err("mismatched pairing nonce installed shared ring".into());
+            }
+            ring_batch.verify_invariants(true).map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-r83j\",\"case\":\"{case_id}\",\"revoked_delegation_refused\":true,\"batch_isolation_ok\":true,\"mismatched_nonce_refused\":true}}"
+            );
+            Ok(())
+        }
+        "fos-mw0o-multishot-credit-exhaustion-saturation-cancel" => {
+            // CQ cap=8! Submit 1 multishot timer (initial_credits=3), fire all 3 progress CQEs on CPUs 0,1,2,
+            // stall owner (never advance cq_head!), saturate all remaining 4 ordinary CQE slots on CPU 3,
+            // then cancel the credit-exhausted timer -> MUST emit 1 terminal Cancelled CQE into its reserved slot!
+            let mut ring =
+                CompletionRing::try_new(default_ring_layout(4096), 8, 8, 1, 10, 1, 0, &mut alloc)
+                    .map_err(|e| format!("{e:?}"))?;
+            let _ = ring
+                .user_publish_sqe(Sqe {
+                    user_data: 900,
+                    flags: 0,
+                    op: SqeOp::TimerMultishot {
+                        interval_ns: 10,
+                        initial_credits: 3,
+                    },
+                    explicit_cx: None,
+                })
+                .map_err(|e| format!("{e:?}"))?;
+            ring.ring_enter(10, 1, 1, Rights::READ, lbl, 0, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+
+            // Fire all 3 credits across CPUs 0, 1, 2 -> 3 ordered progress CQEs!
+            let p1 = ring.emit_multishot_progress(OpId(0), 0, 10, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let p2 = ring.emit_multishot_progress(OpId(0), 1, 20, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let p3 = ring.emit_multishot_progress(OpId(0), 2, 30, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            // 4th progress MUST fail with NoCreditsRemaining!
+            if (p1, p2, p3) != (1, 2, 3)
+                || ring.emit_multishot_progress(OpId(0), 2, 40, &mut alloc)
+                    != Err(RingError::NoCreditsRemaining)
+            {
+                return Err("multishot credit exhaustion check failed".into());
+            }
+
+            // Owner is STALLED (cq_head unchanged!). 3 unread progress + 1 reserved terminal = 4 used -> 4 free!
+            // Fill ALL 4 remaining ordinary CQE slots with NOPs on CPU 3 -> 0 free slots left!
+            for i in 0..4u64 {
+                let _ = ring.user_publish_sqe(Sqe::nop(910 + i, 0)).map_err(|e| format!("{e:?}"))?;
+            }
+            ring.ring_enter(10, 1, 1, Rights::READ, lbl, 3, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if ring.free_cqe_slots() != 0 || ring.unread_cqes() != 7 || ring.reserved_terminal_cqes() != 1 {
+                return Err(format!(
+                    "ring not saturated as expected: free={} unread={} res={}",
+                    ring.free_cqe_slots(),
+                    ring.unread_cqes(),
+                    ring.reserved_terminal_cqes()
+                ));
+            }
+            // Extra ordinary SQE under saturation MUST return synchronous RingFull!
+            let _ = ring.user_publish_sqe(Sqe::nop(999, 0)).map_err(|e| format!("{e:?}"))?;
+            if ring.ring_enter(10, 1, 1, Rights::READ, lbl, 3, &mut alloc) != Err(RingError::RingFull)
+            {
+                return Err("expected synchronous RingFull under saturation".into());
+            }
+
+            // Now CANCEL the credit-exhausted multishot timer under 100% saturation!
+            // Reserved terminal CQE slot guarantees delivery BEFORE region close!
+            ring.complete_op(OpId(0), 3, CqeStatus::Cancelled, 0, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if ring.unread_cqes() != 8 || ring.reserved_terminal_cqes() != 0 {
+                return Err("terminal CQE was not delivered into reserved slot".into());
+            }
+            // Check exact progress order (1, 2, 3) followed by 1 terminal Cancelled CQE!
+            let op0_cqes: Vec<_> = ring
+                .cqe_history()
+                .iter()
+                .filter(|c| c.op_id == Some(OpId(0)))
+                .collect();
+            if op0_cqes.len() != 4
+                || !op0_cqes[0].is_progress()
+                || op0_cqes[0].progress_seq != 1
+                || !op0_cqes[1].is_progress()
+                || op0_cqes[1].progress_seq != 2
+                || !op0_cqes[2].is_progress()
+                || op0_cqes[2].progress_seq != 3
+                || !op0_cqes[3].is_terminal()
+                || op0_cqes[3].status != CqeStatus::Cancelled
+            {
+                return Err(format!("op0 CQE sequence wrong: {op0_cqes:?}"));
+            }
+            ring.verify_invariants(true).map_err(|e| format!("{e:?}"))?;
+
+            // Also test BOTH timer-before-commit AND commit-before-timer race orders (exact-once)!
+            let mut race_ring = CompletionRing::try_new(
+                default_ring_layout(4096),
+                4,
+                4,
+                2,
+                10,
+                1,
+                u32::MAX - 1,
+                &mut alloc,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            let _ = race_ring
+                .user_publish_sqe(Sqe {
+                    user_data: 1,
+                    flags: 0,
+                    op: SqeOp::WaitTimed {
+                        key: 1,
+                        deadline_ns: 50,
+                    },
+                    explicit_cx: None,
+                })
+                .map_err(|e| format!("{e:?}"))?;
+            let _ = race_ring
+                .user_publish_sqe(Sqe {
+                    user_data: 2,
+                    flags: 0,
+                    op: SqeOp::WaitTimed {
+                        key: 2,
+                        deadline_ns: 50,
+                    },
+                    explicit_cx: None,
+                })
+                .map_err(|e| format!("{e:?}"))?;
+            race_ring
+                .ring_enter(10, 1, 1, Rights::READ, lbl, 0, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            // Order 1: commit wins before timer -> advance_clock must NOT emit second terminal!
+            race_ring
+                .complete_op(OpId(0), 0, CqeStatus::Ok, 1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            // Order 2: timer wins before commit -> late complete_op returns AlreadyCompleted!
+            let expired = race_ring
+                .advance_clock(50, 1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if expired != 1
+                || race_ring.complete_op(OpId(1), 0, CqeStatus::Ok, 2, &mut alloc)
+                    != Err(RingError::AlreadyCompleted)
+                || ring_distance(0, u32::MAX) != 1
+                || ring_slot(u32::MAX, 4) != 3
+            {
+                return Err("timer/commit race violated exact-once terminal".into());
+            }
+            race_ring.verify_invariants(true).map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-mw0o\",\"case\":\"{case_id}\",\"progress_emitted\":3,\"terminal_under_saturation\":true,\"both_timer_commit_orders_ok\":true}}"
+            );
+            Ok(())
+        }
+        other => Err(format!("unknown nuc08 case `{other}`")),
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     let res = match args.get(1).map(String::as_str) {
@@ -1311,7 +1934,11 @@ fn main() -> ExitCode {
             Some(c) => cmd_nuc07(c),
             None => Err("usage: fos-nucleus-region nuc07 <case>".into()),
         },
-        _ => Err("usage: fos-nucleus-region <hand-worked|scenario|permit-matrix|nuc13|nuc07>".into()),
+        Some("nuc08") => match args.get(2).map(String::as_str) {
+            Some(c) => cmd_nuc08(c),
+            None => Err("usage: fos-nucleus-region nuc08 <case>".into()),
+        },
+        _ => Err("usage: fos-nucleus-region <hand-worked|scenario|permit-matrix|nuc13|nuc07|nuc08>".into()),
     };
     match res {
         Ok(()) => ExitCode::SUCCESS,

@@ -12,6 +12,7 @@ extern crate alloc;
 
 pub mod channel;
 pub mod cx;
+pub mod ring;
 
 use fos_frame_sync::{AllocBudget, CpuLockState, LockClass, NoopYield, SyncError};
 use fos_nucleus_collections::{CollectionError, FallibleVec};
