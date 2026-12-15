@@ -480,4 +480,94 @@ fn nuc02_e2e_harness_passes_controls() {
         String::from_utf8_lossy(&out_net03.stdout),
         String::from_utf8_lossy(&out_net03.stderr),
     );
+
+    // Invoke `STO.04 G1` (`fos-23an`) integrated E2E harness against compiled `fos-nucleus-region`.
+    let out_sto04 = std::process::Command::new("python3")
+        .args(["-IB", "scripts/test_sto04_e2e.py", "--bin"])
+        .arg(bin)
+        .current_dir(&root_dir)
+        .output()
+        .expect("run scripts/test_sto04_e2e.py");
+    assert!(
+        out_sto04.status.success(),
+        "scripts/test_sto04_e2e.py failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+        out_sto04.status.code(),
+        String::from_utf8_lossy(&out_sto04.stdout),
+        String::from_utf8_lossy(&out_sto04.stderr),
+    );
+
+    // Invoke `STO.06 G1` (`fos-1jp4`) integrated E2E harness against compiled `fos-nucleus-region`.
+    let out_sto06 = std::process::Command::new("python3")
+        .args(["-IB", "scripts/test_sto06_e2e.py", "--bin"])
+        .arg(bin)
+        .current_dir(&root_dir)
+        .output()
+        .expect("run scripts/test_sto06_e2e.py");
+    assert!(
+        out_sto06.status.success(),
+        "scripts/test_sto06_e2e.py failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+        out_sto06.status.code(),
+        String::from_utf8_lossy(&out_sto06.stdout),
+        String::from_utf8_lossy(&out_sto06.stderr),
+    );
+
+    // Invoke `DRV.01 G1` (`fos-p8wd`) integrated E2E harness against compiled `fos-nucleus-region`.
+    let out_drv01 = std::process::Command::new("python3")
+        .args(["-IB", "scripts/test_drv01_e2e.py", "--bin"])
+        .arg(bin)
+        .current_dir(&root_dir)
+        .output()
+        .expect("run scripts/test_drv01_e2e.py");
+    assert!(
+        out_drv01.status.success(),
+        "scripts/test_drv01_e2e.py failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+        out_drv01.status.code(),
+        String::from_utf8_lossy(&out_drv01.stdout),
+        String::from_utf8_lossy(&out_drv01.stderr),
+    );
+
+    // Invoke `STA.03 G1` (`fos-fmnk`) integrated E2E harness against compiled `fos-nucleus-region`.
+    let out_sta03 = std::process::Command::new("python3")
+        .args(["-IB", "scripts/test_sta03_e2e.py", "--bin"])
+        .arg(bin)
+        .current_dir(&root_dir)
+        .output()
+        .expect("run scripts/test_sta03_e2e.py");
+    assert!(
+        out_sta03.status.success(),
+        "scripts/test_sta03_e2e.py failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+        out_sta03.status.code(),
+        String::from_utf8_lossy(&out_sta03.stdout),
+        String::from_utf8_lossy(&out_sta03.stderr),
+    );
+
+    // Invoke `AGT.04 G1` (`fos-h1h`) integrated E2E harness against compiled `fos-nucleus-region`.
+    let out_agt04 = std::process::Command::new("python3")
+        .args(["-IB", "scripts/test_agt04_e2e.py", "--bin"])
+        .arg(bin)
+        .current_dir(&root_dir)
+        .output()
+        .expect("run scripts/test_agt04_e2e.py");
+    assert!(
+        out_agt04.status.success(),
+        "scripts/test_agt04_e2e.py failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+        out_agt04.status.code(),
+        String::from_utf8_lossy(&out_agt04.stdout),
+        String::from_utf8_lossy(&out_agt04.stderr),
+    );
+
+    // Invoke `AGT.06 G1` (`fos-808v`) integrated E2E harness against compiled `fos-nucleus-region`.
+    let out_agt06 = std::process::Command::new("python3")
+        .args(["-IB", "scripts/test_agt06_e2e.py", "--bin"])
+        .arg(bin)
+        .current_dir(&root_dir)
+        .output()
+        .expect("run scripts/test_agt06_e2e.py");
+    assert!(
+        out_agt06.status.success(),
+        "scripts/test_agt06_e2e.py failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+        out_agt06.status.code(),
+        String::from_utf8_lossy(&out_agt06.stdout),
+        String::from_utf8_lossy(&out_agt06.stderr),
+    );
 }

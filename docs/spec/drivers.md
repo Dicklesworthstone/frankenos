@@ -1,0 +1,64 @@
+# Driver framework, device capabilities, and typestate sessions
+
+## Scope
+
+This specification covers work item `DRV.01`, design decision `DEC-12`, and first gate `G1` under [the plan](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md) (§11.1, §11.11).
+
+* **Principal:** Device manager `devd`, Nucleus device-grant and isolation-group arbiter, and safe-Rust driver hosts built on `fos-drv-kit` over `fos-sys-mem`.
+* **Supported increment:** Compile-time typestate driver sessions (`Discovered -> Bound -> Configured -> Running -> Quiescing -> Released`, with `Faulted` reachable from any state), transitive isolation and reset-group admission, host-granule (4 KiB / 16 KiB) subpage protection with typed width-checked mediated doorbell access, owner-held DMA slots with non-coherent bidirectional cache synchronization (`sync_for_device`, `sync_for_cpu`), sequenced interrupt arming with poll recheck (`interrupt_arm`), quarantine retirement gated on trusted kernel reset proofs, and `devd` restart-intensity limits.
+* **Exclusions:** Hardware IOMMU page-table programming (`FRM.09`, G3), PCI hot-plug, and concrete virtio/NVMe protocol state machines (`DRV.02`, `DRV.05`).
+
+## Objects and transitions
+
+* **`DriverSession<S>` (typestate):** Consumes previous state by value so issuing I/O on an unconfigured device does not compile.
+  * `Discovered -> Bound -> Configured -> Running -> Quiescing -> Released`.
+  * Any state `-> Faulted` on untrusted device anomaly, region close, or restart exhaustion.
+  * Unmatched devices remain `Unclaimed` with `bus_mastering = false` and an empty default-blocking domain.
+* **`IsolationGroup` (topology-bound admission):** Transitive closure of PCI/platform functions linked by shared requester ID, ACS/peer routing, interrupt routing, or sibling reset scope at `topology_gen`.
+  * Single-function grant inside a multi-function inseparable group is refused (`InseparableIsolationGroup`); either the whole group is assigned to one authorized domain or admission fails closed.
+  * Topology change advances `topology_gen`, fences active grants, and requires drain and requalification.
+* **`RegisterGrant` & `MediatedDoorbell`:**
+  * Direct MMIO mapping excludes whole host granules (`4096` or `16384` bytes) overlapping MSI-X tables, PBA, or protected registers (`SubpageProtectedAlias`).
+  * When a doorbell shares a granule with protected registers, direct mapping is refused and only typed, width-checked, alignment-checked mediated accesses to whitelisted doorbell offsets are permitted.
+* **`DmaSlot` & `NonCoherentMem`:**
+  * Exclusive `SlotOwner`: `Allocator`, `Driver`, `Device(DmaDir)`, `Quarantined { epoch }`.
+  * Models distinct `cpu_cache` and `main_ram` bytes per cache line, refusing independent writers on the same cache line.
+  * `sync_for_device`: flushes `cpu_cache -> main_ram` and transfers ownership `Driver -> Device(ToDevice)`.
+  * `sync_for_cpu`: invalidates `cpu_cache <- main_ram` and transfers ownership `Device(FromDevice) -> Driver`.
+* **`SequencedIrq`:** Per-epoch nonwrapping `irq_seq`, hardware masked on delivery, coalesced into a Port cursor retaining unread edges across overflow. `interrupt_arm(expected_seq)` atomically compares `expected_seq == irq_seq` and unmasks; mismatch returns `IrqArmBusy { current_seq }` while remaining masked for re-drain.
+* **`Quarantine` & `RetirementProof`:** Driver loss revokes registers, masks interrupts, and moves active DMA slots to `Quarantined { epoch }`. Buffers stay pinned and routing stays fenced until trusted kernel reset (clear bus mastering, drain pending transactions, complete ATC invalidation, verify reset status, invalidate IOTLB, rebuild interrupt remapping) produces a `RetirementProof` for that epoch.
+
+## Invariants
+
+* **`FOS-INV-24` (G1 with guard/model; G3 with IOMMU):** A driver performs DMA only on granted slots, raises only granted interrupts, and touches only granted registers. Grants and resets cover the qualified isolation and reset group at the current `topology_gen`. Buffer reuse and restored routing require kernel-proven retirement of all writes, translations, and persistent references. Enforced by `DriverFramework` and checked by `verify_invariants`.
+* **`FOS-INV-02` / `FOS-INV-09` (G1):** Zero ambient device access; unmatched devices have bus mastering disabled; double-run determinism holds across `Simulated` lab runs.
+
+## Failures
+
+* **Partial group grant (`InseparableIsolationGroup`):** Requesting one function of a group sharing peer routing, requester ID, or reset scope fails closed without expanding authority.
+* **Subpage alias or invalid register access (`SubpageProtectedAlias` / `ProtectedRegisterTrapped` / `InvalidAccessWidth`):** Direct mapping across a protected granule or mediated writes to protected/unknown/misaligned offsets trap and fail closed.
+* **Non-coherent ownership violation (`SlotOwnershipViolation` / `CacheLineSharedViolation`):** CPU access while device owns a slot, reading device output without `sync_for_cpu`, or sharing one cache line across independent writers fails closed.
+* **Stale interrupt arm (`IrqArmBusy`):** Delivering an IRQ between poll/recheck and `interrupt_arm` rejects the stale arm without unmasking or stranding the edge.
+* **Premature retirement (`RetirementNotProven` / `UntrustedResetAck`):** Releasing quarantined slots, restoring routing, or launching a replacement driver before a kernel `RetirementProof` fails closed; exceeding restart intensity leaves the device reset and `Faulted`.
+
+## Nerve interface
+
+* **Caller:** `devd` supervisor (holding the device-root capability from `init`) and supervised driver hosts under `Cx`.
+* **Rights:** `DEVICE_ROOT` for grant minting and trusted reset; scoped per-device grant capabilities (`MMIO`, `DMA`, `IRQ`, `CLASS_SERVE`).
+* **Effects:** R0 (`device list`, topology query), R1 (`bind`, `sync_for_device`, `sync_for_cpu`, `interrupt_arm`), R2/R3 (`reset_and_retire`, `quarantine_fault`).
+* **Evidence:** Structured per-case records logging `topology_gen`, `device_epoch`, `group_id`, `granule_bytes`, `slot_id`, `dma_dir`, `irq_seq`, `drain_state`, `retirement_proven`, and restart counts without leaking untrusted payloads.
+
+## Lab scenarios
+
+Executed via `fos-nucleus-region drv01` and orchestrated by `scripts/test_drv01_e2e.py` (`Simulated` embedding):
+
+* **`fos-1xv3`:** Refuse granting one function of a group sharing reset or peer routing; admit an isolated function or full group to one authorized domain; fence on topology change.
+* **`fos-xkel`:** Trap a doorbell beside a protected MSI-X register on a 16 KiB granule, refuse direct MMIO mapping, allow typed width-checked mediated doorbell writes, and trap protected/misaligned/crossing accesses.
+* **`fos-98e5`:** Verify both cache directions (`ToDevice` and `FromDevice`) with non-coherent data sentinels, prove missing sync observes stale RAM/cache, enforce exclusive ownership, and refuse shared cache-line writers.
+* **`fos-rpkd`:** Deliver an IRQ between unmask/poll and recheck; verify `interrupt_arm` rejects the stale sequence without stranding work, and confirm an unconditional-arm negative control strands the edge.
+* **`fos-zws7`:** Crash a running driver with active DMA, delay retirement (pending DMA + pending ATC + untrusted driver ack), verify quarantine refuses buffer reuse and routing restoration until trusted kernel reset produces a `RetirementProof`, then restore routing on `epoch + 1` and verify restart-intensity exhaustion faults cleanly.
+* **`fos-p8wd`:** Integrated E2E reconciliation joining all five unit rows, typestate lifecycle checks, `Unclaimed` bus-master-off verification, double-run determinism check, and clean-fixture replay.
+
+## Open questions
+
+* **Owner (`FRM.09`):** Hardware IOMMU domain binding and real ACPI DMAR RMRR / IVRS IVMD table parsing land at G3 (`FRM.09`); G1 defaults to the conservative isolation-group model and mediated virtqueue guard (`NUC.19`).

@@ -10,19 +10,25 @@
 
 extern crate alloc;
 
+pub mod atlas;
 pub mod block_ring;
 pub mod bootfs;
 pub mod channel;
 pub mod containment;
 pub mod cx;
+pub mod drv_framework;
 pub mod elf_loader;
 pub mod evidence;
 pub mod finalizer;
+pub mod fs_proto;
 pub mod gateway;
 pub mod graft_tier0;
 pub mod hybrid_rtm;
 pub mod init_supervisor;
 pub mod labels;
+pub mod mail_leases;
+pub mod mcp_gateway;
+pub mod memfs_pipe;
 pub mod net_proto;
 pub mod netd_shards;
 pub mod page_cache;
@@ -31,6 +37,7 @@ pub mod ring;
 pub mod socket_obj;
 pub mod vfs;
 pub mod virtio_pci;
+pub mod virtio_ring_io;
 pub mod virtqueue_guard;
 pub mod warden;
 pub mod witness;

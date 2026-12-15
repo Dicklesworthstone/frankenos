@@ -392,7 +392,7 @@ impl Dev {
 
 impl Regs for Dev {
     fn read(&mut self, pa: u64, width: Width) -> u32 {
-        if pa % width.bytes() != 0 {
+        if !pa.is_multiple_of(width.bytes()) {
             self.violation(format!("misaligned read at {pa:#x}"));
         }
         if (COMMON..COMMON + 0x38).contains(&pa) {
@@ -410,7 +410,7 @@ impl Regs for Dev {
     }
 
     fn write(&mut self, pa: u64, width: Width, value: u32) {
-        if pa % width.bytes() != 0 {
+        if !pa.is_multiple_of(width.bytes()) {
             self.violation(format!("misaligned write at {pa:#x}"));
         }
         if (COMMON..COMMON + 0x38).contains(&pa) {

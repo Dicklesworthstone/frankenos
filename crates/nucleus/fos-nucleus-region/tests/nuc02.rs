@@ -3082,9 +3082,15 @@ fn verify_rtm01_unit_suite() {
     assert!(!rt.worker(1, 1).unwrap().suspended_for_vfork);
     rt.verify_invariants().unwrap();
 
-    // NET.02 + NET.03 focused unit suites!
+    // NET.02 + NET.03 + STO.04 + STO.06 + DRV.01 focused unit suites!
     verify_net02_unit_suite();
     verify_net03_unit_suite();
+    verify_sto04_unit_suite();
+    verify_sto06_unit_suite();
+    verify_drv01_unit_suite();
+    verify_sta03_unit_suite();
+    verify_agt04_unit_suite();
+    verify_agt06_unit_suite();
 }
 
 fn verify_net02_unit_suite() {
@@ -3125,5 +3131,268 @@ fn verify_net03_unit_suite() {
         Err(SocketError::MissingSocketRight)
     );
     assert!(obs.packets().is_empty());
+    rt.verify_invariants().unwrap();
+}
+
+fn verify_sto04_unit_suite() {
+    use fos_nucleus_region::fs_proto::{FsProtoError, FsProtoMount, MutationKind, StagingRef};
+    let mut alloc = AllocBudget::unlimited();
+    let mut m = FsProtoMount::try_new(7, 4, &mut alloc).unwrap();
+    // Write-back ticket fencing across truncate + sticky error persistence (`FOS-INV-16/31`)!
+    m.register_node(42, 2, &mut alloc).unwrap();
+    let ep1 = m.stage_file_write(42).unwrap();
+    let t1 = m.issue_write_ticket(42, 0, 4096, &mut alloc).unwrap();
+    assert_eq!(ep1, 1);
+    // Truncate bumps node_gen -> old write-back ticket MUST be rejected as StaleWriteTicket!
+    let _ = m.truncate_node(42).unwrap();
+    assert_eq!(
+        m.complete_write_ticket(t1.ticket_id, None),
+        Err(FsProtoError::StaleWriteTicket)
+    );
+    assert!(m.node_state(42).unwrap().dirty);
+    // Fresh ticket hits I/O error -> sticky error stays until BOTH open holders observe it!
+    let t2 = m.issue_write_ticket(42, 0, 4096, &mut alloc).unwrap();
+    m.complete_write_ticket(t2.ticket_id, Some(5)).unwrap();
+    assert_eq!(m.node_state(42).unwrap().sticky_error, Some(5));
+    assert!(m.node_state(42).unwrap().dirty);
+    assert_eq!(m.consume_holder_sticky_error(42).unwrap(), Some(5));
+    assert_eq!(m.node_state(42).unwrap().sticky_error, Some(5));
+    assert_eq!(m.consume_holder_sticky_error(42).unwrap(), Some(5));
+    assert_eq!(m.node_state(42).unwrap().sticky_error, None);
+    // Atomic MetaBatch + fail-stop server kill revokes layouts and preserves committed verdicts!
+    m.grant_direct_layout().unwrap();
+    let sg = m.reserve_slot(0, 900, 0).unwrap();
+    let sref = StagingRef::freeze(
+        7,
+        1,
+        0,
+        sg,
+        900,
+        m.namespace_version(),
+        MutationKind::MetaBatchAtomic {
+            ops_count: 3,
+            root_hash: 0xBA7C,
+        },
+        0x7777,
+        0,
+        0xC900,
+    );
+    m.submit_prepared(sref).unwrap();
+    let (lsn, _) = m.commit_cas(0, sg, 900, 0x7777, &mut alloc).unwrap();
+    let sg2 = m.reserve_slot(1, 901, 0).unwrap();
+    let _ = sg2;
+    m.fail_stop_server();
+    assert!(m.server_fenced());
+    assert_eq!(m.direct_layouts_active(), 0);
+    assert_eq!(m.committed_lsn(), lsn);
+    m.verify_invariants().unwrap();
+}
+
+fn verify_sto06_unit_suite() {
+    use fos_nucleus_region::memfs_pipe::{MemfsError, MemfsRuntime, MountBacking, PseudoDeviceKind};
+    let mut alloc = AllocBudget::unlimited();
+    let mut rt = MemfsRuntime::new();
+    rt.create_mount(1, MountBacking::MemoryDev, &mut alloc)
+        .unwrap();
+    let null_t = rt
+        .register_pseudo_target(PseudoDeviceKind::Null, 0, &mut alloc)
+        .unwrap();
+    let zero_t = rt
+        .register_pseudo_target(PseudoDeviceKind::Zero, 0, &mut alloc)
+        .unwrap();
+    let full_t = rt
+        .register_pseudo_target(PseudoDeviceKind::Full, 0, &mut alloc)
+        .unwrap();
+    rt.mknod_device(1, 1, null_t, true, &mut alloc).unwrap();
+    rt.mknod_device(1, 2, zero_t, true, &mut alloc).unwrap();
+    rt.mknod_device(1, 3, full_t, true, &mut alloc).unwrap();
+    let hn = rt.open_device_node(1, 1, &mut alloc).unwrap();
+    let hz = rt.open_device_node(1, 2, &mut alloc).unwrap();
+    let hf = rt.open_device_node(1, 3, &mut alloc).unwrap();
+    let mut buf = [0xAA; 8];
+    assert_eq!(rt.device_read(hn, &mut buf).unwrap(), 0);
+    assert_eq!(rt.device_write(hn, b"discard").unwrap(), 7);
+    assert_eq!(rt.device_read(hz, &mut buf).unwrap(), 8);
+    assert_eq!(buf, [0u8; 8]);
+    assert_eq!(rt.device_write(hf, b"x"), Err(MemfsError::NoSpace));
+    rt.close_device_handle(hn).unwrap();
+    rt.close_device_handle(hz).unwrap();
+    rt.close_device_handle(hf).unwrap();
+    rt.verify_invariants().unwrap();
+}
+
+fn verify_drv01_unit_suite() {
+    use fos_nucleus_region::drv_framework::{DriverFramework, DrvError};
+    let mut alloc = AllocBudget::unlimited();
+    let mut fw = DriverFramework::new();
+    // Transitive 3-function chain: 1 shares reset with 2, 2 shares non-ACS peer with 3!
+    fw.discover_function(1, 1, 100, 1, true, 2, &mut alloc)
+        .unwrap();
+    fw.discover_function(2, 2, 100, 200, false, 2, &mut alloc)
+        .unwrap();
+    fw.discover_function(3, 3, 101, 200, false, 2, &mut alloc)
+        .unwrap();
+    let tg = fw.topology_gen();
+    assert_eq!(
+        fw.admit_isolation_group(&[1, 2], tg),
+        Err(DrvError::InseparableIsolationGroup)
+    );
+    let _ = fw.admit_isolation_group(&[1, 2, 3], tg).unwrap();
+    // Topology change fences all active grants & bumps topology_gen!
+    let tg2 = fw.on_topology_change();
+    assert_eq!(tg2, tg + 1);
+    assert_eq!(
+        fw.admit_isolation_group(&[1, 2, 3], tg),
+        Err(DrvError::TopologyStale)
+    );
+    fw.verify_invariants().unwrap();
+}
+
+fn verify_sta03_unit_suite() {
+    use fos_nucleus_region::atlas::{
+        AtlasError, AtlasLogRecord, AtlasRecordKind, AtlasReplica, CallerScope,
+        SUPPORTED_SCHEMA_VERSION, StatementKind,
+    };
+    let mut alloc = AllocBudget::unlimited();
+    let mut r = AtlasReplica::new();
+    // Optional telemetry with newer schema version skips cleanly & marks incomplete; as-of cut works!
+    let log = [
+        AtlasLogRecord {
+            seq: 1,
+            schema_ver: SUPPORTED_SCHEMA_VERSION,
+            kind: AtlasRecordKind::RowUpsert,
+            optional_hint: false,
+            row_id: 1,
+            zone_id: 1,
+            principal_id: 1,
+            label_level: 1,
+            join_key: 1,
+            value: 100,
+            poison_predicate: false,
+        },
+        AtlasLogRecord {
+            seq: 2,
+            schema_ver: 99,
+            kind: AtlasRecordKind::OptionalTelemetry,
+            optional_hint: true,
+            row_id: 0,
+            zone_id: 1,
+            principal_id: 1,
+            label_level: 1,
+            join_key: 0,
+            value: 0,
+            poison_predicate: false,
+        },
+        AtlasLogRecord {
+            seq: 3,
+            schema_ver: SUPPORTED_SCHEMA_VERSION,
+            kind: AtlasRecordKind::RowDelete,
+            optional_hint: false,
+            row_id: 1,
+            zone_id: 1,
+            principal_id: 1,
+            label_level: 1,
+            join_key: 1,
+            value: 0,
+            poison_predicate: false,
+        },
+    ];
+    r.apply_batch_with_cut(&log, None, &mut alloc).unwrap();
+    assert_eq!(r.meta_skips(), 1);
+    assert!(r.is_incomplete());
+    let scope = CallerScope {
+        allowed_zone: 1,
+        max_label: 1,
+        budget_rows: 10,
+    };
+    // As-of seq 1 sees row 1 (value 100); current seq 3 sees 0 live rows!
+    let q_hist = r
+        .execute_scoped_query(StatementKind::Select, scope, None, Some(1), &mut alloc)
+        .unwrap();
+    let q_now = r
+        .execute_scoped_query(StatementKind::Select, scope, None, None, &mut alloc)
+        .unwrap();
+    assert_eq!(q_hist.visible_count, 1);
+    assert_eq!(q_hist.value_sum, 100);
+    assert_eq!(q_now.visible_count, 0);
+    // Ahead-of-projector as-of cut fails closed with SequenceGap!
+    assert_eq!(
+        r.execute_scoped_query(StatementKind::Select, scope, None, Some(99), &mut alloc),
+        Err(AtlasError::SequenceGap)
+    );
+    r.verify_invariants().unwrap();
+}
+
+fn verify_agt04_unit_suite() {
+    use fos_nucleus_region::mcp_gateway::{
+        CAP_ATLAS_QUERY, GatewayError, McpCallRequest, McpGateway, McpResponse, NativeErrorCode,
+        ToolDef, ToolTier,
+    };
+    let mut alloc = AllocBudget::unlimited();
+    let mut gw = McpGateway::new();
+    gw.register_tool(
+        ToolDef {
+            tool_id: 1,
+            method_id: 10,
+            category_tag: 1,
+            required_cap: CAP_ATLAS_QUERY,
+            tier: ToolTier::Core,
+            requires_non_zero_arg: false,
+        },
+        &mut alloc,
+    )
+    .unwrap();
+    // Alias with mismatched required_cap MUST be rejected at registration!
+    assert_eq!(
+        gw.register_tool(
+            ToolDef {
+                tool_id: 2,
+                method_id: 10,
+                category_tag: 1,
+                required_cap: 0,
+                tier: ToolTier::CompatAlias {
+                    target_method_id: 10,
+                },
+                requires_non_zero_arg: false,
+            },
+            &mut alloc
+        ),
+        Err(GatewayError::InvalidConfig)
+    );
+    gw.open_session(1, 5, CAP_ATLAS_QUERY, &mut alloc).unwrap();
+    gw.close_session(1).unwrap();
+    assert!(matches!(
+        gw.invoke_mcp(
+            1,
+            McpCallRequest {
+                framing_valid: true,
+                params_well_typed: true,
+                tool_id: 1,
+                arg_value: 1,
+            }
+        ),
+        McpResponse::ToolResult { is_error: true, envelope }
+        if !envelope.ok && envelope.error_code == NativeErrorCode::SessionClosed
+    ));
+    gw.verify_invariants().unwrap();
+}
+
+fn verify_agt06_unit_suite() {
+    use fos_nucleus_region::mail_leases::{
+        ContactPolicy, MailLeaseError, MailLeaseRuntime, MediationLevel,
+    };
+    let mut alloc = AllocBudget::unlimited();
+    let mut rt = MailLeaseRuntime::new(MediationLevel::CooperativeGate);
+    assert_eq!(rt.mediation(), MediationLevel::CooperativeGate);
+    rt.register_mailbox(1, 1, ContactPolicy::Open, &mut alloc)
+        .unwrap();
+    rt.register_mailbox(2, 1, ContactPolicy::ContactsOnly, &mut alloc)
+        .unwrap();
+    assert_eq!(
+        rt.send_mail(1, 1, 2, 1, 0, 0x1, &mut alloc),
+        Err(MailLeaseError::ContactBlocked)
+    );
+    rt.add_contact(2, 1, &mut alloc).unwrap();
+    assert_eq!(rt.send_mail(1, 1, 2, 1, 0, 0x1, &mut alloc), Ok(1));
     rt.verify_invariants().unwrap();
 }

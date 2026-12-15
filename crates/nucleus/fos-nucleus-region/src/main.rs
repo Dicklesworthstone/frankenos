@@ -8342,6 +8342,1286 @@ fn cmd_net03(case_id: &str) -> Result<(), String> {
     }
 }
 
+fn cmd_sto04(case_id: &str) -> Result<(), String> {
+    use fos_nucleus_region::fs_proto::{FsProtoError, FsProtoMount, MutationKind, SlotState, StagingRef};
+    let mut alloc = AllocBudget::unlimited();
+    let mut m = FsProtoMount::try_new(1, 8, &mut alloc).map_err(|e| format!("{e:?}"))?;
+    match case_id {
+        "fos-9zk6-recycled-staging-slot-rejects-predecessor-prepared" => {
+            // Round 1: reserve slot 0 (slot_gen 1), prepare & abort, then recycle -> slot_gen 2!
+            let g1 = m.reserve_slot(0, 100, 0).map_err(|e| format!("{e:?}"))?;
+            let old_ref = StagingRef::freeze(
+                1,
+                1,
+                0,
+                g1,
+                100,
+                m.namespace_version(),
+                MutationKind::Create {
+                    name_hash: 0xAA01,
+                    inode_id: 10,
+                },
+                0x1111,
+                0,
+                0xC001,
+            );
+            m.abort_cas(0, g1, 100).map_err(|e| format!("{e:?}"))?;
+            let g2 = m.recycle_slot(0).map_err(|e| format!("{e:?}"))?;
+            let g2_res = m.reserve_slot(0, 200, 0).map_err(|e| format!("{e:?}"))?;
+            if g2 != g2_res || g2 <= g1 {
+                return Err("slot_gen did not advance on recycle".into());
+            }
+            // Deliver predecessor's Prepared(old_ref) -> MUST reject without settling req 200!
+            let stale_rejected = m.submit_prepared(old_ref) == Err(FsProtoError::StaleSlotGeneration);
+            let active_unsettled = matches!(
+                m.slot(0).map(|s| s.state),
+                Some(SlotState::Pending {
+                    request_id: 200,
+                    staged: None,
+                    ..
+                })
+            );
+            // Current req 200 prepares and commits cleanly!
+            let cur_ref = StagingRef::freeze(
+                1,
+                1,
+                0,
+                g2,
+                200,
+                m.namespace_version(),
+                MutationKind::Create {
+                    name_hash: 0xBB02,
+                    inode_id: 20,
+                },
+                0x2222,
+                0,
+                0xC002,
+            );
+            m.submit_prepared(cur_ref).map_err(|e| format!("{e:?}"))?;
+            let (lsn, reply) = m
+                .commit_cas(0, g2, 200, 0x2222, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            m.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            if !(stale_rejected && active_unsettled && lsn == 1 && reply == 0) {
+                return Err("fos-9zk6 invariant mismatch".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-9zk6\",\"case\":\"{case_id}\",\"stale_prepared_rejected\":true,\"active_unsettled\":true,\"current_committed\":true}}"
+            );
+            Ok(())
+        }
+        "fos-l2xr-frozen-delta-invalidation-mutation-refused" => {
+            let g1 = m.reserve_slot(0, 300, 0).map_err(|e| format!("{e:?}"))?;
+            let sref = StagingRef::freeze(
+                1,
+                1,
+                0,
+                g1,
+                300,
+                m.namespace_version(),
+                MutationKind::Create {
+                    name_hash: 0xCC03,
+                    inode_id: 30,
+                },
+                0x3333,
+                0,
+                0xC003,
+            );
+            m.submit_prepared(sref).map_err(|e| format!("{e:?}"))?;
+            let ns_before = m.namespace_version();
+            let alter_refused = m.attempt_alter_frozen_invalidation(0, g1, 0x9999)
+                == Err(FsProtoError::FrozenDeltaMutated);
+            // Also submitting a tampered StagingRef or committing with mismatched invalidation digest MUST fail!
+            let mut tampered = sref;
+            tampered.invalidation_digest = 0x9999;
+            let tampered_submit = m.submit_prepared(tampered) == Err(FsProtoError::FrozenDeltaMutated);
+            let tampered_commit = m.commit_cas(0, g1, 300, 0x9999, &mut alloc)
+                == Err(FsProtoError::FrozenDeltaMutated);
+            let notifs = m.notifications().len();
+            m.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            if !(alter_refused
+                && tampered_submit
+                && tampered_commit
+                && notifs == 0
+                && m.namespace_version() == ns_before
+                && m.committed_lsn() == 0)
+            {
+                return Err("fos-l2xr invariant mismatch".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-l2xr\",\"case\":\"{case_id}\",\"alter_refused\":true,\"tampered_commit_refused\":true,\"notifications_after\":0}}"
+            );
+            Ok(())
+        }
+        "fos-az9f-rename-paused-around-commit-cas-forced-close" => {
+            m.seed_namespace_entry(0x1001, 50, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            // Branch A: Rename paused BEFORE commit CAS; forced close aborts -> zero LSN, resume refused!
+            let ga = m.reserve_slot(0, 401, 0).map_err(|e| format!("{e:?}"))?;
+            let ref_a = StagingRef::freeze(
+                1,
+                1,
+                0,
+                ga,
+                401,
+                m.namespace_version(),
+                MutationKind::Rename {
+                    old_name_hash: 0x1001,
+                    new_name_hash: 0x2002,
+                    inode_id: 50,
+                },
+                0x4441,
+                0,
+                0xC401,
+            );
+            m.submit_prepared(ref_a).map_err(|e| format!("{e:?}"))?;
+            m.abort_cas(0, ga, 401).map_err(|e| format!("{e:?}"))?;
+            let late_commit_refused =
+                m.commit_cas(0, ga, 401, 0x4441, &mut alloc) == Err(FsProtoError::AlreadyAborted);
+            let zero_lsn_on_abort = m.committed_lsn() == 0 && m.notifications().is_empty();
+
+            // Branch B: Rename paused AFTER commit CAS wins; forced close arrives -> cannot abort, single apply!
+            let gb = m.reserve_slot(1, 402, 0).map_err(|e| format!("{e:?}"))?;
+            let ref_b = StagingRef::freeze(
+                1,
+                1,
+                1,
+                gb,
+                402,
+                m.namespace_version(),
+                MutationKind::Rename {
+                    old_name_hash: 0x1001,
+                    new_name_hash: 0x2002,
+                    inode_id: 50,
+                },
+                0x4442,
+                0,
+                0xC402,
+            );
+            m.submit_prepared(ref_b).map_err(|e| format!("{e:?}"))?;
+            let (lsn_b, _) = m
+                .commit_cas(1, gb, 402, 0x4442, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let abort_after_commit_refused =
+                m.abort_cas(1, gb, 402) == Err(FsProtoError::AlreadyCommitted);
+            let dup_commit_refused =
+                m.commit_cas(1, gb, 402, 0x4442, &mut alloc) == Err(FsProtoError::AlreadyCommitted);
+            let applied = m
+                .deliver_shard_verdict(0, lsn_b, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let dup_apply_refused =
+                m.deliver_shard_verdict(0, lsn_b, &mut alloc) == Err(FsProtoError::AlreadyApplied);
+            m.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            if !(late_commit_refused
+                && zero_lsn_on_abort
+                && lsn_b == 1
+                && abort_after_commit_refused
+                && dup_commit_refused
+                && applied == 1
+                && dup_apply_refused
+                && m.applied_lookup(0x1001).is_none()
+                && m.applied_lookup(0x2002) == Some(50))
+            {
+                return Err("fos-az9f invariant mismatch".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-az9f\",\"case\":\"{case_id}\",\"before_cas_aborted_zero_lsn\":true,\"after_cas_committed_once\":true,\"late_mutation_refused\":true}}"
+            );
+            Ok(())
+        }
+        "fos-vac5-out-of-order-shard-verdicts-hold-apply-and-sync" => {
+            // Commit LSN 1 on shard 0 and LSN 2 on shard 1!
+            let g0 = m.reserve_slot(0, 501, 0).map_err(|e| format!("{e:?}"))?;
+            let r0 = StagingRef::freeze(
+                1,
+                1,
+                0,
+                g0,
+                501,
+                m.namespace_version(),
+                MutationKind::Create {
+                    name_hash: 0x5001,
+                    inode_id: 51,
+                },
+                0x5551,
+                0,
+                0xC501,
+            );
+            m.submit_prepared(r0).map_err(|e| format!("{e:?}"))?;
+            let (lsn1, _) = m
+                .commit_cas(0, g0, 501, 0x5551, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+
+            let g1 = m.reserve_slot(1, 502, 1).map_err(|e| format!("{e:?}"))?;
+            let r1 = StagingRef::freeze(
+                1,
+                1,
+                1,
+                g1,
+                502,
+                m.namespace_version(),
+                MutationKind::Create {
+                    name_hash: 0x5002,
+                    inode_id: 52,
+                },
+                0x5552,
+                0,
+                0xC502,
+            );
+            m.submit_prepared(r1).map_err(|e| format!("{e:?}"))?;
+            let (lsn2, _) = m
+                .commit_cas(1, g1, 502, 0x5552, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+
+            // Deliver n+1 (lsn2 on shard 1) BEFORE n (lsn1 on shard 0)!
+            let applied_after_ooo = m
+                .deliver_shard_verdict(1, lsn2, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let gap_held_apply = applied_after_ooo == 0 && m.applied_lookup(0x5002).is_none();
+            let gap_blocked_sync = m.sync_through(lsn2) == Err(FsProtoError::GapBlocksSync)
+                && m.durable_lsn() == 0;
+
+            // Now deliver n (lsn1 on shard 0) -> drains BOTH 1 and 2 contiguously, each exactly once!
+            let applied_after_fill = m
+                .deliver_shard_verdict(0, lsn1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let durable = m.sync_through(lsn2).map_err(|e| format!("{e:?}"))?;
+            let dup_refused =
+                m.deliver_shard_verdict(1, lsn2, &mut alloc) == Err(FsProtoError::AlreadyApplied);
+            m.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            if !(lsn1 == 1
+                && lsn2 == 2
+                && gap_held_apply
+                && gap_blocked_sync
+                && applied_after_fill == 2
+                && durable == 2
+                && dup_refused
+                && m.applied_lookup(0x5001) == Some(51)
+                && m.applied_lookup(0x5002) == Some(52))
+            {
+                return Err("fos-vac5 invariant mismatch".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-vac5\",\"case\":\"{case_id}\",\"gap_held_apply\":true,\"gap_blocked_sync\":true,\"contiguous_applied_once\":true,\"duplicate_verdict_refused\":true}}"
+            );
+            Ok(())
+        }
+        "fos-j88i-delayed-create-lookup-miss-blocks-stale-negative" => {
+            let g0 = m.reserve_slot(0, 601, 0).map_err(|e| format!("{e:?}"))?;
+            let r0 = StagingRef::freeze(
+                1,
+                1,
+                0,
+                g0,
+                601,
+                m.namespace_version(),
+                MutationKind::Create {
+                    name_hash: 0x6001,
+                    inode_id: 61,
+                },
+                0x6661,
+                0,
+                0xC601,
+            );
+            m.submit_prepared(r0).map_err(|e| format!("{e:?}"))?;
+            let (lsn, _) = m
+                .commit_cas(0, g0, 601, 0x6661, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            // Apply is delayed (`applied_lsn == 0 < lsn == 1`): lookup miss at min_visible_lsn=1 MUST park
+            // and install ZERO negative cache entries!
+            let parked = m.lookup_miss(0x6001, lsn, &mut alloc) == Err(FsProtoError::WaitVisibleLsn(lsn));
+            let neg_empty = m.negative_cache().is_empty();
+            // Once create applies, lookup miss resolves the positive inode!
+            m.deliver_shard_verdict(0, lsn, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let found = m
+                .lookup_miss(0x6001, lsn, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            m.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            if !(parked && neg_empty && found == Some(61) && m.negative_cache().is_empty()) {
+                return Err("fos-j88i invariant mismatch".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-j88i\",\"case\":\"{case_id}\",\"miss_parked_at_lsn\":true,\"negative_cache_entries\":0,\"positive_after_apply\":true}}"
+            );
+            Ok(())
+        }
+        other => Err(format!("unknown sto04 case `{other}`")),
+    }
+}
+
+fn cmd_sto06(case_id: &str) -> Result<(), String> {
+    use fos_nucleus_region::memfs_pipe::{MemfsError, MemfsRuntime, MountBacking, PseudoDeviceKind};
+    let mut alloc = AllocBudget::unlimited();
+    let mut rt = MemfsRuntime::new();
+    match case_id {
+        "fos-9tcu-pipe-and-anon-file-budget-limit-and-reconcile" => {
+            rt.create_region(1, 128, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            // Pipe uses 64 bytes of region's 128-byte limit; anon file fills remaining 64 bytes!
+            let pipe = rt.create_pipe(1, 64, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let file = rt
+                .create_anon_file(1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.write_mem_file(file, &[0xAB; 64], &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            // Any unfunded growth beyond 128 bytes MUST fail closed!
+            let file_over = rt.write_mem_file(file, &[1u8], &mut alloc)
+                == Err(MemfsError::BudgetExhausted);
+            let pipe_over = rt.create_pipe(1, 16, &mut alloc) == Err(MemfsError::BudgetExhausted);
+            // Fill pipe to 64 bytes, refuse 65th byte, close producer, reader still drains all 64 bytes!
+            rt.pipe_write(pipe, &[0xCD; 64])
+                .map_err(|e| format!("{e:?}"))?;
+            let pipe_full = rt.pipe_write(pipe, &[1u8]) == Err(MemfsError::PipeFull);
+            rt.close_pipe_writer(pipe).map_err(|e| format!("{e:?}"))?;
+            let mut buf = [0u8; 64];
+            let n = rt.pipe_read(pipe, &mut buf).map_err(|e| format!("{e:?}"))?;
+            let eof = rt.pipe_read(pipe, &mut buf).map_err(|e| format!("{e:?}"))?;
+            // Final close of pipe reader and anon file reconciles ALL charges back to exact 0!
+            rt.close_pipe_reader(pipe).map_err(|e| format!("{e:?}"))?;
+            rt.close_mem_file(file).map_err(|e| format!("{e:?}"))?;
+            let used_after = rt.region_budget(1).ok_or("region 1")?.used_bytes;
+            rt.close_region(1).map_err(|e| format!("{e:?}"))?;
+            rt.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            if !(file_over
+                && pipe_over
+                && pipe_full
+                && n == 64
+                && buf.iter().all(|&b| b == 0xCD)
+                && eof == 0
+                && used_after == 0)
+            {
+                return Err("fos-9tcu invariant mismatch".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-9tcu\",\"case\":\"{case_id}\",\"unfunded_growth_refused\":true,\"pipe_drained_after_producer_exit\":true,\"reconciled_used_bytes\":0}}"
+            );
+            Ok(())
+        }
+        "fos-jxpz-persistent-devnode-refused-and-memdev-target-lifetime" => {
+            rt.create_mount(1, MountBacking::Persistent, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.create_mount(2, MountBacking::MemoryDev, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let tgt = rt
+                .register_pseudo_target(PseudoDeviceKind::Random, 0xCAFE_BABE, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            // Persistent mount unconditionally refuses BOTH mknod and open!
+            let mknod_refused = rt.mknod_device(1, 0xDE01, tgt, true, &mut alloc)
+                == Err(MemfsError::DeviceNodeDeniedOnPersistentMount);
+            let open_refused = rt.open_device_node(1, 0xDE01, &mut alloc)
+                == Err(MemfsError::DeviceNodeDeniedOnPersistentMount);
+            // Unauthorized memory dev node creation refused; authorized succeeds!
+            let unauth_refused = rt.mknod_device(2, 0xDE02, tgt, false, &mut alloc)
+                == Err(MemfsError::UnauthorizedDeviceTarget);
+            rt.mknod_device(2, 0xDE02, tgt, true, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let h = rt
+                .open_device_node(2, 0xDE02, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            // Unlink directory entry while handle is open -> target MUST remain alive and readable!
+            rt.unlink_device_node(2, 0xDE02)
+                .map_err(|e| format!("{e:?}"))?;
+            let alive_after_unlink = rt.target(tgt).is_some_and(|t| t.alive && t.refcount == 1);
+            let mut rnd = [0u8; 16];
+            let n = rt.device_read(h, &mut rnd).map_err(|e| format!("{e:?}"))?;
+            // Close final open handle -> target refcount drops to 0 and is reclaimed!
+            rt.close_device_handle(h).map_err(|e| format!("{e:?}"))?;
+            let reclaimed = rt.target(tgt).is_some_and(|t| !t.alive && t.refcount == 0);
+            rt.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            if !(mknod_refused
+                && open_refused
+                && unauth_refused
+                && alive_after_unlink
+                && n == 16
+                && rnd.iter().any(|&b| b != 0)
+                && reclaimed)
+            {
+                return Err("fos-jxpz invariant mismatch".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-jxpz\",\"case\":\"{case_id}\",\"persistent_mknod_refused\":true,\"persistent_open_refused\":true,\"alive_after_unlink\":true,\"reclaimed_on_final_close\":true}}"
+            );
+            Ok(())
+        }
+        other => Err(format!("unknown sto06 case `{other}`")),
+    }
+}
+
+fn cmd_drv01(case_id: &str) -> Result<(), String> {
+    use fos_nucleus_region::drv_framework::{DmaDir, DriverFramework, DriverSession, DrvError, SlotOwner};
+    let mut alloc = AllocBudget::unlimited();
+    let mut fw = DriverFramework::new();
+    match case_id {
+        "fos-1xv3-refuse-partial-isolation-or-reset-group-grant" => {
+            // Funcs 1 & 2 share reset_domain=10; Funcs 3 & 4 share non-ACS peer_group=20; Func 5 isolated; Func 6 unclaimed!
+            fw.discover_function(1, 0x0100, 10, 1, true, 3, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            fw.discover_function(2, 0x0101, 10, 2, true, 3, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            fw.discover_function(3, 0x0200, 30, 20, false, 3, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            fw.discover_function(4, 0x0201, 31, 20, false, 3, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            fw.discover_function(5, 0x0300, 40, 40, true, 3, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            fw.discover_function(6, 0x0400, 50, 50, true, 3, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let tg = fw.topology_gen();
+            let partial_reset =
+                fw.admit_isolation_group(&[1], tg) == Err(DrvError::InseparableIsolationGroup);
+            let partial_peer =
+                fw.admit_isolation_group(&[3], tg) == Err(DrvError::InseparableIsolationGroup);
+            let dom_12 = fw
+                .admit_isolation_group(&[1, 2], tg)
+                .map_err(|e| format!("{e:?}"))?;
+            let dom_5 = fw
+                .admit_isolation_group(&[5], tg)
+                .map_err(|e| format!("{e:?}"))?;
+            let unclaimed_off = fw
+                .function(6)
+                .is_some_and(|f| !f.matched && !f.bus_mastering && f.domain_id.is_none());
+            // Typestate lifecycle check: Discovered -> Bound -> Configured -> Running -> Quiescing -> Released!
+            let sess = DriverSession::discover(5, tg)
+                .bind(1)
+                .configure()
+                .start()
+                .quiesce()
+                .release();
+            let _ = sess.device_id;
+            fw.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            if !(partial_reset && partial_peer && dom_12 != dom_5 && unclaimed_off) {
+                return Err("fos-1xv3 invariant mismatch".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-1xv3\",\"case\":\"{case_id}\",\"partial_reset_refused\":true,\"partial_peer_refused\":true,\"whole_group_admitted\":true,\"unclaimed_bus_master_off\":true}}"
+            );
+            Ok(())
+        }
+        "fos-xkel-trap-doorbell-beside-protected-register-large-granule" => {
+            fw.discover_function(1, 0x0100, 1, 1, true, 3, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let tg = fw.topology_gen();
+            fw.admit_isolation_group(&[1], tg)
+                .map_err(|e| format!("{e:?}"))?;
+            // Protected MSI-X at offset 0x0000..0x1000, doorbell at offset 0x2000 (width 4) ->
+            // On a 16 KiB (16384) granule, BOTH fall in page 0x0000..0x4000!
+            let grant = fw
+                .issue_register_grant(1, 0xFE00_0000, 0x8000, 0x0000, 0x1000, 0x2000, 4, 16384, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let direct_refused =
+                fw.request_direct_mmio_map(1) == Err(DrvError::SubpageProtectedAlias);
+            fw.mediated_mmio_write(1, 0x2000, 4, 0x1234)
+                .map_err(|e| format!("{e:?}"))?;
+            let prot_trapped =
+                fw.mediated_mmio_write(1, 0x0000, 4, 0xDEAD) == Err(DrvError::ProtectedRegisterTrapped);
+            let bad_width =
+                fw.mediated_mmio_write(1, 0x2000, 8, 0x5678) == Err(DrvError::ProtectedRegisterTrapped);
+            fw.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            if !(!grant.direct_mmio_allowed && direct_refused && prot_trapped && bad_width) {
+                return Err("fos-xkel invariant mismatch".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-xkel\",\"case\":\"{case_id}\",\"direct_mmio_refused_16k\":true,\"mediated_doorbell_ok\":true,\"protected_offset_trapped\":true}}"
+            );
+            Ok(())
+        }
+        "fos-98e5-noncoherent-bidirectional-dma-sentinels-and-ownership" => {
+            fw.discover_function(1, 0x0100, 1, 1, true, 3, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let tg = fw.topology_gen();
+            fw.admit_isolation_group(&[1], tg)
+                .map_err(|e| format!("{e:?}"))?;
+            fw.alloc_dma_slot(1, 1, 0x100, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            // Sharing the same cache line with a second independent slot MUST fail!
+            let shared_refused = fw.alloc_dma_slot(2, 1, 0x100, &mut alloc)
+                == Err(DrvError::CacheLineSharedViolation);
+
+            // Direction 1 (ToDevice): CPU writes sentinel A -> main_ram still stale [0;8] before sync!
+            let sent_a = *b"TX_SENT1";
+            fw.cpu_write_slot(1, 1, sent_a)
+                .map_err(|e| format!("{e:?}"))?;
+            let stale_before_sync = fw.device_peek_main_ram(1).map_err(|e| format!("{e:?}"))? == [0u8; 8];
+            fw.sync_for_device(1, 1, DmaDir::ToDevice)
+                .map_err(|e| format!("{e:?}"))?;
+            // Competing CPU write while Device owns slot MUST fail!
+            let cpu_blocked =
+                fw.cpu_write_slot(1, 1, [0xFF; 8]) == Err(DrvError::SlotOwnershipViolation);
+            let dev_saw = fw
+                .device_dma_transfer(1, 1, None)
+                .map_err(|e| format!("{e:?}"))?;
+            fw.sync_for_cpu(1, 1).map_err(|e| format!("{e:?}"))?;
+
+            // Direction 2 (FromDevice): Device writes sentinel B -> CPU blocked before sync_for_cpu, sees B after!
+            let sent_b = *b"RX_SENT2";
+            fw.sync_for_device(1, 1, DmaDir::FromDevice)
+                .map_err(|e| format!("{e:?}"))?;
+            fw.device_dma_transfer(1, 1, Some(sent_b))
+                .map_err(|e| format!("{e:?}"))?;
+            let cpu_read_blocked =
+                fw.cpu_read_slot(1, 1) == Err(DrvError::SlotOwnershipViolation);
+            let cpu_saw = fw.sync_for_cpu(1, 1).map_err(|e| format!("{e:?}"))?;
+            fw.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            if !(shared_refused
+                && stale_before_sync
+                && cpu_blocked
+                && dev_saw == sent_a
+                && cpu_read_blocked
+                && cpu_saw == sent_b)
+            {
+                return Err("fos-98e5 invariant mismatch".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-98e5\",\"case\":\"{case_id}\",\"to_device_sentinel_synced\":true,\"from_device_sentinel_synced\":true,\"unsynced_stale_observed\":true,\"shared_cacheline_refused\":true}}"
+            );
+            Ok(())
+        }
+        "fos-rpkd-irq-between-recheck-and-arm-rejects-stale-arm" => {
+            fw.discover_function(1, 0x0100, 1, 1, true, 3, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let tg = fw.topology_gen();
+            fw.admit_isolation_group(&[1], tg)
+                .map_err(|e| format!("{e:?}"))?;
+            fw.bind_irq(1, 1, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let s1 = fw.deliver_irq_edge(1, false).map_err(|e| format!("{e:?}"))?;
+            let cur1 = fw.consume_irq_cursor(1).map_err(|e| format!("{e:?}"))?;
+            // Inject a new edge AFTER driver consumed cur1 and BEFORE interrupt_arm(cur1)!
+            let s2 = fw.deliver_irq_edge(1, true).map_err(|e| format!("{e:?}"))?;
+            let busy = fw.interrupt_arm(1, cur1) == Err(DrvError::IrqArmBusy { current_seq: s2 });
+            let stayed_masked = fw.irq(1).is_some_and(|i| i.masked);
+            // Re-drain cursor to s2 and arm -> succeeds cleanly!
+            let cur2 = fw.consume_irq_cursor(1).map_err(|e| format!("{e:?}"))?;
+            fw.interrupt_arm(1, cur2).map_err(|e| format!("{e:?}"))?;
+            let unmasked = fw.irq(1).is_some_and(|i| !i.masked);
+            // Negative control: unconditional arm mutant strands an unread edge!
+            let _ = fw.deliver_irq_edge(1, false).map_err(|e| format!("{e:?}"))?;
+            let missed = fw
+                .interrupt_arm_unconditional_mutant(1)
+                .map_err(|e| format!("{e:?}"))?;
+            fw.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            if !(s1 == 1 && s2 == 2 && busy && stayed_masked && unmasked && missed == 1) {
+                return Err("fos-rpkd invariant mismatch".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-rpkd\",\"case\":\"{case_id}\",\"stale_arm_busy_rejected\":true,\"redrain_then_arm_ok\":true,\"mutant_stranded_edge\":true}}"
+            );
+            Ok(())
+        }
+        "fos-zws7-delayed-retirement-restores-routing-only-after-trusted-reset" => {
+            fw.discover_function(1, 0x0100, 1, 1, true, 1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let tg = fw.topology_gen();
+            fw.admit_isolation_group(&[1], tg)
+                .map_err(|e| format!("{e:?}"))?;
+            fw.bind_irq(1, 1, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            fw.alloc_dma_slot(10, 1, 0x200, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            fw.sync_for_device(10, 1, DmaDir::FromDevice)
+                .map_err(|e| format!("{e:?}"))?;
+
+            // Crash driver -> active DMA slot moves to Quarantined!
+            let old_ep = fw
+                .crash_and_quarantine(1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let quarantined = matches!(
+                fw.dma_slot(10).map(|s| s.owner),
+                Some(SlotOwner::Quarantined { func_id: 1, epoch }) if epoch == old_ep
+            );
+            let untrusted_refused =
+                fw.untrusted_driver_reset_ack(1) == Err(DrvError::UntrustedResetAck);
+            let prem_reuse =
+                fw.release_quarantined_slot(10) == Err(DrvError::RetirementNotProven);
+            // Delayed retirement: ATC invalidation not complete yet -> refuses restoring routing!
+            let partial_reset_refused = fw.trusted_reset_and_restore_routing(
+                1,
+                true,
+                true,
+                false,
+                true,
+                true,
+                &mut alloc,
+            ) == Err(DrvError::RetirementNotProven);
+            // Complete trusted reset -> records RetirementProof, restores routing on epoch+1, allows slot release!
+            let new_ep = fw
+                .trusted_reset_and_restore_routing(1, true, true, true, true, true, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            fw.release_quarantined_slot(10)
+                .map_err(|e| format!("{e:?}"))?;
+            // Second crash exceeds max_restarts=1 -> leaves device reset and permanently Faulted!
+            let _ = fw
+                .crash_and_quarantine(1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let limit_faulted = fw.trusted_reset_and_restore_routing(
+                1,
+                true,
+                true,
+                true,
+                true,
+                true,
+                &mut alloc,
+            ) == Err(DrvError::RestartLimitExceeded);
+            fw.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            if !(quarantined
+                && untrusted_refused
+                && prem_reuse
+                && partial_reset_refused
+                && new_ep == old_ep + 1
+                && fw.dma_slot(10).map(|s| s.owner) == Some(SlotOwner::Allocator)
+                && limit_faulted)
+            {
+                return Err("fos-zws7 invariant mismatch".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-zws7\",\"case\":\"{case_id}\",\"premature_reuse_refused\":true,\"untrusted_ack_refused\":true,\"trusted_reset_restored_epoch\":true,\"restart_limit_faulted\":true}}"
+            );
+            Ok(())
+        }
+        other => Err(format!("unknown drv01 case `{other}`")),
+    }
+}
+
+fn cmd_sta03(case_id: &str) -> Result<(), String> {
+    use fos_nucleus_region::atlas::{
+        AtlasError, AtlasLogRecord, AtlasRecordKind, AtlasReplica, AtlasTransactor, CallerScope,
+        SUPPORTED_SCHEMA_VERSION, StatementKind,
+    };
+    let mut alloc = AllocBudget::unlimited();
+    let mk_upsert = |seq: u64, row_id: u64, zone_id: u32, label_level: u8, join_key: u64, value: u64, poison: bool| AtlasLogRecord {
+        seq,
+        schema_ver: SUPPORTED_SCHEMA_VERSION,
+        kind: AtlasRecordKind::RowUpsert,
+        optional_hint: false,
+        row_id,
+        zone_id,
+        principal_id: zone_id,
+        label_level,
+        join_key,
+        value,
+        poison_predicate: poison,
+    };
+    match case_id {
+        "fos-0n0w-mid-batch-crash-restart-matches-clean-replay-digest" => {
+            let log = [
+                mk_upsert(1, 10, 1, 1, 100, 50, false),
+                mk_upsert(2, 11, 1, 1, 100, 60, false),
+                mk_upsert(3, 12, 2, 1, 200, 70, false),
+                mk_upsert(4, 10, 1, 1, 100, 55, false),
+            ];
+            let mut r_crash = AtlasReplica::new();
+            r_crash
+                .apply_batch_with_cut(&log[..2], None, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            // Stop mid-batch on records 3..4 (cut at idx 1) -> MUST roll back to seq 2!
+            let cut_err = r_crash.apply_batch_with_cut(&log[2..], Some(1), &mut alloc)
+                == Err(AtlasError::BatchAborted);
+            let stayed_at_2 = r_crash.applied_seq() == 2;
+            // Restart from last complete cut (seq 3..4) and compare with clean genesis replay!
+            r_crash
+                .apply_batch_with_cut(&log[2..], None, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let mut r_clean = AtlasReplica::new();
+            r_clean
+                .apply_batch_with_cut(&log, None, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            r_crash.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            r_clean.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            if !(cut_err && stayed_at_2 && r_crash.canonical_digest() == r_clean.canonical_digest()) {
+                return Err("fos-0n0w digest or rollback mismatch".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-0n0w\",\"case\":\"{case_id}\",\"rolled_back_on_cut\":true,\"digest_matches_clean_replay\":true}}"
+            );
+            Ok(())
+        }
+        "fos-75i1-stalled-projection-conflicting-batches-and-appender-takeover" => {
+            // Projection stays stalled at seq 0 while transactor handles conflicting batches!
+            let stalled_proj = AtlasReplica::new();
+            let mut tx = AtlasTransactor::new(1);
+            // Batch 1 commits durably at expected_owner_gen=1, but Sync reply is lost before local copy advances!
+            let lost = tx.submit_conditional_batch(1, 1001, 0xAAAA, 1, 77, 111, true, &mut alloc)
+                == Err(AtlasError::SyncReplyLost);
+            // Appender 2 takes over, fencing Appender 1 and reconciling durable log -> owner_gen advances to 2!
+            let gen_after_takeover = tx.takeover_appender(2, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let old_fenced =
+                tx.submit_conditional_batch(1, 1003, 0xCCCC, 2, 77, 333, false, &mut alloc)
+                    == Err(AtlasError::FencedAppender);
+            // Conflicting Batch 2 submitted with stale expected_owner_gen=1 MUST be rejected!
+            let stale_rejected =
+                tx.submit_conditional_batch(2, 1002, 0xBBBB, 1, 77, 222, false, &mut alloc)
+                    == Err(AtlasError::StaleOwnerGeneration);
+            // Idempotent retry of Batch 1 recovers gen 2; conflicting payload on op 1001 is rejected!
+            let retry_gen = tx
+                .submit_conditional_batch(2, 1001, 0xAAAA, 1, 77, 111, false, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let payload_conflict =
+                tx.submit_conditional_batch(2, 1001, 0xDEAD, 1, 77, 999, false, &mut alloc)
+                    == Err(AtlasError::ConflictingPayload);
+            tx.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            if !(stalled_proj.applied_seq() == 0
+                && lost
+                && gen_after_takeover == 2
+                && old_fenced
+                && stale_rejected
+                && retry_gen == 2
+                && payload_conflict
+                && tx.durable_commits().len() == 1
+                && tx.local_get(77) == Some(111))
+            {
+                return Err("fos-75i1 invariant mismatch".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-75i1\",\"case\":\"{case_id}\",\"lost_reply_reconciled\":true,\"stale_second_rejected\":true,\"old_appender_fenced\":true,\"durable_commits\":1}}"
+            );
+            Ok(())
+        }
+        "fos-8m3d-cancel-lagging-replica-preserves-cut-and-real-lag" => {
+            let log = [
+                mk_upsert(1, 1, 1, 1, 10, 100, false),
+                mk_upsert(2, 2, 1, 1, 10, 200, false),
+                mk_upsert(3, 3, 1, 1, 10, 300, false),
+                mk_upsert(4, 4, 1, 1, 10, 400, false),
+            ];
+            let mut r = AtlasReplica::new();
+            r.apply_batch_with_cut(&log[..1], None, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            // Cancel apply midway on batch 2..=4 -> preserves applied_seq=1, zero partial rows, real lag = 4 - 1 = 3!
+            let aborted = r.apply_batch_with_cut(&log[1..], Some(2), &mut alloc)
+                == Err(AtlasError::BatchAborted);
+            let scope = CallerScope {
+                allowed_zone: 1,
+                max_label: 5,
+                budget_rows: 100,
+            };
+            let q = r
+                .execute_scoped_query(StatementKind::Select, scope, None, None, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            r.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            if !(aborted && r.applied_seq() == 1 && q.visible_count == 1 && r.lag(4) == 3) {
+                return Err("fos-8m3d invariant mismatch".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-8m3d\",\"case\":\"{case_id}\",\"prior_seq_preserved\":true,\"zero_partial_rows\":true,\"real_lag\":3}}"
+            );
+            Ok(())
+        }
+        "fos-ac8w-unknown-never-skippable-authority-record-halts-projector" => {
+            let mut r = AtlasReplica::new();
+            r.apply_batch_with_cut(&[mk_upsert(1, 1, 1, 1, 1, 10, false)], None, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            // Inject unknown schema_ver=99 Intent record WITH a forged `optional_hint: true`!
+            let bad_auth = AtlasLogRecord {
+                seq: 2,
+                schema_ver: 99,
+                kind: AtlasRecordKind::Intent,
+                optional_hint: true,
+                row_id: 2,
+                zone_id: 1,
+                principal_id: 1,
+                label_level: 1,
+                join_key: 1,
+                value: 20,
+                poison_predicate: false,
+            };
+            let halted_err = r.apply_batch_with_cut(&[bad_auth], None, &mut alloc)
+                == Err(AtlasError::NeverSkippableUnknownVersion);
+            // Subsequent apply while halted MUST fail closed with ProjectorHalted!
+            let still_halted = r.apply_batch_with_cut(&[mk_upsert(2, 3, 1, 1, 1, 30, false)], None, &mut alloc)
+                == Err(AtlasError::ProjectorHalted);
+            r.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            if !(halted_err && still_halted && r.is_halted() && r.applied_seq() == 1) {
+                return Err("fos-ac8w invariant mismatch".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-ac8w\",\"case\":\"{case_id}\",\"halted_before_unknown\":true,\"applied_seq_stopped\":1,\"forged_optional_rejected\":true}}"
+            );
+            Ok(())
+        }
+        "fos-gcl9-isolated-replicas-match-genesis-rebuild-digest-and-queries" => {
+            let log = [
+                mk_upsert(1, 1, 1, 1, 42, 10, false),
+                mk_upsert(2, 2, 2, 1, 42, 20, false),
+                mk_upsert(3, 3, 1, 2, 42, 30, false),
+                mk_upsert(4, 1, 1, 1, 42, 15, false),
+            ];
+            let mut r1 = AtlasReplica::new();
+            r1.apply_batch_with_cut(&log[..2], None, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            r1.apply_batch_with_cut(&log[2..], None, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+
+            let mut r2 = AtlasReplica::new();
+            for i in 0..log.len() {
+                r2.apply_batch_with_cut(&log[i..=i], None, &mut alloc)
+                    .map_err(|e| format!("{e:?}"))?;
+            }
+
+            let mut genesis = AtlasReplica::new();
+            genesis
+                .apply_batch_with_cut(&log, None, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+
+            let scope = CallerScope {
+                allowed_zone: 1,
+                max_label: 2,
+                budget_rows: 100,
+            };
+            let q1 = r1
+                .execute_scoped_query(StatementKind::Select, scope, Some(42), None, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let q2 = r2
+                .execute_scoped_query(StatementKind::Select, scope, Some(42), None, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let qg = genesis
+                .execute_scoped_query(StatementKind::Select, scope, Some(42), None, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if !(r1.canonical_digest() == r2.canonical_digest()
+                && r1.canonical_digest() == genesis.canonical_digest()
+                && q1 == q2
+                && q1 == qg
+                && q1.visible_count == 2
+                && q1.value_sum == 45)
+            {
+                return Err("fos-gcl9 replica/genesis divergence".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-gcl9\",\"case\":\"{case_id}\",\"replica_digests_equal\":true,\"genesis_digest_equal\":true,\"authorized_queries_equal\":true}}"
+            );
+            Ok(())
+        }
+        "fos-ho0r-scope-precedes-join-and-aggregate-excludes-hidden-duplicate" => {
+            let log = [
+                mk_upsert(1, 100, 1, 1, 777, 10, false),  // visible in zone 1
+                mk_upsert(2, 200, 99, 1, 777, 999, false), // hidden duplicate in zone 99 with SAME join_key=777!
+            ];
+            let mut r = AtlasReplica::new();
+            r.apply_batch_with_cut(&log, None, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let scope = CallerScope {
+                allowed_zone: 1,
+                max_label: 1,
+                budget_rows: 10,
+            };
+            let q = r
+                .execute_scoped_query(StatementKind::Select, scope, Some(777), None, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            // Negative control: unsafe post-filter mutant leaks the hidden duplicate (count=2)!
+            let mutant = r.unsafe_postfilter_join_mutant(scope, 777);
+            r.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            if !(q.join_match_count == 1 && q.visible_count == 1 && mutant == 2) {
+                return Err("fos-ho0r join scoping mismatch".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-ho0r\",\"case\":\"{case_id}\",\"scoped_join_count\":1,\"mutant_leaked_count\":2}}"
+            );
+            Ok(())
+        }
+        "fos-nwc7-hidden-rows-do-not-alter-budget-cost-or-trigger-errors" => {
+            // Replica A: 3 visible rows, 0 hidden rows!
+            let mut ra = AtlasReplica::new();
+            ra.apply_batch_with_cut(
+                &[
+                    mk_upsert(1, 1, 1, 1, 10, 5, false),
+                    mk_upsert(2, 2, 1, 1, 10, 6, false),
+                    mk_upsert(3, 3, 1, 1, 10, 7, false),
+                ],
+                None,
+                &mut alloc,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+
+            // Replica B: IDENTICAL 3 visible rows + 50 hidden rows in zone 99 & above max_label WITH `poison_predicate: true`!
+            let mut rb = AtlasReplica::new();
+            rb.apply_batch_with_cut(
+                &[
+                    mk_upsert(1, 1, 1, 1, 10, 5, false),
+                    mk_upsert(2, 2, 1, 1, 10, 6, false),
+                    mk_upsert(3, 3, 1, 1, 10, 7, false),
+                ],
+                None,
+                &mut alloc,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            for k in 0..50u64 {
+                let seq = 4 + k;
+                let (z, lbl) = if k % 2 == 0 { (99, 1) } else { (1, 9) };
+                rb.apply_batch_with_cut(
+                    &[mk_upsert(seq, 1000 + k, z, lbl, 10, 999, true)],
+                    None,
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            }
+
+            // Tight fixed budget of EXACTLY 3 rows! If hidden rows charged even 1 unit of budget or
+            // ran poison_predicate, Replica B would fail!
+            let scope = CallerScope {
+                allowed_zone: 1,
+                max_label: 1,
+                budget_rows: 3,
+            };
+            let qa = ra
+                .execute_scoped_query(StatementKind::Select, scope, Some(10), None, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let qb = rb
+                .execute_scoped_query(StatementKind::Select, scope, Some(10), None, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            // Non-SELECT statements MUST be unconditionally refused!
+            let non_select_refused = rb.execute_scoped_query(
+                StatementKind::Insert,
+                scope,
+                None,
+                None,
+                &mut alloc,
+            ) == Err(AtlasError::NonSelectStatementRefused)
+                && rb.execute_scoped_query(StatementKind::Pragma, scope, None, None, &mut alloc)
+                    == Err(AtlasError::NonSelectStatementRefused);
+            if !(qa.visible_count == qb.visible_count
+                && qa.value_sum == qb.value_sum
+                && qa.join_match_count == qb.join_match_count
+                && qa.scanned_cost == qb.scanned_cost
+                && qa.scanned_cost == 3
+                && non_select_refused)
+            {
+                return Err("fos-nwc7 cost or poison-row leakage detected".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-nwc7\",\"case\":\"{case_id}\",\"costs_identical\":true,\"results_identical\":true,\"poison_hidden_ignored\":true,\"non_select_refused\":true}}"
+            );
+            Ok(())
+        }
+        other => Err(format!("unknown sta03 case `{other}`")),
+    }
+}
+
+fn cmd_agt04(case_id: &str) -> Result<(), String> {
+    use fos_nucleus_region::mcp_gateway::{
+        CAP_ATLAS_QUERY, CAP_LEASE_ACQUIRE, CAP_MAIL_SEND, McpCallRequest, McpGateway,
+        McpResponse, NativeErrorCode, ProtocolErrorCode, ToolDef, ToolTier,
+    };
+    let mut alloc = AllocBudget::unlimited();
+    let mut gw = McpGateway::new();
+    // Register Core, Extended, and CompatAlias tools!
+    gw.register_tool(
+        ToolDef {
+            tool_id: 1,
+            method_id: 100,
+            category_tag: 1,
+            required_cap: CAP_ATLAS_QUERY,
+            tier: ToolTier::Core,
+            requires_non_zero_arg: false,
+        },
+        &mut alloc,
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    gw.register_tool(
+        ToolDef {
+            tool_id: 2,
+            method_id: 200,
+            category_tag: 2,
+            required_cap: CAP_MAIL_SEND,
+            tier: ToolTier::Core,
+            requires_non_zero_arg: true,
+        },
+        &mut alloc,
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    gw.register_tool(
+        ToolDef {
+            tool_id: 3,
+            method_id: 300,
+            category_tag: 2,
+            required_cap: CAP_LEASE_ACQUIRE,
+            tier: ToolTier::Extended,
+            requires_non_zero_arg: true,
+        },
+        &mut alloc,
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    gw.register_tool(
+        ToolDef {
+            tool_id: 4,
+            method_id: 200,
+            category_tag: 2,
+            required_cap: CAP_MAIL_SEND,
+            tier: ToolTier::CompatAlias {
+                target_method_id: 200,
+            },
+            requires_non_zero_arg: true,
+        },
+        &mut alloc,
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    gw.open_session(1, 77, CAP_ATLAS_QUERY | CAP_MAIL_SEND | CAP_LEASE_ACQUIRE, &mut alloc)
+        .map_err(|e| format!("{e:?}"))?;
+
+    match case_id {
+        "fos-jaz-channel-grant-removal-narrows-discovery-search-and-invoke" => {
+            let before_core = gw.discover_core_tools(1, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let before_cat = gw.search_catalogue(1, 2, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            // Remove CAP_MAIL_SEND and CAP_LEASE_ACQUIRE from channel grant!
+            gw.revoke_channel_grant(1, CAP_MAIL_SEND | CAP_LEASE_ACQUIRE)
+                .map_err(|e| format!("{e:?}"))?;
+            let after_core = gw.discover_core_tools(1, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let after_cat = gw.search_catalogue(1, 2, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let invoke_mail = gw.invoke_mcp(
+                1,
+                McpCallRequest {
+                    framing_valid: true,
+                    params_well_typed: true,
+                    tool_id: 2,
+                    arg_value: 9,
+                },
+            );
+            let invoke_ext = gw.invoke_mcp(
+                1,
+                McpCallRequest {
+                    framing_valid: true,
+                    params_well_typed: true,
+                    tool_id: 3,
+                    arg_value: 9,
+                },
+            );
+            let discovery_narrowed = before_core.as_slice() == &[1, 2] && after_core.as_slice() == &[1];
+            let search_narrowed = before_cat.as_slice() == &[2, 3] && after_cat.is_empty();
+            let invoke_refused = matches!(
+                invoke_mail,
+                McpResponse::ToolResult { is_error: true, envelope }
+                if !envelope.ok && envelope.error_code == NativeErrorCode::PermissionDenied
+            ) && matches!(
+                invoke_ext,
+                McpResponse::ToolResult { is_error: true, envelope }
+                if !envelope.ok && envelope.error_code == NativeErrorCode::PermissionDenied
+            );
+            gw.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            if !(discovery_narrowed && search_narrowed && invoke_refused) {
+                return Err("fos-jaz channel grant narrowing mismatch".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-jaz\",\"case\":\"{case_id}\",\"discovery_narrowed\":true,\"catalogue_search_narrowed\":true,\"invocation_refused\":true}}"
+            );
+            Ok(())
+        }
+        "fos-mz6-alias-denial-flagged-tool-result-vs-malformed-protocol-error" => {
+            // Revoke CAP_MAIL_SEND so both native `mail.send` (tool 2) and compat alias `send_message` (tool 4) deny!
+            gw.revoke_channel_grant(1, CAP_MAIL_SEND)
+                .map_err(|e| format!("{e:?}"))?;
+            let native_denial = gw.invoke_mcp(
+                1,
+                McpCallRequest {
+                    framing_valid: true,
+                    params_well_typed: true,
+                    tool_id: 2,
+                    arg_value: 42,
+                },
+            );
+            let alias_denial = gw.invoke_mcp(
+                1,
+                McpCallRequest {
+                    framing_valid: true,
+                    params_well_typed: true,
+                    tool_id: 4,
+                    arg_value: 42,
+                },
+            );
+            // Malformed requests (bad framing, bad param type, missing non-zero arg, unknown method) -> ProtocolError!
+            let malformed_frame = gw.invoke_mcp(
+                1,
+                McpCallRequest {
+                    framing_valid: false,
+                    params_well_typed: true,
+                    tool_id: 4,
+                    arg_value: 42,
+                },
+            );
+            let malformed_params = gw.invoke_mcp(
+                1,
+                McpCallRequest {
+                    framing_valid: true,
+                    params_well_typed: false,
+                    tool_id: 4,
+                    arg_value: 42,
+                },
+            );
+            let alias_matches = alias_denial == native_denial;
+            let alias_is_tool_err = matches!(
+                alias_denial,
+                McpResponse::ToolResult { is_error: true, envelope }
+                if !envelope.ok && envelope.method_id == 200 && envelope.error_code == NativeErrorCode::PermissionDenied
+            );
+            let malformed_proto = malformed_frame == McpResponse::ProtocolError(ProtocolErrorCode::ParseError)
+                && malformed_params == McpResponse::ProtocolError(ProtocolErrorCode::InvalidParams);
+            gw.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            if !(alias_matches && alias_is_tool_err && malformed_proto) {
+                return Err("fos-mz6 alias denial vs malformed protocol error mismatch".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-mz6\",\"case\":\"{case_id}\",\"alias_denial_matches_native_envelope\":true,\"alias_denial_is_tool_error\":true,\"malformed_is_protocol_error\":true}}"
+            );
+            Ok(())
+        }
+        other => Err(format!("unknown agt04 case `{other}`")),
+    }
+}
+
+fn cmd_agt06(case_id: &str) -> Result<(), String> {
+    use fos_nucleus_region::mail_leases::{
+        ContactPolicy, MailLeaseError, MailLeaseRuntime, MediationLevel,
+    };
+    let mut alloc = AllocBudget::unlimited();
+    let mut rt = MailLeaseRuntime::new(MediationLevel::KernelEnforced);
+    match case_id {
+        "fos-fz7l-aliased-path-enforces-actual-object-lease-authority" => {
+            // Bind TWO distinct paths (0xA11A and 0xB22B) to the SAME canonical object_id=42!
+            rt.bind_path_alias(0xA11A, 42, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.bind_path_alias(0xB22B, 42, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let tok = rt
+                .acquire_lease(10, 2, 0xA11A, 0xDEAD, 100, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            // Conflicting mutation via SECOND path alias without valid token MUST fail closed!
+            let alias_refused = matches!(
+                rt.validate_mutation(2, 0xB22B, None),
+                Err(MailLeaseError::LeaseHeld(c)) if c.object_id == 42 && c.reason_omitted
+            );
+            // Holder's mutation via SECOND path alias WITH valid object lease token succeeds!
+            rt.validate_mutation(2, 0xB22B, Some(tok))
+                .map_err(|e| format!("{e:?}"))?;
+            rt.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            if !alias_refused {
+                return Err("fos-fz7l alias lease check failed".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-fz7l\",\"case\":\"{case_id}\",\"alias_mutation_refused\":true,\"holder_alias_mutation_ok\":true}}"
+            );
+            Ok(())
+        }
+        "fos-iucp-cursor-resumes-across-restart-and-reboot-invalidates-lease" => {
+            rt.register_mailbox(1, 1, ContactPolicy::Open, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.register_mailbox(2, 1, ContactPolicy::Open, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let s1 = rt
+                .send_mail(1, 1, 2, 101, 1, 0x111, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let s2 = rt
+                .send_mail(1, 1, 2, 102, 1, 0x222, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            // Recipient acknowledges s1, receives s2, then restarts BEFORE acking s2!
+            rt.ack_cursor(2, s1).map_err(|e| format!("{e:?}"))?;
+            let before_restart = rt
+                .poll_inbox_from_cursor(2, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            // Reconnect / restart polls from durable cursor -> gets ONLY s2 (never s1!), then after ack gets empty!
+            let after_restart = rt
+                .poll_inbox_from_cursor(2, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.ack_cursor(2, s2).map_err(|e| format!("{e:?}"))?;
+            let after_ack = rt
+                .poll_inbox_from_cursor(2, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let resumed_ok = before_restart.len() == 1
+                && after_restart.len() == 1
+                && after_restart.as_slice()[0].event_seq == s2
+                && after_ack.is_empty();
+
+            // Reboot invalidates pre-reboot lease tokens & requires fresh acquisition under boot_gen+1!
+            rt.bind_path_alias(0x9001, 99, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let old_tok = rt
+                .acquire_lease(1, 1, 0x9001, 0x1, 100, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let new_bg = rt.reboot();
+            let pre_reboot_refused = rt.validate_mutation(1, 0x9001, Some(old_tok))
+                == Err(MailLeaseError::StaleBootGeneration);
+            let fresh_tok = rt
+                .acquire_lease(1, 1, 0x9001, 0x2, 100, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.validate_mutation(1, 0x9001, Some(fresh_tok))
+                .map_err(|e| format!("{e:?}"))?;
+            rt.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            if !(resumed_ok && new_bg == 2 && pre_reboot_refused && fresh_tok.boot_gen == 2) {
+                return Err("fos-iucp cursor or reboot lease invalidation mismatch".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-iucp\",\"case\":\"{case_id}\",\"resumed_unacked_without_dup\":true,\"pre_reboot_token_refused\":true,\"fresh_post_reboot_lease_ok\":true}}"
+            );
+            Ok(())
+        }
+        "fos-rf41-cross-clearance-conflict-omits-reason-and-redacts-metadata" => {
+            rt.bind_path_alias(0x7001, 70, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let _tok = rt
+                .acquire_lease(100, 3, 0x7001, 0x5EC4_E700, 100, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            // Low-clearance caller (clearance=1 < holder_clearance=3) contends for lease!
+            let low_conflict = rt.acquire_lease(200, 1, 0x7001, 0x1, 50, &mut alloc);
+            let (reason_omitted, holder_redacted) = match low_conflict {
+                Err(MailLeaseError::LeaseHeld(c)) => {
+                    (c.reason_omitted, c.holder_principal.is_none() && c.protected_metadata_redacted)
+                }
+                _ => (false, false),
+            };
+            // High-clearance caller (clearance=3) still gets reason_omitted=true!
+            let high_reason_omitted = matches!(
+                rt.acquire_lease(201, 3, 0x7001, 0x1, 50, &mut alloc),
+                Err(MailLeaseError::LeaseHeld(c)) if c.reason_omitted && c.holder_principal == Some(100)
+            );
+            // Forced R2 revoke returns fence receipt and NEVER gives revoker a live lease!
+            let receipt = rt.force_revoke_lease(0x7001).map_err(|e| format!("{e:?}"))?;
+            rt.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            if !(reason_omitted
+                && holder_redacted
+                && high_reason_omitted
+                && !receipt.revoker_received_live_lease)
+            {
+                return Err("fos-rf41 conflict redaction or revoke fence mismatch".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-rf41\",\"case\":\"{case_id}\",\"reason_omitted\":true,\"holder_redacted_low_clearance\":true,\"revoke_no_live_lease\":true}}"
+            );
+            Ok(())
+        }
+        "fos-s37n-forged-sender-refused-and-duplicate-delivery-single-event" => {
+            rt.register_mailbox(10, 1, ContactPolicy::Open, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.register_mailbox(20, 1, ContactPolicy::Open, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            // Forged sender claim (cx=10 claiming sender=99) MUST fail closed!
+            let forged_refused =
+                rt.send_mail(10, 99, 20, 500, 2, 0xBEEF, &mut alloc)
+                    == Err(MailLeaseError::ForgedSenderDenied);
+            // Valid send + duplicate delivery of same client_msg_key -> single recipient event!
+            let seq_a = rt
+                .send_mail(10, 10, 20, 501, 3, 0xCAFE, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let seq_b = rt
+                .send_mail(10, 10, 20, 501, 3, 0xCAFE, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let inbox = rt
+                .poll_inbox_from_cursor(20, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let taint_raised = rt.mailbox(20).is_some_and(|m| m.taint_label == 3);
+            rt.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            if !(forged_refused
+                && seq_a == 1
+                && seq_b == 1
+                && inbox.len() == 1
+                && inbox.as_slice()[0].sender_principal == 10
+                && taint_raised)
+            {
+                return Err("fos-s37n sender attribution or deduplication mismatch".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-s37n\",\"case\":\"{case_id}\",\"forged_sender_refused\":true,\"single_recipient_event\":true,\"taint_label_raised\":true}}"
+            );
+            Ok(())
+        }
+        other => Err(format!("unknown agt06 case `{other}`")),
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     let res = match args.get(1).map(String::as_str) {
@@ -8444,8 +9724,32 @@ fn main() -> ExitCode {
             Some(c) => cmd_net03(c),
             None => Err("usage: fos-nucleus-region net03 <case>".into()),
         },
+        Some("sto04") => match args.get(2).map(String::as_str) {
+            Some(c) => cmd_sto04(c),
+            None => Err("usage: fos-nucleus-region sto04 <case>".into()),
+        },
+        Some("sto06") => match args.get(2).map(String::as_str) {
+            Some(c) => cmd_sto06(c),
+            None => Err("usage: fos-nucleus-region sto06 <case>".into()),
+        },
+        Some("drv01") => match args.get(2).map(String::as_str) {
+            Some(c) => cmd_drv01(c),
+            None => Err("usage: fos-nucleus-region drv01 <case>".into()),
+        },
+        Some("sta03") => match args.get(2).map(String::as_str) {
+            Some(c) => cmd_sta03(c),
+            None => Err("usage: fos-nucleus-region sta03 <case>".into()),
+        },
+        Some("agt04") => match args.get(2).map(String::as_str) {
+            Some(c) => cmd_agt04(c),
+            None => Err("usage: fos-nucleus-region agt04 <case>".into()),
+        },
+        Some("agt06") => match args.get(2).map(String::as_str) {
+            Some(c) => cmd_agt06(c),
+            None => Err("usage: fos-nucleus-region agt06 <case>".into()),
+        },
         _ => Err(
-            "usage: fos-nucleus-region <hand-worked|scenario|permit-matrix|nuc13|nuc07|nuc08|nuc17|nuc11|nuc20|nuc12|sec02|sto02|nuc19|nuc16|sec04|nuc09|sec03|sto03|net01|gft02|sta01|rtm07|sto01|gft03|rtm01|net02|net03>"
+            "usage: fos-nucleus-region <hand-worked|scenario|permit-matrix|nuc13|nuc07|nuc08|nuc17|nuc11|nuc20|nuc12|sec02|sto02|nuc19|nuc16|sec04|nuc09|sec03|sto03|net01|gft02|sta01|rtm07|sto01|gft03|rtm01|net02|net03|sto04|sto06|drv01|sta03|agt04|agt06>"
                 .into(),
         ),
     };

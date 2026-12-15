@@ -252,7 +252,7 @@ impl Found {
         if cap_len < need || at + need > c.len() {
             return Err(truncated);
         }
-        let bar = c[at + 4];
+        let bar = *c.get(at + 4).ok_or(truncated)?;
         let offset = u64::from(le32(c, at + 8).ok_or(truncated)?);
         let len = u64::from(le32(c, at + 12).ok_or(truncated)?);
         let w = resolve(bars, bar, offset, len)?;
@@ -316,14 +316,20 @@ pub fn parse(config: &[u8], bars: &[Option<Bar>; 6]) -> Result<Layout, PciError>
     if le16(config, 0) != Some(VENDOR_VIRTIO) {
         return Err(PciError::NotVirtio);
     }
-    let class = class(le16(config, 2).unwrap_or(0), config[8])?;
+    let byte = |at: usize| {
+        config
+            .get(at)
+            .copied()
+            .ok_or(PciError::CapabilityTruncated(at))
+    };
+    let class = class(le16(config, 2).unwrap_or(0), byte(8)?)?;
     if le16(config, 6).unwrap_or(0) & 0x10 == 0 {
         return Err(PciError::NoCapabilities);
     }
     let mut found = Found::default();
     // Pointers are masked to dwords below 0x100: one bit per position.
     let mut visited = 0u64;
-    let mut at = usize::from(config[0x34] & 0xFC);
+    let mut at = usize::from(byte(0x34)? & 0xFC);
     while at != 0 {
         if at < HEADER || at + 2 > config.len() {
             return Err(PciError::CapabilityTruncated(at));
@@ -333,12 +339,12 @@ pub fn parse(config: &[u8], bars: &[Option<Bar>; 6]) -> Result<Layout, PciError>
             return Err(PciError::CapabilityLoop);
         }
         visited |= bit;
-        match config[at] {
+        match byte(at)? {
             CAP_VENDOR => found.vendor(config, at, bars)?,
             CAP_MSIX => found.msix(config, at, bars)?,
             _ => {}
         }
-        at = usize::from(config[at + 1] & 0xFC);
+        at = usize::from(byte(at + 1)? & 0xFC);
     }
     let common = found.common.ok_or(PciError::Missing(CFG_COMMON))?;
     let (notify, notify_multiplier) = found.notify.ok_or(PciError::Missing(CFG_NOTIFY))?;
@@ -383,7 +389,7 @@ fn failed(regs: &mut impl Regs, layout: &Layout, status: u8, error: PciError) ->
 impl Layout {
     /// Control windows and MSI-X pages: never mapped to a driver.
     pub fn protected(&self) -> &[Window] {
-        &self.protected[..self.protected_len]
+        self.protected.get(..self.protected_len).unwrap_or(&[])
     }
 
     /// Whether `pa..pa + len` may be mapped to a driver at `granule`.
@@ -541,7 +547,10 @@ impl Started {
         if size == 0 || !size.is_power_of_two() || u32::from(size) > max {
             return Err(self.fail(regs, PciError::QueueSize { asked: size, max }));
         }
-        if rings.desc % 16 != 0 || rings.driver % 2 != 0 || rings.device % 4 != 0 {
+        if !rings.desc.is_multiple_of(16)
+            || !rings.driver.is_multiple_of(2)
+            || !rings.device.is_multiple_of(4)
+        {
             return Err(self.fail(regs, PciError::Misaligned));
         }
         if regs.read(reg(common::QUEUE_ENABLE), Width::B2) != 0 {
