@@ -1,0 +1,657 @@
+#!/usr/bin/env python3
+"""LAB.08 G1 readiness fixture verifier (`fos-m0aj9`, `fos-pku`, `fos-5e0`, `fos-k5c`, `fos-ld3`).
+
+Validates the paired ABBA benchmark contract, incumbent-matching & asymmetric-durability
+refusal, log-ratio confidence intervals with outlier retention and predeclared stopping rule,
+cost vs rate polarity controls, variance gate, and scaling/magnitude ledger honesty on
+independent fixtures.
+
+Honest C5 discipline:
+  - Every report emitted by this readiness harness carries
+    `"embedding": "FixtureReadiness"` and `"qualifies_product_performance": false`.
+  - Fixtures verify the harness itself and supply zero product performance credit
+    (product lane integration belongs to `fos-ooriy`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import sys
+from typing import Any
+
+# Minimum independent complete ABBA blocks required for a performance claim (§30.1).
+MIN_ABBA_BLOCKS = 6
+EXPECTED_ABBA_ORDER = ("incumbent", "candidate", "candidate", "incumbent")
+
+# Exact two-sided Student-t 95% critical values by degrees of freedom (df = n - 1).
+T_CRIT_95: dict[int, float] = {
+    1: 12.7062,
+    2: 4.3027,
+    3: 3.1824,
+    4: 2.7764,
+    5: 2.5706,
+    6: 2.4469,
+    7: 2.3646,
+    8: 2.3060,
+    9: 2.2622,
+    10: 2.2281,
+    11: 2.2010,
+    12: 2.1788,
+    15: 2.1314,
+    20: 2.0860,
+}
+
+
+def sha256_json(obj: Any) -> str:
+    raw = json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def t_critical_95(df: int) -> float:
+    if df in T_CRIT_95:
+        return T_CRIT_95[df]
+    return 1.9600 if df > 20 else T_CRIT_95[max(1, min(df, 12))]
+
+
+# ---------------------------------------------------------------------------
+# `fos-pku`: ABBA block order, boot bundle identity, and randomized lane mirrors
+# ---------------------------------------------------------------------------
+
+def validate_abba_blocks(bundle: dict[str, Any]) -> dict[str, Any]:
+    """Validate fixed ABBA boot order, invocation IDs, boot identities, and mirrored lane bundles.
+
+    Swapped boot identities or missing boots NEVER silently drop a block: the invalid/incomplete
+    block is preserved in `retained_blocks` and flagged in `invalid_blocks`.
+    """
+    predeclared = bundle.get("predeclared_blocks")
+    blocks = bundle.get("blocks")
+    instrumentation = bundle.get("instrumentation_valid", True)
+    if instrumentation is not True:
+        return {
+            "status": "unavailable",
+            "embedding": "FixtureReadiness",
+            "qualifies_product_performance": False,
+            "code": "INVALID_INSTRUMENTATION",
+            "detail": "instrumentation validation failed; run is did-not-run (C5)",
+            "retained_blocks": len(blocks) if isinstance(blocks, list) else 0,
+        }
+    if not isinstance(predeclared, int) or predeclared <= 0 or not isinstance(blocks, list):
+        return {
+            "status": "failed",
+            "embedding": "FixtureReadiness",
+            "qualifies_product_performance": False,
+            "code": "MALFORMED_BUNDLE",
+            "detail": "missing positive predeclared_blocks or blocks list",
+        }
+
+    retained_blocks: list[dict[str, Any]] = []
+    valid_blocks: list[dict[str, Any]] = []
+    invalid_blocks: list[dict[str, Any]] = []
+
+    for idx, blk in enumerate(blocks):
+        inv_id = blk.get("invocation_id")
+        boots = blk.get("boots")
+        entry_record = {
+            "block_index": idx,
+            "invocation_id": inv_id,
+            "boot_count": len(boots) if isinstance(boots, list) else 0,
+        }
+        retained_blocks.append(entry_record)
+        if not isinstance(boots, list) or len(boots) != 4:
+            invalid_blocks.append({
+                **entry_record,
+                "reason": "BLOCK_INCOMPLETE_MISSING_BOOT",
+                "detail": f"block {idx} has {entry_record['boot_count']} boots, expected 4 (ABBA)",
+            })
+            continue
+
+        roles = tuple(b.get("role") for b in boots)
+        if roles != EXPECTED_ABBA_ORDER:
+            invalid_blocks.append({
+                **entry_record,
+                "reason": "ABBA_ORDER_MISMATCH",
+                "detail": f"block {idx} roles {roles!r} != {EXPECTED_ABBA_ORDER!r}",
+            })
+            continue
+
+        # Check boot identity prefix matches assigned role AND unique boot IDs within block!
+        seen_ids: set[str] = set()
+        mismatch: str | None = None
+        for pos, b in enumerate(boots):
+            bid = b.get("boot_id")
+            role = b.get("role")
+            expected_prefix = f"{role}-"
+            if not isinstance(bid, str) or bid in seen_ids:
+                mismatch = f"duplicate or missing boot_id at pos {pos}"
+                break
+            seen_ids.add(bid)
+            if not bid.startswith(expected_prefix):
+                mismatch = f"boot_id {bid!r} assigned to role {role!r} at pos {pos}"
+                break
+            if b.get("invocation_id") != inv_id:
+                mismatch = f"boot {bid!r} invocation_id {b.get('invocation_id')!r} != {inv_id!r}"
+                break
+        if mismatch:
+            invalid_blocks.append({
+                **entry_record,
+                "reason": "ABBA_ASSIGNMENT_MISMATCH",
+                "detail": mismatch,
+            })
+            continue
+
+        # Check randomized lane bundle order is mirrored inside the ABBA quadruple:
+        # either identical across all 4 boots or mirrored second half (L, L, rev(L), rev(L)).
+        lanes = [b.get("lane_order") for b in boots]
+        if any(not isinstance(lo, list) or not lo for lo in lanes):
+            invalid_blocks.append({
+                **entry_record,
+                "reason": "MISSING_LANE_ORDER",
+                "detail": f"block {idx} missing lane_order list",
+            })
+            continue
+        same_all = lanes[0] == lanes[1] == lanes[2] == lanes[3]
+        mirrored_pair = (
+            lanes[0] == lanes[1]
+            and lanes[2] == lanes[3]
+            and lanes[2] == list(reversed(lanes[0]))
+        )
+        if not (same_all or mirrored_pair):
+            invalid_blocks.append({
+                **entry_record,
+                "reason": "LANE_MIRROR_MISMATCH",
+                "detail": f"block {idx} lane bundle not mirrored across ABBA pair",
+            })
+            continue
+
+        valid_blocks.append(blk)
+
+    stopping_violation = len(blocks) > predeclared
+    has_invalid = len(invalid_blocks) > 0
+    if stopping_violation:
+        status = "failed"
+        code = "STOPPING_RULE_VIOLATION"
+    elif has_invalid:
+        status = "failed"
+        code = invalid_blocks[0]["reason"]
+    elif len(valid_blocks) < MIN_ABBA_BLOCKS:
+        status = "failed"
+        code = "BELOW_SIX_BLOCK_FLOOR"
+    else:
+        status = "passed"
+        code = "OK"
+
+    return {
+        "status": status,
+        "embedding": "FixtureReadiness",
+        "qualifies_product_performance": False,
+        "code": code,
+        "predeclared_blocks": predeclared,
+        "retained_block_count": len(retained_blocks),
+        "valid_block_count": len(valid_blocks),
+        "invalid_block_count": len(invalid_blocks),
+        "invalid_blocks": invalid_blocks,
+        "retained_blocks": retained_blocks,
+    }
+
+
+# ---------------------------------------------------------------------------
+# `fos-5e0`: Incumbent contract matching & asymmetric durability refusal
+# ---------------------------------------------------------------------------
+
+def check_incumbent_contract(pair: dict[str, Any]) -> dict[str, Any]:
+    """Verify incumbent/candidate parity strictly BEFORE computing any performance ratio."""
+    cand = pair.get("candidate", {})
+    inc = pair.get("incumbent", {})
+
+    # Destructive storage preconditioning on bare metal requires explicit hardware authorization.
+    if pair.get("destructive_precondition") and not pair.get("hardware_authorized"):
+        return {
+            "status": "unavailable",
+            "embedding": "FixtureReadiness",
+            "qualifies_product_performance": False,
+            "code": "MISSING_HARDWARE_AUTHORIZATION",
+            "ratio_computed": False,
+            "ratio": None,
+        }
+
+    # Self-speedup without live external incumbent is MAINTENANCE, never a comparative win.
+    if cand.get("os") == inc.get("os") and not pair.get("allow_maintenance_self_compare", False):
+        return {
+            "status": "failed",
+            "embedding": "FixtureReadiness",
+            "qualifies_product_performance": False,
+            "code": "SELF_SPEEDUP_MAINTENANCE_ONLY",
+            "classification": "MAINTENANCE",
+            "ratio_computed": False,
+            "ratio": None,
+        }
+
+    # Asymmetric durability MUST be rejected BEFORE computing any ratio (`fos-5e0`)!
+    if cand.get("durability") != inc.get("durability"):
+        return {
+            "status": "failed",
+            "embedding": "FixtureReadiness",
+            "qualifies_product_performance": False,
+            "code": "ASYMMETRIC_DURABILITY",
+            "detail": f"candidate durability={cand.get('durability')!r} != incumbent durability={inc.get('durability')!r}",
+            "ratio_computed": False,
+            "ratio": None,
+        }
+
+    # Required matched environment metadata (§30.1).
+    for field in ("mitigations", "idle_state", "storage_preconditioning", "cache_state"):
+        if not cand.get(field) or not inc.get(field):
+            return {
+                "status": "failed",
+                "embedding": "FixtureReadiness",
+                "qualifies_product_performance": False,
+                "code": "MISSING_ENVIRONMENT_METADATA",
+                "detail": f"missing required field `{field}`",
+                "ratio_computed": False,
+                "ratio": None,
+            }
+        if cand.get(field) != inc.get(field):
+            return {
+                "status": "failed",
+                "embedding": "FixtureReadiness",
+                "qualifies_product_performance": False,
+                "code": "INCUMBENT_ENV_MISMATCH",
+                "detail": f"field `{field}` mismatch: cand={cand.get(field)!r} inc={inc.get(field)!r}",
+                "ratio_computed": False,
+                "ratio": None,
+            }
+
+    # Wrong output disqualifies regardless of speed!
+    if cand.get("output_sha256") != inc.get("output_sha256"):
+        return {
+            "status": "failed",
+            "embedding": "FixtureReadiness",
+            "qualifies_product_performance": False,
+            "code": "WRONG_OUTPUT_DISQUALIFIED",
+            "ratio_computed": False,
+            "ratio": None,
+        }
+
+    return {
+        "status": "passed",
+        "embedding": "FixtureReadiness",
+        "qualifies_product_performance": False,
+        "code": "CONTRACT_MATCHED",
+        "ratio_computed": True,
+    }
+
+
+# ---------------------------------------------------------------------------
+# `fos-k5c`: Paired log-ratio intervals, outlier retention, polarity & stopping rule
+# ---------------------------------------------------------------------------
+
+def evaluate_paired_series(spec: dict[str, Any]) -> dict[str, Any]:
+    """Compute exact geometric mean ratio & 95% Student-t CI on log(cand/inc) across all blocks.
+
+    - Retains ALL blocks (never drops outliers!).
+    - Rejects selective reruns exceeding `predeclared_blocks`.
+    - Handles both `cost` (lower is better: ratio < 1 -> WIN, ratio > 1 -> LOSS)
+      and `rate` (higher is better: ratio > 1 -> WIN, ratio < 1 -> LOSS).
+    - Checks variance/stability gate via geometric CV / half-width threshold.
+    """
+    polarity = spec.get("polarity")
+    if polarity not in ("cost", "rate"):
+        return {
+            "status": "failed",
+            "embedding": "FixtureReadiness",
+            "qualifies_product_performance": False,
+            "code": "INVALID_POLARITY",
+        }
+    predeclared = spec.get("predeclared_blocks", MIN_ABBA_BLOCKS)
+    pairs = spec.get("block_pairs", [])
+    max_log_sd = float(spec.get("max_log_sd", 0.25))
+
+    if not isinstance(pairs, list) or not pairs:
+        return {
+            "status": "unavailable",
+            "embedding": "FixtureReadiness",
+            "qualifies_product_performance": False,
+            "code": "EMPTY_SERIES",
+        }
+
+    if len(pairs) > predeclared:
+        return {
+            "status": "failed",
+            "embedding": "FixtureReadiness",
+            "qualifies_product_performance": False,
+            "code": "STOPPING_RULE_VIOLATION",
+            "detail": f"observed {len(pairs)} blocks exceeds predeclared stopping rule {predeclared}",
+            "retained_samples": len(pairs),
+        }
+
+    ratios: list[float] = []
+    log_ratios: list[float] = []
+    for idx, row in enumerate(pairs):
+        inc = float(row["incumbent"])
+        cand = float(row["candidate"])
+        if not (math.isfinite(inc) and math.isfinite(cand)) or inc <= 0.0 or cand <= 0.0:
+            return {
+                "status": "failed",
+                "embedding": "FixtureReadiness",
+                "qualifies_product_performance": False,
+                "code": "NON_POSITIVE_SAMPLE",
+                "detail": f"block {idx} has non-finite or non-positive measurement",
+            }
+        r = cand / inc
+        ratios.append(r)
+        log_ratios.append(math.log(r))
+
+    n = len(log_ratios)
+    mean_log = sum(log_ratios) / n
+    if n > 1:
+        var_log = sum((x - mean_log) ** 2 for x in log_ratios) / (n - 1)
+        sd_log = math.sqrt(var_log)
+        se_log = sd_log / math.sqrt(n)
+        t_val = t_critical_95(n - 1)
+        lo_log = mean_log - t_val * se_log
+        hi_log = mean_log + t_val * se_log
+    else:
+        sd_log = 0.0
+        lo_log = mean_log
+        hi_log = mean_log
+
+    geom_mean = math.exp(mean_log)
+    ci_low = math.exp(lo_log)
+    ci_high = math.exp(hi_log)
+    descriptive_only = n < MIN_ABBA_BLOCKS
+    variance_failed = sd_log > max_log_sd
+
+    if descriptive_only:
+        verdict = "DESCRIPTIVE_ONLY"
+    elif variance_failed:
+        verdict = "VARIANCE_GATE_FAILED"
+    elif polarity == "cost":
+        if ci_high < 1.0:
+            verdict = "WIN"
+        elif ci_low > 1.0:
+            verdict = "LOSS"
+        else:
+            verdict = "INCONCLUSIVE"
+    else:
+        if ci_low > 1.0:
+            verdict = "WIN"
+        elif ci_high < 1.0:
+            verdict = "LOSS"
+        else:
+            verdict = "INCONCLUSIVE"
+
+    return {
+        "status": "failed" if variance_failed else "passed",
+        "embedding": "FixtureReadiness",
+        "qualifies_product_performance": False,
+        "polarity": polarity,
+        "predeclared_blocks": predeclared,
+        "retained_samples": n,
+        "dropped_outliers": 0,
+        "descriptive_only": descriptive_only,
+        "geom_mean_ratio": round(geom_mean, 6),
+        "ci_95_low": round(ci_low, 6),
+        "ci_95_high": round(ci_high, 6),
+        "log_sd": round(sd_log, 6),
+        "variance_failed": variance_failed,
+        "verdict": verdict,
+    }
+
+
+# ---------------------------------------------------------------------------
+# `fos-ld3`: Scaling-cell failures & ledger honesty enforcement
+# ---------------------------------------------------------------------------
+
+def evaluate_scaling_and_ledger(report: dict[str, Any]) -> dict[str, Any]:
+    """Validate scaling cells and ledger claims.
+
+    - Any failed cell (e.g. high-core-count 128-core cell) MUST be preserved in the ledger
+      and MUST withhold BOTH scaling and magnitude claims (`fos-ld3`).
+    - Any measured claim without a matching ledger row fails (`MISSING_LEDGER_ROW`).
+    - Any `[TARGET]` row presented as a measured result fails (`TARGET_NOT_MEASUREMENT`).
+    """
+    cells = report.get("scaling_cells", [])
+    ledger_rows = report.get("ledger_rows", [])
+    claims = report.get("claims", [])
+
+    preserved_cells: list[dict[str, Any]] = []
+    failed_cores: list[int] = []
+    for cell in cells:
+        cores = int(cell["cores"])
+        cell_status = cell.get("status")
+        preserved_cells.append({
+            "cores": cores,
+            "status": cell_status,
+            "reason": cell.get("reason"),
+            "ratio": cell.get("ratio"),
+        })
+        if cell_status != "passed":
+            failed_cores.append(cores)
+
+    scaling_withheld = len(failed_cores) > 0
+    magnitude_withheld = len(failed_cores) > 0
+
+    ledger_by_id = {row["id"]: row for row in ledger_rows if isinstance(row, dict) and "id" in row}
+    ledger_violations: list[str] = []
+    for claim in claims:
+        cid = claim.get("ledger_id")
+        if cid not in ledger_by_id:
+            ledger_violations.append(f"MISSING_LEDGER_ROW:{cid}")
+            continue
+        row = ledger_by_id[cid]
+        if row.get("tag") == "[TARGET]" and claim.get("presented_as_measurement"):
+            ledger_violations.append(f"TARGET_NOT_MEASUREMENT:{cid}")
+
+    if ledger_violations:
+        status = "failed"
+        code = ledger_violations[0].split(":", 1)[0]
+    elif failed_cores:
+        status = "failed"
+        code = "SCALING_CELL_FAILED_CLAIMS_WITHHELD"
+    else:
+        status = "passed"
+        code = "LEDGER_VERIFIED"
+
+    return {
+        "status": status,
+        "embedding": "FixtureReadiness",
+        "qualifies_product_performance": False,
+        "code": code,
+        "preserved_cells": preserved_cells,
+        "failed_cells": failed_cores,
+        "scaling_claim_withheld": scaling_withheld,
+        "magnitude_claim_withheld": magnitude_withheld,
+        "ledger_violations": ledger_violations,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Built-in deterministic fixtures + CLI
+# ---------------------------------------------------------------------------
+
+def make_valid_abba_bundle(blocks: int = 6) -> dict[str, Any]:
+    out = []
+    lane_orders = [
+        ["PL-syscall", "PL-ipc", "PL-sched", "PL-vm", "PL-boot"],
+        ["PL-vm", "PL-boot", "PL-syscall", "PL-ipc", "PL-sched"],
+        ["PL-ipc", "PL-sched", "PL-vm", "PL-boot", "PL-syscall"],
+        ["PL-boot", "PL-syscall", "PL-vm", "PL-ipc", "PL-sched"],
+        ["PL-sched", "PL-vm", "PL-ipc", "PL-boot", "PL-syscall"],
+        ["PL-syscall", "PL-vm", "PL-boot", "PL-sched", "PL-ipc"],
+    ]
+    for i in range(blocks):
+        inv = f"inv-{i:02d}"
+        lo = lane_orders[i % len(lane_orders)]
+        boots = [
+            {"role": "incumbent", "boot_id": f"incumbent-{i}-a1", "invocation_id": inv, "lane_order": lo},
+            {"role": "candidate", "boot_id": f"candidate-{i}-b1", "invocation_id": inv, "lane_order": lo},
+            {"role": "candidate", "boot_id": f"candidate-{i}-b2", "invocation_id": inv, "lane_order": lo},
+            {"role": "incumbent", "boot_id": f"incumbent-{i}-a2", "invocation_id": inv, "lane_order": lo},
+        ]
+        out.append({"invocation_id": inv, "boots": boots})
+    return {
+        "predeclared_blocks": blocks,
+        "instrumentation_valid": True,
+        "blocks": out,
+    }
+
+
+def make_valid_incumbent_pair() -> dict[str, Any]:
+    common = {
+        "durability": "fsync-durable",
+        "mitigations": "spectre_v2=retpoline",
+        "idle_state": "C1-disabled",
+        "storage_preconditioning": "fixed-fill-4g-steady",
+        "cache_state": "cold-washed",
+        "output_sha256": "a" * 64,
+    }
+    return {
+        "candidate": {"os": "frankenos", **common},
+        "incumbent": {"os": "linux-6.12", **common},
+    }
+
+
+def run_cli_case(group: str, case: str) -> tuple[int, dict[str, Any]]:
+    if group == "abba":
+        bundle = make_valid_abba_bundle(6)
+        if case == "valid":
+            res = validate_abba_blocks(bundle)
+            return (0 if res["status"] == "passed" else 1), res
+        if case == "swapped-boot-id":
+            # Swap boot_id between pos 0 (incumbent) and pos 1 (candidate) in block 2!
+            b0 = bundle["blocks"][2]["boots"][0]
+            b1 = bundle["blocks"][2]["boots"][1]
+            b0["boot_id"], b1["boot_id"] = b1["boot_id"], b0["boot_id"]
+            res = validate_abba_blocks(bundle)
+            return (1 if res["status"] == "failed" else 0), res
+        if case == "missing-boot":
+            bundle["blocks"][4]["boots"].pop()
+            res = validate_abba_blocks(bundle)
+            return (1 if res["status"] == "failed" else 0), res
+        if case == "invalid-instrumentation":
+            bundle["instrumentation_valid"] = False
+            res = validate_abba_blocks(bundle)
+            return 2, res
+
+    if group == "incumbent":
+        pair = make_valid_incumbent_pair()
+        if case == "valid":
+            res = check_incumbent_contract(pair)
+            return (0 if res["status"] == "passed" else 1), res
+        if case == "asymmetric-durability":
+            pair["incumbent"]["durability"] = "buffered-volatile"
+            res = check_incumbent_contract(pair)
+            return (1 if res["status"] == "failed" else 0), res
+        if case == "wrong-output":
+            pair["candidate"]["output_sha256"] = "b" * 64
+            res = check_incumbent_contract(pair)
+            return (1 if res["status"] == "failed" else 0), res
+        if case == "missing-hw-auth":
+            pair["destructive_precondition"] = True
+            pair["hardware_authorized"] = False
+            res = check_incumbent_contract(pair)
+            return 2, res
+
+    if group == "interval":
+        # Known ratio series with ONE outlier (blocks 0..4 ~ 0.80, block 5 outlier = 0.95).
+        outlier_pairs = [
+            {"incumbent": 100.0, "candidate": 80.0},
+            {"incumbent": 100.0, "candidate": 81.0},
+            {"incumbent": 100.0, "candidate": 79.0},
+            {"incumbent": 100.0, "candidate": 80.0},
+            {"incumbent": 100.0, "candidate": 80.0},
+            {"incumbent": 100.0, "candidate": 95.0},
+        ]
+        if case == "outlier-cost":
+            res = evaluate_paired_series({
+                "polarity": "cost",
+                "predeclared_blocks": 6,
+                "block_pairs": outlier_pairs,
+                "max_log_sd": 0.25,
+            })
+            return (0 if res["status"] == "passed" else 1), res
+        if case == "polarity-rate-vs-cost":
+            # Ratio 1.20 across 6 blocks: WIN for rate, LOSS for cost!
+            pairs = [{"incumbent": 100.0, "candidate": 120.0} for _ in range(6)]
+            cost = evaluate_paired_series({"polarity": "cost", "predeclared_blocks": 6, "block_pairs": pairs})
+            rate = evaluate_paired_series({"polarity": "rate", "predeclared_blocks": 6, "block_pairs": pairs})
+            ok = cost["verdict"] == "LOSS" and rate["verdict"] == "WIN"
+            return (0 if ok else 1), {
+                "status": "passed" if ok else "failed",
+                "embedding": "FixtureReadiness",
+                "qualifies_product_performance": False,
+                "cost_verdict": cost["verdict"],
+                "rate_verdict": rate["verdict"],
+                "ratio": cost["geom_mean_ratio"],
+            }
+        if case == "stopping-rule-violation":
+            extra = [*outlier_pairs, {"incumbent": 100.0, "candidate": 79.0}]
+            res = evaluate_paired_series({
+                "polarity": "cost",
+                "predeclared_blocks": 6,
+                "block_pairs": extra,
+            })
+            return (1 if res["status"] == "failed" else 0), res
+        if case == "variable-fails-stability":
+            noisy = [
+                {"incumbent": 100.0, "candidate": 50.0},
+                {"incumbent": 100.0, "candidate": 160.0},
+                {"incumbent": 100.0, "candidate": 45.0},
+                {"incumbent": 100.0, "candidate": 170.0},
+                {"incumbent": 100.0, "candidate": 55.0},
+                {"incumbent": 100.0, "candidate": 150.0},
+            ]
+            res = evaluate_paired_series({
+                "polarity": "cost",
+                "predeclared_blocks": 6,
+                "block_pairs": noisy,
+                "max_log_sd": 0.25,
+            })
+            return (1 if res["status"] == "failed" else 0), res
+
+    if group == "ledger":
+        if case == "failed-high-core-cell":
+            res = evaluate_scaling_and_ledger({
+                "scaling_cells": [
+                    {"cores": 1, "status": "passed", "ratio": 0.85},
+                    {"cores": 8, "status": "passed", "ratio": 0.86},
+                    {"cores": 32, "status": "passed", "ratio": 0.88},
+                    {"cores": 128, "status": "failed", "reason": "lock_contention_timeout", "ratio": None},
+                ],
+                "ledger_rows": [],
+                "claims": [],
+            })
+            return (1 if res["status"] == "failed" else 0), res
+        if case == "target-as-measurement":
+            res = evaluate_scaling_and_ledger({
+                "scaling_cells": [{"cores": 1, "status": "passed", "ratio": 0.9}],
+                "ledger_rows": [{"id": "PL-syscall-target", "tag": "[TARGET]", "value": 100}],
+                "claims": [{"ledger_id": "PL-syscall-target", "presented_as_measurement": True}],
+            })
+            return (1 if res["status"] == "failed" else 0), res
+        if case == "missing-ledger-row":
+            res = evaluate_scaling_and_ledger({
+                "scaling_cells": [{"cores": 1, "status": "passed", "ratio": 0.9}],
+                "ledger_rows": [],
+                "claims": [{"ledger_id": "PL-ipc-unregistered", "presented_as_measurement": True}],
+            })
+            return (1 if res["status"] == "failed" else 0), res
+
+    return 2, {"status": "unavailable", "code": "UNKNOWN_CASE", "group": group, "case": case}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="LAB.08 G1 readiness checker")
+    parser.add_argument("group", choices=("abba", "incumbent", "interval", "ledger"))
+    parser.add_argument("--case", required=True)
+    args = parser.parse_args(argv)
+    code, payload = run_cli_case(args.group, args.case)
+    print(json.dumps(payload, sort_keys=True))
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
