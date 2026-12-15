@@ -26,8 +26,13 @@ use fos_image::gpt::{
     LayoutError, crc32, default_partition_specs, validate_gpt_image, write_gpt_tables,
 };
 use fos_image::journal::{ColdUpdateJournal, DebitOutcome, JournalError, JournalState, SlotId};
+use fos_image::update::{
+    BootResult, FormatTable, SignedChannelIndex, SignedSlotManifest, UpdateEngine, UpdateError,
+    WarmHealthDeclaration,
+};
 use fos_kernel_crypto::ed25519;
 use fos_kernel_crypto::sha256::sha256;
+use fos_lab::devices::{BlockFaultPlan, SimulatedBlockDevice};
 
 const TEST_SEED: [u8; 32] = [
     0x46, 0x4f, 0x53, 0x2d, 0x52, 0x45, 0x4c, 0x30, 0x31, 0x2d, 0x43, 0x48, 0x41, 0x4e, 0x4e, 0x45,
@@ -337,6 +342,8 @@ fn fos_01nn_deterministic_signed_sidecar_and_offset_tamper_refusal() {
 
 #[test]
 fn fos_m521_candidate_verification_layout_mismatch_and_boot_journal_trials() {
+    check_debit_recovery();
+    check_cold_cuts();
     let pk = public_key_from_seed(&TEST_SEED);
     let img_a = build_guest_image(&sample_spec(Arch::X86_64, 0x10)).unwrap();
     let img_b = build_guest_image(&sample_spec(Arch::X86_64, 0x20)).unwrap();
@@ -473,6 +480,124 @@ fn fos_m521_candidate_verification_layout_mismatch_and_boot_journal_trials() {
         ColdUpdateJournal::recover_from_partition(&jpart, &TEST_JOURNAL_KEY, 4),
         Err(JournalError::RecoveryEnvironmentRequired)
     );
+}
+
+fn armed_engine() -> UpdateEngine {
+    let manifest = |payload: &[u8]| {
+        SignedSlotManifest::create_signed(
+            "v1", "trial", payload, 7, false, FormatTable::v1(), &TEST_SEED,
+        )
+    };
+    let mut engine = UpdateEngine::bootstrap(
+        "lab",
+        public_key_from_seed(&TEST_SEED),
+        public_key_from_seed(&[7; 32]),
+        TEST_JOURNAL_KEY,
+        [8; 32],
+        manifest(b"A"),
+        b"A".to_vec(),
+    )
+    .unwrap();
+    let candidate = manifest(b"B");
+    let index = SignedChannelIndex::create_signed("lab", &candidate, 10, 20, &TEST_SEED);
+    engine.stage_inactive_slot(&index, candidate, b"B", 15, 1, None).unwrap();
+    engine.arm_trial(42, 2, Default::default(), None, 15).unwrap();
+    engine
+}
+
+fn check_debit_recovery() {
+    let mut engine = armed_engine();
+    assert!(matches!(
+        engine.loader_select_and_boot(100, true),
+        Ok(BootResult::LaunchedTrial { remaining_attempts: 2, .. })
+    ));
+    // The older arm still authenticates. Damage the published debit, not the spare.
+    engine.cold_partition[8192 + 511] ^= 1;
+    let boots = engine.next_boot_id;
+    let result = engine.loader_select_and_boot(200, false);
+    assert!(
+        matches!(result, Err(UpdateError::Journal(_))),
+        "a torn debit restored a spent attempt: {result:?}"
+    );
+    assert_eq!(engine.next_boot_id, boots);
+    assert_eq!(engine.cold_publications, 2);
+}
+
+fn check_cold_cuts() {
+    let mut engine = armed_engine();
+    let armed = engine.clone();
+    let first = engine.loader_select_and_boot(100, false).unwrap();
+    let BootResult::LaunchedTrial { boot_id, .. } = first else {
+        panic!("expected a first trial launch");
+    };
+    let health = |id| WarmHealthDeclaration::create(&[8; 32], 42, id, SlotId::SlotB, sha256(b"B"), 90);
+    engine.submit_health_declaration(health(boot_id), false, false).unwrap();
+    let debited = engine.clone();
+    let second = engine.loader_select_and_boot(200, false).unwrap();
+    let BootResult::LaunchedTrial { boot_id, .. } = second else {
+        panic!("expected a second trial launch");
+    };
+    let credited = engine.clone();
+    engine.submit_health_declaration(health(boot_id), false, false).unwrap();
+    let states = [armed, debited, credited, engine];
+    for (state, (generation, slot, remaining, credits)) in states.iter().zip([
+        (2, SlotId::SlotA, 3, 0),
+        (3, SlotId::SlotA, 2, 0),
+        (4, SlotId::SlotA, 1, 1),
+        (5, SlotId::SlotB, 0, 0),
+    ]) {
+        let j = state.recover_cold().unwrap();
+        assert_eq!(
+            (j.generation, j.committed_slot, j.remaining_attempts, j.healthy_credits),
+            (generation, slot, remaining, credits)
+        );
+    }
+
+    // Each lab frame holds a single sector. Read the torn payload directly
+    // so the simulator's outer checksum cannot mask a journal recovery bug.
+    for (step, pair) in states.windows(2).enumerate() {
+        let (before, after) = (&pair[0], &pair[1]);
+        let off = [8192, 0, 8192][step];
+        let spare = 8192 - off;
+        let sector = |start| start..start + 512;
+        assert_eq!(
+            before.cold_partition[sector(spare)], after.cold_partition[sector(spare)],
+            "active sector overwritten at step {step}"
+        );
+        let new = &after.cold_partition[sector(off)];
+        let mut disk = SimulatedBlockDevice::new(1, 512 + 28, BlockFaultPlan::default());
+        let header = disk.raw_sector(0).unwrap().len() - disk.payload_capacity();
+        disk.write_block(0, &before.cold_partition[sector(off)]).unwrap();
+        disk.flush().unwrap();
+        disk.write_block(0, new).unwrap();
+        for cut in 0..=512 {
+            let mut crash = disk.clone();
+            crash.fault_plan.tear_last_unflushed_at = Some(header + cut);
+            assert_eq!(crash.inject_power_loss(), [0]);
+            let torn = &crash.raw_sector(0).unwrap()[header..];
+            let mut media = before.cold_partition.clone();
+            media[sector(off)].copy_from_slice(torn);
+            for (owner, available) in [(before, true), (after, torn == new)] {
+                let mut reboot = owner.clone();
+                reboot.cold_partition.clone_from(&media);
+                let (generation, digest) = owner.cold_selector();
+                let loader = fos_boot::cold::recover(&media, &TEST_JOURNAL_KEY, generation, digest, 7);
+                let host = reboot.recover_cold();
+                let context = || format!("step={step} cut={cut} generation={generation}");
+                if available {
+                    let expected = owner.recover_cold().unwrap();
+                    assert_eq!(host, Ok(expected.clone()), "host {}", context());
+                    assert_eq!(
+                        loader, Ok(&expected.encode_segment(&TEST_JOURNAL_KEY)),
+                        "loader {}", context()
+                    );
+                } else {
+                    assert!(host.is_err() && loader.is_err(), "resurrected debit {}", context());
+                }
+            }
+        }
+    }
+    println!("fos-8anmv Simulated transitions=3 byte_cuts=513 selectors=2 comparisons=3078");
 }
 
 #[test]

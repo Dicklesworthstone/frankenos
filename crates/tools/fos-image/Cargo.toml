@@ -10,6 +10,10 @@ publish = false
 [dependencies]
 fos-kernel-crypto = { path = "../../lab/fos-kernel-crypto" }
 
+[dev-dependencies]
+fos-boot = { path = "../../frame/fos-boot" }
+fos-lab = { path = "../../lab/fos-lab" }
+
 [lints.rust]
 unsafe_code = "forbid"
 

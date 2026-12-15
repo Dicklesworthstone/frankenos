@@ -1,0 +1,2016 @@
+//! `STA.08 G3` (`fos-3uook`: `fos-uwmif`, `fos-g6uik`, `fos-hgl71`, `fos-sj7rg`,
+//! `fos-0c1ty`, `fos-sulbf`, `fos-jtrdg`): Complete A/B update protocol engine,
+//! cold vs warm journal separation, crash-cut enumeration across thresholds 1–3,
+//! `FloorPending` monotonic rollback-floor recovery, spent-authority persistence
+//! across rollback, generation-fenced post-commit migrations, and dual-corrupt-
+//! journal authenticated recovery (`§21.3`, `UCR-36`, `FOS-INV-17/26/29`).
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use fos_kernel_crypto::ed25519::verify as verify_ed25519;
+use fos_kernel_crypto::sha256::{HmacSha256, ct_eq, sha256};
+
+use crate::bootfs::hex_encode;
+use crate::ed25519_sign::{public_key_from_seed, sign as sign_ed25519};
+use crate::journal::{ColdUpdateJournal, DebitOutcome, JournalError, JournalState, SlotId};
+
+pub const CHANNEL_INDEX_DOMAIN: &[u8] = b"FOS-CHANNEL-INDEX-V1\0";
+pub const SLOT_MANIFEST_DOMAIN: &[u8] = b"FOS-SLOT-MANIFEST-V1\0";
+pub const WARM_HEALTH_DOMAIN: &[u8] = b"FOS-WARM-UPDATE-V1\0";
+pub const FLOOR_AUTH_DOMAIN: &[u8] = b"FOS-FLOOR-AUTH-V1\0";
+pub const MAX_ORDINARY_COLD_PUBLICATIONS: u64 = 5;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FormatTable {
+    pub witness_read_min: u16,
+    pub witness_read_max: u16,
+    pub witness_write_ver: u16,
+    pub fs_read_min: u16,
+    pub fs_read_max: u16,
+    pub fs_write_ver: u16,
+    pub journal_ver: u16,
+}
+
+impl FormatTable {
+    pub fn v1() -> Self {
+        Self {
+            witness_read_min: 1,
+            witness_read_max: 1,
+            witness_write_ver: 1,
+            fs_read_min: 1,
+            fs_read_max: 1,
+            fs_write_ver: 1,
+            journal_ver: 1,
+        }
+    }
+
+    pub fn dual_reader_v1_v2(write_ver: u16) -> Self {
+        Self {
+            witness_read_min: 1,
+            witness_read_max: 2,
+            witness_write_ver: write_ver,
+            fs_read_min: 1,
+            fs_read_max: 2,
+            fs_write_ver: write_ver,
+            journal_ver: 1,
+        }
+    }
+
+    /// True if `self` can read every Witness and FS version written by `other`.
+    pub fn can_read_written_by(&self, other: &Self) -> bool {
+        other.witness_write_ver >= self.witness_read_min
+            && other.witness_write_ver <= self.witness_read_max
+            && other.fs_write_ver >= self.fs_read_min
+            && other.fs_write_ver <= self.fs_read_max
+            && self.journal_ver == other.journal_ver
+    }
+
+    pub fn encode(&self) -> [u8; 14] {
+        let mut out = [0u8; 14];
+        out[0..2].copy_from_slice(&self.witness_read_min.to_le_bytes());
+        out[2..4].copy_from_slice(&self.witness_read_max.to_le_bytes());
+        out[4..6].copy_from_slice(&self.witness_write_ver.to_le_bytes());
+        out[6..8].copy_from_slice(&self.fs_read_min.to_le_bytes());
+        out[8..10].copy_from_slice(&self.fs_read_max.to_le_bytes());
+        out[10..12].copy_from_slice(&self.fs_write_ver.to_le_bytes());
+        out[12..14].copy_from_slice(&self.journal_ver.to_le_bytes());
+        out
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedSlotManifest {
+    pub version: String,
+    pub build_id: String,
+    pub payload_digest: [u8; 32],
+    pub payload_len: u64,
+    pub rollback_counter: u64,
+    pub security_release: bool,
+    pub formats: FormatTable,
+    pub signature: [u8; 64],
+}
+
+impl SignedSlotManifest {
+    pub fn signing_message(&self) -> Vec<u8> {
+        let mut msg = Vec::with_capacity(128);
+        msg.extend_from_slice(SLOT_MANIFEST_DOMAIN);
+        msg.extend_from_slice(&(self.version.len() as u32).to_le_bytes());
+        msg.extend_from_slice(self.version.as_bytes());
+        msg.extend_from_slice(&(self.build_id.len() as u32).to_le_bytes());
+        msg.extend_from_slice(self.build_id.as_bytes());
+        msg.extend_from_slice(&self.payload_digest);
+        msg.extend_from_slice(&self.payload_len.to_le_bytes());
+        msg.extend_from_slice(&self.rollback_counter.to_le_bytes());
+        msg.push(u8::from(self.security_release));
+        msg.extend_from_slice(&self.formats.encode());
+        msg
+    }
+
+    pub fn manifest_digest(&self) -> [u8; 32] {
+        sha256(&self.signing_message())
+    }
+
+    pub fn create_signed(
+        version: &str,
+        build_id: &str,
+        payload: &[u8],
+        rollback_counter: u64,
+        security_release: bool,
+        formats: FormatTable,
+        signing_seed: &[u8; 32],
+    ) -> Self {
+        let mut m = Self {
+            version: version.to_string(),
+            build_id: build_id.to_string(),
+            payload_digest: sha256(payload),
+            payload_len: payload.len() as u64,
+            rollback_counter,
+            security_release,
+            formats,
+            signature: [0u8; 64],
+        };
+        let msg = m.signing_message();
+        m.signature = sign_ed25519(signing_seed, &msg);
+        m
+    }
+
+    pub fn verify_signature(&self, root_pubkey: &[u8; 32]) -> bool {
+        let msg = self.signing_message();
+        verify_ed25519(root_pubkey, &msg, &self.signature).is_ok()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedChannelIndex {
+    pub channel_id: String,
+    pub latest_manifest_digest: [u8; 32],
+    pub issued_at_secs: u64,
+    pub expires_at_secs: u64,
+    pub signature: [u8; 64],
+}
+
+impl SignedChannelIndex {
+    pub fn signing_message(&self) -> Vec<u8> {
+        let mut msg = Vec::with_capacity(96);
+        msg.extend_from_slice(CHANNEL_INDEX_DOMAIN);
+        msg.extend_from_slice(&(self.channel_id.len() as u32).to_le_bytes());
+        msg.extend_from_slice(self.channel_id.as_bytes());
+        msg.extend_from_slice(&self.latest_manifest_digest);
+        msg.extend_from_slice(&self.issued_at_secs.to_le_bytes());
+        msg.extend_from_slice(&self.expires_at_secs.to_le_bytes());
+        msg
+    }
+
+    pub fn create_signed(
+        channel_id: &str,
+        manifest: &SignedSlotManifest,
+        issued_at_secs: u64,
+        expires_at_secs: u64,
+        signing_seed: &[u8; 32],
+    ) -> Self {
+        let mut idx = Self {
+            channel_id: channel_id.to_string(),
+            latest_manifest_digest: manifest.manifest_digest(),
+            issued_at_secs,
+            expires_at_secs,
+            signature: [0u8; 64],
+        };
+        let msg = idx.signing_message();
+        idx.signature = sign_ed25519(signing_seed, &msg);
+        idx
+    }
+
+    pub fn verify(&self, root_pubkey: &[u8; 32], now_secs: u64) -> Result<(), UpdateError> {
+        let msg = self.signing_message();
+        if verify_ed25519(root_pubkey, &msg, &self.signature).is_err() {
+            return Err(UpdateError::InvalidChannelSignature);
+        }
+        if now_secs > self.expires_at_secs {
+            return Err(UpdateError::ChannelIndexExpired {
+                now_secs,
+                expires_at_secs: self.expires_at_secs,
+            });
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WarmHealthDeclaration {
+    pub trial_id: u64,
+    pub boot_id: u64,
+    pub slot: SlotId,
+    pub booted_digest: [u8; 32],
+    pub declared_at_tick: u64,
+    pub mac: [u8; 32],
+}
+
+impl WarmHealthDeclaration {
+    fn compute_mac(
+        warm_key: &[u8; 32],
+        trial_id: u64,
+        boot_id: u64,
+        slot: SlotId,
+        booted_digest: &[u8; 32],
+        declared_at_tick: u64,
+    ) -> [u8; 32] {
+        let mut msg = Vec::with_capacity(80);
+        msg.extend_from_slice(WARM_HEALTH_DOMAIN);
+        msg.extend_from_slice(&trial_id.to_le_bytes());
+        msg.extend_from_slice(&boot_id.to_le_bytes());
+        msg.push(slot as u8);
+        msg.extend_from_slice(booted_digest);
+        msg.extend_from_slice(&declared_at_tick.to_le_bytes());
+        let mut mac = HmacSha256::new(warm_key);
+        mac.update(&msg);
+        mac.finalize()
+    }
+
+    pub fn create(
+        warm_key: &[u8; 32],
+        trial_id: u64,
+        boot_id: u64,
+        slot: SlotId,
+        booted_digest: [u8; 32],
+        declared_at_tick: u64,
+    ) -> Self {
+        let mac = Self::compute_mac(
+            warm_key,
+            trial_id,
+            boot_id,
+            slot,
+            &booted_digest,
+            declared_at_tick,
+        );
+        Self {
+            trial_id,
+            boot_id,
+            slot,
+            booted_digest,
+            declared_at_tick,
+            mac,
+        }
+    }
+
+    pub fn verify_mac(&self, warm_key: &[u8; 32]) -> bool {
+        let expected = Self::compute_mac(
+            warm_key,
+            self.trial_id,
+            self.boot_id,
+            self.slot,
+            &self.booted_digest,
+            self.declared_at_tick,
+        );
+        ct_eq(&expected, &self.mac)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WarmWitnessRecord {
+    pub seq: u64,
+    pub format_version: u16,
+    pub kind: String,
+    pub trial_id: u64,
+    pub boot_id: u64,
+    pub payload_digest: [u8; 32],
+    pub prev_hash: [u8; 32],
+    pub record_hash: [u8; 32],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FloorTransitionAuth {
+    pub auth_id: u64,
+    pub host_id: String,
+    pub old_floor: u64,
+    pub target_floor: u64,
+    pub release_digest: [u8; 32],
+    pub allow_fallback_loss: bool,
+    pub expires_at_secs: u64,
+    pub signature: [u8; 64],
+}
+
+impl FloorTransitionAuth {
+    pub fn signing_message(&self) -> Vec<u8> {
+        let mut msg = Vec::with_capacity(112);
+        msg.extend_from_slice(FLOOR_AUTH_DOMAIN);
+        msg.extend_from_slice(&self.auth_id.to_le_bytes());
+        msg.extend_from_slice(&(self.host_id.len() as u32).to_le_bytes());
+        msg.extend_from_slice(self.host_id.as_bytes());
+        msg.extend_from_slice(&self.old_floor.to_le_bytes());
+        msg.extend_from_slice(&self.target_floor.to_le_bytes());
+        msg.extend_from_slice(&self.release_digest);
+        msg.push(u8::from(self.allow_fallback_loss));
+        msg.extend_from_slice(&self.expires_at_secs.to_le_bytes());
+        msg
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_signed(
+        auth_id: u64,
+        host_id: &str,
+        old_floor: u64,
+        target_floor: u64,
+        release_digest: [u8; 32],
+        allow_fallback_loss: bool,
+        expires_at_secs: u64,
+        admin_seed: &[u8; 32],
+    ) -> Self {
+        let mut a = Self {
+            auth_id,
+            host_id: host_id.to_string(),
+            old_floor,
+            target_floor,
+            release_digest,
+            allow_fallback_loss,
+            expires_at_secs,
+            signature: [0u8; 64],
+        };
+        let msg = a.signing_message();
+        a.signature = sign_ed25519(admin_seed, &msg);
+        a
+    }
+
+    pub fn verify(&self, admin_pubkey: &[u8; 32], host_id: &str, now_secs: u64) -> Result<(), UpdateError> {
+        let msg = self.signing_message();
+        if verify_ed25519(admin_pubkey, &msg, &self.signature).is_err() {
+            return Err(UpdateError::InvalidFloorAuthorization);
+        }
+        if self.host_id != host_id {
+            return Err(UpdateError::InvalidFloorAuthorization);
+        }
+        if now_secs > self.expires_at_secs {
+            return Err(UpdateError::FloorAuthorizationExpired);
+        }
+        if self.target_floor < self.old_floor {
+            return Err(UpdateError::FloorDecreaseForbidden {
+                current: self.old_floor,
+                requested: self.target_floor,
+            });
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecutionPhase {
+    PreSeparatorLoader,
+    PostSeparatorService,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FloorPendingFence {
+    pub auth_id: u64,
+    pub old_floor: u64,
+    pub target_floor: u64,
+    pub committed_slot: SlotId,
+    pub committed_digest: [u8; 32],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MonotonicNvCounter {
+    actual_value: u64,
+    physical_writes: u64,
+}
+
+impl MonotonicNvCounter {
+    pub fn new(initial: u64) -> Self {
+        Self {
+            actual_value: initial,
+            physical_writes: 0,
+        }
+    }
+
+    pub fn read(&self) -> u64 {
+        self.actual_value
+    }
+
+    pub fn physical_writes(&self) -> u64 {
+        self.physical_writes
+    }
+
+    /// Increment strictly by +1. If `drop_reply` is true, the physical NV
+    /// increment succeeds before returning `LostCounterReply` so recovery must
+    /// reread the counter rather than double-incrementing (`fos-sj7rg`).
+    pub fn increment_once(&mut self, drop_reply: bool) -> Result<u64, UpdateError> {
+        self.actual_value = self.actual_value.saturating_add(1);
+        self.physical_writes = self.physical_writes.saturating_add(1);
+        if drop_reply {
+            return Err(UpdateError::LostCounterReply);
+        }
+        Ok(self.actual_value)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SlotStatus {
+    Committed,
+    Staged,
+    Trial,
+    Retired,
+    FailedTrial,
+    CorruptPartial,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlotRecord {
+    pub slot: SlotId,
+    pub manifest: SignedSlotManifest,
+    pub payload: Vec<u8>,
+    pub status: SlotStatus,
+    pub trial_settings: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecoveryReader {
+    pub reader_id: String,
+    pub formats: FormatTable,
+    pub pinned_on_recovery_medium: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MigrationFence {
+    pub write_generation: u64,
+    pub active_write_format_ver: u16,
+    pub recovery_readers: BTreeMap<String, RecoveryReader>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HealthCreditOutcome {
+    CreditedPendingMore { credits: u8, required: u8 },
+    Committed { slot: SlotId, floor_pending: bool },
+    DuplicateIgnored { boot_id: u64 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootResult {
+    LaunchedCommitted { slot: SlotId, boot_id: u64 },
+    LaunchedTrial {
+        slot: SlotId,
+        trial_id: u64,
+        boot_id: u64,
+        remaining_attempts: u8,
+    },
+    RolledBackToCommitted {
+        slot: SlotId,
+        excluded_trial_id: u64,
+        boot_id: u64,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateError {
+    Journal(JournalError),
+    InvalidChannelSignature,
+    ChannelIndexExpired { now_secs: u64, expires_at_secs: u64 },
+    ChannelManifestDigestMismatch,
+    InvalidManifestSignature,
+    PayloadDigestMismatch,
+    RollbackBelowFloor { candidate: u64, floor: u64 },
+    IncompatibleFormatTable,
+    StagingInterrupted { written_chunks: usize, total_chunks: usize },
+    NotStaged,
+    FloorPendingBlocksOperation,
+    SecurityReleaseRequiresFloorAuth,
+    InvalidFloorAuthorization,
+    FloorAuthorizationExpired,
+    FloorDecreaseForbidden { current: u64, requested: u64 },
+    FloorAuthAlreadyConsumed(u64),
+    PostSeparatorFloorIncrementForbidden,
+    LostCounterReply,
+    FloorOutOfRange { observed: u64, old: u64, target: u64 },
+    NoFloorPending,
+    StaleOrForeignHealthDeclaration,
+    InvalidWarmMac,
+    HealthDeadlineMissed { declared_at: u64, deadline: u64 },
+    GrantAlreadySpent(String),
+    MigrationForbiddenDuringTrial,
+    MissingCompatibleRecoveryReader { required_old_ver: u16, target_new_ver: u16 },
+    StaleWriterGenerationFenced { writer_gen: u64, active_gen: u64 },
+    TrialLogUndecodableByCommitted { seq: u64, format_ver: u16 },
+    NoRecoverableCommittedSlot,
+}
+
+impl std::fmt::Display for UpdateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl From<JournalError> for UpdateError {
+    fn from(err: JournalError) -> Self {
+        Self::Journal(err)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct UpdateEngine {
+    pub host_id: String,
+    pub root_pubkey: [u8; 32],
+    pub admin_pubkey: [u8; 32],
+    pub cold_key: [u8; 32],
+    pub warm_key: [u8; 32],
+    pub esp_a: Vec<u8>,
+    pub esp_b: Vec<u8>,
+    pub esp_writes: u64,
+    pub slot_a: Option<SlotRecord>,
+    pub slot_b: Option<SlotRecord>,
+    pub cold_partition: Vec<u8>,
+    pub cold_publications: u64,
+    pub nv_floor: MonotonicNvCounter,
+    pub floor_pending: Option<FloorPendingFence>,
+    pub consumed_floor_auths: BTreeSet<u64>,
+    pub next_boot_id: u64,
+    pub active_boot_id: Option<u64>,
+    pub active_boot_deadline: u64,
+    pub credited_boot_ids: BTreeSet<u64>,
+    pub pending_warm_health: Option<WarmHealthDeclaration>,
+    pub witness_records: Vec<WarmWitnessRecord>,
+    pub committed_early_config: BTreeMap<String, String>,
+    pub trial_early_config: Option<BTreeMap<String, String>>,
+    pub spent_grants: BTreeSet<String>,
+    pub retired_digests: BTreeSet<[u8; 32]>,
+    pub failed_trial_digests: BTreeSet<[u8; 32]>,
+    pub migration_fence: MigrationFence,
+    pub pending_security_floor_auth: Option<FloorTransitionAuth>,
+}
+
+impl UpdateEngine {
+    pub fn bootstrap(
+        host_id: &str,
+        root_pubkey: [u8; 32],
+        admin_pubkey: [u8; 32],
+        cold_key: [u8; 32],
+        warm_key: [u8; 32],
+        initial_manifest: SignedSlotManifest,
+        initial_payload: Vec<u8>,
+    ) -> Result<Self, UpdateError> {
+        if !initial_manifest.verify_signature(&root_pubkey) {
+            return Err(UpdateError::InvalidManifestSignature);
+        }
+        if sha256(&initial_payload) != initial_manifest.payload_digest {
+            return Err(UpdateError::PayloadDigestMismatch);
+        }
+        let initial_floor = initial_manifest.rollback_counter;
+        let cold = ColdUpdateJournal::new_idle(
+            SlotId::SlotA,
+            initial_manifest.payload_digest,
+            initial_floor,
+        );
+        let mut cold_partition = vec![0u8; 16384];
+        cold.write_to_partition(&mut cold_partition, &cold_key)?;
+
+        let mut early = BTreeMap::new();
+        early.insert("witnessd.mode".to_string(), "strict".to_string());
+        early.insert("blockd.flush".to_string(), "fua".to_string());
+
+        let mut readers = BTreeMap::new();
+        readers.insert(
+            "recovery-reader-v1".to_string(),
+            RecoveryReader {
+                reader_id: "recovery-reader-v1".to_string(),
+                formats: initial_manifest.formats.clone(),
+                pinned_on_recovery_medium: true,
+            },
+        );
+
+        let write_ver = initial_manifest.formats.witness_write_ver;
+        Ok(Self {
+            host_id: host_id.to_string(),
+            root_pubkey,
+            admin_pubkey,
+            cold_key,
+            warm_key,
+            esp_a: b"FOS-ESP-A-STAGE0-FROZEN-V1".to_vec(),
+            esp_b: b"FOS-ESP-B-STAGE0-FROZEN-V1".to_vec(),
+            esp_writes: 0,
+            slot_a: Some(SlotRecord {
+                slot: SlotId::SlotA,
+                manifest: initial_manifest,
+                payload: initial_payload,
+                status: SlotStatus::Committed,
+                trial_settings: BTreeMap::new(),
+            }),
+            slot_b: None,
+            cold_partition,
+            cold_publications: 0,
+            nv_floor: MonotonicNvCounter::new(initial_floor),
+            floor_pending: None,
+            consumed_floor_auths: BTreeSet::new(),
+            next_boot_id: 1,
+            active_boot_id: None,
+            active_boot_deadline: 0,
+            credited_boot_ids: BTreeSet::new(),
+            pending_warm_health: None,
+            witness_records: Vec::new(),
+            committed_early_config: early,
+            trial_early_config: None,
+            spent_grants: BTreeSet::new(),
+            retired_digests: BTreeSet::new(),
+            failed_trial_digests: BTreeSet::new(),
+            migration_fence: MigrationFence {
+                write_generation: 1,
+                active_write_format_ver: write_ver,
+                recovery_readers: readers,
+            },
+            pending_security_floor_auth: None,
+        })
+    }
+
+    pub fn recover_cold(&self) -> Result<ColdUpdateJournal, UpdateError> {
+        let min_floor = self.nv_floor.read();
+        let rec = ColdUpdateJournal::recover_from_partition(
+            &self.cold_partition,
+            &self.cold_key,
+            min_floor,
+        )?;
+        Ok(rec.journal)
+    }
+
+    fn publish_cold(&mut self, j: &ColdUpdateJournal) -> Result<(), UpdateError> {
+        j.write_to_partition(&mut self.cold_partition, &self.cold_key)?;
+        self.cold_publications = self.cold_publications.saturating_add(1);
+        Ok(())
+    }
+
+    pub fn slot(&self, id: SlotId) -> Option<&SlotRecord> {
+        match id {
+            SlotId::SlotA => self.slot_a.as_ref(),
+            SlotId::SlotB => self.slot_b.as_ref(),
+        }
+    }
+
+    fn slot_mut(&mut self, id: SlotId) -> &mut Option<SlotRecord> {
+        match id {
+            SlotId::SlotA => &mut self.slot_a,
+            SlotId::SlotB => &mut self.slot_b,
+        }
+    }
+
+    pub fn esp_digests(&self) -> ([u8; 32], [u8; 32]) {
+        (sha256(&self.esp_a), sha256(&self.esp_b))
+    }
+
+    pub fn append_witness_record(
+        &mut self,
+        format_version: u16,
+        kind: &str,
+        trial_id: u64,
+        boot_id: u64,
+        payload_digest: [u8; 32],
+    ) -> WarmWitnessRecord {
+        let prev_hash = self
+            .witness_records
+            .last()
+            .map_or([0u8; 32], |r| r.record_hash);
+        let seq = (self.witness_records.len() as u64) + 1;
+        let mut buf = Vec::with_capacity(96);
+        buf.extend_from_slice(&seq.to_le_bytes());
+        buf.extend_from_slice(&format_version.to_le_bytes());
+        buf.extend_from_slice(kind.as_bytes());
+        buf.extend_from_slice(&trial_id.to_le_bytes());
+        buf.extend_from_slice(&boot_id.to_le_bytes());
+        buf.extend_from_slice(&payload_digest);
+        buf.extend_from_slice(&prev_hash);
+        let rec = WarmWitnessRecord {
+            seq,
+            format_version,
+            kind: kind.to_string(),
+            trial_id,
+            boot_id,
+            payload_digest,
+            prev_hash,
+            record_hash: sha256(&buf),
+        };
+        self.witness_records.push(rec.clone());
+        rec
+    }
+
+    /// §21.3 step 1 (*Stage*): validate signed channel index & expiry, manifest
+    /// signature, anti-rollback floor, and format compatibility, then stream
+    /// chunks strictly to the inactive slot with ZERO FAT/ESP writes and ZERO
+    /// cold-journal publications (`fos-uwmif`).
+    pub fn stage_inactive_slot(
+        &mut self,
+        channel_index: &SignedChannelIndex,
+        manifest: SignedSlotManifest,
+        payload: &[u8],
+        now_secs: u64,
+        chunk_count: usize,
+        interrupt_after_chunks: Option<usize>,
+    ) -> Result<SlotId, UpdateError> {
+        if self.floor_pending.is_some() {
+            return Err(UpdateError::FloorPendingBlocksOperation);
+        }
+        channel_index.verify(&self.root_pubkey, now_secs)?;
+        if channel_index.latest_manifest_digest != manifest.manifest_digest() {
+            return Err(UpdateError::ChannelManifestDigestMismatch);
+        }
+        if !manifest.verify_signature(&self.root_pubkey) {
+            return Err(UpdateError::InvalidManifestSignature);
+        }
+        if sha256(payload) != manifest.payload_digest || payload.len() as u64 != manifest.payload_len
+        {
+            return Err(UpdateError::PayloadDigestMismatch);
+        }
+        let cold = self.recover_cold()?;
+        let effective_floor = cold.anti_rollback_floor.max(self.nv_floor.read());
+        if manifest.rollback_counter < effective_floor {
+            return Err(UpdateError::RollbackBelowFloor {
+                candidate: manifest.rollback_counter,
+                floor: effective_floor,
+            });
+        }
+        let committed = self
+            .slot(cold.committed_slot)
+            .ok_or(UpdateError::NoRecoverableCommittedSlot)?;
+        if !manifest.formats.can_read_written_by(&committed.manifest.formats) {
+            return Err(UpdateError::IncompatibleFormatTable);
+        }
+
+        let target_slot = cold.committed_slot.other();
+        let total_chunks = chunk_count.max(1);
+        let chunk_size = payload.len().div_ceil(total_chunks).max(1);
+        let mut written = Vec::with_capacity(payload.len());
+
+        for idx in 0..total_chunks {
+            if let Some(cut) = interrupt_after_chunks
+                && idx >= cut
+            {
+                // Leave partial corrupted inactive slot; committed slot & ESPs untouched!
+                *self.slot_mut(target_slot) = Some(SlotRecord {
+                    slot: target_slot,
+                    manifest,
+                    payload: written,
+                    status: SlotStatus::CorruptPartial,
+                    trial_settings: BTreeMap::new(),
+                });
+                return Err(UpdateError::StagingInterrupted {
+                    written_chunks: idx,
+                    total_chunks,
+                });
+            }
+            let start = idx * chunk_size;
+            let end = ((idx + 1) * chunk_size).min(payload.len());
+            if start < payload.len() {
+                written.extend_from_slice(&payload[start..end]);
+            }
+        }
+
+        // Readback verification before marking Staged.
+        if sha256(&written) != manifest.payload_digest {
+            return Err(UpdateError::PayloadDigestMismatch);
+        }
+        *self.slot_mut(target_slot) = Some(SlotRecord {
+            slot: target_slot,
+            manifest,
+            payload: written,
+            status: SlotStatus::Staged,
+            trial_settings: BTreeMap::new(),
+        });
+        Ok(target_slot)
+    }
+
+    /// §21.3 step 2 (*Arm*): freeze trial ID, verified candidate digest,
+    /// required healthy boot threshold `k in 1..=3`, and isolated trial config
+    /// copy in one cold publication. Security releases require conditional floor
+    /// authorization BEFORE arming.
+    pub fn arm_trial(
+        &mut self,
+        trial_id: u64,
+        required_healthy_boots: u8,
+        trial_settings: BTreeMap<String, String>,
+        security_floor_auth: Option<FloorTransitionAuth>,
+        now_secs: u64,
+    ) -> Result<SlotId, UpdateError> {
+        if self.floor_pending.is_some() {
+            return Err(UpdateError::FloorPendingBlocksOperation);
+        }
+        let mut cold = self.recover_cold()?;
+        let target_slot = cold.committed_slot.other();
+        let staged = self.slot(target_slot).ok_or(UpdateError::NotStaged)?;
+        if staged.status != SlotStatus::Staged {
+            return Err(UpdateError::NotStaged);
+        }
+        if !staged.manifest.verify_signature(&self.root_pubkey) {
+            return Err(UpdateError::InvalidManifestSignature);
+        }
+        if sha256(&staged.payload) != staged.manifest.payload_digest {
+            return Err(UpdateError::PayloadDigestMismatch);
+        }
+        let committed = self
+            .slot(cold.committed_slot)
+            .ok_or(UpdateError::NoRecoverableCommittedSlot)?;
+        // During trial, writes must remain readable by the prior committed image.
+        if !committed
+            .manifest
+            .formats
+            .can_read_written_by(&staged.manifest.formats)
+        {
+            return Err(UpdateError::IncompatibleFormatTable);
+        }
+        if staged.manifest.security_release {
+            let auth = security_floor_auth
+                .as_ref()
+                .ok_or(UpdateError::SecurityReleaseRequiresFloorAuth)?;
+            auth.verify(&self.admin_pubkey, &self.host_id, now_secs)?;
+            if auth.release_digest != staged.manifest.payload_digest
+                || auth.target_floor < staged.manifest.rollback_counter
+            {
+                return Err(UpdateError::InvalidFloorAuthorization);
+            }
+            if self.consumed_floor_auths.contains(&auth.auth_id) {
+                return Err(UpdateError::FloorAuthAlreadyConsumed(auth.auth_id));
+            }
+        }
+
+        let cand_digest = staged.manifest.payload_digest;
+        let cand_rollback = staged.manifest.rollback_counter;
+        cold.arm_trial(
+            trial_id,
+            target_slot,
+            cand_digest,
+            cand_rollback,
+            required_healthy_boots,
+        )?;
+        self.publish_cold(&cold)?;
+        self.trial_early_config = Some(trial_settings.clone());
+        if let Some(slot_rec) = self.slot_mut(target_slot).as_mut() {
+            slot_rec.status = SlotStatus::Trial;
+            slot_rec.trial_settings = trial_settings;
+        }
+        self.pending_security_floor_auth = security_floor_auth;
+        Ok(target_slot)
+    }
+
+    /// §21.3 step 3 (*Boot*): reconcile any pending warm health credit into the
+    /// cold publication together with the next attempt debit or terminal commit,
+    /// verify the selected slot manifest signature and floor before launch, and
+    /// persist the debit BEFORE transferring control (`fos-hgl71`).
+    pub fn loader_select_and_boot(
+        &mut self,
+        health_deadline_tick: u64,
+        cut_after_debit_before_launch: bool,
+    ) -> Result<BootResult, UpdateError> {
+        if self.floor_pending.is_some() {
+            return Err(UpdateError::FloorPendingBlocksOperation);
+        }
+        let mut cold = self.recover_cold()?;
+
+        // Reconcile any verified warm health evidence from the previous boot.
+        if let Some(warm) = self.pending_warm_health.take()
+            && cold.state == JournalState::Trial
+            && cold.outstanding_boot
+            && warm.verify_mac(&self.warm_key)
+            && warm.trial_id == cold.trial_id
+            && warm.slot == cold.candidate_slot
+            && warm.booted_digest == cold.candidate_digest
+            && self.active_boot_id == Some(warm.boot_id)
+            && !self.credited_boot_ids.contains(&warm.boot_id)
+        {
+            self.credited_boot_ids.insert(warm.boot_id);
+            let committed = cold.credit_healthy_boot(warm.trial_id, warm.booted_digest, false)?;
+            if committed {
+                self.finalize_commit_state(&mut cold)?;
+                self.publish_cold(&cold)?;
+                let boot_id = self.alloc_boot_id();
+                self.active_boot_id = Some(boot_id);
+                return Ok(BootResult::LaunchedCommitted {
+                    slot: cold.committed_slot,
+                    boot_id,
+                });
+            }
+            // Still needs more healthy boots; combine this credit with the next
+            // debit below in ONE cold publication (endurance <= 5 writes)!
+        }
+
+        let outcome = cold.debit_attempt_before_launch();
+        match outcome {
+            DebitOutcome::BootCommitted { slot } => {
+                self.verify_slot_bootable(slot, cold.anti_rollback_floor)?;
+                let boot_id = self.alloc_boot_id();
+                self.active_boot_id = Some(boot_id);
+                Ok(BootResult::LaunchedCommitted { slot, boot_id })
+            }
+            DebitOutcome::LaunchTrial {
+                slot,
+                trial_id,
+                remaining_attempts,
+            } => {
+                self.verify_slot_bootable(slot, cold.anti_rollback_floor)?;
+                // Persist debit BEFORE launching trial image!
+                self.publish_cold(&cold)?;
+                let boot_id = self.alloc_boot_id();
+                self.active_boot_id = Some(boot_id);
+                self.active_boot_deadline = health_deadline_tick;
+                if cut_after_debit_before_launch {
+                    // Power lost after debit: attempt is permanently consumed,
+                    // no health declaration arrives.
+                    return Ok(BootResult::LaunchedTrial {
+                        slot,
+                        trial_id,
+                        boot_id,
+                        remaining_attempts,
+                    });
+                }
+                Ok(BootResult::LaunchedTrial {
+                    slot,
+                    trial_id,
+                    boot_id,
+                    remaining_attempts,
+                })
+            }
+            DebitOutcome::FellBackToCommitted {
+                slot,
+                excluded_trial_id,
+            } => {
+                // Disqualify failed trial digest and discard trial settings!
+                self.failed_trial_digests.insert(cold.excluded_digest);
+                self.trial_early_config = None;
+                let failed_slot = slot.other();
+                if let Some(rec) = self.slot_mut(failed_slot).as_mut() {
+                    rec.status = SlotStatus::FailedTrial;
+                    rec.trial_settings.clear();
+                }
+                self.pending_security_floor_auth = None;
+                self.verify_slot_bootable(slot, cold.anti_rollback_floor)?;
+                self.publish_cold(&cold)?;
+                let boot_id = self.alloc_boot_id();
+                self.active_boot_id = Some(boot_id);
+                self.append_witness_record(
+                    self.migration_fence.active_write_format_ver,
+                    "StateChange.TrialRollback",
+                    excluded_trial_id,
+                    boot_id,
+                    cold.committed_digest,
+                );
+                Ok(BootResult::RolledBackToCommitted {
+                    slot,
+                    excluded_trial_id,
+                    boot_id,
+                })
+            }
+        }
+    }
+
+    fn verify_slot_bootable(&self, slot: SlotId, cold_floor: u64) -> Result<(), UpdateError> {
+        let rec = self
+            .slot(slot)
+            .ok_or(UpdateError::NoRecoverableCommittedSlot)?;
+        if !rec.manifest.verify_signature(&self.root_pubkey) {
+            return Err(UpdateError::InvalidManifestSignature);
+        }
+        if sha256(&rec.payload) != rec.manifest.payload_digest {
+            return Err(UpdateError::PayloadDigestMismatch);
+        }
+        let effective_floor = cold_floor.max(self.nv_floor.read());
+        if rec.manifest.rollback_counter < effective_floor {
+            return Err(UpdateError::RollbackBelowFloor {
+                candidate: rec.manifest.rollback_counter,
+                floor: effective_floor,
+            });
+        }
+        Ok(())
+    }
+
+    fn alloc_boot_id(&mut self) -> u64 {
+        let id = self.next_boot_id;
+        self.next_boot_id = self.next_boot_id.saturating_add(1);
+        id
+    }
+
+    fn finalize_commit_state(&mut self, cold: &mut ColdUpdateJournal) -> Result<bool, UpdateError> {
+        let new_slot = cold.committed_slot;
+        let old_slot = new_slot.other();
+        let taken_trial_cfg = self.trial_early_config.take();
+        if let Some(rec) = self.slot_mut(new_slot).as_mut() {
+            rec.status = SlotStatus::Committed;
+            rec.trial_settings.clear();
+        }
+        if let Some(trial_cfg) = taken_trial_cfg {
+            self.committed_early_config = trial_cfg;
+        }
+        if let Some(old_rec) = self.slot_mut(old_slot).as_mut() {
+            old_rec.status = SlotStatus::Retired;
+        }
+        let mut floor_pending = false;
+        if let Some(auth) = self.pending_security_floor_auth.take() {
+            self.consumed_floor_auths.insert(auth.auth_id);
+            self.floor_pending = Some(FloorPendingFence {
+                auth_id: auth.auth_id,
+                old_floor: auth.old_floor,
+                target_floor: auth.target_floor,
+                committed_slot: new_slot,
+                committed_digest: cold.committed_digest,
+            });
+            floor_pending = true;
+        }
+        Ok(floor_pending)
+    }
+
+    /// §21.3 step 4 (*Credit health and commit*): accept one authenticated warm
+    /// health declaration for the outstanding `(trial_id, boot_id, digest)`.
+    /// Duplicates are ignored idempotently; stale/foreign/late declarations are
+    /// rejected without mutating cold selector state (`fos-g6uik`, `fos-hgl71`).
+    pub fn submit_health_declaration(
+        &mut self,
+        decl: WarmHealthDeclaration,
+        persist_terminal_immediately: bool,
+        cut_before_witness_record: bool,
+    ) -> Result<HealthCreditOutcome, UpdateError> {
+        if !decl.verify_mac(&self.warm_key) {
+            return Err(UpdateError::InvalidWarmMac);
+        }
+        // Duplicate declaration for an already-credited boot ID is ignored!
+        if self.credited_boot_ids.contains(&decl.boot_id) {
+            return Ok(HealthCreditOutcome::DuplicateIgnored {
+                boot_id: decl.boot_id,
+            });
+        }
+        // Also ignore duplicate warm evidence buffered for the active boot ID.
+        if let Some(pending) = &self.pending_warm_health
+            && pending.boot_id == decl.boot_id
+            && pending.trial_id == decl.trial_id
+            && pending.booted_digest == decl.booted_digest
+        {
+            return Ok(HealthCreditOutcome::DuplicateIgnored {
+                boot_id: decl.boot_id,
+            });
+        }
+
+        let mut cold = self.recover_cold()?;
+        if cold.state != JournalState::Trial || !cold.outstanding_boot {
+            return Err(UpdateError::StaleOrForeignHealthDeclaration);
+        }
+        if self.active_boot_id != Some(decl.boot_id)
+            || decl.trial_id != cold.trial_id
+            || decl.slot != cold.candidate_slot
+            || decl.booted_digest != cold.candidate_digest
+        {
+            return Err(UpdateError::StaleOrForeignHealthDeclaration);
+        }
+        if decl.declared_at_tick > self.active_boot_deadline {
+            return Err(UpdateError::HealthDeadlineMissed {
+                declared_at: decl.declared_at_tick,
+                deadline: self.active_boot_deadline,
+            });
+        }
+
+        let next_credits = cold.healthy_credits.saturating_add(1);
+        let reaches_threshold = next_credits >= cold.required_healthy_boots;
+
+        if !reaches_threshold && !persist_terminal_immediately {
+            // Buffer verified warm evidence so it folds into the next debit's
+            // single cold publication (endurance <= 5 cold writes for 3 attempts).
+            self.pending_warm_health = Some(decl);
+            return Ok(HealthCreditOutcome::CreditedPendingMore {
+                credits: next_credits,
+                required: cold.required_healthy_boots,
+            });
+        }
+
+        self.credited_boot_ids.insert(decl.boot_id);
+        let committed = cold.credit_healthy_boot(decl.trial_id, decl.booted_digest, false)?;
+        if committed {
+            let floor_pending = self.finalize_commit_state(&mut cold)?;
+            self.publish_cold(&cold)?;
+            if !cut_before_witness_record {
+                self.append_witness_record(
+                    self.migration_fence.active_write_format_ver,
+                    "StateChange.TrialCommit",
+                    decl.trial_id,
+                    decl.boot_id,
+                    decl.booted_digest,
+                );
+            }
+            Ok(HealthCreditOutcome::Committed {
+                slot: cold.committed_slot,
+                floor_pending,
+            })
+        } else {
+            self.publish_cold(&cold)?;
+            Ok(HealthCreditOutcome::CreditedPendingMore {
+                credits: cold.healthy_credits,
+                required: cold.required_healthy_boots,
+            })
+        }
+    }
+
+    /// Watchdog reset when a trial boots and misses its health deadline without
+    /// declaring health: consumes the attempt with zero credit and triggers
+    /// next boot (which retries if attempts remain or rolls back).
+    pub fn watchdog_deadline_expired(&mut self) -> Result<BootResult, UpdateError> {
+        self.pending_warm_health = None;
+        self.loader_select_and_boot(self.active_boot_deadline.saturating_add(100), false)
+    }
+
+    /// §21.3 step 5 (*Raise the floor*): separate R3 transition installing a
+    /// `FloorPending` launch fence (`fos-sj7rg`).
+    pub fn initiate_floor_raise(
+        &mut self,
+        auth: FloorTransitionAuth,
+        now_secs: u64,
+    ) -> Result<(), UpdateError> {
+        if self.floor_pending.is_some() {
+            return Err(UpdateError::FloorPendingBlocksOperation);
+        }
+        auth.verify(&self.admin_pubkey, &self.host_id, now_secs)?;
+        if self.consumed_floor_auths.contains(&auth.auth_id) {
+            return Err(UpdateError::FloorAuthAlreadyConsumed(auth.auth_id));
+        }
+        let cold = self.recover_cold()?;
+        if cold.state != JournalState::Idle {
+            return Err(UpdateError::Journal(JournalError::TrialAlreadyActive(
+                cold.trial_id,
+            )));
+        }
+        let actual = self.nv_floor.read();
+        if auth.target_floor < actual {
+            return Err(UpdateError::FloorDecreaseForbidden {
+                current: actual,
+                requested: auth.target_floor,
+            });
+        }
+        if auth.old_floor != actual || auth.release_digest != cold.committed_digest {
+            return Err(UpdateError::InvalidFloorAuthorization);
+        }
+        self.consumed_floor_auths.insert(auth.auth_id);
+        self.floor_pending = Some(FloorPendingFence {
+            auth_id: auth.auth_id,
+            old_floor: auth.old_floor,
+            target_floor: auth.target_floor,
+            committed_slot: cold.committed_slot,
+            committed_digest: cold.committed_digest,
+        });
+        Ok(())
+    }
+
+    /// Pre-separator loader-only floor step (`fos-sj7rg`): rejects any
+    /// post-separator service call; rereads actual NV value so a lost counter
+    /// reply reconciles without double-advancing; finalizes `FloorPending` once
+    /// `actual == target_floor`.
+    pub fn step_floor_pending(
+        &mut self,
+        phase: ExecutionPhase,
+        drop_counter_reply: bool,
+    ) -> Result<bool, UpdateError> {
+        if phase != ExecutionPhase::PreSeparatorLoader {
+            return Err(UpdateError::PostSeparatorFloorIncrementForbidden);
+        }
+        let fence = self
+            .floor_pending
+            .clone()
+            .ok_or(UpdateError::NoFloorPending)?;
+        let observed = self.nv_floor.read();
+        if observed < fence.old_floor || observed > fence.target_floor {
+            return Err(UpdateError::FloorOutOfRange {
+                observed,
+                old: fence.old_floor,
+                target: fence.target_floor,
+            });
+        }
+        if observed == fence.target_floor {
+            // While FloorPending is still finalizing, the cold journal still holds
+            // `fence.old_floor` until this publication raises it to `fence.target_floor`.
+            let rec = ColdUpdateJournal::recover_from_partition(
+                &self.cold_partition,
+                &self.cold_key,
+                fence.old_floor,
+            )?;
+            let mut cold = rec.journal;
+            cold.anti_rollback_floor = fence.target_floor;
+            cold.generation = cold.generation.saturating_add(1);
+            self.publish_cold(&cold)?;
+            // Retire any alternate slot below the new floor.
+            let alt = fence.committed_slot.other();
+            let mut retired_digest: Option<[u8; 32]> = None;
+            if let Some(rec) = self.slot_mut(alt).as_mut()
+                && rec.manifest.rollback_counter < fence.target_floor
+            {
+                retired_digest = Some(rec.manifest.payload_digest);
+                rec.status = SlotStatus::Retired;
+            }
+            if let Some(dig) = retired_digest {
+                self.retired_digests.insert(dig);
+            }
+            self.floor_pending = None;
+            self.append_witness_record(
+                self.migration_fence.active_write_format_ver,
+                "StateChange.FloorAdvanced",
+                fence.auth_id,
+                self.active_boot_id.unwrap_or(0),
+                fence.committed_digest,
+            );
+            return Ok(true);
+        }
+        // observed < target_floor: increment once; if reply is dropped, caller
+        // restarts and rereads `observed` without double-incrementing!
+        let _new_val = self.nv_floor.increment_once(drop_counter_reply)?;
+        if self.nv_floor.read() == fence.target_floor {
+            return self.step_floor_pending(phase, false);
+        }
+        Ok(false)
+    }
+
+    /// §21.3 / `fos-0c1ty`: Spend a single-use grant in the independent
+    /// monotonic spent-authority store. Persists across trial rollback!
+    pub fn spend_single_use_grant(&mut self, grant_id: &str) -> Result<(), UpdateError> {
+        if self.floor_pending.is_some() {
+            return Err(UpdateError::FloorPendingBlocksOperation);
+        }
+        if !self.spent_grants.insert(grant_id.to_string()) {
+            return Err(UpdateError::GrantAlreadySpent(grant_id.to_string()));
+        }
+        Ok(())
+    }
+
+    /// §21.3 / `fos-sulbf`: Register or withdraw a pinned recovery reader.
+    pub fn register_recovery_reader(&mut self, reader: RecoveryReader) {
+        self.migration_fence
+            .recovery_readers
+            .insert(reader.reader_id.clone(), reader);
+    }
+
+    pub fn withdraw_recovery_reader(&mut self, reader_id: &str) -> bool {
+        self.migration_fence
+            .recovery_readers
+            .remove(reader_id)
+            .is_some()
+    }
+
+    /// §21.3 / `fos-sulbf`: Fence an irreversible post-commit format migration
+    /// behind Idle (post-commit) state and at least one pinned recovery reader
+    /// capable of reading BOTH old and new formats. Advances `write_generation`.
+    pub fn publish_irreversible_migration(
+        &mut self,
+        target_format_ver: u16,
+    ) -> Result<u64, UpdateError> {
+        if self.floor_pending.is_some() {
+            return Err(UpdateError::FloorPendingBlocksOperation);
+        }
+        let cold = self.recover_cold()?;
+        if cold.state != JournalState::Idle {
+            return Err(UpdateError::MigrationForbiddenDuringTrial);
+        }
+        let old_ver = self.migration_fence.active_write_format_ver;
+        let has_dual_reader = self.migration_fence.recovery_readers.values().any(|r| {
+            r.pinned_on_recovery_medium
+                && r.formats.witness_read_min <= old_ver
+                && r.formats.witness_read_max >= target_format_ver
+                && r.formats.fs_read_min <= old_ver
+                && r.formats.fs_read_max >= target_format_ver
+        });
+        if !has_dual_reader {
+            return Err(UpdateError::MissingCompatibleRecoveryReader {
+                required_old_ver: old_ver,
+                target_new_ver: target_format_ver,
+            });
+        }
+        self.migration_fence.write_generation =
+            self.migration_fence.write_generation.saturating_add(1);
+        self.migration_fence.active_write_format_ver = target_format_ver;
+        Ok(self.migration_fence.write_generation)
+    }
+
+    /// §21.3 / `fos-sulbf`: Any writer carrying a stale write generation is
+    /// fenced before crossing the generation boundary.
+    pub fn check_writer_generation(&self, writer_gen: u64) -> Result<(), UpdateError> {
+        if writer_gen != self.migration_fence.write_generation {
+            return Err(UpdateError::StaleWriterGenerationFenced {
+                writer_gen,
+                active_gen: self.migration_fence.write_generation,
+            });
+        }
+        Ok(())
+    }
+
+    /// §21.3: Verify every Witness record produced during a trial decodes under
+    /// the prior committed slot's decoders.
+    pub fn verify_trial_log_decodable_by_committed(&self) -> Result<usize, UpdateError> {
+        let cold = self.recover_cold()?;
+        let committed = self
+            .slot(cold.committed_slot)
+            .ok_or(UpdateError::NoRecoverableCommittedSlot)?;
+        let f = &committed.manifest.formats;
+        for rec in &self.witness_records {
+            if rec.format_version < f.witness_read_min || rec.format_version > f.witness_read_max {
+                return Err(UpdateError::TrialLogUndecodableByCommitted {
+                    seq: rec.seq,
+                    format_ver: rec.format_version,
+                });
+            }
+        }
+        Ok(self.witness_records.len())
+    }
+
+    /// §21.3 / `fos-sulbf`: Authenticated recovery when BOTH cold-journal
+    /// segments are corrupted. Inspects both slots, rejects unsigned/tampered
+    /// manifests, below-floor images, retired images, staged images, and
+    /// failed-trial images, discards trial settings, rebuilds the cold journal
+    /// around the sole valid committed slot, and preserves spent grants + floor!
+    pub fn authenticated_recover_dual_corrupt_journal(&mut self) -> Result<SlotId, UpdateError> {
+        // Confirm operational cold recovery indeed refuses!
+        let min_floor = self.nv_floor.read();
+        if ColdUpdateJournal::recover_from_partition(
+            &self.cold_partition,
+            &self.cold_key,
+            min_floor,
+        )
+        .is_ok()
+        {
+            // Journal already healthy; return its committed slot.
+            return Ok(self.recover_cold()?.committed_slot);
+        }
+
+        let mut eligible: Vec<(SlotId, [u8; 32], u64)> = Vec::new();
+        for slot_opt in [&self.slot_a, &self.slot_b] {
+            let Some(rec) = slot_opt else { continue };
+            if rec.status != SlotStatus::Committed {
+                continue;
+            }
+            if !rec.manifest.verify_signature(&self.root_pubkey) {
+                continue;
+            }
+            if sha256(&rec.payload) != rec.manifest.payload_digest {
+                continue;
+            }
+            if rec.manifest.rollback_counter < min_floor {
+                continue;
+            }
+            if self.retired_digests.contains(&rec.manifest.payload_digest)
+                || self
+                    .failed_trial_digests
+                    .contains(&rec.manifest.payload_digest)
+            {
+                continue;
+            }
+            eligible.push((
+                rec.slot,
+                rec.manifest.payload_digest,
+                rec.manifest.rollback_counter,
+            ));
+        }
+
+        let (chosen_slot, chosen_digest, _) = eligible
+            .into_iter()
+            .max_by_key(|(_, _, rb)| *rb)
+            .ok_or(UpdateError::NoRecoverableCommittedSlot)?;
+
+        // Discard any pending trial config and rebuild cold journal cleanly.
+        self.trial_early_config = None;
+        self.pending_warm_health = None;
+        if let Some(other) = self.slot_mut(chosen_slot.other()).as_mut() {
+            other.trial_settings.clear();
+        }
+        let rebuilt = ColdUpdateJournal::new_idle(chosen_slot, chosen_digest, min_floor);
+        self.publish_cold(&rebuilt)?;
+        Ok(chosen_slot)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Comprehensive executable STA.08 verification suite (called by `fos-image sta08`)
+// ---------------------------------------------------------------------------
+
+const ROOT_SEED: [u8; 32] = [0x11; 32];
+const ADMIN_SEED: [u8; 32] = [0x22; 32];
+const COLD_KEY: [u8; 32] = [0x33; 32];
+const WARM_KEY: [u8; 32] = [0x44; 32];
+
+fn make_engine_v1() -> Result<(UpdateEngine, SignedSlotManifest, Vec<u8>), String> {
+    let root_pub = public_key_from_seed(&ROOT_SEED);
+    let admin_pub = public_key_from_seed(&ADMIN_SEED);
+    let payload_a = b"FRANKENOS-SLOT-A-V1-IMAGE-PAYLOAD".to_vec();
+    let man_a = SignedSlotManifest::create_signed(
+        "1.0.0",
+        "build-100",
+        &payload_a,
+        1,
+        false,
+        FormatTable::v1(),
+        &ROOT_SEED,
+    );
+    let eng = UpdateEngine::bootstrap(
+        "host-alpha",
+        root_pub,
+        admin_pub,
+        COLD_KEY,
+        WARM_KEY,
+        man_a.clone(),
+        payload_a.clone(),
+    )
+    .map_err(|e| e.to_string())?;
+    Ok((eng, man_a, payload_a))
+}
+
+fn make_candidate_v2(
+    rollback: u64,
+    security: bool,
+    formats: FormatTable,
+    tag: &str,
+) -> (SignedChannelIndex, SignedSlotManifest, Vec<u8>) {
+    let payload = format!("FRANKENOS-SLOT-B-{tag}-RB{rollback}").into_bytes();
+    let man = SignedSlotManifest::create_signed(
+        &format!("1.{rollback}.0"),
+        &format!("build-{tag}-{rollback}"),
+        &payload,
+        rollback,
+        security,
+        formats,
+        &ROOT_SEED,
+    );
+    let idx = SignedChannelIndex::create_signed("stable", &man, 1000, 2000, &ROOT_SEED);
+    (idx, man, payload)
+}
+
+pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
+    match case_id {
+        "fos-uwmif" => {
+            let (mut eng, man_a, payload_a) = make_engine_v1()?;
+            let esp_before = eng.esp_digests();
+
+            // 1. Expired channel index stages NOTHING!
+            let (idx_v2, man_v2, pay_v2) =
+                make_candidate_v2(2, false, FormatTable::v1(), "v2");
+            let exp_res = eng.stage_inactive_slot(&idx_v2, man_v2.clone(), &pay_v2, 2500, 4, None);
+            if !matches!(exp_res, Err(UpdateError::ChannelIndexExpired { .. })) {
+                return Err(format!("expired channel index not refused: {exp_res:?}"));
+            }
+            if eng.slot_b.is_some() || eng.esp_writes != 0 {
+                return Err("expired channel mutated slot or ESP".into());
+            }
+
+            // 2. Tampered manifest signature stages NOTHING!
+            let mut bad_man = man_v2.clone();
+            bad_man.signature[0] ^= 0x80;
+            let bad_idx = SignedChannelIndex::create_signed("stable", &bad_man, 1000, 2000, &ROOT_SEED);
+            let sig_res = eng.stage_inactive_slot(&bad_idx, bad_man, &pay_v2, 1500, 4, None);
+            if !matches!(sig_res, Err(UpdateError::InvalidManifestSignature)) {
+                return Err(format!("bad manifest signature not refused: {sig_res:?}"));
+            }
+
+            // 3. Interrupt routine staging midway through inactive slot -> committed intact & BOTH FATs byte-identical!
+            let cut_res = eng.stage_inactive_slot(&idx_v2, man_v2.clone(), &pay_v2, 1500, 4, Some(2));
+            if !matches!(
+                cut_res,
+                Err(UpdateError::StagingInterrupted {
+                    written_chunks: 2,
+                    total_chunks: 4
+                })
+            ) {
+                return Err(format!("expected mid-staging interrupt, got {cut_res:?}"));
+            }
+            // Arming an interrupted partial slot MUST fail!
+            let arm_partial = eng.arm_trial(1, 1, BTreeMap::new(), None, 1500);
+            if !matches!(arm_partial, Err(UpdateError::NotStaged)) {
+                return Err(format!("arming corrupt partial slot succeeded: {arm_partial:?}"));
+            }
+            // Committed Slot A & BOTH FAT ESPs byte-identical, 0 ESP writes, 0 cold writes!
+            let esp_after_cut = eng.esp_digests();
+            let boot = eng.loader_select_and_boot(100, false).map_err(|e| e.to_string())?;
+            let slot_a_ok = eng
+                .slot_a
+                .as_ref()
+                .is_some_and(|s| s.payload == payload_a && s.manifest == man_a);
+            if esp_before != esp_after_cut || eng.esp_writes != 0 || !slot_a_ok {
+                return Err("mid-staging cut altered ESP or committed Slot A".into());
+            }
+            if !matches!(boot, BootResult::LaunchedCommitted { slot: SlotId::SlotA, .. }) {
+                return Err(format!("expected SlotA committed boot after cut, got {boot:?}"));
+            }
+
+            // 4. Clean staging still issues ZERO FAT writes and ZERO cold publications!
+            let staged_slot = eng
+                .stage_inactive_slot(&idx_v2, man_v2, &pay_v2, 1500, 4, None)
+                .map_err(|e| e.to_string())?;
+            if staged_slot != SlotId::SlotB
+                || eng.esp_writes != 0
+                || eng.esp_digests() != esp_before
+                || eng.cold_publications != 0
+            {
+                return Err("clean staging wrote ESP or cold journal".into());
+            }
+
+            Ok(format!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-uwmif\",\"esp_writes\":{},\"cold_publications\":{},\"esp_a_sha256\":\"{}\",\"esp_b_sha256\":\"{}\",\"expired_index_refused\":true,\"bad_sig_refused\":true,\"mid_stage_cut_preserved_committed\":true}}",
+                eng.esp_writes,
+                eng.cold_publications,
+                hex_encode(&esp_before.0),
+                hex_encode(&esp_before.1),
+            ))
+        }
+
+        "fos-g6uik" => {
+            let (mut eng, _, _) = make_engine_v1()?;
+            let (idx_v2, man_v2, pay_v2) =
+                make_candidate_v2(2, false, FormatTable::v1(), "g6uik-a");
+            eng.stage_inactive_slot(&idx_v2, man_v2.clone(), &pay_v2, 1500, 2, None)
+                .map_err(|e| e.to_string())?;
+            eng.arm_trial(10, 1, BTreeMap::new(), None, 1500)
+                .map_err(|e| e.to_string())?;
+            let b1 = eng.loader_select_and_boot(500, false).map_err(|e| e.to_string())?;
+            let BootResult::LaunchedTrial {
+                boot_id: old_boot_id,
+                ..
+            } = b1
+            else {
+                return Err(format!("expected LaunchTrial, got {b1:?}"));
+            };
+            // Craft an authentic warm health declaration for boot 1 of trial 10,
+            // then simulate a reboot into attempt 2 (new boot_id) WITHOUT submitting boot 1's declaration.
+            let old_warm = WarmHealthDeclaration::create(
+                &WARM_KEY,
+                10,
+                old_boot_id,
+                SlotId::SlotB,
+                man_v2.payload_digest,
+                100,
+            );
+            let b2 = eng.loader_select_and_boot(600, false).map_err(|e| e.to_string())?;
+            let BootResult::LaunchedTrial {
+                boot_id: new_boot_id,
+                remaining_attempts: 1,
+                ..
+            } = b2
+            else {
+                return Err(format!("expected second trial boot, got {b2:?}"));
+            };
+            let cold_before = eng.recover_cold().map_err(|e| e.to_string())?;
+            let pubs_before = eng.cold_publications;
+
+            // Replay old warm health declaration against new cold boot_id -> MUST reject with zero selector change!
+            let replay_res = eng.submit_health_declaration(old_warm, true, false);
+            if !matches!(replay_res, Err(UpdateError::StaleOrForeignHealthDeclaration)) {
+                return Err(format!("replayed warm declaration accepted: {replay_res:?}"));
+            }
+            // Forged warm declaration signed with cold key instead of warm key -> domain separation MUST reject!
+            let cross_domain = WarmHealthDeclaration::create(
+                &COLD_KEY,
+                10,
+                new_boot_id,
+                SlotId::SlotB,
+                man_v2.payload_digest,
+                150,
+            );
+            if !matches!(
+                eng.submit_health_declaration(cross_domain, true, false),
+                Err(UpdateError::InvalidWarmMac)
+            ) {
+                return Err("cross-domain warm MAC not rejected".into());
+            }
+            let cold_after = eng.recover_cold().map_err(|e| e.to_string())?;
+            if cold_before != cold_after || eng.cold_publications != pubs_before {
+                return Err("rejected warm declaration mutated cold selector".into());
+            }
+
+            // §21.3 endurance: 10,000 Witness segment seals produce ZERO cold writes!
+            let pubs_pre_witness = eng.cold_publications;
+            for i in 0..10_000u64 {
+                eng.append_witness_record(1, "Witness.Seal", 10, new_boot_id, sha256(&i.to_le_bytes()));
+            }
+            if eng.cold_publications != pubs_pre_witness {
+                return Err("Witness segment seals triggered cold writes".into());
+            }
+
+            Ok(format!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-g6uik\",\"stale_warm_rejected\":true,\"cross_domain_mac_rejected\":true,\"selector_unchanged\":true,\"witness_seals\":10000,\"cold_writes_during_seals\":0,\"old_boot_id\":{old_boot_id},\"new_boot_id\":{new_boot_id}}}"
+            ))
+        }
+
+        "fos-hgl71" => {
+            let mut thresholds_verified = 0u32;
+            let mut cuts_verified = 0u32;
+
+            // Exercise thresholds k = 1, 2, 3 with duplicates, stale declarations,
+            // power cuts, commit on last attempt, and zero 4th attempt!
+            for k in 1u8..=3 {
+                // Case A: Exact k distinct healthy boots with duplicate declarations + cut after debit on k<3
+                let (mut eng, _, _) = make_engine_v1()?;
+                let (idx, man, pay) =
+                    make_candidate_v2(2, false, FormatTable::v1(), &format!("k{k}"));
+                eng.stage_inactive_slot(&idx, man.clone(), &pay, 1500, 2, None)
+                    .map_err(|e| e.to_string())?;
+                eng.arm_trial(100 + u64::from(k), k, BTreeMap::new(), None, 1500)
+                    .map_err(|e| e.to_string())?;
+
+                // For k=1,2, lose 1 boot after debit (power cut), then succeed on remaining boots (including last attempt for k=2)!
+                // For k=3, all 3 attempts must be distinct healthy boots, committing on the 3rd attempt!
+                let lose_first = k < 3;
+                if lose_first {
+                    let lost = eng.loader_select_and_boot(200, true).map_err(|e| e.to_string())?;
+                    if !matches!(lost, BootResult::LaunchedTrial { remaining_attempts: 2, .. }) {
+                        return Err(format!("expected debit to 2 attempts, got {lost:?}"));
+                    }
+                    cuts_verified += 1;
+                }
+
+                let mut committed = false;
+                for step in 1..=k {
+                    let boot = eng
+                        .loader_select_and_boot(500 + u64::from(step) * 100, false)
+                        .map_err(|e| e.to_string())?;
+                    let BootResult::LaunchedTrial {
+                        trial_id,
+                        boot_id,
+                        slot,
+                        ..
+                    } = boot
+                    else {
+                        return Err(format!("k={k} step={step}: expected trial launch, got {boot:?}"));
+                    };
+                    let decl = WarmHealthDeclaration::create(
+                        &WARM_KEY,
+                        trial_id,
+                        boot_id,
+                        slot,
+                        man.payload_digest,
+                        400 + u64::from(step) * 100,
+                    );
+                    let first = eng
+                        .submit_health_declaration(decl.clone(), false, false)
+                        .map_err(|e| e.to_string())?;
+                    // Inject duplicate declaration immediately -> MUST be ignored with zero extra credit!
+                    let dup = eng
+                        .submit_health_declaration(decl, false, false)
+                        .map_err(|e| e.to_string())?;
+                    if !matches!(dup, HealthCreditOutcome::DuplicateIgnored { .. }) {
+                        return Err(format!("k={k}: duplicate declaration not ignored: {dup:?}"));
+                    }
+                    if step < k {
+                        if !matches!(first, HealthCreditOutcome::CreditedPendingMore { .. }) {
+                            return Err(format!("k={k}: premature commit at step {step}: {first:?}"));
+                        }
+                    } else if matches!(first, HealthCreditOutcome::Committed { slot: SlotId::SlotB, .. }) {
+                        committed = true;
+                    } else {
+                        return Err(format!("k={k}: did not commit at threshold: {first:?}"));
+                    }
+                }
+                if !committed || eng.cold_publications > MAX_ORDINARY_COLD_PUBLICATIONS {
+                    return Err(format!(
+                        "k={k}: committed={committed} cold_pubs={}",
+                        eng.cold_publications
+                    ));
+                }
+                thresholds_verified += 1;
+            }
+
+            // Case B: Duplicate first declaration + lose second boot after debit + miss watchdog on third boot
+            // -> MUST NOT allow a 4th trial boot and MUST roll back to Slot A!
+            let (mut eng, _, _) = make_engine_v1()?;
+            let (idx, man, pay) = make_candidate_v2(2, false, FormatTable::v1(), "no4th");
+            eng.stage_inactive_slot(&idx, man.clone(), &pay, 1500, 2, None)
+                .map_err(|e| e.to_string())?;
+            eng.arm_trial(77, 2, BTreeMap::new(), None, 1500)
+                .map_err(|e| e.to_string())?;
+
+            // Boot 1: healthy + duplicate (counts strictly once: 1/2 credits, 2 attempts left)
+            let BootResult::LaunchedTrial { boot_id: b1, .. } =
+                eng.loader_select_and_boot(100, false).map_err(|e| e.to_string())?
+            else {
+                return Err("expected boot 1 trial".into());
+            };
+            let d1 = WarmHealthDeclaration::create(&WARM_KEY, 77, b1, SlotId::SlotB, man.payload_digest, 50);
+            let _ = eng.submit_health_declaration(d1.clone(), false, false).map_err(|e| e.to_string())?;
+            let dup1 = eng.submit_health_declaration(d1, false, false).map_err(|e| e.to_string())?;
+            if !matches!(dup1, HealthCreditOutcome::DuplicateIgnored { .. }) {
+                return Err("duplicate boot 1 health credited twice".into());
+            }
+
+            // Boot 2: power cut after debit (1 attempt left)
+            let BootResult::LaunchedTrial { remaining_attempts: 1, .. } =
+                eng.loader_select_and_boot(200, true).map_err(|e| e.to_string())?
+            else {
+                return Err("expected boot 2 with 1 remaining".into());
+            };
+            cuts_verified += 1;
+
+            // Boot 3: late declaration past watchdog deadline -> rejected, watchdog expires -> rolls back!
+            let BootResult::LaunchedTrial { boot_id: b3, remaining_attempts: 0, .. } =
+                eng.loader_select_and_boot(300, false).map_err(|e| e.to_string())?
+            else {
+                return Err("expected boot 3 with 0 remaining".into());
+            };
+            let late = WarmHealthDeclaration::create(&WARM_KEY, 77, b3, SlotId::SlotB, man.payload_digest, 350);
+            if !matches!(
+                eng.submit_health_declaration(late, true, false),
+                Err(UpdateError::HealthDeadlineMissed { .. })
+            ) {
+                return Err("late health declaration past deadline was accepted".into());
+            }
+            let rb = eng.watchdog_deadline_expired().map_err(|e| e.to_string())?;
+            if !matches!(
+                rb,
+                BootResult::RolledBackToCommitted {
+                    slot: SlotId::SlotA,
+                    excluded_trial_id: 77,
+                    ..
+                }
+            ) {
+                return Err(format!("expected rollback without 4th attempt, got {rb:?}"));
+            }
+            // Re-arming excluded failed digest MUST be refused!
+            eng.stage_inactive_slot(&idx, man, &pay, 1500, 2, None).map_err(|e| e.to_string())?;
+            if !matches!(
+                eng.arm_trial(78, 1, BTreeMap::new(), None, 1500),
+                Err(UpdateError::Journal(JournalError::ExcludedFailedTrial(77)))
+            ) {
+                return Err("excluded failed trial was allowed to re-arm".into());
+            }
+
+            // Case C: Cut between cold commit and Witness write still preserves committed Slot B!
+            let (mut eng_cut, _, _) = make_engine_v1()?;
+            let (idx_c, man_c, pay_c) = make_candidate_v2(2, false, FormatTable::v1(), "wcut");
+            eng_cut.stage_inactive_slot(&idx_c, man_c.clone(), &pay_c, 1500, 2, None).map_err(|e| e.to_string())?;
+            eng_cut.arm_trial(99, 1, BTreeMap::new(), None, 1500).map_err(|e| e.to_string())?;
+            let BootResult::LaunchedTrial { boot_id: bc, .. } =
+                eng_cut.loader_select_and_boot(100, false).map_err(|e| e.to_string())?
+            else {
+                return Err("expected cut trial boot".into());
+            };
+            let dc = WarmHealthDeclaration::create(&WARM_KEY, 99, bc, SlotId::SlotB, man_c.payload_digest, 80);
+            let _ = eng_cut.submit_health_declaration(dc, true, true).map_err(|e| e.to_string())?;
+            cuts_verified += 1;
+            let after_cut = eng_cut.loader_select_and_boot(200, false).map_err(|e| e.to_string())?;
+            if !matches!(after_cut, BootResult::LaunchedCommitted { slot: SlotId::SlotB, .. }) {
+                return Err(format!("cold commit did not survive witness cut: {after_cut:?}"));
+            }
+
+            Ok(format!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-hgl71\",\"thresholds_verified\":{thresholds_verified},\"crash_cuts_verified\":{cuts_verified},\"fourth_trial_boot_prohibited\":true,\"duplicate_credit_prevented\":true,\"watchdog_rollback_verified\":true,\"max_cold_publications\":{MAX_ORDINARY_COLD_PUBLICATIONS}}}"
+            ))
+        }
+
+        "fos-sj7rg" => {
+            let (mut eng, _, _) = make_engine_v1()?;
+            // Commit a security release raising rollback floor from 1 -> 3!
+            let (idx, man, pay) = make_candidate_v2(3, true, FormatTable::v1(), "sec-rb3");
+            eng.stage_inactive_slot(&idx, man.clone(), &pay, 1500, 2, None)
+                .map_err(|e| e.to_string())?;
+
+            // Security release without conditional floor auth MUST fail before arming!
+            if !matches!(
+                eng.arm_trial(200, 1, BTreeMap::new(), None, 1500),
+                Err(UpdateError::SecurityReleaseRequiresFloorAuth)
+            ) {
+                return Err("security release armed without floor auth".into());
+            }
+
+            let auth = FloorTransitionAuth::create_signed(
+                501,
+                "host-alpha",
+                1,
+                3,
+                man.payload_digest,
+                true,
+                2500,
+                &ADMIN_SEED,
+            );
+            eng.arm_trial(200, 1, BTreeMap::new(), Some(auth), 1500)
+                .map_err(|e| e.to_string())?;
+            let BootResult::LaunchedTrial { boot_id, .. } =
+                eng.loader_select_and_boot(100, false).map_err(|e| e.to_string())?
+            else {
+                return Err("expected security trial launch".into());
+            };
+            let decl = WarmHealthDeclaration::create(&WARM_KEY, 200, boot_id, SlotId::SlotB, man.payload_digest, 50);
+            let commit_res = eng.submit_health_declaration(decl, true, false).map_err(|e| e.to_string())?;
+            if !matches!(
+                commit_res,
+                HealthCreditOutcome::Committed {
+                    slot: SlotId::SlotB,
+                    floor_pending: true
+                }
+            ) {
+                return Err(format!("expected commit with floor_pending=true, got {commit_res:?}"));
+            }
+
+            // While FloorPending is active: normal launches and staging MUST be blocked!
+            if !matches!(
+                eng.loader_select_and_boot(200, false),
+                Err(UpdateError::FloorPendingBlocksOperation)
+            ) {
+                return Err("normal boot bypassed FloorPending".into());
+            }
+            // Post-separator service CANNOT increment NV counter!
+            if !matches!(
+                eng.step_floor_pending(ExecutionPhase::PostSeparatorService, false),
+                Err(UpdateError::PostSeparatorFloorIncrementForbidden)
+            ) {
+                return Err("post-separator floor increment was allowed".into());
+            }
+
+            // Step 1: Pre-separator loader increments 1 -> 2, BUT reply is LOST!
+            let lost = eng.step_floor_pending(ExecutionPhase::PreSeparatorLoader, true);
+            if !matches!(lost, Err(UpdateError::LostCounterReply)) {
+                return Err(format!("expected LostCounterReply, got {lost:?}"));
+            }
+            if eng.nv_floor.read() != 2 || eng.floor_pending.is_none() {
+                return Err("partial floor step state corrupt".into());
+            }
+
+            // Restart loader: rereads actual=2 (< target=3), advances strictly once (2 -> 3) and finalizes fence!
+            let done = eng
+                .step_floor_pending(ExecutionPhase::PreSeparatorLoader, false)
+                .map_err(|e| e.to_string())?;
+            if !done || eng.nv_floor.read() != 3 || eng.nv_floor.physical_writes() != 2 || eng.floor_pending.is_some() {
+                return Err(format!(
+                    "floor reconciliation failed: done={done} val={} writes={}",
+                    eng.nv_floor.read(),
+                    eng.nv_floor.physical_writes()
+                ));
+            }
+
+            // Lowering the floor MUST be strictly forbidden!
+            let bad_lower = FloorTransitionAuth::create_signed(
+                502,
+                "host-alpha",
+                3,
+                2,
+                man.payload_digest,
+                true,
+                2500,
+                &ADMIN_SEED,
+            );
+            if !matches!(
+                eng.initiate_floor_raise(bad_lower, 1600),
+                Err(UpdateError::FloorDecreaseForbidden { current: 3, requested: 2 })
+            ) {
+                return Err("floor decrease was not rejected".into());
+            }
+
+            // Staging an older image below floor=3 MUST be refused!
+            let (idx_old, man_old, pay_old) = make_candidate_v2(2, false, FormatTable::v1(), "below-floor");
+            if !matches!(
+                eng.stage_inactive_slot(&idx_old, man_old, &pay_old, 1500, 2, None),
+                Err(UpdateError::RollbackBelowFloor { candidate: 2, floor: 3 })
+            ) {
+                return Err("image below floor 3 was admitted".into());
+            }
+
+            Ok(format!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-sj7rg\",\"final_floor\":{},\"physical_nv_writes\":{},\"post_separator_denied\":true,\"lost_reply_reconciled_without_double_advance\":true,\"floor_decrease_forbidden\":true,\"below_floor_image_rejected\":true}}",
+                eng.nv_floor.read(),
+                eng.nv_floor.physical_writes(),
+            ))
+        }
+
+        "fos-0c1ty" => {
+            let (mut eng, _, _) = make_engine_v1()?;
+            let (idx, man, pay) = make_candidate_v2(2, false, FormatTable::v1(), "grant-rb");
+            eng.stage_inactive_slot(&idx, man, &pay, 1500, 2, None)
+                .map_err(|e| e.to_string())?;
+            eng.arm_trial(301, 1, BTreeMap::new(), None, 1500)
+                .map_err(|e| e.to_string())?;
+
+            // Boot Slot B trial, spend a single-use grant, then fail all 3 attempts -> roll back to Slot A!
+            let _ = eng.loader_select_and_boot(100, false).map_err(|e| e.to_string())?;
+            eng.spend_single_use_grant("oneshot-grant-42")
+                .map_err(|e| e.to_string())?;
+            let _ = eng.loader_select_and_boot(200, true).map_err(|e| e.to_string())?;
+            let _ = eng.loader_select_and_boot(300, true).map_err(|e| e.to_string())?;
+            let rb = eng.loader_select_and_boot(400, false).map_err(|e| e.to_string())?;
+            if !matches!(rb, BootResult::RolledBackToCommitted { slot: SlotId::SlotA, .. }) {
+                return Err(format!("expected rollback to SlotA, got {rb:?}"));
+            }
+
+            // Under recovered Slot A, reusing "oneshot-grant-42" MUST be strictly refused!
+            let reuse = eng.spend_single_use_grant("oneshot-grant-42");
+            if !matches!(reuse, Err(UpdateError::GrantAlreadySpent(ref g)) if g == "oneshot-grant-42") {
+                return Err(format!("spent grant was replayed after rollback: {reuse:?}"));
+            }
+
+            Ok("{\"status\":\"passed\",\"unit\":\"fos-0c1ty\",\"rolled_back_to\":\"SLOT-A\",\"spent_grant_refused_after_rollback\":true}".into())
+        }
+
+        "fos-sulbf" => {
+            let (mut eng, _, _) = make_engine_v1()?;
+            let (idx, man, pay) = make_candidate_v2(
+                2,
+                false,
+                FormatTable::dual_reader_v1_v2(1),
+                "dual-mig",
+            );
+            eng.stage_inactive_slot(&idx, man.clone(), &pay, 1500, 2, None)
+                .map_err(|e| e.to_string())?;
+            let mut trial_cfg = BTreeMap::new();
+            trial_cfg.insert("witnessd.mode".to_string(), "trial-candidate".to_string());
+            eng.arm_trial(401, 1, trial_cfg, None, 1500)
+                .map_err(|e| e.to_string())?;
+
+            let BootResult::LaunchedTrial { boot_id, .. } =
+                eng.loader_select_and_boot(100, false).map_err(|e| e.to_string())?
+            else {
+                return Err("expected trial launch".into());
+            };
+            // Trial writes v1 record readable by committed Slot A decoder!
+            eng.append_witness_record(1, "Trial.Check", 401, boot_id, man.payload_digest);
+            let decoded_count = eng
+                .verify_trial_log_decodable_by_committed()
+                .map_err(|e| e.to_string())?;
+
+            // Cannot publish irreversible migration while still in Trial!
+            if !matches!(
+                eng.publish_irreversible_migration(2),
+                Err(UpdateError::MigrationForbiddenDuringTrial)
+            ) {
+                return Err("migration allowed during Trial".into());
+            }
+
+            // Commit Slot B!
+            let decl = WarmHealthDeclaration::create(&WARM_KEY, 401, boot_id, SlotId::SlotB, man.payload_digest, 50);
+            let _ = eng.submit_health_declaration(decl, true, false).map_err(|e| e.to_string())?;
+
+            // Register dual-generation reader, then WITHDRAW it -> migration MUST block!
+            eng.register_recovery_reader(RecoveryReader {
+                reader_id: "dual-v1-v2".to_string(),
+                formats: FormatTable::dual_reader_v1_v2(2),
+                pinned_on_recovery_medium: true,
+            });
+            eng.withdraw_recovery_reader("dual-v1-v2");
+            if !matches!(
+                eng.publish_irreversible_migration(2),
+                Err(UpdateError::MissingCompatibleRecoveryReader {
+                    required_old_ver: 1,
+                    target_new_ver: 2
+                })
+            ) {
+                return Err("migration allowed after withdrawing last compatible recovery reader".into());
+            }
+
+            // Re-pin dual-generation reader -> migration publishes generation 2; stale gen-1 writer MUST be fenced!
+            eng.register_recovery_reader(RecoveryReader {
+                reader_id: "dual-v1-v2".to_string(),
+                formats: FormatTable::dual_reader_v1_v2(2),
+                pinned_on_recovery_medium: true,
+            });
+            let old_writer_gen = eng.migration_fence.write_generation;
+            let new_gen = eng
+                .publish_irreversible_migration(2)
+                .map_err(|e| e.to_string())?;
+            if new_gen != 2
+                || !matches!(
+                    eng.check_writer_generation(old_writer_gen),
+                    Err(UpdateError::StaleWriterGenerationFenced {
+                        writer_gen: 1,
+                        active_gen: 2
+                    })
+                )
+            {
+                return Err("stale writer crossed generation fence".into());
+            }
+
+            // Spend a grant, stage a newer failed trial in Slot A, corrupt BOTH cold-journal segments,
+            // and verify authenticated recovery restores Slot B ONLY while keeping spent grant!
+            eng.spend_single_use_grant("post-commit-grant-7")
+                .map_err(|e| e.to_string())?;
+            let (idx_bad, man_bad, pay_bad) =
+                make_candidate_v2(5, false, FormatTable::dual_reader_v1_v2(2), "failed-newer");
+            eng.stage_inactive_slot(&idx_bad, man_bad, &pay_bad, 1500, 2, None)
+                .map_err(|e| e.to_string())?;
+            // Corrupt BOTH cold-journal segments!
+            eng.cold_partition[0..512].fill(0xAA);
+            eng.cold_partition[8192..8704].fill(0xBB);
+            if !matches!(
+                eng.recover_cold(),
+                Err(UpdateError::Journal(JournalError::RecoveryEnvironmentRequired))
+            ) {
+                return Err("dual-corrupt journal did not require authenticated recovery".into());
+            }
+            let recovered = eng
+                .authenticated_recover_dual_corrupt_journal()
+                .map_err(|e| e.to_string())?;
+            if recovered != SlotId::SlotB {
+                return Err(format!("dual-corrupt recovery chose wrong slot {recovered:?}"));
+            }
+            if !matches!(
+                eng.spend_single_use_grant("post-commit-grant-7"),
+                Err(UpdateError::GrantAlreadySpent(_))
+            ) {
+                return Err("dual-corrupt recovery lost spent grant".into());
+            }
+
+            Ok(format!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-sulbf\",\"trial_records_decoded_by_committed\":{decoded_count},\"missing_reader_blocked\":true,\"stale_writer_fenced\":true,\"active_write_generation\":{new_gen},\"dual_corrupt_recovered_slot\":\"{}\",\"spent_grant_preserved\":true}}",
+                recovered.partition_name()
+            ))
+        }
+
+        "all" | "self-test" => {
+            let mut results = Vec::new();
+            for sub in ["fos-uwmif", "fos-g6uik", "fos-hgl71", "fos-sj7rg", "fos-0c1ty", "fos-sulbf"]
+            {
+                let row = run_sta08_case(sub)?;
+                results.push(row);
+            }
+            Ok(format!(
+                "{{\"status\":\"passed\",\"suite\":\"sta08\",\"cases_passed\":{},\"rows\":[{}]}}",
+                results.len(),
+                results.join(",")
+            ))
+        }
+
+        other => Err(format!("unknown sta08 case: {other}")),
+    }
+}

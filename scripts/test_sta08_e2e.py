@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""STA.08 G3 (fos-3uook: fos-uwmif, fos-g6uik, fos-hgl71, fos-sj7rg, fos-0c1ty, fos-sulbf, fos-jtrdg)
+Update system E2E verification harness.
+
+Drives the compiled `fos-image` Rust binary across every STA.08 unit scenario and
+an invalid-case negative control over two clean deterministic attempts, checking
+digest identity, redaction of a per-run secret canary, and C5 evidence labels.
+
+Prerequisites:
+  - Python 3.11+ (stdlib only)
+  - Compiled `fos-image` binary (`--bin <path>`)
+
+Invocation:
+  python3 -IB scripts/test_sta08_e2e.py --bin <path-to-fos-image>
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from typing import Any
+
+FROZEN_CASES: tuple[tuple[str, int], ...] = (
+    ("fos-uwmif", 0),
+    ("fos-g6uik", 0),
+    ("fos-hgl71", 0),
+    ("fos-sj7rg", 0),
+    ("fos-0c1ty", 0),
+    ("fos-sulbf", 0),
+    ("all", 0),
+    ("unknown-sta08-control", 1),
+)
+
+
+def canonical(obj: Any) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"))
+
+
+def run_attempt(bin_path: Path, run_id: str, attempt: str, canary: str) -> tuple[list[dict[str, Any]], str]:
+    events: list[dict[str, Any]] = []
+    digests: list[str] = []
+    for step, (case_id, expected_exit) in enumerate(FROZEN_CASES, start=1):
+        env = os.environ.copy()
+        env["FOS_STA08_CANARY"] = canary
+        t0 = time.monotonic()
+        proc = subprocess.run(
+            [str(bin_path), "sta08", case_id],
+            capture_output=True,
+            env=env,
+            check=False,
+            timeout=30,
+        )
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        leaked = canary.encode() in proc.stdout or canary.encode() in proc.stderr
+        payload: dict[str, Any] | None = None
+        if expected_exit == 0:
+            try:
+                parsed = json.loads(proc.stdout.decode("utf-8"))
+                if isinstance(parsed, dict):
+                    payload = parsed
+            except (ValueError, UnicodeDecodeError):
+                payload = None
+
+        divergence: str | None = None
+        if leaked:
+            divergence = "canary leaked"
+        elif proc.returncode != expected_exit:
+            divergence = f"exit expected {expected_exit}, observed {proc.returncode}"
+        elif expected_exit == 0 and (payload is None or payload.get("status") != "passed"):
+            divergence = "expected status=passed JSON payload"
+
+        out_digest = hashlib.sha256(
+            canonical(payload).encode("utf-8") if payload is not None else proc.stderr
+        ).hexdigest()[:16]
+        digests.append(f"{case_id}:{out_digest}")
+        events.append({
+            "run": run_id,
+            "attempt": attempt,
+            "step": step,
+            "case": case_id,
+            "evidence_class": "Simulated",
+            "qualifies_g3_hil": False,
+            "expected": {"exit": expected_exit},
+            "observed": {"exit": proc.returncode, "digest": out_digest},
+            "first_divergence": divergence,
+            "leaked_canary": leaked,
+            "elapsed_ms": elapsed_ms,
+            "replay_cmd": f"fos-image sta08 {case_id}",
+        })
+    return events, hashlib.sha256("|".join(digests).encode("utf-8")).hexdigest()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="STA.08 G3 Update System E2E harness")
+    parser.add_argument("--bin", required=True, help="Path to compiled fos-image binary")
+    args = parser.parse_args(argv)
+    bin_path = Path(args.bin)
+    if not bin_path.is_file():
+        print(json.dumps({
+            "status": "did-not-run",
+            "code": "MISSING_FOS_IMAGE_BIN",
+            "path": str(bin_path),
+            "evidence_class": "Simulated",
+            "qualifies_g3_hil": False,
+        }, indent=2, sort_keys=True))
+        return 2
+
+    run_id = f"sta08-{uuid.uuid4().hex[:10]}"
+    canary = f"CANARY_STA08_{uuid.uuid4().hex[:10]}"
+    ev1, dig1 = run_attempt(bin_path, run_id, "attempt-1", canary)
+    ev2, dig2 = run_attempt(bin_path, run_id, "attempt-2", canary)
+    all_events = [*ev1, *ev2]
+    failed = sum(1 for e in all_events if e["first_divergence"] is not None)
+    deterministic = dig1 == dig2
+    if not deterministic:
+        failed += 1
+
+    with tempfile.NamedTemporaryFile(prefix="sta08-", suffix=".jsonl", mode="w", delete=False) as fh:
+        for ev in all_events:
+            fh.write(canonical(ev) + "\n")
+        events_path = fh.name
+
+    summary = {
+        "run": run_id,
+        "status": "passed" if failed == 0 else "failed",
+        "evidence_class": "Simulated",
+        "qualifies_g3_hil": False,
+        "cases_total": len(all_events),
+        "cases_passed": len(all_events) - sum(1 for e in all_events if e["first_divergence"]),
+        "cases_failed": failed,
+        "deterministic": deterministic,
+        "attempt_digest": dig1,
+        "events_path": events_path,
+    }
+    print(json.dumps(summary, indent=2, sort_keys=True))
+    return 0 if failed == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
