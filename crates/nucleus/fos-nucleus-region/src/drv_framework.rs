@@ -880,7 +880,6 @@ impl DriverFramework {
         };
         let old_epoch = self.functions.as_slice()[fpos].active_epoch;
         let next_restarts = self.functions.as_slice()[fpos].restart_count + 1;
-        let max_restarts = self.functions.as_slice()[fpos].max_restarts;
 
         let drain = ResetDrainState {
             func_id,
@@ -908,11 +907,17 @@ impl DriverFramework {
                 .map_err(|_| DrvError::OutOfMemory)?;
         }
 
-        if let Some(fm) = self.functions.get_mut(fpos) {
-            fm.quarantined = true;
-            fm.restart_count = next_restarts;
-            if next_restarts > max_restarts {
-                fm.faulted_permanently = true;
+        let old_dom = self.functions.as_slice()[fpos].domain_id;
+        for i in 0..self.functions.len() {
+            let matches_group = self.functions.as_slice()[i].func_id == func_id
+                || (old_dom.is_some() && self.functions.as_slice()[i].domain_id == old_dom);
+            if matches_group
+                && let Some(fm) = self.functions.get_mut(i)
+            {
+                fm.quarantined = true;
+                if fm.func_id == func_id {
+                    fm.restart_count = next_restarts;
+                }
             }
         }
         // Mask all interrupts for this function!
@@ -1019,6 +1024,18 @@ impl DriverFramework {
             return Err(DrvError::RetirementNotProven);
         }
 
+        let Some(fpos) = self
+            .functions
+            .as_slice()
+            .iter()
+            .position(|f| f.func_id == func_id)
+        else {
+            return Err(DrvError::DeviceNotFound);
+        };
+        let f = self.functions.as_slice()[fpos];
+        let old_dom = f.domain_id;
+        let exhausted = f.faulted_permanently || f.restart_count > f.max_restarts;
+
         // Record kernel retirement proof for `old_epoch`!
         self.proofs
             .try_push(
@@ -1031,28 +1048,25 @@ impl DriverFramework {
             .map_err(|_| DrvError::OutOfMemory)?;
         if let Some(dm) = self.drains.get_mut(dpos) {
             dm.retirement_proven = true;
-            dm.routing_restored = true;
+            dm.routing_restored = !exhausted;
         }
 
-        let Some(fpos) = self
-            .functions
-            .as_slice()
-            .iter()
-            .position(|f| f.func_id == func_id)
-        else {
-            return Err(DrvError::DeviceNotFound);
-        };
-        let f = self.functions.as_slice()[fpos];
-        if f.faulted_permanently {
-            // Left reset & Faulted in Atlas on restart-intensity exhaustion!
-            if let Some(fm) = self.functions.get_mut(fpos) {
-                fm.bus_mastering = false;
-                fm.domain_id = None;
-                fm.quarantined = false;
+        if exhausted {
+            // Left reset & permanently Faulted in Atlas across the whole isolation group!
+            for i in 0..self.functions.len() {
+                let matches_group = self.functions.as_slice()[i].func_id == func_id
+                    || (old_dom.is_some() && self.functions.as_slice()[i].domain_id == old_dom);
+                if matches_group
+                    && let Some(fm) = self.functions.get_mut(i)
+                {
+                    fm.bus_mastering = false;
+                    fm.domain_id = None;
+                    fm.quarantined = false;
+                    fm.faulted_permanently = true;
+                }
             }
             return Err(DrvError::RestartLimitExceeded);
         }
-        let old_dom = f.domain_id;
         let new_epoch = f.active_epoch.saturating_add(1);
         let new_domain = self.next_domain_id;
         self.next_domain_id += 1;

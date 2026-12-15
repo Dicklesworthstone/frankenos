@@ -33,6 +33,8 @@ These are proposed details under [the plan](../../COMPREHENSIVE_PLAN_FOR_FRANKEN
 * [Atlas service and schema](atlas.md) fixes deterministic Witness batch projection, single-appender transactor reconciliation, never-skippable schema-version halts, and scope-first compiled query visibility (`STA.03`).
 * [MCP gateway](mcp-gateway.md) specifies channel-scoped Nerve tool discovery, catalogue search, compatibility alias envelope equivalence, and flagged-tool vs protocol error separation (`AGT.04`).
 * [Agent mail and path leases](mail-leases.md) defines `Cx`-authenticated idempotent mail delivery, durable inbox cursors across restarts, object-authority path leases across aliases, clearance-safe conflict errors, and post-reboot token invalidation (`AGT.06`).
+* [Agent sessions and journal](sessions.md) specifies unique per-session principals and isolated execution zones, causal Witness journals invariant under timestamp interleaving, clearance-enforced prompt redaction on replay/explain, and local handoff budget fencing (`AGT.05`).
+* [Graft stream sockets](graft-sockets.md) defines clean-room POSIX network byte order, `shutdown` half-close unread-byte drain and `poll` readiness transitions, and fragmented BusyBox TCP echo and HTTP/1.1 fetch clients (`GFT.07`).
 
 ## Specification template
 

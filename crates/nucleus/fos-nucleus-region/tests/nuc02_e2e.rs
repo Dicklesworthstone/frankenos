@@ -570,4 +570,34 @@ fn nuc02_e2e_harness_passes_controls() {
         String::from_utf8_lossy(&out_agt06.stdout),
         String::from_utf8_lossy(&out_agt06.stderr),
     );
+
+    // Invoke `AGT.05 G1` (`fos-r3oy`) integrated E2E harness against compiled `fos-nucleus-region`.
+    let out_agt05 = std::process::Command::new("python3")
+        .args(["-IB", "scripts/test_agt05_e2e.py", "--bin"])
+        .arg(bin)
+        .current_dir(&root_dir)
+        .output()
+        .expect("run scripts/test_agt05_e2e.py");
+    assert!(
+        out_agt05.status.success(),
+        "scripts/test_agt05_e2e.py failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+        out_agt05.status.code(),
+        String::from_utf8_lossy(&out_agt05.stdout),
+        String::from_utf8_lossy(&out_agt05.stderr),
+    );
+
+    // Invoke `GFT.07 G1` (`fos-kfre`) integrated E2E harness against compiled `fos-nucleus-region`.
+    let out_gft07 = std::process::Command::new("python3")
+        .args(["-IB", "scripts/test_gft07_e2e.py", "--bin"])
+        .arg(bin)
+        .current_dir(&root_dir)
+        .output()
+        .expect("run scripts/test_gft07_e2e.py");
+    assert!(
+        out_gft07.status.success(),
+        "scripts/test_gft07_e2e.py failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+        out_gft07.status.code(),
+        String::from_utf8_lossy(&out_gft07.stdout),
+        String::from_utf8_lossy(&out_gft07.stderr),
+    );
 }

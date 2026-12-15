@@ -3091,6 +3091,8 @@ fn verify_rtm01_unit_suite() {
     verify_sta03_unit_suite();
     verify_agt04_unit_suite();
     verify_agt06_unit_suite();
+    verify_agt05_unit_suite();
+    verify_gft07_unit_suite();
 }
 
 fn verify_net02_unit_suite() {
@@ -3395,4 +3397,42 @@ fn verify_agt06_unit_suite() {
     rt.add_contact(2, 1, &mut alloc).unwrap();
     assert_eq!(rt.send_mail(1, 1, 2, 1, 0, 0x1, &mut alloc), Ok(1));
     rt.verify_invariants().unwrap();
+}
+
+fn verify_agt05_unit_suite() {
+    use fos_nucleus_region::sessiond::{SessionError, SessionRuntime};
+    let mut alloc = AllocBudget::unlimited();
+    let mut rt = SessionRuntime::new();
+    // §23.6 local handoff unresolved 4-of-10 reservation test: successor can get at most 6!
+    let pred = rt.register_session(1, 0x99, 1, 1, 10, &mut alloc).unwrap();
+    rt.set_unresolved_reservation(pred.session_id, 4).unwrap();
+    assert_eq!(
+        rt.handoff_session(pred.session_id, 7, &mut alloc),
+        Err(SessionError::BudgetOvercommitted)
+    );
+    let succ = rt.handoff_session(pred.session_id, 6, &mut alloc).unwrap();
+    assert_eq!(succ.total_budget_units, 6);
+    assert_eq!(succ.handed_over_from, Some(pred.session_id));
+    // Second handoff from fenced predecessor MUST fail closed!
+    assert_eq!(
+        rt.handoff_session(pred.session_id, 1, &mut alloc),
+        Err(SessionError::AlreadyHandedOff)
+    );
+    rt.verify_invariants().unwrap();
+}
+
+fn verify_gft07_unit_suite() {
+    use fos_nucleus_region::graft_sockets::{
+        ENOTCONN, GraftSockError, GraftStreamSocket, SHUT_RD, SockAddrIn,
+    };
+    let mut alloc = AllocBudget::unlimited();
+    let mut s = GraftStreamSocket::new(7);
+    assert_eq!(s.sys_send(b"x", &mut alloc), Err(GraftSockError::Errno(ENOTCONN)));
+    let peer = SockAddrIn::from_host([10, 0, 0, 1], 443);
+    s.connect(peer).unwrap();
+    s.peer_deliver_chunk(b"DATA", &mut alloc).unwrap();
+    s.sys_shutdown(SHUT_RD).unwrap();
+    let mut out = [0u8; 8];
+    assert_eq!(s.sys_recv(&mut out).unwrap(), 0);
+    s.verify_invariants().unwrap();
 }

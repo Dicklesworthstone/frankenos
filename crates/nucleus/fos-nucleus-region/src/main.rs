@@ -9622,6 +9622,261 @@ fn cmd_agt06(case_id: &str) -> Result<(), String> {
     }
 }
 
+fn cmd_agt05(case_id: &str) -> Result<(), String> {
+    use fos_nucleus_region::sessiond::{JournalEventKind, SessionError, SessionRuntime};
+    let mut alloc = AllocBudget::unlimited();
+    let mut rt = SessionRuntime::new();
+    match case_id {
+        "fos-bcuw-alias-reuse-gets-separate-principals-and-isolated-handles" => {
+            // Register TWO sessions reusing the exact same human alias_hash = 0xA11A5!
+            let s1 = rt
+                .register_session(1, 0xA11A5, 0xD001, 0xB001, 10, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let s2 = rt
+                .register_session(1, 0xA11A5, 0xD001, 0xB002, 10, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let h1 = rt
+                .mint_zone_handle(s1.session_id, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let h2 = rt
+                .mint_zone_handle(s2.session_id, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            // Own handles succeed; cross-zone access MUST fail closed!
+            rt.access_zone_handle(s1.session_id, h1)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.access_zone_handle(s2.session_id, h2)
+                .map_err(|e| format!("{e:?}"))?;
+            let cross_12 =
+                rt.access_zone_handle(s2.session_id, h1) == Err(SessionError::HandleIsolationDenied);
+            let cross_21 =
+                rt.access_zone_handle(s1.session_id, h2) == Err(SessionError::HandleIsolationDenied);
+            rt.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            if !(s1.principal_id != s2.principal_id
+                && s1.exec_zone_id != s2.exec_zone_id
+                && cross_12
+                && cross_21)
+            {
+                return Err("fos-bcuw alias isolation invariant failed".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-bcuw\",\"case\":\"{case_id}\",\"separate_principals\":true,\"separate_exec_zones\":true,\"cross_zone_handle_denied\":true}}"
+            );
+            Ok(())
+        }
+        "fos-3mhu-interleaved-same-timestamp-journals-preserve-causal-chains" => {
+            let s1 = rt
+                .register_session(1, 0x1111, 1, 1, 10, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let s2 = rt
+                .register_session(1, 0x2222, 1, 1, 10, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            // Interleave events from BOTH sessions at the EXACT SAME timestamp_tick = 500!
+            let e1_a = rt
+                .append_journal_event(s1.session_id, 500, JournalEventKind::Start, 0, None, false, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let e2_a = rt
+                .append_journal_event(s2.session_id, 500, JournalEventKind::Start, 0, None, false, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let e1_b = rt
+                .append_journal_event(s1.session_id, 500, JournalEventKind::ToolCall, 0, None, false, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let e2_b = rt
+                .append_journal_event(s2.session_id, 500, JournalEventKind::Checkpoint, 0, None, false, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let j1 = rt
+                .session_journal(s1.session_id, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let j2 = rt
+                .session_journal(s2.session_id, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            let isolated = j1.len() == 2
+                && j2.len() == 2
+                && e1_b.prev_causal_hash == e1_a.entry_hash
+                && e2_b.prev_causal_hash == e2_a.entry_hash
+                && e1_b.prev_causal_hash != e2_a.entry_hash;
+            if !isolated {
+                return Err("fos-3mhu interleaved causal chain mismatch".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-3mhu\",\"case\":\"{case_id}\",\"same_timestamp_interleaved\":true,\"causal_chains_isolated\":true}}"
+            );
+            Ok(())
+        }
+        "fos-rnc7-replay-and-explain-hosted-denial-withholds-prompt-bytes" => {
+            let s = rt
+                .register_session(1, 0x3333, 1, 1, 10, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let secret_prompt = rt
+                .store_labelled_prompt(3, b"TOP_SECRET_USER_PROMPT", &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.append_journal_event(s.session_id, 10, JournalEventKind::Start, 0, None, false, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.append_journal_event(
+                s.session_id,
+                11,
+                JournalEventKind::PromptRef,
+                0,
+                Some(secret_prompt),
+                true,
+                &mut alloc,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            rt.append_journal_event(
+                s.session_id,
+                12,
+                JournalEventKind::EffectDenied,
+                403,
+                Some(secret_prompt),
+                false,
+                &mut alloc,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            // Replay & explain as high-clearance (3) vs low-clearance (1)!
+            let hi_replay = rt
+                .replay_session(s.session_id, 3, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let lo_replay = rt
+                .replay_session(s.session_id, 1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let hi_explain = rt
+                .explain_session(s.session_id, 3, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let lo_explain = rt
+                .explain_session(s.session_id, 1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            let order_matches = hi_replay.len() == lo_replay.len()
+                && lo_replay.len() == 3
+                && hi_replay
+                    .as_slice()
+                    .iter()
+                    .zip(lo_replay.as_slice().iter())
+                    .all(|(a, b)| {
+                        a.session_seq == b.session_seq
+                            && a.kind == b.kind
+                            && a.reason_code == b.reason_code
+                    });
+            let zero_exposed = lo_replay
+                .as_slice()
+                .iter()
+                .all(|v| v.prompt_bytes_exposed == 0 && v.prompt_digest.is_none());
+            if !(order_matches
+                && zero_exposed
+                && hi_explain.last_denial_reason == Some(403)
+                && lo_explain.last_denial_reason == Some(403)
+                && lo_explain.withheld_prompt_count == 2)
+            {
+                return Err("fos-rnc7 replay/explain prompt withholding mismatch".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-rnc7\",\"case\":\"{case_id}\",\"denial_reason_matches\":true,\"event_order_matches\":true,\"prompt_bytes_exposed\":0,\"prompt_withheld\":true}}"
+            );
+            Ok(())
+        }
+        other => Err(format!("unknown agt05 case `{other}`")),
+    }
+}
+
+fn cmd_gft07(case_id: &str) -> Result<(), String> {
+    use fos_nucleus_region::graft_sockets::{
+        EPIPE, GraftSockError, GraftStreamSocket, POLLHUP, POLLIN, POLLOUT, POLLRDHUP, SHUT_WR,
+        SockAddrIn, run_busybox_http_fetch, run_busybox_tcp_echo,
+    };
+    let mut alloc = AllocBudget::unlimited();
+    match case_id {
+        "fos-75pq-half-close-unread-bytes-byte-order-eof-and-readiness" => {
+            // Network byte order (port 8080 = 0x1F90 -> [0x1F, 0x90], IP 127.0.0.1 = 0x7F000001)!
+            let peer = SockAddrIn::from_host([127, 0, 0, 1], 8080);
+            let nbo_ok = peer.port_be == [0x1F, 0x90]
+                && peer.host_port() == 8080
+                && peer.ipv4_u32_be() == 0x7F00_0001;
+            let mut sock = GraftStreamSocket::new(3);
+            sock.connect(peer).map_err(|e| format!("{e:?}"))?;
+            // Queue unread bytes from peer, then half-close our write side (`SHUT_WR`)!
+            sock.peer_deliver_chunk(b"UNREAD_PAYLOAD", &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let ready_before = sock.poll_readiness();
+            sock.sys_shutdown(SHUT_WR).map_err(|e| format!("{e:?}"))?;
+            let epipe_after = sock.sys_send(b"NOPE", &mut alloc) == Err(GraftSockError::Errno(EPIPE));
+            let ready_half = sock.poll_readiness();
+            // Peer sends FIN; unread bytes MUST still drain cleanly BEFORE EOF (0)!
+            sock.peer_send_fin().map_err(|e| format!("{e:?}"))?;
+            let ready_peer_fin = sock.poll_readiness();
+            let mut buf = [0u8; 32];
+            let n1 = sock.sys_recv(&mut buf).map_err(|e| format!("{e:?}"))?;
+            let n2 = sock.sys_recv(&mut buf).map_err(|e| format!("{e:?}"))?;
+            sock.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            let readiness_exact = (ready_before == (POLLIN | POLLOUT))
+                && (ready_half == POLLIN)
+                && (ready_peer_fin == (POLLIN | POLLRDHUP | POLLHUP));
+            if !(nbo_ok
+                && epipe_after
+                && n1 == 14
+                && &buf[..14] == b"UNREAD_PAYLOAD"
+                && n2 == 0
+                && readiness_exact)
+            {
+                return Err("fos-75pq half-close or readiness mismatch".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-75pq\",\"case\":\"{case_id}\",\"network_byte_order_exact\":true,\"epipe_after_shut_wr\":true,\"unread_drained_then_eof\":true,\"poll_readiness_exact\":true}}"
+            );
+            Ok(())
+        }
+        "fos-p3cu-fragmented-tcp-echo-and-http-fetch-complete-busybox-output" => {
+            let peer = SockAddrIn::from_host([127, 0, 0, 1], 80);
+            // 1. Fragmented BusyBox TCP echo across 1-byte and tiny uneven peer segments!
+            let payload = b"hello-from-busybox-echo-42";
+            let echo_frags: [&[u8]; 6] = [b"h", b"ello", b"-fr", b"om-busy", b"box-echo", b"-42"];
+            let (echoed, echo_rc) = run_busybox_tcp_echo(peer, payload, &echo_frags, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+
+            // 2. Fragmented BusyBox HTTP/1.1 fetch splitting status line, headers, CRLFCRLF, and body!
+            let req = b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+            let http_frags: [&[u8]; 7] = [
+                b"HTTP/1.1 ",
+                b"200 OK\r\nCon",
+                b"tent-Length: ",
+                b"16\r\n\r",
+                b"\nfranken",
+                b"-os-",
+                b"ready",
+            ];
+            let (http_out, http_body) =
+                run_busybox_http_fetch(peer, req, &http_frags, &mut alloc)
+                    .map_err(|e| format!("{e:?}"))?;
+
+            // 3. Negative control: truncated HTTP body MUST be rejected!
+            let trunc_frags: [&[u8]; 2] = [b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n", b"short"];
+            let trunc_rejected = run_busybox_http_fetch(peer, req, &trunc_frags, &mut alloc).err()
+                == Some(GraftSockError::HttpTruncated);
+
+            if !(echo_rc == 0
+                && echoed.as_slice() == payload
+                && http_out.status_code == 200
+                && http_out.exit_status == 0
+                && http_out.content_length == 16
+                && http_body.as_slice() == b"franken-os-ready")
+            {
+                return Err(format!(
+                    "fos-p3cu unexpected body len={} body={:?}",
+                    http_body.len(),
+                    http_body.as_slice()
+                ));
+            }
+            if !trunc_rejected {
+                return Err("fos-p3cu truncated HTTP body was not rejected".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-p3cu\",\"case\":\"{case_id}\",\"echo_exact\":true,\"http_200_exact\":true,\"truncated_http_rejected\":true,\"exit_status\":0}}"
+            );
+            Ok(())
+        }
+        other => Err(format!("unknown gft07 case `{other}`")),
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     let res = match args.get(1).map(String::as_str) {
@@ -9748,8 +10003,16 @@ fn main() -> ExitCode {
             Some(c) => cmd_agt06(c),
             None => Err("usage: fos-nucleus-region agt06 <case>".into()),
         },
+        Some("agt05") => match args.get(2).map(String::as_str) {
+            Some(c) => cmd_agt05(c),
+            None => Err("usage: fos-nucleus-region agt05 <case>".into()),
+        },
+        Some("gft07") => match args.get(2).map(String::as_str) {
+            Some(c) => cmd_gft07(c),
+            None => Err("usage: fos-nucleus-region gft07 <case>".into()),
+        },
         _ => Err(
-            "usage: fos-nucleus-region <hand-worked|scenario|permit-matrix|nuc13|nuc07|nuc08|nuc17|nuc11|nuc20|nuc12|sec02|sto02|nuc19|nuc16|sec04|nuc09|sec03|sto03|net01|gft02|sta01|rtm07|sto01|gft03|rtm01|net02|net03|sto04|sto06|drv01|sta03|agt04|agt06>"
+            "usage: fos-nucleus-region <hand-worked|scenario|permit-matrix|nuc13|nuc07|nuc08|nuc17|nuc11|nuc20|nuc12|sec02|sto02|nuc19|nuc16|sec04|nuc09|sec03|sto03|net01|gft02|sta01|rtm07|sto01|gft03|rtm01|net02|net03|sto04|sto06|drv01|sta03|agt04|agt06|agt05|gft07>"
                 .into(),
         ),
     };
