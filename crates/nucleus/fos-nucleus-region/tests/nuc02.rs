@@ -2729,4 +2729,222 @@ fn verify_gft02_unit_suite() {
     assert!(staged.is_pie);
     release_staged_elf(staged, &mut ledger);
     assert_eq!(ledger.live_staged_pages, 0);
+
+    // Chain STA.01 + RTM.07 + STO.01 + GFT.03 focused unit suites!
+    verify_sta01_unit_suite();
+    verify_rtm07_unit_suite();
+    verify_sto01_unit_suite();
+    verify_gft03_unit_suite();
+}
+
+fn verify_sta01_unit_suite() {
+    use fos_nucleus_region::witness::{DurabilityClass, WitnessError, WitnessKind, WitnessStore};
+    let mut alloc = AllocBudget::unlimited();
+    let mut ws = WitnessStore::new(7, 2, 2);
+    ws.register_region_quota(10, 1, &mut alloc).unwrap();
+    // Ordinary quota = 1 for region 10 -> 2nd ordinary write fails without consuming reserve, while Containment uses reserve!
+    let _ = ws
+        .append_framed(7, 7, 1, 10, 0, DurabilityClass::Sync, WitnessKind::Ordinary, b"ok1", true, &mut alloc)
+        .unwrap();
+    assert_eq!(
+        ws.append_framed(7, 7, 1, 10, 0, DurabilityClass::Sync, WitnessKind::Ordinary, b"over", true, &mut alloc),
+        Err(WitnessError::RegionBudgetExhausted)
+    );
+    let _ = ws
+        .append_framed(7, 7, 1, 10, 0, DurabilityClass::Sync, WitnessKind::Containment, b"contain", true, &mut alloc)
+        .unwrap();
+    let _ = ws.publish_commit_slot(true).unwrap();
+    // Corrupting genesis record prev_hash MUST be caught by verify_chain!
+    ws.inject_corrupt_record_hash(1).unwrap();
+    assert_eq!(
+        ws.verify_chain(),
+        Err(WitnessError::IntegrityBrokenChain { seq: 1 })
+    );
+}
+
+fn verify_rtm07_unit_suite() {
+    use fos_nucleus_region::init_supervisor::{
+        InitError, InitSupervisor, RestartPolicy, ServiceManifest, SupervisorMode,
+    };
+    let mut alloc = AllocBudget::unlimited();
+    // Critical service exceeding restart intensity enters RecoveryMode; reverse shutdown stops all!
+    let mut sup = InitSupervisor::new(0xFF, 42, None, 16, 8);
+    let m1 = ServiceManifest::new(1, b"core", 0x01, &[], &[], RestartPolicy::Permanent, 1, 1000, 10, 50, true, true).unwrap();
+    let m2 = ServiceManifest::new(2, b"child", 0x02, &[1], &[], RestartPolicy::Temporary, 0, 1000, 10, 50, false, false).unwrap();
+    sup.register_manifest(m1, &mut alloc).unwrap();
+    sup.register_manifest(m2, &mut alloc).unwrap();
+    sup.validate_and_plan_boot_order(&mut alloc).unwrap();
+    let _ = sup.start_service(1, 0, &mut alloc).unwrap();
+    sup.signal_ready(1, 1, &mut alloc).unwrap();
+    let _ = sup.start_service(2, 2, &mut alloc).unwrap();
+    sup.signal_ready(2, 3, &mut alloc).unwrap();
+    // First fault & restart succeeds (1/1 in window); second exceeds intensity -> RecoveryMode!
+    let r1 = sup.fault_service(1, 10, &mut alloc).unwrap();
+    let t1 = sup.complete_region_closure(1, r1, 15, &mut alloc).unwrap();
+    let _ = sup.spawn_replacement(1, t1, &mut alloc).unwrap();
+    sup.signal_ready(1, t1 + 1, &mut alloc).unwrap();
+    let r2 = sup.fault_service(1, t1 + 5, &mut alloc).unwrap();
+    let t2 = sup.complete_region_closure(1, r2, t1 + 10, &mut alloc).unwrap();
+    assert_eq!(
+        sup.spawn_replacement(1, t2, &mut alloc),
+        Err(InitError::RestartIntensityExceeded { service_id: 1 })
+    );
+    assert_eq!(sup.mode(), SupervisorMode::RecoveryMode);
+    assert_eq!(sup.shutdown_in_reverse_order(t2 + 5, &mut alloc).unwrap(), 1);
+    sup.verify_invariants().unwrap();
+}
+
+fn verify_sto01_unit_suite() {
+    use fos_nucleus_region::block_ring::{
+        BlockDeviceRuntime, BlockError, BlockOp, BlockSqe, BlockStatus, GptPartitionSpec,
+        IoPriority, SIM_BLOCK_BYTES, SQE_FLAG_FUA, VOL_RIGHT_READ, VOL_RIGHT_WRITE,
+        build_gpt_fixture, parse_gpt_slice,
+    };
+    let mut alloc = AllocBudget::unlimited();
+    // Corrupt GPT header CRC32 MUST fail closed!
+    let parts = [GptPartitionSpec {
+        slot_index: 0,
+        type_guid: [1; 16],
+        unique_guid: [2; 16],
+        first_lba: 2,
+        last_lba: 9,
+    }];
+    let mut bad_gpt = build_gpt_fixture(16, &parts, &mut alloc).unwrap();
+    if let Some(b) = bad_gpt.get_mut(16) {
+        *b ^= 0xFF;
+    }
+    assert_eq!(
+        parse_gpt_slice(bad_gpt.as_slice(), 16, &mut alloc).err(),
+        Some(BlockError::InvalidGpt)
+    );
+    // FUA write with delayed persistence holds ack until confirm_shard_persistence!
+    let mut dev = BlockDeviceRuntime::try_new(1, 1, 16, 1, &mut alloc).unwrap();
+    let vol = dev
+        .mint_or_replace_volume(0, 2, 4, VOL_RIGHT_READ | VOL_RIGHT_WRITE, Some(1), &mut alloc)
+        .unwrap();
+    let (tid, ack) = dev
+        .submit_write_block(
+            0,
+            BlockSqe {
+                op: BlockOp::Write,
+                flags: SQE_FLAG_FUA,
+                priority: IoPriority::Deadline,
+                volume_slot: vol.slot_index,
+                volume_gen: vol.volume_gen,
+                lba: 0,
+                blocks: 1,
+                region_id: 1,
+                trace_id: 1,
+                user_data: 0xF0A1,
+            },
+            [0x99; SIM_BLOCK_BYTES],
+            true,
+            false,
+            &mut alloc,
+        )
+        .unwrap();
+    assert!(ack.is_none());
+    dev.confirm_shard_persistence(tid.unwrap(), &mut alloc).unwrap();
+    assert_eq!(dev.completions().last().unwrap().user_data, 0xF0A1);
+    assert_eq!(dev.completions().last().unwrap().status, BlockStatus::Ok);
+    dev.verify_invariants().unwrap();
+}
+
+fn verify_gft03_unit_suite() {
+    use fos_nucleus_region::elf_loader::TargetIsa;
+    use fos_nucleus_region::graft_tier0::{
+        EBADF, GraftError, GraftTier0Runtime, ProcessPersona, decode_probed_syscall, Tier0Call,
+    };
+    let mut alloc = AllocBudget::unlimited();
+    // Clean-room probed syscall table parity across x86_64 & aarch64!
+    assert_eq!(decode_probed_syscall(TargetIsa::X86_64, 39), Some(Tier0Call::Getpid));
+    assert_eq!(decode_probed_syscall(TargetIsa::Aarch64, 172), Some(Tier0Call::Getpid));
+    assert_eq!(decode_probed_syscall(TargetIsa::X86_64, 293), Some(Tier0Call::Pipe2));
+    assert_eq!(decode_probed_syscall(TargetIsa::Aarch64, 59), Some(Tier0Call::Pipe2));
+    let mut rt = GraftTier0Runtime::new();
+    let pid = rt
+        .spawn_process(0, TargetIsa::Aarch64, ProcessPersona::PureLinux, 1, &mut alloc)
+        .unwrap();
+    assert_eq!(rt.dispatch_raw_trap(pid, 172, &mut alloc).unwrap(), pid as i64);
+    // Double close returns -EBADF!
+    let (r, _w) = rt.sys_pipe2(pid, true, &mut alloc).unwrap();
+    rt.sys_close(pid, r).unwrap();
+    assert_eq!(rt.sys_close(pid, r), Err(GraftError::Errno(EBADF)));
+    // CLOEXEC write end closes automatically on sys_exec!
+    rt.sys_exec(pid, 2).unwrap();
+    assert_eq!(rt.pipe_write(pid, _w, b"x"), Err(GraftError::Errno(EBADF)));
+    rt.verify_invariants().unwrap();
+
+    // RTM.01 G1 (`fos-y1h26`): vfork child exec'ing into PureLinux stays permanently gateway-denied!
+    verify_rtm01_unit_suite();
+}
+
+fn verify_rtm01_unit_suite() {
+    use fos_nucleus_region::graft_tier0::ProcessPersona;
+    use fos_nucleus_region::hybrid_rtm::{HybridError, HybridRuntime};
+    let mut alloc = AllocBudget::unlimited();
+    let mut rt = HybridRuntime::new();
+    let _p = rt
+        .spawn_worker(1, 1, ProcessPersona::Hybrid, 0x1, &mut alloc)
+        .unwrap();
+    let vf = rt.vfork_hybrid(1, 1, 2, 1, &mut alloc).unwrap();
+    assert_eq!(
+        rt.attempt_native_gateway(2, 1, vf.control_gen),
+        Err(HybridError::VforkGatewayFencedBeforeExec)
+    );
+    // Exec into PureLinux -> gateway remains PERMANENTLY denied while parent resumes!
+    let post = rt
+        .exec_after_vfork(2, 1, ProcessPersona::PureLinux, &mut alloc)
+        .unwrap();
+    assert_eq!(
+        rt.attempt_native_gateway(2, 1, post.control_gen),
+        Err(HybridError::PureLinuxGatewayDenied)
+    );
+    assert!(!rt.worker(1, 1).unwrap().suspended_for_vfork);
+    rt.verify_invariants().unwrap();
+
+    // NET.02 + NET.03 focused unit suites!
+    verify_net02_unit_suite();
+    verify_net03_unit_suite();
+}
+
+fn verify_net02_unit_suite() {
+    use fos_nucleus_region::netd_shards::{FlowTuple, NetdCluster, NetdError};
+    let mut alloc = AllocBudget::unlimited();
+    let mut cl = NetdCluster::try_new([0x11; 16], 2, 1, &mut alloc).unwrap();
+    let t = FlowTuple {
+        proto: 17,
+        local_ip: [10, 0, 0, 1],
+        local_port: 5000,
+        remote_ip: [10, 0, 0, 2],
+        remote_port: 53,
+    };
+    let _ = cl.allocate_snat_binding(0, t, &mut alloc).unwrap();
+    let _ = cl.allocate_snat_binding(0, t, &mut alloc).unwrap();
+    assert_eq!(
+        cl.allocate_snat_binding(0, t, &mut alloc),
+        Err(NetdError::SnatPortsExhausted)
+    );
+    cl.verify_invariants().unwrap();
+}
+
+fn verify_net03_unit_suite() {
+    use fos_nucleus_region::socket_obj::{
+        PeerObserver, SOCK_RIGHT_RECV, SocketAddr, SocketError, SocketKind, SocketRuntime,
+    };
+    let mut alloc = AllocBudget::unlimited();
+    let mut rt = SocketRuntime::new();
+    let mut obs = PeerObserver::new();
+    rt.register_region(1, &mut alloc).unwrap();
+    let dst = SocketAddr { ip: [10, 0, 0, 2], port: 9000 };
+    // Socket with RECV-only right MUST refuse datagram send!
+    let s = rt
+        .create_socket(1, SocketKind::Datagram, SOCK_RIGHT_RECV, &[dst], &mut alloc)
+        .unwrap();
+    assert_eq!(
+        rt.send_datagram_to(s, dst, b"NO_SEND", &mut obs, &mut alloc),
+        Err(SocketError::MissingSocketRight)
+    );
+    assert!(obs.packets().is_empty());
+    rt.verify_invariants().unwrap();
 }

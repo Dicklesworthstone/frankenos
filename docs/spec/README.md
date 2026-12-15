@@ -19,6 +19,13 @@ These are proposed details under [the plan](../../COMPREHENSIVE_PLAN_FOR_FRANKEN
 * [Depot content-addressed store](depot.md) fixes BLAKE3 sealing, sharing domains, provisional pin WAL recovery, `ReopenDepotPins` fencing, and mark/sweep collection (`STA.05`).
 * [VFS](vfs.md) covers directory capabilities, mount generations, leases and file locks (`STO.03`).
 * [Network protocols](net.md) covers packet ownership, datagram reassembly and deterministic TCP timers (`NET.01`).
+* [Init and service supervision](init.md) defines sealed startup, manifest validation and service dependencies (`RTM.07`).
+* [Witness](witness.md) defines the append-only log, hash chain and recovery checks (`STA.01`).
+* [Block ring and volumes](block-ring.md) fixes `blockd` volume capabilities, GPT parsing, ring protocol, per-core shards and driver-loss fencing (`STO.01`).
+* [Graft Tier 0 syscalls](graft-tier0.md) defines clean-room Tier 0 trap dispatch, pipes, epoll reuse, signals, console ioctls and Hybrid gateway separation (`GFT.03`).
+* [Hybrid process support](hybrid.md) specifies Hybrid control-page cancellation dispatch, `fork` control-generation identity and `vfork` pre-`exec` gateway fencing (`RTM.01`).
+* [Network daemon shards](netd-shards.md) fixes keyed RSS ownership, sequenced poll-to-interrupt arming, SNAT spillover, isolated shard restart and persistent `TIME-WAIT` (`NET.02`).
+* [Native socket objects](sockets.md) defines capability-scoped datagram allowlists, DMA pin supervision on region close, loopback/peer exchange and cancellation races (`NET.03`).
 * [Virtio driver core](virtio.md) fixes the first `DRV.02`/`DRV.03`/`DRV.04` lab increments: block and network feature selection, truthful durability reporting, framing and completion validation over hostile device models, and the translated-mode split ring.
 
 ## Specification template

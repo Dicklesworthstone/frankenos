@@ -10,6 +10,7 @@
 
 extern crate alloc;
 
+pub mod block_ring;
 pub mod bootfs;
 pub mod channel;
 pub mod containment;
@@ -18,15 +19,21 @@ pub mod elf_loader;
 pub mod evidence;
 pub mod finalizer;
 pub mod gateway;
+pub mod graft_tier0;
+pub mod hybrid_rtm;
+pub mod init_supervisor;
 pub mod labels;
 pub mod net_proto;
+pub mod netd_shards;
 pub mod page_cache;
 pub mod process;
 pub mod ring;
+pub mod socket_obj;
 pub mod vfs;
 pub mod virtio_pci;
 pub mod virtqueue_guard;
 pub mod warden;
+pub mod witness;
 pub mod zone;
 
 use fos_frame_sync::{AllocBudget, CpuLockState, LockClass, NoopYield, SyncError};

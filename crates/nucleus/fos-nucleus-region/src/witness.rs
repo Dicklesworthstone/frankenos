@@ -439,13 +439,13 @@ impl WitnessStore {
         if flushed_seq == 0 {
             return Err(WitnessError::PrefixNotStable);
         }
-        let gen = self.next_slot_gen;
-        let idx = ((gen - 1) as usize) % 2;
+        let slot_gen = self.next_slot_gen;
+        let idx = ((slot_gen - 1) as usize) % 2;
         self.commit_slots[idx] = CommitSlot {
-            slot_gen: gen,
+            slot_gen,
             committed_seq: flushed_seq,
             head_hash: flushed_hash,
-            digest: CommitSlot::compute_digest(gen, flushed_seq, flushed_hash),
+            digest: CommitSlot::compute_digest(slot_gen, flushed_seq, flushed_hash),
             valid_written: true,
             damaged: false,
         };
@@ -685,10 +685,10 @@ impl WitnessStore {
             .map(|r| r.record_hash)
             .ok_or(WitnessError::InvalidSequence)?;
         let (unresolved, cnt) = self.collect_unresolved_intents_up_to(cover_seq)?;
-        let gen = self.next_ckpt_gen;
-        let idx = ((gen - 1) as usize) % 2;
+        let ckpt_gen = self.next_ckpt_gen;
+        let idx = ((ckpt_gen - 1) as usize) % 2;
         self.checkpoints[idx] = CheckpointArea {
-            generation: gen,
+            generation: ckpt_gen,
             covered_seq: cover_seq,
             head_hash: head,
             unresolved_count: cnt,

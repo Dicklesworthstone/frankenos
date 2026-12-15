@@ -194,15 +194,16 @@ impl PacketPool {
         &mut self,
         h: PacketHandle,
     ) -> Result<(EthHeader, Ipv4Header, usize), NetError> {
-        let parsed = {
+        let parsed: Result<(EthHeader, Ipv4Header, usize), NetError> = {
             let raw = self.slice(h)?;
-            let (eth, payload) = decode_eth(raw)?;
-            if eth.ethertype != ETHERTYPE_IPV4 {
-                Err(NetError::UnsupportedEtherType)
-            } else {
+            (|| {
+                let (eth, payload) = decode_eth(raw)?;
+                if eth.ethertype != ETHERTYPE_IPV4 {
+                    return Err(NetError::UnsupportedEtherType);
+                }
                 let (ip, ip_payload) = decode_ipv4(payload)?;
                 Ok((eth, ip, ip_payload.len()))
-            }
+            })()
         };
         // ALWAYS return slot exactly once regardless of parse outcome!
         self.release(h)?;

@@ -375,4 +375,109 @@ fn nuc02_e2e_harness_passes_controls() {
         String::from_utf8_lossy(&out_gft02.stdout),
         String::from_utf8_lossy(&out_gft02.stderr),
     );
+
+    // Invoke `STA.01 G1` (`fos-dfr3`) integrated E2E harness against compiled `fos-nucleus-region`.
+    let out_sta01 = std::process::Command::new("python3")
+        .args(["-IB", "scripts/test_sta01_e2e.py", "--bin"])
+        .arg(bin)
+        .current_dir(&root_dir)
+        .output()
+        .expect("run scripts/test_sta01_e2e.py");
+    assert!(
+        out_sta01.status.success(),
+        "scripts/test_sta01_e2e.py failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+        out_sta01.status.code(),
+        String::from_utf8_lossy(&out_sta01.stdout),
+        String::from_utf8_lossy(&out_sta01.stderr),
+    );
+
+    // Invoke `RTM.07 G1` (`fos-5jsv`) integrated E2E harness against compiled `fos-nucleus-region`.
+    let out_rtm07 = std::process::Command::new("python3")
+        .args(["-IB", "scripts/test_rtm07_e2e.py", "--bin"])
+        .arg(bin)
+        .current_dir(&root_dir)
+        .output()
+        .expect("run scripts/test_rtm07_e2e.py");
+    assert!(
+        out_rtm07.status.success(),
+        "scripts/test_rtm07_e2e.py failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+        out_rtm07.status.code(),
+        String::from_utf8_lossy(&out_rtm07.stdout),
+        String::from_utf8_lossy(&out_rtm07.stderr),
+    );
+
+    // Invoke `STO.01 G1` (`fos-cg3i`) integrated E2E harness against compiled `fos-nucleus-region`.
+    let out_sto01 = std::process::Command::new("python3")
+        .args(["-IB", "scripts/test_sto01_e2e.py", "--bin"])
+        .arg(bin)
+        .current_dir(&root_dir)
+        .output()
+        .expect("run scripts/test_sto01_e2e.py");
+    assert!(
+        out_sto01.status.success(),
+        "scripts/test_sto01_e2e.py failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+        out_sto01.status.code(),
+        String::from_utf8_lossy(&out_sto01.stdout),
+        String::from_utf8_lossy(&out_sto01.stderr),
+    );
+
+    // Invoke `GFT.03 G1` (`fos-5tj1`) integrated E2E harness against compiled `fos-nucleus-region`.
+    let out_gft03 = std::process::Command::new("python3")
+        .args(["-IB", "scripts/test_gft03_e2e.py", "--bin"])
+        .arg(bin)
+        .current_dir(&root_dir)
+        .output()
+        .expect("run scripts/test_gft03_e2e.py");
+    assert!(
+        out_gft03.status.success(),
+        "scripts/test_gft03_e2e.py failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+        out_gft03.status.code(),
+        String::from_utf8_lossy(&out_gft03.stdout),
+        String::from_utf8_lossy(&out_gft03.stderr),
+    );
+
+    // Invoke `RTM.01 G1` (`fos-g9o8`) integrated E2E harness against compiled `fos-nucleus-region`.
+    let out_rtm01 = std::process::Command::new("python3")
+        .args(["-IB", "scripts/test_rtm01_e2e.py", "--bin"])
+        .arg(bin)
+        .current_dir(&root_dir)
+        .output()
+        .expect("run scripts/test_rtm01_e2e.py");
+    assert!(
+        out_rtm01.status.success(),
+        "scripts/test_rtm01_e2e.py failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+        out_rtm01.status.code(),
+        String::from_utf8_lossy(&out_rtm01.stdout),
+        String::from_utf8_lossy(&out_rtm01.stderr),
+    );
+
+    // Invoke `NET.02 G1` (`fos-qq65`) integrated E2E harness against compiled `fos-nucleus-region`.
+    let out_net02 = std::process::Command::new("python3")
+        .args(["-IB", "scripts/test_net02_e2e.py", "--bin"])
+        .arg(bin)
+        .current_dir(&root_dir)
+        .output()
+        .expect("run scripts/test_net02_e2e.py");
+    assert!(
+        out_net02.status.success(),
+        "scripts/test_net02_e2e.py failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+        out_net02.status.code(),
+        String::from_utf8_lossy(&out_net02.stdout),
+        String::from_utf8_lossy(&out_net02.stderr),
+    );
+
+    // Invoke `NET.03 G1` (`fos-1pj3`) integrated E2E harness against compiled `fos-nucleus-region`.
+    let out_net03 = std::process::Command::new("python3")
+        .args(["-IB", "scripts/test_net03_e2e.py", "--bin"])
+        .arg(bin)
+        .current_dir(&root_dir)
+        .output()
+        .expect("run scripts/test_net03_e2e.py");
+    assert!(
+        out_net03.status.success(),
+        "scripts/test_net03_e2e.py failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+        out_net03.status.code(),
+        String::from_utf8_lossy(&out_net03.stdout),
+        String::from_utf8_lossy(&out_net03.stderr),
+    );
 }

@@ -6899,6 +6899,1449 @@ fn cmd_gft02(case_id: &str) -> Result<(), String> {
     }
 }
 
+fn cmd_sta01(case_id: &str) -> Result<(), String> {
+    use fos_nucleus_region::witness::{DurabilityClass, WitnessError, WitnessKind, WitnessStore};
+    let mut alloc = AllocBudget::unlimited();
+    match case_id {
+        "fos-dy9e-forged-producer-refused-and-corrupted-hash-detected" => {
+            let mut ws = WitnessStore::new(42, 32, 8);
+            // 1. Impersonated caller != claimed OR claimed != authorized -> ForgedProducerPrincipal!
+            let r_imp1 = ws.append_framed(
+                99,
+                42,
+                1,
+                1,
+                0,
+                DurabilityClass::Sync,
+                WitnessKind::Ordinary,
+                b"forged",
+                true,
+                &mut alloc,
+            );
+            let r_imp2 = ws.append_framed(
+                99,
+                99,
+                1,
+                1,
+                0,
+                DurabilityClass::Sync,
+                WitnessKind::Ordinary,
+                b"unauth",
+                true,
+                &mut alloc,
+            );
+            if r_imp1 != Err(WitnessError::ForgedProducerPrincipal)
+                || r_imp2 != Err(WitnessError::ForgedProducerPrincipal)
+                || ws.next_seq() != 1
+            {
+                return Err("forged producer impersonation was not refused".into());
+            }
+            // 2. Append valid chain (seq 1..=3), corrupt seq 2 prev_hash -> IntegrityBrokenChain!
+            for i in 1..=3u8 {
+                let _ = ws
+                    .append_framed(
+                        42,
+                        42,
+                        1,
+                        1,
+                        0,
+                        DurabilityClass::Sync,
+                        WitnessKind::Ordinary,
+                        &[i; 8],
+                        true,
+                        &mut alloc,
+                    )
+                    .map_err(|e| format!("{e:?}"))?;
+            }
+            ws.verify_chain().map_err(|e| format!("{e:?}"))?;
+            ws.inject_corrupt_record_hash(2)
+                .map_err(|e| format!("{e:?}"))?;
+            if ws.verify_chain() != Err(WitnessError::IntegrityBrokenChain { seq: 2 }) {
+                return Err("corrupted hash chain was NOT detected".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-dy9e\",\"case\":\"{case_id}\",\"impersonation_refused\":true,\"broken_chain_flagged\":true}}"
+            );
+            Ok(())
+        }
+        "fos-coi0-withhold-sync-ack-until-lower-prefix-and-slot-durable" => {
+            let mut ws = WitnessStore::new(42, 32, 8);
+            // Seq 1 NOT flushed; seq 2 (Sync) IS flushed!
+            let s1 = ws
+                .append_framed(
+                    42,
+                    42,
+                    1,
+                    1,
+                    0,
+                    DurabilityClass::Async,
+                    WitnessKind::Ordinary,
+                    b"lower-async",
+                    false,
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let s2 = ws
+                .append_framed(
+                    42,
+                    42,
+                    1,
+                    1,
+                    0,
+                    DurabilityClass::Sync,
+                    WitnessKind::Ordinary,
+                    b"later-sync",
+                    true,
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            // Must refuse Sync ack while lower seq 1 is unflushed!
+            let withheld_before_prefix =
+                ws.acknowledge_sync(s2) == Err(WitnessError::PrefixNotStable);
+            ws.flush_record(s1).map_err(|e| format!("{e:?}"))?;
+            // Still must refuse Sync ack until covering atomic commitment slot is published!
+            let withheld_before_slot =
+                ws.acknowledge_sync(s2) == Err(WitnessError::PrefixNotStable);
+            let committed = ws
+                .publish_commit_slot(true)
+                .map_err(|e| format!("{e:?}"))?;
+            let acked_after_both = committed == s2 && ws.acknowledge_sync(s2).is_ok();
+            ws.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            if !(withheld_before_prefix && withheld_before_slot && acked_after_both) {
+                return Err("fos-coi0 Sync durability prefix gating failed".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-coi0\",\"case\":\"{case_id}\",\"withheld_before_prefix\":true,\"withheld_before_slot\":true,\"acked_after_both\":true}}"
+            );
+            Ok(())
+        }
+        "fos-5iim-damaged-peer-commitment-demands-repair-no-silent-shorten" => {
+            let mut ws = WitnessStore::new(42, 32, 8);
+            let _ = ws
+                .append_framed(
+                    42,
+                    42,
+                    1,
+                    1,
+                    0,
+                    DurabilityClass::Sync,
+                    WitnessKind::Ordinary,
+                    b"g1",
+                    true,
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let _ = ws.publish_commit_slot(true).map_err(|e| format!("{e:?}"))?;
+            let _ = ws
+                .append_framed(
+                    42,
+                    42,
+                    1,
+                    1,
+                    0,
+                    DurabilityClass::Sync,
+                    WitnessKind::Ordinary,
+                    b"g2",
+                    true,
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let _ = ws.publish_commit_slot(true).map_err(|e| format!("{e:?}"))?;
+            // Damage alternate slot 1 and lose its successor tail -> MUST demand repair!
+            ws.inject_damage_peer_slot_and_lose_tail(1)
+                .map_err(|e| format!("{e:?}"))?;
+            if ws.recover_after_power_loss() != Err(WitnessError::IntegrityRepairRequired) {
+                return Err("damaged peer slot was silently accepted as shorter chain".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-5iim\",\"case\":\"{case_id}\",\"repair_evidence_demanded\":true,\"silent_shorten_refused\":true}}"
+            );
+            Ok(())
+        }
+        "fos-uh8b-interrupted-checkpoint-preserves-unresolved-intent" => {
+            let mut ws = WitnessStore::new(42, 32, 8);
+            let s1 = ws
+                .append_framed(
+                    42,
+                    42,
+                    1,
+                    1,
+                    0,
+                    DurabilityClass::Sync,
+                    WitnessKind::EffectIntent(777),
+                    b"intent-777",
+                    true,
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let _ = ws.publish_commit_slot(true).map_err(|e| format!("{e:?}"))?;
+            // Interrupt alternate checkpoint publication mid-flight -> segment 1 remains PINNED!
+            let _ = ws
+                .rotate_checkpoint(s1, true)
+                .map_err(|e| format!("{e:?}"))?;
+            let reclaim_blocked_unpinned =
+                ws.reclaim_segment(1) == Err(WitnessError::UnresolvedIntentPinned { intent_id: 777 });
+            let (intents, cnt) = ws.recover_unresolved_intents();
+            let intent_recovered = cnt == 1 && intents[0] == 777;
+            // Now publish complete checkpoint covering s1 -> segment 1 can be reclaimed safely while intent stays recoverable!
+            let _ = ws
+                .rotate_checkpoint(s1, false)
+                .map_err(|e| format!("{e:?}"))?;
+            let reclaimed = ws.reclaim_segment(1).map_err(|e| format!("{e:?}"))?;
+            let (intents2, cnt2) = ws.recover_unresolved_intents();
+            let reclaim_after_ckpt_ok = reclaimed == 1 && cnt2 == 1 && intents2[0] == 777;
+            if !(reclaim_blocked_unpinned && intent_recovered && reclaim_after_ckpt_ok) {
+                return Err("fos-uh8b checkpoint/unresolved-intent pinning failed".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-uh8b\",\"case\":\"{case_id}\",\"reclaim_blocked_unpinned\":true,\"intent_recovered\":true,\"reclaim_after_ckpt_ok\":true}}"
+            );
+            Ok(())
+        }
+        "fos-cvnm-filtered-read-excludes-hidden-and-warm-journal-anchored" => {
+            let mut ws = WitnessStore::new(42, 32, 8);
+            let _ = ws
+                .append_framed(
+                    42,
+                    42,
+                    1,
+                    1,
+                    0x01,
+                    DurabilityClass::Sync,
+                    WitnessKind::Ordinary,
+                    b"PUBLIC_OK",
+                    true,
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let _ = ws
+                .append_framed(
+                    42,
+                    42,
+                    1,
+                    1,
+                    0x80,
+                    DurabilityClass::Sync,
+                    WitnessKind::Ordinary,
+                    b"TOP_SECRET_HIDDEN",
+                    true,
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let _ = ws.publish_commit_slot(true).map_err(|e| format!("{e:?}"))?;
+            let visible = ws
+                .read_filtered(0x01, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let hidden_excluded = visible.len() == 1
+                && visible.as_slice()[0].label_conf == 0x01
+                && &visible.as_slice()[0].payload[..9] == b"PUBLIC_OK";
+            let warm_journal_matched = ws.verify_warm_journal_anchor().is_ok();
+            if !(hidden_excluded && warm_journal_matched) {
+                return Err("fos-cvnm filtered read or warm boot-journal anchor failed".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-cvnm\",\"case\":\"{case_id}\",\"hidden_excluded\":true,\"warm_journal_matched\":true}}"
+            );
+            Ok(())
+        }
+        "fos-1zpm-power-loss-roll-forward-group-41-above-slot-40-once" => {
+            let mut ws = WitnessStore::new(42, 64, 8);
+            for i in 1..=40u64 {
+                let _ = ws
+                    .append_framed(
+                        42,
+                        42,
+                        1,
+                        1,
+                        0,
+                        DurabilityClass::Sync,
+                        WitnessKind::Ordinary,
+                        &i.to_le_bytes(),
+                        true,
+                        &mut alloc,
+                    )
+                    .map_err(|e| format!("{e:?}"))?;
+            }
+            let c40 = ws.publish_commit_slot(true).map_err(|e| format!("{e:?}"))?;
+            // Flush group 41 above commitment slot 40 WITHOUT publishing slot 41, plus an unflushed 42!
+            let _ = ws
+                .append_framed(
+                    42,
+                    42,
+                    1,
+                    1,
+                    0,
+                    DurabilityClass::Sync,
+                    WitnessKind::Ordinary,
+                    &41u64.to_le_bytes(),
+                    true,
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let _ = ws
+                .append_framed(
+                    42,
+                    42,
+                    1,
+                    1,
+                    0,
+                    DurabilityClass::Async,
+                    WitnessKind::Ordinary,
+                    &42u64.to_le_bytes(),
+                    false,
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let rep1 = ws
+                .recover_after_power_loss()
+                .map_err(|e| format!("{e:?}"))?;
+            let rep2 = ws
+                .recover_after_power_loss()
+                .map_err(|e| format!("{e:?}"))?;
+            ws.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            if c40 != 40
+                || rep1.recovered_seq != 41
+                || rep1.rolled_forward_count != 1
+                || rep2.recovered_seq != 41
+                || rep2.rolled_forward_count != 0
+            {
+                return Err(format!("fos-1zpm recovery mismatch: rep1={rep1:?} rep2={rep2:?}"));
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-1zpm\",\"case\":\"{case_id}\",\"recovered_seq\":41,\"rolled_forward_once\":1,\"second_recovery_delta\":0}}"
+            );
+            Ok(())
+        }
+        other => Err(format!("unknown sta01 case `{other}`")),
+    }
+}
+
+fn cmd_rtm07(case_id: &str) -> Result<(), String> {
+    use fos_nucleus_region::init_supervisor::{
+        InitError, InitSupervisor, RestartPolicy, ServiceManifest,
+    };
+    let mut alloc = AllocBudget::unlimited();
+    match case_id {
+        "fos-k82z-reject-cycle-and-start-bootstrap-graph-in-order" => {
+            // 1. Bootstrap graph with a reverse edge creating a cycle (1 -> 2 -> 3 -> 1)!
+            let mut cyc = InitSupervisor::new(0x0F, 1337, Some(4), 16, 8);
+            let m1 = ServiceManifest::new(1, b"devd", 0x01, &[3], &[], RestartPolicy::Permanent, 3, 1000, 10, 100, true, true)
+                .map_err(|e| format!("{e:?}"))?;
+            let m2 = ServiceManifest::new(2, b"blockd", 0x02, &[1], &[], RestartPolicy::Permanent, 3, 1000, 10, 100, true, true)
+                .map_err(|e| format!("{e:?}"))?;
+            let m3 = ServiceManifest::new(3, b"journal", 0x04, &[2], &[], RestartPolicy::Permanent, 3, 1000, 10, 100, true, true)
+                .map_err(|e| format!("{e:?}"))?;
+            cyc.register_manifest(m1, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            cyc.register_manifest(m2, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            cyc.register_manifest(m3, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let cycle_rejected = cyc.validate_and_plan_boot_order(&mut alloc)
+                == Err(InitError::DependencyCycleDetected);
+            let started_on_cycle = cyc.started_service_count();
+
+            // 2. Ambient authority escalation outside init root_rights_mask (0x0F) MUST fail!
+            let bad = ServiceManifest::new(9, b"rogue", 0xFF, &[], &[], RestartPolicy::Permanent, 1, 100, 10, 50, false, false)
+                .map_err(|e| format!("{e:?}"))?;
+            let ambient_escalation_refused = cyc.register_manifest(bad, &mut alloc)
+                == Err(InitError::AmbientAuthorityEscalation { service_id: 9 });
+
+            // 3. Clean §20.9 early set: devd(1) -> blockd(2) -> early_journal(3) -> witnessd(4) -> secretd(5) -> ffsd(6)!
+            let mut sup = InitSupervisor::new(0x3F, 1337, Some(4), 32, 8);
+            let specs: &[(u64, &[u8], u64, &[u64])] = &[
+                (1, b"devd", 0x01, &[]),
+                (2, b"blockd", 0x02, &[1]),
+                (3, b"early_journal", 0x04, &[2]),
+                (4, b"witnessd", 0x08, &[3]),
+                (5, b"secretd", 0x10, &[4]),
+                (6, b"ffsd", 0x20, &[2, 5]),
+            ];
+            for &(sid, tag, rights, reqs) in specs {
+                let m = ServiceManifest::new(sid, tag, rights, reqs, &[], RestartPolicy::Permanent, 3, 1000, 10, 100, true, true)
+                    .map_err(|e| format!("{e:?}"))?;
+                sup.register_manifest(m, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            }
+            let planned = sup
+                .validate_and_plan_boot_order(&mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let early_order_valid = planned == 6 && sup.topo_order() == [1, 2, 3, 4, 5, 6];
+            // Starting blockd before devd is Ready MUST fail!
+            if sup.start_service(2, 10, &mut alloc) != Err(InitError::DependenciesNotReady { service_id: 2 }) {
+                return Err("blockd started before dependency devd was Ready".into());
+            }
+            let mut tick = 10u64;
+            for &sid in &[1u64, 2, 3, 4, 5, 6] {
+                let _ = sup.start_service(sid, tick, &mut alloc).map_err(|e| format!("{e:?}"))?;
+                tick += 5;
+                sup.signal_ready(sid, tick, &mut alloc).map_err(|e| format!("{e:?}"))?;
+                tick += 5;
+            }
+            let handles_attenuated = sup.service_slot(2).is_some_and(|s| s.granted_rights_mask == 0x02)
+                && sup.service_slot(6).is_some_and(|s| s.granted_rights_mask == 0x20);
+            sup.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            if !(cycle_rejected && started_on_cycle == 0 && ambient_escalation_refused && early_order_valid && handles_attenuated) {
+                return Err("fos-k82z startup graph or attenuation check failed".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-k82z\",\"case\":\"{case_id}\",\"cycle_rejected\":true,\"started_on_cycle\":0,\"ambient_escalation_refused\":true,\"early_order_valid\":true,\"handles_attenuated\":true}}"
+            );
+            Ok(())
+        }
+        "fos-psn9-non-overlapping-restart-under-tight-audit-reserve" => {
+            // Ordinary capacity = 8, non-borrowable init reserve = 8!
+            let mut sup = InitSupervisor::new(0x0F, 0xCAFE_1234, Some(4), 8, 8);
+            for &(sid, tag, rights, reqs) in &[
+                (1u64, &b"devd"[..], 0x01u64, &[][..]),
+                (2u64, &b"blockd"[..], 0x02u64, &[1u64][..]),
+                (4u64, &b"witnessd"[..], 0x08u64, &[2u64][..]),
+            ] {
+                let m = ServiceManifest::new(sid, tag, rights, reqs, &[], RestartPolicy::Permanent, 3, 10_000, 20, 200, true, true)
+                    .map_err(|e| format!("{e:?}"))?;
+                sup.register_manifest(m, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            }
+            let _ = sup.validate_and_plan_boot_order(&mut alloc).map_err(|e| format!("{e:?}"))?;
+            for &sid in &[1u64, 2, 4] {
+                let _ = sup.start_service(sid, 10, &mut alloc).map_err(|e| format!("{e:?}"))?;
+                sup.signal_ready(sid, 15, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            }
+            // Stop witnessd, then saturate ALL remaining ordinary audit slots!
+            sup.stop_service(4, 20, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            while sup.emit_ordinary_audit(25, 99, &mut alloc).is_ok() {}
+            let ordinary_full_refused =
+                sup.emit_ordinary_audit(26, 99, &mut alloc) == Err(InitError::OrdinaryAuditFull);
+
+            // Fault blockd while witnessd is stopped and ordinary slots are 100% FULL!
+            let old_reg = sup.fault_service(2, 30, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            // Overlapping restart BEFORE predecessor region closes MUST fail!
+            let overlap_refused = sup.spawn_replacement(2, 100, &mut alloc)
+                == Err(InitError::PredecessorRegionNotClosed {
+                    service_id: 2,
+                    old_region_id: old_reg,
+                });
+            // Complete predecessor region closure -> wait for seeded back-off -> spawn replacement via reserve!
+            let earliest = sup
+                .complete_region_closure(2, old_reg, 40, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let new_reg = sup
+                .spawn_replacement(2, earliest, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            sup.signal_ready(2, earliest + 5, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let drained = sup.drain_to_serial_sink();
+            let sit = sup.situation_slice();
+            let slot2 = sup.service_slot(2).ok_or("missing blockd slot")?;
+            sup.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            if !(ordinary_full_refused
+                && overlap_refused
+                && new_reg != old_reg
+                && sit.recursive_witness_waits == 0
+                && sit.posture_audit_volatile
+                && !sit.durable_anchor_available
+                && drained > 0
+                && slot2.max_concurrent_instances == 1)
+            {
+                return Err(format!("fos-psn9 supervision check failed: sit={sit:?}"));
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-psn9\",\"case\":\"{case_id}\",\"ordinary_full_refused\":true,\"overlap_refused\":true,\"restarted_after_closure\":true,\"recursive_witness_waits\":0,\"posture_audit_volatile\":true,\"drained_serial_lines\":{},\"max_concurrent_instances\":1}}",
+                sit.drained_serial_lines
+            );
+            Ok(())
+        }
+        other => Err(format!("unknown rtm07 case `{other}`")),
+    }
+}
+
+fn cmd_sto01(case_id: &str) -> Result<(), String> {
+    use fos_nucleus_region::block_ring::{
+        BlockDeviceRuntime, BlockError, BlockOp, BlockSqe, BlockStatus, GptPartitionSpec,
+        IoPriority, SIM_BLOCK_BYTES, VOL_RIGHT_FLUSH, VOL_RIGHT_READ, VOL_RIGHT_WRITE,
+        build_gpt_fixture, parse_gpt_slice,
+    };
+    let mut alloc = AllocBudget::unlimited();
+    match case_id {
+        "fos-lnzf-gpt-parse-retired-volume-gen-and-exclusive-writer" => {
+            let parts = [
+                GptPartitionSpec {
+                    slot_index: 0,
+                    type_guid: [1u8; 16],
+                    unique_guid: [0x11; 16],
+                    first_lba: 2,
+                    last_lba: 11,
+                },
+                GptPartitionSpec {
+                    slot_index: 1,
+                    type_guid: [2u8; 16],
+                    unique_guid: [0x22; 16],
+                    first_lba: 12,
+                    last_lba: 21,
+                },
+            ];
+            let gpt_raw = build_gpt_fixture(32, &parts, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let parsed = parse_gpt_slice(gpt_raw.as_slice(), 32, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let gpt_parsed = parsed.len() == 2 && parsed.as_slice()[0].block_count() == 10;
+
+            let mut dev = BlockDeviceRuntime::try_new(1, 1, 32, 2, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let p0 = parsed.as_slice()[0];
+            let old_cap = dev
+                .mint_or_replace_volume(0, p0.first_lba, p0.block_count(), VOL_RIGHT_READ | VOL_RIGHT_WRITE, Some(1), &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            // Overlapping whole-device second writer MUST be refused!
+            let second_writer_refused = dev.mint_or_replace_volume(
+                9,
+                0,
+                32,
+                VOL_RIGHT_READ | VOL_RIGHT_WRITE,
+                Some(2),
+                &mut alloc,
+            ) == Err(BlockError::ExclusiveWriterConflict);
+            // Reuse slot 0 for a SMALLER volume (4 blocks) -> retires old_cap.volume_gen!
+            let new_cap = dev
+                .mint_or_replace_volume(0, p0.first_lba, 4, VOL_RIGHT_READ | VOL_RIGHT_WRITE, Some(3), &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let mut dst = [0xAAu8; SIM_BLOCK_BYTES];
+            let c_old = dev
+                .submit_read(
+                    0,
+                    BlockSqe {
+                        op: BlockOp::Read,
+                        flags: 0,
+                        priority: IoPriority::Normal,
+                        volume_slot: old_cap.slot_index,
+                        volume_gen: old_cap.volume_gen,
+                        lba: 0, // even INSIDE the new smaller range!
+                        blocks: 1,
+                        region_id: 1,
+                        trace_id: 1,
+                        user_data: 0xDEAD_0001,
+                    },
+                    &mut dst,
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let c_new = dev
+                .submit_read(
+                    0,
+                    BlockSqe {
+                        op: BlockOp::Read,
+                        flags: 0,
+                        priority: IoPriority::Normal,
+                        volume_slot: new_cap.slot_index,
+                        volume_gen: new_cap.volume_gen,
+                        lba: 0,
+                        blocks: 1,
+                        region_id: 1,
+                        trace_id: 2,
+                        user_data: 0x600D_0002,
+                    },
+                    &mut dst,
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            dev.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            if !(gpt_parsed
+                && second_writer_refused
+                && c_old.status == BlockStatus::Denied
+                && c_new.status == BlockStatus::Ok)
+            {
+                return Err("fos-lnzf GPT/generation/exclusive-writer check failed".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-lnzf\",\"case\":\"{case_id}\",\"gpt_parsed\":true,\"retired_gen_refused\":true,\"second_writer_refused\":true,\"new_gen_allowed\":true}}"
+            );
+            Ok(())
+        }
+        "fos-bvm7-two-block-read-at-last-lba-out-of-range-untouched" => {
+            let mut dev = BlockDeviceRuntime::try_new(1, 1, 16, 2, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            dev.register_region_budget(7, 1, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let vol = dev
+                .mint_or_replace_volume(0, 2, 4, VOL_RIGHT_READ, None, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            // Two-block read starting at last permitted block (lba = 3 of 4-block volume -> [3..5]!)
+            let sentinel = [0x5Au8; SIM_BLOCK_BYTES * 2];
+            let mut dest = sentinel;
+            let c_oor = dev
+                .submit_read(
+                    0,
+                    BlockSqe {
+                        op: BlockOp::Read,
+                        flags: 0,
+                        priority: IoPriority::Normal,
+                        volume_slot: vol.slot_index,
+                        volume_gen: vol.volume_gen,
+                        lba: 3,
+                        blocks: 2,
+                        region_id: 7,
+                        trace_id: 10,
+                        user_data: 0xBEEF_4242,
+                    },
+                    &mut dest,
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            // Region 7 budget was limit=1 -> next Normal op MUST be Throttled!
+            let c_thr = dev
+                .submit_read(
+                    0,
+                    BlockSqe {
+                        op: BlockOp::Read,
+                        flags: 0,
+                        priority: IoPriority::Normal,
+                        volume_slot: vol.slot_index,
+                        volume_gen: vol.volume_gen,
+                        lba: 0,
+                        blocks: 1,
+                        region_id: 7,
+                        trace_id: 11,
+                        user_data: 0xBEEF_4243,
+                    },
+                    &mut dest[..SIM_BLOCK_BYTES],
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            // Priority sort: Cleanup < Deadline < Normal!
+            let mut batch = [
+                BlockSqe { op: BlockOp::Read, flags: 0, priority: IoPriority::Normal, volume_slot: 0, volume_gen: 1, lba: 0, blocks: 1, region_id: 1, trace_id: 1, user_data: 3 },
+                BlockSqe { op: BlockOp::Read, flags: 0, priority: IoPriority::Cleanup, volume_slot: 0, volume_gen: 1, lba: 0, blocks: 1, region_id: 1, trace_id: 2, user_data: 1 },
+                BlockSqe { op: BlockOp::Read, flags: 0, priority: IoPriority::Deadline, volume_slot: 0, volume_gen: 1, lba: 0, blocks: 1, region_id: 1, trace_id: 3, user_data: 2 },
+            ];
+            BlockDeviceRuntime::sort_dispatch_batch(&mut batch);
+            let priority_order_valid = batch[0].user_data == 1 && batch[1].user_data == 2 && batch[2].user_data == 3;
+            if !(c_oor.status == BlockStatus::OutOfRange
+                && c_oor.user_data == 0xBEEF_4242
+                && dest == sentinel
+                && c_thr.status == BlockStatus::Throttled
+                && priority_order_valid)
+            {
+                return Err("fos-bvm7 OutOfRange/throttle/priority check failed".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-bvm7\",\"case\":\"{case_id}\",\"out_of_range_returned\":true,\"user_data_preserved\":true,\"dest_untouched\":true,\"throttled_on_exhaustion\":true,\"priority_order_valid\":true}}"
+            );
+            Ok(())
+        }
+        "fos-gla2-delayed-shard-persistence-holds-volume-flush" => {
+            let mut dev = BlockDeviceRuntime::try_new(1, 1, 16, 2, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let vol = dev
+                .mint_or_replace_volume(0, 2, 8, VOL_RIGHT_READ | VOL_RIGHT_WRITE | VOL_RIGHT_FLUSH, Some(1), &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let (tid_opt, w_cqe) = dev
+                .submit_write_block(
+                    0,
+                    BlockSqe {
+                        op: BlockOp::Write,
+                        flags: 0,
+                        priority: IoPriority::Normal,
+                        volume_slot: vol.slot_index,
+                        volume_gen: vol.volume_gen,
+                        lba: 1,
+                        blocks: 1,
+                        region_id: 1,
+                        trace_id: 1,
+                        user_data: 0xAA11_0001,
+                    },
+                    [0x77u8; SIM_BLOCK_BYTES],
+                    true,  // delay persistence!
+                    false,
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let tid = tid_opt.ok_or("missing write transfer id")?;
+            let write_user_data_matched =
+                w_cqe.is_some_and(|c| c.status == BlockStatus::Ok && c.user_data == 0xAA11_0001);
+            // Submit Flush on shard 1 -> MUST be HELD (`Ok(None)`) while shard 0 write is unpersisted!
+            let f_held = dev
+                .submit_flush(
+                    1,
+                    BlockSqe {
+                        op: BlockOp::Flush,
+                        flags: 0,
+                        priority: IoPriority::Deadline,
+                        volume_slot: vol.slot_index,
+                        volume_gen: vol.volume_gen,
+                        lba: 0,
+                        blocks: 0,
+                        region_id: 1,
+                        trace_id: 2,
+                        user_data: 0xBB22_0002,
+                    },
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let flush_held_before_persist = f_held.is_none();
+            let released = dev
+                .confirm_shard_persistence(tid, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let flush_cqe = dev.completions().last().copied();
+            let flush_released_after_persist = released == 1;
+            let flush_user_data_matched =
+                flush_cqe.is_some_and(|c| c.status == BlockStatus::Ok && c.user_data == 0xBB22_0002);
+            dev.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            if !(write_user_data_matched
+                && flush_held_before_persist
+                && flush_released_after_persist
+                && flush_user_data_matched)
+            {
+                return Err("fos-gla2 delayed shard flush ordering failed".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-gla2\",\"case\":\"{case_id}\",\"flush_held_before_persist\":true,\"flush_released_after_persist\":true,\"write_user_data_matched\":true,\"flush_user_data_matched\":true}}"
+            );
+            Ok(())
+        }
+        "fos-r8vi-driver-loss-fences-writer-until-transfer-retired" => {
+            let mut dev = BlockDeviceRuntime::try_new(1, 1, 16, 2, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let vol = dev
+                .mint_or_replace_volume(0, 2, 8, VOL_RIGHT_READ | VOL_RIGHT_WRITE, Some(1), &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let (tid_opt, _) = dev
+                .submit_write_block(
+                    0,
+                    BlockSqe {
+                        op: BlockOp::Write,
+                        flags: 0,
+                        priority: IoPriority::Normal,
+                        volume_slot: vol.slot_index,
+                        volume_gen: vol.volume_gen,
+                        lba: 0,
+                        blocks: 1,
+                        region_id: 1,
+                        trace_id: 1,
+                        user_data: 0xCC01,
+                    },
+                    [0x33u8; SIM_BLOCK_BYTES],
+                    true,
+                    true, // leave transfer in flight in hardware!
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let tid = tid_opt.ok_or("missing in-flight transfer id")?;
+            let _ = dev.inject_driver_loss().map_err(|e| format!("{e:?}"))?;
+            // New submissions fenced (`DeviceGone`) AND successor driver refused while transfer unretired!
+            let (_, fenced_cqe) = dev
+                .submit_write_block(
+                    0,
+                    BlockSqe {
+                        op: BlockOp::Write,
+                        flags: 0,
+                        priority: IoPriority::Normal,
+                        volume_slot: vol.slot_index,
+                        volume_gen: vol.volume_gen,
+                        lba: 1,
+                        blocks: 1,
+                        region_id: 1,
+                        trace_id: 2,
+                        user_data: 0xCC02,
+                    },
+                    [0x44u8; SIM_BLOCK_BYTES],
+                    false,
+                    false,
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let submissions_fenced = fenced_cqe.is_some_and(|c| c.status == BlockStatus::DeviceGone);
+            let successor_refused_while_unretired =
+                dev.admit_successor_driver() == Err(BlockError::OutstandingTransferNotRetired);
+            // Prove hardware retirement -> successor driver admitted cleanly!
+            dev.resolve_fenced_transfer(tid, true).map_err(|e| format!("{e:?}"))?;
+            let next_gen = dev.admit_successor_driver().map_err(|e| format!("{e:?}"))?;
+            let successor_admitted_after_retire = next_gen == 2;
+
+            // Separate device testing UNCERTAIN retirement -> quarantines affected volume & blocks successor!
+            let mut qdev = BlockDeviceRuntime::try_new(1, 2, 16, 1, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let qvol = qdev
+                .mint_or_replace_volume(0, 2, 8, VOL_RIGHT_READ | VOL_RIGHT_WRITE, Some(1), &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let (qtid_opt, _) = qdev
+                .submit_write_block(
+                    0,
+                    BlockSqe {
+                        op: BlockOp::Write,
+                        flags: 0,
+                        priority: IoPriority::Normal,
+                        volume_slot: qvol.slot_index,
+                        volume_gen: qvol.volume_gen,
+                        lba: 0,
+                        blocks: 1,
+                        region_id: 1,
+                        trace_id: 1,
+                        user_data: 0xDD01,
+                    },
+                    [0x55u8; SIM_BLOCK_BYTES],
+                    true,
+                    true,
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let _ = qdev.inject_driver_loss().map_err(|e| format!("{e:?}"))?;
+            let uncertain_retirement_quarantined = qdev.resolve_fenced_transfer(qtid_opt.unwrap(), false)
+                == Err(BlockError::DriverFencedOrQuarantined)
+                && qdev.admit_successor_driver() == Err(BlockError::DriverFencedOrQuarantined);
+            if !(submissions_fenced
+                && successor_refused_while_unretired
+                && successor_admitted_after_retire
+                && uncertain_retirement_quarantined)
+            {
+                return Err("fos-r8vi driver loss fencing/retirement/quarantine failed".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-r8vi\",\"case\":\"{case_id}\",\"submissions_fenced\":true,\"successor_refused_while_unretired\":true,\"successor_admitted_after_retire\":true,\"uncertain_retirement_quarantined\":true}}"
+            );
+            Ok(())
+        }
+        other => Err(format!("unknown sto01 case `{other}`")),
+    }
+}
+
+fn cmd_gft03(case_id: &str) -> Result<(), String> {
+    use fos_nucleus_region::graft_tier0::{
+        ANON_PAGE_BYTES, ConsoleIoctlReply, ECHILD, EINTR, ENOSYS, ENOTTY, EPERM, GraftError,
+        GraftTier0Runtime, IOCTL_TCGETS, IOCTL_TIOCGWINSZ, POLLHUP, POLLIN, ProcessPersona,
+        SEALED_GATEWAY_ADDR,
+    };
+    let mut alloc = AllocBudget::unlimited();
+    match case_id {
+        "fos-kbxa-raw-trap-enosys-and-gap-record" => {
+            let mut rt = GraftTier0Runtime::new();
+            let p_x86 = rt
+                .spawn_process(0, TargetIsa::X86_64, ProcessPersona::PureLinux, 1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let p_arm = rt
+                .spawn_process(0, TargetIsa::Aarch64, ProcessPersona::PureLinux, 2, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let r_x86 = rt.dispatch_raw_trap(p_x86, 9999, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let r_arm = rt.dispatch_raw_trap(p_arm, 8888, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let gaps = rt.gap_records();
+            let ok = r_x86 == -ENOSYS
+                && r_arm == -ENOSYS
+                && gaps.len() == 2
+                && gaps[0].isa == TargetIsa::X86_64
+                && gaps[0].syscall_nr == 9999
+                && gaps[1].isa == TargetIsa::Aarch64
+                && gaps[1].syscall_nr == 8888;
+            rt.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            if !ok {
+                return Err("fos-kbxa unsupported trap gap recording failed".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-kbxa\",\"case\":\"{case_id}\",\"enosys_returned\":true,\"gap_recorded_x86\":true,\"gap_recorded_arm\":true}}"
+            );
+            Ok(())
+        }
+        "fos-6nzp-leader-exit-surviving-child-and-pipe-lifetime" => {
+            let mut rt = GraftTier0Runtime::new();
+            let leader = rt
+                .spawn_process(0, TargetIsa::X86_64, ProcessPersona::PureLinux, 1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let (r_fd, w_fd) = rt.sys_pipe2(leader, false, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let child = rt.sys_fork(leader, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let _ = rt.pipe_write(leader, w_fd, b"SURVIVE").map_err(|e| format!("{e:?}"))?;
+            let surviving = rt.sys_exit(leader, 0).map_err(|e| format!("{e:?}"))?;
+            // Child still holds pipe open -> reads data cleanly, then closes write end -> clean EOF!
+            let mut buf = [0u8; 16];
+            let n = rt.pipe_read(child, r_fd, &mut buf).map_err(|e| format!("{e:?}"))?;
+            rt.sys_close(child, w_fd).map_err(|e| format!("{e:?}"))?;
+            let eof = rt.pipe_read(child, r_fd, &mut buf).map_err(|e| format!("{e:?}"))?;
+            rt.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            if !(surviving == 1 && n == 7 && &buf[..7] == b"SURVIVE" && eof == 0) {
+                return Err("fos-6nzp launch leader exit / pipe lifetime failed".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-6nzp\",\"case\":\"{case_id}\",\"surviving_children\":1,\"pipe_usable_after_leader_exit\":true,\"eof_after_final_close\":true}}"
+            );
+            Ok(())
+        }
+        "fos-8sgz-fd-reuse-prevents-stale-watch-readiness" => {
+            let mut rt = GraftTier0Runtime::new();
+            let pid = rt
+                .spawn_process(0, TargetIsa::X86_64, ProcessPersona::PureLinux, 1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let ep = rt.open_epoll(pid, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let (r1, w1) = rt.sys_pipe2(pid, false, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            rt.epoll_add(pid, ep, r1, POLLIN, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            // Close r1, then open a brand-new pipe reusing exact fd number `r1`!
+            rt.sys_close(pid, r1).map_err(|e| format!("{e:?}"))?;
+            let (r2, _w2) = rt.sys_pipe2(pid, false, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let fd_reused_exact = r2 == r1;
+            // Write to OLD w1 (or close old w1) -> epoll MUST report ZERO events on reused fd r2!
+            let _ = rt.pipe_write(pid, w1, b"OLD_DATA");
+            let ready = rt.epoll_wait(pid, ep, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let stale_readiness_blocked = ready.is_empty();
+            if !(fd_reused_exact && stale_readiness_blocked) {
+                return Err("fos-8sgz FD reuse leaked stale readiness".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-8sgz\",\"case\":\"{case_id}\",\"fd_reused_exact\":true,\"stale_readiness_blocked\":true}}"
+            );
+            Ok(())
+        }
+        "fos-onbj-private-anon-madv-dontneed-zero-refault" => {
+            let mut rt = GraftTier0Runtime::new();
+            let pid = rt
+                .spawn_process(0, TargetIsa::X86_64, ProcessPersona::PureLinux, 1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.write_anon_page(pid, 0x1000, [0xAA; ANON_PAGE_BYTES], &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.write_anon_page(pid, 0x2000, [0xBB; ANON_PAGE_BYTES], &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.madvise_dontneed(pid, 0x1000).map_err(|e| format!("{e:?}"))?;
+            let a = rt.read_anon_page(pid, 0x1000).map_err(|e| format!("{e:?}"))?;
+            let b = rt.read_anon_page(pid, 0x2000).map_err(|e| format!("{e:?}"))?;
+            if !(a == [0u8; ANON_PAGE_BYTES] && b == [0xBB; ANON_PAGE_BYTES]) {
+                return Err("fos-onbj MADV_DONTNEED discard or neighbor check failed".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-onbj\",\"case\":\"{case_id}\",\"discarded_refaulted_zero\":true,\"neighbor_untouched\":true}}"
+            );
+            Ok(())
+        }
+        "fos-tak1-fork-exec-wait4-pipeline-reaped-once" => {
+            let mut rt = GraftTier0Runtime::new();
+            let shell = rt
+                .spawn_process(0, TargetIsa::X86_64, ProcessPersona::PureLinux, 10, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let (r_fd, w_fd) = rt.sys_pipe2(shell, false, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let s1 = rt.sys_fork(shell, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let s2 = rt.sys_fork(shell, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            rt.sys_exec(s1, 101).map_err(|e| format!("{e:?}"))?;
+            rt.sys_exec(s2, 102).map_err(|e| format!("{e:?}"))?;
+            let _ = rt.pipe_write(s1, w_fd, b"PIPE_OK").map_err(|e| format!("{e:?}"))?;
+            let _ = rt.sys_exit(s1, 11).map_err(|e| format!("{e:?}"))?;
+            let mut buf = [0u8; 16];
+            let n = rt.pipe_read(s2, r_fd, &mut buf).map_err(|e| format!("{e:?}"))?;
+            let _ = rt.sys_exit(s2, 22).map_err(|e| format!("{e:?}"))?;
+            let w1 = rt.sys_wait4(shell, s1 as i64).map_err(|e| format!("{e:?}"))?;
+            let w2 = rt.sys_wait4(shell, s2 as i64).map_err(|e| format!("{e:?}"))?;
+            let w3 = rt.sys_wait4(shell, -1);
+            if !(n == 7
+                && &buf[..7] == b"PIPE_OK"
+                && w1 == (s1, 11)
+                && w2 == (s2, 22)
+                && w3 == Err(GraftError::Errno(ECHILD)))
+            {
+                return Err("fos-tak1 fork/exec/wait4 pipeline check failed".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-tak1\",\"case\":\"{case_id}\",\"stage1_reaped_once\":true,\"stage2_reaped_once\":true,\"second_wait_echild\":true}}"
+            );
+            Ok(())
+        }
+        "fos-m9w0-signal-interrupts-timed-wait-eintr-and-sigreturn" => {
+            let mut rt = GraftTier0Runtime::new();
+            let pid = rt
+                .spawn_process(0, TargetIsa::Aarch64, ProcessPersona::PureLinux, 1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let orig = rt.process(pid).map_err(|e| format!("{e:?}"))?;
+            let out = rt
+                .interrupt_timed_wait_with_signal(pid, 500, 120, 10, 0x40_8000)
+                .map_err(|e| format!("{e:?}"))?;
+            let _ = rt.sys_rt_sigreturn(pid).map_err(|e| format!("{e:?}"))?;
+            let restored = rt.process(pid).map_err(|e| format!("{e:?}"))?;
+            if !(out.return_code == -EINTR
+                && out.remaining_ms == 380
+                && restored.pc == orig.pc
+                && restored.sp == orig.sp
+                && restored.sigmask == orig.sigmask)
+            {
+                return Err("fos-m9w0 interrupted wait or sigreturn failed".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-m9w0\",\"case\":\"{case_id}\",\"eintr_returned\":true,\"remaining_ms\":380,\"frame_restored\":true}}"
+            );
+            Ok(())
+        }
+        "fos-pi9y-console-ioctls-and-hybrid-only-gateway" => {
+            let mut rt = GraftTier0Runtime::new();
+            let linux_p = rt
+                .spawn_process(0, TargetIsa::X86_64, ProcessPersona::PureLinux, 1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let hybrid_p = rt
+                .spawn_process(0, TargetIsa::X86_64, ProcessPersona::Hybrid, 2, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let tty = rt
+                .open_console_tty(linux_p, 24, 80, 0x8A3B, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let (reg_fd, _) = rt
+                .open_regular_file(linux_p, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let tcgets_ok = matches!(
+                rt.sys_console_ioctl(linux_p, tty, IOCTL_TCGETS),
+                Ok(ConsoleIoctlReply::Termios(t)) if t.c_lflag == 0x8A3B
+            );
+            let winsize_ok = matches!(
+                rt.sys_console_ioctl(linux_p, tty, IOCTL_TIOCGWINSZ),
+                Ok(ConsoleIoctlReply::Winsize(w)) if w.ws_row == 24 && w.ws_col == 80
+            );
+            let non_tty_enotty =
+                rt.sys_console_ioctl(linux_p, reg_fd, IOCTL_TCGETS) == Err(GraftError::Errno(ENOTTY));
+            // Identical sealed gateway address admits Hybrid ONLY and refuses PureLinux (-EPERM)!
+            let pure_linux_refused =
+                rt.enter_native_gateway(linux_p, SEALED_GATEWAY_ADDR) == Err(GraftError::Errno(EPERM));
+            let hybrid_admitted = rt.enter_native_gateway(hybrid_p, SEALED_GATEWAY_ADDR).is_ok();
+            if !(tcgets_ok && winsize_ok && non_tty_enotty && pure_linux_refused && hybrid_admitted) {
+                return Err("fos-pi9y console ioctl or Hybrid gateway check failed".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-pi9y\",\"case\":\"{case_id}\",\"tcgets_ok\":true,\"winsize_ok\":true,\"non_tty_enotty\":true,\"pure_linux_refused\":true,\"hybrid_admitted\":true}}"
+            );
+            Ok(())
+        }
+        "fos-0wt7-producer-exit-lock-matrix-and-nested-readiness" => {
+            let mut rt = GraftTier0Runtime::new();
+            let producer = rt
+                .spawn_process(0, TargetIsa::X86_64, ProcessPersona::PureLinux, 1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let consumer = rt
+                .spawn_process(0, TargetIsa::X86_64, ProcessPersona::PureLinux, 2, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let (f_fd, _) = rt
+                .open_regular_file(producer, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let f_dup = rt.dup_fd(producer, f_fd, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let posix_lk = rt
+                .acquire_file_lock(producer, f_fd, false, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let ofd_lk = rt
+                .acquire_file_lock(producer, f_fd, true, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let c_fd = rt
+                .pass_fd(producer, f_fd, consumer, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            // Close duplicate in producer -> POSIX lock drops immediately, OFD lock SURVIVES!
+            rt.sys_close(producer, f_dup).map_err(|e| format!("{e:?}"))?;
+            let posix_dropped_on_dup_close = !rt.is_lock_active(posix_lk);
+            let ofd_survived_dup_close = rt.is_lock_active(ofd_lk);
+
+            // Nested epoll readiness (`inner_ep` watches pipe read-end, `outer_ep` watches `inner_ep`)!
+            let (r_fd, w_fd) = rt.sys_pipe2(producer, false, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let c_rfd = rt
+                .pass_fd(producer, r_fd, consumer, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let inner_ep = rt.open_epoll(consumer, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let outer_ep = rt.open_epoll(consumer, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            rt.epoll_add(consumer, inner_ep, c_rfd, POLLIN | POLLHUP, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.epoll_add(consumer, outer_ep, inner_ep, POLLIN, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+
+            // Exit producer -> closes w_fd (triggering POLLHUP -> inner_ep -> outer_ep!) and producer's f_fd,
+            // while consumer still holds c_fd so OFD lock STILL survives until consumer closes c_fd!
+            let _ = rt.sys_exit(producer, 0).map_err(|e| format!("{e:?}"))?;
+            let outer_ev = rt
+                .epoll_wait(consumer, outer_ep, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let nested_hup_propagated = outer_ev.len() == 1
+                && outer_ev.as_slice()[0].0 == inner_ep
+                && (outer_ev.as_slice()[0].1 & POLLIN) != 0;
+            let ofd_still_alive = rt.is_lock_active(ofd_lk);
+            rt.sys_close(consumer, c_fd).map_err(|e| format!("{e:?}"))?;
+            let ofd_dropped_on_final_close = !rt.is_lock_active(ofd_lk);
+            let _ = w_fd;
+            rt.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            if !(posix_dropped_on_dup_close
+                && ofd_survived_dup_close
+                && ofd_still_alive
+                && ofd_dropped_on_final_close
+                && nested_hup_propagated)
+            {
+                return Err("fos-0wt7 lock survival or nested epoll HUP failed".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-0wt7\",\"case\":\"{case_id}\",\"posix_dropped_on_dup_close\":true,\"ofd_survived_dup_close\":true,\"ofd_dropped_on_final_close\":true,\"nested_hup_propagated\":true}}"
+            );
+            Ok(())
+        }
+        other => Err(format!("unknown gft03 case `{other}`")),
+    }
+}
+
+fn cmd_rtm01(case_id: &str) -> Result<(), String> {
+    use fos_nucleus_region::graft_tier0::ProcessPersona;
+    use fos_nucleus_region::hybrid_rtm::{HybridError, HybridRuntime};
+    let mut alloc = AllocBudget::unlimited();
+    match case_id {
+        "fos-pq3p-hybrid-cancel-wake-via-current-control-page" => {
+            let mut rt = HybridRuntime::new();
+            let hyb = rt
+                .spawn_worker(10, 1, ProcessPersona::Hybrid, 0x1111, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let lin = rt
+                .spawn_worker(20, 1, ProcessPersona::PureLinux, 0x2222, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            // Pure Linux MUST be refused both gateway entry AND native park/cancel!
+            let pure_linux_denied = rt.attempt_native_gateway(20, 1, lin.control_gen)
+                == Err(HybridError::PureLinuxGatewayDenied)
+                && rt.park_on_native_work(20, 1) == Err(HybridError::PureLinuxGatewayDenied)
+                && rt.cancel_hybrid_worker(20, 1, lin.control_gen)
+                    == Err(HybridError::PureLinuxGatewayDenied);
+            // Park Hybrid worker on native work -> refuse stale generation -> wake via current generation!
+            let (_cid, cur_gen) = rt
+                .park_on_native_work(10, 1)
+                .map_err(|e| format!("{e:?}"))?;
+            let stale_gen_refused = rt.cancel_hybrid_worker(10, 1, cur_gen + 99)
+                == Err(HybridError::StaleControlGeneration);
+            let slot = rt
+                .cancel_hybrid_worker(10, 1, cur_gen)
+                .map_err(|e| format!("{e:?}"))?;
+            let after = rt.worker(10, 1).map_err(|e| format!("{e:?}"))?;
+            rt.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            let _ = hyb;
+            if !(pure_linux_denied
+                && stale_gen_refused
+                && !after.parked_on_native
+                && slot.cancel_pending
+                && slot.woken_count == 1)
+            {
+                return Err("fos-pq3p Hybrid cancel/wake check failed".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-pq3p\",\"case\":\"{case_id}\",\"pure_linux_denied\":true,\"stale_gen_refused\":true,\"hybrid_woken_once\":true,\"cancel_pending_set\":true}}"
+            );
+            Ok(())
+        }
+        "fos-zl1b-fork-new-control-gen-tls-probe-and-vfork-fence" => {
+            let mut rt = HybridRuntime::new();
+            let parent = rt
+                .spawn_worker(10, 1, ProcessPersona::Hybrid, 0xABCD_0001, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            // 1. clone thread -> distinct control_page_id & TLS!
+            let cloned = rt
+                .clone_thread(10, 1, 2, 0xABCD_0002, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let clone_distinct_control_page = cloned.control_page_id != parent.control_page_id
+                && cloned.control_gen != parent.control_gen
+                && cloned.tls_tp != parent.tls_tp;
+            // 2. fork -> probe first child TLS read requires distinct control page AND strictly newer control_gen!
+            let forked = rt
+                .fork_hybrid(10, 1, 11, 1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let probe = rt
+                .probe_first_tls_read(11, 1)
+                .map_err(|e| format!("{e:?}"))?;
+            let fork_new_control_gen_on_first_tls_read = probe.control_page_id != parent.control_page_id
+                && probe.control_gen > parent.control_gen
+                && probe.control_gen == forked.control_gen
+                && probe.tls_sentinel == forked.tls_sentinel;
+            // 3. vfork -> strictly fence gateway access BEFORE exec, suspend parent, then un-fence after exec!
+            let vf = rt
+                .vfork_hybrid(10, 1, 12, 1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let vfork_gateway_fenced_before_exec =
+                rt.attempt_native_gateway(12, 1, vf.control_gen)
+                    == Err(HybridError::VforkGatewayFencedBeforeExec)
+                    && rt.worker(10, 1).map_err(|e| format!("{e:?}"))?.suspended_for_vfork;
+            let after_exec = rt
+                .exec_after_vfork(12, 1, ProcessPersona::Hybrid, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let vfork_post_exec_hybrid_allowed = after_exec.control_gen > vf.control_gen
+                && rt.attempt_native_gateway(12, 1, vf.control_gen)
+                    == Err(HybridError::StaleControlGeneration)
+                && rt.attempt_native_gateway(12, 1, after_exec.control_gen).is_ok();
+            let vfork_parent_resumed = !rt
+                .worker(10, 1)
+                .map_err(|e| format!("{e:?}"))?
+                .suspended_for_vfork;
+            rt.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            if !(clone_distinct_control_page
+                && fork_new_control_gen_on_first_tls_read
+                && vfork_gateway_fenced_before_exec
+                && vfork_post_exec_hybrid_allowed
+                && vfork_parent_resumed)
+            {
+                return Err("fos-zl1b clone/fork/vfork control-page identity check failed".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-zl1b\",\"case\":\"{case_id}\",\"clone_distinct_control_page\":true,\"fork_new_control_gen_on_first_tls_read\":true,\"vfork_gateway_fenced_before_exec\":true,\"vfork_post_exec_hybrid_allowed\":true,\"vfork_parent_resumed\":true}}"
+            );
+            Ok(())
+        }
+        other => Err(format!("unknown rtm01 case `{other}`")),
+    }
+}
+
+fn cmd_net02(case_id: &str) -> Result<(), String> {
+    use fos_nucleus_region::netd_shards::{ArmOutcome, FlowTuple, NetdCluster, NetdError};
+    let mut alloc = AllocBudget::unlimited();
+    let rss_key = [0x42u8; 16];
+    let tuple_a = FlowTuple {
+        proto: 6,
+        local_ip: [10, 0, 0, 1],
+        local_port: 12000,
+        remote_ip: [10, 0, 0, 2],
+        remote_port: 80,
+    };
+    let tuple_b = FlowTuple {
+        proto: 6,
+        local_ip: [10, 0, 0, 1],
+        local_port: 12001,
+        remote_ip: [10, 0, 0, 3],
+        remote_port: 443,
+    };
+    match case_id {
+        "fos-cx6p-keyed-flow-ownership-and-retired-gen-refusal" => {
+            let mut cl = NetdCluster::try_new(rss_key, 4, 8, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            cl.set_steering_enabled(false);
+            let o1_a = cl.assign_flow_owner(tuple_a);
+            let o1_b = cl.assign_flow_owner(tuple_b);
+            cl.set_steering_enabled(true);
+            let o2_a = cl.assign_flow_owner(tuple_a);
+            let o2_b = cl.assign_flow_owner(tuple_b);
+            let steering_parity_exact = o1_a == o2_a && o1_b == o2_b;
+            let _new_gen = cl.stop_and_restart_shard(0).map_err(|e| format!("{e:?}"))?;
+            let retired_gen_refused =
+                cl.register_listener(0, 1, false, 8080, &mut alloc) == Err(NetdError::StaleControlGeneration);
+            if !(steering_parity_exact && retired_gen_refused) {
+                return Err("fos-cx6p flow ownership or retired control_gen failed".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-cx6p\",\"case\":\"{case_id}\",\"steering_parity_exact\":true,\"retired_gen_refused\":true}}"
+            );
+            Ok(())
+        }
+        "fos-737q-poll-to-interrupt-race-progress-and-single-delivery" => {
+            let mut cl = NetdCluster::try_new(rss_key, 2, 8, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            // Final empty poll observes seq 0; completion arrives BEFORE arming!
+            let (obs_seq, d0) = cl.poll_shard_rx(0).map_err(|e| format!("{e:?}"))?;
+            let new_seq = cl.inject_rx_completion(0, 77, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let arm1 = cl.arm_shard_interrupt(0, obs_seq).map_err(|e| format!("{e:?}"))?;
+            let recheck_triggered = arm1 == ArmOutcome::RecheckRequired { pending_seq: new_seq };
+            let (obs2, d1) = cl.poll_shard_rx(0).map_err(|e| format!("{e:?}"))?;
+            let (_, d2) = cl.poll_shard_rx(0).map_err(|e| format!("{e:?}"))?;
+            let arm2 = cl.arm_shard_interrupt(0, obs2).map_err(|e| format!("{e:?}"))?;
+            cl.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            if !(d0 == 0 && recheck_triggered && d1 == 1 && d2 == 0 && arm2 == ArmOutcome::Armed) {
+                return Err("fos-737q sequenced poll/arm race check failed".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-737q\",\"case\":\"{case_id}\",\"recheck_triggered\":true,\"delivered_once\":true,\"armed_after_drain\":true}}"
+            );
+            Ok(())
+        }
+        "fos-f25y-snat-spillover-reply-and-icmp-routed-once" => {
+            // Only 2 local ports per shard -> 3rd outbound allocation from shard 0 MUST spill to shard 1!
+            let mut cl = NetdCluster::try_new(rss_key, 2, 2, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let _ = cl.allocate_snat_binding(0, tuple_a, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let _ = cl.allocate_snat_binding(0, tuple_b, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let spilled = cl
+                .allocate_snat_binding(0, FlowTuple { local_port: 12002, ..tuple_a }, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let spilled_to_peer_shard = spilled.origin_shard == 0 && spilled.owner_shard == 1;
+            let r_owner = cl.route_snat_ingress(spilled.nat_port, false).map_err(|e| format!("{e:?}"))?;
+            let i_owner = cl.route_snat_ingress(spilled.nat_port, true).map_err(|e| format!("{e:?}"))?;
+            let b = cl.snat_binding(spilled.binding_id).ok_or("missing binding")?;
+            if !(spilled_to_peer_shard
+                && r_owner == 1
+                && i_owner == 1
+                && b.reply_deliveries == 1
+                && b.icmp_deliveries == 1)
+            {
+                return Err("fos-f25y SNAT spillover routing check failed".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-f25y\",\"case\":\"{case_id}\",\"spilled_to_peer_shard\":true,\"reply_routed_once\":true,\"icmp_routed_once\":true}}"
+            );
+            Ok(())
+        }
+        "fos-4zuy-isolated-shard-restart-preserves-healthy-shard" => {
+            let mut cl = NetdCluster::try_new(rss_key, 2, 8, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let l_tcp = cl.register_listener(0, 1, false, 80, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let l_udp = cl.register_listener(0, 1, true, 5353, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let s0 = cl.open_stream(0, 1, tuple_a, 100, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let s1 = cl.open_stream(1, 1, tuple_b, 100, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            cl.append_stream_bytes(s0, b"PART1").map_err(|e| format!("{e:?}"))?;
+            cl.append_stream_bytes(s1, b"HEALTHY-").map_err(|e| format!("{e:?}"))?;
+            // Restart ONLY shard 0 mid-transfer!
+            let new_g = cl.stop_and_restart_shard(0).map_err(|e| format!("{e:?}"))?;
+            let restarted_stream_reset = cl.append_stream_bytes(s0, b"FAIL") == Err(NetdError::StreamReset);
+            cl.append_stream_bytes(s1, b"EXACT!").map_err(|e| format!("{e:?}"))?;
+            let st1 = cl.stream(s1).ok_or("missing s1")?;
+            let healthy_shard_byte_exact = !st1.reset && &st1.bytes[..st1.bytes_len] == b"HEALTHY-EXACT!";
+            let listeners_recreated = cl.listener(l_tcp).is_some_and(|l| l.active_gen == new_g && l.recreate_count == 1)
+                && cl.listener(l_udp).is_some_and(|l| l.active_gen == new_g && l.recreate_count == 1);
+            if !(restarted_stream_reset && listeners_recreated && healthy_shard_byte_exact) {
+                return Err("fos-4zuy isolated shard restart check failed".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-4zuy\",\"case\":\"{case_id}\",\"restarted_stream_reset\":true,\"listeners_recreated\":true,\"healthy_shard_byte_exact\":true}}"
+            );
+            Ok(())
+        }
+        "fos-q4e0-time-wait-persists-across-restart-until-deadline" => {
+            let mut cl = NetdCluster::try_new(rss_key, 2, 8, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            cl.enter_time_wait(tuple_a, 60_000, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let new_g = cl.stop_and_restart_shard(0).map_err(|e| format!("{e:?}"))?;
+            let refused_before_deadline = cl.open_stream(0, new_g, tuple_a, 59_999, &mut alloc)
+                == Err(NetdError::TimeWaitExcluded { expires_ms: 60_000 });
+            let allowed_after_deadline = cl.open_stream(0, new_g, tuple_a, 60_000, &mut alloc).is_ok();
+            if !(refused_before_deadline && allowed_after_deadline) {
+                return Err("fos-q4e0 TIME-WAIT restart persistence check failed".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-q4e0\",\"case\":\"{case_id}\",\"refused_before_deadline\":true,\"allowed_after_deadline\":true}}"
+            );
+            Ok(())
+        }
+        other => Err(format!("unknown net02 case `{other}`")),
+    }
+}
+
+fn cmd_net03(case_id: &str) -> Result<(), String> {
+    use fos_nucleus_region::socket_obj::{
+        PeerObserver, RegionNetLifecycle, SOCK_RIGHT_RECV, SOCK_RIGHT_SEND, SocketAddr,
+        SocketError, SocketKind, SocketRuntime, WaitTerminal,
+    };
+    let mut alloc = AllocBudget::unlimited();
+    match case_id {
+        "fos-8g0g-unlisted-datagram-refused-zero-peer-packets" => {
+            let mut rt = SocketRuntime::new();
+            let mut obs = PeerObserver::new();
+            rt.register_region(1, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let allowed = SocketAddr { ip: [10, 0, 0, 2], port: 9000 };
+            let unlisted = SocketAddr { ip: [10, 0, 0, 99], port: 9000 };
+            let s = rt
+                .create_socket(1, SocketKind::Datagram, SOCK_RIGHT_SEND, &[allowed], &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let unlisted_refused = rt.send_datagram_to(s, unlisted, b"DROP_ME", &mut obs, &mut alloc)
+                == Err(SocketError::DestinationNotAuthorized);
+            let peer_packets_before_allow = obs.packets().len();
+            let sent = rt
+                .send_datagram_to(s, allowed, b"ALLOW_OK", &mut obs, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let listed_delivered = sent == 8 && obs.packets().len() == 1 && obs.packets()[0].dst == allowed;
+            if !(unlisted_refused && peer_packets_before_allow == 0 && listed_delivered) {
+                return Err("fos-8g0g unconnected datagram allowlist failed".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-8g0g\",\"case\":\"{case_id}\",\"unlisted_refused\":true,\"peer_packets_before_allow\":0,\"listed_delivered\":true}}"
+            );
+            Ok(())
+        }
+        "fos-j6mu-region-close-retains-dma-pin-until-retirement" => {
+            let mut rt = SocketRuntime::new();
+            rt.register_region(1, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let s = rt
+                .create_socket(
+                    1,
+                    SocketKind::StreamNativePeer {
+                        remote: SocketAddr { ip: [10, 0, 0, 5], port: 443 },
+                    },
+                    SOCK_RIGHT_SEND,
+                    &[],
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let dma = rt.begin_pinned_dma_send(s, 4096, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let st1 = rt.close_region(1).map_err(|e| format!("{e:?}"))?;
+            let r1 = rt.region(1).map_err(|e| format!("{e:?}"))?;
+            let draining_while_pinned = st1 == RegionNetLifecycle::DrainingDmaPinned;
+            let pin_retained_after_close = r1.pinned_dma_count == 1 && r1.pinned_dma_bytes == 4096;
+            rt.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            let st2 = rt.retire_dma_transfer(dma).map_err(|e| format!("{e:?}"))?;
+            let r2 = rt.region(1).map_err(|e| format!("{e:?}"))?;
+            let closed_after_retire = st2 == RegionNetLifecycle::Closed
+                && r2.pinned_dma_count == 0
+                && r2.settled_tx_bytes == 4096;
+            rt.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            if !(draining_while_pinned && pin_retained_after_close && closed_after_retire) {
+                return Err("fos-j6mu DMA pin supervision check failed".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-j6mu\",\"case\":\"{case_id}\",\"draining_while_pinned\":true,\"pin_retained_after_close\":true,\"closed_after_retire\":true}}"
+            );
+            Ok(())
+        }
+        "fos-kvub-loopback-and-native-peer-partial-and-settled-charges" => {
+            let mut rt = SocketRuntime::new();
+            let mut obs = PeerObserver::new();
+            rt.register_region(1, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            rt.register_region(2, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let (sa, sb) = rt.create_loopback_pair(1, 2, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            // Send 40 bytes into 32-byte loopback queue -> partial count 32!
+            let big = [0xABu8; 40];
+            let sent1 = rt.send_stream(sa, &big, &mut obs, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let mut rx_part = [0u8; 16];
+            let r1 = rt.recv_stream(sb, &mut rx_part).map_err(|e| format!("{e:?}"))?;
+            let sent2 = rt.send_stream(sa, &big[sent1..], &mut obs, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let mut rx_rest = [0u8; 32];
+            let r2 = rt.recv_stream(sb, &mut rx_rest).map_err(|e| format!("{e:?}"))?;
+            let loopback_exact = r1 == 16
+                && r2 == 24
+                && rx_part == [0xAB; 16]
+                && rx_rest[..24] == [0xAB; 24];
+            let partial_count_observed = sent1 == 32 && sent2 == 8;
+
+            // Native peer socket exchange!
+            let sn = rt
+                .create_socket(
+                    1,
+                    SocketKind::StreamNativePeer {
+                        remote: SocketAddr { ip: [10, 0, 0, 9], port: 8080 },
+                    },
+                    SOCK_RIGHT_SEND | SOCK_RIGHT_RECV,
+                    &[],
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let ntx = rt.send_stream(sn, b"NATIVE_TX", &mut obs, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let _ = rt.deliver_native_rx(sn, b"NATIVE_RX").map_err(|e| format!("{e:?}"))?;
+            let mut nbuf = [0u8; 16];
+            let nrx = rt.recv_stream(sn, &mut nbuf).map_err(|e| format!("{e:?}"))?;
+            let native_peer_exact = ntx == 9
+                && nrx == 9
+                && &nbuf[..9] == b"NATIVE_RX"
+                && obs.packets().len() == 1
+                && &obs.packets()[0].data[..9] == b"NATIVE_TX";
+            let reg1 = rt.region(1).map_err(|e| format!("{e:?}"))?;
+            let reg2 = rt.region(2).map_err(|e| format!("{e:?}"))?;
+            let charges_settled = reg1.settled_tx_bytes == 49
+                && reg1.settled_rx_bytes == 9
+                && reg2.settled_rx_bytes == 40;
+            if !(loopback_exact && partial_count_observed && native_peer_exact && charges_settled) {
+                return Err("fos-kvub loopback/native peer transfer check failed".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-kvub\",\"case\":\"{case_id}\",\"loopback_exact\":true,\"partial_count_observed\":true,\"native_peer_exact\":true,\"charges_settled\":true}}"
+            );
+            Ok(())
+        }
+        "fos-ztb4-cancel-vs-arrival-single-terminal-no-dangling-waiter" => {
+            let mut rt = SocketRuntime::new();
+            rt.register_region(1, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let s = rt
+                .create_socket(
+                    1,
+                    SocketKind::StreamNativePeer {
+                        remote: SocketAddr { ip: [10, 0, 0, 9], port: 7000 },
+                    },
+                    SOCK_RIGHT_RECV,
+                    &[],
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            // Ordering 1: data arrives BEFORE cancel -> cancel preserves AcceptedBytes(6)!
+            let w1 = rt.register_recv_waiter(s, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let _ = rt.deliver_native_rx(s, b"ARRIVE").map_err(|e| format!("{e:?}"))?;
+            let t1 = rt.cancel_waiter(w1).map_err(|e| format!("{e:?}"))?;
+            // Ordering 2: cancel BEFORE data arrives -> waiter resolves Cancelled, subsequent data does NOT overwrite it!
+            let w2 = rt.register_recv_waiter(s, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let t2 = rt.cancel_waiter(w2).map_err(|e| format!("{e:?}"))?;
+            let _ = rt.deliver_native_rx(s, b"LATE").map_err(|e| format!("{e:?}"))?;
+            let t2_after = rt.waiter_terminal(w2).map_err(|e| format!("{e:?}"))?;
+            let active = rt.active_waiter_count();
+            if !(t1 == WaitTerminal::AcceptedBytes(6)
+                && t2 == WaitTerminal::Cancelled
+                && t2_after == WaitTerminal::Cancelled
+                && active == 0)
+            {
+                return Err("fos-ztb4 cancel vs arrival race failed".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-ztb4\",\"case\":\"{case_id}\",\"data_first_preserved_bytes\":true,\"cancel_first_cancelled\":true,\"active_waiters_after\":0}}"
+            );
+            Ok(())
+        }
+        other => Err(format!("unknown net03 case `{other}`")),
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     let res = match args.get(1).map(String::as_str) {
@@ -6973,8 +8416,36 @@ fn main() -> ExitCode {
             Some(c) => cmd_gft02(c),
             None => Err("usage: fos-nucleus-region gft02 <case>".into()),
         },
+        Some("sta01") => match args.get(2).map(String::as_str) {
+            Some(c) => cmd_sta01(c),
+            None => Err("usage: fos-nucleus-region sta01 <case>".into()),
+        },
+        Some("rtm07") => match args.get(2).map(String::as_str) {
+            Some(c) => cmd_rtm07(c),
+            None => Err("usage: fos-nucleus-region rtm07 <case>".into()),
+        },
+        Some("sto01") => match args.get(2).map(String::as_str) {
+            Some(c) => cmd_sto01(c),
+            None => Err("usage: fos-nucleus-region sto01 <case>".into()),
+        },
+        Some("gft03") => match args.get(2).map(String::as_str) {
+            Some(c) => cmd_gft03(c),
+            None => Err("usage: fos-nucleus-region gft03 <case>".into()),
+        },
+        Some("rtm01") => match args.get(2).map(String::as_str) {
+            Some(c) => cmd_rtm01(c),
+            None => Err("usage: fos-nucleus-region rtm01 <case>".into()),
+        },
+        Some("net02") => match args.get(2).map(String::as_str) {
+            Some(c) => cmd_net02(c),
+            None => Err("usage: fos-nucleus-region net02 <case>".into()),
+        },
+        Some("net03") => match args.get(2).map(String::as_str) {
+            Some(c) => cmd_net03(c),
+            None => Err("usage: fos-nucleus-region net03 <case>".into()),
+        },
         _ => Err(
-            "usage: fos-nucleus-region <hand-worked|scenario|permit-matrix|nuc13|nuc07|nuc08|nuc17|nuc11|nuc20|nuc12|sec02|sto02|nuc19|nuc16|sec04|nuc09|sec03|sto03|net01|gft02>"
+            "usage: fos-nucleus-region <hand-worked|scenario|permit-matrix|nuc13|nuc07|nuc08|nuc17|nuc11|nuc20|nuc12|sec02|sto02|nuc19|nuc16|sec04|nuc09|sec03|sto03|net01|gft02|sta01|rtm07|sto01|gft03|rtm01|net02|net03>"
                 .into(),
         ),
     };
