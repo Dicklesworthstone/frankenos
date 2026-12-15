@@ -583,7 +583,8 @@ class Lab06UnitTests(unittest.TestCase):
                     self.assertEqual((result["error_code"], result["first_bad_line"]), ("FrameObservationMismatch", 6))
             for damaged in (stream.replace(" restored=7153", ""), stream.replace("restored=7153", "restored=7152"),
                             stream.replace("7153", "0"), stream.replace("7153", "07153"),
-                            stream.replace("7153", "32768"), stream.replace("passes=2", "passes=1")):
+                            stream.replace("7153", "32768"), stream.replace("7153", "64"),
+                            stream.replace("passes=2", "passes=1")):
                 result = judge(damaged)
                 self.assertEqual((result["error_code"], result["first_bad_line"]), ("FrameObservationMismatch", 6))
             for damaged in (

@@ -17,6 +17,8 @@ These are proposed details under [the plan](../../COMPREHENSIVE_PLAN_FOR_FRANKEN
 * [Context switch, user entry and trap boundary](trap-and-user.md) fixes `UserContext` validation, gateway routing, extended-state migration, and SMAP/SWAPGS/NMI entry windows.
 * [Timers, clocks and interrupt context](time-and-irq.md) fixes trusted clock calibration, one-shot masked deadlines, timer wheels, and allocation-free `IrqCx`.
 * [Depot content-addressed store](depot.md) fixes BLAKE3 sealing, sharing domains, provisional pin WAL recovery, `ReopenDepotPins` fencing, and mark/sweep collection (`STA.05`).
+* [VFS](vfs.md) covers directory capabilities, mount generations, leases and file locks (`STO.03`).
+* [Network protocols](net.md) covers packet ownership, datagram reassembly and deterministic TCP timers (`NET.01`).
 * [Virtio driver core](virtio.md) fixes the first `DRV.02`/`DRV.03`/`DRV.04` lab increments: block and network feature selection, truthful durability reporting, framing and completion validation over hostile device models, and the translated-mode split ring.
 
 ## Specification template

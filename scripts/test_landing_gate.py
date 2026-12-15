@@ -1869,6 +1869,7 @@ class Landing(unittest.TestCase):
             log = "row=frame " + json.dumps(row)
             self.assertEqual(gate.frame_row(log, manifest, arch, 1), row)
             for damaged in (log.replace("restored=7153", "restored=7152"), log.replace("7153", "32768"),
+                            log.replace("7153", "64"),
                             log.replace(" frames=7153", ""), log.replace("passes=2", "passes=1"),
                             log.replace("protected=4", "protected=3"), log.replace("calls=4", "calls=2"),
                             log.replace("closed=1", "closed=0"), log.replace("stale=1", "stale=0"),

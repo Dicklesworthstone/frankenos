@@ -118,7 +118,8 @@ def observation(row, manifest, arch, step):
             raise ValueError(stage + " fields")
         # These guests all boot with 128 MiB. Firmware and the loader occupy
         # part of that RAM, so a completely free machine is impossible.
-        if stage == "ready" and int(match[1]) >= 128 * 1024 * 1024 // 4096:
+        # Nucleus must retain free pages beyond its 64-page heap loan.
+        if stage == "ready" and not 64 < int(match[1]) < 128 * 1024 * 1024 // 4096:
             raise ValueError("impossible frame count")
     if refusal or len(lines) != 6:
         raise ValueError("terminal stage")

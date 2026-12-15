@@ -7,8 +7,8 @@
 schema = 1
 
 # ============================================================================
-# fos-boot / bin / fos-boot (crates/frame/fos-boot/src/main.rs) — 18 sites
-# Source inventory: 17 on x86_64-unknown-uefi, 18 on aarch64-unknown-uefi (union: 18)
+# fos-boot / bin / fos-boot (crates/frame/fos-boot/src/main.rs) — 20 sites
+# Source inventory: 19 on x86_64-unknown-uefi, 20 on aarch64-unknown-uefi (union: 20)
 # ============================================================================
 
 [[sites]]
@@ -950,11 +950,11 @@ package = "fos-boot"
 target_kind = "bin"
 target_name = "fos-boot"
 path = "crates/frame/fos-boot/src/main.rs"
-line = 977
+line = 975
 invariant = "FOS-INV-01"
-safety_invariant = "BspHeap shares only atomic metadata while exclusive disjoint page runs are owned by live allocations"
-evidence = "static:registry-check;lab09:nucleus_boot_requires_live_resumes_and_balanced_accounting"
-fallback = "Refuse allocation until the root mapping has been checked"
+safety_invariant = "An atomic claim serializes every borrow of the BSP allocation metadata, with no allocator use by IRQ handlers"
+evidence = "static:registry-check;lab09:final_efi_map_owns_each_bootstrap_frame_once;FRM.02:ready;FRM.03:ready"
+fallback = "Refuse concurrent or recursive entry without waiting"
 no_claim = "No general SMP heap or IRQ allocator"
 
 [[sites]]
@@ -963,12 +963,12 @@ package = "fos-boot"
 target_kind = "bin"
 target_name = "fos-boot"
 path = "crates/frame/fos-boot/src/main.rs"
-line = 983
+line = 997
 invariant = "FOS-INV-01"
-safety_invariant = "BspHeap has permanent aligned backing in the reserved boot image disjoint from conventional memory"
-evidence = "static:registry-check;lab09:nucleus_boot_requires_live_resumes_and_balanced_accounting"
-fallback = "Refuse entry when the active page tables do not cover all backing pages RW and NX"
-no_claim = "No general slab or dynamic growth support"
+safety_invariant = "Frame exclusively lends a checked, aligned range of conventional RAM for all slab slots and whole runs until successful drain"
+evidence = "static:registry-check;lab09:final_efi_map_owns_each_bootstrap_frame_once;FRM.02:ready;FRM.03:ready"
+fallback = "Leave allocations disabled outside the loan and quarantine pages on drain failure"
+no_claim = "No growth outside the 64 page BSP window"
 
 [[sites]]
 id = "SITE-BOOT-017"
@@ -976,10 +976,10 @@ package = "fos-boot"
 target_kind = "bin"
 target_name = "fos-boot"
 path = "crates/frame/fos-boot/src/main.rs"
-line = 985
+line = 1000
 invariant = "FOS-INV-01"
-safety_invariant = "Each layout fits an aligned atomic claim of whole pages before deriving an in-bounds pointer with provenance from the backing UnsafeCell"
-evidence = "static:registry-check;lab09:nucleus_boot_requires_live_resumes_and_balanced_accounting"
+safety_invariant = "Each returned physical address names an aligned claimed slot or run in identity mapped RAM outside the image and firmware reservations"
+evidence = "static:registry-check;lab09:final_efi_map_owns_each_bootstrap_frame_once;FRM.02:ready;FRM.03:ready"
 fallback = "Return null on unsupported alignment, exhaustion or fragmentation"
 no_claim = "No infallible allocation"
 
@@ -989,12 +989,38 @@ package = "fos-boot"
 target_kind = "bin"
 target_name = "fos-boot"
 path = "crates/frame/fos-boot/src/main.rs"
-line = 997
+line = 1009
 invariant = "FOS-INV-01"
-safety_invariant = "GlobalAlloc caller transfers a live pointer and matching original layout, release publishes its exact page mask after the last use"
-evidence = "static:registry-check;lab09:nucleus_boot_requires_live_resumes_and_balanced_accounting"
+safety_invariant = "GlobalAlloc caller transfers a live pointer and matching layout after the last use, allowing release of its slot or whole run"
+evidence = "static:registry-check;lab09:final_efi_map_owns_each_bootstrap_frame_once;FRM.02:ready;FRM.03:ready"
 fallback = "Refuse ready on any outstanding allocation"
 no_claim = "No protection from invalid unsafe callers"
+
+[[sites]]
+id = "SITE-BOOT-019"
+package = "fos-boot"
+target_kind = "bin"
+target_name = "fos-boot"
+path = "crates/frame/fos-boot/src/main.rs"
+line = 987
+invariant = "FOS-INV-01"
+safety_invariant = "Only the successful acquire claimant borrows the UnsafeCell contents and the exclusive borrow ends before the release store"
+evidence = "static:registry-check;FRM.02:ready;FRM.03:ready"
+fallback = "On contention return no access and retain any outstanding allocation"
+no_claim = "No fairness or multicore progress guarantee"
+
+[[sites]]
+id = "SITE-BOOT-020"
+package = "fos-boot"
+target_kind = "bin"
+target_name = "fos-boot"
+path = "crates/frame/fos-boot/src/main.rs"
+line = 1042
+invariant = "FOS-INV-01"
+safety_invariant = "Volatile aligned words cover only the audited supervisor RW NX identity span with no live allocations before publication and after drain"
+evidence = "static:registry-check;lab09:final_efi_map_owns_each_bootstrap_frame_once;FRM.02:ready;FRM.03:ready"
+fallback = "Quarantine the loan on any zero readback mismatch and refuse ready"
+no_claim = "No physical erasure guarantee outside the active CPU mapping"
 
 [[sites]]
 id = "SITE-X86-029"

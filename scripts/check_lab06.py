@@ -109,7 +109,7 @@ def valid_frame_extras(arch, stage, extra):
         return (set(extra) == {"frames", "restored"} and frames == extra["restored"]
                 and re.fullmatch("[1-9][0-9]{0,5}", frames) is not None
                 # Both QEMU profiles have 128 MiB, including the live image.
-                and int(frames) < 128 * 256)
+                and 64 < int(frames) < 128 * 256)
     if stage == "loader":
         return extra in ({}, {"bootinfo_validated": "1", "probe_signature": "1"},
                          {"fault": "stall_after_loader"})

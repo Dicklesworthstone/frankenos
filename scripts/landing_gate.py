@@ -369,6 +369,7 @@ ISOLATED = {
         targets={
             "src/lib.rs": ("lib", "fos_drv_virtio", None),
             "tests/drv02.rs": ("test", "drv02", "drv02"),
+            "tests/drv02_console.rs": ("test", "drv02_console", "drv02_console"),
             "tests/drv03.rs": ("test", "drv03", "drv03"),
             "tests/drv04.rs": ("test", "drv04", "drv04"),
         },
@@ -380,6 +381,12 @@ ISOLATED = {
                 "drv02_refused_submissions_publish_nothing",
                 "drv02_wraparound_differential",
                 "drv02_disk_over_split_ring_end_to_end",
+            ],
+            "drv02_console": [
+                "drv02_console_round_trip",
+                "drv02_entropy_is_exact_and_uncredited",
+                "drv02_console_and_entropy_hostile_peers_stop",
+                "drv02_console_and_entropy_refusals_change_nothing",
             ],
             "drv03": [
                 "drv03_feature_selection_and_durability_report",

@@ -23,9 +23,22 @@ Fixes the `STO.03 G1` contract (`fos-sukll`: `fos-9koh`, `fos-qlbo`, `fos-izui`,
 | `FOS-INV-12` | Native open/read/write checks handle rights + label clearance; Linux zone additionally enforces POSIX UID/GID/mode bits. | Permission & label controls in `verify_sto03_unit_suite()`. |
 | `FOS-INV-16` | Truncation clears tail bytes and bumps `trunc_epoch`, invalidating peer tail mappings immediately. | `fos-94bn` + `verify_invariants()`. |
 
-## Lab scenarios (`fos-v7py`)
+## Failures
 
-Joined by `scripts/test_sto03_e2e.py` (clean-fixture double-run deterministic replay) covering all seven frozen rows: `fos-9koh`, `fos-qlbo`, `fos-izui`, `fos-7q3l`, `fos-94bn`, `fos-qz49`, and `fos-fr1d`.
+Stop resolution at the capability boundary. Preserve the distinction between
+`NotFound`, `PermissionDenied` and `LabelDenied` so a refusal cannot seed a
+negative lookup. Reject stale mount replies and invalidated leases. A read
+through a discarded tail mapping returns `TruncatedTailInvalidated`.
+
+## Nerve interface
+
+The internal VFS operates on typed directory and file handles. It adds no
+public Nerve method. A service binding must preserve the caller's zone,
+rights and label limits through lookup and report the typed refusal.
+
+## Lab scenarios
+
+`fos-v7py` runs `scripts/test_sto03_e2e.py` twice with clean fixtures for deterministic replay of `fos-9koh`, `fos-qlbo`, `fos-izui`, `fos-7q3l`, `fos-94bn`, `fos-qz49` and `fos-fr1d`.
 
 ## Open questions
 

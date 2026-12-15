@@ -3,5 +3,25 @@
 version = 4
 
 [[package]]
+name = "fos-lab"
+version = "0.1.0"
+dependencies = [
+ "fos-reference",
+ "fos-seam",
+]
+
+[[package]]
+name = "fos-reference"
+version = "0.1.0"
+
+[[package]]
+name = "fos-seam"
+version = "0.1.0"
+
+[[package]]
 name = "nervec"
 version = "0.1.0"
+dependencies = [
+ "fos-lab",
+ "fos-seam",
+]
