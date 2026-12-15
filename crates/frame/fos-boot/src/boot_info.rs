@@ -121,6 +121,104 @@ pub fn verify_probe_bundle(
     bootfs: &[u8],
     signed: &[u8],
 ) -> Check<()> {
+    authenticate(wire, arm, kernel, bootfs, signed, false)
+}
+
+pub const ARCHIVE_BYTES: usize = 8192;
+pub const STAGE_SIGNATURE_BYTES: usize = 240;
+
+/// A verified borrow cannot outlive the buffers read before ExitBootServices.
+/// There is deliberately no API for jumping to a test-key-signed address.
+pub struct Staging<'a> {
+    arm: bool,
+    kernel: &'a [u8],
+    archive: &'a [u8; ARCHIVE_BYTES],
+    seal: BootSeal,
+    wire: &'a [u8],
+}
+
+/// Only authenticated commitments cross into Nucleus. In particular this
+/// type cannot be used to read the loader's original, writable buffers.
+pub struct BootSeal {
+    root: [u8; 32],
+    archive_hash: [u8; 32],
+    staged_hash: [u8; 32],
+}
+
+impl BootSeal {
+    pub(crate) fn verify_pages(&self, pages: &fos_frame_mm::BootPages) -> Check<[u8; 32]> {
+        use fos_kernel_crypto::sha256::sha256;
+        if sha256(&pages.kernel) != self.staged_hash {
+            return Err("reason=kernel_stage");
+        }
+        if sha256(&pages.archive) != self.archive_hash {
+            return Err("reason=bootfs_digest");
+        }
+        Ok(self.root)
+    }
+}
+
+impl<'a> Staging<'a> {
+    pub fn verify(
+        wire: &'a [u8],
+        arm: bool,
+        kernel: &'a [u8],
+        archive: &'a [u8],
+        signed: &[u8],
+    ) -> Check<Self> {
+        authenticate(wire, arm, kernel, archive, signed, true)?;
+        if u64::from_le_bytes(field(wire, 24)?) != 4096
+            || u64::from_le_bytes(field(wire, 72)?) != ARCHIVE_BYTES as u64
+        {
+            return Err("reason=stage_extent");
+        }
+        Ok(Self {
+            wire,
+            arm,
+            kernel,
+            archive: archive.try_into().map_err(|_| "reason=stage_extent")?,
+            seal: BootSeal {
+                root: field(signed, 112)?,
+                archive_hash: field(signed, 80)?,
+                staged_hash: field(signed, 144)?,
+            },
+        })
+    }
+
+    pub fn prepare(
+        self,
+        staged: &'a mut [u8; fos_frame_mm::PAGE as usize],
+    ) -> Check<(fos_frame_mm::BootInput<'a>, BootSeal)> {
+        use crate::kernel::{Architecture, KernelImage};
+        let arch = if self.arm {
+            Architecture::Aarch64
+        } else {
+            Architecture::X86_64
+        };
+        let image = KernelImage::parse(self.kernel, arch).map_err(|_| "reason=kernel_layout")?;
+        if image.span() != staged.len()
+            || image.stage(staged).is_err()
+            || fos_kernel_crypto::sha256::sha256(staged) != self.seal.staged_hash
+        {
+            return Err("reason=kernel_stage");
+        }
+        let input = fos_frame_mm::BootInput {
+            wire: self.wire,
+            kernel: staged,
+            archive: self.archive,
+        };
+        Ok((input, self.seal))
+    }
+}
+
+fn authenticate(
+    wire: &[u8],
+    arm: bool,
+    kernel: &[u8],
+    bootfs: &[u8],
+    signed: &[u8],
+    stage: bool,
+) -> Check<()> {
     use fos_kernel_crypto::{ed25519, sha256::sha256};
     const TEST_KEY: [u8; 32] = [
         0xe2, 0x68, 0x23, 0xd8, 0x8b, 0x96, 0xa2, 0xde, 0xee, 0x62, 0xc4, 0xc1, 0x42, 0x39, 0x58,
@@ -128,15 +226,32 @@ pub fn verify_probe_bundle(
         0x71, 0x15,
     ];
     validate_probe(wire, arm)?;
-    if signed.len() != 176
-        || !signed.starts_with(b"FOS-G0-PROBE-V1\0")
+    let (tag, message_len, valid_archive) = if stage {
+        (
+            b"FOS-G1-STAGE-V1\0",
+            STAGE_SIGNATURE_BYTES - 64,
+            bootfs.len() == ARCHIVE_BYTES,
+        )
+    } else {
+        (
+            b"FOS-G0-PROBE-V1\0",
+            112,
+            (1..=MAX_PROBE_BYTES).contains(&bootfs.len()),
+        )
+    };
+    if signed.len() != message_len + 64
+        || !signed.starts_with(tag)
         || !(1..=MAX_PROBE_BYTES).contains(&kernel.len())
-        || !(1..=MAX_PROBE_BYTES).contains(&bootfs.len())
+        || !valid_archive
     {
         return Err("reason=invalid_probe_bundle");
     }
-    ed25519::verify(&TEST_KEY, &signed[..112], &field(signed, 112)?)
-        .map_err(|_| "reason=probe_signature_invalid")?;
+    ed25519::verify(
+        &TEST_KEY,
+        &signed[..message_len],
+        &field(signed, message_len)?,
+    )
+    .map_err(|_| "reason=probe_signature_invalid")?;
     if sha256(wire) != signed[16..48] {
         return Err("reason=boot_info_digest");
     }
@@ -194,6 +309,75 @@ mod tests {
                 assert!(verify(&files).is_err());
                 files[i] = original;
             }
+
+            // Exercise the same reader, allocator failure and post-validation
+            // faults as the signed guest, without granting execution authority.
+            let output = std::process::Command::new("python3")
+                .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts"))
+                .args(["-B", "-c", "import sys, check_frm01 as f\nfor b in f.staging_files(sys.argv[1]).values(): sys.stdout.buffer.write(len(b).to_bytes(2, 'little') + b)", arch])
+                .output().unwrap();
+            assert!(output.status.success());
+            let mut rest = output.stdout.as_slice();
+            let [wire, kernel, archive, signed] = core::array::from_fn(|_| {
+                let len = usize::from(u16::from_le_bytes(field(rest, 0).unwrap()));
+                let (data, tail) = rest[2..].split_at(len);
+                rest = tail;
+                data
+            });
+            assert!(rest.is_empty());
+            let verified = || Staging::verify(wire, arm, kernel, archive, signed).unwrap();
+            let mut scratch = [0xa5; 4096];
+            let (input, seal) = verified().prepare(&mut scratch).unwrap();
+            let mut pages = fos_frame_mm::BootPages::EMPTY;
+            pages.install(Some(input)).unwrap();
+            assert!(pages.matches(Some(input)));
+            let check = |seal: &BootSeal, pages: &fos_frame_mm::BootPages, fail_at| {
+                crate::nucleus::mount_handoff(
+                    seal,
+                    pages,
+                    &mut fos_frame_sync::AllocBudget {
+                        allocations: 0,
+                        fail_at,
+                    },
+                )
+            };
+            assert_eq!(check(&seal, &pages, None), Ok(()));
+            assert!(check(&seal, &pages, Some(1)).is_err());
+            assert!(Staging::verify(wire, !arm, kernel, archive, signed).is_err());
+            assert!(Staging::verify(wire, arm, kernel, archive, &signed[..176]).is_err());
+            for at in [112, 144, 239] {
+                let mut bad = signed.to_vec();
+                bad[at] ^= 1;
+                assert!(matches!(
+                    Staging::verify(wire, arm, kernel, archive, &bad),
+                    Err("reason=probe_signature_invalid")
+                ));
+            }
+            let mut bad = verified();
+            bad.seal.staged_hash[0] ^= 1;
+            assert!(matches!(
+                bad.prepare(&mut [0; 4096]),
+                Err("reason=kernel_stage")
+            ));
+            pages.kernel[4095] ^= 1;
+            assert!(!pages.matches(Some(input)));
+            assert_eq!(check(&seal, &pages, None), Err("reason=kernel_stage"));
+            pages.kernel[4095] ^= 1;
+            // Overwriting the source after copying cannot affect the protected image.
+            scratch.fill(0x5a);
+            assert_eq!(check(&seal, &pages, None), Ok(()));
+            let mut bad = verified().seal;
+            bad.root[0] ^= 1;
+            assert_eq!(check(&bad, &pages, None), Err("reason=bootfs_mount"));
+            for at in [0, 4096] {
+                pages.archive[at] ^= 1;
+                assert_eq!(check(&seal, &pages, None), Err("reason=bootfs_digest"));
+                pages.archive[at] ^= 1;
+            }
+            pages.archive[4096] ^= 1;
+            let mut bad = verified().seal;
+            bad.archive_hash = fos_kernel_crypto::sha256::sha256(&pages.archive);
+            assert_eq!(check(&bad, &pages, None), Err("reason=bootfs_page"));
         }
     }
 

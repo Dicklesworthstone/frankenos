@@ -109,7 +109,7 @@ pub const fn validate_el1_leaf(desc: u64) -> Result<(), MmuError> {
 /// - L1[1] (`0x4000_0000..0x8000_0000`): L2 table of 512 × 2 MiB Normal WBWA blocks, all `RW + UXN + PXN`.
 /// - Up to two 2 MiB blocks covering text, both guards and BootInfo are split into
 ///   4 KiB L3 pages: `[text_start, text_end)` mapped strictly `RO + X + UXN` (`PXN = 0`),
-///   both guards unmapped, BootInfo RO + UXN + PXN, other pages RW + UXN + PXN.
+///   both guards unmapped, all handoff pages RO + UXN + PXN, other data RW + UXN + PXN.
 #[repr(C, align(4096))]
 pub struct EarlyArmTables {
     pub l1: TranslationTable,
@@ -167,10 +167,15 @@ impl EarlyArmTables {
             | DESC_AP_RO_EL1
             | DESC_NG;
         page.is_multiple_of(PAGE_SIZE_4K)
-            && self.ram_entry(root, page) == Some((page | flags, PAGE_SIZE_4K))
+            && (0..fos_frame_mm::BootPages::COUNT).all(|i| {
+                page.checked_add(i as u64 * PAGE_SIZE_4K)
+                    .is_some_and(|addr| {
+                        self.ram_entry(root, addr) == Some((addr | flags, PAGE_SIZE_4K))
+                    })
+            })
     }
 
-    /// Convert only the four reserved identity leaves, before TTBR0 installation.
+    /// Convert the reserved leaves before TTBR0 installation.
     /// No new virtual alias of the executable pages exists at either privilege.
     pub fn install_user_image(
         &mut self,
@@ -185,6 +190,7 @@ impl EarlyArmTables {
             image.gateway,
             image.stack,
             image.stack + PAGE_SIZE_4K,
+            image.stack + 2 * PAGE_SIZE_4K,
         ];
         for (i, addr) in pages.into_iter().enumerate() {
             let expected = make_el1_page_4k(addr, i >= 2, i < 2, false, false)?;
@@ -205,6 +211,13 @@ impl EarlyArmTables {
                 *leaf &= !DESC_UXN;
             } else if i == 3 {
                 *leaf |= DESC_AP_RO_EL1;
+            } else if i == 4 {
+                *leaf = if image.boot_file {
+                    let body = image.info + fos_frame_mm::BootPages::FILE_OFFSET;
+                    (*leaf & !ADDR_MASK_4K) | body | DESC_AP_RO_EL1
+                } else {
+                    0
+                };
             }
         }
         if !self.maps_user_image(root, image) {
@@ -231,6 +244,18 @@ impl EarlyArmTables {
             && matches(image.gateway, DESC_AP_RO_EL1)
             && matches(image.stack, DESC_UXN)
             && matches(image.stack + PAGE_SIZE_4K, DESC_UXN | DESC_AP_RO_EL1)
+            && self.ram_entry(root, image.stack + 2 * PAGE_SIZE_4K)
+                == Some((
+                    if image.boot_file {
+                        (image.info + fos_frame_mm::BootPages::FILE_OFFSET)
+                            | common
+                            | DESC_UXN
+                            | DESC_AP_RO_EL1
+                    } else {
+                        0
+                    },
+                    PAGE_SIZE_4K,
+                ))
     }
 
     /// Verify every page or block of a writable, non-executable EL1 data span.
@@ -300,10 +325,14 @@ impl EarlyArmTables {
             return Err(MmuError::OutOfEarlyRange);
         }
         // Text, guards and the protected copy must be distinct.
+        let end = boot_info
+            .checked_add(fos_frame_mm::BootPages::BYTES)
+            .ok_or(MmuError::OutOfEarlyRange)?;
+        let protected = boot_info..end;
         if guards
             .iter()
             .any(|addr| (text_start..text_end).contains(addr))
-            || (text_start..text_end).contains(&boot_info)
+            || (boot_info < text_end && text_start < end)
         {
             return Err(MmuError::WritableAndExecutable);
         }
@@ -311,8 +340,9 @@ impl EarlyArmTables {
         let ram_lo = PAGE_SIZE_1G;
         let ram_hi = 2 * PAGE_SIZE_1G;
         if guards.iter().any(|addr| !(ram_lo..ram_hi).contains(addr))
-            || !(ram_lo..ram_hi).contains(&boot_info)
-            || guards.contains(&boot_info)
+            || boot_info < ram_lo
+            || end > ram_hi
+            || guards.iter().any(|addr| protected.contains(addr))
             || guards[0] == guards[1]
             || !(ram_lo..ram_hi).contains(&text_start)
             || text_end > ram_hi
@@ -365,6 +395,7 @@ impl EarlyArmTables {
             push_l2(guard)?;
         }
         push_l2(boot_info)?;
+        push_l2(end - PAGE_SIZE_4K)?;
         let mut cur = text_start;
         while cur < text_end {
             push_l2(cur)?;
@@ -381,7 +412,7 @@ impl EarlyArmTables {
                 } else if paddr >= text_start && paddr < text_end {
                     // Strictly Read-Only + Executable + UXN (`SCTLR_EL1.WXN = 1` safe!).
                     *slot = make_el1_page_4k(paddr, false, true, false, false)?;
-                } else if paddr == boot_info {
+                } else if protected.contains(&paddr) {
                     *slot = make_el1_page_4k(paddr, false, false, false, true)?;
                 } else {
                     // Strictly Read-Write + PXN + UXN (non-executable).

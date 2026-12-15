@@ -2,6 +2,10 @@
 //! Strictly `#![forbid(unsafe_code)]` — verifies all safe x86_64 contracts before QEMU execution.
 #![forbid(unsafe_code)]
 
+use fos_frame_api::trap::{
+    AddrWidth, HANDLE_CLOSE_OFFSET, THREAD_EXIT_OFFSET, THREAD_YIELD_OFFSET, UserReturnPlan,
+    UserStop,
+};
 use fos_frame_x86_64::cpuid::{MissingFeature, RawCpuid, X86Features};
 use fos_frame_x86_64::entropy::{EntropyError, condition_boot_entropy, scrub_transfer_buffer};
 use fos_frame_x86_64::idt::{
@@ -10,9 +14,11 @@ use fos_frame_x86_64::idt::{
 };
 use fos_frame_x86_64::markers::{format_marker, is_valid_attempt};
 use fos_frame_x86_64::paging::{
-    EarlyPageTables, PAGE_SIZE_4K, PTE_GLOBAL, PTE_NO_EXECUTE, PTE_PRESENT, PTE_USER, PTE_WRITABLE,
-    PagingError, is_canonical_48, make_leaf_4k, split_vaddr, validate_leaf_pte,
+    EarlyPageTables, PAGE_SIZE_4K, PTE_ACCESSED, PTE_DIRTY, PTE_GLOBAL, PTE_NO_EXECUTE,
+    PTE_PRESENT, PTE_USER, PTE_WRITABLE, PagingError, is_canonical_48, make_leaf_4k, split_vaddr,
+    validate_leaf_pte,
 };
+use fos_frame_x86_64::user::{self, EntryPlan, Tss, UserImage, UserStep, UserTrap};
 
 fn full_valid_cpuid() -> RawCpuid {
     RawCpuid {
@@ -163,7 +169,7 @@ fn fos_64e_paging_wx_non_global_canonicality_and_guard_page_unmap() {
     let text_end = 0x0620_4000;
     let guard_vaddr = 0x0620_5000;
     let rw_vaddr = 0x0620_6000;
-    let info = 0x0620_8000;
+    let info = 0x0621_0000;
     tables
         .build_identity_4g(
             0x0010_0000,
@@ -190,7 +196,21 @@ fn fos_64e_paging_wx_non_global_canonicality_and_guard_page_unmap() {
     assert!(tables.maps_boot_info(root, info));
     assert!(!tables.maps_boot_data(root, info - 1, 2));
     assert!(tables.maps_boot_data(root, info - 1, 1));
-    assert!(tables.maps_boot_data(root, info + PAGE_SIZE_4K, 1));
+    for i in 0..4 {
+        let addr = info + i * PAGE_SIZE_4K;
+        assert!(!tables.maps_boot_data(root, addr, 1));
+        let slot = split_vaddr(addr).unwrap().3;
+        assert_eq!(
+            tables.pt_a.entries[slot],
+            addr | PTE_PRESENT | PTE_NO_EXECUTE
+        );
+        for bit in [PTE_WRITABLE, PTE_USER, PTE_NO_EXECUTE, PAGE_SIZE_4K] {
+            tables.pt_a.entries[slot] ^= bit;
+            assert!(!tables.maps_boot_info(root, info));
+            tables.pt_a.entries[slot] ^= bit;
+        }
+    }
+    assert!(tables.maps_boot_data(root, info + 4 * PAGE_SIZE_4K, 1));
     assert!(!tables.maps_boot_data(root, 0x0620_9fff, 2));
     assert_eq!(tables.pt_a.entries[10], 0);
     assert!(tables.maps_boot_data(root, 0x0620_b000, 4 * PAGE_SIZE_4K));
@@ -249,7 +269,33 @@ fn fos_64e_paging_wx_non_global_canonicality_and_guard_page_unmap() {
     assert_eq!(tables.pt_b.entries[508], 0);
     assert!(!tables.maps_boot_data(root, 0x061f_d000, 4097));
     assert!(tables.maps_boot_info(root, 0x0620_6000));
-    for bad in [guard_vaddr, 0x0620_a000, 3 << 30, u64::MAX, text_start] {
+    // The handoff alone forces a second split. A huge RW leaf must not
+    // survive under the final two pages.
+    tables
+        .build_identity_4g(
+            0x0010_0000,
+            [0x0010_1000, 0x0010_2000, 0x0010_3000, 0x0010_4000],
+            0x0010_5000,
+            0x0010_6000,
+            text_start,
+            text_end,
+            [guard_vaddr, 0x0620_a000],
+            0x063f_e000,
+        )
+        .unwrap();
+    assert!(tables.maps_boot_info(root, 0x063f_e000));
+    assert!(tables.maps_boot_data(root, 0x0640_2000, 1));
+    for bad in [
+        guard_vaddr,
+        0x0620_a000,
+        0x0620_7000,
+        0x061f_f000,
+        (3 << 30) - 4096,
+        3 << 30,
+        u64::MAX,
+        u64::MAX - 4095,
+        text_start,
+    ] {
         assert!(
             tables
                 .build_identity_4g(
@@ -347,4 +393,560 @@ fn fos_721_idt_descriptors_fixup_lookup_and_markers() {
         line.as_str(),
         "FOS_BOOT:trap arch=x86_64 attempt=frm02-clean-1 bp_vector=3 pf_vector=14 ok\n"
     );
+
+    // This exceeded the old 256-byte buffer and silently lost the final
+    // serial record even after all system calls and a clean QEMU shutdown.
+    let attempt = "a".repeat(64);
+    let details = concat!(
+        "granule=4096 status=brought_up frames=100000 restored=100000 passes=2 ",
+        "elf=1 bootfs=1 file=1 root=1 workers=2 turns=4 resumes=2 idle=1 ",
+        "user=1 isolated=1 calls=4 closed=1 stale=1 returned=1 exited=1 retired=1 ",
+        "heap=64 slab=1 reclaimed=64 ticks=4 guards=2"
+    );
+    assert!(is_valid_attempt(&attempt));
+    let ready = format_marker("ready", &attempt, details, true).unwrap();
+    assert_eq!(
+        ready.as_str(),
+        format!("FOS_BOOT:ready arch=x86_64 attempt={attempt} {details} ok\n")
+    );
+    assert!(format_marker("ready", &attempt, &details.repeat(2), true).is_err());
+}
+
+/// The live layout of the existing paging test: text 0x0620_1000..0x0620_4000,
+/// guards at 0x0620_5000 and 0x0620_a000, BootInfo at 0x0621_0000.
+fn early_tables() -> (EarlyPageTables, u64) {
+    let mut tables = EarlyPageTables::empty();
+    tables
+        .build_identity_4g(
+            0x0010_0000,
+            [0x0010_1000, 0x0010_2000, 0x0010_3000, 0x0010_4000],
+            0x0010_5000,
+            0x0010_6000,
+            0x0620_1000,
+            0x0620_4000,
+            [0x0620_5000, 0x0620_a000],
+            0x0621_0000,
+        )
+        .unwrap();
+    (tables, 0x000f_f000)
+}
+
+fn image() -> UserImage {
+    UserImage {
+        program: 0x0620_1000,
+        gateway: 0x0620_2000,
+        stack: 0x0620_b000,
+        info: 0x0621_0000,
+        boot_file: true,
+    }
+}
+
+#[test]
+fn fos_10ij_x86_user_leaves_convert_in_place_and_recheck_exactly() {
+    let (mut tables, root) = early_tables();
+    let image = image();
+    let bare = UserImage {
+        boot_file: false,
+        ..image
+    };
+    let leaf = |t: &EarlyPageTables, addr: u64| t.pt_a.entries[split_vaddr(addr).unwrap().3];
+    let window = image.stack + 2 * PAGE_SIZE_4K;
+    let (mut empty, _) = early_tables();
+    empty.install_user_image(root, bare).unwrap();
+    assert!(empty.maps_user_image(root, bare));
+    assert!(!empty.maps_user_image(root, image));
+    assert_eq!(leaf(&empty, window), 0);
+    assert!(!tables.maps_user_image(root, image));
+    assert_eq!(tables.install_user_image(root, image), Ok(()));
+    assert!(tables.maps_user_image(root, image));
+    // The handoff page and ordinary kernel data stay supervisor-only. A user
+    // leaf is no longer kernel boot data, so the exact check refuses it.
+    assert!(tables.maps_boot_info(root, image.info));
+    assert!(tables.maps_boot_data(root, 0x0620_6000, 1));
+    assert!(!tables.maps_boot_data(root, image.stack, 1));
+    let user = PTE_PRESENT | PTE_USER;
+    assert_eq!(leaf(&tables, image.program), image.program | user);
+    assert_eq!(leaf(&tables, image.gateway), image.gateway | user);
+    assert_eq!(
+        leaf(&tables, image.stack),
+        image.stack | user | PTE_WRITABLE | PTE_NO_EXECUTE
+    );
+    assert_eq!(
+        leaf(&tables, image.stack + PAGE_SIZE_4K),
+        (image.stack + PAGE_SIZE_4K) | user | PTE_NO_EXECUTE
+    );
+    assert_eq!(
+        leaf(&tables, window),
+        (image.info + 3 * PAGE_SIZE_4K) | user | PTE_NO_EXECUTE
+    );
+    assert!(!tables.maps_user_image(root, bare));
+    assert!(!tables.maps_boot_data(root, window, 1));
+    for addr in [
+        image.program,
+        image.gateway,
+        image.stack,
+        image.stack + PAGE_SIZE_4K,
+    ] {
+        assert_eq!(validate_leaf_pte(leaf(&tables, addr)), Ok(()));
+    }
+    assert_eq!(leaf(&tables, 0x0620_3000) & PTE_USER, 0);
+    // The CPU sets accessed and dirty bits once CR3 is live. Only those are ignored.
+    let idx = split_vaddr(image.stack).unwrap().3;
+    tables.pt_a.entries[idx] |= PTE_ACCESSED | PTE_DIRTY;
+    tables.pml4.entries[0] |= PTE_ACCESSED;
+    assert!(tables.maps_user_image(root, image));
+    // Every seeded change to a user leaf, its links or the handoff page is refused.
+    for (addr, bit) in [
+        (image.program, PTE_USER),
+        (image.program, PTE_WRITABLE),
+        (image.gateway, PTE_NO_EXECUTE),
+        (image.stack, PTE_NO_EXECUTE),
+        (image.stack, PTE_GLOBAL),
+        (image.stack + PAGE_SIZE_4K, PTE_WRITABLE),
+        (window, PTE_WRITABLE),
+        (window, PTE_NO_EXECUTE),
+        (window, PTE_GLOBAL),
+        (window, PTE_USER),
+        (window, PAGE_SIZE_4K),
+        (image.info, PTE_USER),
+        (image.info, PTE_WRITABLE),
+        (image.info + PAGE_SIZE_4K, PTE_NO_EXECUTE),
+        (image.info + 2 * PAGE_SIZE_4K, PTE_WRITABLE),
+        (image.info + 3 * PAGE_SIZE_4K, PTE_USER),
+    ] {
+        let idx = split_vaddr(addr).unwrap().3;
+        tables.pt_a.entries[idx] ^= bit;
+        assert!(!tables.maps_user_image(root, image), "{addr:#x} ^ {bit:#x}");
+        tables.pt_a.entries[idx] ^= bit;
+    }
+    assert!(tables.maps_user_image(root, image));
+    tables.pdpt.entries[0] &= !PTE_USER;
+    assert!(!tables.maps_user_image(root, image));
+    assert!(!tables.maps_user_image(root + PAGE_SIZE_4K, image));
+
+    // Conversion requires the exact pristine leaves: RO+X code, RW+NX data.
+    for bad in [
+        UserImage {
+            program: 0x0620_6000,
+            ..image
+        }, // RW data cannot become user code
+        UserImage {
+            stack: 0x0620_3000,
+            ..image
+        }, // text cannot become a stack
+        UserImage {
+            stack: 0x0620_9000,
+            ..image
+        }, // control page would be a guard
+        UserImage {
+            stack: 0x0620_e000,
+            ..image
+        }, // file window would replace BootInfo
+        UserImage {
+            stack: image.info + PAGE_SIZE_4K,
+            ..image
+        }, // a payload leaf cannot be repurposed for userspace
+        UserImage {
+            gateway: image.program,
+            ..image
+        }, // overlapping pages
+        UserImage {
+            program: 0x0620_1800,
+            ..image
+        }, // misaligned
+        UserImage {
+            info: 0x0620_6000,
+            ..image
+        }, // not the read-only handoff page
+        UserImage {
+            stack: 0x2000_0000,
+            ..image
+        }, // outside the 4 KiB windows
+        UserImage {
+            program: 0,
+            ..image
+        },
+    ] {
+        let (mut fresh, root) = early_tables();
+        assert!(fresh.install_user_image(root, bad).is_err(), "{bad:x?}");
+    }
+}
+
+#[test]
+fn fos_10ij_x86_entry_plans_validate_before_privilege_transition() {
+    let image = image();
+    let handle = (7 << 32) | 3;
+    let launch = UserStep::Start { handle };
+    assert_eq!(image.plan(UserStep::Start { handle: 0 }), None);
+    assert_eq!(image.plan(UserStep::AfterYield { handle: 0 }), None);
+    assert_eq!(image.plan(UserStep::AfterClose { handle: 0 }), None);
+    let bare = UserImage {
+        boot_file: false,
+        ..image
+    };
+    assert_eq!(bare.plan(UserStep::BootFile), None);
+    let file = image.plan(UserStep::BootFile).unwrap();
+    assert_eq!(file.pc, image.program + 256);
+    assert_eq!(file.sp, image.stack + PAGE_SIZE_4K);
+    assert_eq!(file.value, image.stack + 2 * PAGE_SIZE_4K);
+    assert_eq!(file.transfer, UserReturnPlan::CheckedIretqWithFixup);
+    assert!(
+        !UserImage {
+            info: (3 << 30) - 4096,
+            ..image
+        }
+        .valid()
+    );
+    for index in 0..4 {
+        let alias = image.info + index * PAGE_SIZE_4K;
+        for bad in [
+            UserImage {
+                stack: alias,
+                ..image
+            },
+            UserImage {
+                gateway: alias,
+                ..image
+            },
+            UserImage {
+                program: alias,
+                ..image
+            },
+        ] {
+            assert_eq!(bad.plan(launch), None, "{bad:x?}");
+        }
+    }
+    let top = image.stack + PAGE_SIZE_4K;
+    let iretq = UserReturnPlan::CheckedIretqWithFixup;
+    assert_eq!(
+        image.plan(UserStep::Isolation),
+        Some(EntryPlan {
+            transfer: iretq,
+            pc: image.program,
+            sp: top,
+            value: image.info
+        })
+    );
+    assert_eq!(
+        image.plan(launch),
+        Some(EntryPlan {
+            transfer: iretq,
+            pc: image.program + 8,
+            sp: top,
+            value: handle
+        })
+    );
+    assert_eq!(
+        image.plan(UserStep::AfterYield { handle }),
+        Some(EntryPlan {
+            transfer: UserReturnPlan::Sysret,
+            pc: image.gateway + THREAD_YIELD_OFFSET + 2,
+            sp: top - 16,
+            value: 0
+        })
+    );
+    for (step, depth, value) in [
+        (UserStep::AfterClose { handle }, 16, 0),
+        (UserStep::AfterBadHandle, 32, 0x1_0000_0010),
+    ] {
+        assert_eq!(
+            image.plan(step),
+            Some(EntryPlan {
+                transfer: UserReturnPlan::Sysret,
+                pc: image.gateway + 16 + 2,
+                sp: top - depth,
+                value,
+            })
+        );
+    }
+    assert_eq!(
+        UserImage {
+            info: image.program,
+            ..image
+        }
+        .plan(launch),
+        None
+    );
+
+    // The installed context: exact ring-3 selectors, IF set, nothing else. SYSRET
+    // only when RCX is the RIP the call left and the kernel did not build it.
+    let resumed = user::context(image.gateway + THREAD_YIELD_OFFSET + 2, top - 16, false);
+    assert_eq!(
+        resumed.validate(AddrWidth::Bits48),
+        Ok(UserReturnPlan::Sysret)
+    );
+    assert_eq!(
+        user::context(image.program, top, true).validate(AddrWidth::Bits48),
+        Ok(iretq)
+    );
+    // Noncanonical or kernel-half RCX/RSP and privileged flags fail closed first.
+    for (pc, sp) in [
+        (1 << 47, top),
+        (0xffff_8000_0000_0000, top),
+        (image.program, 1 << 47),
+    ] {
+        assert!(
+            user::context(pc, sp, false)
+                .validate(AddrWidth::Bits48)
+                .is_err(),
+            "{pc:#x} {sp:#x}"
+        );
+    }
+    for flags in [
+        0x2,
+        0x202 | 0x3000,
+        0x202 | 0x4000,
+        0x202 | 0x4_0000,
+        0x202 | 0x100,
+    ] {
+        let mut ctx = resumed;
+        ctx.rflags = flags;
+        assert!(ctx.validate(AddrWidth::Bits48).is_err(), "{flags:#x}");
+    }
+    let mut kernel_cs = resumed;
+    kernel_cs.cs = user::KERNEL_CODE;
+    assert!(kernel_cs.validate(AddrWidth::Bits48).is_err());
+    let mut skewed = resumed;
+    skewed.rcx += 1;
+    assert_eq!(skewed.validate(AddrWidth::Bits48), Ok(iretq));
+}
+
+#[test]
+fn fos_10ij_x86_traps_accept_only_the_exact_site_state_and_order() {
+    let image = image();
+    let top = image.stack + PAGE_SIZE_4K;
+    // Values observed on QEMU: the #PF image carries RF, SYSCALL's R11 does not.
+    let isolation = UserTrap {
+        pc: image.program,
+        sp: top,
+        status: 0x1_0202,
+        syndrome: user::USER_READ_PROTECTION,
+        far: image.info,
+        value: image.info,
+    };
+    let start = UserTrap {
+        pc: image.gateway + THREAD_YIELD_OFFSET + 2,
+        sp: top - 16,
+        status: 0x206,
+        syndrome: user::SYSCALL_SYNDROME,
+        far: 0,
+        value: 42,
+    };
+    let handle = (7 << 32) | 3;
+    let launch = UserStep::Start { handle };
+    let close = UserTrap {
+        pc: image.gateway + HANDLE_CLOSE_OFFSET + 2,
+        value: handle,
+        ..start
+    };
+    let retry = UserTrap {
+        sp: top - 32,
+        ..close
+    };
+    let exit = UserTrap {
+        pc: image.gateway + THREAD_EXIT_OFFSET + 2,
+        sp: top,
+        status: 0x246,
+        value: 0,
+        ..start
+    };
+    assert_eq!(user::USER_READ_PROTECTION, (14 << 32) | 5);
+    let store = UserTrap {
+        pc: image.program + 320,
+        syndrome: (14 << 32) | 7,
+        far: top + 4096,
+        value: top + 4096,
+        ..isolation
+    };
+    assert!(
+        !UserImage {
+            boot_file: false,
+            ..image
+        }
+        .accepts(UserStep::BootFile, store)
+    );
+    assert!(!image.accepts(
+        UserStep::BootFile,
+        UserTrap {
+            syndrome: user::USER_READ_PROTECTION,
+            ..store
+        }
+    ));
+    let steps = [
+        (UserStep::Isolation, isolation),
+        (launch, start),
+        (UserStep::AfterYield { handle }, close),
+        (UserStep::AfterClose { handle }, retry),
+        (UserStep::AfterBadHandle, exit),
+        (UserStep::BootFile, store),
+    ];
+    for (i, &(step, trap)) in steps.iter().enumerate() {
+        assert!(image.accepts(step, trap), "{step:?}");
+        // A trap is accepted only for its own step: order cannot be skipped.
+        for (j, &(other, _)) in steps.iter().enumerate() {
+            assert_eq!(image.accepts(other, trap), i == j, "{step:?} as {other:?}");
+        }
+        let mutants = [
+            UserTrap {
+                pc: trap.pc + 1,
+                ..trap
+            },
+            UserTrap {
+                pc: trap.pc - 1,
+                ..trap
+            },
+            UserTrap {
+                sp: trap.sp - 8,
+                ..trap
+            },
+            UserTrap {
+                value: trap.value ^ 1,
+                ..trap
+            },
+            UserTrap {
+                far: trap.far ^ 0x1000,
+                ..trap
+            },
+            UserTrap {
+                syndrome: user::fault_syndrome(6, 0),
+                ..trap
+            },
+            UserTrap {
+                syndrome: user::fault_syndrome(13, 0),
+                ..trap
+            },
+            UserTrap {
+                status: trap.status & !0x200,
+                ..trap
+            }, // IF clear
+            UserTrap {
+                status: trap.status | 0x100,
+                ..trap
+            }, // TF
+            UserTrap {
+                status: trap.status | 0x3000,
+                ..trap
+            }, // IOPL 3
+            UserTrap {
+                status: trap.status | 0x4_0000,
+                ..trap
+            }, // AC
+            UserTrap {
+                status: trap.status ^ 0x1_0000,
+                ..trap
+            }, // RF only on a fault
+        ];
+        for mutant in mutants {
+            assert!(!image.accepts(step, mutant), "{step:?} {mutant:x?}");
+        }
+    }
+    // A SYSCALL from anywhere but the sealed gateway stubs is never a native call.
+    for site in [
+        image.program + 0x20,
+        image.gateway,
+        image.gateway + 8,
+        image.gateway + THREAD_EXIT_OFFSET + 8,
+        image.gateway + THREAD_YIELD_OFFSET + 16,
+        image.stack,
+    ] {
+        for &(step, observed) in &steps[1..] {
+            let trap = UserTrap {
+                pc: site + 2,
+                ..observed
+            };
+            assert!(!image.accepts(step, trap), "{site:#x}");
+        }
+    }
+    assert!(
+        !UserImage {
+            gateway: image.gateway + 8,
+            ..image
+        }
+        .accepts(launch, start)
+    );
+
+    // Nucleus receives the trapping instruction, never the return RIP, and
+    // only for an accepted trap.
+    let root = 0x000f_f000;
+    let stop = |instruction, handle| UserStop {
+        root,
+        gateway: image.gateway,
+        instruction,
+        handle,
+    };
+    assert_eq!(
+        image.stop(UserStep::Isolation, isolation, root),
+        Some(stop(image.program, 0))
+    );
+    assert_eq!(
+        image.stop(UserStep::BootFile, store, root),
+        Some(stop(image.program + 320, 0))
+    );
+    assert_eq!(
+        image.stop(launch, start, root),
+        Some(stop(image.gateway + THREAD_YIELD_OFFSET, 0))
+    );
+    for (step, observed) in &steps[2..4] {
+        assert_eq!(
+            image.stop(*step, *observed, root),
+            Some(stop(image.gateway + 16, handle))
+        );
+    }
+    assert_eq!(
+        image.stop(UserStep::AfterBadHandle, exit, root),
+        Some(stop(image.gateway + THREAD_EXIT_OFFSET, 0))
+    );
+    assert_eq!(image.stop(UserStep::AfterBadHandle, start, root), None);
+    assert_eq!(image.stop(launch, UserTrap { pc: 1, ..start }, root), None);
+    assert_eq!(image.stop(launch, UserTrap::default(), root), None);
+}
+
+#[test]
+fn fos_10ij_x86_gdt_tss_and_syscall_msrs_encode_the_ring_split() {
+    let tss_base = 0x0000_1234_5678_9a00;
+    let gdt = user::gdt(tss_base);
+    assert_eq!(gdt[0], 0);
+    let dpl = |d: u64| (d >> 45) & 3;
+    let long = |d: u64| (d >> 53) & 1;
+    let executable = |d: u64| (d >> 43) & 1;
+    let present = |d: u64| (d >> 47) & 1;
+    let selector = |s: u16| gdt[usize::from(s >> 3)];
+    for (sel, ring, code) in [
+        (user::KERNEL_CODE, 0, 1),
+        (user::KERNEL_DATA, 0, 0),
+        (user::USER_DATA, 3, 0),
+        (user::USER_CODE, 3, 1),
+    ] {
+        let d = selector(sel);
+        assert_eq!(
+            (present(d), dpl(d), executable(d), long(d)),
+            (1, ring, code, code),
+            "{sel:#x}"
+        );
+        assert_eq!(u64::from(sel & 3), ring);
+    }
+    // SYSCALL: CS = STAR[47:32], SS = +8. SYSRET: CS = STAR[63:48] + 16, SS = +8, RPL 3.
+    let syscall_cs = (user::STAR >> 32) & 0xffff;
+    let sysret_base = user::STAR >> 48;
+    assert_eq!(
+        (syscall_cs, syscall_cs + 8),
+        (u64::from(user::KERNEL_CODE), u64::from(user::KERNEL_DATA))
+    );
+    assert_eq!((sysret_base + 16) | 3, u64::from(user::USER_CODE));
+    assert_eq!((sysret_base + 8) | 3, u64::from(user::USER_DATA));
+    // The TSS descriptor: available 64-bit TSS, DPL 0, limit 103, base split across both words.
+    let (low, high) = (
+        selector(user::TSS_SELECTOR),
+        gdt[usize::from(user::TSS_SELECTOR >> 3) + 1],
+    );
+    assert_eq!((low >> 40) & 0xff, 0x89);
+    assert_eq!(low & 0xffff, u64::from(user::TSS_BYTES - 1));
+    let base = ((low >> 16) & 0xff_ffff) | (((low >> 56) & 0xff) << 24) | (high << 32);
+    assert_eq!(base, tss_base);
+    let tss = Tss::new();
+    assert_eq!((tss.rsp0(), tss.io_map_base()), (0, user::TSS_BYTES));
+    assert_eq!(core::mem::size_of::<Tss>() as u32, user::TSS_BYTES);
+    // SYSCALL masks IF, TF, DF, AC, NT and IOPL; ring 3 starts with IF alone.
+    assert_eq!(user::FMASK, 0x4_7700);
+    assert_eq!(user::USER_RFLAGS, 0x202);
 }

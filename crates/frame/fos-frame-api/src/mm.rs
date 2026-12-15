@@ -602,13 +602,21 @@ impl KernelSlabHeap {
         }
         Ok(Self {
             cpu_count,
+            ..Self::single_cpu()
+        })
+    }
+
+    /// Statically allocated boot metadata needs no heap to create the heap.
+    pub const fn single_cpu() -> Self {
+        Self {
+            cpu_count: 1,
             slabs: [None; MAX_SLAB_PAGES],
             magazines: [[[None; MAGAZINE_DEPTH]; SLAB_CLASS_COUNT]; MAX_MAGAZINE_CPUS],
             magazine_lens: [[0; SLAB_CLASS_COUNT]; MAX_MAGAZINE_CPUS],
             next_generation: 1,
             live_objects: 0,
             probe: AllocProbe::new(),
-        })
+        }
     }
 
     pub const fn cpu_count(&self) -> usize {

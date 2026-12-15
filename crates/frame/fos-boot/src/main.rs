@@ -18,7 +18,7 @@ mod uefi_entry {
     use core::sync::atomic::{Ordering, compiler_fence};
 
     use crate::cfg::{BootCfg, MAX_CFG_BYTES, parse_pe_exec_range, read_bounded};
-    use fos_boot::boot_info::{MAX_PROBE_BYTES, verify_probe_bundle};
+    use fos_boot::boot_info::{ARCHIVE_BYTES, MAX_PROBE_BYTES, STAGE_SIGNATURE_BYTES, Staging};
 
     type EfiHandle = *mut c_void;
     type EfiStatus = usize;
@@ -374,31 +374,31 @@ mod uefi_entry {
         result
     }
 
-    fn read_probe(
+    /// Only the verified data buffers need to survive firmware exit.
+    fn read_probe<'a>(
         device: EfiHandle,
         bs: &EfiBootServices,
-        wire: &mut [u8; MAX_PROBE_BYTES + 1],
-    ) -> Result<usize, &'static str> {
+        wire: &'a mut [u8],
+        kernel: &'a mut [u8],
+        bootfs: &'a mut [u8],
+    ) -> Result<Staging<'a>, &'static str> {
         let read = |path: &[u16], buf: &mut [u8]| {
             try_read_esp_file(device, bs, path, buf)
                 .map_err(|()| "reason=probe_read_failed")?
                 .ok_or("reason=missing_probe_file")
         };
-        let mut kernel = [0; MAX_PROBE_BYTES + 1];
-        let mut bootfs = [0; MAX_PROBE_BYTES + 1];
-        let mut signed = [0; 177];
+        let mut signed = [0; STAGE_SIGNATURE_BYTES + 1];
         let n = read(&b"\\EFI\\FOS\\BOOTINFO.BIN\0".map(u16::from), wire)?;
-        let k = read(&b"\\EFI\\FOS\\KERNEL.ELF\0".map(u16::from), &mut kernel)?;
-        let b = read(&b"\\EFI\\FOS\\BOOTFS.BIN\0".map(u16::from), &mut bootfs)?;
+        let k = read(&b"\\EFI\\FOS\\KERNEL.ELF\0".map(u16::from), kernel)?;
+        let b = read(&b"\\EFI\\FOS\\BOOTFS.BIN\0".map(u16::from), bootfs)?;
         let s = read(&b"\\EFI\\FOS\\BOOT.SIG\0".map(u16::from), &mut signed)?;
-        verify_probe_bundle(
+        Staging::verify(
             &wire[..n],
             cfg!(target_arch = "aarch64"),
             &kernel[..k],
             &bootfs[..b],
             &signed[..s],
-        )?;
-        Ok(n)
+        )
     }
 
     #[allow(unsafe_code)]
@@ -685,17 +685,22 @@ mod uefi_entry {
             emit_early_loader_marker(boot_cfg.attempt(), false, "reason=unsupported_granule");
             (rs.reset_system)(EFI_RESET_SHUTDOWN, 1, 0, core::ptr::null());
         }
-        let mut wire = [0u8; MAX_PROBE_BYTES + 1];
-        let probe_len = if boot_cfg.probe_boot_info {
-            match read_probe(device_handle, bs, &mut wire) {
-                Ok(len) => len,
+        // Each read has one spare byte to detect an oversized input.
+        let [mut wire, mut kernel] = [[0; MAX_PROBE_BYTES + 1]; 2];
+        let mut bootfs = [0; ARCHIVE_BYTES + 1];
+        let mut staged = [0; fos_frame_mm::PAGE as usize];
+        let (boot, seal) = if boot_cfg.probe_boot_info {
+            match read_probe(device_handle, bs, &mut wire, &mut kernel, &mut bootfs)
+                .and_then(|input| input.prepare(&mut staged))
+            {
+                Ok((input, seal)) => (Some(input), Some(seal)),
                 Err(reason) => {
                     emit_early_loader_marker(boot_cfg.attempt(), false, reason);
                     (rs.reset_system)(EFI_RESET_SHUTDOWN, 1, 0, core::ptr::null());
                 }
             }
         } else {
-            0
+            (None, None)
         };
 
         // 3. Collect firmware RNG seed and ACPI/DTB pointers BEFORE `ExitBootServices`.
@@ -846,7 +851,7 @@ mod uefi_entry {
         emit_early_loader_marker(
             boot_cfg.attempt(),
             true,
-            if probe_len != 0 {
+            if boot.is_some() {
                 "slot=0 trial=0 exit_boot_services=1 bootinfo_validated=1 probe_signature=1"
             } else {
                 "slot=0 trial=0 exit_boot_services=1"
@@ -859,7 +864,7 @@ mod uefi_entry {
                 fos_frame_x86_64::HandoffConfig {
                     frames: &mut frames,
                     attempt: boot_cfg.attempt(),
-                    boot_info_probe: (probe_len != 0).then_some(&wire[..probe_len]),
+                    boot,
                     firmware_seed,
                     acpi_rsdp: core::num::NonZeroU64::new(acpi_rsdp),
                     text_start,
@@ -868,7 +873,7 @@ mod uefi_entry {
                     disable_hw_rng: boot_cfg.disable_hw_rng,
                 },
                 super::heap_range(),
-                super::enter_nucleus,
+                &mut |p, r, m, u, images| super::enter_nucleus(p, r, m, u, images, seal.as_ref()),
             )
         }
 
@@ -878,7 +883,7 @@ mod uefi_entry {
                 fos_frame_aarch64::HandoffConfig {
                     frames: &mut frames,
                     attempt: boot_cfg.attempt(),
-                    boot_info_probe: (probe_len != 0).then_some(&wire[..probe_len]),
+                    boot,
                     requested_granule: boot_cfg.requested_granule,
                     probe_unmapped_vectors: boot_cfg.probe_unmapped_vectors,
                     firmware_seed,
@@ -890,7 +895,7 @@ mod uefi_entry {
                     disable_hw_rng: boot_cfg.disable_hw_rng,
                 },
                 super::heap_range(),
-                super::enter_nucleus,
+                &mut |p, r, m, u, images| super::enter_nucleus(p, r, m, u, images, seal.as_ref()),
             )
         }
     }
@@ -1008,17 +1013,19 @@ fn enter_nucleus(
     pages: usize,
     resume: &mut dyn FnMut(usize) -> Result<u64, &'static str>,
     marker: &mut dyn core::fmt::Write,
-    #[cfg(target_arch = "aarch64")] user: &mut fos_boot::nucleus::UserEntry<'_>,
+    user: &mut fos_boot::nucleus::UserEntry<'_>,
+    images: &fos_frame_mm::BootPages,
+    seal: Option<&fos_boot::boot_info::BootSeal>,
 ) -> Result<(), &'static str> {
     use core::sync::atomic::Ordering;
     if BSP_HEAP.enabled.swap(true, Ordering::AcqRel) {
         return Err("reason=heap_reentry");
     }
-    #[cfg(target_arch = "aarch64")]
-    let user = Some(user);
-    #[cfg(target_arch = "x86_64")]
-    let user = None;
-    let result = fos_boot::nucleus::run(pages, resume, marker, None, user);
+    let program = fos_boot::nucleus::UserProgram {
+        enter: user,
+        handoff: seal.map(|seal| (seal, images)),
+    };
+    let result = fos_boot::nucleus::run(pages, resume, marker, None, Some(program));
     BSP_HEAP.enabled.store(false, Ordering::Release);
     if !BSP_HEAP.runs.empty() {
         return Err("reason=heap_leak");

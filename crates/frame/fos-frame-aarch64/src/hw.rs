@@ -15,7 +15,7 @@ use crate::features::{ArmFeatures, RawArmIds};
 use crate::markers::{MarkerBuf, format_marker};
 use crate::mmu::{EarlyArmTables, MAIR_VALUE, TCR_VALUE_4K_39BIT};
 use crate::vectors::{ExceptionClass, decode_esr_el1, is_valid_vbar_el1};
-use fos_frame_mm::BootStacks;
+use fos_frame_mm::{BootPages, BootStacks};
 const DEFAULT_PL011_BASE: u64 = 0x0900_0000;
 const PSCI_SYSTEM_OFF: u64 = 0x8400_0008;
 
@@ -41,7 +41,7 @@ struct AlignedPage([u8; 4096]);
 
 static EARLY_TABLES: BootCell<EarlyArmTables> = BootCell::new(EarlyArmTables::empty());
 static STACKS: BootCell<BootStacks> = BootCell::new(BootStacks::EMPTY);
-static BOOT_INFO_PAGE: BootCell<AlignedPage> = BootCell::new(AlignedPage([0; 4096]));
+static HANDOFF: BootCell<BootPages> = BootCell::new(BootPages::EMPTY);
 
 static PL011_BASE: AtomicU64 = AtomicU64::new(DEFAULT_PL011_BASE);
 static GIC_ACTIVE_VER: AtomicU8 = AtomicU8::new(0);
@@ -403,19 +403,17 @@ fn install_el1(cfg: &HandoffConfig<'_>, heap: (u64, u64)) -> Result<(u64, bool),
     }
 
     let guards = BootStacks::guards(STACKS.get());
-    let info_addr = BOOT_INFO_PAGE.get() as u64;
-    let wire = cfg.boot_info_probe.unwrap_or_default();
-    if wire.len() > 512 {
-        return Err("oversize_boot_info_probe");
+    let info_addr = HANDOFF.get() as u64;
+    if !cfg.frames.excludes_boot_span(info_addr, BootPages::BYTES) {
+        return Err("handoff_frame_overlap");
     }
     let stack_before: u64;
 
     // SAFETY: Only the BSP owns the two aligned statics. Initialize the
     // copy under the firmware map. Only a shared borrow survives the switch.
     let (l1_phys, snapshot) = unsafe {
-        let page = &mut (*BOOT_INFO_PAGE.get()).0;
-        page.fill(0);
-        page[..wire.len()].copy_from_slice(wire);
+        let page = &mut *HANDOFF.get();
+        page.install(cfg.boot)?;
         let tables = &mut *EARLY_TABLES.get();
         let l1_phys = &tables.l1 as *const _ as u64;
         let l2_phys = &tables.l2_ram as *const _ as u64;
@@ -429,10 +427,10 @@ fn install_el1(cfg: &HandoffConfig<'_>, heap: (u64, u64)) -> Result<(u64, bool),
         if !tables.maps_vectors(l1_phys, vbar) {
             return Err("vector_mapping_invalid");
         }
-        let user = user_image();
+        let user = user_image(cfg.boot.is_some());
         if !cfg.frames.excludes_boot_span(user.program, 4096)
             || !cfg.frames.excludes_boot_span(user.gateway, 4096)
-            || !cfg.frames.excludes_boot_span(user.stack, 8192)
+            || !cfg.frames.excludes_boot_span(user.stack, 3 * 4096)
         {
             return Err("user_frame_overlap");
         }
@@ -449,7 +447,7 @@ fn install_el1(cfg: &HandoffConfig<'_>, heap: (u64, u64)) -> Result<(u64, bool),
             || !mapped(cfg_addr, cfg_len)
             || !cfg.frames.storage_mapped(mapped)
             || !mapped(cfg.attempt.as_ptr() as u64, cfg.attempt.len() as u64)
-            || (!wire.is_empty() && !mapped(wire.as_ptr() as u64, wire.len() as u64))
+            || cfg.boot.is_some_and(|input| !input.mapped(mapped))
             || !tables.maps_boot_info(l1_phys, info_addr)
         {
             return Err("handoff_mapping_invalid");
@@ -504,8 +502,7 @@ fn install_el1(cfg: &HandoffConfig<'_>, heap: (u64, u64)) -> Result<(u64, bool),
             || stack_before != stack_after
             || retained.text_start != text_start
             || retained.text_end != text_end
-            || retained.boot_info_probe.unwrap_or_default() != &page[..wire.len()]
-            || page[wire.len()..].iter().any(|&byte| byte != 0)
+            || !page.matches(retained.boot)
         {
             return Err("handoff_changed_across_ttbr0");
         }
@@ -537,16 +534,21 @@ fn trigger_brk() {
 }
 
 #[allow(unsafe_code)]
-fn probe_page<const STORE: bool, const WORKER: usize>() -> bool {
+fn probe_page<const STORE: bool>(index: usize) -> bool {
     let fslot = &PF_FIXUP_FAULT_PC as *const AtomicU64 as u64;
     let rslot = &PF_FIXUP_RECOVER_PC as *const AtomicU64 as u64;
     let recovered: u32;
     let target = if STORE {
-        BOOT_INFO_PAGE.get().cast::<u8>()
+        let Some(target) = BootPages::probe_target(HANDOFF.get(), index) else {
+            return false;
+        };
+        target
     } else {
         let ptr = STACKS.get();
-        ptr.cast::<u8>()
-            .with_addr(BootStacks::guards(ptr)[WORKER] as usize)
+        let Some(&guard) = BootStacks::guards(ptr).get(index) else {
+            return false;
+        };
+        ptr.cast::<u8>().with_addr(guard as usize)
     };
     // SAFETY: The BSP owns both BootCells with no outstanding borrows.
     // Even a permitted store targets a live byte. The synchronous handler
@@ -559,7 +561,7 @@ fn probe_page<const STORE: bool, const WORKER: usize>() -> bool {
             "str {fpc}, [{fslot}]",
             "str {rpc}, [{rslot}]",
             "dsb ish",
-            "mov {rec:w}, #0xa5",
+            "mov {rec:w}, {changed:w}",
             "2:",
             ".if {store}",
             "strb {rec:w}, [{addr}]",
@@ -576,12 +578,13 @@ fn probe_page<const STORE: bool, const WORKER: usize>() -> bool {
             fslot = in(reg) fslot,
             rslot = in(reg) rslot,
             addr = in(reg) target,
+            changed = in(reg) u32::from(!before),
             store = const STORE as u8,
             rec = out(reg) recovered,
         );
         PF_FIXUP_FAULT_PC.store(0, Ordering::Release);
         PF_FIXUP_RECOVER_PC.store(0, Ordering::Release);
-        recovered == 1 && (!STORE || (before != 0xa5 && target.read_volatile() == before))
+        recovered == 1 && (!STORE || target.read_volatile() == before)
     }
 }
 
@@ -727,7 +730,7 @@ fn run_gic_and_generic_timer_check(
 
 /// Complete `FRM.03` G0 bare-metal bring-up after UEFI `ExitBootServices`.
 /// Emits strict `LAB.06` ordered `FOS_BOOT:` markers on PL011 and powers off via PSCI.
-pub fn early_bringup(cfg: HandoffConfig<'_>, heap: (u64, u64), enter: KernelEntry) -> ! {
+pub fn early_bringup(cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEntry<'_>) -> ! {
     compiler_fence(Ordering::SeqCst);
 
     // 1. Validate the description before using any address as an MMIO register.
@@ -834,7 +837,7 @@ pub fn early_bringup(cfg: HandoffConfig<'_>, heap: (u64, u64), enter: KernelEntr
         resources.gicd_base,
         resources.gicr_base,
         u8::from(resources.psci_hvc),
-        cfg.boot_info_probe.map_or(0, <[u8]>::len),
+        cfg.boot.map_or(0, |b| b.wire.len()),
     );
     emit_marker("mmu", cfg.attempt, mmu_details.as_str(), true);
 
@@ -853,7 +856,7 @@ pub fn early_bringup(cfg: HandoffConfig<'_>, heap: (u64, u64), enter: KernelEntr
         psci_system_off();
     }
 
-    let pf_recovered = probe_page::<false, 0>();
+    let pf_recovered = probe_page::<false>(0);
     let pf_hits = PF_COUNT.load(Ordering::Acquire);
     let pf_far = PF_LAST_FAR.load(Ordering::Acquire);
     let guard_esr = PF_LAST_ESR.load(Ordering::Acquire);
@@ -868,32 +871,31 @@ pub fn early_bringup(cfg: HandoffConfig<'_>, heap: (u64, u64), enter: KernelEntr
         psci_system_off();
     }
 
-    let info = BOOT_INFO_PAGE.get() as u64;
-    if !cfg.frames.excludes_boot_page(info) || !probe_page::<true, 0>() {
-        emit_marker("trap", cfg.attempt, "reason=boot_info_unprotected", false);
-        psci_system_off();
+    for index in 0..BootPages::COUNT {
+        let addr = HANDOFF.get() as u64 + index as u64 * fos_frame_mm::PAGE;
+        if !probe_page::<true>(index)
+            || PF_COUNT.load(Ordering::Acquire) != index + 2
+            || !crate::vectors::boot_info_write_fault(
+                addr,
+                PF_LAST_FAR.load(Ordering::Acquire),
+                PF_LAST_ESR.load(Ordering::Acquire),
+            )
+        {
+            emit_marker(
+                "trap",
+                cfg.attempt,
+                "reason=boot_info_fault_mismatch",
+                false,
+            );
+            psci_system_off();
+        }
     }
-    let info_esr = PF_LAST_ESR.load(Ordering::Acquire);
-    if PF_COUNT.load(Ordering::Acquire) != 2
-        || !crate::vectors::boot_info_write_fault(
-            info,
-            PF_LAST_FAR.load(Ordering::Acquire),
-            info_esr,
-        )
-    {
-        emit_marker(
-            "trap",
-            cfg.attempt,
-            "reason=boot_info_fault_mismatch",
-            false,
-        );
-        psci_system_off();
-    }
-    let info_dfsc = info_esr & 0x3f;
+    let info_dfsc = PF_LAST_ESR.load(Ordering::Acquire) & 0x3f;
+    let protected = PF_COUNT.load(Ordering::Acquire).saturating_sub(pf_hits);
     let mut trap_details = MarkerBuf::new();
     let _ = write!(
         trap_details,
-        "vectors_mapped=1 brk_ec=0x3c brk_count={bp_hits} abort_ec=0x25 abort_count={pf_hits} dfsc={pf_dfsc} far_matched=1 info_write_fault=1 info_dfsc={info_dfsc} info_unchanged=1",
+        "vectors_mapped=1 brk_ec=0x3c brk_count={bp_hits} abort_ec=0x25 abort_count={pf_hits} dfsc={pf_dfsc} far_matched=1 info_write_fault=1 info_dfsc={info_dfsc} info_unchanged=1 protected={protected}",
     );
     emit_marker("trap", cfg.attempt, trap_details.as_str(), true);
 
@@ -920,7 +922,7 @@ pub fn early_bringup(cfg: HandoffConfig<'_>, heap: (u64, u64), enter: KernelEntr
     let result = cfg
         .frames
         .check_bootstrap(&mut ready)
-        .and_then(|()| run_workers(cfg.frames.available(), enter, &mut ready));
+        .and_then(|()| run_workers(&cfg, enter, &mut ready));
     match result {
         Ok(()) => emit_marker("ready", cfg.attempt, ready.as_str(), true),
         Err(reason) => emit_marker("ready", cfg.attempt, reason, false),
@@ -928,18 +930,23 @@ pub fn early_bringup(cfg: HandoffConfig<'_>, heap: (u64, u64), enter: KernelEntr
     psci_system_off();
 }
 
-pub type KernelEntry = fn(
+pub type BspEntry<'a> = &'a mut dyn FnMut(
     usize,
     &mut dyn FnMut(usize) -> Result<u64, &'static str>,
     &mut dyn core::fmt::Write,
-    &mut crate::vectors::UserEntry<'_>,
+    &mut fos_frame_api::trap::UserEntry<'_>,
+    &BootPages,
 ) -> Result<(), &'static str>;
 
 #[allow(unsafe_code)]
-fn run_workers(pages: usize, enter: KernelEntry, out: &mut MarkerBuf) -> Result<(), &'static str> {
-    // Validate the second guard independently of the first trap and BootInfo store.
-    if !probe_page::<false, 1>()
-        || PF_COUNT.load(Ordering::Acquire) != 3
+fn run_workers(
+    cfg: &HandoffConfig<'_>,
+    enter: BspEntry<'_>,
+    out: &mut MarkerBuf,
+) -> Result<(), &'static str> {
+    // The first guard and all protected stores ran in the trap stage.
+    if !probe_page::<false>(1)
+        || PF_COUNT.load(Ordering::Acquire) != BootPages::COUNT + 2
         || PF_LAST_FAR.load(Ordering::Acquire) != BootStacks::guards(STACKS.get())[1]
         || PF_LAST_ESR.load(Ordering::Acquire) & 0x7ff != 7
     {
@@ -947,7 +954,7 @@ fn run_workers(pages: usize, enter: KernelEntry, out: &mut MarkerBuf) -> Result<
     }
     let mut saved = [None; 2];
     enter(
-        pages,
+        cfg.frames.available(),
         &mut |id| {
             let context = saved.get_mut(id).ok_or("reason=worker_id")?;
             let top = BootStacks::top(STACKS.get(), id).ok_or("reason=worker_id")?;
@@ -1014,7 +1021,10 @@ fn run_workers(pages: usize, enter: KernelEntry, out: &mut MarkerBuf) -> Result<
             Ok(ordinal)
         },
         out,
-        &mut enter_user,
+        &mut |step| enter_user(step, cfg.boot.is_some()),
+        // SAFETY: The BSP finished every store probe. The reserved pages
+        // remain supervisor RO+PXN+UXN under this root for the entire call.
+        unsafe { &*HANDOFF.get() },
     )?;
     let irqs = TIMER_IRQ_COUNT.load(Ordering::Acquire);
     if irqs != 5 {
@@ -1023,10 +1033,10 @@ fn run_workers(pages: usize, enter: KernelEntry, out: &mut MarkerBuf) -> Result<
     write!(out, " ticks={} guards=2", irqs - 1).map_err(|_| "reason=worker_marker")
 }
 
-// The lower page is the descending stack. The upper page is the immutable
-// bootstrap control page with CPU 0 in its first word. Neither is a free frame.
-static USER_DATA: BootCell<[AlignedPage; 2]> =
-    BootCell::new([AlignedPage([0; 4096]), AlignedPage([0; 4096])]);
+// Reserve stack, immutable control page and a virtual file window. The last
+// backing frame stays reserved even when the window aliases the bootfs body.
+// Access the window only by virtual address after the root switch.
+static USER_DATA: BootCell<[AlignedPage; 3]> = BootCell::new([const { AlignedPage([0; 4096]) }; 3]);
 
 #[allow(unsafe_code)]
 unsafe extern "C" {
@@ -1034,19 +1044,24 @@ unsafe extern "C" {
     static fos_el0_gateway: u8;
 }
 
-fn user_image() -> crate::vectors::UserImage {
+fn user_image(boot_file: bool) -> crate::vectors::UserImage {
     crate::vectors::UserImage {
+        boot_file,
         program: &raw const fos_el0_program as u64,
         gateway: &raw const fos_el0_gateway as u64,
         stack: USER_DATA.get() as u64,
-        info: BOOT_INFO_PAGE.get() as u64,
+        info: HANDOFF.get() as u64,
     }
 }
 
 #[allow(unsafe_code)]
-fn enter_user(step: crate::vectors::UserStep) -> Result<(), &'static str> {
-    use crate::vectors::{UserStep, UserTrap};
-    let image = user_image();
+fn enter_user(
+    step: fos_frame_api::trap::UserStep,
+    boot_file: bool,
+) -> Result<fos_frame_api::trap::UserStop, &'static str> {
+    use crate::vectors::UserTrap;
+    use fos_frame_api::trap::{AddrWidth, Arm64UserContext, UserReturnPlan, UserStep};
+    let image = user_image(boot_file);
     let root = EARLY_TABLES.get() as u64;
     let active: u64;
     let mut trap;
@@ -1059,12 +1074,45 @@ fn enter_user(step: crate::vectors::UserStep) -> Result<(), &'static str> {
         if active != root || !(*EARLY_TABLES.get()).maps_user_image(root, image) {
             return Err("reason=user_root");
         }
+        if !step.has_valid_grant() {
+            return Err("reason=el0_handle");
+        }
         let top = image.stack + 4096;
         let (pc, sp, value) = match step {
             UserStep::Isolation => (image.program, top, image.info),
-            UserStep::Start => (image.program + 8, top, top),
-            UserStep::Return => (image.gateway + 4, top - 16, 0),
+            UserStep::BootFile if !boot_file => return Err("reason=el0_file"),
+            UserStep::BootFile => (
+                image.program + fos_frame_api::trap::FILE_ENTRY,
+                top,
+                top + 4096,
+            ),
+            UserStep::Start { handle } => (image.program + 8, top, handle),
+            UserStep::AfterYield { .. } => (
+                image.gateway + fos_frame_api::trap::THREAD_YIELD_OFFSET + 4,
+                top - 16,
+                0,
+            ),
+            UserStep::AfterClose { .. } => (
+                image.gateway + fos_frame_api::trap::HANDLE_CLOSE_OFFSET + 4,
+                top - 16,
+                0,
+            ),
+            UserStep::AfterBadHandle => (
+                image.gateway + fos_frame_api::trap::HANDLE_CLOSE_OFFSET + 4,
+                top - 32,
+                fos_frame_api::trap::BAD_HANDLE_RESULT,
+            ),
         };
+        let context = Arm64UserContext {
+            elr_el1: pc,
+            sp_el0: sp,
+            spsr_el1: 0,
+            tpidr_el0: 0,
+            x: [0; 31],
+        };
+        if context.validate(AddrWidth::Bits48) != Ok(UserReturnPlan::Eret) {
+            return Err("reason=el0_context");
+        }
         trap = UserTrap {
             pc,
             sp,
@@ -1083,11 +1131,23 @@ fn enter_user(step: crate::vectors::UserStep) -> Result<(), &'static str> {
     if !image.accepts(step, trap) {
         return Err(match step {
             UserStep::Isolation => "reason=el0_isolation",
-            UserStep::Start => "reason=el0_yield",
-            UserStep::Return => "reason=el0_exit",
+            UserStep::BootFile => "reason=el0_file",
+            UserStep::Start { .. } => "reason=el0_yield",
+            UserStep::AfterYield { .. } => "reason=el0_close",
+            UserStep::AfterClose { .. } => "reason=el0_retry",
+            UserStep::AfterBadHandle => "reason=el0_exit",
         });
     }
-    Ok(())
+    Ok(fos_frame_api::trap::UserStop {
+        root: active,
+        gateway: image.gateway,
+        handle: step.handle_operand(trap.value),
+        instruction: if matches!(step, UserStep::Isolation | UserStep::BootFile) {
+            trap.pc
+        } else {
+            trap.pc - 4 // UserImage::accepts checked the SVC site.
+        },
+    })
 }
 
 // SAFETY: Only the lower A64 synchronous vector uses this frame. SP_EL1 is
@@ -1148,26 +1208,76 @@ mod user_stubs {
         "fos_el0_program:",
         "ldr x0, [x0]", // isolated read of the privileged handoff must abort
         "brk #1",
-        "ldr x0, [x0]", // program entry reads CPU number from control page
-        "cbnz x0, 2f",
+        "ldr x1, [sp]", // initial SP is the control-page base
+        "cbnz x1, 2f",
+        "mov x1, x0", // initial mailbox handle
         "mov x0, #42",
-        "str x0, [sp, #-16]!",
-        "b fos_el0_gateway",
+        "stp x0, x1, [sp, #-16]!",
+        "b fos_el0_yield",
         "fos_el0_continuation:",
         "cbnz x0, 2f",
-        "ldr x1, [sp], #16",
+        "ldp x1, x0, [sp]",
         "cmp x1, #42",
-        "b.eq fos_el0_exit",
+        "b.ne 2f",
+        "b fos_el0_close",
+        "fos_el0_close_continuation:",
+        "cbnz x0, 4f",
+        "ldp x1, x0, [sp]",
+        "cmp x1, #42", // success is legal on the first close only
+        "b.ne 2f",
+        "mov x1, #43",
+        "str x1, [sp, #-16]!",
+        "b fos_el0_close",
+        "4:",
+        "mov x1, #16",
+        "movk x1, #1, lsl #32",
+        "cmp x0, x1",
+        "b.ne 2f",
+        "ldr x1, [sp]",
+        "cmp x1, #43",
+        "b.ne 2f",
+        "add sp, sp, #32",
+        "mov x0, xzr",
+        "b fos_el0_exit",
         "2:",
         "brk #2",
+        // Read every file byte before trying the forbidden store.
+        ".balign 256, 0",
+        "adr x1, 7f",
+        "mov x2, #0",
+        "5:",
+        "ldrb w3, [x0, x2]",
+        "ldrb w4, [x1, x2]",
+        "cmp w3, w4",
+        "b.ne 2b",
+        "add x2, x2, #1",
+        "cmp x2, #28",
+        "b.ne 5b",
+        "b 6f",
+        ".balign 64, 0",
+        "6:",
+        "strb wzr, [x0]",
+        "brk #3",
+        "7:",
+        ".ascii \"NAME=FrankenOS\\nID=frankenos\\n\"",
         ".balign 4096, 0",
         ".global fos_el0_gateway",
         "fos_el0_gateway:",
-        "svc #0", // thread_yield
-        "b fos_el0_continuation",
+        ".space {close_offset}, 0",
+        "fos_el0_close:",
+        "svc #0",
+        "b fos_el0_close_continuation",
+        ".space {exit_gap}, 0",
         "fos_el0_exit:",
         "svc #0", // thread_exit
         "brk #3",
+        ".space {padding}, 0",
+        "fos_el0_yield:",
+        "svc #0", // thread_yield
+        "b fos_el0_continuation",
         ".balign 4096, 0",
+        close_offset = const fos_frame_api::trap::HANDLE_CLOSE_OFFSET,
+        exit_gap = const fos_frame_api::trap::THREAD_EXIT_OFFSET - fos_frame_api::trap::HANDLE_CLOSE_OFFSET - 8,
+        padding = const fos_frame_api::trap::THREAD_YIELD_OFFSET - fos_frame_api::trap::THREAD_EXIT_OFFSET - 8,
     );
 }

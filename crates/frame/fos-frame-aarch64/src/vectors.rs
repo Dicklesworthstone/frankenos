@@ -5,16 +5,7 @@ pub const EC_SVC64: u8 = 0x15;
 pub const EC_DATA_ABORT_SAME_EL: u8 = 0x25;
 pub const EC_BRK64: u8 = 0x3C;
 
-/// The bootstrap image is immutable for the lifetime of this address space.
-/// Only these entry and continuation points can be installed in ELR_EL1.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UserStep {
-    Isolation,
-    Start,
-    Return,
-}
-
-pub type UserEntry<'a> = dyn FnMut(UserStep) -> Result<(), &'static str> + 'a;
+use fos_frame_api::trap::UserStep;
 
 #[derive(Clone, Copy, Debug)]
 pub struct UserImage {
@@ -22,6 +13,7 @@ pub struct UserImage {
     pub gateway: u64,
     pub stack: u64,
     pub info: u64,
+    pub boot_file: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -36,18 +28,13 @@ pub struct UserTrap {
 
 impl UserImage {
     pub fn valid(self) -> bool {
-        let pages = [
+        fos_frame_mm::BootPages::valid_user_layout(
+            0x4000_0000..0x8000_0000,
+            self.info,
             self.program,
             self.gateway,
             self.stack,
-            self.stack.saturating_add(4096),
-            self.info,
-        ];
-        pages.iter().enumerate().all(|(i, a)| {
-            (0x4000_0000..0x8000_0000).contains(a)
-                && a.is_multiple_of(4096)
-                && !pages[..i].contains(a)
-        })
+        )
     }
 
     /// ELR points at the faulting load for an abort but past the SVC for a call.
@@ -64,18 +51,26 @@ impl UserImage {
                 && trap.value == self.info
                 && trap.syndrome == 0x9200_000f; // lower EL, IL=1, read, permission L3
         }
+        if step == UserStep::BootFile {
+            return self.boot_file
+                && trap.pc == self.program + fos_frame_api::trap::FILE_STORE
+                && trap.sp == top
+                && trap.far == top + 4096
+                && trap.value == trap.far
+                && trap.syndrome == 0x9200_004f; // lower EL, write, permission L3
+        }
         if trap.syndrome != 0x5600_0000 {
             // A64 SVC #0, IL=1
             return false;
         }
-        let site = trap.pc.checked_sub(4);
-        match step {
-            UserStep::Start => {
-                site == Some(self.gateway) && trap.sp == top - 16 && trap.value == 42
-            }
-            UserStep::Return => site == Some(self.gateway + 8) && trap.sp == top && trap.value == 0,
-            UserStep::Isolation => false,
+        if !trap
+            .pc
+            .checked_sub(4)
+            .is_some_and(|site| step.accepts_site(self.gateway, site))
+        {
+            return false;
         }
+        step.accepts_operands(top, trap.sp, trap.value)
     }
 }
 

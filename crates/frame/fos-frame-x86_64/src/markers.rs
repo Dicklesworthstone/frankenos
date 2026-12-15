@@ -3,16 +3,20 @@
 
 use core::fmt::{self, Write};
 
+// The complete ready record includes a 64-byte attempt ID, two six-digit
+// frame counts, worker accounting and the user-mode round trip.
+const LINE_CAPACITY: usize = 384;
+
 /// Fixed-capacity stack buffer for formatting single `FOS_BOOT:` lines with zero heap allocation.
 pub struct MarkerBuf {
-    buf: [u8; 256],
+    buf: [u8; LINE_CAPACITY],
     len: usize,
 }
 
 impl MarkerBuf {
     pub const fn new() -> Self {
         Self {
-            buf: [0; 256],
+            buf: [0; LINE_CAPACITY],
             len: 0,
         }
     }

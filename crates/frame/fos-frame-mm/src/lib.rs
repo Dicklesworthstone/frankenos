@@ -6,8 +6,113 @@
 use core::cell::Cell;
 
 pub const PAGE: u64 = 4096;
+pub const HEAP_PAGES: usize = 64;
+pub const HEAP_BYTES: usize = HEAP_PAGES * PAGE as usize;
 pub const WINDOW: u64 = 512 << 20;
 const WORDS: usize = (WINDOW / PAGE / 64) as usize;
+
+/// Loader-owned input. Frame never maps any address supplied in the wire data.
+#[derive(Clone, Copy)]
+pub struct BootInput<'a> {
+    pub wire: &'a [u8],
+    pub kernel: &'a [u8; PAGE as usize],
+    pub archive: &'a [u8; 2 * PAGE as usize],
+}
+
+impl BootInput<'_> {
+    fn valid_length(self) -> bool {
+        (1..=512).contains(&self.wire.len())
+    }
+
+    /// Validate every buffer that will be compared across the root switch.
+    pub fn mapped(self, mapped: impl Fn(u64, u64) -> bool) -> bool {
+        [self.wire, &self.kernel[..], &self.archive[..]]
+            .iter()
+            .all(|bytes| mapped(bytes.as_ptr() as u64, bytes.len() as u64))
+    }
+}
+
+/// One contiguous, page-aligned reservation in the EFI image. Even the
+/// staged ELF is data here. Only the linked program can execute.
+#[repr(C, align(4096))]
+pub struct BootPages {
+    info: [u8; PAGE as usize],
+    pub kernel: [u8; PAGE as usize],
+    pub archive: [u8; 2 * PAGE as usize],
+}
+
+impl BootPages {
+    pub const EMPTY: Self = Self {
+        info: [0; PAGE as usize],
+        kernel: [0; PAGE as usize],
+        archive: [0; 2 * PAGE as usize],
+    };
+    pub const COUNT: usize = 4;
+    pub const BYTES: u64 = Self::COUNT as u64 * PAGE;
+    /// Only the second archive page may back the read-only user file.
+    pub const FILE_OFFSET: u64 = core::mem::offset_of!(Self, archive) as u64 + PAGE;
+
+    /// Check the entire supervisor reservation before planning a user entry,
+    /// including the stack, adjacent control page and reserved file window.
+    pub fn valid_user_layout(
+        ram: core::ops::Range<u64>,
+        info: u64,
+        program: u64,
+        gateway: u64,
+        stack: u64,
+    ) -> bool {
+        let (Some(end), Some(file)) = (info.checked_add(Self::BYTES), stack.checked_add(2 * PAGE))
+        else {
+            return false;
+        };
+        let user = [program, gateway, stack, stack + PAGE, file];
+        ram.end.is_multiple_of(PAGE)
+            && info.is_multiple_of(PAGE)
+            && info >= ram.start
+            && end <= ram.end
+            && user.iter().enumerate().all(|(i, addr)| {
+                addr.is_multiple_of(PAGE)
+                    && ram.contains(addr)
+                    && !(info..end).contains(addr)
+                    && !user[..i].contains(addr)
+            })
+    }
+
+    /// No reference into the reservation may be live during the fault probes.
+    pub fn probe_target(base: *mut Self, index: usize) -> Option<*mut u8> {
+        (index < Self::COUNT).then(|| base.cast::<u8>().wrapping_add(index * PAGE as usize))
+    }
+
+    pub fn install(&mut self, input: Option<BootInput<'_>>) -> Result<(), &'static str> {
+        if let Some(source) = input {
+            if !source.valid_length() {
+                return Err("invalid_boot_info_length");
+            }
+            self.info.fill(0);
+            self.info[..source.wire.len()].copy_from_slice(source.wire);
+            self.kernel.copy_from_slice(source.kernel);
+            self.archive.copy_from_slice(source.archive);
+        } else {
+            self.info.fill(0);
+            self.kernel.fill(0);
+            self.archive.fill(0);
+        }
+        Ok(())
+    }
+
+    pub fn matches(&self, input: Option<BootInput<'_>>) -> bool {
+        let wire = input.map_or(&[][..], |b| b.wire);
+        input.is_none_or(BootInput::valid_length)
+            && self.info.starts_with(wire)
+            && self.info[wire.len()..].iter().all(|&b| b == 0)
+            && match input {
+                Some(b) => self.kernel == *b.kernel && self.archive == *b.archive,
+                None => self.kernel.iter().chain(&self.archive).all(|&b| b == 0),
+            }
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<BootPages>() as u64 == BootPages::BYTES);
 
 /// Reserved backing for the first two downward-growing kernel stacks.
 /// Address calculations must not borrow the backing after its guards vanish.
@@ -56,6 +161,8 @@ pub struct BootFrames {
     first: Cell<usize>,
     available: Cell<usize>,
     total: usize,
+    heap_start: Cell<Option<usize>>,
+    audited: bool,
 }
 
 /// An untyped page. Only its issuing pool can receive it back.
@@ -92,6 +199,8 @@ impl BootFrames {
             first: Cell::new(0),
             available: Cell::new(0),
             total: 0,
+            heap_start: Cell::new(None),
+            audited: false,
         };
         for range in ranges {
             if range.is_empty()
@@ -156,6 +265,70 @@ impl BootFrames {
         )
     }
 
+    /// Walk the proposed identity map before the CPU sets accessed/dirty bits.
+    /// Only remember the location. The full free set still participates in
+    /// both exhaustive passes under the new root.
+    pub fn prepare_heap(&self, mapped: impl Fn(u64, u64) -> bool) -> bool {
+        self.heap_start.set(None);
+        if self.available() != self.total || self.audited || !self.storage_mapped(&mapped) {
+            return false;
+        }
+        let mut run = 0;
+        for i in 0..WORDS * 64 {
+            if self.free[i / 64].get() & (1 << (i % 64)) == 0 || (i == 0 && self.base == 0) {
+                run = 0;
+                continue;
+            }
+            run += 1;
+            if run == HEAP_PAGES {
+                let start = i + 1 - HEAP_PAGES;
+                if !mapped(self.base + start as u64 * PAGE, HEAP_BYTES as u64) {
+                    return false;
+                }
+                self.heap_start.set(Some(start));
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Loan the checked window once, after the live census. A failed drain
+    /// leaves its bits clear until shutdown. Never recycle a possibly live run.
+    pub fn with_heap<T>(
+        &self,
+        use_heap: impl FnOnce(u64, usize) -> Result<T, &'static str>,
+    ) -> Result<T, &'static str> {
+        if !self.audited || self.available() != self.total {
+            return Err("reason=heap_busy");
+        }
+        let start = self.heap_start.take().ok_or("reason=heap_unplanned")?;
+        let end = start + HEAP_PAGES;
+        let first = start / 64;
+        let last = (end - 1) / 64;
+        let before = [self.free[first].get(), self.free[last].get()];
+        if (start..end).any(|i| self.free[i / 64].get() & (1 << (i % 64)) == 0) {
+            return Err("reason=heap_not_free");
+        }
+        for i in start..end {
+            let word = &self.free[i / 64];
+            word.set(word.get() & !(1 << (i % 64)));
+        }
+        self.available.set(self.total - HEAP_PAGES);
+        let result = use_heap(self.base + start as u64 * PAGE, self.available())?;
+        if self.available() != self.total - HEAP_PAGES {
+            return Err("reason=heap_frame_leak");
+        }
+        for i in start..end {
+            self.release(i);
+        }
+        if self.available() != self.total
+            || [self.free[first].get(), self.free[last].get()] != before
+        {
+            return Err("reason=heap_frame_restore");
+        }
+        Ok(result)
+    }
+
     /// Exercise the live allocator after the root switch. No addresses leave
     /// Frame on the public console.
     pub fn check_bootstrap(&mut self, out: &mut impl core::fmt::Write) -> Result<(), &'static str> {
@@ -202,6 +375,7 @@ impl BootFrames {
     /// instead of requiring one heap-allocated token per page. Taking &mut
     /// prevents any caller from retaining live frames across this census.
     pub fn census_twice(&mut self) -> Result<usize, &'static str> {
+        self.audited = false;
         if self.available() != self.total {
             return Err("outstanding_boot_frame");
         }
@@ -241,6 +415,7 @@ impl BootFrames {
                 return Err("boot_frame_leak");
             }
         }
+        self.audited = true;
         Ok(self.total)
     }
 }
@@ -253,6 +428,13 @@ mod tests {
     fn holes_exhaustion_and_reuse() {
         let mut pool =
             BootFrames::from_ranges(PAGE, [PAGE..3 * PAGE, WINDOW..WINDOW + PAGE]).unwrap();
+        assert!(pool.excludes_boot_span(3 * PAGE, BootPages::BYTES));
+        for offset in 0..4 {
+            let free = (8 + offset) * PAGE;
+            let overlap =
+                BootFrames::from_ranges(PAGE, [PAGE..2 * PAGE, free..free + PAGE]).unwrap();
+            assert!(!overlap.excludes_boot_span(8 * PAGE, BootPages::BYTES));
+        }
         assert_eq!(pool.census_twice(), Ok(3));
         assert!(pool.excludes_boot_page(3 * PAGE));
         assert!(!pool.excludes_boot_page(3 * PAGE + 1));
@@ -297,6 +479,24 @@ mod tests {
 
     #[test]
     fn refuses_bad_ranges_and_detects_lost_page() {
+        let layout = |info, stack| BootPages::valid_user_layout(0..9 * PAGE, info, 0, PAGE, stack);
+        assert!(layout(5 * PAGE, 2 * PAGE));
+        assert!(!layout(4 * PAGE, 2 * PAGE));
+        assert!(!layout(6 * PAGE, 2 * PAGE));
+        assert!(!layout(2 * PAGE, 7 * PAGE));
+        assert!(!layout(4 * PAGE, 3 * PAGE));
+        assert!(!layout(u64::MAX - PAGE + 1, 2 * PAGE));
+        assert!(!layout(4 * PAGE, u64::MAX - PAGE + 1));
+        let mut pages = BootPages::EMPTY;
+        for len in [0, 513, 4097] {
+            let input = Some(BootInput {
+                wire: &[0; 4097][..len],
+                kernel: &[0; PAGE as usize],
+                archive: &[0; 2 * PAGE as usize],
+            });
+            assert!(pages.install(input).is_err());
+            assert!(!pages.matches(input));
+        }
         assert!(BootFrames::from_ranges(0, [0..PAGE, 0..PAGE]).is_err());
         assert!(BootFrames::from_ranges(0, [1..PAGE, PAGE..2 * PAGE]).is_err());
         assert!(BootFrames::from_ranges(u64::MAX, []).is_err());

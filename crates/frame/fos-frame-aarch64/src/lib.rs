@@ -27,7 +27,7 @@ pub struct HandoffConfig<'a> {
     pub frames: &'a mut fos_frame_mm::BootFrames,
     pub attempt: &'a str,
     /// Authenticated fixture bytes only. Never follow the physical addresses inside.
-    pub boot_info_probe: Option<&'a [u8]>,
+    pub boot: Option<fos_frame_mm::BootInput<'a>>,
     pub requested_granule: u32,
     pub probe_unmapped_vectors: bool,
     pub firmware_seed: Option<[u8; 32]>,

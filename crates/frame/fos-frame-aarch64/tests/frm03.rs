@@ -13,7 +13,7 @@ use fos_frame_aarch64::features::{
 use fos_frame_aarch64::markers::format_marker;
 use fos_frame_aarch64::mmu::{
     DESC_AP_RO_EL1, DESC_AP_RW_EL1, DESC_AP_USER, DESC_PXN, DESC_UXN, DESC_VALID, EarlyArmTables,
-    MmuError, PAGE_SIZE_1G, TCR_VALUE_4K_39BIT, make_el1_page_4k, validate_el1_leaf,
+    MmuError, PAGE_SIZE_1G, PAGE_SIZE_4K, TCR_VALUE_4K_39BIT, make_el1_page_4k, validate_el1_leaf,
 };
 use fos_frame_aarch64::vectors::{
     ArmFaultFixup, EC_BRK64, EC_DATA_ABORT_SAME_EL, ExceptionClass, decode_esr_el1,
@@ -494,8 +494,40 @@ fn el0_image_rejects_aliases_and_permission_drift() {
         program: 0x441f_f000,
         gateway: 0x4420_0000,
         stack: 0x4420_1000,
-        info: 0x4420_3000,
+        info: 0x4420_8000,
+        boot_file: true,
     };
+    assert!(
+        !UserImage {
+            info: 0x7fff_f000,
+            ..image
+        }
+        .valid()
+    );
+    for index in 0..4 {
+        let alias = image.info + index * 4096;
+        assert!(
+            !UserImage {
+                stack: alias,
+                ..image
+            }
+            .valid()
+        );
+        assert!(
+            !UserImage {
+                gateway: alias,
+                ..image
+            }
+            .valid()
+        );
+        assert!(
+            !UserImage {
+                program: alias,
+                ..image
+            }
+            .valid()
+        );
+    }
     let mut tables = EarlyArmTables::empty();
     tables
         .build_virt_early(
@@ -518,6 +550,14 @@ fn el0_image_rejects_aliases_and_permission_drift() {
             ..image
         },
         UserImage {
+            stack: image.info - 8192,
+            ..image
+        },
+        UserImage {
+            stack: image.info + 4096,
+            ..image
+        },
+        UserImage {
             program: image.stack + 4096,
             ..image
         },
@@ -533,12 +573,39 @@ fn el0_image_rejects_aliases_and_permission_drift() {
         assert!(tables.install_user_image(root, bad).is_err());
         assert!(tables.maps_vectors(root, image.program));
     }
+    let bare = UserImage {
+        boot_file: false,
+        ..image
+    };
+    let mut empty = EarlyArmTables {
+        l1: tables.l1,
+        l2_ram: tables.l2_ram,
+        l3_a: tables.l3_a,
+        l3_b: tables.l3_b,
+    };
+    empty.install_user_image(root, bare).unwrap();
+    assert_eq!(empty.l3_a.entries[3], 0);
+    assert!(empty.maps_user_image(root, bare));
+    assert!(!empty.maps_user_image(root, image));
     tables.install_user_image(root, image).unwrap();
+    assert!(!tables.maps_user_image(root, bare));
+    assert_eq!(tables.l3_a.entries[3] & ADDR_MASK_4K, image.info + 3 * 4096);
+    assert!(!tables.maps_boot_data(root, image.stack + 8192, 1));
     assert!(tables.maps_user_image(root, image));
     assert!(!tables.maps_vectors(root, image.program));
     assert!(!tables.maps_boot_data(root, image.stack, 1));
     assert_eq!(tables.l3_a.entries[4], 0);
-    for (slot, ro, nx) in [(0, true, false), (1, false, true), (2, true, true)] {
+    for slot in 8..12 {
+        tables.l3_a.entries[slot] ^= DESC_AP_USER;
+        assert!(!tables.maps_user_image(root, image));
+        tables.l3_a.entries[slot] ^= DESC_AP_USER;
+    }
+    for (slot, ro, nx) in [
+        (0, true, false),
+        (1, false, true),
+        (2, true, true),
+        (3, true, true),
+    ] {
         let leaf = tables.l3_a.entries[slot];
         assert_eq!(leaf & DESC_AP_RO_EL1 != 0, ro);
         assert_eq!(leaf & DESC_UXN != 0, nx);
@@ -589,7 +656,7 @@ fn fos_hoi_mmu_wx_esr_decoding_entropy_and_markers() {
     let text_end = 0x4420_4000;
     let guard = 0x4420_5000;
     let rw_pg = 0x4420_6000;
-    let info = 0x4420_8000;
+    let info = 0x4421_0000;
     tables
         .build_virt_early(
             0x4100_1000,
@@ -616,7 +683,23 @@ fn fos_hoi_mmu_wx_esr_decoding_entropy_and_markers() {
     assert_eq!(tables.l3_a.entries[10], 0);
     assert!(tables.maps_boot_data(root, 0x4420_b000, 4 * 4096));
     assert!(tables.maps_boot_data(root, info - 1, 1));
-    assert!(tables.maps_boot_data(root, info + 4096, 1));
+    for i in 0..4 {
+        let addr = info + i * PAGE_SIZE_4K;
+        assert!(!tables.maps_boot_data(root, addr, 1));
+        let slot = ((addr >> 12) & 511) as usize;
+        for bit in [
+            DESC_AP_RO_EL1,
+            DESC_AP_USER,
+            DESC_PXN,
+            DESC_UXN,
+            PAGE_SIZE_4K,
+        ] {
+            tables.l3_a.entries[slot] ^= bit;
+            assert!(!tables.maps_boot_info(root, info));
+            tables.l3_a.entries[slot] ^= bit;
+        }
+    }
+    assert!(tables.maps_boot_data(root, info + 4 * PAGE_SIZE_4K, 1));
     assert!(tables.maps_boot_data(root, 0x441f_ffff, 2));
     for (addr, len) in [
         (info - 1, 2),
@@ -683,7 +766,30 @@ fn fos_hoi_mmu_wx_esr_decoding_entropy_and_markers() {
     assert!(tables.maps_boot_info(root, 0x4420_6000));
     tables.l2_ram.entries[0x20] = 0;
     assert!(!tables.maps_vectors(root, 0x441F_F800));
-    for bad in [guard, 0x4420_a000, 0x8000_0000, u64::MAX, text_start] {
+    tables
+        .build_virt_early(
+            root + 4096,
+            root + 8192,
+            root + 12288,
+            text_start,
+            text_end,
+            [guard, 0x4420_a000],
+            0x443f_e000,
+        )
+        .unwrap();
+    assert!(tables.maps_boot_info(root, 0x443f_e000));
+    assert!(tables.maps_boot_data(root, 0x4440_2000, 1));
+    for bad in [
+        guard,
+        0x4420_a000,
+        0x4420_7000,
+        0x441f_f000,
+        0x7fff_f000,
+        0x8000_0000,
+        u64::MAX,
+        u64::MAX - 4095,
+        text_start,
+    ] {
         assert!(
             tables
                 .build_virt_early(
@@ -789,4 +895,16 @@ fn fos_hoi_mmu_wx_esr_decoding_entropy_and_markers() {
         format!("FOS_BOOT:mmu arch=aarch64 attempt={attempt} {mmu} ok\n")
     );
     assert!(format_marker("mmu", &attempt, &mmu.repeat(2), true).is_err());
+    let ready = concat!(
+        "granule=4096 status=brought_up frames=100000 restored=100000 passes=2 ",
+        "elf=1 bootfs=1 file=1 root=1 workers=2 turns=4 resumes=2 idle=1 ",
+        "user=1 isolated=1 calls=4 closed=1 stale=1 returned=1 exited=1 retired=1 ",
+        "heap=64 slab=1 reclaimed=64 ticks=4 guards=2"
+    );
+    assert_eq!(
+        format_marker("ready", &attempt, ready, true)
+            .unwrap()
+            .as_str(),
+        format!("FOS_BOOT:ready arch=aarch64 attempt={attempt} {ready} ok\n")
+    );
 }

@@ -3,15 +3,17 @@
 
 use core::fmt::{self, Write};
 
+const LINE_CAPACITY: usize = 384;
+
 pub struct MarkerBuf {
-    buf: [u8; 320],
+    buf: [u8; LINE_CAPACITY],
     len: usize,
 }
 
 impl MarkerBuf {
     pub const fn new() -> Self {
         Self {
-            buf: [0; 320],
+            buf: [0; LINE_CAPACITY],
             len: 0,
         }
     }

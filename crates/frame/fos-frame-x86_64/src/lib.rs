@@ -17,6 +17,7 @@ pub mod entropy;
 pub mod idt;
 pub mod markers;
 pub mod paging;
+pub mod user;
 
 #[cfg(all(target_arch = "x86_64", target_os = "uefi"))]
 pub mod hw;
@@ -26,8 +27,8 @@ pub mod hw;
 pub struct HandoffConfig<'a> {
     pub frames: &'a mut fos_frame_mm::BootFrames,
     pub attempt: &'a str,
-    /// Optional FRM.01 wire fixture, carried as opaque bytes for the CR3 probe.
-    pub boot_info_probe: Option<&'a [u8]>,
+    /// Authenticated data, without execution authority.
+    pub boot: Option<fos_frame_mm::BootInput<'a>>,
     /// Optional 32-byte seed collected from UEFI `EFI_RNG_PROTOCOL` before `ExitBootServices`.
     pub firmware_seed: Option<[u8; 32]>,
     /// ACPI RSDP physical address, when supplied by UEFI.

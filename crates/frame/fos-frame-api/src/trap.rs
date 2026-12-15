@@ -69,6 +69,7 @@ pub const fn is_user_canonical(addr: u64, width: AddrWidth) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrapError {
     NonCanonicalAddress(u64),
+    MisalignedUserAddress(u64),
     KernelAddressInUserContext(u64),
     InvalidSelector,
     InvalidFlags(u64),
@@ -136,13 +137,14 @@ impl X86UserContext {
         if !is_canonical_addr(self.gs_base, width) {
             return Err(TrapError::NonCanonicalAddress(self.gs_base));
         }
-        // Selectors must be non-null ring-3 (`RPL == 3`).
-        if self.cs == 0 || self.ss == 0 || (self.cs & 0b11) != 3 || (self.ss & 0b11) != 3 {
+        // The native GDT has exactly one DPL3 code/data pair. RPL alone
+        // would also accept a null index or an unrelated LDT selector.
+        if self.cs != 0x23 || self.ss != 0x1b {
             return Err(TrapError::InvalidSelector);
         }
         // RFLAGS: IF must be 1; IOPL, NT, VM, AC must all be 0 on user return.
-        let forbidden = RFLAGS_IOPL_MASK | RFLAGS_NT | RFLAGS_VM | RFLAGS_AC;
-        if (self.rflags & RFLAGS_IF) == 0 || (self.rflags & forbidden) != 0 {
+        let forbidden = RFLAGS_IOPL_MASK | RFLAGS_NT | RFLAGS_VM | RFLAGS_AC | RFLAGS_TF;
+        if self.rflags & (RFLAGS_IF | 2) != RFLAGS_IF | 2 || self.rflags & forbidden != 0 {
             return Err(TrapError::InvalidFlags(self.rflags));
         }
         if self.modified_by_kernel {
@@ -181,11 +183,17 @@ impl Arm64UserContext {
         if !is_user_canonical(self.elr_el1, width) {
             return Err(TrapError::KernelAddressInUserContext(self.elr_el1));
         }
+        if !self.elr_el1.is_multiple_of(4) {
+            return Err(TrapError::MisalignedUserAddress(self.elr_el1));
+        }
         if !is_canonical_addr(self.sp_el0, width) {
             return Err(TrapError::NonCanonicalAddress(self.sp_el0));
         }
         if !is_user_canonical(self.sp_el0, width) {
             return Err(TrapError::KernelAddressInUserContext(self.sp_el0));
+        }
+        if !self.sp_el0.is_multiple_of(16) {
+            return Err(TrapError::MisalignedUserAddress(self.sp_el0));
         }
         if (self.spsr_el1 & ARM64_SPSR_MODE_MASK) != ARM64_SPSR_EL0T {
             return Err(TrapError::InvalidExceptionLevel(self.spsr_el1));
@@ -265,6 +273,126 @@ pub enum SyscallRoute {
     Native(u16),
     Graft,
     FaultOffGateway,
+}
+
+/// Native ABI v0 slots linked into the bootstrap gateway. The boot crate
+/// checks their offsets and error code against the Nucleus dispatch table.
+pub const HANDLE_CLOSE_ID: u16 = 1;
+pub const HANDLE_CLOSE_OFFSET: u64 = 16 * HANDLE_CLOSE_ID as u64;
+pub const BAD_HANDLE_RESULT: u64 = (1 << 32) | 16;
+pub const THREAD_EXIT_ID: u16 = 9;
+pub const THREAD_YIELD_ID: u16 = 10;
+pub const THREAD_EXIT_OFFSET: u64 = 16 * THREAD_EXIT_ID as u64;
+pub const THREAD_YIELD_OFFSET: u64 = 16 * THREAD_YIELD_ID as u64;
+
+/// Linked entry and fault sites for the read-only bootfs mapping.
+pub const FILE_ENTRY: u64 = 256;
+pub const FILE_STORE: u64 = 320;
+
+/// The linked bootstrap image has one lifetime under a pinned root, with
+/// no remaps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UserStep {
+    Isolation,
+    BootFile,
+    Start { handle: u64 },
+    AfterYield { handle: u64 },
+    AfterClose { handle: u64 },
+    AfterBadHandle,
+}
+
+/// Frame checks the register state and page permissions on each stop.
+/// `instruction` names the actual trapping instruction, not the return PC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UserStop {
+    pub root: u64,
+    pub gateway: u64,
+    pub instruction: u64,
+    /// Actual register operand at handle_close. Zero for other stops.
+    pub handle: u64,
+}
+
+pub type UserEntry<'a> = dyn FnMut(UserStep) -> Result<UserStop, &'static str> + 'a;
+
+impl UserStep {
+    /// Reject a missing bootstrap grant before entering user mode, including
+    /// on either resume. Only Nucleus interprets the slot and generation.
+    pub fn has_valid_grant(self) -> bool {
+        match self {
+            Self::Start { handle } | Self::AfterYield { handle } | Self::AfterClose { handle } => {
+                handle != 0
+            }
+            Self::Isolation | Self::BootFile | Self::AfterBadHandle => true,
+        }
+    }
+
+    /// Both architectures use the same stack layout in the linked program.
+    /// A second close uses a deeper frame so the two returns cannot be swapped.
+    pub fn accepts_operands(self, top: u64, sp: u64, value: u64) -> bool {
+        let Some(depth) = top.checked_sub(sp) else {
+            return false;
+        };
+        if !self.has_valid_grant() {
+            return false;
+        }
+        match self {
+            Self::Start { .. } => depth == 16 && value == 42,
+            Self::AfterYield { handle } => depth == 16 && value == handle,
+            Self::AfterClose { handle } => depth == 32 && value == handle,
+            Self::AfterBadHandle => depth == 0 && value == 0,
+            Self::Isolation | Self::BootFile => false,
+        }
+    }
+
+    pub fn handle_operand(self, value: u64) -> u64 {
+        match self {
+            Self::AfterYield { .. } | Self::AfterClose { .. } => value,
+            _ => 0,
+        }
+    }
+
+    pub fn accepts_site(self, gateway: u64, trap_ip: u64) -> bool {
+        if gateway == 0 || !gateway.is_multiple_of(4096) || gateway >= (1 << 39) {
+            return false;
+        }
+        let mut stubs = [None; MAX_GATEWAY_STUBS];
+        stubs[0] = Some(GatewayStub {
+            stub_id: THREAD_YIELD_ID,
+            trap_ip: gateway + THREAD_YIELD_OFFSET,
+        });
+        stubs[1] = Some(GatewayStub {
+            stub_id: THREAD_EXIT_ID,
+            trap_ip: gateway + THREAD_EXIT_OFFSET,
+        });
+        stubs[2] = Some(GatewayStub {
+            stub_id: HANDLE_CLOSE_ID,
+            trap_ip: gateway + HANDLE_CLOSE_OFFSET,
+        });
+        let pinned = GatewayDescriptor {
+            base: gateway,
+            len: 4096,
+            generation: 1,
+            sealed_rx_only: true,
+            writable: false,
+            stubs,
+        };
+        matches!(
+            (
+                self,
+                route_syscall(Personality::Native, Some(&pinned), 1, trap_ip)
+            ),
+            (
+                Self::Start { .. },
+                Ok(SyscallRoute::Native(THREAD_YIELD_ID))
+            ) | (
+                Self::AfterYield { .. } | Self::AfterClose { .. },
+                Ok(SyscallRoute::Native(HANDLE_CLOSE_ID))
+            ) | (
+                Self::AfterBadHandle,
+                Ok(SyscallRoute::Native(THREAD_EXIT_ID))
+            )
+        )
+    }
 }
 
 /// Decide native vs Graft vs off-gateway fault from exact trapped IP & sealed gateway (§10.1).

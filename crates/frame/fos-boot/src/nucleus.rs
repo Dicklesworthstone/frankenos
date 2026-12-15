@@ -3,18 +3,152 @@
 
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU64, Ordering};
-pub use fos_frame_aarch64::vectors::{UserEntry, UserImage, UserStep, UserTrap};
+pub use fos_frame_aarch64::vectors::{UserImage, UserTrap};
+pub use fos_frame_api::mm::HeapBudget;
+use fos_frame_api::mm::{
+    FrameKind, FrameSource, FrameToken, KernelSlabHeap, MmError, SLAB_CLASSES, SlabHandle,
+};
+use fos_frame_api::trap::{
+    BAD_HANDLE_RESULT, HANDLE_CLOSE_ID, HANDLE_CLOSE_OFFSET, THREAD_EXIT_ID, THREAD_EXIT_OFFSET,
+    THREAD_YIELD_ID, THREAD_YIELD_OFFSET,
+};
+pub use fos_frame_api::trap::{UserEntry, UserStep, UserStop};
+pub use fos_frame_mm::{BootPages, HEAP_BYTES as HEAP_SIZE, HEAP_PAGES};
 use fos_frame_sync::{AllocBudget, NoopYield};
-use fos_nucleus_region::{Budget, ROOT_REGION, RegionError, RegionOp, RegionReply, RegionRuntime};
+use fos_nucleus_object::{HandleValue, RegionId, RegionPhase, Rights, TransferSpec};
+use fos_nucleus_region::gateway::{
+    AbiErr, AbiOutcome, GatewayDispatcher, GatewayMapping, NATIVE_CALL_TABLE, Personality,
+    ProcessSpace, TrapDisposition, TrapRequest,
+};
+use fos_nucleus_region::{
+    Budget, CancelKind, ROOT_REGION, RegionClosedEvent, RegionError, RegionOp, RegionOutcome,
+    RegionReply, RegionRuntime,
+};
 use fos_nucleus_sched::{
     BudgetMode, CpuTopology, DEFAULT_TIMESLICE_NS, DispatchAction, ExhaustionPolicy, LaneKind,
     Scheduler, ThreadSpec, ThreadState,
 };
 
 const PAGE: usize = fos_frame_mm::PAGE as usize;
-pub const HEAP_SIZE: usize = 64 * PAGE;
+const _: () = assert!(HEAP_PAGES == u64::BITS as usize);
 
-/// Whole-page bootstrap allocations in the reserved image. A single CAS
+/// Bind both resident images to the loader's seal before opening a file.
+pub fn mount_handoff(
+    seal: &crate::boot_info::BootSeal,
+    pages: &fos_frame_mm::BootPages,
+    budget: &mut AllocBudget,
+) -> Result<(), &'static str> {
+    use fos_nucleus_region::bootfs::{BootfsArchive, MODE_READ};
+    let root = seal.verify_pages(pages)?;
+    let mut fs = BootfsArchive::mount(&pages.archive, Some(root), budget)
+        .map_err(|_| "reason=bootfs_mount")?;
+    fs.verify_wx_audit()
+        .map_err(|_| "reason=bootfs_permissions")?;
+    let file = fs
+        .open_sealed("/etc/os-release", budget)
+        .map_err(|_| "reason=bootfs_open")?;
+    let expected = b"NAME=FrankenOS\nID=frankenos\n";
+    if file.mode != MODE_READ
+        || file.body_offset != PAGE as u64
+        || file.body_len != expected.len() as u64
+        || file.page_count != 1
+        || file.try_write().is_ok()
+        || file.try_truncate().is_ok()
+    {
+        return Err("reason=bootfs_seal");
+    }
+    let page = fs
+        .fault_page_from_image(&file, 0, &pages.archive, budget)
+        .map_err(|_| "reason=bootfs_page")?;
+    if !page.starts_with(expected) || page[expected.len()..].iter().any(|&v| v != 0) {
+        return Err("reason=bootfs_contents");
+    }
+    Ok(())
+}
+
+const _: () = {
+    assert!(NATIVE_CALL_TABLE[HANDLE_CLOSE_ID as usize].stub_offset == HANDLE_CLOSE_OFFSET);
+    assert!(BAD_HANDLE_RESULT == (1 << 32) | AbiErr::BadHandle as u64);
+    assert!(NATIVE_CALL_TABLE[THREAD_YIELD_ID as usize].stub_offset == THREAD_YIELD_OFFSET);
+    assert!(NATIVE_CALL_TABLE[THREAD_EXIT_ID as usize].stub_offset == THREAD_EXIT_OFFSET);
+};
+
+const GATEWAY: &str = "reason=user_gateway";
+
+/// Bind once at the isolation fault. Frame verifies the active root and
+/// identity-mapped RX leaf on every transition. This image has no remapping
+/// operation, so the page address identifies the mapping for generation 1.
+fn bind_user(stop: UserStop) -> Result<ProcessSpace, &'static str> {
+    if stop.handle != 0
+        || stop.root == 0
+        || !stop.root.is_multiple_of(4096)
+        || stop.gateway == 0
+        || !stop.gateway.is_multiple_of(4096)
+        || stop.gateway == stop.root
+        || stop.gateway >= (1 << 39)
+    {
+        return Err(GATEWAY);
+    }
+    ProcessSpace::new(
+        stop.root,
+        Personality::Native,
+        Some(GatewayMapping {
+            base_va: stop.gateway,
+            mapping_id: stop.gateway,
+            sealed: true,
+            pinned: true,
+        }),
+    )
+    .map_err(|_| GATEWAY)
+}
+
+fn dispatch_user(
+    dispatcher: &mut GatewayDispatcher,
+    space: &mut ProcessSpace,
+    step: UserStep,
+    stop: UserStop,
+) -> Result<(), &'static str> {
+    if stop.root != space.as_id {
+        return Err(GATEWAY);
+    }
+    // Check the captured operand independently of Frame. Only the original
+    // slot and generation may enter the close path, even on a stale retry.
+    let (number, expected, operand) = match step {
+        UserStep::Start { .. } => (THREAD_YIELD_ID, "thread_yield", 0),
+        UserStep::AfterYield { handle } | UserStep::AfterClose { handle } => {
+            (HANDLE_CLOSE_ID, "handle_close", handle)
+        }
+        UserStep::AfterBadHandle => (THREAD_EXIT_ID, "thread_exit", 0),
+        UserStep::Isolation | UserStep::BootFile => return Err(GATEWAY),
+    };
+    if stop.handle != operand {
+        return Err(GATEWAY);
+    }
+    let request = TrapRequest {
+        trap_pc: stop.instruction,
+        observed_mapping_id: stop.gateway,
+        observed_as_gen: 1,
+        abi_version: 0,
+        call_number: u32::from(number),
+        handle: stop.handle,
+        arg_size_bytes: NATIVE_CALL_TABLE[number as usize].expected_arg_bytes,
+        unknown_tail_nonzero: false,
+        reserved_flags: 0,
+        call_deadline_expired: false,
+        cx_deadline_expired: false,
+        audit_degraded: false,
+        ring_gen_operand: None,
+    };
+    match dispatcher.dispatch_trap(space, &request) {
+        TrapDisposition::NativeDispatched {
+            call_name,
+            outcome: AbiOutcome::Ok(0),
+        } if call_name == expected => Ok(()),
+        _ => Err(GATEWAY),
+    }
+}
+
+/// Whole-page allocations in the borrowed RAM window. A single CAS
 /// publishes the entire run, including for a grow that crosses a page.
 #[derive(Default)]
 pub struct PageRuns(AtomicU64);
@@ -68,6 +202,327 @@ impl PageRuns {
     }
 }
 
+/// Both slab refills and large layouts draw on the same leased frames.
+/// A nonzero tag identifies the current slab owner of a page.
+struct HeapFrames {
+    base: usize,
+    runs: PageRuns,
+    tags: [u32; HEAP_PAGES],
+    generation: u32,
+}
+
+impl FrameSource for HeapFrames {
+    fn granule(&self) -> u64 {
+        PAGE as u64
+    }
+
+    fn alloc_frame(&mut self, kind: FrameKind) -> Result<FrameToken, MmError> {
+        if kind != FrameKind::Anon {
+            return Err(MmError::InvalidHandle);
+        }
+        let generation = self.generation.checked_add(1).ok_or(MmError::OutOfMemory)?;
+        let offset = self.runs.take(PAGE, PAGE).ok_or(MmError::OutOfMemory)?;
+        let index = offset / PAGE;
+        self.generation = generation;
+        self.tags[index] = generation;
+        Ok(FrameToken {
+            index,
+            phys_addr: (self.base + offset) as u64,
+            granule: self.granule(),
+            kind,
+            generation,
+        })
+    }
+
+    fn release_frame(&mut self, token: FrameToken) -> Result<(), MmError> {
+        if token.generation == 0
+            || self.tags.get(token.index) != Some(&token.generation)
+            || token.kind != FrameKind::Anon
+            || token.granule != self.granule()
+            || token.phys_addr != (self.base + token.index * PAGE) as u64
+        {
+            return Err(MmError::StaleToken);
+        }
+        self.tags[token.index] = 0;
+        self.runs.release(token.index * PAGE, PAGE);
+        Ok(())
+    }
+
+    fn available_frames(&self) -> usize {
+        self.runs.0.load(Ordering::Acquire).count_zeros() as usize
+    }
+
+    fn total_frames(&self) -> usize {
+        HEAP_PAGES
+    }
+}
+
+/// CPU-local allocation metadata. Only the loader can turn a checked address
+/// into storage. Neither the slab allocator nor Nucleus dereferences it.
+pub struct BootHeap {
+    frames: HeapFrames,
+    whole: [u8; HEAP_PAGES],
+    slabs: KernelSlabHeap,
+    budget: HeapBudget,
+    failed: bool,
+}
+
+impl BootHeap {
+    pub const fn disabled() -> Self {
+        Self {
+            frames: HeapFrames {
+                base: 0,
+                runs: PageRuns::new(),
+                tags: [0; HEAP_PAGES],
+                generation: 0,
+            },
+            whole: [0; HEAP_PAGES],
+            slabs: KernelSlabHeap::single_cpu(),
+            budget: HeapBudget::unlimited(),
+            failed: false,
+        }
+    }
+
+    pub fn start(&mut self, base: usize, budget: HeapBudget) -> Result<(), &'static str> {
+        if self.frames.base != 0 || self.failed || self.frames.generation != 0 {
+            return Err("reason=heap_reentry");
+        }
+        if base == 0 || !base.is_multiple_of(PAGE) || base.checked_add(HEAP_SIZE).is_none() {
+            return Err("reason=heap_range");
+        }
+        self.frames.base = base;
+        self.budget = budget;
+        Ok(())
+    }
+
+    pub fn allocate(&mut self, layout: core::alloc::Layout) -> Option<usize> {
+        if self.frames.base == 0
+            || self.failed
+            || layout.size() == 0
+            || layout.size() > HEAP_SIZE
+            || layout.align() > PAGE
+        {
+            return None;
+        }
+        let size = layout.size().max(layout.align());
+        if size > SLAB_CLASSES[SLAB_CLASSES.len() - 1] {
+            let offset = self
+                .frames
+                .runs
+                .take(layout.size(), layout.align())
+                .or_else(|| {
+                    // Empty slabs cached by CPU 0 can obstruct a contiguous run.
+                    self.slabs.drain_magazines(&mut self.frames).ok()?;
+                    self.frames.runs.take(layout.size(), layout.align())
+                })?;
+            self.whole[offset / PAGE] = layout.size().div_ceil(PAGE) as u8;
+            return Some(self.frames.base + offset);
+        }
+        if self.frames.available_frames() == 0 && self.slabs.cached_in_magazines() != 0 {
+            self.slabs.drain_magazines(&mut self.frames).ok()?;
+        }
+        let handle = self
+            .slabs
+            .alloc(0, size, &mut self.frames, &mut self.budget)
+            .ok()?;
+        let slab = self.slabs.slabs()[handle.slab_idx as usize].as_ref()?;
+        Some(
+            slab.backing.phys_addr as usize
+                + handle.slot_idx as usize * SLAB_CLASSES[handle.class_idx as usize],
+        )
+    }
+
+    /// GlobalAlloc supplies the original layout and a still-live address.
+    /// Retain no per-allocation header in memory owned by the caller.
+    fn release(&mut self, addr: usize, layout: core::alloc::Layout) -> Result<(), MmError> {
+        let offset = addr
+            .checked_sub(self.frames.base)
+            .ok_or(MmError::InvalidHandle)?;
+        if self.frames.base == 0 || offset >= HEAP_SIZE || layout.size() == 0 {
+            return Err(MmError::InvalidHandle);
+        }
+        let size = layout.size().max(layout.align());
+        let page = offset / PAGE;
+        if size > SLAB_CLASSES[SLAB_CLASSES.len() - 1] {
+            let end = page + layout.size().div_ceil(PAGE);
+            if !offset.is_multiple_of(PAGE)
+                || end > HEAP_PAGES
+                || usize::from(self.whole[page]) != end - page
+                || self.frames.tags[page..end].iter().any(|&tag| tag != 0)
+            {
+                return Err(MmError::InvalidHandle);
+            }
+            self.whole[page] = 0;
+            self.frames.runs.release(offset, layout.size());
+            return Ok(());
+        }
+        let class = KernelSlabHeap::size_class_for(size)?;
+        let stride = SLAB_CLASSES[class];
+        if !offset.is_multiple_of(stride) {
+            return Err(MmError::InvalidHandle);
+        }
+        let (index, slab) = self
+            .slabs
+            .slabs()
+            .iter()
+            .enumerate()
+            .find_map(|(i, s)| {
+                s.as_ref()
+                    .filter(|s| s.backing.index == page)
+                    .map(|s| (i, s))
+            })
+            .ok_or(MmError::InvalidHandle)?;
+        let handle = SlabHandle {
+            class_idx: class as u8,
+            slab_idx: index as u16,
+            slot_idx: ((offset % PAGE) / stride) as u16,
+            generation: slab.generation,
+            byte_len: size as u16,
+        };
+        self.slabs.free(0, handle, &mut self.frames)
+    }
+
+    pub fn deallocate(&mut self, addr: usize, layout: core::alloc::Layout) {
+        if self.release(addr, layout).is_err() {
+            self.failed = true;
+        }
+    }
+
+    pub fn available_pages(&self) -> usize {
+        self.frames.available_frames()
+    }
+
+    /// Disable allocation even on failure. Never recycle a leaked window.
+    pub fn finish(&mut self) -> Result<bool, &'static str> {
+        if self.frames.base == 0
+            || self.failed
+            || self.slabs.live_objects() != 0
+            || self.slabs.drain_magazines(&mut self.frames).is_err()
+            || self.slabs.active_slab_count() != 0
+            || self.slabs.cached_in_magazines() != 0
+            || !self.frames.runs.empty()
+            || self.whole.iter().any(|&n| n != 0)
+            || self.frames.tags.iter().any(|&tag| tag != 0)
+        {
+            self.failed = true;
+            return Err("reason=heap_leak");
+        }
+        self.frames.base = 0;
+        Ok(self.slabs.probe.total_allocs() > 0 && self.slabs.probe.total_refills() > 0)
+    }
+}
+
+/// Bind the optional file mapping to the loader's seal and resident pages.
+pub struct UserProgram<'a> {
+    pub enter: &'a mut UserEntry<'a>,
+    pub handoff: Option<(&'a crate::boot_info::BootSeal, &'a BootPages)>,
+}
+
+const USER_CALLS: u64 = 4;
+const USER_GRANT: Budget = Budget {
+    // One protected unit for the child and one for the received entry.
+    cpu: USER_CALLS + 2,
+    memory_guarantee: 1,
+    memory_limit: 1,
+    priority_ceiling: 4,
+    ..Budget::cost(0)
+};
+
+/// The workers have exited. Move their entry, keeping the object at home.
+fn grant_mailbox(
+    root: &mut RegionRuntime,
+    source: HandleValue,
+    expected: u64,
+    budget: &mut AllocBudget,
+) -> Result<(RegionId, HandleValue), RegionError> {
+    let RegionReply::Child(child) =
+        root.step(RegionOp::CarveBudget(ROOT_REGION, USER_GRANT), budget)?
+    else {
+        return Err(RegionError::Denied);
+    };
+    let table = root.table_id;
+    let handle = root.objects.transfer(
+        &mut root.core,
+        TransferSpec {
+            src_table: table,
+            handle: source,
+            dst_table: table,
+            dst_region: child,
+            mask: Some(Rights::READ),
+        },
+        budget,
+    )?;
+    let (entry, object) = root
+        .objects
+        .authorize(&root.core, table, handle, None, Rights::READ)?;
+    if entry.owner != child
+        || entry.rights != Rights::READ
+        || object.home != ROOT_REGION
+        || root.step(RegionOp::Read(source), budget) != Err(RegionError::Stale)
+        || root.step(RegionOp::Write(handle, 0), budget) != Err(RegionError::Denied)
+        || root.step(RegionOp::Read(handle), budget) != Ok(RegionReply::Value(expected))
+        || root.verify_invariants().is_err()
+    {
+        return Err(RegionError::Denied);
+    }
+    Ok((child, handle))
+}
+
+/// After thread_exit and an idle dispatch, the supervisor closes the scope.
+/// The explicit cancellation belongs to the scope, not the thread's exit code.
+fn retire_user(
+    root: &mut RegionRuntime,
+    child: RegionId,
+    budget: &mut AllocBudget,
+) -> Result<(), RegionError> {
+    let account = root.core.account(child)?;
+    if account.cpu_spent != USER_CALLS
+        || account.cpu_free != 1
+        || account.cpu_protected != Some(1)
+        || account.memory_local != 0
+        || root.census().live_handles != 0
+    {
+        return Err(RegionError::Busy);
+    }
+    for op in [
+        RegionOp::Cancel(child),
+        RegionOp::Drain(child),
+        RegionOp::Finalize(child),
+        RegionOp::Close(child),
+    ] {
+        if root.step(op, budget)? != RegionReply::Done {
+            return Err(RegionError::WrongPhase);
+        }
+    }
+    let outcome = RegionOutcome::Cancelled(CancelKind::User);
+    let expected = RegionClosedEvent {
+        region: child,
+        parent: ROOT_REGION,
+        returned_cost: 0,
+        returned_cpu: 1,
+        returned_memory_guarantee: USER_GRANT.memory_guarantee,
+        charged_cost_spent: 0,
+        charged_cpu_spent: USER_CALLS + 1,
+        outcome,
+    };
+    let closed = root.core.account(child)?;
+    let tombstone = closed.tombstone.ok_or(RegionError::WrongPhase)?;
+    if closed.phase != RegionPhase::Closed
+        || tombstone.region != child
+        || tombstone.parent != Some(ROOT_REGION)
+        || tombstone.outcome != outcome
+        || tombstone.historical_grant != USER_GRANT
+        || tombstone.final_cpu_spent != expected.charged_cpu_spent
+        || tombstone.leaked_obligations != 0
+        || root.step(RegionOp::SpendCpu(child, 1), budget) != Err(RegionError::Closing)
+        || root.step(RegionOp::Close(child), budget) != Err(RegionError::WrongPhase)
+        || root.closed_events() != [expected]
+    {
+        return Err(RegionError::WrongPhase);
+    }
+    Ok(())
+}
+
 /// Each return from Frame represents one IRQ observed on the selected stack.
 /// The ordinal belongs to that stack, not the scheduler. The timer advances
 /// logical deadlines. No assumption about the host's clock frequency is made.
@@ -76,7 +531,7 @@ pub fn run(
     resume: &mut dyn FnMut(usize) -> Result<u64, &'static str>,
     out: &mut dyn Write,
     fail_at: Option<usize>,
-    user: Option<&mut UserEntry<'_>>,
+    user: Option<UserProgram<'_>>,
 ) -> Result<(), &'static str> {
     const REGION: &str = "reason=nucleus_region";
     const SCHED: &str = "reason=nucleus_schedule";
@@ -90,9 +545,14 @@ pub fn run(
         allocations: 0,
         fail_at,
     };
-    let calls = if user.is_some() { 2 } else { 0 };
+    let file = user.as_ref().and_then(|program| program.handoff);
+    if let Some((seal, images)) = file {
+        mount_handoff(seal, images, &mut budget)?;
+    }
+    let has_user = user.is_some();
     let grant = Budget {
-        cpu: CPU + 3 + calls, // Root, object and handle each reserve a teardown unit.
+        // Fund the receiver before refunding the workers' entry.
+        cpu: CPU + 3 + if has_user { USER_GRANT.cpu } else { 0 },
         memory_guarantee: free_pages as u64,
         memory_limit: free_pages as u64,
         priority_ceiling: 7,
@@ -111,12 +571,12 @@ pub fn run(
     sched
         .add_group(1, 100, None, &mut budget)
         .map_err(|_| SCHED)?;
-    let thread = |id| ThreadSpec {
+    let thread = |id, home_region, budget_ceiling, remaining_ns| ThreadSpec {
         id,
-        home_region: ROOT_REGION,
+        home_region,
         group: 1,
         base_priority: 4,
-        budget_ceiling: grant.priority_ceiling,
+        budget_ceiling,
         lane: LaneKind::Ready,
         deadline_ns: None,
         cancel_severity: 0,
@@ -124,13 +584,17 @@ pub fn run(
         home_node: 0,
         pinned: true,
         budget: BudgetMode::Own {
-            remaining_ns: if id == 3 { calls } else { CPU },
+            remaining_ns,
             exhaustion: ExhaustionPolicy::Fail,
         },
     };
     for id in 1..=2 {
         sched
-            .spawn_thread(thread(id), &mut budget, &NoopYield)
+            .spawn_thread(
+                thread(id, ROOT_REGION, grant.priority_ceiling, CPU),
+                &mut budget,
+                &NoopYield,
+            )
             .map_err(|_| SCHED)?;
     }
     let mut action = sched
@@ -197,8 +661,7 @@ pub fn run(
             .map_err(|_| SCHED)?;
     }
     if root.step(RegionOp::Read(mailbox), &mut budget) != Ok(RegionReply::Value(previous))
-        || root.step(RegionOp::Release(mailbox), &mut budget) != Ok(RegionReply::Done)
-        || root.step(RegionOp::Read(mailbox), &mut budget) != Err(RegionError::Stale)
+        || root.census().live_handles != 1
     {
         return Err(REGION);
     }
@@ -206,36 +669,98 @@ pub fn run(
         return Err(SCHED);
     }
     let workers = sched.threads_slice().len();
-    if let Some(enter) = user {
-        enter(UserStep::Isolation)?;
+    if let Some(UserProgram { enter, .. }) = user {
+        let (child, issued) =
+            grant_mailbox(&mut root, mailbox, previous, &mut budget).map_err(|_| REGION)?;
+        // This process has one initial slot. Never truncate a generation
+        // or accept a user-supplied index into another process's table.
+        let slot = u32::try_from(issued.slot).map_err(|_| REGION)?;
+        let generation = u32::try_from(issued.generation.0).map_err(|_| REGION)?;
+        if generation == 0 {
+            return Err(REGION);
+        }
+        let handle = (u64::from(generation) << 32) | u64::from(slot);
         sched
-            .spawn_thread(thread(3), &mut budget, &NoopYield)
+            .spawn_thread(
+                thread(3, child, USER_GRANT.priority_ceiling, USER_CALLS),
+                &mut budget,
+                &NoopYield,
+            )
             .map_err(|_| SCHED)?;
         let mut dispatch = sched
             .dispatch_cpu(0, &mut budget, &NoopYield)
             .map_err(|_| SCHED)?;
-        for step in [UserStep::Start, UserStep::Return] {
-            if !matches!(
-                dispatch,
+        let running = |sched: &Scheduler, action: &DispatchAction| {
+            matches!(
+                action,
                 DispatchAction::Switch {
                     to: 3,
                     lane: LaneKind::Ready,
                     ..
                 }
-            ) || sched.thread(3).map_err(|_| SCHED)?.home_region != ROOT_REGION
-            {
-                return Err(SCHED);
-            }
-            enter(step)?;
-            root.step(RegionOp::SpendCpu(ROOT_REGION, 1), &mut budget)
-                .map_err(|_| ACCOUNT)?;
-            if step == UserStep::Start {
-                dispatch = sched
-                    .yield_current(0, 3, &mut budget, &NoopYield)
-                    .map_err(|_| SCHED)?;
-            }
+            ) && sched.thread(3).is_ok_and(|t| {
+                t.home_region == child && matches!(t.state, ThreadState::Running { cpu: 0, .. })
+            })
+        };
+        if !running(&sched, &dispatch) {
+            return Err(SCHED);
         }
-        if sched.exit_current(0, &mut budget, &NoopYield) != Ok(3)
+        let isolation = enter(UserStep::Isolation)?;
+        let mut space = bind_user(isolation)?;
+        if let Some((seal, images)) = file {
+            let expected = UserStop {
+                instruction: isolation
+                    .instruction
+                    .checked_add(fos_frame_api::trap::FILE_STORE)
+                    .ok_or(GATEWAY)?,
+                ..isolation
+            };
+            if enter(UserStep::BootFile)? != expected {
+                return Err(GATEWAY);
+            }
+            // Recheck the protected bytes after the attempted user store.
+            seal.verify_pages(images)?;
+        }
+        let mut dispatcher = GatewayDispatcher::new();
+        let mut step = UserStep::Start { handle };
+        loop {
+            let stop = enter(step)?;
+            dispatch_user(&mut dispatcher, &mut space, step, stop)?;
+            root.step(RegionOp::SpendCpu(child, 1), &mut budget)
+                .map_err(|_| ACCOUNT)?;
+            step = match step {
+                UserStep::Start { .. } => {
+                    dispatch = sched
+                        .yield_current(0, 3, &mut budget, &NoopYield)
+                        .map_err(|_| SCHED)?;
+                    if !running(&sched, &dispatch) {
+                        return Err(SCHED);
+                    }
+                    UserStep::AfterYield { handle }
+                }
+                UserStep::AfterYield { .. } | UserStep::AfterClose { .. } => {
+                    let before = root.census();
+                    let result = root.step(RegionOp::Release(issued), &mut budget);
+                    match (step, result) {
+                        (UserStep::AfterYield { .. }, Ok(RegionReply::Done))
+                            if before.live_handles == 1 && root.census().live_handles == 0 =>
+                        {
+                            UserStep::AfterClose { handle }
+                        }
+                        (UserStep::AfterClose { .. }, Err(RegionError::Stale))
+                            if root.census() == before =>
+                        {
+                            UserStep::AfterBadHandle
+                        }
+                        _ => return Err(REGION),
+                    }
+                }
+                UserStep::AfterBadHandle => break,
+                UserStep::Isolation | UserStep::BootFile => return Err(GATEWAY),
+            };
+        }
+        if dispatcher.privileged_dispatches() != USER_CALLS
+            || sched.exit_current(0, &mut budget, &NoopYield) != Ok(3)
             || sched.thread(3).map_err(|_| SCHED)?.state != ThreadState::Exited
             || !matches!(
                 sched.dispatch_cpu(0, &mut budget, &NoopYield),
@@ -244,24 +769,55 @@ pub fn run(
         {
             return Err(SCHED);
         }
+        retire_user(&mut root, child, &mut budget).map_err(|_| "reason=nucleus_retire")?;
+        if root.step(RegionOp::Read(issued), &mut budget) != Err(RegionError::Stale) {
+            return Err(REGION);
+        }
+    } else if root.step(RegionOp::Release(mailbox), &mut budget) != Ok(RegionReply::Done) {
+        return Err(REGION);
     }
-    if !matches!(root.accounts(), [r] if r.cpu_spent == CPU + calls && r.cpu_free == 1 && r.cpu_protected == Some(2))
+    let census = root.census();
+    if root.step(RegionOp::Read(mailbox), &mut budget) != Err(RegionError::Stale)
+        || census.live_handles != 0
+        || census.live_regions != 1
+        || census.closed_tombstones != usize::from(has_user)
+        || census.active_guests != 0
+        || census.reserved_obligations != 0
+        || census.leaked_obligations != 0
+        || census.active_consumers_on_revoked != 0
+    {
+        return Err(REGION);
+    }
+    let parent = root.core.account(ROOT_REGION).map_err(|_| ACCOUNT)?;
+    let child_spend = if has_user { USER_CALLS + 1 } else { 0 };
+    if parent.phase != RegionPhase::Open
+        || parent.cpu_spent != CPU + child_spend
+        || parent.cpu_free != 1 + u64::from(has_user)
+        || parent.cpu_protected != Some(2)
+        || parent.memory_unassigned != grant.memory_guarantee
         || root.verify_invariants().is_err()
     {
         return Err(ACCOUNT);
     }
     let turns = visits[0] + visits[1];
+    if file.is_some() {
+        out.write_str(" elf=1 bootfs=1 file=1")
+            .map_err(|_| "reason=handoff_marker")?;
+    }
     write!(
         out,
         " root={} workers={} turns={turns} resumes={} idle=1",
-        root.accounts().len(),
+        census.live_regions,
         workers,
         turns - 2
     )
     .map_err(|_| "reason=nucleus_marker")?;
-    if calls != 0 {
-        write!(out, " el0=1 isolated=1 svc={calls} returned=1 exited=1")
-            .map_err(|_| "reason=nucleus_marker")?;
+    if has_user {
+        write!(
+            out,
+            " user=1 isolated=1 calls={USER_CALLS} closed=1 stale=1 returned=1 exited=1 retired=1"
+        )
+        .map_err(|_| "reason=nucleus_marker")?;
     }
     Ok(())
 }

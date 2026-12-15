@@ -17,7 +17,7 @@ use fos_frame_api::trap::{
     ExtendedState, GatewayDescriptor, GatewayStub, InterruptedFrame, Isa, NmiCpuState,
     NmiEntryReport, OriginClass, PacKeys, Personality, RFLAGS_AC, RFLAGS_IF, RFLAGS_IOPL_MASK,
     SavedThreadState, SwapgsWindowTable, SyscallRoute, TrapError, TrapOracle, TrapOracleFault,
-    UserContext, UserReturnPlan, X86UserContext, route_syscall,
+    UserContext, UserReturnPlan, UserStep, X86UserContext, route_syscall,
 };
 
 /// `fos-a1jl`: Overlap a reserved range with a boot allocation and conventional RAM;
@@ -252,6 +252,27 @@ fn fos_10ij_reject_noncanonical_return_state_and_off_gateway_traps() {
     );
 
     let mut ring0 = valid_x86;
+    for (cs, ss) in [(3, 0x1b), (0x23, 3), (0x1b, 0x23), (0x27, 0x1b)] {
+        assert_eq!(
+            X86UserContext {
+                cs,
+                ss,
+                ..valid_x86
+            }
+            .validate(AddrWidth::Bits48),
+            Err(TrapError::InvalidSelector)
+        );
+    }
+    for flags in [RFLAGS_IF, RFLAGS_IF | 2 | (1 << 8)] {
+        assert_eq!(
+            X86UserContext {
+                rflags: flags,
+                ..valid_x86
+            }
+            .validate(AddrWidth::Bits48),
+            Err(TrapError::InvalidFlags(flags))
+        );
+    }
     ring0.cs = 0x08;
     assert_eq!(
         ring0.validate(AddrWidth::Bits48),
@@ -285,6 +306,46 @@ fn fos_10ij_reject_noncanonical_return_state_and_off_gateway_traps() {
         Ok(UserReturnPlan::Eret)
     );
     let mut bad_el = valid_arm;
+    for (elr_el1, sp_el0, bad) in [(0x4001, 0x8000, 0x4001), (0x4000, 0x8008, 0x8008)] {
+        assert_eq!(
+            Arm64UserContext {
+                elr_el1,
+                sp_el0,
+                ..valid_arm
+            }
+            .validate(AddrWidth::Bits48),
+            Err(TrapError::MisalignedUserAddress(bad))
+        );
+    }
+    for (step, depth, value) in [
+        (UserStep::Start { handle: 0 }, 16, 42),
+        (UserStep::AfterYield { handle: 0 }, 16, 0),
+        (UserStep::AfterClose { handle: 0 }, 32, 0),
+    ] {
+        assert!(!step.has_valid_grant());
+        assert!(!step.accepts_operands(4096, 4096 - depth, value));
+    }
+    for delta in 0..4096 {
+        let ip = 0x7000 + delta;
+        assert_eq!(
+            UserStep::Start { handle: 1 }.accepts_site(0x7000, ip),
+            delta == 160
+        );
+        assert_eq!(
+            UserStep::AfterYield { handle: 1 }.accepts_site(0x7000, ip),
+            delta == 16
+        );
+        assert_eq!(
+            UserStep::AfterClose { handle: 1 }.accepts_site(0x7000, ip),
+            delta == 16
+        );
+        assert_eq!(
+            UserStep::AfterBadHandle.accepts_site(0x7000, ip),
+            delta == 144
+        );
+        assert!(!UserStep::Isolation.accepts_site(0x7000, ip));
+        assert!(!UserStep::BootFile.accepts_site(0x7000, ip));
+    }
     bad_el.spsr_el1 = 0x5; // EL1h!
     assert_eq!(
         bad_el.validate(AddrWidth::Bits48),

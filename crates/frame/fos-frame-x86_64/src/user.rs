@@ -1,0 +1,300 @@
+//! First ring-3 entry and `SYSCALL` return on x86_64 (`FRM.08`, `fos-10ij`, §6.5).
+//! 100% safe Rust. The privilege transfers themselves live in `hw`.
+//!
+//! The contract matches `fos-frame-aarch64::vectors` step for step, so Nucleus
+//! drives both guests through one `UserEntry`. The linked image is fixed: a
+//! program page and a sealed gateway page (both RX), a zeroed stack page and a
+//! read-only control page (both NX). There is no external program input and no
+//! user-controlled return address. The first two entries are kernel-built
+//! contexts and take `IRETQ`. Only the sealed continuation after the yield call
+//! returns by `SYSRET`. `X86UserContext::validate` chooses the transfer on the
+//! trusted kernel stack before either instruction runs.
+
+use fos_frame_api::trap::{
+    AddrWidth, BAD_HANDLE_RESULT, HANDLE_CLOSE_OFFSET, THREAD_YIELD_OFFSET, UserReturnPlan,
+    X86UserContext,
+};
+pub use fos_frame_api::trap::{UserEntry, UserStep, UserStop};
+
+/// Kernel and user selectors in the GDT that `hw` installs. `SYSRET` derives
+/// user CS and SS from `STAR[63:48]`, so the user data slot precedes user code.
+pub const KERNEL_CODE: u16 = 0x08;
+pub const KERNEL_DATA: u16 = 0x10;
+pub const USER_DATA: u16 = 0x18 | 3;
+pub const USER_CODE: u16 = 0x20 | 3;
+pub const TSS_SELECTOR: u16 = 0x28;
+
+/// `SYSCALL` loads CS from `STAR[47:32]`. `SYSRET` loads CS from
+/// `STAR[63:48] + 16` and SS from `STAR[63:48] + 8`, each with RPL 3.
+pub const STAR: u64 = ((KERNEL_DATA as u64) << 48) | ((KERNEL_CODE as u64) << 32);
+
+const RESERVED_1: u64 = 1 << 1;
+const TF: u64 = 1 << 8;
+const IF: u64 = 1 << 9;
+const DF: u64 = 1 << 10;
+const IOPL: u64 = 3 << 12;
+const NT: u64 = 1 << 14;
+const RF: u64 = 1 << 16;
+const AC: u64 = 1 << 18;
+/// CF, PF, AF, ZF, SF and OF: the only flags the program itself may change.
+const ARITHMETIC: u64 = 0x8d5;
+
+/// `SYSCALL` clears these. Kernel code never runs with a user's IF, TF, DF,
+/// AC, NT or IOPL (§6.5; SMAP stays effective until an explicit `STAC`).
+pub const FMASK: u64 = TF | IF | DF | IOPL | NT | AC;
+
+/// The only RFLAGS a ring-3 entry installs: interrupts on, everything else clear.
+pub const USER_RFLAGS: u64 = IF | RESERVED_1;
+
+/// x86_64 has no syndrome register. Record the vector above bit 32 and the
+/// architectural error code below it. `SYSCALL` uses pseudo-vector 256.
+pub const fn fault_syndrome(vector: u8, error: u32) -> u64 {
+    ((vector as u64) << 32) | error as u64
+}
+pub const SYSCALL_SYNDROME: u64 = 0x100 << 32;
+/// A ring-3 read of a present supervisor page: `#PF` with P=1, W=0, U=1.
+pub const USER_READ_PROTECTION: u64 = fault_syndrome(14, 0b101);
+pub const USER_WRITE_PROTECTION: u64 = fault_syndrome(14, 0b111);
+
+/// The early identity map covers RAM below 3 GiB with 4 KiB windows.
+const IDENTITY_RAM: core::ops::Range<u64> = 0x1000..(3 << 30);
+const PAGE: u64 = 4096;
+/// `SYSCALL` is two bytes. RCX names the instruction after it.
+const SYSCALL_LEN: u64 = 2;
+
+/// Identity pages plus an optional file alias two pages above the stack.
+#[derive(Clone, Copy, Debug)]
+pub struct UserImage {
+    pub program: u64,
+    pub gateway: u64,
+    pub stack: u64,
+    pub info: u64,
+    pub boot_file: bool,
+}
+
+/// The state captured by the first trap after an entry. `pc` is the faulting
+/// RIP for an exception and the RCX return address for `SYSCALL`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct UserTrap {
+    pub pc: u64,
+    pub sp: u64,
+    pub status: u64,
+    pub syndrome: u64,
+    pub far: u64,
+    pub value: u64,
+}
+
+/// One validated entry: the privilege-lowering instruction, user RIP, user
+/// RSP and initial RAX. Every other GPR is zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EntryPlan {
+    pub transfer: UserReturnPlan,
+    pub pc: u64,
+    pub sp: u64,
+    pub value: u64,
+}
+
+/// The full ring-3 context an entry installs, as `X86UserContext` sees it.
+/// `SYSRET` loads RIP from RCX, so only a context whose RCX equals RIP, and
+/// that the kernel did not build, may take it.
+pub fn context(pc: u64, sp: u64, kernel_built: bool) -> X86UserContext {
+    X86UserContext {
+        rip: pc,
+        rcx: pc,
+        rsp: sp,
+        rflags: USER_RFLAGS,
+        cs: USER_CODE,
+        ss: USER_DATA,
+        fs_base: 0,
+        gs_base: 0,
+        modified_by_kernel: kernel_built,
+        gprs: [0; 16],
+    }
+}
+
+impl UserImage {
+    pub fn valid(self) -> bool {
+        fos_frame_mm::BootPages::valid_user_layout(
+            IDENTITY_RAM,
+            self.info,
+            self.program,
+            self.gateway,
+            self.stack,
+        )
+    }
+
+    /// Kernel-built contexts enter through IRETQ. Each SYSRET resumes at the
+    /// checked RCX following the preceding gateway instruction.
+    pub fn plan(self, step: UserStep) -> Option<EntryPlan> {
+        if !self.valid() || !step.has_valid_grant() {
+            return None;
+        }
+        let top = self.stack + PAGE;
+        let (pc, sp, value, expected) = match step {
+            UserStep::Isolation => (
+                self.program,
+                top,
+                self.info,
+                UserReturnPlan::CheckedIretqWithFixup,
+            ),
+            UserStep::BootFile if !self.boot_file => return None,
+            UserStep::BootFile => (
+                self.program + fos_frame_api::trap::FILE_ENTRY,
+                top,
+                top + PAGE,
+                UserReturnPlan::CheckedIretqWithFixup,
+            ),
+            UserStep::Start { handle } => (
+                self.program + 8,
+                top,
+                handle,
+                UserReturnPlan::CheckedIretqWithFixup,
+            ),
+            UserStep::AfterYield { .. } => (
+                self.gateway + THREAD_YIELD_OFFSET + SYSCALL_LEN,
+                top - 16,
+                0,
+                UserReturnPlan::Sysret,
+            ),
+            UserStep::AfterClose { .. } => (
+                self.gateway + HANDLE_CLOSE_OFFSET + SYSCALL_LEN,
+                top - 16,
+                0,
+                UserReturnPlan::Sysret,
+            ),
+            UserStep::AfterBadHandle => (
+                self.gateway + HANDLE_CLOSE_OFFSET + SYSCALL_LEN,
+                top - 32,
+                BAD_HANDLE_RESULT,
+                UserReturnPlan::Sysret,
+            ),
+        };
+        let transfer = context(
+            pc,
+            sp,
+            matches!(
+                step,
+                UserStep::Isolation | UserStep::BootFile | UserStep::Start { .. }
+            ),
+        )
+        .validate(AddrWidth::Bits48)
+        .ok()?;
+        (transfer == expected).then_some(EntryPlan {
+            transfer,
+            pc,
+            sp,
+            value,
+        })
+    }
+
+    /// RIP points at the faulting load for `#PF` but past the `SYSCALL` for a
+    /// call. Check the instruction site independently of the supplied value.
+    /// A fault-class exception saves RFLAGS with RF set so the instruction can
+    /// restart. R11 after `SYSCALL` is the program's own RFLAGS, so RF is clear.
+    pub fn accepts(self, step: UserStep, trap: UserTrap) -> bool {
+        let restart = if matches!(step, UserStep::Isolation | UserStep::BootFile) {
+            RF
+        } else {
+            0
+        };
+        if !self.valid() || trap.status & !ARITHMETIC != USER_RFLAGS | restart {
+            return false;
+        }
+        let top = self.stack + PAGE;
+        if step == UserStep::Isolation {
+            return trap.pc == self.program
+                && trap.sp == top
+                && trap.far == self.info
+                && trap.value == self.info
+                && trap.syndrome == USER_READ_PROTECTION;
+        }
+        if step == UserStep::BootFile {
+            return self.boot_file
+                && trap.pc == self.program + fos_frame_api::trap::FILE_STORE
+                && trap.sp == top
+                && trap.far == top + PAGE
+                && trap.value == trap.far
+                && trap.syndrome == USER_WRITE_PROTECTION;
+        }
+        if trap.syndrome != SYSCALL_SYNDROME
+            || trap.far != 0
+            || !trap
+                .pc
+                .checked_sub(SYSCALL_LEN)
+                .is_some_and(|site| step.accepts_site(self.gateway, site))
+        {
+            return false;
+        }
+        step.accepts_operands(top, trap.sp, trap.value)
+    }
+
+    /// What Nucleus sees of an accepted trap: the active root, the sealed
+    /// gateway and the trapping instruction itself, never the return RIP.
+    pub fn stop(self, step: UserStep, trap: UserTrap, root: u64) -> Option<UserStop> {
+        let instruction = match step {
+            UserStep::Isolation | UserStep::BootFile => trap.pc,
+            _ => trap.pc.checked_sub(SYSCALL_LEN)?,
+        };
+        self.accepts(step, trap).then_some(UserStop {
+            root,
+            gateway: self.gateway,
+            instruction,
+            handle: step.handle_operand(trap.value),
+        })
+    }
+}
+
+/// 64-bit task-state segment. Only RSP0 is used: the kernel stack the CPU
+/// loads when an interrupt or exception arrives from ring 3. The I/O map base
+/// lies past the limit, so ring 3 has no port access.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct Tss {
+    words: [u32; 26],
+}
+
+pub const TSS_BYTES: u32 = 104;
+/// Byte offset of RSP0 inside [`Tss`].
+pub const TSS_RSP0: usize = 4;
+
+impl Tss {
+    pub const fn new() -> Self {
+        let mut words = [0; 26];
+        words[25] = TSS_BYTES << 16;
+        Self { words }
+    }
+
+    pub fn rsp0(&self) -> u64 {
+        u64::from(self.words[1]) | (u64::from(self.words[2]) << 32)
+    }
+
+    pub fn io_map_base(&self) -> u32 {
+        self.words[25] >> 16
+    }
+}
+
+impl Default for Tss {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Null, kernel code and data, user data and code, then the 16-byte TSS descriptor.
+pub const fn gdt(tss_base: u64) -> [u64; 7] {
+    let limit = (TSS_BYTES - 1) as u64;
+    let low = (limit & 0xffff)
+        | ((tss_base & 0xff_ffff) << 16)
+        | (0x89 << 40) // present, DPL 0, available 64-bit TSS
+        | (((limit >> 16) & 0xf) << 48)
+        | (((tss_base >> 24) & 0xff) << 56);
+    [
+        0,
+        0x00af_9a00_0000_ffff, // kernel code: present, DPL 0, execute/read, L=1
+        0x00cf_9200_0000_ffff, // kernel data: present, DPL 0, read/write
+        0x00cf_f200_0000_ffff, // user data: present, DPL 3, read/write
+        0x00af_fa00_0000_ffff, // user code: present, DPL 3, execute/read, L=1
+        low,
+        tss_base >> 32,
+    ]
+}

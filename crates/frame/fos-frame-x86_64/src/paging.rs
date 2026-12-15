@@ -10,12 +10,48 @@ pub const PTE_WRITABLE: u64 = 1 << 1;
 pub const PTE_USER: u64 = 1 << 2;
 pub const PTE_WRITE_THROUGH: u64 = 1 << 3;
 pub const PTE_CACHE_DISABLE: u64 = 1 << 4;
+pub const PTE_ACCESSED: u64 = 1 << 5;
+pub const PTE_DIRTY: u64 = 1 << 6;
 pub const PTE_HUGE: u64 = 1 << 7;
 pub const PTE_GLOBAL: u64 = 1 << 8;
 pub const PTE_NO_EXECUTE: u64 = 1 << 63;
 
 pub const ADDR_MASK_4K: u64 = 0x000F_FFFF_FFFF_F000;
 pub const ADDR_MASK_2M: u64 = 0x000F_FFFF_FFE0_0000;
+
+use crate::user::UserImage;
+
+/// A link into this bundle. U grants nothing without a user leaf, and the CPU
+/// sets A on links it walks, so neither bit decides whether the link is ours.
+fn links(entry: u64, table: u64) -> bool {
+    entry & !(PTE_USER | PTE_ACCESSED) == table | PTE_PRESENT | PTE_WRITABLE
+}
+
+/// Program and gateway are RO+X, the stack RW+NX and the control page RO+NX.
+/// The last window can only alias the sealed body. Zero means unmapped.
+fn user_leaves(image: UserImage) -> [(u64, u64); 5] {
+    let user = PTE_PRESENT | PTE_USER;
+    [
+        (image.program, image.program | user),
+        (image.gateway, image.gateway | user),
+        (
+            image.stack,
+            image.stack | user | PTE_WRITABLE | PTE_NO_EXECUTE,
+        ),
+        (
+            image.stack + PAGE_SIZE_4K,
+            (image.stack + PAGE_SIZE_4K) | user | PTE_NO_EXECUTE,
+        ),
+        (
+            image.stack + 2 * PAGE_SIZE_4K,
+            if image.boot_file {
+                (image.info + fos_frame_mm::BootPages::FILE_OFFSET) | user | PTE_NO_EXECUTE
+            } else {
+                0
+            },
+        ),
+    ]
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PagingError {
@@ -106,7 +142,7 @@ pub const fn validate_leaf_pte(pte: u64) -> Result<(), PagingError> {
 /// - All unsplit 2 MiB pages are `RW + NX` (non-global, `PTE.G == 0`).
 /// - Up to two 2 MiB windows covering `[text_start, text_end)`, both guards and
 ///   `boot_info` are split into 4 KiB pages. Text is RO + X, both guards are
-///   unmapped, BootInfo is RO + NX and every other 4 KiB page is RW + NX.
+///   unmapped, all handoff pages are RO + NX and remaining data is RW + NX.
 #[repr(C, align(4096))]
 pub struct EarlyPageTables {
     pub pml4: PageTable,
@@ -124,7 +160,8 @@ impl EarlyPageTables {
     }
 
     pub fn maps_boot_info(&self, root: u64, page: u64) -> bool {
-        page.is_multiple_of(PAGE_SIZE_4K) && self.maps_data(root, page, PAGE_SIZE_4K, false)
+        page.is_multiple_of(PAGE_SIZE_4K)
+            && self.maps_data(root, page, fos_frame_mm::BootPages::BYTES, false)
     }
 
     fn maps_data(&self, root: u64, start: u64, len: u64, writable: bool) -> bool {
@@ -135,15 +172,15 @@ impl EarlyPageTables {
         if len == 0 || end > (3 << 30) || root & !ADDR_MASK_4K != 0 {
             return false;
         }
-        let link = |offset: usize| (root + offset as u64) | PTE_PRESENT | PTE_WRITABLE;
-        if self.pml4.entries[0] != link(core::mem::offset_of!(Self, pdpt)) {
+        let link = |entry: u64, offset: usize| links(entry, root + offset as u64);
+        if !link(self.pml4.entries[0], core::mem::offset_of!(Self, pdpt)) {
             return false;
         }
         let mut addr = start & ADDR_MASK_4K;
         while addr < end {
             let gb = (addr >> 30) as usize;
             let pd = core::mem::offset_of!(Self, pds) + gb * core::mem::size_of::<PageTable>();
-            if self.pdpt.entries[gb] != link(pd) {
+            if !link(self.pdpt.entries[gb], pd) {
                 return false;
             }
             let entry = self.pds[gb].entries[((addr >> 21) & 511) as usize];
@@ -155,9 +192,9 @@ impl EarlyPageTables {
                 addr = (addr & ADDR_MASK_2M) + PAGE_SIZE_2M;
                 continue;
             }
-            let pt = if entry == link(core::mem::offset_of!(Self, pt_a)) {
+            let pt = if link(entry, core::mem::offset_of!(Self, pt_a)) {
                 &self.pt_a
-            } else if entry == link(core::mem::offset_of!(Self, pt_b)) {
+            } else if link(entry, core::mem::offset_of!(Self, pt_b)) {
                 &self.pt_b
             } else {
                 return false;
@@ -170,6 +207,93 @@ impl EarlyPageTables {
             addr += PAGE_SIZE_4K;
         }
         true
+    }
+
+    /// Convert the reserved leaves before loading CR3. Only the file body
+    /// can have a second mapping. Both views are read-only and NX.
+    pub fn install_user_image(&mut self, root: u64, image: UserImage) -> Result<(), PagingError> {
+        if !image.valid() || !self.maps_boot_info(root, image.info) {
+            return Err(PagingError::OutOfEarlyIdentityRange);
+        }
+        let pages = user_leaves(image);
+        for (i, &(addr, _)) in pages.iter().enumerate() {
+            let expected = make_leaf_4k(addr, i >= 2, i < 2, false)?;
+            if self.leaf(root, addr) != Some(expected) {
+                return Err(PagingError::OutOfEarlyIdentityRange);
+            }
+        }
+        for (addr, leaf) in pages {
+            let (gb, pd) = ((addr >> 30) as usize, ((addr >> 21) & 511) as usize);
+            let upper = self.pt_b_holds(root, addr);
+            self.pml4.entries[0] |= PTE_USER;
+            self.pdpt.entries[gb] |= PTE_USER;
+            self.pds[gb].entries[pd] |= PTE_USER;
+            let table = if upper {
+                &mut self.pt_b
+            } else {
+                &mut self.pt_a
+            };
+            table.entries[((addr >> 12) & 511) as usize] = leaf;
+        }
+        if !self.maps_user_image(root, image) {
+            return Err(PagingError::WritableAndExecutable);
+        }
+        Ok(())
+    }
+
+    /// Recheck exact address, access, write and execute bits at each entry.
+    /// The CPU sets accessed and dirty bits after CR3 is live; ignore only those.
+    pub fn maps_user_image(&self, root: u64, image: UserImage) -> bool {
+        let hw = PTE_ACCESSED | PTE_DIRTY;
+        let user_path = |addr: u64| {
+            let (gb, pd) = ((addr >> 30) as usize, ((addr >> 21) & 511) as usize);
+            [
+                self.pml4.entries[0],
+                self.pdpt.entries[gb],
+                self.pds[gb].entries[pd],
+            ]
+            .iter()
+            .all(|link| link & PTE_USER != 0)
+        };
+        image.valid()
+            && (0..fos_frame_mm::BootPages::COUNT).all(|i| {
+                let addr = image.info + i as u64 * PAGE_SIZE_4K;
+                self.leaf(root, addr).map(|leaf| leaf & !hw)
+                    == Some(addr | PTE_PRESENT | PTE_NO_EXECUTE)
+            })
+            && user_leaves(image).iter().all(|&(addr, leaf)| {
+                user_path(addr) && self.leaf(root, addr).map(|found| found & !hw) == Some(leaf)
+            })
+    }
+
+    /// The 4 KiB leaf for `addr`, following only links into this bundle.
+    fn leaf(&self, root: u64, addr: u64) -> Option<u64> {
+        let gb = (addr >> 30) as usize;
+        let pd = core::mem::offset_of!(Self, pds) + gb * core::mem::size_of::<PageTable>();
+        if root & !ADDR_MASK_4K != 0
+            || addr >= 3 << 30
+            || !links(
+                self.pml4.entries[0],
+                root + core::mem::offset_of!(Self, pdpt) as u64,
+            )
+            || !links(self.pdpt.entries[gb], root + pd as u64)
+        {
+            return None;
+        }
+        let entry = self.pds[gb].entries[((addr >> 21) & 511) as usize];
+        let table = if links(entry, root + core::mem::offset_of!(Self, pt_a) as u64) {
+            &self.pt_a
+        } else if links(entry, root + core::mem::offset_of!(Self, pt_b) as u64) {
+            &self.pt_b
+        } else {
+            return None;
+        };
+        Some(table.entries[((addr >> 12) & 511) as usize])
+    }
+
+    fn pt_b_holds(&self, root: u64, addr: u64) -> bool {
+        let entry = self.pds[(addr >> 30) as usize].entries[((addr >> 21) & 511) as usize];
+        links(entry, root + core::mem::offset_of!(Self, pt_b) as u64)
     }
 
     pub const fn empty() -> Self {
@@ -210,18 +334,22 @@ impl EarlyPageTables {
         if text_start >= text_end {
             return Err(PagingError::OutOfEarlyIdentityRange);
         }
+        let end = boot_info
+            .checked_add(fos_frame_mm::BootPages::BYTES)
+            .ok_or(PagingError::OutOfEarlyIdentityRange)?;
+        let protected = boot_info..end;
         if guards
             .iter()
             .any(|addr| (text_start..text_end).contains(addr))
-            || (text_start..text_end).contains(&boot_info)
+            || (boot_info < text_end && text_start < end)
         {
             return Err(PagingError::WritableAndExecutable);
         }
         // Splitting an MMIO block would also change the cache type of its neighbours.
         const RAM_END: u64 = 3 << 30;
         if guards.iter().any(|&addr| addr >= RAM_END)
-            || boot_info >= RAM_END
-            || guards.contains(&boot_info)
+            || end > RAM_END
+            || guards.iter().any(|addr| protected.contains(addr))
             || guards[0] == guards[1]
             || text_end > RAM_END
         {
@@ -282,6 +410,7 @@ impl EarlyPageTables {
             push_window(guard)?;
         }
         push_window(boot_info)?;
+        push_window(end - PAGE_SIZE_4K)?;
         let mut cur = text_start;
         while cur < text_end {
             push_window(cur)?;
@@ -295,7 +424,7 @@ impl EarlyPageTables {
                 if guards.contains(&paddr) {
                     // Explicitly unmapped guard page -> guaranteed hardware #PF on read/write.
                     *slot = 0;
-                } else if paddr == boot_info {
+                } else if protected.contains(&paddr) {
                     *slot = make_leaf_4k(paddr, false, false, false)?;
                 } else if paddr >= text_start && paddr < text_end {
                     // Strictly Read-Only + Executable (`CR0.WP = 1`, `EFER.NXE = 1`).

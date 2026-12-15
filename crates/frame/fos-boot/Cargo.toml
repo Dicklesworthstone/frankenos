@@ -12,7 +12,9 @@ publish = false
 lab-stall = []
 
 [dependencies]
+fos-frame-api = { path = "../fos-frame-api" }
 fos-frame-sync = { path = "../fos-frame-sync" }
+fos-nucleus-object = { path = "../../nucleus/fos-nucleus-object" }
 fos-nucleus-region = { path = "../../nucleus/fos-nucleus-region" }
 fos-nucleus-sched = { path = "../../nucleus/fos-nucleus-sched" }
 fos-frame-mm = { path = "../fos-frame-mm" }

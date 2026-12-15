@@ -15,12 +15,13 @@ use fos_fuzz::minimize::{
 
 #[test]
 fn el0_gateway_requires_lower_el_fault_yield_and_checked_exit() {
-    use fos_boot::nucleus::{UserImage, UserStep, UserTrap, run};
+    use fos_boot::nucleus::{BootPages, UserImage, UserProgram, UserStep, UserStop, UserTrap, run};
     let image = UserImage {
         program: 0x4100_0000,
         gateway: 0x4100_1000,
         stack: 0x4110_1000,
         info: 0x4120_0000,
+        boot_file: false,
     };
     let top = image.stack + 4096;
     let fault = UserTrap {
@@ -32,21 +33,40 @@ fn el0_gateway_requires_lower_el_fault_yield_and_checked_exit() {
         value: image.info,
     };
     let yielded = UserTrap {
-        pc: image.gateway + 4,
+        pc: image.gateway + 160 + 4,
         sp: top - 16,
         status: 0,
         syndrome: 0x5600_0000,
         far: 0,
         value: 42,
     };
+    // Transfer publishes slot one before retiring the workers' slot zero.
+    // WrongSlot below tries that original handle on both close attempts.
+    let handle = (1u64 << 32) | 1;
+    let close = UserTrap {
+        pc: image.gateway + 16 + 4,
+        value: handle,
+        ..yielded
+    };
+    let retry = UserTrap {
+        sp: top - 32,
+        ..close
+    };
     let exited = UserTrap {
-        pc: image.gateway + 12,
+        pc: image.gateway + 144 + 4,
         sp: top,
         value: 0,
         ..yielded
     };
-    let expected = [UserStep::Isolation, UserStep::Start, UserStep::Return];
-    for (index, trap) in [fault, yielded, exited].into_iter().enumerate() {
+    let expected = [
+        UserStep::Isolation,
+        UserStep::Start { handle },
+        UserStep::AfterYield { handle },
+        UserStep::AfterClose { handle },
+        UserStep::AfterBadHandle,
+    ];
+    let traps = [fault, yielded, close, retry, exited];
+    for (index, trap) in traps.into_iter().enumerate() {
         let step = expected[index];
         assert!(image.accepts(step, trap));
         for malformed in [
@@ -87,27 +107,100 @@ fn el0_gateway_requires_lower_el_fault_yield_and_checked_exit() {
         }
     ));
     assert!(!image.accepts(
-        UserStep::Start,
+        UserStep::Start { handle },
         UserTrap {
             pc: image.program + 4,
             ..yielded
         }
     ));
-    for drop_at in 0..=3 {
-        let expected_calls = (drop_at + 1).min(3);
-        let trace = fos_lab::cpu::run(1, &[0; 4][..=expected_calls], |cpu| {
+    // Corrupt Frame's observation *after* the architecture-specific checks.
+    // Even a different page with a valid stub at the same offset must fail.
+    #[derive(Clone, Copy)]
+    enum Fault {
+        Lost,
+        WrongRoot,
+        Remapped,
+        Swapped,
+        WrongGeneration,
+        WrongSlot,
+        MissingHandle,
+        None,
+    }
+    for (at, defect) in [
+        (0, Fault::Lost),
+        (1, Fault::Lost),
+        (2, Fault::Lost),
+        (3, Fault::Lost),
+        (4, Fault::Lost),
+        (1, Fault::WrongRoot),
+        (2, Fault::WrongRoot),
+        (3, Fault::WrongRoot),
+        (4, Fault::WrongRoot),
+        (1, Fault::Remapped),
+        (2, Fault::Remapped),
+        (3, Fault::Remapped),
+        (4, Fault::Remapped),
+        (1, Fault::Swapped),
+        (2, Fault::Swapped),
+        (3, Fault::Swapped),
+        (4, Fault::Swapped),
+        (2, Fault::WrongGeneration),
+        (3, Fault::WrongGeneration),
+        (2, Fault::WrongSlot),
+        (3, Fault::WrongSlot),
+        (2, Fault::MissingHandle),
+        (3, Fault::MissingHandle),
+        (5, Fault::None),
+    ] {
+        let expected_calls = (at + 1).min(expected.len());
+        let trace = fos_lab::cpu::run(1, &[0; 6][..=expected_calls], |cpu| {
             let mut index = 0;
             let mut marker = String::new();
             let mut visits = [0; 2];
             let mut user = |step| {
                 cpu.yield_now().map_err(|_| "reason=lab_schedule")?;
                 assert_eq!(step, expected[index]);
-                let trap = [fault, yielded, exited][index];
+                let trap = traps[index];
                 index += 1;
-                if index - 1 == drop_at || !image.accepts(step, trap) {
+                if !image.accepts(step, trap) {
                     return Err("reason=bad_user_trap");
                 }
-                Ok(())
+                let mut stop = UserStop {
+                    root: 0x4300_0000,
+                    gateway: image.gateway,
+                    handle: if matches!(index, 3 | 4) {
+                        trap.value
+                    } else {
+                        0
+                    },
+                    instruction: if step == UserStep::Isolation {
+                        trap.pc
+                    } else {
+                        trap.pc - 4
+                    },
+                };
+                if index - 1 == at {
+                    match defect {
+                        Fault::Lost => return Err("reason=bad_user_trap"),
+                        Fault::WrongRoot => stop.root += 4096,
+                        Fault::Remapped => {
+                            stop.gateway += 4096;
+                            stop.instruction += 4096;
+                        }
+                        Fault::Swapped => {
+                            stop.instruction = if step == expected[1] {
+                                exited.pc - 4
+                            } else {
+                                yielded.pc - 4
+                            };
+                        }
+                        Fault::WrongGeneration => stop.handle += 1 << 32,
+                        Fault::WrongSlot => stop.handle ^= 1,
+                        Fault::MissingHandle => stop.handle = 0,
+                        Fault::None => unreachable!(),
+                    }
+                }
+                Ok(stop)
             };
             let result = run(
                 2048,
@@ -117,13 +210,24 @@ fn el0_gateway_requires_lower_el_fault_yield_and_checked_exit() {
                 },
                 &mut marker,
                 None,
-                Some(&mut user),
+                Some(UserProgram {
+                    enter: &mut user,
+                    handoff: None,
+                }),
             );
-            if drop_at == 3 {
+            if matches!(defect, Fault::None) {
                 result.unwrap();
-                assert!(marker.ends_with(" el0=1 isolated=1 svc=2 returned=1 exited=1"));
+                assert!(marker.ends_with(concat!(
+                    " user=1 isolated=1 calls=4 closed=1 stale=1",
+                    " returned=1 exited=1 retired=1"
+                )));
             } else {
-                assert_eq!(result, Err("reason=bad_user_trap"));
+                let reason = if matches!(defect, Fault::Lost) {
+                    "reason=bad_user_trap"
+                } else {
+                    "reason=user_gateway"
+                };
+                assert_eq!(result, Err(reason));
                 assert!(marker.is_empty());
             }
             assert_eq!(index, expected_calls);
@@ -132,6 +236,230 @@ fn el0_gateway_requires_lower_el_fault_yield_and_checked_exit() {
         .unwrap();
         assert_eq!(trace.len(), expected_calls + 1);
     }
+
+    // Feed Nucleus the same signed inputs used in the AArch64 guest. Keep
+    // the bare path above so a missing archive can never count as a read.
+    let output = std::process::Command::new("python3")
+        .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts"))
+        .args(["-B", "-c", "import sys, check_frm01 as f\nfor b in f.staging_files('aarch64').values(): sys.stdout.buffer.write(len(b).to_bytes(2, 'little') + b)"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let mut bytes = output.stdout.as_slice();
+    let [wire, kernel, archive, signed] = core::array::from_fn(|_| {
+        let (prefix, rest) = bytes.split_first_chunk().unwrap();
+        let (part, tail) = rest.split_at(u16::from_le_bytes(*prefix) as usize);
+        bytes = tail;
+        part
+    });
+    assert!(bytes.is_empty());
+    let mut scratch = [0; 4096];
+    let (input, seal) = fos_boot::boot_info::Staging::verify(wire, true, kernel, archive, signed)
+        .unwrap()
+        .prepare(&mut scratch)
+        .unwrap();
+    let mut pages = BootPages::EMPTY;
+    pages.install(Some(input)).unwrap();
+    let store = UserTrap {
+        pc: image.program + 320,
+        syndrome: 0x9200_004f,
+        far: top + 4096,
+        value: top + 4096,
+        ..fault
+    };
+    assert!(!image.accepts(UserStep::BootFile, store));
+    let image = UserImage {
+        boot_file: true,
+        ..image
+    };
+    assert!(image.accepts(UserStep::BootFile, store));
+    for bad in [
+        UserTrap {
+            pc: store.pc + 4,
+            ..store
+        },
+        UserTrap {
+            sp: store.sp - 16,
+            ..store
+        },
+        UserTrap {
+            far: image.info,
+            ..store
+        },
+        UserTrap {
+            value: image.info,
+            ..store
+        },
+        UserTrap {
+            syndrome: fault.syndrome,
+            ..store
+        },
+        UserTrap {
+            syndrome: 0x9600_004f,
+            ..store
+        },
+    ] {
+        assert!(!image.accepts(UserStep::BootFile, bad));
+    }
+    let sequence = [
+        (expected[0], fault),
+        (UserStep::BootFile, store),
+        (expected[1], yielded),
+        (expected[2], close),
+        (expected[3], retry),
+        (expected[4], exited),
+    ];
+    for defect in [
+        Fault::Lost,
+        Fault::WrongRoot,
+        Fault::Remapped,
+        Fault::Swapped,
+        Fault::None,
+    ] {
+        let count = if matches!(defect, Fault::None) { 6 } else { 2 };
+        let trace = fos_lab::cpu::run(1, &[0; 7][..=count], |cpu| {
+            let mut visits = [0; 2];
+            let mut marker = String::new();
+            let mut calls = sequence.into_iter();
+            let mut enter = |step| {
+                cpu.yield_now().map_err(|_| "reason=lab_schedule")?;
+                let (want, trap) = calls.next().unwrap();
+                assert_eq!(step, want);
+                assert!(image.accepts(step, trap));
+                let mut stop = UserStop {
+                    root: 0x4300_0000,
+                    gateway: image.gateway,
+                    instruction: match step {
+                        UserStep::Isolation | UserStep::BootFile => trap.pc,
+                        _ => trap.pc - 4,
+                    },
+                    handle: step.handle_operand(trap.value),
+                };
+                if step == UserStep::BootFile {
+                    match defect {
+                        Fault::Lost => return Err("reason=lost_store"),
+                        Fault::WrongRoot => stop.root += 4096,
+                        Fault::Remapped => stop.gateway += 4096,
+                        Fault::Swapped => stop.instruction = fault.pc,
+                        _ => {}
+                    }
+                }
+                Ok(stop)
+            };
+            let result = run(
+                2048,
+                &mut |id| {
+                    visits[id] += 1;
+                    Ok(visits[id])
+                },
+                &mut marker,
+                None,
+                Some(UserProgram {
+                    enter: &mut enter,
+                    handoff: Some((&seal, &pages)),
+                }),
+            );
+            assert_eq!(calls.len(), sequence.len() - count);
+            if matches!(defect, Fault::None) {
+                result.unwrap();
+                assert!(marker.starts_with(" elf=1 bootfs=1 file=1 root=1"));
+                assert!(marker.ends_with(" returned=1 exited=1 retired=1"));
+            } else {
+                assert!(marker.is_empty());
+                assert_eq!(
+                    result,
+                    Err(if matches!(defect, Fault::Lost) {
+                        "reason=lost_store"
+                    } else {
+                        "reason=user_gateway"
+                    })
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(trace.len(), count + 1);
+    }
+    pages.archive[4096] ^= 1;
+    let mut marker = String::new();
+    assert_eq!(
+        run(
+            2048,
+            &mut |_| panic!("worker before verification"),
+            &mut marker,
+            None,
+            Some(UserProgram {
+                enter: &mut |_| panic!("user before verification"),
+                handoff: Some((&seal, &pages)),
+            })
+        ),
+        Err("reason=bootfs_digest")
+    );
+    assert!(marker.is_empty());
+}
+
+fn user_grant_and_retirement_must_succeed_before_ready() {
+    use fos_boot::nucleus::{UserProgram, UserStep, UserStop, run};
+    // Two units hold the root object and slot. The third must be reserved
+    // for the receiver before the old handle can be invalidated.
+    let boot = |pages, fail_at, with_user: bool| {
+        let mut visits = [0; 2];
+        let mut entries = 0;
+        let mut marker = String::new();
+        let mut enter = |step: UserStep| {
+            entries += 1;
+            let gateway = 0x4100_1000;
+            let instruction = match step {
+                UserStep::Isolation => 0x4100_0000,
+                UserStep::Start { .. } => gateway + 160,
+                UserStep::AfterYield { .. } | UserStep::AfterClose { .. } => gateway + 16,
+                UserStep::AfterBadHandle => gateway + 144,
+                UserStep::BootFile => panic!("no file was supplied"),
+            };
+            Ok(UserStop {
+                root: 0x4300_0000,
+                gateway,
+                instruction,
+                handle: step.handle_operand((1u64 << 32) | 1),
+            })
+        };
+        let result = run(
+            pages,
+            &mut |id| {
+                visits[id] += 1;
+                Ok(visits[id])
+            },
+            &mut marker,
+            fail_at,
+            with_user.then_some(UserProgram {
+                enter: &mut enter,
+                handoff: None,
+            }),
+        );
+        (result, visits, entries, marker)
+    };
+    let (result, visits, entries, marker) = boot(2, None, false);
+    assert_eq!((result, visits, entries), (Ok(()), [2, 2], 0));
+    assert_eq!(marker, " root=1 workers=2 turns=4 resumes=2 idle=1");
+    assert_eq!(
+        boot(2, None, true),
+        (Err("reason=nucleus_region"), [2, 2], 0, String::new())
+    );
+    // Sweep admissions through the final event allocation. A thread_exit
+    // observation alone must never turn failed retirement into readiness.
+    let mut late_failure = false;
+    for nth in 1..=128 {
+        let (result, visits, entries, marker) = boot(3, Some(nth), true);
+        if result.is_ok() {
+            assert_eq!((visits, entries), ([2, 2], 5));
+            assert!(marker.ends_with(" exited=1 retired=1"));
+            assert!(late_failure);
+            return;
+        }
+        assert!(marker.is_empty(), "allocation {nth}");
+        late_failure |= entries == 5 && result == Err("reason=nucleus_retire");
+    }
+    panic!("never reached a fully funded boot");
 }
 
 #[test]
@@ -177,6 +505,86 @@ fn each_boot_worker_needs_its_own_unmapped_lower_guard() {
         for data in (0x41001..0x4100a).filter(|&p| p != 0x41005) {
             assert_eq!(mmu.read_phys(PhysFrame(data), 0), Some(data as u8));
         }
+    }
+}
+
+fn exercise_boot_heap(base: usize) {
+    use core::alloc::Layout;
+    use fos_boot::nucleus::{BootHeap, HEAP_PAGES, HEAP_SIZE, HeapBudget};
+
+    let small = Layout::from_size_align(7, 32).unwrap();
+    let full = Layout::from_size_align(HEAP_SIZE, 4096).unwrap();
+    let mut heap = BootHeap::disabled();
+    assert_eq!(heap.allocate(small), None);
+    for bad in [0, base + 1, usize::MAX - 4095] {
+        assert_eq!(
+            heap.start(bad, HeapBudget::unlimited()),
+            Err("reason=heap_range")
+        );
+    }
+    heap.start(base, HeapBudget::unlimited()).unwrap();
+    assert_eq!(
+        heap.start(base, HeapBudget::unlimited()),
+        Err("reason=heap_reentry")
+    );
+    for layout in [
+        Layout::from_size_align(0, 1).unwrap(),
+        Layout::from_size_align(1, 8192).unwrap(),
+        Layout::from_size_align(HEAP_SIZE + 1, 1).unwrap(),
+    ] {
+        assert_eq!(heap.allocate(layout), None);
+    }
+    let a = heap.allocate(small).unwrap();
+    let b = heap.allocate(small).unwrap();
+    assert_eq!(
+        (a, b, heap.available_pages()),
+        (base, base + 32, HEAP_PAGES - 1)
+    );
+    heap.deallocate(a, small);
+    assert_eq!(heap.allocate(small), Some(a));
+    let large = Layout::from_size_align(HEAP_SIZE - 4096, 4096).unwrap();
+    let rest = heap.allocate(large).unwrap();
+    assert_eq!((rest, heap.available_pages()), (base + 4096, 0));
+    assert_eq!(
+        heap.allocate(Layout::from_size_align(2048, 1).unwrap()),
+        None
+    );
+    heap.deallocate(rest, large);
+    heap.deallocate(a, small);
+    heap.deallocate(b, small);
+    // A cached slab must yield to an allocation of the whole window.
+    assert_eq!(heap.allocate(full), Some(base));
+    assert_eq!(heap.allocate(small), None);
+    heap.deallocate(base, full);
+    assert_eq!(heap.finish(), Ok(true));
+    assert_eq!(heap.available_pages(), HEAP_PAGES);
+    assert_eq!(heap.allocate(small), None);
+
+    for fail_at in 1..=8 {
+        let mut heap = BootHeap::disabled();
+        heap.start(base, HeapBudget::fail_on_refill(fail_at))
+            .unwrap();
+        let mut live = Vec::new();
+        for (i, size) in [16, 32, 64, 128, 256, 512, 1024, 2048]
+            .into_iter()
+            .enumerate()
+        {
+            let layout = Layout::from_size_align(size, size).unwrap();
+            let before = heap.available_pages();
+            if i + 1 == fail_at {
+                assert_eq!(heap.allocate(layout), None);
+                assert_eq!(heap.available_pages(), before);
+                continue;
+            }
+            let addr = heap.allocate(layout).unwrap();
+            assert_eq!(addr, base + 4096 * live.len());
+            live.push((addr, layout));
+        }
+        for (addr, layout) in live {
+            heap.deallocate(addr, layout);
+        }
+        assert_eq!(heap.finish(), Ok(true));
+        assert_eq!(heap.available_pages(), HEAP_PAGES);
     }
 }
 
@@ -247,6 +655,8 @@ fn nucleus_boot_requires_live_resumes_and_balanced_accounting() {
     assert!(run(2048, &mut |_| Ok(1), &mut marker, None, None).is_err());
     assert!(run(2048, &mut |_| Ok(2), &mut marker, None, None).is_err());
     assert!(marker.is_empty());
+
+    user_grant_and_retirement_must_succeed_before_ready();
 }
 
 #[test]
@@ -501,6 +911,64 @@ fn final_efi_map_owns_each_bootstrap_frame_once() {
             free_frames(&bytes[..len], 48, BootRam::ArmVirt, &[loader]).err(),
             Some("live_boot_memory")
         );
+        // A reserved gap splits 64 free pages into two unusable halves.
+        let len = encode(
+            &mut bytes,
+            48,
+            &[(7, 0, 32, 8), (2, 32, 1, 8), (7, 33, 32, 8)],
+        );
+        let split = free_frames(&bytes[..len], 48, BootRam::ArmVirt, &[]).unwrap();
+        assert!(!split.prepare_heap(|_, _| true));
+        assert_eq!(split.available(), 64);
+
+        // Reserve [5, 69) across two bitmap words and leave the final three
+        // pages available. Neither an unmapped span nor an unaudited pool
+        // can reach the allocator.
+        let len = encode(&mut bytes, 48, &[(2, 0, 5, 8), (7, 5, 67, 8)]);
+        let start = base + 5 * page;
+        for leak in [false, true] {
+            let mut pool = free_frames(&bytes[..len], 48, BootRam::ArmVirt, &[]).unwrap();
+            assert!(!pool.prepare_heap(|addr, _| addr != start));
+            assert!(pool.prepare_heap(|addr, n| addr != start || n == 64 * page));
+            assert_eq!(
+                pool.with_heap::<()>(|_, _| panic!()),
+                Err("reason=heap_busy")
+            );
+            assert_eq!(pool.census_twice(), Ok(67));
+            let held = pool.allocate().unwrap();
+            assert_eq!(
+                pool.with_heap::<()>(|_, _| panic!()),
+                Err("reason=heap_busy")
+            );
+            drop(held);
+            let result = pool.with_heap(|addr, free| {
+                assert_eq!((addr, free, pool.available()), (start, 3, 3));
+                assert_eq!(pool.allocate().unwrap().address(), base + 69 * page);
+                if leak {
+                    use fos_boot::nucleus::{BootHeap, HeapBudget};
+                    let mut heap = BootHeap::disabled();
+                    heap.start(addr as usize, HeapBudget::unlimited())?;
+                    assert!(heap.allocate(core::alloc::Layout::new::<usize>()).is_some());
+                    heap.finish()?;
+                } else {
+                    exercise_boot_heap(addr as usize);
+                }
+                Ok(())
+            });
+            if leak {
+                assert_eq!(result, Err("reason=heap_leak"));
+                assert_eq!(pool.available(), 3);
+                assert_eq!(pool.census_twice(), Err("outstanding_boot_frame"));
+            } else {
+                assert_eq!(result, Ok(()));
+                assert_eq!(pool.available(), 67);
+                assert_eq!(
+                    pool.with_heap::<()>(|_, _| panic!()),
+                    Err("reason=heap_unplanned")
+                );
+                assert_eq!(pool.census_twice(), Ok(67));
+            }
+        }
         Ok(())
     })
     .unwrap();
