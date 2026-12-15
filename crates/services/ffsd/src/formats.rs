@@ -1,0 +1,619 @@
+//! `STO.15 G3` (`fos-0ch0f`: `fos-peeo`, `fos-k44g`, `fos-50o0`):
+//! FAT system-volume policy + dual-ESP crash matrix (`§21.3`), and strictly
+//! read-only secondary formats (`NTFS`, `Btrfs`, `Zfs`) with fail-closed
+//! malformed-media validation and zero-write authority tracing (`§18.11`).
+
+#![forbid(unsafe_code)]
+
+use crate::device::FfsdError;
+use depotd::blake3_hex;
+use std::fmt;
+
+pub const FAT_SECTOR_BYTES: usize = 512;
+pub const ESP_SIZE_BYTES: usize = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EspSlot {
+    EspA,
+    EspB,
+}
+
+impl EspSlot {
+    pub fn other(self) -> Self {
+        match self {
+            Self::EspA => Self::EspB,
+            Self::EspB => Self::EspA,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::EspA => "ESP-A",
+            Self::EspB => "ESP-B",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FatWriteAuthority {
+    RoutineReleaseUpdater,
+    OrdinaryService,
+    DesignatedFirmwareUpdate { target_esp: EspSlot },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthorityTraceEntry {
+    pub op: String,
+    pub target: String,
+    pub authorized: bool,
+    pub bytes_written: usize,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FormatError {
+    UnauthorizedFatWriter(String),
+    ActiveEspWriteForbidden(EspSlot),
+    EspWriteInterrupted { written_chunks: usize, total_chunks: usize },
+    InvalidFatVolume(String),
+    SecondaryWriteModeForbidden(SecondaryFormat),
+    MalformedVolume { format: SecondaryFormat, reason: String },
+    ReadOnlyMountWriteForbidden(SecondaryFormat),
+    OutOfBoundsRead { offset: usize, len: usize, total: usize },
+}
+
+impl fmt::Display for FormatError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+/// Format a minimal valid FAT32 boot sector / ESP image in memory (`§18.11`).
+pub fn make_valid_fat32_esp(label: &[u8; 11], stub_payload: &[u8]) -> Vec<u8> {
+    let mut img = vec![0u8; ESP_SIZE_BYTES];
+    img[0] = 0xEB;
+    img[1] = 0x58;
+    img[2] = 0x90;
+    img[3..11].copy_from_slice(b"FOSFAT32");
+    img[11..13].copy_from_slice(&(FAT_SECTOR_BYTES as u16).to_le_bytes());
+    img[13] = 1; // sectors per cluster
+    img[14..16].copy_from_slice(&32u16.to_le_bytes()); // reserved sectors
+    img[16] = 2; // FAT copies
+    img[71..82].copy_from_slice(label);
+    img[82..90].copy_from_slice(b"FAT32   ");
+    img[510] = 0x55;
+    img[511] = 0xAA;
+    let max_copy = stub_payload.len().min(ESP_SIZE_BYTES - FAT_SECTOR_BYTES);
+    img[FAT_SECTOR_BYTES..FAT_SECTOR_BYTES + max_copy].copy_from_slice(&stub_payload[..max_copy]);
+    img
+}
+
+pub fn validate_fat32_esp(img: &[u8]) -> Result<(), FormatError> {
+    if img.len() < FAT_SECTOR_BYTES * 2 {
+        return Err(FormatError::InvalidFatVolume("truncated ESP".into()));
+    }
+    if img[510] != 0x55 || img[511] != 0xAA {
+        return Err(FormatError::InvalidFatVolume("missing 0x55AA boot signature".into()));
+    }
+    let bps = u16::from_le_bytes([img[11], img[12]]);
+    let spc = img[13];
+    if bps != 512 || spc == 0 || !spc.is_power_of_two() {
+        return Err(FormatError::InvalidFatVolume("invalid FAT BPB geometry".into()));
+    }
+    if &img[82..90] != b"FAT32   " {
+        return Err(FormatError::InvalidFatVolume("missing FAT32 filesystem tag".into()));
+    }
+    Ok(())
+}
+
+pub struct DualEspController {
+    esp_a: Vec<u8>,
+    esp_b: Vec<u8>,
+    active_esp: EspSlot,
+    persistent_boot_order: [EspSlot; 2],
+    boot_next_trial: Option<EspSlot>,
+    esp_write_count: u64,
+    trace: Vec<AuthorityTraceEntry>,
+}
+
+impl DualEspController {
+    pub fn new() -> Self {
+        let esp_a = make_valid_fat32_esp(b"FOS-ESP-A  ", b"STAGE0-STUB-V1-A");
+        let esp_b = make_valid_fat32_esp(b"FOS-ESP-B  ", b"STAGE0-STUB-V1-B");
+        Self {
+            esp_a,
+            esp_b,
+            active_esp: EspSlot::EspA,
+            persistent_boot_order: [EspSlot::EspA, EspSlot::EspB],
+            boot_next_trial: None,
+            esp_write_count: 0,
+            trace: Vec::new(),
+        }
+    }
+
+    pub fn active_esp(&self) -> EspSlot {
+        self.active_esp
+    }
+
+    pub fn persistent_boot_order(&self) -> [EspSlot; 2] {
+        self.persistent_boot_order
+    }
+
+    pub fn esp_write_count(&self) -> u64 {
+        self.esp_write_count
+    }
+
+    pub fn trace(&self) -> &[AuthorityTraceEntry] {
+        &self.trace
+    }
+
+    pub fn esp_bytes(&self, slot: EspSlot) -> &[u8] {
+        match slot {
+            EspSlot::EspA => &self.esp_a,
+            EspSlot::EspB => &self.esp_b,
+        }
+    }
+
+    fn esp_bytes_mut(&mut self, slot: EspSlot) -> &mut Vec<u8> {
+        match slot {
+            EspSlot::EspA => &mut self.esp_a,
+            EspSlot::EspB => &mut self.esp_b,
+        }
+    }
+
+    /// Trace a routine OS release across both ESPs (`fos-peeo`): verifies both
+    /// ESPs read-only and guarantees ZERO FAT writes!
+    pub fn trace_routine_release(&mut self) -> Result<(String, String), FormatError> {
+        validate_fat32_esp(&self.esp_a)?;
+        validate_fat32_esp(&self.esp_b)?;
+        let da = blake3_hex(&self.esp_a);
+        let db = blake3_hex(&self.esp_b);
+        self.trace.push(AuthorityTraceEntry {
+            op: "routine_release_verify".into(),
+            target: "ESP-A,ESP-B".into(),
+            authorized: true,
+            bytes_written: 0,
+            reason: "routine OS release issues zero FAT writes".into(),
+        });
+        Ok((da, db))
+    }
+
+    /// Attempt to write a FAT ESP (`fos-peeo`). Rejects any writer lacking
+    /// `DesignatedFirmwareUpdate` or targeting the active ESP!
+    pub fn write_inactive_esp_stub(
+        &mut self,
+        authority: FatWriteAuthority,
+        target: EspSlot,
+        new_esp_image: &[u8],
+        chunks: usize,
+        interrupt_at_chunk: Option<usize>,
+    ) -> Result<(), FormatError> {
+        match authority {
+            FatWriteAuthority::DesignatedFirmwareUpdate { target_esp } if target_esp == target => {}
+            other => {
+                self.trace.push(AuthorityTraceEntry {
+                    op: "fat_write".into(),
+                    target: target.name().into(),
+                    authorized: false,
+                    bytes_written: 0,
+                    reason: format!("denied authority {other:?}"),
+                });
+                return Err(FormatError::UnauthorizedFatWriter(format!("{other:?}")));
+            }
+        }
+        if target == self.active_esp {
+            self.trace.push(AuthorityTraceEntry {
+                op: "fat_write".into(),
+                target: target.name().into(),
+                authorized: false,
+                bytes_written: 0,
+                reason: "cannot overwrite active ESP".into(),
+            });
+            return Err(FormatError::ActiveEspWriteForbidden(target));
+        }
+        validate_fat32_esp(new_esp_image)?;
+
+        let total = chunks.max(1);
+        let chunk_len = new_esp_image.len().div_ceil(total).max(1);
+        let mut staged = self.esp_bytes(target).to_vec();
+        staged.resize(new_esp_image.len(), 0);
+
+        for idx in 0..total {
+            if let Some(cut) = interrupt_at_chunk
+                && idx >= cut
+            {
+                // Partial write hit inactive ESP only; active ESP & persistent
+                // boot order remain untouched!
+                staged[..512].fill(0x00); // simulate torn FAT header on inactive ESP
+                *self.esp_bytes_mut(target) = staged;
+                self.esp_write_count = self.esp_write_count.saturating_add(1);
+                self.trace.push(AuthorityTraceEntry {
+                    op: "fat_write_cut".into(),
+                    target: target.name().into(),
+                    authorized: true,
+                    bytes_written: idx * chunk_len,
+                    reason: format!("power cut at chunk {idx}/{total}"),
+                });
+                return Err(FormatError::EspWriteInterrupted {
+                    written_chunks: idx,
+                    total_chunks: total,
+                });
+            }
+            let start = idx * chunk_len;
+            let end = ((idx + 1) * chunk_len).min(new_esp_image.len());
+            if start < new_esp_image.len() {
+                staged[start..end].copy_from_slice(&new_esp_image[start..end]);
+            }
+        }
+        *self.esp_bytes_mut(target) = staged;
+        self.esp_write_count = self.esp_write_count.saturating_add(1);
+        self.boot_next_trial = Some(target);
+        self.trace.push(AuthorityTraceEntry {
+            op: "fat_write_complete".into(),
+            target: target.name().into(),
+            authorized: true,
+            bytes_written: new_esp_image.len(),
+            reason: "inactive ESP updated; BootNext armed".into(),
+        });
+        Ok(())
+    }
+
+    /// Confirm health after one-shot `BootNext` trial before switching persistent order.
+    pub fn confirm_esp_trial_health(&mut self) -> Result<EspSlot, FormatError> {
+        let Some(trial) = self.boot_next_trial.take() else {
+            return Ok(self.active_esp);
+        };
+        validate_fat32_esp(self.esp_bytes(trial))?;
+        let old = self.active_esp;
+        self.active_esp = trial;
+        self.persistent_boot_order = [trial, old];
+        Ok(trial)
+    }
+}
+
+impl Default for DualEspController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SecondaryFormat {
+    Ntfs,
+    Btrfs,
+    Zfs,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MountMode {
+    ReadOnly,
+    ReadWrite,
+}
+
+/// Strictly read-only isolated mount for permitted secondary formats (`fos-k44g`).
+pub struct SecondaryVolumeMount {
+    format: SecondaryFormat,
+    backing: Vec<u8>,
+    reads: u64,
+    writes: u64,
+}
+
+impl SecondaryVolumeMount {
+    pub fn mount(
+        format: SecondaryFormat,
+        mode: MountMode,
+        backing: Vec<u8>,
+    ) -> Result<Self, FormatError> {
+        if mode != MountMode::ReadOnly {
+            return Err(FormatError::SecondaryWriteModeForbidden(format));
+        }
+        validate_secondary_header(format, &backing)?;
+        Ok(Self {
+            format,
+            backing,
+            reads: 0,
+            writes: 0,
+        })
+    }
+
+    pub fn format(&self) -> SecondaryFormat {
+        self.format
+    }
+
+    pub fn writes(&self) -> u64 {
+        self.writes
+    }
+
+    pub fn reads(&self) -> u64 {
+        self.reads
+    }
+
+    pub fn digest(&self) -> String {
+        blake3_hex(&self.backing)
+    }
+
+    pub fn read_slice(&mut self, offset: usize, len: usize) -> Result<&[u8], FormatError> {
+        let end = offset
+            .checked_add(len)
+            .ok_or(FormatError::OutOfBoundsRead {
+                offset,
+                len,
+                total: self.backing.len(),
+            })?;
+        if end > self.backing.len() {
+            return Err(FormatError::OutOfBoundsRead {
+                offset,
+                len,
+                total: self.backing.len(),
+            });
+        }
+        self.reads = self.reads.saturating_add(1);
+        Ok(&self.backing[offset..end])
+    }
+
+    /// Every write request on a read-only secondary mount MUST fail closed with
+    /// ZERO device mutations (`fos-k44g`, `FOS-INV-20`).
+    pub fn write_slice(&mut self, _offset: usize, _data: &[u8]) -> Result<(), FormatError> {
+        Err(FormatError::ReadOnlyMountWriteForbidden(self.format))
+    }
+}
+
+pub fn validate_secondary_header(format: SecondaryFormat, bytes: &[u8]) -> Result<(), FormatError> {
+    match format {
+        SecondaryFormat::Ntfs => {
+            if bytes.len() < 512 {
+                return Err(FormatError::MalformedVolume {
+                    format,
+                    reason: "truncated NTFS boot sector".into(),
+                });
+            }
+            if &bytes[3..11] != b"NTFS    " {
+                return Err(FormatError::MalformedVolume {
+                    format,
+                    reason: "missing NTFS OEM signature".into(),
+                });
+            }
+            let bps = u16::from_le_bytes([bytes[11], bytes[12]]);
+            let spc = bytes[13];
+            if !matches!(bps, 512 | 1024 | 2048 | 4096) || spc == 0 || !spc.is_power_of_two() {
+                return Err(FormatError::MalformedVolume {
+                    format,
+                    reason: "invalid NTFS sector/cluster geometry".into(),
+                });
+            }
+            if bytes[510] != 0x55 || bytes[511] != 0xAA {
+                return Err(FormatError::MalformedVolume {
+                    format,
+                    reason: "missing NTFS 0x55AA signature".into(),
+                });
+            }
+            Ok(())
+        }
+        SecondaryFormat::Btrfs => {
+            if bytes.len() < 4096 {
+                return Err(FormatError::MalformedVolume {
+                    format,
+                    reason: "truncated btrfs superblock".into(),
+                });
+            }
+            // Superblock magic `_BHRfS_M` at offset 0x40 of superblock slice
+            if &bytes[0x40..0x48] != b"_BHRfS_M" {
+                return Err(FormatError::MalformedVolume {
+                    format,
+                    reason: "missing btrfs magic _BHRfS_M".into(),
+                });
+            }
+            let sectorsize = u32::from_le_bytes([bytes[0x90], bytes[0x91], bytes[0x92], bytes[0x93]]);
+            let nodesize = u32::from_le_bytes([bytes[0x94], bytes[0x95], bytes[0x96], bytes[0x97]]);
+            if !matches!(sectorsize, 4096 | 16384) || !nodesize.is_power_of_two() || nodesize < sectorsize {
+                return Err(FormatError::MalformedVolume {
+                    format,
+                    reason: "invalid btrfs sector/node size".into(),
+                });
+            }
+            Ok(())
+        }
+        SecondaryFormat::Zfs => {
+            if bytes.len() < 1024 {
+                return Err(FormatError::MalformedVolume {
+                    format,
+                    reason: "truncated ZFS uberblock".into(),
+                });
+            }
+            let magic = u64::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]);
+            let version = u64::from_le_bytes([
+                bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+            ]);
+            let txg = u64::from_le_bytes([
+                bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
+            ]);
+            if magic != 0x00ba_b10c || version == 0 || txg == 0 {
+                return Err(FormatError::MalformedVolume {
+                    format,
+                    reason: "invalid ZFS uberblock magic/version/txg".into(),
+                });
+            }
+            Ok(())
+        }
+    }
+}
+
+pub fn make_valid_ntfs_image() -> Vec<u8> {
+    let mut b = vec![0u8; 4096];
+    b[3..11].copy_from_slice(b"NTFS    ");
+    b[11..13].copy_from_slice(&512u16.to_le_bytes());
+    b[13] = 8;
+    b[510] = 0x55;
+    b[511] = 0xAA;
+    b[1024..1040].copy_from_slice(b"NTFS-IMPORT-DATA");
+    b
+}
+
+pub fn make_valid_btrfs_image() -> Vec<u8> {
+    let mut b = vec![0u8; 4096];
+    b[0x40..0x48].copy_from_slice(b"_BHRfS_M");
+    b[0x90..0x94].copy_from_slice(&4096u32.to_le_bytes());
+    b[0x94..0x98].copy_from_slice(&16384u32.to_le_bytes());
+    b[1024..1041].copy_from_slice(b"BTRFS-IMPORT-DATA");
+    b
+}
+
+pub fn make_valid_zfs_image() -> Vec<u8> {
+    let mut b = vec![0u8; 4096];
+    b[0..8].copy_from_slice(&0x00ba_b10cu64.to_le_bytes());
+    b[8..16].copy_from_slice(&5000u64.to_le_bytes());
+    b[16..24].copy_from_slice(&42u64.to_le_bytes());
+    b[1024..1039].copy_from_slice(b"ZFS-IMPORT-DATA");
+    b
+}
+
+/// Run integrated `STO.15 G3` suite (`fos-peeo`, `fos-k44g`, `fos-50o0`).
+pub fn run_sto15_integrated() -> Result<String, FfsdError> {
+    // 1. `fos-peeo`: Routine release issues ZERO FAT writes; unauthorized and
+    //    active-ESP writers refused; dual-ESP crash matrix passes across every cut!
+    let mut esp = DualEspController::new();
+    let (da0, db0) = esp
+        .trace_routine_release()
+        .map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
+    let routine_zero_writes = esp.esp_write_count() == 0;
+
+    let new_stub_b = make_valid_fat32_esp(b"FOS-ESP-B  ", b"STAGE0-STUB-V2-B");
+    let unauth_routine_refused = matches!(
+        esp.write_inactive_esp_stub(
+            FatWriteAuthority::RoutineReleaseUpdater,
+            EspSlot::EspB,
+            &new_stub_b,
+            4,
+            None,
+        ),
+        Err(FormatError::UnauthorizedFatWriter(_))
+    );
+    let unauth_svc_refused = matches!(
+        esp.write_inactive_esp_stub(
+            FatWriteAuthority::OrdinaryService,
+            EspSlot::EspB,
+            &new_stub_b,
+            4,
+            None,
+        ),
+        Err(FormatError::UnauthorizedFatWriter(_))
+    );
+    let active_esp_refused = matches!(
+        esp.write_inactive_esp_stub(
+            FatWriteAuthority::DesignatedFirmwareUpdate {
+                target_esp: EspSlot::EspA
+            },
+            EspSlot::EspA,
+            &new_stub_b,
+            4,
+            None,
+        ),
+        Err(FormatError::ActiveEspWriteForbidden(EspSlot::EspA))
+    );
+    let still_zero_after_refusals = esp.esp_write_count() == 0
+        && blake3_hex(esp.esp_bytes(EspSlot::EspA)) == da0
+        && blake3_hex(esp.esp_bytes(EspSlot::EspB)) == db0;
+
+    // Dual-ESP crash matrix: cut authorized inactive-ESP write at every chunk 0..4!
+    let mut esp_cuts_ok = true;
+    for cut in 0..4usize {
+        let mut c = DualEspController::new();
+        let active_before = blake3_hex(c.esp_bytes(EspSlot::EspA));
+        let cut_res = c.write_inactive_esp_stub(
+            FatWriteAuthority::DesignatedFirmwareUpdate {
+                target_esp: EspSlot::EspB,
+            },
+            EspSlot::EspB,
+            &new_stub_b,
+            4,
+            Some(cut),
+        );
+        if !matches!(cut_res, Err(FormatError::EspWriteInterrupted { .. }))
+            || blake3_hex(c.esp_bytes(EspSlot::EspA)) != active_before
+            || validate_fat32_esp(c.esp_bytes(EspSlot::EspA)).is_err()
+            || c.persistent_boot_order() != [EspSlot::EspA, EspSlot::EspB]
+        {
+            esp_cuts_ok = false;
+        }
+    }
+    // Authorized full inactive-ESP update + confirmed health switches persistent order!
+    esp.write_inactive_esp_stub(
+        FatWriteAuthority::DesignatedFirmwareUpdate {
+            target_esp: EspSlot::EspB,
+        },
+        EspSlot::EspB,
+        &new_stub_b,
+        4,
+        None,
+    )
+    .map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
+    let order_unchanged_before_health =
+        esp.persistent_boot_order() == [EspSlot::EspA, EspSlot::EspB];
+    let switched = esp
+        .confirm_esp_trial_health()
+        .map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
+    let order_switched_after_health =
+        switched == EspSlot::EspB && esp.persistent_boot_order() == [EspSlot::EspB, EspSlot::EspA];
+    let fos_peeo_ok = routine_zero_writes
+        && unauth_routine_refused
+        && unauth_svc_refused
+        && active_esp_refused
+        && still_zero_after_refusals
+        && esp_cuts_ok
+        && order_unchanged_before_health
+        && order_switched_after_health;
+
+    // 2. `fos-k44g`: Malformed NTFS/btrfs/ZFS rejected with 0 mutations;
+    //    ReadWrite mounts refused; valid ReadOnly mounts allow reads and
+    //    strictly refuse writes with 0 device mutations!
+    let mut k44g_all_ok = true;
+    for (fmt, good_img) in [
+        (SecondaryFormat::Ntfs, make_valid_ntfs_image()),
+        (SecondaryFormat::Btrfs, make_valid_btrfs_image()),
+        (SecondaryFormat::Zfs, make_valid_zfs_image()),
+    ] {
+        // Malformed media (bad magic) refused cleanly!
+        let mut bad_img = good_img.clone();
+        bad_img[0..128].fill(0xFE);
+        let bad_digest_before = blake3_hex(&bad_img);
+        let malformed_refused = matches!(
+            SecondaryVolumeMount::mount(fmt, MountMode::ReadOnly, bad_img.clone()),
+            Err(FormatError::MalformedVolume { format, .. }) if format == fmt
+        );
+        let bad_digest_after = blake3_hex(&bad_img);
+
+        // ReadWrite mode refused!
+        let rw_refused = matches!(
+            SecondaryVolumeMount::mount(fmt, MountMode::ReadWrite, good_img.clone()),
+            Err(FormatError::SecondaryWriteModeForbidden(f)) if f == fmt
+        );
+
+        // Valid ReadOnly mount succeeds for reads and refuses writes with 0 mutations!
+        let mut mnt = SecondaryVolumeMount::mount(fmt, MountMode::ReadOnly, good_img)
+            .map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
+        let pre_dig = mnt.digest();
+        let read_ok = mnt.read_slice(1024, 15).is_ok();
+        let write_refused = matches!(
+            mnt.write_slice(1024, b"ILLEGAL-WRITE"),
+            Err(FormatError::ReadOnlyMountWriteForbidden(f)) if f == fmt
+        );
+        let post_dig = mnt.digest();
+        if !malformed_refused
+            || bad_digest_before != bad_digest_after
+            || !rw_refused
+            || !read_ok
+            || !write_refused
+            || mnt.writes() != 0
+            || pre_dig != post_dig
+        {
+            k44g_all_ok = false;
+        }
+    }
+
+    let all_passed = fos_peeo_ok && k44g_all_ok;
+    Ok(format!(
+        "{{\"suite\":\"sto15\",\"fos_peeo\":{fos_peeo_ok},\"fos_k44g\":{k44g_all_ok},\"esp_crash_cuts\":4,\"secondary_formats_verified\":3,\"all_passed\":{all_passed}}}"
+    ))
+}

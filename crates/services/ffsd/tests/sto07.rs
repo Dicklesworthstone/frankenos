@@ -1,0 +1,47 @@
+//! `STO.07 G2` integration tests (`fos-h6yqt`: `fos-926s`, `fos-du26`, `fos-jzeq`).
+#![forbid(unsafe_code)]
+
+use ffsd::change_notify::run_sto07_integrated;
+use std::env;
+use std::path::PathBuf;
+use std::process::Command;
+
+#[test]
+fn fos_926s_fos_du26_publication_rename_overflow_rescan_and_pl_build() {
+    let out = run_sto07_integrated().expect("run_sto07_integrated");
+    assert!(out.contains("\"fos_926s\":true"), "fos-926s failed: {out}");
+    assert!(out.contains("\"fos_du26\":true"), "fos-du26 failed: {out}");
+    assert!(out.contains("\"fos_jzeq\":true"), "fos-jzeq failed: {out}");
+    assert!(out.contains("\"pl_build_overflows\":0"), "overflow during PL-build: {out}");
+    assert!(out.contains("\"all_passed\":true"), "unexpected: {out}");
+}
+
+#[test]
+fn fos_jzeq_python_e2e_harness_passes() {
+    let bin = env::var("FOS_TEST_BIN")
+        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_ffsd").to_string());
+    let repo_root = env::var("FOS_REPO_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .and_then(|p| p.parent())
+                .and_then(|p| p.parent())
+                .expect("repo root")
+                .to_path_buf()
+        });
+    let out = Command::new("python3")
+        .arg("-IB")
+        .arg(repo_root.join("scripts/test_sto07_e2e.py"))
+        .arg("--bin")
+        .arg(&bin)
+        .current_dir(&repo_root)
+        .output()
+        .expect("invoke test_sto07_e2e.py");
+    assert!(
+        out.status.success(),
+        "test_sto07_e2e.py failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
