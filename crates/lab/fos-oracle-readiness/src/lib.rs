@@ -3,6 +3,7 @@
 //! `fos-reference::Model` and `fos-lab::oracle::check`.
 #![forbid(unsafe_code)]
 
+pub mod g1;
 pub mod sha256;
 
 use crate::sha256::sha256_hex;

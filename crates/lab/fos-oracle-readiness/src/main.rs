@@ -1,6 +1,7 @@
 //! `fos-oracle-readiness` CLI entrypoint (`LAB.11` `fos-t6oo6`, `LAB.04` `fos-3iml4` / `fos-wse`).
 #![forbid(unsafe_code)]
 
+use fos_oracle_readiness::g1::{G1OracleReport, run_g1_case};
 use fos_oracle_readiness::{
     HandWorkedReport, SeededFaultReport, VALID_PAGE_SIZES, run_fos_1iq_double_refund,
     run_fos_lt0_controls, run_fos_ofj_controls, run_fos_vfw_foreign_reference_survival,
@@ -251,15 +252,79 @@ fn cmd_lab04_row(args: &[String]) -> ExitCode {
     }
 }
 
+fn format_g1_report(rep: &G1OracleReport) -> String {
+    let fail_step = match rep.failing_step {
+        Some(s) => s.to_string(),
+        None => "null".to_string(),
+    };
+    let exp_fault = match rep.expected_fault {
+        Some(f) => jesc(f),
+        None => "null".to_string(),
+    };
+    let obs_fault = match &rep.observed_fault {
+        Some(f) => jesc(f),
+        None => "null".to_string(),
+    };
+    format!(
+        "{{\"status\":{},\"evidence_class\":\"FixtureReadiness\",\"unit\":{},\"case_id\":{},\"page_size\":{},\"expects_fault\":{},\"passed\":{},\"failing_step\":{},\"expected_fault\":{},\"observed_fault\":{},\"expected_state\":{},\"observed_state\":{},\"step_count\":{},\"trace_sha256\":{}}}",
+        jesc(if rep.passed { "passed" } else { "failed" }),
+        jesc(rep.unit),
+        jesc(rep.case_id),
+        rep.page_size,
+        rep.expects_fault,
+        rep.passed,
+        fail_step,
+        exp_fault,
+        obs_fault,
+        jesc(&rep.expected_state),
+        jesc(&rep.observed_state),
+        rep.step_count,
+        jesc(&rep.trace_sha256),
+    )
+}
+
+fn cmd_lab04_g1(args: &[String]) -> ExitCode {
+    let Some(case_id) = args.first() else {
+        println!(
+            "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":\"usage: fos-oracle-readiness lab04-g1 <case-id>\"}}"
+        );
+        return ExitCode::from(2);
+    };
+    if args.len() != 1 {
+        println!(
+            "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":\"unexpected trailing args for lab04-g1\"}}"
+        );
+        return ExitCode::from(2);
+    }
+    match run_g1_case(case_id) {
+        Ok(rep) => {
+            println!("{}", format_g1_report(&rep));
+            if rep.passed {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        Err(msg) => {
+            println!(
+                "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":{}}}",
+                jesc(&msg)
+            );
+            ExitCode::from(2)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some((cmd, rest)) = args.split_first() else {
-        eprintln!("usage: fos-oracle-readiness <lab11-trace|lab04-row> ...");
+        eprintln!("usage: fos-oracle-readiness <lab11-trace|lab04-row|lab04-g1> ...");
         return ExitCode::from(2);
     };
     match cmd.as_str() {
         "lab11-trace" => cmd_lab11_trace(rest),
         "lab04-row" => cmd_lab04_row(rest),
+        "lab04-g1" => cmd_lab04_g1(rest),
         other => {
             println!(
                 "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":{}}}",

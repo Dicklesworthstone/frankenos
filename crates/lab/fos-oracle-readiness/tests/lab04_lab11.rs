@@ -145,4 +145,23 @@ fn fos_ofj_quiescence_and_obligation_linearity_controls() {
         );
         assert_eq!(active_guest.observed_fault, "Quiescence");
     }
+
+    // `LAB.04 G1 readiness` (`fos-qpdoa`: `fos-xrf8`, `fos-1t1z`): verify all 15 frozen G1 cases
+    // deterministically and prove every seeded defect stops at its exact first invalid transition!
+    for &case_id in fos_oracle_readiness::g1::FROZEN_G1_CASE_IDS {
+        let rep1 = fos_oracle_readiness::g1::run_g1_case(case_id).expect("G1 case runs");
+        let rep2 = fos_oracle_readiness::g1::run_g1_case(case_id).expect("G1 replay runs");
+        assert!(rep1.passed, "G1 case `{case_id}` failed: {rep1:?}");
+        assert_eq!(rep1.trace_sha256, rep2.trace_sha256, "replay determinism");
+        if rep1.expects_fault {
+            assert!(
+                rep1.failing_step.is_some() && rep1.observed_fault.is_some(),
+                "seeded fault `{case_id}` must report failing_step and observed_fault"
+            );
+        } else {
+            assert_eq!(rep1.failing_step, None);
+            assert_eq!(rep1.observed_fault, None);
+        }
+    }
+    assert!(fos_oracle_readiness::g1::run_g1_case("unknown-case").is_err());
 }

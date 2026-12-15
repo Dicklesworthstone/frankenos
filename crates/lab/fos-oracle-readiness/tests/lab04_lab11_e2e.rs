@@ -14,6 +14,7 @@ fn lab11_and_lab04_e2e_harnesses_pass_all_cases() {
     for (script, expected_cases) in [
         ("scripts/test_lab11_e2e.py", 6usize),
         ("scripts/test_lab04_e2e.py", 12usize),
+        ("scripts/test_lab04_g1_e2e.py", 15usize),
     ] {
         let output = Command::new("python3")
             .args(["-IB", script, "--bin"])
