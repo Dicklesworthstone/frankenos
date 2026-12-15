@@ -107,9 +107,9 @@ pub const fn validate_el1_leaf(desc: u64) -> Result<(), MmuError> {
 /// strict hardware-enforced W^X (`SCTLR_EL1.WXN = 1`, FOS-INV-11):
 /// - L1[0] (`0x0000_0000..0x4000_0000`): 1 GiB Device-nGnRnE MMIO block (PL011, GIC, flash) `RW + UXN + PXN`.
 /// - L1[1] (`0x4000_0000..0x8000_0000`): L2 table of 512 × 2 MiB Normal WBWA blocks, all `RW + UXN + PXN`.
-/// - Up to two 2 MiB blocks covering `[text_start, text_end)` and `guard_vaddr` are split into
+/// - Up to two 2 MiB blocks covering text, both guards and BootInfo are split into
 ///   4 KiB L3 pages: `[text_start, text_end)` mapped strictly `RO + X + UXN` (`PXN = 0`),
-///   `guard_vaddr` unmapped, BootInfo RO + UXN + PXN, other pages RW + UXN + PXN.
+///   both guards unmapped, BootInfo RO + UXN + PXN, other pages RW + UXN + PXN.
 #[repr(C, align(4096))]
 pub struct EarlyArmTables {
     pub l1: TranslationTable,
@@ -170,6 +170,69 @@ impl EarlyArmTables {
             && self.ram_entry(root, page) == Some((page | flags, PAGE_SIZE_4K))
     }
 
+    /// Convert only the four reserved identity leaves, before TTBR0 installation.
+    /// No new virtual alias of the executable pages exists at either privilege.
+    pub fn install_user_image(
+        &mut self,
+        root: u64,
+        image: crate::vectors::UserImage,
+    ) -> Result<(), MmuError> {
+        if !image.valid() || !self.maps_boot_info(root, image.info) {
+            return Err(MmuError::OutOfEarlyRange);
+        }
+        let pages = [
+            image.program,
+            image.gateway,
+            image.stack,
+            image.stack + PAGE_SIZE_4K,
+        ];
+        for (i, addr) in pages.into_iter().enumerate() {
+            let expected = make_el1_page_4k(addr, i >= 2, i < 2, false, false)?;
+            if self.ram_entry(root, addr) != Some((expected, PAGE_SIZE_4K)) {
+                return Err(MmuError::OutOfEarlyRange);
+            }
+        }
+        for (i, addr) in pages.into_iter().enumerate() {
+            let link = self.l2_ram.entries[((addr >> 21) & 511) as usize];
+            let table = if link & ADDR_MASK_4K == root + core::mem::offset_of!(Self, l3_a) as u64 {
+                &mut self.l3_a
+            } else {
+                &mut self.l3_b
+            };
+            let leaf = &mut table.entries[((addr >> 12) & 511) as usize];
+            *leaf |= DESC_AP_USER | DESC_NG | DESC_PXN;
+            if i < 2 {
+                *leaf &= !DESC_UXN;
+            } else if i == 3 {
+                *leaf |= DESC_AP_RO_EL1;
+            }
+        }
+        if !self.maps_user_image(root, image) {
+            return Err(MmuError::WritableAndExecutable);
+        }
+        Ok(())
+    }
+
+    /// Recheck exact address, memory type, access and execute bits at each trap.
+    pub fn maps_user_image(&self, root: u64, image: crate::vectors::UserImage) -> bool {
+        let common = DESC_VALID
+            | DESC_TABLE_OR_PAGE
+            | DESC_AF
+            | DESC_ATTR_NORMAL
+            | DESC_SH_INNER
+            | DESC_NG
+            | DESC_PXN
+            | DESC_AP_USER;
+        let matches =
+            |addr, flags| self.ram_entry(root, addr) == Some((addr | common | flags, PAGE_SIZE_4K));
+        image.valid()
+            && self.maps_boot_info(root, image.info)
+            && matches(image.program, DESC_AP_RO_EL1)
+            && matches(image.gateway, DESC_AP_RO_EL1)
+            && matches(image.stack, DESC_UXN)
+            && matches(image.stack + PAGE_SIZE_4K, DESC_UXN | DESC_AP_RO_EL1)
+    }
+
     /// Verify every page or block of a writable, non-executable EL1 data span.
     pub fn maps_boot_data(&self, root: u64, start: u64, len: u64) -> bool {
         let Some(end) = start.checked_add(len) else {
@@ -220,10 +283,10 @@ impl EarlyArmTables {
         l3_b_phys: u64,
         text_start: u64,
         text_end: u64,
-        guard_vaddr: u64,
+        guards: [u64; 2],
         boot_info: u64,
     ) -> Result<(), MmuError> {
-        if (guard_vaddr & 0xFFF) != 0
+        if guards.iter().any(|addr| addr & 0xFFF != 0)
             || (boot_info & 0xFFF) != 0
             || (text_start & 0xFFF) != 0
             || (text_end & 0xFFF) != 0
@@ -236,8 +299,10 @@ impl EarlyArmTables {
         if text_start >= text_end {
             return Err(MmuError::OutOfEarlyRange);
         }
-        // Text, guard and the protected copy must be distinct.
-        if (guard_vaddr >= text_start && guard_vaddr < text_end)
+        // Text, guards and the protected copy must be distinct.
+        if guards
+            .iter()
+            .any(|addr| (text_start..text_end).contains(addr))
             || (text_start..text_end).contains(&boot_info)
         {
             return Err(MmuError::WritableAndExecutable);
@@ -245,9 +310,10 @@ impl EarlyArmTables {
         // QEMU `virt` RAM resides in L1[1] (`0x4000_0000..0x8000_0000`).
         let ram_lo = PAGE_SIZE_1G;
         let ram_hi = 2 * PAGE_SIZE_1G;
-        if !(ram_lo..ram_hi).contains(&guard_vaddr)
+        if guards.iter().any(|addr| !(ram_lo..ram_hi).contains(addr))
             || !(ram_lo..ram_hi).contains(&boot_info)
-            || boot_info == guard_vaddr
+            || guards.contains(&boot_info)
+            || guards[0] == guards[1]
             || !(ram_lo..ram_hi).contains(&text_start)
             || text_end > ram_hi
         {
@@ -278,7 +344,7 @@ impl EarlyArmTables {
                 | DESC_UXN;
         }
 
-        // Collect the distinct 2 MiB blocks for guard, BootInfo and text.
+        // Collect the distinct 2 MiB blocks for guards, BootInfo and text.
         let mut split_l2 = [usize::MAX; 2];
         let mut split_count = 0usize;
         let mut push_l2 = |vaddr: u64| -> Result<(), MmuError> {
@@ -295,7 +361,9 @@ impl EarlyArmTables {
             split_count += 1;
             Ok(())
         };
-        push_l2(guard_vaddr)?;
+        for guard in guards {
+            push_l2(guard)?;
+        }
         push_l2(boot_info)?;
         let mut cur = text_start;
         while cur < text_end {
@@ -307,7 +375,7 @@ impl EarlyArmTables {
             let split_base = PAGE_SIZE_1G + (l2_idx as u64) * PAGE_SIZE_2M;
             for (i, slot) in table.entries.iter_mut().enumerate() {
                 let paddr = split_base + (i as u64) * PAGE_SIZE_4K;
-                if paddr == guard_vaddr {
+                if guards.contains(&paddr) {
                     // Explicitly unmapped guard page -> guaranteed EL1 Data Abort!
                     *slot = 0;
                 } else if paddr >= text_start && paddr < text_end {
@@ -347,16 +415,17 @@ impl EarlyArmTables {
             validate_el1_leaf(entry)?;
         }
 
-        // Guard page MUST be unmapped (`DESC_VALID == 0`).
-        let guard_l2 = ((guard_vaddr >> 21) & 0x1FF) as usize;
-        let guard_l3 = ((guard_vaddr >> 12) & 0x1FF) as usize;
-        let guard_desc = if split_l2[0] == guard_l2 {
-            self.l3_a.entries[guard_l3]
-        } else {
-            self.l3_b.entries[guard_l3]
-        };
-        if (guard_desc & DESC_VALID) != 0 {
-            return Err(MmuError::GuardPageMapped);
+        for guard in guards {
+            let guard_l2 = ((guard >> 21) & 0x1FF) as usize;
+            let guard_l3 = ((guard >> 12) & 0x1FF) as usize;
+            let guard_desc = if split_l2[0] == guard_l2 {
+                self.l3_a.entries[guard_l3]
+            } else {
+                self.l3_b.entries[guard_l3]
+            };
+            if (guard_desc & DESC_VALID) != 0 {
+                return Err(MmuError::GuardPageMapped);
+            }
         }
         Ok(())
     }

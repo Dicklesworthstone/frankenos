@@ -14,6 +14,11 @@ pub const VECTOR_MC: usize = 18;
 pub const VECTOR_TIMER: usize = 32;
 pub const VECTOR_SPURIOUS: usize = 255;
 
+/// #PF for a supervisor data store blocked by a present read-only mapping.
+pub const fn boot_info_write_fault(info: u64, cr2: u64, error: u64) -> bool {
+    cr2 == info && error == 0b11
+}
+
 /// 64-bit interrupt gate type attribute: Present(1) | DPL(0) | Interrupt Gate(0xE).
 pub const GATE_INTERRUPT_KERNEL: u8 = 0x8E;
 

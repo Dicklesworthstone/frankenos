@@ -855,35 +855,43 @@ mod uefi_entry {
 
         #[cfg(target_arch = "x86_64")]
         {
-            fos_frame_x86_64::hw::early_bringup(fos_frame_x86_64::HandoffConfig {
-                frames: &mut frames,
-                attempt: boot_cfg.attempt(),
-                boot_info_probe: (probe_len != 0).then_some(&wire[..probe_len]),
-                firmware_seed,
-                acpi_rsdp: core::num::NonZeroU64::new(acpi_rsdp),
-                text_start,
-                text_end,
-                transfer_secret_zeroized: transfer_wiped,
-                disable_hw_rng: boot_cfg.disable_hw_rng,
-            })
+            fos_frame_x86_64::hw::early_bringup(
+                fos_frame_x86_64::HandoffConfig {
+                    frames: &mut frames,
+                    attempt: boot_cfg.attempt(),
+                    boot_info_probe: (probe_len != 0).then_some(&wire[..probe_len]),
+                    firmware_seed,
+                    acpi_rsdp: core::num::NonZeroU64::new(acpi_rsdp),
+                    text_start,
+                    text_end,
+                    transfer_secret_zeroized: transfer_wiped,
+                    disable_hw_rng: boot_cfg.disable_hw_rng,
+                },
+                super::heap_range(),
+                super::enter_nucleus,
+            )
         }
 
         #[cfg(target_arch = "aarch64")]
         {
-            fos_frame_aarch64::hw::early_bringup(fos_frame_aarch64::HandoffConfig {
-                frames: &mut frames,
-                attempt: boot_cfg.attempt(),
-                boot_info_probe: (probe_len != 0).then_some(&wire[..probe_len]),
-                requested_granule: boot_cfg.requested_granule,
-                probe_unmapped_vectors: boot_cfg.probe_unmapped_vectors,
-                firmware_seed,
-                acpi,
-                dtb,
-                text_start,
-                text_end,
-                transfer_secret_zeroized: transfer_wiped,
-                disable_hw_rng: boot_cfg.disable_hw_rng,
-            })
+            fos_frame_aarch64::hw::early_bringup(
+                fos_frame_aarch64::HandoffConfig {
+                    frames: &mut frames,
+                    attempt: boot_cfg.attempt(),
+                    boot_info_probe: (probe_len != 0).then_some(&wire[..probe_len]),
+                    requested_granule: boot_cfg.requested_granule,
+                    probe_unmapped_vectors: boot_cfg.probe_unmapped_vectors,
+                    firmware_seed,
+                    acpi,
+                    dtb,
+                    text_start,
+                    text_end,
+                    transfer_secret_zeroized: transfer_wiped,
+                    disable_hw_rng: boot_cfg.disable_hw_rng,
+                },
+                super::heap_range(),
+                super::enter_nucleus,
+            )
         }
     }
 
@@ -939,6 +947,85 @@ mod uefi_entry {
     }
 }
 
+// The bootstrap heap lives in reserved image data. Frame validates the
+// complete mapping under the installed root before the first allocation.
+#[cfg(target_os = "uefi")]
+#[repr(C, align(4096))]
+struct BspHeap {
+    pages: core::cell::UnsafeCell<[u8; fos_boot::nucleus::HEAP_SIZE]>,
+    runs: fos_boot::nucleus::PageRuns,
+    enabled: core::sync::atomic::AtomicBool,
+}
+
+#[cfg(target_os = "uefi")]
+#[global_allocator]
+static BSP_HEAP: BspHeap = BspHeap {
+    pages: core::cell::UnsafeCell::new([0; fos_boot::nucleus::HEAP_SIZE]),
+    runs: fos_boot::nucleus::PageRuns::new(),
+    enabled: core::sync::atomic::AtomicBool::new(false),
+};
+
+#[cfg(target_os = "uefi")]
+// SAFETY: No references to pages are exposed. Atomic claims are disjoint
+// and the final release synchronizes with any subsequent use of a run.
+#[allow(unsafe_code)]
+unsafe impl Sync for BspHeap {}
+
+#[cfg(target_os = "uefi")]
+// SAFETY: The first field is page aligned and has static lifetime. A live
+// run cannot be used by another allocation until dealloc releases its bits.
+#[allow(unsafe_code)]
+unsafe impl core::alloc::GlobalAlloc for BspHeap {
+    // SAFETY: Return only a claimed range respecting both size and alignment.
+    unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
+        if !self.enabled.load(core::sync::atomic::Ordering::Acquire) {
+            return core::ptr::null_mut();
+        }
+        match self.runs.take(layout.size(), layout.align()) {
+            Some(offset) => self.pages.get().cast::<u8>().wrapping_add(offset),
+            None => core::ptr::null_mut(),
+        }
+    }
+
+    // SAFETY: GlobalAlloc requires the same layout and a live pointer
+    // returned by this allocator. All offsets are relative to pages.
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: core::alloc::Layout) {
+        self.runs
+            .release(ptr.addr() - self.pages.get().addr(), layout.size());
+    }
+}
+
+#[cfg(target_os = "uefi")]
+fn heap_range() -> (u64, u64) {
+    (
+        core::ptr::addr_of!(BSP_HEAP) as u64,
+        core::mem::size_of::<BspHeap>() as u64,
+    )
+}
+
+#[cfg(target_os = "uefi")]
+fn enter_nucleus(
+    pages: usize,
+    resume: &mut dyn FnMut(usize) -> Result<u64, &'static str>,
+    marker: &mut dyn core::fmt::Write,
+    #[cfg(target_arch = "aarch64")] user: &mut fos_boot::nucleus::UserEntry<'_>,
+) -> Result<(), &'static str> {
+    use core::sync::atomic::Ordering;
+    if BSP_HEAP.enabled.swap(true, Ordering::AcqRel) {
+        return Err("reason=heap_reentry");
+    }
+    #[cfg(target_arch = "aarch64")]
+    let user = Some(user);
+    #[cfg(target_arch = "x86_64")]
+    let user = None;
+    let result = fos_boot::nucleus::run(pages, resume, marker, None, user);
+    BSP_HEAP.enabled.store(false, Ordering::Release);
+    if !BSP_HEAP.runs.empty() {
+        return Err("reason=heap_leak");
+    }
+    result
+}
+
 #[cfg(not(target_os = "uefi"))]
 fn json_path(path: &str) -> String {
     use std::fmt::Write;
@@ -959,6 +1046,52 @@ fn json_path(path: &str) -> String {
 }
 
 #[cfg(not(target_os = "uefi"))]
+fn inspect_kernel(path: &str) -> Result<(), &'static str> {
+    use fos_boot::kernel::{Architecture, KernelImage, MAX_IMAGE_BYTES};
+    use std::fmt::Write;
+    use std::io::Read;
+
+    let metadata = std::fs::metadata(path).map_err(|_| "elf_metadata")?;
+    if !metadata.is_file() || metadata.len() > MAX_IMAGE_BYTES as u64 {
+        return Err("elf_file");
+    }
+    let mut file = std::fs::File::open(path).map_err(|_| "elf_open")?;
+    let mut bytes = Vec::new();
+    let len = metadata.len() as usize;
+    bytes.try_reserve_exact(len).map_err(|_| "elf_capacity")?;
+    bytes.resize(len, 0);
+    file.read_exact(&mut bytes).map_err(|_| "elf_read")?;
+    if file.read(&mut [0]).map_err(|_| "elf_read")? != 0 {
+        return Err("elf_file_changed");
+    }
+    let arch = Architecture::detect(&bytes)?;
+    let image = KernelImage::parse(&bytes, arch)?;
+    let mut staged = Vec::new();
+    staged
+        .try_reserve_exact(image.span())
+        .map_err(|_| "elf_capacity")?;
+    staged.resize(image.span(), 0);
+    image.stage(&mut staged)?;
+    let digest = fos_kernel_crypto::sha256::sha256(&staged);
+    let arch = match arch {
+        Architecture::X86_64 => "x86_64",
+        Architecture::Aarch64 => "aarch64",
+    };
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        write!(hex, "{byte:02x}").map_err(|_| "elf_digest")?;
+    }
+    println!(
+        "{{\"tool\":\"fos-boot\",\"arch\":\"{arch}\",\"entry_offset\":{},\"span\":{},\"alignment\":{},\"segments\":{},\"staged_sha256\":\"{hex}\",\"authenticated\":false,\"executed\":false}}",
+        image.entry_offset(),
+        image.span(),
+        image.required_alignment(),
+        image.segments().len()
+    );
+    Ok(())
+}
+
+#[cfg(not(target_os = "uefi"))]
 fn main() {
     let mut args = std::env::args().skip(1);
     if args.len() > 2 {
@@ -967,6 +1100,17 @@ fn main() {
     }
     if let Some(flag) = args.next() {
         match flag.as_str() {
+            "--inspect-kernel" => {
+                let Some(path) = args.next() else {
+                    eprintln!("usage: fos-boot --inspect-kernel <path.elf>");
+                    std::process::exit(2);
+                };
+                if let Err(reason) = inspect_kernel(&path) {
+                    eprintln!("cannot stage kernel ({reason})");
+                    std::process::exit(1);
+                }
+                return;
+            }
             "--inspect-pe" => {
                 let Some(path) = args.next() else {
                     eprintln!("usage: fos-boot --inspect-pe <path.efi>");
@@ -1033,7 +1177,9 @@ fn main() {
                 }
             }
             other => {
-                eprintln!("unknown option `{other}` (supported: --inspect-pe, --check-cfg)");
+                eprintln!(
+                    "unknown option `{other}` (supported: --inspect-kernel, --inspect-pe, --check-cfg)"
+                );
                 std::process::exit(2);
             }
         }

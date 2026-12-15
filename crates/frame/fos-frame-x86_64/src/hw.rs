@@ -14,7 +14,7 @@ use crate::entropy::condition_boot_entropy;
 use crate::idt::{Idt, VECTOR_BP, VECTOR_PF, VECTOR_SPURIOUS, VECTOR_TIMER};
 use crate::markers::{MarkerBuf, format_marker};
 use crate::paging::EarlyPageTables;
-
+use fos_frame_mm::BootStacks;
 const COM1_DATA: u16 = 0x3F8;
 const COM1_IER: u16 = 0x3F9;
 const COM1_FCR: u16 = 0x3FA;
@@ -60,7 +60,7 @@ struct AlignedPage([u8; 4096]);
 
 static EARLY_TABLES: BootCell<EarlyPageTables> = BootCell::new(EarlyPageTables::empty());
 static EARLY_IDT: BootCell<Idt> = BootCell::new(Idt::empty());
-static GUARD_PAGE: BootCell<AlignedPage> = BootCell::new(AlignedPage([0xA5; 4096]));
+static STACKS: BootCell<BootStacks> = BootCell::new(BootStacks::EMPTY);
 static BOOT_INFO_PAGE: BootCell<AlignedPage> = BootCell::new(AlignedPage([0; 4096]));
 
 static BP_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -478,7 +478,7 @@ fn rdtsc() -> u64 {
 }
 
 #[allow(unsafe_code)]
-fn enable_paging_hardening_and_switch_cr3(cfg: &HandoffConfig<'_>) -> Result<u64, &'static str> {
+fn install_checked_cr3(cfg: &HandoffConfig<'_>, heap: (u64, u64)) -> Result<u64, &'static str> {
     let (text_start, text_end) = (cfg.text_start, cfg.text_end);
     let bp_stub = fos_x86_bp_stub as *const () as usize as u64;
     if bp_stub < text_start || bp_stub >= text_end {
@@ -513,7 +513,7 @@ fn enable_paging_hardening_and_switch_cr3(cfg: &HandoffConfig<'_>) -> Result<u64
     }
 
     // 4. Populate our static 4-level strict W^X identity page tables (`RO+X` `.text`, unmapped guard).
-    let guard_addr = GUARD_PAGE.get() as u64;
+    let guards = BootStacks::guards(STACKS.get());
     let info_addr = BOOT_INFO_PAGE.get() as u64;
     let wire = cfg.boot_info_probe.unwrap_or_default();
     if wire.len() > 512 {
@@ -539,15 +539,16 @@ fn enable_paging_hardening_and_switch_cr3(cfg: &HandoffConfig<'_>) -> Result<u64
         let pt_b_phys = &tables.pt_b as *const _ as u64;
         tables
             .build_identity_4g(
-                pdpt_phys, pds_phys, pt_a_phys, pt_b_phys, text_start, text_end, guard_addr,
-                info_addr,
+                pdpt_phys, pds_phys, pt_a_phys, pt_b_phys, text_start, text_end, guards, info_addr,
             )
             .map_err(|_| "early_page_table_build_failed")?;
         asm!("mov {}, rsp", out(reg) stack_before, options(nomem, nostack, preserves_flags));
         let mapped = |start, len| tables.maps_boot_data(pml4_phys, start, len);
         let cfg_addr = core::ptr::from_ref(cfg) as u64;
         let cfg_end = cfg_addr + core::mem::size_of_val(cfg) as u64;
+        // Validate pristine entries before the CPU sets accessed and dirty bits.
         if !mapped(stack_before, cfg_end.saturating_sub(stack_before))
+            || !BootStacks::check_backing(STACKS.get(), heap, cfg.frames, mapped)
             || !cfg.frames.storage_mapped(mapped)
             || !mapped(cfg_addr, core::mem::size_of_val(cfg) as u64)
             || !mapped(cfg.attempt.as_ptr() as u64, cfg.attempt.len() as u64)
@@ -590,7 +591,7 @@ fn enable_paging_hardening_and_switch_cr3(cfg: &HandoffConfig<'_>) -> Result<u64
     {
         return Err("handoff_changed_across_cr3");
     }
-    Ok(guard_addr)
+    Ok(guards[0])
 }
 
 #[allow(unsafe_code)]
@@ -638,20 +639,33 @@ fn trigger_breakpoint() {
 }
 
 #[allow(unsafe_code)]
-fn trigger_guard_page_fault(guard_addr: u64) -> bool {
+fn probe_page<const STORE: bool, const WORKER: usize>() -> bool {
     let fault_slot = &PF_FIXUP_FAULT_RIP as *const AtomicU64 as u64;
     let recover_slot = &PF_FIXUP_RECOVER_RIP as *const AtomicU64 as u64;
     let recovered: u32;
-    // SAFETY: Vector 14 (`#PF`) handler matches `2:` RIP against `PF_FIXUP_FAULT_RIP`,
-    // records CR2/error code, and redirects execution via `iretq` to `3:`.
+    let target = if STORE {
+        BOOT_INFO_PAGE.get().cast::<u8>()
+    } else {
+        let ptr = STACKS.get();
+        ptr.cast::<u8>()
+            .with_addr(BootStacks::guards(ptr)[WORKER] as usize)
+    };
+    // SAFETY: Only the BSP touches these BootCells. No borrow survives the
+    // mapping check. The store targets a live byte even if WP is broken.
+    // Vector 14 resumes only the instruction at 2: via iretq to 3:.
     unsafe {
+        let before = if STORE { target.read_volatile() } else { 0 };
         asm!(
             "lea {fip}, [rip + 2f]",
             "lea {rip_rec}, [rip + 3f]",
             "mov [{fslot}], {fip}",
             "mov [{rslot}], {rip_rec}",
             "2:",
-            "mov {scratch}, qword ptr [{guard}]",
+            ".if {store}",
+            "mov byte ptr [{addr}], 0xa5",
+            ".else",
+            "mov {rec:e}, dword ptr [{addr}]",
+            ".endif",
             "xor {rec:e}, {rec:e}",
             "jmp 4f",
             "3:",
@@ -661,14 +675,14 @@ fn trigger_guard_page_fault(guard_addr: u64) -> bool {
             rip_rec = out(reg) _,
             fslot = in(reg) fault_slot,
             rslot = in(reg) recover_slot,
-            guard = in(reg) guard_addr,
-            scratch = out(reg) _,
+            addr = in(reg) target,
+            store = const STORE as u8,
             rec = out(reg) recovered,
         );
+        PF_FIXUP_FAULT_RIP.store(0, Ordering::Release);
+        PF_FIXUP_RECOVER_RIP.store(0, Ordering::Release);
+        recovered == 1 && (!STORE || (before != 0xa5 && target.read_volatile() == before))
     }
-    PF_FIXUP_FAULT_RIP.store(0, Ordering::Release);
-    PF_FIXUP_RECOVER_RIP.store(0, Ordering::Release);
-    recovered == 1
 }
 
 #[allow(unsafe_code)]
@@ -733,7 +747,7 @@ fn run_x2apic_oneshot_timer_check() -> Result<(usize, bool), &'static str> {
 
 /// Complete `FRM.02` G0 bare-metal bring-up after UEFI `ExitBootServices`.
 /// Emits strict `LAB.06` ordered `FOS_BOOT:` markers on COM1 and powers off QEMU cleanly.
-pub fn early_bringup(cfg: HandoffConfig<'_>) -> ! {
+pub fn early_bringup(cfg: HandoffConfig<'_>, heap: (u64, u64), enter: KernelEntry) -> ! {
     com1_init();
     compiler_fence(Ordering::SeqCst);
 
@@ -783,7 +797,7 @@ pub fn early_bringup(cfg: HandoffConfig<'_>) -> ! {
     emit_marker("handoff", cfg.attempt, handoff_details.as_str(), true);
 
     // 3. Early 4-level strict W^X paging, SMEP/SMAP/NXE/WP enable, unmapped guard page (`mmu`).
-    let guard_addr = match enable_paging_hardening_and_switch_cr3(&cfg) {
+    let guard_addr = match install_checked_cr3(&cfg, heap) {
         Ok(addr) => addr,
         Err(reason) => {
             let mut details = MarkerBuf::new();
@@ -812,7 +826,7 @@ pub fn early_bringup(cfg: HandoffConfig<'_>) -> ! {
         poweroff_qemu();
     }
 
-    let pf_recovered = trigger_guard_page_fault(guard_addr);
+    let pf_recovered = probe_page::<false, 0>();
     let pf_hits = PF_COUNT.load(Ordering::Acquire);
     let pf_cr2 = PF_LAST_CR2.load(Ordering::Acquire);
     let pf_err = PF_LAST_ERR.load(Ordering::Acquire);
@@ -821,10 +835,27 @@ pub fn early_bringup(cfg: HandoffConfig<'_>) -> ! {
         poweroff_qemu();
     }
 
+    let info = BOOT_INFO_PAGE.get() as u64;
+    if !cfg.frames.excludes_boot_page(info) || !probe_page::<true, 0>() {
+        emit_marker("trap", cfg.attempt, "reason=boot_info_unprotected", false);
+        poweroff_qemu();
+    }
+    let info_err = PF_LAST_ERR.load(Ordering::Acquire);
+    if PF_COUNT.load(Ordering::Acquire) != 2
+        || !crate::idt::boot_info_write_fault(info, PF_LAST_CR2.load(Ordering::Acquire), info_err)
+    {
+        emit_marker(
+            "trap",
+            cfg.attempt,
+            "reason=boot_info_fault_mismatch",
+            false,
+        );
+        poweroff_qemu();
+    }
     let mut trap_details = MarkerBuf::new();
     let _ = write!(
         trap_details,
-        "bp_vector=3 bp_count={bp_hits} pf_vector=14 pf_count={pf_hits} pf_err={pf_err} cr2_matched=1",
+        "bp_vector=3 bp_count={bp_hits} pf_vector=14 pf_count={pf_hits} pf_err={pf_err} cr2_matched=1 info_write_fault=1 info_err={info_err} info_unchanged=1",
     );
     emit_marker("trap", cfg.attempt, trap_details.as_str(), true);
 
@@ -848,9 +879,102 @@ pub fn early_bringup(cfg: HandoffConfig<'_>) -> ! {
 
     // Exercise the live pool with the new root active and IRQs masked.
     let mut ready = MarkerBuf::new();
-    match cfg.frames.check_bootstrap(&mut ready) {
+    let result = cfg
+        .frames
+        .check_bootstrap(&mut ready)
+        .and_then(|()| run_workers(cfg.frames.available(), enter, &mut ready));
+    match result {
         Ok(()) => emit_marker("ready", cfg.attempt, ready.as_str(), true),
         Err(reason) => emit_marker("ready", cfg.attempt, reason, false),
     }
     poweroff_qemu();
+}
+
+pub type KernelEntry = fn(
+    usize,
+    &mut dyn FnMut(usize) -> Result<u64, &'static str>,
+    &mut dyn core::fmt::Write,
+) -> Result<(), &'static str>;
+
+#[allow(unsafe_code)]
+fn run_workers(pages: usize, enter: KernelEntry, out: &mut MarkerBuf) -> Result<(), &'static str> {
+    // The first stack guard and the BootInfo store were checked in the trap stage.
+    if !probe_page::<false, 1>()
+        || PF_COUNT.load(Ordering::Acquire) != 3
+        || PF_LAST_CR2.load(Ordering::Acquire) != BootStacks::guards(STACKS.get())[1]
+        || PF_LAST_ERR.load(Ordering::Acquire) != 0
+    {
+        return Err("reason=worker_guard");
+    }
+    let mut saved = [None; 2];
+    enter(
+        pages,
+        &mut |id| {
+            let context = saved.get_mut(id).ok_or("reason=worker_id")?;
+            let top = BootStacks::top(STACKS.get(), id).ok_or("reason=worker_id")?;
+            let base = context.unwrap_or(top);
+            if context.is_some() && base != top.wrapping_sub(16) {
+                return Err("reason=worker_stack");
+            }
+            let prior = TIMER_IRQ_COUNT.load(Ordering::Acquire);
+            if rdmsr(MSR_X2APIC_TIMER_IRR) & TIMER_IRR_BIT != 0 {
+                return Err("reason=worker_pending");
+            }
+            wrmsr(MSR_X2APIC_INIT_CNT, 200_000);
+            let sp: *mut u8;
+            let ordinal: u64;
+            // SAFETY: The sole BSP owns these disjoint, aligned, RW+NX stacks.
+            // Only the fixed integer worker runs on them. The timer stub preserves
+            // its GPRs. Its interrupt frame grows below the two local words. No
+            // Rust references or return addresses cross the suspension point.
+            // Every path restores the dispatcher stack and IF=0 before returning.
+            unsafe {
+                asm!(
+                    "mov r11, rsp",
+                    "mov rsp, r8",
+                    "test r9, r9",
+                    "jnz 2f",
+                    "push r10",
+                    "push 0",
+                    "2:",
+                    "xor eax, eax",
+                    "cmp [rsp + 8], r10",
+                    "jne 5f",
+                    "mov ecx, 50000000",
+                    "sti",
+                    "3:",
+                    "pause",
+                    "cmp [rdx], rsi",
+                    "jne 4f",
+                    "dec ecx",
+                    "jnz 3b",
+                    "4:",
+                    "cli",
+                    "inc qword ptr [rsp]",
+                    "mov rax, [rsp]",
+                    "5:",
+                    "mov r8, rsp",
+                    "mov rsp, r11",
+                    inout("r8") base => sp,
+                    in("r9") usize::from(context.is_some()), in("r10") id + 1,
+                    in("rdx") &TIMER_IRQ_COUNT, in("rsi") prior,
+                    out("rax") ordinal, clobber_abi("sysv64"),
+                );
+            }
+            if TIMER_IRQ_COUNT.load(Ordering::Acquire) != prior.wrapping_add(1)
+                || ordinal == 0
+                || sp != top.wrapping_sub(16)
+            {
+                return Err("reason=worker_tick");
+            }
+            *context = Some(sp);
+            Ok(ordinal)
+        },
+        out,
+    )?;
+    let irqs = TIMER_IRQ_COUNT.load(Ordering::Acquire);
+    if irqs != 5 {
+        return Err("reason=worker_irq_count");
+    }
+    write!(out, " ticks={} guards=2", irqs - 1).map_err(|_| "reason=worker_marker")
 }

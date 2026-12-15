@@ -1,0 +1,899 @@
+//! `FRM.08` (`fos-7hnid`, `fos-zpsb`, `fos-10ij`, `fos-n1sn`, `fos-vggb`, `fos-yr6x`,
+//! `docs/spec/trap-and-user.md`):
+//! Safe `#![no_std]` `UserContext` validation, sealed native gateway routing (§10.1),
+//! eager extended/debug/PAC migration engine, x86_64 SMAP/SWAPGS/nested-NMI and watchdog
+//! retirement state machine, and independent `TrapOracle`.
+#![forbid(unsafe_code)]
+
+pub const RFLAGS_IF: u64 = 1 << 9;
+pub const RFLAGS_IOPL_MASK: u64 = 3 << 12;
+pub const RFLAGS_NT: u64 = 1 << 14;
+pub const RFLAGS_VM: u64 = 1 << 17;
+pub const RFLAGS_AC: u64 = 1 << 18;
+pub const RFLAGS_TF: u64 = 1 << 8;
+pub const RFLAGS_DF: u64 = 1 << 10;
+
+/// Mandatory IA32_FMASK bits cleared atomically on x86_64 SYSCALL (§6.5, `fos-n1sn`).
+pub const REQUIRED_IA32_FMASK: u64 = RFLAGS_IF | RFLAGS_TF | RFLAGS_DF | RFLAGS_AC;
+
+/// AArch64 SPSR_EL1 mode mask (`M[4:0]`: `0b00000` = `EL0t` AArch64 user mode).
+pub const ARM64_SPSR_MODE_MASK: u64 = 0x1F;
+pub const ARM64_SPSR_EL0T: u64 = 0x0;
+pub const ARM64_SPSR_DAIF_MASK: u64 = 0xF << 6;
+
+pub const MAX_GATEWAY_STUBS: usize = 16;
+pub const MAX_ENGINE_CPUS: usize = 8;
+pub const MAX_ENGINE_THREADS: usize = 32;
+pub const MAX_ABANDONED_STACKS: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Isa {
+    X86_64,
+    Aarch64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddrWidth {
+    Bits48,
+    Bits57,
+}
+
+impl AddrWidth {
+    /// Exclusive upper bound of canonical lower-half user virtual addresses.
+    pub const fn user_limit(self) -> u64 {
+        match self {
+            Self::Bits48 => 1u64 << 47,
+            Self::Bits57 => 1u64 << 56,
+        }
+    }
+
+    /// Inclusive lower bound of canonical upper-half kernel virtual addresses.
+    pub const fn kernel_base(self) -> u64 {
+        match self {
+            Self::Bits48 => 0xFFFF_8000_0000_0000,
+            Self::Bits57 => 0xFF00_0000_0000_0000,
+        }
+    }
+}
+
+/// True iff `addr` is canonical for `width` (either lower user half or upper kernel half).
+pub const fn is_canonical_addr(addr: u64, width: AddrWidth) -> bool {
+    addr < width.user_limit() || addr >= width.kernel_base()
+}
+
+/// True iff `addr` is canonical AND strictly inside the unprivileged user half (non-zero optional).
+pub const fn is_user_canonical(addr: u64, width: AddrWidth) -> bool {
+    addr < width.user_limit()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrapError {
+    NonCanonicalAddress(u64),
+    KernelAddressInUserContext(u64),
+    InvalidSelector,
+    InvalidFlags(u64),
+    InvalidExceptionLevel(u64),
+    UnsealedOrWritableGateway,
+    LinuxSpaceHasNativeGateway,
+    InvalidCpu,
+    InvalidThread,
+    ThreadTableFull,
+    DuplicateThread,
+    InvalidWatchpointSlot,
+    KernelWatchpointRefused(u64),
+    DebugDisabledSticky,
+    InvalidSwapgsWindow,
+    NmiNotEntered,
+    AbandonedStackResumed(u64),
+    AbandonedLogFull,
+    KeyRotationInProgress,
+    NoKeyRotationPending,
+}
+
+/// Checked privilege-lowering instruction chosen on a trusted stack (`fos-10ij`, §6.5, §6.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UserReturnPlan {
+    Sysret,
+    CheckedIretqWithFixup,
+    Eret,
+}
+
+/// x86_64 unprivileged user execution context (`§6.5`, `fos-10ij`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct X86UserContext {
+    pub rip: u64,
+    pub rcx: u64,
+    pub rsp: u64,
+    pub rflags: u64,
+    pub cs: u16,
+    pub ss: u16,
+    pub fs_base: u64,
+    pub gs_base: u64,
+    /// Set when the kernel altered saved registers (e.g. signal/debugger/first entry),
+    /// requiring checked `IRETQ` with fault fixup instead of `SYSRET` (§6.5).
+    pub modified_by_kernel: bool,
+    pub gprs: [u64; 16],
+}
+
+impl X86UserContext {
+    /// Validate every register while still on a trusted kernel stack before lowering privilege.
+    pub fn validate(&self, width: AddrWidth) -> Result<UserReturnPlan, TrapError> {
+        if !is_canonical_addr(self.rip, width) {
+            return Err(TrapError::NonCanonicalAddress(self.rip));
+        }
+        if !is_user_canonical(self.rip, width) {
+            return Err(TrapError::KernelAddressInUserContext(self.rip));
+        }
+        if !is_canonical_addr(self.rsp, width) {
+            return Err(TrapError::NonCanonicalAddress(self.rsp));
+        }
+        if !is_user_canonical(self.rsp, width) {
+            return Err(TrapError::KernelAddressInUserContext(self.rsp));
+        }
+        if !is_canonical_addr(self.fs_base, width) {
+            return Err(TrapError::NonCanonicalAddress(self.fs_base));
+        }
+        if !is_canonical_addr(self.gs_base, width) {
+            return Err(TrapError::NonCanonicalAddress(self.gs_base));
+        }
+        // Selectors must be non-null ring-3 (`RPL == 3`).
+        if self.cs == 0 || self.ss == 0 || (self.cs & 0b11) != 3 || (self.ss & 0b11) != 3 {
+            return Err(TrapError::InvalidSelector);
+        }
+        // RFLAGS: IF must be 1; IOPL, NT, VM, AC must all be 0 on user return.
+        let forbidden = RFLAGS_IOPL_MASK | RFLAGS_NT | RFLAGS_VM | RFLAGS_AC;
+        if (self.rflags & RFLAGS_IF) == 0 || (self.rflags & forbidden) != 0 {
+            return Err(TrapError::InvalidFlags(self.rflags));
+        }
+        if self.modified_by_kernel {
+            return Ok(UserReturnPlan::CheckedIretqWithFixup);
+        }
+        // SYSRET loads RIP from RCX: RCX MUST match RIP and be user-canonical!
+        if !is_canonical_addr(self.rcx, width) {
+            return Err(TrapError::NonCanonicalAddress(self.rcx));
+        }
+        if !is_user_canonical(self.rcx, width) {
+            return Err(TrapError::KernelAddressInUserContext(self.rcx));
+        }
+        if self.rcx != self.rip {
+            return Ok(UserReturnPlan::CheckedIretqWithFixup);
+        }
+        Ok(UserReturnPlan::Sysret)
+    }
+}
+
+/// aarch64 unprivileged user execution context (`§6.6`, `fos-10ij`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Arm64UserContext {
+    pub elr_el1: u64,
+    pub sp_el0: u64,
+    pub spsr_el1: u64,
+    pub tpidr_el0: u64,
+    pub x: [u64; 31],
+}
+
+impl Arm64UserContext {
+    /// Validate EL0t exception return state while still on a trusted EL1 stack.
+    pub fn validate(&self, width: AddrWidth) -> Result<UserReturnPlan, TrapError> {
+        if !is_canonical_addr(self.elr_el1, width) {
+            return Err(TrapError::NonCanonicalAddress(self.elr_el1));
+        }
+        if !is_user_canonical(self.elr_el1, width) {
+            return Err(TrapError::KernelAddressInUserContext(self.elr_el1));
+        }
+        if !is_canonical_addr(self.sp_el0, width) {
+            return Err(TrapError::NonCanonicalAddress(self.sp_el0));
+        }
+        if !is_user_canonical(self.sp_el0, width) {
+            return Err(TrapError::KernelAddressInUserContext(self.sp_el0));
+        }
+        if (self.spsr_el1 & ARM64_SPSR_MODE_MASK) != ARM64_SPSR_EL0T {
+            return Err(TrapError::InvalidExceptionLevel(self.spsr_el1));
+        }
+        if (self.spsr_el1 & ARM64_SPSR_DAIF_MASK) != 0 {
+            return Err(TrapError::InvalidFlags(self.spsr_el1));
+        }
+        Ok(UserReturnPlan::Eret)
+    }
+}
+
+/// Architecture-independent `UserContext` wrapper exported by Frame (§6.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UserContext {
+    X86(X86UserContext),
+    Arm64(Arm64UserContext),
+}
+
+impl UserContext {
+    pub fn validate(&self, width: AddrWidth) -> Result<UserReturnPlan, TrapError> {
+        match self {
+            Self::X86(ctx) => ctx.validate(width),
+            Self::Arm64(ctx) => ctx.validate(width),
+        }
+    }
+
+    pub const fn isa(&self) -> Isa {
+        match self {
+            Self::X86(_) => Isa::X86_64,
+            Self::Arm64(_) => Isa::Aarch64,
+        }
+    }
+}
+
+/// Address-space personality governing syscall gateway routing (§10.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Personality {
+    Native,
+    Hybrid,
+    Linux,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GatewayStub {
+    pub stub_id: u16,
+    pub trap_ip: u64,
+}
+
+/// Sealed, pinned, execute-only/RX native syscall gateway mapping (§10.1, `FOS-INV-02`, `FOS-INV-11`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GatewayDescriptor {
+    pub base: u64,
+    pub len: u64,
+    pub generation: u64,
+    pub sealed_rx_only: bool,
+    pub writable: bool,
+    pub stubs: [Option<GatewayStub>; MAX_GATEWAY_STUBS],
+}
+
+impl GatewayDescriptor {
+    pub fn find_stub(&self, trap_ip: u64) -> Option<u16> {
+        let end = self.base.checked_add(self.len)?;
+        if trap_ip < self.base || trap_ip >= end {
+            return None;
+        }
+        for stub in self.stubs.iter().flatten() {
+            if stub.trap_ip == trap_ip {
+                return Some(stub.stub_id);
+            }
+        }
+        None
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyscallRoute {
+    Native(u16),
+    Graft,
+    FaultOffGateway,
+}
+
+/// Decide native vs Graft vs off-gateway fault from exact trapped IP & sealed gateway (§10.1).
+pub fn route_syscall(
+    personality: Personality,
+    gateway: Option<&GatewayDescriptor>,
+    observed_generation: u64,
+    trap_ip: u64,
+) -> Result<SyscallRoute, TrapError> {
+    if let Some(gw) = gateway
+        && (gw.writable || !gw.sealed_rx_only)
+    {
+        return Err(TrapError::UnsealedOrWritableGateway);
+    }
+    match personality {
+        Personality::Linux => {
+            if gateway.is_some() {
+                return Err(TrapError::LinuxSpaceHasNativeGateway);
+            }
+            Ok(SyscallRoute::Graft)
+        }
+        Personality::Native => match gateway {
+            Some(gw) if gw.generation == observed_generation => match gw.find_stub(trap_ip) {
+                Some(stub_id) => Ok(SyscallRoute::Native(stub_id)),
+                None => Ok(SyscallRoute::FaultOffGateway),
+            },
+            _ => Ok(SyscallRoute::FaultOffGateway),
+        },
+        Personality::Hybrid => match gateway {
+            Some(gw) if gw.generation == observed_generation => match gw.find_stub(trap_ip) {
+                Some(stub_id) => Ok(SyscallRoute::Native(stub_id)),
+                None => Ok(SyscallRoute::Graft),
+            },
+            _ => Ok(SyscallRoute::Graft),
+        },
+    }
+}
+
+/// Eagerly saved/restored floating-point and vector register state (§6.5, §6.6, `fos-zpsb`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExtendedState {
+    pub vector_lanes: [u64; 8],
+    pub fp_ctrl: u32,
+}
+
+/// Validated user-only hardware watchpoint / debug register state (§6.2, `fos-zpsb`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DebugRegs {
+    pub watch_addrs: [u64; 4],
+    pub active_mask: u8,
+    pub no_debug_sticky: bool,
+}
+
+impl DebugRegs {
+    pub const fn empty(no_debug_sticky: bool) -> Self {
+        Self {
+            watch_addrs: [0; 4],
+            active_mask: 0,
+            no_debug_sticky,
+        }
+    }
+
+    /// Program a validated user watchpoint; refuses kernel addresses and `NO_DEBUG` targets.
+    pub fn set_watchpoint(
+        &mut self,
+        slot: usize,
+        addr: u64,
+        width: AddrWidth,
+    ) -> Result<(), TrapError> {
+        if self.no_debug_sticky {
+            return Err(TrapError::DebugDisabledSticky);
+        }
+        if slot >= 4 {
+            return Err(TrapError::InvalidWatchpointSlot);
+        }
+        if !is_canonical_addr(addr, width) {
+            return Err(TrapError::NonCanonicalAddress(addr));
+        }
+        if !is_user_canonical(addr, width) {
+            return Err(TrapError::KernelWatchpointRefused(addr));
+        }
+        self.watch_addrs[slot] = addr;
+        self.active_mask |= 1u8 << slot;
+        Ok(())
+    }
+
+    pub fn clear_all(&mut self) {
+        self.watch_addrs = [0; 4];
+        self.active_mask = 0;
+    }
+}
+
+/// Per-thread pointer-authentication / signing key bundle (§6.8, `fos-vggb`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PacKeys {
+    pub ia: u64,
+    pub ib: u64,
+    pub da: u64,
+    pub db: u64,
+    pub generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SavedThreadState {
+    pub thread_id: u64,
+    pub gprs: [u64; 8],
+    pub ext: ExtendedState,
+    pub debug: DebugRegs,
+    pub pac: PacKeys,
+    pub pending_pac_rotation: Option<PacKeys>,
+    pub resident_cpu: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CpuHardwareShadow {
+    pub active_thread: Option<u64>,
+    pub gprs: [u64; 8],
+    pub ext: ExtendedState,
+    pub debug: DebugRegs,
+    pub pac: PacKeys,
+    pub switches: u64,
+}
+
+/// Multi-CPU context-switch and migration engine proving eager register/vector/watchpoint
+/// isolation (`fos-zpsb`) and atomic interrupted key transitions (`fos-vggb`).
+pub struct CpuContextEngine {
+    cpu_count: usize,
+    cpus: [CpuHardwareShadow; MAX_ENGINE_CPUS],
+    threads: [Option<SavedThreadState>; MAX_ENGINE_THREADS],
+}
+
+impl CpuContextEngine {
+    pub fn try_new(cpu_count: usize) -> Result<Self, TrapError> {
+        if cpu_count == 0 || cpu_count > MAX_ENGINE_CPUS {
+            return Err(TrapError::InvalidCpu);
+        }
+        Ok(Self {
+            cpu_count,
+            cpus: [CpuHardwareShadow::default(); MAX_ENGINE_CPUS],
+            threads: [None; MAX_ENGINE_THREADS],
+        })
+    }
+
+    pub const fn cpu_count(&self) -> usize {
+        self.cpu_count
+    }
+
+    pub fn cpu_shadow(&self, cpu: usize) -> Result<&CpuHardwareShadow, TrapError> {
+        if cpu >= self.cpu_count {
+            return Err(TrapError::InvalidCpu);
+        }
+        Ok(&self.cpus[cpu])
+    }
+
+    pub fn cpu_shadow_mut(&mut self, cpu: usize) -> Result<&mut CpuHardwareShadow, TrapError> {
+        if cpu >= self.cpu_count {
+            return Err(TrapError::InvalidCpu);
+        }
+        Ok(&mut self.cpus[cpu])
+    }
+
+    pub fn register_thread(&mut self, mut state: SavedThreadState) -> Result<(), TrapError> {
+        if self.find_thread_idx(state.thread_id).is_some() {
+            return Err(TrapError::DuplicateThread);
+        }
+        let slot = self
+            .threads
+            .iter()
+            .position(Option::is_none)
+            .ok_or(TrapError::ThreadTableFull)?;
+        state.resident_cpu = None;
+        state.pending_pac_rotation = None;
+        self.threads[slot] = Some(state);
+        Ok(())
+    }
+
+    pub fn thread_state(&self, tid: u64) -> Result<&SavedThreadState, TrapError> {
+        let idx = self.find_thread_idx(tid).ok_or(TrapError::InvalidThread)?;
+        self.threads[idx].as_ref().ok_or(TrapError::InvalidThread)
+    }
+
+    /// Begin a staged PAC key rotation; keys are staged off-register until `commit_key_rotation`
+    /// or discarded cleanly if interrupted (`fos-vggb`).
+    pub fn begin_key_rotation(&mut self, tid: u64, next_keys: PacKeys) -> Result<(), TrapError> {
+        let idx = self.find_thread_idx(tid).ok_or(TrapError::InvalidThread)?;
+        let st = self.threads[idx].as_mut().ok_or(TrapError::InvalidThread)?;
+        if st.pending_pac_rotation.is_some() {
+            return Err(TrapError::KeyRotationInProgress);
+        }
+        st.pending_pac_rotation = Some(next_keys);
+        Ok(())
+    }
+
+    /// Interrupt an in-progress key transition cleanly: drops un-committed staged keys so
+    /// the resumed thread retains exclusively its own active keys (`fos-vggb`).
+    pub fn interrupt_key_rotation(&mut self, tid: u64) -> Result<PacKeys, TrapError> {
+        let idx = self.find_thread_idx(tid).ok_or(TrapError::InvalidThread)?;
+        let st = self.threads[idx].as_mut().ok_or(TrapError::InvalidThread)?;
+        st.pending_pac_rotation = None;
+        let retained = st.pac;
+        if let Some(cpu) = st.resident_cpu {
+            self.cpus[cpu].pac = retained;
+        }
+        Ok(retained)
+    }
+
+    /// Commit a staged PAC key rotation atomically at a safe reset boundary.
+    pub fn commit_key_rotation(&mut self, tid: u64) -> Result<PacKeys, TrapError> {
+        let idx = self.find_thread_idx(tid).ok_or(TrapError::InvalidThread)?;
+        let st = self.threads[idx].as_mut().ok_or(TrapError::InvalidThread)?;
+        let next = st
+            .pending_pac_rotation
+            .take()
+            .ok_or(TrapError::NoKeyRotationPending)?;
+        st.pac = next;
+        if let Some(cpu) = st.resident_cpu {
+            self.cpus[cpu].pac = next;
+        }
+        Ok(next)
+    }
+
+    /// Context-switch `cpu` to `next_tid` (or idle if `None`), eagerly saving outgoing GPRs,
+    /// vector state, debug registers, and PAC keys, scrubbing hardware debug/vector state,
+    /// and loading `next_tid` cleanly even when migrating from another CPU (`fos-zpsb`).
+    pub fn switch_to(&mut self, cpu: usize, next_tid: Option<u64>) -> Result<(), TrapError> {
+        if cpu >= self.cpu_count {
+            return Err(TrapError::InvalidCpu);
+        }
+
+        // Switching to the already-active thread on the same CPU is a no-op (never clobbers live registers).
+        if self.cpus[cpu].active_thread == next_tid {
+            if let Some(tid) = next_tid
+                && let Some(idx) = self.find_thread_idx(tid)
+                && let Some(st) = self.threads[idx].as_mut()
+            {
+                st.pending_pac_rotation = None;
+            }
+            return Ok(());
+        }
+
+        // Validate incoming thread and eject it cleanly if it was resident on another CPU (migration).
+        if let Some(tid) = next_tid {
+            let idx = self.find_thread_idx(tid).ok_or(TrapError::InvalidThread)?;
+            if let Some(old_cpu) = self.threads[idx].as_ref().and_then(|t| t.resident_cpu)
+                && old_cpu != cpu
+            {
+                self.save_and_scrub_cpu(old_cpu)?;
+            }
+        }
+
+        // Save and scrub outgoing thread on target CPU.
+        self.save_and_scrub_cpu(cpu)?;
+
+        // Load incoming thread eagerly onto `cpu`.
+        if let Some(tid) = next_tid {
+            let idx = self.find_thread_idx(tid).ok_or(TrapError::InvalidThread)?;
+            let st = self.threads[idx].as_mut().ok_or(TrapError::InvalidThread)?;
+            // Never publish half-rotated keys across a context switch!
+            st.pending_pac_rotation = None;
+            st.resident_cpu = Some(cpu);
+            let hw = &mut self.cpus[cpu];
+            hw.active_thread = Some(tid);
+            hw.gprs = st.gprs;
+            hw.ext = st.ext;
+            hw.debug = st.debug;
+            hw.pac = st.pac;
+            hw.switches = hw.switches.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    fn save_and_scrub_cpu(&mut self, cpu: usize) -> Result<(), TrapError> {
+        let outgoing = self.cpus[cpu].active_thread.take();
+        if let Some(out_tid) = outgoing {
+            let idx = self
+                .find_thread_idx(out_tid)
+                .ok_or(TrapError::InvalidThread)?;
+            if let Some(st) = self.threads[idx].as_mut() {
+                st.gprs = self.cpus[cpu].gprs;
+                st.ext = self.cpus[cpu].ext;
+                st.debug = self.cpus[cpu].debug;
+                st.pac = self.cpus[cpu].pac;
+                st.pending_pac_rotation = None;
+                st.resident_cpu = None;
+            }
+        }
+        // Explicitly scrub hardware shadow registers before reuse (§6.2, §6.5, fos-zpsb).
+        self.cpus[cpu].gprs = [0; 8];
+        self.cpus[cpu].ext = ExtendedState::default();
+        self.cpus[cpu].debug.clear_all();
+        self.cpus[cpu].debug.no_debug_sticky = false;
+        self.cpus[cpu].pac = PacKeys::default();
+        Ok(())
+    }
+
+    fn find_thread_idx(&self, tid: u64) -> Option<usize> {
+        self.threads
+            .iter()
+            .position(|slot| slot.is_some_and(|t| t.thread_id == tid))
+    }
+}
+
+/// Half-open linked instruction range `[start, end)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CodeRange {
+    pub start: u64,
+    pub end: u64,
+}
+
+impl CodeRange {
+    pub const fn contains(self, rip: u64) -> bool {
+        rip >= self.start && rip < self.end
+    }
+
+    pub const fn is_valid(self) -> bool {
+        self.start < self.end
+    }
+}
+
+/// Linked instruction boundaries classifying x86_64 pre-/post-`SWAPGS` and `UserCopy` windows (`§6.5`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SwapgsWindowTable {
+    pub pre_swapgs_entry: CodeRange,
+    pub pre_swapgs_exit: CodeRange,
+    pub usercopy_window: CodeRange,
+    pub retirement_trampoline: u64,
+}
+
+impl SwapgsWindowTable {
+    pub const fn is_valid(&self) -> bool {
+        self.pre_swapgs_entry.is_valid()
+            && self.pre_swapgs_exit.is_valid()
+            && self.usercopy_window.is_valid()
+            && self.retirement_trampoline != 0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InterruptedFrame {
+    pub rip: u64,
+    pub cs: u16,
+    pub rflags: u64,
+    pub rsp: u64,
+    pub active_gs_base: u64,
+    pub kernel_gs_base_msr: u64,
+    pub stack_id: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OriginClass {
+    UserRpl3,
+    SupervisorPreSwapgsEntry,
+    SupervisorPreSwapgsExit,
+    SupervisorPostSwapgsKernel,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SavedNmiFrame {
+    pub interrupted: InterruptedFrame,
+    pub origin: OriginClass,
+    pub swapped_gs: bool,
+    pub restore_ac_on_return: bool,
+    pub handler_gs_base: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NmiEntryReport {
+    Entered {
+        origin: OriginClass,
+        swapped_gs: bool,
+        handler_ac_cleared: bool,
+        restore_ac_on_return: bool,
+    },
+    CoalescedNested {
+        coalesced_count: u32,
+        handler_ac_cleared: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WatchdogRetirement {
+    pub abandoned_stack_id: u64,
+    pub replacement_stack_id: u64,
+    pub retired_via_iretq: bool,
+    pub trampoline_rip: u64,
+    pub total_watchdogs: u32,
+}
+
+/// Per-CPU x86_64 SMAP / `SWAPGS` / two-frame nested NMI / watchdog state machine
+/// (`fos-n1sn`, `fos-yr6x`, §6.5, `FOS-INV-48`).
+pub struct NmiCpuState {
+    pub trusted_kernel_gs: u64,
+    pub ia32_fmask: u64,
+    pub handler_ac_flag: bool,
+    pub reentry_latch: bool,
+    pub landing_frame: Option<SavedNmiFrame>,
+    pub saved_frame: Option<SavedNmiFrame>,
+    pub coalesced_nmis: u32,
+    pub active_stack_id: u64,
+    pub abandoned_stacks: [Option<u64>; MAX_ABANDONED_STACKS],
+    pub watchdog_fires: u32,
+}
+
+impl NmiCpuState {
+    pub const fn new(trusted_kernel_gs: u64, initial_stack_id: u64) -> Self {
+        Self {
+            trusted_kernel_gs,
+            ia32_fmask: REQUIRED_IA32_FMASK,
+            handler_ac_flag: false,
+            reentry_latch: false,
+            landing_frame: None,
+            saved_frame: None,
+            coalesced_nmis: 0,
+            active_stack_id: initial_stack_id,
+            abandoned_stacks: [None; MAX_ABANDONED_STACKS],
+            watchdog_fires: 0,
+        }
+    }
+
+    pub fn is_stack_abandoned(&self, stack_id: u64) -> bool {
+        self.abandoned_stacks.contains(&Some(stack_id))
+    }
+
+    /// Enter NMI on trusted IST stack (`fos-n1sn`):
+    /// 1. Executes `CLAC` immediately before general code (`handler_ac_flag = false`).
+    /// 2. Coalesces nested NMI if `reentry_latch` is set without clobbering `saved_frame`.
+    /// 3. Classifies origin by `CS.RPL` + verified instruction ranges ONLY — NEVER by GS sign!
+    /// 4. Moves live frame off `landing_frame` into `saved_frame` before any possible `IRETQ`.
+    pub fn enter_nmi(
+        &mut self,
+        interrupted: InterruptedFrame,
+        windows: &SwapgsWindowTable,
+    ) -> Result<NmiEntryReport, TrapError> {
+        if !windows.is_valid() {
+            return Err(TrapError::InvalidSwapgsWindow);
+        }
+        // Issue CLAC on EVERY IDT/IST entry before general code (§6.5, fos-n1sn).
+        self.handler_ac_flag = false;
+
+        if self.reentry_latch {
+            self.coalesced_nmis = self.coalesced_nmis.saturating_add(1);
+            return Ok(NmiEntryReport::CoalescedNested {
+                coalesced_count: self.coalesced_nmis,
+                handler_ac_cleared: !self.handler_ac_flag,
+            });
+        }
+
+        let (origin, need_swapgs) = if (interrupted.cs & 0b11) == 3 {
+            (OriginClass::UserRpl3, true)
+        } else if windows.pre_swapgs_entry.contains(interrupted.rip) {
+            (OriginClass::SupervisorPreSwapgsEntry, true)
+        } else if windows.pre_swapgs_exit.contains(interrupted.rip) {
+            (OriginClass::SupervisorPreSwapgsExit, true)
+        } else {
+            (OriginClass::SupervisorPostSwapgsKernel, false)
+        };
+
+        // Acquire trusted per-CPU base independently of interrupted GS (§6.5).
+        let handler_gs = self.trusted_kernel_gs;
+
+        // Restore AC ONLY at validated return to the matching UserCopy window!
+        let interrupted_ac = (interrupted.rflags & RFLAGS_AC) != 0;
+        let restore_ac_on_return =
+            interrupted_ac && windows.usercopy_window.contains(interrupted.rip);
+
+        let frame = SavedNmiFrame {
+            interrupted,
+            origin,
+            swapped_gs: need_swapgs,
+            restore_ac_on_return,
+            handler_gs_base: handler_gs,
+        };
+        // Land on reusable landing frame, then immediately move live state to disjoint saved frame!
+        self.landing_frame = Some(frame);
+        self.saved_frame = self.landing_frame.take();
+        self.reentry_latch = true;
+
+        Ok(NmiEntryReport::Entered {
+            origin,
+            swapped_gs: need_swapgs,
+            handler_ac_cleared: !self.handler_ac_flag,
+            restore_ac_on_return,
+        })
+    }
+
+    /// Exit NMI restoring exact interrupted GS state and validated AC bit (`fos-n1sn`).
+    pub fn exit_nmi(&mut self) -> Result<InterruptedFrame, TrapError> {
+        let saved = self.saved_frame.take().ok_or(TrapError::NmiNotEntered)?;
+        self.reentry_latch = false;
+        self.handler_ac_flag = false;
+
+        let mut restored = saved.interrupted;
+        if saved.restore_ac_on_return {
+            restored.rflags |= RFLAGS_AC;
+        } else {
+            restored.rflags &= !RFLAGS_AC;
+        }
+        // GS state returns exactly to interrupted active_gs_base / kernel_gs_base_msr!
+        Ok(restored)
+    }
+
+    /// Watchdog abandonment via architectural `IRETQ` retirement trampoline (`fos-yr6x`, §6.5).
+    /// Permanently retires the abandoned stack and arms a clean replacement stack so a second
+    /// watchdog fires cleanly without ever resuming the abandoned stack!
+    pub fn watchdog_abandon_via_iretq(
+        &mut self,
+        replacement_stack_id: u64,
+        windows: &SwapgsWindowTable,
+    ) -> Result<WatchdogRetirement, TrapError> {
+        if !windows.is_valid() {
+            return Err(TrapError::InvalidSwapgsWindow);
+        }
+        let saved = self.saved_frame.take().ok_or(TrapError::NmiNotEntered)?;
+        let abandoned = saved.interrupted.stack_id;
+        if replacement_stack_id == abandoned || self.is_stack_abandoned(replacement_stack_id) {
+            self.saved_frame = Some(saved);
+            return Err(TrapError::AbandonedStackResumed(replacement_stack_id));
+        }
+        let slot = self
+            .abandoned_stacks
+            .iter()
+            .position(Option::is_none)
+            .ok_or(TrapError::AbandonedLogFull)?;
+        self.abandoned_stacks[slot] = Some(abandoned);
+        self.active_stack_id = replacement_stack_id;
+        self.reentry_latch = false;
+        self.handler_ac_flag = false;
+        self.watchdog_fires = self.watchdog_fires.saturating_add(1);
+
+        Ok(WatchdogRetirement {
+            abandoned_stack_id: abandoned,
+            replacement_stack_id,
+            retired_via_iretq: true,
+            trampoline_rip: windows.retirement_trampoline,
+            total_watchdogs: self.watchdog_fires,
+        })
+    }
+
+    /// Guarded stack resume check: refuses any attempt to resume an abandoned stack (`fos-yr6x`).
+    pub fn resume_stack(&mut self, stack_id: u64) -> Result<(), TrapError> {
+        if self.is_stack_abandoned(stack_id) {
+            return Err(TrapError::AbandonedStackResumed(stack_id));
+        }
+        self.active_stack_id = stack_id;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrapOracleFault {
+    VectorResidueOnCpu(usize),
+    WatchpointResidueOnCpu(usize),
+    KernelWatchpointActive(usize),
+    KeyResidueOnCpu(usize),
+    PendingKeyRotationLeaked(u64),
+    SmapAcLeakedInHandler,
+    FmaskMissingRequiredBits,
+    NmiLandingFrameNotDrained,
+    AbandonedStackCurrentlyActive(u64),
+}
+
+/// Independent trap and migration oracle (`FRM.08`, `FOS-INV-12`, `FOS-INV-48`).
+pub struct TrapOracle;
+
+impl TrapOracle {
+    pub fn verify_engine(
+        engine: &CpuContextEngine,
+        width: AddrWidth,
+    ) -> Result<(), TrapOracleFault> {
+        for cpu in 0..engine.cpu_count {
+            let hw = &engine.cpus[cpu];
+            match hw.active_thread {
+                None => {
+                    if hw.ext != ExtendedState::default() {
+                        return Err(TrapOracleFault::VectorResidueOnCpu(cpu));
+                    }
+                    if hw.debug.active_mask != 0 || hw.debug.watch_addrs != [0; 4] {
+                        return Err(TrapOracleFault::WatchpointResidueOnCpu(cpu));
+                    }
+                    if hw.pac != PacKeys::default() {
+                        return Err(TrapOracleFault::KeyResidueOnCpu(cpu));
+                    }
+                }
+                Some(tid) => {
+                    let Ok(st) = engine.thread_state(tid) else {
+                        return Err(TrapOracleFault::VectorResidueOnCpu(cpu));
+                    };
+                    if hw.ext != st.ext {
+                        return Err(TrapOracleFault::VectorResidueOnCpu(cpu));
+                    }
+                    if hw.debug != st.debug {
+                        return Err(TrapOracleFault::WatchpointResidueOnCpu(cpu));
+                    }
+                    if hw.pac != st.pac {
+                        return Err(TrapOracleFault::KeyResidueOnCpu(cpu));
+                    }
+                    for slot in 0..4 {
+                        if (hw.debug.active_mask & (1u8 << slot)) != 0
+                            && !is_user_canonical(hw.debug.watch_addrs[slot], width)
+                        {
+                            return Err(TrapOracleFault::KernelWatchpointActive(cpu));
+                        }
+                    }
+                }
+            }
+        }
+        for st in engine.threads.iter().flatten() {
+            if st.pending_pac_rotation.is_some() && st.resident_cpu.is_some() {
+                return Err(TrapOracleFault::PendingKeyRotationLeaked(st.thread_id));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn verify_nmi_state(nmi: &NmiCpuState) -> Result<(), TrapOracleFault> {
+        if (nmi.ia32_fmask & REQUIRED_IA32_FMASK) != REQUIRED_IA32_FMASK {
+            return Err(TrapOracleFault::FmaskMissingRequiredBits);
+        }
+        if nmi.handler_ac_flag {
+            return Err(TrapOracleFault::SmapAcLeakedInHandler);
+        }
+        if nmi.landing_frame.is_some() {
+            return Err(TrapOracleFault::NmiLandingFrameNotDrained);
+        }
+        if nmi.is_stack_abandoned(nmi.active_stack_id) {
+            return Err(TrapOracleFault::AbandonedStackCurrentlyActive(
+                nmi.active_stack_id,
+            ));
+        }
+        Ok(())
+    }
+}

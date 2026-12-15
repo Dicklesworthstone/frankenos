@@ -5,6 +5,78 @@ use fos_frame_aarch64::features::GRANULE_4K;
 use fos_frame_x86_64::markers::is_valid_attempt;
 
 #[test]
+fn kernel_inspection_stages_bytes_and_rejects_probe() {
+    use std::path::Path;
+    use std::process::Command;
+
+    // Use the signed G0 bundle's actual header-only kernel as the negative
+    // control. Independently lay out an RX page and hash its zero-filled tail.
+    let fixtures = r#"
+import hashlib, pathlib, struct, sys, check_frm01
+arch, directory = sys.argv[1], pathlib.Path(sys.argv[2])
+probe = check_frm01.probe_files(arch)["KERNEL  ELF"]
+with (directory / "probe").open("xb") as f:
+    f.write(probe)
+image = bytearray(probe[:64])
+struct.pack_into("<Q", image, 24, 232)
+struct.pack_into("<H", image, 56, 3)
+image += struct.pack("<II6Q", 6, 4, 64, 64, 64, 168, 168, 8)
+image += struct.pack("<II6Q", 1, 5, 0, 0, 0, 236, 4096, 4096)
+image += struct.pack("<II6Q", 0x6474e551, 6, 0, 0, 0, 0, 0, 16)
+image += bytes.fromhex("c3000000" if arch == "x86_64" else "c0035fd6")
+with (directory / "kernel").open("xb") as f:
+    f.write(image)
+print(hashlib.sha256(image.ljust(4096, b"\0")).hexdigest())
+"#;
+    for arch in ["x86_64", "aarch64"] {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "inspect-{arch}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let result = Command::new("python3")
+            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts"))
+            .args(["-B", "-c", fixtures, arch])
+            .arg(&dir)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{:?}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let digest = String::from_utf8(result.stdout).unwrap();
+        let inspect = |file: &str| {
+            Command::new(env!("CARGO_BIN_EXE_fos-boot"))
+                .arg("--inspect-kernel")
+                .arg(dir.join(file))
+                .output()
+                .unwrap()
+        };
+        let refused = inspect("probe");
+        assert_eq!(refused.status.code(), Some(1));
+        assert!(refused.stdout.is_empty());
+        let staged = inspect("kernel");
+        assert!(
+            staged.status.success(),
+            "{:?}",
+            String::from_utf8_lossy(&staged.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(staged.stdout).unwrap(),
+            format!(
+                "{{\"tool\":\"fos-boot\",\"arch\":\"{arch}\",\"entry_offset\":232,\"span\":4096,\"alignment\":4096,\"segments\":1,\"staged_sha256\":\"{}\",\"authenticated\":false,\"executed\":false}}\n",
+                digest.trim()
+            )
+        );
+    }
+}
+
+#[test]
 fn fos_boot_links_both_frame_arch_crates_safely() {
     assert_eq!(GRANULE_4K, 4096);
     assert!(is_valid_attempt("frm02-clean-1"));

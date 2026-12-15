@@ -486,6 +486,78 @@ fn fos_typ_acpi_and_dtb_discovery_agree_on_qemu_virt_essentials() {
 }
 
 #[test]
+fn el0_image_rejects_aliases_and_permission_drift() {
+    use fos_frame_aarch64::mmu::*;
+    use fos_frame_aarch64::vectors::UserImage;
+    let root = 0x4100_0000;
+    let image = UserImage {
+        program: 0x441f_f000,
+        gateway: 0x4420_0000,
+        stack: 0x4420_1000,
+        info: 0x4420_3000,
+    };
+    let mut tables = EarlyArmTables::empty();
+    tables
+        .build_virt_early(
+            root + 4096,
+            root + 8192,
+            root + 12288,
+            image.program,
+            image.stack,
+            [0x4420_4000, 0x4420_5000],
+            image.info,
+        )
+        .unwrap();
+    for bad in [
+        UserImage {
+            gateway: image.program,
+            ..image
+        },
+        UserImage {
+            stack: image.info - 4096,
+            ..image
+        },
+        UserImage {
+            program: image.stack + 4096,
+            ..image
+        },
+        UserImage {
+            stack: 0x4420_4000,
+            ..image
+        },
+        UserImage {
+            stack: u64::MAX,
+            ..image
+        },
+    ] {
+        assert!(tables.install_user_image(root, bad).is_err());
+        assert!(tables.maps_vectors(root, image.program));
+    }
+    tables.install_user_image(root, image).unwrap();
+    assert!(tables.maps_user_image(root, image));
+    assert!(!tables.maps_vectors(root, image.program));
+    assert!(!tables.maps_boot_data(root, image.stack, 1));
+    assert_eq!(tables.l3_a.entries[4], 0);
+    for (slot, ro, nx) in [(0, true, false), (1, false, true), (2, true, true)] {
+        let leaf = tables.l3_a.entries[slot];
+        assert_eq!(leaf & DESC_AP_RO_EL1 != 0, ro);
+        assert_eq!(leaf & DESC_UXN != 0, nx);
+        for bit in [
+            DESC_AP_USER,
+            DESC_AP_RO_EL1,
+            DESC_PXN,
+            DESC_UXN,
+            DESC_NG,
+            PAGE_SIZE_4K,
+        ] {
+            tables.l3_a.entries[slot] ^= bit;
+            assert!(!tables.maps_user_image(root, image));
+            tables.l3_a.entries[slot] = leaf;
+        }
+    }
+}
+
+#[test]
 fn fos_hoi_mmu_wx_esr_decoding_entropy_and_markers() {
     // TCR_EL1.A1 == 0 (§6.6 One Active ASID).
     assert_eq!(TCR_VALUE_4K_39BIT & (1 << 22), 0);
@@ -525,7 +597,7 @@ fn fos_hoi_mmu_wx_esr_decoding_entropy_and_markers() {
             0x4100_3000,
             text_start,
             text_end,
-            guard,
+            [guard, 0x4420_a000],
             info,
         )
         .unwrap();
@@ -540,6 +612,9 @@ fn fos_hoi_mmu_wx_esr_decoding_entropy_and_markers() {
     let root = 0x4100_0000;
     assert!(tables.maps_boot_info(root, info));
     assert!(tables.maps_boot_data(root, rw_pg, 4097));
+    assert!(!tables.maps_boot_data(root, 0x4420_9fff, 2));
+    assert_eq!(tables.l3_a.entries[10], 0);
+    assert!(tables.maps_boot_data(root, 0x4420_b000, 4 * 4096));
     assert!(tables.maps_boot_data(root, info - 1, 1));
     assert!(tables.maps_boot_data(root, info + 4096, 1));
     assert!(tables.maps_boot_data(root, 0x441f_ffff, 2));
@@ -599,15 +674,16 @@ fn fos_hoi_mmu_wx_esr_decoding_entropy_and_markers() {
             0x4100_3000,
             0x441F_E000,
             0x4420_2000,
-            0x4420_5000,
+            [0x4420_5000, 0x441f_c000],
             0x4420_6000,
         )
         .unwrap();
     assert!(tables.maps_vectors(root, 0x441F_F800));
+    assert_eq!(tables.l3_b.entries[508], 0);
     assert!(tables.maps_boot_info(root, 0x4420_6000));
     tables.l2_ram.entries[0x20] = 0;
     assert!(!tables.maps_vectors(root, 0x441F_F800));
-    for bad in [guard, 0x8000_0000, u64::MAX, text_start] {
+    for bad in [guard, 0x4420_a000, 0x8000_0000, u64::MAX, text_start] {
         assert!(
             tables
                 .build_virt_early(
@@ -616,8 +692,23 @@ fn fos_hoi_mmu_wx_esr_decoding_entropy_and_markers() {
                     0x4100_3000,
                     text_start,
                     text_end,
-                    guard,
+                    [guard, 0x4420_a000],
                     bad,
+                )
+                .is_err()
+        );
+    }
+    for second in [guard, info, text_start, 0x8000_0000, guard + 1] {
+        assert!(
+            tables
+                .build_virt_early(
+                    0x4100_1000,
+                    0x4100_2000,
+                    0x4100_3000,
+                    text_start,
+                    text_end,
+                    [guard, second],
+                    info,
                 )
                 .is_err()
         );
@@ -630,7 +721,7 @@ fn fos_hoi_mmu_wx_esr_decoding_entropy_and_markers() {
             0x4100_3000,
             0x4420_1000,
             0x4420_6000,
-            0x4420_5000,
+            [0x4420_5000, 0x4420_a000],
             0x4420_7000,
         ),
         Err(MmuError::WritableAndExecutable)
@@ -649,6 +740,13 @@ fn fos_hoi_mmu_wx_esr_decoding_entropy_and_markers() {
     );
     assert!(is_translation_fault(7));
     assert!(!is_translation_fault(0));
+    let matches = fos_frame_aarch64::vectors::boot_info_write_fault;
+    let store = (u64::from(EC_DATA_ABORT_SAME_EL) << 26) | (1 << 6) | 15;
+    assert!(matches(info, info, store));
+    assert!(!matches(info, info + 1, store));
+    for bit in (0..11).chain(26..32) {
+        assert!(!matches(info, info, store ^ (1 << bit)));
+    }
 
     assert!(is_valid_vbar_el1(0x4400_1800));
     assert!(!is_valid_vbar_el1(0));

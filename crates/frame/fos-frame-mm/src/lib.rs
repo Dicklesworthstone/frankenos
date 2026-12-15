@@ -9,6 +9,45 @@ pub const PAGE: u64 = 4096;
 pub const WINDOW: u64 = 512 << 20;
 const WORDS: usize = (WINDOW / PAGE / 64) as usize;
 
+/// Reserved backing for the first two downward-growing kernel stacks.
+/// Address calculations must not borrow the backing after its guards vanish.
+#[repr(C, align(4096))]
+pub struct BootStacks([[u8; Self::STRIDE]; 2]);
+
+impl BootStacks {
+    const STRIDE: usize = 5 * PAGE as usize;
+    pub const EMPTY: Self = Self([[0; Self::STRIDE]; 2]);
+
+    pub fn guards(base: *mut Self) -> [u64; 2] {
+        [
+            base as u64,
+            base.cast::<u8>().wrapping_add(Self::STRIDE) as u64,
+        ]
+    }
+
+    pub fn top(base: *mut Self, worker: usize) -> Option<*mut u8> {
+        (worker < 2).then(|| base.cast::<u8>().wrapping_add((worker + 1) * Self::STRIDE))
+    }
+
+    /// Validate the whole backing against the frame allocator, but require
+    /// writable, non-executable mappings only for the four usable pages.
+    pub fn check_backing(
+        base: *mut Self,
+        heap: (u64, u64),
+        pool: &BootFrames,
+        mapped: impl Fn(u64, u64) -> bool,
+    ) -> bool {
+        pool.excludes_boot_span(base as u64, core::mem::size_of::<Self>() as u64)
+            && pool.excludes_boot_span(heap.0, heap.1)
+            && mapped(heap.0, heap.1)
+            && Self::guards(base).into_iter().all(|guard| {
+                guard
+                    .checked_add(PAGE)
+                    .is_some_and(|start| mapped(start, Self::STRIDE as u64 - PAGE))
+            })
+    }
+}
+
 /// A conventional RAM range must have been checked against the complete
 /// firmware map before admission. Pages outside the bootstrap window wait.
 pub struct BootFrames {
@@ -81,6 +120,32 @@ impl BootFrames {
 
     pub fn available(&self) -> usize {
         self.available.get()
+    }
+
+    /// Only an entirely idle pool can establish reservation from its bitmap.
+    /// A checked-out frame also has a clear bit and is not a reservation.
+    pub fn excludes_boot_page(&self, addr: u64) -> bool {
+        self.excludes_boot_span(addr, PAGE)
+    }
+
+    pub fn excludes_boot_span(&self, addr: u64, bytes: u64) -> bool {
+        let Some(end) = addr.checked_add(bytes) else {
+            return false;
+        };
+        if self.available() != self.total
+            || addr == 0
+            || bytes == 0
+            || !addr.is_multiple_of(PAGE)
+            || !bytes.is_multiple_of(PAGE)
+        {
+            return false;
+        }
+        (addr.max(self.base)..end.min(self.base + WINDOW))
+            .step_by(PAGE as usize)
+            .all(|page| {
+                let index = ((page - self.base) / PAGE) as usize;
+                self.free[index / 64].get() & (1 << (index % 64)) == 0
+            })
     }
 
     /// Verify the entire metadata span before the architecture changes roots.
@@ -189,6 +254,34 @@ mod tests {
         let mut pool =
             BootFrames::from_ranges(PAGE, [PAGE..3 * PAGE, WINDOW..WINDOW + PAGE]).unwrap();
         assert_eq!(pool.census_twice(), Ok(3));
+        assert!(pool.excludes_boot_page(3 * PAGE));
+        assert!(!pool.excludes_boot_page(3 * PAGE + 1));
+        assert!(!pool.excludes_boot_page(WINDOW));
+        assert!(pool.excludes_boot_span(3 * PAGE, WINDOW - 3 * PAGE));
+        assert!(!pool.excludes_boot_span(3 * PAGE, WINDOW - 2 * PAGE));
+        assert!(!pool.excludes_boot_span(PAGE, 0));
+        assert!(!pool.excludes_boot_span(u64::MAX - PAGE + 1, PAGE));
+        let base = core::ptr::without_provenance_mut::<BootStacks>((4 * PAGE) as usize);
+        let heap = (16 * PAGE, 65 * PAGE);
+        assert_eq!(BootStacks::guards(base), [4 * PAGE, 9 * PAGE]);
+        assert_eq!(BootStacks::top(base, 0).unwrap() as u64, 9 * PAGE);
+        assert_eq!(BootStacks::top(base, 1).unwrap() as u64, 14 * PAGE);
+        assert!(BootStacks::top(base, usize::MAX).is_none());
+        assert!(BootStacks::check_backing(base, heap, &pool, |addr, len| (
+            addr, len
+        )
+            == heap
+            || ([5 * PAGE, 10 * PAGE].contains(&addr) && len == 4 * PAGE)));
+        for alias in [4, 8, 9, 13, 16, 42, 80] {
+            let overlap = BootFrames::from_ranges(
+                0,
+                [alias * PAGE..(alias + 1) * PAGE, WINDOW..WINDOW + PAGE],
+            )
+            .unwrap();
+            assert!(!BootStacks::check_backing(base, heap, &overlap, |_, _| {
+                true
+            }));
+        }
         let first = pool.allocate().unwrap();
         let second = pool.allocate().unwrap();
         let last = pool.allocate().unwrap();
@@ -210,5 +303,9 @@ mod tests {
         let mut pool = BootFrames::from_ranges(0, [0..PAGE, 2 * PAGE..3 * PAGE]).unwrap();
         pool.free[0].set(1);
         assert_eq!(pool.census_twice(), Err("boot_frame_census"));
+        let pool = BootFrames::from_ranges(0, [PAGE..2 * PAGE, 3 * PAGE..4 * PAGE]).unwrap();
+        core::mem::forget(pool.allocate().unwrap());
+        assert!(!pool.excludes_boot_page(PAGE));
+        assert!(!pool.excludes_boot_page(2 * PAGE));
     }
 }

@@ -1,0 +1,33 @@
+//! Safe Frame interface contract (`§6.2`, `DEC-02`, `FRM.04`, `FRM.08`).
+//!
+//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, zero external dependencies (Doctrine C1 & C2).
+//! Permanently excluded from `registries/unsafe-crates.toml`: Nucleus crates consume only
+//! this safe interface and `fos-frame-sync`, never Frame's architecture crates directly (§32.1).
+//!
+//! Modules:
+//! - [`mm`]: `FRM.04` typed physical frame accounting, range overlap resolution (`fos-a1jl`),
+//!   fallible size-class slab heap with per-CPU magazines & refill rollback (`fos-8yod`),
+//!   hot-path zero-allocation probe (§9.11), and independent `FrameCensusOracle`.
+//! - [`time`]: `FRM.06` provenance-tagged monotonic `Clock`, TSC-deadline / calibrated LAPIC /
+//!   paravirtual / AArch64 timer calibration (`fos-1kc`), masked one-shot `DeadlineTimer`
+//!   (`fos-dan`), O(1) generation-checked `TimerWheel`, allocation-free `IrqLine`/`IrqCx`,
+//!   and independent `TimeOracle`.
+//! - [`trap`]: `FRM.08` `UserContext` canonicality/privilege validation (`fos-10ij`),
+//!   sealed native gateway routing (§10.1), eager vector/watchpoint/PAC migration engine
+//!   (`fos-zpsb`, `fos-vggb`), x86_64 SMAP/SWAPGS/nested-NMI and watchdog retirement state
+//!   machine (`fos-n1sn`, `fos-yr6x`), and independent `TrapOracle`.
+#![no_std]
+#![forbid(unsafe_code)]
+
+pub mod mm;
+pub mod time;
+pub mod trap;
+
+/// Provenance tag carried by backend-originated measurements and capabilities (§6.2).
+/// Evidence from one embedding is never reported as evidence from another (Doctrine C5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Provenance {
+    Native,
+    Hosted,
+    Simulated,
+}

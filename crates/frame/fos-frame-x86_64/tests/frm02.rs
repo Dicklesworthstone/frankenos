@@ -172,7 +172,7 @@ fn fos_64e_paging_wx_non_global_canonicality_and_guard_page_unmap() {
             0x0010_6000,
             text_start,
             text_end,
-            guard_vaddr,
+            [guard_vaddr, 0x0620_a000],
             info,
         )
         .unwrap();
@@ -191,6 +191,9 @@ fn fos_64e_paging_wx_non_global_canonicality_and_guard_page_unmap() {
     assert!(!tables.maps_boot_data(root, info - 1, 2));
     assert!(tables.maps_boot_data(root, info - 1, 1));
     assert!(tables.maps_boot_data(root, info + PAGE_SIZE_4K, 1));
+    assert!(!tables.maps_boot_data(root, 0x0620_9fff, 2));
+    assert_eq!(tables.pt_a.entries[10], 0);
+    assert!(tables.maps_boot_data(root, 0x0620_b000, 4 * PAGE_SIZE_4K));
     for addr in [
         info + 1,
         guard_vaddr,
@@ -238,14 +241,15 @@ fn fos_64e_paging_wx_non_global_canonicality_and_guard_page_unmap() {
             0x0010_6000,
             0x061F_E000,
             0x0620_2000,
-            0x0620_5000,
+            [0x0620_5000, 0x061f_c000],
             0x0620_6000,
         )
         .unwrap();
     assert!(tables.maps_boot_data(root, 0x061f_d000, 4096));
+    assert_eq!(tables.pt_b.entries[508], 0);
     assert!(!tables.maps_boot_data(root, 0x061f_d000, 4097));
     assert!(tables.maps_boot_info(root, 0x0620_6000));
-    for bad in [guard_vaddr, 3 << 30, u64::MAX, text_start] {
+    for bad in [guard_vaddr, 0x0620_a000, 3 << 30, u64::MAX, text_start] {
         assert!(
             tables
                 .build_identity_4g(
@@ -255,8 +259,24 @@ fn fos_64e_paging_wx_non_global_canonicality_and_guard_page_unmap() {
                     0x0010_6000,
                     text_start,
                     text_end,
-                    guard_vaddr,
+                    [guard_vaddr, 0x0620_a000],
                     bad,
+                )
+                .is_err()
+        );
+    }
+    for second in [guard_vaddr, info, text_start, 3 << 30, guard_vaddr + 1] {
+        assert!(
+            tables
+                .build_identity_4g(
+                    0x0010_0000,
+                    [0x0010_1000, 0x0010_2000, 0x0010_3000, 0x0010_4000],
+                    0x0010_5000,
+                    0x0010_6000,
+                    text_start,
+                    text_end,
+                    [guard_vaddr, second],
+                    info,
                 )
                 .is_err()
         );
@@ -270,7 +290,7 @@ fn fos_64e_paging_wx_non_global_canonicality_and_guard_page_unmap() {
             0x0010_6000,
             0x0620_1000,
             0x0620_6000,
-            0x0620_5000,
+            [0x0620_5000, 0x0620_a000],
             0x0620_7000,
         ),
         Err(PagingError::WritableAndExecutable)
@@ -292,6 +312,13 @@ fn fos_721_idt_descriptors_fixup_lookup_and_markers() {
     assert!(idt.entries[VECTOR_BP].is_present());
     assert_eq!(idt.entries[VECTOR_BP].handler_addr(), bp_addr);
     assert_eq!(idt.entries[VECTOR_PF].handler_addr(), pf_addr);
+    let matches = fos_frame_x86_64::idt::boot_info_write_fault;
+    let info = 0x0620_6000;
+    assert!(matches(info, info, 3));
+    assert!(!matches(info, info + 1, 3));
+    for bit in 0..64 {
+        assert!(!matches(info, info, 3 ^ (1 << bit)));
+    }
     assert_eq!(idt.entries[VECTOR_NMI].ist, 1);
 
     // Non-canonical handler or invalid IST or zero CS selector rejected.

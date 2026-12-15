@@ -104,8 +104,8 @@ pub const fn validate_leaf_pte(pte: u64) -> Result<(), PagingError> {
 /// Static 4-level early identity page-table bundle covering `0..4 GiB` with strict W^X
 /// across every single leaf descriptor (FOS-INV-11, plan §6.5):
 /// - All unsplit 2 MiB pages are `RW + NX` (non-global, `PTE.G == 0`).
-/// - Up to two 2 MiB windows covering `[text_start, text_end)`, `guard_vaddr`, and
-///   `boot_info` are split into 4 KiB pages. Text is RO + X, the guard is
+/// - Up to two 2 MiB windows covering `[text_start, text_end)`, both guards and
+///   `boot_info` are split into 4 KiB pages. Text is RO + X, both guards are
 ///   unmapped, BootInfo is RO + NX and every other 4 KiB page is RW + NX.
 #[repr(C, align(4096))]
 pub struct EarlyPageTables {
@@ -194,10 +194,10 @@ impl EarlyPageTables {
         pt_b_phys: u64,
         text_start: u64,
         text_end: u64,
-        guard_vaddr: u64,
+        guards: [u64; 2],
         boot_info: u64,
     ) -> Result<(), PagingError> {
-        if (guard_vaddr & (PAGE_SIZE_4K - 1)) != 0
+        if guards.iter().any(|addr| addr & (PAGE_SIZE_4K - 1) != 0)
             || (boot_info & (PAGE_SIZE_4K - 1)) != 0
             || (text_start & (PAGE_SIZE_4K - 1)) != 0
             || (text_end & (PAGE_SIZE_4K - 1)) != 0
@@ -210,16 +210,19 @@ impl EarlyPageTables {
         if text_start >= text_end {
             return Err(PagingError::OutOfEarlyIdentityRange);
         }
-        if (guard_vaddr >= text_start && guard_vaddr < text_end)
+        if guards
+            .iter()
+            .any(|addr| (text_start..text_end).contains(addr))
             || (text_start..text_end).contains(&boot_info)
         {
             return Err(PagingError::WritableAndExecutable);
         }
         // Splitting an MMIO block would also change the cache type of its neighbours.
         const RAM_END: u64 = 3 << 30;
-        if guard_vaddr >= RAM_END
+        if guards.iter().any(|&addr| addr >= RAM_END)
             || boot_info >= RAM_END
-            || boot_info == guard_vaddr
+            || guards.contains(&boot_info)
+            || guards[0] == guards[1]
             || text_end > RAM_END
         {
             return Err(PagingError::OutOfEarlyIdentityRange);
@@ -255,7 +258,7 @@ impl EarlyPageTables {
             }
         }
 
-        // Collect distinct 2 MiB blocks covering guard, BootInfo and text.
+        // Collect distinct 2 MiB blocks covering the guards, BootInfo and text.
         let mut split_slots: [(usize, usize); 2] = [(usize::MAX, usize::MAX); 2];
         let mut split_count = 0usize;
         let mut push_window = |vaddr: u64| -> Result<(), PagingError> {
@@ -275,7 +278,9 @@ impl EarlyPageTables {
             split_count += 1;
             Ok(())
         };
-        push_window(guard_vaddr)?;
+        for guard in guards {
+            push_window(guard)?;
+        }
         push_window(boot_info)?;
         let mut cur = text_start;
         while cur < text_end {
@@ -287,7 +292,7 @@ impl EarlyPageTables {
             let split_base = ((pdpt_i as u64) << 30) + ((pd_i as u64) << 21);
             for (pt_i, slot) in pt.entries.iter_mut().enumerate() {
                 let paddr = split_base + (pt_i as u64) * PAGE_SIZE_4K;
-                if paddr == guard_vaddr {
+                if guards.contains(&paddr) {
                     // Explicitly unmapped guard page -> guaranteed hardware #PF on read/write.
                     *slot = 0;
                 } else if paddr == boot_info {
@@ -330,15 +335,16 @@ impl EarlyPageTables {
             validate_leaf_pte(entry)?;
         }
 
-        // Guard page MUST be unmapped (`PTE_PRESENT == 0`).
-        let (_, g_pdpt, g_pd, g_pt) = split_vaddr(guard_vaddr)?;
-        let guard_pte = if split_slots[0] == (g_pdpt, g_pd) {
-            self.pt_a.entries[g_pt]
-        } else {
-            self.pt_b.entries[g_pt]
-        };
-        if (guard_pte & PTE_PRESENT) != 0 {
-            return Err(PagingError::GuardPageMapped);
+        for guard in guards {
+            let (_, g_pdpt, g_pd, g_pt) = split_vaddr(guard)?;
+            let guard_pte = if split_slots[0] == (g_pdpt, g_pd) {
+                self.pt_a.entries[g_pt]
+            } else {
+                self.pt_b.entries[g_pt]
+            };
+            if (guard_pte & PTE_PRESENT) != 0 {
+                return Err(PagingError::GuardPageMapped);
+            }
         }
         Ok(())
     }

@@ -6,4 +6,6 @@
 extern crate std;
 
 pub mod boot_info;
+pub mod kernel;
 pub mod memory_map;
+pub mod nucleus;

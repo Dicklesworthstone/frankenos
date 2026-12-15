@@ -14,8 +14,8 @@ use crate::entropy::condition_boot_entropy;
 use crate::features::{ArmFeatures, RawArmIds};
 use crate::markers::{MarkerBuf, format_marker};
 use crate::mmu::{EarlyArmTables, MAIR_VALUE, TCR_VALUE_4K_39BIT};
-use crate::vectors::{ExceptionClass, decode_esr_el1, is_translation_fault, is_valid_vbar_el1};
-
+use crate::vectors::{ExceptionClass, decode_esr_el1, is_valid_vbar_el1};
+use fos_frame_mm::BootStacks;
 const DEFAULT_PL011_BASE: u64 = 0x0900_0000;
 const PSCI_SYSTEM_OFF: u64 = 0x8400_0008;
 
@@ -40,7 +40,7 @@ impl<T> BootCell<T> {
 struct AlignedPage([u8; 4096]);
 
 static EARLY_TABLES: BootCell<EarlyArmTables> = BootCell::new(EarlyArmTables::empty());
-static GUARD_PAGE: BootCell<AlignedPage> = BootCell::new(AlignedPage([0xA5; 4096]));
+static STACKS: BootCell<BootStacks> = BootCell::new(BootStacks::EMPTY);
 static BOOT_INFO_PAGE: BootCell<AlignedPage> = BootCell::new(AlignedPage([0; 4096]));
 
 static PL011_BASE: AtomicU64 = AtomicU64::new(DEFAULT_PL011_BASE);
@@ -51,7 +51,7 @@ static TIMER_PPI_ACTIVE: AtomicU32 = AtomicU32::new(0);
 static BP_COUNT: AtomicUsize = AtomicUsize::new(0);
 static PF_COUNT: AtomicUsize = AtomicUsize::new(0);
 static PF_LAST_FAR: AtomicU64 = AtomicU64::new(0);
-static PF_LAST_DFSC: AtomicU8 = AtomicU8::new(0);
+static PF_LAST_ESR: AtomicU64 = AtomicU64::new(0);
 static PF_FIXUP_FAULT_PC: AtomicU64 = AtomicU64::new(0);
 static PF_FIXUP_RECOVER_PC: AtomicU64 = AtomicU64::new(0);
 static TIMER_IRQ_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -135,12 +135,12 @@ extern "C" fn fos_aarch64_sync_handler(esr: u64, elr: u64, far: u64) -> u64 {
             BP_COUNT.fetch_add(1, Ordering::AcqRel);
             elr.wrapping_add(4)
         }
-        ExceptionClass::DataAbortSameEl { dfsc, .. } => {
+        ExceptionClass::DataAbortSameEl { .. } => {
             let expected = PF_FIXUP_FAULT_PC.load(Ordering::Acquire);
             let recover = PF_FIXUP_RECOVER_PC.load(Ordering::Acquire);
             if expected != 0 && elr == expected && recover != 0 {
                 PF_LAST_FAR.store(far, Ordering::Release);
-                PF_LAST_DFSC.store(dfsc, Ordering::Release);
+                PF_LAST_ESR.store(esr, Ordering::Release);
                 PF_COUNT.fetch_add(1, Ordering::AcqRel);
                 return recover;
             }
@@ -239,7 +239,7 @@ mod asm_stubs {
         ".balign 128",
         "b {unhandled}",
         ".balign 128",
-        "b {unhandled}",
+        "b fos_el0_sync",
         ".balign 128",
         "b {unhandled}",
         ".balign 128",
@@ -382,7 +382,7 @@ fn sample_rndr_words() -> Option<[u64; 4]> {
 }
 
 #[allow(unsafe_code)]
-fn enable_pan_and_el1_mmu(cfg: &HandoffConfig<'_>) -> Result<(u64, bool), &'static str> {
+fn install_el1(cfg: &HandoffConfig<'_>, heap: (u64, u64)) -> Result<(u64, bool), &'static str> {
     let (text_start, text_end) = (cfg.text_start, cfg.text_end);
     let vbar = &raw const fos_aarch64_vectors as u64;
     if !is_valid_vbar_el1(vbar) || vbar < text_start || text_end.saturating_sub(vbar) < 2048 {
@@ -402,7 +402,7 @@ fn enable_pan_and_el1_mmu(cfg: &HandoffConfig<'_>) -> Result<(u64, bool), &'stat
         asm!("msr s3_0_c4_c2_3, {}", "isb", in(reg) pan_bit, options(nomem, nostack));
     }
 
-    let guard_addr = GUARD_PAGE.get() as u64;
+    let guards = BootStacks::guards(STACKS.get());
     let info_addr = BOOT_INFO_PAGE.get() as u64;
     let wire = cfg.boot_info_probe.unwrap_or_default();
     if wire.len() > 512 {
@@ -423,18 +423,29 @@ fn enable_pan_and_el1_mmu(cfg: &HandoffConfig<'_>) -> Result<(u64, bool), &'stat
         let l3_b_phys = &tables.l3_b as *const _ as u64;
         tables
             .build_virt_early(
-                l2_phys, l3_a_phys, l3_b_phys, text_start, text_end, guard_addr, info_addr,
+                l2_phys, l3_a_phys, l3_b_phys, text_start, text_end, guards, info_addr,
             )
             .map_err(|_| "early_arm_mmu_build_failed")?;
         if !tables.maps_vectors(l1_phys, vbar) {
             return Err("vector_mapping_invalid");
         }
+        let user = user_image();
+        if !cfg.frames.excludes_boot_span(user.program, 4096)
+            || !cfg.frames.excludes_boot_span(user.gateway, 4096)
+            || !cfg.frames.excludes_boot_span(user.stack, 8192)
+        {
+            return Err("user_frame_overlap");
+        }
+        tables
+            .install_user_image(l1_phys, user)
+            .map_err(|_| "user_mappings")?;
         asm!("mov {}, sp", out(reg) stack_before, options(nomem, nostack, preserves_flags));
         let mapped = |start, len| tables.maps_boot_data(l1_phys, start, len);
         let cfg_addr = core::ptr::from_ref(cfg) as u64;
         let cfg_len = core::mem::size_of_val(cfg) as u64;
         let span = (cfg_addr + cfg_len).saturating_sub(stack_before);
         if !mapped(stack_before, span)
+            || !BootStacks::check_backing(STACKS.get(), heap, cfg.frames, mapped)
             || !mapped(cfg_addr, cfg_len)
             || !cfg.frames.storage_mapped(mapped)
             || !mapped(cfg.attempt.as_ptr() as u64, cfg.attempt.len() as u64)
@@ -499,13 +510,13 @@ fn enable_pan_and_el1_mmu(cfg: &HandoffConfig<'_>) -> Result<(u64, bool), &'stat
             return Err("handoff_changed_across_ttbr0");
         }
         let candidate = if cfg.probe_unmapped_vectors {
-            guard_addr
+            guards[0]
         } else {
             installed
         };
         installed == vbar && (&*EARLY_TABLES.get()).maps_vectors(active, candidate)
     };
-    Ok((guard_addr, vectors_valid))
+    Ok((guards[0], vectors_valid))
 }
 
 #[allow(unsafe_code)]
@@ -526,21 +537,35 @@ fn trigger_brk() {
 }
 
 #[allow(unsafe_code)]
-fn trigger_guard_data_abort(guard_addr: u64) -> bool {
+fn probe_page<const STORE: bool, const WORKER: usize>() -> bool {
     let fslot = &PF_FIXUP_FAULT_PC as *const AtomicU64 as u64;
     let rslot = &PF_FIXUP_RECOVER_PC as *const AtomicU64 as u64;
     let recovered: u32;
-    // SAFETY: `VBAR_EL1` Synchronous handler matches `2:` against `PF_FIXUP_FAULT_PC`
-    // and redirects `ELR_EL1` to `3:` via `eret`.
+    let target = if STORE {
+        BOOT_INFO_PAGE.get().cast::<u8>()
+    } else {
+        let ptr = STACKS.get();
+        ptr.cast::<u8>()
+            .with_addr(BootStacks::guards(ptr)[WORKER] as usize)
+    };
+    // SAFETY: The BSP owns both BootCells with no outstanding borrows.
+    // Even a permitted store targets a live byte. The synchronous handler
+    // resumes only the instruction at 2: via eret to 3:.
     unsafe {
+        let before = if STORE { target.read_volatile() } else { 0 };
         asm!(
             "adr {fpc}, 2f",
             "adr {rpc}, 3f",
             "str {fpc}, [{fslot}]",
             "str {rpc}, [{rslot}]",
             "dsb ish",
+            "mov {rec:w}, #0xa5",
             "2:",
-            "ldr {scratch}, [{guard}]",
+            ".if {store}",
+            "strb {rec:w}, [{addr}]",
+            ".else",
+            "ldrb {rec:w}, [{addr}]",
+            ".endif",
             "mov {rec:w}, #0",
             "b 4f",
             "3:",
@@ -550,14 +575,14 @@ fn trigger_guard_data_abort(guard_addr: u64) -> bool {
             rpc = out(reg) _,
             fslot = in(reg) fslot,
             rslot = in(reg) rslot,
-            guard = in(reg) guard_addr,
-            scratch = out(reg) _,
+            addr = in(reg) target,
+            store = const STORE as u8,
             rec = out(reg) recovered,
         );
+        PF_FIXUP_FAULT_PC.store(0, Ordering::Release);
+        PF_FIXUP_RECOVER_PC.store(0, Ordering::Release);
+        recovered == 1 && (!STORE || (before != 0xa5 && target.read_volatile() == before))
     }
-    PF_FIXUP_FAULT_PC.store(0, Ordering::Release);
-    PF_FIXUP_RECOVER_PC.store(0, Ordering::Release);
-    recovered == 1
 }
 
 #[allow(unsafe_code)]
@@ -702,7 +727,7 @@ fn run_gic_and_generic_timer_check(
 
 /// Complete `FRM.03` G0 bare-metal bring-up after UEFI `ExitBootServices`.
 /// Emits strict `LAB.06` ordered `FOS_BOOT:` markers on PL011 and powers off via PSCI.
-pub fn early_bringup(cfg: HandoffConfig<'_>) -> ! {
+pub fn early_bringup(cfg: HandoffConfig<'_>, heap: (u64, u64), enter: KernelEntry) -> ! {
     compiler_fence(Ordering::SeqCst);
 
     // 1. Validate the description before using any address as an MMIO register.
@@ -792,7 +817,7 @@ pub fn early_bringup(cfg: HandoffConfig<'_>) -> ! {
     emit_marker("handoff", cfg.attempt, handoff_details.as_str(), true);
 
     // 4. Enable PAN and load strict W^X EL1 translation tables (`SCTLR_EL1.WXN = 1`, guard unmapped).
-    let (guard_addr, vectors_valid) = match enable_pan_and_el1_mmu(&cfg) {
+    let (guard_addr, vectors_valid) = match install_el1(&cfg, heap) {
         Ok(addr) => addr,
         Err(reason) => {
             let mut details = MarkerBuf::new();
@@ -828,11 +853,12 @@ pub fn early_bringup(cfg: HandoffConfig<'_>) -> ! {
         psci_system_off();
     }
 
-    let pf_recovered = trigger_guard_data_abort(guard_addr);
+    let pf_recovered = probe_page::<false, 0>();
     let pf_hits = PF_COUNT.load(Ordering::Acquire);
     let pf_far = PF_LAST_FAR.load(Ordering::Acquire);
-    let pf_dfsc = PF_LAST_DFSC.load(Ordering::Acquire);
-    if !pf_recovered || pf_hits != 1 || pf_far != guard_addr || !is_translation_fault(pf_dfsc) {
+    let guard_esr = PF_LAST_ESR.load(Ordering::Acquire);
+    let pf_dfsc = guard_esr & 0x3f;
+    if !pf_recovered || pf_hits != 1 || pf_far != guard_addr || guard_esr & 0x7ff != 7 {
         emit_marker(
             "trap",
             cfg.attempt,
@@ -842,10 +868,32 @@ pub fn early_bringup(cfg: HandoffConfig<'_>) -> ! {
         psci_system_off();
     }
 
+    let info = BOOT_INFO_PAGE.get() as u64;
+    if !cfg.frames.excludes_boot_page(info) || !probe_page::<true, 0>() {
+        emit_marker("trap", cfg.attempt, "reason=boot_info_unprotected", false);
+        psci_system_off();
+    }
+    let info_esr = PF_LAST_ESR.load(Ordering::Acquire);
+    if PF_COUNT.load(Ordering::Acquire) != 2
+        || !crate::vectors::boot_info_write_fault(
+            info,
+            PF_LAST_FAR.load(Ordering::Acquire),
+            info_esr,
+        )
+    {
+        emit_marker(
+            "trap",
+            cfg.attempt,
+            "reason=boot_info_fault_mismatch",
+            false,
+        );
+        psci_system_off();
+    }
+    let info_dfsc = info_esr & 0x3f;
     let mut trap_details = MarkerBuf::new();
     let _ = write!(
         trap_details,
-        "vectors_mapped=1 brk_ec=0x3c brk_count={bp_hits} abort_ec=0x25 abort_count={pf_hits} dfsc={pf_dfsc} far_matched=1",
+        "vectors_mapped=1 brk_ec=0x3c brk_count={bp_hits} abort_ec=0x25 abort_count={pf_hits} dfsc={pf_dfsc} far_matched=1 info_write_fault=1 info_dfsc={info_dfsc} info_unchanged=1",
     );
     emit_marker("trap", cfg.attempt, trap_details.as_str(), true);
 
@@ -869,9 +917,257 @@ pub fn early_bringup(cfg: HandoffConfig<'_>) -> ! {
 
     // Exercise the live pool with the new root active and IRQs masked.
     let mut ready = MarkerBuf::new();
-    match cfg.frames.check_bootstrap(&mut ready) {
+    let result = cfg
+        .frames
+        .check_bootstrap(&mut ready)
+        .and_then(|()| run_workers(cfg.frames.available(), enter, &mut ready));
+    match result {
         Ok(()) => emit_marker("ready", cfg.attempt, ready.as_str(), true),
         Err(reason) => emit_marker("ready", cfg.attempt, reason, false),
     }
     psci_system_off();
+}
+
+pub type KernelEntry = fn(
+    usize,
+    &mut dyn FnMut(usize) -> Result<u64, &'static str>,
+    &mut dyn core::fmt::Write,
+    &mut crate::vectors::UserEntry<'_>,
+) -> Result<(), &'static str>;
+
+#[allow(unsafe_code)]
+fn run_workers(pages: usize, enter: KernelEntry, out: &mut MarkerBuf) -> Result<(), &'static str> {
+    // Validate the second guard independently of the first trap and BootInfo store.
+    if !probe_page::<false, 1>()
+        || PF_COUNT.load(Ordering::Acquire) != 3
+        || PF_LAST_FAR.load(Ordering::Acquire) != BootStacks::guards(STACKS.get())[1]
+        || PF_LAST_ESR.load(Ordering::Acquire) & 0x7ff != 7
+    {
+        return Err("reason=worker_guard");
+    }
+    let mut saved = [None; 2];
+    enter(
+        pages,
+        &mut |id| {
+            let context = saved.get_mut(id).ok_or("reason=worker_id")?;
+            let top = BootStacks::top(STACKS.get(), id).ok_or("reason=worker_id")?;
+            let base = context.unwrap_or(top);
+            if context.is_some() && base != top.wrapping_sub(16) {
+                return Err("reason=worker_stack");
+            }
+            let prior = TIMER_IRQ_COUNT.load(Ordering::Acquire);
+            let sp: *mut u8;
+            let ordinal: u64;
+            // SAFETY: The BSP owns both stacks, checked RW+NX under the active
+            // root. IRQ entry preserves the worker GPRs and grows below its
+            // aligned local frame. No Rust borrow or control address is stored
+            // across turns. Restore SP and mask interrupts on all exits.
+            unsafe {
+                asm!(
+                    "mov x11, sp",
+                    "mov sp, x8",
+                    "cbnz x9, 2f",
+                    "stp xzr, x10, [sp, #-16]!",
+                    "2:",
+                    "mov x0, xzr",
+                    "ldr x12, [sp, #8]",
+                    "cmp x12, x10",
+                    "b.ne 5f",
+                    "mrs x12, cntfrq_el0",
+                    "mov x13, #250",
+                    "udiv x12, x12, x13",
+                    "cbz x12, 5f",
+                    "msr cntp_tval_el0, x12",
+                    "mov x13, #1",
+                    "msr cntp_ctl_el0, x13",
+                    "isb",
+                    "msr daifclr, #2",
+                    "isb",
+                    "3:",
+                    "ldar x12, [x1]",
+                    "cmp x12, x2",
+                    "b.ne 4f",
+                    "subs x3, x3, #1",
+                    "b.ne 3b",
+                    "4:",
+                    "msr daifset, #2",
+                    "isb",
+                    "ldr x0, [sp]",
+                    "add x0, x0, #1",
+                    "str x0, [sp]",
+                    "5:",
+                    "mov x8, sp",
+                    "mov sp, x11",
+                    inout("x8") base => sp,
+                    in("x9") usize::from(context.is_some()), in("x10") id + 1,
+                    in("x1") &TIMER_IRQ_COUNT, in("x2") prior, inout("x3") 50_000_000usize => _,
+                    out("x0") ordinal, clobber_abi("C"),
+                );
+            }
+            if TIMER_IRQ_COUNT.load(Ordering::Acquire) != prior.wrapping_add(1)
+                || ordinal == 0
+                || sp != top.wrapping_sub(16)
+            {
+                return Err("reason=worker_tick");
+            }
+            *context = Some(sp);
+            Ok(ordinal)
+        },
+        out,
+        &mut enter_user,
+    )?;
+    let irqs = TIMER_IRQ_COUNT.load(Ordering::Acquire);
+    if irqs != 5 {
+        return Err("reason=worker_irq_count");
+    }
+    write!(out, " ticks={} guards=2", irqs - 1).map_err(|_| "reason=worker_marker")
+}
+
+// The lower page is the descending stack. The upper page is the immutable
+// bootstrap control page with CPU 0 in its first word. Neither is a free frame.
+static USER_DATA: BootCell<[AlignedPage; 2]> =
+    BootCell::new([AlignedPage([0; 4096]), AlignedPage([0; 4096])]);
+
+#[allow(unsafe_code)]
+unsafe extern "C" {
+    static fos_el0_program: u8;
+    static fos_el0_gateway: u8;
+}
+
+fn user_image() -> crate::vectors::UserImage {
+    crate::vectors::UserImage {
+        program: &raw const fos_el0_program as u64,
+        gateway: &raw const fos_el0_gateway as u64,
+        stack: USER_DATA.get() as u64,
+        info: BOOT_INFO_PAGE.get() as u64,
+    }
+}
+
+#[allow(unsafe_code)]
+fn enter_user(step: crate::vectors::UserStep) -> Result<(), &'static str> {
+    use crate::vectors::{UserStep, UserTrap};
+    let image = user_image();
+    let root = EARLY_TABLES.get() as u64;
+    let active: u64;
+    let mut trap;
+    // SAFETY: The BSP exclusively owns the immutable translation root. Only
+    // trusted linked offsets and the reserved stack reach ERET. The fixed
+    // integer program uses no platform, vector or TLS registers. The lower
+    // synchronous vector returns through the saved EL1 frame, never an EL0 LR.
+    unsafe {
+        asm!("mrs {}, ttbr0_el1", out(reg) active, options(nostack));
+        if active != root || !(*EARLY_TABLES.get()).maps_user_image(root, image) {
+            return Err("reason=user_root");
+        }
+        let top = image.stack + 4096;
+        let (pc, sp, value) = match step {
+            UserStep::Isolation => (image.program, top, image.info),
+            UserStep::Start => (image.program + 8, top, top),
+            UserStep::Return => (image.gateway + 4, top - 16, 0),
+        };
+        trap = UserTrap {
+            pc,
+            sp,
+            value,
+            far: 0,
+            syndrome: 0,
+            status: 0,
+        };
+        asm!(
+            "bl fos_el0_enter",
+            inout("x0") trap.value, inout("x1") trap.pc, inout("x2") trap.sp,
+            out("x3") trap.status, out("x4") trap.syndrome, out("x5") trap.far,
+            clobber_abi("C"),
+        );
+    }
+    if !image.accepts(step, trap) {
+        return Err(match step {
+            UserStep::Isolation => "reason=el0_isolation",
+            UserStep::Start => "reason=el0_yield",
+            UserStep::Return => "reason=el0_exit",
+        });
+    }
+    Ok(())
+}
+
+// SAFETY: Only the lower A64 synchronous vector uses this frame. SP_EL1 is
+// retained on entry. All values consumed by the privileged return, including
+// LR, come from the kernel stack or constants. EL0 has exactly two RX pages,
+// separately aligned and padded, containing no privileged instructions or data.
+#[allow(unsafe_code)]
+mod user_stubs {
+    use core::arch::global_asm;
+    global_asm!(
+        ".text",
+        ".global fos_el0_enter",
+        ".global fos_el0_sync",
+        "fos_el0_enter:",
+        "sub sp, sp, #128",
+        "stp x18, x19, [sp]",
+        "stp x20, x21, [sp, #16]",
+        "stp x22, x23, [sp, #32]",
+        "stp x24, x25, [sp, #48]",
+        "stp x26, x27, [sp, #64]",
+        "stp x28, x29, [sp, #80]",
+        "mrs x3, sp_el0",
+        "mrs x4, tpidr_el0",
+        "stp x30, x3, [sp, #96]",
+        "str x4, [sp, #112]",
+        "msr tpidr_el0, xzr",
+        "msr sp_el0, x2",
+        "msr elr_el1, x1",
+        "msr spsr_el1, xzr",
+        ".irp n,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30",
+        "mov x\\n, xzr",
+        ".endr",
+        "eret",
+        "fos_el0_sync:",
+        "mrs x1, elr_el1",
+        "mrs x2, sp_el0",
+        "mrs x3, spsr_el1",
+        "mrs x4, esr_el1",
+        "mrs x5, far_el1",
+        "ldp x18, x19, [sp]",
+        "ldp x20, x21, [sp, #16]",
+        "ldp x22, x23, [sp, #32]",
+        "ldp x24, x25, [sp, #48]",
+        "ldp x26, x27, [sp, #64]",
+        "ldp x28, x29, [sp, #80]",
+        "ldp x30, x6, [sp, #96]",
+        "ldr x7, [sp, #112]",
+        "add sp, sp, #128",
+        "msr sp_el0, x6",
+        "msr tpidr_el0, x7",
+        "msr elr_el1, x30",
+        "mov x6, #0x3c5",
+        "movk x6, #0x40, lsl #16", // EL1h, DAIF masked, PAN set
+        "msr spsr_el1, x6",
+        "eret",
+        ".balign 4096",
+        ".global fos_el0_program",
+        "fos_el0_program:",
+        "ldr x0, [x0]", // isolated read of the privileged handoff must abort
+        "brk #1",
+        "ldr x0, [x0]", // program entry reads CPU number from control page
+        "cbnz x0, 2f",
+        "mov x0, #42",
+        "str x0, [sp, #-16]!",
+        "b fos_el0_gateway",
+        "fos_el0_continuation:",
+        "cbnz x0, 2f",
+        "ldr x1, [sp], #16",
+        "cmp x1, #42",
+        "b.eq fos_el0_exit",
+        "2:",
+        "brk #2",
+        ".balign 4096, 0",
+        ".global fos_el0_gateway",
+        "fos_el0_gateway:",
+        "svc #0", // thread_yield
+        "b fos_el0_continuation",
+        "fos_el0_exit:",
+        "svc #0", // thread_exit
+        "brk #3",
+        ".balign 4096, 0",
+    );
 }

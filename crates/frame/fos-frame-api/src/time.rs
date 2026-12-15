@@ -1,0 +1,778 @@
+//! `FRM.06` (`fos-qoppz`, `fos-1kc`, `fos-dan`, `docs/spec/time-and-irq.md`):
+//! Safe `#![no_std]` provenance-tagged `MonotonicClock`, TSC-deadline / calibrated LAPIC /
+//! paravirtual / AArch64 generic-timer calibration (`fos-1kc`), per-CPU one-shot
+//! `DeadlineTimer` with masked already-due exact-once wake (`fos-dan`), O(1) generation-checked
+//! `TimerWheel` with slack coalescing (§8.10), allocation-free `IrqLine`/`IrqCx` (§6.2),
+//! and independent `TimeOracle`.
+#![forbid(unsafe_code)]
+
+use crate::Provenance;
+use crate::trap::Isa;
+
+pub const MAX_TIME_CPUS: usize = 8;
+pub const MAX_WHEEL_TIMERS: usize = 64;
+pub const MAX_IRQ_VECTORS: usize = 255; // 0..=254 valid; 0xff is broadcast (§6.5)
+pub const BROADCAST_VECTOR: u16 = 0xFF;
+pub const MAX_DEFERRED_IRQS: usize = 64;
+pub const MAX_RECORDED_FIRES: usize = 64;
+pub const NS_PER_SEC: u64 = 1_000_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimeError {
+    NoTrustedClockSource,
+    InvalidCalibrationSample,
+    CalibrationDriftExceeded {
+        measured_hz: u64,
+        expected_hz: u64,
+        ppm_error: u64,
+    },
+    InvalidCpu,
+    ClockRegressed {
+        previous_ns: u64,
+        observed_ns: u64,
+    },
+    WheelFull,
+    StaleTimerToken,
+    ReservedBroadcastVector,
+    InvalidVector,
+    VectorAlreadyAllocated,
+    VectorNotAllocated,
+    DeferredQueueFull,
+}
+
+/// Hardware or simulated timer backing route (§6.5, §6.6, `fos-1kc`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClockSource {
+    X86TscDeadline,
+    X86CalibratedLapicHpet,
+    X86CalibratedLapicAcpiPm,
+    X86Paravirtual,
+    Arm64GenericTimer,
+    Simulated,
+}
+
+/// Probed platform timer capabilities (`fos-1kc`, §6.5, §6.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpuTimerCaps {
+    pub isa: Isa,
+    /// `CPUID.01H:ECX[24]` on x86_64 (`false` forces calibrated LAPIC one-shot!).
+    pub cpuid_tsc_deadline: bool,
+    pub invariant_tsc: bool,
+    pub cpuid_tsc_hz: Option<u64>,
+    pub hpet_hz: Option<u64>,
+    pub acpi_pm_hz: Option<u64>,
+    pub paravirt_hz: Option<u64>,
+    pub arm_cntfrq_hz: Option<u64>,
+    pub provenance: Provenance,
+}
+
+/// Paired reference-clock and local-timer sample used to calibrate LAPIC one-shot (`fos-1kc`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CalibrationSample {
+    pub ref_ticks: u64,
+    pub ref_hz: u64,
+    pub local_ticks: u64,
+}
+
+impl CalibrationSample {
+    /// Compute calibrated local frequency in Hz using exact 128-bit integer arithmetic.
+    pub fn compute_local_hz(&self) -> Result<u64, TimeError> {
+        if self.ref_ticks == 0 || self.ref_hz == 0 || self.local_ticks == 0 {
+            return Err(TimeError::InvalidCalibrationSample);
+        }
+        let num = u128::from(self.local_ticks).saturating_mul(u128::from(self.ref_hz));
+        let hz = num / u128::from(self.ref_ticks);
+        if hz == 0 || hz > u128::from(u64::MAX) {
+            return Err(TimeError::InvalidCalibrationSample);
+        }
+        Ok(hz as u64)
+    }
+
+    /// Verify calibrated local frequency against an independent reference within `max_ppm`.
+    pub fn verify_tolerance(
+        measured_hz: u64,
+        expected_hz: u64,
+        max_ppm: u64,
+    ) -> Result<u64, TimeError> {
+        if measured_hz == 0 || expected_hz == 0 {
+            return Err(TimeError::InvalidCalibrationSample);
+        }
+        let diff = measured_hz.abs_diff(expected_hz);
+        let ppm = (u128::from(diff).saturating_mul(1_000_000) / u128::from(expected_hz)) as u64;
+        if ppm > max_ppm {
+            return Err(TimeError::CalibrationDriftExceeded {
+                measured_hz,
+                expected_hz,
+                ppm_error: ppm,
+            });
+        }
+        Ok(ppm)
+    }
+}
+
+/// Provenance-tagged monotonic timestamp (§6.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Timestamp {
+    pub ns: u64,
+    pub source: ClockSource,
+    pub provenance: Provenance,
+}
+
+/// Calibrated monotonic clock across up to `MAX_TIME_CPUS` CPUs (`fos-1kc`).
+pub struct MonotonicClock {
+    cpu_count: usize,
+    source: ClockSource,
+    provenance: Provenance,
+    counter_hz: u64,
+    timer_hz: u64,
+    per_cpu_last_raw_ns: [u64; MAX_TIME_CPUS],
+    global_watermark_ns: u64,
+}
+
+impl MonotonicClock {
+    /// Select and calibrate the platform clock + one-shot timer source (`fos-1kc`).
+    /// When x86_64 `cpuid_tsc_deadline == false`, MUST select calibrated LAPIC one-shot
+    /// against HPET or ACPI PM timer (or fail closed if no trusted reference exists).
+    pub fn calibrate(
+        cpu_count: usize,
+        caps: CpuTimerCaps,
+        lapic_sample: Option<CalibrationSample>,
+    ) -> Result<Self, TimeError> {
+        if cpu_count == 0 || cpu_count > MAX_TIME_CPUS {
+            return Err(TimeError::InvalidCpu);
+        }
+        let (source, counter_hz, timer_hz) = match caps.isa {
+            Isa::X86_64 => {
+                if caps.invariant_tsc && caps.cpuid_tsc_deadline {
+                    let hz = match caps.cpuid_tsc_hz {
+                        Some(v) if v > 0 => v,
+                        _ => lapic_sample
+                            .ok_or(TimeError::NoTrustedClockSource)?
+                            .compute_local_hz()?,
+                    };
+                    (ClockSource::X86TscDeadline, hz, hz)
+                } else if caps.hpet_hz.is_some_and(|h| h > 0) {
+                    let sample = lapic_sample.ok_or(TimeError::InvalidCalibrationSample)?;
+                    if Some(sample.ref_hz) != caps.hpet_hz {
+                        return Err(TimeError::InvalidCalibrationSample);
+                    }
+                    let lapic_hz = sample.compute_local_hz()?;
+                    let cnt_hz = caps
+                        .cpuid_tsc_hz
+                        .filter(|&h| h > 0)
+                        .unwrap_or(sample.ref_hz);
+                    (ClockSource::X86CalibratedLapicHpet, cnt_hz, lapic_hz)
+                } else if caps.acpi_pm_hz.is_some_and(|h| h > 0) {
+                    let sample = lapic_sample.ok_or(TimeError::InvalidCalibrationSample)?;
+                    if Some(sample.ref_hz) != caps.acpi_pm_hz {
+                        return Err(TimeError::InvalidCalibrationSample);
+                    }
+                    let lapic_hz = sample.compute_local_hz()?;
+                    let cnt_hz = caps
+                        .cpuid_tsc_hz
+                        .filter(|&h| h > 0)
+                        .unwrap_or(sample.ref_hz);
+                    (ClockSource::X86CalibratedLapicAcpiPm, cnt_hz, lapic_hz)
+                } else if let Some(pv_hz) = caps.paravirt_hz.filter(|&h| h > 0) {
+                    (ClockSource::X86Paravirtual, pv_hz, pv_hz)
+                } else {
+                    return Err(TimeError::NoTrustedClockSource);
+                }
+            }
+            Isa::Aarch64 => {
+                let hz = caps
+                    .arm_cntfrq_hz
+                    .filter(|&h| h > 0)
+                    .ok_or(TimeError::NoTrustedClockSource)?;
+                (ClockSource::Arm64GenericTimer, hz, hz)
+            }
+        };
+
+        Ok(Self {
+            cpu_count,
+            source,
+            provenance: caps.provenance,
+            counter_hz,
+            timer_hz,
+            per_cpu_last_raw_ns: [0; MAX_TIME_CPUS],
+            global_watermark_ns: 0,
+        })
+    }
+
+    pub const fn source(&self) -> ClockSource {
+        self.source
+    }
+
+    pub const fn provenance(&self) -> Provenance {
+        self.provenance
+    }
+
+    pub const fn counter_hz(&self) -> u64 {
+        self.counter_hz
+    }
+
+    pub const fn timer_hz(&self) -> u64 {
+        self.timer_hz
+    }
+
+    /// Convert raw counter ticks into nanoseconds without u64 overflow.
+    pub const fn ticks_to_ns(&self, ticks: u64) -> u64 {
+        let ns = (ticks as u128 * NS_PER_SEC as u128) / (self.counter_hz as u128);
+        if ns > u64::MAX as u128 {
+            u64::MAX
+        } else {
+            ns as u64
+        }
+    }
+
+    /// Convert a nanosecond delta into calibrated local one-shot timer ticks (rounding UP
+    /// so hardware timers NEVER fire early!).
+    pub const fn ns_to_timer_ticks_ceil(&self, delta_ns: u64) -> u64 {
+        if delta_ns == 0 {
+            return 0;
+        }
+        let num = (delta_ns as u128) * (self.timer_hz as u128);
+        let ticks = num.div_ceil(NS_PER_SEC as u128);
+        if ticks > u64::MAX as u128 {
+            u64::MAX
+        } else {
+            ticks as u64
+        }
+    }
+
+    /// Convert calibrated local timer ticks back into elapsed nanoseconds for reference comparison.
+    pub const fn timer_ticks_to_ns(&self, ticks: u64) -> u64 {
+        let ns = (ticks as u128 * NS_PER_SEC as u128) / (self.timer_hz as u128);
+        if ns > u64::MAX as u128 {
+            u64::MAX
+        } else {
+            ns as u64
+        }
+    }
+
+    /// Read monotonic timestamp on `cpu` from `raw_ticks`; fails closed on per-CPU backward
+    /// counter regression while tolerating small cross-CPU skew via `global_watermark_ns`.
+    pub fn sample(&mut self, cpu: usize, raw_ticks: u64) -> Result<Timestamp, TimeError> {
+        if cpu >= self.cpu_count {
+            return Err(TimeError::InvalidCpu);
+        }
+        let observed = self.ticks_to_ns(raw_ticks);
+        let prev_raw = self.per_cpu_last_raw_ns[cpu];
+        if observed < prev_raw {
+            return Err(TimeError::ClockRegressed {
+                previous_ns: prev_raw,
+                observed_ns: observed,
+            });
+        }
+        self.per_cpu_last_raw_ns[cpu] = observed;
+        // Guarantee cross-CPU monotonic non-decreasing visibility without falsely rejecting
+        // subsequent forward ticks on a slightly skewed CPU.
+        let reported = observed.max(self.global_watermark_ns);
+        self.global_watermark_ns = reported;
+        Ok(Timestamp {
+            ns: reported,
+            source: self.source,
+            provenance: self.provenance,
+        })
+    }
+}
+
+/// Recorded timer firing observation audited by `TimeOracle`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimerFire {
+    pub deadline_ns: u64,
+    pub fired_at_ns: u64,
+    pub source: ClockSource,
+    pub provenance: Provenance,
+    pub delivered_while_masked: bool,
+}
+
+/// Per-CPU one-shot deadline timer enforcing masked exact-once wake (`fos-dan`),
+/// zero early fires (`fos-1kc`), and tickless idle (§8.10).
+pub struct DeadlineTimer {
+    source: ClockSource,
+    provenance: Provenance,
+    armed_deadline_ns: Option<u64>,
+    irq_masked: bool,
+    pending_due_deadline_ns: Option<u64>,
+    deliveries: u64,
+    history: [Option<TimerFire>; MAX_RECORDED_FIRES],
+    history_len: usize,
+}
+
+impl DeadlineTimer {
+    pub const fn new(source: ClockSource, provenance: Provenance) -> Self {
+        Self {
+            source,
+            provenance,
+            armed_deadline_ns: None,
+            irq_masked: false,
+            pending_due_deadline_ns: None,
+            deliveries: 0,
+            history: [None; MAX_RECORDED_FIRES],
+            history_len: 0,
+        }
+    }
+
+    pub const fn is_masked(&self) -> bool {
+        self.irq_masked
+    }
+
+    pub const fn deliveries(&self) -> u64 {
+        self.deliveries
+    }
+
+    /// Next hardware deadline to program; `None` means idle CPU takes ZERO periodic ticks (§8.10).
+    pub const fn next_hardware_deadline(&self) -> Option<u64> {
+        self.armed_deadline_ns
+    }
+
+    pub const fn has_pending_masked_wake(&self) -> bool {
+        self.pending_due_deadline_ns.is_some()
+    }
+
+    pub fn history_slice(&self) -> &[Option<TimerFire>] {
+        &self.history[..self.history_len]
+    }
+
+    /// Arm one-shot deadline. If already due (`deadline_ns <= now_ns`):
+    /// - while masked: latches pending wake, emits ZERO wakes until unmask (`fos-dan`).
+    /// - while unmasked: delivers immediately (1 wake) and disarms.
+    pub fn arm(&mut self, deadline_ns: u64, now_ns: u64) -> Option<TimerFire> {
+        self.pending_due_deadline_ns = None;
+        if deadline_ns <= now_ns {
+            self.armed_deadline_ns = None;
+            if self.irq_masked {
+                self.pending_due_deadline_ns = Some(deadline_ns);
+                None
+            } else {
+                Some(self.record_fire(deadline_ns, now_ns, false))
+            }
+        } else {
+            self.armed_deadline_ns = Some(deadline_ns);
+            None
+        }
+    }
+
+    pub fn disarm(&mut self) {
+        self.armed_deadline_ns = None;
+        self.pending_due_deadline_ns = None;
+    }
+
+    /// Advance hardware time to `now_ns`. Never fires early (`now_ns < deadline_ns`).
+    pub fn advance_clock(&mut self, now_ns: u64) -> Option<TimerFire> {
+        let deadline = self.armed_deadline_ns?;
+        if now_ns < deadline {
+            return None;
+        }
+        self.armed_deadline_ns = None;
+        if self.irq_masked {
+            self.pending_due_deadline_ns = Some(deadline);
+            None
+        } else {
+            Some(self.record_fire(deadline, now_ns, false))
+        }
+    }
+
+    /// Mask or unmask timer IRQ delivery (`fos-dan`): unmasking delivers **exactly one**
+    /// wake if a deadline became due while masked, and clears the latch atomically!
+    pub fn set_masked(&mut self, masked: bool, now_ns: u64) -> Option<TimerFire> {
+        self.irq_masked = masked;
+        if masked {
+            return None;
+        }
+        if let Some(due_deadline) = self.pending_due_deadline_ns.take() {
+            return Some(self.record_fire(due_deadline, now_ns, false));
+        }
+        self.advance_clock(now_ns)
+    }
+
+    /// Seeded fault helper for negative oracle tests: records a synthetic early fire!
+    pub fn inject_early_fire_for_test(&mut self, deadline_ns: u64, early_now_ns: u64) {
+        let _ = self.record_fire(deadline_ns, early_now_ns, false);
+    }
+
+    /// Seeded fault helper for negative oracle tests: records a spurious masked delivery!
+    pub fn inject_masked_fire_for_test(&mut self, deadline_ns: u64, now_ns: u64) {
+        let _ = self.record_fire(deadline_ns, now_ns, true);
+    }
+
+    fn record_fire(
+        &mut self,
+        deadline_ns: u64,
+        fired_at_ns: u64,
+        delivered_while_masked: bool,
+    ) -> TimerFire {
+        self.deliveries = self.deliveries.saturating_add(1);
+        let fire = TimerFire {
+            deadline_ns,
+            fired_at_ns,
+            source: self.source,
+            provenance: self.provenance,
+            delivered_while_masked,
+        };
+        if self.history_len < MAX_RECORDED_FIRES {
+            self.history[self.history_len] = Some(fire);
+            self.history_len += 1;
+        }
+        fire
+    }
+}
+
+/// O(1) generation-checked cancellation token for `TimerWheel` (§8.10).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimerToken {
+    pub slot: usize,
+    pub generation: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WheelEntry {
+    active: bool,
+    generation: u32,
+    deadline_ns: u64,
+    slack_ns: u64,
+    payload: u64,
+}
+
+impl WheelEntry {
+    const fn empty() -> Self {
+        Self {
+            active: false,
+            generation: 1,
+            deadline_ns: 0,
+            slack_ns: 0,
+            payload: 0,
+        }
+    }
+}
+
+/// `#![no_std]` zero-allocation per-CPU timer wheel with O(1) generation cancellation
+/// and slack coalescing (§8.10).
+pub struct TimerWheel {
+    entries: [WheelEntry; MAX_WHEEL_TIMERS],
+    active_count: usize,
+}
+
+impl Default for TimerWheel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TimerWheel {
+    pub const fn new() -> Self {
+        Self {
+            entries: [WheelEntry::empty(); MAX_WHEEL_TIMERS],
+            active_count: 0,
+        }
+    }
+
+    pub const fn active_count(&self) -> usize {
+        self.active_count
+    }
+
+    pub fn insert(
+        &mut self,
+        deadline_ns: u64,
+        slack_ns: u64,
+        payload: u64,
+    ) -> Result<TimerToken, TimeError> {
+        for (slot, entry) in self.entries.iter_mut().enumerate() {
+            if !entry.active {
+                entry.generation = entry.generation.wrapping_add(1).max(1);
+                entry.active = true;
+                entry.deadline_ns = deadline_ns;
+                entry.slack_ns = slack_ns;
+                entry.payload = payload;
+                self.active_count += 1;
+                return Ok(TimerToken {
+                    slot,
+                    generation: entry.generation,
+                });
+            }
+        }
+        Err(TimeError::WheelFull)
+    }
+
+    /// O(1) cancellation by generation token (§8.10). Rejects stale/duplicate cancel!
+    pub fn cancel(&mut self, token: TimerToken) -> Result<u64, TimeError> {
+        let entry = self
+            .entries
+            .get_mut(token.slot)
+            .ok_or(TimeError::StaleTimerToken)?;
+        if !entry.active || entry.generation != token.generation {
+            return Err(TimeError::StaleTimerToken);
+        }
+        entry.active = false;
+        entry.generation = entry.generation.wrapping_add(1).max(1);
+        self.active_count -= 1;
+        Ok(entry.payload)
+    }
+
+    /// Earliest hardware deadline to arm (coalesced up to earliest `deadline + slack`, §8.10).
+    /// Returns `None` when wheel is empty -> tickless idle CPU!
+    pub fn earliest_deadline(&self) -> Option<u64> {
+        let mut earliest: Option<u64> = None;
+        for entry in &self.entries {
+            if entry.active {
+                let d = entry.deadline_ns;
+                earliest = Some(earliest.map_or(d, |cur| cur.min(d)));
+            }
+        }
+        earliest
+    }
+
+    /// Coalesced wake target: latest time `<= min(deadline_i + slack_i)` that satisfies the
+    /// earliest active timer without missing any timer's slack window (never early!).
+    pub fn coalesced_wake_target(&self) -> Option<u64> {
+        let mut min_deadline: Option<u64> = None;
+        let mut min_latest: Option<u64> = None;
+        for entry in &self.entries {
+            if entry.active {
+                let d = entry.deadline_ns;
+                let latest = entry.deadline_ns.saturating_add(entry.slack_ns);
+                min_deadline = Some(min_deadline.map_or(d, |cur| cur.min(d)));
+                min_latest = Some(min_latest.map_or(latest, |cur| cur.min(latest)));
+            }
+        }
+        let earliest = min_deadline?;
+        let cap = min_latest?;
+        // Pick the largest deadline in [earliest, cap] so all timers within that slack coalesce!
+        let mut target = earliest;
+        for entry in &self.entries {
+            if entry.active && entry.deadline_ns >= earliest && entry.deadline_ns <= cap {
+                target = target.max(entry.deadline_ns);
+            }
+        }
+        Some(target)
+    }
+
+    /// Pop the next due timer (`deadline_ns <= now_ns`) in strictly non-decreasing deadline order.
+    pub fn pop_next_due(&mut self, now_ns: u64) -> Option<(u64, u64)> {
+        let mut best_slot: Option<(usize, u64)> = None;
+        for (slot, entry) in self.entries.iter().enumerate() {
+            if entry.active
+                && entry.deadline_ns <= now_ns
+                && best_slot.is_none_or(|(_, bd)| entry.deadline_ns < bd)
+            {
+                best_slot = Some((slot, entry.deadline_ns));
+            }
+        }
+        let (slot, deadline) = best_slot?;
+        let entry = &mut self.entries[slot];
+        entry.active = false;
+        entry.generation = entry.generation.wrapping_add(1).max(1);
+        self.active_count -= 1;
+        Some((deadline, entry.payload))
+    }
+}
+
+/// Restricted interrupt-handler context (§6.2): ONLY acknowledge, mask, and bounded
+/// allocation-free deferred enqueue exist on this type — blocking or heap allocation
+/// is structurally impossible!
+pub struct IrqCx<'a> {
+    vector: u16,
+    acknowledged: &'a mut bool,
+    masked: &'a mut bool,
+    deferred_ring: &'a mut [u64; MAX_DEFERRED_IRQS],
+    deferred_len: &'a mut usize,
+}
+
+impl IrqCx<'_> {
+    pub const fn vector(&self) -> u16 {
+        self.vector
+    }
+
+    pub fn acknowledge(&mut self) {
+        *self.acknowledged = true;
+    }
+
+    pub fn mask_line(&mut self) {
+        *self.masked = true;
+    }
+
+    /// Enqueue a deferred work tag into the CPU-local bounded ring (zero allocation, non-blocking).
+    pub fn enqueue_deferred(&mut self, tag: u64) -> Result<(), TimeError> {
+        if *self.deferred_len >= MAX_DEFERRED_IRQS {
+            return Err(TimeError::DeferredQueueFull);
+        }
+        self.deferred_ring[*self.deferred_len] = tag;
+        *self.deferred_len += 1;
+        Ok(())
+    }
+}
+
+/// Allocated MSI/MSI-X vector handle (§6.2, §6.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IrqLine {
+    pub vector: u16,
+    pub target_cpu: usize,
+}
+
+#[derive(Clone, Copy)]
+struct IrqSlot {
+    allocated: bool,
+    masked: bool,
+    target_cpu: usize,
+    deliveries: u64,
+    handler: Option<fn(&mut IrqCx<'_>)>,
+}
+
+impl IrqSlot {
+    const fn empty() -> Self {
+        Self {
+            allocated: false,
+            masked: false,
+            target_cpu: 0,
+            deliveries: 0,
+            handler: None,
+        }
+    }
+}
+
+/// MSI/MSI-X interrupt vector allocator and allocation-free dispatcher (§6.2, §6.5).
+pub struct IrqController {
+    slots: [IrqSlot; MAX_IRQ_VECTORS],
+    deferred_ring: [u64; MAX_DEFERRED_IRQS],
+    deferred_len: usize,
+}
+
+impl Default for IrqController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl IrqController {
+    pub const fn new() -> Self {
+        Self {
+            slots: [IrqSlot::empty(); MAX_IRQ_VECTORS],
+            deferred_ring: [0; MAX_DEFERRED_IRQS],
+            deferred_len: 0,
+        }
+    }
+
+    /// Allocate an MSI/MSI-X vector (`0..=254`, rejecting `0xff` broadcast per §6.5).
+    pub fn allocate_vector(
+        &mut self,
+        vector: u16,
+        target_cpu: usize,
+        handler: fn(&mut IrqCx<'_>),
+    ) -> Result<IrqLine, TimeError> {
+        if vector == BROADCAST_VECTOR {
+            return Err(TimeError::ReservedBroadcastVector);
+        }
+        let idx = vector as usize;
+        let slot = self.slots.get_mut(idx).ok_or(TimeError::InvalidVector)?;
+        if slot.allocated {
+            return Err(TimeError::VectorAlreadyAllocated);
+        }
+        slot.allocated = true;
+        slot.masked = false;
+        slot.target_cpu = target_cpu;
+        slot.deliveries = 0;
+        slot.handler = Some(handler);
+        Ok(IrqLine { vector, target_cpu })
+    }
+
+    pub fn unmask(&mut self, line: IrqLine) -> Result<(), TimeError> {
+        let slot = self
+            .slots
+            .get_mut(line.vector as usize)
+            .ok_or(TimeError::InvalidVector)?;
+        if !slot.allocated {
+            return Err(TimeError::VectorNotAllocated);
+        }
+        slot.masked = false;
+        Ok(())
+    }
+
+    /// Deliver an interrupt to its registered handler inside `IrqCx`. Returns `Ok(true)` if
+    /// delivered & acknowledged, `Ok(false)` if line was masked.
+    pub fn deliver(&mut self, vector: u16) -> Result<bool, TimeError> {
+        if vector == BROADCAST_VECTOR {
+            return Err(TimeError::ReservedBroadcastVector);
+        }
+        let idx = vector as usize;
+        let slot = self.slots.get_mut(idx).ok_or(TimeError::InvalidVector)?;
+        if !slot.allocated {
+            return Err(TimeError::VectorNotAllocated);
+        }
+        if slot.masked {
+            return Ok(false);
+        }
+        let handler = slot.handler.ok_or(TimeError::VectorNotAllocated)?;
+        let mut acknowledged = false;
+        let mut masked = slot.masked;
+        {
+            let mut cx = IrqCx {
+                vector,
+                acknowledged: &mut acknowledged,
+                masked: &mut masked,
+                deferred_ring: &mut self.deferred_ring,
+                deferred_len: &mut self.deferred_len,
+            };
+            handler(&mut cx);
+        }
+        slot.masked = masked;
+        slot.deliveries = slot.deliveries.saturating_add(1);
+        Ok(acknowledged)
+    }
+
+    pub fn deferred_slice(&self) -> &[u64] {
+        &self.deferred_ring[..self.deferred_len]
+    }
+
+    pub fn clear_deferred(&mut self) {
+        self.deferred_len = 0;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimeOracleFault {
+    EarlyTimerFire {
+        index: usize,
+        deadline_ns: u64,
+        fired_at_ns: u64,
+    },
+    OutOfOrderFire {
+        index: usize,
+        prev_fired_ns: u64,
+        fired_ns: u64,
+    },
+    SpuriousMaskedDelivery(usize),
+}
+
+/// Independent timer & delivery oracle (`FRM.06`, `fos-1kc`, `fos-dan`).
+pub struct TimeOracle;
+
+impl TimeOracle {
+    pub fn verify_timer(timer: &DeadlineTimer) -> Result<(), TimeOracleFault> {
+        let mut prev_fired_ns = 0u64;
+        for (index, maybe_fire) in timer.history_slice().iter().enumerate() {
+            let Some(fire) = maybe_fire else {
+                continue;
+            };
+            if fire.delivered_while_masked {
+                return Err(TimeOracleFault::SpuriousMaskedDelivery(index));
+            }
+            if fire.fired_at_ns < fire.deadline_ns {
+                return Err(TimeOracleFault::EarlyTimerFire {
+                    index,
+                    deadline_ns: fire.deadline_ns,
+                    fired_at_ns: fire.fired_at_ns,
+                });
+            }
+            if index > 0 && fire.fired_at_ns < prev_fired_ns {
+                return Err(TimeOracleFault::OutOfOrderFire {
+                    index,
+                    prev_fired_ns,
+                    fired_ns: fire.fired_at_ns,
+                });
+            }
+            prev_fired_ns = fire.fired_at_ns;
+        }
+        Ok(())
+    }
+}
