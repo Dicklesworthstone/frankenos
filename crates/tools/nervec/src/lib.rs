@@ -6,6 +6,7 @@ pub mod ast;
 pub mod check;
 pub mod codegen;
 pub mod contract_kit;
+pub mod fos_cli;
 pub mod hosted;
 pub mod json;
 pub mod parser;

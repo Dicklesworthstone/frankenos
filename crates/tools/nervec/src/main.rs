@@ -6,6 +6,7 @@ use nervec::codegen::{
     generate_bundle, verify_bundle_inventory, verify_wire_against_generated, write_bundle,
 };
 use nervec::contract_kit::{run_contract_kit, run_cross_transport_retry_matrix};
+use nervec::fos_cli::{FosRuntime, OutputFormat, run_fos_retry_scenario, verify_cli_stream};
 use nervec::hosted::{compare_lab_and_hosted_vectors, run_hosted_sample};
 use nervec::json::JsonValue;
 use nervec::parser::parse_and_validate;
@@ -13,6 +14,7 @@ use nervec::validator::validate_binding_trace_json;
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
+use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -572,11 +574,158 @@ fn cmd_hosted_sample(args: &[String]) -> ExitCode {
     }
 }
 
+fn cmd_fos(args: &[String]) -> ExitCode {
+    let mut nerve_path = PathBuf::from("nerve/lease.nerve");
+    let mut embedding = "Simulated".to_string();
+    let mut narrow = false;
+    let mut read_foreign_stdin = false;
+    let mut fos_args: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--nerve" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    nerve_path = PathBuf::from(p);
+                }
+            }
+            "--embedding" => {
+                i += 1;
+                if let Some(e) = args.get(i) {
+                    embedding = e.clone();
+                }
+            }
+            "--narrow-clearance" => narrow = true,
+            "--read-foreign-stdin" => read_foreign_stdin = true,
+            other => fos_args.push(other.to_string()),
+        }
+        i += 1;
+    }
+    let Ok(lease_src) = fs::read_to_string(&nerve_path) else {
+        eprintln!("failed to read nerve file: {}", nerve_path.display());
+        return ExitCode::from(2);
+    };
+    let mut rt = match FosRuntime::from_lease_nerve(&lease_src, &embedding, narrow, false) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("fos runtime init failed: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let stdin_buf = if read_foreign_stdin {
+        let mut s = String::new();
+        let _ = std::io::stdin().read_to_string(&mut s);
+        Some(s)
+    } else {
+        None
+    };
+    let reply = rt.execute(&fos_args, stdin_buf.as_deref());
+    if reply.rendered.ends_with('\n') {
+        print!("{}", reply.rendered);
+    } else {
+        println!("{}", reply.rendered);
+    }
+    ExitCode::from(reply.exit_code)
+}
+
+fn cmd_fos_scenario(args: &[String]) -> ExitCode {
+    let mut nerve_path = PathBuf::from("nerve/lease.nerve");
+    let mut sock_path: Option<PathBuf> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--nerve" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    nerve_path = PathBuf::from(p);
+                }
+            }
+            "--socket" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    sock_path = Some(PathBuf::from(p));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let Some(sock) = sock_path else {
+        eprintln!("usage: nervec fos-scenario --nerve <path> --socket <path.sock>");
+        return ExitCode::from(2);
+    };
+    let Ok(lease_src) = fs::read_to_string(&nerve_path) else {
+        eprintln!("failed to read nerve file: {}", nerve_path.display());
+        return ExitCode::from(2);
+    };
+    match run_fos_retry_scenario(&lease_src, &sock) {
+        Ok(report) => {
+            print_json(&report);
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            print_json(&jobj(vec![
+                ("status", jstr("failed")),
+                ("code", jstr("FOS_SCENARIO_ERROR")),
+                ("message", jstr(&e)),
+            ]));
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cmd_fos_verify_stream(args: &[String]) -> ExitCode {
+    let mut fmt = OutputFormat::Json;
+    let mut exit_code: u8 = 0;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--format" => {
+                i += 1;
+                let Some(v) = args.get(i).and_then(|s| OutputFormat::parse(s).ok()) else {
+                    eprintln!("invalid --format");
+                    return ExitCode::from(2);
+                };
+                fmt = v;
+            }
+            "--exit" => {
+                i += 1;
+                let Some(v) = args.get(i).and_then(|s| s.parse::<u8>().ok()) else {
+                    eprintln!("invalid --exit");
+                    return ExitCode::from(2);
+                };
+                exit_code = v;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let mut buf = String::new();
+    let _ = std::io::stdin().read_to_string(&mut buf);
+    match verify_cli_stream(fmt, exit_code, &buf) {
+        Ok(()) => {
+            print_json(&jobj(vec![
+                ("status", jstr("passed")),
+                ("format", jstr(fmt.as_str())),
+                ("exit_code", JsonValue::Int(i64::from(exit_code))),
+            ]));
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            print_json(&jobj(vec![
+                ("status", jstr("failed")),
+                ("message", jstr(&e)),
+            ]));
+            ExitCode::from(1)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some((cmd, rest)) = args.split_first() else {
         eprintln!(
-            "usage: nervec <parse|generate|check|validate-binding|verify-wire|verify-bundle|verify-parity|hosted-sample> ..."
+            "usage: nervec <parse|generate|check|validate-binding|verify-wire|verify-bundle|verify-parity|contract-kit|retry-matrix|fos|fos-scenario|fos-verify-stream|hosted-sample> ..."
         );
         return ExitCode::from(2);
     };
@@ -590,6 +739,9 @@ fn main() -> ExitCode {
         "verify-parity" => cmd_verify_parity(rest),
         "contract-kit" => cmd_contract_kit(rest),
         "retry-matrix" => cmd_retry_matrix(rest),
+        "fos" => cmd_fos(rest),
+        "fos-scenario" => cmd_fos_scenario(rest),
+        "fos-verify-stream" => cmd_fos_verify_stream(rest),
         "hosted-sample" => cmd_hosted_sample(rest),
         other => {
             eprintln!("unknown subcommand `{other}`");

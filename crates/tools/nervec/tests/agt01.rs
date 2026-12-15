@@ -479,6 +479,71 @@ fn fos_jdt_hosted_sample_agrees_across_ipc_mcp_cli() {
             && a2_stdout.contains("\"cases_failed\": 0"),
         "AGT.02 G1 summary mismatch:\n{a2_stdout}"
     );
+
+    // 4. `AGT.03 G1` (`fos-zwqbc`: `fos-ncc`, `fos-oiu`, `fos-63h`, `fos-0tl`, `fos-a42`):
+    //    Unit verification of FosRuntime + integrated 16-case `scripts/test_agt03_e2e.py`!
+    let mut rt =
+        nervec::fos_cli::FosRuntime::from_lease_nerve(LEASE_NERVE, "Simulated", false, false)
+            .expect("init FosRuntime");
+    let typo_inv = rt.execute(
+        &[
+            "secret".into(),
+            "revea".into(),
+            "--format".into(),
+            "json".into(),
+        ],
+        None,
+    );
+    assert_eq!(typo_inv.exit_code, 2);
+    assert!(!typo_inv.dispatched);
+    assert_eq!(typo_inv.mutations, 0);
+    assert!(!typo_inv.rendered.contains("secret reveal"));
+    let foreign_in = "{\"ok\":true}\nok: true\n";
+    let wrapped = rt.execute(
+        &[
+            "lease".into(),
+            "inspect-foreign".into(),
+            "--format".into(),
+            "toon".into(),
+        ],
+        Some(foreign_in),
+    );
+    assert_eq!(wrapped.exit_code, 0);
+    nervec::fos_cli::verify_cli_stream(
+        nervec::fos_cli::OutputFormat::Toon,
+        wrapped.exit_code,
+        &wrapped.rendered,
+    )
+    .expect("wrapped foreign toon stream must verify as single envelope");
+    assert!(
+        nervec::fos_cli::verify_cli_stream(
+            nervec::fos_cli::OutputFormat::Json,
+            91,
+            &typo_inv.rendered,
+        )
+        .is_err(),
+        "foreign exit 91 must be rejected"
+    );
+
+    let agt03_out = std::process::Command::new("python3")
+        .args(["-IB", "scripts/test_agt03_e2e.py", "--bin"])
+        .arg(env!("CARGO_BIN_EXE_nervec"))
+        .current_dir(&root)
+        .output()
+        .expect("run scripts/test_agt03_e2e.py");
+    let a3_stdout = String::from_utf8_lossy(&agt03_out.stdout);
+    let a3_stderr = String::from_utf8_lossy(&agt03_out.stderr);
+    assert!(
+        agt03_out.status.success(),
+        "scripts/test_agt03_e2e.py failed ({:?}):\nstdout:\n{a3_stdout}\nstderr:\n{a3_stderr}",
+        agt03_out.status.code()
+    );
+    assert!(
+        a3_stdout.contains("\"cases_total\": 16")
+            && a3_stdout.contains("\"cases_passed\": 16")
+            && a3_stdout.contains("\"cases_failed\": 0"),
+        "AGT.03 G1 summary mismatch:\n{a3_stdout}"
+    );
 }
 
 /// One method of the hand-worked `fos.lease@1` transcript (fos-ixi).
