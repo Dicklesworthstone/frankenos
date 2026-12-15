@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "fos-image"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../../LICENSE"
+publish = false
+
+[dependencies]
+fos-kernel-crypto = { path = "../../lab/fos-kernel-crypto" }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "deny"

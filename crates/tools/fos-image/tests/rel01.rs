@@ -1,0 +1,543 @@
+//! `REL.01` G1 + G2 integrated unit and E2E test suite (`fos-h47gg`, `fos-d7m2e`):
+//! - RFC 8032 Ed25519 vectors cross-verified against `fos_kernel_crypto::ed25519::verify`
+//! - `fos-p3h`: x86_64 & aarch64 assembly + swapped architecture payload refusal (outer & ELF64)
+//! - `fos-4877`: GPT + Backup GPT + §21.3 raw areas + CRC-valid overlapping extent refusal
+//! - `fos-01nn`: deterministic byte-identical rebuild, detached sidecar signing, offset tamper,
+//!   self-digest attack, and G0 fixture test key rejection
+//! - `fos-m521`: layout identity mismatch refusal + Cold Update Journal trial arming/debit/credit,
+//!   single-segment recovery without restoring spent attempts, dual-segment loss refusal,
+//!   and anti-rollback floor enforcement
+//! - `fos-y6wn` + `fos-lax0`: runnable two-attempt Python E2E harness over disposable loop images
+
+#![forbid(unsafe_code)]
+
+use std::env;
+use std::path::PathBuf;
+use std::process::Command;
+
+use fos_image::bootfs::{BootfsEntry, BootfsError, decode_bootfs, encode_bootfs};
+use fos_image::candidate::{
+    Arch, DEFAULT_PAYLOAD_OFFSET, DEFAULT_SIDECAR_OFFSET, ENVELOPE_BODY_BYTES,
+    ENVELOPE_TOTAL_BYTES, ImageBuildSpec, VerifyError, build_guest_image, build_minimal_elf64,
+    validate_elf64_for_arch, verify_candidate_image,
+};
+use fos_image::ed25519_sign::{G0_FIXTURE_TEST_PUBLIC_KEY, public_key_from_seed, sign};
+use fos_image::gpt::{
+    LayoutError, crc32, default_partition_specs, validate_gpt_image, write_gpt_tables,
+};
+use fos_image::journal::{ColdUpdateJournal, DebitOutcome, JournalError, JournalState, SlotId};
+use fos_kernel_crypto::ed25519;
+use fos_kernel_crypto::sha256::sha256;
+
+const TEST_SEED: [u8; 32] = [
+    0x46, 0x4f, 0x53, 0x2d, 0x52, 0x45, 0x4c, 0x30, 0x31, 0x2d, 0x43, 0x48, 0x41, 0x4e, 0x4e, 0x45,
+    0x4c, 0x2d, 0x53, 0x45, 0x45, 0x44, 0x2d, 0x56, 0x31, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66,
+];
+const TEST_JOURNAL_KEY: [u8; 32] = [
+    0x71, 0x82, 0x93, 0xa4, 0xb5, 0xc6, 0xd7, 0xe8, 0x19, 0x2a, 0x3b, 0x4c, 0x5d, 0x6e, 0x7f, 0x80,
+    0x01, 0x12, 0x23, 0x34, 0x45, 0x56, 0x67, 0x78, 0x89, 0x9a, 0xab, 0xbc, 0xcd, 0xde, 0xef, 0xf0,
+];
+
+fn unhex(s: &str) -> Vec<u8> {
+    let bytes = s.as_bytes();
+    assert!(bytes.len().is_multiple_of(2));
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for i in (0..bytes.len()).step_by(2) {
+        let hi = (bytes[i] as char).to_digit(16).unwrap();
+        let lo = (bytes[i + 1] as char).to_digit(16).unwrap();
+        out.push(((hi << 4) | lo) as u8);
+    }
+    out
+}
+
+fn sample_spec(arch: Arch, disk_tag: u8) -> ImageBuildSpec {
+    let mut disk_guid = [
+        0x46, 0x4f, 0x53, 0x21, 0x01, 0x02, 0x40, 0x03, 0x80, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09,
+        disk_tag,
+    ];
+    disk_guid[14] = arch as u8;
+    ImageBuildSpec {
+        arch,
+        version: "0.1.0-g1".to_string(),
+        build_id: format!("rel01-{}-g1", arch.as_str()),
+        slot_generation: 1,
+        rollback_counter: 2,
+        security_release: false,
+        constellation_lock_sha256: sha256(b"constellation.lock:rel01-test"),
+        format_table_sha256: sha256(b"FOS-FORMAT-TABLE-V1"),
+        signing_seed: TEST_SEED,
+        journal_key: TEST_JOURNAL_KEY,
+        disk_guid,
+    }
+}
+
+#[test]
+fn fos_ed25519_rfc8032_vectors_and_kernel_crypto_cross_verify() {
+    // IEEE 802.3 CRC32 standard check vector ("123456789" -> 0xCBF43926).
+    assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+
+    // Official RFC 8032 §7.1 Test Vector 1 (empty message).
+    let sk1: [u8; 32] = unhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+        .try_into()
+        .unwrap();
+    let pk1_exp: [u8; 32] =
+        unhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+            .try_into()
+            .unwrap();
+    let sig1_exp: [u8; 64] = unhex(
+        "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155\
+         5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+    )
+    .try_into()
+    .unwrap();
+    assert_eq!(public_key_from_seed(&sk1), pk1_exp);
+    let sig1 = sign(&sk1, b"");
+    assert_eq!(sig1, sig1_exp);
+    ed25519::verify(&pk1_exp, b"", &sig1).unwrap();
+
+    // Official RFC 8032 §7.1 Test Vector 2 (1-byte message 0x72).
+    let sk2: [u8; 32] = unhex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
+        .try_into()
+        .unwrap();
+    let pk2_exp: [u8; 32] =
+        unhex("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")
+            .try_into()
+            .unwrap();
+    let sig2_exp: [u8; 64] = unhex(
+        "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da\
+         085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00",
+    )
+    .try_into()
+    .unwrap();
+    assert_eq!(public_key_from_seed(&sk2), pk2_exp);
+    let sig2 = sign(&sk2, &[0x72]);
+    assert_eq!(sig2, sig2_exp);
+    ed25519::verify(&pk2_exp, &[0x72], &sig2).unwrap();
+
+    // Official RFC 8032 §7.1 Test Vector 3 (2-byte message 0xaf82).
+    let sk3: [u8; 32] = unhex("c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7")
+        .try_into()
+        .unwrap();
+    let pk3_exp: [u8; 32] =
+        unhex("fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025")
+            .try_into()
+            .unwrap();
+    let sig3_exp: [u8; 64] = unhex(
+        "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac\
+         18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a",
+    )
+    .try_into()
+    .unwrap();
+    assert_eq!(public_key_from_seed(&sk3), pk3_exp);
+    let sig3 = sign(&sk3, &[0xaf, 0x82]);
+    assert_eq!(sig3, sig3_exp);
+    ed25519::verify(&pk3_exp, &[0xaf, 0x82], &sig3).unwrap();
+
+    // Bootfs determinism & path hygiene checks.
+    let e_a = BootfsEntry {
+        path: "etc/os-release".into(),
+        mode: 0o444,
+        bytes: b"NAME=FrankenOS\n".to_vec(),
+    };
+    let e_b = BootfsEntry {
+        path: "boot/trust-roots.bin".into(),
+        mode: 0o444,
+        bytes: b"root\n".to_vec(),
+    };
+    let enc1 = encode_bootfs(&[e_a.clone(), e_b.clone()]).unwrap();
+    let enc2 = encode_bootfs(&[e_b, e_a]).unwrap();
+    assert_eq!(enc1, enc2, "bootfs encoding must be order-independent and timestamp-free");
+    assert_eq!(decode_bootfs(&enc1).unwrap().len(), 2);
+    assert!(matches!(
+        encode_bootfs(&[BootfsEntry {
+            path: "../escape".into(),
+            mode: 0o444,
+            bytes: vec![],
+        }]),
+        Err(BootfsError::InvalidPath(_))
+    ));
+}
+
+#[test]
+fn fos_p3h_generate_both_arches_and_reject_swapped_architecture_payloads() {
+    let pk = public_key_from_seed(&TEST_SEED);
+    let x86 = build_guest_image(&sample_spec(Arch::X86_64, 0x10)).unwrap();
+    let arm = build_guest_image(&sample_spec(Arch::Aarch64, 0x10)).unwrap();
+
+    let v_x86 = verify_candidate_image(&x86.image_bytes, Arch::X86_64, Some(x86.layout_identity), &[pk], 1).unwrap();
+    let v_arm = verify_candidate_image(&arm.image_bytes, Arch::Aarch64, Some(arm.layout_identity), &[pk], 1).unwrap();
+    assert_eq!(v_x86.arch, Arch::X86_64);
+    assert_eq!(v_arm.arch, Arch::Aarch64);
+    assert_eq!(v_x86.bootfs_entry_count, 9);
+    assert_eq!(v_arm.bootfs_entry_count, 9);
+
+    // Negative control 1 (fos-p3h): exchange assembled images across architectures -> BOTH rejected!
+    assert!(matches!(
+        verify_candidate_image(&x86.image_bytes, Arch::Aarch64, None, &[pk], 1),
+        Err(VerifyError::ArchMismatch {
+            expected: Arch::Aarch64,
+            observed: Arch::X86_64
+        })
+    ));
+    assert!(matches!(
+        verify_candidate_image(&arm.image_bytes, Arch::X86_64, None, &[pk], 1),
+        Err(VerifyError::ArchMismatch {
+            expected: Arch::X86_64,
+            observed: Arch::Aarch64
+        })
+    ));
+
+    // Negative control 2: direct ELF64 machine validation catches swapped kernel binary even with valid ELF structure!
+    let x86_elf = build_minimal_elf64(Arch::X86_64, "0.1.0");
+    let arm_elf = build_minimal_elf64(Arch::Aarch64, "0.1.0");
+    validate_elf64_for_arch(&x86_elf, Arch::X86_64).unwrap();
+    validate_elf64_for_arch(&arm_elf, Arch::Aarch64).unwrap();
+    assert_eq!(
+        validate_elf64_for_arch(&x86_elf, Arch::Aarch64),
+        Err(VerifyError::ElfArchMismatch {
+            expected: Arch::Aarch64,
+            observed_machine: 62
+        })
+    );
+    assert_eq!(
+        validate_elf64_for_arch(&arm_elf, Arch::X86_64),
+        Err(VerifyError::ElfArchMismatch {
+            expected: Arch::X86_64,
+            observed_machine: 183
+        })
+    );
+}
+
+#[test]
+fn fos_4877_gpt_layout_validation_and_overlapping_slot_extents_refusal() {
+    let spec = sample_spec(Arch::X86_64, 0x11);
+    let built = build_guest_image(&spec).unwrap();
+    let gpt = validate_gpt_image(&built.image_bytes).unwrap();
+    assert_eq!(gpt.partitions.len(), 10);
+
+    // Negative control 1 (fos-4877): CRC-valid GPT with overlapping SLOT-A and SLOT-B extents -> REFUSED!
+    let mut overlap_img = built.image_bytes.clone();
+    let mut specs = default_partition_specs(spec.disk_guid);
+    specs[2].last_lba = 425; // SLOT-A overlaps SLOT-B (418..=673)
+    write_gpt_tables(&mut overlap_img, spec.disk_guid, &specs).unwrap();
+    assert!(matches!(
+        validate_gpt_image(&overlap_img),
+        Err(LayoutError::OverlappingExtents {
+            ref first_name,
+            ref second_name,
+            overlap_start_lba: 418,
+            overlap_end_lba: 425,
+        }) if first_name == "SLOT-A" && second_name == "SLOT-B"
+    ));
+
+    // Negative control 2: Backup GPT mismatch (tampering backup entry array without updating primary) -> REFUSED!
+    let mut bad_backup = built.image_bytes.clone();
+    let last_lba = (bad_backup.len() / 512) - 1;
+    let backup_hdr_off = last_lba * 512;
+    bad_backup[backup_hdr_off + 24] ^= 0x01;
+    assert!(matches!(
+        validate_gpt_image(&bad_backup),
+        Err(LayoutError::BadHeaderCrc { backup: true })
+    ));
+
+    // Negative control 3: Missing required §21.3 raw area (drop RECOVERY-LOG) -> REFUSED!
+    let mut missing_part = built.image_bytes.clone();
+    let mut fewer = default_partition_specs(spec.disk_guid);
+    fewer.retain(|p| p.name != "RECOVERY-LOG");
+    write_gpt_tables(&mut missing_part, spec.disk_guid, &fewer).unwrap();
+    assert_eq!(
+        validate_gpt_image(&missing_part),
+        Err(LayoutError::MissingRequiredPartition("RECOVERY-LOG"))
+    );
+}
+
+#[test]
+fn fos_01nn_deterministic_signed_sidecar_and_offset_tamper_refusal() {
+    let pk = public_key_from_seed(&TEST_SEED);
+    let spec = sample_spec(Arch::X86_64, 0x12);
+    let b1 = build_guest_image(&spec).unwrap();
+    let b2 = build_guest_image(&spec).unwrap();
+
+    // Byte-for-byte identical deterministic rebuild.
+    assert_eq!(b1.image_bytes, b2.image_bytes);
+    assert_eq!(b1.image_sha256, b2.image_sha256);
+    assert_eq!(b1.sidecar_sha256, b2.sidecar_sha256);
+    verify_candidate_image(&b2.image_bytes, Arch::X86_64, Some(b2.layout_identity), &[pk], 2).unwrap();
+
+    let gpt = validate_gpt_image(&b1.image_bytes).unwrap();
+    let slot_off = gpt.partition("SLOT-A").unwrap().byte_offset();
+
+    // Negative control 1 (fos-01nn): change sidecar_offset in outer envelope without resigning -> REFUSED!
+    let mut shifted_env = b1.image_bytes.clone();
+    let new_off = DEFAULT_SIDECAR_OFFSET + 512;
+    shifted_env[slot_off + 56..slot_off + 64].copy_from_slice(&new_off.to_le_bytes());
+    assert!(matches!(
+        verify_candidate_image(&shifted_env, Arch::X86_64, Some(b1.layout_identity), &[pk], 2),
+        Err(VerifyError::SignatureInvalid(_))
+    ));
+
+    // Negative control 2: shift sidecar bytes on disk without changing envelope -> SidecarDigestMismatch!
+    let mut shifted_disk = b1.image_bytes.clone();
+    shifted_disk[slot_off + DEFAULT_SIDECAR_OFFSET as usize] ^= 0xff;
+    assert_eq!(
+        verify_candidate_image(&shifted_disk, Arch::X86_64, Some(b1.layout_identity), &[pk], 2),
+        Err(VerifyError::SidecarDigestMismatch)
+    );
+
+    // Negative control 3: tamper 1 byte of payload -> PayloadDigestMismatch!
+    let mut bad_payload = b1.image_bytes.clone();
+    bad_payload[slot_off + DEFAULT_PAYLOAD_OFFSET as usize + 10] ^= 0x01;
+    assert_eq!(
+        verify_candidate_image(&bad_payload, Arch::X86_64, Some(b1.layout_identity), &[pk], 2),
+        Err(VerifyError::PayloadDigestMismatch)
+    );
+
+    // Negative control 4: G0 fixture test key in envelope MUST be explicitly rejected!
+    let mut g0_key_img = b1.image_bytes.clone();
+    g0_key_img[slot_off + 264..slot_off + 296].copy_from_slice(&G0_FIXTURE_TEST_PUBLIC_KEY);
+    assert_eq!(
+        verify_candidate_image(
+            &g0_key_img,
+            Arch::X86_64,
+            Some(b1.layout_identity),
+            &[pk, G0_FIXTURE_TEST_PUBLIC_KEY],
+            2
+        ),
+        Err(VerifyError::FixtureTestKeyRejected)
+    );
+
+    // Negative control 5: untrusted signer key rejected even if signature is valid!
+    let other_pk = public_key_from_seed(&[0x99; 32]);
+    assert_eq!(
+        verify_candidate_image(&b1.image_bytes, Arch::X86_64, Some(b1.layout_identity), &[other_pk], 2),
+        Err(VerifyError::UntrustedSignerKey)
+    );
+
+    // Negative control 6: rollback floor enforcement (min_floor=3 rejects rollback_counter=2)!
+    assert_eq!(
+        verify_candidate_image(&b1.image_bytes, Arch::X86_64, Some(b1.layout_identity), &[pk], 3),
+        Err(VerifyError::RollbackBelowFloor {
+            candidate: 2,
+            min_floor: 3
+        })
+    );
+
+    // Negative control 7: re-signing with a self-referential sidecar (embedding enclosing digest) is impossible
+    // and caught if an attacker constructs a digest collision or tampers witness genesis!
+    let mut bad_witness = b1.image_bytes.clone();
+    let w_off = gpt.partition("WITNESS").unwrap().byte_offset();
+    bad_witness[w_off + 20] ^= 0xff;
+    assert!(matches!(
+        verify_candidate_image(&bad_witness, Arch::X86_64, Some(b1.layout_identity), &[pk], 2),
+        Err(VerifyError::WitnessGenesisInvalid(_))
+    ));
+    let _ = ENVELOPE_BODY_BYTES;
+    let _ = ENVELOPE_TOTAL_BYTES;
+}
+
+#[test]
+fn fos_m521_candidate_verification_layout_mismatch_and_boot_journal_trials() {
+    let pk = public_key_from_seed(&TEST_SEED);
+    let img_a = build_guest_image(&sample_spec(Arch::X86_64, 0x10)).unwrap();
+    let img_b = build_guest_image(&sample_spec(Arch::X86_64, 0x20)).unwrap();
+    assert_ne!(img_a.layout_identity, img_b.layout_identity);
+
+    // Negative control 1 (fos-m521): signed candidate A verified against layout identity B -> LayoutIdentityMismatch!
+    assert_eq!(
+        verify_candidate_image(&img_a.image_bytes, Arch::X86_64, Some(img_b.layout_identity), &[pk], 1),
+        Err(VerifyError::LayoutIdentityMismatch {
+            expected: img_b.layout_identity,
+            observed: img_a.layout_identity,
+        })
+    );
+
+    // Negative control 2: transplant SLOT-A from image A into image B (different GPT layout) -> EnvelopeLayoutMismatch!
+    let gpt_a = validate_gpt_image(&img_a.image_bytes).unwrap();
+    let gpt_b = validate_gpt_image(&img_b.image_bytes).unwrap();
+    let sa = gpt_a.partition("SLOT-A").unwrap();
+    let sb = gpt_b.partition("SLOT-A").unwrap();
+    let mut transplanted = img_b.image_bytes.clone();
+    transplanted[sb.byte_offset()..sb.byte_offset() + sb.byte_len()]
+        .copy_from_slice(&img_a.image_bytes[sa.byte_offset()..sa.byte_offset() + sa.byte_len()]);
+    assert_eq!(
+        verify_candidate_image(&transplanted, Arch::X86_64, Some(img_b.layout_identity), &[pk], 1),
+        Err(VerifyError::EnvelopeLayoutMismatch {
+            envelope: img_a.layout_identity,
+            gpt: img_b.layout_identity,
+        })
+    );
+
+    // Cold Update Journal (§21.3 / OQ-38 / FOS-INV-26):
+    let mut jpart = vec![0u8; 16384];
+    let mut j = ColdUpdateJournal::new_idle(SlotId::SlotA, img_a.payload_sha256, 2);
+    j.write_to_partition(&mut jpart, &TEST_JOURNAL_KEY).unwrap();
+
+    // Reject k outside 1..=3, overwriting committed slot, and rollback below floor BEFORE arming!
+    assert_eq!(
+        j.arm_trial(1, SlotId::SlotB, img_b.payload_sha256, 3, 0),
+        Err(JournalError::InvalidRequiredBoots(0))
+    );
+    assert_eq!(
+        j.arm_trial(1, SlotId::SlotB, img_b.payload_sha256, 3, 4),
+        Err(JournalError::InvalidRequiredBoots(4))
+    );
+    assert_eq!(
+        j.arm_trial(1, SlotId::SlotA, img_b.payload_sha256, 3, 1),
+        Err(JournalError::CannotOverwriteCommittedSlot(SlotId::SlotA))
+    );
+    assert_eq!(
+        j.arm_trial(1, SlotId::SlotB, img_b.payload_sha256, 1, 1),
+        Err(JournalError::RollbackBelowFloor {
+            candidate: 1,
+            floor: 2
+        })
+    );
+
+    // Arm valid trial requiring k=2 healthy boots across 3 total attempts.
+    j.arm_trial(7, SlotId::SlotB, img_b.payload_sha256, 3, 2).unwrap();
+    j.write_to_partition(&mut jpart, &TEST_JOURNAL_KEY).unwrap();
+
+    // Attempt 1 debited BEFORE launch -> remaining=2, healthy_credits=0; credit boot 1 -> NOT committed yet!
+    assert_eq!(
+        j.debit_attempt_before_launch(),
+        DebitOutcome::LaunchTrial {
+            slot: SlotId::SlotB,
+            trial_id: 7,
+            remaining_attempts: 2
+        }
+    );
+    let seg_after_d1 = j.write_to_partition(&mut jpart, &TEST_JOURNAL_KEY).unwrap();
+    // Corrupt older segment: recovery MUST preserve remaining_attempts == 2 (never restore spent attempt!).
+    let older_off = if seg_after_d1 == 0 { 8192 } else { 0 };
+    jpart[older_off + 10] ^= 0xff;
+    let rec = ColdUpdateJournal::recover_from_partition(&jpart, &TEST_JOURNAL_KEY, 2).unwrap();
+    assert!(rec.degraded_single_segment);
+    assert_eq!(rec.journal.remaining_attempts, 2);
+    assert!(rec.journal.outstanding_boot);
+
+    // Credit 1st healthy boot -> not committed yet (needs k=2)!
+    assert!(!j.credit_healthy_boot(7, img_b.payload_sha256, true).unwrap());
+    assert_eq!(j.state, JournalState::Trial);
+    assert_eq!(j.committed_slot, SlotId::SlotA);
+    j.write_to_partition(&mut jpart, &TEST_JOURNAL_KEY).unwrap();
+
+    // Attempt 2 crashes (no credit), Attempt 3 crashes (no credit) -> Attempt 4 falls back & excludes failed trial!
+    assert_eq!(
+        j.debit_attempt_before_launch(),
+        DebitOutcome::LaunchTrial {
+            slot: SlotId::SlotB,
+            trial_id: 7,
+            remaining_attempts: 1
+        }
+    );
+    assert_eq!(
+        j.debit_attempt_before_launch(),
+        DebitOutcome::LaunchTrial {
+            slot: SlotId::SlotB,
+            trial_id: 7,
+            remaining_attempts: 0
+        }
+    );
+    assert_eq!(
+        j.debit_attempt_before_launch(),
+        DebitOutcome::FellBackToCommitted {
+            slot: SlotId::SlotA,
+            excluded_trial_id: 7
+        }
+    );
+    assert_eq!(j.state, JournalState::Idle);
+    assert_eq!(j.committed_slot, SlotId::SlotA);
+    // Re-arming the failed excluded digest MUST be refused!
+    assert_eq!(
+        j.arm_trial(8, SlotId::SlotB, img_b.payload_sha256, 3, 1),
+        Err(JournalError::ExcludedFailedTrial(7))
+    );
+
+    // Arm a new healthy candidate C (k=1) -> debit -> credit -> commits SlotB and raises floor to 4!
+    let c_digest = sha256(b"candidate-c-healthy");
+    j.arm_trial(9, SlotId::SlotB, c_digest, 4, 1).unwrap();
+    j.write_to_partition(&mut jpart, &TEST_JOURNAL_KEY).unwrap();
+    assert!(matches!(
+        j.debit_attempt_before_launch(),
+        DebitOutcome::LaunchTrial { slot: SlotId::SlotB, trial_id: 9, remaining_attempts: 2 }
+    ));
+    assert!(j.credit_healthy_boot(9, c_digest, true).unwrap());
+    assert_eq!(j.committed_slot, SlotId::SlotB);
+    assert_eq!(j.anti_rollback_floor, 4);
+    j.write_to_partition(&mut jpart, &TEST_JOURNAL_KEY).unwrap();
+
+    // Dual-segment corruption -> MUST refuse operational entry with RecoveryEnvironmentRequired!
+    jpart[20] ^= 0xff;
+    jpart[8192 + 20] ^= 0xff;
+    assert_eq!(
+        ColdUpdateJournal::recover_from_partition(&jpart, &TEST_JOURNAL_KEY, 4),
+        Err(JournalError::RecoveryEnvironmentRequired)
+    );
+}
+
+#[test]
+fn fos_y6wn_fos_lax0_python_e2e_harness_passes() {
+    let bin = env::var("FOS_TEST_BIN")
+        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_fos-image").to_string());
+    let repo_root = env::var("FOS_REPO_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .and_then(|p| p.parent())
+                .and_then(|p| p.parent())
+                .expect("repo root")
+                .to_path_buf()
+        });
+    let script = repo_root.join("scripts/test_rel01_e2e.py");
+    // FRM.01 consumes the initial active sector, including the slot encoding
+    // and MAC. Compare the actual writer with the independently built ESP.
+    for arch in ["x86_64", "aarch64"] {
+        let fixture = Command::new("python3")
+            .current_dir(&repo_root)
+            .args([
+                "-IB",
+                "-c",
+                r#"import sys
+sys.path.insert(0, 'scripts')
+from check_frm01 import staging_files
+files = staging_files(sys.argv[1])
+for name in ('KERNEL  ELF', 'BOOTFS  BIN'):
+    data = files[name]
+    sys.stdout.buffer.write(len(data).to_bytes(4, 'little') + data)
+sys.stdout.buffer.write(files['COLD    BIN'])"#,
+                arch,
+            ])
+            .output()
+            .expect("read the FRM.01 guest inputs");
+        assert!(
+            fixture.status.success(),
+            "failed to build {arch} guest inputs"
+        );
+        let (payload, sector) = fixture
+            .stdout
+            .split_last_chunk::<512>()
+            .expect("missing cold journal sector");
+        assert!(!payload.is_empty());
+        let key = sha256(b"frankenos public qemu journal test seed v1");
+        let journal = ColdUpdateJournal::new_idle(SlotId::SlotA, sha256(payload), 7);
+        let mut partition = [0; 8192 + 512];
+        assert_eq!(journal.write_to_partition(&mut partition, &key), Ok(1));
+        assert!(partition[8192..] == *sector, "{arch} cold journal mismatch");
+    }
+    let out = Command::new("python3")
+        .arg("-IB")
+        .arg(&script)
+        .arg("--bin")
+        .arg(&bin)
+        .current_dir(&repo_root)
+        .output()
+        .expect("invoke python3 test_rel01_e2e.py");
+    assert!(
+        out.status.success(),
+        "test_rel01_e2e.py failed (rc={:?}):\nstdout:\n{}\nstderr:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

@@ -1,0 +1,58 @@
+# System image builder, slot layout and candidate verification (`REL.01`)
+
+## Scope
+
+* **Work item:** `REL.01` (`fos-h47gg` G1: `fos-p3h`, `fos-4877`, `fos-y6wn`; `fos-d7m2e` G2: `fos-01nn`, `fos-m521`, `fos-lax0`)
+* **Decision:** `DEC-26`, `DEC-29` (immutable system image with A/B slots, trial boots, `constellation.lock` pinning, §21.3 raw disk layout, detached Ed25519-signed slot sidecar under `§32.9`, and fail-closed candidate verification in `crates/tools/fos-image`)
+* **First gate:** `G1`
+* **Plan references:** [§21.3 System image, slots and updates (STA.08)](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#213-system-image-slots-and-updates-sta08), [§21.5 The lock file and the image builder](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#215-the-lock-file-and-the-image-builder), [§32.9 Images and releases](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#329-images-and-releases)
+* **Principal:** Offline image builder (`fos-image`) and pre-boot candidate verifier (`verify_candidate_image`) consuming pinned build inputs, `constellation.lock` digest, and role-scoped Ed25519 channel keys (`fos-kernel-crypto`).
+* **Supported increment:**
+  1. Deterministic `x86_64` and `aarch64` guest image assembly (`fos-p3h`): writes sorted, timestamp-free `bootfs`, ELF64 architecture-tagged kernel payloads (`e_machine = 62` for `x86_64`, `e_machine = 183` for `aarch64`), protective MBR, primary and backup UEFI GPT tables with IEEE CRC32, dual `ESP-A`/`ESP-B` FAT boot sectors, `Slot A`/`Slot B`, `Cold Update Journal`, `Warm Runtime Journal`, `Witness` genesis record, `Pre-root Vault`, `Recovery Log`, and `Data` raw areas. Rejects exchanged `x86_64`↔`aarch64` payloads even when individual file hashes remain valid.
+  2. Disposable loop image layout validator (`fos-4877`): validates MBR/GPT signatures, primary and backup CRC32 and mirror equality, required §21.3 raw partitions, alignment, bounds, and strict pairwise non-overlap. Rejects overlapping slot extents before mount or installation.
+  3. Deterministic detached sidecar signing (`fos-01nn`, `§32.9`): binds `arch`, `layout_identity`, `slot_generation`, `rollback_counter`, bounded non-overlapping `payload` and `sidecar` offsets/lengths, component SHA-256 digests, and `constellation.lock` digest in an RFC 8032 Ed25519-signed outer envelope verified by `fos_kernel_crypto::ed25519::verify`. Forbids self-referential sidecar digests and rejects the G0 `FixtureTestKeyOnly` test key. Changing one sidecar offset without resigning fails verification while an identical rebuild produces byte-for-byte identical outputs and verifies.
+  4. Candidate verification and two-segment Cold Update Journal interface (`fos-m521`, `§21.3`, `OQ-38`): exposes `verify_candidate_image` (rejecting a previously signed candidate verified against a different `layout_identity` with a precise mismatch before boot selection) and `ColdUpdateJournal` (`Idle → Staged → Trial`, rejecting `k` outside `1..=3`, persisting attempt debits before launch, enforcing the anti-rollback floor, recovering safely across single-segment corruption without restoring spent attempts, and requiring authenticated recovery if both segments are lost).
+  5. Integrated G1/G2 operator E2E harness (`fos-y6wn`, `fos-lax0`): `scripts/test_rel01_e2e.py` exercises disposable loop images across two clean attempts with redacted JSONL events, fixture digests, and exact three-state verdicts.
+* **Exclusions:** Live QEMU execution of the generated guest images (`FRM.01`/`FRM.02`/`FRM.03` own the live QEMU guest boot lane; `REL.01` reports hosted disposable-image verification honestly and never claims native QEMU boot credit), G3 byte-for-byte cross-machine double-build release qualification (`REL.01 G3`, `fos-34vy6`), and bare-metal installer writing to physical block devices (`REL.01 G3`).
+
+## Objects and transitions
+
+* **`GptDiskImage` (`src/gpt.rs`):** 512-byte sector disposable loop image carrying Protective MBR (LBA 0), Primary GPT Header (LBA 1) + 128-entry Partition Array (LBAs 2..34), all 10 §21.3 partitions (`ESP-A`, `ESP-B`, `SLOT-A`, `SLOT-B`, `COLD-JOURNAL`, `WARM-JOURNAL`, `WITNESS`, `PRE-ROOT-VAULT`, `RECOVERY-LOG`, `DATA`), and Backup Partition Array + Backup GPT Header at `last_lba`. `layout_identity` is the SHA-256 digest of the canonical sorted GPT partition geometry table.
+* **`BootfsArchive` (`src/bootfs.rs`):** Deterministic read-only `FOSBFS01` archive of sorted entries with zero timestamps, embedding `/etc/os-release`, `/boot/constellation.lock.sha256`, `/boot/trust-roots.bin`, and early service manifests (`init`, `devd`, `blockd`, `witnessd`, `secretd`, `ffsd`).
+* **`DetachedSidecar` & `SignedSlotEnvelope` (`src/candidate.rs`):** Stored inside a raw slot at non-overlapping bounded offsets `[envelope | payload | sidecar]`. The sidecar is excluded from the measured payload digest and MUST NOT contain its enclosing envelope digest. The outer envelope is signed with RFC 8032 Ed25519 (`src/ed25519_sign.rs`) by a role-scoped channel key and verified independently by `fos_kernel_crypto::ed25519::verify`.
+* **`ColdUpdateJournal` (`src/journal.rs`):** Two-segment old-or-new authenticated journal (`HmacSha256` domain-separated MAC, monotonic `generation`, `anti_rollback_floor`). Transitions: `Idle` → `arm_trial(k in 1..=3, attempts=3, credits=0)` → `debit_attempt_before_launch()` → `credit_healthy_boot()` → `Committed` (only when `credits == k`) or automatic fallback to `previous_slot` with `failed_trial` exclusion when `remaining_attempts == 0`.
+
+## Invariants
+
+* **FOS-INV-01:** `crates/tools/fos-image` enforces `#![forbid(unsafe_code)]`, `[lints.clippy] all = "deny"`, and depends exclusively on `std` and `fos-kernel-crypto`.
+* **FOS-INV-14:** The `WITNESS` partition genesis record binds the image's payload digest, `constellation.lock` digest, and trusted channel public key via an authenticated hash chain root.
+* **FOS-INV-22:** Every executed slot payload and detached sidecar is content-addressed (SHA-256) and verified against an Ed25519-signed outer envelope bound to architecture, bounded offsets, and `layout_identity` before boot selection; the G0 fixture test key is rejected.
+* **FOS-INV-26:** `ColdUpdateJournal` never writes the committed slot during staging, enforces `k ∈ 1..=3`, persists attempt debits before launch, never decreases `anti_rollback_floor`, never restores spent attempts from an older segment, and requires authenticated recovery if both journal segments are lost.
+
+## Failures
+
+* **Architecture payload swap (`fos-p3h`):** Exchanging `x86_64` and `aarch64` payloads after assembly fails closed with `ArchMismatch` / `ElfArchMismatch` even when individual file hashes match.
+* **Overlapping GPT slot extents (`fos-4877`):** Any overlap between partition LBA intervals fails closed with `OverlappingExtents` before mount or installation; corrupted CRC32, missing §21.3 raw areas, or primary/backup GPT divergence likewise fail closed.
+* **Tampered sidecar offset without resigning (`fos-01nn`):** Shifting `sidecar_offset` without a valid re-signature fails closed with `SignatureInvalid` or `SidecarDigestMismatch`; embedding the enclosing envelope digest inside the sidecar fails closed with `SelfReferentialSidecar`.
+* **Layout identity mismatch (`fos-m521`):** Presenting a valid signed candidate against a different `expected_layout_identity` or modified GPT geometry fails closed with `LayoutIdentityMismatch` before boot selection.
+* **Invalid trial parameters or dual-segment journal loss (`fos-m521`):** `k = 0` or `k = 4` fails closed with `InvalidRequiredBoots`; rollback below floor fails with `RollbackBelowFloor`; corrupting both journal segments fails with `RecoveryEnvironmentRequired`.
+* **G0 fixture test key substitution:** Signing or verifying with `G0_FIXTURE_TEST_PUBLIC_KEY` fails closed with `FixtureTestKeyRejected`.
+
+## Nerve interface
+
+* **Callers:** Release pipeline (`REL.03`), operator CLI (`fos-image build`, `fos-image verify`, `fos-image rel01`), and `scripts/test_rel01_e2e.py`.
+* **Operations:** `image.build`, `image.validate_layout`, `image.verify_candidate`, `image.journal_arm`, `image.journal_debit`, `image.journal_credit`. Structured JSON verdicts report `status` (`passed`/`failed`/`did-not-run`), `candidate_digest`, `layout_identity`, `arch`, `stage`, and redacted failure diagnostics.
+
+## Lab scenarios
+
+1. `fos_ed25519_rfc8032_vectors_and_kernel_crypto_cross_verify`: Verifies pure-Rust RFC 8032 Ed25519 signing against official RFC 8032 §7.1 test vectors and `fos_kernel_crypto::ed25519::verify`.
+2. `fos_p3h_generate_both_arches_and_reject_swapped_architecture_payloads`: Assembles deterministic `x86_64` and `aarch64` guest images, verifies both, swaps payloads post-assembly, and asserts refusal of both mismatched guests.
+3. `fos_4877_gpt_layout_validation_and_overlapping_slot_extents_refusal`: Verifies clean GPT/Backup-GPT/§21.3 raw-area layout, then mutates Slot A/Slot B to overlap (with recomputed valid GPT CRC32) and asserts `OverlappingExtents` refusal before mount.
+4. `fos_01nn_deterministic_signed_sidecar_and_offset_tamper_refusal`: Verifies byte-for-byte identical deterministic rebuilds, valid detached sidecar verification, G0 fixture key rejection, self-digest rejection, and refusal when one sidecar offset is shifted without resigning.
+5. `fos_m521_candidate_verification_layout_mismatch_and_boot_journal_trials`: Verifies `LayoutIdentityMismatch` when a previously signed candidate is checked against a different layout identity, plus full `ColdUpdateJournal` trial arming (`k=0`/`k=4` rejected), pre-launch debit, single-segment corruption recovery without restoring spent attempts, dual-segment loss refusal, and anti-rollback floor enforcement.
+6. `fos_y6wn_fos_lax0_python_e2e_harness_passes`: Runs `scripts/test_rel01_e2e.py` end-to-end across two clean attempts on disposable loop images (`Embedding: Hosted`).
+
+## Open questions
+
+* **OQ-38 (resolved in plan §21.3):** The trial-boot counter lives in the authenticated two-segment Cold Update Journal, not in UEFI NVRAM variables.
+* **OQ-69 (owner, default applied):** An ordinary release raises the anti-rollback floor only on the next committed update unless explicitly marked `security_release = true` with separate R3 authorization.

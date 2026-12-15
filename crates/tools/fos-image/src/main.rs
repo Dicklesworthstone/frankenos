@@ -1,0 +1,405 @@
+//! CLI entrypoint for `fos-image` (`REL.01` G1 + G2).
+//!
+//! Commands:
+//!   fos-image build --arch <x86_64|aarch64> --out <path> [--lock <path>]
+//!   fos-image verify --image <path> --arch <x86_64|aarch64> [--expected-layout <hex>]
+//!   fos-image rel01 <case-id>
+
+#![forbid(unsafe_code)]
+
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use fos_image::bootfs::hex_encode;
+use fos_image::candidate::{
+    Arch, ImageBuildSpec, VerifyError, build_guest_image, verify_candidate_image,
+};
+use fos_image::ed25519_sign::public_key_from_seed;
+use fos_image::gpt::{
+    LayoutError, default_partition_specs, validate_gpt_image, write_gpt_tables,
+};
+use fos_image::journal::{ColdUpdateJournal, DebitOutcome, JournalError, SlotId};
+use fos_kernel_crypto::sha256::sha256;
+
+const DEFAULT_CHANNEL_SEED: [u8; 32] = [
+    0x46, 0x4f, 0x53, 0x2d, 0x52, 0x45, 0x4c, 0x30, 0x31, 0x2d, 0x43, 0x48, 0x41, 0x4e, 0x4e, 0x45,
+    0x4c, 0x2d, 0x53, 0x45, 0x45, 0x44, 0x2d, 0x56, 0x31, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66,
+];
+const DEFAULT_JOURNAL_KEY: [u8; 32] = [
+    0x71, 0x82, 0x93, 0xa4, 0xb5, 0xc6, 0xd7, 0xe8, 0x19, 0x2a, 0x3b, 0x4c, 0x5d, 0x6e, 0x7f, 0x80,
+    0x01, 0x12, 0x23, 0x34, 0x45, 0x56, 0x67, 0x78, 0x89, 0x9a, 0xab, 0xbc, 0xcd, 0xde, 0xef, 0xf0,
+];
+
+fn default_spec(arch: Arch, lock_sha: [u8; 32], disk_tag: u8) -> ImageBuildSpec {
+    let mut disk_guid = [
+        0x46, 0x4f, 0x53, 0x21, 0x01, 0x02, 0x40, 0x03, 0x80, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09,
+        disk_tag,
+    ];
+    disk_guid[14] = arch as u8;
+    ImageBuildSpec {
+        arch,
+        version: "0.1.0-g1".to_string(),
+        build_id: format!("rel01-{}-g1", arch.as_str()),
+        slot_generation: 1,
+        rollback_counter: 1,
+        security_release: false,
+        constellation_lock_sha256: lock_sha,
+        format_table_sha256: sha256(b"FOS-FORMAT-TABLE-V1:witness=1,ext4=1,journal=1"),
+        signing_seed: DEFAULT_CHANNEL_SEED,
+        journal_key: DEFAULT_JOURNAL_KEY,
+        disk_guid,
+    }
+}
+
+fn parse_hex32(s: &str) -> Result<[u8; 32], String> {
+    if s.len() != 64 {
+        return Err(format!("expected 64 hex chars, got {}", s.len()));
+    }
+    let bytes = s.as_bytes();
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let hi = (bytes[i * 2] as char)
+            .to_digit(16)
+            .ok_or_else(|| "invalid hex character".to_string())?;
+        let lo = (bytes[i * 2 + 1] as char)
+            .to_digit(16)
+            .ok_or_else(|| "invalid hex character".to_string())?;
+        out[i] = ((hi << 4) | lo) as u8;
+    }
+    Ok(out)
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn cmd_build(args: &[String]) -> Result<(), String> {
+    let mut arch_s: Option<String> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut lock_path: Option<PathBuf> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--arch" if i + 1 < args.len() => {
+                arch_s = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--out" if i + 1 < args.len() => {
+                out_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--lock" if i + 1 < args.len() => {
+                lock_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+    let arch = Arch::from_name(arch_s.as_deref().ok_or("missing --arch")?)
+        .ok_or("invalid --arch (expected x86_64 or aarch64)")?;
+    let out = out_path.ok_or("missing --out")?;
+    let lock_bytes = match lock_path {
+        Some(p) => fs::read(&p).map_err(|e| format!("read lock {}: {e}", p.display()))?,
+        None => b"constellation.lock:pinned-default\n".to_vec(),
+    };
+    let spec = default_spec(arch, sha256(&lock_bytes), 0x10);
+    let built = build_guest_image(&spec).map_err(|e| e.to_string())?;
+    fs::write(&out, &built.image_bytes).map_err(|e| format!("write {}: {e}", out.display()))?;
+    println!(
+        "{{\"status\":\"passed\",\"command\":\"build\",\"arch\":\"{}\",\"bytes\":{},\"image_sha256\":\"{}\",\"layout_identity\":\"{}\",\"payload_sha256\":\"{}\",\"sidecar_sha256\":\"{}\",\"envelope_sha256\":\"{}\"}}",
+        arch.as_str(),
+        built.image_bytes.len(),
+        hex_encode(&built.image_sha256),
+        hex_encode(&built.layout_identity),
+        hex_encode(&built.payload_sha256),
+        hex_encode(&built.sidecar_sha256),
+        hex_encode(&built.envelope_sha256),
+    );
+    Ok(())
+}
+
+fn cmd_verify(args: &[String]) -> Result<(), String> {
+    let mut img_path: Option<PathBuf> = None;
+    let mut arch_s: Option<String> = None;
+    let mut expected_layout: Option<[u8; 32]> = None;
+    let mut min_floor = 1u64;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--image" if i + 1 < args.len() => {
+                img_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--arch" if i + 1 < args.len() => {
+                arch_s = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--expected-layout" if i + 1 < args.len() => {
+                expected_layout = Some(parse_hex32(&args[i + 1])?);
+                i += 2;
+            }
+            "--min-floor" if i + 1 < args.len() => {
+                min_floor = args[i + 1]
+                    .parse::<u64>()
+                    .map_err(|_| "invalid --min-floor".to_string())?;
+                i += 2;
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+    let path = img_path.ok_or("missing --image")?;
+    let arch = Arch::from_name(arch_s.as_deref().ok_or("missing --arch")?)
+        .ok_or("invalid --arch")?;
+    let bytes = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let pk = public_key_from_seed(&DEFAULT_CHANNEL_SEED);
+    match verify_candidate_image(&bytes, arch, expected_layout, &[pk], min_floor) {
+        Ok(v) => {
+            println!(
+                "{{\"status\":\"passed\",\"command\":\"verify\",\"arch\":\"{}\",\"layout_identity\":\"{}\",\"payload_sha256\":\"{}\",\"sidecar_sha256\":\"{}\",\"rollback_counter\":{},\"bootfs_entries\":{}}}",
+                v.arch.as_str(),
+                hex_encode(&v.layout_identity),
+                hex_encode(&v.payload_sha256),
+                hex_encode(&v.sidecar_sha256),
+                v.rollback_counter,
+                v.bootfs_entry_count,
+            );
+            Ok(())
+        }
+        Err(e) => {
+            println!(
+                "{{\"status\":\"failed\",\"command\":\"verify\",\"arch\":\"{}\",\"reason\":\"{}\"}}",
+                arch.as_str(),
+                json_escape(&e.to_string()),
+            );
+            Err(e.to_string())
+        }
+    }
+}
+
+fn cmd_rel01(case_id: &str) -> Result<(), String> {
+    let lock_sha = sha256(b"constellation.lock:rel01-fixture-v1");
+    let pk = public_key_from_seed(&DEFAULT_CHANNEL_SEED);
+
+    match case_id {
+        "fos-p3h-generate-both-arches-and-reject-swapped-payloads" => {
+            let x86 = build_guest_image(&default_spec(Arch::X86_64, lock_sha, 0x10))
+                .map_err(|e| e.to_string())?;
+            let arm = build_guest_image(&default_spec(Arch::Aarch64, lock_sha, 0x10))
+                .map_err(|e| e.to_string())?;
+
+            verify_candidate_image(&x86.image_bytes, Arch::X86_64, Some(x86.layout_identity), &[pk], 1)
+                .map_err(|e| format!("x86_64 control failed: {e}"))?;
+            verify_candidate_image(&arm.image_bytes, Arch::Aarch64, Some(arm.layout_identity), &[pk], 1)
+                .map_err(|e| format!("aarch64 control failed: {e}"))?;
+
+            // Negative control: exchange assembled architecture payloads and verify each mismatched guest is rejected!
+            let swapped_x86_as_arm = matches!(
+                verify_candidate_image(&x86.image_bytes, Arch::Aarch64, None, &[pk], 1),
+                Err(VerifyError::ArchMismatch {
+                    expected: Arch::Aarch64,
+                    observed: Arch::X86_64
+                })
+            );
+            let swapped_arm_as_x86 = matches!(
+                verify_candidate_image(&arm.image_bytes, Arch::X86_64, None, &[pk], 1),
+                Err(VerifyError::ArchMismatch {
+                    expected: Arch::X86_64,
+                    observed: Arch::Aarch64
+                })
+            );
+            if !swapped_x86_as_arm || !swapped_arm_as_x86 {
+                return Err("swapped architecture payloads were not rejected".into());
+            }
+
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-p3h\",\"case\":\"{case_id}\",\"x86_64_verified\":true,\"aarch64_verified\":true,\"swapped_x86_rejected\":true,\"swapped_arm_rejected\":true,\"x86_image_sha256\":\"{}\",\"arm_image_sha256\":\"{}\"}}",
+                hex_encode(&x86.image_sha256),
+                hex_encode(&arm.image_sha256),
+            );
+            Ok(())
+        }
+        "fos-4877-overlapping-slot-extents-refused-before-mount" => {
+            let spec = default_spec(Arch::X86_64, lock_sha, 0x10);
+            let built = build_guest_image(&spec).map_err(|e| e.to_string())?;
+            validate_gpt_image(&built.image_bytes)
+                .map_err(|e| format!("clean GPT control failed: {e}"))?;
+
+            // Construct a CRC-valid disposable image whose SLOT-A and SLOT-B extents overlap!
+            let mut bad_img = built.image_bytes.clone();
+            let mut specs = default_partition_specs(spec.disk_guid);
+            specs[2].last_lba = 425; // overlaps SLOT-B (418..=673)
+            write_gpt_tables(&mut bad_img, spec.disk_guid, &specs)
+                .map_err(|e| format!("write overlap fixture: {e}"))?;
+
+            let overlap_refused = matches!(
+                validate_gpt_image(&bad_img),
+                Err(LayoutError::OverlappingExtents {
+                    ref first_name,
+                    ref second_name,
+                    overlap_start_lba: 418,
+                    overlap_end_lba: 425,
+                }) if first_name == "SLOT-A" && second_name == "SLOT-B"
+            );
+            if !overlap_refused {
+                return Err("overlapping slot extents were not refused".into());
+            }
+
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-4877\",\"case\":\"{case_id}\",\"clean_gpt_verified\":true,\"overlap_refused\":true,\"overlap_lbas\":[418,425],\"layout_identity\":\"{}\"}}",
+                hex_encode(&built.layout_identity),
+            );
+            Ok(())
+        }
+        "fos-01nn-deterministic-signed-sidecar-and-offset-tamper-refused" => {
+            let spec = default_spec(Arch::X86_64, lock_sha, 0x10);
+            let build1 = build_guest_image(&spec).map_err(|e| e.to_string())?;
+            let build2 = build_guest_image(&spec).map_err(|e| e.to_string())?;
+            if build1.image_bytes != build2.image_bytes || build1.image_sha256 != build2.image_sha256 {
+                return Err("identical rebuild was not byte-for-byte deterministic".into());
+            }
+            verify_candidate_image(&build2.image_bytes, Arch::X86_64, Some(build2.layout_identity), &[pk], 1)
+                .map_err(|e| format!("identical rebuild verification failed: {e}"))?;
+
+            // Mutate sidecar_offset in SLOT-A outer envelope without resigning!
+            let gpt = validate_gpt_image(&build1.image_bytes).map_err(|e| e.to_string())?;
+            let slot_a = gpt.partition("SLOT-A").ok_or("missing SLOT-A")?;
+            let mut tampered = build1.image_bytes.clone();
+            let off = slot_a.byte_offset() + 56; // sidecar_offset u64 LE
+            let shifted = u64::from_le_bytes(tampered[off..off + 8].try_into().unwrap_or([0; 8])) + 512;
+            tampered[off..off + 8].copy_from_slice(&shifted.to_le_bytes());
+
+            let tamper_refused = matches!(
+                verify_candidate_image(&tampered, Arch::X86_64, Some(build1.layout_identity), &[pk], 1),
+                Err(VerifyError::SignatureInvalid(_))
+            );
+            if !tamper_refused {
+                return Err("tampered sidecar offset without resigning was not refused".into());
+            }
+
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-01nn\",\"case\":\"{case_id}\",\"deterministic_rebuild\":true,\"offset_tamper_refused\":true,\"image_sha256\":\"{}\",\"sidecar_sha256\":\"{}\"}}",
+                hex_encode(&build1.image_sha256),
+                hex_encode(&build1.sidecar_sha256),
+            );
+            Ok(())
+        }
+        "fos-m521-layout-identity-mismatch-and-journal-trial-recovery" => {
+            let spec_a = default_spec(Arch::X86_64, lock_sha, 0x10);
+            let spec_b = default_spec(Arch::X86_64, lock_sha, 0x20);
+            let img_a = build_guest_image(&spec_a).map_err(|e| e.to_string())?;
+            let img_b = build_guest_image(&spec_b).map_err(|e| e.to_string())?;
+
+            // Negative control: verify signed candidate A against layout_identity B!
+            let layout_mismatch_refused = matches!(
+                verify_candidate_image(&img_a.image_bytes, Arch::X86_64, Some(img_b.layout_identity), &[pk], 1),
+                Err(VerifyError::LayoutIdentityMismatch { .. })
+            );
+            if !layout_mismatch_refused {
+                return Err("layout_identity mismatch was not rejected".into());
+            }
+
+            // Exercise Cold Update Journal trial arming, k-bounds, pre-launch debit & single-segment recovery.
+            let mut j = ColdUpdateJournal::new_idle(SlotId::SlotA, img_a.payload_sha256, 1);
+            let k_zero_rejected = matches!(
+                j.arm_trial(1, SlotId::SlotB, img_b.payload_sha256, 2, 0),
+                Err(JournalError::InvalidRequiredBoots(0))
+            );
+            let k_four_rejected = matches!(
+                j.arm_trial(1, SlotId::SlotB, img_b.payload_sha256, 2, 4),
+                Err(JournalError::InvalidRequiredBoots(4))
+            );
+            if !k_zero_rejected || !k_four_rejected {
+                return Err("invalid k outside 1..=3 was not rejected".into());
+            }
+
+            let mut jpart = vec![0u8; 16384];
+            j.write_to_partition(&mut jpart, &DEFAULT_JOURNAL_KEY)
+                .map_err(|e| e.to_string())?;
+            j.arm_trial(42, SlotId::SlotB, img_b.payload_sha256, 2, 2)
+                .map_err(|e| e.to_string())?;
+            j.write_to_partition(&mut jpart, &DEFAULT_JOURNAL_KEY)
+                .map_err(|e| e.to_string())?;
+            let deb = j.debit_attempt_before_launch();
+            let debit_ok = matches!(
+                deb,
+                DebitOutcome::LaunchTrial {
+                    slot: SlotId::SlotB,
+                    trial_id: 42,
+                    remaining_attempts: 2
+                }
+            );
+            let seg = j
+                .write_to_partition(&mut jpart, &DEFAULT_JOURNAL_KEY)
+                .map_err(|e| e.to_string())?;
+            // Corrupt the older segment and verify surviving segment keeps remaining_attempts == 2!
+            let old_off = if seg == 0 { 8192 } else { 0 };
+            jpart[old_off + 20] ^= 0xff;
+            let rec = ColdUpdateJournal::recover_from_partition(&jpart, &DEFAULT_JOURNAL_KEY, 1)
+                .map_err(|e| e.to_string())?;
+            if !debit_ok || !rec.degraded_single_segment || rec.journal.remaining_attempts != 2 {
+                return Err("journal debit or single-segment recovery failed".into());
+            }
+            // Corrupt surviving segment too -> must require authenticated recovery environment!
+            let cur_off = if seg == 0 { 0 } else { 8192 };
+            jpart[cur_off + 20] ^= 0xff;
+            let dual_loss_refused = matches!(
+                ColdUpdateJournal::recover_from_partition(&jpart, &DEFAULT_JOURNAL_KEY, 1),
+                Err(JournalError::RecoveryEnvironmentRequired)
+            );
+            if !dual_loss_refused {
+                return Err("dual-segment journal loss did not refuse operational entry".into());
+            }
+
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-m521\",\"case\":\"{case_id}\",\"layout_mismatch_refused\":true,\"invalid_k_refused\":true,\"single_segment_preserved_debit\":true,\"dual_segment_loss_refused\":true,\"expected_layout\":\"{}\",\"candidate_layout\":\"{}\"}}",
+                hex_encode(&img_b.layout_identity),
+                hex_encode(&img_a.layout_identity),
+            );
+            Ok(())
+        }
+        other => Err(format!("unknown rel01 case: {other}")),
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 2 {
+        eprintln!("usage: fos-image <build|verify|rel01> ...");
+        return ExitCode::from(2);
+    }
+    let res = match args[1].as_str() {
+        "build" => cmd_build(&args[2..]),
+        "verify" => cmd_verify(&args[2..]),
+        "rel01" => {
+            if args.len() != 3 {
+                eprintln!("usage: fos-image rel01 <case-id>");
+                return ExitCode::from(2);
+            }
+            cmd_rel01(&args[2])
+        }
+        other => {
+            eprintln!("unknown subcommand: {other}");
+            return ExitCode::from(2);
+        }
+    };
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            ExitCode::from(1)
+        }
+    }
+}
