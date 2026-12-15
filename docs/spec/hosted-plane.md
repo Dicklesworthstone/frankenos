@@ -1,0 +1,74 @@
+# Hosted service plane MVP (`HST.02`)
+
+## Scope
+
+* **Work item:** `HST.02` (`fos-zckc7`: `fos-b327`, `fos-m58s`, `fos-p7br`, `fos-go0s`, `fos-7gco`)
+* **Decision:** `DEC-27` (hosted profile is a scaffold and parity lane, never a kernel-enforced product; every envelope carries its honest mediation posture)
+* **First gate:** `G1`
+* **Plan references:** [§31.6 The hosted embedding](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#316-the-hosted-embedding), [§20.9 Native bring-up and availability](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#209-native-bring-up-and-availability-sta12), [§22.2 Mediation levels](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#222-mediation-levels), [§23.6 Principals and sessions](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#236-principals-and-sessions)
+* **Principal:** Isolated hosted service plane (`hosted-plane`) serving `witnessd`, `atlasd`, `depotd`, `sessiond`, `mail-leases`, `mcp-gateway`, and the `fos` CLI surface over local Unix-domain sockets (`nerve.sock` and `mcp.sock`) confined to a private profile root.
+* **Supported increment:**
+  1. Isolated profile containment: all files, sockets, Witness logs, Atlas views, and `depotd` content stores reside strictly inside the caller's isolated profile root; any path referencing live host locations or escaping the profile root is refused fail-closed (`fos-b327`).
+  2. Real Unix-domain-socket Nerve bus serving both `fos` CLI envelopes and MCP JSON-RPC 2.0 (`tools/list`, `tools/call`) with strict per-call `request_id` correlation; mismatched request IDs are rejected without satisfying any other pending call (`fos-m58s`).
+  3. Bound hosted agent workflow: register two sessions, publish a verified artifact in real `depotd`, acquire and contend for an advisory path lease, survive a lost mail acknowledgement on retry with identical identity and idempotency key (single delivered message + explicit lease conflict), report `COOPERATIVE_GATE` for participating tools and `OBSERVE_ONLY` otherwise with `kernel_fencing=false`, query Atlas, and replay the agent's own session (`fos-p7br`).
+  4. Interruption recovery: interrupt after durable Witness intent is fsynced to disk and before reply delivery; reconcile strictly by `operation_id` and surface any unresolved effect without repeating it (`fos-go0s`).
+  5. Atlas rebuild drill: start with an empty Atlas view and a populated isolated Witness log, rebuild the exact visible cut and canonical digest without opening live service paths (`fos-b327`).
+* **Exclusions:** Host kernel enforcement, Linux namespace/seccomp confinement and egress-broker mediation (`HST.03`), live swarm dogfooding import (`HST.04`), native boot mediation (`STA.12`), and FrankenSQLite native Atlas backend (`STA.02`).
+
+## Objects and transitions
+
+* **`ProfileJail`:** Owned by `HostedPlane`. Canonicalizes `profile_root`, validates every subpath stays strictly inside `profile_root` (no `..` escape, no symlink escape, no live host prefix such as `/var/run`, `/run`, `/etc`, `$HOME/.local`), and creates `0o700` directories.
+* **`HostedWitness` (`profile_root/witness.log`):** Append-only BLAKE3 hash-chained file (`seq`, `prev_hash`, `op_id`, `principal`, `kind`, `payload_json`, `record_hash`) synced with `sync_all()` on every durable write. Terminal failure state: any tampered byte, sequence gap, or chain mismatch fails closed with `ChainTampered`.
+* **`HostedDepot` (`profile_root/depot/`):** Delegates directly to `depotd::Depot::open_hosted` (`STA.05` G1), providing BLAKE3 per-page sealing, provisional pin WAL, and durable roots inside the isolated profile root.
+* **`HostedAtlas` (`profile_root/atlas.view`):** Derived read projection rebuilt solely by replaying the verified Witness prefix. Never a dependency of write enforcement (`FOS-INV-15`). Rebuilding from an empty `atlas.view` against a populated `witness.log` yields an identical `applied_seq` and BLAKE3 `cut_digest`.
+* **`HostedBus` (`profile_root/nerve.sock`, `profile_root/mcp.sock`):** Multi-connection `UnixListener` server dispatching `fos` and MCP requests against shared `HostedState`, attaching `meta.{embedding,os,adapter,posture,kernel_fencing,request_id}` to every response, and supporting controlled fault hooks for `fos-m58s`, `fos-p7br`, and `fos-go0s`. Clean shutdown stops the listener, joins server threads, and unlinks both socket files.
+* **`PendingCallTable` (client-side):** Owned by `FosUnixClient` and `McpUnixClient`. Binds each outbound `request_id` to its in-flight call and refuses any reply whose `request_id` does not match the caller's expected ID (`MismatchedRequestId`), never completing another pending call.
+
+## Invariants
+
+* **FOS-INV-15:** Witness is the sole source of truth; Atlas is strictly derived and rebuildable from a verified Witness prefix without weakening write enforcement (`HostedAtlas::rebuild_from_witness`, verified in `fos-b327`).
+* **FOS-INV-16:** Every consequential effect writes and `sync_all()`s a durable Witness intent before mutation or reply; post-intent crash recovery reconciles by `operation_id` without repeating the effect (`fos-go0s`).
+* **FOS-INV-21:** Every Nerve surface (`fos` and `mcp`) emits the standard typed envelope with honest `Hosted` embedding and mediation posture (`COOPERATIVE_GATE` / `OBSERVE_ONLY`, `kernel_fencing=false`), rejecting unsupported kernel-mediation claims (`fos-m58s`, `fos-p7br`).
+* **FOS-INV-22:** Depot objects and roots inside the isolated profile are content-addressed and byte-verified via `depotd::Depot::open_hosted` (`fos-b327`, `fos-p7br`).
+* **FOS-INV-32:** Rebuilt Atlas exposes a deterministic monotonic visible cut (`applied_seq`, `cut_digest`) matching the verified Witness prefix (`fos-b327`, `fos-p7br`).
+* **FOS-INV-57:** Session principal identity, transport correlation (`request_id`), mediation posture, and durable operation intent remain distinct and independently checked across `fos` and `mcp` clients (`fos-m58s`, `fos-p7br`, `fos-go0s`).
+
+## Failures
+
+* **Live-path or jail escape:** Any path outside `profile_root` or referencing live system/user service directories fails closed with `LivePathForbidden` before any `open` or `bind`.
+* **Witness tamper or truncation:** Any modified byte or broken hash link in `witness.log` fails closed with `ChainTampered`; Atlas refuses to serve an unverified cut.
+* **Mismatched `request_id`:** Both `FosUnixClient` and `McpUnixClient` reject replies with mismatched `request_id` (`MismatchedRequestId`) and preserve all other pending calls undisturbed.
+* **Lost mail acknowledgement:** Dropping the reply after durable `mail.send` leaves the intent and delivery durable in Witness; retrying with the same principal and `idempotency_key` returns the original `message_id` with `replayed=true` and `delivered_count=1`, while concurrent lease contention still reports explicit `LEASE_CONFLICT`.
+* **Interruption after durable intent before reply:** `op.reconcile(operation_id)` inspects Witness strictly by `operation_id`, surfaces `UnresolvedAfterDurableIntent` (if interrupted before commit) or returns the committed receipt (`replayed=true`) without executing the side effect a second time.
+* **Posture escalation claim:** Any request attempting to assert `KERNEL_ENFORCED` posture on the hosted plane fails closed with `UNSUPPORTED_POSTURE_CLAIM`.
+* **Redaction:** Protected payload strings (prompt secrets, private tokens) are never echoed into diagnostics, replay commands, or unprivileged replay views.
+
+## Nerve interface
+
+* **Callers:** `fos` CLI (`FosUnixClient` over `nerve.sock`) and MCP clients (`McpUnixClient` over `mcp.sock`, JSON-RPC 2.0 `tools/list` and `tools/call`).
+* **Methods / Tools:**
+  * `session.register` (R1): register hosted agent session principal and return opaque `session_id` + honest posture.
+  * `depot.publish` (R1): store and publish a BLAKE3-verified artifact root in isolated `depotd`.
+  * `lease.acquire` (R1, advisory): acquire an advisory path lease or return explicit `LEASE_CONFLICT` with active holder and fence token.
+  * `mail.send` (R1, idempotent): durably record intent + deliver mail keyed by `(principal, idempotency_key)` so retries never double-deliver.
+  * `atlas.query` (R0): read current derived Atlas projection (`applied_seq`, `cut_digest`, sessions, leases, mail, depot roots).
+  * `atlas.rebuild` (R1): wipe/reset Atlas view and rebuild strictly from isolated `witness.log`.
+  * `session.replay` (R0): replay a session's causal Witness events with protected fields redacted unless explicitly cleared.
+  * `op.reconcile` (R0): reconcile an interrupted `operation_id` against Witness without repeating the effect.
+* **Envelope metadata (mandatory on every reply):** `embedding: "Hosted"`, `os`, `adapter: "unix-domain-socket"`, `posture: "COOPERATIVE_GATE" | "OBSERVE_ONLY"`, `kernel_fencing: false`, `request_id`.
+
+## Lab scenarios
+
+* **Embedding:** `Hosted` (real host Unix-domain sockets and isolated on-disk files; evidence is strictly tagged `Hosted`, never `Simulated` or `Native`).
+* **Frozen case matrix (`scripts/test_hst02_e2e.py` and `crates/services/hosted-plane/tests/hst02.rs`):**
+  1. `fos-b327`: isolated Witness + Depot + empty-Atlas rebuild drill produces identical `applied_seq` and `cut_digest` without opening live paths; seeded Witness tamper and live-path escape fail closed.
+  2. `fos-m58s`: mismatched `request_id` injected through both `FosUnixClient` and `McpUnixClient` is rejected without satisfying any other pending call.
+  3. `fos-p7br`: full scripted workflow over `fos` and MCP (register, publish Depot root, advisory lease contention, lost mail ack retry -> 1 delivery + explicit `LEASE_CONFLICT`, `COOPERATIVE_GATE` vs `OBSERVE_ONLY` posture with `kernel_fencing=false`, Atlas query, session replay with redaction); seeded posture escalation (`KERNEL_ENFORCED`) fails closed.
+  4. `fos-go0s`: interruption after durable Witness intent before commit (and after commit before reply); `op.reconcile(op_id)` surfaces unresolved effect / committed receipt without repeating execution.
+  5. `fos-7gco`: two clean-fixture E2E attempts verify determinism, clean socket/thread teardown, redacted NDJSON logs, and rejection of every seeded negative control.
+* **Stopping rule:** Any unexpected pass of a negative control, missing/duplicate case row, socket leak on teardown, or leaked secret string fails the run.
+
+## Open questions
+
+* **OQ-HST02-01 (Owner: `HST.03`):** Linux namespace + seccomp confinement upgrade from `COOPERATIVE_GATE` to `BROKERED_EFFECTS` is deferred to `HST.03`; safe default for `HST.02` is strictly `COOPERATIVE_GATE` (participating tools) or `OBSERVE_ONLY` (non-participating tools) with `kernel_fencing=false`.
+* **OQ-HST02-02 (Owner: `STA.02`):** Switching the hosted Atlas backing view from canonical file snapshot to qualified FrankenSQLite SQL tables awaits `STA.02`; safe default for `HST.02` is atomic `atlas.view` snapshots rebuilt exclusively from verified `witness.log`.
