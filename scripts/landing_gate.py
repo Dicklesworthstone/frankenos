@@ -418,6 +418,45 @@ ISOLATED = {
             ],
         },
     ),
+    "fos-frame-api": dict(
+        root="frame/fos-frame-api",
+        targets={
+            "src/lib.rs": ("lib", "fos_frame_api", None),
+            "tests/frm04_frm08.rs": ("test", "frm04_frm08", "frm04_frm08"),
+        },
+        cases={
+            "frm04_frm08": [
+                "fos_a1jl_reserved_boot_overlap_refusal_and_single_frame_accounting",
+                "fos_8yod_fallible_slab_refill_failure_exhaustion_and_no_alloc_probe",
+                "fos_10ij_reject_noncanonical_return_state_and_off_gateway_traps",
+                "fos_zpsb_vggb_migration_vector_watchpoint_and_interrupted_key_isolation",
+                "fos_n1sn_yr6x_smap_swapgs_nested_nmi_and_second_watchdog_after_abandonment",
+                "section_36_7_boot_to_userspace_contract_simulation_both_isas",
+                "fos_1kc_masked_tsc_deadline_lapic_calibration_and_monotonic_clock",
+                "fos_dan_masked_already_due_exact_one_wake_wheel_and_irq_cx",
+            ],
+        },
+    ),
+    "depotd": dict(
+        root="services/depotd",
+        targets={
+            "src/lib.rs": ("lib", "depotd", None),
+            "src/main.rs": ("bin", "depotd", None),
+            "tests/sta05.rs": ("test", "sta05", "sta05"),
+            "tests/sta05_e2e.rs": ("test", "sta05_e2e", "sta05_e2e"),
+        },
+        cases={
+            "sta05": [
+                "fos_fxx_tampered_payload_fails_seal_and_leaves_manifest_unreachable",
+                "fos_ls4_cancelled_install_reclaims_orphan_preserving_rooted_neighbor",
+                "fos_o51_restart_fences_sweep_and_reopen_pins_preserves_live_kernel_mapping",
+                "fos_s6s_crash_on_both_sides_of_provisional_pin_transfer",
+                "fos_uuz_paused_mark_dedup_recreate_and_restart_block_stale_sweep",
+                "sta05_fresh_eyes_hardening_reopen_monotonic_gen_pub_seq_and_input_validation",
+            ],
+            "sta05_e2e": ["sta05_g1_integrated_e2e_simulated_and_hosted"],
+        },
+    ),
 }
 PYTHON_SUITES = {
     "runner-controls": ("scripts/test_landing_gate.py", "Landing", 64),
