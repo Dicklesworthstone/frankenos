@@ -1,0 +1,204 @@
+//! `STO.14 G2` (`fos-50rjk`: `fos-isds`, `fos-ynad`, `fos-ae5k`)
+//! Path leases with fencing (`FOS-INV-18`).
+#![forbid(unsafe_code)]
+
+use ffsd::device::{ByteDevice, SimByteDevice};
+use ffsd::ext4::{FfsdServer, recover_ext4_image};
+use ffsd::lease_fence::{LeaseError, LeaseState, PathLeaseFencer};
+use std::env;
+use std::path::PathBuf;
+use std::process::Command;
+
+#[test]
+fn fos_isds_bind_alias_ancestor_rename_hardlink_and_frozen_base_fenced() {
+    let mut fencer = PathLeaseFencer::new(1, 5);
+    fencer.add_bind_alias("mnt/alias", "repo/workspace/src").unwrap();
+    fencer.register_inode_path("repo/workspace/src/net/core.rs", 99).unwrap();
+    fencer.register_inode_path("other/hardlink_core.rs", 99).unwrap();
+
+    let g1 = fencer
+        .acquire_lease("sess-a", "req-1", 10, 100, "repo/workspace/src/net/**", 100)
+        .unwrap();
+    assert!(g1.live_binding);
+
+    // 1. Rename an ancestor through a bind alias during active glob lease -> REFUSED with conflicting fence!
+    assert_eq!(
+        fencer.check_rename_authorized(None, 20, 200, "mnt/alias", "repo/stolen"),
+        Err(LeaseError::AncestorRenameFenced {
+            canonical_target: "repo/workspace/src".into(),
+            fence_token: g1.token,
+            glob: "repo/workspace/src/net/**".into(),
+        })
+    );
+    // 2. Rename directly on an ancestor directory above the glob -> REFUSED!
+    assert!(matches!(
+        fencer.check_rename_authorized(None, 20, 200, "repo/workspace", "repo/other"),
+        Err(LeaseError::AncestorRenameFenced { fence_token, .. }) if fence_token == g1.token
+    ));
+    // 3. `fos lease why` via bind alias identifies conflicting fence without leaking foreign principal text!
+    let why = fencer.lease_why("mnt/alias/net/core.rs").unwrap();
+    assert!(why.fenced);
+    assert_eq!(why.fence_token, Some(g1.token));
+
+    // 4. Write via hard-link alias outside the leased glob -> REFUSED by object authority!
+    assert!(matches!(
+        fencer.check_write_authorized(None, 20, 200, "other/hardlink_core.rs"),
+        Err(LeaseError::NonHolderWriteRefused { fence_token, .. }) if fence_token == g1.token
+    ));
+
+    // 5. Non-holder thread sharing the SAME address space / region -> REFUSED!
+    assert!(matches!(
+        fencer.check_write_authorized(Some(g1.token), 10, 101, "repo/workspace/src/net/core.rs"),
+        Err(LeaseError::NonHolderWriteRefused { .. })
+    ));
+    // Authorized holder thread succeeds!
+    assert_eq!(
+        fencer
+            .check_write_authorized(Some(g1.token), 10, 100, "mnt/alias/net/core.rs")
+            .unwrap(),
+        "repo/workspace/src/net/core.rs"
+    );
+
+    // 6. Cross-boundary hard link & subtree rename refused!
+    assert!(matches!(
+        fencer.check_hard_link_authorized(Some(g1.token), 10, 100, "repo/workspace/src/net/core.rs", "outside/escape.rs"),
+        Err(LeaseError::CrossBoundaryHardLinkFenced { .. })
+    ));
+    assert!(matches!(
+        fencer.check_rename_authorized(Some(g1.token), 10, 100, "repo/workspace/src/net/core.rs", "outside/moved.rs"),
+        Err(LeaseError::SubtreeRenameFenced { .. })
+    ));
+
+    // 7. Frozen base tree internal lease blocks external mutation & external release!
+    let base_tok = fencer.acquire_internal_base_lease("base/v1").unwrap();
+    assert!(matches!(
+        fencer.check_write_authorized(None, 20, 200, "base/v1/lib/std.rs"),
+        Err(LeaseError::FrozenBaseImmutable { fence_token, .. }) if fence_token == base_tok
+    ));
+    assert_eq!(
+        fencer.release_lease(base_tok),
+        Err(LeaseError::InternalBaseLeaseProtected)
+    );
+}
+
+#[test]
+fn fos_ynad_delayed_mapped_write_survives_expiry_and_blocks_successor_until_sync() {
+    let mut fencer = PathLeaseFencer::new(1, 7);
+    let mut srv = FfsdServer::format_and_mount(SimByteDevice::new("ynad-sim"), 7, 4).unwrap();
+    srv.open_activation("lease-drain");
+
+    let g1 = fencer
+        .acquire_lease("sess-holder", "k-1", 11, 110, "src/**", 25)
+        .unwrap();
+
+    // Holder issues an accepted mapped write BEFORE expiry.
+    let wid = fencer
+        .accept_mapped_write(g1.token, 11, 110, "src/lib.rs", b"ACCEPTED-BEFORE-EXPIRY")
+        .unwrap();
+    assert_eq!(wid, 1);
+
+    // Lease expires while the accepted mapped write is still delayed in volatile page cache!
+    let expired = fencer.advance_clock(30);
+    assert_eq!(expired, vec![g1.token]);
+    assert_eq!(fencer.lease(g1.token).unwrap().state, LeaseState::Draining);
+
+    // Post-expiry holder cannot accept NEW writes!
+    assert!(matches!(
+        fencer.accept_mapped_write(g1.token, 11, 110, "src/lib.rs", b"LATE-WRITE"),
+        Err(LeaseError::StaleLeaseFence { .. })
+    ));
+
+    // Successor acquisition MUST be withheld until delayed write-back finishes draining & syncing!
+    assert_eq!(
+        fencer.acquire_lease("sess-succ", "k-2", 22, 220, "src/**", 25),
+        Err(LeaseError::SuccessorBlockedPendingDrain {
+            prior_token: g1.token,
+            pending_writes: 1,
+        })
+    );
+
+    // Drain & sync durably to Ext4JournalVolume -> preserves exact accepted bytes and unblocks successor!
+    let flushed = fencer.drain_and_sync_to_volume(g1.token, &mut srv, 7).unwrap();
+    assert_eq!(flushed, 1);
+    assert_eq!(fencer.lease(g1.token).unwrap().state, LeaseState::Expired);
+    let recovered = recover_ext4_image(&srv.device().snapshot_durable_bytes().unwrap()).unwrap();
+    assert_eq!(
+        recovered.files.get("src/lib.rs").map(Vec::as_slice),
+        Some(b"ACCEPTED-BEFORE-EXPIRY".as_slice())
+    );
+
+    // Now successor lease admission succeeds cleanly!
+    let g2 = fencer
+        .acquire_lease("sess-succ", "k-2", 22, 220, "src/**", 25)
+        .unwrap();
+    assert!(g2.live_binding);
+    assert!(g2.token.seq > g1.token.seq);
+}
+
+#[test]
+fn fos_ae5k_region_close_reboot_token_fence_lost_cli_retry_and_e2e_harness() {
+    let mut fencer = PathLeaseFencer::new(1, 3);
+    let g1 = fencer
+        .acquire_lease("cli-sess", "idem-42", 50, 500, "pkg/**", 10)
+        .unwrap();
+    assert!(!g1.replayed_receipt);
+
+    // Advance past expiry (no dirty writes) -> transitions immediately to Expired.
+    fencer.advance_clock(20);
+    // Lost-CLI retry with the same idempotency key returns historical receipt + live_binding=false (NEVER reacquires!).
+    let replay = fencer
+        .acquire_lease("cli-sess", "idem-42", 50, 500, "pkg/**", 10)
+        .unwrap();
+    assert!(replay.replayed_receipt);
+    assert!(replay.historical_granted);
+    assert!(!replay.live_binding);
+    assert_eq!(replay.current_state, LeaseState::Expired);
+
+    // Holder-region close releases leases and advances tokens strictly ONCE!
+    let g2 = fencer
+        .acquire_lease("cli-sess-2", "idem-43", 60, 600, "pkg/**", 50)
+        .unwrap();
+    let adv0 = fencer.fenced_token_advances();
+    assert_eq!(fencer.close_holder_region(60), 1);
+    assert_eq!(fencer.fenced_token_advances(), adv0 + 1);
+    assert_eq!(fencer.close_holder_region(60), 0);
+    assert_eq!(fencer.fenced_token_advances(), adv0 + 1);
+    assert_eq!(fencer.lease(g2.token).unwrap().state, LeaseState::Released);
+
+    // Reboot/remount bumps boot_epoch & resets seq=1 -> pre-reboot numeric seq=1 token MUST be fenced!
+    let g_before_reboot = fencer
+        .acquire_lease("cli-sess-3", "idem-44", 70, 700, "app/**", 50)
+        .unwrap();
+    fencer.simulate_reboot_remount();
+    assert!(matches!(
+        fencer.check_write_authorized(Some(g_before_reboot.token), 70, 700, "app/main.rs"),
+        Err(LeaseError::StaleLeaseFence { .. })
+    ));
+
+    // Execute two-attempt Python E2E harness over real compiled `ffsd` binary!
+    let bin = env::var("FOS_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_ffsd").to_string());
+    let repo_root = env::var("FOS_REPO_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .and_then(|p| p.parent())
+                .and_then(|p| p.parent())
+                .expect("repo root")
+                .to_path_buf()
+        });
+    let out = Command::new("python3")
+        .arg("-IB")
+        .arg(repo_root.join("scripts/test_sto14_e2e.py"))
+        .arg("--bin")
+        .arg(&bin)
+        .current_dir(&repo_root)
+        .output()
+        .expect("invoke test_sto14_e2e.py");
+    assert!(
+        out.status.success(),
+        "test_sto14_e2e.py failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

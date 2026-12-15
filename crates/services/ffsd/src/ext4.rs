@@ -1,0 +1,704 @@
+//! `STO.05 G1` (`fos-7tr81`): ext4 4 KiB block volume, BLAKE3-authenticated full-data
+//! journal, independent offline recovery, `UCR-37` private prepare/publish/abort staging,
+//! per-client mount activation accounting, dirty-page write-back ticket settlement,
+//! pre-cutoff `fsync` error propagation, and zero-allocation dirty-RAM drain.
+
+use crate::device::{
+    BLOCK_SIZE, BlockRegion, ByteDevice, FfsdError, ReservedDrainPool, SimByteDevice,
+};
+use depotd::blake3_hex;
+use std::collections::BTreeMap;
+
+pub const EXT4_SUPER_MAGIC: u16 = 0xEF53;
+pub const EXT4_MAGIC_OFFSET: usize = 1024 + 56;
+pub const JOURNAL_START_LBA: u64 = 1;
+pub const JOURNAL_SLOTS: usize = 32;
+pub const HOME_NS_LBA: u64 = 33;
+pub const HOME_DATA_START_LBA: u64 = 34;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JournalOp {
+    CreateWrite {
+        name: String,
+        content: Vec<u8>,
+        synced: bool,
+    },
+    Rename {
+        old_name: String,
+        new_name: String,
+    },
+    Unlink {
+        name: String,
+    },
+    Truncate {
+        name: String,
+        new_len: usize,
+    },
+}
+
+impl JournalOp {
+    fn encode(&self) -> String {
+        match self {
+            Self::CreateWrite {
+                name,
+                content,
+                synced,
+            } => format!(
+                "CW\t{name}\t{}\t{}",
+                if *synced { "1" } else { "0" },
+                hex_encode(content)
+            ),
+            Self::Rename { old_name, new_name } => format!("RN\t{old_name}\t{new_name}"),
+            Self::Unlink { name } => format!("UL\t{name}"),
+            Self::Truncate { name, new_len } => format!("TR\t{name}\t{new_len}"),
+        }
+    }
+
+    fn decode(line: &str) -> Result<Self, FfsdError> {
+        let parts: Vec<&str> = line.split('\t').collect();
+        match parts.first().copied() {
+            Some("CW") if parts.len() == 4 => Ok(Self::CreateWrite {
+                name: parts[1].to_string(),
+                synced: parts[2] == "1",
+                content: hex_decode(parts[3])?,
+            }),
+            Some("RN") if parts.len() == 3 => Ok(Self::Rename {
+                old_name: parts[1].to_string(),
+                new_name: parts[2].to_string(),
+            }),
+            Some("UL") if parts.len() == 2 => Ok(Self::Unlink {
+                name: parts[1].to_string(),
+            }),
+            Some("TR") if parts.len() == 3 => {
+                let new_len = parts[2]
+                    .parse::<usize>()
+                    .map_err(|_| FfsdError::CorruptJournal("bad truncate len".into()))?;
+                Ok(Self::Truncate {
+                    name: parts[1].to_string(),
+                    new_len,
+                })
+            }
+            _ => Err(FfsdError::CorruptJournal(format!("unknown op `{line}`"))),
+        }
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+fn hex_decode(s: &str) -> Result<Vec<u8>, FfsdError> {
+    if !s.len().is_multiple_of(2) {
+        return Err(FfsdError::CorruptJournal("odd hex length".into()));
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let pair = std::str::from_utf8(&b[i..i + 2])
+            .map_err(|_| FfsdError::CorruptJournal("non-utf8 hex".into()))?;
+        let val = u8::from_str_radix(pair, 16)
+            .map_err(|_| FfsdError::CorruptJournal("invalid hex byte".into()))?;
+        out.push(val);
+        i += 2;
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecoveredState {
+    pub superblock_magic_valid: bool,
+    pub mount_gen: u64,
+    pub watermark_lsn: u64,
+    pub committed_ops: Vec<(u64, String, JournalOp)>,
+    pub files: BTreeMap<String, Vec<u8>>,
+    pub namespace_digest: String,
+}
+
+impl RecoveredState {
+    pub fn apply_op(files: &mut BTreeMap<String, Vec<u8>>, op: &JournalOp) {
+        match op {
+            JournalOp::CreateWrite { name, content, .. } => {
+                files.insert(name.clone(), content.clone());
+            }
+            JournalOp::Rename { old_name, new_name } => {
+                if let Some(data) = files.remove(old_name) {
+                    files.insert(new_name.clone(), data);
+                }
+            }
+            JournalOp::Unlink { name } => {
+                files.remove(name);
+            }
+            JournalOp::Truncate { name, new_len } => {
+                if let Some(data) = files.get_mut(name) {
+                    data.resize(*new_len, 0);
+                }
+            }
+        }
+    }
+
+    pub fn compute_namespace_digest(files: &BTreeMap<String, Vec<u8>>) -> String {
+        let mut buf = String::new();
+        for (name, bytes) in files {
+            buf.push_str(name);
+            buf.push('=');
+            buf.push_str(&blake3_hex(bytes));
+            buf.push('\n');
+        }
+        blake3_hex(buf.as_bytes())
+    }
+}
+
+/// Format block 0 with a real 4 KiB ext4 superblock magic (`0xEF53` at byte `1024+56`)
+/// and mount generation header, synced durably to `dev`.
+pub fn format_ext4_root<D: ByteDevice>(dev: &mut D, mount_gen: u64) -> Result<(), FfsdError> {
+    let mut sb = [0u8; BLOCK_SIZE];
+    sb[0..8].copy_from_slice(b"FRNKEXT4");
+    sb[8..16].copy_from_slice(&mount_gen.to_le_bytes());
+    sb[16..20].copy_from_slice(&(BLOCK_SIZE as u32).to_le_bytes());
+    sb[EXT4_MAGIC_OFFSET..EXT4_MAGIC_OFFSET + 2].copy_from_slice(&EXT4_SUPER_MAGIC.to_le_bytes());
+    let mac = blake3_hex(&sb[..2048]);
+    sb[2048..2048 + mac.len()].copy_from_slice(mac.as_bytes());
+    dev.write_block(0, BlockRegion::Superblock, &sb)?;
+    dev.sync()?;
+    Ok(())
+}
+
+const COMMIT_TRAILER_OFFSET: usize = BLOCK_SIZE - 80;
+
+fn encode_journal_block(lsn: u64, op_id: &str, op: &JournalOp, committed: bool) -> [u8; BLOCK_SIZE] {
+    let mut blk = [0u8; BLOCK_SIZE];
+    let body = format!("JREC\t{lsn}\t{op_id}\t{}", op.encode());
+    let body_hash = blake3_hex(body.as_bytes());
+    let commit_tag = if committed {
+        blake3_hex(format!("COMMIT\t{lsn}\t{body_hash}").as_bytes())
+    } else {
+        "PENDING".to_string()
+    };
+    let head = format!("{body}\n{body_hash}\n");
+    let raw = head.as_bytes();
+    let len = raw.len().min(COMMIT_TRAILER_OFFSET - 4);
+    blk[0..4].copy_from_slice(&(len as u32).to_le_bytes());
+    blk[4..4 + len].copy_from_slice(&raw[..len]);
+    // Place commit trailer at the END of the 4 KiB block so any torn 512-byte sector write fails auth!
+    let tag_bytes = commit_tag.as_bytes();
+    let tlen = tag_bytes.len().min(BLOCK_SIZE - COMMIT_TRAILER_OFFSET);
+    blk[COMMIT_TRAILER_OFFSET..COMMIT_TRAILER_OFFSET + tlen].copy_from_slice(&tag_bytes[..tlen]);
+    blk
+}
+
+fn decode_journal_block(blk: &[u8; BLOCK_SIZE]) -> Option<(u64, String, JournalOp, bool)> {
+    let len = u32::from_le_bytes([blk[0], blk[1], blk[2], blk[3]]) as usize;
+    if len == 0 || len > COMMIT_TRAILER_OFFSET - 4 {
+        return None;
+    }
+    let text = std::str::from_utf8(&blk[4..4 + len]).ok()?;
+    let mut lines = text.lines();
+    let body = lines.next()?;
+    let body_hash = lines.next()?;
+    if blake3_hex(body.as_bytes()) != body_hash {
+        return None;
+    }
+    let rest = body.strip_prefix("JREC\t")?;
+    let (lsn_s, rest2) = rest.split_once('\t')?;
+    let (op_id, op_enc) = rest2.split_once('\t')?;
+    let lsn = lsn_s.parse::<u64>().ok()?;
+    let op = JournalOp::decode(op_enc).ok()?;
+    let expected_commit = blake3_hex(format!("COMMIT\t{lsn}\t{body_hash}").as_bytes());
+    let tlen = expected_commit.len();
+    let trailer = std::str::from_utf8(&blk[COMMIT_TRAILER_OFFSET..COMMIT_TRAILER_OFFSET + tlen]).ok()?;
+    let committed = trailer == expected_commit;
+    Some((lsn, op_id.to_string(), op, committed))
+}
+
+/// Independent pure-Rust offline ext4 structural & journal prefix recovery oracle
+/// (`fos-ea7s`, `fos-mhng`, `STO.10` `FOS-INV-17`).
+pub fn recover_ext4_image(image_bytes: &[u8]) -> Result<RecoveredState, FfsdError> {
+    if image_bytes.len() < BLOCK_SIZE * (JOURNAL_START_LBA as usize + JOURNAL_SLOTS) {
+        return Err(FfsdError::CorruptSuperblock("truncated ext4 image".into()));
+    }
+    let sb = &image_bytes[0..BLOCK_SIZE];
+    if &sb[0..8] != b"FRNKEXT4" {
+        return Err(FfsdError::CorruptSuperblock("missing FRNKEXT4 header".into()));
+    }
+    let magic = u16::from_le_bytes([sb[EXT4_MAGIC_OFFSET], sb[EXT4_MAGIC_OFFSET + 1]]);
+    if magic != EXT4_SUPER_MAGIC {
+        return Err(FfsdError::CorruptSuperblock(format!(
+            "invalid ext4 magic 0x{magic:04x}"
+        )));
+    }
+    let expected_mac = blake3_hex(&sb[..2048]);
+    let stored_mac = std::str::from_utf8(&sb[2048..2048 + expected_mac.len()])
+        .map_err(|_| FfsdError::CorruptSuperblock("corrupt superblock mac".into()))?;
+    if stored_mac != expected_mac {
+        return Err(FfsdError::CorruptSuperblock("superblock MAC mismatch".into()));
+    }
+    let mount_gen = u64::from_le_bytes(
+        sb[8..16]
+            .try_into()
+            .map_err(|_| FfsdError::CorruptSuperblock("bad mount_gen".into()))?,
+    );
+
+    // Scan journal slots strictly in contiguous committed LSN order 1, 2, 3, ... (`FOS-INV-50`!).
+    let mut by_lsn: BTreeMap<u64, (String, JournalOp)> = BTreeMap::new();
+    for slot in 0..JOURNAL_SLOTS {
+        let lba = JOURNAL_START_LBA as usize + slot;
+        let start = lba * BLOCK_SIZE;
+        let mut blk = [0u8; BLOCK_SIZE];
+        blk.copy_from_slice(&image_bytes[start..start + BLOCK_SIZE]);
+        if let Some((lsn, op_id, op, committed)) = decode_journal_block(&blk)
+            && committed
+        {
+            by_lsn.insert(lsn, (op_id, op));
+        }
+    }
+
+    let mut files = BTreeMap::new();
+    let mut committed_ops = Vec::new();
+    let mut watermark_lsn = 0u64;
+    let mut expected_lsn = 1u64;
+    while let Some((op_id, op)) = by_lsn.remove(&expected_lsn) {
+        RecoveredState::apply_op(&mut files, &op);
+        committed_ops.push((expected_lsn, op_id, op));
+        watermark_lsn = expected_lsn;
+        expected_lsn += 1;
+    }
+
+    let namespace_digest = RecoveredState::compute_namespace_digest(&files);
+    Ok(RecoveredState {
+        superblock_magic_valid: true,
+        mount_gen,
+        watermark_lsn,
+        committed_ops,
+        files,
+        namespace_digest,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MountActivation {
+    pub client_id: String,
+    pub mount_gen: u64,
+    pub cancelled: bool,
+    pub poll_count: u64,
+    pub charged_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecisionSlot {
+    Pending,
+    Published,
+    Aborted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrivateStagingTx {
+    pub op_id: String,
+    pub client_id: String,
+    pub mount_gen: u64,
+    pub op: JournalOp,
+    pub reserved_slots: usize,
+    pub decision: DecisionSlot,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirtyPage {
+    pub file_name: String,
+    pub page_idx: u64,
+    pub lba: u64,
+    pub version: u64,
+    pub bytes: Vec<u8>,
+    pub dirty: bool,
+    pub in_flight_version: Option<u64>,
+    pub failed_pre_cutoff_version: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WritebackTicket {
+    pub ticket_id: u64,
+    pub file_name: String,
+    pub page_idx: u64,
+    pub lba: u64,
+    pub covered_version: u64,
+    pub settled: bool,
+}
+
+/// Isolated `ffsd` mount server implementing all `STO.05` G1 work units.
+pub struct FfsdServer<D: ByteDevice> {
+    dev: D,
+    mount_gen: u64,
+    next_lsn: u64,
+    durable_lsn: u64,
+    files: BTreeMap<String, Vec<u8>>,
+    activations: BTreeMap<String, MountActivation>,
+    staged: BTreeMap<String, PrivateStagingTx>,
+    staged_reservations: usize,
+    pages: BTreeMap<(String, u64), DirtyPage>,
+    tickets: BTreeMap<u64, WritebackTicket>,
+    next_ticket_id: u64,
+    drain_pool: ReservedDrainPool,
+    uncovered_errors: Vec<(u64, u64)>,
+}
+
+impl<D: ByteDevice> FfsdServer<D> {
+    pub fn format_and_mount(mut dev: D, mount_gen: u64, drain_slots: usize) -> Result<Self, FfsdError> {
+        format_ext4_root(&mut dev, mount_gen)?;
+        Ok(Self {
+            dev,
+            mount_gen,
+            next_lsn: 1,
+            durable_lsn: 0,
+            files: BTreeMap::new(),
+            activations: BTreeMap::new(),
+            staged: BTreeMap::new(),
+            staged_reservations: 0,
+            pages: BTreeMap::new(),
+            tickets: BTreeMap::new(),
+            next_ticket_id: 1,
+            drain_pool: ReservedDrainPool::preallocate(drain_slots),
+            uncovered_errors: Vec::new(),
+        })
+    }
+
+    pub fn remount_from_device(dev: D, drain_slots: usize) -> Result<Self, FfsdError> {
+        let image = dev.snapshot_durable_bytes()?;
+        let recovered = recover_ext4_image(&image)?;
+        Ok(Self {
+            dev,
+            mount_gen: recovered.mount_gen,
+            next_lsn: recovered.watermark_lsn + 1,
+            durable_lsn: recovered.watermark_lsn,
+            files: recovered.files,
+            activations: BTreeMap::new(),
+            staged: BTreeMap::new(),
+            staged_reservations: 0,
+            pages: BTreeMap::new(),
+            tickets: BTreeMap::new(),
+            next_ticket_id: 1,
+            drain_pool: ReservedDrainPool::preallocate(drain_slots),
+            uncovered_errors: Vec::new(),
+        })
+    }
+
+    pub fn device(&self) -> &D {
+        &self.dev
+    }
+
+    pub fn device_mut(&mut self) -> &mut D {
+        &mut self.dev
+    }
+
+    pub fn durable_lsn(&self) -> u64 {
+        self.durable_lsn
+    }
+
+    pub fn files(&self) -> &BTreeMap<String, Vec<u8>> {
+        &self.files
+    }
+
+    pub fn staged_reservations(&self) -> usize {
+        self.staged_reservations
+    }
+
+    pub fn open_activation(&mut self, client_id: &str) -> MountActivation {
+        let act = MountActivation {
+            client_id: client_id.to_string(),
+            mount_gen: self.mount_gen,
+            cancelled: false,
+            poll_count: 0,
+            charged_bytes: 0,
+        };
+        self.activations.insert(client_id.to_string(), act.clone());
+        act
+    }
+
+    pub fn cancel_activation(&mut self, client_id: &str) {
+        if let Some(act) = self.activations.get_mut(client_id) {
+            act.cancelled = true;
+        }
+    }
+
+    pub fn activation(&self, client_id: &str) -> Option<&MountActivation> {
+        self.activations.get(client_id)
+    }
+
+    /// `fos-by1f`: Attribute each poll and downstream byte charge strictly to `client_id`.
+    pub fn poll_activation(&mut self, client_id: &str, bytes_delta: u64) -> Result<(), FfsdError> {
+        let act = self
+            .activations
+            .get_mut(client_id)
+            .ok_or_else(|| FfsdError::ActivationCancelled(client_id.to_string()))?;
+        if act.cancelled {
+            return Err(FfsdError::ActivationCancelled(client_id.to_string()));
+        }
+        act.poll_count += 1;
+        act.charged_bytes = act.charged_bytes.saturating_add(bytes_delta);
+        Ok(())
+    }
+
+    /// `UCR-37` (`fos-x7yw`, `FOS-INV-50`): Prepare a private mutation without altering visible namespace.
+    pub fn prepare_private(
+        &mut self,
+        client_id: &str,
+        mount_gen: u64,
+        op_id: &str,
+        op: JournalOp,
+    ) -> Result<(), FfsdError> {
+        if mount_gen != self.mount_gen {
+            return Err(FfsdError::StaleMountGeneration {
+                expected: self.mount_gen,
+                observed: mount_gen,
+            });
+        }
+        if self.staged.contains_key(op_id) {
+            return Err(FfsdError::TxAlreadyPublished(op_id.to_string()));
+        }
+        self.poll_activation(client_id, 64)?;
+        let tx = PrivateStagingTx {
+            op_id: op_id.to_string(),
+            client_id: client_id.to_string(),
+            mount_gen,
+            op,
+            reserved_slots: 1,
+            decision: DecisionSlot::Pending,
+        };
+        self.staged.insert(op_id.to_string(), tx);
+        self.staged_reservations += 1;
+        Ok(())
+    }
+
+    /// `fos-x7yw`: Abort a privately prepared mutation, releasing all staged reservations
+    /// and leaving visible namespace completely untouched even if the preparer later resumes!
+    pub fn abort_private(&mut self, op_id: &str) -> Result<(), FfsdError> {
+        let tx = self
+            .staged
+            .get_mut(op_id)
+            .ok_or_else(|| FfsdError::TxNotFound(op_id.to_string()))?;
+        if tx.decision == DecisionSlot::Published {
+            return Err(FfsdError::TxAlreadyPublished(op_id.to_string()));
+        }
+        if tx.decision == DecisionSlot::Pending {
+            tx.decision = DecisionSlot::Aborted;
+            self.staged_reservations = self.staged_reservations.saturating_sub(tx.reserved_slots);
+            tx.reserved_slots = 0;
+        }
+        Ok(())
+    }
+
+    /// Publish a prepared `UCR-37` transaction into the full-data ext4 journal and home sector!
+    /// Rejects stale mount generations, cancelled activations, or aborted slots (`FOS-INV-50`).
+    pub fn publish_private(&mut self, op_id: &str, sync_immediately: bool) -> Result<u64, FfsdError> {
+        let tx = self
+            .staged
+            .get(op_id)
+            .cloned()
+            .ok_or_else(|| FfsdError::TxNotFound(op_id.to_string()))?;
+        if tx.mount_gen != self.mount_gen {
+            return Err(FfsdError::StaleMountGeneration {
+                expected: self.mount_gen,
+                observed: tx.mount_gen,
+            });
+        }
+        match tx.decision {
+            DecisionSlot::Aborted => return Err(FfsdError::TxAborted(op_id.to_string())),
+            DecisionSlot::Published => {
+                return Err(FfsdError::TxAlreadyPublished(op_id.to_string()));
+            }
+            DecisionSlot::Pending => {}
+        }
+        self.poll_activation(&tx.client_id, BLOCK_SIZE as u64)?;
+
+        let lsn = self.next_lsn;
+        if lsn > JOURNAL_SLOTS as u64 {
+            return Err(FfsdError::CorruptJournal(
+                "journal ring full; checkpoint required before further publication".into(),
+            ));
+        }
+        let slot_lba = JOURNAL_START_LBA + (lsn - 1);
+
+        // Step 1: Write uncommitted journal data block (full-data mode).
+        let pending_blk = encode_journal_block(lsn, &tx.op_id, &tx.op, false);
+        self.dev
+            .write_block(slot_lba, BlockRegion::JournalData, &pending_blk)?;
+
+        // Step 2: Write authenticated journal commit marker block.
+        let commit_blk = encode_journal_block(lsn, &tx.op_id, &tx.op, true);
+        self.dev
+            .write_block(slot_lba, BlockRegion::JournalCommitMarker, &commit_blk)?;
+
+        // Step 3: Flush journal commit barrier BEFORE updating home sector!
+        if sync_immediately {
+            self.dev.sync()?;
+            self.durable_lsn = lsn;
+        }
+
+        // Settle transaction state & live namespace right after commit barrier so a subsequent
+        // home-sector write error never leaves a durably committed transaction stuck Pending.
+        if let Some(tm) = self.staged.get_mut(op_id) {
+            tm.decision = DecisionSlot::Published;
+            self.staged_reservations = self.staged_reservations.saturating_sub(tm.reserved_slots);
+            tm.reserved_slots = 0;
+        }
+        self.next_lsn += 1;
+        RecoveredState::apply_op(&mut self.files, &tx.op);
+
+        // Step 4: Write home-sector snapshot block.
+        let ns_digest = RecoveredState::compute_namespace_digest(&self.files);
+        let mut home_blk = [0u8; BLOCK_SIZE];
+        let home_wire = format!("HOME\t{lsn}\t{ns_digest}\n");
+        let hbytes = home_wire.as_bytes();
+        home_blk[..hbytes.len().min(BLOCK_SIZE)].copy_from_slice(&hbytes[..hbytes.len().min(BLOCK_SIZE)]);
+        self.dev
+            .write_block(HOME_NS_LBA, BlockRegion::HomeSector, &home_blk)?;
+        if sync_immediately {
+            self.dev.sync()?;
+        }
+        Ok(lsn)
+    }
+
+    /// `fos-cn1w` / `fos-h3x2`: Dirty a page (bumping monotonic version).
+    pub fn dirty_page(&mut self, file_name: &str, page_idx: u64, bytes: &[u8]) -> u64 {
+        let lba = HOME_DATA_START_LBA + (page_idx % 80);
+        let key = (file_name.to_string(), page_idx);
+        let entry = self.pages.entry(key).or_insert_with(|| DirtyPage {
+            file_name: file_name.to_string(),
+            page_idx,
+            lba,
+            version: 0,
+            bytes: Vec::new(),
+            dirty: false,
+            in_flight_version: None,
+            failed_pre_cutoff_version: None,
+        });
+        entry.version += 1;
+        entry.bytes = bytes.to_vec();
+        entry.dirty = true;
+        entry.version
+    }
+
+    /// Start writeback for a dirty page and issue a version-bound `WritebackTicket` (`fos-cn1w`).
+    pub fn submit_page_writeback(&mut self, file_name: &str, page_idx: u64) -> Result<WritebackTicket, FfsdError> {
+        let key = (file_name.to_string(), page_idx);
+        let page = self
+            .pages
+            .get_mut(&key)
+            .ok_or(FfsdError::OutOfBounds(page_idx))?;
+        let ver = page.version;
+        let lba = page.lba;
+        let mut blk = [0u8; BLOCK_SIZE];
+        let n = page.bytes.len().min(BLOCK_SIZE);
+        blk[..n].copy_from_slice(&page.bytes[..n]);
+        match self.dev.write_block(lba, BlockRegion::HomeSector, &blk) {
+            Ok(()) => {
+                page.in_flight_version = Some(ver);
+                let tid = self.next_ticket_id;
+                self.next_ticket_id += 1;
+                let ticket = WritebackTicket {
+                    ticket_id: tid,
+                    file_name: file_name.to_string(),
+                    page_idx,
+                    lba,
+                    covered_version: ver,
+                    settled: false,
+                };
+                self.tickets.insert(tid, ticket.clone());
+                Ok(ticket)
+            }
+            Err(FfsdError::InjectedWriteError { lba, .. }) => {
+                // Latch uncovered pre-cutoff write error for `fsync` (`fos-h3x2`)!
+                page.failed_pre_cutoff_version = Some(ver);
+                self.uncovered_errors.push((lba, ver));
+                Err(FfsdError::InjectedWriteError {
+                    lba,
+                    page_version: ver,
+                })
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `fos-cn1w`: Complete an older writeback ticket. Settles ONLY the covered ticket;
+    /// if the page was redirtied to a newer version in the meantime, preserves `dirty == true`!
+    pub fn complete_writeback_ticket(&mut self, ticket_id: u64) -> Result<bool, FfsdError> {
+        let ticket = self
+            .tickets
+            .get_mut(&ticket_id)
+            .ok_or(FfsdError::OutOfBounds(ticket_id))?;
+        ticket.settled = true;
+        let key = (ticket.file_name.clone(), ticket.page_idx);
+        let covered_ver = ticket.covered_version;
+        if let Some(page) = self.pages.get_mut(&key) {
+            if page.in_flight_version == Some(covered_ver) {
+                page.in_flight_version = None;
+            }
+            if page.version == covered_ver {
+                page.dirty = false;
+                return Ok(true); // Page fully clean
+            }
+            // Newer dirty version exists -> MUST keep dirty = true!
+            return Ok(false);
+        }
+        Ok(false)
+    }
+
+    pub fn page(&self, file_name: &str, page_idx: u64) -> Option<&DirtyPage> {
+        self.pages.get(&(file_name.to_string(), page_idx))
+    }
+
+    pub fn ticket(&self, ticket_id: u64) -> Option<&WritebackTicket> {
+        self.tickets.get(&ticket_id)
+    }
+
+    /// `fos-h3x2`: `fsync` flushes the device AND fails closed if ANY pre-cutoff page write
+    /// failed without being recovered, even if later writes succeeded!
+    pub fn fsync_root(&mut self) -> Result<u64, FfsdError> {
+        self.dev.sync()?;
+        if let Some((lba, page_version)) = self.uncovered_errors.first().copied() {
+            return Err(FfsdError::UncoveredWriteError { lba, page_version });
+        }
+        Ok(self.durable_lsn)
+    }
+
+    /// `fos-gknz`: Drain all dirty pages under zero reclaimable RAM strictly through
+    /// `ReservedDrainPool` with ZERO heap allocations and ZERO recursive reclaim!
+    pub fn drain_dirty_zero_alloc(&mut self) -> Result<(usize, u64, u64), FfsdError> {
+        self.drain_pool.begin_drain()?;
+        let mut drained = 0usize;
+        let mut slot_idx = 0usize;
+        let mut outcome: Result<(), FfsdError> = Ok(());
+        for page in self.pages.values_mut() {
+            if !page.dirty {
+                continue;
+            }
+            let buf = self.drain_pool.slot_mut(slot_idx);
+            buf.fill(0);
+            let n = page.bytes.len().min(BLOCK_SIZE);
+            buf[..n].copy_from_slice(&page.bytes[..n]);
+            if let Err(e) = self.dev.write_block(page.lba, BlockRegion::HomeSector, buf) {
+                outcome = Err(e);
+                break;
+            }
+            page.dirty = false;
+            drained += 1;
+            slot_idx += 1;
+        }
+        if outcome.is_ok() {
+            outcome = self.dev.sync();
+        }
+        let (allocs, depth) = self.drain_pool.end_drain();
+        outcome?;
+        Ok((drained, allocs, depth))
+    }
+}
+
+/// Convenience helper for `SimByteDevice` journal crash cut (`fos-ea7s`).
+pub fn cut_and_recover_sim(dev: &SimByteDevice, cut_seq: usize) -> Result<RecoveredState, FfsdError> {
+    let empty = vec![0u8; crate::device::TOTAL_BLOCKS * BLOCK_SIZE];
+    let img = SimByteDevice::materialize_cut(&empty, dev.history(), cut_seq, true, true, true, false)?;
+    recover_ext4_image(&img)
+}
