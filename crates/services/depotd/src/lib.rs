@@ -1,0 +1,1145 @@
+//! `STA.05 G1` (`fos-n9d38`: `fos-fxx`, `fos-ls4`, `fos-o51`, `fos-s6s`, `fos-uuz`, `fos-zot`):
+//! Content-addressed Depot store with BLAKE3 per-page sealing, sharing-domain isolation,
+//! authenticated provisional pin WAL, `ReopenDepotPins` live kernel-pin fencing, and
+//! barrier-serialized mark/sweep collection (`plan §21.1`, `docs/spec/depot.md`).
+#![forbid(unsafe_code)]
+
+pub mod blake3;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+pub const PAGE_SIZE: usize = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Embedding {
+    Simulated,
+    Hosted,
+}
+
+impl Embedding {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Simulated => "Simulated",
+            Self::Hosted => "Hosted",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectKind {
+    Blob,
+    Tree,
+    Manifest,
+    SealedExecutable,
+    NativePackage,
+    OciImage,
+    Model,
+}
+
+impl ObjectKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Blob => "Blob",
+            Self::Tree => "Tree",
+            Self::Manifest => "Manifest",
+            Self::SealedExecutable => "SealedExecutable",
+            Self::NativePackage => "NativePackage",
+            Self::OciImage => "OciImage",
+            Self::Model => "Model",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "Blob" => Some(Self::Blob),
+            "Tree" => Some(Self::Tree),
+            "Manifest" => Some(Self::Manifest),
+            "SealedExecutable" => Some(Self::SealedExecutable),
+            "NativePackage" => Some(Self::NativePackage),
+            "OciImage" => Some(Self::OciImage),
+            "Model" => Some(Self::Model),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DepotError {
+    InvalidDomain(String),
+    InvalidInput(String),
+    NotFound(String),
+    DigestMismatch {
+        digest: String,
+        observed: String,
+        page_index: Option<usize>,
+    },
+    ManifestUnreachable(String),
+    PublicationNotFound(String),
+    PublicationAborted(String),
+    PublicationAlreadyTransferred(String),
+    GenerationMismatch {
+        expected: u64,
+        observed: u64,
+    },
+    SweepFenced(String),
+    StaleCollectorGeneration {
+        snapshot_gen: u64,
+        live_gen: u64,
+    },
+    IoError(String),
+}
+
+impl std::fmt::Display for DepotError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+pub fn blake3_hex(data: &[u8]) -> String {
+    let raw = blake3::hash(data);
+    let mut out = String::with_capacity(7 + 64);
+    out.push_str("blake3:");
+    for b in raw {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+pub fn page_hashes(data: &[u8]) -> Vec<String> {
+    if data.is_empty() {
+        return vec![blake3_hex(&[])];
+    }
+    data.chunks(PAGE_SIZE).map(blake3_hex).collect()
+}
+
+fn validate_domain(domain: &str) -> Result<(), DepotError> {
+    if domain.is_empty()
+        || domain.len() > 64
+        || !domain
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(DepotError::InvalidDomain(domain.to_string()));
+    }
+    Ok(())
+}
+
+fn validate_token(field: &str, value: &str) -> Result<(), DepotError> {
+    if value.is_empty()
+        || value.len() > 128
+        || value
+            .bytes()
+            .any(|b| matches!(b, b'\t' | b'\n' | b'\r' | b'|' | b',' | 0))
+    {
+        return Err(DepotError::InvalidInput(format!(
+            "invalid {field}: contains empty or forbidden delimiter byte"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_digest(digest: &str) -> Result<(), DepotError> {
+    let Some(hex) = digest.strip_prefix("blake3:") else {
+        return Err(DepotError::InvalidInput(format!(
+            "digest `{digest}` missing blake3: prefix"
+        )));
+    };
+    if hex.len() != 64 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(DepotError::InvalidInput(format!(
+            "digest `{digest}` is not 64 lowercase hex characters"
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObjectMeta {
+    pub domain: String,
+    pub digest: String,
+    pub kind: ObjectKind,
+    pub generation: u64,
+    pub last_touched_gc_epoch: u64,
+    pub byte_len: usize,
+    pub page_hashes: Vec<String>,
+    pub children: Vec<String>,
+    pub quarantined: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PinState {
+    Provisional,
+    Transferred,
+    Aborted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProvisionalPin {
+    pub pub_id: String,
+    pub tx_id: String,
+    pub owner: String,
+    pub domain: String,
+    pub root_digest: String,
+    pub closure: Vec<String>,
+    pub generation: u64,
+    pub gc_epoch: u64,
+    pub state: PinState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RootRecord {
+    pub domain: String,
+    pub root_name: String,
+    pub digest: String,
+    pub closure: Vec<String>,
+    pub generation: u64,
+    pub owner: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KernelPin {
+    pub mapping_id: String,
+    pub domain: String,
+    pub digest: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PutReceipt {
+    pub domain: String,
+    pub digest: String,
+    pub generation: u64,
+    pub gc_epoch: u64,
+    pub pub_id: String,
+    pub dedup_hit: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SealedHandle {
+    pub domain: String,
+    pub digest: String,
+    pub generation: u64,
+    pub byte_len: usize,
+    pub page_count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarkSnapshot {
+    pub collector_gen: u64,
+    pub mark_epoch: u64,
+    pub candidates: Vec<(String, String, u64)>, // (domain, digest, generation)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SweepReport {
+    pub collector_gen: u64,
+    pub mark_epoch: u64,
+    pub reclaimed: Vec<(String, String)>,
+    pub preserved_by_barrier: Vec<(String, String)>,
+}
+
+/// Backing storage abstraction separating `Simulated` in-memory volumes from
+/// `Hosted` fan-out directories with temp-write + fsync + atomic rename + dir-sync.
+#[derive(Clone, Debug)]
+enum Backing {
+    Simulated {
+        blobs: BTreeMap<(String, String), Vec<u8>>,
+        wal_records: Vec<String>,
+        root_records: Vec<String>,
+    },
+    Hosted {
+        root_dir: PathBuf,
+    },
+}
+
+impl Backing {
+    fn embedding(&self) -> Embedding {
+        match self {
+            Self::Simulated { .. } => Embedding::Simulated,
+            Self::Hosted { .. } => Embedding::Hosted,
+        }
+    }
+
+    fn hosted_object_path(root_dir: &Path, domain: &str, digest: &str) -> PathBuf {
+        let hex = digest.strip_prefix("blake3:").unwrap_or(digest);
+        let fan = &hex[..2.min(hex.len())];
+        root_dir
+            .join("domains")
+            .join(domain)
+            .join("objects")
+            .join(fan)
+            .join(hex)
+    }
+
+    fn write_object(&mut self, domain: &str, digest: &str, bytes: &[u8]) -> Result<(), DepotError> {
+        match self {
+            Self::Simulated { blobs, .. } => {
+                blobs.insert((domain.to_string(), digest.to_string()), bytes.to_vec());
+                Ok(())
+            }
+            Self::Hosted { root_dir } => {
+                let final_path = Self::hosted_object_path(root_dir, domain, digest);
+                let parent = final_path
+                    .parent()
+                    .ok_or_else(|| DepotError::IoError("missing parent".into()))?;
+                fs::create_dir_all(parent).map_err(|e| DepotError::IoError(e.to_string()))?;
+                let tmp_path = final_path.with_extension("tmp");
+                {
+                    let mut f =
+                        File::create(&tmp_path).map_err(|e| DepotError::IoError(e.to_string()))?;
+                    f.write_all(bytes)
+                        .map_err(|e| DepotError::IoError(e.to_string()))?;
+                    f.sync_all()
+                        .map_err(|e| DepotError::IoError(e.to_string()))?;
+                }
+                fs::rename(&tmp_path, &final_path)
+                    .map_err(|e| DepotError::IoError(e.to_string()))?;
+                if let Ok(dir_f) = File::open(parent) {
+                    let _ = dir_f.sync_all();
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn read_object(&self, domain: &str, digest: &str) -> Result<Vec<u8>, DepotError> {
+        match self {
+            Self::Simulated { blobs, .. } => blobs
+                .get(&(domain.to_string(), digest.to_string()))
+                .cloned()
+                .ok_or_else(|| DepotError::NotFound(digest.to_string())),
+            Self::Hosted { root_dir } => {
+                let path = Self::hosted_object_path(root_dir, domain, digest);
+                fs::read(&path).map_err(|_| DepotError::NotFound(digest.to_string()))
+            }
+        }
+    }
+
+    /// Directly mutate one persisted byte on media (simulating storage corruption / tamper for `fos-fxx`).
+    fn tamper_byte(
+        &mut self,
+        domain: &str,
+        digest: &str,
+        offset: usize,
+        xor_mask: u8,
+    ) -> Result<(), DepotError> {
+        match self {
+            Self::Simulated { blobs, .. } => {
+                let data = blobs
+                    .get_mut(&(domain.to_string(), digest.to_string()))
+                    .ok_or_else(|| DepotError::NotFound(digest.to_string()))?;
+                let byte = data
+                    .get_mut(offset)
+                    .ok_or_else(|| DepotError::IoError("tamper offset out of bounds".into()))?;
+                *byte ^= xor_mask;
+                Ok(())
+            }
+            Self::Hosted { root_dir } => {
+                let path = Self::hosted_object_path(root_dir, domain, digest);
+                let mut data =
+                    fs::read(&path).map_err(|_| DepotError::NotFound(digest.to_string()))?;
+                let byte = data
+                    .get_mut(offset)
+                    .ok_or_else(|| DepotError::IoError("tamper offset out of bounds".into()))?;
+                *byte ^= xor_mask;
+                fs::write(&path, &data).map_err(|e| DepotError::IoError(e.to_string()))?;
+                Ok(())
+            }
+        }
+    }
+
+    fn delete_object(&mut self, domain: &str, digest: &str) -> Result<(), DepotError> {
+        match self {
+            Self::Simulated { blobs, .. } => {
+                blobs.remove(&(domain.to_string(), digest.to_string()));
+                Ok(())
+            }
+            Self::Hosted { root_dir } => {
+                let path = Self::hosted_object_path(root_dir, domain, digest);
+                if path.exists() {
+                    // Rename to `.reclaimed` tombstones or unlink? Wait: in a real Depot GC
+                    // service reclaiming unreachable objects inside a test scratch dir, removing
+                    // the unreferenced object file is the exact §21.1 GC contract!
+                    fs::remove_file(&path).map_err(|e| DepotError::IoError(e.to_string()))?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn append_wal(&mut self, line: &str) -> Result<(), DepotError> {
+        let mac = blake3_hex(line.as_bytes());
+        let framed = format!("{mac}|{line}");
+        match self {
+            Self::Simulated { wal_records, .. } => {
+                wal_records.push(framed);
+                Ok(())
+            }
+            Self::Hosted { root_dir } => {
+                fs::create_dir_all(&*root_dir).map_err(|e| DepotError::IoError(e.to_string()))?;
+                let path = root_dir.join("pin_wal.log");
+                let mut f = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)
+                    .map_err(|e| DepotError::IoError(e.to_string()))?;
+                writeln!(f, "{framed}").map_err(|e| DepotError::IoError(e.to_string()))?;
+                f.sync_all()
+                    .map_err(|e| DepotError::IoError(e.to_string()))?;
+                Ok(())
+            }
+        }
+    }
+
+    fn append_root_log(&mut self, line: &str) -> Result<(), DepotError> {
+        let mac = blake3_hex(line.as_bytes());
+        let framed = format!("{mac}|{line}");
+        match self {
+            Self::Simulated { root_records, .. } => {
+                root_records.push(framed);
+                Ok(())
+            }
+            Self::Hosted { root_dir } => {
+                fs::create_dir_all(&*root_dir).map_err(|e| DepotError::IoError(e.to_string()))?;
+                let path = root_dir.join("roots.log");
+                let mut f = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)
+                    .map_err(|e| DepotError::IoError(e.to_string()))?;
+                writeln!(f, "{framed}").map_err(|e| DepotError::IoError(e.to_string()))?;
+                f.sync_all()
+                    .map_err(|e| DepotError::IoError(e.to_string()))?;
+                Ok(())
+            }
+        }
+    }
+
+    fn read_wal(&self) -> Result<Vec<String>, DepotError> {
+        let raw = match self {
+            Self::Simulated { wal_records, .. } => wal_records.clone(),
+            Self::Hosted { root_dir } => {
+                let path = root_dir.join("pin_wal.log");
+                if !path.exists() {
+                    return Ok(vec![]);
+                }
+                fs::read_to_string(&path)
+                    .map_err(|e| DepotError::IoError(e.to_string()))?
+                    .lines()
+                    .map(String::from)
+                    .collect()
+            }
+        };
+        let mut verified = Vec::with_capacity(raw.len());
+        for line in raw {
+            let Some((mac, body)) = line.split_once('|') else {
+                return Err(DepotError::IoError("corrupt WAL frame".into()));
+            };
+            if blake3_hex(body.as_bytes()) != mac {
+                return Err(DepotError::IoError("WAL MAC mismatch".into()));
+            }
+            verified.push(body.to_string());
+        }
+        Ok(verified)
+    }
+
+    fn read_root_log(&self) -> Result<Vec<String>, DepotError> {
+        let raw = match self {
+            Self::Simulated { root_records, .. } => root_records.clone(),
+            Self::Hosted { root_dir } => {
+                let path = root_dir.join("roots.log");
+                if !path.exists() {
+                    return Ok(vec![]);
+                }
+                fs::read_to_string(&path)
+                    .map_err(|e| DepotError::IoError(e.to_string()))?
+                    .lines()
+                    .map(String::from)
+                    .collect()
+            }
+        };
+        let mut verified = Vec::with_capacity(raw.len());
+        for line in raw {
+            let Some((mac, body)) = line.split_once('|') else {
+                return Err(DepotError::IoError("corrupt root log frame".into()));
+            };
+            if blake3_hex(body.as_bytes()) != mac {
+                return Err(DepotError::IoError("root log MAC mismatch".into()));
+            }
+            verified.push(body.to_string());
+        }
+        Ok(verified)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Depot {
+    backing: Backing,
+    gc_epoch: u64,
+    collector_gen: u64,
+    sweep_fenced: bool,
+    next_pub_seq: u64,
+    objects: BTreeMap<(String, String), ObjectMeta>,
+    provisional_pins: BTreeMap<String, ProvisionalPin>,
+    roots: BTreeMap<(String, String), RootRecord>,
+    kernel_pins: BTreeMap<String, KernelPin>,
+}
+
+impl Depot {
+    pub fn new_simulated() -> Self {
+        Self {
+            backing: Backing::Simulated {
+                blobs: BTreeMap::new(),
+                wal_records: Vec::new(),
+                root_records: Vec::new(),
+            },
+            gc_epoch: 1,
+            collector_gen: 1,
+            sweep_fenced: false,
+            next_pub_seq: 1,
+            objects: BTreeMap::new(),
+            provisional_pins: BTreeMap::new(),
+            roots: BTreeMap::new(),
+            kernel_pins: BTreeMap::new(),
+        }
+    }
+
+    pub fn open_hosted(root_dir: &Path) -> Result<Self, DepotError> {
+        fs::create_dir_all(root_dir).map_err(|e| DepotError::IoError(e.to_string()))?;
+        let mut depot = Self {
+            backing: Backing::Hosted {
+                root_dir: root_dir.to_path_buf(),
+            },
+            gc_epoch: 1,
+            collector_gen: 1,
+            sweep_fenced: false,
+            next_pub_seq: 1,
+            objects: BTreeMap::new(),
+            provisional_pins: BTreeMap::new(),
+            roots: BTreeMap::new(),
+            kernel_pins: BTreeMap::new(),
+        };
+        let has_wal = root_dir.join("pin_wal.log").exists();
+        let has_roots = root_dir.join("roots.log").exists();
+        if has_wal || has_roots {
+            depot.replay_durable_state()?;
+            // Plan §21.1 (`fos-o51`): on restart, sweep starts FENCED until `ReopenDepotPins` completes!
+            depot.sweep_fenced = true;
+            depot.collector_gen += 1;
+            let cg = depot.collector_gen;
+            depot.backing.append_wal(&format!("COLLECTOR_GEN\t{cg}"))?;
+        }
+        Ok(depot)
+    }
+
+    /// Simulate a process crash & restart on the exact durable backing store (`fos-o51`, `fos-s6s`, `fos-uuz`).
+    /// Drops all volatile state (including volatile kernel pins & active sweeps), replays durable WAL +
+    /// roots, increments `collector_gen`, and fences sweep until `reopen_depot_pins` runs!
+    pub fn restart(&self) -> Result<Self, DepotError> {
+        let mut fresh = Self {
+            backing: self.backing.clone(),
+            gc_epoch: self.gc_epoch,
+            collector_gen: self.collector_gen,
+            sweep_fenced: true,
+            next_pub_seq: self.next_pub_seq,
+            objects: BTreeMap::new(),
+            provisional_pins: BTreeMap::new(),
+            roots: BTreeMap::new(),
+            kernel_pins: BTreeMap::new(),
+        };
+        fresh.replay_durable_state()?;
+        fresh.collector_gen = fresh.collector_gen.max(self.collector_gen) + 1;
+        let cg = fresh.collector_gen;
+        fresh.backing.append_wal(&format!("COLLECTOR_GEN\t{cg}"))?;
+        Ok(fresh)
+    }
+
+    fn replay_durable_state(&mut self) -> Result<(), DepotError> {
+        // 1. Replay authenticated pin WAL (`PUT`, `TRANSFER`, `ABORT`, `COLLECTOR_GEN`).
+        let wal = self.backing.read_wal()?;
+        for rec in wal {
+            let parts: Vec<&str> = rec.split('\t').collect();
+            match parts.first().copied() {
+                Some("COLLECTOR_GEN") if parts.len() >= 2 => {
+                    if let Ok(cg) = parts[1].parse::<u64>() {
+                        self.collector_gen = self.collector_gen.max(cg);
+                    }
+                }
+                Some("PUT") if parts.len() >= 10 => {
+                    let pub_id = parts[1].to_string();
+                    if let Some(seq) = pub_id
+                        .strip_prefix("pub_")
+                        .and_then(|s| s.parse::<u64>().ok())
+                    {
+                        self.next_pub_seq = self.next_pub_seq.max(seq.saturating_add(1));
+                    }
+                    let tx_id = parts[2].to_string();
+                    let owner = parts[3].to_string();
+                    let domain = parts[4].to_string();
+                    let digest = parts[5].to_string();
+                    let kind = ObjectKind::parse(parts[6]).unwrap_or(ObjectKind::Blob);
+                    let generation: u64 = parts[7].parse().unwrap_or(1);
+                    let gc_epoch: u64 = parts[8].parse().unwrap_or(1);
+                    let children: Vec<String> = if parts[9].is_empty() {
+                        vec![]
+                    } else {
+                        parts[9].split(',').map(String::from).collect()
+                    };
+                    self.gc_epoch = self.gc_epoch.max(gc_epoch);
+                    // Reconstruct object metadata from surviving blob on backing storage.
+                    if let Ok(bytes) = self.backing.read_object(&domain, &digest) {
+                        let key = (domain.clone(), digest.clone());
+                        let ph = page_hashes(&bytes);
+                        self.objects.insert(
+                            key,
+                            ObjectMeta {
+                                domain: domain.clone(),
+                                digest: digest.clone(),
+                                kind,
+                                generation,
+                                last_touched_gc_epoch: gc_epoch,
+                                byte_len: bytes.len(),
+                                page_hashes: ph,
+                                children: children.clone(),
+                                quarantined: false,
+                            },
+                        );
+                    }
+                    let mut closure = vec![digest.clone()];
+                    closure.extend(children);
+                    self.provisional_pins.insert(
+                        pub_id.clone(),
+                        ProvisionalPin {
+                            pub_id,
+                            tx_id,
+                            owner,
+                            domain,
+                            root_digest: digest,
+                            closure,
+                            generation,
+                            gc_epoch,
+                            state: PinState::Provisional,
+                        },
+                    );
+                }
+                Some("TRANSFER") if parts.len() >= 2 => {
+                    if let Some(pin) = self.provisional_pins.get_mut(parts[1]) {
+                        pin.state = PinState::Transferred;
+                    }
+                }
+                Some("ABORT") if parts.len() >= 2 => {
+                    if let Some(pin) = self.provisional_pins.get_mut(parts[1]) {
+                        pin.state = PinState::Aborted;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 2. Replay authoritative durable roots (`ADD_ROOT`, `REMOVE_ROOT`).
+        let root_log = self.backing.read_root_log()?;
+        for rec in root_log {
+            let parts: Vec<&str> = rec.split('\t').collect();
+            match parts.first().copied() {
+                Some("ADD_ROOT") if parts.len() >= 7 => {
+                    let domain = parts[1].to_string();
+                    let root_name = parts[2].to_string();
+                    let digest = parts[3].to_string();
+                    let generation: u64 = parts[4].parse().unwrap_or(1);
+                    let owner = parts[5].to_string();
+                    let closure: Vec<String> = if parts[6].is_empty() {
+                        vec![digest.clone()]
+                    } else {
+                        parts[6].split(',').map(String::from).collect()
+                    };
+                    self.roots.insert(
+                        (domain.clone(), root_name.clone()),
+                        RootRecord {
+                            domain: domain.clone(),
+                            root_name,
+                            digest: digest.clone(),
+                            closure,
+                            generation,
+                            owner,
+                        },
+                    );
+                    // `fos-s6s` crash after root commit before WAL drop:
+                    // reconcile matching provisional pins automatically once authoritative root exists!
+                    for pin in self.provisional_pins.values_mut() {
+                        if pin.state == PinState::Provisional
+                            && pin.domain == domain
+                            && pin.root_digest == digest
+                            && pin.generation == generation
+                        {
+                            pin.state = PinState::Transferred;
+                        }
+                    }
+                }
+                Some("REMOVE_ROOT") if parts.len() >= 3 => {
+                    self.roots
+                        .remove(&(parts[1].to_string(), parts[2].to_string()));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    pub fn embedding(&self) -> Embedding {
+        self.backing.embedding()
+    }
+
+    pub fn collector_gen(&self) -> u64 {
+        self.collector_gen
+    }
+
+    pub fn gc_epoch(&self) -> u64 {
+        self.gc_epoch
+    }
+
+    pub fn is_sweep_fenced(&self) -> bool {
+        self.sweep_fenced
+    }
+
+    pub fn live_object_count(&self, domain: &str) -> usize {
+        self.objects
+            .values()
+            .filter(|o| o.domain == domain && !o.quarantined)
+            .count()
+    }
+
+    pub fn has_object(&self, domain: &str, digest: &str) -> bool {
+        self.objects
+            .get(&(domain.to_string(), digest.to_string()))
+            .is_some_and(|o| !o.quarantined)
+    }
+
+    pub fn provisional_pin_state(&self, pub_id: &str) -> Option<PinState> {
+        self.provisional_pins.get(pub_id).map(|p| p.state)
+    }
+
+    /// Store an immutable object in `domain`, refresh `last_touched_gc_epoch` even on dedup hit,
+    /// and sync an authenticated `Provisional` hold to the pin WAL BEFORE acknowledging (`§21.1`).
+    pub fn put(
+        &mut self,
+        domain: &str,
+        kind: ObjectKind,
+        payload: &[u8],
+        children: &[String],
+        tx_id: &str,
+        owner: &str,
+    ) -> Result<PutReceipt, DepotError> {
+        validate_domain(domain)?;
+        validate_token("tx_id", tx_id)?;
+        validate_token("owner", owner)?;
+        for child in children {
+            validate_digest(child)?;
+            let ck = (domain.to_string(), child.clone());
+            match self.objects.get(&ck) {
+                Some(meta) if !meta.quarantined => {}
+                Some(_) => return Err(DepotError::ManifestUnreachable(child.clone())),
+                None => return Err(DepotError::NotFound(child.clone())),
+            }
+        }
+        let digest = blake3_hex(payload);
+        let key = (domain.to_string(), digest.clone());
+        let existing_clean = self.objects.get(&key).is_some_and(|m| !m.quarantined)
+            && self
+                .backing
+                .read_object(domain, &digest)
+                .ok()
+                .is_some_and(|b| blake3_hex(&b) == digest);
+        let dedup_hit = existing_clean;
+        self.gc_epoch += 1;
+        let epoch = self.gc_epoch;
+        let new_gen = self
+            .objects
+            .get(&key)
+            .map_or(1, |existing| existing.generation + 1);
+
+        if !dedup_hit {
+            self.backing.write_object(domain, &digest, payload)?;
+        }
+        let ph = page_hashes(payload);
+        self.objects.insert(
+            key,
+            ObjectMeta {
+                domain: domain.to_string(),
+                digest: digest.clone(),
+                kind,
+                generation: new_gen,
+                last_touched_gc_epoch: epoch,
+                byte_len: payload.len(),
+                page_hashes: ph,
+                children: children.to_vec(),
+                quarantined: false,
+            },
+        );
+        // Refresh `last_touched_gc_epoch` on all closure descendants under the same barrier!
+        for child in children {
+            if let Some(cm) = self.objects.get_mut(&(domain.to_string(), child.clone())) {
+                cm.last_touched_gc_epoch = epoch;
+            }
+        }
+
+        let pub_id = format!("pub_{}", self.next_pub_seq);
+        self.next_pub_seq += 1;
+        let children_csv = children.join(",");
+        let wal_body = format!(
+            "PUT\t{pub_id}\t{tx_id}\t{owner}\t{domain}\t{digest}\t{}\t{new_gen}\t{epoch}\t{children_csv}",
+            kind.as_str()
+        );
+        self.backing.append_wal(&wal_body)?;
+
+        let mut closure = vec![digest.clone()];
+        closure.extend(children.iter().cloned());
+        self.provisional_pins.insert(
+            pub_id.clone(),
+            ProvisionalPin {
+                pub_id: pub_id.clone(),
+                tx_id: tx_id.to_string(),
+                owner: owner.to_string(),
+                domain: domain.to_string(),
+                root_digest: digest.clone(),
+                closure,
+                generation: new_gen,
+                gc_epoch: epoch,
+                state: PinState::Provisional,
+            },
+        );
+
+        Ok(PutReceipt {
+            domain: domain.to_string(),
+            digest,
+            generation: new_gen,
+            gc_epoch: epoch,
+            pub_id,
+            dedup_hit,
+        })
+    }
+
+    /// Inject a post-digest storage byte mutation for `fos-fxx` tamper testing.
+    pub fn inject_payload_tamper(
+        &mut self,
+        domain: &str,
+        digest: &str,
+        offset: usize,
+        xor_mask: u8,
+    ) -> Result<(), DepotError> {
+        validate_domain(domain)?;
+        validate_digest(digest)?;
+        self.backing.tamper_byte(domain, digest, offset, xor_mask)
+    }
+
+    /// `depot.seal` (`FOS-INV-22`, `fos-fxx`): verify full BLAKE3 digest AND every 4 KiB page hash
+    /// of the stored payload (and every child in a manifest closure). Any byte mismatch fails closed
+    /// and quarantines/blocks the manifest from becoming reachable!
+    /// Cross-domain lookups return `NotFound` identically to missing digests so no cross-domain
+    /// existence oracle exists (§21.1, §22.11).
+    pub fn seal(&mut self, domain: &str, digest: &str) -> Result<SealedHandle, DepotError> {
+        validate_domain(domain)?;
+        validate_digest(digest)?;
+        let key = (domain.to_string(), digest.to_string());
+        let Some(meta) = self.objects.get(&key).cloned() else {
+            return Err(DepotError::NotFound(digest.to_string()));
+        };
+        if meta.quarantined {
+            return Err(DepotError::ManifestUnreachable(digest.to_string()));
+        }
+        // Recursively verify all closure children first (so a tampered payload blocks its manifest!).
+        for child in &meta.children {
+            if let Err(err) = self.seal(domain, child) {
+                if let Some(m) = self.objects.get_mut(&key) {
+                    m.quarantined = true;
+                }
+                return Err(err);
+            }
+        }
+        let raw = self.backing.read_object(domain, digest)?;
+        let observed = blake3_hex(&raw);
+        if observed != meta.digest {
+            if let Some(m) = self.objects.get_mut(&key) {
+                m.quarantined = true;
+            }
+            return Err(DepotError::DigestMismatch {
+                digest: meta.digest,
+                observed,
+                page_index: None,
+            });
+        }
+        let observed_pages = page_hashes(&raw);
+        for (idx, (exp_p, obs_p)) in meta
+            .page_hashes
+            .iter()
+            .zip(observed_pages.iter())
+            .enumerate()
+        {
+            if exp_p != obs_p {
+                if let Some(m) = self.objects.get_mut(&key) {
+                    m.quarantined = true;
+                }
+                return Err(DepotError::DigestMismatch {
+                    digest: meta.digest,
+                    observed: obs_p.clone(),
+                    page_index: Some(idx),
+                });
+            }
+        }
+        Ok(SealedHandle {
+            domain: meta.domain,
+            digest: meta.digest,
+            generation: meta.generation,
+            byte_len: meta.byte_len,
+            page_count: meta.page_hashes.len(),
+        })
+    }
+
+    /// Read verified sealed bytes (used to prove exact refault content in `fos-o51`).
+    pub fn read_sealed(&mut self, handle: &SealedHandle) -> Result<Vec<u8>, DepotError> {
+        let verified = self.seal(&handle.domain, &handle.digest)?;
+        if verified.generation < handle.generation {
+            return Err(DepotError::GenerationMismatch {
+                expected: handle.generation,
+                observed: verified.generation,
+            });
+        }
+        self.backing.read_object(&handle.domain, &handle.digest)
+    }
+
+    /// Publish an authoritative durable root from a verified provisional pin (`fos-s6s`).
+    /// When `simulate_crash_before_wal_drop` is true, writes the durable root and skips the
+    /// subsequent WAL `TRANSFER` record to exercise crash recovery on the post-commit side!
+    pub fn publish_root(
+        &mut self,
+        root_name: &str,
+        pub_id: &str,
+        expected_digest: &str,
+        expected_gen: u64,
+        simulate_crash_before_wal_drop: bool,
+    ) -> Result<RootRecord, DepotError> {
+        validate_token("root_name", root_name)?;
+        validate_digest(expected_digest)?;
+        let pin = self
+            .provisional_pins
+            .get(pub_id)
+            .cloned()
+            .ok_or_else(|| DepotError::PublicationNotFound(pub_id.to_string()))?;
+        if pin.state == PinState::Aborted {
+            return Err(DepotError::PublicationAborted(pub_id.to_string()));
+        }
+        if pin.root_digest != expected_digest || pin.generation != expected_gen {
+            return Err(DepotError::GenerationMismatch {
+                expected: expected_gen,
+                observed: pin.generation,
+            });
+        }
+        // Verify seal before publishing root (tampered payload leaves manifest unreachable!).
+        let _ = self.seal(&pin.domain, &pin.root_digest)?;
+
+        let closure_csv = pin.closure.join(",");
+        let root_line = format!(
+            "ADD_ROOT\t{}\t{root_name}\t{}\t{}\t{}\t{closure_csv}",
+            pin.domain, pin.root_digest, pin.generation, pin.owner
+        );
+        self.backing.append_root_log(&root_line)?;
+        let record = RootRecord {
+            domain: pin.domain.clone(),
+            root_name: root_name.to_string(),
+            digest: pin.root_digest.clone(),
+            closure: pin.closure.clone(),
+            generation: pin.generation,
+            owner: pin.owner.clone(),
+        };
+        self.roots
+            .insert((pin.domain.clone(), root_name.to_string()), record.clone());
+
+        if !simulate_crash_before_wal_drop {
+            self.backing.append_wal(&format!("TRANSFER\t{pub_id}"))?;
+            if let Some(p) = self.provisional_pins.get_mut(pub_id) {
+                p.state = PinState::Transferred;
+            }
+        }
+        Ok(record)
+    }
+
+    /// Cancel an unresolved publication (`fos-ls4`, `fos-s6s`): makes subsequent commit impossible
+    /// and releases its provisional hold so collection can reclaim the orphan.
+    pub fn cancel_publish(&mut self, pub_id: &str) -> Result<(), DepotError> {
+        validate_token("pub_id", pub_id)?;
+        let pin = self
+            .provisional_pins
+            .get_mut(pub_id)
+            .ok_or_else(|| DepotError::PublicationNotFound(pub_id.to_string()))?;
+        if pin.state == PinState::Transferred {
+            return Err(DepotError::PublicationAlreadyTransferred(
+                pub_id.to_string(),
+            ));
+        }
+        pin.state = PinState::Aborted;
+        self.backing.append_wal(&format!("ABORT\t{pub_id}"))?;
+        Ok(())
+    }
+
+    pub fn remove_root(&mut self, domain: &str, root_name: &str) -> Result<(), DepotError> {
+        validate_domain(domain)?;
+        validate_token("root_name", root_name)?;
+        self.roots
+            .remove(&(domain.to_string(), root_name.to_string()));
+        self.backing
+            .append_root_log(&format!("REMOVE_ROOT\t{domain}\t{root_name}"))?;
+        Ok(())
+    }
+
+    pub fn register_kernel_pin(
+        &mut self,
+        mapping_id: &str,
+        domain: &str,
+        digest: &str,
+    ) -> Result<(), DepotError> {
+        validate_domain(domain)?;
+        validate_token("mapping_id", mapping_id)?;
+        validate_digest(digest)?;
+        self.kernel_pins.insert(
+            mapping_id.to_string(),
+            KernelPin {
+                mapping_id: mapping_id.to_string(),
+                domain: domain.to_string(),
+                digest: digest.to_string(),
+            },
+        );
+        Ok(())
+    }
+
+    pub fn release_kernel_pin(&mut self, mapping_id: &str) {
+        self.kernel_pins.remove(mapping_id);
+    }
+
+    /// `ReopenDepotPins` handshake (`fos-o51`, §21.1): installs the generation-bound live kernel
+    /// pin census under the current collector generation and clears `sweep_fenced`.
+    pub fn reopen_depot_pins(
+        &mut self,
+        expected_collector_gen: u64,
+        live_pins: &[KernelPin],
+    ) -> Result<usize, DepotError> {
+        if expected_collector_gen != self.collector_gen {
+            return Err(DepotError::StaleCollectorGeneration {
+                snapshot_gen: expected_collector_gen,
+                live_gen: self.collector_gen,
+            });
+        }
+        for kp in live_pins {
+            self.kernel_pins.insert(kp.mapping_id.clone(), kp.clone());
+        }
+        self.sweep_fenced = false;
+        Ok(live_pins.len())
+    }
+
+    fn reachable_set(&self) -> BTreeSet<(String, String)> {
+        let mut live = BTreeSet::new();
+        for root in self.roots.values() {
+            live.insert((root.domain.clone(), root.digest.clone()));
+            for d in &root.closure {
+                live.insert((root.domain.clone(), d.clone()));
+            }
+        }
+        for pin in self.provisional_pins.values() {
+            if pin.state == PinState::Provisional {
+                live.insert((pin.domain.clone(), pin.root_digest.clone()));
+                for d in &pin.closure {
+                    live.insert((pin.domain.clone(), d.clone()));
+                }
+            }
+        }
+        for kp in self.kernel_pins.values() {
+            live.insert((kp.domain.clone(), kp.digest.clone()));
+        }
+        // Transitive closure over object children within same sharing domain.
+        let mut stack: Vec<(String, String)> = live.iter().cloned().collect();
+        while let Some(cur) = stack.pop() {
+            if let Some(meta) = self.objects.get(&cur) {
+                for child in &meta.children {
+                    let ck = (cur.0.clone(), child.clone());
+                    if live.insert(ck.clone()) {
+                        stack.push(ck);
+                    }
+                }
+            }
+        }
+        live
+    }
+
+    /// Phase 1 of mark/sweep (`fos-uuz`): capture candidate unreachable objects at `mark_epoch`
+    /// under `collector_gen`, allowing callers to pause between mark and sweep!
+    pub fn begin_mark(&self) -> Result<MarkSnapshot, DepotError> {
+        if self.sweep_fenced {
+            return Err(DepotError::SweepFenced(
+                "collection fenced until WAL replay and ReopenDepotPins complete".into(),
+            ));
+        }
+        let reachable = self.reachable_set();
+        let mut candidates = Vec::new();
+        for ((domain, digest), meta) in &self.objects {
+            if !reachable.contains(&(domain.clone(), digest.clone())) {
+                candidates.push((domain.clone(), digest.clone(), meta.generation));
+            }
+        }
+        Ok(MarkSnapshot {
+            collector_gen: self.collector_gen,
+            mark_epoch: self.gc_epoch,
+            candidates,
+        })
+    }
+
+    /// Phase 2 of mark/sweep (`fos-uuz`, `fos-ls4`, `fos-o51`, `fos-s6s`):
+    /// Rechecks collector generation, `sweep_fenced`, current `reachable_set`, AND
+    /// `last_touched_gc_epoch` / `generation` under the same barrier before unlinking!
+    pub fn finish_sweep(&mut self, snapshot: &MarkSnapshot) -> Result<SweepReport, DepotError> {
+        if self.sweep_fenced {
+            return Err(DepotError::SweepFenced(
+                "collection fenced until WAL replay and ReopenDepotPins complete".into(),
+            ));
+        }
+        if snapshot.collector_gen != self.collector_gen {
+            return Err(DepotError::StaleCollectorGeneration {
+                snapshot_gen: snapshot.collector_gen,
+                live_gen: self.collector_gen,
+            });
+        }
+        let live_now = self.reachable_set();
+        let mut reclaimed = Vec::new();
+        let mut preserved_by_barrier = Vec::new();
+
+        for (domain, digest, marked_gen) in &snapshot.candidates {
+            let key = (domain.clone(), digest.clone());
+            let Some(meta) = self.objects.get(&key) else {
+                continue;
+            };
+            // Barrier recheck: NEVER reclaim if now reachable OR touched after mark_epoch OR generation changed!
+            if live_now.contains(&key)
+                || meta.last_touched_gc_epoch > snapshot.mark_epoch
+                || meta.generation != *marked_gen
+            {
+                preserved_by_barrier.push((domain.clone(), digest.clone()));
+                continue;
+            }
+            self.backing.delete_object(domain, digest)?;
+            self.objects.remove(&key);
+            reclaimed.push((domain.clone(), digest.clone()));
+        }
+
+        Ok(SweepReport {
+            collector_gen: self.collector_gen,
+            mark_epoch: snapshot.mark_epoch,
+            reclaimed,
+            preserved_by_barrier,
+        })
+    }
+
+    /// Convenience single-call mark+sweep.
+    pub fn sweep(&mut self) -> Result<SweepReport, DepotError> {
+        let snap = self.begin_mark()?;
+        self.finish_sweep(&snap)
+    }
+}
