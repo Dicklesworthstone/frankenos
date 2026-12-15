@@ -1189,4 +1189,83 @@ fn pipe_real_driver_output_into_a_separate_replayer() {
     copy_replay_checks_access_history_and_the_minimal_witness();
     mmu_replay_binds_irq_order_frame_reuse_and_first_stale_access();
     nmi_replay_checks_the_frame_and_the_retiring_carrier();
+
+    // `LAB.05` G1 (`fos-z8o`, `fos-4yc`, `fos-ngq`, `fos-abb`):
+    // 1. Discover 3-step race & shrink 10,000-step padded schedule to exact 3 steps (< 100),
+    //    even with an unrelated same-exit-code fault appended as a decoy!
+    let witness = fos_lab::crashpack::discover_three_step_race_witness().unwrap();
+    assert_eq!(witness, vec![0, 1, 0]);
+    let mut padded = fos_lab::crashpack::build_padded_three_step_race(10_000);
+    padded.push(fos_lab::crashpack::ScheduleEvent {
+        actor: 1,
+        kind: fos_lab::crashpack::EventKind::UnrelatedFault { code: 77 },
+    });
+    assert_eq!(padded.len(), 10_004);
+    let shrunk = fos_lab::crashpack::shrink_schedule_preserving_transition(&padded).unwrap();
+    assert_eq!(shrunk.original_len, 10_004);
+    assert_eq!(shrunk.minimized_len, 3);
+    assert_eq!(shrunk.transition, "DoubleFetchLengthOverflow");
+    // Unredacted secret/canary is refused before writing crashpack!
+    let secret_refusal = fos_lab::crashpack::write_crashpack(
+        std::path::Path::new("/nonexistent/never-created"),
+        &fos_lab::crashpack::CrashpackSpec {
+            embedding: fos_lab::crashpack::CrashpackEmbedding::Simulated,
+            build_id: "unbound",
+            seed: 1,
+            oracle_fired: "o",
+            first_bad_transition: "t",
+            config: "ok\n",
+            schedule_text: "0:noop:1\n",
+            fault_plan: "CANARY_MUST_BE_REFUSED\n",
+            trace: "ok\n",
+        },
+    );
+    assert_eq!(
+        secret_refusal,
+        Err(fos_lab::crashpack::CrashpackError::UnredactedSecret {
+            file: "fault_plan.txt"
+        })
+    );
+
+    // 2. Dual-ISA executable replay reduction (`fos-ngq`) + same-exit-code decoy rejection + SMP gap.
+    for arch in ["x86_64", "aarch64"] {
+        let cap = fos_lab::crashpack::seeded_boot_order_capture(arch, true);
+        let red = fos_lab::crashpack::reduce_executable_replay(&cap).unwrap();
+        assert!(red.reproduced_twice);
+        assert!(red.checkpoint_reproduced);
+        assert!(red.rejected_unrelated_same_exit_code);
+        assert!(red.lab_regression_extracted);
+        assert_eq!(red.replay_gap, None);
+        assert!(red.minimized_len < red.original_len);
+        assert_eq!(
+            red.violated_transition,
+            format!("BootOrderViolation:{arch}:ready_before_paging")
+        );
+    }
+    let smp_cap = fos_lab::crashpack::unmodeled_smp_capture("aarch64");
+    let smp_red = fos_lab::crashpack::reduce_executable_replay(&smp_cap).unwrap();
+    assert!(!smp_red.lab_regression_extracted);
+    assert!(smp_red.replay_gap.is_some());
+
+    // 3. Integrated `fos-abb` E2E harness (`scripts/test_lab05_e2e.py`) joining fos-gbe/z8o/ngq/4yc!
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let g1 = Command::new("python3")
+        .args(["-IB", "scripts/test_lab05_e2e.py", "--bin"])
+        .arg(env!("CARGO_BIN_EXE_fos-lab"))
+        .current_dir(&root)
+        .output()
+        .expect("launch LAB.05 E2E harness");
+    let g1_out = String::from_utf8_lossy(&g1.stdout);
+    let g1_err = String::from_utf8_lossy(&g1.stderr);
+    assert!(
+        g1.status.success(),
+        "LAB.05 E2E harness failed (exit {:?}):\nstdout:\n{g1_out}\nstderr:\n{g1_err}",
+        g1.status.code()
+    );
+    assert!(
+        g1_out.contains("\"cases_total\": 12")
+            && g1_out.contains("\"cases_passed\": 12")
+            && g1_out.contains("\"cases_failed\": 0"),
+        "LAB.05 E2E summary did not report 12/12 clean passes:\n{g1_out}"
+    );
 }

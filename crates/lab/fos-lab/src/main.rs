@@ -1,42 +1,335 @@
 #![forbid(unsafe_code)]
 
 use std::io::{self, Write};
+use std::path::Path;
+use std::process::ExitCode;
 
-fn main() -> Result<(), String> {
+use fos_lab::crashpack::{
+    CrashpackEmbedding, CrashpackSpec, RaceOracleVerdict, build_padded_three_step_race,
+    discover_three_step_race_witness, evaluate_schedule, reduce_executable_replay,
+    replay_crashpack, seeded_boot_order_capture, serialize_schedule, shrink_crashpack,
+    unmodeled_smp_capture, write_crashpack,
+};
+
+fn jesc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn run_lab05_cmd(tree: &str, args: &[String]) -> Option<ExitCode> {
+    let (cmd, rest) = args.split_first()?;
+    match cmd.as_str() {
+        "discover-race" => match discover_three_step_race_witness() {
+            Ok(witness) => {
+                let w: Vec<String> = witness.iter().map(ToString::to_string).collect();
+                println!(
+                    "{{\"status\":\"passed\",\"evidence_class\":\"Simulated\",\"witness\":[{}],\"preemption_bound\":1}}",
+                    w.join(",")
+                );
+                Some(ExitCode::SUCCESS)
+            }
+            Err(e) => {
+                println!(
+                    "{{\"status\":\"failed\",\"evidence_class\":\"Simulated\",\"error\":{}}}",
+                    jesc(&e)
+                );
+                Some(ExitCode::from(1))
+            }
+        },
+        "crashpack-emit" => {
+            let Some(dir_str) = rest.first() else {
+                println!(
+                    "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":\"crashpack-emit requires <dir>\"}}"
+                );
+                return Some(ExitCode::from(2));
+            };
+            let mut padding: usize = 10_000;
+            let mut native = false;
+            let mut i = 1;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--padding" if i + 1 < rest.len() => {
+                        let Ok(n) = rest[i + 1].parse::<usize>() else {
+                            println!(
+                                "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":\"invalid --padding\"}}"
+                            );
+                            return Some(ExitCode::from(2));
+                        };
+                        padding = n;
+                        i += 2;
+                    }
+                    "--native" => {
+                        native = true;
+                        i += 1;
+                    }
+                    other => {
+                        println!(
+                            "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":{}}}",
+                            jesc(&format!("unknown arg `{other}`"))
+                        );
+                        return Some(ExitCode::from(2));
+                    }
+                }
+            }
+            let events = build_padded_three_step_race(padding);
+            let verdict = evaluate_schedule(&events);
+            let RaceOracleVerdict::Failed {
+                oracle, transition, ..
+            } = verdict
+            else {
+                println!(
+                    "{{\"status\":\"failed\",\"code\":\"NO_FAILURE\",\"message\":\"reference race did not fail\"}}"
+                );
+                return Some(ExitCode::from(1));
+            };
+            let sched_text = serialize_schedule(&events);
+            let trace = if native {
+                "native_trace_ring=0xdeadbeef state_dump=r0=0x10\n".to_string()
+            } else {
+                format!(
+                    "simulated_steps={} oracle={oracle} transition={transition}\n",
+                    events.len()
+                )
+            };
+            let embedding = if native {
+                CrashpackEmbedding::Native
+            } else {
+                CrashpackEmbedding::Simulated
+            };
+            match write_crashpack(
+                Path::new(dir_str),
+                &CrashpackSpec {
+                    embedding,
+                    build_id: tree,
+                    seed: 0x004C_4142_0501,
+                    oracle_fired: oracle,
+                    first_bad_transition: transition,
+                    config: "lab05_profile=double_fetch_v1\n",
+                    schedule_text: &sched_text,
+                    fault_plan: "fault=hostile_header_mutation:new_len=32\n",
+                    trace: &trace,
+                },
+            ) {
+                Ok(m) => {
+                    println!(
+                        "{{\"status\":\"passed\",\"evidence_class\":{},\"schedule_len\":{},\"replayable\":{},\"schedule_sha256\":{},\"fault_plan_sha256\":{},\"oracle_fired\":{},\"first_bad_transition\":{}}}",
+                        jesc(m.embedding.as_str()),
+                        events.len(),
+                        m.replayable,
+                        jesc(&m.schedule_sha256),
+                        jesc(&m.fault_plan_sha256),
+                        jesc(&m.oracle_fired),
+                        jesc(&m.first_bad_transition),
+                    );
+                    Some(ExitCode::SUCCESS)
+                }
+                Err(e) => {
+                    println!(
+                        "{{\"status\":\"failed\",\"code\":{},\"detail\":{}}}",
+                        jesc(e.code()),
+                        jesc(&e.detail()),
+                    );
+                    Some(ExitCode::from(1))
+                }
+            }
+        }
+        "replay-crashpack" => {
+            let Some(dir_str) = rest.first() else {
+                println!(
+                    "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":\"replay-crashpack requires <dir>\"}}"
+                );
+                return Some(ExitCode::from(2));
+            };
+            if !Path::new(dir_str).exists() {
+                println!(
+                    "{{\"status\":\"unavailable\",\"code\":\"IO_ERROR\",\"message\":\"crashpack directory not found\"}}"
+                );
+                return Some(ExitCode::from(2));
+            }
+            match replay_crashpack(Path::new(dir_str)) {
+                Ok(res) => {
+                    println!(
+                        "{{\"status\":\"passed\",\"evidence_class\":\"Simulated\",\"manifest_sha256\":{},\"schedule_len\":{},\"executed_steps\":{},\"oracle\":{},\"transition\":{},\"first_bad_step\":{}}}",
+                        jesc(&res.manifest_sha256),
+                        res.schedule_len,
+                        res.executed_steps,
+                        jesc(res.oracle),
+                        jesc(res.transition),
+                        res.first_bad_step,
+                    );
+                    Some(ExitCode::SUCCESS)
+                }
+                Err(e) => {
+                    println!(
+                        "{{\"status\":\"faulted\",\"evidence_class\":\"Simulated\",\"executed_steps\":0,\"code\":{},\"detail\":{}}}",
+                        jesc(e.code()),
+                        jesc(&e.detail()),
+                    );
+                    Some(ExitCode::from(1))
+                }
+            }
+        }
+        "shrink-crashpack" => {
+            if rest.len() != 2 {
+                println!(
+                    "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":\"shrink-crashpack requires <in-dir> <out-dir>\"}}"
+                );
+                return Some(ExitCode::from(2));
+            }
+            if !Path::new(&rest[0]).exists() {
+                println!(
+                    "{{\"status\":\"unavailable\",\"code\":\"IO_ERROR\",\"message\":\"input crashpack not found\"}}"
+                );
+                return Some(ExitCode::from(2));
+            }
+            match shrink_crashpack(Path::new(&rest[0]), Path::new(&rest[1])) {
+                Ok(s) => {
+                    println!(
+                        "{{\"status\":\"passed\",\"evidence_class\":\"Simulated\",\"original_len\":{},\"minimized_len\":{},\"oracle_evaluations\":{},\"oracle\":{},\"transition\":{}}}",
+                        s.original_len,
+                        s.minimized_len,
+                        s.oracle_evaluations,
+                        jesc(s.oracle),
+                        jesc(s.transition),
+                    );
+                    Some(ExitCode::SUCCESS)
+                }
+                Err(e) => {
+                    println!(
+                        "{{\"status\":\"faulted\",\"evidence_class\":\"Simulated\",\"executed_steps\":0,\"code\":{},\"detail\":{}}}",
+                        jesc(e.code()),
+                        jesc(&e.detail()),
+                    );
+                    Some(ExitCode::from(1))
+                }
+            }
+        }
+        "reduce-exec-replay" => {
+            let Some(arch) = rest.first() else {
+                println!(
+                    "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":\"reduce-exec-replay requires <x86_64|aarch64>\"}}"
+                );
+                return Some(ExitCode::from(2));
+            };
+            let smp_gap = rest[1..].iter().any(|a| a == "--smp-gap");
+            let decoy = rest[1..].iter().any(|a| a == "--decoy");
+            let capture = if smp_gap {
+                unmodeled_smp_capture(arch)
+            } else {
+                seeded_boot_order_capture(arch, decoy)
+            };
+            match reduce_executable_replay(&capture) {
+                Ok(rep) => {
+                    let gap = match &rep.replay_gap {
+                        Some(g) => jesc(g),
+                        None => "null".to_string(),
+                    };
+                    println!(
+                        "{{\"status\":\"passed\",\"evidence_class\":\"Simulated\",\"arch\":{},\"original_capture_sha256\":{},\"original_len\":{},\"minimized_len\":{},\"reproduced_twice\":{},\"checkpoint_reproduced\":{},\"violated_transition\":{},\"rejected_unrelated_same_exit_code\":{},\"oracle_version\":{},\"oracle_coverage_limit\":{},\"lab_regression_extracted\":{},\"replay_gap\":{}}}",
+                        jesc(&rep.arch),
+                        jesc(&rep.original_capture_sha256),
+                        rep.original_len,
+                        rep.minimized_len,
+                        rep.reproduced_twice,
+                        rep.checkpoint_reproduced,
+                        jesc(&rep.violated_transition),
+                        rep.rejected_unrelated_same_exit_code,
+                        jesc(&rep.oracle_version),
+                        jesc(&rep.oracle_coverage_limit),
+                        rep.lab_regression_extracted,
+                        gap,
+                    );
+                    Some(ExitCode::SUCCESS)
+                }
+                Err(e) => {
+                    println!(
+                        "{{\"status\":\"faulted\",\"evidence_class\":\"Simulated\",\"error\":{}}}",
+                        jesc(&e),
+                    );
+                    Some(ExitCode::from(1))
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
+fn main() -> ExitCode {
     let tree = std::env::var_os("FOS_SOURCE_TREE").unwrap_or_else(|| "unbound".into());
-    let tree = tree.to_str().ok_or("invalid FOS_SOURCE_TREE encoding")?;
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if let [cmd, flag, holds] = args.as_slice()
+    let Some(tree) = tree.to_str() else {
+        eprintln!("invalid FOS_SOURCE_TREE encoding");
+        return ExitCode::from(2);
+    };
+    let raw_args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [cmd, flag, holds] = raw_args.as_slice()
         && cmd == "nmi-abandon"
     {
-        return fos_lab::cpu::abandon::child(flag, holds);
+        return match fos_lab::cpu::abandon::child(flag, holds) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::from(1)
+            }
+        };
     }
-    let trace = match args.as_slice() {
-        [] => fos_lab::campaign(tree)?,
-        [cmd] if cmd == "cpu" => fos_lab::cpu::campaign(tree)?,
-        [cmd] if cmd == "nmi" => fos_lab::cpu::abandon::campaign(tree)?,
-        [cmd] if cmd == "mmu" => fos_lab::cpu::mmu::campaign(tree)?,
-        [cmd] if cmd == "copy" => fos_lab::cpu::dpor::campaign(tree)?,
-        [cmd] if cmd == "unified" => fos_lab::cpu::scheduler::campaign(tree)?,
-        [cmd] if cmd == "budgets" => fos_lab::budget_campaign(tree)?,
-        [cmd, flag] if cmd == "budgets" && flag == "--leak" => fos_lab::budget_leak(tree)?,
-        [cmd] if cmd == "objects" => fos_lab::objects::campaign(tree, None)?,
+    let str_args: Option<Vec<String>> = raw_args
+        .iter()
+        .map(|a| a.to_str().map(str::to_string))
+        .collect();
+    if let Some(ref sargs) = str_args
+        && let Some(code) = run_lab05_cmd(tree, sargs)
+    {
+        return code;
+    }
+
+    let trace = match raw_args.as_slice() {
+        [] => fos_lab::campaign(tree),
+        [cmd] if cmd == "cpu" => fos_lab::cpu::campaign(tree),
+        [cmd] if cmd == "nmi" => fos_lab::cpu::abandon::campaign(tree),
+        [cmd] if cmd == "mmu" => fos_lab::cpu::mmu::campaign(tree),
+        [cmd] if cmd == "copy" => fos_lab::cpu::dpor::campaign(tree),
+        [cmd] if cmd == "unified" => fos_lab::cpu::scheduler::campaign(tree),
+        [cmd] if cmd == "budgets" => fos_lab::budget_campaign(tree),
+        [cmd, flag] if cmd == "budgets" && flag == "--leak" => fos_lab::budget_leak(tree),
+        [cmd] if cmd == "objects" => fos_lab::objects::campaign(tree, None),
         [cmd, seed] if cmd == "objects" => {
-            let seed = seed
-                .to_str()
-                .and_then(|s| s.parse().ok())
-                .ok_or("expected a u64 seed")?;
-            fos_lab::objects::campaign(tree, Some(seed))?
+            let Some(seed) = seed.to_str().and_then(|s| s.parse().ok()) else {
+                eprintln!("expected a u64 seed");
+                return ExitCode::from(1);
+            };
+            fos_lab::objects::campaign(tree, Some(seed))
         }
         _ => {
-            return Err(
-                "usage: fos-lab [cpu | nmi | mmu | copy | unified | budgets [--leak] | objects [SEED] | nmi-abandon MODE HOLDS]"
-                    .into(),
+            eprintln!(
+                "usage: fos-lab [cpu | nmi | mmu | copy | unified | budgets [--leak] | objects [SEED] | nmi-abandon MODE HOLDS | discover-race | crashpack-emit DIR | replay-crashpack DIR | shrink-crashpack IN OUT | reduce-exec-replay ARCH]"
             );
+            return ExitCode::from(1);
         }
     };
-    io::stdout()
-        .lock()
-        .write_all(trace.value().as_bytes())
-        .map_err(|e| e.to_string())
+    match trace {
+        Ok(evidence) => match io::stdout().lock().write_all(evidence.value().as_bytes()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::from(1)
+            }
+        },
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::from(1)
+        }
+    }
 }
