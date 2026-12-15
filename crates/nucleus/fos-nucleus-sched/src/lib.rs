@@ -12,6 +12,8 @@
 
 extern crate alloc;
 
+pub mod timer;
+
 use fos_frame_sync::{AllocBudget, CpuLockState, LockClass, MpscInbox, SyncError, YieldHook};
 use fos_nucleus_collections::{CollectionError, FallibleMap, FallibleVec};
 

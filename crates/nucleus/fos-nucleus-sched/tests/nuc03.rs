@@ -781,4 +781,95 @@ fn fallible_allocation_failure_and_double_runqueue_lock_order_refusals() {
     SchedulerOracle::verify(&sched).unwrap();
     assert_eq!(sched.cpu(0).unwrap().lock_state.hold_count(), 0);
     assert!(matches!(LockClass::RunQueue(0), LockClass::RunQueue(0)));
+
+    // `NUC.10 G1` (`fos-2d5ua`): Per-CPU hierarchical 256-slot timer wheel, near-deadline heap,
+    // overflow heap, O(1) generation-stamped cancel, slack coalescing, and tickless idle synthesis!
+    use fos_nucleus_collections::FallibleVec;
+    use fos_nucleus_sched::timer::{
+        CpuTimerWheel, FiredTimer, NEAR_HORIZON_NS, TimerError, WHEEL_TICK_NS,
+    };
+
+    let mut oom_budget = AllocBudget::fail_on(1);
+    assert_eq!(
+        CpuTimerWheel::try_new(0, &mut oom_budget).err(),
+        Some(TimerError::OutOfMemory)
+    );
+
+    let mut wheel = CpuTimerWheel::try_new(1_000, &mut budget).unwrap();
+    // Idle CPU with zero armed timers and no slice/timed deadline produces None (no periodic tick!).
+    assert!(wheel.is_idle());
+    assert_eq!(wheel.next_shot_ns(None, None), None);
+    assert_eq!(
+        wheel.next_shot_ns(Some(500_000), Some(900_000)),
+        Some(500_000)
+    );
+
+    // Arm timers across ALL tiers: near-deadline heap, wheel L0/L1/L2, and overflow heap!
+    let t_near_a = wheel.arm(1, 10, 2_000_000, 1_500_000, &mut budget).unwrap(); // [2ms, 3.5ms]
+    let t_near_b = wheel.arm(1, 11, 3_000_000, 500_000, &mut budget).unwrap(); // [3ms, 3.5ms] -> coalesces at 3ms!
+    let t_cancel = wheel.arm(1, 12, 2_500_000, 0, &mut budget).unwrap(); // O(1) cancelled!
+    let t_l0 = wheel
+        .arm(2, 20, 50 * WHEEL_TICK_NS, 0, &mut budget)
+        .unwrap();
+    let t_l1 = wheel
+        .arm(2, 21, 500 * WHEEL_TICK_NS, 0, &mut budget)
+        .unwrap();
+    let t_overflow = wheel
+        .arm(3, 30, 10_000_000_000_000_000, 0, &mut budget)
+        .unwrap();
+    assert_eq!(wheel.active_count(), 6);
+
+    // O(1) cancel frees slot and bumps generation; re-cancel fails StaleHandle; slot reuse bumps gen!
+    wheel.cancel(t_cancel).unwrap();
+    assert_eq!(wheel.cancel(t_cancel), Err(TimerError::StaleHandle));
+    let t_reused = wheel
+        .arm(2, 22, 60 * WHEEL_TICK_NS, 0, &mut budget)
+        .unwrap();
+    assert_eq!(t_reused.slot, t_cancel.slot);
+    assert!(t_reused.generation > t_cancel.generation);
+    assert_eq!(wheel.cancel(t_cancel), Err(TimerError::StaleHandle));
+
+    // Slack coalescing: t_near_a ([2ms, 3.5ms]) and t_near_b ([3ms, 3.5ms]) share wake target 3_000_000!
+    let coalesced_shot = wheel.next_shot_ns(None, None).unwrap();
+    assert_eq!(coalesced_shot, 3_000_000);
+    assert!((2_000_000..=3_500_000).contains(&coalesced_shot));
+    const {
+        assert!(NEAR_HORIZON_NS == 4_000_000);
+    }
+
+    // Advance to coalesced shot -> fires BOTH t_near_a and t_near_b in one batch, NEVER fires t_cancel!
+    let mut fired: FallibleVec<FiredTimer> = FallibleVec::new();
+    let n1 = wheel
+        .advance_to(coalesced_shot, &mut fired, &mut budget)
+        .unwrap();
+    assert_eq!(n1, 2);
+    assert_eq!(fired.as_slice()[0].handle, t_near_a);
+    assert_eq!(fired.as_slice()[1].handle, t_near_b);
+    assert!(
+        fired
+            .as_slice()
+            .iter()
+            .all(|f| f.fired_at_ns >= f.deadline_ns)
+    );
+    wheel.verify_invariants().unwrap();
+
+    // Advance through L0 + L1 wheel tiers!
+    let n2 = wheel
+        .advance_to(500 * WHEEL_TICK_NS, &mut fired, &mut budget)
+        .unwrap();
+    assert_eq!(n2, 3);
+    let keys: Vec<u64> = fired.as_slice()[2..].iter().map(|f| f.key).collect();
+    assert_eq!(keys, vec![20, 22, 21]);
+    let _ = (t_l0, t_l1);
+
+    // Region teardown cancels overflow timer cleanly -> idle CPU returns None!
+    assert_eq!(wheel.cancel_region(3), 1);
+    assert_eq!(wheel.cancel(t_overflow), Err(TimerError::StaleHandle));
+    assert!(wheel.is_idle());
+    assert_eq!(wheel.next_shot_ns(None, None), None);
+    assert_eq!(
+        wheel.advance_to(100, &mut fired, &mut budget),
+        Err(TimerError::ClockRegression)
+    );
+    wheel.verify_invariants().unwrap();
 }
