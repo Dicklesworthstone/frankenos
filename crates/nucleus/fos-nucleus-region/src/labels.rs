@@ -255,6 +255,9 @@ impl LabelPolicyEngine {
             .map_err(|_| LabelError::OutOfMemory)
     }
 
+    /// Create a flow edge while enforcing DEC-61 (`FOS-INV-12`) AT EDGE CREATION TIME!
+    /// If the edge immediately requires raising destination (or source for writable aliases) beyond
+    /// its clearance, refuses cleanly WITHOUT publishing a broken active edge!
     pub fn add_edge(
         &mut self,
         from_node: u64,
@@ -262,8 +265,21 @@ impl LabelPolicyEngine {
         writable_alias: bool,
         budget: &mut AllocBudget,
     ) -> Result<u64, LabelError> {
-        let _ = self.node(from_node)?;
-        let _ = self.node(to_node)?;
+        let src = self.node(from_node)?;
+        let dst = self.node(to_node)?;
+        // Validate clearance compatibility up front before activating the edge!
+        if !src.effective_label.flows_to(dst.effective_label) {
+            let need_dst = dst.effective_label.join(src.effective_label);
+            if !need_dst.within_clearance(dst.clearance) {
+                return Err(LabelError::FlowDeniedByClearance);
+            }
+        }
+        if writable_alias && !dst.effective_label.flows_to(src.effective_label) {
+            let need_src = src.effective_label.join(dst.effective_label);
+            if !need_src.within_clearance(src.clearance) {
+                return Err(LabelError::FlowDeniedByClearance);
+            }
+        }
         let eid = self.next_edge_id;
         self.edges
             .try_push(
@@ -278,6 +294,9 @@ impl LabelPolicyEngine {
             )
             .map_err(|_| LabelError::OutOfMemory)?;
         self.next_edge_id += 1;
+        // Bring full graph into DEC-61 closure if labels differed at creation!
+        let joined_src = src.effective_label;
+        let _ = self.private_read_and_propagate(from_node, joined_src, budget)?;
         Ok(eid)
     }
 
@@ -295,6 +314,15 @@ impl LabelPolicyEngine {
         receipt: EndorsementReceipt,
         budget: &mut AllocBudget,
     ) -> Result<(), LabelError> {
+        if receipt.remaining_uses == 0
+            || self
+                .receipts
+                .as_slice()
+                .iter()
+                .any(|r| r.receipt_id == receipt.receipt_id)
+        {
+            return Err(LabelError::EndorsementScopeDenied);
+        }
         self.receipts
             .try_push(receipt, budget)
             .map_err(|_| LabelError::OutOfMemory)

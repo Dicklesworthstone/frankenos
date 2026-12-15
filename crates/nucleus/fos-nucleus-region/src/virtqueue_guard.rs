@@ -6,20 +6,21 @@
 //!   `VIRTIO_F_RING_INDIRECT_DESC` & `VIRTIO_F_RING_PACKED` under guard mode,
 //!   requires `VIRTIO_F_VERSION_1` + `FEATURES_OK`, excludes MSI-X table/PBA pages
 //!   across BOTH 4 KiB and 16 KiB granules (catching 16 KiB aliases!).
-//! - Validated three-ring construction & extent bounds (`fos-tjzk`): refuses any
-//!   buffer range crossing validated handle extent BEFORE advancing any queue index!
-//! - DMA direction, exclusive publication, chain shape & live IDs (`fos-3kd9`):
-//!   refuses duplicate/interior overlapping publication, reversed DMA rights,
-//!   buffer release under a live descriptor, retired descriptor index reuse,
-//!   invalid MQ commands, and synthesizes bounded immutable `virtio_gpu_mem_entry[]`
-//!   (tested up to 8,192 discontiguous pages!).
+//! - Byte-accurate Virtio 1.2 split-ring discipline (`fos-tjzk`, `fos-3kd9`,
+//!   `fos-sv7a`): per-queue FIFO free list (oldest-first reuse so out-of-order
+//!   completions NEVER overwrite live descriptor slots!), private `next` links
+//!   (`F_NEXT`), one `avail` entry per chain head (`avail_idx += 1`), one `used`
+//!   element retiring the entire chain (`used_idx += 1`), device-readable before
+//!   device-writable chain ordering, used-ring validation (`IndexJump`, `BadId`,
+//!   `NotHead`, `Overlong`) with sticky queue quarantine until verified reset!
+//! - Exclusive publication & DMA direction (`fos-3kd9`): refuses duplicate or
+//!   interior overlapping ranges, reversed DMA rights, buffer release under live
+//!   descriptors or queue rings, invalid MQ commands, and synthesizes bounded
+//!   immutable `virtio_gpu_mem_entry[]` (tested up to 8,192 discontiguous pages!).
 //! - Persistent GPU backing across queues & reset retirement (`fos-59b1`): retains
 //!   pins through verified detach/reset retirement, refuses cross-queue reuse before
 //!   detach, forged/stale reset replies, delayed ATC completion, and out-of-buffer
 //!   or read-only `TRANSFER_FROM_HOST_3D` targets!
-//! - Polled submission without granting BAR access (`fos-sv7a`): batched polled
-//!   submission refusing direct queue-address programming while preserving guarded
-//!   queue configuration!
 //!
 //! Strictly `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, zero external crates,
 //! fallible `AllocBudget` allocation discipline.
@@ -36,6 +37,7 @@ pub const VIRTIO_F_ACCESS_PLATFORM: u64 = 1u64 << 33;
 pub const VIRTIO_F_RING_PACKED: u64 = 1u64 << 34;
 
 pub const MAX_CHAIN_LEN: usize = 32;
+pub const MAX_QUEUE_SIZE: u16 = 32768;
 pub const MAX_GPU_SG_PAGES: usize = 8192;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +58,10 @@ pub enum GuardError {
     BufferPinnedByLiveDescriptor,
     StaleDescriptorIndex,
     InvalidChainShape,
+    QueueFull,
+    QueueQuarantined,
+    UsedIndexJump,
+    UsedOverlong,
     InvalidMqCommand,
     DuplicateGpuResourceId,
     GpuBackingInUseAcrossQueues,
@@ -122,6 +128,7 @@ pub struct GuardDescRequest {
 pub struct LiveDescriptor {
     pub queue_id: u16,
     pub desc_index: u16,
+    pub chain_head: u16,
     pub generation: u64,
     pub buf_handle: u64,
     pub offset: u64,
@@ -142,7 +149,7 @@ pub struct GpuResourcePin {
     pub detached: bool,
 }
 
-/// Guarded split virtqueue configuration (`fos-sv7a`).
+/// Guarded split virtqueue observable snapshot (`fos-sv7a`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GuardedQueue {
     pub queue_id: u16,
@@ -152,7 +159,134 @@ pub struct GuardedQueue {
     pub used_pfn: u64,
     pub avail_idx: u16,
     pub used_idx: u16,
+    pub in_flight: u16,
+    pub free_descriptors: u16,
+    pub quarantined: bool,
     pub polled_batches: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LiveChain {
+    head: u16,
+    len: u16,
+    generation: u64,
+    writable_capacity: u32,
+}
+
+/// Private per-queue Virtio 1.2 split-ring state: FIFO free list + private `next` links!
+struct QueueState {
+    meta: GuardedQueue,
+    /// FIFO circular buffer of free descriptor indices (oldest reused first!).
+    free: FallibleVec<u16>,
+    free_head: usize,
+    free_len: usize,
+    /// Private copy of each descriptor's `next` link (`DESC_F_NEXT`).
+    next_link: FallibleVec<u16>,
+    /// Live chains keyed by head descriptor slot `0..size`.
+    chains: FallibleVec<Option<LiveChain>>,
+}
+
+impl QueueState {
+    fn try_new(
+        queue_id: u16,
+        size: u16,
+        desc_pfn: u64,
+        avail_pfn: u64,
+        used_pfn: u64,
+        budget: &mut AllocBudget,
+    ) -> Result<Self, GuardError> {
+        let n = usize::from(size);
+        let mut free =
+            FallibleVec::try_with_capacity(n, budget).map_err(|_| GuardError::OutOfMemory)?;
+        let mut next_link =
+            FallibleVec::try_with_capacity(n, budget).map_err(|_| GuardError::OutOfMemory)?;
+        let mut chains =
+            FallibleVec::try_with_capacity(n, budget).map_err(|_| GuardError::OutOfMemory)?;
+        for i in 0..n {
+            free.try_push(i as u16, budget)
+                .map_err(|_| GuardError::OutOfMemory)?;
+            next_link
+                .try_push(0u16, budget)
+                .map_err(|_| GuardError::OutOfMemory)?;
+            chains
+                .try_push(None, budget)
+                .map_err(|_| GuardError::OutOfMemory)?;
+        }
+        Ok(Self {
+            meta: GuardedQueue {
+                queue_id,
+                size,
+                desc_pfn,
+                avail_pfn,
+                used_pfn,
+                avail_idx: 0,
+                used_idx: 0,
+                in_flight: 0,
+                free_descriptors: size,
+                quarantined: false,
+                polled_batches: 0,
+            },
+            free,
+            free_head: 0,
+            free_len: n,
+            next_link,
+            chains,
+        })
+    }
+
+    fn take_free(&mut self) -> u16 {
+        let sz = usize::from(self.meta.size);
+        let idx = self.free.as_slice()[self.free_head];
+        self.free_head = (self.free_head + 1) % sz;
+        self.free_len -= 1;
+        self.meta.free_descriptors = self.free_len as u16;
+        idx
+    }
+
+    fn give_free(&mut self, idx: u16) {
+        let sz = usize::from(self.meta.size);
+        let at = (self.free_head + self.free_len) % sz;
+        if let Some(slot) = self.free.get_mut(at) {
+            *slot = idx;
+        }
+        self.free_len += 1;
+        self.meta.free_descriptors = self.free_len as u16;
+    }
+
+    /// Return taken slots to the front of the FIFO free list in original order on OOM rollback!
+    fn unwind_taken(&mut self, taken: &[u16]) {
+        let sz = usize::from(self.meta.size);
+        for &idx in taken.iter().rev() {
+            self.free_head = (self.free_head + sz - 1) % sz;
+            if let Some(slot) = self.free.get_mut(self.free_head) {
+                *slot = idx;
+            }
+            self.free_len += 1;
+        }
+        self.meta.free_descriptors = self.free_len as u16;
+    }
+
+    fn reset_after_verified_device_reset(&mut self) {
+        let n = usize::from(self.meta.size);
+        for i in 0..n {
+            if let Some(slot) = self.free.get_mut(i) {
+                *slot = i as u16;
+            }
+            if let Some(nl) = self.next_link.get_mut(i) {
+                *nl = 0;
+            }
+            if let Some(ch) = self.chains.get_mut(i) {
+                *ch = None;
+            }
+        }
+        self.free_head = 0;
+        self.free_len = n;
+        self.meta.avail_idx = 0;
+        self.meta.used_idx = 0;
+        self.meta.in_flight = 0;
+        self.meta.free_descriptors = self.meta.size;
+        self.meta.quarantined = false;
+    }
 }
 
 /// Recorded hostile-driver refusal audit entry (`FOS-INV-24`).
@@ -182,7 +316,7 @@ pub struct VirtqueueGuard {
     atc_invalidation_pending: bool,
     max_mq_pairs: u16,
     next_desc_gen: u64,
-    queues: FallibleVec<GuardedQueue>,
+    queues: FallibleVec<QueueState>,
     buffers: FallibleVec<PinnedBufferHandle>,
     live_descs: FallibleVec<LiveDescriptor>,
     gpu_pins: FallibleVec<GpuResourcePin>,
@@ -279,12 +413,16 @@ impl VirtqueueGuard {
         self.refusals.as_slice()
     }
 
+    pub fn live_descriptors(&self) -> &[LiveDescriptor] {
+        self.live_descs.as_slice()
+    }
+
     pub fn queue(&self, queue_id: u16) -> Option<GuardedQueue> {
         self.queues
             .as_slice()
             .iter()
-            .find(|q| q.queue_id == queue_id)
-            .copied()
+            .find(|q| q.meta.queue_id == queue_id)
+            .map(|q| q.meta)
     }
 
     fn record_refusal(&mut self, error: GuardError, detail: u64, budget: &mut AllocBudget) {
@@ -307,7 +445,8 @@ impl VirtqueueGuard {
             self.record_refusal(GuardError::InvalidConfig, win_pa, budget);
             return Err(GuardError::InvalidConfig);
         };
-        if let Some((ts, te)) = page_aligned_span(self.msix.table_pa, self.msix.table_len, page_granule)
+        if let Some((ts, te)) =
+            page_aligned_span(self.msix.table_pa, self.msix.table_len, page_granule)
             && spans_overlap(ws, we, ts, te)
         {
             self.record_refusal(GuardError::MsixAliasOrWriteDenied, win_pa, budget);
@@ -382,7 +521,7 @@ impl VirtqueueGuard {
     }
 
     /// `fos-tjzk`: Build all three split virtqueue rings (descriptor, available, used) from
-    /// validated kernel-pinned buffer handles!
+    /// validated kernel-pinned buffer handles, initializing the per-queue FIFO free list!
     pub fn create_guarded_queue(
         &mut self,
         queue_id: u16,
@@ -392,7 +531,11 @@ impl VirtqueueGuard {
         used_buf_handle: u64,
         budget: &mut AllocBudget,
     ) -> Result<(), GuardError> {
-        if size == 0 || !size.is_power_of_two() || self.queue(queue_id).is_some() {
+        if size == 0
+            || size > MAX_QUEUE_SIZE
+            || !size.is_power_of_two()
+            || self.queue(queue_id).is_some()
+        {
             return Err(GuardError::InvalidConfig);
         }
         if desc_buf_handle == avail_buf_handle
@@ -426,20 +569,9 @@ impl VirtqueueGuard {
         let (desc_pos, desc_pfn) = check_ring(desc_buf_handle, desc_bytes)?;
         let (avail_pos, avail_pfn) = check_ring(avail_buf_handle, avail_bytes)?;
         let (used_pos, used_pfn) = check_ring(used_buf_handle, used_bytes)?;
+        let qstate = QueueState::try_new(queue_id, size, desc_pfn, avail_pfn, used_pfn, budget)?;
         self.queues
-            .try_push(
-                GuardedQueue {
-                    queue_id,
-                    size,
-                    desc_pfn,
-                    avail_pfn,
-                    used_pfn,
-                    avail_idx: 0,
-                    used_idx: 0,
-                    polled_batches: 0,
-                },
-                budget,
-            )
+            .try_push(qstate, budget)
             .map_err(|_| GuardError::OutOfMemory)?;
         // Pin all three queue-ring buffers so the driver can NEVER release or alias them!
         for p in [desc_pos, avail_pos, used_pos] {
@@ -461,7 +593,7 @@ impl VirtqueueGuard {
         if b.pinned_by_queue {
             return Err(GuardError::DuplicateOrInteriorPublication);
         }
-        if req.len == 0 {
+        if req.len == 0 || req.len > u64::from(u32::MAX) {
             return Err(GuardError::InvalidChainShape);
         }
         let end = req
@@ -495,10 +627,12 @@ impl VirtqueueGuard {
         Ok(pos)
     }
 
-    /// `fos-tjzk` + `fos-3kd9` + `fos-sv7a`: Atomically validate a descriptor chain and publish it
-    /// to `queue_id` via mediated polling (ZERO direct BAR access!).
-    /// Rejects out-of-bounds extents, reversed DMA direction, duplicate/interior publication,
-    /// intra-chain overlaps, or excessive chain length BEFORE advancing `avail_idx`!
+    /// `fos-tjzk` + `fos-3kd9` + `fos-sv7a`: Atomically validate a Virtio 1.2 split-ring chain and
+    /// publish it via mediated polling (ZERO direct BAR access!):
+    /// - Allocates slots from the queue's FIFO free list (oldest-first) so out-of-order completions
+    ///   NEVER reuse or overwrite live descriptor slots!
+    /// - Enforces device-readable descriptors before device-writable descriptors (§2.7.13).
+    /// - Advances `avail_idx` by EXACTLY `1` per chain head!
     pub fn poll_submit_chain(
         &mut self,
         queue_id: u16,
@@ -509,7 +643,7 @@ impl VirtqueueGuard {
             .queues
             .as_slice()
             .iter()
-            .position(|q| q.queue_id == queue_id)
+            .position(|q| q.meta.queue_id == queue_id)
         {
             Some(p) => p,
             None => {
@@ -517,22 +651,41 @@ impl VirtqueueGuard {
                 return Err(GuardError::InvalidConfig);
             }
         };
-        let q_size = self.queues.as_slice()[qpos].size;
-        let live_on_queue = self
-            .live_descs
-            .as_slice()
+        if self.queues.as_slice()[qpos].meta.quarantined {
+            self.record_refusal(GuardError::QueueQuarantined, u64::from(queue_id), budget);
+            return Err(GuardError::QueueQuarantined);
+        }
+        let q_size = self.queues.as_slice()[qpos].meta.size;
+        let q_free = self.queues.as_slice()[qpos].free_len;
+        // Virtio 1.2 §2.7.13: all DeviceRead descriptors must precede all DeviceWrite descriptors!
+        let first_write = chain
             .iter()
-            .filter(|d| !d.retired && d.queue_id == queue_id)
-            .count();
+            .position(|d| d.direction == DmaDirection::DeviceWrite)
+            .unwrap_or(chain.len());
+        let order_ok = chain[first_write..]
+            .iter()
+            .all(|d| d.direction == DmaDirection::DeviceWrite);
+        let writable_cap: u64 = chain
+            .iter()
+            .filter(|d| d.direction == DmaDirection::DeviceWrite)
+            .map(|d| d.len)
+            .fold(0u64, u64::saturating_add);
+
         if chain.is_empty()
             || chain.len() > MAX_CHAIN_LEN
-            || live_on_queue + chain.len() > usize::from(q_size)
+            || chain.len() > usize::from(q_size)
+            || !order_ok
+            || writable_cap > u64::from(u32::MAX)
         {
             self.record_refusal(GuardError::InvalidChainShape, chain.len() as u64, budget);
             return Err(GuardError::InvalidChainShape);
         }
+        if chain.len() > q_free {
+            self.record_refusal(GuardError::QueueFull, chain.len() as u64, budget);
+            return Err(GuardError::QueueFull);
+        }
 
-        // Phase 1: Validate EVERY element & pairwise intra-chain exclusivity BEFORE mutating anything!
+        // Phase 1: Validate EVERY element & pairwise intra-chain exclusivity BEFORE taking any slot!
         let mut buf_indices: FallibleVec<usize> =
             FallibleVec::try_with_capacity(chain.len(), budget)
                 .map_err(|_| GuardError::OutOfMemory)?;
@@ -544,7 +697,6 @@ impl VirtqueueGuard {
                     return Err(e);
                 }
             };
-            // Check intra-chain duplicate/interior overlap!
             let req_end = req.offset + req.len;
             for prev in &chain[..i] {
                 if prev.buf_handle == req.buf_handle
@@ -563,19 +715,26 @@ impl VirtqueueGuard {
                 .map_err(|_| GuardError::OutOfMemory)?;
         }
 
-        // Phase 2: Publish descriptors atomically and advance queue avail_idx!
-        let q_size = self.queues.as_slice()[qpos].size;
-        let head_idx = self.queues.as_slice()[qpos].avail_idx % q_size;
+        // Phase 2: Pop `chain.len()` slots from the FIFO free list & publish descriptors atomically!
+        let mut taken = [0u16; MAX_CHAIN_LEN];
+        if let Some(qm) = self.queues.get_mut(qpos) {
+            for slot in taken.iter_mut().take(chain.len()) {
+                *slot = qm.take_free();
+            }
+        }
+        let taken_slice = &taken[..chain.len()];
+        let head_idx = taken_slice[0];
         let desc_gen = self.next_desc_gen;
         let old_desc_len = self.live_descs.len();
-        for (i, req) in chain.iter().enumerate() {
-            let desc_index = (head_idx.wrapping_add(i as u16)) % q_size;
+
+        for (i, (req, &desc_index)) in chain.iter().zip(taken_slice.iter()).enumerate() {
             if self
                 .live_descs
                 .try_push(
                     LiveDescriptor {
                         queue_id,
                         desc_index,
+                        chain_head: head_idx,
                         generation: desc_gen,
                         buf_handle: req.buf_handle,
                         offset: req.offset,
@@ -587,27 +746,192 @@ impl VirtqueueGuard {
                 )
                 .is_err()
             {
+                // Exact atomic rollback: pop pushed descriptors AND unwind FIFO free list!
                 while self.live_descs.len() > old_desc_len {
                     let _ = self.live_descs.pop();
                 }
+                if let Some(qm) = self.queues.get_mut(qpos) {
+                    qm.unwind_taken(taken_slice);
+                }
                 return Err(GuardError::OutOfMemory);
             }
+            let _ = i;
+        }
+
+        // Link private `next_link`, register `LiveChain`, pin buffers, and advance `avail_idx += 1`!
+        if let Some(qm) = self.queues.get_mut(qpos) {
+            for i in 0..chain.len() {
+                let cur = taken_slice[i];
+                let next = taken_slice.get(i + 1).copied().unwrap_or(0);
+                if let Some(nl) = qm.next_link.get_mut(usize::from(cur)) {
+                    *nl = next;
+                }
+            }
+            if let Some(ch) = qm.chains.get_mut(usize::from(head_idx)) {
+                *ch = Some(LiveChain {
+                    head: head_idx,
+                    len: chain.len() as u16,
+                    generation: desc_gen,
+                    writable_capacity: writable_cap as u32,
+                });
+            }
+            qm.meta.avail_idx = qm.meta.avail_idx.wrapping_add(1);
+            qm.meta.in_flight += 1;
+            qm.meta.polled_batches += 1;
         }
         for &bpos in buf_indices.as_slice() {
             if let Some(bm) = self.buffers.get_mut(bpos) {
                 bm.live_desc_pins += 1;
             }
         }
-        if let Some(qm) = self.queues.get_mut(qpos) {
-            qm.avail_idx = qm.avail_idx.wrapping_add(chain.len() as u16);
-            qm.polled_batches += 1;
-        }
         self.next_desc_gen += 1;
         Ok((head_idx, desc_gen))
     }
 
-    /// Complete a live descriptor index + generation, unpinning its buffer handle.
-    /// Rejects reusing or completing an already-retired or mismatched generation index!
+    /// Validate a device `used` ring element `(seen_used_idx, head_id, written_len)` and retire the
+    /// ENTIRE chain atomically (`§11.3` Live references):
+    /// - Rejects `seen_used_idx` advancing by more than `in_flight` (`UsedIndexJump`).
+    /// - Rejects out-of-range `head_id`, free/interior/duplicate heads (`StaleDescriptorIndex`),
+    ///   and `written_len > writable_capacity` (`UsedOverlong`).
+    /// - ANY anomaly sets sticky `quarantined = true` on the queue until verified device reset and
+    ///   frees NOTHING!
+    pub fn reap_used_element(
+        &mut self,
+        queue_id: u16,
+        seen_used_idx: u16,
+        head_id: u32,
+        written_len: u32,
+        expected_gen: Option<u64>,
+        budget: &mut AllocBudget,
+    ) -> Result<u64, GuardError> {
+        let qpos = match self
+            .queues
+            .as_slice()
+            .iter()
+            .position(|q| q.meta.queue_id == queue_id)
+        {
+            Some(p) => p,
+            None => {
+                self.record_refusal(GuardError::InvalidConfig, u64::from(queue_id), budget);
+                return Err(GuardError::InvalidConfig);
+            }
+        };
+        let q_meta = self.queues.as_slice()[qpos].meta;
+        if q_meta.quarantined {
+            self.record_refusal(GuardError::QueueQuarantined, u64::from(queue_id), budget);
+            return Err(GuardError::QueueQuarantined);
+        }
+        let advanced = seen_used_idx.wrapping_sub(q_meta.used_idx);
+        if advanced == 0 || advanced > q_meta.in_flight {
+            if let Some(qm) = self.queues.get_mut(qpos) {
+                qm.meta.quarantined = true;
+            }
+            self.record_refusal(GuardError::UsedIndexJump, u64::from(advanced), budget);
+            return Err(GuardError::UsedIndexJump);
+        }
+        if head_id >= u32::from(q_meta.size) {
+            if let Some(qm) = self.queues.get_mut(qpos) {
+                qm.meta.quarantined = true;
+            }
+            self.record_refusal(GuardError::StaleDescriptorIndex, u64::from(head_id), budget);
+            return Err(GuardError::StaleDescriptorIndex);
+        }
+        let head = head_id as u16;
+        let Some(chain) = self.queues.as_slice()[qpos].chains.as_slice()[usize::from(head)] else {
+            if let Some(qm) = self.queues.get_mut(qpos) {
+                qm.meta.quarantined = true;
+            }
+            self.record_refusal(GuardError::StaleDescriptorIndex, u64::from(head), budget);
+            return Err(GuardError::StaleDescriptorIndex);
+        };
+        if let Some(exp) = expected_gen
+            && chain.generation != exp
+        {
+            if let Some(qm) = self.queues.get_mut(qpos) {
+                qm.meta.quarantined = true;
+            }
+            self.record_refusal(GuardError::StaleDescriptorIndex, u64::from(head), budget);
+            return Err(GuardError::StaleDescriptorIndex);
+        }
+        if written_len > chain.writable_capacity {
+            if let Some(qm) = self.queues.get_mut(qpos) {
+                qm.meta.quarantined = true;
+            }
+            self.record_refusal(GuardError::UsedOverlong, u64::from(written_len), budget);
+            return Err(GuardError::UsedOverlong);
+        }
+
+        // Valid used element: walk private `next_link`, return ALL chain slots to FIFO tail,
+        // retire ALL descriptors in the chain, unpin EVERY buffer, and advance `used_idx += 1`!
+        let mut chain_slots = [0u16; MAX_CHAIN_LEN];
+        let mut cursor = head;
+        for slot in chain_slots.iter_mut().take(usize::from(chain.len)) {
+            *slot = cursor;
+            cursor = self.queues.as_slice()[qpos].next_link.as_slice()[usize::from(cursor)];
+        }
+        if let Some(qm) = self.queues.get_mut(qpos) {
+            for &s in chain_slots.iter().take(usize::from(chain.len)) {
+                qm.give_free(s);
+            }
+            if let Some(ch) = qm.chains.get_mut(usize::from(head)) {
+                *ch = None;
+            }
+            qm.meta.in_flight -= 1;
+            qm.meta.used_idx = qm.meta.used_idx.wrapping_add(1);
+        }
+        for i in 0..self.live_descs.len() {
+            let d = self.live_descs.as_slice()[i];
+            if !d.retired
+                && d.queue_id == queue_id
+                && d.chain_head == head
+                && d.generation == chain.generation
+            {
+                if let Some(dm) = self.live_descs.get_mut(i) {
+                    dm.retired = true;
+                }
+                if let Some(bpos) = self
+                    .buffers
+                    .as_slice()
+                    .iter()
+                    .position(|b| b.handle_id == d.buf_handle)
+                    && let Some(bm) = self.buffers.get_mut(bpos)
+                {
+                    bm.live_desc_pins = bm.live_desc_pins.saturating_sub(1);
+                }
+            }
+        }
+        Ok(chain.generation)
+    }
+
+    /// Complete a live chain by head index + expected generation + device written length!
+    pub fn complete_chain(
+        &mut self,
+        queue_id: u16,
+        head_idx: u16,
+        expected_gen: u64,
+        written_len: u32,
+        budget: &mut AllocBudget,
+    ) -> Result<(), GuardError> {
+        let next_used = match self.queue(queue_id) {
+            Some(q) => q.used_idx.wrapping_add(1),
+            None => {
+                self.record_refusal(GuardError::InvalidConfig, u64::from(queue_id), budget);
+                return Err(GuardError::InvalidConfig);
+            }
+        };
+        let _ = self.reap_used_element(
+            queue_id,
+            next_used,
+            u32::from(head_idx),
+            written_len,
+            Some(expected_gen),
+            budget,
+        )?;
+        Ok(())
+    }
+
+    /// Compatible single-call completion wrapper retiring the full chain rooted at `desc_index`.
+    /// Any stale/duplicate completion quarantines the queue until verified reset!
     pub fn complete_descriptor(
         &mut self,
         queue_id: u16,
@@ -615,45 +939,36 @@ impl VirtqueueGuard {
         expected_gen: u64,
         budget: &mut AllocBudget,
     ) -> Result<(), GuardError> {
-        let pos = match self.live_descs.as_slice().iter().position(|d| {
-            d.queue_id == queue_id
-                && d.desc_index == desc_index
-                && d.generation == expected_gen
-                && !d.retired
-        }) {
-            Some(p) => p,
-            None => {
-                self.record_refusal(GuardError::StaleDescriptorIndex, u64::from(desc_index), budget);
-                return Err(GuardError::StaleDescriptorIndex);
-            }
-        };
-        let hid = self.live_descs.as_slice()[pos].buf_handle;
-        if let Some(dm) = self.live_descs.get_mut(pos) {
-            dm.retired = true;
-        }
-        if let Some(bpos) = self
-            .buffers
-            .as_slice()
-            .iter()
-            .position(|b| b.handle_id == hid)
-            && let Some(bm) = self.buffers.get_mut(bpos)
-        {
-            bm.live_desc_pins = bm.live_desc_pins.saturating_sub(1);
-        }
-        if let Some(qpos) = self
+        let Some(qpos) = self
             .queues
             .as_slice()
             .iter()
-            .position(|q| q.queue_id == queue_id)
-            && let Some(qm) = self.queues.get_mut(qpos)
-        {
-            qm.used_idx = qm.used_idx.wrapping_add(1);
+            .position(|q| q.meta.queue_id == queue_id)
+        else {
+            self.record_refusal(GuardError::InvalidConfig, u64::from(queue_id), budget);
+            return Err(GuardError::InvalidConfig);
+        };
+        let q = self.queues.as_slice()[qpos].meta;
+        if q.quarantined {
+            self.record_refusal(GuardError::QueueQuarantined, u64::from(queue_id), budget);
+            return Err(GuardError::QueueQuarantined);
         }
-        Ok(())
+        if q.in_flight == 0 {
+            if let Some(qm) = self.queues.get_mut(qpos) {
+                qm.meta.quarantined = true;
+            }
+            self.record_refusal(
+                GuardError::StaleDescriptorIndex,
+                u64::from(desc_index),
+                budget,
+            );
+            return Err(GuardError::StaleDescriptorIndex);
+        }
+        self.complete_chain(queue_id, desc_index, expected_gen, 0, budget)
     }
 
-    /// Release a buffer handle — STRICTLY REFUSED while any live descriptor, GPU backing pin,
-    /// or delayed ATC invalidation holds it (`FOS-INV-24`, `fos-3kd9`, `fos-59b1`)!
+    /// Release a buffer handle — STRICTLY REFUSED while any queue ring, live descriptor, GPU backing
+    /// pin, or delayed ATC invalidation holds it (`FOS-INV-24`, `fos-3kd9`, `fos-59b1`)!
     pub fn release_buffer(
         &mut self,
         handle_id: u64,
@@ -696,7 +1011,11 @@ impl VirtqueueGuard {
             || requested_pairs == 0
             || requested_pairs > self.max_mq_pairs
         {
-            self.record_refusal(GuardError::InvalidMqCommand, u64::from(requested_pairs), budget);
+            self.record_refusal(
+                GuardError::InvalidMqCommand,
+                u64::from(requested_pairs),
+                budget,
+            );
             return Err(GuardError::InvalidMqCommand);
         }
         Ok(())
@@ -704,8 +1023,6 @@ impl VirtqueueGuard {
 
     /// `fos-59b1` + `fos-3kd9`: Attach a persistent virtio-gpu backing to `resource_id` on `queue_id`,
     /// synthesizing immutable `virtio_gpu_mem_entry[]` scatter-gather count (up to 8,192 pages!).
-    /// Rejects duplicate live resource IDs, cross-queue reuse before detach, out-of-buffer extents,
-    /// readback into read-only/sealed/executable targets, and excessive fragmentation!
     #[allow(clippy::too_many_arguments)]
     pub fn gpu_attach_backing(
         &mut self,
@@ -763,7 +1080,6 @@ impl VirtqueueGuard {
                 return Err(GuardError::GpuCommandOutOfBounds);
             }
         };
-        // Reject reusing the SAME backing buffer across another queue before explicit detach!
         if self.gpu_pins.as_slice().iter().any(|p| {
             !p.detached
                 && p.buf_handle == buf_handle
@@ -844,7 +1160,8 @@ impl VirtqueueGuard {
     }
 
     /// `fos-59b1`: Complete verified reset retirement ONLY on matching `reset_epoch` (rejects forged
-    /// / stale reset replies without unpinning buffers!).
+    /// / stale reset replies without unpinning buffers!), restoring every queue's FIFO free list and
+    /// clearing any sticky quarantine!
     pub fn complete_verified_reset(
         &mut self,
         reply_epoch: u64,
@@ -860,7 +1177,6 @@ impl VirtqueueGuard {
             return Err(GuardError::DelayedAtcPending);
         }
         self.atc_invalidation_pending = false;
-        // Verified reset retires all remaining live descriptors & GPU pins cleanly!
         for i in 0..self.live_descs.len() {
             if let Some(d) = self.live_descs.get_mut(i) {
                 d.retired = true;
@@ -877,15 +1193,89 @@ impl VirtqueueGuard {
                 b.live_gpu_pins = 0;
             }
         }
+        for i in 0..self.queues.len() {
+            if let Some(q) = self.queues.get_mut(i) {
+                q.reset_after_verified_device_reset();
+            }
+        }
         Ok(())
     }
 
-    /// Independent `FOS-INV-24` invariant verifier checking exact pin counts & zero unpinned live refs!
+    /// Independent `FOS-INV-24` invariant oracle:
+    /// - Unique live `(queue_id, desc_index)` pairs (catches ANY out-of-order slot overwrite!).
+    /// - Exact partition of every queue's `0..size` slots across FIFO free list and live chains!
+    /// - Exact `in_flight` chain count and `free_descriptors` match!
+    /// - Exact buffer `live_desc_pins` / `live_gpu_pins` and zero released-while-pinned!
     pub fn verify_invariants(&self) -> Result<(), GuardError> {
+        // 1. Live `(queue_id, desc_index)` uniqueness check!
+        let descs = self.live_descs.as_slice();
+        for (i, a) in descs.iter().enumerate() {
+            if a.retired {
+                continue;
+            }
+            for b in &descs[(i + 1)..] {
+                if !b.retired && a.queue_id == b.queue_id && a.desc_index == b.desc_index {
+                    return Err(GuardError::InvariantViolation(
+                        "duplicate live (queue_id, desc_index) descriptor slot (FOS-INV-24)",
+                    ));
+                }
+            }
+        }
+
+        // 2. Per-queue exact free-list + live-descriptor partition & chain census!
+        for q in self.queues.as_slice() {
+            let sz = usize::from(q.meta.size);
+            if q.free_len > sz || usize::from(q.meta.free_descriptors) != q.free_len {
+                return Err(GuardError::InvariantViolation("queue free_len mismatch"));
+            }
+            let live_count = descs
+                .iter()
+                .filter(|d| !d.retired && d.queue_id == q.meta.queue_id)
+                .count();
+            if q.free_len + live_count != sz {
+                return Err(GuardError::InvariantViolation(
+                    "queue free_len + live_descs != queue size",
+                ));
+            }
+            let mut chain_count = 0u16;
+            let mut chain_desc_sum = 0usize;
+            for (slot_idx, opt) in q.chains.as_slice().iter().enumerate() {
+                if let Some(c) = opt {
+                    if usize::from(c.head) != slot_idx {
+                        return Err(GuardError::InvariantViolation("chain head mismatch"));
+                    }
+                    chain_count += 1;
+                    chain_desc_sum += usize::from(c.len);
+                }
+            }
+            if chain_count != q.meta.in_flight || chain_desc_sum != live_count {
+                return Err(GuardError::InvariantViolation(
+                    "queue in_flight chains diverged from live descriptors",
+                ));
+            }
+            // Verify EVERY slot `0..sz` appears in EXACTLY ONE of: free list OR live descriptors!
+            for s in 0..q.meta.size {
+                let mut in_free = 0usize;
+                for k in 0..q.free_len {
+                    if q.free.as_slice()[(q.free_head + k) % sz] == s {
+                        in_free += 1;
+                    }
+                }
+                let in_live = descs
+                    .iter()
+                    .filter(|d| !d.retired && d.queue_id == q.meta.queue_id && d.desc_index == s)
+                    .count();
+                if in_free + in_live != 1 {
+                    return Err(GuardError::InvariantViolation(
+                        "descriptor slot lost, duplicated, or simultaneously free and live",
+                    ));
+                }
+            }
+        }
+
+        // 3. Exact buffer pin counts and zero released-while-pinned!
         for b in self.buffers.as_slice() {
-            let actual_desc = self
-                .live_descs
-                .as_slice()
+            let actual_desc = descs
                 .iter()
                 .filter(|d| !d.retired && d.buf_handle == b.handle_id)
                 .count() as u32;

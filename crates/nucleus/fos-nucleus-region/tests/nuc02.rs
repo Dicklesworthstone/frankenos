@@ -1501,6 +1501,10 @@ fn verify_nuc12_and_sec02_unit_suite() {
     ev.register_handle(1, 0, ObjectKind::File, &mut alloc)
         .unwrap();
     assert_eq!(
+        ev.register_handle(1, 0, ObjectKind::File, &mut alloc),
+        Err(EvidenceError::HandleNotOwnedByCaller)
+    );
+    assert_eq!(
         ev.audited_sync_handle_move(1, 1, 0, 999, false, &mut alloc),
         Err(EvidenceError::InvalidRegion)
     );
@@ -1694,6 +1698,23 @@ fn verify_sto02_and_nuc19_unit_suite() {
         .unwrap();
     assert_eq!(&page[..14], b"franken-bootfs");
     assert!(page[14..BOOTFS_PAGE_SIZE].iter().all(|&b| b == 0));
+    // Cross-archive handle forgery MUST be rejected even when object_id overlaps!
+    let other_built = build_bootfs(
+        &[BootfsInput {
+            path: "/other.txt",
+            mode: MODE_READ,
+            body: b"different-archive-bytes",
+        }],
+        &mut alloc,
+    )
+    .unwrap();
+    let mut other_ar =
+        BootfsArchive::mount(other_built.image.as_slice(), Some(other_built.root_digest), &mut alloc)
+            .unwrap();
+    assert_eq!(
+        other_ar.fault_page_from_image(&hello, 0, other_built.image.as_slice(), &mut alloc),
+        Err(BootfsError::FileNotFound)
+    );
 
     // 3. NUC.19: MSI-X zero-length rejection, queue-ring handle aliasing refused, and queue-full
     //    chain refused BEFORE advancing avail_idx!
@@ -1779,6 +1800,218 @@ fn verify_sto02_and_nuc19_unit_suite() {
     assert_eq!(g.queue(0).unwrap().avail_idx, 0);
     g.verify_invariants().unwrap();
 
+    // 4. NUC.19 CopperGate `#48155`/`#48161` regression: 4-slot queue out-of-order completion!
+    //    Chain A takes [0, 1], Chain B takes [2, 3], complete B FIRST, submit Chain C ->
+    //    Chain C MUST take [2, 3] (oldest freed!) and NEVER touch live [0, 1], while avail_idx
+    //    advances by 1 per chain and used_idx advances by 1 per completed chain!
+    let mut ooo = VirtqueueGuard::negotiate(
+        VirtioDeviceClass::Block,
+        false,
+        VIRTIO_F_VERSION_1,
+        true,
+        false,
+        MsixWindow {
+            table_pa: 0xFEB0_2000,
+            table_len: 0x1000,
+            pba_pa: 0xFEB0_3000,
+            pba_len: 0x1000,
+        },
+        1,
+    )
+    .unwrap();
+    for hid in 1..=6u64 {
+        ooo.register_buffer(hid, 0x200 + hid, 4096, rw, false, false, &mut alloc)
+            .unwrap();
+    }
+    ooo.create_guarded_queue(0, 4, 1, 2, 3, &mut alloc).unwrap();
+    // DeviceWrite before DeviceRead violates Virtio 1.2 §2.7.13 -> refused BEFORE taking slots!
+    assert_eq!(
+        ooo.poll_submit_chain(
+            0,
+            &[
+                GuardDescRequest {
+                    buf_handle: 4,
+                    offset: 0,
+                    len: 64,
+                    direction: DmaDirection::DeviceWrite,
+                },
+                GuardDescRequest {
+                    buf_handle: 4,
+                    offset: 64,
+                    len: 64,
+                    direction: DmaDirection::DeviceRead,
+                },
+            ],
+            &mut alloc
+        ),
+        Err(GuardError::InvalidChainShape)
+    );
+    let (head_a, gen_a) = ooo
+        .poll_submit_chain(
+            0,
+            &[
+                GuardDescRequest {
+                    buf_handle: 4,
+                    offset: 0,
+                    len: 64,
+                    direction: DmaDirection::DeviceRead,
+                },
+                GuardDescRequest {
+                    buf_handle: 4,
+                    offset: 64,
+                    len: 128,
+                    direction: DmaDirection::DeviceWrite,
+                },
+            ],
+            &mut alloc,
+        )
+        .unwrap();
+    let (head_b, gen_b) = ooo
+        .poll_submit_chain(
+            0,
+            &[
+                GuardDescRequest {
+                    buf_handle: 5,
+                    offset: 0,
+                    len: 64,
+                    direction: DmaDirection::DeviceRead,
+                },
+                GuardDescRequest {
+                    buf_handle: 5,
+                    offset: 64,
+                    len: 128,
+                    direction: DmaDirection::DeviceWrite,
+                },
+            ],
+            &mut alloc,
+        )
+        .unwrap();
+    assert_eq!(head_a, 0);
+    assert_eq!(head_b, 2);
+    assert_eq!(ooo.queue(0).unwrap().avail_idx, 2);
+    assert_eq!(ooo.queue(0).unwrap().in_flight, 2);
+    assert_eq!(ooo.queue(0).unwrap().free_descriptors, 0);
+    // Queue full -> QueueFull!
+    assert_eq!(
+        ooo.poll_submit_chain(
+            0,
+            &[GuardDescRequest {
+                buf_handle: 6,
+                offset: 0,
+                len: 64,
+                direction: DmaDirection::DeviceRead,
+            }],
+            &mut alloc
+        ),
+        Err(GuardError::QueueFull)
+    );
+    // Complete Chain B FIRST (out of order!) with written_len=128 (within writable_capacity=128)!
+    ooo.complete_chain(0, head_b, gen_b, 128, &mut alloc)
+        .unwrap();
+    assert_eq!(ooo.queue(0).unwrap().used_idx, 1);
+    assert_eq!(ooo.queue(0).unwrap().in_flight, 1);
+    assert_eq!(ooo.queue(0).unwrap().free_descriptors, 2);
+    // Submit Chain C (2 descriptors) -> MUST receive slots [2, 3], NEVER touching live Chain A [0, 1]!
+    let (head_c, gen_c) = ooo
+        .poll_submit_chain(
+            0,
+            &[
+                GuardDescRequest {
+                    buf_handle: 6,
+                    offset: 0,
+                    len: 64,
+                    direction: DmaDirection::DeviceRead,
+                },
+                GuardDescRequest {
+                    buf_handle: 6,
+                    offset: 64,
+                    len: 128,
+                    direction: DmaDirection::DeviceWrite,
+                },
+            ],
+            &mut alloc,
+        )
+        .unwrap();
+    assert_eq!(head_c, 2);
+    assert_eq!(ooo.queue(0).unwrap().avail_idx, 3);
+    assert_eq!(ooo.queue(0).unwrap().in_flight, 2);
+    ooo.verify_invariants().unwrap();
+    // Used-ring anomaly: overlong written_len > 128 quarantines queue & frees NOTHING!
+    assert_eq!(
+        ooo.complete_chain(0, head_a, gen_a, 129, &mut alloc),
+        Err(GuardError::UsedOverlong)
+    );
+    assert!(ooo.queue(0).unwrap().quarantined);
+    assert_eq!(ooo.queue(0).unwrap().in_flight, 2);
+    // Subsequent submit or reap on quarantined queue fails closed with QueueQuarantined!
+    assert_eq!(
+        ooo.complete_chain(0, head_c, gen_c, 64, &mut alloc),
+        Err(GuardError::QueueQuarantined)
+    );
+    // Verified device reset clears quarantine, retires pins, and restores full FIFO free list!
+    let ep = ooo.begin_device_reset(false);
+    ooo.complete_verified_reset(ep, true, &mut alloc).unwrap();
+    assert!(!ooo.queue(0).unwrap().quarantined);
+    assert_eq!(ooo.queue(0).unwrap().free_descriptors, 4);
+    assert_eq!(ooo.queue(0).unwrap().avail_idx, 0);
+    assert_eq!(ooo.queue(0).unwrap().used_idx, 0);
+    // Also test UsedIndexJump and non-head interior descriptor index quarantine!
+    let (h1, _) = ooo
+        .poll_submit_chain(
+            0,
+            &[
+                GuardDescRequest {
+                    buf_handle: 4,
+                    offset: 0,
+                    len: 64,
+                    direction: DmaDirection::DeviceRead,
+                },
+                GuardDescRequest {
+                    buf_handle: 4,
+                    offset: 64,
+                    len: 64,
+                    direction: DmaDirection::DeviceWrite,
+                },
+            ],
+            &mut alloc,
+        )
+        .unwrap();
+    assert_eq!(h1, 0);
+    // UsedIndexJump: seen_used_idx=2 while only 1 chain in flight!
+    assert_eq!(
+        ooo.reap_used_element(0, 2, 0, 0, None, &mut alloc),
+        Err(GuardError::UsedIndexJump)
+    );
+    let ep2 = ooo.begin_device_reset(false);
+    ooo.complete_verified_reset(ep2, true, &mut alloc).unwrap();
+    let _ = ooo
+        .poll_submit_chain(
+            0,
+            &[
+                GuardDescRequest {
+                    buf_handle: 4,
+                    offset: 0,
+                    len: 64,
+                    direction: DmaDirection::DeviceRead,
+                },
+                GuardDescRequest {
+                    buf_handle: 4,
+                    offset: 64,
+                    len: 64,
+                    direction: DmaDirection::DeviceWrite,
+                },
+            ],
+            &mut alloc,
+        )
+        .unwrap();
+    // Interior slot index 1 (not a chain head!) MUST be rejected with StaleDescriptorIndex & quarantined!
+    assert_eq!(
+        ooo.reap_used_element(0, 1, 1, 0, None, &mut alloc),
+        Err(GuardError::StaleDescriptorIndex)
+    );
+    assert!(ooo.queue(0).unwrap().quarantined);
+    ooo.verify_invariants().unwrap();
+
     // NUC.16 G1 (`fos-eq97v`): cross-instance lock acquisition denied, retired instance denies
     // pivot & hold acquisition, and panic at core_depth > 0 produces crashpack!
     verify_nuc16_unit_suite();
@@ -1790,17 +2023,41 @@ fn verify_nuc16_unit_suite() {
     };
     let mut alloc = AllocBudget::unlimited();
     let mut rt = ContainmentRuntime::new(128);
-    let a = rt.create_instance(1, 1, 0x1000, 8, 500, &mut alloc).unwrap();
-    let b = rt.create_instance(2, 2, 0x2000, 8, 500, &mut alloc).unwrap();
+    let a = rt.create_instance(1, 1, 0x1000_0000, 8, 500, &mut alloc).unwrap();
+    let b = rt.create_instance(2, 2, 0x2000_0000, 8, 500, &mut alloc).unwrap();
+    // Overlapping arena with active instance `a` (`0x1000_0000..0x1000_8000`) MUST be denied!
+    assert_eq!(
+        rt.create_instance(3, 3, 0x1000_4000, 4, 500, &mut alloc),
+        Err(ContainmentError::CrossArenaAccessDenied)
+    );
     rt.register_thread(1, a, 0xAA00, &mut alloc).unwrap();
+    assert_eq!(
+        rt.register_thread(1, a, 0xAA01, &mut alloc),
+        Err(ContainmentError::InvalidThread)
+    );
     rt.register_thread(2, b, 0xBB00, &mut alloc).unwrap();
     rt.create_lock(1, a, &mut alloc).unwrap();
+    assert_eq!(
+        rt.create_lock(1, a, &mut alloc),
+        Err(ContainmentError::InvalidLock)
+    );
+    // Recursive self-acquire by current owner MUST be refused!
+    assert_eq!(rt.lock_acquire_or_wait(1, 1, 5), Ok(true));
+    assert_eq!(rt.lock_acquire_or_wait(1, 1, 5), Err(ContainmentError::InvalidLock));
     assert_eq!(
         rt.lock_acquire_or_wait(1, 2, 1),
         Err(ContainmentError::CrossArenaAccessDenied)
     );
     rt.inject_component_fault(a, 1, ComponentFaultKind::WatchdogExpiry, &mut alloc)
         .unwrap();
+    assert_eq!(
+        rt.enter_core_mutation(1),
+        Err(ContainmentError::InstanceFaulted)
+    );
+    assert_eq!(
+        rt.expire_nested_handler_during_core(1, true, &mut alloc),
+        Err(ContainmentError::InstanceFaulted)
+    );
     assert_eq!(
         rt.interrupt_pivot(1, PivotStep::CoreSide, a),
         Err(ContainmentError::InstanceFaulted)
@@ -1880,5 +2137,54 @@ fn verify_sec04_unit_suite() {
         Err(LabelError::EndorsementPolicyStale)
     );
     assert_eq!(eng.sink_outputs_emitted(), 0);
+    // DEC-61: adding an edge from high-confidentiality node to low-clearance reader MUST refuse at creation!
+    eng.add_node(
+        2,
+        InfoLabel::new(CAT_SECRET_CRED, Integrity::Operator, TAINT_NONE),
+        Clearance {
+            max_conf: CAT_SECRET_CRED,
+            min_integrity: Integrity::Untrusted,
+            allowed_taint: 0,
+        },
+        &mut alloc,
+    )
+    .unwrap();
+    assert_eq!(
+        eng.add_edge(2, 1, false, &mut alloc),
+        Err(LabelError::FlowDeniedByClearance)
+    );
+    // Duplicate receipt_id and zero-use receipt MUST be refused!
+    assert_eq!(
+        eng.issue_endorsement(
+            EndorsementReceipt {
+                receipt_id: 1,
+                sink_id: 1,
+                artifact_digest: 42,
+                policy_revision: 3,
+                clears_taint: TAINT_EXTERNAL_TEXT,
+                endorses_to_integrity: Integrity::Agent,
+                releases_conf: 0,
+                remaining_uses: 1,
+            },
+            &mut alloc,
+        ),
+        Err(LabelError::EndorsementScopeDenied)
+    );
+    assert_eq!(
+        eng.issue_endorsement(
+            EndorsementReceipt {
+                receipt_id: 2,
+                sink_id: 1,
+                artifact_digest: 42,
+                policy_revision: 3,
+                clears_taint: TAINT_EXTERNAL_TEXT,
+                endorses_to_integrity: Integrity::Agent,
+                releases_conf: 0,
+                remaining_uses: 0,
+            },
+            &mut alloc,
+        ),
+        Err(LabelError::EndorsementScopeDenied)
+    );
     eng.verify_invariants().unwrap();
 }

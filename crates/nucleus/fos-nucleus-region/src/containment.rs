@@ -253,6 +253,26 @@ impl ContainmentRuntime {
         {
             return Err(ContainmentError::DuplicateProtectionKey);
         }
+        let Some(arena_bytes) = arena_pages.checked_mul(4096) else {
+            return Err(ContainmentError::CrossArenaAccessDenied);
+        };
+        let Some(arena_end) = arena_base.checked_add(arena_bytes) else {
+            return Err(ContainmentError::CrossArenaAccessDenied);
+        };
+        if self.instances.as_slice().iter().any(|inst| {
+            if inst.state != InstanceState::Active {
+                return false;
+            }
+            let Some(other_bytes) = inst.arena_pages.checked_mul(4096) else {
+                return true;
+            };
+            let Some(other_end) = inst.arena_base.checked_add(other_bytes) else {
+                return true;
+            };
+            arena_base < other_end && inst.arena_base < arena_end
+        }) {
+            return Err(ContainmentError::CrossArenaAccessDenied);
+        }
         if self.current_free_frames < arena_pages {
             return Err(ContainmentError::OutOfMemory);
         }
@@ -288,6 +308,14 @@ impl ContainmentRuntime {
         let inst = self.instance(instance)?;
         if inst.state != InstanceState::Active {
             return Err(ContainmentError::InstanceFaulted);
+        }
+        if self
+            .threads
+            .as_slice()
+            .iter()
+            .any(|t| t.thread_id == thread_id)
+        {
+            return Err(ContainmentError::InvalidThread);
         }
         self.threads
             .try_push(
@@ -358,6 +386,9 @@ impl ContainmentRuntime {
         if inst.state != InstanceState::Active {
             return Err(ContainmentError::InstanceFaulted);
         }
+        if self.locks.as_slice().iter().any(|l| l.lock_id == lock_id) {
+            return Err(ContainmentError::InvalidLock);
+        }
         self.locks
             .try_push(
                 InstanceLock {
@@ -399,6 +430,9 @@ impl ContainmentRuntime {
         }
         if self.threads.as_slice()[tpos].stopped_at_rendezvous {
             return Err(ContainmentError::InstanceFaulted);
+        }
+        if l.owner_thread == Some(thread_id) {
+            return Err(ContainmentError::InvalidLock);
         }
         if l.owner_thread.is_none() {
             if let Some(lm) = self.locks.get_mut(lpos) {
@@ -459,6 +493,10 @@ impl ContainmentRuntime {
             .iter()
             .position(|t| t.thread_id == thread_id)
             .ok_or(ContainmentError::InvalidThread)?;
+        let t = self.threads.as_slice()[tpos];
+        if t.stopped_at_rendezvous || self.instance(t.instance)?.state != InstanceState::Active {
+            return Err(ContainmentError::InstanceFaulted);
+        }
         if let Some(tm) = self.threads.get_mut(tpos) {
             tm.core_depth += 1;
             tm.core_mutation_in_progress = true;
@@ -484,6 +522,9 @@ impl ContainmentRuntime {
             .position(|t| t.thread_id == thread_id)
             .ok_or(ContainmentError::InvalidThread)?;
         let t = self.threads.as_slice()[tpos];
+        if self.instance(t.instance)?.state != InstanceState::Active {
+            return Err(ContainmentError::InstanceFaulted);
+        }
         if t.core_depth == 0 {
             self.inject_component_fault(t.instance, thread_id, ComponentFaultKind::HandlerTimeout, budget)?;
             return Ok(true);

@@ -464,7 +464,10 @@ pub fn build_bootfs(
     let raw_meta_end = page_hashes_offset
         .checked_add(page_hashes_bytes)
         .ok_or(BootfsError::MalformedOffset)?;
-    let bodies_offset = raw_meta_end.div_ceil(BOOTFS_PAGE_SIZE as u64) * (BOOTFS_PAGE_SIZE as u64);
+    let bodies_offset = raw_meta_end
+        .div_ceil(BOOTFS_PAGE_SIZE as u64)
+        .checked_mul(BOOTFS_PAGE_SIZE as u64)
+        .ok_or(BootfsError::MalformedOffset)?;
     let total_body_bytes = (total_pages as u64)
         .checked_mul(BOOTFS_PAGE_SIZE as u64)
         .ok_or(BootfsError::MalformedOffset)?;
@@ -876,6 +879,14 @@ impl BootfsArchive {
             .as_slice()
             .get(obj.entry_index as usize)
             .ok_or(BootfsError::FileNotFound)?;
+        if e.file_hash != obj.file_hash
+            || e.body_offset != obj.body_offset
+            || e.body_len != obj.body_len
+            || e.page_count != obj.page_count
+            || e.mode != obj.mode
+        {
+            return Err(BootfsError::FileNotFound);
+        }
         if page_index >= e.page_count {
             return Err(BootfsError::PageOutOfRange);
         }
@@ -913,6 +924,14 @@ impl BootfsArchive {
             .as_slice()
             .get(obj.entry_index as usize)
             .ok_or(BootfsError::FileNotFound)?;
+        if e.file_hash != obj.file_hash
+            || e.body_offset != obj.body_offset
+            || e.body_len != obj.body_len
+            || e.page_count != obj.page_count
+            || e.mode != obj.mode
+        {
+            return Err(BootfsError::FileNotFound);
+        }
         if page_index >= e.page_count {
             return Err(BootfsError::PageOutOfRange);
         }

@@ -797,6 +797,9 @@ impl EvidenceRuntime {
         if !self.regions.as_slice().iter().any(|r| r.region == owner_region) {
             return Err(EvidenceError::InvalidRegion);
         }
+        if self.handles.as_slice().iter().any(|h| h.handle_id == handle_id) {
+            return Err(EvidenceError::HandleNotOwnedByCaller);
+        }
         self.handles
             .try_push(
                 SimulatedHandle {
@@ -938,6 +941,26 @@ impl EvidenceRuntime {
             return Err(EvidenceError::InvariantViolation(
                 "unacknowledged audit drops without sticky audit_degraded (FOS-INV-33)",
             ));
+        }
+        // Per-zone exact pending_ordinary_slots reconciliation across ring + active reservations!
+        for z in self.zones.as_slice() {
+            let in_ring = self
+                .ordinary_ring
+                .as_slice()
+                .iter()
+                .filter(|r| r.zone_id == z.zone_id)
+                .count();
+            let in_res = self
+                .active_reservations
+                .as_slice()
+                .iter()
+                .filter(|r| r.zone_id == z.zone_id)
+                .count();
+            if z.pending_ordinary_slots != in_ring + in_res {
+                return Err(EvidenceError::InvariantViolation(
+                    "zone pending_ordinary_slots diverged from ring + reservations",
+                ));
+            }
         }
         Ok(())
     }
