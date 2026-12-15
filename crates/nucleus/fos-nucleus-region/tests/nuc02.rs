@@ -2050,6 +2050,185 @@ fn verify_sto02_and_nuc19_unit_suite() {
     assert!(ooo.queue(0).unwrap().quarantined);
     ooo.verify_invariants().unwrap();
 
+    // 5. NUC.19 CopperGate `#48233` regression:
+    //    (a) 8-slot queue doing 10,000 submit+reap cycles MUST keep `live_descriptors().len()`
+    //        bounded (0 when idle, <= 1 during cycle) with ZERO steady-state heap allocations!
+    //    (b) `chain_slots`, `live_descriptor`, and `buffer` read-only publication accessors work
+    //        across multi-queue out-of-order chains and O(1) swap-remove retirements!
+    {
+        use fos_nucleus_region::virtqueue_guard::MAX_CHAIN_LEN;
+        let mut steady_alloc = AllocBudget::unlimited();
+        let mut vg = VirtqueueGuard::negotiate(
+            VirtioDeviceClass::Entropy,
+            false,
+            VIRTIO_F_VERSION_1,
+            true,
+            false,
+            MsixWindow {
+                table_pa: 0xFEB0_2000,
+                table_len: 0x1000,
+                pba_pa: 0xFEB0_3000,
+                pba_len: 0x1000,
+            },
+            1,
+        )
+        .unwrap();
+        for hid in 1..=9u64 {
+            vg.register_buffer(hid, 0x300 + hid, 4096, rw, false, false, &mut steady_alloc)
+                .unwrap();
+        }
+        vg.create_guarded_queue(0, 8, 1, 2, 3, &mut steady_alloc)
+            .unwrap();
+        vg.create_guarded_queue(1, 4, 4, 5, 6, &mut steady_alloc)
+            .unwrap();
+
+        // Warm up 1 cycle so `live_descs` acquires its initial bounded buffer.
+        let (h0, g0) = vg
+            .poll_submit_chain(
+                0,
+                &[GuardDescRequest {
+                    buf_handle: 7,
+                    offset: 0,
+                    len: 32,
+                    direction: DmaDirection::DeviceWrite,
+                }],
+                &mut steady_alloc,
+            )
+            .unwrap();
+        vg.complete_chain(0, h0, g0, 32, &mut steady_alloc).unwrap();
+        let allocs_after_warmup = steady_alloc.allocations;
+
+        // 10,000 submit+reap cycles MUST perform ZERO additional heap allocations!
+        for _ in 0..10_000 {
+            let (head, dgen) = vg
+                .poll_submit_chain(
+                    0,
+                    &[GuardDescRequest {
+                        buf_handle: 7,
+                        offset: 0,
+                        len: 32,
+                        direction: DmaDirection::DeviceWrite,
+                    }],
+                    &mut steady_alloc,
+                )
+                .unwrap();
+            assert_eq!(vg.live_descriptors().len(), 1);
+            let mut slots = [0u16; MAX_CHAIN_LEN];
+            assert_eq!(vg.chain_slots(0, head, &mut slots), Some(1));
+            assert_eq!(slots[0], head);
+            let ld = vg.live_descriptor(0, head).unwrap();
+            assert_eq!(ld.buf_handle, 7);
+            assert_eq!(ld.len, 32);
+            vg.complete_chain(0, head, dgen, 32, &mut steady_alloc)
+                .unwrap();
+            assert_eq!(vg.live_descriptors().len(), 0);
+            assert_eq!(vg.chain_slots(0, head, &mut slots), None);
+            assert_eq!(vg.live_descriptor(0, head), None);
+        }
+        assert_eq!(
+            steady_alloc.allocations, allocs_after_warmup,
+            "steady-state submit/reap MUST NOT grow kernel heap!"
+        );
+        vg.verify_invariants().unwrap();
+
+        // Multi-queue out-of-order chains + cross-queue swap-remove bijection + `chain_slots`!
+        let (qa_head, qa_gen) = vg
+            .poll_submit_chain(
+                0,
+                &[
+                    GuardDescRequest {
+                        buf_handle: 7,
+                        offset: 0,
+                        len: 64,
+                        direction: DmaDirection::DeviceRead,
+                    },
+                    GuardDescRequest {
+                        buf_handle: 7,
+                        offset: 64,
+                        len: 64,
+                        direction: DmaDirection::DeviceRead,
+                    },
+                    GuardDescRequest {
+                        buf_handle: 7,
+                        offset: 128,
+                        len: 64,
+                        direction: DmaDirection::DeviceWrite,
+                    },
+                ],
+                &mut steady_alloc,
+            )
+            .unwrap();
+        let (qb_head, qb_gen) = vg
+            .poll_submit_chain(
+                1,
+                &[
+                    GuardDescRequest {
+                        buf_handle: 8,
+                        offset: 0,
+                        len: 64,
+                        direction: DmaDirection::DeviceRead,
+                    },
+                    GuardDescRequest {
+                        buf_handle: 8,
+                        offset: 64,
+                        len: 64,
+                        direction: DmaDirection::DeviceWrite,
+                    },
+                ],
+                &mut steady_alloc,
+            )
+            .unwrap();
+        let (qc_head, qc_gen) = vg
+            .poll_submit_chain(
+                0,
+                &[
+                    GuardDescRequest {
+                        buf_handle: 9,
+                        offset: 0,
+                        len: 32,
+                        direction: DmaDirection::DeviceRead,
+                    },
+                    GuardDescRequest {
+                        buf_handle: 9,
+                        offset: 32,
+                        len: 32,
+                        direction: DmaDirection::DeviceWrite,
+                    },
+                ],
+                &mut steady_alloc,
+            )
+            .unwrap();
+
+        let mut slots = [0u16; MAX_CHAIN_LEN];
+        assert_eq!(vg.chain_slots(0, qa_head, &mut slots), Some(3));
+        // Interior slot of qa MUST return None from chain_slots!
+        assert_eq!(vg.chain_slots(0, slots[1], &mut slots), None);
+        assert_eq!(vg.chain_slots(99, 0, &mut slots), None);
+        assert_eq!(vg.chain_slots(1, qb_head, &mut slots), Some(2));
+        assert_eq!(&slots[..2], &[0, 1]);
+        assert_eq!(vg.buffer(8).unwrap().base_pfn, 0x308);
+
+        // Retire qa on queue 0 first (swapping entries from queue 1 & queue 0 inside `live_descs`)!
+        vg.complete_chain(0, qa_head, qa_gen, 64, &mut steady_alloc)
+            .unwrap();
+        vg.verify_invariants().unwrap();
+        assert_eq!(vg.live_descriptors().len(), 4);
+        assert_eq!(vg.chain_slots(0, qa_head, &mut slots), None);
+        assert_eq!(vg.chain_slots(1, qb_head, &mut slots), Some(2));
+        assert_eq!(vg.live_descriptor(1, 0).unwrap().buf_handle, 8);
+        assert_eq!(vg.live_descriptor(0, qc_head).unwrap().buf_handle, 9);
+
+        // Retire remaining chains and release buffers cleanly!
+        vg.complete_chain(1, qb_head, qb_gen, 64, &mut steady_alloc)
+            .unwrap();
+        vg.complete_chain(0, qc_head, qc_gen, 32, &mut steady_alloc)
+            .unwrap();
+        assert_eq!(vg.live_descriptors().len(), 0);
+        vg.release_buffer(8, &mut steady_alloc).unwrap();
+        assert_eq!(vg.buffer(8), None);
+        vg.verify_invariants().unwrap();
+    }
+
     // NUC.16 G1 (`fos-eq97v`): cross-instance lock acquisition denied, retired instance denies
     // pivot & hold acquisition, and panic at core_depth > 0 produces crashpack!
     verify_nuc16_unit_suite();
