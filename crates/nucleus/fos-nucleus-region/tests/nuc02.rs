@@ -946,4 +946,96 @@ fn verify_nuc08_unit_suite() {
     assert_eq!(ring.op_credits_remaining(OpId(2)), Ok(3));
     ring.close_and_drain(0, &mut alloc).unwrap();
     ring.verify_invariants(true).unwrap();
+    verify_nuc17_unit_suite();
+}
+
+fn verify_nuc17_unit_suite() {
+    use fos_nucleus_region::gateway::{
+        AbiErr, AbiOutcome, ControlPage, GATEWAY_STUB_STRIDE, GatewayDispatcher, GatewayMapping,
+        NATIVE_ABI_VERSION, NATIVE_CALL_TABLE, Personality, ProcessSpace, TeamPage,
+        TrapDisposition, TrapRequest, bounded_team_deferral_ns, gateway_checkpoint,
+        gateway_clock_read, run_abi_fuzz_campaign,
+    };
+
+    let gw = GatewayMapping {
+        base_va: 0x0000_7FFF_F000_0000,
+        mapping_id: 0x5EA1,
+        sealed: true,
+        pinned: true,
+    };
+    let mut disp = GatewayDispatcher::new();
+    let mut native = ProcessSpace::new(1, Personality::Native, Some(gw)).unwrap();
+    // First process_exit(42) wins; second exit(99) cannot overwrite!
+    let exit_req = TrapRequest {
+        trap_pc: gw.base_va + 8 * GATEWAY_STUB_STRIDE,
+        observed_mapping_id: gw.mapping_id,
+        observed_as_gen: native.as_generation,
+        abi_version: NATIVE_ABI_VERSION,
+        call_number: 8,
+        handle: 42,
+        arg_size_bytes: 8,
+        unknown_tail_nonzero: false,
+        reserved_flags: 0,
+        call_deadline_expired: false,
+        cx_deadline_expired: false,
+        audit_degraded: false,
+        ring_gen_operand: None,
+    };
+    assert_eq!(
+        disp.dispatch_trap(&mut native, &exit_req),
+        TrapDisposition::NativeDispatched {
+            call_name: "process_exit",
+            outcome: AbiOutcome::Ok(42),
+        }
+    );
+    assert_eq!(
+        disp.dispatch_trap(&mut native, &TrapRequest { handle: 99, ..exit_req }),
+        TrapDisposition::NativeDispatched {
+            call_name: "process_exit",
+            outcome: AbiOutcome::Ok(42),
+        }
+    );
+    // Stub mismatch (trap_pc for call 0, call_number = 8) rejected!
+    assert_eq!(
+        disp.dispatch_trap(
+            &mut native,
+            &TrapRequest {
+                trap_pc: gw.base_va,
+                call_number: 8,
+                ..exit_req
+            }
+        ),
+        TrapDisposition::NativeDispatched {
+            call_name: "unknown",
+            outcome: AbiOutcome::Err(AbiErr::NotImplemented),
+        }
+    );
+    // Control & Team page helpers + 512-iteration ABI fuzz oracle!
+    let cp = ControlPage {
+        generation: 1,
+        cancel_pending: false,
+        cancel_kind: None,
+        coarse_budget_cost: 10,
+        coarse_budget_cpu: 100,
+        deadline_ns: u64::MAX,
+        cpu_id: 0,
+        team_generation: 1,
+        team_running: false,
+        clone_generation: 1,
+        clock_now_ns: 777,
+    };
+    assert_eq!(gateway_clock_read(&cp), 777);
+    assert_eq!(gateway_checkpoint(&cp), AbiOutcome::Ok(0));
+    assert_eq!(
+        bounded_team_deferral_ns(
+            &TeamPage {
+                barrier_mark: 1,
+                requested_deferral_ns: 100_000,
+            },
+            10_000
+        ),
+        10_000
+    );
+    assert_eq!(NATIVE_CALL_TABLE.len(), 27);
+    assert_eq!(run_abi_fuzz_campaign(0x1234_5678, 512), Ok(512));
 }

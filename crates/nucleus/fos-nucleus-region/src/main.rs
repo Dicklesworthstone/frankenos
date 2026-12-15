@@ -15,6 +15,12 @@ use fos_nucleus_region::cx::{
     CxError, CxManager, CxWire, DEADLINE_NEVER, DeriveRequest, EffectMask, EnforcementMode,
     LabelSet, PrincipalKind, PrincipalRef, reference_derive_limits,
 };
+use fos_nucleus_region::gateway::{
+    AbiErr, AbiOutcome, ControlPage, GATEWAY_STUB_STRIDE, GatewayDispatcher, GatewayMapping,
+    NATIVE_ABI_VERSION, NATIVE_CALL_TABLE, Personality, ProcessSpace, RetryClass, TeamPage,
+    TrapDisposition, TrapRequest, bounded_team_deferral_ns, gateway_checkpoint, gateway_clock_read,
+    run_abi_fuzz_campaign,
+};
 use fos_nucleus_region::ring::{
     CompletionRing, CqeStatus, DelegatedCxSlot, OpId, PollingBinding, RegBufState, RingError,
     RingPageLayout, SQE_FLAG_EXPLICIT_CX, SQE_FLAG_LINK, Sqe, SqeOp, ring_distance, ring_slot,
@@ -1920,6 +1926,324 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
     }
 }
 
+fn cmd_nuc17(case_id: &str) -> Result<(), String> {
+    let mut alloc = AllocBudget::unlimited();
+    let gw = GatewayMapping {
+        base_va: 0x0000_7FFF_F000_0000,
+        mapping_id: 0x5EA1_u64.wrapping_add(0x4000),
+        sealed: true,
+        pinned: true,
+    };
+    let mut disp = GatewayDispatcher::new();
+    match case_id {
+        "fos-fp06-linux-copied-stub-and-unknown-version-refused" => {
+            // 1. Linux process CANNOT hold a gateway and executing copied stub OR former gateway VA
+            // routes strictly to Graft (NEVER dispatching a privileged native operation!).
+            if ProcessSpace::new(1, Personality::Linux, Some(gw)).err()
+                != Some(AbiErr::AccessDenied)
+            {
+                return Err("Linux space allowed live gateway".into());
+            }
+            let mut linux_space =
+                ProcessSpace::new(1, Personality::Linux, None).map_err(|e| format!("{e:?}"))?;
+            let _ = linux_space.install_linux_sandbox();
+            let linux_copied = TrapRequest {
+                trap_pc: 0x0000_0000_0040_1000, // copied stub VA
+                observed_mapping_id: 0x9999,
+                observed_as_gen: linux_space.as_generation,
+                abi_version: NATIVE_ABI_VERSION,
+                call_number: 0,
+                handle: 1,
+                arg_size_bytes: 16,
+                unknown_tail_nonzero: false,
+                reserved_flags: 0,
+                call_deadline_expired: false,
+                cx_deadline_expired: false,
+                audit_degraded: false,
+                ring_gen_operand: None,
+            };
+            let linux_same_va = TrapRequest {
+                trap_pc: gw.base_va, // former gateway VA!
+                observed_mapping_id: gw.mapping_id,
+                ..linux_copied
+            };
+            let r1 = disp.dispatch_trap(&mut linux_space, &linux_copied);
+            let r2 = disp.dispatch_trap(&mut linux_space, &linux_same_va);
+            if !matches!(
+                r1,
+                TrapDisposition::RouteToGraft {
+                    raw_registers_preserved: true,
+                    seccomp_pre_lookup: true
+                }
+            ) || !matches!(
+                r2,
+                TrapDisposition::RouteToGraft {
+                    raw_registers_preserved: true,
+                    seccomp_pre_lookup: true
+                }
+            ) || disp.privileged_dispatches() != 0
+            {
+                return Err(format!("Linux gateway probe leaked dispatch: r1={r1:?} r2={r2:?}"));
+            }
+
+            // 2. Native process: unknown native ABI version -> AbiMismatch; copied stub -> FaultOffGateway!
+            let mut native_space =
+                ProcessSpace::new(2, Personality::Native, Some(gw)).map_err(|e| format!("{e:?}"))?;
+            let bad_ver = TrapRequest {
+                trap_pc: gw.base_va,
+                observed_mapping_id: gw.mapping_id,
+                observed_as_gen: native_space.as_generation,
+                abi_version: 99,
+                call_number: 0,
+                handle: 1,
+                arg_size_bytes: 16,
+                unknown_tail_nonzero: false,
+                reserved_flags: 0,
+                call_deadline_expired: false,
+                cx_deadline_expired: false,
+                audit_degraded: false,
+                ring_gen_operand: None,
+            };
+            let copied_native = TrapRequest {
+                trap_pc: 0x0000_0000_0040_2000,
+                observed_mapping_id: 0xBEEF,
+                abi_version: NATIVE_ABI_VERSION,
+                ..bad_ver
+            };
+            if disp.dispatch_trap(&mut native_space, &bad_ver)
+                != (TrapDisposition::NativeDispatched {
+                    call_name: "abi_mismatch",
+                    outcome: AbiOutcome::Err(AbiErr::AbiMismatch),
+                })
+                || disp.dispatch_trap(&mut native_space, &copied_native)
+                    != TrapDisposition::FaultOffGateway
+                || disp.privileged_dispatches() != 0
+            {
+                return Err("unknown version or copied native stub dispatched!".into());
+            }
+
+            // 3. Hybrid process: rejects Linux sandbox (`seccomp`/`Landlock`), allows authorized gateway stub,
+            // routes off-gateway to Graft, and clean Linux exec downgrade fences gateway, rings & handles!
+            let mut hybrid =
+                ProcessSpace::new(3, Personality::Hybrid, Some(gw)).map_err(|e| format!("{e:?}"))?;
+            hybrid.attach_ring(42, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            hybrid.attach_handle(7, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            if hybrid.install_linux_sandbox() != AbiOutcome::Err(AbiErr::Unsupported) {
+                return Err("Hybrid accepted Linux-only sandbox".into());
+            }
+            let valid_hybrid = TrapRequest {
+                trap_pc: gw.base_va, // abi_query
+                observed_mapping_id: gw.mapping_id,
+                observed_as_gen: hybrid.as_generation,
+                abi_version: NATIVE_ABI_VERSION,
+                call_number: 0,
+                handle: 7,
+                arg_size_bytes: 16,
+                unknown_tail_nonzero: false,
+                reserved_flags: 0,
+                call_deadline_expired: false,
+                cx_deadline_expired: false,
+                audit_degraded: false,
+                ring_gen_operand: Some(42),
+            };
+            if disp.dispatch_trap(&mut hybrid, &valid_hybrid)
+                != (TrapDisposition::NativeDispatched {
+                    call_name: "abi_query",
+                    outcome: AbiOutcome::Ok(u64::from(NATIVE_ABI_VERSION)),
+                })
+            {
+                return Err("authorized Hybrid abi_query failed".into());
+            }
+            // Clean Linux exec downgrade strips gateway, bumps AS gen, fences rings/handles, forbids re-promote!
+            let _ = hybrid.downgrade_to_linux_exec();
+            if hybrid.gateway.is_some()
+                || !hybrid.live_ring_gens.is_empty()
+                || !hybrid.live_native_handles.is_empty()
+                || hybrid.attempt_promote(Personality::Hybrid) != AbiOutcome::Err(AbiErr::AccessDenied)
+            {
+                return Err("Hybrid -> Linux downgrade did not fence native state".into());
+            }
+            // Post-downgrade trap at former gateway VA MUST route to Graft, NEVER dispatch native!
+            let post_down = disp.dispatch_trap(&mut hybrid, &valid_hybrid);
+            if !matches!(post_down, TrapDisposition::RouteToGraft { .. })
+                || disp.privileged_dispatches() != 1
+            {
+                return Err(format!("post-downgrade gateway trap dispatched: {post_down:?}"));
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-fp06\",\"case\":\"{case_id}\",\"linux_routed_to_graft\":true,\"unknown_version_refused\":true,\"hybrid_downgrade_fenced\":true,\"privileged_dispatches\":1}}"
+            );
+            Ok(())
+        }
+        "fos-0wgt-sync-refusal-vs-consumed-invalid-ring-entry" => {
+            let mut space =
+                ProcessSpace::new(4, Personality::Native, Some(gw)).map_err(|e| format!("{e:?}"))?;
+            let mut ring =
+                CompletionRing::try_new(default_ring_layout(4096), 8, 8, 1, 10, 1, 0, &mut alloc)
+                    .map_err(|e| format!("{e:?}"))?;
+            let lbl = LabelSet::new(1, 8, 0, 1);
+
+            // Compare synchronous refusal (immediate BadHandle, 0 CQEs) vs consumed invalid ring entry
+            // (`ring_enter` admits 1 SQE and emits exact 1 identified InvalidOperand CQE)!
+            let invalid_sqe = Sqe {
+                user_data: 0x0000_CAFE_1701,
+                flags: 0,
+                op: SqeOp::AddCredits {
+                    target_op_id: OpId(99),
+                    target_op_gen: 1,
+                    delta: 2,
+                },
+                explicit_cx: None,
+            };
+            let cmp = disp
+                .compare_sync_refusal_vs_invalid_ring_entry(
+                    &mut space,
+                    &mut ring,
+                    1,
+                    Rights::READ.union(Rights::WRITE),
+                    lbl,
+                    invalid_sqe,
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            if cmp.sync_outcome != AbiOutcome::Err(AbiErr::BadHandle)
+                || cmp.sync_cqes_emitted != 0
+                || cmp.ring_admitted != 1
+                || cmp.ring_cqe.user_data != 0x0000_CAFE_1701
+                || cmp.ring_cqe.status != CqeStatus::InvalidOperand
+            {
+                return Err(format!("sync vs ring comparison mismatch: {cmp:?}"));
+            }
+
+            // Appendix A.2 & A.7 rules:
+            // - Call deadline -> Err(TimedOut) [retry], Cx deadline -> Cancelled(Deadline) (never conflated!)
+            // - Audit degraded -> AuditDegraded on kind S (`channel_send`), exempt on `handle_revoke`!
+            // - Non-zero unknown extension tail -> Unsupported; all-zero longer struct accepted!
+            let base_send = TrapRequest {
+                trap_pc: gw.base_va + 15 * GATEWAY_STUB_STRIDE, // channel_send
+                observed_mapping_id: gw.mapping_id,
+                observed_as_gen: space.as_generation,
+                abi_version: NATIVE_ABI_VERSION,
+                call_number: 15,
+                handle: 1,
+                arg_size_bytes: 40,
+                unknown_tail_nonzero: false,
+                reserved_flags: 0,
+                call_deadline_expired: false,
+                cx_deadline_expired: false,
+                audit_degraded: false,
+                ring_gen_operand: None,
+            };
+            let call_to = disp.dispatch_trap(
+                &mut space,
+                &TrapRequest {
+                    call_deadline_expired: true,
+                    ..base_send
+                },
+            );
+            let cx_to = disp.dispatch_trap(
+                &mut space,
+                &TrapRequest {
+                    cx_deadline_expired: true,
+                    ..base_send
+                },
+            );
+            let audit_refuse = disp.dispatch_trap(
+                &mut space,
+                &TrapRequest {
+                    audit_degraded: true,
+                    ..base_send
+                },
+            );
+            let revoke_exempt = disp.dispatch_trap(
+                &mut space,
+                &TrapRequest {
+                    trap_pc: gw.base_va + 4 * GATEWAY_STUB_STRIDE, // handle_revoke
+                    call_number: 4,
+                    arg_size_bytes: 16,
+                    audit_degraded: true,
+                    ..base_send
+                },
+            );
+            let tail_nonzero = disp.dispatch_trap(
+                &mut space,
+                &TrapRequest {
+                    arg_size_bytes: 64,
+                    unknown_tail_nonzero: true,
+                    ..base_send
+                },
+            );
+            if call_to
+                != (TrapDisposition::NativeDispatched {
+                    call_name: "channel_send",
+                    outcome: AbiOutcome::Err(AbiErr::TimedOut),
+                })
+                || cx_to
+                    != (TrapDisposition::NativeDispatched {
+                        call_name: "channel_send",
+                        outcome: AbiOutcome::Cancelled(CancelKind::Deadline),
+                    })
+                || audit_refuse
+                    != (TrapDisposition::NativeDispatched {
+                        call_name: "channel_send",
+                        outcome: AbiOutcome::Err(AbiErr::AuditDegraded),
+                    })
+                || revoke_exempt
+                    != (TrapDisposition::NativeDispatched {
+                        call_name: "handle_revoke",
+                        outcome: AbiOutcome::Ok(0),
+                    })
+                || tail_nonzero
+                    != (TrapDisposition::NativeDispatched {
+                        call_name: "channel_send",
+                        outcome: AbiOutcome::Err(AbiErr::Unsupported),
+                    })
+                || AbiErr::TimedOut.retry_class() != RetryClass::Retry
+                || AbiErr::BadHandle.retry_class() != RetryClass::Never
+            {
+                return Err("Appendix A.2/A.7 outcome separation failed".into());
+            }
+
+            // Control page (zero-trap clock_read & checkpoint) + Team page grace cap + 512-iter ABI fuzz!
+            let cp = ControlPage {
+                generation: 1,
+                cancel_pending: true,
+                cancel_kind: Some(CancelKind::User),
+                coarse_budget_cost: 50,
+                coarse_budget_cpu: 500,
+                deadline_ns: 9999,
+                cpu_id: 2,
+                team_generation: 3,
+                team_running: true,
+                clone_generation: 1,
+                clock_now_ns: 123_456,
+            };
+            let tp = TeamPage {
+                barrier_mark: 1,
+                requested_deferral_ns: 999_999_999,
+            };
+            let fuzz_iters = run_abi_fuzz_campaign(0x517C_C1B7_2722_1701, 512)
+                .map_err(|e| format!("ABI fuzz failed: {e}"))?;
+            if gateway_clock_read(&cp) != 123_456
+                || gateway_checkpoint(&cp) != AbiOutcome::Cancelled(CancelKind::User)
+                || bounded_team_deferral_ns(&tp, 50_000) != 50_000
+                || fuzz_iters != 512
+                || NATIVE_CALL_TABLE.len() != 27
+            {
+                return Err("control/team page or ABI fuzz invariant failed".into());
+            }
+            ring.verify_invariants(true).map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-0wgt\",\"case\":\"{case_id}\",\"sync_cqes\":0,\"ring_admitted\":1,\"cqe_user_data\":{},\"fuzz_iterations\":{fuzz_iters},\"call_count\":{}}}",
+                cmp.ring_cqe.user_data,
+                NATIVE_CALL_TABLE.len()
+            );
+            Ok(())
+        }
+        other => Err(format!("unknown nuc17 case `{other}`")),
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     let res = match args.get(1).map(String::as_str) {
@@ -1938,7 +2262,14 @@ fn main() -> ExitCode {
             Some(c) => cmd_nuc08(c),
             None => Err("usage: fos-nucleus-region nuc08 <case>".into()),
         },
-        _ => Err("usage: fos-nucleus-region <hand-worked|scenario|permit-matrix|nuc13|nuc07|nuc08>".into()),
+        Some("nuc17") => match args.get(2).map(String::as_str) {
+            Some(c) => cmd_nuc17(c),
+            None => Err("usage: fos-nucleus-region nuc17 <case>".into()),
+        },
+        _ => Err(
+            "usage: fos-nucleus-region <hand-worked|scenario|permit-matrix|nuc13|nuc07|nuc08|nuc17>"
+                .into(),
+        ),
     };
     match res {
         Ok(()) => ExitCode::SUCCESS,

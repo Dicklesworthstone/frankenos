@@ -1,0 +1,525 @@
+# FrankenOS Native ABI v0 machine-readable definition (`NUC.17`, §10.8, Appendix A).
+# Unstable v0 before G2 core freeze (`NUC.18`) and G3 extension freeze (`NUC.23`).
+# Kernel dispatch tables, `fos-sys`, Appendix A tables, and ABI fuzz controls derive from this file.
+
+[abi]
+version = 0
+freeze_state = "v0-unstable"
+gateway_stride_bytes = 16
+max_msg_bytes = 4096
+max_msg_handles = 8
+max_chain_depth = 8
+max_revocation_depth = 4
+
+[auxv]
+AT_FOS_GATEWAY = 0x5000
+AT_FOS_LIBC_MODE = 0x5001
+
+# Synchronous (`S`), Blocking (`B`), and No-Trap (`NO_TRAP`) gateway calls (Appendix A.4).
+[[calls]]
+number = 0
+name = "abi_query"
+kind = "S"
+stub_offset = 0
+group = "core"
+
+[[calls]]
+number = 1
+name = "handle_close"
+kind = "S"
+stub_offset = 16
+group = "core"
+
+[[calls]]
+number = 2
+name = "handle_duplicate"
+kind = "S"
+stub_offset = 32
+group = "core"
+
+[[calls]]
+number = 3
+name = "handle_replace"
+kind = "S"
+stub_offset = 48
+group = "core"
+
+[[calls]]
+number = 4
+name = "handle_revoke"
+kind = "S"
+stub_offset = 64
+group = "core"
+
+[[calls]]
+number = 5
+name = "region_open"
+kind = "S"
+stub_offset = 80
+group = "core"
+
+[[calls]]
+number = 6
+name = "region_close"
+kind = "S"
+stub_offset = 96
+group = "core"
+
+[[calls]]
+number = 7
+name = "thread_control_page"
+kind = "S"
+stub_offset = 112
+group = "core"
+
+[[calls]]
+number = 8
+name = "process_exit"
+kind = "S"
+stub_offset = 128
+group = "core"
+
+[[calls]]
+number = 9
+name = "thread_exit"
+kind = "S"
+stub_offset = 144
+group = "core"
+
+[[calls]]
+number = 10
+name = "thread_yield"
+kind = "S"
+stub_offset = 160
+group = "core"
+
+[[calls]]
+number = 11
+name = "ring_create"
+kind = "S"
+stub_offset = 176
+group = "core"
+
+[[calls]]
+number = 12
+name = "ring_enter"
+kind = "B"
+stub_offset = 192
+group = "core"
+
+[[calls]]
+number = 13
+name = "ring_control"
+kind = "S"
+stub_offset = 208
+group = "core"
+
+[[calls]]
+number = 14
+name = "channel_create"
+kind = "S"
+stub_offset = 224
+group = "core"
+
+[[calls]]
+number = 15
+name = "channel_send"
+kind = "S"
+stub_offset = 240
+group = "core"
+
+[[calls]]
+number = 16
+name = "channel_receive"
+kind = "B"
+stub_offset = 256
+group = "core"
+
+[[calls]]
+number = 17
+name = "channel_call"
+kind = "B"
+stub_offset = 272
+group = "core"
+
+[[calls]]
+number = 18
+name = "channel_reply"
+kind = "S"
+stub_offset = 288
+group = "core"
+
+[[calls]]
+number = 19
+name = "channel_reply_and_receive"
+kind = "B"
+stub_offset = 304
+group = "core"
+
+[[calls]]
+number = 20
+name = "port_create"
+kind = "S"
+stub_offset = 320
+group = "core"
+
+[[calls]]
+number = 21
+name = "port_wait"
+kind = "B"
+stub_offset = 336
+group = "core"
+
+[[calls]]
+number = 22
+name = "wait"
+kind = "B"
+stub_offset = 352
+group = "core"
+
+[[calls]]
+number = 23
+name = "wake"
+kind = "S"
+stub_offset = 368
+group = "core"
+
+[[calls]]
+number = 24
+name = "entropy_read"
+kind = "S"
+stub_offset = 384
+group = "core"
+
+[[calls]]
+number = 25
+name = "clock_read"
+kind = "NO_TRAP"
+stub_offset = 400
+group = "core"
+
+[[calls]]
+number = 26
+name = "checkpoint"
+kind = "NO_TRAP"
+stub_offset = 416
+group = "core"
+
+# Completion ring operations (Appendix A.4 / A.5).
+[[ring_ops]]
+opcode = 0
+name = "NOP"
+multishot_allowed = false
+
+[[ring_ops]]
+opcode = 1
+name = "READ"
+multishot_allowed = false
+
+[[ring_ops]]
+opcode = 2
+name = "WRITE"
+multishot_allowed = false
+
+[[ring_ops]]
+opcode = 3
+name = "CHAN_SEND"
+multishot_allowed = false
+
+[[ring_ops]]
+opcode = 4
+name = "CHAN_RECV"
+multishot_allowed = true
+
+[[ring_ops]]
+opcode = 5
+name = "CHAN_CALL"
+multishot_allowed = false
+
+[[ring_ops]]
+opcode = 6
+name = "CHAN_REPLY"
+multishot_allowed = false
+
+[[ring_ops]]
+opcode = 7
+name = "WAIT"
+multishot_allowed = true
+
+[[ring_ops]]
+opcode = 8
+name = "TIMEOUT"
+multishot_allowed = true
+
+[[ring_ops]]
+opcode = 9
+name = "LINK_TIMEOUT"
+multishot_allowed = false
+
+[[ring_ops]]
+opcode = 10
+name = "CANCEL"
+multishot_allowed = false
+
+[[ring_ops]]
+opcode = 11
+name = "ADD_CREDITS"
+multishot_allowed = false
+
+[[ring_ops]]
+opcode = 12
+name = "PORT_WAIT"
+multishot_allowed = true
+
+# Appendix A.7 flat, typed, versioned `Err` code space (never reused or renumbered; no Linux errnos).
+[[errors]]
+code = 1
+name = "INVALID_ARGUMENT"
+group = "argument"
+retry = "never"
+meaning = "Malformed argument or non-zero reserved field/flag bit."
+
+[[errors]]
+code = 2
+name = "BAD_ADDRESS"
+group = "argument"
+retry = "never"
+meaning = "Inaccessible or non-canonical user memory range."
+
+[[errors]]
+code = 3
+name = "BUFFER_TOO_SMALL"
+group = "argument"
+retry = "after-change"
+meaning = "Caller-supplied output buffer is smaller than required."
+
+[[errors]]
+code = 4
+name = "OUT_OF_RANGE"
+group = "argument"
+retry = "never"
+meaning = "Numeric selector, offset, or length exceeds permitted bounds."
+
+[[errors]]
+code = 5
+name = "UNSUPPORTED"
+group = "argument"
+retry = "never"
+meaning = "Unsupported operation, option, or non-zero unknown extension tail."
+
+[[errors]]
+code = 16
+name = "BAD_HANDLE"
+group = "authority"
+retry = "never"
+meaning = "Zero, unknown, or stale handle value."
+
+[[errors]]
+code = 17
+name = "WRONG_TYPE"
+group = "authority"
+retry = "never"
+meaning = "Handle references a different kernel object kind."
+
+[[errors]]
+code = 18
+name = "ACCESS_DENIED"
+group = "authority"
+retry = "never"
+meaning = "Handle lacks a required capability right."
+
+[[errors]]
+code = 19
+name = "REVOKED"
+group = "authority"
+retry = "never"
+meaning = "Object or selective revocation cell has been revoked."
+
+[[errors]]
+code = 20
+name = "POLICY_DENIED"
+group = "authority"
+retry = "after-change"
+meaning = "Policy denied the effect; see structured explanation reference."
+
+[[errors]]
+code = 21
+name = "FLOW_DENIED"
+group = "authority"
+retry = "after-change"
+meaning = "Information-flow label check denied the transfer."
+
+[[errors]]
+code = 22
+name = "PERMIT_REQUIRED"
+group = "authority"
+retry = "after-change"
+meaning = "Effect requires a valid Warden permit."
+
+[[errors]]
+code = 32
+name = "BAD_STATE"
+group = "state"
+retry = "after-change"
+meaning = "Object is not in a valid state for this transition."
+
+[[errors]]
+code = 33
+name = "NOT_FOUND"
+group = "state"
+retry = "after-change"
+meaning = "Named entry or target was not found."
+
+[[errors]]
+code = 34
+name = "ALREADY_EXISTS"
+group = "state"
+retry = "never"
+meaning = "Target entry already exists."
+
+[[errors]]
+code = 35
+name = "BUSY"
+group = "state"
+retry = "retry"
+meaning = "Resource is draining or concurrently held."
+
+[[errors]]
+code = 36
+name = "SEALED"
+group = "state"
+retry = "never"
+meaning = "Object is sealed and cannot be mutated."
+
+[[errors]]
+code = 37
+name = "REGION_CLOSING"
+group = "state"
+retry = "never"
+meaning = "Owning region is closing or closed."
+
+[[errors]]
+code = 38
+name = "STALE_TOKEN"
+group = "state"
+retry = "never"
+meaning = "Fencing, reply, or delegation token has been superseded."
+
+[[errors]]
+code = 39
+name = "AUDIT_DEGRADED"
+group = "state"
+retry = "retry"
+meaning = "Pre-admission refusal while audit pipeline back-pressure holds."
+
+[[errors]]
+code = 48
+name = "NO_MEMORY"
+group = "resource"
+retry = "retry"
+meaning = "Kernel allocation budget exhausted."
+
+[[errors]]
+code = 49
+name = "BUDGET_EXHAUSTED"
+group = "resource"
+retry = "after-change"
+meaning = "Caller region budget dimension exhausted."
+
+[[errors]]
+code = 50
+name = "LIMIT_EXCEEDED"
+group = "resource"
+retry = "never"
+meaning = "ABI hard limit exceeded."
+
+[[errors]]
+code = 51
+name = "RING_FULL"
+group = "resource"
+retry = "retry"
+meaning = "Synchronous ring_enter refusal when completion/submission capacity is full."
+
+[[errors]]
+code = 52
+name = "WOULD_BLOCK"
+group = "resource"
+retry = "retry"
+meaning = "Non-blocking operation cannot complete immediately."
+
+[[errors]]
+code = 53
+name = "NO_SPACE"
+group = "resource"
+retry = "after-change"
+meaning = "Backing storage capacity exhausted."
+
+[[errors]]
+code = 64
+name = "TIMED_OUT"
+group = "time"
+retry = "retry"
+meaning = "Call's own deadline argument expired (distinct from Cx Cancelled::Deadline)."
+
+[[errors]]
+code = 80
+name = "IO_ERROR"
+group = "io"
+retry = "retry"
+meaning = "Underlying I/O device or transport error."
+
+[[errors]]
+code = 81
+name = "DATA_INTEGRITY"
+group = "io"
+retry = "never"
+meaning = "Checksum or authenticity verification failed."
+
+[[errors]]
+code = 82
+name = "PEER_CLOSED"
+group = "io"
+retry = "never"
+meaning = "Channel or socket peer closed cleanly before completion."
+
+[[errors]]
+code = 83
+name = "SERVER_LOST"
+group = "io"
+retry = "retry"
+meaning = "Serving region or worker faulted before replying."
+
+[[errors]]
+code = 84
+name = "NOT_CONNECTED"
+group = "io"
+retry = "after-change"
+meaning = "Socket or endpoint is not connected."
+
+[[errors]]
+code = 85
+name = "CONNECTION_RESET"
+group = "io"
+retry = "retry"
+meaning = "Peer reset the connection."
+
+[[errors]]
+code = 86
+name = "UNREACHABLE"
+group = "io"
+retry = "retry"
+meaning = "Destination is unreachable."
+
+[[errors]]
+code = 96
+name = "ABI_MISMATCH"
+group = "abi"
+retry = "never"
+meaning = "Process ABI version does not match kernel v0."
+
+[[errors]]
+code = 97
+name = "NOT_IMPLEMENTED"
+group = "abi"
+retry = "never"
+meaning = "Unknown or unimplemented native call number."
