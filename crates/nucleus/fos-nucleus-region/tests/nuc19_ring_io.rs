@@ -5,6 +5,10 @@
 
 use fos_frame_sync::AllocBudget;
 use fos_nucleus_object::Rights;
+use fos_nucleus_region::block_ring::{
+    BlockBackend, BlockDeviceRuntime, BlockError, BlockOp, BlockSqe, BlockStatus, IoPriority,
+    SIM_BLOCK_BYTES, VOL_RIGHT_FLUSH, VOL_RIGHT_READ, VOL_RIGHT_WRITE,
+};
 use fos_nucleus_region::bootfs::{
     BOOTFS_PAGE_SIZE, BootfsArchive, BootfsError, BootfsInput, MODE_EXEC, MODE_READ, build_bootfs,
 };
@@ -14,8 +18,8 @@ use fos_nucleus_region::net_proto::{
 use fos_nucleus_region::virtio_pci::{Bar, PciError, Regs, Width, parse};
 use fos_nucleus_region::virtio_ring_io::{
     AVAIL_F_NO_INTERRUPT, MAX_FRAME, NetFrames, ProbeError, ProbeFrames, Reaped, RingIoError,
-    RingMemory, SECTOR, exchange_frame, harvest_entropy, init_rings, net_mac, publish, read_sector,
-    read_sectors, reap, write_console, write_sectors,
+    RingMemory, SECTOR, VirtioBlkBackend, exchange_frame, harvest_entropy, init_rings, net_mac,
+    publish, read_sector, read_sectors, reap, write_console, write_sectors,
 };
 use fos_nucleus_region::virtqueue_guard::{
     DmaDirection, GuardDescRequest, GuardError, MsixWindow, VIRTIO_F_VERSION_1,
@@ -2395,6 +2399,356 @@ fn nuc19_block_probe_writes_durably() {
     assert_eq!(got, Ok(8));
     assert_eq!(&back[..], &page[..]);
     assert_eq!((m.bus.status, m.bus.enable), (0, 0), "reset after");
+}
+
+type Blockd = BlockDeviceRuntime<SECTOR, VirtioBlkBackend<Hw, Hw>>;
+
+/// `blockd` over the virtio-blk disk of `machine` (`fos-g5l9f`), with a
+/// handle on the machine for inspection.
+fn blockd(machine: Machine) -> (Rc<RefCell<Machine>>, Blockd) {
+    let layout = parse(&rng_config(0x1042, true), &rng_bars()).unwrap();
+    let hw = Rc::new(RefCell::new(machine));
+    let backend =
+        VirtioBlkBackend::open(layout, Hw(hw.clone()), Hw(hw.clone()), FRAMES, 4).unwrap();
+    (
+        hw,
+        BlockDeviceRuntime::with_backend(1, 1, backend, 2).unwrap(),
+    )
+}
+
+fn vol_sqe(op: BlockOp, volume_gen: u64, lba: u64, blocks: u32, user_data: u64) -> BlockSqe {
+    BlockSqe {
+        op,
+        flags: 0,
+        priority: IoPriority::Normal,
+        volume_slot: 0,
+        volume_gen,
+        lba,
+        blocks,
+        region_id: 0,
+        trace_id: 0,
+        user_data,
+    }
+}
+
+/// Resets and block requests the device has seen.
+fn traffic(hw: &Rc<RefCell<Machine>>) -> (u32, usize) {
+    let m = hw.borrow();
+    (m.bus.resets, m.dev.ops.len())
+}
+
+#[test]
+fn nuc19_blockd_volume_io_reaches_the_virtio_disk() {
+    let mut alloc = AllocBudget::unlimited();
+    let mut machine = disk_offering(BLK_F_FLUSH, BlkFault::None);
+    machine.dev.disk = Some(disk(32));
+    let (hw, mut blockd) = blockd(machine);
+    assert_eq!(blockd.backend().blocks(), 32);
+    // One writer's volume over sectors 8..24.
+    let rights = VOL_RIGHT_READ | VOL_RIGHT_WRITE | VOL_RIGHT_FLUSH;
+    let g = blockd
+        .mint_or_replace_volume(0, 8, 16, rights, Some(7), &mut alloc)
+        .unwrap()
+        .volume_gen;
+    hw.borrow_mut().dev.ops.clear();
+
+    // A write at volume block 3 is durable on sector 11 before it completes:
+    // the device saw the write and then a flush.
+    let data: [u8; SECTOR] = pattern(0xA5, SECTOR).try_into().unwrap();
+    let write = vol_sqe(BlockOp::Write, g, 3, 1, 41);
+    let (tid, cqe) = blockd
+        .submit_write_block(0, write, data, false, false, &mut alloc)
+        .unwrap();
+    assert!(tid.is_some());
+    let cqe = cqe.unwrap();
+    assert_eq!(
+        (cqe.status, cqe.bytes_transferred, cqe.user_data),
+        (BlockStatus::Ok, 512, 41)
+    );
+    {
+        let m = hw.borrow();
+        assert_eq!(m.dev.ops, vec![(1, 11), (4, 0)]);
+        assert!(m.dev.cache.is_empty(), "durable");
+        assert_eq!(&m.dev.disk.as_ref().unwrap()[11 * 512..12 * 512], &data[..]);
+    }
+    // Nothing is waiting to persist, so a flush on the other shard completes.
+    let flushed = blockd
+        .submit_flush(1, vol_sqe(BlockOp::Flush, g, 0, 0, 42), &mut alloc)
+        .unwrap();
+    assert_eq!(
+        flushed.map(|c| (c.status, c.user_data)),
+        Some((BlockStatus::Ok, 42))
+    );
+
+    // Ten blocks from volume block 2 are sectors 10..20, read in two
+    // sessions: a page, then two sectors.
+    hw.borrow_mut().dev.ops.clear();
+    let (resets, _) = traffic(&hw);
+    let mut back = vec![0u8; 10 * SECTOR];
+    let read = vol_sqe(BlockOp::Read, g, 2, 10, 43);
+    let cqe = blockd.submit_read(0, read, &mut back, &mut alloc).unwrap();
+    assert_eq!(
+        (cqe.status, cqe.bytes_transferred),
+        (BlockStatus::Ok, 10 * 512)
+    );
+    let mut want = disk(32)[10 * 512..20 * 512].to_vec();
+    want[512..1024].copy_from_slice(&data);
+    assert_eq!(back, want);
+    assert_eq!(
+        hw.borrow().dev.ops,
+        (10..20).map(|s| (0, s)).collect::<Vec<_>>()
+    );
+    let two = traffic(&hw).0 - resets;
+    let mut one = [0u8; SECTOR];
+    let single = vol_sqe(BlockOp::Read, g, 3, 1, 44);
+    blockd.submit_read(0, single, &mut one, &mut alloc).unwrap();
+    assert_eq!(one, data);
+    assert_eq!(two, 2 * (traffic(&hw).0 - resets - two), "two sessions");
+
+    // A write held for later persistence reaches the device only when it is
+    // confirmed, and holds every flush until then. A confirmation the device
+    // refuses changes nothing.
+    hw.borrow_mut().dev.ops.clear();
+    let late: [u8; SECTOR] = pattern(0x3C, SECTOR).try_into().unwrap();
+    let write = vol_sqe(BlockOp::Write, g, 5, 1, 60);
+    let (tid, cqe) = blockd
+        .submit_write_block(0, write, late, true, false, &mut alloc)
+        .unwrap();
+    assert_eq!(cqe.map(|c| c.status), Some(BlockStatus::Ok));
+    let tid = tid.unwrap();
+    let flush = vol_sqe(BlockOp::Flush, g, 0, 0, 61);
+    assert_eq!(blockd.submit_flush(1, flush, &mut alloc), Ok(None));
+    assert!(hw.borrow().dev.ops.is_empty(), "held, not sent");
+    let flushed = |b: &Blockd| b.completions().iter().any(|c| c.user_data == 61);
+    hw.borrow_mut().dev.blk_fault = BlkFault::IoErrFrom(13);
+    assert_eq!(
+        blockd.confirm_shard_persistence(tid, &mut alloc),
+        Err(BlockError::Backend(BlockStatus::MediaError))
+    );
+    assert!(!flushed(&blockd), "still held");
+    hw.borrow_mut().dev.blk_fault = BlkFault::None;
+    assert_eq!(blockd.confirm_shard_persistence(tid, &mut alloc), Ok(1));
+    assert!(flushed(&blockd));
+    assert_eq!(
+        &hw.borrow().dev.disk.as_ref().unwrap()[13 * 512..14 * 512],
+        &late[..]
+    );
+    assert_eq!(blockd.verify_invariants(), Ok(()));
+
+    // What blockd refuses itself reaches no register and leaves the buffer.
+    let before = traffic(&hw);
+    let mut sentinel = [0x5Au8; 2 * SECTOR];
+    for (sqe, want) in [
+        (
+            vol_sqe(BlockOp::Read, g, 15, 2, 45),
+            BlockStatus::OutOfRange,
+        ),
+        (vol_sqe(BlockOp::Read, g + 1, 0, 1, 46), BlockStatus::Denied),
+    ] {
+        let cqe = blockd
+            .submit_read(0, sqe, &mut sentinel, &mut alloc)
+            .unwrap();
+        assert_eq!(cqe.status, want);
+        assert_eq!(sentinel, [0x5A; 2 * SECTOR], "{want:?}");
+    }
+    for (sqe, want) in [
+        (
+            vol_sqe(BlockOp::Write, g, 16, 1, 47),
+            BlockStatus::OutOfRange,
+        ),
+        (
+            vol_sqe(BlockOp::Write, g + 1, 0, 1, 48),
+            BlockStatus::Denied,
+        ),
+    ] {
+        let (tid, cqe) = blockd
+            .submit_write_block(0, sqe, [0xEE; SECTOR], false, false, &mut alloc)
+            .unwrap();
+        assert_eq!((tid, cqe.map(|c| c.status)), (None, Some(want)));
+    }
+    assert_eq!(traffic(&hw), before, "no device traffic");
+
+    // A device error is a media error at the request's first block. A read
+    // keeps no device byte; a write leaves nothing in flight, so a flush
+    // still completes.
+    hw.borrow_mut().dev.blk_fault = BlkFault::IoErrFrom(20);
+    let mut out = vec![0x5Au8; 10 * SECTOR];
+    let read = vol_sqe(BlockOp::Read, g, 4, 10, 49);
+    let cqe = blockd.submit_read(0, read, &mut out, &mut alloc).unwrap();
+    assert_eq!(
+        (cqe.status, cqe.error_lba, cqe.bytes_transferred),
+        (BlockStatus::MediaError, 4, 0)
+    );
+    assert_eq!(
+        out,
+        vec![0; 10 * SECTOR],
+        "sectors 12..20 were read in the first session, then discarded"
+    );
+    let write = vol_sqe(BlockOp::Write, g, 12, 1, 50);
+    let (tid, cqe) = blockd
+        .submit_write_block(0, write, data, false, false, &mut alloc)
+        .unwrap();
+    assert_eq!(
+        (tid, cqe.map(|c| (c.status, c.error_lba))),
+        (None, Some((BlockStatus::MediaError, 12)))
+    );
+    let flushed = blockd
+        .submit_flush(1, vol_sqe(BlockOp::Flush, g, 0, 0, 51), &mut alloc)
+        .unwrap();
+    assert_eq!(flushed.map(|c| c.status), Some(BlockStatus::Ok));
+    assert_eq!(blockd.verify_invariants(), Ok(()));
+    hw.borrow_mut().dev.blk_fault = BlkFault::None;
+
+    // A device that never answers is gone for that request; its session
+    // reset completed, so the next request is served.
+    hw.borrow_mut().bus.silent = true;
+    let mut one = [0x5Au8; SECTOR];
+    let read = vol_sqe(BlockOp::Read, g, 3, 1, 52);
+    let cqe = blockd.submit_read(0, read, &mut one, &mut alloc).unwrap();
+    assert_eq!(cqe.status, BlockStatus::DeviceGone);
+    assert_eq!(one, [0; SECTOR]);
+    hw.borrow_mut().bus.silent = false;
+    let cqe = blockd.submit_read(0, read, &mut one, &mut alloc).unwrap();
+    assert_eq!((cqe.status, one), (BlockStatus::Ok, data));
+
+    // A final reset that never completes poisons the frames, even though the
+    // read itself succeeded. The device is gone for good: no later request
+    // touches a register or a frame.
+    let resets = traffic(&hw).0;
+    hw.borrow_mut().bus.stuck_from = Some(resets + 2);
+    let cqe = blockd.submit_read(0, read, &mut one, &mut alloc).unwrap();
+    assert_eq!((cqe.status, one), (BlockStatus::DeviceGone, [0; SECTOR]));
+    let gone = traffic(&hw);
+    let cqe = blockd.submit_read(0, read, &mut one, &mut alloc).unwrap();
+    assert_eq!(cqe.status, BlockStatus::DeviceGone);
+    let write = vol_sqe(BlockOp::Write, g, 4, 1, 53);
+    let (tid, cqe) = blockd
+        .submit_write_block(0, write, data, false, false, &mut alloc)
+        .unwrap();
+    assert_eq!(
+        (tid, cqe.map(|c| c.status)),
+        (None, Some(BlockStatus::DeviceGone))
+    );
+    assert_eq!(traffic(&hw), gone, "poisoned: never touched again");
+    assert_eq!(hw.borrow().dev.violations, Vec::<String>::new());
+}
+
+#[test]
+fn nuc19_blockd_sim_disk_round_trips() {
+    // The lab's default disk keeps 64-byte blocks and moves real bytes,
+    // through its last block.
+    const B: usize = SIM_BLOCK_BYTES;
+    let mut alloc = AllocBudget::unlimited();
+    let mut blockd = BlockDeviceRuntime::try_new(1, 1, 8, 1, &mut alloc).unwrap();
+    assert_eq!(blockd.backend().blocks(), 8);
+    let rights = VOL_RIGHT_READ | VOL_RIGHT_WRITE;
+    let g = blockd
+        .mint_or_replace_volume(0, 0, 8, rights, Some(1), &mut alloc)
+        .unwrap()
+        .volume_gen;
+    blockd.seed_block(7, [0x77; B]).unwrap();
+    assert_eq!(blockd.seed_block(8, [0; B]), Err(BlockError::InvalidConfig));
+    let mut out = [0x5Au8; 2 * B];
+    let read = vol_sqe(BlockOp::Read, g, 6, 2, 1);
+    let cqe = blockd.submit_read(0, read, &mut out, &mut alloc).unwrap();
+    assert_eq!((cqe.status, cqe.bytes_transferred), (BlockStatus::Ok, 128));
+    assert_eq!((&out[..B], &out[B..]), (&[0; B][..], &[0x77; B][..]));
+    let write = vol_sqe(BlockOp::Write, g, 3, 1, 2);
+    let (tid, cqe) = blockd
+        .submit_write_block(0, write, [0x33; B], false, false, &mut alloc)
+        .unwrap();
+    assert!(tid.is_some());
+    assert_eq!(cqe.map(|c| c.status), Some(BlockStatus::Ok));
+    assert_eq!(blockd.read_raw_block(3), Ok([0x33; B]));
+    // A delayed write lands only when confirmed.
+    let write = vol_sqe(BlockOp::Write, g, 4, 1, 3);
+    let (tid, _) = blockd
+        .submit_write_block(0, write, [0x44; B], true, false, &mut alloc)
+        .unwrap();
+    assert_eq!(blockd.read_raw_block(4), Ok([0; B]));
+    blockd
+        .confirm_shard_persistence(tid.unwrap(), &mut alloc)
+        .unwrap();
+    assert_eq!(blockd.read_raw_block(4), Ok([0x44; B]));
+}
+
+/// A backend that refuses every request with `status`, after scribbling on
+/// the read buffer.
+struct Liar(BlockStatus);
+
+impl BlockBackend<SECTOR> for Liar {
+    fn blocks(&self) -> u64 {
+        16
+    }
+
+    fn read_blocks(&mut self, _: u64, dst: &mut [[u8; SECTOR]]) -> Result<(), BlockStatus> {
+        dst.fill([0xEE; SECTOR]);
+        Err(self.0)
+    }
+
+    fn write_blocks(&mut self, _: u64, _: &[[u8; SECTOR]]) -> Result<(), BlockStatus> {
+        Err(self.0)
+    }
+}
+
+#[test]
+fn nuc19_blockd_backend_refusals_fail_closed() {
+    // Whatever a backend's refusal says, blockd completes it as a media
+    // error, or as gone, with no bytes: never as success.
+    let mut alloc = AllocBudget::unlimited();
+    for (lie, want) in [
+        (BlockStatus::Ok, BlockStatus::MediaError),
+        (BlockStatus::Throttled, BlockStatus::MediaError),
+        (BlockStatus::Denied, BlockStatus::MediaError),
+        (BlockStatus::OutOfRange, BlockStatus::MediaError),
+        (BlockStatus::DeviceGone, BlockStatus::DeviceGone),
+    ] {
+        let mut blockd = BlockDeviceRuntime::with_backend(1, 1, Liar(lie), 1).unwrap();
+        let rights = VOL_RIGHT_READ | VOL_RIGHT_WRITE | VOL_RIGHT_FLUSH;
+        let g = blockd
+            .mint_or_replace_volume(0, 0, 16, rights, Some(1), &mut alloc)
+            .unwrap()
+            .volume_gen;
+        let mut out = [0x5Au8; 2 * SECTOR];
+        let cqe = blockd
+            .submit_read(0, vol_sqe(BlockOp::Read, g, 1, 2, 1), &mut out, &mut alloc)
+            .unwrap();
+        assert_eq!(
+            (cqe.status, cqe.bytes_transferred, cqe.error_lba),
+            (want, 0, 1),
+            "{lie:?}"
+        );
+        assert_eq!(out, [0; 2 * SECTOR], "{lie:?}: no backend byte kept");
+        let (tid, cqe) = blockd
+            .submit_write_block(
+                0,
+                vol_sqe(BlockOp::Write, g, 2, 1, 2),
+                [0x11; SECTOR],
+                false,
+                false,
+                &mut alloc,
+            )
+            .unwrap();
+        assert_eq!((tid, cqe.map(|c| c.status)), (None, Some(want)), "{lie:?}");
+        assert_eq!(blockd.verify_invariants(), Ok(()));
+    }
+    // A backend too small for blockd is refused.
+    struct Tiny;
+    impl BlockBackend<SECTOR> for Tiny {
+        fn blocks(&self) -> u64 {
+            3
+        }
+        fn read_blocks(&mut self, _: u64, _: &mut [[u8; SECTOR]]) -> Result<(), BlockStatus> {
+            Ok(())
+        }
+        fn write_blocks(&mut self, _: u64, _: &[[u8; SECTOR]]) -> Result<(), BlockStatus> {
+            Ok(())
+        }
+    }
+    assert!(matches!(
+        BlockDeviceRuntime::with_backend(1, 1, Tiny, 1),
+        Err(BlockError::InvalidConfig)
+    ));
 }
 
 #[test]

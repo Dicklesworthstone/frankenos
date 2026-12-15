@@ -25,8 +25,58 @@ the signed archive the alias must be unmapped. After the isolation fault the
 linked user program must read the file and take a precise write permission
 fault on its first byte. Require `elf=1 bootfs=1 file=1` at ready on this
 lane along with `protected=4`. The guest runs only its linked code.
-External entry, slot selection,
-production trust and an executable init remain separate steps.
+External entry, durable slot selection, production trust and an executable
+init remain separate steps.
+
+### Signed slot check before staging (§§6.4, 21.3 and 22.9)
+
+Keep the original 240-byte stage record and require two more signed records
+in the same `BOOT.SIG`. Require exactly 512 bytes. Verify all three Ed25519
+signatures and the loader's selection before staging. Use little-endian
+integers and the following validation-only domains (including the final NUL).
+
+* At 240, the root signs a 72-byte certificate containing
+  `FOS-QEMU-CERT-1\0`, an eight-byte channel, a 32-byte release public key
+  and two u64 validity times. Its 64-byte signature follows. Require the
+  loader's channel, time in [start, end), a distinct release key, and no
+  revoked key. The probe key has no signing role in this chain.
+* At 376, the release key signs the 72 certificate bytes followed by a
+  72-byte statement containing `FOS-QEMU-SLOT-1\0`, BootInfo ISA and slot
+  (u32 each), generation and security epoch (u64 each), and SHA-256 of
+  the entire original stage record. Its 64-byte signature ends the file.
+  Require the boot ISA, selected slot and generation, epoch at least the
+  floor, matching stage digest and exact selected SHA-256 of the 144 signed
+  bytes. A newer signed release alone cannot change the selection.
+
+The first QEMU profile pins its own public test root, channel `qemu-dev`,
+time 150, slot 0, generation 4, floor 7 and selected digest per ISA in
+the loader, independently of the ESP. Require both `probe_chain=1` and
+`probe_journal=1` on signed loader success. Exercise signed rollback,
+wrong slot, unselected newer
+release, exchanged ISA, broken signatures and missing or oversized chains
+before firmware exit. In the lab also change the trusted time, revocation
+list, channel, generation, root and stage independently. These fixtures
+cannot authorize execution or establish a live clock, protected journal,
+rollback resistance, measured boot or production key custody.
+
+### Initial cold journal handoff
+
+In the signed guest, carry a read-only copy of the initial REL.01
+`ColdUpdateJournal::new_idle` segment in `\EFI\FOS\COLD.BIN`. This is the
+512-byte sector at offset 8192 for generation 1. Require the exact length
+and authenticate the first 480 bytes under the `FOS-COLD-JOURNAL-V1\0`
+HMAC-SHA-256 domain with a dedicated public fixture key (SHA-256 of ASCII
+`frankenos public qemu journal test seed v1`). The loader pins
+the initial generation and floor independently of the sector. A valid MAC
+alone never selects a generation. Check the committed payload digest over
+LE32(kernel length), ELF, LE32(archive length), archive, in that order,
+exactly as REL.01 packs the raw payload. Journal slot A is encoded as 1
+and corresponds to BootInfo slot 0. Require the canonical initial state,
+including the previous digest and all unused bytes. Refuse trial, fallback,
+wrong floor, wrong generation, truncation, extra bytes or digest mismatch
+before staging. Scrub both records from the loader scratch page. No guest
+writes the ESP or a journal. Raw partition discovery, independent selector
+freshness, protected keys, two-segment recovery and trial debits remain open.
 
 [FRM.01, G0](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md) (`fos-hb9ap`, §§6.4, 21.3, 22.9, 31.5 and DEC-01 / DEC-02) defines the UEFI loader (`fos-boot`) hand-off contract, content-addressed signed image bundle format, `BootInfo` ownership and memory-map invariants, and fixed early-console marker grammar for both `x86_64` (4 KiB granule) and `aarch64` (4 KiB and 16 KiB granules).
 
@@ -63,11 +113,15 @@ Include this evidence in the terminal ready marker. After the integer workers
 exit, both guests run the [FRM.08 user program](trap-and-user.md) on a
 third scheduler thread. Fund a child region before scheduling that thread
 or entering user mode. Reserve two memory units for the two concurrent handles.
-Move the mailbox entry into the child with READ and DUPLICATE alone, leaving its object at the root.
-Require a stale source, successful readback and a refused write.
+Move the mailbox into the first process's own two-slot table with READ and
+DUPLICATE alone, leaving its object at the root. Require a stale source,
+successful user-table readback and a refused write for the same handle bits.
+Require `table=1` after both entries have been released and the scope has closed.
 Require the isolation fault and yield. The guest must duplicate the entry
-with READ alone, close the returned handle, close the original and receive
-BAD_HANDLE on retry before exit. Require `calls=6 dup=1 closed=2 stale=1` and an idle queue
+with READ alone, replace the copy with a rights-free entry in the full
+table, receive BAD_HANDLE on the old copy, close the replacement, close
+the original and receive BAD_HANDLE on retry before exit.
+Require `calls=8 dup=1 replace=1 closed=2 stale=2` and an idle queue
 after exit. Only then may the supervisor request cancellation of the empty
 child scope, drain, finalize and close it. The thread exited successfully.
 The child records the explicit cancellation. Require one tombstone, one
@@ -109,7 +163,7 @@ This path never executes an ESP payload or grants the public G0 key authority.
    - On the Arm QEMU profile, check the full 2 KiB vector table against the new EL1 translation tables before installing them. Require an aligned, identity-mapped, EL1-only executable, read-only page and verify VBAR readback. The `probe_unmapped_vectors` control proposes the unmapped guard page as a replacement vector base. Refuse at `trap` without installing it or starting a timer. Compare the observed PL011, GIC, PSCI and timer resources across ACPI and DT boots.
    - Both QEMU loaders can exercise the FRM.01 v1 `BootInfo` parser on an ESP fixture before exiting boot services. The probe accepts at most one FAT sector and requires slot and trial zero. Check the ISA, spans, ownership, protected transfer page and firmware pointer as above. Never follow fixture addresses.
    - Frame copies the validated probe into its own aligned 4 KiB page and clears the remaining bytes. This is separate from the journal transfer page. Before switching CR3 or TTBR0, walk the proposed tables to check the live stack, arguments and input spans, and require an identity-mapped supervisor-only read-only non-executable page for the copy. After switching, check the active root, stack pointer, copy and padding. The MMU marker reports `bootinfo_ro=1` and the byte count. With the probe disabled the page is still protected and empty. This covers only the Frame copy. The EFI input buffer is scratch, and production signed payload admission and allocator handoff require separate evidence.
-   - When `probe_boot_info=1`, the loader verifies the detached Ed25519 signature in `\EFI\FOS\BOOT.SIG` before leaving firmware. The staging manifest above has a 176-byte message and a 64-byte signature. Require `BOOTINFO.BIN` and `KERNEL.ELF` to fit in 512 bytes each and `BOOTFS.BIN` to contain exactly two 4 KiB pages. Both payload digests and their page-rounded spans must agree with BootInfo. Report `probe_signature=1` only after verification. The older `FOS-G0-PROBE-V1\0` format with a 112-byte message and a header-only ELF remains a host test vector. Neither it nor the Python HMAC model satisfies the guest staging contract.
+   - When `probe_boot_info=1`, the loader verifies the detached Ed25519 signatures in `\EFI\FOS\BOOT.SIG` before leaving firmware. The staging manifest has a 176-byte message and a 64-byte signature followed by the certificate and slot statement above. Require `BOOTINFO.BIN` and `KERNEL.ELF` to fit in 512 bytes each and `BOOTFS.BIN` to contain exactly two 4 KiB pages. Both payload digests and their page-rounded spans must agree with BootInfo. Report `probe_signature=1 probe_chain=1` only after verification. The older `FOS-G0-PROBE-V1\0` format with a 112-byte message and a header-only ELF remains a host test vector. Neither it nor the Python HMAC model satisfies the guest staging contract.
    - Use one aligned loader scratch page for the actual configuration and detached signature reads. Scrub the entire page on success and refusal before reusing it. After firmware exit, Frame must check the page is clear and excluded from the final free pool before reporting `transfer_wiped=1`. This measures loader scratch only. Journal key custody and its protected transfer page still require STA.08 and SEC.06.
    - Only an absent optional BOOT.CFG selects defaults. Reject unreadable, oversized and duplicate settings. Reject an x86 granule other than 4096. Reject incomplete Arm interrupt resources before configuring the GIC and never substitute a different controller or guess the CPU interface.
    - On Arm, ACPI may omit MCFG. If supplied, require a single table and validate the complete ECAM allocation list with FRM.10. Translate each bus-zero base to the first mapped bus before checking physical overlap. Reject empty, wrapping or ambiguous windows before publishing any. Discovery gives Frame addresses only. It grants no configuration access, bus mastering or DMA authority.

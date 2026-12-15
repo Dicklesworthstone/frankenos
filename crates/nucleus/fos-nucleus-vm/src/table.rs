@@ -36,6 +36,14 @@ pub(crate) struct Table {
     pub(crate) slots: [Slot; FANOUT],
 }
 
+/// The slot a fault split first, and the owner its new child repeated.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Split {
+    table: usize,
+    index: usize,
+    owner: Option<MappingId>,
+}
+
 /// Bytes covered by one slot at `level` (1 is the leaf).
 pub const fn slot_span(level: u8) -> u64 {
     PAGE << (9 * (level as u64 - 1))
@@ -198,24 +206,77 @@ impl Vm {
         }
     }
 
-    /// The owner of the page at `addr`, splitting a whole-entry owner down to
-    /// a leaf table as a hardware walk would need. A split never changes owners.
-    pub(crate) fn walk(
+    /// The owner of the page at `addr`, without changing any table.
+    pub(crate) fn owner_at(&self, root: usize, addr: u64) -> Result<Option<MappingId>, VmError> {
+        let mut table = root;
+        loop {
+            let t = self.table(table).ok_or(VmError::Stale)?;
+            let slot = t.slots[((addr - t.base) / slot_span(t.level)) as usize];
+            match (slot.child, slot.mapping) {
+                (Some(child), _) => table = child,
+                (None, owner) => return Ok(owner),
+            }
+        }
+    }
+
+    /// Split the whole-entry owner of `addr` down to a leaf table, as a
+    /// hardware walk would need. A split never changes owners. Returns the
+    /// slot that received the first new child, if any, so a fault that then
+    /// installs nothing can [`Vm::unsplit`] it. A failure part way undoes
+    /// itself.
+    pub(crate) fn split_to_leaf(
         &mut self,
         root: usize,
         addr: u64,
         alloc: &mut AllocBudget,
-    ) -> Result<Option<MappingId>, VmError> {
+    ) -> Result<Option<Split>, VmError> {
         let mut table = root;
+        let mut first = None;
         loop {
             let t = self.table(table).ok_or(VmError::Stale)?;
+            if t.level == 1 {
+                return Ok(first);
+            }
             let index = ((addr - t.base) / slot_span(t.level)) as usize;
             let slot = t.slots[index];
-            table = match (slot.child, slot.mapping) {
-                (Some(child), _) => child,
-                (None, None) => return Ok(None),
-                (None, Some(owner)) if t.level == 1 => return Ok(Some(owner)),
-                (None, Some(_)) => self.child(table, index, alloc)?,
+            table = match slot.child {
+                Some(child) => child,
+                None => match self.child(table, index, alloc) {
+                    Ok(child) => {
+                        first.get_or_insert(Split {
+                            table,
+                            index,
+                            owner: slot.mapping,
+                        });
+                        child
+                    }
+                    Err(e) => {
+                        self.unsplit(first);
+                        return Err(e);
+                    }
+                },
+            };
+        }
+    }
+
+    /// Undo [`Vm::split_to_leaf`]: release the tables it created and give the
+    /// slot back the owner they repeated, refunding every table.
+    pub(crate) fn unsplit(&mut self, split: Option<Split>) {
+        let Some(Split {
+            table,
+            index,
+            owner,
+        }) = split
+        else {
+            return;
+        };
+        if let Some(child) = self.table(table).and_then(|t| t.slots[index].child) {
+            self.free(child);
+        }
+        if let Some(s) = self.slot_mut(table, index) {
+            *s = Slot {
+                mapping: owner,
+                child: None,
             };
         }
     }

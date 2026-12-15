@@ -29,8 +29,17 @@ fault. The file mapping cannot expose metadata, padding from another file,
 the staged ELF or BootInfo.
 
 Nucleus dispatches the first native thread in a funded child region before
-either user fault. Its one entry is the READ and DUPLICATE transfer of the workers'
-mailbox. The original slot must already be stale. The program reads
+either user fault. Allocate a separate two-slot table for the process.
+Publish the process root and table together with a common, fresh process
+identity. On failure leave the parent grant intact. Ordinary subregions
+inherit the process identity. The supervisor is a lifetime ancestor but
+cannot qualify as a same-process ancestor for entry rehoming. Move
+the workers' mailbox into it with READ and DUPLICATE. The two fresh tables
+assign identical slot and generation bits to their first entries. Require
+the old value to be stale in the supervisor table and live in the user
+table. The kernel selects the table with the running thread and its bound
+address space. No operand can select a different table. Count entries in
+every table when checking region ownership and quiescence. The program reads
 its CPU number from the control page, saves the initial mailbox handle and
 a check word on its own stack and calls
 `thread_yield`. Validate the saved state and exact gateway instruction on a
@@ -40,8 +49,14 @@ success at the sealed continuation via `ERET` or `SYSRET` respectively.
 The program checks the result and its stack word, then calls `handle_duplicate`
 with the mailbox and a READ mask in RDX or X1. Only this mask is admitted.
 On success return zero status in RDX or X1 and the new handle in RAX or X0.
-The program passes this value directly to `handle_close` on a distinct stack
-frame. Require the original to remain readable and the copy to be stale.
+While both slots are occupied, pass the returned copy to `handle_replace`
+with a zero rights mask. Advance the generation in place without another
+charge. If the generation cannot advance and no fresh slot is available,
+refuse with `LIMIT_EXCEEDED` and retain the old entry. Return the fresh
+handle and zero status as for duplicate. Closing the old value must yield
+`BAD_HANDLE` while the replacement is live. Require the same owner, object
+and home, and a refused read of the replacement. Close the replacement
+from a distinct stack frame and require the original to remain readable.
 The program closes the original, checks success and repeats that close.
 Only `Err(BAD_HANDLE)` on that second call permits `thread_exit`.
 The fixed image takes its single opaque handle in RAX or X0 at entry.
@@ -50,21 +65,29 @@ lower 32 bits the slot. Refuse an unrepresentable value before launch.
 The close stub takes the value in the same register and returns a class
 in the high word (0 for Ok, 1 for Err) and the code in the low word.
 Bind every trap to its expected grant and the process's live handle table.
-Both releases must remove exactly one entry. The stale retry must leave the
-object census unchanged. Never print a handle.
+Separate gateway admission from completion. A failed site, generation,
+personality, argument or deadline check must never invoke the operation.
+After admission debit the caller once before dispatching the selected
+operation. Return its actual outcome, including the fresh duplicate value
+and the stale close error. The linked program's expected sequence checks
+those results independently. It cannot supply a result or select a table.
+Both successful closes must remove exactly one entry. Each stale close must leave the
+object census unchanged. Require an empty process table after retirement
+before reporting `table=1`. Never print a handle.
 Reject unexpected traps, operands, stack positions or call order. End with
 the thread exited and no work runnable. Each accepted call costs one logical
-child CPU unit, including the stale retry. Of the nine units granted, the
+child CPU unit, including both stale closes. Of the eleven units granted, the
 entries return two on release and closing the region spends one for teardown.
-Roll the seven spent units into the root once. These are logical charges,
+Roll the nine spent units into the root once. These are logical charges,
 independent of elapsed time. The program uses integer registers only.
 
 Use the native ABI v0 gateway slots in `abi/native.toml`. Close is at
-byte 16 (call 1), duplicate at byte 32 (call 2), yield at byte 160 (call 10)
+byte 16 (call 1), duplicate at byte 32 (call 2), replace at byte 48 (call 3),
+yield at byte 160 (call 10)
 and exit at byte 144 (call 9).
 Frame reports the active translation root, the pinned identity-mapped
 gateway page and the faulting or trapping instruction address. Bind the
-native address space at the isolation fault. Nucleus checks all six calls
+native address space at the isolation fault. Nucleus checks all eight calls
 against that binding through the NUC.17 dispatcher before changing the
 thread's state. A changed root, a remapped page or a different slot must
 refuse the call. No other slots are executable stubs in this image.

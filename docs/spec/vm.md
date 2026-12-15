@@ -73,7 +73,7 @@ This specification fixes the first `NUC.05` increment (`fos-ovzy`, parent `fos-r
 6. **Page-table companions (`table.rs`, §9.5).** The page table is the index.
    * *Shape:* x86_64 four-level geometry with 4 KiB base pages; each table has 512 slots. A slot either records the mapping that owns its whole span or points at a child table one level down, never both. Each address space owns one level-4 root.
    * *Sparse rule:* a mapping that covers an entry's whole span is recorded in that upper-level slot. A child table exists only where a range boundary falls inside an entry, or after a fault needs a leaf. A 2 MiB-aligned reservation allocates no leaf table.
-   * *Linearization point:* every change has two phases. Phase one makes each range boundary a slot boundary at every level. It may allocate, but each new child repeats its parent's owner, so it never changes which mapping owns a page; on failure the empty tables it made are released. Phase two assigns owners over the range and never allocates. A fault walk that meets a whole-entry owner above level 1 splits it the same way.
+   * *Linearization point:* every change has two phases. Phase one makes each range boundary a slot boundary at every level. It may allocate, but each new child repeats its parent's owner, so it never changes which mapping owns a page; on failure the empty tables it made are released. Phase two assigns owners over the range and never allocates. A fault that will install a translation splits a whole-entry owner above level 1 the same way, down to a leaf. A fault event never splits, and a fault refused during or after its split releases the tables it made and refunds them, so a fault that installs nothing leaves no table and no charge.
    * *Terminal state:* a table whose slots are all empty is released at once, along with every table beneath a slot that is reassigned whole.
    * *Charging (§9.10):* each table costs `PAGE` from the address space's home region, checked before it is created and refunded when it is released. `space_create` checks the root area and root table together. The budget census counts tables with areas and mappings.
 
@@ -167,6 +167,7 @@ The model test `nuc05` fixes these cases before execution. Each has an expected 
    * A 4 MiB reservation at a 2 MiB-aligned address allocates one level-3 and one level-2 table and no leaf table. The first fault adds exactly one leaf table; a second fault in the same 2 MiB adds none.
    * An unaligned one-page mapping needs a leaf table at once; unmapping it releases that table. Removing every mapping releases every table below the root.
    * An allocation failure while creating tables leaves no table, mapping or charge behind.
+   * A fault that installs nothing leaves no table and no charge behind. This covers a write to a 2 MiB `R` reservation, a commit the home region cannot pay once the leaf table is charged, and an allocation failure at each growth site. It also covers a fault under a 1 GiB owner, refused either part way through the split or at commit after both new tables.
    * *Seeded fault:* an area destroy that leaves its slots behind fails the table census.
 
 8. **Pinned backing, as the x86_64 boot user image:**

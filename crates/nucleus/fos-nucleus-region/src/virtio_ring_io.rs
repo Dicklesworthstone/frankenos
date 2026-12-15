@@ -8,6 +8,7 @@
 //! before the release store of `avail.idx`, and the used element is read only
 //! after the acquire load of `used.idx`.
 
+use crate::block_ring::{BlockBackend, BlockStatus};
 use crate::virtio_pci::{Layout, PciError, Regs, Rings, Started, Width};
 use crate::virtqueue_guard::{
     DmaDirection, GuardDescRequest, GuardError, MAX_CHAIN_LEN, RingDesc, VIRTIO_NET_F_CTRL_VQ,
@@ -663,6 +664,120 @@ pub fn read_sectors(
         stale.fill(0);
     }
     outcome
+}
+
+/// Sectors in one guarded session: one page.
+const SECTORS_PER_SESSION: usize = PAGE as usize / SECTOR;
+
+/// A virtio-blk disk as a `blockd` backend (`fos-g5l9f`: DRV.03 hosted in
+/// STO.01). Each call runs guarded sessions of [`read_sectors`] or
+/// [`write_sectors`], a page at a time, so a write is durable when it
+/// returns. A device that never answers is gone. A device whose reset was not
+/// confirmed has poisoned the frames: it is gone for good, and the backend
+/// never touches its registers or frames again. Any other refusal is a media
+/// error.
+pub struct VirtioBlkBackend<R, M> {
+    layout: Layout,
+    regs: R,
+    mem: M,
+    frames: ProbeFrames,
+    polls: u32,
+    capacity: u64,
+    poisoned: bool,
+}
+
+impl<R: Regs, M: RingMemory> VirtioBlkBackend<R, M> {
+    /// Open the disk: one read of sector 0 learns its capacity.
+    pub fn open(
+        layout: Layout,
+        mut regs: R,
+        mut mem: M,
+        frames: ProbeFrames,
+        polls: u32,
+    ) -> Result<Self, ProbeError> {
+        let mut first = [0u8; SECTOR];
+        let capacity = read_sectors(&layout, &mut regs, &mut mem, frames, 0, &mut first, polls)?;
+        Ok(Self {
+            layout,
+            regs,
+            mem,
+            frames,
+            polls,
+            capacity,
+            poisoned: false,
+        })
+    }
+
+    fn refused(&mut self, e: ProbeError) -> BlockStatus {
+        match e {
+            ProbeError::FramesPoisoned => {
+                self.poisoned = true;
+                BlockStatus::DeviceGone
+            }
+            ProbeError::Timeout => BlockStatus::DeviceGone,
+            _ => BlockStatus::MediaError,
+        }
+    }
+
+    /// The first sector of each session for `blocks` blocks from `abs_lba`.
+    fn sessions(abs_lba: u64, blocks: usize) -> Result<impl Iterator<Item = u64>, BlockStatus> {
+        let end = abs_lba
+            .checked_add(blocks as u64)
+            .ok_or(BlockStatus::OutOfRange)?;
+        Ok((abs_lba..end).step_by(SECTORS_PER_SESSION))
+    }
+}
+
+impl<R: Regs, M: RingMemory> BlockBackend<SECTOR> for VirtioBlkBackend<R, M> {
+    fn blocks(&self) -> u64 {
+        self.capacity
+    }
+
+    fn read_blocks(&mut self, abs_lba: u64, dst: &mut [[u8; SECTOR]]) -> Result<(), BlockStatus> {
+        if self.poisoned {
+            return Err(BlockStatus::DeviceGone);
+        }
+        let sessions = Self::sessions(abs_lba, dst.len())?;
+        for (first, part) in sessions.zip(dst.chunks_mut(SECTORS_PER_SESSION)) {
+            let (regs, mem) = (&mut self.regs, &mut self.mem);
+            let got = read_sectors(
+                &self.layout,
+                regs,
+                mem,
+                self.frames,
+                first,
+                part.as_flattened_mut(),
+                self.polls,
+            );
+            if let Err(e) = got {
+                return Err(self.refused(e));
+            }
+        }
+        Ok(())
+    }
+
+    fn write_blocks(&mut self, abs_lba: u64, src: &[[u8; SECTOR]]) -> Result<(), BlockStatus> {
+        if self.poisoned {
+            return Err(BlockStatus::DeviceGone);
+        }
+        let sessions = Self::sessions(abs_lba, src.len())?;
+        for (first, part) in sessions.zip(src.chunks(SECTORS_PER_SESSION)) {
+            let (regs, mem) = (&mut self.regs, &mut self.mem);
+            let got = write_sectors(
+                &self.layout,
+                regs,
+                mem,
+                self.frames,
+                first,
+                part.as_flattened(),
+                self.polls,
+            );
+            if let Err(e) = got {
+                return Err(self.refused(e));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Port 0's transmit queue on a virtio console (virtio 1.2 §5.3.2).

@@ -797,6 +797,139 @@ fn nuc05_sparse_companions_split_only_on_fault() {
         assert_eq!(f.vm.census(), Ok(()));
     }
 
+    // A fault that installs nothing leaves no table and no charge, even when
+    // it had to split a whole-entry owner to reach the page.
+    const GIB: u64 = 0x4000_0000;
+    let tables_of = |vm: &Vm, space: SpaceId| [1, 2, 3].map(|level| vm.tables_at(space, level));
+    let reserve = |w: &mut World, home: RegionId, perm: Perm| {
+        let big =
+            w.vm.vmo_create(home, 512, ObjectKind::Anonymous, false, &mut alloc())
+                .unwrap();
+        w.vm.vm_map(w.root, big, req(BASE, 512, perm, w.owner), &mut alloc())
+            .unwrap();
+    };
+    // A permission event.
+    let mut e = world();
+    let home = e.home;
+    reserve(&mut e, home, Perm::R);
+    let before = (
+        snapshot(&e.vm, &[e.home, e.owner]),
+        tables_of(&e.vm, e.space),
+    );
+    let got = e.vm.fault(e.space, BASE, Access::Write, &mut alloc());
+    assert!(
+        matches!(
+            got,
+            Ok(Resolved::Event(fos_nucleus_vm::FaultEvent::Permission))
+        ),
+        "{got:?}"
+    );
+    assert_eq!(
+        (
+            snapshot(&e.vm, &[e.home, e.owner]),
+            tables_of(&e.vm, e.space)
+        ),
+        before
+    );
+    // A commit the home region cannot pay once the leaf table is charged.
+    let mut t = world();
+    let tight =
+        t.vm.region_open(AREA_BYTES + 4 * PAGE, &mut alloc())
+            .unwrap();
+    let (ts, troot) = t.vm.space_create(tight, BASE, TOP, &mut alloc()).unwrap();
+    (t.space, t.root) = (ts, troot);
+    reserve(&mut t, tight, Perm::RW);
+    let before = (snapshot(&t.vm, &[tight, t.owner]), tables_of(&t.vm, ts));
+    assert_eq!(before.1, [0, 1, 1]);
+    assert_eq!(
+        t.vm.fault(ts, BASE, Access::Write, &mut alloc()),
+        Err(VmError::NoMemory)
+    );
+    assert_eq!(
+        (snapshot(&t.vm, &[tight, t.owner]), tables_of(&t.vm, ts)),
+        before
+    );
+    assert_eq!(t.vm.census(), Ok(()));
+    // An allocation failure at each growth site in turn, until the fault succeeds.
+    let mut failed = 0;
+    for nth in 1..=8 {
+        let mut f = world();
+        let home = f.home;
+        reserve(&mut f, home, Perm::RW);
+        let before = (
+            snapshot(&f.vm, &[f.home, f.owner]),
+            tables_of(&f.vm, f.space),
+        );
+        let got =
+            f.vm.fault(f.space, BASE, Access::Read, &mut AllocBudget::fail_on(nth));
+        assert_eq!(f.vm.census(), Ok(()), "failure at growth {nth}");
+        if got.is_ok() {
+            assert_eq!(tables_of(&f.vm, f.space), [1, 1, 1]);
+            break;
+        }
+        assert_eq!(got, Err(VmError::NoMemory), "failure at growth {nth}");
+        assert_eq!(
+            (
+                snapshot(&f.vm, &[f.home, f.owner]),
+                tables_of(&f.vm, f.space)
+            ),
+            before
+        );
+        assert_eq!(f.vm.translation(f.space, BASE), None);
+        failed += 1;
+    }
+    assert!((1..8).contains(&failed), "{failed} growth sites");
+    // A 1 GiB owner needs two new tables. With room for one, the split stops
+    // part way and undoes itself; with room for both, the refused commit
+    // undoes both.
+    for (tables, object_budget) in [(1, 1 << 20), (2, PAGE - 1)] {
+        let mut g = world();
+        let home =
+            g.vm.region_open(AREA_BYTES + (2 + tables) * PAGE, &mut alloc())
+                .unwrap();
+        let broke = g.vm.region_open(object_budget, &mut alloc()).unwrap();
+        let (gs, groot) = g.vm.space_create(home, GIB, 3 * GIB, &mut alloc()).unwrap();
+        let gig =
+            g.vm.vmo_create(
+                broke,
+                GIB / PAGE,
+                ObjectKind::Anonymous,
+                false,
+                &mut alloc(),
+            )
+            .unwrap();
+        g.vm.vm_map(
+            groot,
+            gig,
+            MapRequest {
+                start: GIB,
+                len: GIB,
+                ..req(0, 0, Perm::RW, g.owner)
+            },
+            &mut alloc(),
+        )
+        .unwrap();
+        let before = (
+            snapshot(&g.vm, &[home, broke, g.owner]),
+            tables_of(&g.vm, gs),
+        );
+        assert_eq!(before.1, [0, 0, 1]);
+        assert_eq!(
+            g.vm.fault(gs, GIB + 5 * PAGE, Access::Write, &mut alloc()),
+            Err(VmError::NoMemory),
+            "room for {tables} tables"
+        );
+        assert_eq!(
+            (
+                snapshot(&g.vm, &[home, broke, g.owner]),
+                tables_of(&g.vm, gs)
+            ),
+            before,
+            "room for {tables} tables"
+        );
+        assert_eq!(g.vm.census(), Ok(()));
+    }
+
     // Seeded: a removal that leaves its slots behind fails the table census.
     let mut s = world();
     s.vm.vm_map(s.root, s.anon, req(BASE, 4, Perm::R, s.owner), &mut alloc())

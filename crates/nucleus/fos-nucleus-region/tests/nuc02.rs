@@ -277,6 +277,9 @@ fn fos_we21_r8g6_guests_obligations_and_injected_leaks() {
 /// (`ForcedFinalizationRequired`), clock regression refusal, resurrection refusal, and tombstones.
 #[test]
 fn fos_8s40_5f7m_cooperative_close_cancellation_and_resurrection_refusal() {
+    for page_size in SUPPORTED_PAGE_SIZES {
+        verify_process_table_isolation(page_size);
+    }
     let mut budget = AllocBudget::unlimited();
     let root_b = Budget {
         cost: 20,
@@ -485,6 +488,275 @@ fn fos_8s40_5f7m_cooperative_close_cancellation_and_resurrection_refusal() {
     rt_funded.verify_invariants().unwrap();
 
     rt.verify_invariants().unwrap();
+}
+
+fn verify_process_table_isolation(page_size: u32) {
+    use fos_nucleus_object::{ObjectError, RegionAccounting, TransferSpec};
+    use fos_nucleus_region::gateway::{
+        AbiErr, AbiOutcome, HandleOperation, decode_handle, encode_handle,
+    };
+
+    let mut budget = AllocBudget::unlimited();
+    // Fail each vector growth in turn. A retry can reuse reserved capacity
+    // but must never see a partial account, table, or debit.
+    for nth in 1..=3 {
+        let mut probe = RegionRuntime::new_cost(20, page_size, &mut budget).unwrap();
+        let mut fail = AllocBudget::fail_on(nth);
+        let mut refused = false;
+        for next in 1..=12 {
+            let before = probe.accounts().to_vec();
+            let grant = Budget::cost(1);
+            let mut result = probe.carve_process(ROOT_REGION, grant, 2, 9, &mut fail);
+            if result == Err(RegionError::OutOfMemory) {
+                assert!(!refused);
+                refused = true;
+                assert_eq!(probe.accounts(), before);
+                assert_eq!(probe.objects.table(next).err(), Some(ObjectError::NoTable));
+                probe.verify_invariants().unwrap();
+                result = probe.carve_process(ROOT_REGION, grant, 2, 9, &mut fail);
+            }
+            assert_eq!(result, Ok((next, next)));
+        }
+        assert!(refused);
+        probe.verify_invariants().unwrap();
+    }
+
+    let mut rt = RegionRuntime::new_cost(20, page_size, &mut budget).unwrap();
+    let (child, table) = rt
+        .carve_process(
+            ROOT_REGION,
+            Budget::cost(8),
+            2,
+            u32::MAX.into(),
+            &mut budget,
+        )
+        .unwrap();
+    let process = rt.accounts()[child].process_id;
+    assert_ne!(process, rt.accounts()[ROOT_REGION].process_id);
+    assert_eq!(rt.objects.table(table).unwrap().process_id, process);
+    assert_eq!(
+        rt.core.is_same_process_ancestor(child, ROOT_REGION),
+        Ok(false)
+    );
+    let RegionReply::Child(nested) = rt.step(RegionOp::Carve(child, 1), &mut budget).unwrap()
+    else {
+        panic!("subregion required");
+    };
+    assert_eq!(rt.core.is_same_process_ancestor(nested, child), Ok(true));
+    assert_eq!(
+        rt.core.is_same_process_ancestor(nested, ROOT_REGION),
+        Ok(false)
+    );
+    for op in [
+        RegionOp::Cancel(nested),
+        RegionOp::Drain(nested),
+        RegionOp::Finalize(nested),
+        RegionOp::Close(nested),
+    ] {
+        assert_eq!(rt.step(op, &mut budget), Ok(RegionReply::Done));
+    }
+    let RegionReply::Handle(private) = rt
+        .step(RegionOp::Create(ROOT_REGION, 17), &mut budget)
+        .unwrap()
+    else {
+        panic!("supervisor object required");
+    };
+    let RegionReply::Handle(source) = rt
+        .step(RegionOp::Create(ROOT_REGION, 29), &mut budget)
+        .unwrap()
+    else {
+        panic!("mailbox required");
+    };
+    let issued = rt
+        .objects
+        .transfer(
+            &mut rt.core,
+            TransferSpec {
+                src_table: rt.table_id,
+                handle: source,
+                dst_table: table,
+                dst_region: child,
+                mask: Some(Rights::READ.union(Rights::DUPLICATE)),
+            },
+            &mut budget,
+        )
+        .unwrap();
+    // Equal wire values name different objects. A user lookup never falls
+    // through to the supervisor, including after the child goes away.
+    assert_eq!(private, issued);
+    assert_eq!(rt.objects.read_value(&rt.core, table, private), Ok(29));
+    assert_eq!(
+        rt.objects.write_value(&rt.core, table, private, 0),
+        Err(ObjectError::RightsDenied)
+    );
+    assert_eq!(
+        rt.step(RegionOp::Read(issued), &mut budget),
+        Ok(RegionReply::Value(17))
+    );
+    assert_eq!(
+        rt.step(RegionOp::Read(source), &mut budget),
+        Err(RegionError::Stale)
+    );
+    rt.verify_invariants().unwrap();
+    let bits = encode_handle(issued).unwrap();
+    assert_eq!(bits, 1 << 32);
+    assert_eq!(decode_handle(1), Err(AbiErr::BadHandle));
+    assert_eq!(
+        decode_handle(u64::MAX).and_then(encode_handle),
+        Ok(u64::MAX)
+    );
+    assert_eq!(
+        encode_handle(HandleValue::new(0, 1 << 32)),
+        Err(AbiErr::LimitExceeded)
+    );
+    let close = HandleOperation::Close;
+    let duplicate = HandleOperation::Duplicate(Rights::READ);
+    let before = rt.census();
+    assert_eq!(
+        rt.native_handle_call(child, rt.table_id, bits, close, &mut budget),
+        AbiOutcome::Err(AbiErr::AccessDenied)
+    );
+    assert_eq!(
+        rt.native_handle_call(nested, table, bits, close, &mut budget),
+        AbiOutcome::Err(AbiErr::RegionClosing)
+    );
+    assert_eq!(rt.census(), before);
+    // The copy uses slot one, with no DUPLICATE right. A stale retry
+    // must also fail after the same slot is recycled below.
+    let returned = bits | 1;
+    assert_eq!(
+        rt.native_handle_call(child, table, bits, duplicate, &mut budget),
+        AbiOutcome::Ok(returned)
+    );
+    assert_eq!(
+        rt.native_handle_call(child, table, returned, duplicate, &mut budget),
+        AbiOutcome::Err(AbiErr::AccessDenied)
+    );
+    assert_eq!(
+        rt.native_handle_call(child, table, bits, duplicate, &mut budget),
+        AbiOutcome::Err(AbiErr::LimitExceeded)
+    );
+    // A full table still permits replacement in place. A zero mask
+    // removes READ, and requesting all the original rights cannot restore it.
+    let full = rt.census();
+    let remove = HandleOperation::Replace(Rights::NONE);
+    let successor = (2 << 32) | 1;
+    assert_eq!(
+        rt.native_handle_call(child, table, returned, remove, &mut budget),
+        AbiOutcome::Ok(successor)
+    );
+    assert_eq!(
+        rt.native_handle_call(child, table, returned, remove, &mut budget),
+        AbiOutcome::Err(AbiErr::BadHandle)
+    );
+    assert_eq!(
+        rt.native_handle_call(child, table, returned, close, &mut budget),
+        AbiOutcome::Err(AbiErr::BadHandle)
+    );
+    let restore = HandleOperation::Replace(Rights::READ.union(Rights::DUPLICATE));
+    let denied = (3 << 32) | 1;
+    assert_eq!(
+        rt.native_handle_call(child, table, successor, restore, &mut budget),
+        AbiOutcome::Ok(denied)
+    );
+    assert_eq!(
+        rt.objects
+            .read_value(&rt.core, table, decode_handle(denied).unwrap()),
+        Err(ObjectError::RightsDenied)
+    );
+    assert_eq!(
+        rt.native_handle_call(child, table, denied, duplicate, &mut budget),
+        AbiOutcome::Err(AbiErr::AccessDenied)
+    );
+    assert_eq!(rt.census(), full);
+    assert_eq!(rt.accounts()[child].memory_local, 2);
+    assert_eq!(
+        rt.native_handle_call(child, table, denied, close, &mut budget),
+        AbiOutcome::Ok(0)
+    );
+    assert_eq!(rt.census(), before);
+    let copy = rt
+        .objects
+        .duplicate(&mut rt.core, table, issued, Rights::READ, &mut budget)
+        .unwrap();
+    assert_eq!(encode_handle(copy), Ok((4 << 32) | 1));
+    assert_eq!(
+        rt.native_handle_call(child, table, returned, close, &mut budget),
+        AbiOutcome::Err(AbiErr::BadHandle)
+    );
+    assert_eq!(rt.objects.read_value(&rt.core, table, copy), Ok(29));
+    assert_eq!(
+        rt.objects
+            .duplicate(&mut rt.core, table, issued, Rights::READ, &mut budget),
+        Err(ObjectError::SlotsExhausted)
+    );
+    assert_eq!(rt.census().live_handles, 3);
+    assert_eq!(rt.accounts()[child].memory_local, 2);
+    rt.verify_invariants().unwrap();
+    // Leave both entries to finalization, even though their home survives.
+    for op in [
+        RegionOp::Cancel(child),
+        RegionOp::Drain(child),
+        RegionOp::Finalize(child),
+        RegionOp::Close(child),
+    ] {
+        assert_eq!(rt.step(op, &mut budget), Ok(RegionReply::Done));
+    }
+    for handle in [issued, copy] {
+        assert_eq!(
+            rt.objects.read_value(&rt.core, table, handle),
+            Err(ObjectError::StaleHandle)
+        );
+    }
+    assert_eq!(rt.census().live_handles, 1);
+    assert_eq!(
+        rt.step(RegionOp::Read(private), &mut budget),
+        Ok(RegionReply::Value(17))
+    );
+    rt.verify_invariants().unwrap();
+
+    // A refused replacement must leave the only handle usable. Exercise
+    // generation exhaustion and the ABI width check independently.
+    for gen_limit in [1, 1u64 << 32] {
+        let mut rt = RegionRuntime::new_cost(20, page_size, &mut budget).unwrap();
+        let (child, table) = rt
+            .carve_process(ROOT_REGION, Budget::cost(8), 1, gen_limit, &mut budget)
+            .unwrap();
+        let RegionReply::Handle(mail) = rt
+            .step(RegionOp::Create(ROOT_REGION, 31), &mut budget)
+            .unwrap()
+        else {
+            panic!("mailbox required");
+        };
+        let grant = rt
+            .objects
+            .transfer(
+                &mut rt.core,
+                TransferSpec {
+                    src_table: rt.table_id,
+                    handle: mail,
+                    dst_table: table,
+                    dst_region: child,
+                    mask: Some(Rights::READ),
+                },
+                &mut budget,
+            )
+            .unwrap();
+        let before = rt.census();
+        assert_eq!(
+            rt.native_handle_call(
+                child,
+                table,
+                encode_handle(grant).unwrap(),
+                remove,
+                &mut budget
+            ),
+            AbiOutcome::Err(AbiErr::LimitExceeded)
+        );
+        assert_eq!(rt.census(), before);
+        assert_eq!(rt.objects.read_value(&rt.core, table, grant), Ok(31));
+        rt.verify_invariants().unwrap();
+    }
 }
 
 /// `fos-vn5h`: exact two-granule (4 KiB and 16 KiB) hand-worked 12-unit cost trace replay.
@@ -994,6 +1266,76 @@ fn verify_nuc17_unit_suite() {
         audit_degraded: false,
         ring_gen_operand: None,
     };
+    // Routing failures must precede every side effect, including the
+    // caller's CPU debit. Check the callback independently of counters.
+    let mut live = GatewayDispatcher::new();
+    let mut calls = 0;
+    for rejected in [
+        TrapRequest {
+            observed_as_gen: 0,
+            ..exit_req
+        },
+        TrapRequest {
+            observed_mapping_id: 0,
+            ..exit_req
+        },
+        TrapRequest {
+            trap_pc: gw.base_va,
+            ..exit_req
+        },
+        TrapRequest {
+            reserved_flags: 1,
+            ..exit_req
+        },
+        TrapRequest {
+            abi_version: u32::MAX,
+            ..exit_req
+        },
+        TrapRequest {
+            cx_deadline_expired: true,
+            ..exit_req
+        },
+        TrapRequest {
+            call_deadline_expired: true,
+            ..exit_req
+        },
+        TrapRequest {
+            ring_gen_operand: Some(9),
+            ..exit_req
+        },
+    ] {
+        let result = live.dispatch_with(&mut native, &rejected, |_, _| {
+            calls += 1;
+            AbiOutcome::Ok(42)
+        });
+        assert!(!matches!(
+            result,
+            TrapDisposition::NativeDispatched {
+                outcome: AbiOutcome::Ok(_),
+                ..
+            }
+        ));
+    }
+    assert_eq!((calls, live.privileged_dispatches()), (0, 0));
+    for outcome in [
+        AbiOutcome::Ok(0x1_0000_0001),
+        AbiOutcome::Err(AbiErr::BadHandle),
+        AbiOutcome::Cancelled(CancelKind::Deadline),
+        AbiOutcome::Panicked(fos_nucleus_region::gateway::PanicOrigin::ThreadFault),
+    ] {
+        assert_eq!(
+            live.dispatch_with(&mut native, &exit_req, |_, desc| {
+                calls += 1;
+                assert_eq!(desc.number, 8);
+                outcome
+            }),
+            TrapDisposition::NativeDispatched {
+                call_name: "process_exit",
+                outcome
+            }
+        );
+    }
+    assert_eq!((calls, live.privileged_dispatches()), (4, 4));
     assert_eq!(
         disp.dispatch_trap(&mut native, &exit_req),
         TrapDisposition::NativeDispatched {

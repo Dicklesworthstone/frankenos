@@ -12,8 +12,8 @@
 //! removes translations, never the page.
 
 use crate::{
-    Access, CensusFault, FaultEvent, FrameId, ObjectKind, PAGE, Perm, Resolved, Seed, SpaceId,
-    Translation, USER_END, Vm, VmError,
+    Access, CensusFault, FaultEvent, FrameId, Mapping, ObjectKind, PAGE, Perm, Resolved, Seed,
+    SpaceId, Translation, USER_END, Vm, VmError,
 };
 use fos_frame_sync::AllocBudget;
 
@@ -31,8 +31,8 @@ impl Vm {
         if page >= USER_END {
             return Ok(Resolved::Event(FaultEvent::NoMapping));
         }
-        // The page table is the index: the walk names the owning mapping.
-        let Some(owner) = self.walk(root, page, alloc)? else {
+        // The page table is the index: the lookup names the owning mapping.
+        let Some(owner) = self.owner_at(root, page)? else {
             return Ok(Resolved::Event(FaultEvent::NoMapping));
         };
         let m = *self.mapping(owner).ok_or(VmError::Stale)?;
@@ -44,6 +44,25 @@ impl Vm {
         if !allowed {
             return Ok(Resolved::Event(FaultEvent::Permission));
         }
+        // Only an installed translation needs the leaf table. A refusal after
+        // the split releases it, so the fault leaves no table or charge.
+        let split = self.split_to_leaf(root, page, alloc)?;
+        let resolved = self.install(space, page, &m, alloc);
+        if resolved.is_err() {
+            self.unsplit(split);
+        }
+        resolved
+    }
+
+    /// Install the translation for `page` of `m`, committing an anonymous
+    /// page on first touch. A refusal installs, commits and charges nothing.
+    fn install(
+        &mut self,
+        space: SpaceId,
+        page: u64,
+        m: &Mapping,
+        alloc: &mut AllocBudget,
+    ) -> Result<Resolved, VmError> {
         let object = *self.object(m.object).ok_or(VmError::Stale)?;
         let key = (m.object.0, (m.offset + (page - m.start)) / PAGE);
         if let Some(base) = object.base {

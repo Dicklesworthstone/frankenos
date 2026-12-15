@@ -10,16 +10,19 @@ use fos_frame_api::mm::{
 };
 use fos_frame_api::trap::{
     BAD_HANDLE_RESULT, HANDLE_CLOSE_ID, HANDLE_CLOSE_OFFSET, HANDLE_DUPLICATE_ID,
-    HANDLE_DUPLICATE_OFFSET, MAILBOX_READ_MASK, THREAD_EXIT_ID, THREAD_EXIT_OFFSET,
-    THREAD_YIELD_ID, THREAD_YIELD_OFFSET,
+    HANDLE_DUPLICATE_OFFSET, HANDLE_REPLACE_ID, HANDLE_REPLACE_OFFSET, MAILBOX_READ_MASK,
+    THREAD_EXIT_ID, THREAD_EXIT_OFFSET, THREAD_YIELD_ID, THREAD_YIELD_OFFSET,
 };
 pub use fos_frame_api::trap::{UserEntry, UserStep, UserStop};
 pub use fos_frame_mm::{BootPages, HEAP_BYTES as HEAP_SIZE, HEAP_PAGES};
 use fos_frame_sync::{AllocBudget, NoopYield};
-use fos_nucleus_object::{HandleValue, RegionId, RegionPhase, Rights, TransferSpec};
+use fos_nucleus_object::{
+    HandleValue, ObjectError, RegionId, RegionPhase, Rights, TableId, TransferSpec,
+};
 use fos_nucleus_region::gateway::{
-    AbiErr, AbiOutcome, GatewayDispatcher, GatewayMapping, NATIVE_CALL_TABLE, Personality,
-    ProcessSpace, TrapDisposition, TrapRequest,
+    AbiErr, AbiOutcome, GatewayDispatcher, GatewayMapping, HandleOperation, NATIVE_ABI_VERSION,
+    NATIVE_CALL_TABLE, Personality, ProcessSpace, TrapDisposition, TrapRequest, decode_handle,
+    encode_handle,
 };
 use fos_nucleus_region::{
     Budget, CancelKind, ROOT_REGION, RegionClosedEvent, RegionError, RegionOp, RegionOutcome,
@@ -70,6 +73,7 @@ pub fn mount_handoff(
 const _: () = {
     assert!(NATIVE_CALL_TABLE[HANDLE_CLOSE_ID as usize].stub_offset == HANDLE_CLOSE_OFFSET);
     assert!(NATIVE_CALL_TABLE[HANDLE_DUPLICATE_ID as usize].stub_offset == HANDLE_DUPLICATE_OFFSET);
+    assert!(NATIVE_CALL_TABLE[HANDLE_REPLACE_ID as usize].stub_offset == HANDLE_REPLACE_OFFSET);
     assert!(MAILBOX_READ_MASK == Rights::READ.bits());
     assert!(BAD_HANDLE_RESULT == (1 << 32) | AbiErr::BadHandle as u64);
     assert!(NATIVE_CALL_TABLE[THREAD_YIELD_ID as usize].stub_offset == THREAD_YIELD_OFFSET);
@@ -111,7 +115,8 @@ fn dispatch_user(
     space: &mut ProcessSpace,
     step: UserStep,
     stop: UserStop,
-) -> Result<(), &'static str> {
+    operation: impl FnOnce(u16) -> AbiOutcome,
+) -> Result<AbiOutcome, &'static str> {
     if stop.root != space.as_id {
         return Err(GATEWAY);
     }
@@ -120,7 +125,9 @@ fn dispatch_user(
     let (number, expected, operand) = match step {
         UserStep::Start { .. } => (THREAD_YIELD_ID, "thread_yield", 0),
         UserStep::AfterYield { handle } => (HANDLE_DUPLICATE_ID, "handle_duplicate", handle),
-        UserStep::AfterDuplicate { handle }
+        UserStep::AfterDuplicate { handle } => (HANDLE_REPLACE_ID, "handle_replace", handle),
+        UserStep::AfterReplace { old, .. } => (HANDLE_CLOSE_ID, "handle_close", old),
+        UserStep::AfterStaleCopy { handle }
         | UserStep::AfterDuplicateClose { handle }
         | UserStep::AfterClose { handle } => (HANDLE_CLOSE_ID, "handle_close", handle),
         UserStep::AfterBadHandle => (THREAD_EXIT_ID, "thread_exit", 0),
@@ -138,7 +145,7 @@ fn dispatch_user(
         trap_pc: stop.instruction,
         observed_mapping_id: stop.gateway,
         observed_as_gen: 1,
-        abi_version: 0,
+        abi_version: NATIVE_ABI_VERSION,
         call_number: u32::from(number),
         handle: stop.handle,
         arg_size_bytes: NATIVE_CALL_TABLE[number as usize].expected_arg_bytes,
@@ -149,11 +156,16 @@ fn dispatch_user(
         audit_degraded: false,
         ring_gen_operand: None,
     };
-    match dispatcher.dispatch_trap(space, &request) {
-        TrapDisposition::NativeDispatched {
-            call_name,
-            outcome: AbiOutcome::Ok(0),
-        } if call_name == expected => Ok(()),
+    let mut admitted = false;
+    let result = dispatcher.dispatch_with(space, &request, |_, desc| {
+        if desc.name != expected || desc.number != request.call_number {
+            return AbiOutcome::Err(AbiErr::AbiMismatch);
+        }
+        admitted = true;
+        operation(number)
+    });
+    match result {
+        TrapDisposition::NativeDispatched { outcome, .. } if admitted => Ok(outcome),
         _ => Err(GATEWAY),
     }
 }
@@ -434,7 +446,7 @@ pub struct UserProgram<'a> {
     pub handoff: Option<(&'a crate::boot_info::BootSeal, &'a BootPages)>,
 }
 
-const USER_CALLS: u64 = 6;
+const USER_CALLS: u64 = 8;
 const USER_ENTRIES: u64 = 2;
 const MAILBOX_RIGHTS: Rights = Rights::READ.union(Rights::DUPLICATE);
 const USER_GRANT: Budget = Budget {
@@ -446,23 +458,38 @@ const USER_GRANT: Budget = Budget {
     ..Budget::cost(0)
 };
 
+/// Kernel-owned binding for the one native process. Only slot and
+/// generation cross the gateway. The caller cannot supply a table ID.
+struct UserHandles {
+    table: TableId,
+    child: RegionId,
+    issued: HandleValue,
+}
+
 /// The workers have exited. Move their entry, keeping the object at home.
 fn grant_mailbox(
     root: &mut RegionRuntime,
     source: HandleValue,
     expected: u64,
     budget: &mut AllocBudget,
-) -> Result<(RegionId, HandleValue), RegionError> {
-    let RegionReply::Child(child) =
-        root.step(RegionOp::CarveBudget(ROOT_REGION, USER_GRANT), budget)?
-    else {
+) -> Result<UserHandles, RegionError> {
+    let (child, table) = root.carve_process(
+        ROOT_REGION,
+        USER_GRANT,
+        USER_ENTRIES as usize,
+        u64::from(u32::MAX),
+        budget,
+    )?;
+    let process = root.core.account(child)?.process_id;
+    if process == root.core.account(ROOT_REGION)?.process_id
+        || root.objects.table(table)?.process_id != process
+    {
         return Err(RegionError::Denied);
-    };
-    let table = root.table_id;
+    }
     let handle = root.objects.transfer(
         &mut root.core,
         TransferSpec {
-            src_table: table,
+            src_table: root.table_id,
             handle: source,
             dst_table: table,
             dst_region: child,
@@ -473,46 +500,59 @@ fn grant_mailbox(
     let (entry, object) = root
         .objects
         .authorize(&root.core, table, handle, None, Rights::READ)?;
-    if entry.owner != child
+    // Both fresh tables start at slot zero, generation one. The identical
+    // wire value must be stale for the workers and live only for the user.
+    if table == root.table_id
+        || handle != source
+        || entry.owner != child
         || entry.rights != MAILBOX_RIGHTS
         || object.home != ROOT_REGION
         || root.step(RegionOp::Read(source), budget) != Err(RegionError::Stale)
-        || root.step(RegionOp::Write(handle, 0), budget) != Err(RegionError::Denied)
-        || root.step(RegionOp::Read(handle), budget) != Ok(RegionReply::Value(expected))
+        || root.objects.write_value(&root.core, table, handle, 0) != Err(ObjectError::RightsDenied)
+        || root.objects.read_value(&root.core, table, handle) != Ok(expected)
         || root.verify_invariants().is_err()
     {
         return Err(RegionError::Denied);
     }
-    Ok((child, handle))
+    Ok(UserHandles {
+        table,
+        child,
+        issued: handle,
+    })
 }
 
-fn user_handle(value: HandleValue) -> Result<u64, RegionError> {
-    let slot = u32::try_from(value.slot).map_err(|_| RegionError::Denied)?;
-    let generation = u32::try_from(value.generation.0).map_err(|_| RegionError::Denied)?;
-    if generation == 0 {
-        return Err(RegionError::Denied);
-    }
-    Ok((u64::from(generation) << 32) | u64::from(slot))
-}
-
-/// Publish only a read-only entry for the same live mailbox and child.
-fn duplicate_mailbox(
+/// Check the returned value independently, without issuing another call.
+fn verify_copy(
     root: &mut RegionRuntime,
-    issued: HandleValue,
-    child: RegionId,
+    user: &UserHandles,
     expected: u64,
-    budget: &mut AllocBudget,
-) -> Result<u64, RegionError> {
-    let RegionReply::Handle(copy) = root.step(RegionOp::Duplicate(issued, Rights::READ), budget)?
-    else {
-        return Err(RegionError::Denied);
+    returned: u64,
+    replaced: Option<u64>,
+) -> Result<(), RegionError> {
+    let UserHandles {
+        table,
+        child,
+        issued,
+    } = *user;
+    let copy = decode_handle(returned).map_err(|_| RegionError::Denied)?;
+    let (original, _) = root
+        .objects
+        .authorize(&root.core, table, issued, None, MAILBOX_RIGHTS)?;
+    let (rights, read_result) = if let Some(old) = replaced {
+        let old = decode_handle(old).map_err(|_| RegionError::Denied)?;
+        if copy.slot != old.slot
+            || old.generation.0.checked_add(1) != Some(copy.generation.0)
+            || root.objects.read_value(&root.core, table, old) != Err(ObjectError::StaleHandle)
+        {
+            return Err(RegionError::Denied);
+        }
+        (Rights::NONE, Err(ObjectError::RightsDenied))
+    } else {
+        (Rights::READ, Ok(expected))
     };
-    let (original, _) =
-        root.objects
-            .authorize(&root.core, root.table_id, issued, None, MAILBOX_RIGHTS)?;
-    let (entry, object) =
-        root.objects
-            .authorize(&root.core, root.table_id, copy, None, Rights::READ)?;
+    let (entry, object) = root
+        .objects
+        .authorize(&root.core, table, copy, None, rights)?;
     if copy.slot == issued.slot
         || original.owner != child
         || original.rights != MAILBOX_RIGHTS
@@ -520,16 +560,17 @@ fn duplicate_mailbox(
         || entry.object_id != original.object_id
         || entry.object_generation != original.object_generation
         || object.home != ROOT_REGION
-        || entry.rights != Rights::READ
+        || entry.rights != rights
         || root.census().live_handles != 2
         || root.core.account(child)?.memory_local != USER_ENTRIES
-        || root.step(RegionOp::Write(copy, 0), budget) != Err(RegionError::Denied)
-        || root.step(RegionOp::Read(copy), budget) != Ok(RegionReply::Value(expected))
+        || root.objects.write_value(&root.core, table, copy, 0) != Err(ObjectError::RightsDenied)
+        || root.objects.read_value(&root.core, table, copy) != read_result
+        || root.objects.read_value(&root.core, table, issued) != Ok(expected)
         || root.verify_invariants().is_err()
     {
         return Err(RegionError::Denied);
     }
-    user_handle(copy)
+    Ok(())
 }
 
 /// After thread_exit and an idle dispatch, the supervisor closes the scope.
@@ -734,9 +775,14 @@ pub fn run(
     }
     let workers = sched.threads_slice().len();
     if let Some(UserProgram { enter, .. }) = user {
-        let (child, issued) =
+        let handles =
             grant_mailbox(&mut root, mailbox, previous, &mut budget).map_err(|_| REGION)?;
-        let handle = user_handle(issued).map_err(|_| REGION)?;
+        let UserHandles {
+            table,
+            child,
+            issued,
+        } = handles;
+        let handle = encode_handle(issued).map_err(|_| REGION)?;
         sched
             .spawn_thread(
                 thread(3, child, USER_GRANT.priority_ceiling, USER_CALLS),
@@ -744,7 +790,7 @@ pub fn run(
                 &NoopYield,
             )
             .map_err(|_| SCHED)?;
-        let mut dispatch = sched
+        let dispatch = sched
             .dispatch_cpu(0, &mut budget, &NoopYield)
             .map_err(|_| SCHED)?;
         let running = |sched: &Scheduler, action: &DispatchAction| {
@@ -782,60 +828,99 @@ pub fn run(
         let mut step = UserStep::Start { handle };
         loop {
             let stop = enter(step)?;
-            dispatch_user(&mut dispatcher, &mut space, step, stop)?;
-            root.step(RegionOp::SpendCpu(child, 1), &mut budget)
-                .map_err(|_| ACCOUNT)?;
-            step = match step {
-                UserStep::Start { .. } => {
-                    dispatch = sched
-                        .yield_current(0, 3, &mut budget, &NoopYield)
-                        .map_err(|_| SCHED)?;
-                    if !running(&sched, &dispatch) {
-                        return Err(SCHED);
-                    }
-                    UserStep::AfterYield { handle }
+            let before = root.census();
+            let outcome = dispatch_user(&mut dispatcher, &mut space, step, stop, |call| {
+                if root
+                    .step(RegionOp::SpendCpu(child, 1), &mut budget)
+                    .is_err()
+                {
+                    return AbiOutcome::Err(AbiErr::BudgetExhausted);
                 }
-                UserStep::AfterYield { .. } => UserStep::AfterDuplicate {
-                    handle: duplicate_mailbox(&mut root, issued, child, previous, &mut budget)
-                        .map_err(|_| REGION)?,
-                },
-                UserStep::AfterDuplicate { .. } => {
-                    // dispatch_user bound this exact register to our return value.
-                    let copy = HandleValue::new((stop.handle as u32) as usize, stop.handle >> 32);
-                    if root.step(RegionOp::Release(copy), &mut budget) != Ok(RegionReply::Done)
+                match call {
+                    THREAD_YIELD_ID => match sched.yield_current(0, 3, &mut budget, &NoopYield) {
+                        Ok(next) if running(&sched, &next) => AbiOutcome::Ok(0),
+                        _ => AbiOutcome::Err(AbiErr::BadState),
+                    },
+                    HANDLE_CLOSE_ID => root.native_handle_call(
+                        child,
+                        table,
+                        stop.handle,
+                        HandleOperation::Close,
+                        &mut budget,
+                    ),
+                    HANDLE_DUPLICATE_ID => root.native_handle_call(
+                        child,
+                        table,
+                        stop.handle,
+                        HandleOperation::Duplicate(Rights::from_bits(stop.mask)),
+                        &mut budget,
+                    ),
+                    HANDLE_REPLACE_ID => root.native_handle_call(
+                        child,
+                        table,
+                        stop.handle,
+                        HandleOperation::Replace(Rights::from_bits(stop.mask)),
+                        &mut budget,
+                    ),
+                    THREAD_EXIT_ID => match sched.exit_current(0, &mut budget, &NoopYield) {
+                        Ok(3) => AbiOutcome::Ok(0),
+                        _ => AbiOutcome::Err(AbiErr::BadState),
+                    },
+                    _ => AbiOutcome::Err(AbiErr::NotImplemented),
+                }
+            })?;
+            step = match (step, outcome) {
+                (UserStep::Start { .. }, AbiOutcome::Ok(0)) => UserStep::AfterYield { handle },
+                (UserStep::AfterYield { .. }, AbiOutcome::Ok(returned)) => {
+                    verify_copy(&mut root, &handles, previous, returned, None)
+                        .map_err(|_| REGION)?;
+                    UserStep::AfterDuplicate { handle: returned }
+                }
+                (UserStep::AfterDuplicate { handle: old }, AbiOutcome::Ok(returned)) => {
+                    verify_copy(&mut root, &handles, previous, returned, Some(old))
+                        .map_err(|_| REGION)?;
+                    UserStep::AfterReplace {
+                        old,
+                        handle: returned,
+                    }
+                }
+                (UserStep::AfterReplace { old, handle }, AbiOutcome::Err(AbiErr::BadHandle))
+                    if root.census() == before =>
+                {
+                    verify_copy(&mut root, &handles, previous, handle, Some(old))
+                        .map_err(|_| REGION)?;
+                    UserStep::AfterStaleCopy { handle }
+                }
+                (UserStep::AfterStaleCopy { .. }, AbiOutcome::Ok(0)) => {
+                    let copy = decode_handle(stop.handle).map_err(|_| REGION)?;
+                    if before.live_handles != 2
                         || root.census().live_handles != 1
-                        || root.step(RegionOp::Read(copy), &mut budget) != Err(RegionError::Stale)
-                        || root.step(RegionOp::Read(issued), &mut budget)
-                            != Ok(RegionReply::Value(previous))
+                        || root.objects.read_value(&root.core, table, copy)
+                            != Err(ObjectError::StaleHandle)
+                        || root.objects.read_value(&root.core, table, issued) != Ok(previous)
                         || root.core.account(child).map_err(|_| ACCOUNT)?.memory_local != 1
                     {
                         return Err(REGION);
                     }
                     UserStep::AfterDuplicateClose { handle }
                 }
-                UserStep::AfterDuplicateClose { .. } | UserStep::AfterClose { .. } => {
-                    let before = root.census();
-                    let result = root.step(RegionOp::Release(issued), &mut budget);
-                    match (step, result) {
-                        (UserStep::AfterDuplicateClose { .. }, Ok(RegionReply::Done))
-                            if before.live_handles == 1 && root.census().live_handles == 0 =>
-                        {
-                            UserStep::AfterClose { handle }
-                        }
-                        (UserStep::AfterClose { .. }, Err(RegionError::Stale))
-                            if root.census() == before =>
-                        {
-                            UserStep::AfterBadHandle
-                        }
-                        _ => return Err(REGION),
-                    }
+                (UserStep::AfterDuplicateClose { .. }, AbiOutcome::Ok(0))
+                    if before.live_handles == 1 && root.census().live_handles == 0 =>
+                {
+                    UserStep::AfterClose { handle }
                 }
-                UserStep::AfterBadHandle => break,
-                UserStep::Isolation | UserStep::BootFile => return Err(GATEWAY),
+                (UserStep::AfterClose { .. }, AbiOutcome::Err(AbiErr::BadHandle))
+                    if root.census() == before =>
+                {
+                    UserStep::AfterBadHandle
+                }
+                (UserStep::AfterBadHandle, AbiOutcome::Ok(0)) => break,
+                (_, AbiOutcome::Err(AbiErr::BudgetExhausted)) => return Err(ACCOUNT),
+                (UserStep::Start { .. } | UserStep::AfterBadHandle, _) => return Err(SCHED),
+                _ => return Err(REGION),
             };
         }
         if dispatcher.privileged_dispatches() != USER_CALLS
-            || sched.exit_current(0, &mut budget, &NoopYield) != Ok(3)
             || sched.thread(3).map_err(|_| SCHED)?.state != ThreadState::Exited
             || !matches!(
                 sched.dispatch_cpu(0, &mut budget, &NoopYield),
@@ -845,7 +930,9 @@ pub fn run(
             return Err(SCHED);
         }
         retire_user(&mut root, child, &mut budget).map_err(|_| "reason=nucleus_retire")?;
-        if root.step(RegionOp::Read(issued), &mut budget) != Err(RegionError::Stale) {
+        if root.objects.read_value(&root.core, table, issued) != Err(ObjectError::StaleHandle)
+            || root.objects.owned_entry_count(child) != 0
+        {
             return Err(REGION);
         }
     } else if root.step(RegionOp::Release(mailbox), &mut budget) != Ok(RegionReply::Done) {
@@ -890,7 +977,7 @@ pub fn run(
     if has_user {
         write!(
             out,
-            " user=1 isolated=1 calls={USER_CALLS} dup=1 closed=2 stale=1 returned=1 exited=1 retired=1"
+            " user=1 isolated=1 table=1 calls={USER_CALLS} dup=1 replace=1 closed=2 stale=2 returned=1 exited=1 retired=1"
         )
         .map_err(|_| "reason=nucleus_marker")?;
     }

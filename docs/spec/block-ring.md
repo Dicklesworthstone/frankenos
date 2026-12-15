@@ -14,6 +14,7 @@ This specification covers work item `STO.01` (`fos-4prdv`, first gate `G1`, deci
 * **`BlockCqe` (32-byte numeric completion queue entry):** Fixed layout `(user_data: u64, status: BlockStatus, error_lba: u64, bytes_transferred: u32, provenance: EvidenceProvenance)`. Status codes: `Ok = 0`, `MediaError = 1`, `OutOfRange = 2`, `Denied = 3`, `Cancelled = 4`, `Throttled = 5`, `DeviceGone = 6`.
 * **`VolumeCapability`:** Binds `(boot_gen, device_id, slot_idx, volume_gen, start_lba, block_count, rights_mask, exclusive_writer_gen)`. Reusing a partition slot ALWAYS bumps `volume_gen`; retired generations fail closed even when the LBA lies inside the new range.
 * **`BlockShard`:** One per-core queue pair owning pending submissions ordered strictly `Cleanup > Deadline > Normal` and tracking uncommitted shard writes for cross-shard `Flush` ordering.
+* **`BlockBackend` (`fos-g5l9f`, DRV.03 hosted in `blockd`):** where the blocks live. `BlockDeviceRuntime<N, B>` runs over `N`-byte blocks on backend `B`; the device size is the backend's. The backend only reads and writes whole blocks at absolute LBAs the runtime has already bounded, and a write is durable when it returns `Ok`. Every check above stays in the runtime: generations, rights, budgets, priority, shard flush holds and driver-loss fencing. The default is `SimDisk`, the lab's 64-byte in-memory disk (`SIM_BLOCK_BYTES`), so `try_new` and the fixtures are unchanged. `virtio_ring_io::VirtioBlkBackend` drives a virtio-blk disk with 512-byte sectors.
 * **`DriverState`:** `Active` → `LostFencing` (all new submissions fenced, derived capabilities revoked, successor writers refused while hardware transfers remain in flight) → `Quarantined` (on uncertain transfer retirement) or `Active` (new `driver_gen` only after every in-flight transfer is proven retired).
 
 ## Invariants
@@ -29,7 +30,7 @@ This specification covers work item `STO.01` (`fos-4prdv`, first gate `G1`, deci
 * `Denied`: Retired `volume_gen`, revoked capability, missing right (`READ`/`WRITE`/`FLUSH`/`DISCARD`), or conflicting second writer on overlapping LBA range.
 * `Throttled`: Region I/O budget exhausted; admission refused without corrupting queue state.
 * `DeviceGone`: Driver lost or volume quarantined after uncertain hardware retirement; no successor writer may attach until old writer is fenced and all in-flight transfers are retired.
-* `MediaError`: Injected bad sector LBA returns typed error preserving request `user_data`.
+* `MediaError`: Injected bad sector LBA returns typed error preserving request `user_data`. A backend refusal is also completed as `MediaError` at the request's first block, whatever status the backend gave, except `DeviceGone`, which stays `DeviceGone`. A refused read zeroes the destination range, so no device byte remains. A refused write records no transfer. A refused write during `confirm_shard_persistence` returns `BlockError::Backend` and changes nothing: the transfer stays unpersisted, and every flush it holds stays held.
 * `InvalidGpt`: Bad signature, CRC32 mismatch, out-of-bounds partition range, or overlapping GPT entries fail partition parsing closed.
 
 ## Nerve interface
@@ -41,6 +42,15 @@ This specification covers work item `STO.01` (`fos-4prdv`, first gate `G1`, deci
 * `fos-lnzf`: Parse a real CRC32-verified GPT partition table, mint a volume on partition slot 0, replace slot 0 with a smaller volume bumping `volume_gen`, and verify a request bearing the retired generation is refused even for an LBA inside the new range; also verify a second overlapping writer (including whole-device alias) is refused.
 * `fos-bvm7`: Submit a two-block read starting at the last permitted block of a volume; verify `BlockStatus::OutOfRange` with exact original `user_data` and untouched destination buffer; verify region I/O budget exhaustion returns `Throttled` and `Cleanup > Deadline > Normal` dispatch order.
 * `fos-gla2`: Issue a write on shard 0 whose persistence is delayed, submit a volume `Flush` on shard 1, verify the `Flush` completion is HELD until shard 0 confirms media stability, and verify both completions arrive matched to their exact original `user_data`.
+* `fos-g5l9f` (`nuc19_blockd_*`):
+  * A volume write over virtio-blk reaches the device's disk as a write and a flush before it completes. A ten-block read takes two sessions.
+  * Refusals the runtime makes reach no register.
+  * Device errors complete as `MediaError`, with no device byte kept even from an earlier session.
+  * A silent device is `DeviceGone`.
+  * A device whose reset never completes is never touched again.
+  * A delayed write reaches the device only when confirmed, and a refused confirmation keeps its flush held.
+  * A backend that reports `Ok` or `Throttled` as a refusal still completes as `MediaError`.
+  * `SimDisk` moves real bytes through its last block.
 * `fos-r8vi`: Lose the block driver while a write transfer is in flight; verify new submissions are fenced (`DeviceGone`), successor writer registration is refused while the transfer remains unretired, uncertain retirement quarantines the volume, and successor admission succeeds only after proven hardware retirement.
 
 ## Open questions

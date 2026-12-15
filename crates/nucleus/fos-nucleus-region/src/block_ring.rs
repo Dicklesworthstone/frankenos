@@ -27,6 +27,72 @@ use fos_nucleus_collections::FallibleVec;
 /// Fixed simulated block size (64 bytes per block in compact deterministic lab fixtures).
 pub const SIM_BLOCK_BYTES: usize = 64;
 
+/// Where a `blockd` runtime's blocks live (`fos-g5l9f`: the DRV.03 driver
+/// hosted in STO.01). The runtime keeps every check: volume generations,
+/// exclusive writers, budgets, priority, shard flush holds and driver-loss
+/// fencing. A backend only moves whole blocks of `N` bytes at absolute LBAs
+/// the runtime has already bounded by [`BlockBackend::blocks`].
+pub trait BlockBackend<const N: usize> {
+    /// Device size in blocks.
+    fn blocks(&self) -> u64;
+    /// Read `dst.len()` blocks from `abs_lba`.
+    fn read_blocks(&mut self, abs_lba: u64, dst: &mut [[u8; N]]) -> Result<(), BlockStatus>;
+    /// Write `src` from `abs_lba`. `Ok` means the blocks are durable.
+    fn write_blocks(&mut self, abs_lba: u64, src: &[[u8; N]]) -> Result<(), BlockStatus>;
+}
+
+/// The in-memory disk of the lab fixtures: every write is durable at once.
+pub struct SimDisk<const N: usize = SIM_BLOCK_BYTES> {
+    media: FallibleVec<[u8; N]>,
+}
+
+impl<const N: usize> SimDisk<N> {
+    /// A zeroed disk of `blocks` blocks.
+    pub fn try_new(blocks: u64, budget: &mut AllocBudget) -> Result<Self, BlockError> {
+        let count = usize::try_from(blocks).map_err(|_| BlockError::InvalidConfig)?;
+        let mut media =
+            FallibleVec::try_with_capacity(count, budget).map_err(|_| BlockError::OutOfMemory)?;
+        for _ in 0..count {
+            media
+                .try_push([0u8; N], budget)
+                .map_err(|_| BlockError::OutOfMemory)?;
+        }
+        Ok(Self { media })
+    }
+
+    fn range(&self, abs_lba: u64, len: usize) -> Option<core::ops::Range<usize>> {
+        let start = usize::try_from(abs_lba).ok()?;
+        let end = start.checked_add(len)?;
+        (end <= self.media.len()).then_some(start..end)
+    }
+}
+
+impl<const N: usize> BlockBackend<N> for SimDisk<N> {
+    fn blocks(&self) -> u64 {
+        self.media.len() as u64
+    }
+
+    fn read_blocks(&mut self, abs_lba: u64, dst: &mut [[u8; N]]) -> Result<(), BlockStatus> {
+        let range = self
+            .range(abs_lba, dst.len())
+            .ok_or(BlockStatus::OutOfRange)?;
+        dst.copy_from_slice(&self.media.as_slice()[range]);
+        Ok(())
+    }
+
+    fn write_blocks(&mut self, abs_lba: u64, src: &[[u8; N]]) -> Result<(), BlockStatus> {
+        let range = self
+            .range(abs_lba, src.len())
+            .ok_or(BlockStatus::OutOfRange)?;
+        for (i, block) in range.zip(src) {
+            if let Some(slot) = self.media.get_mut(i) {
+                *slot = *block;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Volume capability rights bits (`§18.2`).
 pub const VOL_RIGHT_READ: u32 = 1 << 0;
 pub const VOL_RIGHT_WRITE: u32 = 1 << 1;
@@ -91,6 +157,8 @@ pub enum BlockError {
     InvalidShard,
     InvalidTransfer,
     InvariantViolation(&'static str),
+    /// The backend refused a write that a persistence confirmation needed.
+    Backend(BlockStatus),
 }
 
 /// Fixed numeric Submission Queue Entry (`docs/spec/block-ring.md`).
@@ -338,7 +406,7 @@ pub enum DriverState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct InFlightTransfer {
+pub struct InFlightTransfer<const N: usize = SIM_BLOCK_BYTES> {
     pub transfer_id: u64,
     pub shard_id: usize,
     pub driver_gen: u64,
@@ -347,7 +415,7 @@ pub struct InFlightTransfer {
     pub abs_lba: u64,
     pub user_data: u64,
     pub is_write: bool,
-    pub payload: [u8; SIM_BLOCK_BYTES],
+    pub payload: [u8; N],
     pub write_acked_to_host: bool,
     pub persisted_on_media: bool,
     pub retired: bool,
@@ -362,8 +430,9 @@ struct HeldFlush {
     completed: bool,
 }
 
-/// `STO.01 G1` `blockd` Runtime (`FOS-INV-02`, `FOS-INV-07`, `FOS-INV-19`, `FOS-INV-24`, `FOS-INV-25`).
-pub struct BlockDeviceRuntime {
+/// `STO.01 G1` `blockd` Runtime (`FOS-INV-02`, `FOS-INV-07`, `FOS-INV-19`, `FOS-INV-24`, `FOS-INV-25`),
+/// over `N`-byte blocks on backend `B` (the lab's [`SimDisk`] by default).
+pub struct BlockDeviceRuntime<const N: usize = SIM_BLOCK_BYTES, B = SimDisk<N>> {
     boot_gen: u64,
     device_id: u64,
     device_blocks: u64,
@@ -372,10 +441,10 @@ pub struct BlockDeviceRuntime {
     next_volume_gen: u64,
     next_transfer_id: u64,
     media_error_lba: Option<u64>,
-    media: FallibleVec<[u8; SIM_BLOCK_BYTES]>,
+    backend: B,
     volumes: FallibleVec<VolumeCapability>,
     budgets: FallibleVec<RegionIoBudget>,
-    transfers: FallibleVec<InFlightTransfer>,
+    transfers: FallibleVec<InFlightTransfer<N>>,
     held_flushes: FallibleVec<HeldFlush>,
     completions: FallibleVec<BlockCqe>,
     dispatch_priority_log: FallibleVec<(IoPriority, u64)>,
@@ -392,12 +461,49 @@ impl BlockDeviceRuntime {
         if device_blocks < 4 || shard_count == 0 {
             return Err(BlockError::InvalidConfig);
         }
-        let mut media = FallibleVec::try_with_capacity(device_blocks as usize, budget)
-            .map_err(|_| BlockError::OutOfMemory)?;
-        for _ in 0..(device_blocks as usize) {
-            media
-                .try_push([0u8; SIM_BLOCK_BYTES], budget)
-                .map_err(|_| BlockError::OutOfMemory)?;
+        let disk = SimDisk::try_new(device_blocks, budget)?;
+        Self::with_backend(boot_gen, device_id, disk, shard_count)
+    }
+
+    pub fn seed_block(&mut self, abs_lba: u64, bytes: [u8; SIM_BLOCK_BYTES]) -> Result<(), BlockError> {
+        self.backend
+            .write_blocks(abs_lba, &[bytes])
+            .map_err(|_| BlockError::InvalidConfig)
+    }
+
+    pub fn read_raw_block(&self, abs_lba: u64) -> Result<[u8; SIM_BLOCK_BYTES], BlockError> {
+        self.backend
+            .media
+            .as_slice()
+            .get(abs_lba as usize)
+            .copied()
+            .ok_or(BlockError::InvalidConfig)
+    }
+
+    /// Order a batch of pending SQEs strictly `Cleanup > Deadline > Normal` (`FOS-INV-25`, `§18.2`).
+    pub fn sort_dispatch_batch(batch: &mut [BlockSqe]) {
+        // Stable insertion sort by `priority` (zero allocation!).
+        for i in 1..batch.len() {
+            let mut j = i;
+            while j > 0 && batch[j].priority < batch[j - 1].priority {
+                batch.swap(j, j - 1);
+                j -= 1;
+            }
+        }
+    }
+}
+
+impl<const N: usize, B: BlockBackend<N>> BlockDeviceRuntime<N, B> {
+    /// A runtime over `backend`, whose size is the device size.
+    pub fn with_backend(
+        boot_gen: u64,
+        device_id: u64,
+        backend: B,
+        shard_count: usize,
+    ) -> Result<Self, BlockError> {
+        let device_blocks = backend.blocks();
+        if device_blocks < 4 || shard_count == 0 || N == 0 {
+            return Err(BlockError::InvalidConfig);
         }
         Ok(Self {
             boot_gen,
@@ -408,7 +514,7 @@ impl BlockDeviceRuntime {
             next_volume_gen: 1,
             next_transfer_id: 1,
             media_error_lba: None,
-            media,
+            backend,
             volumes: FallibleVec::new(),
             budgets: FallibleVec::new(),
             transfers: FallibleVec::new(),
@@ -422,6 +528,11 @@ impl BlockDeviceRuntime {
         self.driver_state
     }
 
+    /// The backend, for inspection.
+    pub const fn backend(&self) -> &B {
+        &self.backend
+    }
+
     pub fn completions(&self) -> &[BlockCqe] {
         self.completions.as_slice()
     }
@@ -432,23 +543,6 @@ impl BlockDeviceRuntime {
 
     pub fn set_media_error_lba(&mut self, lba: Option<u64>) {
         self.media_error_lba = lba;
-    }
-
-    pub fn seed_block(&mut self, abs_lba: u64, bytes: [u8; SIM_BLOCK_BYTES]) -> Result<(), BlockError> {
-        let slot = self
-            .media
-            .get_mut(abs_lba as usize)
-            .ok_or(BlockError::InvalidConfig)?;
-        *slot = bytes;
-        Ok(())
-    }
-
-    pub fn read_raw_block(&self, abs_lba: u64) -> Result<[u8; SIM_BLOCK_BYTES], BlockError> {
-        self.media
-            .as_slice()
-            .get(abs_lba as usize)
-            .copied()
-            .ok_or(BlockError::InvalidConfig)
     }
 
     pub fn register_region_budget(
@@ -657,7 +751,7 @@ impl BlockDeviceRuntime {
             _ => return self.push_cqe(sqe.user_data, BlockStatus::OutOfRange, sqe.lba, 0, budget),
         };
         let byte_len = (sqe.blocks as usize)
-            .checked_mul(SIM_BLOCK_BYTES)
+            .checked_mul(N)
             .ok_or(BlockError::InvalidConfig)?;
         if dest_buf.len() < byte_len {
             return self.push_cqe(sqe.user_data, BlockStatus::OutOfRange, sqe.lba, 0, budget);
@@ -674,10 +768,14 @@ impl BlockDeviceRuntime {
                 );
             }
         }
-        for blk_i in 0..(sqe.blocks as usize) {
-            let abs_lba = (vol.start_lba + sqe.lba) as usize + blk_i;
-            let raw = self.media.as_slice()[abs_lba];
-            dest_buf[blk_i * SIM_BLOCK_BYTES..(blk_i + 1) * SIM_BLOCK_BYTES].copy_from_slice(&raw);
+        let dest = &mut dest_buf[..byte_len];
+        if let Err(status) = self
+            .backend
+            .read_blocks(vol.start_lba + sqe.lba, dest.as_chunks_mut::<N>().0)
+        {
+            // No device byte stays behind from a refused read.
+            dest.fill(0);
+            return self.push_cqe(sqe.user_data, device_status(status), sqe.lba, 0, budget);
         }
         let _ = end_rel;
         self.dispatch_priority_log
@@ -696,7 +794,7 @@ impl BlockDeviceRuntime {
         &mut self,
         shard_id: usize,
         sqe: BlockSqe,
-        src_block: [u8; SIM_BLOCK_BYTES],
+        src_block: [u8; N],
         delay_persistence: bool,
         leave_in_flight: bool,
         budget: &mut AllocBudget,
@@ -780,6 +878,11 @@ impl BlockDeviceRuntime {
         let persisted_now = !delay_persistence && !leave_in_flight;
         let retired_now = !leave_in_flight;
         let ack_now = !leave_in_flight && ((sqe.flags & SQE_FLAG_FUA) == 0 || persisted_now);
+        if persisted_now && let Err(status) = self.backend.write_blocks(abs_lba, &[src_block]) {
+            // The device answered: nothing is in flight, and nothing is durable.
+            let cqe = self.push_cqe(sqe.user_data, device_status(status), sqe.lba, 0, budget)?;
+            return Ok((None, Some(cqe)));
+        }
         self.transfers
             .try_push(
                 InFlightTransfer {
@@ -801,9 +904,6 @@ impl BlockDeviceRuntime {
             .map_err(|_| BlockError::OutOfMemory)?;
         self.next_transfer_id += 1;
 
-        if persisted_now && let Some(slot) = self.media.get_mut(abs_lba as usize) {
-            *slot = src_block;
-        }
         self.dispatch_priority_log
             .try_push((sqe.priority, sqe.user_data), budget)
             .map_err(|_| BlockError::OutOfMemory)?;
@@ -813,7 +913,7 @@ impl BlockDeviceRuntime {
                 user_data: sqe.user_data,
                 status: BlockStatus::Ok,
                 error_lba: 0,
-                bytes_transferred: SIM_BLOCK_BYTES as u32,
+                bytes_transferred: N as u32,
                 provenance: EvidenceProvenance::Simulated,
             };
             self.completions
@@ -917,9 +1017,11 @@ impl BlockDeviceRuntime {
             .position(|t| t.transfer_id == transfer_id)
             .ok_or(BlockError::InvalidTransfer)?;
         let t = self.transfers.as_slice()[pos];
-        if let Some(slot) = self.media.get_mut(t.abs_lba as usize) {
-            *slot = t.payload;
-        }
+        // A refused write changes nothing here: the transfer stays unpersisted
+        // and every flush it holds stays held.
+        self.backend
+            .write_blocks(t.abs_lba, &[t.payload])
+            .map_err(BlockError::Backend)?;
         if !t.write_acked_to_host {
             self.completions
                 .try_push(
@@ -927,7 +1029,7 @@ impl BlockDeviceRuntime {
                         user_data: t.user_data,
                         status: BlockStatus::Ok,
                         error_lba: 0,
-                        bytes_transferred: SIM_BLOCK_BYTES as u32,
+                        bytes_transferred: N as u32,
                         provenance: EvidenceProvenance::Simulated,
                     },
                     budget,
@@ -974,18 +1076,6 @@ impl BlockDeviceRuntime {
             }
         }
         Ok(released)
-    }
-
-    /// Order a batch of pending SQEs strictly `Cleanup > Deadline > Normal` (`FOS-INV-25`, `§18.2`).
-    pub fn sort_dispatch_batch(batch: &mut [BlockSqe]) {
-        // Stable insertion sort by `priority` (zero allocation!).
-        for i in 1..batch.len() {
-            let mut j = i;
-            while j > 0 && batch[j].priority < batch[j - 1].priority {
-                batch.swap(j, j - 1);
-                j -= 1;
-            }
-        }
     }
 
     /// `fos-r8vi` (`§18.2`, `§11.12`): Lose the block driver with work in flight!
@@ -1091,5 +1181,14 @@ impl BlockDeviceRuntime {
             }
         }
         Ok(())
+    }
+}
+
+/// A backend refusal as `blockd` reports it: a device that is gone stays
+/// gone, and anything else is a media error at the request's first block.
+fn device_status(status: BlockStatus) -> BlockStatus {
+    match status {
+        BlockStatus::DeviceGone => BlockStatus::DeviceGone,
+        _ => BlockStatus::MediaError,
     }
 }

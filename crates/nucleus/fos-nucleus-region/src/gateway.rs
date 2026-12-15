@@ -9,12 +9,12 @@
 //! fallible `AllocBudget` allocation discipline.
 #![forbid(unsafe_code)]
 
-use crate::CancelKind;
 use crate::cx::LabelSet;
 use crate::ring::{CompletionRing, Cqe, CqeStatus, RingError, Sqe};
+use crate::{CancelKind, RegionRuntime};
 use fos_frame_sync::AllocBudget;
 use fos_nucleus_collections::FallibleVec;
-use fos_nucleus_object::{RegionId, Rights};
+use fos_nucleus_object::{HandleValue, ObjectError, RegionId, RegionPhase, Rights, TableId};
 
 /// Unstable Native ABI v0 version matching `abi/native.toml`.
 pub const NATIVE_ABI_VERSION: u32 = 0;
@@ -130,6 +130,108 @@ pub enum AbiOutcome {
     Err(AbiErr),
     Cancelled(CancelKind),
     Panicked(PanicOrigin),
+}
+
+/// Native v0 uses a 32-bit slot and a nonzero 32-bit generation.
+pub fn encode_handle(value: HandleValue) -> Result<u64, AbiErr> {
+    let slot = u32::try_from(value.slot).map_err(|_| AbiErr::LimitExceeded)?;
+    let generation = u32::try_from(value.generation.0).map_err(|_| AbiErr::LimitExceeded)?;
+    if generation == 0 {
+        return Err(AbiErr::BadHandle);
+    }
+    Ok((u64::from(generation) << 32) | u64::from(slot))
+}
+
+pub fn decode_handle(bits: u64) -> Result<HandleValue, AbiErr> {
+    if bits >> 32 == 0 {
+        return Err(AbiErr::BadHandle);
+    }
+    Ok(HandleValue::new((bits as u32) as usize, bits >> 32))
+}
+
+fn handle_error(error: ObjectError) -> AbiErr {
+    match error {
+        ObjectError::StaleHandle => AbiErr::BadHandle,
+        ObjectError::Revoked => AbiErr::Revoked,
+        ObjectError::RightsDenied | ObjectError::ExecuteDenied => AbiErr::AccessDenied,
+        ObjectError::WrongObjectKind => AbiErr::WrongType,
+        ObjectError::RegionClosing => AbiErr::RegionClosing,
+        ObjectError::Busy => AbiErr::Busy,
+        ObjectError::BudgetExhausted => AbiErr::BudgetExhausted,
+        ObjectError::SlotsExhausted => AbiErr::LimitExceeded,
+        ObjectError::OutOfMemory => AbiErr::NoMemory,
+        _ => AbiErr::BadState,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandleOperation {
+    Close,
+    Duplicate(Rights),
+    Replace(Rights),
+}
+
+impl RegionRuntime {
+    /// Execute an admitted handle operation. The running thread supplies
+    /// the region and table. Only the opaque handle and mask are user data.
+    pub fn native_handle_call(
+        &mut self,
+        region: RegionId,
+        table: TableId,
+        bits: u64,
+        operation: HandleOperation,
+        budget: &mut AllocBudget,
+    ) -> AbiOutcome {
+        let Ok(process) = self.core.account(region) else {
+            return AbiOutcome::Err(AbiErr::BadState);
+        };
+        let Ok(entries) = self.objects.table(table) else {
+            return AbiOutcome::Err(AbiErr::BadState);
+        };
+        if entries.process_id != process.process_id {
+            return AbiOutcome::Err(AbiErr::AccessDenied);
+        }
+        if process.user_fenced()
+            || matches!(process.phase, RegionPhase::Finalizing | RegionPhase::Closed)
+            || (process.phase != RegionPhase::Open && operation != HandleOperation::Close)
+        {
+            return AbiOutcome::Err(AbiErr::RegionClosing);
+        }
+        if self.core.at_home(region).is_err() {
+            return AbiOutcome::Err(AbiErr::Busy);
+        }
+        let Ok(value) = decode_handle(bits) else {
+            return AbiOutcome::Err(AbiErr::BadHandle);
+        };
+        let result = match operation {
+            HandleOperation::Close => self
+                .objects
+                .release(&mut self.core, table, value, budget)
+                .map(|()| 0)
+                .map_err(handle_error),
+            HandleOperation::Duplicate(mask) | HandleOperation::Replace(mask) => {
+                // An encoding failure after replacement would consume the
+                // caller's only reference without returning its successor.
+                if entries.max_generation > u64::from(u32::MAX)
+                    || entries.max_slots.saturating_sub(1) > u32::MAX as usize
+                {
+                    return AbiOutcome::Err(AbiErr::LimitExceeded);
+                }
+                let published = if matches!(operation, HandleOperation::Replace(_)) {
+                    self.objects
+                        .replace(&mut self.core, table, value, mask, budget)
+                } else {
+                    self.objects
+                        .duplicate(&mut self.core, table, value, mask, budget)
+                };
+                published.map_err(handle_error).and_then(encode_handle)
+            }
+        };
+        match result {
+            Ok(value) => AbiOutcome::Ok(value),
+            Err(error) => AbiOutcome::Err(error),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -611,12 +713,31 @@ impl GatewayDispatcher {
         self.abi_mismatches
     }
 
-    /// `DEC-35`: Check personality, address-space generation, and EXACT sealed native trap site
-    /// BEFORE dispatch; NEVER dispatch Linux, copied stubs, unknown versions, or stale rings!
+    /// Standalone routing model for the NUC.17 lab. Except for abi_query
+    /// and process_exit it observes admission only. Live callers supply
+    /// their operations through dispatch_with.
     pub fn dispatch_trap(
         &mut self,
         space: &mut ProcessSpace,
         req: &TrapRequest,
+    ) -> TrapDisposition {
+        self.dispatch_with(space, req, |space, desc| {
+            let value = match desc.number {
+                0 => u64::from(NATIVE_ABI_VERSION),
+                8 => *space.first_exit_code.get_or_insert(req.handle as i32) as u64,
+                _ => 0,
+            };
+            AbiOutcome::Ok(value)
+        })
+    }
+
+    /// DEC-35. Invoke the kernel operation exactly once after all admission
+    /// checks. Forward its outcome verbatim, including synchronous errors.
+    pub fn dispatch_with(
+        &mut self,
+        space: &mut ProcessSpace,
+        req: &TrapRequest,
+        operation: impl FnOnce(&mut ProcessSpace, &NativeCallDescriptor) -> AbiOutcome,
     ) -> TrapDisposition {
         // 1. Pure Linux NEVER enters the native gateway — even at the former gateway VA or copied stub!
         if space.personality == Personality::Linux {
@@ -755,21 +876,9 @@ impl GatewayDispatcher {
 
         // Authorized native dispatch!
         self.privileged_dispatches += 1;
-        let ret = match desc.number {
-            0 => u64::from(NATIVE_ABI_VERSION), // abi_query
-            8 => {
-                // process_exit(code): first exit code wins, others cannot overwrite!
-                let code = req.handle as i32;
-                if space.first_exit_code.is_none() {
-                    space.first_exit_code = Some(code);
-                }
-                space.first_exit_code.unwrap_or(0) as u64
-            }
-            _ => 0,
-        };
         TrapDisposition::NativeDispatched {
             call_name: desc.name,
-            outcome: AbiOutcome::Ok(ret),
+            outcome: operation(space, desc),
         }
     }
 

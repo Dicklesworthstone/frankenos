@@ -400,7 +400,7 @@ fn fos_721_idt_descriptors_fixup_lookup_and_markers() {
     let details = concat!(
         "granule=4096 status=brought_up frames=100000 restored=100000 passes=2 ",
         "elf=1 bootfs=1 file=1 root=1 workers=2 turns=4 resumes=2 idle=1 ",
-        "user=1 isolated=1 calls=6 dup=1 closed=2 stale=1 returned=1 exited=1 retired=1 ",
+        "user=1 isolated=1 table=1 calls=8 dup=1 replace=1 closed=2 stale=2 returned=1 exited=1 retired=1 ",
         "heap=64 slab=1 reclaimed=64 ticks=4 guards=2"
     );
     assert!(is_valid_attempt(&attempt));
@@ -581,6 +581,14 @@ fn fos_10ij_x86_entry_plans_validate_before_privilege_transition() {
     assert_eq!(image.plan(UserStep::AfterYield { handle: 0 }), None);
     assert_eq!(image.plan(UserStep::AfterDuplicate { handle: 0 }), None);
     assert_eq!(
+        image.plan(UserStep::AfterReplace {
+            old: handle,
+            handle
+        }),
+        None
+    );
+    assert_eq!(image.plan(UserStep::AfterStaleCopy { handle: 0 }), None);
+    assert_eq!(
         image.plan(UserStep::AfterDuplicateClose { handle: 0 }),
         None
     );
@@ -660,7 +668,27 @@ fn fos_10ij_x86_entry_plans_validate_before_privilege_transition() {
             value: copy
         })
     );
+    let replacement = 3u64 << 32;
+    assert_eq!(
+        image.plan(UserStep::AfterReplace {
+            old: copy,
+            handle: replacement
+        }),
+        Some(EntryPlan {
+            transfer: UserReturnPlan::Sysret,
+            pc: image.gateway + 48 + 2,
+            sp: top - 64,
+            value: replacement
+        })
+    );
     for (step, depth, value) in [
+        (
+            UserStep::AfterStaleCopy {
+                handle: replacement,
+            },
+            64,
+            0x1_0000_0010,
+        ),
         (UserStep::AfterDuplicateClose { handle }, 48, 0),
         (UserStep::AfterClose { handle }, 16, 0),
         (UserStep::AfterBadHandle, 32, 0x1_0000_0010),
@@ -764,8 +792,19 @@ fn fos_10ij_x86_traps_accept_only_the_exact_site_state_and_order() {
         ..start
     };
     let copy = 2u64 << 32;
-    let close_copy = UserTrap {
+    let replace = UserTrap {
+        pc: image.gateway + 48 + 2,
         value: copy,
+        sp: top - 64,
+        ..close
+    };
+    let stale_copy = UserTrap {
+        pc: close.pc,
+        ..replace
+    };
+    let replacement = 3u64 << 32;
+    let close_replacement = UserTrap {
+        value: replacement,
         sp: top - 48,
         ..close
     };
@@ -806,7 +845,20 @@ fn fos_10ij_x86_traps_accept_only_the_exact_site_state_and_order() {
         (UserStep::Isolation, isolation),
         (launch, start),
         (UserStep::AfterYield { handle }, duplicate),
-        (UserStep::AfterDuplicate { handle: copy }, close_copy),
+        (UserStep::AfterDuplicate { handle: copy }, replace),
+        (
+            UserStep::AfterReplace {
+                old: copy,
+                handle: replacement,
+            },
+            stale_copy,
+        ),
+        (
+            UserStep::AfterStaleCopy {
+                handle: replacement,
+            },
+            close_replacement,
+        ),
         (UserStep::AfterDuplicateClose { handle }, close),
         (UserStep::AfterClose { handle }, retry),
         (UserStep::AfterBadHandle, exit),
@@ -932,13 +984,13 @@ fn fos_10ij_x86_traps_accept_only_the_exact_site_state_and_order() {
         })
     );
     assert_eq!(
-        image.stop(UserStep::AfterDuplicate { handle: copy }, close_copy, root),
-        Some(stop(image.gateway + 16, copy))
+        image.stop(UserStep::AfterDuplicate { handle: copy }, replace, root),
+        Some(stop(image.gateway + 48, copy))
     );
-    for (step, observed) in &steps[4..6] {
+    for ((step, observed), operand) in steps[4..8].iter().zip([copy, replacement, handle, handle]) {
         assert_eq!(
             image.stop(*step, *observed, root),
-            Some(stop(image.gateway + 16, handle))
+            Some(stop(image.gateway + 16, operand))
         );
     }
     assert_eq!(

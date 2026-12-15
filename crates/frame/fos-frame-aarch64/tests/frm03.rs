@@ -972,7 +972,7 @@ fn fos_hoi_mmu_wx_esr_decoding_entropy_and_markers() {
     let ready = concat!(
         "granule=4096 status=brought_up frames=100000 restored=100000 passes=2 ",
         "elf=1 bootfs=1 file=1 root=1 workers=2 turns=4 resumes=2 idle=1 ",
-        "user=1 isolated=1 calls=6 dup=1 closed=2 stale=1 returned=1 exited=1 retired=1 ",
+        "user=1 isolated=1 table=1 calls=8 dup=1 replace=1 closed=2 stale=2 returned=1 exited=1 retired=1 ",
         "heap=64 slab=1 reclaimed=64 ticks=4 guards=2"
     );
     assert_eq!(
