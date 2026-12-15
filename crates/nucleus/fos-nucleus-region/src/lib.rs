@@ -10,13 +10,16 @@
 
 extern crate alloc;
 
+pub mod bootfs;
 pub mod channel;
+pub mod containment;
 pub mod cx;
 pub mod evidence;
 pub mod finalizer;
 pub mod gateway;
 pub mod process;
 pub mod ring;
+pub mod virtqueue_guard;
 pub mod zone;
 
 use fos_frame_sync::{AllocBudget, CpuLockState, LockClass, NoopYield, SyncError};

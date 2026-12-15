@@ -1626,4 +1626,194 @@ fn verify_nuc12_and_sec02_unit_suite() {
     );
     zm.close_zone(c, &mut alloc).unwrap();
     zm.verify_invariants().unwrap();
+
+    // STO.02 G1 (`fos-23osp`) & NUC.19 G1 (`fos-udb3k`) focused unit controls!
+    verify_sto02_and_nuc19_unit_suite();
+}
+
+fn verify_sto02_and_nuc19_unit_suite() {
+    use fos_nucleus_region::bootfs::{
+        BOOTFS_PAGE_SIZE, BootfsArchive, BootfsError, BootfsInput, MODE_READ, blake3_hash,
+        build_bootfs,
+    };
+    use fos_nucleus_region::virtqueue_guard::{
+        DmaDirection, GuardDescRequest, GuardError, MsixWindow, VIRTIO_F_VERSION_1,
+        VirtioDeviceClass, VirtqueueGuard,
+    };
+
+    let mut alloc = AllocBudget::unlimited();
+
+    // 1. Official BLAKE3-256 test vector for empty input `""`!
+    let expected_empty_blake3: [u8; 32] = [
+        0xaf, 0x13, 0x49, 0xb9, 0xf5, 0xf9, 0xa1, 0xa6,
+        0xa0, 0x40, 0x4d, 0xea, 0x36, 0xdc, 0xc9, 0x49,
+        0x9b, 0xcb, 0x25, 0xc9, 0xad, 0xc1, 0x12, 0xb7,
+        0xcc, 0x9a, 0x93, 0xca, 0xe4, 0x1f, 0x32, 0x62,
+    ];
+    assert_eq!(blake3_hash(b""), expected_empty_blake3);
+
+    // 2. STO.02: 0-byte file, path traversal rejection, duplicate path rejection, and full 1-byte
+    //    body tamper check!
+    assert_eq!(
+        build_bootfs(
+            &[BootfsInput {
+                path: "/etc/../shadow",
+                mode: MODE_READ,
+                body: b"x",
+            }],
+            &mut alloc
+        )
+        .err(),
+        Some(BootfsError::InvalidPath)
+    );
+    let empty_and_file = [
+        BootfsInput {
+            path: "/empty",
+            mode: MODE_READ,
+            body: b"",
+        },
+        BootfsInput {
+            path: "/hello.txt",
+            mode: MODE_READ,
+            body: b"franken-bootfs",
+        },
+    ];
+    let built = build_bootfs(&empty_and_file, &mut alloc).unwrap();
+    let mut ar = BootfsArchive::mount(built.image.as_slice(), Some(built.root_digest), &mut alloc)
+        .unwrap();
+    let empty_obj = ar.open_sealed("/empty", &mut alloc).unwrap();
+    assert_eq!(empty_obj.page_count, 0);
+    assert_eq!(empty_obj.file_hash, expected_empty_blake3);
+    assert_eq!(
+        ar.fault_page_from_image(&empty_obj, 0, built.image.as_slice(), &mut alloc),
+        Err(BootfsError::PageOutOfRange)
+    );
+    let hello = ar.open_sealed("/hello.txt", &mut alloc).unwrap();
+    let page = ar
+        .fault_page_from_image(&hello, 0, built.image.as_slice(), &mut alloc)
+        .unwrap();
+    assert_eq!(&page[..14], b"franken-bootfs");
+    assert!(page[14..BOOTFS_PAGE_SIZE].iter().all(|&b| b == 0));
+
+    // 3. NUC.19: MSI-X zero-length rejection, queue-ring handle aliasing refused, and queue-full
+    //    chain refused BEFORE advancing avail_idx!
+    assert_eq!(
+        VirtqueueGuard::negotiate(
+            VirtioDeviceClass::Block,
+            false,
+            VIRTIO_F_VERSION_1,
+            true,
+            false,
+            MsixWindow {
+                table_pa: 0x1000,
+                table_len: 0,
+                pba_pa: 0x2000,
+                pba_len: 0x1000,
+            },
+            1
+        )
+        .err(),
+        Some(GuardError::InvalidConfig)
+    );
+    let mut g = VirtqueueGuard::negotiate(
+        VirtioDeviceClass::Block,
+        false,
+        VIRTIO_F_VERSION_1,
+        true,
+        false,
+        MsixWindow {
+            table_pa: 0xFEB0_2000,
+            table_len: 0x1000,
+            pba_pa: 0xFEB0_3000,
+            pba_len: 0x1000,
+        },
+        1,
+    )
+    .unwrap();
+    let rw = Rights::READ.union(Rights::WRITE);
+    for hid in 1..=4u64 {
+        g.register_buffer(hid, 0x100 + hid, 4096, rw, false, false, &mut alloc)
+            .unwrap();
+    }
+    // Queue size = 2: 3-descriptor chain exceeds queue size -> refused atomically!
+    g.create_guarded_queue(0, 2, 1, 2, 3, &mut alloc).unwrap();
+    // Submitting a queue-ring handle (1) as a DMA buffer MUST fail!
+    assert_eq!(
+        g.poll_submit_chain(
+            0,
+            &[GuardDescRequest {
+                buf_handle: 1,
+                offset: 0,
+                len: 64,
+                direction: DmaDirection::DeviceRead,
+            }],
+            &mut alloc
+        ),
+        Err(GuardError::DuplicateOrInteriorPublication)
+    );
+    // Submitting 3 disjoint descriptors into a 2-slot queue MUST fail before avail_idx advances!
+    let over_q = [
+        GuardDescRequest {
+            buf_handle: 4,
+            offset: 0,
+            len: 64,
+            direction: DmaDirection::DeviceRead,
+        },
+        GuardDescRequest {
+            buf_handle: 4,
+            offset: 64,
+            len: 64,
+            direction: DmaDirection::DeviceRead,
+        },
+        GuardDescRequest {
+            buf_handle: 4,
+            offset: 128,
+            len: 64,
+            direction: DmaDirection::DeviceRead,
+        },
+    ];
+    assert_eq!(
+        g.poll_submit_chain(0, &over_q, &mut alloc),
+        Err(GuardError::InvalidChainShape)
+    );
+    assert_eq!(g.queue(0).unwrap().avail_idx, 0);
+    g.verify_invariants().unwrap();
+
+    // NUC.16 G1 (`fos-eq97v`): cross-instance lock acquisition denied, retired instance denies
+    // pivot & hold acquisition, and panic at core_depth > 0 produces crashpack!
+    verify_nuc16_unit_suite();
+}
+
+fn verify_nuc16_unit_suite() {
+    use fos_nucleus_region::containment::{
+        ComponentFaultKind, ContainmentError, ContainmentRuntime, PivotStep,
+    };
+    let mut alloc = AllocBudget::unlimited();
+    let mut rt = ContainmentRuntime::new(128);
+    let a = rt.create_instance(1, 1, 0x1000, 8, 500, &mut alloc).unwrap();
+    let b = rt.create_instance(2, 2, 0x2000, 8, 500, &mut alloc).unwrap();
+    rt.register_thread(1, a, 0xAA00, &mut alloc).unwrap();
+    rt.register_thread(2, b, 0xBB00, &mut alloc).unwrap();
+    rt.create_lock(1, a, &mut alloc).unwrap();
+    assert_eq!(
+        rt.lock_acquire_or_wait(1, 2, 1),
+        Err(ContainmentError::CrossArenaAccessDenied)
+    );
+    rt.inject_component_fault(a, 1, ComponentFaultKind::WatchdogExpiry, &mut alloc)
+        .unwrap();
+    assert_eq!(
+        rt.interrupt_pivot(1, PivotStep::CoreSide, a),
+        Err(ContainmentError::InstanceFaulted)
+    );
+    assert_eq!(
+        rt.acquire_hold(a, 9, 2, true, &mut alloc),
+        Err(ContainmentError::InstanceFaulted)
+    );
+    rt.enter_core_mutation(2).unwrap();
+    assert_eq!(
+        rt.inject_component_fault(b, 2, ComponentFaultKind::Panic, &mut alloc),
+        Err(ContainmentError::CoreFaultEscalated)
+    );
+    assert_eq!(rt.crashpacks().len(), 1);
+    rt.verify_invariants().unwrap();
 }

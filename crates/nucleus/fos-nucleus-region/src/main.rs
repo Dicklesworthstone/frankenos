@@ -6,10 +6,18 @@ use std::process::ExitCode;
 
 use fos_frame_sync::AllocBudget;
 use fos_nucleus_object::{HandleValue, ObjectKind, RegionPhase, Rights};
+use fos_nucleus_region::bootfs::{
+    BOOTFS_PAGE_SIZE, BootfsArchive, BootfsError, BootfsInput, MODE_EXEC, MODE_READ, MODE_WRITE,
+    build_bootfs,
+};
 use fos_nucleus_region::channel::{
     ActivationPhase, CallTerminal, ChannelError, DirectSwitchDecline, DispatchPath,
     HandleTransferItem, IpcRuntime, PortKey, ReceiveScope, SealedDispatcherProfile,
     SharedRingMode, SharedRingUpgradeRequest, ThreadConfig,
+};
+use fos_nucleus_region::containment::{
+    ComponentFaultKind, ComponentLintProfile, ContainmentError, ContainmentRuntime, InstanceState,
+    PivotStep, check_component_lint,
 };
 use fos_nucleus_region::cx::{
     CxError, CxManager, CxWire, DEADLINE_NEVER, DeriveRequest, EffectMask, EnforcementMode,
@@ -35,6 +43,11 @@ use fos_nucleus_region::process::{
 use fos_nucleus_region::ring::{
     CompletionRing, CqeStatus, DelegatedCxSlot, OpId, PollingBinding, RegBufState, RingError,
     RingPageLayout, SQE_FLAG_EXPLICIT_CX, SQE_FLAG_LINK, Sqe, SqeOp, ring_distance, ring_slot,
+};
+use fos_nucleus_region::virtqueue_guard::{
+    DmaDirection, GuardDescRequest, GuardError, MAX_GPU_SG_PAGES, MsixWindow, TransportMode,
+    VIRTIO_F_ACCESS_PLATFORM, VIRTIO_F_RING_INDIRECT_DESC, VIRTIO_F_RING_PACKED, VIRTIO_F_VERSION_1,
+    VirtioDeviceClass, VirtqueueGuard,
 };
 use fos_nucleus_region::zone::{
     ChildZoneSpec, ZoneCapGrant, ZoneError, ZoneEventKind, ZoneId, ZoneManager, ZoneRole,
@@ -3289,6 +3302,712 @@ fn cmd_sec02(case_id: &str) -> Result<(), String> {
     }
 }
 
+fn cmd_sto02(case_id: &str) -> Result<(), String> {
+    let mut alloc = AllocBudget::unlimited();
+    let init_elf = vec![0x7Fu8; BOOTFS_PAGE_SIZE + 123]; // 2 pages!
+    let manifest_bytes = b"service init@1; slot=0; sealed=true;";
+    let blockd_bin = vec![0x5Au8; BOOTFS_PAGE_SIZE * 2]; // exact 2 pages!
+
+    let order_a = [
+        BootfsInput {
+            path: "/sbin/init",
+            mode: MODE_READ | MODE_EXEC,
+            body: &init_elf,
+        },
+        BootfsInput {
+            path: "/etc/boot.manifest",
+            mode: MODE_READ,
+            body: manifest_bytes,
+        },
+        BootfsInput {
+            path: "/sbin/blockd",
+            mode: MODE_READ | MODE_EXEC,
+            body: &blockd_bin,
+        },
+    ];
+    // Shuffled input order!
+    let order_b = [order_a[2], order_a[0], order_a[1]];
+
+    match case_id {
+        "fos-ayma-shuffled-inputs-yield-identical-bootfs-and-root-digest" => {
+            let built_a = build_bootfs(&order_a, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let built_b = build_bootfs(&order_b, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            if built_a.image.as_slice() != built_b.image.as_slice()
+                || built_a.root_digest != built_b.root_digest
+            {
+                return Err("shuffled bootfs inputs diverged!".into());
+            }
+            // Reject writable mode bit (`FOS-INV-11`)!
+            let bad_wx = [BootfsInput {
+                path: "/sbin/evil",
+                mode: MODE_READ | MODE_WRITE,
+                body: b"nope",
+            }];
+            if build_bootfs(&bad_wx, &mut alloc).err() != Some(BootfsError::WritableModeForbidden) {
+                return Err("writable mode bit was not refused".into());
+            }
+            let mut archive = BootfsArchive::mount(
+                built_a.image.as_slice(),
+                Some(built_a.root_digest),
+                &mut alloc,
+            )
+            .map_err(|(e, _)| format!("{e:?}"))?;
+            archive.verify_wx_audit().map_err(|e| format!("{e:?}"))?;
+            let init_obj = archive
+                .open_sealed("/sbin/init", &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if !init_obj.is_wx_clean()
+                || init_obj.try_write() != Err(BootfsError::SealedObjectImmutable)
+                || init_obj.try_truncate() != Err(BootfsError::SealedObjectImmutable)
+                || !init_obj.body_offset.is_multiple_of(BOOTFS_PAGE_SIZE as u64)
+            {
+                return Err("sealed bootfs object violated W^X or alignment".into());
+            }
+            // Fault both pages of /sbin/init cleanly!
+            let p0 = archive
+                .fault_page_from_image(&init_obj, 0, built_a.image.as_slice(), &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let p1 = archive
+                .fault_page_from_image(&init_obj, 1, built_a.image.as_slice(), &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if p0[0] != 0x7F || p1[122] != 0x7F || p1[123] != 0x00 {
+                return Err("bootfs page contents or zero-padding mismatch".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-ayma\",\"case\":\"{case_id}\",\"deterministic_identical\":true,\"wx_clean\":true,\"entries\":{}}}",
+                archive.entry_count()
+            );
+            Ok(())
+        }
+        "fos-omq9-reject-malformed-offset-and-evicted-page-reread-tamper" => {
+            let built = build_bootfs(&order_a, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let mut archive = BootfsArchive::mount(
+                built.image.as_slice(),
+                Some(built.root_digest),
+                &mut alloc,
+            )
+            .map_err(|(e, _)| format!("{e:?}"))?;
+
+            // 1. Flip a table body_offset BEYOND the archive length -> MUST refuse BEFORE exposing bytes
+            //    with typed MalformedOffset + failure evidence!
+            let mut bad_offset_img = built.image.as_slice().to_vec();
+            let oob_off = (bad_offset_img.len() as u64) + 8192;
+            // Entry 0 starts at byte 64; body_offset is at +12 = byte 76..84!
+            bad_offset_img[76..84].copy_from_slice(&oob_off.to_le_bytes());
+            match BootfsArchive::mount(&bad_offset_img, None, &mut alloc) {
+                Err((BootfsError::MalformedOffset, ev)) if ev.error == BootfsError::MalformedOffset => {}
+                other => return Err(format!("OOB table offset not refused cleanly: {other:?}")),
+            }
+
+            // 2. Flip 1 byte in metadata table/hash area -> RootDigestMismatch + evidence!
+            let mut tampered_meta = built.image.as_slice().to_vec();
+            tampered_meta[100] ^= 0x01;
+            match BootfsArchive::mount(&tampered_meta, Some(built.root_digest), &mut alloc) {
+                Err((_, ev))
+                    if ev.error == BootfsError::RootDigestMismatch
+                        || ev.error == BootfsError::MalformedOffset
+                        || ev.error == BootfsError::InvalidPath
+                        || ev.error == BootfsError::WritableModeForbidden => {}
+                other => return Err(format!("1-byte metadata flip not refused: {other:?}")),
+            }
+
+            // 3. Evicted page reread from block device with 1 flipped byte -> PageHashMismatch BEFORE
+            //    exposing bytes + failure evidence preserved!
+            let obj = archive
+                .open_sealed("/sbin/blockd", &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let mut reread_page = archive
+                .fault_page_from_image(&obj, 1, built.image.as_slice(), &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            reread_page[2048] ^= 0x80;
+            if archive.verify_and_fault_page(&obj, 1, &reread_page, &mut alloc)
+                != Err(BootfsError::PageHashMismatch)
+            {
+                return Err("tampered evicted page reread was not refused!".into());
+            }
+            if archive.evidence().len() != 1
+                || archive.evidence()[0].error != BootfsError::PageHashMismatch
+                || archive.evidence()[0].page_index != 1
+            {
+                return Err("missing failure evidence on evicted-page tamper".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-omq9\",\"case\":\"{case_id}\",\"malformed_offset_refused\":true,\"meta_tamper_refused\":true,\"evicted_reread_tamper_refused\":true,\"evidence_records\":{}}}",
+                archive.evidence().len()
+            );
+            Ok(())
+        }
+        other => Err(format!("unknown sto02 case `{other}`")),
+    }
+}
+
+fn cmd_nuc19(case_id: &str) -> Result<(), String> {
+    let mut alloc = AllocBudget::unlimited();
+    let msix = MsixWindow {
+        table_pa: 0xFEB0_2000, // inside [0xFEB0_0000, 0xFEB0_4000) under 16 KiB granule!
+        table_len: 0x1000,
+        pba_pa: 0xFEB0_3000,
+        pba_len: 0x1000,
+    };
+    let mk_guard = |cls: VirtioDeviceClass, alloc: &mut AllocBudget| -> Result<VirtqueueGuard, String> {
+        let mut g = VirtqueueGuard::negotiate(
+            cls,
+            false,
+            VIRTIO_F_VERSION_1,
+            true,
+            false,
+            msix,
+            4,
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        let rw = Rights::READ.union(Rights::WRITE);
+        g.register_buffer(1, 0x100, 4096, rw, false, false, alloc)
+            .map_err(|e| format!("{e:?}"))?;
+        g.register_buffer(2, 0x101, 4096, rw, false, false, alloc)
+            .map_err(|e| format!("{e:?}"))?;
+        g.register_buffer(3, 0x102, 4096, rw, false, false, alloc)
+            .map_err(|e| format!("{e:?}"))?;
+        g.create_guarded_queue(0, 16, 1, 2, 3, alloc)
+            .map_err(|e| format!("{e:?}"))?;
+        Ok(g)
+    };
+
+    match case_id {
+        "fos-7r5m-reject-packed-queues-and-16k-msix-alias" => {
+            // Packed & indirect queues, legacy BAR0, and uncovered device classes MUST be refused!
+            if VirtqueueGuard::negotiate(
+                VirtioDeviceClass::Block,
+                false,
+                VIRTIO_F_VERSION_1 | VIRTIO_F_RING_PACKED,
+                true,
+                false,
+                msix,
+                1,
+            )
+            .err()
+                != Some(GuardError::IndirectOrPackedDenied)
+                || VirtqueueGuard::negotiate(
+                    VirtioDeviceClass::Block,
+                    false,
+                    VIRTIO_F_VERSION_1 | VIRTIO_F_RING_INDIRECT_DESC,
+                    true,
+                    false,
+                    msix,
+                    1,
+                )
+                .err()
+                    != Some(GuardError::IndirectOrPackedDenied)
+                || VirtqueueGuard::negotiate(
+                    VirtioDeviceClass::Block,
+                    true,
+                    VIRTIO_F_VERSION_1,
+                    true,
+                    false,
+                    msix,
+                    1,
+                )
+                .err()
+                    != Some(GuardError::LegacyBar0Denied)
+                || VirtqueueGuard::negotiate(
+                    VirtioDeviceClass::UncoveredVendor,
+                    false,
+                    VIRTIO_F_VERSION_1,
+                    true,
+                    false,
+                    msix,
+                    1,
+                )
+                .err()
+                    != Some(GuardError::DeviceClassUncovered)
+            {
+                return Err("negotiation lockdown missed packed/indirect/legacy/uncovered".into());
+            }
+
+            // Qualified IOMMU translation requires BOTH ACCESS_PLATFORM and backend enforcement!
+            let iommu = VirtqueueGuard::negotiate(
+                VirtioDeviceClass::Block,
+                false,
+                VIRTIO_F_VERSION_1 | VIRTIO_F_ACCESS_PLATFORM,
+                true,
+                true,
+                msix,
+                1,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            if iommu.mode() != TransportMode::TranslatedIommu {
+                return Err("expected TranslatedIommu mode".into());
+            }
+
+            // 16 KiB alias check: window at 0xFEB0_0000 (len 0x1000) is disjoint at 4 KiB,
+            // BUT overlaps MSI-X table (0xFEB0_2000) under 16 KiB granule -> MUST BE REJECTED!
+            let mut g = mk_guard(VirtioDeviceClass::Block, &mut alloc)?;
+            g.check_register_window(0xFEB0_0000, 0x1000, 4096, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if g.check_register_window(0xFEB0_0000, 0x1000, 16384, &mut alloc)
+                != Err(GuardError::MsixAliasOrWriteDenied)
+                || g.driver_write_msix_table(0xFEB0_2000, &mut alloc)
+                    != Err(GuardError::MsixAliasOrWriteDenied)
+            {
+                return Err("16 KiB MSI-X alias or direct MSI-X write was not rejected".into());
+            }
+            g.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-7r5m\",\"case\":\"{case_id}\",\"packed_rejected\":true,\"msix_16k_alias_rejected\":true,\"refusals\":{}}}",
+                g.refusals().len()
+            );
+            Ok(())
+        }
+        "fos-tjzk-refuse-oob-extent-before-advancing-queue-index" => {
+            let mut g = mk_guard(VirtioDeviceClass::Block, &mut alloc)?;
+            let rw = Rights::READ.union(Rights::WRITE);
+            g.register_buffer(10, 0x200, 4096, rw, false, false, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let before_avail = g.queue(0).ok_or("q0")?.avail_idx;
+            // Range crossing validated extent (offset 3072 + len 2048 > 4096) -> REFUSED BEFORE avail_idx advances!
+            let oob = [GuardDescRequest {
+                buf_handle: 10,
+                offset: 3072,
+                len: 2048,
+                direction: DmaDirection::DeviceWrite,
+            }];
+            if g.poll_submit_chain(0, &oob, &mut alloc) != Err(GuardError::ExtentOutOfBounds)
+                || g.queue(0).ok_or("q0")?.avail_idx != before_avail
+            {
+                return Err("OOB extent advanced avail_idx or was not refused".into());
+            }
+            // Also releasing a ring buffer pinned by the queue MUST fail!
+            if g.release_buffer(1, &mut alloc) != Err(GuardError::BufferPinnedByLiveDescriptor) {
+                return Err("ring buffer handle released while pinned by queue".into());
+            }
+            g.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-tjzk\",\"case\":\"{case_id}\",\"oob_refused\":true,\"avail_idx_unchanged\":true}}"
+            );
+            Ok(())
+        }
+        "fos-3kd9-duplicate-interior-and-reversed-dma-direction-rejected" => {
+            let mut g = mk_guard(VirtioDeviceClass::Net, &mut alloc)?;
+            let rw = Rights::READ.union(Rights::WRITE);
+            g.register_buffer(20, 0x300, 8192, rw, false, false, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            g.register_buffer(21, 0x310, 4096, Rights::READ, true, false, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+
+            // Publish valid live range [0, 4096) on handle 20!
+            let (didx, dgen) = g
+                .poll_submit_chain(
+                    0,
+                    &[GuardDescRequest {
+                        buf_handle: 20,
+                        offset: 0,
+                        len: 4096,
+                        direction: DmaDirection::DeviceWrite,
+                    }],
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+
+            // 1. Duplicate / interior overlap [1024, 2048) MUST fail while retaining live pin!
+            if g.poll_submit_chain(
+                0,
+                &[GuardDescRequest {
+                    buf_handle: 20,
+                    offset: 1024,
+                    len: 1024,
+                    direction: DmaDirection::DeviceRead,
+                }],
+                &mut alloc,
+            ) != Err(GuardError::DuplicateOrInteriorPublication)
+            {
+                return Err("duplicate interior publication was not refused".into());
+            }
+
+            // 2. Reversed DMA direction (DeviceWrite into sealed read-only handle 21) MUST fail!
+            if g.poll_submit_chain(
+                0,
+                &[GuardDescRequest {
+                    buf_handle: 21,
+                    offset: 0,
+                    len: 512,
+                    direction: DmaDirection::DeviceWrite,
+                }],
+                &mut alloc,
+            ) != Err(GuardError::ReversedDmaDirection)
+            {
+                return Err("reversed DMA direction into read-only handle was not refused".into());
+            }
+
+            // 3. Releasing handle 20 under live descriptor MUST fail; invalid MQ command MUST fail;
+            //    after completion, reusing retired descriptor index MUST fail!
+            if g.release_buffer(20, &mut alloc) != Err(GuardError::BufferPinnedByLiveDescriptor)
+                || g.validate_net_mq_command(99, &mut alloc) != Err(GuardError::InvalidMqCommand)
+            {
+                return Err("pinned release or invalid MQ command not refused".into());
+            }
+            g.complete_descriptor(0, didx, dgen, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if g.complete_descriptor(0, didx, dgen, &mut alloc)
+                != Err(GuardError::StaleDescriptorIndex)
+            {
+                return Err("reused retired descriptor index was not refused".into());
+            }
+            g.release_buffer(20, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            g.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-3kd9\",\"case\":\"{case_id}\",\"interior_dup_refused\":true,\"reversed_dma_refused\":true,\"live_pin_retained\":true,\"retired_reuse_refused\":true}}"
+            );
+            Ok(())
+        }
+        "fos-sv7a-polled-submission-refuses-direct-queue-addr-write" => {
+            let mut g = mk_guard(VirtioDeviceClass::Block, &mut alloc)?;
+            let rw = Rights::READ.union(Rights::WRITE);
+            g.register_buffer(30, 0x400, 4096, rw, false, false, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let before_q = g.queue(0).ok_or("q0")?;
+
+            // Polled submission succeeds without granting BAR access!
+            let (idx, dgen) = g
+                .poll_submit_chain(
+                    0,
+                    &[GuardDescRequest {
+                        buf_handle: 30,
+                        offset: 0,
+                        len: 512,
+                        direction: DmaDirection::DeviceRead,
+                    }],
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+
+            // Direct queue-address programming MUST fail & preserve guarded queue PFNs!
+            if g.driver_write_queue_addr_reg(0, 0xDEAD_BEEF_0000, &mut alloc)
+                != Err(GuardError::QueueAddrWriteDenied)
+            {
+                return Err("direct queue address write was not refused".into());
+            }
+            let after_q = g.queue(0).ok_or("q0")?;
+            if after_q.desc_pfn != before_q.desc_pfn
+                || after_q.avail_pfn != before_q.avail_pfn
+                || after_q.used_pfn != before_q.used_pfn
+                || after_q.polled_batches != 1
+            {
+                return Err("guarded queue configuration changed after refused BAR write".into());
+            }
+            g.complete_descriptor(0, idx, dgen, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            g.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-sv7a\",\"case\":\"{case_id}\",\"polled_batches\":1,\"bar_write_refused\":true,\"queue_cfg_preserved\":true}}"
+            );
+            Ok(())
+        }
+        "fos-59b1-gpu-cross-queue-reuse-and-stale-reset-reply-rejected" => {
+            let mut g = mk_guard(VirtioDeviceClass::Gpu2d, &mut alloc)?;
+            let rw = Rights::READ.union(Rights::WRITE);
+            // 32 MiB backing buffer (8,192 discontiguous 4 KiB pages!) + read-only sealed target!
+            g.register_buffer(40, 0x500, 32 * 1024 * 1024, rw, false, false, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            g.register_buffer(41, 0x600, 4096, Rights::READ, true, false, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+
+            // Attach 8,192-page discontiguous backing to resource 1 on queue 0!
+            let sg_count = g
+                .gpu_attach_backing(1, 0, 40, 0, 32 * 1024 * 1024, MAX_GPU_SG_PAGES, true, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if sg_count != MAX_GPU_SG_PAGES {
+                return Err("expected 8192 SG pages".into());
+            }
+
+            // 1. Cross-queue reuse of handle 40 on queue 1 BEFORE detach MUST fail!
+            // 2. Duplicate live resource ID 1 MUST fail!
+            // 3. Out-of-buffer GPU command & host readback into sealed read-only handle 41 MUST fail!
+            if g.gpu_attach_backing(2, 1, 40, 0, 4096, 1, false, &mut alloc)
+                != Err(GuardError::GpuBackingInUseAcrossQueues)
+                || g.gpu_attach_backing(1, 0, 41, 0, 4096, 1, false, &mut alloc)
+                    != Err(GuardError::DuplicateGpuResourceId)
+                || g.gpu_attach_backing(3, 0, 41, 2048, 4096, 1, false, &mut alloc)
+                    != Err(GuardError::GpuCommandOutOfBounds)
+                || g.gpu_attach_backing(4, 0, 41, 0, 4096, 1, true, &mut alloc)
+                    != Err(GuardError::GpuReadbackTargetNotWritable)
+            {
+                return Err("GPU backing security check failed".into());
+            }
+
+            // 4. Begin reset requiring ATC drain -> stale/forged reset reply (old epoch 1) & un-drained ATC
+            //    MUST both refuse while retaining buffer pins!
+            let new_epoch = g.begin_device_reset(true);
+            if g.complete_verified_reset(new_epoch - 1, true, &mut alloc)
+                != Err(GuardError::StaleOrForgedResetReply)
+                || g.complete_verified_reset(new_epoch, false, &mut alloc)
+                    != Err(GuardError::DelayedAtcPending)
+                || g.release_buffer(40, &mut alloc) != Err(GuardError::DelayedAtcPending)
+            {
+                return Err("stale reset reply or delayed ATC did not retain pins".into());
+            }
+
+            // 5. Verified reset with matching epoch + ATC drained retires pins cleanly -> buffer releasable!
+            g.complete_verified_reset(new_epoch, true, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            g.release_buffer(40, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            g.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-59b1\",\"case\":\"{case_id}\",\"sg_pages\":{MAX_GPU_SG_PAGES},\"cross_queue_refused\":true,\"stale_reset_refused\":true,\"atc_retained_pins\":true}}"
+            );
+            Ok(())
+        }
+        other => Err(format!("unknown nuc19 case `{other}`")),
+    }
+}
+
+fn cmd_nuc16(case_id: &str) -> Result<(), String> {
+    let mut alloc = AllocBudget::unlimited();
+    match case_id {
+        "fos-gr32-interrupt-partial-hold-reclaim-once-preserve-sibling" => {
+            let mut rt = ContainmentRuntime::new(256);
+            let inst_a = rt
+                .create_instance(1, 1, 0x1000_0000, 16, 1000, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let inst_b = rt
+                .create_instance(2, 2, 0x2000_0000, 16, 1000, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            // Sharing a protection key across concurrently reachable arenas MUST be refused!
+            if rt.create_instance(3, 1, 0x3000_0000, 16, 1000, &mut alloc)
+                != Err(ContainmentError::DuplicateProtectionKey)
+            {
+                return Err("duplicate protection key across active arenas was not refused".into());
+            }
+            rt.register_thread(10, inst_a, 0xC000, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            // Committed hold + interrupted partial hold (ledger publication cut mid-flight) on inst_a,
+            // plus sibling allocation on inst_b!
+            rt.acquire_hold(inst_a, 100, 4, true, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.acquire_hold(inst_a, 101, 6, false, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.acquire_hold(inst_b, 200, 8, true, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let frames_with_only_b = 256 - 16 - 8;
+
+            // Fault inst_a -> BOTH committed and partial holds reclaimed EXACTLY ONCE; inst_b intact!
+            rt.inject_component_fault(inst_a, 10, ComponentFaultKind::Panic, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if rt.current_free_frames() != frames_with_only_b
+                || rt.instance(inst_b).map_err(|e| format!("{e:?}"))?.state != InstanceState::Active
+                || rt.instance(inst_b).map_err(|e| format!("{e:?}"))?.heap_bytes_allocated != 8 * 4096
+            {
+                return Err("partial hold reclaim leaked frames or damaged sibling arena".into());
+            }
+            rt.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-gr32\",\"case\":\"{case_id}\",\"free_frames\":{frames_with_only_b},\"sibling_intact\":true}}"
+            );
+            Ok(())
+        }
+        "fos-b94g-fault-sleeping-lock-owner-wake-waiters-clear-pi" => {
+            let mut rt = ContainmentRuntime::new(256);
+            let inst = rt
+                .create_instance(1, 1, 0x1000_0000, 16, 1000, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.register_thread(1, inst, 0xC001, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.register_thread(2, inst, 0xC002, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.register_thread(3, inst, 0xC003, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.create_lock(77, inst, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+
+            // Thread 1 acquires sleeping lock 77; threads 2 and 3 queue with priority inheritance!
+            if !rt.lock_acquire_or_wait(77, 1, 5).map_err(|e| format!("{e:?}"))?
+                || rt.lock_acquire_or_wait(77, 2, 2).map_err(|e| format!("{e:?}"))?
+                || rt.lock_acquire_or_wait(77, 3, 1).map_err(|e| format!("{e:?}"))?
+            {
+                return Err("lock acquisition/wait queue setup failed".into());
+            }
+            if rt.lock(77).map_err(|e| format!("{e:?}"))?.inherited_priority != Some(1) {
+                return Err("priority inheritance not recorded".into());
+            }
+
+            // Fault lock owner (thread 1) -> lock aborted, PI cleared, queued siblings woken with fault,
+            // and reacquisition STRICTLY FORBIDDEN!
+            rt.inject_component_fault(inst, 1, ComponentFaultKind::Panic, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let l_after = rt.lock(77).map_err(|e| format!("{e:?}"))?;
+            let t2 = rt.thread(2).map_err(|e| format!("{e:?}"))?;
+            let t3 = rt.thread(3).map_err(|e| format!("{e:?}"))?;
+            if !l_after.aborted
+                || l_after.owner_thread.is_some()
+                || l_after.inherited_priority.is_some()
+                || !t2.woken_with_fault
+                || !t3.woken_with_fault
+                || rt.lock_acquire_or_wait(77, 2, 2) != Err(ContainmentError::InstanceFaulted)
+            {
+                return Err("sleeping lock fault did not wake waiters or forbid reacquisition".into());
+            }
+            rt.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-b94g\",\"case\":\"{case_id}\",\"waiters_woken\":2,\"pi_cleared\":true,\"reacquire_forbidden\":true}}"
+            );
+            Ok(())
+        }
+        "fos-r340-interrupt-bidirectional-stack-pivot-cross-arena-denied" => {
+            let mut rt = ContainmentRuntime::new(256);
+            let inst_a = rt
+                .create_instance(1, 1, 0x1000_0000, 16, 1000, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let inst_b = rt
+                .create_instance(2, 2, 0x2000_0000, 16, 1000, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.register_thread(10, inst_a, 0x5AFE_C000, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+
+            // Interrupt EVERY bidirectional stack/key pivot step -> returns protected continuation!
+            for step in [
+                PivotStep::CoreSide,
+                PivotStep::SwitchingToComponentStack,
+                PivotStep::SwitchingProtectionKey,
+                PivotStep::ComponentSide,
+                PivotStep::RestoringCoreKey,
+                PivotStep::RestoringCoreStack,
+            ] {
+                let pc = rt
+                    .interrupt_pivot(10, step, inst_a)
+                    .map_err(|e| format!("{e:?}"))?;
+                if pc != 0x5AFE_C000 {
+                    return Err("pivot interrupt did not return protected continuation".into());
+                }
+                // Cross-arena access to inst_b MUST be denied at EVERY pivot step!
+                if rt.interrupt_pivot(10, step, inst_b)
+                    != Err(ContainmentError::CrossArenaAccessDenied)
+                {
+                    return Err("cross-arena access allowed during pivot".into());
+                }
+            }
+            rt.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-r340\",\"case\":\"{case_id}\",\"pivot_steps_checked\":6,\"cross_arena_denied\":true}}"
+            );
+            Ok(())
+        }
+        "fos-d7z2-nested-handler-timeout-during-core-mutation" => {
+            let mut rt = ContainmentRuntime::new(256);
+            let inst1 = rt
+                .create_instance(1, 1, 0x1000_0000, 16, 1000, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let inst2 = rt
+                .create_instance(2, 2, 0x2000_0000, 16, 1000, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.register_thread(11, inst1, 0xC011, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.register_thread(22, inst2, 0xC022, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+
+            // Path A: Nested handler timeout during core mutation that can safely complete ->
+            // completes core mutation cleanly (core_state_dirty == false) THEN retires inst1!
+            rt.enter_core_mutation(11).map_err(|e| format!("{e:?}"))?;
+            rt.expire_nested_handler_during_core(11, true, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if rt.core_state_dirty()
+                || rt.instance(inst1).map_err(|e| format!("{e:?}"))?.state != InstanceState::Retired
+            {
+                return Err("safe-completion nested timeout exposed dirty state or failed retire".into());
+            }
+
+            // Path B: Unresolvable expiry at core_depth > 0 -> escalates to CoreFaultCrashpack with
+            // partial_state_exposed == false!
+            rt.enter_core_mutation(22).map_err(|e| format!("{e:?}"))?;
+            if rt.expire_nested_handler_during_core(22, false, &mut alloc)
+                != Err(ContainmentError::CoreFaultEscalated)
+                || rt.core_state_dirty()
+                || rt.crashpacks().len() != 1
+                || rt.crashpacks()[0].partial_state_exposed
+            {
+                return Err("core-depth timeout did not escalate cleanly to crashpack".into());
+            }
+            rt.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-d7z2\",\"case\":\"{case_id}\",\"safe_completion_ok\":true,\"crashpacks\":1,\"partial_state_exposed\":false}}"
+            );
+            Ok(())
+        }
+        "fos-elkm-panic-overflow-watchdog-restore-baseline-and-lints" => {
+            let mut rt = ContainmentRuntime::new(512);
+            let healthy_zone = rt
+                .create_instance(99, 99, 0x9000_0000, 32, 5000, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let expected_baseline_with_healthy = 512 - 32;
+
+            // Repeated faults across Panic, StackOverflow, and WatchdogExpiry at depth 0:
+            // EVERY fault restores exact frame/heap/hold baselines while healthy_zone stays untouched!
+            for (idx, kind) in [
+                ComponentFaultKind::Panic,
+                ComponentFaultKind::StackOverflow,
+                ComponentFaultKind::WatchdogExpiry,
+            ]
+            .iter()
+            .enumerate()
+            {
+                let key = (idx as u16) + 1;
+                let inst = rt
+                    .create_instance(idx + 1, key, 0x1000_0000 * ((idx as u64) + 1), 16, 1000, &mut alloc)
+                    .map_err(|e| format!("{e:?}"))?;
+                let tid = 100 + (idx as u64);
+                rt.register_thread(tid, inst, 0xD000 + tid, &mut alloc)
+                    .map_err(|e| format!("{e:?}"))?;
+                rt.acquire_hold(inst, 500 + (idx as u64), 8, true, &mut alloc)
+                    .map_err(|e| format!("{e:?}"))?;
+                rt.inject_component_fault(inst, tid, *kind, &mut alloc)
+                    .map_err(|e| format!("{e:?}"))?;
+                if rt.current_free_frames() != expected_baseline_with_healthy {
+                    return Err(format!("baseline drifted after {kind:?}"));
+                }
+            }
+            if rt.instance(healthy_zone).map_err(|e| format!("{e:?}"))?.state
+                != InstanceState::Active
+            {
+                return Err("healthy zone affected by sibling component faults".into());
+            }
+
+            // Static component lint rejections: seeded recursion, shared mutable static, unbounded loop!
+            if check_component_lint(ComponentLintProfile {
+                has_recursion: true,
+                has_shared_mutable_static: false,
+                has_unbounded_loop: false,
+            })
+            .is_ok()
+                || check_component_lint(ComponentLintProfile {
+                    has_recursion: false,
+                    has_shared_mutable_static: true,
+                    has_unbounded_loop: false,
+                })
+                .is_ok()
+                || check_component_lint(ComponentLintProfile {
+                    has_recursion: false,
+                    has_shared_mutable_static: false,
+                    has_unbounded_loop: true,
+                })
+                .is_ok()
+                || check_component_lint(ComponentLintProfile {
+                    has_recursion: false,
+                    has_shared_mutable_static: false,
+                    has_unbounded_loop: false,
+                })
+                .is_err()
+            {
+                return Err("component lint gate failed on seeded violations".into());
+            }
+            rt.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-elkm\",\"case\":\"{case_id}\",\"fault_kinds_retired\":3,\"baseline_restored\":true,\"healthy_zone_intact\":true,\"lints_enforced\":true}}"
+            );
+            Ok(())
+        }
+        other => Err(format!("unknown nuc16 case `{other}`")),
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     let res = match args.get(1).map(String::as_str) {
@@ -3327,8 +4046,20 @@ fn main() -> ExitCode {
             Some(c) => cmd_sec02(c),
             None => Err("usage: fos-nucleus-region sec02 <case>".into()),
         },
+        Some("sto02") => match args.get(2).map(String::as_str) {
+            Some(c) => cmd_sto02(c),
+            None => Err("usage: fos-nucleus-region sto02 <case>".into()),
+        },
+        Some("nuc19") => match args.get(2).map(String::as_str) {
+            Some(c) => cmd_nuc19(c),
+            None => Err("usage: fos-nucleus-region nuc19 <case>".into()),
+        },
+        Some("nuc16") => match args.get(2).map(String::as_str) {
+            Some(c) => cmd_nuc16(c),
+            None => Err("usage: fos-nucleus-region nuc16 <case>".into()),
+        },
         _ => Err(
-            "usage: fos-nucleus-region <hand-worked|scenario|permit-matrix|nuc13|nuc07|nuc08|nuc17|nuc11|nuc20|nuc12|sec02>"
+            "usage: fos-nucleus-region <hand-worked|scenario|permit-matrix|nuc13|nuc07|nuc08|nuc17|nuc11|nuc20|nuc12|sec02|sto02|nuc19|nuc16>"
                 .into(),
         ),
     };

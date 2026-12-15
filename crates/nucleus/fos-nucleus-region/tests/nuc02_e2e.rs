@@ -240,4 +240,49 @@ fn nuc02_e2e_harness_passes_controls() {
         String::from_utf8_lossy(&out_sec02.stdout),
         String::from_utf8_lossy(&out_sec02.stderr),
     );
+
+    // Invoke `STO.02 G1` (`fos-7imd`) integrated E2E harness against compiled `fos-nucleus-region`.
+    let out_sto02 = std::process::Command::new("python3")
+        .args(["-IB", "scripts/test_sto02_e2e.py", "--bin"])
+        .arg(bin)
+        .current_dir(&root_dir)
+        .output()
+        .expect("run scripts/test_sto02_e2e.py");
+    assert!(
+        out_sto02.status.success(),
+        "scripts/test_sto02_e2e.py failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+        out_sto02.status.code(),
+        String::from_utf8_lossy(&out_sto02.stdout),
+        String::from_utf8_lossy(&out_sto02.stderr),
+    );
+
+    // Invoke `NUC.19 G1` (`fos-05yk`) integrated E2E harness against compiled `fos-nucleus-region`.
+    let out_nuc19 = std::process::Command::new("python3")
+        .args(["-IB", "scripts/test_nuc19_e2e.py", "--bin"])
+        .arg(bin)
+        .current_dir(&root_dir)
+        .output()
+        .expect("run scripts/test_nuc19_e2e.py");
+    assert!(
+        out_nuc19.status.success(),
+        "scripts/test_nuc19_e2e.py failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+        out_nuc19.status.code(),
+        String::from_utf8_lossy(&out_nuc19.stdout),
+        String::from_utf8_lossy(&out_nuc19.stderr),
+    );
+
+    // Invoke `NUC.16 G1` (`fos-l3u0`) integrated E2E harness against compiled `fos-nucleus-region`.
+    let out_nuc16 = std::process::Command::new("python3")
+        .args(["-IB", "scripts/test_nuc16_e2e.py", "--bin"])
+        .arg(bin)
+        .current_dir(&root_dir)
+        .output()
+        .expect("run scripts/test_nuc16_e2e.py");
+    assert!(
+        out_nuc16.status.success(),
+        "scripts/test_nuc16_e2e.py failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+        out_nuc16.status.code(),
+        String::from_utf8_lossy(&out_nuc16.stdout),
+        String::from_utf8_lossy(&out_nuc16.stderr),
+    );
 }
