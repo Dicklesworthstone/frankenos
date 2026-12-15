@@ -12,6 +12,7 @@
 
 extern crate alloc;
 
+pub mod port;
 pub mod timer;
 
 use fos_frame_sync::{AllocBudget, CpuLockState, LockClass, MpscInbox, SyncError, YieldHook};

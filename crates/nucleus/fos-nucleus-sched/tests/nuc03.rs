@@ -872,4 +872,219 @@ fn fallible_allocation_failure_and_double_runqueue_lock_order_refusals() {
         Err(TimerError::ClockRegression)
     );
     wheel.verify_invariants().unwrap();
+
+    // `NUC.22 G1` (`fos-2dvpp`: `fos-832a`, `fos-4ml9`): Ports (level vs edge double-toggle
+    // sequential parity) + `wait`/`wake`/`requeue` (private vs shared isolation, `as_clone` CoW,
+    // exact-once timeout-vs-wake settlement, owner priority donation)!
+    use fos_nucleus_sched::port::{
+        PortTable, Signals, SyncPrimError, TriggerMode, WaitKey, WaitOutcome, WaitTable,
+    };
+
+    // 1. `fos-832a`: Toggle readiness TWICE before consumption -> compare level vs edge packets!
+    let mut pt = PortTable::new();
+    let (ev_lvl, gen_lvl) = pt.create_event(&mut budget).unwrap();
+    let (ev_edge, gen_edge) = pt.create_event(&mut budget).unwrap();
+    let (ev_drop, gen_drop) = pt.create_event(&mut budget).unwrap();
+    pt.bind(
+        ev_lvl,
+        gen_lvl,
+        100,
+        Signals::READABLE,
+        TriggerMode::LevelTriggered,
+        &mut budget,
+    )
+    .unwrap();
+    pt.bind(
+        ev_edge,
+        gen_edge,
+        200,
+        Signals::READABLE,
+        TriggerMode::EdgeTriggered,
+        &mut budget,
+    )
+    .unwrap();
+    pt.bind(
+        ev_drop,
+        gen_drop,
+        300,
+        Signals::READABLE,
+        TriggerMode::LevelTriggered,
+        &mut budget,
+    )
+    .unwrap();
+
+    // Toggle ev_lvl & ev_edge ON -> OFF -> ON (twice before consumption!)
+    for (slot, g) in [(ev_lvl, gen_lvl), (ev_edge, gen_edge)] {
+        pt.update_signals(slot, g, Signals::READABLE, Signals::NONE)
+            .unwrap();
+        pt.update_signals(slot, g, Signals::NONE, Signals::READABLE)
+            .unwrap();
+        pt.update_signals(slot, g, Signals::READABLE, Signals::NONE)
+            .unwrap();
+    }
+    // Toggle ev_drop ON -> OFF before consumption: LevelTriggered must NOT deliver false readiness!
+    pt.update_signals(ev_drop, gen_drop, Signals::READABLE, Signals::NONE)
+        .unwrap();
+    pt.update_signals(ev_drop, gen_drop, Signals::NONE, Signals::READABLE)
+        .unwrap();
+
+    // Edge binding fires with exact `edge_count == 2` and clears on consume!
+    let p_edge = pt.port_wait().unwrap();
+    assert_eq!(p_edge.key, 200);
+    assert_eq!(p_edge.trigger, TriggerMode::EdgeTriggered);
+    assert_eq!(p_edge.edge_count, 2);
+    assert_eq!(p_edge.observed, Signals::READABLE);
+
+    // Level binding fires ONCE with live level and continues firing while level holds!
+    let p_lvl1 = pt.port_wait().unwrap();
+    assert_eq!(p_lvl1.key, 100);
+    assert_eq!(p_lvl1.trigger, TriggerMode::LevelTriggered);
+    let p_lvl2 = pt.port_wait().unwrap();
+    assert_eq!(p_lvl2.key, 100);
+    assert!(p_lvl2.seq > p_lvl1.seq);
+    // Clearing level silences level binding; ev_drop (toggled back OFF) never fired!
+    pt.update_signals(ev_lvl, gen_lvl, Signals::NONE, Signals::READABLE)
+        .unwrap();
+    assert_eq!(pt.port_wait(), Err(SyncPrimError::WouldBlock));
+    // Stale generation refused after close!
+    pt.close_object(ev_lvl, gen_lvl).unwrap();
+    assert_eq!(
+        pt.update_signals(ev_lvl, gen_lvl, Signals::READABLE, Signals::NONE),
+        Err(SyncPrimError::StaleObjectGeneration)
+    );
+
+    // 2. `fos-4ml9`: Requeue shared waiters beside a private waiter at the same VA; `as_clone` CoW
+    // isolation; race timeout and wake -> exact-once settlement!
+    let mut wt = WaitTable::try_new(&mut budget).unwrap();
+    let vaddr = 0x7000_1000u64;
+    let priv_as1 = WaitKey::Private {
+        address_space_id: 1,
+        vaddr,
+    };
+    let priv_as2_clone = WaitKey::Private {
+        address_space_id: 2,
+        vaddr,
+    };
+    let shared_src = WaitKey::Shared {
+        memory_object_id: 9,
+        offset: 0x1000,
+    };
+    let shared_dst = WaitKey::Shared {
+        memory_object_id: 9,
+        offset: 0x2000,
+    };
+
+    // Mismatched expected word returns WouldBlockValueChanged immediately (no lost wake!).
+    assert_eq!(
+        wt.wait(1, priv_as1, 0, 1, None, None, &mut budget),
+        Err(SyncPrimError::WouldBlockValueChanged)
+    );
+    // Simultaneous private waiter (as1), CoW-cloned private waiter (as2), and 3 shared waiters!
+    let w_priv1 = wt
+        .wait(10, priv_as1, 5, 5, Some(500), Some((99, 6)), &mut budget)
+        .unwrap();
+    let w_priv2 = wt
+        .wait(11, priv_as2_clone, 5, 5, Some(500), None, &mut budget)
+        .unwrap();
+    let w_sh1 = wt
+        .wait(20, shared_src, 5, 5, Some(400), None, &mut budget)
+        .unwrap();
+    let w_sh2 = wt
+        .wait(21, shared_src, 5, 5, Some(100), None, &mut budget)
+        .unwrap(); // expires at t=100!
+    let w_sh3 = wt
+        .wait(22, shared_src, 5, 5, Some(600), None, &mut budget)
+        .unwrap();
+    assert_eq!(wt.active_donation(w_priv1).unwrap(), Some((99, 6)));
+
+    // Identical requeue key and stale mapping generation MUST fail closed before any effect!
+    let mut woken: FallibleVec<u64> = FallibleVec::new();
+    assert_eq!(
+        wt.wake_and_requeue(
+            shared_src,
+            true,
+            shared_src,
+            true,
+            1,
+            1,
+            50,
+            &mut woken,
+            &mut budget
+        ),
+        Err(SyncPrimError::IdenticalRequeueKey)
+    );
+    assert_eq!(
+        wt.wake_and_requeue(
+            shared_src,
+            true,
+            shared_dst,
+            false,
+            1,
+            1,
+            50,
+            &mut woken,
+            &mut budget
+        ),
+        Err(SyncPrimError::StaleMappingGeneration)
+    );
+
+    // At t=150: w_sh2 is EXPIRED (deadline 100 <= 150) -> settles as TimedOut (NOT Woken!),
+    // w_sh1 is Woken, w_sh3 is requeued to shared_dst preserving deadline=600,
+    // and BOTH private waiters at the same VA remain completely untouched!
+    let (n_woken, n_requeued) = wt
+        .wake_and_requeue(
+            shared_src,
+            true,
+            shared_dst,
+            true,
+            1,
+            2,
+            150,
+            &mut woken,
+            &mut budget,
+        )
+        .unwrap();
+    assert_eq!((n_woken, n_requeued), (1, 1));
+    assert_eq!(woken.as_slice(), &[20]);
+    assert_eq!(wt.waiter_outcome(w_sh1).unwrap(), Some(WaitOutcome::Woken));
+    assert_eq!(
+        wt.waiter_outcome(w_sh2).unwrap(),
+        Some(WaitOutcome::TimedOut)
+    );
+    // Racing timeout/wake after settlement returns AlreadySettled (exact-once settlement!).
+    assert_eq!(
+        wt.settle_timeout(w_sh1, 999),
+        Err(SyncPrimError::AlreadySettled)
+    );
+    assert_eq!(
+        wt.settle_timeout(w_sh2, 999),
+        Err(SyncPrimError::AlreadySettled)
+    );
+    // Requeued waiter moved to shared_dst with preserved deadline!
+    assert_eq!(wt.waiter_key(w_sh3).unwrap(), shared_dst);
+    assert_eq!(wt.waiter_deadline(w_sh3).unwrap(), Some(600));
+    assert_eq!(wt.waiter_outcome(w_priv1).unwrap(), None);
+    assert_eq!(wt.waiter_outcome(w_priv2).unwrap(), None);
+
+    // Waking priv_as1 wakes ONLY as1 (not as2 CoW clone) and clears owner priority donation!
+    let mut w_p1: FallibleVec<u64> = FallibleVec::new();
+    assert_eq!(
+        wt.wake(priv_as1, 4, 200, &mut w_p1, &mut budget).unwrap(),
+        1
+    );
+    assert_eq!(w_p1.as_slice(), &[10]);
+    assert_eq!(wt.active_donation(w_priv1).unwrap(), None);
+    assert_eq!(wt.waiter_outcome(w_priv2).unwrap(), None);
+
+    // Waking shared_dst wakes requeued w_sh3; cancel settles w_priv2 cleanly!
+    let mut w_dst: FallibleVec<u64> = FallibleVec::new();
+    assert_eq!(
+        wt.wake(shared_dst, 4, 200, &mut w_dst, &mut budget)
+            .unwrap(),
+        1
+    );
+    assert_eq!(w_dst.as_slice(), &[22]);
+    assert_eq!(wt.settle_cancel(w_priv2).unwrap(), 11);
+    assert_eq!(wt.active_waiters(), 0);
+    wt.verify_invariants().unwrap();
 }
