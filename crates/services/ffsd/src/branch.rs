@@ -647,13 +647,18 @@ impl BranchStack {
             self.whiteouts.insert(path.to_string());
         }
 
-        if self.visible_nlink(v_ino) == 0
-            && let Some(data) = bytes_before
-        {
-            for h in self.open_handles.values_mut() {
-                if h.v_ino == v_ino && h.anonymous_data.is_none() {
-                    h.anonymous_data = Some(data.clone());
+        if self.visible_nlink(v_ino) == 0 {
+            if let Some(data) = bytes_before {
+                for h in self.open_handles.values_mut() {
+                    if h.v_ino == v_ino && h.anonymous_data.is_none() {
+                        h.anonymous_data = Some(data.clone());
+                    }
                 }
+            }
+            if let Some(removed) = self.upper_nodes.remove(&v_ino)
+                && let Some(data) = removed.data
+            {
+                self.used_upper_bytes = self.used_upper_bytes.saturating_sub(data.len() as u64);
             }
         }
         Ok(())
@@ -669,9 +674,19 @@ impl BranchStack {
         crash: Option<RenameCrashStage>,
     ) -> Result<bool, BranchError> {
         self.require_writable()?;
+        if dst.is_empty() || dst.contains("..") {
+            return Err(BranchError::InvalidPath(dst.to_string()));
+        }
         let v_ino = self
             .resolve_path_v_ino(src)
             .ok_or_else(|| BranchError::NotFound(src.to_string()))?;
+        if src == dst {
+            return Ok(true);
+        }
+        let old_dst_info = self
+            .resolve_path_v_ino(dst)
+            .filter(|&old_v| old_v != v_ino)
+            .and_then(|old_v| self.read_v_ino_bytes(old_v).map(|(_, d)| (old_v, d)));
         let (mode, data) = self
             .read_v_ino_bytes(v_ino)
             .ok_or_else(|| BranchError::NotFound(src.to_string()))?;
@@ -727,6 +742,20 @@ impl BranchStack {
         self.upper_links.remove(src);
         if self.base.links.contains_key(src) {
             self.whiteouts.insert(src.to_string());
+        }
+        if let Some((old_dst_v, old_bytes)) = old_dst_info
+            && self.visible_nlink(old_dst_v) == 0
+        {
+            for h in self.open_handles.values_mut() {
+                if h.v_ino == old_dst_v && h.anonymous_data.is_none() {
+                    h.anonymous_data = Some(old_bytes.clone());
+                }
+            }
+            if let Some(removed) = self.upper_nodes.remove(&old_dst_v)
+                && let Some(d) = removed.data
+            {
+                self.used_upper_bytes = self.used_upper_bytes.saturating_sub(d.len() as u64);
+            }
         }
         Ok(true)
     }

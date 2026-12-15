@@ -1,0 +1,256 @@
+//! `AGT.07 G2` (`fos-2a224`: `fos-nyqv`, `fos-pth3`, `fos-q3mj`, `fos-fytb`, `fos-qse0`) integration tests.
+#![forbid(unsafe_code)]
+
+use ffsd::branch::SealPhase;
+use ffsd::workspace::{MergeDriverKind, SwitchPowerCut, WorkspaceError, WorkspaceRegistry};
+use std::collections::{BTreeMap, BTreeSet};
+use std::env;
+use std::path::PathBuf;
+use std::process::Command;
+
+fn sample_base() -> BTreeMap<String, (u32, Vec<u8>)> {
+    let mut base = BTreeMap::new();
+    base.insert(".git/index".into(), (0o644, b"GIT-INDEX-V0".to_vec()));
+    base.insert("src/lib.rs".into(), (0o644, b"pub fn a() {}\n".to_vec()));
+    base.insert("audit.log".into(), (0o644, b"seed\n".to_vec()));
+    base.insert("flags.bin".into(), (0o644, vec![0, 0, 0, 0, 0, 0, 0, 0]));
+    base.insert("tmp/a.txt".into(), (0o644, b"a".to_vec()));
+    base.insert("tmp/b.txt".into(), (0o644, b"b".to_vec()));
+    base
+}
+
+fn default_checks() -> BTreeSet<String> {
+    let mut s = BTreeSet::new();
+    s.insert("unit".to_string());
+    s.insert("clippy".to_string());
+    s
+}
+
+#[test]
+fn fos_nyqv_sibling_fork_index_isolation_and_auto_checkpoint_policy() {
+    let mut reg = WorkspaceRegistry::new("repo/main", sample_base(), "owner:main", default_checks());
+    reg.fork_workspace("ws-1", 10, 101, 65_536).unwrap();
+    reg.fork_workspace("ws-2", 20, 202, 65_536).unwrap();
+
+    // Unchanged branch takes ZERO automatic checkpoints on propose!
+    reg.propose_merge("p-noop", "ws-2").unwrap();
+    assert_eq!(reg.workspace("ws-2").unwrap().checkpoints.len(), 0);
+
+    // Mutate ws-1's .git/index -> sibling ws-2 & base stay byte-identical!
+    reg.workspace_mut("ws-1")
+        .unwrap()
+        .branch
+        .write_at(".git/index", 0, b"GIT-INDEX-WS1")
+        .unwrap();
+    assert_eq!(
+        reg.workspace("ws-2").unwrap().branch.read_file(".git/index").unwrap(),
+        b"GIT-INDEX-V0"
+    );
+    assert_eq!(
+        reg.target_files().get(".git/index").map(|(_, d)| d.as_slice()),
+        Some(b"GIT-INDEX-V0".as_slice())
+    );
+
+    // Bulk delete takes an automatic checkpoint BEFORE deleting!
+    let cp = reg
+        .bulk_delete("ws-2", &["tmp/a.txt", "tmp/b.txt"])
+        .unwrap()
+        .expect("bulk delete must take auto-checkpoint");
+    assert_eq!(cp.trigger, "bulk_delete");
+    assert!(cp.files.contains_key("tmp/a.txt"));
+    assert!(reg.workspace("ws-2").unwrap().branch.read_file("tmp/a.txt").is_err());
+}
+
+#[test]
+fn fos_pth3_revoked_shared_target_lease_blocks_promotion_and_undo_discard() {
+    let mut reg = WorkspaceRegistry::new("repo/main", sample_base(), "owner:main", default_checks());
+    reg.fork_workspace("ws-1", 10, 101, 65_536).unwrap();
+    let lease = reg
+        .fencer_mut()
+        .acquire_lease("s-1", "k-1", 10, 101, "repo/main/**", 100)
+        .unwrap();
+
+    reg.workspace_mut("ws-1")
+        .unwrap()
+        .branch
+        .write_at("src/lib.rs", 0, b"pub fn updated() {}\n")
+        .unwrap();
+    reg.propose_merge("p-1", "ws-1").unwrap();
+    reg.run_checks("p-1", default_checks(), false).unwrap();
+    assert_eq!(reg.workspace("ws-1").unwrap().checkpoints.len(), 1);
+    let cp_id = reg.workspace("ws-1").unwrap().checkpoints[0].checkpoint_id.clone();
+
+    // Revoke shared-target lease BEFORE promotion!
+    reg.fencer_mut().revoke_lease(lease.token).unwrap();
+    let head_before = reg.target_head_digest().to_string();
+
+    assert!(matches!(
+        reg.promote_proposal("p-1", lease.token, 10, 101, None),
+        Err(WorkspaceError::LeaseFenceRefused(_))
+    ));
+    assert_eq!(reg.target_head_digest(), head_before, "target must not move under stale lease");
+
+    assert!(matches!(
+        reg.discard_undo_checkpoint("ws-1", &cp_id, lease.token, 10, 101),
+        Err(WorkspaceError::LeaseFenceRefused(_))
+    ));
+    assert_eq!(
+        reg.workspace("ws-1").unwrap().checkpoints.len(),
+        1,
+        "stale writer must not discard undo checkpoint"
+    );
+}
+
+#[test]
+fn fos_q3mj_check_manifest_owner_revalidation_merge_drivers_and_switch_power_cuts() {
+    let mut reg = WorkspaceRegistry::new("repo/main", sample_base(), "owner:main", default_checks());
+    reg.register_merge_driver("audit.log", MergeDriverKind::AppendOnly);
+    reg.register_merge_driver("flags.bin", MergeDriverKind::RangeOverlay);
+
+    // Proposer CANNOT remove a required check!
+    let mut weak = BTreeSet::new();
+    weak.insert("unit".to_string());
+    assert!(matches!(
+        reg.update_check_manifest("agent:proposer", weak),
+        Err(WorkspaceError::CheckManifestOwnerRequired { .. })
+    ));
+
+    // Fork two concurrent workspaces modifying AppendOnly & RangeOverlay files cleanly!
+    reg.fork_workspace("ws-1", 10, 101, 65_536).unwrap();
+    reg.fork_workspace("ws-2", 20, 202, 65_536).unwrap();
+
+    let l1 = reg
+        .fencer_mut()
+        .acquire_lease("s-1", "k-1", 10, 101, "repo/main/**", 100)
+        .unwrap();
+    reg.workspace_mut("ws-1")
+        .unwrap()
+        .branch
+        .write_at("audit.log", 5, b"one\n")
+        .unwrap();
+    reg.workspace_mut("ws-1")
+        .unwrap()
+        .branch
+        .write_at("flags.bin", 1, &[0xAA])
+        .unwrap();
+    reg.propose_merge("p-1", "ws-1").unwrap();
+    reg.run_checks("p-1", default_checks(), false).unwrap();
+
+    // Mutated check working copy MUST be rejected!
+    reg.propose_merge("p-mut", "ws-1").unwrap();
+    reg.run_checks("p-mut", default_checks(), true).unwrap();
+    assert!(matches!(
+        reg.promote_proposal("p-mut", l1.token, 10, 101, None),
+        Err(WorkspaceError::CheckWorkingCopyMutated)
+    ));
+
+    // Power cut BEFORE root switch leaves target completely unchanged!
+    let head0 = reg.target_head_digest().to_string();
+    let pre = reg
+        .promote_proposal("p-1", l1.token, 10, 101, Some(SwitchPowerCut::BeforeRootSwitch))
+        .unwrap();
+    assert!(pre.rolled_back_before_switch);
+    assert_eq!(reg.target_head_digest(), head0);
+
+    // Power cut AFTER root switch commits atomically AND blocks duplicate promotion!
+    let post = reg
+        .promote_proposal("p-1", l1.token, 10, 101, Some(SwitchPowerCut::AfterRootSwitch))
+        .unwrap();
+    assert!(!post.rolled_back_before_switch);
+    assert_ne!(reg.target_head_digest(), head0);
+    assert!(matches!(
+        reg.promote_proposal("p-1", l1.token, 10, 101, None),
+        Err(WorkspaceError::DuplicatePromotionRefused(_))
+    ));
+    reg.fencer_mut().release_lease(l1.token).unwrap();
+
+    // Now ws-2 appends to audit.log and updates disjoint byte 5 in flags.bin -> merge drivers resolve BOTH!
+    let l2 = reg
+        .fencer_mut()
+        .acquire_lease("s-2", "k-2", 20, 202, "repo/main/**", 100)
+        .unwrap();
+    reg.workspace_mut("ws-2")
+        .unwrap()
+        .branch
+        .write_at("audit.log", 5, b"two\n")
+        .unwrap();
+    reg.workspace_mut("ws-2")
+        .unwrap()
+        .branch
+        .write_at("flags.bin", 5, &[0xBB])
+        .unwrap();
+    let prop2 = reg.propose_merge("p-2", "ws-2").unwrap();
+    assert_eq!(prop2.drivers_used.len(), 2);
+    assert_eq!(prop2.merged_files["audit.log"].1, b"seed\none\ntwo\n");
+    assert_eq!(prop2.merged_files["flags.bin"].1, vec![0, 0xAA, 0, 0, 0, 0xBB, 0, 0]);
+    reg.run_checks("p-2", default_checks(), false).unwrap();
+
+    // Owner replaces check manifest AFTER scratch merge -> forces revalidation & zero ref movement!
+    let mut v2_checks = default_checks();
+    v2_checks.insert("integration".to_string());
+    reg.update_check_manifest("owner:main", v2_checks.clone()).unwrap();
+    let head1 = reg.target_head_digest().to_string();
+    assert!(matches!(
+        reg.promote_proposal("p-2", l2.token, 20, 202, None),
+        Err(WorkspaceError::RevalidationRequired(_))
+    ));
+    assert_eq!(reg.target_head_digest(), head1);
+
+    // Re-propose & pass new manifest -> succeeds!
+    reg.propose_merge("p-2-reval", "ws-2").unwrap();
+    reg.run_checks("p-2-reval", v2_checks, false).unwrap();
+    let rec2 = reg.promote_proposal("p-2-reval", l2.token, 20, 202, None).unwrap();
+    assert_eq!(reg.target_head_digest(), rec2.new_target_head);
+    assert_eq!(reg.target_files()["audit.log"].1, b"seed\none\ntwo\n");
+}
+
+#[test]
+fn fos_fytb_stalled_seal_custody_survival_and_e2e_harness() {
+    let mut reg = WorkspaceRegistry::new("repo/main", sample_base(), "owner:main", default_checks());
+    reg.fork_workspace("ws-seal", 30, 303, 65_536).unwrap();
+    reg.workspace_mut("ws-seal")
+        .unwrap()
+        .branch
+        .write_at("src/lib.rs", 0, b"pub fn sealed() {}\n")
+        .unwrap();
+
+    let stalled = reg
+        .close_workspace_with_stalled_seal("ws-seal", "seal-1", 64)
+        .unwrap();
+    assert_eq!(stalled.phase, SealPhase::FrozenPendingDurability);
+    assert!(stalled.funded_custody_alive);
+    assert!(!stalled.durable_claimed, "closure MUST NOT grant premature durability claim");
+    assert_eq!(stalled.writer_region_live_work, 0);
+
+    let done = reg.complete_funded_seal("ws-seal", "seal-1").unwrap();
+    assert_eq!(done.phase, SealPhase::DurableSnapshot);
+    assert!(done.durable_claimed);
+    assert_eq!(done.root_digest, stalled.root_digest);
+
+    // Invoke Python E2E harness (`fos-qse0`)!
+    let bin = env::var("FOS_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_ffsd").to_string());
+    let repo_root = env::var("FOS_REPO_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .and_then(|p| p.parent())
+                .and_then(|p| p.parent())
+                .expect("repo root")
+                .to_path_buf()
+        });
+    let out = Command::new("python3")
+        .arg("-IB")
+        .arg(repo_root.join("scripts/test_agt07_e2e.py"))
+        .arg("--bin")
+        .arg(&bin)
+        .current_dir(&repo_root)
+        .output()
+        .expect("invoke test_agt07_e2e.py");
+    assert!(
+        out.status.success(),
+        "test_agt07_e2e.py failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

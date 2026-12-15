@@ -658,6 +658,8 @@ impl PathLeaseFencer {
     ) -> Result<(String, String), LeaseError> {
         let c_src = self.canonicalize(raw_src)?;
         let c_dst = self.canonicalize(raw_dst)?;
+        let equivs_src = self.equivalent_paths_for_inode(&c_src);
+        let equivs_dst = self.equivalent_paths_for_inode(&c_dst);
 
         if let Some(tok) = presented_token {
             let _ = self.validate_holder_token(tok, caller_region_id, caller_thread_id, &c_src)?;
@@ -669,8 +671,12 @@ impl PathLeaseFencer {
             }
             let src_ancestor = is_ancestor_of_glob(&c_src, &lease.canonical_glob);
             let dst_ancestor = is_ancestor_of_glob(&c_dst, &lease.canonical_glob);
-            let src_in = glob_matches_path(&lease.canonical_glob, &c_src);
-            let dst_in = glob_matches_path(&lease.canonical_glob, &c_dst);
+            let src_in = equivs_src
+                .iter()
+                .any(|p| glob_matches_path(&lease.canonical_glob, p));
+            let dst_in = equivs_dst
+                .iter()
+                .any(|p| glob_matches_path(&lease.canonical_glob, p));
 
             if !src_ancestor && !dst_ancestor && !src_in && !dst_in {
                 continue;
@@ -709,7 +715,7 @@ impl PathLeaseFencer {
             }
             // Even a holder cannot rename out of its leased subtree if destination crosses another fence
             // or breaks ancestor identity above the glob!
-            if src_ancestor || (src_in != dst_in) {
+            if src_ancestor || dst_ancestor || (src_in != dst_in) {
                 return Err(LeaseError::SubtreeRenameFenced {
                     canonical_path: c_dst,
                     fence_token: lease.token,
@@ -732,11 +738,19 @@ impl PathLeaseFencer {
     ) -> Result<(String, String), LeaseError> {
         let c_src = self.canonicalize(raw_src)?;
         let c_dst = self.canonicalize(raw_dst)?;
+        let equivs_src = self.equivalent_paths_for_inode(&c_src);
+
+        if let Some(tok) = presented_token {
+            let _ = self.validate_holder_token(tok, caller_region_id, caller_thread_id, &c_src)?;
+        }
+
         for lease in self.leases.values() {
             if lease.state != LeaseState::Active && lease.state != LeaseState::Draining {
                 continue;
             }
-            let src_in = glob_matches_path(&lease.canonical_glob, &c_src);
+            let src_in = equivs_src
+                .iter()
+                .any(|p| glob_matches_path(&lease.canonical_glob, p));
             let dst_in = glob_matches_path(&lease.canonical_glob, &c_dst);
             if !src_in && !dst_in {
                 continue;
@@ -745,6 +759,12 @@ impl PathLeaseFencer {
                 return Err(LeaseError::FrozenBaseImmutable {
                     base_prefix: glob_static_prefix(&lease.canonical_glob),
                     fence_token: lease.token,
+                });
+            }
+            if lease.state == LeaseState::Draining {
+                return Err(LeaseError::SuccessorBlockedPendingDrain {
+                    prior_token: lease.token,
+                    pending_writes: self.unsynced_count(lease.token),
                 });
             }
             let is_holder = presented_token == Some(lease.token)
@@ -891,10 +911,13 @@ impl PathLeaseFencer {
         self.mount_gen += 1;
         self.next_seq = 1;
         for lease in self.leases.values_mut() {
-            if !lease.internal_base_lock && lease.state == LeaseState::Active {
+            if !lease.internal_base_lock
+                && (lease.state == LeaseState::Active || lease.state == LeaseState::Draining)
+            {
                 lease.state = LeaseState::Expired;
             }
         }
+        self.pending_writes.retain(|w| w.synced);
     }
 
     /// `fos lease why` diagnostic for a path or bind alias (redacted; never exposes foreign holder identity).
