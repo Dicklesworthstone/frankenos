@@ -558,7 +558,7 @@ class Lab06UnitTests(unittest.TestCase):
             ),
         }
         for arch, details in profiles.items():
-            user = ("user=1", "isolated=1", "calls=4", "closed=1", "stale=1", "returned=1", "exited=1", "retired=1")
+            user = ("user=1", "isolated=1", "calls=6", "dup=1", "closed=2", "stale=1", "returned=1", "exited=1", "retired=1")
             def judge(stream: str) -> dict[str, object]:
                 return lab06.judge_serial(arch, "profile", stream.encode(), timed_out=False,
                                           frame_profile=True)
@@ -571,6 +571,8 @@ class Lab06UnitTests(unittest.TestCase):
             stream = "\n".join(f"FOS_BOOT:{stage} arch={arch} attempt=profile {data} ok"
                                for stage, data in zip(stages, fields, strict=True))
             self.assertEqual(judge(stream)["verdict"], "passed")
+            for bad in ("calls=4 closed=1", "calls=6 dup=0 closed=2", "calls=6 dup=1 closed=1"):
+                self.assertEqual(judge(stream.replace("calls=6 dup=1 closed=2", bad))["verdict"], "failed")
             syndrome = "info_err=3" if arch == "x86_64" else "info_dfsc=15"
             for field in ("info_write_fault=1", syndrome, "info_unchanged=1", "protected=4"):
                 for damaged in (stream.replace(" " + field, ""), stream.replace(field, field.split("=")[0] + "=0")):

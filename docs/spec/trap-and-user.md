@@ -29,7 +29,7 @@ fault. The file mapping cannot expose metadata, padding from another file,
 the staged ELF or BootInfo.
 
 Nucleus dispatches the first native thread in a funded child region before
-either user fault. Its one entry is the read-only transfer of the workers'
+either user fault. Its one entry is the READ and DUPLICATE transfer of the workers'
 mailbox. The original slot must already be stale. The program reads
 its CPU number from the control page, saves the initial mailbox handle and
 a check word on its own stack and calls
@@ -37,29 +37,34 @@ a check word on its own stack and calls
 kernel stack. Arm enters EL0t with `ERET` and accepts `SVC`. x86 enters ring 3
 with `IRETQ` and accepts `SYSCALL`. Only after redispatch may Frame return
 success at the sealed continuation via `ERET` or `SYSRET` respectively.
-The program checks the result and its stack word, calls `handle_close` on
-the mailbox and verifies success. It repeats the close with the same value.
+The program checks the result and its stack word, then calls `handle_duplicate`
+with the mailbox and a READ mask in RDX or X1. Only this mask is admitted.
+On success return zero status in RDX or X1 and the new handle in RAX or X0.
+The program passes this value directly to `handle_close` on a distinct stack
+frame. Require the original to remain readable and the copy to be stale.
+The program closes the original, checks success and repeats that close.
 Only `Err(BAD_HANDLE)` on that second call permits `thread_exit`.
 The fixed image takes its single opaque handle in RAX or X0 at entry.
 For this v0 subset, the upper 32 bits carry the slot generation and the
 lower 32 bits the slot. Refuse an unrepresentable value before launch.
 The close stub takes the value in the same register and returns a class
 in the high word (0 for Ok, 1 for Err) and the code in the low word.
-Bind both traps to the issued grant and the process's live handle table.
-The first close must remove the entry and leave a stale value. The second
-must leave the object census unchanged. Never print the handle.
+Bind every trap to its expected grant and the process's live handle table.
+Both releases must remove exactly one entry. The stale retry must leave the
+object census unchanged. Never print a handle.
 Reject unexpected traps, operands, stack positions or call order. End with
 the thread exited and no work runnable. Each accepted call costs one logical
-child CPU unit, including the stale retry. Of the six units granted, the
-entry returns one on release and closing the region spends one for teardown.
-Roll the five spent units into the root once. These are logical charges,
+child CPU unit, including the stale retry. Of the nine units granted, the
+entries return two on release and closing the region spends one for teardown.
+Roll the seven spent units into the root once. These are logical charges,
 independent of elapsed time. The program uses integer registers only.
 
 Use the native ABI v0 gateway slots in `abi/native.toml`. Close is at
-byte 16 (call 1), yield at byte 160 (call 10) and exit at byte 144 (call 9).
+byte 16 (call 1), duplicate at byte 32 (call 2), yield at byte 160 (call 10)
+and exit at byte 144 (call 9).
 Frame reports the active translation root, the pinned identity-mapped
 gateway page and the faulting or trapping instruction address. Bind the
-native address space at the isolation fault. Nucleus checks all four calls
+native address space at the isolation fault. Nucleus checks all six calls
 against that binding through the NUC.17 dispatcher before changing the
 thread's state. A changed root, a remapped page or a different slot must
 refuse the call. No other slots are executable stubs in this image.

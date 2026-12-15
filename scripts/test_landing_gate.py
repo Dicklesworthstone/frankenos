@@ -1833,7 +1833,7 @@ class Landing(unittest.TestCase):
         loader = "loader slot=0 trial=0 exit_boot_services=1 bootinfo_validated=1 probe_signature=1"
         ready = ("ready granule=4096 status=brought_up frames=7153 restored=7153 passes=2 "
                  "elf=1 bootfs=1 file=1 root=1 workers=2 turns=4 resumes=2 idle=1 "
-                 "user=1 isolated=1 calls=4 closed=1 stale=1 returned=1 exited=1 retired=1 "
+                 "user=1 isolated=1 calls=6 dup=1 closed=2 stale=1 returned=1 exited=1 retired=1 "
                  "heap=64 slab=1 reclaimed=64 ticks=4 guards=2")
         streams = {
             "x86_64": (
@@ -1871,14 +1871,16 @@ class Landing(unittest.TestCase):
             for damaged in (log.replace("restored=7153", "restored=7152"), log.replace("7153", "32768"),
                             log.replace("7153", "64"),
                             log.replace(" frames=7153", ""), log.replace("passes=2", "passes=1"),
-                            log.replace("protected=4", "protected=3"), log.replace("calls=4", "calls=2"),
-                            log.replace("closed=1", "closed=0"), log.replace("stale=1", "stale=0"),
+                            log.replace("protected=4", "protected=3"), log.replace("calls=6", "calls=2"),
+                            log.replace("calls=6 dup=1 closed=2", "calls=4 closed=1"),
+                            log.replace("dup=1", "dup=0"), log.replace("closed=2", "closed=1"),
+                            log.replace("closed=2", "closed=0"), log.replace("stale=1", "stale=0"),
                             log.replace("retired=1", "retired=0"), log.replace("heap=64", "heap=63"),
                             log.replace("slab=1", "slab=0"), log.replace("reclaimed=64", "reclaimed=63")):
                 with self.assertRaises(ValueError):
                     gate.frame_row(damaged, manifest, arch, 1)
             syndrome = "info_err=3" if arch == "x86_64" else "info_dfsc=15"
-            user = ("user=1", "isolated=1", "calls=4", "closed=1", "stale=1", "returned=1", "exited=1", "retired=1")
+            user = ("user=1", "isolated=1", "calls=6", "dup=1", "closed=2", "stale=1", "returned=1", "exited=1", "retired=1")
             for field in ("bootinfo_bytes=296", "bootinfo_ro=1", "stack_mapped=1", "handoff_mapped=1",
                           "info_write_fault=1", syndrome, "info_unchanged=1", "protected=4", "elf=1", "bootfs=1", "file=1",
                           "root=1", "workers=2", "turns=4", "resumes=2", "idle=1", *user,

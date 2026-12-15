@@ -101,6 +101,13 @@ This specification fixes the first `DRV.02`/`DRV.03`/`DRV.04` lab increments (`f
    * *Delegation (`delegable`):* a window may be mapped to a driver only if its span at the active granule (4 KiB or 16 KiB) overlaps no protected window.
    * *Guard facts (`Started::guard`):* the negotiated features and the `FEATURES_OK` readback pass to `VirtqueueGuard::negotiate`. `legacy_bar0_requested` is false, because the transport never touches a legacy BAR. A device without MSI-X is refused, because the guard must exclude its table.
    * *Refusals:* a refusal during start or queue setup writes `FAILED`, and every later call on that start is refused with `Failed`; the next start begins with reset. A configuration refusal changes nothing.
+11. **Guarded ring publication (`fos-nucleus-region` `virtio_ring_io`, virtio 1.2 §2.7).** In guarded mode Nucleus writes the rings itself; the guard decides what exists.
+   * *Memory (`RingMemory`):* byte reads and writes, a release store of a 16-bit index and an acquire load of one. Frame implements it over uncached ring frames; the lab implements it with a byte-level device.
+   * *Initialization (`init_rings`):* before the queue is enabled, write the available ring's flags (`NO_INTERRUPT`, since the driver polls) and both rings' indices from the guard's counts.
+   * *Publication (`publish`):* the guard validates the chain and takes its slots. Then each descriptor is written from the guard's own records: slot order from `chain_slots`, offset, length and direction from the live descriptor, and the base from the registered buffer. The available entry follows, and last the release store of the new available index. The caller then notifies.
+   * *Completion (`reap`):* the acquire load of the used index, then the element at the guard's used count, then `reap_used_element`. An unchanged index is idle and changes nothing.
+   * *Refusals:* a chain the guard refuses writes no byte. A hostile used element quarantines the queue in the guard, frees nothing and blocks later publication until verified reset.
+   * *Entropy probe (`harvest_entropy`):* the first native use. Nucleus starts an entropy function, builds the guard in guarded split mode (no IOMMU on this path, so descriptors carry physical addresses), registers the caller's three ring frames and one buffer, and sets up one queue of 8. It initializes the rings, sets `DRIVER_OK`, publishes one device-writable request of 1 to 4096 bytes, notifies with the queue index and polls a bounded number of times. It always resets the device before returning. A reset that is not confirmed returns `FramesPoisoned`, and the frames must never be reused. The bytes are uncredited (item 9).
 
 ## Invariants
 
@@ -114,6 +121,8 @@ This specification fixes the first `DRV.02`/`DRV.03`/`DRV.04` lab increments (`f
 | No unnegotiated offload | Receive headers with flags, segmentation or merged buffers are anomalies | Seeded peer faults for each field stop the device |
 | Control surface stays with Nucleus (§11.3, guard rule 1) | `parse` records every control window and alias; `delegable` checks spans at the active granule | Lab: with co-resident common, ISR, device and notify windows, a 16 KiB notify mapping is refused and the 4 KiB one admitted; MSI-X pages are never admitted |
 | Nucleus writes the feature acknowledgement (§11.3, guard rule 2) | `start` writes only `offered ∩ requested ∩ verified` and reads it back | The device model records the acknowledged bits. Seeded: a device that drops a bit, or refuses `FEATURES_OK`, ends `FAILED` |
+| Publication order (virtio 1.2 §2.7.13) | `publish` writes descriptors and the available entry before the release store of the index; `reap` reads the element after the acquire load | Lab: an eager device consumes at the release store and checks every descriptor against the registered DMA windows. Seeded: an index stored before the entry, or descriptors written after the index, are caught |
+| Descriptors come only from the guard (§11.3, guard rule 3) | `publish` copies the guard's slot order, live descriptors and buffer bases; it resolves no address itself | Lab: the device re-walks each chain from ring bytes and sees exactly the requested buffers, flags and links |
 | Descriptor conservation (§11.3 live references) | Free-list and chain bookkeeping in `SplitRing` | `SplitRing::census`: every index is free exactly once or in exactly one live chain, and the in-flight count matches; the device model re-walks a live chain after later submissions and sees it unchanged |
 
 ## Failures
@@ -125,6 +134,8 @@ This specification fixes the first `DRV.02`/`DRV.03`/`DRV.04` lab increments (`f
   * Starting: `ResetTimeout`, `MissingVersion1`, `FeatureReadback`, `FeaturesRejected` and `NeedsReset`.
   * Queue setup: `QueueUnavailable`, `QueueSize`, `Misaligned`, `QueueEnabled` and `NotifyOutsideWindow`; afterwards `Failed`.
   * Configuration and guard facts: `ConfigOutsideWindow`, `ConfigUnstable`, `NoMsix` and the guard's own refusal.
+* **Ring publication refusals:** the guard's refusal, `NoQueue` and `ChainLost` (the guard accepted a chain it then could not describe; its slots stay taken until reset and the device never sees them).
+* **Entropy probe refusals:** `NotEntropy`, `Request` (empty or over 4096 bytes) and `Unaligned` touch no register. After start: the transport's refusal, the ring's refusal and `Timeout`, each after a confirmed reset, or `FramesPoisoned` when reset is not confirmed.
 * **Ring anomalies:** `IndexJump`, `BadId`, `NotHead` (free or interior index, or a duplicate), `Overlong` and `Memory`. Each stops the queue.
 * **Cancellation:** a request cannot be withdrawn after submission; the virtio protocol has no abort. The owner cancels by resetting the device, which abandons every in-flight request with unknown outcome.
 * **Interruption:** none in the core; it never waits. The owner polls or waits on the queue's notification.
@@ -171,8 +182,14 @@ Each runs against the lab device model, which parses every chain from the bytes 
 26. **Configuration generation:** a 64-bit capacity, read as two halves while the device changes it, is retried until consistent. A device that changes on every read is refused after the bound.
 27. **Delegation at both granules:** with QEMU's layout the notify window is delegable at 4 KiB and refused at 16 KiB. MSI-X table and PBA pages are never delegable.
 28. **Guard facts:** a started transport yields a guard in guarded split mode, or in translated mode when `ACCESS_PLATFORM` was negotiated and the backend enforces the domain. A device without MSI-X is refused.
+29. **Entropy round trip:** 24 harvests through an 8-slot queue, alternating one- and two-descriptor chains so heads do not repeat with the ring's period. Each returns exactly the device's bytes, and the available index is released once per publication.
+30. **Exact chain:** a block-shaped chain (readable header, writable data and status) reaches the device with the requested addresses, lengths, flags and links. Two chains completed in reverse order are both accepted, and a freed slot is reused safely.
+31. **Hostile used ring through the guard:** an index jump, an id outside the queue, an interior id, an overlong length and a repeat of a freed head each quarantine the queue. Nothing is freed, and nothing is published afterwards.
+32. **Refusals write nothing:** an empty chain, an extent outside its buffer, a write into a read-only buffer, a readable after a writable, an overlap, an unknown buffer, an unknown queue and a full ring are refused with no byte changed.
+33. **Entropy probe end to end:** against one model of the modern registers and the ring device, the probe acknowledges only `VERSION_1` of an offer that includes event index and indirect descriptors. It notifies once, returns exactly the device's bytes (a short harvest leaves the rest of the buffer untouched) and leaves the device reset, with no unexpected register access.
+34. **Entropy probe fails closed:** a device that never completes, an overlong completion, a refused `FEATURES_OK` and a missing MSI-X capability each return their refusal after the device is reset. A device that never confirms the final reset poisons the frames even after a good harvest. The wrong device type, an empty or oversized request and an unaligned frame touch no register.
 
-*Stopping rule:* every case runs once, deterministically, with fixed seeds. *Evidence boundary:* Simulated evidence about the driver core and the model only. It makes no claim about QEMU, the virtio-pci transport, the guard or hardware.
+*Stopping rule:* every case runs once, deterministically, with fixed seeds. *Evidence boundary:* Simulated evidence about the driver cores, the transport, ring publication and their models only. It makes no claim about QEMU or hardware.
 
 ## Open questions
 

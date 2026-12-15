@@ -14,8 +14,9 @@ free pool. Each identity leaf must be supervisor-only, read-only and NX,
 including across a 2 MiB boundary. Refuse overlaps with text, guards or user
 leaves. After switching roots, require a precise, recovered supervisor write
 fault on each page and unchanged contents. Only then lend the read-only pages
-to Nucleus. Check the staged digest and mount the protected archive with its
-signed root. Before any user entry require the sealed, read-only
+to Nucleus. Recheck the signed BootInfo digest over the original wire length,
+reject nonzero page padding, check the staged digest and mount the protected
+archive with its signed root. Before any user entry require the sealed, read-only
 `/etc/os-release` body to occupy exactly the second archive page with zero
 padding. The inactive root may preinstall one read-only, non-executable
 user alias for this page alone. The four identity mappings stay privileged.
@@ -61,11 +62,12 @@ budget failure or any result other than a stale handle on read after release.
 Include this evidence in the terminal ready marker. After the integer workers
 exit, both guests run the [FRM.08 user program](trap-and-user.md) on a
 third scheduler thread. Fund a child region before scheduling that thread
-or entering user mode. Reserve one memory unit for its handle. Move the
-mailbox entry into the child with READ alone, leaving its object at the root.
+or entering user mode. Reserve two memory units for the two concurrent handles.
+Move the mailbox entry into the child with READ and DUPLICATE alone, leaving its object at the root.
 Require a stale source, successful readback and a refused write.
-Require the isolation fault, yield, successful close and a rejected stale
-close before exit. Require `calls=4 closed=1 stale=1` and an idle queue
+Require the isolation fault and yield. The guest must duplicate the entry
+with READ alone, close the returned handle, close the original and receive
+BAD_HANDLE on retry before exit. Require `calls=6 dup=1 closed=2 stale=1` and an idle queue
 after exit. Only then may the supervisor request cancellation of the empty
 child scope, drain, finalize and close it. The thread exited successfully.
 The child records the explicit cancellation. Require one tombstone, one
@@ -108,6 +110,7 @@ This path never executes an ESP payload or grants the public G0 key authority.
    - Both QEMU loaders can exercise the FRM.01 v1 `BootInfo` parser on an ESP fixture before exiting boot services. The probe accepts at most one FAT sector and requires slot and trial zero. Check the ISA, spans, ownership, protected transfer page and firmware pointer as above. Never follow fixture addresses.
    - Frame copies the validated probe into its own aligned 4 KiB page and clears the remaining bytes. This is separate from the journal transfer page. Before switching CR3 or TTBR0, walk the proposed tables to check the live stack, arguments and input spans, and require an identity-mapped supervisor-only read-only non-executable page for the copy. After switching, check the active root, stack pointer, copy and padding. The MMU marker reports `bootinfo_ro=1` and the byte count. With the probe disabled the page is still protected and empty. This covers only the Frame copy. The EFI input buffer is scratch, and production signed payload admission and allocator handoff require separate evidence.
    - When `probe_boot_info=1`, the loader verifies the detached Ed25519 signature in `\EFI\FOS\BOOT.SIG` before leaving firmware. The staging manifest above has a 176-byte message and a 64-byte signature. Require `BOOTINFO.BIN` and `KERNEL.ELF` to fit in 512 bytes each and `BOOTFS.BIN` to contain exactly two 4 KiB pages. Both payload digests and their page-rounded spans must agree with BootInfo. Report `probe_signature=1` only after verification. The older `FOS-G0-PROBE-V1\0` format with a 112-byte message and a header-only ELF remains a host test vector. Neither it nor the Python HMAC model satisfies the guest staging contract.
+   - Use one aligned loader scratch page for the actual configuration and detached signature reads. Scrub the entire page on success and refusal before reusing it. After firmware exit, Frame must check the page is clear and excluded from the final free pool before reporting `transfer_wiped=1`. This measures loader scratch only. Journal key custody and its protected transfer page still require STA.08 and SEC.06.
    - Only an absent optional BOOT.CFG selects defaults. Reject unreadable, oversized and duplicate settings. Reject an x86 granule other than 4096. Reject incomplete Arm interrupt resources before configuring the GIC and never substitute a different controller or guess the CPU interface.
    - The early identity tables represent one contiguous executable interval in the loader's own PE image. Require the executable sections to occupy adjacent, ordered, page-aligned ranges outside the header. Reject gaps, overlaps and any non-executable section sharing one of those pages. Inspect only the first header page in both EFI and the host inspector.
    - Resolve Arm ACPI and DT descriptions before exiting boot services. Each header and full table must fit inside one readable descriptor in the live EFI map. ACPI roots and children require ACPI reclaim or NVS memory. Only the installed DT blob at its exact configuration-table address may also use boot-services data. QEMU EDK2 reported type 4 there and type 9 for the ACPI root in the separate ACPI boot. A checksum cannot establish that an address is mapped. Bound the XSDT traversal and reject a malformed supplied description even if another source parses. Pass decoded resources to Frame and discard all borrowed table slices before the next firmware call. Check PL011 and GIC register spans against the sizes advertised by firmware before enabling interrupts.

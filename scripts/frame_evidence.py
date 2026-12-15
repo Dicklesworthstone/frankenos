@@ -80,7 +80,7 @@ def stages(arch, machine, cpu):
         yield "timer", f"source=gicv{gic}_generic_timer ppi=30 irqs=1 deferred_while_masked=1"
     yield "ready", (r"granule=4096 status=brought_up frames=([1-9][0-9]{0,5}) restored=\1 passes=2 "
                     r"elf=1 bootfs=1 file=1 root=1 workers=2 turns=4 resumes=2 idle=1 "
-                    r"user=1 isolated=1 calls=4 closed=1 stale=1 returned=1 exited=1 retired=1 "
+                    r"user=1 isolated=1 calls=6 dup=1 closed=2 stale=1 returned=1 exited=1 retired=1 "
                     r"heap=64 slab=1 reclaimed=64 ticks=4 guards=2")
 
 

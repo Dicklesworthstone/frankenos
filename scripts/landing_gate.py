@@ -312,6 +312,8 @@ ISOLATED = {
             "src/main.rs": ("bin", "fos-nucleus-region", None),
             "tests/nuc02.rs": ("test", "nuc02", "nuc02"),
             "tests/nuc02_e2e.rs": ("test", "nuc02_e2e", "nuc02_e2e"),
+            "tests/nuc19_transport.rs": ("test", "nuc19_transport", "nuc19_transport"),
+            "tests/nuc19_ring_io.rs": ("test", "nuc19_ring_io", "nuc19_ring_io"),
         },
         cases={
             "nuc02": [
@@ -321,6 +323,22 @@ ISOLATED = {
                 "fos_vn5h_two_granule_hand_worked_12_unit_cost_trace",
             ],
             "nuc02_e2e": ["nuc02_e2e_harness_passes_controls"],
+            "nuc19_transport": [
+                "nuc19_transport_parses_qemu_layout_and_refuses_hostile_capabilities",
+                "nuc19_transport_start_follows_virtio_order",
+                "nuc19_transport_hostile_device_ends_failed",
+                "nuc19_transport_config_snapshot_is_consistent",
+                "nuc19_transport_delegation_respects_both_granules",
+                "nuc19_transport_feeds_the_guard",
+            ],
+            "nuc19_ring_io": [
+                "nuc19_ring_io_entropy_round_trip_wraps_the_ring",
+                "nuc19_ring_io_publishes_exactly_the_guard_chain",
+                "nuc19_ring_io_hostile_device_quarantines_and_frees_nothing",
+                "nuc19_ring_io_refusals_write_nothing",
+                "nuc19_entropy_probe_end_to_end",
+                "nuc19_entropy_probe_fails_closed",
+            ],
         },
     ),
     "fos-nucleus-sched": dict(
@@ -428,6 +446,19 @@ ISOLATED = {
         cases={"fos-frame-mm": [
             "tests::holes_exhaustion_and_reuse",
             "tests::refuses_bad_ranges_and_detects_lost_page",
+        ]},
+    ),
+    "fos-frame-pci": dict(
+        root="frame/fos-frame-pci",
+        targets={
+            "src/lib.rs": ("lib", "fos_frame_pci", None),
+            "tests/frm10_pci.rs": ("test", "frm10_pci", "frm10_pci"),
+        },
+        cases={"frm10_pci": [
+            "frm10_mcfg_names_ecam_windows",
+            "frm10_enumeration_follows_multifunction_rules",
+            "frm10_bar_sizing_restores_every_register",
+            "frm10_hostile_bars_are_refused_and_restored",
         ]},
     ),
     "fos-frame-x86_64": dict(

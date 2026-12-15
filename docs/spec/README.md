@@ -27,6 +27,12 @@ These are proposed details under [the plan](../../COMPREHENSIVE_PLAN_FOR_FRANKEN
 * [Network daemon shards](netd-shards.md) fixes keyed RSS ownership, sequenced poll-to-interrupt arming, SNAT spillover, isolated shard restart and persistent `TIME-WAIT` (`NET.02`).
 * [Native socket objects](sockets.md) defines capability-scoped datagram allowlists, DMA pin supervision on region close, loopback/peer exchange and cancellation races (`NET.03`).
 * [Virtio driver core](virtio.md) fixes the first `DRV.02`/`DRV.03`/`DRV.04` lab increments: block and network feature selection, truthful durability reporting, framing and completion validation over hostile device models, and the translated-mode split ring.
+* [Filesystem-server protocol](fsproto.md) defines the mount-owned shared decision table, frozen `StagingRef` publication, contiguous shard LSN apply/sync, `min_visible_lsn` cache-miss gating, and §9.8 write-back tickets (`STO.04`).
+* [Memory filesystem, pipes, and native device nodes](memfs.md) fixes region-budgeted memory files and pipes, persistent mount device-node refusal, and capability-backed pseudo-device target lifetimes (`STO.06`).
+* [Driver framework](drivers.md) specifies typestate driver sessions, conservative isolation/reset groups, subpage granule mediated doorbells, non-coherent bidirectional DMA cache sync, sequenced IRQ arming, and trusted-reset quarantine retirement (`DRV.01`).
+* [Atlas service and schema](atlas.md) fixes deterministic Witness batch projection, single-appender transactor reconciliation, never-skippable schema-version halts, and scope-first compiled query visibility (`STA.03`).
+* [MCP gateway](mcp-gateway.md) specifies channel-scoped Nerve tool discovery, catalogue search, compatibility alias envelope equivalence, and flagged-tool vs protocol error separation (`AGT.04`).
+* [Agent mail and path leases](mail-leases.md) defines `Cx`-authenticated idempotent mail delivery, durable inbox cursors across restarts, object-authority path leases across aliases, clearance-safe conflict errors, and post-reboot token invalidation (`AGT.06`).
 
 ## Specification template
 

@@ -65,7 +65,7 @@ COMMON_FIELDS = {
     "timer": dict(irqs="1", deferred_while_masked="1"),
     "ready": dict(granule="4096", status="brought_up", passes="2", root="1",
                   workers="2", turns="4", resumes="2", idle="1", ticks="4", guards="2",
-                  user="1", isolated="1", calls="4", closed="1", stale="1", returned="1", exited="1",
+                  user="1", isolated="1", calls="6", dup="1", closed="2", stale="1", returned="1", exited="1",
                   retired="1", heap="64", slab="1", reclaimed="64"),
 }
 
