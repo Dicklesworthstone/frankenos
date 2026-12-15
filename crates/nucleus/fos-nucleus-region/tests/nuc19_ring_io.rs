@@ -7,9 +7,9 @@ use fos_frame_sync::AllocBudget;
 use fos_nucleus_object::Rights;
 use fos_nucleus_region::virtio_pci::{Bar, PciError, Regs, Width, parse};
 use fos_nucleus_region::virtio_ring_io::{
-    AVAIL_F_NO_INTERRUPT, Reaped, RingIoError, RingMemory, init_rings, publish, reap,
+    AVAIL_F_NO_INTERRUPT, ProbeError, ProbeFrames, Reaped, RingIoError, RingMemory, SECTOR,
+    harvest_entropy, init_rings, publish, read_sector, reap, write_console,
 };
-use fos_nucleus_region::virtio_ring_io::{ProbeError, ProbeFrames, harvest_entropy};
 use fos_nucleus_region::virtqueue_guard::{
     DmaDirection, GuardDescRequest, GuardError, MsixWindow, VIRTIO_F_VERSION_1, VirtioDeviceClass,
     VirtqueueGuard,
@@ -24,6 +24,15 @@ const USED: u64 = 0x30_2000;
 const DATA: u64 = 0x40_0000;
 const HEADER: u64 = 0x50_0000;
 const SIZE: u16 = 8;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BlkFault {
+    None,
+    /// Complete with `VIRTIO_BLK_S_IOERR`.
+    IoErr,
+    /// Never write the status byte.
+    SkipStatus,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Fault {
@@ -50,6 +59,11 @@ struct Device {
     last_id: Option<u32>,
     /// Each chain the device walked: (address, length, flags, next).
     chains: Vec<Vec<(u64, u32, u16, u16)>>,
+    /// A virtio-blk disk instead of an entropy source.
+    disk: Option<Vec<u8>>,
+    /// A virtio console: bytes the device read from transmit buffers.
+    console: Option<Vec<u8>>,
+    blk_fault: BlkFault,
     /// Completions held back for out-of-order delivery.
     held: Vec<(u32, u32)>,
     hold: bool,
@@ -76,6 +90,9 @@ impl Machine {
                 last_avail: 0,
                 used_idx: 0,
                 last_id: None,
+                disk: None,
+                console: None,
+                blk_fault: BlkFault::None,
                 chains: Vec::new(),
                 held: Vec::new(),
                 hold: false,
@@ -141,6 +158,11 @@ impl Machine {
                 if write {
                     seen_write = true;
                     capacity += len;
+                }
+                if !write && let Some(out) = self.dev.console.as_mut() {
+                    out.extend(self.mem.range(addr..addr + u64::from(len)).map(|(_, b)| *b));
+                }
+                if write && self.dev.disk.is_none() {
                     let n = len.min(self.dev.want - written);
                     let fill: Vec<u8> = (0..n)
                         .map(|i| (head as u32 * 7 + written + i) as u8)
@@ -152,6 +174,9 @@ impl Machine {
                     break;
                 }
                 cursor = next;
+            }
+            if let Some(disk) = self.dev.disk.clone() {
+                written = self.serve_block(&walked, &disk);
             }
             let id = match self.dev.fault {
                 Fault::BadId => u32::from(SIZE) + 3,
@@ -172,6 +197,35 @@ impl Machine {
                 self.complete(id, len);
             }
         }
+    }
+
+    /// A virtio-blk request: readable header, writable data, writable
+    /// status. Returns the bytes written.
+    fn serve_block(&mut self, walked: &[(u64, u32, u16, u16)], disk: &[u8]) -> u32 {
+        let [hdr, data, status] = walked else {
+            self.dev
+                .violations
+                .push(format!("block chain of {}", walked.len()));
+            return 0;
+        };
+        let h = self.get(hdr.0, 16);
+        let kind = u32::from_le_bytes(h[..4].try_into().unwrap());
+        let sector = u64::from_le_bytes(h[8..].try_into().unwrap()) as usize;
+        let shape = hdr.1 == 16 && hdr.2 & 2 == 0 && data.1 == 512 && status.1 == 1;
+        if !shape || kind != 0 {
+            self.dev
+                .violations
+                .push(format!("block request {kind} {walked:x?}"));
+        }
+        let fits = (sector + 1) * 512 <= disk.len();
+        let ok = fits && self.dev.blk_fault != BlkFault::IoErr;
+        if ok {
+            self.put(data.0, &disk[sector * 512..(sector + 1) * 512]);
+        }
+        if self.dev.blk_fault != BlkFault::SkipStatus {
+            self.put(status.0, &[if ok { 0 } else { 1 }]);
+        }
+        if ok { 513 } else { 1 }
     }
 
     fn complete(&mut self, id: u32, len: u32) {
@@ -565,6 +619,11 @@ struct Transport {
     stuck_from: Option<u32>,
     reject_features: bool,
     silent: bool,
+    /// A capacity in sectors larger than the backing disk.
+    claimed_capacity: Option<u64>,
+    /// Queues the function offers; 0 means 1.
+    queues: u32,
+    selected: u32,
     unexpected: Vec<String>,
 }
 
@@ -574,17 +633,24 @@ impl Machine {
         match (pa - BAR4, width) {
             (0x04, Width::B4) => (OFFERED >> (32 * b.device_select)) as u32,
             (0x0C, Width::B4) => (b.driver_features >> (32 * b.driver_select)) as u32,
-            (0x12, Width::B2) => 1,
+            (0x12, Width::B2) => b.queues.max(1),
             (0x14, Width::B1) => b.status,
             (0x15, Width::B1) => 0,
             (0x18, Width::B2) => b.size,
             (0x1C, Width::B2) => b.enable,
             (0x1E, Width::B2) => 0,
+            (0x2000, Width::B4) => self.capacity() as u32,
+            (0x2004, Width::B4) => (self.capacity() >> 32) as u32,
             (off, w) => {
                 self.bus.unexpected.push(format!("read {off:#x} {w:?}"));
                 0
             }
         }
+    }
+
+    fn capacity(&self) -> u64 {
+        let backing = self.dev.disk.as_ref().map_or(0, |d| (d.len() / 512) as u64);
+        self.bus.claimed_capacity.unwrap_or(backing)
     }
 
     fn reg_write(&mut self, pa: u64, width: Width, value: u32) {
@@ -614,9 +680,10 @@ impl Machine {
                 b.status = if bad { value & !0x08 } else { value };
             }
             (0x16, Width::B2) => {
-                if value != 0 {
+                if value >= b.queues.max(1) {
                     b.unexpected.push(format!("queue select {value}"));
                 }
+                b.selected = value;
             }
             (0x18, Width::B2) => b.size = value,
             (0x1C, Width::B2) => b.enable = value,
@@ -626,8 +693,14 @@ impl Machine {
             }
             (0x3000, Width::B2) => {
                 b.notifies += 1;
-                let live = b.status & 0x04 != 0 && b.enable == 1 && value == 0;
-                if b.rings != [DESC, AVAIL, USED] || b.size != u32::from(SIZE) || !live {
+                let live = b.status & 0x04 != 0 && b.enable == 1 && value == b.selected;
+                // A console transmits only on port 0's transmit queue.
+                let wrong_queue = self.dev.console.is_some() && b.selected != 1;
+                if b.rings != [DESC, AVAIL, USED]
+                    || b.size != u32::from(SIZE)
+                    || !live
+                    || wrong_queue
+                {
                     b.unexpected
                         .push(format!("notify with {:x?} size {}", b.rings, b.size));
                 }
@@ -883,7 +956,12 @@ fn nuc19_entropy_probe_fails_closed() {
         ..FRAMES
     };
     let refusals: [(u16, ProbeFrames, usize, ProbeError); 4] = [
-        (0x1042, FRAMES, 32, ProbeError::NotEntropy),
+        (
+            0x1042,
+            FRAMES,
+            32,
+            ProbeError::WrongDevice(VirtioDeviceClass::Block),
+        ),
         (0x1044, FRAMES, 0, ProbeError::Request(0)),
         (0x1044, FRAMES, 4097, ProbeError::Request(4097)),
         (0x1044, unaligned, 32, ProbeError::Unaligned(DATA + 8)),
@@ -903,5 +981,206 @@ fn nuc19_entropy_probe_fails_closed() {
             (0, 0),
             "{want:?}: nothing touched"
         );
+    }
+}
+
+fn disk(sectors: usize) -> Vec<u8> {
+    (0..sectors * 512)
+        .map(|i| ((i / 512) as u8).wrapping_mul(31) ^ (i as u8))
+        .collect()
+}
+
+fn block(blk_fault: BlkFault) -> Machine {
+    let mut m = Machine::new(false, Fault::None);
+    m.dev.disk = Some(disk(8));
+    m.dev.blk_fault = blk_fault;
+    // The probe's buffer frame holds the readable header too.
+    m.dma.push((DATA, 4096, false));
+    m
+}
+
+fn read(
+    machine: Machine,
+    device: u16,
+    sector: u64,
+    out: &mut [u8; SECTOR],
+) -> (Result<u64, ProbeError>, Machine) {
+    let layout = parse(&rng_config(device, true), &rng_bars()).unwrap();
+    let hw = Rc::new(RefCell::new(machine));
+    let (mut regs, mut mem) = (Hw(hw.clone()), Hw(hw.clone()));
+    let got = read_sector(&layout, &mut regs, &mut mem, FRAMES, sector, out, 4);
+    drop((regs, mem));
+    (got, Rc::try_unwrap(hw).ok().unwrap().into_inner())
+}
+
+#[test]
+fn nuc19_block_probe_reads_a_sector() {
+    for device in [0x1042, 0x1001] {
+        let mut out = [0u8; SECTOR];
+        let (got, m) = read(block(BlkFault::None), device, 5, &mut out);
+        assert_eq!(got, Ok(8), "{device:#x}: capacity in sectors");
+        assert_eq!(
+            out.to_vec(),
+            disk(8)[5 * 512..6 * 512].to_vec(),
+            "{device:#x}"
+        );
+        assert_eq!(
+            m.dev.chains,
+            vec![vec![
+                (DATA + 1024, 16, 1, 1),
+                (DATA, 512, 3, 2),
+                (DATA + 1040, 1, 2, 0)
+            ]],
+            "{device:#x}: header readable, then data and status writable"
+        );
+        assert_eq!(m.dev.violations, Vec::<String>::new());
+        let b = &m.bus;
+        assert_eq!(
+            (b.notifies, b.resets, b.status),
+            (1, 2, 0),
+            "{device:#x}: reset after use"
+        );
+        assert_eq!(b.unexpected, Vec::<String>::new());
+    }
+}
+
+#[test]
+fn nuc19_block_probe_fails_closed() {
+    let cases = [
+        (
+            "past the end",
+            block(BlkFault::None),
+            8,
+            Err(ProbeError::Beyond {
+                sector: 8,
+                capacity: 8,
+            }),
+        ),
+        (
+            "I/O error",
+            block(BlkFault::IoErr),
+            2,
+            Err(ProbeError::BlockStatus(1)),
+        ),
+        (
+            "status never written",
+            block(BlkFault::SkipStatus),
+            2,
+            Err(ProbeError::BlockStatus(0xFF)),
+        ),
+    ];
+    for (name, machine, sector, want) in cases {
+        let mut out = [0xEEu8; SECTOR];
+        let (got, m) = read(machine, 0x1042, sector, &mut out);
+        assert_eq!(got, want, "{name}");
+        assert!(
+            out.iter().all(|&b| b == 0xEE),
+            "{name}: no data without OK status"
+        );
+        assert_eq!(
+            (m.bus.status, m.bus.enable),
+            (0, 0),
+            "{name}: reset before returning"
+        );
+    }
+    // A capacity past 2^32 sectors is read as both halves.
+    let big = (1u64 << 32) + 8;
+    let mut huge = block(BlkFault::None);
+    huge.bus.claimed_capacity = Some(big);
+    let mut out = [0u8; SECTOR];
+    assert_eq!(read(huge, 0x1042, 5, &mut out).0, Ok(big));
+    let mut huge = block(BlkFault::None);
+    huge.bus.claimed_capacity = Some(big);
+    assert_eq!(
+        read(huge, 0x1042, big, &mut out).0,
+        Err(ProbeError::Beyond {
+            sector: big,
+            capacity: big
+        })
+    );
+    // Past the end publishes nothing at all.
+    let mut out = [0u8; SECTOR];
+    let (_, m) = read(block(BlkFault::None), 0x1042, 9, &mut out);
+    assert_eq!((m.dev.chains.len(), m.bus.notifies), (0, 0));
+    // The wrong device type touches no register.
+    let (got, m) = read(block(BlkFault::None), 0x1044, 0, &mut out);
+    assert_eq!(
+        got,
+        Err(ProbeError::WrongDevice(VirtioDeviceClass::Entropy))
+    );
+    assert_eq!(m.bus.resets, 0);
+}
+
+fn console(fault: Fault, queues: u32) -> Machine {
+    let mut m = Machine::new(false, fault);
+    m.dev.console = Some(Vec::new());
+    m.bus.queues = queues;
+    // The probe's buffer frame is read by the device here.
+    m.dma.push((DATA, 4096, false));
+    m
+}
+
+fn write(machine: Machine, device: u16, bytes: &[u8]) -> (Result<(), ProbeError>, Machine) {
+    let layout = parse(&rng_config(device, true), &rng_bars()).unwrap();
+    let hw = Rc::new(RefCell::new(machine));
+    let (mut regs, mut mem) = (Hw(hw.clone()), Hw(hw.clone()));
+    let got = write_console(&layout, &mut regs, &mut mem, FRAMES, bytes, 4);
+    drop((regs, mem));
+    (got, Rc::try_unwrap(hw).ok().unwrap().into_inner())
+}
+
+#[test]
+fn nuc19_console_probe_writes_port0() {
+    for device in [0x1043, 0x1003] {
+        let (got, m) = write(console(Fault::None, 2), device, b"fos: ready\n");
+        assert_eq!(got, Ok(()), "{device:#x}");
+        assert_eq!(
+            m.dev.console.as_deref(),
+            Some(&b"fos: ready\n"[..]),
+            "{device:#x}"
+        );
+        assert_eq!(
+            m.dev.chains,
+            vec![vec![(DATA, 11, 0, 0)]],
+            "{device:#x}: one readable buffer"
+        );
+        let b = &m.bus;
+        assert_eq!(
+            (b.selected, b.notifies, b.resets, b.status),
+            (1, 1, 2, 0),
+            "{device:#x}: transmit queue, then reset"
+        );
+        assert_eq!(b.unexpected, Vec::<String>::new(), "{device:#x}");
+        assert_eq!(m.dev.violations, Vec::<String>::new());
+    }
+    // A device that claims to have written into a transmit buffer is refused,
+    // and a function without a transmit queue fails start.
+    let (got, m) = write(console(Fault::Overlong, 2), 0x1043, b"x");
+    assert_eq!(
+        got,
+        Err(ProbeError::Ring(RingIoError::Guard(
+            GuardError::UsedOverlong
+        )))
+    );
+    assert_eq!(m.bus.status, 0);
+    let (got, m) = write(console(Fault::None, 1), 0x1043, b"x");
+    assert_eq!(
+        got,
+        Err(ProbeError::Transport(PciError::QueueUnavailable(1)))
+    );
+    assert_eq!((m.bus.status, m.bus.notifies), (0, 0));
+    // Refusals before start touch no register.
+    for (device, len, want) in [
+        (0x1043, 0, ProbeError::Request(0)),
+        (0x1043, 4097, ProbeError::Request(4097)),
+        (
+            0x1044,
+            1,
+            ProbeError::WrongDevice(VirtioDeviceClass::Entropy),
+        ),
+    ] {
+        let (got, m) = write(console(Fault::None, 2), device, &vec![b'x'; len]);
+        assert_eq!(got, Err(want));
+        assert_eq!(m.bus.resets, 0, "{want:?}");
     }
 }

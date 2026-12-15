@@ -46,7 +46,8 @@ pub struct PlatformResources {
     pub gic_msi_frame_base: u64,
     pub timer_ppi: u32,
     pub psci_hvc: bool,
-    pub has_mcfg: bool,
+    /// Validated firmware descriptions only. Mapping a window requires a device grant.
+    pub ecam: [Option<fos_frame_pci::Ecam>; fos_frame_pci::MAX_ECAM],
 }
 
 impl PlatformResources {
@@ -288,7 +289,7 @@ pub fn validate_acpi_sdt(table: &[u8]) -> Result<([u8; 4], usize), DiscoveryErro
     Ok(([table[0], table[1], table[2], table[3]], len))
 }
 
-/// Apply one validated ACPI table (`SPCR`, `APIC`/MADT, `GTDT`, `FACP`/FADT) to `out`.
+/// Apply one validated ACPI table (`SPCR`, `APIC`/MADT, `GTDT`, `FACP`/FADT, `MCFG`) to `out`.
 pub fn apply_acpi_table(table: &[u8], out: &mut PlatformResources) -> Result<(), DiscoveryError> {
     let (tag, len) = validate_acpi_sdt(table)?;
     let t = &table[..len];
@@ -400,7 +401,26 @@ pub fn apply_acpi_table(table: &[u8], out: &mut PlatformResources) -> Result<(),
             }
         }
         b"MCFG" => {
-            out.has_mcfg = true;
+            let (windows, count) =
+                fos_frame_pci::parse_mcfg(t).map_err(|_| DiscoveryError::UnsupportedStructure)?;
+            if count == 0 || out.ecam[0].is_some() {
+                return Err(DiscoveryError::UnsupportedStructure);
+            }
+            // parse_mcfg translates the bus-zero bases and checks the span ends.
+            // Both physical pages and (segment, bus) pairs need unique owners.
+            for (i, window) in windows.iter().flatten().enumerate() {
+                for prior in windows[..i].iter().flatten() {
+                    let same_bus = window.segment == prior.segment
+                        && window.start_bus <= prior.end_bus
+                        && prior.start_bus <= window.end_bus;
+                    let alias = window.base < prior.base + prior.span()
+                        && prior.base < window.base + window.span();
+                    if same_bus || alias {
+                        return Err(DiscoveryError::UnsupportedStructure);
+                    }
+                }
+            }
+            out.ecam = windows;
         }
         _ => {}
     }

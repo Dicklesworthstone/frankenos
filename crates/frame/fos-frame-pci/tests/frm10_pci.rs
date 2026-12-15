@@ -304,6 +304,58 @@ fn frm10_mcfg_names_ecam_windows() {
 }
 
 #[test]
+fn frm10_partial_bus_ranges_start_at_their_first_bus() {
+    // MCFG names bus 0's address; buses 0x10..=0x1F start 16 MiB later.
+    let (windows, n) = parse_mcfg(&mcfg(&[(0x40_0000_0000, 1, 0x10, 0x1F)])).unwrap();
+    let want = Ecam {
+        base: 0x40_0100_0000,
+        segment: 1,
+        start_bus: 0x10,
+        end_bus: 0x1F,
+    };
+    assert_eq!((n, windows[0]), (1, Some(want)));
+    let first = Function {
+        bus: 0x10,
+        device: 0,
+        function: 0,
+    };
+    let last = Function {
+        bus: 0x1F,
+        device: 31,
+        function: 7,
+    };
+    // Every address is the one bus 0's base implies, and none leaves the window.
+    assert_eq!(want.address(first, 0), Some(0x40_0000_0000 + (0x10 << 20)));
+    assert_eq!(
+        want.address(last, 0xFFC),
+        Some(0x40_0000_0000 + (0x1F << 20) + (31 << 15) + (7 << 12) + 0xFFC)
+    );
+    assert_eq!(want.base + want.span(), 0x40_0000_0000 + (0x20 << 20));
+    // A zero raw base is fine when the range starts past bus 0.
+    let (low, _) = parse_mcfg(&mcfg(&[(0, 0, 0x80, 0x80)])).unwrap();
+    assert_eq!(low[0].map(|e| e.base), Some(0x80 << 20));
+    // The offset itself, or the end past it, may overflow: both are refused
+    // with the table's raw value, including an offset that would wrap to a
+    // plausible low window.
+    let top = 0xFFFF_FFFF_FFF0_0000;
+    for (raw, start, end) in [
+        (top, 1, 1),
+        (top, 2, 2),
+        (top - (0x10 << 20), 0x10, 0x10),
+        (top - (0xF << 20), 0x10, 0x10),
+    ] {
+        assert_eq!(
+            parse_mcfg(&mcfg(&[(raw, 0, start, end)])).err(),
+            Some(PciError::EcamBase(raw)),
+            "{raw:#x} buses {start}..={end}"
+        );
+    }
+    // The last window that ends below 2^64 still parses.
+    let (fit, _) = parse_mcfg(&mcfg(&[(top - (0x11 << 20), 0, 0x10, 0x10)])).unwrap();
+    assert_eq!(fit[0].map(|e| e.base), Some(top - (1 << 20)));
+}
+
+#[test]
 fn frm10_enumeration_follows_multifunction_rules() {
     let mut bus = q35();
     let ecam = Ecam {

@@ -45,6 +45,9 @@ pub enum PciError {
 /// One ECAM window from the MCFG table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ecam {
+    /// Address of `start_bus`'s first configuration page. MCFG names bus
+    /// 0's address even when the range starts later; `parse_mcfg` adds the
+    /// offset.
     pub base: u64,
     pub segment: u16,
     pub start_bus: u8,
@@ -102,7 +105,7 @@ pub fn parse_mcfg(table: &[u8]) -> Result<([Option<Ecam>; MAX_ECAM], usize), Pci
     let mut out = [None; MAX_ECAM];
     for (i, slot) in out.iter_mut().enumerate().take(count) {
         let at = MCFG_HEADER + i * MCFG_ENTRY;
-        let base = le::<8>(body, at)
+        let raw = le::<8>(body, at)
             .map(u64::from_le_bytes)
             .ok_or(PciError::Length)?;
         let segment = le::<2>(body, at + 8)
@@ -116,15 +119,20 @@ pub fn parse_mcfg(table: &[u8]) -> Result<([Option<Ecam>; MAX_ECAM], usize), Pci
                 end: end_bus,
             });
         }
-        // The window must be 1 MiB aligned and must not wrap.
+        // MCFG gives bus 0's address. The mapped window starts `start_bus`
+        // MiB later, must be 1 MiB aligned, nonzero, and must not wrap.
+        let base = raw
+            .checked_add(u64::from(start_bus) << 20)
+            .filter(|b| *b != 0 && raw.is_multiple_of(1 << 20))
+            .ok_or(PciError::EcamBase(raw))?;
         let ecam = Ecam {
             base,
             segment,
             start_bus,
             end_bus,
         };
-        if base == 0 || !base.is_multiple_of(1 << 20) || base.checked_add(ecam.span()).is_none() {
-            return Err(PciError::EcamBase(base));
+        if base.checked_add(ecam.span()).is_none() {
+            return Err(PciError::EcamBase(raw));
         }
         *slot = Some(ecam);
     }

@@ -338,6 +338,9 @@ ISOLATED = {
                 "nuc19_ring_io_refusals_write_nothing",
                 "nuc19_entropy_probe_end_to_end",
                 "nuc19_entropy_probe_fails_closed",
+                "nuc19_block_probe_reads_a_sector",
+                "nuc19_block_probe_fails_closed",
+                "nuc19_console_probe_writes_port0",
             ],
         },
     ),
@@ -456,6 +459,7 @@ ISOLATED = {
         },
         cases={"frm10_pci": [
             "frm10_mcfg_names_ecam_windows",
+            "frm10_partial_bus_ranges_start_at_their_first_bus",
             "frm10_enumeration_follows_multifunction_rules",
             "frm10_bar_sizing_restores_every_register",
             "frm10_hostile_bars_are_refused_and_restored",

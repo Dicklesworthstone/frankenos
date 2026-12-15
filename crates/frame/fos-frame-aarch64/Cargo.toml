@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 fos-frame-api = { path = "../fos-frame-api" }
 fos-frame-mm = { path = "../fos-frame-mm" }
+fos-frame-pci = { path = "../fos-frame-pci" }
 
 [lints.rust]
 unsafe_code = "deny"

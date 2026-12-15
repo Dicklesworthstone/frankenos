@@ -8,7 +8,7 @@
 //! before the release store of `avail.idx`, and the used element is read only
 //! after the acquire load of `used.idx`.
 
-use crate::virtio_pci::{Layout, PciError, Regs, Rings, Width};
+use crate::virtio_pci::{Layout, PciError, Regs, Rings, Started, Width};
 use crate::virtqueue_guard::{
     DmaDirection, GuardDescRequest, GuardError, MAX_CHAIN_LEN, RingDesc, VirtioDeviceClass,
     VirtqueueGuard,
@@ -177,7 +177,7 @@ pub fn reap(
     }))
 }
 
-/// Queue size for the entropy probe.
+/// Queue size for the Nucleus probes.
 pub const PROBE_QUEUE_SIZE: u16 = 8;
 
 /// Zeroed, page-aligned frames the caller owns: the three rings and one
@@ -193,13 +193,21 @@ pub struct ProbeFrames {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProbeError {
-    NotEntropy,
+    /// The function is not the device type the probe drives.
+    WrongDevice(VirtioDeviceClass),
     /// The request must be 1 to 4096 bytes.
     Request(usize),
     Unaligned(u64),
     Transport(PciError),
     Ring(RingIoError),
     Timeout,
+    /// The sector lies at or past the disk's capacity.
+    Beyond {
+        sector: u64,
+        capacity: u64,
+    },
+    /// The block device completed with this status byte instead of OK.
+    BlockStatus(u8),
     /// Reset was not confirmed: the device may still write the frames, so
     /// they must never be reused.
     FramesPoisoned,
@@ -223,11 +231,115 @@ impl From<GuardError> for ProbeError {
     }
 }
 
+/// One started function with one queue running under the guard.
+struct Session {
+    started: Started,
+    guard: VirtqueueGuard,
+    queue: u16,
+    notify: u64,
+    budget: AllocBudget,
+}
+
+/// Handle of the caller's buffer frame in every session.
+const BUFFER: u64 = 4;
+
+impl Session {
+    /// Start, take the guard in guarded split mode (no IOMMU on this path,
+    /// so descriptors carry physical addresses), register the frames, and set
+    /// up and enable `queue`. Every other queue stays disabled.
+    fn open(
+        layout: &Layout,
+        regs: &mut impl Regs,
+        mem: &mut impl RingMemory,
+        frames: ProbeFrames,
+        queue: u16,
+    ) -> Result<Self, ProbeError> {
+        let mut started = layout.start(regs, u64::MAX)?;
+        let mut guard = started.guard(false, 1)?;
+        let mut budget = AllocBudget::unlimited();
+        let rw = Rights::READ.union(Rights::WRITE);
+        let regions = [frames.desc, frames.avail, frames.used, frames.buffer];
+        for (handle, pa) in (1u64..).zip(regions) {
+            guard.register_buffer(handle, pa / PAGE, PAGE, rw, false, false, &mut budget)?;
+        }
+        guard.create_guarded_queue(queue, PROBE_QUEUE_SIZE, 1, 2, 3, &mut budget)?;
+        init_rings(&guard, mem, queue)?;
+        let rings = Rings {
+            desc: frames.desc,
+            driver: frames.avail,
+            device: frames.used,
+        };
+        let notify = started.setup_queue(regs, queue, PROBE_QUEUE_SIZE, rings)?;
+        started.driver_ok(regs)?;
+        Ok(Self {
+            started,
+            guard,
+            queue,
+            notify,
+            budget,
+        })
+    }
+
+    /// Publish one chain over the buffer frame, notify, and poll a bounded
+    /// number of times for its completion.
+    fn exchange(
+        &mut self,
+        regs: &mut impl Regs,
+        mem: &mut impl RingMemory,
+        chain: &[GuardDescRequest],
+        polls: u32,
+    ) -> Result<Reaped, ProbeError> {
+        publish(&mut self.guard, mem, self.queue, chain, &mut self.budget)?;
+        regs.write(self.notify, Width::B2, u32::from(self.queue));
+        for _ in 0..polls {
+            if let Some(done) = reap(&mut self.guard, mem, self.queue, &mut self.budget)? {
+                return Ok(done);
+            }
+        }
+        Err(ProbeError::Timeout)
+    }
+}
+
+/// Check the device type and frames, run `body` on an open session, and
+/// always reset before returning: the device must stop touching the frames.
+fn with_session<T, R: Regs, M: RingMemory>(
+    layout: &Layout,
+    (class, queue): (VirtioDeviceClass, u16),
+    regs: &mut R,
+    mem: &mut M,
+    frames: ProbeFrames,
+    body: impl FnOnce(&mut Session, &mut R, &mut M) -> Result<T, ProbeError>,
+) -> Result<T, ProbeError> {
+    if layout.class != class {
+        return Err(ProbeError::WrongDevice(layout.class));
+    }
+    for pa in [frames.desc, frames.avail, frames.used, frames.buffer] {
+        if !pa.is_multiple_of(PAGE) {
+            return Err(ProbeError::Unaligned(pa));
+        }
+    }
+    let outcome =
+        Session::open(layout, regs, mem, frames, queue).and_then(|mut s| body(&mut s, regs, mem));
+    match layout.reset(regs) {
+        Ok(()) => outcome,
+        Err(_) => Err(ProbeError::FramesPoisoned),
+    }
+}
+
+fn device_write(offset: u64, len: u64) -> GuardDescRequest {
+    GuardDescRequest {
+        buf_handle: BUFFER,
+        offset,
+        len,
+        direction: DmaDirection::DeviceWrite,
+    }
+}
+
 /// Harvest up to `out.len()` bytes from a virtio entropy device through the
-/// guard: start, one queue, one device-writable buffer, a bounded number of
-/// polls, and always a reset before returning. Returns the bytes written.
-/// They are uncredited: a caller may mix them into a pool but never count
-/// them as entropy (plan §11.4).
+/// guard: one device-writable request, a bounded number of polls, and always
+/// a reset before returning. Returns the bytes written. They are uncredited:
+/// a caller may mix them into a pool but never count them as entropy (plan
+/// §11.4).
 pub fn harvest_entropy(
     layout: &Layout,
     regs: &mut impl Regs,
@@ -236,65 +348,116 @@ pub fn harvest_entropy(
     out: &mut [u8],
     polls: u32,
 ) -> Result<usize, ProbeError> {
-    if layout.class != VirtioDeviceClass::Entropy {
-        return Err(ProbeError::NotEntropy);
-    }
     if out.is_empty() || out.len() as u64 > PAGE {
         return Err(ProbeError::Request(out.len()));
     }
-    for pa in [frames.desc, frames.avail, frames.used, frames.buffer] {
-        if !pa.is_multiple_of(PAGE) {
-            return Err(ProbeError::Unaligned(pa));
-        }
-    }
-    let harvested = harvest_once(layout, regs, mem, frames, out, polls);
-    // Whatever happened, the device must stop touching the frames.
-    match layout.reset(regs) {
-        Ok(()) => harvested,
-        Err(_) => Err(ProbeError::FramesPoisoned),
-    }
+    let device = (VirtioDeviceClass::Entropy, 0);
+    with_session(layout, device, regs, mem, frames, |s, regs, mem| {
+        let done = s.exchange(regs, mem, &[device_write(0, out.len() as u64)], polls)?;
+        let n = done.written as usize;
+        let filled = out.get_mut(..n).ok_or(ProbeError::Request(n))?;
+        mem.read(frames.buffer, filled);
+        Ok(n)
+    })
 }
 
-fn harvest_once(
+/// Bytes in a virtio-blk sector, the unit of `sector` and `capacity`.
+pub const SECTOR: usize = 512;
+/// Within the buffer frame: the data, then the request header, then the
+/// status byte the device writes.
+const HEADER_AT: u64 = 1024;
+const STATUS_AT: u64 = HEADER_AT + 16;
+const BLK_T_IN: u32 = 0;
+const BLK_S_OK: u8 = 0;
+/// Written before submission, so a device that skips the status write is
+/// never read as success.
+const STATUS_UNSET: u8 = 0xFF;
+
+/// Read one sector of a virtio-blk disk through the guard: header readable,
+/// data and status writable, a bounded number of polls, and always a reset
+/// before returning. Returns the capacity in sectors. The data counts only
+/// when the device wrote the OK status.
+pub fn read_sector(
     layout: &Layout,
     regs: &mut impl Regs,
     mem: &mut impl RingMemory,
     frames: ProbeFrames,
-    out: &mut [u8],
+    sector: u64,
+    out: &mut [u8; SECTOR],
     polls: u32,
-) -> Result<usize, ProbeError> {
-    let mut started = layout.start(regs, u64::MAX)?;
-    let mut guard = started.guard(false, 1)?;
-    let mut budget = AllocBudget::unlimited();
-    let rw = Rights::READ.union(Rights::WRITE);
-    let regions = [frames.desc, frames.avail, frames.used, frames.buffer];
-    for (handle, pa) in (1u64..).zip(regions) {
-        guard.register_buffer(handle, pa / PAGE, PAGE, rw, false, false, &mut budget)?;
-    }
-    guard.create_guarded_queue(0, PROBE_QUEUE_SIZE, 1, 2, 3, &mut budget)?;
-    init_rings(&guard, mem, 0)?;
-    let rings = Rings {
-        desc: frames.desc,
-        driver: frames.avail,
-        device: frames.used,
-    };
-    let notify = started.setup_queue(regs, 0, PROBE_QUEUE_SIZE, rings)?;
-    started.driver_ok(regs)?;
-    let request = GuardDescRequest {
-        buf_handle: 4,
-        offset: 0,
-        len: out.len() as u64,
-        direction: DmaDirection::DeviceWrite,
-    };
-    publish(&mut guard, mem, 0, &[request], &mut budget)?;
-    regs.write(notify, Width::B2, 0);
-    for _ in 0..polls {
-        if let Some(done) = reap(&mut guard, mem, 0, &mut budget)? {
-            let n = done.written as usize;
-            let filled = out.get_mut(..n).ok_or(ProbeError::Request(n))?;
-            mem.read(frames.buffer, filled);
-            return Ok(n);
+) -> Result<u64, ProbeError> {
+    let device = (VirtioDeviceClass::Block, 0);
+    with_session(layout, device, regs, mem, frames, |s, regs, mem| {
+        let mut halves = [0u32; 2];
+        s.started
+            .read_config(regs, &[(0, Width::B4), (4, Width::B4)], &mut halves)?;
+        let [low, high] = halves;
+        let capacity = u64::from(low) | (u64::from(high) << 32);
+        if sector >= capacity {
+            return Err(ProbeError::Beyond { sector, capacity });
         }
+        let mut header = [0u8; 16];
+        for (dst, src) in header.iter_mut().zip(
+            BLK_T_IN
+                .to_le_bytes()
+                .into_iter()
+                .chain([0; 4])
+                .chain(sector.to_le_bytes()),
+        ) {
+            *dst = src;
+        }
+        mem.write(frames.buffer + HEADER_AT, &header);
+        mem.write(frames.buffer + STATUS_AT, &[STATUS_UNSET]);
+        let chain = [
+            GuardDescRequest {
+                buf_handle: BUFFER,
+                offset: HEADER_AT,
+                len: 16,
+                direction: DmaDirection::DeviceRead,
+            },
+            device_write(0, SECTOR as u64),
+            device_write(STATUS_AT, 1),
+        ];
+        s.exchange(regs, mem, &chain, polls)?;
+        let mut status = [STATUS_UNSET];
+        mem.read(frames.buffer + STATUS_AT, &mut status);
+        let [status] = status;
+        if status != BLK_S_OK {
+            return Err(ProbeError::BlockStatus(status));
+        }
+        mem.read(frames.buffer, out);
+        Ok(capacity)
+    })
+}
+
+/// Port 0's transmit queue on a virtio console (virtio 1.2 §5.3.2).
+const CONSOLE_TRANSMIT: u16 = 1;
+
+/// Write `bytes` (1 to 4096) to port 0 of a virtio console through the guard:
+/// one device-readable buffer on the transmit queue, a bounded number of
+/// polls, and always a reset before returning. The device must write nothing
+/// back; the guard refuses any claimed length as overlong.
+pub fn write_console(
+    layout: &Layout,
+    regs: &mut impl Regs,
+    mem: &mut impl RingMemory,
+    frames: ProbeFrames,
+    bytes: &[u8],
+    polls: u32,
+) -> Result<(), ProbeError> {
+    if bytes.is_empty() || bytes.len() as u64 > PAGE {
+        return Err(ProbeError::Request(bytes.len()));
     }
-    Err(ProbeError::Timeout)
+    let device = (VirtioDeviceClass::Console, CONSOLE_TRANSMIT);
+    with_session(layout, device, regs, mem, frames, |s, regs, mem| {
+        mem.write(frames.buffer, bytes);
+        let request = GuardDescRequest {
+            buf_handle: BUFFER,
+            offset: 0,
+            len: bytes.len() as u64,
+            direction: DmaDirection::DeviceRead,
+        };
+        s.exchange(regs, mem, &[request], polls)?;
+        Ok(())
+    })
 }

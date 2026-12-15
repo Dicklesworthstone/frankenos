@@ -802,7 +802,7 @@ mod uefi_entry {
                         a.gic_msi_frame_base,
                         a.timer_ppi,
                         u8::from(a.psci_hvc),
-                        u8::from(a.has_mcfg),
+                        u8::from(a.ecam[0].is_some()),
                     );
                     record_line(al.as_str());
                 }

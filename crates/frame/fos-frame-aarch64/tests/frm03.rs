@@ -289,9 +289,83 @@ fn fos_typ_acpi_and_dtb_discovery_agree_on_qemu_virt_essentials() {
     let mut mcfg = vec![0u8; 60];
     mcfg[0..4].copy_from_slice(b"MCFG");
     mcfg[4..8].copy_from_slice(&60u32.to_le_bytes());
+    let ecam_base = 0x40_1000_0000u64;
+    mcfg[44..52].copy_from_slice(&ecam_base.to_le_bytes());
+    mcfg[55] = 255;
     finalize_acpi_checksum(&mut mcfg);
     apply_acpi_table(&mcfg, &mut acpi_res).unwrap();
-    assert!(acpi_res.has_mcfg);
+    assert_eq!(
+        acpi_res.ecam[0],
+        Some(fos_frame_pci::Ecam {
+            base: ecam_base,
+            segment: 0,
+            start_bus: 0,
+            end_bus: 255,
+        })
+    );
+    assert!(acpi_res.ecam[1..].iter().all(Option::is_none));
+    let unchanged = acpi_res;
+    assert_eq!(
+        apply_acpi_table(&mcfg, &mut acpi_res),
+        Err(DiscoveryError::UnsupportedStructure)
+    );
+    assert_eq!(acpi_res, unchanged);
+    // The firmware base names bus zero even if this segment only exposes
+    // buses 16 through 31. Check both ends against physical addresses.
+    let mut partial = mcfg.clone();
+    partial[54..56].copy_from_slice(&[16, 31]);
+    finalize_acpi_checksum(&mut partial);
+    let mut ranges = PlatformResources::default();
+    apply_acpi_table(&partial, &mut ranges).unwrap();
+    let window = ranges.ecam[0].unwrap();
+    for (bus, device, function, offset, address) in [
+        (16, 0, 0, 0, 0x40_1100_0000),
+        (31, 31, 7, 0xffc, 0x40_11ff_fffc),
+    ] {
+        let at = fos_frame_pci::Function {
+            bus,
+            device,
+            function,
+        };
+        assert_eq!(window.address(at, offset), Some(address));
+    }
+    // The length alone fits but adding the starting bus would wrap.
+    partial[44..52].copy_from_slice(&0xffff_ffff_fe00_0000_u64.to_le_bytes());
+    finalize_acpi_checksum(&mut partial);
+    assert_eq!(
+        apply_acpi_table(&partial, &mut PlatformResources::default()),
+        Err(DiscoveryError::UnsupportedStructure)
+    );
+    // Valid checksums cannot rescue missing, malformed or ambiguous allocations.
+    for len in [44, 59, 60, 76] {
+        let mut bad = mcfg.clone();
+        bad.resize(len, 0);
+        bad[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+        if len == 60 {
+            bad[44..52].fill(0);
+        } else if len == 76 {
+            bad[60..68].copy_from_slice(&(ecam_base + (1 << 28)).to_le_bytes());
+        }
+        finalize_acpi_checksum(&mut bad);
+        let mut resources = PlatformResources::default();
+        assert_eq!(
+            apply_acpi_table(&bad, &mut resources),
+            Err(DiscoveryError::UnsupportedStructure)
+        );
+        assert_eq!(resources, PlatformResources::default());
+        if len == 76 {
+            bad[68] = 1; // adjacent window in a different segment is legal
+            finalize_acpi_checksum(&mut bad);
+            apply_acpi_table(&bad, &mut resources).unwrap();
+            assert_eq!(resources.ecam[1].unwrap().segment, 1);
+            bad[60..68].copy_from_slice(&(ecam_base + (255 << 20)).to_le_bytes());
+            finalize_acpi_checksum(&mut bad);
+            assert_eq!(
+                apply_acpi_table(&bad, &mut PlatformResources::default()),
+                Err(DiscoveryError::UnsupportedStructure)
+            );
+        }
+    }
 
     let mut gtdt = vec![0u8; 96];
     gtdt[0..4].copy_from_slice(b"GTDT");
@@ -353,11 +427,11 @@ fn fos_typ_acpi_and_dtb_discovery_agree_on_qemu_virt_essentials() {
             Err(DiscoveryError::InvalidTableRange)
         );
     }
-    for foreign in [0, 0x7000, u64::MAX, 0x2000] {
+    for foreign in [0, 0x7000, u64::MAX, 0x2000, 0x3000] {
         let mut bad = xsdt;
         bad[60..68].copy_from_slice(&foreign.to_le_bytes());
         finalize_acpi_checksum(&mut bad);
-        let reason = if foreign == 0x2000 {
+        let reason = if matches!(foreign, 0x2000 | 0x3000) {
             DiscoveryError::UnsupportedStructure
         } else {
             DiscoveryError::InvalidTableRange
