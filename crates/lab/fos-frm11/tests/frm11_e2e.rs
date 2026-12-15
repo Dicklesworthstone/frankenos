@@ -94,4 +94,25 @@ fn frm11_e2e_harness_passes_controls() {
         miri_out.contains("\"status\": \"did-not-run\"") && miri_out.contains("\"live_miri\""),
         "FRM.11 miri did-not-run control missing expected fields:\n{miri_out}"
     );
+
+    // 4. `fos-d38ur` (FRM.11 G1 readiness): scripted independent fixture run (10/10 cases).
+    let g1 = Command::new("python3")
+        .args(["-IB", "scripts/test_frm11_g1_e2e.py", "--bin"])
+        .arg(bin)
+        .current_dir(&root)
+        .output()
+        .expect("launch FRM.11 G1 readiness harness");
+    let g1_out = String::from_utf8_lossy(&g1.stdout);
+    let g1_err = String::from_utf8_lossy(&g1.stderr);
+    assert!(
+        g1.status.success(),
+        "FRM.11 G1 readiness harness failed (exit {:?}):\nstdout:\n{g1_out}\nstderr:\n{g1_err}",
+        g1.status.code()
+    );
+    assert!(
+        g1_out.contains("\"cases_total\": 10")
+            && g1_out.contains("\"cases_passed\": 10")
+            && g1_out.contains("\"cases_failed\": 0"),
+        "FRM.11 G1 readiness summary mismatch:\n{g1_out}"
+    );
 }

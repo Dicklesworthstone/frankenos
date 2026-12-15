@@ -2,8 +2,9 @@
 #![forbid(unsafe_code)]
 
 use fos_frm11::{
-    MIRI_SURFACE_TABLE, exercise_release_acquire_publication, expected_g0_kani_pin,
-    run_bounded_exhaustive_check, run_simd_selftest, verify_kani_pin,
+    MIRI_EXCLUDED_INSTRUCTIONS, MIRI_SURFACE_TABLE, exercise_release_acquire_publication,
+    expected_g0_kani_pin, run_bounded_exhaustive_check, run_g1_allocator_translation_harness,
+    run_g1_ring_generation_harness, run_simd_selftest, verify_kani_pin,
 };
 use std::env;
 use std::process::ExitCode;
@@ -273,6 +274,121 @@ fn cmd_simd_selftest(args: &[String]) -> ExitCode {
     }
 }
 
+fn cmd_g1_ring_harness(args: &[String]) -> ExitCode {
+    let mut inject_race = false;
+    let mut weaken = false;
+    for arg in args {
+        match arg.as_str() {
+            "--inject-gen-race" => inject_race = true,
+            "--weaken-guard" => weaken = true,
+            other => {
+                println!(
+                    "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":{}}}",
+                    jesc(&format!("unknown arg `{other}`"))
+                );
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let rep = run_g1_ring_generation_harness(inject_race, weaken);
+    let ce = match &rep.counterexample {
+        Some(c) => jesc(c),
+        None => "null".to_string(),
+    };
+    println!(
+        "{{\"status\":{},\"evidence_class\":\"FixtureReadiness\",\"qualifies_frm11_integration\":false,\"code\":{},\"slots_checked\":{},\"generation_race_injected\":{},\"guard_weakened\":{},\"reuse_caught\":{},\"miri_excluded_count\":{},\"counterexample\":{}}}",
+        jesc(rep.status),
+        jesc(rep.code),
+        rep.slots_checked,
+        rep.generation_race_injected,
+        rep.guard_weakened,
+        rep.reuse_caught,
+        rep.miri_excluded_count,
+        ce,
+    );
+    if rep.status == "passed" {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+fn cmd_g1_alloc_translate(args: &[String]) -> ExitCode {
+    let mut inject_stale = false;
+    for arg in args {
+        match arg.as_str() {
+            "--inject-stale-reuse" => inject_stale = true,
+            other => {
+                println!(
+                    "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":{}}}",
+                    jesc(&format!("unknown arg `{other}`"))
+                );
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let rep = run_g1_allocator_translation_harness(inject_stale);
+    let ce = match &rep.counterexample {
+        Some(c) => jesc(c),
+        None => "null".to_string(),
+    };
+    println!(
+        "{{\"status\":{},\"evidence_class\":\"FixtureReadiness\",\"qualifies_frm11_integration\":false,\"code\":{},\"frames_checked\":{},\"stale_reuse_injected\":{},\"counterexample\":{}}}",
+        jesc(rep.status),
+        jesc(rep.code),
+        rep.frames_checked,
+        rep.stale_reuse_injected,
+        ce,
+    );
+    if rep.status == "passed" {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+fn cmd_g1_miri_exclusions(args: &[String]) -> ExitCode {
+    let isa_filter = if args.is_empty() {
+        None
+    } else if args.len() == 2 && args[0] == "--isa" {
+        match args[1].as_str() {
+            "x86_64" | "aarch64" => Some(args[1].as_str()),
+            other => {
+                println!(
+                    "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":{}}}",
+                    jesc(&format!("unsupported --isa `{other}`"))
+                );
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        println!(
+            "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":\"usage: g1-miri-exclusions [--isa x86_64|aarch64]\"}}"
+        );
+        return ExitCode::from(2);
+    };
+    let rows: Vec<String> = MIRI_EXCLUDED_INSTRUCTIONS
+        .iter()
+        .filter(|r| isa_filter.is_none_or(|isa| r.isa == isa))
+        .map(|r| {
+            format!(
+                "{{\"isa\":{},\"instruction\":{},\"category\":{},\"exclusion_reason\":{},\"alternate_checker\":{}}}",
+                jesc(r.isa),
+                jesc(r.instruction),
+                jesc(r.category),
+                jesc(r.exclusion_reason),
+                jesc(r.alternate_checker),
+            )
+        })
+        .collect();
+    println!(
+        "{{\"status\":\"passed\",\"evidence_class\":\"FixtureReadiness\",\"qualifies_frm11_integration\":false,\"classification\":\"unsupported_instruction\",\"excluded_count\":{},\"rows\":[{}]}}",
+        rows.len(),
+        rows.join(",")
+    );
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some((cmd, rest)) = args.split_first() else {
@@ -284,6 +400,9 @@ fn main() -> ExitCode {
         "bounded-check" => cmd_bounded_check(rest),
         "kani-pin-check" => cmd_kani_pin_check(rest),
         "simd-selftest" => cmd_simd_selftest(rest),
+        "g1-ring-harness" => cmd_g1_ring_harness(rest),
+        "g1-alloc-translate" => cmd_g1_alloc_translate(rest),
+        "g1-miri-exclusions" => cmd_g1_miri_exclusions(rest),
         other => {
             println!(
                 "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":{}}}",

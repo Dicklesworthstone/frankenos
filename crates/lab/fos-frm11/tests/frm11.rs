@@ -63,6 +63,42 @@ fn fos_tdm_bounded_models_pass_clean_and_catch_weakened_guard_plus_pin_checks() 
     assert_eq!(page_table_index(0x0000_0000_0020_1000, 4096, 0), Ok(1));
     assert_eq!(page_table_index(0x0000_0000_0020_1000, 4096, 1), Ok(1));
     assert!(BoundedRing::new(3).is_err());
+
+    // 5. `fos-d38ur` (FRM.11 G1 readiness): ring generation change between validation and commit
+    //    is caught by the sound guard, exposed by the weakened-guard negative control, allocator+
+    //    translation retirement catches stale reuse, and Miri-excluded instructions are listed per ISA!
+    let clean_ring = fos_frm11::run_g1_ring_generation_harness(false, false);
+    assert_eq!(clean_ring.status, "passed");
+    assert_eq!(clean_ring.slots_checked, 4);
+
+    let race_caught = fos_frm11::run_g1_ring_generation_harness(true, false);
+    assert_eq!(race_caught.status, "passed");
+    assert!(race_caught.reuse_caught);
+    assert_eq!(race_caught.code, "STALE_RING_GENERATION_CAUGHT");
+
+    let race_bug = fos_frm11::run_g1_ring_generation_harness(true, true);
+    assert_eq!(race_bug.status, "failed");
+    assert!(!race_bug.reuse_caught);
+    assert_eq!(race_bug.code, "RingGenerationReuseBug");
+    assert!(race_bug.counterexample.is_some());
+
+    assert_eq!(
+        fos_frm11::run_g1_allocator_translation_harness(false).status,
+        "passed"
+    );
+    let stale_tr = fos_frm11::run_g1_allocator_translation_harness(true);
+    assert_eq!(stale_tr.status, "failed");
+    assert_eq!(stale_tr.code, "StaleTranslationFrameReuse");
+
+    let x86_excl = fos_frm11::MIRI_EXCLUDED_INSTRUCTIONS
+        .iter()
+        .filter(|r| r.isa == "x86_64")
+        .count();
+    let arm_excl = fos_frm11::MIRI_EXCLUDED_INSTRUCTIONS
+        .iter()
+        .filter(|r| r.isa == "aarch64")
+        .count();
+    assert!(x86_excl >= 3 && arm_excl >= 3);
 }
 
 #[test]

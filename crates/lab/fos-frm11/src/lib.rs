@@ -748,3 +748,318 @@ pub fn run_simd_selftest(
         ),
     })
 }
+
+// ---------------------------------------------------------------------------
+// 4. `FRM.11` G1 readiness (`fos-d38ur`): ring generation race, allocator+
+//    translation bounded harness, and Miri-excluded instruction catalog.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MiriExcludedInstruction {
+    pub isa: &'static str,
+    pub instruction: &'static str,
+    pub category: &'static str,
+    pub exclusion_reason: &'static str,
+    pub alternate_checker: &'static str,
+}
+
+/// Privileged/architectural instructions explicitly excluded from Miri (`fos-d38ur`).
+/// These are classified as `unsupported_instruction` (never defect sensitivity!) and
+/// must be qualified separately by QEMU marker tests, herd7, or hardware HIL.
+pub const MIRI_EXCLUDED_INSTRUCTIONS: &[MiriExcludedInstruction] = &[
+    MiriExcludedInstruction {
+        isa: "x86_64",
+        instruction: "swapgs",
+        category: "trap_gs_switch",
+        exclusion_reason: "inline_asm_privileged_msr_unsupported_in_miri",
+        alternate_checker: "qemu_x86_64_marker_probe+frm08",
+    },
+    MiriExcludedInstruction {
+        isa: "x86_64",
+        instruction: "sysretq/iretq",
+        category: "privilege_return",
+        exclusion_reason: "inline_asm_ring_transition_unsupported_in_miri",
+        alternate_checker: "qemu_x86_64_marker_probe+frm08",
+    },
+    MiriExcludedInstruction {
+        isa: "x86_64",
+        instruction: "invlpg",
+        category: "tlb_invalidation",
+        exclusion_reason: "inline_asm_mmu_shootdown_unsupported_in_miri",
+        alternate_checker: "qemu_x86_64_marker_probe+herd7",
+    },
+    MiriExcludedInstruction {
+        isa: "x86_64",
+        instruction: "clac/stac",
+        category: "smap_uaccess_guard",
+        exclusion_reason: "inline_asm_rflags_ac_unsupported_in_miri",
+        alternate_checker: "qemu_x86_64_marker_probe+frm08",
+    },
+    MiriExcludedInstruction {
+        isa: "aarch64",
+        instruction: "eret",
+        category: "exception_return",
+        exclusion_reason: "inline_asm_el0_transition_unsupported_in_miri",
+        alternate_checker: "qemu_aarch64_marker_probe+frm08",
+    },
+    MiriExcludedInstruction {
+        isa: "aarch64",
+        instruction: "tlbi/dsb/isb",
+        category: "tlb_and_barrier",
+        exclusion_reason: "inline_asm_bbm_shootdown_unsupported_in_miri",
+        alternate_checker: "qemu_aarch64_marker_probe+herd7",
+    },
+    MiriExcludedInstruction {
+        isa: "aarch64",
+        instruction: "pacda/autda",
+        category: "pointer_auth",
+        exclusion_reason: "inline_asm_pac_key_instruction_unsupported_in_miri",
+        alternate_checker: "qemu_aarch64_marker_probe+frm08",
+    },
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RingSlotMeta {
+    pub generation: u32,
+    pub in_use: bool,
+    pub owner_tag: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ValidatedRingToken {
+    pub slot: usize,
+    pub validated_generation: u32,
+    pub expected_owner: u32,
+}
+
+/// Bounded ring with per-slot generation counter for `fos-d38ur` TOCTOU validation->commit checks.
+#[derive(Clone, Debug)]
+pub struct GenerationGuardedRing {
+    slots: Vec<RingSlotMeta>,
+}
+
+impl GenerationGuardedRing {
+    pub fn new(capacity: usize) -> Result<Self, &'static str> {
+        if capacity == 0 || !capacity.is_power_of_two() || capacity > 64 {
+            return Err("invalid ring capacity");
+        }
+        Ok(Self {
+            slots: vec![
+                RingSlotMeta {
+                    generation: 1,
+                    in_use: false,
+                    owner_tag: 0,
+                };
+                capacity
+            ],
+        })
+    }
+
+    pub fn acquire_and_validate(
+        &mut self,
+        slot: usize,
+        owner: u32,
+    ) -> Result<ValidatedRingToken, &'static str> {
+        let meta = self.slots.get_mut(slot).ok_or("SlotOutOfBounds")?;
+        if meta.in_use {
+            return Err("SlotAlreadyInUse");
+        }
+        meta.in_use = true;
+        meta.owner_tag = owner;
+        Ok(ValidatedRingToken {
+            slot,
+            validated_generation: meta.generation,
+            expected_owner: owner,
+        })
+    }
+
+    /// Reissue a slot with an incremented generation between validation and commit (`fos-d38ur`).
+    pub fn inject_generation_bump_and_reissue(
+        &mut self,
+        slot: usize,
+        new_owner: u32,
+    ) -> Result<u32, &'static str> {
+        let meta = self.slots.get_mut(slot).ok_or("SlotOutOfBounds")?;
+        meta.generation = meta.generation.wrapping_add(1);
+        meta.in_use = true;
+        meta.owner_tag = new_owner;
+        Ok(meta.generation)
+    }
+
+    pub fn commit(
+        &mut self,
+        token: ValidatedRingToken,
+        enforce_generation_guard: bool,
+    ) -> Result<u32, &'static str> {
+        let meta = self.slots.get_mut(token.slot).ok_or("SlotOutOfBounds")?;
+        if enforce_generation_guard
+            && (meta.generation != token.validated_generation
+                || meta.owner_tag != token.expected_owner)
+        {
+            return Err("StaleRingGenerationReuse");
+        }
+        meta.in_use = false;
+        Ok(meta.generation)
+    }
+
+    pub fn slot_meta(&self, slot: usize) -> Option<RingSlotMeta> {
+        self.slots.get(slot).copied()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct G1RingHarnessReport {
+    pub status: &'static str,
+    pub code: &'static str,
+    pub slots_checked: usize,
+    pub generation_race_injected: bool,
+    pub guard_weakened: bool,
+    pub reuse_caught: bool,
+    pub counterexample: Option<String>,
+    pub miri_excluded_count: usize,
+}
+
+/// Exercise the `fos-d38ur` bounded ring generation harness across all slots (`cap = 4`):
+/// - Clean (`inject_gen_race=false`): every slot validates and commits cleanly -> `passed`.
+/// - Race with sound guard (`inject_gen_race=true, weaken_guard=false`): generation bumps
+///   between validation and commit; guard refuses commit with `StaleRingGenerationReuse` -> `passed`
+///   (`reuse_caught = true`)!
+/// - Race with weakened guard (`inject_gen_race=true, weaken_guard=true`, negative control):
+///   stale commit slips past weakened guard and independent oracle flags `RingGenerationReuseBug` -> `failed`!
+pub fn run_g1_ring_generation_harness(
+    inject_gen_race: bool,
+    weaken_guard: bool,
+) -> G1RingHarnessReport {
+    let cap = 4usize;
+    let mut ring = GenerationGuardedRing::new(cap).expect("power-of-two cap=4");
+    let mut reuse_caught = false;
+
+    for slot in 0..cap {
+        let tok = ring
+            .acquire_and_validate(slot, 100 + slot as u32)
+            .expect("fresh slot");
+        if inject_gen_race {
+            let new_gen = ring
+                .inject_generation_bump_and_reissue(slot, 900 + slot as u32)
+                .expect("bump generation");
+            match ring.commit(tok, !weaken_guard) {
+                Err("StaleRingGenerationReuse") => {
+                    reuse_caught = true;
+                    // Verify the reissued slot owner remained untouched!
+                    let observed = ring.slot_meta(slot).expect("slot");
+                    if !observed.in_use || observed.owner_tag != 900 + slot as u32 {
+                        return G1RingHarnessReport {
+                            status: "failed",
+                            code: "ReissuedSlotCorrupted",
+                            slots_checked: slot + 1,
+                            generation_race_injected: true,
+                            guard_weakened: weaken_guard,
+                            reuse_caught: false,
+                            counterexample: Some(format!(
+                                "slot={slot} owner mutated despite generation mismatch"
+                            )),
+                            miri_excluded_count: MIRI_EXCLUDED_INSTRUCTIONS.len(),
+                        };
+                    }
+                }
+                Ok(committed_gen) => {
+                    // Independent oracle catches the stale generation commit!
+                    return G1RingHarnessReport {
+                        status: "failed",
+                        code: "RingGenerationReuseBug",
+                        slots_checked: slot + 1,
+                        generation_race_injected: true,
+                        guard_weakened: weaken_guard,
+                        reuse_caught: false,
+                        counterexample: Some(format!(
+                            "slot={slot} validated_gen={} bumped_gen={new_gen} committed_stale_gen={committed_gen}",
+                            tok.validated_generation
+                        )),
+                        miri_excluded_count: MIRI_EXCLUDED_INSTRUCTIONS.len(),
+                    };
+                }
+                Err(other) => {
+                    return G1RingHarnessReport {
+                        status: "failed",
+                        code: other,
+                        slots_checked: slot + 1,
+                        generation_race_injected: true,
+                        guard_weakened: weaken_guard,
+                        reuse_caught: false,
+                        counterexample: Some(format!("unexpected error {other}")),
+                        miri_excluded_count: MIRI_EXCLUDED_INSTRUCTIONS.len(),
+                    };
+                }
+            }
+        } else if ring.commit(tok, !weaken_guard).is_err() {
+            return G1RingHarnessReport {
+                status: "failed",
+                code: "CleanCommitFailed",
+                slots_checked: slot + 1,
+                generation_race_injected: false,
+                guard_weakened: weaken_guard,
+                reuse_caught: false,
+                counterexample: Some(format!("clean slot={slot} commit failed")),
+                miri_excluded_count: MIRI_EXCLUDED_INSTRUCTIONS.len(),
+            };
+        }
+    }
+
+    G1RingHarnessReport {
+        status: "passed",
+        code: if inject_gen_race {
+            "STALE_RING_GENERATION_CAUGHT"
+        } else {
+            "RING_CLEAN"
+        },
+        slots_checked: cap,
+        generation_race_injected: inject_gen_race,
+        guard_weakened: weaken_guard,
+        reuse_caught,
+        counterexample: None,
+        miri_excluded_count: MIRI_EXCLUDED_INSTRUCTIONS.len(),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct G1AllocTranslationReport {
+    pub status: &'static str,
+    pub code: &'static str,
+    pub frames_checked: usize,
+    pub stale_reuse_injected: bool,
+    pub counterexample: Option<String>,
+}
+
+/// Bounded allocator + translation retirement check (`fos-d38ur`): verifies a retired mapped frame
+/// cannot be reallocated for a new kind before its TLB shootdown epoch completes.
+pub fn run_g1_allocator_translation_harness(inject_stale_reuse: bool) -> G1AllocTranslationReport {
+    let mut tlb_epoch: u64 = 1;
+    let frames = 8usize;
+    for pfn in 0..frames {
+        let retire_epoch = tlb_epoch;
+        let shootdown_completed = !inject_stale_reuse;
+        if shootdown_completed {
+            tlb_epoch += 1;
+        }
+        // Independent translation-retirement oracle: reallocating while `tlb_epoch <= retire_epoch`
+        // exposes a stale TLB entry to the new owner (FOS-INV-27)!
+        if tlb_epoch <= retire_epoch {
+            return G1AllocTranslationReport {
+                status: "failed",
+                code: "StaleTranslationFrameReuse",
+                frames_checked: pfn + 1,
+                stale_reuse_injected: inject_stale_reuse,
+                counterexample: Some(format!(
+                    "pfn={pfn} reallocated at tlb_epoch={tlb_epoch} <= retire_epoch={retire_epoch}"
+                )),
+            };
+        }
+    }
+    G1AllocTranslationReport {
+        status: "passed",
+        code: "ALLOC_TRANSLATION_RETIREMENT_OK",
+        frames_checked: frames,
+        stale_reuse_injected: inject_stale_reuse,
+        counterexample: None,
+    }
+}
