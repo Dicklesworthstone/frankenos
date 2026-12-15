@@ -176,6 +176,17 @@ impl SplitRing {
         })
     }
 
+    /// Rebuild the rings in place after the device was reset: flags and
+    /// indices zeroed, every descriptor free and every chain forgotten.
+    /// Tokens keep counting, so a completion from before the reset never
+    /// names a chain submitted after it.
+    pub fn reset(&mut self, dma: &mut impl Dma) -> Result<(), RingError> {
+        let tokens = self.tokens;
+        *self = Self::new(dma, self.layout)?;
+        self.tokens = tokens;
+        Ok(())
+    }
+
     pub const fn layout(&self) -> Layout {
         self.layout
     }

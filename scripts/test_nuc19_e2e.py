@@ -3,8 +3,9 @@
 Virtqueue Guard (`FOS-INV-24`): negotiation lockdown & 16 KiB MSI-X alias
 exclusion (`fos-7r5m`), validated ring extent bounds (`fos-tjzk`), duplicate
 interior publication & reversed DMA direction (`fos-3kd9`), polled submission
-without BAR access (`fos-sv7a`), and persistent GPU backing across queues,
-8,192 discontiguous pages, forged reset replies & delayed ATC (`fos-59b1`).
+without BAR access (`fos-sv7a`), persistent GPU backing across queues,
+8,192 discontiguous pages, forged reset replies & delayed ATC (`fos-59b1`), and
+invalid virtio-net multiqueue commands (`fos-05yk`).
 
 Prerequisites:
   - Python 3.11+
@@ -36,6 +37,7 @@ FROZEN_CASES: tuple[tuple[str, str], ...] = (
     ("fos-3kd9-duplicate-interior-and-reversed-dma-direction-rejected", "fos-3kd9"),
     ("fos-sv7a-polled-submission-refuses-direct-queue-addr-write", "fos-sv7a"),
     ("fos-59b1-gpu-cross-queue-reuse-and-stale-reset-reply-rejected", "fos-59b1"),
+    ("fos-05yk-invalid-mq-commands-refused", "fos-05yk"),
 )
 
 
@@ -89,6 +91,13 @@ def main() -> int:
                 detail = f"unexpected payload: {p1}"
             elif unit == "fos-59b1" and p1.get("sg_pages") != 8192:
                 detail = f"expected 8192 SG pages: {p1}"
+            elif unit == "fos-05yk" and (
+                p1.get("hostile_commands_refused") != 7
+                or p1.get("bad_shapes_refused") != 4
+                or p1.get("pairs_after_ack") != 2
+                or p1.get("pairs_after_reset") != 1
+            ):
+                detail = f"expected 7 hostile commands and 4 shapes refused, 2 then 1 pairs: {p1}"
             else:
                 ok = True
         except Exception as exc:

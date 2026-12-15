@@ -17,6 +17,19 @@ This specification covers work item `DRV.01`, design decision `DEC-12`, and firs
 * **`IsolationGroup` (topology-bound admission):** Transitive closure of PCI/platform functions linked by shared requester ID, ACS/peer routing, interrupt routing, or sibling reset scope at `topology_gen`.
   * Single-function grant inside a multi-function inseparable group is refused (`InseparableIsolationGroup`); either the whole group is assigned to one authorized domain or admission fails closed.
   * Topology change advances `topology_gen`, fences active grants, and requires drain and requalification.
+  * *PCI facts (`FRM.10` `isolation`):* Each enumerated function's `requester_id`, `reset_domain`, `peer_group` and `acs_isolated` are derived from configuration reads alone and are what `discover_function` takes.
+    * Below a conventional or PCIe-to-PCI bridge, the topmost such bridge's ID is both the requester ID and the reset domain.
+    * The functions of a multi-function device share a reset domain unless every one supports function-level reset.
+    * The peer group is the device on the root bus, the root port's subtree below a root port that enforces ACS, and one shared group for the subtrees of all other root-bus bridges.
+    * A function is ACS-isolated only when every root and downstream port above it enforces source validation, request and completion redirect and upstream forwarding. A function of a multi-function device must also enforce request and completion redirect itself.
+    * Unknown or hostile structure groups more and never less. A capability that cannot be found, including one behind a looping list, counts as absent. A bridge that is not a PCI Express port is conventional.
+    * The derivation is refused (`Topology`) when a non-root bus has no single bridge on an earlier bus leading to it.
+    * Under this model, q35's root-bus virtio-blk, -net and -rng functions are each a group of one.
+  * *ECAM windows (`FRM.10` `discover_mcfg`):* where the loader has only the ACPI root pointer (x86_64), it follows the RSDP and XSDT to at most one MCFG and returns that table's windows.
+    * The RSDP must be revision 2 or later, exactly 36 bytes, and pass both checksums. The XSDT must be checksummed, at most 1 MiB, with 1 to 256 entries and no partial entry.
+    * Every other table is read only as far as its header. The caller checks each range against the EFI memory map before reading. A range that wraps is refused before the reader sees it. A read returned short, and an entry naming address 0, are refused.
+    * No MCFG gives no windows. A second MCFG, or one listing no window, is refused.
+    * `parse_mcfg` itself refuses windows that share a physical page or a (segment, bus) pair, so neither ISA can publish two owners for one function's configuration space. Discovery yields addresses only.
 * **`RegisterGrant` & `MediatedDoorbell`:**
   * Direct MMIO mapping excludes whole host granules (`4096` or `16384` bytes) overlapping MSI-X tables, PBA, or protected registers (`SubpageProtectedAlias`).
   * When a doorbell shares a granule with protected registers, direct mapping is refused and only typed, width-checked, alignment-checked mediated accesses to whitelisted doorbell offsets are permitted.
@@ -57,6 +70,13 @@ Executed via `fos-nucleus-region drv01` and orchestrated by `scripts/test_drv01_
 * **`fos-98e5`:** Verify both cache directions (`ToDevice` and `FromDevice`) with non-coherent data sentinels, prove missing sync observes stale RAM/cache, enforce exclusive ownership, and refuse shared cache-line writers.
 * **`fos-rpkd`:** Deliver an IRQ between unmask/poll and recheck; verify `interrupt_arm` rejects the stale sequence without stranding work, and confirm an unconditional-arm negative control strands the edge.
 * **`fos-zws7`:** Crash a running driver with active DMA, delay retirement (pending DMA + pending ATC + untrusted driver ack), verify quarantine refuses buffer reuse and routing restoration until trusted kernel reset produces a `RetirementProof`, then restore routing on `epoch + 1` and verify restart-intensity exhaustion faults cleanly.
+* **`fos-op9q` (`frm10_isolation_*`, Simulated):** Derive the PCI facts with DRV.01's closure on these topologies:
+  * q35 as QEMU builds it: the three virtio functions are apart and ICH9 device 0x1F is one group;
+  * root ports with, without and with incomplete ACS, a switch with one downstream port lacking ACS, and stacked conventional bridges;
+  * a multi-function device split only with function-level reset and redirect on every function;
+  * refused topologies, in which a missing bridge, two bridges claiming one bus or a bridge pointing backwards gives `Topology`;
+  * looping, out-of-order and unlisted capability lists, and a CardBus bridge.
+  * ECAM discovery from the ACPI root (`frm10_mcfg_*`): q35's table set, one region split at bus 128 in either order, and refusal of every checked RSDP, XSDT and MCFG field. This includes window overlaps of exactly one bus or one MiB, in either order, a table range that would wrap, and a reader that returns short.
 * **`fos-p8wd`:** Integrated E2E reconciliation joining all five unit rows, typestate lifecycle checks, `Unclaimed` bus-master-off verification, double-run determinism check, and clean-fixture replay.
 
 ## Open questions

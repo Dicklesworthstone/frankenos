@@ -7,9 +7,9 @@
 use fos_frame_sync::AllocBudget;
 use fos_nucleus_object::Rights;
 use fos_nucleus_region::virtio_pci::{
-    Bar, CFG_COMMON, CFG_NOTIFY, CONFIG_TRIES, PciError, RESET_POLLS, Regs, Rings,
-    STATUS_ACKNOWLEDGE, STATUS_DRIVER, STATUS_DRIVER_OK, STATUS_FAILED, STATUS_FEATURES_OK, Width,
-    Window, parse, verified,
+    Bar, CFG_COMMON, CFG_DEVICE, CFG_ISR, CFG_NOTIFY, CONFIG_TRIES, PciError, RESET_POLLS, Regs,
+    Rings, STATUS_ACKNOWLEDGE, STATUS_DRIVER, STATUS_DRIVER_OK, STATUS_FAILED, STATUS_FEATURES_OK,
+    Width, Window, parse, verified,
 };
 use fos_nucleus_region::virtqueue_guard::{
     MsixWindow, TransportMode, VIRTIO_F_ACCESS_PLATFORM, VIRTIO_F_RING_INDIRECT_DESC,
@@ -518,7 +518,7 @@ fn nuc19_transport_parses_qemu_layout_and_refuses_hostile_capabilities() {
     too_many.push(vendor_cap(1, 4, 0, 0x1000, None));
     let notify_at = cap_at(&good, 4);
     type Case = (&'static str, Vec<u8>, PciError);
-    let cases: [Case; 20] = [
+    let cases: [Case; 24] = [
         ("not virtio", not_virtio, PciError::NotVirtio),
         (
             "9p is uncovered",
@@ -606,6 +606,28 @@ fn nuc19_transport_parses_qemu_layout_and_refuses_hostile_capabilities() {
             "too many windows",
             config(0x1042, 1, &too_many),
             PciError::TooManyWindows,
+        ),
+        // Control windows reaching the MSI-X table (BAR1 + 0, 48 bytes) or
+        // PBA (BAR1 + 0x800, 8 bytes), each by as little as one byte.
+        (
+            "notify over the table",
+            with(4, vendor_cap(2, 1, 0x2F, 0x100, Some(MULT))),
+            PciError::OverlapsMsix(CFG_NOTIFY),
+        ),
+        (
+            "common over the PBA",
+            with(1, vendor_cap(1, 1, 0x7C8, 0x40, None)),
+            PciError::OverlapsMsix(CFG_COMMON),
+        ),
+        (
+            "ISR on the PBA's last byte",
+            with(2, vendor_cap(3, 1, 0x807, 1, None)),
+            PciError::OverlapsMsix(CFG_ISR),
+        ),
+        (
+            "device inside the table",
+            with(3, vendor_cap(4, 1, 0, 0x10, None)),
+            PciError::OverlapsMsix(CFG_DEVICE),
         ),
     ];
     for (name, bytes, want) in cases {
@@ -800,7 +822,7 @@ fn nuc19_transport_hostile_device_ends_failed() {
             Some(PciError::Failed)
         );
         assert_eq!(started.driver_ok(&mut dev).err(), Some(PciError::Failed));
-        assert_eq!(started.guard(false, 1).err(), Some(PciError::Failed));
+        assert_eq!(started.guard(&mut dev, false).err(), Some(PciError::Failed));
         assert_eq!(dev.violations, Vec::<String>::new(), "{name}");
     }
 
@@ -910,9 +932,9 @@ fn nuc19_transport_feeds_the_guard() {
     let mut dev = Dev::new(OFFERED);
     let mut started = layout.start(&mut dev, u64::MAX).unwrap();
     assert_ne!(started.features & VIRTIO_F_ACCESS_PLATFORM, 0);
-    let translated = started.guard(true, 1).unwrap();
+    let translated = started.guard(&mut dev, true).unwrap();
     assert_eq!(translated.mode(), TransportMode::TranslatedIommu);
-    let mut guard = started.guard(false, 1).unwrap();
+    let mut guard = started.guard(&mut dev, false).unwrap();
     assert_eq!(guard.mode(), TransportMode::GuardedSplit);
     assert_eq!(guard.negotiated_features(), started.features);
     // The guard owns the rings; the transport programs exactly its frames.
@@ -941,7 +963,7 @@ fn nuc19_transport_feeds_the_guard() {
     let mut plain = Dev::new(OFFERED);
     let s = layout.start(&mut plain, !VIRTIO_F_ACCESS_PLATFORM).unwrap();
     assert_eq!(
-        s.guard(true, 1).unwrap().mode(),
+        s.guard(&mut plain, true).unwrap().mode(),
         TransportMode::GuardedSplit
     );
     // Without MSI-X the guard cannot exclude the table: refused.
@@ -950,5 +972,44 @@ fn nuc19_transport_feeds_the_guard() {
     let bare = parse(&config(0x1042, 1, &caps), &bars()).unwrap();
     let mut bdev = Dev::new(OFFERED);
     let s = bare.start(&mut bdev, u64::MAX).unwrap();
-    assert_eq!(s.guard(false, 1).err(), Some(PciError::NoMsix));
+    assert_eq!(s.guard(&mut bdev, false).err(), Some(PciError::NoMsix));
+}
+
+/// `fos-rl8q`: a doorbell sharing the MSI-X table's page parses, but is never
+/// delegable at either granule: only Nucleus rings it. One byte lower it would
+/// overlap the table, and the layout is refused.
+#[test]
+fn nuc19_transport_doorbell_beside_msix_is_never_delegated() {
+    let mut caps = qemu_caps();
+    // The three-vector table ends at BAR1 + 0x30; the doorbell starts there.
+    caps[4] = vendor_cap(2, 1, 0x30, 0x100, Some(MULT));
+    // Every other window touching a table or PBA edge is accepted too.
+    caps[2] = vendor_cap(3, 1, 0x808, 1, None);
+    caps[3] = vendor_cap(4, 1, 0x7F0, 0x10, None);
+    let layout = parse(&config(0x1042, 1, &caps), &bars()).unwrap();
+    assert_eq!(
+        layout.notify,
+        Window {
+            pa: BAR1 + 0x30,
+            len: 0x100,
+        }
+    );
+    for granule in [4096, 16384] {
+        assert!(!layout.delegable(layout.notify.pa, layout.notify.len, granule));
+    }
+    // The control: QEMU's own doorbell, alone in its page, is delegable.
+    let qemu = parse(&config(0x1042, 1, &qemu_caps()), &bars()).unwrap();
+    assert!(qemu.delegable(qemu.notify.pa, qemu.notify.len, 4096));
+    // Nucleus still programs the queue and learns the doorbell address,
+    // which lies past the table in the shared page.
+    let mut dev = Dev::new(OFFERED);
+    let mut started = layout.start(&mut dev, u64::MAX).unwrap();
+    let doorbell = started.setup_queue(&mut dev, 1, 256, rings(0x400)).unwrap();
+    assert_eq!(doorbell, BAR1 + 0x30 + u64::from(MULT));
+    assert_eq!(dev.violations, Vec::<String>::new());
+    // The table and PBA themselves stay protected at both granules.
+    for granule in [4096, 16384] {
+        assert!(!layout.delegable(BAR1, 0x30, granule));
+        assert!(!layout.delegable(BAR1 + 0x800, 8, granule));
+    }
 }

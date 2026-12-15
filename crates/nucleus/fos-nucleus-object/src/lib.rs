@@ -1385,6 +1385,17 @@ impl ObjectManager {
         self.tables.get(table_id).ok_or(ObjectError::NoTable)
     }
 
+    /// An entry is charged to its owner, regardless of the process whose
+    /// table holds it or the region that owns the referenced object.
+    pub fn owned_entry_count(&self, owner: RegionId) -> usize {
+        self.tables
+            .as_slice()
+            .iter()
+            .flat_map(HandleTable::slots)
+            .filter(|s| matches!(s.state, SlotState::Occupied(entry) if entry.owner == owner))
+            .count()
+    }
+
     pub fn create_table(
         &mut self,
         process_id: u64,

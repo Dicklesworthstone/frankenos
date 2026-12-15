@@ -5,14 +5,21 @@
 
 use fos_frame_sync::AllocBudget;
 use fos_nucleus_object::Rights;
+use fos_nucleus_region::bootfs::{
+    BOOTFS_PAGE_SIZE, BootfsArchive, BootfsError, BootfsInput, MODE_EXEC, MODE_READ, build_bootfs,
+};
+use fos_nucleus_region::net_proto::{
+    ArpPacket, ETHERTYPE_ARP, EthHeader, NeighborTable, decode_eth, encode_arp, encode_eth,
+};
 use fos_nucleus_region::virtio_pci::{Bar, PciError, Regs, Width, parse};
 use fos_nucleus_region::virtio_ring_io::{
-    AVAIL_F_NO_INTERRUPT, ProbeError, ProbeFrames, Reaped, RingIoError, RingMemory, SECTOR,
-    harvest_entropy, init_rings, publish, read_sector, reap, write_console,
+    AVAIL_F_NO_INTERRUPT, MAX_FRAME, NetFrames, ProbeError, ProbeFrames, Reaped, RingIoError,
+    RingMemory, SECTOR, exchange_frame, harvest_entropy, init_rings, net_mac, publish, read_sector,
+    read_sectors, reap, write_console, write_sectors,
 };
 use fos_nucleus_region::virtqueue_guard::{
-    DmaDirection, GuardDescRequest, GuardError, MsixWindow, VIRTIO_F_VERSION_1, VirtioDeviceClass,
-    VirtqueueGuard,
+    DmaDirection, GuardDescRequest, GuardError, MsixWindow, VIRTIO_F_VERSION_1,
+    VIRTIO_NET_F_CTRL_VQ, VIRTIO_NET_F_MQ, VirtioDeviceClass, VirtqueueGuard,
 };
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -28,10 +35,14 @@ const SIZE: u16 = 8;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum BlkFault {
     None,
-    /// Complete with `VIRTIO_BLK_S_IOERR`.
-    IoErr,
-    /// Never write the status byte.
-    SkipStatus,
+    /// Complete with `VIRTIO_BLK_S_IOERR` from this sector on.
+    IoErrFrom(usize),
+    /// Never write the status byte from this sector on.
+    SkipStatusFrom(usize),
+    /// Answer a flush with this status and keep the cache volatile.
+    FlushStatus(u8),
+    /// Never write a flush's status byte, and keep the cache volatile.
+    FlushSilent,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -63,6 +74,13 @@ struct Device {
     disk: Option<Vec<u8>>,
     /// A virtio console: bytes the device read from transmit buffers.
     console: Option<Vec<u8>>,
+    /// The sector of each read or write request served, in order.
+    asked: Vec<u64>,
+    /// Each block request's type and sector, in order.
+    ops: Vec<(u32, u64)>,
+    /// Written sectors a write-back cache holds until a flush; lost on power
+    /// cut. The disk itself is what survives.
+    cache: BTreeMap<usize, Vec<u8>>,
     blk_fault: BlkFault,
     /// Completions held back for out-of-order delivery.
     held: Vec<(u32, u32)>,
@@ -92,6 +110,9 @@ impl Machine {
                 last_id: None,
                 disk: None,
                 console: None,
+                asked: Vec::new(),
+                ops: Vec::new(),
+                cache: BTreeMap::new(),
                 blk_fault: BlkFault::None,
                 chains: Vec::new(),
                 held: Vec::new(),
@@ -175,8 +196,8 @@ impl Machine {
                 }
                 cursor = next;
             }
-            if let Some(disk) = self.dev.disk.clone() {
-                written = self.serve_block(&walked, &disk);
+            if self.dev.disk.is_some() {
+                written = self.serve_block(&walked);
             }
             let id = match self.dev.fault {
                 Fault::BadId => u32::from(SIZE) + 3,
@@ -199,33 +220,100 @@ impl Machine {
         }
     }
 
-    /// A virtio-blk request: readable header, writable data, writable
-    /// status. Returns the bytes written.
-    fn serve_block(&mut self, walked: &[(u64, u32, u16, u16)], disk: &[u8]) -> u32 {
-        let [hdr, data, status] = walked else {
-            self.dev
-                .violations
-                .push(format!("block chain of {}", walked.len()));
+    /// A virtio-blk request: a readable header, then for a read writable
+    /// data, for a write readable data, and for a flush nothing, then a
+    /// writable status. Writes go to a write-back cache when `FLUSH` was
+    /// negotiated and to the disk otherwise; a flush empties the cache onto
+    /// the disk. Returns the bytes written.
+    fn serve_block(&mut self, walked: &[(u64, u32, u16, u16)]) -> u32 {
+        let Some(&hdr) = walked.first() else {
+            self.dev.violations.push("empty block chain".into());
             return 0;
         };
         let h = self.get(hdr.0, 16);
         let kind = u32::from_le_bytes(h[..4].try_into().unwrap());
-        let sector = u64::from_le_bytes(h[8..].try_into().unwrap()) as usize;
-        let shape = hdr.1 == 16 && hdr.2 & 2 == 0 && data.1 == 512 && status.1 == 1;
-        if !shape || kind != 0 {
-            self.dev
-                .violations
-                .push(format!("block request {kind} {walked:x?}"));
+        let sector = u64::from_le_bytes(h[8..].try_into().unwrap());
+        self.dev.ops.push((kind, sector));
+        let readable = |d: &(u64, u32, u16, u16), len: u32| d.1 == len && d.2 & 2 == 0;
+        let writable = |d: &(u64, u32, u16, u16), len: u32| d.1 == len && d.2 & 2 != 0;
+        let writeback = self.bus.driver_features & BLK_F_FLUSH != 0;
+        let fault = self.dev.blk_fault;
+        let (status_at, data_written) = match (kind, walked) {
+            (0 | 1, [hdr, data, status]) => {
+                let reading = kind == 0;
+                let shape = readable(hdr, 16)
+                    && writable(status, 1)
+                    && if reading {
+                        writable(data, 512)
+                    } else {
+                        readable(data, 512)
+                    };
+                if !shape {
+                    self.dev
+                        .violations
+                        .push(format!("block request {kind} {walked:x?}"));
+                }
+                let at = sector as usize;
+                self.dev.asked.push(sector);
+                let fits = (at + 1) * 512 <= self.dev.disk.as_ref().map_or(0, Vec::len);
+                let failing = matches!(fault, BlkFault::IoErrFrom(n) if at >= n);
+                let read_only = !reading && self.bus.extra & BLK_F_RO != 0;
+                if read_only {
+                    self.dev
+                        .violations
+                        .push(format!("write to read-only {sector}"));
+                }
+                let ok = fits && !failing && !read_only;
+                if ok && reading {
+                    let bytes = self.dev.cache.get(&at).cloned().unwrap_or_else(|| {
+                        self.dev.disk.as_ref().unwrap()[at * 512..(at + 1) * 512].to_vec()
+                    });
+                    self.put(data.0, &bytes);
+                }
+                if ok && !reading {
+                    let bytes = self.get(data.0, 512);
+                    if writeback {
+                        self.dev.cache.insert(at, bytes);
+                    } else {
+                        self.dev.disk.as_mut().unwrap()[at * 512..(at + 1) * 512]
+                            .copy_from_slice(&bytes);
+                    }
+                }
+                let silent = matches!(fault, BlkFault::SkipStatusFrom(n) if at >= n);
+                let status = (!silent).then_some((status.0, if ok { 0 } else { 1 }));
+                (status, if ok && reading { 512 } else { 0 })
+            }
+            (4, [hdr, status]) => {
+                if !readable(hdr, 16) || !writable(status, 1) || sector != 0 {
+                    self.dev
+                        .violations
+                        .push(format!("flush {sector} {walked:x?}"));
+                }
+                let answer = match fault {
+                    BlkFault::FlushStatus(code) => Some(code),
+                    BlkFault::FlushSilent => None,
+                    _ => Some(0),
+                };
+                if answer == Some(0) {
+                    let cache = std::mem::take(&mut self.dev.cache);
+                    let disk = self.dev.disk.as_mut().unwrap();
+                    for (at, bytes) in cache {
+                        disk[at * 512..(at + 1) * 512].copy_from_slice(&bytes);
+                    }
+                }
+                (answer.map(|code| (status.0, code)), 0)
+            }
+            _ => {
+                self.dev
+                    .violations
+                    .push(format!("block request {kind} of {}", walked.len()));
+                return 0;
+            }
+        };
+        if let Some((at, code)) = status_at {
+            self.put(at, &[code]);
         }
-        let fits = (sector + 1) * 512 <= disk.len();
-        let ok = fits && self.dev.blk_fault != BlkFault::IoErr;
-        if ok {
-            self.put(data.0, &disk[sector * 512..(sector + 1) * 512]);
-        }
-        if self.dev.blk_fault != BlkFault::SkipStatus {
-            self.put(status.0, &[if ok { 0 } else { 1 }]);
-        }
-        if ok { 513 } else { 1 }
+        data_written + 1
     }
 
     fn complete(&mut self, id: u32, len: u32) {
@@ -603,6 +691,9 @@ fn nuc19_ring_io_refusals_write_nothing() {
 // QEMU lays them out in BAR4. Notify runs the ring device above.
 const BAR4: u64 = 0xFE00_0000;
 const OFFERED: u64 = (1 << 32) | (1 << 28) | (1 << 29);
+const BLK_F_RO: u64 = 1 << 5;
+const BLK_F_FLUSH: u64 = 1 << 9;
+const BLK_F_CONFIG_WCE: u64 = 1 << 11;
 
 #[derive(Default)]
 struct Transport {
@@ -621,6 +712,8 @@ struct Transport {
     silent: bool,
     /// A capacity in sectors larger than the backing disk.
     claimed_capacity: Option<u64>,
+    /// Features offered beyond [`OFFERED`].
+    extra: u64,
     /// Queues the function offers; 0 means 1.
     queues: u32,
     selected: u32,
@@ -631,7 +724,7 @@ impl Machine {
     fn reg_read(&mut self, pa: u64, width: Width) -> u32 {
         let b = &self.bus;
         match (pa - BAR4, width) {
-            (0x04, Width::B4) => (OFFERED >> (32 * b.device_select)) as u32,
+            (0x04, Width::B4) => ((OFFERED | b.extra) >> (32 * b.device_select)) as u32,
             (0x0C, Width::B4) => (b.driver_features >> (32 * b.driver_select)) as u32,
             (0x12, Width::B2) => b.queues.max(1),
             (0x14, Width::B1) => b.status,
@@ -676,7 +769,7 @@ impl Machine {
                 self.dev.used_idx = 0;
             }
             (0x14, Width::B1) => {
-                let bad = b.driver_features & !OFFERED != 0 || b.reject_features;
+                let bad = b.driver_features & !(OFFERED | b.extra) != 0 || b.reject_features;
                 b.status = if bad { value & !0x08 } else { value };
             }
             (0x16, Width::B2) => {
@@ -1058,13 +1151,13 @@ fn nuc19_block_probe_fails_closed() {
         ),
         (
             "I/O error",
-            block(BlkFault::IoErr),
+            block(BlkFault::IoErrFrom(0)),
             2,
             Err(ProbeError::BlockStatus(1)),
         ),
         (
             "status never written",
-            block(BlkFault::SkipStatus),
+            block(BlkFault::SkipStatusFrom(0)),
             2,
             Err(ProbeError::BlockStatus(0xFF)),
         ),
@@ -1109,6 +1202,144 @@ fn nuc19_block_probe_fails_closed() {
         Err(ProbeError::WrongDevice(VirtioDeviceClass::Entropy))
     );
     assert_eq!(m.bus.resets, 0);
+}
+
+fn read_many(machine: Machine, first: u64, out: &mut [u8]) -> (Result<u64, ProbeError>, Machine) {
+    let layout = parse(&rng_config(0x1042, true), &rng_bars()).unwrap();
+    let hw = Rc::new(RefCell::new(machine));
+    let (mut regs, mut mem) = (Hw(hw.clone()), Hw(hw.clone()));
+    let got = read_sectors(&layout, &mut regs, &mut mem, FRAMES, first, out, 4);
+    drop((regs, mem));
+    (got, Rc::try_unwrap(hw).ok().unwrap().into_inner())
+}
+
+/// The sector each served block request named, in order.
+fn sectors_asked(m: &Machine) -> Vec<u64> {
+    m.dev.asked.clone()
+}
+
+#[test]
+fn nuc19_block_probe_rereads_a_bootfs_page() {
+    // A boot filesystem on the disk. STO.02 verifies a page reread through
+    // the virtio-blk probe exactly as it verifies one faulted from memory.
+    let mut alloc = AllocBudget::unlimited();
+    let init: Vec<u8> = (0..5000u32).map(|i| (i * 7 + 3) as u8).collect();
+    let inputs = [
+        BootfsInput {
+            path: "/hello.txt",
+            mode: MODE_READ,
+            body: b"hello from the disk\n",
+        },
+        BootfsInput {
+            path: "/init",
+            mode: MODE_READ | MODE_EXEC,
+            body: &init,
+        },
+    ];
+    let built = build_bootfs(&inputs, &mut alloc).unwrap();
+    let mut image = built.image.as_slice().to_vec();
+    image.resize(image.len().next_multiple_of(BOOTFS_PAGE_SIZE), 0);
+    let mut archive = BootfsArchive::mount(&image, Some(built.root_digest), &mut alloc).unwrap();
+    let init_obj = archive.open_sealed("/init", &mut alloc).unwrap();
+    assert_eq!(init_obj.page_count, 2);
+    let at = init_obj.body_offset + BOOTFS_PAGE_SIZE as u64;
+    let first = at / 512;
+    let capacity = (image.len() / 512) as u64;
+
+    let mut machine = block(BlkFault::None);
+    machine.dev.disk = Some(image.clone());
+    let mut page = [0xEEu8; BOOTFS_PAGE_SIZE];
+    let (got, m) = read_many(machine, first, &mut page);
+    assert_eq!(got, Ok(capacity));
+    assert_eq!(
+        archive.verify_and_fault_page(&init_obj, 1, &page, &mut alloc),
+        Ok(&init[BOOTFS_PAGE_SIZE..])
+    );
+    // Eight requests in one session, one per sector: the ring wrapped once.
+    assert_eq!(sectors_asked(&m), (first..first + 8).collect::<Vec<_>>());
+    assert_eq!((m.bus.notifies, m.bus.resets, m.bus.status), (8, 2, 0));
+    assert_eq!(m.dev.violations, Vec::<String>::new());
+    assert_eq!(m.bus.unexpected, Vec::<String>::new());
+
+    // A page altered on disk after boot reads back from the device, and
+    // STO.02 refuses it before exposing a byte, with evidence.
+    let mut tampered = image.clone();
+    tampered[at as usize + 100] ^= 1;
+    let mut machine = block(BlkFault::None);
+    machine.dev.disk = Some(tampered);
+    let mut page = [0u8; BOOTFS_PAGE_SIZE];
+    assert_eq!(read_many(machine, first, &mut page).0, Ok(capacity));
+    assert_eq!(
+        archive.verify_and_fault_page(&init_obj, 1, &page, &mut alloc),
+        Err(BootfsError::PageHashMismatch)
+    );
+    let evidence = archive.evidence().last().copied().unwrap();
+    assert_eq!(
+        (evidence.error, evidence.page_index),
+        (BootfsError::PageHashMismatch, 1)
+    );
+
+    // The last sectors of a disk are in range.
+    let mut tail = [0u8; 1024];
+    assert_eq!(read_many(block(BlkFault::None), 6, &mut tail).0, Ok(8));
+    assert_eq!(tail.to_vec(), disk(8)[6 * 512..].to_vec());
+}
+
+#[test]
+fn nuc19_block_probe_multi_sector_fails_closed() {
+    // A failure partway: the sectors already copied are zeroed, the rest
+    // are untouched, and the device is reset.
+    for (fault, want) in [
+        (BlkFault::IoErrFrom(3), ProbeError::BlockStatus(1)),
+        (BlkFault::SkipStatusFrom(3), ProbeError::BlockStatus(0xFF)),
+    ] {
+        let mut out = [0xEEu8; 4096];
+        let (got, m) = read_many(block(fault), 0, &mut out);
+        assert_eq!(got, Err(want), "{fault:?}");
+        assert!(
+            out[..3 * 512].iter().all(|b| *b == 0),
+            "{fault:?}: copied sectors zeroed"
+        );
+        assert!(
+            out[3 * 512..].iter().all(|b| *b == 0xEE),
+            "{fault:?}: the rest untouched"
+        );
+        assert_eq!(
+            sectors_asked(&m),
+            vec![0, 1, 2, 3],
+            "{fault:?}: stops at the failure"
+        );
+        assert_eq!(
+            (m.bus.status, m.bus.enable, m.bus.resets),
+            (0, 0, 2),
+            "{fault:?}"
+        );
+    }
+    // A range reaching past the end, or past 2^64, publishes nothing.
+    for (first, last) in [(4, 11), (u64::MAX - 2, u64::MAX)] {
+        let mut out = [0xEEu8; 4096];
+        let (got, m) = read_many(block(BlkFault::None), first, &mut out);
+        assert_eq!(
+            got,
+            Err(ProbeError::Beyond {
+                sector: last,
+                capacity: 8
+            })
+        );
+        assert!(out.iter().all(|b| *b == 0xEE));
+        assert_eq!(
+            (m.dev.chains.len(), m.bus.notifies, m.bus.status),
+            (0, 0, 0)
+        );
+    }
+    // Not a whole number of sectors, or more than a page: no register touched.
+    for len in [0, 511, 513, 4096 + 512] {
+        let mut out = vec![0xEEu8; len];
+        let (got, m) = read_many(block(BlkFault::None), 0, &mut out);
+        assert_eq!(got, Err(ProbeError::Request(len)));
+        assert_eq!(m.bus.resets, 0, "{len}");
+        assert!(out.iter().all(|b| *b == 0xEE));
+    }
 }
 
 fn console(fault: Fault, queues: u32) -> Machine {
@@ -1183,4 +1414,1055 @@ fn nuc19_console_probe_writes_port0() {
         assert_eq!(got, Err(want));
         assert_eq!(m.bus.resets, 0, "{want:?}");
     }
+}
+
+// ---- virtio-net: two queues and a peer on the wire ----
+
+const NET_FRAMES: NetFrames = NetFrames {
+    receive: ProbeFrames {
+        desc: 0x60_0000,
+        avail: 0x60_1000,
+        used: 0x60_2000,
+        buffer: 0x62_0000,
+    },
+    transmit: ProbeFrames {
+        desc: 0x61_0000,
+        avail: 0x61_1000,
+        used: 0x61_2000,
+        buffer: 0x63_0000,
+    },
+};
+const GUEST_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
+const GATEWAY_MAC: [u8; 6] = [0x52, 0x55, 0x0A, 0x00, 0x02, 0x02];
+const NET_F_MTU: u64 = 1 << 3;
+const NET_F_MAC: u64 = 1 << 5;
+const NET_F_STATUS: u64 = 1 << 16;
+/// What a QEMU virtio-net offers, offloads and all: CSUM, GUEST_CSUM,
+/// MRG_RXBUF, CTRL_VQ, MQ, and the ring features Nucleus never takes.
+const NET_OFFERED: u64 = VIRTIO_F_VERSION_1
+    | (1 << 28)
+    | (1 << 29)
+    | NET_F_MTU
+    | NET_F_MAC
+    | NET_F_STATUS
+    | 1
+    | (1 << 1)
+    | (1 << 15)
+    | (1 << 17)
+    | (1 << 22);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum NetFault {
+    None,
+    /// The peer never answers.
+    NoReply,
+    /// A received frame shorter than an Ethernet header.
+    Runt,
+    /// A received header with `NEEDS_CSUM` set.
+    Flags,
+    /// A received header claiming TCP segmentation.
+    Gso,
+    /// A received header claiming two buffers.
+    TwoBuffers,
+    /// Claim one byte more than the posted receive buffer.
+    Overlong,
+    /// Claim to have written into the transmit buffer.
+    TxWrites,
+}
+
+#[derive(Clone, Copy, Default)]
+struct NetQueue {
+    size: u32,
+    enable: u32,
+    rings: [u64; 3],
+    last_avail: u16,
+    used_idx: u16,
+}
+
+struct NetMachine {
+    mem: BTreeMap<u64, u8>,
+    fault: NetFault,
+    offered: u64,
+    queue_count: u32,
+    /// `max_virtqueue_pairs`, read only with multiqueue negotiated.
+    max_pairs: u32,
+    status: u32,
+    device_select: u32,
+    driver_select: u32,
+    driver_features: u64,
+    accepted: Option<u64>,
+    selected: usize,
+    queues: [NetQueue; 2],
+    resets: u32,
+    /// Resets from this one on never complete.
+    stuck_from: Option<u32>,
+    notifies: [u32; 2],
+    /// Posted receive buffers: (head, address, length).
+    posted: Vec<(u16, u64, u32)>,
+    sent: Vec<Vec<u8>>,
+    violations: Vec<String>,
+}
+
+impl NetMachine {
+    fn new(fault: NetFault) -> Self {
+        let stale = (0..64).map(|i| (NET_FRAMES.transmit.buffer + i, 0xA5));
+        Self {
+            mem: stale.collect(),
+            fault,
+            offered: NET_OFFERED,
+            queue_count: 3,
+            max_pairs: 4,
+            status: 0,
+            device_select: 0,
+            driver_select: 0,
+            driver_features: 0,
+            accepted: None,
+            selected: 0,
+            queues: [NetQueue::default(); 2],
+            resets: 0,
+            stuck_from: None,
+            notifies: [0; 2],
+            posted: Vec::new(),
+            sent: Vec::new(),
+            violations: Vec::new(),
+        }
+    }
+
+    fn get(&self, pa: u64, n: usize) -> Vec<u8> {
+        (0..n as u64)
+            .map(|i| *self.mem.get(&(pa + i)).unwrap_or(&0))
+            .collect()
+    }
+
+    fn put(&mut self, pa: u64, bytes: &[u8]) {
+        for (i, b) in bytes.iter().enumerate() {
+            self.mem.insert(pa + i as u64, *b);
+        }
+    }
+
+    fn u16_at(&self, pa: u64) -> u16 {
+        let b = self.get(pa, 2);
+        u16::from_le_bytes([b[0], b[1]])
+    }
+
+    /// Take every new chain on queue `q`; each must be one descriptor inside
+    /// that queue's buffer frame, writable for receive, readable for transmit.
+    fn take(&mut self, q: usize) -> Vec<(u16, u64, u32)> {
+        let frames = [NET_FRAMES.receive, NET_FRAMES.transmit][q];
+        let [desc, avail, _] = self.queues[q].rings;
+        let mut out = Vec::new();
+        while self.queues[q].last_avail != self.u16_at(avail + 2) {
+            let slot = self.queues[q].last_avail % SIZE;
+            self.queues[q].last_avail = self.queues[q].last_avail.wrapping_add(1);
+            let head = self.u16_at(avail + 4 + 2 * u64::from(slot));
+            let d = self.get(desc + 16 * u64::from(head % SIZE), 16);
+            let addr = u64::from_le_bytes(d[..8].try_into().unwrap());
+            let len = u32::from_le_bytes(d[8..12].try_into().unwrap());
+            let flags = u16::from_le_bytes([d[12], d[13]]);
+            let inside = addr >= frames.buffer && addr + u64::from(len) <= frames.buffer + 4096;
+            if head >= SIZE || flags != [2, 0][q] || !inside || len == 0 {
+                self.violations.push(format!(
+                    "queue {q} chain {head}: {addr:#x}+{len} flags {flags}"
+                ));
+            }
+            out.push((head, addr, len));
+        }
+        out
+    }
+
+    fn complete(&mut self, q: usize, id: u16, len: u32) {
+        let used = self.queues[q].rings[2];
+        let slot = self.queues[q].used_idx % SIZE;
+        let mut elem = u32::from(id).to_le_bytes().to_vec();
+        elem.extend_from_slice(&len.to_le_bytes());
+        self.put(used + 4 + 8 * u64::from(slot), &elem);
+        self.queues[q].used_idx = self.queues[q].used_idx.wrapping_add(1);
+        let idx = self.queues[q].used_idx.to_le_bytes();
+        self.put(used + 2, &idx);
+    }
+
+    fn notify(&mut self, q: usize) {
+        let ready = self.status & 0x04 != 0 && self.queues[q].enable == 1;
+        let rings = [NET_FRAMES.receive, NET_FRAMES.transmit][q];
+        let want = [rings.desc, rings.avail, rings.used];
+        if !ready || self.queues[q].rings != want || self.queues[q].size != u32::from(SIZE) {
+            self.violations.push(format!("notify {q} before setup"));
+        }
+        if q == 0 {
+            for (head, at, room) in self.take(0) {
+                // Without merged buffers a receive buffer holds a whole frame.
+                if room < 12 + 1514 {
+                    self.violations.push(format!("receive buffer of {room}"));
+                }
+                self.posted.push((head, at, room));
+            }
+            return;
+        }
+        for (head, addr, len) in self.take(1) {
+            let bytes = self.get(addr, len as usize);
+            let (header, frame) = bytes.split_at(12.min(bytes.len()));
+            if header != [0; 12] {
+                self.violations.push(format!("transmit header {header:x?}"));
+            }
+            self.sent.push(frame.to_vec());
+            let claimed = u32::from(self.fault == NetFault::TxWrites);
+            self.complete(1, head, claimed);
+            if self.fault == NetFault::NoReply {
+                continue;
+            }
+            let Some(reply) = arp_reply(frame) else {
+                self.violations.push("peer got no ARP request".into());
+                continue;
+            };
+            if self.posted.is_empty() {
+                self.violations
+                    .push("transmit before a receive buffer".into());
+                continue;
+            }
+            let (rx, at, room) = self.posted.remove(0);
+            let mut header = [0u8; 12];
+            header[10] = 1;
+            match self.fault {
+                NetFault::Flags => header[0] = 1,
+                NetFault::Gso => header[1] = 1,
+                NetFault::TwoBuffers => header[10] = 2,
+                _ => {}
+            }
+            let body = if self.fault == NetFault::Runt {
+                &reply[..10]
+            } else {
+                &reply[..]
+            };
+            let written = 12 + body.len() as u32;
+            assert!(written <= room, "the model's reply fits the posted buffer");
+            self.put(at, &header);
+            self.put(at + 12, body);
+            let claimed = if self.fault == NetFault::Overlong {
+                room + 1
+            } else {
+                written
+            };
+            self.complete(0, rx, claimed);
+        }
+    }
+
+    fn reg_read(&mut self, pa: u64, width: Width) -> u32 {
+        let q = self.queues.get(self.selected).copied().unwrap_or_default();
+        match (pa - BAR4, width) {
+            (0x04, Width::B4) => (self.offered >> (32 * self.device_select)) as u32,
+            (0x0C, Width::B4) => (self.driver_features >> (32 * self.driver_select)) as u32,
+            (0x12, Width::B2) => self.queue_count,
+            (0x14, Width::B1) => self.status,
+            (0x15, Width::B1) => 0,
+            (0x18, Width::B2) => q.size,
+            (0x1C, Width::B2) => q.enable,
+            // QEMU's notify offset is the queue index.
+            (0x1E, Width::B2) => self.selected as u32,
+            (off @ 0x2000..=0x2005, Width::B1) => u32::from(GUEST_MAC[(off - 0x2000) as usize]),
+            (0x2008, Width::B2) => self.max_pairs,
+            (off, w) => {
+                self.violations.push(format!("read {off:#x} {w:?}"));
+                0
+            }
+        }
+    }
+
+    fn reg_write(&mut self, pa: u64, width: Width, value: u32) {
+        let half = |old: u64, select: u32, value: u32| {
+            let shift = 32 * select;
+            (old & !(0xFFFF_FFFFu64 << shift)) | (u64::from(value) << shift)
+        };
+        match (pa - BAR4, width) {
+            (0x00, Width::B4) => self.device_select = value,
+            (0x08, Width::B4) => self.driver_select = value,
+            (0x0C, Width::B4) => {
+                self.driver_features = half(self.driver_features, self.driver_select, value)
+            }
+            (0x14, Width::B1) if value == 0 => {
+                self.resets += 1;
+                let stuck = self.stuck_from.is_some_and(|n| self.resets >= n);
+                self.status = u32::from(stuck);
+                self.queues = [NetQueue {
+                    size: 256,
+                    ..NetQueue::default()
+                }; 2];
+                self.posted.clear();
+            }
+            (0x14, Width::B1) => {
+                if value & 0x08 != 0 && self.status & 0x08 == 0 {
+                    self.accepted = Some(self.driver_features);
+                }
+                self.status = value;
+            }
+            (0x16, Width::B2) => {
+                if value >= 2 {
+                    self.violations.push(format!("queue select {value}"));
+                }
+                self.selected = value as usize;
+            }
+            (0x18, Width::B2) => self.queues[self.selected].size = value,
+            (0x1C, Width::B2) => self.queues[self.selected].enable = value,
+            (off @ 0x20..=0x37, Width::B4) => {
+                let ring = ((off - 0x20) / 8) as usize;
+                let q = &mut self.queues[self.selected];
+                q.rings[ring] = half(q.rings[ring], ((off % 8) / 4) as u32, value);
+            }
+            (off @ (0x3000 | 0x3004), Width::B2) => {
+                let q = ((off - 0x3000) / 4) as usize;
+                self.notifies[q] += 1;
+                if value as usize != q {
+                    self.violations.push(format!("notify {q} with {value}"));
+                }
+                self.notify(q);
+            }
+            (off, w) => self
+                .violations
+                .push(format!("write {off:#x} {w:?} {value:#x}")),
+        }
+    }
+}
+
+struct NetHw(Rc<RefCell<NetMachine>>);
+
+impl Regs for NetHw {
+    fn read(&mut self, pa: u64, width: Width) -> u32 {
+        self.0.borrow_mut().reg_read(pa, width)
+    }
+
+    fn write(&mut self, pa: u64, width: Width, value: u32) {
+        self.0.borrow_mut().reg_write(pa, width, value);
+    }
+}
+
+impl RingMemory for NetHw {
+    fn write(&mut self, pa: u64, bytes: &[u8]) {
+        self.0.borrow_mut().put(pa, bytes);
+    }
+
+    fn read(&mut self, pa: u64, out: &mut [u8]) {
+        out.copy_from_slice(&self.0.borrow().get(pa, out.len()));
+    }
+
+    fn store_u16_release(&mut self, pa: u64, value: u16) {
+        self.0.borrow_mut().put(pa, &value.to_le_bytes());
+    }
+
+    fn load_u16_acquire(&mut self, pa: u64) -> u16 {
+        self.0.borrow().u16_at(pa)
+    }
+}
+
+/// An ARP request from `mac` at 10.0.2.15 for the gateway 10.0.2.2.
+fn arp_request(mac: [u8; 6]) -> Vec<u8> {
+    let mut f = vec![0xFF; 6];
+    f.extend(mac);
+    f.extend([0x08, 0x06, 0, 1, 0x08, 0, 6, 4, 0, 1]);
+    f.extend(mac);
+    f.extend([10, 0, 2, 15]);
+    f.extend([0; 6]);
+    f.extend([10, 0, 2, 2]);
+    f
+}
+
+/// The gateway's answer to an ARP request for 10.0.2.2, if `frame` is one.
+fn arp_reply(frame: &[u8]) -> Option<Vec<u8>> {
+    let asks = frame.len() == 42
+        && frame[12..22] == [0x08, 0x06, 0, 1, 0x08, 0, 6, 4, 0, 1]
+        && frame[38..42] == [10, 0, 2, 2];
+    if !asks {
+        return None;
+    }
+    let mut f = frame[6..12].to_vec();
+    f.extend(GATEWAY_MAC);
+    f.extend([0x08, 0x06, 0, 1, 0x08, 0, 6, 4, 0, 2]);
+    f.extend(GATEWAY_MAC);
+    f.extend([10, 0, 2, 2]);
+    f.extend(&frame[22..32]);
+    Some(f)
+}
+
+fn net(
+    machine: NetMachine,
+    device: u16,
+    frames: NetFrames,
+    frame: &[u8],
+    out: &mut [u8; MAX_FRAME],
+) -> (Result<usize, ProbeError>, NetMachine) {
+    let layout = parse(&rng_config(device, true), &rng_bars()).unwrap();
+    let hw = Rc::new(RefCell::new(machine));
+    let (mut regs, mut mem) = (NetHw(hw.clone()), NetHw(hw.clone()));
+    let got = exchange_frame(&layout, &mut regs, &mut mem, frames, frame, out, 4);
+    drop((regs, mem));
+    (got, Rc::try_unwrap(hw).ok().unwrap().into_inner())
+}
+
+#[test]
+fn nuc19_net_probe_exchanges_a_frame() {
+    for device in [0x1041, 0x1000] {
+        let layout = parse(&rng_config(device, true), &rng_bars()).unwrap();
+        let mut regs = NetHw(Rc::new(RefCell::new(NetMachine::new(NetFault::None))));
+        assert_eq!(
+            net_mac(&layout, &mut regs),
+            Ok(Some(GUEST_MAC)),
+            "{device:#x}"
+        );
+        let m = regs.0.borrow();
+        assert_eq!(
+            (m.resets, m.status, m.notifies),
+            (2, 0, [0, 0]),
+            "MAC read runs no queue"
+        );
+        drop(m);
+
+        let request = arp_request(GUEST_MAC);
+        let mut out = [0xEE; MAX_FRAME];
+        let (got, m) = net(
+            NetMachine::new(NetFault::None),
+            device,
+            NET_FRAMES,
+            &request,
+            &mut out,
+        );
+        let reply = arp_reply(&request).unwrap();
+        assert_eq!(got, Ok(reply.len()), "{device:#x}");
+        assert_eq!(&out[..reply.len()], &reply[..]);
+        assert!(
+            out[reply.len()..].iter().all(|b| *b == 0xEE),
+            "nothing past the frame"
+        );
+        assert_eq!(m.sent, vec![request.clone()], "the frame left exactly once");
+        // Only VERSION_1, MAC and STATUS: never the MTU, offloads, merged
+        // buffers, a control queue or more queue pairs.
+        assert_eq!(
+            m.accepted,
+            Some(VIRTIO_F_VERSION_1 | NET_F_MAC | NET_F_STATUS)
+        );
+        assert_eq!((m.notifies, m.resets, m.status), ([1, 1], 2, 0));
+        assert_eq!(m.violations, Vec::<String>::new(), "{device:#x}");
+    }
+    // A function without a MAC reports none.
+    let layout = parse(&rng_config(0x1041, true), &rng_bars()).unwrap();
+    let mut bare = NetMachine::new(NetFault::None);
+    bare.offered &= !NET_F_MAC;
+    let mut regs = NetHw(Rc::new(RefCell::new(bare)));
+    assert_eq!(net_mac(&layout, &mut regs), Ok(None));
+    assert_eq!(regs.0.borrow().violations, Vec::<String>::new());
+}
+
+#[test]
+fn nuc19_net_probe_fails_closed() {
+    let request = arp_request(GUEST_MAC);
+    let overlong = ProbeError::Ring(RingIoError::Guard(GuardError::UsedOverlong));
+    for (fault, want) in [
+        (NetFault::NoReply, ProbeError::Timeout),
+        (NetFault::Runt, ProbeError::BadFrame),
+        (NetFault::Flags, ProbeError::BadFrame),
+        (NetFault::Gso, ProbeError::BadFrame),
+        (NetFault::TwoBuffers, ProbeError::BadFrame),
+        (NetFault::Overlong, overlong),
+        (NetFault::TxWrites, overlong),
+    ] {
+        let mut out = [0xEE; MAX_FRAME];
+        let (got, m) = net(
+            NetMachine::new(fault),
+            0x1041,
+            NET_FRAMES,
+            &request,
+            &mut out,
+        );
+        assert_eq!(got, Err(want), "{fault:?}");
+        assert!(out.iter().all(|b| *b == 0xEE), "{fault:?}: nothing copied");
+        assert_eq!((m.resets, m.status), (2, 0), "{fault:?}: reset after");
+        assert_eq!(m.violations, Vec::<String>::new(), "{fault:?}");
+    }
+    // A function with only a receive queue fails start, after a reset.
+    let mut one = NetMachine::new(NetFault::None);
+    one.queue_count = 1;
+    let mut out = [0; MAX_FRAME];
+    let (got, m) = net(one, 0x1041, NET_FRAMES, &request, &mut out);
+    assert_eq!(
+        got,
+        Err(ProbeError::Transport(PciError::QueueUnavailable(1)))
+    );
+    assert_eq!((m.status, m.notifies, m.sent.len()), (0, [0, 0], 0));
+    // Refusals before start touch no register.
+    let mut shared = NET_FRAMES;
+    shared.transmit.buffer = shared.receive.buffer;
+    let mut crossed = NET_FRAMES;
+    crossed.transmit.used = crossed.receive.desc;
+    let mut odd = NET_FRAMES;
+    odd.transmit.avail += 8;
+    for (device, frames, len, want) in [
+        (0x1041, NET_FRAMES, 13, ProbeError::Request(13)),
+        (
+            0x1041,
+            NET_FRAMES,
+            MAX_FRAME + 1,
+            ProbeError::Request(MAX_FRAME + 1),
+        ),
+        (
+            0x1041,
+            shared,
+            42,
+            ProbeError::SharedFrame(NET_FRAMES.receive.buffer),
+        ),
+        (
+            0x1041,
+            crossed,
+            42,
+            ProbeError::SharedFrame(NET_FRAMES.receive.desc),
+        ),
+        (
+            0x1041,
+            odd,
+            42,
+            ProbeError::Unaligned(NET_FRAMES.transmit.avail + 8),
+        ),
+        (
+            0x1044,
+            NET_FRAMES,
+            42,
+            ProbeError::WrongDevice(VirtioDeviceClass::Entropy),
+        ),
+    ] {
+        let frame = vec![0u8; len];
+        let (got, m) = net(
+            NetMachine::new(NetFault::None),
+            device,
+            frames,
+            &frame,
+            &mut out,
+        );
+        assert_eq!(got, Err(want));
+        assert_eq!((m.resets, m.sent.len()), (0, 0), "{want:?}");
+    }
+    // A reset that never completes poisons the frames; without frames it
+    // is the transport's refusal.
+    let mut stuck = NetMachine::new(NetFault::None);
+    stuck.stuck_from = Some(2);
+    let (got, m) = net(stuck, 0x1041, NET_FRAMES, &request, &mut out);
+    assert_eq!(got, Err(ProbeError::FramesPoisoned));
+    assert_eq!(
+        m.sent,
+        vec![request.clone()],
+        "poisoned even after a good exchange"
+    );
+    let layout = parse(&rng_config(0x1041, true), &rng_bars()).unwrap();
+    let mut stuck = NetMachine::new(NetFault::None);
+    stuck.stuck_from = Some(2);
+    let mut regs = NetHw(Rc::new(RefCell::new(stuck)));
+    assert_eq!(
+        net_mac(&layout, &mut regs),
+        Err(ProbeError::Transport(PciError::ResetTimeout))
+    );
+    let layout = parse(&rng_config(0x1044, true), &rng_bars()).unwrap();
+    let mut regs = NetHw(Rc::new(RefCell::new(NetMachine::new(NetFault::None))));
+    assert_eq!(
+        net_mac(&layout, &mut regs),
+        Err(ProbeError::WrongDevice(VirtioDeviceClass::Entropy))
+    );
+    assert_eq!(regs.0.borrow().resets, 0);
+    // The single-queue probes refuse a shared frame too.
+    let mut doubled = FRAMES;
+    doubled.used = doubled.desc;
+    let (got, m) = probe(
+        Machine::new(true, Fault::None),
+        0x1044,
+        true,
+        doubled,
+        &mut [0; 8],
+    );
+    assert_eq!(got, Err(ProbeError::SharedFrame(DESC)));
+    assert_eq!(m.bus.resets, 0);
+}
+
+#[test]
+fn nuc19_net_probe_resolves_the_gateway_through_net01() {
+    // The path a native marker takes: a payload waits on the gateway, NET.01
+    // builds the request, the probe carries it and the answer, and NET.01
+    // resolves the gateway from it and releases the payload.
+    let layout = parse(&rng_config(0x1041, true), &rng_bars()).unwrap();
+    let mut regs = NetHw(Rc::new(RefCell::new(NetMachine::new(NetFault::None))));
+    let mac = net_mac(&layout, &mut regs).unwrap().unwrap();
+    let (guest, gateway) = ([10, 0, 2, 15], [10, 0, 2, 2]);
+    let mut neighbors = NeighborTable::new();
+    let mut alloc = AllocBudget::unlimited();
+    assert_eq!(
+        neighbors.queue_for_ip(gateway, 7, &mut alloc),
+        Ok(false),
+        "unresolved: the payload waits and a request goes out"
+    );
+    let request = ArpPacket {
+        oper: 1,
+        sha: mac,
+        spa: guest,
+        tha: [0; 6],
+        tpa: gateway,
+    };
+    let mut arp = [0u8; 28];
+    let n = encode_arp(request, &mut arp).unwrap();
+    let mut frame = [0u8; 64];
+    let ether = EthHeader {
+        dst: [0xFF; 6],
+        src: mac,
+        ethertype: ETHERTYPE_ARP,
+    };
+    let len = encode_eth(ether, &arp[..n], &mut frame).unwrap();
+    assert_eq!(
+        &frame[..len],
+        &arp_request(mac)[..],
+        "NET.01 and the fixture build the same request"
+    );
+    let mut out = [0u8; MAX_FRAME];
+    let (got, m) = net(
+        NetMachine::new(NetFault::None),
+        0x1041,
+        NET_FRAMES,
+        &frame[..len],
+        &mut out,
+    );
+    let received = got.unwrap();
+    let (eth, payload) = decode_eth(&out[..received]).unwrap();
+    assert_eq!(
+        (eth.dst, eth.src, eth.ethertype),
+        (mac, GATEWAY_MAC, ETHERTYPE_ARP)
+    );
+    assert_eq!(neighbors.process_arp_frame(payload, 0, &mut alloc), Ok(1));
+    assert_eq!(neighbors.lookup(gateway), Some(GATEWAY_MAC));
+    assert_eq!(neighbors.released_payloads(), &[7]);
+    assert_eq!(m.violations, Vec::<String>::new());
+}
+
+const MQ_MSIX: MsixWindow = MsixWindow {
+    table_pa: 0xFEB0_0000,
+    table_len: 0x1000,
+    pba_pa: 0xFEB0_0800,
+    pba_len: 0x800,
+};
+const MQ: u64 = VIRTIO_NET_F_CTRL_VQ | VIRTIO_NET_F_MQ;
+const MQ_DATA: u64 = 99;
+
+fn negotiate_net(features: u64, max_pairs: u16) -> Result<VirtqueueGuard, GuardError> {
+    VirtqueueGuard::negotiate(
+        VirtioDeviceClass::Net,
+        false,
+        features,
+        true,
+        false,
+        MQ_MSIX,
+        max_pairs,
+    )
+}
+
+#[test]
+fn nuc19_guard_takes_net_multiqueue_only_with_its_control_queue() {
+    let layout = parse(&rng_config(0x1041, true), &rng_bars()).unwrap();
+    let start = |offered: u64, max_pairs: u32| {
+        let mut machine = NetMachine::new(NetFault::None);
+        (machine.offered, machine.max_pairs) = (offered, max_pairs);
+        let mut regs = NetHw(Rc::new(RefCell::new(machine)));
+        let started = layout.start(&mut regs, u64::MAX).unwrap();
+        let guard = started.guard(&mut regs, false);
+        let m = regs.0.borrow();
+        (m.accepted.unwrap(), guard, m.violations.clone())
+    };
+    // Offered together, acknowledged together, and the guard takes the
+    // device's own pair count.
+    let (accepted, guard, violations) = start(NET_OFFERED, 4);
+    assert_eq!(accepted & MQ, MQ);
+    let guard = guard.unwrap();
+    assert_eq!(
+        (guard.net_control_queue(), guard.active_mq_pairs()),
+        (Some(8), 1)
+    );
+    assert_eq!(violations, Vec::<String>::new());
+    // One without the other: neither is acknowledged, the count is never read
+    // (the model flags any read it does not serve), and there is one pair.
+    for half in [VIRTIO_NET_F_CTRL_VQ, VIRTIO_NET_F_MQ] {
+        let (accepted, guard, violations) = start(NET_OFFERED & !half, 0);
+        assert_eq!(accepted & MQ, 0, "{half:#x}");
+        assert_eq!(guard.unwrap().net_control_queue(), None);
+        assert_eq!(violations, Vec::<String>::new());
+    }
+    // The device's count is bounded: none, so many that the control queue's
+    // index would not fit a 16-bit queue select, or wider than its field.
+    for bad in [0, 0x8000, 0xFFFF, 0x1_0004] {
+        let (_, guard, _) = start(NET_OFFERED, bad);
+        assert_eq!(
+            guard.err(),
+            Some(PciError::Guard(GuardError::InvalidConfig)),
+            "{bad:#x}"
+        );
+    }
+    let (_, guard, _) = start(NET_OFFERED, 0x7FFF);
+    assert_eq!(guard.unwrap().net_control_queue(), Some(0xFFFE));
+    // The guard checks the dependency itself, whoever negotiates.
+    for half in [VIRTIO_NET_F_CTRL_VQ, VIRTIO_NET_F_MQ] {
+        assert_eq!(
+            negotiate_net(VIRTIO_F_VERSION_1 | half, 4).err(),
+            Some(GuardError::MqWithoutControlQueue)
+        );
+    }
+    // Without them a network function has one pair, whatever the caller
+    // claims; for any other class the bits mean something else.
+    let mut b = AllocBudget::unlimited();
+    let mut single = negotiate_net(VIRTIO_F_VERSION_1, 4).unwrap();
+    assert_eq!(single.net_control_queue(), None);
+    assert_eq!(
+        single.validate_net_mq_command(1, &mut b),
+        Err(GuardError::InvalidMqCommand)
+    );
+    let mut block = VirtqueueGuard::negotiate(
+        VirtioDeviceClass::Block,
+        false,
+        VIRTIO_F_VERSION_1 | MQ,
+        true,
+        false,
+        MQ_MSIX,
+        4,
+    )
+    .unwrap();
+    assert_eq!(block.net_control_queue(), None);
+    // ... and its queues past the first two are not pairs.
+    let rw = Rights::READ.union(Rights::WRITE);
+    for i in 1..=3 {
+        block
+            .register_buffer(i, 0x10 + i, 4096, rw, false, false, &mut b)
+            .unwrap();
+    }
+    block
+        .register_buffer(MQ_DATA, 0x20, 4096, rw, false, false, &mut b)
+        .unwrap();
+    block.create_guarded_queue(2, 64, 1, 2, 3, &mut b).unwrap();
+    let write = [(64, DmaDirection::DeviceWrite)];
+    assert!(
+        block
+            .poll_submit_chain(2, &mq_chain(&mut 0, &write), &mut b)
+            .is_ok()
+    );
+}
+
+/// A four-pair network guard: each pair's receive queue (0, 2, 4, 6), the
+/// control queue 8 and one data buffer.
+fn mq_guard() -> (VirtqueueGuard, AllocBudget) {
+    let mut g = negotiate_net(VIRTIO_F_VERSION_1 | MQ, 4).unwrap();
+    let mut b = AllocBudget::unlimited();
+    let rw = Rights::READ.union(Rights::WRITE);
+    for (n, queue) in [0u16, 2, 4, 6, 8].into_iter().enumerate() {
+        let h = 10 + 3 * n as u64;
+        for i in h..h + 3 {
+            g.register_buffer(i, 0x1000 + i, 4096, rw, false, false, &mut b)
+                .unwrap();
+        }
+        g.create_guarded_queue(queue, 64, h, h + 1, h + 2, &mut b)
+            .unwrap();
+    }
+    g.register_buffer(MQ_DATA, 0x2000, 1 << 16, rw, false, false, &mut b)
+        .unwrap();
+    (g, b)
+}
+
+/// A chain of `parts` in the data buffer, each at a fresh offset.
+fn mq_chain(at: &mut u64, parts: &[(u64, DmaDirection)]) -> Vec<GuardDescRequest> {
+    parts
+        .iter()
+        .map(|&(len, direction)| {
+            *at += 64;
+            GuardDescRequest {
+                buf_handle: MQ_DATA,
+                offset: *at,
+                len,
+                direction,
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn nuc19_guard_refuses_invalid_mq_commands() {
+    use DmaDirection::{DeviceRead as R, DeviceWrite as W};
+    let (mut g, mut b) = mq_guard();
+    let mut at = 0;
+    let command = [(2, R), (2, R), (1, W)];
+    let invalid = Err(GuardError::InvalidMqCommand);
+    let last = |g: &VirtqueueGuard| g.refusals().last().map(|r| (r.error, r.detail));
+    // Nothing authorized: the control queue admits nothing, and only the
+    // first pair runs. Each refusal is recorded with its queue.
+    assert_eq!(
+        g.poll_submit_chain(8, &mq_chain(&mut at, &command), &mut b)
+            .err(),
+        Some(GuardError::InvalidMqCommand)
+    );
+    assert_eq!(last(&g), Some((GuardError::InvalidMqCommand, 8)));
+    assert_eq!(
+        g.poll_submit_chain(2, &mq_chain(&mut at, &[(64, W)]), &mut b)
+            .err(),
+        Some(GuardError::QueuePairInactive)
+    );
+    assert_eq!(last(&g), Some((GuardError::QueuePairInactive, 2)));
+    assert!(
+        g.poll_submit_chain(0, &mq_chain(&mut at, &[(64, W)]), &mut b)
+            .is_ok()
+    );
+    // Hostile framing: too short, too long, the wrong class or command, no
+    // pairs or more than the device has. Each is recorded; none is pending.
+    let hostile: [&[u8]; 7] = [
+        &[],
+        &[4, 0, 3],
+        &[4, 0, 3, 0, 0],
+        &[5, 0, 3, 0],
+        &[4, 1, 3, 0],
+        &[4, 0, 0, 0],
+        &[4, 0, 5, 0],
+    ];
+    for bad in hostile {
+        let before = g.refusals().len();
+        assert_eq!(g.authorize_net_control(bad, &mut b), invalid, "{bad:?}");
+        assert_eq!(g.refusals().len(), before + 1, "{bad:?} recorded");
+    }
+    assert_eq!(
+        g.poll_submit_chain(8, &mq_chain(&mut at, &command), &mut b)
+            .err(),
+        Some(GuardError::InvalidMqCommand)
+    );
+    // An exact command: one at a time, and published once, in its own shape.
+    assert_eq!(g.authorize_net_control(&[4, 0, 3, 0], &mut b), Ok(3));
+    assert_eq!(g.authorize_net_control(&[4, 0, 2, 0], &mut b), invalid);
+    let epoch = g.reset_epoch();
+    assert_eq!(
+        g.reconcile_net_control(epoch, 1, 0, &mut b),
+        invalid,
+        "a reply before publication"
+    );
+    let shapes: [&[(u64, DmaDirection)]; 4] = [
+        &[(2, R), (1, W)],
+        &[(4, R), (2, W)],
+        &[(6, R), (1, W)],
+        &[(4, R)],
+    ];
+    for shape in shapes {
+        assert_eq!(
+            g.poll_submit_chain(8, &mq_chain(&mut at, shape), &mut b)
+                .err(),
+            Some(GuardError::InvalidMqCommand),
+            "{shape:?}"
+        );
+    }
+    assert!(
+        g.poll_submit_chain(8, &mq_chain(&mut at, &command), &mut b)
+            .is_ok()
+    );
+    assert_eq!(
+        g.poll_submit_chain(8, &mq_chain(&mut at, &command), &mut b)
+            .err(),
+        Some(GuardError::InvalidMqCommand),
+        "one publication per authorization"
+    );
+    // The reply counts only in its own epoch. OK activates the count.
+    assert_eq!(g.reconcile_net_control(epoch + 1, 1, 0, &mut b), invalid);
+    assert_eq!(g.active_mq_pairs(), 1);
+    assert_eq!(g.reconcile_net_control(epoch, 1, 0, &mut b), Ok(3));
+    assert_eq!(
+        g.reconcile_net_control(epoch, 1, 0, &mut b),
+        invalid,
+        "a duplicate reply"
+    );
+    assert_eq!(g.verify_invariants(), Ok(()));
+    for queue in [2, 4] {
+        assert!(
+            g.poll_submit_chain(queue, &mq_chain(&mut at, &[(64, W)]), &mut b)
+                .is_ok()
+        );
+    }
+    assert_eq!(
+        g.poll_submit_chain(6, &mq_chain(&mut at, &[(64, W)]), &mut b)
+            .err(),
+        Some(GuardError::QueuePairInactive)
+    );
+    let ask = |g: &mut VirtqueueGuard, b: &mut AllocBudget, at: &mut u64, pairs: u8| {
+        g.authorize_net_control(&[4, 0, pairs, 0], b).unwrap();
+        g.poll_submit_chain(8, &mq_chain(at, &command), b).unwrap();
+    };
+    // ERR keeps the previous count.
+    ask(&mut g, &mut b, &mut at, 4);
+    assert_eq!(g.reconcile_net_control(epoch, 1, 1, &mut b), Ok(3));
+    // A reply that writes other than one byte, or any other ack, is refused
+    // and falls back to one pair.
+    for (written, ack) in [(0, 0), (2, 0), (1, 7), (1, 0xFF)] {
+        ask(&mut g, &mut b, &mut at, 2);
+        assert_eq!(
+            g.reconcile_net_control(epoch, written, ack, &mut b),
+            invalid,
+            "{written} {ack}"
+        );
+        assert_eq!(g.active_mq_pairs(), 1, "{written} {ack}");
+        assert_eq!(
+            last(&g),
+            Some((
+                GuardError::InvalidMqCommand,
+                u64::from(written) << 8 | u64::from(ack)
+            ))
+        );
+    }
+    // A reset voids a command in flight and returns to one pair; the old
+    // reply is refused in the new epoch.
+    ask(&mut g, &mut b, &mut at, 2);
+    assert_eq!(g.reconcile_net_control(epoch, 1, 0, &mut b), Ok(2));
+    ask(&mut g, &mut b, &mut at, 4);
+    let next = g.begin_device_reset(false);
+    assert_eq!(g.active_mq_pairs(), 1);
+    assert_eq!(g.reconcile_net_control(epoch, 1, 0, &mut b), invalid);
+    assert_eq!(g.reconcile_net_control(next, 1, 0, &mut b), invalid);
+    g.complete_verified_reset(next, true, &mut b).unwrap();
+    assert_eq!(
+        g.poll_submit_chain(2, &mq_chain(&mut at, &[(64, W)]), &mut b)
+            .err(),
+        Some(GuardError::QueuePairInactive)
+    );
+    // The new epoch asks afresh.
+    assert_eq!(g.authorize_net_control(&[4, 0, 2, 0], &mut b), Ok(2));
+    assert_eq!(g.verify_invariants(), Ok(()));
+}
+
+fn write_many(machine: Machine, first: u64, data: &[u8]) -> (Result<u64, ProbeError>, Machine) {
+    let layout = parse(&rng_config(0x1042, true), &rng_bars()).unwrap();
+    let hw = Rc::new(RefCell::new(machine));
+    let (mut regs, mut mem) = (Hw(hw.clone()), Hw(hw.clone()));
+    let got = write_sectors(&layout, &mut regs, &mut mem, FRAMES, first, data, 4);
+    drop((regs, mem));
+    (got, Rc::try_unwrap(hw).ok().unwrap().into_inner())
+}
+
+/// A disk offering `extra` on top of the ring features, with `blk_fault`.
+fn disk_offering(extra: u64, blk_fault: BlkFault) -> Machine {
+    let mut m = block(blk_fault);
+    m.bus.extra = extra;
+    m
+}
+
+fn pattern(tag: u8, len: usize) -> Vec<u8> {
+    (0..len).map(|i| tag ^ (i as u8).wrapping_mul(13)).collect()
+}
+
+#[test]
+fn nuc19_block_probe_writes_durably() {
+    // Without FLUSH the cache is write-through: each completed write is on
+    // the disk, and no flush is sent.
+    let data = pattern(0x5A, 2 * 512);
+    let (got, m) = write_many(disk_offering(0, BlkFault::None), 5, &data);
+    assert_eq!(got, Ok(8));
+    assert_eq!(&m.dev.disk.as_ref().unwrap()[5 * 512..7 * 512], &data[..]);
+    assert_eq!(m.dev.ops, vec![(1, 5), (1, 6)]);
+    assert!(m.dev.cache.is_empty());
+    let untouched = disk(8);
+    assert_eq!(
+        &m.dev.disk.as_ref().unwrap()[..5 * 512],
+        &untouched[..5 * 512]
+    );
+    // With FLUSH the cache is write-back: a flush follows the writes, and the
+    // whole page is on the disk, not only in the cache. CONFIG_WCE is never
+    // negotiated, so the cache mode follows from FLUSH alone.
+    let page = pattern(0xC3, 4096);
+    let (got, m) = write_many(
+        disk_offering(BLK_F_FLUSH | BLK_F_CONFIG_WCE, BlkFault::None),
+        0,
+        &page,
+    );
+    assert_eq!(got, Ok(8));
+    assert_eq!(m.bus.driver_features & BLK_F_CONFIG_WCE, 0);
+    assert_ne!(m.bus.driver_features & BLK_F_FLUSH, 0);
+    let mut want: Vec<(u32, u64)> = (0..8).map(|s| (1, s)).collect();
+    want.push((4, 0));
+    assert_eq!(m.dev.ops, want);
+    assert!(m.dev.cache.is_empty(), "flushed");
+    assert_eq!(m.dev.disk.as_ref().unwrap(), &page);
+    assert_eq!(
+        (m.dev.violations.clone(), m.bus.unexpected.clone()),
+        (Vec::<String>::new(), Vec::<String>::new())
+    );
+    // A flush names sector 0 whatever the writes named.
+    let (got, later) = write_many(disk_offering(BLK_F_FLUSH, BlkFault::None), 3, &data);
+    assert_eq!(got, Ok(8));
+    assert_eq!(later.dev.ops, vec![(1, 3), (1, 4), (4, 0)]);
+    assert_eq!(later.dev.violations, Vec::<String>::new());
+    assert_eq!(
+        &later.dev.disk.as_ref().unwrap()[3 * 512..5 * 512],
+        &data[..]
+    );
+    // A later session reads back what was written.
+    let mut back = [0u8; 4096];
+    let (got, m) = read_many(m, 0, &mut back);
+    assert_eq!(got, Ok(8));
+    assert_eq!(&back[..], &page[..]);
+    assert_eq!((m.bus.status, m.bus.enable), (0, 0), "reset after");
+}
+
+#[test]
+fn nuc19_block_probe_write_fails_closed() {
+    let data = pattern(0x11, 3 * 512);
+    let original = disk(8);
+    // A read-only disk, or a range past the end or past 2^64, publishes
+    // nothing and changes nothing.
+    for (extra, first, want) in [
+        (BLK_F_RO, 0, ProbeError::ReadOnly),
+        (
+            0,
+            6,
+            ProbeError::Beyond {
+                sector: 8,
+                capacity: 8,
+            },
+        ),
+        (
+            0,
+            u64::MAX - 1,
+            ProbeError::Beyond {
+                sector: u64::MAX,
+                capacity: 8,
+            },
+        ),
+    ] {
+        let (got, m) = write_many(disk_offering(extra, BlkFault::None), first, &data);
+        assert_eq!(got, Err(want));
+        assert!(m.dev.ops.is_empty(), "{want:?}: nothing published");
+        assert_eq!(m.dev.disk.as_ref().unwrap(), &original);
+        assert_eq!((m.bus.status, m.bus.enable), (0, 0), "{want:?}: reset");
+        assert_eq!(m.dev.violations, Vec::<String>::new());
+    }
+    // An empty, ragged or over-a-page buffer touches no register.
+    for len in [0, 511, 513, 4608] {
+        let (got, m) = write_many(block(BlkFault::None), 0, &vec![0; len]);
+        assert_eq!(got, Err(ProbeError::Request(len)));
+        assert_eq!(m.bus.resets, 0, "{len}");
+    }
+    // A failure partway stops at that sector: earlier sectors were written,
+    // later ones were not asked for, and no flush is sent.
+    for (fault, want) in [
+        (BlkFault::IoErrFrom(1), ProbeError::BlockStatus(1)),
+        (BlkFault::SkipStatusFrom(1), ProbeError::BlockStatus(0xFF)),
+    ] {
+        let (got, m) = write_many(disk_offering(BLK_F_FLUSH, fault), 0, &data);
+        assert_eq!(got, Err(want), "{fault:?}");
+        assert_eq!(m.dev.ops, vec![(1, 0), (1, 1)], "{fault:?}");
+        assert_eq!((m.bus.status, m.bus.enable), (0, 0), "{fault:?}");
+    }
+    // A flush that fails, is unsupported or never answers is refused, and
+    // the writes stay in the volatile cache: not durable.
+    for (fault, want) in [
+        (BlkFault::FlushStatus(1), ProbeError::BlockStatus(1)),
+        (BlkFault::FlushStatus(2), ProbeError::BlockStatus(2)),
+        (BlkFault::FlushSilent, ProbeError::BlockStatus(0xFF)),
+    ] {
+        let (got, m) = write_many(disk_offering(BLK_F_FLUSH, fault), 0, &data);
+        assert_eq!(got, Err(want), "{fault:?}");
+        assert_eq!(m.dev.ops, vec![(1, 0), (1, 1), (1, 2), (4, 0)], "{fault:?}");
+        assert_eq!(m.dev.cache.len(), 3, "{fault:?}: still volatile");
+        assert_eq!(m.dev.disk.as_ref().unwrap(), &original, "{fault:?}");
+    }
+    // A device that never answers times out, and is reset.
+    let mut silent = disk_offering(0, BlkFault::None);
+    silent.bus.silent = true;
+    let (got, m) = write_many(silent, 0, &data);
+    assert_eq!(got, Err(ProbeError::Timeout));
+    assert_eq!((m.bus.status, m.bus.enable), (0, 0));
 }

@@ -69,7 +69,7 @@ use fos_nucleus_region::vfs::{NodeKind, PosixCred, ProbeState, VfsError, VfsRunt
 use fos_nucleus_region::virtqueue_guard::{
     DmaDirection, GuardDescRequest, GuardError, MAX_GPU_SG_PAGES, MsixWindow, TransportMode,
     VIRTIO_F_ACCESS_PLATFORM, VIRTIO_F_RING_INDIRECT_DESC, VIRTIO_F_RING_PACKED,
-    VIRTIO_F_VERSION_1, VirtioDeviceClass, VirtqueueGuard,
+    VIRTIO_F_VERSION_1, VIRTIO_NET_F_CTRL_VQ, VIRTIO_NET_F_MQ, VirtioDeviceClass, VirtqueueGuard,
 };
 use fos_nucleus_region::warden::{
     ApprovalGrant, DecisionContext, DecisionOutcome, DecisionReason,
@@ -3743,6 +3743,144 @@ fn cmd_nuc19(case_id: &str) -> Result<(), String> {
             g.verify_invariants().map_err(|e| format!("{e:?}"))?;
             println!(
                 "{{\"status\":\"passed\",\"unit\":\"fos-7r5m\",\"case\":\"{case_id}\",\"packed_rejected\":true,\"msix_16k_alias_rejected\":true,\"refusals\":{}}}",
+                g.refusals().len()
+            );
+            Ok(())
+        }
+        "fos-05yk-invalid-mq-commands-refused" => {
+            use DmaDirection::{DeviceRead as R, DeviceWrite as W};
+            let err = |e: GuardError| format!("{e:?}");
+            let net = |features: u64, pairs: u16| {
+                VirtqueueGuard::negotiate(
+                    VirtioDeviceClass::Net,
+                    false,
+                    VIRTIO_F_VERSION_1 | features,
+                    true,
+                    false,
+                    msix,
+                    pairs,
+                )
+            };
+            let both = VIRTIO_NET_F_CTRL_VQ | VIRTIO_NET_F_MQ;
+            // Half of the pair, or a pair count the device cannot have, is
+            // refused at negotiation.
+            if net(VIRTIO_NET_F_CTRL_VQ, 4).err() != Some(GuardError::MqWithoutControlQueue)
+                || net(VIRTIO_NET_F_MQ, 4).err() != Some(GuardError::MqWithoutControlQueue)
+                || net(both, 0).err() != Some(GuardError::InvalidConfig)
+            {
+                return Err("half of CTRL_VQ+MQ or zero pairs negotiated".into());
+            }
+            let mut g = net(both, 4).map_err(err)?;
+            let rw = Rights::READ.union(Rights::WRITE);
+            for (n, queue) in [0u16, 2, 8].into_iter().enumerate() {
+                let h = 10 + 3 * n as u64;
+                for i in h..h + 3 {
+                    g.register_buffer(i, 0x300 + i, 4096, rw, false, false, &mut alloc)
+                        .map_err(err)?;
+                }
+                g.create_guarded_queue(queue, 16, h, h + 1, h + 2, &mut alloc)
+                    .map_err(err)?;
+            }
+            g.register_buffer(99, 0x400, 4096, rw, false, false, &mut alloc)
+                .map_err(err)?;
+            let mut at = 0u64;
+            let mut chain = |parts: &[(u64, DmaDirection)]| -> Vec<GuardDescRequest> {
+                parts
+                    .iter()
+                    .map(|&(len, direction)| {
+                        at += 64;
+                        GuardDescRequest {
+                            buf_handle: 99,
+                            offset: at,
+                            len,
+                            direction,
+                        }
+                    })
+                    .collect()
+            };
+            let command = [(2, R), (2, R), (1, W)];
+            let invalid = Some(GuardError::InvalidMqCommand);
+            // Nothing authorized: the control queue admits nothing and only
+            // the first pair runs.
+            if g.poll_submit_chain(8, &chain(&command), &mut alloc).err() != invalid
+                || g.poll_submit_chain(2, &chain(&[(64, W)]), &mut alloc).err()
+                    != Some(GuardError::QueuePairInactive)
+            {
+                return Err("unauthorized control chain or inactive pair admitted".into());
+            }
+            // Hostile framing: short, long, wrong class or command, no pairs,
+            // more pairs than the device has.
+            let hostile: [&[u8]; 7] = [
+                &[],
+                &[4, 0, 3],
+                &[4, 0, 3, 0, 0],
+                &[5, 0, 3, 0],
+                &[4, 1, 3, 0],
+                &[4, 0, 0, 0],
+                &[4, 0, 5, 0],
+            ];
+            if let Some(bad) = hostile
+                .into_iter()
+                .find(|bad| g.authorize_net_control(bad, &mut alloc).err() != invalid)
+            {
+                return Err(format!("hostile MQ command {bad:?} authorized"));
+            }
+            // One exact command at a time, published once in its own shape,
+            // and answered only in its own epoch.
+            if g.authorize_net_control(&[4, 0, 2, 0], &mut alloc) != Ok(2)
+                || g.authorize_net_control(&[4, 0, 3, 0], &mut alloc).err() != invalid
+            {
+                return Err("a second MQ command authorized while one is pending".into());
+            }
+            let epoch = g.reset_epoch();
+            if g.reconcile_net_control(epoch, 1, 0, &mut alloc).err() != invalid {
+                return Err("a reply accepted before publication".into());
+            }
+            let shapes: [&[(u64, DmaDirection)]; 4] = [
+                &[(2, R), (1, W)],
+                &[(4, R), (2, W)],
+                &[(6, R), (1, W)],
+                &[(4, R)],
+            ];
+            if let Some(shape) = shapes
+                .into_iter()
+                .find(|shape| g.poll_submit_chain(8, &chain(shape), &mut alloc).err() != invalid)
+            {
+                return Err(format!("control chain {shape:?} admitted"));
+            }
+            if g.poll_submit_chain(8, &chain(&command), &mut alloc)
+                .is_err()
+                || g.poll_submit_chain(8, &chain(&command), &mut alloc).err() != invalid
+            {
+                return Err("the command was not published exactly once".into());
+            }
+            if g.reconcile_net_control(epoch + 1, 1, 0, &mut alloc).err() != invalid
+                || g.active_mq_pairs() != 1
+            {
+                return Err("a forged-epoch reply changed the pair count".into());
+            }
+            if g.reconcile_net_control(epoch, 1, 0, &mut alloc) != Ok(2)
+                || g.reconcile_net_control(epoch, 1, 0, &mut alloc).err() != invalid
+                || g.poll_submit_chain(2, &chain(&[(64, W)]), &mut alloc)
+                    .is_err()
+            {
+                return Err("an acknowledged command did not open exactly pair 1".into());
+            }
+            // A reset runs one pair again.
+            let next = g.begin_device_reset(false);
+            g.complete_verified_reset(next, true, &mut alloc)
+                .map_err(err)?;
+            if g.active_mq_pairs() != 1
+                || g.poll_submit_chain(2, &chain(&[(64, W)]), &mut alloc).err()
+                    != Some(GuardError::QueuePairInactive)
+            {
+                return Err("reset kept the second pair".into());
+            }
+            g.verify_invariants().map_err(err)?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-05yk\",\"case\":\"{case_id}\",\"half_pair_refused\":true,\"hostile_commands_refused\":{},\"bad_shapes_refused\":{},\"forged_epoch_refused\":true,\"pairs_after_ack\":2,\"pairs_after_reset\":1,\"refusals\":{}}}",
+                hostile.len(),
+                shapes.len(),
                 g.refusals().len()
             );
             Ok(())

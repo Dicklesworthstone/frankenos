@@ -534,3 +534,33 @@ fn drv02_disk_over_split_ring_end_to_end() {
     assert_eq!(back, bytes);
     assert!(ring.census() && disk.census());
 }
+
+#[test]
+fn drv02_reset_forgets_chains_but_never_reuses_tokens() {
+    let (mut bus, mut ring, mut dev) = setup();
+    let chain = [desc(0x8000, 16, false), desc(0x9000, 1, true)];
+    let before: Vec<Token> = (0..3)
+        .map(|_| ring.submit(&mut bus, &chain).unwrap())
+        .collect();
+    // The device completes the first chain, but is reset before the driver
+    // reaps it: the completion goes with the rings.
+    let (head, _) = dev.pop(&bus).unwrap();
+    dev.complete(&mut bus, u32::from(head), 1);
+    ring.reset(&mut bus).unwrap();
+    assert_eq!((ring.in_flight(), ring.free_descriptors()), (0, 8));
+    assert_eq!(ring.reap(&bus), Ok(None));
+    assert!(ring.census());
+    // The reset device starts from index 0; the ring's tokens do not.
+    let mut dev = Device::new(LAYOUT);
+    let after = ring.submit(&mut bus, &chain).unwrap();
+    assert!(before.iter().all(|t| t.0 < after.0), "{before:?} {after:?}");
+    let (head, _) = dev.pop(&bus).unwrap();
+    dev.complete(&mut bus, u32::from(head), 1);
+    assert_eq!(
+        ring.reap(&bus),
+        Ok(Some(Completion {
+            token: after,
+            written: 1
+        }))
+    );
+}

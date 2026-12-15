@@ -4,9 +4,10 @@
 //! Simulated evidence about the driver core and the peer only.
 
 use fos_drv_virtio::net::{
-    ETH_HDR_LEN, NET_ACCEPTED, NET_F_CTRL_VQ, NET_F_GUEST_CSUM, NET_F_HOST_TSO4, NET_F_MAC,
-    NET_F_MQ, NET_F_MRG_RXBUF, NET_F_MTU, NET_F_STATUS, NET_HDR_LEN, NetAnomaly, NetError, Nic,
-    NicInfo, TX_HDR_STRIDE, TxId, select_net_features,
+    CTRL_MQ, CTRL_MQ_VQ_PAIRS_SET, CTRL_SCRATCH, Control, ETH_HDR_LEN, MAX_PAIRS, NET_ACCEPTED,
+    NET_F_CTRL_VQ, NET_F_GUEST_CSUM, NET_F_HOST_TSO4, NET_F_MAC, NET_F_MQ, NET_F_MRG_RXBUF,
+    NET_F_MTU, NET_F_STATUS, NET_HDR_LEN, NetAnomaly, NetError, Nic, NicInfo, TX_HDR_STRIDE, TxId,
+    select_net_features,
 };
 use fos_drv_virtio::{
     Buffer, Completion, Data, Direction, F_VERSION_1, MemError, Memory, Queue, QueueError, Segment,
@@ -252,20 +253,23 @@ fn drv04_features_and_configuration() {
         Err(NetError::Unsupported)
     );
     let chosen = select_net_features(u64::MAX).unwrap();
-    for masked in [
-        NET_F_GUEST_CSUM,
-        NET_F_HOST_TSO4,
-        NET_F_MRG_RXBUF,
-        NET_F_CTRL_VQ,
-        NET_F_MQ,
-    ] {
+    for masked in [NET_F_GUEST_CSUM, NET_F_HOST_TSO4, NET_F_MRG_RXBUF] {
         assert_eq!(chosen & masked, 0);
     }
-    // Seeded: a selection that keeps the control queue is refused downstream.
+    // The control queue and multiple pairs come together or not at all.
     assert_eq!(
-        NicInfo::new(chosen | NET_F_CTRL_VQ, &config(1, 1500)),
-        Err(NetError::Unsupported)
+        chosen & (NET_F_CTRL_VQ | NET_F_MQ),
+        NET_F_CTRL_VQ | NET_F_MQ
     );
+    for half in [NET_F_CTRL_VQ, NET_F_MQ] {
+        let offered = BASIC | half;
+        assert_eq!(select_net_features(offered), Ok(BASIC), "{half:#x}");
+        // Seeded: a selection that keeps only one is refused downstream.
+        assert_eq!(
+            NicInfo::new(offered, &config(1, 1500)),
+            Err(NetError::Unsupported)
+        );
+    }
     let info = NicInfo::new(BASIC, &config(1, 9000)).unwrap();
     assert_eq!((info.mac, info.link_up, info.mtu), (Some(MAC), true, 9000));
     assert_eq!((info.max_frame(), info.rx_buffer()), (9014, 9026));
@@ -286,6 +290,186 @@ fn drv04_features_and_configuration() {
         NicInfo::new(F_VERSION_1 | NET_F_MAC, &config(1, 1500)[..5]),
         Err(NetError::Config)
     );
+}
+
+const MULTI: u64 = BASIC | NET_F_CTRL_VQ | NET_F_MQ;
+const SCRATCH: Buffer = Buffer(0);
+
+fn config_mq(pairs: u16) -> Vec<u8> {
+    let mut c = config(1, 1500);
+    c[8..10].copy_from_slice(&pairs.to_le_bytes());
+    c
+}
+
+fn scratch() -> Mem {
+    Mem {
+        bufs: vec![vec![0xEE; CTRL_SCRATCH as usize]],
+    }
+}
+
+#[test]
+fn drv04_multiqueue_layout() {
+    let info = NicInfo::new(MULTI, &config_mq(4)).unwrap();
+    assert_eq!(info.max_pairs, 4);
+    assert_eq!(
+        (0..5).map(|p| info.pair_queues(p)).collect::<Vec<_>>(),
+        vec![Some((0, 1)), Some((2, 3)), Some((4, 5)), Some((6, 7)), None]
+    );
+    assert_eq!(info.control_queue(), Some(8), "after every pair's queues");
+    // Without multiqueue: one pair and no control queue.
+    let single = NicInfo::new(BASIC, &config(1, 1500)).unwrap();
+    assert_eq!(
+        (
+            single.max_pairs,
+            single.pair_queues(0),
+            single.pair_queues(1)
+        ),
+        (1, Some((0, 1)), None)
+    );
+    assert_eq!(single.control_queue(), None);
+    // The pair count must be at least one, and small enough that the control
+    // queue's index fits a 16-bit queue select.
+    for bad in [0, MAX_PAIRS + 1, u16::MAX] {
+        assert_eq!(NicInfo::new(MULTI, &config_mq(bad)), Err(NetError::Config));
+    }
+    let widest = NicInfo::new(MULTI, &config_mq(MAX_PAIRS)).unwrap();
+    assert_eq!(widest.control_queue(), Some(0xFFFE));
+    // The pair count is read only when negotiated, and must be present.
+    let no_mtu = MULTI & !NET_F_MTU;
+    assert_eq!(
+        NicInfo::new(no_mtu, &config_mq(2)[..10]).unwrap().max_pairs,
+        2
+    );
+    assert_eq!(
+        NicInfo::new(no_mtu, &config_mq(2)[..9]),
+        Err(NetError::Config)
+    );
+}
+
+#[test]
+fn drv04_control_queue_sets_pairs() {
+    let info = NicInfo::new(MULTI, &config_mq(4)).unwrap();
+    let mut ctrl = Control::new(SCRATCH);
+    let (mut q, mut mem) = (
+        Q {
+            limit: 4,
+            ..Q::default()
+        },
+        scratch(),
+    );
+    assert_eq!(ctrl.active_pairs(), 1);
+    ctrl.set_pairs(&info, &mut q, &mut mem, 3).unwrap();
+    let (&token, chain) = q.pending.iter().next().unwrap();
+    let part = |offset: u64, len: u32, direction: Direction| Segment {
+        buffer: SCRATCH,
+        offset,
+        len,
+        direction,
+    };
+    assert_eq!(
+        chain,
+        &vec![
+            part(0, 2, Direction::DeviceRead),
+            part(2, 2, Direction::DeviceRead),
+            part(4, 1, Direction::DeviceWrite),
+        ],
+        "class and command, then the pair count, then the ack"
+    );
+    let mut sent = [0u8; 5];
+    mem.read(SCRATCH, 0, &mut sent).unwrap();
+    assert_eq!(sent, [CTRL_MQ, CTRL_MQ_VQ_PAIRS_SET, 3, 0, 0xFF]);
+    // One command at a time, and only the first pair until it is acked.
+    assert_eq!(
+        ctrl.set_pairs(&info, &mut q, &mut mem, 2),
+        Err(NetError::Busy)
+    );
+    assert_eq!(ctrl.active_pairs(), 1);
+    mem.write(SCRATCH, 4, &[0]).unwrap();
+    let done = |token: u64, written: u32| Completion {
+        token: Token(token),
+        written,
+    };
+    assert_eq!(ctrl.complete(&mem, done(token, 1)), Ok(3));
+    assert_eq!(ctrl.active_pairs(), 3);
+    // ERR leaves the previous count, and the queue stays usable.
+    ctrl.set_pairs(&info, &mut q, &mut mem, 4).unwrap();
+    mem.write(SCRATCH, 4, &[1]).unwrap();
+    assert_eq!(ctrl.complete(&mem, done(q.next, 1)), Err(NetError::Refused));
+    assert_eq!((ctrl.active_pairs(), ctrl.stopped()), (3, None));
+    // A reset drops back to one pair and reports a command in flight.
+    ctrl.set_pairs(&info, &mut q, &mut mem, 2).unwrap();
+    assert_eq!(ctrl.reset(), Some(2));
+    assert_eq!((ctrl.active_pairs(), ctrl.reset()), (1, None));
+}
+
+#[test]
+fn drv04_control_queue_fails_closed() {
+    let info = NicInfo::new(MULTI, &config_mq(4)).unwrap();
+    let done = |token: u64, written: u32| Completion {
+        token: Token(token),
+        written,
+    };
+    // Each hostile answer stops the control queue until reset.
+    for (ack, written, unknown, want) in [
+        (Some(0u8), 1, true, NetAnomaly::UnknownToken(Token(99))),
+        (Some(0), 0, false, NetAnomaly::CtrlWritten(0)),
+        (Some(0), 2, false, NetAnomaly::CtrlWritten(2)),
+        (None, 1, false, NetAnomaly::CtrlAck(0xFF)),
+        (Some(7), 1, false, NetAnomaly::CtrlAck(7)),
+    ] {
+        let mut ctrl = Control::new(SCRATCH);
+        let (mut q, mut mem) = (
+            Q {
+                limit: 4,
+                ..Q::default()
+            },
+            scratch(),
+        );
+        ctrl.set_pairs(&info, &mut q, &mut mem, 2).unwrap();
+        if let Some(ack) = ack {
+            mem.write(SCRATCH, 4, &[ack]).unwrap();
+        }
+        let token = if unknown { 99 } else { q.next };
+        assert_eq!(
+            ctrl.complete(&mem, done(token, written)),
+            Err(NetError::Stopped(want)),
+            "{want:?}"
+        );
+        assert_eq!((ctrl.stopped(), ctrl.active_pairs()), (Some(want), 1));
+        assert_eq!(
+            ctrl.set_pairs(&info, &mut q, &mut mem, 2),
+            Err(NetError::Stopped(want))
+        );
+        ctrl.reset();
+        assert_eq!(ctrl.stopped(), None);
+    }
+    // Refusals before submission write and submit nothing.
+    let single = NicInfo::new(BASIC, &config(1, 1500)).unwrap();
+    for (info, pairs, want) in [
+        (info, 0, NetError::Range),
+        (info, 5, NetError::Range),
+        (single, 1, NetError::Unsupported),
+    ] {
+        let mut ctrl = Control::new(SCRATCH);
+        let (mut q, mut mem) = (
+            Q {
+                limit: 4,
+                ..Q::default()
+            },
+            scratch(),
+        );
+        assert_eq!(ctrl.set_pairs(&info, &mut q, &mut mem, pairs), Err(want));
+        assert!(q.pending.is_empty());
+        assert_eq!(mem.bufs[0], vec![0xEE; CTRL_SCRATCH as usize]);
+    }
+    // A full queue submits nothing and leaves no command pending.
+    let mut ctrl = Control::new(SCRATCH);
+    let (mut q, mut mem) = (Q::default(), scratch());
+    assert!(matches!(
+        ctrl.set_pairs(&info, &mut q, &mut mem, 2),
+        Err(NetError::Queue(_))
+    ));
+    assert_eq!(ctrl.reset(), None);
 }
 
 #[test]
@@ -499,4 +683,53 @@ fn drv04_refusals_change_nothing() {
     assert_eq!(got, Err(NetError::Queue(QueueError::Full)));
     assert_eq!(full.nic.posted(), 0);
     assert!(r.nic.census() && full.nic.census());
+}
+
+#[test]
+fn drv04_late_completion_after_reset_frees_nothing() {
+    // The peer holds a frame and a filled receive buffer when the device is
+    // reset, and their completions arrive only afterwards. Queues keep
+    // counting tokens across a reset (the `Queue` contract), so each late
+    // event names no current slot: it is refused, and the slots it could
+    // have freed stay with their owners until the next reset returns each
+    // once.
+    for late_tx in [true, false] {
+        let mut r = rig(BASIC, 1, 4, 4);
+        r.post(0..1);
+        let old = r.send(0, &frame(1, 64));
+        r.peer.drain_tx(&r.mem);
+        r.peer.deliver(&mut r.mem, &frame(9, 60));
+        let tx = r.peer.tx_used.pop_front().unwrap();
+        let rx = r.peer.rx_used.pop_front().unwrap();
+        let (mut buffers, mut frames) = (Vec::new(), Vec::new());
+        r.nic.reset(|b| buffers.push(b), |id| frames.push(id));
+        assert_eq!((buffers, frames), (vec![rx_buffer(0)], vec![old]));
+        // The reset device forgets its chains; its queues keep counting.
+        r.peer.rxq.pending.clear();
+        r.peer.txq.pending.clear();
+        r.post(1..2);
+        let current = r.send(1, &frame(2, 64));
+        let (token, got) = if late_tx {
+            (tx.token, r.nic.complete_tx(tx).err())
+        } else {
+            (rx.token, r.nic.complete_rx(&r.mem, rx).err())
+        };
+        let want = NetError::Stopped(NetAnomaly::UnknownToken(token));
+        assert_eq!(got, Some(want), "late tx {late_tx}");
+        assert_eq!((r.nic.posted(), r.nic.sending()), (1, 1), "nothing freed");
+        let (mut buffers, mut frames) = (Vec::new(), Vec::new());
+        r.nic.reset(|b| buffers.push(b), |id| frames.push(id));
+        assert_eq!((buffers, frames), (vec![rx_buffer(1)], vec![current]));
+        assert!(r.nic.census());
+    }
+    // Control: a queue that restarted its tokens would hand the late
+    // completion the current frame's token, and the driver could not tell.
+    let mut r = rig(BASIC, 1, 4, 4);
+    r.send(0, &frame(1, 64));
+    r.peer.drain_tx(&r.mem);
+    let late = r.peer.tx_used.pop_front().unwrap();
+    r.nic.reset(|_| {}, |_| {});
+    r.peer = Peer::new();
+    let current = r.send(1, &frame(2, 64));
+    assert_eq!(r.nic.complete_tx(late), Ok(current));
 }

@@ -1,11 +1,12 @@
-//! Single-pair virtio-net core (`DRV.04` first lab increment,
-//! `docs/spec/virtio.md` items 6–7; virtio 1.2 §5.1).
+//! virtio-net core (`DRV.04` lab increments, `docs/spec/virtio.md` items 6–7;
+//! virtio 1.2 §5.1).
 //!
-//! One receive and one transmit queue, no offloads: every frame carries its
+//! Each queue pair is one [`Nic`] with no offloads: every frame carries its
 //! full checksums, and a header from the device that claims an offload,
 //! segmentation or merged buffers is an anomaly. The control queue and
-//! multiple queue pairs are masked until they can be qualified together
-//! (§11.3).
+//! multiple queue pairs are accepted only together; [`Control`] asks the
+//! device for more pairs, and until it acknowledges, only the first pair
+//! runs.
 
 use crate::{
     Buffer, Completion, Data, Direction, F_ACCESS_PLATFORM, F_VERSION_1, MemError, Memory, Queue,
@@ -23,9 +24,31 @@ pub const NET_F_STATUS: u64 = 1 << 16;
 pub const NET_F_CTRL_VQ: u64 = 1 << 17;
 pub const NET_F_MQ: u64 = 1 << 22;
 
-/// Every bit this increment accepts when offered.
-pub const NET_ACCEPTED: u64 =
-    F_VERSION_1 | F_ACCESS_PLATFORM | NET_F_MAC | NET_F_STATUS | NET_F_MTU;
+/// Every bit the driver accepts when offered.
+pub const NET_ACCEPTED: u64 = F_VERSION_1
+    | F_ACCESS_PLATFORM
+    | NET_F_MAC
+    | NET_F_STATUS
+    | NET_F_MTU
+    | NET_F_CTRL_VQ
+    | NET_F_MQ;
+/// Multiple pairs need the control queue: both or neither.
+const MULTIQUEUE: u64 = NET_F_CTRL_VQ | NET_F_MQ;
+/// The most pairs a device may report whose control queue index still fits
+/// a 16-bit queue select (the specification allows up to `0x8000`).
+pub const MAX_PAIRS: u16 = 0x7FFF;
+
+/// The multiqueue control class and its one command (virtio 1.2 §5.1.6.5.5).
+pub const CTRL_MQ: u8 = 4;
+pub const CTRL_MQ_VQ_PAIRS_SET: u8 = 0;
+pub const CTRL_OK: u8 = 0;
+pub const CTRL_ERR: u8 = 1;
+/// Written before submission, so a device that never acknowledges cannot
+/// pass as either answer.
+const ACK_UNSET: u8 = 0xFF;
+/// Bytes of the control scratch buffer: class, command, two-byte argument,
+/// ack.
+pub const CTRL_SCRATCH: u32 = 5;
 
 pub const STATUS_LINK_UP: u16 = 1;
 /// The version 1 header: flags, gso type, hdr len, gso size, csum start,
@@ -40,12 +63,21 @@ pub const TX_HDR_STRIDE: u64 = 16;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NetAnomaly {
     UnknownToken(Token),
-    ShortFrame { written: u32 },
-    Overlong { written: u32, capacity: u32 },
+    ShortFrame {
+        written: u32,
+    },
+    Overlong {
+        written: u32,
+        capacity: u32,
+    },
     MergedBuffers(u16),
     Segmented(u8),
     Flags(u8),
     TxWritten(u32),
+    /// A control completion that wrote other than the one ack byte.
+    CtrlWritten(u32),
+    /// An ack that is neither OK nor ERR, including no ack at all.
+    CtrlAck(u8),
     Memory,
 }
 
@@ -57,16 +89,24 @@ pub enum NetError {
     LinkDown,
     Busy,
     Memory,
+    /// The device answered a control command with `ERR`.
+    Refused,
     Queue(QueueError),
     Stopped(NetAnomaly),
 }
 
 /// Feature selection: a subset of the offer, refused without `VERSION_1`.
+/// The control queue and multiple pairs are taken together or not at all.
 pub fn select_net_features(offered: u64) -> Result<u64, NetError> {
     if offered & F_VERSION_1 == 0 {
         return Err(NetError::Unsupported);
     }
-    Ok(offered & NET_ACCEPTED)
+    let chosen = offered & NET_ACCEPTED;
+    if chosen & MULTIQUEUE == MULTIQUEUE {
+        Ok(chosen)
+    } else {
+        Ok(chosen & !MULTIQUEUE)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,17 +114,26 @@ pub struct NicInfo {
     pub mac: Option<[u8; 6]>,
     pub link_up: bool,
     pub mtu: u16,
+    /// Queue pairs the device offers; 1 without `MQ`.
+    pub max_pairs: u16,
     status: bool,
+    control: bool,
 }
 
 impl NicInfo {
     pub fn new(features: u64, config: &[u8]) -> Result<Self, NetError> {
         let has = |bit: u64| features & bit != 0;
-        if !has(F_VERSION_1) || features & !NET_ACCEPTED != 0 {
+        let multiqueue = features & MULTIQUEUE;
+        if !has(F_VERSION_1)
+            || features & !NET_ACCEPTED != 0
+            || (multiqueue != 0 && multiqueue != MULTIQUEUE)
+        {
             return Err(NetError::Unsupported);
         }
         let needed = if has(NET_F_MTU) {
             12
+        } else if has(NET_F_MQ) {
+            10
         } else if has(NET_F_STATUS) {
             8
         } else if has(NET_F_MAC) {
@@ -109,12 +158,28 @@ impl NicInfo {
         if mtu < MIN_MTU {
             return Err(NetError::Config);
         }
+        let max_pairs = if has(NET_F_MQ) { le16(8) } else { 1 };
+        if !(1..=MAX_PAIRS).contains(&max_pairs) {
+            return Err(NetError::Config);
+        }
         Ok(Self {
             mac,
             link_up: !has(NET_F_STATUS) || le16(6) & STATUS_LINK_UP != 0,
             mtu,
+            max_pairs,
             status: has(NET_F_STATUS),
+            control: has(NET_F_CTRL_VQ),
         })
+    }
+
+    /// The receive and transmit queue indices of pair `pair` (from 0).
+    pub fn pair_queues(&self, pair: u16) -> Option<(u16, u16)> {
+        (pair < self.max_pairs).then(|| (2 * pair, 2 * pair + 1))
+    }
+
+    /// The control queue's index, after every pair's queues.
+    pub fn control_queue(&self) -> Option<u16> {
+        self.control.then(|| 2 * self.max_pairs)
     }
 
     /// Largest frame including the Ethernet header.
@@ -332,5 +397,117 @@ impl Nic {
     /// Each queue's tokens are unique, and unused slots are free.
     pub fn census(&self) -> bool {
         self.rx.census() && self.tx.census()
+    }
+}
+
+/// The control queue: one command at a time. Until the device acknowledges
+/// a pair count, and again after every reset, only the first pair runs.
+#[derive(Debug)]
+pub struct Control {
+    scratch: Buffer,
+    pending: Option<(Token, u16)>,
+    active: u16,
+    stopped: Option<NetAnomaly>,
+}
+
+impl Control {
+    /// `scratch` must hold [`CTRL_SCRATCH`] bytes.
+    pub const fn new(scratch: Buffer) -> Self {
+        Self {
+            scratch,
+            pending: None,
+            active: 1,
+            stopped: None,
+        }
+    }
+
+    /// Pairs the device has acknowledged; 1 until then.
+    pub const fn active_pairs(&self) -> u16 {
+        self.active
+    }
+
+    pub const fn stopped(&self) -> Option<NetAnomaly> {
+        self.stopped
+    }
+
+    /// Ask for `pairs` queue pairs, 1 up to the device's maximum.
+    pub fn set_pairs(
+        &mut self,
+        info: &NicInfo,
+        queue: &mut impl Queue,
+        mem: &mut impl Memory,
+        pairs: u16,
+    ) -> Result<(), NetError> {
+        if let Some(anomaly) = self.stopped {
+            return Err(NetError::Stopped(anomaly));
+        }
+        if info.control_queue().is_none() {
+            return Err(NetError::Unsupported);
+        }
+        if !(1..=info.max_pairs).contains(&pairs) {
+            return Err(NetError::Range);
+        }
+        if self.pending.is_some() {
+            return Err(NetError::Busy);
+        }
+        let [lo, hi] = pairs.to_le_bytes();
+        let command = [CTRL_MQ, CTRL_MQ_VQ_PAIRS_SET, lo, hi, ACK_UNSET];
+        mem.write(self.scratch, 0, &command)
+            .map_err(|MemError| NetError::Memory)?;
+        let part = |offset: u64, len: u32, direction: Direction| Segment {
+            buffer: self.scratch,
+            offset,
+            len,
+            direction,
+        };
+        let chain = [
+            part(0, 2, Direction::DeviceRead),
+            part(2, 2, Direction::DeviceRead),
+            part(4, 1, Direction::DeviceWrite),
+        ];
+        let token = queue.submit(&chain).map_err(NetError::Queue)?;
+        self.pending = Some((token, pairs));
+        Ok(())
+    }
+
+    fn stop(&mut self, anomaly: NetAnomaly) -> NetError {
+        self.stopped = Some(anomaly);
+        NetError::Stopped(anomaly)
+    }
+
+    /// The device's answer: the pairs now active, or [`NetError::Refused`]
+    /// with the previous count still active.
+    pub fn complete(&mut self, mem: &impl Memory, done: Completion) -> Result<u16, NetError> {
+        if let Some(anomaly) = self.stopped {
+            return Err(NetError::Stopped(anomaly));
+        }
+        let Some((_, pairs)) = self.pending.filter(|(token, _)| *token == done.token) else {
+            return Err(self.stop(NetAnomaly::UnknownToken(done.token)));
+        };
+        if done.written != 1 {
+            return Err(self.stop(NetAnomaly::CtrlWritten(done.written)));
+        }
+        let mut ack = [ACK_UNSET];
+        if mem.read(self.scratch, 4, &mut ack).is_err() {
+            return Err(self.stop(NetAnomaly::Memory));
+        }
+        let [ack] = ack;
+        self.pending = None;
+        match ack {
+            CTRL_OK => {
+                self.active = pairs;
+                Ok(pairs)
+            }
+            CTRL_ERR => Err(NetError::Refused),
+            other => Err(self.stop(NetAnomaly::CtrlAck(other))),
+        }
+    }
+
+    /// After a proven device reset: one pair again, and the count asked for
+    /// in flight, if any, with unknown outcome.
+    pub fn reset(&mut self) -> Option<u16> {
+        self.active = 1;
+        self.stopped = None;
+        self.pending.take().map(|(_, pairs)| pairs)
     }
 }

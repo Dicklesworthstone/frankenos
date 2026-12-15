@@ -972,13 +972,35 @@ impl RegionRuntime {
             .any(|t| t.owner == region && t.decision == ObligationDecision::Reserved)
     }
 
+    /// Fund a process root and publish its first handle table together.
+    /// Account indices are never reused, even after closure. The index of
+    /// the root thus names the process for all of its ordinary descendants.
+    pub fn carve_process(
+        &mut self,
+        parent: RegionId,
+        grant: Budget,
+        max_slots: usize,
+        max_generation: u64,
+        budget: &mut AllocBudget,
+    ) -> Result<(RegionId, TableId), RegionError> {
+        let (child, table) = self.carve(
+            parent,
+            grant,
+            None,
+            Some((max_slots, max_generation)),
+            budget,
+        )?;
+        Ok((child, table.ok_or(RegionError::Denied)?))
+    }
+
     fn carve(
         &mut self,
         parent: RegionId,
         mut grant: Budget,
         grace: Option<u64>,
+        process_table: Option<(usize, u64)>,
         budget: &mut AllocBudget,
-    ) -> Result<RegionReply, RegionError> {
+    ) -> Result<(RegionId, Option<TableId>), RegionError> {
         let now = self.core.now;
         self.core.open(parent)?;
         self.core.at_home(parent)?;
@@ -998,7 +1020,13 @@ impl RegionRuntime {
             self.core
                 .project_memory(parent, grant.memory_guarantee, None, 0)?;
         }
-        let mut child = RegionAccount::new(Some(parent), payer.process_id, grant);
+        let id = self.core.accounts.len();
+        let process_id = if process_table.is_some() {
+            u64::try_from(id).map_err(|_| RegionError::Exhausted)?
+        } else {
+            payer.process_id
+        };
+        let mut child = RegionAccount::new(Some(parent), process_id, grant);
         if payer.cpu_protected.is_some() {
             child.cpu_protected = Some(0);
             child.admit(0, 1)?;
@@ -1020,18 +1048,32 @@ impl RegionRuntime {
 
         // Allocate vectors fallibly with rollback before modifying parent balances.
         self.core.scratch_load.try_push(0, budget)?;
-        let id = self.core.accounts.len();
         if let Err(err) = self.core.accounts.try_push(child, budget) {
             let _ = self.core.scratch_load.pop();
             return Err(err.into());
         }
+        let table = if let Some((slots, generation)) = process_table {
+            match self
+                .objects
+                .create_table(process_id, slots, generation, budget)
+            {
+                Ok(table) => Some(table),
+                Err(err) => {
+                    let _ = self.core.accounts.pop();
+                    let _ = self.core.scratch_load.pop();
+                    return Err(err.into());
+                }
+            }
+        } else {
+            None
+        };
 
         let parent_mut = self.core.accounts.get_mut(parent).expect("parent checked");
         parent_mut.free = new_parent_free;
         parent_mut.cpu_free = new_parent_cpu;
         parent_mut.traffic_free = traffic;
         parent_mut.memory_unassigned -= grant.memory_guarantee;
-        Ok(RegionReply::Child(id))
+        Ok((id, table))
     }
 
     fn enter_guest(
@@ -1514,11 +1556,15 @@ impl RegionRuntime {
                 }
                 Ok(RegionReply::Done)
             }
-            RegionOp::Carve(parent, cost) => self.carve(parent, Budget::cost(cost), None, budget),
-            RegionOp::CarveBudget(parent, grant) => self.carve(parent, grant, None, budget),
-            RegionOp::CarveWithGrace(parent, grant, units) => {
-                self.carve(parent, grant, Some(units), budget)
-            }
+            RegionOp::Carve(parent, cost) => self
+                .carve(parent, Budget::cost(cost), None, None, budget)
+                .map(|(id, _)| RegionReply::Child(id)),
+            RegionOp::CarveBudget(parent, grant) => self
+                .carve(parent, grant, None, None, budget)
+                .map(|(id, _)| RegionReply::Child(id)),
+            RegionOp::CarveWithGrace(parent, grant, units) => self
+                .carve(parent, grant, Some(units), None, budget)
+                .map(|(id, _)| RegionReply::Child(id)),
             RegionOp::Spend(id, amount) => {
                 let payer = self.core.payer_mut(id)?;
                 payer.debit(amount, 0)?;
@@ -1767,12 +1813,9 @@ impl RegionRuntime {
     /// FOS-INV-06 (obligation linearity/leak recording), and FOS-INV-07 (budget conservation).
     pub fn verify_invariants(&self) -> Result<(), InvariantViolation> {
         let accounts = self.core.accounts();
-        let table = self
-            .objects
-            .table(self.table_id)
-            .expect("runtime table exists");
 
         for (id, acc) in accounts.iter().enumerate() {
+            let entries = self.objects.owned_entry_count(id);
             if acc.phase == RegionPhase::Closed {
                 if acc.tombstone.is_none() {
                     return Err(InvariantViolation::TombstoneMissing(id));
@@ -1799,9 +1842,7 @@ impl RegionRuntime {
                 {
                     return Err(InvariantViolation::QuiescenceObligationPending(id));
                 }
-                if table.slots().iter().any(|s| {
-                    matches!(s.state, fos_nucleus_object::SlotState::Occupied(e) if e.owner == id)
-                }) {
+                if entries != 0 {
                     return Err(InvariantViolation::QuiescenceHandleSurviving(id));
                 }
                 if self
@@ -1895,20 +1936,13 @@ impl RegionRuntime {
                 .filter(|o| o.home == id)
                 .map(|o| o.memory_charge())
                 .sum();
-            let expected_entries: u64 = table
-                .slots()
-                .iter()
-                .filter(|s| {
-                    matches!(s.state, fos_nucleus_object::SlotState::Occupied(e) if e.owner == id)
-                })
-                .count() as u64;
             let expected_consumers: u64 = self
                 .objects
                 .consumers()
                 .iter()
                 .filter(|c| c.active && c.consumer_region == id)
                 .count() as u64;
-            let expected_local = expected_homes + expected_entries + expected_consumers;
+            let expected_local = expected_homes + entries as u64 + expected_consumers;
             if acc.memory_local != expected_local {
                 return Err(InvariantViolation::OwnershipCensusMismatch {
                     region: id,

@@ -21,6 +21,12 @@
 //!   pins through verified detach/reset retirement, refuses cross-queue reuse before
 //!   detach, forged/stale reset replies, delayed ATC completion, and out-of-buffer
 //!   or read-only `TRANSFER_FROM_HOST_3D` targets!
+//! - virtio-net control (`fos-05yk`, `§11.3`): the control queue and multiple
+//!   queue pairs are qualified together. Nucleus authorizes its own copy of each
+//!   pair-count command (exact framing, count, one at a time) before the control
+//!   queue admits a chain. Data queues of pairs the device has not acknowledged
+//!   are refused. A reply counts only in the epoch it was asked in, and a reset
+//!   or a failed reply falls back to one pair.
 //!
 //! Strictly `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, zero external crates,
 //! fallible `AllocBudget` allocation discipline.
@@ -35,6 +41,20 @@ pub const VIRTIO_F_RING_INDIRECT_DESC: u64 = 1u64 << 28;
 pub const VIRTIO_F_VERSION_1: u64 = 1u64 << 32;
 pub const VIRTIO_F_ACCESS_PLATFORM: u64 = 1u64 << 33;
 pub const VIRTIO_F_RING_PACKED: u64 = 1u64 << 34;
+
+/// virtio-net control queue and multiple queue pairs: qualified together (`§11.3`).
+pub const VIRTIO_NET_F_CTRL_VQ: u64 = 1u64 << 17;
+pub const VIRTIO_NET_F_MQ: u64 = 1u64 << 22;
+const NET_MULTIQUEUE: u64 = VIRTIO_NET_F_CTRL_VQ | VIRTIO_NET_F_MQ;
+/// The multiqueue control class and its one command (virtio 1.2 §5.1.6.5.5).
+pub const NET_CTRL_MQ: u8 = 4;
+pub const NET_CTRL_MQ_VQ_PAIRS_SET: u8 = 0;
+pub const NET_CTRL_OK: u8 = 0;
+pub const NET_CTRL_ERR: u8 = 1;
+/// Bytes the device reads for a pair-count command: class, command, count.
+pub const NET_CTRL_COMMAND_LEN: u64 = 4;
+/// Most pairs whose control queue index (`2 × pairs`) fits a 16-bit queue select.
+pub const MAX_MQ_PAIRS: u16 = 0x7FFF;
 
 pub const MAX_CHAIN_LEN: usize = 32;
 pub const MAX_QUEUE_SIZE: u16 = 32768;
@@ -63,6 +83,10 @@ pub enum GuardError {
     UsedIndexJump,
     UsedOverlong,
     InvalidMqCommand,
+    /// One of `CTRL_VQ` and `MQ` without the other.
+    MqWithoutControlQueue,
+    /// A data queue of a pair the device has not acknowledged.
+    QueuePairInactive,
     DuplicateGpuResourceId,
     GpuBackingInUseAcrossQueues,
     GpuCommandOutOfBounds,
@@ -332,6 +356,14 @@ pub struct MsixWindow {
     pub pba_len: u64,
 }
 
+/// An authorized pair-count command, until its reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NetControl {
+    pairs: u16,
+    epoch: u64,
+    published: bool,
+}
+
 /// `NUC.19 G1` Mediated Virtqueue Guard (`FOS-INV-24`).
 pub struct VirtqueueGuard {
     device_class: VirtioDeviceClass,
@@ -341,6 +373,8 @@ pub struct VirtqueueGuard {
     reset_epoch: u64,
     atc_invalidation_pending: bool,
     max_mq_pairs: u16,
+    active_mq_pairs: u16,
+    net_control: Option<NetControl>,
     next_desc_gen: u64,
     queues: FallibleVec<QueueState>,
     buffers: FallibleVec<PinnedBufferHandle>,
@@ -396,6 +430,18 @@ impl VirtqueueGuard {
         {
             return Err(GuardError::InvalidConfig);
         }
+        // `§11.3`: the control queue and multiple pairs together or not at all. Without
+        // them a network function has one pair, whatever the caller claims.
+        let net_mq = requested_features & NET_MULTIQUEUE;
+        let max_mq_pairs = if device_class != VirtioDeviceClass::Net || net_mq == 0 {
+            1
+        } else if net_mq != NET_MULTIQUEUE {
+            return Err(GuardError::MqWithoutControlQueue);
+        } else if (1..=MAX_MQ_PAIRS).contains(&max_mq_pairs) {
+            max_mq_pairs
+        } else {
+            return Err(GuardError::InvalidConfig);
+        };
         let wants_iommu = (requested_features & VIRTIO_F_ACCESS_PLATFORM) != 0;
         let mode = if wants_iommu && backend_enforces_iommu {
             TransportMode::TranslatedIommu
@@ -414,6 +460,8 @@ impl VirtqueueGuard {
             reset_epoch: 1,
             atc_invalidation_pending: false,
             max_mq_pairs,
+            active_mq_pairs: 1,
+            net_control: None,
             next_desc_gen: 1,
             queues: FallibleVec::new(),
             buffers: FallibleVec::new(),
@@ -433,6 +481,112 @@ impl VirtqueueGuard {
 
     pub const fn negotiated_features(&self) -> u64 {
         self.negotiated_features
+    }
+
+    /// Pairs the device has acknowledged; 1 until then and after every reset.
+    pub const fn active_mq_pairs(&self) -> u16 {
+        self.active_mq_pairs
+    }
+
+    fn net_multiqueue(&self) -> bool {
+        self.device_class == VirtioDeviceClass::Net
+            && self.negotiated_features & NET_MULTIQUEUE == NET_MULTIQUEUE
+    }
+
+    /// virtio-net: the control queue's index, after every pair's queues.
+    pub fn net_control_queue(&self) -> Option<u16> {
+        self.net_multiqueue().then(|| 2 * self.max_mq_pairs)
+    }
+
+    /// A network chain may go only to a queue of an acknowledged pair, or to the
+    /// control queue as the one authorized command: 4 readable bytes, 1 writable.
+    fn admit_net_chain(&self, queue_id: u16, chain: &[GuardDescRequest]) -> Result<(), GuardError> {
+        if self.device_class != VirtioDeviceClass::Net {
+            return Ok(());
+        }
+        if Some(queue_id) == self.net_control_queue() {
+            let bytes = |direction| {
+                chain
+                    .iter()
+                    .filter(|d| d.direction == direction)
+                    .map(|d| d.len)
+                    .fold(0u64, u64::saturating_add)
+            };
+            let framed = bytes(DmaDirection::DeviceRead) == NET_CTRL_COMMAND_LEN
+                && bytes(DmaDirection::DeviceWrite) == 1;
+            return match self.net_control {
+                Some(c) if !c.published && framed => Ok(()),
+                _ => Err(GuardError::InvalidMqCommand),
+            };
+        }
+        if queue_id / 2 >= self.active_mq_pairs {
+            return Err(GuardError::QueuePairInactive);
+        }
+        Ok(())
+    }
+
+    /// Authorize Nucleus's own copy of a pair-count command before the control
+    /// queue admits it: exactly class `MQ`, command `VQ_PAIRS_SET` and a count of
+    /// 1 to the device's maximum, one command at a time. Returns the count.
+    pub fn authorize_net_control(
+        &mut self,
+        command: &[u8],
+        budget: &mut AllocBudget,
+    ) -> Result<u16, GuardError> {
+        let refuse = |guard: &mut Self, detail: u64, budget: &mut AllocBudget| {
+            guard.record_refusal(GuardError::InvalidMqCommand, detail, budget);
+            Err(GuardError::InvalidMqCommand)
+        };
+        if self.net_control.is_some() {
+            return refuse(self, self.reset_epoch, budget);
+        }
+        let &[class, cmd, lo, hi] = command else {
+            return refuse(self, command.len() as u64, budget);
+        };
+        if class != NET_CTRL_MQ || cmd != NET_CTRL_MQ_VQ_PAIRS_SET {
+            return refuse(self, u64::from(u16::from_le_bytes([class, cmd])), budget);
+        }
+        let pairs = u16::from_le_bytes([lo, hi]);
+        self.validate_net_mq_command(pairs, budget)?;
+        self.net_control = Some(NetControl {
+            pairs,
+            epoch: self.reset_epoch,
+            published: false,
+        });
+        Ok(pairs)
+    }
+
+    /// The device's reply to the published command, read by Nucleus after the
+    /// control queue's used element: it counts only in the epoch it was asked in.
+    /// `OK` activates the count. `ERR` keeps the previous count. A reply that
+    /// wrote other than one byte, or any other ack, is refused and falls back to
+    /// one pair. Returns the pairs now active.
+    pub fn reconcile_net_control(
+        &mut self,
+        epoch: u64,
+        written: u32,
+        ack: u8,
+        budget: &mut AllocBudget,
+    ) -> Result<u16, GuardError> {
+        let Some(c) = self
+            .net_control
+            .filter(|c| c.published && c.epoch == epoch && epoch == self.reset_epoch)
+        else {
+            self.record_refusal(GuardError::InvalidMqCommand, epoch, budget);
+            return Err(GuardError::InvalidMqCommand);
+        };
+        self.net_control = None;
+        match (written, ack) {
+            (1, NET_CTRL_OK) => self.active_mq_pairs = c.pairs,
+            (1, NET_CTRL_ERR) => {}
+            _ => {
+                self.active_mq_pairs = 1;
+                let detail = u64::from(written) << 8 | u64::from(ack);
+                self.record_refusal(GuardError::InvalidMqCommand, detail, budget);
+                return Err(GuardError::InvalidMqCommand);
+            }
+        }
+        Ok(self.active_mq_pairs)
     }
 
     pub fn refusals(&self) -> &[GuardRefusal] {
@@ -522,9 +676,7 @@ impl VirtqueueGuard {
         for (k, entry) in out.iter_mut().enumerate().take(len) {
             let pos = (*q.slot_pos.as_slice().get(usize::from(cursor))?)?;
             let d = self.live_descs.as_slice().get(pos)?;
-            if d.queue_id != queue_id
-                || d.desc_index != cursor
-                || d.generation != chain.generation
+            if d.queue_id != queue_id || d.desc_index != cursor || d.generation != chain.generation
             {
                 return None;
             }
@@ -817,6 +969,10 @@ impl VirtqueueGuard {
             self.record_refusal(GuardError::QueueFull, chain.len() as u64, budget);
             return Err(GuardError::QueueFull);
         }
+        if let Err(e) = self.admit_net_chain(queue_id, chain) {
+            self.record_refusal(e, u64::from(queue_id), budget);
+            return Err(e);
+        }
 
         // Phase 1: Validate EVERY element & pairwise intra-chain exclusivity BEFORE taking any slot!
         // Uses a fixed stack array (`chain.len() <= MAX_CHAIN_LEN`) so steady-state submission
@@ -917,6 +1073,11 @@ impl VirtqueueGuard {
             }
         }
         self.next_desc_gen += 1;
+        if Some(queue_id) == self.net_control_queue()
+            && let Some(c) = self.net_control.as_mut()
+        {
+            c.published = true;
+        }
         Ok((head_idx, desc_gen))
     }
 
@@ -1151,10 +1312,7 @@ impl VirtqueueGuard {
         requested_pairs: u16,
         budget: &mut AllocBudget,
     ) -> Result<(), GuardError> {
-        if self.device_class != VirtioDeviceClass::Net
-            || requested_pairs == 0
-            || requested_pairs > self.max_mq_pairs
-        {
+        if !self.net_multiqueue() || requested_pairs == 0 || requested_pairs > self.max_mq_pairs {
             self.record_refusal(
                 GuardError::InvalidMqCommand,
                 u64::from(requested_pairs),
@@ -1299,6 +1457,9 @@ impl VirtqueueGuard {
     /// Mark delayed ATC invalidation pending (retains all buffer pins until completion!).
     pub fn begin_device_reset(&mut self, require_atc_drain: bool) -> u64 {
         self.reset_epoch += 1;
+        // A reset device runs one pair, and any command in flight is void.
+        self.active_mq_pairs = 1;
+        self.net_control = None;
         if require_atc_drain {
             self.atc_invalidation_pending = true;
         }
@@ -1345,6 +1506,15 @@ impl VirtqueueGuard {
     /// - Exact `in_flight` chain count and `free_descriptors` match!
     /// - Exact buffer `live_desc_pins` / `live_gpu_pins` and zero released-while-pinned!
     pub fn verify_invariants(&self) -> Result<(), GuardError> {
+        // 0. Active and requested pair counts stay within what was negotiated.
+        let pending = self.net_control.map_or(1, |c| c.pairs);
+        if !(1..=self.max_mq_pairs).contains(&self.active_mq_pairs)
+            || !(1..=self.max_mq_pairs).contains(&pending)
+        {
+            return Err(GuardError::InvariantViolation(
+                "pair count outside negotiation",
+            ));
+        }
         // 1. Live `(queue_id, desc_index)` uniqueness & zero retired leaks in `live_descs`!
         let descs = self.live_descs.as_slice();
         for (i, a) in descs.iter().enumerate() {

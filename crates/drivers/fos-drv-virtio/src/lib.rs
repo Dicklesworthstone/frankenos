@@ -114,6 +114,10 @@ pub enum QueueError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemError;
 
+/// Where a driver submits chains. A token names one submitted chain, and the
+/// queue never hands it out again, across device resets included: a
+/// completion delivered late, after a reset, then names no current chain and
+/// is refused instead of freeing one.
 pub trait Queue {
     fn submit(&mut self, chain: &[Segment]) -> Result<Token, QueueError>;
 }

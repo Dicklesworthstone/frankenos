@@ -9,8 +9,8 @@
 #![forbid(unsafe_code)]
 
 use crate::virtqueue_guard::{
-    GuardError, MsixWindow, VIRTIO_F_ACCESS_PLATFORM, VIRTIO_F_VERSION_1, VirtioDeviceClass,
-    VirtqueueGuard,
+    GuardError, MsixWindow, VIRTIO_F_ACCESS_PLATFORM, VIRTIO_F_VERSION_1, VIRTIO_NET_F_CTRL_VQ,
+    VIRTIO_NET_F_MQ, VirtioDeviceClass, VirtqueueGuard,
 };
 
 pub const VENDOR_VIRTIO: u16 = 0x1AF4;
@@ -57,7 +57,10 @@ const MAX_PROTECTED: usize = 16;
 const HEADER: usize = 0x40;
 
 const BLOCK_VERIFIED: u64 = (1 << 1) | (1 << 2) | (1 << 5) | (1 << 6) | (1 << 9) | (1 << 11);
-const NET_VERIFIED: u64 = (1 << 3) | (1 << 5) | (1 << 16);
+const NET_VERIFIED: u64 = (1 << 3) | (1 << 5) | (1 << 16) | NET_MULTIQUEUE;
+const NET_MULTIQUEUE: u64 = VIRTIO_NET_F_CTRL_VQ | VIRTIO_NET_F_MQ;
+/// `max_virtqueue_pairs` in virtio-net configuration.
+const NET_MAX_PAIRS: u64 = 8;
 const CONSOLE_VERIFIED: u64 = 1;
 
 /// Bits Nucleus will acknowledge for a device type: never indirect
@@ -72,6 +75,16 @@ pub const fn verified(class: VirtioDeviceClass) -> u64 {
         | VirtioDeviceClass::UncoveredVendor => 0,
     };
     VIRTIO_F_VERSION_1 | VIRTIO_F_ACCESS_PLATFORM | per
+}
+
+/// `§11.3`: a network function gets the control queue and multiple queue
+/// pairs together or neither.
+const fn qualified(class: VirtioDeviceClass, features: u64) -> u64 {
+    if matches!(class, VirtioDeviceClass::Net) && features & NET_MULTIQUEUE != NET_MULTIQUEUE {
+        features & !NET_MULTIQUEUE
+    } else {
+        features
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,16 +132,25 @@ pub enum PciError {
     IoBar(u8),
     OutsideBar(u8),
     ShortWindow(u8),
+    /// A control window of this kind shares bytes with the MSI-X table or
+    /// PBA, so Nucleus's own register writes would reach them.
+    OverlapsMsix(u8),
     Missing(u8),
     TooManyWindows,
     ResetTimeout,
     MissingVersion1,
-    FeatureReadback { wrote: u64, read: u64 },
+    FeatureReadback {
+        wrote: u64,
+        read: u64,
+    },
     FeaturesRejected,
     NeedsReset,
     Failed,
     QueueUnavailable(u16),
-    QueueSize { asked: u16, max: u32 },
+    QueueSize {
+        asked: u16,
+        max: u32,
+    },
     QueueEnabled(u16),
     Misaligned,
     NotifyOutsideWindow(u64),
@@ -349,6 +371,36 @@ pub fn parse(config: &[u8], bars: &[Option<Bar>; 6]) -> Result<Layout, PciError>
     let common = found.common.ok_or(PciError::Missing(CFG_COMMON))?;
     let (notify, notify_multiplier) = found.notify.ok_or(PciError::Missing(CFG_NOTIFY))?;
     let isr = found.isr.ok_or(PciError::Missing(CFG_ISR))?;
+    // Nucleus writes the common and notify windows and reads the others; none
+    // may reach the MSI-X structures, which only interrupt setup programs. A
+    // window sharing a page with them stays usable but is never delegable.
+    if let Some(msix) = found.msix {
+        let tables = [
+            Window {
+                pa: msix.table_pa,
+                len: msix.table_len,
+            },
+            Window {
+                pa: msix.pba_pa,
+                len: msix.pba_len,
+            },
+        ];
+        let used = [
+            (CFG_COMMON, Some(common)),
+            (CFG_NOTIFY, Some(notify)),
+            (CFG_ISR, Some(isr)),
+            (CFG_DEVICE, found.device),
+        ];
+        for (kind, w) in used {
+            let Some(w) = w else { continue };
+            if tables
+                .iter()
+                .any(|t| w.pa < t.pa.saturating_add(t.len) && t.pa < w.pa.saturating_add(w.len))
+            {
+                return Err(PciError::OverlapsMsix(kind));
+            }
+        }
+    }
     let mut protected = [Window { pa: 0, len: 0 }; MAX_PROTECTED];
     for (slot, w) in protected.iter_mut().zip(found.protected.iter().flatten()) {
         *slot = *w;
@@ -425,8 +477,9 @@ impl Layout {
         u64::from(low) | (u64::from(high) << 32)
     }
 
-    /// Reset, acknowledge exactly `offered ∩ requested ∩ verified`, and
-    /// require `FEATURES_OK` on readback (virtio 1.2 §3.1.1 steps 1–6).
+    /// Reset, acknowledge exactly `offered ∩ requested ∩ verified` (a network
+    /// function's control queue and multiple pairs only together), and require
+    /// `FEATURES_OK` on readback (virtio 1.2 §3.1.1 steps 1–6).
     pub fn start(&self, regs: &mut impl Regs, requested: u64) -> Result<Started, PciError> {
         self.reset(regs)?;
         let status_reg = self.reg(common::DEVICE_STATUS);
@@ -435,7 +488,7 @@ impl Layout {
         status |= STATUS_DRIVER;
         regs.write(status_reg, Width::B1, u32::from(status));
         let offered = self.features(regs, common::DEVICE_FEATURE_SELECT, common::DEVICE_FEATURE);
-        let features = offered & requested & verified(self.class);
+        let features = qualified(self.class, offered & requested & verified(self.class));
         if features & VIRTIO_F_VERSION_1 == 0 {
             return Err(failed(regs, self, status, PciError::MissingVersion1));
         }
@@ -506,13 +559,23 @@ impl Started {
 
     /// The facts the guard takes. `legacy_bar0_requested` is false: this
     /// transport never touches a legacy BAR.
+    /// The guard for this function. With multiple network pairs negotiated,
+    /// the pair count is the device's own `max_virtqueue_pairs`, read here, so
+    /// no caller can widen it.
     pub fn guard(
         &self,
+        regs: &mut impl Regs,
         backend_enforces_iommu: bool,
-        max_mq_pairs: u16,
     ) -> Result<VirtqueueGuard, PciError> {
         self.live()?;
         let msix = self.layout.msix.ok_or(PciError::NoMsix)?;
+        let mut max_mq_pairs = [1];
+        if matches!(self.layout.class, VirtioDeviceClass::Net)
+            && self.features & NET_MULTIQUEUE == NET_MULTIQUEUE
+        {
+            self.read_config(regs, &[(NET_MAX_PAIRS, Width::B2)], &mut max_mq_pairs)?;
+        }
+        let [max_mq_pairs] = max_mq_pairs;
         VirtqueueGuard::negotiate(
             self.layout.class,
             false,
@@ -520,7 +583,8 @@ impl Started {
             self.status & STATUS_FEATURES_OK != 0,
             backend_enforces_iommu,
             msix,
-            max_mq_pairs,
+            // A value wider than the field is no count: 0, which the guard refuses.
+            u16::try_from(max_mq_pairs).unwrap_or(0),
         )
         .map_err(PciError::Guard)
     }
