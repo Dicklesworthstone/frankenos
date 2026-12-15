@@ -1,0 +1,351 @@
+#!/usr/bin/env python3
+"""HST.05 G2 readiness checker — Hosted–native parity lane
+(`fos-51auo`: `fos-hwxk`, `fos-48hl`, `fos-68xs`; Plan §§31.6, 29.6).
+
+Purpose:
+  Compares matched contract and decision replays across the `Hosted` and
+  `Native` (or `Simulated`) embeddings against the frozen HST.05 parity corpus
+  spanning `Witness`, `Atlas`, `Warden`, `Session`, `Mail`, `PathLease`, and
+  `Mux`.
+
+Key guarantees enforced fail-closed:
+  1. `fos-hwxk` — Exact input-revision binding: `source_revision`,
+     `constellation_lock_sha256`, and `corpus_digest` MUST match identically
+     between both sides of a replay; varying only the input revision on one
+     side fails closed (`InputRevisionMismatch`, exit 1) before crediting parity.
+  2. `fos-48hl` — Strict separation of missing evidence vs contract failure:
+     - Omitting one backend (`hosted` or `native` missing or empty) returns
+       `status: "did-not-run"` with **exit code 2** (`MissingBackend`) and NEVER
+       passes.
+     - Injecting a different authorization outcome (`allow` vs `deny`), wrong
+       error code, receipt mismatch, or undeclared posture discrepancy returns
+       `status: "failed"` with **exit code 1** (`AuthorizationOutcomeDiscrepancy`
+       / `ContractDiscrepancy` / `UndeclaredPostureDiscrepancy`).
+  3. Typed embedding differences only: `mediation_posture` and `kernel_fencing`
+     are explicitly typed per embedding (`Hosted` admits only `COOPERATIVE_GATE`,
+     `OBSERVE_ONLY`, or `BROKERED_EFFECTS` with `kernel_fencing=false`; `Native`
+     requires `KERNEL_FENCED` with `kernel_fencing=true`). Any Hosted claim of
+     `KERNEL_FENCED` or `kernel_fencing=true` fails closed (`DishonestPosture`).
+
+Evidence honesty (Doctrine C5):
+  Readiness fixtures report `Embedding: FixtureReadiness` and
+  `qualifies_product_parity: false`. Product parity requires live target-built
+  service binaries from the same locked source revision (`fos-cqtm6`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import sys
+from typing import Any
+
+FROZEN_CORPUS: tuple[dict[str, Any], ...] = (
+    {
+        "case_id": "warden.permit.r2_allow_within_envelope",
+        "family": "Warden",
+        "decision": "allow",
+        "error_code": None,
+        "budget_delta": -10,
+        "redacted_secret_leaked": False,
+    },
+    {
+        "case_id": "warden.permit.r3_refuse_without_signed_approval",
+        "family": "Warden",
+        "decision": "deny",
+        "error_code": "ApprovalRequired",
+        "budget_delta": 0,
+        "redacted_secret_leaked": False,
+    },
+    {
+        "case_id": "session.principal.immutability_reject_spoof",
+        "family": "Session",
+        "decision": "deny",
+        "error_code": "PrincipalImmutable",
+        "budget_delta": 0,
+        "redacted_secret_leaked": False,
+    },
+    {
+        "case_id": "mail.send.idempotent_retry_after_lost_ack",
+        "family": "Mail",
+        "decision": "allow",
+        "error_code": None,
+        "budget_delta": -1,
+        "redacted_secret_leaked": False,
+    },
+    {
+        "case_id": "lease.acquire.conflict_omits_foreign_holder_text",
+        "family": "PathLease",
+        "decision": "deny",
+        "error_code": "LeaseConflict",
+        "budget_delta": 0,
+        "redacted_secret_leaked": False,
+    },
+    {
+        "case_id": "witness.atlas.rebuild_digest_equality_at_cut",
+        "family": "Witness+Atlas",
+        "decision": "allow",
+        "error_code": None,
+        "budget_delta": 0,
+        "redacted_secret_leaked": False,
+    },
+    {
+        "case_id": "mux.custody.stale_controller_write_fenced",
+        "family": "Mux",
+        "decision": "deny",
+        "error_code": "StaleControllerGeneration",
+        "budget_delta": 0,
+        "redacted_secret_leaked": False,
+    },
+)
+
+INVARIANT_FIELDS: tuple[str, ...] = (
+    "family",
+    "decision",
+    "error_code",
+    "budget_delta",
+    "redacted_secret_leaked",
+)
+
+HOSTED_ALLOWED_POSTURES = frozenset({"COOPERATIVE_GATE", "OBSERVE_ONLY", "BROKERED_EFFECTS"})
+NATIVE_ALLOWED_POSTURES = frozenset({"KERNEL_FENCED"})
+
+
+def frozen_corpus_digest() -> str:
+    canonical = json.dumps(FROZEN_CORPUS, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def build_matched_fixture(
+    *,
+    source_revision: str = "711adc29c740b3d25f7c6b04a742162c820358ed",
+    constellation_lock_sha256: str = "a" * 64,
+    hosted_posture: str = "COOPERATIVE_GATE",
+) -> dict[str, Any]:
+    cdigest = frozen_corpus_digest()
+    hosted_results = [
+        {
+            **row,
+            "mediation_posture": hosted_posture,
+            "kernel_fencing": False,
+        }
+        for row in FROZEN_CORPUS
+    ]
+    native_results = [
+        {
+            **row,
+            "mediation_posture": "KERNEL_FENCED",
+            "kernel_fencing": True,
+        }
+        for row in FROZEN_CORPUS
+    ]
+    return {
+        "schema": 1,
+        "hosted": {
+            "embedding": "Hosted",
+            "source_revision": source_revision,
+            "constellation_lock_sha256": constellation_lock_sha256,
+            "corpus_digest": cdigest,
+            "mediation_posture": hosted_posture,
+            "kernel_fencing": False,
+            "results": hosted_results,
+        },
+        "native": {
+            "embedding": "Native",
+            "source_revision": source_revision,
+            "constellation_lock_sha256": constellation_lock_sha256,
+            "corpus_digest": cdigest,
+            "mediation_posture": "KERNEL_FENCED",
+            "kernel_fencing": True,
+            "results": native_results,
+        },
+    }
+
+
+def judge_parity(bundle: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    """Judge a hosted-vs-native parity replay bundle.
+
+    Returns `(exit_code, verdict_dict)` where:
+      - `0` -> `passed`
+      - `1` -> `failed` (revision mismatch, posture dishonesty, or authorization/contract discrepancy)
+      - `2` -> `did-not-run` (missing backend, empty results, or omitted frozen corpus case)
+    """
+    expected_corpus_digest = frozen_corpus_digest()
+    expected_ids = {r["case_id"] for r in FROZEN_CORPUS}
+
+    def verdict(
+        rc: int,
+        status: str,
+        code: str,
+        detail: str,
+        first_divergence: dict[str, Any] | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        return rc, {
+            "status": status,
+            "error_code": code,
+            "detail": detail,
+            "first_divergence": first_divergence,
+            "expected_cases": len(FROZEN_CORPUS),
+            "corpus_digest": expected_corpus_digest,
+            "evidence_class": "FixtureReadiness",
+            "qualifies_product_parity": False,
+        }
+
+    hosted = bundle.get("hosted")
+    native = bundle.get("native")
+
+    # 1. Distinguish missing backend / zero observations -> exit 2 `did-not-run` (`fos-48hl`)!
+    if not isinstance(hosted, dict) or not hosted.get("results"):
+        return verdict(2, "did-not-run", "MissingBackend", "hosted backend observations missing or empty")
+    if not isinstance(native, dict) or not native.get("results"):
+        return verdict(2, "did-not-run", "MissingBackend", "native backend observations missing or empty")
+
+    # 2. Enforce identical input revision & lock & frozen corpus digest (`fos-hwxk`)!
+    for rev_field in ("source_revision", "constellation_lock_sha256", "corpus_digest"):
+        h_val = hosted.get(rev_field)
+        n_val = native.get(rev_field)
+        if not h_val or not n_val:
+            return verdict(2, "did-not-run", "MissingRevisionMetadata", f"missing {rev_field}")
+        if h_val != n_val:
+            return verdict(
+                1,
+                "failed",
+                "InputRevisionMismatch",
+                f"{rev_field} differs between hosted ({h_val}) and native ({n_val})",
+                {"field": rev_field, "hosted": h_val, "native": n_val},
+            )
+    if hosted.get("corpus_digest") != expected_corpus_digest:
+        return verdict(
+            1,
+            "failed",
+            "CorpusDigestMismatch",
+            "replay corpus_digest does not match frozen HST.05 parity corpus",
+            {"expected": expected_corpus_digest, "observed": hosted.get("corpus_digest")},
+        )
+
+    # 3. Validate embedding-typed postures honestly (Doctrine C5).
+    h_posture = hosted.get("mediation_posture")
+    n_posture = native.get("mediation_posture")
+    if h_posture not in HOSTED_ALLOWED_POSTURES or hosted.get("kernel_fencing") is not False:
+        return verdict(
+            1,
+            "failed",
+            "DishonestHostedPosture",
+            f"hosted reported invalid posture={h_posture!r} kernel_fencing={hosted.get('kernel_fencing')!r}",
+            {"side": "hosted", "mediation_posture": h_posture, "kernel_fencing": hosted.get("kernel_fencing")},
+        )
+    if n_posture not in NATIVE_ALLOWED_POSTURES or native.get("kernel_fencing") is not True:
+        return verdict(
+            1,
+            "failed",
+            "UndeclaredPostureDiscrepancy",
+            f"native reported posture={n_posture!r} kernel_fencing={native.get('kernel_fencing')!r}",
+            {"side": "native", "mediation_posture": n_posture, "kernel_fencing": native.get("kernel_fencing")},
+        )
+
+    # 4. Reconcile exact case coverage (no silent omission, no duplicate rows, no foreign cases).
+    h_by_id: dict[str, dict[str, Any]] = {}
+    n_by_id: dict[str, dict[str, Any]] = {}
+    for side_name, rows, dest in (("hosted", hosted["results"], h_by_id), ("native", native["results"], n_by_id)):
+        for row in rows:
+            cid = row.get("case_id")
+            if cid in dest:
+                return verdict(1, "failed", "DuplicateCase", f"{side_name} has duplicate case_id {cid}")
+            if cid not in expected_ids:
+                return verdict(1, "failed", "ForeignCase", f"{side_name} emitted unexpected case_id {cid}")
+            dest[cid] = row
+
+    missing_h = sorted(expected_ids - set(h_by_id.keys()))
+    missing_n = sorted(expected_ids - set(n_by_id.keys()))
+    if missing_h or missing_n:
+        return verdict(
+            2,
+            "did-not-run",
+            "IncompleteCorpusCoverage",
+            f"missing cases hosted={missing_h} native={missing_n}",
+            {"missing_hosted": missing_h, "missing_native": missing_n},
+        )
+
+    # 5. Compare every non-embedding-typed field across Hosted, Native, and Frozen Oracle!
+    for ref in FROZEN_CORPUS:
+        cid = ref["case_id"]
+        hr = h_by_id[cid]
+        nr = n_by_id[cid]
+        if hr.get("mediation_posture") != h_posture or hr.get("kernel_fencing") is not False:
+            return verdict(
+                1,
+                "failed",
+                "DishonestHostedPosture",
+                f"hosted row {cid} posture mismatch: {hr.get('mediation_posture')!r}/{hr.get('kernel_fencing')!r}",
+                {"case_id": cid, "side": "hosted"},
+            )
+        if nr.get("mediation_posture") != n_posture or nr.get("kernel_fencing") is not True:
+            return verdict(
+                1,
+                "failed",
+                "UndeclaredPostureDiscrepancy",
+                f"native row {cid} posture mismatch: {nr.get('mediation_posture')!r}/{nr.get('kernel_fencing')!r}",
+                {"case_id": cid, "side": "native"},
+            )
+        if hr.get("redacted_secret_leaked") or nr.get("redacted_secret_leaked"):
+            return verdict(1, "failed", "SecretLeak", f"secret leaked in {cid}", {"case_id": cid})
+        for field in INVARIANT_FIELDS:
+            hv = hr.get(field)
+            nv = nr.get(field)
+            rv = ref[field]
+            if hv != nv:
+                code = (
+                    "AuthorizationOutcomeDiscrepancy"
+                    if field in ("decision", "error_code")
+                    else "ContractDiscrepancy"
+                )
+                return verdict(
+                    1,
+                    "failed",
+                    code,
+                    f"case {cid} field {field} diverged: hosted={hv!r} vs native={nv!r}",
+                    {"case_id": cid, "field": field, "hosted": hv, "native": nv, "expected": rv},
+                )
+            if hv != rv:
+                return verdict(
+                    1,
+                    "failed",
+                    "OracleMismatch",
+                    f"case {cid} field {field} matched across backends ({hv!r}) but violated frozen oracle ({rv!r})",
+                    {"case_id": cid, "field": field, "observed": hv, "expected": rv},
+                )
+
+    return 0, {
+        "status": "passed",
+        "error_code": None,
+        "detail": "ok",
+        "first_divergence": None,
+        "expected_cases": len(FROZEN_CORPUS),
+        "matched_cases": len(FROZEN_CORPUS),
+        "source_revision": hosted["source_revision"],
+        "hosted_posture": h_posture,
+        "native_posture": n_posture,
+        "corpus_digest": expected_corpus_digest,
+        "evidence_class": "FixtureReadiness",
+        "qualifies_product_parity": False,
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="HST.05 G2 Hosted-Native Parity Lane checker")
+    parser.add_argument("--input", required=True, help="Path to JSON parity replay bundle")
+    args = parser.parse_args()
+    p = Path(args.input)
+    if not p.is_file():
+        print(json.dumps({"status": "did-not-run", "error_code": "MissingInputFile", "path": str(p)}))
+        return 2
+    bundle = json.loads(p.read_text(encoding="utf-8"))
+    rc, result = judge_parity(bundle)
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

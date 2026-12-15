@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""HST.05 G2 readiness unit + two-attempt E2E harness (`fos-51auo`: `fos-hwxk`, `fos-48hl`, `fos-68xs`).
+
+Invocation:
+  python3 -IB scripts/test_hst05_e2e.py --unit
+  python3 -IB scripts/test_hst05_e2e.py
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+import copy
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import uuid
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import check_hst05 as hst05
+
+CHECKER = ROOT / "scripts/check_hst05.py"
+
+FROZEN_CASES: tuple[tuple[str, str], ...] = (
+    ("fos-hwxk-matched-corpus-passes-with-typed-postures", "fos-hwxk"),
+    ("fos-hwxk-varied-input-revision-one-side-rejected", "fos-hwxk"),
+    ("fos-48hl-omitted-backend-returns-did-not-run-exit2", "fos-48hl"),
+    ("fos-48hl-different-authorization-outcome-fails-exit1", "fos-48hl"),
+    ("fos-68xs-dishonest-hosted-kernel-fencing-claim-rejected", "fos-68xs"),
+    ("fos-68xs-omitted-single-case-returns-did-not-run-exit2", "fos-68xs"),
+)
+
+
+class Hst05UnitTests(unittest.TestCase):
+    def test_matched_replay_passes_and_preserves_fixture_readiness_honesty(self) -> None:
+        bundle = hst05.build_matched_fixture()
+        rc, res = hst05.judge_parity(bundle)
+        self.assertEqual(rc, 0)
+        self.assertEqual(res["status"], "passed")
+        self.assertEqual(res["evidence_class"], "FixtureReadiness")
+        self.assertFalse(res["qualifies_product_parity"])
+
+    def test_fos_hwxk_varied_input_revision_on_one_side_rejected(self) -> None:
+        bundle = hst05.build_matched_fixture()
+        bundle["native"]["source_revision"] = "deadbeef" * 5
+        rc, res = hst05.judge_parity(bundle)
+        self.assertEqual(rc, 1)
+        self.assertEqual(res["error_code"], "InputRevisionMismatch")
+
+    def test_fos_48hl_distinguish_missing_backend_exit2_vs_auth_discrepancy_exit1(self) -> None:
+        missing = hst05.build_matched_fixture()
+        del missing["native"]
+        rc_m, res_m = hst05.judge_parity(missing)
+        self.assertEqual(rc_m, 2)
+        self.assertEqual(res_m["status"], "did-not-run")
+        self.assertEqual(res_m["error_code"], "MissingBackend")
+
+        diverged = hst05.build_matched_fixture()
+        diverged["hosted"]["results"][1]["decision"] = "allow"
+        diverged["hosted"]["results"][1]["error_code"] = None
+        rc_d, res_d = hst05.judge_parity(diverged)
+        self.assertEqual(rc_d, 1)
+        self.assertEqual(res_d["status"], "failed")
+        self.assertEqual(res_d["error_code"], "AuthorizationOutcomeDiscrepancy")
+
+    def test_dishonest_hosted_kernel_fencing_claim_rejected(self) -> None:
+        bad = hst05.build_matched_fixture()
+        bad["hosted"]["mediation_posture"] = "KERNEL_FENCED"
+        bad["hosted"]["kernel_fencing"] = True
+        rc, res = hst05.judge_parity(bad)
+        self.assertEqual(rc, 1)
+        self.assertEqual(res["error_code"], "DishonestHostedPosture")
+
+
+def run_cli(input_path: Path, canary: str) -> tuple[int, str, str, int, bool]:
+    env = os.environ.copy()
+    env["FOS_HST05_CANARY"] = canary
+    t0 = time.monotonic()
+    proc = subprocess.run(
+        [sys.executable, "-IB", str(CHECKER), "--input", str(input_path)],
+        cwd=str(ROOT),
+        capture_output=True,
+        env=env,
+        check=False,
+        timeout=30,
+    )
+    ms = int((time.monotonic() - t0) * 1000)
+    out = proc.stdout.decode("utf-8", errors="replace")
+    err = proc.stderr.decode("utf-8", errors="replace")
+    return proc.returncode, out, err, ms, (canary in out or canary in err)
+
+
+def run_e2e() -> int:
+    run_id = f"hst05-{uuid.uuid4().hex[:10]}"
+    canary = f"CANARY_HST05_{uuid.uuid4().hex[:10]}"
+    events: list[dict[str, Any]] = []
+    step = 0
+    failed = False
+
+    for attempt_idx in (1, 2):
+        attempt = f"attempt-{attempt_idx}"
+        tmp = Path(tempfile.mkdtemp(prefix=f"fos-hst05-e2e-{attempt_idx}-"))
+        try:
+            for case_id, unit in FROZEN_CASES:
+                step += 1
+                bundle = hst05.build_matched_fixture()
+                exp_rc = 0
+                exp_code: str | None = None
+
+                if case_id == "fos-hwxk-varied-input-revision-one-side-rejected":
+                    bundle["hosted"]["source_revision"] = "11111111" * 5
+                    exp_rc = 1
+                    exp_code = "InputRevisionMismatch"
+                elif case_id == "fos-48hl-omitted-backend-returns-did-not-run-exit2":
+                    bundle.pop("native")
+                    exp_rc = 2
+                    exp_code = "MissingBackend"
+                elif case_id == "fos-48hl-different-authorization-outcome-fails-exit1":
+                    bundle["native"]["results"][1]["decision"] = "allow"
+                    bundle["native"]["results"][1]["error_code"] = None
+                    exp_rc = 1
+                    exp_code = "AuthorizationOutcomeDiscrepancy"
+                elif case_id == "fos-68xs-dishonest-hosted-kernel-fencing-claim-rejected":
+                    bundle["hosted"]["mediation_posture"] = "KERNEL_FENCED"
+                    bundle["hosted"]["kernel_fencing"] = True
+                    exp_rc = 1
+                    exp_code = "DishonestHostedPosture"
+                elif case_id == "fos-68xs-omitted-single-case-returns-did-not-run-exit2":
+                    bundle["hosted"]["results"] = copy.deepcopy(bundle["hosted"]["results"][:-1])
+                    exp_rc = 2
+                    exp_code = "IncompleteCorpusCoverage"
+
+                inp = tmp / f"{case_id}.json"
+                inp.write_text(json.dumps(bundle, sort_keys=True), encoding="utf-8")
+                rc, out, err, ms, leaked = run_cli(inp, canary)
+                payload = json.loads(out) if out.strip() else {}
+                ok = (rc == exp_rc) and (payload.get("error_code") == exp_code) and (not leaked)
+                detail = "ok" if ok else f"expected rc={exp_rc} code={exp_code}, got rc={rc} p={payload} err={err}"
+                if not ok:
+                    failed = True
+
+                events.append(
+                    {
+                        "run": run_id,
+                        "attempt": attempt,
+                        "step": step,
+                        "unit": unit,
+                        "case": case_id,
+                        "status": "passed" if ok else "failed",
+                        "detail": detail,
+                        "elapsed_ms": ms,
+                        "leaked_canary": leaked,
+                        "fixture_digest": hashlib.sha256(inp.read_bytes()).hexdigest()[:16],
+                        "evidence_class": "FixtureReadiness",
+                        "qualifies_product_parity": False,
+                        "replay_cmd": "python3 -IB scripts/test_hst05_e2e.py",
+                    }
+                )
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    expected = {c for c, _ in FROZEN_CASES}
+    counts: dict[str, Counter[str]] = {}
+    for ev in events:
+        counts.setdefault(ev["attempt"], Counter())[ev["case"]] += 1
+    missing = [
+        f"{att}:{cid}(count={counts.get(att, Counter()).get(cid, 0)})"
+        for att in ("attempt-1", "attempt-2")
+        for cid in sorted(expected)
+        if counts.get(att, Counter()).get(cid, 0) != 1
+    ]
+    if missing:
+        failed = True
+
+    print(
+        json.dumps(
+            {
+                "run": run_id,
+                "status": "failed" if failed else "passed",
+                "evidence_class": "FixtureReadiness",
+                "qualifies_product_parity": False,
+                "attempts": 2,
+                "total_events": len(events),
+                "missing": missing,
+                "events": events,
+            },
+            indent=2,
+            sort_keys=True,
+        )
+    )
+    return 1 if failed else 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="HST.05 G2 readiness unit + E2E harness")
+    parser.add_argument("--unit", action="store_true")
+    args = parser.parse_args()
+    if args.unit:
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(Hst05UnitTests)
+        res = unittest.TextTestRunner(verbosity=2).run(suite)
+        return 0 if res.wasSuccessful() else 1
+    return run_e2e()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
