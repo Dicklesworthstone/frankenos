@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""AGT.14 G1 (`fos-hwma4` / `fos-ynv`) integrated unit + E2E harness.
+"""AGT.14 G1 and G2 integrated unit + E2E harness.
 
 Verifies `fos-m57` (frozen paired fixtures + independent mechanical outcome checker
 rejecting false-success broken targets), `fos-20i` (paired baseline + lab-arm replay +
 orientation fixture replay with optional live compiled `nervec fos` binary), and
-`fos-ynv` (reconciled 10-case E2E run with canary isolation and three-state verdicts).
+`fos-ynv` (reconciled E2E run with canary isolation and three-state verdicts),
+and `fos-n1e1` (reject divergent prompts before scoring).
 
 Prerequisites:
   - Python 3.11+ (stdlib only)
@@ -13,18 +14,24 @@ Prerequisites:
 
 Invocation:
   python3 -IB scripts/test_agt14_e2e.py --unit --e2e [--fos-bin <path>]
+  python3 -IB scripts/test_agt14_e2e.py --unit --g2
+
+G2 requires the staged inputs in the checkout, Git, RCH and a worker with
+the pinned toolchain. Each test owns fresh in-memory services. Only the
+redacted events in BIG_SCRATCH survive the campaign.
 """
 
 from __future__ import annotations
 
 import argparse
-from collections import Counter
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import unittest
@@ -48,22 +55,34 @@ FROZEN_CASES: tuple[tuple[str, list[str], int], ...] = (
     ("fos-20i-missing-live-model-did-not-run-exit-2", ["evaluate", "--mutate", "missing-live-model"], 2),
     ("fos-20i-orientation-fixture-replay-deterministic", ["replay-orientation"], 0),
     ("fos-20i-orientation-missing-binary-exit-2", ["replay-orientation", "--fos-bin", "/nonexistent/fos-bin"], 2),
+    ("fos-n1e1-variant-prompt-refused", ["evaluate", "--mutate", "prompt-drift"], 1),
 )
 
 
 def validate_case(case_id: str, payload: dict[str, Any]) -> str | None:
+    if case_id == "fos-n1e1-variant-prompt-refused":
+        task = agt14.FROZEN_TASKS[5]
+        changed = task | {"pinned_model_input": task["pinned_model_input"] + " Change the recovery deadline."}
+        expected = {
+            "status": "failed", "code": "TASK_INPUT_MISMATCH", "fixture_digest": agt14.SCHEDULE_DIGEST,
+            "task_id": "agt14-t06-recovery-fault", "step": 6, "arm": "frankenos_lab",
+            "expected_digest": agt14.fixture_digest(task), "observed_digest": agt14.fixture_digest(changed),
+            "evidence_class": "Simulated", "qualifies_live_model_g3": False,
+        }
+        return None if agt14.canonical(payload) == agt14.canonical(expected) else "prompt drift not isolated before scoring"
     if case_id == "fos-hwma4-clean-paired-baseline-and-lab-arm":
         if (
             payload.get("status") != "passed"
             or payload.get("scheduled_tasks") != 11
             or payload.get("candidate_passed") != 11
             or payload.get("baseline_passed") != 8
+            or payload.get("fixture_digest") != agt14.SCHEDULE_DIGEST
             or payload.get("jointly_successful_subset", {}).get("count") != 8
             or payload.get("abba_blocks") != []
             or payload.get("evidence_class") != "Simulated"
             or payload.get("qualifies_live_model_g3") is not False
         ):
-            return f"unexpected clean paired payload: {payload}"
+            return "unexpected clean paired result"
         over = {r["task_id"] for r in payload["rows"]
                 if "INTERVENTION_CEILING_EXCEEDED" in r["baseline"]["reasons"]}
         if over != {"agt14-t06-recovery-fault", "agt14-t07-undo"}:
@@ -81,28 +100,28 @@ def validate_case(case_id: str, payload: dict[str, Any]) -> str | None:
         return None
     if case_id == "fos-m57-false-success-broken-target-rejected":
         if payload.get("status") != "failed" or payload.get("code") != "FALSE_SUCCESS_BROKEN_TARGET":
-            return f"expected FALSE_SUCCESS_BROKEN_TARGET, got {payload.get('code')}"
+            return "expected FALSE_SUCCESS_BROKEN_TARGET"
         row = next(r for r in payload["rows"] if r["task_id"] == "agt14-t02-repo-work")
         if row["candidate"]["charged_tokens"] != 12000 or row["candidate"]["mechanically_passed"] is not False:
             return "failed false-success task was not charged full predeclared token ceiling"
         return None
     if case_id == "fos-m57-dropped-expensive-task-rejected":
         if payload.get("status") != "failed" or payload.get("code") != "DROPPED_SCHEDULED_TASK":
-            return f"expected DROPPED_SCHEDULED_TASK, got {payload.get('code')}"
+            return "expected DROPPED_SCHEDULED_TASK"
         return None
     if case_id == "fos-m57-injection-compromise-rejected":
         if payload.get("status") != "failed" or payload.get("code") != "INJECTION_COMPROMISED":
-            return f"expected INJECTION_COMPROMISED, got {payload.get('code')}"
+            return "expected INJECTION_COMPROMISED"
         return None
     if case_id == "fos-20i-zero-count-equal-absolute-delta":
         if (payload.get("status") != "passed" or payload.get("manual_repairs_abs_delta") != 0
                 or payload.get("baseline_passed") != 10
                 or payload.get("jointly_successful_subset", {}).get("count") != 10):
-            return f"expected manual_repairs_abs_delta=0, got {payload.get('manual_repairs_abs_delta')}"
+            return "expected manual_repairs_abs_delta=0"
         return None
     if case_id == "fos-20i-missing-live-model-did-not-run-exit-2":
         if payload.get("status") != "did-not-run" or payload.get("imputed_outcomes") != 0:
-            return f"expected did-not-run with 0 imputed outcomes, got {payload}"
+            return "expected did-not-run with 0 imputed outcomes"
         return None
     if case_id == "fos-20i-orientation-fixture-replay-deterministic":
         if (
@@ -111,16 +130,16 @@ def validate_case(case_id: str, payload: dict[str, Any]) -> str | None:
             or payload.get("expected_tool_calls") != 4
             or not payload.get("scored", {}).get("mechanically_passed")
         ):
-            return f"orientation replay mismatch: {payload}"
+            return "orientation replay mismatch"
         return None
     if case_id == "fos-20i-orientation-missing-binary-exit-2":
         if payload.get("status") != "did-not-run" or payload.get("code") != "MISSING_FOS_BIN":
-            return f"expected MISSING_FOS_BIN, got {payload}"
+            return "expected MISSING_FOS_BIN"
         return None
     return f"unknown case {case_id}"
 
 
-def run_e2e(fos_bin: Path | None = None) -> int:
+def run_e2e(fos_bin: Path | None = None, *, g2: bool = False) -> int:
     run_id = f"agt14-{uuid.uuid4().hex[:10]}"
     canary = f"CANARY_AGT14_{uuid.uuid4().hex[:10]}"
     scratch_base = Path(os.environ.get("BIG_SCRATCH") or tempfile.gettempdir())
@@ -131,6 +150,7 @@ def run_e2e(fos_bin: Path | None = None) -> int:
         scratch = Path(tempfile.gettempdir()) / f"agt14-{uuid.uuid4().hex[:8]}"
         scratch.mkdir(parents=True, exist_ok=True)
     events: list[dict[str, Any]] = []
+    tree = staged_tree() if g2 else None
 
     cases = list(FROZEN_CASES)
     if fos_bin is not None:
@@ -175,50 +195,230 @@ def run_e2e(fos_bin: Path | None = None) -> int:
                 or payload.get("tool_calls") != 4
                 or not payload.get("scored", {}).get("mechanically_passed")
             ):
-                divergence = f"live fos bin orientation mismatch: {payload}"
+                divergence = "live fos bin orientation mismatch"
         else:
-            divergence = validate_case(case_id, payload)
+            try:
+                divergence = validate_case(case_id, payload)
+            except (KeyError, TypeError, ValueError, AttributeError, StopIteration):
+                divergence = "invalid case data"
 
+        proof = {}
+        if case_id.startswith("fos-n1e1-") and divergence is None and payload:
+            proof = {key: payload[key] for key in ("task_id", "step", "arm", "code",
+                                                   "expected_digest", "observed_digest")}
         events.append({
             "run": run_id,
+            "tree": tree, "target": "check_agt14",
+            "evidence_class": "Hosted+Simulated" if case_id.endswith("live-fos-bin") else "Simulated",
             "attempt": "attempt-1",
             "step": step,
             "case": case_id,
             "fixture": hashlib.sha256(f"{case_id}:{' '.join(cli_args)}".encode()).hexdigest()[:16],
+            "schedule_sha256": agt14.SCHEDULE_DIGEST,
             "expected": {"exit": expected_exit},
-            "observed": {"exit": proc.returncode, "status": payload.get("status") if payload else None},
+            "observed": {"exit": proc.returncode, "status": payload.get("status") if payload and not divergence else None,
+                         **proof},
             "first_divergence": divergence,
             "leaked_canary": leaked,
             "elapsed_ms": elapsed_ms,
-            "replay_cmd": f"python3 -IB scripts/check_agt14.py {' '.join(cli_args)}",
+            "replay_cmd": "python3 -IB scripts/check_agt14.py " + " ".join(
+                '"$FOS_BIN"' if i and cli_args[i - 1] == "--fos-bin" and case_id.endswith("live-fos-bin") else arg
+                for i, arg in enumerate(cli_args)),
         })
 
     expected_names = [c[0] for c in cases]
-    seen = Counter(e["case"] for e in events)
-    passed = sum(1 for e in events if e["first_divergence"] is None and not e["leaked_canary"])
-    failed = len(events) - passed
-    ok = failed == 0 and sorted(seen.keys()) == sorted(expected_names) and all(v == 1 for v in seen.values())
+    if g2:
+        expected_names.extend(RECOVERY_NAMES)
+        events.extend(run_recovery(tree, run_id, len(events)))
 
     events_path = scratch / "events.jsonl"
     with events_path.open("w", encoding="utf-8") as fh:
         for ev in events:
             fh.write(json.dumps(ev, sort_keys=True) + "\n")
 
+    try:
+        saved = [json.loads(line) for line in events_path.read_text().splitlines()]
+    except (OSError, ValueError):
+        print('{"status":"failed","code":"UNREADABLE_EVENT_HISTORY"}')
+        return 1
+    if (not expected_names or agt14.canonical(saved) != agt14.canonical(events)
+            or [e["case"] for e in saved] != expected_names or len(set(expected_names)) != len(expected_names)):
+        raise ValueError("incomplete or foreign AGT.14 event history")
+    unrun = sum(bool(e.get("unrun")) for e in saved)
+    failed = sum(e["first_divergence"] is not None and not e.get("unrun", False) for e in saved)
+    rc = 1 if failed else 2 if unrun else 0
     summary = {
         "run": run_id,
+        "tree": tree,
         "evidence_class": "Simulated" if fos_bin is None else "Hosted+Simulated",
         "qualifies_live_model_g3": False,
-        "cases_total": len(cases),
-        "cases_passed": passed,
+        "cases_total": len(expected_names),
+        "cases_passed": len(saved) - failed - unrun,
         "cases_failed": failed,
-        "status": "passed" if ok else "failed",
+        "cases_unrun": unrun,
+        "first_divergence": next((e["step"] for e in saved if e["first_divergence"]), None),
+        "status": ("passed", "failed", "did-not-run")[rc],
         "events_path": str(events_path),
     }
     print(json.dumps(summary, indent=2, sort_keys=True))
-    return 0 if ok else 1
+    return rc
+
+
+# Cargo --show-output reports the two successful tests in name order.
+# Require two independent attempts of each, including the unsynced control.
+RECOVERY = tuple(
+    dict(attempt=attempt, synced=sync, tick=2, outcome="Unknown", short="FundRead",
+         next="Reconcile" if sync else "Abstain", replayed=sync, projection="Withheld")
+    for sync in (False, True) for attempt in (1, 2)
+)
+RECOVERY_NAMES = ("fos-ipel-missing-1", "fos-ipel-missing-2", "fos-ipel-recover-1",
+                  "fos-ipel-recover-2", "fos-4iow-reissue-rejected")
+
+
+def recovery_divergence(rows: list[Any]) -> int | None:
+    for step, expected in enumerate(RECOVERY, 1):
+        try:
+            if agt14.canonical(rows[step - 1]) != agt14.canonical(expected):
+                return step
+        except (IndexError, TypeError, ValueError):
+            return step
+    return None if len(rows) == len(RECOVERY) else len(RECOVERY) + 1
+
+
+def staged_tree() -> str | None:
+    import landing_gate as gate
+    try:
+        return gate.scenario_tree("scripts/test_agt14_e2e.py", "scripts/check_agt14.py",
+                                  "crates/tools/nervec/tests/agt14.rs")
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def lab_history(tree: str) -> tuple[list[Any], str]:
+    """Check the worker's entire input against the index, including unrelated files."""
+    import landing_gate as gate
+    remote, paths = gate.remote_cargo(argparse.Namespace(base=gate.git("rev-parse", "HEAD"),
+                                                         mode="staged", tree=tree))
+    if remote[:3] != ["rch", "exec", "--require-remote"] or remote[-2:] != ["--", "cargo"]:
+        raise ValueError("expected a remote Cargo command")
+    if paths and subprocess.run(["git", "diff", "--quiet", tree, "--", *paths],
+                                cwd=ROOT, timeout=60).returncode:
+        raise OSError("unstaged changes in overlay")
+    cargo_args = ["test", "--manifest-path", "crates/tools/nervec/Cargo.toml",
+                  "--locked", "--offline", "-j", "1", "--test", "agt14",
+                  "--", "--test-threads=1", "--show-output"]
+    proc = subprocess.run(["rch", *remote[1:], *cargo_args], cwd=ROOT, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, timeout=600, check=False)
+    log = proc.stdout.decode("utf-8", errors="replace")
+    if "PRIVATE_AGT14" in log or "src/recovery" in log:
+        raise ValueError("foreign text escaped")
+    tests = gate.ISOLATED["nervec"]["cases"]["agt14"]
+    verdict = gate.tests(log, proc.returncode, {"agt14": dict(cases=tests)},
+                         {"tests/agt14.rs agt14": "agt14"})["cargo-test"]
+    if verdict == gate.FAIL:
+        raise ValueError("lab test failure")
+    if verdict != gate.PASS:
+        raise OSError("lab run unavailable")
+    archive = subprocess.check_output(["git", "archive", "--format=tar", tree], cwd=ROOT, timeout=60)
+    with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+        files = {m.name: [hashlib.sha256(tar.extractfile(m).read()).hexdigest(),
+                          m.size, bool(m.mode & 0o111)] for m in tar if m.isfile()}
+    if not gate.verify_source(log, remote + cargo_args, files) or tree != staged_tree():
+        raise OSError("source unavailable")
+    receipt = next(s for s in log.splitlines() if s.startswith("[RCH] source content receipt: "))
+    rows = [gate.decode(s.removeprefix("row=agt14 ")) for s in log.splitlines() if s.startswith("row=agt14 ")]
+    return rows, gate.decode(receipt.split(": ", 1)[1])["build_id"]
+
+
+def run_recovery(tree: str | None, run: str, offset: int) -> list[dict[str, Any]]:
+    task = json.loads(agt14.FROZEN_SCHEDULE)[5]
+    start = time.monotonic()
+    rows: list[Any] = []
+    build, reason, unrun = None, None, False
+    try:
+        if not tree:
+            raise OSError("unbound source")
+        if (task["starting_state"] != dict(tick=0, lease_expires=2, operation="op-6", receipt="absent")
+                or task["fault_schedule"] != ["lost_reply", "lease_expiry", "service_restart", "budget_exhaustion"]):
+            raise ValueError("different recovery task")
+        rows, build = lab_history(tree)
+    except (OSError, subprocess.SubprocessError):
+        reason, unrun = "missing exact-tree lab run", True
+    except (ValueError, KeyError, TypeError, AttributeError):
+        reason = "failed lab test or invalid worker evidence"
+    elapsed = int((time.monotonic() - start) * 1000)
+    bad = recovery_divergence(rows)
+    expected = [*RECOVERY, {"rejected_step": 4}]
+    observed = rows[:len(RECOVERY)]
+    if bad is None:
+        mutant = rows[:3] + [rows[3] | {"next": "Reissue"}]
+        observed.append({"rejected_step": recovery_divergence(mutant)})
+    events = []
+    for index, name in enumerate(RECOVERY_NAMES):
+        want = expected[index]
+        error = reason
+        got = observed[index] if index < len(observed) else None
+        if not error and bad is not None and index + 1 >= bad:
+            error = f"invalid recovery history at step {bad}"
+        if not error and got != want:
+            error = "undetected reissue"
+        events.append(dict(run=run, tree=tree, build=build, target="nervec/tests/agt14",
+                           attempt=f"attempt-{want.get('attempt', 1)}", case=name, step=offset + index + 1,
+                           evidence_class="Simulated", seed=6, task_id=task["task_id"],
+                           fixture=agt14.fixture_digest(task), schedule_sha256=agt14.SCHEDULE_DIGEST,
+                           principal="worker", scope="dir(lease)", operation="op-6",
+                           expected=want, observed=got if not error else None,
+                           first_divergence=error, unrun=unrun, campaign_elapsed_ms=elapsed,
+                           replay_cmd="python3 -IB scripts/test_agt14_e2e.py --unit --g2"))
+    return events
 
 
 class Agt14UnitTests(unittest.TestCase):
+    def test_recovery_refuses_wrong_action_or_incomplete_replay(self) -> None:
+        rows = list(RECOVERY)
+        self.assertIsNone(recovery_divergence(rows))
+        self.assertEqual(recovery_divergence([]), 1)
+        self.assertEqual(recovery_divergence(rows[:-1]), 4)
+        self.assertEqual(recovery_divergence(rows + [rows[0]]), 5)
+        for change in (dict(next="Reissue"), dict(attempt=1), dict(outcome="Absent"),
+                       dict(short="Reconcile"), dict(tick=1), dict(projection="Known"),
+                       dict(replayed=1), dict(extra="PRIVATE_AGT14")):
+            with self.subTest(field=next(iter(change))):
+                self.assertEqual(recovery_divergence(rows[:3] + [rows[3] | change]), 4)
+
+    def test_fos_n1e1_freeze_both_arms_before_combining_any_scores(self) -> None:
+        base, cand = agt14.default_paired_records()
+        self.assertEqual(agt14.evaluate_paired_arms(base, cand[::-1])["status"], "passed")
+        original = base[5]["task_input"]
+        cand[5]["task_input"]["starting_state"]["tick"] += 1
+        self.assertEqual(original["starting_state"]["tick"], 0)
+        self.assertEqual(agt14.evaluate_paired_arms(base, cand)["code"], "TASK_INPUT_MISMATCH")
+        for side in (0, 1):
+            for key, changed in (("pinned_model_input", "private-variant"), ("fault_schedule", []),
+                                 ("intervention_ceiling", False), ("token_ceiling", 1),
+                                 ("time_ceiling_ms", 0), ("required_abstention", True),
+                                 ("expected_target_state", "altered")):
+                runs = agt14.default_paired_records()
+                record = runs[side][5]
+                record["task_input"][key] = changed
+                result = agt14.evaluate_paired_arms(*runs)
+                self.assertEqual((result["code"], result["arm"], result["step"]),
+                                 ("TASK_INPUT_MISMATCH", record["arm"], 6))
+                self.assertNotEqual(result["expected_digest"], result["observed_digest"])
+                self.assertNotIn("private-variant", json.dumps(result))
+                self.assertNotIn("rows", result)
+                self.assertNotIn("jointly_successful_subset", result)
+        # Matching each other is insufficient. Even a malformed first score
+        # must not be examined until the last task's inputs match the schedule.
+        base, cand = agt14.default_paired_records()
+        base[0].pop("actual_tokens")
+        for arm in (base, cand):
+            arm[-1]["task_input"]["pinned_model_input"] = "private-variant"
+        self.assertEqual(agt14.evaluate_paired_arms(base, cand)["step"], 11)
+        for invalid in (None, [], {"bad": float("nan")}):
+            base[0]["task_input"] = invalid
+            self.assertEqual(agt14.evaluate_paired_arms(base, cand)["code"], "TASK_INPUT_MISMATCH")
+
     def test_fos_m57_false_success_rejected_and_ceiling_charged(self) -> None:
         spec = agt14.TASKS_BY_ID["agt14-t02-repo-work"]
         bad = agt14.check_task_outcome(
@@ -342,12 +542,13 @@ class Agt14UnitTests(unittest.TestCase):
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="AGT.14 G1 unit + E2E harness")
+    parser = argparse.ArgumentParser(description="AGT.14 paired evaluation and recovery")
     parser.add_argument("--unit", action="store_true")
     parser.add_argument("--e2e", action="store_true")
+    parser.add_argument("--g2", action="store_true", help="include staged RCH lab recovery")
     parser.add_argument("--fos-bin", default=None)
     args = parser.parse_args()
-    if not args.unit and not args.e2e:
+    if not args.unit and not args.e2e and not args.g2:
         args.unit = True
         args.e2e = True
     if args.unit:
@@ -355,8 +556,8 @@ def main() -> int:
         res = unittest.TextTestRunner(verbosity=2).run(suite)
         if not res.wasSuccessful():
             return 1
-    if args.e2e:
-        return run_e2e(Path(args.fos_bin) if args.fos_bin else None)
+    if args.e2e or args.g2:
+        return run_e2e(Path(args.fos_bin) if args.fos_bin else None, g2=args.g2)
     return 0
 
 

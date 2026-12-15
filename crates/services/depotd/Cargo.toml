@@ -7,6 +7,9 @@ publish = false
 
 [workspace]
 
+[dependencies]
+fos-kernel-crypto = { path = "../../lab/fos-kernel-crypto" }
+
 [lints.rust]
 unsafe_code = "forbid"
 

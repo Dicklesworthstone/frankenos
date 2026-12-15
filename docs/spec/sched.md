@@ -23,6 +23,9 @@ under `PL-sched` (G3).
 On a voluntary yield, verify the caller is current on that CPU, relinquish
 the remaining slice and run the ordinary dispatch path. A sole ready thread
 may immediately run again. Yield creates no synthetic timer interrupt.
+The switch identifies the yielding thread as its source, even on immediate
+redispatch. A failed queue allocation leaves the caller running with its
+slot, deadline and queue membership unchanged.
 
 Fixed constants for G1:
 

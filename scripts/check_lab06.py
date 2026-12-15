@@ -54,17 +54,19 @@ FRAME_FIELDS = {
         "trap": dict(vectors_mapped="1", brk_ec="0x3c", brk_count="1", abort_ec="0x25", abort_count="1",
                      dfsc="7", far_matched="1", info_write_fault="1", info_dfsc="15", info_unchanged="1"),
         "timer": dict(source="gicv3_generic_timer", ppi="30"),
-        "ready": dict(el0="1", isolated="1", svc="2", returned="1", exited="1"),
     },
 }
 COMMON_FIELDS = {
     "loader": dict(slot="0", trial="0", exit_boot_services="1"),
     "handoff": dict(granule="4096", transfer_wiped="1"),
+    "trap": dict(protected="4"),
     "mmu": dict(granule="4096", wx="enforced", guard="unmapped", stack_mapped="1",
                 handoff_mapped="1", bootinfo_ro="1"),
     "timer": dict(irqs="1", deferred_while_masked="1"),
     "ready": dict(granule="4096", status="brought_up", passes="2", root="1",
-                  workers="2", turns="4", resumes="2", idle="1", ticks="4", guards="2"),
+                  workers="2", turns="4", resumes="2", idle="1", ticks="4", guards="2",
+                  user="1", isolated="1", calls="4", closed="1", stale="1", returned="1", exited="1",
+                  retired="1", heap="64", slab="1", reclaimed="64"),
 }
 
 # Fixed allowlist of QEMU binaries and EDK2 firmware paths inspected on host.
@@ -233,6 +235,8 @@ def parse_and_judge_markers(
 
         if frame_profile:
             fields = COMMON_FIELDS.get(stage, {}) | FRAME_FIELDS[expected_arch].get(stage, {})
+            if stage == "ready" and signed_probe:
+                fields.update(elf="1", bootfs="1", file="1")
             if gicv2_compat and expected_arch == "aarch64":
                 # Only the explicitly selected legacy virt fixture uses GICv2.
                 fields.update({"handoff": {"gic": "2"}, "mmu": {"gicr": "0"},

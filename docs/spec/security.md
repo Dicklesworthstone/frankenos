@@ -122,3 +122,19 @@ or interrupted observations as unrun.
 Security review remains open. The owner retains policy and approval choices.
 Until verification exists, report only the demonstrated mediation level and
 leave the corresponding campaign result unrun.
+
+---
+
+## SEC.03 — Pure Warden decision engine and hosted adapter
+
+### Scope
+
+Fixes the `SEC.03 G1` contract (`fos-s85xr`: `fos-5uid`, `fos-1jj0`, `fos-vnws`, `fos-bzti`, `fos-vtzj`, `fos-pcbw`, `fos-ps5e`) under [the plan](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md) §§22.5, D.7 and D.8, `DEC-17`, `DEC-44`, `DEC-63`, `FOS-INV-13`, `FOS-INV-29` and `FOS-INV-39`.
+
+* **Owner:** Pure Warden decision engine (`fos-nucleus-region::warden`, `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, zero external crates) and its `Hosted` adapter wrapper.
+* **Supported G1 increment:** Canonical domain-separated BLAKE3-256 `identity_hash`, `proposal_hash`, and `dispatch_hash` over resolved frozen objects (`fos-5uid`); grant scope, session, policy-epoch, principal/execution generation, full-coverage and approval binding with unconditional prohibition on `control.admin` standing grants (`fos-1jj0`); mandatory durable Witness Sync of intent before external release through deadline (`fos-vnws`); crash uncertainty (`Unknown` -> resolving receipt or `IrrecoverablyUnknown`) with idempotent spend-once retry and refusal of conflicting argument retries (`fos-bzti`); bit-for-bit pure decision replay without dispatch metadata and zero-side-effect `simulate` (`fos-vtzj`); and hosted policy adapter fail-closed verification against an independent observing receiver while recording strictly `Hosted` posture (`fos-pcbw`).
+* **Exclusions:** Native kernel permit objects (`SEC.03 G2`), hardware WebAuthn/CTAP2 attestation (`SEC.05`), and post-v1.0 helper-model review (`OQ-42`).
+
+### Lab scenarios (`fos-ps5e`)
+
+Joined by `scripts/test_sec03_e2e.py` covering all six frozen rows (`fos-5uid`, `fos-1jj0`, `fos-vnws`, `fos-bzti`, `fos-vtzj`, `fos-pcbw`) with independent receiver observation and clean-fixture double-run determinism.

@@ -1832,7 +1832,9 @@ class Landing(unittest.TestCase):
         manifest = dict(self.expected, run=str(uuid.uuid4()))
         loader = "loader slot=0 trial=0 exit_boot_services=1 bootinfo_validated=1 probe_signature=1"
         ready = ("ready granule=4096 status=brought_up frames=7153 restored=7153 passes=2 "
-                 "root=1 workers=2 turns=4 resumes=2 idle=1 ticks=4 guards=2")
+                 "elf=1 bootfs=1 file=1 root=1 workers=2 turns=4 resumes=2 idle=1 "
+                 "user=1 isolated=1 calls=4 closed=1 stale=1 returned=1 exited=1 retired=1 "
+                 "heap=64 slab=1 reclaimed=64 ticks=4 guards=2")
         streams = {
             "x86_64": (
                 "frm02", "clean-1", "fos-64e-721-clean-boot-rdrand", "q35", "qemu64,+smep,+smap,+x2apic,+rdrand",
@@ -1841,7 +1843,7 @@ class Landing(unittest.TestCase):
                  "mmu granule=4096 levels=4 wx=enforced smep=1 smap=1 guard=unmapped stack_mapped=1 "
                  "handoff_mapped=1 bootinfo_bytes=296 bootinfo_ro=1",
                  "trap bp_vector=3 bp_count=1 pf_vector=14 pf_count=1 pf_err=0 cr2_matched=1 "
-                 "info_write_fault=1 info_err=3 info_unchanged=1",
+                 "info_write_fault=1 info_err=3 info_unchanged=1 protected=4",
                  "timer source=x2apic_oneshot irqs=1 deferred_while_masked=1 tsc_monotonic=1", ready]),
             "aarch64": (
                 "frm03", "acpi-max", "fos-typ-hoi-acpi-gicv3-max", "virt,gic-version=3", "max",
@@ -1849,9 +1851,8 @@ class Landing(unittest.TestCase):
                  "mmu granule=4096 levels=3 pan=1 wx=enforced wxn=1 guard=unmapped pl011=9000000 "
                  "gicd=8000000 gicr=80a0000 hvc=1 stack_mapped=1 handoff_mapped=1 bootinfo_bytes=296 bootinfo_ro=1",
                  "trap vectors_mapped=1 brk_ec=0x3c brk_count=1 abort_ec=0x25 abort_count=1 dfsc=7 far_matched=1 "
-                 "info_write_fault=1 info_dfsc=15 info_unchanged=1",
-                 "timer source=gicv3_generic_timer ppi=30 irqs=1 deferred_while_masked=1",
-                 ready.replace("ticks=4", "el0=1 isolated=1 svc=2 returned=1 exited=1 ticks=4")]),
+                 "info_write_fault=1 info_dfsc=15 info_unchanged=1 protected=4",
+                 "timer source=gicv3_generic_timer ppi=30 irqs=1 deferred_while_masked=1", ready]),
         }
         rows = {}
         for arch, (prefix, suffix, case, machine, cpu, stages) in streams.items():
@@ -1868,14 +1869,19 @@ class Landing(unittest.TestCase):
             log = "row=frame " + json.dumps(row)
             self.assertEqual(gate.frame_row(log, manifest, arch, 1), row)
             for damaged in (log.replace("restored=7153", "restored=7152"), log.replace("7153", "32768"),
-                            log.replace(" frames=7153", ""), log.replace("passes=2", "passes=1")):
+                            log.replace(" frames=7153", ""), log.replace("passes=2", "passes=1"),
+                            log.replace("protected=4", "protected=3"), log.replace("calls=4", "calls=2"),
+                            log.replace("closed=1", "closed=0"), log.replace("stale=1", "stale=0"),
+                            log.replace("retired=1", "retired=0"), log.replace("heap=64", "heap=63"),
+                            log.replace("slab=1", "slab=0"), log.replace("reclaimed=64", "reclaimed=63")):
                 with self.assertRaises(ValueError):
                     gate.frame_row(damaged, manifest, arch, 1)
             syndrome = "info_err=3" if arch == "x86_64" else "info_dfsc=15"
-            user = ("el0=1", "isolated=1", "svc=2", "returned=1", "exited=1") if arch == "aarch64" else ()
+            user = ("user=1", "isolated=1", "calls=4", "closed=1", "stale=1", "returned=1", "exited=1", "retired=1")
             for field in ("bootinfo_bytes=296", "bootinfo_ro=1", "stack_mapped=1", "handoff_mapped=1",
-                          "info_write_fault=1", syndrome, "info_unchanged=1",
-                          "root=1", "workers=2", "turns=4", "resumes=2", "idle=1", *user, "ticks=4", "guards=2"):
+                          "info_write_fault=1", syndrome, "info_unchanged=1", "protected=4", "elf=1", "bootfs=1", "file=1",
+                          "root=1", "workers=2", "turns=4", "resumes=2", "idle=1", *user,
+                          "heap=64", "slab=1", "reclaimed=64", "ticks=4", "guards=2"):
                 with self.assertRaises(ValueError):
                     gate.frame_row(log.replace(" " + field, ""), manifest, arch, 1)
             for partial in ("", log):

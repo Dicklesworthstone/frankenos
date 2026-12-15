@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod blake3;
+pub mod oci;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -68,6 +69,10 @@ impl ObjectKind {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DepotError {
+    InvalidLayer(&'static str),
+    InvalidSignature,
+    InvalidManifest,
+    ConflictingMetadata(String),
     InvalidDomain(String),
     InvalidInput(String),
     NotFound(String),
@@ -223,6 +228,55 @@ pub struct SealedHandle {
     pub generation: u64,
     pub byte_len: usize,
     pub page_count: usize,
+}
+
+/// Selected by the trusted caller, independently of the quarantined bytes.
+pub struct PublisherScope<'a> {
+    pub domain: &'a str,
+    pub kind: ObjectKind,
+    pub public_key: [u8; 32],
+}
+
+impl PublisherScope<'_> {
+    fn verify(&self, digest: &str, signature: &[u8; 64]) -> Result<Vec<u8>, DepotError> {
+        validate_domain(self.domain)?;
+        validate_digest(digest)?;
+        if !matches!(
+            self.kind,
+            ObjectKind::Blob | ObjectKind::SealedExecutable | ObjectKind::OciImage
+        ) {
+            return Err(DepotError::InvalidManifest);
+        }
+        let mut message = format!(
+            "FOS-DEPOT-V1\0{}\0{}\0{digest}",
+            self.domain,
+            self.kind.as_str()
+        )
+        .into_bytes();
+        fos_kernel_crypto::ed25519::verify(&self.public_key, &message, signature)
+            .map_err(|_| DepotError::InvalidSignature)?;
+        message.extend_from_slice(signature);
+        Ok(message)
+    }
+}
+
+/// Owned, verified bytes. A source is not an executable mapping grant.
+pub struct SignedSource {
+    handle: SealedHandle,
+    kind: ObjectKind,
+    bytes: Box<[u8]>,
+}
+
+impl SignedSource {
+    pub fn handle(&self) -> &SealedHandle {
+        &self.handle
+    }
+    pub fn kind(&self) -> ObjectKind {
+        self.kind
+    }
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -481,6 +535,8 @@ pub struct Depot {
     collector_gen: u64,
     sweep_fenced: bool,
     next_pub_seq: u64,
+    // The WAL also remembers incarnations that have since been swept.
+    generations: BTreeMap<(String, String), u64>,
     objects: BTreeMap<(String, String), ObjectMeta>,
     provisional_pins: BTreeMap<String, ProvisionalPin>,
     roots: BTreeMap<(String, String), RootRecord>,
@@ -499,6 +555,7 @@ impl Depot {
             collector_gen: 1,
             sweep_fenced: false,
             next_pub_seq: 1,
+            generations: BTreeMap::new(),
             objects: BTreeMap::new(),
             provisional_pins: BTreeMap::new(),
             roots: BTreeMap::new(),
@@ -516,6 +573,7 @@ impl Depot {
             collector_gen: 1,
             sweep_fenced: false,
             next_pub_seq: 1,
+            generations: BTreeMap::new(),
             objects: BTreeMap::new(),
             provisional_pins: BTreeMap::new(),
             roots: BTreeMap::new(),
@@ -544,6 +602,7 @@ impl Depot {
             collector_gen: self.collector_gen,
             sweep_fenced: true,
             next_pub_seq: self.next_pub_seq,
+            generations: BTreeMap::new(),
             objects: BTreeMap::new(),
             provisional_pins: BTreeMap::new(),
             roots: BTreeMap::new(),
@@ -579,19 +638,37 @@ impl Depot {
                     let owner = parts[3].to_string();
                     let domain = parts[4].to_string();
                     let digest = parts[5].to_string();
-                    let kind = ObjectKind::parse(parts[6]).unwrap_or(ObjectKind::Blob);
-                    let generation: u64 = parts[7].parse().unwrap_or(1);
-                    let gc_epoch: u64 = parts[8].parse().unwrap_or(1);
+                    validate_domain(&domain)?;
+                    validate_digest(&digest)?;
+                    let kind = ObjectKind::parse(parts[6]).ok_or(DepotError::InvalidManifest)?;
+                    let generation: u64 =
+                        parts[7].parse().map_err(|_| DepotError::InvalidManifest)?;
+                    let gc_epoch: u64 =
+                        parts[8].parse().map_err(|_| DepotError::InvalidManifest)?;
                     let children: Vec<String> = if parts[9].is_empty() {
                         vec![]
                     } else {
                         parts[9].split(',').map(String::from).collect()
                     };
+                    for child in &children {
+                        validate_digest(child)?;
+                    }
                     self.gc_epoch = self.gc_epoch.max(gc_epoch);
+                    let previous = self
+                        .generations
+                        .insert((domain.clone(), digest.clone()), generation);
+                    if generation == 0 || previous.is_some_and(|g| g >= generation) {
+                        return Err(DepotError::InvalidManifest);
+                    }
                     // Reconstruct object metadata from surviving blob on backing storage.
                     if let Ok(bytes) = self.backing.read_object(&domain, &digest) {
                         let key = (domain.clone(), digest.clone());
-                        let ph = page_hashes(&bytes);
+                        let quarantined = blake3_hex(&bytes) != digest;
+                        let ph = if quarantined {
+                            Vec::new()
+                        } else {
+                            page_hashes(&bytes)
+                        };
                         self.objects.insert(
                             key,
                             ObjectMeta {
@@ -603,7 +680,7 @@ impl Depot {
                                 byte_len: bytes.len(),
                                 page_hashes: ph,
                                 children: children.clone(),
-                                quarantined: false,
+                                quarantined,
                             },
                         );
                     }
@@ -647,7 +724,11 @@ impl Depot {
                     let domain = parts[1].to_string();
                     let root_name = parts[2].to_string();
                     let digest = parts[3].to_string();
-                    let generation: u64 = parts[4].parse().unwrap_or(1);
+                    validate_domain(&domain)?;
+                    validate_token("root_name", &root_name)?;
+                    validate_digest(&digest)?;
+                    let generation: u64 =
+                        parts[4].parse().map_err(|_| DepotError::InvalidManifest)?;
                     let owner = parts[5].to_string();
                     let closure: Vec<String> = if parts[6].is_empty() {
                         vec![digest.clone()]
@@ -660,9 +741,9 @@ impl Depot {
                             domain: domain.clone(),
                             root_name,
                             digest: digest.clone(),
-                            closure,
+                            closure: closure.clone(),
                             generation,
-                            owner,
+                            owner: owner.clone(),
                         },
                     );
                     // `fos-s6s` crash after root commit before WAL drop:
@@ -672,6 +753,8 @@ impl Depot {
                             && pin.domain == domain
                             && pin.root_digest == digest
                             && pin.generation == generation
+                            && pin.owner == owner
+                            && pin.closure == closure
                         {
                             pin.state = PinState::Transferred;
                         }
@@ -745,6 +828,15 @@ impl Depot {
         }
         let digest = blake3_hex(payload);
         let key = (domain.to_string(), digest.clone());
+        // The same name cannot acquire different edges (including a cycle)
+        // behind an existing root or provisional hold.
+        if self
+            .objects
+            .get(&key)
+            .is_some_and(|m| m.kind != kind || m.children != children)
+        {
+            return Err(DepotError::ConflictingMetadata(digest));
+        }
         let existing_clean = self.objects.get(&key).is_some_and(|m| !m.quarantined)
             && self
                 .backing
@@ -752,17 +844,35 @@ impl Depot {
                 .ok()
                 .is_some_and(|b| blake3_hex(&b) == digest);
         let dedup_hit = existing_clean;
-        self.gc_epoch += 1;
+        self.gc_epoch = self
+            .gc_epoch
+            .checked_add(1)
+            .ok_or(DepotError::InvalidManifest)?;
         let epoch = self.gc_epoch;
         let new_gen = self
-            .objects
+            .generations
             .get(&key)
-            .map_or(1, |existing| existing.generation + 1);
+            .copied()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or(DepotError::InvalidManifest)?;
 
         if !dedup_hit {
             self.backing.write_object(domain, &digest, payload)?;
         }
         let ph = page_hashes(payload);
+        let pub_id = format!("pub_{}", self.next_pub_seq);
+        self.next_pub_seq = self
+            .next_pub_seq
+            .checked_add(1)
+            .ok_or(DepotError::InvalidManifest)?;
+        let children_csv = children.join(",");
+        let wal_body = format!(
+            "PUT\t{pub_id}\t{tx_id}\t{owner}\t{domain}\t{digest}\t{}\t{new_gen}\t{epoch}\t{children_csv}",
+            kind.as_str()
+        );
+        self.backing.append_wal(&wal_body)?;
+        self.generations.insert(key.clone(), new_gen);
         self.objects.insert(
             key,
             ObjectMeta {
@@ -783,15 +893,6 @@ impl Depot {
                 cm.last_touched_gc_epoch = epoch;
             }
         }
-
-        let pub_id = format!("pub_{}", self.next_pub_seq);
-        self.next_pub_seq += 1;
-        let children_csv = children.join(",");
-        let wal_body = format!(
-            "PUT\t{pub_id}\t{tx_id}\t{owner}\t{domain}\t{digest}\t{}\t{new_gen}\t{epoch}\t{children_csv}",
-            kind.as_str()
-        );
-        self.backing.append_wal(&wal_body)?;
 
         let mut closure = vec![digest.clone()];
         closure.extend(children.iter().cloned());
@@ -820,6 +921,89 @@ impl Depot {
         })
     }
 
+    /// Promote a quarantined buffer. Neither the payload nor the manifest
+    /// enters the store until the scoped signature and actual bytes agree.
+    pub fn promote_signed(
+        &mut self,
+        scope: &PublisherScope<'_>,
+        digest: &str,
+        signature: &[u8; 64],
+        quarantine: &[u8],
+        tx_id: &str,
+        owner: &str,
+    ) -> Result<PutReceipt, DepotError> {
+        let manifest = scope.verify(digest, signature)?;
+        let observed = blake3_hex(quarantine);
+        if observed != digest {
+            return Err(DepotError::DigestMismatch {
+                digest: digest.to_string(),
+                observed,
+                page_index: None,
+            });
+        }
+        let payload = self.put(scope.domain, scope.kind, quarantine, &[], tx_id, owner)?;
+        let offer = self.put(
+            scope.domain,
+            ObjectKind::Manifest,
+            &manifest,
+            std::slice::from_ref(&payload.digest),
+            tx_id,
+            owner,
+        );
+        // Either the durable manifest pin now covers the payload, or the
+        // failed import must relinquish its standalone provisional hold.
+        self.cancel_publish(&payload.pub_id)?;
+        offer
+    }
+
+    /// Activate by name. Never infer signature status from the root log,
+    /// a previous successful open, or a caller-supplied handle.
+    pub fn open_signed(
+        &mut self,
+        scope: &PublisherScope<'_>,
+        root_name: &str,
+    ) -> Result<SignedSource, DepotError> {
+        validate_domain(scope.domain)?;
+        validate_token("root_name", root_name)?;
+        let domain = scope.domain.to_string();
+        let root = self
+            .roots
+            .get(&(domain.clone(), root_name.to_string()))
+            .ok_or_else(|| DepotError::NotFound(root_name.to_string()))?;
+        let root_digest = root.digest.clone();
+        validate_digest(&root_digest)?;
+        let manifest = self
+            .objects
+            .get(&(domain.clone(), root_digest.clone()))
+            .filter(|m| m.kind == ObjectKind::Manifest)
+            .ok_or(DepotError::InvalidManifest)?;
+        let [child] = manifest.children.as_slice() else {
+            return Err(DepotError::InvalidManifest);
+        };
+        let digest = child.clone();
+        if !self
+            .objects
+            .get(&(domain, digest.clone()))
+            .is_some_and(|m| m.kind == scope.kind && m.children.is_empty())
+        {
+            return Err(DepotError::InvalidManifest);
+        }
+        let (_, envelope) = self.verify_one(scope.domain, &root_digest)?;
+        let signature = envelope
+            .last_chunk::<64>()
+            .ok_or(DepotError::InvalidManifest)?;
+        let canonical = scope.verify(&digest, signature)?;
+        if !fos_kernel_crypto::sha256::ct_eq(&canonical, &envelope) {
+            return Err(DepotError::InvalidManifest);
+        }
+        let (handle, bytes) = self.verify_one(scope.domain, &digest)?;
+        Ok(SignedSource {
+            handle,
+            kind: scope.kind,
+            bytes: bytes.into_boxed_slice(),
+        })
+    }
+
     /// Inject a post-digest storage byte mutation for `fos-fxx` tamper testing.
     pub fn inject_payload_tamper(
         &mut self,
@@ -839,37 +1023,92 @@ impl Depot {
     /// Cross-domain lookups return `NotFound` identically to missing digests so no cross-domain
     /// existence oracle exists (§21.1, §22.11).
     pub fn seal(&mut self, domain: &str, digest: &str) -> Result<SealedHandle, DepotError> {
+        self.verified_bytes(domain, digest)
+            .map(|(handle, _)| handle)
+    }
+
+    fn verified_bytes(
+        &mut self,
+        domain: &str,
+        digest: &str,
+    ) -> Result<(SealedHandle, Vec<u8>), DepotError> {
         validate_domain(domain)?;
         validate_digest(digest)?;
+        // Postorder keeps stack use bounded even for deep manifests. A shared
+        // descendant is checked once per read and never cached across reads.
+        let mut visiting = BTreeSet::new();
+        let mut done = BTreeSet::new();
+        let mut stack = vec![(digest.to_string(), false)];
+        while let Some((id, expanded)) = stack.pop() {
+            let key = (domain.to_string(), id.clone());
+            if expanded {
+                match self.verify_one(domain, &id) {
+                    Ok(result) if id == digest => return Ok(result),
+                    Ok(_) => {
+                        visiting.remove(&id);
+                        done.insert(id);
+                    }
+                    Err(err) => {
+                        for ancestor in visiting {
+                            if let Some(meta) =
+                                self.objects.get_mut(&(domain.to_string(), ancestor))
+                            {
+                                meta.quarantined = true;
+                            }
+                        }
+                        return Err(err);
+                    }
+                }
+            } else if !done.contains(&id) {
+                if !visiting.insert(id.clone()) {
+                    return Err(DepotError::InvalidManifest);
+                }
+                let meta = self
+                    .objects
+                    .get(&key)
+                    .ok_or_else(|| DepotError::NotFound(id.clone()))?;
+                if meta.quarantined {
+                    return Err(DepotError::ManifestUnreachable(id));
+                }
+                stack.push((id, true));
+                stack.extend(
+                    meta.children
+                        .iter()
+                        .rev()
+                        .map(|child| (child.clone(), false)),
+                );
+            }
+        }
+        Err(DepotError::InvalidManifest)
+    }
+
+    fn verify_one(
+        &mut self,
+        domain: &str,
+        digest: &str,
+    ) -> Result<(SealedHandle, Vec<u8>), DepotError> {
         let key = (domain.to_string(), digest.to_string());
-        let Some(meta) = self.objects.get(&key).cloned() else {
+        let Some(meta) = self.objects.get_mut(&key) else {
             return Err(DepotError::NotFound(digest.to_string()));
         };
         if meta.quarantined {
             return Err(DepotError::ManifestUnreachable(digest.to_string()));
         }
-        // Recursively verify all closure children first (so a tampered payload blocks its manifest!).
-        for child in &meta.children {
-            if let Err(err) = self.seal(domain, child) {
-                if let Some(m) = self.objects.get_mut(&key) {
-                    m.quarantined = true;
-                }
-                return Err(err);
-            }
-        }
         let raw = self.backing.read_object(domain, digest)?;
         let observed = blake3_hex(&raw);
-        if observed != meta.digest {
-            if let Some(m) = self.objects.get_mut(&key) {
-                m.quarantined = true;
-            }
+        if observed != meta.digest || raw.len() != meta.byte_len {
+            meta.quarantined = true;
             return Err(DepotError::DigestMismatch {
-                digest: meta.digest,
+                digest: meta.digest.clone(),
                 observed,
                 page_index: None,
             });
         }
         let observed_pages = page_hashes(&raw);
+        if observed_pages.len() != meta.page_hashes.len() {
+            meta.quarantined = true;
+            return Err(DepotError::InvalidManifest);
+        }
         for (idx, (exp_p, obs_p)) in meta
             .page_hashes
             .iter()
@@ -877,35 +1116,36 @@ impl Depot {
             .enumerate()
         {
             if exp_p != obs_p {
-                if let Some(m) = self.objects.get_mut(&key) {
-                    m.quarantined = true;
-                }
+                meta.quarantined = true;
                 return Err(DepotError::DigestMismatch {
-                    digest: meta.digest,
+                    digest: meta.digest.clone(),
                     observed: obs_p.clone(),
                     page_index: Some(idx),
                 });
             }
         }
-        Ok(SealedHandle {
-            domain: meta.domain,
-            digest: meta.digest,
-            generation: meta.generation,
-            byte_len: meta.byte_len,
-            page_count: meta.page_hashes.len(),
-        })
+        Ok((
+            SealedHandle {
+                domain: meta.domain.clone(),
+                digest: meta.digest.clone(),
+                generation: meta.generation,
+                byte_len: meta.byte_len,
+                page_count: meta.page_hashes.len(),
+            },
+            raw,
+        ))
     }
 
     /// Read verified sealed bytes (used to prove exact refault content in `fos-o51`).
     pub fn read_sealed(&mut self, handle: &SealedHandle) -> Result<Vec<u8>, DepotError> {
-        let verified = self.seal(&handle.domain, &handle.digest)?;
+        let (verified, bytes) = self.verified_bytes(&handle.domain, &handle.digest)?;
         if verified.generation < handle.generation {
             return Err(DepotError::GenerationMismatch {
                 expected: handle.generation,
                 observed: verified.generation,
             });
         }
-        self.backing.read_object(&handle.domain, &handle.digest)
+        Ok(bytes)
     }
 
     /// Publish an authoritative durable root from a verified provisional pin (`fos-s6s`).
@@ -936,8 +1176,27 @@ impl Depot {
             });
         }
         // Verify seal before publishing root (tampered payload leaves manifest unreachable!).
-        let _ = self.seal(&pin.domain, &pin.root_digest)?;
+        let live = self.seal(&pin.domain, &pin.root_digest)?;
+        if live.generation != expected_gen {
+            return Err(DepotError::GenerationMismatch {
+                expected: expected_gen,
+                observed: live.generation,
+            });
+        }
 
+        if pin.state == PinState::Transferred {
+            return self
+                .roots
+                .get(&(pin.domain, root_name.to_string()))
+                .filter(|r| {
+                    r.generation == pin.generation
+                        && r.digest == pin.root_digest
+                        && r.owner == pin.owner
+                        && r.closure == pin.closure
+                })
+                .cloned()
+                .ok_or_else(|| DepotError::PublicationAlreadyTransferred(pub_id.to_string()));
+        }
         let closure_csv = pin.closure.join(",");
         let root_line = format!(
             "ADD_ROOT\t{}\t{root_name}\t{}\t{}\t{}\t{closure_csv}",
@@ -955,11 +1214,13 @@ impl Depot {
         self.roots
             .insert((pin.domain.clone(), root_name.to_string()), record.clone());
 
+        // The durable root is the decision even if the WAL acknowledgement
+        // is lost. Cancellation must never undo that decision.
+        if let Some(p) = self.provisional_pins.get_mut(pub_id) {
+            p.state = PinState::Transferred;
+        }
         if !simulate_crash_before_wal_drop {
             self.backing.append_wal(&format!("TRANSFER\t{pub_id}"))?;
-            if let Some(p) = self.provisional_pins.get_mut(pub_id) {
-                p.state = PinState::Transferred;
-            }
         }
         Ok(record)
     }
@@ -977,18 +1238,18 @@ impl Depot {
                 pub_id.to_string(),
             ));
         }
-        pin.state = PinState::Aborted;
         self.backing.append_wal(&format!("ABORT\t{pub_id}"))?;
+        pin.state = PinState::Aborted;
         Ok(())
     }
 
     pub fn remove_root(&mut self, domain: &str, root_name: &str) -> Result<(), DepotError> {
         validate_domain(domain)?;
         validate_token("root_name", root_name)?;
-        self.roots
-            .remove(&(domain.to_string(), root_name.to_string()));
         self.backing
             .append_root_log(&format!("REMOVE_ROOT\t{domain}\t{root_name}"))?;
+        self.roots
+            .remove(&(domain.to_string(), root_name.to_string()));
         Ok(())
     }
 

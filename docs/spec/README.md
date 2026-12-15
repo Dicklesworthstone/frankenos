@@ -13,9 +13,11 @@ These are proposed details under [the plan](../../COMPREHENSIVE_PLAN_FOR_FRANKEN
 * [Security](security.md) maps principals and effect boundaries to independent observations.
 * [Boot and handoff](boot.md) defines `BootInfo` ownership, signed image verification, and early marker grammar.
 * [Physical memory, slab and fallible kernel heap](memory.md) fixes typed frame range accounting, fallible size-class slabs, and allocation-free probes.
+* [Address spaces, areas and mappings](vm.md) fixes the first `NUC.05` increment: area trees, region mapping lists, map limits and the writable-or-executable rules.
 * [Context switch, user entry and trap boundary](trap-and-user.md) fixes `UserContext` validation, gateway routing, extended-state migration, and SMAP/SWAPGS/NMI entry windows.
 * [Timers, clocks and interrupt context](time-and-irq.md) fixes trusted clock calibration, one-shot masked deadlines, timer wheels, and allocation-free `IrqCx`.
 * [Depot content-addressed store](depot.md) fixes BLAKE3 sealing, sharing domains, provisional pin WAL recovery, `ReopenDepotPins` fencing, and mark/sweep collection (`STA.05`).
+* [Virtio driver core](virtio.md) fixes the first `DRV.02`/`DRV.03`/`DRV.04` lab increments: block and network feature selection, truthful durability reporting, framing and completion validation over hostile device models, and the translated-mode split ring.
 
 ## Specification template
 

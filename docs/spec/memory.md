@@ -8,6 +8,26 @@ This specification fixes the `FRM.04` physical frame allocator and fallible kern
 * **Supported increment:** Typed `FrameKind` ownership (`Untyped`, `Anon`, `PageTable`, `Dma`, `Sealed`, `Guest`), reserved/boot/free range accounting without double admission (`fos-a1jl`), per-CPU order-zero frame caches, size-class slab allocator with per-CPU magazines and per-node pools over any `FrameSource`, fallible allocation with zero panics under refill exhaustion (`fos-8yod`), counting-allocator allocation-free probe for hot paths (§9.11), and an independent frame-census oracle verifying zero leaks, zero double-frees, and zero published allocations on failed refills.
 * **Exclusions:** Multi-order buddy compaction, automatic NUMA page migration, swap/compression (`STO.13`, `G4`), and hardware MTE tag assignment (`FRM.13`). Direct physical-address-to-reference casts never cross above Frame (§6.2).
 
+### Boot CPU heap (FRM.01 and FRM.04)
+
+The single boot CPU borrows one contiguous 64-page window from the live
+4 KiB frame pool after the root switch. The reserved image holds allocator
+metadata. All data pages come from ordinary write-back RAM. Check the
+entire proposed window against the new page tables while they are pristine.
+Check ownership again at checkout. Zero the window before enabling allocation.
+Use CPU 0 of `KernelSlabHeap` for the smallest size class covering both size
+and alignment. Serve larger requests from the same page bitmap. Reject
+reentry, non-page-compatible alignment and failed refills without publishing
+storage. The boot CPU owns the allocator exclusively. IRQ handlers cannot
+allocate.
+
+At shutdown disable new allocation, drain magazines and check all slab and
+whole-page ownership. Keep the window out of circulation on any failed drain.
+Clear and check all bytes before returning the pages. Confirm the original
+free count and bitmap. The identity mapping and memory kind remain fixed
+throughout. SMP, remapping, DMA retirement and general heap growth are outside
+this boot profile.
+
 ## Objects and transitions
 
 1. **Frame range ledger (`FrameRange`, `BootFrames`, `TypedFramePool`).**
@@ -60,7 +80,7 @@ This specification fixes the `FRM.04` physical frame allocator and fallible kern
 
 * **Caller:** Kernel Nucleus (`fos-nucleus-*`) and Frame bring-up (`fos-boot`, `fos-frame-x86_64`, `fos-frame-aarch64`).
 * **Rights & effects:** Kernel-internal only; effects are memory-budget-bounded (`R1` reversible within the caller's region).
-* **Evidence & fields exposed:** Diagnostic and boot markers (`FOS_BOOT:mm granule=... frames=... restored=... passes=2 ok|fail`) expose frame counts, granule size, and slab class occupancy only — never raw physical addresses, raw pointers, or untrusted payload bytes (`docs/spec/boot.md`).
+* **Evidence & fields exposed:** The `FOS_BOOT:ready` line exposes the granule, frame census, heap page count, slab-use flag and reclaimed page count. Keep physical addresses, pointers and untrusted payload bytes off the console (`docs/spec/boot.md`).
 
 ## Lab scenarios
 

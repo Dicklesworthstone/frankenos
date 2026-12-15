@@ -1,10 +1,178 @@
 //! `depotd` CLI harness for `STA.05 G1` (`fos-n9d38` / `fos-zot`).
 #![forbid(unsafe_code)]
 
-use depotd::{Depot, DepotError, KernelPin, ObjectKind, PinState};
+use depotd::oci::{Content, Layer, MAX_ARCHIVE_BYTES};
+use depotd::{Depot, DepotError, KernelPin, ObjectKind, PinState, PublisherScope, blake3_hex};
+use fos_kernel_crypto::sha256::sha256;
 use std::env;
+use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
+
+// Public scenario vector only. No service trust configuration is derived
+// from this key. Python cryptography Ed25519 seed bytes(range(32)), "abc".
+const FIXTURE_SCOPE: PublisherScope<'static> = PublisherScope {
+    domain: "dom-a",
+    kind: ObjectKind::SealedExecutable,
+    public_key: [
+        3, 161, 7, 191, 243, 206, 16, 190, 29, 112, 221, 24, 231, 75, 192, 153, 103, 228, 214, 48,
+        155, 165, 13, 95, 29, 220, 134, 100, 18, 85, 49, 184,
+    ],
+};
+const FIXTURE_DIGEST: &str =
+    "blake3:6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85";
+const FIXTURE_SIG: [u8; 64] = [
+    83, 133, 10, 247, 250, 54, 0, 93, 16, 114, 8, 26, 209, 130, 26, 3, 48, 97, 118, 18, 204, 196,
+    128, 188, 124, 52, 217, 27, 221, 38, 134, 248, 1, 227, 231, 101, 107, 179, 153, 87, 226, 50,
+    103, 149, 55, 149, 206, 119, 199, 114, 175, 165, 28, 255, 156, 59, 88, 253, 56, 83, 166, 35,
+    12, 11,
+];
+
+fn signed_scenario(mut d: Depot, name: &str) -> Result<String, DepotError> {
+    let emb = d.embedding().as_str();
+    let scope = &FIXTURE_SCOPE;
+    let mut bytes = *b"abc";
+    bytes[1] ^= 1;
+    let refused = matches!(
+        d.promote_signed(scope, FIXTURE_DIGEST, &FIXTURE_SIG, &bytes, "bad", "test"),
+        Err(DepotError::DigestMismatch { .. })
+    );
+    let mut d = d.restart()?;
+    let empty = d.live_object_count(scope.domain) == 0
+        && matches!(d.open_signed(scope, "app"), Err(DepotError::NotFound(_)));
+    bytes[1] ^= 1;
+    let offer = d.promote_signed(
+        scope,
+        FIXTURE_DIGEST,
+        &FIXTURE_SIG,
+        &bytes,
+        "tx-app",
+        "test",
+    )?;
+    d.publish_root("app", &offer.pub_id, &offer.digest, offer.generation, true)?;
+    let mut d = d.restart()?;
+    let transferred = matches!(
+        d.provisional_pin_state(&offer.pub_id),
+        Some(PinState::Transferred)
+    );
+    d.reopen_depot_pins(d.collector_gen(), &[])?;
+    d.sweep()?;
+    let source = d.open_signed(scope, "app")?;
+    let observed = blake3_hex(source.as_bytes());
+    let manifest = offer.digest;
+    let generation = offer.generation;
+    let live = d.live_object_count(scope.domain);
+    if name == "immutable-handoff" {
+        // Both a writable import buffer and writable backing storage outlive
+        // the handoff. Changing either must leave the consumer's copy intact.
+        bytes[0] ^= 1;
+        d.inject_payload_tamper(scope.domain, FIXTURE_DIGEST, 0, 1)?;
+        let refused = matches!(
+            d.open_signed(scope, "app"),
+            Err(DepotError::DigestMismatch { .. })
+        );
+        let fenced = matches!(
+            d.restart()?.open_signed(scope, "app"),
+            Err(DepotError::ManifestUnreachable(_))
+        );
+        let reread = blake3_hex(source.as_bytes());
+        let alias_changed = bytes != *source.as_bytes();
+        let kind = source.kind().as_str();
+        return Ok(format!(
+            r#"{{"status":"passed","scenario":"{name}","unit":"fos-247","embedding":"{emb}","kind":"{kind}","before":"{observed}","alias_changed":{alias_changed},"reopen_refused":{refused},"restart_refused":{fenced},"reread":"{reread}"}}"#
+        ));
+    }
+    Ok(format!(
+        r#"{{"status":"passed","scenario":"{name}","unit":"fos-7iv","embedding":"{emb}","tamper_refused":{refused},"empty_after_refusal":{empty},"tx":"tx-app","cut":"root-before-transfer","manifest":"{manifest}","generation":{generation},"transferred":{transferred},"live":{live},"reread":"{observed}"}}"#
+    ))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut encoded = String::with_capacity(2 * bytes.len());
+    for byte in bytes {
+        let _ = write!(encoded, "{byte:02x}");
+    }
+    encoded
+}
+
+// The independent Python driver supplies two real USTAR streams on stdin,
+// each preceded by the expected SHA-256 and a big-endian 32-bit length.
+fn oci_scenario(mut d: Depot) -> Result<String, DepotError> {
+    let mut input = Vec::new();
+    std::io::stdin()
+        .take((MAX_ARCHIVE_BYTES + 73) as u64)
+        .read_to_end(&mut input)
+        .map_err(|e| DepotError::IoError(e.to_string()))?;
+    let mut cursor = input.as_slice();
+    let mut layers = Vec::new();
+    for _ in 0..2 {
+        let (hash, rest) = cursor
+            .split_first_chunk::<32>()
+            .ok_or(DepotError::InvalidManifest)?;
+        let (size, rest) = rest
+            .split_first_chunk::<4>()
+            .ok_or(DepotError::InvalidManifest)?;
+        let (archive, rest) = rest
+            .split_at_checked(u32::from_be_bytes(*size) as usize)
+            .ok_or(DepotError::InvalidManifest)?;
+        layers.push(Layer {
+            sha256: *hash,
+            archive,
+        });
+        cursor = rest;
+    }
+    if !cursor.is_empty() {
+        return Err(DepotError::InvalidManifest);
+    }
+    let expected = layers[1].sha256;
+    layers[1].sha256[0] ^= 1;
+    let refused = matches!(
+        d.import_oci_layers("dom-a", &layers, "bad", "test"),
+        Err(DepotError::InvalidLayer("layer SHA-256"))
+    ) && d.live_object_count("dom-a") == 0;
+    layers[1].sha256 = expected;
+    let offer = d.import_oci_layers("dom-a", &layers, "tx-image", "test")?;
+    let hidden = matches!(d.open_oci("dom-a", "image"), Err(DepotError::NotFound(_)));
+    d.publish_root(
+        "image",
+        &offer.pub_id,
+        &offer.digest,
+        offer.generation,
+        true,
+    )?;
+    let mut d = d.restart()?;
+    d.reopen_depot_pins(d.collector_gen(), &[])?;
+    d.sweep()?;
+    let private = matches!(d.open_oci("dom-b", "image"), Err(DepotError::NotFound(_)));
+    let image = d.open_oci("dom-a", "image")?;
+    let aliases = layers
+        .iter()
+        .all(|layer| image.aliases.get(&layer.sha256) == Some(&blake3_hex(layer.archive)));
+    let mut entries = Vec::new();
+    for (path, e) in image.entries {
+        let (kind, digest) = match e.content {
+            Content::Directory => ("dir", String::new()),
+            Content::File(data) => ("file", hex(&sha256(&data))),
+            Content::Symlink(target) => ("symlink", hex(&sha256(target.as_bytes()))),
+        };
+        entries.push(format!(
+            r#"["{}","{}",{},{},{},{},"{}"]"#,
+            hex(path.as_bytes()),
+            kind,
+            e.mode,
+            e.uid,
+            e.gid,
+            e.mtime,
+            digest
+        ));
+    }
+    let tree = entries.join(",");
+    let emb = d.embedding().as_str();
+    Ok(format!(
+        r#"{{"status":"passed","scenario":"oci-layers","unit":"fos-3dj","embedding":"{emb}","bad_digest_refused":{refused},"hidden_until_commit":{hidden},"private":{private},"aliases":{aliases},"entries":[{tree}]}}"#
+    ))
+}
 
 fn run_scenario(name: &str, hosted_dir: Option<&PathBuf>) -> Result<String, String> {
     let make_depot = |sub: &str| -> Result<Depot, String> {
@@ -318,6 +486,10 @@ fn run_scenario(name: &str, hosted_dir: Option<&PathBuf>) -> Result<String, Stri
             ))
         }
 
+        "signed-quarantine" | "immutable-handoff" => {
+            signed_scenario(make_depot(name)?, name).map_err(|e| e.to_string())
+        }
+        "oci-layers" => oci_scenario(make_depot(name)?).map_err(|e| e.to_string()),
         other => Err(format!("unknown scenario `{other}`")),
     }
 }

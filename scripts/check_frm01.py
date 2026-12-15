@@ -374,6 +374,42 @@ def make_synthetic_bootfs(arch_name: str) -> bytes:
     return f"FOS_BOOTFS_FIXTURE_{arch_name}_V1:init,devd,blockd,witnessd,ffsd".encode("ascii")
 
 
+def staging_inputs(arch: str) -> tuple[BootInfo, bytes, bytes]:
+    """Independent ELF64 and STO.02 encoding for the validation-only guests."""
+    kernel = bytearray(make_synthetic_elf64(arch)[:64])
+    struct.pack_into("<Q", kernel, 24, 232)
+    struct.pack_into("<H", kernel, 56, 3)
+    kernel += struct.pack("<II6Q", 6, 4, 64, 64, 64, 168, 168, 8)
+    kernel += struct.pack("<II6Q", 1, 5, 0, 0, 0, 236, 4096, 4096)
+    kernel += struct.pack("<II6Q", 0x6474e551, 6, 0, 0, 0, 0, 0, 16)
+    kernel += bytes.fromhex("c3000000" if arch == "x86_64" else "c0035fd6")
+    path = b"/etc/os-release"
+    body = b"NAME=FrankenOS\nID=frankenos\n"
+    # b3sum of the zero-padded data page, independent of the guest reader.
+    page = bytes.fromhex("274ad2fca29fb496e70a9a0f247541e5792413e5a9011be939e8a0b0bfd6e706")
+    entry = struct.pack("<HHIIQQ32s", len(path), 1, 0, 1, 4096, len(body), page) + path
+    header = struct.pack("<8sIIIIQQQ16x", b"FOSBFS01", 1, 4096, 1, 64,
+                         64 + len(entry), 4096, 8192)
+    bootfs = (header + entry + page).ljust(4096, b"\0") + body.ljust(4096, b"\0")
+    return make_valid_boot_info(arch, 4096, bytes(kernel), bootfs), bytes(kernel), bootfs
+
+
+def staging_files(arch: str) -> dict[str, bytes]:
+    """Detached public test vectors, created offline with the G0 test seed."""
+    signatures = {
+        "x86_64": "e65883d84260098b8c2cdf78d772476bce68413c5def32c3c2aad9bae00d525c"
+                  "b600d72c67624b7a21e059b80a7b9ae358796449818e6c9a34b54299de4d9306",
+        "aarch64": "940fe968904c817e0c4365a3a03e5d073ade5e32041e8851b096feae198ae5c6"
+                   "084fc3ab74637e4f2ff9d5d60ef5454c1e38ca99eba13406dfab2e970d0bb309",
+    }
+    info, kernel, bootfs = staging_inputs(arch)
+    files = {"BOOTINFOBIN": encode_boot_info(info), "KERNEL  ELF": kernel, "BOOTFS  BIN": bootfs}
+    root = bytes.fromhex("84e78e6afa30d7f8468f5512c63c6f430c1c72d4c226b09d33db26b6a50b00d7")
+    message = b"FOS-G1-STAGE-V1\0" + b"".join(sha256_bytes(data) for data in files.values())
+    files["BOOT    SIG"] = message + root + sha256_bytes(kernel.ljust(4096, b"\0")) + bytes.fromhex(signatures[arch])
+    return files
+
+
 def probe_files(arch: str) -> dict[str, bytes]:
     """FAT short names and signed G0 inputs. Never sign the bytes under test.
 

@@ -189,7 +189,7 @@ def main() -> int:
         cases.append((f"fos-n2tl3-aarch64-{name}", f"frm03-{name}", "virt,gic-version=3", "max",
                       [], f"attempt=frm03-{name}\n", "refuse", ("FOS_BOOT:loader", f"reason={reason}", "fail")))
 
-    info = frm01.make_valid_boot_info("aarch64", granule=4096)
+    info, _, _ = frm01.staging_inputs("aarch64")
     wire = frm01.encode_boot_info(info)
     frm01.decode_and_validate_boot_info(wire)
     exposed = tuple(e._replace(flags=0) if e.kind == frm01.KIND_LOADER_TRANSFER else e

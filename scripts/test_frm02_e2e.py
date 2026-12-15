@@ -103,7 +103,7 @@ TAMPERS = {
 
 
 def probe_inputs(arch, wire, case):
-    files = frm01.probe_files(arch)
+    files = frm01.staging_files(arch)
     files["BOOTINFOBIN"] = wire
     for name, (filename, offset, _) in TAMPERS.items():
         if case == f"fos-n2tl3-{arch}-{name}":
@@ -578,7 +578,7 @@ def main() -> int:
 
     events: list[dict[str, object]] = []
     clean_markers_for_corrupt_check: list[str] = []
-    info = frm01.make_valid_boot_info("x86_64")
+    info, _, _ = frm01.staging_inputs("x86_64")
     wire = frm01.encode_boot_info(info)
     frm01.decode_and_validate_boot_info(wire)
     overlap = tuple(e._replace(base=info.kernel_base) if e.kind == frm01.KIND_USABLE else e

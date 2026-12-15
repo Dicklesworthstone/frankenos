@@ -10,22 +10,59 @@ This specification fixes the `FRM.08` safe Frame contract for `UserContext`, ker
 
 ## Objects and transitions
 
-The first Arm guest uses one linked, fixed image on the boot CPU. Its only
-EL0 pages are the program and sealed gateway (RX), a zeroed stack (RW, NX)
-and a read-only control page (NX). All four are non-global and privileged
-execute-never. The active root and its mapping generation stay pinned until
+Each guest uses one linked, fixed image on the boot CPU. User pages are the
+program and sealed gateway (RX), a zeroed stack (RW, NX), a read-only
+control page (NX) and, only with the verified boot archive, one sealed
+file page (RO, NX). All are non-global. Arm also marks
+them privileged execute-never. The root and mapping generation stay pinned until
 shutdown. There is no external program input or user-controlled return PC.
 
-First run a separate EL0 read of the privileged BootInfo page. Require a
-lower-level read permission fault at the exact instruction and address, then
-discard that context. Nucleus dispatches the first native thread. It reads
-its CPU number from the control page, saves a word on its own stack and calls
-`thread_yield`. Validate the saved EL0t state and exact SVC site on the EL1
-stack. Only after redispatch may Frame return success at the sealed continuation.
-The program checks the result and its stack word before calling `thread_exit`.
+First run a separate unprivileged read of the privileged BootInfo page. Require
+a user read permission fault at the exact instruction and address, then
+discard that context. On the signed path, enter at program offset 256 with
+the file address in RAX or X0, two pages above the stack base. Compare
+all 28 bytes of `/etc/os-release` from user mode. Only a match can reach
+the attempted store at offset 320. Require a user write permission fault
+at that site, the exact alias address, unchanged register and stack top,
+and the same root and gateway. No system call is dispatched on either
+fault. The file mapping cannot expose metadata, padding from another file,
+the staged ELF or BootInfo.
+
+Nucleus dispatches the first native thread in a funded child region before
+either user fault. Its one entry is the read-only transfer of the workers'
+mailbox. The original slot must already be stale. The program reads
+its CPU number from the control page, saves the initial mailbox handle and
+a check word on its own stack and calls
+`thread_yield`. Validate the saved state and exact gateway instruction on a
+kernel stack. Arm enters EL0t with `ERET` and accepts `SVC`. x86 enters ring 3
+with `IRETQ` and accepts `SYSCALL`. Only after redispatch may Frame return
+success at the sealed continuation via `ERET` or `SYSRET` respectively.
+The program checks the result and its stack word, calls `handle_close` on
+the mailbox and verifies success. It repeats the close with the same value.
+Only `Err(BAD_HANDLE)` on that second call permits `thread_exit`.
+The fixed image takes its single opaque handle in RAX or X0 at entry.
+For this v0 subset, the upper 32 bits carry the slot generation and the
+lower 32 bits the slot. Refuse an unrepresentable value before launch.
+The close stub takes the value in the same register and returns a class
+in the high word (0 for Ok, 1 for Err) and the code in the low word.
+Bind both traps to the issued grant and the process's live handle table.
+The first close must remove the entry and leave a stale value. The second
+must leave the object census unchanged. Never print the handle.
 Reject unexpected traps, operands, stack positions or call order. End with
 the thread exited and no work runnable. Each accepted call costs one logical
-root CPU unit. The program uses integer registers only.
+child CPU unit, including the stale retry. Of the six units granted, the
+entry returns one on release and closing the region spends one for teardown.
+Roll the five spent units into the root once. These are logical charges,
+independent of elapsed time. The program uses integer registers only.
+
+Use the native ABI v0 gateway slots in `abi/native.toml`. Close is at
+byte 16 (call 1), yield at byte 160 (call 10) and exit at byte 144 (call 9).
+Frame reports the active translation root, the pinned identity-mapped
+gateway page and the faulting or trapping instruction address. Bind the
+native address space at the isolation fault. Nucleus checks all four calls
+against that binding through the NUC.17 dispatcher before changing the
+thread's state. A changed root, a remapped page or a different slot must
+refuse the call. No other slots are executable stubs in this image.
 
 1. **Validated user execution context (`UserContext`, `UserReturnPlan`).**
    * *Owner:* Active thread record (entered by Frame `UserContext::enter()`).

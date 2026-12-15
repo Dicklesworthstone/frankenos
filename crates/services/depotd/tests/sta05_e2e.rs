@@ -7,6 +7,15 @@ use std::process::Command;
 
 #[test]
 fn sta05_g1_integrated_e2e_simulated_and_hosted() {
+    run(&[]);
+}
+
+#[test]
+fn sta05_g2_integrated_e2e_simulated_and_hosted() {
+    run(&["--g2"]);
+}
+
+fn run(options: &[&str]) {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let repo_root = manifest_dir
         .parent()
@@ -21,10 +30,12 @@ fn sta05_g1_integrated_e2e_simulated_and_hosted() {
         .arg(&script)
         .arg("--bin")
         .arg(bin)
+        .args(options)
         .current_dir(repo_root)
         .output()
         .expect("run scripts/test_sta05_e2e.py");
 
+    println!("{}", String::from_utf8_lossy(&out.stdout));
     assert!(
         out.status.success(),
         "scripts/test_sta05_e2e.py failed ({:?}):\nstdout:\n{}\nstderr:\n{}",

@@ -1746,6 +1746,16 @@ impl LabTransport {
         self.next_fault = fault;
     }
 
+    /// Restart the simulated service with its authoritative lease and
+    /// idempotency store intact. Faults and counters belong to the old
+    /// connection. This does not model losing the store itself.
+    pub fn restart(self) -> Self {
+        Self {
+            state: self.state,
+            ..Self::new()
+        }
+    }
+
     pub fn delivered_bytes(&self) -> u64 {
         self.delivered_bytes.load(Ordering::SeqCst)
     }

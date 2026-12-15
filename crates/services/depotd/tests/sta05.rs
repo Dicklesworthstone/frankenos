@@ -2,7 +2,9 @@
 //! across both `Simulated` and `Hosted` embeddings (`docs/spec/depot.md`, plan §21.1).
 #![forbid(unsafe_code)]
 
-use depotd::{Depot, DepotError, Embedding, KernelPin, ObjectKind, PinState};
+use depotd::{
+    Depot, DepotError, Embedding, KernelPin, ObjectKind, PinState, PublisherScope, blake3_hex,
+};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -12,6 +14,318 @@ fn hosted_dir(tag: &str) -> PathBuf {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     PathBuf::from(format!("/tmp/fos-sta05-{tag}-{}-{ns}", std::process::id()))
+}
+
+// Independent fixture: b3sum and Python cryptography, Ed25519 seed
+// bytes(range(32)), FOS-DEPOT-V1, dom-a, SealedExecutable, 8193 x 'X'.
+const SCOPE: PublisherScope<'static> = PublisherScope {
+    domain: "dom-a",
+    kind: ObjectKind::SealedExecutable,
+    public_key: [
+        3, 161, 7, 191, 243, 206, 16, 190, 29, 112, 221, 24, 231, 75, 192, 153, 103, 228, 214, 48,
+        155, 165, 13, 95, 29, 220, 134, 100, 18, 85, 49, 184,
+    ],
+};
+const DIGEST: &str = "blake3:8fa07b0472a463e9031cbe9847df9d6eadbe3d9f533ec77db6baa2fe823e6420";
+const SIG: [u8; 64] = [
+    244, 93, 210, 202, 126, 90, 198, 245, 43, 223, 196, 169, 245, 184, 181, 109, 178, 136, 212,
+    217, 125, 172, 229, 79, 34, 176, 244, 1, 233, 214, 135, 1, 13, 236, 11, 115, 63, 252, 2, 94,
+    112, 98, 217, 147, 29, 20, 137, 232, 224, 250, 40, 7, 250, 194, 15, 91, 155, 29, 19, 27, 26,
+    244, 136, 10,
+];
+
+#[test]
+fn fos_247_writable_alias_cannot_change_a_sealed_source() -> Result<(), Box<dyn std::error::Error>>
+{
+    use std::io::Write;
+    let path = hosted_dir("247");
+    for mut d in [
+        Depot::new_simulated(),
+        Depot::open_hosted(&path).expect("hosted depot"),
+    ] {
+        let mut bytes = vec![b'X'; 8193];
+        let unsigned = d
+            .put(SCOPE.domain, SCOPE.kind, &bytes, &[], "local", "alice")
+            .expect("unsigned");
+        d.publish_root(
+            "plain",
+            &unsigned.pub_id,
+            &unsigned.digest,
+            unsigned.generation,
+            false,
+        )
+        .expect("unsigned root");
+        assert!(matches!(
+            d.open_signed(&SCOPE, "plain"),
+            Err(DepotError::InvalidManifest)
+        ));
+        let offer = d
+            .promote_signed(&SCOPE, DIGEST, &SIG, &bytes, "tx", "alice")
+            .expect("signed import");
+        d.publish_root("app", &offer.pub_id, &offer.digest, offer.generation, false)
+            .expect("root");
+        let mut alias = if d.embedding() == Embedding::Hosted {
+            let hex = DIGEST.strip_prefix("blake3:").expect("fixture digest");
+            let file = path.join("domains/dom-a/objects").join(&hex[..2]).join(hex);
+            Some(std::fs::OpenOptions::new().write(true).open(file)?)
+        } else {
+            None
+        };
+        let source = d.open_signed(&SCOPE, "app").expect("open");
+        assert_eq!(source.handle().digest, DIGEST);
+        assert_eq!(source.handle().page_count, 3);
+        assert_eq!(source.handle().byte_len, 8193);
+        assert_eq!(source.kind(), SCOPE.kind);
+        assert_eq!(source.as_bytes(), bytes);
+        bytes.fill(0);
+        if let Some(writer) = &mut alias {
+            writer.write_all(b"changed")?;
+            writer.set_len(4096)?;
+            writer.sync_all()?;
+        } else {
+            d.inject_payload_tamper(SCOPE.domain, DIGEST, 8192, 1)
+                .expect("mutate last byte");
+        }
+        assert!(matches!(
+            d.read_sealed(source.handle()),
+            Err(DepotError::DigestMismatch { .. })
+        ));
+        let mut reopened = d.restart().expect("restart");
+        assert!(matches!(
+            reopened.open_signed(&SCOPE, "app"),
+            Err(DepotError::ManifestUnreachable(_))
+        ));
+        assert_eq!(source.as_bytes(), [b'X'; 8193]);
+        assert_eq!(blake3_hex(source.as_bytes()), DIGEST);
+    }
+    Ok(())
+}
+
+#[test]
+fn fos_3dj_layers_mask_only_inherited_paths_and_reject_bad_archives() -> Result<(), DepotError> {
+    use depotd::oci::{Content, Layer};
+    use fos_kernel_crypto::sha256::sha256;
+    fn tar(entries: &[(&str, u8, &str)]) -> Vec<u8> {
+        let mut tar = Vec::new();
+        for &(path, kind, content) in entries {
+            let mut h = [0u8; 512];
+            h[..path.len()].copy_from_slice(path.as_bytes());
+            h[100..108].copy_from_slice(b"0000755\0");
+            h[108..116].copy_from_slice(b"0000001\0");
+            h[116..124].copy_from_slice(b"0000002\0");
+            let data = if kind == b'2' {
+                h[157..157 + content.len()].copy_from_slice(content.as_bytes());
+                ""
+            } else {
+                content
+            };
+            h[124..136].copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
+            h[136..148].copy_from_slice(b"00000000007\0");
+            h[148..156].fill(b' ');
+            h[156] = kind;
+            h[257..263].copy_from_slice(b"ustar\0");
+            h[263..265].copy_from_slice(b"00");
+            let sum: usize = h.iter().map(|&c| usize::from(c)).sum();
+            h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+            tar.extend_from_slice(&h);
+            tar.extend_from_slice(data.as_bytes());
+            tar.resize(tar.len().next_multiple_of(512), 0);
+        }
+        tar.resize(tar.len() + 1024, 0);
+        tar
+    }
+    fn layer(data: &[u8]) -> Layer<'_> {
+        Layer {
+            sha256: sha256(data),
+            archive: data,
+        }
+    }
+    let lower = tar(&[
+        ("d/", b'5', ""),
+        ("d/a", b'0', "old"),
+        ("gone", b'0', "remove"),
+        ("d2", b'0', "keep"),
+    ]);
+    let upper = tar(&[
+        ("d/b", b'0', "new"),
+        ("d/.wh..wh..opq", b'0', ""),
+        (".wh.gone", b'0', ""),
+    ]);
+    let mut checksum = upper.clone();
+    checksum[0] ^= 1;
+    let mut d = Depot::new_simulated();
+    for bad in [
+        checksum,
+        upper[..upper.len() - 512].to_vec(),
+        upper[1..].to_vec(),
+        tar(&[("../escape", b'0', "x")]),
+        tar(&[("/abs", b'0', "x")]),
+        tar(&[("a", b'0', ""), ("./a", b'0', "")]),
+        tar(&[("d/.wh...", b'0', "")]),
+        tar(&[(".wh.gone", b'0', "bad")]),
+        tar(&[("link", b'2', "d"), ("link/child", b'0', "x")]),
+        tar(&[("d", b'2', "../out")]),
+        tar(&[("pax", b'x', "unsupported")]),
+    ] {
+        assert!(matches!(
+            d.import_oci_layers("dom-a", &[layer(&lower), layer(&bad)], "bad", "user"),
+            Err(DepotError::InvalidLayer(_))
+        ));
+        assert_eq!(d.live_object_count("dom-a"), 0);
+    }
+    let layers = [layer(&lower), layer(&upper)];
+    let old = d.import_oci_layers("dom-a", &layers, "first", "user")?;
+    let new = d.import_oci_layers("dom-a", &layers, "second", "user")?;
+    assert!(matches!(
+        d.publish_root("img", &old.pub_id, &old.digest, old.generation, false),
+        Err(DepotError::GenerationMismatch { .. })
+    ));
+    d.cancel_publish(&old.pub_id)?;
+    let mut d = d.restart()?;
+    assert!(matches!(
+        d.open_oci("dom-a", "img"),
+        Err(DepotError::NotFound(_))
+    ));
+    d.publish_root("img", &new.pub_id, &new.digest, new.generation, false)?;
+    let mut d = d.restart()?;
+    let img = d.open_oci("dom-a", "img")?;
+    assert_eq!(
+        img.entries.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["d", "d/b", "d2"]
+    );
+    assert_eq!(img.entries["d/b"].content, Content::File(b"new".to_vec()));
+    assert_eq!(img.aliases[&sha256(&lower)], blake3_hex(&lower));
+    d.inject_payload_tamper("dom-a", &blake3_hex(&lower), 100, 1)?;
+    assert!(matches!(
+        d.open_oci("dom-a", "img"),
+        Err(DepotError::DigestMismatch { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn fos_7iv_only_verified_quarantine_reaches_a_signed_root() -> Result<(), DepotError> {
+    for mut d in [
+        Depot::new_simulated(),
+        Depot::open_hosted(&hosted_dir("7iv"))?,
+    ] {
+        let mut bytes = vec![b'X'; 8193];
+        bytes[4096] ^= 1;
+        assert!(matches!(
+            d.promote_signed(&SCOPE, DIGEST, &SIG, &bytes, "tx", "user"),
+            Err(DepotError::DigestMismatch { .. })
+        ));
+        assert_eq!(
+            d.promote_signed(&SCOPE, &blake3_hex(&bytes), &SIG, &bytes, "tx", "user"),
+            Err(DepotError::InvalidSignature)
+        );
+        bytes[4096] ^= 1;
+        let mut bad = SIG;
+        bad[63] ^= 128;
+        assert_eq!(
+            d.promote_signed(&SCOPE, DIGEST, &bad, &bytes, "tx", "user"),
+            Err(DepotError::InvalidSignature)
+        );
+        for scope in [
+            PublisherScope {
+                domain: "dom-b",
+                ..SCOPE
+            },
+            PublisherScope {
+                kind: ObjectKind::Blob,
+                ..SCOPE
+            },
+        ] {
+            assert_eq!(
+                d.promote_signed(&scope, DIGEST, &SIG, &bytes, "tx", "user"),
+                Err(DepotError::InvalidSignature)
+            );
+            assert_eq!(d.live_object_count(scope.domain), 0);
+        }
+        assert_eq!(d.gc_epoch(), 1);
+        let mut d = d.restart()?;
+        assert!(matches!(
+            d.open_signed(&SCOPE, "app"),
+            Err(DepotError::NotFound(_))
+        ));
+        let offer = d.promote_signed(&SCOPE, DIGEST, &SIG, &bytes, "ok", "user")?;
+        assert_eq!(
+            offer.digest,
+            "blake3:8a242e76a17198e393dbc672149d5aa75f6e35d265694668d74a9f699374e67d"
+        );
+        assert!(matches!(
+            d.open_signed(&SCOPE, "app"),
+            Err(DepotError::NotFound(_))
+        ));
+        d.publish_root("app", &offer.pub_id, &offer.digest, offer.generation, true)?;
+        let mut d = d.restart()?;
+        d.publish_root("app", &offer.pub_id, &offer.digest, offer.generation, false)?;
+        assert!(matches!(
+            d.publish_root(
+                "alias",
+                &offer.pub_id,
+                &offer.digest,
+                offer.generation,
+                false
+            ),
+            Err(DepotError::PublicationAlreadyTransferred(_))
+        ));
+        d.reopen_depot_pins(d.collector_gen(), &[])?;
+        assert!(d.sweep()?.reclaimed.is_empty());
+        let revoked = PublisherScope {
+            public_key: [0; 32],
+            ..SCOPE
+        };
+        assert!(matches!(
+            d.open_signed(&revoked, "app"),
+            Err(DepotError::InvalidSignature)
+        ));
+        assert_eq!(d.open_signed(&SCOPE, "app")?.as_bytes(), bytes);
+        assert!(matches!(
+            d.put("dom-a", ObjectKind::Blob, &bytes, &[], "replace", "user"),
+            Err(DepotError::ConflictingMetadata(_))
+        ));
+        assert!(matches!(
+            d.put(
+                "dom-a",
+                SCOPE.kind,
+                &bytes,
+                std::slice::from_ref(&offer.digest),
+                "cycle",
+                "user"
+            ),
+            Err(DepotError::ConflictingMetadata(_))
+        ));
+        bytes[0] ^= 1;
+        assert!(matches!(
+            d.promote_signed(&SCOPE, DIGEST, &SIG, &bytes, "repeat", "user"),
+            Err(DepotError::DigestMismatch { .. })
+        ));
+        d.inject_payload_tamper("dom-a", &offer.digest, 0, 1)?;
+        assert!(matches!(
+            d.open_signed(&SCOPE, "app"),
+            Err(DepotError::DigestMismatch { .. })
+        ));
+        assert!(matches!(
+            d.restart()?.open_signed(&SCOPE, "app"),
+            Err(DepotError::ManifestUnreachable(_))
+        ));
+        d.remove_root("dom-a", "app")?;
+        d.sweep()?;
+        assert!(!d.has_object("dom-a", DIGEST));
+        let mut d = d.restart()?;
+        bytes[0] ^= 1;
+        let retry = d.promote_signed(&SCOPE, DIGEST, &SIG, &bytes, "new", "user")?;
+        assert!(retry.generation > offer.generation);
+        let mut d = d.restart()?;
+        assert_eq!(
+            d.provisional_pin_state(&retry.pub_id),
+            Some(PinState::Provisional)
+        );
+        d.publish_root("new", &retry.pub_id, &retry.digest, retry.generation, false)?;
+        assert_eq!(d.open_signed(&SCOPE, "new")?.as_bytes(), bytes);
+    }
+    Ok(())
 }
 
 #[test]

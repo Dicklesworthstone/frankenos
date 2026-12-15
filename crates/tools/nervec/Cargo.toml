@@ -7,6 +7,10 @@ edition = "2024"
 license = "MIT"
 publish = false
 
+[dev-dependencies]
+fos-lab = { path = "../../lab/fos-lab" }
+fos-seam = { path = "../../lab/fos-seam" }
+
 [lints.rust]
 unsafe_code = "forbid"
 

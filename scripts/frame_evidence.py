@@ -64,7 +64,7 @@ def stages(arch, machine, cpu):
         yield "mmu", ("granule=4096 levels=4 wx=enforced smep=1 smap=1 guard=unmapped "
                       "stack_mapped=1 handoff_mapped=1 bootinfo_bytes=296 bootinfo_ro=1")
         yield "trap", ("bp_vector=3 bp_count=1 pf_vector=14 pf_count=1 pf_err=0 cr2_matched=1 "
-                       "info_write_fault=1 info_err=3 info_unchanged=1")
+                       "info_write_fault=1 info_err=3 info_unchanged=1 protected=4")
         yield "timer", "source=x2apic_oneshot irqs=1 deferred_while_masked=1 tsc_monotonic=1"
     else:
         desc = "dtb" if machine.endswith(",acpi=off") else "acpi"
@@ -76,11 +76,12 @@ def stages(arch, machine, cpu):
                       f"pl011=9000000 gicd=8000000 gicr={redistributor} hvc=1 "
                       "stack_mapped=1 handoff_mapped=1 bootinfo_bytes=296 bootinfo_ro=1")
         yield "trap", ("vectors_mapped=1 brk_ec=0x3c brk_count=1 abort_ec=0x25 "
-                       "abort_count=1 dfsc=7 far_matched=1 info_write_fault=1 info_dfsc=15 info_unchanged=1")
+                       "abort_count=1 dfsc=7 far_matched=1 info_write_fault=1 info_dfsc=15 info_unchanged=1 protected=4")
         yield "timer", f"source=gicv{gic}_generic_timer ppi=30 irqs=1 deferred_while_masked=1"
-    user = " el0=1 isolated=1 svc=2 returned=1 exited=1" if arch == "aarch64" else ""
     yield "ready", (r"granule=4096 status=brought_up frames=([1-9][0-9]{0,5}) restored=\1 passes=2 "
-                    rf"root=1 workers=2 turns=4 resumes=2 idle=1{user} ticks=4 guards=2")
+                    r"elf=1 bootfs=1 file=1 root=1 workers=2 turns=4 resumes=2 idle=1 "
+                    r"user=1 isolated=1 calls=4 closed=1 stale=1 returned=1 exited=1 retired=1 "
+                    r"heap=64 slab=1 reclaimed=64 ticks=4 guards=2")
 
 
 def observation(row, manifest, arch, step):

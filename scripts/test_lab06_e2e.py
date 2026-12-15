@@ -545,7 +545,7 @@ class Lab06UnitTests(unittest.TestCase):
                 "granule=4096 nx=1 smep=1 smap=1 x2apic=1 tsc_deadline=0 invtsc=0 entropy_sources=2 acpi=1 transfer_wiped=1",
                 "granule=4096 levels=4 wx=enforced smep=1 smap=1 guard=unmapped stack_mapped=1 handoff_mapped=1 bootinfo_bytes=0 bootinfo_ro=1",
                 "bp_vector=3 bp_count=1 pf_vector=14 pf_count=1 pf_err=0 cr2_matched=1 "
-                "info_write_fault=1 info_err=3 info_unchanged=1",
+                "info_write_fault=1 info_err=3 info_unchanged=1 protected=4",
                 "source=x2apic_oneshot irqs=1 deferred_while_masked=1 tsc_monotonic=1",
             ),
             "aarch64": (
@@ -553,12 +553,12 @@ class Lab06UnitTests(unittest.TestCase):
                 "granule=4096 levels=3 pan=1 wx=enforced wxn=1 guard=unmapped pl011=9000000 gicd=8000000 gicr=80a0000 hvc=1 "
                 "stack_mapped=1 handoff_mapped=1 bootinfo_bytes=0 bootinfo_ro=1",
                 "vectors_mapped=1 brk_ec=0x3c brk_count=1 abort_ec=0x25 abort_count=1 dfsc=7 far_matched=1 "
-                "info_write_fault=1 info_dfsc=15 info_unchanged=1",
+                "info_write_fault=1 info_dfsc=15 info_unchanged=1 protected=4",
                 "source=gicv3_generic_timer ppi=30 irqs=1 deferred_while_masked=1",
             ),
         }
         for arch, details in profiles.items():
-            user = ("el0=1", "isolated=1", "svc=2", "returned=1", "exited=1") if arch == "aarch64" else ()
+            user = ("user=1", "isolated=1", "calls=4", "closed=1", "stale=1", "returned=1", "exited=1", "retired=1")
             def judge(stream: str) -> dict[str, object]:
                 return lab06.judge_serial(arch, "profile", stream.encode(), timed_out=False,
                                           frame_profile=True)
@@ -566,16 +566,18 @@ class Lab06UnitTests(unittest.TestCase):
             stages = ("loader", "handoff", "mmu", "trap", "timer", "ready")
             fields = ("slot=0 trial=0 exit_boot_services=1", *details,
                       "granule=4096 status=brought_up frames=7153 restored=7153 passes=2 "
-                      "root=1 workers=2 turns=4 resumes=2 idle=1 " + " ".join((*user, "ticks=4", "guards=2")))
+                      "root=1 workers=2 turns=4 resumes=2 idle=1 " + " ".join(user)
+                      + " heap=64 slab=1 reclaimed=64 ticks=4 guards=2")
             stream = "\n".join(f"FOS_BOOT:{stage} arch={arch} attempt=profile {data} ok"
                                for stage, data in zip(stages, fields, strict=True))
             self.assertEqual(judge(stream)["verdict"], "passed")
             syndrome = "info_err=3" if arch == "x86_64" else "info_dfsc=15"
-            for field in ("info_write_fault=1", syndrome, "info_unchanged=1"):
+            for field in ("info_write_fault=1", syndrome, "info_unchanged=1", "protected=4"):
                 for damaged in (stream.replace(" " + field, ""), stream.replace(field, field.split("=")[0] + "=0")):
                     result = judge(damaged)
                     self.assertEqual((result["error_code"], result["first_bad_line"]), ("FrameObservationMismatch", 4))
-            for field in ("root=1", "workers=2", "turns=4", "resumes=2", "idle=1", *user, "ticks=4", "guards=2"):
+            for field in ("root=1", "workers=2", "turns=4", "resumes=2", "idle=1", *user,
+                          "heap=64", "slab=1", "reclaimed=64", "ticks=4", "guards=2"):
                 for damaged in (stream.replace(" " + field, ""), stream.replace(field, field[:-1] + "0")):
                     result = judge(damaged)
                     self.assertEqual((result["error_code"], result["first_bad_line"]), ("FrameObservationMismatch", 6))
@@ -605,7 +607,15 @@ class Lab06UnitTests(unittest.TestCase):
                 self.assertEqual((bad["first_bad_line"], bad["error_code"]), (line, "FrameObservationMismatch"))
             signed = stream.replace("exit_boot_services=1", "exit_boot_services=1 bootinfo_validated=1 probe_signature=1")
             self.assertEqual(judge(signed)["first_bad_line"], 3)
-            self.assertEqual(judge(signed.replace("bootinfo_bytes=0", "bootinfo_bytes=296"))["verdict"], "passed")
+            signed = signed.replace("bootinfo_bytes=0", "bootinfo_bytes=296")
+            self.assertEqual(judge(signed)["first_bad_line"], 6)
+            mounted = signed.replace("passes=2", "passes=2 elf=1 bootfs=1 file=1")
+            self.assertEqual(judge(mounted)["verdict"], "passed")
+            for count in ("1", "3", "5"):
+                self.assertEqual(judge(mounted.replace("protected=4", "protected=" + count))["first_bad_line"], 4)
+            for token in ("elf=1", "bootfs=1", "file=1"):
+                self.assertEqual(judge(mounted.replace(token, token[:-1] + "0"))["first_bad_line"], 6)
+                self.assertEqual(judge(mounted.replace(" " + token, ""))["first_bad_line"], 6)
             self.assertEqual(judge(stream.replace("bootinfo_bytes=0", "bootinfo_bytes=296"))["first_bad_line"], 3)
             for field in ("bootinfo_ro=1", "bootinfo_bytes=0", "stack_mapped=1", "handoff_mapped=1"):
                 for damaged in (stream.replace(" " + field, ""), stream.replace(field, field + "1")):

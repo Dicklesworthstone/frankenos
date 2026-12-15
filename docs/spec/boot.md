@@ -2,6 +2,31 @@
 
 ## Scope
 
+The signed QEMU handoff exercises ELF staging and STO.02 in the running guest.
+Its validation-only `FOS-G1-STAGE-V1\0` manifest signs, in order, SHA-256 of
+BootInfo, kernel ELF and bootfs, the BLAKE3 root of the bootfs metadata, and
+SHA-256 of the staged 4 KiB ELF span. All five hashes are raw 32-byte values.
+Use the public probe key exclusively for this test lane. Check identity before
+firmware exit. Stage the ELF into a zero-filled page. Before switching roots,
+Frame reserves four contiguous 4 KiB pages in the loaded image for the padded
+BootInfo, staged ELF and two archive pages. Exclude the complete span from the
+free pool. Each identity leaf must be supervisor-only, read-only and NX,
+including across a 2 MiB boundary. Refuse overlaps with text, guards or user
+leaves. After switching roots, require a precise, recovered supervisor write
+fault on each page and unchanged contents. Only then lend the read-only pages
+to Nucleus. Check the staged digest and mount the protected archive with its
+signed root. Before any user entry require the sealed, read-only
+`/etc/os-release` body to occupy exactly the second archive page with zero
+padding. The inactive root may preinstall one read-only, non-executable
+user alias for this page alone. The four identity mappings stay privileged.
+Reserve the alias address separately from the stack and control page. Without
+the signed archive the alias must be unmapped. After the isolation fault the
+linked user program must read the file and take a precise write permission
+fault on its first byte. Require `elf=1 bootfs=1 file=1` at ready on this
+lane along with `protected=4`. The guest runs only its linked code.
+External entry, slot selection,
+production trust and an executable init remain separate steps.
+
 [FRM.01, G0](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md) (`fos-hb9ap`, §§6.4, 21.3, 22.9, 31.5 and DEC-01 / DEC-02) defines the UEFI loader (`fos-boot`) hand-off contract, content-addressed signed image bundle format, `BootInfo` ownership and memory-map invariants, and fixed early-console marker grammar for both `x86_64` (4 KiB granule) and `aarch64` (4 KiB and 16 KiB granules).
 
 The principal for this contract is the early boot chain prior to Frame initialization; `fos-boot` has no post-handoff execution lifetime. This G0 readiness increment specifies the `BootInfo` wire layout, overlap and alignment rejections, signed fixture verification, and marker grammar before guest startup. It excludes production slot-switching (`STA.08`), hardware TPM unsealing (`SEC.06`), and live QEMU kernel bring-up (`FRM.02`, `FRM.03`, `LAB.06`).
@@ -13,12 +38,16 @@ Nucleus code with interrupts masked. Frame owns the timer and two disjoint
 kernel stacks. Each worker owns four writable, non-executable pages with an
 unmapped page immediately below. Check the exact fault address and translation
 syndrome independently for each guard before dispatch. Reject any overlap
-between the allocator's free pages and the stacks, guards or BSP heap.
-The BSP heap uses 64 page-aligned pages in the reserved image,
-outside conventional RAM. Each live allocation owns whole pages. Refuse an
-unsupported alignment or a fragmented or exhausted run without publishing it.
-Check all backing pages for writable, non-executable identity mappings before
-use. The heap must be empty at shutdown.
+between the allocator's free pages and the stacks, guards or heap metadata.
+Before the root switch, select 64 consecutive conventional RAM pages with
+supervisor-only, writable, non-executable identity mappings. After the
+two full census passes, claim that exact span from the live frame bitmap.
+Exclude it from the budget passed to Nucleus. Use the [FRM.04 slab
+allocator](memory.md) and whole-page runs there. Refuse missing or fragmented
+storage. Require real slab activity, an empty heap after magazine drain,
+scrubbed pages and full frame restoration before reporting
+`heap=64 slab=1 reclaimed=64`. An incomplete drain cannot return backing
+pages or publish readiness.
 
 Initialize the real root region, its handle table and a CPU-local run queue.
 Charge a bounded CPU grant and bind the memory limit to the frame census.
@@ -30,11 +59,20 @@ four timer deliveries, correct object readback, balanced charges and an idle
 queue after both exits. Refuse a lost or duplicate tick, lost stack state,
 budget failure or any result other than a stale handle on read after release.
 Include this evidence in the terminal ready marker. After the integer workers
-exit, the Arm profile runs the [FRM.08 EL0 program](trap-and-user.md) on a
-third scheduler thread. Require the isolation fault, both native calls, the
-return to EL0 and an idle queue after exit. The x86 profile still ends after
-the kernel workers. FRM.08 owns general register migration and arbitrary
-interrupted contexts.
+exit, both guests run the [FRM.08 user program](trap-and-user.md) on a
+third scheduler thread. Fund a child region before scheduling that thread
+or entering user mode. Reserve one memory unit for its handle. Move the
+mailbox entry into the child with READ alone, leaving its object at the root.
+Require a stale source, successful readback and a refused write.
+Require the isolation fault, yield, successful close and a rejected stale
+close before exit. Require `calls=4 closed=1 stale=1` and an idle queue
+after exit. Only then may the supervisor request cancellation of the empty
+child scope, drain, finalize and close it. The thread exited successfully.
+The child records the explicit cancellation. Require one tombstone, one
+matching close event, no live handle or pending obligation, a refused
+post-close debit and exactly one live region before reporting `retired=1`.
+Without user entry Nucleus releases the mailbox itself. FRM.08 owns general
+register migration and arbitrary interrupted contexts.
 This path never executes an ESP payload or grants the public G0 key authority.
 
 ## Objects and transitions
@@ -65,11 +103,11 @@ This path never executes an ESP payload or grants the public G0 key authority.
    - *Grammar:* `FOS_BOOT:<stage> arch=<x86_64|aarch64> attempt=<id> [<key=value>...] <ok|fail>`
    - *Ordered G0 stages:* `loader` -> `handoff` -> `mmu` -> `trap` -> `timer` -> `ready`. Every mandatory stage must emit `ok` in strict order for the single matching boot attempt and architecture before the host judge may accept the boot.
    - Report `deferred_while_masked=1` only after observing a fresh pending x2APIC timer vector or an expired, enabled Arm physical timer with its output unmasked while CPU interrupts remain masked. Require zero handler entries before unmasking and exactly one afterwards. A polling timeout fails the timer stage.
-   - After the unmapped guard read and before timer setup, check that the bootstrap pool excludes the aligned Frame-owned handoff page while all its frames are free. Attempt a supervisor byte store to the first byte of this page. Require a second, distinct trap at the store PC and exact page address, a present supervisor write fault on x86 (error 3) or same-EL level-3 write permission abort on Arm (DFSC 15), and the original byte on readback. A missing translation cannot satisfy this check. Record `info_write_fault=1`, the architecture syndrome and `info_unchanged=1` in the trap marker. A successful store or mismatched evidence stops boot.
+   - Exclude the whole Frame-owned handoff from the bootstrap pool before switching roots. After the unmapped guard read and before timer setup, try to invert the first byte of each of the four pages with a supervisor store. Require one additional trap per store with the exact PC and page address, a present supervisor write fault on x86 (error 3) or same-EL level-3 write permission abort on Arm (DFSC 15), and the original byte on readback. A missing translation cannot satisfy this check. Record `info_write_fault=1`, the architecture syndrome, `info_unchanged=1` and the observed count `protected=4` in the trap marker. A successful store or mismatched evidence stops boot.
    - On the Arm QEMU profile, check the full 2 KiB vector table against the new EL1 translation tables before installing them. Require an aligned, identity-mapped, EL1-only executable, read-only page and verify VBAR readback. The `probe_unmapped_vectors` control proposes the unmapped guard page as a replacement vector base. Refuse at `trap` without installing it or starting a timer. Compare the observed PL011, GIC, PSCI and timer resources across ACPI and DT boots.
    - Both QEMU loaders can exercise the FRM.01 v1 `BootInfo` parser on an ESP fixture before exiting boot services. The probe accepts at most one FAT sector and requires slot and trial zero. Check the ISA, spans, ownership, protected transfer page and firmware pointer as above. Never follow fixture addresses.
    - Frame copies the validated probe into its own aligned 4 KiB page and clears the remaining bytes. This is separate from the journal transfer page. Before switching CR3 or TTBR0, walk the proposed tables to check the live stack, arguments and input spans, and require an identity-mapped supervisor-only read-only non-executable page for the copy. After switching, check the active root, stack pointer, copy and padding. The MMU marker reports `bootinfo_ro=1` and the byte count. With the probe disabled the page is still protected and empty. This covers only the Frame copy. The EFI input buffer is scratch, and production signed payload admission and allocator handoff require separate evidence.
-   - When `probe_boot_info=1`, the G0 loader also verifies the detached Ed25519 signature on the ESP test bundle before leaving firmware. Under `\EFI\FOS`, `BOOT.SIG` holds the 16 bytes `FOS-G0-PROBE-V1\0`, the binary SHA-256 digests of `BOOTINFO.BIN`, `KERNEL.ELF` and `BOOTFS.BIN` in order, and a 64-byte signature over those first 112 bytes. Require both payload digests in BootInfo to match. All three inputs are nonempty, bounded to 512 bytes each and never executed. The test public key has no release authority. A successful probe reports `probe_signature=1`. Keep this separate from the Python HMAC model and the production slot chain.
+   - When `probe_boot_info=1`, the loader verifies the detached Ed25519 signature in `\EFI\FOS\BOOT.SIG` before leaving firmware. The staging manifest above has a 176-byte message and a 64-byte signature. Require `BOOTINFO.BIN` and `KERNEL.ELF` to fit in 512 bytes each and `BOOTFS.BIN` to contain exactly two 4 KiB pages. Both payload digests and their page-rounded spans must agree with BootInfo. Report `probe_signature=1` only after verification. The older `FOS-G0-PROBE-V1\0` format with a 112-byte message and a header-only ELF remains a host test vector. Neither it nor the Python HMAC model satisfies the guest staging contract.
    - Only an absent optional BOOT.CFG selects defaults. Reject unreadable, oversized and duplicate settings. Reject an x86 granule other than 4096. Reject incomplete Arm interrupt resources before configuring the GIC and never substitute a different controller or guess the CPU interface.
    - The early identity tables represent one contiguous executable interval in the loader's own PE image. Require the executable sections to occupy adjacent, ordered, page-aligned ranges outside the header. Reject gaps, overlaps and any non-executable section sharing one of those pages. Inspect only the first header page in both EFI and the host inspector.
    - Resolve Arm ACPI and DT descriptions before exiting boot services. Each header and full table must fit inside one readable descriptor in the live EFI map. ACPI roots and children require ACPI reclaim or NVS memory. Only the installed DT blob at its exact configuration-table address may also use boot-services data. QEMU EDK2 reported type 4 there and type 9 for the ACPI root in the separate ACPI boot. A checksum cannot establish that an address is mapped. Bound the XSDT traversal and reject a malformed supplied description even if another source parses. Pass decoded resources to Frame and discard all borrowed table slices before the next firmware call. Check PL011 and GIC register spans against the sizes advertised by firmware before enabling interrupts.

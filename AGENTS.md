@@ -82,7 +82,15 @@ success** — one line, revert, next lever, no retraction narrative.
 
 **The owner approved moving from plan review to OS implementation on 2026-12-14 (§36.7).** Start now. The first milestone is a QEMU guest that enters the kernel, initializes memory and Nucleus, switches between two independently scheduled threads, then runs an unprivileged program that makes a system call and exits.
 
-Both EFI guests already exercise early paging, faults and timers. The signed test bundle exercises validation only. Follow the execution path past Frame's `ready` marker. In dependency order, prioritize the live firmware memory map and authenticated kernel handoff, physical frame allocation and fallible heap, the existing Nucleus object and region runtimes, context switching and timer-driven scheduling, then user entry and syscall return. Follow with virtio storage, filesystem, networking and a shell.
+Keep that path working on **both QEMU guests**. The EFI image links Nucleus and a fixed integer program. After two kernel workers switch on timer checkpoints, require a real user-mode protection fault and `thread_yield` through the sealed ABI gateway. The user program must close the workers' mailbox handle, receive `BAD_HANDLE` on the stale retry and call `thread_exit`. Require four calls, one close, one stale refusal and an idle scheduler on the `ready` line. Check with `bash scripts/check.sh --staged --frame-only`. This preview covers only the two builds and their QEMU matrices.
+
+Run user code in its own funded child region. Require `retired=1` on both guests only after the thread exits, the child closes, the parent recovers its unused budget and the old authority stays stale.
+
+Keep Nucleus allocations on real conventional RAM. Both guests must report `heap=64 slab=1 reclaimed=64` after draining the slab magazines, scrubbing the backing pages and restoring the free frame count.
+
+**Keep the signed handoff working as you advance the guest.** On both QEMU architectures require `protected=4`, `elf=1`, `bootfs=1` and `file=1`. Verify a write fault on each read-only handoff page. Nucleus checks the protected ELF and archive and mounts STO.02. The linked user program must read the sealed `/etc/os-release` page and fault on a write. The public fixture key authorizes validation only. Never use it to execute an external payload.
+
+**Next, connect production trust and the boot slot journal to kernel entry and sealed init.** In parallel, advance virtio storage, filesystem access, networking and a shell as their inputs become available. Preserve the distinction between a fixed program on the boot CPU and arbitrary userspace or multicore execution.
 
 Choose the next change by what the guest can do afterwards. Keep the simulator ahead of each mechanism and build the fault control that can disprove it. Start independent implementation once its real inputs are available. Work on broader qualification in parallel. Preserve every Beads dependency, safety check and gate criterion for closure and promotion. An unfinished benchmark, tracker conversion or unrelated checker need not stall independent implementation. Keep the detailed TODO and evidence on the relevant bead. Avoid another review or reporting cycle unless it resolves a concrete blocker.
 

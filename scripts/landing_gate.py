@@ -231,6 +231,7 @@ ISOLATED = {
             "src/main.rs": ("bin", "nervec", None),
             "tests/agt01.rs": ("test", "agt01", "agt01"),
             "tests/agt01_e2e.rs": ("test", "agt01_e2e", "agt01_e2e"),
+            "tests/agt14.rs": ("test", "agt14", "agt14"),
         },
         cases={
             "agt01": [
@@ -242,6 +243,10 @@ ISOLATED = {
                 "pass1_fresh_eyes_regressions_in_json_check_codegen_validator_and_hosted",
             ],
             "agt01_e2e": ["agt01_e2e_harness_passes_all_23_cases"],
+            "agt14": [
+                "fos_ipel_replay_preserves_unknown_until_receipt",
+                "fos_ipel_missing_intent_cannot_authorize_retry",
+            ],
         },
     ),
     "fos-frame-sync": dict(
@@ -339,6 +344,60 @@ ISOLATED = {
             ],
         },
     ),
+    "fos-nucleus-vm": dict(
+        root="nucleus/fos-nucleus-vm",
+        targets={
+            "src/lib.rs": ("lib", "fos_nucleus_vm", None),
+            "tests/nuc05.rs": ("test", "nuc05", "nuc05"),
+        },
+        cases={
+            "nuc05": [
+                "nuc05_tree_attenuation_and_destroy",
+                "nuc05_map_checks_refuse_without_state_change",
+                "nuc05_wx_rules_and_per_page_census",
+                "nuc05_region_close_removes_exactly_its_mappings",
+                "nuc05_limits_budget_and_allocation_failure",
+                "nuc05_sequential_reference_differential",
+                "nuc05_fault_commits_on_first_touch_and_invalidates_on_change",
+                "nuc05_sparse_companions_split_only_on_fault",
+                "nuc05_pinned_backing_models_the_boot_user_image",
+            ],
+        },
+    ),
+    "fos-drv-virtio": dict(
+        root="drivers/fos-drv-virtio",
+        targets={
+            "src/lib.rs": ("lib", "fos_drv_virtio", None),
+            "tests/drv02.rs": ("test", "drv02", "drv02"),
+            "tests/drv03.rs": ("test", "drv03", "drv03"),
+            "tests/drv04.rs": ("test", "drv04", "drv04"),
+        },
+        cases={
+            "drv02": [
+                "drv02_ring_geometry_and_round_trip",
+                "drv02_out_of_order_completion_never_reuses_live_descriptors",
+                "drv02_hostile_used_ring_stops_the_queue",
+                "drv02_refused_submissions_publish_nothing",
+                "drv02_wraparound_differential",
+                "drv02_disk_over_split_ring_end_to_end",
+            ],
+            "drv03": [
+                "drv03_feature_selection_and_durability_report",
+                "drv03_round_trip_frames_header_data_status",
+                "drv03_out_of_order_completion_reaches_each_request",
+                "drv03_hostile_completions_stop_the_disk",
+                "drv03_flush_bounds_what_a_power_cut_loses",
+                "drv03_refusals_change_nothing",
+            ],
+            "drv04": [
+                "drv04_features_and_configuration",
+                "drv04_frames_exchange_with_test_peer",
+                "drv04_hostile_peer_stops_the_device",
+                "drv04_reset_returns_every_buffer_once",
+                "drv04_refusals_change_nothing",
+            ],
+        },
+    ),
     "fos-refine": dict(
         root="lab/fos-refine",
         targets={
@@ -372,6 +431,10 @@ ISOLATED = {
         },
         cases={
             "frm02": [
+                "fos_10ij_x86_entry_plans_validate_before_privilege_transition",
+                "fos_10ij_x86_gdt_tss_and_syscall_msrs_encode_the_ring_split",
+                "fos_10ij_x86_traps_accept_only_the_exact_site_state_and_order",
+                "fos_10ij_x86_user_leaves_convert_in_place_and_recheck_exactly",
                 "fos_64e_cpuid_required_features_and_individual_mask_refusals",
                 "fos_64e_entropy_refuses_no_source_and_degenerate_inputs_and_scrubs_transfer",
                 "fos_64e_paging_wx_non_global_canonicality_and_guard_page_unmap",
@@ -447,6 +510,9 @@ ISOLATED = {
         },
         cases={
             "sta05": [
+                "fos_7iv_only_verified_quarantine_reaches_a_signed_root",
+                "fos_247_writable_alias_cannot_change_a_sealed_source",
+                "fos_3dj_layers_mask_only_inherited_paths_and_reject_bad_archives",
                 "fos_fxx_tampered_payload_fails_seal_and_leaves_manifest_unreachable",
                 "fos_ls4_cancelled_install_reclaims_orphan_preserving_rooted_neighbor",
                 "fos_o51_restart_fences_sweep_and_reopen_pins_preserves_live_kernel_mapping",
@@ -454,7 +520,10 @@ ISOLATED = {
                 "fos_uuz_paused_mark_dedup_recreate_and_restart_block_stale_sweep",
                 "sta05_fresh_eyes_hardening_reopen_monotonic_gen_pub_seq_and_input_validation",
             ],
-            "sta05_e2e": ["sta05_g1_integrated_e2e_simulated_and_hosted"],
+            "sta05_e2e": [
+                "sta05_g1_integrated_e2e_simulated_and_hosted",
+                "sta05_g2_integrated_e2e_simulated_and_hosted",
+            ],
         },
     ),
 }
