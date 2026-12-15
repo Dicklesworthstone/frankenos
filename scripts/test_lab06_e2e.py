@@ -450,6 +450,58 @@ class Lab06UnitTests(unittest.TestCase):
                 result = dict(marker_lines=lines, returncode=rc, timed_out=False, judged=judged)
                 self.assertEqual(x86.case_divergence(result, arch, "one", "refuse", required) is None, good)
 
+        # A passing x86 boot also lists exactly the machine's PCI functions,
+        # once each in address order, closed by a matching count.
+        head = "arch=x86_64 attempt=one "
+        expected = x86.Q35_INVENTORY + (x86.VIRTIO_RNG,)
+        rows = [("00:00.0", "8086:29c0 060000"), ("00:01.0", "1234:1111 030000"),
+                ("00:02.0", "1af4:1005 00ff00"), ("00:03.0", "1af4:1001 010000"),
+                ("00:1f.0", "8086:2918 060100"), ("00:1f.2", "8086:2922 010601"),
+                ("00:1f.3", "8086:2930 0c0500")]
+
+        def pci(rows: list[tuple[str, str]], closing: str = "") -> list[str]:
+            lines = [f"FOS_PCI:function {head}at=0000:{at} id={ident.replace(' ', ' class=')} ok"
+                     for at, ident in rows]
+            return lines + [closing or f"FOS_PCI:inventory {head}windows=1 functions={len(rows)} ok"]
+
+        def judge(lines: list[str], inventory: tuple[str, ...] | None = expected) -> str | None:
+            result = dict(timed_out=False, returncode=0, marker_lines=[], pci_lines=lines,
+                          judged=dict(verdict="passed", stages_passed=[]))
+            return x86.case_divergence(result, "x86_64", "one", "pass", (), inventory)
+
+        self.assertIsNone(judge(pci(rows)))
+        self.assertIsNone(judge([], None))
+        good = pci(rows)
+        for damaged in (
+            [], good[:-1], pci(rows, f"FOS_PCI:inventory {head}reason=window_unmapped fail"),
+            pci(rows, f"FOS_PCI:inventory {head}windows=1 functions=6 ok"),
+            pci(rows, f"FOS_PCI:inventory {head}windows=2 functions=7 ok"),
+            pci(rows[:-1]), pci([*rows, ("00:04.0", "1af4:1000 020000")]),
+            pci([rows[1], rows[0], *rows[2:]]), pci([*rows[:-1], rows[-2]]),
+            pci([*rows[:3], ("00:03.0", "1af4:1001 010802"), *rows[4:]]),
+            pci([*rows[:3], ("01:03.0", "1af4:1001 010000"), *rows[4:]]),
+            [good[0].replace("attempt=one", "attempt=old"), *good[1:]],
+            [good[0].replace(" ok", " private=CANARY ok"), *good[1:]],
+            # A malformed line counted in an otherwise exact list.
+            [*good[:-1], good[0].replace("00:00.0 id", "00:00.0 bad id"),
+             f"FOS_PCI:inventory {head}windows=1 functions=8 ok"],
+        ):
+            self.assertIsNotNone(judge(damaged))
+
+        # Arm's virt boots list the host bridge and the disk under its own head.
+        arm_rows = [("00:00.0", "1b36:0008 060000"), ("00:01.0", "1af4:1001 010000")]
+        arm_good = [line.replace("arch=x86_64", "arch=aarch64") for line in pci(arm_rows)]
+        for lines, inventory, arch, verdict in (
+            (arm_good, arm.VIRT_INVENTORY, "aarch64", True),
+            (pci(arm_rows), arm.VIRT_INVENTORY, "aarch64", False),
+            (arm_good, arm.VIRT_INVENTORY, "x86_64", False),
+            (arm_good, expected, "aarch64", False),
+            (arm_good[1:], arm.VIRT_INVENTORY, "aarch64", False),
+        ):
+            result = dict(timed_out=False, returncode=0, marker_lines=[], pci_lines=lines,
+                          judged=dict(verdict="passed", stages_passed=[]))
+            self.assertEqual(arm.case_divergence(result, arch, "one", "pass", (), inventory) is None, verdict)
+
     def test_fixed_stage_grammar_and_first_failure_on_both_targets(self) -> None:
         for arch in ("x86_64", "aarch64"):
             fields = f"arch={arch} attempt=serial.1"

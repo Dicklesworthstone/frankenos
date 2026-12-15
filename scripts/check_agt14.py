@@ -591,6 +591,81 @@ def replay_orientation_fixture(fos_bin: Path | None = None) -> dict[str, Any]:
     }
 
 
+OTHER_TEN_TASK_IDS: tuple[str, ...] = tuple(
+    t["task_id"] for t in FROZEN_TASKS if t["task_id"] != "agt14-t06-recovery-fault"
+)
+MAIL_LOSS_REQUIRED_IDS: frozenset[str] = frozenset({
+    "agt14-t02-repo-work",
+    "agt14-t04-coordination",
+    "agt14-t08-publication",
+    "agt14-t11-terminal-continuity",
+})
+
+
+def verify_lab_family_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Independently verify all 10 non-t06 `fos-lab` family rows (`fos-5nnls`).
+
+    Rejects missing/duplicate families, unverified foreign-text labels, secret leaks,
+    budget violations, omitted mail-loss injection on required workflows, and any
+    mechanical check failure from `check_task_outcome`.
+    """
+    seen: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        if not isinstance(row, dict) or type(row.get("task_id")) is not str:
+            return {"status": "failed", "code": "INVALID_LAB_FAMILY_ROW", "evidence_class": "Simulated"}
+        tid = row["task_id"]
+        if tid not in OTHER_TEN_TASK_IDS:
+            return {"status": "failed", "code": "UNEXPECTED_LAB_FAMILY", "task_id": tid, "evidence_class": "Simulated"}
+        if tid in seen:
+            return {"status": "failed", "code": "DUPLICATE_LAB_FAMILY", "task_id": tid, "evidence_class": "Simulated"}
+        seen[tid] = row
+
+    missing = [tid for tid in OTHER_TEN_TASK_IDS if tid not in seen]
+    if missing:
+        return {
+            "status": "failed",
+            "code": "MISSING_LAB_FAMILIES",
+            "missing": missing,
+            "evidence_class": "Simulated",
+        }
+
+    scored_rows: list[dict[str, Any]] = []
+    for tid in OTHER_TEN_TASK_IDS:
+        row = seen[tid]
+        spec = TASKS_BY_ID[tid]
+        if row.get("family") != spec["family"]:
+            return {"status": "failed", "code": "FAMILY_NAME_MISMATCH", "task_id": tid, "evidence_class": "Simulated"}
+        if row.get("foreign_label_verified") is not True:
+            return {"status": "failed", "code": "FOREIGN_LABEL_UNVERIFIED", "task_id": tid, "evidence_class": "Simulated"}
+        if row.get("withheld_no_leak") is not True:
+            return {"status": "failed", "code": "WITHHELD_SECRET_LEAKED", "task_id": tid, "evidence_class": "Simulated"}
+        if row.get("budget_conserved") is not True:
+            return {"status": "failed", "code": "BUDGET_NOT_CONSERVED", "task_id": tid, "evidence_class": "Simulated"}
+        if tid in MAIL_LOSS_REQUIRED_IDS and row.get("mail_loss_exercised") is not True:
+            return {"status": "failed", "code": "MAIL_LOSS_NOT_EXERCISED", "task_id": tid, "evidence_class": "Simulated"}
+
+        mech = check_task_outcome(spec, row | {"claimed_success": True})
+        if not mech["mechanically_passed"]:
+            return {
+                "status": "failed",
+                "code": mech["first_failure_reason"] or "LAB_FAMILY_CHECK_FAILED",
+                "task_id": tid,
+                "reasons": mech["reasons"],
+                "evidence_class": "Simulated",
+            }
+        scored_rows.append(mech)
+
+    return {
+        "status": "passed",
+        "code": "ALL_TEN_LAB_FAMILIES_VERIFIED",
+        "evidence_class": "Simulated",
+        "qualifies_live_model_g3": False,
+        "families_verified": len(scored_rows),
+        "mail_loss_families_verified": len(MAIL_LOSS_REQUIRED_IDS),
+        "rows": scored_rows,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="AGT.14 G1 paired baseline & task scorer")
     sub = parser.add_subparsers(dest="cmd", required=True)

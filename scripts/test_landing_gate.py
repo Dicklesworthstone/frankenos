@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from unittest import mock
 import uuid
@@ -1034,6 +1035,20 @@ class Landing(unittest.TestCase):
 
     def test_gov02_compiled_unsafe_site_diagnostics_require_exact_site_coordinates(self):
         by_case = {case: (code, fields) for case, code, fields in gate.gov02.CASES}
+        # Moving a Frame site can leave both frozen diagnostics stale even
+        # when the live ledger is correct. Check both before a remote build.
+        case = "fn3-freestanding-dropped-site"
+        with (gate.ROOT / "registries/unsafe_ledger.toml").open("rb") as ledger:
+            sites = tomllib.load(ledger)["sites"]
+        site, = (s for s in sites if s["id"] == "SITE-X86-028")
+        key = (f"{site['package']}/{site['target_kind']}/{site['target_name']}:"
+               f"{site['path']}:{site['line']}")
+        self.assertEqual(by_case[case], (1, f"UnsafeLedger 88 {key} UnledgeredUnsafeSite"))
+        self.assertEqual(gate.gov02_fixtures.CASES[case], (1, (
+            "status=failed", "group=UnsafeLedger", "row=88", f"key={key}",
+            "reason=UnledgeredUnsafeSite",
+        )))
+
         code, fields = by_case["fn3-compiled-unsafe-control"]
         self.assertEqual(code, 0)
         self.assertEqual(
@@ -1830,10 +1845,11 @@ class Landing(unittest.TestCase):
 
     def test_frame_rechecks_guest_identity_and_first_divergence(self):
         manifest = dict(self.expected, run=str(uuid.uuid4()))
-        loader = "loader slot=0 trial=0 exit_boot_services=1 bootinfo_validated=1 probe_signature=1"
+        loader = ("loader slot=0 trial=0 exit_boot_services=1 bootinfo_validated=1 "
+                  "probe_signature=1 probe_chain=1 probe_journal=1")
         ready = ("ready granule=4096 status=brought_up frames=7153 restored=7153 passes=2 "
                  "elf=1 bootfs=1 file=1 root=1 workers=2 turns=4 resumes=2 idle=1 "
-                 "user=1 isolated=1 calls=6 dup=1 closed=2 stale=1 returned=1 exited=1 retired=1 "
+                 "user=1 isolated=1 table=1 calls=8 dup=1 replace=1 closed=2 stale=2 returned=1 exited=1 retired=1 "
                  "heap=64 slab=1 reclaimed=64 ticks=4 guards=2")
         streams = {
             "x86_64": (
@@ -1871,17 +1887,20 @@ class Landing(unittest.TestCase):
             for damaged in (log.replace("restored=7153", "restored=7152"), log.replace("7153", "32768"),
                             log.replace("7153", "64"),
                             log.replace(" frames=7153", ""), log.replace("passes=2", "passes=1"),
-                            log.replace("protected=4", "protected=3"), log.replace("calls=6", "calls=2"),
-                            log.replace("calls=6 dup=1 closed=2", "calls=4 closed=1"),
+                            log.replace("protected=4", "protected=3"), log.replace("calls=8", "calls=2"),
+                            log.replace("calls=8 dup=1 replace=1 closed=2", "calls=4 closed=1"),
+                            log.replace("calls=8 dup=1 replace=1 closed=2 stale=2", "calls=6 dup=1 closed=2 stale=1"),
+                            log.replace("replace=1", "replace=0"), log.replace("stale=2", "stale=1"),
                             log.replace("dup=1", "dup=0"), log.replace("closed=2", "closed=1"),
-                            log.replace("closed=2", "closed=0"), log.replace("stale=1", "stale=0"),
+                            log.replace("closed=2", "closed=0"), log.replace("stale=2", "stale=0"),
                             log.replace("retired=1", "retired=0"), log.replace("heap=64", "heap=63"),
                             log.replace("slab=1", "slab=0"), log.replace("reclaimed=64", "reclaimed=63")):
                 with self.assertRaises(ValueError):
                     gate.frame_row(damaged, manifest, arch, 1)
             syndrome = "info_err=3" if arch == "x86_64" else "info_dfsc=15"
-            user = ("user=1", "isolated=1", "calls=6", "dup=1", "closed=2", "stale=1", "returned=1", "exited=1", "retired=1")
-            for field in ("bootinfo_bytes=296", "bootinfo_ro=1", "stack_mapped=1", "handoff_mapped=1",
+            user = ("user=1", "isolated=1", "table=1", "calls=8", "dup=1", "replace=1", "closed=2", "stale=2", "returned=1", "exited=1", "retired=1")
+            for field in ("probe_chain=1", "probe_journal=1", "bootinfo_bytes=296", "bootinfo_ro=1",
+                          "stack_mapped=1", "handoff_mapped=1",
                           "info_write_fault=1", syndrome, "info_unchanged=1", "protected=4", "elf=1", "bootfs=1", "file=1",
                           "root=1", "workers=2", "turns=4", "resumes=2", "idle=1", *user,
                           "heap=64", "slab=1", "reclaimed=64", "ticks=4", "guards=2"):
@@ -1904,13 +1923,25 @@ class Landing(unittest.TestCase):
         safe = gate.record(manifest, "FRM.03 QEMU aarch64", 0, line + "\nprivate path")
         self.assertEqual(safe["log"], "row=invalid-frame step=1 mismatch=trap identity")
 
+    def test_native_probe_order_and_reasons_match_independent_verifier(self):
+        import frame_evidence
+        import test_frm02_e2e
+        import test_frm03_e2e
+
+        self.assertEqual(tuple(test_frm02_e2e.REFUSALS.items()), frame_evidence.SIGNED_REFUSALS)
+        for arch, runner in (("x86_64", test_frm02_e2e), ("aarch64", test_frm03_e2e)):
+            native = tuple(row[0] for row in frame_evidence.CASES[arch])
+            self.assertEqual(runner.EXPECTED[:-3], native)
+            suffix = tuple(f"fos-n2tl3-{arch}-{name}" for name in runner.REFUSALS)
+            self.assertEqual(native[-len(suffix):], suffix)
+
     def test_product_rejects_smaller_or_self_approved_inventory(self):
         lanes = gate.subjects(False)
         self.assertEqual({k for k in lanes if lanes[k]["checker"] is None}, {
             "NUC.01/02 differential", "LAB.04 kernel oracles", "LAB.09 fuzz replay",
             "GOV.04 G0 specifications", "Appendix C G0 checkers",
         })
-        for name, count in (("FRM.02 QEMU x86_64", 15), ("FRM.03 QEMU aarch64", 16)):
+        for name, count in (("FRM.02 QEMU x86_64", 29), ("FRM.03 QEMU aarch64", 30)):
             self.assertEqual(lanes[name]["checker"], "frame")
             self.assertEqual(lanes[name]["embedding"], "Native")
             self.assertEqual(len(set(lanes[name]["cases"])), count)

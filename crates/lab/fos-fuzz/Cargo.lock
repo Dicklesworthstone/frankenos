@@ -49,6 +49,7 @@ version = "0.1.0"
 dependencies = [
  "fos-frame-api",
  "fos-frame-mm",
+ "fos-frame-pci",
 ]
 
 [[package]]
