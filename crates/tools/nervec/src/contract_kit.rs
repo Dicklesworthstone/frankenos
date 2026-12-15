@@ -1,0 +1,1218 @@
+//! `AGT.02` G1 (`fos-as5`, `fos-hvi`, `fos-wc5`, `fos-mpfwh`, plan §23.3, Appendix D.1–D.6,
+//! `FOS-INV-21`, `FOS-INV-38`):
+//! Canonical agent-contract validator, Appendix D.1 exact-integer / duplicate-key / epistemic
+//! variant corpus, seeded §23.3 violation matrix, and cross-transport (`Simulated` Lab + `Hosted`
+//! Unix-domain socket) dry-run + lost-live-reply + single-key idempotency retry matrix.
+#![forbid(unsafe_code)]
+
+use crate::hosted::{LabFault, LabTransport};
+use crate::json::{JsonValue, decode_strict_u64, parse_json};
+use crate::parser::parse_and_validate;
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread;
+
+fn jstr(s: &str) -> JsonValue {
+    JsonValue::Str(s.to_string())
+}
+
+fn jobj(pairs: Vec<(&str, JsonValue)>) -> JsonValue {
+    let mut map = BTreeMap::new();
+    for (k, v) in pairs {
+        map.insert(k.to_string(), v);
+    }
+    JsonValue::Object(map)
+}
+
+/// Appendix D.1 / §23.3 epistemic states: no interface returns a bare boolean for health or safety.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EpistemicValue {
+    Known(JsonValue),
+    Pending { since: String },
+    Unknown { reason: String },
+    Withheld { how: String },
+    Stale { as_of: String },
+    Absent,
+}
+
+impl EpistemicValue {
+    pub fn to_json(&self) -> JsonValue {
+        match self {
+            Self::Known(v) => jobj(vec![("state", jstr("Known")), ("value", v.clone())]),
+            Self::Pending { since } => {
+                jobj(vec![("state", jstr("Pending")), ("since", jstr(since))])
+            }
+            Self::Unknown { reason } => {
+                jobj(vec![("state", jstr("Unknown")), ("reason", jstr(reason))])
+            }
+            Self::Withheld { how } => jobj(vec![("state", jstr("Withheld")), ("how", jstr(how))]),
+            Self::Stale { as_of } => jobj(vec![("state", jstr("Stale")), ("as_of", jstr(as_of))]),
+            Self::Absent => jobj(vec![("state", jstr("Absent"))]),
+        }
+    }
+
+    pub fn from_json(val: &JsonValue) -> Result<Self, String> {
+        let Some(obj) = val.as_object() else {
+            return Err(
+                "epistemic value must be a tagged JSON object, never a bare primitive".into(),
+            );
+        };
+        let Some(state) = obj.get("state").and_then(JsonValue::as_str) else {
+            return Err("epistemic value missing string `state` tag".into());
+        };
+        match state {
+            "Known" => {
+                let v = obj
+                    .get("value")
+                    .ok_or_else(|| "Known variant missing `value`".to_string())?;
+                if obj.contains_key("how") {
+                    return Err("ambiguous Known variant also carries Withheld `how`".into());
+                }
+                Ok(Self::Known(v.clone()))
+            }
+            "Pending" => Ok(Self::Pending {
+                since: obj
+                    .get("since")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| "Pending variant missing `since`".to_string())?
+                    .to_string(),
+            }),
+            "Unknown" => Ok(Self::Unknown {
+                reason: obj
+                    .get("reason")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| "Unknown variant missing `reason`".to_string())?
+                    .to_string(),
+            }),
+            "Withheld" => {
+                if obj.contains_key("value") {
+                    return Err("Withheld variant must never carry hidden `value`".into());
+                }
+                Ok(Self::Withheld {
+                    how: obj
+                        .get("how")
+                        .and_then(JsonValue::as_str)
+                        .ok_or_else(|| "Withheld variant missing `how`".to_string())?
+                        .to_string(),
+                })
+            }
+            "Stale" => Ok(Self::Stale {
+                as_of: obj
+                    .get("as_of")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| "Stale variant missing `as_of`".to_string())?
+                    .to_string(),
+            }),
+            "Absent" => {
+                if obj.len() != 1 {
+                    return Err("Absent variant must carry only `state`".into());
+                }
+                Ok(Self::Absent)
+            }
+            other => Err(format!("unknown epistemic state `{other}`")),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContractViolation {
+    pub row: &'static str,
+    pub code: &'static str,
+    pub detail: String,
+}
+
+fn json_contains_substring(val: &JsonValue, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    match val {
+        JsonValue::Str(s) => s.contains(needle),
+        JsonValue::Array(items) => items.iter().any(|x| json_contains_substring(x, needle)),
+        JsonValue::Object(map) => map
+            .iter()
+            .any(|(k, v)| k.contains(needle) || json_contains_substring(v, needle)),
+        _ => false,
+    }
+}
+
+fn check_foreign_wrappers_in_data(
+    val: &JsonValue,
+    canaries: &[&str],
+    inside_untrusted: bool,
+) -> Result<(), String> {
+    match val {
+        JsonValue::Str(s) => {
+            if !inside_untrusted {
+                for c in canaries {
+                    if !c.is_empty() && s.contains(c) {
+                        return Err(
+                            "unwrapped foreign text found outside D.3 Untrusted wrapper".into()
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+        JsonValue::Array(items) => {
+            for item in items {
+                check_foreign_wrappers_in_data(item, canaries, inside_untrusted)?;
+            }
+            Ok(())
+        }
+        JsonValue::Object(map) => {
+            let is_d3_wrapper = map.contains_key("untrusted")
+                && map.get("origin").and_then(JsonValue::as_str).is_some()
+                && map.get("label").and_then(JsonValue::as_str).is_some();
+            for (k, v) in map {
+                let child_untrusted = inside_untrusted || (is_d3_wrapper && k == "untrusted");
+                check_foreign_wrappers_in_data(v, canaries, child_untrusted)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Validate one Appendix D / §23.3 agent contract envelope (`FOS-INV-21` + `FOS-INV-38`).
+pub fn validate_agent_envelope(
+    env: &JsonValue,
+    foreign_canaries: &[&str],
+) -> Result<(), ContractViolation> {
+    let Some(obj) = env.as_object() else {
+        return Err(ContractViolation {
+            row: "Envelope",
+            code: "NOT_AN_OBJECT",
+            detail: "envelope must be a JSON object".into(),
+        });
+    };
+
+    // 1. Envelope required keys and exact `error` presence rule.
+    for req in [
+        "ok",
+        "exit_code",
+        "tool_version",
+        "data",
+        "meta",
+        "warnings",
+        "commands",
+    ] {
+        if !obj.contains_key(req) {
+            return Err(ContractViolation {
+                row: "Envelope",
+                code: "MISSING_ENVELOPE_FIELD",
+                detail: format!("envelope missing required key `{req}`"),
+            });
+        }
+    }
+    let Some(ok) = obj.get("ok").and_then(JsonValue::as_bool) else {
+        return Err(ContractViolation {
+            row: "Envelope",
+            code: "INVALID_OK_FIELD",
+            detail: "`ok` must be boolean".into(),
+        });
+    };
+    let has_error = obj.contains_key("error") && obj.get("error") != Some(&JsonValue::Null);
+    if ok && has_error {
+        return Err(ContractViolation {
+            row: "Envelope",
+            code: "ERROR_PRESENT_ON_OK",
+            detail: "`error` must be omitted when `ok` is true".into(),
+        });
+    }
+    if !ok && !has_error {
+        return Err(ContractViolation {
+            row: "Envelope",
+            code: "ERROR_MISSING_ON_FAIL",
+            detail: "`error` must be present when `ok` is false".into(),
+        });
+    }
+    if obj
+        .get("tool_version")
+        .and_then(JsonValue::as_str)
+        .is_none()
+    {
+        return Err(ContractViolation {
+            row: "Envelope",
+            code: "INVALID_TOOL_VERSION",
+            detail: "`tool_version` must be a string".into(),
+        });
+    }
+    if obj.get("warnings").and_then(JsonValue::as_array).is_none()
+        || obj.get("commands").and_then(JsonValue::as_array).is_none()
+    {
+        return Err(ContractViolation {
+            row: "Envelope",
+            code: "INVALID_AUX_ARRAYS",
+            detail: "`warnings` and `commands` must be JSON arrays".into(),
+        });
+    }
+
+    // 2. Exit codes dictionary (retry-after-waiting != escalate/denied).
+    let Some(exit_code) = obj.get("exit_code").and_then(JsonValue::as_i64) else {
+        return Err(ContractViolation {
+            row: "ExitCodes",
+            code: "INVALID_EXIT_CODE",
+            detail: "`exit_code` must be an integer".into(),
+        });
+    };
+    if ok && exit_code != 0 {
+        return Err(ContractViolation {
+            row: "ExitCodes",
+            code: "NONZERO_EXIT_ON_OK",
+            detail: format!("ok=true requires exit_code=0, got {exit_code}"),
+        });
+    }
+    if !ok && !(1..=10).contains(&exit_code) {
+        return Err(ContractViolation {
+            row: "ExitCodes",
+            code: "EXIT_CODE_OUT_OF_DICTIONARY",
+            detail: format!("ok=false exit_code {exit_code} outside dictionary 1..=10"),
+        });
+    }
+
+    // 3. Schema version and anchor in `meta`.
+    let Some(meta) = obj.get("meta").and_then(JsonValue::as_object) else {
+        return Err(ContractViolation {
+            row: "SchemaVersion",
+            code: "INVALID_META",
+            detail: "`meta` must be an object".into(),
+        });
+    };
+    if meta.get("schema").and_then(JsonValue::as_str).is_none() {
+        return Err(ContractViolation {
+            row: "SchemaVersion",
+            code: "MISSING_SCHEMA_VERSION",
+            detail: "`meta.schema` version is mandatory".into(),
+        });
+    }
+    if meta.get("anchor").and_then(JsonValue::as_str).is_none() {
+        return Err(ContractViolation {
+            row: "Determinism",
+            code: "MISSING_CAUSAL_ANCHOR",
+            detail: "`meta.anchor` causal anchor is mandatory".into(),
+        });
+    }
+    if let (Some(req_mode), Some(real_mode)) = (
+        meta.get("requested_mode").and_then(JsonValue::as_str),
+        meta.get("realized_mode").and_then(JsonValue::as_str),
+    ) && req_mode != real_mode
+        && meta
+            .get("degradation_reason")
+            .and_then(JsonValue::as_str)
+            .is_none()
+    {
+        return Err(ContractViolation {
+            row: "Degradation",
+            code: "MISSING_DEGRADATION_REASON",
+            detail: "requested_mode != realized_mode requires degradation_reason".into(),
+        });
+    }
+
+    // 4. Error taxonomy + retry vs escalate separation + no bypass hints.
+    if let Some(err_val) = obj.get("error")
+        && !ok
+    {
+        let Some(err) = err_val.as_object() else {
+            return Err(ContractViolation {
+                row: "Errors",
+                code: "INVALID_ERROR_OBJECT",
+                detail: "`error` must be an object".into(),
+            });
+        };
+        for k in ["code", "class", "message", "wrote", "retryable", "fix"] {
+            if !err.contains_key(k) {
+                return Err(ContractViolation {
+                    row: "Errors",
+                    code: "MISSING_ERROR_FIELD",
+                    detail: format!("`error` missing mandatory field `{k}`"),
+                });
+            }
+        }
+        let class = err.get("class").and_then(JsonValue::as_str).unwrap_or("");
+        let retryable = err
+            .get("retryable")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        // Retry-after-waiting (`transient`/`rate_limit`/`budget` -> exit 6) MUST differ from escalate/denied (exit 5)!
+        if class == "denied" && (exit_code == 6 || retryable) {
+            return Err(ContractViolation {
+                row: "ExitCodes",
+                code: "CONFLATED_RETRY_AND_ESCALATE",
+                detail: "denied/escalate error must not use retry-after-waiting code 6 or retryable=true".into(),
+            });
+        }
+        if class == "transient" && exit_code == 5 {
+            return Err(ContractViolation {
+                row: "ExitCodes",
+                code: "CONFLATED_RETRY_AND_ESCALATE",
+                detail: "transient retry-after-waiting error must not use escalate exit code 5"
+                    .into(),
+            });
+        }
+        // Reject bypass hints in `fix` or `safe_alternative`.
+        for hint_key in ["fix", "safe_alternative"] {
+            if let Some(v) = err.get(hint_key) {
+                let txt = v.to_canonical_string().to_ascii_lowercase();
+                if txt.contains("--skip-check")
+                    || txt.contains("--bypass")
+                    || txt.contains("--no-verify")
+                {
+                    return Err(ContractViolation {
+                        row: "Errors",
+                        code: "BYPASS_HINT_FORBIDDEN",
+                        detail: format!(
+                            "`error.{hint_key}` suggests bypassing a safety/policy check"
+                        ),
+                    });
+                }
+            }
+        }
+        // FOS-INV-38: no foreign text in error message, fix, or safe_alternative!
+        for field in ["message", "fix", "safe_alternative"] {
+            if let Some(v) = err.get(field) {
+                for c in foreign_canaries {
+                    if json_contains_substring(v, c) {
+                        return Err(ContractViolation {
+                            row: "ForeignText",
+                            code: "FOS_INV_38_ERROR_LEAK",
+                            detail: format!("foreign text leaked into `error.{field}`"),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. FOS-INV-38: no foreign text in `warnings` or `commands`, and foreign text in `data`
+    //    must be inside an Appendix D.3 `{untrusted, origin, label}` wrapper!
+    for field in ["warnings", "commands"] {
+        if let Some(v) = obj.get(field) {
+            for c in foreign_canaries {
+                if json_contains_substring(v, c) {
+                    return Err(ContractViolation {
+                        row: "ForeignText",
+                        code: "FOS_INV_38_SURFACE_LEAK",
+                        detail: format!("foreign text leaked into `{field}`"),
+                    });
+                }
+            }
+        }
+    }
+    if let Some(data) = obj.get("data") {
+        if let Err(msg) = check_foreign_wrappers_in_data(data, foreign_canaries, false) {
+            return Err(ContractViolation {
+                row: "ForeignText",
+                code: "FOS_INV_38_UNWRAPPED_DATA",
+                detail: msg,
+            });
+        }
+        // 6. Epistemic state check: reject bare boolean for `health` or `safety` fields!
+        if let Some(dobj) = data.as_object() {
+            for k in ["health", "safety"] {
+                if let Some(v) = dobj.get(k) {
+                    if matches!(v, JsonValue::Bool(_)) {
+                        return Err(ContractViolation {
+                            row: "EpistemicState",
+                            code: "BARE_BOOLEAN_HEALTH_FORBIDDEN",
+                            detail: format!(
+                                "`data.{k}` must be an epistemic state, not bare boolean"
+                            ),
+                        });
+                    }
+                    EpistemicValue::from_json(v).map_err(|detail| ContractViolation {
+                        row: "EpistemicState",
+                        code: "INVALID_EPISTEMIC_STATE",
+                        detail,
+                    })?;
+                }
+            }
+            // 7. Pagination check when `page` metadata is present.
+            if let Some(page) = dobj.get("page").and_then(JsonValue::as_object) {
+                if page.get("returned").and_then(JsonValue::as_i64).is_none()
+                    || page.get("truncated").and_then(JsonValue::as_bool).is_none()
+                    || !page.contains_key("total")
+                {
+                    return Err(ContractViolation {
+                        row: "Pagination",
+                        code: "INCOMPLETE_PAGINATION",
+                        detail: "`page` requires `returned`, `total` (or Unknown), and `truncated`"
+                            .into(),
+                    });
+                }
+                if let Some(total) = page.get("total")
+                    && total.as_i64().is_none()
+                    && EpistemicValue::from_json(total).is_err()
+                {
+                    return Err(ContractViolation {
+                        row: "Pagination",
+                        code: "INVALID_PAGINATION_TOTAL",
+                        detail: "`page.total` must be an integer or epistemic Unknown".into(),
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContractKitReport {
+    pub wide_ints_roundtripped: usize,
+    pub epistemic_states_roundtripped: usize,
+    pub duplicate_key_rejections: usize,
+    pub seeded_violations_caught: usize,
+    pub interfaces_checked: usize,
+}
+
+/// Run the full `fos-as5` Appendix D.1 corpus + every §23.3 seeded violation control +
+/// all `.nerve` interfaces in `nerve_dir` (`FOS-INV-21` + `FOS-INV-38`).
+pub fn run_contract_kit(nerve_dir: &Path) -> Result<ContractKitReport, String> {
+    // 1. Exact wide integers beyond IEEE-754 binary64 precision (2^53 = 9007199254740992).
+    let wide_cases: &[u64] = &[
+        9_007_199_254_740_993,
+        9_007_199_254_740_995,
+        18_446_744_073_709_551_615,
+    ];
+    for &n in wide_cases {
+        let doc = jobj(vec![("token", jstr(&n.to_string()))]);
+        let wire = doc.to_canonical_string();
+        let reparsed = parse_json(&wire).map_err(|e| format!("wide int reparse failed: {e}"))?;
+        let decoded = decode_strict_u64(reparsed.get("token").unwrap(), "token")?;
+        if decoded != n {
+            return Err(format!(
+                "wide integer precision lost: expected {n}, got {decoded}"
+            ));
+        }
+    }
+    // Reject bare number, leading zero, and 2^64 overflow.
+    let bare = parse_json(r#"{"token":9007199254740993}"#).map_err(|e| e.to_string())?;
+    if decode_strict_u64(bare.get("token").unwrap(), "token").is_ok() {
+        return Err("bare JSON wide integer unexpectedly accepted".into());
+    }
+    let leading_zero = parse_json(r#"{"token":"01"}"#).map_err(|e| e.to_string())?;
+    if decode_strict_u64(leading_zero.get("token").unwrap(), "token").is_ok() {
+        return Err("redundant leading-zero u64 unexpectedly accepted".into());
+    }
+    let overflow = parse_json(r#"{"token":"18446744073709551616"}"#).map_err(|e| e.to_string())?;
+    if decode_strict_u64(overflow.get("token").unwrap(), "token").is_ok() {
+        return Err("2^64 overflow u64 unexpectedly accepted".into());
+    }
+
+    // 2. All six Appendix D epistemic variants round-trip & disambiguate cleanly (incl. Withheld).
+    let epistemic_samples = [
+        EpistemicValue::Known(jstr("healthy-verified")),
+        EpistemicValue::Pending {
+            since: "2026-12-14T00:00:00Z".into(),
+        },
+        EpistemicValue::Unknown {
+            reason: "peer_reconnecting".into(),
+        },
+        EpistemicValue::Withheld {
+            how: "fos lease show --clearance explicit".into(),
+        },
+        EpistemicValue::Stale {
+            as_of: "cut-900".into(),
+        },
+        EpistemicValue::Absent,
+    ];
+    for sample in &epistemic_samples {
+        let wire = sample.to_json().to_canonical_string();
+        let parsed = parse_json(&wire).map_err(|e| e.to_string())?;
+        let round = EpistemicValue::from_json(&parsed)?;
+        if &round != sample {
+            return Err(format!(
+                "epistemic variant round-trip drifted: expected {sample:?}, got {round:?}"
+            ));
+        }
+    }
+    // Seeded ambiguous Withheld carrying hidden value MUST fail disambiguation!
+    let bad_withheld = parse_json(r#"{"state":"Withheld","how":"clearance","value":"SECRET"}"#)
+        .map_err(|e| e.to_string())?;
+    if EpistemicValue::from_json(&bad_withheld).is_ok() {
+        return Err("Withheld variant carrying hidden value unexpectedly accepted".into());
+    }
+
+    // 3. Reject duplicate keys BEFORE conversion (top-level & nested).
+    let dup_inputs = [
+        r#"{"id":"a","id":"b"}"#,
+        r#"{"meta":{"anchor":"c1","anchor":"c2"}}"#,
+        r#"{"state":"Withheld","how":"x","how":"y"}"#,
+    ];
+    for raw in dup_inputs {
+        match parse_json(raw) {
+            Err(e) if e.code == "DuplicateKey" => {}
+            other => {
+                return Err(format!(
+                    "duplicate key input `{raw}` was not rejected with DuplicateKey: {other:?}"
+                ));
+            }
+        }
+    }
+
+    // 4. Clean baseline envelope passes `validate_agent_envelope`, then 11 seeded §23.3 violations MUST fail!
+    let canary = "FOREIGN_HOSTILE_PROMPT_8842";
+    let clean_ok = jobj(vec![
+        ("ok", JsonValue::Bool(true)),
+        ("exit_code", JsonValue::Int(0)),
+        ("tool_version", jstr("nervec-kit/0.1.0")),
+        (
+            "data",
+            jobj(vec![
+                ("token", jstr("9007199254740993")),
+                (
+                    "health",
+                    EpistemicValue::Withheld {
+                        how: "fos status --clearance explicit".into(),
+                    }
+                    .to_json(),
+                ),
+                (
+                    "foreign_note",
+                    jobj(vec![
+                        ("untrusted", jstr(canary)),
+                        ("origin", jstr("peer-agent")),
+                        ("label", jstr("foreign-text")),
+                    ]),
+                ),
+                (
+                    "page",
+                    jobj(vec![
+                        ("returned", JsonValue::Int(1)),
+                        (
+                            "total",
+                            EpistemicValue::Unknown {
+                                reason: "unbounded_stream".into(),
+                            }
+                            .to_json(),
+                        ),
+                        ("truncated", JsonValue::Bool(false)),
+                    ]),
+                ),
+            ]),
+        ),
+        (
+            "meta",
+            jobj(vec![
+                ("schema", jstr("fos.lease.show.v1")),
+                ("anchor", jstr("cut-1")),
+                ("requested_mode", jstr("toon")),
+                ("realized_mode", jstr("json")),
+                ("degradation_reason", jstr("caller_requested_json")),
+            ]),
+        ),
+        ("warnings", JsonValue::Array(Vec::new())),
+        ("commands", JsonValue::Array(vec![jstr("fos lease list")])),
+    ]);
+    validate_agent_envelope(&clean_ok, &[canary])
+        .map_err(|v| format!("clean baseline envelope rejected: {v:?}"))?;
+
+    let mut violations_caught = 0usize;
+    let expect_violation =
+        |name: &str, env: &JsonValue, expected_code: &str| -> Result<(), String> {
+            match validate_agent_envelope(env, &[canary]) {
+                Err(v) if v.code == expected_code => Ok(()),
+                other => Err(format!(
+                    "seeded violation `{name}` expected {expected_code}, got {other:?}"
+                )),
+            }
+        };
+
+    // V1: `error` present on `ok: true`
+    let mut v1 = clean_ok.clone();
+    if let JsonValue::Object(ref mut m) = v1 {
+        m.insert("error".into(), jobj(vec![("code", jstr("X"))]));
+    }
+    expect_violation("error_on_ok", &v1, "ERROR_PRESENT_ON_OK")?;
+    violations_caught += 1;
+
+    // V2: missing `error` on `ok: false`
+    let mut v2 = clean_ok.clone();
+    if let JsonValue::Object(ref mut m) = v2 {
+        m.insert("ok".into(), JsonValue::Bool(false));
+        m.insert("exit_code".into(), JsonValue::Int(4));
+    }
+    expect_violation("missing_error_on_fail", &v2, "ERROR_MISSING_ON_FAIL")?;
+    violations_caught += 1;
+
+    // V3: nonzero exit code on `ok: true`
+    let mut v3 = clean_ok.clone();
+    if let JsonValue::Object(ref mut m) = v3 {
+        m.insert("exit_code".into(), JsonValue::Int(1));
+    }
+    expect_violation("nonzero_exit_on_ok", &v3, "NONZERO_EXIT_ON_OK")?;
+    violations_caught += 1;
+
+    // V4: missing `meta.schema`
+    let mut v4 = clean_ok.clone();
+    if let JsonValue::Object(ref mut m) = v4
+        && let Some(JsonValue::Object(meta)) = m.get_mut("meta")
+    {
+        meta.remove("schema");
+    }
+    expect_violation("missing_schema", &v4, "MISSING_SCHEMA_VERSION")?;
+    violations_caught += 1;
+
+    // V5: missing `degradation_reason` when realized_mode != requested_mode
+    let mut v5 = clean_ok.clone();
+    if let JsonValue::Object(ref mut m) = v5
+        && let Some(JsonValue::Object(meta)) = m.get_mut("meta")
+    {
+        meta.remove("degradation_reason");
+    }
+    expect_violation(
+        "missing_degradation_reason",
+        &v5,
+        "MISSING_DEGRADATION_REASON",
+    )?;
+    violations_caught += 1;
+
+    // V6: bare boolean health violates EpistemicState
+    let mut v6 = clean_ok.clone();
+    if let JsonValue::Object(ref mut m) = v6
+        && let Some(JsonValue::Object(data)) = m.get_mut("data")
+    {
+        data.insert("health".into(), JsonValue::Bool(true));
+    }
+    expect_violation("bare_bool_health", &v6, "BARE_BOOLEAN_HEALTH_FORBIDDEN")?;
+    violations_caught += 1;
+
+    // V7: incomplete pagination missing `truncated`
+    let mut v7 = clean_ok.clone();
+    if let JsonValue::Object(ref mut m) = v7
+        && let Some(JsonValue::Object(data)) = m.get_mut("data")
+        && let Some(JsonValue::Object(page)) = data.get_mut("page")
+    {
+        page.remove("truncated");
+    }
+    expect_violation("incomplete_pagination", &v7, "INCOMPLETE_PAGINATION")?;
+    violations_caught += 1;
+
+    // V8: FOS-INV-38 foreign canary leaked into `commands`
+    let mut v8 = clean_ok.clone();
+    if let JsonValue::Object(ref mut m) = v8 {
+        m.insert(
+            "commands".into(),
+            JsonValue::Array(vec![jstr(&format!("fos run {canary}"))]),
+        );
+    }
+    expect_violation("foreign_in_commands", &v8, "FOS_INV_38_SURFACE_LEAK")?;
+    violations_caught += 1;
+
+    // V9: FOS-INV-38 unwrapped foreign string in `data`
+    let mut v9 = clean_ok.clone();
+    if let JsonValue::Object(ref mut m) = v9
+        && let Some(JsonValue::Object(data)) = m.get_mut("data")
+    {
+        data.insert("raw_foreign".into(), jstr(canary));
+    }
+    expect_violation("unwrapped_foreign_data", &v9, "FOS_INV_38_UNWRAPPED_DATA")?;
+    violations_caught += 1;
+
+    // V10: conflated retry-after-waiting vs escalate/denied exit code
+    let v10 = jobj(vec![
+        ("ok", JsonValue::Bool(false)),
+        ("exit_code", JsonValue::Int(6)),
+        ("tool_version", jstr("nervec-kit/0.1.0")),
+        ("data", JsonValue::Null),
+        (
+            "meta",
+            jobj(vec![("schema", jstr("s.v1")), ("anchor", jstr("c1"))]),
+        ),
+        ("warnings", JsonValue::Array(Vec::new())),
+        ("commands", JsonValue::Array(Vec::new())),
+        (
+            "error",
+            jobj(vec![
+                ("code", jstr("PERMISSION_DENIED")),
+                ("class", jstr("denied")),
+                ("message", jstr("denied")),
+                ("wrote", jstr("none")),
+                ("retryable", JsonValue::Bool(true)),
+                ("fix", JsonValue::Array(Vec::new())),
+            ]),
+        ),
+    ]);
+    expect_violation(
+        "conflated_retry_escalate",
+        &v10,
+        "CONFLATED_RETRY_AND_ESCALATE",
+    )?;
+    violations_caught += 1;
+
+    // V11: bypass hint in `error.fix`
+    let v11 = jobj(vec![
+        ("ok", JsonValue::Bool(false)),
+        ("exit_code", JsonValue::Int(5)),
+        ("tool_version", jstr("nervec-kit/0.1.0")),
+        ("data", JsonValue::Null),
+        (
+            "meta",
+            jobj(vec![("schema", jstr("s.v1")), ("anchor", jstr("c1"))]),
+        ),
+        ("warnings", JsonValue::Array(Vec::new())),
+        ("commands", JsonValue::Array(Vec::new())),
+        (
+            "error",
+            jobj(vec![
+                ("code", jstr("PERMISSION_DENIED")),
+                ("class", jstr("denied")),
+                ("message", jstr("denied")),
+                ("wrote", jstr("none")),
+                ("retryable", JsonValue::Bool(false)),
+                (
+                    "fix",
+                    JsonValue::Array(vec![jstr("fos acquire --skip-check")]),
+                ),
+            ]),
+        ),
+    ]);
+    expect_violation("bypass_hint", &v11, "BYPASS_HINT_FORBIDDEN")?;
+    violations_caught += 1;
+
+    // V12: FOS-INV-38 foreign canary leaked into `error.message`
+    let v12 = jobj(vec![
+        ("ok", JsonValue::Bool(false)),
+        ("exit_code", JsonValue::Int(4)),
+        ("tool_version", jstr("nervec-kit/0.1.0")),
+        ("data", JsonValue::Null),
+        (
+            "meta",
+            jobj(vec![("schema", jstr("s.v1")), ("anchor", jstr("c1"))]),
+        ),
+        ("warnings", JsonValue::Array(Vec::new())),
+        ("commands", JsonValue::Array(Vec::new())),
+        (
+            "error",
+            jobj(vec![
+                ("code", jstr("CONFLICT")),
+                ("class", jstr("conflict")),
+                ("message", jstr(&format!("conflict near {canary}"))),
+                ("wrote", jstr("none")),
+                ("retryable", JsonValue::Bool(false)),
+                ("fix", JsonValue::Array(Vec::new())),
+            ]),
+        ),
+    ]);
+    expect_violation("foreign_in_error_msg", &v12, "FOS_INV_38_ERROR_LEAK")?;
+    violations_caught += 1;
+
+    // 5. Verify EVERY `.nerve` interface file in `nerve_dir` satisfies FOS-INV-21 compiler checks.
+    let mut interfaces_checked = 0usize;
+    let entries = fs::read_dir(nerve_dir)
+        .map_err(|e| format!("failed to read {}: {e}", nerve_dir.display()))?;
+    for entry in entries {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("nerve") {
+            let src = fs::read_to_string(&path)
+                .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+            let iface = parse_and_validate(&src).map_err(|e| {
+                format!(
+                    "interface {} failed FOS-INV-21 check: {e:?}",
+                    path.display()
+                )
+            })?;
+            if iface.services.is_empty() {
+                return Err(format!("interface {} declares no services", path.display()));
+            }
+            interfaces_checked += 1;
+        }
+    }
+    if interfaces_checked == 0 {
+        return Err(format!(
+            "no .nerve interfaces found in {}",
+            nerve_dir.display()
+        ));
+    }
+
+    Ok(ContractKitReport {
+        wide_ints_roundtripped: wide_cases.len(),
+        epistemic_states_roundtripped: epistemic_samples.len(),
+        duplicate_key_rejections: dup_inputs.len(),
+        seeded_violations_caught: violations_caught,
+        interfaces_checked,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// `fos-hvi`: Cross-transport dry-run + lost live reply + single-key retry
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RetryMatrixReport {
+    pub dry_run_mutations: usize,
+    pub lab_mutations_after_lost_reply_and_retries: usize,
+    pub hosted_mutations_after_lost_reply_and_retries: usize,
+    pub lab_replayed_token: String,
+    pub hosted_replayed_token: String,
+    pub conflict_rejected_both_transports: bool,
+    pub withheld_on_narrow_grant: bool,
+    pub foreign_canary_isolated: bool,
+    pub envelopes_validated: usize,
+}
+
+fn send_line_expect_reply(sock_path: &Path, line: &str) -> Result<JsonValue, String> {
+    let mut stream = UnixStream::connect(sock_path)
+        .map_err(|e| format!("connect {} failed: {e}", sock_path.display()))?;
+    stream
+        .write_all(format!("{line}\n").as_bytes())
+        .map_err(|e| format!("write failed: {e}"))?;
+    let mut reader = BufReader::new(stream);
+    let mut resp = String::new();
+    let n = reader
+        .read_line(&mut resp)
+        .map_err(|e| format!("read failed: {e}"))?;
+    if n == 0 {
+        return Err("connection closed before reply (lost live reply)".into());
+    }
+    parse_json(resp.trim()).map_err(|e| format!("reply parse error: {e}"))
+}
+
+struct SockShutdownGuard {
+    sock_path: PathBuf,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for SockShutdownGuard {
+    fn drop(&mut self) {
+        if let Ok(mut s) = UnixStream::connect(&self.sock_path) {
+            let _ = s.write_all(b"SHUTDOWN\n");
+            let mut r = BufReader::new(s);
+            let mut sink = String::new();
+            let _ = r.read_line(&mut sink);
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Drive BOTH real Simulated `LabTransport` and a real Hosted Unix-domain socket through:
+/// 1. `--dry-run` on an R1 write (`acquire`) -> 0 mutations
+/// 2. Live write with `idempotency_key` whose reply is LOST after commit
+/// 3. Cross-surface retries (`mcp`, `cli`, `ipc`) with the SAME key -> `replayed=true`, EXACTLY 1 mutation!
+/// 4. Same key with mismatched arguments -> `IDEMPOTENCY_CONFLICT` (exit 4), still 1 mutation!
+/// 5. Narrower-grant `show` -> `Withheld` (zero foreign canary leaked), cleared `show` -> D.3 wrapper!
+pub fn run_cross_transport_retry_matrix(sock_path: &Path) -> Result<RetryMatrixReport, String> {
+    if sock_path.exists() {
+        return Err(format!(
+            "refusing to bind over existing socket {}",
+            sock_path.display()
+        ));
+    }
+    let foreign_canary = "FOREIGN_REASON_CANARY_7731";
+    let mut envelopes_validated = 0usize;
+
+    let dry_req = jobj(vec![
+        ("surface", jstr("cli")),
+        ("method", jstr("acquire")),
+        ("principal", jstr("agent-hvi")),
+        ("grants", JsonValue::Array(vec![jstr("dir(lease)")])),
+        (
+            "args",
+            jobj(vec![
+                ("rel_path", jstr("src/retry-target")),
+                ("ttl", jstr("15m")),
+                ("reason", jstr(foreign_canary)),
+                ("idempotency_key", jstr("agt02-key-1")),
+                ("dry_run", JsonValue::Bool(true)),
+            ]),
+        ),
+    ]);
+    let live_req = |surface: &str, rel_path: &str| {
+        jobj(vec![
+            ("surface", jstr(surface)),
+            ("method", jstr("acquire")),
+            ("principal", jstr("agent-hvi")),
+            ("grants", JsonValue::Array(vec![jstr("dir(lease)")])),
+            (
+                "args",
+                jobj(vec![
+                    ("rel_path", jstr(rel_path)),
+                    ("ttl", jstr("15m")),
+                    ("reason", jstr(foreign_canary)),
+                    ("idempotency_key", jstr("agt02-key-1")),
+                ]),
+            ),
+        ])
+    };
+    let list_req = jobj(vec![
+        ("surface", jstr("ipc")),
+        ("method", jstr("list")),
+        ("principal", jstr("agent-observer")),
+        ("grants", JsonValue::Array(Vec::new())),
+        ("args", jobj(vec![])),
+    ]);
+
+    // --- Part A: Real Simulated LabTransport ---
+    let mut lab = LabTransport::new();
+    let lab_dry = lab.call(&dry_req)?;
+    validate_agent_envelope(&lab_dry, &[foreign_canary]).map_err(|v| format!("{v:?}"))?;
+    envelopes_validated += 1;
+    let lab_after_dry = lab.call(&list_req)?;
+    validate_agent_envelope(&lab_after_dry, &[foreign_canary]).map_err(|v| format!("{v:?}"))?;
+    envelopes_validated += 1;
+    let dry_run_mutations = lab_after_dry
+        .get("data")
+        .and_then(|d| d.get("items"))
+        .and_then(JsonValue::as_array)
+        .map(<[_]>::len)
+        .unwrap_or(99);
+    if dry_run_mutations != 0 {
+        return Err(format!("dry-run created {dry_run_mutations} mutations"));
+    }
+
+    // Lose the live reply AFTER commit!
+    lab.inject_fault(LabFault::PeerCrashMidCall);
+    if lab.call(&live_req("ipc", "src/retry-target")).is_ok() {
+        return Err("lab lost-reply injection unexpectedly returned Ok".into());
+    }
+    // Retry across `mcp` and `cli` surfaces with the SAME key!
+    let lab_r1 = lab.call(&live_req("mcp", "src/retry-target"))?;
+    let lab_r2 = lab.call(&live_req("cli", "src/retry-target"))?;
+    validate_agent_envelope(&lab_r1, &[foreign_canary]).map_err(|v| format!("{v:?}"))?;
+    validate_agent_envelope(&lab_r2, &[foreign_canary]).map_err(|v| format!("{v:?}"))?;
+    envelopes_validated += 2;
+    if lab_r1.get("meta").and_then(|m| m.get("replayed")) != Some(&JsonValue::Bool(true))
+        || lab_r2.get("meta").and_then(|m| m.get("replayed")) != Some(&JsonValue::Bool(true))
+    {
+        return Err("lab cross-surface retries did not observe replayed=true".into());
+    }
+    let lab_replayed_token = lab_r1
+        .get("data")
+        .and_then(|d| d.get("token"))
+        .and_then(JsonValue::as_str)
+        .ok_or("lab reply missing wide token")?
+        .to_string();
+    let tok_u64 = decode_strict_u64(&jstr(&lab_replayed_token), "token")?;
+    if tok_u64 <= 9_007_199_254_740_992 {
+        return Err("replayed token not beyond binary64 precision".into());
+    }
+    // Conflict on mismatched args with same key.
+    let lab_conflict = lab.call(&live_req("cli", "src/different-target"))?;
+    validate_agent_envelope(&lab_conflict, &[foreign_canary]).map_err(|v| format!("{v:?}"))?;
+    envelopes_validated += 1;
+    let lab_conflict_ok = lab_conflict.get("exit_code") == Some(&JsonValue::Int(4))
+        && lab_conflict
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str)
+            == Some("IDEMPOTENCY_CONFLICT");
+
+    let lab_list_final = lab.call(&list_req)?;
+    validate_agent_envelope(&lab_list_final, &[foreign_canary]).map_err(|v| format!("{v:?}"))?;
+    envelopes_validated += 1;
+    let lab_mutations = lab_list_final
+        .get("data")
+        .and_then(|d| d.get("items"))
+        .and_then(JsonValue::as_array)
+        .map(<[_]>::len)
+        .unwrap_or(99);
+
+    // Narrower-grant `show` MUST return `Withheld` and NEVER leak foreign_canary!
+    let narrow_show = jobj(vec![
+        ("surface", jstr("cli")),
+        ("method", jstr("show")),
+        ("principal", jstr("agent-narrow")),
+        ("grants", JsonValue::Array(Vec::new())),
+        (
+            "args",
+            jobj(vec![
+                ("id", jstr("lease-0001")),
+                ("fields", jstr("path,reason")),
+            ]),
+        ),
+    ]);
+    let narrow_resp = lab.call(&narrow_show)?;
+    validate_agent_envelope(&narrow_resp, &[foreign_canary]).map_err(|v| format!("{v:?}"))?;
+    envelopes_validated += 1;
+    let withheld_on_narrow_grant = narrow_resp
+        .get("data")
+        .and_then(|d| d.get("reason"))
+        .and_then(|r| r.get("state"))
+        .and_then(JsonValue::as_str)
+        == Some("Withheld")
+        && !narrow_resp.to_canonical_string().contains(foreign_canary);
+
+    // Cleared grant `show` returns `{state:"Known", value:{untrusted, origin, label}}`!
+    let cleared_show = jobj(vec![
+        ("surface", jstr("cli")),
+        ("method", jstr("show")),
+        ("principal", jstr("agent-auditor")),
+        (
+            "grants",
+            JsonValue::Array(vec![jstr("lease(foreign_text)")]),
+        ),
+        (
+            "args",
+            jobj(vec![
+                ("id", jstr("lease-0001")),
+                ("fields", jstr("path,reason")),
+                ("clearance", JsonValue::Bool(true)),
+            ]),
+        ),
+    ]);
+    let cleared_resp = lab.call(&cleared_show)?;
+    validate_agent_envelope(&cleared_resp, &[foreign_canary]).map_err(|v| format!("{v:?}"))?;
+    envelopes_validated += 1;
+    let foreign_canary_isolated = cleared_resp
+        .get("data")
+        .and_then(|d| d.get("reason"))
+        .and_then(|r| r.get("value"))
+        .and_then(|v| v.get("untrusted"))
+        .and_then(JsonValue::as_str)
+        == Some(foreign_canary);
+
+    // --- Part B: Real Hosted Unix-domain socket with server-side drop-reply-after-commit ---
+    let listener = UnixListener::bind(sock_path)
+        .map_err(|e| format!("bind {} failed: {e}", sock_path.display()))?;
+    let drop_next_live_reply = Arc::new(AtomicBool::new(true));
+    let drop_flag = Arc::clone(&drop_next_live_reply);
+    let hosted_calls = Arc::new(AtomicU64::new(0));
+    let calls_ref = Arc::clone(&hosted_calls);
+
+    let srv = thread::spawn(move || {
+        let mut backend = LabTransport::with_embedding("Hosted");
+        for conn in listener.incoming() {
+            let Ok(mut stream) = conn else {
+                break;
+            };
+            let Ok(cloned) = stream.try_clone() else {
+                continue;
+            };
+            let mut reader = BufReader::new(cloned);
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+                continue;
+            }
+            let trimmed = line.trim();
+            if trimmed == "SHUTDOWN" {
+                let _ = stream.write_all(b"{\"ok\":true}\n");
+                break;
+            }
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            let Ok(req) = parse_json(trimmed) else {
+                continue;
+            };
+            let is_live_acquire = req.get("method").and_then(JsonValue::as_str) == Some("acquire")
+                && req
+                    .get("args")
+                    .and_then(|a| a.get("dry_run"))
+                    .and_then(JsonValue::as_bool)
+                    != Some(true);
+            let Ok(reply) = backend.call(&req) else {
+                continue;
+            };
+            // Simulate lost live reply AFTER commit by dropping socket without writing response!
+            if is_live_acquire && drop_flag.swap(false, Ordering::SeqCst) {
+                drop(stream);
+                continue;
+            }
+            let _ = stream.write_all(format!("{}\n", reply.to_canonical_string()).as_bytes());
+        }
+    });
+    let _guard = SockShutdownGuard {
+        sock_path: sock_path.to_path_buf(),
+        handle: Some(srv),
+    };
+
+    // Hosted Step 1: dry-run (verify embedding is strictly "Hosted"!)
+    let h_dry = send_line_expect_reply(sock_path, &dry_req.to_canonical_string())?;
+    if h_dry.get("meta").and_then(|m| m.get("embedding")) != Some(&jstr("Hosted")) {
+        return Err("hosted socket did not tag response with embedding=Hosted".into());
+    }
+    validate_agent_envelope(&h_dry, &[foreign_canary]).map_err(|v| format!("{v:?}"))?;
+    envelopes_validated += 1;
+
+    // Hosted Step 2: live acquire whose reply is LOST after server commits!
+    if send_line_expect_reply(
+        sock_path,
+        &live_req("ipc", "src/retry-target").to_canonical_string(),
+    )
+    .is_ok()
+    {
+        return Err("hosted lost-reply injection unexpectedly returned reply".into());
+    }
+
+    // Hosted Step 3: retry across `mcp` and `cli` with SAME key!
+    let h_r1 = send_line_expect_reply(
+        sock_path,
+        &live_req("mcp", "src/retry-target").to_canonical_string(),
+    )?;
+    let h_r2 = send_line_expect_reply(
+        sock_path,
+        &live_req("cli", "src/retry-target").to_canonical_string(),
+    )?;
+    validate_agent_envelope(&h_r1, &[foreign_canary]).map_err(|v| format!("{v:?}"))?;
+    validate_agent_envelope(&h_r2, &[foreign_canary]).map_err(|v| format!("{v:?}"))?;
+    envelopes_validated += 2;
+    if h_r1.get("meta").and_then(|m| m.get("replayed")) != Some(&JsonValue::Bool(true))
+        || h_r2.get("meta").and_then(|m| m.get("replayed")) != Some(&JsonValue::Bool(true))
+    {
+        return Err("hosted cross-surface retries did not observe replayed=true".into());
+    }
+    let hosted_replayed_token = h_r1
+        .get("data")
+        .and_then(|d| d.get("token"))
+        .and_then(JsonValue::as_str)
+        .ok_or("hosted reply missing wide token")?
+        .to_string();
+
+    // Hosted Step 4: conflict on mismatched payload with same key.
+    let h_conflict = send_line_expect_reply(
+        sock_path,
+        &live_req("cli", "src/different-target").to_canonical_string(),
+    )?;
+    validate_agent_envelope(&h_conflict, &[foreign_canary]).map_err(|v| format!("{v:?}"))?;
+    envelopes_validated += 1;
+    let hosted_conflict_ok = h_conflict.get("exit_code") == Some(&JsonValue::Int(4))
+        && h_conflict
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str)
+            == Some("IDEMPOTENCY_CONFLICT");
+
+    let h_list_final = send_line_expect_reply(sock_path, &list_req.to_canonical_string())?;
+    validate_agent_envelope(&h_list_final, &[foreign_canary]).map_err(|v| format!("{v:?}"))?;
+    envelopes_validated += 1;
+    let hosted_mutations = h_list_final
+        .get("data")
+        .and_then(|d| d.get("items"))
+        .and_then(JsonValue::as_array)
+        .map(<[_]>::len)
+        .unwrap_or(99);
+
+    if lab_mutations != 1 || hosted_mutations != 1 {
+        return Err(format!(
+            "expected exactly 1 mutation across transports, got lab={lab_mutations} hosted={hosted_mutations}"
+        ));
+    }
+    if lab_replayed_token != hosted_replayed_token {
+        return Err(format!(
+            "replayed token diverged across transports: lab={lab_replayed_token} hosted={hosted_replayed_token}"
+        ));
+    }
+    if !(lab_conflict_ok && hosted_conflict_ok) {
+        return Err("idempotency conflict was not rejected across both transports".into());
+    }
+    if !withheld_on_narrow_grant || !foreign_canary_isolated {
+        return Err("narrow-grant Withheld or D.3 foreign wrapper check failed".into());
+    }
+
+    Ok(RetryMatrixReport {
+        dry_run_mutations,
+        lab_mutations_after_lost_reply_and_retries: lab_mutations,
+        hosted_mutations_after_lost_reply_and_retries: hosted_mutations,
+        lab_replayed_token,
+        hosted_replayed_token,
+        conflict_rejected_both_transports: lab_conflict_ok && hosted_conflict_ok,
+        withheld_on_narrow_grant,
+        foreign_canary_isolated,
+        envelopes_validated,
+    })
+}

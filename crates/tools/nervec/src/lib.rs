@@ -5,6 +5,7 @@
 pub mod ast;
 pub mod check;
 pub mod codegen;
+pub mod contract_kit;
 pub mod hosted;
 pub mod json;
 pub mod parser;

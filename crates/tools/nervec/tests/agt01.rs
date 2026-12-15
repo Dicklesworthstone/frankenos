@@ -427,6 +427,58 @@ fn fos_jdt_hosted_sample_agrees_across_ipc_mcp_cli() {
             && g1_stdout.contains("\"foreign\": []"),
         "AGT.01 G1 summary mismatch:\n{g1_stdout}"
     );
+
+    // `AGT.02` G1 (`fos-as5`, `fos-hvi`, `fos-wc5`, `fos-mpfwh`):
+    // 1. Contract kit (`fos-as5`): wide ints > 2^53, 6 epistemic states incl. Withheld,
+    //    duplicate keys before conversion, 12 seeded §23.3 violations, all tree `.nerve` files.
+    let kit = nervec::contract_kit::run_contract_kit(&root.join("nerve"))
+        .expect("AGT.02 contract kit must pass");
+    assert_eq!(kit.wide_ints_roundtripped, 3);
+    assert_eq!(kit.epistemic_states_roundtripped, 6);
+    assert_eq!(kit.duplicate_key_rejections, 3);
+    assert_eq!(kit.seeded_violations_caught, 12);
+    assert!(kit.interfaces_checked >= 1);
+
+    // 2. Cross-transport dry-run + lost live reply + single-key retry (`fos-hvi`).
+    let retry_sock = std::path::PathBuf::from(format!(
+        "/tmp/fos-agt02-u-{}-{}.sock",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let rm = nervec::contract_kit::run_cross_transport_retry_matrix(&retry_sock)
+        .expect("AGT.02 cross-transport retry matrix must pass");
+    assert_eq!(rm.dry_run_mutations, 0);
+    assert_eq!(rm.lab_mutations_after_lost_reply_and_retries, 1);
+    assert_eq!(rm.hosted_mutations_after_lost_reply_and_retries, 1);
+    assert_eq!(rm.lab_replayed_token, "9007199254740993");
+    assert_eq!(rm.hosted_replayed_token, "9007199254740993");
+    assert!(rm.conflict_rejected_both_transports);
+    assert!(rm.withheld_on_narrow_grant);
+    assert!(rm.foreign_canary_isolated);
+
+    // 3. Integrated `fos-wc5` E2E harness (`scripts/test_agt02_e2e.py`, 12/12 cases).
+    let agt02_out = std::process::Command::new("python3")
+        .args(["-IB", "scripts/test_agt02_e2e.py", "--bin"])
+        .arg(env!("CARGO_BIN_EXE_nervec"))
+        .current_dir(&root)
+        .output()
+        .expect("run scripts/test_agt02_e2e.py");
+    let a2_stdout = String::from_utf8_lossy(&agt02_out.stdout);
+    let a2_stderr = String::from_utf8_lossy(&agt02_out.stderr);
+    assert!(
+        agt02_out.status.success(),
+        "scripts/test_agt02_e2e.py failed ({:?}):\nstdout:\n{a2_stdout}\nstderr:\n{a2_stderr}",
+        agt02_out.status.code()
+    );
+    assert!(
+        a2_stdout.contains("\"cases_total\": 12")
+            && a2_stdout.contains("\"cases_passed\": 12")
+            && a2_stdout.contains("\"cases_failed\": 0"),
+        "AGT.02 G1 summary mismatch:\n{a2_stdout}"
+    );
 }
 
 /// One method of the hand-worked `fos.lease@1` transcript (fos-ixi).

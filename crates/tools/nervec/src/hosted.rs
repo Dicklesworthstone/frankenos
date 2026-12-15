@@ -1730,8 +1730,12 @@ impl Default for LabTransport {
 
 impl LabTransport {
     pub fn new() -> Self {
+        Self::with_embedding("Simulated")
+    }
+
+    pub fn with_embedding(embedding: &'static str) -> Self {
         Self {
-            state: LeaseState::new_for("Simulated"),
+            state: LeaseState::new_for(embedding),
             delivered_bytes: AtomicU64::new(0),
             opaque_delivered_bytes: AtomicU64::new(0),
             next_fault: LabFault::None,
