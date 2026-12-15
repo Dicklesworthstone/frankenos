@@ -19,6 +19,7 @@ mod uefi_entry {
 
     use crate::cfg::{BootCfg, MAX_CFG_BYTES, parse_pe_exec_range, read_bounded};
     use fos_boot::boot_info::{ARCHIVE_BYTES, MAX_PROBE_BYTES, STAGE_SIGNATURE_BYTES, Staging};
+    use fos_frame_mm::LoaderScratch;
 
     type EfiHandle = *mut c_void;
     type EfiStatus = usize;
@@ -374,10 +375,37 @@ mod uefi_entry {
         result
     }
 
+    /// The result cannot borrow the scratch page. Erase every byte even on a
+    /// partial firmware read or a malformed input, before returning the result.
+    #[allow(unsafe_code)]
+    fn with_scratch<T>(
+        scratch: &mut LoaderScratch,
+        read: impl FnOnce(&mut [u8; fos_frame_mm::PAGE as usize]) -> Result<T, &'static str>,
+    ) -> Result<T, &'static str> {
+        let result = read(&mut scratch.0);
+        // SAFETY: Firmware has completed synchronous reads. The page belongs
+        // exclusively to the BSP and the callback retained no references.
+        unsafe {
+            for byte in &mut scratch.0 {
+                core::ptr::write_volatile(byte, 0);
+            }
+            compiler_fence(Ordering::SeqCst);
+            if scratch
+                .0
+                .iter()
+                .any(|byte| core::ptr::read_volatile(byte) != 0)
+            {
+                return Err("reason=loader_scratch");
+            }
+        }
+        result
+    }
+
     /// Only the verified data buffers need to survive firmware exit.
     fn read_probe<'a>(
         device: EfiHandle,
         bs: &EfiBootServices,
+        scratch: &mut LoaderScratch,
         wire: &'a mut [u8],
         kernel: &'a mut [u8],
         bootfs: &'a mut [u8],
@@ -387,18 +415,20 @@ mod uefi_entry {
                 .map_err(|()| "reason=probe_read_failed")?
                 .ok_or("reason=missing_probe_file")
         };
-        let mut signed = [0; STAGE_SIGNATURE_BYTES + 1];
         let n = read(&b"\\EFI\\FOS\\BOOTINFO.BIN\0".map(u16::from), wire)?;
         let k = read(&b"\\EFI\\FOS\\KERNEL.ELF\0".map(u16::from), kernel)?;
         let b = read(&b"\\EFI\\FOS\\BOOTFS.BIN\0".map(u16::from), bootfs)?;
-        let s = read(&b"\\EFI\\FOS\\BOOT.SIG\0".map(u16::from), &mut signed)?;
-        Staging::verify(
-            &wire[..n],
-            cfg!(target_arch = "aarch64"),
-            &kernel[..k],
-            &bootfs[..b],
-            &signed[..s],
-        )
+        with_scratch(scratch, move |page| {
+            let signed = &mut page[..=STAGE_SIGNATURE_BYTES];
+            let s = read(&b"\\EFI\\FOS\\BOOT.SIG\0".map(u16::from), signed)?;
+            Staging::verify(
+                &wire[..n],
+                cfg!(target_arch = "aarch64"),
+                &kernel[..k],
+                &bootfs[..b],
+                &signed[..s],
+            )
+        })
     }
 
     #[allow(unsafe_code)]
@@ -648,37 +678,28 @@ mod uefi_entry {
 
         // 2. Parse optional `\EFI\FOS\BOOT.CFG` (fail closed on malformed config!).
         // One byte beyond the admitted size detects a truncated valid prefix.
-        let mut raw_cfg = [0u8; MAX_CFG_BYTES + 1];
-        let cfg_len = try_read_esp_file(device_handle, bs, BOOT_CFG_PATH_UTF16, &mut raw_cfg);
-        let boot_cfg = match cfg_len {
-            Err(()) => {
-                emit_early_loader_marker(
-                    BootCfg::default_for_arch(is_aarch64).attempt(),
-                    false,
-                    "reason=boot_cfg_read_failed",
-                );
-                (rs.reset_system)(EFI_RESET_SHUTDOWN, 1, 0, core::ptr::null());
-            }
-            Ok(Some(len)) if len > MAX_CFG_BYTES => {
-                emit_early_loader_marker(
-                    BootCfg::default_for_arch(is_aarch64).attempt(),
-                    false,
-                    "reason=oversize_boot_cfg",
-                );
-                (rs.reset_system)(EFI_RESET_SHUTDOWN, 1, 0, core::ptr::null());
-            }
-            Ok(Some(len)) => match BootCfg::parse(&raw_cfg[..len], is_aarch64) {
-                Ok(c) => c,
-                Err(_) => {
-                    emit_early_loader_marker(
-                        BootCfg::default_for_arch(is_aarch64).attempt(),
-                        false,
-                        "reason=invalid_boot_cfg",
-                    );
-                    (rs.reset_system)(EFI_RESET_SHUTDOWN, 1, 0, core::ptr::null());
+        let mut scratch = LoaderScratch([0; fos_frame_mm::PAGE as usize]);
+        let config = with_scratch(&mut scratch, |page| {
+            let raw = &mut page[..=MAX_CFG_BYTES];
+            match try_read_esp_file(device_handle, bs, BOOT_CFG_PATH_UTF16, raw) {
+                Err(()) => Err("reason=boot_cfg_read_failed"),
+                Ok(Some(len)) if len > MAX_CFG_BYTES => Err("reason=oversize_boot_cfg"),
+                Ok(Some(len)) => {
+                    BootCfg::parse(&raw[..len], is_aarch64).map_err(|_| "reason=invalid_boot_cfg")
                 }
-            },
-            Ok(None) => BootCfg::default_for_arch(is_aarch64),
+                Ok(None) => Ok(BootCfg::default_for_arch(is_aarch64)),
+            }
+        });
+        let boot_cfg = match config {
+            Ok(config) => config,
+            Err(reason) => {
+                emit_early_loader_marker(
+                    BootCfg::default_for_arch(is_aarch64).attempt(),
+                    false,
+                    reason,
+                );
+                (rs.reset_system)(EFI_RESET_SHUTDOWN, 1, 0, core::ptr::null());
+            }
         };
 
         if boot_cfg.check_granule(is_aarch64).is_err() {
@@ -690,8 +711,15 @@ mod uefi_entry {
         let mut bootfs = [0; ARCHIVE_BYTES + 1];
         let mut staged = [0; fos_frame_mm::PAGE as usize];
         let (boot, seal) = if boot_cfg.probe_boot_info {
-            match read_probe(device_handle, bs, &mut wire, &mut kernel, &mut bootfs)
-                .and_then(|input| input.prepare(&mut staged))
+            match read_probe(
+                device_handle,
+                bs,
+                &mut scratch,
+                &mut wire,
+                &mut kernel,
+                &mut bootfs,
+            )
+            .and_then(|input| input.prepare(&mut staged))
             {
                 Ok((input, seal)) => (Some(input), Some(seal)),
                 Err(reason) => {
@@ -814,17 +842,6 @@ mod uefi_entry {
             (rs.reset_system)(EFI_RESET_SHUTDOWN, 0, 0, core::ptr::null());
         }
 
-        // 3. Simulate §6.4 protected loader transfer page and scrub it before entering Frame!
-        let mut transfer_secret = [0x5Cu8; 32];
-        // SAFETY: Volatile zeroization ensures compiler never elides loader secret erasure (§6.4).
-        unsafe {
-            for b in transfer_secret.iter_mut() {
-                core::ptr::write_volatile(b, 0);
-            }
-        }
-        compiler_fence(Ordering::SeqCst);
-        let transfer_wiped = transfer_secret.iter().all(|&b| b == 0);
-
         // 4. The final EFI snapshot owns the allocator input. The opt-in
         // signature probe can never grant ownership over physical memory.
         let mut frames = match exit_to_frames(image_handle, bs, rs, loaded_image) {
@@ -869,7 +886,7 @@ mod uefi_entry {
                     acpi_rsdp: core::num::NonZeroU64::new(acpi_rsdp),
                     text_start,
                     text_end,
-                    transfer_secret_zeroized: transfer_wiped,
+                    loader_scratch: &scratch,
                     disable_hw_rng: boot_cfg.disable_hw_rng,
                 },
                 super::heap_range(),
@@ -891,7 +908,7 @@ mod uefi_entry {
                     dtb,
                     text_start,
                     text_end,
-                    transfer_secret_zeroized: transfer_wiped,
+                    loader_scratch: &scratch,
                     disable_hw_rng: boot_cfg.disable_hw_rng,
                 },
                 super::heap_range(),

@@ -24,6 +24,7 @@ pub struct UserTrap {
     pub syndrome: u64,
     pub far: u64,
     pub value: u64,
+    pub mask: u64,
 }
 
 impl UserImage {
@@ -70,7 +71,7 @@ impl UserImage {
         {
             return false;
         }
-        step.accepts_operands(top, trap.sp, trap.value)
+        step.accepts_operands(top, trap.sp, trap.value, trap.mask)
     }
 }
 

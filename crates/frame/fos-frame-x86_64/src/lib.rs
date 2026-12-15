@@ -36,8 +36,8 @@ pub struct HandoffConfig<'a> {
     /// Page-aligned executable `.text` range `[text_start, text_end)` from the PE/COFF image.
     pub text_start: u64,
     pub text_end: u64,
-    /// Result of the G0 test buffer wipe. No real transfer page is admitted yet.
-    pub transfer_secret_zeroized: bool,
+    /// The loader's retired input page, checked against the final free pool.
+    pub loader_scratch: &'a fos_frame_mm::LoaderScratch,
     /// Optional test knob allowing `fos-boot` to verify entropy refusal even on CPUs with RDRAND.
     pub disable_hw_rng: bool,
 }

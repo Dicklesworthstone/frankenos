@@ -36,6 +36,6 @@ pub struct HandoffConfig<'a> {
     /// Page-aligned executable `.text` range `[text_start, text_end)` from the PE/COFF image.
     pub text_start: u64,
     pub text_end: u64,
-    pub transfer_secret_zeroized: bool,
+    pub loader_scratch: &'a fos_frame_mm::LoaderScratch,
     pub disable_hw_rng: bool,
 }

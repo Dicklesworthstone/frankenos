@@ -96,6 +96,7 @@ static USER_TRAP: BootCell<UserTrap> = BootCell::new(UserTrap {
     syndrome: 0,
     far: 0,
     value: 0,
+    mask: 0,
 });
 /// The kernel continuation of the one ring-3 entry in flight, or zero.
 static KERNEL_RSP: AtomicU64 = AtomicU64::new(0);
@@ -168,6 +169,7 @@ fn retire_user(f: &mut PfFrame, vector: u8, far: u64) -> bool {
             syndrome: user::fault_syndrome(vector, f.err_code as u32),
             far,
             value: f.rax,
+            mask: 0,
         };
     }
     f.rip = fos_x86_user_resume as *const () as usize as u64;
@@ -352,8 +354,8 @@ mod asm_stubs {
 // caller's stack. KERNEL_RSP and TSS.RSP0 name it while ring 3 runs, so SYSCALL
 // and a ring-3 #PF both resume exactly there. Each privilege-lowering transfer
 // installs constant selectors and RFLAGS, a RIP and RSP that `UserImage::plan`
-// checked, and zeroed GPRs other than RAX. SYSCALL arrives with IF, TF, DF and
-// AC clear (FMASK) and moves to the kernel stack before any access through RSP.
+// checked, RAX and only the required SYSRET operands. SYSCALL masks IF, TF, DF and
+// AC via FMASK and moves to the kernel stack before any access through RSP.
 // No NMI or SWAPGS window exists yet (fos-n1sn). The program and gateway pages
 // are separately aligned, padded with INT3 and hold no privileged code or data.
 #[allow(unsafe_code)]
@@ -363,7 +365,8 @@ mod user_stubs {
     use core::arch::global_asm;
     use core::mem::offset_of;
     use fos_frame_api::trap::{
-        BAD_HANDLE_RESULT, HANDLE_CLOSE_OFFSET, THREAD_EXIT_OFFSET, THREAD_YIELD_OFFSET,
+        BAD_HANDLE_RESULT, HANDLE_CLOSE_OFFSET, HANDLE_DUPLICATE_OFFSET, MAILBOX_READ_MASK,
+        THREAD_EXIT_OFFSET, THREAD_YIELD_OFFSET,
     };
 
     global_asm!(
@@ -406,6 +409,7 @@ mod user_stubs {
         "mov [rip + {trap} + {t_pc}], rcx",
         "mov [rip + {trap} + {t_status}], r11",
         "mov [rip + {trap} + {t_value}], rax",
+        "mov [rip + {trap} + {t_mask}], rdx",
         "mov qword ptr [rip + {trap} + {t_far}], 0",
         "movabs rax, {syscall}",
         "mov [rip + {trap} + {t_syndrome}], rax",
@@ -438,11 +442,26 @@ mod user_stubs {
         "cmp qword ptr [rsp], 42",
         "jne 3f",
         "mov rax, [rsp + 8]",
-        "jmp fos_x86_user_close",
+        "mov edx, {read_mask}",
+        "jmp fos_x86_user_duplicate",
+        "fos_x86_duplicate_continuation:",
+        "test rdx, rdx",
+        "jnz 3f",
+        "sub rsp, 32",
+        "mov qword ptr [rsp], 41",
+        "jmp fos_x86_user_close", // RAX is still the kernel's returned handle
         "fos_x86_close_continuation:",
         "test rax, rax",
         "jnz 4f",
-        "cmp qword ptr [rsp], 42", // success is legal on the first close only
+        "cmp qword ptr [rsp], 41",
+        "jne 8f",
+        "add rsp, 32",
+        "cmp qword ptr [rsp], 42",
+        "jne 3f",
+        "mov rax, [rsp + 8]",
+        "jmp fos_x86_user_close",
+        "8:",
+        "cmp qword ptr [rsp], 42", // success on the stale retry is fatal
         "jne 3f",
         "mov rax, [rsp + 8]",
         "sub rsp, 16",
@@ -481,6 +500,10 @@ mod user_stubs {
         "syscall",
         "jmp fos_x86_close_continuation",
         ".balign 16, 0xcc",
+        "fos_x86_user_duplicate:",
+        "syscall",
+        "jmp fos_x86_duplicate_continuation",
+        ".balign 16, 0xcc",
         ".fill {exit_gap}, 1, 0xcc",
         "fos_x86_user_exit:",
         "syscall", // thread_exit, native ABI v0 call 9
@@ -501,13 +524,15 @@ mod user_stubs {
         t_syndrome = const offset_of!(UserTrap, syndrome),
         t_far = const offset_of!(UserTrap, far),
         t_value = const offset_of!(UserTrap, value),
+        t_mask = const offset_of!(UserTrap, mask),
         udata = const user::USER_DATA,
         ucode = const user::USER_CODE,
         rflags = const user::USER_RFLAGS,
         syscall = const user::SYSCALL_SYNDROME,
         bad_handle = const BAD_HANDLE_RESULT,
         close_offset = const HANDLE_CLOSE_OFFSET,
-        exit_gap = const THREAD_EXIT_OFFSET - HANDLE_CLOSE_OFFSET - 16,
+        read_mask = const MAILBOX_READ_MASK,
+        exit_gap = const THREAD_EXIT_OFFSET - HANDLE_DUPLICATE_OFFSET - 16,
         // The exit stub is SYSCALL then UD2: four bytes.
         yield_gap = const THREAD_YIELD_OFFSET - THREAD_EXIT_OFFSET - 4,
     );
@@ -1164,15 +1189,18 @@ pub fn early_bringup(cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEntry<'
     let sources = seed.provenance().source_count();
     seed.zeroize();
 
+    if !cfg.loader_scratch.retired(cfg.frames) {
+        emit_marker("handoff", cfg.attempt, "reason=loader_scratch", false);
+        poweroff_qemu();
+    }
     let mut handoff_details = MarkerBuf::new();
     let _ = write!(
         handoff_details,
-        "granule=4096 nx=1 smep=1 smap=1 x2apic=1 tsc_deadline={} invtsc={} entropy_sources={} acpi={} transfer_wiped={}",
+        "granule=4096 nx=1 smep=1 smap=1 x2apic=1 tsc_deadline={} invtsc={} entropy_sources={} acpi={} transfer_wiped=1",
         u8::from(features.tsc_deadline),
         u8::from(features.invtsc),
         sources,
         u8::from(cfg.acpi_rsdp.is_some()),
-        u8::from(cfg.transfer_secret_zeroized),
     );
     emit_marker("handoff", cfg.attempt, handoff_details.as_str(), true);
 
@@ -1421,7 +1449,9 @@ fn enter_user(step: UserStep, boot_file: bool) -> Result<UserStop, &'static str>
         UserStep::Isolation => "reason=ring3_isolation",
         UserStep::BootFile => "reason=ring3_file",
         UserStep::Start { .. } => "reason=ring3_yield",
-        UserStep::AfterYield { .. } => "reason=ring3_close",
+        UserStep::AfterYield { .. } => "reason=ring3_duplicate",
+        UserStep::AfterDuplicate { .. } => "reason=ring3_close_copy",
+        UserStep::AfterDuplicateClose { .. } => "reason=ring3_close",
         UserStep::AfterClose { .. } => "reason=ring3_retry",
         UserStep::AfterBadHandle => "reason=ring3_exit",
     })

@@ -11,6 +11,16 @@ pub const HEAP_BYTES: usize = HEAP_PAGES * PAGE as usize;
 pub const WINDOW: u64 = 512 << 20;
 const WORDS: usize = (WINDOW / PAGE / 64) as usize;
 
+/// Short-lived EFI input storage. It carries no journal authority.
+#[repr(C, align(4096))]
+pub struct LoaderScratch(pub [u8; PAGE as usize]);
+
+impl LoaderScratch {
+    pub fn retired(&self, frames: &BootFrames) -> bool {
+        frames.excludes_boot_page(self.0.as_ptr() as u64) && self.0.iter().all(|&byte| byte == 0)
+    }
+}
+
 /// Loader-owned input. Frame never maps any address supplied in the wire data.
 #[derive(Clone, Copy)]
 pub struct BootInput<'a> {
@@ -100,11 +110,16 @@ impl BootPages {
         Ok(())
     }
 
+    /// The verified length comes from the loader, never from the resident page.
+    pub fn info_wire(&self, len: usize) -> Option<&[u8]> {
+        let (wire, padding) = self.info.split_at_checked(len)?;
+        padding.iter().all(|&byte| byte == 0).then_some(wire)
+    }
+
     pub fn matches(&self, input: Option<BootInput<'_>>) -> bool {
         let wire = input.map_or(&[][..], |b| b.wire);
         input.is_none_or(BootInput::valid_length)
-            && self.info.starts_with(wire)
-            && self.info[wire.len()..].iter().all(|&b| b == 0)
+            && self.info_wire(wire.len()) == Some(wire)
             && match input {
                 Some(b) => self.kernel == *b.kernel && self.archive == *b.archive,
                 None => self.kernel.iter().chain(&self.archive).all(|&b| b == 0),
@@ -426,6 +441,18 @@ mod tests {
 
     #[test]
     fn holes_exhaustion_and_reuse() {
+        let mut scratch = LoaderScratch([0; PAGE as usize]);
+        let addr = scratch.0.as_ptr() as u64;
+        let reserved =
+            BootFrames::from_ranges(addr, core::iter::once(addr + PAGE..addr + 2 * PAGE)).unwrap();
+        let free = BootFrames::from_ranges(addr, core::iter::once(addr..addr + PAGE)).unwrap();
+        assert!(scratch.retired(&reserved));
+        assert!(!scratch.retired(&free));
+        for at in [0, 31, 32, 512, PAGE as usize - 1] {
+            scratch.0[at] = 1;
+            assert!(!scratch.retired(&reserved));
+            scratch.0[at] = 0;
+        }
         let mut pool =
             BootFrames::from_ranges(PAGE, [PAGE..3 * PAGE, WINDOW..WINDOW + PAGE]).unwrap();
         assert!(pool.excludes_boot_span(3 * PAGE, BootPages::BYTES));

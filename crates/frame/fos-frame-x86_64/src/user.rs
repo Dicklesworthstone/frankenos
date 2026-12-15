@@ -5,14 +5,14 @@
 //! drives both guests through one `UserEntry`. The linked image is fixed: a
 //! program page and a sealed gateway page (both RX), a zeroed stack page and a
 //! read-only control page (both NX). There is no external program input and no
-//! user-controlled return address. The first two entries are kernel-built
-//! contexts and take `IRETQ`. Only the sealed continuation after the yield call
-//! returns by `SYSRET`. `X86UserContext::validate` chooses the transfer on the
+//! user-controlled return address. The fault probes and program launch take
+//! `IRETQ`. Only the sealed continuations after yield, duplicate and close
+//! use `SYSRET`. `X86UserContext::validate` chooses the transfer on the
 //! trusted kernel stack before either instruction runs.
 
 use fos_frame_api::trap::{
-    AddrWidth, BAD_HANDLE_RESULT, HANDLE_CLOSE_OFFSET, THREAD_YIELD_OFFSET, UserReturnPlan,
-    X86UserContext,
+    AddrWidth, BAD_HANDLE_RESULT, HANDLE_CLOSE_OFFSET, HANDLE_DUPLICATE_OFFSET,
+    THREAD_YIELD_OFFSET, UserReturnPlan, X86UserContext,
 };
 pub use fos_frame_api::trap::{UserEntry, UserStep, UserStop};
 
@@ -83,10 +83,11 @@ pub struct UserTrap {
     pub syndrome: u64,
     pub far: u64,
     pub value: u64,
+    pub mask: u64,
 }
 
 /// One validated entry: the privilege-lowering instruction, user RIP, user
-/// RSP and initial RAX. Every other GPR is zero.
+/// RSP and initial RAX. SYSRET also leaves its checked RIP and flags in RCX and R11.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EntryPlan {
     pub transfer: UserReturnPlan,
@@ -154,6 +155,18 @@ impl UserImage {
             UserStep::AfterYield { .. } => (
                 self.gateway + THREAD_YIELD_OFFSET + SYSCALL_LEN,
                 top - 16,
+                0,
+                UserReturnPlan::Sysret,
+            ),
+            UserStep::AfterDuplicate { handle } => (
+                self.gateway + HANDLE_DUPLICATE_OFFSET + SYSCALL_LEN,
+                top - 16,
+                handle,
+                UserReturnPlan::Sysret,
+            ),
+            UserStep::AfterDuplicateClose { .. } => (
+                self.gateway + HANDLE_CLOSE_OFFSET + SYSCALL_LEN,
+                top - 48,
                 0,
                 UserReturnPlan::Sysret,
             ),
@@ -226,7 +239,7 @@ impl UserImage {
         {
             return false;
         }
-        step.accepts_operands(top, trap.sp, trap.value)
+        step.accepts_operands(top, trap.sp, trap.value, trap.mask)
     }
 
     /// What Nucleus sees of an accepted trap: the active root, the sealed
@@ -241,6 +254,7 @@ impl UserImage {
             gateway: self.gateway,
             instruction,
             handle: step.handle_operand(trap.value),
+            mask: trap.mask,
         })
     }
 }

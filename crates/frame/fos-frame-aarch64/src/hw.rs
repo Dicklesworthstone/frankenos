@@ -806,16 +806,15 @@ pub fn early_bringup(cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEntry<'
     let sources = seed.provenance().source_count();
     seed.zeroize();
 
+    if !cfg.loader_scratch.retired(cfg.frames) {
+        emit_marker("handoff", cfg.attempt, "reason=loader_scratch", false);
+        psci_system_off();
+    }
     let mut handoff_details = MarkerBuf::new();
     let _ = write!(
         handoff_details,
-        "el={} granule={} desc={} pan=1 lse=1 gic={} entropy_sources={} transfer_wiped={}",
-        features.current_el,
-        cfg.requested_granule,
-        desc_label,
-        resources.gic_version,
-        sources,
-        u8::from(cfg.transfer_secret_zeroized),
+        "el={} granule={} desc={} pan=1 lse=1 gic={} entropy_sources={} transfer_wiped=1",
+        features.current_el, cfg.requested_granule, desc_label, resources.gic_version, sources,
     );
     emit_marker("handoff", cfg.attempt, handoff_details.as_str(), true);
 
@@ -1092,6 +1091,16 @@ fn enter_user(
                 top - 16,
                 0,
             ),
+            UserStep::AfterDuplicate { handle } => (
+                image.gateway + fos_frame_api::trap::HANDLE_DUPLICATE_OFFSET + 4,
+                top - 16,
+                handle,
+            ),
+            UserStep::AfterDuplicateClose { .. } => (
+                image.gateway + fos_frame_api::trap::HANDLE_CLOSE_OFFSET + 4,
+                top - 48,
+                0,
+            ),
             UserStep::AfterClose { .. } => (
                 image.gateway + fos_frame_api::trap::HANDLE_CLOSE_OFFSET + 4,
                 top - 16,
@@ -1117,6 +1126,7 @@ fn enter_user(
             pc,
             sp,
             value,
+            mask: 0,
             far: 0,
             syndrome: 0,
             status: 0,
@@ -1125,6 +1135,7 @@ fn enter_user(
             "bl fos_el0_enter",
             inout("x0") trap.value, inout("x1") trap.pc, inout("x2") trap.sp,
             out("x3") trap.status, out("x4") trap.syndrome, out("x5") trap.far,
+            out("x8") trap.mask,
             clobber_abi("C"),
         );
     }
@@ -1133,7 +1144,9 @@ fn enter_user(
             UserStep::Isolation => "reason=el0_isolation",
             UserStep::BootFile => "reason=el0_file",
             UserStep::Start { .. } => "reason=el0_yield",
-            UserStep::AfterYield { .. } => "reason=el0_close",
+            UserStep::AfterYield { .. } => "reason=el0_duplicate",
+            UserStep::AfterDuplicate { .. } => "reason=el0_close_copy",
+            UserStep::AfterDuplicateClose { .. } => "reason=el0_close",
             UserStep::AfterClose { .. } => "reason=el0_retry",
             UserStep::AfterBadHandle => "reason=el0_exit",
         });
@@ -1142,6 +1155,11 @@ fn enter_user(
         root: active,
         gateway: image.gateway,
         handle: step.handle_operand(trap.value),
+        mask: if matches!(step, UserStep::Isolation | UserStep::BootFile) {
+            0
+        } else {
+            trap.mask
+        },
         instruction: if matches!(step, UserStep::Isolation | UserStep::BootFile) {
             trap.pc
         } else {
@@ -1182,6 +1200,7 @@ mod user_stubs {
         ".endr",
         "eret",
         "fos_el0_sync:",
+        "mov x8, x1", // preserve the rights operand before reading ELR
         "mrs x1, elr_el1",
         "mrs x2, sp_el0",
         "mrs x3, spsr_el1",
@@ -1213,20 +1232,36 @@ mod user_stubs {
         "mov x1, x0", // initial mailbox handle
         "mov x0, #42",
         "stp x0, x1, [sp, #-16]!",
+        "mov x1, xzr",
         "b fos_el0_yield",
         "fos_el0_continuation:",
         "cbnz x0, 2f",
         "ldp x1, x0, [sp]",
         "cmp x1, #42",
         "b.ne 2f",
-        "b fos_el0_close",
+        "mov x1, #{read_mask}",
+        "b fos_el0_duplicate",
+        "fos_el0_duplicate_continuation:",
+        "cbnz x1, 2f",
+        "mov x2, #41",
+        "str x2, [sp, #-32]!",
+        "b fos_el0_close", // X0 is still the kernel's returned handle
         "fos_el0_close_continuation:",
         "cbnz x0, 4f",
-        "ldp x1, x0, [sp]",
-        "cmp x1, #42", // success is legal on the first close only
+        "ldr x2, [sp]",
+        "cmp x2, #41",
+        "b.ne 8f",
+        "add sp, sp, #32",
+        "ldp x2, x0, [sp]",
+        "cmp x2, #42",
         "b.ne 2f",
-        "mov x1, #43",
-        "str x1, [sp, #-16]!",
+        "b fos_el0_close",
+        "8:",
+        "ldp x2, x0, [sp]",
+        "cmp x2, #42", // success on the stale retry is fatal
+        "b.ne 2f",
+        "mov x2, #43",
+        "str x2, [sp, #-16]!",
         "b fos_el0_close",
         "4:",
         "mov x1, #16",
@@ -1238,6 +1273,7 @@ mod user_stubs {
         "b.ne 2f",
         "add sp, sp, #32",
         "mov x0, xzr",
+        "mov x1, xzr",
         "b fos_el0_exit",
         "2:",
         "brk #2",
@@ -1267,6 +1303,10 @@ mod user_stubs {
         "fos_el0_close:",
         "svc #0",
         "b fos_el0_close_continuation",
+        ".space {duplicate_gap}, 0",
+        "fos_el0_duplicate:",
+        "svc #0",
+        "b fos_el0_duplicate_continuation",
         ".space {exit_gap}, 0",
         "fos_el0_exit:",
         "svc #0", // thread_exit
@@ -1277,7 +1317,9 @@ mod user_stubs {
         "b fos_el0_continuation",
         ".balign 4096, 0",
         close_offset = const fos_frame_api::trap::HANDLE_CLOSE_OFFSET,
-        exit_gap = const fos_frame_api::trap::THREAD_EXIT_OFFSET - fos_frame_api::trap::HANDLE_CLOSE_OFFSET - 8,
+        read_mask = const fos_frame_api::trap::MAILBOX_READ_MASK,
+        duplicate_gap = const fos_frame_api::trap::HANDLE_DUPLICATE_OFFSET - fos_frame_api::trap::HANDLE_CLOSE_OFFSET - 8,
+        exit_gap = const fos_frame_api::trap::THREAD_EXIT_OFFSET - fos_frame_api::trap::HANDLE_DUPLICATE_OFFSET - 8,
         padding = const fos_frame_api::trap::THREAD_YIELD_OFFSET - fos_frame_api::trap::THREAD_EXIT_OFFSET - 8,
     );
 }

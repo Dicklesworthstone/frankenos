@@ -124,6 +124,7 @@ impl Inbound {
 
     fn reset(&mut self, buffer: impl FnMut(Data)) {
         self.rx.drain(buffer);
+        self.stopped = None;
     }
 }
 

@@ -400,7 +400,7 @@ fn fos_721_idt_descriptors_fixup_lookup_and_markers() {
     let details = concat!(
         "granule=4096 status=brought_up frames=100000 restored=100000 passes=2 ",
         "elf=1 bootfs=1 file=1 root=1 workers=2 turns=4 resumes=2 idle=1 ",
-        "user=1 isolated=1 calls=4 closed=1 stale=1 returned=1 exited=1 retired=1 ",
+        "user=1 isolated=1 calls=6 dup=1 closed=2 stale=1 returned=1 exited=1 retired=1 ",
         "heap=64 slab=1 reclaimed=64 ticks=4 guards=2"
     );
     assert!(is_valid_attempt(&attempt));
@@ -579,6 +579,11 @@ fn fos_10ij_x86_entry_plans_validate_before_privilege_transition() {
     let launch = UserStep::Start { handle };
     assert_eq!(image.plan(UserStep::Start { handle: 0 }), None);
     assert_eq!(image.plan(UserStep::AfterYield { handle: 0 }), None);
+    assert_eq!(image.plan(UserStep::AfterDuplicate { handle: 0 }), None);
+    assert_eq!(
+        image.plan(UserStep::AfterDuplicateClose { handle: 0 }),
+        None
+    );
     assert_eq!(image.plan(UserStep::AfterClose { handle: 0 }), None);
     let bare = UserImage {
         boot_file: false,
@@ -645,7 +650,18 @@ fn fos_10ij_x86_entry_plans_validate_before_privilege_transition() {
             value: 0
         })
     );
+    let copy = 2u64 << 32;
+    assert_eq!(
+        image.plan(UserStep::AfterDuplicate { handle: copy }),
+        Some(EntryPlan {
+            transfer: UserReturnPlan::Sysret,
+            pc: image.gateway + 32 + 2,
+            sp: top - 16,
+            value: copy
+        })
+    );
     for (step, depth, value) in [
+        (UserStep::AfterDuplicateClose { handle }, 48, 0),
         (UserStep::AfterClose { handle }, 16, 0),
         (UserStep::AfterBadHandle, 32, 0x1_0000_0010),
     ] {
@@ -723,6 +739,7 @@ fn fos_10ij_x86_traps_accept_only_the_exact_site_state_and_order() {
         syndrome: user::USER_READ_PROTECTION,
         far: image.info,
         value: image.info,
+        mask: 0,
     };
     let start = UserTrap {
         pc: image.gateway + THREAD_YIELD_OFFSET + 2,
@@ -731,13 +748,26 @@ fn fos_10ij_x86_traps_accept_only_the_exact_site_state_and_order() {
         syndrome: user::SYSCALL_SYNDROME,
         far: 0,
         value: 42,
+        mask: 0,
     };
     let handle = (7 << 32) | 3;
     let launch = UserStep::Start { handle };
+    let duplicate = UserTrap {
+        pc: image.gateway + 32 + 2,
+        value: handle,
+        mask: 1,
+        ..start
+    };
     let close = UserTrap {
         pc: image.gateway + HANDLE_CLOSE_OFFSET + 2,
         value: handle,
         ..start
+    };
+    let copy = 2u64 << 32;
+    let close_copy = UserTrap {
+        value: copy,
+        sp: top - 48,
+        ..close
     };
     let retry = UserTrap {
         sp: top - 32,
@@ -775,13 +805,20 @@ fn fos_10ij_x86_traps_accept_only_the_exact_site_state_and_order() {
     let steps = [
         (UserStep::Isolation, isolation),
         (launch, start),
-        (UserStep::AfterYield { handle }, close),
+        (UserStep::AfterYield { handle }, duplicate),
+        (UserStep::AfterDuplicate { handle: copy }, close_copy),
+        (UserStep::AfterDuplicateClose { handle }, close),
         (UserStep::AfterClose { handle }, retry),
         (UserStep::AfterBadHandle, exit),
         (UserStep::BootFile, store),
     ];
     for (i, &(step, trap)) in steps.iter().enumerate() {
         assert!(image.accepts(step, trap), "{step:?}");
+        if trap.syndrome == user::SYSCALL_SYNDROME {
+            for mask in [trap.mask ^ 1, 3, 5, u64::MAX] {
+                assert!(!image.accepts(step, UserTrap { mask, ..trap }));
+            }
+        }
         // A trap is accepted only for its own step: order cannot be skipped.
         for (j, &(other, _)) in steps.iter().enumerate() {
             assert_eq!(image.accepts(other, trap), i == j, "{step:?} as {other:?}");
@@ -873,6 +910,7 @@ fn fos_10ij_x86_traps_accept_only_the_exact_site_state_and_order() {
         gateway: image.gateway,
         instruction,
         handle,
+        mask: 0,
     };
     assert_eq!(
         image.stop(UserStep::Isolation, isolation, root),
@@ -886,7 +924,18 @@ fn fos_10ij_x86_traps_accept_only_the_exact_site_state_and_order() {
         image.stop(launch, start, root),
         Some(stop(image.gateway + THREAD_YIELD_OFFSET, 0))
     );
-    for (step, observed) in &steps[2..4] {
+    assert_eq!(
+        image.stop(UserStep::AfterYield { handle }, duplicate, root),
+        Some(UserStop {
+            mask: 1,
+            ..stop(image.gateway + 32, handle)
+        })
+    );
+    assert_eq!(
+        image.stop(UserStep::AfterDuplicate { handle: copy }, close_copy, root),
+        Some(stop(image.gateway + 16, copy))
+    );
+    for (step, observed) in &steps[4..6] {
         assert_eq!(
             image.stop(*step, *observed, root),
             Some(stop(image.gateway + 16, handle))

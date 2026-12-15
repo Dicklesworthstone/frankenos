@@ -140,6 +140,8 @@ pub struct Staging<'a> {
 /// Only authenticated commitments cross into Nucleus. In particular this
 /// type cannot be used to read the loader's original, writable buffers.
 pub struct BootSeal {
+    info_len: usize,
+    info_hash: [u8; 32],
     root: [u8; 32],
     archive_hash: [u8; 32],
     staged_hash: [u8; 32],
@@ -148,6 +150,9 @@ pub struct BootSeal {
 impl BootSeal {
     pub(crate) fn verify_pages(&self, pages: &fos_frame_mm::BootPages) -> Check<[u8; 32]> {
         use fos_kernel_crypto::sha256::sha256;
+        if pages.info_wire(self.info_len).map(sha256) != Some(self.info_hash) {
+            return Err("reason=boot_info_digest");
+        }
         if sha256(&pages.kernel) != self.staged_hash {
             return Err("reason=kernel_stage");
         }
@@ -178,6 +183,8 @@ impl<'a> Staging<'a> {
             kernel,
             archive: archive.try_into().map_err(|_| "reason=stage_extent")?,
             seal: BootSeal {
+                info_len: wire.len(),
+                info_hash: field(signed, 16)?,
                 root: field(signed, 112)?,
                 archive_hash: field(signed, 80)?,
                 staged_hash: field(signed, 144)?,
@@ -343,6 +350,21 @@ mod tests {
             };
             assert_eq!(check(&seal, &pages, None), Ok(()));
             assert!(check(&seal, &pages, Some(1)).is_err());
+            // Replacing only the resident metadata must break the seal, even
+            // if the changed byte lies immediately beyond the signed record.
+            for at in [0, wire.len() - 1, wire.len()] {
+                let mut changed = wire.to_vec();
+                changed.push(0);
+                changed[at] ^= 1;
+                let replacement = fos_frame_mm::BootInput {
+                    wire: &changed,
+                    ..input
+                };
+                pages.install(Some(replacement)).unwrap();
+                assert!(pages.matches(Some(replacement)));
+                assert_eq!(check(&seal, &pages, None), Err("reason=boot_info_digest"));
+            }
+            pages.install(Some(input)).unwrap();
             assert!(Staging::verify(wire, !arm, kernel, archive, signed).is_err());
             assert!(Staging::verify(wire, arm, kernel, archive, &signed[..176]).is_err());
             for at in [112, 144, 239] {

@@ -9,7 +9,8 @@ use fos_frame_api::mm::{
     FrameKind, FrameSource, FrameToken, KernelSlabHeap, MmError, SLAB_CLASSES, SlabHandle,
 };
 use fos_frame_api::trap::{
-    BAD_HANDLE_RESULT, HANDLE_CLOSE_ID, HANDLE_CLOSE_OFFSET, THREAD_EXIT_ID, THREAD_EXIT_OFFSET,
+    BAD_HANDLE_RESULT, HANDLE_CLOSE_ID, HANDLE_CLOSE_OFFSET, HANDLE_DUPLICATE_ID,
+    HANDLE_DUPLICATE_OFFSET, MAILBOX_READ_MASK, THREAD_EXIT_ID, THREAD_EXIT_OFFSET,
     THREAD_YIELD_ID, THREAD_YIELD_OFFSET,
 };
 pub use fos_frame_api::trap::{UserEntry, UserStep, UserStop};
@@ -32,7 +33,7 @@ use fos_nucleus_sched::{
 const PAGE: usize = fos_frame_mm::PAGE as usize;
 const _: () = assert!(HEAP_PAGES == u64::BITS as usize);
 
-/// Bind both resident images to the loader's seal before opening a file.
+/// Bind BootInfo and both resident images to the loader's seal before opening a file.
 pub fn mount_handoff(
     seal: &crate::boot_info::BootSeal,
     pages: &fos_frame_mm::BootPages,
@@ -68,6 +69,8 @@ pub fn mount_handoff(
 
 const _: () = {
     assert!(NATIVE_CALL_TABLE[HANDLE_CLOSE_ID as usize].stub_offset == HANDLE_CLOSE_OFFSET);
+    assert!(NATIVE_CALL_TABLE[HANDLE_DUPLICATE_ID as usize].stub_offset == HANDLE_DUPLICATE_OFFSET);
+    assert!(MAILBOX_READ_MASK == Rights::READ.bits());
     assert!(BAD_HANDLE_RESULT == (1 << 32) | AbiErr::BadHandle as u64);
     assert!(NATIVE_CALL_TABLE[THREAD_YIELD_ID as usize].stub_offset == THREAD_YIELD_OFFSET);
     assert!(NATIVE_CALL_TABLE[THREAD_EXIT_ID as usize].stub_offset == THREAD_EXIT_OFFSET);
@@ -80,6 +83,7 @@ const GATEWAY: &str = "reason=user_gateway";
 /// operation, so the page address identifies the mapping for generation 1.
 fn bind_user(stop: UserStop) -> Result<ProcessSpace, &'static str> {
     if stop.handle != 0
+        || stop.mask != 0
         || stop.root == 0
         || !stop.root.is_multiple_of(4096)
         || stop.gateway == 0
@@ -111,17 +115,23 @@ fn dispatch_user(
     if stop.root != space.as_id {
         return Err(GATEWAY);
     }
-    // Check the captured operand independently of Frame. Only the original
-    // slot and generation may enter the close path, even on a stale retry.
+    // Check the captured operands independently of Frame. Neither live
+    // handle may be substituted for the other, even on the stale retry.
     let (number, expected, operand) = match step {
         UserStep::Start { .. } => (THREAD_YIELD_ID, "thread_yield", 0),
-        UserStep::AfterYield { handle } | UserStep::AfterClose { handle } => {
-            (HANDLE_CLOSE_ID, "handle_close", handle)
-        }
+        UserStep::AfterYield { handle } => (HANDLE_DUPLICATE_ID, "handle_duplicate", handle),
+        UserStep::AfterDuplicate { handle }
+        | UserStep::AfterDuplicateClose { handle }
+        | UserStep::AfterClose { handle } => (HANDLE_CLOSE_ID, "handle_close", handle),
         UserStep::AfterBadHandle => (THREAD_EXIT_ID, "thread_exit", 0),
         UserStep::Isolation | UserStep::BootFile => return Err(GATEWAY),
     };
-    if stop.handle != operand {
+    let mask = if number == HANDLE_DUPLICATE_ID {
+        Rights::READ
+    } else {
+        Rights::NONE
+    };
+    if stop.handle != operand || stop.mask != mask.bits() {
         return Err(GATEWAY);
     }
     let request = TrapRequest {
@@ -424,12 +434,14 @@ pub struct UserProgram<'a> {
     pub handoff: Option<(&'a crate::boot_info::BootSeal, &'a BootPages)>,
 }
 
-const USER_CALLS: u64 = 4;
+const USER_CALLS: u64 = 6;
+const USER_ENTRIES: u64 = 2;
+const MAILBOX_RIGHTS: Rights = Rights::READ.union(Rights::DUPLICATE);
 const USER_GRANT: Budget = Budget {
-    // One protected unit for the child and one for the received entry.
-    cpu: USER_CALLS + 2,
-    memory_guarantee: 1,
-    memory_limit: 1,
+    // One protected unit for teardown and one per concurrent entry.
+    cpu: USER_CALLS + 1 + USER_ENTRIES,
+    memory_guarantee: USER_ENTRIES,
+    memory_limit: USER_ENTRIES,
     priority_ceiling: 4,
     ..Budget::cost(0)
 };
@@ -454,7 +466,7 @@ fn grant_mailbox(
             handle: source,
             dst_table: table,
             dst_region: child,
-            mask: Some(Rights::READ),
+            mask: Some(MAILBOX_RIGHTS),
         },
         budget,
     )?;
@@ -462,7 +474,7 @@ fn grant_mailbox(
         .objects
         .authorize(&root.core, table, handle, None, Rights::READ)?;
     if entry.owner != child
-        || entry.rights != Rights::READ
+        || entry.rights != MAILBOX_RIGHTS
         || object.home != ROOT_REGION
         || root.step(RegionOp::Read(source), budget) != Err(RegionError::Stale)
         || root.step(RegionOp::Write(handle, 0), budget) != Err(RegionError::Denied)
@@ -474,6 +486,52 @@ fn grant_mailbox(
     Ok((child, handle))
 }
 
+fn user_handle(value: HandleValue) -> Result<u64, RegionError> {
+    let slot = u32::try_from(value.slot).map_err(|_| RegionError::Denied)?;
+    let generation = u32::try_from(value.generation.0).map_err(|_| RegionError::Denied)?;
+    if generation == 0 {
+        return Err(RegionError::Denied);
+    }
+    Ok((u64::from(generation) << 32) | u64::from(slot))
+}
+
+/// Publish only a read-only entry for the same live mailbox and child.
+fn duplicate_mailbox(
+    root: &mut RegionRuntime,
+    issued: HandleValue,
+    child: RegionId,
+    expected: u64,
+    budget: &mut AllocBudget,
+) -> Result<u64, RegionError> {
+    let RegionReply::Handle(copy) = root.step(RegionOp::Duplicate(issued, Rights::READ), budget)?
+    else {
+        return Err(RegionError::Denied);
+    };
+    let (original, _) =
+        root.objects
+            .authorize(&root.core, root.table_id, issued, None, MAILBOX_RIGHTS)?;
+    let (entry, object) =
+        root.objects
+            .authorize(&root.core, root.table_id, copy, None, Rights::READ)?;
+    if copy.slot == issued.slot
+        || original.owner != child
+        || original.rights != MAILBOX_RIGHTS
+        || entry.owner != child
+        || entry.object_id != original.object_id
+        || entry.object_generation != original.object_generation
+        || object.home != ROOT_REGION
+        || entry.rights != Rights::READ
+        || root.census().live_handles != 2
+        || root.core.account(child)?.memory_local != USER_ENTRIES
+        || root.step(RegionOp::Write(copy, 0), budget) != Err(RegionError::Denied)
+        || root.step(RegionOp::Read(copy), budget) != Ok(RegionReply::Value(expected))
+        || root.verify_invariants().is_err()
+    {
+        return Err(RegionError::Denied);
+    }
+    user_handle(copy)
+}
+
 /// After thread_exit and an idle dispatch, the supervisor closes the scope.
 /// The explicit cancellation belongs to the scope, not the thread's exit code.
 fn retire_user(
@@ -483,7 +541,7 @@ fn retire_user(
 ) -> Result<(), RegionError> {
     let account = root.core.account(child)?;
     if account.cpu_spent != USER_CALLS
-        || account.cpu_free != 1
+        || account.cpu_free != USER_ENTRIES
         || account.cpu_protected != Some(1)
         || account.memory_local != 0
         || root.census().live_handles != 0
@@ -505,7 +563,7 @@ fn retire_user(
         region: child,
         parent: ROOT_REGION,
         returned_cost: 0,
-        returned_cpu: 1,
+        returned_cpu: USER_ENTRIES,
         returned_memory_guarantee: USER_GRANT.memory_guarantee,
         charged_cost_spent: 0,
         charged_cpu_spent: USER_CALLS + 1,
@@ -678,14 +736,7 @@ pub fn run(
     if let Some(UserProgram { enter, .. }) = user {
         let (child, issued) =
             grant_mailbox(&mut root, mailbox, previous, &mut budget).map_err(|_| REGION)?;
-        // This process has one initial slot. Never truncate a generation
-        // or accept a user-supplied index into another process's table.
-        let slot = u32::try_from(issued.slot).map_err(|_| REGION)?;
-        let generation = u32::try_from(issued.generation.0).map_err(|_| REGION)?;
-        if generation == 0 {
-            return Err(REGION);
-        }
-        let handle = (u64::from(generation) << 32) | u64::from(slot);
+        let handle = user_handle(issued).map_err(|_| REGION)?;
         sched
             .spawn_thread(
                 thread(3, child, USER_GRANT.priority_ceiling, USER_CALLS),
@@ -744,11 +795,29 @@ pub fn run(
                     }
                     UserStep::AfterYield { handle }
                 }
-                UserStep::AfterYield { .. } | UserStep::AfterClose { .. } => {
+                UserStep::AfterYield { .. } => UserStep::AfterDuplicate {
+                    handle: duplicate_mailbox(&mut root, issued, child, previous, &mut budget)
+                        .map_err(|_| REGION)?,
+                },
+                UserStep::AfterDuplicate { .. } => {
+                    // dispatch_user bound this exact register to our return value.
+                    let copy = HandleValue::new((stop.handle as u32) as usize, stop.handle >> 32);
+                    if root.step(RegionOp::Release(copy), &mut budget) != Ok(RegionReply::Done)
+                        || root.census().live_handles != 1
+                        || root.step(RegionOp::Read(copy), &mut budget) != Err(RegionError::Stale)
+                        || root.step(RegionOp::Read(issued), &mut budget)
+                            != Ok(RegionReply::Value(previous))
+                        || root.core.account(child).map_err(|_| ACCOUNT)?.memory_local != 1
+                    {
+                        return Err(REGION);
+                    }
+                    UserStep::AfterDuplicateClose { handle }
+                }
+                UserStep::AfterDuplicateClose { .. } | UserStep::AfterClose { .. } => {
                     let before = root.census();
                     let result = root.step(RegionOp::Release(issued), &mut budget);
                     match (step, result) {
-                        (UserStep::AfterYield { .. }, Ok(RegionReply::Done))
+                        (UserStep::AfterDuplicateClose { .. }, Ok(RegionReply::Done))
                             if before.live_handles == 1 && root.census().live_handles == 0 =>
                         {
                             UserStep::AfterClose { handle }
@@ -798,7 +867,7 @@ pub fn run(
     let child_spend = if has_user { USER_CALLS + 1 } else { 0 };
     if parent.phase != RegionPhase::Open
         || parent.cpu_spent != CPU + child_spend
-        || parent.cpu_free != 1 + u64::from(has_user)
+        || parent.cpu_free != 1 + USER_ENTRIES * u64::from(has_user)
         || parent.cpu_protected != Some(2)
         || parent.memory_unassigned != grant.memory_guarantee
         || root.verify_invariants().is_err()
@@ -821,7 +890,7 @@ pub fn run(
     if has_user {
         write!(
             out,
-            " user=1 isolated=1 calls={USER_CALLS} closed=1 stale=1 returned=1 exited=1 retired=1"
+            " user=1 isolated=1 calls={USER_CALLS} dup=1 closed=2 stale=1 returned=1 exited=1 retired=1"
         )
         .map_err(|_| "reason=nucleus_marker")?;
     }

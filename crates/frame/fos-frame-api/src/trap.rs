@@ -279,6 +279,9 @@ pub enum SyscallRoute {
 /// checks their offsets and error code against the Nucleus dispatch table.
 pub const HANDLE_CLOSE_ID: u16 = 1;
 pub const HANDLE_CLOSE_OFFSET: u64 = 16 * HANDLE_CLOSE_ID as u64;
+pub const HANDLE_DUPLICATE_ID: u16 = 2;
+pub const HANDLE_DUPLICATE_OFFSET: u64 = 16 * HANDLE_DUPLICATE_ID as u64;
+pub const MAILBOX_READ_MASK: u64 = 1;
 pub const BAD_HANDLE_RESULT: u64 = (1 << 32) | 16;
 pub const THREAD_EXIT_ID: u16 = 9;
 pub const THREAD_YIELD_ID: u16 = 10;
@@ -295,9 +298,23 @@ pub const FILE_STORE: u64 = 320;
 pub enum UserStep {
     Isolation,
     BootFile,
-    Start { handle: u64 },
-    AfterYield { handle: u64 },
-    AfterClose { handle: u64 },
+    Start {
+        handle: u64,
+    },
+    AfterYield {
+        handle: u64,
+    },
+    /// Return this fresh handle to the program. Its next close must use it.
+    AfterDuplicate {
+        handle: u64,
+    },
+    /// The program resumes with its original grant still on its stack.
+    AfterDuplicateClose {
+        handle: u64,
+    },
+    AfterClose {
+        handle: u64,
+    },
     AfterBadHandle,
 }
 
@@ -308,36 +325,48 @@ pub struct UserStop {
     pub root: u64,
     pub gateway: u64,
     pub instruction: u64,
-    /// Actual register operand at handle_close. Zero for other stops.
+    /// Actual handle operand at duplicate and close. Zero for other stops.
     pub handle: u64,
+    /// Requested rights at duplicate. Reserved zero on every other call.
+    pub mask: u64,
 }
 
 pub type UserEntry<'a> = dyn FnMut(UserStep) -> Result<UserStop, &'static str> + 'a;
 
 impl UserStep {
     /// Reject a missing bootstrap grant before entering user mode, including
-    /// on either resume. Only Nucleus interprets the slot and generation.
+    /// on resume. Only Nucleus interprets the slot and generation.
     pub fn has_valid_grant(self) -> bool {
         match self {
-            Self::Start { handle } | Self::AfterYield { handle } | Self::AfterClose { handle } => {
-                handle != 0
-            }
+            Self::Start { handle }
+            | Self::AfterYield { handle }
+            | Self::AfterDuplicate { handle }
+            | Self::AfterDuplicateClose { handle }
+            | Self::AfterClose { handle } => handle != 0,
             Self::Isolation | Self::BootFile | Self::AfterBadHandle => true,
         }
     }
 
     /// Both architectures use the same stack layout in the linked program.
-    /// A second close uses a deeper frame so the two returns cannot be swapped.
-    pub fn accepts_operands(self, top: u64, sp: u64, value: u64) -> bool {
+    /// The three close traps each have a distinct stack depth.
+    pub fn accepts_operands(self, top: u64, sp: u64, value: u64, mask: u64) -> bool {
         let Some(depth) = top.checked_sub(sp) else {
             return false;
         };
-        if !self.has_valid_grant() {
+        let expected_mask = if matches!(self, Self::AfterYield { .. }) {
+            MAILBOX_READ_MASK
+        } else {
+            0
+        };
+        if !self.has_valid_grant() || mask != expected_mask {
             return false;
         }
         match self {
             Self::Start { .. } => depth == 16 && value == 42,
-            Self::AfterYield { handle } => depth == 16 && value == handle,
+            Self::AfterYield { handle } | Self::AfterDuplicateClose { handle } => {
+                depth == 16 && value == handle
+            }
+            Self::AfterDuplicate { handle } => depth == 48 && value == handle,
             Self::AfterClose { handle } => depth == 32 && value == handle,
             Self::AfterBadHandle => depth == 0 && value == 0,
             Self::Isolation | Self::BootFile => false,
@@ -346,7 +375,10 @@ impl UserStep {
 
     pub fn handle_operand(self, value: u64) -> u64 {
         match self {
-            Self::AfterYield { .. } | Self::AfterClose { .. } => value,
+            Self::AfterYield { .. }
+            | Self::AfterDuplicate { .. }
+            | Self::AfterDuplicateClose { .. }
+            | Self::AfterClose { .. } => value,
             _ => 0,
         }
     }
@@ -368,6 +400,10 @@ impl UserStep {
             stub_id: HANDLE_CLOSE_ID,
             trap_ip: gateway + HANDLE_CLOSE_OFFSET,
         });
+        stubs[3] = Some(GatewayStub {
+            stub_id: HANDLE_DUPLICATE_ID,
+            trap_ip: gateway + HANDLE_DUPLICATE_OFFSET,
+        });
         let pinned = GatewayDescriptor {
             base: gateway,
             len: 4096,
@@ -385,7 +421,12 @@ impl UserStep {
                 Self::Start { .. },
                 Ok(SyscallRoute::Native(THREAD_YIELD_ID))
             ) | (
-                Self::AfterYield { .. } | Self::AfterClose { .. },
+                Self::AfterYield { .. },
+                Ok(SyscallRoute::Native(HANDLE_DUPLICATE_ID))
+            ) | (
+                Self::AfterDuplicate { .. }
+                    | Self::AfterDuplicateClose { .. }
+                    | Self::AfterClose { .. },
                 Ok(SyscallRoute::Native(HANDLE_CLOSE_ID))
             ) | (
                 Self::AfterBadHandle,

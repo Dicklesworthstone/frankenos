@@ -31,6 +31,7 @@ fn el0_gateway_requires_lower_el_fault_yield_and_checked_exit() {
         syndrome: 0x9200_000f,
         far: image.info,
         value: image.info,
+        mask: 0,
     };
     let yielded = UserTrap {
         pc: image.gateway + 160 + 4,
@@ -39,14 +40,27 @@ fn el0_gateway_requires_lower_el_fault_yield_and_checked_exit() {
         syndrome: 0x5600_0000,
         far: 0,
         value: 42,
+        mask: 0,
     };
     // Transfer publishes slot one before retiring the workers' slot zero.
-    // WrongSlot below tries that original handle on both close attempts.
+    // Duplication must reuse slot zero at a fresh generation.
     let handle = (1u64 << 32) | 1;
+    let copy = 2u64 << 32;
+    let duplicate = UserTrap {
+        pc: image.gateway + 32 + 4,
+        value: handle,
+        mask: 1,
+        ..yielded
+    };
     let close = UserTrap {
         pc: image.gateway + 16 + 4,
         value: handle,
         ..yielded
+    };
+    let close_copy = UserTrap {
+        sp: top - 48,
+        value: copy,
+        ..close
     };
     let retry = UserTrap {
         sp: top - 32,
@@ -62,13 +76,20 @@ fn el0_gateway_requires_lower_el_fault_yield_and_checked_exit() {
         UserStep::Isolation,
         UserStep::Start { handle },
         UserStep::AfterYield { handle },
+        UserStep::AfterDuplicate { handle: copy },
+        UserStep::AfterDuplicateClose { handle },
         UserStep::AfterClose { handle },
         UserStep::AfterBadHandle,
     ];
-    let traps = [fault, yielded, close, retry, exited];
+    let traps = [fault, yielded, duplicate, close_copy, close, retry, exited];
     for (index, trap) in traps.into_iter().enumerate() {
         let step = expected[index];
         assert!(image.accepts(step, trap));
+        if step != UserStep::Isolation {
+            for mask in [trap.mask ^ 1, 3, 5, u64::MAX] {
+                assert!(!image.accepts(step, UserTrap { mask, ..trap }));
+            }
+        }
         for malformed in [
             UserTrap {
                 pc: trap.pc + 4,
@@ -124,36 +145,36 @@ fn el0_gateway_requires_lower_el_fault_yield_and_checked_exit() {
         WrongGeneration,
         WrongSlot,
         MissingHandle,
+        OtherHandle,
+        WrongMask,
         None,
     }
-    for (at, defect) in [
-        (0, Fault::Lost),
-        (1, Fault::Lost),
-        (2, Fault::Lost),
-        (3, Fault::Lost),
-        (4, Fault::Lost),
-        (1, Fault::WrongRoot),
-        (2, Fault::WrongRoot),
-        (3, Fault::WrongRoot),
-        (4, Fault::WrongRoot),
-        (1, Fault::Remapped),
-        (2, Fault::Remapped),
-        (3, Fault::Remapped),
-        (4, Fault::Remapped),
-        (1, Fault::Swapped),
-        (2, Fault::Swapped),
-        (3, Fault::Swapped),
-        (4, Fault::Swapped),
-        (2, Fault::WrongGeneration),
-        (3, Fault::WrongGeneration),
-        (2, Fault::WrongSlot),
-        (3, Fault::WrongSlot),
-        (2, Fault::MissingHandle),
-        (3, Fault::MissingHandle),
-        (5, Fault::None),
-    ] {
+    let mut cases = vec![(0, Fault::Lost), (0, Fault::WrongMask)];
+    for at in 1..expected.len() {
+        for defect in [
+            Fault::Lost,
+            Fault::WrongRoot,
+            Fault::Remapped,
+            Fault::Swapped,
+            Fault::WrongMask,
+        ] {
+            cases.push((at, defect));
+        }
+        if (2..=5).contains(&at) {
+            for defect in [
+                Fault::WrongGeneration,
+                Fault::WrongSlot,
+                Fault::MissingHandle,
+                Fault::OtherHandle,
+            ] {
+                cases.push((at, defect));
+            }
+        }
+    }
+    cases.push((expected.len(), Fault::None));
+    for (at, defect) in cases {
         let expected_calls = (at + 1).min(expected.len());
-        let trace = fos_lab::cpu::run(1, &[0; 6][..=expected_calls], |cpu| {
+        let trace = fos_lab::cpu::run(1, &[0; 8][..=expected_calls], |cpu| {
             let mut index = 0;
             let mut marker = String::new();
             let mut visits = [0; 2];
@@ -168,11 +189,8 @@ fn el0_gateway_requires_lower_el_fault_yield_and_checked_exit() {
                 let mut stop = UserStop {
                     root: 0x4300_0000,
                     gateway: image.gateway,
-                    handle: if matches!(index, 3 | 4) {
-                        trap.value
-                    } else {
-                        0
-                    },
+                    handle: step.handle_operand(trap.value),
+                    mask: trap.mask,
                     instruction: if step == UserStep::Isolation {
                         trap.pc
                     } else {
@@ -197,6 +215,10 @@ fn el0_gateway_requires_lower_el_fault_yield_and_checked_exit() {
                         Fault::WrongGeneration => stop.handle += 1 << 32,
                         Fault::WrongSlot => stop.handle ^= 1,
                         Fault::MissingHandle => stop.handle = 0,
+                        Fault::OtherHandle => {
+                            stop.handle = if stop.handle == copy { handle } else { copy }
+                        }
+                        Fault::WrongMask => stop.mask |= 2,
                         Fault::None => unreachable!(),
                     }
                 }
@@ -218,7 +240,7 @@ fn el0_gateway_requires_lower_el_fault_yield_and_checked_exit() {
             if matches!(defect, Fault::None) {
                 result.unwrap();
                 assert!(marker.ends_with(concat!(
-                    " user=1 isolated=1 calls=4 closed=1 stale=1",
+                    " user=1 isolated=1 calls=6 dup=1 closed=2 stale=1",
                     " returned=1 exited=1 retired=1"
                 )));
             } else {
@@ -305,9 +327,11 @@ fn el0_gateway_requires_lower_el_fault_yield_and_checked_exit() {
         (expected[0], fault),
         (UserStep::BootFile, store),
         (expected[1], yielded),
-        (expected[2], close),
-        (expected[3], retry),
-        (expected[4], exited),
+        (expected[2], duplicate),
+        (expected[3], close_copy),
+        (expected[4], close),
+        (expected[5], retry),
+        (expected[6], exited),
     ];
     for defect in [
         Fault::Lost,
@@ -316,8 +340,12 @@ fn el0_gateway_requires_lower_el_fault_yield_and_checked_exit() {
         Fault::Swapped,
         Fault::None,
     ] {
-        let count = if matches!(defect, Fault::None) { 6 } else { 2 };
-        let trace = fos_lab::cpu::run(1, &[0; 7][..=count], |cpu| {
+        let count = if matches!(defect, Fault::None) {
+            sequence.len()
+        } else {
+            2
+        };
+        let trace = fos_lab::cpu::run(1, &[0; 9][..=count], |cpu| {
             let mut visits = [0; 2];
             let mut marker = String::new();
             let mut calls = sequence.into_iter();
@@ -334,6 +362,7 @@ fn el0_gateway_requires_lower_el_fault_yield_and_checked_exit() {
                         _ => trap.pc - 4,
                     },
                     handle: step.handle_operand(trap.value),
+                    mask: trap.mask,
                 };
                 if step == UserStep::BootFile {
                     match defect {
@@ -400,8 +429,7 @@ fn el0_gateway_requires_lower_el_fault_yield_and_checked_exit() {
 
 fn user_grant_and_retirement_must_succeed_before_ready() {
     use fos_boot::nucleus::{UserProgram, UserStep, UserStop, run};
-    // Two units hold the root object and slot. The third must be reserved
-    // for the receiver before the old handle can be invalidated.
+    // Reserve both child entries before invalidating the root's slot.
     let boot = |pages, fail_at, with_user: bool| {
         let mut visits = [0; 2];
         let mut entries = 0;
@@ -412,7 +440,10 @@ fn user_grant_and_retirement_must_succeed_before_ready() {
             let instruction = match step {
                 UserStep::Isolation => 0x4100_0000,
                 UserStep::Start { .. } => gateway + 160,
-                UserStep::AfterYield { .. } | UserStep::AfterClose { .. } => gateway + 16,
+                UserStep::AfterYield { .. } => gateway + 32,
+                UserStep::AfterDuplicate { .. }
+                | UserStep::AfterDuplicateClose { .. }
+                | UserStep::AfterClose { .. } => gateway + 16,
                 UserStep::AfterBadHandle => gateway + 144,
                 UserStep::BootFile => panic!("no file was supplied"),
             };
@@ -420,7 +451,12 @@ fn user_grant_and_retirement_must_succeed_before_ready() {
                 root: 0x4300_0000,
                 gateway,
                 instruction,
-                handle: step.handle_operand((1u64 << 32) | 1),
+                handle: step.handle_operand(if matches!(step, UserStep::AfterDuplicate { .. }) {
+                    2u64 << 32
+                } else {
+                    (1u64 << 32) | 1
+                }),
+                mask: u64::from(matches!(step, UserStep::AfterYield { .. })),
             })
         };
         let result = run(
@@ -441,23 +477,25 @@ fn user_grant_and_retirement_must_succeed_before_ready() {
     let (result, visits, entries, marker) = boot(2, None, false);
     assert_eq!((result, visits, entries), (Ok(()), [2, 2], 0));
     assert_eq!(marker, " root=1 workers=2 turns=4 resumes=2 idle=1");
-    assert_eq!(
-        boot(2, None, true),
-        (Err("reason=nucleus_region"), [2, 2], 0, String::new())
-    );
+    for pages in [2, 3] {
+        assert_eq!(
+            boot(pages, None, true),
+            (Err("reason=nucleus_region"), [2, 2], 0, String::new())
+        );
+    }
     // Sweep admissions through the final event allocation. A thread_exit
     // observation alone must never turn failed retirement into readiness.
     let mut late_failure = false;
     for nth in 1..=128 {
-        let (result, visits, entries, marker) = boot(3, Some(nth), true);
+        let (result, visits, entries, marker) = boot(4, Some(nth), true);
         if result.is_ok() {
-            assert_eq!((visits, entries), ([2, 2], 5));
+            assert_eq!((visits, entries), ([2, 2], 7));
             assert!(marker.ends_with(" exited=1 retired=1"));
             assert!(late_failure);
             return;
         }
         assert!(marker.is_empty(), "allocation {nth}");
-        late_failure |= entries == 5 && result == Err("reason=nucleus_retire");
+        late_failure |= entries == 7 && result == Err("reason=nucleus_retire");
     }
     panic!("never reached a fully funded boot");
 }

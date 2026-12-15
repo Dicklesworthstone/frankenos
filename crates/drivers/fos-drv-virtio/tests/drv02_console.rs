@@ -276,6 +276,16 @@ fn drv02_console_and_entropy_hostile_peers_stop() {
             written: 0,
         };
         assert_eq!(c.complete_rx(ok), Err(StreamError::Stopped(want)), "{name}");
+        let write_done = Completion {
+            token: Token(1),
+            written: 0,
+        };
+        let got = c.complete_tx(write_done);
+        assert_eq!(
+            got,
+            Err(StreamError::Stopped(want)),
+            "{name}: no write completes"
+        );
         // Both buffers come back exactly once, the anomalous one included.
         let (mut buffers, mut writes) = (Vec::new(), Vec::new());
         c.reset(|b| buffers.push(b), |w| writes.push(w));
