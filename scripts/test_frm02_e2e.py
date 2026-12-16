@@ -360,6 +360,50 @@ def firmware_vars(arch: str, firmware_path: str, img_path: Path) -> list[str]:
     return ["-drive", f"if=pflash,format=raw,file={copy}"]
 
 
+# Each case's network: QEMU's user-mode network, restricted from the host and the internet, so the
+# guest reaches only QEMU's own gateway; no IPv6, so nothing but the gateway's answer arrives. The
+# function has no option ROM, and the MAC address comes from the attempt, so the judge knows the
+# guest read it from the function's configuration.
+LAB_IP = "10.0.2.15"
+LAB_GATEWAY = "10.0.2.2"
+# QEMU's user-mode network answers for its gateway as 52:55 followed by the gateway's address.
+LAB_GATEWAY_MAC = "52:55:0a:00:02:02"
+NIC_DEVICE = re.compile(r"virtio-net-pci,netdev=n0,mac=([0-9a-f]{2}(?::[0-9a-f]{2}){5}),romfile=")
+
+
+def nic_mac(attempt: str) -> str:
+    """The case's MAC address: QEMU's unicast prefix and three bytes of the attempt's digest."""
+    digest = hashlib.sha256(b"frm nic " + attempt.encode("utf-8")).digest()
+    return "52:54:00:" + ":".join(f"{b:02x}" for b in digest[:3])
+
+
+def attaches_network(extra_args: list[str] | tuple[str, ...]) -> bool:
+    """Every case gets the network function except one that adds virtio-rng: with both, EDK2's
+    firmware hangs before the loader in about one boot in twenty (measured on virt and q35)."""
+    return "virtio-rng-pci" not in extra_args
+
+
+def nic_args(attempt: str, extra_args: list[str] | tuple[str, ...] = ()) -> list[str]:
+    if not attaches_network(extra_args):
+        return ["-nic", "none"]
+    return ["-netdev", "user,id=n0,restrict=on,ipv6=off",
+            "-device", f"virtio-net-pci,netdev=n0,mac={nic_mac(attempt)},romfile="]
+
+
+def case_inventory(base: tuple[str, ...], extra_args: list[str]) -> tuple[str, ...]:
+    """The machine's functions for a case: the network function where the case attaches it, and
+    one virtio-rng function for each the case adds."""
+    network = attaches_network(extra_args)
+    return (tuple(f for f in base if network or f != VIRTIO_NET)
+            + (VIRTIO_RNG,) * extra_args.count("virtio-rng-pci"))
+
+
+def argv_mac(argv: list[str]) -> str | None:
+    """The MAC address QEMU was given for the case's one network function, from its own argv."""
+    found = [m[1] for arg in argv if (m := NIC_DEVICE.fullmatch(arg))]
+    return found[0] if len(found) == 1 else None
+
+
 def run_qemu_case(
     arch: str,
     machine: str,
@@ -389,8 +433,7 @@ def run_qemu_case(
         "-monitor",
         "none",
         "-no-reboot",
-        "-nic",
-        "none",
+        *nic_args(attempt, extra_args),
         "-drive",
         f"if=pflash,format=raw,readonly=on,file={firmware_path}",
         *firmware_vars(arch, firmware_path, img_path),
@@ -434,14 +477,15 @@ def run_qemu_case(
     }
 
 
-# QEMU q35 as this harness starts it: host bridge, VGA, the boot disk and the
-# ICH9 LPC, AHCI and SMBus functions. Identity and class only; QEMU picks the
-# slots.
-Q35_INVENTORY = ("8086:29c0 060000", "1234:1111 030000", "1af4:1001 010000",
+# QEMU q35 as this harness starts it: host bridge, VGA, the network function, the
+# boot disk and the ICH9 LPC, AHCI and SMBus functions. Identity and class only;
+# QEMU picks the slots.
+VIRTIO_NET = "1af4:1000 020000"
+Q35_INVENTORY = ("8086:29c0 060000", "1234:1111 030000", VIRTIO_NET, "1af4:1001 010000",
                  "8086:2918 060100", "8086:2922 010601", "8086:2930 0c0500")
 VIRTIO_RNG = "1af4:1005 00ff00"
 PCI_FUNCTION = re.compile(r"at=0000:00:([01][0-9a-f])\.([0-7]) id=([0-9a-f]{4}:[0-9a-f]{4}) class=([0-9a-f]{6}) ok")
-PCI_CLAIM = re.compile(r"at=0000:(00:[01][0-9a-f]\.[0-7]) id=1af4:1001"
+PCI_CLAIM = re.compile(r"at=0000:(00:[01][0-9a-f]\.[0-7]) id=([0-9a-f]{4}:[0-9a-f]{4})"
                        r"((?: bar[0-5]=0x[0-9a-f]+\+0x[0-9a-f]+@(?:0x[0-9a-f]+|none))+) command=0x([0-9a-f]{4}) ok")
 PCI_BAR = re.compile(r" bar([0-5])=0x([0-9a-f]+)\+0x([0-9a-f]+)@(0x[0-9a-f]+|none)")
 # aarch64 reaches a BAR past its 39-bit identity map through the last gigabyte.
@@ -626,21 +670,22 @@ def write_divergence(line: str, head: str, disk: str | None, data: tuple[int, in
     return None if line == want else "data write missing, refused or different from the image"
 
 
-def claim_divergence(line: str, arch: str, head: str, disk: str | None) -> str | None:
-    """The guest claims the boot disk and no other function: memory decoding on, bus mastering
-    still off, and at least one memory BAR mapped where it lies or, on aarch64, in the remap
-    gigabyte."""
+def claim_divergence(line: str, arch: str, head: str, disk: str | None, tag: str = "claim",
+                     ident: str = "1af4:1001") -> str | None:
+    """The guest claims the boot disk and no other function (on the `nic` line, the network
+    function): memory decoding on, bus mastering still off, and at least one memory BAR mapped
+    where it lies or, on aarch64, in the remap gigabyte."""
     if disk is None:
-        return None if line == f"FOS_PCI:claim {head}at=none ok" else "claim without a disk"
-    match = PCI_CLAIM.fullmatch(line.removeprefix(f"FOS_PCI:claim {head}"))
-    if not line.startswith(f"FOS_PCI:claim {head}") or match is None:
-        return "virtio-blk claim missing, refused or malformed"
+        return None if line == f"FOS_PCI:{tag} {head}at=none ok" else f"{tag} without its function"
+    match = PCI_CLAIM.fullmatch(line.removeprefix(f"FOS_PCI:{tag} {head}"))
+    if not line.startswith(f"FOS_PCI:{tag} {head}") or match is None or match[2] != ident:
+        return f"{ident} {tag} missing, refused or malformed"
     if match[1] != disk:
-        return "claim names another function than the disk"
-    command = int(match[3], 16)
+        return f"{tag} names another function"
+    command = int(match[4], 16)
     if command & 0x2 == 0 or command & 0x4:
         return "claim left memory decoding off or bus mastering on"
-    bars = PCI_BAR.findall(match[2])
+    bars = PCI_BAR.findall(match[3])
     indices = [int(i) for i, *_ in bars]
     if indices != sorted(set(indices)):
         return "claim BARs repeated or out of order"
@@ -660,21 +705,34 @@ def claim_divergence(line: str, arch: str, head: str, disk: str | None) -> str |
     return None if mapped else "claim maps no BAR"
 
 
+def arp_divergence(line: str, head: str, net: str | None, mac: str | None) -> str | None:
+    """Last, the guest resolves QEMU's gateway by ARP over the network function, from the MAC
+    address the case gave it: exactly QEMU's answer, or nothing when no function was claimed."""
+    if net is None:
+        return None if line == f"FOS_PCI:arp {head}at=none ok" else "arp without a network function"
+    want = (f"FOS_PCI:arp {head}at=0000:{net} mac={mac} ip={LAB_IP} gateway={LAB_GATEWAY} "
+            f"gateway_mac={LAB_GATEWAY_MAC} ok")
+    return None if line == want else "gateway not resolved, or not as QEMU's network answers"
+
+
 def inventory_divergence(lines: list[str], arch: str, attempt: str, expected: tuple[str, ...],
-                         disk_read: tuple) -> str | None:
+                         disk_read: tuple, mac: str | None = None) -> str | None:
     """The guest names each PCI function once, in address order, and exactly the machine's,
-    then reports bus mastering off on every one of them, then claims the boot disk, reads its
-    first sector, reads its EFI System Partition through blockd and writes its data partition
-    through blockd."""
+    then reports bus mastering off on every one of them, then claims the boot disk and the
+    network function, reads the disk's first sector, reads its EFI System Partition through
+    blockd, writes its data partition through blockd and resolves the gateway by ARP."""
     head = f"arch={arch} attempt={attempt} "
     sector, volume, data = disk_read
-    *functions, last, quiet, claimed, read, vol, wrote = lines if len(lines) >= 6 else ["missing"] * 6
+    tail = 8
+    *functions, last, quiet, claimed, nic, read, vol, wrote, arp = (lines if len(lines) >= tail
+                                                                    else ["missing"] * tail)
     if last != f"FOS_PCI:inventory {head}windows=1 functions={len(functions)} ok":
         return "PCI inventory missing, refused or miscounted"
     if quiet != f"FOS_PCI:quiesce {head}functions={len(functions)} bus_master=0 ok":
         return "PCI bus mastering not shown off on every function"
     found = []
     disk = None
+    net = None
     for line in functions:
         match = PCI_FUNCTION.fullmatch(line.removeprefix(f"FOS_PCI:function {head}"))
         if match is None:
@@ -682,13 +740,19 @@ def inventory_divergence(lines: list[str], arch: str, attempt: str, expected: tu
         found.append(((int(match[1], 16), int(match[2])), f"{match[3]} {match[4]}"))
         if match[3] == "1af4:1001" and disk is None:
             disk = f"00:{match[1]}.{match[2]}"
+        if match[3] == "1af4:1000" and net is None:
+            net = f"00:{match[1]}.{match[2]}"
     addresses = [at for at, _ in found]
     if addresses != sorted(set(addresses)):
         return "PCI functions repeated or out of order"
     if sorted(ident for _, ident in found) != sorted(expected):
         return "PCI inventory differs from the machine"
-    return (claim_divergence(claimed, arch, head, disk) or read_divergence(read, head, disk, sector)
-            or volume_divergence(vol, head, disk, volume) or write_divergence(wrote, head, disk, data))
+    if net is not None and mac is None:
+        return "network function without the MAC address the case gave it"
+    return (claim_divergence(claimed, arch, head, disk)
+            or claim_divergence(nic, arch, head, net, "nic", "1af4:1000")
+            or read_divergence(read, head, disk, sector) or volume_divergence(vol, head, disk, volume)
+            or write_divergence(wrote, head, disk, data) or arp_divergence(arp, head, net, mac))
 
 
 def case_divergence(res: dict, arch: str, attempt: str, mode: str, required: tuple[str, ...],
@@ -720,7 +784,8 @@ def case_divergence(res: dict, arch: str, attempt: str, mode: str, required: tup
         if inventory is not None:
             if disk_read is None:
                 return "invalid expectation"
-            return inventory_divergence(res.get("pci_lines", []), arch, attempt, inventory, disk_read)
+            return inventory_divergence(res.get("pci_lines", []), arch, attempt, inventory, disk_read,
+                                        argv_mac(res.get("argv", [])))
         return None
     if mode != "refuse" or len(required) != 3:
         return "invalid expectation"
@@ -957,7 +1022,7 @@ def main() -> int:
         )
         markers: list[str] = res["marker_lines"]  # type: ignore[assignment]
         judged: dict[str, object] = res["judged"]  # type: ignore[assignment]
-        inventory = Q35_INVENTORY + (VIRTIO_RNG,) * extra_args.count("virtio-rng-pci") if mode == "pass" else None
+        inventory = case_inventory(Q35_INVENTORY, extra_args) if mode == "pass" else None
         div = (case_divergence(res, "x86_64", attempt, mode, req_tokens, inventory, disk_facts(img))
                or image_divergence(before, img.read_bytes(), mode))
         if cid == "fos-64e-721-clean-boot-rdrand" and div is None:

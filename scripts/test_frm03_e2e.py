@@ -31,13 +31,14 @@ import check_frm01 as frm01  # noqa: E402
 import check_lab06 as lab06  # noqa: E402
 from test_frm02_e2e import (  # noqa: E402
     build_fat16_esp_image, case_divergence, current_git_tree, disk_facts, finish_suite, image_divergence,
-    run_qemu_case, safe_scratch_base, suite_run, probe_inputs, REFUSALS, VIRTIO_RNG,
+    run_qemu_case, safe_scratch_base, suite_run, probe_inputs, REFUSALS, VIRTIO_NET, VIRTIO_RNG, case_inventory,
 )
 
 DEFAULT_EFI = ROOT / "target" / "aarch64-unknown-uefi" / "release" / "fos-boot.efi"
 # QEMU virt as this harness starts it, under ACPI or the device tree: the
-# generic host bridge and the boot disk. Identity and class only.
-VIRT_INVENTORY = ("1b36:0008 060000", "1af4:1001 010000")
+# generic host bridge, the network function and the boot disk. Identity and
+# class only.
+VIRT_INVENTORY = ("1b36:0008 060000", VIRTIO_NET, "1af4:1001 010000")
 
 
 EXPECTED = (
@@ -227,7 +228,7 @@ def main() -> int:
         )
         markers: list[str] = res["marker_lines"]  # type: ignore[assignment]
         judged: dict[str, object] = res["judged"]  # type: ignore[assignment]
-        inventory = VIRT_INVENTORY + (VIRTIO_RNG,) * extra_args.count("virtio-rng-pci") if mode == "pass" else None
+        inventory = case_inventory(VIRT_INVENTORY, extra_args) if mode == "pass" else None
         div = (case_divergence(res, "aarch64", attempt, mode, req_tokens, inventory, disk_facts(img))
                or image_divergence(before, img.read_bytes(), mode))
         if cid == "fos-typ-hoi-acpi-gicv3-max" and div is None:
