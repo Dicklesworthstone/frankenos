@@ -291,6 +291,15 @@ fn rd_u64(b: &[u8], off: usize) -> Result<u64, BlockError> {
     ]))
 }
 
+fn usable_range(header: &[u8], device_blocks: u64) -> Result<(u64, u64), BlockError> {
+    let first = rd_u64(header, 40)?;
+    let last = rd_u64(header, 48)?;
+    if first < 2 || first > last || last >= device_blocks {
+        return Err(BlockError::InvalidGpt);
+    }
+    Ok((first, last))
+}
+
 /// Pure slice-based GPT parser (`fos-lnzf`): verifies signature, header CRC32, entry array CRC32,
 /// usable LBA bounds, and disjoint partition ranges without any I/O!
 pub fn parse_gpt_slice(
@@ -298,7 +307,7 @@ pub fn parse_gpt_slice(
     device_blocks: u64,
     budget: &mut AllocBudget,
 ) -> Result<FallibleVec<GptPartitionSpec>, BlockError> {
-    if raw.len() < 92 || raw[0..8] != GPT_SIGNATURE {
+    if raw.len() < 92 || !raw.starts_with(&GPT_SIGNATURE) {
         return Err(BlockError::InvalidGpt);
     }
     let hdr_size = rd_u32(raw, 12)? as usize;
@@ -312,11 +321,7 @@ pub fn parse_gpt_slice(
     if crc32_ieee(&hdr_copy) != stored_hdr_crc {
         return Err(BlockError::InvalidGpt);
     }
-    let first_usable = rd_u64(raw, 40)?;
-    let last_usable = rd_u64(raw, 48)?;
-    if first_usable < 2 || first_usable > last_usable || last_usable >= device_blocks {
-        return Err(BlockError::InvalidGpt);
-    }
+    let (first_usable, last_usable) = usable_range(raw, device_blocks)?;
     let num_entries = rd_u32(raw, 80)? as usize;
     let entry_size = rd_u32(raw, 84)? as usize;
     let stored_entries_crc = rd_u32(raw, 88)?;
@@ -382,6 +387,10 @@ pub fn read_gpt<const N: usize, B: BlockBackend<N>>(
     backend: &mut B,
     budget: &mut AllocBudget,
 ) -> Result<FallibleVec<GptPartitionSpec>, BlockError> {
+    let device_blocks = backend.blocks();
+    if N < 92 || device_blocks < 2 {
+        return Err(BlockError::InvalidGpt);
+    }
     let mut block = [[0u8; N]];
     backend
         .read_blocks(1, &mut block)
@@ -401,7 +410,8 @@ pub fn read_gpt<const N: usize, B: BlockBackend<N>>(
     let end = entry_lba
         .checked_add(blocks)
         .ok_or(BlockError::InvalidGpt)?;
-    if end > rd_u64(&header, 40)? {
+    let (first_usable, _) = usable_range(&header, device_blocks)?;
+    if end > first_usable {
         return Err(BlockError::InvalidGpt);
     }
     let mut raw =
@@ -417,7 +427,7 @@ pub fn read_gpt<const N: usize, B: BlockBackend<N>>(
         raw.try_extend_from_slice(&block[0][..take], budget)
             .map_err(|_| BlockError::OutOfMemory)?;
     }
-    parse_gpt_slice(raw.as_slice(), backend.blocks(), budget)
+    parse_gpt_slice(raw.as_slice(), device_blocks, budget)
 }
 
 // ============================================================================
@@ -453,6 +463,8 @@ pub enum DriverState {
     Quarantined,
 }
 
+/// Only writes that can still reach media belong here. Remove the payload
+/// on persistence or proven retirement, never on a volatile acknowledgement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InFlightTransfer<const N: usize = SIM_BLOCK_BYTES> {
     pub transfer_id: u64,
@@ -462,11 +474,8 @@ pub struct InFlightTransfer<const N: usize = SIM_BLOCK_BYTES> {
     pub volume_gen: u64,
     pub abs_lba: u64,
     pub user_data: u64,
-    pub is_write: bool,
     pub payload: [u8; N],
     pub write_acked_to_host: bool,
-    pub persisted_on_media: bool,
-    pub retired: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -475,7 +484,16 @@ struct HeldFlush {
     volume_slot: u16,
     volume_gen: u64,
     user_data: u64,
-    completed: bool,
+    before_transfer: u64,
+    outcome: Option<BlockStatus>,
+}
+
+impl HeldFlush {
+    fn waits_for<const N: usize>(&self, t: &InFlightTransfer<N>) -> bool {
+        t.volume_slot == self.volume_slot
+            && t.volume_gen == self.volume_gen
+            && t.transfer_id < self.before_transfer
+    }
 }
 
 /// `STO.01 G1` `blockd` Runtime (`FOS-INV-02`, `FOS-INV-07`, `FOS-INV-19`, `FOS-INV-24`, `FOS-INV-25`),
@@ -495,6 +513,8 @@ pub struct BlockDeviceRuntime<const N: usize = SIM_BLOCK_BYTES, B = SimDisk<N>> 
     transfers: FallibleVec<InFlightTransfer<N>>,
     held_flushes: FallibleVec<HeldFlush>,
     completions: FallibleVec<BlockCqe>,
+    /// Slots promised to unanswered writes and flushes, including on driver loss.
+    deferred_replies: usize,
     dispatch_priority_log: FallibleVec<(IoPriority, u64)>,
 }
 
@@ -513,7 +533,11 @@ impl BlockDeviceRuntime {
         Self::with_backend(boot_gen, device_id, disk, shard_count)
     }
 
-    pub fn seed_block(&mut self, abs_lba: u64, bytes: [u8; SIM_BLOCK_BYTES]) -> Result<(), BlockError> {
+    pub fn seed_block(
+        &mut self,
+        abs_lba: u64,
+        bytes: [u8; SIM_BLOCK_BYTES],
+    ) -> Result<(), BlockError> {
         self.backend
             .write_blocks(abs_lba, &[bytes])
             .map_err(|_| BlockError::InvalidConfig)
@@ -550,7 +574,7 @@ impl<const N: usize, B: BlockBackend<N>> BlockDeviceRuntime<N, B> {
         shard_count: usize,
     ) -> Result<Self, BlockError> {
         let device_blocks = backend.blocks();
-        if device_blocks < 4 || shard_count == 0 || N == 0 {
+        if device_blocks < 4 || shard_count == 0 || N == 0 || N > u32::MAX as usize {
             return Err(BlockError::InvalidConfig);
         }
         Ok(Self {
@@ -568,6 +592,7 @@ impl<const N: usize, B: BlockBackend<N>> BlockDeviceRuntime<N, B> {
             transfers: FallibleVec::new(),
             held_flushes: FallibleVec::new(),
             completions: FallibleVec::new(),
+            deferred_replies: 0,
             dispatch_priority_log: FallibleVec::new(),
         })
     }
@@ -625,10 +650,6 @@ impl<const N: usize, B: BlockBackend<N>> BlockDeviceRuntime<N, B> {
         a_start < b_end && b_start < a_end
     }
 
-    fn has_unretired_transfers(&self) -> bool {
-        self.transfers.as_slice().iter().any(|t| !t.retired)
-    }
-
     /// `fos-lnzf` + `fos-r8vi`: Mint or replace a volume capability at `slot_index`!
     /// - Reusing a slot ALWAYS retires the old entry and assigns a strictly higher `volume_gen`!
     /// - Refuses any `VOL_RIGHT_WRITE` grant overlapping an existing live writer (including
@@ -655,7 +676,12 @@ impl<const N: usize, B: BlockBackend<N>> BlockDeviceRuntime<N, B> {
             return Err(BlockError::InvalidConfig);
         }
         let wants_write = (rights & VOL_RIGHT_WRITE) != 0;
-        if wants_write && self.has_unretired_transfers() {
+        if self
+            .transfers
+            .as_slice()
+            .iter()
+            .any(|t| wants_write || t.volume_slot == slot_index)
+        {
             return Err(BlockError::OutstandingTransferNotRetired);
         }
         // Check overlap against every OTHER active volume that holds WRITE (including whole-device alias!).
@@ -671,23 +697,8 @@ impl<const N: usize, B: BlockBackend<N>> BlockDeviceRuntime<N, B> {
                 }
             }
         }
-        // Check if reusing an existing active slot: retire old generation!
-        if let Some(pos) = self
-            .volumes
-            .as_slice()
-            .iter()
-            .position(|v| v.slot_index == slot_index && v.active)
-        {
-            let prev = self.volumes.as_slice()[pos];
-            if prev.quarantined {
-                return Err(BlockError::DriverFencedOrQuarantined);
-            }
-            if let Some(vm) = self.volumes.get_mut(pos) {
-                vm.active = false;
-                vm.revoked = true;
-            }
-        }
         let vol_gen = self.next_volume_gen;
+        let next = vol_gen.checked_add(1).ok_or(BlockError::InvalidConfig)?;
         let cap = VolumeCapability {
             boot_gen: self.boot_gen,
             device_id: self.device_id,
@@ -701,14 +712,36 @@ impl<const N: usize, B: BlockBackend<N>> BlockDeviceRuntime<N, B> {
             revoked: false,
             quarantined: false,
         };
-        self.volumes
-            .try_push(cap, budget)
-            .map_err(|_| BlockError::OutOfMemory)?;
-        self.next_volume_gen += 1;
+        // Replacing a slot needs no allocation. Never revoke the incumbent
+        // before the new generation can be published.
+        if let Some(pos) = self
+            .volumes
+            .as_slice()
+            .iter()
+            .position(|v| v.slot_index == slot_index)
+        {
+            let old = self
+                .volumes
+                .get_mut(pos)
+                .ok_or(BlockError::VolumeSlotInvalid)?;
+            if old.quarantined {
+                return Err(BlockError::DriverFencedOrQuarantined);
+            }
+            *old = cap;
+        } else {
+            self.volumes
+                .try_push(cap, budget)
+                .map_err(|_| BlockError::OutOfMemory)?;
+        }
+        self.next_volume_gen = next;
         Ok(cap)
     }
 
-    fn lookup_active_volume(&self, slot_index: u16, volume_gen: u64) -> Result<VolumeCapability, BlockStatus> {
+    fn lookup_active_volume(
+        &self,
+        slot_index: u16,
+        volume_gen: u64,
+    ) -> Result<VolumeCapability, BlockStatus> {
         if !matches!(self.driver_state, DriverState::Active { .. }) {
             return Err(BlockStatus::DeviceGone);
         }
@@ -730,7 +763,11 @@ impl<const N: usize, B: BlockBackend<N>> BlockDeviceRuntime<N, B> {
         Ok(v)
     }
 
-    fn charge_region_budget(&mut self, region_id: u64, priority: IoPriority) -> Result<(), BlockStatus> {
+    fn charge_region_budget(
+        &mut self,
+        region_id: u64,
+        priority: IoPriority,
+    ) -> Result<(), BlockStatus> {
         if let Some(bpos) = self
             .budgets
             .as_slice()
@@ -743,10 +780,22 @@ impl<const N: usize, B: BlockBackend<N>> BlockDeviceRuntime<N, B> {
                 return Err(BlockStatus::Throttled);
             }
             if let Some(bm) = self.budgets.get_mut(bpos) {
-                bm.ops_used += 1;
+                bm.ops_used = bm.ops_used.saturating_add(1);
             }
         }
         Ok(())
+    }
+
+    /// Reserve one reply without consuming any previous request's credit.
+    fn reserve_reply(&mut self, budget: &mut AllocBudget) -> Result<(), BlockError> {
+        self.completions
+            .try_reserve(
+                self.deferred_replies
+                    .checked_add(1)
+                    .ok_or(BlockError::OutOfMemory)?,
+                budget,
+            )
+            .map_err(|_| BlockError::OutOfMemory)
     }
 
     fn push_cqe(
@@ -770,6 +819,24 @@ impl<const N: usize, B: BlockBackend<N>> BlockDeviceRuntime<N, B> {
         Ok(cqe)
     }
 
+    fn finish_deferred(
+        &mut self,
+        user_data: u64,
+        status: BlockStatus,
+        bytes: u32,
+        budget: &mut AllocBudget,
+    ) -> Result<(), BlockError> {
+        let remaining =
+            self.deferred_replies
+                .checked_sub(1)
+                .ok_or(BlockError::InvariantViolation(
+                    "missing deferred completion credit",
+                ))?;
+        self.push_cqe(user_data, status, 0, bytes, budget)?;
+        self.deferred_replies = remaining;
+        Ok(())
+    }
+
     /// `fos-bvm7` + `fos-lnzf`: Submit a bounded read SQE into `dest_buf`.
     /// On `OutOfRange` (e.g., 2-block read starting at last permitted block!), returns a CQE with
     /// `BlockStatus::OutOfRange`, exact original `sqe.user_data`, and leaves `dest_buf` UNTOUCHED!
@@ -783,25 +850,33 @@ impl<const N: usize, B: BlockBackend<N>> BlockDeviceRuntime<N, B> {
         if shard_id >= self.shard_count || sqe.op != BlockOp::Read {
             return Err(BlockError::InvalidShard);
         }
+        self.reserve_reply(budget)?;
         let vol = match self.lookup_active_volume(sqe.volume_slot, sqe.volume_gen) {
             Ok(v) => v,
             Err(st) => return self.push_cqe(sqe.user_data, st, 0, 0, budget),
         };
-        if (vol.rights & VOL_RIGHT_READ) == 0 {
+        if (vol.rights & VOL_RIGHT_READ) == 0 || sqe.flags != 0 {
             return self.push_cqe(sqe.user_data, BlockStatus::Denied, 0, 0, budget);
         }
+        self.dispatch_priority_log
+            .try_reserve(1, budget)
+            .map_err(|_| BlockError::OutOfMemory)?;
         if let Err(st) = self.charge_region_budget(sqe.region_id, sqe.priority) {
             return self.push_cqe(sqe.user_data, st, 0, 0, budget);
         }
         // Strict range check BEFORE touching `dest_buf` (`FOS-INV-02`, `fos-bvm7`)!
-        let end_rel = match sqe.lba.checked_add(u64::from(sqe.blocks)) {
-            Some(e) if sqe.blocks > 0 && e <= vol.block_count => e,
-            _ => return self.push_cqe(sqe.user_data, BlockStatus::OutOfRange, sqe.lba, 0, budget),
-        };
+        if sqe.blocks == 0
+            || sqe
+                .lba
+                .checked_add(u64::from(sqe.blocks))
+                .is_none_or(|end| end > vol.block_count)
+        {
+            return self.push_cqe(sqe.user_data, BlockStatus::OutOfRange, sqe.lba, 0, budget);
+        }
         let byte_len = (sqe.blocks as usize)
             .checked_mul(N)
             .ok_or(BlockError::InvalidConfig)?;
-        if dest_buf.len() < byte_len {
+        if dest_buf.len() < byte_len || byte_len > u32::MAX as usize {
             return self.push_cqe(sqe.user_data, BlockStatus::OutOfRange, sqe.lba, 0, budget);
         }
         for blk_i in 0..(sqe.blocks as u64) {
@@ -817,15 +892,24 @@ impl<const N: usize, B: BlockBackend<N>> BlockDeviceRuntime<N, B> {
             }
         }
         let dest = &mut dest_buf[..byte_len];
-        if let Err(status) = self
-            .backend
-            .read_blocks(vol.start_lba + sqe.lba, dest.as_chunks_mut::<N>().0)
-        {
+        let first = vol.start_lba + sqe.lba;
+        let blocks = dest.as_chunks_mut::<N>().0;
+        if let Err(status) = self.backend.read_blocks(first, blocks) {
             // No device byte stays behind from a refused read.
             dest.fill(0);
             return self.push_cqe(sqe.user_data, device_status(status), sqe.lba, 0, budget);
         }
-        let _ = end_rel;
+        // A volatile acknowledgement makes the bytes visible before they
+        // are durable. Match by physical block so readable aliases agree.
+        for t in self.transfers.as_slice() {
+            if t.write_acked_to_host
+                && let Some(offset) = t.abs_lba.checked_sub(first)
+                && let Ok(index) = usize::try_from(offset)
+                && let Some(block) = blocks.get_mut(index)
+            {
+                *block = t.payload;
+            }
+        }
         self.dispatch_priority_log
             .try_push((sqe.priority, sqe.user_data), budget)
             .map_err(|_| BlockError::OutOfMemory)?;
@@ -833,10 +917,8 @@ impl<const N: usize, B: BlockBackend<N>> BlockDeviceRuntime<N, B> {
     }
 
     /// `fos-gla2` + `fos-r8vi`: Submit a single-block write SQE on `shard_id`.
-    /// - If `delay_persistence == true`: acknowledges write completion to host while leaving the
-    ///   transfer `persisted_on_media = false`, so any volume `Flush` on ANY shard MUST wait!
-    /// - If `leave_in_flight == true`: transfer stays unretired in hardware (`retired = false`)
-    ///   to test driver-loss writer fencing (`fos-r8vi`)!
+    /// A delayed non-FUA write may reply before persistence. In-flight
+    /// writes and delayed FUA writes withhold the reply until confirmation.
     #[allow(clippy::too_many_arguments)]
     pub fn submit_write_block(
         &mut self,
@@ -850,131 +932,96 @@ impl<const N: usize, B: BlockBackend<N>> BlockDeviceRuntime<N, B> {
         if shard_id >= self.shard_count || sqe.op != BlockOp::Write {
             return Err(BlockError::InvalidShard);
         }
-        let driver_gen = match self.driver_state {
-            DriverState::Active { driver_gen } => driver_gen,
-            _ => {
-                let cqe = BlockCqe {
-                    user_data: sqe.user_data,
-                    status: BlockStatus::DeviceGone,
-                    error_lba: 0,
-                    bytes_transferred: 0,
-                    provenance: EvidenceProvenance::Simulated,
-                };
-                self.completions
-                    .try_push(cqe, budget)
-                    .map_err(|_| BlockError::OutOfMemory)?;
-                return Ok((None, Some(cqe)));
-            }
+        self.reserve_reply(budget)?;
+        let DriverState::Active { driver_gen } = self.driver_state else {
+            let cqe = self.push_cqe(sqe.user_data, BlockStatus::DeviceGone, 0, 0, budget)?;
+            return Ok((None, Some(cqe)));
         };
         let vol = match self.lookup_active_volume(sqe.volume_slot, sqe.volume_gen) {
             Ok(v) => v,
             Err(st) => {
-                let cqe = BlockCqe {
-                    user_data: sqe.user_data,
-                    status: st,
-                    error_lba: 0,
-                    bytes_transferred: 0,
-                    provenance: EvidenceProvenance::Simulated,
-                };
-                self.completions
-                    .try_push(cqe, budget)
-                    .map_err(|_| BlockError::OutOfMemory)?;
+                let cqe = self.push_cqe(sqe.user_data, st, 0, 0, budget)?;
                 return Ok((None, Some(cqe)));
             }
         };
-        if (vol.rights & VOL_RIGHT_WRITE) == 0 {
-            let cqe = BlockCqe {
-                user_data: sqe.user_data,
-                status: BlockStatus::Denied,
-                error_lba: 0,
-                bytes_transferred: 0,
-                provenance: EvidenceProvenance::Simulated,
-            };
-            self.completions
-                .try_push(cqe, budget)
-                .map_err(|_| BlockError::OutOfMemory)?;
+        let preflush = sqe.flags & SQE_FLAG_PREFLUSH != 0;
+        if vol.rights & VOL_RIGHT_WRITE == 0
+            || (preflush && vol.rights & VOL_RIGHT_FLUSH == 0)
+            || sqe.flags & !(SQE_FLAG_FUA | SQE_FLAG_PREFLUSH) != 0
+        {
+            let cqe = self.push_cqe(sqe.user_data, BlockStatus::Denied, 0, 0, budget)?;
             return Ok((None, Some(cqe)));
+        }
+        let in_range = sqe.blocks == 1 && sqe.lba < vol.block_count;
+        let pending = delay_persistence || leave_in_flight;
+        let tid = self.next_transfer_id;
+        let next = tid.checked_add(1).ok_or(BlockError::InvalidTransfer)?;
+        if in_range {
+            if self.transfers.as_slice().iter().any(|t| {
+                t.volume_gen == vol.volume_gen && (preflush || t.abs_lba == vol.start_lba + sqe.lba)
+            }) {
+                return Err(BlockError::OutstandingTransferNotRetired);
+            }
+            if pending {
+                self.transfers
+                    .try_reserve(1, budget)
+                    .map_err(|_| BlockError::OutOfMemory)?;
+            }
+            self.dispatch_priority_log
+                .try_reserve(1, budget)
+                .map_err(|_| BlockError::OutOfMemory)?;
         }
         if let Err(st) = self.charge_region_budget(sqe.region_id, sqe.priority) {
-            let cqe = BlockCqe {
-                user_data: sqe.user_data,
-                status: st,
-                error_lba: 0,
-                bytes_transferred: 0,
-                provenance: EvidenceProvenance::Simulated,
-            };
-            self.completions
-                .try_push(cqe, budget)
-                .map_err(|_| BlockError::OutOfMemory)?;
+            let cqe = self.push_cqe(sqe.user_data, st, 0, 0, budget)?;
             return Ok((None, Some(cqe)));
         }
-        if sqe.blocks != 1 || sqe.lba >= vol.block_count {
-            let cqe = BlockCqe {
-                user_data: sqe.user_data,
-                status: BlockStatus::OutOfRange,
-                error_lba: sqe.lba,
-                bytes_transferred: 0,
-                provenance: EvidenceProvenance::Simulated,
-            };
-            self.completions
-                .try_push(cqe, budget)
-                .map_err(|_| BlockError::OutOfMemory)?;
+        if !in_range {
+            let cqe = self.push_cqe(sqe.user_data, BlockStatus::OutOfRange, sqe.lba, 0, budget)?;
             return Ok((None, Some(cqe)));
         }
         let abs_lba = vol.start_lba + sqe.lba;
-        let tid = self.next_transfer_id;
-        let persisted_now = !delay_persistence && !leave_in_flight;
-        let retired_now = !leave_in_flight;
-        let ack_now = !leave_in_flight && ((sqe.flags & SQE_FLAG_FUA) == 0 || persisted_now);
-        if persisted_now && let Err(status) = self.backend.write_blocks(abs_lba, &[src_block]) {
-            // The device answered: nothing is in flight, and nothing is durable.
+        if self.media_error_lba == Some(abs_lba) {
+            let cqe = self.push_cqe(sqe.user_data, BlockStatus::MediaError, sqe.lba, 0, budget)?;
+            return Ok((None, Some(cqe)));
+        }
+        let ack_now = !pending || (!leave_in_flight && sqe.flags & SQE_FLAG_FUA == 0);
+        if pending {
+            self.transfers
+                .try_push(
+                    InFlightTransfer {
+                        transfer_id: tid,
+                        shard_id,
+                        driver_gen,
+                        volume_slot: vol.slot_index,
+                        volume_gen: vol.volume_gen,
+                        abs_lba,
+                        user_data: sqe.user_data,
+                        payload: src_block,
+                        write_acked_to_host: ack_now,
+                    },
+                    budget,
+                )
+                .map_err(|_| BlockError::OutOfMemory)?;
+        } else if let Err(status) = self.backend.write_blocks(abs_lba, &[src_block]) {
             let cqe = self.push_cqe(sqe.user_data, device_status(status), sqe.lba, 0, budget)?;
             return Ok((None, Some(cqe)));
         }
-        self.transfers
-            .try_push(
-                InFlightTransfer {
-                    transfer_id: tid,
-                    shard_id,
-                    driver_gen,
-                    volume_slot: vol.slot_index,
-                    volume_gen: vol.volume_gen,
-                    abs_lba,
-                    user_data: sqe.user_data,
-                    is_write: true,
-                    payload: src_block,
-                    write_acked_to_host: ack_now,
-                    persisted_on_media: persisted_now,
-                    retired: retired_now,
-                },
-                budget,
-            )
-            .map_err(|_| BlockError::OutOfMemory)?;
-        self.next_transfer_id += 1;
+        self.next_transfer_id = next;
 
         self.dispatch_priority_log
             .try_push((sqe.priority, sqe.user_data), budget)
             .map_err(|_| BlockError::OutOfMemory)?;
 
         if ack_now {
-            let cqe = BlockCqe {
-                user_data: sqe.user_data,
-                status: BlockStatus::Ok,
-                error_lba: 0,
-                bytes_transferred: N as u32,
-                provenance: EvidenceProvenance::Simulated,
-            };
-            self.completions
-                .try_push(cqe, budget)
-                .map_err(|_| BlockError::OutOfMemory)?;
+            let cqe = self.push_cqe(sqe.user_data, BlockStatus::Ok, 0, N as u32, budget)?;
             return Ok((Some(tid), Some(cqe)));
         }
+        self.deferred_replies += 1;
         Ok((Some(tid), None))
     }
 
-    /// `fos-gla2`: Submit a volume `Flush` on `shard_id`!
-    /// If ANY shard still has an unpersisted write on `(volume_slot, volume_gen)`, HOLDS the Flush
-    /// completion (`Ok(None)`) until all delayed shards confirm stability!
+    /// Wait for this volume's preceding writes on all shards. A later
+    /// submission must not postpone a flush the caller already issued.
     pub fn submit_flush(
         &mut self,
         shard_id: usize,
@@ -984,67 +1031,43 @@ impl<const N: usize, B: BlockBackend<N>> BlockDeviceRuntime<N, B> {
         if shard_id >= self.shard_count || sqe.op != BlockOp::Flush {
             return Err(BlockError::InvalidShard);
         }
+        self.reserve_reply(budget)?;
         let vol = match self.lookup_active_volume(sqe.volume_slot, sqe.volume_gen) {
             Ok(v) => v,
-            Err(st) => {
-                let cqe = BlockCqe {
-                    user_data: sqe.user_data,
-                    status: st,
-                    error_lba: 0,
-                    bytes_transferred: 0,
-                    provenance: EvidenceProvenance::Simulated,
-                };
-                self.completions
-                    .try_push(cqe, budget)
-                    .map_err(|_| BlockError::OutOfMemory)?;
-                return Ok(Some(cqe));
-            }
+            Err(st) => return self.push_cqe(sqe.user_data, st, 0, 0, budget).map(Some),
         };
-        if (vol.rights & VOL_RIGHT_FLUSH) == 0 {
-            let cqe = BlockCqe {
-                user_data: sqe.user_data,
-                status: BlockStatus::Denied,
-                error_lba: 0,
-                bytes_transferred: 0,
-                provenance: EvidenceProvenance::Simulated,
-            };
-            self.completions
-                .try_push(cqe, budget)
-                .map_err(|_| BlockError::OutOfMemory)?;
-            return Ok(Some(cqe));
+        if (vol.rights & VOL_RIGHT_FLUSH) == 0 || sqe.flags != 0 {
+            return self
+                .push_cqe(sqe.user_data, BlockStatus::Denied, 0, 0, budget)
+                .map(Some);
         }
-        let unpersisted = self.transfers.as_slice().iter().any(|t| {
-            t.is_write
-                && t.volume_slot == vol.slot_index
-                && t.volume_gen == vol.volume_gen
-                && !t.persisted_on_media
-        });
-        if unpersisted {
-            self.held_flushes
-                .try_push(
-                    HeldFlush {
-                        shard_id,
-                        volume_slot: vol.slot_index,
-                        volume_gen: vol.volume_gen,
-                        user_data: sqe.user_data,
-                        completed: false,
-                    },
-                    budget,
-                )
-                .map_err(|_| BlockError::OutOfMemory)?;
-            return Ok(None);
-        }
-        let cqe = BlockCqe {
+        let flush = HeldFlush {
+            shard_id,
+            volume_slot: vol.slot_index,
+            volume_gen: vol.volume_gen,
+            before_transfer: self.next_transfer_id,
             user_data: sqe.user_data,
-            status: BlockStatus::Ok,
-            error_lba: 0,
-            bytes_transferred: 0,
-            provenance: EvidenceProvenance::Simulated,
+            outcome: None,
         };
-        self.completions
-            .try_push(cqe, budget)
+        let hold = self.transfers.as_slice().iter().any(|t| flush.waits_for(t));
+        if hold {
+            self.held_flushes
+                .try_reserve(1, budget)
+                .map_err(|_| BlockError::OutOfMemory)?;
+        }
+        if let Err(st) = self.charge_region_budget(sqe.region_id, sqe.priority) {
+            return self.push_cqe(sqe.user_data, st, 0, 0, budget).map(Some);
+        }
+        if !hold {
+            return self
+                .push_cqe(sqe.user_data, BlockStatus::Ok, 0, 0, budget)
+                .map(Some);
+        }
+        self.held_flushes
+            .try_push(flush, budget)
             .map_err(|_| BlockError::OutOfMemory)?;
-        Ok(Some(cqe))
+        self.deferred_replies += 1;
+        Ok(None)
     }
 
     /// `fos-gla2`: Confirm media persistence for delayed transfer `transfer_id`, releasing any
@@ -1055,70 +1078,42 @@ impl<const N: usize, B: BlockBackend<N>> BlockDeviceRuntime<N, B> {
         transfer_id: u64,
         budget: &mut AllocBudget,
     ) -> Result<usize, BlockError> {
-        if !matches!(self.driver_state, DriverState::Active { .. }) {
+        let DriverState::Active { driver_gen } = self.driver_state else {
             return Err(BlockError::DriverFencedOrQuarantined);
-        }
+        };
         let pos = self
             .transfers
             .as_slice()
             .iter()
-            .position(|t| t.transfer_id == transfer_id)
+            .position(|t| t.transfer_id == transfer_id && t.driver_gen == driver_gen)
             .ok_or(BlockError::InvalidTransfer)?;
         let t = self.transfers.as_slice()[pos];
+        self.lookup_active_volume(t.volume_slot, t.volume_gen)
+            .map_err(|_| BlockError::VolumeGenerationStale)?;
         // A refused write changes nothing here: the transfer stays unpersisted
         // and every flush it holds stays held.
+        if self.media_error_lba == Some(t.abs_lba) {
+            return Err(BlockError::Backend(BlockStatus::MediaError));
+        }
         self.backend
             .write_blocks(t.abs_lba, &[t.payload])
             .map_err(BlockError::Backend)?;
+        self.transfers
+            .try_swap_remove(pos)
+            .map_err(|_| BlockError::InvalidTransfer)?;
         if !t.write_acked_to_host {
-            self.completions
-                .try_push(
-                    BlockCqe {
-                        user_data: t.user_data,
-                        status: BlockStatus::Ok,
-                        error_lba: 0,
-                        bytes_transferred: N as u32,
-                        provenance: EvidenceProvenance::Simulated,
-                    },
-                    budget,
-                )
-                .map_err(|_| BlockError::OutOfMemory)?;
-        }
-        if let Some(tm) = self.transfers.get_mut(pos) {
-            tm.write_acked_to_host = true;
-            tm.persisted_on_media = true;
-            tm.retired = true;
+            self.finish_deferred(t.user_data, BlockStatus::Ok, N as u32, budget)?;
         }
         let mut released = 0usize;
         for i in 0..self.held_flushes.len() {
             let hf = self.held_flushes.as_slice()[i];
-            if hf.completed
-                || hf.volume_slot != t.volume_slot
-                || hf.volume_gen != t.volume_gen
-            {
+            if hf.outcome.is_some() || !hf.waits_for(&t) {
                 continue;
             }
-            let still_unpersisted = self.transfers.as_slice().iter().any(|x| {
-                x.is_write
-                    && x.volume_slot == hf.volume_slot
-                    && x.volume_gen == hf.volume_gen
-                    && !x.persisted_on_media
-            });
-            if !still_unpersisted {
-                self.completions
-                    .try_push(
-                        BlockCqe {
-                            user_data: hf.user_data,
-                            status: BlockStatus::Ok,
-                            error_lba: 0,
-                            bytes_transferred: 0,
-                            provenance: EvidenceProvenance::Simulated,
-                        },
-                        budget,
-                    )
-                    .map_err(|_| BlockError::OutOfMemory)?;
+            if !self.transfers.as_slice().iter().any(|x| hf.waits_for(x)) {
+                self.finish_deferred(hf.user_data, BlockStatus::Ok, 0, budget)?;
                 if let Some(hfm) = self.held_flushes.get_mut(i) {
-                    hfm.completed = true;
+                    hfm.outcome = Some(BlockStatus::Ok);
                 }
                 released += 1;
             }
@@ -1142,6 +1137,25 @@ impl<const N: usize, B: BlockBackend<N>> BlockDeviceRuntime<N, B> {
                 vm.revoked = true;
             }
         }
+        // Every unanswered request already owns a completion slot. Refuse
+        // growth here, even on a machine with a functioning allocator.
+        // Reporting the loss does not retire outstanding hardware writes.
+        let mut no_growth = AllocBudget::fail_on(1);
+        for i in 0..self.transfers.len() {
+            let t = &self.transfers.as_slice()[i];
+            if !t.write_acked_to_host {
+                self.finish_deferred(t.user_data, BlockStatus::DeviceGone, 0, &mut no_growth)?;
+            }
+        }
+        for i in 0..self.held_flushes.len() {
+            let flush = self.held_flushes.as_slice()[i];
+            if flush.outcome.is_none() {
+                self.finish_deferred(flush.user_data, BlockStatus::DeviceGone, 0, &mut no_growth)?;
+                if let Some(held) = self.held_flushes.get_mut(i) {
+                    held.outcome = Some(BlockStatus::DeviceGone);
+                }
+            }
+        }
         Ok(driver_gen)
     }
 
@@ -1152,11 +1166,14 @@ impl<const N: usize, B: BlockBackend<N>> BlockDeviceRuntime<N, B> {
         transfer_id: u64,
         retirement_proven: bool,
     ) -> Result<(), BlockError> {
+        let DriverState::LostFencing { fenced_driver_gen } = self.driver_state else {
+            return Err(BlockError::DriverFencedOrQuarantined);
+        };
         let pos = self
             .transfers
             .as_slice()
             .iter()
-            .position(|t| t.transfer_id == transfer_id)
+            .position(|t| t.transfer_id == transfer_id && t.driver_gen == fenced_driver_gen)
             .ok_or(BlockError::InvalidTransfer)?;
         let t = self.transfers.as_slice()[pos];
         if !retirement_proven {
@@ -1171,9 +1188,9 @@ impl<const N: usize, B: BlockBackend<N>> BlockDeviceRuntime<N, B> {
             }
             return Err(BlockError::DriverFencedOrQuarantined);
         }
-        if let Some(tm) = self.transfers.get_mut(pos) {
-            tm.retired = true;
-        }
+        self.transfers
+            .try_swap_remove(pos)
+            .map_err(|_| BlockError::InvalidTransfer)?;
         Ok(())
     }
 
@@ -1183,10 +1200,12 @@ impl<const N: usize, B: BlockBackend<N>> BlockDeviceRuntime<N, B> {
         let DriverState::LostFencing { fenced_driver_gen } = self.driver_state else {
             return Err(BlockError::DriverFencedOrQuarantined);
         };
-        if self.has_unretired_transfers() {
+        if !self.transfers.is_empty() {
             return Err(BlockError::OutstandingTransferNotRetired);
         }
-        let next_gen = fenced_driver_gen + 1;
+        let next_gen = fenced_driver_gen
+            .checked_add(1)
+            .ok_or(BlockError::InvalidConfig)?;
         self.driver_state = DriverState::Active {
             driver_gen: next_gen,
         };
@@ -1212,21 +1231,39 @@ impl<const N: usize, B: BlockBackend<N>> BlockDeviceRuntime<N, B> {
                 }
             }
         }
-        // 2. No completed Flush may precede an unpersisted write on the same volume!
-        for hf in self.held_flushes.as_slice() {
-            if hf.completed {
-                let unpersisted = self.transfers.as_slice().iter().any(|t| {
-                    t.is_write
-                        && t.volume_slot == hf.volume_slot
-                        && t.volume_gen == hf.volume_gen
-                        && !t.persisted_on_media
-                });
-                if unpersisted {
-                    return Err(BlockError::InvariantViolation(
-                        "volume flush completed before delayed shard confirmed stability (fos-gla2)",
-                    ));
+        // Check the barrier against the writes already submitted when it
+        // was issued. A later write cannot invalidate a completed flush.
+        let mut owed = 0usize;
+        if let DriverState::Active { driver_gen } = self.driver_state {
+            for t in self.transfers.as_slice() {
+                if t.driver_gen != driver_gen
+                    || self
+                        .lookup_active_volume(t.volume_slot, t.volume_gen)
+                        .is_err()
+                {
+                    return Err(BlockError::InvariantViolation("stale pending block write"));
                 }
+                owed += usize::from(!t.write_acked_to_host);
             }
+        }
+        for hf in self.held_flushes.as_slice() {
+            let waiting = self.transfers.as_slice().iter().any(|t| hf.waits_for(t));
+            if hf.outcome == Some(BlockStatus::Ok) && waiting {
+                return Err(BlockError::InvariantViolation(
+                    "volume flush completed before delayed shard confirmed stability (fos-gla2)",
+                ));
+            }
+            if hf.outcome.is_none() {
+                if !waiting {
+                    return Err(BlockError::InvariantViolation("stranded volume flush"));
+                }
+                owed += 1;
+            }
+        }
+        if owed != self.deferred_replies
+            || owed > self.completions.capacity() - self.completions.len()
+        {
+            return Err(BlockError::InvariantViolation("unfunded block completion"));
         }
         Ok(())
     }

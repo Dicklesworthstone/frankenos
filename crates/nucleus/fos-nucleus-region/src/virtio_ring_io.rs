@@ -94,8 +94,19 @@ pub fn init_rings(
     mem: &mut impl RingMemory,
     queue_id: u16,
 ) -> Result<(), RingIoError> {
+    init_rings_with(guard, mem, queue_id, AVAIL_F_NO_INTERRUPT)
+}
+
+/// [`init_rings`] with the driver ring's flags: 0 when the driver waits for
+/// the queue's interrupt.
+pub fn init_rings_with(
+    guard: &VirtqueueGuard,
+    mem: &mut impl RingMemory,
+    queue_id: u16,
+    flags: u16,
+) -> Result<(), RingIoError> {
     let f = frames(guard, queue_id)?;
-    mem.write(f.avail, &AVAIL_F_NO_INTERRUPT.to_le_bytes());
+    mem.write(f.avail, &flags.to_le_bytes());
     mem.write(f.avail + IDX, &f.avail_idx.to_le_bytes());
     mem.write(f.used, &0u16.to_le_bytes());
     mem.write(f.used + IDX, &f.used_idx.to_le_bytes());
@@ -211,6 +222,9 @@ pub enum ProbeError {
     Transport(PciError),
     Ring(RingIoError),
     Timeout,
+    /// The queue's MSI-X entry delivered no new interrupt for a request the
+    /// driver waited on.
+    NoInterrupt,
     /// The sector lies at or past the disk's capacity.
     Beyond {
         sector: u64,
@@ -260,6 +274,9 @@ struct Plan<const N: usize> {
     class: VirtioDeviceClass,
     requested: u64,
     lanes: [(u16, ProbeFrames); N],
+    /// The MSI-X entry every queue names, when the driver waits for
+    /// interrupts instead of polling.
+    vector: Option<u16>,
 }
 
 /// One started function with its queues running under the guard.
@@ -268,6 +285,8 @@ struct Session<const N: usize> {
     guard: VirtqueueGuard,
     lanes: [Lane; N],
     budget: AllocBudget,
+    /// Waiting for interrupts: the deliveries counted so far.
+    interrupts: Option<u64>,
 }
 
 impl<const N: usize> Session<N> {
@@ -299,13 +318,18 @@ impl<const N: usize> Session<N> {
             }
             let [desc, avail, used, buffer] = handles;
             guard.create_guarded_queue(queue, PROBE_QUEUE_SIZE, desc, avail, used, &mut budget)?;
-            init_rings(&guard, mem, queue)?;
+            let flags = match plan.vector {
+                Some(_) => 0,
+                None => AVAIL_F_NO_INTERRUPT,
+            };
+            init_rings_with(&guard, mem, queue, flags)?;
             let rings = Rings {
                 desc: frames.desc,
                 driver: frames.avail,
                 device: frames.used,
             };
-            let notify = started.setup_queue(regs, queue, PROBE_QUEUE_SIZE, rings)?;
+            let notify =
+                started.setup_queue_routed(regs, queue, PROBE_QUEUE_SIZE, rings, plan.vector)?;
             *lane = Lane {
                 queue,
                 notify,
@@ -318,6 +342,7 @@ impl<const N: usize> Session<N> {
             guard,
             lanes,
             budget,
+            interrupts: plan.vector.map(|_| 0),
         })
     }
 
@@ -334,13 +359,21 @@ impl<const N: usize> Session<N> {
         Ok(())
     }
 
-    /// Poll `lane` a bounded number of times for its completion.
+    /// Poll `lane` a bounded number of times for its completion; when
+    /// waiting for interrupts, only after one more has been delivered.
     fn wait(
         &mut self,
+        regs: &mut impl Regs,
         mem: &mut impl RingMemory,
         lane: Lane,
         polls: u32,
     ) -> Result<Reaped, ProbeError> {
+        if let Some(seen) = self.interrupts {
+            match regs.wait_interrupt() {
+                Some(delivered) if delivered > seen => self.interrupts = Some(delivered),
+                _ => return Err(ProbeError::NoInterrupt),
+            }
+        }
         for _ in 0..polls {
             if let Some(done) = reap(&mut self.guard, mem, lane.queue, &mut self.budget)? {
                 return Ok(done);
@@ -358,7 +391,7 @@ impl<const N: usize> Session<N> {
         polls: u32,
     ) -> Result<Reaped, ProbeError> {
         self.submit(regs, mem, lane, chain)?;
-        self.wait(mem, lane, polls)
+        self.wait(regs, mem, lane, polls)
     }
 }
 
@@ -414,6 +447,7 @@ const fn single(class: VirtioDeviceClass, queue: u16, frames: ProbeFrames) -> Pl
         class,
         requested: u64::MAX,
         lanes: [(queue, frames)],
+        vector: None,
     }
 }
 
@@ -551,6 +585,7 @@ pub fn write_sectors(
         class: VirtioDeviceClass::Block,
         requested: BLOCK_WRITE_REQUESTED,
         lanes: [(0, frames)],
+        vector: None,
     };
     with_session(layout, plan, regs, mem, |s, regs, mem| {
         let [lane] = s.lanes;
@@ -626,6 +661,37 @@ pub fn read_sectors(
     out: &mut [u8],
     polls: u32,
 ) -> Result<u64, ProbeError> {
+    read_sectors_routed(layout, regs, mem, frames, first, out, (polls, None))
+}
+
+/// [`read_sectors`], with each completion signalled by MSI-X entry `vector`
+/// instead of found by polling: the queue names the entry, read back, and the
+/// driver asks for interrupts. Each request is reaped only after
+/// [`Regs::wait_interrupt`] reports one more delivery, and is refused with
+/// [`ProbeError::NoInterrupt`] otherwise. The entry must be routed to a CPU
+/// interrupt before the call; the device reset at the end leaves the queue
+/// without a vector again.
+pub fn read_sectors_by_interrupt(
+    layout: &Layout,
+    regs: &mut impl Regs,
+    mem: &mut impl RingMemory,
+    frames: ProbeFrames,
+    first: u64,
+    out: &mut [u8],
+    (polls, vector): (u32, u16),
+) -> Result<u64, ProbeError> {
+    read_sectors_routed(layout, regs, mem, frames, first, out, (polls, Some(vector)))
+}
+
+fn read_sectors_routed(
+    layout: &Layout,
+    regs: &mut impl Regs,
+    mem: &mut impl RingMemory,
+    frames: ProbeFrames,
+    first: u64,
+    out: &mut [u8],
+    (polls, vector): (u32, Option<u16>),
+) -> Result<u64, ProbeError> {
     let len = out.len();
     let (sectors, rest) = out.as_chunks_mut::<SECTOR>();
     if sectors.is_empty() || !rest.is_empty() || len as u64 > PAGE {
@@ -633,7 +699,10 @@ pub fn read_sectors(
     }
     let last = first.saturating_add(sectors.len() as u64 - 1);
     let mut copied = 0;
-    let plan = single(VirtioDeviceClass::Block, 0, frames);
+    let plan = Plan {
+        vector,
+        ..single(VirtioDeviceClass::Block, 0, frames)
+    };
     let outcome = with_session(layout, plan, regs, mem, |s, regs, mem| {
         let [lane] = s.lanes;
         let capacity = block_capacity(s, regs, last)?;
@@ -893,6 +962,7 @@ pub fn exchange_frame(
             (NET_RECEIVE, frames.receive),
             (NET_TRANSMIT, frames.transmit),
         ],
+        vector: None,
     };
     with_session(layout, plan, regs, mem, |s, regs, mem| {
         let [rx, tx] = s.lanes;
@@ -903,7 +973,7 @@ pub fn exchange_frame(
         mem.write(frames.transmit.buffer + NET_HEADER as u64, frame);
         let sent = device_read(tx.buffer, 0, (NET_HEADER + frame.len()) as u64);
         s.exchange(regs, mem, tx, &[sent], polls)?;
-        let got = s.wait(mem, rx, polls)?;
+        let got = s.wait(regs, mem, rx, polls)?;
         let len = (got.written as usize)
             .checked_sub(NET_HEADER)
             .filter(|len| *len >= MIN_FRAME)

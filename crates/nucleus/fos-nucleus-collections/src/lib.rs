@@ -97,6 +97,12 @@ impl<T> FallibleVec<T> {
         self.inner.get_mut(index)
     }
 
+    /// Borrow distinct entries without copying either or exposing vector growth.
+    pub fn get_pair_mut(&mut self, a: usize, b: usize) -> Option<(&mut T, &mut T)> {
+        let [first, second] = self.inner.get_disjoint_mut([a, b]).ok()?;
+        Some((first, second))
+    }
+
     /// Fund the next `additional` pushes before a caller publishes any state.
     /// A failed reservation leaves the vector unchanged.
     pub fn try_reserve(
@@ -117,6 +123,21 @@ impl<T> FallibleVec<T> {
     pub fn try_push(&mut self, value: T, budget: &mut AllocBudget) -> Result<(), CollectionError> {
         self.try_reserve(1, budget)?;
         self.inner.push(value);
+        Ok(())
+    }
+
+    /// Preserve relative order. Validate and fund the shift before moving any element.
+    pub fn try_insert(
+        &mut self,
+        index: usize,
+        value: T,
+        budget: &mut AllocBudget,
+    ) -> Result<(), CollectionError> {
+        if index > self.len() {
+            return Err(CollectionError::IndexOutOfBounds);
+        }
+        self.try_reserve(1, budget)?;
+        self.inner.insert(index, value);
         Ok(())
     }
 

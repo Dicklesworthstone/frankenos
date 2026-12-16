@@ -9,7 +9,7 @@
 //! Every change runs in two phases. [`Vm::materialize`] makes an address a slot
 //! boundary at every level. It may allocate, but each child it creates repeats
 //! its parent's owner, so it never changes which mapping owns a page, and a
-//! failure needs only [`Vm::prune`]. [`Vm::assign`] then sets owners over a
+//! failure needs only [`Vm::unsplit`]. [`Vm::assign`] then sets owners over a
 //! range whose boundaries are already materialized, and never allocates.
 //! Four-level x86_64 geometry with 4 KiB base pages. The Arm 16 KiB geometry
 //! (§6.6) is a later variant.
@@ -117,21 +117,42 @@ impl Vm {
         Ok(child)
     }
 
-    /// Make `addr` a slot boundary at every level below `root`.
+    /// Make `addr` a slot boundary at every level below `root`, returning the
+    /// first slot split (if any) so a later failure can undo every new table
+    /// via [`Vm::unsplit`] without touching pre-existing tables.
     pub(crate) fn materialize(
         &mut self,
         root: usize,
         addr: u64,
         alloc: &mut AllocBudget,
-    ) -> Result<(), VmError> {
+    ) -> Result<Option<Split>, VmError> {
         let mut table = root;
+        let mut first = None;
         loop {
             let t = self.table(table).ok_or(VmError::Stale)?;
             let width = slot_span(t.level);
             if addr.is_multiple_of(width) {
-                return Ok(());
+                return Ok(first);
             }
-            table = self.child(table, ((addr - t.base) / width) as usize, alloc)?;
+            let index = ((addr - t.base) / width) as usize;
+            let slot = t.slots[index];
+            table = match slot.child {
+                Some(child) => child,
+                None => match self.child(table, index, alloc) {
+                    Ok(child) => {
+                        first.get_or_insert(Split {
+                            table,
+                            index,
+                            owner: slot.mapping,
+                        });
+                        child
+                    }
+                    Err(e) => {
+                        self.unsplit(first);
+                        return Err(e);
+                    }
+                },
+            };
         }
     }
 
@@ -190,19 +211,11 @@ impl Vm {
         }
     }
 
-    /// Release every empty table below `table` (after a failed materialize).
-    pub(crate) fn prune(&mut self, table: usize) {
-        for i in 0..FANOUT {
-            let Some(child) = self.table(table).and_then(|t| t.slots[i].child) else {
-                continue;
-            };
-            self.prune(child);
-            if self.empty(child) {
-                self.free(child);
-                if let Some(s) = self.slot_mut(table, i) {
-                    *s = Slot::default();
-                }
-            }
+    /// Undo a sequence of boundary splits in reverse order so descendant splits
+    /// are freed before ancestor splits.
+    pub(crate) fn unsplit_all(&mut self, splits: &[Option<Split>]) {
+        for &split in splits.iter().rev() {
+            self.unsplit(split);
         }
     }
 

@@ -771,7 +771,12 @@ impl Vm {
         }
         self.afford(req.region, MAPPING_BYTES)?;
         let table = self.space(a.space)?.table;
-        self.boundaries(table, &[range.0, range.1], alloc)?;
+        let splits = self.boundaries(table, [range.0, range.1], alloc)?;
+        // Re-check when `req.region` is also `space.home` and just paid for page tables.
+        if let Err(e) = self.afford(req.region, MAPPING_BYTES) {
+            self.unsplit_all(&splits);
+            return Err(e);
+        }
         let id = MappingId(self.mappings.len());
         if let Err(e) = self.mappings.try_push(
             Some(Mapping {
@@ -788,12 +793,12 @@ impl Vm {
             }),
             alloc,
         ) {
-            self.prune(table);
+            self.unsplit_all(&splits);
             return Err(e.into());
         }
         if let Err(e) = self.region_mut(req.region)?.list.try_push(id, alloc) {
             self.mappings.pop();
-            self.prune(table);
+            self.unsplit_all(&splits);
             return Err(e.into());
         }
         self.assign(table, range.0, range.1, Some(id));
@@ -836,6 +841,12 @@ impl Vm {
         alloc: &mut AllocBudget,
     ) -> Result<(), VmError> {
         let (s, e) = self.direct_range(area, AreaRights::UNMAP, start, len)?;
+        if !self
+            .mappings()
+            .any(|(_, m)| m.area == area && overlaps((m.start, m.end), (s, e)))
+        {
+            return Ok(());
+        }
         let space = self.area(area).ok_or(VmError::Stale)?.space;
         let table = self.space(space)?.table;
         let split = self
@@ -850,8 +861,13 @@ impl Vm {
             }
             self.afford(m.region, MAPPING_BYTES)?;
         }
-        self.boundaries(table, &[s, e], alloc)?;
+        let splits = self.boundaries(table, [s, e], alloc)?;
         if let Some((_, m)) = split {
+            // Re-check when `m.region` is also `space.home` and just paid for page tables.
+            if let Err(err) = self.afford(m.region, MAPPING_BYTES) {
+                self.unsplit_all(&splits);
+                return Err(err);
+            }
             let right = MappingId(self.mappings.len());
             if let Err(err) = self.mappings.try_push(
                 Some(Mapping {
@@ -861,12 +877,12 @@ impl Vm {
                 }),
                 alloc,
             ) {
-                self.prune(table);
+                self.unsplit_all(&splits);
                 return Err(err.into());
             }
             if let Err(err) = self.region_mut(m.region)?.list.try_push(right, alloc) {
                 self.mappings.pop();
-                self.prune(table);
+                self.unsplit_all(&splits);
                 return Err(err.into());
             }
             self.assign(table, e, m.end, Some(right));
@@ -1010,20 +1026,23 @@ impl Vm {
     }
 
     /// Phase one of every table change: make each address a slot boundary.
-    /// On failure only empty tables are new, and they are released.
+    /// On failure every table created by this call is released and its parent
+    /// slot restored, leaving pre-existing tables untouched.
     fn boundaries(
         &mut self,
         table: usize,
-        addrs: &[u64],
+        addrs: [u64; 2],
         alloc: &mut AllocBudget,
-    ) -> Result<(), VmError> {
-        for &addr in addrs {
-            if let Err(e) = self.materialize(table, addr, alloc) {
-                self.prune(table);
+    ) -> Result<[Option<table::Split>; 2], VmError> {
+        let s0 = self.materialize(table, addrs[0], alloc)?;
+        let s1 = match self.materialize(table, addrs[1], alloc) {
+            Ok(split) => split,
+            Err(e) => {
+                self.unsplit(s0);
                 return Err(e);
             }
-        }
-        Ok(())
+        };
+        Ok([s0, s1])
     }
 
     fn census_shape(&self) -> Result<(), CensusFault> {

@@ -132,6 +132,28 @@ fn fos_c6l_fallible_vec_and_map_match_std_models_and_rollback_on_alloc_failure()
     assert_eq!(fv.as_slice(), &[10, 20, 30, 40, 50]);
     fv.try_remove_range(1..3).unwrap();
     assert_eq!(fv.as_slice(), &[10, 40, 50]);
+
+    let mut model = fv.as_slice().to_vec();
+    for (index, value) in [(0, 0), (2, 30), (5, 60)] {
+        model.insert(index, value);
+        fv.try_insert(index, value, &mut budget).unwrap();
+        assert_eq!(fv.as_slice(), model);
+    }
+    while fv.len() < fv.capacity() {
+        fv.try_push(70, &mut budget).unwrap();
+    }
+    let full = fv.clone();
+    let mut fail = AllocBudget::fail_on(1);
+    assert_eq!(
+        fv.try_insert(fv.len() + 1, 20, &mut fail),
+        Err(CollectionError::IndexOutOfBounds)
+    );
+    assert_eq!(fail.allocations, 0);
+    assert_eq!(
+        fv.try_insert(2, 20, &mut fail),
+        Err(CollectionError::AllocFailed)
+    );
+    assert_eq!(fv, full);
 }
 
 #[test]

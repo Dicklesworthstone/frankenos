@@ -487,6 +487,121 @@ fn nuc05_limits_budget_and_allocation_failure() {
         failed += 1;
     }
     assert!((3..16).contains(&failed), "{failed} growth sites");
+
+    // Regression: when `req.region == space.home`, `vm_map` MUST NOT exceed
+    // `home`'s budget after charging the page tables it creates, and MUST roll
+    // back every split table cleanly on refusal!
+    let mut same = Vm::new();
+    // Exact room for root area + root table + 3 tables for a 1-page mapping,
+    // leaving 0 bytes for MAPPING_BYTES.
+    let tight_home = same
+        .region_open(AREA_BYTES + 4 * PAGE, &mut alloc())
+        .unwrap();
+    let (sp, rt) = same
+        .space_create(tight_home, BASE, TOP, &mut alloc())
+        .unwrap();
+    let obj = same
+        .vmo_create(tight_home, 512, ObjectKind::Anonymous, false, &mut alloc())
+        .unwrap();
+    let before = (
+        snapshot(&same, &[tight_home]),
+        [1, 2, 3].map(|l| same.tables_at(sp, l)),
+    );
+    assert_eq!(
+        same.vm_map(rt, obj, req(BASE, 1, Perm::R, tight_home), &mut alloc()),
+        Err(VmError::NoMemory)
+    );
+    assert_eq!(
+        (
+            snapshot(&same, &[tight_home]),
+            [1, 2, 3].map(|l| same.tables_at(sp, l)),
+        ),
+        before
+    );
+    assert_eq!(same.census(), Ok(()));
+
+    // Regression: splitting a 2 MiB-aligned mapping owned by `space.home` where
+    // `home` can pay the split leaf table (PAGE) but NOT `PAGE + MAPPING_BYTES`
+    // MUST fail closed and unsplit the newly allocated uniform L1 table!
+    let mut same_unmap = Vm::new();
+    // Room for root area + root table + L3 + L2 + 1 mapping + 1 leaf table,
+    // short of the 2nd MAPPING_BYTES for the split right-hand mapping.
+    let home_u = same_unmap
+        .region_open(AREA_BYTES + 4 * PAGE + MAPPING_BYTES, &mut alloc())
+        .unwrap();
+    let (sp_u, rt_u) = same_unmap
+        .space_create(home_u, BASE, TOP, &mut alloc())
+        .unwrap();
+    let big_u = same_unmap
+        .vmo_create(home_u, 512, ObjectKind::Anonymous, false, &mut alloc())
+        .unwrap();
+    same_unmap
+        .vm_map(rt_u, big_u, req(BASE, 512, Perm::R, home_u), &mut alloc())
+        .unwrap();
+    let before_u = (
+        snapshot(&same_unmap, &[home_u]),
+        [1, 2, 3].map(|l| same_unmap.tables_at(sp_u, l)),
+    );
+    assert_eq!(before_u.1, [0, 1, 1]);
+    assert_eq!(
+        same_unmap.vm_unmap(rt_u, BASE + PAGE, PAGE, &mut alloc()),
+        Err(VmError::NoMemory)
+    );
+    assert_eq!(
+        (
+            snapshot(&same_unmap, &[home_u]),
+            [1, 2, 3].map(|l| same_unmap.tables_at(sp_u, l)),
+        ),
+        before_u
+    );
+    assert_eq!(same_unmap.census(), Ok(()));
+
+    // Regression: allocation failure at every growth site during a split
+    // `vm_unmap` of a 2 MiB-aligned reservation MUST roll back the newly split
+    // non-empty leaf table and refund its charge!
+    let mut unmap_failed = 0;
+    for nth in 1..=8 {
+        let mut fu = world();
+        // Fill `tables`, `mappings`, and `owner.list` to exact power-of-two
+        // capacity (4) so every split allocation triggers a real growth!
+        let _ = fu.vm.space_create(fu.home, BASE, TOP, &mut alloc()).unwrap();
+        let big = fu
+            .vm
+            .vmo_create(fu.home, 512, ObjectKind::Anonymous, false, &mut alloc())
+            .unwrap();
+        for i in 0..4u64 {
+            fu.vm
+                .vm_map(
+                    fu.root,
+                    big,
+                    req(BASE + i * 2 * MIB, 512, Perm::R, fu.owner),
+                    &mut alloc(),
+                )
+                .unwrap();
+        }
+        let before_fu = (
+            snapshot(&fu.vm, &[fu.home, fu.owner]),
+            [1, 2, 3].map(|l| fu.vm.tables_at(fu.space, l)),
+        );
+        assert_eq!(before_fu.1, [0, 1, 1]);
+        let got = fu
+            .vm
+            .vm_unmap(fu.root, BASE + PAGE, PAGE, &mut AllocBudget::fail_on(nth));
+        assert_eq!(fu.vm.census(), Ok(()), "unmap split failure at growth {nth}");
+        if got.is_ok() {
+            break;
+        }
+        assert_eq!(got, Err(VmError::NoMemory));
+        assert_eq!(
+            (
+                snapshot(&fu.vm, &[fu.home, fu.owner]),
+                [1, 2, 3].map(|l| fu.vm.tables_at(fu.space, l)),
+            ),
+            before_fu
+        );
+        unmap_failed += 1;
+    }
+    assert!((3..8).contains(&unmap_failed), "{unmap_failed} unmap growth sites");
 }
 
 /// An independent sequential reference: a flat list of ranges per space.

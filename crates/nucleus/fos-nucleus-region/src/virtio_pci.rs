@@ -40,6 +40,7 @@ pub mod common {
     pub const CONFIG_GENERATION: u64 = 0x15;
     pub const QUEUE_SELECT: u64 = 0x16;
     pub const QUEUE_SIZE: u64 = 0x18;
+    pub const QUEUE_MSIX_VECTOR: u64 = 0x1A;
     pub const QUEUE_ENABLE: u64 = 0x1C;
     pub const QUEUE_NOTIFY_OFF: u64 = 0x1E;
     pub const QUEUE_DESC: u64 = 0x20;
@@ -104,7 +105,17 @@ impl Width {
 pub trait Regs {
     fn read(&mut self, pa: u64, width: Width) -> u32;
     fn write(&mut self, pa: u64, width: Width, value: u32);
+    /// Wait, bounded, for the interrupt of the MSI-X entry a queue names
+    /// ([`Started::setup_queue_routed`]): how many that entry has delivered
+    /// since it was routed, or `None` when none arrived. A function whose
+    /// entries nobody routed never waits.
+    fn wait_interrupt(&mut self) -> Option<u64> {
+        None
+    }
 }
+
+/// A queue's or the configuration's MSI-X vector: none.
+pub const NO_VECTOR: u16 = 0xFFFF;
 
 /// A BAR as the PCI enumerator sized it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,6 +163,12 @@ pub enum PciError {
         max: u32,
     },
     QueueEnabled(u16),
+    /// The queue's MSI-X vector did not read back as written: the device
+    /// refused the entry.
+    QueueVector {
+        asked: u16,
+        read: u32,
+    },
     Misaligned,
     NotifyOutsideWindow(u64),
     ConfigOutsideWindow,
@@ -597,6 +614,21 @@ impl Started {
         size: u16,
         rings: Rings,
     ) -> Result<u64, PciError> {
+        self.setup_queue_routed(regs, index, size, rings, None)
+    }
+
+    /// [`Self::setup_queue`], naming MSI-X entry `vector` for the queue's
+    /// completions before it is enabled, confirmed by readback (virtio 1.2
+    /// §4.1.5.1.3); `None` leaves the queue without a vector, as reset left
+    /// it.
+    pub fn setup_queue_routed(
+        &mut self,
+        regs: &mut impl Regs,
+        index: u16,
+        size: u16,
+        rings: Rings,
+        vector: Option<u16>,
+    ) -> Result<u64, PciError> {
         self.live()?;
         let base = self.layout.common.pa;
         let reg = move |offset: u64| base + offset;
@@ -633,6 +665,13 @@ impl Started {
         ] {
             regs.write(reg(offset), Width::B4, pa as u32);
             regs.write(reg(offset + 4), Width::B4, (pa >> 32) as u32);
+        }
+        if let Some(asked) = vector {
+            regs.write(reg(common::QUEUE_MSIX_VECTOR), Width::B2, u32::from(asked));
+            let read = regs.read(reg(common::QUEUE_MSIX_VECTOR), Width::B2);
+            if asked == NO_VECTOR || read != u32::from(asked) {
+                return Err(self.fail(regs, PciError::QueueVector { asked, read }));
+            }
         }
         regs.write(reg(common::QUEUE_ENABLE), Width::B2, 1);
         Ok(self.layout.notify.pa + at)

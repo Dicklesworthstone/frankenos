@@ -719,7 +719,9 @@ fn exercise_boot_heap(base: usize) {
 fn nucleus_boot_requires_live_resumes_and_balanced_accounting() {
     use fos_boot::nucleus::{PageRuns, run};
     check_idle_timer_wakeups();
+    check_finalizer_order();
     check_region_timer_retirement();
+    check_remote_wake_transfer();
     let pages = PageRuns::new();
     assert_eq!(pages.take(0, 1), None);
     assert_eq!(pages.take(4096, 8192), None);
@@ -901,6 +903,237 @@ fn check_idle_timer_wakeups() {
                 257 * WHEEL_TICK_NS
             ]
         );
+    }
+}
+
+// All four tickets fit exactly through the last deadline. Drive each
+// completion on the virtual clock and vary the arrival order independently.
+fn check_finalizer_order() {
+    use fos_frame_sync::{AllocBudget, NoopYield};
+    use fos_nucleus_sched::{CpuTopology, DispatchAction, FinalizerWork, SchedError, Scheduler};
+
+    for seed in 0..4 {
+        let trace = fos_lab::cpu::run(1, &[0; 5], |cpu| {
+            let mut b = AllocBudget::unlimited();
+            let mut s = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 2, &mut b).unwrap();
+            let mut batch = [(1, 2, 40), (2, 2, 30), (3, 4, 60), (4, 3, 20)];
+            batch.rotate_left(seed);
+            for (ticket, priority, deadline) in batch {
+                let item = FinalizerWork {
+                    region: 1,
+                    group: 1,
+                    protected_ticket_id: ticket,
+                    inherited_priority: priority,
+                    deadline_ns: deadline,
+                    work_ns: 1,
+                    debited: false,
+                };
+                if s.cpu(0).unwrap().finalizers.is_empty() {
+                    assert_eq!(
+                        s.admit_finalizer(0, item, &mut AllocBudget::fail_on(2), &NoopYield),
+                        Err(SchedError::OutOfMemory)
+                    );
+                    assert!(s.cpu(0).unwrap().finalizers.is_empty());
+                }
+                s.admit_finalizer(0, item, &mut b, &NoopYield).unwrap();
+            }
+            for (ticket, finish) in [(3, 1), (4, 2), (2, 3), (1, 4)] {
+                assert!(
+                    matches!(
+                        s.dispatch_cpu(0, &mut b, &NoopYield),
+                        Ok(DispatchAction::RunFinalizer { ticket_id, .. }) if ticket_id == ticket
+                    ),
+                    "seed={seed} expected ticket {ticket}"
+                );
+                cpu.sleep_until(finish)?;
+                assert_eq!(s.cpu(0).unwrap().now_ns, cpu.tick());
+            }
+            assert_eq!(s.debited_tickets(), &[3, 4, 2, 1]);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            trace.iter().map(|t| t.tick).collect::<Vec<_>>(),
+            [0, 1, 2, 3, 4]
+        );
+    }
+}
+
+// CPU 0 parks, CPU 1 fills the inbox, CPU 0 drains, then CPU 1 takes
+// the ready thread. Keep the lab's borrow guard local to each turn.
+fn check_remote_wake_transfer() {
+    use fos_frame_sync::{AllocBudget, NoopYield};
+    use fos_nucleus_sched::{
+        BudgetMode, CpuTopology, DispatchAction, ExhaustionPolicy, LaneKind, SchedError, Scheduler,
+        SchedulerOracle, ThreadSpec,
+    };
+    use std::sync::Mutex;
+
+    // The last two turns retry a refused yield on CPU 1 after CPU 0
+    // has checked the incumbent and tried to find work of its own.
+    let schedule = [0, 1, 2, 0, 1, 0, 1, 0];
+    for direct in [false, true] {
+        let mut budget = AllocBudget::unlimited();
+        let mut cpus = [
+            CpuTopology::uniform(0, 0, 0),
+            CpuTopology::uniform(1, 0, 0),
+            CpuTopology::uniform(2, 0, 0),
+        ];
+        cpus[0].capacity = 512;
+        cpus[1].capacity = 1536;
+        cpus[2].leased_to = Some(2);
+        let mut sched = Scheduler::try_new(&cpus, 2, &mut budget).unwrap();
+        sched.add_group(1, 100, Some(1), &mut budget).unwrap();
+        sched.add_group(2, 100, None, &mut budget).unwrap();
+        sched
+            .spawn_thread(
+                ThreadSpec {
+                    id: 7,
+                    home_region: 1,
+                    group: 1,
+                    base_priority: 4,
+                    budget_ceiling: 7,
+                    lane: LaneKind::Ready,
+                    deadline_ns: None,
+                    cancel_severity: 0,
+                    initial_cpu: 0,
+                    home_node: 0,
+                    pinned: false,
+                    budget: BudgetMode::Own {
+                        remaining_ns: 1001,
+                        exhaustion: ExhaustionPolicy::Throttle,
+                    },
+                },
+                &mut budget,
+                &NoopYield,
+            )
+            .unwrap();
+        let state = Mutex::new(sched);
+        let turns = fos_lab::cpu::run(3, &schedule, |cpu| {
+            let mut budget = AllocBudget::unlimited();
+            if cpu.id() == 2 {
+                // The wake is published, but CPU 0 has not drained it.
+                // Even an exact slot generation cannot change the lease.
+                let mut s = state.lock().unwrap();
+                let pending = s.thread(7).unwrap().clone();
+                assert_eq!(
+                    s.direct_dispatch_slot(2, 7, 0, 4, &mut budget, &NoopYield),
+                    Err(SchedError::WrongState)
+                );
+                assert_eq!(s.thread(7).unwrap(), &pending);
+                assert_eq!(s.cpu(2).unwrap().current, None);
+                SchedulerOracle::verify(&s).unwrap();
+                return Ok(());
+            }
+            if cpu.id() == 0 {
+                {
+                    let mut s = state.lock().unwrap();
+                    s.dispatch_cpu(0, &mut budget, &NoopYield).unwrap();
+                    // Half a nominal unit follows the thread through the
+                    // blocked wake, remote handoff and refused local yield.
+                    assert_eq!(s.compute_next_deadline(0), Ok(Some(2002)));
+                    let half = s.on_timer_tick(0, 1, &mut budget, &NoopYield).unwrap();
+                    assert_eq!(half.charged_ns, 0);
+                    assert_eq!(
+                        s.block_current(0, false, &mut budget, &NoopYield),
+                        Ok((7, None))
+                    );
+                }
+                cpu.yield_now()?;
+                {
+                    let mut s = state.lock().unwrap();
+                    assert_eq!(
+                        s.drain_inbox(0, &mut AllocBudget::fail_on(1), &NoopYield),
+                        Err(SchedError::OutOfMemory)
+                    );
+                    assert_eq!(s.drain_inbox(0, &mut budget, &NoopYield), Ok(1));
+                    assert_eq!(s.cpu(0).unwrap().local_threads.as_slice(), &[7]);
+                    SchedulerOracle::verify(&s).unwrap();
+                }
+                cpu.yield_now()?;
+                for generation in [5, 8] {
+                    if generation == 8 {
+                        cpu.yield_now()?;
+                    }
+                    let mut s = state.lock().unwrap();
+                    assert!(matches!(
+                        s.dispatch_cpu(0, &mut budget, &NoopYield),
+                        Ok(DispatchAction::Idle { .. })
+                    ));
+                    assert_eq!(s.cpu(1).unwrap().current, Some(7));
+                    assert_eq!(s.compute_next_deadline(1), Ok(Some(667)));
+                    let slot = s.group(1).unwrap().slots.slots.as_slice()[0];
+                    assert_eq!((slot.generation, slot.occupant), (generation, Some(7)));
+                    SchedulerOracle::verify(&s).unwrap();
+                }
+            } else {
+                {
+                    let mut s = state.lock().unwrap();
+                    for generation in [2, 3] {
+                        assert_eq!(s.wake_remote(7, &NoopYield), Ok((0, true, generation)));
+                    }
+                    assert_eq!(s.wake_remote(7, &NoopYield), Err(SchedError::InboxFull));
+                }
+                cpu.yield_now()?;
+                let mut s = state.lock().unwrap();
+                let transfer = |s: &mut Scheduler, budget: &mut AllocBudget| {
+                    if direct {
+                        // Initial generation 1, acquisition 2, release 3, acknowledgement 4.
+                        s.direct_dispatch_slot(1, 7, 0, 4, budget, &NoopYield)
+                    } else {
+                        s.dispatch_cpu(1, budget, &NoopYield)
+                    }
+                };
+                assert_eq!(
+                    transfer(&mut s, &mut AllocBudget::fail_on(2)),
+                    Err(SchedError::OutOfMemory)
+                );
+                assert_eq!(s.cpu(0).unwrap().local_threads.as_slice(), &[7]);
+                SchedulerOracle::verify(&s).unwrap();
+                assert!(matches!(
+                    transfer(&mut s, &mut budget),
+                    Ok(DispatchAction::Switch { to: 7, .. })
+                ));
+                let slot = s.group(1).unwrap().slots.slots.as_slice()[0];
+                assert_eq!((slot.generation, slot.occupant), (5, Some(7)));
+                // CPU 1 has never enqueued a thread. Refuse the first
+                // queue growth after acquiring the local lock.
+                assert_eq!(
+                    s.yield_current(1, 7, &mut AllocBudget::fail_on(2), &NoopYield),
+                    Err(SchedError::OutOfMemory)
+                );
+                drop(s);
+                cpu.yield_now()?;
+                let mut s = state.lock().unwrap();
+                assert!(matches!(
+                    s.yield_current(1, 7, &mut budget, &NoopYield),
+                    Ok(DispatchAction::Switch {
+                        from: Some(7),
+                        to: 7,
+                        ..
+                    })
+                ));
+                // 1/2 + 666 * 3/2 = 999 1/2. One more ns spends exactly
+                // the remaining 1 1/2 units, independent of tick partition.
+                if direct {
+                    let partial = s.on_timer_tick(1, 666, &mut budget, &NoopYield).unwrap();
+                    assert_eq!(partial.charged_ns, 999);
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(turns.iter().map(|t| t.cpu).collect::<Vec<_>>(), schedule);
+        let mut s = state.into_inner().unwrap();
+        let last = s.on_timer_tick(1, 667, &mut budget, &NoopYield).unwrap();
+        assert_eq!(last.charged_ns, if direct { 2 } else { 1001 });
+        assert!(matches!(
+            last.action,
+            DispatchAction::Idle { from: Some(7), .. }
+        ));
+        assert_eq!(s.thread(7).unwrap().total_runtime_ns, 1001);
+        assert_eq!(s.cpu(1).unwrap().total_dispatched_ns, 667);
+        SchedulerOracle::verify(&s).unwrap();
     }
 }
 

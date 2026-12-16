@@ -46,6 +46,8 @@ fn spec(
 /// alternate cleanly across timer ticks with exact runtime accounting and tickless deadlines.
 #[test]
 fn two_thread_timer_driven_preemption_and_tickless_deadlines() {
+    check_capacity_clock();
+    check_yield_commit(false);
     check_timer_retries();
     check_timer_ports();
     let mut budget = AllocBudget::unlimited();
@@ -166,12 +168,180 @@ fn two_thread_timer_driven_preemption_and_tickless_deadlines() {
     SchedulerOracle::verify(&sched).unwrap();
 }
 
+fn check_capacity_clock() {
+    let mut b = AllocBudget::unlimited();
+    for (capacity, quantum) in [(512, 8_000_000), (1536, 2_666_667), (2048, 2_000_000)] {
+        let cpu = CpuTopology {
+            capacity,
+            ..CpuTopology::uniform(0, 0, 0)
+        };
+        let mut s = Scheduler::try_new(&[cpu], 2, &mut b).unwrap();
+        s.add_group(1, 100, None, &mut b).unwrap();
+        for id in [1, 2] {
+            s.spawn_thread(spec(id, 1, 4, LaneKind::Ready, 0, None), &mut b, &NoopYield)
+                .unwrap();
+        }
+        s.dispatch_cpu(0, &mut b, &NoopYield).unwrap();
+        assert_eq!(s.compute_next_deadline(0), Ok(Some(quantum)));
+        for now in [1, 2, 3, quantum - 1] {
+            let tick = s.on_timer_tick(0, now, &mut b, &NoopYield).unwrap();
+            assert!(matches!(
+                tick.action,
+                DispatchAction::Continue { thread: 1, .. }
+            ));
+            assert_eq!(
+                s.thread(1).unwrap().total_runtime_ns,
+                now * u64::from(capacity) / 1024
+            );
+            assert_eq!(s.compute_next_deadline(0), Ok(Some(quantum)));
+        }
+        let tick = s.on_timer_tick(0, quantum, &mut b, &NoopYield).unwrap();
+        assert!(matches!(tick.action, DispatchAction::Switch { to: 2, .. }));
+        assert_eq!(s.thread(1).unwrap().total_runtime_ns, DEFAULT_TIMESLICE_NS);
+        assert_eq!(s.cpu(0).unwrap().total_dispatched_ns, quantum);
+        SchedulerOracle::verify(&s).unwrap();
+    }
+
+    // At nominal speed even the largest clock delta must survive scaling.
+    let mut s = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 2, &mut b).unwrap();
+    s.add_group(1, 100, None, &mut b).unwrap();
+    s.spawn_thread(spec(1, 1, 4, LaneKind::Ready, 0, None), &mut b, &NoopYield)
+        .unwrap();
+    s.dispatch_cpu(0, &mut b, &NoopYield).unwrap();
+    let late = s.on_timer_tick(0, u64::MAX, &mut b, &NoopYield).unwrap();
+    assert_eq!(late.charged_ns, u64::MAX / 4);
+    assert_eq!(s.group(1).unwrap().total_service_ns, u64::MAX);
+    assert_eq!(s.group(1).unwrap().deficit_ns, i64::MIN);
+    SchedulerOracle::verify(&s).unwrap();
+
+    // Both shares fit easily even when the intermediate product does not.
+    let mut cpus = [CpuTopology::uniform(0, 0, 0), CpuTopology::uniform(1, 0, 0)];
+    cpus[0].capacity = 512;
+    cpus[1].capacity = 1536;
+    let mut s = Scheduler::try_new(&cpus, 2, &mut b).unwrap();
+    s.add_group(1, 1 << 50, None, &mut b).unwrap();
+    for (id, cpu) in [(1, 0), (2, 1)] {
+        s.spawn_thread(
+            spec(id, 1, 4, LaneKind::Ready, cpu, None),
+            &mut b,
+            &NoopYield,
+        )
+        .unwrap();
+    }
+    s.rebalance(0, &mut b).unwrap();
+    assert_eq!(
+        s.group(1).unwrap().per_cpu_share.as_slice(),
+        &[1 << 58, 3 << 58]
+    );
+    assert_eq!(s.group(1).unwrap().fractional_credit, 0);
+}
+
+// Start each cut with the same capacity. A refusal must be retryable
+// by the original caller, even when a finalizer would have won.
+fn check_yield_commit(finalizer: bool) {
+    for nth in 1..=5 {
+        let mut budget = AllocBudget::unlimited();
+        let mut s = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 2, &mut budget).unwrap();
+        s.add_group(1, 100, Some(1), &mut budget).unwrap();
+        for id in [1, 2] {
+            s.spawn_thread(
+                spec(id, 1, 4, LaneKind::Ready, 0, None),
+                &mut budget,
+                &NoopYield,
+            )
+            .unwrap();
+        }
+        s.dispatch_cpu(0, &mut budget, &NoopYield).unwrap();
+        s.on_timer_tick(0, 17, &mut budget, &NoopYield).unwrap();
+        if finalizer {
+            s.admit_finalizer(
+                0,
+                FinalizerWork {
+                    region: 1,
+                    group: 1,
+                    inherited_priority: 7,
+                    protected_ticket_id: 42,
+                    work_ns: 5,
+                    deadline_ns: 100,
+                    debited: false,
+                },
+                &mut budget,
+                &NoopYield,
+            )
+            .unwrap();
+        }
+        let caller = s.thread(1).unwrap().clone();
+        let slot = s.group(1).unwrap().slots.slots.as_slice()[0];
+        let deadline = s.cpu(0).unwrap().slice_deadline_ns;
+        let attempt = s.yield_current(0, 1, &mut AllocBudget::fail_on(nth), &NoopYield);
+        let refused = attempt == Err(SchedError::OutOfMemory);
+        let action = if refused {
+            let rq = s.cpu(0).unwrap();
+            assert_eq!(rq.current, Some(1), "lost caller on cut {nth}");
+            assert_eq!(rq.slice_deadline_ns, deadline);
+            assert_eq!(rq.now_ns, 17);
+            assert_eq!(rq.local_threads.as_slice(), &[2]);
+            assert_eq!(rq.finalizers.len(), usize::from(finalizer));
+            assert!(s.debited_tickets().is_empty());
+            assert_eq!(s.thread(1).unwrap(), &caller);
+            assert_eq!(s.group(1).unwrap().slots.slots.as_slice()[0], slot);
+            SchedulerOracle::verify(&s).unwrap();
+            s.yield_current(0, 1, &mut budget, &NoopYield).unwrap()
+        } else {
+            attempt.unwrap()
+        };
+        if finalizer {
+            assert!(
+                matches!(
+                    action,
+                    DispatchAction::RunFinalizer {
+                        from: Some(1),
+                        ticket_id: 42,
+                        next_deadline_ns: Some(22),
+                        ..
+                    }
+                ),
+                "{action:?}"
+            );
+            assert_eq!(s.cpu(0).unwrap().now_ns, 22);
+            assert_eq!(s.debited_tickets(), &[42]);
+            assert!(s.cpu(0).unwrap().finalizers.is_empty());
+            assert!(s.group(1).unwrap().slots.has_free_slot());
+            assert!(matches!(
+                s.dispatch_cpu(0, &mut budget, &NoopYield),
+                Ok(DispatchAction::Switch { to: 2, .. })
+            ));
+        } else {
+            assert!(matches!(
+                action,
+                DispatchAction::Switch {
+                    from: Some(1),
+                    to: 2,
+                    ..
+                }
+            ));
+            assert_eq!(s.cpu(0).unwrap().now_ns, 17);
+        }
+        assert_eq!(s.cpu(0).unwrap().local_threads.as_slice(), &[1]);
+        assert_eq!(s.thread(1).unwrap().total_runtime_ns, 17);
+        SchedulerOracle::verify(&s).unwrap();
+        if !refused {
+            assert!(nth > 1);
+            return;
+        }
+    }
+    panic!("no funded yield in the fault sweep");
+}
+
 /// `fos-7dr8`: Race a remote lock-free `MpscInbox` wake with queue removal and idle entry;
 /// require one runnable instance and eventual dispatch, and prove the oracle catches a seeded
 /// duplicate runnable instance.
 #[test]
 fn fos_7dr8_remote_wake_queue_removal_idle_race_and_duplicate_oracle() {
+    check_wake_order();
+    check_lease_placement();
     check_wait_retries();
+    check_full_inbox();
     let mut budget = AllocBudget::unlimited();
     let hook = NoopYield;
     let topo = [CpuTopology::uniform(0, 0, 0), CpuTopology::uniform(1, 0, 0)];
@@ -221,10 +391,174 @@ fn fos_7dr8_remote_wake_queue_removal_idle_race_and_duplicate_oracle() {
     );
 }
 
+fn check_wake_order() {
+    for lane in [LaneKind::Ready, LaneKind::Timed, LaneKind::Cancel] {
+        let mut b = AllocBudget::unlimited();
+        let mut s = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 2, &mut b).unwrap();
+        s.add_group(1, 100, None, &mut b).unwrap();
+        let peer = |id| spec(id, 1, 4, lane, 0, Some(100));
+        s.spawn_thread(peer(1), &mut b, &NoopYield).unwrap();
+        s.dispatch_cpu(0, &mut b, &NoopYield).unwrap();
+        s.block_current(0, false, &mut b, &NoopYield).unwrap();
+        s.spawn_thread(peer(2), &mut b, &NoopYield).unwrap();
+        s.wake_remote(1, &NoopYield).unwrap();
+        s.spawn_thread(peer(3), &mut b, &NoopYield).unwrap();
+        // Supersede the ticket, then hit a full inbox. Neither attempt
+        // should change the first wake's position between peers 2 and 3.
+        s.wake_remote(1, &NoopYield).unwrap();
+        assert_eq!(s.wake_remote(1, &NoopYield), Err(SchedError::InboxFull));
+        for expected in [2, 1, 3] {
+            s.dispatch_cpu(0, &mut b, &NoopYield).unwrap();
+            assert_eq!(
+                s.exit_current(0, &mut b, &NoopYield),
+                Ok(expected),
+                "{lane:?}"
+            );
+            SchedulerOracle::verify(&s).unwrap();
+        }
+    }
+}
+
+fn check_lease_placement() {
+    let mut b = AllocBudget::unlimited();
+    let mut cpus = [
+        CpuTopology::uniform(0, 0, 0),
+        CpuTopology::uniform(1, 0, 0),
+        CpuTopology::uniform(2, 0, 0),
+    ];
+    cpus[1].leased_to = Some(2);
+    let mut s = Scheduler::try_new(&cpus, 2, &mut b).unwrap();
+    for id in [1, 2] {
+        s.add_group(id, 100, None, &mut b).unwrap();
+    }
+    for pinned in [false, true] {
+        let mut t = spec(3, 1, 4, LaneKind::Ready, 1, None);
+        t.pinned = pinned;
+        assert_eq!(
+            s.spawn_thread(t, &mut AllocBudget::fail_on(1), &NoopYield),
+            Err(SchedError::WrongState)
+        );
+    }
+    assert!(s.cpu(1).unwrap().local_threads.is_empty());
+    s.spawn_thread(spec(3, 1, 4, LaneKind::Ready, 0, None), &mut b, &NoopYield)
+        .unwrap();
+    s.dispatch_cpu(0, &mut b, &NoopYield).unwrap();
+    s.block_current(0, false, &mut b, &NoopYield).unwrap();
+    s.spawn_thread(spec(4, 1, 6, LaneKind::Ready, 0, None), &mut b, &NoopYield)
+        .unwrap();
+    s.dispatch_cpu(0, &mut b, &NoopYield).unwrap();
+    // CPU 1 is the first idle cache peer, but only CPU 2 can take this wake.
+    assert_eq!(s.wake_remote(3, &NoopYield), Ok((2, true, 2)));
+    assert_eq!(s.drain_inbox(1, &mut b, &NoopYield), Ok(0));
+    // Seed an incompatible owner after publication, then after admission.
+    // Neither check can discard the wake or move the ready thread.
+    s.cpu_mut(2).unwrap().topology.leased_to = Some(2);
+    assert_eq!(
+        SchedulerOracle::verify(&s),
+        Err(OracleFault::LeaseMismatch(3, 2))
+    );
+    assert_eq!(
+        s.drain_inbox(2, &mut b, &NoopYield),
+        Err(SchedError::WrongState)
+    );
+    s.cpu_mut(2).unwrap().topology.leased_to = None;
+    assert_eq!(s.drain_inbox(2, &mut b, &NoopYield), Ok(1));
+    s.cpu_mut(2).unwrap().topology.leased_to = Some(2);
+    assert_eq!(
+        SchedulerOracle::verify(&s),
+        Err(OracleFault::LeaseMismatch(3, 2))
+    );
+    assert!(matches!(
+        s.dispatch_cpu(2, &mut b, &NoopYield),
+        Ok(DispatchAction::Idle { .. })
+    ));
+    assert_eq!(s.cpu(2).unwrap().local_threads.as_slice(), &[3]);
+    s.cpu_mut(2).unwrap().topology.leased_to = None;
+    s.spawn_thread(spec(5, 2, 4, LaneKind::Ready, 1, None), &mut b, &NoopYield)
+        .unwrap();
+    s.dispatch_cpu(1, &mut b, &NoopYield).unwrap();
+    assert_eq!(s.cpu(1).unwrap().current, Some(5));
+    SchedulerOracle::verify(&s).unwrap();
+}
+
+fn check_full_inbox() {
+    let mut budget = AllocBudget::unlimited();
+    let mut sched = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 2, &mut budget).unwrap();
+    for id in 1..=2 {
+        sched.add_group(id, 100, None, &mut budget).unwrap();
+        sched
+            .spawn_thread(
+                spec(id, id, 4, LaneKind::Ready, 0, None),
+                &mut budget,
+                &NoopYield,
+            )
+            .unwrap();
+        sched.dispatch_cpu(0, &mut budget, &NoopYield).unwrap();
+        sched
+            .block_current(0, false, &mut budget, &NoopYield)
+            .unwrap();
+    }
+    sched.group_mut(1).unwrap().vruntime_ns = 99;
+    assert_eq!(sched.wake_remote(1, &NoopYield), Ok((0, true, 2)));
+    assert_eq!(sched.wake_remote(1, &NoopYield), Ok((0, true, 3)));
+    SchedulerOracle::verify(&sched).unwrap();
+    // Neither a duplicate nor a new wake can commit if the inbox refuses it.
+    for id in [1, 2] {
+        let before = sched.thread(id).unwrap().clone();
+        assert_eq!(
+            sched.wake_remote(id, &NoopYield),
+            Err(SchedError::InboxFull)
+        );
+        assert_eq!(sched.thread(id).unwrap(), &before);
+    }
+    assert_eq!(sched.group(2).unwrap().vruntime_ns, 0);
+    assert_eq!(sched.drain_inbox(0, &mut budget, &NoopYield), Ok(1));
+    assert_eq!(sched.cpu(0).unwrap().local_threads.as_slice(), &[1]);
+    assert_eq!(sched.wake_remote(2, &NoopYield), Ok((0, true, 2)));
+    assert_eq!(sched.group(2).unwrap().vruntime_ns, 99);
+    assert_eq!(sched.drain_inbox(0, &mut budget, &NoopYield), Ok(1));
+    assert_eq!(sched.cpu(0).unwrap().local_threads.as_slice(), &[1, 2]);
+    SchedulerOracle::verify(&sched).unwrap();
+
+    // A failed consumer cannot rotate the head behind a later wake.
+    for id in [1, 2] {
+        sched.dispatch_cpu(0, &mut budget, &NoopYield).unwrap();
+        assert_eq!(
+            sched.block_current(0, false, &mut budget, &NoopYield),
+            Ok((id, None))
+        );
+    }
+    for id in [2, 1] {
+        sched.wake_remote(id, &NoopYield).unwrap();
+    }
+    assert_eq!(
+        sched.drain_inbox(0, &mut AllocBudget::fail_on(1), &NoopYield),
+        Err(SchedError::OutOfMemory)
+    );
+    SchedulerOracle::verify(&sched).unwrap();
+    assert_eq!(sched.drain_inbox(0, &mut budget, &NoopYield), Ok(2));
+    assert_eq!(sched.cpu(0).unwrap().local_threads.as_slice(), &[2, 1]);
+
+    // Lose a published wake deliberately. A Ready thread with no runnable
+    // copy must not pass the oracle merely because its queue metadata agrees.
+    sched.dispatch_cpu(0, &mut budget, &NoopYield).unwrap();
+    let (id, _) = sched
+        .block_current(0, false, &mut budget, &NoopYield)
+        .unwrap();
+    sched.wake_remote(id, &NoopYield).unwrap();
+    assert!(sched.cpu(0).unwrap().inbox.pop(&NoopYield).is_some());
+    assert_eq!(
+        SchedulerOracle::verify(&sched),
+        Err(OracleFault::LostRunnableInstance(id))
+    );
+}
+
 /// `fos-dej1`: Queue a PI-boosted holder, cancellation, and two timed deadlines;
 /// verify effective priority first, then `Cancel` -> `Timed` (EDF) -> `Ready` + streak bound.
 #[test]
 fn fos_dej1_effective_priority_pi_boost_cancel_timed_edf_ready_order() {
+    check_return_order();
+    check_remote_streak();
     let mut budget = AllocBudget::unlimited();
     let hook = NoopYield;
     let mut sched = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 16, &mut budget).unwrap();
@@ -352,6 +686,7 @@ fn fos_dej1_effective_priority_pi_boost_cancel_timed_edf_ready_order() {
 /// Capped-demand weight division MUST keep machine-wide service equal within 1 slice per CPU!
 #[test]
 fn fos_htx4_capped_demand_weight_division_fairness_under_skewed_threads() {
+    check_weighted_clock();
     let mut budget = AllocBudget::unlimited();
     let hook = NoopYield;
     let topo = [
@@ -398,7 +733,15 @@ fn fos_htx4_capped_demand_weight_division_fairness_under_skewed_threads() {
         next_tid += 1;
     }
 
-    sched.rebalance(0, &mut budget).unwrap();
+    // Both scratch allocations precede the first group update. A third
+    // allocation between groups would leave the first share committed.
+    for cut in [1, 2] {
+        assert_eq!(
+            sched.rebalance(0, &mut AllocBudget::fail_on(cut)),
+            Err(SchedError::OutOfMemory)
+        );
+    }
+    sched.rebalance(0, &mut AllocBudget::fail_on(3)).unwrap();
     assert_eq!(
         sched.group(1).unwrap().per_cpu_share.as_slice(),
         sched.group(2).unwrap().per_cpu_share.as_slice(),
@@ -426,11 +769,65 @@ fn fos_htx4_capped_demand_weight_division_fairness_under_skewed_threads() {
     );
 }
 
+fn check_weighted_clock() {
+    let mut b = AllocBudget::unlimited();
+    for split in [false, true] {
+        let mut s = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 2, &mut b).unwrap();
+        for (id, weight) in [(1, 300), (2, 100)] {
+            s.add_group(id, weight, None, &mut b).unwrap();
+            s.spawn_thread(
+                spec(id, id, 4, LaneKind::Ready, 0, None),
+                &mut b,
+                &NoopYield,
+            )
+            .unwrap();
+        }
+        s.dispatch_cpu(0, &mut b, &NoopYield).unwrap();
+        if split {
+            for now in 1..9 {
+                s.on_timer_tick(0, now, &mut b, &NoopYield).unwrap();
+            }
+        }
+        s.on_timer_tick(0, 9, &mut b, &NoopYield).unwrap();
+        assert!(matches!(
+            s.yield_current(0, 1, &mut b, &NoopYield),
+            Ok(DispatchAction::Switch { to: 2, .. })
+        ));
+        s.on_timer_tick(0, 13, &mut b, &NoopYield).unwrap();
+        // Nine units at weight 300 cost less than four at weight 100.
+        assert!(matches!(
+            s.yield_current(0, 2, &mut b, &NoopYield),
+            Ok(DispatchAction::Switch { to: 1, .. })
+        ));
+        assert_eq!(s.group(1).unwrap().vruntime_ns, 3);
+        assert_eq!(s.group(2).unwrap().vruntime_ns, 4);
+        SchedulerOracle::verify(&s).unwrap();
+    }
+
+    // The provisional two-CPU split charges 2/3 of a virtual ns. Once
+    // demand is known, the same work costs 1/3 at the full local share.
+    let cpus = [CpuTopology::uniform(0, 0, 0), CpuTopology::uniform(1, 0, 0)];
+    let mut s = Scheduler::try_new(&cpus, 2, &mut b).unwrap();
+    s.add_group(1, 300, None, &mut b).unwrap();
+    s.spawn_thread(spec(1, 1, 4, LaneKind::Ready, 0, None), &mut b, &NoopYield)
+        .unwrap();
+    s.dispatch_cpu(0, &mut b, &NoopYield).unwrap();
+    s.on_timer_tick(0, 1, &mut b, &NoopYield).unwrap();
+    assert_eq!(s.group(1).unwrap().vruntime_ns, 0);
+    s.rebalance(1, &mut b).unwrap();
+    s.on_timer_tick(0, 2, &mut b, &NoopYield).unwrap();
+    assert_eq!(s.group(1).unwrap().vruntime_ns, 1);
+    SchedulerOracle::verify(&s).unwrap();
+}
+
 /// `fos-lwt2`: Saturate a CPU during simultaneous closes alongside critical service threads;
 /// verify finalizer floor (>= 10%), contention ceiling (<= 60%), overcommit refusal, and
 /// single debit per protected ticket.
 #[test]
 fn fos_lwt2_finalizer_floor_ceiling_and_single_ticket_debit() {
+    check_funded_stop();
+    check_finalizer_windows();
+    check_yield_commit(true);
     check_finalizer_timer();
     let mut budget = AllocBudget::unlimited();
     let hook = NoopYield;
@@ -539,6 +936,155 @@ fn fos_lwt2_finalizer_floor_ceiling_and_single_ticket_debit() {
     );
 }
 
+fn check_funded_stop() {
+    for policy in [
+        ExhaustionPolicy::Fail,
+        ExhaustionPolicy::Cancel,
+        ExhaustionPolicy::Throttle,
+    ] {
+        let mut b = AllocBudget::unlimited();
+        let mut s = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 2, &mut b).unwrap();
+        s.add_group(1, 100, Some(1), &mut b).unwrap();
+        let mut t = spec(1, 1, 4, LaneKind::Ready, 0, None);
+        t.budget = BudgetMode::Own {
+            remaining_ns: 0,
+            exhaustion: policy,
+        };
+        assert_eq!(
+            s.spawn_thread(t, &mut b, &NoopYield),
+            Err(SchedError::BudgetExhausted)
+        );
+        t.budget = BudgetMode::Own {
+            remaining_ns: 7,
+            exhaustion: policy,
+        };
+        s.spawn_thread(t, &mut b, &NoopYield).unwrap();
+        s.dispatch_cpu(0, &mut b, &NoopYield).unwrap();
+        assert_eq!(s.compute_next_deadline(0), Ok(Some(7)));
+        let tick = s.on_timer_tick(0, 9, &mut b, &NoopYield).unwrap();
+        assert_eq!(tick.charged_ns, 7);
+        assert_eq!(s.thread(1).unwrap().total_runtime_ns, 9);
+        assert_eq!(s.group(1).unwrap().total_service_ns, 9);
+        assert!(matches!(
+            tick.action,
+            DispatchAction::Idle { from: Some(1), .. }
+        ));
+        assert!(s.group(1).unwrap().slots.has_free_slot());
+        if policy == ExhaustionPolicy::Throttle {
+            assert_eq!(s.thread(1).unwrap().state, ThreadState::Throttled);
+        } else {
+            assert_eq!(s.thread(1).unwrap().state, ThreadState::Blocked);
+            assert_eq!(
+                s.wake_remote(1, &NoopYield),
+                Err(SchedError::BudgetExhausted)
+            );
+        }
+        let expected = match policy {
+            ExhaustionPolicy::Fail => BudgetEvent::ThreadBudgetExhausted { thread: 1 },
+            ExhaustionPolicy::Cancel => BudgetEvent::RegionCancelledCostBudget {
+                thread: 1,
+                region: 1,
+            },
+            ExhaustionPolicy::Throttle => BudgetEvent::ThreadThrottled {
+                thread: 1,
+                group: 1,
+            },
+        };
+        assert_eq!(tick.budget_event, expected);
+        assert_eq!(
+            s.on_timer_tick(0, 9, &mut b, &NoopYield)
+                .unwrap()
+                .budget_event,
+            BudgetEvent::None
+        );
+        SchedulerOracle::verify(&s).unwrap();
+    }
+}
+
+fn check_finalizer_windows() {
+    let close = |ticket, priority, work, deadline| FinalizerWork {
+        region: 1,
+        group: 1,
+        inherited_priority: priority,
+        protected_ticket_id: ticket,
+        work_ns: work,
+        deadline_ns: deadline,
+        debited: false,
+    };
+    // After three wall ns at double capacity and one ns of cleanup,
+    // another six would consume 7/10 of the CPU. Counting six work
+    // units as wall time instead would admit the same ticket at 7/13.
+    let mut b = AllocBudget::unlimited();
+    let cpu = CpuTopology {
+        capacity: 2048,
+        ..CpuTopology::uniform(0, 0, 0)
+    };
+    let mut s = Scheduler::try_new(&[cpu], 2, &mut b).unwrap();
+    s.add_group(1, 100, None, &mut b).unwrap();
+    s.spawn_thread(spec(1, 1, 4, LaneKind::Ready, 0, None), &mut b, &NoopYield)
+        .unwrap();
+    s.dispatch_cpu(0, &mut b, &NoopYield).unwrap();
+    s.admit_finalizer(0, close(1, 7, 1, 100), &mut b, &NoopYield)
+        .unwrap();
+    s.admit_finalizer(0, close(2, 7, 6, 100), &mut b, &NoopYield)
+        .unwrap();
+    let tick = s.on_timer_tick(0, 3, &mut b, &NoopYield).unwrap();
+    assert_eq!(tick.charged_ns, 6);
+    assert!(matches!(
+        tick.action,
+        DispatchAction::RunFinalizer { ticket_id: 1, .. }
+    ));
+    assert!(matches!(
+        s.dispatch_cpu(0, &mut b, &NoopYield),
+        Ok(DispatchAction::Switch { to: 1, .. })
+    ));
+    assert_eq!(s.debited_tickets(), &[1]);
+    SchedulerOracle::verify(&s).unwrap();
+
+    // At t=100 the floor funds 10 ns through t=200. A later deadline
+    // cannot displace the existing 8 ns reservation by more than 2 ns.
+    for reverse in [false, true] {
+        let mut b = AllocBudget::unlimited();
+        let mut s = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 2, &mut b).unwrap();
+        s.on_timer_tick(0, 100, &mut b, &NoopYield).unwrap();
+        let early = close(4, 3, 8, 200);
+        let late = close(3, 3, 20, 500);
+        let orders = if reverse {
+            [late, early]
+        } else {
+            [early, late]
+        };
+        for item in orders {
+            s.admit_finalizer(0, item, &mut b, &NoopYield).unwrap();
+        }
+        let pending = s.cpu(0).unwrap().finalizers.clone();
+        for deadline in [500, u64::MAX] {
+            assert_eq!(
+                s.admit_finalizer(0, close(2, 7, 3, deadline), &mut b, &NoopYield),
+                Err(SchedError::FinalizerOvercommitted)
+            );
+            assert_eq!(s.cpu(0).unwrap().finalizers, pending);
+            assert!(s.debited_tickets().is_empty());
+        }
+        // The two equal-rank tickets exactly fill the window. Their IDs
+        // run backwards to distinguish a FIFO tie from ticket ordering.
+        for ticket in [2, 1] {
+            s.admit_finalizer(0, close(ticket, 7, 1, 500), &mut b, &NoopYield)
+                .unwrap();
+        }
+        assert_eq!(s.compute_next_deadline(0), Ok(Some(200)));
+        for (expected, finish) in [(2, 101), (1, 102), (4, 110), (3, 130)] {
+            assert!(matches!(
+                s.dispatch_cpu(0, &mut b, &NoopYield),
+                Ok(DispatchAction::RunFinalizer { ticket_id, .. }) if ticket_id == expected
+            ));
+            assert_eq!(s.cpu(0).unwrap().now_ns, finish);
+        }
+        assert_eq!(s.debited_tickets(), &[2, 1, 4, 3]);
+        SchedulerOracle::verify(&s).unwrap();
+    }
+}
+
 fn check_finalizer_timer() {
     let mut budget = AllocBudget::unlimited();
     let mut regions = timer_regions(&mut budget);
@@ -595,6 +1141,7 @@ fn check_finalizer_timer() {
 /// the relinquishing slot (`SlotBusy`) and reject stale handoff generations (`StaleSlotHandoff`).
 #[test]
 fn fos_5gru_delayed_slot_relinquishment_rejects_simultaneous_and_stale_handoff() {
+    check_leased_handoff();
     let mut budget = AllocBudget::unlimited();
     let hook = NoopYield;
     let topo = [CpuTopology::uniform(0, 0, 0), CpuTopology::uniform(1, 0, 0)];
@@ -667,6 +1214,56 @@ fn fos_5gru_delayed_slot_relinquishment_rejects_simultaneous_and_stale_handoff()
     sched
         .spawn_thread(spec(3, 2, 4, LaneKind::Ready, 0, None), &mut budget, &hook)
         .unwrap();
+    // Reject the stale handoff before disturbing CPU 1. Both queue-lock
+    // admissions must also be retryable with the very same generation.
+    let incumbent = sched.thread(2).unwrap().clone();
+    let deadline = sched.cpu(1).unwrap().slice_deadline_ns;
+    let remote = LockClass::RunQueue(0);
+    sched
+        .cpu_mut(0)
+        .unwrap()
+        .lock_state
+        .acquire(remote, &mut budget, &hook)
+        .unwrap();
+    assert_eq!(
+        sched.direct_dispatch_slot(1, 3, 0, 1, &mut budget, &hook),
+        Err(SchedError::QueueBusy)
+    );
+    sched
+        .cpu_mut(0)
+        .unwrap()
+        .lock_state
+        .release(remote, &hook)
+        .unwrap();
+    assert_eq!(sched.thread(2).unwrap(), &incumbent);
+    // An occupied slot may not be made available by preempting its own holder.
+    sched
+        .spawn_thread(spec(4, 1, 4, LaneKind::Ready, 1, None), &mut budget, &hook)
+        .unwrap();
+    assert_eq!(
+        sched.direct_dispatch_slot(1, 4, 0, fresh_gen + 1, &mut budget, &hook),
+        Err(SchedError::SlotBusy)
+    );
+    assert_eq!(sched.cpu(1).unwrap().current, Some(2));
+    for (generation, mut fault, expected) in [
+        (0, AllocBudget::unlimited(), SchedError::StaleSlotHandoff),
+        (1, AllocBudget::fail_on(1), SchedError::OutOfMemory),
+        (1, AllocBudget::fail_on(2), SchedError::OutOfMemory),
+    ] {
+        assert_eq!(
+            sched.direct_dispatch_slot(1, 3, 0, generation, &mut fault, &hook),
+            Err(expected)
+        );
+        assert_eq!(sched.cpu(1).unwrap().current, Some(2));
+        assert_eq!(sched.cpu(1).unwrap().slice_deadline_ns, deadline);
+        assert_eq!(sched.thread(2).unwrap(), &incumbent);
+        assert_eq!(sched.cpu(0).unwrap().local_threads.as_slice(), &[3]);
+        assert_eq!(
+            sched.group(2).unwrap().slots.slots.as_slice()[0].generation,
+            1
+        );
+        SchedulerOracle::verify(&sched).unwrap();
+    }
     let act2 = sched
         .direct_dispatch_slot(1, 3, 0, 1, &mut budget, &hook)
         .unwrap();
@@ -681,11 +1278,145 @@ fn fos_5gru_delayed_slot_relinquishment_rejects_simultaneous_and_stale_handoff()
     SchedulerOracle::verify(&sched).unwrap();
 }
 
+fn check_leased_handoff() {
+    let mut b = AllocBudget::unlimited();
+    let mut cpus = [
+        CpuTopology::uniform(0, 0, 0),
+        CpuTopology::uniform(1, 0, 0),
+        CpuTopology::uniform(2, 0, 0),
+    ];
+    cpus[1].leased_to = Some(2);
+    let mut s = Scheduler::try_new(&cpus, 2, &mut b).unwrap();
+    for (id, cpu) in [(1, 0), (2, 1)] {
+        s.add_group(id, 100, Some(1), &mut b).unwrap();
+        s.spawn_thread(
+            spec(id, id, 4, LaneKind::Ready, cpu, None),
+            &mut b,
+            &NoopYield,
+        )
+        .unwrap();
+    }
+    s.dispatch_cpu(1, &mut b, &NoopYield).unwrap();
+    let incumbent = s.thread(2).unwrap().clone();
+    let deadline = s.compute_next_deadline(1).unwrap();
+    let source = s.thread(1).unwrap().clone();
+    assert_eq!(
+        s.direct_dispatch_slot(1, 1, 0, 1, &mut b, &NoopYield),
+        Err(SchedError::WrongState)
+    );
+    assert_eq!(s.thread(2).unwrap(), &incumbent);
+    assert_eq!(s.compute_next_deadline(1).unwrap(), deadline);
+    assert_eq!(s.thread(1).unwrap(), &source);
+    assert_eq!(s.cpu(0).unwrap().local_threads.as_slice(), &[1]);
+    // Retry on an ordinary CPU with the very same reservation.
+    s.direct_dispatch_slot(2, 1, 0, 1, &mut b, &NoopYield)
+        .unwrap();
+    assert_eq!(s.cpu(2).unwrap().current, Some(1));
+    SchedulerOracle::verify(&s).unwrap();
+    // A bad running placement must fail before the timer publishes time.
+    s.cpu_mut(2).unwrap().topology.leased_to = Some(2);
+    assert_eq!(
+        SchedulerOracle::verify(&s),
+        Err(OracleFault::LeaseMismatch(1, 2))
+    );
+    assert_eq!(
+        s.on_timer_tick(2, 7, &mut b, &NoopYield),
+        Err(SchedError::WrongState)
+    );
+    assert_eq!(s.cpu(2).unwrap().now_ns, 0);
+    s.cpu_mut(2).unwrap().topology.leased_to = None;
+    assert_eq!(
+        s.on_timer_tick(2, 7, &mut b, &NoopYield)
+            .unwrap()
+            .charged_ns,
+        7
+    );
+    SchedulerOracle::verify(&s).unwrap();
+}
+
+fn check_occupied_slot() {
+    check_remote_holder();
+    let mut budget = AllocBudget::unlimited();
+    let topology = [CpuTopology::uniform(0, 0, 0), CpuTopology::uniform(1, 0, 0)];
+    let mut s = Scheduler::try_new(&topology, 2, &mut budget).unwrap();
+    s.add_group(1, 100, Some(1), &mut budget).unwrap();
+    s.spawn_thread(
+        spec(1, 1, 4, LaneKind::Ready, 0, None),
+        &mut budget,
+        &NoopYield,
+    )
+    .unwrap();
+    s.dispatch_cpu(0, &mut budget, &NoopYield).unwrap();
+    let original = s.group(1).unwrap().slots.slots.as_slice()[0];
+    for (id, priority, lane, cpu) in [
+        (2, 3, LaneKind::Ready, 0),
+        (3, 4, LaneKind::Cancel, 0),
+        (4, 7, LaneKind::Ready, 1),
+    ] {
+        s.spawn_thread(
+            spec(id, 1, priority, lane, cpu, None),
+            &mut budget,
+            &NoopYield,
+        )
+        .unwrap();
+    }
+    s.set_pi_boost(2, Some(4)).unwrap();
+    // CPU 1 cannot take CPU 0's unacknowledged slot.
+    assert!(matches!(
+        s.dispatch_cpu(1, &mut budget, &NoopYield),
+        Ok(DispatchAction::Idle { .. })
+    ));
+    assert_eq!(
+        s.dispatch_cpu(0, &mut AllocBudget::fail_on(1), &NoopYield),
+        Err(SchedError::OutOfMemory)
+    );
+    assert_eq!(s.group(1).unwrap().slots.slots.as_slice()[0], original);
+    assert_eq!(s.cpu(0).unwrap().current, Some(1));
+    SchedulerOracle::verify(&s).unwrap();
+    assert!(matches!(
+        s.dispatch_cpu(0, &mut budget, &NoopYield),
+        Ok(DispatchAction::Switch {
+            from: Some(1),
+            to: 2,
+            ..
+        })
+    ));
+    let held = s.group(1).unwrap().slots.slots.as_slice()[0];
+    assert_eq!(held.occupant, Some(2));
+    assert_ne!(held.generation, original.generation);
+    // A poll cannot reverse the boost or freeze a cohort prematurely.
+    assert!(matches!(
+        s.dispatch_cpu(0, &mut budget, &NoopYield),
+        Ok(DispatchAction::Continue { thread: 2, .. })
+    ));
+    assert!(!s.thread(3).unwrap().in_cancel_cohort);
+    s.set_pi_boost(2, None).unwrap();
+    assert_eq!(
+        s.dispatch_cpu(0, &mut AllocBudget::fail_on(1), &NoopYield),
+        Err(SchedError::OutOfMemory)
+    );
+    assert!(!s.thread(3).unwrap().in_cancel_cohort);
+    s.mark_cancel(1, 7).unwrap();
+    assert!(matches!(
+        s.dispatch_cpu(0, &mut budget, &NoopYield),
+        Ok(DispatchAction::Switch {
+            from: Some(2),
+            to: 1,
+            lane: LaneKind::Cancel,
+            ..
+        })
+    ));
+    assert!(s.thread(3).unwrap().in_cancel_cohort);
+    assert_eq!(s.cpu(1).unwrap().local_threads.as_slice(), &[4]);
+    SchedulerOracle::verify(&s).unwrap();
+}
+
 /// `fos-2pri`: Flood a one-slot group with cancels behind a PI-boosted lock holder;
 /// verify holder progress first and bounded service of the frozen original cancel cohort
 /// despite newly arriving higher-severity cancels.
 #[test]
 fn fos_2pri_one_slot_cancel_storm_holder_progress_and_frozen_cohort() {
+    check_occupied_slot();
     let mut budget = AllocBudget::unlimited();
     let hook = NoopYield;
     let mut sched = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 16, &mut budget).unwrap();
@@ -724,6 +1455,8 @@ fn fos_2pri_one_slot_cancel_storm_holder_progress_and_frozen_cohort() {
     let mut storm = spec(20, 1, 4, LaneKind::Cancel, 0, None);
     storm.cancel_severity = 9;
     sched.spawn_thread(storm, &mut budget, &hook).unwrap();
+    // Repeating the request cannot move thread 11 behind 12 or 20.
+    sched.mark_cancel(11, 1).unwrap();
 
     let c2 = sched.dispatch_cpu(0, &mut budget, &hook).unwrap();
     assert!(matches!(c2, DispatchAction::Switch { to: 11, .. }));
@@ -744,6 +1477,8 @@ fn fos_2pri_one_slot_cancel_storm_holder_progress_and_frozen_cohort() {
 /// is debited once, caller debt is recorded, and the oracle catches a seeded throttle.
 #[test]
 fn fos_inv_34_donated_budget_never_throttles_server_and_records_caller_debt() {
+    check_exact_donation();
+    check_throttle_releases_slot();
     let mut budget = AllocBudget::unlimited();
     let hook = NoopYield;
     let mut sched = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 16, &mut budget).unwrap();
@@ -817,10 +1552,198 @@ fn fos_inv_34_donated_budget_never_throttles_server_and_records_caller_debt() {
     );
 }
 
+fn check_exact_donation() {
+    check_wide_donation();
+    let mut b = AllocBudget::unlimited();
+    let mut s = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 2, &mut b).unwrap();
+    s.add_group(1, 100, Some(1), &mut b).unwrap();
+    let mut server = spec(1, 1, 4, LaneKind::Ready, 0, None);
+    for (caller_remaining_ns, server_grace_ns, call_cancelled) in
+        [(0, 3, false), (5, 0, false), (5, 3, true)]
+    {
+        server.budget = BudgetMode::Donated {
+            caller_region: 7,
+            caller_remaining_ns,
+            server_grace_ns,
+            caller_debt_ns: 0,
+            call_cancelled,
+        };
+        assert_eq!(
+            s.spawn_thread(server, &mut b, &NoopYield),
+            Err(SchedError::BudgetExhausted)
+        );
+    }
+    server.budget = BudgetMode::Donated {
+        caller_region: 7,
+        caller_remaining_ns: 5,
+        server_grace_ns: 3,
+        caller_debt_ns: 0,
+        call_cancelled: false,
+    };
+    s.spawn_thread(server, &mut b, &NoopYield).unwrap();
+    s.dispatch_cpu(0, &mut b, &NoopYield).unwrap();
+    assert_eq!(s.compute_next_deadline(0), Ok(Some(5)));
+    s.spawn_thread(spec(2, 1, 5, LaneKind::Ready, 0, None), &mut b, &NoopYield)
+        .unwrap();
+    // Cancellation happens before the first attempt at the switch. Each
+    // refusal leaves an immediate retry, even though grace would last to 8.
+    for _ in 0..2 {
+        assert_eq!(
+            s.on_timer_tick(0, 5, &mut AllocBudget::fail_on(1), &NoopYield),
+            Err(SchedError::OutOfMemory)
+        );
+        assert_eq!(s.compute_next_deadline(0), Ok(Some(5)));
+        assert_eq!(s.thread(1).unwrap().total_runtime_ns, 5);
+        SchedulerOracle::verify(&s).unwrap();
+    }
+    let tick = s.on_timer_tick(0, 5, &mut b, &NoopYield).unwrap();
+    assert_eq!(tick.charged_ns, 0);
+    assert!(matches!(tick.action, DispatchAction::Switch { to: 2, .. }));
+    assert_eq!(
+        tick.budget_event,
+        BudgetEvent::DonatedCallCancelledCostBudget {
+            server_thread: 1,
+            caller_region: 7,
+            grace_charged_ns: 0,
+            debt_recorded_ns: 0,
+        }
+    );
+    assert_eq!(s.exit_current(0, &mut b, &NoopYield), Ok(2));
+    s.dispatch_cpu(0, &mut b, &NoopYield).unwrap();
+    assert_eq!(s.compute_next_deadline(0), Ok(Some(8)));
+    for (now, charged) in [(5, 0), (6, 1), (6, 0)] {
+        let tick = s.on_timer_tick(0, now, &mut b, &NoopYield).unwrap();
+        assert_eq!(
+            (tick.charged_ns, tick.budget_event),
+            (charged, BudgetEvent::None)
+        );
+        assert_eq!(s.compute_next_deadline(0), Ok(Some(8)));
+    }
+    let tick = s.on_timer_tick(0, 12, &mut b, &NoopYield).unwrap();
+    assert_eq!(tick.charged_ns, 2);
+    assert_eq!(
+        tick.budget_event,
+        BudgetEvent::ThreadBudgetExhausted { thread: 1 }
+    );
+    assert!(matches!(
+        tick.action,
+        DispatchAction::Idle { from: Some(1), .. }
+    ));
+    assert_eq!(s.thread(1).unwrap().state, ThreadState::Blocked);
+    assert!(matches!(
+        s.thread(1).unwrap().budget,
+        BudgetMode::Donated {
+            caller_remaining_ns: 0,
+            server_grace_ns: 0,
+            caller_debt_ns: 3,
+            call_cancelled: true,
+            ..
+        }
+    ));
+    assert!(s.group(1).unwrap().slots.has_free_slot());
+    SchedulerOracle::verify(&s).unwrap();
+}
+
+fn check_wide_donation() {
+    let mut b = AllocBudget::unlimited();
+    let cpu = CpuTopology {
+        capacity: 2048,
+        ..CpuTopology::uniform(0, 0, 0)
+    };
+    let mut s = Scheduler::try_new(&[cpu], 2, &mut b).unwrap();
+    s.add_group(1, 100, None, &mut b).unwrap();
+    let mut server = spec(1, 1, 4, LaneKind::Ready, 0, None);
+    server.budget = BudgetMode::Donated {
+        caller_region: 7,
+        caller_remaining_ns: u64::MAX,
+        server_grace_ns: 1,
+        caller_debt_ns: 0,
+        call_cancelled: false,
+    };
+    s.spawn_thread(server, &mut b, &NoopYield).unwrap();
+    s.dispatch_cpu(0, &mut b, &NoopYield).unwrap();
+    // 2^63 wall ns at double speed spend the whole caller grant plus
+    // exactly one grace unit. Only the public u64 total saturates.
+    let tick = s.on_timer_tick(0, 1 << 63, &mut b, &NoopYield).unwrap();
+    assert_eq!(tick.charged_ns, u64::MAX);
+    assert!(matches!(
+        tick.budget_event,
+        BudgetEvent::DonatedCallCancelledCostBudget {
+            grace_charged_ns: 1,
+            debt_recorded_ns: 1,
+            ..
+        }
+    ));
+    assert_eq!(s.thread(1).unwrap().state, ThreadState::Blocked);
+    SchedulerOracle::verify(&s).unwrap();
+}
+
+fn check_throttle_releases_slot() {
+    let mut budget = AllocBudget::unlimited();
+    let mut s = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 2, &mut budget).unwrap();
+    s.add_group(1, 100, Some(1), &mut budget).unwrap();
+    let mut first = spec(1, 1, 5, LaneKind::Ready, 0, None);
+    first.budget = BudgetMode::Own {
+        remaining_ns: 10,
+        exhaustion: ExhaustionPolicy::Throttle,
+    };
+    s.spawn_thread(first, &mut budget, &NoopYield).unwrap();
+    s.spawn_thread(
+        spec(2, 1, 4, LaneKind::Ready, 0, None),
+        &mut budget,
+        &NoopYield,
+    )
+    .unwrap();
+    s.dispatch_cpu(0, &mut budget, &NoopYield).unwrap();
+    assert_eq!(
+        s.on_timer_tick(0, 10, &mut AllocBudget::fail_on(1), &NoopYield),
+        Err(SchedError::OutOfMemory)
+    );
+    assert_eq!(s.cpu(0).unwrap().current, Some(1));
+    SchedulerOracle::verify(&s).unwrap();
+    assert_eq!(s.compute_next_deadline(0), Ok(Some(10)));
+    assert_eq!(
+        s.dispatch_cpu(0, &mut budget, &NoopYield),
+        Err(SchedError::WrongState)
+    );
+    assert_eq!(
+        s.on_timer_tick(0, 11, &mut budget, &NoopYield),
+        Err(SchedError::WrongState)
+    );
+    let outcome = s.on_timer_tick(0, 10, &mut budget, &NoopYield).unwrap();
+    assert_eq!(outcome.charged_ns, 0);
+    assert_eq!(
+        outcome.budget_event,
+        BudgetEvent::ThreadThrottled {
+            thread: 1,
+            group: 1
+        }
+    );
+    assert_eq!(s.thread(1).unwrap().total_runtime_ns, 10);
+    assert_eq!(s.thread(1).unwrap().state, ThreadState::Throttled);
+    assert!(
+        matches!(
+            outcome.action,
+            DispatchAction::Switch {
+                from: Some(1),
+                to: 2,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        s.group(1).unwrap().slots.slots.as_slice()[0].occupant,
+        Some(2)
+    );
+    SchedulerOracle::verify(&s).unwrap();
+}
+
 /// Work stealing (§8.5): idle CPU steals in topology order, takes Cancel before Ready,
 /// refuses pinned/leased/team threads, and preserves empty lock hold lists.
 #[test]
 fn work_stealing_respects_topology_cancel_first_and_unstealable_flags() {
+    check_steal_order();
     let mut budget = AllocBudget::unlimited();
     let hook = NoopYield;
     let topo = [CpuTopology::uniform(0, 0, 0), CpuTopology::uniform(1, 0, 0)];
@@ -840,6 +1763,16 @@ fn work_stealing_respects_topology_cancel_first_and_unstealable_flags() {
 
     // Idle CPU 1 steals from cache sibling CPU 0: skips pinned prio-7 thread 1,
     // picks Cancel thread 3 ahead of Ready thread 2!
+    for nth in 1..=2 {
+        assert_eq!(
+            sched.dispatch_cpu(1, &mut AllocBudget::fail_on(nth), &hook),
+            Err(SchedError::OutOfMemory)
+        );
+        assert_eq!(sched.cpu(0).unwrap().local_threads.as_slice(), &[1, 2, 3]);
+        assert_eq!(sched.thread(3).unwrap().on_queue_cpu, Some(0));
+        assert_eq!(sched.cpu(1).unwrap().current, None);
+        SchedulerOracle::verify(&sched).unwrap();
+    }
     let stolen = sched.dispatch_cpu(1, &mut budget, &hook).unwrap();
     assert!(matches!(
         stolen,
@@ -853,7 +1786,172 @@ fn work_stealing_respects_topology_cancel_first_and_unstealable_flags() {
     SchedulerOracle::verify(&sched).unwrap();
 }
 
-/// Fallible allocation rollback (`AllocBudget`) and `FOS-INV-09` double-runqueue lock refusal.
+fn check_return_order() {
+    for lane in [LaneKind::Timed, LaneKind::Cancel, LaneKind::Ready] {
+        let mut b = AllocBudget::unlimited();
+        let mut s = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 2, &mut b).unwrap();
+        s.add_group(1, 100, Some(1), &mut b).unwrap();
+        s.spawn_thread(spec(1, 1, 4, lane, 0, Some(100)), &mut b, &NoopYield)
+            .unwrap();
+        s.dispatch_cpu(0, &mut b, &NoopYield).unwrap();
+        // Arrive after the first dispatch, outside any frozen sweep.
+        for id in [2, 3] {
+            s.spawn_thread(spec(id, 1, 4, lane, 0, Some(100)), &mut b, &NoopYield)
+                .unwrap();
+        }
+        for (caller, next) in [(1, 2), (2, 3), (3, 1)] {
+            s.yield_current(0, caller, &mut b, &NoopYield).unwrap();
+            assert_eq!(s.cpu(0).unwrap().current, Some(next), "{lane:?}");
+            SchedulerOracle::verify(&s).unwrap();
+        }
+    }
+}
+
+fn check_steal_order() {
+    let mut b = AllocBudget::unlimited();
+    let cpus = [CpuTopology::uniform(0, 0, 0), CpuTopology::uniform(1, 0, 0)];
+    let mut s = Scheduler::try_new(&cpus, 4, &mut b).unwrap();
+    s.add_group(1, 100, None, &mut b).unwrap();
+    for (id, severity) in [(1, 1), (2, 6), (3, 2)] {
+        let mut t = spec(id, 1, 4, LaneKind::Cancel, 0, None);
+        t.cancel_severity = severity;
+        s.spawn_thread(t, &mut b, &NoopYield).unwrap();
+    }
+    for cut in [1, 2] {
+        assert_eq!(
+            s.dispatch_cpu(1, &mut AllocBudget::fail_on(cut), &NoopYield),
+            Err(SchedError::OutOfMemory)
+        );
+        assert!(!s.group(1).unwrap().cancel_cohort_open);
+        assert_eq!(s.group(1).unwrap().cancel_streak, 0);
+        assert_eq!(s.cpu(0).unwrap().local_threads.as_slice(), &[1, 2, 3]);
+    }
+    for expected in [2, 3, 1, 4] {
+        assert!(
+            matches!(s.dispatch_cpu(1, &mut b, &NoopYield), Ok(DispatchAction::Switch { to, .. }) if to == expected)
+        );
+        if expected == 2 {
+            assert!(s.thread(1).unwrap().in_cancel_cohort);
+            assert!(s.thread(3).unwrap().in_cancel_cohort);
+            let mut late = spec(4, 1, 4, LaneKind::Cancel, 0, None);
+            late.cancel_severity = 7;
+            s.spawn_thread(late, &mut b, &NoopYield).unwrap();
+            // Strengthen a waiting request. A stale repeat neither
+            // weakens it nor removes the waiter from this sweep.
+            s.mark_cancel(3, 5).unwrap();
+            s.mark_cancel(3, 0).unwrap();
+            assert!(matches!(
+                s.thread(3).unwrap().lane,
+                fos_nucleus_sched::Lane::Cancel { severity: 5, .. }
+            ));
+        }
+        assert_eq!(s.exit_current(1, &mut b, &NoopYield), Ok(expected));
+        SchedulerOracle::verify(&s).unwrap();
+    }
+    // Removing the first item by swap puts the newest timed peer at
+    // the front. Equal deadlines must still follow enqueue order.
+    for id in [5, 6, 7] {
+        s.spawn_thread(
+            spec(id, 1, 4, LaneKind::Timed, 0, Some(10)),
+            &mut b,
+            &NoopYield,
+        )
+        .unwrap();
+    }
+    for id in [5, 6, 7] {
+        s.dispatch_cpu(1, &mut b, &NoopYield).unwrap();
+        assert_eq!(s.exit_current(1, &mut b, &NoopYield), Ok(id));
+    }
+}
+
+fn check_remote_streak() {
+    let mut b = AllocBudget::unlimited();
+    let cpus = [CpuTopology::uniform(0, 0, 0), CpuTopology::uniform(1, 0, 0)];
+    let mut s = Scheduler::try_new(&cpus, 4, &mut b).unwrap();
+    s.add_group(1, 100, None, &mut b).unwrap();
+    for id in 1..=u64::from(CANCEL_STREAK_LIMIT) + 1 {
+        s.spawn_thread(
+            spec(id, 1, 4, LaneKind::Cancel, 0, None),
+            &mut b,
+            &NoopYield,
+        )
+        .unwrap();
+    }
+    s.spawn_thread(spec(99, 1, 4, LaneKind::Ready, 0, None), &mut b, &NoopYield)
+        .unwrap();
+    for id in 1..=u64::from(CANCEL_STREAK_LIMIT) {
+        s.dispatch_cpu(1, &mut b, &NoopYield).unwrap();
+        assert_eq!(s.exit_current(1, &mut b, &NoopYield), Ok(id));
+    }
+    s.dispatch_cpu(1, &mut b, &NoopYield).unwrap();
+    assert_eq!(s.cpu(1).unwrap().current, Some(99));
+    assert_eq!(s.group(1).unwrap().cancel_streak, 0);
+    SchedulerOracle::verify(&s).unwrap();
+}
+
+fn check_remote_holder() {
+    check_pinned_winner();
+    let mut b = AllocBudget::unlimited();
+    let cpus = [CpuTopology::uniform(0, 0, 0), CpuTopology::uniform(1, 0, 0)];
+    let mut s = Scheduler::try_new(&cpus, 4, &mut b).unwrap();
+    s.add_group(1, 100, Some(1), &mut b).unwrap();
+    s.spawn_thread(spec(1, 1, 2, LaneKind::Ready, 0, None), &mut b, &NoopYield)
+        .unwrap();
+    s.set_pi_boost(1, Some(5)).unwrap();
+    s.spawn_thread(spec(2, 1, 5, LaneKind::Cancel, 0, None), &mut b, &NoopYield)
+        .unwrap();
+    s.dispatch_cpu(1, &mut b, &NoopYield).unwrap();
+    assert_eq!(s.cpu(1).unwrap().current, Some(1));
+    assert_eq!(
+        s.group(1).unwrap().slots.slots.as_slice()[0].occupant,
+        Some(1)
+    );
+    assert_eq!(s.cpu(0).unwrap().local_threads.as_slice(), &[2]);
+    SchedulerOracle::verify(&s).unwrap();
+}
+
+fn check_pinned_winner() {
+    let cpus = [CpuTopology::uniform(0, 0, 0), CpuTopology::uniform(1, 0, 0)];
+    for boost in [true, false] {
+        let mut b = AllocBudget::unlimited();
+        let mut s = Scheduler::try_new(&cpus, 4, &mut b).unwrap();
+        s.add_group(1, 100, Some(1), &mut b).unwrap();
+        s.add_group(2, 100, None, &mut b).unwrap();
+        let mut pinned = spec(1, 1, 4, LaneKind::Ready, 0, None);
+        pinned.pinned = true;
+        s.spawn_thread(pinned, &mut b, &NoopYield).unwrap();
+        if boost {
+            s.set_pi_boost(1, Some(5)).unwrap();
+        } else {
+            s.group_mut(1).unwrap().cancel_streak = CANCEL_STREAK_LIMIT;
+        }
+        let priority = if boost { 5 } else { 4 };
+        s.spawn_thread(
+            spec(2, 1, priority, LaneKind::Cancel, 0, None),
+            &mut b,
+            &NoopYield,
+        )
+        .unwrap();
+        s.spawn_thread(spec(3, 2, 2, LaneKind::Ready, 0, None), &mut b, &NoopYield)
+            .unwrap();
+        // A stolen sibling would block the pinned winner on its only slot.
+        s.dispatch_cpu(1, &mut b, &NoopYield).unwrap();
+        assert_eq!(s.cpu(1).unwrap().current, Some(3));
+        assert!(!s.group(1).unwrap().cancel_cohort_open);
+        assert_eq!(s.exit_current(1, &mut b, &NoopYield), Ok(3));
+        assert!(matches!(
+            s.dispatch_cpu(1, &mut b, &NoopYield),
+            Ok(DispatchAction::Idle { .. })
+        ));
+        s.dispatch_cpu(0, &mut b, &NoopYield).unwrap();
+        assert_eq!(s.exit_current(0, &mut b, &NoopYield), Ok(1));
+        s.dispatch_cpu(1, &mut b, &NoopYield).unwrap();
+        assert_eq!(s.cpu(1).unwrap().current, Some(2));
+        SchedulerOracle::verify(&s).unwrap();
+    }
+}
+
+/// Fallible allocation rollback (`AllocBudget`) and DEC-19 double-runqueue lock refusal.
 #[test]
 fn fallible_allocation_failure_and_double_runqueue_lock_order_refusals() {
     check_port_retry();
