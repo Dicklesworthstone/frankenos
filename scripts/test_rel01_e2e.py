@@ -119,7 +119,8 @@ def run_cli_disposable_suite(
                 return False, {}, f"verify failed rc3={rc3} err3={err3} rc4={rc4} err4={err4}", total_ms, leaked
             for built, verified in [(b_x86, json.loads(out3)), (b_arm, json.loads(out4))]:
                 root = built["bootfs_root_blake3"]
-                if (len(root) != 64 or bytes.fromhex(root) == bytes(32)
+                if (not isinstance(root, str) or len(root) != 64 or root == "0" * 64
+                        or any(c not in "0123456789abcdef" for c in root)
                         or root != verified["bootfs_root_blake3"] or verified["bootfs_entries"] != 9):
                     return False, {}, "bootfs root or file count mismatch", total_ms, leaked
             if b_x86["bootfs_root_blake3"] == b_arm["bootfs_root_blake3"]:
@@ -207,6 +208,10 @@ def run_cli_disposable_suite(
             "layout_mismatch_refused": True,
         }
         return True, payload, "ok", total_ms, leaked
+    except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
+        # Keep both attempts and every case in the report, including bad
+        # JSON and missing outputs. Never echo potentially sensitive bytes.
+        return False, {}, f"disposable image check failed ({type(exc).__name__})", total_ms, leaked
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

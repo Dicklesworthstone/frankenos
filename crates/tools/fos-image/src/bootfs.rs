@@ -148,8 +148,13 @@ pub fn encode_bootfs(entries: &[BootfsEntry]) -> Result<Vec<u8>, BootfsError> {
         let body = &mut bodies[index * PAGE..end * PAGE];
         body[..entry.bytes.len()].copy_from_slice(&entry.bytes);
         let list = &mut hashes[index * HASH..end * HASH];
-        for (dst, page) in list.chunks_exact_mut(HASH).zip(body.chunks_exact(PAGE)) {
-            dst.copy_from_slice(&blake3::hash(page));
+        for (dst, page) in list
+            .as_chunks_mut::<HASH>()
+            .0
+            .iter_mut()
+            .zip(body.as_chunks::<PAGE>().0)
+        {
+            *dst = blake3::hash(page);
         }
         let record = &mut table[cursor..cursor + RECORD + path_len];
         let offset = body_offset + index * PAGE;
@@ -268,9 +273,11 @@ pub fn decode_bootfs(raw: &[u8]) -> Result<Vec<BootfsEntry>, BootfsError> {
         }
         if file_hash(list) != r[28..RECORD]
             || body
-                .chunks_exact(PAGE)
-                .zip(list.chunks_exact(HASH))
-                .any(|(page, digest)| blake3::hash(page) != digest)
+                .as_chunks::<PAGE>()
+                .0
+                .iter()
+                .zip(list.as_chunks::<HASH>().0)
+                .any(|(page, digest)| blake3::hash(page) != *digest)
         {
             return Err(BootfsError::DigestMismatch);
         }

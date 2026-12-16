@@ -20,8 +20,8 @@ use fos_frame_sync::AllocBudget;
 use fos_image::bootfs::{BootfsEntry, BootfsError, decode_bootfs, encode_bootfs};
 use fos_image::candidate::{
     Arch, DEFAULT_PAYLOAD_OFFSET, DEFAULT_SIDECAR_OFFSET, ENVELOPE_BODY_BYTES,
-    ENVELOPE_TOTAL_BYTES, ImageBuildSpec, VerifyError, build_guest_image, build_minimal_elf64,
-    validate_elf64_for_arch, verify_candidate_image,
+    ENVELOPE_TOTAL_BYTES, ImageBuildSpec, VerifiedCandidate, VerifyError, build_guest_image,
+    build_minimal_elf64, validate_elf64_for_arch, verify_candidate_image,
 };
 use fos_image::ed25519_sign::{G0_FIXTURE_TEST_PUBLIC_KEY, public_key_from_seed, sign};
 use fos_image::gpt::{
@@ -266,6 +266,15 @@ fn check_archive_interop() {
     );
 }
 
+fn sign_test_sidecar(slot: &mut [u8], verified: &VerifiedCandidate) {
+    let start = verified.sidecar_offset as usize;
+    let end = start + verified.sidecar_len as usize;
+    let digest = sha256(&slot[start..end]);
+    slot[136..168].copy_from_slice(&digest);
+    let signature = sign(&TEST_SEED, &slot[..ENVELOPE_BODY_BYTES]);
+    slot[ENVELOPE_BODY_BYTES..ENVELOPE_TOTAL_BYTES].copy_from_slice(&signature);
+}
+
 #[test]
 fn fos_p3h_generate_both_arches_and_reject_swapped_architecture_payloads() {
     let pk = public_key_from_seed(&TEST_SEED);
@@ -345,6 +354,34 @@ fn fos_p3h_generate_both_arches_and_reject_swapped_architecture_payloads() {
         assert!(file("etc/os-release").starts_with(
             format!("NAME=FrankenOS\nID=frankenos\nVERSION=0.1.0-g1\nARCH={isa}\n").as_bytes()
         ));
+
+        // Relabel both signed architecture tags while preserving the complete
+        // foreign payload, its hashes and the build witness. Only the inner
+        // ELF machine check can catch the mismatch at this stage.
+        let target = match verified.arch {
+            Arch::X86_64 => Arch::Aarch64,
+            Arch::Aarch64 => Arch::X86_64,
+        };
+        let mut mislabeled = image.to_vec();
+        let slot = &mut mislabeled[gpt.partition("SLOT-A").unwrap().byte_offset()..];
+        let tag = (target as u16).to_le_bytes();
+        slot[16..18].copy_from_slice(&tag);
+        let side = verified.sidecar_offset as usize;
+        slot[side + 12..side + 14].copy_from_slice(&tag);
+        sign_test_sidecar(slot, verified);
+        assert_eq!(
+            verify_candidate_image(
+                &mislabeled,
+                target,
+                Some(verified.layout_identity),
+                &[pk],
+                1
+            ),
+            Err(VerifyError::ElfArchMismatch {
+                expected: target,
+                observed_machine: verified.arch.elf_machine(),
+            })
+        );
     }
 
     // Negative control 1 (fos-p3h): exchange assembled images across architectures -> BOTH rejected!
@@ -568,12 +605,8 @@ fn fos_01nn_deterministic_signed_sidecar_and_offset_tamper_refusal() {
     let mut inconsistent = b2.image_bytes;
     let slot = &mut inconsistent[slot_off..];
     let start = verified.sidecar_offset as usize;
-    let end = start + verified.sidecar_len as usize;
     slot[start + 184] ^= 1;
-    let digest = sha256(&slot[start..end]);
-    slot[136..168].copy_from_slice(&digest);
-    let signature = sign(&TEST_SEED, &slot[..ENVELOPE_BODY_BYTES]);
-    slot[ENVELOPE_BODY_BYTES..ENVELOPE_TOTAL_BYTES].copy_from_slice(&signature);
+    sign_test_sidecar(slot, &verified);
     assert_eq!(
         verify_candidate_image(
             &inconsistent,
@@ -946,7 +979,21 @@ sys.stdout.buffer.write(files['COLD    BIN'])"#,
             .stdout
             .split_last_chunk::<512>()
             .expect("missing cold journal sector");
-        assert!(!payload.is_empty());
+        // Check the reverse direction too. The independently encoded QEMU
+        // fixture includes PT_PHDR and GNU_STACK and a two-page archive.
+        let len = u32::from_le_bytes(payload[..4].try_into().unwrap()) as usize;
+        validate_elf64_for_arch(&payload[4..len + 4], Arch::from_name(arch).unwrap()).unwrap();
+        let archive = &payload[len + 8..];
+        assert_eq!(
+            payload[len + 4..len + 8],
+            (archive.len() as u32).to_le_bytes()
+        );
+        let files = decode_bootfs(archive).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "etc/os-release");
+        assert_eq!(files[0].mode, 0o444);
+        assert_eq!(files[0].bytes, b"NAME=FrankenOS\nID=frankenos\n");
+        assert_eq!(encode_bootfs(&files).unwrap(), archive);
         let key = sha256(b"frankenos public qemu journal test seed v1");
         let journal = ColdUpdateJournal::new_idle(SlotId::SlotA, sha256(payload), 7);
         let mut partition = [0; 8192 + 512];
