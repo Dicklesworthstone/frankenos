@@ -106,7 +106,8 @@ fn fos_bzo5_cp_tree_preserves_symlink_identity_and_rm_quarantines_outside_branch
         "second-copy\n"
     );
 
-    // Regression: `cp -R` copying a directory into itself and `mv --dry-run` on missing src fail closed!
+    // Regression: `cp -R` copying a directory into itself (including a deeply nested nonexistent
+    // descendant!) and `rm` on `/`, `.`, or `..` MUST fail closed!
     let self_cp = run_utility(
         "cp",
         &[
@@ -117,6 +118,28 @@ fn fos_bzo5_cp_tree_preserves_symlink_identity_and_rm_quarantines_outside_branch
         None,
     );
     assert_ne!(self_cp.exit_code, 0, "cp -R into itself must fail closed");
+    let deep_self_cp = run_utility(
+        "cp",
+        &[
+            "-R".into(),
+            src.display().to_string(),
+            src.join("a/b/c").display().to_string(),
+        ],
+        None,
+    );
+    assert_ne!(
+        deep_self_cp.exit_code, 0,
+        "cp -R into nonexistent descendant of itself must fail closed"
+    );
+    assert!(!src.join("a").exists(), "cp -R self-copy must not create partial dirs");
+    for forbidden in ["/", ".", ".."] {
+        let rm_bad = run_utility(
+            "rm",
+            &["--branch".into(), "-rf".into(), forbidden.into()],
+            None,
+        );
+        assert_eq!(rm_bad.exit_code, 2, "rm must refuse `{forbidden}`");
+    }
     let bad_mv = run_utility(
         "mv",
         &[
@@ -217,6 +240,31 @@ fn fos_rlps_extended_option_boundaries_and_sha256_vectors() {
     assert_eq!(sort_plus.exit_code, 0);
     assert_eq!(sort_plus.stdout, "-1\n2\n+10\n");
     assert_eq!(run_utility("ssh", &["--principal".into()], None).exit_code, 2);
+    // Regression: `-` stdin operand works on head/tail/uniq/cut/grep, and huge `tr` ranges fail closed!
+    assert_eq!(
+        run_utility("head", &["-n".into(), "1".into(), "-".into()], Some("a\nb\n")).stdout,
+        "a\n"
+    );
+    assert_eq!(
+        run_utility("tail", &["-n".into(), "1".into(), "-".into()], Some("a\nb\n")).stdout,
+        "b\n"
+    );
+    assert_eq!(
+        run_utility("uniq", &["-".into()], Some("x\nx\ny\n")).stdout,
+        "x\ny\n"
+    );
+    assert_eq!(
+        run_utility("cut", &["-d:".into(), "-f1".into(), "-".into()], Some("a:b\n")).stdout,
+        "a\n"
+    );
+    assert_eq!(
+        run_utility("grep", &["hi".into(), "-".into()], Some("no\nhi there\n")).stdout,
+        "hi there\n"
+    );
+    assert_eq!(
+        run_utility("tr", &["\0-\u{10FFFF}".into(), "x".into()], Some("abc")).exit_code,
+        2
+    );
 }
 
 #[test]

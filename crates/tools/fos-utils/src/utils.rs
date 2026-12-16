@@ -316,6 +316,45 @@ fn cmd_cp(args: &[String], json: bool, dry_run: bool) -> CmdOutput {
 }
 
 const MAX_COPY_DEPTH: usize = 64;
+const MAX_TR_SET_CHARS: usize = 4_096;
+
+/// Canonicalize the deepest existing ancestor of `path` and re-attach remaining
+/// non-existent tail components so `cp -R src src/a/b/c` detects copy-into-self
+/// even when intermediate destination directories do not exist yet.
+fn pre_canonicalize_path(path: &Path) -> Option<PathBuf> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir().ok()?.join(path)
+    };
+    let mut existing = abs.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        let name = existing.file_name()?;
+        tail.push(name.to_os_string());
+        existing = existing.parent()?;
+    }
+    let mut resolved = fs::canonicalize(existing).ok()?;
+    for seg in tail.into_iter().rev() {
+        resolved.push(seg);
+    }
+    Some(resolved)
+}
+
+fn is_unsafe_rm_target(path: &Path) -> bool {
+    if path.as_os_str().is_empty() || path.file_name().is_none() {
+        return true;
+    }
+    matches!(
+        path.components().next_back(),
+        Some(
+            std::path::Component::RootDir
+                | std::path::Component::CurDir
+                | std::path::Component::ParentDir
+                | std::path::Component::Prefix(_)
+        ) | None
+    )
+}
 
 fn copy_tree(
     src: &Path,
@@ -355,22 +394,16 @@ fn copy_tree(
         if !recursive {
             return Err(format!("omitting directory `{}` (use -R)", src.display()));
         }
-        // Prevent copying a directory into itself (or a descendant of itself).
-        if let Ok(canon_src) = fs::canonicalize(src) {
-            let dst_check = fs::canonicalize(dst).ok().or_else(|| {
-                dst.parent()
-                    .and_then(|p| fs::canonicalize(p).ok())
-                    .map(|p| p.join(dst.file_name().unwrap_or_default()))
-            });
-            if let Some(canon_dst) = dst_check
-                && (canon_dst == canon_src || canon_dst.starts_with(&canon_src))
-            {
-                return Err(format!(
-                    "cannot copy directory `{}` into itself (`{}`)",
-                    src.display(),
-                    dst.display()
-                ));
-            }
+        // Prevent copying a directory into itself (or a deeply nested nonexistent descendant).
+        if let Ok(canon_src) = fs::canonicalize(src)
+            && let Some(canon_dst) = pre_canonicalize_path(dst)
+            && (canon_dst == canon_src || canon_dst.starts_with(&canon_src))
+        {
+            return Err(format!(
+                "cannot copy directory `{}` into itself (`{}`)",
+                src.display(),
+                dst.display()
+            ));
         }
         ops.push(format!("mkdir {}", dst.display()));
         if !dry_run {
@@ -453,6 +486,15 @@ fn cmd_rm(args: &[String], json: bool, dry_run: bool) -> CmdOutput {
     let mut actions = Vec::new();
     let mut reserved_qdsts = BTreeSet::new();
     for t in &targets {
+        if is_unsafe_rm_target(t) {
+            return CmdOutput::err(
+                "rm",
+                json,
+                2,
+                "USAGE_ERROR",
+                &format!("refusing to remove `{}`", t.display()),
+            );
+        }
         let meta = match fs::symlink_metadata(t) {
             Ok(m) => m,
             Err(_) if force => continue,
@@ -614,7 +656,7 @@ fn cmd_head(args: &[String], stdin_override: Option<&str>, json: bool, limit: Op
             };
             count = n;
             i += 1;
-        } else if args[i].starts_with('-') {
+        } else if args[i].starts_with('-') && args[i] != "-" {
             return CmdOutput::err("head", json, 2, "USAGE_ERROR", &format!("unknown option `{}`", args[i]));
         } else {
             files.push(args[i].clone());
@@ -640,7 +682,7 @@ fn cmd_tail(args: &[String], stdin_override: Option<&str>, json: bool, limit: Op
             args.get(i).map(String::as_str)
         } else if let Some(rest) = args[i].strip_prefix("-n") {
             Some(rest)
-        } else if args[i].starts_with('-') {
+        } else if args[i].starts_with('-') && args[i] != "-" {
             return CmdOutput::err("tail", json, 2, "USAGE_ERROR", &format!("unknown option `{}`", args[i]));
         } else {
             files.push(args[i].clone());
@@ -796,7 +838,7 @@ fn cmd_uniq(args: &[String], stdin_override: Option<&str>, json: bool, limit: Op
     for a in args {
         if a == "-c" {
             count = true;
-        } else if a.starts_with('-') {
+        } else if a.starts_with('-') && a != "-" {
             return CmdOutput::err("uniq", json, 2, "USAGE_ERROR", &format!("unknown option `{a}`"));
         } else {
             files.push(a.clone());
@@ -869,7 +911,7 @@ fn cmd_cut(args: &[String], stdin_override: Option<&str>, json: bool, limit: Opt
         } else if let Some(f) = args[i].strip_prefix("-f") {
             field_spec = f.to_string();
             i += 1;
-        } else if args[i].starts_with('-') {
+        } else if args[i].starts_with('-') && args[i] != "-" {
             return CmdOutput::err("cut", json, 2, "USAGE_ERROR", &format!("unknown option `{}`", args[i]));
         } else {
             files.push(args[i].clone());
@@ -959,11 +1001,20 @@ fn cmd_tr(args: &[String], stdin_override: Option<&str>, json: bool) -> CmdOutpu
         let Some(s1) = sets.first() else {
             return CmdOutput::err("tr", json, 2, "USAGE_ERROR", "tr -d requires SET1");
         };
-        let del: Vec<char> = expand_tr_set(s1);
+        let del = match expand_tr_set(s1) {
+            Ok(v) => v,
+            Err(e) => return CmdOutput::err("tr", json, 2, "USAGE_ERROR", &e),
+        };
         content.chars().filter(|c| !del.contains(c)).collect()
     } else if sets.len() == 2 {
-        let s1 = expand_tr_set(&sets[0]);
-        let s2 = expand_tr_set(&sets[1]);
+        let s1 = match expand_tr_set(&sets[0]) {
+            Ok(v) => v,
+            Err(e) => return CmdOutput::err("tr", json, 2, "USAGE_ERROR", &e),
+        };
+        let s2 = match expand_tr_set(&sets[1]) {
+            Ok(v) => v,
+            Err(e) => return CmdOutput::err("tr", json, 2, "USAGE_ERROR", &e),
+        };
         if s2.is_empty() {
             return CmdOutput::err("tr", json, 2, "USAGE_ERROR", "tr SET2 cannot be empty");
         }
@@ -987,22 +1038,32 @@ fn cmd_tr(args: &[String], stdin_override: Option<&str>, json: bool) -> CmdOutpu
     }
 }
 
-fn expand_tr_set(s: &str) -> Vec<char> {
+fn expand_tr_set(s: &str) -> Result<Vec<char>, String> {
     let chars: Vec<char> = s.chars().collect();
     let mut out = Vec::new();
     let mut i = 0;
     while i < chars.len() {
         if i + 2 < chars.len() && chars[i + 1] == '-' && chars[i] <= chars[i + 2] {
             for c in chars[i]..=chars[i + 2] {
+                if out.len() >= MAX_TR_SET_CHARS {
+                    return Err(format!(
+                        "tr character set exceeds maximum {MAX_TR_SET_CHARS} characters"
+                    ));
+                }
                 out.push(c);
             }
             i += 3;
         } else {
+            if out.len() >= MAX_TR_SET_CHARS {
+                return Err(format!(
+                    "tr character set exceeds maximum {MAX_TR_SET_CHARS} characters"
+                ));
+            }
             out.push(chars[i]);
             i += 1;
         }
     }
-    out
+    Ok(out)
 }
 
 fn cmd_find(args: &[String], json: bool, limit: Option<usize>) -> CmdOutput {
@@ -1132,7 +1193,7 @@ fn cmd_grep(args: &[String], stdin_override: Option<&str>, json: bool, limit: Op
             "-v" => invert = true,
             "-n" => line_no = true,
             "-c" => count_only = true,
-            s if s.starts_with('-') => {
+            s if s.starts_with('-') && s != "-" => {
                 return CmdOutput::err("grep", json, 2, "USAGE_ERROR", &format!("unknown option `{s}`"));
             }
             s => pos.push(s.to_string()),
