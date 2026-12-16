@@ -6,18 +6,21 @@
 #![forbid(unsafe_code)]
 
 use crate::ast::{InterfaceDef, TypeExpr};
-use crate::hosted::LabTransport;
+use crate::codegen::{cli_commands, is_valid_duration_str};
+use crate::contract_kit::{exit_class, valid_disposition, validate_agent_envelope};
+use crate::hosted::{
+    LabFault, LabTransport, SAMPLE_PRINCIPAL, exchange_lease, request_digest, start_lease_sample,
+    valid_lease_path, valid_lease_timestamp,
+};
 use crate::json::{JsonValue, parse_json};
 use crate::parser::parse_and_validate;
 use crate::sha256::sha256_hex;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::thread;
+use std::sync::atomic::Ordering;
 
 pub const FOS_TOOL_VERSION: &str = "fos 1.0.0";
-pub const APPENDIX_D_EXIT_CODES: &[u8] = &[0, 2, 3, 4, 5, 6, 7, 8];
 
 /// Complete §23.4 v1.0 top-level noun catalog (47 canonical nouns).
 pub const V1_TOP_LEVEL_NOUNS: &[&str] = &[
@@ -83,9 +86,7 @@ impl OutputFormat {
             "toon" => Ok(Self::Toon),
             "json" => Ok(Self::Json),
             "human" => Ok(Self::Human),
-            other => Err(format!(
-                "unsupported format `{other}` (expected toon|json|human)"
-            )),
+            _ => Err("unsupported format (expected toon|json|human)".into()),
         }
     }
 
@@ -101,6 +102,7 @@ impl OutputFormat {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommandSpec {
     pub path: Vec<String>,
+    pub flags: Vec<String>,
     pub interface: String,
     pub method: String,
     pub summary: String,
@@ -137,9 +139,9 @@ pub struct LeaseItem {
     pub reason: String,
 }
 
-#[derive(Clone, Debug)]
 pub struct FosRuntime {
-    pub embedding: String,
+    embedding: &'static str,
+    lab: LabTransport,
     pub principal: String,
     pub session: String,
     pub zone: String,
@@ -147,10 +149,9 @@ pub struct FosRuntime {
     pub narrow_clearance: bool,
     pub projection_gen: u64,
     pub projection_seq: u64,
-    pub commands: Vec<CommandSpec>,
+    commands: Vec<CommandSpec>,
     pub leases: Vec<LeaseItem>,
     pub mutations: usize,
-    pub idempotency_log: BTreeMap<String, (String, u64, String)>,
 }
 
 #[derive(Clone, Debug)]
@@ -161,6 +162,106 @@ pub struct FosReply {
     pub format: OutputFormat,
     pub dispatched: bool,
     pub mutations: usize,
+}
+
+#[derive(Default)]
+struct LeaseRead {
+    id: Option<String>,
+    holder: Option<String>,
+    sample: bool,
+    limit: Option<usize>,
+    cursor: Option<String>,
+    uncounted: bool,
+    fields: BTreeSet<String>,
+    min_anchor: Option<String>,
+    catch_up_to: Option<u64>,
+    socket: Option<String>,
+}
+
+fn valid_identifier(value: &str) -> bool {
+    value
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphanumeric)
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+}
+
+impl LeaseRead {
+    // Validate the returned selection independently of the peer's data hash.
+    // In particular an unselected reason or a hidden payload on Withheld must
+    // never reach any renderer, even through an otherwise well-formed row.
+    fn checked_id<'a>(
+        &self,
+        row: &'a JsonValue,
+        narrow: bool,
+        principal: &str,
+        preview: bool,
+    ) -> Option<&'a str> {
+        let id = row.get("id")?.as_str()?;
+        let target = row.get("target")?.as_str()?;
+        let expires = row.get("expires")?.as_str()?;
+        if !valid_identifier(id)
+            || !valid_identifier(target)
+            || (id == "lease-dry-run") != preview
+            || self.id.as_deref().is_some_and(|expected| id != expected)
+            || !valid_lease_timestamp(expires)
+        {
+            return None;
+        }
+        crate::json::decode_strict_u64(row.get("token")?, "token").ok()?;
+        let holder = row.get("holder")?;
+        let withholds = |v: &JsonValue, how: &str| {
+            v.get("state").and_then(JsonValue::as_str) == Some("Withheld")
+                && v.as_object().is_some_and(|m| m.len() == 2)
+                && v.get("how").and_then(JsonValue::as_str) == Some(how)
+        };
+        let owner = if narrow {
+            if !withholds(holder, "requires lease(audit) clearance") {
+                return None;
+            }
+            None
+        } else {
+            let value = holder.get("value")?.as_str()?;
+            if holder.as_object()?.len() != 2
+                || holder.get("state")?.as_str()? != "Known"
+                || value.is_empty()
+                || value.chars().any(char::is_control)
+                || self
+                    .holder
+                    .as_deref()
+                    .is_some_and(|expected| value != expected)
+            {
+                return None;
+            }
+            Some(value)
+        };
+        let mut count = 5;
+        for field in ["path", "reason"] {
+            if !self.fields.contains(field) {
+                continue;
+            }
+            count += 1;
+            let value = row.get(field)?;
+            if withholds(value, "requires lease(foreign_text) clearance or ownership") {
+                continue;
+            }
+            let inner = value.get("value")?;
+            if narrow
+                || (!self.sample && owner != Some(principal))
+                || value.as_object()?.len() != 2
+                || value.get("state")?.as_str()? != "Known"
+                || inner.as_object()?.len() != 3
+                || inner.get("label")?.as_str()? != "foreign-text"
+                || inner.get("origin")?.as_str()? != owner?
+                || inner.get("untrusted")?.as_str().is_none()
+            {
+                return None;
+            }
+        }
+        (row.as_object()?.len() == count).then_some(id)
+    }
 }
 
 fn jobj(entries: Vec<(&str, JsonValue)>) -> JsonValue {
@@ -186,19 +287,42 @@ pub fn wrap_foreign_text(origin: &str, raw: &str) -> JsonValue {
 }
 
 /// Parse signed causal anchor `a_<gen>_<seq>`.
+/// Wrapper options must never separate one of these flags from its value.
+pub fn option_takes_value(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--path"
+            | "--rel-path"
+            | "--holder"
+            | "--id"
+            | "--lease"
+            | "--dir"
+            | "--ttl"
+            | "--reason"
+            | "--cursor"
+            | "--fields"
+            | "--min-anchor"
+            | "--catch-up-to"
+            | "--expected-token"
+            | "--idempotency-key"
+            | "--socket"
+            | "--embedding"
+            | "--limit"
+            | "--format"
+            | "--meta"
+    )
+}
+
 pub fn parse_anchor(raw: &str) -> Result<(u64, u64), String> {
     let body = raw
         .strip_prefix("a_")
-        .ok_or_else(|| format!("malformed anchor `{raw}` (expected a_<gen>_<seq>)"))?;
+        .ok_or("malformed anchor (expected a_<gen>_<seq>)")?;
     let (g_s, s_s) = body
         .split_once('_')
-        .ok_or_else(|| format!("malformed anchor `{raw}` (expected a_<gen>_<seq>)"))?;
-    let generation: u64 = g_s
-        .parse()
-        .map_err(|_| format!("invalid anchor generation `{g_s}`"))?;
-    let seq: u64 = s_s
-        .parse()
-        .map_err(|_| format!("invalid anchor sequence `{s_s}`"))?;
+        .ok_or("malformed anchor (expected a_<gen>_<seq>)")?;
+    let generation =
+        crate::json::parse_canonical_u64_str(g_s).map_err(|_| "invalid anchor generation")?;
+    let seq = crate::json::parse_canonical_u64_str(s_s).map_err(|_| "invalid anchor sequence")?;
     if generation == 0 {
         return Err("anchor generation must be >= 1".to_string());
     }
@@ -227,17 +351,33 @@ pub fn edit_distance(a: &str, b: &str) -> usize {
 }
 
 /// Build the Nerve-generated command catalog from `nerve/lease.nerve` plus G1 bootstrap methods.
-pub fn build_command_tree(
+fn build_command_tree(
     lease_iface: &InterfaceDef,
-    include_secret_admin: bool,
     hold_lease_revoke: bool,
-) -> Vec<CommandSpec> {
+) -> Result<Vec<CommandSpec>, String> {
+    // Compare the caller's selected IDL with the compiled service contract,
+    // including optional inputs, defaults, grant clauses and wire widths.
+    let compiled = parse_and_validate(include_str!("../../../../nerve/lease.nerve"))
+        .map_err(|e| format!("{e:?}"))?;
+    let generated = cli_commands(lease_iface);
+    if generated != cli_commands(&compiled)
+        || !crate::check::check_evolution(&compiled, lease_iface).is_empty()
+        || !crate::check::check_evolution(lease_iface, &compiled).is_empty()
+        || lease_iface.services.len() != 1
+        || lease_iface.services[0].name != "Lease"
+        || lease_iface.name != "fos.lease"
+        || lease_iface.major != 1
+        || generated.len() != 4
+    {
+        return Err("no compatible fos.lease@1 transport binding".into());
+    }
     // 1. Public local R0 discovery commands (eligible for §23.4 edit-distance-1 typo correction),
     //    2. Default read binding for `fos situation` (G1 audit-volatile posture),
     //    3. Nested 3-level command path from §23.4 (`fos memory proof show`).
     let mut out = vec![
         CommandSpec {
             path: vec!["capabilities".to_string()],
+            flags: vec![],
             interface: "fos.discovery@1".to_string(),
             method: "capabilities".to_string(),
             summary: "List reachable Nerve methods, effects, and held grants".to_string(),
@@ -254,6 +394,7 @@ pub fn build_command_tree(
         },
         CommandSpec {
             path: vec!["robot-docs".to_string(), "guide".to_string()],
+            flags: vec![],
             interface: "fos.discovery@1".to_string(),
             method: "robot_docs_guide".to_string(),
             summary: "Token-bounded machine orientation generated from reachable interfaces"
@@ -271,6 +412,7 @@ pub fn build_command_tree(
         },
         CommandSpec {
             path: vec!["situation".to_string()],
+            flags: vec!["--min-anchor".into()],
             interface: "fos.situation@1".to_string(),
             method: "show".to_string(),
             summary: "Show G1 bootstrap situation health slice and audit posture".to_string(),
@@ -291,6 +433,7 @@ pub fn build_command_tree(
                 "proof".to_string(),
                 "show".to_string(),
             ],
+            flags: vec![],
             interface: "fos.memory@1".to_string(),
             method: "proof_show".to_string(),
             summary: "Inspect proof metadata for a memory recall record".to_string(),
@@ -307,8 +450,40 @@ pub fn build_command_tree(
         },
     ];
     // 4. Every method generated directly from parsed `fos.lease@1` Nerve AST.
-    for svc in &lease_iface.services {
-        for m in &svc.methods {
+    // Descriptions in a caller-supplied file are not trusted robot instructions.
+    for svc in &compiled.services {
+        for (m, binding) in svc.methods.iter().zip(&generated) {
+            if !matches!(m.name.as_str(), "acquire" | "list" | "show" | "revoke") {
+                return Err("lease method has no runtime producer".into());
+            }
+            let mut flags = binding
+                .get("flags")
+                .and_then(JsonValue::as_array)
+                .ok_or("missing generated flags")?
+                .iter()
+                .map(|f| {
+                    f.get("flag")
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_owned)
+                        .ok_or("missing generated option")
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            flags.push("--socket".into());
+            flags.push("--stale-authority".into());
+            let extra: &[&str] = match m.name.as_str() {
+                "list" => &[
+                    "--limit",
+                    "--cursor",
+                    "--uncounted",
+                    "--min-anchor",
+                    "--catch-up-to",
+                    "--sample-leases",
+                ],
+                "show" => &["--sample-leases"],
+                "acquire" => &["--simulate-lost-reply"],
+                _ => &[],
+            };
+            flags.extend(extra.iter().map(|s| s.to_string()));
             let held = if m.name == "revoke" {
                 hold_lease_revoke
             } else {
@@ -329,7 +504,15 @@ pub fn build_command_tree(
                 .cloned()
                 .unwrap_or_else(|| format!("Nerve method {}.{}", lease_iface.name, m.name));
             out.push(CommandSpec {
-                path: vec!["lease".to_string(), m.name.clone()],
+                path: binding
+                    .get("command")
+                    .and_then(JsonValue::as_str)
+                    .and_then(|s| s.strip_prefix("fos "))
+                    .ok_or("missing command")?
+                    .split_whitespace()
+                    .map(str::to_owned)
+                    .collect(),
+                flags,
                 interface: format!("{}@{}", lease_iface.name, lease_iface.major),
                 method: m.name.clone(),
                 summary: doc_line,
@@ -350,88 +533,49 @@ pub fn build_command_tree(
             });
         }
     }
-    // 5. Foreign-text inspection helper command (for `fos-oiu` piped envelope wrapping).
-    out.push(CommandSpec {
-        path: vec!["lease".to_string(), "inspect-foreign".to_string()],
-        interface: "fos.lease@1".to_string(),
-        method: "inspect_foreign".to_string(),
-        summary: "Wrap external text in a single D.3 untrusted envelope without decoration"
-            .to_string(),
-        effect: "R0".to_string(),
-        requires: "none".to_string(),
-        idempotency: "natural".to_string(),
-        dry_run: false,
-        paged: false,
-        local_r0_discovery: false,
-        visible: true,
-        held: true,
-        tier: "core".to_string(),
-        errors: vec![],
-    });
-    // 6. Invisible privileged command (omitted unless caller holds admin reachability).
-    out.push(CommandSpec {
-        path: vec!["secret".to_string(), "reveal".to_string()],
-        interface: "fos.secret@1".to_string(),
-        method: "reveal".to_string(),
-        summary: "Reveal vaulted secret material under R3 control.admin approval".to_string(),
-        effect: "R3".to_string(),
-        requires: "vault:secret(reveal)".to_string(),
-        idempotency: "key".to_string(),
-        dry_run: true,
-        paged: false,
-        local_r0_discovery: false,
-        visible: include_secret_admin,
-        held: include_secret_admin,
-        tier: "extended".to_string(),
-        errors: vec![
-            "PermissionDenied".to_string(),
-            "ApprovalRequired".to_string(),
-        ],
-    });
-    out
+    // The D.2 read-only recovery path inherits the original method's authority.
+    if let Some(acquire) = out
+        .iter()
+        .find(|c| c.key() == "lease acquire" && c.idempotency == "key")
+    {
+        out.push(CommandSpec {
+            path: vec!["lease".into(), "status".into()],
+            flags: vec![
+                "--idempotency-key".into(),
+                "--socket".into(),
+                "--stale-authority".into(),
+            ],
+            method: "status".into(),
+            summary: "Look up the original acquire by saved key without dispatch".into(),
+            effect: "R0".into(),
+            idempotency: "natural".into(),
+            dry_run: false,
+            errors: vec!["DispositionUnavailable".into(), "PermissionDenied".into()],
+            ..acquire.clone()
+        });
+    }
+    let mut seen = BTreeSet::new();
+    if out.iter().any(|c| !seen.insert(c.key())) {
+        return Err("duplicate command path".into());
+    }
+    Ok(out)
 }
 
 impl FosRuntime {
     pub fn from_lease_nerve(
         lease_src: &str,
-        embedding: &str,
         narrow_clearance: bool,
         include_secret_admin: bool,
     ) -> Result<Self, String> {
         let iface = parse_and_validate(lease_src).map_err(|e| format!("{e:?}"))?;
-        let commands = build_command_tree(&iface, include_secret_admin, !narrow_clearance);
-        let leases = vec![
-            LeaseItem {
-                id: "ls_7f3a".to_string(),
-                target: "obj_16".to_string(),
-                holder: "agent/BlueLake".to_string(),
-                token: 41,
-                expires: "2027-03-02T10:30:00Z".to_string(),
-                path: "crates/net/src/lib.rs".to_string(),
-                reason: "FOS-101 socket refactor".to_string(),
-            },
-            LeaseItem {
-                id: "ls_7f41".to_string(),
-                target: "obj_24".to_string(),
-                holder: "agent/RedFern".to_string(),
-                token: 12,
-                expires: "2027-03-02T10:05:00Z".to_string(),
-                path: "crates/frame/src/mm.rs".to_string(),
-                reason: "FOS-102 page allocator".to_string(),
-            },
-            LeaseItem {
-                id: "ls_7f55".to_string(),
-                target: "obj_31".to_string(),
-                holder: "agent/AmberRidge".to_string(),
-                token: 9_007_199_254_740_993,
-                expires: "2027-03-02T11:00:00Z".to_string(),
-                path: "crates/tools/fos/src/main.rs".to_string(),
-                reason: "FOS-103 CLI wide-int check".to_string(),
-            },
-        ];
+        if include_secret_admin {
+            return Err("no administrative service in the lease binding".into());
+        }
+        let commands = build_command_tree(&iface, !narrow_clearance)?;
         Ok(Self {
-            embedding: embedding.to_string(),
-            principal: "agent/BlueStork".to_string(),
+            embedding: "Simulated",
+            lab: LabTransport::new(),
+            principal: SAMPLE_PRINCIPAL.to_string(),
             session: "ses_g1_01".to_string(),
             zone: "zone_dev_01".to_string(),
             policy_epoch: "pe_2026_12_14".to_string(),
@@ -439,15 +583,22 @@ impl FosRuntime {
             projection_gen: 1,
             projection_seq: 10,
             commands,
-            leases,
+            leases: vec![],
             mutations: 0,
-            idempotency_log: BTreeMap::new(),
         })
     }
 
     pub fn execute(&mut self, args: &[String], foreign_stdin: Option<&str>) -> FosReply {
+        // Only an actual transport exchange can upgrade this operation's origin.
+        self.embedding = "Simulated";
+        let mut requested_embedding = None;
         // Parse standard flags without ever reading a TTY/prompt in robot mode.
-        let mut format = OutputFormat::Toon; // Robot mode default (§23.4)
+        // Even an early usage error must respect a trailing --format json.
+        let mut format = args
+            .windows(2)
+            .find(|pair| pair[0] == "--format")
+            .and_then(|pair| OutputFormat::parse(&pair[1]).ok())
+            .unwrap_or(OutputFormat::Toon);
         let mut meta_full = false;
         let mut dry_run = false;
         let mut uncounted = false;
@@ -463,16 +614,47 @@ impl FosRuntime {
         let mut stale_authority = false;
         let mut simulate_lost_reply = false;
         let mut socket_path: Option<String> = None;
+        let mut lease_id = None;
+        let mut holder = None;
+        let mut sample = false;
+        let mut ttl = "30m";
+        let mut dir = "workspace";
         let mut positional: Vec<String> = Vec::new();
         let mut unknown_flags: Vec<String> = Vec::new();
         let mut forbidden_flag: Option<String> = None;
+        let mut options = BTreeSet::new();
 
         let mut i = 0usize;
         while i < args.len() {
-            let a = &args[i];
-            match a.as_str() {
+            let a = if args[i] == "--path" {
+                "--rel-path"
+            } else {
+                args[i].as_str()
+            };
+            // A missing argument must never swallow --dry-run or another
+            // control flag and turn a preview into a live submission.
+            if (a.starts_with("--") && !options.insert(a))
+                || (option_takes_value(a)
+                    && args
+                        .get(i + 1)
+                        .is_none_or(|v| v.trim().is_empty() || v.starts_with("--")))
+            {
+                return self.err_reply(
+                    2,
+                    "INVALID_OPTION",
+                    "usage",
+                    "expected one value for each option",
+                    "cli.flags",
+                    "none",
+                    false,
+                    "fos capabilities",
+                    format,
+                    meta_full,
+                );
+            }
+            match a {
                 "--force" | "--yes" => {
-                    forbidden_flag = Some(a.clone());
+                    forbidden_flag = Some(a.to_owned());
                 }
                 "--format" => {
                     i += 1;
@@ -531,11 +713,16 @@ impl FosRuntime {
                 }
                 "--dry-run" => dry_run = true,
                 "--uncounted" => uncounted = true,
+                "--sample-leases" => sample = true,
                 "--stale-authority" => stale_authority = true,
                 "--simulate-lost-reply" => simulate_lost_reply = true,
                 "--limit" => {
                     i += 1;
-                    let Some(v) = args.get(i).and_then(|s| s.parse::<usize>().ok()) else {
+                    let Some(v) = args
+                        .get(i)
+                        .and_then(|s| crate::json::parse_canonical_u64_str(s).ok())
+                        .and_then(|v| usize::try_from(v).ok())
+                    else {
                         return self.err_reply(
                             2,
                             "USAGE_ERROR",
@@ -544,7 +731,7 @@ impl FosRuntime {
                             "cli.flags",
                             "none",
                             false,
-                            "Pass a non-negative integer to --limit",
+                            "Pass a positive integer to --limit",
                             format,
                             meta_full,
                         );
@@ -567,13 +754,34 @@ impl FosRuntime {
                 }
                 "--catch-up-to" => {
                     i += 1;
-                    catch_up_to = args.get(i).and_then(|s| s.parse::<u64>().ok());
+                    catch_up_to = args
+                        .get(i)
+                        .and_then(|s| crate::json::parse_canonical_u64_str(s).ok());
+                    if catch_up_to.is_none() {
+                        return self.invalid_options(format, meta_full);
+                    }
                 }
                 "--idempotency-key" => {
                     i += 1;
                     idempotency_key = args.get(i).cloned();
                 }
-                "--path" => {
+                "--id" | "--lease" => {
+                    i += 1;
+                    lease_id = args.get(i).cloned();
+                }
+                "--dir" => {
+                    i += 1;
+                    dir = &args[i];
+                }
+                "--ttl" => {
+                    i += 1;
+                    ttl = &args[i];
+                }
+                "--holder" => {
+                    i += 1;
+                    holder = args.get(i).cloned();
+                }
+                "--rel-path" => {
                     i += 1;
                     rel_path = args.get(i).cloned();
                 }
@@ -583,11 +791,31 @@ impl FosRuntime {
                 }
                 "--expected-token" => {
                     i += 1;
-                    expected_token = args.get(i).and_then(|s| s.parse::<u64>().ok());
+                    let Ok(token) =
+                        crate::json::decode_strict_u64(&jstr(&args[i]), "expected_token")
+                    else {
+                        return self.err_reply(
+                            2,
+                            "INVALID_TOKEN",
+                            "usage",
+                            "expected a canonical decimal fencing token",
+                            "cli.flags",
+                            "none",
+                            false,
+                            "fos lease list",
+                            format,
+                            meta_full,
+                        );
+                    };
+                    expected_token = Some(token);
                 }
                 "--socket" => {
                     i += 1;
                     socket_path = args.get(i).cloned();
+                }
+                "--embedding" => {
+                    i += 1;
+                    requested_embedding = args.get(i).map(String::as_str);
                 }
                 flag if flag.starts_with("--") => {
                     unknown_flags.push(flag.to_string());
@@ -621,10 +849,7 @@ impl FosRuntime {
                 2,
                 "USAGE_ERROR",
                 "usage",
-                &format!(
-                    "unrecognized option `{}`; selectors and write flags are never auto-corrected",
-                    unknown_flags[0]
-                ),
+                "unrecognized option. Selectors and write flags are never auto-corrected",
                 "cli.flags",
                 "none",
                 false,
@@ -649,75 +874,178 @@ impl FosRuntime {
             );
         }
 
-        // §23.4 Strict intent correction:
-        // ONLY auto-correct unique edit-distance-1 typo of a PUBLIC LOCAL R0 discovery command!
-        let mut warnings: Vec<String> = Vec::new();
-        if positional.len() == 1 {
-            let cmd = &positional[0];
-            let exact_exists = self
-                .commands
-                .iter()
-                .any(|c| c.visible && c.path.len() == 1 && c.path[0] == *cmd);
-            if !exact_exists {
-                let discovery_candidates: Vec<&str> = ["capabilities", "robot-docs"]
-                    .into_iter()
-                    .filter(|cand| edit_distance(cmd, cand) == 1)
-                    .collect();
-                if discovery_candidates.len() == 1 {
-                    let target = discovery_candidates[0];
-                    warnings.push(format!(
-                        "intent_corrected: `{cmd}` -> `{target}` (edit-distance-1 public local R0 discovery)"
-                    ));
-                    if target == "robot-docs" {
-                        positional = vec!["robot-docs".to_string(), "guide".to_string()];
-                    } else {
-                        positional = vec![target.to_string()];
-                    }
+        // Bind positional selectors before looking up the exact generated path.
+        if positional.len() == 3 && positional[0] == "lease" {
+            let slot = match positional[1].as_str() {
+                "show" | "revoke" => Some(&mut lease_id),
+                "acquire" => Some(&mut rel_path),
+                _ => None,
+            };
+            if let Some(slot) = slot {
+                if slot.is_some() || positional[2].trim().is_empty() {
+                    return self.invalid_options(format, meta_full);
                 }
+                *slot = positional.pop();
+            }
+        }
+        let common = |flag: &&str| matches!(*flag, "--format" | "--meta" | "--embedding");
+        if let Some(raw) = foreign_stdin {
+            if positional == ["lease", "inspect-foreign"]
+                && options.iter().all(common)
+                && requested_embedding.is_none_or(|name| name == "Simulated")
+            {
+                return self.handle_inspect_foreign(format, meta_full, raw);
+            }
+            return self.invalid_options(format, meta_full);
+        }
+        // Only registered spellings of visible, local discovery operations.
+        let mut warnings: Vec<String> = Vec::new();
+        if positional.len() == 1 && options.iter().all(common) {
+            let alias = positional[0].as_str();
+            let target = match alias {
+                "capabilitie" => Some("capabilities"),
+                "robot-docs" | "robot-doc" => Some("robot-docs guide"),
+                _ => None,
+            };
+            if let Some(c) = self.commands.iter().find(|c| {
+                c.visible
+                    && c.effect == "R0"
+                    && c.local_r0_discovery
+                    && target.is_some_and(|t| t == c.key())
+            }) {
+                if alias != "robot-docs" {
+                    warnings.push(format!("intent_corrected: `{alias}` -> `{}`", c.key()));
+                }
+                positional.clone_from(&c.path);
             }
         }
 
         let cmd_key = positional.join(" ");
-        match cmd_key.as_str() {
-            "capabilities" => self.handle_capabilities(format, meta_full, warnings),
-            "robot-docs guide" | "robot-docs" => {
-                self.handle_robot_docs(format, meta_full, warnings)
-            }
-            "situation" => self.handle_situation(format, meta_full, min_anchor, catch_up_to),
-            "memory proof show" => self.handle_memory_proof_show(format, meta_full),
-            "lease list" => self.handle_lease_list(
+        let spec = self
+            .commands
+            .iter()
+            .find(|c| c.visible && c.path == positional);
+        let lease_rpc = spec.is_some_and(|c| c.interface == "fos.lease@1");
+        if let Some(c) = spec
+            && options
+                .iter()
+                .any(|f| !common(f) && !c.flags.iter().any(|v| v == *f))
+        {
+            return self.invalid_options(format, meta_full);
+        }
+        if sample && socket_path.is_some()
+            || catch_up_to.is_some() && !sample && socket_path.is_none()
+            || fields.as_ref().is_some_and(|fs| {
+                fs.iter().any(|field| {
+                    !matches!(
+                        field.as_str(),
+                        "id" | "target" | "holder" | "token" | "expires" | "path" | "reason"
+                    )
+                })
+            })
+            || limit == Some(0)
+            || dir != "workspace"
+            || rel_path
+                .as_deref()
+                .is_some_and(|path| !valid_lease_path(path))
+            || !is_valid_duration_str(ttl)
+            || lease_id.as_deref().is_some_and(|id| !valid_identifier(id))
+        {
+            return self.invalid_options(format, meta_full);
+        }
+        let selected = if lease_rpc && socket_path.is_some() {
+            "Hosted"
+        } else {
+            "Simulated"
+        };
+        if spec.is_some() && requested_embedding.is_some_and(|name| name != selected) {
+            return self.err_reply(
+                15,
+                "UNAVAILABLE_EMBEDDING",
+                "unsupported",
+                "requested backend is unavailable for this operation",
+                "cli.dispatch",
+                "none",
+                false,
+                "fos capabilities",
                 format,
                 meta_full,
-                limit,
-                cursor,
-                uncounted,
-                fields,
-                min_anchor,
-                catch_up_to,
-            ),
-            "lease show" => self.handle_lease_show(format, meta_full, fields),
-            "lease inspect-foreign" => {
-                self.handle_inspect_foreign(format, meta_full, foreign_stdin.unwrap_or(""))
+            );
+        }
+        if lease_rpc && stale_authority {
+            return self.err_reply(
+                5,
+                "STALE_AUTHORITY",
+                "denied",
+                "current grant does not permit this lease operation",
+                "lease",
+                "none",
+                false,
+                "fos capabilities",
+                format,
+                meta_full,
+            );
+        }
+        let binding = spec.map(|c| (c.interface.as_str(), c.method.as_str()));
+        match binding {
+            Some(("fos.discovery@1", "capabilities")) => {
+                self.handle_capabilities(format, meta_full, warnings)
             }
-            "lease acquire" => self.handle_lease_acquire(
+            Some(("fos.discovery@1", "robot_docs_guide")) => {
+                self.handle_robot_docs(format, meta_full, warnings)
+            }
+            Some(("fos.situation@1", "show")) => {
+                self.handle_situation(format, meta_full, min_anchor, catch_up_to)
+            }
+            Some(("fos.memory@1", "proof_show")) => {
+                self.handle_memory_proof_show(format, meta_full)
+            }
+            Some(("fos.lease@1", "list" | "show")) => {
+                if (cmd_key == "lease show") != lease_id.is_some() {
+                    return self.invalid_options(format, meta_full);
+                }
+                self.handle_lease_read(
+                    format,
+                    meta_full,
+                    LeaseRead {
+                        id: lease_id,
+                        holder,
+                        fields: fields.unwrap_or_default(),
+                        sample,
+                        limit,
+                        cursor,
+                        uncounted,
+                        min_anchor,
+                        catch_up_to,
+                        socket: socket_path,
+                    },
+                )
+            }
+            Some(("fos.lease@1", "acquire")) if rel_path.is_none() || reason_arg.is_none() => {
+                self.invalid_options(format, meta_full)
+            }
+            Some(("fos.lease@1", "acquire" | "status")) => self.handle_lease_acquire(
+                cmd_key == "lease status",
                 format,
                 meta_full,
                 dry_run,
-                rel_path.as_deref().unwrap_or("src/net"),
-                reason_arg.as_deref().unwrap_or("FOS-G1"),
+                rel_path.as_deref().unwrap_or_default(),
+                reason_arg.as_deref().unwrap_or_default(),
                 idempotency_key.as_deref(),
-                stale_authority,
+                ttl,
                 simulate_lost_reply,
                 socket_path.as_deref(),
             ),
-            "lease revoke" => self.handle_lease_revoke(
-                format,
-                meta_full,
-                dry_run,
-                expected_token.unwrap_or(41),
-                idempotency_key.as_deref(),
-                stale_authority,
-            ),
+            Some(("fos.lease@1", "revoke")) => match (lease_id, expected_token, reason_arg) {
+                (Some(id), Some(token), Some(reason)) => self.handle_lease_revoke(
+                    format,
+                    meta_full,
+                    dry_run,
+                    (&id, token, &reason),
+                    socket_path.as_deref(),
+                ),
+                _ => self.invalid_options(format, meta_full),
+            },
             _ => {
                 // CRITICAL §23.4 negative control (`fos-ncc`):
                 // NEVER disclose invisible commands or suggest hidden commands!
@@ -748,6 +1076,21 @@ impl FosRuntime {
         }
     }
 
+    fn invalid_options(&self, format: OutputFormat, meta_full: bool) -> FosReply {
+        self.err_reply(
+            2,
+            "INVALID_OPTION",
+            "usage",
+            "missing, conflicting or unsupported command arguments",
+            "cli.flags",
+            "none",
+            false,
+            "fos robot-docs guide",
+            format,
+            meta_full,
+        )
+    }
+
     fn build_meta(
         &self,
         schema: &str,
@@ -761,7 +1104,7 @@ impl FosRuntime {
             ("schema", jstr(schema)),
             ("request_id", jstr("rq_g1_01")),
             ("anchor", jstr(anchor)),
-            ("embedding", jstr(&self.embedding)),
+            ("embedding", jstr(self.embedding)),
             (
                 "mediation",
                 jobj(vec![(
@@ -919,7 +1262,7 @@ impl FosRuntime {
         };
         if req_gen != self.projection_gen {
             return Err(self.err_reply(
-                5,
+                4,
                 "INCOMPARABLE_ANCHOR",
                 "conflict",
                 &format!(
@@ -940,7 +1283,7 @@ impl FosRuntime {
             let data = jobj(vec![
                 ("observed_anchor", jstr(&anchor)),
                 ("required_min_anchor", jstr(req_raw)),
-                ("lag_steps", JsonValue::Int(lag as i64)),
+                ("lag_steps", jstr(&lag.to_string())),
                 ("causal_covered", JsonValue::Bool(false)),
             ]);
             let meta = self.build_meta(
@@ -953,7 +1296,7 @@ impl FosRuntime {
             );
             let err_obj = jobj(vec![
                 ("code", jstr("PROJECTION_LAG")),
-                ("class", jstr("retry_after_wait")),
+                ("class", jstr("unavailable")),
                 (
                     "message",
                     jstr(&format!(
@@ -980,7 +1323,7 @@ impl FosRuntime {
             ]);
             let rendered = render_envelope(&env, format);
             return Err(FosReply {
-                exit_code: 6, // Appendix D.2: retry-after-wait
+                exit_code: 7,
                 envelope: env,
                 rendered,
                 format,
@@ -1014,6 +1357,11 @@ impl FosRuntime {
                     ("dry_run", JsonValue::Bool(c.dry_run)),
                     ("paged", JsonValue::Bool(c.paged)),
                     ("cli", jstr(&c.cli_form())),
+                    (
+                        "flags",
+                        JsonValue::Array(c.flags.iter().map(|s| jstr(s)).collect()),
+                    ),
+                    ("preview_only", JsonValue::Bool(c.effect == "R2")),
                     ("tier", jstr(&c.tier)),
                 ])
             })
@@ -1032,6 +1380,8 @@ impl FosRuntime {
             ("session", jstr(&self.session)),
             ("zone", jstr(&self.zone)),
             ("policy_epoch", jstr(&self.policy_epoch)),
+            ("noun_catalog_scope", jstr("v1-roadmap")),
+            ("reachable_count", JsonValue::Int(entries.len() as i64)),
             ("methods", JsonValue::Array(entries)),
         ]);
         let anchor = format_anchor(self.projection_gen, self.projection_seq);
@@ -1066,6 +1416,35 @@ impl FosRuntime {
             ("default_robot_format", jstr("toon")),
             ("reads_tty_in_robot_mode", JsonValue::Bool(false)),
             ("visible_commands", JsonValue::Array(visible_clis)),
+            (
+                "command_flags",
+                JsonValue::Object(
+                    self.commands
+                        .iter()
+                        .filter(|c| c.visible)
+                        .map(|c| {
+                            (
+                                c.cli_form(),
+                                JsonValue::Array(c.flags.iter().map(|s| jstr(s)).collect()),
+                            )
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "shorthands",
+                jobj(vec![("fos robot-docs", jstr("fos robot-docs guide"))]),
+            ),
+            (
+                "preview_only",
+                JsonValue::Array(
+                    self.commands
+                        .iter()
+                        .filter(|c| c.visible && c.effect == "R2")
+                        .map(|c| jstr(&c.cli_form()))
+                        .collect(),
+                ),
+            ),
             (
                 "standard_flags",
                 JsonValue::Array(vec![
@@ -1143,8 +1522,11 @@ impl FosRuntime {
             (
                 "proof_state",
                 jobj(vec![
-                    ("state", jstr("Known")),
-                    ("value", jstr("verified-anchor")),
+                    ("state", jstr("Unknown")),
+                    (
+                        "reason",
+                        jstr("memory proof service unavailable in the G1 sample"),
+                    ),
                 ]),
             ),
         ]);
@@ -1162,146 +1544,339 @@ impl FosRuntime {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn handle_lease_list(
-        &self,
+    // Only pure reads and service previews use this path. A lost mutation
+    // completion has a different disposition and is handled by acquire/status.
+    fn query_lease(
+        &mut self,
+        method: &str,
+        args: JsonValue,
+        socket: Option<&str>,
+        sample: bool,
         format: OutputFormat,
         meta_full: bool,
-        limit: Option<usize>,
-        cursor: Option<String>,
-        uncounted: bool,
-        fields: Option<BTreeSet<String>>,
-        min_anchor: Option<String>,
-        catch_up_to: Option<u64>,
-    ) -> FosReply {
-        let (anchor, covered) =
-            match self.check_causal_cut(min_anchor.as_deref(), catch_up_to, format, meta_full) {
-                Ok(v) => v,
-                Err(r) => return r,
+    ) -> Result<(JsonValue, String), FosReply> {
+        let grants = match method {
+            "revoke" => vec![jstr("lease(revoke)")],
+            _ if sample && !self.narrow_clearance => vec![jstr("lease(foreign_text)")],
+            _ => vec![],
+        };
+        let request = jobj(vec![
+            ("surface", jstr("cli")),
+            ("method", jstr(method)),
+            ("principal", jstr(&self.principal)),
+            ("grants", JsonValue::Array(grants)),
+            ("args", args),
+        ]);
+        let reply = if let Some(path) = socket {
+            let Ok(stream) = UnixStream::connect(path) else {
+                return Err(self.err_reply(
+                    7,
+                    "HOSTED_TRANSPORT_ERROR",
+                    "unavailable",
+                    "could not connect to the selected lease service",
+                    method,
+                    "none",
+                    true,
+                    "fos capabilities",
+                    format,
+                    meta_full,
+                ));
             };
-        let start: usize = match cursor.as_deref() {
+            self.embedding = "Hosted";
+            exchange_lease(stream, &request)
+        } else if sample {
+            LabTransport::sample_leases().call(&request)
+        } else {
+            self.lab.call(&request)
+        };
+        let lost = || self.unverified_read(method, format, meta_full);
+        let reply = reply.map_err(|_| lost())?;
+        let meta = reply.get("meta").ok_or_else(lost)?;
+        let text = |k| meta.get(k).and_then(JsonValue::as_str);
+        let schema = format!("fos.lease.{method}.v1");
+        let anchor = if socket.is_some() {
+            "hosted-live-cut-1"
+        } else {
+            "lab-simulated-cut-1"
+        };
+        if validate_agent_envelope(&reply, &[]).is_err()
+            || text("schema") != Some(&schema)
+            || text("request_digest") != Some(&request_digest(&request))
+            || text("surface") != Some("cli")
+            || text("principal") != Some(&self.principal)
+            || text("embedding") != Some(self.embedding)
+            || text("anchor") != Some(anchor)
+            || !text("request_id").is_some_and(valid_identifier)
+        {
+            return Err(lost());
+        }
+        if let Some(error) = reply.get("error") {
+            let (code, name, message) = match (
+                reply.get("exit_code").and_then(JsonValue::as_i64),
+                error.get("code").and_then(JsonValue::as_str),
+            ) {
+                (Some(3), Some("NOT_FOUND")) if method != "list" => {
+                    (3, "NOT_FOUND", "lease not found")
+                }
+                (Some(4), Some("STALE_FENCE")) if method == "revoke" => {
+                    (4, "STALE_FENCE", "lease fence has changed")
+                }
+                (Some(5), Some("PERMISSION_DENIED")) => {
+                    (5, "PERMISSION_DENIED", "lease operation denied")
+                }
+                _ => return Err(lost()),
+            };
+            if reply.get("data") != Some(&JsonValue::Null)
+                || error.get("retryable").and_then(JsonValue::as_bool) != Some(false)
+                || error.get("wrote").and_then(JsonValue::as_str) != Some("none")
+            {
+                return Err(lost());
+            }
+            let mut refusal = self.err_reply(
+                code,
+                name,
+                exit_class(i64::from(code)).ok_or_else(lost)?,
+                message,
+                method,
+                "none",
+                false,
+                "fos capabilities",
+                format,
+                meta_full,
+            );
+            refusal.dispatched = true;
+            return Err(refusal);
+        }
+        let data = reply.get("data").ok_or_else(lost)?;
+        let digest = sha256_hex(data.to_canonical_string().as_bytes());
+        if text("data_hash") != Some(&digest)
+            || meta.get("replayed").and_then(JsonValue::as_bool) != Some(false)
+        {
+            return Err(lost());
+        }
+        Ok((data.clone(), digest))
+    }
+
+    fn unverified_read(&self, method: &str, format: OutputFormat, meta_full: bool) -> FosReply {
+        let mut reply = self.err_reply(
+            7,
+            "REPLY_UNAVAILABLE",
+            "unavailable",
+            "could not verify the read-only reply",
+            method,
+            "none",
+            true,
+            "fos capabilities",
+            format,
+            meta_full,
+        );
+        reply.dispatched = true;
+        reply
+    }
+
+    fn handle_lease_read(
+        &mut self,
+        format: OutputFormat,
+        meta_full: bool,
+        query: LeaseRead,
+    ) -> FosReply {
+        let method = if query.id.is_some() { "show" } else { "list" };
+        if self.narrow_clearance && query.holder.is_some() {
+            return self.err_reply(
+                5,
+                "PERMISSION_DENIED",
+                "denied",
+                "cannot filter by a withheld holder",
+                method,
+                "none",
+                false,
+                "fos capabilities",
+                format,
+                meta_full,
+            );
+        }
+        let (anchor, covered) = if query.socket.is_some() {
+            if query.min_anchor.is_some() || query.catch_up_to.is_some() {
+                return self.err_reply(
+                    15,
+                    "UNAVAILABLE_PROJECTION",
+                    "unsupported",
+                    "the hosted sample cannot prove a causal cut",
+                    method,
+                    "none",
+                    false,
+                    "fos capabilities",
+                    format,
+                    meta_full,
+                );
+            }
+            ("hosted-live-cut-1".to_string(), None)
+        } else {
+            match self.check_causal_cut(
+                query.min_anchor.as_deref(),
+                query.catch_up_to,
+                format,
+                meta_full,
+            ) {
+                Ok((stamp, covered)) => (stamp, Some(covered)),
+                Err(err) => return err,
+            }
+        };
+        let mut args = vec![];
+        if let Some(id) = &query.id {
+            args.push(("id", jstr(id)));
+        }
+        if let Some(holder) = &query.holder {
+            args.push(("holder", jstr(holder)));
+        }
+        if !query.fields.is_empty() {
+            args.push((
+                "fields",
+                jstr(&query.fields.iter().cloned().collect::<Vec<_>>().join(",")),
+            ));
+            args.push(("clearance", JsonValue::Bool(!self.narrow_clearance)));
+        }
+        if self.narrow_clearance {
+            args.push(("withhold_holder", JsonValue::Bool(true)));
+        }
+        let args = jobj(args);
+        let (data, digest) = match self.query_lease(
+            method,
+            args.clone(),
+            query.socket.as_deref(),
+            query.sample,
+            format,
+            meta_full,
+        ) {
+            Ok(response) => response,
+            Err(err) => return err,
+        };
+        let checked_id = |row| query.checked_id(row, self.narrow_clearance, &self.principal, false);
+        if query.id.is_some() {
+            if checked_id(&data).is_none() {
+                return self.unverified_read(method, format, meta_full);
+            }
+            return self.ok_reply(
+                "fos.lease.show.v1",
+                &anchor,
+                data,
+                None,
+                covered,
+                vec![],
+                vec![],
+                format,
+                meta_full,
+                true,
+            );
+        }
+        let Some(items) = data.get("items").and_then(JsonValue::as_array) else {
+            return self.unverified_read(method, format, meta_full);
+        };
+        let mut seen = BTreeSet::new();
+        if data.as_object().is_none_or(|obj| obj.len() != 1)
+            || items
+                .iter()
+                .any(|row| checked_id(row).is_none_or(|id| !seen.insert(id)))
+        {
+            return self.unverified_read(method, format, meta_full);
+        }
+
+        // A continuation re-reads the authoritative list. Reject changes in
+        // scope or visible data instead of skipping a row in a new snapshot.
+        let scope = JsonValue::Array(vec![
+            jstr(&self.principal),
+            jstr(&self.session),
+            jstr(&self.policy_epoch),
+            jstr(&anchor),
+            jstr(query.socket.as_deref().unwrap_or("")),
+            JsonValue::Bool(query.sample),
+            JsonValue::Bool(query.uncounted),
+            args,
+            jstr(&digest),
+        ]);
+        let prefix = format!(
+            "cur_{}_",
+            sha256_hex(scope.to_canonical_string().as_bytes())
+        );
+        let start = match query.cursor.as_deref() {
             None => 0,
-            Some(c) => match c.strip_prefix("cur_").and_then(|n| n.parse::<usize>().ok()) {
-                Some(idx) if idx <= self.leases.len() => idx,
+            Some(c) => match c
+                .strip_prefix(&prefix)
+                .and_then(|v| crate::json::parse_canonical_u64_str(v).ok())
+                .and_then(|n| usize::try_from(n).ok())
+            {
+                Some(n) if n > 0 && n < items.len() => n,
                 _ => {
                     return self.err_reply(
                         2,
                         "INVALID_CURSOR",
                         "usage",
-                        "malformed or out-of-range continuation cursor",
+                        "stale or invalid continuation",
                         "lease.list",
                         "none",
                         false,
-                        "Re-run `fos lease list` without --cursor",
+                        "fos robot-docs guide",
                         format,
                         meta_full,
                     );
                 }
             },
         };
-        let take = limit.unwrap_or(self.leases.len());
-        let end = (start + take).min(self.leases.len());
-        let slice = &self.leases[start..end];
-        let truncated = end < self.leases.len();
-        let next_cursor = if truncated {
-            jstr(&format!("cur_{end}"))
-        } else {
-            JsonValue::Null
-        };
-
-        let include_path = fields.as_ref().is_some_and(|f| f.contains("path"));
-        let include_reason = fields.as_ref().is_some_and(|f| f.contains("reason"));
-
-        let rows: Vec<JsonValue> = slice
-            .iter()
-            .map(|ls| {
-                let holder = if self.narrow_clearance {
-                    jobj(vec![
-                        ("state", jstr("Withheld")),
-                        ("how", jstr("requires lease(audit) clearance")),
-                    ])
-                } else {
-                    jobj(vec![("state", jstr("Known")), ("value", jstr(&ls.holder))])
-                };
-                let mut m = vec![
-                    ("id", jstr(&ls.id)),
-                    ("target", jstr(&ls.target)),
-                    ("holder", holder),
-                    ("token", jstr(&ls.token.to_string())),
-                    ("expires", jstr(&ls.expires)),
-                ];
-                if include_path {
-                    m.push(("path", wrap_foreign_text("lease.path", &ls.path)));
-                }
-                if include_reason {
-                    m.push(("reason", wrap_foreign_text("lease.reason", &ls.reason)));
-                }
-                jobj(m)
-            })
-            .collect();
-
-        // `fos-63h`: Uncounted truncated listing MUST report exact returned count,
-        // `Unknown` total (never omitted, never faked as returned), and usable continuation cursor!
-        let total_val = if uncounted {
+        let end = start
+            .saturating_add(query.limit.unwrap_or(items.len()))
+            .min(items.len());
+        let truncated = end < items.len();
+        let total = if query.uncounted {
             jobj(vec![
                 ("state", jstr("Unknown")),
                 ("reason", jstr("uncounted_listing")),
             ])
         } else {
-            JsonValue::Int(self.leases.len() as i64)
+            JsonValue::Int(items.len() as i64)
         };
         let page = jobj(vec![
-            ("returned", JsonValue::Int(rows.len() as i64)),
-            ("total", total_val),
+            ("returned", JsonValue::Int((end - start) as i64)),
+            ("total", total),
             ("truncated", JsonValue::Bool(truncated)),
-            ("cursor", next_cursor),
+            (
+                "cursor",
+                if truncated {
+                    jstr(&format!("{prefix}{end}"))
+                } else {
+                    JsonValue::Null
+                },
+            ),
         ]);
-        let commands = if let Some(first) = slice.first() {
-            vec![jobj(vec![
-                ("command", jstr(&format!("fos lease show {}", first.id))),
-                ("rationale", jstr("Inspect one lease")),
+        let mut commands = Vec::new();
+        if query.sample
+            && let Some(first) = items.get(start).and_then(checked_id)
+        {
+            let narrow = if self.narrow_clearance {
+                " --narrow-clearance"
+            } else {
+                ""
+            };
+            commands.push(jobj(vec![
+                (
+                    "command",
+                    jstr(&format!("fos lease show {first} --sample-leases{narrow}")),
+                ),
+                ("rationale", jstr("Inspect one sample lease")),
                 ("effect", jstr("R0")),
                 ("destructive", JsonValue::Bool(false)),
-            ])]
-        } else {
-            vec![]
-        };
+            ]));
+        }
         self.ok_reply(
             "fos.lease.list.v1",
             &anchor,
-            jobj(vec![("leases", JsonValue::Array(rows))]),
+            jobj(vec![(
+                "leases",
+                JsonValue::Array(items[start..end].to_vec()),
+            )]),
             Some(page),
-            Some(covered),
+            covered,
             vec![],
             commands,
-            format,
-            meta_full,
-            true,
-        )
-    }
-
-    fn handle_lease_show(
-        &self,
-        format: OutputFormat,
-        meta_full: bool,
-        _fields: Option<BTreeSet<String>>,
-    ) -> FosReply {
-        let anchor = format_anchor(self.projection_gen, self.projection_seq);
-        let first = &self.leases[0];
-        let data = jobj(vec![
-            ("id", jstr(&first.id)),
-            ("target", jstr(&first.target)),
-            ("token", jstr(&first.token.to_string())),
-            ("expires", jstr(&first.expires)),
-        ]);
-        self.ok_reply(
-            "fos.lease.show.v1",
-            &anchor,
-            data,
-            None,
-            None,
-            vec![],
-            vec![],
             format,
             meta_full,
             true,
@@ -1336,246 +1911,287 @@ impl FosRuntime {
     #[allow(clippy::too_many_arguments)]
     fn handle_lease_acquire(
         &mut self,
+        status: bool,
         format: OutputFormat,
         meta_full: bool,
         dry_run: bool,
         rel_path: &str,
         reason: &str,
         idempotency_key: Option<&str>,
-        stale_authority: bool,
+        ttl: &str,
         simulate_lost_reply: bool,
         socket_path: Option<&str>,
     ) -> FosReply {
-        if stale_authority {
+        let method = if status { "status" } else { "acquire" };
+        let schema = format!("fos.lease.{method}.v1");
+        if !dry_run && idempotency_key.is_none() {
             return self.err_reply(
-                4,
-                "STALE_AUTHORITY",
-                "denied",
-                "caller capability generation was revoked prior to dispatch",
-                "lease.acquire",
+                2,
+                "MISSING_KEY",
+                "usage",
+                "save an idempotency key before submitting a live lease operation",
+                method,
                 "none",
                 false,
-                "Refresh session delegation before acquiring lease",
+                "fos robot-docs guide",
                 format,
                 meta_full,
             );
         }
-        let anchor = format_anchor(self.projection_gen, self.projection_seq);
-        if dry_run {
-            let data = jobj(vec![
+        let mut args = if status {
+            vec![("operation", jstr("acquire"))]
+        } else {
+            vec![
+                ("rel_path", jstr(rel_path)),
+                ("dir", jstr("workspace")),
+                ("ttl", jstr(ttl)),
+                ("reason", jstr(reason)),
+                ("dry_run", JsonValue::Bool(dry_run)),
+            ]
+        };
+        if let Some(key) = idempotency_key {
+            args.push(("idempotency_key", jstr(key)));
+        }
+        let request = jobj(vec![
+            ("method", jstr(method)),
+            ("surface", jstr("cli")),
+            ("principal", jstr(&self.principal)),
+            ("grants", JsonValue::Array(vec![jstr("dir(lease)")])),
+            ("args", jobj(args)),
+            ("drop_reply", JsonValue::Bool(simulate_lost_reply)),
+        ]);
+        let reply = if let Some(socket) = socket_path {
+            let Ok(stream) = UnixStream::connect(socket) else {
+                return self.err_reply(
+                    7,
+                    "HOSTED_TRANSPORT_ERROR",
+                    "unavailable",
+                    "could not connect before sending the request",
+                    method,
+                    "none",
+                    true,
+                    "fos capabilities",
+                    format,
+                    meta_full,
+                );
+            };
+            self.embedding = "Hosted";
+            exchange_lease(stream, &request)
+        } else {
+            if simulate_lost_reply {
+                self.lab.inject_fault(LabFault::PeerCrashMidCall);
+            }
+            self.lab.call(&request)
+        };
+
+        // A malformed, foreign or truncated completion is still a lost reply.
+        // Never infer the outcome from client-local bookkeeping.
+        let lost = |rt: &Self| {
+            let mut response = if status || dry_run {
+                rt.err_reply(
+                    7,
+                    "REPLY_UNAVAILABLE",
+                    "unavailable",
+                    "could not verify the read-only reply",
+                    method,
+                    "none",
+                    true,
+                    "fos capabilities",
+                    format,
+                    meta_full,
+                )
+            } else {
+                rt.err_reply(11, "REPLY_LOST_UNKNOWN", "unknown_outcome",
+                    "dispatch may have occurred. Do not resend. Query with the saved key on the original service",
+                    method, "unknown", false, "fos lease status --idempotency-key <saved-key>", format, meta_full)
+            };
+            response.dispatched = true;
+            response
+        };
+        let Ok(reply) = reply else { return lost(self) };
+        let Some(meta) = reply.get("meta") else {
+            return lost(self);
+        };
+        let field = |key| meta.get(key).and_then(JsonValue::as_str);
+        if validate_agent_envelope(&reply, &[]).is_err()
+            || field("embedding") != Some(self.embedding)
+            || field("request_digest") != Some(&request_digest(&request))
+            || field("principal") != Some(&self.principal)
+            || field("schema") != Some(&schema)
+            || field("surface") != Some("cli")
+            || !field("request_id").is_some_and(valid_identifier)
+            || field("anchor")
+                != Some(if socket_path.is_some() {
+                    "hosted-live-cut-1"
+                } else {
+                    "lab-simulated-cut-1"
+                })
+        {
+            return lost(self);
+        }
+        if let Some(error) = reply.get("error") {
+            let Some(code) = reply
+                .get("exit_code")
+                .and_then(JsonValue::as_i64)
+                .and_then(|v| u8::try_from(v).ok())
+            else {
+                return lost(self);
+            };
+            // No peer-controlled text (including a reflected key) becomes
+            // a CLI diagnostic. Only accept refusals the binding defines.
+            if reply.get("data") != Some(&JsonValue::Null)
+                || error.get("wrote").and_then(JsonValue::as_str) != Some("none")
+                || error.get("retryable").and_then(JsonValue::as_bool) != Some(false)
+                || (status && matches!(code, 4 | 12))
+            {
+                return lost(self);
+            }
+            let (name, message) = match (code, error.get("code").and_then(JsonValue::as_str)) {
+                (2, Some("INVALID_ARGUMENT" | "INVALID_REQUEST" | "INVALID_STATUS_KEY")) => {
+                    ("INVALID_ARGUMENT", "invalid lease request")
+                }
+                (4, Some("LEASE_HELD")) => ("LEASE_HELD", "lease already held"),
+                (4, Some("HANDOFF_FAILED")) => ("HANDOFF_FAILED", "previous handoff failed"),
+                (4, Some("IDEMPOTENCY_CONFLICT")) => (
+                    "IDEMPOTENCY_CONFLICT",
+                    "saved key is bound to a different request",
+                ),
+                (5, Some("PERMISSION_DENIED")) => (
+                    "PERMISSION_DENIED",
+                    "current grant does not permit this operation",
+                ),
+                (7, Some("DISPOSITION_UNAVAILABLE")) if status => (
+                    "DISPOSITION_UNAVAILABLE",
+                    "no verified disposition. Do not resend the mutation",
+                ),
+                (12, Some("HANDOFF_SYNC_PENDING")) => (
+                    "HANDOFF_SYNC_PENDING",
+                    "previous lease handoff still pending",
+                ),
+                _ => return lost(self),
+            };
+            let mut result = self.err_reply(
+                code,
+                name,
+                error
+                    .get("class")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("internal"),
+                message,
+                method,
+                error
+                    .get("wrote")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("none"),
+                error
+                    .get("retryable")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false),
+                "fos capabilities",
+                format,
+                meta_full,
+            );
+            result.dispatched = true;
+            return result;
+        }
+        let Some(data) = reply.get("data") else {
+            return lost(self);
+        };
+        let digest = sha256_hex(data.to_canonical_string().as_bytes());
+        let Some(replayed) = meta.get("replayed").and_then(JsonValue::as_bool) else {
+            return lost(self);
+        };
+        let Some(live) = meta.get("live_binding").and_then(JsonValue::as_bool) else {
+            return lost(self);
+        };
+        if field("data_hash") != Some(&digest)
+            || (status && !replayed)
+            || (dry_run && live)
+            || (!dry_run && !replayed && !live)
+        {
+            return lost(self);
+        }
+        let selection = LeaseRead {
+            fields: BTreeSet::from(["path".into(), "reason".into()]),
+            ..LeaseRead::default()
+        };
+        let Some(id) = selection.checked_id(data, false, &self.principal, dry_run) else {
+            return lost(self);
+        };
+        let Some(token) = data.get("token").and_then(JsonValue::as_str) else {
+            return lost(self);
+        };
+        let Ok(tok) = crate::json::decode_strict_u64(&jstr(token), "token") else {
+            return lost(self);
+        };
+        let text = |key| data.get(key).and_then(JsonValue::as_str);
+        let foreign = |key| data.get(key)?.get("value")?.get("untrusted")?.as_str();
+        let (Some(target), Some(expires), Some(path), Some(saved_reason)) = (
+            text("target"),
+            text("expires"),
+            foreign("path"),
+            foreign("reason"),
+        ) else {
+            return lost(self);
+        };
+        if data
+            .get("holder")
+            .and_then(|h| h.get("value"))
+            .and_then(JsonValue::as_str)
+            != Some(&self.principal)
+            || (!status && (path != rel_path || saved_reason != reason))
+            || !valid_lease_path(path)
+            || (dry_run && replayed)
+        {
+            return lost(self);
+        }
+        let result = if dry_run {
+            jobj(vec![
                 ("dry_run", JsonValue::Bool(true)),
                 ("effect_class", jstr("R1")),
-                ("planned_path", jstr(rel_path)),
-                ("warden_decision", jstr("Allow")),
-                ("mutations", JsonValue::Int(self.mutations as i64)),
-            ]);
-            return self.ok_reply(
-                "fos.lease.acquire.dry_run.v1",
-                &anchor,
-                data,
-                None,
-                None,
-                vec![],
-                vec![],
-                format,
-                meta_full,
-                true,
-            );
-        }
-
-        // Real Hosted Unix-domain socket exercise when `--socket` is provided (fail-closed, C8).
-        if let Some(sock) = socket_path {
-            let sock_p = Path::new(sock).to_path_buf();
-            let listener = match UnixListener::bind(&sock_p) {
-                Ok(l) => l,
-                Err(e) => {
-                    return self.err_reply(
-                        6,
-                        "HOSTED_TRANSPORT_ERROR",
-                        "retry_after_wait",
-                        &format!("failed to bind hosted unix socket: {e}"),
-                        "lease.acquire",
-                        "none",
-                        true,
-                        "Provide a fresh writable --socket path in a temp directory",
-                        format,
-                        meta_full,
-                    );
-                }
-            };
-            let server = thread::spawn(move || -> Result<(), String> {
-                let (stream, _) = listener
-                    .accept()
-                    .map_err(|e| format!("accept failed: {e}"))?;
-                let mut reader = BufReader::new(
-                    stream
-                        .try_clone()
-                        .map_err(|e| format!("clone failed: {e}"))?,
-                );
-                let mut line = String::new();
-                reader
-                    .read_line(&mut line)
-                    .map_err(|e| format!("read failed: {e}"))?;
-                let req = parse_json(line.trim()).map_err(|e| format!("{e:?}"))?;
-                let mut transport = LabTransport::with_embedding("Hosted");
-                let resp = transport.call(&req)?;
-                let mut writer = stream;
-                writer
-                    .write_all(format!("{}\n", resp.to_canonical_string()).as_bytes())
-                    .map_err(|e| format!("write failed: {e}"))?;
-                Ok(())
-            });
-            let req = jobj(vec![
-                ("method", jstr("acquire")),
-                ("surface", jstr("cli")),
-                ("principal", jstr(&self.principal)),
-                ("grants", JsonValue::Array(vec![jstr("dir(lease)")])),
+                ("planned_path", wrap_foreign_text(&self.principal, rel_path)),
                 (
-                    "args",
+                    "warden_decision",
                     jobj(vec![
-                        ("rel_path", jstr(rel_path)),
-                        ("ttl", jstr("30m")),
-                        ("reason", jstr(reason)),
-                        (
-                            "idempotency_key",
-                            jstr(idempotency_key.unwrap_or("cli-hosted-1")),
-                        ),
+                        ("state", jstr("Unknown")),
+                        ("reason", jstr("no_warden_in_sample")),
                     ]),
                 ),
-            ]);
-            let roundtrip: Result<(), String> = (|| {
-                let mut client =
-                    UnixStream::connect(&sock_p).map_err(|e| format!("connect failed: {e}"))?;
-                client
-                    .write_all(format!("{}\n", req.to_canonical_string()).as_bytes())
-                    .map_err(|e| format!("client write failed: {e}"))?;
-                let mut reply_line = String::new();
-                let mut reader = BufReader::new(client);
-                reader
-                    .read_line(&mut reply_line)
-                    .map_err(|e| format!("client read failed: {e}"))?;
-                let parsed = parse_json(reply_line.trim())
-                    .map_err(|e| format!("invalid hosted reply: {e:?}"))?;
-                if parsed.get("ok").and_then(JsonValue::as_bool) != Some(true)
-                    || parsed
-                        .get("data")
-                        .and_then(|d| d.get("id"))
-                        .and_then(JsonValue::as_str)
-                        .is_none()
-                {
-                    return Err(format!(
-                        "hosted transport rejected acquire request: {}",
-                        reply_line.trim()
-                    ));
-                }
-                Ok(())
-            })();
-            let server_res = server
-                .join()
-                .map_err(|_| "hosted socket thread panicked".to_string())
-                .and_then(|inner| inner);
-            if let Err(err) = roundtrip.and(server_res) {
-                return self.err_reply(
-                    6,
-                    "HOSTED_TRANSPORT_ERROR",
-                    "retry_after_wait",
-                    &err,
-                    "lease.acquire",
-                    "unknown",
-                    true,
-                    "Retry with the same --idempotency-key",
-                    format,
-                    meta_full,
-                );
+                ("mutations", JsonValue::Int(0)),
+            ])
+        } else {
+            if live && socket_path.is_none() && !self.leases.iter().any(|lease| lease.id == id) {
+                // A lost reply can make status the first time this local
+                // projection sees the lease. Never invent the original path
+                // from a status command or mix Hosted data into this view.
+                self.leases.push(LeaseItem {
+                    id: id.to_string(),
+                    token: tok,
+                    holder: self.principal.clone(),
+                    target: target.to_string(),
+                    expires: expires.to_string(),
+                    path: path.to_string(),
+                    reason: saved_reason.to_string(),
+                });
+                self.mutations += 1;
+                self.projection_seq += 1;
             }
-        }
-
-        let fp = format!("{rel_path}|{reason}");
-        if let Some(key) = idempotency_key
-            && let Some((orig_fp, tok, id)) = self.idempotency_log.get(key)
-        {
-            if orig_fp != &fp {
-                return self.err_reply(
-                    5,
-                    "IDEMPOTENCY_CONFLICT",
-                    "conflict",
-                    "idempotency key was already committed with different parameters",
-                    "lease.acquire",
-                    "none",
-                    false,
-                    "Use a fresh --idempotency-key for a distinct request",
-                    format,
-                    meta_full,
-                );
-            }
-            let data = jobj(vec![
+            jobj(vec![
                 ("id", jstr(id)),
-                ("token", jstr(&tok.to_string())),
-                ("replayed", JsonValue::Bool(true)),
-                ("mutations", JsonValue::Int(self.mutations as i64)),
-            ]);
-            return self.ok_reply(
-                "fos.lease.acquire.v1",
-                &anchor,
-                data,
-                None,
-                None,
-                vec![],
-                vec![],
-                format,
-                meta_full,
-                true,
-            );
-        }
-
-        // Perform exactly one live mutation!
-        self.mutations += 1;
-        self.projection_seq += 1;
-        let tok = 100 + self.mutations as u64;
-        let id = format!("ls_live_{}", self.mutations);
-        self.leases.push(LeaseItem {
-            id: id.clone(),
-            target: format!("obj_{}", 40 + self.mutations),
-            holder: self.principal.clone(),
-            token: tok,
-            expires: "2027-03-02T12:00:00Z".to_string(),
-            path: rel_path.to_string(),
-            reason: reason.to_string(),
-        });
-        if let Some(key) = idempotency_key {
-            self.idempotency_log
-                .insert(key.to_string(), (fp, tok, id.clone()));
-        }
-
-        if simulate_lost_reply {
-            return self.err_reply(
-                6,
-                "REPLY_LOST_UNKNOWN",
-                "retry_after_wait",
-                "reply was lost after commit; outcome is Unknown until retried with same idempotency key",
-                "lease.acquire",
-                "unknown",
-                true,
-                &format!(
-                    "Retry with the same --idempotency-key {}",
-                    idempotency_key.unwrap_or("<key>")
-                ),
-                format,
-                meta_full,
-            );
-        }
-
-        let new_anchor = format_anchor(self.projection_gen, self.projection_seq);
-        let data = jobj(vec![
-            ("id", jstr(&id)),
-            ("token", jstr(&tok.to_string())),
-            ("replayed", JsonValue::Bool(false)),
-            ("mutations", JsonValue::Int(self.mutations as i64)),
-        ]);
+                ("token", jstr(token)),
+                ("replayed", JsonValue::Bool(replayed)),
+                ("live_binding", JsonValue::Bool(live)),
+                ("expires", jstr(expires)),
+            ])
+        };
         self.ok_reply(
-            "fos.lease.acquire.v1",
-            &new_anchor,
-            data,
+            if dry_run {
+                "fos.lease.acquire.dry_run.v1"
+            } else {
+                &schema
+            },
+            field("anchor").unwrap_or_default(),
+            result,
             None,
             None,
             vec![],
@@ -1591,71 +2207,70 @@ impl FosRuntime {
         format: OutputFormat,
         meta_full: bool,
         dry_run: bool,
-        expected_token: u64,
-        _idempotency_key: Option<&str>,
-        stale_authority: bool,
+        target: (&str, u64, &str),
+        socket: Option<&str>,
     ) -> FosReply {
-        if self.narrow_clearance || stale_authority {
+        let (id, token, reason) = target;
+        if self.narrow_clearance {
             return self.err_reply(
-                4,
+                5,
                 "PERMISSION_DENIED",
                 "denied",
                 "caller lacks lease(revoke) authority",
                 "lease.revoke",
                 "none",
                 false,
-                "Check held rights with `fos capabilities`",
+                "fos capabilities",
                 format,
                 meta_full,
             );
         }
-        let anchor = format_anchor(self.projection_gen, self.projection_seq);
-        if dry_run {
-            let data = jobj(vec![
-                ("dry_run", JsonValue::Bool(true)),
-                ("effect_class", jstr("R2")),
-                ("expected_token", jstr(&expected_token.to_string())),
-                ("warden_decision", jstr("RequireApproval")),
-                ("mutations", JsonValue::Int(self.mutations as i64)),
-            ]);
-            return self.ok_reply(
-                "fos.lease.revoke.dry_run.v1",
-                &anchor,
-                data,
-                None,
-                None,
-                vec![],
-                vec![],
-                format,
-                meta_full,
-                true,
-            );
-        }
-        if expected_token != 41 {
+        // The CLI has no Warden approval transport yet. A preview is not a
+        // challenge, a grant, or evidence that the old writer was fenced.
+        if !dry_run {
             return self.err_reply(
-                5,
-                "STALE_FENCE",
-                "conflict",
-                "expected fencing token does not match current lease generation",
+                15,
+                "APPROVAL_UNAVAILABLE",
+                "unsupported",
+                "live revoke requires the approval service",
                 "lease.revoke",
                 "none",
                 false,
-                "Read current token with `fos lease list`",
+                "fos capabilities",
                 format,
                 meta_full,
             );
         }
-        self.mutations += 1;
-        self.projection_seq += 1;
-        let new_anchor = format_anchor(self.projection_gen, self.projection_seq);
-        let data = jobj(vec![
-            ("previous", jstr("41")),
-            ("advanced", jstr("42")),
-            ("handoff", jstr("Ready")),
+        let args = jobj(vec![
+            ("lease", jstr(id)),
+            ("expected_token", jstr(&token.to_string())),
+            ("reason", jstr(reason)),
+            ("dry_run", JsonValue::Bool(true)),
         ]);
+        let (data, _) = match self.query_lease("revoke", args, socket, false, format, meta_full) {
+            Ok(response) => response,
+            Err(err) => return err,
+        };
+        let text = |k| data.get(k).and_then(JsonValue::as_str);
+        if data.as_object().is_none_or(|obj| obj.len() != 5)
+            || text("lease") != Some(id)
+            || text("previous") != Some(&token.to_string())
+            || text("handoff") != Some("SyncPending")
+            || data.get("dry_run").and_then(JsonValue::as_bool) != Some(true)
+            || text("advanced")
+                .and_then(|s| crate::json::parse_canonical_u64_str(s).ok())
+                .is_none_or(|a| a <= token)
+        {
+            return self.unverified_read("revoke", format, meta_full);
+        }
+        let anchor = if socket.is_some() {
+            "hosted-live-cut-1".into()
+        } else {
+            format_anchor(self.projection_gen, self.projection_seq)
+        };
         self.ok_reply(
-            "fos.lease.revoke.v1",
-            &new_anchor,
+            "fos.lease.revoke.dry_run.v1",
+            &anchor,
             data,
             None,
             None,
@@ -1679,6 +2294,9 @@ fn toon_scalar(v: &JsonValue) -> String {
         JsonValue::Int(i) => i.to_string(),
         JsonValue::Str(s) => {
             let needs_quote = s.is_empty()
+                || s.trim() != s
+                || s.chars().any(char::is_control)
+                || matches!(s.as_str(), "true" | "false" | "null")
                 || s.contains(':')
                 || s.contains(',')
                 || s.contains('\n')
@@ -1840,6 +2458,11 @@ pub fn render_envelope(env: &JsonValue, format: OutputFormat) -> String {
                     out.push_str(&format!(
                         "{id:<8} | {target:<6} | {h:<15} | {tok:<5} | {exp}\n"
                     ));
+                    for name in ["path", "reason"] {
+                        if let Some(value) = row.get(name) {
+                            out.push_str(&format!("  {name} = {}\n", value.to_canonical_string()));
+                        }
+                    }
                 }
             } else if let Some(err) = env.get("error") {
                 let code = err
@@ -1859,11 +2482,12 @@ pub fn render_envelope(env: &JsonValue, format: OutputFormat) -> String {
 
 /// Independent output verifier for `AGT.03` negative controls:
 /// rejects forged/double envelopes, raw stream interleaving, ANSI codes in robot mode,
-/// and foreign exit codes (such as `91`) outside Appendix D.2.
+/// and child statuses incorrectly used as Appendix D.2 outcomes.
 pub fn verify_cli_stream(format: OutputFormat, exit_code: u8, stdout: &str) -> Result<(), String> {
-    if !APPENDIX_D_EXIT_CODES.contains(&exit_code) {
+    let code = i64::from(exit_code);
+    if exit_class(code).is_none() {
         return Err(format!(
-            "FOREIGN_EXIT_CODE: exit code {exit_code} is not in Appendix D.2 dictionary {APPENDIX_D_EXIT_CODES:?}"
+            "FOREIGN_EXIT_CODE: exit code {exit_code} is outside Appendix D.2"
         ));
     }
     if matches!(format, OutputFormat::Json | OutputFormat::Toon) && stdout.contains('\x1b') {
@@ -1878,11 +2502,46 @@ pub fn verify_cli_stream(format: OutputFormat, exit_code: u8, stdout: &str) -> R
             let Some(ok) = parsed.get("ok").and_then(JsonValue::as_bool) else {
                 return Err("MISSING_OK_FIELD: JSON envelope lacks boolean ok".to_string());
             };
+            if parsed.get("tool_version").and_then(JsonValue::as_str) != Some(FOS_TOOL_VERSION)
+                || parsed.get("data").is_none()
+                || parsed
+                    .get("meta")
+                    .and_then(|m| m.get("schema"))
+                    .and_then(JsonValue::as_str)
+                    .is_none_or(|s| !valid_identifier(s))
+                || ["warnings", "commands"]
+                    .iter()
+                    .any(|k| parsed.get(k).and_then(JsonValue::as_array).is_none())
+            {
+                return Err("INVALID_ENVELOPE: incomplete CLI envelope".into());
+            }
             if ok && parsed.get("error").is_some() {
                 return Err("INVALID_ENVELOPE: ok=true must not carry error".to_string());
             }
             if !ok && parsed.get("error").is_none() {
                 return Err("INVALID_ENVELOPE: ok=false must carry error".to_string());
+            }
+            if ok != (code == 0)
+                || parsed
+                    .get("exit_code")
+                    .is_some_and(|v| v.as_i64() != Some(code))
+            {
+                return Err("FOREIGN_EXIT_CODE: envelope and process exit disagree".into());
+            }
+            if let Some(error) = parsed.get("error")
+                && (["code", "message"].iter().any(|key| {
+                    error
+                        .get(key)
+                        .and_then(JsonValue::as_str)
+                        .is_none_or(|s| s.trim().is_empty())
+                }) || !valid_disposition(
+                    code,
+                    error.get("class").and_then(JsonValue::as_str).unwrap_or(""),
+                    error.get("wrote").and_then(JsonValue::as_str).unwrap_or(""),
+                    error.get("retryable").and_then(JsonValue::as_bool),
+                ))
+            {
+                return Err("INVALID_DISPOSITION: error conflicts with Appendix D.2".into());
             }
             Ok(())
         }
@@ -1920,27 +2579,84 @@ pub fn verify_cli_stream(format: OutputFormat, exit_code: u8, stdout: &str) -> R
                     "FORGED_OR_INTERLEAVED_STDOUT: expected exactly 1 TOON envelope header, found {ok_lines}"
                 ));
             }
-            let allowed_top = |l: &str| {
-                l == "ok: true"
-                    || l == "ok: false"
-                    || l.starts_with("tool_version:")
-                    || l == "data:"
-                    || l == "meta:"
-                    || l.starts_with("warnings")
-                    || l.starts_with("commands")
-                    || l == "error:"
-            };
-            if let Some(bad) = top_lines.iter().find(|l| !allowed_top(l)) {
-                return Err(format!(
-                    "FORGED_OR_INTERLEAVED_STDOUT: unexpected top-level line `{bad}`"
-                ));
+            // The renderer has one ordered top-level frame. Prefix tests
+            // alone accept a second metadata block or arbitrary suffixes.
+            if top_lines.len() != if ok { 6 } else { 7 }
+                || !matches!(top_lines[2], "data:" | "data: null")
+                || top_lines[3] != "meta:"
+                || (!ok && top_lines[6] != "error:")
+            {
+                return Err("FORGED_OR_INTERLEAVED_STDOUT: wrong TOON frame".into());
             }
-            let has_error = top_lines.contains(&"error:");
-            if ok && has_error {
-                return Err("INVALID_ENVELOPE: ok=true must not carry error".to_string());
+            let mut starts: Vec<_> = lines
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| (!s.starts_with(' ')).then_some(i))
+                .collect();
+            starts.push(lines.len());
+            let children = |i: usize| &lines[starts[i] + 1..starts[i + 1]];
+            let mut schemas = children(3)
+                .iter()
+                .filter_map(|s| s.strip_prefix("  schema: "));
+            if starts[2] != 2
+                || (top_lines[2] == "data: null" && !children(2).is_empty())
+                || !schemas.next().is_some_and(valid_identifier)
+                || schemas.next().is_some()
+            {
+                return Err("INVALID_ENVELOPE: malformed TOON metadata or data".into());
             }
-            if !ok && !has_error {
-                return Err("INVALID_ENVELOPE: ok=false must carry error".to_string());
+            for (i, key) in [(4, "warnings"), (5, "commands")] {
+                let rows = children(i);
+                let columns = if key == "commands" && !rows.is_empty() {
+                    "{command,rationale,effect,destructive}"
+                } else {
+                    ""
+                };
+                if top_lines[i] != format!("{key}[{}]{columns}:", rows.len())
+                    || rows.iter().any(|row| {
+                        if key == "warnings" {
+                            !row.starts_with("  - ")
+                        } else {
+                            !row.starts_with("  ")
+                                || !(row.ends_with(",false") || row.ends_with(",true"))
+                        }
+                    })
+                {
+                    return Err("INVALID_ENVELOPE: wrong TOON row count or shape".into());
+                }
+            }
+            if ok != (code == 0) {
+                return Err("FOREIGN_EXIT_CODE: envelope and process exit disagree".into());
+            }
+            if !ok {
+                let Some(start) = lines.iter().position(|s| *s == "error:") else {
+                    return Err("MISSING_ERROR".into());
+                };
+                let mut fields = BTreeMap::new();
+                for line in &lines[start + 1..] {
+                    let Some(field) = line.strip_prefix("  ") else {
+                        return Err("INVALID_ENVELOPE: duplicate or interleaved error".into());
+                    };
+                    let Some((key, value)) = field.split_once(": ") else {
+                        return Err("INVALID_ENVELOPE: malformed error field".into());
+                    };
+                    if key.trim() != key || fields.insert(key, value).is_some() {
+                        return Err("INVALID_ENVELOPE: malformed or duplicate error field".into());
+                    }
+                }
+                let value = |key| fields.get(key).copied().unwrap_or("");
+                if ["code", "message"]
+                    .into_iter()
+                    .any(|key| matches!(value(key).trim(), "" | "null" | "\"\""))
+                    || !valid_disposition(
+                        code,
+                        value("class"),
+                        value("wrote"),
+                        value("retryable").parse().ok(),
+                    )
+                {
+                    return Err("INVALID_DISPOSITION: error conflicts with Appendix D.2".into());
+                }
             }
             Ok(())
         }
@@ -1953,11 +2669,29 @@ pub fn verify_cli_stream(format: OutputFormat, exit_code: u8, stdout: &str) -> R
     }
 }
 
-/// Stateful `AGT.03` (`fos-0tl` / `fos-a42`) scenario driving dry-run, lost-reply retry,
-/// idempotency conflict, stale authority, and Hosted Unix-socket dispatch on one `FosRuntime`.
+/// Recover through a fresh client against the same Hosted service. Observe
+/// submissions at the receiver separately from the number of committed leases.
 pub fn run_fos_retry_scenario(lease_src: &str, sock_path: &Path) -> Result<JsonValue, String> {
-    let mut rt = FosRuntime::from_lease_nerve(lease_src, "Hosted", false, false)?;
+    let (_guard, submissions) = start_lease_sample(sock_path)?;
+    let mut rt = FosRuntime::from_lease_nerve(lease_src, false, false)?;
     let s = |v: &str| v.to_string();
+    let inspect = || -> Result<Vec<JsonValue>, String> {
+        let stream = UnixStream::connect(sock_path).map_err(|e| e.to_string())?;
+        let result = exchange_lease(
+            stream,
+            &jobj(vec![
+                ("method", jstr("list")),
+                ("surface", jstr("ipc")),
+                ("principal", jstr("observer")),
+            ]),
+        )?;
+        result
+            .get("data")
+            .and_then(|v| v.get("items"))
+            .and_then(JsonValue::as_array)
+            .map(<[_]>::to_vec)
+            .ok_or_else(|| "missing hosted list".into())
+    };
 
     // 1. Dry-run acquire -> 0 mutations.
     let dry = rt.execute(
@@ -1969,12 +2703,14 @@ pub fn run_fos_retry_scenario(lease_src: &str, sock_path: &Path) -> Result<JsonV
             s("--reason"),
             s("FOS-DRY"),
             s("--dry-run"),
+            s("--socket"),
+            sock_path.display().to_string(),
             s("--format"),
             s("json"),
         ],
         None,
     );
-    if dry.exit_code != 0 || dry.mutations != 0 {
+    if dry.exit_code != 0 || dry.mutations != 0 || !inspect()?.is_empty() {
         return Err(format!(
             "dry-run failed or mutated: exit={} mutations={}",
             dry.exit_code, dry.mutations
@@ -1982,7 +2718,7 @@ pub fn run_fos_retry_scenario(lease_src: &str, sock_path: &Path) -> Result<JsonV
     }
     verify_cli_stream(OutputFormat::Json, dry.exit_code, &dry.rendered)?;
 
-    // 2. Live acquire with lost reply over real Hosted Unix socket -> exit 6 (Unknown), 1 commit!
+    // 2. The socket closes after commit, before any response bytes.
     let lost = rt.execute(
         &[
             s("lease"),
@@ -2001,7 +2737,8 @@ pub fn run_fos_retry_scenario(lease_src: &str, sock_path: &Path) -> Result<JsonV
         ],
         None,
     );
-    if lost.exit_code != 6 || lost.mutations != 1 {
+    let committed = inspect()?;
+    if lost.exit_code != 11 || committed.len() != 1 || lost.rendered.contains("k_fos_0tl_1") {
         return Err(format!(
             "lost-reply acquire unexpected: exit={} mutations={}",
             lost.exit_code, lost.mutations
@@ -2009,7 +2746,37 @@ pub fn run_fos_retry_scenario(lease_src: &str, sock_path: &Path) -> Result<JsonV
     }
     verify_cli_stream(OutputFormat::Json, lost.exit_code, &lost.rendered)?;
 
-    // 3. Retry with exact same idempotency key -> exit 0, replayed=true, STILL 1 mutation!
+    // 3. Discard client state. Recover using only the saved operation key.
+    let mut rt = FosRuntime::from_lease_nerve(lease_src, false, false)?;
+    let status = rt.execute(
+        &[
+            s("lease"),
+            s("status"),
+            s("--idempotency-key"),
+            s("k_fos_0tl_1"),
+            s("--socket"),
+            sock_path.display().to_string(),
+            s("--format"),
+            s("json"),
+        ],
+        None,
+    );
+    verify_cli_stream(OutputFormat::Json, status.exit_code, &status.rendered)?;
+    let observed_submissions = submissions.load(Ordering::SeqCst);
+    if status.exit_code != 0
+        || observed_submissions != 1
+        || status.envelope.get("meta").and_then(|m| m.get("embedding")) != Some(&jstr("Hosted"))
+        || status.envelope.get("data").and_then(|d| d.get("replayed"))
+            != Some(&JsonValue::Bool(true))
+        || ["token", "id"]
+            .iter()
+            .any(|k| status.envelope.get("data").and_then(|d| d.get(k)) != committed[0].get(k))
+    {
+        return Err(
+            "recovery did not return the single observed lease without resubmitting".into(),
+        );
+    }
+    // Separate duplicate-delivery control after a terminal outcome.
     let retry = rt.execute(
         &[
             s("lease"),
@@ -2020,12 +2787,17 @@ pub fn run_fos_retry_scenario(lease_src: &str, sock_path: &Path) -> Result<JsonV
             s("FOS-LIVE"),
             s("--idempotency-key"),
             s("k_fos_0tl_1"),
+            s("--socket"),
+            sock_path.display().to_string(),
             s("--format"),
             s("json"),
         ],
         None,
     );
-    if retry.exit_code != 0 || retry.mutations != 1 {
+    if retry.exit_code != 0
+        || retry.envelope.get("data") != status.envelope.get("data")
+        || inspect()? != committed
+    {
         return Err(format!(
             "idempotent retry unexpected: exit={} mutations={}",
             retry.exit_code, retry.mutations
@@ -2041,7 +2813,7 @@ pub fn run_fos_retry_scenario(lease_src: &str, sock_path: &Path) -> Result<JsonV
         return Err("expected replayed=true on idempotent retry".to_string());
     }
 
-    // 4. Conflicting retry under same idempotency key -> exit 5 IDEMPOTENCY_CONFLICT, STILL 1 mutation!
+    // 4. Changed arguments must conflict without modifying the original lease.
     let conflict = rt.execute(
         &[
             s("lease"),
@@ -2050,6 +2822,8 @@ pub fn run_fos_retry_scenario(lease_src: &str, sock_path: &Path) -> Result<JsonV
             s("src/other"),
             s("--reason"),
             s("FOS-CONFLICT"),
+            s("--socket"),
+            sock_path.display().to_string(),
             s("--idempotency-key"),
             s("k_fos_0tl_1"),
             s("--format"),
@@ -2057,27 +2831,29 @@ pub fn run_fos_retry_scenario(lease_src: &str, sock_path: &Path) -> Result<JsonV
         ],
         None,
     );
-    if conflict.exit_code != 5 || conflict.mutations != 1 {
+    if conflict.exit_code != 4 || inspect()? != committed {
         return Err(format!(
             "idempotency conflict unexpected: exit={} mutations={}",
             conflict.exit_code, conflict.mutations
         ));
     }
 
-    // 5. Stale authority -> exit 4 STALE_AUTHORITY, STILL 1 mutation!
+    // 5. Stale authority must fail before submission.
     let stale = rt.execute(
         &[
             s("lease"),
             s("acquire"),
             s("--path"),
             s("src/stale"),
+            s("--socket"),
+            sock_path.display().to_string(),
             s("--stale-authority"),
             s("--format"),
             s("json"),
         ],
         None,
     );
-    if stale.exit_code != 4 || stale.mutations != 1 {
+    if stale.exit_code != 5 || submissions.load(Ordering::SeqCst) != 3 || inspect()? != committed {
         return Err(format!(
             "stale authority unexpected: exit={} mutations={}",
             stale.exit_code, stale.mutations
@@ -2088,7 +2864,15 @@ pub fn run_fos_retry_scenario(lease_src: &str, sock_path: &Path) -> Result<JsonV
         ("status", jstr("passed")),
         ("embedding", jstr("Hosted")),
         ("dry_run_mutations", JsonValue::Int(0)),
-        ("post_retry_mutations", JsonValue::Int(rt.mutations as i64)),
+        (
+            "post_retry_mutations",
+            JsonValue::Int(committed.len() as i64),
+        ),
+        (
+            "recovery_submissions",
+            JsonValue::Int(observed_submissions as i64),
+        ),
+        ("status_exit", JsonValue::Int(i64::from(status.exit_code))),
         ("lost_reply_exit", JsonValue::Int(i64::from(lost.exit_code))),
         ("retry_replayed", JsonValue::Bool(replayed)),
         (

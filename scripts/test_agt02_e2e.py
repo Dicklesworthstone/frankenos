@@ -112,7 +112,7 @@ def run_suite(run: Cases) -> None:
         {"status": "failed", "code": "WIRE_TYPE_REJECTED"},
     )
 
-    # 5 & 6. `fos-hvi`: dry-run -> lost live reply -> cross-surface retry -> EXACTLY ONE mutation (+ fresh repeat)!
+    # 5 & 6. Recover by key on both transports before testing duplicate delivery.
     for idx, case_name in enumerate(
         (
             "fos-hvi-cross-transport-dry-run-lost-reply-single-mutation",
@@ -122,11 +122,14 @@ def run_suite(run: Cases) -> None:
     ):
         sock = Path(f"/tmp/fos-agt02-{uuid.uuid4().hex[:10]}.sock")
 
+        # First integer above the exact consecutive binary64 range.
+        wide_fence = str((1 << 53) + 1)
+
         def check_retry(payload: dict[str, Any]) -> str | None:
-            tok = payload.get("lab_replayed_token")
-            if tok != "9007199254740993":
-                return f"expected lossless wide token 9007199254740993, got {tok!r}"
-            if payload.get("envelopes_validated", 0) < 12:
+            for field in ("lab_replayed_token", "hosted_replayed_token"):
+                if payload.get(field) != wide_fence:
+                    return f"expected {field} to preserve the quoted wide fence"
+            if payload.get("envelopes_validated", 0) < 15:
                 return f"too few validated envelopes: {payload.get('envelopes_validated')!r}"
             return None
 
@@ -141,8 +144,8 @@ def run_suite(run: Cases) -> None:
                 "dry_run_mutations": 0,
                 "lab_mutations_after_lost_reply_and_retries": 1,
                 "hosted_mutations_after_lost_reply_and_retries": 1,
-                "lab_replayed_token": "9007199254740993",
-                "hosted_replayed_token": "9007199254740993",
+                "lab_replayed_token": wide_fence,
+                "hosted_replayed_token": wide_fence,
                 "conflict_rejected_both_transports": True,
                 "withheld_on_narrow_grant": True,
                 "foreign_canary_isolated": True,

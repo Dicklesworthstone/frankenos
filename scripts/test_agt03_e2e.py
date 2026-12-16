@@ -13,11 +13,10 @@ Exercises all four AGT.03 G1 work units against the real compiled `nervec` binar
   - `fos-63h`: Uncounted truncated listing returns exact `returned`, `total: {state: "Unknown"}`,
                `truncated: true`, and usable continuation `--cursor` fetching page 2 seamlessly;
                narrow clearance returns `Withheld`.
-  - `fos-0tl`: `--min-anchor` ahead of projection returns explicit lag (exit 6 `PROJECTION_LAG`),
+  - `fos-0tl`: `--min-anchor` ahead of projection returns explicit lag (exit 7 `PROJECTION_LAG`),
                after catch-up returns covered result (exit 0), incomparable lineage fails closed
-               (exit 5 `INCOMPARABLE_ANCHOR`); stateful `--dry-run` (0 mutations) -> lost reply
-               (exit 6) -> idempotent retry (replayed, 1 mutation) -> conflict (exit 5) ->
-               stale authority (exit 4) over real Hosted Unix-domain socket.
+               (exit 4 `INCOMPARABLE_ANCHOR`). Dry run, lost reply (11), status by key,
+               duplicate suppression, conflict (4) and stale authority (5) over a Unix socket.
 
 Prerequisites:
   - Python 3.11+
@@ -31,10 +30,13 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
 from pathlib import Path
+import select
+import socket
 import subprocess
 import sys
 import tempfile
@@ -62,6 +64,17 @@ FROZEN_CASES: tuple[str, ...] = (
     "fos-0tl-min-anchor-after-catchup-covered",
     "fos-0tl-incomparable-anchor-lineage-rejected",
     "fos-0tl-dry-run-lost-reply-idempotent-retry-conflict-stale-hosted-socket",
+    "fos-j48qh-unknown-never-advises-resend",
+    "fos-j48qh-embedding-cannot-upgrade-simulation",
+    "fos-j48qh-read-only-status-missing-and-malformed",
+    "fos-j48qh-dictionary-and-foreign-child",
+    "fos-j48qh-lost-reply-toon-verifier",
+    "fos-rgwtt-visible-bindings-and-flag-parity",
+    "fos-rgwtt-selected-record-and-authority",
+    "fos-rgwtt-reject-incompatible-bindings",
+    "fos-rgwtt-refuse-ambiguous-or-unapproved-operations",
+    "fos-qrl56-independent-receiver-and-forged-selection",
+    "fos-rgwtt-foreground-session-and-subtree-handoff",
 )
 
 
@@ -205,9 +218,10 @@ def main() -> int:
     record("fos-ncc-forbidden-force-and-yes-flags-rejected", ok, detail, ms1 + ms2, lk1 or lk2, "nervec fos lease revoke --force --format json")
 
     # 6. fos-oiu: TOON, JSON, and Human independent rendering parity on `lease list`
-    rc_t, out_t, _, ms_t, lk_t = run_bin(bin_path, ["fos", "--nerve", str(LEASE_NERVE), "lease", "list", "--format", "toon"], canary=canary)
-    rc_j, out_j, _, ms_j, lk_j = run_bin(bin_path, ["fos", "--nerve", str(LEASE_NERVE), "lease", "list", "--format", "json"], canary=canary)
-    rc_h, out_h, _, ms_h, lk_h = run_bin(bin_path, ["fos", "--nerve", str(LEASE_NERVE), "lease", "list", "--format", "human"], canary=canary)
+    sample_list = ["fos", "--nerve", str(LEASE_NERVE), "lease", "list", "--sample-leases"]
+    rc_t, out_t, _, ms_t, lk_t = run_bin(bin_path, [*sample_list, "--format", "toon"], canary=canary)
+    rc_j, out_j, _, ms_j, lk_j = run_bin(bin_path, [*sample_list, "--format", "json"], canary=canary)
+    rc_h, out_h, _, ms_h, lk_h = run_bin(bin_path, [*sample_list, "--format", "human"], canary=canary)
     try:
         pj = json.loads(out_j)
         ok = (
@@ -277,13 +291,13 @@ def main() -> int:
 
     # 11. fos-63h: uncounted truncated listing -> exact returned count, Unknown total, usable cursor fetching page 2!
     rc1, out1, _, ms1, lk1 = run_bin(
-        bin_path, ["fos", "--nerve", str(LEASE_NERVE), "lease", "list", "--limit", "2", "--uncounted", "--format", "json"], canary=canary
+        bin_path, [*sample_list, "--limit", "2", "--uncounted", "--format", "json"], canary=canary
     )
     try:
         p1 = json.loads(out1)
         cur = p1["meta"]["page"]["cursor"]
         rc2, out2, _, ms2, lk2 = run_bin(
-            bin_path, ["fos", "--nerve", str(LEASE_NERVE), "lease", "list", "--limit", "2", "--uncounted", "--cursor", str(cur), "--format", "json"], canary=canary
+            bin_path, [*sample_list, "--limit", "2", "--uncounted", "--cursor", str(cur), "--format", "json"], canary=canary
         )
         p2 = json.loads(out2)
         ids_1 = [r["id"] for r in p1["data"]["leases"]]
@@ -307,37 +321,44 @@ def main() -> int:
 
     # 12. fos-63h: narrow clearance returns Withheld holder & marks lease revoke held=false
     rc, out, _, ms, lk = run_bin(
-        bin_path, ["fos", "--nerve", str(LEASE_NERVE), "--narrow-clearance", "lease", "list", "--format", "json"], canary=canary
+        bin_path, [*sample_list, "--narrow-clearance", "--format", "json"], canary=canary
     )
     try:
         p = json.loads(out)
-        ok = rc == 0 and all(row["holder"]["state"] == "Withheld" for row in p["data"]["leases"])
+        ok = (rc == 0 and len(p["data"]["leases"]) == 3
+              and all(row["holder"]["state"] == "Withheld" for row in p["data"]["leases"]))
         detail = "ok" if ok else "expected Withheld holders under narrow clearance"
     except Exception as exc:
         ok, detail = False, f"parse error: {exc}"
     record("fos-63h-narrow-clearance-withheld-holder", ok, detail, ms, lk, "nervec fos --narrow-clearance lease list --format json")
 
-    # 13. fos-0tl: `--min-anchor` ahead of projection (`a_1_15` > `a_1_10`) -> exit 6 explicit PROJECTION_LAG!
+    # 13. A read behind the required cut is temporarily unavailable.
     rc, out, _, ms, lk = run_bin(
         bin_path, ["fos", "--nerve", str(LEASE_NERVE), "lease", "list", "--min-anchor", "a_1_15", "--format", "json"], canary=canary
     )
     try:
         p = json.loads(out)
         ok = (
-            rc == 6 and p["ok"] is False
+            rc == 7 and p["ok"] is False
+            and p["error"]["class"] == "unavailable" and p["error"]["wrote"] == "none"
             and p["error"]["code"] == "PROJECTION_LAG"
             and p["error"]["retryable"] is True
-            and p["data"]["lag_steps"] == 5
+            and p["data"]["lag_steps"] == "5"
             and p["data"]["causal_covered"] is False
         )
-        detail = "ok" if ok else f"expected lag exit 6, got rc={rc} p={p}"
+        code, wide, _, cost, leaked = run_bin(bin_path, ["fos", "lease", "list", "--min-anchor",
+            f"a_1_{(1 << 64) - 1}", "--format", "json"], canary=canary)
+        ms += cost
+        lk |= leaked
+        ok &= code == 7 and json.loads(wide)["data"]["lag_steps"] == str((1 << 64) - 11)
+        detail = "ok" if ok else f"expected lag exit 7, got rc={rc} p={p}"
     except Exception as exc:
         ok, detail = False, f"parse error: {exc}"
     record("fos-0tl-min-anchor-ahead-returns-explicit-lag", ok, detail, ms, lk, "nervec fos lease list --min-anchor a_1_15 --format json")
 
     # 14. fos-0tl: `--min-anchor a_1_15` after catch-up (`--catch-up-to 15`) -> exit 0 covered!
     rc, out, _, ms, lk = run_bin(
-        bin_path, ["fos", "--nerve", str(LEASE_NERVE), "lease", "list", "--min-anchor", "a_1_15", "--catch-up-to", "15", "--format", "json"], canary=canary
+        bin_path, [*sample_list, "--min-anchor", "a_1_15", "--catch-up-to", "15", "--format", "json"], canary=canary
     )
     try:
         p = json.loads(out)
@@ -347,20 +368,22 @@ def main() -> int:
         ok, detail = False, f"parse error: {exc}"
     record("fos-0tl-min-anchor-after-catchup-covered", ok, detail, ms, lk, "nervec fos lease list --min-anchor a_1_15 --catch-up-to 15 --format json")
 
-    # 15. fos-0tl: incomparable anchor lineage (`a_2_5` vs gen 1) -> exit 5 INCOMPARABLE_ANCHOR!
+    # 15. A different anchor lineage is a conflict.
     rc, out, _, ms, lk = run_bin(
         bin_path, ["fos", "--nerve", str(LEASE_NERVE), "lease", "list", "--min-anchor", "a_2_5", "--format", "json"], canary=canary
     )
     try:
         p = json.loads(out)
-        ok = rc == 5 and p["ok"] is False and p["error"]["code"] == "INCOMPARABLE_ANCHOR"
+        ok = rc == 4 and p["ok"] is False and p["error"]["code"] == "INCOMPARABLE_ANCHOR" and p["error"]["class"] == "conflict"
         detail = "ok" if ok else f"expected INCOMPARABLE_ANCHOR, got rc={rc}"
     except Exception as exc:
         ok, detail = False, f"parse error: {exc}"
     record("fos-0tl-incomparable-anchor-lineage-rejected", ok, detail, ms, lk, "nervec fos lease list --min-anchor a_2_5 --format json")
 
     # 16. fos-0tl / fos-a42: Stateful dry-run + lost-reply + idempotent retry + conflict + stale authority over Hosted socket!
-    sock = scratch / "fos_agt03.sock"
+    # The worker's scratch root can exceed sockaddr_un.sun_path.
+    sockets = Path(tempfile.mkdtemp(prefix="agt03-", dir="/tmp"))
+    sock = sockets / "fos_agt03.sock"
     rc, out, _, ms, lk = run_bin(
         bin_path, ["fos-scenario", "--nerve", str(LEASE_NERVE), "--socket", str(sock)], canary=canary
     )
@@ -372,15 +395,465 @@ def main() -> int:
             and p["embedding"] == "Hosted"
             and p["dry_run_mutations"] == 0
             and p["post_retry_mutations"] == 1
-            and p["lost_reply_exit"] == 6
+            and p["lost_reply_exit"] == 11
+            and p["recovery_submissions"] == 1
+            and p["status_exit"] == 0
             and p["retry_replayed"] is True
-            and p["conflict_exit"] == 5
-            and p["stale_authority_exit"] == 4
+            and p["conflict_exit"] == 4
+            and p["stale_authority_exit"] == 5
         )
         detail = "ok" if ok else f"scenario mismatch: {p}"
     except Exception as exc:
         ok, detail = False, f"parse error: {exc}"
     record("fos-0tl-dry-run-lost-reply-idempotent-retry-conflict-stale-hosted-socket", ok, detail, ms, lk, "nervec fos-scenario --nerve nerve/lease.nerve --socket <sock>")
+
+    # Independently observe exits and advice, including rejection of the former
+    # retry-after-mutation outcome and a false claim of Native provenance.
+    lost = ["fos", "lease", "acquire", "--path", "src/net", "--reason", "recover",
+            "--idempotency-key", canary, "--simulate-lost-reply", "--format"]
+    rc, out, _, ms, lk = run_bin(bin_path, [*lost, "json"], canary=canary)
+    try:
+        p = json.loads(out)
+        err = p["error"]
+        ok = (rc == 11 and p["ok"] is False and err["wrote"] == "unknown"
+              and err["class"] == "unknown_outcome" and err["retryable"] is False
+              and err["fix"].startswith("fos lease status ") and "acquire" not in err["fix"]
+              and p["meta"]["embedding"] == "Simulated")
+    except (KeyError, ValueError, TypeError):
+        ok = False
+    record("fos-j48qh-unknown-never-advises-resend", ok, f"expected unknown exit 11, got {rc}",
+           ms, lk, "nervec fos lease acquire --idempotency-key <key> --simulate-lost-reply --format json")
+
+    for case, probes in (
+        ("fos-j48qh-embedding-cannot-upgrade-simulation",
+         [(["--embedding", name, "situation"], 15) for name in ("Hosted", "Native", "unrecognized")]),
+        ("fos-j48qh-read-only-status-missing-and-malformed", [
+            (["lease", "status"], 2),
+            (["lease", "status", "--idempotency-key", canary], 7),
+            (["lease", "status", "--idempotency-key", canary, "--path", "src/other"], 2),
+            (["lease", "status", "--idempotency-key", canary, "--stale-authority"], 5),
+            (["lease", "acquire", "src/a", "--reason", "test", "--socket", str(scratch / "missing"), "--idempotency-key", canary], 7),
+        ]),
+    ):
+        failures, elapsed, leak = [], 0, False
+        for i, (probe, expected) in enumerate(probes):
+            rc, out, _, ms, lk = run_bin(bin_path, ["fos", *probe, "--format", "json"], canary=canary)
+            elapsed += ms
+            leak |= lk
+            try:
+                p = json.loads(out)
+                if (rc != expected or p["ok"] is not False or p["error"]["wrote"] != "none"
+                        or p["meta"]["embedding"] != "Simulated"):
+                    failures.append((i, expected, rc))
+            except (ValueError, KeyError, TypeError):
+                failures.append((i, expected, "invalid reply"))
+        record(case, not failures, str(failures), elapsed, leak, "scripts/test_agt03_e2e.py --bin <nervec>")
+
+    # Independent D.2 inventory. A valid success envelope bearing a child exit
+    # is different from an approval challenge or reserved process status.
+    classes = {2: "usage", 3: "not_found", 4: "conflict", 5: "denied", 6: "budget",
+               7: "unavailable", 8: "deadline", 9: "upstream", 10: "partial",
+               11: "unknown_outcome", 12: "pending", 13: "findings", 14: "integrity",
+               15: "unsupported", 16: "internal", 91: "challenge", 92: "sandbox",
+               93: "suspend", 94: "terminate", 95: "quarantine"}
+    failures, elapsed, leak = [], 0, False
+    try:
+        sample = json.loads(valid_json_bytes)
+    except ValueError:
+        sample = {}
+        failures.append("missing JSON control")
+    checks = [(0, {"ok": True}, 1)]
+    for child in (0, 1, 11, 91, 137):
+        completed = dict(sample, data={"exited": child})
+        checks.append((0, completed, 0))
+        if child:
+            checks.append((child, completed, 1))
+    checks.extend([(0, dict(sample, data={"signal": 9}), 0),
+                   (137, dict(sample, data={"signal": 9}), 1)])
+    for code, kind in classes.items():
+        error = {"class": kind, "code": kind.upper(), "message": "test disposition",
+                 "wrote": "unknown" if code == 11 else "none", "retryable": False,
+                 "fix": "fos capabilities"}
+        envelope = dict(sample, ok=False, data=None, error=error)
+        checks.extend([(code, envelope, 0), (1, envelope, 1), (0, envelope, 1),
+                       (code, dict(envelope, error={**error, "class": "ok"}), 1)])
+        if code == 11:
+            checks.extend([(code, dict(envelope, error=dict(error, retryable=True)), 1),
+                           (code, dict(envelope, error=dict(error, wrote="none")), 1)])
+        if code in (2, 3, 4, 5, 15):
+            checks.append((code, dict(envelope, error=dict(error, wrote="partial")), 1))
+        if code == 12:
+            checks.append((code, dict(envelope, error=dict(error, retryable=True)), 1))
+        checks.append((code, dict(envelope, error=dict(error, message="")), 1))
+    for index, (code, payload, expected) in enumerate(checks):
+        rc, _, _, ms, lk = run_bin(bin_path, ["fos-verify-stream", "--format", "json", "--exit", str(code)],
+                                   stdin_bytes=json.dumps(payload).encode(), canary=canary)
+        elapsed += ms
+        leak |= lk
+        if rc != expected:
+            failures.append((index, code, expected, rc))
+    record("fos-j48qh-dictionary-and-foreign-child", not failures, str(failures), elapsed, leak,
+           "nervec fos-verify-stream --format json --exit <code>")
+
+    rc, toon, _, ms, lk = run_bin(bin_path, [*lost, "toon"], canary=canary)
+    ok = rc == 11 and "retryable: false" in toon
+    for body, expected in [(toon, 0), (toon.replace("retryable: false", "retryable: true"), 1),
+                           (toon.replace("wrote: unknown", "wrote: none"), 1),
+                           (toon.replace("meta:", "meta:\nmeta:"), 1),
+                           (toon.replace("  schema:", "  absent:"), 1),
+                           (toon.replace("meta:", "meta:\n  schema: forged"), 1),
+                           (toon.replace("  message:", "  absent:"), 1),
+                           (toon.replace("warnings[0]:", "warnings[4]:"), 1),
+                           (toon.replace("warnings[0]:", "warnings[0]:\n  - extra"), 1),
+                           (toon.replace("commands[1]", "commands[0]"), 1),
+                           (toon.replace("warnings[0]:", "warnings-bogus:"), 1)]:
+        result, _, _, cost, leaked = run_bin(bin_path, ["fos-verify-stream", "--format", "toon", "--exit", "11"],
+                                             stdin_bytes=body.encode(), canary=canary)
+        ok &= result == expected
+        ms += cost
+        lk |= leaked
+    record("fos-j48qh-lost-reply-toon-verifier", ok, "unknown outcome or mutation control failed", ms, lk,
+           "nervec fos-verify-stream --format toon --exit 11")
+
+    # The reviewed set is deliberately independent of the generator and guide.
+    bindings = {
+        "fos capabilities": ("fos.discovery@1", "capabilities", "R0"),
+        "fos robot-docs guide": ("fos.discovery@1", "robot_docs_guide", "R0"),
+        "fos situation": ("fos.situation@1", "show", "R0"),
+        "fos memory proof show": ("fos.memory@1", "proof_show", "R0"),
+        "fos lease acquire": ("fos.lease@1", "acquire", "R1"),
+        "fos lease list": ("fos.lease@1", "list", "R0"),
+        "fos lease show": ("fos.lease@1", "show", "R0"),
+        "fos lease revoke": ("fos.lease@1", "revoke", "R2"),
+        "fos lease status": ("fos.lease@1", "status", "R0"),
+    }
+    elapsed, leak = 0, False
+
+    def invoke(*args: str, expected: int = 0) -> dict[str, Any]:
+        nonlocal elapsed, leak
+        code, output, errors, cost, leaked = run_bin(bin_path, ["fos", "--format", "json", *args], canary=canary)
+        elapsed += cost
+        leak |= leaked
+        try:
+            reply = json.loads(output)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"malformed CLI output at offset {exc.pos}") from exc
+        # D.2 exposes the CLI status via the process. Only the peer's wire
+        # envelope carries an exit_code field.
+        if (errors or code != expected or reply["ok"] is not (expected == 0)
+                or (expected and reply["error"]["class"] != classes[expected])
+                or (not expected and "error" in reply)):
+            raise ValueError(f"expected {expected}, got {code}")
+        return reply
+
+    try:
+        caps = invoke("--narrow-clearance", "capabilities")["data"]
+        guide = invoke("robot-docs", "guide")["data"]
+        leaves = {m["cli"]: m for m in caps["methods"]}
+        ok = (len(caps["methods"]) == caps["reachable_count"] == len(bindings)
+              and caps["noun_catalog_scope"] == "v1-roadmap"
+              and {k: (m["interface"], m["method"], m["effect"]) for k, m in leaves.items()} == bindings
+              and sorted(guide["visible_commands"]) == sorted(bindings)
+              and guide == invoke("robot-docs")["data"]
+              and guide["command_flags"] == {k: m["flags"] for k, m in leaves.items()}
+              and guide["preview_only"] == ["fos lease revoke"]
+              and leaves["fos lease revoke"]["held"] is False
+              and leaves["fos lease revoke"]["preview_only"] is True
+              and {"--id", "--fields"} <= set(leaves["fos lease show"]["flags"])
+              and {"--holder", "--fields", "--cursor"} <= set(leaves["fos lease list"]["flags"])
+              and {"--rel-path", "--reason", "--dir", "--ttl"} <= set(leaves["fos lease acquire"]["flags"])
+              and {"--lease", "--expected-token"} <= set(leaves["fos lease revoke"]["flags"]))
+        detail = "advertised command set, effect, authority or flags differ"
+    except (KeyError, ValueError, TypeError) as exc:
+        ok, detail = False, str(exc)
+    record("fos-rgwtt-visible-bindings-and-flag-parity", ok, detail, elapsed, leak, "nervec fos capabilities --format json")
+
+    elapsed, leak = 0, False
+    try:
+        empty = invoke("lease", "list")["data"]["leases"]
+        middle = invoke("lease", "show", "ls_7f41", "--sample-leases", "--fields", "reason")["data"]
+        last = invoke("lease", "show", "--id", "ls_7f55", "--sample-leases")["data"]
+        filtered = invoke("lease", "list", "--holder", "agent/RedFern", "--sample-leases")["data"]["leases"]
+        hidden = invoke("lease", "show", "ls_7f41", "--sample-leases", "--narrow-clearance", "--fields", "reason")
+        ok = (empty == [] and middle["id"] == "ls_7f41" and middle["token"] == "12"
+              and middle["reason"]["value"]["untrusted"] == "FOS-102 page allocator" and "path" not in middle
+              and last["id"] == "ls_7f55" and last["token"] == "9007199254740993"
+              and "path" not in last and "reason" not in last
+              and [r["id"] for r in filtered] == ["ls_7f41"]
+              and all(hidden["data"][key]["state"] == "Withheld" for key in ("holder", "reason"))
+              and "agent/RedFern" not in json.dumps(hidden) and "FOS-102" not in json.dumps(hidden))
+        detail = "record selection or visibility mismatch"
+    except (KeyError, ValueError, TypeError) as exc:
+        ok, detail = False, str(exc)
+    record("fos-rgwtt-selected-record-and-authority", ok, detail, elapsed, leak, "nervec fos lease show ls_7f41 --sample-leases --fields reason")
+
+    failures, elapsed, leak = [], 0, False
+    definition = LEASE_NERVE.read_text(encoding="utf-8")
+    for index, (needle, change) in enumerate([
+        ("fos.lease@1", "fos.lease@2"),
+        ("method show(", "method peek("),
+        ("service Lease {", "service Lease { method invented() -> Lease { effect R0; tier core; }"),
+        ("id: LeaseId, fields:", "id: Text, fields:"),
+        ("dir(lease)", "dir(read)"),
+        ("Duration = 30m", "Duration = 5m"),
+    ]):
+        source = scratch / f"changed-{index}.nerve"
+        source.write_text(definition.replace(needle, change, 1), encoding="utf-8")
+        rc, out, err, ms, lk = run_bin(bin_path, ["fos", "--nerve", str(source), "capabilities"], canary=canary)
+        elapsed += ms
+        leak |= lk
+        if needle not in definition or rc != 2 or out or not err:
+            failures.append(index)
+    record("fos-rgwtt-reject-incompatible-bindings", not failures, str(failures), elapsed, leak,
+           "nervec fos --nerve <incompatible.nerve> capabilities")
+
+    failures, elapsed, leak = [], 0, False
+    absent = str(sockets / "absent")
+    revoke = ["lease", "revoke", "lease-0001", "--expected-token", "41", "--reason", "fence"]
+    for index, (argv, expected) in enumerate([
+        (["capabilitiez"], 2), (["capabilitie", "--fields", "path"], 2),
+        (["lease", "show"], 2), (["lease", "show", "ls_7f41"], 3),
+        (["lease", "show", "ls_7f41", "--id", "ls_7f55"], 2),
+        (["lease", "list", "--limit", "0"], 2),
+        (["lease", "list", "--limit", "+1"], 2),
+        (["lease", "list", "--sample-leases", "--catch-up-to", "01"], 2),
+        (["lease", "list", "--min-anchor", "a_01_2"], 2),
+        (["lease", "list", "--min-anchor", "a_1_+2"], 2),
+        (["lease", "list", "--min-anchor", canary], 2),
+        (["lease", "list", "--narrow-clearance", "--narrow-clearance"], 2),
+        (["lease", "list", "--catch-up-to", "20"], 2),
+        (["lease", "list", "--holder", "agent/RedFern", "--narrow-clearance"], 5),
+        (["lease", "acquire", "--idempotency-key", canary], 2),
+        (["lease", "acquire", "src/x", "--reason", "--narrow-clearance", "bad", "--idempotency-key", canary], 2),
+        (["lease", "acquire", "src/x", "--reason", "--nerve", str(LEASE_NERVE), "bad", "--idempotency-key", canary], 2),
+        (["lease", "acquire", "src/x", "--reason", "test", "--read-foreign-stdin", "--idempotency-key", canary], 2),
+        (["lease", "acquire", "../other", "--reason", "a", "--dry-run"], 2),
+        (["lease", "acquire", "src/net", "--reason", "a", "--ttl", "0m", "--dry-run"], 2),
+        (["lease", "acquire", "src/a", "--reason", "test", "--holder", "other", "--dry-run"], 2),
+        (["lease", "acquire", "src/a", "--reason", "test", "--rel-path", "src/b", "--dry-run"], 2),
+        (["lease", "list", "--sample-leases", "--socket", absent], 2),
+        (["lease", "list", "--socket", absent], 7),
+        (["lease", "show", "ls_7f41", "--socket", absent], 7),
+        ([*revoke, "--idempotency-key", canary], 15),
+        ([*revoke, "--narrow-clearance", "--dry-run"], 5),
+    ]):
+        try:
+            refused = invoke(*argv, expected=expected)
+            if refused["error"]["wrote"] != "none" or refused["data"] is not None:
+                failures.append(index)
+        except (KeyError, ValueError, TypeError) as exc:
+            failures.append((index, str(exc)))
+    code, out, err, cost, leaked = run_bin(bin_path, ["fos", "lease", "acquire", "src/x", "--reason",
+        "--dry-run", "--format", "json"], canary=canary)
+    elapsed += cost
+    leak |= leaked
+    try:
+        refused = json.loads(out)
+        if code != 2 or err or refused["ok"] is not False or refused["error"]["wrote"] != "none":
+            failures.append("invalid early usage disposition")
+    except (KeyError, ValueError, TypeError):
+        failures.append("usage error ignored the trailing format")
+    record("fos-rgwtt-refuse-ambiguous-or-unapproved-operations", not failures, str(failures), elapsed, leak,
+           "nervec fos lease revoke lease-0001 --expected-token 41 --reason fence --format json")
+
+    # A correct data hash must not authorize a different row.
+    principal = "agent/BlueStork"
+    # The first positive integer a binary64 decoder would round.
+    wide_fence = (1 << 53) + 1
+    row = {"id": "lease-0007", "target": "obj-1", "holder": {"state": "Known", "value": principal},
+           "token": str(wide_fence), "expires": "2026-12-31T00:00:00Z"}
+    failures, elapsed, leak = [], 0, False
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as receiver, ThreadPoolExecutor(max_workers=1) as pool:
+        endpoint = str(sockets / "receiver")
+        receiver.bind(endpoint)
+        receiver.listen(1)
+        receiver.settimeout(5)
+        for index, (data, expected) in enumerate([
+            (row, 0), (dict(row, id="lease-0008"), 7), (dict(row, reason=canary), 7),
+            (dict(row, token=wide_fence), 7),
+            (dict(row, expires="-"), 7), (dict(row, expires="2026-02-30T00:00:00Z"), 7),
+            (dict(row, expires="2000-02-29T23:59:59.999Z"), 0),
+        ]):
+            digest = hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            meta = {"schema": "fos.lease.show.v1", "request_id": "req-001", "anchor": "hosted-live-cut-1",
+                    "embedding": "Hosted", "surface": "cli", "principal": principal, "data_hash": digest, "replayed": False}
+            envelope = {"ok": True, "exit_code": 0, "tool_version": "nervec-hosted-sample/0.1.0",
+                        "data": data, "meta": meta, "warnings": [], "commands": []}
+            result = pool.submit(invoke, "lease", "show", "lease-0007", "--socket", endpoint, expected=expected)
+            try:
+                conn, _ = receiver.accept()
+                with conn:
+                    conn.settimeout(5)
+                    with conn.makefile("rb") as reader:
+                        observed = json.loads(reader.readline(1 << 20))
+                    canonical = json.dumps(observed, sort_keys=True, separators=(",", ":"))
+                    meta["request_digest"] = hashlib.sha256(("fos.lease@1\n" + canonical).encode()).hexdigest()
+                    conn.sendall((json.dumps(envelope) + "\n").encode())
+                response = result.result(timeout=10)
+                if (observed != {"surface": "cli", "method": "show", "principal": principal,
+                                 "args": {"id": "lease-0007"}, "grants": []}
+                        or (expected == 0 and response["data"] != data)
+                        or (expected == 7 and response["error"]["code"] != "REPLY_UNAVAILABLE")):
+                    failures.append(index)
+            except (OSError, KeyError, ValueError, TypeError) as exc:
+                failures.append((index, str(exc)))
+    record("fos-qrl56-independent-receiver-and-forged-selection", not failures, str(failures), elapsed, leak,
+           "nervec fos lease show lease-0007 --socket <receiver> --format json")
+
+    # Pass each unmodified frame to the foreground service after comparing
+    # the entire request against expectations independent of the generator.
+    def observed_call(args: list[str], method: str, fields: dict[str, Any], grants: list[str],
+                      *, lose: bool = False, expected: int = 0, other_key: str | None = None,
+                      partial: bool = False) -> dict[str, Any]:
+        frame = {"surface": "cli", "principal": principal, "method": method, "grants": grants, "args": fields}
+        if method in ("acquire", "status"):
+            frame["drop_reply"] = lose
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            job = pool.submit(invoke, "--socket", relay_path, "lease", *args, expected=expected)
+            peer, _ = relay.accept()
+            with peer, socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as service:
+                peer.settimeout(5)
+                service.settimeout(5)
+                with peer.makefile("rb") as reader:
+                    raw = reader.readline(1 << 20)
+                if json.loads(raw) != frame:
+                    raise ValueError(f"unexpected request for {method}")
+                if other_key is not None:
+                    frame["args"] = dict(fields, idempotency_key=other_key)
+                    raw = (json.dumps(frame) + "\n").encode()
+                service.connect(endpoint)
+                service.sendall(raw)
+                with service.makefile("rb") as reader:
+                    response = reader.readline(1 << 20)
+                if bool(response) == lose:
+                    raise ValueError(f"unexpected delivery for {method}")
+                if response:
+                    if partial:
+                        bad = json.loads(response)
+                        bad["error"]["wrote"] = "partial"
+                        response = (json.dumps(bad) + "\n").encode()
+                    peer.sendall(response)
+            result = job.result(timeout=10)
+            if select.select([relay], [], [], 0)[0]:
+                raise ValueError(f"additional dispatch for {method}")
+            return result
+
+    # This public fixture is a separate process. Hold its lifetime pipe open
+    # across all invocations. No server state lives in this test client.
+    elapsed, leak = 0, False
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as relay, subprocess.Popen(
+                [str(bin_path), "hosted-sample", "--serve"], cwd=ROOT, stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE) as server:
+            try:
+                relay_path = str(sockets / "relay")
+                relay.bind(relay_path)
+                relay.listen(2)
+                relay.settimeout(5)
+                if not select.select([server.stdout], [], [], 10)[0]:
+                    raise TimeoutError("missing readiness line")
+                ready = json.loads(server.stdout.readline())
+                endpoint = ready["socket"]
+                if (ready["status"] != "ready" or ready["embedding"] != "Hosted"
+                        or ready["scope"] != "single-session-fixture" or Path(endpoint).parent.stat().st_mode & 0o077):
+                    raise ValueError("inconsistent fixture identity or private directory mode")
+                via = ["--socket", endpoint, "lease"]
+                name = "src/net"
+                live = ["acquire", name, "--reason", "first", "--idempotency-key", canary]
+                plan = {"dir": "workspace", "rel_path": name, "reason": "first", "ttl": "30m",
+                        "idempotency_key": canary}
+                dry = observed_call([*live, "--dry-run"], "acquire", dict(plan, dry_run=True), ["dir(lease)"])["data"]
+                before = invoke(*via, "list")["data"]["leases"]
+                observed_call([*live, "--simulate-lost-reply"], "acquire", dict(plan, dry_run=False),
+                              ["dir(lease)"], lose=True, expected=11)
+                status = observed_call(["status", "--idempotency-key", canary], "status",
+                                       {"operation": "acquire", "idempotency_key": canary}, ["dir(lease)"])
+                active = status["data"]
+                for i, path in enumerate(("src", name, "src/net/child")):
+                    conflict = invoke(*via, "acquire", path, "--reason", "overlap",
+                                      "--idempotency-key", f"other-{i}", expected=4)
+                    if conflict["error"]["code"] != "LEASE_HELD" or "first" in json.dumps(conflict):
+                        raise ValueError("overlap admitted or private reason disclosed")
+                invoke(*via, "acquire", "src/network", "--reason", "sibling", "--idempotency-key", "another")
+                mixed = observed_call(["status", "--idempotency-key", canary], "status",
+                                      {"operation": "acquire", "idempotency_key": canary}, ["dir(lease)"],
+                                      other_key="another", expected=7)
+                ambiguous = observed_call(["acquire", name, "--reason", "first", "--idempotency-key", "conflict"],
+                                          "acquire", dict(plan, idempotency_key="conflict", dry_run=False),
+                                          ["dir(lease)"], partial=True, expected=11)
+                if (mixed["error"]["code"] != "REPLY_UNAVAILABLE" or ambiguous["error"]["wrote"] != "unknown"
+                        or ambiguous["error"]["retryable"] is not False):
+                    raise ValueError("mixed completion or inconsistent write accepted")
+                fence = ["revoke", active["id"], "--expected-token", active["token"], "--reason", "preview"]
+                preview = observed_call([*fence, "--dry-run"], "revoke", {
+                    "lease": "lease-0001", "expected_token": str(wide_fence), "reason": "preview", "dry_run": True,
+                }, ["lease(revoke)"])["data"]
+                invoke("--socket", relay_path, "lease", *fence, "--idempotency-key", "blocked", expected=15)
+                invoke("--socket", relay_path, "lease", "acquir", name, "--reason", "first",
+                       "--idempotency-key", canary, expected=2)
+                if select.select([relay], [], [], 0)[0]:
+                    raise ValueError("refusal submitted a frame")
+                frame = {"surface": "cli", "principal": principal, "method": "revoke", "grants": ["lease(revoke)"],
+                         "args": {"lease": active["id"], "expected_token": active["token"],
+                                  "reason": "blocked", "idempotency_key": "forged"}}
+                for forged in (frame, dict(frame, method="complete_sync"),
+                               dict(frame, method="list", grants=[], args={}, principal="other"),
+                               dict(frame, method="list", grants=[], args={"withhold_holder": "true"}),
+                               dict(frame, method="list", grants=[], args={"holder": []}),
+                               dict(frame, method="list", grants=["lease(foreign_text)"], args={})):
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as raw:
+                        raw.settimeout(5)
+                        raw.connect(endpoint)
+                        raw.sendall((json.dumps(forged) + "\n").encode())
+                        with raw.makefile("rb") as reader:
+                            denied = json.loads(reader.readline(1 << 20))
+                        if denied["exit_code"] != 5 or denied["data"] is not None or denied["error"]["wrote"] != "none":
+                            raise ValueError("unexpected access through the fixture endpoint")
+                leases = observed_call(["list", "--holder", principal], "list", {"holder": principal}, [])["data"]["leases"]
+                shown = observed_call(["show", active["id"], "--fields", "reason,path"], "show",
+                                      {"id": "lease-0001", "fields": "path,reason", "clearance": True}, [])["data"]
+                reduced = observed_call(["--narrow-clearance", "show", "--id", active["id"], "--fields", "path"],
+                                        "show", {"id": "lease-0001", "fields": "path", "clearance": False,
+                                                 "withhold_holder": True}, [])["data"]
+                for fmt in ("human", "toon"):
+                    code, body, err, cost, leaked = run_bin(bin_path, ["fos", *via, "list", "--fields", "reason",
+                                                                     "--format", fmt], canary=canary)
+                    elapsed += cost
+                    leak |= leaked
+                    if code or err or "first" not in body or "sibling" not in body or "src/net" in body:
+                        raise ValueError(f"{fmt} dropped a selected field or rendered an unselected field")
+                short = ["acquire", "src/short", "--ttl", "1ms", "--reason", "expiry", "--idempotency-key", "short"]
+                invoke(*via, *short, "--simulate-lost-reply", expected=11)
+                time.sleep(0.01)  # Only the foreground Hosted fixture uses real elapsed time.
+                expired = invoke(*via, "status", "--idempotency-key", "short")["data"]
+                duplicate = invoke(*via, *short)["data"]
+                stale = invoke(*via, "revoke", expired["id"], "--expected-token", expired["token"],
+                               "--reason", "old", "--dry-run", expected=4)
+                blocked = invoke(*via, "acquire", "src/short/sub", "--reason", "new",
+                                 "--idempotency-key", "next", expected=12)
+                ok = (before == [] and dry["warden_decision"]["state"] == "Unknown" and dry["mutations"] == 0
+                      and active["live_binding"] is True and expired["live_binding"] is False
+                      and expired["replayed"] is True and duplicate == expired
+                      and stale["error"]["code"] == "STALE_FENCE"
+                      and blocked["error"]["code"] == "HANDOFF_SYNC_PENDING" and blocked["error"]["retryable"] is False
+                      and status["meta"]["embedding"] == "Hosted" and active["replayed"] is True
+                      and [r["id"] for r in leases] == ["lease-0001", "lease-0002"]
+                      and active["id"] == shown["id"] == "lease-0001"
+                      and active["token"] == shown["token"] == preview["previous"] == "9007199254740993"
+                      and preview["handoff"] == "SyncPending" and preview["advanced"] == "9007199254740995"
+                      and reduced["holder"]["state"] == reduced["path"]["state"] == "Withheld"
+                      and "src/net" not in json.dumps(reduced)
+                      and shown["path"]["value"]["untrusted"] == name
+                      and shown["reason"]["value"]["untrusted"] == "first")
+            finally:
+                server.stdin.close()
+                server.wait(timeout=10)
+            ok &= server.returncode == 0 and not server.stdout.read() and not server.stderr.read()
+        detail = "foreground session state mismatch"
+    except (OSError, KeyError, ValueError, TypeError, subprocess.TimeoutExpired) as exc:
+        ok, detail = False, str(exc)
+    record("fos-rgwtt-foreground-session-and-subtree-handoff", ok, detail, elapsed, leak,
+           "scripts/test_agt03_e2e.py --bin <nervec>")
 
     seen = Counter(e["case"] for e in events)
     passed = sum(1 for e in events if e["first_divergence"] is None and not e["leaked_canary"])

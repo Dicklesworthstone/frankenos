@@ -7,14 +7,14 @@ use nervec::codegen::{
     verify_wire_against_generated, write_bundle,
 };
 use nervec::hosted::{
-    Exchange, check_vector_pair_parity, compare_hosted_transcript, compare_lab_and_hosted_vectors,
-    run_hosted_sample_transcript,
+    Exchange, LabFault, LabTransport, check_vector_pair_parity, compare_hosted_transcript,
+    compare_lab_and_hosted_vectors, run_hosted_sample_transcript, start_lease_sample,
 };
 use nervec::json::{JsonValue, decode_strict_u64, parse_json};
 use nervec::parser::parse_and_validate;
 use nervec::validator::validate_binding_trace_json;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const LEASE_NERVE: &str = include_str!("../../../../nerve/lease.nerve");
@@ -112,11 +112,53 @@ fn fos_ixi_generates_eight_artifacts_and_all_three_surfaces_reject_old_wire_type
     let iface = parse_and_validate(LEASE_NERVE).expect("parse lease");
     let b1 = generate_bundle(&iface, LEASE_NERVE);
     let b2 = generate_bundle(&iface, LEASE_NERVE);
+    let reference = &b1.files["reference.md"];
+    assert_eq!(reference.matches("\n`fos lease ").count(), 4);
+    assert!(reference.contains("fos lease acquire --dir <DirHandle> --rel-path <RelPath> [--ttl <Duration>] --reason <Text>"));
+    assert!(reference.contains("default `30m`"));
     assert_eq!(b1.files.len(), 8);
     assert_eq!(b1.manifest_sha256, b2.manifest_sha256);
 
     let dir_v1 = temp_dir("gen-v1");
     write_bundle(&b1, &dir_v1).expect("write v1 bundle");
+    let occupied = temp_dir("occupied");
+    fs::write(occupied.join("reference.md"), "existing").unwrap();
+    assert!(write_bundle(&b1, &occupied).is_err());
+    assert_eq!(
+        fs::read_to_string(occupied.join("reference.md")).unwrap(),
+        "existing"
+    );
+    assert_eq!(fs::read_dir(&occupied).unwrap().count(), 1);
+
+    let linked = temp_dir("linked");
+    let mismatched = temp_dir("identity");
+    for (name, contents) in &b1.files {
+        if name == "reference.md" {
+            std::os::unix::fs::symlink(dir_v1.join(name), linked.join(name)).unwrap();
+        } else {
+            fs::write(linked.join(name), contents).unwrap();
+        }
+        if name == "manifest.json" {
+            fs::write(
+                mismatched.join(name),
+                contents.replace("fos.lease@1", "fos.lease@2"),
+            )
+            .unwrap();
+        } else {
+            fs::write(mismatched.join(name), contents).unwrap();
+        }
+    }
+    assert_eq!(
+        verify_bundle_inventory(&linked).unwrap_err().missing,
+        ["reference.md"]
+    );
+    assert_eq!(
+        verify_bundle_inventory(&mismatched)
+            .unwrap_err()
+            .first_mismatch
+            .as_deref(),
+        Some("ManifestIdentityMismatch")
+    );
 
     // `fos-5pe` (AGT.01 G1): Complete eight-artifact inventory control passes, AND dropping
     // EACH of the eight artifacts in turn MUST fail closed naming the exact missing output!
@@ -135,6 +177,64 @@ fn fos_ixi_generates_eight_artifacts_and_all_three_surfaces_reject_old_wire_type
         .output()
         .expect("run nervec verify-bundle");
     assert_eq!(cli_ok.status.code(), Some(0));
+    let check_reference = |dir: &Path, mutation: &str, exit: i32, code: &str| {
+        let result = std::process::Command::new("python3")
+            .args([
+                "-IB",
+                "scripts/check_rel08.py",
+                "check-ref",
+                "--bin",
+                env!("CARGO_BIN_EXE_nervec"),
+                "--mutate",
+                mutation,
+                "--dir",
+            ])
+            .arg(dir)
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.."))
+            .output()
+            .unwrap();
+        let report = String::from_utf8(result.stdout).unwrap();
+        assert_eq!(result.status.code(), Some(exit), "{report}");
+        let payload = parse_json(&report).expect("REL.08 result");
+        assert_eq!(payload.get("code").unwrap().as_str(), Some(code));
+        if mutation == "none" && exit == 0 {
+            assert_eq!(payload.get("methods_verified").unwrap().as_i64(), Some(4));
+        }
+        println!("row=rel08_reference {}", payload.to_canonical_string());
+    };
+    check_reference(&dir_v1, "none", 0, "ReferenceInSync");
+    check_reference(&dir_v1, "rename-arg-stale-doc", 1, "ReferenceSyntaxDrift");
+    check_reference(&dir_v1.join("missing"), "none", 2, "MissingBundle");
+    let examples = std::process::Command::new("python3")
+        .args([
+            "-IB",
+            "scripts/test_rel08_e2e.py",
+            "--bin",
+            env!("CARGO_BIN_EXE_nervec"),
+        ])
+        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.."))
+        .output()
+        .expect("REL.08 walkthrough");
+    let transcript = String::from_utf8(examples.stdout).unwrap();
+    let unit_log = String::from_utf8(examples.stderr).unwrap();
+    assert!(examples.status.success(), "{unit_log}\n{transcript}");
+    let summary = parse_json(&transcript).expect("REL.08 summary");
+    assert_eq!(
+        summary.get("cases_passed").and_then(JsonValue::as_i64),
+        Some(24)
+    );
+    assert_eq!(
+        summary.get("cases_unrun").and_then(JsonValue::as_i64),
+        Some(0)
+    );
+    assert_eq!(
+        summary.get("status").and_then(JsonValue::as_str),
+        Some("passed")
+    );
+    println!(
+        "{unit_log}\nrow=rel08_summary {}",
+        summary.to_canonical_string()
+    );
 
     for &dropped in &REQUIRED_EIGHT_ARTIFACTS {
         let drop_dir = temp_dir(&format!("drop-{}", dropped.replace('.', "_")));
@@ -147,6 +247,11 @@ fn fos_ixi_generates_eight_artifacts_and_all_three_surfaces_reject_old_wire_type
             .expect_err(&format!("dropping `{dropped}` MUST fail bundle inventory"));
         assert_eq!(err.missing, vec![dropped.to_string()]);
         assert_eq!(err.present.len(), 7);
+        for surface in ["ipc", "mcp", "cli"] {
+            let problem =
+                verify_wire_against_generated(&drop_dir, surface, "list", "{}").unwrap_err();
+            assert!(problem.contains(&format!("MissingArtifact:{dropped}")));
+        }
         assert_eq!(
             err.first_mismatch.as_deref(),
             Some(format!("MissingArtifact:{dropped}").as_str())
@@ -171,6 +276,11 @@ fn fos_ixi_generates_eight_artifacts_and_all_three_surfaces_reject_old_wire_type
     let tamper_err =
         verify_bundle_inventory(&tamper_dir).expect_err("tampered artifact must fail inventory");
     assert!(tamper_err.missing.is_empty());
+    for surface in ["ipc", "mcp", "cli"] {
+        let problem =
+            verify_wire_against_generated(&tamper_dir, surface, "list", "{}").unwrap_err();
+        assert!(problem.contains("DigestMismatch:mcp_tools.json"));
+    }
     assert_eq!(tamper_err.digest_mismatches, vec!["mcp_tools.json"]);
     assert_eq!(
         tamper_err.first_mismatch.as_deref(),
@@ -247,8 +357,12 @@ fn fos_ixi_generates_eight_artifacts_and_all_three_surfaces_reject_old_wire_type
     let mutated_src = LEASE_NERVE.replacen("expected_token: u64", "expected_token: Duration", 1);
     let mutated_iface = parse_and_validate(&mutated_src).expect("mutated interface parses");
     let b_mut = generate_bundle(&mutated_iface, &mutated_src);
+    assert_ne!(reference, &b_mut.files["reference.md"]);
+    assert!(reference.contains("--expected-token <u64>"));
+    assert!(!b_mut.files["reference.md"].contains("--expected-token <u64>"));
     let dir_mut = temp_dir("gen-mut");
     write_bundle(&b_mut, &dir_mut).expect("write mutated bundle");
+    check_reference(&dir_mut, "none", 1, "ReferenceSyntaxDrift");
 
     // All three generated surfaces (IPC, MCP, CLI) MUST reject the old wire type!
     for surface in ["ipc", "mcp", "cli"] {
@@ -293,8 +407,548 @@ fn appendix_d_lossless_json_and_wide_integers() {
     }
 }
 
+// Go below generated clients. A caller bypassing the CLI must not be able
+// to commit a grant or advance a fence without a key for recovery.
+fn check_unkeyed_mutations(mut send: impl FnMut(&str) -> JsonValue) {
+    let acquire = r#"{"method":"acquire","surface":"ipc","principal":"worker","grants":["dir(lease)"],"args":{"dir":"workspace","rel_path":"src","reason":"test"}}"#;
+    let revoke = r#"{"method":"revoke","surface":"ipc","principal":"admin","grants":["lease(revoke)"],"args":{"lease":"lease-0001","expected_token":"9007199254740993","reason":"test"}}"#;
+    let opaque = acquire
+        .replace(r#""method""#, r#""channel_kind":"Opaque","method""#)
+        .replace(r#""reason""#, r#""idempotency_key":"opaque","reason""#);
+    assert_eq!(
+        send(&opaque)
+            .get("error")
+            .unwrap()
+            .get("code")
+            .unwrap()
+            .as_str(),
+        Some("OPAQUE_CHANNEL_FORBIDDEN")
+    );
+    for invalid in [
+        r#"{"method":"list","principal":"reader","args":{"withhold_holder":"true"}}"#,
+        r#"{"method":"show","principal":"reader","args":{"id":"lease-0001","clearance":1}}"#,
+        r#"{"method":"list","principal":"reader","args":{"holder":[]}}"#,
+    ] {
+        assert_eq!(send(invalid).get("exit_code").unwrap().as_i64(), Some(2));
+    }
+    for (op, field, expected) in [
+        (acquire, "token", "9007199254740993"),
+        (revoke, "advanced", "9007199254740994"),
+    ] {
+        for surface in ["ipc", "mcp", "cli"] {
+            let request = op.replace("ipc", surface);
+            let keyed = request.replace(r#""args":{"#, r#""args":{"idempotency_key":"misplaced","#);
+            for malformed in [
+                keyed.replace(r#""args""#, r#""dry_run":true,"args""#),
+                keyed.replace(r#""reason":"test""#, r#""dryrun":true,"reason":"test""#),
+                keyed.replace(r#","reason":"test""#, ""),
+                keyed.replace(r#""reason":"test""#, r#""reason":null"#),
+            ] {
+                let rejected = send(&malformed);
+                assert_eq!(rejected.get("exit_code").unwrap().as_i64(), Some(2));
+                assert_eq!(
+                    rejected
+                        .get("error")
+                        .unwrap()
+                        .get("wrote")
+                        .unwrap()
+                        .as_str(),
+                    Some("none")
+                );
+            }
+            let refused = send(&request);
+            assert_eq!(
+                refused.get("exit_code"),
+                Some(&JsonValue::Int(2)),
+                "{surface} {field}"
+            );
+            let error = refused.get("error").unwrap();
+            assert_eq!(error.get("code").unwrap().as_str(), Some("MISSING_KEY"));
+            assert_eq!(error.get("wrote").unwrap().as_str(), Some("none"));
+            assert_eq!(refused.get("data"), Some(&JsonValue::Null));
+        }
+        for extra in [r#""dry_run":true,"#, r#""idempotency_key":"saved","#] {
+            let response = send(&op.replace(r#""args":{"#, &format!(r#""args":{{{extra}"#)));
+            assert_eq!(response.get("exit_code"), Some(&JsonValue::Int(0)));
+            let data = response.get("data").unwrap();
+            assert_eq!(data.get(field).unwrap().as_str(), Some(expected));
+        }
+    }
+}
+
+fn check_recovery_authority() {
+    let mut lab = LabTransport::new();
+    let call = |lab: &mut LabTransport, src: &str, code: i64| {
+        let reply = lab.call(&parse_json(src).unwrap()).expect("lab transport");
+        assert_eq!(reply.get("exit_code"), Some(&JsonValue::Int(code)));
+        if code != 0 {
+            assert_eq!(reply.get("data"), Some(&JsonValue::Null));
+            assert!(!reply.to_canonical_string().contains("PRIVATE_PATH"));
+        }
+        reply
+    };
+    let acquire = r#"{"method":"acquire","surface":"ipc","principal":"worker","grants":["dir(lease)"],
+        "args":{"rel_path":"PRIVATE_PATH","reason":"work","idempotency_key":"saved","dry_run":false}}"#;
+    let status = r#"{"method":"status","surface":"mcp","principal":"worker","grants":["dir(lease)"],
+        "args":{"operation":"acquire","idempotency_key":"saved"}}"#;
+    for invalid in [
+        acquire.replace("false", r#""true""#),
+        acquire.replace("saved", ""),
+        acquire.replace("worker", ""),
+        acquire.replace(r#""rel_path""#, r#""dir":"another","rel_path""#),
+    ] {
+        call(&mut lab, &invalid, 2);
+    }
+    call(&mut lab, &acquire.replace("false", "true"), 0);
+    call(&mut lab, status, 7);
+    lab.inject_fault(LabFault::PeerCrashMidCall);
+    assert!(lab.call(&parse_json(acquire).unwrap()).is_err());
+    let mut lab = lab.restart();
+    call(&mut lab, &status.replace("worker", "stranger"), 7);
+    call(&mut lab, &status.replace("dir(lease)", "dir(read)"), 5);
+    call(&mut lab, &acquire.replace("dir(lease)", "dir(read)"), 5);
+    let revoke_status = status
+        .replace("acquire", "revoke")
+        .replace("dir(lease)", "lease(revoke)");
+    call(&mut lab, &revoke_status, 7);
+    let recovered = call(&mut lab, status, 0);
+    let data = recovered.get("data").unwrap();
+    assert_eq!(
+        data.get("token").and_then(JsonValue::as_str),
+        Some("9007199254740993")
+    );
+    assert_eq!(
+        data.get("id").and_then(JsonValue::as_str),
+        Some("lease-0001")
+    );
+    let revoke = r#"{"method":"revoke","surface":"cli","principal":"worker","grants":["lease(revoke)"],
+        "args":{"lease":"lease-0001","expected_token":"9007199254740993","reason":"handoff","idempotency_key":"saved"}}"#;
+    lab.inject_fault(LabFault::PeerCrashMidCall);
+    assert!(lab.call(&parse_json(revoke).unwrap()).is_err());
+    let mut lab = lab.restart();
+    call(
+        &mut lab,
+        &revoke_status.replace("lease(revoke)", "dir(lease)"),
+        5,
+    );
+    let receipt = call(&mut lab, &revoke_status, 0);
+    let fence = receipt.get("data").unwrap();
+    assert_eq!(
+        fence.get("handoff").and_then(JsonValue::as_str),
+        Some("SyncPending")
+    );
+    assert_eq!(
+        fence.get("advanced").and_then(JsonValue::as_str),
+        Some("9007199254740994")
+    );
+    assert_eq!(call(&mut lab, status, 0).get("data"), Some(data));
+    call(&mut LabTransport::new(), status, 7);
+}
+
+fn check_subtree_handoff() {
+    let request = |lab: &mut LabTransport, body: &str, code: i64, expected: &str| {
+        let reply = lab.call(&parse_json(body).unwrap()).unwrap();
+        assert_eq!(
+            reply.get("exit_code").unwrap().as_i64(),
+            Some(code),
+            "{expected}"
+        );
+        if code != 0 {
+            assert_eq!(reply.get("data"), Some(&JsonValue::Null));
+            let err = reply.get("error").unwrap();
+            assert_eq!(err.get("code").unwrap().as_str(), Some(expected));
+            assert_eq!(err.get("wrote").unwrap().as_str(), Some("none"));
+            assert!(!reply.to_canonical_string().contains("PRIVATE"));
+        }
+        reply
+    };
+    let acquire = |path: &str, key: &str| {
+        format!(
+            r#"{{"method":"acquire","principal":"worker","grants":["dir(lease)"],"args":{{"rel_path":"{path}","reason":"PRIVATE","idempotency_key":"{key}"}}}}"#
+        )
+    };
+    let write = r#"{"method":"check_write","principal":"worker","args":{"lease":"lease-0001","token":"9007199254740993"}}"#;
+    let revoke = r#"{"method":"revoke","principal":"admin","grants":["lease(revoke)"],"args":{"lease":"lease-0001","expected_token":"9007199254740993","reason":"handoff","idempotency_key":"fence"}}"#;
+    let finish = r#"{"method":"complete_sync","principal":"mount-daemon","args":{"lease":"lease-0001","failed":false}}"#;
+    let timed = |ttl: &str| {
+        acquire("src/net", "timer").replace(r#""reason""#, &format!(r#""ttl":"{ttl}","reason""#))
+    };
+    for (ttl, expiry) in [
+        ("1ms", "1970-01-01T00:00:00.001Z"),
+        ("1h", "1970-01-01T01:00:00.000Z"),
+        ("11016d", "2000-02-29T00:00:00.000Z"),
+        ("253402300799999ms", "9999-12-31T23:59:59.999Z"),
+    ] {
+        let r = request(&mut LabTransport::new(), &timed(ttl), 0, "deadline");
+        assert_eq!(
+            r.get("data").unwrap().get("expires").unwrap().as_str(),
+            Some(expiry)
+        );
+    }
+    for failed in [false, true] {
+        let mut lab = LabTransport::new();
+        for ttl in ["18446744073709551615d", "253402300800000ms"] {
+            request(&mut lab, &timed(ttl), 2, "INVALID_ARGUMENT");
+        }
+        let first = request(&mut lab, &timed("1s"), 0, "active");
+        lab.advance_to_ms(999).unwrap();
+        let duplicate = request(&mut lab, &timed("1000ms"), 0, "same duration");
+        assert_eq!(duplicate.get("data"), first.get("data"));
+        assert_eq!(
+            duplicate
+                .get("meta")
+                .unwrap()
+                .get("live_binding")
+                .unwrap()
+                .as_bool(),
+            Some(true)
+        );
+        request(&mut lab, &timed("2s"), 4, "IDEMPOTENCY_CONFLICT");
+        request(&mut lab, write, 0, "last millisecond");
+        let mut lab = lab.restart();
+        lab.advance_to_ms(1000).unwrap();
+        assert!(lab.advance_to_ms(999).is_err());
+        assert!(lab.advance_to_ms(u64::MAX).is_err());
+        lab.advance_to_ms(1000).unwrap();
+        request(&mut lab, write, 4, "STALE_FENCE");
+        request(&mut lab, revoke, 4, "STALE_FENCE");
+        request(
+            &mut lab,
+            &finish.replace(r#","failed":false"#, ""),
+            2,
+            "INVALID_ARGUMENT",
+        );
+        let child = acquire("src/net/sub", "new");
+        request(&mut lab, &child, 12, "HANDOFF_SYNC_PENDING");
+        request(
+            &mut lab,
+            &finish.replace("false", &failed.to_string()),
+            0,
+            "sync",
+        );
+        if failed {
+            request(&mut lab, &child, 4, "HANDOFF_FAILED");
+        } else {
+            let next = request(&mut lab, &child, 0, "ready");
+            assert_eq!(
+                next.get("data").unwrap().get("token").unwrap().as_str(),
+                Some("9007199254740995")
+            );
+        }
+    }
+    for failed in [false, true] {
+        let mut lab = LabTransport::new();
+        request(&mut lab, &acquire("src/net", "one"), 0, "initial");
+        for path in ["src", "src/net", "src/net/sub"] {
+            request(&mut lab, &acquire(path, "blocked"), 4, "LEASE_HELD");
+        }
+        for path in [
+            "/root", ".", "../src", "a/../b", "src//net", "src/.", "src/", "src/*", "src/[a]",
+        ] {
+            request(&mut lab, &acquire(path, "bad"), 2, "INVALID_ARGUMENT");
+        }
+        request(&mut lab, write, 0, "holder");
+        request(
+            &mut lab,
+            &write.replace("worker", "stranger"),
+            4,
+            "STALE_FENCE",
+        );
+        request(
+            &mut lab,
+            &acquire("src/network", "two"),
+            0,
+            "prefix sibling",
+        );
+        request(&mut lab, revoke, 0, "fence");
+        let old = request(&mut lab, &acquire("src/net", "one"), 0, "historical grant");
+        assert_eq!(
+            old.get("meta")
+                .unwrap()
+                .get("live_binding")
+                .unwrap()
+                .as_bool(),
+            Some(false)
+        );
+        let mut lab = lab.restart();
+        request(&mut lab, write, 4, "STALE_FENCE");
+        request(
+            &mut lab,
+            &finish.replace("mount-daemon", "worker"),
+            5,
+            "PERMISSION_DENIED",
+        );
+        request(
+            &mut lab,
+            &finish.replace("false", r#""false""#),
+            2,
+            "INVALID_ARGUMENT",
+        );
+        let child = acquire("src/net/sub", "blocked");
+        request(&mut lab, &child, 12, "HANDOFF_SYNC_PENDING");
+        let repeated = revoke
+            .replace("fence", "fence2")
+            .replace("9007199254740993", "9007199254740995");
+        request(&mut lab, &repeated, 4, "STALE_FENCE");
+        request(
+            &mut lab,
+            &finish.replace("false", &failed.to_string()),
+            0,
+            "sync",
+        );
+        request(&mut lab, &repeated, 4, "STALE_FENCE");
+        if failed {
+            request(&mut lab, &child, 4, "HANDOFF_FAILED");
+        } else {
+            let reply = request(&mut lab, &child, 0, "successor");
+            assert_eq!(
+                reply.get("data").unwrap().get("token").unwrap().as_str(),
+                Some("9007199254740996")
+            );
+            request(&mut lab, &acquire("src/net", "parent"), 4, "LEASE_HELD");
+        }
+    }
+}
+
+fn check_separate_cli_processes() {
+    use std::sync::atomic::Ordering;
+    let sock = socket_dir("reconnect").join("service.sock");
+    let (_server, submitted) = start_lease_sample(&sock).expect("start sample");
+    let client = |args: &[&str], code| {
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_nervec"))
+            .args([
+                "fos",
+                "--nerve",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/../../../nerve/lease.nerve"),
+                "--format",
+                "json",
+                "--socket",
+            ])
+            .arg(&sock)
+            .arg("lease")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(code), "{:?}", args.first());
+        assert!(result.stderr.is_empty());
+        let out = std::str::from_utf8(&result.stdout).unwrap();
+        assert!(!out.contains("saved-private-key") && !out.contains("second-private-key"));
+        parse_json(out).unwrap()
+    };
+    let run = |args: &[&str], code| {
+        client(
+            &[args, &["--idempotency-key", "saved-private-key"]].concat(),
+            code,
+        )
+    };
+    run(&["acquire", "--reason", "--dry-run"], 2);
+    run(&["acquire", "--path", "src/a", "--path", "src/b"], 2);
+    run(&["acquire", "--dry-run"], 2);
+    run(&["acquire", "src/a", "--reason", "first", "--dry-run"], 0);
+    run(&["status"], 7);
+    assert_eq!(submitted.load(Ordering::SeqCst), 0);
+    run(
+        &[
+            "acquire",
+            "src/a",
+            "--reason",
+            "first",
+            "--simulate-lost-reply",
+        ],
+        11,
+    );
+    run(&["status", "--stale-authority"], 5);
+    let status = run(&["status"], 0);
+    assert_eq!(
+        status
+            .get("meta")
+            .unwrap()
+            .get("embedding")
+            .and_then(JsonValue::as_str),
+        Some("Hosted")
+    );
+    assert_eq!(
+        status
+            .get("data")
+            .unwrap()
+            .get("token")
+            .and_then(JsonValue::as_str),
+        Some("9007199254740993")
+    );
+    assert_eq!(submitted.load(Ordering::SeqCst), 1);
+    // A different process must see the same committed data through each
+    // read path. Neither a built-in fixture nor the client's cache can help.
+    let rows = |reply: JsonValue| {
+        reply
+            .get("data")
+            .unwrap()
+            .get("leases")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .to_vec()
+    };
+    let found = rows(client(&["list", "--fields", "path"], 0));
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].get("id").unwrap().as_str(), Some("lease-0001"));
+    assert!(found[0].get("reason").is_none());
+    assert_eq!(
+        found[0]
+            .get("path")
+            .unwrap()
+            .get("value")
+            .unwrap()
+            .get("untrusted")
+            .unwrap()
+            .as_str(),
+        Some("src/a")
+    );
+    client(
+        &[
+            "acquire",
+            "--dir",
+            "workspace",
+            "--rel-path",
+            "src/b",
+            "--ttl",
+            "30m",
+            "--reason",
+            "second",
+            "--idempotency-key",
+            "second-private-key",
+        ],
+        0,
+    );
+    let page = client(&["list", "--limit", "1"], 0);
+    let cursor = page
+        .get("meta")
+        .unwrap()
+        .get("page")
+        .unwrap()
+        .get("cursor")
+        .unwrap()
+        .as_str()
+        .unwrap();
+    let rest = rows(client(&["list", "--limit", "1", "--cursor", cursor], 0));
+    assert_eq!(rest.len(), 1);
+    let second = client(&["show", "lease-0002"], 0);
+    assert_eq!(second.get("data"), Some(&rest[0]));
+    assert_eq!(rest[0].get("id").unwrap().as_str(), Some("lease-0002"));
+    assert_eq!(
+        rest[0].get("token").unwrap().as_str(),
+        Some("9007199254740994")
+    );
+    let selected = client(&["show", "--id", "lease-0002", "--fields", "reason"], 0);
+    let data = selected.get("data").unwrap();
+    assert!(data.get("path").is_none());
+    assert_eq!(
+        data.get("reason")
+            .unwrap()
+            .get("value")
+            .unwrap()
+            .get("untrusted")
+            .unwrap()
+            .as_str(),
+        Some("second")
+    );
+    let hidden = client(
+        &[
+            "show",
+            "lease-0002",
+            "--fields",
+            "reason",
+            "--narrow-clearance",
+        ],
+        0,
+    );
+    for key in ["holder", "reason"] {
+        let field = hidden.get("data").unwrap().get(key).unwrap();
+        assert_eq!(field.get("state").unwrap().as_str(), Some("Withheld"));
+        assert!(field.get("value").is_none());
+    }
+    client(&["show", "lease-0999"], 3);
+    client(&["show"], 2);
+    client(&["list", "--cursor", cursor, "--fields", "path"], 2);
+    client(&["list", "--cursor", cursor, "--narrow-clearance"], 2);
+    client(&["list", "--min-anchor", "a_1_10"], 15);
+    assert_eq!(
+        rows(client(&["list", "--holder", "agent/BlueStork"], 0)).len(),
+        2
+    );
+    assert!(rows(client(&["list", "--holder", "agent/RedFern"], 0)).is_empty());
+    let revoke = [
+        "revoke",
+        "lease-0002",
+        "--expected-token",
+        "9007199254740994",
+        "--reason",
+        "fence",
+    ];
+    run(&revoke, 15);
+    let preview = client(&[&revoke[..], &["--dry-run"]].concat(), 0);
+    let receipt = preview.get("data").unwrap();
+    assert_eq!(
+        receipt.get("handoff").unwrap().as_str(),
+        Some("SyncPending")
+    );
+    assert_eq!(
+        receipt.get("advanced").unwrap().as_str(),
+        Some("9007199254740995")
+    );
+    client(
+        &[
+            "revoke",
+            "--lease",
+            "lease-0002",
+            "--expected-token",
+            "41",
+            "--reason",
+            "stale",
+            "--dry-run",
+        ],
+        4,
+    );
+    assert_eq!(
+        client(&["show", "lease-0002"], 0).get("data"),
+        Some(&rest[0])
+    );
+    assert_eq!(submitted.load(Ordering::SeqCst), 2);
+    client(
+        &[
+            "acquire",
+            "src/c",
+            "--reason",
+            "third",
+            "--idempotency-key",
+            "another-key",
+        ],
+        0,
+    );
+    client(&["list", "--cursor", cursor], 2);
+    assert_eq!(submitted.load(Ordering::SeqCst), 3);
+}
+
 #[test]
 fn fos_jdt_hosted_sample_agrees_across_ipc_mcp_cli() {
+    let mut lab = LabTransport::new();
+    check_unkeyed_mutations(|request| lab.call(&parse_json(request).unwrap()).unwrap());
+    {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+        let sock = socket_dir("keys").join("lease.sock");
+        let (_server, _) = start_lease_sample(&sock).unwrap();
+        check_unkeyed_mutations(|request| {
+            let mut stream = UnixStream::connect(&sock).unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            writeln!(stream, "{request}").unwrap();
+            parse_json(&BufReader::new(stream).lines().next().unwrap().unwrap()).unwrap()
+        });
+    }
+    check_recovery_authority();
+    check_subtree_handoff();
+    check_separate_cli_processes();
     let dir = socket_dir("hosted");
     let sock = dir.join("lease.sock");
     let (report, transcript) =
@@ -329,6 +983,8 @@ fn fos_jdt_hosted_sample_agrees_across_ipc_mcp_cli() {
     for surface in ["ipc", "mcp", "cli"] {
         assert!(counts[surface] > 0, "zero denominator on {surface}");
     }
+    // Four three-surface rounds, two projections and ten handoff calls.
+    assert_eq!([counts["ipc"], counts["mcp"], counts["cli"]], [8, 6, 10]);
     let rejects = |mutated: &[Exchange], reason: &str| {
         let err = compare_hosted_transcript(mutated).expect_err(reason);
         assert!(err.contains(reason), "expected {reason:?}, got {err:?}");
@@ -340,6 +996,26 @@ fn fos_jdt_hosted_sample_agrees_across_ipc_mcp_cli() {
     let mut removed = transcript.clone();
     removed.remove(3);
     rejects(&removed, "dropped completion between request ids");
+    rejects(&transcript[1..], "dropped completion between request ids");
+    let mut mismatched = transcript.clone();
+    set_str(
+        &mut mismatched[3].request,
+        &["args", "idempotency_key"],
+        "different",
+    );
+    rejects(&mismatched, "mismatched request binding");
+    let mut corrupted = transcript.clone();
+    set_str(
+        corrupted[3].response.as_mut().unwrap(),
+        &["data", "token"],
+        "1",
+    );
+    rejects(&corrupted, "invalid completion digest");
+    let mut null_error = transcript.clone();
+    if let Some(JsonValue::Object(reply)) = &mut null_error[3].response {
+        reply.insert("error".into(), JsonValue::Null);
+    }
+    rejects(&null_error, "invalid completion envelope");
     // A swapped invocation fails: completions exchanged between two different calls.
     let mut swapped = transcript.clone();
     let second = swapped[1].response.take();
@@ -381,6 +1057,20 @@ fn fos_jdt_hosted_sample_agrees_across_ipc_mcp_cli() {
     assert!(parity.hosted_delivered_bytes > 0);
     assert_eq!(parity.lab_faults_verified, 4);
     assert_eq!(parity.first_divergence, None);
+
+    let mut lab_success = transcript[3].response.clone().unwrap();
+    set_str(&mut lab_success, &["meta", "embedding"], "Simulated");
+    let success = transcript[3].response.as_ref().unwrap();
+    check_vector_pair_parity(1, &lab_success, success, "OPAQUE").unwrap();
+    for field in ["replayed", "live_binding"] {
+        let mut changed = success.clone();
+        if let JsonValue::Object(root) = &mut changed
+            && let Some(JsonValue::Object(meta)) = root.get_mut("meta")
+        {
+            meta.insert(field.into(), JsonValue::Bool(field == "replayed"));
+        }
+        assert!(check_vector_pair_parity(1, &lab_success, &changed, "OPAQUE").is_err());
+    }
 
     // Seeded negative controls (`fos-hao`): mutating Hosted error code or leaking opaque canary fails parity!
     let mut lab_err_sample = transcript[0].response.clone().expect("sample response");
@@ -481,10 +1171,9 @@ fn fos_jdt_hosted_sample_agrees_across_ipc_mcp_cli() {
     );
 
     // 4. `AGT.03 G1` (`fos-zwqbc`: `fos-ncc`, `fos-oiu`, `fos-63h`, `fos-0tl`, `fos-a42`):
-    //    Unit verification of FosRuntime + integrated 16-case `scripts/test_agt03_e2e.py`!
-    let mut rt =
-        nervec::fos_cli::FosRuntime::from_lease_nerve(LEASE_NERVE, "Simulated", false, false)
-            .expect("init FosRuntime");
+    //    Unit verification of FosRuntime + integrated `scripts/test_agt03_e2e.py`.
+    let mut rt = nervec::fos_cli::FosRuntime::from_lease_nerve(LEASE_NERVE, false, false)
+        .expect("init FosRuntime");
     let typo_inv = rt.execute(
         &[
             "secret".into(),
@@ -498,6 +1187,44 @@ fn fos_jdt_hosted_sample_agrees_across_ipc_mcp_cli() {
     assert!(!typo_inv.dispatched);
     assert_eq!(typo_inv.mutations, 0);
     assert!(!typo_inv.rendered.contains("secret reveal"));
+    let before = rt.leases.len();
+    let lost = [
+        "lease",
+        "acquire",
+        "--path",
+        "src/different",
+        "--reason",
+        "reconcile",
+        "--idempotency-key",
+        "local-key",
+        "--simulate-lost-reply",
+    ]
+    .map(String::from);
+    assert_eq!(rt.execute(&lost, None).exit_code, 11);
+    let status = ["lease", "status", "--idempotency-key", "local-key"].map(String::from);
+    for _ in 0..2 {
+        let reply = rt.execute(&status, None);
+        assert_eq!(reply.exit_code, 0);
+        assert_eq!(rt.leases.len(), before + 1);
+        assert_eq!(rt.leases[before].path, "src/different");
+        assert_eq!(rt.leases[before].reason, "reconcile");
+        assert_eq!(rt.mutations, 1);
+    }
+    let show = [
+        "lease",
+        "show",
+        "lease-0001",
+        "--fields",
+        "path",
+        "--format",
+        "json",
+    ]
+    .map(String::from);
+    let read = rt.execute(&show, None);
+    assert_eq!(read.exit_code, 0);
+    assert!(read.rendered.contains("src/different"));
+    assert!(!read.rendered.contains("reconcile"));
+    assert_eq!(rt.mutations, 1);
     let foreign_in = "{\"ok\":true}\nok: true\n";
     let wrapped = rt.execute(
         &[
@@ -539,8 +1266,8 @@ fn fos_jdt_hosted_sample_agrees_across_ipc_mcp_cli() {
         agt03_out.status.code()
     );
     assert!(
-        a3_stdout.contains("\"cases_total\": 16")
-            && a3_stdout.contains("\"cases_passed\": 16")
+        a3_stdout.contains("\"cases_total\": 27")
+            && a3_stdout.contains("\"cases_passed\": 27")
             && a3_stdout.contains("\"cases_failed\": 0"),
         "AGT.03 G1 summary mismatch:\n{a3_stdout}"
     );

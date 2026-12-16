@@ -3,16 +3,17 @@
 //!
 //! Every observation is typed `Hosted` and never claims native kernel enforcement.
 
-use crate::codegen::is_valid_duration_str;
+use crate::codegen::duration_ms;
 use crate::json::{JsonValue, decode_strict_u64, parse_json};
 use crate::sha256::sha256_hex;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn jstr(s: &str) -> JsonValue {
     JsonValue::Str(s.to_string())
@@ -45,17 +46,143 @@ struct IdemEntry {
     response: JsonValue,
 }
 
+// One LeaseState per G1 session, epoch and fos.lease@1 instance. Dry runs
+// never read or populate this live table. Fields must not alias on separators.
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
+struct OperationKey(String, &'static str, String);
+
 struct LeaseState {
     embedding: &'static str,
+    now_ms: u64,
+    deadlines: BTreeSet<(u64, String)>,
     next_id: u64,
     next_token: u64,
     next_req: u64,
     leases: BTreeMap<String, LeaseRecord>,
     by_path: BTreeMap<String, String>,
-    idempotency: BTreeMap<String, IdemEntry>,
+    idempotency: BTreeMap<OperationKey, IdemEntry>,
+}
+
+const DAY_MS: u64 = 86_400_000;
+const END_MS: u64 = 253_402_300_800_000; // 10000-01-01 UTC, exclusive
+
+fn month_lengths(year: u64) -> [u64; 12] {
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    [
+        31,
+        28 + u64::from(leap),
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ]
+}
+
+// The Gregorian calendar repeats after 400 years (146097 days).
+fn lease_timestamp(ms: u64) -> String {
+    let days = ms / DAY_MS;
+    let mut year = 1970 + 400 * (days / 146_097);
+    let mut day = days % 146_097;
+    loop {
+        let length = month_lengths(year).iter().sum::<u64>();
+        if day < length {
+            break;
+        }
+        day -= length;
+        year += 1;
+    }
+    let mut month = 1;
+    for length in month_lengths(year) {
+        if day < length {
+            break;
+        }
+        day -= length;
+        month += 1;
+    }
+    let s = ms / 1000;
+    format!(
+        "{year:04}-{month:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        day + 1,
+        s / 3600 % 24,
+        s / 60 % 60,
+        s % 60,
+        ms % 1000
+    )
+}
+
+/// The sample emits UTC seconds or milliseconds, including in its read fixtures.
+pub(crate) fn valid_lease_timestamp(s: &str) -> bool {
+    if !s.is_ascii() || !matches!(s.len(), 20 | 24) || !s.ends_with('Z') {
+        return false;
+    }
+    let digits = |v: &str| v.bytes().all(|b| b.is_ascii_digit());
+    let num = |v: &str| {
+        if digits(v) {
+            v.parse::<u64>().unwrap_or(u64::MAX)
+        } else {
+            u64::MAX
+        }
+    };
+    let year = num(&s[..4]);
+    let month = num(&s[5..7]);
+    s.as_bytes()[4] == b'-'
+        && s.as_bytes()[7] == b'-'
+        && s.as_bytes()[10] == b'T'
+        && s.as_bytes()[13] == b':'
+        && s.as_bytes()[16] == b':'
+        && (1970..=9999).contains(&year)
+        && (1..=12).contains(&month)
+        && (1..=month_lengths(year)[month as usize - 1]).contains(&num(&s[8..10]))
+        && num(&s[11..13]) < 24
+        && num(&s[14..16]) < 60
+        && num(&s[17..19]) < 60
+        && (s.len() == 20 || (s.as_bytes()[19] == b'.' && digits(&s[20..23])))
+}
+
+impl LeaseRecord {
+    fn fence(&mut self, next: &mut u64) {
+        self.token = *next;
+        *next += 1;
+        self.fenced = true;
+        self.handoff = "SyncPending".into();
+    }
+}
+
+/// The sample has no resolver for dot segments, aliases or wildcard reservations.
+pub(crate) fn valid_lease_path(path: &str) -> bool {
+    !path.chars().any(char::is_control)
+        && !path.contains(['*', '?', '[', ']'])
+        && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
 impl LeaseState {
+    // Index only outstanding reservations. Exact names and proper ancestors
+    // are point lookups. All descendants sort together under the slash prefix.
+    fn overlapping_lease(&self, path: &str) -> Option<&LeaseRecord> {
+        let id = self
+            .by_path
+            .get(path)
+            .or_else(|| {
+                path.match_indices('/')
+                    .find_map(|(i, _)| self.by_path.get(&path[..i]))
+            })
+            .or_else(|| {
+                let prefix = format!("{path}/");
+                self.by_path
+                    .range(prefix.clone()..)
+                    .next()
+                    .filter(|(name, _)| name.starts_with(&prefix))
+                    .map(|(_, id)| id)
+            })?;
+        self.leases.get(id)
+    }
+
     fn new() -> Self {
         Self::new_for("Hosted")
     }
@@ -63,6 +190,8 @@ impl LeaseState {
     fn new_for(embedding: &'static str) -> Self {
         Self {
             embedding,
+            now_ms: 0,
+            deadlines: BTreeSet::new(),
             next_id: 1,
             // Start above 2^53 to exercise lossless wide-integer string transport (Appendix D).
             next_token: 9_007_199_254_740_993,
@@ -71,6 +200,26 @@ impl LeaseState {
             by_path: BTreeMap::new(),
             idempotency: BTreeMap::new(),
         }
+    }
+
+    fn advance_to_ms(&mut self, now: u64) -> Result<(), &'static str> {
+        if !(self.now_ms..END_MS).contains(&now) {
+            return Err("invalid or regressing lease clock");
+        }
+        self.now_ms = now;
+        while let Some((due, id)) = self.deadlines.first()
+            && *due <= now
+        {
+            let rec = self
+                .leases
+                .get_mut(id)
+                .ok_or("lease deadline has no record")?;
+            if !rec.fenced {
+                rec.fence(&mut self.next_token);
+            }
+            self.deadlines.pop_first();
+        }
+        Ok(())
     }
 
     fn alloc_request_id(&mut self) -> String {
@@ -83,7 +232,10 @@ impl LeaseState {
         if !cleared {
             return jobj(vec![
                 ("state", jstr("Withheld")),
-                ("how", jstr("fos lease show --clearance explicit")),
+                (
+                    "how",
+                    jstr("requires lease(foreign_text) clearance or ownership"),
+                ),
             ]);
         }
         jobj(vec![
@@ -102,22 +254,35 @@ impl LeaseState {
     /// Per Appendix D.4, unselected foreign fields are omitted from the projection
     /// (distinct from `Absent`, which means the authoritative source says there is no value).
     /// Explicitly selected foreign fields without clearance return `Withheld`.
-    fn lease_to_json(rec: &LeaseRecord, include_foreign: bool, cleared: bool) -> JsonValue {
+    fn lease_to_json(
+        rec: &LeaseRecord,
+        fields: &str,
+        cleared: bool,
+        hide_holder: bool,
+    ) -> JsonValue {
+        let holder = if hide_holder {
+            jobj(vec![
+                ("state", jstr("Withheld")),
+                ("how", jstr("requires lease(audit) clearance")),
+            ])
+        } else {
+            jobj(vec![("state", jstr("Known")), ("value", jstr(&rec.holder))])
+        };
+        let selected = |field| fields.split(',').any(|s| s.trim() == field);
         let mut fields = vec![
             ("id", jstr(&rec.id)),
             ("target", jstr(&rec.target)),
-            (
-                "holder",
-                jobj(vec![("state", jstr("Known")), ("value", jstr(&rec.holder))]),
-            ),
+            ("holder", holder),
             ("token", jstr(&rec.token.to_string())),
             ("expires", jstr(&rec.expires)),
         ];
-        if include_foreign {
+        if selected("path") {
             fields.push((
                 "path",
                 Self::epistemic_untrusted(&rec.path, &rec.holder, cleared),
             ));
+        }
+        if selected("reason") {
             fields.push((
                 "reason",
                 Self::epistemic_untrusted(&rec.reason, &rec.holder, cleared),
@@ -141,7 +306,7 @@ impl LeaseState {
         } else {
             "lab-simulated-cut-1"
         };
-        let meta = jobj(vec![
+        let mut meta = vec![
             ("schema", jstr(&format!("fos.lease.{method}.v1"))),
             ("request_id", jstr(&req_id)),
             ("anchor", jstr(anchor)),
@@ -150,13 +315,23 @@ impl LeaseState {
             ("principal", jstr(principal)),
             ("data_hash", jstr(&data_hash)),
             ("replayed", JsonValue::Bool(replayed)),
-        ]);
+        ];
+        if matches!(method, "acquire" | "status")
+            && let Some(id) = data.get("id").and_then(JsonValue::as_str)
+        {
+            let live = self.leases.get(id).is_some_and(|rec| {
+                !rec.fenced
+                    && rec.holder == principal
+                    && data.get("token").and_then(JsonValue::as_str) == Some(&rec.token.to_string())
+            });
+            meta.push(("live_binding", JsonValue::Bool(live)));
+        }
         jobj(vec![
             ("ok", JsonValue::Bool(true)),
             ("exit_code", JsonValue::Int(0)),
             ("tool_version", jstr("nervec-hosted-sample/0.1.0")),
             ("data", data),
-            ("meta", meta),
+            ("meta", jobj(meta)),
             ("warnings", JsonValue::Array(Vec::new())),
             ("commands", JsonValue::Array(Vec::new())),
         ])
@@ -218,7 +393,7 @@ impl LeaseState {
         let principal = req
             .get("principal")
             .and_then(JsonValue::as_str)
-            .unwrap_or("agent-1");
+            .unwrap_or_default();
         let grants: BTreeSet<String> = req
             .get("grants")
             .and_then(JsonValue::as_array)
@@ -235,7 +410,79 @@ impl LeaseState {
             .cloned()
             .unwrap_or_default();
 
+        let allowed: &[&str] = match method {
+            "acquire" => &[
+                "dir",
+                "rel_path",
+                "ttl",
+                "reason",
+                "idempotency_key",
+                "dry_run",
+            ],
+            "revoke" => &[
+                "lease",
+                "expected_token",
+                "reason",
+                "idempotency_key",
+                "dry_run",
+            ],
+            "list" => &["holder", "fields", "clearance", "withhold_holder"],
+            "show" => &["id", "fields", "clearance", "withhold_holder"],
+            "check_write" => &["lease", "token"],
+            "complete_sync" => &["lease", "failed"],
+            "status" => &["operation", "idempotency_key"],
+            _ => &[],
+        };
+        if !valid_sample_frame(req)
+            || principal.trim().is_empty()
+            || !matches!(surface, "ipc" | "mcp" | "cli")
+            || req.get("surface").is_some_and(|v| v.as_str().is_none())
+            || req.get("args").is_some_and(|v| v.as_object().is_none())
+            || req.get("grants").is_some_and(|v| {
+                v.as_array()
+                    .is_none_or(|a| a.iter().any(|g| g.as_str().is_none()))
+            })
+            || (!allowed.is_empty() && args.keys().any(|k| !allowed.contains(&k.as_str())))
+            || ["dry_run", "clearance", "withhold_holder"]
+                .iter()
+                .any(|k| args.get(*k).is_some_and(|v| v.as_bool().is_none()))
+            || args
+                .get("holder")
+                .is_some_and(|v| v.as_str().is_none_or(|s| s.trim().is_empty()))
+            || args.get("fields").is_some_and(|v| {
+                v.as_str().is_none_or(|s| {
+                    !s.split(',').all(|f| {
+                        matches!(
+                            f,
+                            "id" | "target" | "holder" | "token" | "expires" | "path" | "reason"
+                        )
+                    })
+                })
+            })
+            || args
+                .get("idempotency_key")
+                .is_some_and(|v| v.as_str().is_none_or(|key| key.trim().is_empty()))
+            || args.get("ttl").is_some_and(|v| v.as_str().is_none())
+            || args
+                .get("dir")
+                .is_some_and(|v| v.as_str() != Some("workspace"))
+        {
+            // The sample has exactly one bound directory. Never silently
+            // substitute a different target, caller or execution mode.
+            return self.err_envelope(
+                surface,
+                method,
+                principal,
+                2,
+                "usage",
+                "INVALID_REQUEST",
+                "invalid lease scope or argument type",
+                "none",
+                false,
+            );
+        }
         match method {
+            "status" => self.handle_status(surface, principal, &grants, &args),
             "acquire" => self.handle_acquire(surface, principal, &grants, &args),
             "list" => self.handle_list(surface, principal, &grants, &args),
             "show" => self.handle_show(surface, principal, &grants, &args),
@@ -254,6 +501,105 @@ impl LeaseState {
                 false,
             ),
         }
+    }
+
+    // D.2 lookup is deliberately disjoint from the mutation handlers. A
+    // missing entry cannot prove that an earlier attempt did not dispatch.
+    fn handle_status(
+        &mut self,
+        surface: &str,
+        principal: &str,
+        grants: &BTreeSet<String>,
+        args: &BTreeMap<String, JsonValue>,
+    ) -> JsonValue {
+        let operation = args.get("operation").and_then(JsonValue::as_str);
+        let key = args.get("idempotency_key").and_then(JsonValue::as_str);
+        let (method, grant) = match operation {
+            Some("acquire") => ("acquire", "dir(lease)"),
+            Some("revoke") => ("revoke", "lease(revoke)"),
+            _ => {
+                return self.err_envelope(
+                    surface,
+                    "status",
+                    principal,
+                    2,
+                    "usage",
+                    "INVALID_OPERATION",
+                    "name the original lease operation",
+                    "none",
+                    false,
+                );
+            }
+        };
+        let Some(key) = key.filter(|k| !k.is_empty() && args.len() == 2) else {
+            return self.err_envelope(
+                surface,
+                "status",
+                principal,
+                2,
+                "usage",
+                "INVALID_STATUS_KEY",
+                "supply only the operation and saved key",
+                "none",
+                false,
+            );
+        };
+        if !grants.contains(grant) {
+            return self.err_envelope(
+                surface,
+                "status",
+                principal,
+                5,
+                "denied",
+                "PERMISSION_DENIED",
+                "current grant does not permit lookup",
+                "none",
+                false,
+            );
+        }
+        let scoped = OperationKey(principal.into(), method, key.into());
+        let Some(entry) = self.idempotency.get(&scoped) else {
+            return self.err_envelope(
+                surface,
+                "status",
+                principal,
+                7,
+                "unavailable",
+                "DISPOSITION_UNAVAILABLE",
+                "no verified outcome at this cut. Do not resend the mutation",
+                "none",
+                false,
+            );
+        };
+        self.ok_envelope(surface, "status", principal, entry.response.clone(), true)
+    }
+
+    // Both live methods require a recovery key, including requests that
+    // bypass the CLI. Check authority first. A preview has no live key.
+    fn mutation_key(
+        &mut self,
+        surface: &str,
+        method: &'static str,
+        principal: &str,
+        args: &BTreeMap<String, JsonValue>,
+    ) -> Result<Option<OperationKey>, JsonValue> {
+        if args.get("dry_run").and_then(JsonValue::as_bool) == Some(true) {
+            return Ok(None);
+        }
+        let Some(key) = args.get("idempotency_key").and_then(JsonValue::as_str) else {
+            return Err(self.err_envelope(
+                surface,
+                method,
+                principal,
+                2,
+                "usage",
+                "MISSING_KEY",
+                "save an idempotency key before submitting a live lease operation",
+                "none",
+                false,
+            ));
+        };
+        Ok(Some(OperationKey(principal.into(), method, key.into())))
     }
 
     fn handle_acquire(
@@ -276,7 +622,11 @@ impl LeaseState {
                 false,
             );
         }
-        let Some(rel_path) = args.get("rel_path").and_then(JsonValue::as_str) else {
+        let Some(rel_path) = args
+            .get("rel_path")
+            .and_then(JsonValue::as_str)
+            .filter(|p| valid_lease_path(p))
+        else {
             return self.err_envelope(
                 surface,
                 "acquire",
@@ -284,17 +634,30 @@ impl LeaseState {
                 2,
                 "usage",
                 "INVALID_ARGUMENT",
-                "missing required argument rel_path",
+                "expected a literal relative workspace path without empty, dot or parent components",
                 "none",
                 false,
             );
         };
-        let reason = args
+        let Some(reason) = args
             .get("reason")
             .and_then(JsonValue::as_str)
-            .unwrap_or("unspecified");
+            .filter(|s| !s.trim().is_empty())
+        else {
+            return self.err_envelope(
+                surface,
+                "acquire",
+                principal,
+                2,
+                "usage",
+                "INVALID_ARGUMENT",
+                "provide a nonempty reason",
+                "none",
+                false,
+            );
+        };
         let ttl = args.get("ttl").and_then(JsonValue::as_str).unwrap_or("30m");
-        if !is_valid_duration_str(ttl) {
+        let Some(ttl_ms) = duration_ms(ttl) else {
             return self.err_envelope(
                 surface,
                 "acquire",
@@ -306,48 +669,56 @@ impl LeaseState {
                 "none",
                 false,
             );
-        }
-        let dry_run = args
-            .get("dry_run")
-            .and_then(JsonValue::as_bool)
-            .unwrap_or(false);
-        let ikey = args.get("idempotency_key").and_then(JsonValue::as_str);
+        };
+        let key = match self.mutation_key(surface, "acquire", principal, args) {
+            Ok(key) => key,
+            Err(error) => return error,
+        };
 
         let payload_digest = sha256_hex(
             jobj(vec![
                 ("method", jstr("acquire")),
                 ("principal", jstr(principal)),
+                ("dir", jstr("workspace")),
                 ("rel_path", jstr(rel_path)),
-                ("ttl", jstr(ttl)),
+                ("ttl_ms", jstr(&ttl_ms.to_string())),
                 ("reason", jstr(reason)),
-                ("dry_run", JsonValue::Bool(dry_run)),
+                ("dry_run", JsonValue::Bool(key.is_none())),
             ])
             .to_canonical_string()
             .as_bytes(),
         );
-        if let Some(k) = ikey {
-            let scoped = format!("{principal}|acquire|{k}");
-            if let Some(existing) = self.idempotency.get(&scoped).cloned() {
-                if existing.request_hash != payload_digest {
-                    return self.err_envelope(
-                        surface,
-                        "acquire",
-                        principal,
-                        4,
-                        "conflict",
-                        "IDEMPOTENCY_CONFLICT",
-                        "idempotency key reused with a changed payload",
-                        "none",
-                        false,
-                    );
-                }
-                return self.ok_envelope(surface, "acquire", principal, existing.response, true);
+        if let Some(existing) = key.as_ref().and_then(|k| self.idempotency.get(k)).cloned() {
+            if existing.request_hash != payload_digest {
+                return self.err_envelope(
+                    surface,
+                    "acquire",
+                    principal,
+                    4,
+                    "conflict",
+                    "IDEMPOTENCY_CONFLICT",
+                    "idempotency key reused with a changed payload",
+                    "none",
+                    false,
+                );
             }
+            return self.ok_envelope(surface, "acquire", principal, existing.response, true);
         }
 
-        if let Some(existing_id) = self.by_path.get(rel_path)
-            && let Some(rec) = self.leases.get(existing_id)
-        {
+        let Some(deadline) = self.now_ms.checked_add(ttl_ms).filter(|t| *t < END_MS) else {
+            return self.err_envelope(
+                surface,
+                "acquire",
+                principal,
+                2,
+                "usage",
+                "INVALID_ARGUMENT",
+                "ttl exceeds the representable lease deadline",
+                "none",
+                false,
+            );
+        };
+        if let Some(rec) = self.overlapping_lease(rel_path) {
             if !rec.fenced {
                 return self.err_envelope(
                     surface,
@@ -373,7 +744,7 @@ impl LeaseState {
                     "HANDOFF_SYNC_PENDING",
                     "previous lease is fenced but post-fence sync is still pending; wait for Ready",
                     "none",
-                    true,
+                    false,
                 );
             }
             if rec.handoff != "Ready" {
@@ -391,21 +762,21 @@ impl LeaseState {
             }
         }
 
-        if dry_run {
+        let Some(key) = key else {
             let preview = LeaseRecord {
                 id: "lease-dry-run".to_string(),
                 target: format!("obj-dir-{}", &sha256_hex(rel_path.as_bytes())[..8]),
                 path: rel_path.to_string(),
                 holder: principal.to_string(),
                 token: self.next_token,
-                expires: "2026-12-31T00:00:00Z".to_string(),
+                expires: lease_timestamp(deadline),
                 reason: reason.to_string(),
                 fenced: false,
                 handoff: "Ready".to_string(),
             };
-            let data = Self::lease_to_json(&preview, true, true);
+            let data = Self::lease_to_json(&preview, "path,reason", true, false);
             return self.ok_envelope(surface, "acquire", principal, data, false);
-        }
+        };
 
         let lease_id = format!("lease-{:04}", self.next_id);
         self.next_id += 1;
@@ -417,25 +788,23 @@ impl LeaseState {
             path: rel_path.to_string(),
             holder: principal.to_string(),
             token,
-            expires: "2026-12-31T00:00:00Z".to_string(),
+            expires: lease_timestamp(deadline),
             reason: reason.to_string(),
             fenced: false,
             handoff: "Ready".to_string(),
         };
-        let data = Self::lease_to_json(&rec, true, true);
+        let data = Self::lease_to_json(&rec, "path,reason", true, false);
         self.by_path.insert(rel_path.to_string(), lease_id.clone());
+        self.deadlines.insert((deadline, lease_id.clone()));
         self.leases.insert(lease_id, rec);
 
-        if let Some(k) = ikey {
-            let scoped = format!("{principal}|acquire|{k}");
-            self.idempotency.insert(
-                scoped,
-                IdemEntry {
-                    request_hash: payload_digest,
-                    response: data.clone(),
-                },
-            );
-        }
+        self.idempotency.insert(
+            key,
+            IdemEntry {
+                request_hash: payload_digest,
+                response: data.clone(),
+            },
+        );
         self.ok_envelope(surface, "acquire", principal, data, false)
     }
 
@@ -447,10 +816,24 @@ impl LeaseState {
         args: &BTreeMap<String, JsonValue>,
     ) -> JsonValue {
         let holder_filter = args.get("holder").and_then(JsonValue::as_str);
-        let include_foreign = args
+        let fields = args
             .get("fields")
             .and_then(JsonValue::as_str)
-            .is_some_and(|f| f.contains("path") || f.contains("reason"));
+            .unwrap_or_default();
+        let hide_holder = args.get("withhold_holder").and_then(JsonValue::as_bool) == Some(true);
+        if hide_holder && holder_filter.is_some() {
+            return self.err_envelope(
+                surface,
+                "list",
+                principal,
+                5,
+                "denied",
+                "PERMISSION_DENIED",
+                "holder filtering requires visibility",
+                "none",
+                false,
+            );
+        }
         let requested_clearance = args
             .get("clearance")
             .and_then(JsonValue::as_bool)
@@ -465,7 +848,12 @@ impl LeaseState {
                 continue;
             }
             let cleared = requested_clearance && (has_foreign_grant || rec.holder == principal);
-            items.push(Self::lease_to_json(rec, include_foreign, cleared));
+            items.push(Self::lease_to_json(
+                rec,
+                fields,
+                cleared && !hide_holder,
+                hide_holder,
+            ));
         }
         let data = jobj(vec![("items", JsonValue::Array(items))]);
         self.ok_envelope(surface, "list", principal, data, false)
@@ -491,10 +879,11 @@ impl LeaseState {
                 false,
             );
         };
-        let include_foreign = args
+        let fields = args
             .get("fields")
             .and_then(JsonValue::as_str)
-            .is_some_and(|f| f.contains("path") || f.contains("reason"));
+            .unwrap_or_default();
+        let hide_holder = args.get("withhold_holder").and_then(JsonValue::as_bool) == Some(true);
         let requested_clearance = args
             .get("clearance")
             .and_then(JsonValue::as_bool)
@@ -504,7 +893,7 @@ impl LeaseState {
         match self.leases.get(lease_id) {
             Some(rec) => {
                 let cleared = requested_clearance && (has_foreign_grant || rec.holder == principal);
-                let data = Self::lease_to_json(rec, include_foreign, cleared);
+                let data = Self::lease_to_json(rec, fields, cleared && !hide_holder, hide_holder);
                 self.ok_envelope(surface, "show", principal, data, false)
             }
             None => self.err_envelope(
@@ -583,15 +972,27 @@ impl LeaseState {
                 );
             }
         };
-        let reason = args
+        let Some(reason) = args
             .get("reason")
             .and_then(JsonValue::as_str)
-            .unwrap_or("admin-revoke");
-        let dry_run = args
-            .get("dry_run")
-            .and_then(JsonValue::as_bool)
-            .unwrap_or(false);
-        let ikey = args.get("idempotency_key").and_then(JsonValue::as_str);
+            .filter(|s| !s.trim().is_empty())
+        else {
+            return self.err_envelope(
+                surface,
+                "revoke",
+                principal,
+                2,
+                "usage",
+                "INVALID_ARGUMENT",
+                "provide a nonempty reason",
+                "none",
+                false,
+            );
+        };
+        let key = match self.mutation_key(surface, "revoke", principal, args) {
+            Ok(key) => key,
+            Err(error) => return error,
+        };
 
         let payload_digest = sha256_hex(
             jobj(vec![
@@ -600,29 +1001,26 @@ impl LeaseState {
                 ("lease", jstr(lease_id)),
                 ("expected_token", jstr(&expected_token.to_string())),
                 ("reason", jstr(reason)),
-                ("dry_run", JsonValue::Bool(dry_run)),
+                ("dry_run", JsonValue::Bool(key.is_none())),
             ])
             .to_canonical_string()
             .as_bytes(),
         );
-        if let Some(k) = ikey {
-            let scoped = format!("{principal}|revoke|{k}");
-            if let Some(existing) = self.idempotency.get(&scoped).cloned() {
-                if existing.request_hash != payload_digest {
-                    return self.err_envelope(
-                        surface,
-                        "revoke",
-                        principal,
-                        4,
-                        "conflict",
-                        "IDEMPOTENCY_CONFLICT",
-                        "idempotency key reused with a changed revoke payload",
-                        "none",
-                        false,
-                    );
-                }
-                return self.ok_envelope(surface, "revoke", principal, existing.response, true);
+        if let Some(existing) = key.as_ref().and_then(|k| self.idempotency.get(k)).cloned() {
+            if existing.request_hash != payload_digest {
+                return self.err_envelope(
+                    surface,
+                    "revoke",
+                    principal,
+                    4,
+                    "conflict",
+                    "IDEMPOTENCY_CONFLICT",
+                    "idempotency key reused with a changed revoke payload",
+                    "none",
+                    false,
+                );
             }
+            return self.ok_envelope(surface, "revoke", principal, existing.response, true);
         }
 
         let Some(rec) = self.leases.get_mut(lease_id) else {
@@ -638,7 +1036,7 @@ impl LeaseState {
                 false,
             );
         };
-        if rec.token != expected_token {
+        if rec.fenced || rec.token != expected_token {
             return self.err_envelope(
                 surface,
                 "revoke",
@@ -652,7 +1050,7 @@ impl LeaseState {
             );
         }
 
-        if dry_run {
+        let Some(key) = key else {
             let preview = jobj(vec![
                 ("lease", jstr(lease_id)),
                 ("previous", jstr(&rec.token.to_string())),
@@ -661,14 +1059,11 @@ impl LeaseState {
                 ("dry_run", JsonValue::Bool(true)),
             ]);
             return self.ok_envelope(surface, "revoke", principal, preview, false);
-        }
+        };
 
         let previous = rec.token;
-        let advanced = self.next_token;
-        self.next_token += 1;
-        rec.token = advanced;
-        rec.fenced = true;
-        rec.handoff = "SyncPending".to_string();
+        rec.fence(&mut self.next_token);
+        let advanced = rec.token;
 
         let receipt = jobj(vec![
             ("lease", jstr(lease_id)),
@@ -676,16 +1071,13 @@ impl LeaseState {
             ("advanced", jstr(&advanced.to_string())),
             ("handoff", jstr("SyncPending")),
         ]);
-        if let Some(k) = ikey {
-            let scoped = format!("{principal}|revoke|{k}");
-            self.idempotency.insert(
-                scoped,
-                IdemEntry {
-                    request_hash: payload_digest,
-                    response: receipt.clone(),
-                },
-            );
-        }
+        self.idempotency.insert(
+            key,
+            IdemEntry {
+                request_hash: payload_digest,
+                response: receipt.clone(),
+            },
+        );
         self.ok_envelope(surface, "revoke", principal, receipt, false)
     }
 
@@ -695,6 +1087,36 @@ impl LeaseState {
         principal: &str,
         args: &BTreeMap<String, JsonValue>,
     ) -> JsonValue {
+        if principal != "mount-daemon" || surface != "ipc" {
+            return self.err_envelope(
+                surface,
+                "complete_sync",
+                principal,
+                5,
+                "denied",
+                "PERMISSION_DENIED",
+                "only the mount participant can complete a lease handoff",
+                "none",
+                false,
+            );
+        }
+        let Some(failed) = args
+            .get("failed")
+            .and_then(JsonValue::as_bool)
+            .filter(|_| args.len() == 2)
+        else {
+            return self.err_envelope(
+                surface,
+                "complete_sync",
+                principal,
+                2,
+                "usage",
+                "INVALID_ARGUMENT",
+                "expected a boolean sync outcome",
+                "none",
+                false,
+            );
+        };
         let Some(lease_id) = args.get("lease").and_then(JsonValue::as_str) else {
             return self.err_envelope(
                 surface,
@@ -734,16 +1156,11 @@ impl LeaseState {
                 false,
             );
         }
-        let outcome = if args
-            .get("failed")
-            .and_then(JsonValue::as_bool)
-            .unwrap_or(false)
-        {
-            "Failed"
-        } else {
-            "Ready"
-        };
+        let outcome = if failed { "Failed" } else { "Ready" };
         rec.handoff = outcome.to_string();
+        if outcome == "Ready" {
+            self.by_path.remove(&rec.path);
+        }
         let data = jobj(vec![("lease", jstr(lease_id)), ("handoff", jstr(outcome))]);
         self.ok_envelope(surface, "complete_sync", principal, data, false)
     }
@@ -794,7 +1211,7 @@ impl LeaseState {
             );
         };
         match self.leases.get(lease_id) {
-            Some(rec) if !rec.fenced && rec.token == tok => {
+            Some(rec) if !rec.fenced && rec.token == tok && rec.holder == principal => {
                 let data = jobj(vec![("authorized", JsonValue::Bool(true))]);
                 self.ok_envelope(surface, "check_write", principal, data, false)
             }
@@ -814,12 +1231,24 @@ impl LeaseState {
 }
 
 fn send_hosted_rpc(sock_path: &Path, request: &JsonValue) -> Result<JsonValue, String> {
-    let mut stream = UnixStream::connect(sock_path).map_err(|e| {
+    let stream = UnixStream::connect(sock_path).map_err(|e| {
         format!(
             "failed to connect to hosted socket {}: {e}",
             sock_path.display()
         )
     })?;
+    exchange_lease(stream, request)
+}
+
+pub(crate) fn exchange_lease(
+    mut stream: UnixStream,
+    request: &JsonValue,
+) -> Result<JsonValue, String> {
+    let timeout = Some(Duration::from_secs(5));
+    stream
+        .set_read_timeout(timeout)
+        .and_then(|()| stream.set_write_timeout(timeout))
+        .map_err(|e| format!("socket timeout setup failed: {e}"))?;
     let line = format!("{}\n", request.to_canonical_string());
     stream
         .write_all(line.as_bytes())
@@ -827,11 +1256,14 @@ fn send_hosted_rpc(sock_path: &Path, request: &JsonValue) -> Result<JsonValue, S
     stream
         .flush()
         .map_err(|e| format!("socket flush failed: {e}"))?;
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::new(stream).take(1 << 20);
     let mut reply = String::new();
     reader
         .read_line(&mut reply)
         .map_err(|e| format!("socket read failed: {e}"))?;
+    if !reply.ends_with('\n') {
+        return Err("incomplete or oversized lease reply".into());
+    }
     parse_json(reply.trim()).map_err(|e| format!("invalid reply JSON from hosted service: {e}"))
 }
 
@@ -868,7 +1300,20 @@ pub fn compare_hosted_transcript(exchanges: &[Exchange]) -> Result<BTreeMap<Stri
         .iter()
         .map(|s| (s.to_string(), 0))
         .collect();
-    let mut previous: Option<u64> = None;
+    for exchange in exchanges {
+        let Some(count) = exchange
+            .request
+            .get("surface")
+            .and_then(JsonValue::as_str)
+            .and_then(|surface| counts.get_mut(surface))
+        else {
+            return Err("request names no recognized surface".into());
+        };
+        *count += 1;
+    }
+    if let Some((surface, _)) = counts.iter().find(|(_, n)| **n == 0) {
+        return Err(format!("surface {surface} has a zero test denominator"));
+    }
     for (i, exchange) in exchanges.iter().enumerate() {
         let sent = |key: &str| exchange.request.get(key).and_then(JsonValue::as_str);
         let (Some(surface), Some(method)) = (sent("surface"), sent("method")) else {
@@ -896,39 +1341,44 @@ pub fn compare_hosted_transcript(exchanges: &[Exchange]) -> Result<BTreeMap<Stri
                 field("embedding")
             ));
         }
-        let Some(id) = field("request_id")
-            .strip_prefix("req-")
-            .and_then(|n| n.parse::<u64>().ok())
-        else {
-            return Err(format!("exchange {i}: receipt has no request id"));
-        };
-        if let Some(prev) = previous
-            && id != prev + 1
-        {
+        if field("request_id") != format!("req-{:06}", i + 1) {
             return Err(format!(
-                "exchange {i}: dropped completion between request ids {prev} and {id}"
+                "exchange {i}: dropped completion between request ids"
             ));
         }
-        previous = Some(id);
-        *counts.entry(surface.to_string()).or_insert(0) += 1;
-    }
-    if let Some((surface, _)) = counts.iter().find(|(_, n)| **n == 0) {
-        return Err(format!("surface {surface} has a zero test denominator"));
+        if field("request_digest") != request_digest(&exchange.request)
+            || sent("principal") != Some(field("principal"))
+        {
+            return Err(format!("exchange {i}: mismatched request binding"));
+        }
+        if crate::contract_kit::validate_agent_envelope(response, &[]).is_err() {
+            return Err(format!("exchange {i}: invalid completion envelope"));
+        }
+        if let Some(data) = response.get("data") {
+            if response.get("ok").and_then(JsonValue::as_bool) == Some(true) {
+                if field("data_hash") != sha256_hex(data.to_canonical_string().as_bytes()) {
+                    return Err(format!("exchange {i}: invalid completion digest"));
+                }
+            } else if data != &JsonValue::Null {
+                return Err(format!("exchange {i}: unexpected refusal data"));
+            }
+        }
     }
     Ok(counts)
 }
 
-struct ServerGuard {
+pub struct ServerGuard {
     sock_path: PathBuf,
+    stopping: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
 impl Drop for ServerGuard {
     fn drop(&mut self) {
-        if let Ok(mut stream) = UnixStream::connect(&self.sock_path) {
-            let _ = stream.write_all(b"SHUTDOWN\n");
-            let _ = stream.flush();
-        }
+        // Waking the listener conveys no authority to stop a service. Only
+        // the local lifetime owner can set the shutdown bit.
+        self.stopping.store(true, Ordering::Release);
+        let _ = UnixStream::connect(&self.sock_path);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -941,12 +1391,123 @@ pub fn run_hosted_sample(sock_path: &Path) -> Result<JsonValue, String> {
     run_hosted_sample_transcript(sock_path).map(|(report, _)| report)
 }
 
-/// [`run_hosted_sample`], also returning every exchange. The transcript has
-/// already passed [`compare_hosted_transcript`].
-pub fn run_hosted_sample_transcript(
-    sock_path: &Path,
-) -> Result<(JsonValue, Vec<Exchange>), String> {
-    let mut exchanges = Vec::new();
+/// Keep one G1 store alive across independent clients. The counter observes
+/// submitted live frames including duplicates, separately from effect count.
+pub fn start_lease_sample(sock_path: &Path) -> Result<(ServerGuard, Arc<AtomicU64>), String> {
+    start_sample(sock_path, false)
+}
+
+pub const SAMPLE_PRINCIPAL: &str = "agent/BlueStork";
+
+/// The foreground fixture only exposes CLI operations for one caller.
+/// The transcript harness separately models mount events and multiple peers.
+pub fn start_cli_lease_sample(sock_path: &Path) -> Result<ServerGuard, String> {
+    start_sample(sock_path, true).map(|(guard, _)| guard)
+}
+
+// Never silently discard an outer dry_run or a misspelled control.
+fn valid_sample_frame(req: &JsonValue) -> bool {
+    req.as_object().is_some_and(|frame| {
+        frame.keys().all(|k| {
+            matches!(
+                k.as_str(),
+                "surface" | "method" | "principal" | "args" | "grants" | "drop_reply"
+            )
+        })
+    }) && req.get("drop_reply").is_none_or(|v| v.as_bool().is_some())
+}
+
+fn allowed_cli_request(req: &JsonValue) -> bool {
+    if !valid_sample_frame(req)
+        || req.get("principal").and_then(JsonValue::as_str) != Some(SAMPLE_PRINCIPAL)
+        || req.get("surface").and_then(JsonValue::as_str) != Some("cli")
+    {
+        return false;
+    }
+    let Some(args) = req.get("args").and_then(JsonValue::as_object) else {
+        return false;
+    };
+    let Some(grants) = req.get("grants").and_then(JsonValue::as_array) else {
+        return false;
+    };
+    let only = |names: &[&str]| args.keys().all(|k| names.contains(&k.as_str()));
+    let text = |name: &str| {
+        args.get(name)
+            .and_then(JsonValue::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+    };
+    let dry_run = args.get("dry_run").and_then(JsonValue::as_bool) == Some(true);
+    let key = text("idempotency_key");
+    match req.get("method").and_then(JsonValue::as_str) {
+        Some(method @ ("list" | "show")) => {
+            grants.is_empty()
+                && ["clearance", "withhold_holder"]
+                    .iter()
+                    .all(|k| args.get(*k).is_none_or(|v| v.as_bool().is_some()))
+                && args.get("fields").is_none_or(|v| {
+                    v.as_str().is_some_and(|s| {
+                        s.split(',').all(|f| {
+                            matches!(
+                                f,
+                                "id" | "target"
+                                    | "holder"
+                                    | "token"
+                                    | "expires"
+                                    | "path"
+                                    | "reason"
+                            )
+                        })
+                    })
+                })
+                && if method == "show" {
+                    only(&["id", "fields", "clearance", "withhold_holder"]) && text("id")
+                } else {
+                    only(&["holder", "fields", "clearance", "withhold_holder"])
+                        && (!args.contains_key("holder") || text("holder"))
+                }
+        }
+        Some("status") => {
+            grants == [jstr("dir(lease)")]
+                && key
+                && args.get("operation").and_then(JsonValue::as_str) == Some("acquire")
+                && args.len() == 2
+        }
+        Some("acquire") => {
+            grants == [jstr("dir(lease)")]
+                && (dry_run || key)
+                && only(&[
+                    "dir",
+                    "rel_path",
+                    "reason",
+                    "ttl",
+                    "dry_run",
+                    "idempotency_key",
+                ])
+                && args.get("dir").and_then(JsonValue::as_str) == Some("workspace")
+                && text("reason")
+                && args.get("dry_run").and_then(JsonValue::as_bool).is_some()
+        }
+        Some("revoke") => {
+            grants == [jstr("lease(revoke)")]
+                && dry_run
+                && only(&["lease", "expected_token", "reason", "dry_run"])
+                && text("reason")
+        }
+        _ => false,
+    }
+}
+
+fn start_sample(sock_path: &Path, cli_only: bool) -> Result<(ServerGuard, Arc<AtomicU64>), String> {
+    // Transcript fixtures use the same fixed origin as their lab peer.
+    // Only the foreground service measures elapsed time on this host.
+    let start = Instant::now();
+    let epoch = if cli_only {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| "invalid lease clock")?
+    } else {
+        Duration::ZERO
+    };
     if sock_path.exists() {
         return Err(format!(
             "refusing to bind over existing socket path {}",
@@ -956,9 +1517,18 @@ pub fn run_hosted_sample_transcript(
     let listener = UnixListener::bind(sock_path)
         .map_err(|e| format!("failed to bind UnixListener {}: {e}", sock_path.display()))?;
 
+    let submissions = Arc::new(AtomicU64::new(0));
+    let observed = Arc::clone(&submissions);
+    let stopping = Arc::new(AtomicBool::new(false));
+    let stop = Arc::clone(&stopping);
     let server = thread::spawn(move || {
         let mut state = LeaseState::new();
+        let delivered = AtomicU64::new(0);
+        let opaque = AtomicU64::new(0);
         for conn in listener.incoming() {
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
             let Ok(mut stream) = conn else {
                 break;
             };
@@ -966,23 +1536,65 @@ pub fn run_hosted_sample_transcript(
             let Ok(cloned) = stream.try_clone() else {
                 continue;
             };
-            let mut reader = BufReader::new(cloned);
-            if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+            let timeout = Some(Duration::from_secs(5));
+            if cloned.set_read_timeout(timeout).is_err()
+                || stream.set_write_timeout(timeout).is_err()
+            {
+                continue;
+            }
+            let mut reader = BufReader::new(cloned).take(1 << 20);
+            if reader.read_line(&mut line).is_err()
+                || !line.ends_with('\n')
+                || line.trim().is_empty()
+            {
                 continue;
             }
             let trimmed = line.trim();
-            if trimmed == "SHUTDOWN" {
-                let _ = stream.write_all(b"{\"ok\":true}\n");
-                break;
-            }
             let mut drop_reply = false;
             let reply = match parse_json(trimmed) {
+                Ok(req) if cli_only && !allowed_cli_request(&req) => state.err_envelope(
+                    "cli",
+                    "unavailable",
+                    SAMPLE_PRINCIPAL,
+                    5,
+                    "denied",
+                    "PERMISSION_DENIED",
+                    "outside the foreground sample session",
+                    "none",
+                    false,
+                ),
                 Ok(req) => {
+                    if cli_only {
+                        let now = epoch
+                            .checked_add(start.elapsed())
+                            .and_then(|d| u64::try_from(d.as_millis()).ok());
+                        if now.is_none_or(|t| state.advance_to_ms(t).is_err()) {
+                            // No access or grant with an unverifiable clock.
+                            continue;
+                        }
+                    }
+                    if matches!(
+                        req.get("method").and_then(JsonValue::as_str),
+                        Some("acquire" | "revoke")
+                    ) && req
+                        .get("args")
+                        .and_then(|v| v.get("dry_run"))
+                        .and_then(JsonValue::as_bool)
+                        != Some(true)
+                    {
+                        observed.fetch_add(1, Ordering::SeqCst);
+                    }
                     drop_reply = req
                         .get("drop_reply")
                         .and_then(JsonValue::as_bool)
                         .unwrap_or(false);
-                    state.handle_request(&req)
+                    dispatch_with_membrane(
+                        &mut state,
+                        &req,
+                        trimmed.len() as u64,
+                        &delivered,
+                        &opaque,
+                    )
                 }
                 Err(_) => state.err_envelope(
                     "ipc",
@@ -1006,10 +1618,23 @@ pub fn run_hosted_sample_transcript(
             let _ = stream.write_all(out.as_bytes());
         }
     });
-    let _server_guard = ServerGuard {
-        sock_path: sock_path.to_path_buf(),
-        handle: Some(server),
-    };
+    Ok((
+        ServerGuard {
+            sock_path: sock_path.to_path_buf(),
+            stopping,
+            handle: Some(server),
+        },
+        submissions,
+    ))
+}
+
+/// [`run_hosted_sample`], also returning every exchange. The transcript has
+/// already passed [`compare_hosted_transcript`].
+pub fn run_hosted_sample_transcript(
+    sock_path: &Path,
+) -> Result<(JsonValue, Vec<Exchange>), String> {
+    let mut exchanges = Vec::new();
+    let (_server_guard, _) = start_lease_sample(sock_path)?;
 
     let mut report = BTreeMap::new();
     let surfaces = ["ipc", "mcp", "cli"];
@@ -1329,6 +1954,7 @@ pub fn run_hosted_sample_transcript(
                     ("rel_path", jstr("src/net")),
                     ("ttl", jstr("30m")),
                     ("reason", jstr("too-early-before-ready")),
+                    ("idempotency_key", jstr("before-handoff")),
                 ]),
             ),
         ]),
@@ -1383,7 +2009,13 @@ pub fn run_hosted_sample_transcript(
             ("method", jstr("complete_sync")),
             ("principal", jstr("mount-daemon")),
             ("grants", JsonValue::Array(Vec::new())),
-            ("args", jobj(vec![("lease", jstr(&acquired_lease_id))])),
+            (
+                "args",
+                jobj(vec![
+                    ("lease", jstr(&acquired_lease_id)),
+                    ("failed", JsonValue::Bool(false)),
+                ]),
+            ),
         ]),
     )?;
     if sync_done
@@ -1410,6 +2042,7 @@ pub fn run_hosted_sample_transcript(
                     ("rel_path", jstr("src/net")),
                     ("ttl", jstr("30m")),
                     ("reason", jstr("successor-work")),
+                    ("idempotency_key", jstr("after-handoff")),
                 ]),
             ),
         ]),
@@ -1445,6 +2078,7 @@ pub fn run_hosted_sample_transcript(
                     ("lease", jstr(&succ_id)),
                     ("expected_token", jstr(&succ_tok)),
                     ("reason", jstr("fail-sync-test")),
+                    ("idempotency_key", jstr("revoke-successor")),
                 ]),
             ),
         ]),
@@ -1491,6 +2125,7 @@ pub fn run_hosted_sample_transcript(
                     ("rel_path", jstr("src/net")),
                     ("ttl", jstr("30m")),
                     ("reason", jstr("must-fail-after-failed-sync")),
+                    ("idempotency_key", jstr("after-failed-sync")),
                 ]),
             ),
         ]),
@@ -1574,15 +2209,13 @@ pub fn run_hosted_sample_transcript(
     }
     let reconnect_req = jobj(vec![
         ("surface", jstr("mcp")),
-        ("method", jstr("acquire")),
+        ("method", jstr("status")),
         ("principal", jstr("agent-reconnect")),
         ("grants", JsonValue::Array(vec![jstr("dir(lease)")])),
         (
             "args",
             jobj(vec![
-                ("rel_path", jstr("src/reconnect")),
-                ("ttl", jstr("15m")),
-                ("reason", jstr("RECONNECT_HIDDEN_CANARY")),
+                ("operation", jstr("acquire")),
                 ("idempotency_key", jstr("reconnect-key-001")),
             ]),
         ),
@@ -1701,7 +2334,17 @@ fn dispatch_with_membrane(
         );
     }
     delivered_bytes.fetch_add(raw_len, Ordering::SeqCst);
-    state.handle_request(req)
+    let mut reply = state.handle_request(req);
+    if let JsonValue::Object(root) = &mut reply
+        && let Some(JsonValue::Object(meta)) = root.get_mut("meta")
+    {
+        meta.insert("request_digest".into(), jstr(&request_digest(req)));
+    }
+    reply
+}
+
+pub(crate) fn request_digest(req: &JsonValue) -> String {
+    sha256_hex(format!("fos.lease@1\n{}", req.to_canonical_string()).as_bytes())
 }
 
 /// Deterministic fault injection modes for the in-process Nerve lab transport (§23.2, `fos-hao`).
@@ -1733,7 +2376,57 @@ impl LabTransport {
         Self::with_embedding("Simulated")
     }
 
-    pub fn with_embedding(embedding: &'static str) -> Self {
+    /// Fixed read-only rows for the explicit G1 renderer and pagination controls.
+    pub(crate) fn sample_leases() -> Self {
+        let mut lab = Self::new();
+        for (id, target, holder, token, expires, path, reason) in [
+            (
+                "ls_7f3a",
+                "obj_16",
+                "agent/BlueLake",
+                41,
+                "2027-03-02T10:30:00Z",
+                "crates/net/src/lib.rs",
+                "FOS-101 socket refactor",
+            ),
+            (
+                "ls_7f41",
+                "obj_24",
+                "agent/RedFern",
+                12,
+                "2027-03-02T10:05:00Z",
+                "crates/frame/src/mm.rs",
+                "FOS-102 page allocator",
+            ),
+            (
+                "ls_7f55",
+                "obj_31",
+                "agent/AmberRidge",
+                9_007_199_254_740_993,
+                "2027-03-02T11:00:00Z",
+                "crates/tools/fos/src/main.rs",
+                "FOS-103 CLI wide-int check",
+            ),
+        ] {
+            lab.state.leases.insert(
+                id.into(),
+                LeaseRecord {
+                    id: id.into(),
+                    target: target.into(),
+                    holder: holder.into(),
+                    token,
+                    expires: expires.into(),
+                    path: path.into(),
+                    reason: reason.into(),
+                    fenced: false,
+                    handoff: "Ready".into(),
+                },
+            );
+        }
+        lab
+    }
+
+    fn with_embedding(embedding: &'static str) -> Self {
         Self {
             state: LeaseState::new_for(embedding),
             delivered_bytes: AtomicU64::new(0),
@@ -1744,6 +2437,11 @@ impl LabTransport {
 
     pub fn inject_fault(&mut self, fault: LabFault) {
         self.next_fault = fault;
+    }
+
+    /// Advance the trusted virtual clock. Transport clients cannot set time.
+    pub fn advance_to_ms(&mut self, now: u64) -> Result<(), &'static str> {
+        self.state.advance_to_ms(now)
     }
 
     /// Restart the simulated service with its authoritative lease and
@@ -1861,26 +2559,38 @@ pub fn check_vector_pair_parity(
         .and_then(|m| m.get("embedding"))
         .and_then(JsonValue::as_str);
     if lab_emb != Some("Simulated") || hosted_emb != Some("Hosted") {
-        return Err(format!(
-            "step {step}: embedding tag mismatch lab={lab_emb:?} hosted={hosted_emb:?}"
-        ));
+        return Err(format!("step {step}: embedding tag mismatch"));
+    }
+    for response in [lab_resp, hosted_resp] {
+        if crate::contract_kit::validate_agent_envelope(response, &[]).is_err() {
+            return Err(format!("step {step}: invalid contract envelope"));
+        }
+    }
+    for field in [
+        "schema",
+        "surface",
+        "principal",
+        "request_digest",
+        "data_hash",
+        "replayed",
+        "live_binding",
+    ] {
+        if lab_resp.get("meta").and_then(|m| m.get(field))
+            != hosted_resp.get("meta").and_then(|m| m.get(field))
+        {
+            return Err(format!("step {step}: receipt field {field} diverged"));
+        }
     }
     if lab_resp.get("ok") != hosted_resp.get("ok")
         || lab_resp.get("exit_code") != hosted_resp.get("exit_code")
     {
-        return Err(format!(
-            "step {step}: ok/exit_code diverged lab={lab_raw} hosted={hosted_raw}"
-        ));
+        return Err(format!("step {step}: ok/exit_code diverged"));
     }
     if lab_resp.get("data") != hosted_resp.get("data") {
-        return Err(format!(
-            "step {step}: canonical data diverged lab={lab_raw} hosted={hosted_raw}"
-        ));
+        return Err(format!("step {step}: canonical data diverged"));
     }
     if lab_resp.get("error") != hosted_resp.get("error") {
-        return Err(format!(
-            "step {step}: error envelope diverged lab={lab_raw} hosted={hosted_raw}"
-        ));
+        return Err(format!("step {step}: error envelope diverged"));
     }
     Ok(())
 }
@@ -1900,10 +2610,15 @@ pub fn compare_lab_and_hosted_vectors(sock_path: &Path) -> Result<TransportParit
     let hosted_opaque_delivered = Arc::new(AtomicU64::new(0));
     let srv_delivered = Arc::clone(&hosted_delivered);
     let srv_opaque = Arc::clone(&hosted_opaque_delivered);
+    let stopping = Arc::new(AtomicBool::new(false));
+    let stop = Arc::clone(&stopping);
 
     let server = thread::spawn(move || {
         let mut state = LeaseState::new_for("Hosted");
         for conn in listener.incoming() {
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
             let Ok(mut stream) = conn else {
                 break;
             };
@@ -1911,15 +2626,20 @@ pub fn compare_lab_and_hosted_vectors(sock_path: &Path) -> Result<TransportParit
             let Ok(cloned) = stream.try_clone() else {
                 continue;
             };
-            let mut reader = BufReader::new(cloned);
-            if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+            let timeout = Some(Duration::from_secs(5));
+            if cloned.set_read_timeout(timeout).is_err()
+                || stream.set_write_timeout(timeout).is_err()
+            {
+                continue;
+            }
+            let mut reader = BufReader::new(cloned).take(1 << 20);
+            if reader.read_line(&mut line).is_err()
+                || !line.ends_with('\n')
+                || line.trim().is_empty()
+            {
                 continue;
             }
             let trimmed = line.trim();
-            if trimmed == "SHUTDOWN" {
-                let _ = stream.write_all(b"{\"ok\":true}\n");
-                break;
-            }
             let raw_len = trimmed.len() as u64;
             let reply = match parse_json(trimmed) {
                 Ok(req) => {
@@ -1943,6 +2663,7 @@ pub fn compare_lab_and_hosted_vectors(sock_path: &Path) -> Result<TransportParit
     });
     let _guard = ServerGuard {
         sock_path: sock_path.to_path_buf(),
+        stopping,
         handle: Some(server),
     };
 

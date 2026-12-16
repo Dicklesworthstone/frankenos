@@ -5,17 +5,15 @@
 //! Unix-domain socket) dry-run + lost-live-reply + single-key idempotency retry matrix.
 #![forbid(unsafe_code)]
 
-use crate::hosted::{LabFault, LabTransport};
+use crate::hosted::{LabFault, LabTransport, start_lease_sample};
 use crate::json::{JsonValue, decode_strict_u64, parse_json};
 use crate::parser::parse_and_validate;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::thread;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::sync::atomic::Ordering;
 
 fn jstr(s: &str) -> JsonValue {
     JsonValue::Str(s.to_string())
@@ -126,6 +124,49 @@ pub struct ContractViolation {
     pub detail: String,
 }
 
+/// Appendix D.2 is shared by the wire and stream verifiers. Child status is data.
+pub(crate) fn exit_class(code: i64) -> Option<&'static str> {
+    Some(match code {
+        0 => "ok",
+        2 => "usage",
+        3 => "not_found",
+        4 => "conflict",
+        5 => "denied",
+        6 => "budget",
+        7 => "unavailable",
+        8 => "deadline",
+        9 => "upstream",
+        10 => "partial",
+        11 => "unknown_outcome",
+        12 => "pending",
+        13 => "findings",
+        14 => "integrity",
+        15 => "unsupported",
+        16 => "internal",
+        91 => "challenge",
+        92 => "sandbox",
+        93 => "suspend",
+        94 => "terminate",
+        95 => "quarantine",
+        _ => return None,
+    })
+}
+
+pub(crate) fn valid_disposition(
+    code: i64,
+    class: &str,
+    wrote: &str,
+    retryable: Option<bool>,
+) -> bool {
+    let Some(retry) = retryable else { return false };
+    code != 0
+        && exit_class(code) == Some(class)
+        && matches!(wrote, "none" | "partial" | "complete" | "unknown")
+        && (code == 11) == (wrote == "unknown")
+        && (!matches!(code, 2..=5 | 15) || wrote == "none")
+        && !(retry && (wrote != "none" || matches!(code, 5 | 11 | 12 | 14 | 16 | 91..=95)))
+}
+
 fn json_contains_substring(val: &JsonValue, needle: &str) -> bool {
     if needle.is_empty() {
         return false;
@@ -216,7 +257,7 @@ pub fn validate_agent_envelope(
             detail: "`ok` must be boolean".into(),
         });
     };
-    let has_error = obj.contains_key("error") && obj.get("error") != Some(&JsonValue::Null);
+    let has_error = obj.contains_key("error");
     if ok && has_error {
         return Err(ContractViolation {
             row: "Envelope",
@@ -224,7 +265,7 @@ pub fn validate_agent_envelope(
             detail: "`error` must be omitted when `ok` is true".into(),
         });
     }
-    if !ok && !has_error {
+    if !ok && (!has_error || obj.get("error") == Some(&JsonValue::Null)) {
         return Err(ContractViolation {
             row: "Envelope",
             code: "ERROR_MISSING_ON_FAIL",
@@ -234,7 +275,7 @@ pub fn validate_agent_envelope(
     if obj
         .get("tool_version")
         .and_then(JsonValue::as_str)
-        .is_none()
+        .is_none_or(|s| s.trim().is_empty())
     {
         return Err(ContractViolation {
             row: "Envelope",
@@ -267,11 +308,11 @@ pub fn validate_agent_envelope(
             detail: format!("ok=true requires exit_code=0, got {exit_code}"),
         });
     }
-    if !ok && !(1..=10).contains(&exit_code) {
+    if !ok && (exit_code == 0 || exit_class(exit_code).is_none()) {
         return Err(ContractViolation {
             row: "ExitCodes",
             code: "EXIT_CODE_OUT_OF_DICTIONARY",
-            detail: format!("ok=false exit_code {exit_code} outside dictionary 1..=10"),
+            detail: format!("invalid Appendix D.2 failure exit {exit_code}"),
         });
     }
 
@@ -283,14 +324,22 @@ pub fn validate_agent_envelope(
             detail: "`meta` must be an object".into(),
         });
     };
-    if meta.get("schema").and_then(JsonValue::as_str).is_none() {
+    if meta
+        .get("schema")
+        .and_then(JsonValue::as_str)
+        .is_none_or(|s| s.trim().is_empty())
+    {
         return Err(ContractViolation {
             row: "SchemaVersion",
             code: "MISSING_SCHEMA_VERSION",
             detail: "`meta.schema` version is mandatory".into(),
         });
     }
-    if meta.get("anchor").and_then(JsonValue::as_str).is_none() {
+    if meta
+        .get("anchor")
+        .and_then(JsonValue::as_str)
+        .is_none_or(|s| s.trim().is_empty())
+    {
         return Err(ContractViolation {
             row: "Determinism",
             code: "MISSING_CAUSAL_ANCHOR",
@@ -333,25 +382,33 @@ pub fn validate_agent_envelope(
                 });
             }
         }
-        let class = err.get("class").and_then(JsonValue::as_str).unwrap_or("");
-        let retryable = err
-            .get("retryable")
-            .and_then(JsonValue::as_bool)
-            .unwrap_or(false);
-        // Retry-after-waiting (`transient`/`rate_limit`/`budget` -> exit 6) MUST differ from escalate/denied (exit 5)!
-        if class == "denied" && (exit_code == 6 || retryable) {
+        if ["code", "message"].iter().any(|k| {
+            err.get(*k)
+                .and_then(JsonValue::as_str)
+                .is_none_or(|s| s.trim().is_empty())
+        }) || err.get("fix").and_then(JsonValue::as_array).is_none()
+        {
             return Err(ContractViolation {
-                row: "ExitCodes",
-                code: "CONFLATED_RETRY_AND_ESCALATE",
-                detail: "denied/escalate error must not use retry-after-waiting code 6 or retryable=true".into(),
+                row: "Errors",
+                code: "INVALID_ERROR_FIELD",
+                detail: "expected a code, message and repair array".into(),
             });
         }
-        if class == "transient" && exit_code == 5 {
+        let class = err.get("class").and_then(JsonValue::as_str).unwrap_or("");
+        let retryable = err.get("retryable").and_then(JsonValue::as_bool);
+        if class == "denied" && (exit_code == 6 || retryable == Some(true)) {
             return Err(ContractViolation {
                 row: "ExitCodes",
                 code: "CONFLATED_RETRY_AND_ESCALATE",
-                detail: "transient retry-after-waiting error must not use escalate exit code 5"
-                    .into(),
+                detail: "denied must not use the budget code or permit retries".into(),
+            });
+        }
+        let wrote = err.get("wrote").and_then(JsonValue::as_str).unwrap_or("");
+        if !valid_disposition(exit_code, class, wrote, retryable) {
+            return Err(ContractViolation {
+                row: "ExitCodes",
+                code: "INVALID_DISPOSITION",
+                detail: "error class, write disposition or retry advice conflicts with D.2".into(),
             });
         }
         // Reject bypass hints in `fix` or `safe_alternative`.
@@ -483,7 +540,10 @@ pub fn run_contract_kit(nerve_dir: &Path) -> Result<ContractKitReport, String> {
         let doc = jobj(vec![("token", jstr(&n.to_string()))]);
         let wire = doc.to_canonical_string();
         let reparsed = parse_json(&wire).map_err(|e| format!("wide int reparse failed: {e}"))?;
-        let decoded = decode_strict_u64(reparsed.get("token").unwrap(), "token")?;
+        let decoded = decode_strict_u64(
+            reparsed.get("token").ok_or("wide integer omitted")?,
+            "token",
+        )?;
         if decoded != n {
             return Err(format!(
                 "wide integer precision lost: expected {n}, got {decoded}"
@@ -492,15 +552,25 @@ pub fn run_contract_kit(nerve_dir: &Path) -> Result<ContractKitReport, String> {
     }
     // Reject bare number, leading zero, and 2^64 overflow.
     let bare = parse_json(r#"{"token":9007199254740993}"#).map_err(|e| e.to_string())?;
-    if decode_strict_u64(bare.get("token").unwrap(), "token").is_ok() {
+    if decode_strict_u64(bare.get("token").ok_or("bare number omitted")?, "token").is_ok() {
         return Err("bare JSON wide integer unexpectedly accepted".into());
     }
     let leading_zero = parse_json(r#"{"token":"01"}"#).map_err(|e| e.to_string())?;
-    if decode_strict_u64(leading_zero.get("token").unwrap(), "token").is_ok() {
+    if decode_strict_u64(
+        leading_zero.get("token").ok_or("leading zero omitted")?,
+        "token",
+    )
+    .is_ok()
+    {
         return Err("redundant leading-zero u64 unexpectedly accepted".into());
     }
     let overflow = parse_json(r#"{"token":"18446744073709551616"}"#).map_err(|e| e.to_string())?;
-    if decode_strict_u64(overflow.get("token").unwrap(), "token").is_ok() {
+    if decode_strict_u64(
+        overflow.get("token").ok_or("overflow value omitted")?,
+        "token",
+    )
+    .is_ok()
+    {
         return Err("2^64 overflow u64 unexpectedly accepted".into());
     }
 
@@ -873,29 +943,10 @@ fn send_line_expect_reply(sock_path: &Path, line: &str) -> Result<JsonValue, Str
     parse_json(resp.trim()).map_err(|e| format!("reply parse error: {e}"))
 }
 
-struct SockShutdownGuard {
-    sock_path: PathBuf,
-    handle: Option<thread::JoinHandle<()>>,
-}
-
-impl Drop for SockShutdownGuard {
-    fn drop(&mut self) {
-        if let Ok(mut s) = UnixStream::connect(&self.sock_path) {
-            let _ = s.write_all(b"SHUTDOWN\n");
-            let mut r = BufReader::new(s);
-            let mut sink = String::new();
-            let _ = r.read_line(&mut sink);
-        }
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
-    }
-}
-
 /// Drive BOTH real Simulated `LabTransport` and a real Hosted Unix-domain socket through:
 /// 1. `--dry-run` on an R1 write (`acquire`) -> 0 mutations
 /// 2. Live write with `idempotency_key` whose reply is LOST after commit
-/// 3. Cross-surface retries (`mcp`, `cli`, `ipc`) with the SAME key -> `replayed=true`, EXACTLY 1 mutation!
+/// 3. Recover by status only, then independently check duplicate suppression.
 /// 4. Same key with mismatched arguments -> `IDEMPOTENCY_CONFLICT` (exit 4), still 1 mutation!
 /// 5. Narrower-grant `show` -> `Withheld` (zero foreign canary leaked), cleared `show` -> D.3 wrapper!
 pub fn run_cross_transport_retry_matrix(sock_path: &Path) -> Result<RetryMatrixReport, String> {
@@ -941,6 +992,19 @@ pub fn run_cross_transport_retry_matrix(sock_path: &Path) -> Result<RetryMatrixR
             ),
         ])
     };
+    let status_req = jobj(vec![
+        ("surface", jstr("mcp")),
+        ("method", jstr("status")),
+        ("principal", jstr("agent-hvi")),
+        ("grants", JsonValue::Array(vec![jstr("dir(lease)")])),
+        (
+            "args",
+            jobj(vec![
+                ("operation", jstr("acquire")),
+                ("idempotency_key", jstr("agt02-key-1")),
+            ]),
+        ),
+    ]);
     let list_req = jobj(vec![
         ("surface", jstr("ipc")),
         ("method", jstr("list")),
@@ -972,13 +1036,22 @@ pub fn run_cross_transport_retry_matrix(sock_path: &Path) -> Result<RetryMatrixR
     if lab.call(&live_req("ipc", "src/retry-target")).is_ok() {
         return Err("lab lost-reply injection unexpectedly returned Ok".into());
     }
-    // Retry across `mcp` and `cli` surfaces with the SAME key!
+    let mut lab = lab.restart();
+    let lab_status = lab.call(&status_req)?;
+    validate_agent_envelope(&lab_status, &[foreign_canary]).map_err(|v| format!("{v:?}"))?;
+    envelopes_validated += 1;
+    if lab_status.get("meta").and_then(|m| m.get("replayed")) != Some(&JsonValue::Bool(true)) {
+        return Err("lab status did not recover the stored disposition".into());
+    }
+    // Deliberately inject duplicate requests only after resolving the lost reply.
     let lab_r1 = lab.call(&live_req("mcp", "src/retry-target"))?;
     let lab_r2 = lab.call(&live_req("cli", "src/retry-target"))?;
     validate_agent_envelope(&lab_r1, &[foreign_canary]).map_err(|v| format!("{v:?}"))?;
     validate_agent_envelope(&lab_r2, &[foreign_canary]).map_err(|v| format!("{v:?}"))?;
     envelopes_validated += 2;
-    if lab_r1.get("meta").and_then(|m| m.get("replayed")) != Some(&JsonValue::Bool(true))
+    if lab_status.get("data") != lab_r1.get("data")
+        || lab_status.get("data") != lab_r2.get("data")
+        || lab_r1.get("meta").and_then(|m| m.get("replayed")) != Some(&JsonValue::Bool(true))
         || lab_r2.get("meta").and_then(|m| m.get("replayed")) != Some(&JsonValue::Bool(true))
     {
         return Err("lab cross-surface retries did not observe replayed=true".into());
@@ -1069,57 +1142,7 @@ pub fn run_cross_transport_retry_matrix(sock_path: &Path) -> Result<RetryMatrixR
         == Some(foreign_canary);
 
     // --- Part B: Real Hosted Unix-domain socket with server-side drop-reply-after-commit ---
-    let listener = UnixListener::bind(sock_path)
-        .map_err(|e| format!("bind {} failed: {e}", sock_path.display()))?;
-    let drop_next_live_reply = Arc::new(AtomicBool::new(true));
-    let drop_flag = Arc::clone(&drop_next_live_reply);
-    let hosted_calls = Arc::new(AtomicU64::new(0));
-    let calls_ref = Arc::clone(&hosted_calls);
-
-    let srv = thread::spawn(move || {
-        let mut backend = LabTransport::with_embedding("Hosted");
-        for conn in listener.incoming() {
-            let Ok(mut stream) = conn else {
-                break;
-            };
-            let Ok(cloned) = stream.try_clone() else {
-                continue;
-            };
-            let mut reader = BufReader::new(cloned);
-            let mut line = String::new();
-            if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
-                continue;
-            }
-            let trimmed = line.trim();
-            if trimmed == "SHUTDOWN" {
-                let _ = stream.write_all(b"{\"ok\":true}\n");
-                break;
-            }
-            calls_ref.fetch_add(1, Ordering::SeqCst);
-            let Ok(req) = parse_json(trimmed) else {
-                continue;
-            };
-            let is_live_acquire = req.get("method").and_then(JsonValue::as_str) == Some("acquire")
-                && req
-                    .get("args")
-                    .and_then(|a| a.get("dry_run"))
-                    .and_then(JsonValue::as_bool)
-                    != Some(true);
-            let Ok(reply) = backend.call(&req) else {
-                continue;
-            };
-            // Simulate lost live reply AFTER commit by dropping socket without writing response!
-            if is_live_acquire && drop_flag.swap(false, Ordering::SeqCst) {
-                drop(stream);
-                continue;
-            }
-            let _ = stream.write_all(format!("{}\n", reply.to_canonical_string()).as_bytes());
-        }
-    });
-    let _guard = SockShutdownGuard {
-        sock_path: sock_path.to_path_buf(),
-        handle: Some(srv),
-    };
+    let (_guard, submissions) = start_lease_sample(sock_path)?;
 
     // Hosted Step 1: dry-run (verify embedding is strictly "Hosted"!)
     let h_dry = send_line_expect_reply(sock_path, &dry_req.to_canonical_string())?;
@@ -1130,16 +1153,24 @@ pub fn run_cross_transport_retry_matrix(sock_path: &Path) -> Result<RetryMatrixR
     envelopes_validated += 1;
 
     // Hosted Step 2: live acquire whose reply is LOST after server commits!
-    if send_line_expect_reply(
-        sock_path,
-        &live_req("ipc", "src/retry-target").to_canonical_string(),
-    )
-    .is_ok()
-    {
+    let mut dropped = live_req("ipc", "src/retry-target");
+    if let JsonValue::Object(fields) = &mut dropped {
+        fields.insert("drop_reply".into(), JsonValue::Bool(true));
+    }
+    if send_line_expect_reply(sock_path, &dropped.to_canonical_string()).is_ok() {
         return Err("hosted lost-reply injection unexpectedly returned reply".into());
     }
 
-    // Hosted Step 3: retry across `mcp` and `cli` with SAME key!
+    let recovered = send_line_expect_reply(sock_path, &status_req.to_canonical_string())?;
+    validate_agent_envelope(&recovered, &[foreign_canary]).map_err(|v| format!("{v:?}"))?;
+    envelopes_validated += 1;
+    if submissions.load(Ordering::SeqCst) != 1
+        || recovered.get("meta").and_then(|m| m.get("replayed")) != Some(&JsonValue::Bool(true))
+        || recovered.get("data") != lab_status.get("data")
+    {
+        return Err("status recovery resubmitted or diverged from the lab".into());
+    }
+    // Separately exercise duplicate suppression after the known outcome.
     let h_r1 = send_line_expect_reply(
         sock_path,
         &live_req("mcp", "src/retry-target").to_canonical_string(),
@@ -1151,7 +1182,9 @@ pub fn run_cross_transport_retry_matrix(sock_path: &Path) -> Result<RetryMatrixR
     validate_agent_envelope(&h_r1, &[foreign_canary]).map_err(|v| format!("{v:?}"))?;
     validate_agent_envelope(&h_r2, &[foreign_canary]).map_err(|v| format!("{v:?}"))?;
     envelopes_validated += 2;
-    if h_r1.get("meta").and_then(|m| m.get("replayed")) != Some(&JsonValue::Bool(true))
+    if recovered.get("data") != h_r1.get("data")
+        || recovered.get("data") != h_r2.get("data")
+        || h_r1.get("meta").and_then(|m| m.get("replayed")) != Some(&JsonValue::Bool(true))
         || h_r2.get("meta").and_then(|m| m.get("replayed")) != Some(&JsonValue::Bool(true))
     {
         return Err("hosted cross-surface retries did not observe replayed=true".into());

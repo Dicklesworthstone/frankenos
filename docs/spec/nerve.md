@@ -2,7 +2,7 @@
 
 ## Scope
 
-AGT.01, AGT.02 and LAB.14 implement §23.2, DEC-87 and Appendix D. Use the D.10 lease service as the first binding. The compiler and its runtime are separate from the G0 model runner.
+AGT.01, AGT.02, AGT.03 and LAB.14 implement §23.2, DEC-87 and Appendix D. Use the D.10 lease service as the first binding. The compiler and its runtime are separate from the G0 model runner.
 
 ## Objects and transitions
 
@@ -16,13 +16,55 @@ FOS-INV-21 requires matching IPC, CLI and MCP semantics for results and refusals
 
 Reject a stale fence, absent authority or reused key with a changed payload. Cancellation after the fence leaves the mount paying for pending sync. Reconcile a lost reply under the same key without a second fence advance. Unknown data cannot become absence.
 
+On possible dispatch with no trustworthy completion, return 11 with `wrote=unknown`, `retryable=false` and an authorized read-only recovery path. Keep the key out of diagnostics. The caller saves it before submitting. Lost pure reads and transport refusal before submission use 7 with no write. Reserve 6 for budget, 4 for conflict, 5 for denied, 12 for pending and 91 for a genuine challenge. A completed wait for child 91 is still a successful query.
+
+The G1 lease service checks the caller's grant before accepting a live acquire or revoke. On every surface, a missing recovery key on an otherwise valid live request returns `MISSING_KEY` (2, `wrote=none`). It consumes neither a lease ID nor a fence. A preview needs no key and creates no recoverable effect.
+
 ## Nerve interface
 
 Use D.10 as the source for acquire (R1), list and show (R0) and revoke (R2). Generate the Rust trait and stubs, MCP schema, command surface, reference, contract tests, fuzzer grammar, confused-deputy cases and manifest hash together. Use the same typed caller context on every transport.
 
+The D.2 operation-status query (`lease status --idempotency-key KEY` for acquire) is an R0 lookup on the current authority's operation table. It accepts no mutation arguments. A missing entry cannot dispatch or imply that the original write failed. The G1 sample owns a single session and epoch per service instance. It can preserve the store over a simulated transport restart and fresh Unix connections, with no durability claim across service process loss. Only the transport that ran an operation supplies its embedding.
+
+The sample clock starts at the Unix epoch in deterministic transport fixtures. AGT.14 advances it by one second per virtual tick. The foreground session anchors UTC at startup and measures elapsed time monotonically. Only the service controls this clock. Durations must be positive and yield a UTC deadline representable through year 9999, with millisecond precision. At or past the deadline, before any access, advance the fence once and enter SyncPending. Only an explicit successful mount sync releases the subtree. A failed or missing outcome keeps it reserved.
+
+An acquire receipt records the original token and expiry across retries. Check `live_binding` separately at the service cut. A preview, expired lease or revoked lease grants no write, even when status recovers a successful receipt. The sample correlates replies using a digest of the canonical request, including the operation key. Keep that digest private to the transport. It detects mixed replies and provides no peer authentication.
+
+For a foreground development session, start `nervec hosted-sample --serve` with a pipe on stdin. Read the single JSON readiness line and pass its `socket` to `nervec fos --socket PATH` on each call. Close the pipe to end the session. The sample creates a private temporary directory, owns no real files under lease, and accepts just the single CLI sample caller, acquire, status, list, show and revoke preview. It cannot approve a live revoke or complete a mount sync. Only use it as a local fixture. The service does not authenticate the OS user or persist leases between runs.
+
+For G1, `lease list [--holder PRINCIPAL]` and `lease show ID` read the same lease service as acquire. A socket selects that Hosted instance. With no socket the process starts with an empty Simulated service. Only the local read fixture `--sample-leases` supplies example rows. List and show include the core display fields. Each explicit foreign field (`--fields path`, `--fields reason` or both) needs its own selection. Narrow reads withhold holder and selected text, and cannot filter on the concealed holder. A cursor is valid only for the same query, visible result and transport. The sample has no authenticated Hosted causal projection, so it refuses a requested causal cut there.
+
+Discovery and dispatch use one reviewed lease binding. Reject a changed interface major, method set, argument schema, grant or effect before connecting. Only an explicit public local discovery alias can execute a correction. The v1 noun inventory describes planned scope. It grants no access. A CLI lacking a live approval path cannot report a successful R2 fence advance.
+
+The G1 sample models one workspace of literal, component-separated names. Accept nonempty relative paths without dot, parent, empty, control or glob components. A live, syncing or failed reservation covers the named subtree and conflicts with a new reservation of any ancestor. Distinct sibling components may share a byte prefix. A write check needs the holder and the current token together. Only the simulated mount participant can finish a pending handoff. These checks use the identity supplied by the test transport. They give no evidence for peer authentication, filesystem alias resolution or kernel enforcement.
+
+Reject misplaced control fields and missing reasons before accepting a live operation. A success must omit the error field. Refusal data on the sample wire must be null. An unverifiable live completion yields unknown outcome, while an unverifiable read yields unavailable. Encode causal lag as a quoted unsigned decimal, even when the value is small.
+
 ## Lab scenarios
 
-Run all four methods on the three surfaces with matching visibility, dry-run and retry keys. Drop a reply at the fence, retry, observe SyncPending and finally reacquire. Mutate both generated endpoints to equate pending with ready. An independent checker must still reject the binding. A clean control must progress.
+### Check the generated command reference
+
+Run `nervec generate nerve/lease.nerve --out BUNDLE` in a fresh directory. Then run `python3 -IB scripts/check_rel08.py check-ref --bin PATH_TO_NERVEC --dir BUNDLE`. The check compares the shipped Markdown and machine-readable commands with the interface. A stale bundle must fail even when its internal hashes still agree.
+
+Generate only into an empty directory, creating each artifact exclusively and the manifest last. Both `verify-bundle` and `verify-wire` require eight ordinary files and matching inventory, interface and source digests. Decode wire schemas from the checked bytes. Internal consistency does not authenticate the source. The independent regeneration check still needs the original interface.
+
+### Try a lease in a fresh Hosted sample
+
+Use the socket from a fresh `hosted-sample --serve` session as `SOCKET`. Set `KEY` to a new private retry key and save it before the write. The first lease ID and fence below are deterministic only in an empty sample. The final command previews a revocation. It leaves the lease unchanged.
+
+```sh
+nervec fos --socket "$SOCKET" lease list --format toon
+nervec fos --socket "$SOCKET" lease acquire --dir workspace --rel-path src/net --reason FOS-123 --dry-run --format json
+nervec fos --socket "$SOCKET" lease acquire --dir workspace --rel-path src/net --reason FOS-123 --idempotency-key "$KEY" --format json
+nervec fos --socket "$SOCKET" lease show --id lease-0001 --fields path --format json
+nervec fos --socket "$SOCKET" lease revoke --lease lease-0001 --expected-token 9007199254740993 --reason done --dry-run --format json
+```
+
+Run `python3 -IB scripts/check_rel08.py check-manual --bin PATH_TO_NERVEC` to execute this block in an isolated sample. The checker closes the owner pipe on completion. For both documentation checks and their negative controls run `python3 -IB scripts/test_rel08_e2e.py --bin PATH_TO_NERVEC`.
+
+Run all four methods on the three surfaces with matching visibility, dry-run and retry keys. Drop a reply at the fence, query by key, observe SyncPending and finally reacquire. Check duplicate suppression separately after recovery. Probe changed inputs, missing keys, stale authority and narrowed grants. Require exactly one effect and no mutation request from the status path. Mutate both generated endpoints to equate pending with ready. An independent checker must still reject the binding. A clean control must progress.
+
+Acquire distinct leases, reconnect for list, then show the second ID. Check exact tokens, missing IDs, stale pages, malformed completions, disclosure under reduced clearance and an unavailable socket. Compare advertised paths with the independently expected methods and arguments at a Unix receiver. No read may submit a mutation.
 
 ## Open questions
 

@@ -7,7 +7,7 @@ use nervec::codegen::{
 };
 use nervec::contract_kit::{run_contract_kit, run_cross_transport_retry_matrix};
 use nervec::fos_cli::{FosRuntime, OutputFormat, run_fos_retry_scenario, verify_cli_stream};
-use nervec::hosted::{compare_lab_and_hosted_vectors, run_hosted_sample};
+use nervec::hosted::{compare_lab_and_hosted_vectors, run_hosted_sample, start_cli_lease_sample};
 use nervec::json::JsonValue;
 use nervec::parser::parse_and_validate;
 use nervec::validator::validate_binding_trace_json;
@@ -102,7 +102,7 @@ fn cmd_parse(args: &[String]) -> ExitCode {
 }
 
 fn cmd_generate(args: &[String]) -> ExitCode {
-    if args.len() < 3 || args[1] != "--out" {
+    if args.len() != 3 || args[1] != "--out" {
         eprintln!("usage: nervec generate <file.nerve> --out <dir>");
         return ExitCode::from(2);
     }
@@ -553,8 +553,59 @@ fn cmd_retry_matrix(args: &[String]) -> ExitCode {
 }
 
 fn cmd_hosted_sample(args: &[String]) -> ExitCode {
-    if args.len() < 2 || args[0] != "--socket" {
-        eprintln!("usage: nervec hosted-sample --socket <path.sock>");
+    if args == ["--serve"] {
+        use std::io::{IsTerminal, Write};
+        use std::os::unix::fs::DirBuilderExt;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        // A pipe ties the fixture to the caller's lifetime, including on a
+        // crashed parent. Do not open a terminal or choose a shared endpoint.
+        let mut owner = std::io::stdin().lock();
+        if owner.is_terminal() {
+            eprintln!("--serve needs a lifetime pipe on stdin");
+            return ExitCode::from(2);
+        }
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = PathBuf::from(format!("/tmp/nervec-{}-{stamp}", std::process::id()));
+        if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&dir) {
+            eprintln!("could not create a private sample directory: {e}");
+            return ExitCode::from(7);
+        }
+        let path = dir.join("lease.sock");
+        let _service = match start_cli_lease_sample(&path) {
+            Ok(server) => server,
+            Err(e) => {
+                eprintln!("could not start a lease sample: {e}");
+                return ExitCode::from(7);
+            }
+        };
+        let ready = jobj(vec![
+            ("status", jstr("ready")),
+            ("embedding", jstr("Hosted")),
+            ("scope", jstr("single-session-fixture")),
+            ("socket", jstr(&path.to_string_lossy())),
+        ]);
+        let mut output = std::io::stdout().lock();
+        if writeln!(output, "{}", ready.to_canonical_string())
+            .and_then(|()| output.flush())
+            .is_err()
+        {
+            return ExitCode::from(7);
+        }
+        return match owner.read(&mut [0]) {
+            Ok(0) => ExitCode::SUCCESS,
+            Ok(_) => {
+                eprintln!("close the lifetime pipe without sending data");
+                ExitCode::from(2)
+            }
+            Err(_) => ExitCode::from(7),
+        };
+    }
+    if args.len() != 2 || args[0] != "--socket" {
+        eprintln!("usage: nervec hosted-sample --socket <path.sock> | --serve");
         return ExitCode::from(2);
     }
     let sock_path = PathBuf::from(&args[1]);
@@ -575,46 +626,75 @@ fn cmd_hosted_sample(args: &[String]) -> ExitCode {
 }
 
 fn cmd_fos(args: &[String]) -> ExitCode {
-    let mut nerve_path = PathBuf::from("nerve/lease.nerve");
-    let mut embedding = "Simulated".to_string();
+    let mut nerve_path = None;
     let mut narrow = false;
     let mut read_foreign_stdin = false;
     let mut fos_args: Vec<String> = Vec::new();
+    let mut positional = Vec::new();
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
             "--nerve" => {
                 i += 1;
-                if let Some(p) = args.get(i) {
-                    nerve_path = PathBuf::from(p);
+                let Some(p) = args.get(i).filter(|p| !p.starts_with("--")) else {
+                    eprintln!("--nerve requires a file path");
+                    return ExitCode::from(2);
+                };
+                if nerve_path.replace(PathBuf::from(p)).is_some() {
+                    eprintln!("--nerve must select exactly one interface");
+                    return ExitCode::from(2);
                 }
             }
-            "--embedding" => {
+            "--narrow-clearance" if !narrow => narrow = true,
+            "--read-foreign-stdin" if !read_foreign_stdin => read_foreign_stdin = true,
+            flag if nervec::fos_cli::option_takes_value(flag) => {
+                fos_args.push(flag.into());
                 i += 1;
-                if let Some(e) = args.get(i) {
-                    embedding = e.clone();
+                // Keep a misplaced control flag visible to the runtime so
+                // stripping wrapper options cannot repair a malformed write.
+                if let Some(value) = args.get(i) {
+                    fos_args.push(value.clone());
                 }
             }
-            "--narrow-clearance" => narrow = true,
-            "--read-foreign-stdin" => read_foreign_stdin = true,
-            other => fos_args.push(other.to_string()),
+            other => {
+                if !other.starts_with("--") {
+                    positional.push(other);
+                }
+                fos_args.push(other.to_string());
+            }
         }
         i += 1;
     }
-    let Ok(lease_src) = fs::read_to_string(&nerve_path) else {
-        eprintln!("failed to read nerve file: {}", nerve_path.display());
+    let lease_src = nerve_path.as_ref().map(fs::read_to_string).transpose();
+    let Ok(lease_src) = lease_src else {
+        eprintln!("failed to read the selected Nerve interface");
         return ExitCode::from(2);
     };
-    let mut rt = match FosRuntime::from_lease_nerve(&lease_src, &embedding, narrow, false) {
+    let source = lease_src
+        .as_deref()
+        .unwrap_or(include_str!("../../../../nerve/lease.nerve"));
+    let mut rt = match FosRuntime::from_lease_nerve(source, narrow, false) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("fos runtime init failed: {e}");
             return ExitCode::from(2);
         }
     };
+    if read_foreign_stdin && positional != ["lease", "inspect-foreign"] {
+        // Reject as an unsupported option without blocking on a pipe.
+        fos_args.push("--read-foreign-stdin".into());
+        read_foreign_stdin = false;
+    }
     let stdin_buf = if read_foreign_stdin {
+        use std::io::IsTerminal;
+        if std::io::stdin().is_terminal() {
+            eprintln!("foreign text requires a pipe or file");
+            return ExitCode::from(2);
+        }
         let mut s = String::new();
-        let _ = std::io::stdin().read_to_string(&mut s);
+        if std::io::stdin().read_to_string(&mut s).is_err() {
+            return ExitCode::from(2);
+        }
         Some(s)
     } else {
         None

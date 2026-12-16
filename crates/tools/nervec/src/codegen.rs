@@ -6,6 +6,7 @@ use crate::json::{JsonValue, parse_canonical_u64_str, parse_json};
 use crate::sha256::sha256_hex;
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 
 #[derive(Clone, Debug)]
@@ -312,7 +313,7 @@ fn generate_mcp_tools(iface: &InterfaceDef) -> String {
     .to_canonical_string()
 }
 
-fn generate_cli_surface(iface: &InterfaceDef) -> String {
+pub(crate) fn cli_commands(iface: &InterfaceDef) -> Vec<JsonValue> {
     let mut commands = Vec::new();
     for svc in &iface.services {
         let svc_lower = svc.name.to_ascii_lowercase();
@@ -365,6 +366,11 @@ fn generate_cli_surface(iface: &InterfaceDef) -> String {
             ]));
         }
     }
+    commands
+}
+
+fn generate_cli_surface(iface: &InterfaceDef) -> String {
+    let commands = cli_commands(iface);
     jobj(vec![
         ("surface", jstr("cli")),
         (
@@ -491,9 +497,33 @@ fn generate_confused_deputy(iface: &InterfaceDef) -> String {
     .to_canonical_string()
 }
 
+fn cli_synopsis(service: &str, method: &MethodDef) -> String {
+    let mut parts = vec![format!(
+        "fos {} {}",
+        service.to_ascii_lowercase(),
+        method.name
+    )];
+    for p in &method.params {
+        let flag = format!("--{} <{}>", p.name.replace('_', "-"), p.ty.canonical_name());
+        parts.push(if p.ty.is_optional() || p.default_value.is_some() {
+            format!("[{flag}]")
+        } else {
+            flag
+        });
+    }
+    if method.idempotency_key {
+        parts.push("[--idempotency-key <Key>]".into());
+    }
+    if method.dry_run {
+        parts.push("[--dry-run]".into());
+    }
+    parts.push("[--format toon|json|human]".into());
+    parts.join(" ")
+}
+
 fn generate_reference_md(iface: &InterfaceDef) -> String {
     let mut out = format!(
-        "# Nerve Interface Reference: `{}@{}`\n\n",
+        "# Nerve interface `{}@{}`\n\nUse `fos capabilities` to check availability and held grants. Save an idempotency key before a live keyed operation. A preview changes no state.\n\n",
         iface.name, iface.major
     );
     for svc in &iface.services {
@@ -501,20 +531,24 @@ fn generate_reference_md(iface: &InterfaceDef) -> String {
         for m in &svc.methods {
             let eff = m.effect.map(|e| e.as_str()).unwrap_or("UNSET");
             out.push_str(&format!("### `{}` (`{eff}`)\n\n", m.name));
+            out.push_str(&format!("`{}`\n\n", cli_synopsis(&svc.name, m)));
             for d in &m.doc {
                 out.push_str(&format!("{d}\n"));
             }
-            out.push_str("\n- Returns: `");
+            out.push_str("\n- Returns `");
             out.push_str(&m.ret.canonical_name());
             out.push_str("`\n");
             if !m.params.is_empty() {
-                out.push_str("- Parameters:\n");
+                out.push_str("- Parameters\n");
                 for p in &m.params {
                     out.push_str(&format!(
-                        "  - `{}`: `{}` (`{}`)\n",
+                        "  - `{}` uses `{}` (`{}`){}\n",
                         p.name,
                         p.ty.canonical_name(),
-                        p.ty.wire_encoding()
+                        p.ty.wire_encoding(),
+                        p.default_value
+                            .as_ref()
+                            .map_or_else(String::new, |v| format!(", default `{v}`"))
                     ));
                 }
             }
@@ -575,18 +609,32 @@ pub fn generate_bundle(iface: &InterfaceDef, source_text: &str) -> GeneratedBund
 }
 
 pub fn write_bundle(bundle: &GeneratedBundle, out_dir: &Path) -> Result<(), String> {
+    if bundle.files.len() != REQUIRED_EIGHT_ARTIFACTS.len()
+        || !REQUIRED_EIGHT_ARTIFACTS
+            .iter()
+            .all(|name| bundle.files.contains_key(*name))
+    {
+        return Err("expected the exact generated artifact inventory".into());
+    }
     fs::create_dir_all(out_dir).map_err(|e| {
         format!(
             "failed to create output directory {}: {e}",
             out_dir.display()
         )
     })?;
-    for (name, content) in &bundle.files {
-        if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
-            return Err(format!("refusing unsafe generated filename {name:?}"));
-        }
+    if !out_dir.symlink_metadata().is_ok_and(|m| m.is_dir())
+        || fs::read_dir(out_dir)
+            .map_err(|e| e.to_string())?
+            .next()
+            .is_some()
+    {
+        return Err("select a fresh, empty output directory for the bundle".into());
+    }
+    // The fixed inventory puts the manifest last. Never truncate an existing output.
+    for name in REQUIRED_EIGHT_ARTIFACTS {
         let dest = out_dir.join(name);
-        fs::write(&dest, content.as_bytes())
+        fs::File::create_new(&dest)
+            .and_then(|mut file| file.write_all(bundle.files[name].as_bytes()))
             .map_err(|e| format!("failed to write {}: {e}", dest.display()))?;
     }
     Ok(())
@@ -599,6 +647,14 @@ pub fn write_bundle(bundle: &GeneratedBundle, out_dir: &Path) -> Result<(), Stri
 pub fn verify_bundle_inventory(
     out_dir: &Path,
 ) -> Result<BundleInventoryReport, Box<BundleInventoryReport>> {
+    read_verified_bundle(out_dir).map(|(report, _)| report)
+}
+
+type ArtifactBytes = BTreeMap<&'static str, Vec<u8>>;
+
+fn read_verified_bundle(
+    out_dir: &Path,
+) -> Result<(BundleInventoryReport, ArtifactBytes), Box<BundleInventoryReport>> {
     let mut present = Vec::new();
     let mut missing = Vec::new();
     let mut digest_mismatches = Vec::new();
@@ -612,9 +668,15 @@ pub fn verify_bundle_inventory(
     };
 
     // 1. Check all eight required files independently by canonical filename.
-    let mut file_bytes: BTreeMap<&'static str, Vec<u8>> = BTreeMap::new();
+    let mut file_bytes = ArtifactBytes::new();
+    let regular_dir = out_dir.symlink_metadata().is_ok_and(|m| m.is_dir());
     for &artifact in &REQUIRED_EIGHT_ARTIFACTS {
         let p = out_dir.join(artifact);
+        if !regular_dir || !p.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            missing.push(artifact.to_string());
+            set_first(format!("MissingArtifact:{artifact}"));
+            continue;
+        }
         match fs::read(&p) {
             Ok(bytes) if !bytes.is_empty() => {
                 present.push(artifact.to_string());
@@ -632,11 +694,14 @@ pub fn verify_bundle_inventory(
     }
 
     // 2. Reject any unexpected/foreign files inside `out_dir`.
-    if let Ok(entries) = fs::read_dir(out_dir) {
-        let mut names: Vec<String> = entries
-            .filter_map(|e| e.ok())
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .collect();
+    if regular_dir && let Ok(entries) = fs::read_dir(out_dir) {
+        let mut names = Vec::new();
+        for entry in entries {
+            match entry {
+                Ok(e) => names.push(e.file_name().to_string_lossy().into_owned()),
+                Err(_) => set_first("UnreadableBundleEntry".into()),
+            }
+        }
         names.sort();
         for name in names {
             if !REQUIRED_EIGHT_ARTIFACTS.contains(&name.as_str()) {
@@ -644,6 +709,8 @@ pub fn verify_bundle_inventory(
                 unexpected_files.push(name);
             }
         }
+    } else {
+        set_first("UnreadableBundle".into());
     }
 
     // 3. Validate manifest.json structure, artifact_count == 8, and exact SHA-256 digests.
@@ -660,6 +727,27 @@ pub fn verify_bundle_inventory(
                     .get("interface")
                     .and_then(JsonValue::as_str)
                     .map(str::to_string);
+                let source = manifest.get("source_sha256").and_then(JsonValue::as_str);
+                let header = format!(
+                    "// interface: {}  source_sha256: {}",
+                    interface.as_deref().unwrap_or_default(),
+                    source.unwrap_or_default()
+                );
+                if manifest.get("schema").and_then(JsonValue::as_i64) != Some(1)
+                    || manifest.get("compiler").and_then(JsonValue::as_str) != Some("nervec-0.1.0")
+                    || interface.as_deref().is_none_or(str::is_empty)
+                    || source
+                        .is_none_or(|s| s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
+                    || file_bytes.get("ipc_binding.rs").is_some_and(|bytes| {
+                        std::str::from_utf8(bytes)
+                            .ok()
+                            .and_then(|s| s.lines().nth(1))
+                            != Some(header.as_str())
+                    })
+                {
+                    set_first("ManifestIdentityMismatch".into());
+                    digest_mismatches.push("manifest.json:identity".into());
+                }
                 if manifest.get("artifact_count").and_then(JsonValue::as_i64)
                     != Some(REQUIRED_EIGHT_ARTIFACTS.len() as i64)
                 {
@@ -679,6 +767,19 @@ pub fn verify_bundle_inventory(
                                     if obs != exp {
                                         set_first(format!("DigestMismatch:{artifact}"));
                                         digest_mismatches.push(artifact.to_string());
+                                    } else if artifact.ends_with(".json") {
+                                        let doc = std::str::from_utf8(bytes)
+                                            .ok()
+                                            .and_then(|s| parse_json(s).ok());
+                                        if doc
+                                            .as_ref()
+                                            .and_then(|v| v.get("interface"))
+                                            .and_then(JsonValue::as_str)
+                                            != interface.as_deref()
+                                        {
+                                            set_first(format!("InterfaceMismatch:{artifact}"));
+                                            digest_mismatches.push(format!("{artifact}:interface"));
+                                        }
                                     }
                                 }
                                 (None, _) => {
@@ -728,7 +829,7 @@ pub fn verify_bundle_inventory(
         && report.present.len() == REQUIRED_EIGHT_ARTIFACTS.len()
         && report.first_mismatch.is_none()
     {
-        Ok(report)
+        Ok((report, file_bytes))
     } else {
         Err(Box::new(report))
     }
@@ -756,17 +857,31 @@ fn is_canonical_u128_str(s: &str) -> bool {
 }
 
 pub fn is_valid_duration_str(s: &str) -> bool {
-    let (digits, ok_unit) = if let Some(d) = s.strip_suffix("ms") {
-        (d, true)
-    } else if let Some(d) = s.strip_suffix(['s', 'm', 'h', 'd']) {
-        (d, true)
+    duration_ms(s).is_some()
+}
+
+pub(crate) fn duration_ms(s: &str) -> Option<u64> {
+    let (digits, scale) = if let Some(d) = s.strip_suffix("ms") {
+        (d, 1)
     } else {
-        ("", false)
+        let (unit, digits) = s.as_bytes().split_last()?;
+        let scale = match unit {
+            b's' => 1_000,
+            b'm' => 60_000,
+            b'h' => 3_600_000,
+            b'd' => 86_400_000,
+            _ => return None,
+        };
+        (std::str::from_utf8(digits).ok()?, scale)
     };
-    ok_unit
-        && !digits.is_empty()
-        && digits.bytes().all(|b| b.is_ascii_digit())
-        && digits.parse::<u64>().is_ok_and(|n| n > 0)
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(scale)
+        .filter(|ms| *ms > 0)
 }
 
 fn check_wire_value(
@@ -875,10 +990,24 @@ pub fn verify_wire_against_generated(
         .as_object()
         .ok_or_else(|| "wire payload root must be a JSON object".to_string())?;
 
+    let (_, files) = read_verified_bundle(out_dir).map_err(|report| {
+        format!(
+            "invalid generated bundle: {}",
+            report
+                .first_mismatch
+                .as_deref()
+                .unwrap_or("inventory mismatch")
+        )
+    })?;
+    let artifact = |name: &str| {
+        files
+            .get(name)
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .ok_or_else(|| format!("invalid generated text in {name}"))
+    };
     let extracted = match surface {
         "ipc" => {
-            let src = fs::read_to_string(out_dir.join("ipc_binding.rs"))
-                .map_err(|e| format!("failed to read ipc_binding.rs: {e}"))?;
+            let src = artifact("ipc_binding.rs")?;
             let marker = "pub const IPC_WIRE_SCHEMA_JSON: &str = r#\"";
             let start = src
                 .find(marker)
@@ -892,9 +1021,8 @@ pub fn verify_wire_against_generated(
             extract_method_schema(&schema, "methods", method)?
         }
         "mcp" => {
-            let src = fs::read_to_string(out_dir.join("mcp_tools.json"))
-                .map_err(|e| format!("failed to read mcp_tools.json: {e}"))?;
-            let schema = parse_json(&src).map_err(|e| format!("invalid mcp_tools.json: {e}"))?;
+            let schema = parse_json(artifact("mcp_tools.json")?)
+                .map_err(|e| format!("invalid mcp_tools.json: {e}"))?;
             let tools = schema
                 .get("tools")
                 .and_then(JsonValue::as_array)
@@ -909,9 +1037,8 @@ pub fn verify_wire_against_generated(
             extract_from_method_schema(method_schema)?
         }
         "cli" => {
-            let src = fs::read_to_string(out_dir.join("cli_surface.json"))
-                .map_err(|e| format!("failed to read cli_surface.json: {e}"))?;
-            let schema = parse_json(&src).map_err(|e| format!("invalid cli_surface.json: {e}"))?;
+            let schema = parse_json(artifact("cli_surface.json")?)
+                .map_err(|e| format!("invalid cli_surface.json: {e}"))?;
             let cmds = schema
                 .get("commands")
                 .and_then(JsonValue::as_array)
