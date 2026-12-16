@@ -37,7 +37,28 @@ sidecar. The two length-prefixed strings follow it. Keep the whole-archive
 SHA-256 and signed envelope unchanged. Verify both commitments before
 reporting the mount root. Reject the earlier tool-only packed format and
 v1 sidecars without a mount commitment. Rebuild disposable images from their
-inputs. The manifests describe services. They confer no executable or boot authority.
+inputs. The manifests describe services. They confer no boot authority.
+
+`fos-image build --init PATH` takes a caller-supplied static ELF64 PIE for
+the selected ISA. The current image has room for at most four 4096-byte
+init pages before the detached sidecar. Use the static layout above with
+at most 32 program headers, the complete header table in the first load
+at offset zero, and no interpreter, relocation or TLS requirements. Seal
+the bytes as `/sbin/init` with mode 0555. The signed archive includes a
+read-only `/boot/manifests/init.toml` with the architecture, absolute path,
+exact length, SHA-256 of the unpadded bytes and STO.02 BLAKE3
+`artifact_digest` used by the [supervisor](init.md). Verify the object
+and descriptor together. A missing executable, wrong mode or disagreement
+with the descriptor must fail when the descriptor names a binary.
+
+Without this input the nine-file image retains its declarative manifest
+and has no executable init. Both CLI commands report `init_sha256` as
+hex or null. Use `verify --expected-init SHA256` to require a specific
+binary. The digest covers exact bytes, including any trailing zeroes.
+Test both ISAs by mounting the signed archive, refusing a changed page,
+staging the verified ELF in a funded child and retiring it. This exercises
+the Nucleus service loader without transferring control to the file.
+The public image keys cannot authorize execution or root handles.
 
 The CLI reports `bootfs_root_blake3` on build and successful verification.
 Unless `--lock` selects another input, hash the repository's `constellation.lock`

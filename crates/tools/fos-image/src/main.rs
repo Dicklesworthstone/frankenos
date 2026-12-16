@@ -1,8 +1,8 @@
 //! CLI entrypoint for `fos-image` (`REL.01` G1 + G2).
 //!
 //! Commands:
-//!   fos-image build --arch <x86_64|aarch64> --out <path> [--lock <path>]
-//!   fos-image verify --image <path> --arch <x86_64|aarch64> [--expected-layout <hex>]
+//!   fos-image build --arch <x86_64|aarch64> --out <path> [--lock <path>] [--init <path>]
+//!   fos-image verify --image <path> --arch <x86_64|aarch64> [--expected-layout <hex>] [--expected-init <hex>]
 //!   fos-image rel01 <case-id>
 //!   fos-image rel01-g3 <case-id|all>
 //!   fos-image sta08 <case-id|all>
@@ -11,11 +11,11 @@
 
 use std::env;
 use std::fs;
-use std::io::Write;
-use std::path::PathBuf;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use fos_image::bootfs::hex_encode;
+use fos_image::bootfs::{MAX_INIT_BYTES, hex_encode};
 use fos_image::candidate::{
     Arch, ImageBuildSpec, VerifyError, build_guest_image, verify_candidate_image,
 };
@@ -42,6 +42,7 @@ fn default_spec(arch: Arch, lock_sha: [u8; 32], disk_tag: u8) -> ImageBuildSpec 
     disk_guid[14] = arch as u8;
     ImageBuildSpec {
         arch,
+        init_elf: None,
         version: "0.1.0-g1".to_string(),
         build_id: format!("rel01-{}-g1", arch.as_str()),
         slot_generation: 1,
@@ -88,10 +89,37 @@ fn json_escape(s: &str) -> String {
     out
 }
 
+fn read_init(path: &Path) -> Result<Vec<u8>, String> {
+    let read_error = |e| format!("read init {}: {e}", path.display());
+    let metadata = fs::metadata(path).map_err(read_error)?;
+    if !metadata.is_file() || !(1..=MAX_INIT_BYTES as u64).contains(&metadata.len()) {
+        return Err(format!(
+            "--init requires a regular file of 1..={MAX_INIT_BYTES} bytes"
+        ));
+    }
+    let file = fs::File::open(path).map_err(read_error)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_INIT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(read_error)?;
+    if bytes.len() as u64 != metadata.len() {
+        return Err("--init file length changed while reading".into());
+    }
+    Ok(bytes)
+}
+
+fn init_json(digest: Option<[u8; 32]>) -> String {
+    match digest {
+        Some(d) => format!("\"{}\"", hex_encode(&d)),
+        None => "null".into(),
+    }
+}
+
 fn cmd_build(args: &[String]) -> Result<(), String> {
     let mut arch_s: Option<String> = None;
     let mut out_path: Option<PathBuf> = None;
     let mut lock_path: Option<PathBuf> = None;
+    let mut init_path: Option<PathBuf> = None;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -107,6 +135,11 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
                 lock_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
+            "--init" if i + 1 < args.len() && init_path.is_none() => {
+                init_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--init" => return Err("provide --init once with an ELF path".into()),
             other => return Err(format!("unknown argument: {other}")),
         }
     }
@@ -118,13 +151,14 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         Some(p) => sha256(&fs::read(&p).map_err(|e| format!("read lock {}: {e}", p.display()))?),
         None => sha256(include_bytes!("../../../../constellation.lock")),
     };
-    let spec = default_spec(arch, lock_hash, 0x10);
+    let mut spec = default_spec(arch, lock_hash, 0x10);
+    spec.init_elf = init_path.as_deref().map(read_init).transpose()?;
     let built = build_guest_image(&spec).map_err(|e| e.to_string())?;
     fs::File::create_new(&out)
         .and_then(|mut file| file.write_all(&built.image_bytes))
         .map_err(|e| format!("write {}: {e}", out.display()))?;
     println!(
-        "{{\"status\":\"passed\",\"command\":\"build\",\"arch\":\"{}\",\"bytes\":{},\"image_sha256\":\"{}\",\"layout_identity\":\"{}\",\"payload_sha256\":\"{}\",\"sidecar_sha256\":\"{}\",\"envelope_sha256\":\"{}\",\"bootfs_root_blake3\":\"{}\"}}",
+        "{{\"status\":\"passed\",\"command\":\"build\",\"arch\":\"{}\",\"bytes\":{},\"image_sha256\":\"{}\",\"layout_identity\":\"{}\",\"payload_sha256\":\"{}\",\"sidecar_sha256\":\"{}\",\"envelope_sha256\":\"{}\",\"bootfs_root_blake3\":\"{}\",\"init_sha256\":{}}}",
         arch.as_str(),
         built.image_bytes.len(),
         hex_encode(&built.image_sha256),
@@ -133,6 +167,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         hex_encode(&built.sidecar_sha256),
         hex_encode(&built.envelope_sha256),
         hex_encode(&built.bootfs_root_blake3),
+        init_json(spec.init_elf.as_deref().map(sha256)),
     );
     Ok(())
 }
@@ -141,6 +176,7 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     let mut img_path: Option<PathBuf> = None;
     let mut arch_s: Option<String> = None;
     let mut expected_layout: Option<[u8; 32]> = None;
+    let mut expected_init = None;
     let mut min_floor = 1u64;
     let mut i = 0usize;
     while i < args.len() {
@@ -157,6 +193,11 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
                 expected_layout = Some(parse_hex32(&args[i + 1])?);
                 i += 2;
             }
+            "--expected-init" if i + 1 < args.len() && expected_init.is_none() => {
+                expected_init = Some(parse_hex32(&args[i + 1])?);
+                i += 2;
+            }
+            "--expected-init" => return Err("provide --expected-init once with a SHA-256".into()),
             "--min-floor" if i + 1 < args.len() => {
                 min_floor = args[i + 1]
                     .parse::<u64>()
@@ -171,17 +212,24 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
         .ok_or("invalid --arch")?;
     let bytes = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let pk = public_key_from_seed(&DEFAULT_CHANNEL_SEED);
-    match verify_candidate_image(
+    let verified = verify_candidate_image(
         &bytes,
         arch,
         expected_layout,
         &[pk],
         min_floor,
         &DEFAULT_JOURNAL_KEY,
-    ) {
+    )
+    .and_then(|v| {
+        if expected_init.is_some_and(|d| v.init.map(|init| init.sha256) != Some(d)) {
+            return Err(VerifyError::InitMismatch);
+        }
+        Ok(v)
+    });
+    match verified {
         Ok(v) => {
             println!(
-                "{{\"status\":\"passed\",\"command\":\"verify\",\"arch\":\"{}\",\"layout_identity\":\"{}\",\"payload_sha256\":\"{}\",\"sidecar_sha256\":\"{}\",\"rollback_counter\":{},\"bootfs_entries\":{},\"bootfs_root_blake3\":\"{}\"}}",
+                "{{\"status\":\"passed\",\"command\":\"verify\",\"arch\":\"{}\",\"layout_identity\":\"{}\",\"payload_sha256\":\"{}\",\"sidecar_sha256\":\"{}\",\"rollback_counter\":{},\"bootfs_entries\":{},\"bootfs_root_blake3\":\"{}\",\"init_sha256\":{}}}",
                 v.arch.as_str(),
                 hex_encode(&v.layout_identity),
                 hex_encode(&v.payload_sha256),
@@ -189,6 +237,7 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
                 v.rollback_counter,
                 v.bootfs_entry_count,
                 hex_encode(&v.sidecar.bootfs_root_blake3),
+                init_json(v.init.map(|init| init.sha256)),
             );
             Ok(())
         }

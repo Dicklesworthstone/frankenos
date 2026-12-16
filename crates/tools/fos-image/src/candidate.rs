@@ -5,7 +5,10 @@
 use fos_kernel_crypto::ed25519;
 use fos_kernel_crypto::sha256::{Sha256, ct_eq, sha256};
 
-use crate::bootfs::{decode_bootfs, default_bootfs_entries, encode_bootfs, metadata_root};
+use crate::bootfs::{
+    BootfsEntry, INIT_PATH, InitArtifact, MAX_INIT_BYTES, decode_bootfs, default_bootfs_entries,
+    encode_bootfs, init_manifest, metadata_root,
+};
 use crate::ed25519_sign::{G0_FIXTURE_TEST_PUBLIC_KEY, public_key_from_seed, sign};
 use crate::gpt::{
     DEFAULT_IMAGE_SECTORS, LayoutError, SECTOR_SIZE, ValidatedGpt, default_partition_specs,
@@ -67,6 +70,7 @@ impl Arch {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageBuildSpec {
     pub arch: Arch,
+    pub init_elf: Option<Vec<u8>>,
     pub version: String,
     pub build_id: String,
     pub slot_generation: u64,
@@ -124,6 +128,7 @@ pub struct VerifiedCandidate {
     pub constellation_lock_sha256: [u8; 32],
     pub signer_public_key: [u8; 32],
     pub bootfs_entry_count: usize,
+    pub init: Option<InitArtifact>,
     pub sidecar: DetachedSidecar,
 }
 
@@ -165,6 +170,7 @@ pub enum VerifyError {
     BadSidecar(String),
     BadPayloadStructure(String),
     BadBootfs(String),
+    InitMismatch,
     BootfsDigestMismatch,
     SidecarFieldMismatch(&'static str),
     WitnessGenesisInvalid(&'static str),
@@ -196,7 +202,7 @@ impl std::fmt::Display for VerifyError {
                 expected.as_str(),
                 observed.as_str()
             ),
-            Self::ElfInvalid(msg) => write!(f, "invalid ELF64 kernel payload: {msg}"),
+            Self::ElfInvalid(msg) => write!(f, "invalid ELF64 payload: {msg}"),
             Self::ElfArchMismatch {
                 expected,
                 observed_machine,
@@ -222,6 +228,9 @@ impl std::fmt::Display for VerifyError {
             Self::BadSidecar(msg) => write!(f, "invalid detached sidecar: {msg}"),
             Self::BadPayloadStructure(msg) => write!(f, "invalid slot payload structure: {msg}"),
             Self::BadBootfs(msg) => write!(f, "invalid bootfs archive: {msg}"),
+            Self::InitMismatch => {
+                write!(f, "sealed /sbin/init does not match the expected artifact")
+            }
             Self::BootfsDigestMismatch => write!(f, "bootfs SHA-256 mismatch"),
             Self::SidecarFieldMismatch(field) => {
                 write!(f, "detached sidecar field mismatch: {field}")
@@ -285,10 +294,23 @@ pub fn build_minimal_elf64(arch: Arch, version: &str) -> Vec<u8> {
     elf
 }
 
+#[derive(Clone, Copy)]
+enum ElfRole {
+    Kernel,
+    Init,
+}
+
 /// Strictly validate an ELF64 kernel payload and verify its `e_machine` matches `expected`.
 pub fn validate_elf64_for_arch(bytes: &[u8], expected: Arch) -> Result<(), VerifyError> {
+    validate_static_pie(bytes, expected, ElfRole::Kernel)
+}
+
+fn validate_static_pie(bytes: &[u8], expected: Arch, role: ElfRole) -> Result<(), VerifyError> {
     // Keep the offline verifier inside the 512 MiB Frame bootstrap window.
     const WINDOW: u64 = 512 << 20;
+    if matches!(role, ElfRole::Init) && bytes.len() > MAX_INIT_BYTES {
+        return Err(VerifyError::ElfInvalid("init exceeds slot capacity".into()));
+    }
     if bytes.len() < 64 || bytes.len() as u64 > WINDOW {
         return Err(VerifyError::ElfInvalid("invalid ELF64 file length".into()));
     }
@@ -324,7 +346,15 @@ pub fn validate_elf64_for_arch(bytes: &[u8], expected: Arch) -> Result<(), Verif
     .map_err(|_| VerifyError::ElfInvalid("phoff overflow".into()))?;
     let phentsize = u16::from_le_bytes([bytes[54], bytes[55]]) as usize;
     let phnum = u16::from_le_bytes([bytes[56], bytes[57]]) as usize;
-    if phentsize != 56 || !(1..=64).contains(&phnum) || phoff < 64 || !phoff.is_multiple_of(8) {
+    let max_phdrs = match role {
+        ElfRole::Kernel => 64,
+        ElfRole::Init => 32,
+    };
+    if phentsize != 56
+        || !(1..=max_phdrs).contains(&phnum)
+        || phoff < 64
+        || !phoff.is_multiple_of(8)
+    {
         return Err(VerifyError::ElfInvalid("invalid ELF program table".into()));
     }
     let ph_span = phentsize
@@ -394,7 +424,10 @@ pub fn validate_elf64_for_arch(bytes: &[u8], expected: Arch) -> Result<(), Verif
                 ));
             }
         }
-        if (span == 0 && (p_vaddr != 0 || (has_phdr && (p_offset != 0 || p_filesz < ph_end))))
+        // Nucleus publishes AT_PHDR on the initial user stack. Require
+        // the actual table in the first mapping even without PT_PHDR.
+        let needs_headers = has_phdr || matches!(role, ElfRole::Init);
+        if (span == 0 && (p_vaddr != 0 || (needs_headers && (p_offset != 0 || p_filesz < ph_end))))
             || !(4096..=WINDOW).contains(&align)
             || !align.is_power_of_two()
             || p_vaddr % align != p_offset as u64 % align
@@ -440,6 +473,28 @@ pub fn validate_elf64_for_arch(bytes: &[u8], expected: Arch) -> Result<(), Verif
         ));
     }
     Ok(())
+}
+
+fn verify_init(entries: &[BootfsEntry], arch: Arch) -> Result<Option<InitArtifact>, VerifyError> {
+    let init = match entries.iter().find(|entry| entry.path == INIT_PATH) {
+        Some(entry) => {
+            if entry.mode != 0o555 {
+                return Err(VerifyError::InitMismatch);
+            }
+            validate_static_pie(&entry.bytes, arch, ElfRole::Init)?;
+            Some(
+                InitArtifact::from_bytes(&entry.bytes)
+                    .map_err(|e| VerifyError::BadBootfs(e.to_string()))?,
+            )
+        }
+        None => None,
+    };
+    // decode_bootfs has already rejected duplicate paths. Compare the
+    // entire descriptor, including the no-executable case and file mode.
+    if !entries.contains(&init_manifest(arch.as_str(), init)) {
+        return Err(VerifyError::InitMismatch);
+    }
+    Ok(init)
 }
 
 impl DetachedSidecar {
@@ -625,12 +680,17 @@ pub fn build_guest_image(spec: &ImageBuildSpec) -> Result<BuiltImage, VerifyErro
     // 2. Build deterministic ELF64 kernel payload + sorted timestamp-free bootfs archive.
     let kernel_elf = build_minimal_elf64(spec.arch, &spec.version);
     let kernel_sha256 = sha256(&kernel_elf);
+    if let Some(init) = &spec.init_elf {
+        validate_static_pie(init, spec.arch, ElfRole::Init)?;
+    }
     let bootfs_entries = default_bootfs_entries(
         spec.arch.as_str(),
         &spec.version,
         &spec.constellation_lock_sha256,
         &pub_key,
-    );
+        spec.init_elf.as_deref(),
+    )
+    .map_err(|e| VerifyError::BuildError(e.to_string()))?;
     let bootfs_bytes = encode_bootfs(&bootfs_entries)
         .map_err(|e| VerifyError::BuildError(e.to_string()))?;
     let bootfs_sha256 = sha256(&bootfs_bytes);
@@ -1070,6 +1130,7 @@ fn verify_slot_in_gpt(
     if !ct_eq(&root, &sidecar.bootfs_root_blake3) {
         return Err(VerifyError::SidecarFieldMismatch("bootfs_root_blake3"));
     }
+    let init = verify_init(&bootfs_entries, expected_arch)?;
 
     // 12. Verify Witness genesis record binds exact payload, lock, trust root & layout.
     let witness_part = gpt
@@ -1101,6 +1162,7 @@ fn verify_slot_in_gpt(
         constellation_lock_sha256,
         signer_public_key: pub_key,
         bootfs_entry_count: bootfs_entries.len(),
+        init,
         sidecar,
     })
 }

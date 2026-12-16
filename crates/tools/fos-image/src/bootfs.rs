@@ -4,6 +4,7 @@
 //! inputs always produce byte-for-byte identical archives.
 
 use fos_kernel_crypto::blake3;
+use fos_kernel_crypto::sha256::sha256;
 
 pub const BOOTFS_MAGIC: [u8; 8] = *b"FOSBFS01";
 pub const BOOTFS_VERSION: u32 = 1;
@@ -11,6 +12,10 @@ const HEADER: usize = 64;
 const RECORD: usize = 60;
 const PAGE: usize = 4096;
 const HASH: usize = 32;
+pub const INIT_PATH: &str = "sbin/init";
+// The default archive occupies ten pages. The gap before the sidecar
+// holds fifteen, including the length fields and validation kernel.
+pub const MAX_INIT_BYTES: usize = 4 * PAGE;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BootfsEntry {
@@ -88,6 +93,51 @@ fn file_hash(hashes: &[u8]) -> [u8; HASH] {
     match hashes.try_into() {
         Ok(single) => single,
         Err(_) => blake3::hash(hashes),
+    }
+}
+
+/// Bind both the exact input bytes and the padded STO.02 object. The latter
+/// alone cannot distinguish files differing only in trailing zeroes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InitArtifact {
+    pub byte_len: usize,
+    pub sha256: [u8; HASH],
+    pub artifact_digest: [u8; HASH],
+}
+
+impl InitArtifact {
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, BootfsError> {
+        if bytes.len() > MAX_INIT_BYTES {
+            return Err(BootfsError::TooLarge);
+        }
+        let mut hashes = Vec::with_capacity(bytes.len().div_ceil(PAGE) * HASH);
+        for chunk in bytes.chunks(PAGE) {
+            let mut page = [0; PAGE];
+            page[..chunk.len()].copy_from_slice(chunk);
+            hashes.extend_from_slice(&blake3::hash(&page));
+        }
+        Ok(Self {
+            byte_len: bytes.len(),
+            sha256: sha256(bytes),
+            artifact_digest: file_hash(&hashes),
+        })
+    }
+}
+
+pub(crate) fn init_manifest(arch: &str, init: Option<InitArtifact>) -> BootfsEntry {
+    let mut text = format!("service = \"init\"\narch = \"{arch}\"\nsealed = true\n");
+    if let Some(init) = init {
+        text.push_str(&format!(
+            "path = \"/{INIT_PATH}\"\nsize = {}\nsha256 = \"{}\"\nartifact_digest = \"{}\"\n",
+            init.byte_len,
+            hex_encode(&init.sha256),
+            hex_encode(&init.artifact_digest),
+        ));
+    }
+    BootfsEntry {
+        path: "boot/manifests/init.toml".into(),
+        mode: 0o444,
+        bytes: text.into_bytes(),
     }
 }
 
@@ -314,7 +364,8 @@ pub fn default_bootfs_entries(
     version: &str,
     constellation_lock_sha256: &[u8; 32],
     trust_root_pubkey: &[u8; 32],
-) -> Vec<BootfsEntry> {
+    init_elf: Option<&[u8]>,
+) -> Result<Vec<BootfsEntry>, BootfsError> {
     let lock_hex = hex_encode(constellation_lock_sha256);
     let pk_hex = hex_encode(trust_root_pubkey);
     let os_release = format!(
@@ -337,7 +388,16 @@ pub fn default_bootfs_entries(
             bytes: format!("role=channel-release-ed25519\npubkey={pk_hex}\n").into_bytes(),
         },
     ];
-    for svc in ["init", "devd", "blockd", "witnessd", "secretd", "ffsd"] {
+    let init = init_elf.map(InitArtifact::from_bytes).transpose()?;
+    entries.push(init_manifest(arch_name, init));
+    if let Some(bytes) = init_elf {
+        entries.push(BootfsEntry {
+            path: INIT_PATH.into(),
+            mode: 0o555,
+            bytes: bytes.to_vec(),
+        });
+    }
+    for svc in ["devd", "blockd", "witnessd", "secretd", "ffsd"] {
         entries.push(BootfsEntry {
             path: format!("boot/manifests/{svc}.toml"),
             mode: 0o444,
@@ -345,5 +405,5 @@ pub fn default_bootfs_entries(
                 .into_bytes(),
         });
     }
-    entries
+    Ok(entries)
 }

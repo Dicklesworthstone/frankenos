@@ -467,6 +467,7 @@ pub enum UpdateError {
     ChannelManifestDigestMismatch,
     InvalidManifestSignature,
     PayloadDigestMismatch,
+    SlotSelectionMismatch,
     RollbackBelowFloor { candidate: u64, floor: u64 },
     IncompatibleFormatTable,
     StagingInterrupted { written_chunks: usize, total_chunks: usize },
@@ -563,9 +564,8 @@ impl UpdateEngine {
             initial_floor,
         );
         let mut cold_partition = vec![0u8; 16384];
-        let initial_seg = cold.write_to_partition(&mut cold_partition, &cold_key)?;
-        let initial_off = if initial_seg == 0 { 0 } else { 8192 };
-        let initial_digest = sha256(&cold_partition[initial_off..initial_off + 512]);
+        let initial_digest = cold.sector_digest(&cold_key);
+        cold.write_to_partition(&mut cold_partition, &cold_key)?;
         let verified = ColdUpdateJournal::recover_selected_from_partition(
             &cold_partition,
             &cold_key,
@@ -655,15 +655,19 @@ impl UpdateEngine {
     }
 
     fn publish_cold(&mut self, j: &ColdUpdateJournal) -> Result<(), UpdateError> {
-        if j.generation != self.cold_selector_generation.saturating_add(1) {
+        let next = self
+            .cold_selector_generation
+            .checked_add(1)
+            .ok_or(JournalError::GenerationExhausted)?;
+        if j.generation != next {
             return Err(UpdateError::Journal(JournalError::CorruptSegment(format!(
                 "non-consecutive cold publication generation {} after {}",
                 j.generation, self.cold_selector_generation
             ))));
         }
-        let seg = j.write_to_partition(&mut self.cold_partition, &self.cold_key)?;
-        let off = if seg == 0 { 0 } else { 8192 };
-        let digest = sha256(&self.cold_partition[off..off + 512]);
+        // Compare the readback to the intended record before publication.
+        let digest = j.sector_digest(&self.cold_key);
+        j.write_to_partition(&mut self.cold_partition, &self.cold_key)?;
         let rec = ColdUpdateJournal::recover_selected_from_partition(
             &self.cold_partition,
             &self.cold_key,
@@ -775,9 +779,7 @@ impl UpdateEngine {
                 floor: effective_floor,
             });
         }
-        let committed = self
-            .slot(cold.committed_slot)
-            .ok_or(UpdateError::NoRecoverableCommittedSlot)?;
+        let committed = self.verify_slot_bootable(cold.committed_slot, &cold)?;
         if !manifest.formats.can_read_written_by(&committed.manifest.formats) {
             return Err(UpdateError::IncompatibleFormatTable);
         }
@@ -843,7 +845,7 @@ impl UpdateEngine {
         let mut cold = self.recover_cold()?;
         let target_slot = cold.committed_slot.other();
         let staged = self.slot(target_slot).ok_or(UpdateError::NotStaged)?;
-        if staged.status != SlotStatus::Staged {
+        if staged.slot != target_slot || staged.status != SlotStatus::Staged {
             return Err(UpdateError::NotStaged);
         }
         if !staged.manifest.verify_signature(&self.root_pubkey) {
@@ -854,9 +856,7 @@ impl UpdateEngine {
         {
             return Err(UpdateError::PayloadDigestMismatch);
         }
-        let committed = self
-            .slot(cold.committed_slot)
-            .ok_or(UpdateError::NoRecoverableCommittedSlot)?;
+        let committed = self.verify_slot_bootable(cold.committed_slot, &cold)?;
         // During trial, writes must remain readable by the prior committed image.
         if !committed
             .manifest
@@ -941,11 +941,13 @@ impl UpdateEngine {
                 && self.active_boot_id == Some(warm.boot_id)
                 && !self.credited_boot_ids.contains(&warm.boot_id)
             {
+                self.verify_slot_bootable(cold.candidate_slot, &cold)?;
                 let committed =
                     cold.credit_healthy_boot(warm.trial_id, warm.booted_digest, false)?;
-                cold.generation = base_gen.saturating_add(1);
                 if committed {
-                    self.verify_slot_bootable(cold.committed_slot, cold.anti_rollback_floor)?;
+                    if self.pending_security_floor_auth.is_some() {
+                        cold.next_generation()?;
+                    }
                     self.publish_cold(&cold)?;
                     self.pending_warm_health = None;
                     self.credited_boot_ids.insert(warm.boot_id);
@@ -958,15 +960,16 @@ impl UpdateEngine {
                     });
                 }
                 credited_boot_to_record = Some(warm.boot_id);
-                // Still needs more healthy boots; combine this credit with the next
-                // debit below in ONE cold publication (+1 generation, endurance <= 5 writes)!
+                // The credit has not been published. Fold it into the next
+                // debit, which advances the generation once for both changes.
+                cold.generation = base_gen;
             }
         }
 
-        let outcome = cold.debit_attempt_before_launch();
+        let outcome = cold.debit_attempt_before_launch()?;
         match outcome {
             DebitOutcome::BootCommitted { slot } => {
-                self.verify_slot_bootable(slot, cold.anti_rollback_floor)?;
+                self.verify_slot_bootable(slot, &cold)?;
                 if consume_pending_warm {
                     self.pending_warm_health = None;
                 }
@@ -979,8 +982,7 @@ impl UpdateEngine {
                 trial_id,
                 remaining_attempts,
             } => {
-                cold.generation = base_gen.saturating_add(1);
-                self.verify_slot_bootable(slot, cold.anti_rollback_floor)?;
+                self.verify_slot_bootable(slot, &cold)?;
                 // Persist debit BEFORE launching trial image!
                 self.publish_cold(&cold)?;
                 if consume_pending_warm {
@@ -1013,8 +1015,7 @@ impl UpdateEngine {
                 slot,
                 excluded_trial_id,
             } => {
-                cold.generation = base_gen.saturating_add(1);
-                self.verify_slot_bootable(slot, cold.anti_rollback_floor)?;
+                self.verify_slot_bootable(slot, &cold)?;
                 self.publish_cold(&cold)?;
                 if consume_pending_warm {
                     self.pending_warm_health = None;
@@ -1049,7 +1050,11 @@ impl UpdateEngine {
         }
     }
 
-    fn verify_slot_bootable(&self, slot: SlotId, cold_floor: u64) -> Result<(), UpdateError> {
+    fn verify_slot_bootable(
+        &self,
+        slot: SlotId,
+        cold: &ColdUpdateJournal,
+    ) -> Result<&SlotRecord, UpdateError> {
         let rec = self
             .slot(slot)
             .ok_or(UpdateError::NoRecoverableCommittedSlot)?;
@@ -1061,14 +1066,29 @@ impl UpdateEngine {
         {
             return Err(UpdateError::PayloadDigestMismatch);
         }
-        let effective_floor = cold_floor.max(self.nv_floor.read());
+        // A signed payload can still belong to a different publication.
+        // Match the selected record before consuming an attempt or credit.
+        let selected = if slot == cold.committed_slot {
+            rec.status == SlotStatus::Committed
+                && rec.manifest.payload_digest == cold.committed_digest
+        } else {
+            cold.state == JournalState::Trial
+                && slot == cold.candidate_slot
+                && rec.status == SlotStatus::Trial
+                && rec.manifest.payload_digest == cold.candidate_digest
+                && rec.manifest.rollback_counter == cold.candidate_rollback
+        };
+        if rec.slot != slot || !selected {
+            return Err(UpdateError::SlotSelectionMismatch);
+        }
+        let effective_floor = cold.anti_rollback_floor.max(self.nv_floor.read());
         if rec.manifest.rollback_counter < effective_floor {
             return Err(UpdateError::RollbackBelowFloor {
                 candidate: rec.manifest.rollback_counter,
                 floor: effective_floor,
             });
         }
-        Ok(())
+        Ok(rec)
     }
 
     fn alloc_boot_id(&mut self) -> u64 {
@@ -1154,6 +1174,7 @@ impl UpdateEngine {
             });
         }
 
+        self.verify_slot_bootable(cold.candidate_slot, &cold)?;
         let next_credits = cold.healthy_credits.saturating_add(1);
         let reaches_threshold = next_credits >= cold.required_healthy_boots;
 
@@ -1169,7 +1190,9 @@ impl UpdateEngine {
 
         let committed = cold.credit_healthy_boot(decl.trial_id, decl.booted_digest, false)?;
         if committed {
-            self.verify_slot_bootable(cold.committed_slot, cold.anti_rollback_floor)?;
+            if self.pending_security_floor_auth.is_some() {
+                cold.next_generation()?;
+            }
             self.publish_cold(&cold)?;
             self.pending_warm_health = None;
             self.credited_boot_ids.insert(decl.boot_id);
@@ -1235,15 +1258,14 @@ impl UpdateEngine {
         if auth.old_floor != actual || auth.release_digest != cold.committed_digest {
             return Err(UpdateError::InvalidFloorAuthorization);
         }
-        let committed = self
-            .slot(cold.committed_slot)
-            .ok_or(UpdateError::NoRecoverableCommittedSlot)?;
+        let committed = self.verify_slot_bootable(cold.committed_slot, &cold)?;
         if committed.manifest.rollback_counter < auth.target_floor {
             return Err(UpdateError::RollbackBelowFloor {
                 candidate: committed.manifest.rollback_counter,
                 floor: auth.target_floor,
             });
         }
+        cold.next_generation()?;
         self.consumed_floor_auths.insert(auth.auth_id);
         self.floor_pending = Some(FloorPendingFence {
             auth_id: auth.auth_id,
@@ -1279,19 +1301,34 @@ impl UpdateEngine {
                 target: fence.target_floor,
             });
         }
+        // Check the selected bytes before every irreversible increment, even
+        // when resuming a lost reply. Cold still carries the old floor.
+        let mut cold = ColdUpdateJournal::recover_selected_from_partition(
+            &self.cold_partition,
+            &self.cold_key,
+            self.cold_selector_generation,
+            self.cold_selector_digest,
+            fence.old_floor,
+        )?
+        .journal;
+        if cold.state != JournalState::Idle
+            || cold.committed_slot != fence.committed_slot
+            || cold.committed_digest != fence.committed_digest
+            || cold.anti_rollback_floor != fence.old_floor
+        {
+            return Err(UpdateError::SlotSelectionMismatch);
+        }
+        let committed = self.verify_slot_bootable(cold.committed_slot, &cold)?;
+        if committed.manifest.rollback_counter < fence.target_floor {
+            return Err(UpdateError::RollbackBelowFloor {
+                candidate: committed.manifest.rollback_counter,
+                floor: fence.target_floor,
+            });
+        }
+        let next = cold.next_generation()?;
         if observed == fence.target_floor {
-            // While FloorPending is still finalizing, the cold journal still holds
-            // `fence.old_floor` until this publication raises it to `fence.target_floor`.
-            let rec = ColdUpdateJournal::recover_selected_from_partition(
-                &self.cold_partition,
-                &self.cold_key,
-                self.cold_selector_generation,
-                self.cold_selector_digest,
-                fence.old_floor,
-            )?;
-            let mut cold = rec.journal;
             cold.anti_rollback_floor = fence.target_floor;
-            cold.generation = cold.generation.saturating_add(1);
+            cold.generation = next;
             self.publish_cold(&cold)?;
             // Retire any alternate slot below the new floor.
             let alt = fence.committed_slot.other();
@@ -1427,23 +1464,14 @@ impl UpdateEngine {
             .floor_pending
             .as_ref()
             .map_or(min_floor, |f| f.old_floor.min(min_floor));
-        if ColdUpdateJournal::recover_selected_from_partition(
+        if let Ok(rec) = ColdUpdateJournal::recover_selected_from_partition(
             &self.cold_partition,
             &self.cold_key,
             self.cold_selector_generation,
             self.cold_selector_digest,
             check_floor,
-        )
-        .is_ok()
-        {
-            // Journal already healthy; return its committed slot.
-            let rec = ColdUpdateJournal::recover_selected_from_partition(
-                &self.cold_partition,
-                &self.cold_key,
-                self.cold_selector_generation,
-                self.cold_selector_digest,
-                check_floor,
-            )?;
+        ) {
+            self.verify_slot_bootable(rec.journal.committed_slot, &rec.journal)?;
             return Ok(rec.journal.committed_slot);
         }
 
@@ -1452,9 +1480,9 @@ impl UpdateEngine {
             .as_ref()
             .map_or(min_floor, |f| min_floor.max(f.target_floor));
         let mut eligible: Vec<(SlotId, [u8; 32], u64)> = Vec::new();
-        for slot_opt in [&self.slot_a, &self.slot_b] {
-            let Some(rec) = slot_opt else { continue };
-            if rec.status != SlotStatus::Committed {
+        for id in [SlotId::SlotA, SlotId::SlotB] {
+            let Some(rec) = self.slot(id) else { continue };
+            if rec.slot != id || rec.status != SlotStatus::Committed {
                 continue;
             }
             if let Some(ref fence) = self.floor_pending
@@ -1493,20 +1521,23 @@ impl UpdateEngine {
             .max_by_key(|(_, _, rb)| *rb)
             .ok_or(UpdateError::NoRecoverableCommittedSlot)?;
 
-        // Discard any pending trial config and rebuild cold journal cleanly,
-        // advancing the external cold selector and preserving any pending floor fence.
-        self.trial_early_config = None;
-        self.pending_warm_health = None;
-        if let Some(other) = self.slot_mut(chosen_slot.other()).as_mut() {
-            other.trial_settings.clear();
-        }
         let rebuilt_floor = self
             .floor_pending
             .as_ref()
             .map_or(min_floor, |f| f.old_floor.min(min_floor));
         let mut rebuilt = ColdUpdateJournal::new_idle(chosen_slot, chosen_digest, rebuilt_floor);
-        rebuilt.generation = self.cold_selector_generation.saturating_add(1);
+        rebuilt.generation = self
+            .cold_selector_generation
+            .checked_add(1)
+            .ok_or(JournalError::GenerationExhausted)?;
         self.publish_cold(&rebuilt)?;
+        // Only discard the trial configuration after successful publication.
+        self.trial_early_config = None;
+        self.pending_warm_health = None;
+        self.pending_security_floor_auth = None;
+        if let Some(other) = self.slot_mut(chosen_slot.other()).as_mut() {
+            other.trial_settings.clear();
+        }
         Ok(chosen_slot)
     }
 }

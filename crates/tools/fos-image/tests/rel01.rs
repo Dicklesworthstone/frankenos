@@ -69,6 +69,7 @@ fn sample_spec(arch: Arch, disk_tag: u8) -> ImageBuildSpec {
     disk_guid[14] = arch as u8;
     ImageBuildSpec {
         arch,
+        init_elf: None,
         version: "0.1.0-g1".to_string(),
         build_id: format!("rel01-{}-g1", arch.as_str()),
         slot_generation: 1,
@@ -275,8 +276,293 @@ fn sign_test_sidecar(slot: &mut [u8], verified: &VerifiedCandidate) {
     slot[ENVELOPE_BODY_BYTES..ENVELOPE_TOTAL_BYTES].copy_from_slice(&signature);
 }
 
+// Recompute every outer commitment checked before the init descriptor.
+// A rejection for a bad signature or stale archive digest would miss the case.
+fn sign_changed_archive(image: &mut [u8], verified: &VerifiedCandidate, files: &[BootfsEntry]) {
+    use fos_kernel_crypto::blake3;
+    use fos_kernel_crypto::sha256::Sha256;
+
+    let gpt = validate_gpt_image(image).unwrap();
+    let slot = &mut image[gpt.partition("SLOT-A").unwrap().byte_offset()..];
+    let archive = encode_bootfs(files).unwrap();
+    let meta = u64::from_le_bytes(archive[32..40].try_into().unwrap()) as usize;
+    let mut side = verified.sidecar.clone();
+    side.bootfs_root_blake3 = blake3::hash(&archive[..meta]);
+    side.bootfs_sha256 = sha256(&archive);
+    let mut dag = Sha256::new();
+    dag.update(b"FOS-BUILD-WITNESS-DAG-V1\0");
+    dag.update(&side.kernel_sha256);
+    dag.update(&side.bootfs_sha256);
+    dag.update(&side.constellation_lock_sha256);
+    dag.update(&side.format_table_sha256);
+    side.build_witness_dag_root = dag.finalize();
+    let start = verified.payload_offset as usize;
+    let end = start + verified.payload_len as usize;
+    let kernel_len = u32::from_le_bytes(slot[start..start + 4].try_into().unwrap()) as usize;
+    slot[start + kernel_len + 8..end].copy_from_slice(&archive);
+    let payload_sha256 = sha256(&slot[start..end]);
+    slot[104..136].copy_from_slice(&payload_sha256);
+    slot[168..200].copy_from_slice(&side.bootfs_sha256);
+    let off = verified.sidecar_offset as usize;
+    slot[off..off + verified.sidecar_len as usize].copy_from_slice(&side.encode().unwrap());
+    sign_test_sidecar(slot, verified);
+}
+
+// Exercise the Nucleus loader with the actual signed archive from SLOT-A.
+// No host or guest transfers control to these inert fixture bytes.
+fn check_sealed_init(arch: Arch) {
+    use fos_image::bootfs::MAX_INIT_BYTES;
+    use fos_image::installer::compare_independent_builds;
+    use fos_nucleus_region::elf_loader::{
+        DEFAULT_PIE_LOAD_BIAS, ET_DYN, PF_R, PF_X, TargetIsa, build_minimal_elf64_image,
+    };
+    use fos_nucleus_region::init_supervisor::{
+        KernelServiceError, KernelServiceLaunchSpec, KernelServiceSupervisor, RestartPolicy,
+        ServiceManifest,
+    };
+    use fos_nucleus_region::process::ProcessManager;
+    use fos_nucleus_region::{Budget, ROOT_REGION, RegionRuntime};
+
+    let (isa, other) = match arch {
+        Arch::X86_64 => (TargetIsa::X86_64, Arch::Aarch64),
+        Arch::Aarch64 => (TargetIsa::Aarch64, Arch::X86_64),
+    };
+    let mut alloc = AllocBudget::unlimited();
+    let elf = build_minimal_elf64_image(
+        isa,
+        ET_DYN,
+        0,
+        0x1000,
+        &[0x5a; 64],
+        PF_R | PF_X,
+        false,
+        false,
+        None,
+        &mut alloc,
+    )
+    .unwrap();
+    let bytes = elf.as_slice();
+    let mut spec = sample_spec(arch, 0x11);
+    spec.init_elf = Some(bytes.to_vec());
+    let mut invalid = spec.clone();
+    invalid.arch = other;
+    assert!(matches!(
+        build_guest_image(&invalid),
+        Err(VerifyError::ElfArchMismatch { .. })
+    ));
+    invalid.arch = arch;
+    // ET_EXEC, writable code, and a program table beyond Nucleus's limit.
+    for (off, byte) in [(16, 2), (68, 7), (56, 33)] {
+        let mut malformed = bytes.to_vec();
+        malformed[off] = byte;
+        invalid.init_elf = Some(malformed);
+        assert!(matches!(
+            build_guest_image(&invalid),
+            Err(VerifyError::ElfInvalid(_))
+        ));
+    }
+    let mut full = bytes.to_vec();
+    full.resize(MAX_INIT_BYTES, 0);
+    invalid.init_elf = Some(full.clone());
+    let largest = build_guest_image(&invalid).unwrap();
+    full.push(0);
+    invalid.init_elf = Some(full);
+    assert!(matches!(
+        build_guest_image(&invalid),
+        Err(VerifyError::ElfInvalid(_))
+    ));
+
+    let built = build_guest_image(&spec).unwrap();
+    assert_eq!(
+        build_guest_image(&spec).unwrap().image_bytes,
+        built.image_bytes
+    );
+    let verify = |image: &[u8]| {
+        verify_candidate_image(
+            image,
+            arch,
+            Some(built.layout_identity),
+            &[public_key_from_seed(&TEST_SEED)],
+            1,
+            &TEST_JOURNAL_KEY,
+        )
+    };
+    assert_eq!(
+        verify(&largest.image_bytes).unwrap().init.unwrap().byte_len,
+        MAX_INIT_BYTES
+    );
+    let verified = verify(&built.image_bytes).unwrap();
+    assert_eq!(verified.bootfs_entry_count, 10);
+    let init = verified.init.unwrap();
+    assert_eq!(init.byte_len, bytes.len());
+    assert_eq!(init.sha256, sha256(bytes));
+
+    // One extra zero preserves the padded page hashes but changes the
+    // unpadded digest. An exact-byte pin must distinguish these builds.
+    let mut padded = spec.clone();
+    padded.init_elf.as_mut().unwrap().push(0);
+    let second = build_guest_image(&padded).unwrap();
+    let extended = verify(&second.image_bytes).unwrap().init.unwrap();
+    assert_eq!(extended.artifact_digest, init.artifact_digest);
+    assert_ne!(extended.sha256, init.sha256);
+    let diff = compare_independent_builds(&built.image_bytes, &spec, &second.image_bytes, &padded);
+    assert_eq!(diff.attributed_input.as_deref(), Some("init_elf"));
+
+    let gpt = validate_gpt_image(&built.image_bytes).unwrap();
+    let start = gpt.partition("SLOT-A").unwrap().byte_offset() + verified.payload_offset as usize;
+    let payload = &built.image_bytes[start..start + verified.payload_len as usize];
+    let kernel_len = u32::from_le_bytes(payload[..4].try_into().unwrap()) as usize;
+    let archive = &payload[kernel_len + 8..];
+    let files = decode_bootfs(archive).unwrap();
+    for case in ["length", "mode", "path", "machine"] {
+        let mut changed = files.clone();
+        let file = changed.iter_mut().find(|f| f.path == "sbin/init").unwrap();
+        let expected = match case {
+            "length" => {
+                file.bytes.push(0);
+                VerifyError::InitMismatch
+            }
+            "mode" => {
+                file.mode = 0o444;
+                VerifyError::InitMismatch
+            }
+            "path" => {
+                file.path = "sbin/else".into();
+                VerifyError::InitMismatch
+            }
+            "machine" => {
+                file.bytes[18..20].copy_from_slice(&other.elf_machine().to_le_bytes());
+                VerifyError::ElfArchMismatch {
+                    expected: arch,
+                    observed_machine: other.elf_machine(),
+                }
+            }
+            _ => unreachable!(),
+        };
+        let mut image = built.image_bytes.clone();
+        sign_changed_archive(&mut image, &verified, &changed);
+        assert_eq!(verify(&image), Err(expected), "{arch:?} {case}");
+    }
+    let mut mounted = BootfsArchive::mount(
+        archive,
+        Some(verified.sidecar.bootfs_root_blake3),
+        &mut alloc,
+    )
+    .unwrap();
+    mounted.verify_wx_audit().unwrap();
+    let sealed = mounted.open_sealed("/sbin/init", &mut alloc).unwrap();
+    assert_eq!(sealed.mode, MODE_READ | MODE_EXEC);
+    assert_eq!(sealed.file_hash, init.artifact_digest);
+    assert_eq!(sealed.body_len, bytes.len() as u64);
+    assert_eq!(
+        &archive[sealed.body_offset as usize..][..bytes.len()],
+        bytes
+    );
+
+    let mut supervisor = KernelServiceSupervisor::new(0, 1337, None, 32, 16);
+    let manifest = ServiceManifest::new(
+        1,
+        b"init",
+        0,
+        &[],
+        &[],
+        RestartPolicy::Permanent,
+        3,
+        10_000,
+        25,
+        200,
+        true,
+        true,
+    )
+    .unwrap()
+    .with_artifact_digest(init.artifact_digest);
+    supervisor.register_manifest(manifest, &mut alloc).unwrap();
+    assert_eq!(
+        supervisor.validate_and_plan_boot_order(&mut alloc).unwrap(),
+        1
+    );
+    let root = Budget {
+        cpu: 128,
+        memory_guarantee: 64,
+        memory_limit: 64,
+        priority_ceiling: 7,
+        ..Budget::cost(100)
+    };
+    let mut regions = RegionRuntime::with_budget(root, true, 4096, &mut alloc).unwrap();
+    let mut processes = ProcessManager::try_new(ROOT_REGION, &mut alloc).unwrap();
+    let launch = KernelServiceLaunchSpec {
+        service_id: 1,
+        bootfs_path: "/sbin/init",
+        isa,
+        pie_load_bias: DEFAULT_PIE_LOAD_BIAS,
+        region_grant: Budget {
+            cpu: 16,
+            memory_guarantee: 4,
+            memory_limit: 4,
+            priority_ceiling: 4,
+            ..Budget::cost(10)
+        },
+        max_handle_slots: 4,
+        argv: &["/sbin/init"],
+        envp: &[],
+        stack_top: 0x0000_7FFF_F000_0000,
+        vdso_base: 0x0000_7FFF_E000_0000,
+        random_bytes: [0xa5; 16],
+        service_mailbox_initial: 0,
+    };
+    let mut damaged = archive.to_vec();
+    damaged[sealed.body_offset as usize + BOOTFS_PAGE_SIZE] ^= 1;
+    assert_eq!(
+        supervisor.launch_service(
+            &launch,
+            &mut mounted,
+            &damaged,
+            &mut regions,
+            &mut processes,
+            1,
+            &mut alloc,
+        ),
+        Err(KernelServiceError::Bootfs(MountError::PageHashMismatch))
+    );
+    assert_eq!(processes.process_count(), 0);
+    assert_eq!(supervisor.loader_ledger().live_staged_pages, 0);
+    supervisor
+        .verify_all_invariants(&regions, &processes)
+        .unwrap();
+    let instance = supervisor
+        .launch_service(
+            &launch,
+            &mut mounted,
+            archive,
+            &mut regions,
+            &mut processes,
+            2,
+            &mut alloc,
+        )
+        .unwrap();
+    assert_eq!(instance.elf_file_hash, init.artifact_digest);
+    assert_eq!(instance.entry_va, DEFAULT_PIE_LOAD_BIAS + 0x1000);
+    assert_ne!(instance.initial_sp, 0);
+    assert_eq!(instance.initial_sp % 16, 0);
+    assert_eq!(instance.staged_pages, 2);
+    assert_eq!(instance.granted_rights.bits(), 0);
+    assert_ne!(instance.kernel_region, ROOT_REGION);
+    assert_ne!(instance.handle_table, regions.table_id);
+    let retired = supervisor
+        .stop_service_clean(1, &mut regions, &mut processes, 3, &mut alloc)
+        .unwrap();
+    assert_eq!(retired.freed_staged_pages, 2);
+    assert_eq!(supervisor.loader_ledger().live_images, 0);
+    assert_eq!(supervisor.loader_ledger().live_staged_pages, 0);
+    supervisor
+        .verify_all_invariants(&regions, &processes)
+        .unwrap();
+}
+
 #[test]
 fn fos_p3h_generate_both_arches_and_reject_swapped_architecture_payloads() {
+    check_sealed_init(Arch::X86_64);
+    check_sealed_init(Arch::Aarch64);
     let pk = public_key_from_seed(&TEST_SEED);
     let x86 = build_guest_image(&sample_spec(Arch::X86_64, 0x10)).unwrap();
     let arm = build_guest_image(&sample_spec(Arch::Aarch64, 0x10)).unwrap();

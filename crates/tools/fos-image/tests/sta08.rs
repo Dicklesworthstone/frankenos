@@ -6,8 +6,9 @@ use fos_image::ed25519_sign::public_key_from_seed;
 use fos_image::installer::validate_disposable_target;
 use fos_image::journal::{JournalError, SlotId};
 use fos_image::update::{
-    BootResult, FloorTransitionAuth, FormatTable, SignedChannelIndex, SignedSlotManifest,
-    SlotStatus, UpdateEngine, UpdateError, WarmHealthDeclaration, run_sta08_case,
+    BootResult, ExecutionPhase, FloorTransitionAuth, FormatTable, SignedChannelIndex,
+    SignedSlotManifest, SlotStatus, UpdateEngine, UpdateError, WarmHealthDeclaration,
+    run_sta08_case,
 };
 use std::collections::BTreeMap;
 use std::env;
@@ -167,7 +168,7 @@ fn fos_hgl71_fos_sj7rg_thresholds_crash_cuts_and_floor_pending_reconciliation() 
     );
     let idx_c = SignedChannelIndex::create_signed("stable", &man_c, 1000, 2000, &root_seed);
     assert_eq!(
-        eng.stage_inactive_slot(&idx_c, man_c, &payload_c, 1500, 1, None),
+        eng.stage_inactive_slot(&idx_c, man_c.clone(), &payload_c, 1500, 1, None),
         Err(UpdateError::Journal(JournalError::TrialAlreadyActive(91)))
     );
 
@@ -199,6 +200,30 @@ fn fos_hgl71_fos_sj7rg_thresholds_crash_cuts_and_floor_pending_reconciliation() 
     eng.slot_b.as_mut().unwrap().payload[0] = saved_byte;
     assert!(eng.submit_health_declaration(decl, true, false).is_ok());
     assert!(eng.floor_pending.is_some());
+
+    // A different signed image with the same counter cannot satisfy the
+    // pending transition. No NV increment or selector change is permitted.
+    let mut replaced = eng.clone();
+    let slot = replaced.slot_b.as_mut().unwrap();
+    slot.manifest = man_c;
+    slot.payload = payload_c;
+    assert_eq!(
+        replaced.step_floor_pending(ExecutionPhase::PreSeparatorLoader, false),
+        Err(UpdateError::SlotSelectionMismatch)
+    );
+    assert_eq!(replaced.nv_floor.read(), eng.nv_floor.read());
+    assert_eq!(
+        replaced.nv_floor.physical_writes(),
+        eng.nv_floor.physical_writes()
+    );
+    assert_eq!(replaced.cold_selector(), eng.cold_selector());
+    assert_eq!(replaced.cold_partition, eng.cold_partition);
+    assert_eq!(replaced.floor_pending, eng.floor_pending);
+    assert_eq!(
+        eng.step_floor_pending(ExecutionPhase::PreSeparatorLoader, false),
+        Ok(true)
+    );
+    assert_eq!(eng.nv_floor.read(), 3);
 }
 
 #[test]
