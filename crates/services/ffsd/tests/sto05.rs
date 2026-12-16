@@ -286,7 +286,7 @@ fn fos_mhng_fos_3gdx_hosted_ext4_remount_and_python_e2e_harness() {
         .arg("-B")
         .arg(repo_root.join("scripts/test_sto05_e2e.py"))
         .arg("--bin")
-        .arg(bin)
+        .arg(&bin)
         .output()
         .expect("run scripts/test_sto05_e2e.py");
     assert!(

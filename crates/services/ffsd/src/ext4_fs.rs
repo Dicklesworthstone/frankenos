@@ -682,17 +682,32 @@ impl Ext4Volume {
         Ok(extents)
     }
 
-    fn free_extents(&mut self, extents: &[Extent]) {
+    fn set_extents_bitmap(&mut self, extents: &[Extent], used: bool) {
+        for ext in extents {
+            for off in 0..u32::from(ext.len) {
+                let b = ext.phys_start + off;
+                if b > FIRST_DATA_BLOCK_NUM && b < self.block_count {
+                    self.set_bitmap_bit(BLOCK_BITMAP_BLOCK, b, used);
+                }
+            }
+        }
+    }
+
+    fn zero_extents_blocks(&mut self, extents: &[Extent]) {
         for ext in extents {
             for off in 0..u32::from(ext.len) {
                 let b = ext.phys_start + off;
                 if b > FIRST_DATA_BLOCK_NUM && b < self.block_count {
                     self.blocks[b as usize].fill(0);
                     self.dirty_blocks.insert(b);
-                    self.set_bitmap_bit(BLOCK_BITMAP_BLOCK, b, false);
                 }
             }
         }
+    }
+
+    fn free_extents(&mut self, extents: &[Extent]) {
+        self.zero_extents_blocks(extents);
+        self.set_extents_bitmap(extents, false);
     }
 
     fn inode_location(&self, ino: u32) -> Result<(u32, usize), FfsdError> {
@@ -842,7 +857,7 @@ impl Ext4Volume {
         // Grow directory by 1 new 4 KiB block!
         let new_extents = self.alloc_blocks(1)?;
         let new_blk = new_extents[0].phys_start;
-        let next_logical = (dir_inode.size / (BLOCK_SIZE as u32)) as u32;
+        let next_logical = dir_inode.size / (BLOCK_SIZE as u32);
         if let Some(last) = dir_inode.extents.last_mut()
             && last.phys_start + u32::from(last.len) == new_blk
         {
@@ -1024,21 +1039,50 @@ impl Ext4Volume {
             }
             let mut inode = self.read_inode(existing.ino)?;
             let old_extents = std::mem::take(&mut inode.extents);
+            let old_blocks_count: usize = old_extents.iter().map(|e| usize::from(e.len)).sum();
             let new_extents = match self.alloc_blocks(blocks_needed) {
                 Ok(exts) => {
                     self.free_extents(&old_extents);
                     exts
                 }
                 Err(err) => {
-                    // Retry after freeing old blocks if space was tight, restoring old extents on failure!
-                    self.free_extents(&old_extents);
+                    // Check total capacity BEFORE temporarily releasing old bitmap bits
+                    // (without zeroing old data!) so ENOSPC or fragmentation failure leaves
+                    // the existing file bytes 100% intact!
+                    if blocks_needed > (self.count_free_blocks() as usize) + old_blocks_count {
+                        return Err(err);
+                    }
+                    // Save old blocks' bytes in case re-allocation overlaps them then fails.
+                    let mut saved_old: Vec<(u32, [u8; BLOCK_SIZE])> =
+                        Vec::with_capacity(old_blocks_count);
+                    for ext in &old_extents {
+                        for off in 0..u32::from(ext.len) {
+                            let b = ext.phys_start + off;
+                            saved_old.push((b, self.blocks[b as usize]));
+                        }
+                    }
+                    self.set_extents_bitmap(&old_extents, false);
                     match self.alloc_blocks(blocks_needed) {
-                        Ok(exts) => exts,
-                        Err(_) => {
-                            for ext in &old_extents {
-                                for off in 0..u32::from(ext.len) {
-                                    self.set_bitmap_bit(BLOCK_BITMAP_BLOCK, ext.phys_start + off, true);
+                        Ok(exts) => {
+                            // Zero any previously owned blocks NOT reused by `exts`.
+                            let reused: BTreeSet<u32> = exts
+                                .iter()
+                                .flat_map(|ext| {
+                                    (0..u32::from(ext.len)).map(move |off| ext.phys_start + off)
+                                })
+                                .collect();
+                            for (b, _) in saved_old {
+                                if !reused.contains(&b) {
+                                    self.blocks[b as usize].fill(0);
+                                    self.dirty_blocks.insert(b);
                                 }
+                            }
+                            exts
+                        }
+                        Err(_) => {
+                            for (b, bytes) in saved_old {
+                                self.blocks[b as usize] = bytes;
+                                self.set_bitmap_bit(BLOCK_BITMAP_BLOCK, b, true);
                             }
                             return Err(err);
                         }
@@ -1092,10 +1136,7 @@ impl Ext4Volume {
 
     /// Append bytes to an existing file (or create it if missing).
     pub fn append_file(&mut self, path: &str, suffix: &[u8]) -> Result<u32, FfsdError> {
-        let mut buf = match self.read_file(path) {
-            Ok(existing) => existing,
-            Err(_) => Vec::new(),
-        };
+        let mut buf = self.read_file(path).unwrap_or_default();
         buf.extend_from_slice(suffix);
         self.write_file(path, &buf)
     }
