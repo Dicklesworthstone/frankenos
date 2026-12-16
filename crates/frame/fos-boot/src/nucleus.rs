@@ -2,6 +2,7 @@
 //! Neither Frame nor Nucleus needs a dependency on the other one's internals.
 
 use crate::esp::{EspError, Fat16};
+use alloc::vec::Vec;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU64, Ordering};
 pub use fos_frame_aarch64::vectors::{UserImage, UserTrap};
@@ -14,7 +15,10 @@ use fos_frame_api::trap::{
     HANDLE_DUPLICATE_OFFSET, HANDLE_REPLACE_ID, HANDLE_REPLACE_OFFSET, MAILBOX_READ_MASK,
     THREAD_EXIT_ID, THREAD_EXIT_OFFSET, THREAD_YIELD_ID, THREAD_YIELD_OFFSET,
 };
-pub use fos_frame_api::trap::{UserEntry, UserStep, UserStop};
+pub use fos_frame_api::trap::{
+    LOADED_PAGES, LOADED_WINDOW, LoadedEntry, LoadedImage, LoadedPage, LoadedStep, LoadedStop,
+    LoadedWindow, PageAccess, UserEntry, UserStep, UserStop,
+};
 pub use fos_frame_mm::{BootPages, HEAP_BYTES as HEAP_SIZE, HEAP_PAGES};
 use fos_frame_pci::{Arp, Console, Device, Disk, Nic, SECTOR};
 use fos_frame_sync::{AllocBudget, NoopYield};
@@ -26,6 +30,8 @@ use fos_nucleus_region::block_ring::{
     GptPartitionSpec, IoPriority, SQE_FLAG_FUA, VOL_RIGHT_FLUSH, VOL_RIGHT_READ, VOL_RIGHT_WRITE,
 };
 use fos_nucleus_region::bootfs::{BOOTFS_PAGE_SIZE, BootfsArchive, SealedBootfsObject};
+pub use fos_nucleus_region::elf_loader::TargetIsa;
+use fos_nucleus_region::elf_loader::{self, LoaderResourceLedger, PF_W, PF_X};
 use fos_nucleus_region::gateway::{
     AbiErr, AbiOutcome, GatewayDispatcher, GatewayMapping, HandleOperation, NATIVE_ABI_VERSION,
     NATIVE_CALL_TABLE, Personality, ProcessSpace, TrapDisposition, TrapRequest, decode_handle,
@@ -1454,6 +1460,284 @@ fn verify_copy(
     Ok(())
 }
 
+/// The second process (`fos-jotdz`): one static ELF that is part of the
+/// loader image, never a boot-archive file. Nucleus validates it, composes
+/// its pages and System V stack for Frame's window, and runs it in its own
+/// funded process region until `thread_exit`.
+pub struct LoadedProgram<'a> {
+    pub enter: &'a mut LoadedEntry<'a>,
+    pub window: LoadedWindow,
+    pub elf: &'a [u8],
+    pub isa: TargetIsa,
+}
+
+/// `argv[0]` of the loaded program. It has no environment.
+pub const LOADED_NAME: &str = "init";
+/// The calls the loaded program is funded for: two yields and its exit.
+pub const LOADED_CALL_COUNT: u64 = 3;
+const LOADED_THREAD: u64 = 4;
+const LOADED_GRANT: Budget = Budget {
+    // One protected unit for teardown.
+    cpu: LOADED_CALL_COUNT + 1,
+    memory_guarantee: 0,
+    memory_limit: 0,
+    priority_ceiling: 4,
+    ..Budget::cost(0)
+};
+
+/// Validate `elf` for `isa` and compose the window pages Frame will copy and
+/// map: each segment's file pages, zero past its file bytes, and the System V
+/// stack (`argc` 1, `argv[0]` [`LOADED_NAME`], no environment, `AT_RANDOM`
+/// naming 16 zero bytes and `AT_SYSINFO_EHDR` zero: there is no vDSO). The
+/// load bias is the window's base, so the program maps identity.
+pub fn compose_loaded(
+    elf: &[u8],
+    isa: TargetIsa,
+    window: LoadedWindow,
+    budget: &mut AllocBudget,
+) -> Result<(LoadedImage, Vec<u8>), &'static str> {
+    const SPAN: &str = "reason=loaded_span";
+    const MEMORY: &str = "reason=loaded_memory";
+    let mut ledger = LoaderResourceLedger::default();
+    let staged = elf_loader::load_static_elf64(
+        elf,
+        isa,
+        PAGE as u64,
+        window.base,
+        false,
+        &mut ledger,
+        budget,
+    )
+    .map_err(|_| "reason=loaded_elf")?;
+    // One charge for the one allocation, as for every Nucleus collection.
+    budget.charge().map_err(|_| MEMORY)?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(LoadedWindow::BYTES)
+        .map_err(|_| MEMORY)?;
+    bytes.resize(LoadedWindow::BYTES, 0);
+    let mut put = |at: u64, src: &[u8]| -> Result<(), &'static str> {
+        let start = at
+            .checked_sub(window.base)
+            .and_then(|offset| usize::try_from(offset).ok())
+            .ok_or(SPAN)?;
+        for (i, &byte) in src.iter().enumerate() {
+            *bytes.get_mut(start + i).ok_or(SPAN)? = byte;
+        }
+        Ok(())
+    };
+    let image_end = window.base + (LOADED_PAGES * PAGE) as u64;
+    let mut pages = [None; LOADED_PAGES];
+    for segment in staged.segments.as_slice() {
+        if segment.va_start < window.base || segment.va_end > image_end {
+            return Err(SPAN);
+        }
+        // The whole file page maps, as with a file mapping, but the bytes
+        // past the segment's file size stay zero.
+        let lead = segment.file_offset % PAGE as u64;
+        let from = usize::try_from(segment.file_offset - lead).map_err(|_| SPAN)?;
+        let to = usize::try_from(segment.file_offset + segment.file_size).map_err(|_| SPAN)?;
+        put(segment.va_start, elf.get(from..to).ok_or(SPAN)?)?;
+        let access = if segment.flags & PF_W != 0 {
+            PageAccess::ReadWrite
+        } else if segment.flags & PF_X != 0 {
+            PageAccess::ReadExecute
+        } else {
+            PageAccess::Read
+        };
+        for base in (segment.va_start..segment.va_end).step_by(PAGE) {
+            let index = window.index(base).ok_or(SPAN)?;
+            *pages.get_mut(index).ok_or(SPAN)? = Some(LoadedPage { base, access });
+        }
+    }
+    let stack = image_end;
+    let initial = elf_loader::build_initial_stack(
+        &staged,
+        stack + PAGE as u64,
+        &[LOADED_NAME],
+        &[],
+        0,
+        [0; 16],
+        budget,
+    )
+    .map_err(|_| "reason=loaded_stack")?;
+    if initial.initial_sp < stack {
+        return Err("reason=loaded_stack");
+    }
+    for &at in initial.argv_ptrs.as_slice() {
+        put(at, LOADED_NAME.as_bytes())?;
+    }
+    for (i, word) in initial.words.as_slice().iter().enumerate() {
+        put(initial.initial_sp + 8 * i as u64, &word.to_le_bytes())?;
+    }
+    let image = LoadedImage {
+        pages,
+        stack,
+        gateway: window.gateway,
+        entry: staged.entry_va,
+        sp: initial.initial_sp,
+    };
+    elf_loader::release_staged_elf(staged, &mut ledger);
+    if ledger.live_images != 0 || ledger.live_staged_pages != 0 {
+        return Err("reason=loaded_ledger");
+    }
+    window
+        .accepts(&image, bytes.as_slice())
+        .map_err(|_| "reason=loaded_layout")?;
+    Ok((image, bytes))
+}
+
+/// What the loaded program did, for the accounting after its region closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LoadedRun {
+    calls: u64,
+}
+
+/// Run the composed program in its own process region, from its entry to
+/// `thread_exit`, then unmap it and close the region. Each call is charged
+/// before it takes effect; any other stop, or a nonzero exit status, retires
+/// the program and fails.
+#[inline(never)]
+fn run_loaded(
+    sched: &mut Scheduler<'_>,
+    program: LoadedProgram<'_>,
+    budget: &mut AllocBudget,
+) -> Result<LoadedRun, &'static str> {
+    const REGION: &str = "reason=loaded_region";
+    const SCHED: &str = "reason=loaded_schedule";
+    let LoadedProgram {
+        enter,
+        window,
+        elf,
+        isa,
+    } = program;
+    let (image, bytes) = compose_loaded(elf, isa, window, budget)?;
+    let (child, _) = sched
+        .process_access()
+        .map_err(|_| REGION)?
+        .carve_process(ROOT_REGION, LOADED_GRANT, 1, u64::from(u32::MAX), budget)
+        .map_err(|_| REGION)?;
+    sched
+        .spawn_thread(
+            ThreadSpec {
+                id: LOADED_THREAD,
+                home_region: child,
+                group: 1,
+                base_priority: 4,
+                budget_ceiling: LOADED_GRANT.priority_ceiling,
+                lane: LaneKind::Ready,
+                deadline_ns: None,
+                cancel_severity: 0,
+                initial_cpu: 0,
+                home_node: 0,
+                pinned: true,
+                budget: BudgetMode::Own {
+                    remaining_ns: LOADED_CALL_COUNT,
+                    exhaustion: ExhaustionPolicy::Fail,
+                },
+            },
+            budget,
+            &NoopYield,
+        )
+        .map_err(|_| SCHED)?;
+    let running = |sched: &Scheduler, action: &DispatchAction| {
+        matches!(
+            action,
+            DispatchAction::Switch {
+                to: LOADED_THREAD,
+                lane: LaneKind::Ready,
+                ..
+            }
+        ) && sched.thread(LOADED_THREAD).is_ok_and(|t| {
+            t.home_region == child && matches!(t.state, ThreadState::Running { cpu: 0, .. })
+        })
+    };
+    let dispatch = sched
+        .dispatch_cpu(0, budget, &NoopYield)
+        .map_err(|_| SCHED)?;
+    if !running(sched, &dispatch) {
+        return Err(SCHED);
+    }
+    let mut stop = enter(LoadedStep::Start(image, bytes.as_slice()))?;
+    drop(bytes);
+    let mut bound = None;
+    let mut calls = 0;
+    let outcome = loop {
+        let LoadedStop::Call {
+            root,
+            id,
+            instruction,
+            argument,
+        } = stop
+        else {
+            break Err("reason=loaded_refused");
+        };
+        if *bound.get_or_insert(root) != root || instruction != image.gateway + 16 * u64::from(id) {
+            break Err("reason=loaded_gateway");
+        }
+        if sched
+            .region_step(RegionOp::SpendCpu(child, 1), budget)
+            .is_err()
+        {
+            break Err("reason=loaded_accounting");
+        }
+        calls += 1;
+        match id {
+            THREAD_YIELD_ID => match sched.yield_current(0, LOADED_THREAD, budget, &NoopYield) {
+                Ok(next) if running(sched, &next) => {}
+                _ => break Err(SCHED),
+            },
+            THREAD_EXIT_ID => match sched.exit_current(0, budget, &NoopYield) {
+                Ok(LOADED_THREAD) if argument == 0 => break Ok(()),
+                Ok(LOADED_THREAD) => break Err("reason=loaded_status"),
+                _ => break Err(SCHED),
+            },
+            _ => break Err("reason=loaded_call"),
+        }
+        stop = enter(LoadedStep::AfterYield)?;
+    };
+    // Unmap and scrub before anything else, whatever the program did.
+    if enter(LoadedStep::Retire)? != LoadedStop::Retired {
+        return Err("reason=loaded_retire");
+    }
+    outcome?;
+    if sched.thread(LOADED_THREAD).map_err(|_| SCHED)?.state != ThreadState::Exited
+        || !matches!(
+            sched.dispatch_cpu(0, budget, &NoopYield),
+            Ok(DispatchAction::Idle {
+                next_deadline_ns: None,
+                ..
+            })
+        )
+    {
+        return Err(SCHED);
+    }
+    for op in [
+        RegionOp::Cancel(child),
+        RegionOp::Drain(child),
+        RegionOp::Finalize(child),
+        RegionOp::Close(child),
+    ] {
+        if sched.region_step(op, budget) != Ok(RegionReply::Done) {
+            return Err(REGION);
+        }
+    }
+    let root = sched.regions().map_err(|_| REGION)?;
+    let closed = root.core.account(child).map_err(|_| REGION)?;
+    let tombstone = closed.tombstone.ok_or(REGION)?;
+    if closed.phase != RegionPhase::Closed
+        || tombstone.parent != Some(ROOT_REGION)
+        || tombstone.outcome != RegionOutcome::Cancelled(CancelKind::User)
+        || tombstone.historical_grant != LOADED_GRANT
+        || tombstone.final_cpu_spent != calls + 1
+        || tombstone.leaked_obligations != 0
+        || root.objects.owned_entry_count(child) != 0
+    {
+        return Err(REGION);
+    }
+    Ok(LoadedRun { calls })
+}
+
 /// After thread_exit and an idle dispatch, the supervisor closes the scope.
 /// The explicit cancellation belongs to the scope, not the thread's exit code.
 fn retire_user(
@@ -1532,6 +1816,18 @@ pub fn run(
     fail_at: Option<usize>,
     user: Option<UserProgram<'_>>,
 ) -> Result<(), &'static str> {
+    run_programs(free_pages, resume, out, fail_at, user, None)
+}
+
+/// [`run`], then the loaded program once the fixed one has retired.
+pub fn run_programs(
+    free_pages: usize,
+    resume: &mut dyn FnMut(usize) -> Result<u64, &'static str>,
+    out: &mut dyn Write,
+    fail_at: Option<usize>,
+    user: Option<UserProgram<'_>>,
+    loaded: Option<LoadedProgram<'_>>,
+) -> Result<(), &'static str> {
     const REGION: &str = "reason=nucleus_region";
     const SCHED: &str = "reason=nucleus_schedule";
     const TIMER: &str = "reason=nucleus_timer";
@@ -1550,9 +1846,16 @@ pub fn run(
         mount_handoff(seal, images, &mut budget)?;
     }
     let has_user = user.is_some();
+    let has_loaded = loaded.is_some();
+    if has_loaded && !has_user {
+        return Err("reason=loaded_alone");
+    }
     let grant = Budget {
         // Fund the receiver before refunding the workers' entry.
-        cpu: CPU + 3 + if has_user { USER_GRANT.cpu } else { 0 },
+        cpu: CPU
+            + 3
+            + if has_user { USER_GRANT.cpu } else { 0 }
+            + if has_loaded { LOADED_GRANT.cpu } else { 0 },
         memory_guarantee: free_pages as u64,
         memory_limit: free_pages as u64,
         priority_ceiling: 7,
@@ -1740,6 +2043,7 @@ pub fn run(
         return Err(SCHED);
     }
     let workers = sched.threads_slice().len();
+    let mut loaded_calls = None;
     if let Some(UserProgram { enter, .. }) = user {
         let handles = grant_mailbox(
             sched.process_access().map_err(|_| REGION)?,
@@ -1906,6 +2210,9 @@ pub fn run(
         {
             return Err(REGION);
         }
+        if let Some(program) = loaded {
+            loaded_calls = Some(run_loaded(&mut sched, program, &mut budget)?.calls);
+        }
     } else if sched.region_step(RegionOp::Release(mailbox), &mut budget) != Ok(RegionReply::Done) {
         return Err(REGION);
     }
@@ -1914,7 +2221,7 @@ pub fn run(
     if root.step(RegionOp::Read(mailbox), &mut budget) != Err(RegionError::Stale)
         || census.live_handles != 0
         || census.live_regions != 1
-        || census.closed_tombstones != usize::from(has_user)
+        || census.closed_tombstones != usize::from(has_user) + usize::from(has_loaded)
         || census.active_guests != 0
         || census.reserved_obligations != 0
         || census.leaked_obligations != 0
@@ -1924,9 +2231,16 @@ pub fn run(
     }
     let parent = root.core.account(ROOT_REGION).map_err(|_| ACCOUNT)?;
     let child_spend = if has_user { USER_CALLS + 1 } else { 0 };
+    // The loaded process spends one unit per call and one on teardown; the
+    // calls it did not make return to the root.
+    let (loaded_spend, loaded_refund) = match loaded_calls {
+        Some(calls) => (calls + 1, LOADED_CALL_COUNT - calls),
+        None => (0, 0),
+    };
     if parent.phase != RegionPhase::Open
-        || parent.cpu_spent != CPU + child_spend
-        || parent.cpu_free != 1 + USER_ENTRIES * u64::from(has_user)
+        || loaded_calls.is_some() != has_loaded
+        || parent.cpu_spent != CPU + child_spend + loaded_spend
+        || parent.cpu_free != 1 + USER_ENTRIES * u64::from(has_user) + loaded_refund
         || parent.cpu_protected != Some(2)
         || parent.memory_unassigned != grant.memory_guarantee
         || root.verify_invariants().is_err()
@@ -2085,5 +2399,371 @@ mod tests {
                 "probe_bad_frame",
             ]
         );
+    }
+
+    const WINDOW: LoadedWindow = LoadedWindow {
+        base: 0x4020_0000,
+        gateway: 0x4010_0000,
+    };
+
+    /// A static PIE laid out like the loader's own: page 0 the headers (R),
+    /// page 1 code (RX), page 2 data (RW) with one more page of zeros past
+    /// its file bytes, and a non-executable stack.
+    fn three_segment_elf(machine: u16, stack_flags: u32) -> std::vec::Vec<u8> {
+        let mut elf = std::vec![0u8; 0x2000 + 24];
+        let put = |elf: &mut std::vec::Vec<u8>, at: usize, bytes: &[u8]| {
+            elf[at..at + bytes.len()].copy_from_slice(bytes);
+        };
+        put(&mut elf, 0, &[0x7F, b'E', b'L', b'F', 2, 1, 1]);
+        put(&mut elf, 16, &3u16.to_le_bytes());
+        put(&mut elf, 18, &machine.to_le_bytes());
+        put(&mut elf, 20, &1u32.to_le_bytes());
+        put(&mut elf, 24, &0x1010u64.to_le_bytes());
+        put(&mut elf, 32, &64u64.to_le_bytes());
+        put(&mut elf, 52, &64u16.to_le_bytes());
+        put(&mut elf, 54, &56u16.to_le_bytes());
+        put(&mut elf, 56, &4u16.to_le_bytes());
+        // type, flags, offset, vaddr, filesz, memsz
+        let phdrs: [(u32, u32, u64, u64, u64, u64); 4] = [
+            (1, 4, 0, 0, 64 + 4 * 56, 64 + 4 * 56),
+            (1, 5, 0x1000, 0x1000, 0x20, 0x20),
+            (1, 6, 0x2000, 0x2000, 24, 0x1800),
+            (0x6474_E551, stack_flags, 0, 0, 0, 0),
+        ];
+        for (i, (kind, flags, offset, vaddr, filesz, memsz)) in phdrs.into_iter().enumerate() {
+            let at = 64 + 56 * i;
+            put(&mut elf, at, &kind.to_le_bytes());
+            put(&mut elf, at + 4, &flags.to_le_bytes());
+            put(&mut elf, at + 8, &offset.to_le_bytes());
+            put(&mut elf, at + 16, &vaddr.to_le_bytes());
+            put(&mut elf, at + 24, &vaddr.to_le_bytes());
+            put(&mut elf, at + 32, &filesz.to_le_bytes());
+            put(&mut elf, at + 40, &memsz.to_le_bytes());
+            put(&mut elf, at + 48, &0x1000u64.to_le_bytes());
+        }
+        put(&mut elf, 0x1000, &[0xAA; 0x20]);
+        // The code page's file bytes past the segment must not be mapped.
+        put(&mut elf, 0x1020, &[0xEE; 8]);
+        put(&mut elf, 0x2000, b"data-initial-0123456789!");
+        elf
+    }
+
+    #[test]
+    fn loaded_program_pages_and_stack_are_composed_exactly() {
+        let elf = three_segment_elf(62, 6);
+        let budget = &mut AllocBudget::unlimited();
+        let (image, bytes) = compose_loaded(&elf, TargetIsa::X86_64, WINDOW, budget).unwrap();
+        let bytes = bytes.as_slice();
+        assert_eq!(bytes.len(), LoadedWindow::BYTES);
+        let base = WINDOW.base;
+        let pages: std::vec::Vec<_> = image.image_pages().collect();
+        assert_eq!(
+            pages,
+            [
+                LoadedPage {
+                    base,
+                    access: PageAccess::Read
+                },
+                LoadedPage {
+                    base: base + 0x1000,
+                    access: PageAccess::ReadExecute
+                },
+                LoadedPage {
+                    base: base + 0x2000,
+                    access: PageAccess::ReadWrite
+                },
+                LoadedPage {
+                    base: base + 0x3000,
+                    access: PageAccess::ReadWrite
+                },
+            ]
+        );
+        assert_eq!(image.pages[..4].iter().flatten().count(), 4);
+        assert_eq!(image.gateway, WINDOW.gateway);
+        assert_eq!(image.entry, base + 0x1010);
+        assert_eq!(image.stack, base + 0x8000);
+        // Headers, code, data: the file pages up to each segment's end.
+        assert_eq!(bytes[..64 + 4 * 56], elf[..64 + 4 * 56]);
+        assert!(bytes[64 + 4 * 56..0x1000].iter().all(|&b| b == 0));
+        assert_eq!(bytes[0x1000..0x1020], [0xAA; 0x20]);
+        assert!(bytes[0x1020..0x2000].iter().all(|&b| b == 0));
+        assert_eq!(&bytes[0x2000..0x2018], b"data-initial-0123456789!");
+        assert!(bytes[0x2018..0x8000].iter().all(|&b| b == 0));
+        // The System V stack: argc, argv, NULL, NULL envp, then the auxv.
+        let sp = (image.sp - image.stack) as usize + 0x8000;
+        assert_eq!(image.sp % 16, 0);
+        let word =
+            |i: usize| u64::from_le_bytes(bytes[sp + 8 * i..sp + 8 * i + 8].try_into().unwrap());
+        assert_eq!(word(0), 1);
+        let argv0 = (word(1) - image.stack) as usize + 0x8000;
+        assert_eq!(&bytes[argv0..argv0 + 5], b"init\0");
+        assert_eq!((word(2), word(3)), (0, 0));
+        let mut auxv = std::collections::BTreeMap::new();
+        let mut i = 4;
+        while word(i) != 0 {
+            auxv.insert(word(i), word(i + 1));
+            i += 2;
+        }
+        assert_eq!(auxv[&3], base + 64, "AT_PHDR");
+        assert_eq!(auxv[&4], 56, "AT_PHENT");
+        assert_eq!(auxv[&5], 4, "AT_PHNUM");
+        assert_eq!(auxv[&6], 4096, "AT_PAGESZ");
+        assert_eq!(auxv[&9], image.entry, "AT_ENTRY");
+        assert_eq!(auxv[&33], 0, "AT_SYSINFO_EHDR: no vDSO");
+        let random = (auxv[&25] - image.stack) as usize + 0x8000;
+        assert_eq!(bytes[random..random + 16], [0; 16]);
+        assert_eq!(WINDOW.accepts(&image, bytes), Ok(()));
+    }
+
+    #[test]
+    fn loaded_program_refuses_foreign_or_unsafe_images_before_running() {
+        let budget = &mut AllocBudget::unlimited();
+        let compose = |elf: &[u8], isa, budget: &mut AllocBudget| {
+            compose_loaded(elf, isa, WINDOW, budget).map(|(image, _)| image)
+        };
+        let x86 = three_segment_elf(62, 6);
+        assert!(compose(&x86, TargetIsa::X86_64, budget).is_ok());
+        assert!(compose(&three_segment_elf(183, 6), TargetIsa::Aarch64, budget).is_ok());
+        assert_eq!(
+            compose(&x86, TargetIsa::Aarch64, budget),
+            Err("reason=loaded_elf")
+        );
+        assert_eq!(
+            compose(&three_segment_elf(62, 7), TargetIsa::X86_64, budget),
+            Err("reason=loaded_elf"),
+            "executable stack"
+        );
+        let mut wx = x86.clone();
+        wx[64 + 56 + 4] = 7;
+        assert_eq!(
+            compose(&wx, TargetIsa::X86_64, budget),
+            Err("reason=loaded_elf"),
+            "writable and executable code"
+        );
+        // A data segment that reaches past the eight image pages.
+        let mut long = x86.clone();
+        long[64 + 2 * 56 + 40..64 + 2 * 56 + 48].copy_from_slice(&0x6001u64.to_le_bytes());
+        assert_eq!(
+            compose(&long, TargetIsa::X86_64, budget),
+            Err("reason=loaded_span")
+        );
+        let mut fits = x86.clone();
+        fits[64 + 2 * 56 + 40..64 + 2 * 56 + 48].copy_from_slice(&0x6000u64.to_le_bytes());
+        assert!(compose(&fits, TargetIsa::X86_64, budget).is_ok());
+        assert_eq!(
+            compose(&x86[..0x1800], TargetIsa::X86_64, budget),
+            Err("reason=loaded_elf"),
+            "truncated"
+        );
+    }
+
+    /// The fixed program's Frame stand-in, as in LAB.09.
+    fn fixed_stop(step: UserStep) -> Result<UserStop, &'static str> {
+        let gateway = 0x4100_1000;
+        let instruction = match step {
+            UserStep::Isolation => 0x4100_0000,
+            UserStep::Start { .. } => gateway + 160,
+            UserStep::AfterYield { .. } => gateway + 32,
+            UserStep::AfterDuplicate { .. } => gateway + 48,
+            UserStep::AfterReplace { .. }
+            | UserStep::AfterStaleCopy { .. }
+            | UserStep::AfterDuplicateClose { .. }
+            | UserStep::AfterClose { .. } => gateway + 16,
+            UserStep::AfterBadHandle => gateway + 144,
+            UserStep::BootFile => return Err("no file"),
+        };
+        Ok(UserStop {
+            root: 0x4300_0000,
+            gateway,
+            instruction,
+            handle: step.handle_operand(match step {
+                UserStep::AfterDuplicate { .. } | UserStep::AfterReplace { .. } => (1u64 << 32) | 1,
+                UserStep::AfterStaleCopy { .. } => (2u64 << 32) | 1,
+                _ => 1u64 << 32,
+            }),
+            mask: u64::from(matches!(step, UserStep::AfterYield { .. })),
+        })
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Seen {
+        Start,
+        Yield,
+        Retire,
+    }
+
+    /// Run both programs with a Frame stand-in that answers the loaded
+    /// program's steps from `script`, one stop per start or resume.
+    fn boot_loaded(
+        elf: &[u8],
+        script: &[LoadedStop],
+        fail_at: Option<usize>,
+    ) -> (
+        Result<(), &'static str>,
+        std::vec::Vec<Seen>,
+        std::string::String,
+    ) {
+        let mut seen = std::vec::Vec::new();
+        let mut marker = std::string::String::new();
+        let mut visits = [0; 2];
+        let mut fixed = fixed_stop;
+        let mut next = script.iter();
+        let mut loaded = |step: LoadedStep<'_>| {
+            seen.push(match step {
+                LoadedStep::Start(image, bytes) => {
+                    assert_eq!(WINDOW.accepts(&image, bytes), Ok(()));
+                    Seen::Start
+                }
+                LoadedStep::AfterYield => Seen::Yield,
+                LoadedStep::Retire => {
+                    seen.push(Seen::Retire);
+                    return Ok(LoadedStop::Retired);
+                }
+            });
+            next.next().copied().ok_or("reason=script_ended")
+        };
+        let result = run_programs(
+            4,
+            &mut |id| {
+                visits[id] += 1;
+                Ok(visits[id])
+            },
+            &mut marker,
+            fail_at,
+            Some(UserProgram {
+                enter: &mut fixed,
+                handoff: None,
+            }),
+            Some(LoadedProgram {
+                enter: &mut loaded,
+                window: WINDOW,
+                elf,
+                isa: TargetIsa::X86_64,
+            }),
+        );
+        drop(loaded);
+        (result, seen, marker)
+    }
+
+    fn call(id: u16, argument: u64) -> LoadedStop {
+        LoadedStop::Call {
+            root: 0x4300_0000,
+            id,
+            instruction: WINDOW.gateway + 16 * u64::from(id),
+            argument,
+        }
+    }
+
+    #[test]
+    fn loaded_program_runs_after_the_fixed_one_and_retires() {
+        let elf = three_segment_elf(62, 6);
+        let full = [
+            call(THREAD_YIELD_ID, 0),
+            call(THREAD_YIELD_ID, 0),
+            call(THREAD_EXIT_ID, 0),
+        ];
+        let (result, seen, marker) = boot_loaded(&elf, &full, None);
+        assert_eq!(result, Ok(()));
+        assert_eq!(seen, [Seen::Start, Seen::Yield, Seen::Yield, Seen::Retire]);
+        assert!(marker.ends_with(" exited=1 retired=1"), "{marker}");
+        // Exiting at once refunds the two unmade calls to the root.
+        let (result, seen, _) = boot_loaded(&elf, &[call(THREAD_EXIT_ID, 0)], None);
+        assert_eq!(result, Ok(()));
+        assert_eq!(seen, [Seen::Start, Seen::Retire]);
+    }
+
+    #[test]
+    fn loaded_program_failures_retire_it_and_fail_the_boot() {
+        let elf = three_segment_elf(62, 6);
+        let refused = LoadedStop::Refused {
+            pc: WINDOW.base + 0x1010,
+            syndrome: 6 << 32,
+        };
+        let moved = LoadedStop::Call {
+            root: 0x4400_0000,
+            id: THREAD_YIELD_ID,
+            instruction: WINDOW.gateway + 160,
+            argument: 0,
+        };
+        let off_site = LoadedStop::Call {
+            root: 0x4300_0000,
+            id: THREAD_YIELD_ID,
+            instruction: WINDOW.gateway + 144,
+            argument: 0,
+        };
+        let yields = call(THREAD_YIELD_ID, 0);
+        for (script, reason) in [
+            (&[call(THREAD_EXIT_ID, 5)][..], "reason=loaded_status"),
+            (&[refused][..], "reason=loaded_refused"),
+            (&[yields, refused][..], "reason=loaded_refused"),
+            (&[yields, moved][..], "reason=loaded_gateway"),
+            (&[off_site][..], "reason=loaded_gateway"),
+            (&[call(HANDLE_CLOSE_ID, 0)][..], "reason=loaded_call"),
+            (
+                &[yields, yields, yields, call(THREAD_EXIT_ID, 0)][..],
+                "reason=loaded_accounting",
+            ),
+        ] {
+            let (result, seen, marker) = boot_loaded(&elf, script, None);
+            assert_eq!(result, Err(reason), "{script:?}");
+            assert_eq!(seen.first(), Some(&Seen::Start), "{script:?}");
+            assert_eq!(seen.last(), Some(&Seen::Retire), "{script:?}");
+            assert_eq!(
+                seen.iter().filter(|s| **s == Seen::Retire).count(),
+                1,
+                "{script:?}"
+            );
+            assert!(marker.is_empty(), "{script:?}");
+        }
+        // A foreign image never reaches Frame.
+        let (result, seen, _) = boot_loaded(&three_segment_elf(183, 6), &[], None);
+        assert_eq!(result, Err("reason=loaded_elf"));
+        assert!(seen.is_empty());
+    }
+
+    #[test]
+    fn loaded_program_allocation_failures_never_reach_ready() {
+        let elf = three_segment_elf(62, 6);
+        // Every allocation of composition is charged, the window's once.
+        let counted = &mut AllocBudget::unlimited();
+        compose_loaded(&elf, TargetIsa::X86_64, WINDOW, counted).unwrap();
+        let reasons: std::vec::Vec<_> = (1..=counted.allocations)
+            .map(|nth| {
+                let short = &mut AllocBudget::fail_on(nth);
+                compose_loaded(&elf, TargetIsa::X86_64, WINDOW, short)
+                    .map(|_| ())
+                    .unwrap_err()
+            })
+            .collect();
+        assert_eq!(
+            reasons
+                .iter()
+                .filter(|&&r| r == "reason=loaded_memory")
+                .count(),
+            1,
+            "{reasons:?}"
+        );
+        let full = [
+            call(THREAD_YIELD_ID, 0),
+            call(THREAD_YIELD_ID, 0),
+            call(THREAD_EXIT_ID, 0),
+        ];
+        // Sweep admissions through the last allocation: no failure may
+        // reach ready, and some must strike once the loaded program ran.
+        let mut after_start = false;
+        for nth in 1..=512 {
+            let (result, seen, marker) = boot_loaded(&elf, &full, Some(nth));
+            if result.is_ok() {
+                assert_eq!(seen, [Seen::Start, Seen::Yield, Seen::Yield, Seen::Retire]);
+                assert!(after_start, "no allocation after the loaded start");
+                return;
+            }
+            assert!(marker.is_empty(), "allocation {nth}");
+            if seen.first() == Some(&Seen::Start) {
+                assert_eq!(seen.last(), Some(&Seen::Retire), "allocation {nth}");
+                after_start = true;
+            }
+        }
+        panic!("never reached a fully funded boot");
     }
 }

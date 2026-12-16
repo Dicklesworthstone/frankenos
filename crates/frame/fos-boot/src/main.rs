@@ -1167,9 +1167,12 @@ mod uefi_entry {
                     disable_hw_rng: boot_cfg.disable_hw_rng,
                 },
                 super::heap_range(),
-                &mut |p, r, m, u, images, disk, nic, console| {
+                &mut |p, r, m, u, l, w, images, disk, nic, console| {
                     let (seal, attempt) = (seal.as_ref(), boot_cfg.attempt());
-                    super::enter_nucleus(p, r, m, u, images, seal, disk, nic, console, attempt)
+                    let loaded = Some((l, w));
+                    super::enter_nucleus(
+                        p, r, m, u, loaded, images, seal, disk, nic, console, attempt,
+                    )
                 },
             )
         }
@@ -1193,9 +1196,12 @@ mod uefi_entry {
                     disable_hw_rng: boot_cfg.disable_hw_rng,
                 },
                 super::heap_range(),
-                &mut |p, r, m, u, images, disk, nic, console| {
+                &mut |p, r, m, u, l, w, images, disk, nic, console| {
                     let (seal, attempt) = (seal.as_ref(), boot_cfg.attempt());
-                    super::enter_nucleus(p, r, m, u, images, seal, disk, nic, console, attempt)
+                    let loaded = Some((l, w));
+                    super::enter_nucleus(
+                        p, r, m, u, loaded, images, seal, disk, nic, console, attempt,
+                    )
                 },
             )
         }
@@ -1320,6 +1326,403 @@ fn heap_range() -> (u64, u64) {
     )
 }
 
+/// `fos-jotdz`: a static PIE that is part of the loader image, run through
+/// Nucleus's general loader path, never a boot-archive file. The whole file,
+/// headers included, is assembled here into read-only data: page 0 holds the
+/// headers and its name (R), page 1 its code (RX), page 2 its data (RW) with
+/// one zero page past it, and its stack is not executable. All references are
+/// RIP-relative, so it needs no relocation. It checks its System V stack and
+/// auxiliary vector, its data and zero pages, then yields twice with every
+/// free register patterned and checks each one after the return. It exits
+/// with status 0, or the number of the first check that failed.
+// SAFETY: Only data and user-mode code, in read-only data the loader never
+// executes. Nucleus copies it into the loaded window and Frame maps it for
+// ring 3 alone; no symbol here is called from the kernel.
+#[cfg(all(target_os = "uefi", target_arch = "x86_64"))]
+#[allow(unsafe_code)]
+mod init_program {
+    core::arch::global_asm!(
+        ".section .rdata,\"dr\"",
+        ".balign 4096",
+        ".global fos_x86_init_elf",
+        "fos_x86_init_elf:",
+        ".byte 0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0", // ELF64, little-endian, version 1
+        ".quad 0",
+        ".short 3",  // ET_DYN
+        ".short 62", // EM_X86_64
+        ".long 1",
+        ".quad fos_x86_init_entry - fos_x86_init_elf",
+        ".quad 64", // program headers follow the file header
+        ".quad 0",
+        ".long 0",
+        ".short 64, 56, 4, 0, 0, 0",
+        // PT_LOAD R: the headers and the name.
+        ".long 1, 4",
+        ".quad 0, 0, 0",
+        ".quad fos_x86_init_rodata_end - fos_x86_init_elf",
+        ".quad fos_x86_init_rodata_end - fos_x86_init_elf",
+        ".quad 4096",
+        // PT_LOAD RX: the code.
+        ".long 1, 5",
+        ".quad fos_x86_init_entry - fos_x86_init_elf",
+        ".quad fos_x86_init_entry - fos_x86_init_elf",
+        ".quad fos_x86_init_entry - fos_x86_init_elf",
+        ".quad fos_x86_init_text_end - fos_x86_init_entry",
+        ".quad fos_x86_init_text_end - fos_x86_init_entry",
+        ".quad 4096",
+        // PT_LOAD RW: the data, then one zero page.
+        ".long 1, 6",
+        ".quad fos_x86_init_data - fos_x86_init_elf",
+        ".quad fos_x86_init_data - fos_x86_init_elf",
+        ".quad fos_x86_init_data - fos_x86_init_elf",
+        ".quad fos_x86_init_end - fos_x86_init_data",
+        ".quad 8192",
+        ".quad 4096",
+        // PT_GNU_STACK RW.
+        ".long 0x6474e551, 6",
+        ".quad 0, 0, 0, 0, 0, 16",
+        "fos_x86_init_name:",
+        ".ascii \"init\"",
+        "fos_x86_init_rodata_end:",
+        ".balign 4096, 0",
+        "fos_x86_init_entry:",
+        "mov [rip + fos_x86_init_gateway], rdi",
+        "mov [rip + fos_x86_init_sp], rsp",
+        "mov eax, 1",
+        "cmp qword ptr [rsp], 1", // argc
+        "jne fos_x86_init_exit",
+        "mov eax, 2",
+        "mov rsi, [rsp + 8]", // argv[0] is "init"
+        "mov edx, [rsi]",
+        "cmp edx, [rip + fos_x86_init_name]",
+        "jne fos_x86_init_exit",
+        "cmp byte ptr [rsi + 4], 0",
+        "jne fos_x86_init_exit",
+        "mov eax, 3",
+        "cmp qword ptr [rsp + 16], 0", // argv ends, no environment
+        "jne fos_x86_init_exit",
+        "cmp qword ptr [rsp + 24], 0",
+        "jne fos_x86_init_exit",
+        // AT_PAGESZ is 4096 and AT_ENTRY names this code.
+        "lea rsi, [rsp + 32]",
+        "xor r8d, r8d",
+        "2:",
+        "mov r9, [rsi]",
+        "test r9, r9",
+        "jz 5f",
+        "cmp r9, 6",
+        "jne 3f",
+        "mov eax, 4",
+        "cmp qword ptr [rsi + 8], 4096",
+        "jne fos_x86_init_exit",
+        "or r8d, 1",
+        "3:",
+        "cmp r9, 9",
+        "jne 4f",
+        "mov eax, 5",
+        "lea rdx, [rip + fos_x86_init_entry]",
+        "cmp [rsi + 8], rdx",
+        "jne fos_x86_init_exit",
+        "or r8d, 2",
+        "4:",
+        "add rsi, 16",
+        "jmp 2b",
+        "5:",
+        "mov eax, 5",
+        "cmp r8d, 3",
+        "jne fos_x86_init_exit",
+        // The data page holds its file bytes; the next page is zero and writable.
+        "mov eax, 6",
+        "movabs rdx, 0x0123456789abcdef",
+        "cmp [rip + fos_x86_init_data], rdx",
+        "jne fos_x86_init_exit",
+        "mov eax, 7",
+        "lea rdx, [rip + fos_x86_init_data]",
+        "cmp qword ptr [rdx + 4096], 0",
+        "jne fos_x86_init_exit",
+        "cmp qword ptr [rdx + 8184], 0",
+        "jne fos_x86_init_exit",
+        "mov [rdx + 4096], rdx",
+        "cmp [rdx + 4096], rdx",
+        "jne fos_x86_init_exit",
+        // Two yields, each with its own pattern in every register the call
+        // must preserve: all but RAX (the result), RCX and R11 (SYSCALL's).
+        ".irp seed,0x1122334455667788,0x99aabbccddeeff00",
+        "mov rdi, [rip + fos_x86_init_gateway]",
+        "movabs rcx, \\seed",
+        "movabs r11, 0x0101010101010101",
+        ".irp r,rbx,rdx,rsi,rbp,r8,r9,r10,r12,r13,r14,r15",
+        "mov \\r, rcx",
+        "add rcx, r11",
+        ".endr",
+        "lea rax, [rdi + 160]", // thread_yield
+        "call rax",
+        "mov rcx, rax",
+        "mov eax, 8",
+        "test rcx, rcx",
+        "jnz fos_x86_init_exit",
+        "mov eax, 9",
+        "movabs rcx, \\seed",
+        "movabs r11, 0x0101010101010101",
+        ".irp r,rbx,rdx,rsi,rbp,r8,r9,r10,r12,r13,r14,r15",
+        "cmp \\r, rcx",
+        "jne fos_x86_init_exit",
+        "add rcx, r11",
+        ".endr",
+        "cmp rdi, [rip + fos_x86_init_gateway]",
+        "jne fos_x86_init_exit",
+        "mov eax, 10",
+        "cmp rsp, [rip + fos_x86_init_sp]",
+        "jne fos_x86_init_exit",
+        ".endr",
+        "xor eax, eax",
+        "fos_x86_init_exit:",
+        "mov rcx, [rip + fos_x86_init_gateway]",
+        "add rcx, 144", // thread_exit, status in RAX
+        "call rcx",
+        "ud2",
+        "fos_x86_init_text_end:",
+        ".balign 4096, 0",
+        "fos_x86_init_data:",
+        ".quad 0x0123456789abcdef",
+        "fos_x86_init_gateway:",
+        ".quad 0",
+        "fos_x86_init_sp:",
+        ".quad 0",
+        ".global fos_x86_init_end",
+        "fos_x86_init_end:",
+        ".text",
+    );
+}
+
+// SAFETY: Only data and user-mode code, in read-only data the loader never
+// executes. Nucleus copies it into the loaded window and Frame maps it for
+// EL0 alone; no symbol here is called from the kernel.
+#[cfg(all(target_os = "uefi", target_arch = "aarch64"))]
+#[allow(unsafe_code)]
+mod init_program {
+    core::arch::global_asm!(
+        ".section .rdata,\"dr\"",
+        ".balign 4096",
+        ".global fos_arm_init_elf",
+        "fos_arm_init_elf:",
+        ".byte 0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0", // ELF64, little-endian, version 1
+        ".quad 0",
+        ".short 3",   // ET_DYN
+        ".short 183", // EM_AARCH64
+        ".long 1",
+        ".quad fos_arm_init_entry - fos_arm_init_elf",
+        ".quad 64", // program headers follow the file header
+        ".quad 0",
+        ".long 0",
+        ".short 64, 56, 4, 0, 0, 0",
+        // PT_LOAD R: the headers and the name.
+        ".long 1, 4",
+        ".quad 0, 0, 0",
+        ".quad fos_arm_init_rodata_end - fos_arm_init_elf",
+        ".quad fos_arm_init_rodata_end - fos_arm_init_elf",
+        ".quad 4096",
+        // PT_LOAD RX: the code.
+        ".long 1, 5",
+        ".quad fos_arm_init_entry - fos_arm_init_elf",
+        ".quad fos_arm_init_entry - fos_arm_init_elf",
+        ".quad fos_arm_init_entry - fos_arm_init_elf",
+        ".quad fos_arm_init_text_end - fos_arm_init_entry",
+        ".quad fos_arm_init_text_end - fos_arm_init_entry",
+        ".quad 4096",
+        // PT_LOAD RW: the data, then one zero page.
+        ".long 1, 6",
+        ".quad fos_arm_init_data - fos_arm_init_elf",
+        ".quad fos_arm_init_data - fos_arm_init_elf",
+        ".quad fos_arm_init_data - fos_arm_init_elf",
+        ".quad fos_arm_init_end - fos_arm_init_data",
+        ".quad 8192",
+        ".quad 4096",
+        // PT_GNU_STACK RW.
+        ".long 0x6474e551, 6",
+        ".quad 0, 0, 0, 0, 0, 16",
+        "fos_arm_init_name:",
+        ".asciz \"init\"",
+        "fos_arm_init_rodata_end:",
+        ".balign 4096, 0",
+        "fos_arm_init_entry:",
+        "adr x9, fos_arm_init_gateway",
+        "str x0, [x9]",
+        "mov x10, sp",
+        "str x10, [x9, #8]",
+        "mov x0, #1",
+        "ldr x10, [sp]", // argc
+        "cmp x10, #1",
+        "b.ne fos_arm_init_exit",
+        "mov x0, #2",
+        "ldr x11, [sp, #8]", // argv[0] is "init", byte by byte
+        "adr x13, fos_arm_init_name",
+        "mov x14, #0",
+        "1:",
+        "ldrb w12, [x11, x14]",
+        "ldrb w10, [x13, x14]",
+        "cmp w12, w10",
+        "b.ne fos_arm_init_exit",
+        "add x14, x14, #1",
+        "cmp x14, #5",
+        "b.ne 1b",
+        "mov x0, #3",
+        "ldr x12, [sp, #16]", // argv ends, no environment
+        "cbnz x12, fos_arm_init_exit",
+        "ldr x12, [sp, #24]",
+        "cbnz x12, fos_arm_init_exit",
+        // AT_PAGESZ is 4096 and AT_ENTRY names this code.
+        "add x11, sp, #32",
+        "mov x15, #0",
+        "2:",
+        "ldp x12, x13, [x11], #16",
+        "cbz x12, 5f",
+        "cmp x12, #6",
+        "b.ne 3f",
+        "mov x0, #4",
+        "cmp x13, #4096",
+        "b.ne fos_arm_init_exit",
+        "orr x15, x15, #1",
+        "3:",
+        "cmp x12, #9",
+        "b.ne 2b",
+        "mov x0, #5",
+        "adr x14, fos_arm_init_entry",
+        "cmp x13, x14",
+        "b.ne fos_arm_init_exit",
+        "orr x15, x15, #2",
+        "b 2b",
+        "5:",
+        "mov x0, #5",
+        "cmp x15, #3",
+        "b.ne fos_arm_init_exit",
+        // The data page holds its file bytes; the next page is zero and writable.
+        "mov x0, #6",
+        "adr x9, fos_arm_init_data",
+        "ldr x10, [x9]",
+        "movz x11, #0xcdef",
+        "movk x11, #0x89ab, lsl #16",
+        "movk x11, #0x4567, lsl #32",
+        "movk x11, #0x0123, lsl #48",
+        "cmp x10, x11",
+        "b.ne fos_arm_init_exit",
+        "mov x0, #7",
+        "add x10, x9, #4096",
+        "ldr x11, [x10]",
+        "cbnz x11, fos_arm_init_exit",
+        "ldr x11, [x10, #4088]",
+        "cbnz x11, fos_arm_init_exit",
+        "str x10, [x10]",
+        "ldr x11, [x10]",
+        "cmp x11, x10",
+        "b.ne fos_arm_init_exit",
+        // Two yields, each with its own pattern in every register the call
+        // must preserve: X1..X29. X0 carries the result, X30 the return.
+        ".irp seed,fos_arm_init_seed0,fos_arm_init_seed1",
+        "ldr x0, fos_arm_init_gateway",
+        "add x0, x0, #160", // thread_yield
+        "ldr x30, fos_arm_init_step",
+        "ldr x1, \\seed",
+        "add x2, x1, x30",
+        "add x3, x2, x30",
+        "add x4, x3, x30",
+        "add x5, x4, x30",
+        "add x6, x5, x30",
+        "add x7, x6, x30",
+        "add x8, x7, x30",
+        "add x9, x8, x30",
+        "add x10, x9, x30",
+        "add x11, x10, x30",
+        "add x12, x11, x30",
+        "add x13, x12, x30",
+        "add x14, x13, x30",
+        "add x15, x14, x30",
+        "add x16, x15, x30",
+        "add x17, x16, x30",
+        "add x18, x17, x30",
+        "add x19, x18, x30",
+        "add x20, x19, x30",
+        "add x21, x20, x30",
+        "add x22, x21, x30",
+        "add x23, x22, x30",
+        "add x24, x23, x30",
+        "add x25, x24, x30",
+        "add x26, x25, x30",
+        "add x27, x26, x30",
+        "add x28, x27, x30",
+        "add x29, x28, x30",
+        "blr x0",
+        "cbnz x0, 7f",
+        "ldr x0, fos_arm_init_step",
+        "ldr x30, \\seed",
+        ".irp r,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29",
+        "cmp x\\r, x30",
+        "b.ne 6f",
+        "add x30, x30, x0",
+        ".endr",
+        "ldr x10, fos_arm_init_sp",
+        "mov x11, sp",
+        "cmp x10, x11",
+        "b.ne 4f",
+        ".endr",
+        "mov x0, #0",
+        "b fos_arm_init_exit",
+        "4:",
+        "mov x0, #10",
+        "b fos_arm_init_exit",
+        "6:",
+        "mov x0, #9",
+        "b fos_arm_init_exit",
+        "7:",
+        "mov x0, #8",
+        "fos_arm_init_exit:",
+        "ldr x9, fos_arm_init_gateway",
+        "add x9, x9, #144", // thread_exit, status in X0
+        "blr x9",
+        "brk #1",
+        "fos_arm_init_text_end:",
+        ".balign 4096, 0",
+        "fos_arm_init_data:",
+        ".quad 0x0123456789abcdef",
+        "fos_arm_init_step:",
+        ".quad 0x0101010101010101",
+        "fos_arm_init_seed0:",
+        ".quad 0x1122334455667788",
+        "fos_arm_init_seed1:",
+        ".quad 0x99aabbccddeeff00",
+        "fos_arm_init_gateway:",
+        ".quad 0",
+        "fos_arm_init_sp:",
+        ".quad 0",
+        ".global fos_arm_init_end",
+        "fos_arm_init_end:",
+        ".text",
+    );
+}
+
+/// The loaded program's bytes, as assembled.
+#[cfg(target_os = "uefi")]
+#[allow(unsafe_code)]
+fn init_elf() -> &'static [u8] {
+    #[cfg(target_arch = "x86_64")]
+    unsafe extern "C" {
+        static fos_x86_init_elf: u8;
+        static fos_x86_init_end: u8;
+    }
+    #[cfg(target_arch = "x86_64")]
+    let (start, end) = (&raw const fos_x86_init_elf, &raw const fos_x86_init_end);
+    #[cfg(target_arch = "aarch64")]
+    unsafe extern "C" {
+        static fos_arm_init_elf: u8;
+        static fos_arm_init_end: u8;
+    }
+    #[cfg(target_arch = "aarch64")]
+    let (start, end) = (&raw const fos_arm_init_elf, &raw const fos_arm_init_end);
+    // SAFETY: Both labels bound one assembled blob in the loader's read-only
+    // data, start before end; nothing writes it.
+    unsafe { core::slice::from_raw_parts(start, end.addr() - start.addr()) }
+}
+
 #[cfg(target_os = "uefi")]
 #[allow(clippy::too_many_arguments)]
 fn enter_nucleus(
@@ -1327,6 +1730,10 @@ fn enter_nucleus(
     resume: &mut dyn FnMut(usize) -> Result<u64, &'static str>,
     marker: &mut dyn core::fmt::Write,
     user: &mut fos_boot::nucleus::UserEntry<'_>,
+    loaded: Option<(
+        &mut fos_boot::nucleus::LoadedEntry<'_>,
+        fos_boot::nucleus::LoadedWindow,
+    )>,
     images: &fos_frame_mm::BootPages,
     seal: Option<&fos_boot::boot_info::BootSeal>,
     disk: Option<&mut dyn fos_frame_pci::Disk>,
@@ -1392,7 +1799,19 @@ fn enter_nucleus(
             enter: user,
             handoff: seal.map(|seal| (seal, images)),
         };
-        let result = fos_boot::nucleus::run(pages, resume, marker, None, Some(program));
+        // `fos-jotdz`: then the static program linked into this image.
+        let loaded = loaded.map(|(enter, window)| fos_boot::nucleus::LoadedProgram {
+            enter,
+            window,
+            elf: init_elf(),
+            isa: if cfg!(target_arch = "aarch64") {
+                fos_boot::nucleus::TargetIsa::Aarch64
+            } else {
+                fos_boot::nucleus::TargetIsa::X86_64
+            },
+        });
+        let result =
+            fos_boot::nucleus::run_programs(pages, resume, marker, None, Some(program), loaded);
         let slab = BSP_HEAP
             .access(|heap| heap.finish())
             .ok_or("reason=heap_busy")??;

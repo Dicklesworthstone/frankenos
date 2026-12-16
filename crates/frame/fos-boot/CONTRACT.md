@@ -5,7 +5,7 @@ UEFI loader binary (`fos-boot`) and safe `#![no_std]` boot-information wire form
 ## Contract metadata
 
 - **Package:** `fos-boot`
-- **Purpose:** Parse `BOOT.CFG`, verify signed release chains, Ed25519 probes, and Cold Update Journal slot selection, validate PE/ELF segments, transition out of UEFI `ExitBootServices`, hand validated `BootInfo` into Frame (`x86_64`/`aarch64`), and drive the early guest bring-up through Nucleus and the fixed boot user program.
+- **Purpose:** Parse `BOOT.CFG`, verify signed release chains, Ed25519 probes, and Cold Update Journal slot selection, validate PE/ELF segments, transition out of UEFI `ExitBootServices`, hand validated `BootInfo` into Frame (`x86_64`/`aarch64`), and drive the early guest bring-up through Nucleus, the fixed boot user program, and then one static ELF linked into the loader that Nucleus stages through its general ELF path (`run_programs`, `fos-jotdz`). The boot archive's `/sbin/init` stays unexecuted: the public fixture key authorizes validation only.
 - **Layer:** frame
 - **Principal:** Caller-owned boot executable (`UEFI firmware` invokes `efi_main` on the boot CPU before handing control to Nucleus; `fos_boot` library is caller-owned by host tools and lab fuzzers).
 - **Provided Interfaces:** `fos_boot::boot_info` wire codec and validation (`src/boot_info.rs`), UEFI `efi_main` entry (`src/main.rs`), `cfg` parser, and early Nucleus bring-up driver (`src/nucleus.rs`).
