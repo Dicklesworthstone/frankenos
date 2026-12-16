@@ -1043,9 +1043,9 @@ class Landing(unittest.TestCase):
         site, = (s for s in sites if s["id"] == "SITE-X86-028")
         key = (f"{site['package']}/{site['target_kind']}/{site['target_name']}:"
                f"{site['path']}:{site['line']}")
-        self.assertEqual(by_case[case], (1, f"UnsafeLedger 92 {key} UnledgeredUnsafeSite"))
+        self.assertEqual(by_case[case], (1, f"UnsafeLedger 100 {key} UnledgeredUnsafeSite"))
         self.assertEqual(gate.gov02_fixtures.CASES[case], (1, (
-            "status=failed", "group=UnsafeLedger", "row=92", f"key={key}",
+            "status=failed", "group=UnsafeLedger", "row=100", f"key={key}",
             "reason=UnledgeredUnsafeSite",
         )))
 
@@ -1941,7 +1941,7 @@ class Landing(unittest.TestCase):
             "NUC.01/02 differential", "LAB.04 kernel oracles", "LAB.09 fuzz replay",
             "GOV.04 G0 specifications", "Appendix C G0 checkers",
         })
-        for name, count in (("FRM.02 QEMU x86_64", 30), ("FRM.03 QEMU aarch64", 30)):
+        for name, count in (("FRM.02 QEMU x86_64", 30), ("FRM.03 QEMU aarch64", 32)):
             self.assertEqual(lanes[name]["checker"], "frame")
             self.assertEqual(lanes[name]["embedding"], "Native")
             self.assertEqual(len(set(lanes[name]["cases"])), count)
