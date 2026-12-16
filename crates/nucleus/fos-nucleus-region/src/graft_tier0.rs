@@ -10,9 +10,20 @@
 //! Strictly `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, zero external crates.
 #![forbid(unsafe_code)]
 
-use crate::elf_loader::TargetIsa;
+use crate::Budget;
+use crate::cx::LabelSet;
+use crate::elf_loader::{
+    DEFAULT_PIE_LOAD_BIAS, ElfError, LoaderResourceLedger, PF_R, PF_W, PF_X, TargetIsa,
+    TlsThreadRuntime, build_initial_stack, load_static_elf64, release_staged_elf,
+};
+use crate::gateway::Personality;
+use crate::vfs::{
+    NodeKey, NodeKind, PosixCred, VFS_FILE_MAX_BYTES, VfsError, VfsRuntime,
+};
+use crate::zone::{ChildZoneSpec, ZoneCapGrant, ZoneError, ZoneId, ZoneManager, ZoneRole};
 use fos_frame_sync::AllocBudget;
 use fos_nucleus_collections::FallibleVec;
+use fos_nucleus_object::Rights;
 
 /// Published POSIX / System V errno constants (positive magnitudes; syscalls return `-errno`).
 pub const EPERM: i64 = 1;
@@ -22,9 +33,32 @@ pub const EBADF: i64 = 9;
 pub const ECHILD: i64 = 10;
 pub const EAGAIN: i64 = 11;
 pub const ENOMEM: i64 = 12;
+pub const EACCES: i64 = 13;
+pub const EFAULT: i64 = 14;
+pub const EEXIST: i64 = 17;
 pub const EINVAL: i64 = 22;
 pub const ENOTTY: i64 = 25;
+pub const ESPIPE: i64 = 29;
+pub const ERANGE: i64 = 34;
 pub const ENOSYS: i64 = 38;
+
+/// Published POSIX `openat(2)` / `lseek(2)` constants (clean-room §32.7: POSIX / man2/open.2).
+pub const AT_FDCWD: i64 = -100;
+pub const O_RDONLY: u64 = 0;
+pub const O_WRONLY: u64 = 1;
+pub const O_RDWR: u64 = 2;
+pub const O_CREAT: u64 = 0o100;
+pub const O_TRUNC: u64 = 0o1000;
+pub const O_CLOEXEC: u64 = 0o200_0000;
+pub const SEEK_SET: u64 = 0;
+pub const SEEK_CUR: u64 = 1;
+pub const SEEK_END: u64 = 2;
+
+/// Published Linux process-exit syscall numbers (`_exit(2)`, `exit_group(2)`).
+pub const SYS_EXIT_X86_64: u64 = 60;
+pub const SYS_EXIT_GROUP_X86_64: u64 = 231;
+pub const SYS_EXIT_AARCH64: u64 = 93;
+pub const SYS_EXIT_GROUP_AARCH64: u64 = 94;
 
 /// Published POSIX poll/epoll readiness bits.
 pub const POLLIN: u32 = 0x0001;
@@ -1310,5 +1344,2633 @@ impl GraftTier0Runtime {
 impl Default for GraftTier0Runtime {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+// ============================================================================
+// Integrated Confined Zone Static ELF64 Executor (`GFT.02` + `GFT.03` + `SEC.02` + `STO.03`)
+// Composes `ZoneManager`, `VfsRuntime`, `elf_loader`, `TlsThreadRuntime`, and
+// `GraftTier0Runtime` with strict W^X `UserAddressSpace` and clean-room dual-ISA
+// (`x86_64` + `aarch64`) machine-code stepping. Strictly `#![no_std]` + `alloc`,
+// `#![forbid(unsafe_code)]`, zero external crates.
+// ============================================================================
+
+/// Architectural user page granularity for W^X enforcement in `UserAddressSpace`.
+pub const USER_PAGE_SIZE: u64 = 4096;
+
+/// Default user stack top (16-byte aligned, strictly below `USER_VA_LIMIT`).
+pub const DEFAULT_ZONE_STACK_TOP: u64 = 0x0000_7FFF_E000_0000;
+
+/// Default stack size mapped for an executing static ELF64 process (16 KiB = 4 pages).
+pub const DEFAULT_ZONE_STACK_PAGES: u64 = 4;
+
+/// Default virtual vDSO page address exposed via `AT_SYSINFO_EHDR`.
+pub const DEFAULT_ZONE_VDSO_BASE: u64 = 0x0000_7FFF_E800_0000;
+
+/// Default TLS arena base for `PT_TLS` thread blocks (`FS_BASE` / `TPIDR_EL0`).
+pub const DEFAULT_ZONE_TLS_BASE: u64 = 0x0000_7FFF_D000_0000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PagePerm {
+    pub read: bool,
+    pub write: bool,
+    pub exec: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraftExecFault {
+    Unmapped { va: u64 },
+    ReadProtected { va: u64 },
+    WriteProtected { va: u64 },
+    ExecProtected { va: u64 },
+    UnalignedInstructionFetch { pc: u64 },
+    IllegalInstruction { pc: u64, opcode: u32 },
+    StepBudgetExhausted { steps: u64 },
+    Elf(ElfError),
+    Zone(ZoneError),
+    Vfs(VfsError),
+    Graft(GraftError),
+    OutOfMemory,
+}
+
+struct MappedPage {
+    base_va: u64,
+    perm: PagePerm,
+    data: FallibleVec<u8>,
+}
+
+/// Byte-addressable W^X-enforced user address space accounted under `AllocBudget`.
+pub struct UserAddressSpace {
+    pages: FallibleVec<MappedPage>,
+}
+
+impl UserAddressSpace {
+    pub const fn new() -> Self {
+        Self {
+            pages: FallibleVec::new(),
+        }
+    }
+
+    pub fn mapped_page_count(&self) -> usize {
+        self.pages.len()
+    }
+
+    /// Map a zeroed 4 KiB page at `base_va`, structurally forbidding `W && X` (`FOS-INV-11`).
+    pub fn map_page(
+        &mut self,
+        base_va: u64,
+        perm: PagePerm,
+        budget: &mut AllocBudget,
+    ) -> Result<(), GraftExecFault> {
+        if !base_va.is_multiple_of(USER_PAGE_SIZE) {
+            return Err(GraftExecFault::Elf(ElfError::SegmentAlignmentMismatch));
+        }
+        if perm.write && perm.exec {
+            return Err(GraftExecFault::Elf(ElfError::WritableExecutableSegment));
+        }
+        if let Some(pos) = self
+            .pages
+            .as_slice()
+            .iter()
+            .position(|p| p.base_va == base_va)
+        {
+            let existing = self.pages.as_slice()[pos].perm;
+            let merged = PagePerm {
+                read: existing.read || perm.read,
+                write: existing.write || perm.write,
+                exec: existing.exec || perm.exec,
+            };
+            if merged.write && merged.exec {
+                return Err(GraftExecFault::Elf(ElfError::WritableExecutableSegment));
+            }
+            if let Some(pm) = self.pages.get_mut(pos) {
+                pm.perm = merged;
+            }
+            return Ok(());
+        }
+        let mut data = FallibleVec::try_with_capacity(USER_PAGE_SIZE as usize, budget)
+            .map_err(|_| GraftExecFault::OutOfMemory)?;
+        for _ in 0..USER_PAGE_SIZE {
+            data.try_push(0, budget)
+                .map_err(|_| GraftExecFault::OutOfMemory)?;
+        }
+        self.pages
+            .try_push(
+                MappedPage {
+                    base_va,
+                    perm,
+                    data,
+                },
+                budget,
+            )
+            .map_err(|_| GraftExecFault::OutOfMemory)
+    }
+
+    fn find_page(&self, va: u64) -> Option<usize> {
+        let base = va & !(USER_PAGE_SIZE - 1);
+        self.pages.as_slice().iter().position(|p| p.base_va == base)
+    }
+
+    /// Kernel staging write used strictly prior to user entry (copies ELF segments & initial stack).
+    pub fn stage_write(&mut self, va: u64, src: &[u8]) -> Result<(), GraftExecFault> {
+        let mut cur = va;
+        let mut off = 0usize;
+        while off < src.len() {
+            let pos = self
+                .find_page(cur)
+                .ok_or(GraftExecFault::Unmapped { va: cur })?;
+            let page_off = (cur & (USER_PAGE_SIZE - 1)) as usize;
+            let chunk = (USER_PAGE_SIZE as usize - page_off).min(src.len() - off);
+            if let Some(pm) = self.pages.get_mut(pos) {
+                for (j, &b) in src[off..off + chunk].iter().enumerate() {
+                    if let Some(dst) = pm.data.get_mut(page_off + j) {
+                        *dst = b;
+                    }
+                }
+            }
+            cur = cur
+                .checked_add(chunk as u64)
+                .ok_or(GraftExecFault::Unmapped { va: cur })?;
+            off += chunk;
+        }
+        Ok(())
+    }
+
+    /// Fetch 1 instruction byte, requiring `PF_X` (`FOS-INV-11` non-executable stack/data).
+    pub fn fetch_u8(&self, va: u64) -> Result<u8, GraftExecFault> {
+        let pos = self.find_page(va).ok_or(GraftExecFault::Unmapped { va })?;
+        let page = &self.pages.as_slice()[pos];
+        if !page.perm.exec {
+            return Err(GraftExecFault::ExecProtected { va });
+        }
+        let off = (va & (USER_PAGE_SIZE - 1)) as usize;
+        Ok(page.data.as_slice()[off])
+    }
+
+    /// Fetch a little-endian 32-bit instruction word (for `aarch64` / `x86_64` immediates).
+    pub fn fetch_u32_le(&self, va: u64) -> Result<u32, GraftExecFault> {
+        let b0 = self.fetch_u8(va)?;
+        let b1 = self.fetch_u8(va.wrapping_add(1))?;
+        let b2 = self.fetch_u8(va.wrapping_add(2))?;
+        let b3 = self.fetch_u8(va.wrapping_add(3))?;
+        Ok(u32::from_le_bytes([b0, b1, b2, b3]))
+    }
+
+    pub fn fetch_u64_le(&self, va: u64) -> Result<u64, GraftExecFault> {
+        let lo = u64::from(self.fetch_u32_le(va)?);
+        let hi = u64::from(self.fetch_u32_le(va.wrapping_add(4))?);
+        Ok(lo | (hi << 32))
+    }
+
+    /// Read user data bytes, enforcing `PF_R` on every touched page.
+    pub fn read_bytes(&self, va: u64, out: &mut [u8]) -> Result<(), GraftExecFault> {
+        let mut cur = va;
+        let mut off = 0usize;
+        while off < out.len() {
+            let pos = self
+                .find_page(cur)
+                .ok_or(GraftExecFault::Unmapped { va: cur })?;
+            let page = &self.pages.as_slice()[pos];
+            if !page.perm.read {
+                return Err(GraftExecFault::ReadProtected { va: cur });
+            }
+            let page_off = (cur & (USER_PAGE_SIZE - 1)) as usize;
+            let chunk = (USER_PAGE_SIZE as usize - page_off).min(out.len() - off);
+            out[off..off + chunk]
+                .copy_from_slice(&page.data.as_slice()[page_off..page_off + chunk]);
+            cur = cur
+                .checked_add(chunk as u64)
+                .ok_or(GraftExecFault::Unmapped { va: cur })?;
+            off += chunk;
+        }
+        Ok(())
+    }
+
+    /// Write user data bytes, enforcing `PF_W` on every touched page (writing `.text` faults!).
+    pub fn write_bytes(&mut self, va: u64, src: &[u8]) -> Result<(), GraftExecFault> {
+        let mut cur = va;
+        let mut off = 0usize;
+        while off < src.len() {
+            let pos = self
+                .find_page(cur)
+                .ok_or(GraftExecFault::Unmapped { va: cur })?;
+            if !self.pages.as_slice()[pos].perm.write {
+                return Err(GraftExecFault::WriteProtected { va: cur });
+            }
+            let page_off = (cur & (USER_PAGE_SIZE - 1)) as usize;
+            let chunk = (USER_PAGE_SIZE as usize - page_off).min(src.len() - off);
+            if let Some(pm) = self.pages.get_mut(pos) {
+                for (j, &b) in src[off..off + chunk].iter().enumerate() {
+                    if let Some(dst) = pm.data.get_mut(page_off + j) {
+                        *dst = b;
+                    }
+                }
+            }
+            cur = cur
+                .checked_add(chunk as u64)
+                .ok_or(GraftExecFault::Unmapped { va: cur })?;
+            off += chunk;
+        }
+        Ok(())
+    }
+
+    pub fn read_u8(&self, va: u64) -> Result<u8, GraftExecFault> {
+        let mut b = [0u8; 1];
+        self.read_bytes(va, &mut b)?;
+        Ok(b[0])
+    }
+
+    pub fn write_u8(&mut self, va: u64, val: u8) -> Result<(), GraftExecFault> {
+        self.write_bytes(va, &[val])
+    }
+
+    pub fn read_u32_le(&self, va: u64) -> Result<u32, GraftExecFault> {
+        let mut b = [0u8; 4];
+        self.read_bytes(va, &mut b)?;
+        Ok(u32::from_le_bytes(b))
+    }
+
+    pub fn write_u32_le(&mut self, va: u64, val: u32) -> Result<(), GraftExecFault> {
+        self.write_bytes(va, &val.to_le_bytes())
+    }
+
+    pub fn read_u64_le(&self, va: u64) -> Result<u64, GraftExecFault> {
+        let mut b = [0u8; 8];
+        self.read_bytes(va, &mut b)?;
+        Ok(u64::from_le_bytes(b))
+    }
+
+    pub fn write_u64_le(&mut self, va: u64, val: u64) -> Result<(), GraftExecFault> {
+        self.write_bytes(va, &val.to_le_bytes())
+    }
+
+    pub fn read_cstr(
+        &self,
+        va: u64,
+        max_len: usize,
+        budget: &mut AllocBudget,
+    ) -> Result<FallibleVec<u8>, GraftExecFault> {
+        let mut out = FallibleVec::new();
+        for i in 0..max_len {
+            let b = self.read_u8(
+                va.checked_add(i as u64)
+                    .ok_or(GraftExecFault::Unmapped { va })?,
+            )?;
+            if b == 0 {
+                return Ok(out);
+            }
+            out.try_push(b, budget)
+                .map_err(|_| GraftExecFault::OutOfMemory)?;
+        }
+        Err(GraftExecFault::ReadProtected { va })
+    }
+}
+
+impl Default for UserAddressSpace {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+enum ZoneFdKind {
+    Stdin {
+        offset: usize,
+    },
+    Stdout,
+    Stderr,
+    VfsFile {
+        vfs_handle: u64,
+        node_key: NodeKey,
+        offset: usize,
+        can_read: bool,
+        can_write: bool,
+    },
+    GraftPipeRead {
+        graft_fd: i32,
+    },
+    GraftPipeWrite {
+        graft_fd: i32,
+    },
+    Memfd {
+        data: FallibleVec<u8>,
+        offset: usize,
+    },
+}
+
+struct ZoneFdSlot {
+    fd: i32,
+    open: bool,
+    kind: ZoneFdKind,
+}
+
+struct ZoneProcIo<'a> {
+    pid: u64,
+    isa: TargetIsa,
+    zone_id_u64: u64,
+    zone_root_rights: Rights,
+    zone_root_dir_handle: u64,
+    zone_root_key: NodeKey,
+    uid: u32,
+    gid: u32,
+    stdin: &'a [u8],
+    stdout: FallibleVec<u8>,
+    stderr: FallibleVec<u8>,
+    fds: FallibleVec<ZoneFdSlot>,
+    next_inode_id: u64,
+    exited: Option<i32>,
+    syscalls_executed: u64,
+    fsync_calls: u64,
+}
+
+impl<'a> ZoneProcIo<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn try_new(
+        pid: u64,
+        isa: TargetIsa,
+        zone_id_u64: u64,
+        zone_root_rights: Rights,
+        zone_root_dir_handle: u64,
+        zone_root_key: NodeKey,
+        next_inode_id: u64,
+        stdin: &'a [u8],
+        budget: &mut AllocBudget,
+    ) -> Result<Self, GraftExecFault> {
+        let mut fds = FallibleVec::new();
+        for (fd, kind) in [
+            (0, ZoneFdKind::Stdin { offset: 0 }),
+            (1, ZoneFdKind::Stdout),
+            (2, ZoneFdKind::Stderr),
+        ] {
+            fds.try_push(
+                ZoneFdSlot {
+                    fd,
+                    open: true,
+                    kind,
+                },
+                budget,
+            )
+            .map_err(|_| GraftExecFault::OutOfMemory)?;
+        }
+        Ok(Self {
+            pid,
+            isa,
+            zone_id_u64,
+            zone_root_rights,
+            zone_root_dir_handle,
+            zone_root_key,
+            uid: 1000,
+            gid: 1000,
+            stdin,
+            stdout: FallibleVec::new(),
+            stderr: FallibleVec::new(),
+            fds,
+            next_inode_id,
+            exited: None,
+            syscalls_executed: 0,
+            fsync_calls: 0,
+        })
+    }
+
+    fn alloc_lowest_fd(&self) -> i32 {
+        let mut cand = 0i32;
+        loop {
+            let used = self
+                .fds
+                .as_slice()
+                .iter()
+                .any(|f| f.open && f.fd == cand);
+            if !used {
+                return cand;
+            }
+            cand += 1;
+        }
+    }
+
+    fn find_open_fd_pos(&self, fd: i32) -> Option<usize> {
+        self.fds
+            .as_slice()
+            .iter()
+            .position(|f| f.open && f.fd == fd)
+    }
+
+    fn close_all(&mut self, vfs: &mut VfsRuntime, graft: &mut GraftTier0Runtime) {
+        for i in 0..self.fds.len() {
+            if !self.fds.as_slice()[i].open {
+                continue;
+            }
+            if let Some(slot) = self.fds.get_mut(i) {
+                slot.open = false;
+                match slot.kind {
+                    ZoneFdKind::VfsFile { vfs_handle, .. } => {
+                        let _ = vfs.close_handle(vfs_handle);
+                    }
+                    ZoneFdKind::GraftPipeRead { graft_fd }
+                    | ZoneFdKind::GraftPipeWrite { graft_fd } => {
+                        let _ = graft.sys_close(self.pid, graft_fd);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn write_fd_bytes(
+        &mut self,
+        fd: i32,
+        src: &[u8],
+        pos_override: Option<usize>,
+        vfs: &mut VfsRuntime,
+        graft: &mut GraftTier0Runtime,
+        budget: &mut AllocBudget,
+    ) -> i64 {
+        let Some(slot_pos) = self.find_open_fd_pos(fd) else {
+            return -EBADF;
+        };
+        let pid = self.pid;
+        enum Action {
+            Stdout,
+            Stderr,
+            Vfs {
+                vfs_handle: u64,
+                offset: usize,
+                can_write: bool,
+            },
+            Pipe {
+                graft_fd: i32,
+            },
+            Memfd,
+            Denied(i64),
+        }
+        let action = match &self.fds.as_slice()[slot_pos].kind {
+            ZoneFdKind::Stdin { .. } | ZoneFdKind::GraftPipeRead { .. } => Action::Denied(-EBADF),
+            ZoneFdKind::Stdout => {
+                if pos_override.is_some() {
+                    Action::Denied(-ESPIPE)
+                } else {
+                    Action::Stdout
+                }
+            }
+            ZoneFdKind::Stderr => {
+                if pos_override.is_some() {
+                    Action::Denied(-ESPIPE)
+                } else {
+                    Action::Stderr
+                }
+            }
+            ZoneFdKind::VfsFile {
+                vfs_handle,
+                offset,
+                can_write,
+                ..
+            } => Action::Vfs {
+                vfs_handle: *vfs_handle,
+                offset: pos_override.unwrap_or(*offset),
+                can_write: *can_write,
+            },
+            ZoneFdKind::GraftPipeWrite { graft_fd } => {
+                if pos_override.is_some() {
+                    Action::Denied(-ESPIPE)
+                } else {
+                    Action::Pipe {
+                        graft_fd: *graft_fd,
+                    }
+                }
+            }
+            ZoneFdKind::Memfd { .. } => Action::Memfd,
+        };
+        match action {
+            Action::Denied(err) => err,
+            Action::Stdout => {
+                for &b in src {
+                    if self.stdout.try_push(b, budget).is_err() {
+                        return -ENOMEM;
+                    }
+                }
+                src.len() as i64
+            }
+            Action::Stderr => {
+                for &b in src {
+                    if self.stderr.try_push(b, budget).is_err() {
+                        return -ENOMEM;
+                    }
+                }
+                src.len() as i64
+            }
+            Action::Vfs {
+                vfs_handle,
+                offset,
+                can_write,
+            } => {
+                if !can_write {
+                    return -EBADF;
+                }
+                match vfs.write_file(vfs_handle, offset, src) {
+                    Ok(n) => {
+                        if pos_override.is_none()
+                            && let Some(slot) = self.fds.get_mut(slot_pos)
+                            && let ZoneFdKind::VfsFile { offset: off, .. } = &mut slot.kind
+                        {
+                            *off = off.saturating_add(n);
+                        }
+                        n as i64
+                    }
+                    Err(VfsError::PermissionDenied) => -EACCES,
+                    Err(_) => -EINVAL,
+                }
+            }
+            Action::Pipe { graft_fd } => match graft.pipe_write(pid, graft_fd, src) {
+                Ok(n) => n as i64,
+                Err(GraftError::Errno(e)) => -e,
+                Err(_) => -EINVAL,
+            },
+            Action::Memfd => {
+                if let Some(slot) = self.fds.get_mut(slot_pos)
+                    && let ZoneFdKind::Memfd { data, offset } = &mut slot.kind
+                {
+                    let start = pos_override.unwrap_or(*offset);
+                    let Some(end) = start.checked_add(src.len()) else {
+                        return -EINVAL;
+                    };
+                    if end > 4096 {
+                        return -ENOMEM;
+                    }
+                    while data.len() < end {
+                        if data.try_push(0, budget).is_err() {
+                            return -ENOMEM;
+                        }
+                    }
+                    for (j, &b) in src.iter().enumerate() {
+                        if let Some(dst) = data.get_mut(start + j) {
+                            *dst = b;
+                        }
+                    }
+                    if pos_override.is_none() {
+                        *offset = end;
+                    }
+                    src.len() as i64
+                } else {
+                    -EBADF
+                }
+            }
+        }
+    }
+
+    fn read_fd_bytes(
+        &mut self,
+        fd: i32,
+        dst: &mut [u8],
+        pos_override: Option<usize>,
+        vfs: &VfsRuntime,
+        graft: &mut GraftTier0Runtime,
+    ) -> i64 {
+        let Some(slot_pos) = self.find_open_fd_pos(fd) else {
+            return -EBADF;
+        };
+        let pid = self.pid;
+        enum Action {
+            Stdin { offset: usize },
+            Vfs {
+                node_key: NodeKey,
+                offset: usize,
+                can_read: bool,
+            },
+            Pipe { graft_fd: i32 },
+            Memfd,
+            Denied(i64),
+        }
+        let action = match &self.fds.as_slice()[slot_pos].kind {
+            ZoneFdKind::Stdout | ZoneFdKind::Stderr | ZoneFdKind::GraftPipeWrite { .. } => {
+                Action::Denied(-EBADF)
+            }
+            ZoneFdKind::Stdin { offset } => {
+                if pos_override.is_some() {
+                    Action::Denied(-ESPIPE)
+                } else {
+                    Action::Stdin { offset: *offset }
+                }
+            }
+            ZoneFdKind::VfsFile {
+                node_key,
+                offset,
+                can_read,
+                ..
+            } => Action::Vfs {
+                node_key: *node_key,
+                offset: pos_override.unwrap_or(*offset),
+                can_read: *can_read,
+            },
+            ZoneFdKind::GraftPipeRead { graft_fd } => {
+                if pos_override.is_some() {
+                    Action::Denied(-ESPIPE)
+                } else {
+                    Action::Pipe {
+                        graft_fd: *graft_fd,
+                    }
+                }
+            }
+            ZoneFdKind::Memfd { .. } => Action::Memfd,
+        };
+        match action {
+            Action::Denied(e) => e,
+            Action::Stdin { offset } => {
+                let avail = self.stdin.len().saturating_sub(offset);
+                let n = dst.len().min(avail);
+                dst[..n].copy_from_slice(&self.stdin[offset..offset + n]);
+                if let Some(slot) = self.fds.get_mut(slot_pos)
+                    && let ZoneFdKind::Stdin { offset: off } = &mut slot.kind
+                {
+                    *off = off.saturating_add(n);
+                }
+                n as i64
+            }
+            Action::Vfs {
+                node_key,
+                offset,
+                can_read,
+            } => {
+                if !can_read {
+                    return -EBADF;
+                }
+                let Ok(node) = vfs.node(node_key) else {
+                    return -EBADF;
+                };
+                if node.unlinked || node.kind != NodeKind::File {
+                    return -EINVAL;
+                }
+                let avail = node.size_bytes.saturating_sub(offset);
+                let n = dst.len().min(avail);
+                dst[..n].copy_from_slice(&node.data[offset..offset + n]);
+                if pos_override.is_none()
+                    && let Some(slot) = self.fds.get_mut(slot_pos)
+                    && let ZoneFdKind::VfsFile { offset: off, .. } = &mut slot.kind
+                {
+                    *off = off.saturating_add(n);
+                }
+                n as i64
+            }
+            Action::Pipe { graft_fd } => match graft.pipe_read(pid, graft_fd, dst) {
+                Ok(n) => n as i64,
+                Err(GraftError::Errno(e)) => -e,
+                Err(_) => -EINVAL,
+            },
+            Action::Memfd => {
+                if let Some(slot) = self.fds.get_mut(slot_pos)
+                    && let ZoneFdKind::Memfd { data, offset } = &mut slot.kind
+                {
+                    let start = pos_override.unwrap_or(*offset);
+                    let avail = data.len().saturating_sub(start);
+                    let n = dst.len().min(avail);
+                    dst[..n].copy_from_slice(&data.as_slice()[start..start + n]);
+                    if pos_override.is_none() {
+                        *offset = start.saturating_add(n);
+                    }
+                    n as i64
+                } else {
+                    -EBADF
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_syscall(
+        &mut self,
+        nr: u64,
+        args: [u64; 6],
+        mem: &mut UserAddressSpace,
+        vfs: &mut VfsRuntime,
+        graft: &mut GraftTier0Runtime,
+        budget: &mut AllocBudget,
+    ) -> Result<i64, GraftExecFault> {
+        self.syscalls_executed += 1;
+        // Published Linux process-exit ABI (`_exit(2)`, `exit_group(2)`).
+        if matches!(
+            (self.isa, nr),
+            (TargetIsa::X86_64, SYS_EXIT_X86_64 | SYS_EXIT_GROUP_X86_64)
+                | (TargetIsa::Aarch64, SYS_EXIT_AARCH64 | SYS_EXIT_GROUP_AARCH64)
+        ) {
+            self.exited = Some((args[0] & 0xFF) as i32);
+            return Ok(0);
+        }
+
+        let Some(call) = decode_probed_syscall(self.isa, nr) else {
+            // Unfiltered unknown syscall -> record gap via GraftTier0Runtime and return -ENOSYS!
+            let res = graft
+                .dispatch_raw_trap(self.pid, nr, budget)
+                .map_err(GraftExecFault::Graft)?;
+            return Ok(res);
+        };
+
+        match call {
+            Tier0Call::Getpid
+            | Tier0Call::Getppid
+            | Tier0Call::Getuid
+            | Tier0Call::Geteuid
+            | Tier0Call::Getgid
+            | Tier0Call::Getegid => graft
+                .dispatch_raw_trap(self.pid, nr, budget)
+                .map_err(GraftExecFault::Graft),
+
+            Tier0Call::Uname => {
+                // POSIX `struct utsname`: 5 x 65-byte NUL-padded fields (325 bytes; Linux adds 65-byte domainname = 390).
+                let uts_ptr = args[0];
+                let mut buf = [0u8; 390];
+                let machine: &[u8] = match self.isa {
+                    TargetIsa::X86_64 => b"x86_64",
+                    TargetIsa::Aarch64 => b"aarch64",
+                };
+                let fields: [&[u8]; 6] = [
+                    b"Linux",
+                    b"frankenos-zone",
+                    b"6.12.0-frankenos-graft",
+                    b"#1 FrankenOS Graft",
+                    machine,
+                    b"(none)",
+                ];
+                for (idx, field) in fields.iter().enumerate() {
+                    let start = idx * 65;
+                    let n = field.len().min(64);
+                    buf[start..start + n].copy_from_slice(&field[..n]);
+                }
+                if mem.write_bytes(uts_ptr, &buf).is_err() {
+                    return Ok(-EFAULT);
+                }
+                Ok(0)
+            }
+
+            Tier0Call::Getcwd => {
+                let (buf_ptr, size) = (args[0], args[1] as usize);
+                let cwd = b"/\0";
+                if size < cwd.len() {
+                    return Ok(-ERANGE);
+                }
+                if mem.write_bytes(buf_ptr, cwd).is_err() {
+                    return Ok(-EFAULT);
+                }
+                Ok(cwd.len() as i64)
+            }
+
+            Tier0Call::Openat => {
+                let (_dirfd, path_ptr, flags) = (args[0] as i64, args[1], args[2]);
+                let raw = match mem.read_cstr(path_ptr, 256, budget) {
+                    Ok(v) => v,
+                    Err(_) => return Ok(-EFAULT),
+                };
+                let Ok(path_str) = core::str::from_utf8(raw.as_slice()) else {
+                    return Ok(-EINVAL);
+                };
+                // Strip leading `/` for zone-root relative resolution, preserving any `..` escape attempt!
+                let rel = path_str.trim_start_matches('/');
+                if rel.is_empty() {
+                    return Ok(-EINVAL);
+                }
+                let accmode = flags & 3;
+                let want_read = accmode == O_RDONLY || accmode == O_RDWR;
+                let want_write = accmode == O_WRONLY || accmode == O_RDWR;
+                let want_creat = (flags & O_CREAT) != 0;
+                let want_trunc = (flags & O_TRUNC) != 0;
+
+                let mut req_rights = Rights::NONE;
+                if want_read {
+                    req_rights = req_rights.union(Rights::READ);
+                }
+                if want_write {
+                    req_rights = req_rights.union(Rights::WRITE);
+                }
+                // Doctrine C12: a Linux zone NEVER obtains rights outside its zone capability grant!
+                if !req_rights.is_subset_of(self.zone_root_rights) {
+                    return Ok(-EACCES);
+                }
+
+                let node_key = match vfs.resolve_beneath(self.zone_root_dir_handle, rel) {
+                    Ok(k) => k,
+                    Err(VfsError::EscapeAboveCapability | VfsError::SymlinkEscapeRefused) => {
+                        return Ok(-EPERM);
+                    }
+                    Err(VfsError::NotFound) if want_creat && want_write => {
+                        // Create new file strictly beneath `zone_root_dir_handle`!
+                        let (parent_key, leaf) = match rel.rsplit_once('/') {
+                            Some((p, f)) => {
+                                match vfs.resolve_beneath(self.zone_root_dir_handle, p) {
+                                    Ok(pk) => (pk, f),
+                                    Err(
+                                        VfsError::EscapeAboveCapability
+                                        | VfsError::SymlinkEscapeRefused,
+                                    ) => return Ok(-EPERM),
+                                    Err(VfsError::NotFound) => return Ok(-ENOENT),
+                                    Err(_) => return Ok(-EINVAL),
+                                }
+                            }
+                            None => (self.zone_root_key, rel),
+                        };
+                        let ino = self.next_inode_id;
+                        self.next_inode_id += 1;
+                        match vfs.create_entry(
+                            parent_key,
+                            leaf,
+                            ino,
+                            NodeKind::File,
+                            None,
+                            self.uid,
+                            self.gid,
+                            0o644,
+                            0,
+                            budget,
+                        ) {
+                            Ok(k) => k,
+                            Err(VfsError::AlreadyExists) => return Ok(-EEXIST),
+                            Err(VfsError::OutOfMemory) => return Ok(-ENOMEM),
+                            Err(_) => return Ok(-EINVAL),
+                        }
+                    }
+                    Err(VfsError::NotFound) => return Ok(-ENOENT),
+                    Err(VfsError::PermissionDenied | VfsError::LabelDenied) => return Ok(-EACCES),
+                    Err(_) => return Ok(-EINVAL),
+                };
+
+                let vfs_handle = match vfs.open_node(
+                    self.pid,
+                    self.zone_id_u64,
+                    node_key,
+                    req_rights,
+                    0,
+                    Some(PosixCred {
+                        uid: self.uid,
+                        gid: self.gid,
+                    }),
+                    budget,
+                ) {
+                    Ok(h) => h,
+                    Err(VfsError::PermissionDenied | VfsError::LabelDenied) => return Ok(-EACCES),
+                    Err(VfsError::OutOfMemory) => return Ok(-ENOMEM),
+                    Err(_) => return Ok(-EINVAL),
+                };
+
+                if want_trunc && want_write && vfs.truncate_file(vfs_handle, 0).is_err() {
+                    let _ = vfs.close_handle(vfs_handle);
+                    return Ok(-EACCES);
+                }
+
+                let fd = self.alloc_lowest_fd();
+                if self
+                    .fds
+                    .try_push(
+                        ZoneFdSlot {
+                            fd,
+                            open: true,
+                            kind: ZoneFdKind::VfsFile {
+                                vfs_handle,
+                                node_key,
+                                offset: 0,
+                                can_read: want_read,
+                                can_write: want_write,
+                            },
+                        },
+                        budget,
+                    )
+                    .is_err()
+                {
+                    let _ = vfs.close_handle(vfs_handle);
+                    return Ok(-ENOMEM);
+                }
+                Ok(i64::from(fd))
+            }
+
+            Tier0Call::Read | Tier0Call::Pread64 => {
+                let fd = args[0] as i32;
+                let buf_ptr = args[1];
+                let count = (args[2] as usize).min(VFS_FILE_MAX_BYTES);
+                let pos_override = if call == Tier0Call::Pread64 {
+                    let off = args[3] as i64;
+                    if off < 0 {
+                        return Ok(-EINVAL);
+                    }
+                    Some(off as usize)
+                } else {
+                    None
+                };
+                let mut tmp = [0u8; VFS_FILE_MAX_BYTES];
+                let n = self.read_fd_bytes(fd, &mut tmp[..count], pos_override, vfs, graft);
+                if n < 0 {
+                    return Ok(n);
+                }
+                if mem.write_bytes(buf_ptr, &tmp[..n as usize]).is_err() {
+                    return Ok(-EFAULT);
+                }
+                Ok(n)
+            }
+
+            Tier0Call::Write | Tier0Call::Pwrite64 => {
+                let fd = args[0] as i32;
+                let buf_ptr = args[1];
+                let count = (args[2] as usize).min(VFS_FILE_MAX_BYTES);
+                let pos_override = if call == Tier0Call::Pwrite64 {
+                    let off = args[3] as i64;
+                    if off < 0 {
+                        return Ok(-EINVAL);
+                    }
+                    Some(off as usize)
+                } else {
+                    None
+                };
+                let mut tmp = [0u8; VFS_FILE_MAX_BYTES];
+                if mem.read_bytes(buf_ptr, &mut tmp[..count]).is_err() {
+                    return Ok(-EFAULT);
+                }
+                Ok(self.write_fd_bytes(fd, &tmp[..count], pos_override, vfs, graft, budget))
+            }
+
+            Tier0Call::Readv => {
+                let fd = args[0] as i32;
+                let iov_ptr = args[1];
+                let iovcnt = args[2] as usize;
+                if iovcnt > 64 {
+                    return Ok(-EINVAL);
+                }
+                let mut total = 0i64;
+                for i in 0..iovcnt {
+                    let entry_va = iov_ptr.wrapping_add((i * 16) as u64);
+                    let Ok(base) = mem.read_u64_le(entry_va) else {
+                        return Ok(-EFAULT);
+                    };
+                    let Ok(len) = mem.read_u64_le(entry_va.wrapping_add(8)) else {
+                        return Ok(-EFAULT);
+                    };
+                    let want = (len as usize).min(VFS_FILE_MAX_BYTES);
+                    if want == 0 {
+                        continue;
+                    }
+                    let mut tmp = [0u8; VFS_FILE_MAX_BYTES];
+                    let n = self.read_fd_bytes(fd, &mut tmp[..want], None, vfs, graft);
+                    if n < 0 {
+                        return Ok(if total > 0 { total } else { n });
+                    }
+                    if mem.write_bytes(base, &tmp[..n as usize]).is_err() {
+                        return Ok(-EFAULT);
+                    }
+                    total += n;
+                    if (n as usize) < want {
+                        break;
+                    }
+                }
+                Ok(total)
+            }
+
+            Tier0Call::Writev => {
+                let fd = args[0] as i32;
+                let iov_ptr = args[1];
+                let iovcnt = args[2] as usize;
+                if iovcnt > 64 {
+                    return Ok(-EINVAL);
+                }
+                let mut total = 0i64;
+                for i in 0..iovcnt {
+                    let entry_va = iov_ptr.wrapping_add((i * 16) as u64);
+                    let Ok(base) = mem.read_u64_le(entry_va) else {
+                        return Ok(-EFAULT);
+                    };
+                    let Ok(len) = mem.read_u64_le(entry_va.wrapping_add(8)) else {
+                        return Ok(-EFAULT);
+                    };
+                    let want = (len as usize).min(VFS_FILE_MAX_BYTES);
+                    if want == 0 {
+                        continue;
+                    }
+                    let mut tmp = [0u8; VFS_FILE_MAX_BYTES];
+                    if mem.read_bytes(base, &mut tmp[..want]).is_err() {
+                        return Ok(-EFAULT);
+                    }
+                    let n = self.write_fd_bytes(fd, &tmp[..want], None, vfs, graft, budget);
+                    if n < 0 {
+                        return Ok(if total > 0 { total } else { n });
+                    }
+                    total += n;
+                }
+                Ok(total)
+            }
+
+            Tier0Call::Lseek => {
+                let fd = args[0] as i32;
+                let delta = args[1] as i64;
+                let whence = args[2];
+                let Some(pos) = self.find_open_fd_pos(fd) else {
+                    return Ok(-EBADF);
+                };
+                let (cur_off, cur_size) = match &self.fds.as_slice()[pos].kind {
+                    ZoneFdKind::VfsFile {
+                        node_key, offset, ..
+                    } => {
+                        let Ok(node) = vfs.node(*node_key) else {
+                            return Ok(-EBADF);
+                        };
+                        (*offset as i64, node.size_bytes as i64)
+                    }
+                    ZoneFdKind::Memfd { data, offset } => (*offset as i64, data.len() as i64),
+                    _ => return Ok(-ESPIPE),
+                };
+                let new_off = match whence {
+                    SEEK_SET => delta,
+                    SEEK_CUR => cur_off.saturating_add(delta),
+                    SEEK_END => cur_size.saturating_add(delta),
+                    _ => return Ok(-EINVAL),
+                };
+                if new_off < 0 {
+                    return Ok(-EINVAL);
+                }
+                if let Some(slot) = self.fds.get_mut(pos) {
+                    match &mut slot.kind {
+                        ZoneFdKind::VfsFile { offset, .. } | ZoneFdKind::Memfd { offset, .. } => {
+                            *offset = new_off as usize;
+                        }
+                        _ => return Ok(-ESPIPE),
+                    }
+                }
+                Ok(new_off)
+            }
+
+            Tier0Call::Ftruncate => {
+                let fd = args[0] as i32;
+                let new_len = args[1] as i64;
+                if new_len < 0 {
+                    return Ok(-EINVAL);
+                }
+                let Some(pos) = self.find_open_fd_pos(fd) else {
+                    return Ok(-EBADF);
+                };
+                let new_size = new_len as usize;
+                match &self.fds.as_slice()[pos].kind {
+                    ZoneFdKind::VfsFile { vfs_handle, .. } => {
+                        let h = *vfs_handle;
+                        match vfs.truncate_file(h, new_size) {
+                            Ok(()) => Ok(0),
+                            Err(VfsError::PermissionDenied) => Ok(-EACCES),
+                            Err(_) => Ok(-EINVAL),
+                        }
+                    }
+                    ZoneFdKind::Memfd { .. } => {
+                        if new_size > 4096 {
+                            return Ok(-ENOMEM);
+                        }
+                        if let Some(slot) = self.fds.get_mut(pos)
+                            && let ZoneFdKind::Memfd { data, .. } = &mut slot.kind
+                        {
+                            while data.len() > new_size {
+                                let _ = data.pop();
+                            }
+                            while data.len() < new_size {
+                                if data.try_push(0, budget).is_err() {
+                                    return Ok(-ENOMEM);
+                                }
+                            }
+                            return Ok(0);
+                        }
+                        Ok(-EBADF)
+                    }
+                    _ => Ok(-EINVAL),
+                }
+            }
+
+            Tier0Call::Fsync | Tier0Call::Fdatasync => {
+                let fd = args[0] as i32;
+                let Some(pos) = self.find_open_fd_pos(fd) else {
+                    return Ok(-EBADF);
+                };
+                match &self.fds.as_slice()[pos].kind {
+                    ZoneFdKind::VfsFile { .. } | ZoneFdKind::Memfd { .. } => {
+                        self.fsync_calls += 1;
+                        Ok(0)
+                    }
+                    _ => Ok(-EINVAL),
+                }
+            }
+
+            Tier0Call::Close => {
+                let fd = args[0] as i32;
+                let Some(pos) = self.find_open_fd_pos(fd) else {
+                    return Ok(-EBADF);
+                };
+                if let Some(slot) = self.fds.get_mut(pos) {
+                    slot.open = false;
+                    match slot.kind {
+                        ZoneFdKind::VfsFile { vfs_handle, .. } => {
+                            let _ = vfs.close_handle(vfs_handle);
+                        }
+                        ZoneFdKind::GraftPipeRead { graft_fd }
+                        | ZoneFdKind::GraftPipeWrite { graft_fd } => {
+                            let _ = graft.sys_close(self.pid, graft_fd);
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(0)
+            }
+
+            Tier0Call::Pipe2 => {
+                let fds_ptr = args[0];
+                let flags = args[1];
+                let cloexec = (flags & O_CLOEXEC) != 0;
+                let (gr, gw) = match graft.sys_pipe2(self.pid, cloexec, budget) {
+                    Ok(pair) => pair,
+                    Err(GraftError::OutOfMemory) => return Ok(-ENOMEM),
+                    Err(_) => return Ok(-EINVAL),
+                };
+                let r_fd = self.alloc_lowest_fd();
+                if self
+                    .fds
+                    .try_push(
+                        ZoneFdSlot {
+                            fd: r_fd,
+                            open: true,
+                            kind: ZoneFdKind::GraftPipeRead { graft_fd: gr },
+                        },
+                        budget,
+                    )
+                    .is_err()
+                {
+                    let _ = graft.sys_close(self.pid, gr);
+                    let _ = graft.sys_close(self.pid, gw);
+                    return Ok(-ENOMEM);
+                }
+                let w_fd = self.alloc_lowest_fd();
+                if self
+                    .fds
+                    .try_push(
+                        ZoneFdSlot {
+                            fd: w_fd,
+                            open: true,
+                            kind: ZoneFdKind::GraftPipeWrite { graft_fd: gw },
+                        },
+                        budget,
+                    )
+                    .is_err()
+                {
+                    let _ = self.fds.pop();
+                    let _ = graft.sys_close(self.pid, gr);
+                    let _ = graft.sys_close(self.pid, gw);
+                    return Ok(-ENOMEM);
+                }
+                let mut pair_bytes = [0u8; 8];
+                pair_bytes[0..4].copy_from_slice(&r_fd.to_le_bytes());
+                pair_bytes[4..8].copy_from_slice(&w_fd.to_le_bytes());
+                if mem.write_bytes(fds_ptr, &pair_bytes).is_err() {
+                    let _ = self.fds.pop();
+                    let _ = self.fds.pop();
+                    let _ = graft.sys_close(self.pid, gr);
+                    let _ = graft.sys_close(self.pid, gw);
+                    return Ok(-EFAULT);
+                }
+                Ok(0)
+            }
+
+            Tier0Call::MemfdCreate => {
+                let name_ptr = args[0];
+                if mem.read_cstr(name_ptr, 128, budget).is_err() {
+                    return Ok(-EFAULT);
+                }
+                let fd = self.alloc_lowest_fd();
+                if self
+                    .fds
+                    .try_push(
+                        ZoneFdSlot {
+                            fd,
+                            open: true,
+                            kind: ZoneFdKind::Memfd {
+                                data: FallibleVec::new(),
+                                offset: 0,
+                            },
+                        },
+                        budget,
+                    )
+                    .is_err()
+                {
+                    return Ok(-ENOMEM);
+                }
+                Ok(i64::from(fd))
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Clean-Room Safe x86_64 Static ELF64 Stepper (`#![no_std]`, `#![forbid(unsafe_code)]`)
+// ============================================================================
+
+struct X86Cpu {
+    regs: [u64; 16], // 0=rax,1=rcx,2=rdx,3=rbx,4=rsp,5=rbp,6=rsi,7=rdi,8..15=r8..r15
+    rip: u64,
+    zf: bool,
+    sf: bool,
+    cf: bool,
+    of: bool,
+}
+
+enum X86Operand {
+    Reg(usize),
+    Mem(u64),
+}
+
+impl X86Cpu {
+    fn new(entry_va: u64, initial_sp: u64) -> Self {
+        let mut regs = [0u64; 16];
+        regs[4] = initial_sp;
+        Self {
+            regs,
+            rip: entry_va,
+            zf: false,
+            sf: false,
+            cf: false,
+            of: false,
+        }
+    }
+
+    fn fetch_u8(&mut self, mem: &UserAddressSpace) -> Result<u8, GraftExecFault> {
+        let b = mem.fetch_u8(self.rip)?;
+        self.rip = self.rip.wrapping_add(1);
+        Ok(b)
+    }
+
+    fn fetch_i8(&mut self, mem: &UserAddressSpace) -> Result<i8, GraftExecFault> {
+        Ok(self.fetch_u8(mem)? as i8)
+    }
+
+    fn fetch_u32(&mut self, mem: &UserAddressSpace) -> Result<u32, GraftExecFault> {
+        let v = mem.fetch_u32_le(self.rip)?;
+        self.rip = self.rip.wrapping_add(4);
+        Ok(v)
+    }
+
+    fn fetch_u64(&mut self, mem: &UserAddressSpace) -> Result<u64, GraftExecFault> {
+        let v = mem.fetch_u64_le(self.rip)?;
+        self.rip = self.rip.wrapping_add(8);
+        Ok(v)
+    }
+
+    fn decode_modrm(
+        &mut self,
+        mem: &UserAddressSpace,
+        rex_r: bool,
+        rex_x: bool,
+        rex_b: bool,
+    ) -> Result<(usize, X86Operand), GraftExecFault> {
+        let modrm = self.fetch_u8(mem)?;
+        let md = modrm >> 6;
+        let reg = (((modrm >> 3) & 7) as usize) | if rex_r { 8 } else { 0 };
+        let rm_low = (modrm & 7) as usize;
+        let rm = rm_low | if rex_b { 8 } else { 0 };
+
+        if md == 3 {
+            return Ok((reg, X86Operand::Reg(rm)));
+        }
+        if md == 0 && rm_low == 5 {
+            let disp = self.fetch_u32(mem)? as i32 as i64;
+            let addr = self.rip.wrapping_add(disp as u64);
+            return Ok((reg, X86Operand::Mem(addr)));
+        }
+        let mut addr = if rm_low == 4 {
+            // SIB byte
+            let sib = self.fetch_u8(mem)?;
+            let scale = 1u64 << (sib >> 6);
+            let idx_low = ((sib >> 3) & 7) as usize;
+            let idx = idx_low | if rex_x { 8 } else { 0 };
+            let base_low = (sib & 7) as usize;
+            let base = base_low | if rex_b { 8 } else { 0 };
+            let base_val = if md == 0 && base_low == 5 {
+                self.fetch_u32(mem)? as i32 as i64 as u64
+            } else {
+                self.regs[base]
+            };
+            let idx_val = if idx == 4 {
+                0
+            } else {
+                self.regs[idx].wrapping_mul(scale)
+            };
+            base_val.wrapping_add(idx_val)
+        } else {
+            self.regs[rm]
+        };
+        match md {
+            1 => {
+                let d = i64::from(self.fetch_i8(mem)?);
+                addr = addr.wrapping_add(d as u64);
+            }
+            2 => {
+                let d = i64::from(self.fetch_u32(mem)? as i32);
+                addr = addr.wrapping_add(d as u64);
+            }
+            _ => {}
+        }
+        Ok((reg, X86Operand::Mem(addr)))
+    }
+
+    fn read_op(
+        &self,
+        op: &X86Operand,
+        is_64: bool,
+        mem: &UserAddressSpace,
+    ) -> Result<u64, GraftExecFault> {
+        match *op {
+            X86Operand::Reg(r) => {
+                if is_64 {
+                    Ok(self.regs[r])
+                } else {
+                    Ok(u64::from(self.regs[r] as u32))
+                }
+            }
+            X86Operand::Mem(addr) => {
+                if is_64 {
+                    mem.read_u64_le(addr)
+                } else {
+                    Ok(u64::from(mem.read_u32_le(addr)?))
+                }
+            }
+        }
+    }
+
+    fn write_op(
+        &mut self,
+        op: &X86Operand,
+        val: u64,
+        is_64: bool,
+        mem: &mut UserAddressSpace,
+    ) -> Result<(), GraftExecFault> {
+        match *op {
+            X86Operand::Reg(r) => {
+                self.regs[r] = if is_64 { val } else { u64::from(val as u32) };
+                Ok(())
+            }
+            X86Operand::Mem(addr) => {
+                if is_64 {
+                    mem.write_u64_le(addr, val)
+                } else {
+                    mem.write_u32_le(addr, val as u32)
+                }
+            }
+        }
+    }
+
+    fn set_sub_flags(&mut self, a: u64, b: u64, is_64: bool) -> u64 {
+        if is_64 {
+            let (res, borrow) = a.overflowing_sub(b);
+            let (_, ov) = (a as i64).overflowing_sub(b as i64);
+            self.zf = res == 0;
+            self.sf = (res as i64) < 0;
+            self.cf = borrow;
+            self.of = ov;
+            res
+        } else {
+            let (a32, b32) = (a as u32, b as u32);
+            let (res, borrow) = a32.overflowing_sub(b32);
+            let (_, ov) = (a32 as i32).overflowing_sub(b32 as i32);
+            self.zf = res == 0;
+            self.sf = (res as i32) < 0;
+            self.cf = borrow;
+            self.of = ov;
+            u64::from(res)
+        }
+    }
+
+    fn set_add_flags(&mut self, a: u64, b: u64, is_64: bool) -> u64 {
+        if is_64 {
+            let (res, carry) = a.overflowing_add(b);
+            let (_, ov) = (a as i64).overflowing_add(b as i64);
+            self.zf = res == 0;
+            self.sf = (res as i64) < 0;
+            self.cf = carry;
+            self.of = ov;
+            res
+        } else {
+            let (a32, b32) = (a as u32, b as u32);
+            let (res, carry) = a32.overflowing_add(b32);
+            let (_, ov) = (a32 as i32).overflowing_add(b32 as i32);
+            self.zf = res == 0;
+            self.sf = (res as i32) < 0;
+            self.cf = carry;
+            self.of = ov;
+            u64::from(res)
+        }
+    }
+
+    fn set_logic_flags(&mut self, res: u64, is_64: bool) -> u64 {
+        let masked = if is_64 { res } else { u64::from(res as u32) };
+        self.zf = masked == 0;
+        self.sf = if is_64 {
+            (masked as i64) < 0
+        } else {
+            (masked as i32) < 0
+        };
+        self.cf = false;
+        self.of = false;
+        masked
+    }
+
+    fn eval_cc(&self, cc: u8) -> bool {
+        match cc & 0x0F {
+            0x2 => self.cf,                                // JB
+            0x3 => !self.cf,                               // JAE
+            0x4 => self.zf,                                // JE
+            0x5 => !self.zf,                               // JNE
+            0x6 => self.cf || self.zf,                     // JBE
+            0x7 => !self.cf && !self.zf,                   // JA
+            0x8 => self.sf,                                // JS
+            0x9 => !self.sf,                               // JNS
+            0xC => self.sf != self.of,                     // JL
+            0xD => self.sf == self.of,                     // JGE
+            0xE => self.zf || (self.sf != self.of),        // JLE
+            0xF => !self.zf && (self.sf == self.of),       // JG
+            _ => false,
+        }
+    }
+
+    fn alu_op(&mut self, op_kind: u8, a: u64, b: u64, is_64: bool) -> (u64, bool) {
+        match op_kind {
+            0 => (self.set_add_flags(a, b, is_64), true),        // ADD
+            1 => (self.set_logic_flags(a | b, is_64), true),     // OR
+            4 => (self.set_logic_flags(a & b, is_64), true),     // AND
+            5 => (self.set_sub_flags(a, b, is_64), true),        // SUB
+            6 => (self.set_logic_flags(a ^ b, is_64), true),     // XOR
+            7 => (self.set_sub_flags(a, b, is_64), false),       // CMP
+            _ => (a, false),
+        }
+    }
+
+    fn step(
+        &mut self,
+        mem: &mut UserAddressSpace,
+        io: &mut ZoneProcIo<'_>,
+        vfs: &mut VfsRuntime,
+        graft: &mut GraftTier0Runtime,
+        budget: &mut AllocBudget,
+    ) -> Result<(), GraftExecFault> {
+        let pc_start = self.rip;
+        let mut b = self.fetch_u8(mem)?;
+        let (mut rex_w, mut rex_r, mut rex_x, mut rex_b) = (false, false, false, false);
+        if (0x40..=0x4F).contains(&b) {
+            rex_w = (b & 0x08) != 0;
+            rex_r = (b & 0x04) != 0;
+            rex_x = (b & 0x02) != 0;
+            rex_b = (b & 0x01) != 0;
+            b = self.fetch_u8(mem)?;
+        }
+
+        match b {
+            0x90 => Ok(()), // NOP
+            0x50..=0x57 => {
+                let r = ((b - 0x50) as usize) | if rex_b { 8 } else { 0 };
+                let val = self.regs[r];
+                self.regs[4] = self.regs[4].wrapping_sub(8);
+                mem.write_u64_le(self.regs[4], val)
+            }
+            0x58..=0x5F => {
+                let r = ((b - 0x58) as usize) | if rex_b { 8 } else { 0 };
+                let val = mem.read_u64_le(self.regs[4])?;
+                self.regs[4] = self.regs[4].wrapping_add(8);
+                self.regs[r] = val;
+                Ok(())
+            }
+            0xB8..=0xBF => {
+                let r = ((b - 0xB8) as usize) | if rex_b { 8 } else { 0 };
+                if rex_w {
+                    self.regs[r] = self.fetch_u64(mem)?;
+                } else {
+                    self.regs[r] = u64::from(self.fetch_u32(mem)?);
+                }
+                Ok(())
+            }
+            0x88 => {
+                let (reg, dst) = self.decode_modrm(mem, rex_r, rex_x, rex_b)?;
+                let byte = self.regs[reg] as u8;
+                match dst {
+                    X86Operand::Reg(r) => {
+                        self.regs[r] = (self.regs[r] & !0xFF) | u64::from(byte);
+                        Ok(())
+                    }
+                    X86Operand::Mem(addr) => mem.write_u8(addr, byte),
+                }
+            }
+            0x89 => {
+                let (reg, dst) = self.decode_modrm(mem, rex_r, rex_x, rex_b)?;
+                let val = self.regs[reg];
+                self.write_op(&dst, val, rex_w, mem)
+            }
+            0x8B => {
+                let (reg, src) = self.decode_modrm(mem, rex_r, rex_x, rex_b)?;
+                let val = self.read_op(&src, rex_w, mem)?;
+                self.regs[reg] = if rex_w { val } else { u64::from(val as u32) };
+                Ok(())
+            }
+            0x8D => {
+                let (reg, src) = self.decode_modrm(mem, rex_r, rex_x, rex_b)?;
+                let X86Operand::Mem(addr) = src else {
+                    return Err(GraftExecFault::IllegalInstruction {
+                        pc: pc_start,
+                        opcode: u32::from(b),
+                    });
+                };
+                self.regs[reg] = if rex_w { addr } else { u64::from(addr as u32) };
+                Ok(())
+            }
+            0xC7 => {
+                let (ext, dst) = self.decode_modrm(mem, rex_r, rex_x, rex_b)?;
+                if (ext & 7) != 0 {
+                    return Err(GraftExecFault::IllegalInstruction {
+                        pc: pc_start,
+                        opcode: u32::from(b),
+                    });
+                }
+                let imm = i64::from(self.fetch_u32(mem)? as i32) as u64;
+                self.write_op(&dst, imm, rex_w, mem)
+            }
+            0x01 | 0x09 | 0x21 | 0x29 | 0x31 | 0x39 => {
+                let kind = (b >> 3) & 7;
+                let (reg, dst) = self.decode_modrm(mem, rex_r, rex_x, rex_b)?;
+                let lhs = self.read_op(&dst, rex_w, mem)?;
+                let rhs = self.regs[reg];
+                let (res, store) = self.alu_op(kind, lhs, rhs, rex_w);
+                if store {
+                    self.write_op(&dst, res, rex_w, mem)?;
+                }
+                Ok(())
+            }
+            0x03 | 0x0B | 0x23 | 0x2B | 0x33 | 0x3B => {
+                let kind = (b >> 3) & 7;
+                let (reg, src) = self.decode_modrm(mem, rex_r, rex_x, rex_b)?;
+                let lhs = self.regs[reg];
+                let rhs = self.read_op(&src, rex_w, mem)?;
+                let (res, store) = self.alu_op(kind, lhs, rhs, rex_w);
+                if store {
+                    self.regs[reg] = if rex_w { res } else { u64::from(res as u32) };
+                }
+                Ok(())
+            }
+            0x80 => {
+                let (ext, dst) = self.decode_modrm(mem, rex_r, rex_x, rex_b)?;
+                let imm = self.fetch_u8(mem)?;
+                let lhs = match dst {
+                    X86Operand::Reg(r) => self.regs[r] as u8,
+                    X86Operand::Mem(addr) => mem.read_u8(addr)?,
+                };
+                if (ext & 7) == 7 {
+                    let (res, borrow) = lhs.overflowing_sub(imm);
+                    let (_, ov) = (lhs as i8).overflowing_sub(imm as i8);
+                    self.zf = res == 0;
+                    self.sf = (res as i8) < 0;
+                    self.cf = borrow;
+                    self.of = ov;
+                    Ok(())
+                } else {
+                    Err(GraftExecFault::IllegalInstruction {
+                        pc: pc_start,
+                        opcode: u32::from(b),
+                    })
+                }
+            }
+            0x81 | 0x83 => {
+                let (ext, dst) = self.decode_modrm(mem, rex_r, rex_x, rex_b)?;
+                let imm = if b == 0x83 {
+                    i64::from(self.fetch_i8(mem)?) as u64
+                } else {
+                    i64::from(self.fetch_u32(mem)? as i32) as u64
+                };
+                let lhs = self.read_op(&dst, rex_w, mem)?;
+                let (res, store) = self.alu_op((ext & 7) as u8, lhs, imm, rex_w);
+                if store {
+                    self.write_op(&dst, res, rex_w, mem)?;
+                }
+                Ok(())
+            }
+            0x85 => {
+                let (reg, dst) = self.decode_modrm(mem, rex_r, rex_x, rex_b)?;
+                let lhs = self.read_op(&dst, rex_w, mem)?;
+                let rhs = self.regs[reg];
+                let _ = self.set_logic_flags(lhs & rhs, rex_w);
+                Ok(())
+            }
+            0xEB => {
+                let rel = i64::from(self.fetch_i8(mem)?);
+                self.rip = self.rip.wrapping_add(rel as u64);
+                Ok(())
+            }
+            0xE9 => {
+                let rel = i64::from(self.fetch_u32(mem)? as i32);
+                self.rip = self.rip.wrapping_add(rel as u64);
+                Ok(())
+            }
+            0x72..=0x7F => {
+                let rel = i64::from(self.fetch_i8(mem)?);
+                if self.eval_cc(b & 0x0F) {
+                    self.rip = self.rip.wrapping_add(rel as u64);
+                }
+                Ok(())
+            }
+            0xE8 => {
+                let rel = i64::from(self.fetch_u32(mem)? as i32);
+                let ret_va = self.rip;
+                self.regs[4] = self.regs[4].wrapping_sub(8);
+                mem.write_u64_le(self.regs[4], ret_va)?;
+                self.rip = self.rip.wrapping_add(rel as u64);
+                Ok(())
+            }
+            0xC3 => {
+                let ret_va = mem.read_u64_le(self.regs[4])?;
+                self.regs[4] = self.regs[4].wrapping_add(8);
+                self.rip = ret_va;
+                Ok(())
+            }
+            0xFF => {
+                let (ext, dst) = self.decode_modrm(mem, rex_r, rex_x, rex_b)?;
+                match ext & 7 {
+                    0 => {
+                        let v = self.read_op(&dst, rex_w, mem)?;
+                        let res = self.set_add_flags(v, 1, rex_w);
+                        self.write_op(&dst, res, rex_w, mem)
+                    }
+                    1 => {
+                        let v = self.read_op(&dst, rex_w, mem)?;
+                        let res = self.set_sub_flags(v, 1, rex_w);
+                        self.write_op(&dst, res, rex_w, mem)
+                    }
+                    4 => {
+                        // JMP r/m64 (supports testing non-executable stack jump!)
+                        let target = self.read_op(&dst, true, mem)?;
+                        self.rip = target;
+                        Ok(())
+                    }
+                    _ => Err(GraftExecFault::IllegalInstruction {
+                        pc: pc_start,
+                        opcode: 0xFF,
+                    }),
+                }
+            }
+            0x0F => {
+                let b2 = self.fetch_u8(mem)?;
+                match b2 {
+                    0x05 => {
+                        // SYSCALL: nr=rax, args=(rdi, rsi, rdx, r10, r8, r9) -> rax
+                        let nr = self.regs[0];
+                        let args = [
+                            self.regs[7],
+                            self.regs[6],
+                            self.regs[2],
+                            self.regs[10],
+                            self.regs[8],
+                            self.regs[9],
+                        ];
+                        let ret = io.dispatch_syscall(nr, args, mem, vfs, graft, budget)?;
+                        self.regs[0] = ret as u64;
+                        Ok(())
+                    }
+                    0xB6 => {
+                        // MOVZX r64/32, r/m8
+                        let (reg, src) = self.decode_modrm(mem, rex_r, rex_x, rex_b)?;
+                        let byte = match src {
+                            X86Operand::Reg(r) => self.regs[r] as u8,
+                            X86Operand::Mem(addr) => mem.read_u8(addr)?,
+                        };
+                        self.regs[reg] = u64::from(byte);
+                        Ok(())
+                    }
+                    0x82..=0x8F => {
+                        let rel = i64::from(self.fetch_u32(mem)? as i32);
+                        if self.eval_cc(b2 & 0x0F) {
+                            self.rip = self.rip.wrapping_add(rel as u64);
+                        }
+                        Ok(())
+                    }
+                    _ => Err(GraftExecFault::IllegalInstruction {
+                        pc: pc_start,
+                        opcode: 0x0F00 | u32::from(b2),
+                    }),
+                }
+            }
+            _ => Err(GraftExecFault::IllegalInstruction {
+                pc: pc_start,
+                opcode: u32::from(b),
+            }),
+        }
+    }
+}
+
+// ============================================================================
+// Clean-Room Safe AArch64 Static ELF64 Stepper (`#![no_std]`, `#![forbid(unsafe_code)]`)
+// ============================================================================
+
+struct Aarch64Cpu {
+    x: [u64; 31], // X0..X30
+    sp: u64,
+    pc: u64,
+    n: bool,
+    z: bool,
+    c: bool,
+    v: bool,
+}
+
+impl Aarch64Cpu {
+    fn new(entry_va: u64, initial_sp: u64) -> Self {
+        Self {
+            x: [0u64; 31],
+            sp: initial_sp,
+            pc: entry_va,
+            n: false,
+            z: false,
+            c: false,
+            v: false,
+        }
+    }
+
+    fn read_xn_or_zr(&self, idx: usize) -> u64 {
+        if idx == 31 { 0 } else { self.x[idx] }
+    }
+
+    fn read_xn_or_sp(&self, idx: usize) -> u64 {
+        if idx == 31 { self.sp } else { self.x[idx] }
+    }
+
+    fn write_xd_or_zr(&mut self, idx: usize, val: u64) {
+        if idx < 31 {
+            self.x[idx] = val;
+        }
+    }
+
+    fn write_xd_or_sp(&mut self, idx: usize, val: u64) {
+        if idx == 31 {
+            self.sp = val;
+        } else {
+            self.x[idx] = val;
+        }
+    }
+
+    fn eval_cond(&self, cond: u32) -> bool {
+        let base = match cond >> 1 {
+            0b000 => self.z,                       // EQ / NE
+            0b001 => self.c,                       // CS / CC
+            0b010 => self.n,                       // MI / PL
+            0b011 => self.v,                       // VS / VC
+            0b100 => self.c && !self.z,            // HI / LS
+            0b101 => self.n == self.v,             // GE / LT
+            0b110 => !self.z && (self.n == self.v), // GT / LE
+            _ => true,
+        };
+        if (cond & 1) == 1 && (cond >> 1) != 0b111 {
+            !base
+        } else {
+            base
+        }
+    }
+
+    fn sign_extend(val: u64, bits: u32) -> i64 {
+        let shift = 64 - bits;
+        ((val << shift) as i64) >> shift
+    }
+
+    fn step(
+        &mut self,
+        mem: &mut UserAddressSpace,
+        io: &mut ZoneProcIo<'_>,
+        vfs: &mut VfsRuntime,
+        graft: &mut GraftTier0Runtime,
+        budget: &mut AllocBudget,
+    ) -> Result<(), GraftExecFault> {
+        if !self.pc.is_multiple_of(4) {
+            return Err(GraftExecFault::UnalignedInstructionFetch { pc: self.pc });
+        }
+        let pc_cur = self.pc;
+        let insn = mem.fetch_u32_le(pc_cur)?;
+        let next_pc = pc_cur.wrapping_add(4);
+
+        // NOP
+        if insn == 0xD503_201F {
+            self.pc = next_pc;
+            return Ok(());
+        }
+        // SVC #0: nr=x8, args=(x0..x5) -> x0
+        if insn == 0xD400_0001 {
+            let nr = self.x[8];
+            let args = [
+                self.x[0], self.x[1], self.x[2], self.x[3], self.x[4], self.x[5],
+            ];
+            let ret = io.dispatch_syscall(nr, args, mem, vfs, graft, budget)?;
+            self.x[0] = ret as u64;
+            self.pc = next_pc;
+            return Ok(());
+        }
+        // RET / BR Xn
+        if (insn & 0xFFFF_FC1F) == 0xD65F_0000 || (insn & 0xFFFF_FC1F) == 0xD61F_0000 {
+            let rn = ((insn >> 5) & 0x1F) as usize;
+            self.pc = self.read_xn_or_zr(rn);
+            return Ok(());
+        }
+        // B / BL imm26
+        let top6 = insn >> 26;
+        if top6 == 0b000101 || top6 == 0b100101 {
+            let imm26 = u64::from(insn & 0x03FF_FFFF);
+            let off = Self::sign_extend(imm26, 26).wrapping_mul(4);
+            if top6 == 0b100101 {
+                self.x[30] = next_pc;
+            }
+            self.pc = pc_cur.wrapping_add(off as u64);
+            return Ok(());
+        }
+        // B.cond imm19
+        if (insn & 0xFF00_0010) == 0x5400_0000 {
+            let cond = insn & 0x0F;
+            let imm19 = u64::from((insn >> 5) & 0x7_FFFF);
+            let off = Self::sign_extend(imm19, 19).wrapping_mul(4);
+            self.pc = if self.eval_cond(cond) {
+                pc_cur.wrapping_add(off as u64)
+            } else {
+                next_pc
+            };
+            return Ok(());
+        }
+        // CBZ / CBNZ 64-bit
+        if (insn >> 24) == 0xB4 || (insn >> 24) == 0xB5 {
+            let rt = (insn & 0x1F) as usize;
+            let imm19 = u64::from((insn >> 5) & 0x7_FFFF);
+            let off = Self::sign_extend(imm19, 19).wrapping_mul(4);
+            let val = self.read_xn_or_zr(rt);
+            let take = if (insn >> 24) == 0xB4 {
+                val == 0
+            } else {
+                val != 0
+            };
+            self.pc = if take {
+                pc_cur.wrapping_add(off as u64)
+            } else {
+                next_pc
+            };
+            return Ok(());
+        }
+        // ADR / ADRP
+        if (insn & 0x1F00_0000) == 0x1000_0000 {
+            let is_adrp = (insn >> 31) != 0;
+            let rd = (insn & 0x1F) as usize;
+            let immlo = u64::from((insn >> 29) & 3);
+            let immhi = u64::from((insn >> 5) & 0x7_FFFF);
+            let imm21 = (immhi << 2) | immlo;
+            let off = Self::sign_extend(imm21, 21);
+            let target = if is_adrp {
+                (pc_cur & !0xFFF).wrapping_add((off << 12) as u64)
+            } else {
+                pc_cur.wrapping_add(off as u64)
+            };
+            self.write_xd_or_zr(rd, target);
+            self.pc = next_pc;
+            return Ok(());
+        }
+        // MOVN / MOVZ / MOVK 64-bit (`sf=1`, opc in {0, 2, 3}, bits 28..23 = 100101)
+        if (insn & 0xFF80_0000) == 0x9280_0000
+            || (insn & 0xFF80_0000) == 0xD280_0000
+            || (insn & 0xFF80_0000) == 0xF280_0000
+        {
+            let opc = (insn >> 29) & 3;
+            let hw = ((insn >> 21) & 3) * 16;
+            let imm16 = u64::from((insn >> 5) & 0xFFFF);
+            let rd = (insn & 0x1F) as usize;
+            let val = match opc {
+                0 => !(imm16 << hw),
+                2 => imm16 << hw,
+                3 => {
+                    let cur = self.read_xn_or_zr(rd);
+                    (cur & !(0xFFFFu64 << hw)) | (imm16 << hw)
+                }
+                _ => 0,
+            };
+            self.write_xd_or_zr(rd, val);
+            self.pc = next_pc;
+            return Ok(());
+        }
+        // ADD / ADDS / SUB / SUBS immediate 64-bit (`sf=1`, bits 28..23 = 100010)
+        if (insn & 0x9F80_0000) == 0x9100_0000 {
+            let is_sub = ((insn >> 30) & 1) != 0;
+            let set_flags = ((insn >> 29) & 1) != 0;
+            let sh = ((insn >> 22) & 1) != 0;
+            let imm12 = u64::from((insn >> 10) & 0xFFF) << if sh { 12 } else { 0 };
+            let rn = ((insn >> 5) & 0x1F) as usize;
+            let rd = (insn & 0x1F) as usize;
+            let lhs = self.read_xn_or_sp(rn);
+            let res = if is_sub {
+                let (r, borrow) = lhs.overflowing_sub(imm12);
+                if set_flags {
+                    let (_, ov) = (lhs as i64).overflowing_sub(imm12 as i64);
+                    self.n = (r as i64) < 0;
+                    self.z = r == 0;
+                    self.c = !borrow;
+                    self.v = ov;
+                }
+                r
+            } else {
+                let (r, carry) = lhs.overflowing_add(imm12);
+                if set_flags {
+                    let (_, ov) = (lhs as i64).overflowing_add(imm12 as i64);
+                    self.n = (r as i64) < 0;
+                    self.z = r == 0;
+                    self.c = carry;
+                    self.v = ov;
+                }
+                r
+            };
+            if set_flags {
+                self.write_xd_or_zr(rd, res);
+            } else {
+                self.write_xd_or_sp(rd, res);
+            }
+            self.pc = next_pc;
+            return Ok(());
+        }
+        // ADD / ADDS / SUB / SUBS shifted register 64-bit (`sf=1`, bits 28..24 = 01011, bit 21 = 0)
+        if (insn & 0x9F20_0000) == 0x8B00_0000 {
+            let is_sub = ((insn >> 30) & 1) != 0;
+            let set_flags = ((insn >> 29) & 1) != 0;
+            let rm = ((insn >> 16) & 0x1F) as usize;
+            let imm6 = (insn >> 10) & 0x3F;
+            let rn = ((insn >> 5) & 0x1F) as usize;
+            let rd = (insn & 0x1F) as usize;
+            let lhs = self.read_xn_or_zr(rn);
+            let rhs = self.read_xn_or_zr(rm).wrapping_shl(imm6);
+            let res = if is_sub {
+                let (r, borrow) = lhs.overflowing_sub(rhs);
+                if set_flags {
+                    let (_, ov) = (lhs as i64).overflowing_sub(rhs as i64);
+                    self.n = (r as i64) < 0;
+                    self.z = r == 0;
+                    self.c = !borrow;
+                    self.v = ov;
+                }
+                r
+            } else {
+                let (r, carry) = lhs.overflowing_add(rhs);
+                if set_flags {
+                    let (_, ov) = (lhs as i64).overflowing_add(rhs as i64);
+                    self.n = (r as i64) < 0;
+                    self.z = r == 0;
+                    self.c = carry;
+                    self.v = ov;
+                }
+                r
+            };
+            self.write_xd_or_zr(rd, res);
+            self.pc = next_pc;
+            return Ok(());
+        }
+        // ORR / AND / EOR shifted register 64-bit (`MOV Xd, Xm` = `ORR Xd, XZR, Xm`)
+        if (insn & 0xFF20_0000) == 0xAA00_0000
+            || (insn & 0xFF20_0000) == 0x8A00_0000
+            || (insn & 0xFF20_0000) == 0xCA00_0000
+        {
+            let opc = (insn >> 29) & 3;
+            let rm = ((insn >> 16) & 0x1F) as usize;
+            let rn = ((insn >> 5) & 0x1F) as usize;
+            let rd = (insn & 0x1F) as usize;
+            let lhs = self.read_xn_or_zr(rn);
+            let rhs = self.read_xn_or_zr(rm);
+            let res = match opc {
+                0 => lhs & rhs,
+                1 => lhs | rhs,
+                2 => lhs ^ rhs,
+                _ => 0,
+            };
+            self.write_xd_or_zr(rd, res);
+            self.pc = next_pc;
+            return Ok(());
+        }
+        // LDR / STR 64-bit unsigned imm (`0xF940_0000` / `0xF900_0000`)
+        if (insn & 0xFFC0_0000) == 0xF940_0000 || (insn & 0xFFC0_0000) == 0xF900_0000 {
+            let is_load = (insn & 0xFFC0_0000) == 0xF940_0000;
+            let imm12 = u64::from((insn >> 10) & 0xFFF) * 8;
+            let rn = ((insn >> 5) & 0x1F) as usize;
+            let rt = (insn & 0x1F) as usize;
+            let addr = self.read_xn_or_sp(rn).wrapping_add(imm12);
+            if is_load {
+                let v = mem.read_u64_le(addr)?;
+                self.write_xd_or_zr(rt, v);
+            } else {
+                mem.write_u64_le(addr, self.read_xn_or_zr(rt))?;
+            }
+            self.pc = next_pc;
+            return Ok(());
+        }
+        // LDR / STR 32-bit unsigned imm (`0xB940_0000` / `0xB900_0000`)
+        if (insn & 0xFFC0_0000) == 0xB940_0000 || (insn & 0xFFC0_0000) == 0xB900_0000 {
+            let is_load = (insn & 0xFFC0_0000) == 0xB940_0000;
+            let imm12 = u64::from((insn >> 10) & 0xFFF) * 4;
+            let rn = ((insn >> 5) & 0x1F) as usize;
+            let rt = (insn & 0x1F) as usize;
+            let addr = self.read_xn_or_sp(rn).wrapping_add(imm12);
+            if is_load {
+                let v = u64::from(mem.read_u32_le(addr)?);
+                self.write_xd_or_zr(rt, v);
+            } else {
+                mem.write_u32_le(addr, self.read_xn_or_zr(rt) as u32)?;
+            }
+            self.pc = next_pc;
+            return Ok(());
+        }
+        // LDRB / STRB unsigned imm (`0x3940_0000` / `0x3900_0000`)
+        if (insn & 0xFFC0_0000) == 0x3940_0000 || (insn & 0xFFC0_0000) == 0x3900_0000 {
+            let is_load = (insn & 0xFFC0_0000) == 0x3940_0000;
+            let imm12 = u64::from((insn >> 10) & 0xFFF);
+            let rn = ((insn >> 5) & 0x1F) as usize;
+            let rt = (insn & 0x1F) as usize;
+            let addr = self.read_xn_or_sp(rn).wrapping_add(imm12);
+            if is_load {
+                let v = u64::from(mem.read_u8(addr)?);
+                self.write_xd_or_zr(rt, v);
+            } else {
+                mem.write_u8(addr, self.read_xn_or_zr(rt) as u8)?;
+            }
+            self.pc = next_pc;
+            return Ok(());
+        }
+        // LDRB register offset (`0x3860_6800` LSL #0)
+        if (insn & 0xFFE0_FC00) == 0x3860_6800 {
+            let rm = ((insn >> 16) & 0x1F) as usize;
+            let rn = ((insn >> 5) & 0x1F) as usize;
+            let rt = (insn & 0x1F) as usize;
+            let addr = self
+                .read_xn_or_sp(rn)
+                .wrapping_add(self.read_xn_or_zr(rm));
+            let v = u64::from(mem.read_u8(addr)?);
+            self.write_xd_or_zr(rt, v);
+            self.pc = next_pc;
+            return Ok(());
+        }
+        // STP / LDP 64-bit signed offset / pre-index / post-index (`mode` in {1, 2, 3})
+        if (insn & 0xFE00_0000) == 0xA800_0000 && ((insn >> 23) & 3) != 0 {
+            let is_load = ((insn >> 22) & 1) != 0;
+            let mode = (insn >> 23) & 3; // 1=post, 2=signed-off, 3=pre
+            let imm7 = u64::from((insn >> 15) & 0x7F);
+            let off = Self::sign_extend(imm7, 7).wrapping_mul(8);
+            let rt2 = ((insn >> 10) & 0x1F) as usize;
+            let rn = ((insn >> 5) & 0x1F) as usize;
+            let rt = (insn & 0x1F) as usize;
+            let base = self.read_xn_or_sp(rn);
+            let addr = if mode == 1 {
+                base
+            } else {
+                base.wrapping_add(off as u64)
+            };
+            if is_load {
+                let v1 = mem.read_u64_le(addr)?;
+                let v2 = mem.read_u64_le(addr.wrapping_add(8))?;
+                self.write_xd_or_zr(rt, v1);
+                self.write_xd_or_zr(rt2, v2);
+            } else {
+                mem.write_u64_le(addr, self.read_xn_or_zr(rt))?;
+                mem.write_u64_le(addr.wrapping_add(8), self.read_xn_or_zr(rt2))?;
+            }
+            if mode == 1 || mode == 3 {
+                self.write_xd_or_sp(rn, base.wrapping_add(off as u64));
+            }
+            self.pc = next_pc;
+            return Ok(());
+        }
+
+        Err(GraftExecFault::IllegalInstruction {
+            pc: pc_cur,
+            opcode: insn,
+        })
+    }
+}
+
+/// Complete report from executing a static Linux ELF64 binary inside a confined `GraftZoneExec`.
+pub struct GraftExecReport {
+    pub pid: u64,
+    pub isa: TargetIsa,
+    pub entry_va: u64,
+    pub initial_sp: u64,
+    pub tls_tp_base: Option<u64>,
+    pub exit_code: Option<i32>,
+    pub fault: Option<GraftExecFault>,
+    pub steps_executed: u64,
+    pub syscalls_executed: u64,
+    pub fsync_calls: u64,
+    pub gap_count: usize,
+    pub stdout: FallibleVec<u8>,
+    pub stderr: FallibleVec<u8>,
+    pub live_images_after: u64,
+    pub live_staged_pages_after: u64,
+}
+
+/// Integrated confined-zone static ELF64 executor composing `ZoneManager`, `VfsRuntime`,
+/// `elf_loader`, `TlsThreadRuntime`, and `GraftTier0Runtime` (`GFT.02` + `GFT.03` + `SEC.02` + `STO.03`).
+pub struct GraftZoneExec {
+    pub zones: ZoneManager,
+    pub vfs: VfsRuntime,
+    pub graft: GraftTier0Runtime,
+    pub ledger: LoaderResourceLedger,
+    pub zone_id: ZoneId,
+    pub mount_id: u64,
+    pub zone_root_key: NodeKey,
+    pub zone_root_dir_handle: u64,
+    pub zone_root_rights: Rights,
+    next_inode_id: u64,
+}
+
+impl GraftZoneExec {
+    /// Construct a confined Linux zone (`ZoneRole::AgentExec`, zero standing grants) with its own
+    /// isolated `VfsRuntime` mount root and explicit `zone_root_rights` (Doctrine C12).
+    pub fn try_new_confined_zone(
+        zone_root_rights: Rights,
+        cost_budget: u64,
+        cpu_budget: u64,
+        budget: &mut AllocBudget,
+    ) -> Result<Self, GraftExecFault> {
+        let root_grant = ZoneCapGrant {
+            object_id: 1,
+            rights: Rights::READ.union(Rights::WRITE),
+            path_hash: 0x0001_0001,
+            standing_grant: false,
+        };
+        let child_grant = ZoneCapGrant {
+            object_id: 1,
+            rights: zone_root_rights,
+            path_hash: 0x0001_0001,
+            standing_grant: false,
+        };
+        let clearance = LabelSet::new(u16::MAX, 0, u32::MAX, 1);
+        let initial_label = LabelSet::new(0, 1, 0, 1);
+        let root_budget = Budget {
+            cost: cost_budget.saturating_mul(2).max(100),
+            cpu: cpu_budget.saturating_mul(2).max(10_000),
+            ..Budget::cost(cost_budget.saturating_mul(2).max(100))
+        };
+        let mut zones = ZoneManager::try_new_root(
+            0,
+            1,
+            &[root_grant],
+            root_budget,
+            clearance,
+            initial_label,
+            budget,
+        )
+        .map_err(GraftExecFault::Zone)?;
+
+        let child_budget = Budget {
+            cost: cost_budget,
+            cpu: cpu_budget,
+            ..Budget::cost(cost_budget)
+        };
+        let zone_id = zones
+            .create_child_zone(
+                ZoneId(0),
+                &ChildZoneSpec {
+                    name_hash: 0x4445_565A_4F4E_4501,
+                    template_hash: 0x4C49_4E55_5854_3001,
+                    owner_principal: 1,
+                    personality: Personality::Linux,
+                    role: ZoneRole::AgentExec,
+                    depot_image_digest: 0x1111_2222_3333_4444,
+                    capabilities: &[child_grant],
+                    budget: child_budget,
+                    clearance,
+                    initial_label,
+                    allow_zone_create: false,
+                    mediation_level: 1,
+                },
+                budget,
+            )
+            .map_err(GraftExecFault::Zone)?;
+
+        let mut vfs = VfsRuntime::new();
+        let mount_id = 10;
+        let zone_root_key = vfs
+            .mount_zone_root(mount_id, zone_id.0 as u64, budget)
+            .map_err(GraftExecFault::Vfs)?;
+        let zone_root_dir_handle = vfs
+            .open_node(
+                0,
+                zone_id.0 as u64,
+                zone_root_key,
+                zone_root_rights,
+                0,
+                None,
+                budget,
+            )
+            .map_err(GraftExecFault::Vfs)?;
+
+        Ok(Self {
+            zones,
+            vfs,
+            graft: GraftTier0Runtime::new(),
+            ledger: LoaderResourceLedger::default(),
+            zone_id,
+            mount_id,
+            zone_root_key,
+            zone_root_dir_handle,
+            zone_root_rights,
+            next_inode_id: 2,
+        })
+    }
+
+    /// Ensure all intermediate directories exist beneath the zone root and return the leaf parent.
+    fn ensure_dirs(
+        &mut self,
+        dir_rel: &str,
+        budget: &mut AllocBudget,
+    ) -> Result<NodeKey, GraftExecFault> {
+        let mut cur = self.zone_root_key;
+        for comp in dir_rel.split('/') {
+            if comp.is_empty() || comp == "." {
+                continue;
+            }
+            let h = self
+                .vfs
+                .open_node(
+                    0,
+                    self.zone_id.0 as u64,
+                    cur,
+                    Rights::READ,
+                    0,
+                    None,
+                    budget,
+                )
+                .map_err(GraftExecFault::Vfs)?;
+            let next = match self.vfs.resolve_beneath(h, comp) {
+                Ok(k) => k,
+                Err(VfsError::NotFound) => {
+                    let ino = self.next_inode_id;
+                    self.next_inode_id += 1;
+                    self.vfs
+                        .create_entry(
+                            cur,
+                            comp,
+                            ino,
+                            NodeKind::Directory,
+                            None,
+                            0,
+                            0,
+                            0o755,
+                            0,
+                            budget,
+                        )
+                        .map_err(GraftExecFault::Vfs)?
+                }
+                Err(e) => {
+                    let _ = self.vfs.close_handle(h);
+                    return Err(GraftExecFault::Vfs(e));
+                }
+            };
+            let _ = self.vfs.close_handle(h);
+            cur = next;
+        }
+        Ok(cur)
+    }
+
+    /// Seed a file inside the confined zone VFS (`rel_path` relative to zone root).
+    pub fn seed_file(
+        &mut self,
+        rel_path: &str,
+        contents: &[u8],
+        mode: u16,
+        budget: &mut AllocBudget,
+    ) -> Result<NodeKey, GraftExecFault> {
+        let clean = rel_path.trim_start_matches('/');
+        let (parent, name) = match clean.rsplit_once('/') {
+            Some((dir, leaf)) => (self.ensure_dirs(dir, budget)?, leaf),
+            None => (self.zone_root_key, clean),
+        };
+        let ino = self.next_inode_id;
+        self.next_inode_id += 1;
+        let key = self
+            .vfs
+            .create_entry(
+                parent,
+                name,
+                ino,
+                NodeKind::File,
+                None,
+                1000,
+                1000,
+                mode,
+                0,
+                budget,
+            )
+            .map_err(GraftExecFault::Vfs)?;
+        let h = self
+            .vfs
+            .open_node(
+                0,
+                self.zone_id.0 as u64,
+                key,
+                Rights::READ.union(Rights::WRITE),
+                0,
+                None,
+                budget,
+            )
+            .map_err(GraftExecFault::Vfs)?;
+        let res = self.vfs.write_file(h, 0, contents);
+        let _ = self.vfs.close_handle(h);
+        res.map_err(GraftExecFault::Vfs)?;
+        Ok(key)
+    }
+
+    /// Seed a symlink inside the confined zone VFS (including hostile escape targets for controls).
+    pub fn seed_symlink(
+        &mut self,
+        rel_path: &str,
+        target: &str,
+        budget: &mut AllocBudget,
+    ) -> Result<NodeKey, GraftExecFault> {
+        let clean = rel_path.trim_start_matches('/');
+        let (parent, name) = match clean.rsplit_once('/') {
+            Some((dir, leaf)) => (self.ensure_dirs(dir, budget)?, leaf),
+            None => (self.zone_root_key, clean),
+        };
+        let ino = self.next_inode_id;
+        self.next_inode_id += 1;
+        self.vfs
+            .create_entry(
+                parent,
+                name,
+                ino,
+                NodeKind::Symlink,
+                Some(target),
+                1000,
+                1000,
+                0o777,
+                0,
+                budget,
+            )
+            .map_err(GraftExecFault::Vfs)
+    }
+
+    /// Read a file back out of the confined zone VFS for post-execution verification.
+    pub fn read_zone_file(
+        &mut self,
+        rel_path: &str,
+        budget: &mut AllocBudget,
+    ) -> Result<FallibleVec<u8>, GraftExecFault> {
+        let clean = rel_path.trim_start_matches('/');
+        let key = self
+            .vfs
+            .resolve_beneath(self.zone_root_dir_handle, clean)
+            .map_err(GraftExecFault::Vfs)?;
+        let node = self.vfs.node(key).map_err(GraftExecFault::Vfs)?;
+        let mut out = FallibleVec::try_with_capacity(node.size_bytes, budget)
+            .map_err(|_| GraftExecFault::OutOfMemory)?;
+        for &b in &node.data[..node.size_bytes] {
+            out.try_push(b, budget)
+                .map_err(|_| GraftExecFault::OutOfMemory)?;
+        }
+        Ok(out)
+    }
+
+    /// Stage, map, execute, and retire an unmodified static ELF64 binary (`EM_X86_64` or
+    /// `EM_AARCH64`) strictly inside this confined zone. Guarantees zero leaked pages, closed FDs,
+    /// settled zone obligation, and verified invariants on BOTH clean exit and fault!
+    #[allow(clippy::too_many_arguments)]
+    pub fn exec_static_elf64(
+        &mut self,
+        elf_bytes: &[u8],
+        isa: TargetIsa,
+        argv: &[&str],
+        envp: &[&str],
+        stdin_bytes: &[u8],
+        max_steps: u64,
+        budget: &mut AllocBudget,
+    ) -> Result<GraftExecReport, GraftExecFault> {
+        // 1. Validate & stage ELF64 via real `elf_loader::load_static_elf64` (rejects foreign ISA,
+        //    W^X segments, PT_INTERP, exec stack, truncated/overrunning files with 0 leaks).
+        let staged = load_static_elf64(
+            elf_bytes,
+            isa,
+            USER_PAGE_SIZE,
+            DEFAULT_PIE_LOAD_BIAS,
+            false,
+            &mut self.ledger,
+            budget,
+        )
+        .map_err(GraftExecFault::Elf)?;
+
+        let entry_va = staged.entry_va;
+
+        // 2. Build real 16-byte-aligned System V initial stack via `elf_loader::build_initial_stack`.
+        let init_stack = match build_initial_stack(
+            &staged,
+            DEFAULT_ZONE_STACK_TOP,
+            argv,
+            envp,
+            DEFAULT_ZONE_VDSO_BASE,
+            [0xA5; 16],
+            budget,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                release_staged_elf(staged, &mut self.ledger);
+                return Err(GraftExecFault::Elf(e));
+            }
+        };
+
+        // 3. Map all PT_LOAD segments (enforcing strict W^X!) + non-exec RW stack into UserAddressSpace.
+        let mut mem = UserAddressSpace::new();
+        let map_res: Result<Option<u64>, GraftExecFault> = (|| {
+            for seg in staged.segments.as_slice() {
+                let perm = PagePerm {
+                    read: (seg.flags & PF_R) != 0,
+                    write: (seg.flags & PF_W) != 0,
+                    exec: (seg.flags & PF_X) != 0,
+                };
+                let start_pg = seg.va_start & !(USER_PAGE_SIZE - 1);
+                let end_pg = (seg
+                    .va_end
+                    .checked_add(USER_PAGE_SIZE - 1)
+                    .ok_or(GraftExecFault::Elf(ElfError::InvalidSegmentBounds))?)
+                    & !(USER_PAGE_SIZE - 1);
+                let mut pg = start_pg;
+                while pg < end_pg {
+                    mem.map_page(pg, perm, budget)?;
+                    pg = pg.saturating_add(USER_PAGE_SIZE);
+                }
+                let foff = seg.file_offset as usize;
+                let fsz = seg.file_size as usize;
+                if fsz > 0 {
+                    let slice = elf_bytes
+                        .get(foff..foff + fsz)
+                        .ok_or(GraftExecFault::Elf(ElfError::SegmentFileOverrun))?;
+                    let sub_page_off = seg.file_offset & (USER_PAGE_SIZE - 1);
+                    mem.stage_write(seg.va_start.wrapping_add(sub_page_off), slice)?;
+                }
+            }
+
+            // Map strictly non-executable RW stack pages!
+            let stack_perm = PagePerm {
+                read: true,
+                write: true,
+                exec: false,
+            };
+            for i in 1..=DEFAULT_ZONE_STACK_PAGES {
+                mem.map_page(
+                    DEFAULT_ZONE_STACK_TOP - i * USER_PAGE_SIZE,
+                    stack_perm,
+                    budget,
+                )?;
+            }
+            // Write AT_RANDOM bytes, argv/envp NUL-terminated strings, and initial stack words!
+            mem.stage_write(DEFAULT_ZONE_STACK_TOP - 16, &[0xA5; 16])?;
+            for (s, &va) in argv.iter().zip(init_stack.argv_ptrs.as_slice().iter()) {
+                mem.stage_write(va, s.as_bytes())?;
+                mem.stage_write(va + s.len() as u64, &[0])?;
+            }
+            for (s, &va) in envp.iter().zip(init_stack.envp_ptrs.as_slice().iter()) {
+                mem.stage_write(va, s.as_bytes())?;
+                mem.stage_write(va + s.len() as u64, &[0])?;
+            }
+            for (idx, &w) in init_stack.words.as_slice().iter().enumerate() {
+                mem.stage_write(init_stack.initial_sp + (idx as u64) * 8, &w.to_le_bytes())?;
+            }
+
+            // Optional PT_TLS block setup via real `TlsThreadRuntime`!
+            let tls_tp = if let Some(tpl) = staged.tls {
+                let mut tls_rt = TlsThreadRuntime::new(isa, DEFAULT_ZONE_TLS_BASE);
+                let blk = tls_rt
+                    .spawn_thread_tls(1, tpl, 0xCAFE_BABE_0001, budget)
+                    .map_err(GraftExecFault::Elf)?;
+                let tls_pg = blk.block_base & !(USER_PAGE_SIZE - 1);
+                mem.map_page(tls_pg, stack_perm, budget)?;
+                Some(blk.thread_pointer)
+            } else {
+                None
+            };
+            Ok(tls_tp)
+        })();
+
+        let tls_tp_base = match map_res {
+            Ok(tp) => tp,
+            Err(e) => {
+                release_staged_elf(staged, &mut self.ledger);
+                return Err(e);
+            }
+        };
+
+        // 4. Open a zone obligation and spawn the real `GraftProcess` with real `entry_va`/`initial_sp`.
+        if let Err(e) = self.zones.open_obligation(self.zone_id) {
+            release_staged_elf(staged, &mut self.ledger);
+            return Err(GraftExecFault::Zone(e));
+        }
+
+        let pid = match self.graft.spawn_process(
+            0,
+            isa,
+            ProcessPersona::PureLinux,
+            entry_va,
+            budget,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = self.zones.settle_obligation(self.zone_id);
+                release_staged_elf(staged, &mut self.ledger);
+                return Err(GraftExecFault::Graft(e));
+            }
+        };
+        if let Some(ppos) = self.graft.procs.as_slice().iter().position(|p| p.pid == pid)
+            && let Some(pm) = self.graft.procs.get_mut(ppos)
+        {
+            pm.pc = entry_va;
+            pm.sp = init_stack.initial_sp;
+        }
+
+        let mut io = match ZoneProcIo::try_new(
+            pid,
+            isa,
+            self.zone_id.0 as u64,
+            self.zone_root_rights,
+            self.zone_root_dir_handle,
+            self.zone_root_key,
+            self.next_inode_id,
+            stdin_bytes,
+            budget,
+        ) {
+            Ok(io) => io,
+            Err(e) => {
+                let _ = self.graft.sys_exit(pid, -1);
+                let _ = self.zones.settle_obligation(self.zone_id);
+                release_staged_elf(staged, &mut self.ledger);
+                return Err(e);
+            }
+        };
+
+        // 5. Execute real dual-ISA ELF64 instructions under step budget!
+        let mut steps = 0u64;
+        let mut fault: Option<GraftExecFault> = None;
+        match isa {
+            TargetIsa::X86_64 => {
+                let mut cpu = X86Cpu::new(entry_va, init_stack.initial_sp);
+                while io.exited.is_none() {
+                    if steps >= max_steps {
+                        fault = Some(GraftExecFault::StepBudgetExhausted { steps });
+                        break;
+                    }
+                    steps += 1;
+                    if let Err(f) = cpu.step(&mut mem, &mut io, &mut self.vfs, &mut self.graft, budget)
+                    {
+                        fault = Some(f);
+                        break;
+                    }
+                }
+            }
+            TargetIsa::Aarch64 => {
+                let mut cpu = Aarch64Cpu::new(entry_va, init_stack.initial_sp);
+                while io.exited.is_none() {
+                    if steps >= max_steps {
+                        fault = Some(GraftExecFault::StepBudgetExhausted { steps });
+                        break;
+                    }
+                    steps += 1;
+                    if let Err(f) = cpu.step(&mut mem, &mut io, &mut self.vfs, &mut self.graft, budget)
+                    {
+                        fault = Some(f);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 6. Mandatory zero-leak retirement on BOTH exit AND fault!
+        self.next_inode_id = io.next_inode_id;
+        io.close_all(&mut self.vfs, &mut self.graft);
+        let _ = self.graft.sys_exit(pid, io.exited.unwrap_or(-1));
+        let _ = self
+            .zones
+            .spend_zone_budget(self.zone_id, 1, steps.max(1));
+        let _ = self.zones.settle_obligation(self.zone_id);
+        release_staged_elf(staged, &mut self.ledger);
+
+        self.graft
+            .verify_invariants()
+            .map_err(GraftExecFault::Graft)?;
+        self.vfs.verify_invariants().map_err(GraftExecFault::Vfs)?;
+        self.zones
+            .verify_invariants()
+            .map_err(GraftExecFault::Zone)?;
+
+        Ok(GraftExecReport {
+            pid,
+            isa,
+            entry_va,
+            initial_sp: init_stack.initial_sp,
+            tls_tp_base,
+            exit_code: io.exited,
+            fault,
+            steps_executed: steps,
+            syscalls_executed: io.syscalls_executed,
+            fsync_calls: io.fsync_calls,
+            gap_count: self.graft.gap_records().len(),
+            stdout: io.stdout,
+            stderr: io.stderr,
+            live_images_after: self.ledger.live_images,
+            live_staged_pages_after: self.ledger.live_staged_pages,
+        })
+    }
+
+    /// Close the zone cleanly, refunding unspent budget to parent and sealing Witness audit chain.
+    pub fn close(mut self, budget: &mut AllocBudget) -> Result<ZoneManager, GraftExecFault> {
+        let _ = self.vfs.close_handle(self.zone_root_dir_handle);
+        self.zones
+            .close_zone(self.zone_id, budget)
+            .map_err(GraftExecFault::Zone)?;
+        self.zones
+            .verify_invariants()
+            .map_err(GraftExecFault::Zone)?;
+        Ok(self.zones)
     }
 }

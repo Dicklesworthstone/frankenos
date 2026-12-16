@@ -4250,6 +4250,9 @@ fn verify_gft03_unit_suite() {
 
     // RTM.01 G1 (`fos-y1h26`): vfork child exec'ing into PureLinux stays permanently gateway-denied!
     verify_rtm01_unit_suite();
+
+    // Integrated confined-zone dual-ISA static ELF64 execution + real Linux x86_64 binary parity!
+    verify_graft_zone_exec_dual_isa_and_linux_parity();
 }
 
 fn verify_rtm01_unit_suite() {
@@ -4629,4 +4632,463 @@ fn verify_gft07_unit_suite() {
     let mut out = [0u8; 8];
     assert_eq!(s.sys_recv(&mut out).unwrap(), 0);
     s.verify_invariants().unwrap();
+}
+
+fn build_real_static_elf64(
+    machine: u16,
+    code: &[u8],
+    data: &[u8],
+) -> Vec<u8> {
+    assert!(code.len() <= 0x1000 && data.len() <= 0x1000);
+    let mut img = vec![0u8; 0x3000];
+    // ELF64 header at 0x0000
+    img[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
+    img[4] = 2; // ELFCLASS64
+    img[5] = 1; // ELFDATA2LSB
+    img[6] = 1; // EV_CURRENT
+    img[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    img[18..20].copy_from_slice(&machine.to_le_bytes());
+    img[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+    img[24..32].copy_from_slice(&0x40_1000u64.to_le_bytes()); // e_entry
+    img[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+    img[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+    img[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+    img[56..58].copy_from_slice(&4u16.to_le_bytes()); // e_phnum
+
+    let mut write_phdr = |idx: usize,
+                          p_type: u32,
+                          p_flags: u32,
+                          p_offset: u64,
+                          p_vaddr: u64,
+                          p_filesz: u64,
+                          p_memsz: u64,
+                          p_align: u64| {
+        let o = 64 + idx * 56;
+        img[o..o + 4].copy_from_slice(&p_type.to_le_bytes());
+        img[o + 4..o + 8].copy_from_slice(&p_flags.to_le_bytes());
+        img[o + 8..o + 16].copy_from_slice(&p_offset.to_le_bytes());
+        img[o + 16..o + 24].copy_from_slice(&p_vaddr.to_le_bytes());
+        img[o + 24..o + 32].copy_from_slice(&p_vaddr.to_le_bytes());
+        img[o + 32..o + 40].copy_from_slice(&p_filesz.to_le_bytes());
+        img[o + 40..o + 48].copy_from_slice(&p_memsz.to_le_bytes());
+        img[o + 48..o + 56].copy_from_slice(&p_align.to_le_bytes());
+    };
+    // Phdr 0: PF_R header page (0x40_0000)
+    write_phdr(0, 1, 4, 0x0000, 0x40_0000, 0x1000, 0x1000, 0x1000);
+    // Phdr 1: PF_R|PF_X .text (0x40_1000)
+    write_phdr(
+        1,
+        1,
+        5,
+        0x1000,
+        0x40_1000,
+        code.len().max(1) as u64,
+        code.len().max(1) as u64,
+        0x1000,
+    );
+    // Phdr 2: PF_R|PF_W .data/.bss (0x40_2000)
+    write_phdr(
+        2,
+        1,
+        6,
+        0x2000,
+        0x40_2000,
+        data.len().max(1) as u64,
+        0x1000,
+        0x1000,
+    );
+    // Phdr 3: PT_GNU_STACK non-executable (PF_R|PF_W)
+    write_phdr(3, 0x6474_E551, 6, 0, 0, 0, 0, 16);
+
+    img[0x1000..0x1000 + code.len()].copy_from_slice(code);
+    img[0x2000..0x2000 + data.len()].copy_from_slice(data);
+    img
+}
+
+fn verify_graft_zone_exec_dual_isa_and_linux_parity() {
+    use fos_nucleus_object::Rights;
+    use fos_nucleus_region::elf_loader::{EM_AARCH64, EM_X86_64, ElfError, TargetIsa};
+    use fos_nucleus_region::graft_tier0::{GraftExecFault, GraftZoneExec};
+
+    let mut alloc = AllocBudget::unlimited();
+
+    // 1. REAL unmodified static x86_64 ELF64 binary:
+    //    Reads argv[1] from real System V stack [rsp+16], openat+read+write(1)+close,
+    //    pipe2(O_CLOEXEC)+writev(2 iovecs)+readv(1 iovec)+write(1)+close both+exit_group(0).
+    let x86_code: &[u8] = &[
+        0x48, 0x8B, 0x74, 0x24, 0x10, // mov rsi, [rsp + 16] (argv[1])
+        0xB8, 0x01, 0x01, 0x00, 0x00, // mov eax, 257 (SYS_openat)
+        0x48, 0xC7, 0xC7, 0x9C, 0xFF, 0xFF, 0xFF, // mov rdi, -100 (AT_FDCWD)
+        0x31, 0xD2, // xor edx, edx (O_RDONLY)
+        0x45, 0x31, 0xD2, // xor r10d, r10d (mode 0)
+        0x0F, 0x05, // syscall
+        0x49, 0x89, 0xC4, // mov r12, rax (fd)
+        0x31, 0xC0, // xor eax, eax (SYS_read)
+        0x4C, 0x89, 0xE7, // mov rdi, r12
+        0xBE, 0x00, 0x20, 0x40, 0x00, // mov esi, 0x402000
+        0xBA, 0x40, 0x00, 0x00, 0x00, // mov edx, 64
+        0x0F, 0x05, // syscall
+        0x49, 0x89, 0xC5, // mov r13, rax (nread)
+        0xB8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1 (SYS_write)
+        0xBF, 0x01, 0x00, 0x00, 0x00, // mov edi, 1 (stdout)
+        0xBE, 0x00, 0x20, 0x40, 0x00, // mov esi, 0x402000
+        0x4C, 0x89, 0xEA, // mov rdx, r13
+        0x0F, 0x05, // syscall
+        0xB8, 0x03, 0x00, 0x00, 0x00, // mov eax, 3 (SYS_close)
+        0x4C, 0x89, 0xE7, // mov rdi, r12
+        0x0F, 0x05, // syscall
+        0xB8, 0x25, 0x01, 0x00, 0x00, // mov eax, 293 (SYS_pipe2)
+        0xBF, 0x00, 0x21, 0x40, 0x00, // mov edi, 0x402100
+        0xBE, 0x00, 0x00, 0x08, 0x00, // mov esi, 0x80000 (O_CLOEXEC)
+        0x0F, 0x05, // syscall
+        0xBB, 0x00, 0x21, 0x40, 0x00, // mov ebx, 0x402100
+        0x44, 0x8B, 0x33, // mov r14d, [rbx] (r_fd)
+        0x44, 0x8B, 0x7B, 0x04, // mov r15d, [rbx + 4] (w_fd)
+        0xB8, 0x14, 0x00, 0x00, 0x00, // mov eax, 20 (SYS_writev)
+        0x4C, 0x89, 0xFF, // mov rdi, r15 (w_fd)
+        0xBE, 0x00, 0x22, 0x40, 0x00, // mov esi, 0x402200 (write_iov)
+        0xBA, 0x02, 0x00, 0x00, 0x00, // mov edx, 2
+        0x0F, 0x05, // syscall
+        0xB8, 0x13, 0x00, 0x00, 0x00, // mov eax, 19 (SYS_readv)
+        0x4C, 0x89, 0xF7, // mov rdi, r14 (r_fd)
+        0xBE, 0x40, 0x22, 0x40, 0x00, // mov esi, 0x402240 (read_iov)
+        0xBA, 0x01, 0x00, 0x00, 0x00, // mov edx, 1
+        0x0F, 0x05, // syscall
+        0x49, 0x89, 0xC5, // mov r13, rax (pipe_n)
+        0xB8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1 (SYS_write)
+        0xBF, 0x01, 0x00, 0x00, 0x00, // mov edi, 1
+        0xBE, 0x80, 0x23, 0x40, 0x00, // mov esi, 0x402380
+        0x4C, 0x89, 0xEA, // mov rdx, r13
+        0x0F, 0x05, // syscall
+        0xB8, 0x03, 0x00, 0x00, 0x00, // mov eax, 3 (close r_fd)
+        0x4C, 0x89, 0xF7, // mov rdi, r14
+        0x0F, 0x05, // syscall
+        0xB8, 0x03, 0x00, 0x00, 0x00, // mov eax, 3 (close w_fd)
+        0x4C, 0x89, 0xFF, // mov rdi, r15
+        0x0F, 0x05, // syscall
+        0xB8, 0xE7, 0x00, 0x00, 0x00, // mov eax, 231 (SYS_exit_group)
+        0x31, 0xFF, // xor edi, edi
+        0x0F, 0x05, // syscall
+    ];
+    let mut x86_data = vec![0u8; 0x400];
+    // write_iov[0] = (0x402300, 5), write_iov[1] = (0x402310, 3)
+    x86_data[0x200..0x208].copy_from_slice(&0x40_2300u64.to_le_bytes());
+    x86_data[0x208..0x210].copy_from_slice(&5u64.to_le_bytes());
+    x86_data[0x210..0x218].copy_from_slice(&0x40_2310u64.to_le_bytes());
+    x86_data[0x218..0x220].copy_from_slice(&3u64.to_le_bytes());
+    // read_iov[0] = (0x402380, 8)
+    x86_data[0x240..0x248].copy_from_slice(&0x40_2380u64.to_le_bytes());
+    x86_data[0x248..0x250].copy_from_slice(&8u64.to_le_bytes());
+    x86_data[0x300..0x305].copy_from_slice(b"PIPE:");
+    x86_data[0x310..0x313].copy_from_slice(b"OK\n");
+    let x86_elf = build_real_static_elf64(EM_X86_64, x86_code, &x86_data);
+
+    let mut zone = GraftZoneExec::try_new_confined_zone(
+        Rights::READ.union(Rights::WRITE),
+        100,
+        100_000,
+        &mut alloc,
+    )
+    .expect("create confined zone");
+    zone.seed_file("etc/os-release", b"NAME=\"FrankenOS\"\n", 0o644, &mut alloc)
+        .expect("seed /etc/os-release");
+    zone.seed_symlink("escape_link", "../../outside_secret", &mut alloc)
+        .expect("seed hostile escape symlink");
+
+    let x86_rep = zone
+        .exec_static_elf64(
+            &x86_elf,
+            TargetIsa::X86_64,
+            &["/bin/zone_cat", "/etc/os-release"],
+            &["PATH=/bin"],
+            b"",
+            4096,
+            &mut alloc,
+        )
+        .expect("run x86_64 ELF64 in GraftZoneExec");
+    assert_eq!(x86_rep.exit_code, Some(0));
+    assert!(x86_rep.fault.is_none());
+    assert_eq!(x86_rep.stdout.as_slice(), b"NAME=\"FrankenOS\"\nPIPE:OK\n");
+    assert_eq!(x86_rep.live_images_after, 0);
+    assert_eq!(x86_rep.live_staged_pages_after, 0);
+    assert_eq!(x86_rep.syscalls_executed, 11);
+
+    // REAL Linux x86_64 kernel binary-identical parity check on Linux x86_64 hosts!
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let pid_tag = std::process::id();
+        let bin_path = format!("/tmp/fos-graft-parity-elf64-{pid_tag}");
+        let file_path = format!("/tmp/fos-graft-parity-osrelease-{pid_tag}");
+        let _ = std::fs::remove_file(&bin_path);
+        let _ = std::fs::remove_file(&file_path);
+        std::fs::write(&file_path, b"NAME=\"FrankenOS\"\n").expect("write parity fixture");
+        std::fs::write(&bin_path, &x86_elf).expect("write real ELF64 binary");
+        std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod +x ELF64");
+        let linux_out = std::process::Command::new(&bin_path)
+            .arg(&file_path)
+            .output()
+            .expect("execute identical ELF64 directly on Linux x86_64 kernel");
+        let _ = std::fs::remove_file(&bin_path);
+        let _ = std::fs::remove_file(&file_path);
+        assert!(
+            linux_out.status.success(),
+            "Linux kernel execution failed: status={:?}, stderr={:?}",
+            linux_out.status,
+            String::from_utf8_lossy(&linux_out.stderr)
+        );
+        assert_eq!(
+            linux_out.stdout.as_slice(),
+            x86_rep.stdout.as_slice(),
+            "GraftZoneExec stdout MUST match real Linux x86_64 kernel byte-for-byte"
+        );
+    }
+
+    // 2. REAL static AArch64 ELF64 binary (`EM_AARCH64`, `SVC #0`):
+    //    Exercises uname + getcwd + memfd_create + pwrite64 + ftruncate + fsync + fdatasync +
+    //    pread64 + write(1) + close + unsupported syscall 999 (-ENOSYS gap record) + exit_group(0).
+    let movz = |rd: u32, imm16: u32, hw: u32| -> u32 {
+        0xD280_0000 | (hw << 21) | ((imm16 & 0xFFFF) << 5) | (rd & 31)
+    };
+    let movk = |rd: u32, imm16: u32, hw: u32| -> u32 {
+        0xF280_0000 | (hw << 21) | ((imm16 & 0xFFFF) << 5) | (rd & 31)
+    };
+    let mov_reg = |rd: u32, rm: u32| -> u32 { 0xAA00_03E0 | ((rm & 31) << 16) | (rd & 31) };
+    let add_imm = |rd: u32, rn: u32, imm12: u32| -> u32 {
+        0x9100_0000 | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31)
+    };
+    let adds_imm = |rd: u32, rn: u32, imm12: u32| -> u32 {
+        0xB100_0000 | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31)
+    };
+    let b_ne = |delta_insns: i32| -> u32 {
+        0x5400_0001 | (((delta_insns as u32) & 0x7_FFFF) << 5)
+    };
+    let svc0 = 0xD400_0001u32;
+
+    let arm_insns: &[u32] = &[
+        // x19 = 0x40_2000 (data base)
+        movz(19, 0x2000, 0),
+        movk(19, 0x0040, 1),
+        // uname(0x402000) -> x8 = 160
+        mov_reg(0, 19),
+        movz(8, 160, 0),
+        svc0,
+        // write(1, 0x402000, 5) -> "Linux"
+        movz(0, 1, 0),
+        mov_reg(1, 19),
+        movz(2, 5, 0),
+        movz(8, 64, 0),
+        svc0,
+        // write(1, 0x402000 + 260, 7) -> "aarch64"
+        movz(0, 1, 0),
+        add_imm(1, 19, 260),
+        movz(2, 7, 0),
+        movz(8, 64, 0),
+        svc0,
+        // getcwd(0x402400, 64) -> x8 = 17
+        add_imm(0, 19, 0x400),
+        movz(1, 64, 0),
+        movz(8, 17, 0),
+        svc0,
+        // write(1, 0x402400, 1) -> "/"
+        movz(0, 1, 0),
+        add_imm(1, 19, 0x400),
+        movz(2, 1, 0),
+        movz(8, 64, 0),
+        svc0,
+        // memfd_create(0x402500, 0) -> x8 = 279, x20 = fd
+        add_imm(0, 19, 0x500),
+        movz(1, 0, 0),
+        movz(8, 279, 0),
+        svc0,
+        mov_reg(20, 0),
+        // pwrite64(x20, 0x402520, 12, 0) -> x8 = 68 ("ARM64_MEMFD\n")
+        mov_reg(0, 20),
+        add_imm(1, 19, 0x520),
+        movz(2, 12, 0),
+        movz(3, 0, 0),
+        movz(8, 68, 0),
+        svc0,
+        // ftruncate(x20, 6) -> x8 = 46 ("ARM64_")
+        mov_reg(0, 20),
+        movz(1, 6, 0),
+        movz(8, 46, 0),
+        svc0,
+        // fsync(x20) -> 82; fdatasync(x20) -> 83
+        mov_reg(0, 20),
+        movz(8, 82, 0),
+        svc0,
+        mov_reg(0, 20),
+        movz(8, 83, 0),
+        svc0,
+        // pread64(x20, 0x402600, 12, 0) -> x8 = 67, x21 = n
+        mov_reg(0, 20),
+        add_imm(1, 19, 0x600),
+        movz(2, 12, 0),
+        movz(3, 0, 0),
+        movz(8, 67, 0),
+        svc0,
+        mov_reg(21, 0),
+        // write(1, 0x402600, x21) -> "ARM64_"
+        movz(0, 1, 0),
+        add_imm(1, 19, 0x600),
+        mov_reg(2, 21),
+        movz(8, 64, 0),
+        svc0,
+        // close(x20) -> 57
+        mov_reg(0, 20),
+        movz(8, 57, 0),
+        svc0,
+        // Unsupported syscall 999 -> MUST return -38 (-ENOSYS) + log UnsupportedCallGapRecord!
+        movz(8, 999, 0),
+        svc0,
+        adds_imm(31, 0, 38), // x0 + 38 == 0 iff x0 == -38
+        b_ne(3),             // fail -> exit_group(99)
+        movz(0, 0, 0),
+        movz(8, 94, 0),
+        svc0,
+        // fail path
+        movz(0, 99, 0),
+        movz(8, 94, 0),
+        svc0,
+    ];
+    let mut arm_code = Vec::with_capacity(arm_insns.len() * 4);
+    for &w in arm_insns {
+        arm_code.extend_from_slice(&w.to_le_bytes());
+    }
+    let mut arm_data = vec![0u8; 0x700];
+    arm_data[0x500..0x506].copy_from_slice(b"graft\0");
+    arm_data[0x520..0x52C].copy_from_slice(b"ARM64_MEMFD\n");
+    let arm_elf = build_real_static_elf64(EM_AARCH64, &arm_code, &arm_data);
+
+    let arm_rep = zone
+        .exec_static_elf64(
+            &arm_elf,
+            TargetIsa::Aarch64,
+            &["/bin/arm_probe"],
+            &[],
+            b"",
+            4096,
+            &mut alloc,
+        )
+        .expect("run aarch64 ELF64 in GraftZoneExec");
+    assert_eq!(arm_rep.exit_code, Some(0));
+    assert!(arm_rep.fault.is_none());
+    assert_eq!(arm_rep.stdout.as_slice(), b"Linuxaarch64/ARM64_");
+    assert_eq!(arm_rep.fsync_calls, 2);
+    assert_eq!(arm_rep.gap_count, 1);
+    assert_eq!(zone.graft.gap_records()[0].syscall_nr, 999);
+    assert_eq!(zone.graft.gap_records()[0].returned_errno, -38);
+    assert_eq!(arm_rep.live_images_after, 0);
+    assert_eq!(arm_rep.live_staged_pages_after, 0);
+
+    // 3. Negative control: Zone escape via `../../outside` AND hostile symlink `/escape_link`!
+    //    Both openat calls MUST return -1 (-EPERM); binary exits with (-ret1) + (-ret2) == 2.
+    let escape_code: &[u8] = &[
+        0xB8, 0x01, 0x01, 0x00, 0x00, // openat
+        0x48, 0xC7, 0xC7, 0x9C, 0xFF, 0xFF, 0xFF, // AT_FDCWD
+        0xBE, 0x00, 0x20, 0x40, 0x00, // "../../outside_secret"
+        0x31, 0xD2, // O_RDONLY
+        0x0F, 0x05,
+        0x49, 0x89, 0xC4, // r12 = ret1 (-1)
+        0xB8, 0x01, 0x01, 0x00, 0x00, // openat
+        0x48, 0xC7, 0xC7, 0x9C, 0xFF, 0xFF, 0xFF,
+        0xBE, 0x40, 0x20, 0x40, 0x00, // "/escape_link"
+        0x31, 0xD2,
+        0x0F, 0x05,
+        0x49, 0x01, 0xC4, // add r12, rax (ret1 + ret2 == -2)
+        0x31, 0xFF, // xor edi, edi
+        0x4C, 0x29, 0xE7, // sub rdi, r12 (0 - (-2) == 2)
+        0xB8, 0xE7, 0x00, 0x00, 0x00, // exit_group(rdi)
+        0x0F, 0x05,
+    ];
+    let mut escape_data = vec![0u8; 0x100];
+    escape_data[0x00..0x15].copy_from_slice(b"../../outside_secret\0");
+    escape_data[0x40..0x4D].copy_from_slice(b"/escape_link\0");
+    let escape_elf = build_real_static_elf64(EM_X86_64, escape_code, &escape_data);
+    let esc_rep = zone
+        .exec_static_elf64(&escape_elf, TargetIsa::X86_64, &["/bin/esc"], &[], b"", 512, &mut alloc)
+        .expect("escape control runs and returns EPERM");
+    assert_eq!(esc_rep.exit_code, Some(2), "both zone escape attempts must return -EPERM (-1)");
+
+    // 4. Negative control: W^X `.text` write fault + non-executable stack jump fault (both ISAs)!
+    let wx_write_elf = build_real_static_elf64(
+        EM_X86_64,
+        &[
+            0xB9, 0x00, 0x10, 0x40, 0x00, // mov ecx, 0x401000 (.text RX!)
+            0x48, 0x89, 0x01, // mov [rcx], rax -> MUST FAULT WriteProtected!
+        ],
+        &[0],
+    );
+    let wx_rep = zone
+        .exec_static_elf64(&wx_write_elf, TargetIsa::X86_64, &["/bin/wx"], &[], b"", 64, &mut alloc)
+        .expect("wx fault returns clean retired report");
+    assert_eq!(
+        wx_rep.fault,
+        Some(GraftExecFault::WriteProtected { va: 0x40_1000 })
+    );
+    assert_eq!(wx_rep.live_images_after, 0);
+    assert_eq!(wx_rep.live_staged_pages_after, 0);
+
+    let stack_jmp_x86 = build_real_static_elf64(EM_X86_64, &[0xFF, 0xE4], &[0]); // jmp rsp
+    let sj_x86 = zone
+        .exec_static_elf64(&stack_jmp_x86, TargetIsa::X86_64, &["/bin/sj"], &[], b"", 64, &mut alloc)
+        .expect("x86 stack jump faults");
+    assert_eq!(
+        sj_x86.fault,
+        Some(GraftExecFault::ExecProtected { va: sj_x86.initial_sp })
+    );
+    assert_eq!(sj_x86.live_images_after, 0);
+
+    let mut stack_jmp_arm_code = Vec::new();
+    for w in [add_imm(9, 31, 0), 0xD61F_0120u32] {
+        // add x9, sp, #0; br x9
+        stack_jmp_arm_code.extend_from_slice(&w.to_le_bytes());
+    }
+    let stack_jmp_arm = build_real_static_elf64(EM_AARCH64, &stack_jmp_arm_code, &[0]);
+    let sj_arm = zone
+        .exec_static_elf64(&stack_jmp_arm, TargetIsa::Aarch64, &["/bin/sj_arm"], &[], b"", 64, &mut alloc)
+        .expect("aarch64 stack jump faults");
+    assert_eq!(
+        sj_arm.fault,
+        Some(GraftExecFault::ExecProtected { va: sj_arm.initial_sp })
+    );
+    assert_eq!(sj_arm.live_images_after, 0);
+
+    // 5. Negative control: Foreign ISA refused pre-exec with 0 leaked pages!
+    let foreign_err = zone
+        .exec_static_elf64(&arm_elf, TargetIsa::X86_64, &["/bin/foreign"], &[], b"", 64, &mut alloc)
+        .err()
+        .expect("EM_AARCH64 on X86_64 must refuse");
+    assert_eq!(foreign_err, GraftExecFault::Elf(ElfError::ForeignMachine));
+    assert_eq!(zone.ledger.live_images, 0);
+    assert_eq!(zone.ledger.live_staged_pages, 0);
+
+    // 6. Negative control: Read-only zone refuses O_WRONLY | O_CREAT with -EACCES (-13)!
+    let mut ro_zone = GraftZoneExec::try_new_confined_zone(Rights::READ, 50, 10_000, &mut alloc)
+        .expect("create read-only zone");
+    let ro_write_code: &[u8] = &[
+        0xB8, 0x01, 0x01, 0x00, 0x00, // openat
+        0x48, 0xC7, 0xC7, 0x9C, 0xFF, 0xFF, 0xFF, // AT_FDCWD
+        0xBE, 0x00, 0x20, 0x40, 0x00, // "/pwn.txt"
+        0xBA, 0x41, 0x00, 0x00, 0x00, // O_WRONLY | O_CREAT (0o101 = 0x41)
+        0x0F, 0x05,
+        0x31, 0xFF,
+        0x48, 0x29, 0xC7, // sub rdi, rax (0 - (-13) == 13)
+        0xB8, 0xE7, 0x00, 0x00, 0x00,
+        0x0F, 0x05,
+    ];
+    let mut ro_data = vec![0u8; 32];
+    ro_data[0..9].copy_from_slice(b"/pwn.txt\0");
+    let ro_elf = build_real_static_elf64(EM_X86_64, ro_write_code, &ro_data);
+    let ro_rep = ro_zone
+        .exec_static_elf64(&ro_elf, TargetIsa::X86_64, &["/bin/ro"], &[], b"", 128, &mut alloc)
+        .expect("ro control executes and returns EACCES");
+    assert_eq!(ro_rep.exit_code, Some(13), "read-only zone must refuse O_WRONLY|O_CREAT with -EACCES");
+    let _ = ro_zone.close(&mut alloc).expect("close ro zone");
+
+    // 7. Cleanly close the main zone and verify Witness audit chain & budget refund!
+    let closed_zones = zone.close(&mut alloc).expect("close main zone cleanly");
+    assert_eq!(closed_zones.witness_log().len(), 3);
 }
