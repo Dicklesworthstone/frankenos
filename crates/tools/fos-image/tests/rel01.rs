@@ -213,10 +213,19 @@ fn fos_p3h_generate_both_arches_and_reject_swapped_architecture_payloads() {
     );
 
     // Negative control 3: W+X PT_LOAD segment MUST be rejected (FOS-INV-01 / W^X).
-    let mut wx_elf = x86_elf;
+    let mut wx_elf = x86_elf.clone();
     wx_elf[68..72].copy_from_slice(&7u32.to_le_bytes()); // PF_R | PF_W | PF_X
     assert!(matches!(
         validate_elf64_for_arch(&wx_elf, Arch::X86_64),
+        Err(VerifyError::ElfInvalid(_))
+    ));
+
+    // Negative control 4: PT_LOAD virtual address + memsz wrapping u64 MUST be rejected.
+    let mut wrap_elf = x86_elf;
+    wrap_elf[80..88].copy_from_slice(&(u64::MAX - 8).to_le_bytes()); // p_vaddr
+    wrap_elf[104..112].copy_from_slice(&32u64.to_le_bytes()); // p_memsz
+    assert!(matches!(
+        validate_elf64_for_arch(&wrap_elf, Arch::X86_64),
         Err(VerifyError::ElfInvalid(_))
     ));
 }
@@ -262,6 +271,15 @@ fn fos_4877_gpt_layout_validation_and_overlapping_slot_extents_refusal() {
         validate_gpt_image(&missing_part),
         Err(LayoutError::MissingRequiredPartition("RECOVERY-LOG"))
     );
+
+    // Negative control 4: reversed or overflowing PartitionSpec bounds never panic/wrap.
+    let mut reversed = default_partition_specs(spec.disk_guid).remove(0);
+    reversed.first_lba = 200;
+    reversed.last_lba = 100;
+    assert_eq!(reversed.byte_len(), 0);
+    reversed.first_lba = u64::MAX;
+    reversed.last_lba = u64::MAX;
+    assert_eq!(reversed.byte_offset(), usize::MAX);
 }
 
 #[test]

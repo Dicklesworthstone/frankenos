@@ -187,7 +187,7 @@ impl SignedChannelIndex {
         if verify_ed25519(root_pubkey, &msg, &self.signature).is_err() {
             return Err(UpdateError::InvalidChannelSignature);
         }
-        if now_secs > self.expires_at_secs {
+        if self.expires_at_secs < self.issued_at_secs || now_secs > self.expires_at_secs {
             return Err(UpdateError::ChannelIndexExpired {
                 now_secs,
                 expires_at_secs: self.expires_at_secs,
@@ -551,7 +551,9 @@ impl UpdateEngine {
         if !initial_manifest.verify_signature(&root_pubkey) {
             return Err(UpdateError::InvalidManifestSignature);
         }
-        if sha256(&initial_payload) != initial_manifest.payload_digest {
+        if sha256(&initial_payload) != initial_manifest.payload_digest
+            || initial_payload.len() as u64 != initial_manifest.payload_len
+        {
             return Err(UpdateError::PayloadDigestMismatch);
         }
         let initial_floor = initial_manifest.rollback_counter;
@@ -761,6 +763,11 @@ impl UpdateEngine {
             return Err(UpdateError::PayloadDigestMismatch);
         }
         let cold = self.recover_cold()?;
+        if cold.state == JournalState::Trial {
+            return Err(UpdateError::Journal(JournalError::TrialAlreadyActive(
+                cold.trial_id,
+            )));
+        }
         let effective_floor = cold.anti_rollback_floor.max(self.nv_floor.read());
         if manifest.rollback_counter < effective_floor {
             return Err(UpdateError::RollbackBelowFloor {
@@ -842,7 +849,9 @@ impl UpdateEngine {
         if !staged.manifest.verify_signature(&self.root_pubkey) {
             return Err(UpdateError::InvalidManifestSignature);
         }
-        if sha256(&staged.payload) != staged.manifest.payload_digest {
+        if sha256(&staged.payload) != staged.manifest.payload_digest
+            || staged.payload.len() as u64 != staged.manifest.payload_len
+        {
             return Err(UpdateError::PayloadDigestMismatch);
         }
         let committed = self
@@ -920,39 +929,47 @@ impl UpdateEngine {
 
         // Reconcile any verified warm health evidence from the previous boot.
         let mut credited_boot_to_record: Option<u64> = None;
-        if let Some(warm) = self.pending_warm_health.take()
-            && cold.state == JournalState::Trial
-            && cold.outstanding_boot
-            && warm.verify_mac(&self.warm_key)
-            && warm.trial_id == cold.trial_id
-            && warm.slot == cold.candidate_slot
-            && warm.booted_digest == cold.candidate_digest
-            && self.active_boot_id == Some(warm.boot_id)
-            && !self.credited_boot_ids.contains(&warm.boot_id)
-        {
-            let committed = cold.credit_healthy_boot(warm.trial_id, warm.booted_digest, false)?;
-            cold.generation = base_gen.saturating_add(1);
-            if committed {
-                self.verify_slot_bootable(cold.committed_slot, cold.anti_rollback_floor)?;
-                self.credited_boot_ids.insert(warm.boot_id);
-                self.finalize_commit_state(&mut cold)?;
-                self.publish_cold(&cold)?;
-                let boot_id = self.alloc_boot_id();
-                self.active_boot_id = Some(boot_id);
-                return Ok(BootResult::LaunchedCommitted {
-                    slot: cold.committed_slot,
-                    boot_id,
-                });
+        let mut consume_pending_warm = false;
+        if let Some(warm) = self.pending_warm_health.clone() {
+            consume_pending_warm = true;
+            if cold.state == JournalState::Trial
+                && cold.outstanding_boot
+                && warm.verify_mac(&self.warm_key)
+                && warm.trial_id == cold.trial_id
+                && warm.slot == cold.candidate_slot
+                && warm.booted_digest == cold.candidate_digest
+                && self.active_boot_id == Some(warm.boot_id)
+                && !self.credited_boot_ids.contains(&warm.boot_id)
+            {
+                let committed =
+                    cold.credit_healthy_boot(warm.trial_id, warm.booted_digest, false)?;
+                cold.generation = base_gen.saturating_add(1);
+                if committed {
+                    self.verify_slot_bootable(cold.committed_slot, cold.anti_rollback_floor)?;
+                    self.publish_cold(&cold)?;
+                    self.pending_warm_health = None;
+                    self.credited_boot_ids.insert(warm.boot_id);
+                    self.finalize_commit_state(&mut cold)?;
+                    let boot_id = self.alloc_boot_id();
+                    self.active_boot_id = Some(boot_id);
+                    return Ok(BootResult::LaunchedCommitted {
+                        slot: cold.committed_slot,
+                        boot_id,
+                    });
+                }
+                credited_boot_to_record = Some(warm.boot_id);
+                // Still needs more healthy boots; combine this credit with the next
+                // debit below in ONE cold publication (+1 generation, endurance <= 5 writes)!
             }
-            credited_boot_to_record = Some(warm.boot_id);
-            // Still needs more healthy boots; combine this credit with the next
-            // debit below in ONE cold publication (+1 generation, endurance <= 5 writes)!
         }
 
         let outcome = cold.debit_attempt_before_launch();
         match outcome {
             DebitOutcome::BootCommitted { slot } => {
                 self.verify_slot_bootable(slot, cold.anti_rollback_floor)?;
+                if consume_pending_warm {
+                    self.pending_warm_health = None;
+                }
                 let boot_id = self.alloc_boot_id();
                 self.active_boot_id = Some(boot_id);
                 Ok(BootResult::LaunchedCommitted { slot, boot_id })
@@ -966,6 +983,9 @@ impl UpdateEngine {
                 self.verify_slot_bootable(slot, cold.anti_rollback_floor)?;
                 // Persist debit BEFORE launching trial image!
                 self.publish_cold(&cold)?;
+                if consume_pending_warm {
+                    self.pending_warm_health = None;
+                }
                 if let Some(credited_id) = credited_boot_to_record {
                     self.credited_boot_ids.insert(credited_id);
                 }
@@ -996,6 +1016,9 @@ impl UpdateEngine {
                 cold.generation = base_gen.saturating_add(1);
                 self.verify_slot_bootable(slot, cold.anti_rollback_floor)?;
                 self.publish_cold(&cold)?;
+                if consume_pending_warm {
+                    self.pending_warm_health = None;
+                }
                 if let Some(credited_id) = credited_boot_to_record {
                     self.credited_boot_ids.insert(credited_id);
                 }
@@ -1033,7 +1056,9 @@ impl UpdateEngine {
         if !rec.manifest.verify_signature(&self.root_pubkey) {
             return Err(UpdateError::InvalidManifestSignature);
         }
-        if sha256(&rec.payload) != rec.manifest.payload_digest {
+        if sha256(&rec.payload) != rec.manifest.payload_digest
+            || rec.payload.len() as u64 != rec.manifest.payload_len
+        {
             return Err(UpdateError::PayloadDigestMismatch);
         }
         let effective_floor = cold_floor.max(self.nv_floor.read());
@@ -1142,11 +1167,13 @@ impl UpdateEngine {
             });
         }
 
-        self.credited_boot_ids.insert(decl.boot_id);
         let committed = cold.credit_healthy_boot(decl.trial_id, decl.booted_digest, false)?;
         if committed {
-            let floor_pending = self.finalize_commit_state(&mut cold)?;
+            self.verify_slot_bootable(cold.committed_slot, cold.anti_rollback_floor)?;
             self.publish_cold(&cold)?;
+            self.pending_warm_health = None;
+            self.credited_boot_ids.insert(decl.boot_id);
+            let floor_pending = self.finalize_commit_state(&mut cold)?;
             if !cut_before_witness_record {
                 self.append_witness_record(
                     self.migration_fence.active_write_format_ver,
@@ -1162,6 +1189,7 @@ impl UpdateEngine {
             })
         } else {
             self.publish_cold(&cold)?;
+            self.credited_boot_ids.insert(decl.boot_id);
             Ok(HealthCreditOutcome::CreditedPendingMore {
                 credits: cold.healthy_credits,
                 required: cold.required_healthy_boots,
@@ -1438,7 +1466,9 @@ impl UpdateEngine {
             if !rec.manifest.verify_signature(&self.root_pubkey) {
                 continue;
             }
-            if sha256(&rec.payload) != rec.manifest.payload_digest {
+            if sha256(&rec.payload) != rec.manifest.payload_digest
+                || rec.payload.len() as u64 != rec.manifest.payload_len
+            {
                 continue;
             }
             if rec.manifest.rollback_counter < required_floor {

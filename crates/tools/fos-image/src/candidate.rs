@@ -355,12 +355,14 @@ pub fn validate_elf64_for_arch(bytes: &[u8], expected: Arch) -> Result<(), Verif
             bytes[off + 8..off + 16].try_into().unwrap_or([0; 8]),
         ))
         .map_err(|_| VerifyError::ElfInvalid("PT_LOAD offset overflow".into()))?;
+        let p_vaddr = u64::from_le_bytes(bytes[off + 16..off + 24].try_into().unwrap_or([0; 8]));
         let p_filesz = usize::try_from(u64::from_le_bytes(
             bytes[off + 32..off + 40].try_into().unwrap_or([0; 8]),
         ))
         .map_err(|_| VerifyError::ElfInvalid("PT_LOAD filesz overflow".into()))?;
         let p_memsz = u64::from_le_bytes(bytes[off + 40..off + 48].try_into().unwrap_or([0; 8]));
-        if (p_filesz as u64) > p_memsz
+        if p_vaddr.checked_add(p_memsz).is_none()
+            || (p_filesz as u64) > p_memsz
             || p_offset
                 .checked_add(p_filesz)
                 .is_none_or(|e| e > bytes.len())
@@ -434,20 +436,26 @@ impl DetachedSidecar {
         let mut pos = 184usize;
         let vlen = u16::from_le_bytes([raw[pos], raw[pos + 1]]) as usize;
         pos += 2;
-        if pos + vlen + 2 > raw.len() {
+        let v_end = pos
+            .checked_add(vlen)
+            .ok_or_else(|| VerifyError::BadSidecar("version length overflow".into()))?;
+        if v_end.checked_add(2).is_none_or(|e| e > raw.len()) {
             return Err(VerifyError::BadSidecar("truncated version string".into()));
         }
-        let version = std::str::from_utf8(&raw[pos..pos + vlen])
+        let version = std::str::from_utf8(&raw[pos..v_end])
             .map_err(|_| VerifyError::BadSidecar("invalid utf-8 version".into()))?
             .to_string();
-        pos += vlen;
+        pos = v_end;
 
         let blen = u16::from_le_bytes([raw[pos], raw[pos + 1]]) as usize;
         pos += 2;
-        if pos + blen != raw.len() {
+        let b_end = pos
+            .checked_add(blen)
+            .ok_or_else(|| VerifyError::BadSidecar("build_id length overflow".into()))?;
+        if b_end != raw.len() {
             return Err(VerifyError::BadSidecar("truncated or trailing build_id".into()));
         }
-        let build_id = std::str::from_utf8(&raw[pos..pos + blen])
+        let build_id = std::str::from_utf8(&raw[pos..b_end])
             .map_err(|_| VerifyError::BadSidecar("invalid utf-8 build_id".into()))?
             .to_string();
 
@@ -555,10 +563,14 @@ pub fn build_guest_image(spec: &ImageBuildSpec) -> Result<BuiltImage, VerifyErro
     let bootfs_sha256 = sha256(&bootfs_bytes);
 
     // Pack slot raw payload: [kernel_len: u32 | kernel_elf | bootfs_len: u32 | bootfs_bytes].
+    let k_u32 = u32::try_from(kernel_elf.len())
+        .map_err(|_| VerifyError::BuildError("kernel_elf exceeds u32 length".into()))?;
+    let b_u32 = u32::try_from(bootfs_bytes.len())
+        .map_err(|_| VerifyError::BuildError("bootfs_bytes exceeds u32 length".into()))?;
     let mut payload = Vec::with_capacity(8 + kernel_elf.len() + bootfs_bytes.len());
-    payload.extend_from_slice(&(kernel_elf.len() as u32).to_le_bytes());
+    payload.extend_from_slice(&k_u32.to_le_bytes());
     payload.extend_from_slice(&kernel_elf);
-    payload.extend_from_slice(&(bootfs_bytes.len() as u32).to_le_bytes());
+    payload.extend_from_slice(&b_u32.to_le_bytes());
     payload.extend_from_slice(&bootfs_bytes);
     let payload_sha256 = sha256(&payload);
 
@@ -884,7 +896,10 @@ pub fn verify_candidate_slot(
     let k_end = 4usize
         .checked_add(k_len)
         .ok_or_else(|| VerifyError::BadPayloadStructure("kernel length overflow".into()))?;
-    if k_end + 4 > payload_slice.len() {
+    let b_start = k_end
+        .checked_add(4)
+        .ok_or_else(|| VerifyError::BadPayloadStructure("kernel length overflow".into()))?;
+    if b_start > payload_slice.len() {
         return Err(VerifyError::BadPayloadStructure("truncated kernel segment".into()));
     }
     let kernel_bytes = &payload_slice[4..k_end];
@@ -910,7 +925,6 @@ pub fn verify_candidate_slot(
         payload_slice[k_end + 2],
         payload_slice[k_end + 3],
     ]) as usize;
-    let b_start = k_end + 4;
     let b_end = b_start
         .checked_add(b_len)
         .ok_or_else(|| VerifyError::BadPayloadStructure("bootfs length overflow".into()))?;

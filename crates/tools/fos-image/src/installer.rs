@@ -53,9 +53,31 @@ impl HostProvisioningBundle {
     pub fn to_canonical_json(&self) -> String {
         format!(
             "{{\"host_id\":\"{}\",\"host_identity_fingerprint\":\"{}\",\"journal_key_fingerprint\":\"{}\",\"salt_hex\":\"{}\"}}",
-            self.host_id, self.host_identity_fingerprint, self.journal_key_fingerprint, self.salt_hex
+            escape_json_string(&self.host_id),
+            self.host_identity_fingerprint,
+            self.journal_key_fingerprint,
+            self.salt_hex
         )
     }
+}
+
+fn escape_json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,54 +112,108 @@ impl fmt::Display for InstallerError {
     }
 }
 
-/// Hard safety guardrail (`AGENTS.md`, `fos-dv1w`): strictly refuse ANY real
-/// block device path, path-traversal segment (`..`), symlink, non-regular file,
-/// or host system directory before touching the filesystem!
-pub fn validate_disposable_target(path: &Path) -> Result<(), InstallerError> {
+fn is_forbidden_absolute_components(normals: &[String]) -> bool {
+    let first = normals.first().map(String::as_str);
+    let second = normals.get(1).map(String::as_str);
+    let third = normals.get(2).map(String::as_str);
+    let forbidden_root = matches!(
+        first,
+        Some(
+            "dev"
+                | "System"
+                | "usr"
+                | "etc"
+                | "boot"
+                | "Library"
+                | "proc"
+                | "sys"
+                | "sbin"
+                | "bin"
+                | "lib"
+                | "lib64"
+                | "root"
+                | "run"
+        )
+    ) || (first == Some("var") && second != Some("folders"))
+        || (first == Some("private") && matches!(second, Some("etc" | "dev" | "var")));
+    // Allow macOS `/private/var/folders/...` temporary directories (from `std::env::temp_dir()`)
+    // while refusing `/private/etc`, `/private/dev`, `/var/db`, and `/private/var/db`.
+    let is_macos_temp = first == Some("private") && second == Some("var") && third == Some("folders");
+    forbidden_root && !is_macos_temp
+}
+
+fn validate_path_components(path: &Path, raw: &str) -> Result<(), InstallerError> {
     use std::path::Component;
 
-    let raw = path.to_string_lossy();
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(InstallerError::RealDeviceTargetForbidden(raw.to_string()));
+    }
     let mut normals: Vec<String> = Vec::new();
     let mut is_abs = false;
     for comp in path.components() {
         match comp {
             Component::RootDir => is_abs = true,
             Component::ParentDir => {
-                return Err(InstallerError::RealDeviceTargetForbidden(raw.into_owned()));
+                return Err(InstallerError::RealDeviceTargetForbidden(raw.to_string()));
             }
             Component::Normal(s) => normals.push(s.to_string_lossy().into_owned()),
             Component::CurDir | Component::Prefix(_) => {}
         }
     }
-    if is_abs {
-        let first = normals.first().map(String::as_str);
-        let second = normals.get(1).map(String::as_str);
-        let forbidden_root = matches!(
-            first,
-            Some("dev" | "System" | "usr" | "etc" | "boot" | "Library" | "proc" | "sys")
-        ) || (first == Some("private") && matches!(second, Some("etc" | "dev" | "var")));
-        // Allow macOS `/private/var/folders/...` temporary directories (from `std::env::temp_dir()`)
-        // while refusing `/private/etc`, `/private/dev`, and `/private/var/db`.
-        let is_macos_temp = first == Some("private")
-            && second == Some("var")
-            && normals.get(2).map(String::as_str) == Some("folders");
-        if forbidden_root && !is_macos_temp {
-            return Err(InstallerError::RealDeviceTargetForbidden(raw.into_owned()));
-        }
+    if is_abs && is_forbidden_absolute_components(&normals) {
+        return Err(InstallerError::RealDeviceTargetForbidden(raw.to_string()));
     }
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("");
-    if !matches!(ext, "img" | "raw") {
-        return Err(InstallerError::InvalidTargetExtension(raw.into_owned()));
+    Ok(())
+}
+
+fn validate_disposable_path(path: &Path, allowed_exts: &[&str]) -> Result<(), InstallerError> {
+    let raw = path.to_string_lossy().into_owned();
+    validate_path_components(path, &raw)?;
+
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    if !allowed_exts.contains(&ext) {
+        return Err(InstallerError::InvalidTargetExtension(raw));
     }
+
+    // Reject symlinks or non-regular files at the leaf path itself.
     if let Ok(meta) = fs::symlink_metadata(path)
         && (!meta.file_type().is_file() || meta.file_type().is_symlink())
     {
-        return Err(InstallerError::RealDeviceTargetForbidden(raw.into_owned()));
+        return Err(InstallerError::RealDeviceTargetForbidden(raw));
+    }
+
+    // Canonicalize the deepest existing ancestor directory and verify it does not
+    // resolve into a forbidden device or system directory via an ancestor symlink.
+    let mut ancestor = path.parent();
+    while let Some(dir) = ancestor {
+        if dir.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(canon) = fs::canonicalize(dir) {
+            validate_path_components(&canon, &raw)?;
+            break;
+        }
+        ancestor = dir.parent();
     }
     Ok(())
+}
+
+fn reject_non_regular_staging(path: &Path) -> Result<(), InstallerError> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && (!meta.file_type().is_file() || meta.file_type().is_symlink())
+    {
+        return Err(InstallerError::RealDeviceTargetForbidden(
+            path.to_string_lossy().into_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Hard safety guardrail (`AGENTS.md`, `fos-dv1w`): strictly refuse ANY real
+/// block device path, path-traversal segment (`..`), symlink, non-regular file,
+/// or host system directory before touching the filesystem!
+pub fn validate_disposable_target(path: &Path) -> Result<(), InstallerError> {
+    validate_disposable_path(path, &["img", "raw"])
 }
 
 /// Build a reproducible guest image strictly ignoring `BuildEnvContext`
@@ -239,11 +315,13 @@ pub fn install_to_disposable_image(
     cut: InstallCutStage,
 ) -> Result<(), InstallerError> {
     validate_disposable_target(target_img)?;
+    validate_disposable_path(provisioning_sidecar, &["json"])?;
     if cut == InstallCutStage::BeforeWrite {
         return Err(InstallerError::InstallInterrupted(cut));
     }
 
     let tmp_path = target_img.with_extension("img.staging");
+    reject_non_regular_staging(&tmp_path)?;
     fs::write(&tmp_path, &built.image_bytes).map_err(|e| InstallerError::Io(e.to_string()))?;
 
     if cut == InstallCutStage::AfterTempStagingBeforeSwap {
@@ -252,9 +330,14 @@ pub fn install_to_disposable_image(
         return Err(InstallerError::InstallInterrupted(cut));
     }
 
+    let sidecar_tmp = provisioning_sidecar.with_extension("json.staging");
+    reject_non_regular_staging(&sidecar_tmp)?;
+    fs::write(&sidecar_tmp, provisioning.to_canonical_json())
+        .map_err(|e| InstallerError::Io(e.to_string()))?;
+
     fs::rename(&tmp_path, target_img).map_err(|e| InstallerError::Io(e.to_string()))?;
     // Write host-specific provisioning strictly OUTSIDE the reproducible image!
-    fs::write(provisioning_sidecar, provisioning.to_canonical_json())
+    fs::rename(&sidecar_tmp, provisioning_sidecar)
         .map_err(|e| InstallerError::Io(e.to_string()))?;
     Ok(())
 }

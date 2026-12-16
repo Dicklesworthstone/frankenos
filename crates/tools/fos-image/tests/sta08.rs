@@ -6,8 +6,8 @@ use fos_image::ed25519_sign::public_key_from_seed;
 use fos_image::installer::validate_disposable_target;
 use fos_image::journal::{JournalError, SlotId};
 use fos_image::update::{
-    FloorTransitionAuth, FormatTable, SignedChannelIndex, SignedSlotManifest, UpdateEngine,
-    UpdateError, run_sta08_case,
+    BootResult, FloorTransitionAuth, FormatTable, SignedChannelIndex, SignedSlotManifest,
+    SlotStatus, UpdateEngine, UpdateError, WarmHealthDeclaration, run_sta08_case,
 };
 use std::collections::BTreeMap;
 use std::env;
@@ -124,12 +124,81 @@ fn fos_hgl71_fos_sj7rg_thresholds_crash_cuts_and_floor_pending_reconciliation() 
         "/tmp/../dev/sda.img",
         "/private/etc/pwn.img",
         "/private/var/db/pwn.raw",
+        "/var/db/pwn.img",
+        "/sbin/pwn.img",
+        "/root/pwn.raw",
     ] {
         assert!(
             validate_disposable_target(Path::new(evil)).is_err(),
             "disposable target guardrail must reject {evil}"
         );
     }
+
+    // Fresh-eyes regressions:
+    // (1) Inverted channel validity window (expires_at < issued_at) must fail closed.
+    let inverted_idx = SignedChannelIndex::create_signed("stable", &man_b, 2000, 1000, &root_seed);
+    assert!(matches!(
+        inverted_idx.verify(&public_key_from_seed(&root_seed), 500),
+        Err(UpdateError::ChannelIndexExpired { .. })
+    ));
+
+    // (2) stage_inactive_slot must refuse overwriting an active Trial slot.
+    let ok_auth = FloorTransitionAuth::create_signed(
+        904,
+        "host-floor-check",
+        2,
+        3,
+        man_b.payload_digest,
+        true,
+        2500,
+        &admin_seed,
+    );
+    eng.arm_trial(91, 1, BTreeMap::new(), Some(ok_auth), 1500)
+        .unwrap();
+    let payload_c = b"STA08-OVERWRITE-TRIAL".to_vec();
+    let man_c = SignedSlotManifest::create_signed(
+        "1.2.0",
+        "b3",
+        &payload_c,
+        3,
+        false,
+        FormatTable::v1(),
+        &root_seed,
+    );
+    let idx_c = SignedChannelIndex::create_signed("stable", &man_c, 1000, 2000, &root_seed);
+    assert_eq!(
+        eng.stage_inactive_slot(&idx_c, man_c, &payload_c, 1500, 1, None),
+        Err(UpdateError::Journal(JournalError::TrialAlreadyActive(91)))
+    );
+
+    // (3) submit_health_declaration commit failure (corrupt candidate slot) must not mutate
+    // credited_boot_ids, slot statuses, or floor_pending.
+    let BootResult::LaunchedTrial { boot_id, .. } = eng.loader_select_and_boot(100, false).unwrap()
+    else {
+        panic!("expected trial boot");
+    };
+    let saved_byte = eng.slot_b.as_ref().unwrap().payload[0];
+    eng.slot_b.as_mut().unwrap().payload[0] ^= 0xff;
+    let decl = WarmHealthDeclaration::create(
+        &[0x44; 32],
+        91,
+        boot_id,
+        SlotId::SlotB,
+        man_b.payload_digest,
+        50,
+    );
+    assert_eq!(
+        eng.submit_health_declaration(decl.clone(), true, false),
+        Err(UpdateError::PayloadDigestMismatch)
+    );
+    assert!(!eng.credited_boot_ids.contains(&boot_id));
+    assert!(eng.floor_pending.is_none());
+    assert_eq!(eng.slot_a.as_ref().unwrap().status, SlotStatus::Committed);
+    assert_eq!(eng.slot_b.as_ref().unwrap().status, SlotStatus::Trial);
+    // Restoring the corrupted byte allows the exact same health declaration to commit cleanly.
+    eng.slot_b.as_mut().unwrap().payload[0] = saved_byte;
+    assert!(eng.submit_health_declaration(decl, true, false).is_ok());
+    assert!(eng.floor_pending.is_some());
 }
 
 #[test]

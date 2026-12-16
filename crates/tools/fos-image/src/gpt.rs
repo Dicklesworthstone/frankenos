@@ -62,11 +62,18 @@ pub struct PartitionSpec {
 
 impl PartitionSpec {
     pub fn byte_offset(&self) -> usize {
-        (self.first_lba as usize) * SECTOR_SIZE
+        usize::try_from(self.first_lba)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(SECTOR_SIZE)
     }
 
     pub fn byte_len(&self) -> usize {
-        ((self.last_lba - self.first_lba + 1) as usize) * SECTOR_SIZE
+        if self.last_lba < self.first_lba {
+            return 0;
+        }
+        usize::try_from(self.last_lba.saturating_sub(self.first_lba).saturating_add(1))
+            .unwrap_or(usize::MAX)
+            .saturating_mul(SECTOR_SIZE)
     }
 }
 

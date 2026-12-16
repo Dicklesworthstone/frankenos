@@ -1,9 +1,14 @@
 //! `REL.01 G3` integration tests (`fos-34vy6`: `fos-dv1w`, `fos-1ga3`, `fos-c3vp`).
 #![forbid(unsafe_code)]
 
-use fos_image::installer::run_rel01_g3_case;
+use fos_image::candidate::{Arch, ImageBuildSpec, build_guest_image};
+use fos_image::installer::{
+    HostProvisioningBundle, InstallCutStage, InstallerError, install_to_disposable_image,
+    run_rel01_g3_case,
+};
+use fos_kernel_crypto::sha256::sha256;
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[test]
@@ -15,6 +20,57 @@ fn fos_dv1w_fos_1ga3_disposable_installer_cuts_and_cross_root_double_build() {
     let r2 = run_rel01_g3_case("fos-1ga3").expect("fos-1ga3");
     assert!(r2.contains("\"byte_for_byte_identical\":true"), "unexpected: {r2}");
     assert!(r2.contains("\"divergence_input\":\"constellation.lock\""), "unexpected: {r2}");
+
+    // Fresh-eyes regressions: provisioning sidecar must pass the same host-device/system-path
+    // guardrail, and host_id must be properly JSON-escaped in to_canonical_json().
+    let prov = HostProvisioningBundle::generate(
+        "host-\"quoted\"\\slash",
+        &[0xAA; 32],
+        &[0xBB; 32],
+        &[0xCC; 16],
+    );
+    let prov_json = prov.to_canonical_json();
+    assert!(
+        prov_json.contains("\"host_id\":\"host-\\\"quoted\\\"\\\\slash\""),
+        "host_id was not JSON-escaped: {prov_json}"
+    );
+    let spec = ImageBuildSpec {
+        arch: Arch::X86_64,
+        version: "1.0.0".into(),
+        build_id: "guardrail-check".into(),
+        slot_generation: 1,
+        rollback_counter: 1,
+        security_release: false,
+        constellation_lock_sha256: sha256(b"lock"),
+        format_table_sha256: sha256(b"fmt"),
+        signing_seed: [0x51; 32],
+        journal_key: [0x62; 32],
+        disk_guid: [0x42; 16],
+    };
+    let built = build_guest_image(&spec).unwrap();
+    let ok_img = env::temp_dir().join(format!("fos-guardrail-{}.img", std::process::id()));
+    for bad_sidecar in [
+        "/dev/sda",
+        "/etc/passwd",
+        "/var/db/pwn.json",
+        "/tmp/../etc/pwn.json",
+    ] {
+        let res = install_to_disposable_image(
+            &ok_img,
+            Path::new(bad_sidecar),
+            &built,
+            &prov,
+            InstallCutStage::BeforeWrite,
+        );
+        assert!(
+            matches!(
+                res,
+                Err(InstallerError::RealDeviceTargetForbidden(_)
+                    | InstallerError::InvalidTargetExtension(_))
+            ),
+            "forbidden provisioning sidecar {bad_sidecar} was not rejected: {res:?}"
+        );
+    }
 }
 
 #[test]
