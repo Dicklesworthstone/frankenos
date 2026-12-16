@@ -67,6 +67,7 @@ This specification fixes the first `FRM.07` increment (`fos-w4qs`) under [the pl
   * Device Tree nodes with `device_type = "cpu"`, by `reg`: one cell (MPIDR bits 23:0) or two (bits 39:32, then bits 23:0). A node whose `status` is present and other than `okay` (or the older `ok`), or whose `enable-method` is present and other than `psci`, is not listed.
   * The ID is the packed affinity, 32 bits. An MPIDR with bits set outside the affinity fields, or a processor listed twice, refuses the description (`UnsupportedStructure`).
   * The first 128 are kept, in description order; the count goes on past them.
+  * Beside each kept processor, its name for the topology (`discovery::CpuNames`, `docs/spec/drivers.md`): its GICC's ACPI processor UID (offset 8), or its node's `phandle` and `numa-node-id` when present. A UID or phandle given twice, or either property other than one cell, refuses the description.
 * **`ApPlan` (`smp::ApPlan::new`):**
   * The listed processors, the BSP among them. Slot *i* is listed processor *i*; the BSP's slot is never opened.
   * With both descriptions, their lists must be equal (`acpi_dtb_mismatch`). The early bring-up already takes the ACPI resources and requires the two to agree on the rest.

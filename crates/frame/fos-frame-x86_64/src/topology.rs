@@ -11,14 +11,13 @@
 
 use core::fmt::{self, Write as _};
 
-use crate::acpi::{self, Cpu, Madt, Slit, Srat, TableError};
+use crate::acpi::{self, Cpu, Madt, Nodes, Slit, Srat, TableError, nodes_line};
 use crate::markers::{MarkerBuf, is_valid_attempt};
+use fos_frame_api::acpi::refusal;
 
 /// Levels CPUID may name: SMT, core, module, tile, die and die group.
 const MAX_LEVELS: u32 = 6;
 const LEVEL_SMT: u32 = 1;
-/// Nodes the `FOS_TOPO:numa` line lists one by one.
-pub const LISTED_NODES: usize = 4;
 
 /// How an x2APIC ID divides, from CPUID leaf 0x1F, else 0xB. Its low
 /// `smt_shift` bits number the thread within its core. The bits below
@@ -289,16 +288,17 @@ impl<'a> Numa<'a> {
         }
         Ok(Some(numa))
     }
+}
 
-    /// Domains in use, ascending: each places a processor or a memory range.
-    pub fn domains(&self) -> impl Iterator<Item = u32> + '_ {
+impl Nodes for Numa<'_> {
+    fn domains(&self) -> impl Iterator<Item = u32> + '_ {
         (0..acpi::MAX_DOMAINS as u32).filter(|&d| {
             self.cpus[d as usize] > 0 || self.srat.memory().iter().any(|m| m.domain == d)
         })
     }
 
     /// MADT processors in this domain.
-    pub fn cpus(&self, domain: u32) -> usize {
+    fn cpus(&self, domain: u32) -> usize {
         self.cpus
             .get(domain as usize)
             .map_or(0, |&n| usize::from(n))
@@ -306,7 +306,7 @@ impl<'a> Numa<'a> {
 
     /// Bytes of memory present at boot in this domain: hot-pluggable ranges
     /// are left out.
-    pub fn memory(&self, domain: u32) -> u64 {
+    fn memory(&self, domain: u32) -> u64 {
         self.srat
             .memory()
             .iter()
@@ -315,18 +315,18 @@ impl<'a> Numa<'a> {
     }
 
     /// The SLIT's distance, `None` without a SLIT.
-    pub fn distance(&self, from: u32, to: u32) -> Option<u8> {
+    fn distance(&self, from: u32, to: u32) -> Option<u8> {
         self.slit?.distance(from as usize, to as usize)
     }
 
-    pub const fn has_distances(&self) -> bool {
+    fn has_distances(&self) -> bool {
         self.slit.is_some()
     }
 }
 
 /// The boot log's two `FOS_TOPO:` lines (`FRM.07`). The first places the
-/// processors, the second gives the NUMA nodes. Up to [`LISTED_NODES`]
-/// nodes are listed by domain, each with its processors and memory, then
+/// processors, the second gives the NUMA nodes. Up to
+/// [`acpi::LISTED_NODES`] nodes are listed by domain, each with its processors and memory, then
 /// the distances between them as rows.
 pub fn topology_lines(
     attempt: &str,
@@ -366,59 +366,11 @@ pub fn topology_lines(
     }
     match numa {
         Ok(None) => writeln!(numa_out, "nodes=1 srat=none ok")?,
-        Ok(Some(n)) => numa_line(numa_out, n)?,
+        Ok(Some(n)) => nodes_line(numa_out, n)?,
         Err(NumaError::Srat(e)) => refusal(numa_out, "srat", *e)?,
         Err(NumaError::Slit(e)) => refusal(numa_out, "slit", *e)?,
         Err(NumaError::Unplaced(id)) => writeln!(numa_out, "reason=srat_unplaced apic={id} fail")?,
         Err(NumaError::Unmeasured(d)) => writeln!(numa_out, "reason=slit_short domain={d} fail")?,
     }
     Ok(lines)
-}
-
-/// A refused SRAT or SLIT: the table, the reason and any offset it names.
-fn refusal(out: &mut MarkerBuf, table: &str, e: TableError) -> fmt::Result {
-    match e.offset() {
-        Some(at) => writeln!(out, "reason={table}_{} offset={at:#x} fail", e.reason()),
-        None => writeln!(out, "reason={table}_{} fail", e.reason()),
-    }
-}
-
-fn numa_line(out: &mut MarkerBuf, n: &Numa<'_>) -> fmt::Result {
-    let listed = || n.domains().take(LISTED_NODES);
-    let nodes = n.domains().count();
-    write!(out, "nodes={nodes}")?;
-    let mut list = |name: &str, item: &dyn Fn(u32, &mut MarkerBuf) -> fmt::Result| {
-        write!(out, " {name}=")?;
-        for (i, d) in listed().enumerate() {
-            if i > 0 {
-                out.write_char(',')?;
-            }
-            item(d, out)?;
-        }
-        Ok::<(), fmt::Error>(())
-    };
-    list("ids", &|d, o| write!(o, "{d}"))?;
-    list("cpus", &|d, o| write!(o, "{}", n.cpus(d)))?;
-    list("memory", &|d, o| write!(o, "{:#x}", n.memory(d)))?;
-    out.write_str(" distances=")?;
-    if n.has_distances() {
-        for (i, from) in listed().enumerate() {
-            if i > 0 {
-                out.write_char('/')?;
-            }
-            for (j, to) in listed().enumerate() {
-                if j > 0 {
-                    out.write_char(',')?;
-                }
-                // Every domain in use has a row: `Numa::new` checked.
-                write!(out, "{}", n.distance(from, to).unwrap_or(0))?;
-            }
-        }
-    } else {
-        out.write_str("none")?;
-    }
-    if nodes > LISTED_NODES {
-        write!(out, " more={}", nodes - LISTED_NODES)?;
-    }
-    writeln!(out, " ok")
 }

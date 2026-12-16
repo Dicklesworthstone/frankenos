@@ -7,6 +7,7 @@ use fos_frame_api::trap::{
     UserStop,
 };
 use fos_frame_x86_64::acpi;
+use fos_frame_x86_64::acpi::Nodes as _;
 use fos_frame_x86_64::cpuid::{MissingFeature, RawCpuid, X86Features};
 use fos_frame_x86_64::entropy::{EntropyError, condition_boot_entropy, scrub_transfer_buffer};
 use fos_frame_x86_64::idt::{

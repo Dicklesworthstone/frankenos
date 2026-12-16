@@ -44,6 +44,44 @@ fn build_synthetic_dtb() -> Vec<u8> {
 
 /// The synthetic tree plus one node per entry, each a list of properties.
 fn build_dtb_with(nodes: &[Vec<(&[u8], Vec<u8>)>]) -> Vec<u8> {
+    let nodes: Vec<DtNode> = nodes
+        .iter()
+        .map(|props| DtNode {
+            name: b"pcie",
+            props: props.iter().map(|(n, v)| (n.to_vec(), v.clone())).collect(),
+            children: Vec::new(),
+        })
+        .collect();
+    build_dtb_tree(&nodes)
+}
+
+/// A device-tree node for [`build_dtb_tree`]: its name, its properties in
+/// order, then its children.
+struct DtNode {
+    name: &'static [u8],
+    props: Vec<(Vec<u8>, Vec<u8>)>,
+    children: Vec<DtNode>,
+}
+
+/// A node with these properties and children.
+fn dt(name: &'static [u8], props: &[(&[u8], &[u8])], children: Vec<DtNode>) -> DtNode {
+    DtNode {
+        name,
+        props: props
+            .iter()
+            .map(|&(n, v)| (n.to_vec(), v.to_vec()))
+            .collect(),
+        children,
+    }
+}
+
+/// Big-endian cells, as a property value.
+fn cells(values: &[u32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_be_bytes()).collect()
+}
+
+/// The synthetic tree plus these root children, nested as given.
+fn build_dtb_tree(nodes: &[DtNode]) -> Vec<u8> {
     let mut strings = Vec::new();
     let add_str = |buf: &mut Vec<u8>, s: &[u8]| -> u32 {
         let off = buf.len() as u32;
@@ -114,13 +152,36 @@ fn build_dtb_with(nodes: &[Vec<(&[u8], Vec<u8>)>]) -> Vec<u8> {
     add_prop(&mut st, s_method, b"hvc\0");
     end_node(&mut st);
 
-    for node in nodes {
-        begin_node(&mut st, b"pcie");
-        for (name, value) in node {
-            let name = add_str(&mut strings, name);
-            add_prop(&mut st, name, value);
+    /// The tree's tokens in order: a node, its properties, its children,
+    /// its end.
+    enum Step<'a> {
+        Begin(&'a [u8]),
+        Prop(&'a [u8], &'a [u8]),
+        End,
+    }
+    fn steps<'a>(node: &'a DtNode, out: &mut Vec<Step<'a>>) {
+        out.push(Step::Begin(node.name));
+        for (name, value) in &node.props {
+            out.push(Step::Prop(name, value));
         }
-        end_node(&mut st);
+        for child in &node.children {
+            steps(child, out);
+        }
+        out.push(Step::End);
+    }
+    let mut flat = Vec::new();
+    for node in nodes {
+        steps(node, &mut flat);
+    }
+    for step in flat {
+        match step {
+            Step::Begin(name) => begin_node(&mut st, name),
+            Step::Prop(name, value) => {
+                let name = add_str(&mut strings, name);
+                add_prop(&mut st, name, value);
+            }
+            Step::End => end_node(&mut st),
+        }
     }
 
     end_node(&mut st);
@@ -2254,7 +2315,9 @@ fn madt_with_giccs(giccs: &[(u32, u64)], length: u8) -> Vec<u8> {
         let mut gicc = vec![0u8; usize::from(length)];
         gicc[0] = 0x0B;
         gicc[1] = length;
+        // The CPU interface number and the ACPI processor UID, as QEMU sets them.
         gicc[4..8].copy_from_slice(&(i as u32).to_le_bytes());
+        gicc[8..12].copy_from_slice(&(i as u32).to_le_bytes());
         gicc[12..16].copy_from_slice(&flags.to_le_bytes());
         if gicc.len() >= 76 {
             gicc[68..76].copy_from_slice(&mpidr.to_le_bytes());
@@ -2786,4 +2849,1482 @@ fn fos_w4qs_aarch64_smp_line_reports_counts_missing_and_refusals() {
             format!("FOS_SMP:start arch=aarch64 attempt=a-1 {text}\n")
         );
     }
+}
+
+// FRM.07 topology (`fos-m65l`): PPTT, SRAT and SLIT, and the device tree's
+// `cpu-map`, `numa-node-id` and distance map.
+
+/// A raw PPTT processor node: flags, the parent's offset (0 for none), the
+/// ID, and its private resources.
+fn pptt_node(flags: u32, parent: usize, id: u32, private: &[u32]) -> Vec<u8> {
+    let mut e = vec![0u8; 20];
+    e[1] = (20 + 4 * private.len()) as u8;
+    e[4..8].copy_from_slice(&flags.to_le_bytes());
+    e[8..12].copy_from_slice(&(parent as u32).to_le_bytes());
+    e[12..16].copy_from_slice(&id.to_le_bytes());
+    e[16..20].copy_from_slice(&(private.len() as u32).to_le_bytes());
+    for p in private {
+        e.extend_from_slice(&p.to_le_bytes());
+    }
+    e
+}
+
+/// A table's length and checksum set.
+fn acpi_seal(mut t: Vec<u8>) -> Vec<u8> {
+    let len = t.len() as u32;
+    t[4..8].copy_from_slice(&len.to_le_bytes());
+    finalize_acpi_checksum(&mut t);
+    t
+}
+
+/// A PPTT of these raw entries.
+fn pptt_raw(entries: &[Vec<u8>]) -> Vec<u8> {
+    let mut t = vec![0u8; 36];
+    t[..4].copy_from_slice(b"PPTT");
+    t[8] = 2;
+    for e in entries {
+        t.extend_from_slice(e);
+    }
+    acpi_seal(t)
+}
+
+/// Where processor node `i` of [`pptt_table`] starts.
+const fn pptt_at(i: usize) -> usize {
+    36 + 20 * i
+}
+
+/// A PPTT of processor nodes `(flags, parent index, id)`, 20 bytes each.
+fn pptt_table(nodes: &[(u32, Option<usize>, u32)]) -> Vec<u8> {
+    let entries: Vec<_> = nodes
+        .iter()
+        .map(|&(flags, parent, id)| pptt_node(flags, parent.map_or(0, pptt_at), id, &[]))
+        .collect();
+    pptt_raw(&entries)
+}
+
+// PPTT flags: physical package, ID valid, thread, leaf, identical.
+const PKG: u32 = 0x1;
+const ID: u32 = 0x2;
+const THR: u32 = 0x4;
+const LEAF: u32 = 0x8;
+const SAME: u32 = 0x10;
+
+/// QEMU virt's PPTT with one processor: the leaf sits right under the socket.
+fn virt_pptt_1() -> Vec<u8> {
+    pptt_table(&[
+        (PKG | SAME, None, 0),
+        (PKG | SAME, Some(0), 0),
+        (ID | LEAF, Some(1), 0),
+    ])
+}
+
+/// QEMU virt's PPTT for `-smp 8,sockets=2,clusters=1,cores=2,threads=2`: a
+/// root package, then per socket a package, a cluster, two cores and two
+/// threads each, UIDs 0 to 7. The sockets start at 56 and 216.
+fn virt_pptt_8() -> Vec<u8> {
+    let mut nodes = vec![(PKG | SAME, None, 0)];
+    let mut uid = 0;
+    for socket in 0..2 {
+        let s = nodes.len();
+        nodes.push((PKG | SAME, Some(0), socket));
+        let c = nodes.len();
+        nodes.push((SAME, Some(s), 0));
+        for core in 0..2 {
+            let k = nodes.len();
+            nodes.push((SAME, Some(c), core));
+            for _ in 0..2 {
+                nodes.push((ID | THR | LEAF, Some(k), uid));
+                uid += 1;
+            }
+        }
+    }
+    pptt_table(&nodes)
+}
+
+fn srat_table(entries: &[Vec<u8>]) -> Vec<u8> {
+    let mut t = vec![0u8; 48];
+    t[..4].copy_from_slice(b"SRAT");
+    t[8] = 3;
+    t[36] = 1;
+    for e in entries {
+        t.extend_from_slice(e);
+    }
+    acpi_seal(t)
+}
+
+fn gicc_affinity(domain: u32, uid: u32, flags: u32) -> Vec<u8> {
+    let mut e = vec![0u8; 18];
+    e[0] = 3;
+    e[1] = 18;
+    e[2..6].copy_from_slice(&domain.to_le_bytes());
+    e[6..10].copy_from_slice(&uid.to_le_bytes());
+    e[10..14].copy_from_slice(&flags.to_le_bytes());
+    e
+}
+
+fn memory_affinity(domain: u32, base: u64, length: u64, flags: u32) -> Vec<u8> {
+    let mut e = vec![0u8; 40];
+    e[0] = 1;
+    e[1] = 40;
+    e[2..6].copy_from_slice(&domain.to_le_bytes());
+    e[8..16].copy_from_slice(&base.to_le_bytes());
+    e[16..24].copy_from_slice(&length.to_le_bytes());
+    e[28..32].copy_from_slice(&flags.to_le_bytes());
+    e
+}
+
+fn slit_table(n: u64, distances: &[u8]) -> Vec<u8> {
+    let mut t = vec![0u8; 44];
+    t[..4].copy_from_slice(b"SLIT");
+    t[8] = 1;
+    t[36..44].copy_from_slice(&n.to_le_bytes());
+    t.extend_from_slice(distances);
+    acpi_seal(t)
+}
+
+/// QEMU virt's ACPI tables with these GICCs, then `extra`: the RSDP at
+/// 0x6000, the XSDT at 0x4100_0000, and table `i` at `0x1_0000 * (i + 1)`
+/// (SPCR, MADT, GTDT, FADT, then the extras from 0x5_0000).
+fn virt_acpi(giccs: &[(u32, u64)], extra: &[Vec<u8>]) -> BTreeMap<u64, Vec<u8>> {
+    let mut spcr = vec![0u8; 80];
+    spcr[..4].copy_from_slice(b"SPCR");
+    spcr[36] = 3;
+    spcr[44..52].copy_from_slice(&0x0900_0000u64.to_le_bytes());
+    let mut gtdt = vec![0u8; 96];
+    gtdt[..4].copy_from_slice(b"GTDT");
+    gtdt[56..60].copy_from_slice(&30u32.to_le_bytes());
+    let mut fadt = vec![0u8; 140];
+    fadt[..4].copy_from_slice(b"FACP");
+    fadt[129..131].copy_from_slice(&3u16.to_le_bytes());
+    let mut tables = vec![
+        acpi_seal(spcr),
+        madt_with_giccs(giccs, 80),
+        acpi_seal(gtdt),
+        acpi_seal(fadt),
+    ];
+    tables.extend(extra.iter().cloned());
+    let mut memory = BTreeMap::new();
+    let mut xsdt = vec![0u8; 36];
+    xsdt[..4].copy_from_slice(b"XSDT");
+    xsdt[8] = 1;
+    for (i, table) in tables.into_iter().enumerate() {
+        let at = 0x1_0000 * (i as u64 + 1);
+        xsdt.extend_from_slice(&at.to_le_bytes());
+        memory.insert(at, table);
+    }
+    memory.insert(0x4100_0000, acpi_seal(xsdt));
+    let mut rsdp = vec![0u8; 36];
+    rsdp[..8].copy_from_slice(b"RSD PTR ");
+    rsdp[15] = 2;
+    rsdp[20..24].copy_from_slice(&36u32.to_le_bytes());
+    rsdp[24..32].copy_from_slice(&0x4100_0000u64.to_le_bytes());
+    let sum20: u8 = rsdp[..20].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+    rsdp[8] = 0u8.wrapping_sub(sum20);
+    let sum36: u8 = rsdp.iter().fold(0u8, |a, &b| a.wrapping_add(b));
+    rsdp[32] = 0u8.wrapping_sub(sum36);
+    memory.insert(0x6000, rsdp);
+    memory
+}
+
+fn discover(memory: &BTreeMap<u64, Vec<u8>>) -> Result<PlatformResources, DiscoveryError> {
+    discover_acpi(0x6000, |addr, size| memory.get(&addr)?.get(..size))
+}
+
+/// Processors listed `(mpidr, name, numa-node-id)`, in order.
+fn listing(
+    cpus: &[(u64, u32, Option<u32>)],
+) -> (
+    fos_frame_aarch64::discovery::Cpus,
+    fos_frame_aarch64::discovery::CpuNames,
+) {
+    let mut list = fos_frame_aarch64::discovery::Cpus::default();
+    let mut names = fos_frame_aarch64::discovery::CpuNames::default();
+    for (i, &(mpidr, name, node)) in cpus.iter().enumerate() {
+        list.push(mpidr).unwrap();
+        names.set(i, Some(name), node).unwrap();
+    }
+    (list, names)
+}
+
+/// A device-tree `cpu` node with this one-cell `reg`, `phandle` and
+/// `numa-node-id`.
+fn dt_cpu(reg: u32, phandle: u32, node: Option<u32>) -> DtNode {
+    let mut cpu = dt(
+        b"cpu@0",
+        &[
+            (b"device_type", b"cpu\0"),
+            (b"reg", &cells(&[reg])),
+            (b"enable-method", b"psci\0"),
+            (b"phandle", &cells(&[phandle])),
+        ],
+        Vec::new(),
+    );
+    if let Some(node) = node {
+        cpu.props.push((b"numa-node-id".to_vec(), cells(&[node])));
+    }
+    cpu
+}
+
+/// A `cpu-map` node: a core or thread naming this phandle.
+fn dt_leaf(name: &'static [u8], phandle: u32) -> DtNode {
+    dt(name, &[(b"cpu", &cells(&[phandle]))], Vec::new())
+}
+
+/// A memory node over these ranges, with this raw `numa-node-id`.
+fn dt_memory(ranges: &[(u64, u64)], node: Option<&[u8]>) -> DtNode {
+    let reg: Vec<u8> = ranges
+        .iter()
+        .flat_map(|(base, len)| [base.to_be_bytes(), len.to_be_bytes()].concat())
+        .collect();
+    let mut memory = dt(
+        b"memory",
+        &[(b"device_type", b"memory\0"), (b"reg", &reg)],
+        Vec::new(),
+    );
+    if let Some(node) = node {
+        memory.props.push((b"numa-node-id".to_vec(), node.to_vec()));
+    }
+    memory
+}
+
+/// A distance map with these (from, to, distance) cells.
+fn dt_distances(triples: &[u32]) -> DtNode {
+    dt(
+        b"distance-map",
+        &[
+            (b"compatible", b"numa-distance-map-v1\0"),
+            (b"distance-matrix", &cells(triples)),
+        ],
+        Vec::new(),
+    )
+}
+
+/// QEMU virt's device tree with one processor: socket0/cluster0/core0.
+fn virt_tree_1() -> Vec<u8> {
+    let map = dt(
+        b"cpu-map",
+        &[],
+        vec![dt(
+            b"socket0",
+            &[],
+            vec![dt(b"cluster0", &[], vec![dt_leaf(b"core0", 0x8008)])],
+        )],
+    );
+    build_dtb_tree(&[
+        dt(b"cpus", &[], vec![dt_cpu(0, 0x8008, None), map]),
+        dt_memory(&[(0x4000_0000, 0x1000_0000)], None),
+    ])
+}
+
+/// QEMU virt's device tree for the eight processors of [`virt_pptt_8`]
+/// over two 128 MiB nodes 21 apart: phandles 0x8008 down to 0x8001.
+fn virt_tree_8() -> Vec<u8> {
+    const SOCKETS: [&[u8]; 2] = [b"socket0", b"socket1"];
+    const CORES: [&[u8]; 2] = [b"core0", b"core1"];
+    const THREADS: [&[u8]; 2] = [b"thread0", b"thread1"];
+    let mut cpus: Vec<DtNode> = (0..8).map(|i| dt_cpu(i, 0x8008 - i, Some(i / 4))).collect();
+    let sockets = (0..2u32)
+        .map(|s| {
+            let cores = (0..2u32)
+                .map(|c| {
+                    let threads = (0..2u32)
+                        .map(|t| dt_leaf(THREADS[t as usize], 0x8008 - (4 * s + 2 * c + t)))
+                        .collect();
+                    dt(CORES[c as usize], &[], threads)
+                })
+                .collect();
+            dt(SOCKETS[s as usize], &[], vec![dt(b"cluster0", &[], cores)])
+        })
+        .collect();
+    cpus.push(dt(b"cpu-map", &[], sockets));
+    build_dtb_tree(&[
+        dt(b"cpus", &[], cpus),
+        dt_memory(&[(0x4800_0000, 0x100_0000)], Some(&cells(&[1])[..])),
+        dt_memory(&[(0x4000_0000, 0x800_0000)], Some(&cells(&[0])[..])),
+        dt_distances(&[0, 0, 10, 0, 1, 21, 1, 0, 21, 1, 1, 10]),
+    ])
+}
+
+/// The structure-block offsets of the nodes or properties of this name, in
+/// tree order.
+fn fdt_find(tree: &[u8], name: &str) -> Vec<usize> {
+    let word = |o: usize| u32::from_be_bytes(tree[o..o + 4].try_into().unwrap()) as usize;
+    let (st, strings) = (word(8), word(12));
+    let cstr =
+        |o: usize| -> Vec<u8> { tree[o..].iter().take_while(|&&b| b != 0).copied().collect() };
+    let mut found = Vec::new();
+    let mut at = 0;
+    loop {
+        match word(st + at) {
+            1 => {
+                let node = cstr(st + at + 4);
+                if node == name.as_bytes() {
+                    found.push(at);
+                }
+                at += 4 + (node.len() + 4) / 4 * 4;
+            }
+            2 | 4 => at += 4,
+            3 => {
+                let len = word(st + at + 4);
+                if cstr(strings + word(st + at + 8)) == name.as_bytes() {
+                    found.push(at);
+                }
+                at += 12 + len.div_ceil(4) * 4;
+            }
+            _ => return found,
+        }
+    }
+}
+
+fn lines_of(lines: [fos_frame_aarch64::markers::MarkerBuf; 2]) -> [String; 2] {
+    lines.map(|l| l.as_str().to_owned())
+}
+
+#[test]
+fn fos_m65l_aarch64_topology_places_qemu_virt_by_pptt_and_cpu_map() {
+    use fos_frame_aarch64::discovery::Named;
+    use fos_frame_aarch64::topology::{AcpiTables, Place, Topology, acpi_lines, tree_lines};
+
+    // One processor: its leaf sits under the socket, so the socket is its
+    // cluster too. No SRAT gives one node.
+    let one = virt_acpi(&[(1, 0)], &[virt_pptt_1()]);
+    let res = discover(&one).unwrap();
+    assert_eq!(
+        (res.pptt, res.srat, res.slit),
+        (Named::At(0x5_0000), Named::Absent, Named::Absent)
+    );
+    assert_eq!(res.cpu_names.name(0), Some(0));
+    let read = |addr: u64, size: usize| one.get(&addr)?.get(..size);
+    assert_eq!(
+        lines_of(acpi_lines("t-1", &res, 0, &AcpiTables::read(&res, read)).unwrap()),
+        [
+            "FOS_TOPO:cpus arch=aarch64 attempt=t-1 source=pptt cpus=1 packages=1 clusters=1 cores=1 boot=0x0 tiers=unread ok\n",
+            "FOS_TOPO:numa arch=aarch64 attempt=t-1 nodes=1 srat=none ok\n",
+        ]
+    );
+
+    // Two sockets of one cluster of two cores of two threads, over nodes of
+    // 128 MiB and 16 MiB 21 apart: the values QEMU's own tables give for
+    // the harness's VIRT_NUMA_ARGS.
+    let giccs: Vec<_> = (0..8).map(|i| (1, i)).collect();
+    let mut affinity: Vec<_> = (0..8).map(|uid| gicc_affinity(uid / 4, uid, 1)).collect();
+    affinity.push(memory_affinity(0, 0x4000_0000, 0x800_0000, 1));
+    affinity.push(memory_affinity(1, 0x4800_0000, 0x100_0000, 1));
+    let tables = [
+        virt_pptt_8(),
+        srat_table(&affinity),
+        slit_table(2, &[10, 21, 21, 10]),
+    ];
+    let eight = virt_acpi(&giccs, &tables);
+    let res = discover(&eight).unwrap();
+    assert_eq!(
+        (res.pptt, res.srat, res.slit),
+        (
+            Named::At(0x5_0000),
+            Named::At(0x6_0000),
+            Named::At(0x7_0000)
+        )
+    );
+    let read = |addr: u64, size: usize| eight.get(&addr)?.get(..size);
+    assert_eq!(
+        lines_of(acpi_lines("t-8", &res, 0, &AcpiTables::read(&res, read)).unwrap()),
+        [
+            "FOS_TOPO:cpus arch=aarch64 attempt=t-8 source=pptt cpus=8 packages=2 clusters=2 cores=4 boot=0x0 tiers=unread ok\n",
+            "FOS_TOPO:numa arch=aarch64 attempt=t-8 nodes=2 ids=0,1 cpus=4,4 memory=0x8000000,0x1000000 distances=10,21/21,10 ok\n",
+        ]
+    );
+    let topology = Topology::from_pptt(&tables[0], &res.cpus, &res.cpu_names, 5).unwrap();
+    let first = Place {
+        package: 56,
+        cluster: 76,
+        core: 96,
+    };
+    assert_eq!(topology.place(0), Some(first));
+    assert_eq!(topology.place(1), Some(first));
+    assert_eq!(topology.place(3), Some(Place { core: 156, ..first }));
+    assert_eq!(
+        topology.place(4),
+        Some(Place {
+            package: 216,
+            cluster: 236,
+            core: 256
+        })
+    );
+    assert_eq!((topology.place(8), topology.boot()), (None, 5));
+
+    // The device tree QEMU gives the same machines.
+    let tree = virt_tree_1();
+    let res = parse_dtb(&tree).unwrap();
+    assert_eq!(
+        (res.cpu_names.name(0), res.cpu_names.node(0)),
+        (Some(0x8008), None)
+    );
+    assert_eq!(
+        lines_of(tree_lines("t-1", &res, 0, &tree).unwrap()),
+        [
+            "FOS_TOPO:cpus arch=aarch64 attempt=t-1 source=cpu-map cpus=1 packages=1 clusters=1 cores=1 boot=0x0 tiers=unread ok\n",
+            "FOS_TOPO:numa arch=aarch64 attempt=t-1 nodes=1 numa-node-id=none ok\n",
+        ]
+    );
+    let tree = virt_tree_8();
+    let res = parse_dtb(&tree).unwrap();
+    assert_eq!(
+        (res.cpu_names.name(7), res.cpu_names.node(7)),
+        (Some(0x8001), Some(1))
+    );
+    assert_eq!(
+        lines_of(tree_lines("t-8", &res, 0, &tree).unwrap()),
+        [
+            "FOS_TOPO:cpus arch=aarch64 attempt=t-8 source=cpu-map cpus=8 packages=2 clusters=2 cores=4 boot=0x0 tiers=unread ok\n",
+            "FOS_TOPO:numa arch=aarch64 attempt=t-8 nodes=2 ids=0,1 cpus=4,4 memory=0x8000000,0x1000000 distances=10,21/21,10 ok\n",
+        ]
+    );
+    let topology = Topology::from_cpu_map(&tree, &res.cpus, &res.cpu_names, 7).unwrap();
+    let [zero, one, two, four] = [0, 1, 2, 4].map(|i| topology.place(i).unwrap());
+    assert_eq!(zero, one);
+    assert_eq!(
+        (two.package, two.cluster, two.core == zero.core),
+        (zero.package, zero.cluster, false)
+    );
+    assert_ne!(four.package, zero.package);
+}
+
+#[test]
+fn fos_m65l_aarch64_topology_counts_noncontiguous_ids_and_asymmetric_siblings() {
+    use fos_frame_aarch64::topology::{Place, Topology};
+
+    // Package A: a core of two threads (UIDs 7 and 3) and a core of one
+    // (UID 100) right under it. Package B: a cluster with a core of three
+    // threads (9, 1000, 42), a leaf whose UID is not listed, and a leaf
+    // without a valid ID that repeats UID 9.
+    let t = pptt_table(&[
+        (PKG, None, 0),
+        (0, Some(0), 0),
+        (ID | THR | LEAF, Some(1), 7),
+        (ID | THR | LEAF, Some(1), 3),
+        (ID | LEAF, Some(0), 100),
+        (PKG, None, 1),
+        (0, Some(5), 0),
+        (0, Some(6), 0),
+        (ID | THR | LEAF, Some(7), 9),
+        (ID | THR | LEAF, Some(7), 1000),
+        (ID | THR | LEAF, Some(7), 42),
+        (ID | LEAF, Some(6), 5),
+        (LEAF, Some(6), 9),
+    ]);
+    // Listed out of order, with affinities far apart.
+    let (cpus, names) = listing(&[
+        (0x1_0000_0000, 1000, None),
+        (0x0, 7, None),
+        (0x2, 100, None),
+        (0x101, 9, None),
+        (0x1, 3, None),
+        (0x2_0000, 42, None),
+    ]);
+    let topology = Topology::from_pptt(&t, &cpus, &names, 0x101).unwrap();
+    assert_eq!(
+        (
+            topology.cpus(),
+            topology.packages(),
+            topology.clusters(),
+            topology.cores()
+        ),
+        (6, 2, 2, 3)
+    );
+    let a = Place {
+        package: 36,
+        cluster: 36,
+        core: 56,
+    };
+    let b = Place {
+        package: 136,
+        cluster: 156,
+        core: 176,
+    };
+    let single = Place { core: 116, ..a };
+    assert_eq!(
+        (0..6)
+            .map(|i| topology.place(i).unwrap())
+            .collect::<Vec<_>>(),
+        [b, a, single, b, a, b]
+    );
+
+    // A leaf that is its own package is its own cluster too.
+    let (pair, pair_names) = listing(&[(0, 0, None), (1, 1, None)]);
+    let flat = pptt_table(&[(PKG | ID | LEAF, None, 0), (PKG | ID | LEAF, None, 1)]);
+    let topology = Topology::from_pptt(&flat, &pair, &pair_names, 0).unwrap();
+    assert_eq!(
+        (topology.place(0), topology.place(1)),
+        (
+            Some(Place {
+                package: 36,
+                cluster: 36,
+                core: 36
+            }),
+            Some(Place {
+                package: 56,
+                cluster: 56,
+                core: 56
+            })
+        )
+    );
+    assert_eq!((topology.packages(), topology.clusters()), (2, 2));
+    // One package of two clusters, read from the second processor: the
+    // line gives each count and the reader as listed.
+    let split = pptt_table(&[
+        (PKG, None, 0),
+        (0, Some(0), 0),
+        (0, Some(0), 1),
+        (ID | LEAF, Some(1), 0),
+        (ID | LEAF, Some(2), 1),
+    ]);
+    let topology = Topology::from_pptt(&split, &pair, &pair_names, 1).unwrap();
+    let [line, _] = fos_frame_aarch64::topology::topology_lines(
+        "s-2",
+        fos_frame_aarch64::topology::Source::Pptt,
+        &Ok(topology),
+        &Ok(None),
+    )
+    .unwrap();
+    assert_eq!(
+        line.as_str(),
+        "FOS_TOPO:cpus arch=aarch64 attempt=s-2 source=pptt cpus=2 packages=1 clusters=2 \
+         cores=2 boot=0x1 tiers=unread ok\n"
+    );
+
+    // The same shape through a cpu-map with no sockets: the map's children
+    // are the packages, and a nested cluster holds the core of three.
+    let map = dt(
+        b"cpu-map",
+        &[],
+        vec![
+            dt(
+                b"cluster0",
+                &[],
+                vec![
+                    dt(
+                        b"core0",
+                        &[],
+                        vec![dt_leaf(b"thread0", 0x51), dt_leaf(b"thread1", 0x7)],
+                    ),
+                    dt_leaf(b"core1", 0x300),
+                ],
+            ),
+            dt(
+                b"cluster1",
+                &[],
+                vec![dt(
+                    b"cluster0",
+                    &[],
+                    vec![dt(
+                        b"core7",
+                        &[],
+                        vec![
+                            dt_leaf(b"thread0", 0x9),
+                            dt_leaf(b"thread1", 0x2),
+                            dt_leaf(b"thread2", 0x1000),
+                        ],
+                    )],
+                )],
+            ),
+        ],
+    );
+    let tree = build_dtb_tree(&[dt(
+        b"cpus",
+        &[],
+        vec![
+            dt_cpu(0x101, 0x2, None),
+            dt_cpu(0, 0x51, None),
+            dt_cpu(1, 0x7, None),
+            dt_cpu(0x200, 0x300, None),
+            dt_cpu(5, 0x1000, None),
+            dt_cpu(0x1_0000, 0x9, None),
+            map,
+        ],
+    )]);
+    let res = parse_dtb(&tree).unwrap();
+    let topology = Topology::from_cpu_map(&tree, &res.cpus, &res.cpu_names, 5).unwrap();
+    assert_eq!(
+        (
+            topology.cpus(),
+            topology.packages(),
+            topology.clusters(),
+            topology.cores()
+        ),
+        (6, 2, 2, 3)
+    );
+    let place = |i| topology.place(i).unwrap();
+    assert_eq!(
+        (place(1), place(4), place(5)),
+        (place(2), place(0), place(0))
+    );
+    let [first, nested] = [
+        fdt_find(&tree, "cluster0")[0],
+        fdt_find(&tree, "cluster0")[1],
+    ];
+    assert_eq!(
+        (place(1).package, place(1).cluster),
+        (first as u32, first as u32)
+    );
+    assert_eq!(
+        (place(3).package, place(3).cluster),
+        (first as u32, first as u32)
+    );
+    assert_ne!(place(3).core, place(1).core);
+    assert_eq!(place(0).cluster, nested as u32);
+    assert_eq!(place(0).package, fdt_find(&tree, "cluster1")[0] as u32);
+}
+
+#[test]
+fn fos_m65l_aarch64_topology_refuses_damaged_pptt_and_cpu_map() {
+    use fos_frame_aarch64::topology::{
+        MAX_DEPTH, PPTT_NODES, Source, Topology, TopologyError, topology_lines,
+    };
+    use fos_frame_api::acpi::TableError::{self, *};
+
+    let (cpus, names) = listing(&[(0, 0, None)]);
+    let cores = |t: &[u8]| Topology::from_pptt(t, &cpus, &names, 0).map(|t| t.cores());
+    let table = |e: TableError| Err(TopologyError::Table(e));
+    let root = pptt_node(PKG, 0, 0, &[]);
+    let leaf = pptt_node(ID | LEAF, 36, 0, &[]);
+    assert_eq!(cores(&pptt_raw(&[root.clone(), leaf.clone()])), Ok(1));
+
+    // Framing: a short or foreign table, an entry cut short, of the wrong
+    // length for its type or past the end. Caches, ID structures and
+    // unknown types are skipped once framed; private resources are counted.
+    let base = pptt_raw(&[root.clone(), leaf.clone()]);
+    assert_eq!(cores(&base[..35]), table(Length));
+    let mut foreign = base.clone();
+    foreign[3] = b'X';
+    assert_eq!(cores(&foreign), table(Length));
+    assert_eq!(cores(&base[..base.len() - 1]), table(Entry(56)));
+    let private = pptt_node(PKG, 0, 0, &[0x1234, 0x5678]);
+    let late_leaf = pptt_node(ID | LEAF, 36, 0, &[]);
+    assert_eq!(
+        cores(&pptt_raw(&[private.clone(), late_leaf.clone()])),
+        Ok(1)
+    );
+    for count in [0u8, 1, 3, 0xFF] {
+        let mut miscounted = private.clone();
+        miscounted[16] = count;
+        assert_eq!(
+            cores(&pptt_raw(&[miscounted, late_leaf.clone()])),
+            table(Entry(36)),
+            "{count}"
+        );
+    }
+    let raw = |kind: u8, len: u8| {
+        let mut e = vec![0u8; usize::from(len).max(2)];
+        e[0] = kind;
+        e[1] = len;
+        e
+    };
+    let skipped = [raw(1, 24), raw(1, 28), raw(2, 30), raw(7, 2), raw(9, 40)];
+    let mut entries = vec![root.clone()];
+    entries.extend(skipped.iter().cloned());
+    entries.push(pptt_node(ID | LEAF, 36, 0, &[]));
+    assert_eq!(cores(&pptt_raw(&entries)), Ok(1));
+    for bad in [
+        raw(0, 19),
+        raw(1, 26),
+        raw(1, 20),
+        raw(2, 29),
+        raw(7, 1),
+        raw(7, 0),
+    ] {
+        let t = pptt_raw(&[root.clone(), leaf.clone(), bad.clone()]);
+        assert_eq!(cores(&t), table(Entry(76)), "{bad:?}");
+    }
+    // A well-framed cache whose bytes the table ends inside.
+    let cut = pptt_raw(&[root.clone(), leaf.clone(), raw(1, 24)]);
+    assert_eq!(cores(&cut[..cut.len() - 1]), table(Entry(76)));
+
+    // Parents: into a node, a cache, a leaf, a thread under a thread, a
+    // node its own parent, more than MAX_DEPTH ancestors.
+    let value_at_parent = |nodes: &[Vec<u8>], at: usize| {
+        assert_eq!(cores(&pptt_raw(nodes)), table(Value(at + 8)), "{at}");
+    };
+    value_at_parent(&[root.clone(), pptt_node(ID | LEAF, 40, 0, &[])], 56);
+    value_at_parent(
+        &[root.clone(), raw(1, 24), pptt_node(ID | LEAF, 56, 0, &[])],
+        80,
+    );
+    value_at_parent(
+        &[root.clone(), leaf.clone(), pptt_node(ID | LEAF, 56, 9, &[])],
+        76,
+    );
+    value_at_parent(
+        &[
+            root.clone(),
+            pptt_node(THR, 36, 0, &[]),
+            pptt_node(ID | THR | LEAF, 56, 0, &[]),
+        ],
+        76,
+    );
+    value_at_parent(&[pptt_node(PKG, 36, 0, &[]), leaf.clone()], 36);
+    for between in [MAX_DEPTH - 1, MAX_DEPTH] {
+        let mut nodes = vec![(PKG, None, 0)];
+        nodes.extend((0..between).map(|i| (0, Some(i), 0)));
+        nodes.push((ID | LEAF, Some(between), 0));
+        let expected = if between < MAX_DEPTH {
+            Ok(1)
+        } else {
+            table(Value(pptt_at(between + 1) + 8))
+        };
+        assert_eq!(cores(&pptt_table(&nodes)), expected, "{between}");
+    }
+    // A thread at the root has no core, and a core with no package above.
+    assert_eq!(
+        cores(&pptt_table(&[(PKG, None, 0), (ID | THR | LEAF, None, 0)])),
+        table(Value(56 + 8))
+    );
+    assert_eq!(
+        cores(&pptt_table(&[(0, None, 0), (ID | LEAF, Some(0), 0)])),
+        table(Value(56 + 4))
+    );
+    // A second leaf for a listed UID; more nodes than kept.
+    assert_eq!(
+        cores(&pptt_table(&[
+            (PKG, None, 0),
+            (ID | LEAF, Some(0), 0),
+            (ID | LEAF, Some(0), 0)
+        ])),
+        table(Duplicate(76 + 12))
+    );
+    for count in [PPTT_NODES, PPTT_NODES + 1] {
+        let mut nodes = vec![(PKG, None, 0), (ID | LEAF, Some(0), 0)];
+        nodes.extend((2..count as u32).map(|uid| (ID | LEAF, Some(0), uid)));
+        let expected = if count <= PPTT_NODES {
+            Ok(1)
+        } else {
+            table(Full(pptt_at(PPTT_NODES)))
+        };
+        assert_eq!(cores(&pptt_table(&nodes)), expected, "{count}");
+    }
+    // Unplaced: another UID, a leaf without a valid ID, a node no leaf.
+    for flags_uid in [(ID | LEAF, 1), (LEAF, 0), (ID, 0)] {
+        let t = pptt_table(&[(PKG, None, 0), (flags_uid.0, Some(0), flags_uid.1)]);
+        assert_eq!(cores(&t), Err(TopologyError::Unplaced(0)), "{flags_uid:?}");
+    }
+    // The reader must be listed, and no more than MAX_CPUS are.
+    assert_eq!(
+        Topology::from_pptt(&base, &cpus, &names, 1),
+        Err(TopologyError::BootUnlisted(1))
+    );
+    let crowd: Vec<_> = (0..129u64).map(|i| (i, i as u32, None)).collect();
+    let (many, many_names) = listing(&crowd);
+    assert_eq!(
+        Topology::from_pptt(&base, &many, &many_names, 0),
+        Err(TopologyError::OverLimit(129))
+    );
+
+    // The cpu-map, on a tree that otherwise places processor 0.
+    let tree_with = |map: Vec<DtNode>| {
+        build_dtb_tree(&[dt(
+            b"cpus",
+            &[],
+            vec![dt_cpu(0, 0x10, None), dt(b"cpu-map", &[], map)],
+        )])
+    };
+    let place = |tree: &[u8]| {
+        let res = parse_dtb(tree).unwrap();
+        Topology::from_cpu_map(tree, &res.cpus, &res.cpu_names, 0).map(|t| t.cores())
+    };
+    let ok = || vec![dt(b"socket0", &[], vec![dt_leaf(b"core0", 0x10)])];
+    assert_eq!(place(&tree_with(ok())), Ok(1));
+    // A processor the map does not name is ignored.
+    let mut extra = ok();
+    extra.push(dt(b"socket1", &[], vec![dt_leaf(b"core0", 0x99)]));
+    assert_eq!(place(&tree_with(extra)), Ok(1));
+    let refused = |map: Vec<DtNode>, name: &str, nth: usize, why: fn(usize) -> TableError| {
+        let tree = tree_with(map);
+        let at = fdt_find(&tree, name)[nth];
+        assert_eq!(place(&tree), table(why(at)), "{name}");
+    };
+    for name in [&b"die0"[..], b"core", b"core0a"] {
+        let map = vec![dt(
+            b"socket0",
+            &[],
+            vec![dt_leaf(b"core0", 0x10), dt(name, &[], Vec::new())],
+        )];
+        refused(map, std::str::from_utf8(name).unwrap(), 0, Value);
+    }
+    refused(
+        vec![dt(b"socket0", &[(b"cpu", &cells(&[0x10]))], Vec::new())],
+        "cpu",
+        0,
+        Value,
+    );
+    refused(
+        vec![dt(b"cluster0", &[(b"cpu", &cells(&[0x10]))], Vec::new())],
+        "cpu",
+        0,
+        Value,
+    );
+    refused(
+        vec![dt(b"core0", &[(b"cpu", &cells(&[0x10, 0]))], Vec::new())],
+        "cpu",
+        0,
+        Entry,
+    );
+    refused(
+        vec![dt(b"cluster0", &[], vec![dt_leaf(b"thread0", 0x10)])],
+        "thread0",
+        0,
+        Value,
+    );
+    refused(
+        vec![dt(
+            b"core0",
+            &[(b"cpu", &cells(&[0x10]))],
+            vec![dt_leaf(b"thread0", 0x11)],
+        )],
+        "thread0",
+        0,
+        Value,
+    );
+    refused(
+        vec![dt(
+            b"cluster0",
+            &[],
+            vec![dt(b"socket0", &[], vec![dt_leaf(b"core0", 0x10)])],
+        )],
+        "socket0",
+        0,
+        Value,
+    );
+    refused(
+        vec![dt(b"core0", &[], vec![dt(b"core1", &[], Vec::new())])],
+        "core1",
+        0,
+        Value,
+    );
+    refused(
+        vec![dt(
+            b"socket0",
+            &[],
+            vec![dt_leaf(b"core0", 0x10), dt_leaf(b"core1", 0x10)],
+        )],
+        "cpu",
+        1,
+        Duplicate,
+    );
+    // Clusters may nest MAX_DEPTH - 1 deep above a core, and no deeper.
+    let nest = |depth: usize| {
+        (0..depth).fold(vec![dt_leaf(b"core0", 0x10)], |inner, _| {
+            vec![dt(b"cluster0", &[], inner)]
+        })
+    };
+    assert_eq!(place(&tree_with(nest(MAX_DEPTH - 1))), Ok(1));
+    refused(nest(MAX_DEPTH), "core0", 0, Value);
+    // No map, and a listed processor the map leaves out.
+    let unmapped = build_dtb_tree(&[dt(b"cpus", &[], vec![dt_cpu(0, 0x10, None)])]);
+    assert_eq!(place(&unmapped), Err(TopologyError::Absent));
+    // Only the root's own `cpus` holds the map.
+    let nested = build_dtb_tree(&[
+        dt(b"cpus", &[], vec![dt_cpu(0, 0x10, None)]),
+        dt(
+            b"soc",
+            &[],
+            vec![dt(b"cpus", &[], vec![dt(b"cpu-map", &[], ok())])],
+        ),
+    ]);
+    assert_eq!(place(&nested), Err(TopologyError::Absent));
+    assert_eq!(
+        place(&tree_with(vec![dt_leaf(b"core0", 0x11)])),
+        Err(TopologyError::Unplaced(0))
+    );
+    let unnamed = build_dtb_tree(&[dt(
+        b"cpus",
+        &[],
+        vec![
+            dt(
+                b"cpu@0",
+                &[(b"device_type", b"cpu\0"), (b"reg", &cells(&[0]))],
+                Vec::new(),
+            ),
+            dt(b"cpu-map", &[], ok()),
+        ],
+    )]);
+    assert_eq!(place(&unnamed), Err(TopologyError::Unplaced(0)));
+
+    // Each refusal's words on the line.
+    for (cpus, text) in [
+        (TopologyError::Absent, "reason=absent"),
+        (
+            TopologyError::Table(Value(0x2c)),
+            "reason=value offset=0x2c",
+        ),
+        (TopologyError::Table(Repeated), "reason=repeated"),
+        (
+            TopologyError::Table(Unreadable(0x5000)),
+            "reason=unreadable",
+        ),
+        (
+            TopologyError::Unplaced(0x0100_0000),
+            "reason=unplaced cpu=0x1000000",
+        ),
+        (
+            TopologyError::BootUnlisted(0x101),
+            "reason=boot_unlisted cpu=0x101",
+        ),
+        (
+            TopologyError::OverLimit(129),
+            "reason=over_limit listed=129",
+        ),
+    ] {
+        for source in [Source::Pptt, Source::CpuMap] {
+            let [line, _] = topology_lines("a-1", source, &Err(cpus), &Ok(None)).unwrap();
+            assert_eq!(
+                line.as_str(),
+                format!(
+                    "FOS_TOPO:cpus arch=aarch64 attempt=a-1 source={} {text} fail\n",
+                    source.as_str()
+                )
+            );
+        }
+    }
+}
+
+#[test]
+fn fos_m65l_aarch64_numa_from_srat_and_slit_and_from_the_tree() {
+    use fos_frame_aarch64::discovery::{CpuNames, Cpus, Named};
+    use fos_frame_aarch64::topology::{
+        AcpiTables, Numa, NumaError, Source, acpi_lines, topology_lines,
+    };
+    use fos_frame_api::acpi::TableError::*;
+    use fos_frame_api::acpi::{Nodes, parse_slit, parse_srat};
+
+    // SRAT: GICC affinity by UID, a disabled entry skipped, a memory-only
+    // and hot-pluggable node; the SLIT's rows need not be symmetric.
+    let (cpus, names) = listing(&[(0, 10, None), (1, 11, None), (2, 12, None)]);
+    let srat = parse_srat(&srat_table(&[
+        gicc_affinity(1, 11, 1),
+        gicc_affinity(0, 10, 1),
+        gicc_affinity(3, 12, 1),
+        gicc_affinity(64, 10, 0),
+        memory_affinity(0, 0x4000_0000, 0x1000_0000, 1),
+        memory_affinity(2, 0x8000_0000, 0x1000_0000, 3),
+    ]))
+    .unwrap();
+    assert_eq!(srat.giccs().len(), 3);
+    assert_eq!(srat.domain_of_uid(12), Some(3));
+    let rows = [
+        10, 20, 30, 40, 21, 10, 22, 23, 31, 32, 10, 33, 41, 42, 43, 10,
+    ];
+    let slit = parse_slit(&slit_table(4, &rows)).unwrap();
+    let numa = Numa::from_srat(&srat, Some(&slit), &cpus, &names).unwrap();
+    assert_eq!(numa.domains().collect::<Vec<_>>(), [0, 1, 2, 3]);
+    assert_eq!([0, 1, 2, 3, 4].map(|d| numa.cpus(d)), [1, 1, 0, 1, 0]);
+    assert_eq!([0, 1, 2].map(|d| numa.memory(d)), [0x1000_0000, 0, 0]);
+    assert_eq!(
+        (
+            numa.distance(0, 1),
+            numa.distance(1, 0),
+            numa.distance(3, 2)
+        ),
+        (Some(20), Some(21), Some(43))
+    );
+    let bare = Numa::from_srat(&srat, None, &cpus, &names).unwrap();
+    assert!(!bare.has_distances());
+    assert_eq!(bare.distance(0, 0), None);
+    // Unknown: an unplaced processor, a SLIT short of a domain in use.
+    let (more, more_names) = listing(&[(0, 10, None), (7, 99, None)]);
+    assert_eq!(
+        Numa::from_srat(&srat, None, &more, &more_names),
+        Err(NumaError::Unplaced(7))
+    );
+    let short = parse_slit(&slit_table(3, &[10, 20, 20, 20, 10, 20, 20, 20, 10])).unwrap();
+    assert_eq!(
+        Numa::from_srat(&srat, Some(&short), &cpus, &names),
+        Err(NumaError::Unmeasured(3))
+    );
+    // The shared parser refuses a repeated UID and a domain past the bound.
+    assert_eq!(
+        parse_srat(&srat_table(&[
+            gicc_affinity(0, 10, 1),
+            gicc_affinity(1, 10, 1)
+        ])),
+        Err(Duplicate(48 + 18 + 6))
+    );
+    assert_eq!(
+        parse_srat(&srat_table(&[gicc_affinity(64, 10, 1)])),
+        Err(Full(48 + 2))
+    );
+
+    // Through the boot's reader: a refused SRAT or SLIT leaves NUMA unknown,
+    // and a table named twice is refused.
+    let giccs = [(1, 0)];
+    let pptt = virt_pptt_1();
+    let gicc0 = || srat_table(&[gicc_affinity(0, 0, 1)]);
+    for (extra, text) in [
+        (
+            vec![pptt.clone(), gicc0(), gicc0()],
+            "reason=srat_repeated fail",
+        ),
+        (
+            vec![pptt.clone(), gicc0(), slit_table(1, &[11])],
+            "reason=slit_value offset=0x2c fail",
+        ),
+        (
+            vec![
+                pptt.clone(),
+                srat_table(&[gicc_affinity(0, 0, 1), gicc_affinity(0, 0, 1)]),
+            ],
+            "reason=srat_duplicate offset=0x48 fail",
+        ),
+        (
+            vec![pptt.clone(), srat_table(&[gicc_affinity(0, 5, 1)])],
+            "reason=srat_unplaced cpu=0x0 fail",
+        ),
+        (
+            vec![
+                pptt.clone(),
+                srat_table(&[gicc_affinity(1, 0, 1)]),
+                slit_table(1, &[10]),
+            ],
+            "reason=slit_short domain=1 fail",
+        ),
+        (
+            vec![pptt.clone(), gicc0()],
+            "nodes=1 ids=0 cpus=1 memory=0x0 distances=none ok",
+        ),
+    ] {
+        let memory = virt_acpi(&giccs, &extra);
+        let res = discover(&memory).unwrap();
+        let read = |addr: u64, size: usize| memory.get(&addr)?.get(..size);
+        let tables = AcpiTables::read(&res, read);
+        let [cpu_line, numa_line] = lines_of(acpi_lines("n-1", &res, 0, &tables).unwrap());
+        assert!(
+            cpu_line.ends_with(" cpus=1 packages=1 clusters=1 cores=1 boot=0x0 tiers=unread ok\n")
+        );
+        assert_eq!(
+            numa_line,
+            format!("FOS_TOPO:numa arch=aarch64 attempt=n-1 {text}\n")
+        );
+    }
+    // Tables read whole and checksummed; a PPTT named twice is refused.
+    let memory = virt_acpi(&giccs, &[pptt.clone(), pptt.clone()]);
+    let res = discover(&memory).unwrap();
+    assert_eq!(res.pptt, Named::Repeated);
+    let read = |addr: u64, size: usize| memory.get(&addr)?.get(..size);
+    let tables = AcpiTables::read(&res, read);
+    assert_eq!(
+        (tables.pptt, tables.srat, tables.slit),
+        (Some(Err(Repeated)), None, None)
+    );
+    let [cpu_line, _] = lines_of(acpi_lines("n-1", &res, 0, &tables).unwrap());
+    assert!(cpu_line.ends_with(" source=pptt reason=repeated fail\n"));
+    let mut damaged = pptt.clone();
+    damaged[40] ^= 1;
+    let mut stretched = pptt.clone();
+    stretched[4..8].copy_from_slice(&(1u32 << 20 | 1).to_le_bytes());
+    let mut squashed = pptt.clone();
+    squashed[4..8].copy_from_slice(&35u32.to_le_bytes());
+    for (bytes, reach, text) in [
+        (damaged, usize::MAX, "reason=checksum"),
+        (pptt.clone(), pptt.len() - 1, "reason=unreadable"),
+        (pptt.clone(), 35, "reason=unreadable"),
+        (stretched, usize::MAX, "reason=length"),
+        (squashed, usize::MAX, "reason=length"),
+    ] {
+        let res = PlatformResources {
+            pptt: Named::At(0x9000),
+            ..res
+        };
+        let read = |addr: u64, size: usize| {
+            (addr == 0x9000 && size <= reach)
+                .then(|| bytes.get(..size))
+                .flatten()
+        };
+        let tables = AcpiTables::read(&res, read);
+        assert_eq!((tables.srat, tables.slit), (None, None));
+        let [cpu_line, _] = lines_of(acpi_lines("n-1", &res, 0, &tables).unwrap());
+        assert!(
+            cpu_line.ends_with(&format!(" source=pptt {text} fail\n")),
+            "{cpu_line}"
+        );
+    }
+    // A reader that returns fewer bytes than asked is not trusted.
+    let res = PlatformResources {
+        pptt: Named::At(0x9000),
+        ..res
+    };
+    let short = |_: u64, size: usize| pptt.get(..size.min(pptt.len() - 1));
+    assert_eq!(
+        AcpiTables::read(&res, short).pptt,
+        Some(Err(Unreadable(0x9000)))
+    );
+
+    // The device tree: processor and memory node IDs, then the distance map.
+    let tree_of = |ids: [Option<u32>; 2], rest: Vec<DtNode>| {
+        let mut root = vec![dt(
+            b"cpus",
+            &[],
+            vec![dt_cpu(0, 0x10, ids[0]), dt_cpu(1, 0x11, ids[1])],
+        )];
+        root.extend(rest);
+        build_dtb_tree(&root)
+    };
+    let numa_of = |tree: &[u8]| {
+        let res = parse_dtb(tree).unwrap();
+        Numa::from_tree(tree, &res.cpus, &res.cpu_names)
+    };
+    let one = cells(&[1]);
+    let zero = cells(&[0]);
+    let two_nodes = || {
+        vec![
+            dt_memory(&[(0x4000_0000, 0x800_0000)], Some(&zero)),
+            dt_memory(
+                &[(0x4800_0000, 0x400_0000), (0x5000_0000, 0x400_0000)],
+                Some(&one),
+            ),
+        ]
+    };
+    let with_map = |triples: &[u32]| {
+        let mut rest = two_nodes();
+        rest.push(dt_distances(triples));
+        rest
+    };
+    let full = [0, 0, 10, 0, 1, 21, 1, 0, 31, 1, 1, 10];
+    let numa = numa_of(&tree_of([Some(0), Some(1)], with_map(&full)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(numa.domains().collect::<Vec<_>>(), [0, 1]);
+    assert_eq!(
+        [0, 1].map(|d| (numa.cpus(d), numa.memory(d))),
+        [(1, 0x800_0000), (1, 0x800_0000)]
+    );
+    assert_eq!(
+        (numa.distance(0, 1), numa.distance(1, 0)),
+        (Some(21), Some(31))
+    );
+    // No ID and no map: one node. IDs and no map: no distances.
+    let plain = vec![dt_memory(&[(0x4000_0000, 0x800_0000)], None)];
+    assert_eq!(numa_of(&tree_of([None, None], plain)), Ok(None));
+    let unmeasured = numa_of(&tree_of([Some(0), Some(1)], two_nodes()))
+        .unwrap()
+        .unwrap();
+    assert!(!unmeasured.has_distances());
+    // Only a node whose device_type is exactly "memory" holds memory.
+    let mut lookalike = two_nodes();
+    lookalike[1].props[0].1 = b"memory-mapped\0".to_vec();
+    let numa = numa_of(&tree_of([Some(0), Some(0)], lookalike))
+        .unwrap()
+        .unwrap();
+    assert_eq!(numa.domains().collect::<Vec<_>>(), [0]);
+    assert_eq!(numa.memory(0), 0x800_0000);
+    // A memory node's ID alone gives NUMA, which then must place each
+    // processor.
+    let memory_only = vec![dt_memory(&[(0x4000_0000, 0x800_0000)], Some(&zero))];
+    assert_eq!(
+        numa_of(&tree_of([None, None], memory_only)),
+        Err(NumaError::Unplaced(0))
+    );
+    // A processor or memory node without a usable ID.
+    for (ids, rest, refusal) in [
+        ([None, None], with_map(&full), NumaError::Unplaced(0)),
+        ([Some(0), None], two_nodes(), NumaError::Unplaced(1)),
+        ([Some(64), Some(0)], two_nodes(), NumaError::Unplaced(0)),
+        (
+            [Some(0), Some(0)],
+            vec![dt_memory(&[(0x4000_0000, 0x1000)], None)],
+            NumaError::UnplacedMemory(0x4000_0000),
+        ),
+        (
+            [Some(0), Some(0)],
+            vec![dt_memory(&[(0x4000_0000, 0x1000)], Some(&cells(&[64])[..]))],
+            NumaError::UnplacedMemory(0x4000_0000),
+        ),
+    ] {
+        assert_eq!(numa_of(&tree_of(ids, rest)), Err(refusal));
+    }
+    // Damaged memory nodes and maps, refused at their offsets.
+    // The synthetic tree's UART and GIC and the two processors each have a
+    // `reg` before the first memory node's.
+    const MEMORY_REG: usize = 4;
+    let refused = |rest: Vec<DtNode>,
+                   name: &str,
+                   nth: usize,
+                   at: &dyn Fn(usize) -> usize,
+                   why: fn(usize) -> fos_frame_api::acpi::TableError| {
+        let tree = tree_of([Some(0), Some(1)], rest);
+        let found = fdt_find(&tree, name)[nth];
+        assert_eq!(
+            numa_of(&tree),
+            Err(NumaError::Tree(why(at(found)))),
+            "{name}"
+        );
+    };
+    let same = |at: usize| at;
+    let mut short_id = two_nodes();
+    short_id[0].props[2].1 = vec![0, 0];
+    refused(short_id, "numa-node-id", 2, &same, Entry);
+    let mut long_id = two_nodes();
+    long_id[0].props[2].1 = cells(&[0, 0]);
+    refused(long_id, "numa-node-id", 2, &same, Entry);
+    let mut bad_reg = two_nodes();
+    bad_reg[0].props[1].1 = vec![0; 12];
+    refused(bad_reg, "reg", MEMORY_REG, &same, Entry);
+    let mut no_reg = two_nodes();
+    no_reg[0].props.remove(1);
+    refused(no_reg, "memory", 0, &same, Entry);
+    for (ranges, k, why) in [
+        (vec![(0x4000_0000, 0)], 0, Value as fn(usize) -> _),
+        (vec![(u64::MAX - 1, 4)], 0, Value),
+        (
+            vec![(0x4000_0000, 0x2000), (0x4000_1000, 0x2000)],
+            1,
+            Duplicate,
+        ),
+    ] {
+        let rest = vec![dt_memory(&ranges, Some(&zero))];
+        let tree = tree_of([Some(0), Some(0)], rest);
+        let reg = fdt_find(&tree, "reg")[MEMORY_REG];
+        assert_eq!(
+            numa_of(&tree),
+            Err(NumaError::Tree(why(reg + 12 + 16 * k))),
+            "{ranges:x?}"
+        );
+    }
+    let touching = vec![dt_memory(
+        &[(0x4000_0000, 0x1000), (0x4000_1000, 0x1000)],
+        Some(&zero),
+    )];
+    assert!(numa_of(&tree_of([Some(0), Some(0)], touching)).is_ok());
+    let crowd: Vec<_> = (0..65u64)
+        .map(|i| (0x4000_0000 + i * 0x1000, 0x1000))
+        .collect();
+    let tree = tree_of([Some(0), Some(0)], vec![dt_memory(&crowd, Some(&zero))]);
+    let reg = fdt_find(&tree, "reg")[MEMORY_REG];
+    assert_eq!(
+        numa_of(&tree),
+        Err(NumaError::Tree(Full(reg + 12 + 16 * 64)))
+    );
+    let triple = |k: usize| move |at: usize| at + 12 + 12 * k;
+    let matrix = "distance-matrix";
+    refused(with_map(&[0, 64, 21]), matrix, 0, &triple(0), Full);
+    refused(with_map(&[64, 0, 21]), matrix, 0, &triple(0), Full);
+    refused(
+        with_map(&[0, 0, 10, 1, 1, 11]),
+        matrix,
+        0,
+        &triple(1),
+        Value,
+    );
+    refused(with_map(&[0, 1, 9]), matrix, 0, &triple(0), Value);
+    refused(with_map(&[0, 1, 256]), matrix, 0, &triple(0), Value);
+    refused(
+        with_map(&[0, 1, 21, 0, 1, 21]),
+        matrix,
+        0,
+        &triple(1),
+        Duplicate,
+    );
+    let mut odd = with_map(&full);
+    odd[2].props[1].1.push(0);
+    refused(odd, matrix, 0, &same, Entry);
+    let mut empty = with_map(&full);
+    empty[2].props[1].1.clear();
+    refused(empty, matrix, 0, &same, Entry);
+    let mut missing = with_map(&full);
+    missing[2].props.remove(1);
+    refused(missing, "distance-map", 0, &same, Entry);
+    let mut twice = with_map(&full);
+    twice.push(dt_distances(&full));
+    refused(twice, "distance-map", 1, &same, Duplicate);
+    assert_eq!(
+        numa_of(&tree_of(
+            [Some(0), Some(1)],
+            with_map(&[0, 0, 10, 0, 1, 21, 1, 1, 10])
+        )),
+        Err(NumaError::Unmeasured(1))
+    );
+    // A domain's distance to itself must be given too.
+    assert_eq!(
+        numa_of(&tree_of(
+            [Some(0), Some(1)],
+            with_map(&[0, 1, 21, 1, 0, 21, 1, 1, 10])
+        )),
+        Err(NumaError::Unmeasured(0))
+    );
+    // More processors than are kept.
+    let mut crowd = Cpus::default();
+    for mpidr in 0..129 {
+        crowd.push(mpidr).unwrap();
+    }
+    assert_eq!(
+        Numa::from_tree(
+            &tree_of([None, None], Vec::new()),
+            &crowd,
+            &CpuNames::default()
+        ),
+        Err(NumaError::OverLimit(129))
+    );
+
+    // Each refusal's words on the line, by source.
+    for (numa, source, text) in [
+        (Ok(None), Source::CpuMap, "nodes=1 numa-node-id=none ok"),
+        (
+            Err(NumaError::Srat(Repeated)),
+            Source::Pptt,
+            "reason=srat_repeated fail",
+        ),
+        (
+            Err(NumaError::Slit(Value(0x2c))),
+            Source::Pptt,
+            "reason=slit_value offset=0x2c fail",
+        ),
+        (
+            Err(NumaError::Unplaced(7)),
+            Source::Pptt,
+            "reason=srat_unplaced cpu=0x7 fail",
+        ),
+        (
+            Err(NumaError::Unplaced(7)),
+            Source::CpuMap,
+            "reason=dt_unplaced cpu=0x7 fail",
+        ),
+        (
+            Err(NumaError::Unmeasured(3)),
+            Source::Pptt,
+            "reason=slit_short domain=3 fail",
+        ),
+        (
+            Err(NumaError::Unmeasured(3)),
+            Source::CpuMap,
+            "reason=dt_short domain=3 fail",
+        ),
+        (
+            Err(NumaError::Tree(Entry(0x40))),
+            Source::CpuMap,
+            "reason=dt_entry offset=0x40 fail",
+        ),
+        (
+            Err(NumaError::UnplacedMemory(0x4000_0000)),
+            Source::CpuMap,
+            "reason=dt_unplaced memory=0x40000000 fail",
+        ),
+        (
+            Err(NumaError::OverLimit(129)),
+            Source::Pptt,
+            "reason=over_limit listed=129 fail",
+        ),
+    ] {
+        let [_, line] = topology_lines(
+            "a-1",
+            source,
+            &Err(fos_frame_aarch64::topology::TopologyError::Absent),
+            &numa,
+        )
+        .unwrap();
+        assert_eq!(
+            line.as_str(),
+            format!("FOS_TOPO:numa arch=aarch64 attempt=a-1 {text}\n")
+        );
+    }
+}
+
+#[test]
+fn fos_m65l_aarch64_discovery_names_each_listed_processor() {
+    use fos_frame_aarch64::discovery::{CpuNames, MAX_CPUS};
+
+    // ACPI: the GICC's UID, enabled entries only; a UID given twice refuses.
+    let acpi = madt_cpus(&[(1, 0), (0, 7), (1, 0x101)], 80).unwrap();
+    assert_eq!(
+        (acpi.cpu_names.name(0), acpi.cpu_names.name(1)),
+        (Some(0), Some(2))
+    );
+    assert_eq!(
+        (acpi.cpu_names.name(2), acpi.cpu_names.node(0)),
+        (None, None)
+    );
+    let mut twice = madt_with_giccs(&[(1, 0), (1, 1), (0, 2)], 80);
+    let second_uid = 44 + 24 + 80 + 8;
+    twice[second_uid..second_uid + 4].copy_from_slice(&0u32.to_le_bytes());
+    finalize_acpi_checksum(&mut twice);
+    assert_eq!(
+        apply_acpi_table(&twice, &mut PlatformResources::default()),
+        Err(DiscoveryError::UnsupportedStructure)
+    );
+    // A disabled entry repeating a UID is not listed, so it does not count.
+    let mut quiet = madt_with_giccs(&[(1, 0), (1, 1), (0, 2)], 80);
+    let third_uid = 44 + 24 + 160 + 8;
+    quiet[third_uid..third_uid + 4].copy_from_slice(&0u32.to_le_bytes());
+    finalize_acpi_checksum(&mut quiet);
+    assert!(apply_acpi_table(&quiet, &mut PlatformResources::default()).is_ok());
+
+    // Device tree: phandle and numa-node-id, one cell each.
+    let tree = build_dtb_tree(&[dt(
+        b"cpus",
+        &[],
+        vec![dt_cpu(0, 0x10, Some(3)), dt_cpu(1, 0x20, None)],
+    )]);
+    let res = parse_dtb(&tree).unwrap();
+    assert_eq!(
+        [0, 1].map(|i| (res.cpu_names.name(i), res.cpu_names.node(i))),
+        [(Some(0x10), Some(3)), (Some(0x20), None)]
+    );
+    let disabled = dt(
+        b"cpu",
+        &[
+            (b"device_type", b"cpu\0"),
+            (b"reg", &cells(&[2])),
+            (b"status", b"disabled\0"),
+            (b"phandle", &cells(&[0x10])),
+        ],
+        Vec::new(),
+    );
+    let tree = build_dtb_tree(&[dt(b"cpus", &[], vec![dt_cpu(0, 0x10, None), disabled])]);
+    assert!(parse_dtb(&tree).is_ok());
+    for (second, why) in [
+        (dt_cpu(1, 0x10, None), "phandle twice"),
+        (
+            dt(
+                b"cpu",
+                &[
+                    (b"device_type", b"cpu\0"),
+                    (b"reg", &cells(&[1])),
+                    (b"phandle", &cells(&[0x20, 0])),
+                ],
+                Vec::new(),
+            ),
+            "wide phandle",
+        ),
+        (
+            dt(
+                b"cpu",
+                &[
+                    (b"device_type", b"cpu\0"),
+                    (b"reg", &cells(&[1])),
+                    (b"numa-node-id", &[0, 1]),
+                ],
+                Vec::new(),
+            ),
+            "short numa-node-id",
+        ),
+    ] {
+        let tree = build_dtb_tree(&[dt(b"cpus", &[], vec![dt_cpu(0, 0x10, None), second])]);
+        assert_eq!(
+            parse_dtb(&tree),
+            Err(DiscoveryError::UnsupportedStructure),
+            "{why}"
+        );
+    }
+    // Past MAX_CPUS nothing more is kept, though a kept name still refuses.
+    let mut names = CpuNames::default();
+    names.set(MAX_CPUS - 1, Some(9), Some(1)).unwrap();
+    assert_eq!(names.set(MAX_CPUS, Some(8), None), Ok(()));
+    assert_eq!(
+        names.set(MAX_CPUS + 1, Some(9), None),
+        Err(DiscoveryError::UnsupportedStructure)
+    );
+    assert_eq!(
+        (
+            names.name(MAX_CPUS - 1),
+            names.node(MAX_CPUS - 1),
+            names.name(MAX_CPUS)
+        ),
+        (Some(9), Some(1), None)
+    );
 }

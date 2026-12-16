@@ -5,6 +5,8 @@
 //! this safe interface and `fos-frame-sync`, never Frame's architecture crates directly (§32.1).
 //!
 //! Modules:
+//! - [`acpi`]: `FRM.10` tables both architectures read alike: the SRAT and SLIT that place
+//!   processors and memory in NUMA nodes (`FRM.07`), and the refusal every table parser reports.
 //! - [`mm`]: `FRM.04` typed physical frame accounting, range overlap resolution (`fos-a1jl`),
 //!   fallible size-class slab heap with per-CPU magazines & refill rollback (`fos-8yod`),
 //!   hot-path zero-allocation probe (§9.11), and independent `FrameCensusOracle`.
@@ -21,6 +23,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod acpi;
 pub mod mm;
 pub mod smp;
 pub mod time;

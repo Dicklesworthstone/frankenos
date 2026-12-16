@@ -2,11 +2,11 @@
 //! 100% safe Rust — parses firmware tables over slices and checks ACPI vs DTB equivalence.
 
 pub const FDT_MAGIC: u32 = 0xD00D_FEED;
-const FDT_BEGIN_NODE: u32 = 1;
-const FDT_END_NODE: u32 = 2;
-const FDT_PROP: u32 = 3;
-const FDT_NOP: u32 = 4;
-const FDT_END: u32 = 9;
+pub(crate) const FDT_BEGIN_NODE: u32 = 1;
+pub(crate) const FDT_END_NODE: u32 = 2;
+pub(crate) const FDT_PROP: u32 = 3;
+pub(crate) const FDT_NOP: u32 = 4;
+pub(crate) const FDT_END: u32 = 9;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiscoverySource {
@@ -50,6 +50,32 @@ pub struct PlatformResources {
     pub ecam: [Option<fos_frame_pci::Ecam>; fos_frame_pci::MAX_ECAM],
     /// `FRM.07`: the processors listed as enabled (`docs/spec/smp.md`).
     pub cpus: Cpus,
+    /// `FRM.07`: what the description calls each of them.
+    pub cpu_names: CpuNames,
+    /// `FRM.07`: where the XSDT puts the PPTT, SRAT and SLIT.
+    pub pptt: Named,
+    pub srat: Named,
+    pub slit: Named,
+}
+
+/// Where the XSDT puts a table the boot reads later on its own (`FRM.07`):
+/// a damaged one disables only its own facility (§6.14).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Named {
+    #[default]
+    Absent,
+    At(u64),
+    /// Named twice: no single authority.
+    Repeated,
+}
+
+impl Named {
+    fn note(&mut self, address: u64) {
+        *self = match self {
+            Self::Absent => Self::At(address),
+            _ => Self::Repeated,
+        };
+    }
 }
 
 /// Processors one description's list keeps (`FRM.07`).
@@ -95,6 +121,76 @@ impl Cpus {
             *slot = id;
         }
         self.listed += 1;
+        Ok(())
+    }
+}
+
+/// What a description calls each kept processor, by its index in
+/// [`Cpus::ids`] (`FRM.07` topology): the ACPI processor UID of its MADT
+/// GICC entry, or its device-tree node's `phandle` and `numa-node-id`.
+/// Bit `i` of `named` and `noded` says whether processor `i` has each: the
+/// loader's discovery frames copy this, so it stays small.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpuNames {
+    names: [u32; MAX_CPUS],
+    nodes: [u32; MAX_CPUS],
+    named: u128,
+    noded: u128,
+}
+
+// One bit per kept processor.
+const _: () = assert!(MAX_CPUS <= 128);
+
+impl Default for CpuNames {
+    fn default() -> Self {
+        Self {
+            names: [0; MAX_CPUS],
+            nodes: [0; MAX_CPUS],
+            named: 0,
+            noded: 0,
+        }
+    }
+}
+
+impl CpuNames {
+    /// Kept processor `i`'s UID or phandle.
+    pub fn name(&self, i: usize) -> Option<u32> {
+        let value = *self.names.get(i)?;
+        (self.named >> i & 1 == 1).then_some(value)
+    }
+
+    /// Kept processor `i`'s `numa-node-id`.
+    pub fn node(&self, i: usize) -> Option<u32> {
+        let value = *self.nodes.get(i)?;
+        (self.noded >> i & 1 == 1).then_some(value)
+    }
+
+    /// Name kept processor `i`. A name an earlier processor has refuses the
+    /// description; past [`MAX_CPUS`] nothing is kept.
+    pub fn set(
+        &mut self,
+        i: usize,
+        name: Option<u32>,
+        node: Option<u32>,
+    ) -> Result<(), DiscoveryError> {
+        if name.is_some() && (0..i.min(MAX_CPUS)).any(|k| self.name(k) == name) {
+            return Err(DiscoveryError::UnsupportedStructure);
+        }
+        if let (Some(n), Some(d)) = (self.names.get_mut(i), self.nodes.get_mut(i)) {
+            let bit = 1u128 << i;
+            *n = name.unwrap_or(0);
+            *d = node.unwrap_or(0);
+            self.named = if name.is_some() {
+                self.named | bit
+            } else {
+                self.named & !bit
+            };
+            self.noded = if node.is_some() {
+                self.noded | bit
+            } else {
+                self.noded & !bit
+            };
+        }
         Ok(())
     }
 }
@@ -164,12 +260,12 @@ fn read_u64_le(bytes: &[u8], off: usize) -> Option<u64> {
     ]))
 }
 
-fn read_u32_be(bytes: &[u8], off: usize) -> Option<u32> {
+pub(crate) fn read_u32_be(bytes: &[u8], off: usize) -> Option<u32> {
     let s = bytes.get(off..off + 4)?;
     Some(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
 }
 
-fn read_u64_be(bytes: &[u8], off: usize) -> Option<u64> {
+pub(crate) fn read_u64_be(bytes: &[u8], off: usize) -> Option<u64> {
     let s = bytes.get(off..off + 8)?;
     Some(u64::from_be_bytes([
         s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
@@ -276,6 +372,12 @@ pub fn discover_acpi<'a>(
         }
         seen |= bit;
         apply_acpi_table(child, &mut resources)?;
+        match &child[..4] {
+            b"PPTT" => resources.pptt.note(addr),
+            b"SRAT" => resources.srat.note(addr),
+            b"SLIT" => resources.slit.note(addr),
+            _ => {}
+        }
     }
     if seen != 15 {
         return Err(DiscoveryError::MissingEssentialResource);
@@ -287,6 +389,15 @@ pub fn discover_dtb<'a>(
     address: u64,
     read: impl Fn(u64, usize) -> Option<&'a [u8]>,
 ) -> Result<PlatformResources, DiscoveryError> {
+    parse_dtb(read_dtb(address, read)?)
+}
+
+/// The whole tree at `address`, as long as its header says: 40 bytes to
+/// 2 MiB.
+pub fn read_dtb<'a>(
+    address: u64,
+    read: impl Fn(u64, usize) -> Option<&'a [u8]>,
+) -> Result<&'a [u8], DiscoveryError> {
     let hdr = read(address, 40).ok_or(DiscoveryError::InvalidTableRange)?;
     if read_u32_be(hdr, 0) != Some(FDT_MAGIC) {
         return Err(DiscoveryError::BadMagic);
@@ -295,7 +406,7 @@ pub fn discover_dtb<'a>(
     if !(40..=2 * 1024 * 1024).contains(&len) {
         return Err(DiscoveryError::UnsupportedStructure);
     }
-    parse_dtb(read(address, len).ok_or(DiscoveryError::InvalidTableRange)?)
+    read(address, len).ok_or(DiscoveryError::InvalidTableRange)
 }
 
 /// Validate an ACPI 2.0 RSDP slice (36 bytes) and return the XSDT physical address.
@@ -372,11 +483,14 @@ pub fn apply_acpi_table(table: &[u8], out: &mut PlatformResources) -> Result<(),
                             out.gicc_base = gicc;
                         }
                         // Enabled (bit 0); online-capable alone is a hot-add slot.
+                        // The ACPI processor UID is at 8.
                         if let (Some(flags), Some(mpidr)) =
                             (read_u32_le(entry, 12), read_u64_le(entry, 68))
                             && flags & 1 != 0
                         {
                             out.cpus.push(mpidr)?;
+                            let uid = read_u32_le(entry, 8);
+                            out.cpu_names.set(out.cpus.listed() - 1, uid, None)?;
                         }
                         if let Some(gicr) = read_u64_le(entry, 60)
                             && gicr != 0
@@ -483,13 +597,13 @@ pub fn apply_acpi_table(table: &[u8], out: &mut PlatformResources) -> Result<(),
     Ok(())
 }
 
-fn cstr_at(bytes: &[u8], off: usize) -> Option<&[u8]> {
+pub(crate) fn cstr_at(bytes: &[u8], off: usize) -> Option<&[u8]> {
     let tail = bytes.get(off..)?;
     let nul = tail.iter().position(|&b| b == 0)?;
     Some(&tail[..nul])
 }
 
-fn compatible_contains(prop_val: &[u8], target: &[u8]) -> bool {
+pub(crate) fn compatible_contains(prop_val: &[u8], target: &[u8]) -> bool {
     let mut start = 0usize;
     while start < prop_val.len() {
         let rel = prop_val[start..]
@@ -504,8 +618,8 @@ fn compatible_contains(prop_val: &[u8], target: &[u8]) -> bool {
     false
 }
 
-/// Parse a Flattened Device Tree (FDT/DTB) blob and extract essential QEMU `virt` resources.
-pub fn parse_dtb(dtb: &[u8]) -> Result<PlatformResources, DiscoveryError> {
+/// A tree's structure and strings blocks, once its header checks.
+pub(crate) fn fdt_blocks(dtb: &[u8]) -> Result<(&[u8], &[u8]), DiscoveryError> {
     if dtb.len() < 40 {
         return Err(DiscoveryError::Truncated);
     }
@@ -536,9 +650,15 @@ pub fn parse_dtb(dtb: &[u8]) -> Result<PlatformResources, DiscoveryError> {
     {
         return Err(DiscoveryError::UnsupportedStructure);
     }
-    let struct_blk = &dtb[off_struct..off_struct + size_struct];
-    let strings_blk = &dtb[off_strings..off_strings + size_strings];
+    Ok((
+        &dtb[off_struct..off_struct + size_struct],
+        &dtb[off_strings..off_strings + size_strings],
+    ))
+}
 
+/// Parse a Flattened Device Tree (FDT/DTB) blob and extract essential QEMU `virt` resources.
+pub fn parse_dtb(dtb: &[u8]) -> Result<PlatformResources, DiscoveryError> {
+    let (struct_blk, strings_blk) = fdt_blocks(dtb)?;
     let mut out = PlatformResources::default();
     let mut off = 0usize;
     let mut depth = 0usize;
@@ -552,8 +672,9 @@ pub fn parse_dtb(dtb: &[u8]) -> Result<PlatformResources, DiscoveryError> {
     let mut node_method: Option<&[u8]> = None;
     let mut node_bus_range: Option<&[u8]> = None;
     let mut node_domain: Option<&[u8]> = None;
-    // `device_type`, `status` and `enable-method`, for `cpu` nodes.
-    let mut node_cpu: [Option<&[u8]>; 3] = [None; 3];
+    // `device_type`, `status`, `enable-method`, `phandle` and
+    // `numa-node-id`, for `cpu` nodes.
+    let mut node_cpu: [Option<&[u8]>; 5] = [None; 5];
 
     // G0 virt uses two address cells and two size cells. Never touch a
     // register outside the range advertised by the device itself.
@@ -568,12 +689,13 @@ pub fn parse_dtb(dtb: &[u8]) -> Result<PlatformResources, DiscoveryError> {
                          irqs: Option<&[u8]>,
                          method: Option<&[u8]>,
                          pci: [Option<&[u8]>; 2],
-                         cpu: [Option<&[u8]>; 3],
+                         cpu: [Option<&[u8]>; 5],
                          res: &mut PlatformResources| {
         // FRM.07: a `cpu` node lists its processor unless its status or its
         // method rules it out. `reg` is one cell (MPIDR bits 23:0) or two
-        // (bits 39:32, then bits 23:0).
-        let [kind, status, enable] = cpu;
+        // (bits 39:32, then bits 23:0). Its `phandle` and `numa-node-id`
+        // are one cell each when present.
+        let [kind, status, enable, phandle, node] = cpu;
         if kind == Some(b"cpu\0")
             && status.is_none_or(|s| s == b"okay\0" || s == b"ok\0")
             && enable.is_none_or(|m| m == b"psci\0")
@@ -585,6 +707,13 @@ pub fn parse_dtb(dtb: &[u8]) -> Result<PlatformResources, DiscoveryError> {
             };
             res.cpus
                 .push(mpidr.ok_or(DiscoveryError::UnsupportedStructure)?)?;
+            let cell = |p: Option<&[u8]>| match p {
+                None => Ok(None),
+                Some(v) if v.len() == 4 => Ok(read_u32_be(v, 0)),
+                Some(_) => Err(DiscoveryError::UnsupportedStructure),
+            };
+            res.cpu_names
+                .set(res.cpus.listed() - 1, cell(phandle)?, cell(node)?)?;
         }
         let Some(c) = compat else {
             return Ok(());
@@ -698,7 +827,7 @@ pub fn parse_dtb(dtb: &[u8]) -> Result<PlatformResources, DiscoveryError> {
                 node_method = None;
                 node_bus_range = None;
                 node_domain = None;
-                node_cpu = [None; 3];
+                node_cpu = [None; 5];
                 let name = cstr_at(struct_blk, off).ok_or(DiscoveryError::Truncated)?;
                 if name.is_empty() != (depth == 0) {
                     return Err(DiscoveryError::UnsupportedStructure);
@@ -726,7 +855,7 @@ pub fn parse_dtb(dtb: &[u8]) -> Result<PlatformResources, DiscoveryError> {
                 node_method = None;
                 node_bus_range = None;
                 node_domain = None;
-                node_cpu = [None; 3];
+                node_cpu = [None; 5];
                 depth = depth
                     .checked_sub(1)
                     .ok_or(DiscoveryError::UnsupportedStructure)?;
@@ -759,6 +888,8 @@ pub fn parse_dtb(dtb: &[u8]) -> Result<PlatformResources, DiscoveryError> {
                     b"device_type" => &mut node_cpu[0],
                     b"status" => &mut node_cpu[1],
                     b"enable-method" => &mut node_cpu[2],
+                    b"phandle" => &mut node_cpu[3],
+                    b"numa-node-id" => &mut node_cpu[4],
                     _ => continue,
                 };
                 if slot.replace(val).is_some() {

@@ -507,6 +507,30 @@ mod uefi_entry {
         );
     }
 
+    /// Writes the probe's lines, each through the recorder it is given.
+    type ProbeLines<'a> = dyn FnMut(&mut dyn FnMut(&str)) + 'a;
+
+    /// The OQ-60 firmware probe (`probe_firmware=1`): each line `lines`
+    /// records goes to ConOut and to the NVRAM variable, then the machine
+    /// powers off. In a frame of its own, so its buffers never sit on
+    /// `efi_main`'s, which the exit path's map scratch shares the firmware
+    /// stack with.
+    #[inline(never)]
+    fn firmware_probe(st: &EfiSystemTable, rs: &EfiRuntimeServices, lines: &mut ProbeLines) -> ! {
+        let mut nvram_buf = [0u8; 512];
+        let mut nvram_len = 0usize;
+        lines(&mut |s: &str| {
+            con_out_write_ascii(st, s);
+            let b = s.as_bytes();
+            let avail = nvram_buf.len().saturating_sub(nvram_len);
+            let take = b.len().min(avail);
+            nvram_buf[nvram_len..nvram_len + take].copy_from_slice(&b[..take]);
+            nvram_len += take;
+        });
+        write_oq60_nvram(rs, &nvram_buf[..nvram_len]);
+        (rs.reset_system)(EFI_RESET_SHUTDOWN, 0, 0, core::ptr::null());
+    }
+
     #[allow(unsafe_code)]
     fn con_out_write_ascii(st: &EfiSystemTable, s: &str) {
         if st.con_out.is_null() {
@@ -708,17 +732,61 @@ mod uefi_entry {
         (status == EFI_SUCCESS).then_some(address)
     }
 
+    /// What `FRM.07` places the processors from: the ACPI topology tables
+    /// when the firmware gives ACPI, else the whole device tree. Each range
+    /// was checked against the memory map while it was live.
     #[cfg(target_arch = "aarch64")]
-    #[inline(never)]
+    #[derive(Clone, Copy)]
+    enum ArmTopology {
+        Acpi(fos_frame_aarch64::topology::AcpiTables<'static>),
+        Tree(&'static [u8]),
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    type ArmTables = (
+        [Option<fos_frame_aarch64::discovery::PlatformResources>; 2],
+        Option<[fos_frame_aarch64::markers::MarkerBuf; 2]>,
+    );
+
+    /// The ACPI and device-tree resources, and `FRM.07`'s topology lines.
+    /// Discovery reads the tables in a frame of its own while the memory
+    /// map is live; the lines are built in another, after the first and its
+    /// map buffer are gone. No firmware call comes between, and only decoded
+    /// values leave this function. Inlined into `efi_main`: a frame of its
+    /// own would hold a second copy of both descriptions on the firmware's
+    /// stack (128 KiB under EDK2, with a guard page below).
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
     fn arm_resources(
         bs: &EfiBootServices,
         rsdp: u64,
         dtb: u64,
         probe: bool,
-    ) -> Option<[Option<fos_frame_aarch64::discovery::PlatformResources>; 2]> {
+        attempt: &str,
+    ) -> Option<ArmTables> {
+        // Borrowed in place, so no moved copy sits beside discovery's.
+        let found = arm_discover(bs, rsdp, dtb, probe);
+        let (tables, topology) = found.as_ref()?;
+        let [acpi, tree] = tables;
+        let lines = arm_topology([acpi.as_ref(), tree.as_ref()], *topology, attempt);
+        Some((*tables, lines))
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    type ArmFound = (
+        [Option<fos_frame_aarch64::discovery::PlatformResources>; 2],
+        Option<ArmTopology>,
+    );
+
+    /// Discovery from each description the firmware gives, and the tables
+    /// `FRM.07` reads, each range checked against the live memory map.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(never)]
+    fn arm_discover(bs: &EfiBootServices, rsdp: u64, dtb: u64, probe: bool) -> Option<ArmFound> {
         use fos_frame_aarch64::discovery::{
-            DiscoverySource, discover_acpi, discover_dtb, table_memory_type,
+            DiscoverySource, discover_acpi, discover_dtb, read_dtb, table_memory_type,
         };
+        use fos_frame_aarch64::topology::AcpiTables;
         let mut buf = MapBuffer([0; 32 * 1024]);
         let (map, stride, _) = memory_map(bs, &mut buf.0)?;
         if probe {
@@ -750,7 +818,43 @@ mod uefi_entry {
             })
             .transpose()
             .ok()?;
-        Some([acpi, tree])
+        let topology = match (&acpi, &tree) {
+            (Some(res), _) => Some(ArmTopology::Acpi(AcpiTables::read(res, |addr, len| {
+                read(DiscoverySource::Acpi, addr, len)
+            }))),
+            (None, Some(_)) => read_dtb(dtb, |addr, len| {
+                read(DiscoverySource::DeviceTree, addr, len)
+            })
+            .ok()
+            .map(ArmTopology::Tree),
+            (None, None) => None,
+        };
+        Some(([acpi, tree], topology))
+    }
+
+    /// `FRM.07`: where the processors sit and the NUMA nodes, from the
+    /// description the boot takes: the ACPI tables when the firmware gives
+    /// them, else the device tree. In a frame of its own after discovery's,
+    /// so the parsers never sit on the memory map's buffer: the firmware's
+    /// stack holds one or the other, not both.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(never)]
+    fn arm_topology(
+        tables: [Option<&fos_frame_aarch64::discovery::PlatformResources>; 2],
+        topology: Option<ArmTopology>,
+        attempt: &str,
+    ) -> Option<[fos_frame_aarch64::markers::MarkerBuf; 2]> {
+        use fos_frame_aarch64::{hw, smp, topology};
+        let boot = smp::own_affinity(hw::mpidr_el1());
+        match (topology?, tables) {
+            (ArmTopology::Acpi(t), [Some(res), _]) => {
+                topology::acpi_lines(attempt, res, boot, &t).ok()
+            }
+            (ArmTopology::Tree(bytes), [None, Some(res)]) => {
+                topology::tree_lines(attempt, res, boot, bytes).ok()
+            }
+            _ => None,
+        }
     }
 
     // EFI_INVALID_PARAMETER means the map key went stale. After the first
@@ -895,8 +999,13 @@ mod uefi_entry {
         #[cfg(target_arch = "aarch64")]
         let dtb_ptr = firmware_tables.1;
         #[cfg(target_arch = "aarch64")]
-        let Some([acpi, dtb]) = arm_resources(bs, acpi_rsdp, dtb_ptr, boot_cfg.probe_firmware)
-        else {
+        let Some(([acpi, dtb], topology_lines)) = arm_resources(
+            bs,
+            acpi_rsdp,
+            dtb_ptr,
+            boot_cfg.probe_firmware,
+            boot_cfg.attempt(),
+        ) else {
             emit_early_loader_marker(boot_cfg.attempt(), false, "reason=invalid_firmware_tables");
             (rs.reset_system)(EFI_RESET_SHUTDOWN, 1, 0, core::ptr::null());
         };
@@ -913,96 +1022,86 @@ mod uefi_entry {
         // UEFI tables, GIC/MSI/SPCR/MCFG resources, and CPU ID features over UEFI ConOut
         // before ExitBootServices and power off cleanly via ResetSystem.
         if boot_cfg.probe_firmware {
-            use core::fmt::Write as _;
-            let mut nvram_buf = [0u8; 512];
-            let mut nvram_len = 0usize;
-            let mut record_line = |s: &str| {
-                con_out_write_ascii(st, s);
-                let b = s.as_bytes();
-                let avail = nvram_buf.len().saturating_sub(nvram_len);
-                let take = b.len().min(avail);
-                nvram_buf[nvram_len..nvram_len + take].copy_from_slice(&b[..take]);
-                nvram_len += take;
-            };
-            #[cfg(target_arch = "aarch64")]
-            {
-                let ids = fos_frame_aarch64::hw::probe_arm_ids();
-                let feats = fos_frame_aarch64::features::ArmFeatures::from_raw(ids);
-                let mut line = fos_frame_aarch64::markers::MarkerBuf::new();
-                let _ = writeln!(
-                    line,
-                    "FOS_OQ60:probe arch=aarch64 attempt={} text=0x{:x}..0x{:x} acpi_rsdp=0x{:x} dtb=0x{:x} efi_rng={} el={} g4k={} g16k={} pa={} pan={} lse={} rndr={} gic_sysregs={}",
-                    boot_cfg.attempt(),
-                    text_start,
-                    text_end,
-                    acpi_rsdp,
-                    dtb_ptr,
-                    u8::from(firmware_seed.is_some()),
-                    feats.current_el,
-                    u8::from(feats.granule_4k),
-                    u8::from(feats.granule_16k),
-                    feats.pa_bits,
-                    u8::from(feats.pan),
-                    u8::from(feats.lse),
-                    u8::from(feats.rndr),
-                    u8::from(feats.gic_sysregs),
-                );
-                record_line(line.as_str());
-                if let Some(a) = acpi {
-                    let mut al = fos_frame_aarch64::markers::MarkerBuf::new();
+            firmware_probe(st, rs, &mut |record_line: &mut dyn FnMut(&str)| {
+                use core::fmt::Write as _;
+                #[cfg(target_arch = "aarch64")]
+                {
+                    let ids = fos_frame_aarch64::hw::probe_arm_ids();
+                    let feats = fos_frame_aarch64::features::ArmFeatures::from_raw(ids);
+                    let mut line = fos_frame_aarch64::markers::MarkerBuf::new();
                     let _ = writeln!(
-                        al,
-                        "FOS_OQ60:acpi pl011=0x{:x} spcr_type={} gic_ver={} gicd=0x{:x} gicr=0x{:x} gicc=0x{:x} its=0x{:x} msi=0x{:x} ppi={} psci_hvc={} mcfg={}",
-                        a.pl011_base,
-                        a.spcr_interface_type,
-                        a.gic_version,
-                        a.gicd_base,
-                        a.gicr_base,
-                        a.gicc_base,
-                        a.gic_its_base,
-                        a.gic_msi_frame_base,
-                        a.timer_ppi,
-                        u8::from(a.psci_hvc),
-                        u8::from(a.ecam[0].is_some()),
+                        line,
+                        "FOS_OQ60:probe arch=aarch64 attempt={} text=0x{:x}..0x{:x} acpi_rsdp=0x{:x} dtb=0x{:x} efi_rng={} el={} g4k={} g16k={} pa={} pan={} lse={} rndr={} gic_sysregs={}",
+                        boot_cfg.attempt(),
+                        text_start,
+                        text_end,
+                        acpi_rsdp,
+                        dtb_ptr,
+                        u8::from(firmware_seed.is_some()),
+                        feats.current_el,
+                        u8::from(feats.granule_4k),
+                        u8::from(feats.granule_16k),
+                        feats.pa_bits,
+                        u8::from(feats.pan),
+                        u8::from(feats.lse),
+                        u8::from(feats.rndr),
+                        u8::from(feats.gic_sysregs),
                     );
-                    record_line(al.as_str());
+                    record_line(line.as_str());
+                    if let Some(a) = acpi {
+                        let mut al = fos_frame_aarch64::markers::MarkerBuf::new();
+                        let _ = writeln!(
+                            al,
+                            "FOS_OQ60:acpi pl011=0x{:x} spcr_type={} gic_ver={} gicd=0x{:x} gicr=0x{:x} gicc=0x{:x} its=0x{:x} msi=0x{:x} ppi={} psci_hvc={} mcfg={}",
+                            a.pl011_base,
+                            a.spcr_interface_type,
+                            a.gic_version,
+                            a.gicd_base,
+                            a.gicr_base,
+                            a.gicc_base,
+                            a.gic_its_base,
+                            a.gic_msi_frame_base,
+                            a.timer_ppi,
+                            u8::from(a.psci_hvc),
+                            u8::from(a.ecam[0].is_some()),
+                        );
+                        record_line(al.as_str());
+                    }
+                    if let Some(d) = dtb {
+                        let mut dl = fos_frame_aarch64::markers::MarkerBuf::new();
+                        let _ = writeln!(
+                            dl,
+                            "FOS_OQ60:dtb pl011=0x{:x} gic_ver={} gicd=0x{:x} gicr=0x{:x} gicc=0x{:x} its=0x{:x} msi=0x{:x} ppi={} psci_hvc={}",
+                            d.pl011_base,
+                            d.gic_version,
+                            d.gicd_base,
+                            d.gicr_base,
+                            d.gicc_base,
+                            d.gic_its_base,
+                            d.gic_msi_frame_base,
+                            d.timer_ppi,
+                            u8::from(d.psci_hvc),
+                        );
+                        record_line(dl.as_str());
+                    }
                 }
-                if let Some(d) = dtb {
-                    let mut dl = fos_frame_aarch64::markers::MarkerBuf::new();
+                #[cfg(target_arch = "x86_64")]
+                {
+                    let mut line = fos_frame_x86_64::markers::MarkerBuf::new();
                     let _ = writeln!(
-                        dl,
-                        "FOS_OQ60:dtb pl011=0x{:x} gic_ver={} gicd=0x{:x} gicr=0x{:x} gicc=0x{:x} its=0x{:x} msi=0x{:x} ppi={} psci_hvc={}",
-                        d.pl011_base,
-                        d.gic_version,
-                        d.gicd_base,
-                        d.gicr_base,
-                        d.gicc_base,
-                        d.gic_its_base,
-                        d.gic_msi_frame_base,
-                        d.timer_ppi,
-                        u8::from(d.psci_hvc),
+                        line,
+                        "FOS_OQ60:probe arch=x86_64 attempt={} text=0x{:x}..0x{:x} acpi_rsdp=0x{:x} efi_rng={} ecam={} ecam_base=0x{:x}",
+                        boot_cfg.attempt(),
+                        text_start,
+                        text_end,
+                        acpi_rsdp,
+                        u8::from(firmware_seed.is_some()),
+                        ecam_windows,
+                        ecam[0].map_or(0, |e| e.base),
                     );
-                    record_line(dl.as_str());
+                    record_line(line.as_str());
                 }
-            }
-            #[cfg(target_arch = "x86_64")]
-            {
-                let mut line = fos_frame_x86_64::markers::MarkerBuf::new();
-                let _ = writeln!(
-                    line,
-                    "FOS_OQ60:probe arch=x86_64 attempt={} text=0x{:x}..0x{:x} acpi_rsdp=0x{:x} efi_rng={} ecam={} ecam_base=0x{:x}",
-                    boot_cfg.attempt(),
-                    text_start,
-                    text_end,
-                    acpi_rsdp,
-                    u8::from(firmware_seed.is_some()),
-                    ecam_windows,
-                    ecam[0].map_or(0, |e| e.base),
-                );
-                record_line(line.as_str());
-            }
-            write_oq60_nvram(rs, &nvram_buf[..nvram_len]);
-            (rs.reset_system)(EFI_RESET_SHUTDOWN, 0, 0, core::ptr::null());
+            });
         }
 
         // 4. The final EFI snapshot owns the allocator input. The opt-in
@@ -1043,9 +1142,11 @@ mod uefi_entry {
             fos_frame_x86_64::hw::com1_write_str(line.as_str());
         }
         // FRM.07: then where the processors sit and the NUMA nodes.
-        #[cfg(target_arch = "x86_64")]
         for line in topology_lines.iter().flatten() {
+            #[cfg(target_arch = "x86_64")]
             fos_frame_x86_64::hw::com1_write_str(line.as_str());
+            #[cfg(target_arch = "aarch64")]
+            fos_frame_aarch64::hw::pl011_write_str(line.as_str());
         }
 
         #[cfg(target_arch = "x86_64")]

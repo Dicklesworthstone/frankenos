@@ -18,6 +18,7 @@ pub mod features;
 pub mod markers;
 pub mod mmu;
 pub mod smp;
+pub mod topology;
 pub mod vectors;
 
 #[cfg(all(target_arch = "aarch64", target_os = "uefi"))]

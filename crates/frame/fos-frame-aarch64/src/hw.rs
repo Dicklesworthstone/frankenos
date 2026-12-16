@@ -996,7 +996,7 @@ extern "C" fn fos_aarch64_ap_main(slot: u64, generation: u64) {
 
 /// This processor's `MPIDR_EL1`.
 #[allow(unsafe_code)]
-fn mpidr_el1() -> u64 {
+pub fn mpidr_el1() -> u64 {
     let mpidr: u64;
     // SAFETY: Reading MPIDR_EL1 at EL1 has no side effect.
     unsafe {
