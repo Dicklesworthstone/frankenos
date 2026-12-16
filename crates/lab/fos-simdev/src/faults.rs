@@ -287,7 +287,11 @@ fn decode_hex(hex: &str) -> Result<Vec<u8>, String> {
     let bytes = hex.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        let pair = std::str::from_utf8(&bytes[i..i + 2]).map_err(|_| "non-utf8 hex")?;
+        let pair_bytes = &bytes[i..i + 2];
+        if !pair_bytes.iter().all(u8::is_ascii_hexdigit) {
+            return Err("invalid hex byte".to_string());
+        }
+        let pair = std::str::from_utf8(pair_bytes).map_err(|_| "non-utf8 hex")?;
         let val = u8::from_str_radix(pair, 16).map_err(|_| format!("invalid hex byte {pair:?}"))?;
         out.push(val);
         i += 2;

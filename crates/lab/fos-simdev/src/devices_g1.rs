@@ -93,6 +93,22 @@ impl StorageScenarioPlan {
             if kv.insert(k.to_string(), v.to_string()).is_some() {
                 return Err(format!("line {}: duplicate key `{k}`", idx + 1));
             }
+            if !matches!(
+                k,
+                "kind"
+                    | "schema"
+                    | "seed"
+                    | "sector_count"
+                    | "block_size"
+                    | "tear_last_unflushed_at"
+                    | "reorder_unflushed_writes"
+                    | "drop_next_flush_completion"
+                    | "bit_flip"
+                    | "disappear_after_writes"
+                    | "seed_bad_recovery"
+            ) {
+                return Err(format!("line {}: unknown key `{k}`", idx + 1));
+            }
         }
         if kv.get("kind").map(String::as_str) != Some("storage-g1") {
             return Err("expected kind=storage-g1".to_string());
@@ -117,8 +133,10 @@ impl StorageScenarioPlan {
         let block_size: usize = get("block_size")?
             .parse()
             .map_err(|_| "invalid block_size".to_string())?;
-        if sector_count < 3 || block_size < 64 {
-            return Err("sector_count must be >= 3 and block_size >= 64".to_string());
+        if !(3..=4096).contains(&sector_count) || !(64..=65536).contains(&block_size) {
+            return Err(
+                "sector_count must be in 3..=4096 and block_size in 64..=65536".to_string(),
+            );
         }
         let tear_last_unflushed_at = match get("tear_last_unflushed_at")? {
             "none" => None,
@@ -235,7 +253,7 @@ fn digest_block_map(map: &BTreeMap<usize, Vec<u8>>) -> String {
 }
 
 pub fn run_storage_scenario(plan: &StorageScenarioPlan) -> Result<StorageScenarioReport, String> {
-    if plan.sector_count < 3 || plan.block_size < 64 {
+    if !(3..=4096).contains(&plan.sector_count) || !(64..=65536).contains(&plan.block_size) {
         return Err("invalid storage geometry".to_string());
     }
     let canonical = plan.to_canonical_text();
@@ -564,6 +582,21 @@ impl NetScenarioPlan {
             if kv.insert(k.to_string(), v.to_string()).is_some() {
                 return Err(format!("line {}: duplicate key `{k}`", idx + 1));
             }
+            if !matches!(
+                k,
+                "kind"
+                    | "schema"
+                    | "seed"
+                    | "drop_seq"
+                    | "duplicate_seq"
+                    | "reorder_pair"
+                    | "corrupt_seq"
+                    | "delay_irq_for_seq"
+                    | "link_flap_window"
+                    | "perturb_swap"
+            ) {
+                return Err(format!("line {}: unknown key `{k}`", idx + 1));
+            }
         }
         if kv.get("kind").map(String::as_str) != Some("net-g1") {
             return Err("expected kind=net-g1".to_string());
@@ -685,29 +718,35 @@ pub fn run_net_scenario(plan: &NetScenarioPlan) -> Result<NetScenarioReport, Str
         {
             payload[off] ^= mask;
         }
-        let mut deliver_tick = sent_tick + 1;
+        let mut deliver_tick = sent_tick.saturating_add(1);
         let irq_delay = match plan.delay_irq_for_seq {
             Some((dseq, extra)) if dseq == seq => extra,
             _ => 0,
         };
         if let Some((first, second)) = plan.reorder_pair {
             if seq == first {
-                deliver_tick = sent_tick + 4;
+                deliver_tick = sent_tick.saturating_add(4);
             } else if seq == second {
-                deliver_tick = sent_tick + 1;
+                deliver_tick = sent_tick.saturating_add(1);
                 for (f_dt, f_it, f_seq, _, _) in &mut in_flight {
                     if *f_seq == first && *f_dt <= deliver_tick {
                         let f_delta = f_it.saturating_sub(*f_dt);
-                        *f_dt = deliver_tick + 2;
-                        *f_it = *f_dt + f_delta;
+                        *f_dt = deliver_tick.saturating_add(2);
+                        *f_it = f_dt.saturating_add(f_delta);
                     }
                 }
             }
         }
-        let irq_tick = deliver_tick + irq_delay;
+        let irq_tick = deliver_tick.saturating_add(irq_delay);
         in_flight.push((deliver_tick, irq_tick, seq, payload.clone(), checksum));
         if plan.duplicate_seq == Some(seq) {
-            in_flight.push((deliver_tick + 1, irq_tick + 1, seq, payload, checksum));
+            in_flight.push((
+                deliver_tick.saturating_add(1),
+                irq_tick.saturating_add(1),
+                seq,
+                payload,
+                checksum,
+            ));
         }
     }
 

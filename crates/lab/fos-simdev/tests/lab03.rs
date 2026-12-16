@@ -178,9 +178,11 @@ fn pass1_event_driven_ticks_short_deadline_and_post_completion_faults() {
             .is_some_and(|f| f.starts_with("DeviceGone:"))
     );
 
-    // 5. Duplicate header key rejected on parse.
+    // 5. Duplicate header key and signed hex rejected on parse.
     let dup = "schema=1\nschema=1\nseed=1\nentropy_hex=aa\ndeadline_tick=10\n";
     assert!(FaultPlan::from_canonical_text(dup).is_err());
+    let signed_hex = "schema=1\nseed=1\nentropy_hex=+a\ndeadline_tick=10\n";
+    assert!(FaultPlan::from_canonical_text(signed_hex).is_err());
 
     // 6. `fos-mmz` (LAB.03 G1): Tear last unflushed block, reorder uncommitted write, drop
     // flush + write completions, inject bit-flip, verify recovery against independent durable
@@ -192,6 +194,13 @@ fn pass1_event_driven_ticks_short_deadline_and_post_completion_faults() {
     let sraw = splan.to_canonical_text();
     let srel = StorageScenarioPlan::from_canonical_text(&sraw).expect("reload storage plan");
     assert_eq!(srel, splan);
+    assert!(StorageScenarioPlan::from_canonical_text(&format!("{sraw}rogue=1\n")).is_err());
+    assert!(
+        StorageScenarioPlan::from_canonical_text(
+            &sraw.replace("sector_count=4", "sector_count=999999")
+        )
+        .is_err()
+    );
     let srep1 = run_storage_scenario(&splan).expect("storage scenario 1");
     let srep2 = run_storage_scenario(&srel).expect("storage scenario 2");
     assert_eq!(srep1, srep2);
@@ -218,6 +227,10 @@ fn pass1_event_driven_ticks_short_deadline_and_post_completion_faults() {
     let nraw = nplan.to_canonical_text();
     let nrel = NetScenarioPlan::from_canonical_text(&nraw).expect("reload net plan");
     assert_eq!(nrel, nplan);
+    assert!(NetScenarioPlan::from_canonical_text(&format!("{nraw}rogue=1\n")).is_err());
+    let mut extreme_net = nplan.clone();
+    extreme_net.delay_irq_for_seq = Some((2, u64::MAX));
+    assert!(run_net_scenario(&extreme_net).is_ok());
     let nrep1 = run_net_scenario(&nplan).expect("net scenario 1");
     let nrep2 = run_net_scenario(&nrel).expect("net scenario 2");
     assert_eq!(nrep1, nrep2);
