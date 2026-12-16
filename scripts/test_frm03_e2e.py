@@ -32,7 +32,7 @@ import check_lab06 as lab06  # noqa: E402
 from test_frm02_e2e import (  # noqa: E402
     build_fat16_esp_image, case_divergence, current_git_tree, disk_facts, finish_suite, image_divergence,
     run_qemu_case, safe_scratch_base, suite_run, probe_inputs, REFUSALS, VIRTIO_CONSOLE, VIRTIO_NET, VIRTIO_RNG,
-    case_inventory, VIRT_SMP_ARGS,
+    case_inventory, VIRT_NUMA_ARGS, VIRT_SMP_ARGS,
 )
 
 DEFAULT_EFI = ROOT / "target" / "aarch64-unknown-uefi" / "release" / "fos-boot.efi"
@@ -47,6 +47,7 @@ EXPECTED = (
     "fos-typ-armv80-cortex-a53-refused", "fos-typ-unsupported-granule-refused",
     "fos-typ-no-entropy-refused", "fos-typ-unmapped-vectors", "fos-91l-default-lab06-virt-compat",
     "fos-w4qs-aarch64-smp-acpi", "fos-w4qs-aarch64-smp-dtb",
+    "fos-m65l-aarch64-numa-acpi", "fos-m65l-aarch64-numa-dtb",
     "fos-n2tl3-dumpable-transfer", "fos-n2tl3-foreign-isa",
     "fos-n2tl3-aarch64-kernel", "fos-n2tl3-aarch64-bootfs", "fos-n2tl3-aarch64-manifest",
     "fos-n2tl3-aarch64-signature", "fos-n2tl3-aarch64-handoff", "fos-n2tl3-aarch64-unsigned",
@@ -205,6 +206,28 @@ def main() -> int:
             "max",
             list(VIRT_SMP_ARGS),
             "attempt=frm03-smp-dtb\n",
+            "pass",
+            ("desc=dtb",),
+        ),
+        # FRM.07: two sockets of two cores of two threads over two NUMA nodes, placed by the PPTT,
+        # SRAT and SLIT and by the device tree's cpu-map, numa-node-id and distance map.
+        (
+            "fos-m65l-aarch64-numa-acpi",
+            "frm03-numa-acpi",
+            "virt,gic-version=3",
+            "max",
+            list(VIRT_NUMA_ARGS),
+            "attempt=frm03-numa-acpi\n",
+            "pass",
+            ("desc=acpi",),
+        ),
+        (
+            "fos-m65l-aarch64-numa-dtb",
+            "frm03-numa-dtb",
+            "virt,gic-version=3,acpi=off",
+            "max",
+            list(VIRT_NUMA_ARGS),
+            "attempt=frm03-numa-dtb\n",
             "pass",
             ("desc=dtb",),
         ),

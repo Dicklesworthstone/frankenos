@@ -906,13 +906,25 @@ def configured_machine(argv: list[str]) -> str | None:
 # FRM.07 on aarch64: QEMU virt with four processors, which its ACPI tables and its device tree list
 # alike.
 VIRT_SMP_ARGS = ("-smp", "4")
+# And with two sockets of one cluster of two cores of two threads over two nodes 21 apart, of
+# 128 MiB and 16 MiB. A first node under 128 MiB hangs the firmware (96+32 and 64+64 did), so the
+# second adds 16 MiB to the harness's 128 MiB; the free frames stay under LAB.06's 32768.
+VIRT_NUMA_ARGS = (
+    "-m", "144M", "-smp", "8,sockets=2,clusters=1,cores=2,threads=2",
+    "-object", "memory-backend-ram,id=m0,size=128M", "-object", "memory-backend-ram,id=m1,size=16M",
+    "-numa", "node,nodeid=0,cpus=0-3,memdev=m0", "-numa", "node,nodeid=1,cpus=4-7,memdev=m1",
+    "-numa", "dist,src=0,dst=1,val=21",
+)
 
 
 def virt_processors(argv: list[str]) -> int | None:
-    """The processors a virt case configured: four with exactly VIRT_SMP_ARGS last, one with no
-    processor or node option, None with any other."""
-    if tuple(argv[-len(VIRT_SMP_ARGS):]) == VIRT_SMP_ARGS and argv.count("-smp") == 1:
+    """The processors a virt case configured: four with exactly VIRT_SMP_ARGS last, eight with
+    exactly VIRT_NUMA_ARGS last, one with no processor or node option, None with any other."""
+    if tuple(argv[-len(VIRT_SMP_ARGS):]) == VIRT_SMP_ARGS and argv.count("-smp") == 1 and "-numa" not in argv:
         return 4
+    if (tuple(argv[-len(VIRT_NUMA_ARGS):]) == VIRT_NUMA_ARGS and argv.count("-smp") == 1
+            and argv.count("-numa") == 3):
+        return 8
     return None if "-smp" in argv or "-numa" in argv else 1
 
 
@@ -945,15 +957,39 @@ NUMA_TOPOLOGY = (
 )
 
 
+# virt as this harness starts it, for FRM.07 on aarch64, by its processor count: QEMU's PPTT and its
+# device tree's cpu-map give one socket and cluster for one processor or four (one core each), and
+# two sockets of one cluster of two cores of two threads for VIRT_NUMA_ARGS. MPIDR plays no part.
+VIRT_PLACES = {
+    1: "cpus=1 packages=1 clusters=1 cores=1 boot=0x0 tiers=unread ok",
+    4: "cpus=4 packages=1 clusters=1 cores=4 boot=0x0 tiers=unread ok",
+    8: "cpus=8 packages=2 clusters=2 cores=4 boot=0x0 tiers=unread ok",
+}
+VIRT_NODES = "nodes=2 ids=0,1 cpus=4,4 memory=0x8000000,0x1000000 distances=10,21/21,10 ok"
+
+
+def virt_topology(argv: list[str]) -> tuple[tuple[str, str], ...] | None:
+    """The two lines a virt case must print: from the PPTT, SRAT and SLIT under ACPI, from the
+    device tree with `acpi=off`."""
+    count = virt_processors(argv)
+    if count is None or argv.count("-machine") != 1:
+        return None
+    tree = "acpi=off" in argv[argv.index("-machine") + 1].split(",")
+    source = "cpu-map" if tree else "pptt"
+    nodes = VIRT_NODES if count == 8 else ("nodes=1 numa-node-id=none ok" if tree else "nodes=1 srat=none ok")
+    return (("cpus", f"source={source} {VIRT_PLACES[count]}"), ("numa", nodes))
+
+
 def topology_divergence(lines: list[str], arch: str, attempt: str, argv: list[str]) -> str | None:
-    """On x86_64 the guest places the configured machine's processors and nodes, once each and in
-    that order; on aarch64 it prints no such line."""
-    if arch != "x86_64":
-        return "topology line on aarch64" if lines else None
-    machine = configured_machine(argv)
-    if machine is None:
+    """The guest places the configured machine's processors and nodes, once each and in that
+    order."""
+    machine = "virt" if arch == "aarch64" else configured_machine(argv) if arch == "x86_64" else None
+    if machine == "virt":
+        expected = virt_topology(argv)
+    else:
+        expected = None if machine is None else Q35_TOPOLOGY if machine == "q35" else NUMA_TOPOLOGY
+    if expected is None:
         return "invalid expectation"
-    expected = Q35_TOPOLOGY if machine == "q35" else NUMA_TOPOLOGY
     if len(lines) != len(expected):
         return "topology lines missing or repeated"
     for line, (name, facts) in zip(lines, expected):

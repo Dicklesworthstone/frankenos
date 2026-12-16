@@ -419,7 +419,7 @@ class Lab06UnitTests(unittest.TestCase):
         import test_frm02_e2e as x86
         import test_frm03_e2e as arm
 
-        for arch, inventory, count in (("x86_64", x86.EXPECTED, 33), ("aarch64", arm.EXPECTED, 35)):
+        for arch, inventory, count in (("x86_64", x86.EXPECTED, 33), ("aarch64", arm.EXPECTED, 37)):
             self.assertEqual(len(inventory), count)
             events = [dict(case=cid, step=i, run="current", tree="t", attempt=f"{i}-current",
                            mode="pass", judged_verdict="passed", first_divergence=None)
@@ -1089,7 +1089,11 @@ class Lab06UnitTests(unittest.TestCase):
         nic_in_place = arm_good[-10].replace("@0x7fc0004000", "@0x8000004000")
         con_in_place = arm_good[-8].replace("@0x7fc0008000", "@0x8000008000")
         arm_routed = irq_line("00:01.0").replace("arch=x86_64", "arch=aarch64")
-        # FRM.07: virt's one processor, reported just after the timer stage.
+        # FRM.07: virt's one processor, placed from its PPTT with no SRAT, and reported just after
+        # the timer stage. Its argv names the machine, as the harness's does.
+        arm_argv = ["qemu", "-machine", "virt,gic-version=3", *argv[1:]]
+        arm_topo = ["FOS_TOPO:cpus arch=aarch64 attempt=one source=pptt cpus=1 packages=1 clusters=1 cores=1 "
+                    "boot=0x0 tiers=unread ok", "FOS_TOPO:numa arch=aarch64 attempt=one nodes=1 srat=none ok"]
         arm_one = "FOS_SMP:start arch=aarch64 attempt=one listed=1 started=0 online=1 ok"
         arm_smp = [("FOS_BOOT:timer", arm_one)]
         for lines, inventory, arch, verdict in (
@@ -1125,50 +1129,118 @@ class Lab06UnitTests(unittest.TestCase):
             (arm_good[:-1], arm.VIRT_INVENTORY, "aarch64", False),
         ):
             result = dict(timed_out=False, returncode=0, marker_lines=[], pci_lines=lines,
-                          judged=dict(verdict="passed", stages_passed=[]), argv=argv, smp=arm_smp,
+                          judged=dict(verdict="passed", stages_passed=[]), argv=arm_argv, smp=arm_smp,
+                          topology_lines=arm_topo,
                           console=b"BdsDxe: starting Boot0001\r\n" + x86.console_line(arch, "one"))
             self.assertEqual(arm.case_divergence(result, arch, "one", "pass", (), inventory, (sector, volume, part))
                              is None, verdict)
         # aarch64 reports its ACPI through FOS_OQ60 probes only: a FOS_ACPI line there is a defect.
         stray = dict(timed_out=False, returncode=0, marker_lines=[], pci_lines=arm_good,
                      acpi_lines=["FOS_ACPI:madt arch=aarch64 attempt=one at=none ok"],
-                     judged=dict(verdict="passed", stages_passed=[]), argv=argv,
+                     judged=dict(verdict="passed", stages_passed=[]), argv=arm_argv, topology_lines=arm_topo,
                      console=b"BdsDxe: starting Boot0001\r\n" + x86.console_line("aarch64", "one"))
         self.assertEqual(arm.case_divergence(stray, "aarch64", "one", "pass", (), arm.VIRT_INVENTORY,
                                              (sector, volume, part)), "ACPI platform line on aarch64")
-        # Nor does aarch64 place its processors yet: a FOS_TOPO line there is a defect.
-        stray = dict(stray, acpi_lines=[], topology_lines=["FOS_TOPO:numa arch=aarch64 attempt=one nodes=1 ok"])
-        self.assertEqual(arm.case_divergence(stray, "aarch64", "one", "pass", (), arm.VIRT_INVENTORY,
-                                             (sector, volume, part)), "topology line on aarch64")
         # FRM.07 on virt: one start of every processor the case configured, just after the timer
         # stage, under aarch64's own name.
-        stray = dict(stray, topology_lines=[], smp=arm_smp)
+        stray = dict(stray, acpi_lines=[], smp=arm_smp)
         self.assertIsNone(arm.case_divergence(stray, "aarch64", "one", "pass", (), arm.VIRT_INVENTORY,
                                               (sector, volume, part)))
         four = arm_one.replace("listed=1 started=0 online=1", "listed=4 started=3 online=4")
-        smp_argv = [*argv, *x86.VIRT_SMP_ARGS]
-        self.assertIsNone(arm.case_divergence(dict(stray, argv=smp_argv, smp=[("FOS_BOOT:timer", four)]),
+        smp_argv = [*arm_argv, *x86.VIRT_SMP_ARGS]
+        four_topo = [arm_topo[0].replace("cpus=1 packages=1 clusters=1 cores=1",
+                                         "cpus=4 packages=1 clusters=1 cores=4"), arm_topo[1]]
+        self.assertNotEqual(four_topo, arm_topo)
+        self.assertIsNone(arm.case_divergence(dict(stray, argv=smp_argv, smp=[("FOS_BOOT:timer", four)],
+                                                   topology_lines=four_topo),
                                               "aarch64", "one", "pass", (), arm.VIRT_INVENTORY,
                                               (sector, volume, part)))
+        # FRM.07 on virt: its processors and nodes, once each and in order, as the description the
+        # boot took gives them: the PPTT and SRAT under ACPI, the cpu-map and numa-node-id with
+        # acpi=off. Two sockets of one cluster of two cores of two threads, over two nodes, give
+        # eight processors in four cores.
+        tree_argv = ["qemu", "-machine", "virt,gic-version=3,acpi=off", *argv[1:]]
+        tree_topo = [arm_topo[0].replace("source=pptt", "source=cpu-map"),
+                     arm_topo[1].replace("srat=none", "numa-node-id=none")]
+        eight = arm_one.replace("listed=1 started=0 online=1", "listed=8 started=7 online=8")
+        eight_topo = [arm_topo[0].replace("cpus=1 packages=1 clusters=1 cores=1",
+                                          "cpus=8 packages=2 clusters=2 cores=4"),
+                      "FOS_TOPO:numa arch=aarch64 attempt=one nodes=2 ids=0,1 cpus=4,4 "
+                      "memory=0x8000000,0x1000000 distances=10,21/21,10 ok"]
+        eight_tree = [eight_topo[0].replace("source=pptt", "source=cpu-map"), eight_topo[1]]
+        for qemu, topo, smp in (
+            (tree_argv, tree_topo, arm_smp),
+            (["qemu", "-machine", "virt", *argv[1:]], arm_topo, arm_smp),
+            ([*tree_argv, *x86.VIRT_SMP_ARGS], [four_topo[0].replace("source=pptt", "source=cpu-map"),
+                                                tree_topo[1]], [("FOS_BOOT:timer", four)]),
+            ([*arm_argv, *x86.VIRT_NUMA_ARGS], eight_topo, [("FOS_BOOT:timer", eight)]),
+            ([*tree_argv, *x86.VIRT_NUMA_ARGS], eight_tree, [("FOS_BOOT:timer", eight)]),
+        ):
+            self.assertIsNone(arm.case_divergence(dict(stray, argv=qemu, topology_lines=topo, smp=smp),
+                                                  "aarch64", "one", "pass", (), arm.VIRT_INVENTORY,
+                                                  (sector, volume, part)), qemu)
+        numa_arm = [*arm_argv, *x86.VIRT_NUMA_ARGS]
+        for qemu, topo, problem in (
+            (arm_argv, [], "topology lines missing or repeated"),
+            (arm_argv, arm_topo[:1], "topology lines missing or repeated"),
+            (arm_argv, [*arm_topo, arm_topo[1]], "topology lines missing or repeated"),
+            (arm_argv, arm_topo[::-1], "topology cpus differs from virt"),
+            (arm_argv, tree_topo, "topology cpus differs from virt"),
+            (tree_argv, arm_topo, "topology cpus differs from virt"),
+            (arm_argv, [arm_topo[0], tree_topo[1]], "topology numa differs from virt"),
+            (tree_argv, [tree_topo[0], arm_topo[1]], "topology numa differs from virt"),
+            (arm_argv, [line.replace("attempt=one", "attempt=old") for line in arm_topo],
+             "topology cpus differs from virt"),
+            (arm_argv, [arm_topo[0].replace("arch=aarch64", "arch=x86_64"), arm_topo[1]],
+             "topology cpus differs from virt"),
+            (arm_argv, [arm_topo[0].replace("boot=0x0", "boot=0x1"), arm_topo[1]],
+             "topology cpus differs from virt"),
+            (arm_argv, [arm_topo[0].replace("tiers=unread", "tiers=uniform"), arm_topo[1]],
+             "topology cpus differs from virt"),
+            (arm_argv, [arm_topo[0].split(" cpus=")[0] + " reason=absent fail", arm_topo[1]],
+             "topology cpus differs from virt"),
+            (arm_argv, [arm_topo[0], arm_topo[1].replace("nodes=1 srat=none ok", "reason=srat_length fail")],
+             "topology numa differs from virt"),
+            (smp_argv, arm_topo, "topology cpus differs from virt"),
+            (numa_arm, four_topo, "topology cpus differs from virt"),
+            (numa_arm, [eight_topo[0], arm_topo[1]], "topology numa differs from virt"),
+            (numa_arm, [eight_topo[0], eight_topo[1].replace("distances=10,21/21,10", "distances=none")],
+             "topology numa differs from virt"),
+            # The expectation holds only for the machines it describes.
+            (["qemu", *argv[1:]], arm_topo, "invalid expectation"),
+            (["qemu", "-machine", "virt", "-machine", "virt", *argv[1:]], arm_topo, "invalid expectation"),
+            ([*arm_argv, "-smp", "8"], arm_topo, "invalid expectation"),
+            ([*arm_argv, *x86.VIRT_NUMA_ARGS[:-2]], eight_topo, "invalid expectation"),
+            ([*numa_arm, "-numa", "node"], eight_topo, "invalid expectation"),
+            ([*x86.VIRT_NUMA_ARGS, *arm_argv], eight_topo, "invalid expectation"),
+        ):
+            self.assertEqual(arm.case_divergence(dict(stray, argv=qemu, topology_lines=topo, smp=arm_smp),
+                                                 "aarch64", "one", "pass", (), arm.VIRT_INVENTORY,
+                                                 (sector, volume, part)), problem, (qemu, topo))
         for qemu, report, problem in (
-            (argv, smp_good, "SMP start differs from virt/1"),
-            (argv, [], "SMP start differs from virt/1"),
-            (argv, arm_smp * 2, "SMP start differs from virt/1"),
-            (argv, [("FOS_BOOT:ready", arm_one)], "SMP start differs from virt/1"),
-            (argv, [("FOS_BOOT:timer", four)], "SMP start differs from virt/1"),
+            (arm_argv, smp_good, "SMP start differs from virt/1"),
+            (arm_argv, [], "SMP start differs from virt/1"),
+            (arm_argv, arm_smp * 2, "SMP start differs from virt/1"),
+            (arm_argv, [("FOS_BOOT:ready", arm_one)], "SMP start differs from virt/1"),
+            (arm_argv, [("FOS_BOOT:timer", four)], "SMP start differs from virt/1"),
             (smp_argv, arm_smp, "SMP start differs from virt/4"),
             (smp_argv, [("FOS_BOOT:timer", four.replace("ok", "missing=1 first_missing=3 fail"))],
              "SMP start differs from virt/4"),
             (smp_argv, [("FOS_BOOT:timer", four.replace("started=3 online=4", "started=2 online=3"))],
              "SMP start differs from virt/4"),
             (smp_argv, [("FOS_BOOT:timer", four.replace("one ", "old "))], "SMP start differs from virt/4"),
-            ([*argv, "-smp", "2"], arm_smp, "invalid expectation"),
+            (numa_arm, [("FOS_BOOT:timer", four)], "SMP start differs from virt/8"),
+            (numa_arm, [("FOS_BOOT:timer", eight.replace("started=7", "started=6"))],
+             "SMP start differs from virt/8"),
+            ([*arm_argv, "-smp", "2"], arm_smp, "invalid expectation"),
             ([*smp_argv, *x86.VIRT_SMP_ARGS], [("FOS_BOOT:timer", four)], "invalid expectation"),
-            ([*x86.VIRT_SMP_ARGS, *argv], arm_smp, "invalid expectation"),
+            ([*x86.VIRT_SMP_ARGS, *arm_argv], arm_smp, "invalid expectation"),
             ([*smp_argv, "-numa", "node"], [("FOS_BOOT:timer", four)], "invalid expectation"),
         ):
-            self.assertEqual(arm.case_divergence(dict(stray, argv=qemu, smp=report), "aarch64", "one", "pass",
-                                                 (), arm.VIRT_INVENTORY, (sector, volume, part)), problem)
+            topo = four_topo if qemu == smp_argv else eight_topo if qemu == numa_arm else arm_topo
+            self.assertEqual(arm.case_divergence(dict(stray, argv=qemu, smp=report, topology_lines=topo),
+                                                 "aarch64", "one", "pass", (), arm.VIRT_INVENTORY,
+                                                 (sector, volume, part)), problem)
 
     def test_fixed_stage_grammar_and_first_failure_on_both_targets(self) -> None:
         for arch in ("x86_64", "aarch64"):

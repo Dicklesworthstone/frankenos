@@ -48,12 +48,16 @@ CASES = {
         ("fos-91l-default-lab06-virt-compat", "default-virt", "virt", "max", None),
         ("fos-w4qs-aarch64-smp-acpi", "smp-acpi", VIRT, "max", None),
         ("fos-w4qs-aarch64-smp-dtb", "smp-dtb", VIRT + ",acpi=off", "max", None),
+        ("fos-m65l-aarch64-numa-acpi", "numa-acpi", VIRT, "max", None),
+        ("fos-m65l-aarch64-numa-dtb", "numa-dtb", VIRT + ",acpi=off", "max", None),
         ("fos-n2tl3-dumpable-transfer", "dumpable", VIRT, "max", ("loader", "reason=unprotected_transfer")),
         ("fos-n2tl3-foreign-isa", "foreign-isa", VIRT, "max", ("loader", "reason=boot_info_isa")),
         *((f"fos-n2tl3-aarch64-{key}", key, VIRT, "max", ("loader", "reason=" + reason))
           for key, reason in SIGNED_REFUSALS),
     ),
 }
+# The guests boot with 128 MiB; the Arm NUMA cases add a second node of 16 MiB.
+MEBIBYTES = {"fos-m65l-aarch64-numa-acpi": 144, "fos-m65l-aarch64-numa-dtb": 144}
 
 
 def product(arch):
@@ -126,10 +130,11 @@ def observation(row, manifest, arch, step):
         match = re.fullmatch(fields + " ok", lines[i][len(prefix):])
         if not match:
             raise ValueError(stage + " fields")
-        # These guests all boot with 128 MiB. Firmware and the loader occupy
-        # part of that RAM, so a completely free machine is impossible.
-        # Nucleus must retain free pages beyond its 64-page heap loan.
-        if stage == "ready" and not 64 < int(match[1]) < 128 * 1024 * 1024 // 4096:
+        # Firmware and the loader occupy part of the guest's RAM, so a
+        # completely free machine is impossible. Nucleus must retain free
+        # pages beyond its 64-page heap loan.
+        ram = MEBIBYTES.get(case, 128) * 1024 * 1024
+        if stage == "ready" and not 64 < int(match[1]) < ram // 4096:
             raise ValueError("impossible frame count")
     if refusal or len(lines) != 6:
         raise ValueError("terminal stage")
