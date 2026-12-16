@@ -917,7 +917,64 @@ pub struct RegionRuntime {
     closed_events: FallibleVec<RegionClosedEvent>,
 }
 
+/// A short borrow for process setup and handle calls. The scheduler keeps
+/// exclusive control of the region clock, cancellation and timer teardown.
+pub struct ProcessAccess<'a>(&'a mut RegionRuntime);
+
+impl ProcessAccess<'_> {
+    pub fn inspect(&self) -> &RegionRuntime {
+        self.0
+    }
+
+    pub fn carve_process(
+        &mut self,
+        parent: RegionId,
+        grant: Budget,
+        max_slots: usize,
+        max_generation: u64,
+        budget: &mut AllocBudget,
+    ) -> Result<(RegionId, TableId), RegionError> {
+        self.0
+            .carve_process(parent, grant, max_slots, max_generation, budget)
+    }
+
+    pub fn transfer(
+        &mut self,
+        spec: TransferSpec,
+        budget: &mut AllocBudget,
+    ) -> Result<HandleValue, ObjectError> {
+        self.0.objects.transfer(&mut self.0.core, spec, budget)
+    }
+
+    pub fn write_value(
+        &mut self,
+        table: TableId,
+        handle: HandleValue,
+        value: u64,
+    ) -> Result<(), ObjectError> {
+        self.0
+            .objects
+            .write_value(&self.0.core, table, handle, value)
+    }
+
+    pub fn native_handle_call(
+        &mut self,
+        region: RegionId,
+        table: TableId,
+        bits: u64,
+        operation: gateway::HandleOperation,
+        budget: &mut AllocBudget,
+    ) -> gateway::AbiOutcome {
+        self.0
+            .native_handle_call(region, table, bits, operation, budget)
+    }
+}
+
 impl RegionRuntime {
+    pub fn process_access(&mut self) -> ProcessAccess<'_> {
+        ProcessAccess(self)
+    }
+
     /// Construct a new runtime with cost-only root grant (`fos-reference::Model::new`).
     pub fn new_cost(
         cost_grant: u64,

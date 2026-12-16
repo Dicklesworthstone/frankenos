@@ -127,7 +127,12 @@ mod uefi_entry {
         hdr: EfiTableHeader,
         raise_tpl: *const c_void,
         restore_tpl: *const c_void,
-        allocate_pages: *const c_void,
+        allocate_pages: extern "efiapi" fn(
+            allocate_type: u32,
+            memory_type: u32,
+            pages: usize,
+            memory: *mut u64,
+        ) -> EfiStatus,
         free_pages: *const c_void,
         get_memory_map: extern "efiapi" fn(
             memory_map_size: *mut usize,
@@ -598,6 +603,7 @@ mod uefi_entry {
         Option<[fos_frame_x86_64::markers::MarkerBuf; 3]>,
         bool,
         Option<[fos_frame_x86_64::markers::MarkerBuf; 2]>,
+        Result<fos_frame_x86_64::smp::ApPlan, fos_frame_x86_64::smp::SmpRefusal>,
     );
 
     #[cfg(target_arch = "x86_64")]
@@ -606,18 +612,21 @@ mod uefi_entry {
         use fos_frame_aarch64::discovery::DiscoverySource;
         use fos_frame_x86_64::acpi;
         if rsdp == 0 {
+            use fos_frame_x86_64::smp::SmpRefusal;
             use fos_frame_x86_64::topology::{TopologyError, topology_lines};
             let lines = acpi::platform_lines(attempt, None).ok();
             let topology = topology_lines(attempt, &Err(TopologyError::NoMadt), &Ok(None)).ok();
-            return Some(([None; fos_frame_pci::MAX_ECAM], 0, lines, false, topology));
+            let smp = Err(SmpRefusal::NoTopology);
+            let ecam = [None; fos_frame_pci::MAX_ECAM];
+            return Some((ecam, 0, lines, false, topology, smp));
         }
         let mut buf = MapBuffer([0; 32 * 1024]);
         let (map, stride, _) = memory_map(bs, &mut buf.0)?;
         let read = |addr, len| firmware_table(map, stride, addr, len, DiscoverySource::Acpi);
         let (ecam, windows) = fos_frame_pci::discover_mcfg(rsdp, read).ok()?;
         let (lines, msi) = x86_platform(rsdp, read, attempt);
-        let topology = x86_topology(rsdp, read, attempt);
-        Some((ecam, windows, lines, msi, topology))
+        let (topology, smp) = x86_topology(rsdp, read, attempt);
+        Some((ecam, windows, lines, msi, topology, smp))
     }
 
     // The platform and the topology are parsed in frames of their own, one
@@ -640,15 +649,20 @@ mod uefi_entry {
     }
 
     /// `FRM.07`: where the processors sit, from CPUID and the MADT, and the
-    /// NUMA nodes, from the SRAT and SLIT.
+    /// NUMA nodes, from the SRAT and SLIT; and which other processors to
+    /// start, with the FADT's PM timer to time them.
     #[cfg(target_arch = "x86_64")]
     #[inline(never)]
     fn x86_topology<'a>(
         rsdp: u64,
         read: impl Fn(u64, usize) -> Option<&'a [u8]> + Copy,
         attempt: &str,
-    ) -> Option<[fos_frame_x86_64::markers::MarkerBuf; 2]> {
+    ) -> (
+        Option<[fos_frame_x86_64::markers::MarkerBuf; 2]>,
+        Result<fos_frame_x86_64::smp::ApPlan, fos_frame_x86_64::smp::SmpRefusal>,
+    ) {
         use fos_frame_x86_64::acpi;
+        use fos_frame_x86_64::smp::{ApPlan, SmpRefusal};
         use fos_frame_x86_64::topology::{
             ApicLayout, Numa, Topology, TopologyError, topology_lines,
         };
@@ -656,10 +670,12 @@ mod uefi_entry {
         let platform = acpi::discover(rsdp, read);
         let Ok(acpi::Platform {
             madt: Some(Ok(madt)),
+            fadt,
             ..
         }) = &platform
         else {
-            return topology_lines(attempt, &Err(TopologyError::NoMadt), &Ok(None)).ok();
+            let lines = topology_lines(attempt, &Err(TopologyError::NoMadt), &Ok(None)).ok();
+            return (lines, Err(SmpRefusal::NoTopology));
         };
         let numa_tables = acpi::discover_topology(rsdp, read);
         let cpus = ApicLayout::read_this_cpu()
@@ -670,7 +686,26 @@ mod uefi_entry {
             // The root was read once already: a refusal now is as before.
             Err(_) => Ok(None),
         };
-        topology_lines(attempt, &cpus, &numa).ok()
+        let timer = match fadt {
+            Some(Ok(fadt)) => fadt.pm_timer,
+            _ => None,
+        };
+        let plan = match &cpus {
+            Ok(topology) => ApPlan::new(topology, timer),
+            Err(_) => Err(SmpRefusal::NoTopology),
+        };
+        (topology_lines(attempt, &cpus, &numa).ok(), plan)
+    }
+
+    /// `pages` pages of loader data ending at or below `below`, for FRM.07's
+    /// startup page and stacks. The frame pool never takes loader data.
+    fn allocate_below(bs: &EfiBootServices, pages: usize, below: u64) -> Option<u64> {
+        const ALLOCATE_MAX_ADDRESS: u32 = 1;
+        const LOADER_DATA: u32 = 2;
+        // The firmware takes the last byte the pages may cover.
+        let mut address = below.checked_sub(1)?;
+        let status = (bs.allocate_pages)(ALLOCATE_MAX_ADDRESS, LOADER_DATA, pages, &mut address);
+        (status == EFI_SUCCESS).then_some(address)
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -847,12 +882,16 @@ mod uefi_entry {
         let firmware_tables = find_firmware_tables(st);
         let acpi_rsdp = firmware_tables.0;
         #[cfg(target_arch = "x86_64")]
-        let Some((ecam, ecam_windows, acpi_lines, msi, topology_lines)) =
+        let Some((ecam, ecam_windows, acpi_lines, msi, topology_lines, smp)) =
             x86_ecam(bs, acpi_rsdp, boot_cfg.attempt())
         else {
             emit_early_loader_marker(boot_cfg.attempt(), false, "reason=invalid_firmware_tables");
             (rs.reset_system)(EFI_RESET_SHUTDOWN, 1, 0, core::ptr::null());
         };
+        // FRM.07: the startup page and stacks, while the firmware allocates.
+        #[cfg(target_arch = "x86_64")]
+        let smp =
+            smp.and_then(|plan| plan.reserve(|pages, below| allocate_below(bs, pages, below)));
         #[cfg(target_arch = "aarch64")]
         let dtb_ptr = firmware_tables.1;
         #[cfg(target_arch = "aarch64")]
@@ -861,6 +900,14 @@ mod uefi_entry {
             emit_early_loader_marker(boot_cfg.attempt(), false, "reason=invalid_firmware_tables");
             (rs.reset_system)(EFI_RESET_SHUTDOWN, 1, 0, core::ptr::null());
         };
+        // FRM.07: the processors to start, and their stacks while the
+        // firmware allocates.
+        #[cfg(target_arch = "aarch64")]
+        let smp = fos_frame_aarch64::smp::ApPlan::new(
+            acpi.as_ref().map(|a| &a.cpus),
+            dtb.as_ref().map(|d| &d.cpus),
+        )
+        .and_then(|plan| plan.reserve(|pages, below| allocate_below(bs, pages, below)));
 
         // Optional OQ-60 firmware presentation probe (`probe_firmware=1`): emit observed
         // UEFI tables, GIC/MSI/SPCR/MCFG resources, and CPU ID features over UEFI ConOut
@@ -1012,6 +1059,7 @@ mod uefi_entry {
                     acpi_rsdp: core::num::NonZeroU64::new(acpi_rsdp),
                     ecam,
                     msi,
+                    smp,
                     text_start,
                     text_end,
                     loader_scratch: &scratch,
@@ -1037,6 +1085,7 @@ mod uefi_entry {
                     firmware_seed,
                     acpi,
                     dtb,
+                    smp,
                     text_start,
                     text_end,
                     loader_scratch: &scratch,
@@ -1231,7 +1280,11 @@ fn enter_nucleus(
         // Then one line on the claimed console; Frame prints what the device
         // took once this call returns.
         if let Some(console) = console {
-            let arch = if cfg!(target_arch = "aarch64") { "aarch64" } else { "x86_64" };
+            let arch = if cfg!(target_arch = "aarch64") {
+                "aarch64"
+            } else {
+                "x86_64"
+            };
             let _ = fos_boot::nucleus::write_boot_console(console, arch, attempt, CONSOLE_POLLS);
         }
         let program = fos_boot::nucleus::UserProgram {
