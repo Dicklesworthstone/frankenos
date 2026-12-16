@@ -29,8 +29,8 @@ use fos_image::gpt::{
 };
 use fos_image::journal::{ColdUpdateJournal, DebitOutcome, JournalError, JournalState, SlotId};
 use fos_image::update::{
-    BootResult, FormatTable, SignedChannelIndex, SignedSlotManifest, UpdateEngine, UpdateError,
-    WarmHealthDeclaration,
+    BootResult, FormatTable, HealthCreditOutcome, SignedChannelIndex, SignedSlotManifest,
+    UpdateEngine, UpdateError, WarmHealthDeclaration,
 };
 use fos_kernel_crypto::ed25519;
 use fos_kernel_crypto::sha256::sha256;
@@ -987,6 +987,7 @@ fn fos_01nn_deterministic_signed_sidecar_and_offset_tamper_refusal() {
 #[test]
 fn fos_m521_candidate_verification_layout_mismatch_and_boot_journal_trials() {
     check_debit_recovery();
+    check_recovered_health();
     check_selected_slot_binding();
     check_generation_limit();
     check_cold_cuts();
@@ -1184,10 +1185,29 @@ fn armed_engine() -> UpdateEngine {
 
 fn check_debit_recovery() {
     let mut engine = armed_engine();
-    assert!(matches!(
-        engine.loader_select_and_boot(100, true),
-        Ok(BootResult::LaunchedTrial { remaining_attempts: 2, .. })
-    ));
+    let interrupted = engine.next_boot_id;
+    let result = engine.loader_select_and_boot(100, true).unwrap();
+    let debit = engine.cold_selector();
+    let phantom =
+        WarmHealthDeclaration::create(&[8; 32], 42, interrupted, SlotId::SlotB, sha256(b"B"), 90);
+    assert_eq!(
+        engine.submit_health_declaration(phantom, true, false),
+        Err(UpdateError::StaleOrForeignHealthDeclaration),
+        "a cut before handoff must not earn health credit"
+    );
+    assert_eq!(engine.cold_selector(), debit);
+    assert_eq!(engine.active_boot_id, None);
+    assert_eq!(engine.next_boot_id, interrupted + 1);
+    assert_eq!(engine.recover_cold().unwrap().healthy_credits, 0);
+    assert_eq!(
+        result,
+        BootResult::InterruptedBeforeLaunch {
+            slot: SlotId::SlotB,
+            trial_id: 42,
+            boot_id: interrupted,
+            remaining_attempts: 2,
+        }
+    );
     // The older arm still authenticates. Damage the published debit, not the spare.
     engine.cold_partition[8192 + 511] ^= 1;
     let boots = engine.next_boot_id;
@@ -1198,6 +1218,115 @@ fn check_debit_recovery() {
     );
     assert_eq!(engine.next_boot_id, boots);
     assert_eq!(engine.cold_publications, 2);
+}
+
+fn check_recovered_health() {
+    let mut engine = armed_engine();
+    let BootResult::LaunchedTrial { boot_id, .. } =
+        engine.loader_select_and_boot(100, false).unwrap()
+    else {
+        panic!("expected first trial launch");
+    };
+    let health = |boot, slot, tick| {
+        WarmHealthDeclaration::create(&[8; 32], 42, boot, slot, sha256(b"B"), tick)
+    };
+    let valid = health(boot_id, SlotId::SlotB, 100);
+    let foreign = health(boot_id, SlotId::SlotA, 100);
+    assert_eq!(
+        engine.submit_health_declaration(valid.clone(), false, false),
+        Ok(HealthCreditOutcome::CreditedPendingMore {
+            credits: 1,
+            required: 2
+        })
+    );
+    assert_eq!(
+        engine.submit_health_declaration(foreign.clone(), false, false),
+        Err(UpdateError::StaleOrForeignHealthDeclaration)
+    );
+    let mut bad_mac = valid.clone();
+    bad_mac.mac[0] ^= 1;
+    for (bad, error) in [
+        (bad_mac, UpdateError::InvalidWarmMac),
+        (
+            foreign.clone(),
+            UpdateError::StaleOrForeignHealthDeclaration,
+        ),
+        (
+            health(boot_id, SlotId::SlotB, 101),
+            UpdateError::HealthDeadlineMissed {
+                declared_at: 101,
+                deadline: 100,
+            },
+        ),
+    ] {
+        let mut recovery = engine.clone();
+        recovery.pending_warm_health = Some(bad.clone());
+        assert_eq!(recovery.watchdog_deadline_expired(), Err(error));
+        assert_eq!(recovery.pending_warm_health, Some(bad));
+        assert_eq!(recovery.cold_selector(), engine.cold_selector());
+        assert_eq!(recovery.cold_partition, engine.cold_partition);
+        assert_eq!(recovery.next_boot_id, engine.next_boot_id);
+    }
+    // Exhaustion must not burn the last evidence or publish another debit.
+    let mut exhausted = engine.clone();
+    exhausted.next_boot_id = u64::MAX;
+    assert_eq!(
+        exhausted.watchdog_deadline_expired(),
+        Err(UpdateError::BootIdExhausted)
+    );
+    assert_eq!(exhausted.cold_selector(), engine.cold_selector());
+    assert_eq!(exhausted.cold_partition, engine.cold_partition);
+    assert_eq!(exhausted.pending_warm_health, Some(valid.clone()));
+
+    let before = engine.cold_publications;
+    let BootResult::LaunchedTrial {
+        boot_id: second,
+        remaining_attempts: 1,
+        ..
+    } = engine.watchdog_deadline_expired().unwrap()
+    else {
+        panic!("expected second trial launch");
+    };
+    assert!(second > boot_id);
+    assert_eq!(engine.cold_publications, before + 1);
+    assert_eq!(engine.recover_cold().unwrap().healthy_credits, 1);
+    assert_eq!(
+        engine.submit_health_declaration(valid, false, false),
+        Ok(HealthCreditOutcome::DuplicateIgnored { boot_id })
+    );
+    assert_eq!(
+        engine.submit_health_declaration(foreign, false, false),
+        Err(UpdateError::StaleOrForeignHealthDeclaration)
+    );
+    assert_eq!(
+        engine.submit_health_declaration(health(second, SlotId::SlotB, 180), true, true),
+        Ok(HealthCreditOutcome::Committed {
+            slot: SlotId::SlotB,
+            floor_pending: false
+        })
+    );
+    let selected = engine.cold_selector();
+    let mut conflict = engine.clone();
+    conflict.append_witness_record(1, "StateChange.TrialCommit", 43, second, sha256(b"B"));
+    assert_eq!(
+        conflict.loader_select_and_boot(300, false),
+        Err(UpdateError::CommitWitnessMismatch)
+    );
+    assert_eq!(conflict.cold_selector(), selected);
+    assert_eq!(conflict.next_boot_id, engine.next_boot_id);
+    // Lost append acknowledgement. Finding the same record is sufficient.
+    engine.append_witness_record(1, "StateChange.TrialCommit", 42, second, sha256(b"B"));
+    let count = engine.witness_records.len();
+    let mut damaged = engine.clone();
+    damaged.witness_records.last_mut().unwrap().record_hash[0] ^= 1;
+    assert_eq!(
+        damaged.loader_select_and_boot(300, false),
+        Err(UpdateError::CommitWitnessMismatch)
+    );
+    assert_eq!(damaged.witness_records.len(), count);
+    engine.loader_select_and_boot(300, false).unwrap();
+    assert_eq!(engine.witness_records.len(), count);
+    assert_eq!(engine.cold_selector(), selected);
 }
 
 fn check_selected_slot_binding() {
@@ -1221,7 +1350,7 @@ fn check_selected_slot_binding() {
         assert_eq!(engine.cold_publications, before.cold_publications);
         assert_eq!(engine.next_boot_id, before.next_boot_id);
         assert_eq!(engine.active_boot_id, before.active_boot_id);
-        assert_eq!(engine.credited_boot_ids, before.credited_boot_ids);
+        assert_eq!(engine.credited_boots, before.credited_boots);
         assert_eq!(engine.pending_warm_health, before.pending_warm_health);
     };
     let armed = armed_engine();

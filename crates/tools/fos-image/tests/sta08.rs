@@ -154,7 +154,7 @@ fn fos_hgl71_fos_sj7rg_thresholds_crash_cuts_and_floor_pending_reconciliation() 
         2500,
         &admin_seed,
     );
-    eng.arm_trial(91, 1, BTreeMap::new(), Some(ok_auth), 1500)
+    eng.arm_trial(91, 1, BTreeMap::new(), Some(ok_auth.clone()), 1500)
         .unwrap();
     let payload_c = b"STA08-OVERWRITE-TRIAL".to_vec();
     let man_c = SignedSlotManifest::create_signed(
@@ -173,7 +173,7 @@ fn fos_hgl71_fos_sj7rg_thresholds_crash_cuts_and_floor_pending_reconciliation() 
     );
 
     // (3) submit_health_declaration commit failure (corrupt candidate slot) must not mutate
-    // credited_boot_ids, slot statuses, or floor_pending.
+    // credited_boots, slot statuses, or floor_pending.
     let BootResult::LaunchedTrial { boot_id, .. } = eng.loader_select_and_boot(100, false).unwrap()
     else {
         panic!("expected trial boot");
@@ -192,21 +192,55 @@ fn fos_hgl71_fos_sj7rg_thresholds_crash_cuts_and_floor_pending_reconciliation() 
         eng.submit_health_declaration(decl.clone(), true, false),
         Err(UpdateError::PayloadDigestMismatch)
     );
-    assert!(!eng.credited_boot_ids.contains(&boot_id));
+    assert!(!eng.credited_boots.contains_key(&boot_id));
     assert!(eng.floor_pending.is_none());
     assert_eq!(eng.slot_a.as_ref().unwrap().status, SlotStatus::Committed);
     assert_eq!(eng.slot_b.as_ref().unwrap().status, SlotStatus::Trial);
     // Restoring the corrupted byte allows the exact same health declaration to commit cleanly.
     eng.slot_b.as_mut().unwrap().payload[0] = saved_byte;
+    // A recovered terminal declaration sets the same floor fence as a
+    // direct submission. It cannot launch the committed slot in this call.
+    let mut recovered = eng.clone();
+    recovered.pending_warm_health = Some(decl.clone());
+    let next = recovered.next_boot_id;
+    assert_eq!(
+        recovered.loader_select_and_boot(200, false),
+        Ok(BootResult::AwaitingFloor {
+            slot: SlotId::SlotB
+        })
+    );
+    assert_eq!(recovered.next_boot_id, next);
+    assert_eq!(recovered.active_boot_id, None);
+    assert_eq!(
+        recovered.loader_select_and_boot(200, false),
+        Err(UpdateError::FloorPendingBlocksOperation)
+    );
+    let mut cut = eng.clone();
+    cut.submit_health_declaration(decl.clone(), true, true)
+        .unwrap();
+    assert_eq!(cut.witness_records, eng.witness_records);
+    assert_eq!(
+        cut.loader_select_and_boot(200, false),
+        Err(UpdateError::FloorPendingBlocksOperation)
+    );
     assert!(eng.submit_health_declaration(decl, true, false).is_ok());
     assert!(eng.floor_pending.is_some());
+    assert_eq!(recovered.floor_pending, eng.floor_pending);
+    assert_eq!(recovered.cold_selector(), eng.cold_selector());
+    assert_eq!(recovered.witness_records, eng.witness_records);
+    assert_eq!(
+        cut.step_floor_pending(ExecutionPhase::PreSeparatorLoader, false),
+        Ok(true)
+    );
+    assert!(cut.witness_records.starts_with(&eng.witness_records));
+    assert_eq!(cut.witness_records.len(), eng.witness_records.len() + 1);
 
     // A different signed image with the same counter cannot satisfy the
     // pending transition. No NV increment or selector change is permitted.
     let mut replaced = eng.clone();
     let slot = replaced.slot_b.as_mut().unwrap();
-    slot.manifest = man_c;
-    slot.payload = payload_c;
+    slot.manifest = man_c.clone();
+    slot.payload = payload_c.clone();
     assert_eq!(
         replaced.step_floor_pending(ExecutionPhase::PreSeparatorLoader, false),
         Err(UpdateError::SlotSelectionMismatch)
@@ -224,6 +258,17 @@ fn fos_hgl71_fos_sj7rg_thresholds_crash_cuts_and_floor_pending_reconciliation() 
         Ok(true)
     );
     assert_eq!(eng.nv_floor.read(), 3);
+    // An ordinary update cannot consume a security release's floor decision.
+    eng.stage_inactive_slot(&idx_c, man_c, &payload_c, 1500, 1, None)
+        .unwrap();
+    let before = eng.cold_selector();
+    assert_eq!(
+        eng.arm_trial(92, 1, BTreeMap::new(), Some(ok_auth), 1500),
+        Err(UpdateError::InvalidFloorAuthorization)
+    );
+    assert_eq!(eng.cold_selector(), before);
+    assert!(eng.pending_security_floor_auth.is_none());
+    eng.arm_trial(92, 1, BTreeMap::new(), None, 1500).unwrap();
 }
 
 #[test]

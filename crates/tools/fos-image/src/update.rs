@@ -1,5 +1,5 @@
 //! `STA.08 G3` (`fos-3uook`: `fos-uwmif`, `fos-g6uik`, `fos-hgl71`, `fos-sj7rg`,
-//! `fos-0c1ty`, `fos-sulbf`, `fos-jtrdg`): Complete A/B update protocol engine,
+//! `fos-0c1ty`, `fos-sulbf`, `fos-jtrdg`): Simulated A/B update protocol,
 //! cold vs warm journal separation, crash-cut enumeration across thresholds 1–3,
 //! `FloorPending` monotonic rollback-floor recovery, spent-authority persistence
 //! across rollback, generation-fenced post-commit migrations, and dual-corrupt-
@@ -445,7 +445,19 @@ pub enum HealthCreditOutcome {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BootResult {
-    LaunchedCommitted { slot: SlotId, boot_id: u64 },
+    LaunchedCommitted {
+        slot: SlotId,
+        boot_id: u64,
+    },
+    InterruptedBeforeLaunch {
+        slot: SlotId,
+        trial_id: u64,
+        boot_id: u64,
+        remaining_attempts: u8,
+    },
+    AwaitingFloor {
+        slot: SlotId,
+    },
     LaunchedTrial {
         slot: SlotId,
         trial_id: u64,
@@ -462,6 +474,8 @@ pub enum BootResult {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UpdateError {
     Journal(JournalError),
+    BootIdExhausted,
+    CommitWitnessMismatch,
     InvalidChannelSignature,
     ChannelIndexExpired { now_secs: u64, expires_at_secs: u64 },
     ChannelManifestDigestMismatch,
@@ -527,8 +541,11 @@ pub struct UpdateEngine {
     pub next_boot_id: u64,
     pub active_boot_id: Option<u64>,
     pub active_boot_deadline: u64,
-    pub credited_boot_ids: BTreeSet<u64>,
+    // Bind duplicate detection to the entire authenticated declaration.
+    pub credited_boots: BTreeMap<u64, [u8; 32]>,
     pub pending_warm_health: Option<WarmHealthDeclaration>,
+    // Simulated protected state retained across the commit-to-Witness cut.
+    pending_commit_witness: Option<(SlotId, WarmWitnessRecord)>,
     pub witness_records: Vec<WarmWitnessRecord>,
     pub committed_early_config: BTreeMap<String, String>,
     pub trial_early_config: Option<BTreeMap<String, String>>,
@@ -621,8 +638,9 @@ impl UpdateEngine {
             next_boot_id: 1,
             active_boot_id: None,
             active_boot_deadline: 0,
-            credited_boot_ids: BTreeSet::new(),
+            credited_boots: BTreeMap::new(),
             pending_warm_health: None,
+            pending_commit_witness: None,
             witness_records: Vec::new(),
             committed_early_config: early,
             trial_early_config: None,
@@ -712,6 +730,19 @@ impl UpdateEngine {
         boot_id: u64,
         payload_digest: [u8; 32],
     ) -> WarmWitnessRecord {
+        let rec = self.next_witness_record(format_version, kind, trial_id, boot_id, payload_digest);
+        self.witness_records.push(rec.clone());
+        rec
+    }
+
+    fn next_witness_record(
+        &self,
+        format_version: u16,
+        kind: &str,
+        trial_id: u64,
+        boot_id: u64,
+        payload_digest: [u8; 32],
+    ) -> WarmWitnessRecord {
         let prev_hash = self
             .witness_records
             .last()
@@ -725,7 +756,7 @@ impl UpdateEngine {
         buf.extend_from_slice(&boot_id.to_le_bytes());
         buf.extend_from_slice(&payload_digest);
         buf.extend_from_slice(&prev_hash);
-        let rec = WarmWitnessRecord {
+        WarmWitnessRecord {
             seq,
             format_version,
             kind: kind.to_string(),
@@ -734,9 +765,7 @@ impl UpdateEngine {
             payload_digest,
             prev_hash,
             record_hash: sha256(&buf),
-        };
-        self.witness_records.push(rec.clone());
-        rec
+        }
     }
 
     /// §21.3 step 1 (*Stage*): validate signed channel index & expiry, manifest
@@ -783,6 +812,7 @@ impl UpdateEngine {
         if !manifest.formats.can_read_written_by(&committed.manifest.formats) {
             return Err(UpdateError::IncompatibleFormatTable);
         }
+        self.reconcile_commit_witness(&cold)?;
 
         let target_slot = cold.committed_slot.other();
         let total_chunks = chunk_count.max(1);
@@ -880,6 +910,8 @@ impl UpdateEngine {
             if self.consumed_floor_auths.contains(&auth.auth_id) {
                 return Err(UpdateError::FloorAuthAlreadyConsumed(auth.auth_id));
             }
+        } else if security_floor_auth.is_some() {
+            return Err(UpdateError::InvalidFloorAuthorization);
         }
 
         let cand_digest = staged.manifest.payload_digest;
@@ -925,57 +957,42 @@ impl UpdateEngine {
             return Err(UpdateError::FloorPendingBlocksOperation);
         }
         let mut cold = self.recover_cold()?;
+        // Preflight before reconciling any credit or publishing a debit.
+        // Zero is reserved for events without an associated boot.
+        let boot_id = self.next_boot_id;
+        let next_boot_id = boot_id
+            .checked_add(1)
+            .filter(|_| boot_id != 0)
+            .ok_or(UpdateError::BootIdExhausted)?;
         let base_gen = cold.generation;
 
-        // Reconcile any verified warm health evidence from the previous boot.
-        let mut credited_boot_to_record: Option<u64> = None;
-        let mut consume_pending_warm = false;
+        // Revalidate recovered evidence against the previous launch, including
+        // its original deadline. Never discard evidence on a failed step.
         if let Some(warm) = self.pending_warm_health.clone() {
-            consume_pending_warm = true;
-            if cold.state == JournalState::Trial
-                && cold.outstanding_boot
-                && warm.verify_mac(&self.warm_key)
-                && warm.trial_id == cold.trial_id
-                && warm.slot == cold.candidate_slot
-                && warm.booted_digest == cold.candidate_digest
-                && self.active_boot_id == Some(warm.boot_id)
-                && !self.credited_boot_ids.contains(&warm.boot_id)
-            {
-                self.verify_slot_bootable(cold.candidate_slot, &cold)?;
-                let committed =
-                    cold.credit_healthy_boot(warm.trial_id, warm.booted_digest, false)?;
-                if committed {
-                    if self.pending_security_floor_auth.is_some() {
-                        cold.next_generation()?;
-                    }
-                    self.publish_cold(&cold)?;
-                    self.pending_warm_health = None;
-                    self.credited_boot_ids.insert(warm.boot_id);
-                    self.finalize_commit_state(&mut cold)?;
-                    let boot_id = self.alloc_boot_id();
-                    self.active_boot_id = Some(boot_id);
-                    return Ok(BootResult::LaunchedCommitted {
+            if !warm.verify_mac(&self.warm_key) {
+                return Err(UpdateError::InvalidWarmMac);
+            }
+            self.verify_outstanding_health(&cold, &warm)?;
+            if cold.credit_healthy_boot(warm.trial_id, warm.booted_digest, false)? {
+                if self.publish_trial_commit(&cold, warm, false)? {
+                    self.active_boot_id = None;
+                    self.active_boot_deadline = 0;
+                    return Ok(BootResult::AwaitingFloor {
                         slot: cold.committed_slot,
-                        boot_id,
                     });
                 }
-                credited_boot_to_record = Some(warm.boot_id);
+            } else {
                 // The credit has not been published. Fold it into the next
                 // debit, which advances the generation once for both changes.
                 cold.generation = base_gen;
             }
         }
 
-        let outcome = cold.debit_attempt_before_launch()?;
-        match outcome {
+        let result = match cold.debit_attempt_before_launch()? {
             DebitOutcome::BootCommitted { slot } => {
                 self.verify_slot_bootable(slot, &cold)?;
-                if consume_pending_warm {
-                    self.pending_warm_health = None;
-                }
-                let boot_id = self.alloc_boot_id();
-                self.active_boot_id = Some(boot_id);
-                Ok(BootResult::LaunchedCommitted { slot, boot_id })
+                self.reconcile_commit_witness(&cold)?;
+                BootResult::LaunchedCommitted { slot, boot_id }
             }
             DebitOutcome::LaunchTrial {
                 slot,
@@ -983,33 +1000,22 @@ impl UpdateEngine {
                 remaining_attempts,
             } => {
                 self.verify_slot_bootable(slot, &cold)?;
-                // Persist debit BEFORE launching trial image!
                 self.publish_cold(&cold)?;
-                if consume_pending_warm {
-                    self.pending_warm_health = None;
-                }
-                if let Some(credited_id) = credited_boot_to_record {
-                    self.credited_boot_ids.insert(credited_id);
-                }
-                let boot_id = self.alloc_boot_id();
-                self.active_boot_id = Some(boot_id);
-                self.active_boot_deadline = health_deadline_tick;
                 if cut_after_debit_before_launch {
-                    // Power lost after debit: attempt is permanently consumed,
-                    // no health declaration arrives.
-                    return Ok(BootResult::LaunchedTrial {
+                    BootResult::InterruptedBeforeLaunch {
                         slot,
                         trial_id,
                         boot_id,
                         remaining_attempts,
-                    });
+                    }
+                } else {
+                    BootResult::LaunchedTrial {
+                        slot,
+                        trial_id,
+                        boot_id,
+                        remaining_attempts,
+                    }
                 }
-                Ok(BootResult::LaunchedTrial {
-                    slot,
-                    trial_id,
-                    boot_id,
-                    remaining_attempts,
-                })
             }
             DebitOutcome::FellBackToCommitted {
                 slot,
@@ -1017,12 +1023,6 @@ impl UpdateEngine {
             } => {
                 self.verify_slot_bootable(slot, &cold)?;
                 self.publish_cold(&cold)?;
-                if consume_pending_warm {
-                    self.pending_warm_health = None;
-                }
-                if let Some(credited_id) = credited_boot_to_record {
-                    self.credited_boot_ids.insert(credited_id);
-                }
                 // Disqualify failed trial digest and discard trial settings!
                 self.failed_trial_digests.insert(cold.excluded_digest);
                 self.trial_early_config = None;
@@ -1032,8 +1032,6 @@ impl UpdateEngine {
                     rec.trial_settings.clear();
                 }
                 self.pending_security_floor_auth = None;
-                let boot_id = self.alloc_boot_id();
-                self.active_boot_id = Some(boot_id);
                 self.append_witness_record(
                     self.migration_fence.active_write_format_ver,
                     "StateChange.TrialRollback",
@@ -1041,13 +1039,28 @@ impl UpdateEngine {
                     boot_id,
                     cold.committed_digest,
                 );
-                Ok(BootResult::RolledBackToCommitted {
+                BootResult::RolledBackToCommitted {
                     slot,
                     excluded_trial_id,
                     boot_id,
-                })
+                }
             }
+        };
+        if let Some(credit) = self.pending_warm_health.take() {
+            self.credited_boots.insert(credit.boot_id, credit.mac);
         }
+        // The simulated selector owner retains the spent ID even if power
+        // fails before transfer. Only a real launch can subsequently report.
+        self.next_boot_id = next_boot_id;
+        self.active_boot_id = match result {
+            BootResult::InterruptedBeforeLaunch { .. } => None,
+            _ => Some(boot_id),
+        };
+        self.active_boot_deadline = match result {
+            BootResult::LaunchedTrial { .. } => health_deadline_tick,
+            _ => 0,
+        };
+        Ok(result)
     }
 
     fn verify_slot_bootable(
@@ -1091,13 +1104,51 @@ impl UpdateEngine {
         Ok(rec)
     }
 
-    fn alloc_boot_id(&mut self) -> u64 {
-        let id = self.next_boot_id;
-        self.next_boot_id = self.next_boot_id.saturating_add(1);
-        id
+    fn verify_outstanding_health(
+        &self,
+        cold: &ColdUpdateJournal,
+        decl: &WarmHealthDeclaration,
+    ) -> Result<(), UpdateError> {
+        if cold.state != JournalState::Trial
+            || !cold.outstanding_boot
+            || self.active_boot_id != Some(decl.boot_id)
+            || self.credited_boots.contains_key(&decl.boot_id)
+            || decl.trial_id != cold.trial_id
+            || decl.slot != cold.candidate_slot
+            || decl.booted_digest != cold.candidate_digest
+        {
+            return Err(UpdateError::StaleOrForeignHealthDeclaration);
+        }
+        if decl.declared_at_tick > self.active_boot_deadline {
+            return Err(UpdateError::HealthDeadlineMissed {
+                declared_at: decl.declared_at_tick,
+                deadline: self.active_boot_deadline,
+            });
+        }
+        self.verify_slot_bootable(cold.candidate_slot, cold)?;
+        Ok(())
     }
 
-    fn finalize_commit_state(&mut self, cold: &mut ColdUpdateJournal) -> Result<bool, UpdateError> {
+    fn publish_trial_commit(
+        &mut self,
+        cold: &ColdUpdateJournal,
+        decl: WarmHealthDeclaration,
+        cut_before_witness_record: bool,
+    ) -> Result<bool, UpdateError> {
+        if self.pending_security_floor_auth.is_some() {
+            cold.next_generation()?;
+        }
+        self.publish_cold(cold)?;
+        self.pending_warm_health = None;
+        self.credited_boots.insert(decl.boot_id, decl.mac);
+        let record = self.next_witness_record(
+            self.migration_fence.active_write_format_ver,
+            "StateChange.TrialCommit",
+            decl.trial_id,
+            decl.boot_id,
+            decl.booted_digest,
+        );
+        self.pending_commit_witness = Some((decl.slot, record));
         let new_slot = cold.committed_slot;
         let old_slot = new_slot.other();
         let taken_trial_cfg = self.trial_early_config.take();
@@ -1123,7 +1174,48 @@ impl UpdateEngine {
             });
             floor_pending = true;
         }
+        if cut_before_witness_record {
+            self.active_boot_id = None;
+            self.active_boot_deadline = 0;
+        } else {
+            self.reconcile_commit_witness(cold)?;
+        }
         Ok(floor_pending)
+    }
+
+    // The selector is authoritative. Complete the append without replaying
+    // a credit, republishing cold state, or counting a new boot.
+    fn reconcile_commit_witness(&mut self, cold: &ColdUpdateJournal) -> Result<(), UpdateError> {
+        let Some((slot, expected)) = &self.pending_commit_witness else {
+            return Ok(());
+        };
+        if cold.state != JournalState::Idle
+            || *slot != cold.committed_slot
+            || expected.payload_digest != cold.committed_digest
+            || !self.credited_boots.contains_key(&expected.boot_id)
+        {
+            return Err(UpdateError::CommitWitnessMismatch);
+        }
+        // The selector owner saved the exact next record, including its
+        // chain link. A lost acknowledgement must match that position.
+        let index = usize::try_from(expected.seq)
+            .ok()
+            .and_then(|seq| seq.checked_sub(1))
+            .ok_or(UpdateError::CommitWitnessMismatch)?;
+        let prefix = self
+            .witness_records
+            .get(..index)
+            .ok_or(UpdateError::CommitWitnessMismatch)?;
+        if prefix.last().map_or([0; 32], |r| r.record_hash) != expected.prev_hash {
+            return Err(UpdateError::CommitWitnessMismatch);
+        }
+        match self.witness_records.get(index) {
+            None => self.witness_records.push(expected.clone()),
+            Some(record) if record == expected => {}
+            Some(_) => return Err(UpdateError::CommitWitnessMismatch),
+        }
+        self.pending_commit_witness = None;
+        Ok(())
     }
 
     /// §21.3 step 4 (*Credit health and commit*): accept one authenticated warm
@@ -1139,42 +1231,25 @@ impl UpdateEngine {
         if !decl.verify_mac(&self.warm_key) {
             return Err(UpdateError::InvalidWarmMac);
         }
-        // Duplicate declaration for an already-credited boot ID is ignored!
-        if self.credited_boot_ids.contains(&decl.boot_id) {
-            return Ok(HealthCreditOutcome::DuplicateIgnored {
-                boot_id: decl.boot_id,
-            });
-        }
-        // Also ignore duplicate warm evidence buffered for the active boot ID.
-        if let Some(pending) = &self.pending_warm_health
-            && pending.boot_id == decl.boot_id
-            && pending.trial_id == decl.trial_id
-            && pending.booted_digest == decl.booted_digest
-        {
+        // The MAC covers the slot, trial, boot, payload and declaration tick.
+        // A different declaration reusing the same ID is not a duplicate.
+        let known = self.credited_boots.get(&decl.boot_id).or_else(|| {
+            self.pending_warm_health
+                .as_ref()
+                .filter(|p| p.boot_id == decl.boot_id)
+                .map(|p| &p.mac)
+        });
+        if let Some(mac) = known {
+            if !ct_eq(mac, &decl.mac) {
+                return Err(UpdateError::StaleOrForeignHealthDeclaration);
+            }
             return Ok(HealthCreditOutcome::DuplicateIgnored {
                 boot_id: decl.boot_id,
             });
         }
 
         let mut cold = self.recover_cold()?;
-        if cold.state != JournalState::Trial || !cold.outstanding_boot {
-            return Err(UpdateError::StaleOrForeignHealthDeclaration);
-        }
-        if self.active_boot_id != Some(decl.boot_id)
-            || decl.trial_id != cold.trial_id
-            || decl.slot != cold.candidate_slot
-            || decl.booted_digest != cold.candidate_digest
-        {
-            return Err(UpdateError::StaleOrForeignHealthDeclaration);
-        }
-        if decl.declared_at_tick > self.active_boot_deadline {
-            return Err(UpdateError::HealthDeadlineMissed {
-                declared_at: decl.declared_at_tick,
-                deadline: self.active_boot_deadline,
-            });
-        }
-
-        self.verify_slot_bootable(cold.candidate_slot, &cold)?;
+        self.verify_outstanding_health(&cold, &decl)?;
         let next_credits = cold.healthy_credits.saturating_add(1);
         let reaches_threshold = next_credits >= cold.required_healthy_boots;
 
@@ -1190,29 +1265,15 @@ impl UpdateEngine {
 
         let committed = cold.credit_healthy_boot(decl.trial_id, decl.booted_digest, false)?;
         if committed {
-            if self.pending_security_floor_auth.is_some() {
-                cold.next_generation()?;
-            }
-            self.publish_cold(&cold)?;
-            self.pending_warm_health = None;
-            self.credited_boot_ids.insert(decl.boot_id);
-            let floor_pending = self.finalize_commit_state(&mut cold)?;
-            if !cut_before_witness_record {
-                self.append_witness_record(
-                    self.migration_fence.active_write_format_ver,
-                    "StateChange.TrialCommit",
-                    decl.trial_id,
-                    decl.boot_id,
-                    decl.booted_digest,
-                );
-            }
+            let floor_pending =
+                self.publish_trial_commit(&cold, decl, cut_before_witness_record)?;
             Ok(HealthCreditOutcome::Committed {
                 slot: cold.committed_slot,
                 floor_pending,
             })
         } else {
             self.publish_cold(&cold)?;
-            self.credited_boot_ids.insert(decl.boot_id);
+            self.credited_boots.insert(decl.boot_id, decl.mac);
             Ok(HealthCreditOutcome::CreditedPendingMore {
                 credits: cold.healthy_credits,
                 required: cold.required_healthy_boots,
@@ -1220,11 +1281,9 @@ impl UpdateEngine {
         }
     }
 
-    /// Watchdog reset when a trial boots and misses its health deadline without
-    /// declaring health: consumes the attempt with zero credit and triggers
-    /// next boot (which retries if attempts remain or rolls back).
+    /// Reconcile any timely declaration first. A reset with no declaration
+    /// consumes the attempt without credit and retries or rolls back.
     pub fn watchdog_deadline_expired(&mut self) -> Result<BootResult, UpdateError> {
-        self.pending_warm_health = None;
         self.loader_select_and_boot(self.active_boot_deadline.saturating_add(100), false)
     }
 
@@ -1266,6 +1325,7 @@ impl UpdateEngine {
             });
         }
         cold.next_generation()?;
+        self.reconcile_commit_witness(&cold)?;
         self.consumed_floor_auths.insert(auth.auth_id);
         self.floor_pending = Some(FloorPendingFence {
             auth_id: auth.auth_id,
@@ -1326,6 +1386,7 @@ impl UpdateEngine {
             });
         }
         let next = cold.next_generation()?;
+        self.reconcile_commit_witness(&cold)?;
         if observed == fence.target_floor {
             cold.anti_rollback_floor = fence.target_floor;
             cold.generation = next;
@@ -1415,6 +1476,7 @@ impl UpdateEngine {
                 target_new_ver: target_format_ver,
             });
         }
+        self.reconcile_commit_witness(&cold)?;
         self.migration_fence.write_generation =
             self.migration_fence.write_generation.saturating_add(1);
         self.migration_fence.active_write_format_ver = target_format_ver;
@@ -1754,6 +1816,7 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
         "fos-hgl71" => {
             let mut thresholds_verified = 0u32;
             let mut cuts_verified = 0u32;
+            let mut refused_interrupted_credits = 0u32;
 
             // Exercise thresholds k = 1, 2, 3 with duplicates, stale declarations,
             // power cuts, commit on last attempt, and zero 4th attempt!
@@ -1771,10 +1834,38 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
                 // For k=3, all 3 attempts must be distinct healthy boots, committing on the 3rd attempt!
                 let lose_first = k < 3;
                 if lose_first {
-                    let lost = eng.loader_select_and_boot(200, true).map_err(|e| e.to_string())?;
-                    if !matches!(lost, BootResult::LaunchedTrial { remaining_attempts: 2, .. }) {
+                    let lost = eng
+                        .loader_select_and_boot(200, true)
+                        .map_err(|e| e.to_string())?;
+                    let BootResult::InterruptedBeforeLaunch {
+                        boot_id,
+                        trial_id,
+                        slot,
+                        remaining_attempts: 2,
+                    } = lost
+                    else {
                         return Err(format!("expected debit to 2 attempts, got {lost:?}"));
+                    };
+                    let spent = eng.cold_selector();
+                    let phantom = WarmHealthDeclaration::create(
+                        &WARM_KEY,
+                        trial_id,
+                        boot_id,
+                        slot,
+                        man.payload_digest,
+                        150,
+                    );
+                    if eng.active_boot_id.is_some()
+                        || eng.submit_health_declaration(phantom, true, false)
+                            != Err(UpdateError::StaleOrForeignHealthDeclaration)
+                        || eng.cold_selector() != spent
+                        || eng.next_boot_id <= boot_id
+                    {
+                        return Err(format!(
+                            "k={k}: interrupted boot {boot_id} remained eligible"
+                        ));
                     }
+                    refused_interrupted_credits += 1;
                     cuts_verified += 1;
                 }
 
@@ -1852,11 +1943,22 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
             }
 
             // Boot 2: power cut after debit (1 attempt left)
-            let BootResult::LaunchedTrial { remaining_attempts: 1, .. } =
-                eng.loader_select_and_boot(200, true).map_err(|e| e.to_string())?
+            let BootResult::InterruptedBeforeLaunch {
+                remaining_attempts: 1,
+                boot_id: spent,
+                ..
+            } = eng
+                .loader_select_and_boot(200, true)
+                .map_err(|e| e.to_string())?
             else {
                 return Err("expected boot 2 with 1 remaining".into());
             };
+            let cold = eng.recover_cold().map_err(|e| e.to_string())?;
+            if eng.active_boot_id.is_some() || spent <= b1 || cold.healthy_credits != 1 {
+                return Err(
+                    "cut lost the preceding credit or activated the interrupted boot".into(),
+                );
+            }
             cuts_verified += 1;
 
             // Boot 3: late declaration past watchdog deadline -> rejected, watchdog expires -> rolls back!
@@ -1865,6 +1967,9 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
             else {
                 return Err("expected boot 3 with 0 remaining".into());
             };
+            if b3 <= spent {
+                return Err("reused the interrupted boot ID".into());
+            }
             let late = WarmHealthDeclaration::create(&WARM_KEY, 77, b3, SlotId::SlotB, man.payload_digest, 350);
             if !matches!(
                 eng.submit_health_declaration(late, true, false),
@@ -1905,13 +2010,39 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
             let dc = WarmHealthDeclaration::create(&WARM_KEY, 99, bc, SlotId::SlotB, man_c.payload_digest, 80);
             let _ = eng_cut.submit_health_declaration(dc, true, true).map_err(|e| e.to_string())?;
             cuts_verified += 1;
+            let committed = eng_cut.cold_selector();
+            let commits = |engine: &UpdateEngine| {
+                engine
+                    .witness_records
+                    .iter()
+                    .filter(|r| r.kind == "StateChange.TrialCommit")
+                    .count()
+            };
+            if commits(&eng_cut) != 0 {
+                return Err("cut failed to interrupt the Witness append".into());
+            }
             let after_cut = eng_cut.loader_select_and_boot(200, false).map_err(|e| e.to_string())?;
             if !matches!(after_cut, BootResult::LaunchedCommitted { slot: SlotId::SlotB, .. }) {
                 return Err(format!("cold commit did not survive witness cut: {after_cut:?}"));
             }
+            if !eng_cut.witness_records.last().is_some_and(|r| {
+                r.kind == "StateChange.TrialCommit"
+                    && r.boot_id == bc
+                    && r.trial_id == 99
+                    && r.payload_digest == man_c.payload_digest
+            }) {
+                return Err("missing or misattributed trial commit after recovery".into());
+            }
+            eng_cut
+                .loader_select_and_boot(300, false)
+                .map_err(|e| e.to_string())?;
+            let commit_records = commits(&eng_cut);
+            if commit_records != 1 || eng_cut.cold_selector() != committed {
+                return Err("recovery repeated the commit or its Witness append".into());
+            }
 
             Ok(format!(
-                "{{\"status\":\"passed\",\"unit\":\"fos-hgl71\",\"thresholds_verified\":{thresholds_verified},\"crash_cuts_verified\":{cuts_verified},\"fourth_trial_boot_prohibited\":true,\"duplicate_credit_prevented\":true,\"watchdog_rollback_verified\":true,\"max_cold_publications\":{MAX_ORDINARY_COLD_PUBLICATIONS}}}"
+                "{{\"status\":\"passed\",\"unit\":\"fos-hgl71\",\"thresholds_verified\":{thresholds_verified},\"crash_cuts_verified\":{cuts_verified},\"interrupted_credits_refused\":{refused_interrupted_credits},\"recovered_commit_records\":{commit_records},\"fourth_trial_boot_prohibited\":true,\"duplicate_credit_prevented\":true,\"watchdog_rollback_verified\":true,\"max_cold_publications\":{MAX_ORDINARY_COLD_PUBLICATIONS}}}"
             ))
         }
 

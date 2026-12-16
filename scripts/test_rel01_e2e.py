@@ -37,6 +37,8 @@ import uuid
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+from check_frm01 import staging_inputs
 
 FROZEN_CASES: tuple[tuple[str, str], ...] = (
     ("fos-p3h-generate-both-arches-and-reject-swapped-payloads", "fos-p3h"),
@@ -67,6 +69,19 @@ def run_bin(
     err = proc.stderr.decode("utf-8", errors="replace")
     leaked = canary in out or canary in err
     return proc.returncode, out, err, elapsed_ms, leaked
+
+
+def cold_partition_start(image: bytes) -> int:
+    """Locate the initial sector independently using the primary GPT."""
+    entry = 2 * 512
+    for offset in range(entry, entry + 128 * 128, 128):
+        name = image[offset + 56:offset + 128].decode("utf-16-le").rstrip("\0")
+        if name == "COLD-JOURNAL":
+            first = int.from_bytes(image[offset + 32:offset + 40], "little")
+            last = int.from_bytes(image[offset + 40:offset + 48], "little")
+            if first + 16 <= last and (last + 1) * 512 <= len(image):
+                return first * 512
+    raise ValueError("missing or undersized COLD-JOURNAL in built image")
 
 
 def run_cli_disposable_suite(
@@ -119,6 +134,8 @@ def run_cli_disposable_suite(
                 return False, {}, f"verify failed rc3={rc3} err3={err3} rc4={rc4} err4={err4}", total_ms, leaked
             for built, verified in [(b_x86, json.loads(out3)), (b_arm, json.loads(out4))]:
                 root = built["bootfs_root_blake3"]
+                if built["init_sha256"] is not None or verified["init_sha256"] is not None:
+                    return False, {}, "default image unexpectedly names an init", total_ms, leaked
                 if (not isinstance(root, str) or len(root) != 64 or root == "0" * 64
                         or any(c not in "0123456789abcdef" for c in root)
                         or root != verified["bootfs_root_blake3"] or verified["bootfs_entries"] != 9):
@@ -131,12 +148,79 @@ def run_cli_disposable_suite(
             j6 = json.loads(out6)
             if "architecture mismatch" not in j5.get("reason", "") or "architecture mismatch" not in j6.get("reason", ""):
                 return False, {}, f"unexpected refusal reasons j5={j5} j6={j6}", total_ms, leaked
+            # Preserve both valid slot signatures. A transplanted journal is
+            # well formed and carries a valid MAC under the same fixture key.
+            x86, arm = x86_img.read_bytes(), arm_img.read_bytes()
+            refused = 0
+            for arch, image, other in [("x86_64", x86, arm), ("aarch64", arm, x86)]:
+                start = cold_partition_start(image)
+                active = start + 8192
+                foreign = cold_partition_start(other) + 8192
+                sector = image[active:active + 512]
+                if sector[:8] != b"FOSJRNL1" or sector == other[foreign:foreign + 512]:
+                    return False, {}, f"{arch} missing distinct cold records", total_ms, leaked
+                for case, offset, replacement in [
+                    ("lost", active, bytes(512)),
+                    ("transplanted", active, other[foreign:foreign + 512]),
+                    ("nonempty-spare", start, sector),
+                ]:
+                    path = tmp / f"{arch}-{case}.img"
+                    path.write_bytes(image[:offset] + replacement + image[offset + 512:])
+                    rc, out, _, ms, lk = run_bin(
+                        bin_path, ["verify", "--image", str(path), "--arch", arch], canary
+                    )
+                    total_ms += ms
+                    leaked = leaked or lk
+                    result = json.loads(out) if out else {}
+                    if (rc != 1 or result.get("status") != "failed"
+                            or "initial cold journal" not in result.get("reason", "")):
+                        return False, {}, f"{arch} {case} journal rc={rc} result={result}", total_ms, leaked
+                    refused += 1
+            # Use independently encoded, validation-only static PIE fixtures.
+            # Never execute the input or give the image key boot authority.
+            init_refusals = 0
+            for arch, other, default in [("x86_64", "aarch64", x86_img), ("aarch64", "x86_64", arm_img)]:
+                _, elf, _ = staging_inputs(arch)
+                init = tmp / f"{arch}.elf"
+                init.write_bytes(elf)
+                digest = hashlib.sha256(elf).hexdigest()
+                image_path = tmp / f"{arch}-init.img"
+                build = ["build", "--init", str(init), "--out", str(image_path), *lock_args, "--arch"]
+                rc, _, err, ms, lk = run_bin(bin_path, [*build, other], canary)
+                total_ms += ms
+                leaked = leaked or lk
+                if rc != 1 or "e_machine" not in err or image_path.exists():
+                    return False, {}, f"{arch} wrong-ISA init refusal rc={rc} {err}", total_ms, leaked
+                init_refusals += 1
+                rc, out, err, ms, lk = run_bin(bin_path, [*build, arch], canary)
+                total_ms += ms
+                leaked = leaked or lk
+                if rc != 0 or json.loads(out)["init_sha256"] != digest:
+                    return False, {}, f"{arch} init build rc={rc} {err}", total_ms, leaked
+                verify = ["verify", "--arch", arch, "--expected-init"]
+                rc, out, err, ms, lk = run_bin(bin_path, [*verify, digest, "--image", str(image_path)], canary)
+                total_ms += ms
+                leaked = leaked or lk
+                result = json.loads(out) if out else {}
+                if rc != 0 or result.get("init_sha256") != digest or result.get("bootfs_entries") != 10:
+                    return False, {}, f"{arch} init verification rc={rc} {err}", total_ms, leaked
+                for path, pin in [(default, digest), (image_path, hashlib.sha256(elf + b"\0").hexdigest())]:
+                    rc, out, _, ms, lk = run_bin(bin_path, [*verify, pin, "--image", str(path)], canary)
+                    total_ms += ms
+                    leaked = leaked or lk
+                    result = json.loads(out) if out else {}
+                    if (rc != 1 or result.get("status") != "failed"
+                            or "sealed /sbin/init" not in result.get("reason", "")):
+                        return False, {}, f"{arch} expected init refusal rc={rc} {result}", total_ms, leaked
+                    init_refusals += 1
             payload = {
                 "status": "passed",
                 "unit": "fos-y6wn",
                 "x86_sha256": b_x86["image_sha256"],
                 "arm_sha256": b_arm["image_sha256"],
                 "swapped_rejected": True,
+                "journal_refusals": refused,
+                "init_refusals": init_refusals,
                 "image_bytes": x86_img.stat().st_size,
             }
             return True, payload, "ok", total_ms, leaked
@@ -230,7 +314,8 @@ def check_unit_invariants(unit: str, p: dict[str, Any]) -> str | None:
         if not (p.get("layout_mismatch_refused") and p.get("invalid_k_refused") and p.get("single_segment_preserved_debit") and p.get("dual_segment_loss_refused")):
             return f"missing fos-m521 invariants: {p}"
     elif unit == "fos-y6wn":
-        if not (p.get("swapped_rejected") and p.get("image_bytes") == 524288):
+        if not (p.get("swapped_rejected") and p.get("image_bytes") == 524288
+                and p.get("journal_refusals") == 6 and p.get("init_refusals") == 6):
             return f"missing fos-y6wn invariants: {p}"
     elif unit == "fos-lax0":
         if not (p.get("deterministic_rebuild") and p.get("layout_mismatch_refused")):

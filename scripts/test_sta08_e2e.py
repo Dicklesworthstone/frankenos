@@ -44,9 +44,39 @@ def canonical(obj: Any) -> str:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"))
 
 
+def check_result(case: str, result: dict[str, Any], singles: list[dict[str, Any]]) -> str | None:
+    if case == "all":
+        expected = [name for name, code in FROZEN_CASES if code == 0 and name != "all"]
+        if (result.get("suite") != "sta08" or result.get("cases_passed") != len(expected)
+                or [row.get("unit") for row in singles] != expected
+                or canonical(result.get("rows")) != canonical(singles)):
+            return "aggregate results differ from the complete ordered unit results"
+        return None
+    if result.get("unit") != case:
+        return f"missing or incorrect unit for {case}"
+    if case == "fos-hgl71":
+        # Two initial cuts (k=1,2), a cut after a folded credit and one
+        # between selector publication and the Witness append.
+        expected_fields = {
+            "thresholds_verified": 3,
+            "crash_cuts_verified": 4,
+            "interrupted_credits_refused": 2,
+            "recovered_commit_records": 1,
+            "fourth_trial_boot_prohibited": True,
+            "duplicate_credit_prevented": True,
+            "watchdog_rollback_verified": True,
+            "max_cold_publications": 5,
+        }
+        for name, value in expected_fields.items():
+            if type(result.get(name)) is not type(value) or result[name] != value:
+                return f"{case} missing or incorrect {name}"
+    return None
+
+
 def run_attempt(bin_path: Path, run_id: str, attempt: str, canary: str) -> tuple[list[dict[str, Any]], str]:
     events: list[dict[str, Any]] = []
     digests: list[str] = []
+    singles: list[dict[str, Any]] = []
     for step, (case_id, expected_exit) in enumerate(FROZEN_CASES, start=1):
         env = os.environ.copy()
         env["FOS_STA08_CANARY"] = canary
@@ -76,6 +106,10 @@ def run_attempt(bin_path: Path, run_id: str, attempt: str, canary: str) -> tuple
             divergence = f"exit expected {expected_exit}, observed {proc.returncode}"
         elif expected_exit == 0 and (payload is None or payload.get("status") != "passed"):
             divergence = "expected status=passed JSON payload"
+        elif payload is not None:
+            divergence = check_result(case_id, payload, singles)
+            if divergence is None and case_id != "all":
+                singles.append(payload)
 
         out_digest = hashlib.sha256(
             canonical(payload).encode("utf-8") if payload is not None else proc.stderr
