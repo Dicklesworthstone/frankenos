@@ -3431,6 +3431,460 @@ fn verify_rtm07_unit_suite() {
     assert_eq!(sup.mode(), SupervisorMode::RecoveryMode);
     assert_eq!(sup.shutdown_in_reverse_order(t2 + 5, &mut alloc).unwrap(), 1);
     sup.verify_invariants().unwrap();
+
+    // Integrated KernelServiceSupervisor E2E: bootfs sealed ELF64 -> elf_loader -> RegionRuntime
+    // funded child region + isolated process table -> ProcessManager -> fault -> retirement ->
+    // non-overlapping restart -> dead predecessor authority proof (both x86_64 and aarch64)!
+    verify_kernel_service_supervisor_e2e();
+}
+
+fn verify_kernel_service_supervisor_e2e() {
+    use fos_nucleus_object::{ObjectError, RegionPhase, Rights};
+    use fos_nucleus_region::bootfs::{
+        BootfsArchive, BootfsError, BootfsInput, MODE_EXEC, MODE_READ, build_bootfs,
+    };
+    use fos_nucleus_region::elf_loader::{
+        DEFAULT_PIE_LOAD_BIAS, ET_DYN, ET_EXEC, ElfError, PF_R, PF_X, TargetIsa,
+        build_minimal_elf64_image,
+    };
+    use fos_nucleus_region::gateway::{AbiErr, AbiOutcome, HandleOperation, decode_handle};
+    use fos_nucleus_region::init_supervisor::{
+        InitError, KernelServiceError, KernelServiceLaunchSpec, KernelServiceSupervisor,
+        RestartPolicy, ServiceManifest,
+    };
+    use fos_nucleus_region::process::ProcessManager;
+    use fos_nucleus_region::{Budget, ROOT_REGION, RegionOutcome, RegionRuntime};
+
+    let mut alloc = AllocBudget::unlimited();
+
+    // 1. Build real sealed ELF64 binaries for both x86_64 (ET_DYN PIE) and aarch64 (ET_EXEC).
+    let x86_elf = build_minimal_elf64_image(
+        TargetIsa::X86_64,
+        ET_DYN,
+        0x0,
+        0x1000,
+        b"\x48\xc7\xc0\x3c\x00\x00\x00\x0f\x05",
+        PF_R | PF_X,
+        true,
+        false,
+        None,
+        &mut alloc,
+    )
+    .unwrap();
+    let arm_elf = build_minimal_elf64_image(
+        TargetIsa::Aarch64,
+        ET_EXEC,
+        0x0040_0000,
+        0x1000,
+        b"\xd2\x80\x00\x00\xd4\x00\x00\x01",
+        PF_R | PF_X,
+        true,
+        false,
+        None,
+        &mut alloc,
+    )
+    .unwrap();
+
+    let inputs = [
+        BootfsInput {
+            path: "/etc/os-release",
+            mode: MODE_READ,
+            body: b"NAME=\"FrankenOS\"\nVERSION=\"0.1-g1\"\n",
+        },
+        BootfsInput {
+            path: "/sbin/exampled",
+            mode: MODE_READ | MODE_EXEC,
+            body: x86_elf.as_slice(),
+        },
+        BootfsInput {
+            path: "/sbin/workerd-arm64",
+            mode: MODE_READ | MODE_EXEC,
+            body: arm_elf.as_slice(),
+        },
+    ];
+    let built = build_bootfs(&inputs, &mut alloc).unwrap();
+    let mut bootfs =
+        BootfsArchive::mount(built.image.as_slice(), Some(built.root_digest), &mut alloc).unwrap();
+    let example_sealed = bootfs.open_sealed("/sbin/exampled", &mut alloc).unwrap();
+    let worker_sealed = bootfs
+        .open_sealed("/sbin/workerd-arm64", &mut alloc)
+        .unwrap();
+
+    // 2. Initialize real RegionRuntime (funded close) and ProcessManager under ROOT_REGION.
+    let root_budget = Budget {
+        cpu: 128,
+        memory_guarantee: 64,
+        memory_limit: 64,
+        priority_ceiling: 7,
+        ..Budget::cost(100)
+    };
+    let mut regions = RegionRuntime::with_budget(root_budget, true, 4096, &mut alloc).unwrap();
+    let mut processes = ProcessManager::try_new(ROOT_REGION, &mut alloc).unwrap();
+
+    let root_rights = Rights::READ.union(Rights::WRITE).union(Rights::DUPLICATE);
+    let example_rights = Rights::READ.union(Rights::DUPLICATE);
+    let worker_rights = Rights::READ;
+
+    let mut ksup = KernelServiceSupervisor::new(root_rights.bits(), 1337, None, 32, 16);
+    let m_example = ServiceManifest::new(
+        10,
+        b"exampled",
+        example_rights.bits(),
+        &[],
+        &[],
+        RestartPolicy::Permanent,
+        3,
+        10_000,
+        25,
+        200,
+        false,
+        true,
+    )
+    .unwrap()
+    .with_artifact_digest(example_sealed.file_hash);
+    let m_worker = ServiceManifest::new(
+        20,
+        b"workerd-arm64",
+        worker_rights.bits(),
+        &[10],
+        &[],
+        RestartPolicy::Permanent,
+        2,
+        10_000,
+        25,
+        200,
+        false,
+        false,
+    )
+    .unwrap()
+    .with_artifact_digest(worker_sealed.file_hash);
+    ksup.register_manifest(m_example, &mut alloc).unwrap();
+    ksup.register_manifest(m_worker, &mut alloc).unwrap();
+    ksup.validate_and_plan_boot_order(&mut alloc).unwrap();
+
+    let svc_grant = Budget {
+        cpu: 16,
+        memory_guarantee: 4,
+        memory_limit: 4,
+        priority_ceiling: 4,
+        ..Budget::cost(10)
+    };
+    let example_spec = KernelServiceLaunchSpec {
+        service_id: 10,
+        bootfs_path: "/sbin/exampled",
+        isa: TargetIsa::X86_64,
+        pie_load_bias: DEFAULT_PIE_LOAD_BIAS,
+        region_grant: svc_grant,
+        max_handle_slots: 4,
+        argv: &["/sbin/exampled", "--serve"],
+        envp: &["FOS_MODE=native"],
+        stack_top: 0x0000_7FFF_F000_0000,
+        vdso_base: 0x0000_7FFF_E000_0000,
+        random_bytes: [0xA5; 16],
+        service_mailbox_initial: 0xCAFE_BABE,
+    };
+
+    // 3. Negative controls BEFORE real launch: tampered bootfs byte, wrong ISA, non-exec file!
+    let mut tampered = built.image.as_slice().to_vec();
+    let body_off = example_sealed.body_offset as usize;
+    tampered[body_off] ^= 0xFF;
+    assert_eq!(
+        ksup.launch_service(
+            &example_spec,
+            &mut bootfs,
+            &tampered,
+            &mut regions,
+            &mut processes,
+            1,
+            &mut alloc,
+        ),
+        Err(KernelServiceError::Bootfs(BootfsError::PageHashMismatch))
+    );
+    let wrong_isa_spec = KernelServiceLaunchSpec {
+        isa: TargetIsa::Aarch64,
+        ..example_spec
+    };
+    assert_eq!(
+        ksup.launch_service(
+            &wrong_isa_spec,
+            &mut bootfs,
+            built.image.as_slice(),
+            &mut regions,
+            &mut processes,
+            1,
+            &mut alloc,
+        ),
+        Err(KernelServiceError::Elf(ElfError::ForeignMachine))
+    );
+    let non_exec_spec = KernelServiceLaunchSpec {
+        bootfs_path: "/etc/os-release",
+        ..example_spec
+    };
+    assert_eq!(
+        ksup.launch_service(
+            &non_exec_spec,
+            &mut bootfs,
+            built.image.as_slice(),
+            &mut regions,
+            &mut processes,
+            1,
+            &mut alloc,
+        ),
+        Err(KernelServiceError::ExecutableNotSealedOrWx)
+    );
+    let wrong_digest_spec = KernelServiceLaunchSpec {
+        bootfs_path: "/sbin/workerd-arm64",
+        ..example_spec
+    };
+    assert_eq!(
+        ksup.launch_service(
+            &wrong_digest_spec,
+            &mut bootfs,
+            built.image.as_slice(),
+            &mut regions,
+            &mut processes,
+            1,
+            &mut alloc,
+        ),
+        Err(KernelServiceError::ArtifactDigestMismatch)
+    );
+    // Refused launches leaked ZERO staged pages, ZERO child regions, ZERO processes!
+    assert_eq!(ksup.loader_ledger().live_images, 0);
+    assert_eq!(ksup.loader_ledger().live_staged_pages, 0);
+    assert_eq!(processes.process_count(), 0);
+    ksup.verify_all_invariants(&regions, &processes).unwrap();
+
+    // 4. Launch `exampled` (x86_64 PIE) and exercise real attenuated handles & ABI gateway!
+    let inst1 = ksup
+        .launch_service(
+            &example_spec,
+            &mut bootfs,
+            built.image.as_slice(),
+            &mut regions,
+            &mut processes,
+            10,
+            &mut alloc,
+        )
+        .unwrap();
+    assert_eq!(inst1.generation, 1);
+    assert_eq!(inst1.entry_va, DEFAULT_PIE_LOAD_BIAS + 0x1000);
+    assert_eq!(inst1.initial_sp % 16, 0);
+    assert!(inst1.staged_pages > 0);
+    assert_eq!(inst1.granted_rights, example_rights);
+    assert_ne!(inst1.kernel_region, ROOT_REGION);
+    assert_ne!(inst1.handle_table, regions.table_id);
+
+    // Granted READ succeeds; ungranted WRITE is refused with RightsDenied!
+    assert_eq!(
+        regions
+            .objects
+            .read_value(&regions.core, inst1.handle_table, inst1.service_mailbox_handle),
+        Ok(0xCAFE_BABE)
+    );
+    assert_eq!(
+        regions.objects.write_value(
+            &regions.core,
+            inst1.handle_table,
+            inst1.service_mailbox_handle,
+            0xDEAD,
+        ),
+        Err(ObjectError::RightsDenied)
+    );
+    // Duplicate handle across the real sealed ABI gateway while live!
+    let AbiOutcome::Ok(dup_bits) = regions.native_handle_call(
+        inst1.kernel_region,
+        inst1.handle_table,
+        inst1.service_handle_bits,
+        HandleOperation::Duplicate(Rights::READ),
+        &mut alloc,
+    ) else {
+        panic!("expected Duplicate(READ) to succeed on live service handle");
+    };
+    let dup_handle = decode_handle(dup_bits).unwrap();
+    assert_eq!(
+        regions
+            .objects
+            .read_value(&regions.core, inst1.handle_table, dup_handle),
+        Ok(0xCAFE_BABE)
+    );
+
+    ksup.mark_service_ready(10, 12, &mut alloc).unwrap();
+
+    // Launch dependent `workerd-arm64` (aarch64 ET_EXEC) now that service 10 is Ready!
+    let worker_spec = KernelServiceLaunchSpec {
+        service_id: 20,
+        bootfs_path: "/sbin/workerd-arm64",
+        isa: TargetIsa::Aarch64,
+        pie_load_bias: 0,
+        region_grant: svc_grant,
+        max_handle_slots: 4,
+        argv: &["/sbin/workerd-arm64"],
+        envp: &[],
+        stack_top: 0x0000_7FFF_F000_0000,
+        vdso_base: 0x0000_7FFF_E000_0000,
+        random_bytes: [0x5A; 16],
+        service_mailbox_initial: 0x1234_5678,
+    };
+    let worker1 = ksup
+        .launch_service(
+            &worker_spec,
+            &mut bootfs,
+            built.image.as_slice(),
+            &mut regions,
+            &mut processes,
+            15,
+            &mut alloc,
+        )
+        .unwrap();
+    assert_eq!(worker1.entry_va, 0x0040_1000);
+    assert_eq!(worker1.initial_sp % 16, 0);
+    ksup.mark_service_ready(20, 16, &mut alloc).unwrap();
+    ksup.verify_all_invariants(&regions, &processes).unwrap();
+
+    // 5. Fault `exampled` while it still holds BOTH handles: prove non-overlap & gateway fencing!
+    let _tok = ksup.fault_service(10, &mut regions, 30, &mut alloc).unwrap();
+    assert_eq!(
+        ksup.restart_service(
+            &example_spec,
+            &mut bootfs,
+            built.image.as_slice(),
+            &mut regions,
+            &mut processes,
+            500,
+            &mut alloc,
+        ),
+        Err(KernelServiceError::Init(
+            InitError::PredecessorRegionNotClosed {
+                service_id: 10,
+                old_region_id: inst1.supervisor_region_token,
+            }
+        ))
+    );
+    assert_eq!(
+        regions.native_handle_call(
+            inst1.kernel_region,
+            inst1.handle_table,
+            inst1.service_handle_bits,
+            HandleOperation::Duplicate(Rights::READ),
+            &mut alloc,
+        ),
+        AbiOutcome::Err(AbiErr::RegionClosing)
+    );
+
+    // 6. Complete retirement: child region closes, ALL handles die, unused budget returns to root!
+    let root_cost_before_close = regions.core.account(ROOT_REGION).unwrap().free;
+    let ret = ksup
+        .complete_service_retirement(10, &mut regions, &mut processes, 35, &mut alloc)
+        .unwrap();
+    assert_eq!(ret.retired_region, inst1.kernel_region);
+    assert_eq!(ret.retired_table, inst1.handle_table);
+    assert_eq!(ret.retired_process, inst1.process_id);
+    assert_eq!(ret.freed_staged_pages, inst1.staged_pages);
+    assert_eq!(ret.closed_event.returned_cost, svc_grant.cost);
+    assert_eq!(
+        regions.core.account(ROOT_REGION).unwrap().free,
+        root_cost_before_close + svc_grant.cost
+    );
+    assert_eq!(
+        regions.core.account(inst1.kernel_region).unwrap().phase,
+        RegionPhase::Closed
+    );
+    assert!(regions.core.account(inst1.kernel_region).unwrap().tombstone.is_some());
+    assert_eq!(
+        processes.process(inst1.process_id).unwrap().exit_result,
+        Some((RegionOutcome::Faulted, -1))
+    );
+    // BOTH the original handle AND the duplicated handle of the crashed service are DEAD!
+    assert_eq!(
+        regions
+            .objects
+            .read_value(&regions.core, inst1.handle_table, inst1.service_mailbox_handle),
+        Err(ObjectError::StaleHandle)
+    );
+    assert_eq!(
+        regions
+            .objects
+            .read_value(&regions.core, inst1.handle_table, dup_handle),
+        Err(ObjectError::StaleHandle)
+    );
+    assert_eq!(
+        regions.native_handle_call(
+            inst1.kernel_region,
+            inst1.handle_table,
+            inst1.service_handle_bits,
+            HandleOperation::Close,
+            &mut alloc,
+        ),
+        AbiOutcome::Err(AbiErr::RegionClosing)
+    );
+
+    // 7. Backoff enforcement before restart, then clean non-overlapping restart!
+    let earliest = ret.earliest_restart_tick.unwrap();
+    assert_eq!(
+        ksup.restart_service(
+            &example_spec,
+            &mut bootfs,
+            built.image.as_slice(),
+            &mut regions,
+            &mut processes,
+            earliest - 1,
+            &mut alloc,
+        ),
+        Err(KernelServiceError::Init(InitError::BackoffNotElapsed {
+            earliest_tick: earliest,
+        }))
+    );
+
+    // Supervisor updates root mailbox while service is down; restarted instance sees updated state!
+    regions
+        .objects
+        .write_value(&regions.core, regions.table_id, inst1.root_mailbox_handle, 0xFACE_FEED)
+        .unwrap();
+
+    let inst2 = ksup
+        .restart_service(
+            &example_spec,
+            &mut bootfs,
+            built.image.as_slice(),
+            &mut regions,
+            &mut processes,
+            earliest,
+            &mut alloc,
+        )
+        .unwrap();
+    assert_eq!(inst2.generation, 2);
+    assert_ne!(inst2.kernel_region, inst1.kernel_region);
+    assert_ne!(inst2.handle_table, inst1.handle_table);
+    assert_ne!(inst2.process_id, inst1.process_id);
+    assert_ne!(
+        processes.process(inst2.process_id).unwrap().clone_generation,
+        processes.process(inst1.process_id).unwrap().clone_generation
+    );
+    // New handle works and reads updated mailbox value; old crashed handle stays permanently dead!
+    assert_eq!(
+        regions
+            .objects
+            .read_value(&regions.core, inst2.handle_table, inst2.service_mailbox_handle),
+        Ok(0xFACE_FEED)
+    );
+    assert_eq!(
+        regions
+            .objects
+            .read_value(&regions.core, inst1.handle_table, inst1.service_mailbox_handle),
+        Err(ObjectError::StaleHandle)
+    );
+    ksup.mark_service_ready(10, earliest + 1, &mut alloc).unwrap();
+
+    // Clean stop both services and prove 0 staged pages remain!
+    let _ = ksup
+        .stop_service_clean(20, &mut regions, &mut processes, earliest + 5, &mut alloc)
+        .unwrap();
+    let _ = ksup
+        .stop_service_clean(10, &mut regions, &mut processes, earliest + 6, &mut alloc)
+        .unwrap();
+    assert_eq!(ksup.loader_ledger().live_images, 0);
+    assert_eq!(ksup.loader_ledger().live_staged_pages, 0);
+    ksup.verify_all_invariants(&regions, &processes).unwrap();
 }
 
 fn verify_sto01_unit_suite() {

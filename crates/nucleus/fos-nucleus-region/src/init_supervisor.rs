@@ -6,9 +6,26 @@
 //! Strictly `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, zero external crates.
 #![forbid(unsafe_code)]
 
-use crate::bootfs::blake3_hash;
+use crate::bootfs::{
+    BLAKE3_OUT_LEN, BOOTFS_PAGE_SIZE, BootfsArchive, BootfsError, MODE_EXEC, blake3_hash,
+};
+use crate::cx::LabelSet;
+use crate::elf_loader::{
+    ElfError, InitialUserStack, LoaderResourceLedger, PF_W, StagedElfImage, TargetIsa,
+    build_initial_stack, load_static_elf64, release_staged_elf,
+};
+use crate::gateway::{Personality, encode_handle};
+use crate::process::{
+    GrantId, MAPPING_BYTES, ProcessError, ProcessId, ProcessManager, ProcessMapping,
+    SpawnHandleEntry, SpawnParent, SpawnSpec,
+};
+use crate::{
+    Budget, ROOT_REGION, RegionClosedEvent, RegionError, RegionOp, RegionOutcome, RegionReply,
+    RegionRuntime,
+};
 use fos_frame_sync::AllocBudget;
 use fos_nucleus_collections::FallibleVec;
+use fos_nucleus_object::{HandleValue, ObjectError, RegionId, Rights, TableId, TransferSpec};
 
 pub const MAX_DEPS_PER_SERVICE: usize = 4;
 pub const SERIAL_AUDIT_RING_CAP: usize = 64;
@@ -157,6 +174,12 @@ impl ServiceManifest {
             critical,
             pinned_boot_chain,
         })
+    }
+
+    /// Bind this manifest directly to a verified sealed `bootfs` `file_hash` digest (`§17.3`, `§18.3`).
+    pub const fn with_artifact_digest(mut self, digest: [u8; BLAKE3_OUT_LEN]) -> Self {
+        self.artifact_digest = digest;
+        self
     }
 }
 
@@ -1006,6 +1029,992 @@ impl InitSupervisor {
                 ));
             }
             prev_seq = l.seq;
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Integrated Kernel Service Runtime (`RTM.07` + `STO.02` + `GFT.02` + `NUC.01/02/11`)
+// ---------------------------------------------------------------------------
+
+/// Typed fail-closed errors returned by `KernelServiceSupervisor` when bridging
+/// `init` supervision to real `bootfs` sealed ELF64 verification, `RegionRuntime`
+/// child regions/tables, and `ProcessManager` process records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KernelServiceError {
+    Init(InitError),
+    Bootfs(BootfsError),
+    Elf(ElfError),
+    Region(RegionError),
+    Object(ObjectError),
+    Process(ProcessError),
+    ArtifactDigestMismatch,
+    ExecutableNotSealedOrWx,
+    ServiceNotLaunched,
+    InvariantViolation(&'static str),
+}
+
+impl From<InitError> for KernelServiceError {
+    fn from(e: InitError) -> Self {
+        Self::Init(e)
+    }
+}
+
+impl From<BootfsError> for KernelServiceError {
+    fn from(e: BootfsError) -> Self {
+        Self::Bootfs(e)
+    }
+}
+
+impl From<ElfError> for KernelServiceError {
+    fn from(e: ElfError) -> Self {
+        Self::Elf(e)
+    }
+}
+
+impl From<RegionError> for KernelServiceError {
+    fn from(e: RegionError) -> Self {
+        Self::Region(e)
+    }
+}
+
+impl From<ObjectError> for KernelServiceError {
+    fn from(e: ObjectError) -> Self {
+        Self::Object(e)
+    }
+}
+
+impl From<ProcessError> for KernelServiceError {
+    fn from(e: ProcessError) -> Self {
+        Self::Process(e)
+    }
+}
+
+/// Complete launch specification binding a registered `ServiceManifest` to its
+/// sealed `bootfs` ELF64 binary, target ISA, funded child region budget, and
+/// initial System V stack parameters.
+#[derive(Clone, Copy, Debug)]
+pub struct KernelServiceLaunchSpec<'a> {
+    pub service_id: u64,
+    pub bootfs_path: &'a str,
+    pub isa: TargetIsa,
+    pub pie_load_bias: u64,
+    pub region_grant: Budget,
+    pub max_handle_slots: usize,
+    pub argv: &'a [&'a str],
+    pub envp: &'a [&'a str],
+    pub stack_top: u64,
+    pub vdso_base: u64,
+    pub random_bytes: [u8; 16],
+    pub service_mailbox_initial: u64,
+}
+
+/// Snapshot of a live kernel-backed service instance returned by `launch_service`
+/// and `restart_service`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KernelServiceInstance {
+    pub service_id: u64,
+    pub supervisor_region_token: u64,
+    pub kernel_region: RegionId,
+    pub handle_table: TableId,
+    pub process_id: ProcessId,
+    pub grant_id: GrantId,
+    pub root_mailbox_handle: HandleValue,
+    pub service_mailbox_handle: HandleValue,
+    pub service_handle_bits: u64,
+    pub granted_rights: Rights,
+    pub isa: TargetIsa,
+    pub entry_va: u64,
+    pub initial_sp: u64,
+    pub staged_pages: u64,
+    pub elf_file_hash: [u8; BLAKE3_OUT_LEN],
+    pub generation: u32,
+}
+
+/// Proof record returned once a faulted or stopped service's kernel child region,
+/// isolated handle table, process record, grant, and staged ELF pages are retired.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServiceRetirementReport {
+    pub service_id: u64,
+    pub retired_region: RegionId,
+    pub retired_table: TableId,
+    pub retired_process: ProcessId,
+    pub retired_handle: HandleValue,
+    pub retired_handle_bits: u64,
+    pub closed_event: RegionClosedEvent,
+    pub freed_staged_pages: u64,
+    pub earliest_restart_tick: Option<u64>,
+}
+
+struct LiveServiceBinding {
+    instance: KernelServiceInstance,
+    staged_elf: Option<StagedElfImage>,
+    initial_stack: Option<InitialUserStack>,
+    active: bool,
+}
+
+struct ServiceRootBinding {
+    service_id: u64,
+    root_mailbox_handle: HandleValue,
+    generation: u32,
+}
+
+/// Integrated kernel service supervisor bridging `InitSupervisor` (`RTM.07`) to:
+/// - `BootfsArchive` (`STO.02`) per-page BLAKE3 sealed ELF64 verification,
+/// - `elf_loader` (`GFT.02`) ISA/W^X/NX-stack validation & System V stack setup,
+/// - `RegionRuntime` (`NUC.02`) funded child regions, isolated handle tables &
+///   attenuated capability grants (`NUC.01`), and
+/// - `ProcessManager` (`NUC.11`) sealed process records & clone generations.
+pub struct KernelServiceSupervisor {
+    supervisor: InitSupervisor,
+    loader_ledger: LoaderResourceLedger,
+    roots: FallibleVec<ServiceRootBinding>,
+    bindings: FallibleVec<LiveServiceBinding>,
+}
+
+impl KernelServiceSupervisor {
+    pub fn new(
+        root_rights_mask: u64,
+        lab_seed: u64,
+        witness_service_id: Option<u64>,
+        ordinary_capacity: usize,
+        init_reserve_capacity: usize,
+    ) -> Self {
+        Self {
+            supervisor: InitSupervisor::new(
+                root_rights_mask,
+                lab_seed,
+                witness_service_id,
+                ordinary_capacity,
+                init_reserve_capacity,
+            ),
+            loader_ledger: LoaderResourceLedger::default(),
+            roots: FallibleVec::new(),
+            bindings: FallibleVec::new(),
+        }
+    }
+
+    pub const fn supervisor(&self) -> &InitSupervisor {
+        &self.supervisor
+    }
+
+    pub fn supervisor_mut(&mut self) -> &mut InitSupervisor {
+        &mut self.supervisor
+    }
+
+    pub const fn loader_ledger(&self) -> LoaderResourceLedger {
+        self.loader_ledger
+    }
+
+    pub fn register_manifest(
+        &mut self,
+        manifest: ServiceManifest,
+        budget: &mut AllocBudget,
+    ) -> Result<(), KernelServiceError> {
+        self.supervisor.register_manifest(manifest, budget)?;
+        Ok(())
+    }
+
+    pub fn validate_and_plan_boot_order(
+        &mut self,
+        budget: &mut AllocBudget,
+    ) -> Result<usize, KernelServiceError> {
+        Ok(self.supervisor.validate_and_plan_boot_order(budget)?)
+    }
+
+    pub fn active_instance(&self, service_id: u64) -> Option<KernelServiceInstance> {
+        self.bindings
+            .as_slice()
+            .iter()
+            .rev()
+            .find(|b| b.active && b.instance.service_id == service_id)
+            .map(|b| b.instance)
+    }
+
+    pub fn active_initial_stack(&self, service_id: u64) -> Option<&InitialUserStack> {
+        self.bindings
+            .as_slice()
+            .iter()
+            .rev()
+            .find(|b| b.active && b.instance.service_id == service_id)
+            .and_then(|b| b.initial_stack.as_ref())
+    }
+
+    fn verify_and_stage_bootfs_elf(
+        &mut self,
+        manifest: &ServiceManifest,
+        spec: &KernelServiceLaunchSpec<'_>,
+        bootfs: &mut BootfsArchive,
+        bootfs_image: &[u8],
+        page_size: u64,
+        budget: &mut AllocBudget,
+    ) -> Result<(StagedElfImage, InitialUserStack, [u8; BLAKE3_OUT_LEN]), KernelServiceError> {
+        let sealed = bootfs.open_sealed(spec.bootfs_path, budget)?;
+        if !sealed.is_wx_clean() || (sealed.mode & MODE_EXEC) == 0 {
+            return Err(KernelServiceError::ExecutableNotSealedOrWx);
+        }
+        if sealed.file_hash != manifest.artifact_digest {
+            return Err(KernelServiceError::ArtifactDigestMismatch);
+        }
+
+        let body_len = usize::try_from(sealed.body_len)
+            .map_err(|_| KernelServiceError::Bootfs(BootfsError::MalformedOffset))?;
+        let mut verified_elf = FallibleVec::try_with_capacity(body_len, budget)
+            .map_err(|_| KernelServiceError::Init(InitError::OutOfMemory))?;
+        for page_idx in 0..sealed.page_count {
+            let page = bootfs.fault_page_from_image(&sealed, page_idx, bootfs_image, budget)?;
+            let remaining = body_len.saturating_sub(verified_elf.len());
+            let take = remaining.min(BOOTFS_PAGE_SIZE);
+            verified_elf
+                .try_extend_from_slice(&page[..take], budget)
+                .map_err(|_| KernelServiceError::Init(InitError::OutOfMemory))?;
+        }
+
+        let staged = load_static_elf64(
+            verified_elf.as_slice(),
+            spec.isa,
+            page_size,
+            spec.pie_load_bias,
+            false,
+            &mut self.loader_ledger,
+            budget,
+        )?;
+        let stack = match build_initial_stack(
+            &staged,
+            spec.stack_top,
+            spec.argv,
+            spec.envp,
+            spec.vdso_base,
+            spec.random_bytes,
+            budget,
+        ) {
+            Ok(stack) => stack,
+            Err(err) => {
+                release_staged_elf(staged, &mut self.loader_ledger);
+                return Err(err.into());
+            }
+        };
+        Ok((staged, stack, sealed.file_hash))
+    }
+
+    fn precheck_launch_or_restart(
+        &self,
+        service_id: u64,
+        now_tick: u64,
+        is_restart: bool,
+    ) -> Result<ServiceSlot, KernelServiceError> {
+        if !self.supervisor.graph_validated {
+            return Err(InitError::DependencyCycleDetected.into());
+        }
+        let slot = self
+            .supervisor
+            .service_slot(service_id)
+            .ok_or(InitError::ServiceNotFound)?;
+        if is_restart {
+            if slot.state == ServiceLifecycle::Draining || slot.active_instances > 0 {
+                return Err(InitError::PredecessorRegionNotClosed {
+                    service_id,
+                    old_region_id: slot.active_region_id,
+                }
+                .into());
+            }
+            if slot.state != ServiceLifecycle::Closed
+                || slot.manifest.restart_policy == RestartPolicy::Temporary
+            {
+                return Err(InitError::InvalidStateTransition.into());
+            }
+            if now_tick < slot.next_restart_earliest_tick {
+                return Err(InitError::BackoffNotElapsed {
+                    earliest_tick: slot.next_restart_earliest_tick,
+                }
+                .into());
+            }
+            for &dep in &slot.manifest.requires[..slot.manifest.requires_len] {
+                if !self.supervisor.services.as_slice().iter().any(|s| {
+                    s.manifest.service_id == dep && s.state == ServiceLifecycle::Ready
+                }) {
+                    return Err(InitError::DependenciesNotReady { service_id }.into());
+                }
+            }
+        } else {
+            if slot.state != ServiceLifecycle::Stopped && slot.state != ServiceLifecycle::Closed {
+                return Err(InitError::InvalidStateTransition.into());
+            }
+            if slot.active_instances != 0 {
+                return Err(InitError::PredecessorRegionNotClosed {
+                    service_id,
+                    old_region_id: slot.active_region_id,
+                }
+                .into());
+            }
+            for &dep in &slot.manifest.requires[..slot.manifest.requires_len] {
+                if !self.supervisor.services.as_slice().iter().any(|s| {
+                    s.manifest.service_id == dep && s.state == ServiceLifecycle::Ready
+                }) {
+                    return Err(InitError::DependenciesNotReady { service_id }.into());
+                }
+            }
+            for &dep in &slot.manifest.after[..slot.manifest.after_len] {
+                if !self.supervisor.services.as_slice().iter().any(|s| {
+                    s.manifest.service_id == dep && s.state == ServiceLifecycle::Ready
+                }) {
+                    return Err(InitError::DependenciesNotReady { service_id }.into());
+                }
+            }
+        }
+        Ok(slot)
+    }
+
+    fn rollback_kernel_child(regions: &mut RegionRuntime, child: RegionId, budget: &mut AllocBudget) {
+        for op in [
+            RegionOp::Cancel(child),
+            RegionOp::Drain(child),
+            RegionOp::Finalize(child),
+            RegionOp::Close(child),
+        ] {
+            let _ = regions.step(op, budget);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_or_restart_inner(
+        &mut self,
+        spec: &KernelServiceLaunchSpec<'_>,
+        bootfs: &mut BootfsArchive,
+        bootfs_image: &[u8],
+        regions: &mut RegionRuntime,
+        processes: &mut ProcessManager,
+        now_tick: u64,
+        is_restart: bool,
+        budget: &mut AllocBudget,
+    ) -> Result<KernelServiceInstance, KernelServiceError> {
+        let slot = self.precheck_launch_or_restart(spec.service_id, now_tick, is_restart)?;
+
+        // Check restart intensity & audit headroom before touching RegionRuntime/ProcessManager
+        // so exhausted restarts still trigger InitSupervisor's RecoveryMode/AuditDegraded transitions
+        // cleanly without carving or closing a throwaway child region!
+        if is_restart {
+            let new_restarts_in_window = if slot.restarts_in_window == 0
+                || now_tick.saturating_sub(slot.window_start_tick) > slot.manifest.window_ticks
+            {
+                1
+            } else {
+                slot.restarts_in_window + 1
+            };
+            let ord_free = self
+                .supervisor
+                .ordinary_capacity
+                .saturating_sub(self.supervisor.ordinary_used);
+            let res_free = if slot.manifest.pinned_boot_chain {
+                self.supervisor
+                    .init_reserve_capacity
+                    .saturating_sub(self.supervisor.init_reserve_used)
+            } else {
+                0
+            };
+            let ring_free = SERIAL_AUDIT_RING_CAP.saturating_sub(self.supervisor.audit_ring.len())
+                + self
+                    .supervisor
+                    .audit_ring
+                    .as_slice()
+                    .iter()
+                    .filter(|l| l.drained_to_serial)
+                    .count();
+            if new_restarts_in_window > slot.manifest.max_restarts
+                || ord_free.saturating_add(res_free) < 2
+                || ring_free < 2
+            {
+                let err = self
+                    .supervisor
+                    .spawn_replacement(spec.service_id, now_tick, budget)
+                    .expect_err("prechecked restart overflow/audit exhaustion must refuse");
+                return Err(err.into());
+            }
+        }
+
+        // 1. Verify sealed bootfs ELF64 binary page-by-page, validate ISA/W^X, and build stack.
+        let (staged, stack, elf_file_hash) = self.verify_and_stage_bootfs_elf(
+            &slot.manifest,
+            spec,
+            bootfs,
+            bootfs_image,
+            u64::from(regions.page_size()),
+            budget,
+        )?;
+        let entry_va = staged.entry_va;
+        let initial_sp = stack.initial_sp;
+        let staged_pages = staged.staged_pages;
+
+        // 2. Carve funded child region & isolated per-process handle table in RegionRuntime.
+        let granted_rights =
+            Rights::from_bits(slot.manifest.capability_rights_mask & self.supervisor.root_rights_mask);
+        let (child_region, child_table) = match regions.carve_process(
+            ROOT_REGION,
+            spec.region_grant,
+            spec.max_handle_slots,
+            u64::from(u32::MAX),
+            budget,
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                release_staged_elf(staged, &mut self.loader_ledger);
+                return Err(err.into());
+            }
+        };
+
+        // 3. Create or reuse the supervisor's root mailbox handle and transfer an attenuated
+        //    duplicate into the service's isolated handle table.
+        let existing_root = self
+            .roots
+            .as_slice()
+            .iter()
+            .position(|r| r.service_id == spec.service_id);
+        let (root_mailbox_handle, created_root) = match existing_root {
+            Some(idx) => (self.roots.as_slice()[idx].root_mailbox_handle, false),
+            None => match regions.step(
+                RegionOp::Create(ROOT_REGION, spec.service_mailbox_initial),
+                budget,
+            ) {
+                Ok(RegionReply::Handle(h)) => (h, true),
+                Ok(_) => {
+                    Self::rollback_kernel_child(regions, child_region, budget);
+                    release_staged_elf(staged, &mut self.loader_ledger);
+                    return Err(RegionError::WrongPhase.into());
+                }
+                Err(err) => {
+                    Self::rollback_kernel_child(regions, child_region, budget);
+                    release_staged_elf(staged, &mut self.loader_ledger);
+                    return Err(err.into());
+                }
+            },
+        };
+
+        let dup_mask = granted_rights.union(Rights::TRANSFER);
+        let transient_dup = match regions.objects.duplicate(
+            &mut regions.core,
+            regions.table_id,
+            root_mailbox_handle,
+            dup_mask,
+            budget,
+        ) {
+            Ok(h) => h,
+            Err(err) => {
+                if created_root {
+                    let _ = regions.step(RegionOp::Release(root_mailbox_handle), budget);
+                }
+                Self::rollback_kernel_child(regions, child_region, budget);
+                release_staged_elf(staged, &mut self.loader_ledger);
+                return Err(err.into());
+            }
+        };
+
+        let service_mailbox_handle = match regions.objects.transfer(
+            &mut regions.core,
+            TransferSpec {
+                src_table: regions.table_id,
+                handle: transient_dup,
+                dst_table: child_table,
+                dst_region: child_region,
+                mask: Some(granted_rights),
+            },
+            budget,
+        ) {
+            Ok(h) => h,
+            Err(err) => {
+                let _ = regions
+                    .objects
+                    .release(&mut regions.core, regions.table_id, transient_dup, budget);
+                if created_root {
+                    let _ = regions.step(RegionOp::Release(root_mailbox_handle), budget);
+                }
+                Self::rollback_kernel_child(regions, child_region, budget);
+                release_staged_elf(staged, &mut self.loader_ledger);
+                return Err(err.into());
+            }
+        };
+
+        let service_handle_bits = match encode_handle(service_mailbox_handle) {
+            Ok(bits) => bits,
+            Err(_) => {
+                if created_root {
+                    let _ = regions.step(RegionOp::Release(root_mailbox_handle), budget);
+                }
+                Self::rollback_kernel_child(regions, child_region, budget);
+                release_staged_elf(staged, &mut self.loader_ledger);
+                return Err(ObjectError::StaleHandle.into());
+            }
+        };
+
+        // 4. Register the service grant and spawn a real sealed `ProcessRecord` in `ProcessManager`.
+        let svc_label = LabelSet::new(0, u16::MAX, 0, 1);
+        let (grant_id, grant_gen) = match processes.register_grant(
+            spec.service_id,
+            granted_rights,
+            svc_label,
+            budget,
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                if created_root {
+                    let _ = regions.step(RegionOp::Release(root_mailbox_handle), budget);
+                }
+                Self::rollback_kernel_child(regions, child_region, budget);
+                release_staged_elf(staged, &mut self.loader_ledger);
+                return Err(err.into());
+            }
+        };
+
+        let mut mappings = match FallibleVec::try_with_capacity(staged.segments.len(), budget) {
+            Ok(v) => v,
+            Err(_) => {
+                let _ = processes.revoke_grant(grant_id);
+                if created_root {
+                    let _ = regions.step(RegionOp::Release(root_mailbox_handle), budget);
+                }
+                Self::rollback_kernel_child(regions, child_region, budget);
+                release_staged_elf(staged, &mut self.loader_ledger);
+                return Err(InitError::OutOfMemory.into());
+            }
+        };
+        for seg in staged.segments.as_slice() {
+            let mut digest_sample = [0u8; MAPPING_BYTES];
+            digest_sample.copy_from_slice(&elf_file_hash);
+            if mappings
+                .try_push(
+                    ProcessMapping {
+                        va: seg.va_start,
+                        backing_id: seg.file_offset,
+                        wipe_on_clone: (seg.flags & PF_W) != 0,
+                        no_dump: false,
+                        is_alias_of_wipe: false,
+                        bytes: digest_sample,
+                    },
+                    budget,
+                )
+                .is_err()
+            {
+                let _ = processes.revoke_grant(grant_id);
+                if created_root {
+                    let _ = regions.step(RegionOp::Release(root_mailbox_handle), budget);
+                }
+                Self::rollback_kernel_child(regions, child_region, budget);
+                release_staged_elf(staged, &mut self.loader_ledger);
+                return Err(InitError::OutOfMemory.into());
+            }
+        }
+
+        let exec_digest_u64 = u64::from_le_bytes([
+            elf_file_hash[0],
+            elf_file_hash[1],
+            elf_file_hash[2],
+            elf_file_hash[3],
+            elf_file_hash[4],
+            elf_file_hash[5],
+            elf_file_hash[6],
+            elf_file_hash[7],
+        ]);
+        let handle_entries = [SpawnHandleEntry {
+            target_slot: service_mailbox_handle.slot,
+            grant_id,
+            expected_gen: grant_gen,
+            requested_rights: granted_rights,
+        }];
+        let spawn_spec = SpawnSpec {
+            executable_digest: exec_digest_u64,
+            executable_sealed: true,
+            depot_admitted: true,
+            personality: Personality::Native,
+            isolation_domain: spec.service_id,
+            parent: SpawnParent::CallerRegion(ROOT_REGION),
+            spawner_label: svc_label,
+            derived_cx_label: svc_label,
+            args_label: svc_label,
+            handles: &handle_entries,
+            mappings: mappings.as_slice(),
+            deadline_ns: u64::MAX,
+            cancelled: false,
+        };
+        let process_id = match processes.process_spawn(&spawn_spec, budget) {
+            Ok(pid) => pid,
+            Err(err) => {
+                let _ = processes.revoke_grant(grant_id);
+                if created_root {
+                    let _ = regions.step(RegionOp::Release(root_mailbox_handle), budget);
+                }
+                Self::rollback_kernel_child(regions, child_region, budget);
+                release_staged_elf(staged, &mut self.loader_ledger);
+                return Err(err.into());
+            }
+        };
+
+        // 5. Commit supervisor transition and bind live kernel objects.
+        let sup_res = if is_restart {
+            self.supervisor
+                .spawn_replacement(spec.service_id, now_tick, budget)
+        } else {
+            self.supervisor
+                .start_service(spec.service_id, now_tick, budget)
+        };
+        let supervisor_region_token = match sup_res {
+            Ok(tok) => tok,
+            Err(err) => {
+                let _ = processes.exit_process(process_id, RegionOutcome::Faulted, -1);
+                let _ = processes.revoke_grant(grant_id);
+                if created_root {
+                    let _ = regions.step(RegionOp::Release(root_mailbox_handle), budget);
+                }
+                Self::rollback_kernel_child(regions, child_region, budget);
+                release_staged_elf(staged, &mut self.loader_ledger);
+                return Err(err.into());
+            }
+        };
+
+        let generation = match existing_root {
+            Some(idx) => {
+                let next_gen = self.roots.as_slice()[idx].generation.saturating_add(1);
+                if let Some(rm) = self.roots.get_mut(idx) {
+                    rm.generation = next_gen;
+                }
+                next_gen
+            }
+            None => {
+                if self
+                    .roots
+                    .try_push(
+                        ServiceRootBinding {
+                            service_id: spec.service_id,
+                            root_mailbox_handle,
+                            generation: 1,
+                        },
+                        budget,
+                    )
+                    .is_err()
+                {
+                    let _ = self.supervisor.stop_service(spec.service_id, now_tick, budget);
+                    let _ = processes.exit_process(process_id, RegionOutcome::Faulted, -1);
+                    let _ = processes.revoke_grant(grant_id);
+                    if created_root {
+                        let _ = regions.step(RegionOp::Release(root_mailbox_handle), budget);
+                    }
+                    Self::rollback_kernel_child(regions, child_region, budget);
+                    release_staged_elf(staged, &mut self.loader_ledger);
+                    return Err(InitError::OutOfMemory.into());
+                }
+                1
+            }
+        };
+
+        let instance = KernelServiceInstance {
+            service_id: spec.service_id,
+            supervisor_region_token,
+            kernel_region: child_region,
+            handle_table: child_table,
+            process_id,
+            grant_id,
+            root_mailbox_handle,
+            service_mailbox_handle,
+            service_handle_bits,
+            granted_rights,
+            isa: spec.isa,
+            entry_va,
+            initial_sp,
+            staged_pages,
+            elf_file_hash,
+            generation,
+        };
+        if self
+            .bindings
+            .try_push(
+                LiveServiceBinding {
+                    instance,
+                    staged_elf: Some(staged),
+                    initial_stack: Some(stack),
+                    active: true,
+                },
+                budget,
+            )
+            .is_err()
+        {
+            if created_root {
+                let _ = self.roots.pop();
+            } else if let Some(idx) = existing_root
+                && let Some(rm) = self.roots.get_mut(idx)
+            {
+                rm.generation = rm.generation.saturating_sub(1);
+            }
+            let _ = self.supervisor.stop_service(spec.service_id, now_tick, budget);
+            let _ = processes.exit_process(process_id, RegionOutcome::Faulted, -1);
+            let _ = processes.revoke_grant(grant_id);
+            if created_root {
+                let _ = regions.step(RegionOp::Release(root_mailbox_handle), budget);
+            }
+            Self::rollback_kernel_child(regions, child_region, budget);
+            self.loader_ledger.live_images = self.loader_ledger.live_images.saturating_sub(1);
+            self.loader_ledger.live_staged_pages = self
+                .loader_ledger
+                .live_staged_pages
+                .saturating_sub(staged_pages);
+            return Err(InitError::OutOfMemory.into());
+        }
+        Ok(instance)
+    }
+
+    /// Launch a registered service from its sealed `bootfs` ELF64 binary into a real funded
+    /// child `RegionRuntime` region, isolated handle table, and `ProcessManager` process record!
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_service(
+        &mut self,
+        spec: &KernelServiceLaunchSpec<'_>,
+        bootfs: &mut BootfsArchive,
+        bootfs_image: &[u8],
+        regions: &mut RegionRuntime,
+        processes: &mut ProcessManager,
+        now_tick: u64,
+        budget: &mut AllocBudget,
+    ) -> Result<KernelServiceInstance, KernelServiceError> {
+        self.launch_or_restart_inner(
+            spec,
+            bootfs,
+            bootfs_image,
+            regions,
+            processes,
+            now_tick,
+            false,
+            budget,
+        )
+    }
+
+    /// Signal readiness on a launched service (`Starting -> Ready`).
+    pub fn mark_service_ready(
+        &mut self,
+        service_id: u64,
+        now_tick: u64,
+        budget: &mut AllocBudget,
+    ) -> Result<(), KernelServiceError> {
+        if self.active_instance(service_id).is_none() {
+            return Err(KernelServiceError::ServiceNotLaunched);
+        }
+        self.supervisor.signal_ready(service_id, now_tick, budget)?;
+        Ok(())
+    }
+
+    /// Fault a running service: marks it `Draining` in `InitSupervisor` AND drives its real
+    /// kernel child region into `Closing -> Draining` in `RegionRuntime`. Any restart attempt
+    /// before `complete_service_retirement` fails closed with `PredecessorRegionNotClosed`!
+    pub fn fault_service(
+        &mut self,
+        service_id: u64,
+        regions: &mut RegionRuntime,
+        now_tick: u64,
+        budget: &mut AllocBudget,
+    ) -> Result<u64, KernelServiceError> {
+        let inst = self
+            .active_instance(service_id)
+            .ok_or(KernelServiceError::ServiceNotLaunched)?;
+        let sup_region_tok = self.supervisor.fault_service(service_id, now_tick, budget)?;
+        regions.step(RegionOp::Cancel(inst.kernel_region), budget)?;
+        regions.step(RegionOp::Drain(inst.kernel_region), budget)?;
+        Ok(sup_region_tok)
+    }
+
+    /// Complete retirement of a faulted (`Draining`) service:
+    /// - Drives its real child `RegionRuntime` region through `Finalize -> Close`, retiring all
+    ///   handles owned by the crashed service and returning unused budget to `ROOT_REGION`,
+    /// - Exits its `ProcessRecord` and revokes its `LiveGrant`,
+    /// - Releases all staged ELF64 pages from `LoaderResourceLedger`, and
+    /// - Unlocks non-overlapping restart after seeded backoff in `InitSupervisor`!
+    pub fn complete_service_retirement(
+        &mut self,
+        service_id: u64,
+        regions: &mut RegionRuntime,
+        processes: &mut ProcessManager,
+        now_tick: u64,
+        budget: &mut AllocBudget,
+    ) -> Result<ServiceRetirementReport, KernelServiceError> {
+        let slot = self
+            .supervisor
+            .service_slot(service_id)
+            .ok_or(InitError::ServiceNotFound)?;
+        if slot.state != ServiceLifecycle::Draining {
+            return Err(InitError::InvalidStateTransition.into());
+        }
+        let pos = self
+            .bindings
+            .as_slice()
+            .iter()
+            .rposition(|b| b.active && b.instance.service_id == service_id)
+            .ok_or(KernelServiceError::ServiceNotLaunched)?;
+        let inst = self.bindings.as_slice()[pos].instance;
+
+        let prev_closed_len = regions.closed_events().len();
+        regions.step(RegionOp::Finalize(inst.kernel_region), budget)?;
+        regions.step(RegionOp::Close(inst.kernel_region), budget)?;
+        let closed_event = regions
+            .closed_events()
+            .get(prev_closed_len)
+            .copied()
+            .ok_or(KernelServiceError::InvariantViolation(
+                "missing RegionClosedEvent after service region closure",
+            ))?;
+
+        let _ = processes.exit_process(inst.process_id, RegionOutcome::Faulted, -1)?;
+        processes.revoke_grant(inst.grant_id)?;
+
+        let earliest = self.supervisor.complete_region_closure(
+            service_id,
+            inst.supervisor_region_token,
+            now_tick,
+            budget,
+        )?;
+
+        let mut freed_pages = 0u64;
+        if let Some(binding) = self.bindings.get_mut(pos) {
+            binding.active = false;
+            if let Some(staged) = binding.staged_elf.take() {
+                freed_pages = staged.staged_pages;
+                release_staged_elf(staged, &mut self.loader_ledger);
+            }
+            binding.initial_stack = None;
+        }
+
+        Ok(ServiceRetirementReport {
+            service_id,
+            retired_region: inst.kernel_region,
+            retired_table: inst.handle_table,
+            retired_process: inst.process_id,
+            retired_handle: inst.service_mailbox_handle,
+            retired_handle_bits: inst.service_handle_bits,
+            closed_event,
+            freed_staged_pages: freed_pages,
+            earliest_restart_tick: Some(earliest),
+        })
+    }
+
+    /// Cleanly stop a running service, closing its real kernel child region, retiring its
+    /// handles, returning its budget to `ROOT_REGION`, exiting its process with code 0, and
+    /// freeing its staged ELF64 pages!
+    pub fn stop_service_clean(
+        &mut self,
+        service_id: u64,
+        regions: &mut RegionRuntime,
+        processes: &mut ProcessManager,
+        now_tick: u64,
+        budget: &mut AllocBudget,
+    ) -> Result<ServiceRetirementReport, KernelServiceError> {
+        let slot = self
+            .supervisor
+            .service_slot(service_id)
+            .ok_or(InitError::ServiceNotFound)?;
+        if slot.state != ServiceLifecycle::Ready && slot.state != ServiceLifecycle::Starting {
+            return Err(InitError::InvalidStateTransition.into());
+        }
+        let pos = self
+            .bindings
+            .as_slice()
+            .iter()
+            .rposition(|b| b.active && b.instance.service_id == service_id)
+            .ok_or(KernelServiceError::ServiceNotLaunched)?;
+        let inst = self.bindings.as_slice()[pos].instance;
+
+        let prev_closed_len = regions.closed_events().len();
+        for op in [
+            RegionOp::Cancel(inst.kernel_region),
+            RegionOp::Drain(inst.kernel_region),
+            RegionOp::Finalize(inst.kernel_region),
+            RegionOp::Close(inst.kernel_region),
+        ] {
+            regions.step(op, budget)?;
+        }
+        let closed_event = regions
+            .closed_events()
+            .get(prev_closed_len)
+            .copied()
+            .ok_or(KernelServiceError::InvariantViolation(
+                "missing RegionClosedEvent after clean stop",
+            ))?;
+
+        let _ = processes.exit_process(inst.process_id, RegionOutcome::Ok, 0)?;
+        processes.revoke_grant(inst.grant_id)?;
+        self.supervisor.stop_service(service_id, now_tick, budget)?;
+
+        let mut freed_pages = 0u64;
+        if let Some(binding) = self.bindings.get_mut(pos) {
+            binding.active = false;
+            if let Some(staged) = binding.staged_elf.take() {
+                freed_pages = staged.staged_pages;
+                release_staged_elf(staged, &mut self.loader_ledger);
+            }
+            binding.initial_stack = None;
+        }
+
+        Ok(ServiceRetirementReport {
+            service_id,
+            retired_region: inst.kernel_region,
+            retired_table: inst.handle_table,
+            retired_process: inst.process_id,
+            retired_handle: inst.service_mailbox_handle,
+            retired_handle_bits: inst.service_handle_bits,
+            closed_event,
+            freed_staged_pages: freed_pages,
+            earliest_restart_tick: None,
+        })
+    }
+
+    /// Spawn a replacement instance for a retired service after seeded backoff:
+    /// re-verifies the sealed `bootfs` ELF64 binary, carves a brand-new child region &
+    /// isolated handle table, re-derives attenuated handles from `init`'s retained root object,
+    /// and spawns a brand-new `ProcessRecord` with a strictly distinct clone generation!
+    #[allow(clippy::too_many_arguments)]
+    pub fn restart_service(
+        &mut self,
+        spec: &KernelServiceLaunchSpec<'_>,
+        bootfs: &mut BootfsArchive,
+        bootfs_image: &[u8],
+        regions: &mut RegionRuntime,
+        processes: &mut ProcessManager,
+        now_tick: u64,
+        budget: &mut AllocBudget,
+    ) -> Result<KernelServiceInstance, KernelServiceError> {
+        self.launch_or_restart_inner(
+            spec,
+            bootfs,
+            bootfs_image,
+            regions,
+            processes,
+            now_tick,
+            true,
+            budget,
+        )
+    }
+
+    /// Cross-subsystem invariant oracle verifying `InitSupervisor`, `RegionRuntime`,
+    /// `ProcessManager`, and `LoaderResourceLedger` conservation together!
+    pub fn verify_all_invariants(
+        &self,
+        regions: &RegionRuntime,
+        processes: &ProcessManager,
+    ) -> Result<(), KernelServiceError> {
+        self.supervisor.verify_invariants()?;
+        regions
+            .verify_invariants()
+            .map_err(|_| KernelServiceError::InvariantViolation("RegionRuntime invariant failed"))?;
+        processes.verify_invariants()?;
+
+        let mut expected_live_images = 0u64;
+        let mut expected_live_pages = 0u64;
+        for b in self.bindings.as_slice() {
+            if b.active {
+                expected_live_images += 1;
+                expected_live_pages += b.instance.staged_pages;
+            }
+        }
+        if self.loader_ledger.live_images != expected_live_images
+            || self.loader_ledger.live_staged_pages != expected_live_pages
+        {
+            return Err(KernelServiceError::InvariantViolation(
+                "LoaderResourceLedger diverged from active supervised services",
+            ));
         }
         Ok(())
     }
