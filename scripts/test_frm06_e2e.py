@@ -4,14 +4,14 @@ r"""FRM.06 G1 interrupts, timers, and `IrqCx` end-to-end verification harness (`
 Exercises:
 1. Standalone `rustc` compile-fail and positive controls against `fos-frame-api::time::IrqCx`
    proving `IrqCx` cannot allocate, cannot block, and is strictly `!Send` and `!Sync` (`Static`).
-2. Independent reference calibration, one-shot deadline tolerance (`fos-1kc`), masked already-due
-   exact-one-wake (`fos-dan`), tickless idle, and reconciliation controls (`Simulated`).
+2. Compare the real safe Frame timer tests against independent calibration, tolerance
+   and masked wake expectations. Exercise tickless idle and reconciliation controls (`Simulated`).
 3. Real headless dual-ISA QEMU execution of `fos-boot.efi` (`Native`) covering:
    - `x86_64` with `CPUID.01H:ECX[24]` explicitly MASKED (`-tsc-deadline`, `fos-1kc`),
      verifying `handoff` reports `tsc_deadline=0`, `timer` reports `source=x2apic_oneshot
      irqs=1 deferred_while_masked=1 tsc_monotonic=1`, and `ready` reports `ticks=4`.
-   - `x86_64` with `+tsc-deadline` enabled (and optional `+invtsc` probe), verifying `handoff`
-     reports `tsc_deadline=1` and `timer` passes all invariants.
+   - A static control checks that the same masked trace cannot support a claim
+     of `tsc_deadline=1`. The enabled route still needs a capable host.
    - `aarch64` (`-machine virt,gic-version=3 -cpu max`), verifying `timer` reports
      `source=gicv3_generic_timer ppi=30 irqs=1 deferred_while_masked=1` and `ready` reports `ticks=4`.
    - Teardown and fresh-attempt repeat boots on both architectures.
@@ -48,6 +48,7 @@ import check_lab06 as lab06  # noqa: E402
 DEFAULT_X86_EFI = ROOT / "target" / "x86_64-unknown-uefi" / "release" / "fos-boot.efi"
 DEFAULT_ARM_EFI = ROOT / "target" / "aarch64-unknown-uefi" / "release" / "fos-boot.efi"
 FRAME_API_LIB = ROOT / "crates" / "frame" / "fos-frame-api" / "src" / "lib.rs"
+FRAME_TESTS = FRAME_API_LIB.parents[1] / "tests" / "frm04_frm08.rs"
 
 UNIT_CASES: tuple[str, ...] = (
     "fos-dan-compile-irqcx-valid-handler",
@@ -94,20 +95,12 @@ def sha256_file(path: Path) -> str:
 
 
 def safe_scratch_base() -> Path:
-    for env_key in ("BIG_SCRATCH",):
-        raw = os.environ.get(env_key)
-        if raw:
-            p = Path(raw).resolve()
-            if p.is_dir() and p != ROOT and ROOT not in p.parents:
-                return p
-    for cand in (Path("/Volumes/SANDISK_SSD/scratch"), Path(tempfile.gettempdir())):
-        try:
-            p = cand.resolve()
-        except OSError:
-            continue
+    if raw := os.environ.get("BIG_SCRATCH"):
+        p = Path(raw).resolve()
         if p.is_dir() and p != ROOT and ROOT not in p.parents:
             return p
-    return Path("/tmp")
+    fallback = Path(tempfile.gettempdir()).resolve()
+    return Path("/tmp") if fallback == ROOT or ROOT in fallback.parents else fallback
 
 
 def current_git_tree() -> str:
@@ -177,7 +170,9 @@ def validate_timer_trace(
     if arch == "x86_64":
         if expected_tsc_deadline is not None:
             got_td = handoff.get("tsc_deadline")
-            if got_td != str(expected_tsc_deadline):
+            # Only a valid handoff can contradict a feature claim. A missing
+            # or corrupt field must fail the serial judge instead.
+            if got_td != str(expected_tsc_deadline) and judged.get("verdict") == "passed":
                 return False, "FeatureMaskMismatch", obs
         if timer.get("source") != "x2apic_oneshot":
             return False, "UnexpectedTimerSource", obs
@@ -381,8 +376,8 @@ def run_compile_fail_controls(
             timeout=30,
         )
         elapsed_ms = int((time.monotonic() - t0) * 1000)
-        rc_ok = (proc.returncode == 0) if expected_rc == 0 else (proc.returncode != 0)
-        err_ok = expected_err is None or (expected_err in proc.stderr)
+        rc_ok = proc.returncode == expected_rc and (expected_rc != 0 or out_path.is_file())
+        err_ok = expected_err is None or f"error[{expected_err}]" in proc.stderr
         matched = rc_ok and err_ok
         first_mismatch = None
         if not matched:
@@ -420,7 +415,53 @@ def run_compile_fail_controls(
     return rows, step
 
 
+def frame_observations(work_dir: Path, rustc_bin: str) -> tuple[dict[str, list[int]], str | None]:
+    """Run both timer cases against the same Frame library as the IrqCx probes."""
+    rlib = work_dir / "libfos_frame_api.rlib"
+    if not rlib.is_file():
+        return {}, "missing compiled Frame library"
+    tests = work_dir / "frame_timer_tests"
+    build = subprocess.run(
+        [rustc_bin, "--edition=2024", "--test", str(FRAME_TESTS), "--extern",
+         f"fos_frame_api={rlib}", "-o", str(tests)],
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    if build.returncode or not tests.is_file() or tests.is_symlink():
+        return {}, f"Frame timer test build exited {build.returncode}: {build.stderr[:240]}"
+    cases = (
+        "fos_1kc_masked_tsc_deadline_lapic_calibration_and_monotonic_clock",
+        "fos_dan_masked_already_due_exact_one_wake_wheel_and_irq_cx",
+    )
+    result = subprocess.run(
+        ["./frame_timer_tests", "--exact", *cases, "--show-output", "--test-threads=1", "--color=never"],
+        cwd=work_dir, capture_output=True, text=True, timeout=30, check=False,
+    )
+    lines = result.stdout.splitlines()
+    if result.returncode or any(lines.count(f"test {case} ... ok") != 1 for case in cases):
+        return {}, f"missing or failed Frame timer test (exit {result.returncode}): {result.stdout[-240:]}"
+    return parse_timer_observations(lines)
+
+
+def parse_timer_observations(lines: list[str]) -> tuple[dict[str, list[int]], str | None]:
+    observations = {}
+    widths = {"calibration": 8, "wake": 6}
+    for line in lines:
+        if not line.startswith("FRM06 "):
+            continue
+        _, key, *fields = line.split(" ")
+        if len(fields) != widths.get(key) or key in observations or not all(
+            re.fullmatch(r"[0-9]{1,20}", field) for field in fields
+        ):
+            return {}, "invalid or duplicate Frame observation"
+        observations[key] = [int(field) for field in fields]
+    if observations.keys() != widths.keys():
+        return {}, "missing Frame timer observations"
+    return observations, None
+
+
 def run_simulated_reference_controls(
+    actual: dict[str, list[int]],
+    error: str | None,
     run_id: str,
     tree: str,
     step_start: int,
@@ -438,17 +479,30 @@ def run_simulated_reference_controls(
     expected_lapic_hz = 100_000_000
     max_ppm = 5_000
     measured_hz = (local_ticks * hpet_hz) // ref_ticks
-    cal_ppm = (abs(measured_hz - expected_lapic_hz) * 1_000_000) // expected_lapic_hz
+    cal_diff = abs(measured_hz - expected_lapic_hz) * 1_000_000
+    cal_ppm = (cal_diff + expected_lapic_hz - 1) // expected_lapic_hz
     target_delta_ns = 4_000_000
     programmed_ticks = (target_delta_ns * measured_hz + 999_999_999) // 1_000_000_000
     expected_timer_ns = (programmed_ticks * 1_000_000_000) // measured_hz
     obs_ok_ns = (57_274 * 1_000_000_000) // hpet_hz
-    obs_ok_ppm = ((obs_ok_ns - target_delta_ns) * 1_000_000) // target_delta_ns
+
+    def drift_ppm(ticks: int) -> int:
+        target = target_delta_ns * hpet_hz
+        diff = ticks * 1_000_000_000 - target
+        return -(-diff * 1_000_000 // target)
+
+    obs_ok_ppm = drift_ppm(57_274)
     obs_early_ns = (57_272 * 1_000_000_000) // hpet_hz
-    obs_drift_ns = (58_000 * 1_000_000_000) // hpet_hz
-    obs_drift_ppm = ((obs_drift_ns - target_delta_ns) * 1_000_000) // target_delta_ns
+    obs_drift_ppm = drift_ppm(58_000)
+    reference = {
+        "measured_lapic_hz": measured_hz, "cal_ppm": cal_ppm, "programmed_ticks": programmed_ticks,
+        "expected_timer_ns": expected_timer_ns, "obs_ok_ns": obs_ok_ns, "obs_ok_ppm": obs_ok_ppm,
+        "obs_early_ns": obs_early_ns, "obs_drift_ppm": obs_drift_ppm,
+    }
     sim1_ok = (
-        cal_ppm <= 100
+        error is None
+        and actual.get("calibration") == list(reference.values())
+        and cal_ppm <= 100
         and expected_timer_ns >= target_delta_ns
         and obs_ok_ns >= target_delta_ns
         and obs_ok_ppm <= max_ppm
@@ -475,18 +529,13 @@ def run_simulated_reference_controls(
                 "obs_ok_ge_target": True,
                 "early_rejected": True,
                 "drift_rejected": True,
+                "reference": reference,
             },
             "observed": {
-                "measured_lapic_hz": measured_hz,
-                "cal_ppm": cal_ppm,
-                "expected_timer_ns": expected_timer_ns,
-                "obs_ok_ns": obs_ok_ns,
-                "obs_ok_ppm": obs_ok_ppm,
-                "obs_early_ns": obs_early_ns,
-                "obs_drift_ppm": obs_drift_ppm,
+                **dict(zip(reference, actual.get("calibration", []))),
                 "register_class": "LAPIC-LVT-OneShot+HPET",
             },
-            "first_mismatch": None if sim1_ok else "calibration_or_tolerance_mismatch",
+            "first_mismatch": None if sim1_ok else error or "calibration_or_tolerance_mismatch",
             "status": "passed" if sim1_ok else "failed",
             "elapsed_ms": int((time.monotonic() - t0) * 1000),
             "replay_cmd": replay_base,
@@ -497,32 +546,9 @@ def run_simulated_reference_controls(
 
     # 2. fos-dan independent masked already-due exact-one-wake + seeded spurious wake check
     t0 = time.monotonic()
-    masked = True
-    pending_due = None
-    deliveries = 0
-    # Arm already-due deadline 2_000_000 <= now 5_000_000 while masked
-    if masked:
-        pending_due = 2_000_000
-    wakes_while_masked = deliveries
-    # Advance clock to 6_000_000 while still masked -> still 0 wakes
-    wakes_after_advance_masked = deliveries
-    # Unmask at 6_000_000 -> exact 1 wake, clears latch
-    masked = False
-    if pending_due is not None:
-        deliveries += 1
-        pending_due = None
-    wakes_after_unmask = deliveries
-    # Repeat unmask -> 0 extra wakes
-    if pending_due is not None:
-        deliveries += 1
-    wakes_after_repeat = deliveries
-    sim2_ok = (
-        wakes_while_masked == 0
-        and wakes_after_advance_masked == 0
-        and wakes_after_unmask == 1
-        and wakes_after_repeat == 1
-        and pending_due is None
-    )
+    expected_wake = {"masked_wakes": 0, "after_advance_masked": 0, "unmask_wakes": 1,
+                     "repeat_wakes": 1, "deadline_ns": 2_000_000, "fired_at_ns": 6_000_000}
+    sim2_ok = error is None and actual.get("wake") == list(expected_wake.values())
     rows.append(
         {
             "run": run_id,
@@ -536,15 +562,12 @@ def run_simulated_reference_controls(
             "granule": 4096,
             "boot_id": "sim-dan",
             "fixture_digest": sha256_bytes(b"fos-dan|due=2000000|now=5000000|unmask=6000000"),
-            "expected": {"masked_wakes": 0, "unmask_wakes": 1, "repeat_wakes": 1},
+            "expected": expected_wake,
             "observed": {
-                "masked_wakes": wakes_while_masked,
-                "after_advance_masked": wakes_after_advance_masked,
-                "unmask_wakes": wakes_after_unmask,
-                "repeat_wakes": wakes_after_repeat,
+                **dict(zip(expected_wake, actual.get("wake", []))),
                 "register_class": "DeadlineTimer+IrqMask",
             },
-            "first_mismatch": None if sim2_ok else "masked_delivery_count_mismatch",
+            "first_mismatch": None if sim2_ok else error or "masked_delivery_count_mismatch",
             "status": "passed" if sim2_ok else "failed",
             "elapsed_ms": int((time.monotonic() - t0) * 1000),
             "replay_cmd": replay_base,
@@ -641,19 +664,8 @@ def boot_qemu_capture_serial(
     argv = lab06.build_qemu_argv(
         arch, qemu_bin, fw_path, image_path=str(img_path.resolve()), cpu_override=cpu_override
     )
-    try:
-        proc = subprocess.run(
-            argv,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=timeout_sec,
-            check=False,
-        )
-        serial = lab06.serial_text(proc.stdout)
-        return proc.returncode, serial, img_sha, efi_sha, argv
-    except subprocess.TimeoutExpired as exc:
-        serial = lab06.serial_text(exc.stdout or b"")
-        return -1, serial, img_sha, efi_sha, argv
+    rc, raw = lab06.capture_qemu_serial(argv, timeout_sec)
+    return rc if rc is not None else -1, lab06.serial_text(raw), img_sha, efi_sha, argv
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -678,6 +690,8 @@ def main(argv: list[str] | None = None) -> int:
         missing_prereqs.append("rustc")
     if not FRAME_API_LIB.is_file():
         missing_prereqs.append(str(FRAME_API_LIB))
+    if not FRAME_TESTS.is_file():
+        missing_prereqs.append(str(FRAME_TESTS))
     if not args.unit_only:
         for arch, efi_path in (("x86_64", args.x86_efi), ("aarch64", args.arm_efi)):
             if shutil.which(lab06.QEMU_BINARIES[arch]) is None:
@@ -711,7 +725,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         c_rows, step = run_compile_fail_controls(work_dir, rustc_bin, run_id, tree, step, replay_base)
         rows.extend(c_rows)
-        s_rows, step = run_simulated_reference_controls(run_id, tree, step, replay_base)
+        actual, error = frame_observations(work_dir, rustc_bin)
+        s_rows, step = run_simulated_reference_controls(actual, error, run_id, tree, step, replay_base)
         rows.extend(s_rows)
 
         if not args.unit_only:
@@ -726,6 +741,8 @@ def main(argv: list[str] | None = None) -> int:
             ok, reason, obs = validate_timer_trace(
                 "x86_64", att_x86_masked, serial_x86_masked, expected_tsc_deadline=0
             )
+            if ok and rc != 0:
+                reason = f"masked boot exited with rc={rc}"
             ok = ok and rc == 0
             rows.append(
                 {
@@ -765,7 +782,11 @@ def main(argv: list[str] | None = None) -> int:
             ok_claim, reason_claim, obs_claim = validate_timer_trace(
                 "x86_64", att_x86_masked, serial_x86_masked, expected_tsc_deadline=1
             )
-            honesty_ok = (not ok_claim) and reason_claim == "FeatureMaskMismatch"
+            mismatch = None
+            if not ok:
+                mismatch = f"invalid masked boot: {reason}"
+            elif ok_claim or reason_claim != "FeatureMaskMismatch":
+                mismatch = f"expected FeatureMaskMismatch, got {reason_claim}"
             rows.append(
                 {
                     "run": run_id,
@@ -773,9 +794,9 @@ def main(argv: list[str] | None = None) -> int:
                     "case": "fos-1kc-x86-tcg-feature-honesty",
                     "unit": "fos-1kc",
                     "step": step,
-                    "embedding": "Native",
+                    "embedding": "Static",
                     "isa": "x86_64",
-                    "cpu_feature_mask": "tcg-lacks-tsc-deadline-and-invtsc",
+                    "cpu_feature_mask": cpu_x86_masked,
                     "granule": 4096,
                     "boot_id": att_x86_masked,
                     "fixture_digest": sha256_bytes(serial_x86_masked.encode("utf-8")),
@@ -794,8 +815,8 @@ def main(argv: list[str] | None = None) -> int:
                         if isinstance(obs_claim.get("handoff"), dict)
                         else None,
                     },
-                    "first_mismatch": None if honesty_ok else f"expected FeatureMaskMismatch, got {reason_claim}",
-                    "status": "passed" if honesty_ok else "failed",
+                    "first_mismatch": mismatch,
+                    "status": "passed" if mismatch is None else "failed",
                     "elapsed_ms": int((time.monotonic() - t0) * 1000),
                     "replay_cmd": replay_base,
                     "tree": tree,

@@ -30,6 +30,7 @@ This specification fixes the `FRM.06` safe Frame contract for `Clock`, `Deadline
    * *Recovery path:* Re-arming overwrites any prior pending deadline cleanly without leaking duplicate deliveries.
    * If unmask observes a time before the latched deadline, keep that deadline armed. It may wake once the clock reaches the deadline.
    * On the Arm boot CPU, validate the counter frequency before enabling the physical timer. Program the masked probe for at least 5 ms (minimum 1,000 ticks) and worker turns for at least 4 ms. Use the same frequency for both, reject a changed frequency before starting a turn, and keep each relative count within the positive signed 32-bit range. These checks cover programming and interrupt delivery only. They do not measure jitter or establish agreement between CPUs.
+   * On both GIC versions, sample `CNTP_CTL_EL0` at the timer interrupt before disabling the timer. Count a wake only with ENABLE and ISTATUS set and IMASK clear. A matching interrupt ID alone cannot advance a worker. A bad status or counter overflow invalidates the boot attempt even if a later interrupt is valid. Deassert the timer and acknowledge the interrupt on failure too. Require exactly one delivery per arm. This checks the timer's own expiry signal at handler entry, without an independent clock.
 
 3. **Generation-checked timer wheel (`TimerWheel`, `TimerToken`).**
    * *Owner:* Per-CPU timer queue (`#![no_std]`, zero heap allocations).

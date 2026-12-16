@@ -518,13 +518,44 @@ impl WheelEntry {
     const fn empty() -> Self {
         Self {
             active: false,
-            generation: 1,
+            generation: 0,
             deadline_ns: 0,
             slack_ns: 0,
             payload: 0,
         }
     }
+
+    // Issue a generation only on insertion. After the last one, retire
+    // this slot permanently instead of making an old token valid again.
+    const fn try_arm(&mut self, deadline_ns: u64, slack_ns: u64, payload: u64) -> Option<u32> {
+        if self.active {
+            return None;
+        }
+        let Some(generation) = self.generation.checked_add(1) else {
+            return None;
+        };
+        *self = Self {
+            active: true,
+            generation,
+            deadline_ns,
+            slack_ns,
+            payload,
+        };
+        Some(generation)
+    }
 }
+
+// Exercise the actual slot transition at the boundary without exposing a
+// generation setter or performing billions of arm/cancel cycles.
+#[cfg(test)]
+const _: () = {
+    let mut slot = WheelEntry::empty();
+    slot.generation = u32::MAX - 1;
+    assert!(matches!(slot.try_arm(1, 0, 1), Some(u32::MAX)));
+    slot.active = false;
+    assert!(slot.try_arm(2, 0, 2).is_none());
+    assert!(!slot.active && slot.generation == u32::MAX);
+};
 
 /// `#![no_std]` zero-allocation per-CPU timer wheel with O(1) generation cancellation
 /// and slack coalescing (§8.10).
@@ -558,17 +589,9 @@ impl TimerWheel {
         payload: u64,
     ) -> Result<TimerToken, TimeError> {
         for (slot, entry) in self.entries.iter_mut().enumerate() {
-            if !entry.active {
-                entry.generation = entry.generation.wrapping_add(1).max(1);
-                entry.active = true;
-                entry.deadline_ns = deadline_ns;
-                entry.slack_ns = slack_ns;
-                entry.payload = payload;
+            if let Some(generation) = entry.try_arm(deadline_ns, slack_ns, payload) {
                 self.active_count += 1;
-                return Ok(TimerToken {
-                    slot,
-                    generation: entry.generation,
-                });
+                return Ok(TimerToken { slot, generation });
             }
         }
         Err(TimeError::WheelFull)
@@ -584,12 +607,11 @@ impl TimerWheel {
             return Err(TimeError::StaleTimerToken);
         }
         entry.active = false;
-        entry.generation = entry.generation.wrapping_add(1).max(1);
         self.active_count -= 1;
         Ok(entry.payload)
     }
 
-    /// Earliest hardware deadline to arm (coalesced up to earliest `deadline + slack`, §8.10).
+    /// Earliest requested deadline, before applying any slack (§8.10).
     /// Returns `None` when wheel is empty -> tickless idle CPU!
     pub fn earliest_deadline(&self) -> Option<u64> {
         let mut earliest: Option<u64> = None;
@@ -641,7 +663,6 @@ impl TimerWheel {
         let (slot, deadline) = best_slot?;
         let entry = &mut self.entries[slot];
         entry.active = false;
-        entry.generation = entry.generation.wrapping_add(1).max(1);
         self.active_count -= 1;
         Some((deadline, entry.payload))
     }
@@ -785,21 +806,14 @@ impl IrqController {
     }
 
     pub fn mask(&mut self, line: IrqLine) -> Result<(), TimeError> {
-        if line.vector == BROADCAST_VECTOR {
-            return Err(TimeError::ReservedBroadcastVector);
-        }
-        let slot = self
-            .slots
-            .get_mut(line.vector as usize)
-            .ok_or(TimeError::InvalidVector)?;
-        if !slot.allocated {
-            return Err(TimeError::VectorNotAllocated);
-        }
-        slot.masked = true;
-        Ok(())
+        self.set_masked(line, true)
     }
 
     pub fn unmask(&mut self, line: IrqLine) -> Result<(), TimeError> {
+        self.set_masked(line, false)
+    }
+
+    fn set_masked(&mut self, line: IrqLine, masked: bool) -> Result<(), TimeError> {
         if line.vector == BROADCAST_VECTOR {
             return Err(TimeError::ReservedBroadcastVector);
         }
@@ -810,7 +824,10 @@ impl IrqController {
         if !slot.allocated {
             return Err(TimeError::VectorNotAllocated);
         }
-        slot.masked = false;
+        if line.target_cpu != slot.target_cpu {
+            return Err(TimeError::InvalidCpu);
+        }
+        slot.masked = masked;
         Ok(())
     }
 

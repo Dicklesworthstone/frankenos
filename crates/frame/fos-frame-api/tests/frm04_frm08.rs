@@ -10,7 +10,8 @@ use fos_frame_api::mm::{
 };
 use fos_frame_api::time::{
     BROADCAST_VECTOR, CalibrationSample, ClockSource, CpuTimerCaps, DeadlineTimer, IrqController,
-    IrqCx, MAX_RECORDED_FIRES, MonotonicClock, TimeError, TimeOracle, TimeOracleFault, TimerWheel,
+    IrqCx, IrqLine, MAX_RECORDED_FIRES, MonotonicClock, TimeError, TimeOracle, TimeOracleFault,
+    TimerWheel,
 };
 use fos_frame_api::trap::{
     ARM64_SPSR_EL0T, ARM64_SPSR_FORBIDDEN, AddrWidth, Arm64UserContext, CodeRange,
@@ -1310,6 +1311,18 @@ fn fos_dan_masked_already_due_exact_one_wake_wheel_and_irq_cx() {
     assert_eq!(wheel.cancel(t_b), Err(TimeError::StaleTimerToken));
     assert_eq!(wheel.earliest_deadline(), None);
 
+    // Neither expiry nor cancellation may let an old token revoke a new timer.
+    let replacement = wheel.insert(21_000_000, 0, 104).unwrap();
+    assert_eq!(replacement.slot, t_a.slot);
+    assert_eq!(wheel.cancel(t_a), Err(TimeError::StaleTimerToken));
+    assert_eq!(wheel.cancel(replacement), Ok(104));
+    let current = wheel.insert(22_000_000, 0, 105).unwrap();
+    assert_eq!(current.slot, replacement.slot);
+    assert_eq!(wheel.cancel(replacement), Err(TimeError::StaleTimerToken));
+    assert_eq!(wheel.active_count(), 1);
+    assert_eq!(wheel.pop_next_due(22_000_000), Some((22_000_000, 105)));
+    assert_eq!(wheel.active_count(), 0);
+
     // MSI/MSI-X IrqController + IrqCx: rejects 0xff broadcast, runs allocation-free inside AllocProbe!
     let mut irqs = IrqController::new();
     assert_eq!(
@@ -1317,6 +1330,11 @@ fn fos_dan_masked_already_due_exact_one_wake_wheel_and_irq_cx() {
         Err(TimeError::ReservedBroadcastVector)
     );
     let line = irqs.allocate_vector(48, 0, sample_msi_handler).unwrap();
+    let wrong_cpu = IrqLine {
+        target_cpu: 1,
+        ..line
+    };
+    assert_eq!(irqs.mask(wrong_cpu), Err(TimeError::InvalidCpu));
     assert_eq!(irqs.irq_seq(line.vector), Ok(0));
     assert_eq!(
         irqs.irq_seq(BROADCAST_VECTOR),
@@ -1327,6 +1345,7 @@ fn fos_dan_masked_already_due_exact_one_wake_wheel_and_irq_cx() {
     assert_eq!(irqs.deliver(line.vector), Ok(true));
     assert_eq!(irqs.irq_seq(line.vector), Ok(1));
     assert_eq!(irqs.deferred_slice(), &[0xA030]);
+    assert_eq!(irqs.unmask(wrong_cpu), Err(TimeError::InvalidCpu));
     // Handler masked its own line -> second delivery suppressed until unmasked!
     assert_eq!(irqs.deliver(line.vector), Ok(false));
     assert_eq!(irqs.irq_seq(line.vector), Ok(1));
