@@ -4,12 +4,13 @@
 //! restored. Simulated evidence only.
 
 use fos_frame_pci::{
-    Bar, COMMAND_BUS_MASTER, COMMAND_INTX_DISABLE, COMMAND_IO, COMMAND_MEMORY, Claim, ClaimError,
-    ConfigRead, ConfigSpace, DISK_PAGES, Disk, Ecam, Function, Isolation, Lent, MAX_ECAM,
-    MAX_FUNCTIONS, PageAccess, PciError, Port, Present, QuiesceError, SECTOR, VIRTIO_BLK, Volume,
-    Written, claim, config_bytes, discover_mcfg, enumerate, fnv1a64, isolation, parse_mcfg,
-    quiesce, requester_id, set_command, size_bars, write_claim, write_data, write_quiesce,
-    write_read, write_volume,
+    Arp, Bar, COMMAND_BUS_MASTER, COMMAND_INTX_DISABLE, COMMAND_IO, COMMAND_MEMORY, Claim,
+    ClaimError, ConfigRead, ConfigSpace, DISK_PAGES, Device, Disk, Ecam, Function, Isolation, Lent,
+    LentNic, MAX_ECAM, MAX_FUNCTIONS, NIC_PAGES, Nic, PageAccess, PciError, Port, Present,
+    QuiesceError, SECTOR, VIRTIO_BLK, VIRTIO_NET, Volume, Written, claim, config_bytes,
+    discover_mcfg, enumerate, fnv1a64, isolation, parse_mcfg, quiesce, requester_id, set_command,
+    size_bars, write_arp, write_claim, write_data, write_nic, write_quiesce, write_read,
+    write_volume,
 };
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -2076,6 +2077,145 @@ fn frm10_lent_disk_reaches_only_what_it_checked() {
     );
     assert!(LENT.iter().all(|pa| port.pages[pa] == [0; 4096]));
     assert_eq!(port.pages[&0x4000_2000], [0xAA; 4096]);
+}
+
+const NIC_LENT: [u64; NIC_PAGES] = [
+    0x4000_0000,
+    0x4000_3000,
+    0x4000_1000,
+    0x7000_0000,
+    0x4000_4000,
+    0x4000_6000,
+    0x4000_5000,
+    0x7000_1000,
+];
+
+/// The claimed virt network function: the disk's claim with a network
+/// function's identity.
+fn nic_claim(net: Function) -> Claim {
+    let mut c = lent_claim(net);
+    c.function.device = 0x1000;
+    c.function.class = 0x02_00_00;
+    c
+}
+
+#[test]
+fn frm10_lent_nic_takes_eight_pages_and_ends_with_bus_mastering_off() {
+    assert_eq!(VIRTIO_NET, [(0x1AF4, 0x1000), (0x1AF4, 0x1041)]);
+    let net = at(0, 1, 0);
+    let mut bus = Bus::default();
+    let mut decoded = virt_blk();
+    decoded.regs[1] = 0x2010_0003;
+    bus.funcs.insert(net, decoded);
+    let cell = RefCell::new(bus);
+    let record = seen(&NIC_LENT[4..]);
+    let model = || model(&cell, &record);
+    let claimed = nic_claim(net);
+
+    // All eight pages must be non-zero, aligned and distinct.
+    for (i, pa) in [(7, NIC_LENT[0]), (7, NIC_LENT[7] + 8), (4, 0)] {
+        let mut pages = NIC_LENT;
+        pages[i] = pa;
+        assert!(
+            LentNic::new(claimed, pages, model()).is_none(),
+            "{i}: {pa:#x}"
+        );
+    }
+    assert!(record.borrow().page_log.is_empty());
+    let mut nic = LentNic::new(claimed, NIC_LENT, model()).unwrap();
+    assert_eq!(Device::claim(&nic), &claimed);
+    assert_eq!(Nic::pages(&nic), NIC_LENT);
+    // Every page is zeroed when lent, the last as much as the first.
+    let mut got = [0xEEu8; 16];
+    assert_eq!(nic.page_read(NIC_LENT[7] + 0xFF0, &mut got), Some(()));
+    assert_eq!(got, [0; 16]);
+    assert_eq!(nic.page_write(NIC_LENT[6], &[1]), Some(()));
+    assert_eq!(nic.page_read(0x7000_2000, &mut got[..1]), None);
+
+    // What the borrower learned, only once bus mastering is confirmed off.
+    let before = regs(&cell.borrow());
+    assert_eq!(nic.bus_master(true), Ok(()));
+    assert_eq!(nic.close(), Err("not_resolved"));
+    assert_eq!(regs(&cell.borrow()), before, "closing clears bus mastering");
+    let arp = Arp {
+        mac: [0x52, 0x54, 0, 0xAA, 0xBB, 0xCC],
+        ip: [10, 0, 2, 15],
+        gateway: [10, 0, 2, 2],
+        gateway_mac: [0x52, 0x55, 10, 0, 2, 2],
+    };
+    nic.record_arp(Ok(arp));
+    assert_eq!(nic.close(), Ok(arp));
+    nic.record_arp(Err("net_reply"));
+    assert_eq!(nic.close(), Err("net_reply"));
+    nic.bus_master(true).unwrap();
+    nic.poison();
+    assert_eq!(nic.read(0x80_0000_0010, 4), None);
+    assert_eq!(nic.page_read(NIC_LENT[4], &mut got[..1]), None);
+    assert_eq!(nic.close(), Err("pages_poisoned"));
+    assert_eq!(regs(&cell.borrow()), before);
+
+    // A function whose bus mastering will not clear keeps the loan failed.
+    cell.borrow_mut().funcs.get_mut(&net).unwrap().stuck =
+        (u32::from(COMMAND_BUS_MASTER), u32::from(COMMAND_BUS_MASTER));
+    let mut stuck = LentNic::new(claimed, NIC_LENT, model()).unwrap();
+    stuck.record_arp(Ok(arp));
+    assert_eq!(stuck.close(), Err("bus_master_on"));
+    drop((nic, stuck));
+    let port = record.into_inner();
+    let zeroing: Vec<(u64, String)> = NIC_LENT
+        .iter()
+        .flat_map(|&pa| (0..8).map(move |i| (pa + i * SECTOR as u64, "write".to_string())))
+        .collect();
+    assert_eq!(port.page_log[..64], zeroing[..]);
+    assert_eq!(cell.into_inner().violations, Vec::<String>::new());
+}
+
+#[test]
+fn frm10_nic_and_arp_lines_name_the_function_and_the_gateway() {
+    let c = nic_claim(at(0, 1, 0));
+    let mut out = String::new();
+    write_nic(&mut out, "aarch64", "n-1", Ok(Some(&c))).unwrap();
+    write_nic(&mut out, "x86_64", "n-2", Ok(None)).unwrap();
+    write_nic(&mut out, "x86_64", "n-3", Err("bars_unmapped")).unwrap();
+    let arp = Arp {
+        mac: [0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x0F],
+        ip: [10, 0, 2, 15],
+        gateway: [255, 0, 2, 2],
+        gateway_mac: [0x52, 0x55, 0x0A, 0x00, 0x02, 0x02],
+    };
+    write_arp(&mut out, "aarch64", "a-1", Ok(Some((&c, arp)))).unwrap();
+    write_arp(&mut out, "x86_64", "a-2", Ok(None)).unwrap();
+    write_arp(&mut out, "x86_64", "a-3", Err("net_reply")).unwrap();
+    assert_eq!(
+        out,
+        "FOS_PCI:nic arch=aarch64 attempt=n-1 at=0000:00:01.0 id=1af4:1000 \
+         bar1=0x10000000+0x1000@none bar4=0x8000000000+0x4000@0x7fc0000000 command=0x0003 ok\n\
+         FOS_PCI:nic arch=x86_64 attempt=n-2 at=none ok\n\
+         FOS_PCI:nic arch=x86_64 attempt=n-3 reason=bars_unmapped fail\n\
+         FOS_PCI:arp arch=aarch64 attempt=a-1 at=0000:00:01.0 mac=de:ad:be:ef:00:0f \
+         ip=10.0.2.15 gateway=255.0.2.2 gateway_mac=52:55:0a:00:02:02 ok\n\
+         FOS_PCI:arp arch=x86_64 attempt=a-2 at=none ok\n\
+         FOS_PCI:arp arch=x86_64 attempt=a-3 reason=net_reply fail\n"
+    );
+    // The disk's claim line keeps its own tag.
+    let mut out = String::new();
+    write_claim(&mut out, "x86_64", "c", Ok(None)).unwrap();
+    assert_eq!(out, "FOS_PCI:claim arch=x86_64 attempt=c at=none ok\n");
+    for bad in ["", "a b"] {
+        let mut out = String::new();
+        assert!(write_nic(&mut out, "x86_64", bad, Ok(None)).is_err());
+        assert!(write_arp(&mut out, "x86_64", bad, Ok(None)).is_err());
+        assert!(out.is_empty());
+    }
+    let widest = Arp {
+        mac: [0xFF; 6],
+        ip: [255; 4],
+        gateway: [255; 4],
+        gateway_mac: [0xFF; 6],
+    };
+    let mut out = String::new();
+    write_arp(&mut out, "aarch64", &"y".repeat(64), Ok(Some((&c, widest)))).unwrap();
+    assert!(out.len() <= 384, "{}", out.len());
 }
 
 #[test]

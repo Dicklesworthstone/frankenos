@@ -938,8 +938,8 @@ mod uefi_entry {
                     disable_hw_rng: boot_cfg.disable_hw_rng,
                 },
                 super::heap_range(),
-                &mut |p, r, m, u, images, disk| {
-                    super::enter_nucleus(p, r, m, u, images, seal.as_ref(), disk)
+                &mut |p, r, m, u, images, disk, nic| {
+                    super::enter_nucleus(p, r, m, u, images, seal.as_ref(), disk, nic)
                 },
             )
         }
@@ -962,8 +962,8 @@ mod uefi_entry {
                     disable_hw_rng: boot_cfg.disable_hw_rng,
                 },
                 super::heap_range(),
-                &mut |p, r, m, u, images, disk| {
-                    super::enter_nucleus(p, r, m, u, images, seal.as_ref(), disk)
+                &mut |p, r, m, u, images, disk, nic| {
+                    super::enter_nucleus(p, r, m, u, images, seal.as_ref(), disk, nic)
                 },
             )
         }
@@ -1089,6 +1089,7 @@ fn heap_range() -> (u64, u64) {
 }
 
 #[cfg(target_os = "uefi")]
+#[allow(clippy::too_many_arguments)]
 fn enter_nucleus(
     frames: &fos_frame_mm::BootFrames,
     resume: &mut dyn FnMut(usize) -> Result<u64, &'static str>,
@@ -1097,8 +1098,9 @@ fn enter_nucleus(
     images: &fos_frame_mm::BootPages,
     seal: Option<&fos_boot::boot_info::BootSeal>,
     disk: Option<&mut dyn fos_frame_pci::Disk>,
+    nic: Option<&mut dyn fos_frame_pci::Nic>,
 ) -> Result<(), &'static str> {
-    use fos_boot::nucleus::{DISK_POLLS, HEAP_PAGES, HEAP_SIZE, HeapBudget};
+    use fos_boot::nucleus::{DISK_POLLS, HEAP_PAGES, HEAP_SIZE, HeapBudget, NET_POLLS};
     let (result, slab, remaining) = frames.with_heap(|base, pages| {
         let base = usize::try_from(base).map_err(|_| "reason=heap_range")?;
         let scrub = || {
@@ -1134,6 +1136,11 @@ fn enter_nucleus(
         // bootfs from the disk's ESP and checks it against the loader's seal.
         if let Some(disk) = disk {
             let _ = fos_boot::nucleus::read_boot_disk(disk, DISK_POLLS, seal.map(|s| (s, images)));
+        }
+        // Then the gateway, by one ARP exchange on the claimed network
+        // function; Frame prints the answer once this call returns.
+        if let Some(nic) = nic {
+            let _ = fos_boot::nucleus::resolve_boot_gateway(nic, NET_POLLS);
         }
         let program = fos_boot::nucleus::UserProgram {
             enter: user,

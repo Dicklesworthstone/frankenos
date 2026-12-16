@@ -24,11 +24,13 @@
 //! [`write_inventory`], [`write_quiesce`] and [`write_claim`] format the
 //! `FOS_PCI:` lines both ISAs print before Nucleus runs.
 //!
-//! [`Lent`] lends the claimed disk to the boot path as a [`Disk`]: register
-//! access only inside the claim's mapped memory BARs, byte access only
-//! inside four pages Frame sets aside, bus mastering only while the boot
-//! path reads. [`write_read`] formats what it read, [`write_volume`] what it
-//! read through `blockd`, and [`write_data`] what it wrote through `blockd`.
+//! [`Lent`] lends the claimed disk to the boot path as a [`Disk`], and
+//! [`LentNic`] the claimed network function as a [`Nic`]: register access
+//! only inside the claim's mapped memory BARs, byte access only inside pages
+//! Frame sets aside, bus mastering only while the boot path uses the device.
+//! [`write_read`] formats what it read, [`write_volume`] what it read through
+//! `blockd`, [`write_data`] what it wrote through `blockd`, and [`write_arp`]
+//! what it learned on the network.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -438,6 +440,10 @@ pub fn quiesce(
 /// transitional and modern.
 pub const VIRTIO_BLK: [(u16, u16); 2] = [(0x1AF4, 0x1001), (0x1AF4, 0x1042)];
 
+/// The functions [`claim`] takes for the first native network exchange:
+/// virtio-net, transitional and modern.
+pub const VIRTIO_NET: [(u16, u16); 2] = [(0x1AF4, 0x1000), (0x1AF4, 0x1041)];
+
 /// A function [`claim`] took: where it is, its sized BARs, the address the
 /// CPU reaches each memory BAR at if it does, and its command register.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -650,10 +656,31 @@ pub fn write_claim(
     attempt: &str,
     result: Result<Option<&Claim>, &str>,
 ) -> fmt::Result {
+    write_claimed(out, "claim", arch, attempt, result)
+}
+
+/// `FOS_PCI:nic`: the network function [`claim`] took for the boot path's
+/// first exchange, in the form of [`write_claim`].
+pub fn write_nic(
+    out: &mut impl fmt::Write,
+    arch: &str,
+    attempt: &str,
+    result: Result<Option<&Claim>, &str>,
+) -> fmt::Result {
+    write_claimed(out, "nic", arch, attempt, result)
+}
+
+fn write_claimed(
+    out: &mut impl fmt::Write,
+    tag: &str,
+    arch: &str,
+    attempt: &str,
+    result: Result<Option<&Claim>, &str>,
+) -> fmt::Result {
     if !valid_attempt(attempt) {
         return Err(fmt::Error);
     }
-    write!(out, "FOS_PCI:claim arch={arch} attempt={attempt} ")?;
+    write!(out, "FOS_PCI:{tag} arch={arch} attempt={attempt} ")?;
     let c = match result {
         Ok(Some(c)) => c,
         Ok(None) => return writeln!(out, "at=none ok"),
@@ -679,8 +706,11 @@ pub fn write_claim(
 
 /// Bytes in one sector of the disk a [`Lent`] lends.
 pub const SECTOR: usize = 512;
-/// Pages a [`Lent`] lends the device.
+/// Pages a [`Lent`] lends the disk: three rings and one buffer.
 pub const DISK_PAGES: usize = 4;
+/// Pages a [`LentNic`] lends the network function: three rings and one
+/// buffer for each of its two queues.
+pub const NIC_PAGES: usize = 8;
 const PAGE: u64 = 4096;
 
 /// FNV-1a, 64 bits: the digest the `FOS_PCI:read` line gives of a sector.
@@ -713,16 +743,12 @@ pub trait Port {
     fn page(&mut self, va: u64, access: PageAccess<'_>);
 }
 
-/// The disk Frame claimed, lent to the boot path for its first read. Every
-/// access is checked: registers inside a mapped memory BAR of the claimed
-/// function, bytes inside one of [`Disk::pages`]. A refused access touches
-/// nothing and returns `None`. After [`Disk::poison`] only clearing bus
-/// mastering is allowed.
-pub trait Disk {
+/// A function Frame claimed, lent to the boot path. Every access is checked:
+/// registers inside a mapped memory BAR of the claimed function, bytes inside
+/// one of the loan's pages. A refused access touches nothing and returns
+/// `None`. After [`Device::poison`] only clearing bus mastering is allowed.
+pub trait Device {
     fn claim(&self) -> &Claim;
-    /// Page-aligned, distinct and zeroed when lent; addresses are the same
-    /// for the CPU and the device.
-    fn pages(&self) -> [u64; DISK_PAGES];
     fn read(&mut self, pa: u64, len: u8) -> Option<u32>;
     fn write(&mut self, pa: u64, len: u8, value: u32) -> Option<()>;
     fn page_read(&mut self, pa: u64, out: &mut [u8]) -> Option<()>;
@@ -733,6 +759,14 @@ pub trait Disk {
     fn bus_master(&mut self, on: bool) -> Result<(), PciError>;
     /// The device may still reach the pages: refuse every later access.
     fn poison(&mut self);
+}
+
+/// The disk Frame claimed, lent to the boot path for its first reads and
+/// its first write.
+pub trait Disk: Device {
+    /// Page-aligned, distinct and zeroed when lent; addresses are the same
+    /// for the CPU and the device.
+    fn pages(&self) -> [u64; DISK_PAGES];
     /// What the boot path read: the disk's capacity in sectors and sector 0,
     /// or why not.
     fn record(&mut self, read: Result<(u64, &[u8; SECTOR]), &'static str>);
@@ -744,6 +778,32 @@ pub trait Disk {
     /// block and length and the record it wrote there, `None` without a
     /// data partition, or why not.
     fn record_data(&mut self, data: DataWrite<'_>);
+}
+
+/// The network function Frame claimed, lent to the boot path to resolve its
+/// gateway.
+pub trait Nic: Device {
+    /// Page-aligned, distinct and zeroed when lent; addresses are the same
+    /// for the CPU and the device. The receive queue's rings and buffer come
+    /// first, then the transmit queue's.
+    fn pages(&self) -> [u64; NIC_PAGES];
+    /// What the boot path learned: its own addresses and the gateway's, or
+    /// why not.
+    fn record_arp(&mut self, arp: Result<Arp, &'static str>);
+}
+
+/// What the boot path learned on the network, as the network loan's `close`
+/// returns it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Arp {
+    /// The function's own MAC address, from its configuration.
+    pub mac: [u8; 6],
+    /// The IPv4 address the boot path asked from.
+    pub ip: [u8; 4],
+    /// The IPv4 address it asked for.
+    pub gateway: [u8; 4],
+    /// The MAC address that answered for the gateway.
+    pub gateway_mac: [u8; 6],
 }
 
 /// What the boot path hands [`Disk::record_data`].
@@ -782,15 +842,34 @@ pub struct Volume {
 }
 
 /// A claim lent through a [`Port`] with [`DISK_PAGES`] pages.
-pub struct Lent<P> {
+/// A claimed function lent to the boot path with `N` pages, keeping what the
+/// boot path records in `R`.
+pub struct Loan<P, R, const N: usize> {
     claim: Claim,
-    pages: [u64; DISK_PAGES],
+    pages: [u64; N],
     port: P,
     poisoned: bool,
     stopped: bool,
+    records: R,
+}
+
+/// The disk's loan.
+pub type Lent<P> = Loan<P, DiskRecords, DISK_PAGES>;
+/// The network function's loan.
+pub type LentNic<P> = Loan<P, NicRecords, NIC_PAGES>;
+
+/// What the boot path recorded of the disk.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DiskRecords {
     read: Option<Result<(u64, u64), &'static str>>,
     volume: Option<Result<Volume, &'static str>>,
     data: Option<Result<Option<Written>, &'static str>>,
+}
+
+/// What the boot path recorded of the network function.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NicRecords {
+    arp: Option<Result<Arp, &'static str>>,
 }
 
 /// Configuration access to the claimed function's window through a port.
@@ -815,11 +894,11 @@ impl<P: Port> ConfigSpace for Config<'_, P> {
     }
 }
 
-impl<P: Port> Lent<P> {
+impl<P: Port, R: Default, const N: usize> Loan<P, R, N> {
     /// Lend `claim` with `pages`, which must be non-zero, page-aligned and
     /// distinct; each is zeroed. Bus mastering stays off until the borrower
     /// switches it on.
-    pub fn new(claim: Claim, pages: [u64; DISK_PAGES], mut port: P) -> Option<Self> {
+    pub fn new(claim: Claim, pages: [u64; N], mut port: P) -> Option<Self> {
         for (i, &pa) in pages.iter().enumerate() {
             if pa == 0
                 || !pa.is_multiple_of(PAGE)
@@ -840,43 +919,59 @@ impl<P: Port> Lent<P> {
             port,
             poisoned: false,
             stopped: false,
-            read: None,
-            volume: None,
-            data: None,
+            records: R::default(),
         })
     }
+}
 
+impl<P: Port> Lent<P> {
     /// End the loan: bus mastering off, confirmed by readback, then what the
     /// borrower recorded as `(capacity, FNV-1a of sector 0)`.
     pub fn close(&mut self) -> Result<(u64, u64), &'static str> {
+        self.stop()?;
+        self.records.read.unwrap_or(Err("not_read"))
+    }
+
+    /// After `close`: what the borrower recorded of its volume.
+    pub fn volume(&self) -> Result<Volume, &'static str> {
+        self.ended()?;
+        self.records.volume.unwrap_or(Err("not_read"))
+    }
+
+    /// After `close`: what the borrower recorded of its write.
+    pub fn data(&self) -> Result<Option<Written>, &'static str> {
+        self.ended()?;
+        self.records.data.unwrap_or(Err("not_written"))
+    }
+}
+
+impl<P: Port> LentNic<P> {
+    /// End the loan: bus mastering off, confirmed by readback, then what the
+    /// borrower learned.
+    pub fn close(&mut self) -> Result<Arp, &'static str> {
+        self.stop()?;
+        self.records.arp.unwrap_or(Err("not_resolved"))
+    }
+}
+
+impl<P: Port, R, const N: usize> Loan<P, R, N> {
+    /// Bus mastering off, confirmed by readback; after that the records may
+    /// be read, unless the pages were poisoned.
+    fn stop(&mut self) -> Result<(), &'static str> {
         self.bus_master(false).map_err(|_| "bus_master_on")?;
         self.stopped = true;
-        if self.poisoned {
-            return Err("pages_poisoned");
-        }
-        self.read.unwrap_or(Err("not_read"))
+        self.ended()
     }
 
-    /// After [`Lent::close`]: what the borrower recorded of its volume.
-    pub fn volume(&self) -> Result<Volume, &'static str> {
+    /// Whether the loan ended with its pages intact.
+    fn ended(&self) -> Result<(), &'static str> {
         if !self.stopped {
             return Err("bus_master_on");
         }
         if self.poisoned {
             return Err("pages_poisoned");
         }
-        self.volume.unwrap_or(Err("not_read"))
-    }
-
-    /// After [`Lent::close`]: what the borrower recorded of its write.
-    pub fn data(&self) -> Result<Option<Written>, &'static str> {
-        if !self.stopped {
-            return Err("bus_master_on");
-        }
-        if self.poisoned {
-            return Err("pages_poisoned");
-        }
-        self.data.unwrap_or(Err("not_written"))
+        Ok(())
     }
 
     /// `len` bytes at `pa` inside one lent page, unless poisoned.
@@ -900,13 +995,9 @@ impl<P: Port> Lent<P> {
     }
 }
 
-impl<P: Port> Disk for Lent<P> {
+impl<P: Port, R, const N: usize> Device for Loan<P, R, N> {
     fn claim(&self) -> &Claim {
         &self.claim
-    }
-
-    fn pages(&self) -> [u64; DISK_PAGES] {
-        self.pages
     }
 
     fn read(&mut self, pa: u64, len: u8) -> Option<u32> {
@@ -962,13 +1053,19 @@ impl<P: Port> Disk for Lent<P> {
     fn poison(&mut self) {
         self.poisoned = true;
     }
+}
+
+impl<P: Port> Disk for Lent<P> {
+    fn pages(&self) -> [u64; DISK_PAGES] {
+        self.pages
+    }
 
     fn record(&mut self, read: Result<(u64, &[u8; SECTOR]), &'static str>) {
-        self.read = Some(read.map(|(capacity, sector)| (capacity, fnv1a64(sector))));
+        self.records.read = Some(read.map(|(capacity, sector)| (capacity, fnv1a64(sector))));
     }
 
     fn record_volume(&mut self, volume: VolumeRead<'_>) {
-        self.volume = Some(volume.map(|(first, blocks, block, bootfs)| Volume {
+        self.records.volume = Some(volume.map(|(first, blocks, block, bootfs)| Volume {
             first,
             blocks,
             digest: fnv1a64(block),
@@ -977,13 +1074,23 @@ impl<P: Port> Disk for Lent<P> {
     }
 
     fn record_data(&mut self, data: DataWrite<'_>) {
-        self.data = Some(data.map(|d| {
+        self.records.data = Some(data.map(|d| {
             d.map(|(first, blocks, record)| Written {
                 first,
                 blocks,
                 digest: fnv1a64(record),
             })
         }));
+    }
+}
+
+impl<P: Port> Nic for LentNic<P> {
+    fn pages(&self) -> [u64; NIC_PAGES] {
+        self.pages
+    }
+
+    fn record_arp(&mut self, arp: Result<Arp, &'static str>) {
+        self.records.arp = Some(arp);
     }
 }
 
@@ -1078,6 +1185,60 @@ pub fn write_data(
             w.first, w.blocks, w.digest,
         ),
         None => writeln!(out, "data=none ok"),
+    }
+}
+
+/// After the boot path's exchange: the claimed network function, its MAC
+/// address and the IPv4 address it asked from, then the gateway and the MAC
+/// address that answered for it, as the network loan's `close` returns them;
+/// or `at=none` when nothing was claimed; or why not.
+pub fn write_arp(
+    out: &mut impl fmt::Write,
+    arch: &str,
+    attempt: &str,
+    arp: Result<Option<(&Claim, Arp)>, &str>,
+) -> fmt::Result {
+    if !valid_attempt(attempt) {
+        return Err(fmt::Error);
+    }
+    write!(out, "FOS_PCI:arp arch={arch} attempt={attempt} ")?;
+    let (c, a) = match arp {
+        Ok(Some(arp)) => arp,
+        Ok(None) => return writeln!(out, "at=none ok"),
+        Err(reason) => return writeln!(out, "reason={reason} fail"),
+    };
+    let f = c.function.at;
+    writeln!(
+        out,
+        "at={:04x}:{:02x}:{:02x}.{} mac={} ip={} gateway={} gateway_mac={} ok",
+        c.ecam.segment,
+        f.bus,
+        f.device,
+        f.function,
+        Mac(a.mac),
+        Ipv4(a.ip),
+        Ipv4(a.gateway),
+        Mac(a.gateway_mac),
+    )
+}
+
+/// A MAC address as six lowercase hex pairs joined by colons.
+struct Mac([u8; 6]);
+
+impl fmt::Display for Mac {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let [a, b, c, d, e, g] = self.0;
+        write!(f, "{a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{g:02x}")
+    }
+}
+
+/// An IPv4 address in dotted decimal.
+struct Ipv4([u8; 4]);
+
+impl fmt::Display for Ipv4 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let [a, b, c, d] = self.0;
+        write!(f, "{a}.{b}.{c}.{d}")
     }
 }
 

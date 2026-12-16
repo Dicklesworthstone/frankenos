@@ -16,7 +16,7 @@ use fos_frame_api::trap::{
 };
 pub use fos_frame_api::trap::{UserEntry, UserStep, UserStop};
 pub use fos_frame_mm::{BootPages, HEAP_BYTES as HEAP_SIZE, HEAP_PAGES};
-use fos_frame_pci::{Disk, SECTOR};
+use fos_frame_pci::{Arp, Device, Disk, Nic, SECTOR};
 use fos_frame_sync::{AllocBudget, NoopYield};
 use fos_nucleus_object::{
     HandleValue, ObjectError, RegionId, RegionPhase, Rights, TableId, TransferSpec,
@@ -31,8 +31,14 @@ use fos_nucleus_region::gateway::{
     NATIVE_CALL_TABLE, Personality, ProcessSpace, TrapDisposition, TrapRequest, decode_handle,
     encode_handle,
 };
+use fos_nucleus_region::net_proto::{
+    ArpPacket, ETHERTYPE_ARP, EthHeader, NeighborTable, NetError, decode_arp, decode_eth,
+    encode_arp, encode_eth,
+};
 use fos_nucleus_region::virtio_pci;
-use fos_nucleus_region::virtio_ring_io::{self, ProbeError, ProbeFrames, VirtioBlkBackend};
+use fos_nucleus_region::virtio_ring_io::{
+    self, MAX_FRAME, NetFrames, ProbeError, ProbeFrames, VirtioBlkBackend,
+};
 use fos_nucleus_region::{
     Budget, CancelKind, ROOT_REGION, RegionClosedEvent, RegionError, RegionOp, RegionOutcome,
     RegionReply, RegionRuntime,
@@ -49,14 +55,21 @@ const _: () = assert!(HEAP_PAGES == u64::BITS as usize);
 /// disk is abandoned.
 pub const DISK_POLLS: u32 = 50_000_000;
 
-/// The lent disk as Nucleus's register and ring-memory interfaces. A refused
-/// access reads as all ones or zeros and is remembered.
-struct Borrowed<'d> {
-    disk: core::cell::RefCell<&'d mut dyn Disk>,
+/// A lent function as Nucleus's register and ring-memory interfaces. A
+/// refused access reads as all ones or zeros and is remembered.
+struct Borrowed<'d, D: ?Sized> {
+    device: core::cell::RefCell<&'d mut D>,
     refused: core::cell::Cell<bool>,
 }
 
-impl Borrowed<'_> {
+impl<'d, D: Device + ?Sized> Borrowed<'d, D> {
+    fn new(device: &'d mut D) -> Self {
+        Self {
+            device: core::cell::RefCell::new(device),
+            refused: core::cell::Cell::new(false),
+        }
+    }
+
     fn check<T>(&self, got: Option<T>, refused: T) -> T {
         got.unwrap_or_else(|| {
             self.refused.set(true);
@@ -65,38 +78,59 @@ impl Borrowed<'_> {
     }
 }
 
-impl virtio_pci::Regs for &Borrowed<'_> {
+impl<D: Device + ?Sized> virtio_pci::Regs for &Borrowed<'_, D> {
     fn read(&mut self, pa: u64, width: virtio_pci::Width) -> u32 {
-        let got = self.disk.borrow_mut().read(pa, width as u8);
+        let got = self.device.borrow_mut().read(pa, width as u8);
         self.check(got, u32::MAX)
     }
 
     fn write(&mut self, pa: u64, width: virtio_pci::Width, value: u32) {
-        let got = self.disk.borrow_mut().write(pa, width as u8, value);
+        let got = self.device.borrow_mut().write(pa, width as u8, value);
         self.check(got, ());
     }
 }
 
-impl virtio_ring_io::RingMemory for &Borrowed<'_> {
+impl<D: Device + ?Sized> virtio_ring_io::RingMemory for &Borrowed<'_, D> {
     fn write(&mut self, pa: u64, bytes: &[u8]) {
-        let got = self.disk.borrow_mut().page_write(pa, bytes);
+        let got = self.device.borrow_mut().page_write(pa, bytes);
         self.check(got, ());
     }
 
     fn read(&mut self, pa: u64, out: &mut [u8]) {
-        let got = self.disk.borrow_mut().page_read(pa, out);
+        let got = self.device.borrow_mut().page_read(pa, out);
         self.check(got, ());
     }
 
     fn store_u16_release(&mut self, pa: u64, value: u16) {
-        let got = self.disk.borrow_mut().store_u16_release(pa, value);
+        let got = self.device.borrow_mut().store_u16_release(pa, value);
         self.check(got, ());
     }
 
     fn load_u16_acquire(&mut self, pa: u64) -> u16 {
-        let got = self.disk.borrow_mut().load_u16_acquire(pa);
+        let got = self.device.borrow_mut().load_u16_acquire(pa);
         self.check(got, 0)
     }
+}
+
+/// The claimed function's virtio layout from its configuration bytes and
+/// BARs, and whether every window it names is mapped.
+fn claimed_layout(claim: &fos_frame_pci::Claim) -> Option<(virtio_pci::Layout, bool)> {
+    let bars = claim.bars.map(|bar| {
+        bar.map(|b| virtio_pci::Bar {
+            base: b.base,
+            len: b.len,
+            memory: b.memory,
+        })
+    });
+    let layout = virtio_pci::parse(&claim.config, &bars).ok()?;
+    let windows = [
+        Some(layout.common),
+        Some(layout.notify),
+        Some(layout.isr),
+        layout.device,
+    ];
+    let reached = windows.iter().flatten().all(|w| claim.reaches(w.pa, w.len));
+    Some((layout, reached))
 }
 
 /// Why the probe read refused or failed, as the `FOS_PCI:read` line says.
@@ -108,12 +142,12 @@ const fn probe_reason(e: ProbeError) -> &'static str {
         ProbeError::BlockStatus(_) => "probe_status",
         ProbeError::Beyond { .. } => "probe_beyond",
         ProbeError::FramesPoisoned => "probe_poisoned",
+        ProbeError::BadFrame => "probe_bad_frame",
         ProbeError::WrongDevice(_)
         | ProbeError::Request(_)
         | ProbeError::Unaligned(_)
         | ProbeError::SharedFrame(_)
-        | ProbeError::ReadOnly
-        | ProbeError::BadFrame => "probe_refused",
+        | ProbeError::ReadOnly => "probe_refused",
     }
 }
 
@@ -443,6 +477,162 @@ pub fn read_boot_disk(
     read
 }
 
+/// QEMU's user-mode network: the address it leases first, and its gateway.
+/// The boot path has no DHCP client yet, so it asks from the first for the
+/// second.
+pub const LAB_IP: [u8; 4] = [10, 0, 2, 15];
+/// See [`LAB_IP`].
+pub const LAB_GATEWAY: [u8; 4] = [10, 0, 2, 2];
+/// Polls of each used ring before the gateway's answer is abandoned.
+pub const NET_POLLS: u32 = 50_000_000;
+/// The shortest Ethernet frame without its FCS: a request is padded to it.
+pub const ETH_MIN: usize = 60;
+
+/// Resolve the gateway on the network function Frame lent, through Nucleus's
+/// virtio-net exchange and NET.01, and record the answer on the loan: the
+/// function's MAC address from its configuration, then one ARP request from
+/// [`LAB_IP`] for [`LAB_GATEWAY`] ([`arp_request`]) and the first frame
+/// back, which must answer it ([`gateway_reply`]). The layout comes from the
+/// claimed function's configuration bytes and BARs, and every window it
+/// names must be reachable before anything is touched. Bus mastering is on
+/// only for the exchange and confirmed off after it. A reset the device did
+/// not confirm, or bus mastering left on, poisons the loan. Needs the
+/// Nucleus heap.
+pub fn resolve_boot_gateway(nic: &mut dyn Nic, polls: u32) -> Result<Arp, &'static str> {
+    let arp = resolve_gateway(nic, polls);
+    nic.record_arp(arp);
+    arp
+}
+
+fn resolve_gateway(nic: &mut dyn Nic, polls: u32) -> Result<Arp, &'static str> {
+    let Some((layout, reached)) = claimed_layout(nic.claim()) else {
+        return Err("net_layout");
+    };
+    if !reached {
+        return Err("net_unmapped");
+    }
+    let [
+        desc,
+        avail,
+        used,
+        buffer,
+        tx_desc,
+        tx_avail,
+        tx_used,
+        tx_buffer,
+    ] = nic.pages();
+    let frames = NetFrames {
+        receive: ProbeFrames {
+            desc,
+            avail,
+            used,
+            buffer,
+        },
+        transmit: ProbeFrames {
+            desc: tx_desc,
+            avail: tx_avail,
+            used: tx_used,
+            buffer: tx_buffer,
+        },
+    };
+    let port = Borrowed::new(&mut *nic);
+    let (mut regs, mut mem) = (&port, &port);
+    // The address needs no queue and no DMA: bus mastering stays off.
+    let started = match virtio_ring_io::net_mac(&layout, &mut regs) {
+        Ok(_) if port.refused.get() => Err("net_refused"),
+        Ok(Some(mac)) => port
+            .device
+            .borrow_mut()
+            .bus_master(true)
+            .map(|()| mac)
+            .map_err(|_| "net_bus_master"),
+        Ok(None) => Err("net_no_mac"),
+        Err(e) => Err(probe_reason(e)),
+    };
+    let mut poisoned = false;
+    let arp = started.and_then(|mac| {
+        let request = arp_request(mac);
+        let mut out = [0; MAX_FRAME];
+        let len = virtio_ring_io::exchange_frame(
+            &layout, &mut regs, &mut mem, frames, &request, &mut out, polls,
+        )
+        .map_err(|e| {
+            poisoned = e == ProbeError::FramesPoisoned;
+            probe_reason(e)
+        })?;
+        let reply = out.get(..len).ok_or("net_reply")?;
+        gateway_reply(mac, reply).map(|gateway_mac| Arp {
+            mac,
+            ip: LAB_IP,
+            gateway: LAB_GATEWAY,
+            gateway_mac,
+        })
+    });
+    let refused = port.refused.get();
+    let stopped = nic.bus_master(false);
+    if poisoned || stopped.is_err() {
+        nic.poison();
+    }
+    if stopped.is_err() {
+        return Err("net_bus_master");
+    }
+    if refused {
+        return Err("net_refused");
+    }
+    arp
+}
+
+/// NET.01's ARP request from `mac` at [`LAB_IP`] for [`LAB_GATEWAY`],
+/// broadcast, padded to [`ETH_MIN`].
+pub fn arp_request(mac: [u8; 6]) -> [u8; ETH_MIN] {
+    let request = ArpPacket {
+        oper: 1,
+        sha: mac,
+        spa: LAB_IP,
+        tha: [0; 6],
+        tpa: LAB_GATEWAY,
+    };
+    let ether = EthHeader {
+        dst: [0xFF; 6],
+        src: mac,
+        ethertype: ETHERTYPE_ARP,
+    };
+    let mut arp = [0; 28];
+    let mut frame = [0; ETH_MIN];
+    // 28 bytes of ARP and a 14-byte header fit; neither encoder fails then.
+    if let Ok(n) = encode_arp(request, &mut arp) {
+        let _ = arp.get(..n).map(|arp| encode_eth(ether, arp, &mut frame));
+    }
+    frame
+}
+
+/// The gateway's MAC address from the frame that came back: an ARP reply
+/// addressed to `mac` at [`LAB_IP`], from [`LAB_GATEWAY`], that NET.01's
+/// neighbor table accepts as the answer to its one outstanding query.
+/// Anything else is `net_reply`.
+pub fn gateway_reply(mac: [u8; 6], frame: &[u8]) -> Result<[u8; 6], &'static str> {
+    let (ether, payload) = decode_eth(frame).map_err(|_| "net_reply")?;
+    let reply = decode_arp(payload).map_err(|_| "net_reply")?;
+    if ether.dst != mac
+        || ether.ethertype != ETHERTYPE_ARP
+        || reply.tha != mac
+        || reply.tpa != LAB_IP
+    {
+        return Err("net_reply");
+    }
+    // NET.01 takes only a reply, and only from the address it asked for.
+    let budget = &mut AllocBudget::unlimited();
+    let mut neighbors = NeighborTable::new();
+    neighbors
+        .queue_for_ip(LAB_GATEWAY, 0, budget)
+        .map_err(|_| "net_heap")?;
+    match neighbors.process_arp_frame(payload, 0, budget) {
+        Ok(_) => neighbors.lookup(LAB_GATEWAY).ok_or("net_reply"),
+        Err(NetError::OutOfMemory) => Err("net_heap"),
+        Err(_) => Err("net_reply"),
+    }
+}
+
 /// What one disk loan gives the boot path: sector 0, the boot volume, and
 /// the data partition written (first block, blocks, the record) if any.
 struct Session {
@@ -467,24 +657,10 @@ fn read_disk(
     bootfs: Option<(&crate::boot_info::BootSeal, &fos_frame_mm::BootPages)>,
 ) -> Session {
     let both = Session::refused;
-    let claim = *disk.claim();
-    let bars = claim.bars.map(|bar| {
-        bar.map(|b| virtio_pci::Bar {
-            base: b.base,
-            len: b.len,
-            memory: b.memory,
-        })
-    });
-    let Ok(layout) = virtio_pci::parse(&claim.config, &bars) else {
+    let Some((layout, reached)) = claimed_layout(disk.claim()) else {
         return both("disk_layout");
     };
-    let windows = [
-        Some(layout.common),
-        Some(layout.notify),
-        Some(layout.isr),
-        layout.device,
-    ];
-    if !windows.iter().flatten().all(|w| claim.reaches(w.pa, w.len)) {
+    if !reached {
         return both("disk_unmapped");
     }
     let [desc, avail, used, buffer] = disk.pages();
@@ -497,10 +673,7 @@ fn read_disk(
     if disk.bus_master(true).is_err() {
         return both("disk_bus_master");
     }
-    let port = Borrowed {
-        disk: core::cell::RefCell::new(&mut *disk),
-        refused: core::cell::Cell::new(false),
-    };
+    let port = Borrowed::new(&mut *disk);
     let mut sector = [0; SECTOR];
     let (mut regs, mut mem) = (&port, &port);
     let read =
@@ -1557,7 +1730,7 @@ mod tests {
                 "probe_refused",
                 "probe_refused",
                 "probe_refused",
-                "probe_refused",
+                "probe_bad_frame",
             ]
         );
     }

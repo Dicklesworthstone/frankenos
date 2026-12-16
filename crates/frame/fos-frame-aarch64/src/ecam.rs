@@ -97,19 +97,21 @@ pub fn quiesce(
     fos_frame_pci::quiesce(windows, read, write).map_err(ScanError::Quiesce)
 }
 
-/// Claim the first virtio-blk function under the checks [`scan`] makes,
+/// Claim the first function `ids` names under the checks [`scan`] makes,
 /// only once `quiet`, the [`quiesce`] result, shows bus mastering off
 /// everywhere; otherwise nothing is touched. Each memory BAR is reached as writable device memory: at its own address
 /// when the root maps it there or [`EarlyArmTables::map_device`] can add it,
 /// otherwise through [`EarlyArmTables::map_remap`] for one past the 39-bit
 /// identity map. The caller makes the new entries visible to the table
 /// walker before anything reaches a BAR.
+#[allow(clippy::too_many_arguments)]
 pub fn claim(
     quiet: Result<usize, ScanError>,
     windows: &[Option<Ecam>],
     tables: &mut EarlyArmTables,
     root: u64,
     mair: u64,
+    ids: &[(u16, u16)],
     read: impl FnMut(u64) -> u32,
     write: impl FnMut(u64, u32),
 ) -> Result<Option<Claim>, ScanError> {
@@ -125,8 +127,7 @@ pub fn claim(
         let va = tables.map_remap(root, base, len).ok()?;
         (tables.remapped(root, base, len) == Some(va)).then_some(va)
     };
-    fos_frame_pci::claim(windows, &fos_frame_pci::VIRTIO_BLK, read, write, map)
-        .map_err(ScanError::Claim)
+    fos_frame_pci::claim(windows, ids, read, write, map).map_err(ScanError::Claim)
 }
 
 /// `FOS_PCI:function arch=aarch64 attempt=<id> at=<seg:bus:dev.fn>
@@ -216,5 +217,32 @@ pub fn data_line(
 ) -> Result<MarkerBuf, fmt::Error> {
     let mut out = MarkerBuf::new();
     fos_frame_pci::write_data(&mut out, "aarch64", attempt, data)?;
+    Ok(out)
+}
+
+/// The `FOS_PCI:nic` line after the claim line: the network function
+/// claimed for the boot path's first exchange and where its BARs are, or why
+/// none was.
+pub fn nic_line(
+    attempt: &str,
+    result: Result<Option<&Claim>, ScanError>,
+) -> Result<MarkerBuf, fmt::Error> {
+    let mut out = MarkerBuf::new();
+    fos_frame_pci::write_nic(
+        &mut out,
+        "aarch64",
+        attempt,
+        result.map_err(ScanError::reason),
+    )?;
+    Ok(out)
+}
+
+/// The `FOS_PCI:arp` line after the boot path resolved its gateway.
+pub fn arp_line(
+    attempt: &str,
+    arp: Result<Option<(&Claim, fos_frame_pci::Arp)>, &str>,
+) -> Result<MarkerBuf, fmt::Error> {
+    let mut out = MarkerBuf::new();
+    fos_frame_pci::write_arp(&mut out, "aarch64", attempt, arp)?;
     Ok(out)
 }

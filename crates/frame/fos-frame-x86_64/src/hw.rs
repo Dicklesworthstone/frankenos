@@ -1311,15 +1311,16 @@ pub fn early_bringup(cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEntry<'
     emit_marker("timer", cfg.attempt, timer_details.as_str(), true);
 
     // FRM.10: list the PCI functions on `FOS_PCI:` lines, stop their DMA and
-    // claim the virtio-blk disk before Nucleus runs.
-    let claimed = scan_pci(&cfg);
+    // claim the virtio-blk disk and the virtio-net function before Nucleus
+    // runs.
+    let (claimed, nic) = scan_pci(&cfg);
 
     // Exercise the live pool with the new root active and IRQs masked.
     let mut ready = MarkerBuf::new();
     let result = cfg
         .frames
         .check_bootstrap(&mut ready)
-        .and_then(|()| run_workers(&cfg, enter, claimed, &mut ready));
+        .and_then(|()| run_workers(&cfg, enter, claimed, nic, &mut ready));
     match result {
         Ok(()) => emit_marker("ready", cfg.attempt, ready.as_str(), true),
         Err(reason) => emit_marker("ready", cfg.attempt, reason, false),
@@ -1334,13 +1335,18 @@ pub type BspEntry<'a> = &'a mut dyn FnMut(
     &mut user::UserEntry<'_>,
     &BootPages,
     Option<&mut dyn fos_frame_pci::Disk>,
+    Option<&mut dyn fos_frame_pci::Nic>,
 ) -> Result<(), &'static str>;
+
+/// What `scan_pci` claimed for one kind of function.
+type Claimed = Result<Option<fos_frame_pci::Claim>, crate::ecam::ScanError>;
 
 #[allow(unsafe_code)]
 fn run_workers(
     cfg: &HandoffConfig<'_>,
     enter: BspEntry<'_>,
-    claimed: Result<Option<fos_frame_pci::Claim>, crate::ecam::ScanError>,
+    claimed: Claimed,
+    nic: Claimed,
     out: &mut MarkerBuf,
 ) -> Result<(), &'static str> {
     // The first guard and all protected stores ran in the trap stage.
@@ -1360,7 +1366,18 @@ fn run_workers(
             .expose_provenance() as u64
     });
     let mut lent = match claimed {
-        Ok(Some(claim)) => fos_frame_pci::Lent::new(claim, pages, DiskPort),
+        Ok(Some(claim)) => fos_frame_pci::Lent::new(claim, pages, LoanPort),
+        _ => None,
+    };
+    let nic_pages = core::array::from_fn(|i| {
+        NIC_PAGES
+            .get()
+            .cast::<AlignedPage>()
+            .wrapping_add(i)
+            .expose_provenance() as u64
+    });
+    let mut lent_nic = match nic {
+        Ok(Some(claim)) => fos_frame_pci::LentNic::new(claim, nic_pages, LoanPort),
         _ => None,
     };
     let entered = enter(
@@ -1432,6 +1449,7 @@ fn run_workers(
         // remain supervisor RO+NX under this root for the entire call.
         unsafe { &*HANDOFF.get() },
         lent.as_mut().map(|d| d as &mut dyn fos_frame_pci::Disk),
+        lent_nic.as_mut().map(|n| n as &mut dyn fos_frame_pci::Nic),
     );
     let read = match (&claimed, lent.as_mut()) {
         (Err(_), _) => Err("unclaimed"),
@@ -1458,6 +1476,15 @@ fn run_workers(
         (Ok(Some(claim)), Some(lent)) => lent.data().map(|data| Some((claim, data))),
     };
     if let Ok(line) = crate::ecam::data_line(cfg.attempt, data) {
+        com1_write_str(line.as_str());
+    }
+    let arp = match (&nic, lent_nic.as_mut()) {
+        (Err(_), _) => Err("unclaimed"),
+        (Ok(None), _) => Ok(None),
+        (Ok(Some(_)), None) => Err("pages_refused"),
+        (Ok(Some(claim)), Some(lent)) => lent.close().map(|arp| Some((claim, arp))),
+    };
+    if let Ok(line) = crate::ecam::arp_line(cfg.attempt, arp) {
         com1_write_str(line.as_str());
     }
     entered?;
@@ -1526,28 +1553,28 @@ fn enter_user(step: UserStep, boot_file: bool) -> Result<UserStop, &'static str>
     })
 }
 
-/// FRM.10: list every PCI function the MCFG windows name, then clear bus
-/// mastering on each, because nothing has been granted a device yet (plan
-/// §11.1). Only when every function is quiet, claim the virtio-blk disk:
-/// size its BARs, map its memory BARs uncached and switch memory decoding
-/// on, bus mastering still off. Each refuses before any access unless the
-/// active root maps each window to itself uncached and the PAT keeps PWT and
-/// PCD uncached. A refusal ends its line with the reason.
 // The pages the claimed disk may reach while the boot path reads it: three
 // rings and one buffer. Only the lent disk names them.
 static DISK_PAGES: BootCell<[AlignedPage; fos_frame_pci::DISK_PAGES]> =
     BootCell::new([const { AlignedPage([0; 4096]) }; fos_frame_pci::DISK_PAGES]);
 
-/// Raw access for the disk Frame lends the boot path. Only
-/// `fos_frame_pci::Lent` reaches these, each time at an address it checked.
-struct DiskPort;
+// The pages the claimed network function may reach while the boot path
+// resolves its gateway: three rings and one buffer for each of its two
+// queues. Only the lent network function names them.
+static NIC_PAGES: BootCell<[AlignedPage; fos_frame_pci::NIC_PAGES]> =
+    BootCell::new([const { AlignedPage([0; 4096]) }; fos_frame_pci::NIC_PAGES]);
 
-impl fos_frame_pci::Port for DiskPort {
+/// Raw access for the functions Frame lends the boot path. Only a
+/// `fos_frame_pci::Loan`, the disk's or the network function's, reaches
+/// these, each time at an address it checked.
+struct LoanPort;
+
+impl fos_frame_pci::Port for LoanPort {
     #[allow(unsafe_code)]
     fn register(&mut self, va: u64, len: u8, store: Option<u32>) -> u32 {
-        // SAFETY: `Lent` passes `len` bytes (1, 2 or 4) aligned to their
+        // SAFETY: A loan passes `len` bytes (1, 2 or 4) aligned to their
         // size, inside a memory BAR `ecam::claim` mapped uncached in this
-        // root, or at a configuration dword of the claimed function inside
+        // root for the loan's function, or at a configuration dword of it inside
         // its ECAM window, which `scan` checked is mapped uncached. Neither
         // holds RAM or a Rust object. One volatile access of that width is
         // one bus transaction, and uncached accesses stay in program order
@@ -1578,8 +1605,9 @@ impl fos_frame_pci::Port for DiskPort {
     fn page(&mut self, va: u64, access: fos_frame_pci::PageAccess<'_>) {
         use fos_frame_pci::PageAccess;
         let at = core::ptr::with_exposed_provenance_mut::<u8>(va as usize);
-        // SAFETY: `Lent` passes an access inside one of `DISK_PAGES`, which
-        // only the lent disk names: identity-mapped RW+NX write-back RAM in
+        // SAFETY: A loan passes an access inside one of its own pages,
+        // `DISK_PAGES` for the disk or `NIC_PAGES` for the network function,
+        // which only that loan names: identity-mapped RW+NX write-back RAM in
         // the image, with no Rust reference to it. The device may write the
         // bytes at any time, so each is copied by one volatile access; a
         // `u16` is aligned. x86 keeps stores in order and loads in order and
@@ -1610,10 +1638,16 @@ impl fos_frame_pci::Port for DiskPort {
     }
 }
 
+/// FRM.10: list every PCI function the MCFG windows name, then clear bus
+/// mastering on each, because nothing has been granted a device yet (plan
+/// §11.1). Only when every function is quiet, claim the first virtio-blk
+/// function, then the first virtio-net function: size its BARs, map its
+/// memory BARs uncached and switch memory decoding on, bus mastering still
+/// off. Each refuses before any access unless the active root maps each
+/// window to itself uncached and the PAT keeps PWT and PCD uncached. A
+/// refusal ends its line with the reason.
 #[allow(unsafe_code)]
-fn scan_pci(
-    cfg: &HandoffConfig<'_>,
-) -> Result<Option<fos_frame_pci::Claim>, crate::ecam::ScanError> {
+fn scan_pci(cfg: &HandoffConfig<'_>) -> (Claimed, Claimed) {
     const MSR_IA32_PAT: u32 = 0x277;
     let pat = rdmsr(MSR_IA32_PAT);
     // CPUID 0x8000_0008 EAX[7:0] is the physical address width; 36 bits
@@ -1639,14 +1673,16 @@ fn scan_pci(
     // function that read present: bus mastering clear and every other
     // command bit as read, the status half as zeros, which clears nothing.
     // No DMA has been set up, so stopping bus mastering ends nothing Frame
-    // relies on. `claim` runs only once every function is quiet. It writes
-    // one virtio-blk function's BAR dwords with decoding off, restoring
-    // each, then sets memory decoding in its command dword and reads its
-    // first 256 configuration bytes as aligned dwords. Its page-table
+    // relies on. `claim` runs only once every function is quiet, once for
+    // the first virtio-blk function and once for the first virtio-net
+    // function. Each time it writes that function's BAR dwords with
+    // decoding off, restoring each, then sets memory decoding in its command
+    // dword and reads its first 256 configuration bytes as aligned dwords.
+    // Its page-table
     // writes fill only entries that are not present, in this bundle, for
     // addresses below the physical width, so no cached translation changes
     // and the image and stacks stay as mapped. Nothing reaches a BAR here.
-    let (result, quiet, claimed) = unsafe {
+    let (result, quiet, claimed, nic) = unsafe {
         asm!("mov {}, cr3", out(reg) active, options(nomem, nostack, preserves_flags));
         let root = active & ADDR_MASK_4K;
         let read = |addr: u64| core::ptr::read_volatile(addr as *const u32);
@@ -1655,9 +1691,15 @@ fn scan_pci(
         let result = crate::ecam::scan(&cfg.ecam, tables, root, pat, read, found);
         let quiet = crate::ecam::quiesce(&cfg.ecam, tables, root, pat, read, write);
         let tables = &mut *EARLY_TABLES.get();
+        let (ecam, blk, net) = (
+            &cfg.ecam,
+            &fos_frame_pci::VIRTIO_BLK,
+            &fos_frame_pci::VIRTIO_NET,
+        );
         let claimed =
-            crate::ecam::claim(quiet, &cfg.ecam, tables, root, pat, phys_bits, read, write);
-        (result, quiet, claimed)
+            crate::ecam::claim(quiet, ecam, tables, root, pat, phys_bits, blk, read, write);
+        let nic = crate::ecam::claim(quiet, ecam, tables, root, pat, phys_bits, net, read, write);
+        (result, quiet, claimed, nic)
     };
     // The new entries are in memory before anything reaches a BAR.
     core::sync::atomic::fence(Ordering::SeqCst);
@@ -1674,5 +1716,11 @@ fn scan_pci(
     ) {
         com1_write_str(line.as_str());
     }
-    claimed
+    if let Ok(line) = crate::ecam::nic_line(
+        cfg.attempt,
+        nic.as_ref().map(Option::as_ref).map_err(|e| *e),
+    ) {
+        com1_write_str(line.as_str());
+    }
+    (claimed, nic)
 }

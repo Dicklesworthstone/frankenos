@@ -98,7 +98,7 @@ pub fn quiesce(
     fos_frame_pci::quiesce(windows, read, write).map_err(ScanError::Quiesce)
 }
 
-/// Claim the first virtio-blk function under the checks [`scan`] makes,
+/// Claim the first function `ids` names under the checks [`scan`] makes,
 /// only once `quiet`, the [`quiesce`] result, shows bus mastering off
 /// everywhere; otherwise nothing is touched. Each memory BAR is reached at its own address: one the identity map
 /// already holds uncached, or one [`EarlyPageTables::map_mmio_high`] adds
@@ -112,6 +112,7 @@ pub fn claim(
     root: u64,
     pat: u64,
     phys_bits: u32,
+    ids: &[(u16, u16)],
     read: impl FnMut(u64) -> u32,
     write: impl FnMut(u64, u32),
 ) -> Result<Option<Claim>, ScanError> {
@@ -129,8 +130,7 @@ pub fn claim(
                 && tables.maps_mmio(root, base, len));
         mapped.then_some(base)
     };
-    fos_frame_pci::claim(windows, &fos_frame_pci::VIRTIO_BLK, read, write, map)
-        .map_err(ScanError::Claim)
+    fos_frame_pci::claim(windows, ids, read, write, map).map_err(ScanError::Claim)
 }
 
 /// `FOS_PCI:function arch=x86_64 attempt=<id> at=<seg:bus:dev.fn>
@@ -220,5 +220,32 @@ pub fn data_line(
 ) -> Result<MarkerBuf, fmt::Error> {
     let mut out = MarkerBuf::new();
     fos_frame_pci::write_data(&mut out, "x86_64", attempt, data)?;
+    Ok(out)
+}
+
+/// The `FOS_PCI:nic` line after the claim line: the network function
+/// claimed for the boot path's first exchange and where its BARs are, or why
+/// none was.
+pub fn nic_line(
+    attempt: &str,
+    result: Result<Option<&Claim>, ScanError>,
+) -> Result<MarkerBuf, fmt::Error> {
+    let mut out = MarkerBuf::new();
+    fos_frame_pci::write_nic(
+        &mut out,
+        "x86_64",
+        attempt,
+        result.map_err(ScanError::reason),
+    )?;
+    Ok(out)
+}
+
+/// The `FOS_PCI:arp` line after the boot path resolved its gateway.
+pub fn arp_line(
+    attempt: &str,
+    arp: Result<Option<(&Claim, fos_frame_pci::Arp)>, &str>,
+) -> Result<MarkerBuf, fmt::Error> {
+    let mut out = MarkerBuf::new();
+    fos_frame_pci::write_arp(&mut out, "x86_64", attempt, arp)?;
     Ok(out)
 }

@@ -1561,8 +1561,9 @@ fn fos_op9q_ecam_scan_and_quiesce_touch_only_checked_uncached_windows() {
 
 #[test]
 fn fos_op9q_claim_maps_virtio_blk_bars_uncached_and_decodes_memory() {
+    use fos_frame_pci::{Arp, VIRTIO_BLK, VIRTIO_NET};
     use fos_frame_pci::{Bar, ClaimError, Ecam, Function};
-    use fos_frame_x86_64::ecam::{ScanError, claim, claim_line};
+    use fos_frame_x86_64::ecam::{ScanError, arp_line, claim, claim_line, nic_line};
     use std::cell::RefCell;
     use std::collections::BTreeMap;
 
@@ -1581,7 +1582,20 @@ fn fos_op9q_claim_maps_virtio_blk_bars_uncached_and_decodes_memory() {
     let blk = q35.base | (2 << 15);
     let mut space = q35_config(q35.base);
     space.insert(blk | 4, 0x0010_0001);
+    // A network function at 00:03.0 for the second claim: BAR4 in the
+    // disk's 2 MiB, just past the disk's BAR4.
+    let net = q35.base | (3 << 15);
     let mut writable = BTreeMap::new();
+    for (offset, mask) in [
+        (0x10u64, 0x0000_FFE0u32),
+        (0x14, 0xFFFF_F000),
+        (0x18, 0),
+        (0x1C, 0),
+        (0x20, 0xFFFF_C000),
+        (0x24, 0xFFFF_FFFF),
+    ] {
+        writable.insert(net | offset, mask);
+    }
     for (offset, value, mask) in [
         (0x10u64, 0x0000_6041u32, 0x0000_FFC0u32),
         (0x14, 0x8101_1000, 0xFFFF_F000),
@@ -1594,11 +1608,12 @@ fn fos_op9q_claim_maps_virtio_blk_bars_uncached_and_decodes_memory() {
         writable.insert(blk | offset, mask);
     }
     // Each BAR keeps its size and type bits; a command write keeps status.
-    let run = |tables: &mut EarlyPageTables,
-               pat: u64,
-               bits: u32,
-               windows: &[Option<Ecam>],
-               space: &BTreeMap<u64, u32>| {
+    let run_ids = |tables: &mut EarlyPageTables,
+                   pat: u64,
+                   bits: u32,
+                   windows: &[Option<Ecam>],
+                   space: &BTreeMap<u64, u32>,
+                   ids: &[(u16, u16)]| {
         let after = RefCell::new(space.clone());
         let log = RefCell::new(Vec::new());
         let result = claim(
@@ -1608,6 +1623,7 @@ fn fos_op9q_claim_maps_virtio_blk_bars_uncached_and_decodes_memory() {
             root,
             pat,
             bits,
+            ids,
             |addr| {
                 log.borrow_mut().push((addr, None));
                 after.borrow().get(&addr).copied().unwrap_or(u32::MAX)
@@ -1624,6 +1640,13 @@ fn fos_op9q_claim_maps_virtio_blk_bars_uncached_and_decodes_memory() {
             },
         );
         (result, log.into_inner(), after.into_inner())
+    };
+    let run = |tables: &mut EarlyPageTables,
+               pat: u64,
+               bits: u32,
+               windows: &[Option<Ecam>],
+               space: &BTreeMap<u64, u32>| {
+        run_ids(tables, pat, bits, windows, space, &VIRTIO_BLK)
     };
     let bar = |base, len, memory, prefetchable| {
         Some(Bar {
@@ -1740,6 +1763,7 @@ fn fos_op9q_claim_maps_virtio_blk_bars_uncached_and_decodes_memory() {
         root,
         pat,
         40,
+        &VIRTIO_BLK,
         |_| {
             *touched.borrow_mut() += 1;
             u32::MAX
@@ -1759,6 +1783,76 @@ fn fos_op9q_claim_maps_virtio_blk_bars_uncached_and_decodes_memory() {
     let (result, log, _) = run(&mut t, pat, 40, &[Some(q35)], &bare);
     assert_eq!(result, Ok(None));
     assert!(log.iter().all(|&(_, v)| v.is_none()));
+
+    // The network function, claimed after the disk by its own IDs: its BAR4
+    // shares the 2 MiB the disk's claim mapped, so it is reached in place
+    // and no table changes. Only its own BAR and command dwords are
+    // written. Without one, the same IDs claim nothing and write nothing.
+    let mut both = space.clone();
+    for (offset, value) in [
+        (0u64, 0x1000_1AF4u32),
+        (4, 0x0010_0001),
+        (8, 0x0200_0000),
+        (0xC, 0),
+        (0x10, 0x0000_6081),
+        (0x14, 0x8101_2000),
+        (0x18, 0),
+        (0x1C, 0),
+        (0x20, 0x0000_400C),
+        (0x24, 0x0000_00C0),
+    ] {
+        both.insert(net | offset, value);
+    }
+    let mut t = copy_tables(&tables);
+    let (disk, _, after_disk) = run(&mut t, pat, 40, &[Some(q35)], &both);
+    assert_eq!(disk.unwrap().unwrap().function.at.device, 2);
+    let with_disk = copy_tables(&t);
+    let (nic, log, after_nic) = run_ids(&mut t, pat, 40, &[Some(q35)], &after_disk, &VIRTIO_NET);
+    let nic = nic.unwrap().unwrap();
+    assert_eq!((nic.function.at.device, nic.function.device), (3, 0x1000));
+    assert_eq!(nic.bars[4], bar(0xC0_0000_4000, 0x4000, true, true));
+    assert_eq!(
+        nic.mapped,
+        [None, None, None, None, Some(0xC0_0000_4000), None]
+    );
+    assert!(same_tables(&t, &with_disk));
+    let mut decoded = after_disk.clone();
+    decoded.insert(net | 4, 0x0010_0003);
+    assert_eq!(after_nic, decoded);
+    assert!(
+        log.iter()
+            .filter_map(|&(a, v)| v.map(|_| a))
+            .all(|a| a == net | 4 || (net | 0x10..=net | 0x24).contains(&a))
+    );
+    let mut t = copy_tables(&tables);
+    let (result, log, _) = run_ids(&mut t, pat, 40, &[Some(q35)], &space, &VIRTIO_NET);
+    assert_eq!(result, Ok(None));
+    assert!(log.iter().all(|&(_, v)| v.is_none()));
+    assert!(same_tables(&t, &plain));
+    assert_eq!(
+        nic_line("q-1", Ok(Some(&nic))).unwrap().as_str(),
+        "FOS_PCI:nic arch=x86_64 attempt=q-1 at=0000:00:03.0 id=1af4:1000 \
+         bar1=0x81012000+0x1000@none bar4=0xc000004000+0x4000@0xc000004000 command=0x0003 ok\n"
+    );
+    assert_eq!(
+        nic_line("q-1", Err(ScanError::NotQuiesced))
+            .unwrap()
+            .as_str(),
+        "FOS_PCI:nic arch=x86_64 attempt=q-1 reason=not_quiesced fail\n"
+    );
+    let arp = Arp {
+        mac: [0x52, 0x54, 0, 0x12, 0x34, 0x56],
+        ip: [10, 0, 2, 15],
+        gateway: [10, 0, 2, 2],
+        gateway_mac: [0x52, 0x55, 10, 0, 2, 2],
+    };
+    assert_eq!(
+        arp_line("q-1", Ok(Some((&nic, arp)))).unwrap().as_str(),
+        "FOS_PCI:arp arch=x86_64 attempt=q-1 at=0000:00:03.0 mac=52:54:00:12:34:56 \
+         ip=10.0.2.15 gateway=10.0.2.2 gateway_mac=52:55:0a:00:02:02 ok\n"
+    );
+    assert!(nic_line("bad attempt", Ok(None)).is_err());
+    assert!(arp_line("bad attempt", Ok(None)).is_err());
 
     // The line.
     let mut decoded_claim = copy_tables(&tables);

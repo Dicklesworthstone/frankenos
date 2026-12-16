@@ -143,7 +143,10 @@ type VolumeRead = Result<(u64, u64, [u8; 512], Option<u64>), &'static str>;
 
 /// A claimed virtio-blk as Frame would lend it: QEMU's modern layout in a
 /// 16 KiB BAR4, MSI-X in BAR1. Registers read as `status` at the device
-/// status register and zero elsewhere; one may be refused.
+/// status register and zero elsewhere; one may be refused. Lent as a
+/// network function ([`FakeDisk::nic`]) it offers features, and its common
+/// configuration reads back what was written: the device status, feature
+/// words and each queue's registers. Its rings never complete anything.
 struct FakeDisk {
     claim: fos_frame_pci::Claim,
     status: u32,
@@ -162,7 +165,18 @@ struct FakeDisk {
     /// After this many status writes the status reads 0x40: resets never
     /// complete.
     stuck_after: Option<usize>,
+    /// Features offered; any makes the common configuration a register file.
+    offered: u64,
+    file: std::collections::BTreeMap<u64, u32>,
+    /// What a network loan recorded.
+    arp: Option<Result<fos_frame_pci::Arp, &'static str>>,
+    /// Page accesses seen at each bus-mastering change.
+    pages_at_master: Vec<usize>,
 }
+
+const NIC_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0xAA, 0xBB, 0xCC];
+const VERSION_1: u64 = 1 << 32;
+const NET_F_MAC: u64 = 1 << 5;
 
 const BAR4: u64 = 0x80_0000_0000;
 
@@ -261,17 +275,65 @@ impl FakeDisk {
             data: None,
             status_writes: Vec::new(),
             stuck_after: None,
+            offered: 0,
+            file: std::collections::BTreeMap::new(),
+            arp: None,
+            pages_at_master: Vec::new(),
         }
+    }
+
+    /// A virtio-net function offering version 1 and a MAC address.
+    fn nic() -> Self {
+        let mut nic = Self::new();
+        nic.claim.function.device = 0x1000;
+        nic.claim.function.class = 0x02_00_00;
+        nic.claim.config[2..4].copy_from_slice(&0x1000u16.to_le_bytes());
+        nic.offered = VERSION_1 | NET_F_MAC;
+        nic
+    }
+
+    /// Where a common-configuration register lives in the file: a queue's
+    /// registers are kept per selected queue.
+    fn key(&self, pa: u64) -> u64 {
+        let off = pa - BAR4;
+        if off == 0x0C {
+            let selected = self.file.get(&(BAR4 + 0x08)).copied().unwrap_or(0);
+            return BAR4 + 0x2_0000 + u64::from(selected);
+        }
+        if (0x18..0x38).contains(&off) {
+            let selected = self.file.get(&(BAR4 + 0x16)).copied().unwrap_or(0);
+            return BAR4 + 0x1_0000 + u64::from(selected) * 0x100 + off;
+        }
+        pa
+    }
+
+    fn file_read(&self, pa: u64) -> u32 {
+        let stored = self.file.get(&self.key(pa)).copied();
+        match pa - BAR4 {
+            0x04 => {
+                let select = self.file.get(&BAR4).copied().unwrap_or(0);
+                (self.offered >> (32 * select.min(1))) as u32
+            }
+            0x12 => 2,
+            0x18 => stored.unwrap_or(256),
+            off @ 0x2000..0x2006 => u32::from(NIC_MAC[(off - 0x2000) as usize]),
+            _ => stored.unwrap_or(0),
+        }
+    }
+
+    fn file_write(&mut self, pa: u64, value: u32) {
+        if pa == BAR4 + 0x14 && value == 0 {
+            // A reset forgets the negotiation and every queue.
+            self.file.retain(|&k, _| k < BAR4 + 0x1_0000);
+        }
+        let key = self.key(pa);
+        self.file.insert(key, value);
     }
 }
 
-impl fos_frame_pci::Disk for FakeDisk {
+impl fos_frame_pci::Device for FakeDisk {
     fn claim(&self) -> &fos_frame_pci::Claim {
         &self.claim
-    }
-
-    fn pages(&self) -> [u64; 4] {
-        [0x4000_0000, 0x4000_1000, 0x4000_2000, 0x4000_3000]
     }
 
     fn read(&mut self, pa: u64, len: u8) -> Option<u32> {
@@ -285,8 +347,9 @@ impl fos_frame_pci::Disk for FakeDisk {
             .stuck_after
             .is_some_and(|n| self.status_writes.len() > n);
         Some(match pa {
+            _ if pa == BAR4 + 0x14 && stuck => 0x40,
+            _ if self.offered != 0 => self.file_read(pa),
             _ if pa != BAR4 + 0x14 => 0,
-            _ if stuck => 0x40,
             _ => self.status,
         })
     }
@@ -298,7 +361,13 @@ impl fos_frame_pci::Disk for FakeDisk {
         if pa == BAR4 + 0x14 {
             self.status_writes.push(value);
         }
-        (self.refuse != Some(pa)).then_some(())
+        if self.refuse == Some(pa) {
+            return None;
+        }
+        if self.offered != 0 {
+            self.file_write(pa, value);
+        }
+        Some(())
     }
 
     fn page_read(&mut self, _pa: u64, out: &mut [u8]) -> Option<()> {
@@ -324,6 +393,7 @@ impl fos_frame_pci::Disk for FakeDisk {
 
     fn bus_master(&mut self, on: bool) -> Result<(), fos_frame_pci::PciError> {
         self.master.push(on);
+        self.pages_at_master.push(self.pages);
         if self.master_refused[usize::from(on)] {
             return Err(fos_frame_pci::PciError::CommandBits(4));
         }
@@ -332,6 +402,12 @@ impl fos_frame_pci::Disk for FakeDisk {
 
     fn poison(&mut self) {
         self.poisoned = true;
+    }
+}
+
+impl fos_frame_pci::Disk for FakeDisk {
+    fn pages(&self) -> [u64; 4] {
+        [0x4000_0000, 0x4000_1000, 0x4000_2000, 0x4000_3000]
     }
 
     fn record(&mut self, read: Result<(u64, &[u8; 512]), &'static str>) {
@@ -346,6 +422,183 @@ impl fos_frame_pci::Disk for FakeDisk {
         self.volume =
             Some(volume.map(|(first, blocks, block, bootfs)| (first, blocks, *block, bootfs)));
     }
+}
+
+impl fos_frame_pci::Nic for FakeDisk {
+    fn pages(&self) -> [u64; 8] {
+        core::array::from_fn(|i| 0x4000_0000 + 0x1000 * i as u64)
+    }
+
+    fn record_arp(&mut self, arp: Result<fos_frame_pci::Arp, &'static str>) {
+        self.arp = Some(arp);
+    }
+}
+
+#[test]
+fn boot_gateway_resolution_reads_the_mac_first_and_ends_with_bus_mastering_off() {
+    use fos_boot::nucleus::resolve_boot_gateway;
+
+    // Refused before any register, page or bus-mastering change: a function
+    // that is not virtio, a window the claim did not map.
+    let mut not_virtio = FakeDisk::nic();
+    not_virtio.claim.config[0] = 0;
+    let mut unmapped = FakeDisk::nic();
+    unmapped.claim.mapped[4] = None;
+    for (mut nic, reason) in [(not_virtio, "net_layout"), (unmapped, "net_unmapped")] {
+        assert_eq!(resolve_boot_gateway(&mut nic, 4), Err(reason));
+        assert_eq!((nic.registers, nic.pages), (0, 0), "{reason}");
+        assert!(nic.master.is_empty(), "{reason}");
+        assert_eq!(nic.arp, Some(Err(reason)));
+        assert!(!nic.poisoned);
+    }
+
+    // The MAC address comes from configuration with bus mastering off and
+    // no page touched; without one, or without version 1, nothing more.
+    let mut no_mac = FakeDisk::nic();
+    no_mac.offered = VERSION_1;
+    let mut empty = FakeDisk::nic();
+    empty.offered = 0;
+    for (mut nic, reason) in [(no_mac, "net_no_mac"), (empty, "probe_transport")] {
+        assert_eq!(resolve_boot_gateway(&mut nic, 4), Err(reason));
+        assert!(nic.registers > 0, "{reason}");
+        assert_eq!(nic.pages, 0, "{reason}");
+        assert_eq!(nic.master, [false], "{reason}: only ever cleared");
+        assert_eq!(nic.arp, Some(Err(reason)));
+        assert!(!nic.poisoned);
+    }
+
+    // Bus mastering on only once the MAC is read and before any page is
+    // touched; a peer that never answers times out, the reset is confirmed
+    // and bus mastering is off again.
+    let mut quiet = FakeDisk::nic();
+    assert_eq!(resolve_boot_gateway(&mut quiet, 4), Err("probe_timeout"));
+    assert_eq!(quiet.master, [true, false]);
+    assert_eq!(quiet.pages_at_master[0], 0);
+    assert!(quiet.pages_at_master[1] > 0);
+    assert_eq!(quiet.arp, Some(Err("probe_timeout")));
+    assert!(!quiet.poisoned);
+    // One session to read the MAC, one for the exchange, each reset.
+    let session = quiet.status_writes.iter().filter(|&&v| v == 0).count();
+    assert_eq!(session, 4, "{:?}", quiet.status_writes);
+
+    // Bus mastering that will not switch on: no page is touched.
+    let mut no_master = FakeDisk::nic();
+    no_master.master_refused[1] = true;
+    assert_eq!(
+        resolve_boot_gateway(&mut no_master, 4),
+        Err("net_bus_master")
+    );
+    assert_eq!(
+        (no_master.master.as_slice(), no_master.pages),
+        (&[true, false][..], 0)
+    );
+    assert!(!no_master.poisoned);
+
+    // A reset that never completes while reading the MAC exposed no page:
+    // refused, not poisoned, bus mastering never on.
+    let mut mac_stuck = FakeDisk::nic();
+    mac_stuck.stuck_after = Some(quiet.status_writes.len() - 7);
+    assert_eq!(
+        resolve_boot_gateway(&mut mac_stuck, 4),
+        Err("probe_transport")
+    );
+    assert_eq!(
+        (mac_stuck.master.as_slice(), mac_stuck.pages),
+        (&[false][..], 0)
+    );
+    assert!(!mac_stuck.poisoned);
+    // Once the device may reach the pages, it poisons the loan.
+    let mut stuck = FakeDisk::nic();
+    stuck.stuck_after = Some(quiet.status_writes.len() - 1);
+    assert_eq!(resolve_boot_gateway(&mut stuck, 4), Err("probe_poisoned"));
+    assert_eq!(stuck.master, [true, false]);
+    assert!(stuck.poisoned);
+    assert_eq!(stuck.arp, Some(Err("probe_poisoned")));
+
+    // A register Frame refuses during the exchange fails it.
+    let mut refused = FakeDisk::nic();
+    refused.refuse = Some(BAR4 + 0x3000);
+    assert_eq!(resolve_boot_gateway(&mut refused, 4), Err("net_refused"));
+    assert_eq!(refused.master, [true, false]);
+    // And one refused while reading the MAC stops before bus mastering.
+    let mut early = FakeDisk::nic();
+    early.refuse = Some(BAR4 + 0x2000);
+    assert_eq!(resolve_boot_gateway(&mut early, 4), Err("net_refused"));
+    assert_eq!((early.master.as_slice(), early.pages), (&[false][..], 0));
+
+    // Bus mastering that will not switch off poisons the loan.
+    let mut on = FakeDisk::nic();
+    on.master_refused[0] = true;
+    assert_eq!(resolve_boot_gateway(&mut on, 4), Err("net_bus_master"));
+    assert_eq!(on.master, [true, false]);
+    assert!(on.poisoned);
+    assert_eq!(on.arp, Some(Err("net_bus_master")));
+}
+
+/// The gateway's answer as QEMU's user network sends it: to `mac` at
+/// 10.0.2.15, from 10.0.2.2 at 52:55:0a:00:02:02, padded to 64 bytes.
+fn gateway_answer(mac: [u8; 6]) -> Vec<u8> {
+    let gateway = [0x52, 0x55, 0x0A, 0x00, 0x02, 0x02];
+    let mut f = Vec::new();
+    f.extend(mac);
+    f.extend(gateway);
+    f.extend([0x08, 0x06, 0x00, 0x01, 0x08, 0x00, 6, 4, 0x00, 0x02]);
+    f.extend(gateway);
+    f.extend([10, 0, 2, 2]);
+    f.extend(mac);
+    f.extend([10, 0, 2, 15]);
+    f.resize(64, 0);
+    f
+}
+
+#[test]
+fn boot_gateway_request_and_reply_are_net01_arp() {
+    use fos_boot::nucleus::{ETH_MIN, LAB_GATEWAY, LAB_IP, arp_request, gateway_reply};
+
+    assert_eq!(
+        (LAB_IP, LAB_GATEWAY, ETH_MIN),
+        ([10, 0, 2, 15], [10, 0, 2, 2], 60)
+    );
+    // Broadcast, from the function's MAC, asking for the gateway; padded.
+    let mut want = vec![0xFF; 6];
+    want.extend(NIC_MAC);
+    want.extend([0x08, 0x06, 0x00, 0x01, 0x08, 0x00, 6, 4, 0x00, 0x01]);
+    want.extend(NIC_MAC);
+    want.extend([10, 0, 2, 15]);
+    want.extend([0; 6]);
+    want.extend([10, 0, 2, 2]);
+    want.resize(60, 0);
+    assert_eq!(arp_request(NIC_MAC).to_vec(), want);
+
+    let good = gateway_answer(NIC_MAC);
+    let gateway = [0x52, 0x55, 0x0A, 0x00, 0x02, 0x02];
+    assert_eq!(gateway_reply(NIC_MAC, &good), Ok(gateway));
+    assert_eq!(gateway_reply(NIC_MAC, &good[..42]), Ok(gateway), "unpadded");
+    // Anything but the answer to this request is refused: another
+    // destination, another protocol, a request, another target hardware or
+    // protocol address, another sender, a sender NET.01 refuses, a short
+    // frame.
+    for (at, byte, what) in [
+        (0, 0x53, "destination"),
+        (13, 0x00, "ethertype"),
+        (21, 0x01, "operation"),
+        (32, 0x00, "target hardware address"),
+        (41, 16, "target address"),
+        (31, 3, "sender address"),
+        (22, 0x00, "zero sender hardware address"),
+        (22, 0x01, "multicast sender hardware address"),
+    ] {
+        let mut bad = good.clone();
+        if what == "zero sender hardware address" {
+            bad[22..28].fill(0);
+        } else {
+            bad[at] = byte;
+        }
+        assert_ne!(bad, good, "{what}");
+        assert_eq!(gateway_reply(NIC_MAC, &bad), Err("net_reply"), "{what}");
+    }
+    assert_eq!(gateway_reply(NIC_MAC, &good[..41]), Err("net_reply"));
+    assert_eq!(gateway_reply(NIC_MAC, &good[..13]), Err("net_reply"));
 }
 
 #[test]
