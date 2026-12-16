@@ -29,8 +29,12 @@ from pathlib import Path
 import re
 import selectors
 import shutil
+import socket
+import struct
 import subprocess
 import sys
+import time
+import zlib
 
 REQUIRED_STAGES = ("loader", "handoff", "mmu", "trap", "timer", "ready")
 VALID_ARCHES = frozenset({"x86_64", "aarch64"})
@@ -1003,6 +1007,686 @@ def import_replay_capsule(capsule: dict[str, object], expected: ExpectedCapture)
     }
 
 
+# ---------------------------------------------------------------------------
+# 4. Real QEMU TCG Icount Record, Cold/Checkpoint Replay & Capture (`fos-bh532`)
+# ---------------------------------------------------------------------------
+
+ORACLE_V2 = "lab06-marker-order-oracle-v2"
+ORACLE_V3_STRICT_GUARD = "lab06-marker-order-oracle-v3-strict-guard"
+ORACLE_COVERAGE_LIMIT = (
+    "single-vcpu-tcg-icount;excludes-physical-smp-timing;no-hardware-signoff"
+)
+_ESP_TYPE_GUID = bytes.fromhex("28732ac11ff8d211ba4b00a0c93ec93b")
+_DATA_TYPE_GUID = bytes.fromhex("4652414e4b454e4f5344415441303031")
+
+
+def _sha256_file(path: Path) -> str:
+    with path.open("rb") as fh:
+        return hashlib.file_digest(fh, "sha256").hexdigest()
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def build_lab05_esp_image(
+    dest: Path,
+    efi_bytes: bytes,
+    efi_filename_83: bytes,
+    boot_cfg_bytes: bytes,
+    workload_bytes: bytes | None = None,
+    *,
+    disk_signature: int,
+) -> Path:
+    """Create a 5 MiB GPT+FAT16 EFI System Partition image with optional `\\EFI\\FOS\\LAB05.IN`."""
+    if efi_filename_83 not in (b"BOOTX64 EFI", b"BOOTAA64EFI"):
+        raise ValueError("wrong EFI boot filename")
+    sector_size = 512
+    part_start_lba = 2048
+    part_sectors = 6144
+    total_sectors = part_start_lba + part_sectors + 2048
+    rsvd_sectors = 1
+    num_fats = 2
+    fat_sectors = 24
+    root_entries = 512
+    root_sectors = (root_entries * 32) // sector_size
+    data_start_rel = rsvd_sectors + num_fats * fat_sectors + root_sectors
+    gpt_entries = 128
+
+    img = bytearray(total_sectors * sector_size)
+    img[446 : 446 + 16] = struct.pack(
+        "<BBBBBBBBII", 0x00, 0x00, 0x02, 0x00, 0xEE, 0xFF, 0xFF, 0xFF, 1, total_sectors - 1
+    )
+    struct.pack_into("<I", img, 440, disk_signature)
+    img[510] = 0x55
+    img[511] = 0xAA
+    seed = disk_signature.to_bytes(4, "little")
+    disk_guid = hashlib.sha256(b"lab05 disk " + seed).digest()[:16]
+    part_guid = hashlib.sha256(b"lab05 esp " + seed).digest()[:16]
+    data_guid = hashlib.sha256(b"lab05 data " + seed).digest()[:16]
+    entries = bytearray(gpt_entries * 128)
+    struct.pack_into(
+        "<16s16sQQQ", entries, 0, _ESP_TYPE_GUID, part_guid, part_start_lba,
+        part_start_lba + part_sectors - 1, 0,
+    )
+    entries[56:128] = "EFI System".encode("utf-16-le").ljust(72, b"\0")
+    data_first = part_start_lba + part_sectors
+    struct.pack_into(
+        "<16s16sQQQ", entries, 128, _DATA_TYPE_GUID, data_guid, data_first, data_first + 1023, 0
+    )
+    entries[128 + 56 : 256] = "DATA".encode("utf-16-le").ljust(72, b"\0")
+    entries_crc = zlib.crc32(entries)
+
+    def gpt_header(own: int, other: int, entry_lba: int) -> bytes:
+        header = bytearray(
+            struct.pack(
+                "<8sIIIIQQQQ16sQIII",
+                b"EFI PART", 0x0001_0000, 92, 0, 0, own, other, 34, total_sectors - 34,
+                disk_guid, entry_lba, gpt_entries, 128, entries_crc,
+            )
+        )
+        struct.pack_into("<I", header, 16, zlib.crc32(header))
+        return bytes(header)
+
+    backup = total_sectors - 33
+    img[sector_size : sector_size + 92] = gpt_header(1, total_sectors - 1, 2)
+    img[2 * sector_size : 2 * sector_size + len(entries)] = entries
+    img[backup * sector_size : backup * sector_size + len(entries)] = entries
+    last = (total_sectors - 1) * sector_size
+    img[last : last + 92] = gpt_header(total_sectors - 1, 1, backup)
+
+    p_off = part_start_lba * sector_size
+    bpb = bytearray(sector_size)
+    bpb[0:3] = b"\xEB\x3C\x90"
+    bpb[3:11] = b"FRANKEN "
+    struct.pack_into("<H", bpb, 11, sector_size)
+    bpb[13] = 1
+    struct.pack_into("<H", bpb, 14, rsvd_sectors)
+    bpb[16] = num_fats
+    struct.pack_into("<H", bpb, 17, root_entries)
+    struct.pack_into("<H", bpb, 19, part_sectors)
+    bpb[21] = 0xF8
+    struct.pack_into("<H", bpb, 22, fat_sectors)
+    struct.pack_into("<H", bpb, 24, 63)
+    struct.pack_into("<H", bpb, 26, 255)
+    struct.pack_into("<I", bpb, 28, part_start_lba)
+    bpb[36] = 0x80
+    bpb[38] = 0x29
+    struct.pack_into("<I", bpb, 39, disk_signature)
+    bpb[43:54] = b"FRANKENOS  "
+    bpb[54:62] = b"FAT16   "
+    bpb[510] = 0x55
+    bpb[511] = 0xAA
+    img[p_off : p_off + sector_size] = bpb
+
+    fat = [0] * (fat_sectors * sector_size // 2)
+    fat[0] = 0xFFF8
+    fat[1] = 0xFFFF
+    next_cluster = 2
+
+    def alloc_chain(payload: bytes) -> int:
+        nonlocal next_cluster
+        n_clus = max(1, (len(payload) + sector_size - 1) // sector_size)
+        first = next_cluster
+        if first + n_clus > part_sectors - data_start_rel + 2:
+            raise ValueError("ESP payload exceeds FAT data area")
+        for i in range(n_clus):
+            c = first + i
+            fat[c] = (c + 1) if i + 1 < n_clus else 0xFFFF
+            lba = part_start_lba + data_start_rel + (c - 2)
+            chunk = payload[i * sector_size : (i + 1) * sector_size]
+            img[lba * sector_size : lba * sector_size + len(chunk)] = chunk
+        next_cluster += n_clus
+        return first
+
+    def dir_entry(name83: bytes, attr: int, first_cluster: int, size: int) -> bytes:
+        entry = bytearray(32)
+        entry[0:11] = name83
+        entry[11] = attr
+        struct.pack_into("<H", entry, 26, first_cluster)
+        struct.pack_into("<I", entry, 28, size)
+        return bytes(entry)
+
+    efi_dir_c = next_cluster
+    fat[efi_dir_c] = 0xFFFF
+    next_cluster += 1
+    boot_dir_c = next_cluster
+    fat[boot_dir_c] = 0xFFFF
+    next_cluster += 1
+    fos_dir_c = next_cluster
+    fat[fos_dir_c] = 0xFFFF
+    next_cluster += 1
+
+    efi_file_c = alloc_chain(efi_bytes)
+    cfg_file_c = alloc_chain(boot_cfg_bytes)
+    extra_entry = b""
+    if workload_bytes is not None:
+        wk_c = alloc_chain(workload_bytes)
+        extra_entry = dir_entry(b"LAB05   IN ", 0x20, wk_c, len(workload_bytes))
+
+    def write_cluster(c: int, data: bytes) -> None:
+        lba = part_start_lba + data_start_rel + (c - 2)
+        img[lba * sector_size : lba * sector_size + len(data)] = data
+
+    root_off = (part_start_lba + rsvd_sectors + num_fats * fat_sectors) * sector_size
+    img[root_off : root_off + 32] = dir_entry(b"EFI        ", 0x10, efi_dir_c, 0)
+    write_cluster(
+        efi_dir_c,
+        dir_entry(b".          ", 0x10, efi_dir_c, 0)
+        + dir_entry(b"..         ", 0x10, 0, 0)
+        + dir_entry(b"BOOT       ", 0x10, boot_dir_c, 0)
+        + dir_entry(b"FOS        ", 0x10, fos_dir_c, 0),
+    )
+    write_cluster(
+        boot_dir_c,
+        dir_entry(b".          ", 0x10, boot_dir_c, 0)
+        + dir_entry(b"..         ", 0x10, efi_dir_c, 0)
+        + dir_entry(efi_filename_83, 0x20, efi_file_c, len(efi_bytes)),
+    )
+    write_cluster(
+        fos_dir_c,
+        dir_entry(b".          ", 0x10, fos_dir_c, 0)
+        + dir_entry(b"..         ", 0x10, efi_dir_c, 0)
+        + dir_entry(b"BOOT    CFG", 0x20, cfg_file_c, len(boot_cfg_bytes))
+        + extra_entry,
+    )
+    fat_bytes = struct.pack(f"<{len(fat)}H", *fat)
+    for copy_idx in range(num_fats):
+        f_off = (part_start_lba + rsvd_sectors + copy_idx * fat_sectors) * sector_size
+        img[f_off : f_off + len(fat_bytes)] = fat_bytes
+    dest.write_bytes(img)
+    return dest
+
+
+def serialize_permitted_inputs(
+    arch: str,
+    attempt_id: str,
+    seed: int,
+    raw_inputs: list[tuple[str, str]],
+) -> tuple[str, str]:
+    """Serialize ordered permitted inputs with contiguous seq=1..=N and SHA-256 chain (matches fos-lab)."""
+    if not raw_inputs:
+        raise ValueError("permitted input list must be non-empty")
+    total = len(raw_inputs)
+    prev = _sha256_bytes(f"lab05-inputs-v1|{arch}|{attempt_id}|{seed}|{total}".encode("utf-8"))
+    rows: list[str] = []
+    for idx, (kind, payload) in enumerate(raw_inputs, start=1):
+        digest = _sha256_bytes(f"{prev}|{idx}|{kind}|{payload}".encode("utf-8"))
+        rows.append(f"seq={idx}|kind={kind}|payload={payload}|prev={prev}|sha256={digest}")
+        prev = digest
+    text = f"total={total} head_sha256={prev}\n" + "\n".join(rows) + "\n"
+    return text, prev
+
+
+def compute_checkpoint_sha256(
+    checkpoint_tag: str,
+    checkpoint_icount: int,
+    checkpoint_stage: str,
+    snapshot_disk_sha256: str,
+    pre_checkpoint_markers: str,
+) -> str:
+    """Canonical checkpoint digest matching `fos_lab::qemu_capture::compute_checkpoint_sha256`."""
+    raw = (
+        f"lab05-ckpt-v2|{checkpoint_tag}|{checkpoint_icount}|{checkpoint_stage}|"
+        f"{snapshot_disk_sha256}|{pre_checkpoint_markers}"
+    )
+    return _sha256_bytes(raw.encode("utf-8"))
+
+
+def build_qemu_tcg_icount_argv(
+    arch: str,
+    qemu_bin: str,
+    firmware_path: str,
+    overlay_qcow2: Path,
+    rr_mode: str,
+    rr_log_path: Path,
+    *,
+    rrsnapshot: str = "init",
+    qmp_sock: Path | None = None,
+    cpu_override: str | None = None,
+) -> tuple[list[str], str, str, str]:
+    """Build pinned single-vCPU QEMU TCG `-icount` record/replay argv (`fos-bh532`)."""
+    if rr_mode not in ("record", "replay"):
+        raise ValueError(f"unsupported rr_mode `{rr_mode}`")
+    if arch == "x86_64":
+        machine = "q35"
+        cpu = cpu_override or "qemu64,+smep,+smap,+x2apic,+rdrand"
+    elif arch == "aarch64":
+        machine = "virt,gic-version=3"
+        cpu = cpu_override or "max"
+    else:
+        raise ValueError(f"unsupported arch `{arch}`")
+    icount_spec = f"shift=auto,rr={rr_mode},rrfile={rr_log_path},rrsnapshot={rrsnapshot}"
+    argv = [
+        qemu_bin,
+        "-machine", machine,
+        "-cpu", cpu,
+        "-m", "128M",
+        "-nographic",
+        "-serial", "stdio",
+        "-monitor", "none",
+        "-no-reboot",
+        "-nic", "none",
+        "-drive", f"if=pflash,format=raw,readonly=on,file={firmware_path}",
+        "-drive", f"file={overlay_qcow2},if=none,id=img-direct",
+        "-drive", "driver=blkreplay,if=none,image=img-direct,id=img-blkreplay",
+        "-device", "virtio-blk-pci,drive=img-blkreplay",
+        "-icount", icount_spec,
+    ]
+    if qmp_sock is not None:
+        argv.extend(["-qmp", f"unix:{qmp_sock},server=on,wait=off"])
+    return argv, machine, cpu, f"shift=auto,rr={rr_mode},rrsnapshot={rrsnapshot}"
+
+
+class QmpClient:
+    """Minimal stdlib Unix-socket QMP client for deterministic QEMU checkpoint capture/restore."""
+
+    def __init__(self, sock_path: Path, timeout: float = 15.0) -> None:
+        deadline = time.monotonic() + timeout
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        while True:
+            try:
+                self.sock.connect(str(sock_path))
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    self.sock.close()
+                    raise
+                time.sleep(0.05)
+        self.sock.settimeout(timeout)
+        self.stream = self.sock.makefile("rwb", buffering=0)
+        greeting = self._read_msg()
+        if "QMP" not in greeting:
+            self.close()
+            raise RuntimeError(f"unexpected QMP greeting: {greeting!r}")
+        self.cmd("qmp_capabilities")
+
+    def _read_msg(self) -> dict[str, object]:
+        line = self.stream.readline()
+        if not line:
+            raise EOFError("QMP connection closed")
+        return json.loads(line.decode("utf-8"))
+
+    def cmd(self, execute: str, arguments: dict[str, object] | None = None) -> dict[str, object]:
+        req: dict[str, object] = {"execute": execute}
+        if arguments is not None:
+            req["arguments"] = arguments
+        self.stream.write((json.dumps(req) + "\n").encode("utf-8"))
+        while True:
+            msg = self._read_msg()
+            if "return" in msg or "error" in msg:
+                return msg
+
+    def send_nowait(self, execute: str) -> None:
+        self.stream.write((json.dumps({"execute": execute}) + "\n").encode("utf-8"))
+
+    def close(self) -> None:
+        try:
+            self.stream.close()
+        finally:
+            self.sock.close()
+
+
+def _drain_fd_nonblocking(fd: int) -> bytes:
+    import os as _os
+    chunks = bytearray()
+    sel = selectors.DefaultSelector()
+    sel.register(fd, selectors.EVENT_READ)
+    try:
+        while sel.select(timeout=0.05):
+            chunk = _os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.extend(chunk)
+    finally:
+        sel.close()
+    return bytes(chunks)
+
+
+def record_qemu_tcg_capture(
+    capture_dir: Path,
+    arch: str,
+    efi_path: Path,
+    attempt_id: str,
+    *,
+    candidate_tree: str,
+    run_id: str,
+    seed: int = 77,
+    fault_policy: str = "none",
+    boot_cfg_extra: str = "",
+    workload_lines: list[str] | None = None,
+    permitted_inputs: list[tuple[str, str]] | None = None,
+    clearance: str = "Operator",
+    checkpoint_tag: str = "ckpt_after_loader",
+    checkpoint_stage: str = "loader",
+    timeout_sec: float = 35.0,
+) -> dict[str, object]:
+    """Record a real file-backed QEMU TCG icount guest run, replay cold + checkpoint, and emit
+    a complete v2 `QemuCaptureBundle` verifiable by `fos-lab verify-qemu-capture` (`fos-bh532`)."""
+    import os as _os
+
+    if arch not in VALID_ARCHES:
+        return {"status": "failed", "exit_code": 1, "error_code": "UnsupportedArch"}
+    probe = probe_host_qemu(arch)
+    qemu_bin = shutil.which(QEMU_BINARIES[arch])
+    qemu_img = shutil.which("qemu-img")
+    fw_path = find_edk2_firmware(arch)
+    missing: list[str] = []
+    if not probe.get("available") or qemu_bin is None:
+        missing.append(QEMU_BINARIES[arch])
+    if qemu_img is None:
+        missing.append("qemu-img")
+    if fw_path is None:
+        missing.append(f"edk2-{arch}-code.fd")
+    if not efi_path.is_file():
+        missing.append(str(efi_path))
+    if missing:
+        return {
+            "status": "did-not-run",
+            "exit_code": 2,
+            "error_code": "UnavailableRecordReplay",
+            "missing_prerequisites": missing,
+        }
+
+    capture_dir.mkdir(parents=True, exist_ok=True)
+    efi_bytes = efi_path.read_bytes()
+    guest_efi_copy = capture_dir / "guest.efi"
+    guest_efi_copy.write_bytes(efi_bytes)
+
+    cfg_text = f"attempt={attempt_id}\n" + boot_cfg_extra
+    workload_bytes = ("\n".join(workload_lines) + "\n").encode("ascii") if workload_lines is not None else None
+    efi_name_83 = b"BOOTX64 EFI" if arch == "x86_64" else b"BOOTAA64EFI"
+    disk_sig = int.from_bytes(hashlib.sha256(f"{arch}|{attempt_id}|{seed}".encode()).digest()[:4], "little")
+    initial_disk = capture_dir / "initial_disk.raw"
+    build_lab05_esp_image(
+        initial_disk, efi_bytes, efi_name_83, cfg_text.encode("ascii"), workload_bytes,
+        disk_signature=disk_sig,
+    )
+
+    overlay_qcow2 = capture_dir / "snapshot_disk.qcow2"
+    if overlay_qcow2.exists():
+        overlay_qcow2.unlink()
+    subprocess.run(
+        [qemu_img, "create", "-f", "qcow2", "-b", str(initial_disk.resolve()), "-F", "raw", str(overlay_qcow2)],
+        check=True, capture_output=True, timeout=20.0,
+    )
+    rr_log = capture_dir / "replay.bin"
+
+    # 1. Cold record (`rr=record,rrsnapshot=init`)
+    rec_argv, machine, cpu, icount_manifest = build_qemu_tcg_icount_argv(
+        arch, qemu_bin, fw_path, overlay_qcow2, "record", rr_log, rrsnapshot="init",
+    )
+    t0 = time.monotonic()
+    try:
+        rec_proc = subprocess.run(
+            rec_argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout_sec, check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        return {
+            "status": "failed",
+            "exit_code": 1,
+            "error_code": "QemuRecordTimeout",
+            "detail": f"record timed out after {timeout_sec}s (stdout_bytes={len(exc.stdout or b'')})",
+        }
+    rec_ms = int((time.monotonic() - t0) * 1000)
+    if rec_proc.returncode != 0 or not rr_log.is_file() or rr_log.stat().st_size == 0:
+        return {
+            "status": "failed",
+            "exit_code": 1,
+            "error_code": "QemuRecordFailed",
+            "detail": rec_proc.stderr.decode("utf-8", "replace").strip()[:240],
+        }
+    serial_cold_text = serial_text(rec_proc.stdout)
+    (capture_dir / "serial_cold.txt").write_text(serial_cold_text, encoding="utf-8")
+
+    # 2. Cold repeat replay + mid-boot QMP `savevm` checkpoint strictly after `FOS_BOOT:loader`!
+    qmp_save = capture_dir / "qmp_save.sock"
+    if qmp_save.exists():
+        qmp_save.unlink()
+    rep_argv, _, _, _ = build_qemu_tcg_icount_argv(
+        arch, qemu_bin, fw_path, overlay_qcow2, "replay", rr_log, rrsnapshot="init", qmp_sock=qmp_save,
+    )
+    t1 = time.monotonic()
+    p_rep = subprocess.Popen(rep_argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    ckpt_icount = 0
+    actual_ckpt_stage = checkpoint_stage
+    rep_buf = bytearray()
+    try:
+        qmp = QmpClient(qmp_save, timeout=15.0)
+        sel = selectors.DefaultSelector()
+        assert p_rep.stdout is not None
+        sel.register(p_rep.stdout, selectors.EVENT_READ)
+        deadline = time.monotonic() + timeout_sec
+        marker_trigger = f"FOS_BOOT:{checkpoint_stage}".encode("ascii")
+        while time.monotonic() < deadline:
+            if not sel.select(timeout=0.1):
+                if p_rep.poll() is not None:
+                    break
+                continue
+            chunk = _os.read(p_rep.stdout.fileno(), 4096)
+            if not chunk:
+                break
+            rep_buf.extend(chunk)
+            if ckpt_icount == 0 and marker_trigger in rep_buf:
+                qmp.cmd("stop")
+                # Drain every byte already emitted before the VM froze so we know the exact
+                # last stage started prior to `savevm`.
+                rep_buf.extend(_drain_fd_nonblocking(p_rep.stdout.fileno()))
+                pre_save_text = serial_text(bytes(rep_buf))
+                started_stages: list[str] = []
+                for ln in pre_save_text.split("\n"):
+                    s = ln.removesuffix("\r").strip(" \t")
+                    if s.startswith(MARKER_PREFIX):
+                        st = s[len(MARKER_PREFIX):].split(" ", 1)[0]
+                        if st in REQUIRED_STAGES:
+                            started_stages.append(st)
+                if started_stages:
+                    # Never claim `ready` as a pre-divergence checkpoint stage; cap at the last
+                    # non-terminal stage started before VM freeze.
+                    non_terminal = [st for st in started_stages if st != "ready"]
+                    if non_terminal:
+                        actual_ckpt_stage = non_terminal[-1]
+                qr = qmp.cmd("query-replay")
+                ic = qr.get("return", {}).get("icount") if isinstance(qr.get("return"), dict) else None
+                if isinstance(ic, int) and ic > 0:
+                    ckpt_icount = ic
+                qmp.cmd("human-monitor-command", {"command-line": f"savevm {checkpoint_tag}"})
+                qmp.cmd("cont")
+        sel.close()
+        qmp.close()
+        _, rep_err = p_rep.communicate(timeout=15.0)
+    except Exception as exc:
+        p_rep.kill()
+        p_rep.communicate()
+        return {"status": "failed", "exit_code": 1, "error_code": "QemuColdRepeatFailed", "detail": str(exc)}
+    finally:
+        if qmp_save.exists():
+            qmp_save.unlink()
+    rep_ms = int((time.monotonic() - t1) * 1000)
+    if p_rep.returncode != 0 or ckpt_icount <= 0:
+        return {
+            "status": "failed",
+            "exit_code": 1,
+            "error_code": "CheckpointCaptureFailed",
+            "detail": f"rc={p_rep.returncode} ckpt_icount={ckpt_icount} err={rep_err.decode('utf-8','replace').strip()[:200]}",
+        }
+    serial_repeat_text = serial_text(bytes(rep_buf))
+    (capture_dir / "serial_cold_repeat.txt").write_text(serial_repeat_text, encoding="utf-8")
+
+    # 3. Restore directly from the verified mid-boot checkpoint (`checkpoint_tag`)!
+    t2 = time.monotonic()
+    restored_icount = ckpt_icount
+    if arch == "aarch64":
+        ckpt_argv, _, _, _ = build_qemu_tcg_icount_argv(
+            arch, qemu_bin, fw_path, overlay_qcow2, "replay", rr_log, rrsnapshot=checkpoint_tag,
+        )
+        p_ck = subprocess.run(ckpt_argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout_sec, check=False)
+        if p_ck.returncode != 0:
+            return {
+                "status": "failed",
+                "exit_code": 1,
+                "error_code": "CheckpointRestoreFailed",
+                "detail": p_ck.stderr.decode("utf-8", "replace").strip()[:240],
+            }
+        serial_ckpt_text = serial_text(p_ck.stdout)
+    else:
+        qmp_load = capture_dir / "qmp_load.sock"
+        if qmp_load.exists():
+            qmp_load.unlink()
+        ckpt_argv, _, _, _ = build_qemu_tcg_icount_argv(
+            arch, qemu_bin, fw_path, overlay_qcow2, "replay", rr_log, rrsnapshot="init", qmp_sock=qmp_load,
+        )
+        p_ck = subprocess.Popen(ckpt_argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            q2 = QmpClient(qmp_load, timeout=15.0)
+            q2.cmd("stop")
+            lv = q2.cmd("human-monitor-command", {"command-line": f"loadvm {checkpoint_tag}"})
+            if "error" in lv:
+                raise RuntimeError(f"loadvm error: {lv}")
+            qr2 = q2.cmd("query-replay")
+            ic2 = qr2.get("return", {}).get("icount") if isinstance(qr2.get("return"), dict) else None
+            if isinstance(ic2, int):
+                restored_icount = ic2
+            assert p_ck.stdout is not None
+            _drain_fd_nonblocking(p_ck.stdout.fileno())
+            q2.send_nowait("cont")
+            q2.close()
+            ck_out, ck_err = p_ck.communicate(timeout=timeout_sec)
+        except Exception as exc:
+            p_ck.kill()
+            p_ck.communicate()
+            return {"status": "failed", "exit_code": 1, "error_code": "CheckpointRestoreFailed", "detail": str(exc)}
+        finally:
+            if qmp_load.exists():
+                qmp_load.unlink()
+        if p_ck.returncode != 0 or restored_icount != ckpt_icount:
+            return {
+                "status": "failed",
+                "exit_code": 1,
+                "error_code": "CheckpointRestoreMismatch",
+                "detail": f"rc={p_ck.returncode} restored_icount={restored_icount} expected={ckpt_icount} err={ck_err.decode('utf-8','replace').strip()[:200]}",
+            }
+        serial_ckpt_text = serial_text(ck_out)
+    ckpt_ms = int((time.monotonic() - t2) * 1000)
+    (capture_dir / "serial_ckpt.txt").write_text(serial_ckpt_text, encoding="utf-8")
+
+    # 4. Write permitted inputs log, extracted markers, and canonical v2 capture manifest!
+    inputs_list = permitted_inputs if permitted_inputs is not None else [("boot_cfg", f"attempt={attempt_id}")]
+    inputs_text, inputs_head = serialize_permitted_inputs(arch, attempt_id, seed, inputs_list)
+    (capture_dir / "inputs.txt").write_text(inputs_text, encoding="utf-8")
+
+    marker_lines = [
+        ln.removesuffix("\r").strip(" \t")
+        for ln in serial_cold_text.split("\n")
+        if ln.removesuffix("\r").strip(" \t").startswith(MARKER_PREFIX)
+    ]
+    markers_text = ("\n".join(marker_lines) + "\n") if marker_lines else ""
+    (capture_dir / "markers.txt").write_text(markers_text, encoding="utf-8")
+
+    # Reconcile actual_ckpt_stage cleanly against the post-checkpoint observed marker stream:
+    # if the first FOS_BOOT line in serial_ckpt_text is stage K (on a clean or multi-stage boot),
+    # then every stage strictly preceding K was completed prior to restore.
+    ckpt_marker_lines = [
+        ln.removesuffix("\r").strip(" \t")
+        for ln in serial_ckpt_text.split("\n")
+        if ln.removesuffix("\r").strip(" \t").startswith(MARKER_PREFIX)
+    ]
+    if ckpt_marker_lines:
+        first_post = ckpt_marker_lines[0][len(MARKER_PREFIX):].split(" ", 1)[0]
+        if first_post in REQUIRED_STAGES:
+            pos = REQUIRED_STAGES.index(first_post)
+            # Only advance stage on clean/in-order progression; for an out-of-order `ready`
+            # immediately after `loader`, keep `actual_ckpt_stage` (e.g. `loader`)!
+            cold_stages_order = [
+                ml[len(MARKER_PREFIX):].split(" ", 1)[0] for ml in marker_lines
+            ]
+            if pos > 0 and cold_stages_order[:pos] == list(REQUIRED_STAGES[:pos]):
+                actual_ckpt_stage = REQUIRED_STAGES[pos - 1]
+
+    pre_stages_count = REQUIRED_STAGES.index(actual_ckpt_stage) + 1 if actual_ckpt_stage in REQUIRED_STAGES else 0
+    pre_prefix = "\n".join(marker_lines[:pre_stages_count])
+    snap_sha = _sha256_file(overlay_qcow2)
+    ckpt_sha = compute_checkpoint_sha256(checkpoint_tag, ckpt_icount, actual_ckpt_stage, snap_sha, pre_prefix)
+
+    manifest_rows = [
+        ("schema", "2"),
+        ("capture_origin", "qemu_tcg_icount"),
+        ("evidence_class", "NativeQemuTcg"),
+        ("arch", arch),
+        ("candidate_tree", candidate_tree),
+        ("run_id", run_id),
+        ("attempt_id", attempt_id),
+        ("emulator_bin", QEMU_BINARIES[arch]),
+        ("emulator_version", str(probe["version_line"])),
+        ("machine", machine),
+        ("cpu", cpu),
+        ("icount_spec", icount_manifest),
+        ("devices", "pflash-code-ro,virtio-blk-blkreplay,serial-stdio"),
+        ("firmware_sha256", _sha256_file(Path(fw_path))),
+        ("guest_binary_sha256", _sha256_file(guest_efi_copy)),
+        ("guest_signing_authority", "local_controlled_boot_image"),
+        ("initial_disk_sha256", _sha256_file(initial_disk)),
+        ("initial_vars_sha256", "none"),
+        ("snapshot_disk_sha256", snap_sha),
+        ("rr_log_sha256", _sha256_file(rr_log)),
+        ("rr_log_bytes", str(rr_log.stat().st_size)),
+        ("seed", str(seed)),
+        ("fault_policy", fault_policy),
+        ("unrecorded_inputs_allowed", "false"),
+        ("clearance", clearance),
+        ("retention_policy", "local_7d_no_egress"),
+        ("checkpoint_tag", checkpoint_tag),
+        ("checkpoint_icount", str(ckpt_icount)),
+        ("checkpoint_stage", actual_ckpt_stage),
+        ("checkpoint_sha256", ckpt_sha),
+        ("inputs_sha256", _sha256_bytes(inputs_text.encode("utf-8"))),
+        ("serial_cold_sha256", _sha256_bytes(serial_cold_text.encode("utf-8"))),
+        ("serial_cold_repeat_sha256", _sha256_bytes(serial_repeat_text.encode("utf-8"))),
+        ("serial_ckpt_sha256", _sha256_bytes(serial_ckpt_text.encode("utf-8"))),
+        ("markers_sha256", _sha256_bytes(markers_text.encode("utf-8"))),
+        ("oracle_version", ORACLE_V2),
+        ("oracle_coverage_limit", ORACLE_COVERAGE_LIMIT),
+        ("replay_gap", "none"),
+    ]
+    manifest_text = "\n".join(f"{k}={v}" for k, v in manifest_rows) + "\n"
+    (capture_dir / "capture_manifest.txt").write_text(manifest_text, encoding="utf-8")
+
+    cold_judge = parse_and_judge_markers(serial_cold_text, arch, attempt_id)
+    repeat_judge = parse_and_judge_markers(serial_repeat_text, arch, attempt_id)
+    return {
+        "status": "passed",
+        "exit_code": 0,
+        "evidence_class": "NativeQemuTcg",
+        "arch": arch,
+        "attempt_id": attempt_id,
+        "capture_dir": str(capture_dir),
+        "manifest_sha256": _sha256_bytes(manifest_text.encode("utf-8")),
+        "guest_binary_sha256": _sha256_file(guest_efi_copy),
+        "firmware_sha256": _sha256_file(Path(fw_path)),
+        "initial_disk_sha256": _sha256_file(initial_disk),
+        "snapshot_disk_sha256": snap_sha,
+        "rr_log_sha256": _sha256_file(rr_log),
+        "rr_log_bytes": rr_log.stat().st_size,
+        "inputs_count": len(inputs_list),
+        "inputs_head_sha256": inputs_head,
+        "checkpoint_tag": checkpoint_tag,
+        "checkpoint_icount": ckpt_icount,
+        "checkpoint_stage": actual_ckpt_stage,
+        "cold_verdict": cold_judge["verdict"],
+        "cold_error_code": cold_judge.get("error_code"),
+        "cold_repeat_identical": (
+            cold_judge["verdict"] == repeat_judge["verdict"]
+            and cold_judge.get("error_code") == repeat_judge.get("error_code")
+            and cold_judge.get("stages_passed") == repeat_judge.get("stages_passed")
+        ),
+        "record_ms": rec_ms,
+        "cold_repeat_ms": rep_ms,
+        "checkpoint_restore_ms": ckpt_ms,
+        "oracle_version": ORACLE_V2,
+        "oracle_coverage_limit": ORACLE_COVERAGE_LIMIT,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="LAB.06 G0 readiness verifier (fos-3z000).")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1048,7 +1732,35 @@ def main(argv: list[str] | None = None) -> int:
     p_qs.add_argument("--image", default=None, help="Optional boot image path; when set, requires existing file")
     p_qs.add_argument("--require-image", action="store_true", help="Refuse launch with did-not-run if --image is missing")
 
+    p_qc = sub.add_parser("qemu-capture")
+    p_qc.add_argument("--arch", choices=("x86_64", "aarch64"), required=True)
+    p_qc.add_argument("--efi", type=Path, required=True)
+    p_qc.add_argument("--out", type=Path, required=True)
+    p_qc.add_argument("--attempt", required=True)
+    p_qc.add_argument("--tree", default="0" * 40)
+    p_qc.add_argument("--run-id", default="lab06-capture")
+    p_qc.add_argument("--seed", type=int, default=77)
+    p_qc.add_argument("--fault-policy", default="none")
+    p_qc.add_argument("--clearance", choices=("Public", "Operator", "PrivateSecret"), default="Operator")
+    p_qc.add_argument("--timeout", type=float, default=35.0)
+
     args = parser.parse_args(argv)
+
+    if args.cmd == "qemu-capture":
+        res = record_qemu_tcg_capture(
+            args.out,
+            args.arch,
+            args.efi,
+            args.attempt,
+            candidate_tree=args.tree,
+            run_id=args.run_id,
+            seed=args.seed,
+            fault_policy=args.fault_policy,
+            clearance=args.clearance,
+            timeout_sec=args.timeout,
+        )
+        print(json.dumps(res, indent=2, sort_keys=True))
+        return int(res["exit_code"])
 
     if args.cmd == "qemu-smoke":
         res = run_qemu_boot_attempt(

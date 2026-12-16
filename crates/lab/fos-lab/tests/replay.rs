@@ -1263,9 +1263,631 @@ fn pipe_real_driver_output_into_a_separate_replayer() {
         g1.status.code()
     );
     assert!(
-        g1_out.contains("\"cases_total\": 12")
-            && g1_out.contains("\"cases_passed\": 12")
+        g1_out.contains("\"cases_total\": 13")
+            && g1_out.contains("\"cases_passed\": 13")
             && g1_out.contains("\"cases_failed\": 0"),
-        "LAB.05 E2E summary did not report 12/12 clean passes:\n{g1_out}"
+        "LAB.05 E2E summary did not report 13/13 clean passes:\n{g1_out}"
     );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_test_qemu_bundle(
+    dir: &std::path::Path,
+    arch: &str,
+    attempt: &str,
+    raw_inputs: &[(fos_lab::qemu_capture::PermittedInputKind, String)],
+    serial_cold: &str,
+    serial_cold_repeat: &str,
+    serial_ckpt: &str,
+    checkpoint_stage: &str,
+    checkpoint_icount: u64,
+    replay_gap: &str,
+    clearance: fos_lab::qemu_capture::ClearanceTier,
+) -> fos_lab::qemu_capture::QemuCaptureManifest {
+    use fos_lab::crashpack::sha256_hex;
+    use fos_lab::qemu_capture::{
+        CAPTURE_ORIGIN_QEMU_TCG, CAPTURE_SCHEMA_V2, EVIDENCE_CLASS_NATIVE_QEMU_TCG, ORACLE_V2,
+        QemuCaptureManifest, SIGNING_LOCAL_CONTROLLED, compute_checkpoint_sha256,
+        extract_boot_marker_lines, serialize_permitted_inputs,
+    };
+
+    std::fs::create_dir_all(dir).unwrap();
+    let guest_bytes = format!("fake-efi-binary-{arch}-v1").into_bytes();
+    let disk_bytes = format!("fake-esp-disk-{arch}-{}", raw_inputs.len()).into_bytes();
+    let snap_bytes = format!("fake-qcow2-snap-{arch}-{checkpoint_icount}").into_bytes();
+    let rr_bytes = format!("fake-rr-bin-{arch}-{}", raw_inputs.len()).into_bytes();
+    let fw_sha = sha256_hex(format!("edk2-{arch}-pinned").as_bytes());
+    let (inputs_text, _head) = serialize_permitted_inputs(arch, attempt, 77, raw_inputs).unwrap();
+    let extracted = extract_boot_marker_lines(serial_cold);
+    let markers_text = if extracted.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", extracted.join("\n"))
+    };
+    let pre_count = match checkpoint_stage {
+        "cold" => 0,
+        "loader" => 1,
+        "handoff" => 2,
+        _ => 1,
+    };
+    let pre_prefix = extracted
+        .iter()
+        .take(pre_count)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n");
+    let snap_sha = sha256_hex(&snap_bytes);
+    let ckpt_sha = compute_checkpoint_sha256(
+        "ckpt_after_loader",
+        checkpoint_icount,
+        checkpoint_stage,
+        &snap_sha,
+        &pre_prefix,
+    );
+    std::fs::write(dir.join("guest.efi"), &guest_bytes).unwrap();
+    std::fs::write(dir.join("initial_disk.raw"), &disk_bytes).unwrap();
+    std::fs::write(dir.join("snapshot_disk.qcow2"), &snap_bytes).unwrap();
+    std::fs::write(dir.join("replay.bin"), &rr_bytes).unwrap();
+    std::fs::write(dir.join("inputs.txt"), &inputs_text).unwrap();
+    std::fs::write(dir.join("markers.txt"), &markers_text).unwrap();
+    std::fs::write(dir.join("serial_cold.txt"), serial_cold).unwrap();
+    std::fs::write(dir.join("serial_cold_repeat.txt"), serial_cold_repeat).unwrap();
+    std::fs::write(dir.join("serial_ckpt.txt"), serial_ckpt).unwrap();
+
+    let manifest = QemuCaptureManifest {
+        schema: CAPTURE_SCHEMA_V2,
+        capture_origin: CAPTURE_ORIGIN_QEMU_TCG.to_string(),
+        evidence_class: EVIDENCE_CLASS_NATIVE_QEMU_TCG.to_string(),
+        arch: arch.to_string(),
+        candidate_tree: "a29611158654b467a840563418e00c791852f4bd".to_string(),
+        run_id: format!("lab05-unit-{arch}"),
+        attempt_id: attempt.to_string(),
+        emulator_bin: if arch == "x86_64" {
+            "qemu-system-x86_64".to_string()
+        } else {
+            "qemu-system-aarch64".to_string()
+        },
+        emulator_version: "QEMU emulator version 11.1.3".to_string(),
+        machine: if arch == "x86_64" {
+            "q35".to_string()
+        } else {
+            "virt,gic-version=3".to_string()
+        },
+        cpu: if arch == "x86_64" {
+            "qemu64,+smep,+smap,+x2apic,+rdrand".to_string()
+        } else {
+            "max".to_string()
+        },
+        icount_spec: "shift=auto,rr=record,rrsnapshot=init".to_string(),
+        devices: "pflash-code-ro,virtio-blk-blkreplay,serial-stdio".to_string(),
+        firmware_sha256: fw_sha,
+        guest_binary_sha256: sha256_hex(&guest_bytes),
+        guest_signing_authority: SIGNING_LOCAL_CONTROLLED.to_string(),
+        initial_disk_sha256: sha256_hex(&disk_bytes),
+        initial_vars_sha256: "none".to_string(),
+        snapshot_disk_sha256: snap_sha,
+        rr_log_sha256: sha256_hex(&rr_bytes),
+        rr_log_bytes: rr_bytes.len() as u64,
+        seed: 77,
+        fault_policy: "lab_boot_order_v1".to_string(),
+        unrecorded_inputs_allowed: false,
+        clearance,
+        retention_policy: "local_7d_no_egress".to_string(),
+        checkpoint_tag: "ckpt_after_loader".to_string(),
+        checkpoint_icount,
+        checkpoint_stage: checkpoint_stage.to_string(),
+        checkpoint_sha256: ckpt_sha,
+        inputs_sha256: sha256_hex(inputs_text.as_bytes()),
+        serial_cold_sha256: sha256_hex(serial_cold.as_bytes()),
+        serial_cold_repeat_sha256: sha256_hex(serial_cold_repeat.as_bytes()),
+        serial_ckpt_sha256: sha256_hex(serial_ckpt.as_bytes()),
+        markers_sha256: sha256_hex(markers_text.as_bytes()),
+        oracle_version: ORACLE_V2.to_string(),
+        oracle_coverage_limit:
+            "single-vcpu-tcg-icount;excludes-physical-smp-timing;no-hardware-signoff".to_string(),
+        replay_gap: replay_gap.to_string(),
+    };
+    std::fs::write(
+        dir.join("capture_manifest.txt"),
+        manifest.to_canonical_text(),
+    )
+    .unwrap();
+    manifest
+}
+
+#[test]
+fn crashpack_never_grants_native_provenance_from_flags_or_generated_bytes() {
+    use fos_lab::crashpack::{
+        CrashpackEmbedding, CrashpackError, CrashpackSpec, replay_crashpack,
+        verify_crashpack_before_exec, write_crashpack,
+    };
+
+    let tmp = std::env::temp_dir().join(format!("fos-lab05-native-refusal-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // Direct write_crashpack refuses CrashpackEmbedding::Native unconditionally.
+    let err = write_crashpack(
+        &tmp.join("forged"),
+        &CrashpackSpec {
+            embedding: CrashpackEmbedding::Native,
+            build_id: "unbound",
+            seed: 1,
+            oracle_fired: "o",
+            first_bad_transition: "t",
+            config: "c\n",
+            schedule_text: "0:noop:0\n",
+            fault_plan: "f\n",
+            trace: "dummy\n",
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, CrashpackError::UnverifiedNativeProvenance);
+
+    // Typed negative fixture succeeds as SimulatedNegativeFixture (NOT Native) and refuses schedule replay.
+    let neg_dir = tmp.join("neg_fixture");
+    let m = write_crashpack(
+        &neg_dir,
+        &CrashpackSpec {
+            embedding: CrashpackEmbedding::SimulatedNegativeFixture,
+            build_id: "unbound",
+            seed: 1,
+            oracle_fired: "o",
+            first_bad_transition: "t",
+            config: "c\n",
+            schedule_text: "0:noop:0\n",
+            fault_plan: "f\n",
+            trace: "fixture_kind=simulated_non_replayable_trace_ring\n",
+        },
+    )
+    .unwrap();
+    assert_eq!(m.embedding, CrashpackEmbedding::SimulatedNegativeFixture);
+    assert!(!m.replayable);
+    assert_eq!(
+        replay_crashpack(&neg_dir).unwrap_err(),
+        CrashpackError::NonReplayableFixture
+    );
+
+    // Manually forging embedding=Native in manifest.txt is refused BEFORE execution!
+    let forged_manifest = std::fs::read_to_string(neg_dir.join("manifest.txt"))
+        .unwrap()
+        .replace("embedding=SimulatedNegativeFixture", "embedding=Native");
+    std::fs::write(neg_dir.join("manifest.txt"), forged_manifest).unwrap();
+    assert_eq!(
+        verify_crashpack_before_exec(&neg_dir).unwrap_err(),
+        CrashpackError::UnverifiedNativeProvenance
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn qemu_capture_verifies_identity_restore_position_gaps_and_access_refusal() {
+    use fos_lab::crashpack::sha256_hex;
+    use fos_lab::qemu_capture::{
+        CaptureVerifyPolicy, ClearanceTier, GuestBootVerdict, PermittedInputKind, QemuCaptureError,
+        verify_qemu_capture_dir,
+    };
+
+    let tmp = std::env::temp_dir().join(format!("fos-lab05-qcap-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    for arch in ["x86_64", "aarch64"] {
+        let attempt = format!("att-{arch}-order");
+        let cold = format!(
+            "UEFI firmware\nFOS_BOOT:loader arch={arch} attempt={attempt} slot=0 trial=0 exit_boot_services=1 ok\nFOS_BOOT:ready arch={arch} attempt={attempt} fault=order_before_handoff ok\n"
+        );
+        let ckpt =
+            format!("FOS_BOOT:ready arch={arch} attempt={attempt} fault=order_before_handoff ok\n");
+        let inputs = vec![
+            (PermittedInputKind::BootCfg, format!("attempt={attempt}")),
+            (PermittedInputKind::WorkloadNop, "pad0".to_string()),
+            (
+                PermittedInputKind::WorkloadCheckpoint,
+                "after_loader".to_string(),
+            ),
+            (
+                PermittedInputKind::WorkloadOrderFault,
+                "ready_before_handoff".to_string(),
+            ),
+            (
+                PermittedInputKind::WorkloadDecoyRefusal,
+                "decoy_same_exit".to_string(),
+            ),
+        ];
+
+        let dir = tmp.join(format!("valid-{arch}"));
+        let manifest = write_test_qemu_bundle(
+            &dir,
+            arch,
+            &attempt,
+            &inputs,
+            &cold,
+            &cold,
+            &ckpt,
+            "loader",
+            912_345,
+            "none",
+            ClearanceTier::Operator,
+        );
+
+        let policy = CaptureVerifyPolicy {
+            caller_clearance: ClearanceTier::Operator,
+            expected_arch: Some(arch.to_string()),
+            expected_tree: Some(manifest.candidate_tree.clone()),
+            expected_firmware_sha256: Some(manifest.firmware_sha256.clone()),
+            expected_guest_binary_sha256: Some(manifest.guest_binary_sha256.clone()),
+            ..CaptureVerifyPolicy::default()
+        };
+        let verified = verify_qemu_capture_dir(&dir, &policy).unwrap();
+        assert!(verified.replay_reproduced_twice);
+        assert!(verified.checkpoint_reproduced);
+        assert_eq!(
+            verified.cold_verdict.violated_transition(),
+            Some(format!("StageOutOfOrder:{arch}:expected_handoff_got_ready").as_str())
+        );
+        assert!(matches!(
+            verified.checkpoint_verdict,
+            Some(GuestBootVerdict::Failed { .. })
+        ));
+
+        // 1. Access refusal: Public caller cannot read Operator capture!
+        let mut low_pol = policy.clone();
+        low_pol.caller_clearance = ClearanceTier::Public;
+        assert_eq!(
+            verify_qemu_capture_dir(&dir, &low_pol).unwrap_err(),
+            QemuCaptureError::AccessRefused {
+                required: ClearanceTier::Operator,
+                caller: ClearanceTier::Public
+            }
+        );
+
+        // 2. Stale guest binary refusal.
+        let mut stale_pol = policy.clone();
+        stale_pol.expected_guest_binary_sha256 = Some(sha256_hex(b"newer-guest-efi"));
+        assert!(matches!(
+            verify_qemu_capture_dir(&dir, &stale_pol).unwrap_err(),
+            QemuCaptureError::StaleGuestBinary { .. }
+        ));
+
+        // 3. Wrong architecture refusal.
+        let mut wrong_arch = policy.clone();
+        wrong_arch.expected_arch = Some(
+            if arch == "x86_64" {
+                "aarch64"
+            } else {
+                "x86_64"
+            }
+            .into(),
+        );
+        assert!(matches!(
+            verify_qemu_capture_dir(&dir, &wrong_arch).unwrap_err(),
+            QemuCaptureError::ArchMismatch { .. }
+        ));
+
+        // 4. One modified disk byte refused before replay!
+        let mut disk = std::fs::read(dir.join("initial_disk.raw")).unwrap();
+        disk[0] ^= 0xff;
+        std::fs::write(dir.join("initial_disk.raw"), &disk).unwrap();
+        assert!(matches!(
+            verify_qemu_capture_dir(&dir, &policy).unwrap_err(),
+            QemuCaptureError::DigestMismatch {
+                file: "initial_disk.raw",
+                ..
+            }
+        ));
+        disk[0] ^= 0xff;
+        std::fs::write(dir.join("initial_disk.raw"), &disk).unwrap();
+
+        // 5. Modified checkpoint snapshot refused!
+        let mut snap = std::fs::read(dir.join("snapshot_disk.qcow2")).unwrap();
+        snap[0] ^= 0x01;
+        std::fs::write(dir.join("snapshot_disk.qcow2"), &snap).unwrap();
+        assert!(matches!(
+            verify_qemu_capture_dir(&dir, &policy).unwrap_err(),
+            QemuCaptureError::DigestMismatch {
+                file: "snapshot_disk.qcow2",
+                ..
+            }
+        ));
+        snap[0] ^= 0x01;
+        std::fs::write(dir.join("snapshot_disk.qcow2"), &snap).unwrap();
+
+        // 6. Generated-event substitution refused!
+        let gen_dir = tmp.join(format!("gen-{arch}"));
+        let mut gen_m = write_test_qemu_bundle(
+            &gen_dir,
+            arch,
+            &attempt,
+            &inputs,
+            &cold,
+            &cold,
+            &ckpt,
+            "loader",
+            912_345,
+            "none",
+            ClearanceTier::Operator,
+        );
+        gen_m.capture_origin = "generated_fixture".to_string();
+        std::fs::write(
+            gen_dir.join("capture_manifest.txt"),
+            gen_m.to_canonical_text(),
+        )
+        .unwrap();
+        assert!(matches!(
+            verify_qemu_capture_dir(&gen_dir, &policy).unwrap_err(),
+            QemuCaptureError::GeneratedEventSubstitution { .. }
+        ));
+
+        // 7. Public validation key authorizing an external executable refused!
+        let ext_dir = tmp.join(format!("ext-{arch}"));
+        let mut ext_m = write_test_qemu_bundle(
+            &ext_dir,
+            arch,
+            &attempt,
+            &inputs,
+            &cold,
+            &cold,
+            &ckpt,
+            "loader",
+            912_345,
+            "none",
+            ClearanceTier::Operator,
+        );
+        ext_m.guest_signing_authority = "public_fixture_key_external_exec".to_string();
+        std::fs::write(
+            ext_dir.join("capture_manifest.txt"),
+            ext_m.to_canonical_text(),
+        )
+        .unwrap();
+        assert!(matches!(
+            verify_qemu_capture_dir(&ext_dir, &policy).unwrap_err(),
+            QemuCaptureError::UnauthorizedExternalExecutable { .. }
+        ));
+
+        // 8. Input sequence gap refused even if manifest inputs_sha256 is updated!
+        let gap_dir = tmp.join(format!("gap-{arch}"));
+        let mut gap_m = write_test_qemu_bundle(
+            &gap_dir,
+            arch,
+            &attempt,
+            &inputs,
+            &cold,
+            &cold,
+            &ckpt,
+            "loader",
+            912_345,
+            "none",
+            ClearanceTier::Operator,
+        );
+        let raw_in = std::fs::read_to_string(gap_dir.join("inputs.txt")).unwrap();
+        let gapped: String = raw_in
+            .lines()
+            .filter(|l| !l.starts_with("seq=2|"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(gap_dir.join("inputs.txt"), &gapped).unwrap();
+        gap_m.inputs_sha256 = sha256_hex(gapped.as_bytes());
+        std::fs::write(
+            gap_dir.join("capture_manifest.txt"),
+            gap_m.to_canonical_text(),
+        )
+        .unwrap();
+        assert_eq!(
+            verify_qemu_capture_dir(&gap_dir, &policy).unwrap_err(),
+            QemuCaptureError::InputSequenceGap {
+                missing_seq: 2,
+                observed_seq: 3
+            }
+        );
+
+        // 9. Restore position at/after divergence refused!
+        let bad_pos_dir = tmp.join(format!("badpos-{arch}"));
+        write_test_qemu_bundle(
+            &bad_pos_dir,
+            arch,
+            &attempt,
+            &inputs,
+            &cold,
+            &cold,
+            &ckpt,
+            "handoff",
+            912_345,
+            "none",
+            ClearanceTier::Operator,
+        );
+        assert!(matches!(
+            verify_qemu_capture_dir(&bad_pos_dir, &policy).unwrap_err(),
+            QemuCaptureError::InvalidRestorePosition { .. }
+        ));
+
+        // 10. Unredacted canary in serial log refused!
+        let leak_dir = tmp.join(format!("leak-{arch}"));
+        let leaky_cold = format!("{cold}CANARY_SECRET_LEAK\n");
+        write_test_qemu_bundle(
+            &leak_dir,
+            arch,
+            &attempt,
+            &inputs,
+            &leaky_cold,
+            &leaky_cold,
+            &ckpt,
+            "loader",
+            912_345,
+            "none",
+            ClearanceTier::Operator,
+        );
+        assert_eq!(
+            verify_qemu_capture_dir(&leak_dir, &policy).unwrap_err(),
+            QemuCaptureError::UnredactedSecret {
+                file: "serial_cold.txt"
+            }
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn qemu_minimization_rejects_same_exit_decoy_changed_oracle_and_preserves_smp_gap() {
+    use fos_lab::qemu_capture::{
+        CaptureVerifyPolicy, ClearanceTier, ORACLE_V2, ORACLE_V3_STRICT_GUARD, PermittedInputKind,
+        QemuCaptureError, judge_guest_boot_markers, verify_qemu_minimization,
+    };
+
+    let tmp = std::env::temp_dir().join(format!("fos-lab05-qmin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    for arch in ["x86_64", "aarch64"] {
+        let attempt = format!("min-{arch}");
+        let cold_order = format!(
+            "FOS_BOOT:loader arch={arch} attempt={attempt} slot=0 trial=0 exit_boot_services=1 ok\nFOS_BOOT:ready arch={arch} attempt={attempt} fault=order_before_handoff ok\n"
+        );
+        let ckpt_order =
+            format!("FOS_BOOT:ready arch={arch} attempt={attempt} fault=order_before_handoff ok\n");
+        let orig_inputs = vec![
+            (PermittedInputKind::BootCfg, format!("attempt={attempt}")),
+            (PermittedInputKind::WorkloadNop, "pad0".to_string()),
+            (PermittedInputKind::WorkloadNop, "pad1".to_string()),
+            (
+                PermittedInputKind::WorkloadOrderFault,
+                "ready_before_handoff".to_string(),
+            ),
+            (
+                PermittedInputKind::WorkloadDecoyRefusal,
+                "decoy_same_exit".to_string(),
+            ),
+        ];
+        let min_inputs = vec![
+            (PermittedInputKind::BootCfg, format!("attempt={attempt}")),
+            (
+                PermittedInputKind::WorkloadOrderFault,
+                "ready_before_handoff".to_string(),
+            ),
+        ];
+
+        let orig_dir = tmp.join(format!("orig-{arch}"));
+        let min_dir = tmp.join(format!("min-{arch}"));
+        write_test_qemu_bundle(
+            &orig_dir,
+            arch,
+            &attempt,
+            &orig_inputs,
+            &cold_order,
+            &cold_order,
+            &ckpt_order,
+            "loader",
+            500_000,
+            "none",
+            ClearanceTier::Operator,
+        );
+        write_test_qemu_bundle(
+            &min_dir,
+            arch,
+            &attempt,
+            &min_inputs,
+            &cold_order,
+            &cold_order,
+            &ckpt_order,
+            "loader",
+            420_000,
+            "none",
+            ClearanceTier::Operator,
+        );
+
+        let policy = CaptureVerifyPolicy::default();
+        let report = verify_qemu_minimization(&orig_dir, &min_dir, &policy).unwrap();
+        assert_eq!(report.original_input_count, 5);
+        assert_eq!(report.minimized_input_count, 2);
+        assert!(report.reproduced_twice);
+        assert!(report.checkpoint_reproduced);
+        assert!(report.simulated_regression_extracted);
+        assert_eq!(report.replay_gap, None);
+        assert_eq!(
+            report.violated_transition,
+            format!("StageOutOfOrder:{arch}:expected_handoff_got_ready")
+        );
+
+        // Same-exit-code decoy (BootStageFailed exit 1 instead of StageOutOfOrder exit 1) MUST be rejected!
+        let decoy_dir = tmp.join(format!("decoy-{arch}"));
+        let cold_decoy = format!(
+            "FOS_BOOT:loader arch={arch} attempt={attempt} slot=0 trial=0 exit_boot_services=1 ok\nFOS_BOOT:handoff arch={arch} attempt={attempt} reason=decoy_same_exit fail\n"
+        );
+        let ckpt_decoy =
+            format!("FOS_BOOT:handoff arch={arch} attempt={attempt} reason=decoy_same_exit fail\n");
+        let decoy_inputs = vec![
+            (PermittedInputKind::BootCfg, format!("attempt={attempt}")),
+            (
+                PermittedInputKind::WorkloadDecoyRefusal,
+                "decoy_same_exit".to_string(),
+            ),
+        ];
+        write_test_qemu_bundle(
+            &decoy_dir,
+            arch,
+            &attempt,
+            &decoy_inputs,
+            &cold_decoy,
+            &cold_decoy,
+            &ckpt_decoy,
+            "loader",
+            410_000,
+            "none",
+            ClearanceTier::Operator,
+        );
+        assert!(matches!(
+            verify_qemu_minimization(&orig_dir, &decoy_dir, &policy).unwrap_err(),
+            QemuCaptureError::DivergenceMismatch { .. }
+        ));
+
+        // Changed oracle (v3 strict guard) rejects the old v2 defect capture and diverges on v2 stream!
+        let mut v3_pol = policy.clone();
+        v3_pol.expected_oracle_version = ORACLE_V3_STRICT_GUARD.to_string();
+        assert!(matches!(
+            verify_qemu_minimization(&orig_dir, &min_dir, &v3_pol).unwrap_err(),
+            QemuCaptureError::OracleVersionMismatch { .. }
+        ));
+        let v2_verdict =
+            judge_guest_boot_markers(&cold_order, arch, &attempt, ORACLE_V2, &[]).unwrap();
+        let v3_verdict =
+            judge_guest_boot_markers(&cold_order, arch, &attempt, ORACLE_V3_STRICT_GUARD, &[])
+                .unwrap();
+        assert_ne!(
+            v2_verdict.violated_transition(),
+            v3_verdict.violated_transition()
+        );
+        assert_eq!(
+            v3_verdict.violated_transition(),
+            Some(format!("StrictOrderGuardMissing:{arch}:loader_missing_order_guard").as_str())
+        );
+
+        // Unmodeled physical SMP gap preserves original native capture without fabricating Simulated extraction!
+        let smp_dir = tmp.join(format!("smp-{arch}"));
+        write_test_qemu_bundle(
+            &smp_dir,
+            arch,
+            &attempt,
+            &orig_inputs,
+            &cold_order,
+            &cold_order,
+            &ckpt_order,
+            "loader",
+            500_000,
+            "physical_smp_concurrency_unmodeled_in_single_vcpu_lab",
+            ClearanceTier::Operator,
+        );
+        let smp_rep = verify_qemu_minimization(&smp_dir, &min_dir, &policy).unwrap();
+        assert!(!smp_rep.simulated_regression_extracted);
+        assert_eq!(
+            smp_rep.replay_gap.as_deref(),
+            Some("physical_smp_concurrency_unmodeled_in_single_vcpu_lab")
+        );
+        assert_eq!(
+            smp_rep.original_manifest_sha256,
+            smp_rep.minimized_manifest_sha256
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -103,6 +103,7 @@ version = "0.1.0"
 dependencies = [
  "fos-frame-sync",
  "fos-nucleus-collections",
+ "fos-nucleus-region",
 ]
 
 [[package]]

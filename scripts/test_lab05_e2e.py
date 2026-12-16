@@ -39,7 +39,8 @@ CASES = (
     "fos-z8o-replay-minimized-3-step-crashpack",
     "fos-4yc-tampered-schedule-rejected-before-exec",
     "fos-4yc-tampered-fault-plan-rejected-before-exec",
-    "fos-4yc-native-crashpack-non-replayable",
+    "fos-4yc-native-fixture-non-replayable-and-not-native",
+    "fos-4yc-forged-native-manifest-rejected-before-exec",
     "fos-ngq-reduce-x86_64-boot-order-reject-decoy",
     "fos-ngq-reduce-aarch64-boot-order-reject-decoy",
     "fos-ngq-unmodeled-smp-reports-replay-gap",
@@ -186,23 +187,54 @@ def run_suite(run: Cases) -> None:
         },
     )
 
-    # 8. `fos-4yc`: emit Native crashpack (non-replayable hardware trace ring) and refuse schedule replay.
-    subprocess.run(
-        [str(run.binary), "crashpack-emit", str(cp_native), "--padding", "4", "--native"],
-        check=False,
-        capture_output=True,
-        timeout=30,
-    )
+    # 8. `fos-4yc` + `fos-bh532`: `--native` emits typed SimulatedNegativeFixture (NEVER Native!)
+    #    and refuses schedule replay before execution; forged `embedding=Native` is also refused!
     run.case(
-        "fos-4yc-native-crashpack-non-replayable",
-        ["replay-crashpack", str(cp_native)],
-        b"native-crashpack-non-replayable",
+        "fos-4yc-native-fixture-non-replayable-and-not-native",
+        ["crashpack-emit", str(cp_native), "--padding", "4", "--native"],
+        b"native-fixture-never-claims-native",
+        0,
+        {
+            "status": "passed",
+            "evidence_class": "SimulatedNegativeFixture",
+            "provenance_source": "generated_non_replayable_fixture",
+            "qualifies_native_provenance": False,
+            "replayable": False,
+        },
+        lambda _p: (
+            None
+            if subprocess.run(
+                [str(run.binary), "replay-crashpack", str(cp_native)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            ).returncode
+            == 1
+            else "non-replayable fixture unexpectedly replayed"
+        ),
+    )
+
+    cp_forged = scratch / "cp_forged_native"
+    cp_forged.mkdir(parents=True, exist_ok=True)
+    if cp_native.is_dir():
+        for name in ("manifest.txt", "config.txt", "schedule.txt", "fault_plan.txt", "trace.txt"):
+            (cp_forged / name).write_bytes((cp_native / name).read_bytes())
+        forged_txt = (cp_forged / "manifest.txt").read_text(encoding="utf-8").replace(
+            "embedding=SimulatedNegativeFixture", "embedding=Native"
+        )
+        (cp_forged / "manifest.txt").write_text(forged_txt, encoding="utf-8")
+
+    run.case(
+        "fos-4yc-forged-native-manifest-rejected-before-exec",
+        ["replay-crashpack", str(cp_forged)],
+        b"forged-native-manifest-refused",
         1,
         {
             "status": "faulted",
             "evidence_class": "Simulated",
             "executed_steps": 0,
-            "code": "NATIVE_CRASHPACK_NOT_REPLAYABLE",
+            "code": "UNVERIFIED_NATIVE_PROVENANCE",
         },
     )
 
@@ -225,6 +257,8 @@ def run_suite(run: Cases) -> None:
             {
                 "status": "passed",
                 "evidence_class": "Simulated",
+                "capture_source": "SimulatedFixture",
+                "qualifies_native_executable_replay": False,
                 "arch": arch,
                 "reproduced_twice": True,
                 "checkpoint_reproduced": True,

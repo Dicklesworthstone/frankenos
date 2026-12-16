@@ -1148,6 +1148,9 @@ CASES = {
         "both_profiles_exercise_all_orders_and_replay_identically",
         "report_the_first_changed_line_and_reject_incomplete_evidence",
         "pipe_real_driver_output_into_a_separate_replayer",
+        "crashpack_never_grants_native_provenance_from_flags_or_generated_bytes",
+        "qemu_capture_verifies_identity_restore_position_gaps_and_access_refusal",
+        "qemu_minimization_rejects_same_exit_decoy_changed_oracle_and_preserves_smp_gap",
     ],
     "fos-reference": ["tests::retire_the_last_generation_instead_of_wrapping_the_slot"],
     "lifetime": [

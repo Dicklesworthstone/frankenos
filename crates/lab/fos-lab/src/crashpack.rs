@@ -465,6 +465,7 @@ pub fn shrink_schedule_preserving_transition(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CrashpackEmbedding {
     Simulated,
+    SimulatedNegativeFixture,
     Native,
 }
 
@@ -472,6 +473,7 @@ impl CrashpackEmbedding {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Simulated => "Simulated",
+            Self::SimulatedNegativeFixture => "SimulatedNegativeFixture",
             Self::Native => "Native",
         }
     }
@@ -479,6 +481,7 @@ impl CrashpackEmbedding {
     pub fn parse(s: &str) -> Result<Self, String> {
         match s {
             "Simulated" => Ok(Self::Simulated),
+            "SimulatedNegativeFixture" => Ok(Self::SimulatedNegativeFixture),
             "Native" => Ok(Self::Native),
             other => Err(format!("unknown embedding `{other}`")),
         }
@@ -574,6 +577,8 @@ pub enum CrashpackError {
         expected: String,
         observed: String,
     },
+    UnverifiedNativeProvenance,
+    NonReplayableFixture,
     NativeNotReplayable,
     ReplayMismatch {
         expected: String,
@@ -588,6 +593,8 @@ impl CrashpackError {
             Self::MalformedManifest(_) => "MALFORMED_MANIFEST",
             Self::UnredactedSecret { .. } => "UNREDACTED_SECRET",
             Self::DigestMismatch { .. } => "PROVENANCE_DIGEST_MISMATCH",
+            Self::UnverifiedNativeProvenance => "UNVERIFIED_NATIVE_PROVENANCE",
+            Self::NonReplayableFixture => "NON_REPLAYABLE_FIXTURE_NOT_REPLAYABLE",
             Self::NativeNotReplayable => "NATIVE_CRASHPACK_NOT_REPLAYABLE",
             Self::ReplayMismatch { .. } => "REPLAY_MISMATCH",
         }
@@ -604,6 +611,14 @@ impl CrashpackError {
             } => format!(
                 "digest mismatch before execution in {file}: expected={expected} observed={observed}"
             ),
+            Self::UnverifiedNativeProvenance => {
+                "refused to grant or accept Native provenance without verified QEMU/hardware capture provenance"
+                    .to_string()
+            }
+            Self::NonReplayableFixture => {
+                "simulated negative non-replayable fixture carries trace placeholder, not a replayable schedule or Native provenance"
+                    .to_string()
+            }
             Self::NativeNotReplayable => {
                 "native crashpack carries trace ring and state dump, not a replayable schedule"
                     .to_string()
@@ -642,6 +657,9 @@ pub fn write_crashpack(
     dir: &Path,
     spec: &CrashpackSpec<'_>,
 ) -> Result<CrashpackManifest, CrashpackError> {
+    if spec.embedding == CrashpackEmbedding::Native {
+        return Err(CrashpackError::UnverifiedNativeProvenance);
+    }
     for (name, body) in [
         ("config.txt", spec.config),
         ("schedule.txt", spec.schedule_text),
@@ -684,6 +702,9 @@ pub fn verify_crashpack_before_exec(dir: &Path) -> Result<VerifiedCrashpack, Cra
         .map_err(|e| CrashpackError::Io(format!("manifest.txt: {e}")))?;
     let manifest = CrashpackManifest::from_canonical_text(&manifest_raw)
         .map_err(CrashpackError::MalformedManifest)?;
+    if manifest.embedding == CrashpackEmbedding::Native {
+        return Err(CrashpackError::UnverifiedNativeProvenance);
+    }
 
     let read_and_check = |file: &'static str, expected: &str| -> Result<String, CrashpackError> {
         let body = fs::read_to_string(dir.join(file))
@@ -730,6 +751,9 @@ pub struct CrashpackReplayResult {
 /// Verify provenance first (0 executed steps on any digest mismatch!) then replay schedule (`fos-4yc`).
 pub fn replay_crashpack(dir: &Path) -> Result<CrashpackReplayResult, CrashpackError> {
     let verified = verify_crashpack_before_exec(dir)?;
+    if verified.manifest.embedding == CrashpackEmbedding::SimulatedNegativeFixture {
+        return Err(CrashpackError::NonReplayableFixture);
+    }
     if verified.manifest.embedding != CrashpackEmbedding::Simulated || !verified.manifest.replayable
     {
         return Err(CrashpackError::NativeNotReplayable);
@@ -774,6 +798,9 @@ pub fn replay_crashpack(dir: &Path) -> Result<CrashpackReplayResult, CrashpackEr
 /// write a new verified crashpack to `out_dir`, and confirm `out_dir` replays cleanly (`fos-z8o` + `fos-4yc`).
 pub fn shrink_crashpack(in_dir: &Path, out_dir: &Path) -> Result<ShrinkResult, CrashpackError> {
     let verified = verify_crashpack_before_exec(in_dir)?;
+    if verified.manifest.embedding == CrashpackEmbedding::SimulatedNegativeFixture {
+        return Err(CrashpackError::NonReplayableFixture);
+    }
     if verified.manifest.embedding != CrashpackEmbedding::Simulated || !verified.manifest.replayable
     {
         return Err(CrashpackError::NativeNotReplayable);

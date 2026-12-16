@@ -6,6 +6,7 @@ pub mod crashpack;
 pub mod devices;
 pub mod objects;
 pub mod oracle;
+pub mod qemu_capture;
 pub mod services;
 
 use std::collections::BTreeSet;
