@@ -1,0 +1,279 @@
+//! `FRM.07` secondary start on aarch64 (plan §6.7, `docs/spec/smp.md`): which
+//! processors the boot processor starts, their stacks, the record they read
+//! with the MMU off, the PSCI `CPU_ON` sequence and its report. The
+//! privileged steps are in `hw`; everything here is safe and runs on the
+//! host too.
+
+use core::fmt::{self, Write as _};
+
+use crate::discovery::{Cpus, MAX_CPUS};
+use crate::markers::MarkerBuf;
+pub use fos_frame_api::smp::{SmpReport, slot};
+
+/// Other processors one boot can start.
+pub const MAX_APS: usize = MAX_CPUS - 1;
+/// Each processor's stack is one page.
+pub const STACK_SHIFT: u32 = 12;
+pub const STACK_BYTES: u64 = 1 << STACK_SHIFT;
+/// The early tables map RAM read-write within 1–2 GiB.
+pub const STACK_BASE: u64 = 1 << 30;
+pub const STACK_LIMIT: u64 = 2 << 30;
+/// PSCI `CPU_ON`, SMC64 calling convention, and its success status.
+pub const PSCI_CPU_ON: u64 = 0xC400_0003;
+pub const PSCI_SUCCESS: i64 = 0;
+const PAGE: u64 = 4096;
+/// MPIDR's affinity fields: Aff3 (bits 39:32) and Aff2..Aff0 (bits 23:0).
+const AFFINITY: u64 = 0xFF_00FF_FFFF;
+
+/// The packed affinity `Aff3:Aff2:Aff1:Aff0` of an MPIDR as a description
+/// gives it, or `None` when bits outside the affinity fields are set.
+pub const fn affinity(mpidr: u64) -> Option<u32> {
+    if mpidr & !AFFINITY != 0 {
+        None
+    } else {
+        Some(pack(mpidr))
+    }
+}
+
+/// The packed affinity of a live `MPIDR_EL1`, whose other bits are flags.
+pub const fn own_affinity(mpidr_el1: u64) -> u32 {
+    pack(mpidr_el1)
+}
+
+/// `Aff3` from bits 39:32 and `Aff2..Aff0` from bits 23:0. Every other bit
+/// drops out: bits 31:24 by the mask, bits 63:40 by the truncation.
+const fn pack(mpidr: u64) -> u32 {
+    (((mpidr >> 32) << 24) | (mpidr & 0xFF_FFFF)) as u32
+}
+
+/// The MPIDR that `CPU_ON` names for a packed affinity.
+pub const fn mpidr(affinity: u32) -> u64 {
+    ((affinity as u64 >> 24) << 32) | (affinity as u64 & 0xFF_FFFF)
+}
+
+/// What `CPU_ON` hands the entry in x0: `generation << 32 | slot`.
+pub const fn context(slot: usize, generation: u16) -> u64 {
+    ((generation as u64) << 32) | (slot as u64 & 0xFFFF_FFFF)
+}
+
+/// Half a second of the generic counter at `frequency` ticks per second.
+pub const fn answer_wait(frequency: u64) -> u64 {
+    frequency / 2
+}
+
+/// Why no processor was started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SmpRefusal {
+    AcpiDtbMismatch,
+    /// More than `MAX_APS` other processors: the count listed.
+    OverLimit(usize),
+    NoPage,
+    ReaderUnlisted,
+}
+
+impl SmpRefusal {
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::AcpiDtbMismatch => "acpi_dtb_mismatch",
+            Self::OverLimit(_) => "over_limit",
+            Self::NoPage => "no_page",
+            Self::ReaderUnlisted => "reader_unlisted",
+        }
+    }
+}
+
+/// Offsets in the boot record, shared with the assembly in `hw`.
+pub mod layout {
+    pub const MAIR: usize = 0;
+    pub const TCR: usize = 8;
+    pub const TTBR0: usize = 16;
+    pub const SCTLR: usize = 24;
+    pub const STACKS: usize = 32;
+    pub const COUNT: usize = 40;
+    pub const WORDS: usize = 6;
+}
+
+/// What a secondary reads with its MMU off: the boot processor's
+/// translation registers and SCTLR, the stack base and the slot count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Boot {
+    pub mair: u64,
+    pub tcr: u64,
+    pub ttbr0: u64,
+    pub sctlr: u64,
+    pub stacks: u64,
+    pub count: u64,
+}
+
+impl Boot {
+    /// The record's words, word *i* at byte offset `8 * i`.
+    pub const fn words(self) -> [u64; layout::WORDS] {
+        [
+            self.mair,
+            self.tcr,
+            self.ttbr0,
+            self.sctlr,
+            self.stacks,
+            self.count,
+        ]
+    }
+}
+
+/// The processors to start and their stacks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ApPlan {
+    cpus: Cpus,
+    stacks: u64,
+}
+
+impl ApPlan {
+    /// The processors the descriptions list, the boot processor among them.
+    /// With both, their lists must be equal.
+    pub fn new(acpi: Option<&Cpus>, dtb: Option<&Cpus>) -> Result<Self, SmpRefusal> {
+        let cpus = match (acpi, dtb) {
+            (Some(a), Some(d)) if a != d => return Err(SmpRefusal::AcpiDtbMismatch),
+            (Some(c), _) | (None, Some(c)) => *c,
+            (None, None) => Cpus::default(),
+        };
+        if cpus.listed() > MAX_CPUS {
+            return Err(SmpRefusal::OverLimit(cpus.listed()));
+        }
+        Ok(Self { cpus, stacks: 0 })
+    }
+
+    /// The listed processors' packed affinities: slot *i* is entry *i*.
+    pub fn ids(&self) -> &[u32] {
+        self.cpus.ids()
+    }
+
+    /// Processors listed, the boot processor included.
+    pub const fn listed(&self) -> usize {
+        self.cpus.listed()
+    }
+
+    pub const fn stacks(&self) -> u64 {
+        self.stacks
+    }
+
+    /// One page for each listed processor, the boot processor's included.
+    pub const fn stack_bytes(&self) -> u64 {
+        self.cpus.listed() as u64 * STACK_BYTES
+    }
+
+    /// Reserve the stacks with `allocate(pages, below)`, which returns the
+    /// base of `pages` pages ending at or below `below`. A machine with only
+    /// the boot processor reserves nothing.
+    pub fn reserve(
+        mut self,
+        mut allocate: impl FnMut(usize, u64) -> Option<u64>,
+    ) -> Result<Self, SmpRefusal> {
+        if self.listed() <= 1 {
+            return Ok(self);
+        }
+        let bytes = self.stack_bytes();
+        self.stacks = allocate(self.listed(), STACK_LIMIT)
+            .filter(|&base| {
+                base.is_multiple_of(PAGE)
+                    && base >= STACK_BASE
+                    && base
+                        .checked_add(bytes)
+                        .is_some_and(|end| end <= STACK_LIMIT)
+            })
+            .ok_or(SmpRefusal::NoPage)?;
+        Ok(self)
+    }
+
+    /// Whether `mapped(start, len)` holds for the stacks.
+    pub fn memory_mapped(&self, mapped: impl Fn(u64, u64) -> bool) -> bool {
+        self.stacks == 0 || mapped(self.stacks, self.stack_bytes())
+    }
+
+    /// The boot record, given the boot processor's live registers.
+    pub fn boot(&self, mair: u64, tcr: u64, ttbr0: u64, sctlr: u64) -> Result<Boot, SmpRefusal> {
+        if self.stacks == 0 {
+            return Err(SmpRefusal::NoPage);
+        }
+        Ok(Boot {
+            mair,
+            tcr,
+            ttbr0,
+            sctlr,
+            stacks: self.stacks,
+            count: self.listed() as u64,
+        })
+    }
+}
+
+/// What the start sequence drives: PSCI, the generic counter and the report
+/// words.
+pub trait Machine {
+    /// `CPU_ON` for `mpidr` at the entry, with `context`: PSCI's status.
+    fn cpu_on(&mut self, mpidr: u64, context: u64) -> i64;
+    /// The generic counter.
+    fn count(&mut self) -> u64;
+    fn open(&mut self, slot: usize, word: u64);
+    fn read(&mut self, slot: usize) -> u64;
+    /// Swap `to` into the slot if it holds `from`; otherwise what it holds.
+    fn close(&mut self, slot: usize, from: u64, to: u64) -> Result<u64, u64>;
+}
+
+/// Start each listed processor other than the `reader` in turn, as
+/// `generation`, giving each `wait` counter ticks to report. A processor
+/// joins only by reporting inside its own window.
+pub fn start(
+    plan: &ApPlan,
+    reader: u32,
+    generation: u16,
+    wait: u64,
+    m: &mut impl Machine,
+) -> Result<SmpReport, SmpRefusal> {
+    if !plan.ids().contains(&reader) {
+        return Err(SmpRefusal::ReaderUnlisted);
+    }
+    let mut report = SmpReport::new(plan.listed());
+    let open = slot::open(generation);
+    for (at, &id) in plan.ids().iter().enumerate() {
+        if id == reader {
+            continue;
+        }
+        m.open(at, open);
+        let answer = if m.cpu_on(mpidr(id), context(at, generation)) == PSCI_SUCCESS {
+            let begun = m.count();
+            loop {
+                let found = slot::id(m.read(at), generation);
+                if found.is_some() || m.count().wrapping_sub(begun) >= wait {
+                    break found;
+                }
+            }
+        } else {
+            None
+        };
+        // Close the window. If the report won the race, it counts.
+        let close = || m.close(at, open, slot::closed(generation));
+        report.count(id, slot::settle(answer, close, generation));
+    }
+    Ok(report)
+}
+
+/// The `FOS_SMP:start` line.
+pub fn smp_line(
+    attempt: &str,
+    result: &Result<SmpReport, SmpRefusal>,
+) -> Result<MarkerBuf, fmt::Error> {
+    let mut out = MarkerBuf::new();
+    write!(out, "FOS_SMP:start arch=aarch64 attempt={attempt} ")?;
+    match result {
+        Ok(r) => {
+            r.write_counts(&mut out)?;
+            writeln!(out, " {}", if r.complete() { "ok" } else { "fail" })?;
+        }
+        Err(e) => {
+            write!(out, "reason={}", e.reason())?;
+            if let SmpRefusal::OverLimit(listed) = e {
+                write!(out, " listed={listed}")?;
+            }
+            writeln!(out, " fail")?;
+        }
+    }
+    Ok(out)
+}

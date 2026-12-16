@@ -17,6 +17,7 @@ pub mod entropy;
 pub mod features;
 pub mod markers;
 pub mod mmu;
+pub mod smp;
 pub mod vectors;
 
 #[cfg(all(target_arch = "aarch64", target_os = "uefi"))]
@@ -34,6 +35,9 @@ pub struct HandoffConfig<'a> {
     pub firmware_seed: Option<[u8; 32]>,
     pub acpi: Option<discovery::PlatformResources>,
     pub dtb: Option<discovery::PlatformResources>,
+    /// `FRM.07`: the processors to start, with their stacks
+    /// (`docs/spec/smp.md`).
+    pub smp: Result<smp::ApPlan, smp::SmpRefusal>,
     /// Page-aligned executable `.text` range `[text_start, text_end)` from the PE/COFF image.
     pub text_start: u64,
     pub text_end: u64,

@@ -48,6 +48,55 @@ pub struct PlatformResources {
     pub psci_hvc: bool,
     /// Validated firmware descriptions only. Mapping a window requires a device grant.
     pub ecam: [Option<fos_frame_pci::Ecam>; fos_frame_pci::MAX_ECAM],
+    /// `FRM.07`: the processors listed as enabled (`docs/spec/smp.md`).
+    pub cpus: Cpus,
+}
+
+/// Processors one description's list keeps (`FRM.07`).
+pub const MAX_CPUS: usize = 128;
+
+/// The processors a description lists as enabled, by packed MPIDR affinity
+/// (`crate::smp::affinity`), in description order. Past `MAX_CPUS` only the
+/// count goes on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cpus {
+    ids: [u32; MAX_CPUS],
+    listed: usize,
+}
+
+impl Default for Cpus {
+    fn default() -> Self {
+        Self {
+            ids: [0; MAX_CPUS],
+            listed: 0,
+        }
+    }
+}
+
+impl Cpus {
+    /// The kept processors.
+    pub fn ids(&self) -> &[u32] {
+        &self.ids[..self.listed.min(MAX_CPUS)]
+    }
+
+    /// How many the description lists, kept or not.
+    pub const fn listed(&self) -> usize {
+        self.listed
+    }
+
+    /// List the processor with this MPIDR. Bits outside the affinity fields,
+    /// or a processor listed twice, refuse the description.
+    pub fn push(&mut self, mpidr: u64) -> Result<(), DiscoveryError> {
+        let id = crate::smp::affinity(mpidr).ok_or(DiscoveryError::UnsupportedStructure)?;
+        if self.ids().contains(&id) {
+            return Err(DiscoveryError::UnsupportedStructure);
+        }
+        if let Some(slot) = self.ids.get_mut(self.listed) {
+            *slot = id;
+        }
+        self.listed += 1;
+        Ok(())
+    }
 }
 
 impl PlatformResources {
@@ -313,16 +362,23 @@ pub fn apply_acpi_table(table: &[u8], out: &mut PlatformResources) -> Result<(),
                 }
                 let entry = &t[off..off + elen];
                 match kind {
-                    // Type 11 (0x0B): GIC CPU Interface (GICC)
-                    0x0B if elen >= 40 => {
+                    // Type 11 (0x0B): GIC CPU Interface (GICC), at least
+                    // ACPI 5.1's 76 bytes: flags at 12, MPIDR at 68.
+                    0x0B if elen >= 76 => {
                         if let Some(gicc) = read_u64_le(entry, 32)
                             && gicc != 0
                             && out.gicc_base == 0
                         {
                             out.gicc_base = gicc;
                         }
-                        if elen >= 68
-                            && let Some(gicr) = read_u64_le(entry, 60)
+                        // Enabled (bit 0); online-capable alone is a hot-add slot.
+                        if let (Some(flags), Some(mpidr)) =
+                            (read_u32_le(entry, 12), read_u64_le(entry, 68))
+                            && flags & 1 != 0
+                        {
+                            out.cpus.push(mpidr)?;
+                        }
+                        if let Some(gicr) = read_u64_le(entry, 60)
                             && gicr != 0
                             && out.gicr_base == 0
                         {
@@ -496,6 +552,8 @@ pub fn parse_dtb(dtb: &[u8]) -> Result<PlatformResources, DiscoveryError> {
     let mut node_method: Option<&[u8]> = None;
     let mut node_bus_range: Option<&[u8]> = None;
     let mut node_domain: Option<&[u8]> = None;
+    // `device_type`, `status` and `enable-method`, for `cpu` nodes.
+    let mut node_cpu: [Option<&[u8]>; 3] = [None; 3];
 
     // G0 virt uses two address cells and two size cells. Never touch a
     // register outside the range advertised by the device itself.
@@ -510,7 +568,24 @@ pub fn parse_dtb(dtb: &[u8]) -> Result<PlatformResources, DiscoveryError> {
                          irqs: Option<&[u8]>,
                          method: Option<&[u8]>,
                          pci: [Option<&[u8]>; 2],
+                         cpu: [Option<&[u8]>; 3],
                          res: &mut PlatformResources| {
+        // FRM.07: a `cpu` node lists its processor unless its status or its
+        // method rules it out. `reg` is one cell (MPIDR bits 23:0) or two
+        // (bits 39:32, then bits 23:0).
+        let [kind, status, enable] = cpu;
+        if kind == Some(b"cpu\0")
+            && status.is_none_or(|s| s == b"okay\0" || s == b"ok\0")
+            && enable.is_none_or(|m| m == b"psci\0")
+        {
+            let mpidr = match reg {
+                Some(r) if r.len() == 4 => read_u32_be(r, 0).map(u64::from),
+                Some(r) if r.len() == 8 => read_u64_be(r, 0),
+                _ => None,
+            };
+            res.cpus
+                .push(mpidr.ok_or(DiscoveryError::UnsupportedStructure)?)?;
+        }
         let Some(c) = compat else {
             return Ok(());
         };
@@ -614,6 +689,7 @@ pub fn parse_dtb(dtb: &[u8]) -> Result<PlatformResources, DiscoveryError> {
                     node_interrupts,
                     node_method,
                     [node_bus_range, node_domain],
+                    node_cpu,
                     &mut out,
                 )?;
                 node_compat = None;
@@ -622,6 +698,7 @@ pub fn parse_dtb(dtb: &[u8]) -> Result<PlatformResources, DiscoveryError> {
                 node_method = None;
                 node_bus_range = None;
                 node_domain = None;
+                node_cpu = [None; 3];
                 let name = cstr_at(struct_blk, off).ok_or(DiscoveryError::Truncated)?;
                 if name.is_empty() != (depth == 0) {
                     return Err(DiscoveryError::UnsupportedStructure);
@@ -640,6 +717,7 @@ pub fn parse_dtb(dtb: &[u8]) -> Result<PlatformResources, DiscoveryError> {
                     node_interrupts,
                     node_method,
                     [node_bus_range, node_domain],
+                    node_cpu,
                     &mut out,
                 )?;
                 node_compat = None;
@@ -648,6 +726,7 @@ pub fn parse_dtb(dtb: &[u8]) -> Result<PlatformResources, DiscoveryError> {
                 node_method = None;
                 node_bus_range = None;
                 node_domain = None;
+                node_cpu = [None; 3];
                 depth = depth
                     .checked_sub(1)
                     .ok_or(DiscoveryError::UnsupportedStructure)?;
@@ -677,6 +756,9 @@ pub fn parse_dtb(dtb: &[u8]) -> Result<PlatformResources, DiscoveryError> {
                     b"method" => &mut node_method,
                     b"bus-range" => &mut node_bus_range,
                     b"linux,pci-domain" => &mut node_domain,
+                    b"device_type" => &mut node_cpu[0],
+                    b"status" => &mut node_cpu[1],
+                    b"enable-method" => &mut node_cpu[2],
                     _ => continue,
                 };
                 if slot.replace(val).is_some() {

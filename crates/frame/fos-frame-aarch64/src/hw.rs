@@ -6,14 +6,17 @@
 use core::arch::asm;
 use core::cell::UnsafeCell;
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, compiler_fence};
+use core::sync::atomic::{
+    AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering, compiler_fence,
+};
 
 use crate::HandoffConfig;
-use crate::discovery::{DiscoverySource, PlatformResources};
+use crate::discovery::{DiscoverySource, MAX_CPUS, PlatformResources};
 use crate::entropy::condition_boot_entropy;
-use crate::features::{ArmFeatures, RawArmIds};
+use crate::features::{ArmFeatures, BootTimer, RawArmIds};
 use crate::markers::{MarkerBuf, format_marker};
 use crate::mmu::{EarlyArmTables, MAIR_VALUE, TCR_VALUE_4K_39BIT};
+use crate::smp;
 use crate::vectors::{ExceptionClass, decode_esr_el1, is_valid_vbar_el1};
 use fos_frame_mm::{BootPages, BootStacks};
 const DEFAULT_PL011_BASE: u64 = 0x0900_0000;
@@ -23,6 +26,8 @@ const PSCI_SYSTEM_OFF: u64 = 0x8400_0008;
 struct BootCell<T>(UnsafeCell<T>);
 
 // SAFETY: `FRM.03` early bring-up executes strictly single-core on the BSP before SMP start.
+// The secondaries `FRM.07` starts touch no `BootCell`: only their report
+// words, the boot record and their own stacks.
 #[allow(unsafe_code)]
 unsafe impl<T> Sync for BootCell<T> {}
 
@@ -170,16 +175,16 @@ extern "C" fn fos_aarch64_irq_handler() {
             asm!("mrs {}, s3_0_c12_c12_0", out(reg) iar, options(nomem, nostack));
         }
         let intid = (iar & 0x00FF_FFFF) as u32;
-        if intid == ppi {
-            TIMER_IRQ_COUNT.fetch_add(1, Ordering::AcqRel);
-            // Disable physical timer so the level-sensitive PPI deasserts cleanly.
-            // SAFETY: Clearing CNTP_CTL_EL0 masks and disables the EL1 physical timer.
-            unsafe {
-                asm!("msr cntp_ctl_el0, xzr", "isb", options(nomem, nostack));
-            }
-        }
         if intid < 1020 {
-            // SAFETY: Acknowledge IRQ via ICC_EOIR1_EL1.
+            if intid == ppi {
+                let ctl: u64;
+                // SAFETY: Sample and disable the EL1 physical timer before ICC_EOIR1_EL1.
+                unsafe {
+                    asm!("mrs {}, cntp_ctl_el0", "msr cntp_ctl_el0, xzr", "isb", out(reg) ctl);
+                }
+                record_timer_irq(ctl);
+            }
+            // SAFETY: Only acknowledge real INTIDs via ICC_EOIR1_EL1.
             unsafe {
                 asm!("msr s3_0_c12_c12_1, {}", in(reg) iar, options(nomem, nostack));
             }
@@ -189,18 +194,18 @@ extern "C" fn fos_aarch64_irq_handler() {
         let iar = mmio_read32(gicc + 0x000C);
         let intid = iar & 0x3FF;
         if intid == ppi {
-            TIMER_IRQ_COUNT.fetch_add(1, Ordering::AcqRel);
-            // SAFETY: Clearing CNTP_CTL_EL0 disables the EL1 physical timer.
+            let ctl: u64;
+            // SAFETY: Sample and disable the EL1 physical timer before GICC_EOIR.
             unsafe {
-                asm!("msr cntp_ctl_el0, xzr", "isb", options(nomem, nostack));
+                asm!("mrs {}, cntp_ctl_el0", "msr cntp_ctl_el0, xzr", "isb", out(reg) ctl);
             }
+            record_timer_irq(ctl);
         }
         if intid < 1020 {
             mmio_write32(gicc + 0x0010, iar);
         }
     }
 }
-
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 extern "C" fn fos_aarch64_unhandled_handler() -> ! {
@@ -324,6 +329,7 @@ mod asm_stubs {
 #[allow(unsafe_code)]
 unsafe extern "C" {
     static fos_aarch64_vectors: u8;
+    static fos_aarch64_ap_entry: u8;
 }
 
 #[allow(unsafe_code)]
@@ -457,6 +463,10 @@ fn install_el1(
             || !cfg.frames.prepare_heap(mapped)
             || !mapped(cfg.attempt.as_ptr() as u64, cfg.attempt.len() as u64)
             || cfg.boot.is_some_and(|input| !input.mapped(mapped))
+            || cfg
+                .smp
+                .as_ref()
+                .is_ok_and(|plan| !plan.memory_mapped(mapped))
             || !tables.maps_boot_info(l1_phys, info_addr)
         {
             return Err("handoff_mapping_invalid");
@@ -601,7 +611,7 @@ fn probe_page<const STORE: bool>(index: usize) -> bool {
 fn run_gic_and_generic_timer_check(
     res: PlatformResources,
     features: ArmFeatures,
-) -> Result<(&'static str, usize), &'static str> {
+) -> Result<(&'static str, usize, BootTimer), &'static str> {
     let ppi = res.timer_ppi;
     if !(16..32).contains(&ppi) {
         return Err("invalid_timer_ppi");
@@ -680,12 +690,12 @@ fn run_gic_and_generic_timer_check(
     };
 
     // Read CNTFRQ_EL0 and arm physical timer (~5ms) while IRQ is MASKED!
-    let freq: u64;
+    let (freq, timer): (u64, BootTimer);
     // SAFETY: Reading CNTFRQ_EL0 and writing CNTP_TVAL_EL0/CNTP_CTL_EL0 are architectural EL1 ops.
     unsafe {
         asm!("mrs {}, cntfrq_el0", out(reg) freq, options(nomem, nostack));
-        let tval = (freq / 200).max(1000);
-        asm!("msr cntp_tval_el0, {}", in(reg) tval, options(nomem, nostack));
+        timer = BootTimer::from_frequency(freq, fos_frame_api::Provenance::Native)?;
+        asm!("msr cntp_tval_el0, {}", in(reg) timer.probe_ticks, options(nomem, nostack));
         let ctl: u64 = 1; // ENABLE=1, IMASK=0
         asm!("msr cntp_ctl_el0, {}", "isb", in(reg) ctl, options(nomem, nostack));
     }
@@ -698,7 +708,7 @@ fn run_gic_and_generic_timer_check(
         unsafe {
             asm!("mrs {}, cntp_ctl_el0", out(reg) ctl, options(nomem, nostack));
         }
-        if ctl & 0b111 == 0b101 {
+        if BootTimer::pending(ctl) {
             expired = true;
             break;
         }
@@ -727,14 +737,14 @@ fn run_gic_and_generic_timer_check(
         asm!("msr daifset, #2", "isb", options(nostack));
     }
 
-    let fired = TIMER_IRQ_COUNT.load(Ordering::Acquire);
-    if fired == 0 {
-        return Err("generic_timer_irq_did_not_fire");
-    }
-    if fired != 1 {
-        return Err("generic_timer_multiple_irqs");
-    }
-    Ok((source_name, fired))
+    let fired = BootTimer::check_irq(0, TIMER_IRQ_COUNT.load(Ordering::Acquire))?;
+    Ok((source_name, fired, timer))
+}
+
+// After the masked reset the non-nesting BSP IRQ handler is the only writer.
+fn record_timer_irq(ctl: u64) {
+    let prior = TIMER_IRQ_COUNT.load(Ordering::Relaxed);
+    TIMER_IRQ_COUNT.store(BootTimer::next_irq_count(prior, ctl), Ordering::Release);
 }
 
 /// Complete `FRM.03` G0 bare-metal bring-up after UEFI `ExitBootServices`.
@@ -908,7 +918,7 @@ pub fn early_bringup(cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEntry<'
     emit_marker("trap", cfg.attempt, trap_details.as_str(), true);
 
     // 6. Configure GIC + Generic Timer with masked-during-init verification (`fos-hoi`).
-    let (timer_src, timer_irqs) = match run_gic_and_generic_timer_check(resources, features) {
+    let (source, irqs, timer) = match run_gic_and_generic_timer_check(resources, features) {
         Ok(v) => v,
         Err(reason) => {
             let mut details = MarkerBuf::new();
@@ -920,14 +930,20 @@ pub fn early_bringup(cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEntry<'
     let mut timer_details = MarkerBuf::new();
     let _ = write!(
         timer_details,
-        "source={timer_src} ppi={} irqs={timer_irqs} deferred_while_masked=1",
+        "source={source} ppi={} irqs={irqs} deferred_while_masked=1",
         resources.timer_ppi,
     );
     emit_marker("timer", cfg.attempt, timer_details.as_str(), true);
 
-    // FRM.10: list the PCI functions on `FOS_PCI:` lines, stop their DMA and
-    // claim the virtio-blk disk, the virtio-net function and the
-    // virtio-console before Nucleus runs.
+    // FRM.07: start the other processors the description lists
+    // (`docs/spec/smp.md`).
+    let started = start_secondaries(&cfg, timer.frequency_hz);
+    if let Ok(line) = smp::smp_line(cfg.attempt, &started) {
+        pl011_write_str(line.as_str());
+    }
+
+    // FRM.10: list PCI functions, stop DMA and claim the virtio disk, NIC
+    // and console before Nucleus runs.
     let (claimed, nic, console) = scan_pci(&cfg, &resources.ecam);
 
     // Exercise the live pool with the new root active and IRQs masked.
@@ -935,12 +951,244 @@ pub fn early_bringup(cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEntry<'
     let result = cfg
         .frames
         .check_bootstrap(&mut ready)
-        .and_then(|()| run_workers(&cfg, enter, claimed, nic, console, &mut ready));
+        .and_then(|()| run_workers(&cfg, enter, timer, claimed, nic, console, &mut ready));
     match result {
         Ok(()) => emit_marker("ready", cfg.attempt, ready.as_str(), true),
         Err(reason) => emit_marker("ready", cfg.attempt, reason, false),
     }
     psci_system_off();
+}
+
+/// Each listed processor's report word (`smp::slot`); slot *i* is listed
+/// processor *i*.
+static AP_REPORTS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// The last start's generation.
+static AP_GENERATION: AtomicU16 = AtomicU16::new(0);
+
+/// The boot record (`smp::Boot`), on a line of its own.
+#[repr(C, align(64))]
+struct ApBoot([AtomicU64; smp::layout::WORDS]);
+
+static AP_BOOT: ApBoot = ApBoot([const { AtomicU64::new(0) }; smp::layout::WORDS]);
+
+/// A secondary's first Rust, on its own stack with its MMU on, called by the
+/// entry with its slot and generation: if its window is open, its affinity
+/// swapped into the report word. It returns to the entry, which parks the
+/// processor, joined or not.
+extern "C" fn fos_aarch64_ap_main(slot: u64, generation: u64) {
+    let Some(word) = usize::try_from(slot).ok().and_then(|at| AP_REPORTS.get(at)) else {
+        return;
+    };
+    let generation = generation as u16;
+    let open = smp::slot::open(generation);
+    if word.load(Ordering::Acquire) != open {
+        return;
+    }
+    let id = smp::own_affinity(mpidr_el1());
+    // Fails if the window closed meanwhile: then the processor stays out.
+    let _ = word.compare_exchange(
+        open,
+        smp::slot::reported(generation, id),
+        Ordering::AcqRel,
+        Ordering::Relaxed,
+    );
+}
+
+/// This processor's `MPIDR_EL1`.
+#[allow(unsafe_code)]
+fn mpidr_el1() -> u64 {
+    let mpidr: u64;
+    // SAFETY: Reading MPIDR_EL1 at EL1 has no side effect.
+    unsafe {
+        asm!("mrs {}, mpidr_el1", out(reg) mpidr, options(nomem, nostack, preserves_flags));
+    }
+    mpidr
+}
+
+/// What the start sequence drives here: PSCI, the generic counter and the
+/// report words.
+struct Secondaries {
+    entry: u64,
+}
+
+impl smp::Machine for Secondaries {
+    #[allow(unsafe_code)]
+    fn cpu_on(&mut self, mpidr: u64, context: u64) -> i64 {
+        let status: u64;
+        // SAFETY: PSCI CPU_ON over HVC, the conduit the description names
+        // (`supports_early_mmio` requires it), powers a listed processor on at
+        // the entry in `.text`; PSCI writes no memory of ours. DSB ISH first
+        // completes the open word's and the record's stores. SMCCC may
+        // clobber x0-x17.
+        unsafe {
+            asm!(
+                "dsb ish",
+                "hvc #0",
+                inlateout("x0") smp::PSCI_CPU_ON => status,
+                in("x1") mpidr,
+                in("x2") self.entry,
+                in("x3") context,
+                clobber_abi("C"),
+                options(nostack),
+            );
+        }
+        status as i64
+    }
+
+    #[allow(unsafe_code)]
+    fn count(&mut self) -> u64 {
+        let ticks: u64;
+        // SAFETY: CNTPCT_EL0 is readable at EL1 and reading it has no side
+        // effect; the ISB keeps the read from running ahead of the loop.
+        unsafe {
+            asm!("isb", "mrs {}, cntpct_el0", out(reg) ticks, options(nomem, nostack, preserves_flags));
+        }
+        ticks
+    }
+
+    fn open(&mut self, slot: usize, word: u64) {
+        if let Some(report) = AP_REPORTS.get(slot) {
+            report.store(word, Ordering::Release);
+        }
+    }
+
+    fn read(&mut self, slot: usize) -> u64 {
+        AP_REPORTS
+            .get(slot)
+            .map_or(0, |report| report.load(Ordering::Acquire))
+    }
+
+    fn close(&mut self, slot: usize, from: u64, to: u64) -> Result<u64, u64> {
+        AP_REPORTS.get(slot).map_or(Err(0), |report| {
+            report.compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire)
+        })
+    }
+}
+
+/// `FRM.07`: start the processors the loader planned for, timing each window
+/// on the generic counter at `frequency`. Their stacks were checked mapped
+/// before the root switch.
+#[allow(unsafe_code)]
+fn start_secondaries(
+    cfg: &HandoffConfig<'_>,
+    frequency: u64,
+) -> Result<smp::SmpReport, smp::SmpRefusal> {
+    let plan = cfg.smp?;
+    let reader = smp::own_affinity(mpidr_el1());
+    let entry = &raw const fos_aarch64_ap_entry as u64;
+    let mut machine = Secondaries { entry };
+    if plan.listed() <= 1 {
+        return smp::start(&plan, reader, 0, 0, &mut machine);
+    }
+    let generation = AP_GENERATION
+        .fetch_add(1, Ordering::Relaxed)
+        .wrapping_add(1);
+    for report in &AP_REPORTS {
+        report.store(0, Ordering::Relaxed);
+    }
+    let (mair, tcr, ttbr0, sctlr): (u64, u64, u64, u64);
+    // SAFETY: Reads the BSP's own live MAIR_EL1, TCR_EL1, TTBR0_EL1 and
+    // SCTLR_EL1, which reading does not change.
+    unsafe {
+        asm!(
+            "mrs {}, mair_el1",
+            "mrs {}, tcr_el1",
+            "mrs {}, ttbr0_el1",
+            "mrs {}, sctlr_el1",
+            out(reg) mair,
+            out(reg) tcr,
+            out(reg) ttbr0,
+            out(reg) sctlr,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    let boot = plan.boot(mair, tcr, ttbr0, sctlr)?;
+    for (word, value) in AP_BOOT.0.iter().zip(boot.words()) {
+        word.store(value, Ordering::Relaxed);
+    }
+    // SAFETY: DC CVAC cleans each word of the record, a mapped static, to the
+    // point of coherency, where a secondary with its MMU off reads it. DSB
+    // ISH completes the cleans before the first CPU_ON.
+    unsafe {
+        for word in &AP_BOOT.0 {
+            let at = core::ptr::from_ref(word) as u64;
+            asm!("dc cvac, {}", in(reg) at, options(nostack, preserves_flags));
+        }
+        asm!("dsb ish", options(nostack, preserves_flags));
+    }
+    let wait = smp::answer_wait(frequency);
+    smp::start(&plan, reader, generation, wait, &mut machine)
+}
+
+#[allow(unsafe_code)]
+mod ap_stubs {
+    use super::{AP_BOOT, fos_aarch64_ap_main};
+    use crate::smp::{STACK_SHIFT, layout};
+    use core::arch::global_asm;
+
+    // FRM.07 (`docs/spec/smp.md`): PSCI CPU_ON enters at EL1 with the MMU
+    // off, exceptions masked and x0 = generation << 32 | slot. Until the MMU
+    // is on, data accesses are Device-nGnRnE, so the record is read from
+    // memory, where the BSP cleaned it. Every vector of the secondary's
+    // table parks, and so does a slot past the count or a record without a
+    // root.
+    global_asm!(
+        ".text",
+        ".balign 2048",
+        "fos_aarch64_ap_vectors:",
+        ".rept 16",
+        ".balign 128",
+        "7: wfi",
+        "b 7b",
+        ".endr",
+        ".balign 4",
+        ".global fos_aarch64_ap_entry",
+        "fos_aarch64_ap_entry:",
+        "msr daifset, #0xf",
+        "adrp x1, {boot}",
+        "add x1, x1, :lo12:{boot}",
+        "ldr x2, [x1, #{count}]",
+        "mov w3, w0",
+        "cmp x3, x2",
+        "b.hs 9f",
+        "ldr x4, [x1, #{ttbr0}]",
+        "cbz x4, 9f",
+        "lsr x19, x0, #32",
+        "mov x20, x3",
+        "ldr x5, [x1, #{mair}]",
+        "ldr x6, [x1, #{tcr}]",
+        "ldr x7, [x1, #{sctlr}]",
+        "ldr x8, [x1, #{stacks}]",
+        "adr x9, fos_aarch64_ap_vectors",
+        "msr vbar_el1, x9",
+        "msr mair_el1, x5",
+        "msr tcr_el1, x6",
+        "msr ttbr0_el1, x4",
+        "isb",
+        "tlbi vmalle1",
+        "dsb nsh",
+        "isb",
+        "msr sctlr_el1, x7",
+        "isb",
+        "add x10, x20, #1",
+        "lsl x10, x10, #{shift}",
+        "add x10, x8, x10",
+        "mov sp, x10",
+        "mov x0, x20",
+        "mov x1, x19",
+        "bl {main}",
+        "9: wfi",
+        "b 9b",
+        boot = sym AP_BOOT,
+        main = sym fos_aarch64_ap_main,
+        count = const layout::COUNT,
+        ttbr0 = const layout::TTBR0,
+        mair = const layout::MAIR,
+        tcr = const layout::TCR,
+        sctlr = const layout::SCTLR,
+        stacks = const layout::STACKS,
+        shift = const STACK_SHIFT,
+    );
 }
 
 pub type BspEntry<'a> = &'a mut dyn FnMut(
@@ -961,6 +1209,7 @@ type Claimed = Result<Option<fos_frame_pci::Claim>, crate::ecam::ScanError>;
 fn run_workers(
     cfg: &HandoffConfig<'_>,
     enter: BspEntry<'_>,
+    timer: BootTimer,
     claimed: Claimed,
     nic: Claimed,
     console: Claimed,
@@ -1036,10 +1285,9 @@ fn run_workers(
                     "cmp x12, x10",
                     "b.ne 5f",
                     "mrs x12, cntfrq_el0",
-                    "mov x13, #250",
-                    "udiv x12, x12, x13",
-                    "cbz x12, 5f",
-                    "msr cntp_tval_el0, x12",
+                    "cmp x12, x14",
+                    "b.ne 5f",
+                    "msr cntp_tval_el0, x15",
                     "mov x13, #1",
                     "msr cntp_ctl_el0, x13",
                     "isb",
@@ -1062,11 +1310,12 @@ fn run_workers(
                     "mov sp, x11",
                     inout("x8") base => sp,
                     in("x9") usize::from(context.is_some()), in("x10") id + 1,
+                    in("x14") timer.frequency_hz, in("x15") timer.worker_ticks,
                     in("x1") &TIMER_IRQ_COUNT, in("x2") prior, inout("x3") 50_000_000usize => _,
                     out("x0") ordinal, clobber_abi("C"),
                 );
             }
-            if TIMER_IRQ_COUNT.load(Ordering::Acquire) != prior.wrapping_add(1)
+            if BootTimer::check_irq(prior, TIMER_IRQ_COUNT.load(Ordering::Acquire)).is_err()
                 || ordinal == 0
                 || sp != top.wrapping_sub(16)
             {

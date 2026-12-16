@@ -1,14 +1,14 @@
-# `fos-frame-api` Contract (`FRM.04`, `FRM.06`, `FRM.08`)
+# `fos-frame-api` Contract (`FRM.04`, `FRM.06`, `FRM.07`, `FRM.08`)
 
-Safe `#![no_std]` Frame facade defining physical memory accounting, trusted monotonic time/IRQ context, and user-context trap boundary contracts consumed by Nucleus and Frame ([memory spec](../../../docs/spec/memory.md), [time/IRQ spec](../../../docs/spec/time-and-irq.md), [trap/user spec](../../../docs/spec/trap-and-user.md)).
+Safe `#![no_std]` Frame facade defining physical memory accounting, trusted monotonic time/IRQ context, and user-context trap boundary contracts consumed by Nucleus and Frame ([memory spec](../../../docs/spec/memory.md), [time/IRQ spec](../../../docs/spec/time-and-irq.md), [SMP spec](../../../docs/spec/smp.md), [trap/user spec](../../../docs/spec/trap-and-user.md)).
 
 ## Contract metadata
 
 - **Package:** `fos-frame-api`
-- **Purpose:** Provide the safe, zero-dependency `#![no_std]` Frame interface boundary (`mm`, `time`, `trap`) so Nucleus consumes only safe Frame abstractions without touching unsafe architecture crates (`§6.2`, `§32.1`, `DEC-02`).
+- **Purpose:** Provide the safe, zero-dependency `#![no_std]` Frame interface boundary (`mm`, `smp`, `time`, `trap`) so Nucleus consumes only safe Frame abstractions without touching unsafe architecture crates (`§6.2`, `§32.1`, `DEC-02`).
 - **Layer:** frame
 - **Principal:** Caller-owned library (kernel Frame/Nucleus callers and lab tests supply state, budgets, and execution context).
-- **Provided Interfaces:** `mm` (typed physical frame range accounting, overlap resolution, fallible size-class slab heap with per-CPU magazines, hot-path zero-alloc probe, `FrameCensusOracle`), `time` (provenance-tagged monotonic `Clock`, timer calibration, masked one-shot `DeadlineTimer`, `TimerWheel`, `IrqCx`, `TimeOracle`), and `trap` (`UserContext` validation, native gateway routing, vector/watchpoint/PAC migration, SMAP/SWAPGS/NMI/watchdog state machine, `TrapOracle`).
+- **Provided Interfaces:** `mm` (typed physical frame range accounting, overlap resolution, fallible size-class slab heap with per-CPU magazines, hot-path zero-alloc probe, `FrameCensusOracle`), `smp` (the generation-stamped report word through which a started secondary joins, decided once by compare-and-swap, and `SmpReport`, the start's count and line fields), `time` (provenance-tagged monotonic `Clock`, timer calibration, masked one-shot `DeadlineTimer`, `TimerWheel`, `IrqCx`, `TimeOracle`), and `trap` (`UserContext` validation, native gateway routing, vector/watchpoint/PAC migration, SMAP/SWAPGS/NMI/watchdog state machine, `TrapOracle`).
 - **Consumed Interfaces:** none (pure `#![no_std]` + `alloc`, zero external dependencies).
 - **Grants:** none (caller-supplied — caller owns physical frame ranges, clock calibration samples, and user context buffers; zero ambient authority).
 - **Effects:** R0 (census inspection, clock reads, context validation), R1 (bounded in-memory allocator, timer wheel, and trap-state transitions).

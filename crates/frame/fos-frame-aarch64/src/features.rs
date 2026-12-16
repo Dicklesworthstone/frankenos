@@ -4,6 +4,81 @@
 pub const GRANULE_4K: u32 = 4096;
 pub const GRANULE_16K: u32 = 16384;
 
+/// Relative CNTP_TVAL_EL0 counts for the masked probe and worker turns.
+/// CNTFRQ_EL0 supplies a 32-bit frequency. At most 5 ms of this counter
+/// always fits in a positive signed 32-bit TVAL.
+pub struct BootTimer {
+    pub frequency_hz: u64,
+    pub probe_ticks: u64,
+    pub worker_ticks: u64,
+}
+
+impl BootTimer {
+    /// CNTP_CTL_EL0 has ENABLE=1, IMASK=0 and ISTATUS=1.
+    pub const fn pending(control: u64) -> bool {
+        control & 0b111 == 0b101
+    }
+
+    /// A bad PPI must wake the wait loop to report failure. Reserve the
+    /// saturated count as a sticky fault until the next boot.
+    pub const fn next_irq_count(previous: usize, control: u64) -> usize {
+        if Self::pending(control) {
+            previous.saturating_add(1)
+        } else {
+            usize::MAX
+        }
+    }
+
+    /// Return the actual count only if this arm produced exactly one valid PPI.
+    pub fn check_irq(previous: usize, observed: usize) -> Result<usize, &'static str> {
+        if observed == usize::MAX || observed < previous {
+            return Err("generic_timer_invalid_irq");
+        }
+        if observed == previous {
+            return Err("generic_timer_irq_did_not_fire");
+        }
+        if observed != previous + 1 {
+            return Err("generic_timer_multiple_irqs");
+        }
+        Ok(observed)
+    }
+
+    pub fn from_frequency(
+        frequency_hz: u64,
+        provenance: fos_frame_api::Provenance,
+    ) -> Result<Self, &'static str> {
+        use fos_frame_api::time::{CpuTimerCaps, MonotonicClock};
+        use fos_frame_api::trap::Isa;
+
+        if frequency_hz > u64::from(u32::MAX) {
+            return Err("invalid_timer_frequency");
+        }
+        let caps = CpuTimerCaps {
+            isa: Isa::Aarch64,
+            arm_cntfrq_hz: Some(frequency_hz),
+            provenance,
+            cpuid_tsc_deadline: false,
+            invariant_tsc: false,
+            cpuid_tsc_hz: None,
+            hpet_hz: None,
+            acpi_pm_hz: None,
+            paravirt_hz: None,
+        };
+        let clock =
+            MonotonicClock::calibrate(1, caps, None).map_err(|_| "invalid_timer_frequency")?;
+        let ticks = |ns| {
+            clock
+                .ns_to_timer_ticks_ceil(ns)
+                .map_err(|_| "invalid_timer_interval")
+        };
+        Ok(Self {
+            frequency_hz,
+            probe_ticks: ticks(5_000_000)?.max(1_000),
+            worker_ticks: ticks(4_000_000)?,
+        })
+    }
+}
+
 /// Raw ARMv8 system ID register values sampled at early EL1 bring-up.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RawArmIds {

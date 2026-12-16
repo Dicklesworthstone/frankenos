@@ -46,6 +46,8 @@ CASES = {
         ("fos-typ-no-entropy-refused", "no-rng", VIRT, "neoverse-n1", ("handoff", "reason=no_entropy_source")),
         ("fos-typ-unmapped-vectors", "bad-vectors", VIRT, "max", ("trap", "reason=vector_mapping_invalid")),
         ("fos-91l-default-lab06-virt-compat", "default-virt", "virt", "max", None),
+        ("fos-w4qs-aarch64-smp-acpi", "smp-acpi", VIRT, "max", None),
+        ("fos-w4qs-aarch64-smp-dtb", "smp-dtb", VIRT + ",acpi=off", "max", None),
         ("fos-n2tl3-dumpable-transfer", "dumpable", VIRT, "max", ("loader", "reason=unprotected_transfer")),
         ("fos-n2tl3-foreign-isa", "foreign-isa", VIRT, "max", ("loader", "reason=boot_info_isa")),
         *((f"fos-n2tl3-aarch64-{key}", key, VIRT, "max", ("loader", "reason=" + reason))

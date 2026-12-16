@@ -151,6 +151,56 @@ fn build_dtb_with(nodes: &[Vec<(&[u8], Vec<u8>)>]) -> Vec<u8> {
 
 #[test]
 fn fos_typ_arm_features_refuse_armv80_lacking_pan_or_lse_or_bad_granule() {
+    use fos_frame_aarch64::features::BootTimer;
+    use fos_frame_api::Provenance::Simulated;
+
+    for hz in [1, 32_768, 62_500_000, 62_500_001, u64::from(u32::MAX)] {
+        let timer = BootTimer::from_frequency(hz, Simulated).unwrap();
+        assert_eq!(timer.frequency_hz, hz);
+        assert_eq!(timer.probe_ticks, hz.div_ceil(200).max(1_000));
+        assert_eq!(timer.worker_ticks, hz.div_ceil(250));
+        assert!(timer.probe_ticks <= i32::MAX as u64);
+        assert!(timer.worker_ticks <= i32::MAX as u64);
+    }
+    for invalid in [0, u64::from(u32::MAX) + 1, u64::MAX] {
+        assert!(BootTimer::from_frequency(invalid, Simulated).is_err());
+    }
+
+    // A matching PPI alone is insufficient. Only enabled, unmasked and
+    // expired can advance a turn. A later valid IRQ cannot repair a bad one.
+    for prior in 0..5 {
+        for control in 0..8 {
+            let next = BootTimer::next_irq_count(prior, control);
+            if control == 5 {
+                assert_eq!(next, prior + 1);
+                assert_eq!(BootTimer::check_irq(prior, next), Ok(next));
+            } else {
+                assert_eq!(
+                    BootTimer::check_irq(prior, next),
+                    Err("generic_timer_invalid_irq")
+                );
+                assert_eq!(BootTimer::next_irq_count(next, 5), next);
+            }
+        }
+        let first = BootTimer::next_irq_count(prior, 5);
+        let duplicate = BootTimer::next_irq_count(first, 5);
+        assert_eq!(
+            BootTimer::check_irq(prior, prior),
+            Err("generic_timer_irq_did_not_fire")
+        );
+        assert_eq!(
+            BootTimer::check_irq(prior, duplicate),
+            Err("generic_timer_multiple_irqs")
+        );
+    }
+    let full = BootTimer::next_irq_count(usize::MAX - 1, 5);
+    assert!(BootTimer::check_irq(usize::MAX - 1, full).is_err());
+    assert_eq!(BootTimer::next_irq_count(full, 5), full);
+    assert_eq!(
+        BootTimer::check_irq(full, 0),
+        Err("generic_timer_invalid_irq")
+    );
+
     let f = ArmFeatures::from_raw(armv81_max_ids());
     assert_eq!(f.check_required(GRANULE_4K), Ok(()));
     assert_eq!(f.check_required(GRANULE_16K), Ok(()));
@@ -2187,4 +2237,553 @@ fn fos_op9q_arm_claim_maps_virtio_blk_bars_and_decodes_memory() {
         caps_line("v-1", Err(refused)).unwrap().as_str(),
         "FOS_PCI:caps arch=aarch64 attempt=v-1 reason=caps_loop fail\n"
     );
+}
+
+/// A MADT with a GICv3 distributor and one GICC of `length` bytes for each
+/// `(flags, mpidr)`; the MPIDR is written only when the entry has room.
+fn madt_with_giccs(giccs: &[(u32, u64)], length: u8) -> Vec<u8> {
+    let mut madt = vec![0u8; 44];
+    madt[0..4].copy_from_slice(b"APIC");
+    let mut gicd = [0u8; 24];
+    gicd[0] = 0x0C;
+    gicd[1] = 24;
+    gicd[8..16].copy_from_slice(&0x0800_0000u64.to_le_bytes());
+    gicd[20] = 3;
+    madt.extend_from_slice(&gicd);
+    for (i, &(flags, mpidr)) in giccs.iter().enumerate() {
+        let mut gicc = vec![0u8; usize::from(length)];
+        gicc[0] = 0x0B;
+        gicc[1] = length;
+        gicc[4..8].copy_from_slice(&(i as u32).to_le_bytes());
+        gicc[12..16].copy_from_slice(&flags.to_le_bytes());
+        if gicc.len() >= 76 {
+            gicc[68..76].copy_from_slice(&mpidr.to_le_bytes());
+        }
+        madt.extend_from_slice(&gicc);
+    }
+    let len = madt.len() as u32;
+    madt[4..8].copy_from_slice(&len.to_le_bytes());
+    finalize_acpi_checksum(&mut madt);
+    madt
+}
+
+fn madt_cpus(giccs: &[(u32, u64)], length: u8) -> Result<PlatformResources, DiscoveryError> {
+    let mut res = PlatformResources::default();
+    apply_acpi_table(&madt_with_giccs(giccs, length), &mut res).map(|()| res)
+}
+
+/// A `cpu` node with these `reg` cells and further properties.
+fn cpu_node(
+    reg: &[u32],
+    extra: &[(&'static [u8], &'static [u8])],
+) -> Vec<(&'static [u8], Vec<u8>)> {
+    let cells = reg.iter().flat_map(|c| c.to_be_bytes()).collect();
+    let mut node = vec![(b"device_type".as_slice(), b"cpu\0".to_vec())];
+    if !reg.is_empty() {
+        node.push((b"reg".as_slice(), cells));
+    }
+    node.extend(extra.iter().map(|&(name, value)| (name, value.to_vec())));
+    node
+}
+
+#[test]
+fn fos_w4qs_aarch64_smp_lists_the_enabled_processors_either_description_gives() {
+    use fos_frame_aarch64::discovery::MAX_CPUS;
+    use fos_frame_aarch64::smp::{affinity, mpidr, own_affinity};
+
+    // Affinity: Aff3 (bits 39:32) and Aff2..Aff0 (bits 23:0) pack into 32
+    // bits and back; any other bit refuses a description's MPIDR, while a
+    // live MPIDR_EL1 drops its flags.
+    assert_eq!(affinity(0x0000_0001_0002_0304), Some(0x0102_0304));
+    assert_eq!(mpidr(0x0102_0304), 0x0000_0001_0002_0304);
+    assert_eq!(affinity(0xFF_00FF_FFFF), Some(u32::MAX));
+    for bit in [24, 30, 31, 40, 63] {
+        assert_eq!(affinity(1 << bit), None, "bit {bit}");
+    }
+    assert_eq!(own_affinity(0x8100_0003 | (1 << 30) | (1 << 40)), 3);
+    assert_eq!(own_affinity(0x0000_0002_8000_0105), 0x0200_0105);
+
+    // ACPI: enabled GICCs only, in MADT order; disabled and online-capable
+    // entries are not started.
+    let giccs = [
+        (1, 0x0),
+        (0, 0x2),
+        (1, 0x0000_0001_0000_0101),
+        (8, 0x3),
+        (1 | 8, 0x1),
+    ];
+    let acpi = madt_cpus(&giccs, 80).unwrap();
+    assert_eq!(acpi.cpus.ids(), &[0, 0x0100_0101, 1]);
+    assert_eq!(acpi.cpus.listed(), 3);
+    assert_eq!(acpi.gicd_base, 0x0800_0000);
+    // ACPI 5.1's 76 bytes carry the MPIDR; anything shorter refuses the MADT.
+    assert_eq!(madt_cpus(&giccs, 76).unwrap().cpus, acpi.cpus);
+    for short in [40, 68, 75] {
+        assert_eq!(
+            madt_cpus(&giccs, short),
+            Err(DiscoveryError::Truncated),
+            "{short}"
+        );
+    }
+    for (giccs, why) in [
+        (&[(1, 0x0), (1, 0x8000_0001)][..], "flag bit 31"),
+        (&[(1, 0x0), (1, 0x0100_0000)][..], "MT bit 24"),
+        (&[(1, 0x0), (1, 0x100_0000_0000)][..], "bit 40"),
+        (&[(1, 0x5), (1, 0x5)][..], "listed twice"),
+    ] {
+        assert_eq!(
+            madt_cpus(giccs, 80),
+            Err(DiscoveryError::UnsupportedStructure),
+            "{why}"
+        );
+    }
+    // A disabled entry is not listed, so neither its bits nor a repeat count.
+    let quiet = madt_cpus(&[(1, 0x5), (0, 0x5), (0, 0x8000_0000)], 80).unwrap();
+    assert_eq!(quiet.cpus.ids(), &[5]);
+    // Past MAX_CPUS only the count goes on.
+    let many: Vec<_> = (0..MAX_CPUS as u64 + 2).map(|i| (1, i)).collect();
+    let crowd = madt_cpus(&many, 80).unwrap();
+    assert_eq!(crowd.cpus.listed(), MAX_CPUS + 2);
+    assert_eq!(crowd.cpus.ids().len(), MAX_CPUS);
+    assert_eq!(crowd.cpus.ids()[MAX_CPUS - 1], MAX_CPUS as u32 - 1);
+
+    // Device Tree: `cpu` nodes by `reg`, one cell or two; status and method
+    // rule a node out, and other device types are not processors.
+    let mut memory = vec![(b"device_type".as_slice(), b"memory\0".to_vec())];
+    memory.push((b"reg".as_slice(), vec![0; 16]));
+    let nodes = [
+        cpu_node(&[0], &[]),
+        cpu_node(&[0x1, 0x101], &[(b"status", b"okay\0")]),
+        cpu_node(&[4], &[(b"status", b"disabled\0")]),
+        cpu_node(&[5], &[(b"enable-method", b"spin-table\0")]),
+        cpu_node(&[1], &[(b"enable-method", b"psci\0"), (b"status", b"ok\0")]),
+        cpu_node(&[], &[(b"status", b"fail\0")]),
+        memory,
+    ];
+    let tree = parse_dtb(&build_dtb_with(&nodes)).unwrap();
+    assert_eq!(tree.cpus, acpi.cpus);
+    for (node, why) in [
+        (cpu_node(&[], &[]), "no reg"),
+        (cpu_node(&[0, 0, 0], &[]), "three cells"),
+        (cpu_node(&[0x0100_0000], &[]), "MT bit 24"),
+        (cpu_node(&[0x100, 0], &[]), "bit 40"),
+        (cpu_node(&[0], &[]), "listed twice"),
+    ] {
+        let refused = [cpu_node(&[0], &[(b"enable-method", b"psci\0")]), node];
+        assert_eq!(
+            parse_dtb(&build_dtb_with(&refused)),
+            Err(DiscoveryError::UnsupportedStructure),
+            "{why}"
+        );
+    }
+    let mut odd = cpu_node(&[], &[]);
+    odd.push((b"reg".as_slice(), vec![0; 3]));
+    assert_eq!(
+        parse_dtb(&build_dtb_with(&[odd])),
+        Err(DiscoveryError::UnsupportedStructure)
+    );
+}
+
+#[test]
+fn fos_w4qs_aarch64_smp_plans_reserves_and_records_what_a_secondary_reads() {
+    use fos_frame_aarch64::discovery::{Cpus, MAX_CPUS};
+    use fos_frame_aarch64::smp::{
+        ApPlan, Boot, MAX_APS, STACK_BASE, STACK_BYTES, STACK_LIMIT, SmpRefusal, answer_wait,
+        context, layout,
+    };
+    use std::cell::RefCell;
+
+    let list = |mpidrs: &[u64]| {
+        let mut cpus = Cpus::default();
+        for &m in mpidrs {
+            cpus.push(m).unwrap();
+        }
+        cpus
+    };
+    let four = list(&[0, 1, 2, 3]);
+    let other = list(&[0, 1, 2, 4]);
+    let plan = ApPlan::new(Some(&four), None).unwrap();
+    assert_eq!(plan.ids(), &[0, 1, 2, 3]);
+    assert_eq!(plan.listed(), 4);
+    assert_eq!(ApPlan::new(None, Some(&four)), Ok(plan));
+    assert_eq!(ApPlan::new(Some(&four), Some(&four)), Ok(plan));
+    assert_eq!(
+        ApPlan::new(Some(&four), Some(&other)),
+        Err(SmpRefusal::AcpiDtbMismatch)
+    );
+    assert_eq!(
+        ApPlan::new(Some(&four), Some(&list(&[0, 1, 2]))),
+        Err(SmpRefusal::AcpiDtbMismatch)
+    );
+    assert_eq!(ApPlan::new(None, None).unwrap().listed(), 0);
+    assert_eq!(MAX_APS, MAX_CPUS - 1);
+    let full = list(&(0..MAX_CPUS as u64).collect::<Vec<_>>());
+    assert_eq!(ApPlan::new(Some(&full), None).unwrap().listed(), MAX_CPUS);
+    let mut over = full;
+    over.push(0x100).unwrap();
+    assert_eq!(
+        ApPlan::new(Some(&over), None),
+        Err(SmpRefusal::OverLimit(MAX_CPUS + 1))
+    );
+
+    // One page per listed processor, the reader's included, in one run of
+    // 1-2 GiB. Only the reader: nothing reserved and nothing to map.
+    let asked = RefCell::new(Vec::new());
+    let reserve = |plan: ApPlan, base: Option<u64>| {
+        plan.reserve(|pages, below| {
+            asked.borrow_mut().push((pages, below));
+            base
+        })
+    };
+    let alone = ApPlan::new(Some(&list(&[7])), None).unwrap();
+    let alone = reserve(alone, Some(STACK_BASE)).unwrap();
+    assert!(asked.borrow().is_empty());
+    assert_eq!(alone.stacks(), 0);
+    assert!(alone.memory_mapped(|_, _| false));
+    assert_eq!(alone.boot(1, 2, 3, 4), Err(SmpRefusal::NoPage));
+
+    let base = 0x4800_0000;
+    let reserved = reserve(plan, Some(base)).unwrap();
+    assert_eq!(*asked.borrow(), [(4, STACK_LIMIT)]);
+    assert_eq!(
+        (reserved.stacks(), reserved.stack_bytes()),
+        (base, 4 * STACK_BYTES)
+    );
+    let seen = RefCell::new(Vec::new());
+    assert!(reserved.memory_mapped(|start, len| {
+        seen.borrow_mut().push((start, len));
+        true
+    }));
+    assert_eq!(*seen.borrow(), [(base, 4 * STACK_BYTES)]);
+    assert!(!reserved.memory_mapped(|_, _| false));
+    let top = STACK_LIMIT - 4 * STACK_BYTES;
+    assert_eq!(reserve(plan, Some(top)).unwrap().stacks(), top);
+    assert_eq!(
+        reserve(plan, Some(STACK_BASE)).unwrap().stacks(),
+        STACK_BASE
+    );
+    for bad in [
+        None,
+        Some(0),
+        Some(STACK_BASE - 4096),
+        Some(base + 8),
+        Some(top + 4096),
+        Some(!0xFFF),
+    ] {
+        assert_eq!(reserve(plan, bad), Err(SmpRefusal::NoPage), "{bad:?}");
+    }
+    assert_eq!(plan.boot(1, 2, 3, 4), Err(SmpRefusal::NoPage));
+
+    // The record the entry reads with its MMU off, word by word.
+    let boot = reserved
+        .boot(0xFF00, 0x2_0080_3519, 0x4010_0000, 0x3058_1985)
+        .unwrap();
+    assert_eq!(
+        boot,
+        Boot {
+            mair: 0xFF00,
+            tcr: 0x2_0080_3519,
+            ttbr0: 0x4010_0000,
+            sctlr: 0x3058_1985,
+            stacks: base,
+            count: 4,
+        }
+    );
+    let words = boot.words();
+    assert_eq!(words.len(), layout::WORDS);
+    for (offset, value) in [
+        (layout::MAIR, boot.mair),
+        (layout::TCR, boot.tcr),
+        (layout::TTBR0, boot.ttbr0),
+        (layout::SCTLR, boot.sctlr),
+        (layout::STACKS, boot.stacks),
+        (layout::COUNT, boot.count),
+    ] {
+        assert_eq!(offset % 8, 0);
+        assert_eq!(words[offset / 8], value, "offset {offset}");
+    }
+    assert_eq!(context(5, 0xBEEF), 0xBEEF_0000_0005);
+    assert_eq!(context(MAX_APS, 0), MAX_APS as u64);
+    assert_eq!(answer_wait(62_500_000), 31_250_000);
+    assert_eq!(answer_wait(1_000_000_000), 500_000_000);
+}
+
+/// How a modeled processor answers `CPU_ON`.
+#[derive(Clone, Copy, Debug)]
+enum Arrival {
+    /// Swaps in a report of `id` this many ticks later, from open only.
+    After(u64, u32),
+    /// The same, stamped with another generation.
+    Stamped(u64, u16),
+    /// Overwrites its word with another generation's report.
+    Rogue(u64, u16),
+    Never,
+    /// PSCI refuses with this status.
+    Refused(i64),
+}
+
+/// A machine whose processors answer `CPU_ON` after set delays, each answer
+/// one swap of its word, on a counter advancing `step` per read.
+struct ArmModel {
+    answers: Vec<(u64, Arrival)>,
+    words: Vec<u64>,
+    now: u64,
+    step: u64,
+    pending: Vec<(u64, usize, Arrival, u16, u32)>,
+    calls: Vec<(u64, u64, u64)>,
+    swaps: Vec<(usize, bool)>,
+}
+
+impl ArmModel {
+    fn new(answers: &[(u64, Arrival)], step: u64) -> Self {
+        Self {
+            answers: answers.to_vec(),
+            words: vec![0; 8],
+            now: 0,
+            step,
+            pending: Vec::new(),
+            calls: Vec::new(),
+            swaps: Vec::new(),
+        }
+    }
+
+    fn arrive(&mut self) {
+        use fos_frame_aarch64::smp::slot;
+        let now = self.now;
+        let (due, later): (Vec<_>, Vec<_>) = self.pending.drain(..).partition(|p| p.0 <= now);
+        self.pending = later;
+        for (_, at, arrival, generation, own) in due {
+            let word = &mut self.words[at];
+            let (from, to) = match arrival {
+                Arrival::After(_, id) => (slot::open(generation), slot::reported(generation, id)),
+                Arrival::Stamped(_, stamp) => (slot::open(stamp), slot::reported(stamp, own)),
+                Arrival::Rogue(_, stamp) => (*word, slot::reported(stamp, own)),
+                Arrival::Never | Arrival::Refused(_) => continue,
+            };
+            let landed = *word == from;
+            if landed {
+                *word = to;
+            }
+            self.swaps.push((at, landed));
+        }
+    }
+}
+
+impl fos_frame_aarch64::smp::Machine for ArmModel {
+    fn cpu_on(&mut self, mpidr: u64, context: u64) -> i64 {
+        use fos_frame_aarch64::smp::{affinity, slot};
+        let (at, generation) = ((context & 0xFFFF_FFFF) as usize, (context >> 32) as u16);
+        assert_eq!(self.words[at], slot::open(generation), "opened first");
+        self.calls.push((mpidr, context, self.now));
+        let arrival = self
+            .answers
+            .iter()
+            .find(|a| a.0 == mpidr)
+            .map_or(Arrival::Never, |a| a.1);
+        let delay = match arrival {
+            Arrival::Refused(status) => return status,
+            Arrival::Never => return 0,
+            Arrival::After(d, _) | Arrival::Stamped(d, _) | Arrival::Rogue(d, _) => d,
+        };
+        let own = affinity(mpidr).unwrap();
+        self.pending
+            .push((self.now + delay, at, arrival, generation, own));
+        0
+    }
+
+    fn count(&mut self) -> u64 {
+        self.now += self.step;
+        self.arrive();
+        self.now
+    }
+
+    fn open(&mut self, slot: usize, word: u64) {
+        self.words[slot] = word;
+    }
+
+    fn read(&mut self, slot: usize) -> u64 {
+        self.words[slot]
+    }
+
+    fn close(&mut self, slot: usize, from: u64, to: u64) -> Result<u64, u64> {
+        let word = self.words[slot];
+        if word == from {
+            self.words[slot] = to;
+            Ok(word)
+        } else {
+            Err(word)
+        }
+    }
+}
+
+#[test]
+fn fos_w4qs_aarch64_smp_starts_each_processor_through_cpu_on_inside_its_window() {
+    use fos_frame_aarch64::discovery::Cpus;
+    use fos_frame_aarch64::smp::{ApPlan, SmpRefusal, SmpReport, context, mpidr, slot, start};
+
+    const STEP: u64 = 5;
+    const WAIT: u64 = 50;
+    const GEN: u16 = 0x0203;
+    let plan_of = |ids: &[u32]| {
+        let mut cpus = Cpus::default();
+        for &id in ids {
+            cpus.push(mpidr(id)).unwrap();
+        }
+        ApPlan::new(Some(&cpus), None).unwrap()
+    };
+
+    // Every other processor answers inside its window; the reader, listed
+    // third, is never started and its word never touched.
+    let ids = [0x0000_0000, 0x0000_0101, 0x0100_0000, 0x0100_0203];
+    let plan = plan_of(&ids);
+    let mut m = ArmModel::new(
+        &[
+            (mpidr(ids[0]), Arrival::After(3 * STEP, ids[0])),
+            (mpidr(ids[1]), Arrival::After(0, ids[1])),
+            (mpidr(ids[3]), Arrival::After(WAIT - STEP, ids[3])),
+        ],
+        STEP,
+    );
+    m.words[2] = 0xDEAD;
+    let report = start(&plan, ids[2], GEN, WAIT, &mut m).unwrap();
+    assert_eq!(
+        report,
+        SmpReport {
+            listed: 4,
+            started: 3,
+            ..SmpReport::new(4)
+        }
+    );
+    assert!(report.complete());
+    let started: Vec<_> = m.calls.iter().map(|c| (c.0, c.1)).collect();
+    assert_eq!(
+        started,
+        [
+            (mpidr(ids[0]), context(0, GEN)),
+            (mpidr(ids[1]), context(1, GEN)),
+            (mpidr(ids[3]), context(3, GEN)),
+        ]
+    );
+    assert_eq!(m.words[2], 0xDEAD);
+    for at in [0, 1, 3] {
+        assert_eq!(m.words[at], slot::reported(GEN, ids[at]));
+    }
+    // Each answer ends its wait: the next start follows its report.
+    assert_eq!(m.calls[1].2 - m.calls[0].2, 3 * STEP);
+    assert_eq!(m.calls[2].2 - m.calls[1].2, STEP);
+
+    // The ways a processor fails to join, in one start. Leftover reports of
+    // this generation count for nothing: each word is opened before CPU_ON.
+    let ids = [0, 1, 2, 3, 4, 5, 6, 7];
+    let plan = plan_of(&ids);
+    let mut m = ArmModel::new(
+        &[
+            (1, Arrival::Refused(-2)),
+            (2, Arrival::Never),
+            (3, Arrival::After(WAIT + 2 * STEP, 3)),
+            (4, Arrival::After(WAIT + STEP, 4)),
+            (5, Arrival::After(STEP, 0x0100_0000)),
+            (6, Arrival::Stamped(STEP, GEN - 1)),
+            (7, Arrival::Rogue(STEP, GEN - 1)),
+        ],
+        STEP,
+    );
+    for (at, &id) in ids.iter().enumerate().skip(1) {
+        m.words[at] = slot::reported(GEN, id);
+    }
+    let report = start(&plan, 0, GEN, WAIT, &mut m).unwrap();
+    assert_eq!(
+        report,
+        SmpReport {
+            listed: 8,
+            started: 1,
+            missing: 5,
+            first_missing: Some(1),
+            mismatched: 1,
+            first_mismatched: Some(5),
+        }
+    );
+    assert!(!report.complete());
+    let when = |target: u64| m.calls.iter().find(|c| c.0 == target).unwrap().2;
+    // A refusal is missing at once, its word closed; silence takes the window.
+    assert_eq!(when(2), when(1));
+    assert_eq!(m.words[1], slot::closed(GEN));
+    assert_eq!(when(3) - when(2), WAIT + STEP);
+    assert_eq!(m.words[2], slot::closed(GEN));
+    // Late by one step: closed first, so its swap fails and it stays out.
+    assert_eq!(m.words[3], slot::closed(GEN));
+    assert!(m.swaps.contains(&(3, false)));
+    // Just as the wait ends: the report beats the close and counts.
+    assert_eq!(m.words[4], slot::reported(GEN, 4));
+    assert!(m.swaps.contains(&(4, true)));
+    assert_eq!(m.words[5], slot::reported(GEN, 0x0100_0000));
+    // Another generation's stamp never swaps; a report forced in under one
+    // is found by the close and still not counted.
+    assert!(m.swaps.contains(&(6, false)));
+    assert_eq!(m.words[6], slot::closed(GEN));
+    assert_eq!(m.words[7], slot::reported(GEN - 1, 7));
+    assert_eq!(m.words[0], 0);
+    assert!(m.pending.is_empty());
+
+    // Unlisted reader: nothing starts. Alone: nothing to start or wait for.
+    let mut m = ArmModel::new(&[], STEP);
+    let plan = plan_of(&[1, 2]);
+    assert_eq!(
+        start(&plan, 0, GEN, WAIT, &mut m),
+        Err(SmpRefusal::ReaderUnlisted)
+    );
+    let alone = plan_of(&[9]);
+    assert_eq!(start(&alone, 9, GEN, WAIT, &mut m), Ok(SmpReport::new(1)));
+    assert!(m.calls.is_empty());
+    assert_eq!((m.now, m.words), (0, vec![0; 8]));
+}
+
+#[test]
+fn fos_w4qs_aarch64_smp_line_reports_counts_missing_and_refusals() {
+    use fos_frame_aarch64::smp::{SmpRefusal, SmpReport, smp_line};
+
+    let line = |r: Result<SmpReport, SmpRefusal>| smp_line("a-1", &r).unwrap().as_str().to_owned();
+    assert_eq!(
+        line(Ok(SmpReport::new(1))),
+        "FOS_SMP:start arch=aarch64 attempt=a-1 listed=1 started=0 online=1 ok\n"
+    );
+    let mut full = SmpReport::new(4);
+    for id in 1..4 {
+        full.count(id, Some(id));
+    }
+    assert_eq!(
+        line(Ok(full)),
+        "FOS_SMP:start arch=aarch64 attempt=a-1 listed=4 started=3 online=4 ok\n"
+    );
+    let mut short = SmpReport::new(5);
+    short.count(1, Some(1));
+    short.count(2, None);
+    short.count(0x0100_0003, Some(3));
+    short.count(4, None);
+    assert_eq!(
+        line(Ok(short)),
+        "FOS_SMP:start arch=aarch64 attempt=a-1 listed=5 started=1 online=2 missing=2 first_missing=2 mismatched=1 first_mismatched=16777219 fail\n"
+    );
+    // A processor that joins as another fails the start with none missing.
+    let mut other = SmpReport::new(3);
+    other.count(1, Some(1));
+    other.count(2, Some(0x0100_0002));
+    assert_eq!(
+        line(Ok(other)),
+        "FOS_SMP:start arch=aarch64 attempt=a-1 listed=3 started=1 online=2 mismatched=1 first_mismatched=2 fail\n"
+    );
+    for (refusal, text) in [
+        (SmpRefusal::AcpiDtbMismatch, "reason=acpi_dtb_mismatch fail"),
+        (SmpRefusal::NoPage, "reason=no_page fail"),
+        (SmpRefusal::ReaderUnlisted, "reason=reader_unlisted fail"),
+        (
+            SmpRefusal::OverLimit(130),
+            "reason=over_limit listed=130 fail",
+        ),
+    ] {
+        assert_eq!(
+            line(Err(refusal)),
+            format!("FOS_SMP:start arch=aarch64 attempt=a-1 {text}\n")
+        );
+    }
 }

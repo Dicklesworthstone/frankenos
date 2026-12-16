@@ -16,6 +16,7 @@ These are proposed details under [the plan](../../COMPREHENSIVE_PLAN_FOR_FRANKEN
 * [Address spaces, areas and mappings](vm.md) fixes the first `NUC.05` increment: area trees, region mapping lists, map limits and the writable-or-executable rules.
 * [Context switch, user entry and trap boundary](trap-and-user.md) fixes `UserContext` validation, gateway routing, extended-state migration, and SMAP/SWAPGS/NMI entry windows.
 * [Timers, clocks and interrupt context](time-and-irq.md) fixes trusted clock calibration, one-shot masked deadlines, timer wheels, and allocation-free `IrqCx`.
+* [Secondary processor start](smp.md) fixes which processors the frame starts, the x86_64 startup page and its INIT and startup IPI sequence timed by the PM timer, the aarch64 boot record and its PSCI `CPU_ON` sequence timed by the generic counter, and the `FOS_SMP:start` line.
 * [Depot content-addressed store](depot.md) fixes BLAKE3 sealing, sharing domains, provisional pin WAL recovery, `ReopenDepotPins` fencing, and mark/sweep collection (`STA.05`).
 * [VFS](vfs.md) covers directory capabilities, mount generations, leases and file locks (`STO.03`).
 * [Network protocols](net.md) covers packet ownership, datagram reassembly and deterministic TCP timers (`NET.01`).
