@@ -46,14 +46,18 @@ roots must survive collection.
 - **Sharing-domain isolation (§21.1, §22.11):** A digest never authorizes cross-domain reads; existence, lookup, dedup hits, and quota accounting are strictly partitioned per sharing domain.
 - **No reachable loss under publish/collect/dedup races:** Every `put` (including dedup hits) refreshes `last_touched_gc_epoch` and acquires a closure pin under the GC barrier before returning. Sweep only unlinks candidates untouched in `last_touched_gc_epoch < sweep_mark_epoch` that hold zero roots, zero unresolved provisional pins, and zero live kernel pins under the same barrier (`fos-uuz`, `fos-s6s`).
 - **Two-source restart fencing:** After restart, `sweep_fenced` starts `true` and cannot clear until both the local pin WAL is replayed and `ReopenDepotPins` completes gap-free under a fresh collector generation (`fos-o51`).
+  - A live mapping ID binds one verified domain and digest until release. Install the census once per restart. Reject duplicate IDs, conflicting mappings or unverifiable holds as a batch and keep the fence on failure. Apply registrations and releases that arrived during enumeration after the snapshot, including release followed by ID reuse.
+  - The local service receives one complete snapshot from its custodian. These checks cannot detect a hold omitted by that custodian or certify a native transport.
 - **Eventual reclamation under fairness:** Once the last root/provisional/kernel pin on an unreachable object is released and quiescence holds, a clean sweep reclaims the orphan while preserving every independently rooted neighbor (`fos-ls4`).
 
 ## Failures
 
 - **Tampered payload (`DigestMismatch`):** Fail closed at `seal` or `scrub`; refuse to expose manifest or sealed mapping; emit audit record.
 - **Crash before WAL sync:** No publishable receipt was acknowledged; temp artifact is unreferenced and eligible for safe cleanup.
+- **Append error:** A failed write or sync can leave a durable decision. Stop log mutations and collection on that instance until restart reconciles both logs. A pin census alone cannot resolve the error.
 - **Crash between WAL sync and owner root decision (`fos-s6s`):** Provisional hold persists across restart and blocks collection until authoritative `commit` (transfers to durable root) or `abort` (releases hold).
 - **Crash after root commit before provisional drop:** Recovery observes authoritative root, drops redundant provisional hold, and preserves the closure.
+- **Invalid recovery records:** Refuse incomplete or unknown frames, contradictory decisions, a root without its matching offer or a transfer without a recorded root. A later removal can retire a committed root. During recovery a missing or quarantined member of a still-live closure keeps sweep fenced. A retry of a committed publication returns its original matching root even after a later dedup hit. An unresolved offer must still match the live generation.
 - **Collector disconnect / stale sweep generation (`fos-uuz`, `fos-o51`):** Stale collector generation is invalidated; sweep refuses deletion (`SweepFenced` / `StaleCollectorGeneration`).
 - **Cancelled install (`fos-ls4`):** Cancellation resolves by publication ID, makes later commit impossible, releases provisional holds after active readers drain, and permits reclamation.
 
@@ -75,6 +79,7 @@ Each scenario executes deterministically on `Simulated` (with injected crash cut
 3. **`fos-o51` (Restart with live kernel pin absent from roots):** Remove package root while live kernel pin holds sealed mapping, restart `depotd` → sweep refused while `sweep_fenced == true`; after `ReopenDepotPins` census, sweep preserves mapped object and every refaulted byte matches; after kernel pin release, subsequent sweep reclaims it.
 4. **`fos-s6s` (Crash on both sides of provisional pin transfer):** (a) Crash after WAL sync before owner root commit → restart preserves object through sweep until owner commits or aborts; (b) crash after owner root commit before provisional pin drop → restart reconciles root, drops provisional pin, preserves object through sweep.
 5. **`fos-uuz` (Mark/dedup/sweep race with restart):** Start mark phase on unrooted digest `D`, pause sweep after marking `D` candidate, recreate `D` via `put` (dedup/recreate under new owner & bumped `last_touched_gc_epoch`), restart, attempt stale sweep continuation → stale sweep refused and fresh generation preserved.
+   Also race a nested manifest against a paused sweep without restarting. Cancel the new hold before sweep resumes. Every descendant touched by the put must remain readable until a fresh mark can collect the unrooted graph.
 6. **Domain isolation negative control:** Put identical bytes in domain A and domain B → domain B cannot read domain A's root or observe domain A's existence/quota.
 
 ## Open questions

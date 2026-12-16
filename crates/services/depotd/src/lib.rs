@@ -1,6 +1,6 @@
 //! `STA.05 G1` (`fos-n9d38`: `fos-fxx`, `fos-ls4`, `fos-o51`, `fos-s6s`, `fos-uuz`, `fos-zot`):
 //! Content-addressed Depot store with BLAKE3 per-page sealing, sharing-domain isolation,
-//! authenticated provisional pin WAL, `ReopenDepotPins` live kernel-pin fencing, and
+//! checksummed provisional pin WAL, `ReopenDepotPins` live kernel-pin fencing, and
 //! barrier-serialized mark/sweep collection (`plan §21.1`, `docs/spec/depot.md`).
 #![forbid(unsafe_code)]
 
@@ -211,6 +211,19 @@ pub struct KernelPin {
     pub digest: String,
 }
 
+impl KernelPin {
+    fn bind(self, pins: &mut BTreeMap<String, Self>) -> Result<(), DepotError> {
+        if let Some(current) = pins.get(&self.mapping_id) {
+            if current != &self {
+                return Err(DepotError::ConflictingMetadata(self.mapping_id));
+            }
+        } else {
+            pins.insert(self.mapping_id.clone(), self);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PutReceipt {
     pub domain: String,
@@ -350,10 +363,7 @@ impl Backing {
                 }
                 fs::rename(&tmp_path, &final_path)
                     .map_err(|e| DepotError::IoError(e.to_string()))?;
-                if let Ok(dir_f) = File::open(parent) {
-                    let _ = dir_f.sync_all();
-                }
-                Ok(())
+                Self::sync_directory(parent)
             }
         }
     }
@@ -366,7 +376,10 @@ impl Backing {
                 .ok_or_else(|| DepotError::NotFound(digest.to_string())),
             Self::Hosted { root_dir } => {
                 let path = Self::hosted_object_path(root_dir, domain, digest);
-                fs::read(&path).map_err(|_| DepotError::NotFound(digest.to_string()))
+                fs::read(&path).map_err(|e| match e.kind() {
+                    std::io::ErrorKind::NotFound => DepotError::NotFound(digest.to_string()),
+                    _ => DepotError::IoError(e.to_string()),
+                })
             }
         }
     }
@@ -423,109 +436,107 @@ impl Backing {
         }
     }
 
-    fn append_wal(&mut self, line: &str) -> Result<(), DepotError> {
-        let mac = blake3_hex(line.as_bytes());
-        let framed = format!("{mac}|{line}");
+    fn sync_directory(dir: &Path) -> Result<(), DepotError> {
+        File::open(dir)
+            .and_then(|file| file.sync_all())
+            .map_err(|e| DepotError::IoError(e.to_string()))
+    }
+
+    fn append_frame(root_dir: &Path, log: &str, frame: &str) -> Result<(), DepotError> {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(root_dir.join(log))
+            .map_err(|e| DepotError::IoError(e.to_string()))?;
+        writeln!(file, "{frame}").map_err(|e| DepotError::IoError(e.to_string()))?;
+        file.sync_all()
+            .map_err(|e| DepotError::IoError(e.to_string()))?;
+        // A first append must persist the directory entry as well as the data.
+        Self::sync_directory(root_dir)
+    }
+
+    fn append(&mut self, log: Log, line: &str) -> Result<(), DepotError> {
+        let framed = format!("{}|{line}", blake3_hex(line.as_bytes()));
         match self {
-            Self::Simulated { wal_records, .. } => {
-                wal_records.push(framed);
+            Self::Simulated {
+                wal_records,
+                root_records,
+                ..
+            } => {
+                match log {
+                    Log::Pins => wal_records.push(framed),
+                    Log::Roots => root_records.push(framed),
+                }
                 Ok(())
             }
-            Self::Hosted { root_dir } => {
-                fs::create_dir_all(&*root_dir).map_err(|e| DepotError::IoError(e.to_string()))?;
-                let path = root_dir.join("pin_wal.log");
-                let mut f = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&path)
-                    .map_err(|e| DepotError::IoError(e.to_string()))?;
-                writeln!(f, "{framed}").map_err(|e| DepotError::IoError(e.to_string()))?;
-                f.sync_all()
-                    .map_err(|e| DepotError::IoError(e.to_string()))?;
-                Ok(())
-            }
+            Self::Hosted { root_dir } => Self::append_frame(root_dir, log.name(), &framed),
         }
     }
 
-    fn append_root_log(&mut self, line: &str) -> Result<(), DepotError> {
-        let mac = blake3_hex(line.as_bytes());
-        let framed = format!("{mac}|{line}");
-        match self {
-            Self::Simulated { root_records, .. } => {
-                root_records.push(framed);
-                Ok(())
-            }
-            Self::Hosted { root_dir } => {
-                fs::create_dir_all(&*root_dir).map_err(|e| DepotError::IoError(e.to_string()))?;
-                let path = root_dir.join("roots.log");
-                let mut f = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&path)
-                    .map_err(|e| DepotError::IoError(e.to_string()))?;
-                writeln!(f, "{framed}").map_err(|e| DepotError::IoError(e.to_string()))?;
-                f.sync_all()
-                    .map_err(|e| DepotError::IoError(e.to_string()))?;
-                Ok(())
-            }
+    fn read_frames(path: &Path) -> Result<Vec<String>, DepotError> {
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(DepotError::IoError(e.to_string())),
+        };
+        // Even a complete checksum and body need the record delimiter.
+        // Otherwise the next append would be absorbed into this record.
+        if !text.is_empty() && !text.ends_with('\n') {
+            return Err(DepotError::IoError("incomplete Depot log frame".into()));
         }
+        Ok(text.lines().map(String::from).collect())
+    }
+
+    fn verify_frames(raw: Vec<String>) -> Result<Vec<String>, DepotError> {
+        let mut verified = Vec::with_capacity(raw.len());
+        for line in raw {
+            let Some((checksum, body)) = line.split_once('|') else {
+                return Err(DepotError::IoError("corrupt Depot log frame".into()));
+            };
+            if blake3_hex(body.as_bytes()) != checksum {
+                return Err(DepotError::IoError("Depot log checksum mismatch".into()));
+            }
+            verified.push(body.to_string());
+        }
+        Ok(verified)
     }
 
     fn read_wal(&self) -> Result<Vec<String>, DepotError> {
-        let raw = match self {
+        Self::verify_frames(match self {
             Self::Simulated { wal_records, .. } => wal_records.clone(),
-            Self::Hosted { root_dir } => {
-                let path = root_dir.join("pin_wal.log");
-                if !path.exists() {
-                    return Ok(vec![]);
-                }
-                fs::read_to_string(&path)
-                    .map_err(|e| DepotError::IoError(e.to_string()))?
-                    .lines()
-                    .map(String::from)
-                    .collect()
-            }
-        };
-        let mut verified = Vec::with_capacity(raw.len());
-        for line in raw {
-            let Some((mac, body)) = line.split_once('|') else {
-                return Err(DepotError::IoError("corrupt WAL frame".into()));
-            };
-            if blake3_hex(body.as_bytes()) != mac {
-                return Err(DepotError::IoError("WAL MAC mismatch".into()));
-            }
-            verified.push(body.to_string());
-        }
-        Ok(verified)
+            Self::Hosted { root_dir } => Self::read_frames(&root_dir.join(Log::Pins.name()))?,
+        })
     }
 
     fn read_root_log(&self) -> Result<Vec<String>, DepotError> {
-        let raw = match self {
+        Self::verify_frames(match self {
             Self::Simulated { root_records, .. } => root_records.clone(),
-            Self::Hosted { root_dir } => {
-                let path = root_dir.join("roots.log");
-                if !path.exists() {
-                    return Ok(vec![]);
-                }
-                fs::read_to_string(&path)
-                    .map_err(|e| DepotError::IoError(e.to_string()))?
-                    .lines()
-                    .map(String::from)
-                    .collect()
-            }
-        };
-        let mut verified = Vec::with_capacity(raw.len());
-        for line in raw {
-            let Some((mac, body)) = line.split_once('|') else {
-                return Err(DepotError::IoError("corrupt root log frame".into()));
-            };
-            if blake3_hex(body.as_bytes()) != mac {
-                return Err(DepotError::IoError("root log MAC mismatch".into()));
-            }
-            verified.push(body.to_string());
-        }
-        Ok(verified)
+            Self::Hosted { root_dir } => Self::read_frames(&root_dir.join(Log::Roots.name()))?,
+        })
     }
+}
+
+enum Log {
+    Pins,
+    Roots,
+}
+
+impl Log {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Pins => "pin_wal.log",
+            Self::Roots => "roots.log",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Collector {
+    Active,
+    // A release can arrive before the entry it retires, even if the ID
+    // has subsequently been registered again.
+    AwaitingCensus { released: BTreeSet<String> },
+    ReplayRequired,
 }
 
 #[derive(Clone, Debug)]
@@ -533,7 +544,7 @@ pub struct Depot {
     backing: Backing,
     gc_epoch: u64,
     collector_gen: u64,
-    sweep_fenced: bool,
+    collector: Collector,
     next_pub_seq: u64,
     // The WAL also remembers incarnations that have since been swept.
     generations: BTreeMap<(String, String), u64>,
@@ -544,16 +555,12 @@ pub struct Depot {
 }
 
 impl Depot {
-    pub fn new_simulated() -> Self {
+    fn empty(backing: Backing) -> Self {
         Self {
-            backing: Backing::Simulated {
-                blobs: BTreeMap::new(),
-                wal_records: Vec::new(),
-                root_records: Vec::new(),
-            },
+            backing,
             gc_epoch: 1,
             collector_gen: 1,
-            sweep_fenced: false,
+            collector: Collector::Active,
             next_pub_seq: 1,
             generations: BTreeMap::new(),
             objects: BTreeMap::new(),
@@ -563,31 +570,29 @@ impl Depot {
         }
     }
 
+    pub fn new_simulated() -> Self {
+        Self::empty(Backing::Simulated {
+            blobs: BTreeMap::new(),
+            wal_records: Vec::new(),
+            root_records: Vec::new(),
+        })
+    }
+
     pub fn open_hosted(root_dir: &Path) -> Result<Self, DepotError> {
         fs::create_dir_all(root_dir).map_err(|e| DepotError::IoError(e.to_string()))?;
-        let mut depot = Self {
-            backing: Backing::Hosted {
-                root_dir: root_dir.to_path_buf(),
-            },
-            gc_epoch: 1,
-            collector_gen: 1,
-            sweep_fenced: false,
-            next_pub_seq: 1,
-            generations: BTreeMap::new(),
-            objects: BTreeMap::new(),
-            provisional_pins: BTreeMap::new(),
-            roots: BTreeMap::new(),
-            kernel_pins: BTreeMap::new(),
-        };
-        let has_wal = root_dir.join("pin_wal.log").exists();
-        let has_roots = root_dir.join("roots.log").exists();
+        let mut depot = Self::empty(Backing::Hosted {
+            root_dir: root_dir.to_path_buf(),
+        });
+        let has_wal = root_dir
+            .join(Log::Pins.name())
+            .try_exists()
+            .map_err(|e| DepotError::IoError(e.to_string()))?;
+        let has_roots = root_dir
+            .join(Log::Roots.name())
+            .try_exists()
+            .map_err(|e| DepotError::IoError(e.to_string()))?;
         if has_wal || has_roots {
-            depot.replay_durable_state()?;
-            // Plan §21.1 (`fos-o51`): on restart, sweep starts FENCED until `ReopenDepotPins` completes!
-            depot.sweep_fenced = true;
-            depot.collector_gen += 1;
-            let cg = depot.collector_gen;
-            depot.backing.append_wal(&format!("COLLECTOR_GEN\t{cg}"))?;
+            depot.recover_collector()?;
         }
         Ok(depot)
     }
@@ -597,43 +602,77 @@ impl Depot {
     /// roots, increments `collector_gen`, and fences sweep until `reopen_depot_pins` runs!
     pub fn restart(&self) -> Result<Self, DepotError> {
         let mut fresh = Self {
-            backing: self.backing.clone(),
             gc_epoch: self.gc_epoch,
             collector_gen: self.collector_gen,
-            sweep_fenced: true,
             next_pub_seq: self.next_pub_seq,
-            generations: BTreeMap::new(),
-            objects: BTreeMap::new(),
-            provisional_pins: BTreeMap::new(),
-            roots: BTreeMap::new(),
-            kernel_pins: BTreeMap::new(),
+            ..Self::empty(self.backing.clone())
         };
-        fresh.replay_durable_state()?;
-        fresh.collector_gen = fresh.collector_gen.max(self.collector_gen) + 1;
-        let cg = fresh.collector_gen;
-        fresh.backing.append_wal(&format!("COLLECTOR_GEN\t{cg}"))?;
+        fresh.recover_collector()?;
         Ok(fresh)
     }
 
+    fn recover_collector(&mut self) -> Result<(), DepotError> {
+        self.collector = Collector::AwaitingCensus {
+            released: BTreeSet::new(),
+        };
+        self.replay_durable_state()?;
+        self.collector_gen = self
+            .collector_gen
+            .checked_add(1)
+            .ok_or(DepotError::InvalidManifest)?;
+        self.append(Log::Pins, &format!("COLLECTOR_GEN\t{}", self.collector_gen))
+    }
+
+    fn require_consistent_logs(&self) -> Result<(), DepotError> {
+        if matches!(self.collector, Collector::ReplayRequired) {
+            return Err(DepotError::IoError(
+                "uncertain log append, restart Depot to replay".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn append(&mut self, log: Log, line: &str) -> Result<(), DepotError> {
+        self.require_consistent_logs()?;
+        // A failed sync may still have committed. Do not let a conflicting
+        // decision or an old sweep proceed before replay resolves the cut.
+        self.backing.append(log, line).inspect_err(|_| {
+            self.collector = Collector::ReplayRequired;
+        })
+    }
+
     fn replay_durable_state(&mut self) -> Result<(), DepotError> {
-        // 1. Replay authenticated pin WAL (`PUT`, `TRANSFER`, `ABORT`, `COLLECTOR_GEN`).
+        // 1. Replay checksummed pin WAL (`PUT`, `TRANSFER`, `ABORT`, `COLLECTOR_GEN`).
+        let mut transfers = BTreeSet::new();
+        let mut last_collector = 1;
+        let mut last_seq = 0;
         let wal = self.backing.read_wal()?;
         for rec in wal {
             let parts: Vec<&str> = rec.split('\t').collect();
             match parts.first().copied() {
-                Some("COLLECTOR_GEN") if parts.len() >= 2 => {
-                    if let Ok(cg) = parts[1].parse::<u64>() {
-                        self.collector_gen = self.collector_gen.max(cg);
+                Some("COLLECTOR_GEN") if parts.len() == 2 => {
+                    let cg = parts[1].parse().map_err(|_| DepotError::InvalidManifest)?;
+                    if cg <= last_collector {
+                        return Err(DepotError::InvalidManifest);
                     }
+                    last_collector = cg;
+                    self.collector_gen = self.collector_gen.max(cg);
                 }
-                Some("PUT") if parts.len() >= 10 => {
+                Some("PUT") if parts.len() == 10 => {
                     let pub_id = parts[1].to_string();
-                    if let Some(seq) = pub_id
+                    let seq = pub_id
                         .strip_prefix("pub_")
                         .and_then(|s| s.parse::<u64>().ok())
-                    {
-                        self.next_pub_seq = self.next_pub_seq.max(seq.saturating_add(1));
+                        .ok_or(DepotError::InvalidManifest)?;
+                    if seq <= last_seq || pub_id != format!("pub_{seq}") {
+                        return Err(DepotError::InvalidManifest);
                     }
+                    last_seq = seq;
+                    self.next_pub_seq = self
+                        .next_pub_seq
+                        .max(seq.checked_add(1).ok_or(DepotError::InvalidManifest)?);
+                    validate_token("tx_id", parts[2])?;
+                    validate_token("owner", parts[3])?;
                     let tx_id = parts[2].to_string();
                     let owner = parts[3].to_string();
                     let domain = parts[4].to_string();
@@ -652,6 +691,12 @@ impl Depot {
                     };
                     for child in &children {
                         validate_digest(child)?;
+                        if !self
+                            .generations
+                            .contains_key(&(domain.clone(), child.clone()))
+                        {
+                            return Err(DepotError::InvalidManifest);
+                        }
                     }
                     self.gc_epoch = self.gc_epoch.max(gc_epoch);
                     let previous = self
@@ -660,8 +705,14 @@ impl Depot {
                     if generation == 0 || previous.is_some_and(|g| g >= generation) {
                         return Err(DepotError::InvalidManifest);
                     }
-                    // Reconstruct object metadata from surviving blob on backing storage.
-                    if let Ok(bytes) = self.backing.read_object(&domain, &digest) {
+                    // A swept incarnation may legitimately be absent. Recovery
+                    // checks all surviving holds before it enables collection.
+                    let surviving = match self.backing.read_object(&domain, &digest) {
+                        Ok(bytes) => Some(bytes),
+                        Err(DepotError::NotFound(_)) => None,
+                        Err(err) => return Err(err),
+                    };
+                    if let Some(bytes) = surviving {
                         let key = (domain.clone(), digest.clone());
                         let quarantined = blake3_hex(&bytes) != digest;
                         let ph = if quarantined {
@@ -701,26 +752,44 @@ impl Depot {
                         },
                     );
                 }
-                Some("TRANSFER") if parts.len() >= 2 => {
-                    if let Some(pin) = self.provisional_pins.get_mut(parts[1]) {
-                        pin.state = PinState::Transferred;
+                Some("TRANSFER") if parts.len() == 2 => {
+                    // A WAL acknowledgement alone cannot release a hold.
+                    if !self.provisional_pins.contains_key(parts[1])
+                        || !transfers.insert(parts[1].to_owned())
+                    {
+                        return Err(DepotError::InvalidManifest);
                     }
                 }
-                Some("ABORT") if parts.len() >= 2 => {
-                    if let Some(pin) = self.provisional_pins.get_mut(parts[1]) {
-                        pin.state = PinState::Aborted;
-                    }
+                Some("ABORT") if parts.len() == 2 => {
+                    let pin = self
+                        .provisional_pins
+                        .get_mut(parts[1])
+                        .ok_or(DepotError::InvalidManifest)?;
+                    pin.state = PinState::Aborted;
                 }
-                _ => {}
+                _ => return Err(DepotError::InvalidManifest),
             }
         }
+        self.replay_roots(transfers)
+    }
 
-        // 2. Replay authoritative durable roots (`ADD_ROOT`, `REMOVE_ROOT`).
+    fn replay_roots(&mut self, mut transfers: BTreeSet<String>) -> Result<(), DepotError> {
+        // Each publication can authorize exactly one ADD_ROOT, even if
+        // that root is subsequently replaced or removed.
+        let mut offers = BTreeMap::new();
+        for pin in self.provisional_pins.values_mut() {
+            if pin.state == PinState::Provisional {
+                offers.insert(
+                    (pin.domain.clone(), pin.root_digest.clone(), pin.generation),
+                    pin,
+                );
+            }
+        }
         let root_log = self.backing.read_root_log()?;
         for rec in root_log {
             let parts: Vec<&str> = rec.split('\t').collect();
             match parts.first().copied() {
-                Some("ADD_ROOT") if parts.len() >= 7 => {
+                Some("ADD_ROOT") if parts.len() == 7 => {
                     let domain = parts[1].to_string();
                     let root_name = parts[2].to_string();
                     let digest = parts[3].to_string();
@@ -729,43 +798,39 @@ impl Depot {
                     validate_digest(&digest)?;
                     let generation: u64 =
                         parts[4].parse().map_err(|_| DepotError::InvalidManifest)?;
-                    let owner = parts[5].to_string();
-                    let closure: Vec<String> = if parts[6].is_empty() {
-                        vec![digest.clone()]
-                    } else {
-                        parts[6].split(',').map(String::from).collect()
-                    };
+                    let pin = offers
+                        .remove(&(domain.clone(), digest.clone(), generation))
+                        .ok_or(DepotError::InvalidManifest)?;
+                    if pin.owner != parts[5] || pin.closure.join(",") != parts[6] {
+                        return Err(DepotError::InvalidManifest);
+                    }
+                    // A crash can leave the root durable before the WAL
+                    // acknowledgement. The root is the authoritative decision.
+                    pin.state = PinState::Transferred;
+                    transfers.remove(&pin.pub_id);
                     self.roots.insert(
                         (domain.clone(), root_name.clone()),
                         RootRecord {
-                            domain: domain.clone(),
+                            domain,
                             root_name,
-                            digest: digest.clone(),
-                            closure: closure.clone(),
+                            digest,
+                            closure: pin.closure.clone(),
                             generation,
-                            owner: owner.clone(),
+                            owner: pin.owner.clone(),
                         },
                     );
-                    // `fos-s6s` crash after root commit before WAL drop:
-                    // reconcile matching provisional pins automatically once authoritative root exists!
-                    for pin in self.provisional_pins.values_mut() {
-                        if pin.state == PinState::Provisional
-                            && pin.domain == domain
-                            && pin.root_digest == digest
-                            && pin.generation == generation
-                            && pin.owner == owner
-                            && pin.closure == closure
-                        {
-                            pin.state = PinState::Transferred;
-                        }
-                    }
                 }
-                Some("REMOVE_ROOT") if parts.len() >= 3 => {
+                Some("REMOVE_ROOT") if parts.len() == 3 => {
+                    validate_domain(parts[1])?;
+                    validate_token("root_name", parts[2])?;
                     self.roots
                         .remove(&(parts[1].to_string(), parts[2].to_string()));
                 }
-                _ => {}
+                _ => return Err(DepotError::InvalidManifest),
             }
+        }
+        if !transfers.is_empty() {
+            return Err(DepotError::InvalidManifest);
         }
         Ok(())
     }
@@ -783,7 +848,7 @@ impl Depot {
     }
 
     pub fn is_sweep_fenced(&self) -> bool {
-        self.sweep_fenced
+        !matches!(self.collector, Collector::Active)
     }
 
     pub fn live_object_count(&self, domain: &str) -> usize {
@@ -804,7 +869,7 @@ impl Depot {
     }
 
     /// Store an immutable object in `domain`, refresh `last_touched_gc_epoch` even on dedup hit,
-    /// and sync an authenticated `Provisional` hold to the pin WAL BEFORE acknowledging (`§21.1`).
+    /// and sync a `Provisional` hold to the pin WAL before acknowledging (§21.1).
     pub fn put(
         &mut self,
         domain: &str,
@@ -814,16 +879,24 @@ impl Depot {
         tx_id: &str,
         owner: &str,
     ) -> Result<PutReceipt, DepotError> {
+        self.require_consistent_logs()?;
         validate_domain(domain)?;
         validate_token("tx_id", tx_id)?;
         validate_token("owner", owner)?;
         for child in children {
             validate_digest(child)?;
-            let ck = (domain.to_string(), child.clone());
-            match self.objects.get(&ck) {
+        }
+        let descendants = self.expand_closure(
+            children
+                .iter()
+                .map(|child| (domain.to_string(), child.clone()))
+                .collect(),
+        );
+        for key in &descendants {
+            match self.objects.get(key) {
                 Some(meta) if !meta.quarantined => {}
-                Some(_) => return Err(DepotError::ManifestUnreachable(child.clone())),
-                None => return Err(DepotError::NotFound(child.clone())),
+                Some(_) => return Err(DepotError::ManifestUnreachable(key.1.clone())),
+                None => return Err(DepotError::NotFound(key.1.clone())),
             }
         }
         let digest = blake3_hex(payload);
@@ -837,13 +910,12 @@ impl Depot {
         {
             return Err(DepotError::ConflictingMetadata(digest));
         }
-        let existing_clean = self.objects.get(&key).is_some_and(|m| !m.quarantined)
-            && self
-                .backing
-                .read_object(domain, &digest)
-                .ok()
-                .is_some_and(|b| blake3_hex(&b) == digest);
-        let dedup_hit = existing_clean;
+        let dedup_hit = self.objects.get(&key).is_some_and(|m| !m.quarantined)
+            && match self.backing.read_object(domain, &digest) {
+                Ok(bytes) => blake3_hex(&bytes) == digest,
+                Err(DepotError::NotFound(_)) => false,
+                Err(err) => return Err(err),
+            };
         self.gc_epoch = self
             .gc_epoch
             .checked_add(1)
@@ -871,7 +943,7 @@ impl Depot {
             "PUT\t{pub_id}\t{tx_id}\t{owner}\t{domain}\t{digest}\t{}\t{new_gen}\t{epoch}\t{children_csv}",
             kind.as_str()
         );
-        self.backing.append_wal(&wal_body)?;
+        self.append(Log::Pins, &wal_body)?;
         self.generations.insert(key.clone(), new_gen);
         self.objects.insert(
             key,
@@ -887,10 +959,11 @@ impl Depot {
                 quarantined: false,
             },
         );
-        // Refresh `last_touched_gc_epoch` on all closure descendants under the same barrier!
-        for child in children {
-            if let Some(cm) = self.objects.get_mut(&(domain.to_string(), child.clone())) {
-                cm.last_touched_gc_epoch = epoch;
+        // A cancelled offer can lose its pin before an older sweep resumes.
+        // Carry the same barrier epoch through the entire immutable graph.
+        for key in descendants {
+            if let Some(meta) = self.objects.get_mut(&key) {
+                meta.last_touched_gc_epoch = epoch;
             }
         }
 
@@ -1159,6 +1232,7 @@ impl Depot {
         expected_gen: u64,
         simulate_crash_before_wal_drop: bool,
     ) -> Result<RootRecord, DepotError> {
+        self.require_consistent_logs()?;
         validate_token("root_name", root_name)?;
         validate_digest(expected_digest)?;
         let pin = self
@@ -1177,13 +1251,8 @@ impl Depot {
         }
         // Verify seal before publishing root (tampered payload leaves manifest unreachable!).
         let live = self.seal(&pin.domain, &pin.root_digest)?;
-        if live.generation != expected_gen {
-            return Err(DepotError::GenerationMismatch {
-                expected: expected_gen,
-                observed: live.generation,
-            });
-        }
-
+        // A retry reads the committed decision. An intervening dedup hit
+        // changes the live generation but cannot undo that decision.
         if pin.state == PinState::Transferred {
             return self
                 .roots
@@ -1197,12 +1266,18 @@ impl Depot {
                 .cloned()
                 .ok_or_else(|| DepotError::PublicationAlreadyTransferred(pub_id.to_string()));
         }
+        if live.generation != expected_gen {
+            return Err(DepotError::GenerationMismatch {
+                expected: expected_gen,
+                observed: live.generation,
+            });
+        }
         let closure_csv = pin.closure.join(",");
         let root_line = format!(
             "ADD_ROOT\t{}\t{root_name}\t{}\t{}\t{}\t{closure_csv}",
             pin.domain, pin.root_digest, pin.generation, pin.owner
         );
-        self.backing.append_root_log(&root_line)?;
+        self.append(Log::Roots, &root_line)?;
         let record = RootRecord {
             domain: pin.domain.clone(),
             root_name: root_name.to_string(),
@@ -1220,7 +1295,7 @@ impl Depot {
             p.state = PinState::Transferred;
         }
         if !simulate_crash_before_wal_drop {
-            self.backing.append_wal(&format!("TRANSFER\t{pub_id}"))?;
+            self.append(Log::Pins, &format!("TRANSFER\t{pub_id}"))?;
         }
         Ok(record)
     }
@@ -1229,25 +1304,27 @@ impl Depot {
     /// and releases its provisional hold so collection can reclaim the orphan.
     pub fn cancel_publish(&mut self, pub_id: &str) -> Result<(), DepotError> {
         validate_token("pub_id", pub_id)?;
-        let pin = self
-            .provisional_pins
-            .get_mut(pub_id)
-            .ok_or_else(|| DepotError::PublicationNotFound(pub_id.to_string()))?;
-        if pin.state == PinState::Transferred {
-            return Err(DepotError::PublicationAlreadyTransferred(
-                pub_id.to_string(),
-            ));
+        match self.provisional_pin_state(pub_id) {
+            None => return Err(DepotError::PublicationNotFound(pub_id.to_string())),
+            Some(PinState::Transferred) => {
+                return Err(DepotError::PublicationAlreadyTransferred(
+                    pub_id.to_string(),
+                ));
+            }
+            Some(PinState::Aborted) => return Ok(()),
+            Some(PinState::Provisional) => {}
         }
-        self.backing.append_wal(&format!("ABORT\t{pub_id}"))?;
-        pin.state = PinState::Aborted;
+        self.append(Log::Pins, &format!("ABORT\t{pub_id}"))?;
+        if let Some(pin) = self.provisional_pins.get_mut(pub_id) {
+            pin.state = PinState::Aborted;
+        }
         Ok(())
     }
 
     pub fn remove_root(&mut self, domain: &str, root_name: &str) -> Result<(), DepotError> {
         validate_domain(domain)?;
         validate_token("root_name", root_name)?;
-        self.backing
-            .append_root_log(&format!("REMOVE_ROOT\t{domain}\t{root_name}"))?;
+        self.append(Log::Roots, &format!("REMOVE_ROOT\t{domain}\t{root_name}"))?;
         self.roots
             .remove(&(domain.to_string(), root_name.to_string()));
         Ok(())
@@ -1259,26 +1336,28 @@ impl Depot {
         domain: &str,
         digest: &str,
     ) -> Result<(), DepotError> {
-        validate_domain(domain)?;
         validate_token("mapping_id", mapping_id)?;
-        validate_digest(digest)?;
-        self.kernel_pins.insert(
-            mapping_id.to_string(),
-            KernelPin {
-                mapping_id: mapping_id.to_string(),
-                domain: domain.to_string(),
-                digest: digest.to_string(),
-            },
-        );
-        Ok(())
+        self.seal(domain, digest)?;
+        KernelPin {
+            mapping_id: mapping_id.to_string(),
+            domain: domain.to_string(),
+            digest: digest.to_string(),
+        }
+        .bind(&mut self.kernel_pins)
     }
 
     pub fn release_kernel_pin(&mut self, mapping_id: &str) {
         self.kernel_pins.remove(mapping_id);
+        if let Collector::AwaitingCensus { released } = &mut self.collector
+            && validate_token("mapping_id", mapping_id).is_ok()
+        {
+            released.insert(mapping_id.to_string());
+        }
     }
 
-    /// `ReopenDepotPins` handshake (`fos-o51`, §21.1): installs the generation-bound live kernel
-    /// pin census under the current collector generation and clears `sweep_fenced`.
+    /// Accept one complete snapshot per recovery (§21.1). The custodian supplies
+    /// the snapshot and delivers subsequent changes via register/release.
+    /// Return the number of snapshot entries acknowledged, including retirements.
     pub fn reopen_depot_pins(
         &mut self,
         expected_collector_gen: u64,
@@ -1290,14 +1369,38 @@ impl Depot {
                 live_gen: self.collector_gen,
             });
         }
-        for kp in live_pins {
-            self.kernel_pins.insert(kp.mapping_id.clone(), kp.clone());
+        self.require_consistent_logs()?;
+        let Collector::AwaitingCensus { released } = &self.collector else {
+            return Err(DepotError::InvalidInput(
+                "no pending kernel pin census".into(),
+            ));
+        };
+        let mut merged = self.kernel_pins.clone();
+        let mut seen = BTreeSet::new();
+        for pin in live_pins {
+            validate_token("mapping_id", &pin.mapping_id)?;
+            validate_domain(&pin.domain)?;
+            validate_digest(&pin.digest)?;
+            if !seen.insert(&pin.mapping_id) {
+                return Err(DepotError::InvalidInput(
+                    "duplicate mapping_id in census".into(),
+                ));
+            }
+            if !released.contains(&pin.mapping_id) {
+                pin.clone().bind(&mut merged)?;
+            }
         }
-        self.sweep_fenced = false;
+        // Check both recovery sources at the same barrier. Missing bytes are
+        // legitimate only for objects no longer covered by any hold.
+        for (domain, digest) in self.reachable_set(&merged) {
+            self.verify_one(&domain, &digest)?;
+        }
+        self.kernel_pins = merged;
+        self.collector = Collector::Active;
         Ok(live_pins.len())
     }
 
-    fn reachable_set(&self) -> BTreeSet<(String, String)> {
+    fn reachable_set(&self, pins: &BTreeMap<String, KernelPin>) -> BTreeSet<(String, String)> {
         let mut live = BTreeSet::new();
         for root in self.roots.values() {
             live.insert((root.domain.clone(), root.digest.clone()));
@@ -1313,10 +1416,14 @@ impl Depot {
                 }
             }
         }
-        for kp in self.kernel_pins.values() {
+        for kp in pins.values() {
             live.insert((kp.domain.clone(), kp.digest.clone()));
         }
-        // Transitive closure over object children within same sharing domain.
+        self.expand_closure(live)
+    }
+
+    fn expand_closure(&self, mut live: BTreeSet<(String, String)>) -> BTreeSet<(String, String)> {
+        // Transitive closure over object children within the same sharing domain.
         let mut stack: Vec<(String, String)> = live.iter().cloned().collect();
         while let Some(cur) = stack.pop() {
             if let Some(meta) = self.objects.get(&cur) {
@@ -1334,12 +1441,12 @@ impl Depot {
     /// Phase 1 of mark/sweep (`fos-uuz`): capture candidate unreachable objects at `mark_epoch`
     /// under `collector_gen`, allowing callers to pause between mark and sweep!
     pub fn begin_mark(&self) -> Result<MarkSnapshot, DepotError> {
-        if self.sweep_fenced {
+        if self.is_sweep_fenced() {
             return Err(DepotError::SweepFenced(
                 "collection fenced until WAL replay and ReopenDepotPins complete".into(),
             ));
         }
-        let reachable = self.reachable_set();
+        let reachable = self.reachable_set(&self.kernel_pins);
         let mut candidates = Vec::new();
         for ((domain, digest), meta) in &self.objects {
             if !reachable.contains(&(domain.clone(), digest.clone())) {
@@ -1357,7 +1464,7 @@ impl Depot {
     /// Rechecks collector generation, `sweep_fenced`, current `reachable_set`, AND
     /// `last_touched_gc_epoch` / `generation` under the same barrier before unlinking!
     pub fn finish_sweep(&mut self, snapshot: &MarkSnapshot) -> Result<SweepReport, DepotError> {
-        if self.sweep_fenced {
+        if self.is_sweep_fenced() {
             return Err(DepotError::SweepFenced(
                 "collection fenced until WAL replay and ReopenDepotPins complete".into(),
             ));
@@ -1368,7 +1475,7 @@ impl Depot {
                 live_gen: self.collector_gen,
             });
         }
-        let live_now = self.reachable_set();
+        let live_now = self.reachable_set(&self.kernel_pins);
         let mut reclaimed = Vec::new();
         let mut preserved_by_barrier = Vec::new();
 

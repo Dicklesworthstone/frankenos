@@ -400,6 +400,21 @@ fn fos_fxx_tampered_payload_fails_seal_and_leaves_manifest_unreachable() {
             )
             .is_err()
         );
+        let mut recovered = d.restart().expect("replay quarantined child");
+        let cg = recovered.collector_gen();
+        recovered.cancel_publish(&blob.pub_id).expect("abort blob");
+        // The manifest alone must protect its damaged child across recovery.
+        assert!(matches!(
+            recovered.reopen_depot_pins(cg, &[]),
+            Err(DepotError::ManifestUnreachable(_))
+        ));
+        assert!(recovered.is_sweep_fenced());
+        recovered
+            .cancel_publish(&manifest.pub_id)
+            .expect("abort manifest");
+        recovered
+            .reopen_depot_pins(cg, &[])
+            .expect("healthy holds only");
     }
 }
 
@@ -513,7 +528,75 @@ fn fos_o51_restart_fences_sweep_and_reopen_pins_preserves_live_kernel_mapping() 
         let sw2 = d2.sweep().expect("sweep after release");
         assert!(!d2.has_object("dom-a", &put.digest));
         assert!(sw2.reclaimed.iter().any(|(_, h)| h == &put.digest));
+
+        check_pin_census(d2).expect("atomic census and ordered changes");
     }
+}
+
+fn check_pin_census(mut d: Depot) -> Result<(), DepotError> {
+    let a = d.put("dom-a", ObjectKind::Blob, b"mapped", &[], "tx-a", "sys")?;
+    let b = d.put("dom-a", ObjectKind::Blob, b"retired", &[], "tx-b", "sys")?;
+    let c = d.put("dom-a", ObjectKind::Blob, b"late", &[], "tx-c", "sys")?;
+    d.cancel_publish(&a.pub_id)?;
+    d.cancel_publish(&b.pub_id)?;
+    d.cancel_publish(&c.pub_id)?;
+    let pin = |id: &str, digest: &str| KernelPin {
+        mapping_id: id.into(),
+        domain: "dom-a".into(),
+        digest: digest.into(),
+    };
+    let live = pin("live", &a.digest);
+    let retired = pin("retired", &b.digest);
+    let mut d = d.restart()?;
+    let cg = d.collector_gen();
+    let invalid = KernelPin {
+        domain: "dom-b".into(),
+        ..live.clone()
+    };
+    // A bad last entry must neither unfreeze sweep nor leak the first hold.
+    for bad in [
+        invalid,
+        pin("", &a.digest),
+        pin("missing", &blake3_hex(b"absent")),
+        pin("duplicate", &a.digest),
+        pin("duplicate", &b.digest),
+    ] {
+        assert!(
+            d.reopen_depot_pins(cg, &[pin("duplicate", &b.digest), bad])
+                .is_err()
+        );
+        assert!(matches!(d.begin_mark(), Err(DepotError::SweepFenced(_))));
+    }
+
+    // Changes after the snapshot can precede its delivery. A released ID
+    // may already name a different live mapping when the census arrives.
+    d.release_kernel_pin("retired");
+    d.release_kernel_pin("reused");
+    d.register_kernel_pin("reused", "dom-a", &a.digest)?;
+    d.register_kernel_pin("late", "dom-a", &c.digest)?;
+    assert!(d.reopen_depot_pins(cg, &[pin("late", &b.digest)]).is_err());
+    assert!(d.is_sweep_fenced());
+    let accepted = d.reopen_depot_pins(cg, &[live.clone(), retired, pin("reused", &b.digest)])?;
+    assert_eq!(accepted, 3);
+    d.register_kernel_pin("live", "dom-a", &a.digest)?;
+    assert_eq!(
+        d.register_kernel_pin("live", "dom-a", &b.digest),
+        Err(DepotError::ConflictingMetadata("live".into()))
+    );
+    assert!(matches!(
+        d.register_kernel_pin("foreign", "dom-b", &a.digest),
+        Err(DepotError::NotFound(_))
+    ));
+    assert_eq!(d.sweep()?.reclaimed, [("dom-a".into(), b.digest)]);
+    d.release_kernel_pin("live");
+    assert!(d.reopen_depot_pins(cg, &[live]).is_err());
+    d.release_kernel_pin("late");
+    assert_eq!(d.sweep()?.reclaimed, [("dom-a".into(), c.digest)]);
+    let handle = d.seal("dom-a", &a.digest)?;
+    assert_eq!(d.read_sealed(&handle)?, b"mapped");
+    d.release_kernel_pin("reused");
+    assert_eq!(d.sweep()?.reclaimed, [("dom-a".into(), a.digest)]);
+    Ok(())
 }
 
 #[test]
@@ -572,6 +655,29 @@ fn fos_s6s_crash_on_both_sides_of_provisional_pin_transfer() {
         );
         assert!(r_b.sweep().expect("sweep b").reclaimed.is_empty());
         assert!(r_b.has_object("dom-a", &p_b.digest));
+
+        // Retrying an acknowledged root is a read of its original decision.
+        // A later dedup hit only invalidates uncommitted offers.
+        let later = r_b
+            .put(
+                "dom-a",
+                ObjectKind::Blob,
+                b"provisional-after-commit",
+                &[],
+                "tx-c",
+                "alice",
+            )
+            .expect("dedup");
+        assert!(later.generation > p_b.generation);
+        let decision = r_b
+            .publish_root("root-b", &p_b.pub_id, &p_b.digest, p_b.generation, false)
+            .expect("replay original decision");
+        assert_eq!(decision.generation, p_b.generation);
+        r_b.remove_root("dom-a", "root-b").expect("retire");
+        assert!(matches!(
+            r_b.publish_root("root-b", &p_b.pub_id, &p_b.digest, p_b.generation, false),
+            Err(DepotError::PublicationAlreadyTransferred(_))
+        ));
     }
 }
 
@@ -621,11 +727,52 @@ fn fos_uuz_paused_mark_dedup_recreate_and_restart_block_stale_sweep() {
         ));
         assert!(r.sweep().expect("fresh sweep").reclaimed.is_empty());
         assert!(r.has_object("dom-a", &recreated.digest));
+
+        check_nested_dedup(&mut r).expect("nested manifest survives the paused sweep");
     }
+}
+
+fn check_nested_dedup(d: &mut Depot) -> Result<(), DepotError> {
+    let leaf = d.put("dom-a", ObjectKind::Blob, b"leaf", &[], "tx", "sys")?;
+    let tree = d.put(
+        "dom-a",
+        ObjectKind::Tree,
+        b"tree",
+        std::slice::from_ref(&leaf.digest),
+        "tx",
+        "sys",
+    )?;
+    let manifest = |d: &mut Depot| {
+        d.put(
+            "dom-a",
+            ObjectKind::Manifest,
+            b"manifest",
+            std::slice::from_ref(&tree.digest),
+            "tx",
+            "sys",
+        )
+    };
+    let first = manifest(d)?;
+    for id in [&leaf.pub_id, &tree.pub_id, &first.pub_id] {
+        d.cancel_publish(id)?;
+    }
+    let mark = d.begin_mark()?;
+    assert_eq!(mark.candidates.len(), 3);
+    let renewed = manifest(d)?;
+    assert!(renewed.dedup_hit);
+    d.cancel_publish(&renewed.pub_id)?;
+    let swept = d.finish_sweep(&mark)?;
+    assert!(swept.reclaimed.is_empty(), "lost descendant: {swept:?}");
+    d.seal("dom-a", &renewed.digest)?;
+    let handle = d.seal("dom-a", &leaf.digest)?;
+    assert_eq!(d.read_sealed(&handle)?, b"leaf");
+    assert_eq!(d.sweep()?.reclaimed.len(), 3);
+    Ok(())
 }
 
 #[test]
 fn sta05_fresh_eyes_hardening_reopen_monotonic_gen_pub_seq_and_input_validation() {
+    check_log_recovery().expect("replay refuses inconsistent records");
     // 1. Hosted reopen across multiple cold opens advances collector_gen and next_pub_seq monotonically!
     let dir = hosted_dir("reopen_mono");
     let (p1_id, p1_digest) = {
@@ -741,4 +888,74 @@ fn sta05_fresh_eyes_hardening_reopen_monotonic_gen_pub_seq_and_input_validation(
         .expect("repair put");
     assert!(!repaired.dedup_hit);
     assert!(sim.seal("dom-a", &a.digest).is_ok());
+}
+
+fn check_log_recovery() -> Result<(), std::io::Error> {
+    use std::io::Write;
+
+    // Make the root log unwritable without modifying an existing file.
+    // An append error must not allow a conflicting cancellation or sweep.
+    let dir = hosted_dir("failed-append");
+    let mut d = Depot::open_hosted(&dir).expect("fresh depot");
+    let offer = d
+        .put("dom-a", ObjectKind::Blob, b"offered", &[], "tx", "alice")
+        .expect("offer");
+    let mark = d.begin_mark().expect("mark");
+    std::fs::create_dir(dir.join("roots.log"))?;
+    assert!(matches!(
+        d.publish_root(
+            "root",
+            &offer.pub_id,
+            &offer.digest,
+            offer.generation,
+            false
+        ),
+        Err(DepotError::IoError(_))
+    ));
+    assert!(d.cancel_publish(&offer.pub_id).is_err());
+    assert!(d.reopen_depot_pins(d.collector_gen(), &[]).is_err());
+    assert!(matches!(
+        d.finish_sweep(&mark),
+        Err(DepotError::SweepFenced(_))
+    ));
+    assert_eq!(
+        d.provisional_pin_state(&offer.pub_id),
+        Some(PinState::Provisional)
+    );
+
+    // Valid frame checksums must not turn an unknown record, a torn append,
+    // or a transfer with no authoritative root into permission to sweep.
+    let digest = blake3_hex(b"live");
+    let wrong_owner = format!("ADD_ROOT\tdom-a\tother\t{digest}\t1\tbob\t{digest}");
+    let wrong_closure = format!("ADD_ROOT\tdom-a\tother\t{digest}\t1\talice\t{digest},{digest}");
+    for (file, body, terminator) in [
+        ("pin_wal.log", "TRANSFER\tpub_1", "\n"),
+        ("pin_wal.log", "TRANSFER\tpub_2", "\n"),
+        ("pin_wal.log", "ABORT\tpub_1\textra", "\n"),
+        ("pin_wal.log", "ABORT\tpub_1", ""),
+        ("pin_wal.log", "COLLECTOR_GEN\tbad", "\n"),
+        ("pin_wal.log", "COLLECTOR_GEN\t18446744073709551615", "\n"),
+        ("roots.log", "UNKNOWN", "\n"),
+        ("roots.log", "ADD_ROOT\tdom-a\tname", "\n"),
+        ("roots.log", wrong_owner.as_str(), "\n"),
+        ("roots.log", wrong_closure.as_str(), "\n"),
+    ] {
+        let dir = hosted_dir("bad-record");
+        let mut d = Depot::open_hosted(&dir).expect("fresh depot");
+        d.put("dom-a", ObjectKind::Blob, b"live", &[], "tx", "alice")
+            .expect("offer");
+        let mut log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join(file))?;
+        write!(log, "{}|{body}{terminator}", blake3_hex(body.as_bytes()))?;
+        log.sync_all()?;
+        let error = Depot::open_hosted(&dir).expect_err(body);
+        if terminator.is_empty() {
+            assert!(matches!(error, DepotError::IoError(_)));
+        } else {
+            assert_eq!(error, DepotError::InvalidManifest, "{body:?}");
+        }
+    }
+    Ok(())
 }

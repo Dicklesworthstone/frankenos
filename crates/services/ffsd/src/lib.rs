@@ -4,13 +4,22 @@
 //! numbered write/flush crash-cut campaign.
 #![forbid(unsafe_code)]
 
+pub mod branch;
 pub mod campaign;
+pub mod change_notify;
 pub mod device;
 pub mod ext4;
+pub mod formats;
+pub mod lease_fence;
+pub mod workspace;
 
+use crate::branch::{
+    BaseLayer, BranchError, BranchStack, RenameCrashStage, SealPhase, three_way_merge,
+};
 use crate::campaign::{FrozenCorpus, run_dishonest_flush_replica_check, run_exhaustive_crash_campaign};
 use crate::device::{ByteDevice, FfsdError, HostedImageDevice, SimByteDevice};
 use crate::ext4::{FfsdServer, JournalOp, cut_and_recover_sim, recover_ext4_image};
+use crate::lease_fence::{LeaseError, LeaseState, PathLeaseFencer};
 use depotd::blake3_hex;
 use std::path::Path;
 
@@ -197,5 +206,233 @@ pub fn run_sto10_integrated() -> Result<String, FfsdError> {
     Ok(format!(
         "{{\"target\":\"ffsd/sto10\",\"embedding\":\"Simulated\",\"corpus_workloads\":{},\"cuts_expected\":{},\"cuts_executed\":{},\"fos_zhab\":{zhab_ok},\"fos_iyxc\":{iyxc_ok},\"fos_8het\":{het8_ok},\"campaign_digest\":\"{}\",\"all_passed\":{all_ok}}}",
         rep.workloads_run, rep.total_cuts_expected, rep.total_cuts_executed, rep.campaign_digest
+    ))
+}
+
+/// Run integrated `STO.14` G2 fenced path leases contract (`fos-50rjk`: `fos-isds`, `fos-ynad`, `fos-ae5k`).
+pub fn run_sto14_integrated() -> Result<String, FfsdError> {
+    let mut fencer = PathLeaseFencer::new(1, 10);
+    fencer
+        .add_bind_alias("mnt/bind", "repo/src")
+        .map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
+    fencer
+        .register_inode_path("repo/src/net/tcp.rs", 77)
+        .map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
+    fencer
+        .register_inode_path("aliases/tcp_hardlink.rs", 77)
+        .map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
+
+    let grant1 = fencer
+        .acquire_lease("sess-1", "key-1", 101, 1001, "repo/src/net/**", 50)
+        .map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
+
+    // `fos-isds`: ancestor rename through bind alias during active glob lease refused & fence identified!
+    let anc_refused = matches!(
+        fencer.check_rename_authorized(None, 202, 2002, "mnt/bind", "repo/moved"),
+        Err(LeaseError::AncestorRenameFenced { fence_token, .. }) if fence_token == grant1.token
+    );
+    let why = fencer
+        .lease_why("mnt/bind/net/tcp.rs")
+        .map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
+    let why_ok = why.fenced && why.fence_token == Some(grant1.token);
+    let hardlink_refused = matches!(
+        fencer.check_hard_link_authorized(None, 202, 2002, "repo/src/net/tcp.rs", "outside/hl.rs"),
+        Err(LeaseError::CrossBoundaryHardLinkFenced { fence_token, .. }) if fence_token == grant1.token
+    );
+    let same_as_other_thread_refused = matches!(
+        fencer.check_write_authorized(Some(grant1.token), 101, 1002, "repo/src/net/tcp.rs"),
+        Err(LeaseError::NonHolderWriteRefused { .. })
+    );
+    let base_tok = fencer
+        .acquire_internal_base_lease("frozen/base")
+        .map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
+    let frozen_refused = matches!(
+        fencer.check_write_authorized(None, 202, 2002, "frozen/base/etc/hosts"),
+        Err(LeaseError::FrozenBaseImmutable { fence_token, .. }) if fence_token == base_tok
+    );
+    let isds_ok = anc_refused && why_ok && hardlink_refused && same_as_other_thread_refused && frozen_refused;
+
+    // `fos-ynad`: delay holder's accepted mapped write beyond expiry -> preserve bytes & block successor until sync!
+    let mut srv = FfsdServer::format_and_mount(SimByteDevice::new("sto14-sim"), 10, 4)?;
+    srv.open_activation("lease-drain");
+    fencer
+        .accept_mapped_write(grant1.token, 101, 1001, "repo/src/net/tcp.rs", b"PRESERVED-DELAYED-BYTES")
+        .map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
+    let _ = fencer.advance_clock(60); // past expiry=50 -> enters Draining!
+    let draining_ok = fencer.lease(grant1.token).is_some_and(|l| l.state == LeaseState::Draining);
+    let succ_blocked = matches!(
+        fencer.acquire_lease("sess-2", "key-2", 202, 2002, "repo/src/net/**", 50),
+        Err(LeaseError::SuccessorBlockedPendingDrain { prior_token, pending_writes: 1 }) if prior_token == grant1.token
+    );
+    let flushed = fencer
+        .drain_and_sync_to_volume(grant1.token, &mut srv, 10)
+        .map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
+    let durable_rec = recover_ext4_image(&srv.device().snapshot_durable_bytes()?)?;
+    let bytes_preserved = durable_rec.files.get("repo/src/net/tcp.rs").map(Vec::as_slice)
+        == Some(b"PRESERVED-DELAYED-BYTES");
+    let grant2 = fencer
+        .acquire_lease("sess-2", "key-2", 202, 2002, "repo/src/net/**", 50)
+        .map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
+    let ynad_ok = draining_ok && succ_blocked && flushed == 1 && bytes_preserved && grant2.live_binding;
+
+    // `fos-ae5k`: lost-CLI retry after expiry never reacquires; region close advances once; reboot fences numeric token!
+    let retry_expired = fencer
+        .acquire_lease("sess-1", "key-1", 101, 1001, "repo/src/net/**", 50)
+        .map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
+    let lost_cli_ok = retry_expired.replayed_receipt
+        && retry_expired.historical_granted
+        && !retry_expired.live_binding
+        && retry_expired.current_state == LeaseState::Expired;
+    let adv_before = fencer.fenced_token_advances();
+    let closed1 = fencer.close_holder_region(202);
+    let closed2 = fencer.close_holder_region(202);
+    let region_close_once = closed1 == 1 && closed2 == 0 && fencer.fenced_token_advances() == adv_before + 1;
+
+    let grant_pre_reboot = fencer
+        .acquire_lease("sess-3", "key-3", 303, 3003, "repo/app/**", 50)
+        .map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
+    fencer.simulate_reboot_remount();
+    let reboot_fenced = matches!(
+        fencer.check_write_authorized(Some(grant_pre_reboot.token), 303, 3003, "repo/app/a.rs"),
+        Err(LeaseError::StaleLeaseFence { .. })
+    );
+    let ae5k_ok = lost_cli_ok && region_close_once && reboot_fenced;
+
+    let all_ok = isds_ok && ynad_ok && ae5k_ok;
+    let digest = blake3_hex(format!("{}:{}:{}:{}", grant1.token, grant2.token, durable_rec.namespace_digest, all_ok).as_bytes());
+    Ok(format!(
+        "{{\"target\":\"ffsd/sto14\",\"embedding\":\"Simulated\",\"fos_isds\":{isds_ok},\"fos_ynad\":{ynad_ok},\"fos_ae5k\":{ae5k_ok},\"fixture_digest\":\"{digest}\",\"all_passed\":{all_ok}}}"
+    ))
+}
+
+/// Run integrated `STO.08` G2 branch layer contract covering all 8 work units + `fos-meb7`.
+pub fn run_sto08_integrated() -> Result<String, FfsdError> {
+    let mut base = BaseLayer::new();
+    base.add_file("shared/a.txt", 10, 0o644, b"LOWER-SHARED-DATA");
+    base.add_hard_link("shared/b.txt", 10)
+        .map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
+    base.add_file("big/mapped.bin", 11, 0o644, &[0xAB; 2048]);
+    base.add_file("rename/old.txt", 12, 0o644, b"RENAME-PAYLOAD");
+    base.add_file("open/live.txt", 13, 0o644, b"HELLO-ANON-WORLD");
+    base.add_file("merge/conflict.txt", 14, 0o644, b"BASE-VAL");
+
+    // 1. `fos-0ro0`: hide one lower hard link & metadata-only copy-up through another!
+    let mut s_meta = BranchStack::from_frozen_base(base.clone(), 4096);
+    s_meta.unlink("shared/b.txt").map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
+    let st_meta = s_meta.chmod("shared/a.txt", 0o600).map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
+    let ro0_ok = st_meta.nlink == 1
+        && st_meta.mode == 0o600
+        && st_meta.metadata_only_upper
+        && s_meta.used_upper_bytes() == 0
+        && s_meta.read_file("shared/a.txt").ok().as_deref() == Some(b"LOWER-SHARED-DATA");
+
+    // 2. `fos-o63d`: compact copied-up hard-linked file, remount & allocate new inode -> stable v_ino & no reuse!
+    let mut s_ino = BranchStack::from_frozen_base(base.clone(), 8192);
+    let st_a_before = s_ino.stat("shared/a.txt").map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
+    let st_b_before = s_ino.stat("shared/b.txt").map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
+    s_ino.write_at("shared/a.txt", 0, b"COPIED-UP").map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
+    let compacted = s_ino.compact(false).map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
+    let mut remounted = BranchStack::remount_from_persisted(compacted, 8192);
+    let st_a_after = remounted.stat("shared/a.txt").map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
+    let st_b_after = remounted.stat("shared/b.txt").map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
+    let new_ino = remounted.create_file("fresh.txt", 0o644, b"NEW").map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
+    let o63d_ok = st_a_before.v_ino == st_b_before.v_ino
+        && st_a_after.v_ino == st_a_before.v_ino
+        && st_b_after.v_ino == st_b_before.v_ino
+        && new_ino != st_a_after.v_ino
+        && new_ino > st_a_after.v_ino;
+
+    // 3. `fos-l0zx`: 1-byte write to mapped lower file > remaining quota rejected with 0 staged bytes & same map gen!
+    let mut s_quota = BranchStack::from_frozen_base(base.clone(), 512);
+    let (big_v, gen_before) = s_quota.map_file("big/mapped.bin").map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
+    let quota_rejected = matches!(
+        s_quota.write_at("big/mapped.bin", 0, b"X"),
+        Err(BranchError::QuotaExceeded { required: 2048, available: 512 })
+    );
+    let l0zx_ok = quota_rejected
+        && s_quota.used_upper_bytes() == 0
+        && s_quota.mapping_generation(big_v) == gen_before;
+
+    // 4. `fos-6lnc`: unlink open file, snapshot, reuse old name -> anonymous handle keeps bytes & offset!
+    let mut s_open = BranchStack::from_frozen_base(base.clone(), 4096);
+    let h = s_open.open_handle("open/live.txt").map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
+    let head = s_open.read_handle(h, 6).map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
+    s_open.unlink("open/live.txt").map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
+    let snap = s_open.snapshot("after-unlink");
+    s_open.create_file("open/live.txt", 0o644, b"REUSED-NEW-CONTENT").map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
+    let tail = s_open.read_handle(h, 16).map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
+    s_open.close_handle(h).map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
+    let lnc6_ok = head == b"HELLO-"
+        && tail == b"ANON-WORLD"
+        && !snap.files.contains_key("open/live.txt")
+        && s_open.read_file("open/live.txt").ok().as_deref() == Some(b"REUSED-NEW-CONTENT");
+
+    // 5. `fos-8mri`: crash during lower-file rename with whiteout -> atomic pre- or post-commit recovery!
+    let mut s_ren = BranchStack::from_frozen_base(base.clone(), 4096);
+    let committed_pre = s_ren
+        .rename_with_whiteout_journaled("rename/old.txt", "rename/new.txt", Some(RenameCrashStage::AfterUpperBeforeWhiteout))
+        .map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
+    let pre_clean = !committed_pre
+        && s_ren.read_file("rename/old.txt").ok().as_deref() == Some(b"RENAME-PAYLOAD")
+        && s_ren.read_file("rename/new.txt").is_err();
+    let committed_post = s_ren
+        .rename_with_whiteout_journaled("rename/old.txt", "rename/new.txt", Some(RenameCrashStage::AfterJournalCommit))
+        .map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
+    let post_clean = committed_post
+        && s_ren.read_file("rename/old.txt").is_err()
+        && s_ren.read_file("rename/new.txt").ok().as_deref() == Some(b"RENAME-PAYLOAD");
+    let mri8_ok = pre_clean && post_clean;
+
+    // 6. `fos-hfox`: disjoint edits on two branches + one conflicting path -> exact merge & conflict set!
+    let mut left = BranchStack::from_frozen_base(base.clone(), 4096);
+    let mut right = BranchStack::from_frozen_base(base.clone(), 4096);
+    left.create_file("left/only.txt", 0o644, b"L").map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
+    left.write_at("merge/conflict.txt", 0, b"LEFT-EDIT").map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
+    right.create_file("right/only.txt", 0o644, b"R").map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
+    right.write_at("merge/conflict.txt", 0, b"RIGHT-EDIT").map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
+    let mres = three_way_merge(&left, &right);
+    let hfox_ok = mres.merged_files.get("left/only.txt").map(|(_, d)| d.as_slice()) == Some(b"L")
+        && mres.merged_files.get("right/only.txt").map(|(_, d)| d.as_slice()) == Some(b"R")
+        && mres.conflicts.len() == 1
+        && mres.conflicts[0].path == "merge/conflict.txt";
+
+    // 7. `fos-awys`: close writer region & lose seal reply -> recover identical root by seal_id with 0 duplicate pub!
+    let mut s_seal = BranchStack::from_frozen_base(base.clone(), 4096);
+    s_seal.create_file("work/out.txt", 0o644, b"SEALED").map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
+    let lost = s_seal.freeze_and_seal("seal-001", 64, true).map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
+    let frozen_blocks_write = matches!(
+        s_seal.create_file("work/late.txt", 0o644, b"NO"),
+        Err(BranchError::BranchFrozen(_))
+    );
+    let rec1 = s_seal.recover_seal_by_id("seal-001").map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
+    let rec2 = s_seal
+        .freeze_and_seal("seal-001", 64, false)
+        .map_err(|e| FfsdError::OracleViolation(e.to_string()))?
+        .expect("idempotent seal");
+    let awys_ok = lost.is_none()
+        && frozen_blocks_write
+        && s_seal.writer_region_live_work() == 0
+        && rec1.phase == SealPhase::DurableSnapshot
+        && rec1.root_digest == rec2.root_digest
+        && rec2.publication_count == 1;
+
+    // 8. `fos-ispp`: interrupt compaction after preparing new layers -> recover Witness stack & verify snapshots!
+    let mut s_cmp = BranchStack::from_frozen_base(base, 8192);
+    s_cmp.create_file("snap/v1.txt", 0o644, b"V1").map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
+    let sn1 = s_cmp.snapshot("snap-1");
+    s_cmp.create_file("snap/v2.txt", 0o644, b"V2").map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
+    let sn2 = s_cmp.snapshot("snap-2");
+    let recovered_stack = s_cmp.compact(true).map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
+    let verified_snaps = s_cmp.verify_all_snapshots().map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
+    let ispp_ok = s_cmp.staged_compaction_layers() == 0
+        && verified_snaps == 2
+        && recovered_stack.snapshots.len() == 2
+        && recovered_stack.snapshots[0].root_digest == sn1.root_digest
+        && recovered_stack.snapshots[1].root_digest == sn2.root_digest;
+
+    let all_ok = ro0_ok && o63d_ok && l0zx_ok && lnc6_ok && mri8_ok && hfox_ok && awys_ok && ispp_ok;
+    let digest = blake3_hex(format!("{}:{}:{}", rec1.root_digest, sn2.root_digest, all_ok).as_bytes());
+    Ok(format!(
+        "{{\"target\":\"ffsd/sto08\",\"embedding\":\"Simulated\",\"fos_0ro0\":{ro0_ok},\"fos_o63d\":{o63d_ok},\"fos_l0zx\":{l0zx_ok},\"fos_6lnc\":{lnc6_ok},\"fos_8mri\":{mri8_ok},\"fos_hfox\":{hfox_ok},\"fos_awys\":{awys_ok},\"fos_ispp\":{ispp_ok},\"fixture_digest\":\"{digest}\",\"all_passed\":{all_ok}}}"
     ))
 }
