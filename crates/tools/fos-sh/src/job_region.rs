@@ -235,6 +235,13 @@ impl JobRegion {
     /// already-started stage, pipe, and reservation is immediately cancelled, drained,
     /// and retired before returning the admission error!
     pub fn start_pipeline(&mut self, plan: &[StageSpec]) -> Result<(), JobError> {
+        if self.state != RegionState::Open {
+            return Err(JobError::NotQuiescent {
+                active_stages: self.active_stages(),
+                open_pipes: self.open_pipes(),
+                reservations: self.active_reservations,
+            });
+        }
         let mut next_pipe_id = 0usize;
         for (idx, spec) in plan.iter().enumerate() {
             // Check stage budget

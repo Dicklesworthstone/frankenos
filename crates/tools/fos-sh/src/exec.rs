@@ -61,12 +61,6 @@ impl ShellState {
     }
 
     pub fn set_var(&mut self, name: &str, value: String) {
-        if let Some(scope) = self.local_scopes.last_mut()
-            && scope.contains_key(name)
-        {
-            self.vars.insert(name.to_string(), value);
-            return;
-        }
         self.vars.insert(name.to_string(), value);
     }
 
@@ -276,9 +270,39 @@ impl ShellState {
                     expanded_argv.extend(self.expand_word_to_fields(w, stderr));
                 }
                 if expanded_argv.is_empty() {
+                    self.last_status = 0;
                     for asgn in assignments {
                         let val = self.expand_word_single(&asgn.value, stderr);
                         self.set_var(&asgn.name, val);
+                    }
+                    for r in redirects {
+                        let target = self.expand_word_single(&r.target, stderr);
+                        let res = match r.kind {
+                            RedirectKind::StdinRead => fs::read_to_string(&target).map(|_| ()),
+                            RedirectKind::StdoutTrunc | RedirectKind::StderrTrunc => {
+                                if target == "/dev/null" {
+                                    Ok(())
+                                } else {
+                                    fs::write(&target, "")
+                                }
+                            }
+                            RedirectKind::StdoutAppend => {
+                                if target == "/dev/null" {
+                                    Ok(())
+                                } else {
+                                    OpenOptions::new()
+                                        .create(true)
+                                        .append(true)
+                                        .open(&target)
+                                        .map(|_| ())
+                                }
+                            }
+                            RedirectKind::StderrToStdout => Ok(()),
+                        };
+                        if let Err(e) = res {
+                            stderr.push_str(&format!("fos-sh: {target}: {e}\n"));
+                            return 1;
+                        }
                     }
                     return self.last_status;
                 }
@@ -332,8 +356,11 @@ impl ShellState {
                     local_out.push_str(&local_err);
                     local_err.clear();
                 } else if let Some(path) = redir_err_target {
-                    if path != "/dev/null" {
-                        let _ = fs::write(&path, &local_err);
+                    if path != "/dev/null"
+                        && let Err(e) = fs::write(&path, &local_err)
+                    {
+                        stderr.push_str(&format!("fos-sh: {path}: {e}\n"));
+                        return 1;
                     }
                     local_err.clear();
                 }
@@ -535,7 +562,7 @@ impl ShellState {
 
         let mut fields: Vec<String> = Vec::new();
         let mut current = String::new();
-        let mut has_token = word.has_quoted_part();
+        let mut has_token = false;
 
         for part in &word.parts {
             match part {
@@ -644,14 +671,14 @@ fn eval_cond_expr(args: &[String]) -> bool {
     if args.is_empty() {
         return false;
     }
-    if args[0] == "!" {
-        return !eval_cond_expr(&args[1..]);
-    }
     if let Some(pos) = args.iter().position(|s| s == "||") {
         return eval_cond_expr(&args[..pos]) || eval_cond_expr(&args[pos + 1..]);
     }
     if let Some(pos) = args.iter().position(|s| s == "&&") {
         return eval_cond_expr(&args[..pos]) && eval_cond_expr(&args[pos + 1..]);
+    }
+    if args[0] == "!" {
+        return !eval_cond_expr(&args[1..]);
     }
     match args {
         [a] => !a.is_empty(),
@@ -660,16 +687,20 @@ fn eval_cond_expr(args: &[String]) -> bool {
         [a, op, b] => match op.as_str() {
             "=" | "==" => a == b,
             "!=" => a != b,
-            "-eq" => a.parse::<i64>().ok() == b.parse::<i64>().ok(),
-            "-ne" => a.parse::<i64>().ok() != b.parse::<i64>().ok(),
-            "-lt" => a.parse::<i64>().unwrap_or(0) < b.parse::<i64>().unwrap_or(0),
-            "-le" => a.parse::<i64>().unwrap_or(0) <= b.parse::<i64>().unwrap_or(0),
-            "-gt" => a.parse::<i64>().unwrap_or(0) > b.parse::<i64>().unwrap_or(0),
-            "-ge" => a.parse::<i64>().unwrap_or(0) >= b.parse::<i64>().unwrap_or(0),
+            "-eq" => parse_int_pair(a, b).is_some_and(|(x, y)| x == y),
+            "-ne" => parse_int_pair(a, b).is_some_and(|(x, y)| x != y),
+            "-lt" => parse_int_pair(a, b).is_some_and(|(x, y)| x < y),
+            "-le" => parse_int_pair(a, b).is_some_and(|(x, y)| x <= y),
+            "-gt" => parse_int_pair(a, b).is_some_and(|(x, y)| x > y),
+            "-ge" => parse_int_pair(a, b).is_some_and(|(x, y)| x >= y),
             _ => false,
         },
         _ => false,
     }
+}
+
+fn parse_int_pair(a: &str, b: &str) -> Option<(i64, i64)> {
+    Some((a.trim().parse::<i64>().ok()?, b.trim().parse::<i64>().ok()?))
 }
 
 fn builtin_printf(args: &[String], stdout: &mut String, stderr: &mut String) -> i32 {

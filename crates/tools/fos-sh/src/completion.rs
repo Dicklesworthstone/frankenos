@@ -290,14 +290,44 @@ impl LineEditor {
     }
 }
 
-/// Redact secret assignments (`TOKEN=...`, `SECRET=...`, `PASSWORD=...`, `API_KEY=...`)
-/// and any caller-provided protected values before persisting history to Atlas.
+/// Redact secret assignments (`TOKEN=...`, `SECRET=...`, `PASSWORD=...`, `API_KEY=...`,
+/// including quoted values containing spaces) and any caller-provided protected values
+/// before persisting history to Atlas.
 pub fn redact_history_entry(line: &str, extra_secrets: &[&str]) -> String {
-    let mut out = String::new();
-    for (idx, tok) in line.split(' ').enumerate() {
-        if idx > 0 {
-            out.push(' ');
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            out.push(bytes[i] as char);
+            i += 1;
+            continue;
         }
+        let tok_start = i;
+        let mut quote: Option<u8> = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
+                    let ch = line[i + 1..].chars().next().unwrap_or('\0');
+                    i += 1 + ch.len_utf8();
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+                i += 1;
+            } else if b.is_ascii_whitespace() {
+                break;
+            } else if b == b'\'' || b == b'"' {
+                quote = Some(b);
+                i += 1;
+            } else {
+                let ch = line[i..].chars().next().unwrap_or('\0');
+                i += ch.len_utf8();
+            }
+        }
+        let tok = &line[tok_start..i];
         if let Some((k, _)) = tok.split_once('=') {
             let ku = k.to_ascii_uppercase();
             if ku.contains("SECRET")
@@ -320,18 +350,35 @@ pub fn redact_history_entry(line: &str, extra_secrets: &[&str]) -> String {
     out
 }
 
+fn word_contains_cmd_subst(word: &crate::parser::Word) -> bool {
+    fn part_has_subst(part: &crate::parser::WordPart) -> bool {
+        match part {
+            crate::parser::WordPart::CmdSubst(_) => true,
+            crate::parser::WordPart::DoubleQuoted(inner) => inner.iter().any(part_has_subst),
+            _ => false,
+        }
+    }
+    word.parts.iter().any(part_has_subst)
+}
+
 /// Verify that accepting a completion yields a syntactically valid single command
-/// whose completed argument parses cleanly with zero `CmdSubst` nodes (`fos-jqm8`).
+/// whose arguments, assignments, and redirections parse cleanly with zero nested
+/// or top-level `CmdSubst` nodes (`fos-jqm8`).
 pub fn verify_completion_no_substitution(accepted_line: &str) -> Result<usize, String> {
     let cmd = parse_script(accepted_line).map_err(|e| e.to_string())?;
     match cmd {
-        crate::parser::Command::Simple { argv, .. } => {
-            for w in &argv {
-                for p in &w.parts {
-                    if matches!(p, crate::parser::WordPart::CmdSubst(_)) {
-                        return Err("command substitution leaked into completed argument".into());
-                    }
-                }
+        crate::parser::Command::Simple {
+            assignments,
+            argv,
+            redirects,
+        } => {
+            if assignments
+                .iter()
+                .any(|a| word_contains_cmd_subst(&a.value))
+                || argv.iter().any(word_contains_cmd_subst)
+                || redirects.iter().any(|r| word_contains_cmd_subst(&r.target))
+            {
+                return Err("command substitution leaked into completed argument".into());
             }
             Ok(argv.len())
         }

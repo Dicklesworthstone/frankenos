@@ -83,6 +83,72 @@ fn fos_bzo5_cp_tree_preserves_symlink_identity_and_rm_quarantines_outside_branch
         fs::read_to_string(quarantine.join("data.txt")).expect("quarantined copy"),
         "hello-fos-utils\n"
     );
+
+    // Regression: quarantining a second file with the same basename MUST NOT overwrite the first!
+    let second_file = root.join("data.txt");
+    fs::write(&second_file, "second-copy\n").expect("write second");
+    let rm2 = run_utility(
+        "rm",
+        &[
+            "--quarantine".into(),
+            quarantine.display().to_string(),
+            second_file.display().to_string(),
+        ],
+        None,
+    );
+    assert_eq!(rm2.exit_code, 0, "second quarantine failed: {}", rm2.stderr);
+    assert_eq!(
+        fs::read_to_string(quarantine.join("data.txt")).expect("first kept"),
+        "hello-fos-utils\n"
+    );
+    assert_eq!(
+        fs::read_to_string(quarantine.join("data.txt.1")).expect("second suffixed"),
+        "second-copy\n"
+    );
+
+    // Regression: `cp -R` copying a directory into itself and `mv --dry-run` on missing src fail closed!
+    let self_cp = run_utility(
+        "cp",
+        &[
+            "-R".into(),
+            src.display().to_string(),
+            src.join("nested").display().to_string(),
+        ],
+        None,
+    );
+    assert_ne!(self_cp.exit_code, 0, "cp -R into itself must fail closed");
+    let bad_mv = run_utility(
+        "mv",
+        &[
+            "--dry-run".into(),
+            root.join("does-not-exist").display().to_string(),
+            root.join("dst-missing").display().to_string(),
+        ],
+        None,
+    );
+    assert_ne!(bad_mv.exit_code, 0, "mv --dry-run on missing source must fail");
+
+    // Regression: `find -name "*.txt"` glob matching and fail-closed missing args
+    let f_glob = run_utility(
+        "find",
+        &[src.display().to_string(), "-name".into(), "*.txt".into()],
+        None,
+    );
+    assert_eq!(f_glob.exit_code, 0);
+    assert!(f_glob.stdout.contains("data.txt") && f_glob.stdout.contains("link.txt"));
+    assert_eq!(
+        run_utility("find", &[src.display().to_string(), "-name".into()], None).exit_code,
+        2
+    );
+    assert_eq!(
+        run_utility(
+            "find",
+            &[src.display().to_string(), "-type".into(), "bogus".into()],
+            None
+        )
+        .exit_code,
+        2
+    );
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -125,6 +191,32 @@ fn fos_rlps_extended_option_boundaries_and_sha256_vectors() {
     );
     assert_eq!(c.exit_code, 0);
     assert_eq!(c.stdout, "root:0\nagent:1000\n");
+
+    // Regression: `cut` open-ended/huge ranges (no OOM), multi-char `-d` refusal,
+    // `cat -` / `sha256sum -`, `wc -lc`, `sort -n` with `+`, and `ssh --principal` missing value!
+    let c_open = run_utility("cut", &["-d:".into(), "-f2-".into()], Some("a:b:c\nno_delim\n"));
+    assert_eq!(c_open.exit_code, 0);
+    assert_eq!(c_open.stdout, "b:c\nno_delim\n");
+    let c_huge = run_utility("cut", &["-d:".into(), "-f1-999999999999".into()], Some("x:y\n"));
+    assert_eq!(c_huge.exit_code, 0);
+    assert_eq!(c_huge.stdout, "x:y\n");
+    assert_eq!(
+        run_utility("cut", &["-d::".into(), "-f1".into()], Some("a:b\n")).exit_code,
+        2
+    );
+    let cat_dash = run_utility("cat", &["-".into()], Some("stdin-ok\n"));
+    assert_eq!(cat_dash.exit_code, 0);
+    assert_eq!(cat_dash.stdout, "stdin-ok\n");
+    let sha_dash = run_utility("sha256sum", &["-".into()], Some("abc"));
+    assert_eq!(sha_dash.exit_code, 0);
+    assert!(sha_dash.stdout.starts_with("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  -"));
+    let wc_lc = run_utility("wc", &["-lc".into()], Some("hi\n"));
+    assert_eq!(wc_lc.exit_code, 0);
+    assert_eq!(wc_lc.stdout, "1 3\n");
+    let sort_plus = run_utility("sort", &["-n".into()], Some("+10\n2\n-1\n"));
+    assert_eq!(sort_plus.exit_code, 0);
+    assert_eq!(sort_plus.stdout, "-1\n2\n+10\n");
+    assert_eq!(run_utility("ssh", &["--principal".into()], None).exit_code, 2);
 }
 
 #[test]

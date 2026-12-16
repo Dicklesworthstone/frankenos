@@ -235,7 +235,11 @@ fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
         }
         // 2>&1 / 2>
         if b == b'2' && i + 1 < bytes.len() && bytes[i + 1] == b'>' {
-            if i + 3 < bytes.len() && bytes[i + 2] == b'&' && bytes[i + 3] == b'1' {
+            if i + 3 < bytes.len()
+                && bytes[i + 2] == b'&'
+                && bytes[i + 3] == b'1'
+                && (i + 4 == bytes.len() || is_word_delimiter(bytes[i + 4]))
+            {
                 tokens.push(Token::Redir(RedirectKind::StderrToStdout));
                 i += 4;
                 continue;
@@ -480,12 +484,13 @@ fn scan_cmd_subst(input: &str, dollar_pos: usize) -> Result<(String, usize), Par
         match bytes[i] {
             b'\'' => {
                 // Single-quoted literal inside substitution
+                let sq_start = i;
                 i += 1;
                 while i < bytes.len() && bytes[i] != b'\'' {
                     i += 1;
                 }
                 if i >= bytes.len() {
-                    return Err(ParseError::UnterminatedSingleQuote { pos: i });
+                    return Err(ParseError::UnterminatedSingleQuote { pos: sq_start });
                 }
                 i += 1;
             }
@@ -494,7 +499,12 @@ fn scan_cmd_subst(input: &str, dollar_pos: usize) -> Result<(String, usize), Par
                 i = skip_double_quoted_in_subst(input, i)?;
             }
             b'\\' => {
-                i = (i + 2).min(bytes.len());
+                if i + 1 < bytes.len() {
+                    let ch = input[i + 1..].chars().next().unwrap_or('\0');
+                    i += 1 + ch.len_utf8();
+                } else {
+                    i += 1;
+                }
             }
             b'#' if i == content_start
                 || matches!(bytes[i - 1], b' ' | b'\t' | b'\n' | b';' | b'(') =>
@@ -529,7 +539,12 @@ fn skip_double_quoted_in_subst(input: &str, quote_pos: usize) -> Result<usize, P
         match bytes[i] {
             b'"' => return Ok(i + 1),
             b'\\' => {
-                i = (i + 2).min(bytes.len());
+                if i + 1 < bytes.len() {
+                    let ch = input[i + 1..].chars().next().unwrap_or('\0');
+                    i += 1 + ch.len_utf8();
+                } else {
+                    i += 1;
+                }
             }
             b'$' if i + 1 < bytes.len() && bytes[i + 1] == b'(' => {
                 let (_, next_i) = scan_cmd_subst(input, i)?;

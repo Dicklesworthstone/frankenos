@@ -40,12 +40,55 @@ fn run01_nested_substitutions_and_quoted_delimiters_match_posix() {
     // Negative controls: malformed quotes/substitutions fail closed
     assert!(matches!(
         parse_script("echo 'unterminated"),
-        Err(ParseError::UnterminatedSingleQuote { .. })
+        Err(ParseError::UnterminatedSingleQuote { pos: 5 })
+    ));
+    assert!(matches!(
+        parse_script("echo $(echo 'oops)"),
+        Err(ParseError::UnterminatedSingleQuote { pos: 12 })
     ));
     assert!(matches!(
         parse_script("echo \"$(printf 'ok'"),
         Err(ParseError::UnterminatedSubstitution { .. })
     ));
+
+    // Fresh-eyes regressions:
+    // 1. Unquoted leading IFS whitespace before a quoted part must NOT emit a bogus empty field.
+    let mut sh2 = ShellState::new();
+    let ws = sh2
+        .eval_script(r#"X=" a"; printf '<%s>' $X"b""#)
+        .expect("leading IFS before quote");
+    assert_eq!(ws.stdout, "<ab>");
+
+    // 2. Boolean precedence (! binds tighter than && and ||) and fail-closed integer comparisons.
+    let cond = sh2
+        .eval_script(
+            r#"
+            [[ ! a == b && c == d ]] && echo BAD_PREC
+            [[ foo -eq bar ]] && echo BAD_EQ
+            [[ foo -lt 1 ]] && echo BAD_LT
+            [[ 2 -lt 10 && ! 5 -eq 6 ]] && echo OK_COND
+            "#,
+        )
+        .expect("cond precedence and numeric validation");
+    assert_eq!(cond.stdout, "OK_COND\n");
+
+    // 3. Pure assignment resets $? to 0; assignment with failing CmdSubst propagates exit code.
+    let asgn = sh2
+        .eval_script("false; a=1; echo $?; b=$(false); echo $?")
+        .expect("assignment exit status");
+    assert_eq!(asgn.stdout, "0\n1\n");
+
+    // 4. Failing stderr redirection (2>unwritable) must fail closed (exit 1), never silently succeed.
+    let redir_err = sh2
+        .eval_script("echo hi 2>/nonexistent-fos-sh-dir-xyz/err.log")
+        .expect("redir failure");
+    assert_eq!(redir_err.exit_code, 1);
+
+    // 5. Multi-byte UTF-8 escape inside $(...) parses without splitting UTF-8 code points.
+    let utf8_sub = sh2
+        .eval_script("echo $(printf '%s' \\é)")
+        .expect("utf8 escape inside subst");
+    assert_eq!(utf8_sub.stdout, "é\n");
 }
 
 #[test]
@@ -91,6 +134,11 @@ fn run01_pipeline_admission_failure_retires_stages_pipes_and_reservations() {
         JobError::MemoryBudgetExceeded { stage: 2, .. }
     ));
     assert!(region.assert_quiescent().is_ok());
+    // Re-entering a Closed JobRegion MUST be refused (no resurrection of a retired region).
+    assert!(matches!(
+        region.start_pipeline(&plan[..1]),
+        Err(JobError::NotQuiescent { .. })
+    ));
     assert_eq!(region.active_stages(), 0);
     assert_eq!(region.open_pipes(), 0);
     assert_eq!(region.active_reservations(), 0);
@@ -163,12 +211,24 @@ fn run01_nerve_completion_quotes_whitespace_and_blocks_substitutions() {
     assert_eq!(res.exit_code, 0);
     assert_eq!(res.stdout, format!("<{dangerous_name}>"));
 
-    // Atlas history secret redaction
+    // Atlas history secret redaction (including quoted values containing spaces)
     let canary = "SECRET_CANARY_RUN01_98765";
     let mut hist = LineEditor::new(&format!("API_KEY={canary} fos lease list"));
     let stored = hist.commit_history(&[canary]);
     assert!(!stored.contains(canary));
     assert!(stored.contains("API_KEY=[REDACTED]"));
+
+    let mut quoted_hist = LineEditor::new(r#"TOKEN="multi word secret value" fos lease list"#);
+    let stored_quoted = quoted_hist.commit_history(&[]);
+    assert!(!stored_quoted.contains("multi"));
+    assert!(!stored_quoted.contains("secret"));
+    assert_eq!(stored_quoted, "TOKEN=[REDACTED] fos lease list");
+
+    // verify_completion_no_substitution MUST catch nested $(...) inside double quotes,
+    // assignments, and redirections!
+    assert!(verify_completion_no_substitution(r#"echo "$(echo PWNED)""#).is_err());
+    assert!(verify_completion_no_substitution(r#"FOO="$(echo PWNED)" echo ok"#).is_err());
+    assert!(verify_completion_no_substitution(r#"echo ok > "$(echo PWNED)""#).is_err());
 }
 
 #[test]
@@ -210,6 +270,11 @@ fn run01_interrupt_blocked_reader_drains_job_region_with_sigint_status() {
     assert_eq!(outcome.pipes_closed, 1);
     assert_eq!(outcome.reservations_retired, 2);
     assert!(region.assert_quiescent().is_ok());
+    // Re-entering a Closed JobRegion MUST be refused (no resurrection of a retired region).
+    assert!(matches!(
+        region.start_pipeline(&plan[..1]),
+        Err(JobError::NotQuiescent { .. })
+    ));
 
     let nerve_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../nerve");
     let self_test = run_run01_self_test(Some(&nerve_dir), "CANARY_SELF_TEST_46TM");
