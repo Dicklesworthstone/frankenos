@@ -2167,6 +2167,515 @@ class Landing(unittest.TestCase):
         self.assertEqual(omitted_verdicts["GOV.04 G0 specifications"], gate.MISSING)
         self.assertEqual(gate.verdict(list(omitted_verdicts.values())), 2)
 
+    def _controlled_g0_verifier(self, name, *, checker=None, cases=None, producer=None):
+        """Build a strict captured-evidence verifier for a pending G0 obligation in controlled tests."""
+        ob = gate.PENDING_G0_OBLIGATIONS[name]
+        checker_name = checker or f"verified-{ob['kind']}"
+        case_list = list(cases) if cases is not None else [f"{ob['kind']}-case-1", f"{ob['kind']}-case-2"]
+
+        def judge_captured(log, rc, expected, row):
+            interrupted = rc is None or rc in (2, 102, 103, 120, 124) or rc < 0
+            if rc != 0 and not interrupted:
+                return gate.FAIL
+            rows = [ln for ln in log.splitlines() if ln.startswith("row=g0-evidence ")]
+            if not rows:
+                return gate.MISSING
+            seen = []
+            for ln in rows:
+                try:
+                    ev = gate.decode(ln.removeprefix("row=g0-evidence "))
+                except ValueError:
+                    return gate.FAIL
+                if (ev.get("obligation") != name
+                        or ev.get("checker") != checker_name
+                        or ev.get("tree") != expected["tree"]
+                        or ev.get("run") != expected["run"]
+                        or ev.get("target") != ob["target"]
+                        or ev.get("embedding") != ob["embedding"]
+                        or ev.get("kind") != ob["kind"]
+                        or ev.get("status") not in ("passed", "failed")):
+                    return gate.FAIL
+                if ev["status"] == "failed":
+                    return gate.FAIL
+                seen.append(ev.get("case"))
+            if interrupted:
+                return gate.MISSING
+            if len(seen) != len(set(seen)):
+                return gate.FAIL
+            return gate.PASS if seen == row["cases"] else gate.MISSING
+
+        entry = dict(
+            obligation=name,
+            gate=ob["gate"],
+            increment=ob["increment"],
+            target=ob["target"],
+            embedding=ob["embedding"],
+            kind=ob["kind"],
+            min_cases=ob["min_cases"],
+            checker=checker_name,
+            fixture=hashlib.sha256(f"{name}:{checker_name}".encode()).hexdigest(),
+            cases=case_list,
+            command=["python3", "-IB", f"scripts/verify_{ob['kind']}.py"],
+            judge=judge_captured,
+        )
+        if producer is not None:
+            entry["producer"] = producer
+        return entry
+
+    def _evidence_log(self, manifest, name, verifier, *, fail_case=None, drop_last=False,
+                      override=None):
+        cases = list(verifier["cases"])
+        if drop_last:
+            cases = cases[:-1]
+        lines = []
+        for case in cases:
+            ev = dict(
+                obligation=name,
+                checker=verifier["checker"],
+                tree=manifest["tree"],
+                run=manifest["run"],
+                target=verifier["target"],
+                embedding=verifier["embedding"],
+                kind=verifier["kind"],
+                case=case,
+                status="failed" if case == fail_case else "passed",
+            )
+            if override:
+                ev.update(override)
+            lines.append("row=g0-evidence " + json.dumps(ev, sort_keys=True))
+        return "\n".join(lines)
+
+    def test_frozen_obligations_partition_transitions_through_zero_missing_cells(self):
+        # Every frozen obligation carries independent metadata and positive denominator.
+        frozen = gate.freeze_obligations()
+        self.assertEqual(set(frozen), set(gate.FROZEN_OBLIGATIONS))
+        self.assertTrue(set(gate.PENDING_G0_OBLIGATIONS).issubset(frozen))
+        for name, ob in frozen.items():
+            for field in ("gate", "increment", "target", "embedding", "kind"):
+                self.assertTrue(isinstance(ob[field], str) and ob[field], (name, field))
+            self.assertIs(type(ob["min_cases"]), int)
+            self.assertGreaterEqual(ob["min_cases"], 1)
+        # Non-positive or bool denominators are rejected immediately.
+        for bad_min in (0, -1, True, False, "1"):
+            bad_obs = copy.deepcopy(gate.PENDING_G0_OBLIGATIONS)
+            bad_obs["LAB.04 kernel oracles"]["min_cases"] = bad_min
+            with self.assertRaisesRegex(ValueError, "non-positive denominator"):
+                gate.freeze_obligations(bad_obs)
+
+        # Product defaults keep all five independent G0 producer obligations unresolved.
+        self.assertEqual(set(gate.G0), set(gate.PENDING_G0_OBLIGATIONS))
+        self.assertEqual(gate.QUALIFIED_G0_VERIFIERS, {})
+
+        # Transition step-by-step from 5 missing cells down to 0 missing cells (last cell!).
+        pending_order = list(gate.PENDING_G0_OBLIGATIONS)
+        all_verifiers = {name: self._controlled_g0_verifier(name) for name in pending_order}
+        for qualified_count in range(len(pending_order) + 1):
+            qualified_names = set(pending_order[:qualified_count])
+            missing_sub = {k: v for k, v in gate.G0.items() if k not in qualified_names}
+            verifiers_sub = {k: v for k, v in all_verifiers.items() if k in qualified_names}
+            lanes = {
+                name: (
+                    dict(
+                        gate=ob["gate"], increment=ob["increment"], target=ob["target"],
+                        embedding=ob["embedding"], kind=ob["kind"], min_cases=ob["min_cases"],
+                        checker=verifiers_sub[name]["checker"],
+                        fixture=verifiers_sub[name]["fixture"],
+                        cases=list(verifiers_sub[name]["cases"]),
+                    )
+                    if name in qualified_names else
+                    dict(
+                        gate=ob["gate"], increment=ob["increment"], target=ob["target"],
+                        embedding=ob["embedding"], kind=ob["kind"], min_cases=ob["min_cases"],
+                        checker=None, fixture=None, cases=[],
+                    )
+                )
+                for name, ob in gate.PENDING_G0_OBLIGATIONS.items()
+            }
+            commands = {name: list(verifiers_sub[name]["command"]) for name in qualified_names}
+            manifest = dict(
+                self.expected, mode="committed", fixtures={}, harnesses={},
+                commands=commands, subjects=lanes,
+                obligations=gate.freeze_obligations(gate.PENDING_G0_OBLIGATIONS, staged=False),
+            )
+            part = gate.partition_obligations(
+                gate.PENDING_G0_OBLIGATIONS, lanes, commands, staged=False,
+                missing=missing_sub, verifiers=verifiers_sub, mode="committed",
+                require_commands=True,
+            )
+            self.assertEqual(len(part["qualified"]), qualified_count)
+            self.assertEqual(len(part["missing"]), len(pending_order) - qualified_count)
+            self.assertEqual(part["denominator"], len(pending_order))
+
+            receipts = [
+                gate.record(manifest, name, 0, self._evidence_log(manifest, name, verifiers_sub[name]))
+                for name in sorted(qualified_names)
+            ]
+            verdicts = gate.judge(
+                manifest, dict(manifest=manifest, receipts=receipts),
+                obligations=gate.PENDING_G0_OBLIGATIONS,
+                missing=missing_sub, verifiers=verifiers_sub,
+            )
+            for name in qualified_names:
+                self.assertEqual(verdicts[name], gate.PASS)
+            for name in missing_sub:
+                self.assertEqual(verdicts[name], gate.MISSING)
+            expected_exit = 0 if qualified_count == len(pending_order) else 2
+            self.assertEqual(gate.verdict(list(verdicts.values())), expected_exit)
+
+            # Staged mode NEVER reaches exit 0 even when all 5 G0 cells are qualified.
+            staged_lanes = dict(lanes)
+            staged_lanes[gate.STAGED_OBLIGATION_NAME] = dict(
+                gate.STAGED_OBLIGATION, checker=None, fixture=None, cases=[],
+            )
+            staged_manifest = dict(
+                manifest, mode="staged", subjects=staged_lanes,
+                obligations=gate.freeze_obligations(gate.PENDING_G0_OBLIGATIONS, staged=True),
+            )
+            staged_receipts = [
+                gate.record(staged_manifest, name, 0,
+                            self._evidence_log(staged_manifest, name, verifiers_sub[name]))
+                for name in sorted(qualified_names)
+            ]
+            staged_verdicts = gate.judge(
+                staged_manifest, dict(manifest=staged_manifest, receipts=staged_receipts),
+                obligations=gate.PENDING_G0_OBLIGATIONS,
+                missing=missing_sub, verifiers=verifiers_sub,
+            )
+            self.assertEqual(staged_verdicts[gate.STAGED_OBLIGATION_NAME], gate.MISSING)
+            self.assertEqual(gate.verdict(list(staged_verdicts.values())), 2)
+
+        # Product subjects(False) also transitions cleanly through empty G0 when verified.
+        full_lanes = gate.subjects(False, missing={}, verifiers=all_verifiers, mode="committed")
+        self.assertEqual({k for k, v in full_lanes.items() if v["checker"] is None}, set())
+        self.assertEqual(set(full_lanes), set(gate.FROZEN_OBLIGATIONS))
+
+    def test_partition_rejects_omissions_renames_self_attestations_and_duplicate_producers(self):
+        pending = list(gate.PENDING_G0_OBLIGATIONS)
+        all_verifiers = {name: self._controlled_g0_verifier(name) for name in pending}
+
+        # 1. Silent omission: dropping one entry from G0 without a qualified verifier is rejected.
+        shrunk_g0 = {k: v for k, v in gate.G0.items() if k != "LAB.04 kernel oracles"}
+        with self.assertRaisesRegex(ValueError, "omitted obligation"):
+            gate.subjects(False, missing=shrunk_g0, verifiers={})
+
+        # 2. Renamed omission: renaming a missing obligation cannot satisfy the frozen obligation.
+        renamed_g0 = dict(shrunk_g0)
+        renamed_g0["LAB.04 kernel oracles (deferred)"] = ("Simulated", "oracle")
+        base_lanes = gate.subjects(False)
+        renamed_lanes = {k: v for k, v in base_lanes.items() if k != "LAB.04 kernel oracles"}
+        renamed_lanes["LAB.04 kernel oracles (deferred)"] = base_lanes["LAB.04 kernel oracles"]
+        with self.assertRaisesRegex(ValueError, "renamed or unknown missing cells"):
+            gate.partition_obligations(
+                gate.FROZEN_OBLIGATIONS, renamed_lanes, {}, staged=False,
+                missing=renamed_g0, verifiers={}, mode="committed",
+            )
+
+        # 3. Overlapping partition: an obligation cannot be simultaneously missing and qualified.
+        overlap_v = {"LAB.04 kernel oracles": all_verifiers["LAB.04 kernel oracles"]}
+        with self.assertRaisesRegex(ValueError, "both missing and qualified"):
+            gate.subjects(False, missing=gate.G0, verifiers=overlap_v)
+
+        # 4. Missing cell with a command producer is rejected.
+        with self.assertRaisesRegex(ValueError, "unverified G0 producer"):
+            gate.partition_obligations(
+                gate.FROZEN_OBLIGATIONS, base_lanes,
+                {"LAB.04 kernel oracles": ["echo", "ok"]},
+                staged=False, missing=gate.G0, verifiers={}, mode="committed",
+            )
+
+        # 5. Self-attestations, fixture shims in product, and borrowed checkers are rejected.
+        for bad_checker in ("self", "self-attest", "attest", "claimed", "noop",
+                            "boot", "registry", "proof", "unittest", "gov02"):
+            bad_v = copy.deepcopy(all_verifiers)
+            bad_v["LAB.04 kernel oracles"]["checker"] = bad_checker
+            with self.subTest(checker=bad_checker), self.assertRaises(ValueError):
+                gate.subjects(False, missing={}, verifiers=bad_v, mode="committed")
+
+        # 6. non_cargo rejects fixture shims in committed/staged product mode.
+        boot_row = dict(embedding="Native", kind="qemu", checker="boot",
+                        cases=["x86"], fixture="d" * 64)
+        with self.assertRaisesRegex(ValueError, "fixture evidence checker"):
+            gate.non_cargo(boot_row, "FOS_BOOT:x86 ok", mode="committed")
+        with self.assertRaisesRegex(ValueError, "fixture evidence checker"):
+            gate.non_cargo(boot_row, "FOS_BOOT:x86 ok", mode="staged")
+
+        # 7. Duplicate producer: two obligations sharing one producer command or duplicating GOV.01.
+        dup_v = copy.deepcopy(all_verifiers)
+        dup_v["LAB.09 fuzz replay"]["producer"] = "shared-producer"
+        dup_v["LAB.04 kernel oracles"]["producer"] = "shared-producer"
+        with self.assertRaisesRegex(ValueError, "duplicate producer"):
+            gate.subjects(False, missing={}, verifiers=dup_v, mode="committed")
+        valid_lanes = gate.subjects(False, missing={}, verifiers=all_verifiers, mode="committed")
+        with self.assertRaisesRegex(ValueError, "duplicate producer"):
+            gate.partition_obligations(
+                gate.FROZEN_OBLIGATIONS, valid_lanes, {"shared-producer": ["echo"]},
+                staged=False, missing={}, verifiers=dup_v, mode="committed",
+            )
+        with self.assertRaisesRegex(ValueError, "duplicate producer"):
+            gate.partition_obligations(
+                gate.FROZEN_OBLIGATIONS, base_lanes,
+                {"cargo-test": ["cargo"], gate.GOV01_LANE: ["python3"]},
+                staged=False, missing=gate.G0, verifiers={}, mode="committed",
+            )
+
+        # 8. Verifier bound to a different obligation or embedding cannot replace a placeholder.
+        wrong_ob = copy.deepcopy(all_verifiers)
+        wrong_ob["LAB.04 kernel oracles"]["obligation"] = "LAB.09 fuzz replay"
+        with self.assertRaisesRegex(ValueError, "wrong obligation"):
+            gate.subjects(False, missing={}, verifiers=wrong_ob, mode="committed")
+        wrong_emb = copy.deepcopy(all_verifiers)
+        wrong_emb["LAB.04 kernel oracles"]["embedding"] = "Static"
+        with self.assertRaisesRegex(ValueError, "embedding mismatch"):
+            gate.subjects(False, missing={}, verifiers=wrong_emb, mode="committed")
+
+        # 9. Product judge() never accepts fixture-promoted lanes when QUALIFIED_G0_VERIFIERS is empty.
+        promoted_lanes = gate.subjects(False, missing={}, verifiers=all_verifiers, mode="committed")
+        forged_manifest = dict(self.expected, mode="committed", subjects=promoted_lanes, commands={})
+        with self.assertRaisesRegex(ValueError, "invalid subject inventory"):
+            gate.judge(forged_manifest, dict(manifest=forged_manifest, receipts=[]))
+
+        # 10. Altered committed-tree blocker in staged mode is rejected.
+        staged_lanes = gate.subjects(True)
+        tampered = copy.deepcopy(staged_lanes)
+        tampered[gate.STAGED_OBLIGATION_NAME]["checker"] = "unittest"
+        with self.assertRaisesRegex(ValueError, "committed tree blocker|invalid subject inventory"):
+            gate.partition_obligations(
+                gate.FROZEN_OBLIGATIONS, tampered, {}, staged=True,
+                missing=gate.G0, verifiers={}, mode="staged",
+            )
+
+    def test_partition_rejects_stale_corrupt_partial_skipped_duplicate_and_mismatched_reports(self):
+        pending = list(gate.PENDING_G0_OBLIGATIONS)
+        verifiers = {name: self._controlled_g0_verifier(name) for name in pending}
+        lanes = {
+            name: dict(
+                gate=ob["gate"], increment=ob["increment"], target=ob["target"],
+                embedding=ob["embedding"], kind=ob["kind"], min_cases=ob["min_cases"],
+                checker=verifiers[name]["checker"], fixture=verifiers[name]["fixture"],
+                cases=list(verifiers[name]["cases"]),
+            )
+            for name, ob in gate.PENDING_G0_OBLIGATIONS.items()
+        }
+        commands = {name: list(verifiers[name]["command"]) for name in pending}
+        manifest = dict(
+            self.expected, mode="committed", fixtures={}, harnesses={},
+            commands=commands, subjects=lanes,
+            obligations=gate.freeze_obligations(gate.PENDING_G0_OBLIGATIONS, staged=False),
+        )
+        good_receipts = [
+            gate.record(manifest, name, 0, self._evidence_log(manifest, name, verifiers[name]))
+            for name in pending
+        ]
+
+        def run_judge(receipts, exp=manifest):
+            return gate.judge(
+                exp, dict(manifest=exp, receipts=receipts),
+                obligations=gate.PENDING_G0_OBLIGATIONS, missing={}, verifiers=verifiers,
+            )
+
+        # Clean zero-missing report passes -> exit 0.
+        clean = run_judge(good_receipts)
+        self.assertEqual(gate.verdict(list(clean.values())), 0)
+
+        # Partial report (missing 1 receipt) -> exit 2.
+        partial = run_judge(good_receipts[:-1])
+        self.assertEqual(partial[pending[-1]], gate.MISSING)
+        self.assertEqual(gate.verdict(list(partial.values())), 2)
+
+        # Skipped / interrupted command -> exit 2.
+        skipped_row = gate.record(manifest, pending[0], None, "not executed in --static-only mode")
+        skipped = run_judge([skipped_row, *good_receipts[1:]])
+        self.assertEqual(skipped[pending[0]], gate.MISSING)
+        self.assertEqual(gate.verdict(list(skipped.values())), 2)
+
+        # Failed assertion among unrun cells -> exit 1 (FAIL dominates MISSING).
+        failed_log = self._evidence_log(manifest, pending[0], verifiers[pending[0]],
+                                        fail_case=verifiers[pending[0]]["cases"][0])
+        failed_row = gate.record(manifest, pending[0], 1, failed_log)
+        mixed = run_judge([failed_row])  # remaining 4 are unrun
+        self.assertEqual(mixed[pending[0]], gate.FAIL)
+        self.assertEqual(mixed[pending[1]], gate.MISSING)
+        self.assertEqual(gate.verdict(list(mixed.values())), 1)
+
+        # Zero executed cases -> exit 2 (never PASS).
+        zero_row = gate.record(manifest, pending[0], 0, "")
+        zero = run_judge([zero_row, *good_receipts[1:]])
+        self.assertEqual(zero[pending[0]], gate.MISSING)
+        self.assertEqual(gate.verdict(list(zero.values())), 2)
+
+        # Swapped evidence between two obligations -> exit 1 (FAIL).
+        swapped_log = self._evidence_log(manifest, pending[1], verifiers[pending[1]])
+        swapped_row = gate.record(manifest, pending[0], 0, swapped_log)
+        swapped = run_judge([swapped_row, *good_receipts[1:]])
+        self.assertEqual(swapped[pending[0]], gate.FAIL)
+        self.assertEqual(gate.verdict(list(swapped.values())), 1)
+
+        # Stale tree inside evidence row -> FAIL; stale binding -> ValueError.
+        stale_tree_log = self._evidence_log(manifest, pending[0], verifiers[pending[0]],
+                                            override=dict(tree="f" * 40))
+        stale_tree = run_judge([gate.record(manifest, pending[0], 0, stale_tree_log), *good_receipts[1:]])
+        self.assertEqual(stale_tree[pending[0]], gate.FAIL)
+        other_manifest = dict(manifest, tree="f" * 40)
+        stale_binding = gate.record(other_manifest, pending[0], 0,
+                                    self._evidence_log(other_manifest, pending[0], verifiers[pending[0]]))
+        with self.assertRaisesRegex(ValueError, "stale receipt"):
+            run_judge([stale_binding, *good_receipts[1:]])
+
+        # Duplicate receipt -> ValueError.
+        with self.assertRaisesRegex(ValueError, "duplicate or foreign receipt"):
+            run_judge([*good_receipts, good_receipts[0]])
+
+        # Corrupt report containers & malformed receipts -> ValueError.
+        for bad_report in (
+            dict(manifest=manifest, receipts="not-a-list"),
+            dict(manifest=manifest, receipts=[dict(target=pending[0])]),
+            dict(manifest=manifest, receipts=[dict(good_receipts[0], exit=True)]),
+        ):
+            with self.assertRaises(ValueError):
+                gate.judge(manifest, bad_report, obligations=gate.PENDING_G0_OBLIGATIONS,
+                           missing={}, verifiers=verifiers)
+
+        # Tampered manifest["obligations"] -> ValueError.
+        bad_ob_manifest = copy.deepcopy(manifest)
+        bad_ob_manifest["obligations"][pending[0]]["min_cases"] = 99
+        with self.assertRaisesRegex(ValueError, "invalid frozen obligations manifest"):
+            gate.judge(bad_ob_manifest, dict(manifest=bad_ob_manifest, receipts=[]),
+                       obligations=gate.PENDING_G0_OBLIGATIONS, missing={}, verifiers=verifiers)
+
+    def test_hosted_plane_isolated_inventory_rejects_omitted_unreviewed_duplicate_empty_and_misidentified(self):
+        crate = "hosted-plane"
+        meta = gate.cargo_metadata(gate.ROOT / "crates" / gate.ISOLATED[crate]["root"] / "Cargo.toml")
+        harnesses = gate.isolated_inventory(crate, meta)
+        fixtures = gate.freeze_isolated(crate)
+        self.assertIn("tests/sta07.rs sta07", harnesses)
+        self.assertIn("tests/rel05.rs rel05", harnesses)
+        gate.validate_isolated_manifest({crate: dict(fixtures=fixtures, harnesses=harnesses)})
+
+        # (a) Omitted from manifest or omitted from Cargo metadata (sta07 & rel05).
+        for target_name in ("sta07", "rel05"):
+            omitted_meta = copy.deepcopy(meta)
+            omitted_meta["packages"][0]["targets"] = [
+                t for t in omitted_meta["packages"][0]["targets"] if t["name"] != target_name
+            ]
+            with self.subTest(omitted_meta=target_name), self.assertRaisesRegex(ValueError, "omitted"):
+                gate.isolated_inventory(crate, omitted_meta)
+
+            omitted_manifest = {crate: dict(
+                fixtures={k: v for k, v in fixtures.items() if k != target_name},
+                harnesses={k: v for k, v in harnesses.items() if v != target_name},
+            )}
+            with self.subTest(omitted_manifest=target_name), self.assertRaisesRegex(ValueError, "isolated"):
+                gate.validate_isolated_manifest(omitted_manifest)
+
+        # (b) Added without review in metadata or manifest.
+        extra_meta = copy.deepcopy(meta)
+        sta07 = next(t for t in extra_meta["packages"][0]["targets"] if t["name"] == "sta07")
+        extra_meta["packages"][0]["targets"].append(dict(
+            sta07, name="unreviewed_probe",
+            src_path=sta07["src_path"].replace("sta07.rs", "unreviewed_probe.rs"),
+        ))
+        with self.assertRaisesRegex(ValueError, "unreviewed or repeated"):
+            gate.isolated_inventory(crate, extra_meta)
+        extra_manifest = {crate: dict(
+            fixtures={**fixtures, "unreviewed_probe": dict(embedding="Static", fixture="a" * 64, cases=["x"])},
+            harnesses={**harnesses, "tests/unreviewed_probe.rs unreviewed_probe": "unreviewed_probe"},
+        )}
+        with self.assertRaisesRegex(ValueError, "isolated harness mismatch"):
+            gate.validate_isolated_manifest(extra_manifest)
+
+        # (c) Registered twice (metadata duplicate, spec duplicate, or manifest duplicate banner).
+        dup_meta = copy.deepcopy(meta)
+        dup_meta["packages"][0]["targets"].append(copy.deepcopy(sta07))
+        with self.assertRaisesRegex(ValueError, "unreviewed or repeated"):
+            gate.isolated_inventory(crate, dup_meta)
+        dup_spec = copy.deepcopy(gate.ISOLATED[crate])
+        dup_spec["targets"]["tests/sta07_dup.rs"] = ("test", "sta07_dup", "sta07")
+        with mock.patch.dict(gate.ISOLATED, {crate: dup_spec}):
+            with self.assertRaisesRegex(ValueError, "duplicate hosted-plane suite"):
+                gate.freeze_isolated(crate)
+        dup_harnesses = dict(harnesses)
+        dup_harnesses["tests/sta07_copy.rs sta07_copy"] = "sta07"
+        with self.assertRaisesRegex(ValueError, "isolated harness mismatch"):
+            gate.validate_isolated_manifest({crate: dict(fixtures=fixtures, harnesses=dup_harnesses)})
+
+        # (d) Present with an empty test list (in spec or in manifest).
+        empty_spec = copy.deepcopy(gate.ISOLATED[crate])
+        empty_spec["cases"]["sta07"] = []
+        with mock.patch.dict(gate.ISOLATED, {crate: empty_spec}):
+            with self.assertRaisesRegex(ValueError, "empty or duplicate hosted-plane cases"):
+                gate.freeze_isolated(crate)
+        empty_fixtures = copy.deepcopy(fixtures)
+        empty_fixtures["sta07"]["cases"] = []
+        with self.assertRaisesRegex(ValueError, "isolated cases mismatch"):
+            gate.validate_isolated_manifest({crate: dict(fixtures=empty_fixtures, harnesses=harnesses)})
+
+        # (e) Misidentified by a different binary (metadata, manifest, and Cargo test log).
+        misid_meta = copy.deepcopy(meta)
+        for t in misid_meta["packages"][0]["targets"]:
+            if t["name"] == "sta07":
+                t["name"] = "rel05"
+        with self.assertRaisesRegex(ValueError, "changed hosted-plane target"):
+            gate.isolated_inventory(crate, misid_meta)
+        misid_harnesses = {
+            ("tests/sta07.rs rel05" if k == "tests/sta07.rs sta07" else k): v
+            for k, v in harnesses.items()
+        }
+        with self.assertRaisesRegex(ValueError, "isolated harness mismatch"):
+            gate.validate_isolated_manifest({crate: dict(fixtures=fixtures, harnesses=misid_harnesses)})
+
+        # Also test live judge() rejection on hosted-plane log with empty test list & wrong binary.
+        remote = ["rch", "exec", "--require-remote", "--", "cargo"]
+        cmd = gate.isolated_commands(remote)[f"{crate}-test"]
+        expected = dict(
+            self.expected,
+            commands={f"{crate}-test": cmd},
+            isolated={crate: dict(fixtures=fixtures, harnesses=harnesses)},
+        )
+
+        def build_hp_log(*, empty_suite=None, misid_sta07=False):
+            blocks = []
+            for banner, suite in harnesses.items():
+                cases = [] if (not suite or suite == empty_suite) else fixtures[suite]["cases"]
+                if banner.startswith("Doc-tests "):
+                    head = f"   {banner}\n"
+                else:
+                    path, stem = banner.rsplit(" ", 1)
+                    if misid_sta07 and suite == "sta07":
+                        stem = "rel05"
+                    head = f"     Running {path} (target/debug/deps/{stem}-0123abcd)\n"
+                body = "".join(f"test {c} ... ok\n" for c in cases)
+                blocks.append(
+                    f"{head}running {len(cases)} tests\n{body}test result: ok. {len(cases)} passed; "
+                    "0 failed; 0 ignored; 0 measured; 0 filtered out;\n"
+                )
+            return "".join(blocks)
+
+        def judge_hp(log):
+            row = gate.record(expected, f"{crate}-test", 0, signed(cmd, log))
+            return gate.judge(expected, dict(manifest=expected, receipts=[row]))
+
+        clean = judge_hp(build_hp_log())
+        self.assertEqual(clean["sta07"], gate.PASS)
+        self.assertEqual(clean["rel05"], gate.PASS)
+        self.assertEqual(clean[f"{crate}-test"], gate.PASS)
+
+        zero_sta07 = judge_hp(build_hp_log(empty_suite="sta07"))
+        self.assertEqual(zero_sta07["sta07"], gate.MISSING)
+        self.assertEqual(zero_sta07[f"{crate}-test"], gate.MISSING)
+
+        wrong_bin = judge_hp(build_hp_log(misid_sta07=True))
+        self.assertEqual(wrong_bin["sta07"], gate.MISSING)
+        self.assertEqual(wrong_bin[f"{crate}-test"], gate.MISSING)
+
+        # (f) Committed/staged full isolated validation rejects omitting hosted-plane crate.
+        all_isolated = {
+            name: dict(fixtures=gate.freeze_isolated(name), harnesses=gate.expected_isolated_harnesses(name))
+            for name in gate.ISOLATED
+        }
+        del all_isolated[crate]
+        with self.assertRaisesRegex(ValueError, "isolated crate mismatch"):
+            gate.validate_isolated_manifest(all_isolated, require_all=True)
+
 
 if __name__ == "__main__":
     unittest.main()

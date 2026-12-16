@@ -310,12 +310,52 @@ ISOLATED = {
         targets={
             "src/lib.rs": ("lib", "fos_nucleus_region", None),
             "src/main.rs": ("bin", "fos-nucleus-region", None),
+            "tests/gft04.rs": ("test", "gft04", "gft04"),
+            "tests/gft06.rs": ("test", "gft06", "gft06"),
+            "tests/gft17.rs": ("test", "gft17", "gft17"),
+            "tests/net05.rs": ("test", "net05", "net05"),
+            "tests/net06.rs": ("test", "net06", "net06"),
+            "tests/net13.rs": ("test", "net13", "net13"),
             "tests/nuc02.rs": ("test", "nuc02", "nuc02"),
             "tests/nuc02_e2e.rs": ("test", "nuc02_e2e", "nuc02_e2e"),
+            "tests/nuc14.rs": ("test", "nuc14", "nuc14"),
+            "tests/nuc15.rs": ("test", "nuc15", "nuc15"),
             "tests/nuc19_transport.rs": ("test", "nuc19_transport", "nuc19_transport"),
             "tests/nuc19_ring_io.rs": ("test", "nuc19_ring_io", "nuc19_ring_io"),
+            "tests/nuc24.rs": ("test", "nuc24", "nuc24"),
         },
         cases={
+            "gft04": [
+                "fos_tzap_signal_mask_order_and_writable_ucontext_sigreturn",
+                "fos_jsup_fos_1onx_job_control_foreground_switch_and_pty_hangup",
+                "fos_h73n_sa_restart_vs_eintr_never_duplicates_partial_io_progress",
+            ],
+            "gft06": [
+                "fos_8on5_pid_recycling_rejects_old_synthetic_node_reference",
+                "fos_0vjs_exec_invalidates_pre_exec_mem_handle_while_fresh_view_reflects_replacement",
+                "fos_3w5y_fos_u9oa_cross_zone_isolation_and_object_identity_magic_links",
+            ],
+            "gft17": [
+                "fos_6byw_fos_099m_cbpf_limits_stacking_and_pre_decode_unknown_syscall",
+                "fos_0yil_tsync_incompatible_sibling_atomic_rollback_and_sigsys_metadata",
+                "fos_jqt8_fos_w6yn_landlock_intersection_and_zero_native_gateway_dispatches",
+            ],
+            "net05": [
+                "fos_halm_backward_wall_slew_preserves_monotonic_timers_and_route_lpm",
+                "fos_rl4w_broker_only_synthetic_dns_zero_upstream_disclosure_and_metadata_rebind_refusal",
+                "fos_m469_10000_wildcard_exhaustion_preserves_exact_names_and_never_recycles_stale_ips",
+                "fos_8svc_in_ttl_revocation_fences_pooled_conn_and_shared_ip_requires_sni_mediation",
+            ],
+            "net06": [
+                "fos_bhb2_substituted_zone_generation_rejected_without_contacting_endpoint",
+                "fos_ldab_mismatched_sni_and_http_authority_refused_before_credential_injection",
+                "fos_t0n0_changed_body_under_same_operation_key_fails_without_second_spend",
+                "fos_9hul_fos_9vb1_unapproved_upgrade_and_warden_crash_recovery_fail_closed",
+            ],
+            "net13": [
+                "fos_jgdi_interrupted_stream_retains_reservation_refuses_unfunded_continuation_and_server_state",
+                "fos_m5jx_wire_profile_validation_and_cross_scope_cache_hint_isolation",
+            ],
             "nuc02": [
                 "fos_7t7q_u2qg_funded_tree_carving_memory_guarantees_and_rollback",
                 "fos_we21_r8g6_guests_obligations_and_injected_leaks",
@@ -323,6 +363,15 @@ ISOLATED = {
                 "fos_vn5h_two_granule_hand_worked_12_unit_cost_trace",
             ],
             "nuc02_e2e": ["nuc02_e2e_harness_passes_controls"],
+            "nuc14": [
+                "fos_r79h_private_read_in_shared_child_retains_raised_floor_after_child_exit",
+                "fos_o8z8_private_read_raced_against_queued_public_output_forbids_private_egress",
+            ],
+            "nuc15": [
+                "fos_ijbq_foreign_mapping_charges_home_once_and_preserves_sealed_cache_floor",
+                "fos_wvnr_fixed_fallback_reclaims_clean_pages_deterministically_with_adaptation_disabled",
+                "fos_qur2_fos_dz8i_reserved_writeback_under_zero_credits_and_cross_isa_sampling",
+            ],
             "nuc19_transport": [
                 "nuc19_transport_parses_qemu_layout_and_refuses_hostile_capabilities",
                 "nuc19_transport_start_follows_virtio_order",
@@ -347,13 +396,22 @@ ISOLATED = {
                 "nuc19_block_probe_write_fails_closed",
                 "nuc19_blockd_volume_io_reaches_the_virtio_disk",
                 "nuc19_blockd_sim_disk_round_trips",
+                "nuc19_read_only_virtio_disk_denies_writes_before_any_request",
                 "nuc19_blockd_backend_refusals_fail_closed",
+                "nuc19_blockd_reads_the_gpt_through_the_virtio_disk",
                 "nuc19_console_probe_writes_port0",
                 "nuc19_net_probe_exchanges_a_frame",
+                "nuc19_net_probe_takes_a_count_the_device_left_alone",
                 "nuc19_net_probe_fails_closed",
                 "nuc19_net_probe_resolves_the_gateway_through_net01",
                 "nuc19_guard_takes_net_multiqueue_only_with_its_control_queue",
                 "nuc19_guard_refuses_invalid_mq_commands",
+            ],
+            "nuc24": [
+                "fos_oc23_foreground_change_between_auth_and_enqueue_admits_zero_stale_bytes",
+                "fos_khqf_buffered_mode_change_before_guardian_replacement_withholds_until_watermark",
+                "fos_po8f_fos_nykv_interrupted_paste_prefix_retirement_and_keeper_rebind_race",
+                "fos_swtr_custom_vintr_requires_signal_authority_and_echo_headroom_prevents_partial_admission",
             ],
         },
     ),
@@ -437,6 +495,7 @@ ISOLATED = {
                 "drv04_control_queue_sets_pairs",
                 "drv04_control_queue_fails_closed",
                 "drv04_frames_exchange_with_test_peer",
+                "drv04_receive_takes_a_count_the_device_left_alone",
                 "drv04_hostile_peer_stops_the_device",
                 "drv04_reset_returns_every_buffer_once",
                 "drv04_refusals_change_nothing",
@@ -483,6 +542,15 @@ ISOLATED = {
             "frm10_hostile_bars_are_refused_and_restored",
             "frm10_command_changes_only_named_bits_and_reads_back",
             "frm10_command_readback_must_show_the_change",
+            "frm10_quiesce_clears_bus_mastering_on_every_function_reached",
+            "frm10_claim_sizes_maps_and_decodes_the_first_virtio_blk",
+            "frm10_lent_disk_checks_every_access_and_ends_with_bus_mastering_off",
+            "frm10_lent_disk_reaches_only_what_it_checked",
+            "frm10_read_line_names_the_disk_its_capacity_and_digest",
+            "frm10_volume_line_names_the_partition_and_what_blockd_refused",
+            "frm10_write_line_names_the_data_partition_and_its_held_flush",
+            "frm10_lent_nic_takes_eight_pages_and_ends_with_bus_mastering_off",
+            "frm10_nic_and_arp_lines_name_the_function_and_the_gateway",
             "frm10_isolation_keeps_q35_virtio_functions_apart",
             "frm10_isolation_follows_ports_and_acs",
             "frm10_isolation_splits_a_device_only_with_reset_and_acs",
@@ -507,6 +575,8 @@ ISOLATED = {
                 "fos_64e_entropy_refuses_no_source_and_degenerate_inputs_and_scrubs_transfer",
                 "fos_64e_paging_wx_non_global_canonicality_and_guard_page_unmap",
                 "fos_721_idt_descriptors_fixup_lookup_and_markers",
+                "fos_op9q_ecam_scan_and_quiesce_touch_only_checked_uncached_windows",
+                "fos_op9q_claim_maps_virtio_blk_bars_uncached_and_decodes_memory",
             ],
         },
     ),
@@ -522,6 +592,8 @@ ISOLATED = {
                 "fos_typ_arm_features_refuse_armv80_lacking_pan_or_lse_or_bad_granule",
                 "fos_typ_acpi_and_dtb_discovery_agree_on_qemu_virt_essentials",
                 "fos_hoi_mmu_wx_esr_decoding_entropy_and_markers",
+                "fos_op9q_arm_ecam_windows_map_device_list_and_quiesce_virt",
+                "fos_op9q_arm_claim_maps_virtio_blk_bars_and_decodes_memory",
             ],
         },
     ),
@@ -537,6 +609,7 @@ ISOLATED = {
                 "boot_info::tests::agrees_with_frm01_on_each_wire_bit",
                 "boot_info::tests::rejects_partial_or_ambiguous_handoffs_before_use",
                 "boot_info::tests::signed_probe_binds_all_inputs_before_handoff",
+                "nucleus::tests::probe_refusals_keep_the_names_the_read_line_documents",
             ],
             "fos-boot": [
                 "cfg::tests::parses_valid_boot_cfg_and_rejects_malformed_inputs",
@@ -546,6 +619,13 @@ ISOLATED = {
                 "fos_boot_links_both_frame_arch_crates_safely",
                 "only_successful_exit_can_supply_frames",
                 "kernel_inspection_stages_bytes_and_rejects_probe",
+                "boot_disk_read_refuses_before_touching_and_ends_with_bus_mastering_off",
+                "boot_volume_finds_the_esp_through_blockd_and_reads_only_inside_it",
+                "boot_volume_rereads_the_sealed_bootfs_page_from_its_esp",
+                "esp_lookup_maps_bytes_along_clusters_of_several_sectors",
+                "boot_data_write_holds_its_flush_until_the_block_is_on_disk",
+                "boot_gateway_resolution_reads_the_mac_first_and_ends_with_bus_mastering_off",
+                "boot_gateway_request_and_reply_are_net01_arp",
             ],
         },
     ),
@@ -603,6 +683,14 @@ ISOLATED = {
             "tests/hst02.rs": ("test", "hst02", "hst02"),
             "tests/hst03.rs": ("test", "hst03", "hst03"),
             "tests/hst04.rs": ("test", "hst04", "hst04"),
+            "tests/rel05.rs": ("test", "rel05", "rel05"),
+            "tests/rel06.rs": ("test", "rel06", "rel06"),
+            "tests/sec05.rs": ("test", "sec05", "sec05"),
+            "tests/sec06.rs": ("test", "sec06", "sec06"),
+            "tests/sec08.rs": ("test", "sec08", "sec08"),
+            "tests/sec11.rs": ("test", "sec11", "sec11"),
+            "tests/sta07.rs": ("test", "sta07", "sta07"),
+            "tests/sta09.rs": ("test", "sta09", "sta09"),
             "tests/sta10_sta11.rs": ("test", "sta10_sta11", "sta10_sta11"),
         },
         cases={
@@ -630,6 +718,40 @@ ISOLATED = {
                 "fos_koil_omitting_one_interval_from_two_week_shadow_run_withholds_credit",
                 "fos_074o_integrated_two_attempts_and_python_e2e_harness",
             ],
+            "rel05": [
+                "fos_3yqs_fos_bmkt_zero_write_diagnosis_and_missing_prerequisite_detection",
+                "fos_znsu_python_e2e_harness_passes",
+            ],
+            "rel06": [
+                "fos_644h7_fos_qzqix_clearance_crash_views_and_fallback_harvest",
+                "fos_9ocx0_python_e2e_harness_passes",
+            ],
+            "sec05": [
+                "fos_o8t7_fos_pio9_operator_unlock_broker_custody_and_simulated_seal",
+                "fos_86nr_fos_p148_session_binding_rotation_revocation_and_canary_redaction",
+                "fos_dq7u_python_e2e_harness_passes",
+            ],
+            "sec06": [
+                "fos_2hpa_fos_x5o8_challenge_summary_auth_replay_and_independent_reviewer",
+                "fos_qxau_python_e2e_harness_passes",
+            ],
+            "sec08": [
+                "fos_nffg_fos_6165_authoritative_revocation_delegation_recovery_and_epistemic_tags",
+                "fos_84jd_python_e2e_harness_passes",
+            ],
+            "sec11": [
+                "fos_apl0_fos_udx2_merkle_completeness_non_use_rebuild_and_gap_withholding",
+                "fos_9rk0_python_e2e_harness_passes",
+            ],
+            "sta07": [
+                "fos_vezt_race_authority_head_schema_owner_and_one_way_generated_views",
+                "fos_ckj7_config_trial_withheld_health_reverts_advancing_history_and_retaining_authority",
+                "fos_a2p2_python_e2e_harness_passes",
+            ],
+            "sta09": [
+                "fos_f2qz_fos_pe87_scoped_graph_reference_parity_and_hidden_non_interference",
+                "fos_07es_python_e2e_harness_passes",
+            ],
             "sta10_sta11": [
                 "fos_kv9h_fos_ppr6_as_of_anchor_replay_divergent_chain_and_unknown_reasons",
                 "fos_2abt_fos_c42v_deterministic_export_omitted_component_and_lost_reply_restore",
@@ -642,18 +764,31 @@ ISOLATED = {
         targets={
             "src/lib.rs": ("lib", "ffsd", None),
             "src/main.rs": ("bin", "ffsd", None),
+            "tests/agt07.rs": ("test", "agt07", "agt07"),
             "tests/sto05.rs": ("test", "sto05", "sto05"),
+            "tests/sto07.rs": ("test", "sto07", "sto07"),
             "tests/sto08.rs": ("test", "sto08", "sto08"),
             "tests/sto10.rs": ("test", "sto10", "sto10"),
             "tests/sto14.rs": ("test", "sto14", "sto14"),
+            "tests/sto15.rs": ("test", "sto15", "sto15"),
         },
         cases={
+            "agt07": [
+                "fos_nyqv_sibling_fork_index_isolation_and_auto_checkpoint_policy",
+                "fos_pth3_revoked_shared_target_lease_blocks_promotion_and_undo_discard",
+                "fos_q3mj_check_manifest_owner_revalidation_merge_drivers_and_switch_power_cuts",
+                "fos_fytb_stalled_seal_custody_survival_and_e2e_harness",
+            ],
             "sto05": [
                 "fos_by1f_interleaved_mount_activations_and_isolated_cancel",
                 "fos_cn1w_redirty_before_old_completion_preserves_newer_dirty_version",
                 "fos_gknz_zero_allocation_dirty_ram_drain_and_fos_h3x2_uncovered_fsync_error",
                 "fos_x7yw_fos_ea7s_fos_g6br_ucr37_private_abort_and_journal_prefix_recovery",
                 "fos_mhng_fos_3gdx_hosted_ext4_remount_and_python_e2e_harness",
+            ],
+            "sto07": [
+                "fos_926s_fos_du26_publication_rename_overflow_rescan_and_pl_build",
+                "fos_jzeq_python_e2e_harness_passes",
             ],
             "sto08": [
                 "fos_o63d_fos_0ro0_stable_virtual_inodes_origin_index_and_metadata_only_copyup",
@@ -672,6 +807,10 @@ ISOLATED = {
                 "fos_ynad_delayed_mapped_write_survives_expiry_and_blocks_successor_until_sync",
                 "fos_ae5k_region_close_reboot_token_fence_lost_cli_retry_and_e2e_harness",
             ],
+            "sto15": [
+                "fos_peeo_fos_k44g_dual_esp_fat_policy_and_readonly_secondary_formats",
+                "fos_50o0_python_e2e_harness_passes",
+            ],
         },
     ),
     "fos-image": dict(
@@ -680,6 +819,8 @@ ISOLATED = {
             "src/lib.rs": ("lib", "fos_image", None),
             "src/main.rs": ("bin", "fos-image", None),
             "tests/rel01.rs": ("test", "rel01", "rel01"),
+            "tests/rel01_g3.rs": ("test", "rel01_g3", "rel01_g3"),
+            "tests/sta08.rs": ("test", "sta08", "sta08"),
         },
         cases={
             "rel01": [
@@ -690,11 +831,55 @@ ISOLATED = {
                 "fos_m521_candidate_verification_layout_mismatch_and_boot_journal_trials",
                 "fos_y6wn_fos_lax0_python_e2e_harness_passes",
             ],
+            "rel01_g3": [
+                "fos_dv1w_fos_1ga3_disposable_installer_cuts_and_cross_root_double_build",
+                "fos_c3vp_python_e2e_harness_passes",
+            ],
+            "sta08": [
+                "fos_uwmif_fos_g6uik_inactive_staging_cold_warm_separation_and_witness_endurance",
+                "fos_hgl71_fos_sj7rg_thresholds_crash_cuts_and_floor_pending_reconciliation",
+                "fos_0c1ty_fos_sulbf_spent_grant_migration_fence_and_dual_journal_recovery",
+                "fos_jtrdg_python_e2e_harness_passes",
+            ],
+        },
+    ),
+    "fos-sh": dict(
+        root="tools/fos-sh",
+        targets={
+            "src/lib.rs": ("lib", "fos_sh", None),
+            "src/main.rs": ("bin", "fos-sh", None),
+            "tests/run01.rs": ("test", "run01", "run01"),
+        },
+        cases={
+            "run01": [
+                "run01_nested_substitutions_and_quoted_delimiters_match_posix",
+                "run01_pipeline_admission_failure_retires_stages_pipes_and_reservations",
+                "run01_nerve_completion_quotes_whitespace_and_blocks_substitutions",
+                "run01_interrupt_blocked_reader_drains_job_region_with_sigint_status",
+                "fos_x1v6_python_e2e_harness_passes",
+            ],
+        },
+    ),
+    "fos-utils": dict(
+        root="tools/fos-utils",
+        targets={
+            "src/lib.rs": ("lib", "fos_utils", None),
+            "src/main.rs": ("bin", "fos-utils", None),
+            "tests/run02.rs": ("test", "run02", "run02"),
+        },
+        cases={
+            "run02": [
+                "fos_bzo5_cp_tree_preserves_symlink_identity_and_rm_quarantines_outside_branch",
+                "fos_rlps_extended_option_boundaries_and_sha256_vectors",
+                "fos_rviv_malformed_robot_request_returns_parseable_envelope_with_stderr_diagnostics",
+                "fos_3l7v_ssh_client_logs_into_both_servers_and_refuses_ungranted_port_forwarding",
+                "fos_lhhz_python_e2e_harness_passes",
+            ],
         },
     ),
 }
 PYTHON_SUITES = {
-    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 64),
+    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 70),
     "security-spec": ("scripts/test_security_spec.py", "SecuritySpec", 5),
     "graft-spec": ("scripts/test_graft_spec.py", "GraftSpec", 10),
     # The default GOV.07 command also compiles for two targets. Keep the
@@ -705,6 +890,9 @@ PYTHON_SUITES = {
     "spec-template": ("scripts/test_spec_template.py", "SpecTemplate", 16),
 }
 # These G0 obligations still lack complete evidence from a qualified verifier.
+# Each entry corresponds to an independent producer task (fos-60ssf, fos-7o1s9,
+# fos-4otap, fos-z8knu, fos-ov2g6). Replacing all five leaves G0 empty without
+# stranding judge(), because DUE_OBLIGATIONS stays frozen independently.
 G0 = {
     "NUC.01/02 differential": ("Simulated", "differential"),
     "LAB.04 kernel oracles": ("Simulated", "oracle"),
@@ -713,6 +901,114 @@ G0 = {
     "GOV.04 G0 specifications": ("Static", "specifications"),
     "Appendix C G0 checkers": ("Static", "invariants"),
 }
+
+# Frozen independently of producer selection and of the remaining missing map G0.
+# Every due obligation carries gate, increment, target, embedding, kind and a
+# strictly positive denominator floor (min_cases >= 1).
+PENDING_G0_OBLIGATIONS = {
+    "NUC.01/02 differential": dict(
+        gate="G0", increment="NUC.01/02", target="crates/lab/fos-refine",
+        embedding="Simulated", kind="differential", min_cases=1, checker=None,
+    ),
+    "LAB.04 kernel oracles": dict(
+        gate="G0", increment="LAB.04", target="crates/lab/fos-oracle-readiness",
+        embedding="Simulated", kind="oracle", min_cases=1, checker=None,
+    ),
+    "LAB.09 fuzz replay": dict(
+        gate="G0", increment="LAB.09", target="crates/lab/fos-fuzz",
+        embedding="Simulated", kind="corpus", min_cases=1, checker=None,
+    ),
+    "GOV.04 G0 specifications": dict(
+        gate="G0", increment="GOV.04", target="docs/spec",
+        embedding="Static", kind="specifications", min_cases=1, checker=None,
+    ),
+    "Appendix C G0 checkers": dict(
+        gate="G0", increment="GOV.02", target="registries/invariants.toml",
+        embedding="Static", kind="invariants", min_cases=1, checker=None,
+    ),
+}
+
+PYTHON_INCREMENTS = {
+    "runner-controls": ("G0", "GOV.05"),
+    "security-spec": ("G0", "SEC.01"),
+    "graft-spec": ("G0", "GFT.01"),
+    "graft-generator": ("G0", "GOV.07"),
+    "boot-fixtures": ("G0", "FRM.01"),
+    "boot-judge": ("G0", "LAB.06"),
+    "spec-template": ("G0", "GOV.04"),
+}
+
+FROZEN_OBLIGATIONS = {
+    **{
+        name: dict(
+            gate=PYTHON_INCREMENTS[name][0],
+            increment=PYTHON_INCREMENTS[name][1],
+            target=path,
+            embedding="Static",
+            kind="unittest",
+            min_cases=floor,
+            checker="unittest",
+        )
+        for name, (path, _, floor, *_) in PYTHON_SUITES.items()
+    },
+    GOV01_LANE: dict(
+        gate="G0", increment="GOV.01", target="crates/lab/fos-seam/tests/gov01_lint.rs",
+        embedding="Static", kind="compile", min_cases=2, checker="gov01", producer="cargo-test",
+    ),
+    LAB10_LANE: dict(
+        gate="G0", increment="LAB.10", target="scripts/test_lab10_e2e.py",
+        embedding="Simulated+Static", kind="bounded", min_cases=28, checker="lab10",
+    ),
+    mir.LANE: dict(
+        gate="G0", increment="GOV.09", target="crates/lab/fos-mir-gate/tests/gov09_e2e.rs",
+        embedding="Static", kind="mir", min_cases=22, checker="gov09",
+    ),
+    mir.G2_LANE: dict(
+        gate="G2", increment="GOV.09", target="scripts/test_gov09_g2_e2e.py",
+        embedding="Static", kind="genmc", min_cases=16, checker="gov09-g2",
+    ),
+    gov02.LANE: dict(
+        gate="G0", increment="GOV.02", target="crates/tools/registry-check/tests/gov02_e2e.rs",
+        embedding="Static", kind="registry", min_cases=42, checker="gov02",
+    ),
+    agt01.LANE: dict(
+        gate="G0", increment="AGT.01", target="crates/tools/nervec/tests/agt01_e2e.rs",
+        embedding=agt01.EMBEDDING, kind="bindings", min_cases=23, checker="agt01",
+    ),
+    LAB02_LANE: dict(
+        gate="G0", increment="LAB.02", target="scripts/test_lab02_e2e.py",
+        embedding="Simulated", kind="seeds", min_cases=8, checker="lab02",
+    ),
+    "FRM.02 QEMU x86_64": dict(
+        gate="G0", increment="FRM.02", target=frame.script("x86_64"),
+        embedding="Native", kind="qemu-x86_64", min_cases=len(frame.CASES["x86_64"]), checker="frame",
+    ),
+    "FRM.03 QEMU aarch64": dict(
+        gate="G0", increment="FRM.03", target=frame.script("aarch64"),
+        embedding="Native", kind="qemu-aarch64", min_cases=len(frame.CASES["aarch64"]), checker="frame",
+    ),
+    **PENDING_G0_OBLIGATIONS,
+}
+
+STAGED_OBLIGATION_NAME = "committed tree"
+STAGED_OBLIGATION = dict(
+    gate="G0", increment="GOV.05", target="git:HEAD",
+    embedding="Static", kind="commit", min_cases=1, checker=None,
+)
+
+# Real captured-evidence verifiers admitted for product gates.
+PRODUCT_CHECKERS = frozenset({
+    "unittest", "gov01", "lab10", "gov09", "gov09-g2", "gov02", "agt01", "lab02", "frame",
+})
+# Transport-only fixture formats. Never admitted as product verifiers.
+FIXTURE_CHECKERS = frozenset({"registry", "boot", "proof"})
+# Self-attestation names rejected in every mode.
+FORBIDDEN_CHECKERS = frozenset({
+    "self", "self-attest", "self-attestation", "attest", "claimed", "noop", "skip", "pass", "trust",
+})
+# Product map of transitioned G0 verifiers. Stays empty until the five
+# independent producer tasks (fos-60ssf..fos-ov2g6) land verified checkers.
+QUALIFIED_G0_VERIFIERS = {}
 
 
 def require(condition, detail):
@@ -1000,8 +1296,13 @@ def isolated_inventory(crate, metadata):
     spec = ISOLATED[crate]
     root = (ROOT / "crates" / spec["root"]).resolve()
     require(Path(metadata["workspace_root"]).resolve() == root, f"foreign {crate} Cargo workspace")
+    require(len(metadata["packages"]) == 1, f"ambiguous or empty {crate} packages")
     expected = dict(spec["targets"])
+    declared_suites = [suite for _, _, suite in expected.values() if suite]
+    require(len(declared_suites) == len(set(declared_suites)), f"duplicate {crate} suite registration")
+    require(set(declared_suites) == set(spec["cases"]), f"missing or unreviewed {crate} suites")
     harnesses = {}
+    seen_suites = set()
     for package in metadata["packages"]:
         require(package["name"] == crate, f"foreign {crate} package")
         for target in package["targets"]:
@@ -1013,11 +1314,76 @@ def isolated_inventory(crate, metadata):
             stem = name.replace("-", "_")
             banner = f"{source} {stem}" if kind == "test" else f"unittests {source} {stem}"
             require(banner not in harnesses, f"ambiguous {crate} target {banner}")
+            if suite is not None:
+                require(suite not in seen_suites, f"duplicate {crate} suite {suite}")
+                seen_suites.add(suite)
             harnesses[banner] = suite
             if kind == "lib":
                 harnesses[f"Doc-tests {stem}"] = None
     require(not expected, f"omitted {crate} targets {sorted(expected)}")
+    require(seen_suites == set(spec["cases"]), f"incomplete {crate} suite coverage")
     return harnesses
+
+
+def expected_isolated_harnesses(crate, spec=None):
+    """Derive exact Cargo banner->suite bindings from the reviewed spec, never the manifest."""
+    spec = ISOLATED[crate] if spec is None else spec
+    harnesses = {}
+    seen_suites = set()
+    for source, (kind, name, suite) in spec["targets"].items():
+        stem = name.replace("-", "_")
+        banner = f"{source} {stem}" if kind == "test" else f"unittests {source} {stem}"
+        require(banner not in harnesses, f"duplicate {crate} target {banner}")
+        if suite is not None:
+            require(suite not in seen_suites, f"duplicate {crate} suite {suite}")
+            seen_suites.add(suite)
+        harnesses[banner] = suite
+        if kind == "lib":
+            harnesses[f"Doc-tests {stem}"] = None
+    return harnesses
+
+
+def validate_isolated_manifest(isolated_map, *, expected_specs=None, require_all=False, commands=None):
+    """Verify every isolated crate entry against the independently reviewed target inventory."""
+    specs = ISOLATED if expected_specs is None else expected_specs
+    require(isinstance(isolated_map, dict), "invalid isolated inventory")
+    if require_all:
+        missing_crates = sorted(set(specs) - set(isolated_map))
+        extra_crates = sorted(set(isolated_map) - set(specs))
+        require(not missing_crates and not extra_crates,
+                f"isolated crate mismatch missing={missing_crates} extra={extra_crates}")
+    seen_suites = set()
+    for crate, entry in isolated_map.items():
+        require(crate in specs, f"unreviewed isolated crate {crate}")
+        require(isinstance(entry, dict) and set(entry) == {"fixtures", "harnesses"},
+                f"malformed isolated entry {crate}")
+        spec = specs[crate]
+        fixtures, harnesses = entry["fixtures"], entry["harnesses"]
+        require(isinstance(fixtures, dict) and isinstance(harnesses, dict),
+                f"malformed isolated maps {crate}")
+        want_harnesses = expected_isolated_harnesses(crate, spec)
+        require(harnesses == want_harnesses,
+                f"isolated harness mismatch for {crate}")
+        want_suites = {suite for suite in want_harnesses.values() if suite}
+        require(set(fixtures) == want_suites and set(spec["cases"]) == want_suites,
+                f"isolated suite mismatch for {crate}")
+        for suite in want_suites:
+            require(suite not in seen_suites, f"duplicate isolated suite {suite}")
+            seen_suites.add(suite)
+            row = fixtures[suite]
+            cases = row.get("cases") if isinstance(row, dict) else None
+            require(isinstance(row, dict)
+                    and row.get("embedding") == "Static"
+                    and isinstance(row.get("fixture"), str) and bool(row["fixture"])
+                    and isinstance(cases, list) and bool(cases)
+                    and len(cases) == len(set(cases))
+                    and all(isinstance(c, str) and c for c in cases)
+                    and cases == spec["cases"][suite],
+                    f"isolated cases mismatch for {crate}/{suite}")
+        if commands is not None and require_all:
+            require(f"{crate}-test" in commands and f"{crate}-clippy" in commands,
+                    f"missing isolated commands for {crate}")
+    return True
 
 
 def unreviewed_workspaces(root=None):
@@ -1042,12 +1408,18 @@ def unreviewed_workspaces(root=None):
 def freeze_isolated(crate):
     """Freeze the reviewed test names and source digest of each suite."""
     spec = ISOLATED[crate]
-    suites = {suite: source for source, (_, _, suite) in spec["targets"].items() if suite}
+    suites = {}
+    for source, (_, _, suite) in spec["targets"].items():
+        if suite:
+            require(suite not in suites, f"duplicate {crate} suite {suite}")
+            suites[suite] = source
     require(set(suites) == set(spec["cases"]), f"missing or unreviewed {crate} suites")
     fixtures = {}
     for suite, source in suites.items():
         cases = spec["cases"][suite]
-        require(cases and len(cases) == len(set(cases)), f"empty or duplicate {crate} cases")
+        require(isinstance(cases, list) and bool(cases) and len(cases) == len(set(cases))
+                and all(isinstance(c, str) and c for c in cases),
+                f"empty or duplicate {crate} cases")
         fixtures[suite] = dict(embedding="Static", cases=cases,
                                fixture=sha(ROOT / "crates" / spec["root"] / source))
     return fixtures
@@ -1478,16 +1850,212 @@ def python_controls(fixture, log):
     return MISSING
 
 
-def subjects(staged):
+def freeze_obligations(obligations=None, *, staged=False):
+    """Freeze due obligations independently of producer selection or missing-cell maps."""
+    source = FROZEN_OBLIGATIONS if obligations is None else obligations
+    require(isinstance(source, dict) and bool(source), "empty obligation inventory")
+    frozen = {}
+    for name, ob in source.items():
+        require(isinstance(name, str) and bool(name) and name != STAGED_OBLIGATION_NAME,
+                f"invalid obligation name {name!r}")
+        require(isinstance(ob, dict), f"malformed obligation {name}")
+        for field in ("gate", "increment", "target", "embedding", "kind"):
+            require(isinstance(ob.get(field), str) and bool(ob[field]),
+                    f"missing {field} for obligation {name}")
+        require(type(ob.get("min_cases")) is int and ob["min_cases"] >= 1,
+                f"non-positive denominator for obligation {name}")
+        frozen[name] = {
+            field: ob[field]
+            for field in ("gate", "increment", "target", "embedding", "kind", "min_cases")
+        }
+        if ob.get("checker") is not None:
+            require(isinstance(ob["checker"], str) and bool(ob["checker"]),
+                    f"invalid pinned checker for obligation {name}")
+            frozen[name]["checker"] = ob["checker"]
+        if ob.get("producer") is not None:
+            require(isinstance(ob["producer"], str) and bool(ob["producer"]),
+                    f"invalid producer for obligation {name}")
+            frozen[name]["producer"] = ob["producer"]
+    if staged:
+        frozen[STAGED_OBLIGATION_NAME] = {
+            field: STAGED_OBLIGATION[field]
+            for field in ("gate", "increment", "target", "embedding", "kind", "min_cases")
+        }
+    return frozen
+
+
+def _validate_transition_verifier(name, ob, verifier, *, mode):
+    require(isinstance(verifier, dict), f"malformed verifier for {name}")
+    require(verifier.get("obligation") == name, f"verifier bound to wrong obligation for {name}")
+    checker = verifier.get("checker")
+    require(isinstance(checker, str) and bool(checker), f"missing checker identity for {name}")
+    require(checker.lower() not in FORBIDDEN_CHECKERS, f"self-attestation checker rejected for {name}")
+    require(mode == "fixture" or checker not in FIXTURE_CHECKERS,
+            f"fixture checker not admitted for product {name}")
+    require(checker not in PRODUCT_CHECKERS, f"transition verifier cannot borrow checker {checker} for {name}")
+    require(callable(verifier.get("judge")), f"missing captured-evidence verifier callable for {name}")
+    for field in ("gate", "increment", "target", "embedding", "kind"):
+        require(verifier.get(field) == ob[field], f"verifier {field} mismatch for {name}")
+    require(type(verifier.get("min_cases")) is int and verifier["min_cases"] == ob["min_cases"],
+            f"verifier denominator mismatch for {name}")
+    fixture = verifier.get("fixture")
+    require(isinstance(fixture, str) and bool(fixture), f"missing verifier fixture digest for {name}")
+    cases = verifier.get("cases")
+    require(isinstance(cases, list) and len(cases) >= ob["min_cases"]
+            and len(cases) == len(set(cases)) and all(isinstance(c, str) and c for c in cases),
+            f"invalid verifier cases for {name}")
+    producer = verifier.get("producer", name)
+    require(isinstance(producer, str) and bool(producer), f"invalid verifier producer for {name}")
+    return checker, producer
+
+
+def partition_obligations(obligations, lanes, commands, *, staged=False, missing=None,
+                          verifiers=None, mode="committed", require_commands=False):
+    """Verify exhaustive, disjoint coverage of frozen obligations across qualified and missing cells."""
+    require(mode in ("committed", "staged", "fixture"), "invalid gate mode")
+    if mode != "fixture":
+        require(staged == (mode == "staged"), "staged mode mismatch")
+    frozen = freeze_obligations(obligations, staged=False)
+    missing_map = G0 if missing is None else missing
+    verifier_map = QUALIFIED_G0_VERIFIERS if verifiers is None else verifiers
+    require(isinstance(lanes, dict) and isinstance(commands, dict), "invalid subject inventory")
+    require(isinstance(missing_map, dict) and isinstance(verifier_map, dict), "invalid partition inputs")
+
+    # Reject renamed or phantom entries in either half of the partition.
+    unknown_missing = sorted(set(missing_map) - set(frozen))
+    unknown_verifiers = sorted(set(verifier_map) - set(frozen))
+    require(not unknown_missing, f"invalid subject inventory: renamed or unknown missing cells {unknown_missing}")
+    require(not unknown_verifiers, f"invalid subject inventory: unknown verifiers {unknown_verifiers}")
+    overlap = sorted(set(missing_map) & set(verifier_map))
+    require(not overlap, f"invalid subject inventory: obligation both missing and qualified {overlap}")
+
+    expected_keys = set(frozen) | ({STAGED_OBLIGATION_NAME} if staged else set())
+    omitted = sorted(expected_keys - set(lanes))
+    unexpected = sorted(set(lanes) - expected_keys)
+    require(not omitted and not unexpected,
+            f"invalid subject inventory: omitted={omitted} unexpected={unexpected}")
+
+    if staged:
+        row = lanes[STAGED_OBLIGATION_NAME]
+        require(isinstance(row, dict) and row.get("checker") is None
+                and row.get("fixture") is None and row.get("cases") == []
+                and row.get("embedding") == STAGED_OBLIGATION["embedding"]
+                and row.get("kind") == STAGED_OBLIGATION["kind"]
+                and row.get("gate") == STAGED_OBLIGATION["gate"]
+                and row.get("increment") == STAGED_OBLIGATION["increment"]
+                and row.get("target") == STAGED_OBLIGATION["target"]
+                and row.get("min_cases") == STAGED_OBLIGATION["min_cases"]
+                and STAGED_OBLIGATION_NAME not in commands,
+                "invalid subject inventory: committed tree blocker altered")
+
+    qualified, unverified = set(), set()
+    producer_owners = {}
+    for name, ob in frozen.items():
+        row = lanes[name]
+        require(isinstance(row, dict), f"invalid subject inventory: malformed row {name}")
+        for field in ("gate", "increment", "target", "embedding", "kind"):
+            require(row.get(field) == ob[field],
+                    f"invalid subject inventory: {name} changed {field}")
+        require(type(row.get("min_cases")) is int and row["min_cases"] == ob["min_cases"],
+                f"invalid subject inventory: {name} changed min_cases")
+        checker = row.get("checker")
+        if checker is None:
+            require(name in missing_map,
+                    f"invalid subject inventory: unlisted missing obligation {name}")
+            require(tuple(missing_map[name]) == (ob["embedding"], ob["kind"]),
+                    f"invalid subject inventory: missing obligation mismatch {name}")
+            require(row.get("fixture") is None and row.get("cases") == [],
+                    f"invalid subject inventory: missing obligation carries evidence {name}")
+            require(name not in commands, f"unverified G0 producer {name}")
+            unverified.add(name)
+        else:
+            require(name not in missing_map,
+                    f"invalid subject inventory: qualified obligation still in missing map {name}")
+            require(isinstance(checker, str) and bool(checker),
+                    f"invalid subject inventory: invalid checker for {name}")
+            require(checker.lower() not in FORBIDDEN_CHECKERS,
+                    f"invalid subject inventory: self-attestation checker {checker} for {name}")
+            require(mode == "fixture" or checker not in FIXTURE_CHECKERS,
+                    f"invalid subject inventory: fixture checker {checker} rejected for {name}")
+            if ob.get("checker") is not None:
+                require(checker == ob["checker"],
+                        f"invalid subject inventory: wrong checker {checker} for {name}")
+                producer = ob.get("producer", name)
+                if producer != name:
+                    require(name not in commands, f"duplicate producer for {name}")
+            else:
+                require(name in verifier_map,
+                        f"invalid subject inventory: unqualified producer for {name}")
+                want_checker, producer = _validate_transition_verifier(
+                    name, ob, verifier_map[name], mode=mode)
+                require(checker == want_checker,
+                        f"invalid subject inventory: forged checker {checker} for {name}")
+                if producer != name:
+                    require(name not in commands, f"duplicate producer for {name}")
+            cases = row.get("cases")
+            require(isinstance(cases, list) and len(cases) >= ob["min_cases"]
+                    and len(cases) == len(set(cases))
+                    and all(isinstance(c, str) and c for c in cases),
+                    f"invalid subject inventory: invalid denominator for {name}")
+            require(isinstance(row.get("fixture"), str) and bool(row["fixture"]),
+                    f"invalid subject inventory: missing fixture for {name}")
+            if producer in producer_owners:
+                raise ValueError(
+                    f"duplicate producer {producer} for {producer_owners[producer]} and {name}")
+            producer_owners[producer] = name
+            if require_commands:
+                require(producer in commands, f"missing producer command {producer} for {name}")
+                if name == LAB02_LANE:
+                    require(LAB02_BUILD in commands, f"missing build producer {LAB02_BUILD}")
+                elif name == mir.G2_LANE:
+                    require(G2_BUILD in commands, f"missing build producer {G2_BUILD}")
+                elif name in frame.LANES:
+                    build_cmd = "efi-" + frame.LANES[name]
+                    require(build_cmd in commands, f"missing build producer {build_cmd}")
+            qualified.add(name)
+
+    require(qualified | unverified == set(frozen) and not (qualified & unverified),
+            "invalid subject inventory: non-disjoint or incomplete obligation partition")
+    return dict(
+        qualified=sorted(qualified),
+        missing=sorted(unverified),
+        denominator=len(frozen),
+        staged_blocked=bool(staged),
+    )
+
+
+def _attach_obligation(name, row, obligations=FROZEN_OBLIGATIONS):
+    ob = obligations[name]
+    return dict(
+        row,
+        gate=ob["gate"],
+        increment=ob["increment"],
+        target=ob["target"],
+        min_cases=ob["min_cases"],
+    )
+
+
+def subjects(staged, *, missing=None, verifiers=None, mode=None):
+    missing_map = G0 if missing is None else missing
+    verifier_map = QUALIFIED_G0_VERIFIERS if verifiers is None else verifiers
+    effective_mode = ("staged" if staged else "committed") if mode is None else mode
     rows = freeze_python()
-    for row in rows.values():
+    for name, row in list(rows.items()):
         row["checker"] = "unittest"
-    rows[GOV01_LANE] = dict(embedding="Static", kind="compile", checker="gov01",
-                             fixture=sha(ROOT / "scripts/gov01_scaffold.py"), cases=["safe", "unsafe"])
+        row["kind"] = "unittest"
+        rows[name] = _attach_obligation(name, row)
+    rows[GOV01_LANE] = _attach_obligation(
+        GOV01_LANE,
+        dict(embedding="Static", kind="compile", checker="gov01",
+             fixture=sha(ROOT / "scripts/gov01_scaffold.py"), cases=["safe", "unsafe"]),
+    )
     cases = [case for case, _, _ in lab10.FROZEN_CASES]
     require(len(cases) == 28 and cases == list(LAB10_FAULTS), "LAB.10 inventory mismatch")
-    rows[LAB10_LANE] = dict(embedding="Simulated+Static", kind="bounded", checker="lab10",
-                             fixture=sha(ROOT / "scripts/test_lab10_e2e.py"), cases=cases)
+    rows[LAB10_LANE] = _attach_obligation(
+        LAB10_LANE,
+        dict(embedding="Simulated+Static", kind="bounded", checker="lab10",
+             fixture=sha(ROOT / "scripts/test_lab10_e2e.py"), cases=cases),
+    )
     cases = [case for case, _, _ in mir.CASES]
     require(len(set(cases)) == len(cases) == 22 and cases == list(mir_fixtures.CASES),
             "GOV.09 case inventory mismatch")
@@ -1497,44 +2065,95 @@ def subjects(staged):
     g2_cases = [case for case, _, _ in mir.G2_CASES]
     require(len(set(g2_cases)) == len(g2_cases) == 16 and g2_cases == list(mir_g2_fixtures.CASES),
             "GOV.09 G2 case inventory mismatch")
-    rows[mir.LANE] = dict(embedding="Static", kind="mir", checker="gov09",
-                          fixture=sha(ROOT / "scripts/test_gov09_e2e.py"), cases=cases)
-    rows[mir.G2_LANE] = dict(embedding="Static", kind="genmc", checker="gov09-g2",
-                             fixture=sha(ROOT / "scripts/test_gov09_g2_e2e.py"), cases=g2_cases)
+    rows[mir.LANE] = _attach_obligation(
+        mir.LANE,
+        dict(embedding="Static", kind="mir", checker="gov09",
+             fixture=sha(ROOT / "scripts/test_gov09_e2e.py"), cases=cases),
+    )
+    rows[mir.G2_LANE] = _attach_obligation(
+        mir.G2_LANE,
+        dict(embedding="Static", kind="genmc", checker="gov09-g2",
+             fixture=sha(ROOT / "scripts/test_gov09_g2_e2e.py"), cases=g2_cases),
+    )
     gov02_cases = [case for case, _, _ in gov02.CASES]
     require(len(set(gov02_cases)) == len(gov02_cases) == 42
             and gov02_cases == list(gov02_fixtures.CASES),
             "GOV.02 case inventory mismatch")
-    rows[gov02.LANE] = dict(embedding="Static", kind="registry", checker="gov02",
-                            fixture=sha(ROOT / "scripts/test_gov02_e2e.py"), cases=gov02_cases)
+    rows[gov02.LANE] = _attach_obligation(
+        gov02.LANE,
+        dict(embedding="Static", kind="registry", checker="gov02",
+             fixture=sha(ROOT / "scripts/test_gov02_e2e.py"), cases=gov02_cases),
+    )
     agt01_cases = [case for case, _, _ in agt01.CASES]
     require(len(set(agt01_cases)) == len(agt01_cases) == 23
             and agt01_cases == list(agt01_fixtures.FROZEN_CASES),
             "AGT.01 case inventory mismatch")
-    rows[agt01.LANE] = dict(embedding=agt01.EMBEDDING, kind="bindings", checker="agt01",
-                            fixture=sha(ROOT / "scripts/test_agt01_e2e.py"), cases=agt01_cases)
-    rows[LAB02_LANE] = dict(embedding="Simulated", kind="seeds", checker="lab02",
-                            fixture=sha(ROOT / "scripts/test_lab02_e2e.py"),
-                            cases=[f"objects-v1/{slot}" for slot in range(8)])
+    rows[agt01.LANE] = _attach_obligation(
+        agt01.LANE,
+        dict(embedding=agt01.EMBEDDING, kind="bindings", checker="agt01",
+             fixture=sha(ROOT / "scripts/test_agt01_e2e.py"), cases=agt01_cases),
+    )
+    rows[LAB02_LANE] = _attach_obligation(
+        LAB02_LANE,
+        dict(embedding="Simulated", kind="seeds", checker="lab02",
+             fixture=sha(ROOT / "scripts/test_lab02_e2e.py"),
+             cases=[f"objects-v1/{slot}" for slot in range(8)]),
+    )
     for name, arch in frame.LANES.items():
-        rows[name] = dict(embedding="Native", kind="qemu-" + arch, checker="frame",
-                          fixture=sha(ROOT / frame.script(arch)), cases=[c[0] for c in frame.CASES[arch]])
-    for name, (embedding, kind) in G0.items():
+        rows[name] = _attach_obligation(
+            name,
+            dict(embedding="Native", kind="qemu-" + arch, checker="frame",
+                 fixture=sha(ROOT / frame.script(arch)), cases=[c[0] for c in frame.CASES[arch]]),
+        )
+    for name, ob in PENDING_G0_OBLIGATIONS.items():
         require(name not in rows, "G0 obligation shadows an available command")
-        rows[name] = dict(embedding=embedding, kind=kind, checker=None, fixture=None, cases=[])
+        in_missing = name in missing_map
+        in_verifiers = name in verifier_map
+        require(not (in_missing and in_verifiers),
+                f"invalid subject inventory: obligation both missing and qualified {name}")
+        if in_missing:
+            embedding, kind = missing_map[name]
+            rows[name] = _attach_obligation(
+                name,
+                dict(embedding=embedding, kind=kind, checker=None, fixture=None, cases=[]),
+            )
+        elif in_verifiers:
+            verifier = verifier_map[name]
+            checker, _ = _validate_transition_verifier(name, ob, verifier, mode=effective_mode)
+            rows[name] = _attach_obligation(
+                name,
+                dict(embedding=verifier["embedding"], kind=verifier["kind"], checker=checker,
+                     fixture=verifier["fixture"], cases=list(verifier["cases"])),
+            )
+        else:
+            raise ValueError(f"invalid subject inventory: omitted obligation {name}")
     if staged:
-        rows["committed tree"] = dict(embedding="Static", kind="commit", checker=None,
-                                      fixture=None, cases=[])
+        rows[STAGED_OBLIGATION_NAME] = dict(
+            gate=STAGED_OBLIGATION["gate"],
+            increment=STAGED_OBLIGATION["increment"],
+            target=STAGED_OBLIGATION["target"],
+            embedding=STAGED_OBLIGATION["embedding"],
+            kind=STAGED_OBLIGATION["kind"],
+            min_cases=STAGED_OBLIGATION["min_cases"],
+            checker=None,
+            fixture=None,
+            cases=[],
+        )
+    partition_obligations(
+        FROZEN_OBLIGATIONS, rows, {}, staged=staged,
+        missing=missing_map, verifiers=verifier_map, mode=effective_mode,
+    )
     return rows
 
 
-def non_cargo(row, log):
+def non_cargo(row, log, *, mode="fixture"):
     """Judge only the independently frozen subject. Never trust a claimed count."""
     checker = row["checker"]
     if checker == "unittest":
         return python_controls(row, log)
     # Small fixtures exercise the transport before each G0 producer exists.
     # There is deliberately no product admission path for these three formats.
+    require(mode == "fixture", "fixture evidence checker cannot qualify product gate")
     formats = {
         "registry": ("Static", "registry", "row={} checked"),
         "boot": ("Native", "qemu", "FOS_BOOT:{} ok"),
@@ -1866,27 +2485,69 @@ def frame_verdict(log, rc, manifest, arch, efi):
     return PASS if efi and images and len(images) == len(frame.CASES[arch]) else MISSING
 
 
-def judge(expected, report):
+def judge(expected, report, *, obligations=None, missing=None, verifiers=None):
+    require(isinstance(report, dict) and set(report) == {"manifest", "receipts"}
+            and isinstance(report["manifest"], dict) and isinstance(report["receipts"], list),
+            "malformed gate report")
     require(report["manifest"] == expected, "foreign or incomplete manifest")
+    mode = expected.get("mode")
+    require(mode in ("committed", "staged", "fixture"), "invalid gate mode")
     lanes = expected["subjects"]
-    if expected["mode"] != "fixture":
-        require(lanes == subjects(expected["mode"] == "staged"), "invalid subject inventory")
-        require(G0 and set(G0).isdisjoint(expected["commands"]), "unverified G0 producer")
+    active_obligations = FROZEN_OBLIGATIONS if obligations is None else obligations
+    active_missing = G0 if missing is None else missing
+    active_verifiers = QUALIFIED_G0_VERIFIERS if verifiers is None else verifiers
+    if mode != "fixture":
+        staged = mode == "staged"
+        if obligations is None:
+            require(lanes == subjects(staged, missing=active_missing, verifiers=active_verifiers, mode=mode),
+                    "invalid subject inventory")
+        partition_obligations(
+            active_obligations, lanes, expected["commands"], staged=staged,
+            missing=active_missing, verifiers=active_verifiers, mode=mode,
+            require_commands="obligations" in expected,
+        )
+        if "obligations" in expected:
+            require(expected["obligations"] == freeze_obligations(active_obligations, staged=staged),
+                    "invalid frozen obligations manifest")
+    elif obligations is not None:
+        partition_obligations(
+            active_obligations, lanes, expected["commands"],
+            staged=STAGED_OBLIGATION_NAME in lanes,
+            missing=active_missing, verifiers=active_verifiers, mode="fixture",
+            require_commands="obligations" in expected,
+        )
     results = dict.fromkeys(lanes, MISSING)
     isolated = expected.get("isolated", {})
+    if "isolated" in expected:
+        validate_isolated_manifest(
+            isolated, require_all=(mode != "fixture"),
+            commands=expected["commands"] if mode != "fixture" else None,
+        )
     isolated_tests = {f"{crate}-test": crate for crate in isolated}
+    verifier_by_producer = {
+        v.get("producer", name): (name, v)
+        for name, v in active_verifiers.items()
+    }
     lab02_result, lab02_binaries = ("", None), None
     frame_logs, efi = {}, {}
     seen = set()
     for receipt in report["receipts"]:
+        require(isinstance(receipt, dict) and set(receipt) == {"target", "binding", "log", "exit"},
+                "malformed receipt")
         target = receipt["target"]
         require(target in expected["commands"] and target not in seen, "duplicate or foreign receipt")
         seen.add(target)
         rc, log = receipt["exit"], receipt["log"]
         require((rc is None or type(rc) is int) and isinstance(log, str), "malformed output")
         require(receipt["binding"] == binding(expected, target, rc, log), "stale receipt")
-        if (target not in ("fmt", mir.G2_LANE)
+        if target in verifier_by_producer:
+            needs_source = bool(verifier_by_producer[target][1].get("require_source_receipt", False))
+        else:
+            needs_source = (
+                target not in ("fmt", mir.G2_LANE)
                 and (target not in lanes or target in (mir.LANE, gov02.LANE, agt01.LANE))
+            )
+        if (needs_source
                 and rc == 0
                 and not verify_source(log, expected["commands"][target], expected["files"])):
             rc = None
@@ -1931,6 +2592,13 @@ def judge(expected, report):
             results[target] = gov02_verdict(log, rc, expected)
         elif target == agt01.LANE:
             results[target] = agt01_verdict(log, rc, expected)
+        elif target in verifier_by_producer:
+            ob_name, verifier = verifier_by_producer[target]
+            verdict_value = verifier["judge"](log, rc, expected, lanes[ob_name])
+            require(verdict_value in (PASS, FAIL, MISSING), f"invalid verifier verdict for {ob_name}")
+            results[ob_name] = verdict_value
+            if target != ob_name:
+                results[target] = verdict_value
         elif target in isolated_tests:
             crate = isolated[isolated_tests[target]]
             results.update(tests(log, rc, crate["fixtures"], crate["harnesses"], aggregate=target))
@@ -1952,7 +2620,7 @@ def judge(expected, report):
         elif rc != 0:
             results[target] = FAIL
         elif target in lanes:
-            results[target] = non_cargo(lanes[target], log)
+            results[target] = non_cargo(lanes[target], log, mode=mode)
         elif target == "fmt":
             results[target] = PASS
         else:
@@ -2236,22 +2904,13 @@ def remote_cargo(args):
     return remote, paths
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("base")
-    parser.add_argument("tree")
-    parser.add_argument("mode", choices=["committed", "staged"])
-    selection = parser.add_mutually_exclusive_group()
-    selection.add_argument("--verify", type=Path)
-    selection.add_argument("--static-only", action="store_true",
-                           help="run local checks without builds, retaining every required lane")
-    selection.add_argument("--frame-only", action="store_true",
-                           help="build and boot both EFI targets, retaining every required lane")
-    selection.add_argument("--agt01-only", action="store_true",
-                           help="run the AGT.01 Nerve lane only, retaining every required lane")
-    args = parser.parse_args()
-    staged = args.mode == "staged"
-    remote, paths = remote_cargo(args)
+def build_manifest(base, tree, mode, run, lab02_target, remote, *,
+                   missing=None, verifiers=None):
+    """Build and validate a complete landing manifest against the frozen obligations."""
+    require(mode in ("committed", "staged"), "invalid gate mode")
+    staged = mode == "staged"
+    missing_map = G0 if missing is None else missing
+    verifier_map = QUALIFIED_G0_VERIFIERS if verifiers is None else verifiers
     flags = ["--workspace", "--locked", "--offline", "-j", "2"]
     commands = {
         **{name: ["python3", "-B", path, *opts, "-v"]
@@ -2260,20 +2919,12 @@ def main():
         "check": remote + ["check", *flags, "--all-targets"],
         "clippy": remote + ["clippy", *flags, "--all-targets", "--", "-D", "warnings"],
     }
-    if args.verify:
-        report = decode(args.verify.read_text())
-        run = str(uuid.UUID(args.verify.stem))
-        lab02_target = report["manifest"]["lab02_target"]
-    else:
-        run = str(uuid.uuid4())
-        arch = platform.machine().replace("arm64", "aarch64")
-        lab02_target = arch + ("-apple-darwin" if sys.platform == "darwin" else "-unknown-linux-gnu")
     commands["cargo-test"] = remote + ["test", *flags, "--no-fail-fast",
                                         "--config", f'env.FOS_GOV01_RUN="{run}"', "--", "--show-output"]
-    commands[LAB10_LANE] = ["python3", "-IB", "scripts/test_lab10_e2e.py", "--tree", args.tree,
+    commands[LAB10_LANE] = ["python3", "-IB", "scripts/test_lab10_e2e.py", "--tree", tree,
                             "--lane", "bounded-readiness", "--landing-run", run]
     commands[LAB02_BUILD], commands[LAB02_LANE] = lab02_commands(
-        remote, args.tree, run, lab02_target)
+        remote, tree, run, lab02_target)
     for name, isa in frame.LANES.items():
         commands["efi-" + isa] = remote + [
             "build", "-j", "1", "--manifest-path", "crates/frame/fos-boot/Cargo.toml",
@@ -2303,26 +2954,67 @@ def main():
         "--locked", "--offline", "-j", "1", "--test", "agt01_e2e",
         "--config", f'env.FOS_AGT01_RUN="{run}"', "--", "--show-output",
     ]
+    for name, verifier in verifier_map.items():
+        producer = verifier.get("producer", name)
+        require(producer not in commands, f"duplicate producer command {producer}")
+        require("command" in verifier and isinstance(verifier["command"], list) and verifier["command"],
+                f"missing producer command definition for {name}")
+        commands[producer] = list(verifier["command"])
     mir_harnesses, mir_ignored = mir_inventory(mir_cargo_metadata())
     unreviewed = unreviewed_workspaces()
     require(not unreviewed, f"unreviewed separate Cargo workspaces {unreviewed}")
     isolated = {crate: dict(fixtures=freeze_isolated(crate), harnesses=isolated_inventory(
                     crate, cargo_metadata(ROOT / "crates" / spec["root"] / "Cargo.toml")))
                 for crate, spec in ISOLATED.items()}
+    validate_isolated_manifest(isolated, require_all=True, commands=commands)
     suites = [s for c in isolated.values() for s in c["fixtures"]]
     require(len(suites) == len(set(suites))
             and set(suites).isdisjoint([*TARGETS, *MIR_TARGETS, *commands]), "ambiguous suite name")
-    manifest = dict(tree=args.tree, base=args.base, mode=args.mode, run=run, lab02_target=lab02_target,
-                    harnesses=inventory(cargo_metadata()), isolated=isolated,
-                    mir_harnesses=mir_harnesses,
-                    mir_ignored=mir_ignored,
-                    mir_fixtures=freeze_mir(),
-                    mir_inputs=mir_fixtures.fixture_digests(run),
-                    mir_lock=sha(ROOT / "crates/lab/fos-mir-gate/Cargo.lock"),
-                    gov02_inputs=gov02_fixtures.fixture_digests(run),
-                    agt01_inputs=agt01_fixtures.fixture_digests(ROOT / "nerve/lease.nerve"),
-                    lock=sha(ROOT / "Cargo.lock"), commands=commands, fixtures=freeze(),
-                    files=exported_files(), subjects=subjects(staged))
+    lanes = subjects(staged, missing=missing_map, verifiers=verifier_map, mode=mode)
+    partition_obligations(
+        FROZEN_OBLIGATIONS, lanes, commands, staged=staged,
+        missing=missing_map, verifiers=verifier_map, mode=mode, require_commands=True,
+    )
+    return dict(
+        tree=tree, base=base, mode=mode, run=run, lab02_target=lab02_target,
+        harnesses=inventory(cargo_metadata()), isolated=isolated,
+        mir_harnesses=mir_harnesses,
+        mir_ignored=mir_ignored,
+        mir_fixtures=freeze_mir(),
+        mir_inputs=mir_fixtures.fixture_digests(run),
+        mir_lock=sha(ROOT / "crates/lab/fos-mir-gate/Cargo.lock"),
+        gov02_inputs=gov02_fixtures.fixture_digests(run),
+        agt01_inputs=agt01_fixtures.fixture_digests(ROOT / "nerve/lease.nerve"),
+        lock=sha(ROOT / "Cargo.lock"), commands=commands, fixtures=freeze(),
+        files=exported_files(), subjects=lanes,
+        obligations=freeze_obligations(FROZEN_OBLIGATIONS, staged=staged),
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("base")
+    parser.add_argument("tree")
+    parser.add_argument("mode", choices=["committed", "staged"])
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--verify", type=Path)
+    selection.add_argument("--static-only", action="store_true",
+                           help="run local checks without builds, retaining every required lane")
+    selection.add_argument("--frame-only", action="store_true",
+                           help="build and boot both EFI targets, retaining every required lane")
+    selection.add_argument("--agt01-only", action="store_true",
+                           help="run the AGT.01 Nerve lane only, retaining every required lane")
+    args = parser.parse_args()
+    remote, paths = remote_cargo(args)
+    if args.verify:
+        report = decode(args.verify.read_text())
+        run = str(uuid.UUID(args.verify.stem))
+        lab02_target = report["manifest"]["lab02_target"]
+    else:
+        run = str(uuid.uuid4())
+        arch = platform.machine().replace("arm64", "aarch64")
+        lab02_target = arch + ("-apple-darwin" if sys.platform == "darwin" else "-unknown-linux-gnu")
+    manifest = build_manifest(args.base, args.tree, args.mode, run, lab02_target, remote)
     print(f"tree={args.tree} mode={args.mode} run={run}", flush=True)
     if not args.verify:
         report = execute(manifest, paths, static_only=args.static_only,
