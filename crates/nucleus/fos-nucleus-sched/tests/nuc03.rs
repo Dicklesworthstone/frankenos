@@ -49,7 +49,12 @@ fn two_thread_timer_driven_preemption_and_tickless_deadlines() {
     check_capacity_clock();
     check_yield_commit(false);
     check_timer_retries();
+    check_reclaimed_timer_destinations();
     check_timer_ports();
+    check_periodic_ports();
+    check_cutoff_retry();
+    check_periodic_rearm_refusals();
+    check_periodic_owner_expiry();
     let mut budget = AllocBudget::unlimited();
     let hook = NoopYield;
     let mut sched = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 16, &mut budget).unwrap();
@@ -2451,6 +2456,337 @@ fn check_timer_ports() {
     panic!("first arm never completed");
 }
 
+fn periodic(first_deadline_ns: u64, period_ns: u64) -> fos_nucleus_sched::timer::PeriodicTimer {
+    fos_nucleus_sched::timer::PeriodicTimer {
+        first_deadline_ns,
+        period_ns: period_ns.try_into().unwrap(),
+        slack_ns: 0,
+    }
+}
+
+fn check_periodic_ports() {
+    use fos_nucleus_sched::port::{PortPacket, Signals, TriggerMode};
+    use fos_nucleus_sched::timer::TimerError;
+
+    let mut b = AllocBudget::unlimited();
+    let mut regions = timer_regions(&mut b);
+    let mut s = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 8, &mut b).unwrap();
+    let mut timer = periodic(3, 5);
+    timer.slack_ns = 4;
+    assert_eq!(
+        s.arm_periodic_timer(0, 1, 9, timer, &mut b),
+        Err(SchedError::WrongState)
+    );
+    s.bind_regions(&mut regions).unwrap();
+    let original = s.arm_periodic_timer(0, 1, 9, timer, &mut b).unwrap();
+    s.arm_timer(0, 1, 9, 7, 0, &mut b).unwrap();
+    assert_eq!(s.compute_next_deadline(0), Ok(Some(7)));
+    s.on_timer_tick(0, 7, &mut b, &NoopYield).unwrap();
+    assert_eq!(s.compute_next_deadline(0), Ok(Some(8)));
+    // The first packet is unread. Edges at 8, 13 and 18 move it after the
+    // one-shot, even though the two keys are identical.
+    for now in [20, 20] {
+        s.on_timer_tick(0, now, &mut b, &NoopYield).unwrap();
+        assert_eq!(s.compute_next_deadline(0), Ok(Some(23)));
+    }
+    s.cancel_timer(original).unwrap();
+    let replacement = s
+        .arm_periodic_timer(0, 1, 9, periodic(21, 3), &mut b)
+        .unwrap();
+    let stale = Err(SchedError::Timer(TimerError::StaleHandle));
+    assert_eq!(s.cancel_timer(original), stale);
+    s.on_timer_tick(0, 25, &mut b, &NoopYield).unwrap();
+    for (seq, edge_count, trigger) in [
+        (2, 1, TriggerMode::OneShot),
+        (5, 4, TriggerMode::EdgeTriggered),
+        (7, 2, TriggerMode::EdgeTriggered),
+    ] {
+        assert_eq!(
+            s.take_timer_packet(0, 1),
+            Ok(Some(PortPacket {
+                key: 9,
+                observed: Signals::SIGNALLED,
+                seq,
+                edge_count,
+                trigger,
+            }))
+        );
+    }
+    assert_eq!(s.take_timer_packet(0, 1), Ok(None));
+    s.on_timer_tick(0, 27, &mut b, &NoopYield).unwrap();
+    assert_eq!(s.cancel_region_timers(1), 1);
+    assert_eq!(s.cancel_timer(replacement), stale);
+    assert_eq!(s.take_timer_packet(0, 1), Ok(None));
+    assert_eq!(s.compute_next_deadline(0), Ok(None));
+
+    // A clock leap must not require one loop or allocation per missed edge.
+    let fast = s
+        .arm_periodic_timer(0, 2, 9, periodic(28, 1), &mut b)
+        .unwrap();
+    let span = u64::from(u32::MAX) + 10;
+    s.on_timer_tick(0, 27 + span, &mut b, &NoopYield).unwrap();
+    let packet = s.take_timer_packet(0, 2).unwrap().unwrap();
+    assert_eq!((packet.seq, packet.edge_count), (8 + span, span));
+    assert_eq!(s.compute_next_deadline(0), Ok(Some(28 + span)));
+    s.cancel_timer(fast).unwrap();
+
+    let huge = s
+        .arm_periodic_timer(0, 2, 9, periodic(0, 1), &mut b)
+        .unwrap();
+    assert_eq!(
+        s.on_timer_tick(0, u64::MAX - 1, &mut b, &NoopYield),
+        Err(SchedError::Timer(TimerError::SequenceExhausted))
+    );
+    assert_eq!(s.cpu(0).unwrap().now_ns, 27 + span);
+    assert_eq!(s.regions().unwrap().now(), 27 + span);
+    assert_eq!(s.take_timer_packet(0, 2), Ok(None));
+    s.cancel_timer(huge).unwrap();
+    let end = s
+        .arm_periodic_timer(0, 2, 9, periodic(u64::MAX - 1, 5), &mut b)
+        .unwrap();
+    s.on_timer_tick(0, u64::MAX - 1, &mut b, &NoopYield)
+        .unwrap();
+    assert_eq!(s.take_timer_packet(0, 2).unwrap().unwrap().seq, 9 + span);
+    assert_eq!(s.cancel_timer(end), stale);
+    assert_eq!(s.compute_next_deadline(0), Ok(None));
+}
+
+// Refuse each funding point before a sample that both retires a child
+// and promotes, fires and renews a sibling. No ticket or edge may be lost.
+fn check_cutoff_retry() {
+    use fos_nucleus_sched::timer::{TimerError, WHEEL_TICK_NS};
+
+    let at = 8 * WHEEL_TICK_NS;
+    let period = (1_u64 << 32) * WHEEL_TICK_NS;
+    for finalizer in [false, true] {
+        let mut completed = false;
+        for cut in 1..=16 {
+            let mut b = AllocBudget::unlimited();
+            let mut regions = RegionRuntime::new_cost(4, 4096, &mut b).unwrap();
+            let mut s = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 8, &mut b).unwrap();
+            s.bind_regions(&mut regions).unwrap();
+            let grant = Budget {
+                deadline: at,
+                ..Budget::cost(1)
+            };
+            s.region_step(RegionOp::CarveBudget(0, grant), &mut b)
+                .unwrap();
+            s.region_step(RegionOp::Carve(0, 1), &mut b).unwrap();
+            let child = s.arm_timer(0, 1, 7, at, 0, &mut b).unwrap();
+            let sibling = s
+                .arm_periodic_timer(0, 2, 7, periodic(at, period), &mut b)
+                .unwrap();
+            if finalizer {
+                s.admit_finalizer(
+                    0,
+                    FinalizerWork {
+                        region: 0,
+                        group: 0,
+                        inherited_priority: 1,
+                        protected_ticket_id: 42,
+                        work_ns: at,
+                        deadline_ns: u64::MAX,
+                        debited: false,
+                    },
+                    &mut b,
+                    &NoopYield,
+                )
+                .unwrap();
+            }
+            let sample = |s: &mut Scheduler, b: &mut AllocBudget| {
+                if finalizer {
+                    s.dispatch_cpu(0, b, &NoopYield)
+                } else {
+                    s.on_timer_tick(0, at, b, &NoopYield)
+                        .map(|tick| tick.action)
+                }
+            };
+            let action = match sample(&mut s, &mut AllocBudget::fail_on(cut)) {
+                Ok(action) => {
+                    assert!(cut > 1);
+                    completed = true;
+                    action
+                }
+                Err(err) => {
+                    assert_eq!(err, SchedError::OutOfMemory);
+                    assert_eq!(s.cpu(0).unwrap().now_ns, 0);
+                    assert_eq!(s.regions().unwrap().now(), 0);
+                    assert_eq!(s.compute_next_deadline(0), Ok(Some(at)));
+                    assert_eq!(s.take_timer_packet(0, 1), Ok(None));
+                    assert_eq!(s.take_timer_packet(0, 2), Ok(None));
+                    assert_eq!(s.cpu(0).unwrap().finalizers.len(), usize::from(finalizer));
+                    assert!(s.debited_tickets().is_empty());
+                    sample(&mut s, &mut b).unwrap()
+                }
+            };
+            if finalizer {
+                assert!(matches!(
+                    action,
+                    DispatchAction::RunFinalizer { ticket_id: 42, .. }
+                ));
+                assert_eq!(s.debited_tickets(), &[42]);
+            } else {
+                assert!(matches!(action, DispatchAction::Idle { .. }));
+            }
+            assert_eq!(s.regions().unwrap().now(), at);
+            assert_eq!(
+                s.cancel_timer(child),
+                Err(SchedError::Timer(TimerError::StaleHandle))
+            );
+            assert_eq!(s.cancel_region_timers(1), 0);
+            let packet = s.take_timer_packet(0, 2).unwrap().unwrap();
+            assert_eq!((packet.key, packet.seq, packet.edge_count), (7, 1, 1));
+            assert_eq!(s.take_timer_packet(0, 2), Ok(None));
+            assert_eq!(s.compute_next_deadline(0), Ok(Some(at + period)));
+            s.cancel_timer(sibling).unwrap();
+            assert_eq!(s.compute_next_deadline(0), Ok(None));
+            if completed {
+                break;
+            }
+        }
+        assert!(completed, "never funded sample, finalizer={finalizer}");
+    }
+
+    // Excess edges must refuse for an open owner and be discarded at
+    // its grant cutoff. The first refusal cannot close the
+    // child early or spend sequence numbers on its behalf.
+    let mut b = AllocBudget::unlimited();
+    let mut regions = RegionRuntime::new_cost(2, 4096, &mut b).unwrap();
+    let mut s = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 8, &mut b).unwrap();
+    s.bind_regions(&mut regions).unwrap();
+    let grant = Budget {
+        deadline: 2,
+        ..Budget::cost(1)
+    };
+    s.region_step(RegionOp::CarveBudget(0, grant), &mut b)
+        .unwrap();
+    s.arm_timer(0, 1, 7, 2, 0, &mut b).unwrap();
+    s.arm_periodic_timer(0, 0, 7, periodic(0, 1), &mut b)
+        .unwrap();
+    assert_eq!(
+        s.on_timer_tick(0, u64::MAX - 1, &mut b, &NoopYield),
+        Err(SchedError::Timer(TimerError::SequenceExhausted))
+    );
+    assert_eq!(s.regions().unwrap().now(), 0);
+    assert_eq!(s.take_timer_packet(0, 1), Ok(None));
+    s.on_timer_tick(0, 1, &mut b, &NoopYield).unwrap();
+    let packet = s.take_timer_packet(0, 0).unwrap().unwrap();
+    assert_eq!((packet.seq, packet.edge_count), (2, 2));
+    let mut fixed = AllocBudget::fail_on(1);
+    s.on_timer_tick(0, u64::MAX, &mut fixed, &NoopYield)
+        .unwrap();
+    assert_eq!(fixed.allocations, 0);
+    for id in [0, 1] {
+        assert_eq!(s.cancel_region_timers(id), 0);
+        assert_eq!(
+            s.take_timer_packet(0, id),
+            Err(SchedError::Region(RegionError::Closing))
+        );
+    }
+    assert_eq!(s.compute_next_deadline(0), Ok(None));
+}
+
+fn check_periodic_rearm_refusals() {
+    use fos_nucleus_sched::timer::WHEEL_TICK_NS;
+
+    let mut b = AllocBudget::unlimited();
+    let short = 9 * WHEEL_TICK_NS;
+    let long = (1u64 << 32) * WHEEL_TICK_NS;
+    for fail_at in 1..=16 {
+        let mut regions = timer_regions(&mut b);
+        let mut s = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 8, &mut b).unwrap();
+        s.bind_regions(&mut regions).unwrap();
+        // Force multiple renewals into each of a single bucket and overflow.
+        for key in 0..16 {
+            let interval = if key % 2 == 0 { short } else { long };
+            s.arm_periodic_timer(0, 1, key, periodic(5, interval), &mut b)
+                .unwrap();
+        }
+        let attempt = s.on_timer_tick(0, 5, &mut AllocBudget::fail_on(fail_at), &NoopYield);
+        let refused = attempt == Err(SchedError::OutOfMemory);
+        if refused {
+            assert_eq!(s.cpu(0).unwrap().now_ns, 0);
+            assert_eq!(s.regions().unwrap().now(), 0);
+            assert_eq!(s.take_timer_packet(0, 1), Ok(None));
+            assert_eq!(s.compute_next_deadline(0), Ok(Some(5)));
+            s.on_timer_tick(0, 5, &mut b, &NoopYield).unwrap();
+        } else {
+            attempt.unwrap();
+        }
+        for key in 0..16 {
+            let packet = s.take_timer_packet(0, 1).unwrap().unwrap();
+            assert_eq!(
+                (packet.key, packet.seq, packet.edge_count),
+                (key, key + 1, 1)
+            );
+        }
+        assert_eq!(s.take_timer_packet(0, 1), Ok(None));
+        assert_eq!(s.compute_next_deadline(0), Ok(Some(5 + short)));
+        s.on_timer_tick(0, 5 + short, &mut b, &NoopYield).unwrap();
+        for key in (0..16).step_by(2) {
+            assert_eq!(s.take_timer_packet(0, 1).unwrap().unwrap().key, key);
+        }
+        assert_eq!(s.take_timer_packet(0, 1), Ok(None));
+        assert_eq!(s.cancel_region_timers(1), 16);
+        if !refused {
+            assert!(fail_at > 1, "no fallible rearm exercised");
+            return;
+        }
+    }
+    panic!("no fully funded periodic rearm");
+}
+
+fn check_periodic_owner_expiry() {
+    use fos_nucleus_sched::timer::TimerError;
+
+    let mut b = AllocBudget::unlimited();
+    let mut regions = timer_regions(&mut b);
+    let topology = [CpuTopology::uniform(0, 0, 0), CpuTopology::uniform(1, 0, 0)];
+    let mut s = Scheduler::try_new(&topology, 8, &mut b).unwrap();
+    s.bind_regions(&mut regions).unwrap();
+    let grant = Budget {
+        deadline: 15,
+        ..Budget::cost(1)
+    };
+    assert_eq!(
+        s.region_step(RegionOp::CarveBudget(1, grant), &mut b),
+        Ok(RegionReply::Child(3))
+    );
+    assert_eq!(
+        s.region_step(RegionOp::Carve(3, 1), &mut b),
+        Ok(RegionReply::Child(4))
+    );
+    let timer = periodic(5, 5);
+    let local = s.arm_periodic_timer(0, 3, 7, timer, &mut b).unwrap();
+    let remote = s.arm_periodic_timer(1, 4, 7, timer, &mut b).unwrap();
+    let sibling = s.arm_periodic_timer(0, 2, 7, timer, &mut b).unwrap();
+    for cpu in 0..=1 {
+        s.on_timer_tick(cpu, 10, &mut b, &NoopYield).unwrap();
+        assert_eq!(s.compute_next_deadline(cpu), Ok(Some(15)));
+    }
+    // Both closing owners have two pending edges and one due exactly
+    // at the cutoff. Neither their packets nor the next renewal may survive.
+    s.on_timer_tick(0, 15, &mut b, &NoopYield).unwrap();
+    for (cpu, owner, handle) in [(0, 3, local), (1, 4, remote)] {
+        assert_eq!(
+            s.cancel_timer(handle),
+            Err(SchedError::Timer(TimerError::StaleHandle))
+        );
+        assert_eq!(s.cancel_region_timers(owner), 0);
+        assert_eq!(
+            s.arm_periodic_timer(cpu, owner, 7, timer, &mut b),
+            Err(SchedError::Region(RegionError::Closing))
+        );
+    }
+    assert_eq!(s.compute_next_deadline(1), Ok(None));
+    let packet = s.take_timer_packet(0, 2).unwrap().unwrap();
+    assert_eq!((packet.key, packet.edge_count, packet.seq), (7, 3, 5));
+    assert_eq!(s.compute_next_deadline(0), Ok(Some(20)));
+    s.cancel_timer(sibling).unwrap();
+    assert_eq!(s.compute_next_deadline(0), Ok(None));
+    s.regions().unwrap().verify_invariants().unwrap();
+}
+
 fn check_region_cutoffs(sched: &mut Scheduler, budget: &mut AllocBudget) {
     let grant = Budget {
         deadline: 17,
@@ -2507,6 +2843,75 @@ fn check_region_cutoffs(sched: &mut Scheduler, budget: &mut AllocBudget) {
         Err(SchedError::Region(RegionError::ForcedFinalizationRequired))
     );
     sched.regions().unwrap().verify_invariants().unwrap();
+}
+
+fn check_reclaimed_timer_destinations() {
+    use fos_nucleus_collections::FallibleVec;
+    use fos_nucleus_sched::timer::{CpuTimerWheel, WHEEL_TICK_NS};
+
+    // Promotion into a full near heap must recover space before requesting
+    // new funding. Keep one genuine deadline behind cancelled earlier ones.
+    let mut b = AllocBudget::unlimited();
+    let mut wheel = CpuTimerWheel::try_new(0, &mut b).unwrap();
+    let mut out = FallibleVec::try_with_capacity(2, &mut b).unwrap();
+    let survivor = wheel.arm(1, 1, 4, 0, &mut b).unwrap();
+    for _ in 0..3 {
+        let old = wheel.arm(1, 2, 1, 0, &mut b).unwrap();
+        wheel.cancel(old).unwrap();
+    }
+    let at = 8 * WHEEL_TICK_NS;
+    let promoted = wheel.arm(1, 3, at, 0, &mut b).unwrap();
+    let mut fixed = AllocBudget::fail_on(1);
+    assert_eq!(wheel.advance_to(at, &mut out, &mut fixed), Ok(2));
+    assert_eq!(fixed.allocations, 0);
+    let handles: Vec<_> = out.as_slice().iter().map(|entry| entry.handle).collect();
+    assert_eq!(handles, [survivor, promoted]);
+    wheel.verify_invariants().unwrap();
+
+    // Removing the cancelled root swaps the largest key to the front.
+    // Rebuild both heap types before the next peek, even with tied deadlines.
+    let period = (1_u64 << 32) * WHEEL_TICK_NS;
+    for base in [0, period] {
+        let mut wheel = CpuTimerWheel::try_new(0, &mut b).unwrap();
+        let root = wheel.arm(1, 0, base, 0, &mut b).unwrap();
+        for key in 1..8 {
+            wheel.arm(1, key, base + key / 2, 0, &mut b).unwrap();
+        }
+        wheel.cancel(root).unwrap();
+        wheel.arm(1, 8, base + 4, 0, &mut fixed).unwrap();
+        wheel.verify_invariants().unwrap();
+        out.clear();
+        assert_eq!(wheel.advance_to(base + 4, &mut out, &mut b), Ok(8));
+        assert!(out.as_slice().iter().map(|e| e.key).eq(1..=8));
+    }
+
+    // The earliest overflow entry is live. Promotion cannot pop the stale
+    // entries behind it. A periodic renewal can still use their space.
+    let mut regions = timer_regions(&mut b);
+    let mut s = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 8, &mut b).unwrap();
+    s.bind_regions(&mut regions).unwrap();
+    let first = s.arm_timer(0, 1, 1, period, 0, &mut b).unwrap();
+    let warm = s
+        .arm_periodic_timer(0, 1, 2, periodic(1, period), &mut b)
+        .unwrap();
+    s.on_timer_tick(0, 1, &mut b, &NoopYield).unwrap();
+    assert_eq!(s.take_timer_packet(0, 1).unwrap().unwrap().key, 2);
+    s.cancel_timer(warm).unwrap();
+    for key in 3..=4 {
+        let old = s.arm_timer(0, 1, key, period + key, 0, &mut b).unwrap();
+        s.cancel_timer(old).unwrap();
+    }
+    let next = s
+        .arm_periodic_timer(0, 1, 5, periodic(2, period), &mut b)
+        .unwrap();
+    s.on_timer_tick(0, 2, &mut fixed, &NoopYield).unwrap();
+    assert_eq!(fixed.allocations, 0);
+    assert_eq!(s.take_timer_packet(0, 1).unwrap().unwrap().key, 5);
+    assert_eq!(s.compute_next_deadline(0), Ok(Some(period)));
+    s.cancel_timer(first).unwrap();
+    assert_eq!(s.compute_next_deadline(0), Ok(Some(period + 2)));
+    s.cancel_timer(next).unwrap();
+    assert_eq!(s.compute_next_deadline(0), Ok(None));
 }
 
 fn check_timer_retries() {

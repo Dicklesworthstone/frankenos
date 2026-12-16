@@ -552,15 +552,21 @@ fn user_grant_and_retirement_must_succeed_before_ready() {
     // Sweep admissions through the final event allocation. A thread_exit
     // observation alone must never turn failed retirement into readiness.
     let mut late_failure = false;
+    let mut timer_admission_failed = false;
     for nth in 1..=128 {
         let (result, visits, entries, marker) = boot(4, Some(nth), true);
         if result.is_ok() {
             assert_eq!((visits, entries), ([2, 2], 9));
             assert!(marker.ends_with(" exited=1 retired=1"));
             assert!(late_failure);
+            assert!(timer_admission_failed, "no fallible boot timer admission");
             return;
         }
         assert!(marker.is_empty(), "allocation {nth}");
+        if result == Err("reason=nucleus_timer") {
+            assert_eq!((visits, entries), ([0, 0], 0), "allocation {nth}");
+            timer_admission_failed = true;
+        }
         late_failure |= entries == 9 && result == Err("reason=nucleus_retire");
     }
     panic!("never reached a fully funded boot");
@@ -719,8 +725,12 @@ fn exercise_boot_heap(base: usize) {
 fn nucleus_boot_requires_live_resumes_and_balanced_accounting() {
     use fos_boot::nucleus::{PageRuns, run};
     check_idle_timer_wakeups();
+    check_timer_storage_reuse();
+    check_boot_timer_coalescing();
+    check_periodic_wakes_across_wheel_wrap();
     check_finalizer_order();
     check_region_timer_retirement();
+    check_cutoff_funding();
     check_remote_wake_transfer();
     let pages = PageRuns::new();
     assert_eq!(pages.take(0, 1), None);
@@ -790,7 +800,217 @@ fn nucleus_boot_requires_live_resumes_and_balanced_accounting() {
     user_grant_and_retirement_must_succeed_before_ready();
 }
 
+// Leave two live timers in a warmed destination while repeatedly replacing
+// the third. No clock advance or idle sweep can help recover its storage.
+fn check_timer_storage_reuse() {
+    use fos_frame_sync::{AllocBudget, NoopYield};
+    use fos_nucleus_region::RegionRuntime;
+    use fos_nucleus_sched::timer::{TimerError, WHEEL_TICK_NS};
+    use fos_nucleus_sched::{CpuTopology, SchedError, Scheduler};
+
+    for ticks in [1_u64, 255, 256, 1 << 16, 1 << 24, 1 << 32] {
+        let trace = fos_lab::cpu::run(1, &[0; 2], |cpu| {
+            let mut b = AllocBudget::unlimited();
+            let mut regions = RegionRuntime::new_cost(1, 4096, &mut b).unwrap();
+            let mut s = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 8, &mut b).unwrap();
+            s.bind_regions(&mut regions).unwrap();
+            let at = ticks * WHEEL_TICK_NS;
+            s.arm_timer(0, 0, 1, at + 2, 0, &mut b).unwrap();
+            let mut handle = s.arm_timer(0, 0, 2, at, 0, &mut b).unwrap();
+            s.arm_timer(0, 0, 3, at + 1, 0, &mut b).unwrap();
+            let mut fixed = AllocBudget::fail_on(1);
+            for generation in 1..=64 {
+                let old = handle;
+                s.cancel_timer(old).unwrap();
+                assert_eq!(s.compute_next_deadline(0), Ok(Some(at + 1)));
+                handle = s
+                    .arm_timer(0, 0, 2, at, 0, &mut fixed)
+                    .unwrap_or_else(|e| panic!("ticks={ticks} generation={generation} {e:?}"));
+                assert_eq!(
+                    s.cancel_timer(old),
+                    Err(SchedError::Timer(TimerError::StaleHandle))
+                );
+                assert_eq!(s.compute_next_deadline(0), Ok(Some(at)));
+                assert_eq!(s.take_timer_packet(0, 0), Ok(None));
+            }
+            assert_eq!(fixed.allocations, 0);
+            cpu.sleep_until(at + 2)?;
+            s.on_timer_tick(0, cpu.tick(), &mut b, &NoopYield).unwrap();
+            for (seq, key) in [(1, 2), (2, 3), (3, 1)] {
+                let p = s.take_timer_packet(0, 0).unwrap().unwrap();
+                assert_eq!((p.seq, p.key, p.edge_count), (seq, key, 1), "ticks={ticks}");
+            }
+            assert_eq!(s.take_timer_packet(0, 0), Ok(None));
+            assert_eq!(s.compute_next_deadline(0), Ok(None));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(trace.len(), 2);
+    }
+}
+
+// The boot CPU has exactly four interrupts. Without the half-slice slack
+// it would need eight. Drive both paths from the computed idle wakeups.
+fn check_boot_timer_coalescing() {
+    use fos_frame_sync::{AllocBudget, NoopYield};
+    use fos_nucleus_region::RegionRuntime;
+    use fos_nucleus_sched::timer::PeriodicTimer;
+    use fos_nucleus_sched::{CpuTopology, DEFAULT_TIMESLICE_NS, Scheduler};
+
+    let half = DEFAULT_TIMESLICE_NS / 2;
+    for slack in [half, 0] {
+        let wakes = if slack == 0 { 8 } else { 4 };
+        let trace = fos_lab::cpu::run(1, &[0; 9][..=wakes], |cpu| {
+            let mut b = AllocBudget::unlimited();
+            let mut regions = RegionRuntime::new_cost(1, 4096, &mut b).unwrap();
+            let mut s = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 8, &mut b).unwrap();
+            s.bind_regions(&mut regions).unwrap();
+            for turn in 1..=4 {
+                let at = turn * DEFAULT_TIMESLICE_NS;
+                s.arm_timer(0, 0, at, at, 0, &mut b).unwrap();
+            }
+            let timer = PeriodicTimer {
+                first_deadline_ns: half,
+                period_ns: half.try_into().unwrap(),
+                slack_ns: slack,
+            };
+            let handle = s.arm_periodic_timer(0, 0, 0, timer, &mut b).unwrap();
+            let mut sequence = 0;
+            let edges = if slack == 0 { 1 } else { 2 };
+            for wake in 1..=wakes {
+                let at = wake as u64 * edges * half;
+                assert_eq!(s.compute_next_deadline(0), Ok(Some(at)));
+                cpu.sleep_until(at)?;
+                s.on_timer_tick(0, cpu.tick(), &mut b, &NoopYield).unwrap();
+                // The four one-shots occupy slots 0..4. With zero slack
+                // the periodic edge ties a one-shot and loses on slot.
+                // With slack its first outstanding edge precedes the tie.
+                let first = at - (edges - 1) * half;
+                let mut expected = vec![(first, 4, 0, edges)];
+                if at.is_multiple_of(DEFAULT_TIMESLICE_NS) {
+                    let slot = at / DEFAULT_TIMESLICE_NS - 1;
+                    expected.push((at, slot, at, 1));
+                }
+                expected.sort_unstable();
+                for (_, _, key, count) in expected {
+                    let p = s.take_timer_packet(0, 0).unwrap().unwrap();
+                    sequence += count;
+                    assert_eq!(
+                        (p.key, p.edge_count, p.seq),
+                        (key, count, sequence),
+                        "slack={slack} wake={wake}"
+                    );
+                }
+                assert_eq!(s.take_timer_packet(0, 0), Ok(None));
+            }
+            assert_eq!(sequence, 12);
+            assert_eq!(s.compute_next_deadline(0), Ok(Some(9 * half)));
+            s.cancel_timer(handle).unwrap();
+            assert_eq!(s.compute_next_deadline(0), Ok(None));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(trace.len(), wakes + 1);
+    }
+}
+
 // NUC.10: let the scheduler choose when the virtual CPU will run again.
+fn check_periodic_wakes_across_wheel_wrap() {
+    use fos_frame_sync::{AllocBudget, NoopYield};
+    use fos_nucleus_region::RegionRuntime;
+    use fos_nucleus_sched::port::{PortPacket, Signals, TriggerMode};
+    use fos_nucleus_sched::timer::{PeriodicTimer, WHEEL_TICK_NS};
+    use fos_nucleus_sched::{CpuTopology, Scheduler};
+
+    // Delay the first sample through several expiries. One path deliberately
+    // consumes an edge packet behind the observer's back.
+    for seed in 0..8_u64 {
+        for lose_packet in [false, true] {
+            let samples = [254, 269 + seed, 280, 305];
+            let trace = fos_lab::cpu::run(1, &[0; 5], |cpu| {
+                let mut budget = AllocBudget::unlimited();
+                let mut regions = RegionRuntime::new_cost(1, 4096, &mut budget).unwrap();
+                let mut sched =
+                    Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 8, &mut budget).unwrap();
+                sched.bind_regions(&mut regions).unwrap();
+                let mut handles = Vec::new();
+                let mut model = Vec::new();
+                for (slot, (first, period)) in [(255, 5 + seed), (256, 7), (255, 9)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let key = 10 + slot as u64;
+                    let timer = PeriodicTimer {
+                        first_deadline_ns: first * WHEEL_TICK_NS,
+                        period_ns: (period * WHEEL_TICK_NS).try_into().unwrap(),
+                        slack_ns: 0,
+                    };
+                    handles.push(
+                        sched
+                            .arm_periodic_timer(0, 0, key, timer, &mut budget)
+                            .unwrap(),
+                    );
+                    // Explicitly enumerate individual edges beyond the last
+                    // sample so the model can also predict the next wake.
+                    for at in (first..=320).step_by(period as usize) {
+                        model.push((at, slot, key));
+                    }
+                }
+                model.sort_unstable();
+                let mut seq = 0;
+                for (step, tick) in samples.into_iter().enumerate() {
+                    cpu.sleep_until(tick * WHEEL_TICK_NS)?;
+                    let now = cpu.tick();
+                    sched
+                        .on_timer_tick(0, now, &mut budget, &NoopYield)
+                        .unwrap();
+                    let mut expected = Vec::new();
+                    while let Some(&(_, slot, key)) = model.first().filter(|e| e.0 <= tick) {
+                        let before = model.len();
+                        model.retain(|&(at, id, _)| id != slot || at > tick);
+                        let edge_count = (before - model.len()) as u64;
+                        seq += edge_count;
+                        expected.push(PortPacket {
+                            key,
+                            seq,
+                            trigger: TriggerMode::EdgeTriggered,
+                            edge_count,
+                            observed: Signals::SIGNALLED,
+                        });
+                    }
+                    if step == 1 && lose_packet {
+                        sched.take_timer_packet(0, 0).unwrap().unwrap();
+                    }
+                    let mut observed = Vec::new();
+                    while let Some(packet) = sched.take_timer_packet(0, 0).unwrap() {
+                        observed.push(packet);
+                    }
+                    if step == 1 && lose_packet {
+                        assert_eq!(observed, expected[1..], "seed={seed} step={step}");
+                        assert_ne!(observed, expected);
+                    } else {
+                        assert_eq!(observed, expected, "seed={seed} step={step}");
+                    }
+                    if step == 2 {
+                        sched.cancel_timer(handles[1]).unwrap();
+                        model.retain(|&(_, slot, _)| slot != 1);
+                    }
+                    assert_eq!(
+                        sched.compute_next_deadline(0),
+                        Ok(Some(model[0].0 * WHEEL_TICK_NS)),
+                        "seed={seed} step={step}"
+                    );
+                }
+                assert_eq!(sched.cancel_region_timers(0), 2);
+                assert_eq!(sched.compute_next_deadline(0), Ok(None));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(trace.len(), 5);
+        }
+    }
+}
+
 // The model derives the expected order directly from the inputs. A missing
 // wakeup must fail here, never silently end the lab schedule early.
 fn check_idle_timer_wakeups() {
@@ -1134,6 +1354,70 @@ fn check_remote_wake_transfer() {
         assert_eq!(s.thread(7).unwrap().total_runtime_ns, 1001);
         assert_eq!(s.cpu(1).unwrap().total_dispatched_ns, 667);
         SchedulerOracle::verify(&s).unwrap();
+    }
+}
+
+// At the same sample the child loses its grant and the parent is owed a
+// packet. Try each placement with no spare allocations, then a late sample
+// whose cancelled generation alone would exhaust the port sequence.
+fn check_cutoff_funding() {
+    use fos_frame_sync::{AllocBudget, NoopYield};
+    use fos_nucleus_region::{Budget, CancelKind, RegionOp, RegionReply, RegionRuntime};
+    use fos_nucleus_sched::timer::{PeriodicTimer, WHEEL_TICK_NS};
+    use fos_nucleus_sched::{CpuTopology, Scheduler};
+
+    for at in [
+        3,
+        8 * WHEEL_TICK_NS,
+        (1 << 32) * WHEEL_TICK_NS,
+        u64::MAX - 1,
+    ] {
+        let trace = fos_lab::cpu::run(1, &[0; 3], |cpu| {
+            let mut b = AllocBudget::unlimited();
+            let mut regions = RegionRuntime::new_cost(3, 4096, &mut b).unwrap();
+            let mut s = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 8, &mut b).unwrap();
+            s.bind_regions(&mut regions).unwrap();
+            let grant = Budget {
+                deadline: at,
+                ..Budget::cost(1)
+            };
+            assert_eq!(
+                s.region_step(RegionOp::CarveBudget(0, grant), &mut b),
+                Ok(RegionReply::Child(1))
+            );
+            // Warm the delivery buffer and leave a child packet unread.
+            s.arm_timer(0, 1, 7, 1, 0, &mut b).unwrap();
+            cpu.sleep_until(1)?;
+            s.on_timer_tick(0, cpu.tick(), &mut b, &NoopYield).unwrap();
+            let timer = PeriodicTimer {
+                first_deadline_ns: if at == u64::MAX - 1 { 0 } else { at },
+                period_ns: 1.try_into().unwrap(),
+                slack_ns: 0,
+            };
+            for key in 0..8 {
+                s.arm_periodic_timer(0, 1, key, timer, &mut b).unwrap();
+            }
+            s.arm_timer(0, 0, 7, at, 0, &mut b).unwrap();
+            cpu.sleep_until(at)?;
+            let mut fixed = AllocBudget::fail_on(1);
+            let shot = s.on_timer_tick(0, cpu.tick(), &mut fixed, &NoopYield);
+            assert!(shot.is_ok(), "cutoff {at} failed: {shot:?}");
+            assert_eq!(fixed.allocations, 0);
+            let tree = s.regions().unwrap();
+            assert_eq!(tree.now(), at);
+            assert_eq!(
+                tree.core.account(1).unwrap().first_cancel,
+                Some(CancelKind::Deadline)
+            );
+            assert_eq!(s.cancel_region_timers(1), 0);
+            let packet = s.take_timer_packet(0, 0).unwrap().unwrap();
+            assert_eq!((packet.key, packet.seq, packet.edge_count), (7, 2, 1));
+            assert_eq!(s.take_timer_packet(0, 0), Ok(None));
+            assert_eq!(s.compute_next_deadline(0), Ok(None));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(trace.len(), 3);
     }
 }
 

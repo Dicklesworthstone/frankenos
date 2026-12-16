@@ -40,12 +40,14 @@ use fos_nucleus_region::virtio_ring_io::{
     self, MAX_FRAME, NetFrames, ProbeError, ProbeFrames, VirtioBlkBackend,
 };
 use fos_nucleus_region::{
-    Budget, CancelKind, ROOT_REGION, RegionClosedEvent, RegionError, RegionOp, RegionOutcome,
-    RegionReply, RegionRuntime,
+    Budget, CancelKind, ProcessAccess, ROOT_REGION, RegionClosedEvent, RegionError, RegionOp,
+    RegionOutcome, RegionReply, RegionRuntime,
 };
+use fos_nucleus_sched::port::{PortPacket, Signals, TriggerMode};
+use fos_nucleus_sched::timer::PeriodicTimer;
 use fos_nucleus_sched::{
     BudgetMode, CpuTopology, DEFAULT_TIMESLICE_NS, DispatchAction, ExhaustionPolicy, LaneKind,
-    Scheduler, ThreadSpec, ThreadState,
+    SchedError, Scheduler, ThreadSpec, ThreadState,
 };
 
 const PAGE: usize = fos_frame_mm::PAGE as usize;
@@ -1341,28 +1343,29 @@ struct UserHandles {
 
 /// The workers have exited. Move their entry, keeping the object at home.
 fn grant_mailbox(
-    root: &mut RegionRuntime,
+    mut access: ProcessAccess<'_>,
     source: HandleValue,
     expected: u64,
     budget: &mut AllocBudget,
 ) -> Result<UserHandles, RegionError> {
-    let (child, table) = root.carve_process(
+    let (child, table) = access.carve_process(
         ROOT_REGION,
         USER_GRANT,
         USER_ENTRIES as usize,
         u64::from(u32::MAX),
         budget,
     )?;
+    let root = access.inspect();
     let process = root.core.account(child)?.process_id;
     if process == root.core.account(ROOT_REGION)?.process_id
         || root.objects.table(table)?.process_id != process
     {
         return Err(RegionError::Denied);
     }
-    let handle = root.objects.transfer(
-        &mut root.core,
+    let src_table = root.table_id;
+    let handle = access.transfer(
         TransferSpec {
-            src_table: root.table_id,
+            src_table,
             handle: source,
             dst_table: table,
             dst_region: child,
@@ -1370,6 +1373,10 @@ fn grant_mailbox(
         },
         budget,
     )?;
+    if access.write_value(table, handle, 0) != Err(ObjectError::RightsDenied) {
+        return Err(RegionError::Denied);
+    }
+    let root = access.inspect();
     let (entry, object) = root
         .objects
         .authorize(&root.core, table, handle, None, Rights::READ)?;
@@ -1380,8 +1387,6 @@ fn grant_mailbox(
         || entry.owner != child
         || entry.rights != MAILBOX_RIGHTS
         || object.home != ROOT_REGION
-        || root.step(RegionOp::Read(source), budget) != Err(RegionError::Stale)
-        || root.objects.write_value(&root.core, table, handle, 0) != Err(ObjectError::RightsDenied)
         || root.objects.read_value(&root.core, table, handle) != Ok(expected)
         || root.verify_invariants().is_err()
     {
@@ -1396,7 +1401,7 @@ fn grant_mailbox(
 
 /// Check the returned value independently, without issuing another call.
 fn verify_copy(
-    root: &mut RegionRuntime,
+    mut access: ProcessAccess<'_>,
     user: &UserHandles,
     expected: u64,
     returned: u64,
@@ -1408,6 +1413,10 @@ fn verify_copy(
         issued,
     } = *user;
     let copy = decode_handle(returned).map_err(|_| RegionError::Denied)?;
+    if access.write_value(table, copy, 0) != Err(ObjectError::RightsDenied) {
+        return Err(RegionError::Denied);
+    }
+    let root = access.inspect();
     let (original, _) = root
         .objects
         .authorize(&root.core, table, issued, None, MAILBOX_RIGHTS)?;
@@ -1436,7 +1445,6 @@ fn verify_copy(
         || entry.rights != rights
         || root.census().live_handles != 2
         || root.core.account(child)?.memory_local != USER_ENTRIES
-        || root.objects.write_value(&root.core, table, copy, 0) != Err(ObjectError::RightsDenied)
         || root.objects.read_value(&root.core, table, copy) != read_result
         || root.objects.read_value(&root.core, table, issued) != Ok(expected)
         || root.verify_invariants().is_err()
@@ -1449,10 +1457,11 @@ fn verify_copy(
 /// After thread_exit and an idle dispatch, the supervisor closes the scope.
 /// The explicit cancellation belongs to the scope, not the thread's exit code.
 fn retire_user(
-    root: &mut RegionRuntime,
+    sched: &mut Scheduler<'_>,
     child: RegionId,
     budget: &mut AllocBudget,
-) -> Result<(), RegionError> {
+) -> Result<(), SchedError> {
+    let root = sched.regions()?;
     let account = root.core.account(child)?;
     if account.cpu_spent != USER_CALLS
         || account.cpu_free != USER_ENTRIES
@@ -1460,7 +1469,7 @@ fn retire_user(
         || account.memory_local != 0
         || root.census().live_handles != 0
     {
-        return Err(RegionError::Busy);
+        return Err(RegionError::Busy.into());
     }
     for op in [
         RegionOp::Cancel(child),
@@ -1468,9 +1477,19 @@ fn retire_user(
         RegionOp::Finalize(child),
         RegionOp::Close(child),
     ] {
-        if root.step(op, budget)? != RegionReply::Done {
-            return Err(RegionError::WrongPhase);
+        if sched.region_step(op, budget)? != RegionReply::Done {
+            return Err(RegionError::WrongPhase.into());
         }
+    }
+    // Check the live ports before dropping the scheduler. Cancellation
+    // must already have retired both armed generations and unread packets.
+    if sched.cancel_region_timers(child) != 0
+        || sched.arm_timer(0, child, 0, 0, 0, budget)
+            != Err(SchedError::Region(RegionError::Closing))
+        || sched.compute_next_deadline(0)?.is_some()
+        || sched.take_timer_packet(0, ROOT_REGION)?.is_some()
+    {
+        return Err(SchedError::WrongState);
     }
     let outcome = RegionOutcome::Cancelled(CancelKind::User);
     let expected = RegionClosedEvent {
@@ -1483,7 +1502,7 @@ fn retire_user(
         charged_cpu_spent: USER_CALLS + 1,
         outcome,
     };
-    let closed = root.core.account(child)?;
+    let closed = sched.regions()?.core.account(child)?;
     let tombstone = closed.tombstone.ok_or(RegionError::WrongPhase)?;
     if closed.phase != RegionPhase::Closed
         || tombstone.region != child
@@ -1492,11 +1511,13 @@ fn retire_user(
         || tombstone.historical_grant != USER_GRANT
         || tombstone.final_cpu_spent != expected.charged_cpu_spent
         || tombstone.leaked_obligations != 0
-        || root.step(RegionOp::SpendCpu(child, 1), budget) != Err(RegionError::Closing)
-        || root.step(RegionOp::Close(child), budget) != Err(RegionError::WrongPhase)
-        || root.closed_events() != [expected]
+        || sched.region_step(RegionOp::SpendCpu(child, 1), budget)
+            != Err(SchedError::Region(RegionError::Closing))
+        || sched.region_step(RegionOp::Close(child), budget)
+            != Err(SchedError::Region(RegionError::WrongPhase))
+        || sched.regions()?.closed_events() != [expected]
     {
-        return Err(RegionError::WrongPhase);
+        return Err(RegionError::WrongPhase.into());
     }
     Ok(())
 }
@@ -1513,6 +1534,7 @@ pub fn run(
 ) -> Result<(), &'static str> {
     const REGION: &str = "reason=nucleus_region";
     const SCHED: &str = "reason=nucleus_schedule";
+    const TIMER: &str = "reason=nucleus_timer";
     const ACCOUNT: &str = "reason=nucleus_accounting";
     const TURNS: u64 = 4;
     const CPU: u64 = TURNS * DEFAULT_TIMESLICE_NS;
@@ -1546,6 +1568,7 @@ pub fn run(
     };
     let mut sched =
         Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 8, &mut budget).map_err(|_| SCHED)?;
+    sched.bind_regions(&mut root).map_err(|_| REGION)?;
     sched
         .add_group(1, 100, None, &mut budget)
         .map_err(|_| SCHED)?;
@@ -1575,10 +1598,38 @@ pub fn run(
             )
             .map_err(|_| SCHED)?;
     }
+    // Prove the first wake comes from the wheel even before dispatch
+    // installs a slice. Later one-shots cross the near-heap horizon.
+    for turn in 1..=TURNS {
+        let deadline = turn * DEFAULT_TIMESLICE_NS;
+        sched
+            .arm_timer(0, ROOT_REGION, deadline, deadline, 0, &mut budget)
+            .map_err(|_| TIMER)?;
+    }
+    if sched.compute_next_deadline(0) != Ok(Some(DEFAULT_TIMESLICE_NS)) {
+        return Err(TIMER);
+    }
+    // Two half-slice edges can share each existing worker interrupt. The
+    // first edge precedes the one-shot, so its batch is delivered first.
+    let half_slice = DEFAULT_TIMESLICE_NS / 2;
+    let periodic = sched
+        .arm_periodic_timer(
+            0,
+            ROOT_REGION,
+            0,
+            PeriodicTimer {
+                first_deadline_ns: half_slice,
+                period_ns: half_slice.try_into().map_err(|_| TIMER)?,
+                slack_ns: half_slice,
+            },
+            &mut budget,
+        )
+        .map_err(|_| TIMER)?;
     let mut action = sched
         .dispatch_cpu(0, &mut budget, &NoopYield)
         .map_err(|_| SCHED)?;
     let mut visits = [0u64; 2];
+    let mut turns = 0;
     let mut previous = 0;
     for turn in 1..=TURNS {
         let DispatchAction::Switch {
@@ -1593,21 +1644,25 @@ pub fn run(
         if !(1..=2).contains(&to) || deadline != turn * DEFAULT_TIMESLICE_NS {
             return Err(SCHED);
         }
+        if sched.take_timer_packet(0, ROOT_REGION) != Ok(None) {
+            return Err(TIMER);
+        }
         let index = (to - 1) as usize;
         let ordinal = resume(index)?;
         visits[index] += 1;
         if ordinal != visits[index] || to != (turn - 1) % 2 + 1 {
             return Err("reason=nucleus_resume");
         }
-        if root
-            .step(RegionOp::Read(mailbox), &mut budget)
+        if sched
+            .region_step(RegionOp::Read(mailbox), &mut budget)
             .map_err(|_| REGION)?
             != RegionReply::Value(previous)
         {
             return Err(REGION);
         }
         previous = (to << 32) | ordinal;
-        root.step(RegionOp::Write(mailbox, previous), &mut budget)
+        sched
+            .region_step(RegionOp::Write(mailbox, previous), &mut budget)
             .map_err(|_| REGION)?;
         let tick = sched
             .on_timer_tick(0, deadline, &mut budget, &NoopYield)
@@ -1615,11 +1670,42 @@ pub fn run(
         if tick.charged_ns != DEFAULT_TIMESLICE_NS {
             return Err(ACCOUNT);
         }
-        root.step(
-            RegionOp::SpendCpu(ROOT_REGION, tick.charged_ns),
-            &mut budget,
-        )
-        .map_err(|_| ACCOUNT)?;
+        let edges = PortPacket {
+            key: 0,
+            observed: Signals::SIGNALLED,
+            seq: 3 * turn - 1,
+            edge_count: 2,
+            trigger: TriggerMode::EdgeTriggered,
+        };
+        let expected = PortPacket {
+            key: deadline,
+            observed: Signals::SIGNALLED,
+            seq: 3 * turn,
+            edge_count: 1,
+            trigger: TriggerMode::OneShot,
+        };
+        if sched.regions().map_err(|_| REGION)?.now() != deadline
+            || sched.take_timer_packet(0, ROOT_REGION) != Ok(Some(edges))
+            || sched.take_timer_packet(0, ROOT_REGION) != Ok(Some(expected))
+            || sched.take_timer_packet(0, ROOT_REGION) != Ok(None)
+        {
+            return Err(TIMER);
+        }
+        if turn == TURNS {
+            // No one-shot remains to absorb the next half-slice. Check the
+            // renewal and withdraw it before retiring the worker threads.
+            if sched.compute_next_deadline(0) != Ok(Some(deadline + half_slice)) {
+                return Err(TIMER);
+            }
+            sched.cancel_timer(periodic).map_err(|_| TIMER)?;
+        }
+        turns += 1;
+        sched
+            .region_step(
+                RegionOp::SpendCpu(ROOT_REGION, tick.charged_ns),
+                &mut budget,
+            )
+            .map_err(|_| ACCOUNT)?;
         action = tick.action;
     }
     for id in 1..=2 {
@@ -1638,18 +1724,35 @@ pub fn run(
             .dispatch_cpu(0, &mut budget, &NoopYield)
             .map_err(|_| SCHED)?;
     }
-    if root.step(RegionOp::Read(mailbox), &mut budget) != Ok(RegionReply::Value(previous))
-        || root.census().live_handles != 1
+    if sched.region_step(RegionOp::Read(mailbox), &mut budget) != Ok(RegionReply::Value(previous))
+        || sched.regions().map_err(|_| REGION)?.census().live_handles != 1
     {
         return Err(REGION);
     }
-    if !matches!(action, DispatchAction::Idle { .. }) {
+    if !matches!(
+        action,
+        DispatchAction::Idle {
+            next_deadline_ns: None,
+            ..
+        }
+    ) || turns != visits[0] + visits[1]
+    {
         return Err(SCHED);
     }
     let workers = sched.threads_slice().len();
     if let Some(UserProgram { enter, .. }) = user {
-        let handles =
-            grant_mailbox(&mut root, mailbox, previous, &mut budget).map_err(|_| REGION)?;
+        let handles = grant_mailbox(
+            sched.process_access().map_err(|_| REGION)?,
+            mailbox,
+            previous,
+            &mut budget,
+        )
+        .map_err(|_| REGION)?;
+        if sched.region_step(RegionOp::Read(mailbox), &mut budget)
+            != Err(SchedError::Region(RegionError::Stale))
+        {
+            return Err(REGION);
+        }
         let UserHandles {
             table,
             child,
@@ -1701,56 +1804,47 @@ pub fn run(
         let mut step = UserStep::Start { handle };
         loop {
             let stop = enter(step)?;
-            let before = root.census();
+            let before = sched.regions().map_err(|_| REGION)?.census();
             let outcome = dispatch_user(&mut dispatcher, &mut space, step, stop, |call| {
-                if root
-                    .step(RegionOp::SpendCpu(child, 1), &mut budget)
+                if sched
+                    .region_step(RegionOp::SpendCpu(child, 1), &mut budget)
                     .is_err()
                 {
                     return AbiOutcome::Err(AbiErr::BudgetExhausted);
                 }
-                match call {
-                    THREAD_YIELD_ID => match sched.yield_current(0, 3, &mut budget, &NoopYield) {
-                        Ok(next) if running(&sched, &next) => AbiOutcome::Ok(0),
-                        _ => AbiOutcome::Err(AbiErr::BadState),
-                    },
-                    HANDLE_CLOSE_ID => root.native_handle_call(
-                        child,
-                        table,
-                        stop.handle,
-                        HandleOperation::Close,
-                        &mut budget,
-                    ),
-                    HANDLE_DUPLICATE_ID => root.native_handle_call(
-                        child,
-                        table,
-                        stop.handle,
-                        HandleOperation::Duplicate(Rights::from_bits(stop.mask)),
-                        &mut budget,
-                    ),
-                    HANDLE_REPLACE_ID => root.native_handle_call(
-                        child,
-                        table,
-                        stop.handle,
-                        HandleOperation::Replace(Rights::from_bits(stop.mask)),
-                        &mut budget,
-                    ),
-                    THREAD_EXIT_ID => match sched.exit_current(0, &mut budget, &NoopYield) {
-                        Ok(3) => AbiOutcome::Ok(0),
-                        _ => AbiOutcome::Err(AbiErr::BadState),
-                    },
-                    _ => AbiOutcome::Err(AbiErr::NotImplemented),
-                }
+                let operation = match call {
+                    THREAD_YIELD_ID => {
+                        return match sched.yield_current(0, 3, &mut budget, &NoopYield) {
+                            Ok(next) if running(&sched, &next) => AbiOutcome::Ok(0),
+                            _ => AbiOutcome::Err(AbiErr::BadState),
+                        };
+                    }
+                    THREAD_EXIT_ID => {
+                        return match sched.exit_current(0, &mut budget, &NoopYield) {
+                            Ok(3) => AbiOutcome::Ok(0),
+                            _ => AbiOutcome::Err(AbiErr::BadState),
+                        };
+                    }
+                    HANDLE_CLOSE_ID => HandleOperation::Close,
+                    HANDLE_DUPLICATE_ID => HandleOperation::Duplicate(Rights::from_bits(stop.mask)),
+                    HANDLE_REPLACE_ID => HandleOperation::Replace(Rights::from_bits(stop.mask)),
+                    _ => return AbiOutcome::Err(AbiErr::NotImplemented),
+                };
+                let Ok(mut access) = sched.process_access() else {
+                    return AbiOutcome::Err(AbiErr::BadState);
+                };
+                access.native_handle_call(child, table, stop.handle, operation, &mut budget)
             })?;
+            let access = sched.process_access().map_err(|_| REGION)?;
+            let root = access.inspect();
             step = match (step, outcome) {
                 (UserStep::Start { .. }, AbiOutcome::Ok(0)) => UserStep::AfterYield { handle },
                 (UserStep::AfterYield { .. }, AbiOutcome::Ok(returned)) => {
-                    verify_copy(&mut root, &handles, previous, returned, None)
-                        .map_err(|_| REGION)?;
+                    verify_copy(access, &handles, previous, returned, None).map_err(|_| REGION)?;
                     UserStep::AfterDuplicate { handle: returned }
                 }
                 (UserStep::AfterDuplicate { handle: old }, AbiOutcome::Ok(returned)) => {
-                    verify_copy(&mut root, &handles, previous, returned, Some(old))
+                    verify_copy(access, &handles, previous, returned, Some(old))
                         .map_err(|_| REGION)?;
                     UserStep::AfterReplace {
                         old,
@@ -1760,7 +1854,7 @@ pub fn run(
                 (UserStep::AfterReplace { old, handle }, AbiOutcome::Err(AbiErr::BadHandle))
                     if root.census() == before =>
                 {
-                    verify_copy(&mut root, &handles, previous, handle, Some(old))
+                    verify_copy(access, &handles, previous, handle, Some(old))
                         .map_err(|_| REGION)?;
                     UserStep::AfterStaleCopy { handle }
                 }
@@ -1797,20 +1891,25 @@ pub fn run(
             || sched.thread(3).map_err(|_| SCHED)?.state != ThreadState::Exited
             || !matches!(
                 sched.dispatch_cpu(0, &mut budget, &NoopYield),
-                Ok(DispatchAction::Idle { .. })
+                Ok(DispatchAction::Idle {
+                    next_deadline_ns: None,
+                    ..
+                })
             )
         {
             return Err(SCHED);
         }
-        retire_user(&mut root, child, &mut budget).map_err(|_| "reason=nucleus_retire")?;
+        retire_user(&mut sched, child, &mut budget).map_err(|_| "reason=nucleus_retire")?;
+        let root = sched.regions().map_err(|_| REGION)?;
         if root.objects.read_value(&root.core, table, issued) != Err(ObjectError::StaleHandle)
             || root.objects.owned_entry_count(child) != 0
         {
             return Err(REGION);
         }
-    } else if root.step(RegionOp::Release(mailbox), &mut budget) != Ok(RegionReply::Done) {
+    } else if sched.region_step(RegionOp::Release(mailbox), &mut budget) != Ok(RegionReply::Done) {
         return Err(REGION);
     }
+    drop(sched);
     let census = root.census();
     if root.step(RegionOp::Read(mailbox), &mut budget) != Err(RegionError::Stale)
         || census.live_handles != 0
@@ -1834,7 +1933,6 @@ pub fn run(
     {
         return Err(ACCOUNT);
     }
-    let turns = visits[0] + visits[1];
     if file.is_some() {
         out.write_str(" elf=1 bootfs=1 file=1")
             .map_err(|_| "reason=handoff_marker")?;

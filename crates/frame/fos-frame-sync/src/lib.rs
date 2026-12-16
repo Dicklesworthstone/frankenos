@@ -322,6 +322,13 @@ const SLOT_RECLAIMING: u8 = 3;
 const SLOT_CLAIMING: u8 = 4;
 const MAX_SAFE_GENERATION: u64 = (1u64 << 47) - 1;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReclaimOutcome {
+    Freed,
+    PermanentlyRetired,
+    Ignored,
+}
+
 /// Generation-checked epoch reclamation domain shared by lock-free readers and writers.
 pub struct EpochDomain {
     global_epoch: AtomicU64,
@@ -454,9 +461,14 @@ impl ReclaimQueue {
         let mut reclaimed = 0usize;
         self.retired.retain(|entry| {
             if entry.retire_epoch < min_active {
-                domain.finish_reclaim(entry.slot_idx, entry.generation);
-                reclaimed += 1;
-                false
+                match domain.finish_reclaim(entry.slot_idx, entry.generation) {
+                    ReclaimOutcome::Freed => {
+                        reclaimed += 1;
+                        false
+                    }
+                    ReclaimOutcome::PermanentlyRetired => false,
+                    ReclaimOutcome::Ignored => true,
+                }
             } else {
                 true
             }
@@ -654,8 +666,11 @@ impl EpochDomain {
         min_ep
     }
 
-    fn finish_reclaim(&self, slot_idx: usize, expected_gen: u64) {
-        if self.slot_states[slot_idx]
+    fn finish_reclaim(&self, slot_idx: usize, expected_gen: u64) -> ReclaimOutcome {
+        let Some(state) = self.slot_states.get(slot_idx) else {
+            return ReclaimOutcome::Ignored;
+        };
+        if state
             .compare_exchange(
                 SLOT_RETIRED,
                 SLOT_RECLAIMING,
@@ -664,18 +679,23 @@ impl EpochDomain {
             )
             .is_err()
         {
-            return;
+            return ReclaimOutcome::Ignored;
         }
         let cur = self.slot_generations[slot_idx].load(Ordering::Acquire);
-        if cur != expected_gen || cur >= MAX_SAFE_GENERATION {
-            // Do not wrap generation or free a mismatched slot; leave permanently retired.
-            self.slot_states[slot_idx].store(SLOT_RETIRED, Ordering::Release);
-            return;
+        if cur != expected_gen {
+            state.store(SLOT_RETIRED, Ordering::Release);
+            return ReclaimOutcome::Ignored;
+        }
+        if cur >= MAX_SAFE_GENERATION {
+            // Do not wrap generation; leave permanently retired.
+            state.store(SLOT_RETIRED, Ordering::Release);
+            return ReclaimOutcome::PermanentlyRetired;
         }
         fence(Ordering::SeqCst);
         self.slot_generations[slot_idx].store(cur + 1, Ordering::Release);
         self.slot_payloads[slot_idx].store(0, Ordering::Relaxed);
-        self.slot_states[slot_idx].store(SLOT_FREE, Ordering::Release);
+        state.store(SLOT_FREE, Ordering::Release);
+        ReclaimOutcome::Freed
     }
 
     pub fn slot_is_free(&self, slot_idx: usize) -> Option<bool> {
@@ -776,7 +796,7 @@ pub struct CpuLockState {
 
 impl CpuLockState {
     pub fn try_new(cpu_id: usize, max_holds: usize, max_irq_depth: u8) -> Result<Self, SyncError> {
-        if max_holds == 0 || max_irq_depth == 0 {
+        if max_holds == 0 || max_irq_depth == 0 || max_irq_depth > u8::MAX - 2 {
             return Err(SyncError::InvalidCapacity);
         }
         let mut frame_stack = Vec::new();

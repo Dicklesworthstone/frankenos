@@ -5,7 +5,7 @@ Safe `#![no_std]` + `alloc` per-CPU Nucleus scheduler implementing lock-free rem
 ## Contract metadata
 
 - **Package:** `fos-nucleus-sched`
-- **Purpose:** Schedule kernel and user threads across per-CPU run queues with zero global run-queue lock (`DEC-19`), supporting priority inheritance, cancel-first EDF ordering, capped demand-weight fairness, finalizer floor/ceiling tickets, donated-budget caller-debt accounting, try-lock work stealing, and monotonic one-shot timer ports (`NUC.03`, `NUC.22`).
+- **Purpose:** Schedule kernel and user threads across per-CPU run queues with zero global run-queue lock (`DEC-19`), supporting priority inheritance, cancel-first EDF ordering, capped demand-weight fairness, finalizer floor/ceiling tickets, donated-budget caller-debt accounting, try-lock work stealing, and monotonic one-shot and periodic timer ports (`NUC.03`, `NUC.10`, `NUC.22`).
 - **Layer:** nucleus
 - **Principal:** Caller-owned kernel library (`fos-boot`, kernel timer/trap entry, and lab scheduler harnesses own per-CPU scheduler state and invoke ticks/wakes).
 - **Provided Interfaces:** Per-CPU run-queue scheduler, `TimerPort`, `TimerHandle`, `PortPacket`, remote wake `MpscInbox` drain, slot handoff, and work-stealing APIs (`src/lib.rs`, `src/port.rs`, `src/timer.rs`).
@@ -16,7 +16,7 @@ Safe `#![no_std]` + `alloc` per-CPU Nucleus scheduler implementing lock-free rem
 - **Limits:** Fixed `PRIORITY_LEVELS = 8`, bounded per-CPU `MpscInbox` capacity, single-queue lock discipline (try-lock stealing never holds two run-queue locks), fallible allocation only.
 - **Invariants:** `FOS-INV-01` (forbid unsafe code), `FOS-INV-07` (single-ticket finalizer debit and donated budget conservation), `FOS-INV-08` and `FOS-INV-25` (bounded cancellation sweeps, protected finalizer service and streak breaks), `FOS-INV-09` (deterministic replay of dispatch, wake and timer transitions), `FOS-INV-34` (donated budget never throttles the server and records caller debt).
 - **Refusal:** Fails closed on allocation failure, double run-queue lock attempt, simultaneous/stale slot handoff, or non-monotonic timer input without corrupting run queues or losing wakeups.
-- **Cancellation:** Cancel-storm cohorts freeze cleanly, preserve holder progress on one-slot queues, and prioritize finalizer drain within reserved cleanup tickets.
+- **Cancellation:** Cancel-storm cohorts freeze cleanly, preserve holder progress on one-slot queues, and prioritize finalizer drain within reserved cleanup tickets. Timer cancellation releases the generation in O(1). Queue growth first reclaims stale entries in the destination. At grant expiry, fund only surviving timers, then cancel closing owners before promotion. This preserves live deadline and slot order, packet sequences and the region clock on refusal. An idle rebalance with no groups records the same sample without allocating an unused demand vector.
 - **Recovery:** Ephemeral kernel scheduling state; re-initializes empty per-CPU run queues cleanly on boot.
 - **Evidence Class:** Static, Simulated, Native
 - **Determinism:** Deterministic scheduling and stealing decisions given identical tick sequences, wake orders, and budget grants.

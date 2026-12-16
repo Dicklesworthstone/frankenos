@@ -193,6 +193,16 @@ fn fos_e4g_irq_safe_locks_nested_delivery_and_nmi_controls() {
         cpu.exit_irq().expect("unnest irq");
     }
     assert_eq!(cpu.irq_depth(), 0);
+
+    // Reject max_irq_depth values whose nested IRQ+NMI stack could wrap `frame_depth() as u8`.
+    assert_eq!(
+        CpuLockState::try_new(0, 8, u8::MAX),
+        Err(SyncError::InvalidCapacity)
+    );
+    assert_eq!(
+        CpuLockState::try_new(0, 8, u8::MAX - 1),
+        Err(SyncError::InvalidCapacity)
+    );
 }
 
 #[test]
@@ -251,6 +261,22 @@ fn fos_tv9_epoch_reclamation_oracle_and_lock_order_refusals() {
         Err(SyncError::UseAfterReclaim { slot: 0, .. })
     ));
     drop(g2);
+
+    // Passing a foreign EpochDomain with fewer slots to try_reclaim must neither panic OOB
+    // nor falsely drop/count the pending retirement from the real domain.
+    let gen3 = domain
+        .publish_slot(3, 0xBEEF_0003, hook.as_ref())
+        .expect("publish slot 3");
+    let mut rq_foreign = ReclaimQueue::new();
+    let mut b_foreign = AllocBudget::unlimited();
+    rq_foreign
+        .retire(&domain, 3, gen3, &mut b_foreign, hook.as_ref())
+        .expect("retire slot 3");
+    let smaller_foreign = EpochDomain::try_new(1, 2).expect("small foreign domain");
+    assert_eq!(rq_foreign.try_reclaim(&smaller_foreign, hook.as_ref()), 0);
+    assert_eq!(rq_foreign.pending_len(), 1);
+    assert_eq!(rq_foreign.try_reclaim(&domain, hook.as_ref()), 1);
+    assert_eq!(rq_foreign.pending_len(), 0);
 
     // 2. Lock-order graph (`docs/spec/locking.md`): 2 -> 5 -> list(7) valid; inversions refused.
     let mut cpu = CpuLockState::try_new(0, 16, 8).expect("cpu");

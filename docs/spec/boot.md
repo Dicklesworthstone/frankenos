@@ -133,9 +133,22 @@ Charge a bounded CPU grant and bind the memory limit to the frame census.
 Dispatch two equal priority kernel workers. A worker returns to the scheduler
 at a bounded checkpoint after one delivered timer interrupt, preserving its
 private stack across turns. Use the next scheduler deadline as logical time
-until FRM.06 supplies calibrated elapsed time. Require two turns per worker,
-four timer deliveries, correct object readback, balanced charges and an idle
-queue after both exits. Refuse a lost or duplicate tick, lost stack state,
+until FRM.06 supplies calibrated elapsed time. Bind the scheduler to the same
+region tree that owns the mailbox. Before dispatch, arm four root one-shots
+on CPU 0, one at each successive slice end. The first deadline must be visible
+before any thread has a slice. Then arm a root periodic timer keyed by zero
+with first deadline, interval and slack each half a slice. Coalesce both
+half-slice edges at each one-shot without adding a hardware tick. Require an
+empty port before each interrupt. After the deferred tick, require the region
+clock to equal the deadline. Consume exactly two SIGNALLED packets in order.
+The periodic packet must carry both edges and the second edge's sequence.
+The one-shot must have its deadline as key, the next sequence number and one
+edge. Reject any remaining packet. On the fourth turn check that the next
+half-slice wake is visible, then cancel it. Count a turn only after these checks. Thus
+`turns=4` counts confirmed worker turns while `ticks=4` counts Frame deliveries.
+Require two turns per worker, correct object readback, balanced charges and
+an idle queue without a pending deadline after both exits. Refuse a lost or
+duplicate tick, a missing, extra or misidentified packet, lost stack state,
 budget failure or any result other than a stale handle on read after release.
 Include this evidence in the terminal ready marker. After the integer workers
 exit, both guests run the [FRM.08 user program](trap-and-user.md) on a
@@ -151,7 +164,10 @@ table, receive BAD_HANDLE on the old copy, close the replacement, close
 the original and receive BAD_HANDLE on retry before exit.
 Require `calls=8 dup=1 replace=1 closed=2 stale=2` and an idle queue
 after exit. Only then may the supervisor request cancellation of the empty
-child scope, drain, finalize and close it. The thread exited successfully.
+child scope, drain, finalize and close it. Keep the scheduler bound to the
+process tree throughout these steps. Before releasing the scheduler, require
+no remaining child timers or unread signals, refusal of a new child timer
+and no pending CPU deadline. The thread exited successfully.
 The child records the explicit cancellation. Require one tombstone, one
 matching close event, no live handle or pending obligation, a refused
 post-close debit and exactly one live region before reporting `retired=1`.

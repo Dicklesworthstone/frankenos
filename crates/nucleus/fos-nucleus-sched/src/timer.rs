@@ -8,8 +8,9 @@
 #![forbid(unsafe_code)]
 
 use crate::RegionId;
+use core::num::NonZeroU64;
 use fos_frame_sync::AllocBudget;
-use fos_nucleus_collections::FallibleVec;
+use fos_nucleus_collections::{FallibleMap, FallibleVec};
 
 /// Slots per hierarchical wheel level (`§8.10`, asupersync design).
 pub const WHEEL_SLOTS: usize = 256;
@@ -30,7 +31,15 @@ pub struct TimerHandle {
     pub generation: u64,
 }
 
-/// Signal payload emitted when a timer fires.
+/// The first deadline fixes the phase, including after a delayed wakeup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeriodicTimer {
+    pub first_deadline_ns: u64,
+    pub period_ns: NonZeroU64,
+    pub slack_ns: u64,
+}
+
+/// One batch per due generation, ordered by first outstanding deadline and slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FiredTimer {
     pub handle: TimerHandle,
@@ -39,6 +48,8 @@ pub struct FiredTimer {
     pub deadline_ns: u64,
     pub slack_ns: u64,
     pub fired_at_ns: u64,
+    pub periodic: bool,
+    pub expiries: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,6 +77,30 @@ struct TimerSlot {
     key: u64,
     deadline_ns: u64,
     slack_ns: u64,
+    period_ns: Option<NonZeroU64>,
+}
+
+impl TimerSlot {
+    /// Count due edges in constant time, even across a long sleep. Compute
+    /// the next deadline from the remainder so the last edge never wraps.
+    fn expiry(self, now: u64) -> Result<(u64, Option<u64>), TimerError> {
+        let Some(period) = self.period_ns else {
+            return Ok((1, None));
+        };
+        let elapsed = now - self.deadline_ns;
+        let count = (elapsed / period)
+            .checked_add(1)
+            .ok_or(TimerError::SequenceExhausted)?;
+        let next = now.checked_add(period.get() - elapsed % period);
+        Ok((count, next))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Destination {
+    Near,
+    Bucket(usize, usize),
+    Overflow,
 }
 
 /// Entry stored inside the wheel buckets, near-deadline heap, or overflow heap.
@@ -75,6 +110,40 @@ struct QueueEntry {
     deadline_ns: u64,
     slot: u32,
     generation: u64,
+}
+
+impl QueueEntry {
+    fn live_slot(self, slots: &[TimerSlot]) -> Option<TimerSlot> {
+        slots.get(self.slot as usize).copied().filter(|slot| {
+            slot.state == SlotState::Armed
+                && slot.generation == self.generation
+                && slot.deadline_ns == self.deadline_ns
+        })
+    }
+}
+
+// Keep cancellation O(1). Only scan a destination if its next reservation
+// would grow the backing store. A heap must restore order after swap-removal.
+fn reclaim_stale(
+    items: &mut FallibleVec<QueueEntry>,
+    slots: &[TimerSlot],
+    additional: usize,
+) -> Result<bool, TimerError> {
+    if additional <= items.capacity() - items.len() {
+        return Ok(false);
+    }
+    let before = items.len();
+    for i in (0..before).rev() {
+        let entry = items
+            .get(i)
+            .ok_or(TimerError::InvariantViolation("missing timer queue entry"))?;
+        if entry.live_slot(slots).is_none() {
+            items
+                .try_swap_remove(i)
+                .map_err(|_| TimerError::InvariantViolation("missing stale timer"))?;
+        }
+    }
+    Ok(items.len() != before)
 }
 
 /// Binary min-heap over `FallibleVec<QueueEntry>` ordered by `(deadline_ns, slot)`.
@@ -107,7 +176,22 @@ impl MinHeap {
         *self.items.get_mut(b).expect("valid heap index b") = va;
     }
 
-    fn try_push(&mut self, entry: QueueEntry, budget: &mut AllocBudget) -> Result<(), TimerError> {
+    fn reclaim(&mut self, slots: &[TimerSlot], additional: usize) -> Result<(), TimerError> {
+        if reclaim_stale(&mut self.items, slots, additional)? {
+            for parent in (0..self.items.len() / 2).rev() {
+                self.sift_down(parent);
+            }
+        }
+        Ok(())
+    }
+
+    fn try_push(
+        &mut self,
+        entry: QueueEntry,
+        slots: &[TimerSlot],
+        budget: &mut AllocBudget,
+    ) -> Result<(), TimerError> {
+        self.reclaim(slots, 1)?;
         self.items
             .try_push(entry, budget)
             .map_err(|_| TimerError::OutOfMemory)?;
@@ -133,31 +217,31 @@ impl MinHeap {
         }
         self.swap_entries(0, len - 1);
         let top = self.items.pop()?;
-        let new_len = self.items.len();
-        let mut idx = 0usize;
-        loop {
+        self.sift_down(0);
+        Some(top)
+    }
+
+    fn sift_down(&mut self, mut idx: usize) {
+        while idx < self.items.len() / 2 {
             let left = idx * 2 + 1;
             let right = left + 1;
-            let mut smallest = idx;
-            if left < new_len
-                && Self::key(*self.items.get(left).unwrap())
-                    < Self::key(*self.items.get(smallest).unwrap())
+            // Every internal node has a left child. Only the last parent
+            // can lack a right child.
+            let entries = self.items.as_slice();
+            let smallest = if entries
+                .get(right)
+                .is_some_and(|&entry| Self::key(entry) < Self::key(entries[left]))
             {
-                smallest = left;
-            }
-            if right < new_len
-                && Self::key(*self.items.get(right).unwrap())
-                    < Self::key(*self.items.get(smallest).unwrap())
-            {
-                smallest = right;
-            }
-            if smallest == idx {
+                right
+            } else {
+                left
+            };
+            if Self::key(entries[idx]) <= Self::key(entries[smallest]) {
                 break;
             }
             self.swap_entries(idx, smallest);
             idx = smallest;
         }
-        Some(top)
     }
 }
 
@@ -175,6 +259,9 @@ pub struct CpuTimerWheel {
     wheel_bitmap: [[u64; 4]; WHEEL_LEVELS],
     /// Min-heap for deadlines beyond wheel level 3 horizon.
     overflow_heap: MinHeap,
+    // Scratch counts for long renewals. No allocation for one-shots or
+    // short periods. Capacity is reused after an allocation refusal.
+    renewals: FallibleMap<Destination, usize>,
 }
 
 impl CpuTimerWheel {
@@ -196,6 +283,7 @@ impl CpuTimerWheel {
             wheel,
             wheel_bitmap: [[0u64; 4]; WHEEL_LEVELS],
             overflow_heap: MinHeap::new(),
+            renewals: FallibleMap::new(),
         })
     }
 
@@ -226,47 +314,61 @@ impl CpuTimerWheel {
         self.wheel_bitmap[level][slot / 64] &= !(1u64 << (slot % 64));
     }
 
-    fn is_entry_live(&self, entry: QueueEntry) -> bool {
-        self.slots
-            .as_slice()
-            .get(entry.slot as usize)
-            .is_some_and(|s| s.state == SlotState::Armed && s.generation == entry.generation)
+    fn live_entry(&self, entry: QueueEntry) -> Option<TimerSlot> {
+        entry.live_slot(self.slots.as_slice())
     }
 
-    /// Route an armed timer entry into `near_heap`, hierarchical `wheel`, or `overflow_heap`.
+    fn armed_slot(&self, handle: TimerHandle) -> Option<&TimerSlot> {
+        self.slots
+            .get(handle.slot as usize)
+            .filter(|s| s.state == SlotState::Armed && s.generation == handle.generation)
+    }
+
+    pub(super) fn is_armed(&self, handle: TimerHandle) -> bool {
+        self.armed_slot(handle).is_some()
+    }
+
+    fn destination(now_ns: u64, deadline_ns: u64) -> Destination {
+        let delta_ns = deadline_ns.saturating_sub(now_ns);
+        if delta_ns <= NEAR_HORIZON_NS {
+            return Destination::Near;
+        }
+        let delta_ticks = delta_ns / WHEEL_TICK_NS;
+        let target_tick = deadline_ns / WHEEL_TICK_NS;
+        for level in 0..WHEEL_LEVELS {
+            if delta_ticks < 1u64 << (8 * (level + 1)) {
+                let slot = ((target_tick >> (8 * level)) & 0xff) as usize;
+                return Destination::Bucket(level, slot);
+            }
+        }
+        Destination::Overflow
+    }
+
     fn route_entry(
         &mut self,
         entry: QueueEntry,
         budget: &mut AllocBudget,
     ) -> Result<(), TimerError> {
-        let delta_ns = entry.deadline_ns.saturating_sub(self.now_ns);
-        if delta_ns <= NEAR_HORIZON_NS {
-            return self.near_heap.try_push(entry, budget);
-        }
-        let delta_ticks = delta_ns / WHEEL_TICK_NS;
-        let target_tick = entry.deadline_ns / WHEEL_TICK_NS;
-        let level_opt = if delta_ticks < 256 {
-            Some((0usize, (target_tick & 0xFF) as usize))
-        } else if delta_ticks < (1u64 << 16) {
-            Some((1usize, ((target_tick >> 8) & 0xFF) as usize))
-        } else if delta_ticks < (1u64 << 24) {
-            Some((2usize, ((target_tick >> 16) & 0xFF) as usize))
-        } else if delta_ticks < (1u64 << 32) {
-            Some((3usize, ((target_tick >> 24) & 0xFF) as usize))
-        } else {
-            None
-        };
-        if let Some((level, bucket_slot)) = level_opt {
-            let bidx = Self::bucket_index(level, bucket_slot);
-            self.wheel
-                .get_mut(bidx)
-                .ok_or(TimerError::InvariantViolation("wheel bucket OOB"))?
-                .try_push(entry, budget)
-                .map_err(|_| TimerError::OutOfMemory)?;
-            self.set_bitmap(level, bucket_slot);
-            Ok(())
-        } else {
-            self.overflow_heap.try_push(entry, budget)
+        match Self::destination(self.now_ns, entry.deadline_ns) {
+            Destination::Near => self
+                .near_heap
+                .try_push(entry, self.slots.as_slice(), budget),
+            Destination::Overflow => {
+                self.overflow_heap
+                    .try_push(entry, self.slots.as_slice(), budget)
+            }
+            Destination::Bucket(level, slot) => {
+                let bucket = self
+                    .wheel
+                    .get_mut(Self::bucket_index(level, slot))
+                    .ok_or(TimerError::InvariantViolation("wheel bucket OOB"))?;
+                reclaim_stale(bucket, self.slots.as_slice(), 1)?;
+                bucket
+                    .try_push(entry, budget)
+                    .map_err(|_| TimerError::OutOfMemory)?;
+                self.set_bitmap(level, slot);
+                Ok(())
+            }
         }
     }
 
@@ -277,6 +379,18 @@ impl CpuTimerWheel {
         owner_region: RegionId,
         key: u64,
         deadline_ns: u64,
+        slack_ns: u64,
+        budget: &mut AllocBudget,
+    ) -> Result<TimerHandle, TimerError> {
+        self.arm_with_period(owner_region, key, deadline_ns, None, slack_ns, budget)
+    }
+
+    pub(super) fn arm_with_period(
+        &mut self,
+        owner_region: RegionId,
+        key: u64,
+        deadline_ns: u64,
+        period_ns: Option<NonZeroU64>,
         slack_ns: u64,
         budget: &mut AllocBudget,
     ) -> Result<TimerHandle, TimerError> {
@@ -312,6 +426,7 @@ impl CpuTimerWheel {
                         key,
                         deadline_ns,
                         slack_ns,
+                        period_ns,
                     },
                     budget,
                 )
@@ -337,6 +452,7 @@ impl CpuTimerWheel {
             slot.key = key;
             slot.deadline_ns = deadline_ns;
             slot.slack_ns = slack_ns;
+            slot.period_ns = period_ns;
         }
 
         self.active_count += 1;
@@ -404,13 +520,14 @@ impl CpuTimerWheel {
         let horizon_ns = up_to_ns.saturating_add(NEAR_HORIZON_NS);
         // 1. Check overflow heap top entries.
         while let Some(top) = self.overflow_heap.peek() {
-            if !self.is_entry_live(top) {
+            if self.live_entry(top).is_none() {
                 let _ = self.overflow_heap.pop();
                 continue;
             }
             if top.deadline_ns <= horizon_ns {
                 // Keep the only live copy in overflow until the push succeeds.
-                self.near_heap.try_push(top, budget)?;
+                self.near_heap
+                    .try_push(top, self.slots.as_slice(), budget)?;
                 self.overflow_heap.pop();
             } else {
                 break;
@@ -429,12 +546,13 @@ impl CpuTimerWheel {
                     // transfer, so a later refusal cannot duplicate it on retry.
                     let mut i = 0;
                     while let Some(&entry) = self.wheel.as_slice()[bidx].get(i) {
-                        if self.is_entry_live(entry) {
+                        if self.live_entry(entry).is_some() {
                             if entry.deadline_ns > horizon_ns {
                                 i += 1;
                                 continue;
                             }
-                            self.near_heap.try_push(entry, budget)?;
+                            self.near_heap
+                                .try_push(entry, self.slots.as_slice(), budget)?;
                         }
                         self.wheel
                             .get_mut(bidx)
@@ -511,34 +629,122 @@ impl CpuTimerWheel {
         out: &mut FallibleVec<FiredTimer>,
         budget: &mut AllocBudget,
     ) -> Result<usize, TimerError> {
-        self.prepare_advance(new_now_ns, out, budget)?;
-        self.fire_prepared(new_now_ns, out, budget)
+        self.prepare_advance(new_now_ns, out, None, budget)?;
+        self.fire_prepared(new_now_ns, out, false, budget)
     }
 
-    /// Move entries and fund the batch without publishing time or firing.
-    /// A later refusal (e.g. finalizer admission) can safely leave it here.
+    /// Fund the batch without publishing time. Include one sequence for each
+    /// surviving generation, plus any extra edges it will deliver or renew.
     pub(super) fn prepare_advance(
         &mut self,
         new_now_ns: u64,
         out: &mut FallibleVec<FiredTimer>,
+        survives: Option<&dyn Fn(RegionId) -> bool>,
         budget: &mut AllocBudget,
-    ) -> Result<(), TimerError> {
+    ) -> Result<u64, TimerError> {
         if new_now_ns < self.now_ns {
             return Err(TimerError::ClockRegression);
         }
-        self.promote_due_into_near(new_now_ns, budget)?;
+        if survives.is_none() {
+            self.promote_due_into_near(new_now_ns, budget)?;
+        }
 
-        // Advancing time and publishing expiries form one observable batch.
-        // Ignore cancelled generations when funding the caller's output.
-        let due = self
-            .near_heap
-            .items
-            .as_slice()
-            .iter()
-            .filter(|entry| entry.deadline_ns <= new_now_ns && self.is_entry_live(**entry))
-            .count();
+        // A prior attempt may have stopped partway through preparation.
+        while let Some(&(dest, _)) = self.renewals.as_slice().last() {
+            self.renewals.remove(&dest);
+        }
+        let mut due = 0;
+        let mut extra = 0_u64;
+        let mut reserve_expiry = |slot: TimerSlot| -> Result<(), TimerError> {
+            if slot.deadline_ns > new_now_ns {
+                return Ok(());
+            }
+            due += 1;
+            let (count, next) = slot.expiry(new_now_ns)?;
+            // A surviving generation must still have one future edge funded.
+            extra = extra
+                .checked_add(if next.is_some() { count } else { count - 1 })
+                .ok_or(TimerError::SequenceExhausted)?;
+            let Some(next) = next else { return Ok(()) };
+            let dest = Self::destination(new_now_ns, next);
+            // Each near renewal reuses the entry popped just before it.
+            if dest != Destination::Near {
+                let n = self.renewals.get(&dest).copied().unwrap_or(0);
+                self.renewals
+                    .try_insert(dest, n + 1, budget)
+                    .map_err(|_| TimerError::OutOfMemory)?;
+            }
+            Ok(())
+        };
+        let slots = self.slots.as_slice();
+        let near = &mut self.near_heap.items;
+        let horizon = new_now_ns.saturating_add(NEAR_HORIZON_NS);
+        let beyond_horizon = |entries: &[QueueEntry], keep: &dyn Fn(RegionId) -> bool| {
+            entries
+                .iter()
+                .filter(|entry| entry.deadline_ns > horizon)
+                .filter_map(|entry| entry.live_slot(slots))
+                .filter(|slot| keep(slot.owner_region))
+                .count()
+        };
+        let active = if let Some(keep) = survives {
+            // Cancellation can still be refused by a later funding step.
+            // Size the heap after cancellation without removing a live copy
+            // or moving a dying owner out of the way of an overflow sibling.
+            // A refused later sample may already have promoted farther entries.
+            let mut needed = beyond_horizon(near.as_slice(), keep);
+            let mut active = 0;
+            for &slot in slots {
+                if slot.state == SlotState::Armed && keep(slot.owner_region) {
+                    active += 1;
+                    needed += usize::from(slot.deadline_ns <= horizon);
+                    reserve_expiry(slot)?;
+                }
+            }
+            near.try_reserve(needed.saturating_sub(near.len()), budget)
+                .map_err(|_| TimerError::OutOfMemory)?;
+            active
+        } else {
+            for &entry in near.as_slice() {
+                if let Some(slot) = entry.live_slot(slots) {
+                    reserve_expiry(slot)?;
+                }
+            }
+            self.active_count
+        };
+        let sequences = (active as u64)
+            .checked_add(extra)
+            .ok_or(TimerError::SequenceExhausted)?;
+        for &(dest, count) in self.renewals.as_slice() {
+            let items = match dest {
+                Destination::Near => continue,
+                Destination::Overflow => {
+                    if survives.is_none() {
+                        // A live overflow root can hide stale entries.
+                        self.overflow_heap.reclaim(slots, count)?;
+                    }
+                    &mut self.overflow_heap.items
+                }
+                Destination::Bucket(level, slot) => self
+                    .wheel
+                    .get_mut(Self::bucket_index(level, slot))
+                    .ok_or(TimerError::InvariantViolation("wheel bucket OOB"))?,
+            };
+            let additional = if let Some(keep) = survives {
+                // All survivors through the horizon will move into near
+                // before any renewals. A later push reclaims stale entries.
+                let staying = beyond_horizon(items.as_slice(), keep);
+                count.saturating_sub(items.len() - staying)
+            } else {
+                count
+            };
+            items
+                .try_reserve(additional, budget)
+                .map_err(|_| TimerError::OutOfMemory)?;
+        }
         out.try_reserve(due, budget)
-            .map_err(|_| TimerError::OutOfMemory)
+            .map_err(|_| TimerError::OutOfMemory)?;
+        Ok(sequences)
     }
 
     /// Only cancellation can intervene between preparation and publication.
@@ -546,19 +752,23 @@ impl CpuTimerWheel {
         &mut self,
         new_now_ns: u64,
         out: &mut FallibleVec<FiredTimer>,
+        defer_promotion: bool,
         budget: &mut AllocBudget,
     ) -> Result<usize, TimerError> {
+        if defer_promotion {
+            self.promote_due_into_near(new_now_ns, budget)?;
+        }
         self.now_ns = new_now_ns;
         let mut fired = 0usize;
         while let Some(top) = self.near_heap.peek() {
-            if !self.is_entry_live(top) {
+            let Some(slot) = self.live_entry(top) else {
                 let _ = self.near_heap.pop();
                 continue;
-            }
+            };
             if top.deadline_ns > new_now_ns {
                 break;
             }
-            let slot = self.slots.as_slice()[top.slot as usize];
+            let (expiries, next) = slot.expiry(new_now_ns)?;
             // The reservation covers every live entry through new_now_ns.
             out.try_push(
                 FiredTimer {
@@ -571,12 +781,22 @@ impl CpuTimerWheel {
                     deadline_ns: slot.deadline_ns,
                     slack_ns: slot.slack_ns,
                     fired_at_ns: new_now_ns,
+                    periodic: slot.period_ns.is_some(),
+                    expiries,
                 },
                 budget,
             )
             .map_err(|_| TimerError::OutOfMemory)?;
             let _ = self.near_heap.pop();
-            self.release_slot_infallible(top.slot);
+            if let Some(deadline_ns) = next {
+                self.route_entry(QueueEntry { deadline_ns, ..top }, budget)?;
+                self.slots
+                    .get_mut(top.slot as usize)
+                    .ok_or(TimerError::InvariantViolation("missing periodic slot"))?
+                    .deadline_ns = deadline_ns;
+            } else {
+                self.release_slot_infallible(top.slot);
+            }
             fired += 1;
         }
         Ok(fired)
@@ -584,6 +804,17 @@ impl CpuTimerWheel {
 
     /// Independent structural invariant check on the timer wheel.
     pub fn verify_invariants(&self) -> Result<(), TimerError> {
+        for heap in [&self.near_heap, &self.overflow_heap] {
+            for (i, child) in heap.items.as_slice().iter().enumerate().skip(1) {
+                let parent = heap
+                    .items
+                    .get((i - 1) / 2)
+                    .ok_or(TimerError::InvariantViolation("missing heap parent"))?;
+                if (parent.deadline_ns, parent.slot) > (child.deadline_ns, child.slot) {
+                    return Err(TimerError::InvariantViolation("timer heap order"));
+                }
+            }
+        }
         let mut armed = 0usize;
         for (index, slot) in self.slots.as_slice().iter().enumerate() {
             if slot.state == SlotState::Armed {

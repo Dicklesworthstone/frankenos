@@ -18,9 +18,9 @@ pub mod timer;
 use core::cmp::Reverse;
 use fos_frame_sync::{AllocBudget, CpuLockState, LockClass, MpscInbox, SyncError, YieldHook};
 use fos_nucleus_collections::{CollectionError, FallibleMap, FallibleVec};
-use fos_nucleus_region::{RegionError, RegionOp, RegionReply, RegionRuntime};
+use fos_nucleus_region::{ProcessAccess, RegionError, RegionOp, RegionReply, RegionRuntime};
 use port::{PortPacket, TimerPort};
-use timer::{TimerError, TimerHandle};
+use timer::{PeriodicTimer, TimerError, TimerHandle};
 
 /// Fixed priority levels (`0..=7`, higher integer = higher priority, §8.2).
 pub const PRIORITY_LEVELS: usize = 8;
@@ -62,6 +62,32 @@ pub type SlotRelinquishToken = (GroupId, SlotId, u64);
 pub struct ScheduledTimer {
     cpu: CpuId,
     handle: TimerHandle,
+}
+
+/// Carry the region cutoff across fallible finalizer admission. At a cutoff
+/// the timer wheel promotes survivors only after the tree has advanced.
+struct PreparedTime {
+    now_ns: u64,
+    grant_expires: bool,
+}
+
+impl PreparedTime {
+    fn new(now_ns: u64, tree: Option<&RegionRuntime>) -> Self {
+        // Cleanup deadlines wake the coordinator but do not close open grants.
+        // A grant at u64::MAX expires at the terminal sample too.
+        let grant_expires = tree.is_some_and(|tree| {
+            now_ns > tree.now()
+                && tree
+                    .accounts()
+                    .iter()
+                    .enumerate()
+                    .any(|(id, a)| a.grant.deadline <= now_ns && tree.core.open(id).is_ok())
+        });
+        Self {
+            now_ns,
+            grant_expires,
+        }
+    }
 }
 
 const WAKE_THREAD_BITS: u32 = 40;
@@ -1386,6 +1412,10 @@ impl<'r> Scheduler<'r> {
     /// Rebalance group weight shares across CPUs using capped local demand
     /// `min(eligible_runnable, 1) * capacity` normalized over eligible CPUs (§8.3, `fos-htx4`).
     pub fn rebalance(&mut self, now_ns: u64, budget: &mut AllocBudget) -> Result<(), SchedError> {
+        if self.groups.is_empty() {
+            self.last_rebalance_ns = now_ns;
+            return Ok(());
+        }
         let cpu_count = self.cpus.len();
         let group_ids: FallibleVec<GroupId> = {
             let mut ids = FallibleVec::try_with_capacity(self.groups.len(), budget)?;
@@ -1550,6 +1580,14 @@ impl<'r> Scheduler<'r> {
         self.regions.as_deref().ok_or(SchedError::WrongState)
     }
 
+    /// Operate on the bound process tables without exposing a mutable tree.
+    pub fn process_access(&mut self) -> Result<ProcessAccess<'_>, SchedError> {
+        self.regions
+            .as_deref_mut()
+            .map(RegionRuntime::process_access)
+            .ok_or(SchedError::WrongState)
+    }
+
     /// Serialize cancellation with delivery. NUC.02 is authoritative for
     /// inherited deadlines and first cause, including subtree cancellation.
     pub fn region_step(
@@ -1557,14 +1595,23 @@ impl<'r> Scheduler<'r> {
         op: RegionOp,
         budget: &mut AllocBudget,
     ) -> Result<RegionReply, SchedError> {
-        let regions = self.regions.as_deref_mut().ok_or(SchedError::WrongState)?;
         let may_cancel = match op {
             RegionOp::Cancel(_) => true,
             RegionOp::AdvanceTo(now) => {
-                now == u64::MAX || regions.next_deadline().is_some_and(|at| at <= now)
+                PreparedTime::new(now, self.regions.as_deref()).grant_expires
             }
             _ => false,
         };
+        self.apply_region_step(op, may_cancel, budget)
+    }
+
+    fn apply_region_step(
+        &mut self,
+        op: RegionOp,
+        may_cancel: bool,
+        budget: &mut AllocBudget,
+    ) -> Result<RegionReply, SchedError> {
+        let regions = self.regions.as_deref_mut().ok_or(SchedError::WrongState)?;
         let reply = regions.step(op, budget)?;
         if may_cancel {
             for cpu in 0..self.cpus.len() {
@@ -1574,6 +1621,20 @@ impl<'r> Scheduler<'r> {
             }
         }
         Ok(reply)
+    }
+
+    fn timer_port(
+        &mut self,
+        cpu: CpuId,
+        region: RegionId,
+        budget: &mut AllocBudget,
+    ) -> Result<&mut TimerPort, SchedError> {
+        self.regions()?.core.open(region)?;
+        let rq = self.cpu_mut(cpu)?;
+        Ok(match &mut rq.timers {
+            Some(timers) => timers,
+            None => rq.timers.insert(TimerPort::try_new(rq.now_ns, budget)?),
+        })
     }
 
     /// Register a region-owned one-shot signal on the local timer port.
@@ -1587,13 +1648,30 @@ impl<'r> Scheduler<'r> {
         slack_ns: u64,
         budget: &mut AllocBudget,
     ) -> Result<ScheduledTimer, SchedError> {
-        self.regions()?.core.open(region)?;
-        let rq = self.cpu_mut(cpu)?;
-        let timers = match &mut rq.timers {
-            Some(timers) => timers,
-            None => rq.timers.insert(TimerPort::try_new(rq.now_ns, budget)?),
-        };
-        let handle = timers.arm(region, key, deadline_ns, slack_ns, budget)?;
+        let timers = self.timer_port(cpu, region, budget)?;
+        let handle = timers.arm(region, key, deadline_ns, None, slack_ns, budget)?;
+        Ok(ScheduledTimer { cpu, handle })
+    }
+
+    /// Repeat on the original phase until cancelled. Unread expiries accumulate
+    /// on the same generation, including when several deadlines pass in a tick.
+    pub fn arm_periodic_timer(
+        &mut self,
+        cpu: CpuId,
+        region: RegionId,
+        key: u64,
+        timer: PeriodicTimer,
+        budget: &mut AllocBudget,
+    ) -> Result<ScheduledTimer, SchedError> {
+        let timers = self.timer_port(cpu, region, budget)?;
+        let handle = timers.arm(
+            region,
+            key,
+            timer.first_deadline_ns,
+            Some(timer.period_ns),
+            timer.slack_ns,
+            budget,
+        )?;
         Ok(ScheduledTimer { cpu, handle })
     }
 
@@ -1638,19 +1716,29 @@ impl<'r> Scheduler<'r> {
         cpu: CpuId,
         now_ns: u64,
         budget: &mut AllocBudget,
-    ) -> Result<(), SchedError> {
-        if let Some(timers) = &mut self.cpu_mut(cpu)?.timers {
-            timers.prepare_advance(now_ns, budget)?;
+    ) -> Result<PreparedTime, SchedError> {
+        let rq = self.cpus.get_mut(cpu).ok_or(SchedError::InvalidCpu)?;
+        let sample = PreparedTime::new(now_ns, self.regions.as_deref());
+        if let Some(timers) = &mut rq.timers {
+            let tree = self.regions.as_deref().ok_or(SchedError::WrongState)?;
+            // Carving has already clamped each grant to its ancestors.
+            let survives = |owner| {
+                tree.core
+                    .account(owner)
+                    .is_ok_and(|account| account.grant.deadline > now_ns)
+            };
+            timers.prepare_advance(now_ns, sample.grant_expires.then_some(&survives), budget)?;
         }
-        Ok(())
+        Ok(sample)
     }
 
     fn publish_time(
         &mut self,
         cpu: CpuId,
-        now_ns: u64,
+        sample: PreparedTime,
         budget: &mut AllocBudget,
     ) -> Result<(), SchedError> {
+        let now_ns = sample.now_ns;
         // Another CPU may already have sampled a later instant. Retire
         // closing owners before publishing even a simultaneous expiry.
         if self
@@ -1658,11 +1746,11 @@ impl<'r> Scheduler<'r> {
             .as_ref()
             .is_some_and(|tree| now_ns > tree.now())
         {
-            self.region_step(RegionOp::AdvanceTo(now_ns), budget)?;
+            self.apply_region_step(RegionOp::AdvanceTo(now_ns), sample.grant_expires, budget)?;
         }
         let rq = self.cpu_mut(cpu)?;
         if let Some(timers) = &mut rq.timers {
-            timers.fire_prepared(now_ns, budget)?;
+            timers.fire_prepared(now_ns, sample.grant_expires, budget)?;
         }
         rq.now_ns = now_ns;
         Ok(())
@@ -1706,8 +1794,8 @@ impl<'r> Scheduler<'r> {
             .checked_sub(rq.now_ns)
             .ok_or(TimerError::ClockRegression)?;
         let (charged_ns, budget_event) = if rq.pending_budget_event == BudgetEvent::None {
-            self.prepare_time(cpu, now_ns, budget)?;
-            self.publish_time(cpu, now_ns, budget)?;
+            let sample = self.prepare_time(cpu, now_ns, budget)?;
+            self.publish_time(cpu, sample, budget)?;
             self.charge_running(cpu, elapsed)?
         } else if elapsed == 0 {
             (
@@ -1937,7 +2025,7 @@ impl<'r> Scheduler<'r> {
             return Err(SchedError::DuplicateTicketDebit);
         }
         let finish = rq.now_ns.saturating_add(item.work_ns);
-        self.prepare_time(cpu, finish, budget)?;
+        let sample = self.prepare_time(cpu, finish, budget)?;
         // No second lock admission after displacing the caller. The debit
         // is funded and requeue leaves the selected ticket at the tail.
         self.debited_finalizer_tickets.try_reserve(1, budget)?;
@@ -1956,7 +2044,7 @@ impl<'r> Scheduler<'r> {
         })();
         self.cpu_mut(cpu)?.lock_state.release(lock, hook)?;
         let item = result?;
-        self.publish_time(cpu, finish, budget)?;
+        self.publish_time(cpu, sample, budget)?;
         {
             let rq = self.cpus.get_mut(cpu).ok_or(SchedError::InvalidCpu)?;
             rq.finalizer_served_ns = rq.finalizer_served_ns.saturating_add(item.work_ns);

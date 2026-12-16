@@ -111,21 +111,44 @@ it before touching any other CPU.
   7. Compute the tickless next deadline as the minimum of slice expiry, earliest
      timed deadline, earliest finalizer deadline and the local wheel's
      slack-coalesced shot. An idle CPU with an armed timer still has a deadline.
-* **One-shot timers (NUC.10, §§8.10 and 10.5).** At the deferred scheduler
+* **Region timers (NUC.10, §§8.10 and 10.5).** At the deferred scheduler
   boundary each CPU owns a wheel and a port. Arm funds a binding for the
   timer's generation and region before publishing the handle. On a monotonic
-  tick, publish one SIGNALLED packet per expiry in deadline then slot order.
+  tick, publish one SIGNALLED packet per one-shot expiry in deadline then slot order.
   Cancellation invalidates a live generation. A late cancellation cannot
   withdraw a fired packet. Taking a packet retires its binding. Region teardown
   discards both armed timers and unread packets for that region. No timer work
-  allocates inside the interrupt handler. This kernel path covers one-shot
-  timers only. Periodic timers and user ABI bindings remain separate.
+  allocates inside the interrupt handler. User ABI bindings remain separate.
+  A periodic timer has a nonzero interval and keeps its generation until
+  cancellation or the final representable expiry. Its deadlines are the first
+  deadline plus integer multiples of the interval, even after a late wake.
+  Apply slack to the next deadline and count only expiries through the sample.
+  Process due generations by first outstanding deadline then slot. Publish
+  each generation's elapsed edges together, with one sequence number per
+  expiry. An unread edge-triggered packet accumulates the exact count and
+  takes the last sequence of the batch. A matching key alone never joins
+  packets. Ordinary cancellation stops future edges and preserves unread
+  ones. Reserve sequence space and all rearm storage before publishing time.
+  Refuse sequence exhaustion without partial delivery. Never wrap a deadline.
+  Cancellation frees a slot in constant time. Before growing a destination
+  queue for an arm, promotion or renewal, reclaim its stale entries in place.
+  A cancelled generation cannot require more storage when its replacement
+  fits alongside the remaining live entries. Preserve deadline and slot order
+  for all survivors, including after an allocation refusal.
   The scheduler borrows one NUC.02 runtime exclusively for timer ownership.
+  While bound, process creation, handle transfer and handle operations must
+  use that same tree. Process access cannot replace the tree, advance time
+  or cancel a region outside scheduler reconciliation.
   Only open accounts can arm or receive, including when two accounts use
   identical keys on one CPU. Reject missing accounts and unbound requests.
   An explicit cancellation withdraws both armed and unread timers of the
   entire closing subtree on every CPU before returning. A grant deadline
-  wins a tie with timer expiry. A pending cleanup deadline also wakes the
+  wins a tie with timer expiry. At a late sample, exclude every owner whose
+  grant has elapsed before reserving promotion, delivery, sequence numbers
+  and periodic renewal. Its timers cannot block the cancellation itself.
+  If funding a surviving timer fails, leave all owners, clocks and unread
+  signals unchanged so the caller can retry the sample.
+  A pending cleanup deadline also wakes the
   coordinator even if no ordinary timer survives cancellation.
 * **Clock progression.** CPU 0 covers the tree's next deadline while idle.
   Per-CPU samples are monotonic locally. The region clock observes their

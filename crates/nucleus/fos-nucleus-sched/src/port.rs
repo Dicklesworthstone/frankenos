@@ -61,7 +61,7 @@ pub struct PortPacket {
     pub key: u64,
     pub observed: Signals,
     pub seq: u64,
-    pub edge_count: u32,
+    pub edge_count: u64,
     pub trigger: TriggerMode,
 }
 
@@ -108,7 +108,7 @@ struct PortBinding {
     mask: Signals,
     trigger: TriggerMode,
     /// Edges since the last wait. One-shot bindings latch only the first.
-    pending_edges: u32,
+    pending_edges: u64,
     pending_edge_signals: Signals,
     last_edge_seq: u64,
     /// Round-robin fairness sequence for level-triggered bindings.
@@ -201,7 +201,7 @@ impl PortTable {
                     key,
                     mask,
                     trigger,
-                    pending_edges: u32::from(initial_edge),
+                    pending_edges: u64::from(initial_edge),
                     pending_edge_signals: if initial_edge {
                         initial_match
                     } else {
@@ -251,7 +251,7 @@ impl PortTable {
         let mut after_update = self.next_seq;
         for b in self.bindings.as_slice() {
             if accepts(b) {
-                if b.pending_edges == u32::MAX {
+                if b.pending_edges == u64::MAX {
                     return Err(SyncPrimError::SequenceExhausted);
                 }
                 after_update = after_update
@@ -353,8 +353,16 @@ impl PortTable {
                     edge_count: b_copy.pending_edges,
                     trigger: TriggerMode::EdgeTriggered,
                 };
-                b_mut.pending_edges = 0;
-                b_mut.pending_edge_signals = Signals::NONE;
+                if matches!(b_copy.source, Source::Timer { .. }) {
+                    // Timer bindings hold only unread edges. The live wheel
+                    // generation supplies the next binding on demand.
+                    self.bindings
+                        .try_swap_remove(idx)
+                        .map_err(|_| SyncPrimError::InvariantViolation("missing timer binding"))?;
+                } else {
+                    b_mut.pending_edges = 0;
+                    b_mut.pending_edge_signals = Signals::NONE;
+                }
                 Ok(pkt)
             }
             TriggerMode::OneShot => {
@@ -380,7 +388,7 @@ impl Default for PortTable {
     }
 }
 
-/// A CPU-local wait set for one-shot timers. Reserve one binding and one
+/// A CPU-local wait set for timers. Reserve one binding and the first
 /// sequence number per armed generation, but materialize them only on fire.
 /// This keeps cancellation O(1) and an unread packet independent of slot reuse.
 pub(super) struct TimerPort {
@@ -403,6 +411,7 @@ impl TimerPort {
         region: RegionId,
         key: u64,
         deadline_ns: u64,
+        period_ns: Option<core::num::NonZeroU64>,
         slack_ns: u64,
         budget: &mut AllocBudget,
     ) -> Result<TimerHandle, TimerError> {
@@ -415,7 +424,8 @@ impl TimerPort {
             .bindings
             .try_reserve(needed, budget)
             .map_err(|_| TimerError::OutOfMemory)?;
-        self.wheel.arm(region, key, deadline_ns, slack_ns, budget)
+        self.wheel
+            .arm_with_period(region, key, deadline_ns, period_ns, slack_ns, budget)
     }
 
     pub(super) fn next_shot_ns(&self, slice: Option<u64>) -> Option<u64> {
@@ -427,50 +437,87 @@ impl TimerPort {
     }
 
     pub(super) fn cancel_matching(&mut self, remove: impl Fn(RegionId) -> bool) -> usize {
-        let cancelled = self.wheel.cancel_matching(&remove);
         let bindings = &mut self.port.bindings;
-        let before = bindings.len();
-        for i in (0..before).rev() {
-            if matches!(bindings.as_slice()[i].source, Source::Timer { region, .. } if remove(region))
+        let mut retired = 0;
+        for i in (0..bindings.len()).rev() {
+            if let Some(Source::Timer { region, handle }) = bindings.get(i).map(|b| b.source)
+                && remove(region)
             {
+                // An armed periodic timer with unread edges counts once.
+                retired += usize::from(!self.wheel.is_armed(handle));
                 let _ = bindings.try_swap_remove(i);
             }
         }
-        cancelled + (before - bindings.len())
+        retired + self.wheel.cancel_matching(remove)
     }
 
     pub(super) fn prepare_advance(
         &mut self,
         now_ns: u64,
+        survives: Option<&dyn Fn(RegionId) -> bool>,
         budget: &mut AllocBudget,
     ) -> Result<(), TimerError> {
-        self.wheel.prepare_advance(now_ns, &mut self.fired, budget)
+        let sequences = self
+            .wheel
+            .prepare_advance(now_ns, &mut self.fired, survives, budget)?;
+        self.port
+            .next_seq
+            .checked_add(sequences)
+            .ok_or(TimerError::SequenceExhausted)?;
+        Ok(())
     }
 
     pub(super) fn fire_prepared(
         &mut self,
         now_ns: u64,
+        defer_promotion: bool,
         budget: &mut AllocBudget,
     ) -> Result<(), TimerError> {
-        self.wheel.fire_prepared(now_ns, &mut self.fired, budget)?;
+        self.wheel
+            .fire_prepared(now_ns, &mut self.fired, defer_promotion, budget)?;
         for fired in self.fired.as_slice() {
+            let source = Source::Timer {
+                handle: fired.handle,
+                region: fired.owner_region,
+            };
+            // Preparation funded all these edges. Even the accumulated
+            // unread count cannot exceed the sequences issued by this port.
+            self.port.next_seq += fired.expiries;
+            let last_edge_seq = self.port.next_seq - 1;
+            if fired.periodic
+                && let Some(idx) = self
+                    .port
+                    .bindings
+                    .as_slice()
+                    .iter()
+                    .position(|b| b.source == source)
+            {
+                let binding = self
+                    .port
+                    .bindings
+                    .get_mut(idx)
+                    .ok_or(TimerError::InvariantViolation("missing unread timer"))?;
+                binding.pending_edges += fired.expiries;
+                binding.last_edge_seq = last_edge_seq;
+                continue;
+            }
             let binding = PortBinding {
-                source: Source::Timer {
-                    handle: fired.handle,
-                    region: fired.owner_region,
-                },
+                source,
                 key: fired.key,
                 mask: Signals::SIGNALLED,
-                trigger: TriggerMode::OneShot,
-                pending_edges: 1,
+                trigger: if fired.periodic {
+                    TriggerMode::EdgeTriggered
+                } else {
+                    TriggerMode::OneShot
+                },
+                pending_edges: fired.expiries,
                 pending_edge_signals: Signals::SIGNALLED,
-                last_edge_seq: self.port.next_seq,
+                last_edge_seq,
                 last_served_seq: 0,
             };
             self.port.bindings.try_push(binding, budget).map_err(|_| {
                 TimerError::InvariantViolation("reserved timer binding unavailable")
             })?;
-            self.port.next_seq += 1;
         }
         self.fired.clear();
         Ok(())
