@@ -65,6 +65,9 @@ impl Queue for Q {
 #[derive(Clone, Copy, Default)]
 struct Faults {
     num_buffers: Option<u16>,
+    /// Write only the first ten header bytes, as QEMU does without merged
+    /// buffers, leaving the count as the buffer held it.
+    count_left: bool,
     gso: u8,
     flags: u8,
     rx_delta: i64,
@@ -141,7 +144,12 @@ impl Peer {
         header[0] = self.faults.flags;
         header[1] = self.faults.gso;
         header[10..].copy_from_slice(&self.faults.num_buffers.unwrap_or(1).to_le_bytes());
-        mem.write(seg.buffer, seg.offset, &header).unwrap();
+        let written_header = if self.faults.count_left {
+            &header[..10]
+        } else {
+            &header[..]
+        };
+        mem.write(seg.buffer, seg.offset, written_header).unwrap();
         mem.write(seg.buffer, seg.offset + u64::from(NET_HDR_LEN), frame)
             .unwrap();
         let written = i64::from(NET_HDR_LEN) + frame.len() as i64 + self.faults.rx_delta;
@@ -186,7 +194,9 @@ fn rig(features: u64, status: u16, rx_slots: usize, tx_slots: usize) -> Rig {
                 // Garbage, so only the driver's own zeroing yields a zero header.
                 vec![0xEE; tx_slots * TX_HDR_STRIDE as usize],
                 vec![0; 16 * 2048],
-                vec![0; 16 * RX_LEN as usize],
+                // Garbage too, so only the driver's clearing yields a count
+                // of 0 where the peer leaves the count alone.
+                vec![0xEE; 16 * RX_LEN as usize],
             ],
         },
     }
@@ -224,7 +234,9 @@ impl Rig {
 
     fn post(&mut self, range: std::ops::Range<u64>) {
         for i in range {
-            self.nic.post_rx(&mut self.peer.rxq, rx_buffer(i)).unwrap();
+            self.nic
+                .post_rx(&mut self.peer.rxq, &mut self.mem, rx_buffer(i))
+                .unwrap();
         }
     }
 
@@ -516,7 +528,7 @@ fn drv04_frames_exchange_with_test_peer() {
 #[test]
 fn drv04_hostile_peer_stops_the_device() {
     type Case = (&'static str, fn(&mut Rig), NetAnomaly);
-    let cases: [Case; 8] = [
+    let cases: [Case; 7] = [
         (
             "unknown token",
             |r| {
@@ -544,11 +556,6 @@ fn drv04_hostile_peer_stops_the_device() {
             "merged buffers",
             |r| r.peer.faults.num_buffers = Some(2),
             NetAnomaly::MergedBuffers(2),
-        ),
-        (
-            "no buffer count",
-            |r| r.peer.faults.num_buffers = Some(0),
-            NetAnomaly::MergedBuffers(0),
         ),
         (
             "segmented",
@@ -585,7 +592,7 @@ fn drv04_hostile_peer_stops_the_device() {
         }
         assert_eq!(stopped, Some(NetError::Stopped(want)), "{name}");
         assert_eq!(r.nic.stopped(), Some(want));
-        let again = r.nic.post_rx(&mut r.peer.rxq, rx_buffer(3));
+        let again = r.nic.post_rx(&mut r.peer.rxq, &mut r.mem, rx_buffer(3));
         assert_eq!(again, Err(NetError::Stopped(want)), "{name}");
         let mut returned = 0;
         r.nic.reset(|_| returned += 1, |_| {});
@@ -604,7 +611,7 @@ fn drv04_hostile_peer_stops_the_device() {
         len: 2048,
         ..rx_buffer(0)
     };
-    r.nic.post_rx(&mut r.peer.rxq, big).unwrap();
+    r.nic.post_rx(&mut r.peer.rxq, &mut r.mem, big).unwrap();
     r.peer.deliver(&mut r.mem, &frame(5, 1600));
     let c = r.peer.rx_used.pop_front().unwrap();
     let want = NetAnomaly::Overlong {
@@ -612,6 +619,35 @@ fn drv04_hostile_peer_stops_the_device() {
         capacity: 1526,
     };
     assert_eq!(r.nic.complete_rx(&r.mem, c), Err(NetError::Stopped(want)));
+}
+
+#[test]
+fn drv04_receive_takes_a_count_the_device_left_alone() {
+    // QEMU without merged buffers writes ten header bytes and leaves the
+    // count. Over a buffer that held garbage, the driver's own clearing is
+    // what makes that count 0; a device writing 0 itself is taken too.
+    for (count_left, num_buffers) in [(true, None), (false, Some(0)), (false, None)] {
+        let mut r = rig(BASIC, 1, 2, 2);
+        r.peer.faults.count_left = count_left;
+        r.peer.faults.num_buffers = num_buffers;
+        r.post(0..1);
+        let sent = frame(7, 60);
+        let id = r.send(0, &sent);
+        r.peer.drain_tx(&r.mem);
+        r.peer.echo(&mut r.mem);
+        let tx = r.peer.tx_used.pop_front().unwrap();
+        assert_eq!(r.nic.complete_tx(tx), Ok(id));
+        let got = r.received();
+        let mut back = sent.clone();
+        back[..6].copy_from_slice(&sent[6..12]);
+        back[6..12].copy_from_slice(&sent[..6]);
+        assert_eq!(
+            got,
+            vec![(rx_buffer(0), back)],
+            "{count_left} {num_buffers:?}"
+        );
+        assert!(r.peer.violations.is_empty() && r.nic.census());
+    }
 }
 
 #[test]
@@ -648,7 +684,14 @@ fn drv04_refusals_change_nothing() {
         len: RX_LEN - 1,
         ..rx_buffer(0)
     };
-    assert_eq!(r.nic.post_rx(&mut r.peer.rxq, short), Err(NetError::Range));
+    assert_eq!(
+        r.nic.post_rx(&mut r.peer.rxq, &mut r.mem, short),
+        Err(NetError::Range)
+    );
+    // Nothing reaches the buffer before the checks pass.
+    let mut header = [0; NET_HDR_LEN as usize];
+    r.mem.read(RX_POOL, 0, &mut header).unwrap();
+    assert_eq!(header, [0xEE; NET_HDR_LEN as usize]);
     let frame_at = |len| Data {
         buffer: FRAMES,
         offset: 0,
@@ -673,13 +716,15 @@ fn drv04_refusals_change_nothing() {
     assert_eq!(got, Err(NetError::Busy));
     r.post(0..2);
     assert_eq!(
-        r.nic.post_rx(&mut r.peer.rxq, rx_buffer(2)),
+        r.nic.post_rx(&mut r.peer.rxq, &mut r.mem, rx_buffer(2)),
         Err(NetError::Busy)
     );
     // A queue refusal leaves the slot free.
     let mut full = rig(BASIC, 1, 2, 2);
     full.peer.rxq.limit = 0;
-    let got = full.nic.post_rx(&mut full.peer.rxq, rx_buffer(0));
+    let got = full
+        .nic
+        .post_rx(&mut full.peer.rxq, &mut full.mem, rx_buffer(0));
     assert_eq!(got, Err(NetError::Queue(QueueError::Full)));
     assert_eq!(full.nic.posted(), 0);
     assert!(r.nic.census() && full.nic.census());

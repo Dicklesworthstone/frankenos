@@ -869,7 +869,11 @@ pub fn net_mac(layout: &Layout, regs: &mut impl Regs) -> Result<Option<[u8; 6]>,
 /// receive buffer posted before the transmit, each completion within a
 /// bounded number of polls, and always a reset before returning. Returns the
 /// received frame's length. No offload is negotiated, so a received header
-/// must carry no flags, no segmentation and exactly one buffer.
+/// must carry no flags and no segmentation. Merged buffers are never
+/// negotiated either, so its buffer count is 1, or 0 where the device left
+/// the count alone: QEMU then writes only the first ten header bytes, and the
+/// header is cleared before the buffer is posted so a stale count cannot
+/// pass.
 pub fn exchange_frame(
     layout: &Layout,
     regs: &mut impl Regs,
@@ -892,6 +896,7 @@ pub fn exchange_frame(
     };
     with_session(layout, plan, regs, mem, |s, regs, mem| {
         let [rx, tx] = s.lanes;
+        mem.write(frames.receive.buffer, &[0; NET_HEADER]);
         let posted = device_write(rx.buffer, 0, (NET_HEADER + MAX_FRAME) as u64);
         s.submit(regs, mem, rx, &[posted])?;
         mem.write(frames.transmit.buffer, &[0; NET_HEADER]);
@@ -906,7 +911,7 @@ pub fn exchange_frame(
         let mut header = [0u8; NET_HEADER];
         mem.read(frames.receive.buffer, &mut header);
         let [flags, gso, _, _, _, _, _, _, _, _, lo, hi] = header;
-        if flags != 0 || gso != 0 || u16::from_le_bytes([lo, hi]) != 1 {
+        if flags != 0 || gso != 0 || u16::from_le_bytes([lo, hi]) > 1 {
             return Err(ProbeError::BadFrame);
         }
         let received = out.get_mut(..len).ok_or(ProbeError::BadFrame)?;

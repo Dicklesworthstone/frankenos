@@ -264,7 +264,18 @@ impl Nic {
     }
 
     /// Post one receive buffer of at least [`NicInfo::rx_buffer`] bytes.
-    pub fn post_rx(&mut self, queue: &mut impl Queue, buffer: Data) -> Result<(), NetError> {
+    ///
+    /// Its header is cleared first. Without merged buffers a device may
+    /// leave the buffer count alone (QEMU writes only the first ten header
+    /// bytes), and the count must then read 0, never what the buffer held
+    /// before. A queue refusal leaves the header cleared and nothing else
+    /// changed; every other refusal comes before any write.
+    pub fn post_rx(
+        &mut self,
+        queue: &mut impl Queue,
+        mem: &mut impl Memory,
+        buffer: Data,
+    ) -> Result<(), NetError> {
         self.running()?;
         if buffer.len < self.info.rx_buffer()
             || buffer.offset.checked_add(u64::from(buffer.len)).is_none()
@@ -272,6 +283,8 @@ impl Nic {
             return Err(NetError::Range);
         }
         let slot = self.rx.free().ok_or(NetError::Busy)?;
+        mem.write(buffer.buffer, buffer.offset, &[0; NET_HDR_LEN as usize])
+            .map_err(|MemError| NetError::Memory)?;
         let chain = [Segment {
             buffer: buffer.buffer,
             offset: buffer.offset,
@@ -352,8 +365,10 @@ impl Nic {
             return Err(self.stop(NetAnomaly::Memory));
         }
         let (flags, gso) = (header[0], header[1]);
+        // One buffer, or none counted where the device left the cleared
+        // count alone: merged buffers were never negotiated.
         let buffers = u16::from_le_bytes([header[10], header[11]]);
-        if buffers != 1 {
+        if buffers > 1 {
             return Err(self.stop(NetAnomaly::MergedBuffers(buffers)));
         }
         if gso != 0 {

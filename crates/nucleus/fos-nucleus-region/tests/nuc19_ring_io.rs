@@ -1468,6 +1468,9 @@ enum NetFault {
     Gso,
     /// A received header claiming two buffers.
     TwoBuffers,
+    /// QEMU without merged buffers: only the first ten header bytes are
+    /// written, and `num_buffers` keeps what the buffer held.
+    CountLeft,
     /// Claim one byte more than the posted receive buffer.
     Overlong,
     /// Claim to have written into the transmit buffer.
@@ -1639,7 +1642,12 @@ impl NetMachine {
             };
             let written = 12 + body.len() as u32;
             assert!(written <= room, "the model's reply fits the posted buffer");
-            self.put(at, &header);
+            let header = if self.fault == NetFault::CountLeft {
+                &header[..10]
+            } else {
+                &header[..]
+            };
+            self.put(at, header);
             self.put(at + 12, body);
             let claimed = if self.fault == NetFault::Overlong {
                 room + 1
@@ -1851,6 +1859,24 @@ fn nuc19_net_probe_exchanges_a_frame() {
     let mut regs = NetHw(Rc::new(RefCell::new(bare)));
     assert_eq!(net_mac(&layout, &mut regs), Ok(None));
     assert_eq!(regs.0.borrow().violations, Vec::<String>::new());
+}
+
+#[test]
+fn nuc19_net_probe_takes_a_count_the_device_left_alone() {
+    // QEMU leaves `num_buffers` alone when merged buffers are not
+    // negotiated. A stale count in the receive buffer must not decide: the
+    // probe clears the header before posting, so an untouched count reads 0.
+    let request = arp_request(GUEST_MAC);
+    let reply = arp_reply(&request).unwrap();
+    for fault in [NetFault::CountLeft, NetFault::None] {
+        let mut machine = NetMachine::new(fault);
+        machine.put(NET_FRAMES.receive.buffer, &[0xFF; 12]);
+        let mut out = [0xEE; MAX_FRAME];
+        let (got, m) = net(machine, 0x1041, NET_FRAMES, &request, &mut out);
+        assert_eq!(got, Ok(reply.len()), "{fault:?}");
+        assert_eq!(&out[..reply.len()], &reply[..], "{fault:?}");
+        assert_eq!(m.violations, Vec::<String>::new(), "{fault:?}");
+    }
 }
 
 #[test]
