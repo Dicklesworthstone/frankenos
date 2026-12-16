@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import secrets
 from pathlib import Path
 import shutil
 import sys
@@ -29,8 +30,8 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import check_frm01 as frm01  # noqa: E402
 import check_lab06 as lab06  # noqa: E402
 from test_frm02_e2e import (  # noqa: E402
-    build_fat16_esp_image, case_divergence, current_git_tree, finish_suite, run_qemu_case, safe_scratch_base,
-    suite_run, probe_inputs, REFUSALS, VIRTIO_RNG,
+    build_fat16_esp_image, case_divergence, current_git_tree, disk_facts, finish_suite, image_divergence,
+    run_qemu_case, safe_scratch_base, suite_run, probe_inputs, REFUSALS, VIRTIO_RNG,
 )
 
 DEFAULT_EFI = ROOT / "target" / "aarch64-unknown-uefi" / "release" / "fos-boot.efi"
@@ -218,14 +219,17 @@ def main() -> int:
             b"BOOTAA64EFI",
             (cfg_text + "probe_boot_info=1\n").encode("utf-8"),
             probe_inputs("aarch64", bad_wires.get(cid, wire), cid),
+            disk_signature=secrets.randbits(32),
         )
+        before = img.read_bytes()
         res = run_qemu_case(
             "aarch64", mach, qemu_bin, firmware_path, img, cpu_arg, extra_args, attempt, timeout_s=args.timeout
         )
         markers: list[str] = res["marker_lines"]  # type: ignore[assignment]
         judged: dict[str, object] = res["judged"]  # type: ignore[assignment]
         inventory = VIRT_INVENTORY + (VIRTIO_RNG,) * extra_args.count("virtio-rng-pci") if mode == "pass" else None
-        div = case_divergence(res, "aarch64", attempt, mode, req_tokens, inventory)
+        div = (case_divergence(res, "aarch64", attempt, mode, req_tokens, inventory, disk_facts(img))
+               or image_divergence(before, img.read_bytes(), mode))
         if cid == "fos-typ-hoi-acpi-gicv3-max" and div is None:
             acpi_markers = list(markers)
         events.append(

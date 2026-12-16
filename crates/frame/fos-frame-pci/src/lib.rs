@@ -19,8 +19,16 @@
 //! window.
 //!
 //! [`inventory`] lists every window's functions through a physical reader,
-//! and [`write_function`] and [`write_inventory`] format the `FOS_PCI:`
-//! lines both ISAs print before Nucleus runs.
+//! and [`quiesce`] then clears bus mastering on each through a physical
+//! writer. [`claim`] then takes the virtio-blk disk. [`write_function`],
+//! [`write_inventory`], [`write_quiesce`] and [`write_claim`] format the
+//! `FOS_PCI:` lines both ISAs print before Nucleus runs.
+//!
+//! [`Lent`] lends the claimed disk to the boot path as a [`Disk`]: register
+//! access only inside the claim's mapped memory BARs, byte access only
+//! inside four pages Frame sets aside, bus mastering only while the boot
+//! path reads. [`write_read`] formats what it read, [`write_volume`] what it
+//! read through `blockd`, and [`write_data`] what it wrote through `blockd`.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -344,6 +352,222 @@ pub fn inventory(
     Ok(total)
 }
 
+/// Reads and writes confined to one window. An address outside it reads as
+/// absent and is never written.
+struct Writable<'r, R, W> {
+    window: Window<'r, R>,
+    write: &'r mut W,
+}
+
+impl<R: FnMut(u64) -> u32, W> ConfigRead for Writable<'_, R, W> {
+    fn read32(&mut self, f: Function, offset: u16) -> u32 {
+        self.window.read32(f, offset)
+    }
+}
+
+impl<R: FnMut(u64) -> u32, W: FnMut(u64, u32)> ConfigSpace for Writable<'_, R, W> {
+    fn write32(&mut self, f: Function, offset: u16, value: u32) {
+        if let Some(addr) = self.window.ecam.address(f, offset) {
+            (self.write)(addr, value);
+        }
+    }
+}
+
+/// Why [`quiesce`] cannot show bus mastering off on every function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuiesceError {
+    /// This window holds more than [`MAX_FUNCTIONS`] functions; those past
+    /// the limit were never reached.
+    Full(Ecam),
+    /// [`set_command`] refused this function: bus mastering stayed on, or
+    /// the function disappeared.
+    Command(PciError),
+}
+
+impl QuiesceError {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Full(_) => "inventory_full",
+            Self::Command(PciError::CommandStuck { .. }) => "bus_master_stuck",
+            Self::Command(PciError::Absent(_)) => "function_vanished",
+            Self::Command(_) => "command_refused",
+        }
+    }
+}
+
+/// Clear bus mastering on every present function of every window, in
+/// order, through [`set_command`], so that no function can start DMA until
+/// a driver is granted it (plan §11.1). Decoding and every other command bit
+/// stay as firmware left them. A refusal does not stop the pass: every
+/// function reached is tried. Returns how many were cleared, or the first
+/// refusal. The caller has checked that every window is mapped for reading
+/// and writing.
+pub fn quiesce(
+    windows: &[Option<Ecam>],
+    mut read: impl FnMut(u64) -> u32,
+    mut write: impl FnMut(u64, u32),
+) -> Result<usize, QuiesceError> {
+    let mut cleared = 0;
+    let mut first = None;
+    for ecam in windows.iter().flatten() {
+        let mut list = [None; MAX_FUNCTIONS];
+        let mut cfg = Writable {
+            window: Window {
+                ecam: *ecam,
+                read: &mut read,
+            },
+            write: &mut write,
+        };
+        let count = enumerate(&mut cfg, ecam, &mut list);
+        for p in list.iter().flatten() {
+            match set_command(&mut cfg, p.at, COMMAND_BUS_MASTER, false) {
+                Ok(_) => cleared += 1,
+                Err(e) => {
+                    first.get_or_insert(QuiesceError::Command(e));
+                }
+            }
+        }
+        if count > MAX_FUNCTIONS {
+            first.get_or_insert(QuiesceError::Full(*ecam));
+        }
+    }
+    first.map_or(Ok(cleared), Err)
+}
+
+/// The functions [`claim`] takes for the first native disk read: virtio-blk,
+/// transitional and modern.
+pub const VIRTIO_BLK: [(u16, u16); 2] = [(0x1AF4, 0x1001), (0x1AF4, 0x1042)];
+
+/// A function [`claim`] took: where it is, its sized BARs, the address the
+/// CPU reaches each memory BAR at if it does, and its command register.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Claim {
+    pub ecam: Ecam,
+    pub function: Present,
+    pub bars: [Option<Bar>; 6],
+    pub mapped: [Option<u64>; 6],
+    /// Read back after memory decoding was switched on.
+    pub command: u16,
+    /// The first 256 configuration bytes, read after that.
+    pub config: [u8; 256],
+}
+
+impl Claim {
+    /// Where the CPU reaches `len` bytes at bus address `pa`: all of them
+    /// inside one mapped memory BAR.
+    fn reach(&self, pa: u64, len: u64) -> Option<u64> {
+        let end = pa.checked_add(len)?;
+        self.bars.iter().zip(&self.mapped).find_map(|(bar, at)| {
+            let bar = bar.filter(|b| b.memory)?;
+            let inside = len != 0 && pa >= bar.base && end <= bar.base.checked_add(bar.len)?;
+            inside.then(|| at.and_then(|va| va.checked_add(pa - bar.base)))?
+        })
+    }
+
+    /// Whether `len` bytes at bus address `pa` lie inside one mapped memory
+    /// BAR.
+    pub fn reaches(&self, pa: u64, len: u64) -> bool {
+        self.reach(pa, len).is_some()
+    }
+
+    /// Where the CPU reaches the register of `len` bytes (1, 2 or 4) at bus
+    /// address `pa`, aligned to its size, inside one mapped memory BAR.
+    pub fn register(&self, pa: u64, len: u8) -> Option<u64> {
+        let len = u64::from(len);
+        if !matches!(len, 1 | 2 | 4) || !pa.is_multiple_of(len) {
+            return None;
+        }
+        self.reach(pa, len)
+    }
+}
+
+/// Why [`claim`] took no function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClaimError {
+    /// This window holds more than [`MAX_FUNCTIONS`] functions and none of
+    /// those listed matched: the wanted one may be past the limit.
+    Full(Ecam),
+    /// [`size_bars`] refused the function's BARs.
+    Bars(PciError),
+    /// No memory BAR could be mapped; decoding stayed as it was.
+    Unmapped,
+    /// [`set_command`] refused memory decoding.
+    Decode(PciError),
+}
+
+impl ClaimError {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Full(_) => "inventory_full",
+            Self::Bars(_) => "bars_refused",
+            Self::Unmapped => "bars_unmapped",
+            Self::Decode(PciError::CommandStuck { .. }) => "decode_stuck",
+            Self::Decode(PciError::Absent(_)) => "function_vanished",
+            Self::Decode(_) => "command_refused",
+        }
+    }
+}
+
+/// Take the first function, in window and address order, whose vendor and
+/// device are in `ids`: size its BARs with decoding off, every register
+/// restored, pass each memory BAR to `map`, which returns the address the
+/// CPU reaches it at or `None`, then switch memory decoding on, confirmed by
+/// readback. Bus mastering and I/O decoding stay as they were. At least one
+/// memory BAR must map. Returns `None` when no window holds such a function.
+/// The caller has checked that every window is mapped for reading and
+/// writing, and cleared bus mastering ([`quiesce`]).
+pub fn claim(
+    windows: &[Option<Ecam>],
+    ids: &[(u16, u16)],
+    mut read: impl FnMut(u64) -> u32,
+    mut write: impl FnMut(u64, u32),
+    mut map: impl FnMut(&Bar) -> Option<u64>,
+) -> Result<Option<Claim>, ClaimError> {
+    for ecam in windows.iter().flatten() {
+        let mut list = [None; MAX_FUNCTIONS];
+        let mut cfg = Writable {
+            window: Window {
+                ecam: *ecam,
+                read: &mut read,
+            },
+            write: &mut write,
+        };
+        let count = enumerate(&mut cfg, ecam, &mut list);
+        let Some(function) = list
+            .iter()
+            .flatten()
+            .find(|p| ids.contains(&(p.vendor, p.device)))
+            .copied()
+        else {
+            if count > MAX_FUNCTIONS {
+                return Err(ClaimError::Full(*ecam));
+            }
+            continue;
+        };
+        let bars = size_bars(&mut cfg, function.at).map_err(ClaimError::Bars)?;
+        let mut mapped = [None; 6];
+        for (slot, bar) in mapped.iter_mut().zip(&bars) {
+            if let Some(bar) = bar.filter(|b| b.memory) {
+                *slot = map(&bar);
+            }
+        }
+        if mapped.iter().all(Option::is_none) {
+            return Err(ClaimError::Unmapped);
+        }
+        let command =
+            set_command(&mut cfg, function.at, COMMAND_MEMORY, true).map_err(ClaimError::Decode)?;
+        return Ok(Some(Claim {
+            ecam: *ecam,
+            function,
+            bars,
+            mapped,
+            command,
+            config: config_bytes(&mut cfg, function.at),
+        }));
+    }
+    Ok(None)
+}
+
 /// A marker attempt id: 1 to 64 ASCII letters, digits or `._:/-`.
 fn valid_attempt(attempt: &str) -> bool {
     (1..=64).contains(&attempt.len())
@@ -391,6 +615,469 @@ pub fn write_inventory(
             out,
             "FOS_PCI:inventory arch={arch} attempt={attempt} reason={reason} fail"
         ),
+    }
+}
+
+/// After the inventory: how many functions now have bus mastering off, or
+/// why one may still have it on.
+pub fn write_quiesce(
+    out: &mut impl fmt::Write,
+    arch: &str,
+    attempt: &str,
+    result: Result<usize, &str>,
+) -> fmt::Result {
+    if !valid_attempt(attempt) {
+        return Err(fmt::Error);
+    }
+    match result {
+        Ok(functions) => writeln!(
+            out,
+            "FOS_PCI:quiesce arch={arch} attempt={attempt} functions={functions} bus_master=0 ok"
+        ),
+        Err(reason) => writeln!(
+            out,
+            "FOS_PCI:quiesce arch={arch} attempt={attempt} reason={reason} fail"
+        ),
+    }
+}
+
+/// After the bus-master clear: the function [`claim`] took, each memory BAR
+/// as `bar<i>=<base>+<len>@<address or none>`, and the command register; or
+/// `at=none` when no function matched; or why none was taken.
+pub fn write_claim(
+    out: &mut impl fmt::Write,
+    arch: &str,
+    attempt: &str,
+    result: Result<Option<&Claim>, &str>,
+) -> fmt::Result {
+    if !valid_attempt(attempt) {
+        return Err(fmt::Error);
+    }
+    write!(out, "FOS_PCI:claim arch={arch} attempt={attempt} ")?;
+    let c = match result {
+        Ok(Some(c)) => c,
+        Ok(None) => return writeln!(out, "at=none ok"),
+        Err(reason) => return writeln!(out, "reason={reason} fail"),
+    };
+    let (f, p) = (c.function.at, &c.function);
+    write!(
+        out,
+        "at={:04x}:{:02x}:{:02x}.{} id={:04x}:{:04x}",
+        c.ecam.segment, f.bus, f.device, f.function, p.vendor, p.device,
+    )?;
+    for (i, (bar, at)) in c.bars.iter().zip(&c.mapped).enumerate() {
+        if let Some(bar) = bar.filter(|b| b.memory) {
+            write!(out, " bar{i}={:#x}+{:#x}@", bar.base, bar.len)?;
+            match at {
+                Some(va) => write!(out, "{va:#x}")?,
+                None => out.write_str("none")?,
+            }
+        }
+    }
+    writeln!(out, " command={:#06x} ok", c.command)
+}
+
+/// Bytes in one sector of the disk a [`Lent`] lends.
+pub const SECTOR: usize = 512;
+/// Pages a [`Lent`] lends the device.
+pub const DISK_PAGES: usize = 4;
+const PAGE: u64 = 4096;
+
+/// FNV-1a, 64 bits: the digest the `FOS_PCI:read` line gives of a sector.
+pub fn fnv1a64(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xCBF2_9CE4_8422_2325, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01B3)
+    })
+}
+
+/// One access a [`Port`] makes to a lent page.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PageAccess<'a> {
+    Read(&'a mut [u8]),
+    Write(&'a [u8]),
+    /// Store little-endian after every earlier write is visible to the
+    /// device.
+    Release(u16),
+    /// Load little-endian; later reads observe what the device wrote before
+    /// it.
+    Acquire(&'a mut u16),
+}
+
+/// The raw accesses a [`Lent`] makes, each at an address it checked.
+/// `register` reaches device memory: inside a memory BAR the claim mapped,
+/// or a configuration dword of the claimed function, `len` bytes (1, 2 or
+/// 4) aligned to their size. `page` reaches inside one lent page, which the
+/// device may also read and write.
+pub trait Port {
+    fn register(&mut self, va: u64, len: u8, store: Option<u32>) -> u32;
+    fn page(&mut self, va: u64, access: PageAccess<'_>);
+}
+
+/// The disk Frame claimed, lent to the boot path for its first read. Every
+/// access is checked: registers inside a mapped memory BAR of the claimed
+/// function, bytes inside one of [`Disk::pages`]. A refused access touches
+/// nothing and returns `None`. After [`Disk::poison`] only clearing bus
+/// mastering is allowed.
+pub trait Disk {
+    fn claim(&self) -> &Claim;
+    /// Page-aligned, distinct and zeroed when lent; addresses are the same
+    /// for the CPU and the device.
+    fn pages(&self) -> [u64; DISK_PAGES];
+    fn read(&mut self, pa: u64, len: u8) -> Option<u32>;
+    fn write(&mut self, pa: u64, len: u8, value: u32) -> Option<()>;
+    fn page_read(&mut self, pa: u64, out: &mut [u8]) -> Option<()>;
+    fn page_write(&mut self, pa: u64, bytes: &[u8]) -> Option<()>;
+    fn store_u16_release(&mut self, pa: u64, value: u16) -> Option<()>;
+    fn load_u16_acquire(&mut self, pa: u64) -> Option<u16>;
+    /// Switch bus mastering on or off, confirmed by readback.
+    fn bus_master(&mut self, on: bool) -> Result<(), PciError>;
+    /// The device may still reach the pages: refuse every later access.
+    fn poison(&mut self);
+    /// What the boot path read: the disk's capacity in sectors and sector 0,
+    /// or why not.
+    fn record(&mut self, read: Result<(u64, &[u8; SECTOR]), &'static str>);
+    /// What the boot path read through `blockd`: its EFI System Partition's
+    /// first block and length, the partition's first block, and the block
+    /// where it reread a sealed bootfs page, or why not.
+    fn record_volume(&mut self, volume: VolumeRead<'_>);
+    /// What the boot path wrote through `blockd`: its data partition's first
+    /// block and length and the record it wrote there, `None` without a
+    /// data partition, or why not.
+    fn record_data(&mut self, data: DataWrite<'_>);
+}
+
+/// What the boot path hands [`Disk::record_data`].
+pub type DataWrite<'a> = Result<Option<(u64, u64, &'a [u8; SECTOR])>, &'static str>;
+
+/// What the boot path wrote through `blockd` on its data partition, as
+/// [`Lent::data`] returns it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Written {
+    /// The partition's first block on the disk.
+    pub first: u64,
+    /// The partition's length in blocks.
+    pub blocks: u64,
+    /// FNV-1a of the record written as the partition's first block.
+    pub digest: u64,
+}
+
+/// What the boot path hands [`Disk::record_volume`]: the partition's first
+/// block and length, the bytes of its first block and the block where a
+/// sealed bootfs page was reread, or why not.
+pub type VolumeRead<'a> = Result<(u64, u64, &'a [u8; SECTOR], Option<u64>), &'static str>;
+
+/// What the boot path read through `blockd` on its EFI System Partition, as
+/// [`Lent::volume`] returns it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Volume {
+    /// The partition's first block on the disk.
+    pub first: u64,
+    /// The partition's length in blocks.
+    pub blocks: u64,
+    /// FNV-1a of the partition's first block.
+    pub digest: u64,
+    /// The volume block where the first page of a sealed bootfs file was
+    /// reread and verified; `None` when the loader handed over no seal.
+    pub bootfs: Option<u64>,
+}
+
+/// A claim lent through a [`Port`] with [`DISK_PAGES`] pages.
+pub struct Lent<P> {
+    claim: Claim,
+    pages: [u64; DISK_PAGES],
+    port: P,
+    poisoned: bool,
+    stopped: bool,
+    read: Option<Result<(u64, u64), &'static str>>,
+    volume: Option<Result<Volume, &'static str>>,
+    data: Option<Result<Option<Written>, &'static str>>,
+}
+
+/// Configuration access to the claimed function's window through a port.
+struct Config<'p, P> {
+    ecam: Ecam,
+    port: &'p mut P,
+}
+
+impl<P: Port> ConfigRead for Config<'_, P> {
+    fn read32(&mut self, f: Function, offset: u16) -> u32 {
+        self.ecam
+            .address(f, offset)
+            .map_or(u32::MAX, |addr| self.port.register(addr, 4, None))
+    }
+}
+
+impl<P: Port> ConfigSpace for Config<'_, P> {
+    fn write32(&mut self, f: Function, offset: u16, value: u32) {
+        if let Some(addr) = self.ecam.address(f, offset) {
+            self.port.register(addr, 4, Some(value));
+        }
+    }
+}
+
+impl<P: Port> Lent<P> {
+    /// Lend `claim` with `pages`, which must be non-zero, page-aligned and
+    /// distinct; each is zeroed. Bus mastering stays off until the borrower
+    /// switches it on.
+    pub fn new(claim: Claim, pages: [u64; DISK_PAGES], mut port: P) -> Option<Self> {
+        for (i, &pa) in pages.iter().enumerate() {
+            if pa == 0
+                || !pa.is_multiple_of(PAGE)
+                || pa.checked_add(PAGE).is_none()
+                || pages[..i].contains(&pa)
+            {
+                return None;
+            }
+        }
+        for &pa in &pages {
+            for chunk in (0..PAGE).step_by(SECTOR) {
+                port.page(pa + chunk, PageAccess::Write(&[0; SECTOR]));
+            }
+        }
+        Some(Self {
+            claim,
+            pages,
+            port,
+            poisoned: false,
+            stopped: false,
+            read: None,
+            volume: None,
+            data: None,
+        })
+    }
+
+    /// End the loan: bus mastering off, confirmed by readback, then what the
+    /// borrower recorded as `(capacity, FNV-1a of sector 0)`.
+    pub fn close(&mut self) -> Result<(u64, u64), &'static str> {
+        self.bus_master(false).map_err(|_| "bus_master_on")?;
+        self.stopped = true;
+        if self.poisoned {
+            return Err("pages_poisoned");
+        }
+        self.read.unwrap_or(Err("not_read"))
+    }
+
+    /// After [`Lent::close`]: what the borrower recorded of its volume.
+    pub fn volume(&self) -> Result<Volume, &'static str> {
+        if !self.stopped {
+            return Err("bus_master_on");
+        }
+        if self.poisoned {
+            return Err("pages_poisoned");
+        }
+        self.volume.unwrap_or(Err("not_read"))
+    }
+
+    /// After [`Lent::close`]: what the borrower recorded of its write.
+    pub fn data(&self) -> Result<Option<Written>, &'static str> {
+        if !self.stopped {
+            return Err("bus_master_on");
+        }
+        if self.poisoned {
+            return Err("pages_poisoned");
+        }
+        self.data.unwrap_or(Err("not_written"))
+    }
+
+    /// `len` bytes at `pa` inside one lent page, unless poisoned.
+    fn in_page(&self, pa: u64, len: usize) -> bool {
+        let Ok(len) = u64::try_from(len) else {
+            return false;
+        };
+        !self.poisoned
+            && pa.checked_add(len).is_some_and(|end| {
+                self.pages
+                    .iter()
+                    .any(|&page| pa >= page && end <= page + PAGE)
+            })
+    }
+
+    fn register_at(&self, pa: u64, len: u8) -> Option<u64> {
+        if self.poisoned {
+            return None;
+        }
+        self.claim.register(pa, len)
+    }
+}
+
+impl<P: Port> Disk for Lent<P> {
+    fn claim(&self) -> &Claim {
+        &self.claim
+    }
+
+    fn pages(&self) -> [u64; DISK_PAGES] {
+        self.pages
+    }
+
+    fn read(&mut self, pa: u64, len: u8) -> Option<u32> {
+        let va = self.register_at(pa, len)?;
+        Some(self.port.register(va, len, None))
+    }
+
+    fn write(&mut self, pa: u64, len: u8, value: u32) -> Option<()> {
+        let va = self.register_at(pa, len)?;
+        if len < 4 && value >> (8 * u32::from(len)) != 0 {
+            return None;
+        }
+        self.port.register(va, len, Some(value));
+        Some(())
+    }
+
+    fn page_read(&mut self, pa: u64, out: &mut [u8]) -> Option<()> {
+        self.in_page(pa, out.len()).then_some(())?;
+        self.port.page(pa, PageAccess::Read(out));
+        Some(())
+    }
+
+    fn page_write(&mut self, pa: u64, bytes: &[u8]) -> Option<()> {
+        self.in_page(pa, bytes.len()).then_some(())?;
+        self.port.page(pa, PageAccess::Write(bytes));
+        Some(())
+    }
+
+    fn store_u16_release(&mut self, pa: u64, value: u16) -> Option<()> {
+        (pa.is_multiple_of(2) && self.in_page(pa, 2)).then_some(())?;
+        self.port.page(pa, PageAccess::Release(value));
+        Some(())
+    }
+
+    fn load_u16_acquire(&mut self, pa: u64) -> Option<u16> {
+        (pa.is_multiple_of(2) && self.in_page(pa, 2)).then_some(())?;
+        let mut value = 0;
+        self.port.page(pa, PageAccess::Acquire(&mut value));
+        Some(value)
+    }
+
+    fn bus_master(&mut self, on: bool) -> Result<(), PciError> {
+        if on && self.poisoned {
+            return Err(PciError::CommandBits(COMMAND_BUS_MASTER));
+        }
+        let mut cfg = Config {
+            ecam: self.claim.ecam,
+            port: &mut self.port,
+        };
+        set_command(&mut cfg, self.claim.function.at, COMMAND_BUS_MASTER, on).map(|_| ())
+    }
+
+    fn poison(&mut self) {
+        self.poisoned = true;
+    }
+
+    fn record(&mut self, read: Result<(u64, &[u8; SECTOR]), &'static str>) {
+        self.read = Some(read.map(|(capacity, sector)| (capacity, fnv1a64(sector))));
+    }
+
+    fn record_volume(&mut self, volume: VolumeRead<'_>) {
+        self.volume = Some(volume.map(|(first, blocks, block, bootfs)| Volume {
+            first,
+            blocks,
+            digest: fnv1a64(block),
+            bootfs,
+        }));
+    }
+
+    fn record_data(&mut self, data: DataWrite<'_>) {
+        self.data = Some(data.map(|d| {
+            d.map(|(first, blocks, record)| Written {
+                first,
+                blocks,
+                digest: fnv1a64(record),
+            })
+        }));
+    }
+}
+
+/// After the boot path's read: the claimed function, the capacity it read
+/// and sector 0's digest, as [`Lent::close`] returns them; or `at=none` when
+/// nothing was claimed; or why not.
+pub fn write_read(
+    out: &mut impl fmt::Write,
+    arch: &str,
+    attempt: &str,
+    read: Result<Option<(&Claim, u64, u64)>, &str>,
+) -> fmt::Result {
+    if !valid_attempt(attempt) {
+        return Err(fmt::Error);
+    }
+    write!(out, "FOS_PCI:read arch={arch} attempt={attempt} ")?;
+    let (c, capacity, digest) = match read {
+        Ok(Some(read)) => read,
+        Ok(None) => return writeln!(out, "at=none ok"),
+        Err(reason) => return writeln!(out, "reason={reason} fail"),
+    };
+    let f = c.function.at;
+    writeln!(
+        out,
+        "at={:04x}:{:02x}:{:02x}.{} sector=0 capacity={capacity} fnv1a64={digest:016x} ok",
+        c.ecam.segment, f.bus, f.device, f.function,
+    )
+}
+
+/// After the boot path's read: the claimed function's EFI System Partition
+/// as `blockd` found it, the digest of its first block, the two requests
+/// `blockd` refused, and the volume block where a sealed bootfs page was
+/// reread (`unsealed` without a seal), as [`Lent::volume`] returns them; or
+/// `at=none` when nothing was claimed; or why not.
+pub fn write_volume(
+    out: &mut impl fmt::Write,
+    arch: &str,
+    attempt: &str,
+    volume: Result<Option<(&Claim, Volume)>, &str>,
+) -> fmt::Result {
+    if !valid_attempt(attempt) {
+        return Err(fmt::Error);
+    }
+    write!(out, "FOS_PCI:volume arch={arch} attempt={attempt} ")?;
+    let (c, v) = match volume {
+        Ok(Some(volume)) => volume,
+        Ok(None) => return writeln!(out, "at=none ok"),
+        Err(reason) => return writeln!(out, "reason={reason} fail"),
+    };
+    let f = c.function.at;
+    write!(
+        out,
+        "at={:04x}:{:02x}:{:02x}.{} esp={}+{} fnv1a64={:016x} beyond=out_of_range write=denied ",
+        c.ecam.segment, f.bus, f.device, f.function, v.first, v.blocks, v.digest,
+    )?;
+    match v.bootfs {
+        Some(block) => writeln!(out, "bootfs={block} ok"),
+        None => writeln!(out, "bootfs=unsealed ok"),
+    }
+}
+
+/// After the boot path's write: the claimed function's data partition, the
+/// digest of the record written as its first block, its flush held until the
+/// write was on the device, the read back, and the write past the partition
+/// `blockd` refused, as [`Lent::data`] returns them; `data=none` without a
+/// data partition; or `at=none` when nothing was claimed; or why not.
+pub fn write_data(
+    out: &mut impl fmt::Write,
+    arch: &str,
+    attempt: &str,
+    data: Result<Option<(&Claim, Option<Written>)>, &str>,
+) -> fmt::Result {
+    if !valid_attempt(attempt) {
+        return Err(fmt::Error);
+    }
+    write!(out, "FOS_PCI:write arch={arch} attempt={attempt} ")?;
+    let (c, written) = match data {
+        Ok(Some(data)) => data,
+        Ok(None) => return writeln!(out, "at=none ok"),
+        Err(reason) => return writeln!(out, "reason={reason} fail"),
+    };
+    let f = c.function.at;
+    write!(
+        out,
+        "at={:04x}:{:02x}:{:02x}.{} ",
+        c.ecam.segment, f.bus, f.device, f.function
+    )?;
+    match written {
+        Some(w) => writeln!(
+            out,
+            "data={}+{} fnv1a64={:016x} flush=held_until_persisted readback=match beyond=out_of_range ok",
+            w.first, w.blocks, w.digest,
+        ),
+        None => writeln!(out, "data=none ok"),
     }
 }
 
@@ -465,7 +1152,9 @@ fn probe(cfg: &mut impl ConfigSpace, f: Function, offset: u16) -> (u32, u32) {
 }
 
 /// Size the six BARs of a type 0 function with decoding disabled, restoring
-/// every register. A BAR that reads back no size bits is absent.
+/// every register. A BAR that reads back no size bits is absent. A memory
+/// BAR at 0 is unassigned; an I/O BAR may sit at bus address 0, where a host
+/// bridge translates I/O space (Arm `virt` under EDK2 puts one there).
 pub fn size_bars(cfg: &mut impl ConfigSpace, f: Function) -> Result<[Option<Bar>; 6], PciError> {
     if (cfg.read32(f, 0x0C) >> 16) as u8 & 0x7F != 0 {
         return Err(PciError::NotType0(f));
@@ -555,7 +1244,7 @@ fn check(
     if len == 0 || !len.is_power_of_two() {
         return Err(PciError::BarSize(index));
     }
-    if base == 0 {
+    if base == 0 && memory {
         return Err(PciError::Unassigned(index));
     }
     if !base.is_multiple_of(len) {

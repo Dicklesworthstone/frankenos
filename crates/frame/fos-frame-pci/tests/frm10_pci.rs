@@ -4,10 +4,14 @@
 //! restored. Simulated evidence only.
 
 use fos_frame_pci::{
-    Bar, COMMAND_BUS_MASTER, COMMAND_INTX_DISABLE, COMMAND_IO, COMMAND_MEMORY, ConfigRead,
-    ConfigSpace, Ecam, Function, Isolation, MAX_ECAM, PciError, Present, config_bytes,
-    discover_mcfg, enumerate, isolation, parse_mcfg, requester_id, set_command, size_bars,
+    Bar, COMMAND_BUS_MASTER, COMMAND_INTX_DISABLE, COMMAND_IO, COMMAND_MEMORY, Claim, ClaimError,
+    ConfigRead, ConfigSpace, DISK_PAGES, Disk, Ecam, Function, Isolation, Lent, MAX_ECAM,
+    MAX_FUNCTIONS, PageAccess, PciError, Port, Present, QuiesceError, SECTOR, VIRTIO_BLK, Volume,
+    Written, claim, config_bytes, discover_mcfg, enumerate, fnv1a64, isolation, parse_mcfg,
+    quiesce, requester_id, set_command, size_bars, write_claim, write_data, write_quiesce,
+    write_read, write_volume,
 };
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 /// A memory BAR's writable bits for a power-of-two size.
@@ -663,6 +667,448 @@ fn frm10_command_readback_must_show_the_change() {
     assert_eq!(bus.violations, Vec::<String>::new());
 }
 
+/// Physical ECAM accesses through `window()` onto the bus model. An address
+/// outside the window fails the test.
+fn physical(bus: &RefCell<Bus>) -> (impl FnMut(u64) -> u32 + '_, impl FnMut(u64, u32) + '_) {
+    let decode = |addr: u64| {
+        let w = window();
+        let off = addr
+            .checked_sub(w.base)
+            .filter(|&o| o < w.span())
+            .expect("access outside the window");
+        let f = at(
+            w.start_bus + (off >> 20) as u8,
+            ((off >> 15) & 31) as u8,
+            ((off >> 12) & 7) as u8,
+        );
+        (f, (off & 0xFFF) as u16)
+    };
+    (
+        move |addr| {
+            let (f, offset) = decode(addr);
+            bus.borrow_mut().read32(f, offset)
+        },
+        move |addr, value| {
+            let (f, offset) = decode(addr);
+            bus.borrow_mut().write32(f, offset, value);
+        },
+    )
+}
+
+#[test]
+fn frm10_quiesce_clears_bus_mastering_on_every_function_reached() {
+    // Every function the scan reaches gets one command write: bus master
+    // off, decoding and the pending master abort kept. The stray function
+    // behind a single-function device is never reached.
+    let cell = RefCell::new(q35());
+    let found = present(&mut cell.borrow_mut());
+    let (read, write) = physical(&cell);
+    assert_eq!(
+        quiesce(&[None, Some(window())], read, write),
+        Ok(found.len())
+    );
+    let bus = cell.into_inner();
+    for (f, func) in &bus.funcs {
+        let reached = found.iter().any(|p| p.at == *f);
+        let want = if reached { 0x2010_0003 } else { 0x2010_0007 };
+        assert_eq!(func.regs[1], want, "{f:?}");
+    }
+    assert_eq!(bus.writes, found.len());
+    assert_eq!(bus.violations, Vec::<String>::new());
+
+    // Bus mastering that stays on, and a function gone at its write, are
+    // each refused; the first in scan order is reported and the pass goes
+    // on to the functions after it.
+    let mut bus = q35();
+    bus.funcs.get_mut(&RNG).unwrap().stuck = (0x4, 0x4);
+    bus.funcs.get_mut(&at(2, 0, 0)).unwrap().vanish = true;
+    let cell = RefCell::new(bus);
+    let (read, write) = physical(&cell);
+    let stuck = PciError::CommandStuck {
+        at: RNG,
+        wanted: 0x0003,
+        read: 0x0007,
+    };
+    assert_eq!(
+        quiesce(&[Some(window())], read, write),
+        Err(QuiesceError::Command(stuck))
+    );
+    let bus = cell.into_inner();
+    assert!(!bus.funcs.contains_key(&at(2, 0, 0)));
+    assert_eq!(bus.funcs[&at(0, 1, 2)].regs[1], 0x2010_0003);
+    let mut bus = q35();
+    bus.funcs.get_mut(&at(2, 0, 0)).unwrap().vanish = true;
+    let cell = RefCell::new(bus);
+    let (read, write) = physical(&cell);
+    assert_eq!(
+        quiesce(&[Some(window())], read, write),
+        Err(QuiesceError::Command(PciError::Absent(at(2, 0, 0))))
+    );
+
+    // Each window reaches only its own buses, and the counts add up.
+    let bus0 = Ecam {
+        end_bus: 0,
+        ..window()
+    };
+    let rest = Ecam {
+        base: window().base + (1 << 20),
+        start_bus: 1,
+        ..window()
+    };
+    let cell = RefCell::new(q35());
+    let (read, write) = physical(&cell);
+    assert_eq!(quiesce(&[Some(bus0)], read, write), Ok(found.len() - 1));
+    assert_eq!(cell.borrow().funcs[&at(2, 0, 0)].regs[1], 0x2010_0007);
+    let (read, write) = physical(&cell);
+    assert_eq!(
+        quiesce(&[Some(bus0), None, Some(rest)], read, write),
+        Ok(found.len())
+    );
+    assert_eq!(cell.borrow().funcs[&at(2, 0, 0)].regs[1], 0x2010_0003);
+    let (read, write) = physical(&cell);
+    assert_eq!(quiesce(&[None, None], read, write), Ok(0));
+
+    // A window holding more functions than the list: every listed function
+    // is cleared and the one past the limit is reported unreached.
+    for (functions, want) in [
+        (MAX_FUNCTIONS, Ok(MAX_FUNCTIONS)),
+        (MAX_FUNCTIONS + 1, Err(QuiesceError::Full(window()))),
+    ] {
+        let mut crowded = Bus::default();
+        for n in 0..functions as u8 {
+            crowded.funcs.insert(
+                at(n / 32, n % 32, 0),
+                Func::new(0x1AF4, 0x1001, 0x01_00_00, 0),
+            );
+        }
+        let cell = RefCell::new(crowded);
+        let (read, write) = physical(&cell);
+        assert_eq!(quiesce(&[Some(window())], read, write), want);
+        let on: Vec<Function> = cell
+            .borrow()
+            .funcs
+            .iter()
+            .filter(|(_, func)| func.regs[1] & 0x4 != 0)
+            .map(|(&f, _)| f)
+            .collect();
+        let unreached = if want.is_ok() {
+            vec![]
+        } else {
+            vec![at(2, 0, 0)]
+        };
+        assert_eq!(on, unreached);
+    }
+
+    // The closing line and its reasons.
+    let mut line = String::new();
+    write_quiesce(&mut line, "x86_64", "a-1", Ok(7)).unwrap();
+    write_quiesce(&mut line, "aarch64", "b.2", Err("bus_master_stuck")).unwrap();
+    assert_eq!(
+        line,
+        "FOS_PCI:quiesce arch=x86_64 attempt=a-1 functions=7 bus_master=0 ok\n\
+         FOS_PCI:quiesce arch=aarch64 attempt=b.2 reason=bus_master_stuck fail\n"
+    );
+    let long = "x".repeat(65);
+    for bad in ["", "a b", long.as_str()] {
+        assert!(write_quiesce(&mut line, "x86_64", bad, Ok(0)).is_err());
+    }
+    for (error, reason) in [
+        (QuiesceError::Full(window()), "inventory_full"),
+        (QuiesceError::Command(stuck), "bus_master_stuck"),
+        (
+            QuiesceError::Command(PciError::Absent(RNG)),
+            "function_vanished",
+        ),
+        (
+            QuiesceError::Command(PciError::CommandBits(8)),
+            "command_refused",
+        ),
+    ] {
+        assert_eq!(error.reason(), reason);
+    }
+}
+
+/// A transitional virtio-blk as Arm's virt leaves it after the bus-master
+/// clear: I/O BAR0 at bus address 0, BAR1 below 4 GiB, BAR4 at 512 GiB, I/O
+/// decoding on and memory decoding off.
+fn virt_blk() -> Func {
+    let mut blk = Func::new(0x1AF4, 0x1001, 0x01_00_00, 0)
+        .io_bar(0, 0, 0x40)
+        .mem32(1, 0x1000_0000, 0x1000)
+        .mem64(4, 0x80_0000_0000, 0x4000, true);
+    blk.regs[1] = 0x2010_0001;
+    blk
+}
+
+fn regs(bus: &Bus) -> BTreeMap<Function, [u32; 64]> {
+    bus.funcs.iter().map(|(&f, func)| (f, func.regs)).collect()
+}
+
+/// Configuration dwords as the bytes [`config_bytes`] reads.
+fn bytes(regs: &[u32; 64]) -> [u8; 256] {
+    let mut out = [0; 256];
+    for (chunk, reg) in out.chunks_mut(4).zip(regs) {
+        chunk.copy_from_slice(&reg.to_le_bytes());
+    }
+    out
+}
+
+#[test]
+fn frm10_claim_sizes_maps_and_decodes_the_first_virtio_blk() {
+    // The first disk in window order is sized with decoding off, offered
+    // memory BAR by memory BAR, and given memory decoding; bus mastering
+    // stays off and every BAR keeps its value. A later disk is untouched.
+    let blk = at(0, 1, 0);
+    let mut bus = Bus::default();
+    bus.funcs
+        .insert(at(0, 0, 0), Func::new(0x1B36, 0x0008, 0x06_00_00, 0));
+    bus.funcs.insert(blk, virt_blk());
+    bus.funcs.insert(at(3, 0, 0), virt_blk());
+    let before = regs(&bus);
+    let cell = RefCell::new(bus);
+    let (read, write) = physical(&cell);
+    let mut offered = Vec::new();
+    let remap = |bar: &Bar| {
+        offered.push(*bar);
+        (bar.base >= 1 << 39).then_some(0x7F_C000_0000)
+    };
+    let result = claim(&[None, Some(window())], &VIRTIO_BLK, read, write, remap);
+    let bar = |base, len, memory, prefetchable| {
+        Some(Bar {
+            base,
+            len,
+            memory,
+            prefetchable,
+        })
+    };
+    let bars = [
+        bar(0, 0x40, false, false),
+        bar(0x1000_0000, 0x1000, true, false),
+        None,
+        None,
+        bar(0x80_0000_0000, 0x4000, true, true),
+        None,
+    ];
+    let want = Claim {
+        ecam: window(),
+        function: Present {
+            at: blk,
+            vendor: 0x1AF4,
+            device: 0x1001,
+            class: 0x01_00_00,
+            header: 0,
+        },
+        bars,
+        mapped: [None, None, None, None, Some(0x7F_C000_0000), None],
+        command: 0x0003,
+        config: bytes(&{
+            let mut decoded = virt_blk().regs;
+            decoded[1] = 0x2010_0003;
+            decoded
+        }),
+    };
+    assert_eq!(result, Ok(Some(want)));
+    assert_eq!(offered, [bars[1].unwrap(), bars[4].unwrap()]);
+    let bus = cell.into_inner();
+    assert_eq!(bus.violations, Vec::<String>::new());
+    let mut changed = before.clone();
+    changed.get_mut(&blk).unwrap()[1] = 0x2010_0003;
+    assert_eq!(regs(&bus), changed);
+
+    // Windows are searched in their order: the disk on a later bus first.
+    let rest = Ecam {
+        base: window().base + (1 << 20),
+        start_bus: 1,
+        ..window()
+    };
+    let bus0 = Ecam {
+        end_bus: 0,
+        ..window()
+    };
+    let mut bus = Bus::default();
+    bus.funcs.insert(blk, virt_blk());
+    bus.funcs.insert(at(3, 0, 0), virt_blk());
+    let cell = RefCell::new(bus);
+    let (read, write) = physical(&cell);
+    let found = claim(&[Some(rest), Some(bus0)], &VIRTIO_BLK, read, write, |b| {
+        Some(b.base)
+    });
+    assert_eq!(found.unwrap().unwrap().function.at, at(3, 0, 0));
+    assert_eq!(cell.borrow().funcs[&blk].regs[1], 0x2010_0001);
+    // A window without the disk is passed over for the next.
+    let mut bus = Bus::default();
+    bus.funcs.insert(at(3, 0, 0), virt_blk());
+    let cell = RefCell::new(bus);
+    let (read, write) = physical(&cell);
+    let later = claim(&[Some(bus0), Some(rest)], &VIRTIO_BLK, read, write, |b| {
+        Some(b.base)
+    });
+    assert_eq!(later.unwrap().unwrap().function.at, at(3, 0, 0));
+
+    // The modern ID is taken too; other virtio functions are not.
+    let mut bus = q35();
+    bus.funcs.insert(
+        at(2, 0, 0),
+        virt_blk().mem64(4, 0xC0_0000_0000, 0x4000, true),
+    );
+    bus.funcs.get_mut(&at(2, 0, 0)).unwrap().regs[0] = 0x1042_1AF4;
+    let cell = RefCell::new(bus);
+    let (read, write) = physical(&cell);
+    let modern = claim(&[Some(window())], &VIRTIO_BLK, read, write, |b| {
+        Some(b.base)
+    });
+    let modern = modern.unwrap().unwrap();
+    assert_eq!(
+        (modern.function.at, modern.function.device),
+        (at(2, 0, 0), 0x1042)
+    );
+    assert_eq!(cell.borrow().funcs[&RNG].regs[1], 0x2010_0007);
+
+    // No disk: nothing written, nothing offered.
+    let cell = RefCell::new(q35_virtio());
+    cell.borrow_mut()
+        .funcs
+        .retain(|_, f| ![0x1001_1AF4, 0x1042_1AF4].contains(&f.regs[0]));
+    let (read, write) = physical(&cell);
+    let none = claim(&[Some(window())], &VIRTIO_BLK, read, write, |_| {
+        panic!("offered a BAR")
+    });
+    assert_eq!((none, cell.borrow().writes), (Ok(None), 0));
+
+    // Each refusal leaves every register as it was: no BAR maps (q35's
+    // disk has none, or the arch maps neither), sizing refuses, or the
+    // device keeps memory decoding off.
+    let unassigned = virt_blk().mem32(1, 0, 0x1000);
+    let mut deaf = virt_blk();
+    deaf.stuck = (0x2, 0x0);
+    let stuck = PciError::CommandStuck {
+        at: blk,
+        wanted: 0x0003,
+        read: 0x0001,
+    };
+    for (name, func, map, want) in [
+        ("no BAR maps", virt_blk(), false, ClaimError::Unmapped),
+        (
+            "memory BAR at 0",
+            unassigned,
+            true,
+            ClaimError::Bars(PciError::Unassigned(1)),
+        ),
+        ("decoding stays off", deaf, true, ClaimError::Decode(stuck)),
+    ] {
+        let mut bus = Bus::default();
+        bus.funcs.insert(blk, func);
+        let before = regs(&bus);
+        let cell = RefCell::new(bus);
+        let (read, write) = physical(&cell);
+        let mut offered = 0;
+        let result = claim(&[Some(window())], &VIRTIO_BLK, read, write, |b| {
+            offered += 1;
+            map.then_some(b.base)
+        });
+        assert_eq!(result, Err(want), "{name}");
+        let bus = cell.into_inner();
+        assert_eq!(regs(&bus), before, "{name}");
+        assert_eq!(bus.violations, Vec::<String>::new(), "{name}");
+        let sized = !matches!(want, ClaimError::Bars(_));
+        assert_eq!(offered, if sized { 2 } else { 0 }, "{name}");
+    }
+    let cell = RefCell::new(q35());
+    let (read, write) = physical(&cell);
+    let bare = claim(&[Some(window())], &VIRTIO_BLK, read, write, |b| {
+        Some(b.base)
+    });
+    assert_eq!(bare, Err(ClaimError::Unmapped));
+
+    // Past the listing limit a disk may be missed: refused, unless one of
+    // the listed functions is the disk. At the limit nothing is missed.
+    let mut full = Bus::default();
+    for n in 0..MAX_FUNCTIONS as u8 {
+        full.funcs.insert(
+            at(n / 32, n % 32, 0),
+            Func::new(0x1AF4, 0x1005, 0x00_FF_00, 0),
+        );
+    }
+    let cell = RefCell::new(full);
+    let (read, write) = physical(&cell);
+    let none = claim(&[Some(window())], &VIRTIO_BLK, read, write, |b| {
+        Some(b.base)
+    });
+    assert_eq!(none, Ok(None));
+    for (first_is_disk, want_full) in [(false, true), (true, false)] {
+        let mut crowded = Bus::default();
+        for n in 0..=MAX_FUNCTIONS as u8 {
+            crowded.funcs.insert(
+                at(n / 32, n % 32, 0),
+                Func::new(0x1AF4, 0x1005, 0x00_FF_00, 0),
+            );
+        }
+        if first_is_disk {
+            crowded.funcs.insert(at(0, 0, 0), virt_blk());
+        }
+        let cell = RefCell::new(crowded);
+        let (read, write) = physical(&cell);
+        let result = claim(&[Some(window())], &VIRTIO_BLK, read, write, |b| {
+            Some(b.base)
+        });
+        assert_eq!(result == Err(ClaimError::Full(window())), want_full);
+        assert_eq!(result.is_ok(), !want_full);
+    }
+
+    // The line: memory BARs only, with where the CPU reaches each.
+    let mut line = String::new();
+    write_claim(&mut line, "aarch64", "a-1", Ok(Some(&want))).unwrap();
+    write_claim(&mut line, "x86_64", "b.2", Ok(None)).unwrap();
+    write_claim(&mut line, "x86_64", "c", Err("bars_unmapped")).unwrap();
+    assert_eq!(
+        line,
+        "FOS_PCI:claim arch=aarch64 attempt=a-1 at=0000:00:01.0 id=1af4:1001 \
+         bar1=0x10000000+0x1000@none bar4=0x8000000000+0x4000@0x7fc0000000 command=0x0003 ok\n\
+         FOS_PCI:claim arch=x86_64 attempt=b.2 at=none ok\n\
+         FOS_PCI:claim arch=x86_64 attempt=c reason=bars_unmapped fail\n"
+    );
+    let long = "x".repeat(65);
+    for bad in ["", "a b", long.as_str()] {
+        let mut out = String::new();
+        assert!(write_claim(&mut out, "x86_64", bad, Ok(None)).is_err());
+        assert!(out.is_empty());
+    }
+    // The longest line six 32-bit BARs make fits the 384-byte marker buffer.
+    let widest = Claim {
+        ecam: Ecam {
+            segment: 0xFFFF,
+            ..window()
+        },
+        function: Present {
+            at: at(255, 31, 7),
+            ..want.function
+        },
+        bars: [bar(0x8000_0000, 0x8000_0000, true, false); 6],
+        mapped: [Some(0x8000_0000); 6],
+        command: 0xFFFF,
+        config: [0xFF; 256],
+    };
+    let mut out = String::new();
+    write_claim(&mut out, "aarch64", &"y".repeat(64), Ok(Some(&widest))).unwrap();
+    assert!(out.len() <= 384, "{}", out.len());
+    for (error, reason) in [
+        (ClaimError::Full(window()), "inventory_full"),
+        (ClaimError::Bars(PciError::Unassigned(1)), "bars_refused"),
+        (ClaimError::Unmapped, "bars_unmapped"),
+        (ClaimError::Decode(stuck), "decode_stuck"),
+        (
+            ClaimError::Decode(PciError::Absent(blk)),
+            "function_vanished",
+        ),
+        (
+            ClaimError::Decode(PciError::CommandBits(8)),
+            "command_refused",
+        ),
+    ] {
+        assert_eq!(error.reason(), reason);
+    }
+}
+
 const ROOT_PORT: u8 = 4;
 const UPSTREAM: u8 = 5;
 const DOWNSTREAM: u8 = 6;
@@ -1314,4 +1760,452 @@ fn frm10_mcfg_discovery_refuses_bad_tables() {
         with_xsdt(sdt(b"XSDT", &0x1234_0000u64.to_le_bytes())),
         Err(PciError::Unreadable(0x1234_0000))
     );
+}
+
+/// Frame's side of a loan as a model: configuration dwords in the window go
+/// to the bus; any other register is device memory, logged; lent pages are
+/// byte arrays.
+#[derive(Default)]
+struct Seen {
+    mmio: Vec<(u64, u8, Option<u32>)>,
+    pages: BTreeMap<u64, [u8; 4096]>,
+    page_log: Vec<(u64, String)>,
+}
+
+struct ModelPort<'b> {
+    read: Box<dyn FnMut(u64) -> u32 + 'b>,
+    write: Box<dyn FnMut(u64, u32) + 'b>,
+    seen: &'b RefCell<Seen>,
+}
+
+fn model<'b>(bus: &'b RefCell<Bus>, seen: &'b RefCell<Seen>) -> ModelPort<'b> {
+    let (read, write) = physical(bus);
+    ModelPort {
+        read: Box::new(read),
+        write: Box::new(write),
+        seen,
+    }
+}
+
+fn seen(extra: &[u64]) -> RefCell<Seen> {
+    RefCell::new(Seen {
+        pages: LENT
+            .iter()
+            .chain(extra)
+            .map(|&pa| (pa, [0xAA; 4096]))
+            .collect(),
+        ..Seen::default()
+    })
+}
+
+impl Port for ModelPort<'_> {
+    fn register(&mut self, va: u64, len: u8, store: Option<u32>) -> u32 {
+        let w = window();
+        if (w.base..w.base + w.span()).contains(&va) {
+            assert_eq!(len, 4);
+            return match store {
+                None => (self.read)(va),
+                Some(value) => {
+                    (self.write)(va, value);
+                    0
+                }
+            };
+        }
+        self.seen.borrow_mut().mmio.push((va, len, store));
+        0x5A5A_5A5A >> (32 - 8 * u32::from(len))
+    }
+
+    fn page(&mut self, va: u64, access: PageAccess<'_>) {
+        let base = va & !0xFFF;
+        let at = (va - base) as usize;
+        let mut seen = self.seen.borrow_mut();
+        let page = seen.pages.get_mut(&base).expect("page not lent");
+        let kind = match access {
+            PageAccess::Read(out) => {
+                out.copy_from_slice(&page[at..at + out.len()]);
+                "read"
+            }
+            PageAccess::Write(bytes) => {
+                page[at..at + bytes.len()].copy_from_slice(bytes);
+                "write"
+            }
+            PageAccess::Release(value) => {
+                page[at..at + 2].copy_from_slice(&value.to_le_bytes());
+                "release"
+            }
+            PageAccess::Acquire(out) => {
+                *out = u16::from_le_bytes([page[at], page[at + 1]]);
+                "acquire"
+            }
+        };
+        seen.page_log.push((va, kind.to_string()));
+    }
+}
+
+const LENT: [u64; DISK_PAGES] = [0x4000_0000, 0x4000_3000, 0x4000_1000, 0x7000_0000];
+
+/// The claimed virt disk, BAR4 remapped and BAR1 left unmapped.
+fn lent_claim(blk: Function) -> Claim {
+    let bar = |base, len, memory| {
+        Some(Bar {
+            base,
+            len,
+            memory,
+            prefetchable: false,
+        })
+    };
+    Claim {
+        ecam: window(),
+        function: Present {
+            at: blk,
+            vendor: 0x1AF4,
+            device: 0x1001,
+            class: 0x01_00_00,
+            header: 0,
+        },
+        bars: [
+            bar(0, 0x40, false),
+            bar(0x1000_0000, 0x1000, true),
+            None,
+            None,
+            bar(0x80_0000_0000, 0x4000, true),
+            None,
+        ],
+        mapped: [None, None, None, None, Some(0x7F_C000_0000), None],
+        command: 0x0003,
+        config: [0; 256],
+    }
+}
+
+#[test]
+fn frm10_lent_disk_checks_every_access_and_ends_with_bus_mastering_off() {
+    let blk = at(0, 1, 0);
+    let mut bus = Bus::default();
+    let mut decoded = virt_blk();
+    decoded.regs[1] = 0x2010_0003;
+    bus.funcs.insert(blk, decoded);
+    let cell = RefCell::new(bus);
+    let record = seen(&[0x4000_2000]);
+    let model = || model(&cell, &record);
+    let claimed = lent_claim(blk);
+
+    // Pages must be non-zero, aligned, distinct and end below 2^64.
+    for pages in [
+        [0, LENT[1], LENT[2], LENT[3]],
+        [LENT[0] + 8, LENT[1], LENT[2], LENT[3]],
+        [LENT[0], LENT[1], LENT[0], LENT[3]],
+        [LENT[0], LENT[1], LENT[2], !0xFFF],
+    ] {
+        assert!(Lent::new(claimed, pages, model()).is_none());
+    }
+    assert!(record.borrow().page_log.is_empty());
+    let mut lent = Lent::new(claimed, LENT, model()).unwrap();
+    assert_eq!(lent.claim(), &claimed);
+    assert_eq!(lent.pages(), LENT);
+
+    // Registers: inside a mapped memory BAR, aligned to a size of 1, 2 or 4.
+    assert_eq!(lent.read(0x80_0000_0010, 4), Some(0x5A5A_5A5A));
+    assert_eq!(lent.read(0x80_0000_3FFF, 1), Some(0x5A));
+    assert_eq!(lent.write(0x80_0000_3FFE, 2, 0xFFFF), Some(()));
+    assert_eq!(lent.write(0x80_0000_0000, 1, 0xFF), Some(()));
+    for (pa, len) in [
+        (0x80_0000_3FFE, 4),
+        (0x80_0000_4000, 1),
+        (0x7F_FFFF_FFFC, 4),
+        (0x80_0000_0011, 4),
+        (0x80_0000_0011, 2),
+        (0x80_0000_0010, 3),
+        (0x80_0000_0010, 8),
+        (0x80_0000_0010, 0),
+        (0x1000_0000, 4),
+        (0x10, 4),
+        (u64::MAX - 1, 2),
+    ] {
+        assert_eq!(lent.read(pa, len), None, "{pa:#x}+{len}");
+        assert_eq!(lent.write(pa, len, 0), None, "{pa:#x}+{len}");
+    }
+    assert_eq!(lent.write(0x80_0000_0000, 1, 0x100), None);
+    assert_eq!(lent.write(0x80_0000_0000, 2, 0x1_0000), None);
+    assert!(claimed.reaches(0x80_0000_0000, 0x4000));
+    assert!(!claimed.reaches(0x80_0000_0000, 0x4001));
+    assert!(!claimed.reaches(0x80_0000_0000, 0));
+    assert!(!claimed.reaches(0x1000_0000, 4));
+    assert!(!claimed.reaches(u64::MAX, 2));
+
+    // Pages: inside one lent page; u16 accesses aligned.
+    let mut got = [0xEEu8; 16];
+    assert_eq!(lent.page_read(LENT[1] + 0xFF0, &mut got), Some(()));
+    assert_eq!(got, [0; 16], "lent pages start zeroed");
+    assert_eq!(lent.page_write(LENT[1] + 0xFFE, &[1, 2]), Some(()));
+    assert_eq!(lent.store_u16_release(LENT[3] + 2, 0xBEEF), Some(()));
+    assert_eq!(lent.load_u16_acquire(LENT[3] + 2), Some(0xBEEF));
+    assert_eq!(lent.page_read(LENT[3] + 2, &mut got[..2]), Some(()));
+    assert_eq!(got[..2], [0xEF, 0xBE]);
+    for (pa, len) in [
+        (LENT[1] + 0xFFF, 2),
+        // Two adjacent lent pages are still two pages.
+        (LENT[0] + 0xFFF, 2),
+        (LENT[3] + 0x1000, 1),
+        (0x4000_2000, 1),
+        (LENT[0] - 1, 1),
+        (u64::MAX, 1),
+    ] {
+        assert_eq!(lent.page_read(pa, &mut got[..len]), None, "{pa:#x}");
+        assert_eq!(lent.page_write(pa, &got[..len]), None, "{pa:#x}");
+    }
+    assert_eq!(lent.store_u16_release(LENT[3] + 1, 1), None);
+    assert_eq!(lent.load_u16_acquire(LENT[3] + 1), None);
+    assert_eq!(lent.store_u16_release(LENT[3] + 0xFFF, 1), None);
+
+    // Bus mastering by readback; only the command register changes.
+    let before = regs(&cell.borrow());
+    assert_eq!(lent.bus_master(true), Ok(()));
+    assert_eq!(regs(&cell.borrow())[&blk][1], 0x2010_0007);
+    let sector = [0x33u8; SECTOR];
+    lent.record_volume(Ok((2048, 6144, &sector, Some(79))));
+    assert_eq!(lent.volume(), Err("bus_master_on"), "before closing");
+    assert_eq!(lent.data(), Err("bus_master_on"), "before closing");
+    assert_eq!(lent.close(), Err("not_read"));
+    assert_eq!(lent.data(), Err("not_written"));
+    let record = [0x44u8; SECTOR];
+    lent.record_data(Ok(Some((8192, 1024, &record))));
+    let written = Written {
+        first: 8192,
+        blocks: 1024,
+        digest: fnv1a64(&record),
+    };
+    assert_eq!(lent.data(), Ok(Some(written)));
+    lent.record_data(Ok(None));
+    assert_eq!(lent.data(), Ok(None));
+    lent.record_data(Err("data_flush"));
+    assert_eq!(lent.data(), Err("data_flush"));
+    assert_eq!(regs(&cell.borrow()), before, "closing clears bus mastering");
+    let volume = Volume {
+        first: 2048,
+        blocks: 6144,
+        digest: fnv1a64(&sector),
+        bootfs: Some(79),
+    };
+    assert_eq!(lent.volume(), Ok(volume));
+    lent.record(Ok((8192, &sector)));
+    assert_eq!(lent.close(), Ok((8192, fnv1a64(&sector))));
+    lent.record(Err("probe_timeout"));
+    assert_eq!(lent.close(), Err("probe_timeout"));
+    lent.record_volume(Err("volume_gpt"));
+    assert_eq!(lent.volume(), Err("volume_gpt"));
+
+    // Poisoned: nothing more reaches the device or the pages, and bus
+    // mastering can only be cleared.
+    lent.bus_master(true).unwrap();
+    lent.poison();
+    let writes = cell.borrow().writes;
+    assert!(lent.bus_master(true).is_err());
+    assert_eq!(cell.borrow().writes, writes);
+    assert_eq!(lent.read(0x80_0000_0010, 4), None);
+    assert_eq!(lent.write(0x80_0000_0010, 4, 0), None);
+    assert_eq!(lent.page_read(LENT[0], &mut got[..1]), None);
+    assert_eq!(lent.page_write(LENT[0], &[1]), None);
+    assert_eq!(lent.store_u16_release(LENT[0], 1), None);
+    assert_eq!(lent.load_u16_acquire(LENT[0]), None);
+    assert_eq!(lent.close(), Err("pages_poisoned"));
+    assert_eq!(lent.volume(), Err("pages_poisoned"));
+    assert_eq!(lent.data(), Err("pages_poisoned"));
+    assert_eq!(regs(&cell.borrow()), before);
+
+    // A function whose bus mastering will not clear keeps the loan failed.
+    cell.borrow_mut().funcs.get_mut(&blk).unwrap().stuck =
+        (u32::from(COMMAND_BUS_MASTER), u32::from(COMMAND_BUS_MASTER));
+    let mut stuck = Lent::new(claimed, LENT, model()).unwrap();
+    assert_eq!(stuck.volume(), Err("bus_master_on"));
+    stuck.record(Ok((8192, &sector)));
+    stuck.record_volume(Ok((2048, 6144, &sector, None)));
+    stuck.record_data(Ok(Some((8192, 1024, &record))));
+    assert_eq!(stuck.close(), Err("bus_master_on"));
+    assert_eq!(stuck.volume(), Err("bus_master_on"));
+    assert_eq!(stuck.data(), Err("bus_master_on"));
+    drop((lent, stuck));
+    assert_eq!(cell.into_inner().violations, Vec::<String>::new());
+}
+
+#[test]
+fn frm10_lent_disk_reaches_only_what_it_checked() {
+    // Every raw access the port sees is one the loan allowed: zeroing at
+    // lending, then exactly the accesses asked for, at the remapped address.
+    let blk = at(0, 1, 0);
+    // An I/O BAR is never reached, even with an address beside it.
+    let mut io = lent_claim(blk);
+    io.bars[0] = Some(Bar {
+        base: 0x1000,
+        len: 0x40,
+        memory: false,
+        prefetchable: false,
+    });
+    io.mapped[0] = Some(0x1000);
+    assert!(!io.reaches(0x1000, 4));
+    assert_eq!(io.register(0x1000, 4), None);
+    assert_eq!(io.register(0x80_0000_1000, 4), Some(0x7F_C000_1000));
+    let mut bus = Bus::default();
+    bus.funcs.insert(blk, virt_blk());
+    let cell = RefCell::new(bus);
+    let record = seen(&[0x4000_2000]);
+    let mut lent = Lent::new(lent_claim(blk), LENT, model(&cell, &record)).unwrap();
+    lent.read(0x80_0000_1000, 2);
+    lent.write(0x80_0000_3000, 4, 7);
+    lent.read(0x1000_0000, 4);
+    lent.load_u16_acquire(LENT[2] + 4);
+    let mut out = [0; 4];
+    lent.page_read(LENT[0] + 0x100, &mut out);
+    lent.page_write(0x4000_2000, &[1]);
+    drop(lent);
+    let port = record.into_inner();
+    assert_eq!(
+        port.mmio,
+        [(0x7F_C000_1000, 2, None), (0x7F_C000_3000, 4, Some(7))]
+    );
+    let zeroing: Vec<(u64, String)> = LENT
+        .iter()
+        .flat_map(|&pa| (0..8).map(move |i| (pa + i * SECTOR as u64, "write".to_string())))
+        .collect();
+    assert_eq!(port.page_log[..32], zeroing[..]);
+    assert_eq!(
+        port.page_log[32..],
+        [
+            (LENT[2] + 4, "acquire".to_string()),
+            (LENT[0] + 0x100, "read".to_string())
+        ]
+    );
+    assert!(LENT.iter().all(|pa| port.pages[pa] == [0; 4096]));
+    assert_eq!(port.pages[&0x4000_2000], [0xAA; 4096]);
+}
+
+#[test]
+fn frm10_read_line_names_the_disk_its_capacity_and_digest() {
+    assert_eq!(fnv1a64(b""), 0xCBF2_9CE4_8422_2325);
+    assert_eq!(fnv1a64(b"a"), 0xAF63_DC4C_8601_EC8C);
+    assert_eq!(fnv1a64(b"foobar"), 0x8594_4171_F739_67E8);
+    let c = lent_claim(at(0, 2, 0));
+    let mut out = String::new();
+    write_read(
+        &mut out,
+        "x86_64",
+        "a",
+        Ok(Some((&c, 8192, 0x0123_4567_89AB_CDEF))),
+    )
+    .unwrap();
+    write_read(&mut out, "aarch64", "b.2", Ok(None)).unwrap();
+    write_read(&mut out, "x86_64", "c", Err("probe_timeout")).unwrap();
+    assert_eq!(
+        out,
+        "FOS_PCI:read arch=x86_64 attempt=a at=0000:00:02.0 sector=0 capacity=8192 \
+         fnv1a64=0123456789abcdef ok\n\
+         FOS_PCI:read arch=aarch64 attempt=b.2 at=none ok\n\
+         FOS_PCI:read arch=x86_64 attempt=c reason=probe_timeout fail\n"
+    );
+    for bad in ["", "a b"] {
+        let mut out = String::new();
+        assert!(write_read(&mut out, "x86_64", bad, Ok(None)).is_err());
+        assert!(out.is_empty());
+    }
+    let mut out = String::new();
+    write_read(
+        &mut out,
+        "aarch64",
+        &"y".repeat(64),
+        Ok(Some((&c, u64::MAX, u64::MAX))),
+    )
+    .unwrap();
+    assert!(out.len() <= 384, "{}", out.len());
+}
+
+#[test]
+fn frm10_volume_line_names_the_partition_and_what_blockd_refused() {
+    let c = lent_claim(at(0, 2, 0));
+    let mut out = String::new();
+    let read = Volume {
+        first: 2048,
+        blocks: 6144,
+        digest: 0x0123_4567_89AB_CDEF,
+        bootfs: Some(79),
+    };
+    write_volume(&mut out, "x86_64", "a", Ok(Some((&c, read)))).unwrap();
+    let unsealed = Volume {
+        bootfs: None,
+        ..read
+    };
+    write_volume(&mut out, "x86_64", "d", Ok(Some((&c, unsealed)))).unwrap();
+    write_volume(&mut out, "aarch64", "b.2", Ok(None)).unwrap();
+    write_volume(&mut out, "x86_64", "c", Err("volume_no_esp")).unwrap();
+    assert_eq!(
+        out,
+        "FOS_PCI:volume arch=x86_64 attempt=a at=0000:00:02.0 esp=2048+6144 \
+         fnv1a64=0123456789abcdef beyond=out_of_range write=denied bootfs=79 ok\n\
+         FOS_PCI:volume arch=x86_64 attempt=d at=0000:00:02.0 esp=2048+6144 \
+         fnv1a64=0123456789abcdef beyond=out_of_range write=denied bootfs=unsealed ok\n\
+         FOS_PCI:volume arch=aarch64 attempt=b.2 at=none ok\n\
+         FOS_PCI:volume arch=x86_64 attempt=c reason=volume_no_esp fail\n"
+    );
+    for bad in ["", "a b"] {
+        let mut out = String::new();
+        assert!(write_volume(&mut out, "x86_64", bad, Ok(None)).is_err());
+        assert!(out.is_empty());
+    }
+    let mut out = String::new();
+    write_volume(
+        &mut out,
+        "aarch64",
+        &"y".repeat(64),
+        Ok(Some((
+            &c,
+            Volume {
+                first: u64::MAX,
+                blocks: u64::MAX,
+                digest: u64::MAX,
+                bootfs: Some(u64::MAX),
+            },
+        ))),
+    )
+    .unwrap();
+    assert!(out.len() <= 384, "{}", out.len());
+}
+
+#[test]
+fn frm10_write_line_names_the_data_partition_and_its_held_flush() {
+    let c = lent_claim(at(0, 2, 0));
+    let mut out = String::new();
+    let w = Written {
+        first: 8192,
+        blocks: 1024,
+        digest: 0x0123_4567_89AB_CDEF,
+    };
+    write_data(&mut out, "x86_64", "a", Ok(Some((&c, Some(w))))).unwrap();
+    write_data(&mut out, "x86_64", "d", Ok(Some((&c, None)))).unwrap();
+    write_data(&mut out, "aarch64", "b.2", Ok(None)).unwrap();
+    write_data(&mut out, "x86_64", "c", Err("data_flush")).unwrap();
+    assert_eq!(
+        out,
+        "FOS_PCI:write arch=x86_64 attempt=a at=0000:00:02.0 data=8192+1024 \
+         fnv1a64=0123456789abcdef flush=held_until_persisted readback=match beyond=out_of_range ok\n\
+         FOS_PCI:write arch=x86_64 attempt=d at=0000:00:02.0 data=none ok\n\
+         FOS_PCI:write arch=aarch64 attempt=b.2 at=none ok\n\
+         FOS_PCI:write arch=x86_64 attempt=c reason=data_flush fail\n"
+    );
+    for bad in ["", "a b"] {
+        let mut out = String::new();
+        assert!(write_data(&mut out, "x86_64", bad, Ok(None)).is_err());
+        assert!(out.is_empty());
+    }
+    let mut out = String::new();
+    let widest = Written {
+        first: u64::MAX,
+        blocks: u64::MAX,
+        digest: u64::MAX,
+    };
+    write_data(
+        &mut out,
+        "aarch64",
+        &"y".repeat(64),
+        Ok(Some((&c, Some(widest)))),
+    )
+    .unwrap();
+    assert!(out.len() <= 384, "{}", out.len());
 }

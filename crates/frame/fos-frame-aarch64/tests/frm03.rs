@@ -673,6 +673,7 @@ fn el0_image_rejects_aliases_and_permission_drift() {
         l3_a: tables.l3_a,
         l3_b: tables.l3_b,
         l2_dev: tables.l2_dev,
+        l2_remap: tables.l2_remap,
     };
     empty.install_user_image(root, bare).unwrap();
     assert_eq!(empty.l3_a.entries[3], 0);
@@ -1007,15 +1008,19 @@ fn copy_arm(t: &EarlyArmTables) -> EarlyArmTables {
         l3_a: t.l3_a,
         l3_b: t.l3_b,
         l2_dev: t.l2_dev,
+        l2_remap: t.l2_remap,
     }
 }
 
 fn same_arm(a: &EarlyArmTables, b: &EarlyArmTables) -> bool {
-    let all = |t: &EarlyArmTables| [t.l1, t.l2_ram, t.l3_a, t.l3_b, t.l2_dev].map(|x| x.entries);
+    let all = |t: &EarlyArmTables| {
+        [t.l1, t.l2_ram, t.l3_a, t.l3_b, t.l2_dev, t.l2_remap].map(|x| x.entries)
+    };
     all(a) == all(b)
 }
 
-/// QEMU virt's functions: the host bridge at 00:00.0 and virtio-blk at 00:01.0.
+/// QEMU virt's functions: the host bridge at 00:00.0 and virtio-blk at
+/// 00:01.0, each left by EDK2 with I/O and bus mastering on, memory off.
 fn virt_config(base: u64) -> BTreeMap<u64, u32> {
     let mut space = BTreeMap::new();
     for (device, id, class) in [
@@ -1024,6 +1029,7 @@ fn virt_config(base: u64) -> BTreeMap<u64, u32> {
     ] {
         let page = base + (device << 15);
         space.insert(page, id);
+        space.insert(page + 4, 0x0010_0005);
         space.insert(page + 8, class);
         space.insert(page + 0xC, 0);
     }
@@ -1031,9 +1037,12 @@ fn virt_config(base: u64) -> BTreeMap<u64, u32> {
 }
 
 #[test]
-fn fos_op9q_arm_ecam_windows_map_read_only_and_list_virt() {
-    use fos_frame_aarch64::ecam::{ScanError, function_line, inventory_line, scan};
-    use fos_frame_pci::{Ecam, Function, MAX_FUNCTIONS, Present};
+fn fos_op9q_arm_ecam_windows_map_device_list_and_quiesce_virt() {
+    use fos_frame_aarch64::ecam::{
+        ScanError, function_line, inventory_line, quiesce, quiesce_line, scan,
+    };
+    use fos_frame_pci::{Ecam, Function, MAX_FUNCTIONS, PciError, Present, QuiesceError};
+    use std::cell::RefCell;
 
     // The device tree names virt's window like MCFG; a malformed one refuses discovery.
     let virt = Ecam {
@@ -1256,6 +1265,27 @@ fn fos_op9q_arm_ecam_windows_map_read_only_and_list_virt() {
         );
         (result, reads, found)
     };
+    // Quiesce over a copy of `space`: the result, every access in order and
+    // the space afterwards.
+    let quiet = |tables: &EarlyArmTables, root: u64, mair: u64, windows: &[Option<Ecam>]| {
+        let after = RefCell::new(space.clone());
+        let log = RefCell::new(Vec::new());
+        let result = quiesce(
+            windows,
+            tables,
+            root,
+            mair,
+            |addr| {
+                log.borrow_mut().push((addr, None));
+                after.borrow().get(&addr).copied().unwrap_or(u32::MAX)
+            },
+            |addr, value| {
+                log.borrow_mut().push((addr, Some(value)));
+                after.borrow_mut().insert(addr, value);
+            },
+        );
+        (result, log.into_inner(), after.into_inner())
+    };
     let at = |device| Function {
         bus: 0,
         device,
@@ -1281,7 +1311,7 @@ fn fos_op9q_arm_ecam_windows_map_read_only_and_list_virt() {
             (0x40_0000_0000 + ((i as u64) << 21))
                 | DESC_VALID
                 | DESC_AF
-                | DESC_AP_RO_EL1
+                | DESC_AP_RW_EL1
                 | DESC_PXN
                 | DESC_UXN
         });
@@ -1316,6 +1346,30 @@ fn fos_op9q_arm_ecam_windows_map_read_only_and_list_virt() {
     }));
     // One identity read per empty slot, three per present function.
     assert_eq!(reads.len(), 256 * 32 + 16 * 32 + 2 * 2 * 2);
+    // Quiesce writes one command dword per function, bus master off and I/O
+    // kept, each followed by its readback; nothing else is written.
+    let (result, log, after) = quiet(&tables, root, MAIR_VALUE, &[Some(virt), None, Some(low)]);
+    assert_eq!(result, Ok(4));
+    let commands: Vec<u64> = [virt, low]
+        .iter()
+        .flat_map(|w| [w.base + 4, w.base + (1 << 15) + 4])
+        .collect();
+    let writes: Vec<(u64, u32)> = log.iter().filter_map(|&(a, v)| v.map(|v| (a, v))).collect();
+    assert_eq!(writes, commands.iter().map(|&a| (a, 1)).collect::<Vec<_>>());
+    for &a in &commands {
+        let w = log.iter().position(|&e| e == (a, Some(1))).unwrap();
+        assert_eq!(log[w + 1], (a, None));
+    }
+    assert!(log.iter().all(|&(a, _)| {
+        [0, 4, 8, 0xC].contains(&(a & 0xFFF))
+            && [virt, low]
+                .iter()
+                .any(|w| (w.base..w.base + w.span()).contains(&a))
+    }));
+    for (&a, &v) in &after {
+        let want = if commands.contains(&a) { 1 } else { space[&a] };
+        assert_eq!(v, want, "{a:#x}");
+    }
 
     // Each refuses before any read.
     let mut refusals: Vec<(&str, EarlyArmTables, u64, u64, Ecam)> = Vec::new();
@@ -1341,7 +1395,7 @@ fn fos_op9q_arm_ecam_windows_map_read_only_and_list_virt() {
         virt,
     ));
     for (name, f) in [
-        ("writable", (|e| e & !DESC_AP_RO_EL1) as fn(u64) -> u64),
+        ("read-only", (|e| e | DESC_AP_RO_EL1) as fn(u64) -> u64),
         ("user", |e| e | DESC_AP_USER),
         ("executable", |e| e & !DESC_PXN),
         ("user executable", |e| e & !DESC_UXN),
@@ -1357,12 +1411,9 @@ fn fos_op9q_arm_ecam_windows_map_read_only_and_list_virt() {
             t.l2_dev.entries[leaf] = f(t.l2_dev.entries[leaf]);
             refusals.push((name, t, root, MAIR_VALUE, virt));
         }
-        // The low block is already writable.
-        if name != "writable" {
-            let mut t = copy_arm(&tables);
-            t.l1.entries[0] = f(t.l1.entries[0]);
-            refusals.push((name, t, root, MAIR_VALUE, low));
-        }
+        let mut t = copy_arm(&tables);
+        t.l1.entries[0] = f(t.l1.entries[0]);
+        refusals.push((name, t, root, MAIR_VALUE, low));
     }
     let mut t = copy_arm(&tables);
     t.l1.entries[256] += 0x1000;
@@ -1375,6 +1426,8 @@ fn fos_op9q_arm_ecam_windows_map_read_only_and_list_virt() {
             ScanError::Mair
         };
         assert_eq!((result, reads.len()), (Err(want), 0), "{name}");
+        let (result, log, _) = quiet(&t, root, mair, &[Some(low), Some(virt)]);
+        assert_eq!((result, log.len()), (Err(want), 0), "{name}");
     }
     for (start, len) in [
         (virt.base, 0),
@@ -1410,7 +1463,7 @@ fn fos_op9q_arm_ecam_windows_map_read_only_and_list_virt() {
     assert!(same_arm(&tables, &before));
     let mut conflict = copy_arm(&tables);
     conflict.l2_dev.entries[127] =
-        (0x40_0FE0_0000 | DESC_VALID | DESC_AF | DESC_PXN | DESC_UXN) & !DESC_AP_RO_EL1;
+        0x40_0FE0_0000 | DESC_VALID | DESC_AF | DESC_AP_RO_EL1 | DESC_PXN | DESC_UXN;
     let held = copy_arm(&conflict);
     assert_eq!(
         conflict.map_device(root, virt.base - 0x20_0000, 0x40_0000),
@@ -1449,6 +1502,7 @@ fn fos_op9q_arm_ecam_windows_map_read_only_and_list_virt() {
                 let page = low.base + ((i / 32) << 20) + ((i % 32) << 15);
                 [
                     (page, 0x1001_1af4),
+                    (page + 4, 0x0010_0005),
                     (page + 8, 0x0100_0000),
                     (page + 0xC, 0),
                 ]
@@ -1465,6 +1519,22 @@ fn fos_op9q_arm_ecam_windows_map_read_only_and_list_virt() {
         );
         assert_eq!(result, want);
         assert_eq!(found, want.unwrap_or(0));
+        // Every listed function is cleared; the one past the list is not.
+        let space = RefCell::new(space);
+        let result = quiesce(
+            &[Some(low)],
+            &tables,
+            root,
+            MAIR_VALUE,
+            |addr| space.borrow().get(&addr).copied().unwrap_or(u32::MAX),
+            |addr, value| {
+                space.borrow_mut().insert(addr, value);
+            },
+        );
+        let full = Err(ScanError::Quiesce(QuiesceError::Full(low)));
+        assert_eq!(result, if want.is_ok() { want } else { full });
+        let off = space.borrow().values().filter(|&&v| v == 1).count();
+        assert_eq!(off, MAX_FUNCTIONS);
     }
 
     // One line per function, then the count or the reason; never another id.
@@ -1495,8 +1565,349 @@ fn fos_op9q_arm_ecam_windows_map_read_only_and_list_virt() {
             format!("FOS_PCI:inventory arch=aarch64 attempt=a {tail}\n")
         );
     }
+    let stuck = PciError::CommandStuck {
+        at: at(1),
+        wanted: 1,
+        read: 5,
+    };
+    for (result, tail) in [
+        (Ok(2), "functions=2 bus_master=0 ok"),
+        (Err(ScanError::Mair), "reason=mair fail"),
+        (
+            Err(ScanError::Unmapped(virt)),
+            "reason=window_unmapped fail",
+        ),
+        (
+            Err(ScanError::Quiesce(QuiesceError::Command(stuck))),
+            "reason=bus_master_stuck fail",
+        ),
+        (
+            Err(ScanError::Quiesce(QuiesceError::Full(virt))),
+            "reason=inventory_full fail",
+        ),
+    ] {
+        assert_eq!(
+            quiesce_line("a", result).unwrap().as_str(),
+            format!("FOS_PCI:quiesce arch=aarch64 attempt=a {tail}\n")
+        );
+    }
     for attempt in ["", "a b", "a\n", &"x".repeat(65)] {
         assert!(function_line(attempt, &virt, &blk).is_err());
         assert!(inventory_line(attempt, 1, Ok(2)).is_err());
+        assert!(quiesce_line(attempt, Ok(2)).is_err());
     }
+}
+
+#[test]
+fn fos_op9q_arm_claim_maps_virtio_blk_bars_and_decodes_memory() {
+    use fos_frame_aarch64::ecam::{ScanError, claim, claim_line};
+    use fos_frame_aarch64::mmu::REMAP_GIGABYTE;
+    use fos_frame_pci::{Bar, ClaimError, Ecam};
+    use std::cell::RefCell;
+
+    let root = 0x4100_0000;
+    let mut tables = EarlyArmTables::empty();
+    tables
+        .build_virt_early(
+            root + 4096,
+            root + 8192,
+            root + 12288,
+            0x4420_1000,
+            0x4420_4000,
+            [0x4420_5000, 0x4420_a000],
+            0x4421_0000,
+        )
+        .unwrap();
+    let virt = Ecam {
+        base: 0x40_1000_0000,
+        segment: 0,
+        start_bus: 0,
+        end_bus: 255,
+    };
+    tables.map_device(root, virt.base, virt.span()).unwrap();
+    let plain = copy_arm(&tables);
+    // The disk at 00:01.0 as EDK2 leaves it once bus mastering is off: I/O
+    // BAR0 at bus address 0, BAR1 in the low device gigabyte, BAR4 at
+    // 512 GiB past the 39-bit identity map; I/O decoding on, memory off.
+    let blk = virt.base + (1 << 15);
+    let mut space = virt_config(virt.base);
+    space.insert(blk + 4, 0x0010_0001);
+    let mut writable = BTreeMap::new();
+    for (offset, value, mask) in [
+        (0x10u64, 0x0000_0001u32, 0x0000_FFC0u32),
+        (0x14, 0x1000_0000, 0xFFFF_F000),
+        (0x18, 0, 0),
+        (0x1C, 0, 0),
+        (0x20, 0x0000_000C, 0xFFFF_C000),
+        (0x24, 0x0000_0080, 0xFFFF_FFFF),
+    ] {
+        space.insert(blk + offset, value);
+        writable.insert(blk + offset, mask);
+    }
+    // Each BAR keeps its size and type bits; a command write keeps status.
+    let run = |tables: &mut EarlyArmTables,
+               mair: u64,
+               windows: &[Option<Ecam>],
+               space: &BTreeMap<u64, u32>| {
+        let after = RefCell::new(space.clone());
+        let log = RefCell::new(Vec::new());
+        let result = claim(
+            Ok(2),
+            windows,
+            tables,
+            root,
+            mair,
+            |addr| {
+                log.borrow_mut().push((addr, None));
+                after.borrow().get(&addr).copied().unwrap_or(u32::MAX)
+            },
+            |addr, value| {
+                log.borrow_mut().push((addr, Some(value)));
+                let mut after = after.borrow_mut();
+                let old = after.get(&addr).copied().unwrap_or(0);
+                let new = match writable.get(&addr) {
+                    Some(&w) => (value & w) | (old & !w),
+                    None => (old & 0xFFFF_0000) | (value & 0xFFFF),
+                };
+                after.insert(addr, new);
+            },
+        );
+        (result, log.into_inner(), after.into_inner())
+    };
+    let bar = |base, len, memory, prefetchable| {
+        Some(Bar {
+            base,
+            len,
+            memory,
+            prefetchable,
+        })
+    };
+    let remap = REMAP_GIGABYTE << 30;
+    let link = (root + 5 * 4096) | DESC_VALID | DESC_TABLE_OR_PAGE;
+    // Device-nGnRnE is attribute 0.
+    let device = DESC_VALID | DESC_AF | DESC_AP_RW_EL1 | DESC_PXN | DESC_UXN;
+
+    // BAR1 is reached in place; BAR4 through the remap directory at the
+    // last gigabyte. Memory decoding comes on, bus mastering stays off,
+    // every BAR keeps its value, and only the disk's BAR and command dwords
+    // are written. No other entry changes.
+    let mut claimed = copy_arm(&tables);
+    let (result, log, after) = run(&mut claimed, MAIR_VALUE, &[Some(virt)], &space);
+    let c = result.unwrap().unwrap();
+    assert_eq!(
+        c.bars,
+        [
+            bar(0, 0x40, false, false),
+            bar(0x1000_0000, 0x1000, true, false),
+            None,
+            None,
+            bar(0x80_0000_0000, 0x4000, true, true),
+            None,
+        ]
+    );
+    assert_eq!(
+        c.mapped,
+        [None, Some(0x1000_0000), None, None, Some(remap), None]
+    );
+    assert_eq!(c.command, 0x0003);
+    assert_eq!(claimed.l1.entries[REMAP_GIGABYTE as usize], link);
+    assert_eq!(claimed.l2_remap.entries[0], 0x80_0000_0000 | device);
+    assert!(claimed.l2_remap.entries[1..].iter().all(|&e| e == 0));
+    let mut undone = copy_arm(&claimed);
+    undone.l1.entries[REMAP_GIGABYTE as usize] = 0;
+    undone.l2_remap.entries[0] = 0;
+    assert!(same_arm(&undone, &plain));
+    assert_eq!(claimed.remapped(root, 0x80_0000_0000, 0x4000), Some(remap));
+    assert_eq!(claimed.remapped(root, 0x80_0020_0000, 0x1000), None);
+    let mut decoded = space.clone();
+    decoded.insert(blk + 4, 0x0010_0003);
+    assert_eq!(after, decoded);
+    assert!(
+        log.iter()
+            .all(|&(a, _)| (virt.base..virt.base + virt.span()).contains(&a))
+    );
+    assert!(
+        log.iter()
+            .filter_map(|&(a, v)| v.map(|_| a))
+            .all(|a| a == blk + 4 || (blk + 0x10..=blk + 0x24).contains(&a))
+    );
+
+    // A BAR past the 40-bit output limit, or with the remap directory or
+    // its L1 slot serving something else, is not mapped; BAR1 still is.
+    let mut far = space.clone();
+    far.insert(blk + 0x24, 0x100);
+    let mut busy = copy_arm(&tables);
+    busy.map_remap(root, 0x90_0000_0000, 0x1000).unwrap();
+    let mut squatted = copy_arm(&tables);
+    squatted.l1.entries[REMAP_GIGABYTE as usize] = remap | device;
+    for (name, base, space) in [
+        ("past 1 TiB", &plain, &far),
+        ("directory busy", &busy, &space),
+        ("slot squatted", &squatted, &space),
+    ] {
+        let mut t = copy_arm(base);
+        let (result, _, _) = run(&mut t, MAIR_VALUE, &[Some(virt)], space);
+        let mapped = result.unwrap().unwrap().mapped;
+        assert_eq!(
+            mapped,
+            [None, Some(0x1000_0000), None, None, None, None],
+            "{name}"
+        );
+        assert!(same_arm(&t, base), "{name}");
+    }
+
+    // A BAR in the device directory's gigabyte is added there at its own
+    // address.
+    let mut beside = space.clone();
+    beside.insert(blk + 0x20, 0x2000_000C);
+    beside.insert(blk + 0x24, 0x40);
+    let mut t = copy_arm(&tables);
+    let (result, _, _) = run(&mut t, MAIR_VALUE, &[Some(virt)], &beside);
+    assert_eq!(result.unwrap().unwrap().mapped[4], Some(0x40_2000_0000));
+    assert_eq!(t.l2_dev.entries[256], 0x40_2000_0000 | device);
+    assert!(t.maps_device(root, 0x40_2000_0000, 0x1000));
+
+    // Bus mastering not shown off everywhere: nothing touched.
+    let mut t = copy_arm(&tables);
+    let touched = RefCell::new(0);
+    let not_quiet = claim(
+        Err(ScanError::Mair),
+        &[Some(virt)],
+        &mut t,
+        root,
+        MAIR_VALUE,
+        |_| {
+            *touched.borrow_mut() += 1;
+            u32::MAX
+        },
+        |_, _| *touched.borrow_mut() += 1,
+    );
+    assert_eq!(
+        (not_quiet, touched.into_inner()),
+        (Err(ScanError::NotQuiesced), 0)
+    );
+    assert!(same_arm(&t, &plain));
+
+    // No BAR the CPU can reach: BAR1 in RAM's gigabyte and BAR4 past the
+    // output limit. Refused with no entry and no command changed.
+    let mut unreachable = far.clone();
+    unreachable.insert(blk + 0x14, 0x5000_0000);
+    let mut t = copy_arm(&tables);
+    let (result, _, after) = run(&mut t, MAIR_VALUE, &[Some(virt)], &unreachable);
+    assert_eq!(result, Err(ScanError::Claim(ClaimError::Unmapped)));
+    assert!(same_arm(&t, &plain));
+    assert_eq!(after, unreachable);
+
+    // Refused before any access: MAIR attribute 0 not Device-nGnRnE, or a
+    // window the root does not map.
+    let unmapped = Ecam {
+        base: 0x40_2000_0000,
+        ..virt
+    };
+    for (mair, window, want) in [
+        (MAIR_VALUE | 0x04, virt, ScanError::Mair),
+        (MAIR_VALUE, unmapped, ScanError::Unmapped(unmapped)),
+    ] {
+        let mut t = copy_arm(&tables);
+        let (result, log, _) = run(&mut t, mair, &[Some(window)], &space);
+        assert_eq!((result, log.len()), (Err(want), 0));
+        assert!(same_arm(&t, &plain));
+    }
+
+    // map_remap: every refusal leaves every table as it was.
+    let mut mapped = copy_arm(&tables);
+    assert_eq!(mapped.map_remap(root, 0x80_0000_0000, 0x4000), Ok(remap));
+    let before = copy_arm(&mapped);
+    for (pa, len, want) in [
+        (0x80_0000_1000, 0, MmuError::OutOfEarlyRange),
+        (0x40_1000_0000, 0x1000, MmuError::OutOfEarlyRange),
+        (0x80_3FFF_F000, 0x2000, MmuError::OutOfEarlyRange),
+        (0xFF_FFFF_F000, 0x2000, MmuError::OutOfEarlyRange),
+        (1 << 40, 0x1000, MmuError::OutOfEarlyRange),
+        (u64::MAX - 0xFFF, 0x2000, MmuError::OutOfEarlyRange),
+        (0x81_0000_0000, 0x1000, MmuError::DeviceWindowInUse),
+    ] {
+        assert_eq!(mapped.map_remap(root, pa, len), Err(want), "{pa:#x}");
+        assert!(same_arm(&mapped, &before), "{pa:#x}");
+    }
+    assert_eq!(
+        mapped.map_remap(root + 1, 0x80_0000_0000, 0x1000),
+        Err(MmuError::MisalignedAddress)
+    );
+    // Mapping again changes nothing; a neighbour block is added.
+    assert_eq!(
+        mapped.map_remap(root, 0x80_0000_1000, 0x1000),
+        Ok(remap + 0x1000)
+    );
+    assert!(same_arm(&mapped, &before));
+    assert_eq!(
+        mapped.map_remap(root, 0x80_0020_0000, 0x1000),
+        Ok(remap + 0x20_0000)
+    );
+    assert_eq!(
+        mapped.remapped(root, 0x80_0000_0000, 0x40_0000),
+        Some(remap)
+    );
+    // An entry holding anything else refuses the whole span unwritten.
+    let mut odd = copy_arm(&mapped);
+    odd.l2_remap.entries[3] = (0x80_0060_0000 | device) | DESC_AP_RO_EL1;
+    let before = copy_arm(&odd);
+    assert_eq!(
+        odd.map_remap(root, 0x80_0040_0000, 0x40_0000),
+        Err(MmuError::DeviceWindowInUse)
+    );
+    assert!(same_arm(&odd, &before));
+    assert_eq!(odd.remapped(root, 0x80_0060_0000, 0x1000), None);
+    // remapped follows only this bundle's link, inside one gigabyte.
+    assert_eq!(mapped.remapped(root + 0x1000, 0x80_0000_0000, 0x1000), None);
+    assert_eq!(mapped.remapped(root, 0x80_0000_1000, 0), None);
+    assert_eq!(mapped.remapped(root, 0x80_3FFF_F000, 0x2000), None);
+    // Entries the walk would accept on both sides of a gigabyte still do
+    // not make one span: its addresses would run past 39 bits.
+    let mut seam = copy_arm(&mapped);
+    seam.l2_remap.entries[511] = 0x80_3FE0_0000 | device;
+    seam.l2_remap.entries[0] = 0x80_4000_0000 | device;
+    assert_eq!(seam.remapped(root, 0x80_3FFF_F000, 0x2000), None);
+    assert_eq!(
+        seam.remapped(root, 0x80_3FFF_F000, 0x1000),
+        Some(remap + 0x3FFF_F000)
+    );
+    // A rebuilt root starts with an empty remap directory.
+    seam.build_virt_early(
+        root + 4096,
+        root + 8192,
+        root + 12288,
+        0x4420_1000,
+        0x4420_4000,
+        [0x4420_5000, 0x4420_a000],
+        0x4421_0000,
+    )
+    .unwrap();
+    assert!(seam.l2_remap.entries.iter().all(|&e| e == 0));
+    let mut cut = copy_arm(&mapped);
+    cut.l1.entries[REMAP_GIGABYTE as usize] += 0x1000;
+    assert_eq!(cut.remapped(root, 0x80_0000_0000, 0x1000), None);
+
+    // The line.
+    let line = |result| claim_line("v-1", result).unwrap().as_str().to_owned();
+    assert_eq!(
+        line(Ok(Some(&c))),
+        "FOS_PCI:claim arch=aarch64 attempt=v-1 at=0000:00:01.0 id=1af4:1001 \
+         bar1=0x10000000+0x1000@0x10000000 bar4=0x8000000000+0x4000@0x7fc0000000 command=0x0003 ok\n"
+    );
+    assert_eq!(
+        line(Ok(None)),
+        "FOS_PCI:claim arch=aarch64 attempt=v-1 at=none ok\n"
+    );
+    for (error, reason) in [
+        (ScanError::NotQuiesced, "not_quiesced"),
+        (ScanError::Claim(ClaimError::Unmapped), "bars_unmapped"),
+        (ScanError::Mair, "mair"),
+    ] {
+        assert_eq!(
+            line(Err(error)),
+            format!("FOS_PCI:claim arch=aarch64 attempt=v-1 reason={reason} fail\n")
+        );
+    }
+    assert!(claim_line("", Ok(None)).is_err());
 }

@@ -24,7 +24,10 @@ Reserve the alias address separately from the stack and control page. Without
 the signed archive the alias must be unmapped. After the isolation fault the
 linked user program must read the file and take a precise write permission
 fault on its first byte. Require `elf=1 bootfs=1 file=1` at ready on this
-lane along with `protected=4`. The guest runs only its linked code.
+lane along with `protected=4`. With a boot disk, the boot path also rereads
+that page from `\EFI\FOS\BOOTFS.BIN` on the ESP through `blockd` after
+firmware exit, and the mounted archive must accept it against its sealed page
+hash (`drivers.md`). The guest runs only its linked code.
 External entry, durable slot selection, production trust and an executable
 init remain separate steps.
 

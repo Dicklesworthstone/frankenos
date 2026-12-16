@@ -61,6 +61,9 @@ pub enum PagingError {
     GlobalBitForbidden,
     GuardPageMapped,
     OutOfEarlyIdentityRange,
+    /// The high MMIO directory already serves another gigabyte, or an
+    /// entry the window needs holds something else.
+    MmioWindowInUse,
 }
 
 #[repr(C, align(4096))]
@@ -150,7 +153,18 @@ pub struct EarlyPageTables {
     pub pds: [PageTable; 4],
     pub pt_a: PageTable,
     pub pt_b: PageTable,
+    /// Device windows above the identity map share one directory, for one
+    /// gigabyte at or above 4 GiB. Its own upper table serves a gigabyte at
+    /// or above 512 GiB.
+    pub hi_pdpt: PageTable,
+    pub hi_pd: PageTable,
 }
+
+/// An uncached, writable, never-executable 2 MiB device block.
+const MMIO_LEAF: u64 =
+    PTE_PRESENT | PTE_WRITABLE | PTE_HUGE | PTE_WRITE_THROUGH | PTE_CACHE_DISABLE | PTE_NO_EXECUTE;
+/// Identity addresses stay in the lower canonical half.
+const HIGH_END: u64 = 1 << 47;
 
 impl EarlyPageTables {
     /// Check the complete byte span before loading CR3. Only follow links
@@ -164,42 +178,118 @@ impl EarlyPageTables {
             && self.maps_data(root, page, fos_frame_mm::BootPages::BYTES, false)
     }
 
-    /// Whether every byte of `[start, start + len)` lies in a 2 MiB block of
-    /// the last gigabyte that `root` maps to itself uncached, writable and
-    /// never executable. The CPU may since have set accessed and dirty bits.
+    /// Whether every byte of `[start, start + len)` lies in a 2 MiB block
+    /// that `root` maps to itself uncached, writable and never executable:
+    /// the identity map's last gigabyte or the window
+    /// [`Self::map_mmio_high`] added. The CPU may since have set accessed and
+    /// dirty bits.
     pub fn maps_mmio(&self, root: u64, start: u64, len: u64) -> bool {
-        const MMIO: u64 = 3 << 30;
         let Some(end) = start.checked_add(len) else {
             return false;
         };
-        let pd = core::mem::offset_of!(Self, pds) + 3 * core::mem::size_of::<PageTable>();
-        if len == 0
-            || start < MMIO
-            || end > MMIO << 1
-            || root & !ADDR_MASK_4K != 0
-            || !links(
-                self.pml4.entries[0],
-                root + core::mem::offset_of!(Self, pdpt) as u64,
-            )
-            || !links(self.pdpt.entries[3], root + pd as u64)
-        {
+        if len == 0 || root & !ADDR_MASK_4K != 0 {
             return false;
         }
-        let uncached = PTE_PRESENT
-            | PTE_WRITABLE
-            | PTE_HUGE
-            | PTE_WRITE_THROUGH
-            | PTE_CACHE_DISABLE
-            | PTE_NO_EXECUTE;
         let mut addr = start & ADDR_MASK_2M;
         while addr < end {
-            let entry = self.pds[3].entries[((addr >> 21) & 511) as usize];
-            if entry & !(PTE_ACCESSED | PTE_DIRTY) != addr | uncached {
-                return false;
+            match self.mmio_entry(root, addr) {
+                Some(entry) if entry & !(PTE_ACCESSED | PTE_DIRTY) == addr | MMIO_LEAF => {}
+                _ => return false,
             }
             addr += PAGE_SIZE_2M;
         }
         true
+    }
+
+    /// Map `[pa, pa + len)` to itself uncached, writable and never executable
+    /// in 2 MiB blocks of the high directory. The span must lie in one
+    /// gigabyte at or above 4 GiB. Every entry is checked before any is
+    /// written, and only entries that are not present are filled, so no
+    /// translation the CPU may have cached changes. The caller bounds `pa` by
+    /// the CPU's physical address width.
+    pub fn map_mmio_high(&mut self, root: u64, pa: u64, len: u64) -> Result<(), PagingError> {
+        let end = pa
+            .checked_add(len)
+            .ok_or(PagingError::OutOfEarlyIdentityRange)?;
+        if root & !ADDR_MASK_4K != 0 {
+            return Err(PagingError::MisalignedAddress);
+        }
+        if len == 0 || pa < 4 << 30 || end > HIGH_END || pa >> 30 != (end - 1) >> 30 {
+            return Err(PagingError::OutOfEarlyIdentityRange);
+        }
+        let at = |field: usize| root + field as u64;
+        let (i4, i3) = ((pa >> 39) as usize, ((pa >> 30) & 511) as usize);
+        let hi_pdpt = at(core::mem::offset_of!(Self, hi_pdpt));
+        let hi_pd = at(core::mem::offset_of!(Self, hi_pd));
+        let unused = |table: &PageTable| table.entries.iter().all(|&e| e == 0);
+        let top = self.pml4.entries[i4];
+        let upper = if i4 == 0 {
+            if !links(top, at(core::mem::offset_of!(Self, pdpt))) {
+                return Err(PagingError::MmioWindowInUse);
+            }
+            self.pdpt.entries[i3]
+        } else if links(top, hi_pdpt) || (top == 0 && unused(&self.hi_pdpt)) {
+            self.hi_pdpt.entries[i3]
+        } else {
+            return Err(PagingError::MmioWindowInUse);
+        };
+        if !(links(upper, hi_pd) || (upper == 0 && unused(&self.hi_pd))) {
+            return Err(PagingError::MmioWindowInUse);
+        }
+        let blocks = (pa & ADDR_MASK_2M..end).step_by(PAGE_SIZE_2M as usize);
+        let slot = |addr: u64| ((addr >> 21) & 511) as usize;
+        if blocks.clone().any(|addr| {
+            let entry = self.hi_pd.entries[slot(addr)];
+            entry != 0 && entry & !(PTE_ACCESSED | PTE_DIRTY) != addr | MMIO_LEAF
+        }) {
+            return Err(PagingError::MmioWindowInUse);
+        }
+        if i4 != 0 && top == 0 {
+            self.pml4.entries[i4] = hi_pdpt | PTE_PRESENT | PTE_WRITABLE;
+        }
+        let upper = if i4 == 0 {
+            &mut self.pdpt.entries[i3]
+        } else {
+            &mut self.hi_pdpt.entries[i3]
+        };
+        if *upper == 0 {
+            *upper = hi_pd | PTE_PRESENT | PTE_WRITABLE;
+        }
+        for addr in blocks {
+            let entry = &mut self.hi_pd.entries[slot(addr)];
+            if *entry == 0 {
+                *entry = addr | MMIO_LEAF;
+            }
+        }
+        Ok(())
+    }
+
+    /// The 2 MiB directory entry for `addr` in the identity map's last
+    /// gigabyte or the high window, following only links into this bundle.
+    /// No other directory is reached, and [`Self::maps_mmio`] requires each
+    /// entry to name its own address, so no separate range check is needed.
+    fn mmio_entry(&self, root: u64, addr: u64) -> Option<u64> {
+        let at = |field: usize| root + field as u64;
+        let (i4, i3) = ((addr >> 39) as usize, ((addr >> 30) & 511) as usize);
+        let pdpt = if i4 == 0 {
+            links(self.pml4.entries[0], at(core::mem::offset_of!(Self, pdpt)))
+                .then_some(&self.pdpt)?
+        } else {
+            links(
+                *self.pml4.entries.get(i4)?,
+                at(core::mem::offset_of!(Self, hi_pdpt)),
+            )
+            .then_some(&self.hi_pdpt)?
+        };
+        let last = core::mem::offset_of!(Self, pds) + 3 * core::mem::size_of::<PageTable>();
+        let pd = if i4 == 0 && i3 == 3 && links(pdpt.entries[3], at(last)) {
+            &self.pds[3]
+        } else if links(pdpt.entries[i3], at(core::mem::offset_of!(Self, hi_pd))) {
+            &self.hi_pd
+        } else {
+            return None;
+        };
+        Some(pd.entries[((addr >> 21) & 511) as usize])
     }
 
     fn maps_data(&self, root: u64, start: u64, len: u64, writable: bool) -> bool {
@@ -341,6 +431,8 @@ impl EarlyPageTables {
             pds: [PageTable::empty(); 4],
             pt_a: PageTable::empty(),
             pt_b: PageTable::empty(),
+            hi_pdpt: PageTable::empty(),
+            hi_pd: PageTable::empty(),
         }
     }
 
@@ -398,6 +490,8 @@ impl EarlyPageTables {
         self.pdpt = PageTable::empty();
         self.pt_a = PageTable::empty();
         self.pt_b = PageTable::empty();
+        self.hi_pdpt = PageTable::empty();
+        self.hi_pd = PageTable::empty();
 
         self.pml4.entries[0] = pdpt_phys | PTE_PRESENT | PTE_WRITABLE;
 

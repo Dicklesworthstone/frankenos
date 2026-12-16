@@ -1052,6 +1052,17 @@ fn fos_10ij_x86_gdt_tss_and_syscall_msrs_encode_the_ring_split() {
     assert_eq!(user::USER_RFLAGS, 0x202);
 }
 
+fn same_tables(a: &EarlyPageTables, b: &EarlyPageTables) -> bool {
+    let all = |t: &EarlyPageTables| {
+        [&t.pml4, &t.pdpt, &t.pt_a, &t.pt_b, &t.hi_pdpt, &t.hi_pd]
+            .into_iter()
+            .chain(&t.pds)
+            .flat_map(|table| table.entries)
+            .collect::<Vec<_>>()
+    };
+    all(a) == all(b)
+}
+
 fn copy_tables(tables: &EarlyPageTables) -> EarlyPageTables {
     let mut copy = EarlyPageTables::empty();
     copy.pml4 = PageTable {
@@ -1063,11 +1074,14 @@ fn copy_tables(tables: &EarlyPageTables) -> EarlyPageTables {
     for (to, from) in copy.pds.iter_mut().zip(&tables.pds) {
         to.entries = from.entries;
     }
+    copy.hi_pdpt = tables.hi_pdpt;
+    copy.hi_pd = tables.hi_pd;
     copy
 }
 
 /// A q35-shaped configuration space: host bridge, virtio block function and
-/// the multifunction ICH9 device. Keyed by ECAM address.
+/// the multifunction ICH9 device, each with I/O, memory and bus master on
+/// and a capability list. Keyed by ECAM address.
 fn q35_config(base: u64) -> std::collections::BTreeMap<u64, u32> {
     let mut space = std::collections::BTreeMap::new();
     for (dev, func, id, class, header) in [
@@ -1079,6 +1093,7 @@ fn q35_config(base: u64) -> std::collections::BTreeMap<u64, u32> {
     ] {
         let page = base | (dev << 15) | (func << 12);
         space.insert(page, id);
+        space.insert(page | 4, 0x0010_0007);
         space.insert(page | 8, (class << 8) | 2);
         space.insert(page | 0xC, header << 16);
     }
@@ -1086,9 +1101,12 @@ fn q35_config(base: u64) -> std::collections::BTreeMap<u64, u32> {
 }
 
 #[test]
-fn fos_op9q_ecam_scan_reads_only_checked_uncached_windows() {
-    use fos_frame_pci::{Ecam, Function};
-    use fos_frame_x86_64::ecam::{MAX_FUNCTIONS, ScanError, function_line, inventory_line, scan};
+fn fos_op9q_ecam_scan_and_quiesce_touch_only_checked_uncached_windows() {
+    use fos_frame_pci::{Ecam, Function, PciError, QuiesceError};
+    use fos_frame_x86_64::ecam::{
+        MAX_FUNCTIONS, ScanError, function_line, inventory_line, quiesce, quiesce_line, scan,
+    };
+    use std::cell::RefCell;
 
     let (tables, root) = early_tables();
     // Power-on PAT: PA3, which PWT and PCD select, is uncached.
@@ -1105,8 +1123,16 @@ fn fos_op9q_ecam_scan_reads_only_checked_uncached_windows() {
         start_bus: 0,
         end_bus: 0,
     };
+    // Arm's virt puts ECAM here; on x86 it stands for any window above 4 GiB.
+    let high = Ecam {
+        base: 0x40_1000_0000,
+        segment: 2,
+        start_bus: 0,
+        end_bus: 0,
+    };
     let mut space = q35_config(q35.base);
     space.extend(q35_config(second.base));
+    space.extend(q35_config(high.base));
     let run = |tables: &EarlyPageTables, root: u64, pat: u64, windows: &[Option<Ecam>]| {
         let mut reads = Vec::new();
         let mut found = Vec::new();
@@ -1122,6 +1148,33 @@ fn fos_op9q_ecam_scan_reads_only_checked_uncached_windows() {
             |ecam, p| found.push((ecam.segment, p.at, p.vendor, p.device, p.class)),
         );
         (result, reads, found)
+    };
+    // Quiesce over a copy of `space`; writes to `stuck` are ignored. Returns
+    // the result, every access in order and the space afterwards.
+    let quiet = |tables: &EarlyPageTables,
+                 root: u64,
+                 pat: u64,
+                 windows: &[Option<Ecam>],
+                 stuck: Option<u64>| {
+        let after = RefCell::new(space.clone());
+        let log = RefCell::new(Vec::new());
+        let result = quiesce(
+            windows,
+            tables,
+            root,
+            pat,
+            |addr| {
+                log.borrow_mut().push((addr, None));
+                after.borrow().get(&addr).copied().unwrap_or(u32::MAX)
+            },
+            |addr, value| {
+                log.borrow_mut().push((addr, Some(value)));
+                if stuck != Some(addr) {
+                    after.borrow_mut().insert(addr, value);
+                }
+            },
+        );
+        (result, log.into_inner(), after.into_inner())
     };
 
     let (result, reads, found) = run(&tables, root, pat, &[Some(q35), None]);
@@ -1147,6 +1200,52 @@ fn fos_op9q_ecam_scan_reads_only_checked_uncached_windows() {
     ));
     // Every device of every bus answers its identity read once.
     assert_eq!(reads.iter().filter(|&&a| a & 0x7FFF == 0).count(), 256 * 32);
+
+    // Quiesce writes one command dword per listed function: bus master off,
+    // decoding kept, the status half as zeros. Nothing else is written.
+    let (result, log, after) = quiet(&tables, root, pat, &[Some(q35), None], None);
+    assert_eq!(result, Ok(5));
+    let commands: Vec<u64> = found.iter().map(|f| q35.address(f.1, 4).unwrap()).collect();
+    let writes: Vec<(u64, u32)> = log
+        .iter()
+        .filter_map(|&(addr, value)| value.map(|v| (addr, v)))
+        .collect();
+    assert_eq!(
+        writes,
+        commands
+            .iter()
+            .map(|&a| (a, 0x0000_0003))
+            .collect::<Vec<_>>()
+    );
+    assert!(log.iter().all(|&(a, _)| {
+        (q35.base..q35.base + q35.span()).contains(&a) && matches!(a & 0xFFF, 0 | 4 | 8 | 0xC)
+    }));
+    // Each write is followed by its readback before the next function.
+    for &a in &commands {
+        let w = log.iter().position(|&e| e == (a, Some(3))).unwrap();
+        assert_eq!(log[w + 1], (a, None));
+    }
+    for (&a, &v) in &after {
+        let want = if commands.contains(&a) { 3 } else { space[&a] };
+        assert_eq!(v, want, "{a:#x}");
+    }
+    // A function whose bus master bit does not clear is reported; the pass
+    // still clears the functions after it.
+    let (result, _, after) = quiet(&tables, root, pat, &[Some(q35)], Some(commands[1]));
+    assert_eq!(
+        result,
+        Err(ScanError::Quiesce(QuiesceError::Command(
+            PciError::CommandStuck {
+                at: at(2, 0),
+                wanted: 0x0003,
+                read: 0x0007,
+            }
+        )))
+    );
+    assert_eq!(
+        commands.iter().map(|a| after[a]).collect::<Vec<_>>(),
+        [3, 0x0010_0007, 3, 3, 3]
+    );
 
     // Each refusal comes before the first read, whichever window is bad.
     let ram = Ecam {
@@ -1194,9 +1293,13 @@ fn fos_op9q_ecam_scan_reads_only_checked_uncached_windows() {
         let (result, reads, found) = run(&tables, root, pat, &windows);
         assert_eq!(result, Err(want));
         assert!(reads.is_empty() && found.is_empty(), "{want:?}");
+        let (result, log, _) = quiet(&tables, root, pat, &windows, None);
+        assert_eq!((result, log.len()), (Err(want), 0), "{want:?}");
     }
     let (result, reads, _) = run(&tables, root, pat, &[None, None]);
     assert_eq!((result, reads.len()), (Ok(0), 0));
+    let (result, log, _) = quiet(&tables, root, pat, &[None, None], None);
+    assert_eq!((result, log.len()), (Ok(0), 0));
     // Windows are listed in table order and their counts add up.
     let (result, _, found) = run(&tables, root, pat, &[Some(q35), Some(second)]);
     assert_eq!(result, Ok(10));
@@ -1204,6 +1307,9 @@ fn fos_op9q_ecam_scan_reads_only_checked_uncached_windows() {
         found.iter().map(|f| f.0).collect::<Vec<_>>(),
         [0, 0, 0, 0, 0, 1, 1, 1, 1, 1]
     );
+    let (result, _, after) = quiet(&tables, root, pat, &[Some(q35), Some(second)], None);
+    assert_eq!(result, Ok(10));
+    assert_eq!(after.values().filter(|&&v| v == 3).count(), 10);
 
     // The last block of the window must keep the exact uncached leaf.
     let last = (((q35.base + q35.span() - 1) >> 21) & 511) as usize;
@@ -1223,6 +1329,8 @@ fn fos_op9q_ecam_scan_reads_only_checked_uncached_windows() {
         let (result, reads, _) = run(&tampered, root, pat, &[Some(q35)]);
         assert_eq!(result.is_ok(), ok, "{damaged:#x}");
         assert_eq!(reads.is_empty(), !ok);
+        let (result, log, _) = quiet(&tampered, root, pat, &[Some(q35)], None);
+        assert_eq!((result.is_ok(), log.is_empty()), (ok, !ok), "{damaged:#x}");
     }
     // The walk must reach that directory: a last-gigabyte link to the RAM
     // directory, or a top link elsewhere, is refused before any read.
@@ -1249,6 +1357,7 @@ fn fos_op9q_ecam_scan_reads_only_checked_uncached_windows() {
         for n in 0..functions {
             let page = q35.base | ((n / 32) << 20) | ((n % 32) << 15);
             space.insert(page, 0x1000_1af4u32);
+            space.insert(page | 4, 0x0000_0007);
             space.insert(page | 0xC, 0);
         }
         space
@@ -1269,6 +1378,120 @@ fn fos_op9q_ecam_scan_reads_only_checked_uncached_windows() {
         );
         assert_eq!(result, want);
         assert_eq!(listed, if want.is_ok() { functions } else { 0 });
+        // Quiesce still clears every function the list holds and reports
+        // the rest unreached.
+        let space = RefCell::new(space);
+        let result = quiesce(
+            &[Some(q35)],
+            &tables,
+            root,
+            pat,
+            |addr| space.borrow().get(&addr).copied().unwrap_or(u32::MAX),
+            |addr, value| {
+                space.borrow_mut().insert(addr, value);
+            },
+        );
+        let full = Err(ScanError::Quiesce(QuiesceError::Full(q35)));
+        assert_eq!(result, if want.is_ok() { want } else { full });
+        let off = space.borrow().values().filter(|&&v| v == 3).count();
+        assert_eq!(off, MAX_FUNCTIONS);
+    }
+
+    // A window above the identity map is read only once map_mmio_high adds it.
+    let mut mapped = copy_tables(&tables);
+    let (result, reads, _) = run(&mapped, root, pat, &[Some(high)]);
+    assert_eq!((result, reads.len()), (Err(ScanError::Unmapped(high)), 0));
+    mapped.map_mmio_high(root, high.base, high.span()).unwrap();
+    let (result, reads, found) = run(&mapped, root, pat, &[Some(q35), Some(high)]);
+    assert_eq!(result, Ok(10));
+    assert_eq!(found[5].0, 2);
+    assert!(
+        reads
+            .iter()
+            .all(|&a| a < 1 << 32 || (high.base..high.base + high.span()).contains(&a))
+    );
+    // The directory serves one gigabyte. Every refusal leaves every table as it was.
+    let before = copy_tables(&mapped);
+    for (pa, len, want) in [
+        (0xC0_0000_0000, 0x4000, PagingError::MmioWindowInUse),
+        (0x40_4000_0000, 0x1000, PagingError::MmioWindowInUse),
+        (0xE000_0000, 0x1000, PagingError::OutOfEarlyIdentityRange),
+        (0x1_3FFF_F000, 0x2000, PagingError::OutOfEarlyIdentityRange),
+        (high.base, 0, PagingError::OutOfEarlyIdentityRange),
+        (1 << 47, 0x1000, PagingError::OutOfEarlyIdentityRange),
+        (
+            u64::MAX - 0xFFF,
+            0x2000,
+            PagingError::OutOfEarlyIdentityRange,
+        ),
+    ] {
+        assert_eq!(mapped.map_mmio_high(root, pa, len), Err(want), "{pa:#x}");
+        assert!(same_tables(&mapped, &before), "{pa:#x}");
+    }
+    assert_eq!(
+        mapped.map_mmio_high(root + 1, high.base, 0x1000),
+        Err(PagingError::MisalignedAddress)
+    );
+    // Mapping again keeps the bits the CPU set; a neighbour block is added.
+    let slot = ((high.base >> 21) & 511) as usize;
+    mapped.hi_pd.entries[slot] |= PTE_ACCESSED | PTE_DIRTY;
+    mapped.pdpt.entries[256] |= PTE_ACCESSED;
+    let used = mapped.hi_pd.entries[slot];
+    mapped.map_mmio_high(root, high.base, 0x1000).unwrap();
+    assert_eq!(mapped.hi_pd.entries[slot], used);
+    assert_ne!(mapped.pdpt.entries[256] & PTE_ACCESSED, 0);
+    assert!(!mapped.maps_mmio(root, high.base + 0x20_0000, 0x1000));
+    mapped
+        .map_mmio_high(root, high.base + 0x20_0000, 0x1000)
+        .unwrap();
+    assert!(mapped.maps_mmio(root, high.base, 0x40_0000));
+    // An entry holding anything else refuses the whole span before any write.
+    let mut cached = copy_tables(&mapped);
+    cached.hi_pd.entries[slot + 3] = (used + 3 * 0x20_0000) & !(PTE_ACCESSED | PTE_DIRTY | 0x18);
+    let before = copy_tables(&cached);
+    assert_eq!(
+        cached.map_mmio_high(root, high.base, 4 * 0x20_0000),
+        Err(PagingError::MmioWindowInUse)
+    );
+    assert!(same_tables(&cached, &before));
+    assert!(!cached.maps_mmio(root, high.base + 3 * 0x20_0000, 0x1000));
+    // q35's virtio-blk BAR4 at 768 GiB goes through the directory's own upper table.
+    let mut bar = copy_tables(&tables);
+    bar.map_mmio_high(root, 0xC0_0000_0000, 0x4000).unwrap();
+    assert!(bar.maps_mmio(root, 0xC0_0000_0000, 0x4000));
+    assert!(!bar.maps_mmio(root, 0xC0_0020_0000, 0x1000));
+    assert_eq!(
+        bar.pml4.entries[1],
+        (root + 0x8000) | PTE_PRESENT | PTE_WRITABLE
+    );
+    // Another gigabyte, whether under the identity map's upper table or a
+    // second top slot, would alias the one directory: refused unwritten.
+    let before = copy_tables(&bar);
+    for pa in [high.base, 0x140_0040_0000] {
+        assert_eq!(
+            bar.map_mmio_high(root, pa, 0x1000),
+            Err(PagingError::MmioWindowInUse)
+        );
+        assert!(same_tables(&bar, &before));
+    }
+    // Without the identity map's own upper link nothing is added under it.
+    let mut cut = copy_tables(&tables);
+    cut.pml4.entries[0] += 0x1000;
+    let before = copy_tables(&cut);
+    assert_eq!(
+        cut.map_mmio_high(root, high.base, 0x1000),
+        Err(PagingError::MmioWindowInUse)
+    );
+    assert!(same_tables(&cut, &before));
+    // Only links into this bundle count.
+    for cut in [1usize, 0] {
+        let mut broken = copy_tables(&bar);
+        if cut == 1 {
+            broken.pml4.entries[1] += 0x1000;
+        } else {
+            broken.hi_pdpt.entries[256] += 0x1000;
+        }
+        assert!(!broken.maps_mmio(root, 0xC0_0000_0000, 0x4000));
     }
 
     // One line per function, then the count or the reason; never another id.
@@ -1298,4 +1521,269 @@ fn fos_op9q_ecam_scan_reads_only_checked_uncached_windows() {
     }
     assert!(function_line("bad id", &q35, &blk).is_err());
     assert!(inventory_line("", 1, Ok(0)).is_err());
+    let stuck = PciError::CommandStuck {
+        at: at(2, 0),
+        wanted: 3,
+        read: 7,
+    };
+    for (result, line) in [
+        (Ok(5), "functions=5 bus_master=0 ok"),
+        (Err(ScanError::Pat), "reason=pat fail"),
+        (Err(ScanError::Unmapped(q35)), "reason=window_unmapped fail"),
+        (
+            Err(ScanError::Quiesce(QuiesceError::Full(q35))),
+            "reason=inventory_full fail",
+        ),
+        (
+            Err(ScanError::Quiesce(QuiesceError::Command(stuck))),
+            "reason=bus_master_stuck fail",
+        ),
+        (
+            Err(ScanError::Quiesce(QuiesceError::Command(PciError::Absent(
+                at(2, 0),
+            )))),
+            "reason=function_vanished fail",
+        ),
+        (
+            Err(ScanError::Quiesce(QuiesceError::Command(
+                PciError::CommandBits(8),
+            ))),
+            "reason=command_refused fail",
+        ),
+    ] {
+        assert_eq!(
+            quiesce_line("t1", result).unwrap().as_str(),
+            format!("FOS_PCI:quiesce arch=x86_64 attempt=t1 {line}\n")
+        );
+    }
+    assert!(quiesce_line("a b", Ok(0)).is_err());
+}
+
+#[test]
+fn fos_op9q_claim_maps_virtio_blk_bars_uncached_and_decodes_memory() {
+    use fos_frame_pci::{Bar, ClaimError, Ecam, Function};
+    use fos_frame_x86_64::ecam::{ScanError, claim, claim_line};
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+
+    let (tables, root) = early_tables();
+    // `copy_tables` leaves the user tables out: compare copies with copies.
+    let plain = copy_tables(&tables);
+    let pat = 0x0007_0406_0007_0406;
+    let q35 = Ecam {
+        base: 0xE000_0000,
+        segment: 0,
+        start_bus: 0,
+        end_bus: 255,
+    };
+    // The disk at 00:02.0 as OVMF leaves it once bus mastering is off: I/O
+    // BAR0, BAR1 in the cached gigabyte below 3 GiB, BAR4 at 768 GiB.
+    let blk = q35.base | (2 << 15);
+    let mut space = q35_config(q35.base);
+    space.insert(blk | 4, 0x0010_0001);
+    let mut writable = BTreeMap::new();
+    for (offset, value, mask) in [
+        (0x10u64, 0x0000_6041u32, 0x0000_FFC0u32),
+        (0x14, 0x8101_1000, 0xFFFF_F000),
+        (0x18, 0, 0),
+        (0x1C, 0, 0),
+        (0x20, 0x0000_000C, 0xFFFF_C000),
+        (0x24, 0x0000_00C0, 0xFFFF_FFFF),
+    ] {
+        space.insert(blk | offset, value);
+        writable.insert(blk | offset, mask);
+    }
+    // Each BAR keeps its size and type bits; a command write keeps status.
+    let run = |tables: &mut EarlyPageTables,
+               pat: u64,
+               bits: u32,
+               windows: &[Option<Ecam>],
+               space: &BTreeMap<u64, u32>| {
+        let after = RefCell::new(space.clone());
+        let log = RefCell::new(Vec::new());
+        let result = claim(
+            Ok(6),
+            windows,
+            tables,
+            root,
+            pat,
+            bits,
+            |addr| {
+                log.borrow_mut().push((addr, None));
+                after.borrow().get(&addr).copied().unwrap_or(u32::MAX)
+            },
+            |addr, value| {
+                log.borrow_mut().push((addr, Some(value)));
+                let mut after = after.borrow_mut();
+                let old = after.get(&addr).copied().unwrap_or(0);
+                let new = match writable.get(&addr) {
+                    Some(&w) => (value & w) | (old & !w),
+                    None => (old & 0xFFFF_0000) | (value & 0xFFFF),
+                };
+                after.insert(addr, new);
+            },
+        );
+        (result, log.into_inner(), after.into_inner())
+    };
+    let bar = |base, len, memory, prefetchable| {
+        Some(Bar {
+            base,
+            len,
+            memory,
+            prefetchable,
+        })
+    };
+
+    // BAR4 gets the high directory; BAR1's gigabyte is cached, so it is left
+    // unmapped rather than change a live entry. Memory decoding comes on,
+    // bus mastering stays off, every BAR keeps its value, and nothing but
+    // the disk's BAR and command dwords is written.
+    let mut claimed = copy_tables(&tables);
+    let (result, log, after) = run(&mut claimed, pat, 40, &[Some(q35)], &space);
+    let c = result.unwrap().unwrap();
+    assert_eq!(
+        c.function.at,
+        Function {
+            bus: 0,
+            device: 2,
+            function: 0
+        }
+    );
+    assert_eq!(
+        c.bars,
+        [
+            bar(0x6040, 0x40, false, false),
+            bar(0x8101_1000, 0x1000, true, false),
+            None,
+            None,
+            bar(0xC0_0000_0000, 0x4000, true, true),
+            None,
+        ]
+    );
+    assert_eq!(
+        c.mapped,
+        [None, None, None, None, Some(0xC0_0000_0000), None]
+    );
+    assert_eq!(c.command, 0x0003);
+    let mut want = copy_tables(&tables);
+    want.map_mmio_high(root, 0xC0_0000_0000, 0x4000).unwrap();
+    assert!(same_tables(&claimed, &want));
+    assert!(claimed.maps_mmio(root, 0xC0_0000_0000, 0x4000));
+    let mut decoded = space.clone();
+    decoded.insert(blk | 4, 0x0010_0003);
+    assert_eq!(after, decoded);
+    assert!(
+        log.iter()
+            .all(|&(a, _)| (q35.base..q35.base + q35.span()).contains(&a))
+    );
+    assert!(
+        log.iter()
+            .filter_map(|&(a, v)| v.map(|_| a))
+            .all(|a| a == blk | 4 || (blk | 0x10..=blk | 0x24).contains(&a))
+    );
+
+    // A BAR in the uncached gigabyte is reached in place, with no table
+    // written; one past the physical width is not mapped.
+    let mut low = space.clone();
+    low.insert(blk | 0x14, 0xC100_0000);
+    let mut narrow = copy_tables(&tables);
+    let (result, _, _) = run(&mut narrow, pat, 39, &[Some(q35)], &low);
+    let c = result.unwrap().unwrap();
+    assert_eq!(c.mapped, [None, Some(0xC100_0000), None, None, None, None]);
+    assert!(same_tables(&narrow, &plain));
+    // A width of 64 or more bounds nothing.
+    let mut wide = copy_tables(&tables);
+    let (result, _, _) = run(&mut wide, pat, 255, &[Some(q35)], &space);
+    assert_eq!(result.unwrap().unwrap().mapped[4], Some(0xC0_0000_0000));
+
+    // No BAR the CPU can reach: refused, no table and no command changed.
+    // Past the physical width, or with the high directory serving another
+    // gigabyte.
+    let mut busy = copy_tables(&tables);
+    busy.map_mmio_high(root, 0x40_1000_0000, 0x1000).unwrap();
+    for (name, base, bits) in [("narrow", &plain, 39), ("busy", &busy, 40)] {
+        let mut t = copy_tables(base);
+        let (result, _, after) = run(&mut t, pat, bits, &[Some(q35)], &space);
+        assert_eq!(
+            result,
+            Err(ScanError::Claim(ClaimError::Unmapped)),
+            "{name}"
+        );
+        assert!(same_tables(&t, base), "{name}");
+        assert_eq!(after, space, "{name}");
+    }
+
+    // Refused before any access: the PAT, or a window the root does not map
+    // uncached.
+    let cached = Ecam {
+        base: 0x8000_0000,
+        ..q35
+    };
+    for (pat, windows, want) in [
+        // PA3 write-back.
+        (0x0007_0406_0607_0406, Some(q35), ScanError::Pat),
+        (pat, Some(cached), ScanError::Unmapped(cached)),
+    ] {
+        let mut t = copy_tables(&tables);
+        let (result, log, _) = run(&mut t, pat, 40, &[windows], &space);
+        assert_eq!((result, log.len()), (Err(want), 0));
+        assert!(same_tables(&t, &plain));
+    }
+
+    // Bus mastering not shown off everywhere: nothing touched.
+    let mut t = copy_tables(&tables);
+    let touched = RefCell::new(0);
+    let not_quiet = claim(
+        Err(ScanError::Pat),
+        &[Some(q35)],
+        &mut t,
+        root,
+        pat,
+        40,
+        |_| {
+            *touched.borrow_mut() += 1;
+            u32::MAX
+        },
+        |_, _| *touched.borrow_mut() += 1,
+    );
+    assert_eq!(
+        (not_quiet, touched.into_inner()),
+        (Err(ScanError::NotQuiesced), 0)
+    );
+    assert!(same_tables(&t, &plain));
+
+    // No disk: nothing written.
+    let mut bare = space.clone();
+    bare.insert(blk, 0x1005_1AF4);
+    let mut t = copy_tables(&tables);
+    let (result, log, _) = run(&mut t, pat, 40, &[Some(q35)], &bare);
+    assert_eq!(result, Ok(None));
+    assert!(log.iter().all(|&(_, v)| v.is_none()));
+
+    // The line.
+    let mut decoded_claim = copy_tables(&tables);
+    let (result, _, _) = run(&mut decoded_claim, pat, 40, &[Some(q35)], &space);
+    let c = result.unwrap().unwrap();
+    let line = |result| claim_line("q-1", result).unwrap().as_str().to_owned();
+    assert_eq!(
+        line(Ok(Some(&c))),
+        "FOS_PCI:claim arch=x86_64 attempt=q-1 at=0000:00:02.0 id=1af4:1001 \
+         bar1=0x81011000+0x1000@none bar4=0xc000000000+0x4000@0xc000000000 command=0x0003 ok\n"
+    );
+    assert_eq!(
+        line(Ok(None)),
+        "FOS_PCI:claim arch=x86_64 attempt=q-1 at=none ok\n"
+    );
+    for (error, reason) in [
+        (ScanError::NotQuiesced, "not_quiesced"),
+        (ScanError::Claim(ClaimError::Unmapped), "bars_unmapped"),
+        (ScanError::Pat, "pat"),
+        (ScanError::Unmapped(q35), "window_unmapped"),
+    ] {
+        assert_eq!(
+            line(Err(error)),
+            format!("FOS_PCI:claim arch=x86_64 attempt=q-1 reason={reason} fail\n")
+        );
+    }
+    assert!(claim_line("bad attempt", Ok(None)).is_err());
 }

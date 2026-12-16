@@ -22,6 +22,7 @@ import math
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import struct
 import subprocess
@@ -29,6 +30,7 @@ import sys
 import tempfile
 import time
 import uuid
+import zlib
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -156,14 +158,22 @@ def build_fat16_esp_image(
     efi_filename_83: bytes,
     boot_cfg_bytes: bytes,
     probe: dict[str, bytes] | None = None,
+    *,
+    disk_signature: int,
+    data: bool = True,
 ) -> Path:
-    """Create a 4 MiB MBR + FAT16 EFI System Partition disk image in pure Python."""
+    """Create a 5 MiB GPT disk with one FAT16 EFI System Partition in pure Python, laid out as
+    UEFI writes one: a protective MBR, the primary header at LBA 1 and 128 entries at LBA 2 to
+    33, and the backup array and header at the end. With `data`, an empty FrankenOS data
+    partition of 1024 blocks follows the ESP, for the guest's first write. The disk signature
+    also sets the FAT volume serial and seeds every GUID, so sector 0 and the partition's first
+    block vary per case and a guest's read of them, and its write, is fresh."""
     if efi_filename_83 not in (b"BOOTX64 EFI", b"BOOTAA64EFI"):
         raise ValueError("wrong EFI boot filename")
     sector_size = 512
     part_start_lba = 2048
     part_sectors = 6144  # 3 MiB -> 6063 data clusters (valid FAT16 range 4085..65524)
-    total_sectors = part_start_lba + part_sectors
+    total_sectors = part_start_lba + part_sectors + 2048  # room for the backup GPT
     rsvd_sectors = 1
     num_fats = 2
     fat_sectors = 24
@@ -173,23 +183,39 @@ def build_fat16_esp_image(
 
     img = bytearray(total_sectors * sector_size)
 
-    # 1. MBR partition table with 1 EFI System Partition (type 0xEF).
-    mbr_entry = struct.pack(
-        "<BBBBBBBBII",
-        0x00,
-        0xFE,
-        0xFF,
-        0xFF,
-        0xEF,
-        0xFE,
-        0xFF,
-        0xFF,
-        part_start_lba,
-        part_sectors,
-    )
-    img[446 : 446 + 16] = mbr_entry
+    # 1. Protective MBR, then the primary and backup GPT naming the EFI System Partition.
+    img[446 : 446 + 16] = struct.pack("<BBBBBBBBII", 0x00, 0x00, 0x02, 0x00, 0xEE, 0xFF, 0xFF, 0xFF,
+                                      1, min(total_sectors - 1, 0xFFFF_FFFF))
+    struct.pack_into("<I", img, 440, disk_signature)
     img[510] = 0x55
     img[511] = 0xAA
+    seed = disk_signature.to_bytes(4, "little")
+    disk_guid = hashlib.sha256(b"frm02 disk " + seed).digest()[:16]
+    part_guid = hashlib.sha256(b"frm02 esp " + seed).digest()[:16]
+    entries = bytearray(GPT_ENTRIES * 128)
+    struct.pack_into("<16s16sQQQ", entries, 0, ESP_TYPE, part_guid, part_start_lba,
+                     part_start_lba + part_sectors - 1, 0)
+    entries[56:128] = "EFI System".encode("utf-16-le").ljust(72, b"\0")
+    if data:
+        data_guid = hashlib.sha256(b"frm02 data " + seed).digest()[:16]
+        data_first = part_start_lba + part_sectors
+        struct.pack_into("<16s16sQQQ", entries, 128, DATA_TYPE, data_guid, data_first, data_first + 1023, 0)
+        entries[128 + 56 : 256] = "DATA".encode("utf-16-le").ljust(72, b"\0")
+    entries_crc = zlib.crc32(entries)
+
+    def gpt_header(own: int, other: int, entry_lba: int) -> bytes:
+        header = bytearray(struct.pack("<8sIIIIQQQQ16sQIII", b"EFI PART", 0x0001_0000, 92, 0, 0, own,
+                                       other, 34, total_sectors - 34, disk_guid, entry_lba,
+                                       GPT_ENTRIES, 128, entries_crc))
+        struct.pack_into("<I", header, 16, zlib.crc32(header))
+        return bytes(header)
+
+    backup = total_sectors - 33
+    img[sector_size : sector_size + 92] = gpt_header(1, total_sectors - 1, 2)
+    img[2 * sector_size : 2 * sector_size + len(entries)] = entries
+    img[backup * sector_size : backup * sector_size + len(entries)] = entries
+    last = (total_sectors - 1) * sector_size
+    img[last : last + 92] = gpt_header(total_sectors - 1, 1, backup)
 
     p_off = part_start_lba * sector_size
 
@@ -210,7 +236,7 @@ def build_fat16_esp_image(
     struct.pack_into("<I", bpb, 28, part_start_lba)
     bpb[36] = 0x80
     bpb[38] = 0x29
-    struct.pack_into("<I", bpb, 39, 0x464F5302)
+    struct.pack_into("<I", bpb, 39, disk_signature)
     bpb[43:54] = b"FRANKENOS  "
     bpb[54:62] = b"FAT16   "
     bpb[510] = 0x55
@@ -310,6 +336,30 @@ def build_fat16_esp_image(
     return dest
 
 
+# The variable store template each x86 code firmware pairs with. Given a writable copy of one, OVMF
+# keeps its variables there instead of saving them as \NvVars on the first writable FAT volume:
+# the guest's own disk, which the judge requires to change only where the guest writes.
+FIRMWARE_VARS = {
+    "edk2-x86_64-code.fd": "edk2-i386-vars.fd",
+    "OVMF_CODE.fd": "OVMF_VARS.fd",
+    "OVMF_CODE_4M.fd": "OVMF_VARS_4M.fd",
+}
+
+
+def firmware_vars(arch: str, firmware_path: str, img_path: Path) -> list[str]:
+    """On x86, a fresh writable copy of the firmware's variable store beside the case image, as
+    the second pflash unit."""
+    if arch != "x86_64":
+        return []
+    code = Path(firmware_path)
+    name = FIRMWARE_VARS.get(code.name)
+    if name is None or not (code.parent / name).is_file():
+        raise ValueError("x86 firmware has no variable store template beside it")
+    copy = img_path.with_suffix(".vars")
+    shutil.copyfile(code.parent / name, copy)
+    return ["-drive", f"if=pflash,format=raw,file={copy}"]
+
+
 def run_qemu_case(
     arch: str,
     machine: str,
@@ -343,8 +393,9 @@ def run_qemu_case(
         "none",
         "-drive",
         f"if=pflash,format=raw,readonly=on,file={firmware_path}",
+        *firmware_vars(arch, firmware_path, img_path),
         "-drive",
-        f"if=virtio,format=raw,readonly=on,file={img_path}",
+        f"if=virtio,format=raw,file={img_path}",
         *extra_args,
     ]
     t0 = time.monotonic()
@@ -390,30 +441,259 @@ Q35_INVENTORY = ("8086:29c0 060000", "1234:1111 030000", "1af4:1001 010000",
                  "8086:2918 060100", "8086:2922 010601", "8086:2930 0c0500")
 VIRTIO_RNG = "1af4:1005 00ff00"
 PCI_FUNCTION = re.compile(r"at=0000:00:([01][0-9a-f])\.([0-7]) id=([0-9a-f]{4}:[0-9a-f]{4}) class=([0-9a-f]{6}) ok")
+PCI_CLAIM = re.compile(r"at=0000:(00:[01][0-9a-f]\.[0-7]) id=1af4:1001"
+                       r"((?: bar[0-5]=0x[0-9a-f]+\+0x[0-9a-f]+@(?:0x[0-9a-f]+|none))+) command=0x([0-9a-f]{4}) ok")
+PCI_BAR = re.compile(r" bar([0-5])=0x([0-9a-f]+)\+0x([0-9a-f]+)@(0x[0-9a-f]+|none)")
+# aarch64 reaches a BAR past its 39-bit identity map through the last gigabyte.
+ARM_REMAP = range(0x7F_C000_0000, 0x80_0000_0000)
 
 
-def inventory_divergence(lines: list[str], arch: str, attempt: str, expected: tuple[str, ...]) -> str | None:
-    """The guest names each PCI function once, in address order, and exactly the machine's."""
+def fnv1a64(data: bytes) -> int:
+    """The digest a guest's `FOS_PCI:read` line gives of a sector."""
+    digest = 0xCBF2_9CE4_8422_2325
+    for byte in data:
+        digest = ((digest ^ byte) * 0x0100_0000_01B3) & 0xFFFF_FFFF_FFFF_FFFF
+    return digest
+
+
+ESP_TYPE = uuid.UUID("C12A7328-F81F-11D2-BA4B-00A0C93EC93B").bytes_le
+GPT_ENTRIES = 128
+BOOTFS_PATH = (b"EFI        ", b"FOS        ", b"BOOTFS  BIN")
+# Where the sealed bootfs keeps /etc/os-release's one page: the boot path refuses any other.
+RELEASE_OFFSET = 4096
+# FrankenOS's data partition type, as fos-image writes it, and the record the guest writes first
+# there: this magic, the FNV-1a of the ESP's first block (little-endian), then zeros.
+DATA_TYPE = bytes((0x07, 0x4F, 0x53, 0x46, 0x10, 0x21, 0x40, 0x07,
+                   0x80, 0x07, 0x46, 0x52, 0x41, 0x4E, 0x4B, 0x07))
+DATA_MAGIC = b"FOS-DATA-PROBE1\0"
+
+
+def esp_file_block(esp: bytes, path: tuple[bytes, ...], offset: int) -> int:
+    """The volume block that holds byte `offset` of the file at `path` on a FAT16 volume."""
+    sector, spc, reserved, fats, root_entries, _, _, fat_size = struct.unpack_from("<HBHBHHBH", esp, 11)
+    if sector != 512 or fat_size == 0 or spc == 0:
+        raise ValueError("ESP is not FAT16 with 512-byte sectors")
+    root = reserved + fats * fat_size
+    data = root + root_entries * 32 // 512
+
+    def chain(cluster: int) -> list[int]:
+        out: list[int] = []
+        while 2 <= cluster < 0xFFF8:
+            if len(out) > 65536:
+                raise ValueError("ESP cluster chain loops")
+            out.append(cluster)
+            cluster = struct.unpack_from("<H", esp, reserved * 512 + cluster * 2)[0]
+        return out
+
+    def entries(cluster: int | None) -> list[bytes]:
+        if cluster is None:
+            blob = esp[root * 512 : data * 512]
+        else:
+            blob = b"".join(esp[(data + (c - 2) * spc) * 512 : (data + (c - 1) * spc) * 512] for c in chain(cluster))
+        out = []
+        for at in range(0, len(blob), 32):
+            e = blob[at : at + 32]
+            if e[0] == 0:
+                break
+            # A deleted entry starts with 0xE5, which no 8.3 name looked for does.
+            if not e[11] & 0x08:
+                out.append(e)
+        return out
+
+    cluster = None
+    for name in path:
+        found = [e for e in entries(cluster) if e[:11] == name]
+        if not found:
+            raise ValueError(f"ESP has no {name!r}")
+        cluster = struct.unpack_from("<H", found[0], 26)[0]
+    clusters = chain(cluster)
+    index = offset // 512
+    if index // spc >= len(clusters):
+        raise ValueError("ESP file is shorter than the offset")
+    return data + (clusters[index // spc] - 2) * spc + index % spc
+
+
+def boot_volume(img: Path) -> tuple[int, int, int, int]:
+    """The EFI System Partition as the guest must find it in the image's own primary GPT: its
+    first block, its length in blocks, the digest of its first block, and the volume block of
+    the sealed /etc/os-release page in the bootfs archive the ESP carries."""
+    data = img.read_bytes()
+    if data[512:520] != b"EFI PART":
+        raise ValueError("disk image has no GPT")
+    entry_lba, count, size = struct.unpack_from("<QII", data, 512 + 72)
+    for i in range(count):
+        at = entry_lba * 512 + i * size
+        if data[at : at + 16] == ESP_TYPE:
+            first, last = struct.unpack_from("<QQ", data, at + 32)
+            esp = data[first * 512 : (last + 1) * 512]
+            return (first, last - first + 1, fnv1a64(esp[:512]),
+                    esp_file_block(esp, BOOTFS_PATH, RELEASE_OFFSET))
+    raise ValueError("disk image has no EFI System Partition")
+
+
+def data_volume(data: bytes) -> tuple[int, int, bytes] | None:
+    """The first FrankenOS data partition in the image's own primary GPT, as the guest must write
+    it: its first block, its length in blocks, and the record its first block must then hold; or
+    None without one."""
+    if data[512:520] != b"EFI PART":
+        raise ValueError("disk image has no GPT")
+    entry_lba, count, size = struct.unpack_from("<QII", data, 512 + 72)
+    esp = None
+    found = None
+    for i in range(count):
+        at = entry_lba * 512 + i * size
+        first, last = struct.unpack_from("<QQ", data, at + 32)
+        if data[at : at + 16] == ESP_TYPE and esp is None:
+            esp = data[first * 512 : (first + 1) * 512]
+        if data[at : at + 16] == DATA_TYPE and found is None:
+            found = (first, last - first + 1)
+    if found is None:
+        return None
+    if esp is None:
+        raise ValueError("disk image has no EFI System Partition")
+    record = DATA_MAGIC + struct.pack("<Q", fnv1a64(esp)) + bytes(512 - 24)
+    return found[0], found[1], record
+
+
+def written_image(before: bytes) -> bytes:
+    """The image as a passing guest must leave it: unchanged but for the first block of its data
+    partition, which holds the record."""
+    data = data_volume(before)
+    if data is None:
+        return before
+    first, _, record = data
+    return before[: first * 512] + record + before[(first + 1) * 512 :]
+
+
+def image_divergence(before: bytes, after: bytes, mode: str) -> str | None:
+    """After poweroff, from the image file itself: a passing guest wrote exactly its record and
+    nothing else, and a refused boot wrote nothing."""
+    if mode == "pass":
+        return None if after == written_image(before) else "disk image after the guest differs from its write"
+    return None if after == before else "refused boot changed its disk"
+
+
+def disk_facts(img: Path) -> tuple[tuple[int, int], tuple[int, int, int, int], tuple[int, int, bytes] | None]:
+    """What the guest must read of its boot disk, sector 0 then the EFI System Partition, and what
+    it must write on its data partition."""
+    return first_sector(img), boot_volume(img), data_volume(img.read_bytes())
+
+
+def first_sector(img: Path) -> tuple[int, int]:
+    """The boot disk as its guest must read it: capacity in sectors, digest of sector 0."""
+    data = img.read_bytes()
+    if not data or len(data) % 512:
+        raise ValueError("disk image is not whole sectors")
+    return len(data) // 512, fnv1a64(data[:512])
+
+
+def read_divergence(line: str, head: str, disk: str | None, sector: tuple[int, int]) -> str | None:
+    """After the claim, the guest reads sector 0 of the claimed disk through it: exactly the
+    image's capacity and sector 0, or nothing when no disk was claimed."""
+    if disk is None:
+        return None if line == f"FOS_PCI:read {head}at=none ok" else "read without a disk"
+    capacity, digest = sector
+    want = f"FOS_PCI:read {head}at=0000:{disk} sector=0 capacity={capacity} fnv1a64={digest:016x} ok"
+    return None if line == want else "boot disk read missing, refused or different from the image"
+
+
+def volume_divergence(line: str, head: str, disk: str | None, volume: tuple[int, int, int, int]) -> str | None:
+    """Then the guest finds the EFI System Partition with blockd and reads its first block through
+    a read-only volume that refused a read past its end and a write, and rereads the sealed
+    bootfs page from the archive on the ESP: exactly the image's, or nothing when no disk was
+    claimed."""
+    if disk is None:
+        return None if line == f"FOS_PCI:volume {head}at=none ok" else "volume without a disk"
+    first, blocks, digest, bootfs = volume
+    want = (f"FOS_PCI:volume {head}at=0000:{disk} esp={first}+{blocks} fnv1a64={digest:016x} "
+            f"beyond=out_of_range write=denied bootfs={bootfs} ok")
+    return None if line == want else "boot volume missing, refused or different from the image"
+
+
+def write_divergence(line: str, head: str, disk: str | None, data: tuple[int, int, bytes] | None) -> str | None:
+    """Then the guest writes its record as the first block of the data partition through a blockd
+    volume, its flush held until the write was on the device, reads it back and is refused a
+    write past the partition: exactly the image's partition and record, `data=none` without
+    one, or nothing when no disk was claimed."""
+    if disk is None:
+        return None if line == f"FOS_PCI:write {head}at=none ok" else "write without a disk"
+    if data is None:
+        want = f"FOS_PCI:write {head}at=0000:{disk} data=none ok"
+    else:
+        first, blocks, record = data
+        want = (f"FOS_PCI:write {head}at=0000:{disk} data={first}+{blocks} fnv1a64={fnv1a64(record):016x} "
+                "flush=held_until_persisted readback=match beyond=out_of_range ok")
+    return None if line == want else "data write missing, refused or different from the image"
+
+
+def claim_divergence(line: str, arch: str, head: str, disk: str | None) -> str | None:
+    """The guest claims the boot disk and no other function: memory decoding on, bus mastering
+    still off, and at least one memory BAR mapped where it lies or, on aarch64, in the remap
+    gigabyte."""
+    if disk is None:
+        return None if line == f"FOS_PCI:claim {head}at=none ok" else "claim without a disk"
+    match = PCI_CLAIM.fullmatch(line.removeprefix(f"FOS_PCI:claim {head}"))
+    if not line.startswith(f"FOS_PCI:claim {head}") or match is None:
+        return "virtio-blk claim missing, refused or malformed"
+    if match[1] != disk:
+        return "claim names another function than the disk"
+    command = int(match[3], 16)
+    if command & 0x2 == 0 or command & 0x4:
+        return "claim left memory decoding off or bus mastering on"
+    bars = PCI_BAR.findall(match[2])
+    indices = [int(i) for i, *_ in bars]
+    if indices != sorted(set(indices)):
+        return "claim BARs repeated or out of order"
+    mapped = 0
+    for _, base_hex, size_hex, at in bars:
+        base, size = int(base_hex, 16), int(size_hex, 16)
+        if size & (size - 1) or base % size:
+            return "claim BAR misaligned or not a power of two"
+        if at == "none":
+            continue
+        va = int(at, 16)
+        if arch == "aarch64" and va >= 1 << 39:
+            return "claim maps a BAR outside the 39-bit address space"
+        if va != base and not (arch == "aarch64" and base >= 1 << 39 and va in ARM_REMAP):
+            return "claim maps a BAR somewhere else"
+        mapped += 1
+    return None if mapped else "claim maps no BAR"
+
+
+def inventory_divergence(lines: list[str], arch: str, attempt: str, expected: tuple[str, ...],
+                         disk_read: tuple) -> str | None:
+    """The guest names each PCI function once, in address order, and exactly the machine's,
+    then reports bus mastering off on every one of them, then claims the boot disk, reads its
+    first sector, reads its EFI System Partition through blockd and writes its data partition
+    through blockd."""
     head = f"arch={arch} attempt={attempt} "
-    *functions, last = lines or ["missing"]
+    sector, volume, data = disk_read
+    *functions, last, quiet, claimed, read, vol, wrote = lines if len(lines) >= 6 else ["missing"] * 6
     if last != f"FOS_PCI:inventory {head}windows=1 functions={len(functions)} ok":
         return "PCI inventory missing, refused or miscounted"
+    if quiet != f"FOS_PCI:quiesce {head}functions={len(functions)} bus_master=0 ok":
+        return "PCI bus mastering not shown off on every function"
     found = []
+    disk = None
     for line in functions:
         match = PCI_FUNCTION.fullmatch(line.removeprefix(f"FOS_PCI:function {head}"))
         if match is None:
             return "malformed PCI function line"
         found.append(((int(match[1], 16), int(match[2])), f"{match[3]} {match[4]}"))
+        if match[3] == "1af4:1001" and disk is None:
+            disk = f"00:{match[1]}.{match[2]}"
     addresses = [at for at, _ in found]
     if addresses != sorted(set(addresses)):
         return "PCI functions repeated or out of order"
     if sorted(ident for _, ident in found) != sorted(expected):
         return "PCI inventory differs from the machine"
-    return None
+    return (claim_divergence(claimed, arch, head, disk) or read_divergence(read, head, disk, sector)
+            or volume_divergence(vol, head, disk, volume) or write_divergence(wrote, head, disk, data))
 
 
 def case_divergence(res: dict, arch: str, attempt: str, mode: str, required: tuple[str, ...],
-                    inventory: tuple[str, ...] | None = None) -> str | None:
+                    inventory: tuple[str, ...] | None = None,
+                    disk_read: tuple | None = None) -> str | None:
     if res["timed_out"]:
         return "guest shutdown timed out"
     if res["returncode"] != 0:
@@ -438,7 +718,9 @@ def case_divergence(res: dict, arch: str, attempt: str, mode: str, required: tup
             if not present:
                 return f"missing {token}"
         if inventory is not None:
-            return inventory_divergence(res.get("pci_lines", []), arch, attempt, inventory)
+            if disk_read is None:
+                return "invalid expectation"
+            return inventory_divergence(res.get("pci_lines", []), arch, attempt, inventory, disk_read)
         return None
     if mode != "refuse" or len(required) != 3:
         return "invalid expectation"
@@ -667,14 +949,17 @@ def main() -> int:
             b"BOOTX64 EFI",
             (cfg_text + "probe_boot_info=1\n").encode("utf-8"),
             probe_inputs("x86_64", bad_wires.get(cid, wire), cid),
+            disk_signature=secrets.randbits(32),
         )
+        before = img.read_bytes()
         res = run_qemu_case(
             "x86_64", "q35", qemu_bin, firmware_path, img, cpu_arg, extra_args, attempt, timeout_s=args.timeout
         )
         markers: list[str] = res["marker_lines"]  # type: ignore[assignment]
         judged: dict[str, object] = res["judged"]  # type: ignore[assignment]
         inventory = Q35_INVENTORY + (VIRTIO_RNG,) * extra_args.count("virtio-rng-pci") if mode == "pass" else None
-        div = case_divergence(res, "x86_64", attempt, mode, req_tokens, inventory)
+        div = (case_divergence(res, "x86_64", attempt, mode, req_tokens, inventory, disk_facts(img))
+               or image_divergence(before, img.read_bytes(), mode))
         if cid == "fos-64e-721-clean-boot-rdrand" and div is None:
             clean_markers_for_corrupt_check = list(markers)
         events.append(

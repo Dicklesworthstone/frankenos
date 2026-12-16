@@ -441,8 +441,8 @@ fn install_el1(
         tables
             .install_user_image(l1_phys, user)
             .map_err(|_| "user_mappings")?;
-        // FRM.10: map each PCI window read-only. The scan reads none that
-        // failed to map, and says why.
+        // FRM.10: map each PCI window writable. The scan and quiesce touch
+        // none that failed to map, and say why.
         for w in ecam.iter().flatten() {
             let _ = tables.map_device(l1_phys, w.base, w.span());
         }
@@ -925,15 +925,16 @@ pub fn early_bringup(cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEntry<'
     );
     emit_marker("timer", cfg.attempt, timer_details.as_str(), true);
 
-    // FRM.10: list the PCI functions on `FOS_PCI:` lines before Nucleus runs.
-    scan_pci(&cfg, &resources.ecam);
+    // FRM.10: list the PCI functions on `FOS_PCI:` lines, stop their DMA and
+    // claim the virtio-blk disk before Nucleus runs.
+    let claimed = scan_pci(&cfg, &resources.ecam);
 
     // Exercise the live pool with the new root active and IRQs masked.
     let mut ready = MarkerBuf::new();
     let result = cfg
         .frames
         .check_bootstrap(&mut ready)
-        .and_then(|()| run_workers(&cfg, enter, &mut ready));
+        .and_then(|()| run_workers(&cfg, enter, claimed, &mut ready));
     match result {
         Ok(()) => emit_marker("ready", cfg.attempt, ready.as_str(), true),
         Err(reason) => emit_marker("ready", cfg.attempt, reason, false),
@@ -947,12 +948,14 @@ pub type BspEntry<'a> = &'a mut dyn FnMut(
     &mut dyn core::fmt::Write,
     &mut fos_frame_api::trap::UserEntry<'_>,
     &BootPages,
+    Option<&mut dyn fos_frame_pci::Disk>,
 ) -> Result<(), &'static str>;
 
 #[allow(unsafe_code)]
 fn run_workers(
     cfg: &HandoffConfig<'_>,
     enter: BspEntry<'_>,
+    claimed: Result<Option<fos_frame_pci::Claim>, crate::ecam::ScanError>,
     out: &mut MarkerBuf,
 ) -> Result<(), &'static str> {
     // The first guard and all protected stores ran in the trap stage.
@@ -964,7 +967,18 @@ fn run_workers(
         return Err("reason=worker_guard");
     }
     let mut saved = [None; 2];
-    enter(
+    let pages = core::array::from_fn(|i| {
+        DISK_PAGES
+            .get()
+            .cast::<AlignedPage>()
+            .wrapping_add(i)
+            .expose_provenance() as u64
+    });
+    let mut lent = match claimed {
+        Ok(Some(claim)) => fos_frame_pci::Lent::new(claim, pages, DiskPort),
+        _ => None,
+    };
+    let entered = enter(
         cfg.frames,
         &mut |id| {
             let context = saved.get_mut(id).ok_or("reason=worker_id")?;
@@ -1036,7 +1050,36 @@ fn run_workers(
         // SAFETY: The BSP finished every store probe. The reserved pages
         // remain supervisor RO+PXN+UXN under this root for the entire call.
         unsafe { &*HANDOFF.get() },
-    )?;
+        lent.as_mut().map(|d| d as &mut dyn fos_frame_pci::Disk),
+    );
+    let read = match (&claimed, lent.as_mut()) {
+        (Err(_), _) => Err("unclaimed"),
+        (Ok(None), _) => Ok(None),
+        (Ok(Some(_)), None) => Err("pages_refused"),
+        (Ok(Some(claim)), Some(lent)) => lent.close().map(|(n, digest)| Some((claim, n, digest))),
+    };
+    if let Ok(line) = crate::ecam::read_line(cfg.attempt, read) {
+        pl011_write_str(line.as_str());
+    }
+    let volume = match (&claimed, lent.as_ref()) {
+        (Err(_), _) => Err("unclaimed"),
+        (Ok(None), _) => Ok(None),
+        (Ok(Some(_)), None) => Err("pages_refused"),
+        (Ok(Some(claim)), Some(lent)) => lent.volume().map(|volume| Some((claim, volume))),
+    };
+    if let Ok(line) = crate::ecam::volume_line(cfg.attempt, volume) {
+        pl011_write_str(line.as_str());
+    }
+    let data = match (&claimed, lent.as_ref()) {
+        (Err(_), _) => Err("unclaimed"),
+        (Ok(None), _) => Ok(None),
+        (Ok(Some(_)), None) => Err("pages_refused"),
+        (Ok(Some(claim)), Some(lent)) => lent.data().map(|data| Some((claim, data))),
+    };
+    if let Ok(line) = crate::ecam::data_line(cfg.attempt, data) {
+        pl011_write_str(line.as_str());
+    }
+    entered?;
     let irqs = TIMER_IRQ_COUNT.load(Ordering::Acquire);
     if irqs != 5 {
         return Err("reason=worker_irq_count");
@@ -1370,33 +1413,141 @@ mod user_stubs {
     );
 }
 
+// The pages the claimed disk may reach while the boot path reads it: three
+// rings and one buffer. Only the lent disk names them.
+static DISK_PAGES: BootCell<[AlignedPage; fos_frame_pci::DISK_PAGES]> =
+    BootCell::new([const { AlignedPage([0; 4096]) }; fos_frame_pci::DISK_PAGES]);
+
+/// Raw access for the disk Frame lends the boot path. Only
+/// `fos_frame_pci::Lent` reaches these, each time at an address it checked.
+struct DiskPort;
+
+impl fos_frame_pci::Port for DiskPort {
+    #[allow(unsafe_code)]
+    fn register(&mut self, va: u64, len: u8, store: Option<u32>) -> u32 {
+        // SAFETY: `Lent` passes `len` bytes (1, 2 or 4) aligned to their
+        // size, inside a memory BAR `ecam::claim` mapped Device-nGnRnE in
+        // this root (identity or the remap gigabyte), or at a configuration
+        // dword of the claimed function inside its ECAM window, which `scan`
+        // checked is mapped Device-nGnRnE. Neither holds RAM or a Rust
+        // object. One volatile access of that width is one single-copy
+        // atomic device access. `dmb oshst` first makes every earlier store
+        // to the lent pages visible to the device before a register store.
+        unsafe {
+            if store.is_some() {
+                asm!("dmb oshst", options(nostack, preserves_flags));
+            }
+            match (len, store) {
+                (1, None) => u32::from(core::ptr::read_volatile(va as *const u8)),
+                (2, None) => u32::from(core::ptr::read_volatile(va as *const u16)),
+                (4, None) => core::ptr::read_volatile(va as *const u32),
+                (1, Some(value)) => {
+                    core::ptr::write_volatile(va as *mut u8, value as u8);
+                    0
+                }
+                (2, Some(value)) => {
+                    core::ptr::write_volatile(va as *mut u16, value as u16);
+                    0
+                }
+                (4, Some(value)) => {
+                    core::ptr::write_volatile(va as *mut u32, value);
+                    0
+                }
+                _ => u32::MAX,
+            }
+        }
+    }
+
+    #[allow(unsafe_code)]
+    fn page(&mut self, va: u64, access: fos_frame_pci::PageAccess<'_>) {
+        use fos_frame_pci::PageAccess;
+        let at = core::ptr::with_exposed_provenance_mut::<u8>(va as usize);
+        // SAFETY: `Lent` passes an access inside one of `DISK_PAGES`, which
+        // only the lent disk names: identity-mapped RW, never executable,
+        // normal write-back RAM in the image, with no Rust reference to it.
+        // The device may write the bytes at any time, so each is copied by
+        // one volatile access; a `u16` is aligned. `dmb oshst` before a
+        // release store orders every earlier store before it for the device;
+        // `dmb oshld` after an acquire load orders every later access after
+        // it.
+        unsafe {
+            match access {
+                PageAccess::Read(out) => {
+                    for (i, byte) in out.iter_mut().enumerate() {
+                        *byte = at.add(i).read_volatile();
+                    }
+                }
+                PageAccess::Write(bytes) => {
+                    for (i, &byte) in bytes.iter().enumerate() {
+                        at.add(i).write_volatile(byte);
+                    }
+                }
+                PageAccess::Release(value) => {
+                    asm!("dmb oshst", options(nostack, preserves_flags));
+                    at.cast::<u16>().write_volatile(value.to_le());
+                }
+                PageAccess::Acquire(out) => {
+                    *out = u16::from_le(at.cast::<u16>().read_volatile());
+                    asm!("dmb oshld", options(nostack, preserves_flags));
+                }
+            }
+        }
+    }
+}
+
 #[allow(unsafe_code)]
-fn scan_pci(cfg: &HandoffConfig<'_>, windows: &[Option<fos_frame_pci::Ecam>]) {
+fn scan_pci(
+    cfg: &HandoffConfig<'_>,
+    windows: &[Option<fos_frame_pci::Ecam>],
+) -> Result<Option<fos_frame_pci::Claim>, crate::ecam::ScanError> {
     let found = |ecam: &fos_frame_pci::Ecam, p: &fos_frame_pci::Present| {
         if let Ok(line) = crate::ecam::function_line(cfg.attempt, ecam, p) {
             pl011_write_str(line.as_str());
         }
     };
     let (root, mair): (u64, u64);
-    // SAFETY: Reading TTBR0_EL1 and MAIR_EL1 has no side effects. `scan`
-    // reads ECAM only after the root they name maps every byte of every
-    // window as read-only Device-nGnRnE memory or the low device block, and
-    // attribute 0 is Device-nGnRnE. It reads aligned dwords at offsets 0, 8
-    // and 0xC of a function's page inside its window; configuration reads
-    // change no device state. EARLY_TABLES is only read here.
-    let result = unsafe {
+    // SAFETY: Reading TTBR0_EL1 and MAIR_EL1 has no side effects. `scan` and
+    // `quiesce` touch ECAM only after the root they name maps every byte of
+    // every window as writable Device-nGnRnE memory, and attribute 0 is
+    // Device-nGnRnE. `scan` reads aligned dwords at offsets 0, 8 and 0xC of
+    // a function's page inside its window, which changes no device state.
+    // `quiesce` also writes, only to the command dword of a function that
+    // read present: bus mastering clear and every other command bit as read,
+    // the status half as zeros, which clears nothing. Device-nGnRnE keeps
+    // the readback behind the write. No DMA has been set up, so stopping bus
+    // mastering ends nothing Frame relies on. `claim` runs only once every
+    // function is quiet. It writes one virtio-blk function's BAR dwords with
+    // decoding off, restoring each, then sets memory decoding in its command
+    // dword and reads its first 256 configuration bytes as aligned dwords.
+    // Its table writes fill only invalid entries of this bundle's L1,
+    // device and remap directories, so no cached translation changes and the
+    // image and stacks stay as mapped; DSB ISHST and ISB make them visible to
+    // the walker before anything reaches a BAR. Nothing reaches one here.
+    let (result, quiet, claimed) = unsafe {
         asm!("mrs {}, ttbr0_el1", "mrs {}, mair_el1", out(reg) root, out(reg) mair, options(nomem, nostack, preserves_flags));
-        crate::ecam::scan(
-            windows,
-            &*EARLY_TABLES.get(),
-            root & crate::mmu::ADDR_MASK_4K,
-            mair,
-            |addr| core::ptr::read_volatile(addr as *const u32),
-            found,
-        )
+        let root = root & crate::mmu::ADDR_MASK_4K;
+        let read = |addr: u64| core::ptr::read_volatile(addr as *const u32);
+        let write = |addr: u64, value: u32| core::ptr::write_volatile(addr as *mut u32, value);
+        let tables = &*EARLY_TABLES.get();
+        let result = crate::ecam::scan(windows, tables, root, mair, read, found);
+        let quiet = crate::ecam::quiesce(windows, tables, root, mair, read, write);
+        let tables = &mut *EARLY_TABLES.get();
+        let claimed = crate::ecam::claim(quiet, windows, tables, root, mair, read, write);
+        asm!("dsb ishst", "isb", options(nostack, preserves_flags));
+        (result, quiet, claimed)
     };
     let count = windows.iter().flatten().count();
     if let Ok(line) = crate::ecam::inventory_line(cfg.attempt, count, result) {
         pl011_write_str(line.as_str());
     }
+    if let Ok(line) = crate::ecam::quiesce_line(cfg.attempt, quiet) {
+        pl011_write_str(line.as_str());
+    }
+    if let Ok(line) = crate::ecam::claim_line(
+        cfg.attempt,
+        claimed.as_ref().map(Option::as_ref).map_err(|e| *e),
+    ) {
+        pl011_write_str(line.as_str());
+    }
+    claimed
 }

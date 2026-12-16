@@ -1,26 +1,37 @@
-//! `FRM.10` (`fos-op9q`) on aarch64: the PCI inventory, read-only.
+//! `FRM.10` (`fos-op9q`) on aarch64: the PCI inventory, bus mastering off,
+//! then the virtio-blk function claimed.
 //!
 //! Before the TTBR switch the early root maps each MCFG or device-tree
-//! window read-only as Device-nGnRnE ([`EarlyArmTables::map_device`]).
-//! [`scan`] enumerates the windows only when the live root maps every byte of
-//! each one as device memory and MAIR attribute 0, which those blocks select,
-//! is Device-nGnRnE. It checks all of them before the first read. The shared
-//! reader implements `ConfigRead` alone, so discovery cannot write
-//! configuration space. Safe code: the volatile access is the caller's `read`.
+//! window writable as Device-nGnRnE ([`EarlyArmTables::map_device`]).
+//! [`scan`] enumerates the windows, and [`quiesce`] clears bus mastering on
+//! every function in them, only when the live root maps every byte of each
+//! one that way and MAIR attribute 0, which those blocks select, is
+//! Device-nGnRnE. Both check all windows before the first access. [`scan`]
+//! only reads; [`quiesce`] writes nothing but command registers, one bit at a
+//! time, confirmed by readback. [`claim`] sizes the virtio-blk function's
+//! BARs, maps each memory BAR as device memory where it can, and switches
+//! memory decoding on. Safe code: the volatile accesses are the caller's
+//! `read` and `write`.
 
 use crate::markers::MarkerBuf;
 use crate::mmu::EarlyArmTables;
 use core::fmt;
-use fos_frame_pci::{Ecam, Present};
+use fos_frame_pci::{Claim, ClaimError, Ecam, Present, QuiesceError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScanError {
     /// MAIR attribute 0, which device blocks select, is not Device-nGnRnE.
     Mair,
-    /// The live root does not map this window as device memory.
+    /// The live root does not map this window as writable device memory.
     Unmapped(Ecam),
     /// This window holds more than `fos_frame_pci::MAX_FUNCTIONS` functions.
     Full(Ecam),
+    /// Bus mastering may still be on somewhere.
+    Quiesce(QuiesceError),
+    /// The virtio-blk function was not claimed.
+    Claim(ClaimError),
+    /// Bus mastering was not shown off everywhere, so nothing was claimed.
+    NotQuiesced,
 }
 
 impl ScanError {
@@ -29,7 +40,31 @@ impl ScanError {
             Self::Mair => "mair",
             Self::Unmapped(_) => "window_unmapped",
             Self::Full(_) => "inventory_full",
+            Self::Quiesce(q) => q.reason(),
+            Self::Claim(c) => c.reason(),
+            Self::NotQuiesced => "not_quiesced",
         }
+    }
+}
+
+/// MAIR attribute 0 is Device-nGnRnE and the live root maps every window
+/// with it, writable.
+fn mapped(
+    windows: &[Option<Ecam>],
+    tables: &EarlyArmTables,
+    root: u64,
+    mair: u64,
+) -> Result<(), ScanError> {
+    if mair & 0xFF != 0 {
+        return Err(ScanError::Mair);
+    }
+    match windows
+        .iter()
+        .flatten()
+        .find(|w| !tables.maps_device(root, w.base, w.span()))
+    {
+        Some(w) => Err(ScanError::Unmapped(*w)),
+        None => Ok(()),
     }
 }
 
@@ -44,17 +79,54 @@ pub fn scan(
     read: impl FnMut(u64) -> u32,
     found: impl FnMut(&Ecam, &Present),
 ) -> Result<usize, ScanError> {
-    if mair & 0xFF != 0 {
-        return Err(ScanError::Mair);
-    }
-    if let Some(w) = windows
-        .iter()
-        .flatten()
-        .find(|w| !tables.maps_device(root, w.base, w.span()))
-    {
-        return Err(ScanError::Unmapped(*w));
-    }
+    mapped(windows, tables, root, mair)?;
     fos_frame_pci::inventory(windows, read, found).map_err(ScanError::Full)
+}
+
+/// Clear bus mastering on every function of every window, under the checks
+/// [`scan`] makes. Returns how many functions were cleared.
+pub fn quiesce(
+    windows: &[Option<Ecam>],
+    tables: &EarlyArmTables,
+    root: u64,
+    mair: u64,
+    read: impl FnMut(u64) -> u32,
+    write: impl FnMut(u64, u32),
+) -> Result<usize, ScanError> {
+    mapped(windows, tables, root, mair)?;
+    fos_frame_pci::quiesce(windows, read, write).map_err(ScanError::Quiesce)
+}
+
+/// Claim the first virtio-blk function under the checks [`scan`] makes,
+/// only once `quiet`, the [`quiesce`] result, shows bus mastering off
+/// everywhere; otherwise nothing is touched. Each memory BAR is reached as writable device memory: at its own address
+/// when the root maps it there or [`EarlyArmTables::map_device`] can add it,
+/// otherwise through [`EarlyArmTables::map_remap`] for one past the 39-bit
+/// identity map. The caller makes the new entries visible to the table
+/// walker before anything reaches a BAR.
+pub fn claim(
+    quiet: Result<usize, ScanError>,
+    windows: &[Option<Ecam>],
+    tables: &mut EarlyArmTables,
+    root: u64,
+    mair: u64,
+    read: impl FnMut(u64) -> u32,
+    write: impl FnMut(u64, u32),
+) -> Result<Option<Claim>, ScanError> {
+    quiet.map_err(|_| ScanError::NotQuiesced)?;
+    mapped(windows, tables, root, mair)?;
+    let map = |bar: &fos_frame_pci::Bar| {
+        let (base, len) = (bar.base, bar.len);
+        if tables.maps_device(root, base, len)
+            || (tables.map_device(root, base, len).is_ok() && tables.maps_device(root, base, len))
+        {
+            return Some(base);
+        }
+        let va = tables.map_remap(root, base, len).ok()?;
+        (tables.remapped(root, base, len) == Some(va)).then_some(va)
+    };
+    fos_frame_pci::claim(windows, &fos_frame_pci::VIRTIO_BLK, read, write, map)
+        .map_err(ScanError::Claim)
 }
 
 /// `FOS_PCI:function arch=aarch64 attempt=<id> at=<seg:bus:dev.fn>
@@ -79,5 +151,70 @@ pub fn inventory_line(
         windows,
         result.map_err(ScanError::reason),
     )?;
+    Ok(out)
+}
+
+/// The line after it: how many functions have bus mastering off, or why one
+/// may not.
+pub fn quiesce_line(
+    attempt: &str,
+    result: Result<usize, ScanError>,
+) -> Result<MarkerBuf, fmt::Error> {
+    let mut out = MarkerBuf::new();
+    fos_frame_pci::write_quiesce(
+        &mut out,
+        "aarch64",
+        attempt,
+        result.map_err(ScanError::reason),
+    )?;
+    Ok(out)
+}
+
+/// The line after that: the function claimed and where its BARs are, or
+/// why none was.
+pub fn claim_line(
+    attempt: &str,
+    result: Result<Option<&Claim>, ScanError>,
+) -> Result<MarkerBuf, fmt::Error> {
+    let mut out = MarkerBuf::new();
+    fos_frame_pci::write_claim(
+        &mut out,
+        "aarch64",
+        attempt,
+        result.map_err(ScanError::reason),
+    )?;
+    Ok(out)
+}
+
+/// The line after the boot path's read of the claimed disk: its capacity
+/// and sector 0's digest, or why not.
+pub fn read_line(
+    attempt: &str,
+    read: Result<Option<(&Claim, u64, u64)>, &str>,
+) -> Result<MarkerBuf, fmt::Error> {
+    let mut out = MarkerBuf::new();
+    fos_frame_pci::write_read(&mut out, "aarch64", attempt, read)?;
+    Ok(out)
+}
+
+/// The `FOS_PCI:volume` line after the boot path read the disk through
+/// `blockd`.
+pub fn volume_line(
+    attempt: &str,
+    volume: Result<Option<(&Claim, fos_frame_pci::Volume)>, &str>,
+) -> Result<MarkerBuf, fmt::Error> {
+    let mut out = MarkerBuf::new();
+    fos_frame_pci::write_volume(&mut out, "aarch64", attempt, volume)?;
+    Ok(out)
+}
+
+/// The `FOS_PCI:write` line after the boot path wrote the disk through
+/// `blockd`.
+pub fn data_line(
+    attempt: &str,
+    data: Result<Option<(&Claim, Option<fos_frame_pci::Written>)>, &str>,
+) -> Result<MarkerBuf, fmt::Error> {
+    let mut out = MarkerBuf::new();
+    fos_frame_pci::write_data(&mut out, "aarch64", attempt, data)?;
     Ok(out)
 }

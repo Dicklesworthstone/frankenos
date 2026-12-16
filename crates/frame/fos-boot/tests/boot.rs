@@ -137,3 +137,929 @@ fn only_successful_exit_can_supply_frames() {
     assert_eq!(pool.census_twice(), Ok(1));
     assert_eq!(pool.allocate().unwrap().address(), 1 << 20);
 }
+
+/// What a loan recorded of the boot volume: first block, blocks, first block's bytes.
+type VolumeRead = Result<(u64, u64, [u8; 512], Option<u64>), &'static str>;
+
+/// A claimed virtio-blk as Frame would lend it: QEMU's modern layout in a
+/// 16 KiB BAR4, MSI-X in BAR1. Registers read as `status` at the device
+/// status register and zero elsewhere; one may be refused.
+struct FakeDisk {
+    claim: fos_frame_pci::Claim,
+    status: u32,
+    refuse: Option<u64>,
+    master_refused: [bool; 2],
+    master: Vec<bool>,
+    registers: usize,
+    pages: usize,
+    poisoned: bool,
+    recorded: Option<Result<(u64, [u8; 512]), &'static str>>,
+    volume: Option<VolumeRead>,
+    /// What a loan recorded of the data write: first block, blocks, the record.
+    data: Option<Result<Option<fos_boot::nucleus::DataVolume>, &'static str>>,
+    /// Every value written to the device status register.
+    status_writes: Vec<u32>,
+    /// After this many status writes the status reads 0x40: resets never
+    /// complete.
+    stuck_after: Option<usize>,
+}
+
+const BAR4: u64 = 0x80_0000_0000;
+
+fn virtio_blk_config() -> [u8; 256] {
+    let mut c = [0u8; 256];
+    c[0..2].copy_from_slice(&0x1AF4u16.to_le_bytes());
+    c[2..4].copy_from_slice(&0x1001u16.to_le_bytes());
+    c[6] = 0x10;
+    c[0x34] = 0x40;
+    // MSI-X: three vectors, table at BAR1 + 0, PBA at BAR1 + 0x800.
+    c[0x40..0x4C].copy_from_slice(&[0x11, 0x4C, 2, 0, 1, 0, 0, 0, 1, 8, 0, 0]);
+    let vendor = |kind: u8, offset: u32, extra: Option<u32>| {
+        let mut v = vec![
+            0x09,
+            0,
+            if extra.is_some() { 20 } else { 16 },
+            kind,
+            4,
+            0,
+            0,
+            0,
+        ];
+        v.extend(offset.to_le_bytes());
+        v.extend(0x1000u32.to_le_bytes());
+        if let Some(word) = extra {
+            v.extend(word.to_le_bytes());
+        }
+        v
+    };
+    let caps = [
+        vendor(1, 0, None),
+        vendor(3, 0x1000, None),
+        vendor(4, 0x2000, None),
+        vendor(2, 0x3000, Some(4)),
+    ];
+    let mut at = 0x4C;
+    for (i, cap) in caps.iter().enumerate() {
+        c[at..at + cap.len()].copy_from_slice(cap);
+        let next = at + cap.len();
+        c[at + 1] = if i + 1 < caps.len() { next as u8 } else { 0 };
+        at = next;
+    }
+    c
+}
+
+impl FakeDisk {
+    fn new() -> Self {
+        let bar = |base, len| {
+            Some(fos_frame_pci::Bar {
+                base,
+                len,
+                memory: true,
+                prefetchable: false,
+            })
+        };
+        Self {
+            claim: fos_frame_pci::Claim {
+                ecam: fos_frame_pci::Ecam {
+                    base: 0x4010_0000_0000,
+                    segment: 0,
+                    start_bus: 0,
+                    end_bus: 0,
+                },
+                function: fos_frame_pci::Present {
+                    at: fos_frame_pci::Function {
+                        bus: 0,
+                        device: 1,
+                        function: 0,
+                    },
+                    vendor: 0x1AF4,
+                    device: 0x1001,
+                    class: 0x01_00_00,
+                    header: 0,
+                },
+                bars: [
+                    None,
+                    bar(0x1000_0000, 0x1000),
+                    None,
+                    None,
+                    bar(BAR4, 0x4000),
+                    None,
+                ],
+                mapped: [None, None, None, None, Some(0x7F_C000_0000), None],
+                command: 0x0003,
+                config: virtio_blk_config(),
+            },
+            status: 0,
+            refuse: None,
+            master_refused: [false; 2],
+            master: Vec::new(),
+            registers: 0,
+            pages: 0,
+            poisoned: false,
+            recorded: None,
+            volume: None,
+            data: None,
+            status_writes: Vec::new(),
+            stuck_after: None,
+        }
+    }
+}
+
+impl fos_frame_pci::Disk for FakeDisk {
+    fn claim(&self) -> &fos_frame_pci::Claim {
+        &self.claim
+    }
+
+    fn pages(&self) -> [u64; 4] {
+        [0x4000_0000, 0x4000_1000, 0x4000_2000, 0x4000_3000]
+    }
+
+    fn read(&mut self, pa: u64, len: u8) -> Option<u32> {
+        assert!(!self.poisoned);
+        self.registers += 1;
+        self.claim.register(pa, len)?;
+        if self.refuse == Some(pa) {
+            return None;
+        }
+        let stuck = self
+            .stuck_after
+            .is_some_and(|n| self.status_writes.len() > n);
+        Some(match pa {
+            _ if pa != BAR4 + 0x14 => 0,
+            _ if stuck => 0x40,
+            _ => self.status,
+        })
+    }
+
+    fn write(&mut self, pa: u64, len: u8, value: u32) -> Option<()> {
+        assert!(!self.poisoned);
+        self.registers += 1;
+        self.claim.register(pa, len)?;
+        if pa == BAR4 + 0x14 {
+            self.status_writes.push(value);
+        }
+        (self.refuse != Some(pa)).then_some(())
+    }
+
+    fn page_read(&mut self, _pa: u64, out: &mut [u8]) -> Option<()> {
+        self.pages += 1;
+        out.fill(0);
+        Some(())
+    }
+
+    fn page_write(&mut self, _pa: u64, _bytes: &[u8]) -> Option<()> {
+        self.pages += 1;
+        Some(())
+    }
+
+    fn store_u16_release(&mut self, _pa: u64, _value: u16) -> Option<()> {
+        self.pages += 1;
+        Some(())
+    }
+
+    fn load_u16_acquire(&mut self, _pa: u64) -> Option<u16> {
+        self.pages += 1;
+        Some(0)
+    }
+
+    fn bus_master(&mut self, on: bool) -> Result<(), fos_frame_pci::PciError> {
+        self.master.push(on);
+        if self.master_refused[usize::from(on)] {
+            return Err(fos_frame_pci::PciError::CommandBits(4));
+        }
+        Ok(())
+    }
+
+    fn poison(&mut self) {
+        self.poisoned = true;
+    }
+
+    fn record(&mut self, read: Result<(u64, &[u8; 512]), &'static str>) {
+        self.recorded = Some(read.map(|(n, sector)| (n, *sector)));
+    }
+
+    fn record_data(&mut self, data: fos_frame_pci::DataWrite<'_>) {
+        self.data = Some(data.map(|d| d.map(|(first, blocks, record)| (first, blocks, *record))));
+    }
+
+    fn record_volume(&mut self, volume: fos_frame_pci::VolumeRead<'_>) {
+        self.volume =
+            Some(volume.map(|(first, blocks, block, bootfs)| (first, blocks, *block, bootfs)));
+    }
+}
+
+#[test]
+fn boot_disk_read_refuses_before_touching_and_ends_with_bus_mastering_off() {
+    use fos_boot::nucleus::read_boot_disk;
+    use fos_nucleus_region::virtio_pci;
+
+    // The fake's layout is one Nucleus accepts.
+    let parse = |disk: &FakeDisk| {
+        let bars = disk.claim.bars.map(|bar| {
+            bar.map(|b| virtio_pci::Bar {
+                base: b.base,
+                len: b.len,
+                memory: b.memory,
+            })
+        });
+        virtio_pci::parse(&disk.claim.config, &bars).map(|_| ())
+    };
+    assert_eq!(parse(&FakeDisk::new()), Ok(()));
+
+    // Refused before any register, page or bus-master change: a function
+    // that is not virtio, a window the claim did not map, bus mastering
+    // that will not switch on.
+    let mut not_virtio = FakeDisk::new();
+    not_virtio.claim.config[0] = 0;
+    let mut unmapped = FakeDisk::new();
+    unmapped.claim.mapped[4] = None;
+    // Each window in turn (common, ISR, device, notify) moved to BAR1, clear
+    // of MSI-X, which x86 leaves unmapped.
+    let in_bar1 = [0x4C, 0x5C, 0x6C, 0x7C].map(|cap| {
+        let mut disk = FakeDisk::new();
+        disk.claim.config[cap + 4] = 1;
+        disk.claim.config[cap + 8..cap + 16].copy_from_slice(&[0, 0xC, 0, 0, 0, 1, 0, 0]);
+        assert_eq!(parse(&disk), Ok(()), "{cap:#x}");
+        (disk, "disk_unmapped", vec![])
+    });
+    let mut no_master = FakeDisk::new();
+    no_master.master_refused[1] = true;
+    for (mut disk, reason, master) in [
+        (not_virtio, "disk_layout", vec![]),
+        (unmapped, "disk_unmapped", vec![]),
+        (no_master, "disk_bus_master", vec![true]),
+    ]
+    .into_iter()
+    .chain(in_bar1)
+    {
+        assert_eq!(read_boot_disk(&mut disk, 4, None).err(), Some(reason));
+        assert_eq!(
+            (disk.registers, disk.pages, disk.master),
+            (0, 0, master),
+            "{reason}"
+        );
+        assert_eq!(disk.recorded, Some(Err(reason)));
+        assert_eq!(disk.volume, Some(Err(reason)));
+        assert_eq!(disk.data, Some(Err(reason)));
+        assert!(!disk.poisoned);
+    }
+
+    // A device that offers nothing: refused by the transport, reset
+    // confirmed, bus mastering on only around the attempt.
+    let mut empty = FakeDisk::new();
+    assert_eq!(
+        read_boot_disk(&mut empty, 4, None).err(),
+        Some("probe_transport")
+    );
+    assert!(empty.registers > 0);
+    assert_eq!(empty.master, [true, false]);
+    assert!(!empty.poisoned);
+    assert_eq!(empty.recorded, Some(Err("probe_transport")));
+    assert_eq!(empty.volume, Some(Err("probe_transport")));
+    assert_eq!(empty.data, Some(Err("probe_transport")));
+    // Two sessions, the probe's and blockd's backend opening, each reset.
+    let session = empty.status_writes.len() / 2;
+    assert_eq!(
+        empty.status_writes[..session],
+        empty.status_writes[session..]
+    );
+
+    // A reset that never completes in the backend's session poisons the
+    // loan too.
+    let mut late = FakeDisk::new();
+    late.stuck_after = Some(session);
+    assert_eq!(
+        read_boot_disk(&mut late, 4, None).err(),
+        Some("probe_transport")
+    );
+    assert_eq!(late.volume, Some(Err("probe_poisoned")));
+    assert_eq!(late.data, Some(Err("probe_poisoned")));
+    assert_eq!(late.master, [true, false]);
+    assert!(late.poisoned);
+
+    // A reset that never completes poisons the loan.
+    let mut stuck = FakeDisk::new();
+    stuck.status = 0x40;
+    assert_eq!(
+        read_boot_disk(&mut stuck, 4, None).err(),
+        Some("probe_poisoned")
+    );
+    assert_eq!(stuck.master, [true, false]);
+    assert!(stuck.poisoned);
+    // Nothing more reaches the device: only the one session's two resets.
+    assert_eq!(stuck.status_writes, [0, 0]);
+    assert_eq!(stuck.volume, Some(Err("probe_poisoned")));
+    assert_eq!(stuck.data, Some(Err("probe_poisoned")));
+
+    // A register Frame refuses fails the read even though the probe ran.
+    let mut refused = FakeDisk::new();
+    refused.refuse = Some(BAR4 + 0x14);
+    assert_eq!(
+        read_boot_disk(&mut refused, 4, None).err(),
+        Some("disk_refused")
+    );
+    assert_eq!(refused.master, [true, false]);
+    assert_eq!(refused.volume, Some(Err("disk_refused")));
+    assert_eq!(refused.data, Some(Err("disk_refused")));
+
+    // Bus mastering that will not switch off poisons the loan.
+    let mut on = FakeDisk::new();
+    on.master_refused[0] = true;
+    assert_eq!(
+        read_boot_disk(&mut on, 4, None).err(),
+        Some("disk_bus_master")
+    );
+    assert_eq!(on.master, [true, false]);
+    assert!(on.poisoned);
+    assert_eq!(on.volume, Some(Err("disk_bus_master")));
+    assert_eq!(on.data, Some(Err("disk_bus_master")));
+}
+
+/// A backend that counts what reaches it.
+struct Counted {
+    disk: fos_nucleus_region::block_ring::SimDisk<512>,
+    reads: Vec<u64>,
+    writes: usize,
+    fail_from: Option<u64>,
+    /// Every request in order: `b'r'` or `b'w'` and its block.
+    log: Vec<(u8, u64)>,
+    /// Writes are refused with a status (`Some(Err(_))`) or reported done but
+    /// dropped (`Some(Ok(()))`).
+    write_fault: Option<Result<(), fos_nucleus_region::block_ring::BlockStatus>>,
+}
+
+impl fos_nucleus_region::block_ring::BlockBackend<512> for Counted {
+    fn blocks(&self) -> u64 {
+        self.disk.blocks()
+    }
+
+    fn read_blocks(
+        &mut self,
+        lba: u64,
+        dst: &mut [[u8; 512]],
+    ) -> Result<(), fos_nucleus_region::block_ring::BlockStatus> {
+        self.reads.push(lba);
+        self.log.push((b'r', lba));
+        if self.fail_from.is_some_and(|n| lba >= n) {
+            return Err(fos_nucleus_region::block_ring::BlockStatus::MediaError);
+        }
+        self.disk.read_blocks(lba, dst)
+    }
+
+    fn write_blocks(
+        &mut self,
+        lba: u64,
+        src: &[[u8; 512]],
+    ) -> Result<(), fos_nucleus_region::block_ring::BlockStatus> {
+        self.writes += 1;
+        self.log.push((b'w', lba));
+        match self.write_fault {
+            Some(fault) => fault,
+            None => self.disk.write_blocks(lba, src),
+        }
+    }
+}
+
+/// A 128-block disk with a GPT as UEFI writes one (entries at LBA 2 to 33)
+/// naming `parts` as (type, first, last); block `b` holds `b` in each byte.
+fn gpt_disk(parts: &[([u8; 16], u64, u64)]) -> Counted {
+    sized_gpt_disk(128, parts)
+}
+
+/// A GPT disk of `total` blocks naming `parts`; block `b` past the table is
+/// filled with `b as u8`.
+fn sized_gpt_disk(total: u64, parts: &[([u8; 16], u64, u64)]) -> Counted {
+    use fos_nucleus_region::block_ring::{BlockBackend, SimDisk, crc32_ieee};
+    let mut alloc = fos_frame_sync::AllocBudget::unlimited();
+    let mut disk = SimDisk::<512>::try_new(total, &mut alloc).unwrap();
+    let mut entries = vec![0u8; 128 * 128];
+    for (i, &(kind, first, last)) in parts.iter().enumerate() {
+        let e = &mut entries[i * 128..(i + 1) * 128];
+        e[..16].copy_from_slice(&kind);
+        e[16..32].copy_from_slice(&[i as u8 + 1; 16]);
+        e[32..40].copy_from_slice(&first.to_le_bytes());
+        e[40..48].copy_from_slice(&last.to_le_bytes());
+    }
+    let mut h = [0u8; 512];
+    h[..8].copy_from_slice(b"EFI PART");
+    h[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+    h[12..16].copy_from_slice(&92u32.to_le_bytes());
+    for (at, value) in [
+        (24, 1u64),
+        (32, total - 1),
+        (40, 34),
+        (48, total - 34),
+        (72, 2),
+    ] {
+        h[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    h[80..84].copy_from_slice(&128u32.to_le_bytes());
+    h[84..88].copy_from_slice(&128u32.to_le_bytes());
+    h[88..92].copy_from_slice(&crc32_ieee(&entries).to_le_bytes());
+    let crc = crc32_ieee(&h[..92]);
+    h[16..20].copy_from_slice(&crc.to_le_bytes());
+    for b in 34..total {
+        disk.write_blocks(b, &[[b as u8; 512]]).unwrap();
+    }
+    disk.write_blocks(1, &[h]).unwrap();
+    for (i, chunk) in entries.chunks(512).enumerate() {
+        disk.write_blocks(2 + i as u64, &[chunk.try_into().unwrap()])
+            .unwrap();
+    }
+    Counted {
+        disk,
+        reads: Vec::new(),
+        writes: 0,
+        fail_from: None,
+        log: Vec::new(),
+        write_fault: None,
+    }
+}
+
+#[test]
+fn boot_volume_finds_the_esp_through_blockd_and_reads_only_inside_it() {
+    use fos_boot::nucleus::{ESP_TYPE, read_boot_volume};
+    let mut alloc = fos_frame_sync::AllocBudget::unlimited();
+    let parts = [([7; 16], 40, 47), (ESP_TYPE, 48, 79), (ESP_TYPE, 80, 93)];
+    let header_and_entries: Vec<u64> = (1..=33).collect();
+
+    // The first ESP in table order, read at its first block; the read past
+    // its end and the write never reach the disk.
+    let mut disk = gpt_disk(&parts);
+    assert_eq!(
+        read_boot_volume(&mut disk, None, &mut alloc),
+        Ok((48, 32, [48; 512], None))
+    );
+    let mut want = header_and_entries.clone();
+    want.push(48);
+    assert_eq!((disk.reads, disk.writes), (want, 0));
+
+    // No ESP, a damaged table, a disk that fails.
+    let mut none = gpt_disk(&parts[..1]);
+    assert_eq!(
+        read_boot_volume(&mut none, None, &mut alloc),
+        Err("volume_no_esp")
+    );
+    assert_eq!(none.reads, header_and_entries);
+    let mut torn = gpt_disk(&parts);
+    let mut block = [[0u8; 512]];
+    fos_nucleus_region::block_ring::BlockBackend::read_blocks(&mut torn.disk, 2, &mut block)
+        .unwrap();
+    block[0][130] ^= 1;
+    fos_nucleus_region::block_ring::BlockBackend::write_blocks(&mut torn.disk, 2, &block).unwrap();
+    assert_eq!(
+        read_boot_volume(&mut torn, None, &mut alloc),
+        Err("volume_gpt")
+    );
+    let mut failing = gpt_disk(&parts);
+    failing.fail_from = Some(5);
+    assert_eq!(
+        read_boot_volume(&mut failing, None, &mut alloc),
+        Err("volume_device")
+    );
+    assert_eq!(failing.reads, [1, 2, 3, 4, 5]);
+    // The ESP's own block failing is a refused read.
+    let mut esp_fails = gpt_disk(&parts);
+    esp_fails.fail_from = Some(48);
+    assert_eq!(
+        read_boot_volume(&mut esp_fails, None, &mut alloc),
+        Err("volume_read")
+    );
+    assert_eq!(esp_fails.writes, 0);
+}
+
+/// The FAT16 ESP `esp_disk` writes: one reserved sector, two 17-sector FATs,
+/// 32 root sectors, then one sector per cluster from volume block 67.
+const ESP_AT: u64 = 64;
+const ESP_LEN: u64 = 4200;
+const ESP_ROOT: u64 = 35;
+const ESP_DATA: u64 = 67;
+
+fn put(disk: &mut Counted, block: u64, bytes: &[u8]) {
+    use fos_nucleus_region::block_ring::BlockBackend;
+    let mut sector = [0u8; 512];
+    sector[..bytes.len()].copy_from_slice(bytes);
+    disk.disk.write_blocks(ESP_AT + block, &[sector]).unwrap();
+}
+
+fn set_fat(disk: &mut Counted, cluster: u16, next: u16) {
+    use fos_nucleus_region::block_ring::BlockBackend;
+    for copy in 0..2 {
+        let block = ESP_AT + 1 + copy * 17 + u64::from(cluster) / 256;
+        let mut sector = [[0u8; 512]];
+        disk.disk.read_blocks(block, &mut sector).unwrap();
+        let at = usize::from(cluster) % 256 * 2;
+        sector[0][at..at + 2].copy_from_slice(&next.to_le_bytes());
+        disk.disk.write_blocks(block, &sector).unwrap();
+    }
+}
+
+fn dir_entry(name: &[u8; 11], attr: u8, cluster: u16, size: u32) -> [u8; 32] {
+    let mut e = [0u8; 32];
+    e[..11].copy_from_slice(name);
+    e[11] = attr;
+    e[26..28].copy_from_slice(&cluster.to_le_bytes());
+    e[28..32].copy_from_slice(&size.to_le_bytes());
+    e
+}
+
+/// A GPT disk whose one ESP holds FAT16 with `/EFI/FOS/<name>` of `size`
+/// bytes, `archive` laid out in the clusters `chain` names, in order. A
+/// volume label, a deleted entry and a long-name part come before the
+/// entries looked for.
+fn esp_disk(archive: &[u8], name: &[u8; 11], size: u32, chain: &[u16]) -> Counted {
+    let parts = [(fos_boot::nucleus::ESP_TYPE, ESP_AT, ESP_AT + ESP_LEN - 1)];
+    let mut disk = sized_gpt_disk(ESP_AT + ESP_LEN + 34, &parts);
+    let mut boot = [0u8; 512];
+    boot[11..13].copy_from_slice(&512u16.to_le_bytes());
+    boot[13] = 1;
+    boot[14..16].copy_from_slice(&1u16.to_le_bytes());
+    boot[16] = 2;
+    boot[17..19].copy_from_slice(&512u16.to_le_bytes());
+    boot[19..21].copy_from_slice(&(ESP_LEN as u16).to_le_bytes());
+    boot[22..24].copy_from_slice(&17u16.to_le_bytes());
+    boot[510..].copy_from_slice(&[0x55, 0xAA]);
+    put(&mut disk, 0, &boot);
+    for block in 1..ESP_DATA {
+        put(&mut disk, block, &[]);
+    }
+    for (cluster, next) in [(0, 0xFFF8), (1, 0xFFFF), (2, 0xFFFF), (3, 0xFFFF)] {
+        set_fat(&mut disk, cluster, next);
+    }
+    for (i, &c) in chain.iter().enumerate() {
+        set_fat(&mut disk, c, chain.get(i + 1).copied().unwrap_or(0xFFFF));
+    }
+    let mut deleted = dir_entry(b"EFI        ", 0x10, 9, 0);
+    deleted[0] = 0xE5;
+    let root = [
+        dir_entry(b"FRANKENOS  ", 0x08, 0, 0),
+        deleted,
+        dir_entry(b"EFI        ", 0x10, 2, 0),
+    ];
+    put(&mut disk, ESP_ROOT, &root.concat());
+    let efi = [
+        dir_entry(b".          ", 0x10, 2, 0),
+        dir_entry(b"..         ", 0x10, 0, 0),
+        dir_entry(b"FOS        ", 0x10, 3, 0),
+    ];
+    put(&mut disk, ESP_DATA, &efi.concat());
+    let fos = [
+        dir_entry(b".          ", 0x10, 3, 0),
+        dir_entry(b"..         ", 0x10, 2, 0),
+        dir_entry(b"BOOTFS  BIN", 0x0F, 0, 0),
+        dir_entry(b"BOOT    CFG", 0x20, 4000, 5),
+        dir_entry(name, 0x20, chain[0], size),
+    ];
+    put(&mut disk, ESP_DATA + 1, &fos.concat());
+    for (i, &c) in chain.iter().enumerate() {
+        let bytes = archive.get(i * 512..(i + 1) * 512).unwrap_or(&[]);
+        put(&mut disk, ESP_DATA + u64::from(c) - 2, bytes);
+    }
+    disk
+}
+
+#[test]
+fn boot_volume_rereads_the_sealed_bootfs_page_from_its_esp() {
+    use fos_boot::nucleus::read_boot_volume;
+    use fos_nucleus_region::bootfs::{
+        BootfsArchive, BootfsError, BootfsInput, MODE_READ, build_bootfs,
+    };
+    let mut alloc = fos_frame_sync::AllocBudget::unlimited();
+    let release = b"NAME=FrankenOS\nID=frankenos\n";
+    let input = BootfsInput {
+        path: "/etc/os-release",
+        mode: MODE_READ,
+        body: release,
+    };
+    let built = build_bootfs(&[input], &mut alloc).unwrap();
+    let image = built.image.as_slice().to_vec();
+    assert_eq!(image.len(), 8192);
+    let mount = |alloc: &mut fos_frame_sync::AllocBudget| {
+        let mut archive = BootfsArchive::mount(&image, Some(built.root_digest), alloc).unwrap();
+        let file = archive.open_sealed("/etc/os-release", alloc).unwrap();
+        assert_eq!((file.body_offset, file.page_count), (4096, 1));
+        (archive, file)
+    };
+    // The archive's 16 sectors in clusters out of order: the page, file
+    // sectors 8 to 15, lies in clusters 14, 26, 15, 25, 16, 24, 17 and 23.
+    let chain: Vec<u16> = (0..8).flat_map(|i| [10 + i, 30 - i]).collect();
+    let page: Vec<u64> = chain[8..]
+        .iter()
+        .map(|&c| ESP_AT + ESP_DATA + u64::from(c) - 2)
+        .collect();
+    let name = b"BOOTFS  BIN";
+    let mut boot = [[0u8; 512]];
+    let fresh = || esp_disk(&image, name, 8192, &chain);
+    fos_nucleus_region::block_ring::BlockBackend::read_blocks(&mut fresh().disk, ESP_AT, &mut boot)
+        .unwrap();
+
+    // Without a seal nothing past the volume's first block is read.
+    let mut disk = fresh();
+    assert_eq!(
+        read_boot_volume(&mut disk, None, &mut alloc),
+        Ok((ESP_AT, ESP_LEN, boot[0], None))
+    );
+    assert_eq!(disk.reads.last(), Some(&ESP_AT));
+
+    // The page is reread through the volume, block by block along the chain,
+    // and verified; nothing is written and nothing outside the ESP is read.
+    let mut disk = fresh();
+    let (mut archive, file) = mount(&mut alloc);
+    assert_eq!(
+        read_boot_volume(&mut disk, Some((&mut archive, file)), &mut alloc),
+        Ok((ESP_AT, ESP_LEN, boot[0], Some(ESP_DATA + 12)))
+    );
+    assert_eq!(disk.reads[disk.reads.len() - 8..], page);
+    assert!(
+        disk.reads
+            .iter()
+            .all(|&b| (1..=33).contains(&b) || (ESP_AT..ESP_AT + ESP_LEN).contains(&b))
+    );
+    assert_eq!(disk.writes, 0);
+    assert!(archive.evidence().is_empty());
+
+    // One flipped bit in the page on disk is refused, with evidence.
+    let mut disk = fresh();
+    let (mut archive, file) = mount(&mut alloc);
+    let mut block = [[0u8; 512]];
+    fos_nucleus_region::block_ring::BlockBackend::read_blocks(&mut disk.disk, page[0], &mut block)
+        .unwrap();
+    block[0][3] ^= 0x10;
+    fos_nucleus_region::block_ring::BlockBackend::write_blocks(&mut disk.disk, page[0], &block)
+        .unwrap();
+    assert_eq!(
+        read_boot_volume(&mut disk, Some((&mut archive, file)), &mut alloc),
+        Err("reread_hash")
+    );
+    let evidence = archive.evidence();
+    assert_eq!(evidence.len(), 1);
+    assert_eq!(
+        (evidence[0].error, evidence[0].page_index),
+        (BootfsError::PageHashMismatch, 0)
+    );
+
+    // A file of another size, another name, a chain that ends, frees or
+    // turns bad before the page, and a disk that fails on the page.
+    let reread = |mut disk: Counted| {
+        let (mut archive, file) = mount(&mut fos_frame_sync::AllocBudget::unlimited());
+        let got = read_boot_volume(
+            &mut disk,
+            Some((&mut archive, file)),
+            &mut fos_frame_sync::AllocBudget::unlimited(),
+        );
+        assert_eq!(disk.writes, 0);
+        got.map(|v| v.3)
+    };
+    assert_eq!(
+        reread(esp_disk(&image, name, 8704, &chain)),
+        Err("reread_size")
+    );
+    assert_eq!(
+        reread(esp_disk(&image, name, 4096, &chain[..8])),
+        Err("reread_size")
+    );
+    assert_eq!(
+        reread(esp_disk(&image, b"BOOTFS  BAK", 8192, &chain)),
+        Err("reread_missing")
+    );
+    // The link into the page's first cluster: an end (either marker), a free
+    // or reserved cluster, a bad one, one past the data area.
+    for next in [0xFFFF, 0xFFF8, 0, 1, 0xFFF7, 4135] {
+        let mut disk = fresh();
+        set_fat(&mut disk, chain[7], next);
+        assert_eq!(reread(disk), Err("reread_chain"), "{next:#x}");
+    }
+    // On the link into the page's last cluster too, where no later link is read.
+    for next in [0xFFF7, 4135] {
+        let mut disk = fresh();
+        set_fat(&mut disk, chain[14], next);
+        assert_eq!(reread(disk), Err("reread_chain"), "{next:#x}");
+    }
+    // A directory where the file should be, and a file where a directory should.
+    let mut disk = fresh();
+    let mut fos = [[0u8; 512]];
+    fos_nucleus_region::block_ring::BlockBackend::read_blocks(
+        &mut disk.disk,
+        ESP_AT + ESP_DATA + 1,
+        &mut fos,
+    )
+    .unwrap();
+    fos[0][4 * 32 + 11] = 0x10;
+    put(&mut disk, ESP_DATA + 1, &fos[0]);
+    assert_eq!(reread(disk), Err("reread_missing"));
+    let mut disk = fresh();
+    let root = [dir_entry(b"EFI        ", 0x20, 2, 0)];
+    put(&mut disk, ESP_ROOT, &root.concat());
+    assert_eq!(reread(disk), Err("reread_missing"));
+    // The size in the 32-bit field when the 16-bit one is zero.
+    let mut disk = fresh();
+    let mut wide = boot[0];
+    wide[19..21].copy_from_slice(&[0, 0]);
+    wide[32..36].copy_from_slice(&(ESP_LEN as u32).to_le_bytes());
+    put(&mut disk, 0, &wide);
+    assert_eq!(reread(disk), Ok(Some(ESP_DATA + 12)));
+    let mut disk = fresh();
+    disk.fail_from = Some(page[0]);
+    assert_eq!(reread(disk), Err("reread_read"));
+
+    // A directory that never ends loops no further than the volume has clusters.
+    let mut disk = fresh();
+    put(
+        &mut disk,
+        ESP_DATA + 1,
+        &[dir_entry(b"OTHER   BIN", 0x20, 40, 1); 16].concat(),
+    );
+    set_fat(&mut disk, 3, 3);
+    assert_eq!(reread(disk), Err("reread_chain"));
+    // One that ends at either end marker holds no more entries.
+    for end in [0xFFF8, 0xFFFF] {
+        let mut disk = fresh();
+        put(
+            &mut disk,
+            ESP_DATA + 1,
+            &[dir_entry(b"OTHER   BIN", 0x20, 40, 1); 16].concat(),
+        );
+        set_fat(&mut disk, 3, end);
+        assert_eq!(reread(disk), Err("reread_missing"), "{end:#x}");
+    }
+
+    // Only FAT16 with 512-byte sectors that fits the volume is read.
+    let past = (ESP_LEN as u16 + 1).to_le_bytes();
+    let layouts: [(usize, &[u8]); 10] = [
+        (11, &[0, 16]),       // 4096-byte sectors
+        (13, &[0]),           // no sectors a cluster
+        (13, &[3]),           // three sectors a cluster
+        (17, &[8, 0]),        // root directory not whole sectors
+        (19, &[0, 0]),        // no size at all
+        (19, &past),          // larger than the volume
+        (19, &[0xA0, 0x0F]),  // 4000 blocks: too few clusters for FAT16
+        (22, &[0, 0]),        // no 16-bit FAT, as FAT32
+        (22, &[1, 0]),        // a FAT too small for every cluster
+        (510, &[0x55, 0xAB]), // no boot signature
+    ];
+    for (at, bytes) in layouts {
+        let mut disk = fresh();
+        let mut bad = boot[0];
+        bad[at..at + bytes.len()].copy_from_slice(bytes);
+        put(&mut disk, 0, &bad);
+        assert_eq!(reread(disk), Err("reread_layout"), "{at} {bytes:?}");
+    }
+}
+
+#[test]
+fn esp_lookup_maps_bytes_along_clusters_of_several_sectors() {
+    use fos_boot::esp::{EspError, EspFile, Fat16, SECTOR};
+    // FAT16 with four sectors a cluster: one reserved sector, one 32-sector
+    // FAT, 32 root sectors, data from block 65, 4983 clusters.
+    let mut boot = [0u8; SECTOR];
+    boot[11..13].copy_from_slice(&512u16.to_le_bytes());
+    boot[13] = 4;
+    boot[14..16].copy_from_slice(&1u16.to_le_bytes());
+    boot[16] = 1;
+    boot[17..19].copy_from_slice(&512u16.to_le_bytes());
+    boot[22..24].copy_from_slice(&32u16.to_le_bytes());
+    boot[32..36].copy_from_slice(&20000u32.to_le_bytes());
+    boot[510..].copy_from_slice(&[0x55, 0xAA]);
+    assert_eq!(Fat16::parse(&boot, 19999).err(), Some(EspError::Layout));
+    let fat16 = Fat16::parse(&boot, 20000).unwrap();
+    // A 12-sector file in clusters 7, 300 and 8.
+    let mut fat = vec![0u16; 32 * 256];
+    fat[7] = 300;
+    fat[300] = 8;
+    fat[8] = 0xFFFF;
+    let mut reads = Vec::new();
+    let mut read = |block: u64, out: &mut [u8; SECTOR]| {
+        reads.push(block);
+        let at = usize::try_from(block - 1).map_err(|_| EspError::Read)? * 256;
+        for (bytes, entry) in out
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(&fat[at..at + 256])
+        {
+            *bytes = entry.to_le_bytes();
+        }
+        Ok(())
+    };
+    let file = EspFile {
+        first_cluster: 7,
+        size: 6144,
+    };
+    // Sectors 4 to 9: all of cluster 300, then the first two of cluster 8.
+    let mut out = [0; 6];
+    fat16.blocks(file, 2048, &mut out, &mut read).unwrap();
+    assert_eq!(out, [1257, 1258, 1259, 1260, 89, 90]);
+    let mut last = [0; 2];
+    fat16.blocks(file, 5120, &mut last, &mut read).unwrap();
+    assert_eq!(last, [91, 92]);
+    // Past the file's end, or not on a sector, nothing is mapped.
+    for (offset, len) in [(5632, 2), (6144, 1), (1, 1), (511, 1)] {
+        let mut out = vec![0; len];
+        assert_eq!(
+            fat16.blocks(file, offset, &mut out, &mut read),
+            Err(EspError::Missing),
+            "{offset}"
+        );
+    }
+    // A chain shorter than its size is refused when the walk reaches its end.
+    let short = EspFile { size: 8192, ..file };
+    assert_eq!(
+        fat16.blocks(short, 6144, &mut [0], &mut read),
+        Err(EspError::Chain)
+    );
+    assert!(reads.iter().all(|&b| b == 1 || b == 2));
+}
+
+/// Every block of a counted disk, read without counting.
+fn snapshot(disk: &mut Counted) -> Vec<[u8; 512]> {
+    use fos_nucleus_region::block_ring::BlockBackend;
+    (0..disk.disk.blocks())
+        .map(|b| {
+            let mut block = [[0u8; 512]];
+            disk.disk.read_blocks(b, &mut block).unwrap();
+            block[0]
+        })
+        .collect()
+}
+
+#[test]
+fn boot_data_write_holds_its_flush_until_the_block_is_on_disk() {
+    use fos_boot::nucleus::{DATA_MAGIC, DATA_TYPE, ESP_TYPE, data_record, write_boot_data};
+    let mut alloc = fos_frame_sync::AllocBudget::unlimited();
+    let parts = [
+        (ESP_TYPE, 40, 71),
+        ([7; 16], 72, 79),
+        (DATA_TYPE, 80, 89),
+        (DATA_TYPE, 90, 94),
+    ];
+    let esp = [0x5A; 512];
+    let record = data_record(&esp);
+    assert_eq!(record[..16], DATA_MAGIC);
+    assert_eq!(record[16..24], fos_frame_pci::fnv1a64(&esp).to_le_bytes());
+    assert!(record[24..].iter().all(|&b| b == 0));
+    assert_ne!(record, data_record(&[0x5B; 512]));
+
+    // The first data partition, written once at its first block between the
+    // table reads and the read back; every other block is as it was.
+    let mut disk = gpt_disk(&parts);
+    let before = snapshot(&mut disk);
+    assert_eq!(
+        write_boot_data(&mut disk, &record, &mut alloc),
+        Ok(Some((80, 10)))
+    );
+    let mut want: Vec<(u8, u64)> = (1..=33).map(|b| (b'r', b)).collect();
+    want.extend([(b'w', 80), (b'r', 80)]);
+    assert_eq!(disk.log, want);
+    let after = snapshot(&mut disk);
+    for (b, (old, new)) in before.iter().zip(&after).enumerate() {
+        assert_eq!(new, if b == 80 { &record } else { old }, "block {b}");
+    }
+
+    // Without a data partition nothing is written.
+    let mut none = gpt_disk(&parts[..2]);
+    assert_eq!(write_boot_data(&mut none, &record, &mut alloc), Ok(None));
+    assert_eq!(none.writes, 0);
+
+    // A device that refuses the write, or offers only reading, leaves the
+    // block as it was; one that loses it fails the read back.
+    use fos_nucleus_region::block_ring::BlockStatus;
+    for (status, reason) in [
+        (BlockStatus::MediaError, "data_device"),
+        (BlockStatus::DeviceGone, "data_device"),
+        (BlockStatus::Denied, "data_read_only"),
+    ] {
+        let mut refusing = gpt_disk(&parts);
+        refusing.write_fault = Some(Err(status));
+        assert_eq!(
+            write_boot_data(&mut refusing, &record, &mut alloc),
+            Err(reason)
+        );
+        assert_eq!(refusing.writes, 1);
+        assert_eq!(snapshot(&mut refusing)[80], before[80]);
+    }
+    let mut losing = gpt_disk(&parts);
+    losing.write_fault = Some(Ok(()));
+    assert_eq!(
+        write_boot_data(&mut losing, &record, &mut alloc),
+        Err("data_readback")
+    );
+
+    // A table that cannot be read, or is damaged, writes nothing.
+    let mut failing = gpt_disk(&parts);
+    failing.fail_from = Some(5);
+    assert_eq!(
+        write_boot_data(&mut failing, &record, &mut alloc),
+        Err("data_device")
+    );
+    let mut torn = gpt_disk(&parts);
+    let mut block = [[0u8; 512]];
+    fos_nucleus_region::block_ring::BlockBackend::read_blocks(&mut torn.disk, 2, &mut block)
+        .unwrap();
+    block[0][130] ^= 1;
+    fos_nucleus_region::block_ring::BlockBackend::write_blocks(&mut torn.disk, 2, &block).unwrap();
+    assert_eq!(
+        write_boot_data(&mut torn, &record, &mut alloc),
+        Err("data_gpt")
+    );
+    assert_eq!((failing.writes, torn.writes), (0, 0));
+}

@@ -1,6 +1,7 @@
 //! Safe composition of the existing Nucleus runtimes at the BSP boundary.
 //! Neither Frame nor Nucleus needs a dependency on the other one's internals.
 
+use crate::esp::{EspError, Fat16};
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU64, Ordering};
 pub use fos_frame_aarch64::vectors::{UserImage, UserTrap};
@@ -15,15 +16,23 @@ use fos_frame_api::trap::{
 };
 pub use fos_frame_api::trap::{UserEntry, UserStep, UserStop};
 pub use fos_frame_mm::{BootPages, HEAP_BYTES as HEAP_SIZE, HEAP_PAGES};
+use fos_frame_pci::{Disk, SECTOR};
 use fos_frame_sync::{AllocBudget, NoopYield};
 use fos_nucleus_object::{
     HandleValue, ObjectError, RegionId, RegionPhase, Rights, TableId, TransferSpec,
 };
+use fos_nucleus_region::block_ring::{
+    self, BlockBackend, BlockDeviceRuntime, BlockError, BlockOp, BlockSqe, BlockStatus, IoPriority,
+    SQE_FLAG_FUA, VOL_RIGHT_FLUSH, VOL_RIGHT_READ, VOL_RIGHT_WRITE,
+};
+use fos_nucleus_region::bootfs::{BOOTFS_PAGE_SIZE, BootfsArchive, SealedBootfsObject};
 use fos_nucleus_region::gateway::{
     AbiErr, AbiOutcome, GatewayDispatcher, GatewayMapping, HandleOperation, NATIVE_ABI_VERSION,
     NATIVE_CALL_TABLE, Personality, ProcessSpace, TrapDisposition, TrapRequest, decode_handle,
     encode_handle,
 };
+use fos_nucleus_region::virtio_pci;
+use fos_nucleus_region::virtio_ring_io::{self, ProbeError, ProbeFrames, VirtioBlkBackend};
 use fos_nucleus_region::{
     Budget, CancelKind, ROOT_REGION, RegionClosedEvent, RegionError, RegionOp, RegionOutcome,
     RegionReply, RegionRuntime,
@@ -36,13 +45,527 @@ use fos_nucleus_sched::{
 const PAGE: usize = fos_frame_mm::PAGE as usize;
 const _: () = assert!(HEAP_PAGES == u64::BITS as usize);
 
-/// Bind BootInfo and both resident images to the loader's seal before opening a file.
-pub fn mount_handoff(
+/// Polls of the used ring per request before the boot read of the claimed
+/// disk is abandoned.
+pub const DISK_POLLS: u32 = 50_000_000;
+
+/// The lent disk as Nucleus's register and ring-memory interfaces. A refused
+/// access reads as all ones or zeros and is remembered.
+struct Borrowed<'d> {
+    disk: core::cell::RefCell<&'d mut dyn Disk>,
+    refused: core::cell::Cell<bool>,
+}
+
+impl Borrowed<'_> {
+    fn check<T>(&self, got: Option<T>, refused: T) -> T {
+        got.unwrap_or_else(|| {
+            self.refused.set(true);
+            refused
+        })
+    }
+}
+
+impl virtio_pci::Regs for &Borrowed<'_> {
+    fn read(&mut self, pa: u64, width: virtio_pci::Width) -> u32 {
+        let got = self.disk.borrow_mut().read(pa, width as u8);
+        self.check(got, u32::MAX)
+    }
+
+    fn write(&mut self, pa: u64, width: virtio_pci::Width, value: u32) {
+        let got = self.disk.borrow_mut().write(pa, width as u8, value);
+        self.check(got, ());
+    }
+}
+
+impl virtio_ring_io::RingMemory for &Borrowed<'_> {
+    fn write(&mut self, pa: u64, bytes: &[u8]) {
+        let got = self.disk.borrow_mut().page_write(pa, bytes);
+        self.check(got, ());
+    }
+
+    fn read(&mut self, pa: u64, out: &mut [u8]) {
+        let got = self.disk.borrow_mut().page_read(pa, out);
+        self.check(got, ());
+    }
+
+    fn store_u16_release(&mut self, pa: u64, value: u16) {
+        let got = self.disk.borrow_mut().store_u16_release(pa, value);
+        self.check(got, ());
+    }
+
+    fn load_u16_acquire(&mut self, pa: u64) -> u16 {
+        let got = self.disk.borrow_mut().load_u16_acquire(pa);
+        self.check(got, 0)
+    }
+}
+
+/// Why the probe read refused or failed, as the `FOS_PCI:read` line says.
+const fn probe_reason(e: ProbeError) -> &'static str {
+    match e {
+        ProbeError::Timeout => "probe_timeout",
+        ProbeError::Transport(_) => "probe_transport",
+        ProbeError::Ring(_) => "probe_ring",
+        ProbeError::BlockStatus(_) => "probe_status",
+        ProbeError::Beyond { .. } => "probe_beyond",
+        ProbeError::FramesPoisoned => "probe_poisoned",
+        ProbeError::WrongDevice(_)
+        | ProbeError::Request(_)
+        | ProbeError::Unaligned(_)
+        | ProbeError::SharedFrame(_)
+        | ProbeError::ReadOnly
+        | ProbeError::BadFrame => "probe_refused",
+    }
+}
+
+/// The EFI System Partition type GUID as GPT stores it.
+pub const ESP_TYPE: [u8; 16] = [
+    0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B,
+];
+
+/// A backend lent to `blockd` by reference, so its owner can inspect it
+/// once `blockd` is done.
+struct ByRef<'a, B>(&'a mut B);
+
+impl<B: BlockBackend<SECTOR>> BlockBackend<SECTOR> for ByRef<'_, B> {
+    fn blocks(&self) -> u64 {
+        self.0.blocks()
+    }
+
+    fn read_blocks(&mut self, abs_lba: u64, dst: &mut [[u8; SECTOR]]) -> Result<(), BlockStatus> {
+        self.0.read_blocks(abs_lba, dst)
+    }
+
+    fn write_blocks(&mut self, abs_lba: u64, src: &[[u8; SECTOR]]) -> Result<(), BlockStatus> {
+        self.0.write_blocks(abs_lba, src)
+    }
+}
+
+/// FrankenOS's general data partition type, as `fos-image` writes it (§21.3).
+pub const DATA_TYPE: [u8; 16] = [
+    0x07, 0x4f, 0x53, 0x46, 0x10, 0x21, 0x40, 0x07, 0x80, 0x07, 0x46, 0x52, 0x41, 0x4e, 0x4b, 0x07,
+];
+
+/// The block the boot path writes first on the data partition: this magic,
+/// the FNV-1a of the ESP's first block (little-endian), then zeros. A fresh
+/// ESP block makes a fresh record.
+pub const DATA_MAGIC: [u8; 16] = *b"FOS-DATA-PROBE1\0";
+
+/// The record [`write_boot_data`] writes after reading `esp_block`.
+pub fn data_record(esp_block: &[u8; SECTOR]) -> [u8; SECTOR] {
+    let mut record = [0; SECTOR];
+    record[..16].copy_from_slice(&DATA_MAGIC);
+    record[16..24].copy_from_slice(&fos_frame_pci::fnv1a64(esp_block).to_le_bytes());
+    record
+}
+
+/// Find FrankenOS's data partition on `backend` with `blockd`'s GPT reader
+/// and write `record` as its first block through a `blockd` volume that may
+/// read, write and flush it, and nothing else. The write is forced to media
+/// (FUA) with its persistence held back, so neither its completion nor a
+/// volume flush may complete until `blockd` confirms it on the device; then
+/// the block must read back as written, and a write one block past the volume
+/// must complete `OutOfRange`. A device that offers only reading is named
+/// (`data_read_only`). Returns the partition's first block and its length, or
+/// `None` when the disk has no data partition.
+pub fn write_boot_data<B: BlockBackend<SECTOR>>(
+    backend: &mut B,
+    record: &[u8; SECTOR],
+    budget: &mut AllocBudget,
+) -> Result<Option<(u64, u64)>, &'static str> {
+    let parts = block_ring::read_gpt(backend, budget).map_err(|e| match e {
+        BlockError::Backend(_) => "data_device",
+        _ => "data_gpt",
+    })?;
+    let Some(data) = parts
+        .as_slice()
+        .iter()
+        .find(|p| p.type_guid == DATA_TYPE)
+        .copied()
+    else {
+        return Ok(None);
+    };
+    let mut blockd = BlockDeviceRuntime::<SECTOR, _>::with_backend(1, 0, ByRef(backend), 1)
+        .map_err(|_| "data_runtime")?;
+    let rights = VOL_RIGHT_READ | VOL_RIGHT_WRITE | VOL_RIGHT_FLUSH;
+    let volume = blockd
+        .mint_or_replace_volume(
+            0,
+            data.first_lba,
+            data.block_count(),
+            rights,
+            Some(1),
+            budget,
+        )
+        .map_err(|_| "data_mint")?;
+    let sqe = |op, flags, lba, user_data| BlockSqe {
+        op,
+        flags,
+        priority: IoPriority::Normal,
+        volume_slot: volume.slot_index,
+        volume_gen: volume.volume_gen,
+        lba,
+        blocks: 1,
+        region_id: 0,
+        trace_id: 0,
+        user_data,
+    };
+    let write = blockd
+        .submit_write_block(
+            0,
+            sqe(BlockOp::Write, SQE_FLAG_FUA, 0, 1),
+            *record,
+            true,
+            false,
+            budget,
+        )
+        .map_err(|_| "data_write")?;
+    let (Some(transfer), None) = write else {
+        return Err("data_write");
+    };
+    blockd
+        .submit_flush(0, sqe(BlockOp::Flush, 0, 0, 2), budget)
+        .map_err(|_| "data_flush")?;
+    blockd
+        .confirm_shard_persistence(transfer, budget)
+        .map_err(|e| match e {
+            BlockError::Backend(BlockStatus::Denied) => "data_read_only",
+            _ => "data_device",
+        })?;
+    // Only now, with the block on the device, may the write and then the
+    // flush complete; a flush completed early would come first.
+    let completed = blockd
+        .completions()
+        .iter()
+        .map(|c| (c.user_data, c.status, c.bytes_transferred));
+    if !completed.eq([(1, BlockStatus::Ok, SECTOR as u32), (2, BlockStatus::Ok, 0)]) {
+        return Err("data_flush");
+    }
+    let mut back = [0; SECTOR];
+    blockd
+        .submit_read(0, sqe(BlockOp::Read, 0, 0, 3), &mut back, budget)
+        .map_err(|_| "data_readback")?;
+    if back != *record {
+        return Err("data_readback");
+    }
+    let (_, beyond) = blockd
+        .submit_write_block(
+            0,
+            sqe(BlockOp::Write, 0, volume.block_count, 4),
+            [0; SECTOR],
+            false,
+            false,
+            budget,
+        )
+        .map_err(|_| "data_beyond")?;
+    if beyond.map(|c| c.status) != Some(BlockStatus::OutOfRange) {
+        return Err("data_beyond");
+    }
+    Ok(Some((data.first_lba, data.block_count())))
+}
+
+/// Where the loader's bootfs lies on the EFI System Partition.
+pub const BOOTFS_PATH: [[u8; 11]; 3] = [*b"EFI        ", *b"FOS        ", *b"BOOTFS  BIN"];
+
+/// What the boot path read on its EFI System Partition: the partition's first
+/// block and length in blocks, the bytes of its first block and, when a sealed
+/// file was given, the volume block where its first page was reread.
+pub type BootVolume = (u64, u64, [u8; SECTOR], Option<u64>);
+
+/// The data partition the boot path wrote: its first block, its length in
+/// blocks, and the record written as its first block.
+pub type DataVolume = (u64, u64, [u8; SECTOR]);
+
+const fn reread_reason(e: EspError) -> &'static str {
+    match e {
+        EspError::Layout => "reread_layout",
+        EspError::Missing => "reread_missing",
+        EspError::Chain => "reread_chain",
+        EspError::Read => "reread_read",
+    }
+}
+
+/// Find the EFI System Partition on `backend` with `blockd`'s GPT reader and
+/// read its first block through a read-only `blockd` volume. One block past
+/// the volume must complete `OutOfRange`, and a write `Denied`; `blockd`
+/// refuses both before the backend sees them.
+///
+/// Given a bootfs archive mounted from the loader's copy and a file opened in
+/// it, find the archive on the volume as `BOOTFS_PATH` and reread every page
+/// of the file from there: the archive must refuse any page whose hash differs
+/// from the sealed one.
+pub fn read_boot_volume<B: BlockBackend<SECTOR>>(
+    backend: &mut B,
+    bootfs: Option<(&mut BootfsArchive, SealedBootfsObject)>,
+    budget: &mut AllocBudget,
+) -> Result<BootVolume, &'static str> {
+    let parts = block_ring::read_gpt(backend, budget).map_err(|e| match e {
+        BlockError::Backend(_) => "volume_device",
+        _ => "volume_gpt",
+    })?;
+    let esp = parts
+        .as_slice()
+        .iter()
+        .find(|p| p.type_guid == ESP_TYPE)
+        .copied()
+        .ok_or("volume_no_esp")?;
+    let mut blockd = BlockDeviceRuntime::<SECTOR, _>::with_backend(1, 0, ByRef(backend), 1)
+        .map_err(|_| "volume_runtime")?;
+    let volume = blockd
+        .mint_or_replace_volume(
+            0,
+            esp.first_lba,
+            esp.block_count(),
+            VOL_RIGHT_READ,
+            None,
+            budget,
+        )
+        .map_err(|_| "volume_mint")?;
+    let sqe = |op, lba, user_data| BlockSqe {
+        op,
+        flags: 0,
+        priority: IoPriority::Normal,
+        volume_slot: volume.slot_index,
+        volume_gen: volume.volume_gen,
+        lba,
+        blocks: 1,
+        region_id: 0,
+        trace_id: 0,
+        user_data,
+    };
+    let mut first = [0; SECTOR];
+    let read = blockd
+        .submit_read(0, sqe(BlockOp::Read, 0, 1), &mut first, budget)
+        .map_err(|_| "volume_read")?;
+    if (read.status, read.bytes_transferred) != (BlockStatus::Ok, SECTOR as u32) {
+        return Err("volume_read");
+    }
+    let mut past = [0; SECTOR];
+    let beyond = blockd
+        .submit_read(
+            0,
+            sqe(BlockOp::Read, volume.block_count, 2),
+            &mut past,
+            budget,
+        )
+        .map_err(|_| "volume_beyond")?;
+    if beyond.status != BlockStatus::OutOfRange {
+        return Err("volume_beyond");
+    }
+    let (_, write) = blockd
+        .submit_write_block(
+            0,
+            sqe(BlockOp::Write, 0, 3),
+            [0; SECTOR],
+            false,
+            false,
+            budget,
+        )
+        .map_err(|_| "volume_write")?;
+    if write.map(|c| c.status) != Some(BlockStatus::Denied) {
+        return Err("volume_write");
+    }
+    let Some((archive, file)) = bootfs else {
+        return Ok((esp.first_lba, esp.block_count(), first, None));
+    };
+    let mut read = |lba, out: &mut [u8; SECTOR]| match blockd.submit_read(
+        0,
+        sqe(BlockOp::Read, lba, 4),
+        out,
+        budget,
+    ) {
+        Ok(c) if (c.status, c.bytes_transferred) == (BlockStatus::Ok, SECTOR as u32) => Ok(()),
+        _ => Err(EspError::Read),
+    };
+    let fat = Fat16::parse(&first, volume.block_count).map_err(reread_reason)?;
+    let entry = fat.find(&BOOTFS_PATH, &mut read).map_err(reread_reason)?;
+    if u64::from(entry.size) != archive.total_size() {
+        return Err("reread_size");
+    }
+    let mut at = None;
+    for index in 0..file.page_count {
+        let offset = file.body_offset + u64::from(index) * BOOTFS_PAGE_SIZE as u64;
+        let offset = u32::try_from(offset).map_err(|_| "reread_size")?;
+        let mut blocks = [0; BOOTFS_PAGE_SIZE / SECTOR];
+        fat.blocks(entry, offset, &mut blocks, &mut read)
+            .map_err(reread_reason)?;
+        let mut page = [0; BOOTFS_PAGE_SIZE];
+        for (bytes, block) in page.as_chunks_mut::<SECTOR>().0.iter_mut().zip(blocks) {
+            read(block, bytes).map_err(reread_reason)?;
+        }
+        archive
+            .verify_and_fault_page(&file, index, &page, &mut AllocBudget::unlimited())
+            .map_err(|_| "reread_hash")?;
+        at = at.or(Some(blocks[0]));
+    }
+    Ok((
+        esp.first_lba,
+        esp.block_count(),
+        first,
+        Some(at.ok_or("reread_size")?),
+    ))
+}
+
+/// Read the disk Frame lent, through Nucleus's virtio-blk probe and then
+/// `blockd`, and record both results on the loan: sector 0 and the disk's
+/// capacity, then the EFI System Partition's first block through a read-only
+/// volume ([`read_boot_volume`]). The layout comes from the claimed
+/// function's configuration bytes and BARs, and every window it names must
+/// be reachable before anything is touched. Bus mastering is on only for the
+/// reads and confirmed off after them. A reset the device did not confirm,
+/// or bus mastering left on, poisons the loan, and after an unconfirmed
+/// reset nothing more is read. Returns the capacity in sectors and sector 0.
+/// Needs the Nucleus heap.
+pub fn read_boot_disk(
+    disk: &mut dyn Disk,
+    polls: u32,
+    bootfs: Option<(&crate::boot_info::BootSeal, &fos_frame_mm::BootPages)>,
+) -> Result<(u64, [u8; SECTOR]), &'static str> {
+    let Session { read, volume, data } = read_disk(disk, polls, bootfs);
+    disk.record(
+        read.as_ref()
+            .map(|(n, sector)| (*n, sector))
+            .map_err(|e| *e),
+    );
+    disk.record_volume(
+        volume
+            .as_ref()
+            .map(|(first, blocks, block, bootfs)| (*first, *blocks, block, *bootfs))
+            .map_err(|e| *e),
+    );
+    disk.record_data(
+        data.as_ref()
+            .map(|d| {
+                d.as_ref()
+                    .map(|(first, blocks, record)| (*first, *blocks, record))
+            })
+            .map_err(|e| *e),
+    );
+    read
+}
+
+/// What one disk loan gives the boot path: sector 0, the boot volume, and
+/// the data partition written (first block, blocks, the record) if any.
+struct Session {
+    read: Result<(u64, [u8; SECTOR]), &'static str>,
+    volume: Result<BootVolume, &'static str>,
+    data: Result<Option<DataVolume>, &'static str>,
+}
+
+impl Session {
+    const fn refused(reason: &'static str) -> Self {
+        Self {
+            read: Err(reason),
+            volume: Err(reason),
+            data: Err(reason),
+        }
+    }
+}
+
+fn read_disk(
+    disk: &mut dyn Disk,
+    polls: u32,
+    bootfs: Option<(&crate::boot_info::BootSeal, &fos_frame_mm::BootPages)>,
+) -> Session {
+    let both = Session::refused;
+    let claim = *disk.claim();
+    let bars = claim.bars.map(|bar| {
+        bar.map(|b| virtio_pci::Bar {
+            base: b.base,
+            len: b.len,
+            memory: b.memory,
+        })
+    });
+    let Ok(layout) = virtio_pci::parse(&claim.config, &bars) else {
+        return both("disk_layout");
+    };
+    let windows = [
+        Some(layout.common),
+        Some(layout.notify),
+        Some(layout.isr),
+        layout.device,
+    ];
+    if !windows.iter().flatten().all(|w| claim.reaches(w.pa, w.len)) {
+        return both("disk_unmapped");
+    }
+    let [desc, avail, used, buffer] = disk.pages();
+    let frames = ProbeFrames {
+        desc,
+        avail,
+        used,
+        buffer,
+    };
+    if disk.bus_master(true).is_err() {
+        return both("disk_bus_master");
+    }
+    let port = Borrowed {
+        disk: core::cell::RefCell::new(&mut *disk),
+        refused: core::cell::Cell::new(false),
+    };
+    let mut sector = [0; SECTOR];
+    let (mut regs, mut mem) = (&port, &port);
+    let read =
+        virtio_ring_io::read_sectors(&layout, &mut regs, &mut mem, frames, 0, &mut sector, polls);
+    let mut poisoned = read == Err(ProbeError::FramesPoisoned);
+    let (volume, data) = if poisoned {
+        let reason = probe_reason(ProbeError::FramesPoisoned);
+        (Err(reason), Err(reason))
+    } else {
+        match VirtioBlkBackend::open(layout, &port, &port, frames, polls) {
+            Err(e) => {
+                poisoned = e == ProbeError::FramesPoisoned;
+                (Err(probe_reason(e)), Err(probe_reason(e)))
+            }
+            Ok(mut backend) => {
+                let budget = &mut AllocBudget::unlimited();
+                let volume = match bootfs.map(|(seal, pages)| open_release(seal, pages, budget)) {
+                    None => read_boot_volume(&mut backend, None, budget),
+                    Some(Ok((mut archive, file))) => {
+                        read_boot_volume(&mut backend, Some((&mut archive, file)), budget)
+                    }
+                    Some(Err(_)) => Err("reread_mount"),
+                };
+                // Only after the boot volume is known good, and only into the
+                // data partition, may anything be written.
+                let data = match &volume {
+                    Ok((_, _, first, _)) if !backend.poisoned() => {
+                        let record = data_record(first);
+                        write_boot_data(&mut backend, &record, budget)
+                            .map(|d| d.map(|(first, blocks)| (first, blocks, record)))
+                    }
+                    Ok(_) => Err(probe_reason(ProbeError::FramesPoisoned)),
+                    Err(reason) => Err(*reason),
+                };
+                poisoned = backend.poisoned();
+                (volume, data)
+            }
+        }
+    };
+    let refused = port.refused.get();
+    let stopped = disk.bus_master(false);
+    if poisoned || stopped.is_err() {
+        disk.poison();
+    }
+    if stopped.is_err() {
+        return both("disk_bus_master");
+    }
+    if refused {
+        return both("disk_refused");
+    }
+    Session {
+        read: read
+            .map(|capacity| (capacity, sector))
+            .map_err(probe_reason),
+        volume,
+        data,
+    }
+}
+
+/// Mount the loader's bootfs against its seal, audit it and open `/etc/os-release`.
+fn open_release(
     seal: &crate::boot_info::BootSeal,
     pages: &fos_frame_mm::BootPages,
     budget: &mut AllocBudget,
-) -> Result<(), &'static str> {
-    use fos_nucleus_region::bootfs::{BootfsArchive, MODE_READ};
+) -> Result<(BootfsArchive, SealedBootfsObject), &'static str> {
     let root = seal.verify_pages(pages)?;
     let mut fs = BootfsArchive::mount(&pages.archive, Some(root), budget)
         .map_err(|_| "reason=bootfs_mount")?;
@@ -51,6 +574,17 @@ pub fn mount_handoff(
     let file = fs
         .open_sealed("/etc/os-release", budget)
         .map_err(|_| "reason=bootfs_open")?;
+    Ok((fs, file))
+}
+
+/// Bind BootInfo and both resident images to the loader's seal before opening a file.
+pub fn mount_handoff(
+    seal: &crate::boot_info::BootSeal,
+    pages: &fos_frame_mm::BootPages,
+    budget: &mut AllocBudget,
+) -> Result<(), &'static str> {
+    use fos_nucleus_region::bootfs::MODE_READ;
+    let (mut fs, file) = open_release(seal, pages, budget)?;
     let expected = b"NAME=FrankenOS\nID=frankenos\n";
     if file.mode != MODE_READ
         || file.body_offset != PAGE as u64
@@ -982,4 +1516,49 @@ pub fn run(
         .map_err(|_| "reason=nucleus_marker")?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fos_nucleus_region::virtqueue_guard::VirtioDeviceClass;
+
+    #[test]
+    fn probe_refusals_keep_the_names_the_read_line_documents() {
+        let reasons = [
+            ProbeError::Timeout,
+            ProbeError::Transport(virtio_pci::PciError::NotVirtio),
+            ProbeError::Ring(virtio_ring_io::RingIoError::NoQueue(0)),
+            ProbeError::BlockStatus(1),
+            ProbeError::Beyond {
+                sector: 0,
+                capacity: 0,
+            },
+            ProbeError::FramesPoisoned,
+            ProbeError::WrongDevice(VirtioDeviceClass::Net),
+            ProbeError::Request(0),
+            ProbeError::Unaligned(1),
+            ProbeError::SharedFrame(0x1000),
+            ProbeError::ReadOnly,
+            ProbeError::BadFrame,
+        ]
+        .map(probe_reason);
+        assert_eq!(
+            reasons,
+            [
+                "probe_timeout",
+                "probe_transport",
+                "probe_ring",
+                "probe_status",
+                "probe_beyond",
+                "probe_poisoned",
+                "probe_refused",
+                "probe_refused",
+                "probe_refused",
+                "probe_refused",
+                "probe_refused",
+                "probe_refused",
+            ]
+        );
+    }
 }

@@ -938,7 +938,9 @@ mod uefi_entry {
                     disable_hw_rng: boot_cfg.disable_hw_rng,
                 },
                 super::heap_range(),
-                &mut |p, r, m, u, images| super::enter_nucleus(p, r, m, u, images, seal.as_ref()),
+                &mut |p, r, m, u, images, disk| {
+                    super::enter_nucleus(p, r, m, u, images, seal.as_ref(), disk)
+                },
             )
         }
 
@@ -960,7 +962,9 @@ mod uefi_entry {
                     disable_hw_rng: boot_cfg.disable_hw_rng,
                 },
                 super::heap_range(),
-                &mut |p, r, m, u, images| super::enter_nucleus(p, r, m, u, images, seal.as_ref()),
+                &mut |p, r, m, u, images, disk| {
+                    super::enter_nucleus(p, r, m, u, images, seal.as_ref(), disk)
+                },
             )
         }
     }
@@ -1092,8 +1096,9 @@ fn enter_nucleus(
     user: &mut fos_boot::nucleus::UserEntry<'_>,
     images: &fos_frame_mm::BootPages,
     seal: Option<&fos_boot::boot_info::BootSeal>,
+    disk: Option<&mut dyn fos_frame_pci::Disk>,
 ) -> Result<(), &'static str> {
-    use fos_boot::nucleus::{HEAP_PAGES, HEAP_SIZE, HeapBudget};
+    use fos_boot::nucleus::{DISK_POLLS, HEAP_PAGES, HEAP_SIZE, HeapBudget};
     let (result, slab, remaining) = frames.with_heap(|base, pages| {
         let base = usize::try_from(base).map_err(|_| "reason=heap_range")?;
         let scrub = || {
@@ -1124,6 +1129,12 @@ fn enter_nucleus(
                 Ok(())
             })
             .ok_or("reason=heap_reentry")??;
+        // The first native read of the claimed disk needs the heap; Frame
+        // prints what it read once this call returns. It rereads the sealed
+        // bootfs from the disk's ESP and checks it against the loader's seal.
+        if let Some(disk) = disk {
+            let _ = fos_boot::nucleus::read_boot_disk(disk, DISK_POLLS, seal.map(|s| (s, images)));
+        }
         let program = fos_boot::nucleus::UserProgram {
             enter: user,
             handoff: seal.map(|seal| (seal, images)),

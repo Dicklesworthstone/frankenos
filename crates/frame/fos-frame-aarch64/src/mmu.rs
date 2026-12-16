@@ -42,12 +42,17 @@ pub enum MmuError {
     DeviceWindowInUse,
 }
 
-/// The low gigabyte's Device-nGnRnE block, as [`EarlyArmTables::build_virt_early`] writes it.
-const LOW_DEVICE_BLOCK: u64 =
+/// A writable Device-nGnRnE block that never executes: the low gigabyte's,
+/// as [`EarlyArmTables::build_virt_early`] writes it, and each 2 MiB block
+/// of the device directory.
+const DEVICE_BLOCK: u64 =
     DESC_VALID | DESC_ATTR_DEVICE | DESC_AP_RW_EL1 | DESC_AF | DESC_PXN | DESC_UXN;
-/// A read-only Device-nGnRnE 2 MiB block that never executes.
-const DEVICE_RO_BLOCK: u64 =
-    DESC_VALID | DESC_ATTR_DEVICE | DESC_AP_RO_EL1 | DESC_AF | DESC_PXN | DESC_UXN;
+
+/// The L1 slot of the remap directory: virtual addresses from
+/// `0x7F_C000_0000`, the last gigabyte the 39-bit root covers.
+pub const REMAP_GIGABYTE: u64 = 511;
+/// Output addresses end here: `TCR_EL1.IPS` is 40 bits.
+const OUTPUT_LIMIT: u64 = 1 << 40;
 
 #[repr(C, align(4096))]
 #[derive(Clone, Copy)]
@@ -120,8 +125,11 @@ pub const fn validate_el1_leaf(desc: u64) -> Result<(), MmuError> {
 /// - Up to two 2 MiB blocks covering text, both guards and BootInfo are split into
 ///   4 KiB L3 pages: `[text_start, text_end)` mapped strictly `RO + X + UXN` (`PXN = 0`),
 ///   both guards unmapped, all handoff pages RO + UXN + PXN, other data RW + UXN + PXN.
-/// - One device directory of read-only Device-nGnRnE 2 MiB blocks for PCI
+/// - One device directory of writable Device-nGnRnE 2 MiB blocks for PCI
 ///   configuration windows in a single gigabyte from 2 GiB up ([`Self::map_device`]).
+/// - One remap directory of the same blocks for device registers in a single
+///   gigabyte past the 512 GiB the root reaches at their own address, seen
+///   at [`REMAP_GIGABYTE`] ([`Self::map_remap`]).
 #[repr(C, align(4096))]
 pub struct EarlyArmTables {
     pub l1: TranslationTable,
@@ -129,6 +137,7 @@ pub struct EarlyArmTables {
     pub l3_a: TranslationTable,
     pub l3_b: TranslationTable,
     pub l2_dev: TranslationTable,
+    pub l2_remap: TranslationTable,
 }
 
 impl EarlyArmTables {
@@ -278,21 +287,21 @@ impl EarlyArmTables {
         let gigabyte = usize::try_from(addr >> 30).ok()?;
         let top = *self.l1.entries.get(gigabyte)?;
         if gigabyte == 0 {
-            return Some((top, LOW_DEVICE_BLOCK));
+            return Some((top, DEVICE_BLOCK));
         }
         let link =
             (root + core::mem::offset_of!(Self, l2_dev) as u64) | DESC_VALID | DESC_TABLE_OR_PAGE;
         (top == link).then(|| {
             (
                 self.l2_dev.entries[((addr >> 21) & 511) as usize],
-                (addr & !(PAGE_SIZE_2M - 1)) | DEVICE_RO_BLOCK,
+                (addr & !(PAGE_SIZE_2M - 1)) | DEVICE_BLOCK,
             )
         })
     }
 
     /// Every byte of `[start, start + len)` is Device-nGnRnE memory that
-    /// never executes, mapped at its own address: the low gigabyte's block or
-    /// read-only blocks of the device directory.
+    /// never executes, mapped writable at its own address: the low
+    /// gigabyte's block or blocks of the device directory.
     pub fn maps_device(&self, root: u64, start: u64, len: u64) -> bool {
         let Some(end) = start.checked_add(len) else {
             return false;
@@ -311,7 +320,7 @@ impl EarlyArmTables {
         true
     }
 
-    /// Map `[pa, pa + len)` read-only as Device-nGnRnE at its own address,
+    /// Map `[pa, pa + len)` writable as Device-nGnRnE at its own address,
     /// never executable, through the device directory. The span must lie in
     /// one gigabyte between 2 GiB and the 512 GiB the root covers, and the
     /// directory may serve only that gigabyte. Every entry is checked before
@@ -334,7 +343,7 @@ impl EarlyArmTables {
         let top = self.l1.entries[gigabyte as usize];
         let unused = self.l2_dev.entries.iter().all(|&e| e == 0);
         let blocks = ((pa >> 21) & 511) as usize..=(((end - 1) >> 21) & 511) as usize;
-        let block = |i: usize| ((gigabyte << 30) + ((i as u64) << 21)) | DEVICE_RO_BLOCK;
+        let block = |i: usize| ((gigabyte << 30) + ((i as u64) << 21)) | DEVICE_BLOCK;
         if !(top == link || (top == 0 && unused))
             || blocks
                 .clone()
@@ -350,6 +359,73 @@ impl EarlyArmTables {
     }
 
     /// Verify every page or block of a writable, non-executable EL1 data span.
+    /// Map `[pa, pa + len)` writable as Device-nGnRnE, never executable,
+    /// through the remap directory, and return the virtual address of `pa`:
+    /// the same offset into [`REMAP_GIGABYTE`]. The span must lie in one
+    /// gigabyte from 512 GiB up to the 40-bit output limit, and the directory
+    /// may serve only that gigabyte. Every entry is checked before any is
+    /// written; one holding anything else refuses the span. Only entries that
+    /// are not valid change.
+    pub fn map_remap(&mut self, root: u64, pa: u64, len: u64) -> Result<u64, MmuError> {
+        if root & !ADDR_MASK_4K != 0 {
+            return Err(MmuError::MisalignedAddress);
+        }
+        let end = pa.checked_add(len).ok_or(MmuError::OutOfEarlyRange)?;
+        let gigabyte = pa >> 30;
+        if len == 0
+            || gigabyte < ENTRIES_PER_TABLE as u64
+            || end > OUTPUT_LIMIT
+            || gigabyte != (end - 1) >> 30
+        {
+            return Err(MmuError::OutOfEarlyRange);
+        }
+        let link =
+            (root + core::mem::offset_of!(Self, l2_remap) as u64) | DESC_VALID | DESC_TABLE_OR_PAGE;
+        let top = self.l1.entries[REMAP_GIGABYTE as usize];
+        let block = |i: usize| ((gigabyte << 30) + ((i as u64) << 21)) | DEVICE_BLOCK;
+        // Any block of another gigabyte would alias this one's addresses.
+        if !(top == link || top == 0)
+            || self
+                .l2_remap
+                .entries
+                .iter()
+                .enumerate()
+                .any(|(i, &e)| e != 0 && e != block(i))
+        {
+            return Err(MmuError::DeviceWindowInUse);
+        }
+        let blocks = ((pa >> 21) & 511) as usize..=(((end - 1) >> 21) & 511) as usize;
+        self.l1.entries[REMAP_GIGABYTE as usize] = link;
+        for i in blocks {
+            self.l2_remap.entries[i] = block(i);
+        }
+        Ok((REMAP_GIGABYTE << 30) + (pa & (PAGE_SIZE_1G - 1)))
+    }
+
+    /// The virtual address the remap directory gives `pa`, when every byte of
+    /// `[pa, pa + len)` is mapped through it writable as Device-nGnRnE and
+    /// never executable. Never dereference a descriptor.
+    pub fn remapped(&self, root: u64, pa: u64, len: u64) -> Option<u64> {
+        let end = pa.checked_add(len)?;
+        let link =
+            (root + core::mem::offset_of!(Self, l2_remap) as u64) | DESC_VALID | DESC_TABLE_OR_PAGE;
+        if len == 0
+            || root & !ADDR_MASK_4K != 0
+            || self.l1.entries[REMAP_GIGABYTE as usize] != link
+            || pa >> 30 != (end - 1) >> 30
+        {
+            return None;
+        }
+        let mut addr = pa & !(PAGE_SIZE_2M - 1);
+        while addr < end {
+            if self.l2_remap.entries[((addr >> 21) & 511) as usize] != addr | DEVICE_BLOCK {
+                return None;
+            }
+            addr += PAGE_SIZE_2M;
+        }
+        Some((REMAP_GIGABYTE << 30) + (pa & (PAGE_SIZE_1G - 1)))
+    }
+
     pub fn maps_boot_data(&self, root: u64, start: u64, len: u64) -> bool {
         let Some(end) = start.checked_add(len) else {
             return false;
@@ -389,6 +465,7 @@ impl EarlyArmTables {
             l3_a: TranslationTable::empty(),
             l3_b: TranslationTable::empty(),
             l2_dev: TranslationTable::empty(),
+            l2_remap: TranslationTable::empty(),
         }
     }
 
@@ -447,9 +524,10 @@ impl EarlyArmTables {
         self.l3_a = TranslationTable::empty();
         self.l3_b = TranslationTable::empty();
         self.l2_dev = TranslationTable::empty();
+        self.l2_remap = TranslationTable::empty();
 
         // L1[0]: 1 GiB Device-nGnRnE block (`0x0000_0000..0x3FFF_FFFF`), RW + UXN + PXN.
-        self.l1.entries[0] = LOW_DEVICE_BLOCK;
+        self.l1.entries[0] = DEVICE_BLOCK;
         // L1[1]: Table pointer to L2 covering `0x4000_0000..0x7FFF_FFFF`.
         self.l1.entries[1] = l2_ram_phys | DESC_VALID | DESC_TABLE_OR_PAGE;
 
