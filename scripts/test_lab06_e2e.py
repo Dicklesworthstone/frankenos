@@ -451,6 +451,15 @@ class Lab06UnitTests(unittest.TestCase):
                 judged = lab06.parse_and_judge_markers("\n".join(lines), arch, "one", frame_profile=True)
                 result = dict(marker_lines=lines, returncode=rc, timed_out=False, judged=judged)
                 self.assertEqual(x86.case_divergence(result, arch, "one", "refuse", required) is None, good)
+            # A refused boot leaves only the firmware's text on the console.
+            judged = lab06.parse_and_judge_markers(f"{loader}\n{refusal}", arch, "one", frame_profile=True)
+            result = dict(marker_lines=[loader, refusal], returncode=0, timed_out=False, judged=judged)
+            firmware = b"BdsDxe: starting Boot0001\r\n"
+            self.assertIsNone(x86.case_divergence(dict(result, console=firmware), arch, "one", "refuse",
+                                                  required))
+            self.assertEqual(x86.case_divergence(dict(result, console=firmware + x86.console_line(arch, "one")),
+                                                 arch, "one", "refuse", required),
+                             "refused boot printed on the console")
 
         # A passing x86 boot also lists exactly the machine's PCI functions,
         # once each in address order, closed by a matching count, then shows
@@ -459,7 +468,7 @@ class Lab06UnitTests(unittest.TestCase):
         expected = x86.Q35_INVENTORY + (x86.VIRTIO_RNG,)
         rows = [("00:00.0", "8086:29c0 060000"), ("00:01.0", "1234:1111 030000"),
                 ("00:02.0", "1af4:1005 00ff00"), ("00:03.0", "1af4:1001 010000"),
-                ("00:04.0", "1af4:1000 020000"), ("00:1f.0", "8086:2918 060100"),
+                ("00:04.0", "1af4:1000 020000"), ("00:05.0", "1af4:1003 078000"), ("00:1f.0", "8086:2918 060100"),
                 ("00:1f.2", "8086:2922 010601"), ("00:1f.3", "8086:2930 0c0500")]
 
         bars = "bar1=0x81011000+0x1000@none bar4=0xc000000000+0x4000@0xc000000000"
@@ -471,6 +480,10 @@ class Lab06UnitTests(unittest.TestCase):
 
         def read(at: str = "00:03.0", rest: str = "sector=0 capacity=8192 fnv1a64=27c24d195e4e3be5 ok") -> str:
             return f"FOS_PCI:read {head}at=0000:{at} {rest}"
+
+        # The read completed by the disk's MSI-X entry 0, routed to vector 0x40, which delivered once.
+        def irq_line(at: str = "00:03.0", rest: str = "entry=0 vector=0x40 deliveries=1 ok") -> str:
+            return f"FOS_PCI:irq {head}at=0000:{at} {rest}"
 
         volume = (2048, 6144, 0x1122_3344_5566_7788, 2155)
         esp = "esp=2048+6144 fnv1a64=1122334455667788"
@@ -494,33 +507,77 @@ class Lab06UnitTests(unittest.TestCase):
             return f"FOS_PCI:nic {head}at=0000:{at} id=1af4:1000 {rest}"
 
         mac = "52:54:00:ab:cd:ef"
-        argv = ["qemu", "-netdev", "user,id=n0,restrict=on,ipv6=off",
+        # Each claimed function's MSI-X table size, which QEMU's argv sets by device type.
+        vectors = ["-global", "virtio-blk-pci.vectors=5", "-global", "virtio-net-pci.vectors=6",
+                   "-global", "virtio-serial-pci.vectors=7"]
+        argv = ["qemu", *vectors, "-netdev", "user,id=n0,restrict=on,ipv6=off",
                 "-device", f"virtio-net-pci,netdev=n0,mac={mac},romfile="]
         resolved = f"mac={mac} ip=10.0.2.15 gateway=10.0.2.2 gateway_mac=52:55:0a:00:02:02 ok"
 
         def arp_line(at: str = "00:04.0", rest: str = resolved) -> str:
             return f"FOS_PCI:arp {head}at=0000:{at} {rest}"
 
+        # The console, claimed after the network function, and the one line the guest printed on
+        # it, which QEMU's file holds last, after the firmware's own text.
+        con_bars = "bar1=0x81013000+0x1000@none bar4=0xc000008000+0x4000@0xc000008000"
+
+        def con_line(at: str = "00:05.0", rest: str = f"{con_bars} command=0x0003 ok") -> str:
+            return f"FOS_PCI:console {head}at=0000:{at} id=1af4:1003 {rest}"
+
+        line_bytes = x86.console_line("x86_64", "one")
+        self.assertEqual(line_bytes, b"FOS_CONSOLE:line arch=x86_64 attempt=one ok\n")
+        shown = f"bytes={len(line_bytes)} fnv1a64={x86.fnv1a64(line_bytes):016x} ok"
+
+        def printed_line(at: str = "00:05.0", rest: str = shown) -> str:
+            return f"FOS_PCI:printed {head}at=0000:{at} {rest}"
+
+        console_file = b"\x1b[2J\x1b[01;01HBdsDxe: starting Boot0001 \"UEFI QEMU HARDDISK\"\r\n" + line_bytes
+
+        # After each claim line: the function's capability IDs and where its MSI-X table and
+        # pending bits lie, as many vectors as the argv gave its device type.
+        def caps_line(at: str, count: int, rest: str = "") -> str:
+            return (f"FOS_PCI:caps {head}at=0000:{at} "
+                    + (rest or f"caps=11,09,09,09,09,09 msix={count} table=bar1+0x0 pba=bar1+0x800 ok"))
+
+        def capped(at: str, rest: str) -> str:
+            return caps_line(at, 5, f"caps=11,09,09,09,09,09 msix=5 {rest}")
+
         def pci(rows: list[tuple[str, str]], closing: str = "", quiet: str = "", claimed: str = "",
-                got: str = "", found: str = "", put: str = "", nicd: str = "", arpd: str = "") -> list[str]:
+                got: str = "", found: str = "", put: str = "", nicd: str = "", arpd: str = "",
+                cond: str = "", printedd: str = "", capd: str = "", nic_capd: str = "",
+                con_capd: str = "", irqd: str = "") -> list[str]:
             lines = [f"FOS_PCI:function {head}at=0000:{at} id={ident.replace(' ', ' class=')} ok"
                      for at, ident in rows]
             disk = next((at for at, ident in rows if ident.startswith("1af4:1001 ")), "")
             net = next((at for at, ident in rows if ident.startswith("1af4:1000 ")), "")
+            con = next((at for at, ident in rows if ident.startswith("1af4:1003 ")), "")
             return lines + [closing or f"FOS_PCI:inventory {head}windows=1 functions={len(rows)} ok",
                             quiet or f"FOS_PCI:quiesce {head}functions={len(rows)} bus_master=0 ok",
                             claimed or (claim(disk) if disk else f"FOS_PCI:claim {head}at=none ok"),
+                            capd or (caps_line(disk, 5) if disk else f"FOS_PCI:caps {head}at=none ok"),
                             nicd or (nic_line(net) if net else f"FOS_PCI:nic {head}at=none ok"),
+                            nic_capd or (caps_line(net, 6) if net else f"FOS_PCI:caps {head}at=none ok"),
+                            cond or (con_line(con) if con else f"FOS_PCI:console {head}at=none ok"),
+                            con_capd or (caps_line(con, 7) if con else f"FOS_PCI:caps {head}at=none ok"),
                             got or (read(disk) if disk else f"FOS_PCI:read {head}at=none ok"),
+                            irqd or (irq_line(disk) if disk else f"FOS_PCI:irq {head}at=none ok"),
                             found or (vol(disk) if disk else f"FOS_PCI:volume {head}at=none ok"),
                             put or (wrote(disk) if disk else f"FOS_PCI:write {head}at=none ok"),
-                            arpd or (arp_line(net) if net else f"FOS_PCI:arp {head}at=none ok")]
+                            arpd or (arp_line(net) if net else f"FOS_PCI:arp {head}at=none ok"),
+                            printedd or (printed_line(con) if con else f"FOS_PCI:printed {head}at=none ok")]
+
+        acpi_good = [f"FOS_ACPI:{name} arch=x86_64 attempt=one {facts}" for name, facts in x86.Q35_ACPI]
+        topo_good = [f"FOS_TOPO:{name} arch=x86_64 attempt=one {facts}" for name, facts in x86.Q35_TOPOLOGY]
 
         def judge(lines: list[str], inventory: tuple[str, ...] | None = expected,
-                  disk: tuple | None = (sector, volume, part), qemu: list[str] | None = None) -> str | None:
+                  disk: tuple | None = (sector, volume, part), qemu: list[str] | None = None,
+                  console: bytes | None = console_file, acpi: list[str] | None = None,
+                  topo: list[str] | None = None) -> str | None:
             result = dict(timed_out=False, returncode=0, marker_lines=[], pci_lines=lines,
+                          acpi_lines=acpi_good if acpi is None else acpi,
+                          topology_lines=topo_good if topo is None else topo,
                           judged=dict(verdict="passed", stages_passed=[]),
-                          argv=argv if qemu is None else qemu)
+                          argv=argv if qemu is None else qemu, console=console)
             return x86.case_divergence(result, "x86_64", "one", "pass", (), inventory, disk)
 
         # The image's own sector 0, read the way the guest must.
@@ -632,11 +689,44 @@ class Lab06UnitTests(unittest.TestCase):
         # A run that expects an inventory must say which disk it attached.
         self.assertEqual(judge(pci(rows), expected, None), "invalid expectation")
         good = pci(rows)
+        # Then the MADT, FADT and HPET as QEMU describes q35, once each and in that order.
+        for acpi in ([], acpi_good[:2], [*acpi_good, acpi_good[-1]]):
+            self.assertEqual(judge(good, acpi=acpi), "ACPI platform lines missing or repeated")
+        swapped = [acpi_good[1], acpi_good[0], acpi_good[2]]
+        self.assertEqual(judge(good, acpi=swapped), "ACPI madt differs from q35")
+        for index, (old, new) in enumerate((("cpus=1", "cpus=2"), ("/24", "/32"), ("comparators=3", "comparators=2"))):
+            damaged = list(acpi_good)
+            damaged[index] = damaged[index].replace(old, new)
+            self.assertNotEqual(damaged, acpi_good)
+            self.assertEqual(judge(good, acpi=damaged), f"ACPI {x86.Q35_ACPI[index][0]} differs from q35")
+        refused = [*acpi_good[:2], acpi_good[2].split(" at=")[0] + " reason=checksum fail"]
+        self.assertEqual(judge(good, acpi=refused), "ACPI hpet differs from q35")
+        stale = [line.replace("attempt=one", "attempt=old") for line in acpi_good]
+        self.assertEqual(judge(good, acpi=stale), "ACPI madt differs from q35")
+        # FRM.07: q35's one processor and no NUMA, once each and in order, for this attempt.
+        for topo in ([], topo_good[:1], [*topo_good, topo_good[-1]]):
+            self.assertEqual(judge(good, topo=topo), "topology lines missing or repeated")
+        self.assertEqual(judge(good, topo=topo_good[::-1]), "topology cpus differs from q35")
+        for index, field in ((0, "cpus=1"), (0, "packages=1"), (0, "tiers=uniform"), (1, "nodes=1")):
+            damaged = list(topo_good)
+            damaged[index] = damaged[index].replace(field, field[:-1] + ("2" if field[-1] == "1" else "x"), 1)
+            self.assertNotEqual(damaged, topo_good)
+            self.assertEqual(judge(good, topo=damaged), f"topology {x86.Q35_TOPOLOGY[index][0]} differs from q35")
+        refused = [topo_good[0].split(" leaf=")[0] + " reason=cpuid_no_leaf fail", topo_good[1]]
+        self.assertEqual(judge(good, topo=refused), "topology cpus differs from q35")
+        stale = [line.replace("attempt=one", "attempt=old") for line in topo_good]
+        self.assertEqual(judge(good, topo=stale), "topology cpus differs from q35")
+        # The q35 expectation holds only for the machine it describes.
+        for extra in (["-smp", "2"], ["-numa", "node"]):
+            self.assertEqual(x86.topology_divergence(topo_good, "x86_64", "one", [*argv, *extra]),
+                             "invalid expectation")
+        self.assertEqual(judge(good, qemu=[*argv, "-smp", "2"]), "invalid expectation")
         # With no disk on the machine nothing is claimed or read.
         no_disk = [r for r in rows if not r[1].startswith("1af4:1001 ")]
         self.assertIsNone(judge(pci(no_disk), tuple(i for _, i in no_disk)))
         self.assertIsNotNone(judge(pci(no_disk, claimed=claim()), tuple(i for _, i in no_disk)))
         self.assertIsNotNone(judge(pci(no_disk, got=read()), tuple(i for _, i in no_disk)))
+        self.assertIsNotNone(judge(pci(no_disk, irqd=irq_line()), tuple(i for _, i in no_disk)))
         # Another case's image, or a disk of another size or layout, reads differently.
         self.assertIsNotNone(judge(good, expected, ((8192, sector[1] ^ 1), volume, part)))
         self.assertIsNotNone(judge(good, expected, ((8191, sector[1]), volume, part)))
@@ -652,15 +742,36 @@ class Lab06UnitTests(unittest.TestCase):
         self.assertIsNotNone(judge(pci(no_disk, put=wrote()), tuple(i for _, i in no_disk)))
         # With no network function nothing is claimed or resolved, and no MAC is needed.
         no_nic = [r for r in rows if not r[1].startswith("1af4:1000 ")]
-        self.assertIsNone(judge(pci(no_nic), tuple(i for _, i in no_nic), qemu=[]))
+        self.assertIsNone(judge(pci(no_nic), tuple(i for _, i in no_nic), qemu=["qemu", *vectors]))
         self.assertIsNotNone(judge(pci(no_nic, nicd=nic_line()), tuple(i for _, i in no_nic)))
         self.assertIsNotNone(judge(pci(no_nic, arpd=arp_line()), tuple(i for _, i in no_nic)))
+        self.assertIsNotNone(judge(pci(no_nic, nic_capd=caps_line("00:04.0", 6)), tuple(i for _, i in no_nic),
+                                   qemu=["qemu", *vectors]))
         # The MAC address is the one QEMU's argv gave the case's one network function.
         self.assertEqual(judge(good, qemu=[]), "network function without the MAC address the case gave it")
         self.assertIsNotNone(judge(good, qemu=[*argv, argv[-1]]))
         self.assertIsNotNone(judge(good, qemu=[a.replace(mac, "52:54:00:ab:cd:ee") for a in argv]))
         self.assertIsNotNone(judge(good, qemu=[a.replace(",romfile=", "") for a in argv]))
         self.assertEqual(x86.argv_mac(argv), mac)
+        # Each MSI-X table size is the one QEMU's argv gave the function's device type: none of
+        # them QEMU's default, and a type given twice counts as not given.
+        self.assertEqual(x86.vector_args(), vectors)
+        self.assertEqual(x86.argv_vectors(argv), x86.MSIX_VECTORS)
+        self.assertEqual(x86.MSIX_VECTORS, {"virtio-blk-pci": 5, "virtio-net-pci": 6, "virtio-serial-pci": 7})
+        self.assertEqual(x86.argv_vectors([*argv, "-global", "virtio-blk-pci.vectors=5"]),
+                         {"virtio-net-pci": 6, "virtio-serial-pci": 7})
+        for other in ([a for a in argv if a != "virtio-blk-pci.vectors=5"],
+                      [a.replace("blk-pci.vectors=5", "blk-pci.vectors=4") for a in argv],
+                      [*argv, "-global", "virtio-blk-pci.vectors=5"],
+                      [a.replace("net-pci.vectors=6", "net-pci.vectors=7") for a in argv],
+                      [a.replace("serial-pci.vectors=7", "serial-pci.vectors=6") for a in argv],
+                      [a.replace("-global", "-set") for a in argv]):
+            self.assertIsNotNone(judge(good, qemu=other))
+        # The capability IDs in another order, the table in another listed BAR, and pending bits
+        # ending at their BAR's last byte pass.
+        self.assertIsNone(judge(pci(rows, capd=capped("00:03.0", "table=bar1+0x0 pba=bar1+0xff8 ok"))))
+        self.assertIsNone(judge(pci(rows, capd=capped("00:03.0", "table=bar4+0x0 pba=bar1+0x800 ok")
+                                    .replace("caps=11,09,09,09,09,09", "caps=09,09,09,09,09,11"))))
         case_argv = ["qemu", *x86.nic_args("one-run")]
         self.assertEqual(x86.argv_mac(case_argv), x86.nic_mac("one-run"))
         self.assertIn("user,id=n0,restrict=on,ipv6=off", case_argv)
@@ -674,11 +785,101 @@ class Lab06UnitTests(unittest.TestCase):
                          (*(f for f in x86.Q35_INVENTORY if f != x86.VIRTIO_NET), x86.VIRTIO_RNG))
         self.assertEqual(x86.case_inventory(x86.Q35_INVENTORY, []), x86.Q35_INVENTORY)
         self.assertIn(x86.VIRTIO_NET, x86.Q35_INVENTORY)
+        # Every case gets the console, its file beside the case's image; QEMU's file must end with
+        # exactly the guest's line, once, after only the firmware's text.
+        self.assertEqual((x86.VIRTIO_CONSOLE, x86.VIRTIO_CONSOLE in x86.Q35_INVENTORY,
+                          x86.VIRTIO_CONSOLE in arm.VIRT_INVENTORY), ("1af4:1003 078000", True, True))
+        self.assertEqual(x86.case_inventory(x86.Q35_INVENTORY, rng).count(x86.VIRTIO_CONSOLE), 1)
+        self.assertIsNone(judge(good, console=line_bytes))
+        for damaged_file in (None, b"", line_bytes[:-1], line_bytes + b"\r\n", line_bytes * 2,
+                             b"FOS_CONSOLE:early\r\n" + line_bytes, line_bytes.replace(b"one", b"old"),
+                             x86.console_line("aarch64", "one"), console_file + b"x"):
+            self.assertEqual(judge(good, console=damaged_file),
+                             "console file does not end with exactly the guest's line", damaged_file)
+        # With no console nothing is claimed or printed, and no file is read.
+        no_con = [r for r in rows if not r[1].startswith("1af4:1003 ")]
+        self.assertIsNone(judge(pci(no_con), tuple(i for _, i in no_con), console=None))
+        self.assertIsNotNone(judge(pci(no_con, cond=con_line()), tuple(i for _, i in no_con), console=None))
+        self.assertIsNotNone(judge(pci(no_con, printedd=printed_line()), tuple(i for _, i in no_con),
+                                   console=None))
+        with tempfile.TemporaryDirectory() as scratch:
+            image = Path(scratch) / "case.img"
+            self.assertEqual(x86.console_args(image),
+                             ["-device", "virtio-serial-pci,id=vs0", "-chardev",
+                              f"file,id=vcon0,path={image}.console", "-device", "virtconsole,bus=vs0.0,chardev=vcon0"])
+            # A file already there is refused before QEMU starts.
+            Path(f"{image}.console").write_bytes(line_bytes)
+            with self.assertRaisesRegex(ValueError, "console file already exists"):
+                x86.run_qemu_case("x86_64", "q35", "/nonexistent/qemu", "fw.fd", image, "qemu64", [], "one")
+            # QEMU gets the console, and the file it writes is what the judge reads.
+            fake = Path(scratch) / "fake-qemu"
+            fake.write_text("#!/usr/bin/env python3\nimport sys\n"
+                            "path = [a for a in sys.argv if a.startswith('file,id=vcon0,path=')][0][19:]\n"
+                            "open(path, 'wb').write(b'firmware\\r\\nguest\\n')\n"
+                            "sys.stdout.write('FOS_PCI:caps x\\r\\n FOS_ACPI:madt y\\r\\nnoise FOS_ACPI:z\\n'\n"
+                            "                 'FOS_TOPO:cpus t\\r\\nnoise FOS_TOPO:u\\n')\n")
+            fake.chmod(0o755)
+            other = Path(scratch) / "other.img"
+            res = x86.run_qemu_case("aarch64", "virt", str(fake), "fw.fd", other, "max", [], "one")
+            self.assertEqual(res["console"], b"firmware\r\nguest\n")
+            # Serial lines are sorted by prefix; one inside other text is not a line of its own.
+            self.assertEqual((res["pci_lines"], res["acpi_lines"], res["topology_lines"]),
+                             (["FOS_PCI:caps x"], ["FOS_ACPI:madt y"], ["FOS_TOPO:cpus t"]))
+            self.assertEqual(x86.argv_vectors(res["argv"]), x86.MSIX_VECTORS)
+            at = res["argv"].index("virtio-serial-pci,id=vs0") - 1
+            self.assertEqual(res["argv"][at:at + 6], x86.console_args(other))
         for damaged in (
             [], good[:-1], [*good[:-2], good[-1]], [*good[:-3], good[-1]], [*good[:-4], good[-1]],
             [*good[:-3], *good[-2:]], [*good[:-4], *good[-2:]],
             [*good[:-4], *good[-3:]], [*good[:-4], good[-3], good[-4], *good[-2:]],
-            [*good[:-3], good[-2], good[-3], good[-1]], [*good[:-6], *good[-5:]], [*good[:-7], *good[-6:]],
+            [*good[:-3], good[-2], good[-3], good[-1]], [*good[:-7], *good[-6:]], [*good[:-8], *good[-7:]],
+            [*good[:-9], *good[-8:]], [*good[:-10], *good[-9:]], [*good[:-11], *good[-10:]],
+            [*good[:-12], *good[-11:]], [*good[:-12], good[-11], good[-12], *good[-10:]],
+            [*good[:-10], good[-9], good[-10], *good[-8:]], [*good[:-8], good[-7], good[-8], *good[-6:]],
+            # The MSI-X line follows the read: missing, or swapped with either neighbour.
+            [*good[:-5], *good[-4:]], [*good[:-6], good[-5], good[-6], *good[-4:]],
+            [*good[:-5], good[-4], good[-5], *good[-3:]],
+            pci(rows, irqd=f"FOS_PCI:irq {head}at=none ok"),
+            pci(rows, irqd=f"FOS_PCI:irq {head}reason=msix_unmapped fail"),
+            pci(rows, irqd=f"FOS_PCI:irq {head}reason=probe_no_interrupt fail"),
+            pci(rows, irqd=irq_line("00:02.0")),
+            pci(rows, irqd=irq_line(rest="entry=1 vector=0x40 deliveries=1 ok")),
+            pci(rows, irqd=irq_line(rest="entry=0 vector=0x41 deliveries=1 ok")),
+            pci(rows, irqd=irq_line(rest="entry=0 vector=64 deliveries=1 ok")),
+            pci(rows, irqd=irq_line(rest="entry=0 vector=0x40 deliveries=0 ok")),
+            pci(rows, irqd=irq_line(rest="entry=0 vector=0x40 deliveries=2 ok")),
+            pci(rows, irqd=irq_line(rest="entry=0 vector=0x40 deliveries=01 ok")),
+            pci(rows, irqd=irq_line(rest="entry=0 vector=0x40 ok")),
+            pci(rows, irqd=irq_line(rest="entry=0 vector=0x40 deliveries=1 fail")),
+            pci(rows, irqd=irq_line(rest="entry=0 vector=0x40 deliveries=1 private=CANARY ok")),
+            pci(rows, irqd=irq_line() + " trailing"),
+            pci(rows, irqd=irq_line().replace("FOS_PCI:irq", "FOS_PCI:read")),
+            # Each claim line is followed by its function's capabilities and MSI-X placement.
+            pci(rows, capd=f"FOS_PCI:caps {head}at=none ok"),
+            pci(rows, capd=f"FOS_PCI:caps {head}reason=caps_loop fail"),
+            pci(rows, capd=caps_line("00:04.0", 5)),
+            pci(rows, capd=caps_line("00:03.0", 6)),
+            pci(rows, capd=caps_line("00:03.0", 5, "caps=09,09,09,09,09 msix=none ok")),
+            pci(rows, capd=caps_line("00:03.0", 5, "caps=none msix=none ok")),
+            pci(rows, capd=caps_line("00:03.0", 5, "caps=09,09,09,09,09 msix=5 table=bar1+0x0 pba=bar1+0x800 ok")),
+            pci(rows, capd=caps_line("00:03.0", 5).replace("caps=11,", "caps=11,10,")),
+            pci(rows, capd=caps_line("00:03.0", 5).replace("caps=11,09,", "caps=11,11,")),
+            pci(rows, capd=capped("00:03.0", "table=bar0+0x0 pba=bar1+0x800 ok")),
+            pci(rows, capd=capped("00:03.0", "table=bar1+0x0 pba=bar2+0x800 ok")),
+            pci(rows, capd=capped("00:03.0", "table=bar1+0xfb8 pba=bar1+0x800 ok")),
+            pci(rows, capd=capped("00:03.0", "table=bar1+0x0 pba=bar1+0x1000 ok")),
+            pci(rows, capd=capped("00:03.0", "table=bar1+0x0 pba=bar1+0x48 ok")),
+            pci(rows, capd=capped("00:03.0", "table=bar1+0x4 pba=bar1+0x800 ok")),
+            pci(rows, capd=capped("00:03.0", "table=bar1+0x0 pba=bar1+0x800 fail")),
+            pci(rows, capd=capped("00:03.0", "table=bar1+0x0 pba=bar1+0x800 private=CANARY ok")),
+            pci(rows, capd=capped("00:03.0", "table=bar1+0x0 pba=bar1+0X800 ok")),
+            pci(rows, capd=caps_line("00:03.0", 5).replace("msix=5", "msix=05")),
+            pci(rows, capd=caps_line("00:03.0", 5) + " trailing"),
+            pci(rows, capd=caps_line("00:03.0", 5).replace("FOS_PCI:caps", "FOS_PCI:claim")),
+            pci(rows, nic_capd=caps_line("00:04.0", 5)),
+            pci(rows, nic_capd=f"FOS_PCI:caps {head}at=none ok"),
+            pci(rows, con_capd=caps_line("00:05.0", 6)),
+            pci(rows, con_capd=caps_line("00:04.0", 7)),
             pci(rows, got=f"FOS_PCI:read {head}reason=probe_timeout fail"),
             pci(rows, got=f"FOS_PCI:read {head}reason=pages_poisoned fail"),
             pci(rows, got=f"FOS_PCI:read {head}at=none ok"),
@@ -731,7 +932,7 @@ class Lab06UnitTests(unittest.TestCase):
             pci(rows, put=wrote(rest=written.replace(" ok", " fail"))),
             pci(rows, put=wrote(rest=written + " trailing")),
             pci(rows, put=wrote(rest=written.replace(" ok", " private=CANARY ok"))),
-            [*good[:-2], good[-2].replace("FOS_PCI:write", "FOS_PCI:volume"), good[-1]],
+            [*good[:-3], good[-3].replace("FOS_PCI:write", "FOS_PCI:volume"), *good[-2:]],
             pci(rows, claimed=f"FOS_PCI:claim {head}reason=bars_unmapped fail"),
             pci(rows, claimed=f"FOS_PCI:claim {head}reason=not_quiesced fail"),
             pci(rows, claimed=f"FOS_PCI:claim {head}at=none ok"),
@@ -748,11 +949,11 @@ class Lab06UnitTests(unittest.TestCase):
             pci(rows, claimed=claim(rest=f"{bars} command=0x0003 private=CANARY ok")),
             [*good, good[-1]], [*good[:-1], good[-1].replace("attempt=one", "attempt=old")],
             pci(rows, quiet=f"FOS_PCI:quiesce {head}reason=bus_master_stuck fail"),
-            pci(rows, quiet=f"FOS_PCI:quiesce {head}functions=7 bus_master=0 ok"),
-            pci(rows, quiet=f"FOS_PCI:quiesce {head}functions=8 bus_master=1 ok"),
+            pci(rows, quiet=f"FOS_PCI:quiesce {head}functions=8 bus_master=0 ok"),
+            pci(rows, quiet=f"FOS_PCI:quiesce {head}functions=9 bus_master=1 ok"),
             pci(rows, f"FOS_PCI:inventory {head}reason=window_unmapped fail"),
-            pci(rows, f"FOS_PCI:inventory {head}windows=1 functions=7 ok"),
-            pci(rows, f"FOS_PCI:inventory {head}windows=2 functions=8 ok"),
+            pci(rows, f"FOS_PCI:inventory {head}windows=1 functions=8 ok"),
+            pci(rows, f"FOS_PCI:inventory {head}windows=2 functions=9 ok"),
             pci(rows[:-1]), pci([*rows, ("00:05.0", "8086:10d3 020000")]),
             pci([rows[1], rows[0], *rows[2:]]), pci([*rows[:-1], rows[-2]]),
             pci([*rows[:3], ("00:03.0", "1af4:1001 010802"), *rows[4:]]),
@@ -782,41 +983,82 @@ class Lab06UnitTests(unittest.TestCase):
             pci(rows, arpd=arp_line(rest=resolved.replace(" ok", " fail"))),
             pci(rows, arpd=arp_line(rest=resolved + " trailing")),
             pci(rows, arpd=arp_line(rest=resolved.replace(" ok", " private=CANARY ok"))),
+            pci(rows, cond=f"FOS_PCI:console {head}reason=bars_unmapped fail"),
+            pci(rows, cond=f"FOS_PCI:console {head}at=none ok"),
+            pci(rows, cond=con_line("00:04.0")),
+            pci(rows, cond=con_line().replace("id=1af4:1003", "id=1af4:1000")),
+            pci(rows, cond=con_line().replace("FOS_PCI:console", "FOS_PCI:nic")),
+            pci(rows, cond=con_line(rest=f"{con_bars} command=0x0007 ok")),
+            pci(rows, cond=con_line(rest=f"{con_bars.replace('@0xc000008000', '@none')} command=0x0003 ok")),
+            pci(rows, cond=con_line(rest=f"{con_bars} command=0x0003 private=CANARY ok")),
+            pci(rows, printedd=f"FOS_PCI:printed {head}reason=probe_timeout fail"),
+            pci(rows, printedd=f"FOS_PCI:printed {head}reason=console_bus_master fail"),
+            pci(rows, printedd=f"FOS_PCI:printed {head}at=none ok"),
+            pci(rows, printedd=printed_line("00:04.0")),
+            pci(rows, printedd=printed_line(rest=shown.replace(f"bytes={len(line_bytes)}",
+                                                               f"bytes={len(line_bytes) - 1}"))),
+            pci(rows, printedd=printed_line(rest=shown.replace(f"{x86.fnv1a64(line_bytes):016x}",
+                                                               f"{x86.fnv1a64(line_bytes) ^ 1:016x}"))),
+            pci(rows, printedd=printed_line(rest=shown.replace(" ok", " fail"))),
+            pci(rows, printedd=printed_line(rest=shown + " trailing")),
+            pci(rows, printedd=printed_line(rest=shown.replace(" ok", " private=CANARY ok"))),
+            [*good[:-3], good[-1], *good[-3:-1]],
             [*good[:-1], good[-2]], [*good[:-2], good[-1], good[-2]],
-            [*good[:-6], good[-5], good[-6], *good[-4:]], [*good[:-5], *good[-4:]],
+            [*good[:-7], good[-6], good[-7], *good[-5:]], [*good[:-6], *good[-5:]],
             # A malformed line counted in an otherwise exact list.
-            [*good[:-8], good[0].replace("00:00.0 id", "00:00.0 bad id"),
-             f"FOS_PCI:inventory {head}windows=1 functions=9 ok",
-             f"FOS_PCI:quiesce {head}functions=9 bus_master=0 ok", *good[-6:]],
+            [*good[:-14], good[0].replace("00:00.0 id", "00:00.0 bad id"),
+             f"FOS_PCI:inventory {head}windows=1 functions=10 ok",
+             f"FOS_PCI:quiesce {head}functions=10 bus_master=0 ok", *good[-12:]],
         ):
             self.assertIsNotNone(judge(damaged))
 
         # Arm's virt boots list the host bridge and the disk under its own head.
         # A BAR past Arm's 39-bit identity map is reached in the last gigabyte.
         arm_rows = [("00:00.0", "1b36:0008 060000"), ("00:01.0", "1af4:1001 010000"),
-                    ("00:02.0", "1af4:1000 020000")]
+                    ("00:02.0", "1af4:1000 020000"), ("00:03.0", "1af4:1003 078000")]
         arm_bars = "bar1=0x10000000+0x1000@0x10000000 bar4=0x8000000000+0x4000@0x7fc0000000"
         arm_nic_bars = "bar1=0x10001000+0x1000@0x10001000 bar4=0x8000004000+0x4000@0x7fc0004000"
+        arm_con_bars = "bar1=0x10002000+0x1000@0x10002000 bar4=0x8000008000+0x4000@0x7fc0008000"
+        arm_line = x86.console_line("aarch64", "one")
+        arm_shown = f"bytes={len(arm_line)} fnv1a64={x86.fnv1a64(arm_line):016x} ok"
+        # Arm routes no MSI-X yet: its line says so.
         arm_good = [line.replace("arch=x86_64", "arch=aarch64")
                     for line in pci(arm_rows, claimed=claim("00:01.0", f"{arm_bars} command=0x0003 ok"),
-                                    nicd=nic_line("00:02.0", f"{arm_nic_bars} command=0x0003 ok"))]
-        low_remap = arm_good[-6].replace("0x8000000000+", "0x4000000000+")
-        far_remap = arm_good[-6].replace("@0x7fc0000000", "@0x8000000000")
-        # The network function's BAR4 too is reached only through the remap gigabyte.
-        nic_in_place = arm_good[-5].replace("@0x7fc0004000", "@0x8000004000")
+                                    nicd=nic_line("00:02.0", f"{arm_nic_bars} command=0x0003 ok"),
+                                    cond=con_line("00:03.0", f"{arm_con_bars} command=0x0003 ok"),
+                                    printedd=printed_line("00:03.0", arm_shown),
+                                    irqd=f"FOS_PCI:irq {head}at=none ok")]
+        low_remap = arm_good[-12].replace("0x8000000000+", "0x4000000000+")
+        far_remap = arm_good[-12].replace("@0x7fc0000000", "@0x8000000000")
+        # The network function's and the console's BAR4 too are reached only through the remap
+        # gigabyte.
+        nic_in_place = arm_good[-10].replace("@0x7fc0004000", "@0x8000004000")
+        con_in_place = arm_good[-8].replace("@0x7fc0008000", "@0x8000008000")
+        arm_routed = irq_line("00:01.0").replace("arch=x86_64", "arch=aarch64")
         for lines, inventory, arch, verdict in (
             (arm_good, arm.VIRT_INVENTORY, "aarch64", True),
-            ([*arm_good[:-6], low_remap, *arm_good[-5:]], arm.VIRT_INVENTORY, "aarch64", False),
-            ([*arm_good[:-6], far_remap, *arm_good[-5:]], arm.VIRT_INVENTORY, "aarch64", False),
-            ([*arm_good[:-5], nic_in_place, *arm_good[-4:]], arm.VIRT_INVENTORY, "aarch64", False),
-            ([*arm_good[:-4], arm_good[-4].replace("at=0000:00:01.0", "at=0000:00:03.0"), *arm_good[-3:]],
+            ([*arm_good[:-12], low_remap, *arm_good[-11:]], arm.VIRT_INVENTORY, "aarch64", False),
+            ([*arm_good[:-12], far_remap, *arm_good[-11:]], arm.VIRT_INVENTORY, "aarch64", False),
+            ([*arm_good[:-10], nic_in_place, *arm_good[-9:]], arm.VIRT_INVENTORY, "aarch64", False),
+            ([*arm_good[:-8], con_in_place, *arm_good[-7:]], arm.VIRT_INVENTORY, "aarch64", False),
+            ([*arm_good[:-11], arm_good[-11].replace("at=0000:00:01.0", "at=0000:00:02.0"), *arm_good[-10:]],
              arm.VIRT_INVENTORY, "aarch64", False),
-            ([*arm_good[:-3], arm_good[-3].replace("at=0000:00:01.0", "at=0000:00:03.0"), *arm_good[-2:]],
+            ([*arm_good[:-7], arm_good[-7].replace("msix=7", "msix=6"), *arm_good[-6:]],
              arm.VIRT_INVENTORY, "aarch64", False),
-            ([*arm_good[:-2], arm_good[-2].replace("at=0000:00:01.0", "at=0000:00:03.0"), arm_good[-1]],
+            ([*arm_good[:-6], arm_good[-6].replace("at=0000:00:01.0", "at=0000:00:04.0"), *arm_good[-5:]],
              arm.VIRT_INVENTORY, "aarch64", False),
-            ([*arm_good[:-1], arm_good[-1].replace("at=0000:00:02.0", "at=0000:00:03.0")], arm.VIRT_INVENTORY,
+            ([*arm_good[:-5], arm_routed, *arm_good[-4:]], arm.VIRT_INVENTORY, "aarch64", False),
+            ([*arm_good[:-5], *arm_good[-4:]], arm.VIRT_INVENTORY, "aarch64", False),
+            ([*arm_good[:-4], arm_good[-4].replace("at=0000:00:01.0", "at=0000:00:04.0"), *arm_good[-3:]],
+             arm.VIRT_INVENTORY, "aarch64", False),
+            ([*arm_good[:-3], arm_good[-3].replace("at=0000:00:01.0", "at=0000:00:04.0"), *arm_good[-2:]],
+             arm.VIRT_INVENTORY, "aarch64", False),
+            ([*arm_good[:-2], arm_good[-2].replace("at=0000:00:02.0", "at=0000:00:04.0"), arm_good[-1]],
+             arm.VIRT_INVENTORY, "aarch64", False),
+            ([*arm_good[:-1], arm_good[-1].replace("at=0000:00:03.0", "at=0000:00:02.0")], arm.VIRT_INVENTORY,
              "aarch64", False),
+            ([*arm_good[:-1], printed_line("00:03.0", shown).replace("arch=x86_64", "arch=aarch64")],
+             arm.VIRT_INVENTORY, "aarch64", False),
             ([line.replace("arch=aarch64", "arch=x86_64") for line in arm_good], arm.VIRT_INVENTORY,
              "x86_64", False),
             (pci(arm_rows), arm.VIRT_INVENTORY, "aarch64", False),
@@ -826,9 +1068,21 @@ class Lab06UnitTests(unittest.TestCase):
             (arm_good[:-1], arm.VIRT_INVENTORY, "aarch64", False),
         ):
             result = dict(timed_out=False, returncode=0, marker_lines=[], pci_lines=lines,
-                          judged=dict(verdict="passed", stages_passed=[]), argv=argv)
+                          judged=dict(verdict="passed", stages_passed=[]), argv=argv,
+                          console=b"BdsDxe: starting Boot0001\r\n" + x86.console_line(arch, "one"))
             self.assertEqual(arm.case_divergence(result, arch, "one", "pass", (), inventory, (sector, volume, part))
                              is None, verdict)
+        # aarch64 reports its ACPI through FOS_OQ60 probes only: a FOS_ACPI line there is a defect.
+        stray = dict(timed_out=False, returncode=0, marker_lines=[], pci_lines=arm_good,
+                     acpi_lines=["FOS_ACPI:madt arch=aarch64 attempt=one at=none ok"],
+                     judged=dict(verdict="passed", stages_passed=[]), argv=argv,
+                     console=b"BdsDxe: starting Boot0001\r\n" + x86.console_line("aarch64", "one"))
+        self.assertEqual(arm.case_divergence(stray, "aarch64", "one", "pass", (), arm.VIRT_INVENTORY,
+                                             (sector, volume, part)), "ACPI platform line on aarch64")
+        # Nor does aarch64 place its processors yet: a FOS_TOPO line there is a defect.
+        stray = dict(stray, acpi_lines=[], topology_lines=["FOS_TOPO:numa arch=aarch64 attempt=one nodes=1 ok"])
+        self.assertEqual(arm.case_divergence(stray, "aarch64", "one", "pass", (), arm.VIRT_INVENTORY,
+                                             (sector, volume, part)), "topology line on aarch64")
 
     def test_fixed_stage_grammar_and_first_failure_on_both_targets(self) -> None:
         for arch in ("x86_64", "aarch64"):

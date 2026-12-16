@@ -1256,7 +1256,8 @@ def build_qemu_tcg_icount_argv(
         cpu = cpu_override or "max"
     else:
         raise ValueError(f"unsupported arch `{arch}`")
-    icount_spec = f"shift=auto,rr={rr_mode},rrfile={rr_log_path},rrsnapshot={rrsnapshot}"
+    shift = "1" if arch == "x86_64" else "auto"
+    icount_spec = f"shift={shift},rr={rr_mode},rrfile={rr_log_path},rrsnapshot={rrsnapshot}"
     argv = [
         qemu_bin,
         "-machine", machine,
@@ -1275,7 +1276,7 @@ def build_qemu_tcg_icount_argv(
     ]
     if qmp_sock is not None:
         argv.extend(["-qmp", f"unix:{qmp_sock},server=on,wait=off"])
-    return argv, machine, cpu, f"shift=auto,rr={rr_mode},rrsnapshot={rrsnapshot}"
+    return argv, machine, cpu, f"shift={shift},rr={rr_mode},rrsnapshot={rrsnapshot}"
 
 
 class QmpClient:
@@ -1412,106 +1413,157 @@ def record_qemu_tcg_capture(
     )
     rr_log = capture_dir / "replay.bin"
 
-    # 1. Cold record (`rr=record,rrsnapshot=init`)
-    rec_argv, machine, cpu, icount_manifest = build_qemu_tcg_icount_argv(
+    def _run_with_qmp_savevm(rr_mode: str, sock_name: str) -> tuple[int, str, str, int, str, int]:
+        qmp_sock = capture_dir / sock_name
+        if qmp_sock.exists():
+            qmp_sock.unlink()
+        argv, _, _, _ = build_qemu_tcg_icount_argv(
+            arch, qemu_bin, fw_path, overlay_qcow2, rr_mode, rr_log, rrsnapshot="init", qmp_sock=qmp_sock,
+        )
+        # Start paused (`-S`) so QMP connects before instruction 0 (eliminating any
+        # QMP-connect vs fast-boot shutdown race under host load).
+        argv.append("-S")
+        t_start = time.monotonic()
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        saved_icount = 0
+        saved_stage = checkpoint_stage
+        buf = bytearray()
+        try:
+            qmp = QmpClient(qmp_sock, timeout=15.0)
+            qmp.cmd("cont")
+            sel = selectors.DefaultSelector()
+            assert proc.stdout is not None
+            sel.register(proc.stdout, selectors.EVENT_READ)
+            deadline = time.monotonic() + timeout_sec
+            marker_trigger = f"FOS_BOOT:{checkpoint_stage}".encode("ascii")
+            while time.monotonic() < deadline:
+                if not sel.select(timeout=0.01):
+                    if proc.poll() is not None:
+                        break
+                    continue
+                chunk = _os.read(proc.stdout.fileno(), 256)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                idx = buf.find(marker_trigger)
+                if saved_icount == 0 and idx != -1 and b"\n" in buf[idx:]:
+                    qmp.cmd("stop")
+                    buf.extend(_drain_fd_nonblocking(proc.stdout.fileno()))
+                    pre_save_text = serial_text(bytes(buf))
+                    started_stages: list[str] = []
+                    for ln in pre_save_text.split("\n"):
+                        s = ln.removesuffix("\r").strip(" \t")
+                        if s.startswith(MARKER_PREFIX):
+                            st = s[len(MARKER_PREFIX):].split(" ", 1)[0]
+                            if st in REQUIRED_STAGES:
+                                started_stages.append(st)
+                    if started_stages:
+                        non_terminal = [st for st in started_stages if st != "ready"]
+                        if non_terminal:
+                            saved_stage = non_terminal[-1]
+                    qr = qmp.cmd("query-replay")
+                    ic = qr.get("return", {}).get("icount") if isinstance(qr.get("return"), dict) else None
+                    if isinstance(ic, int) and ic > 0:
+                        saved_icount = ic
+                    qmp.cmd("human-monitor-command", {"command-line": f"savevm {checkpoint_tag}"})
+                    qmp.cmd("cont")
+            sel.close()
+            qmp.close()
+            _, err_b = proc.communicate(timeout=timeout_sec)
+            return proc.returncode or 0, serial_text(bytes(buf)), err_b.decode("utf-8", "replace"), saved_icount, saved_stage, int((time.monotonic() - t_start) * 1000)
+        except Exception as exc:
+            proc.kill()
+            proc.communicate()
+            return -1, serial_text(bytes(buf)), str(exc), 0, saved_stage, int((time.monotonic() - t_start) * 1000)
+        finally:
+            if qmp_sock.exists():
+                qmp_sock.unlink()
+
+    # 1. Cold record (`rr=record,rrsnapshot=init`) and 2. Cold repeat replay (`rr=replay,rrsnapshot=init`).
+    # On x86_64 (`shift=1`), capturing `savevm` during `rr=record` after the full `FOS_BOOT:loader\n`
+    # newline keeps QEMU's `loadvm` clock state 100% deterministic; on aarch64 we capture `savevm`
+    # during cold repeat replay and restore directly via `rrsnapshot=<checkpoint_tag>`.
+    _, machine, cpu, icount_manifest = build_qemu_tcg_icount_argv(
         arch, qemu_bin, fw_path, overlay_qcow2, "record", rr_log, rrsnapshot="init",
     )
-    t0 = time.monotonic()
-    try:
-        rec_proc = subprocess.run(
-            rec_argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout_sec, check=False,
-        )
-    except subprocess.TimeoutExpired as exc:
-        return {
-            "status": "failed",
-            "exit_code": 1,
-            "error_code": "QemuRecordTimeout",
-            "detail": f"record timed out after {timeout_sec}s (stdout_bytes={len(exc.stdout or b'')})",
-        }
-    rec_ms = int((time.monotonic() - t0) * 1000)
-    if rec_proc.returncode != 0 or not rr_log.is_file() or rr_log.stat().st_size == 0:
-        return {
-            "status": "failed",
-            "exit_code": 1,
-            "error_code": "QemuRecordFailed",
-            "detail": rec_proc.stderr.decode("utf-8", "replace").strip()[:240],
-        }
-    serial_cold_text = serial_text(rec_proc.stdout)
-    (capture_dir / "serial_cold.txt").write_text(serial_cold_text, encoding="utf-8")
-
-    # 2. Cold repeat replay + mid-boot QMP `savevm` checkpoint strictly after `FOS_BOOT:loader`!
-    qmp_save = capture_dir / "qmp_save.sock"
-    if qmp_save.exists():
-        qmp_save.unlink()
-    rep_argv, _, _, _ = build_qemu_tcg_icount_argv(
-        arch, qemu_bin, fw_path, overlay_qcow2, "replay", rr_log, rrsnapshot="init", qmp_sock=qmp_save,
-    )
-    t1 = time.monotonic()
-    p_rep = subprocess.Popen(rep_argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     ckpt_icount = 0
     actual_ckpt_stage = checkpoint_stage
-    rep_buf = bytearray()
-    try:
-        qmp = QmpClient(qmp_save, timeout=15.0)
-        sel = selectors.DefaultSelector()
-        assert p_rep.stdout is not None
-        sel.register(p_rep.stdout, selectors.EVENT_READ)
-        deadline = time.monotonic() + timeout_sec
-        marker_trigger = f"FOS_BOOT:{checkpoint_stage}".encode("ascii")
-        while time.monotonic() < deadline:
-            if not sel.select(timeout=0.1):
-                if p_rep.poll() is not None:
-                    break
-                continue
-            chunk = _os.read(p_rep.stdout.fileno(), 4096)
-            if not chunk:
-                break
-            rep_buf.extend(chunk)
-            if ckpt_icount == 0 and marker_trigger in rep_buf:
-                qmp.cmd("stop")
-                # Drain every byte already emitted before the VM froze so we know the exact
-                # last stage started prior to `savevm`.
-                rep_buf.extend(_drain_fd_nonblocking(p_rep.stdout.fileno()))
-                pre_save_text = serial_text(bytes(rep_buf))
-                started_stages: list[str] = []
-                for ln in pre_save_text.split("\n"):
-                    s = ln.removesuffix("\r").strip(" \t")
-                    if s.startswith(MARKER_PREFIX):
-                        st = s[len(MARKER_PREFIX):].split(" ", 1)[0]
-                        if st in REQUIRED_STAGES:
-                            started_stages.append(st)
-                if started_stages:
-                    # Never claim `ready` as a pre-divergence checkpoint stage; cap at the last
-                    # non-terminal stage started before VM freeze.
-                    non_terminal = [st for st in started_stages if st != "ready"]
-                    if non_terminal:
-                        actual_ckpt_stage = non_terminal[-1]
-                qr = qmp.cmd("query-replay")
-                ic = qr.get("return", {}).get("icount") if isinstance(qr.get("return"), dict) else None
-                if isinstance(ic, int) and ic > 0:
-                    ckpt_icount = ic
-                qmp.cmd("human-monitor-command", {"command-line": f"savevm {checkpoint_tag}"})
-                qmp.cmd("cont")
-        sel.close()
-        qmp.close()
-        _, rep_err = p_rep.communicate(timeout=15.0)
-    except Exception as exc:
-        p_rep.kill()
-        p_rep.communicate()
-        return {"status": "failed", "exit_code": 1, "error_code": "QemuColdRepeatFailed", "detail": str(exc)}
-    finally:
-        if qmp_save.exists():
-            qmp_save.unlink()
-    rep_ms = int((time.monotonic() - t1) * 1000)
-    if p_rep.returncode != 0 or ckpt_icount <= 0:
-        return {
-            "status": "failed",
-            "exit_code": 1,
-            "error_code": "CheckpointCaptureFailed",
-            "detail": f"rc={p_rep.returncode} ckpt_icount={ckpt_icount} err={rep_err.decode('utf-8','replace').strip()[:200]}",
-        }
-    serial_repeat_text = serial_text(bytes(rep_buf))
-    (capture_dir / "serial_cold_repeat.txt").write_text(serial_repeat_text, encoding="utf-8")
+    if arch == "x86_64":
+        rec_rc, serial_cold_text, rec_err_txt, ckpt_icount, actual_ckpt_stage, rec_ms = _run_with_qmp_savevm(
+            "record", "qmp_rec.sock"
+        )
+        if rec_rc != 0 or not rr_log.is_file() or rr_log.stat().st_size == 0 or ckpt_icount <= 0:
+            return {
+                "status": "failed",
+                "exit_code": 1,
+                "error_code": "QemuRecordFailed",
+                "detail": f"rc={rec_rc} ckpt_icount={ckpt_icount} err={rec_err_txt.strip()[:240]}",
+            }
+        (capture_dir / "serial_cold.txt").write_text(serial_cold_text, encoding="utf-8")
+
+        rep_argv, _, _, _ = build_qemu_tcg_icount_argv(
+            arch, qemu_bin, fw_path, overlay_qcow2, "replay", rr_log, rrsnapshot="init",
+        )
+        t1 = time.monotonic()
+        try:
+            rep_proc = subprocess.run(
+                rep_argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout_sec, check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            return {
+                "status": "failed",
+                "exit_code": 1,
+                "error_code": "QemuColdRepeatFailed",
+                "detail": f"cold repeat timed out after {timeout_sec}s (stdout_bytes={len(exc.stdout or b'')})",
+            }
+        rep_ms = int((time.monotonic() - t1) * 1000)
+        if rep_proc.returncode != 0:
+            return {
+                "status": "failed",
+                "exit_code": 1,
+                "error_code": "QemuColdRepeatFailed",
+                "detail": rep_proc.stderr.decode("utf-8", "replace").strip()[:240],
+            }
+        serial_repeat_text = serial_text(rep_proc.stdout)
+        (capture_dir / "serial_cold_repeat.txt").write_text(serial_repeat_text, encoding="utf-8")
+    else:
+        rec_argv, _, _, _ = build_qemu_tcg_icount_argv(
+            arch, qemu_bin, fw_path, overlay_qcow2, "record", rr_log, rrsnapshot="init",
+        )
+        t0 = time.monotonic()
+        try:
+            rec_proc = subprocess.run(
+                rec_argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout_sec, check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            return {
+                "status": "failed",
+                "exit_code": 1,
+                "error_code": "QemuRecordTimeout",
+                "detail": f"record timed out after {timeout_sec}s (stdout_bytes={len(exc.stdout or b'')})",
+            }
+        rec_ms = int((time.monotonic() - t0) * 1000)
+        if rec_proc.returncode != 0 or not rr_log.is_file() or rr_log.stat().st_size == 0:
+            return {
+                "status": "failed",
+                "exit_code": 1,
+                "error_code": "QemuRecordFailed",
+                "detail": rec_proc.stderr.decode("utf-8", "replace").strip()[:240],
+            }
+        serial_cold_text = serial_text(rec_proc.stdout)
+        (capture_dir / "serial_cold.txt").write_text(serial_cold_text, encoding="utf-8")
+
+        rep_rc, serial_repeat_text, rep_err_txt, ckpt_icount, actual_ckpt_stage, rep_ms = _run_with_qmp_savevm(
+            "replay", "qmp_save.sock"
+        )
+        if rep_rc != 0 or ckpt_icount <= 0:
+            return {
+                "status": "failed",
+                "exit_code": 1,
+                "error_code": "CheckpointCaptureFailed",
+                "detail": f"rc={rep_rc} ckpt_icount={ckpt_icount} err={rep_err_txt.strip()[:200]}",
+            }
+        (capture_dir / "serial_cold_repeat.txt").write_text(serial_repeat_text, encoding="utf-8")
 
     # 3. Restore directly from the verified mid-boot checkpoint (`checkpoint_tag`)!
     t2 = time.monotonic()
@@ -1537,6 +1589,7 @@ def record_qemu_tcg_capture(
             arch, qemu_bin, fw_path, overlay_qcow2, "replay", rr_log, rrsnapshot="init", qmp_sock=qmp_load,
         )
         p_ck = subprocess.Popen(ckpt_argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        q2: QmpClient | None = None
         try:
             q2 = QmpClient(qmp_load, timeout=15.0)
             q2.cmd("stop")
@@ -1549,14 +1602,15 @@ def record_qemu_tcg_capture(
                 restored_icount = ic2
             assert p_ck.stdout is not None
             _drain_fd_nonblocking(p_ck.stdout.fileno())
-            q2.send_nowait("cont")
-            q2.close()
+            q2.cmd("cont")
             ck_out, ck_err = p_ck.communicate(timeout=timeout_sec)
         except Exception as exc:
             p_ck.kill()
             p_ck.communicate()
             return {"status": "failed", "exit_code": 1, "error_code": "CheckpointRestoreFailed", "detail": str(exc)}
         finally:
+            if q2 is not None:
+                q2.close()
             if qmp_load.exists():
                 qmp_load.unlink()
         if p_ck.returncode != 0 or restored_icount != ckpt_icount:

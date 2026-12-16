@@ -31,14 +31,15 @@ import check_frm01 as frm01  # noqa: E402
 import check_lab06 as lab06  # noqa: E402
 from test_frm02_e2e import (  # noqa: E402
     build_fat16_esp_image, case_divergence, current_git_tree, disk_facts, finish_suite, image_divergence,
-    run_qemu_case, safe_scratch_base, suite_run, probe_inputs, REFUSALS, VIRTIO_NET, VIRTIO_RNG, case_inventory,
+    run_qemu_case, safe_scratch_base, suite_run, probe_inputs, REFUSALS, VIRTIO_CONSOLE, VIRTIO_NET, VIRTIO_RNG,
+    case_inventory,
 )
 
 DEFAULT_EFI = ROOT / "target" / "aarch64-unknown-uefi" / "release" / "fos-boot.efi"
 # QEMU virt as this harness starts it, under ACPI or the device tree: the
-# generic host bridge, the network function and the boot disk. Identity and
-# class only.
-VIRT_INVENTORY = ("1b36:0008 060000", VIRTIO_NET, "1af4:1001 010000")
+# generic host bridge, the network function, the console and the boot disk.
+# Identity and class only.
+VIRT_INVENTORY = ("1b36:0008 060000", VIRTIO_NET, VIRTIO_CONSOLE, "1af4:1001 010000")
 
 
 EXPECTED = (
@@ -252,6 +253,8 @@ def main() -> int:
                 "stages_passed": judged.get("stages_passed"),
                 "marker_lines": markers if div is None else [],
                 "pci_lines": res["pci_lines"] if div is None else [],
+                "console_sha256": (None if res["console"] is None
+                                   else hashlib.sha256(res["console"]).hexdigest()),
                 "elapsed_ms": res["elapsed_ms"],
                 "first_divergence": div,
             }

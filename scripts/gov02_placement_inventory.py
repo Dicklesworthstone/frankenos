@@ -1,0 +1,420 @@
+"""GOV.02 G1 compiled/source placement & reachability inventory driver (fos-i265b, fos-yo1j3).
+
+Discovers actual locked Cargo dependency closures across Native guest targets
+(`x86_64-unknown-uefi`, `aarch64-unknown-uefi`), Hosted services/tools, and
+Simulated/Lab crates, feeds them into `registry-check --placement-targets-tsv`,
+and emits a deterministic before/after reachability inventory JSON report.
+
+Invocation:
+  python3 -IB scripts/gov02_placement_inventory.py \\
+    --bin target/aarch64-apple-darwin/debug/registry-check \\
+    [--inventory-only] [--json OUT.json] [--profile all|native|hosted|lab]
+
+Exit codes:
+  0: passed with zero placement violations (or --inventory-only succeeded)
+  1: one or more placement boundary violations detected
+  2: unavailable (missing binary, cargo metadata error, or unreadable manifest)
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+# Independent profile roots: (manifest_rel, package, embedding, target_triple)
+NATIVE_GUEST_SPECS = (
+    ("crates/frame/fos-boot/Cargo.toml", "fos-boot", "Native", "x86_64-unknown-uefi"),
+    ("crates/frame/fos-boot/Cargo.toml", "fos-boot", "Native", "aarch64-unknown-uefi"),
+)
+
+HOSTED_SERVICE_MANIFESTS = (
+    ("crates/services/hosted-plane/Cargo.toml", "Hosted", "host"),
+    ("crates/services/depotd/Cargo.toml", "Hosted", "host"),
+    ("crates/services/ffsd/Cargo.toml", "Hosted", "host"),
+    ("crates/tools/fos-image/Cargo.toml", "Hosted", "host"),
+    ("crates/tools/fos-sh/Cargo.toml", "Hosted", "host"),
+    ("crates/tools/fos-utils/Cargo.toml", "Hosted", "host"),
+    ("crates/tools/nervec/Cargo.toml", "Hosted", "host"),
+    ("crates/tools/registry-check/Cargo.toml", "Static", "host"),
+)
+
+LAB_MANIFESTS = (
+    ("Cargo.toml", "Simulated", "host"),
+    ("crates/lab/fos-fuzz/Cargo.toml", "Simulated", "host"),
+    ("crates/lab/fos-refine/Cargo.toml", "Simulated", "host"),
+    ("crates/lab/fos-mir-gate/Cargo.toml", "Static", "host"),
+    ("crates/lab/fos-frm11/Cargo.toml", "Simulated", "host"),
+    ("crates/lab/fos-simdev/Cargo.toml", "Simulated", "host"),
+    ("crates/lab/fos-oracle-readiness/Cargo.toml", "Simulated", "host"),
+)
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def git_tree_digest(root: Path) -> str:
+    res = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    return res.stdout.strip() if res.returncode == 0 and res.stdout.strip() else "unbound"
+
+
+def cargo_metadata(manifest: Path, target_triple: str | None = None) -> dict:
+    cmd = [
+        "cargo",
+        "metadata",
+        "--format-version",
+        "1",
+        "--locked",
+        "--offline",
+        "--manifest-path",
+        str(manifest),
+    ]
+    if target_triple and target_triple != "host":
+        cmd.extend(["--filter-platform", target_triple])
+    res = subprocess.run(cmd, cwd=manifest.parent, capture_output=True, text=True, timeout=60)
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"cargo metadata failed for {manifest} ({target_triple or 'host'}): {res.stderr.strip()}"
+        )
+    return json.loads(res.stdout)
+
+
+def extract_closure_rows(
+    root: Path,
+    manifest_rel: str,
+    embedding: str,
+    target_triple: str,
+    root_package: str | None = None,
+    include_non_production: bool = False,
+) -> tuple[list[tuple[str, str, str, str, str, str, str, str, str]], dict]:
+    manifest = (root / manifest_rel).resolve()
+    if not manifest.is_file():
+        return [], {"manifest": manifest_rel, "status": "missing"}
+    data = cargo_metadata(manifest, target_triple if target_triple != "host" else None)
+    packages = {p["id"]: p for p in data["packages"]}
+    nodes = {n["id"]: n for n in data["resolve"]["nodes"]}
+    members = set(data["workspace_members"])
+
+    if root_package is not None:
+        start_ids = [pid for pid in members if packages[pid]["name"] == root_package]
+    else:
+        start_ids = sorted(members)
+
+    # Traverse resolved normal dependencies from start_ids
+    reachable: set[str] = set()
+    stack = list(start_ids)
+    while stack:
+        pid = stack.pop()
+        if pid in reachable or pid not in packages:
+            continue
+        reachable.add(pid)
+        node = nodes.get(pid)
+        if not node:
+            continue
+        for dep in node.get("deps", []):
+            if any(k.get("kind") is None for k in dep.get("dep_kinds", [])):
+                stack.append(dep["pkg"])
+
+    rows: list[tuple[str, str, str, str, str, str, str, str, str]] = []
+    closure_summary: list[dict] = []
+    root_resolved = root.resolve()
+
+    for pid in sorted(reachable, key=lambda x: packages[x]["name"]):
+        pkg = packages[pid]
+        if pkg.get("source") is not None:
+            continue
+        node = nodes[pid]
+        direct_normal_deps = sorted(
+            {
+                packages[d["pkg"]]["name"].replace("-", "_")
+                for d in node.get("deps", [])
+                if d["pkg"] in packages
+                and any(k.get("kind") is None for k in d.get("dep_kinds", []))
+            }
+        )
+        direct_all_deps = sorted(
+            {
+                packages[d["pkg"]]["name"].replace("-", "_")
+                for d in node.get("deps", [])
+                if d["pkg"] in packages
+            }
+        )
+        closure_summary.append(
+            {
+                "package": pkg["name"],
+                "direct_normal_deps": direct_normal_deps,
+            }
+        )
+
+        for tgt in pkg["targets"]:
+            kinds = tgt.get("kind", [])
+            if "lib" in kinds or "rlib" in kinds:
+                tkind = "lib"
+            elif "bin" in kinds:
+                tkind = "bin"
+            elif include_non_production and "test" in kinds:
+                tkind = "test"
+            else:
+                continue
+
+            # For Native guest closures, skip host-only test/harness binaries on transitive library deps
+            # (e.g., fos-nucleus-region's own CLI harness `bin/fos-nucleus-region` is not linked into EFI!).
+            if (
+                root_package is not None
+                and pkg["name"] != root_package
+                and tkind != "lib"
+            ):
+                continue
+
+            src_abs = Path(tgt["src_path"]).resolve()
+            try:
+                src_rel = src_abs.relative_to(root_resolved).as_posix()
+            except ValueError:
+                continue
+
+            deps_for_target = direct_all_deps if tkind == "test" else direct_normal_deps
+            deps_csv = ",".join(deps_for_target) if deps_for_target else "-"
+            rows.append(
+                (
+                    pkg["name"],
+                    tkind,
+                    tgt["name"],
+                    embedding,
+                    target_triple,
+                    "0",
+                    deps_csv,
+                    "crate",
+                    src_rel,
+                )
+            )
+
+    return rows, {
+        "manifest": manifest_rel,
+        "root_package": root_package,
+        "embedding": embedding,
+        "target_triple": target_triple,
+        "packages": closure_summary,
+    }
+
+
+def collect_workspace_placement_rows(
+    root: Path, profile: str
+) -> tuple[list[tuple[str, str, str, str, str, str, str, str, str]], list[dict]]:
+    all_rows: list[tuple[str, str, str, str, str, str, str, str, str]] = []
+    closures: list[dict] = []
+    seen_keys: set[tuple[str, str, str, str, str, str]] = set()
+
+    def add_rows(rows: list[tuple[str, str, str, str, str, str, str, str, str]]) -> None:
+        for r in rows:
+            key = (r[0], r[1], r[2], r[3], r[4], r[8])
+            if key not in seen_keys:
+                seen_keys.add(key)
+                all_rows.append(r)
+
+    if profile in ("all", "native"):
+        for manifest_rel, pkg, emb, triple in NATIVE_GUEST_SPECS:
+            rows, meta = extract_closure_rows(root, manifest_rel, emb, triple, root_package=pkg)
+            add_rows(rows)
+            closures.append(meta)
+
+    if profile in ("all", "hosted"):
+        for manifest_rel, emb, triple in HOSTED_SERVICE_MANIFESTS:
+            rows, meta = extract_closure_rows(root, manifest_rel, emb, triple)
+            add_rows(rows)
+            closures.append(meta)
+
+    if profile in ("all", "lab"):
+        for manifest_rel, emb, triple in LAB_MANIFESTS:
+            rows, meta = extract_closure_rows(
+                root, manifest_rel, emb, triple, include_non_production=False
+            )
+            add_rows(rows)
+            closures.append(meta)
+
+    all_rows.sort()
+    return all_rows, closures
+
+
+def run_inventory(
+    root: Path,
+    binary: Path,
+    profile: str,
+    manifest_path: Path | None,
+    inventory_only: bool,
+) -> tuple[int, dict, str]:
+    if not binary.is_file():
+        return (
+            2,
+            {"status": "unavailable", "error": f"registry-check binary not found: {binary}"},
+            "registry-check status=unavailable reason=MissingBinary",
+        )
+
+    rows, closures = collect_workspace_placement_rows(root, profile)
+    if not rows:
+        return (
+            2,
+            {"status": "unavailable", "error": "no workspace placement targets discovered"},
+            "registry-check status=unavailable reason=EmptyTargets",
+        )
+
+    scratch_base = Path(os.environ.get("BIG_SCRATCH", tempfile.gettempdir()))
+    scratch_base.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="gov02-placement-", dir=scratch_base) as td:
+        tmp = Path(td)
+        tsv_path = tmp / "placement_targets.tsv"
+        json_out = tmp / "placement_report.json"
+        tsv_lines = ["\t".join(r) for r in rows]
+        tsv_path.write_text("\n".join(tsv_lines) + "\n", encoding="utf-8")
+
+        cmd = [
+            str(binary),
+            "--root",
+            str(root),
+            "--placement-targets-tsv",
+            str(tsv_path),
+            "--placement-json",
+            str(json_out),
+        ]
+        if manifest_path is not None:
+            cmd.extend(["--placement-manifest", str(manifest_path)])
+        if inventory_only:
+            cmd.append("--placement-inventory-only")
+
+        proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=120)
+        combined = (proc.stdout + proc.stderr).strip()
+        if not json_out.is_file():
+            return (
+                2 if proc.returncode == 2 else 1,
+                {"status": "unavailable", "diagnostic": combined},
+                combined,
+            )
+        report = json.loads(json_out.read_text(encoding="utf-8"))
+
+        # Compute per-module reachability matrix grouped by (package, embedding, target_triple)
+        by_profile: dict[str, dict] = {}
+        for rec in report.get("inventory", []):
+            pkey = f"{rec['embedding']}:{rec['target_triple']}:{rec['package']}/{rec['target_kind']}"
+            bucket = by_profile.setdefault(
+                pkey,
+                {
+                    "embedding": rec["embedding"],
+                    "target_triple": rec["target_triple"],
+                    "package": rec["package"],
+                    "target_kind": rec["target_kind"],
+                    "authorized_edges": [],
+                    "violating_edges": [],
+                },
+            )
+            entry = {
+                "kind": rec["kind"],
+                "edge": rec["edge"],
+                "owner": rec["owner"],
+                "file": rec["file"],
+                "line": rec["line"],
+                "cfg_gate": rec["cfg_gate"],
+                "violation": rec["violation"],
+            }
+            if rec["violation"] is None:
+                bucket["authorized_edges"].append(entry)
+            else:
+                bucket["violating_edges"].append(entry)
+
+        envelope = {
+            "status": "inventory" if inventory_only else report["status"],
+            "checker_verdict": report["status"],
+            "profile": profile,
+            "source_commit": git_tree_digest(root),
+            "checker_sha256": sha256_file(binary),
+            "inventory_driver_sha256": sha256_file(Path(__file__).resolve()),
+            "targets_scanned": report["targets_scanned"],
+            "files_scanned": report["files_scanned"],
+            "edges_observed": report["edges_observed"],
+            "authorized_mechanism_modules": report["authorized_mechanism_modules"],
+            "misplaced_service_modules": report["misplaced_service_modules"],
+            "misplaced_graft_modules": report["misplaced_graft_modules"],
+            "misplaced_lab_modules": report["misplaced_lab_modules"],
+            "violations_count": report["violations_count"],
+            "first_prohibited_edge": report["findings"][0] if report["findings"] else None,
+            "closures": closures,
+            "reachability_by_target": by_profile,
+            "findings": report["findings"],
+            "repro_cmd": (
+                f"python3 -IB scripts/gov02_placement_inventory.py --bin {binary} "
+                f"--profile {profile}"
+                + (" --inventory-only" if inventory_only else "")
+            ),
+        }
+        return proc.returncode, envelope, combined
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="GOV.02 G1 placement & reachability inventory")
+    parser.add_argument("--root", type=Path, default=ROOT)
+    parser.add_argument("--bin", dest="binary", type=Path, required=True)
+    parser.add_argument(
+        "--profile", choices=("all", "native", "hosted", "lab"), default="all"
+    )
+    parser.add_argument("--manifest", type=Path, default=None)
+    parser.add_argument("--inventory-only", action="store_true")
+    parser.add_argument("--json", dest="json_out", type=Path, default=None)
+    args = parser.parse_args()
+
+    try:
+        rc, envelope, diag = run_inventory(
+            args.root.resolve(),
+            args.binary.resolve(),
+            args.profile,
+            args.manifest.resolve() if args.manifest else None,
+            args.inventory_only,
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(
+            json.dumps({"status": "unavailable", "error": str(exc)}, indent=2),
+            file=sys.stderr,
+        )
+        return 2
+
+    if args.json_out is not None:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(json.dumps(envelope, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    summary = {
+        "status": envelope.get("status"),
+        "checker_verdict": envelope.get("checker_verdict"),
+        "profile": envelope.get("profile"),
+        "source_commit": envelope.get("source_commit"),
+        "checker_sha256": envelope.get("checker_sha256"),
+        "targets_scanned": envelope.get("targets_scanned"),
+        "files_scanned": envelope.get("files_scanned"),
+        "edges_observed": envelope.get("edges_observed"),
+        "authorized_mechanism_modules": envelope.get("authorized_mechanism_modules"),
+        "misplaced_service_modules": envelope.get("misplaced_service_modules"),
+        "misplaced_graft_modules": envelope.get("misplaced_graft_modules"),
+        "misplaced_lab_modules": envelope.get("misplaced_lab_modules"),
+        "violations_count": envelope.get("violations_count"),
+        "first_prohibited_edge": envelope.get("first_prohibited_edge"),
+        "diagnostic": diag,
+    }
+    print(json.dumps(summary, indent=2, sort_keys=True))
+    return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

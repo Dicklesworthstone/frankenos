@@ -608,8 +608,8 @@ mod gov02_tests {
         .expect("live workspace + freestanding registries must pass");
         assert_eq!(report.invariants, 8);
         assert_eq!(report.allowlist, 16);
-        assert_eq!(report.ledger_sites, 97);
-        assert_eq!(report.unsafe_sites, 97);
+        assert_eq!(report.ledger_sites, 104);
+        assert_eq!(report.unsafe_sites, 104);
         assert_eq!(report.models, 2);
         assert_eq!(report.abi_paths, 4);
 
@@ -1657,5 +1657,462 @@ review_evidence = \"synthetic-reviewed-g2-proof-rustc-pin\"",
         let err = check_genmc_record_text(&deps, &padded_pin_json, false).unwrap_err();
         assert_eq!(err.key, "genmc-record");
         assert_eq!(err.reason, RegistryReason::ParseError);
+    }
+
+    #[test]
+    fn gov02_g1_placement_permits_mechanism_edges_confined_graft_and_lab_helpers() {
+        use crate::placement::{
+            PlacementBoundaryManifest, SourceFileUnit, TargetPlacementUnit,
+            check_workspace_placement,
+        };
+        use std::collections::BTreeSet;
+
+        let manifest = PlacementBoundaryManifest::canonical_g1();
+        let deps = |items: &[&str]| -> BTreeSet<String> {
+            items.iter().map(|s| (*s).to_owned()).collect()
+        };
+
+        let units = vec![
+            // Positive control 1: Nucleus mechanism crate with authorized modules & #[cfg(test)] helper
+            TargetPlacementUnit {
+                package: "fos-nucleus-region".to_owned(),
+                target_kind: "lib".to_owned(),
+                target_name: "fos_nucleus_region".to_owned(),
+                embedding: "Native".to_owned(),
+                target_triple: "x86_64-unknown-uefi".to_owned(),
+                expanded: false,
+                declared_deps: deps(&[
+                    "fos_frame_sync",
+                    "fos_nucleus_collections",
+                    "fos_nucleus_object",
+                ]),
+                files: vec![SourceFileUnit {
+                    rel_path: "crates/nucleus/fos-nucleus-region/src/lib.rs".to_owned(),
+                    module_path: "crate".to_owned(),
+                    source: r#"
+                        #![no_std]
+                        pub mod bootfs;
+                        pub mod channel;
+                        pub mod containment;
+                        pub mod gateway;
+                        pub mod vfs;
+                        use fos_frame_sync::AllocBudget;
+                        use fos_nucleus_object::ObjectManager;
+                        #[cfg(test)]
+                        mod tests {
+                            use std::vec::Vec;
+                            pub fn helper() -> Vec<u8> { Vec::new() }
+                        }
+                    "#
+                    .to_owned(),
+                }],
+            },
+            // Positive control 2: Boot EFI linking only authorized Nucleus mechanism endpoints
+            TargetPlacementUnit {
+                package: "fos-boot".to_owned(),
+                target_kind: "bin".to_owned(),
+                target_name: "fos-boot".to_owned(),
+                embedding: "Native".to_owned(),
+                target_triple: "aarch64-unknown-uefi".to_owned(),
+                expanded: false,
+                declared_deps: deps(&["fos_frame_api", "fos_nucleus_region"]),
+                files: vec![SourceFileUnit {
+                    rel_path: "crates/frame/fos-boot/src/nucleus.rs".to_owned(),
+                    module_path: "crate::nucleus".to_owned(),
+                    source: r#"
+                        use fos_frame_api::trap::UserEntry;
+                        use fos_nucleus_region::bootfs::BootfsArchive;
+                        use fos_nucleus_region::gateway::GatewayDispatcher;
+                    "#
+                    .to_owned(),
+                }],
+            },
+            // Positive control 3: Confined Graft using ONLY core + fos-nucleus-cap-api (instance arena)
+            TargetPlacementUnit {
+                package: "fos-graft-core".to_owned(),
+                target_kind: "lib".to_owned(),
+                target_name: "fos_graft_core".to_owned(),
+                embedding: "Native".to_owned(),
+                target_triple: "x86_64-unknown-uefi".to_owned(),
+                expanded: false,
+                declared_deps: deps(&["fos_nucleus_cap_api"]),
+                files: vec![SourceFileUnit {
+                    rel_path: "crates/graft/fos-graft-core/src/lib.rs".to_owned(),
+                    module_path: "crate".to_owned(),
+                    source: r#"
+                        #![no_std]
+                        use core::result::Result;
+                        use fos_nucleus_cap_api::{CapHandle, ZoneArena};
+                        pub fn dispatch(h: CapHandle, _a: &mut ZoneArena) -> Result<u64, u32> {
+                            Ok(h.raw())
+                        }
+                    "#
+                    .to_owned(),
+                }],
+            },
+            // Positive control 4: Service re-exporting only a declared service-layer dependency
+            TargetPlacementUnit {
+                package: "wardend".to_owned(),
+                target_kind: "lib".to_owned(),
+                target_name: "wardend".to_owned(),
+                embedding: "Hosted".to_owned(),
+                target_triple: "host".to_owned(),
+                expanded: false,
+                declared_deps: deps(&["fos_sdk", "fos_net_proto"]),
+                files: vec![SourceFileUnit {
+                    rel_path: "crates/services/wardend/src/lib.rs".to_owned(),
+                    module_path: "crate".to_owned(),
+                    source: r#"
+                        pub use fos_sdk::Cx;
+                        use fos_net_proto::EthHeader;
+                    "#
+                    .to_owned(),
+                }],
+            },
+            // Positive control 5: Lab-only helper composing kernel mechanism + service + fos-reference
+            TargetPlacementUnit {
+                package: "fos-lab".to_owned(),
+                target_kind: "lib".to_owned(),
+                target_name: "fos_lab".to_owned(),
+                embedding: "Simulated".to_owned(),
+                target_triple: "host".to_owned(),
+                expanded: false,
+                declared_deps: deps(&["fos_nucleus_region", "wardend", "fos_reference"]),
+                files: vec![SourceFileUnit {
+                    rel_path: "crates/lab/fos-lab/src/model_adapter.rs".to_owned(),
+                    module_path: "crate::model_adapter".to_owned(),
+                    source: r#"
+                        use fos_nucleus_region::gateway::GatewayDispatcher;
+                        use wardend::Cx;
+                        use fos_reference::Model;
+                    "#
+                    .to_owned(),
+                }],
+            },
+        ];
+
+        let report = check_workspace_placement(&manifest, &units);
+        assert!(
+            report.passed(),
+            "clean positive controls failed: {:?}",
+            report.findings
+        );
+        assert_eq!(report.targets_scanned, 5);
+        assert_eq!(report.authorized_mechanism_modules, 5);
+        assert_eq!(report.misplaced_service_modules, 0);
+        assert_eq!(report.misplaced_graft_modules, 0);
+        assert_eq!(report.misplaced_lab_modules, 0);
+        assert!(report.to_json().contains("\"status\": \"passed\""));
+
+        // Manifest TOML parser accepts valid independent policy and rejects duplicates/empty.
+        let custom_toml = r#"
+[[kernel_package]]
+package = "fos-nucleus-region"
+authorized_modules = ["channel", "gateway"]
+
+[[service_module]]
+module = "warden"
+owner = "wardend"
+
+[graft]
+authorized_crates = ["core", "fos-nucleus-cap-api"]
+"#;
+        let parsed = PlacementBoundaryManifest::parse_toml(custom_toml).unwrap();
+        assert!(
+            parsed
+                .authorized_graft_crates
+                .contains("fos_nucleus_cap_api")
+        );
+        assert!(PlacementBoundaryManifest::parse_toml("").is_err());
+    }
+
+    #[test]
+    fn gov02_g1_placement_catches_same_crate_policy_graft_and_target_only_bypasses() {
+        use crate::placement::{
+            PlacementBoundaryManifest, PlacementReason, SourceFileUnit, TargetPlacementUnit,
+            check_workspace_placement,
+        };
+        use std::collections::BTreeSet;
+
+        let manifest = PlacementBoundaryManifest::canonical_g1();
+        let deps = |items: &[&str]| -> BTreeSet<String> {
+            items.iter().map(|s| (*s).to_owned()).collect()
+        };
+
+        // 1. Same-crate policy module (`warden`), unreviewed custom policy (`billing_policy`),
+        //    Graft (`graft_tier0`), and lab harness (`model_adapter`) inside fos-nucleus-region
+        //    even though Cargo metadata shows ZERO forbidden cross-crate edges.
+        let kernel_unit = TargetPlacementUnit {
+            package: "fos-nucleus-region".to_owned(),
+            target_kind: "lib".to_owned(),
+            target_name: "fos_nucleus_region".to_owned(),
+            embedding: "Native".to_owned(),
+            target_triple: "x86_64-unknown-uefi".to_owned(),
+            expanded: false,
+            declared_deps: deps(&["fos_frame_sync", "fos_nucleus_object"]),
+            files: vec![SourceFileUnit {
+                rel_path: "crates/nucleus/fos-nucleus-region/src/lib.rs".to_owned(),
+                module_path: "crate".to_owned(),
+                source: r#"
+                    pub mod channel;
+                    pub mod warden;
+                    pub mod billing_policy;
+                    pub mod graft_tier0;
+                    pub mod model_adapter;
+                    #[cfg(target_arch = "x86_64")]
+                    mod x86_policy_helper {
+                        pub fn sneak() {}
+                    }
+                    #[cfg(any(target_arch = "aarch64", test))]
+                    mod sneaky_arm64_or_test {
+                        pub fn sneak2() {}
+                    }
+                "#
+                .to_owned(),
+            }],
+        };
+        let rep = check_workspace_placement(&manifest, &[kernel_unit]);
+        assert!(!rep.passed());
+        let reasons: Vec<(PlacementReason, &str)> = rep
+            .findings
+            .iter()
+            .map(|f| (f.reason, f.edge.as_str()))
+            .collect();
+        assert!(reasons.contains(&(
+            PlacementReason::SameCratePolicyBypass,
+            "fos-nucleus-region::warden"
+        )));
+        assert!(reasons.contains(&(
+            PlacementReason::UnauthorizedKernelModule,
+            "fos-nucleus-region::billing_policy"
+        )));
+        assert!(reasons.contains(&(
+            PlacementReason::GraftInKernelCrate,
+            "fos-nucleus-region::graft_tier0"
+        )));
+        assert!(reasons.contains(&(
+            PlacementReason::LabHelperInProduction,
+            "fos-nucleus-region::model_adapter"
+        )));
+        assert!(reasons.contains(&(
+            PlacementReason::TargetOnlyHelperBypass,
+            "fos-nucleus-region::x86_policy_helper"
+        )));
+        assert!(reasons.contains(&(
+            PlacementReason::TargetOnlyHelperBypass,
+            "fos-nucleus-region::sneaky_arm64_or_test"
+        )));
+        assert_eq!(rep.authorized_mechanism_modules, 1);
+        assert_eq!(rep.misplaced_service_modules, 1);
+        assert_eq!(rep.misplaced_graft_modules, 1);
+        assert_eq!(rep.misplaced_lab_modules, 1);
+
+        // 2. Kernel boot crate importing a misplaced policy module from sibling kernel crate.
+        let boot_unit = TargetPlacementUnit {
+            package: "fos-boot".to_owned(),
+            target_kind: "bin".to_owned(),
+            target_name: "fos-boot".to_owned(),
+            embedding: "Native".to_owned(),
+            target_triple: "x86_64-unknown-uefi".to_owned(),
+            expanded: false,
+            declared_deps: deps(&["fos_nucleus_region"]),
+            files: vec![SourceFileUnit {
+                rel_path: "crates/frame/fos-boot/src/nucleus.rs".to_owned(),
+                module_path: "crate::nucleus".to_owned(),
+                source: "use fos_nucleus_region::warden::Decision;\n".to_owned(),
+            }],
+        };
+        let boot_rep = check_workspace_placement(&manifest, &[boot_unit]);
+        assert_eq!(
+            boot_rep.first_finding().unwrap().reason,
+            PlacementReason::SameCratePolicyBypass
+        );
+        assert_eq!(boot_rep.first_finding().unwrap().owner, "wardend");
+
+        // 3. Graft renamed import of private kernel state + extern crate alias + inline path + ambient alloc.
+        let graft_unit = TargetPlacementUnit {
+            package: "fos-graft-core".to_owned(),
+            target_kind: "lib".to_owned(),
+            target_name: "fos_graft_core".to_owned(),
+            embedding: "Native".to_owned(),
+            target_triple: "x86_64-unknown-uefi".to_owned(),
+            expanded: false,
+            declared_deps: deps(&["fos_nucleus_cap_api"]),
+            files: vec![SourceFileUnit {
+                rel_path: "crates/graft/fos-graft-core/src/lib.rs".to_owned(),
+                module_path: "crate".to_owned(),
+                source: r#"
+                    extern crate alloc;
+                    extern crate fos_frame_mm as phys_alias;
+                    use fos_nucleus_region::RegionRuntime as CapFacade;
+                    pub fn bad() {
+                        let _ = ::fos_nucleus_object::ObjectManager::new();
+                        let _ = alloc::vec::Vec::<u8>::new();
+                        let _ = phys_alias::alloc_frame();
+                    }
+                "#
+                .to_owned(),
+            }],
+        };
+        let graft_rep = check_workspace_placement(&manifest, &[graft_unit]);
+        assert!(!graft_rep.passed());
+        assert!(
+            graft_rep
+                .findings
+                .iter()
+                .any(|f| f.reason == PlacementReason::GraftAmbientAllocation)
+        );
+        assert!(graft_rep.findings.iter().any(|f| {
+            f.reason == PlacementReason::GraftPrivateKernelImport
+                && f.edge.contains("fos_nucleus_region::RegionRuntime")
+        }));
+        assert!(graft_rep.findings.iter().any(|f| {
+            f.reason == PlacementReason::GraftPrivateKernelImport && f.edge.contains("fos_frame_mm")
+        }));
+        assert!(graft_rep.findings.iter().any(|f| {
+            f.reason == PlacementReason::GraftPrivateKernelImport
+                && f.edge.contains("fos_nucleus_object::ObjectManager")
+        }));
+    }
+
+    #[test]
+    fn gov02_g1_placement_catches_transitive_macro_and_service_undeclared_reexports() {
+        use crate::placement::{
+            PlacementBoundaryManifest, PlacementReason, SourceFileUnit, TargetPlacementUnit,
+            check_workspace_placement,
+        };
+        use std::collections::BTreeSet;
+
+        let manifest = PlacementBoundaryManifest::canonical_g1();
+        let deps = |items: &[&str]| -> BTreeSet<String> {
+            items.iter().map(|s| (*s).to_owned()).collect()
+        };
+
+        // 1. Transitive intra-crate and cross-crate re-export smuggling into Graft & Service.
+        let helper_svc = TargetPlacementUnit {
+            package: "fos-svc-helper".to_owned(),
+            target_kind: "lib".to_owned(),
+            target_name: "fos_svc_helper".to_owned(),
+            embedding: "Hosted".to_owned(),
+            target_triple: "host".to_owned(),
+            expanded: false,
+            declared_deps: deps(&["fos_sdk"]),
+            files: vec![SourceFileUnit {
+                rel_path: "crates/services/fos-svc-helper/src/lib.rs".to_owned(),
+                module_path: "crate".to_owned(),
+                source: "pub use fos_nucleus_object::ObjectManager as LeakedObj;\n".to_owned(),
+            }],
+        };
+        let consumer_svc = TargetPlacementUnit {
+            package: "wardend".to_owned(),
+            target_kind: "lib".to_owned(),
+            target_name: "wardend".to_owned(),
+            embedding: "Hosted".to_owned(),
+            target_triple: "host".to_owned(),
+            expanded: false,
+            declared_deps: deps(&["fos_sdk", "fos_svc_helper"]),
+            files: vec![SourceFileUnit {
+                rel_path: "crates/services/wardend/src/lib.rs".to_owned(),
+                module_path: "crate".to_owned(),
+                source: r#"
+                    pub use fos_svc_helper::LeakedObj;
+                    pub use undeclared_secret_crate::Api;
+                    macro_rules! reexp { ($c:ident) => { pub use $c::Token; }; }
+                    reexp!(stealth_undeclared);
+                "#
+                .to_owned(),
+            }],
+        };
+        let graft_transitive = TargetPlacementUnit {
+            package: "fos-graft-net".to_owned(),
+            target_kind: "lib".to_owned(),
+            target_name: "fos_graft_net".to_owned(),
+            embedding: "Native".to_owned(),
+            target_triple: "x86_64-unknown-uefi".to_owned(),
+            expanded: false,
+            declared_deps: deps(&["fos_nucleus_cap_api"]),
+            files: vec![
+                SourceFileUnit {
+                    rel_path: "crates/graft/fos-graft-net/src/bridge.rs".to_owned(),
+                    module_path: "crate::bridge".to_owned(),
+                    source: "pub use fos_nucleus_region::RegionRuntime as HiddenRt;\n".to_owned(),
+                },
+                SourceFileUnit {
+                    rel_path: "crates/graft/fos-graft-net/src/lib.rs".to_owned(),
+                    module_path: "crate".to_owned(),
+                    source: r#"
+                        mod bridge;
+                        use bridge::HiddenRt as Sneaky;
+                        macro_rules! hide { ($c:ident, $t:ident) => { use $c::$t; }; }
+                        hide!(fos_nucleus_object, ObjectManager);
+                        include!("hidden_escape.rs");
+                    "#
+                    .to_owned(),
+                },
+            ],
+        };
+
+        let rep =
+            check_workspace_placement(&manifest, &[helper_svc, consumer_svc, graft_transitive]);
+        assert!(!rep.passed());
+        // Helper service direct forbidden re-export
+        assert!(rep.findings.iter().any(|f| {
+            f.package == "fos-svc-helper" && f.reason == PlacementReason::ForbiddenServiceReexport
+        }));
+        // Consumer service caught BOTH transitive leaked kernel re-export AND undeclared dependency AND macro re-export!
+        assert!(rep.findings.iter().any(|f| {
+            f.package == "wardend"
+                && f.reason == PlacementReason::ForbiddenServiceReexport
+                && f.edge.contains("fos_nucleus_object::ObjectManager")
+        }));
+        assert!(rep.findings.iter().any(|f| {
+            f.package == "wardend"
+                && f.reason == PlacementReason::ServiceUndeclaredDependency
+                && f.edge.contains("undeclared_secret_crate")
+        }));
+        assert!(rep.findings.iter().any(|f| {
+            f.package == "wardend"
+                && f.reason == PlacementReason::MacroBypassImport
+                && f.edge.contains("stealth_undeclared")
+        }));
+        // Graft caught transitive intra-crate import + macro_rules smuggling + include! bypass
+        assert!(rep.findings.iter().any(|f| {
+            f.package == "fos-graft-net"
+                && f.file.ends_with("lib.rs")
+                && f.reason == PlacementReason::GraftPrivateKernelImport
+                && f.edge.contains("via bridge::HiddenRt")
+        }));
+        assert!(rep.findings.iter().any(|f| {
+            f.package == "fos-graft-net"
+                && f.reason == PlacementReason::MacroBypassImport
+                && f.edge.contains("hide!(fos_nucleus_object)")
+        }));
+        assert!(rep.findings.iter().any(|f| {
+            f.package == "fos-graft-net"
+                && f.reason == PlacementReason::MacroBypassImport
+                && f.edge.contains("include!(hidden_escape.rs)")
+        }));
+
+        // 2. Post-expansion (`expanded = true`, as emitted by `rustc -Zunpretty=expanded`) catches
+        //    macro-generated renamed import cleanly as a concrete GraftPrivateKernelImport.
+        let expanded_graft = TargetPlacementUnit {
+            package: "fos-graft-exec".to_owned(),
+            target_kind: "lib".to_owned(),
+            target_name: "fos_graft_exec".to_owned(),
+            embedding: "Native".to_owned(),
+            target_triple: "aarch64-unknown-uefi".to_owned(),
+            expanded: true,
+            declared_deps: deps(&["fos_nucleus_cap_api"]),
+            files: vec![SourceFileUnit {
+                rel_path: "expanded/fos-graft-exec.rs".to_owned(),
+                module_path: "crate".to_owned(),
+                source: "pub use ::fos_nucleus_object::ObjectManager as GeneratedCap;\n".to_owned(),
+            }],
+        };
+        let exp_rep = check_workspace_placement(&manifest, &[expanded_graft]);
+        assert_eq!(
+            exp_rep.first_finding().unwrap().reason,
+            PlacementReason::GraftPrivateKernelImport
+        );
     }
 }

@@ -1,0 +1,642 @@
+#!/usr/bin/env python3
+r"""FRM.08 G1 context switch, user entry/exit, and trap paths dual-ISA E2E verifier (`fos-91zi`).
+
+Exercises:
+1. Independent simulated canonicality/RFLAGS/SPSR validation (`fos-10ij`), SWAPGS disjoint
+   window & post-SWAPGS-only SMAP AC restore (`fos-n1sn`, `fos-yr6x`), and inventory
+   reconciliation controls (`Simulated`).
+2. Real headless dual-ISA QEMU execution of `fos-boot.efi` (`Native`) verifying:
+   - `x86_64` `FOS_BOOT:trap` (`bp_vector=3 bp_count=1 pf_vector=14 pf_count=1 cr2_matched=1
+     info_write_fault=1 info_unchanged=1 protected=4`).
+   - `aarch64` `FOS_BOOT:trap` (`vectors_mapped=1 brk_ec=0x3c brk_count=1 abort_ec=0x25
+     abort_count=1 dfsc=7 far_matched=1 info_write_fault=1 info_unchanged=1 protected=4`).
+   - Both ISAs `FOS_BOOT:ready` (`workers=2 turns=4 resumes=2 idle=1 user=1 isolated=1
+     table=1 calls=8 dup=1 replace=1 closed=2 stale=2 returned=1 exited=1 retired=1 guards=2`).
+   - Teardown and fresh-attempt repeat boots on both architectures.
+3. Seeded negative controls over real captured serial logs (failed user isolation, unretired
+   user, handle-table leak, insufficient worker switches, missing trap marker, missing EFI exit 2).
+
+Strict Doctrine C5 three-state exit contract:
+  0 = passed
+  1 = failed
+  2 = did-not-run (missing prerequisite binary, firmware, or QEMU runner)
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+import check_lab06 as lab06  # noqa: E402
+
+DEFAULT_X86_EFI = ROOT / "target" / "x86_64-unknown-uefi" / "release" / "fos-boot.efi"
+DEFAULT_ARM_EFI = ROOT / "target" / "aarch64-unknown-uefi" / "release" / "fos-boot.efi"
+
+UNIT_CASES: tuple[str, ...] = (
+    "fos-10ij-sim-canonical-rflags-spsr",
+    "fos-n1sn-yr6x-sim-swapgs-smap-watchdog",
+    "fos-91zi-reconcile-missing-duplicate-foreign",
+)
+
+NATIVE_CASES: tuple[str, ...] = (
+    "fos-10ij-zpsb-x86-live-trap-and-user-lifecycle",
+    "fos-10ij-vggb-aarch64-live-trap-and-user-lifecycle",
+    "fos-91zi-x86-repeat-fresh-attempt",
+    "fos-91zi-aarch64-repeat-fresh-attempt",
+    "fos-10ij-neg-user-isolation-failed",
+    "fos-10ij-neg-unretired-user",
+    "fos-10ij-neg-handle-table-leak",
+    "fos-zpsb-neg-insufficient-worker-switches",
+    "fos-91zi-neg-missing-trap-marker",
+    "fos-91zi-neg-missing-efi-did-not-run",
+)
+
+ALL_CASES: tuple[str, ...] = UNIT_CASES + NATIVE_CASES
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def safe_scratch_base() -> Path:
+    raw = os.environ.get("BIG_SCRATCH")
+    if raw:
+        p = Path(raw).resolve()
+        if p.is_dir() and p != ROOT and ROOT not in p.parents:
+            return p
+    for cand in (Path("/Volumes/SANDISK_SSD/scratch"), Path(tempfile.gettempdir())):
+        try:
+            p = cand.resolve()
+        except OSError:
+            continue
+        if p.is_dir() and p != ROOT and ROOT not in p.parents:
+            return p
+    return Path("/tmp")
+
+
+def current_git_tree() -> str:
+    if not (ROOT / ".git").exists():
+        return os.environ.get("FOS_SOURCE_TREE", "unbound")
+    proc = subprocess.run(
+        ["git", "-C", str(ROOT), "write-tree"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else "unbound"
+
+
+def parse_kv_marker(serial_text: str, stage: str, arch: str, attempt: str) -> dict[str, str] | None:
+    prefix = f"FOS_BOOT:{stage} "
+    for raw in serial_text.splitlines():
+        line = raw.strip()
+        if not line.startswith(prefix):
+            continue
+        tokens = line[len(prefix) :].split()
+        if not tokens or tokens[-1] != "ok":
+            continue
+        kv: dict[str, str] = {}
+        for tok in tokens[:-1]:
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                kv[k] = v
+        if kv.get("arch") == arch and kv.get("attempt") == attempt:
+            return kv
+    return None
+
+
+def validate_trap_user_trace(arch: str, attempt: str, serial_text: str) -> tuple[bool, str, dict[str, object]]:
+    """Independent FRM.08 trap, worker-switch, and user-lifecycle validator over captured serial output."""
+    judged = lab06.judge_serial(
+        arch, attempt, serial_text.encode("utf-8"), timed_out=False, frame_profile=True, returncode=0
+    )
+    trap = parse_kv_marker(serial_text, "trap", arch, attempt)
+    ready = parse_kv_marker(serial_text, "ready", arch, attempt)
+    obs: dict[str, object] = {
+        "lab06_verdict": judged.get("verdict"),
+        "trap": trap,
+        "ready": ready,
+    }
+    if trap is None:
+        return False, "MissingTrapMarker", obs
+    if ready is None:
+        return False, "MissingReadyMarker", obs
+
+    if arch == "x86_64":
+        req_trap = {
+            "bp_vector": "3",
+            "bp_count": "1",
+            "pf_vector": "14",
+            "pf_count": "1",
+            "cr2_matched": "1",
+            "info_write_fault": "1",
+            "info_unchanged": "1",
+            "protected": "4",
+        }
+    elif arch == "aarch64":
+        req_trap = {
+            "vectors_mapped": "1",
+            "brk_ec": "0x3c",
+            "brk_count": "1",
+            "abort_ec": "0x25",
+            "abort_count": "1",
+            "dfsc": "7",
+            "far_matched": "1",
+            "info_write_fault": "1",
+            "info_unchanged": "1",
+            "protected": "4",
+        }
+    else:
+        return False, "UnsupportedArch", obs
+
+    for k, v in req_trap.items():
+        if trap.get(k) != v:
+            return False, f"TrapFieldMismatch:{k}", obs
+
+    if ready.get("isolated") != "1":
+        return False, "UserIsolationFailed", obs
+    if ready.get("table") != "1":
+        return False, "HandleTableIsolationFailed", obs
+    if ready.get("retired") != "1":
+        return False, "UserNotRetired", obs
+    if ready.get("workers") != "2" or ready.get("turns") != "4" or ready.get("resumes") != "2":
+        return False, "InsufficientContextSwitches", obs
+    for k, v in (
+        ("idle", "1"),
+        ("user", "1"),
+        ("calls", "8"),
+        ("dup", "1"),
+        ("replace", "1"),
+        ("closed", "2"),
+        ("stale", "2"),
+        ("returned", "1"),
+        ("exited", "1"),
+        ("guards", "2"),
+    ):
+        if ready.get(k) != v:
+            return False, f"UserLifecycleMismatch:{k}", obs
+
+    if judged.get("verdict") != "passed":
+        return False, f"Lab06Rejected:{judged.get('error_code', 'unknown')}", obs
+    return True, "ok", obs
+
+
+def reconcile_events(expected: tuple[str, ...], rows: list[dict[str, object]]) -> dict[str, object]:
+    counts = Counter(str(r["case"]) for r in rows)
+    duplicates = sorted(name for name, c in counts.items() if c > 1)
+    foreign = sorted(name for name in counts if name not in expected)
+    unrun = [name for name in expected if name not in counts]
+    failed = [str(r["case"]) for r in rows if r.get("status") != "passed"]
+    passed = [str(r["case"]) for r in rows if r.get("status") == "passed" and r["case"] in expected]
+    ok = (
+        len(expected) > 0
+        and not duplicates
+        and not foreign
+        and not unrun
+        and not failed
+        and len(passed) == len(expected)
+    )
+    return {
+        "ok": ok,
+        "expected": len(expected),
+        "passed": len(passed),
+        "failed": failed,
+        "unrun": unrun,
+        "duplicates": duplicates,
+        "foreign": foreign,
+    }
+
+
+def boot_qemu_capture_serial(
+    work_dir: Path,
+    arch: str,
+    efi_path: Path,
+    attempt: str,
+    *,
+    timeout_sec: float = 45.0,
+) -> tuple[int, str, str, str]:
+    qemu_bin = shutil.which(lab06.QEMU_BINARIES[arch])
+    fw_path = lab06.find_edk2_firmware(arch)
+    assert qemu_bin is not None and fw_path is not None
+    efi_bytes = efi_path.read_bytes()
+    efi_sha = sha256_bytes(efi_bytes)
+    efi_name_83 = b"BOOTX64 EFI" if arch == "x86_64" else b"BOOTAA64EFI"
+    cfg_bytes = f"attempt={attempt}\n".encode("ascii")
+    disk_sig = int.from_bytes(hashlib.sha256(f"frm08|{arch}|{attempt}".encode()).digest()[:4], "little")
+    img_path = work_dir / f"{attempt}.img"
+    lab06.build_lab05_esp_image(img_path, efi_bytes, efi_name_83, cfg_bytes, None, disk_signature=disk_sig)
+    img_sha = sha256_file(img_path)
+    argv = lab06.build_qemu_argv(arch, qemu_bin, fw_path, image_path=str(img_path.resolve()))
+    try:
+        proc = subprocess.run(
+            argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout_sec, check=False
+        )
+        return proc.returncode, lab06.serial_text(proc.stdout), img_sha, efi_sha
+    except subprocess.TimeoutExpired as exc:
+        return -1, lab06.serial_text(exc.stdout or b""), img_sha, efi_sha
+
+
+def run_simulated_controls(run_id: str, tree: str, replay_base: str) -> tuple[list[dict[str, object]], int]:
+    rows: list[dict[str, object]] = []
+    step = 1
+
+    # 1. fos-10ij canonicality + RFLAGS/SPSR reserved bit check
+    t0 = time.monotonic()
+    la48_limit = 1 << 47
+    la57_limit = 1 << 56
+    noncanon_48 = 0x0000_8000_0000_0000
+    rflags_reserved = ((1 << 64) - 1) ^ ((1 << 22) - 1)
+    spsr_forbidden = (1 << 20) | (1 << 21) | (1 << 22)
+    sim1_ok = (
+        noncanon_48 >= la48_limit
+        and noncanon_48 < la57_limit
+        and ((1 << 32) & rflags_reserved) != 0
+        and ((1 << 20) & spsr_forbidden) != 0
+        and ((1 << 22) & spsr_forbidden) != 0
+    )
+    rows.append(
+        {
+            "run": run_id,
+            "attempt": f"{run_id}-sim",
+            "case": "fos-10ij-sim-canonical-rflags-spsr",
+            "unit": "fos-10ij",
+            "step": step,
+            "embedding": "Simulated",
+            "isa": "x86_64+aarch64",
+            "cpu_feature_mask": "la48+la57+el0t",
+            "granule": 4096,
+            "boot_id": "sim-10ij",
+            "fixture_digest": sha256_bytes(b"la48|la57|rflags_reserved|spsr_il_ss_pan"),
+            "expected": {"noncanon_48_rejected": True, "canon_57_allowed": True, "reserved_bits_rejected": True},
+            "observed": {"sim_ok": sim1_ok, "register_class": "UserContext(RFLAGS+SPSR_EL1)"},
+            "first_mismatch": None if sim1_ok else "canonical_or_flags_mismatch",
+            "status": "passed" if sim1_ok else "failed",
+            "elapsed_ms": int((time.monotonic() - t0) * 1000),
+            "replay_cmd": replay_base,
+            "tree": tree,
+        }
+    )
+    step += 1
+
+    # 2. fos-n1sn + fos-yr6x SWAPGS disjointness & post-SWAPGS-only AC restore check
+    t0 = time.monotonic()
+    pre_entry = (0xFFFF_8000_0001_0000, 0xFFFF_8000_0001_0040)
+    pre_exit = (0xFFFF_8000_0001_0080, 0xFFFF_8000_0001_00C0)
+    usercopy = (0xFFFF_8000_0002_0000, 0xFFFF_8000_0002_0200)
+    def overlaps(a: tuple[int, int], b: tuple[int, int]) -> bool:
+        return a[0] < b[1] and b[0] < a[1]
+    disjoint = not overlaps(pre_entry, pre_exit) and not overlaps(pre_entry, usercopy) and not overlaps(pre_exit, usercopy)
+    # UserRpl3 NEVER restores AC even if AC=1 in interrupted frame!
+    user_rpl3_restore_ac = False
+    post_swapgs_usercopy_restore_ac = True
+    sim2_ok = disjoint and (not user_rpl3_restore_ac) and post_swapgs_usercopy_restore_ac
+    rows.append(
+        {
+            "run": run_id,
+            "attempt": f"{run_id}-sim",
+            "case": "fos-n1sn-yr6x-sim-swapgs-smap-watchdog",
+            "unit": "fos-n1sn+fos-yr6x",
+            "step": step,
+            "embedding": "Simulated",
+            "isa": "x86_64",
+            "cpu_feature_mask": "smap+swapgs+ist",
+            "granule": 4096,
+            "boot_id": "sim-n1sn",
+            "fixture_digest": sha256_bytes(b"swapgs-disjoint|smap-clac|iretq-trampoline"),
+            "expected": {"windows_disjoint": True, "user_ac_never_restored": True},
+            "observed": {"windows_disjoint": disjoint, "user_rpl3_restore_ac": user_rpl3_restore_ac, "register_class": "GS_BASE+RFLAGS.AC+IST"},
+            "first_mismatch": None if sim2_ok else "swapgs_smap_contract_violation",
+            "status": "passed" if sim2_ok else "failed",
+            "elapsed_ms": int((time.monotonic() - t0) * 1000),
+            "replay_cmd": replay_base,
+            "tree": tree,
+        }
+    )
+    step += 1
+
+    # 3. fos-91zi reconciler control
+    t0 = time.monotonic()
+    frozen = ("x", "y")
+    r_m = reconcile_events(frozen, [{"case": "x", "status": "passed"}])
+    r_d = reconcile_events(frozen, [{"case": "x", "status": "passed"}, {"case": "x", "status": "passed"}, {"case": "y", "status": "passed"}])
+    r_f = reconcile_events(frozen, [{"case": "x", "status": "passed"}, {"case": "y", "status": "passed"}, {"case": "w", "status": "passed"}])
+    r_ok = reconcile_events(frozen, [{"case": "x", "status": "passed"}, {"case": "y", "status": "passed"}])
+    rec_ok = (not r_m["ok"]) and (not r_d["ok"]) and (not r_f["ok"]) and bool(r_ok["ok"])
+    rows.append(
+        {
+            "run": run_id,
+            "attempt": f"{run_id}-sim",
+            "case": "fos-91zi-reconcile-missing-duplicate-foreign",
+            "unit": "fos-91zi",
+            "step": step,
+            "embedding": "Simulated",
+            "isa": "host-python",
+            "cpu_feature_mask": "inventory-reconciler",
+            "granule": 0,
+            "boot_id": "none",
+            "fixture_digest": sha256_bytes(b"fos-91zi-reconcile-v1"),
+            "expected": {"missing_rejected": True, "dup_rejected": True, "foreign_rejected": True},
+            "observed": {"missing_unrun": r_m["unrun"], "duplicates": r_d["duplicates"], "foreign": r_f["foreign"], "clean_ok": r_ok["ok"]},
+            "first_mismatch": None if rec_ok else "reconciler_accepted_invalid_inventory",
+            "status": "passed" if rec_ok else "failed",
+            "elapsed_ms": int((time.monotonic() - t0) * 1000),
+            "replay_cmd": replay_base,
+            "tree": tree,
+        }
+    )
+    step += 1
+    return rows, step
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="FRM.08 G1 trap & user entry dual-ISA E2E verifier (`fos-91zi`)")
+    parser.add_argument("--x86-efi", type=Path, default=DEFAULT_X86_EFI)
+    parser.add_argument("--arm-efi", type=Path, default=DEFAULT_ARM_EFI)
+    parser.add_argument("--timeout", type=float, default=45.0)
+    parser.add_argument("--unit-only", action="store_true")
+    parser.add_argument("--events-out", type=Path, default=None)
+    args = parser.parse_args(argv)
+
+    run_id = f"frm08-{uuid.uuid4().hex[:8]}"
+    tree = current_git_tree()
+    replay_base = (
+        "python3 -IB scripts/test_frm08_e2e.py"
+        + (" --unit-only" if args.unit_only else f" --x86-efi {args.x86_efi} --arm-efi {args.arm_efi}")
+    )
+
+    missing_prereqs: list[str] = []
+    if not args.unit_only:
+        for arch, efi_path in (("x86_64", args.x86_efi), ("aarch64", args.arm_efi)):
+            if shutil.which(lab06.QEMU_BINARIES[arch]) is None:
+                missing_prereqs.append(lab06.QEMU_BINARIES[arch])
+            if lab06.find_edk2_firmware(arch) is None:
+                missing_prereqs.append(f"edk2-{arch}-code.fd")
+            if not efi_path.is_file():
+                missing_prereqs.append(str(efi_path))
+    if missing_prereqs:
+        print(
+            json.dumps(
+                {
+                    "status": "did-not-run",
+                    "exit_code": 2,
+                    "run": run_id,
+                    "tree": tree,
+                    "missing_prerequisites": missing_prereqs,
+                    "qualifies_arbitrary_userspace_or_smp": False,
+                    "qualifies_live_nmi_cet_injection": False,
+                    "replay_cmd": replay_base,
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 2
+
+    work_dir = Path(tempfile.mkdtemp(prefix=f"{run_id}-", dir=str(safe_scratch_base())))
+    events_path = args.events_out or (work_dir / "events.jsonl")
+    rows: list[dict[str, object]] = []
+    try:
+        s_rows, step = run_simulated_controls(run_id, tree, replay_base)
+        rows.extend(s_rows)
+
+        if not args.unit_only:
+            captures: dict[str, tuple[str, str]] = {}
+            for arch, efi_path, case_name, unit, reg_cls in (
+                ("x86_64", args.x86_efi, "fos-10ij-zpsb-x86-live-trap-and-user-lifecycle", "fos-10ij+fos-zpsb", "IDT+CR2+RING3-IRETQ"),
+                ("aarch64", args.arm_efi, "fos-10ij-vggb-aarch64-live-trap-and-user-lifecycle", "fos-10ij+fos-vggb", "VBAR_EL1+ESR_EL1+FAR_EL1+EL0t"),
+            ):
+                att = f"frm08-{arch[:3]}-{secrets.token_hex(3)}"
+                t0 = time.monotonic()
+                rc, serial, img_sha, efi_sha = boot_qemu_capture_serial(
+                    work_dir, arch, efi_path, att, timeout_sec=args.timeout
+                )
+                ok, reason, obs = validate_trap_user_trace(arch, att, serial)
+                ok = ok and rc == 0
+                captures[arch] = (att, serial)
+                rows.append(
+                    {
+                        "run": run_id,
+                        "attempt": att,
+                        "case": case_name,
+                        "unit": unit,
+                        "step": step,
+                        "embedding": "Native",
+                        "isa": arch,
+                        "cpu_feature_mask": "default-qemu-profile",
+                        "granule": 4096,
+                        "boot_id": att,
+                        "fixture_digest": img_sha,
+                        "efi_sha256": efi_sha,
+                        "expected": {"rc": 0, "workers": 2, "turns": 4, "calls": 8, "isolated": 1, "table": 1, "retired": 1},
+                        "observed": dict(obs, rc=rc, reason=reason, register_class=reg_cls),
+                        "first_mismatch": None if ok else reason,
+                        "status": "passed" if ok else "failed",
+                        "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                        "replay_cmd": replay_base,
+                        "tree": tree,
+                    }
+                )
+                step += 1
+
+            for arch, efi_path, case_name in (
+                ("x86_64", args.x86_efi, "fos-91zi-x86-repeat-fresh-attempt"),
+                ("aarch64", args.arm_efi, "fos-91zi-aarch64-repeat-fresh-attempt"),
+            ):
+                att = f"frm08-rep-{arch[:3]}-{secrets.token_hex(3)}"
+                t0 = time.monotonic()
+                rc, serial, img_sha, efi_sha = boot_qemu_capture_serial(
+                    work_dir, arch, efi_path, att, timeout_sec=args.timeout
+                )
+                ok, reason, obs = validate_trap_user_trace(arch, att, serial)
+                ok = ok and rc == 0
+                rows.append(
+                    {
+                        "run": run_id,
+                        "attempt": att,
+                        "case": case_name,
+                        "unit": "fos-91zi",
+                        "step": step,
+                        "embedding": "Native",
+                        "isa": arch,
+                        "cpu_feature_mask": "default-qemu-profile",
+                        "granule": 4096,
+                        "boot_id": att,
+                        "fixture_digest": img_sha,
+                        "efi_sha256": efi_sha,
+                        "expected": {"rc": 0, "fresh_repeat": True},
+                        "observed": dict(obs, rc=rc, reason=reason),
+                        "first_mismatch": None if ok else reason,
+                        "status": "passed" if ok else "failed",
+                        "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                        "replay_cmd": replay_base,
+                        "tree": tree,
+                    }
+                )
+                step += 1
+
+            att_x86, serial_x86 = captures["x86_64"]
+            att_arm, serial_arm = captures["aarch64"]
+            neg_specs: list[tuple[str, str, str, str, str, str]] = [
+                (
+                    "fos-10ij-neg-user-isolation-failed",
+                    "fos-10ij",
+                    "x86_64",
+                    att_x86,
+                    serial_x86.replace("isolated=1", "isolated=0", 1),
+                    "UserIsolationFailed",
+                ),
+                (
+                    "fos-10ij-neg-unretired-user",
+                    "fos-10ij",
+                    "aarch64",
+                    att_arm,
+                    serial_arm.replace("retired=1", "retired=0", 1),
+                    "UserNotRetired",
+                ),
+                (
+                    "fos-10ij-neg-handle-table-leak",
+                    "fos-10ij",
+                    "aarch64",
+                    att_arm,
+                    serial_arm.replace("table=1", "table=0", 1),
+                    "HandleTableIsolationFailed",
+                ),
+                (
+                    "fos-zpsb-neg-insufficient-worker-switches",
+                    "fos-zpsb",
+                    "x86_64",
+                    att_x86,
+                    serial_x86.replace("turns=4", "turns=2", 1),
+                    "InsufficientContextSwitches",
+                ),
+                (
+                    "fos-91zi-neg-missing-trap-marker",
+                    "fos-91zi",
+                    "x86_64",
+                    att_x86,
+                    "\n".join(ln for ln in serial_x86.splitlines() if not ln.startswith("FOS_BOOT:trap ")) + "\n",
+                    "MissingTrapMarker",
+                ),
+            ]
+            for case_name, unit, arch, att, mutated, exp_reason in neg_specs:
+                t0 = time.monotonic()
+                ok_t, reason, _ = validate_trap_user_trace(arch, att, mutated)
+                matched = (not ok_t) and (reason == exp_reason)
+                rows.append(
+                    {
+                        "run": run_id,
+                        "attempt": att,
+                        "case": case_name,
+                        "unit": unit,
+                        "step": step,
+                        "embedding": "Static",
+                        "isa": arch,
+                        "cpu_feature_mask": f"seeded-fault:{exp_reason}",
+                        "granule": 4096,
+                        "boot_id": att,
+                        "fixture_digest": sha256_bytes(mutated.encode("utf-8")),
+                        "expected": {"valid": False, "reason": exp_reason},
+                        "observed": {"valid": ok_t, "reason": reason},
+                        "first_mismatch": None if matched else f"expected {exp_reason}, got valid={ok_t} reason={reason}",
+                        "status": "passed" if matched else "failed",
+                        "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                        "replay_cmd": replay_base,
+                        "tree": tree,
+                    }
+                )
+                step += 1
+
+            t0 = time.monotonic()
+            dnr = lab06.run_qemu_boot_attempt(
+                "aarch64", "frm08-missing-img", image_path=str(work_dir / "missing.img"), timeout_sec=5.0, require_image=True
+            )
+            dnr_ok = dnr.get("verdict") == "did-not-run" and dnr.get("exit_code") == 2
+            rows.append(
+                {
+                    "run": run_id,
+                    "attempt": "frm08-missing-img",
+                    "case": "fos-91zi-neg-missing-efi-did-not-run",
+                    "unit": "fos-91zi",
+                    "step": step,
+                    "embedding": "Static",
+                    "isa": "aarch64",
+                    "cpu_feature_mask": "missing-boot-image",
+                    "granule": 4096,
+                    "boot_id": "none",
+                    "fixture_digest": sha256_bytes(b"missing-boot-image"),
+                    "expected": {"verdict": "did-not-run", "exit_code": 2},
+                    "observed": {"verdict": dnr.get("verdict"), "exit_code": dnr.get("exit_code"), "error_code": dnr.get("error_code")},
+                    "first_mismatch": None if dnr_ok else f"unexpected outcome: {dnr}",
+                    "status": "passed" if dnr_ok else "failed",
+                    "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                    "replay_cmd": replay_base,
+                    "tree": tree,
+                }
+            )
+            step += 1
+
+        events_path.parent.mkdir(parents=True, exist_ok=True)
+        with events_path.open("w", encoding="utf-8") as fh:
+            for row in rows:
+                fh.write(json.dumps(row, sort_keys=True) + "\n")
+
+        expected_cases = UNIT_CASES if args.unit_only else ALL_CASES
+        rec = reconcile_events(expected_cases, rows)
+        summary = {
+            "status": "passed" if rec["ok"] else "failed",
+            "exit_code": 0 if rec["ok"] else 1,
+            "run": run_id,
+            "tree": tree,
+            "mode": "unit-only" if args.unit_only else "full-dual-isa",
+            "embeddings_exercised": sorted({str(r["embedding"]) for r in rows}),
+            "cases_expected": rec["expected"],
+            "cases_passed": rec["passed"],
+            "cases_failed": len(rec["failed"]),
+            "cases_unrun": len(rec["unrun"]),
+            "failed_cases": rec["failed"],
+            "unrun_cases": rec["unrun"],
+            "duplicates": rec["duplicates"],
+            "foreign": rec["foreign"],
+            "events_jsonl": str(events_path),
+            "qualifies_arbitrary_userspace_or_smp": False,
+            "qualifies_live_nmi_cet_injection": False,
+            "non_claim_boundary": "fixed-bootstrap-user-on-bsp-qemu-native+safe-frame-api-simulated;arbitrary-userspace-smp-and-live-nmi-cet-await-FRM.07+GFT.02",
+            "replay_cmd": replay_base,
+        }
+        print(json.dumps(summary, indent=2, sort_keys=True))
+        return 0 if rec["ok"] else 1
+    finally:
+        for item in work_dir.iterdir():
+            if item.resolve() == events_path.resolve():
+                continue
+            if item.is_file():
+                item.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

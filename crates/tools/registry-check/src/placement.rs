@@ -82,10 +82,11 @@ pub fn classify_layer(name: &str) -> PlacementLayer {
         | "fos-seam-hosted" => PlacementLayer::Lab,
         "fos-nucleus-cap-api" => PlacementLayer::NucleusCapApi,
         "fos-frame-unwind" | "fos-drv-kit" | "fos-sys" | "fos-sys-mem" | "fos-sdk"
-        | "fos-alloc" | "fos-kernels" => PlacementLayer::SysOrSeam,
+        | "fos-alloc" | "fos-kernels" | "fos-kernel-crypto" => PlacementLayer::SysOrSeam,
         "fos-frame" | "fos-frame-api" | "fos-frame-sync" | "fos-frame-mm" | "fos-frame-x86_64"
-        | "fos-frame-aarch64" | "fos-frame-simd" | "fos-frame-pci" | "fos-boot"
-        | "fos-kernel-crypto" => PlacementLayer::KernelFrame,
+        | "fos-frame-aarch64" | "fos-frame-simd" | "fos-frame-pci" | "fos-boot" => {
+            PlacementLayer::KernelFrame
+        }
         "fos-seam-hosted-ffi"
         | "registry-check"
         | "nervec"
@@ -238,13 +239,6 @@ impl PlacementBoundaryManifest {
         authorized_kernel_modules.insert("fos-frame-mm".to_owned(), BTreeSet::new());
         authorized_kernel_modules.insert("fos-frame-pci".to_owned(), BTreeSet::new());
         authorized_kernel_modules.insert("fos-frame-sync".to_owned(), BTreeSet::new());
-        authorized_kernel_modules.insert(
-            "fos-kernel-crypto".to_owned(),
-            ["ed25519", "sha256"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
-        );
         authorized_kernel_modules.insert("fos-nucleus-collections".to_owned(), BTreeSet::new());
         authorized_kernel_modules.insert("fos-nucleus-object".to_owned(), BTreeSet::new());
         authorized_kernel_modules.insert(
@@ -1931,7 +1925,7 @@ fn is_layer_import_allowed(
                 PlacementLayer::NucleusCore | PlacementLayer::NucleusCapApi
             ) || matches!(
                 dst_pkg.as_str(),
-                "fos-frame" | "fos-frame-api" | "fos-frame-sync"
+                "fos-frame" | "fos-frame-api" | "fos-frame-sync" | "fos-kernel-crypto"
             ) {
                 return Ok(());
             }
@@ -1957,18 +1951,19 @@ fn is_layer_import_allowed(
                     ))
                 };
             }
-            // `fos-boot` links Frame + safe Nucleus entry points (never service/Graft/lab crates).
+            // `fos-boot` links Frame + safe Nucleus entry points + pure-Rust kernel crypto
+            // (never service/Graft/lab crates).
             if src_pkg == "fos-boot"
-                && matches!(
+                && (matches!(
                     dst_layer,
                     PlacementLayer::KernelFrame
                         | PlacementLayer::NucleusCore
                         | PlacementLayer::NucleusCapApi
-                )
+                ) || dst_pkg == "fos-kernel-crypto")
             {
                 return Ok(());
             }
-            if matches!(dst_layer, PlacementLayer::KernelFrame) {
+            if matches!(dst_layer, PlacementLayer::KernelFrame) || dst_pkg == "fos-kernel-crypto" {
                 return Ok(());
             }
             if matches!(dst_layer, PlacementLayer::Lab | PlacementLayer::Reference) {

@@ -404,7 +404,7 @@ def run_arch_drill(
 
     # 3. Same-exit-code decoy executed in REAL QEMU TCG and rejected by independent observer!
     t0 = time.monotonic()
-    decoy_attempt = f"lab05-decoy-{arch}"
+    decoy_attempt = orig_attempt
     decoy_dir = arch_dir / "real_decoy"
     decoy_workload = ["decoy_refusal=decoy_same_exit"]
     decoy_rec = lab06.record_qemu_tcg_capture(
@@ -451,7 +451,7 @@ def run_arch_drill(
 
     # 4. Real ddmin workload minimization by RE-RECORDING each candidate under QEMU TCG!
     t0 = time.monotonic()
-    min_attempt = f"lab05-min-{arch}"
+    min_attempt = orig_attempt
     min_dir = arch_dir / "minimized_fault"
     dd = ddmin_qemu_workload(
         arch, fault_efi, fos_lab_bin, arch_dir / "ddmin_candidates",

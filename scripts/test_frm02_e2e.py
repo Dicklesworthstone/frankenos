@@ -398,6 +398,46 @@ def case_inventory(base: tuple[str, ...], extra_args: list[str]) -> tuple[str, .
             + (VIRTIO_RNG,) * extra_args.count("virtio-rng-pci"))
 
 
+# Every case also gets one virtio console. QEMU writes what arrives on its port 0 to a file beside
+# the case's image; EDK2 prints its own text there too, before the loader starts. The guest's one
+# line must come after it, once, and last.
+CONSOLE_DEVICE = "virtconsole,bus=vs0.0,chardev=vcon0"
+
+
+def console_path(img_path: Path) -> Path:
+    return img_path.with_name(img_path.name + ".console")
+
+
+def console_args(img_path: Path) -> list[str]:
+    return ["-device", "virtio-serial-pci,id=vs0",
+            "-chardev", f"file,id=vcon0,path={console_path(img_path)}",
+            "-device", CONSOLE_DEVICE]
+
+
+# Each claimed function's MSI-X table size, set on QEMU's command line for its device type. None is
+# QEMU's default for that device, so the guest must read each count from the function itself.
+MSIX_VECTORS = {"virtio-blk-pci": 5, "virtio-net-pci": 6, "virtio-serial-pci": 7}
+MSIX_GLOBAL = re.compile(r"(virtio-[a-z]+-pci)\.vectors=([1-9][0-9]{0,3})")
+
+
+def vector_args() -> list[str]:
+    return [arg for device, count in MSIX_VECTORS.items() for arg in ("-global", f"{device}.vectors={count}")]
+
+
+def argv_vectors(argv: list[str]) -> dict[str, int]:
+    """Each device type's MSI-X table size from QEMU's own argv; a type given twice counts as not given."""
+    found: dict[str, list[int]] = {}
+    for flag, value in zip(argv, argv[1:]):
+        if flag == "-global" and (match := MSIX_GLOBAL.fullmatch(value)):
+            found.setdefault(match[1], []).append(int(match[2]))
+    return {device: counts[0] for device, counts in found.items() if len(counts) == 1}
+
+
+def console_line(arch: str, attempt: str) -> bytes:
+    """The one line the guest prints on the console."""
+    return f"FOS_CONSOLE:line arch={arch} attempt={attempt} ok\n".encode("utf-8")
+
+
 def argv_mac(argv: list[str]) -> str | None:
     """The MAC address QEMU was given for the case's one network function, from its own argv."""
     found = [m[1] for arg in argv if (m := NIC_DEVICE.fullmatch(arg))]
@@ -419,6 +459,9 @@ def run_qemu_case(
         raise ValueError("expected a positive finite timeout")
     if any(ch in str(img_path) for ch in ",\n\r"):
         raise ValueError("invalid QEMU drive filename")
+    console = console_path(img_path)
+    if console.exists():
+        raise ValueError("the case's console file already exists")
     argv = [
         qemu_bin,
         "-machine",
@@ -433,7 +476,9 @@ def run_qemu_case(
         "-monitor",
         "none",
         "-no-reboot",
+        *vector_args(),
         *nic_args(attempt, extra_args),
+        *console_args(img_path),
         "-drive",
         f"if=pflash,format=raw,readonly=on,file={firmware_path}",
         *firmware_vars(arch, firmware_path, img_path),
@@ -466,6 +511,10 @@ def run_qemu_case(
                     if ln.lstrip(" \t").startswith("FOS_BOOT:")]
     pci_lines = [ln.removesuffix("\r").strip(" \t") for ln in clean_out.split("\n")
                  if ln.lstrip(" \t").startswith("FOS_PCI:")]
+    acpi_lines = [ln.removesuffix("\r").strip(" \t") for ln in clean_out.split("\n")
+                  if ln.lstrip(" \t").startswith("FOS_ACPI:")]
+    topology_lines = [ln.removesuffix("\r").strip(" \t") for ln in clean_out.split("\n")
+                      if ln.lstrip(" \t").startswith("FOS_TOPO:")]
     return {
         "argv": argv,
         "timed_out": timed_out,
@@ -473,21 +522,30 @@ def run_qemu_case(
         "elapsed_ms": elapsed_ms,
         "marker_lines": marker_lines,
         "pci_lines": pci_lines,
+        "acpi_lines": acpi_lines,
+        "topology_lines": topology_lines,
+        "console": console.read_bytes() if console.is_file() else None,
         "judged": judged,
     }
 
 
 # QEMU q35 as this harness starts it: host bridge, VGA, the network function, the
-# boot disk and the ICH9 LPC, AHCI and SMBus functions. Identity and class only;
-# QEMU picks the slots.
+# console, the boot disk and the ICH9 LPC, AHCI and SMBus functions. Identity and
+# class only; QEMU picks the slots.
 VIRTIO_NET = "1af4:1000 020000"
-Q35_INVENTORY = ("8086:29c0 060000", "1234:1111 030000", VIRTIO_NET, "1af4:1001 010000",
+VIRTIO_CONSOLE = "1af4:1003 078000"
+Q35_INVENTORY = ("8086:29c0 060000", "1234:1111 030000", VIRTIO_NET, VIRTIO_CONSOLE, "1af4:1001 010000",
                  "8086:2918 060100", "8086:2922 010601", "8086:2930 0c0500")
 VIRTIO_RNG = "1af4:1005 00ff00"
 PCI_FUNCTION = re.compile(r"at=0000:00:([01][0-9a-f])\.([0-7]) id=([0-9a-f]{4}:[0-9a-f]{4}) class=([0-9a-f]{6}) ok")
 PCI_CLAIM = re.compile(r"at=0000:(00:[01][0-9a-f]\.[0-7]) id=([0-9a-f]{4}:[0-9a-f]{4})"
                        r"((?: bar[0-5]=0x[0-9a-f]+\+0x[0-9a-f]+@(?:0x[0-9a-f]+|none))+) command=0x([0-9a-f]{4}) ok")
 PCI_BAR = re.compile(r" bar([0-5])=0x([0-9a-f]+)\+0x([0-9a-f]+)@(0x[0-9a-f]+|none)")
+PCI_CAPS = re.compile(r"at=0000:(00:[01][0-9a-f]\.[0-7]) caps=([0-9a-f]{2}(?:,[0-9a-f]{2})*) "
+                      r"msix=([1-9][0-9]{0,3}) table=bar([0-5])\+0x([0-9a-f]+) pba=bar([0-5])\+0x([0-9a-f]+) ok")
+# A virtio function as QEMU builds it: the five vendor capabilities virtio 1.x requires (common,
+# notify, ISR, device and PCI configuration access) and MSI-X, in any order.
+VIRTIO_CAPS = ["09"] * 5 + ["11"]
 # aarch64 reaches a BAR past its 39-bit identity map through the last gigabyte.
 ARM_REMAP = range(0x7F_C000_0000, 0x80_0000_0000)
 
@@ -641,6 +699,16 @@ def read_divergence(line: str, head: str, disk: str | None, sector: tuple[int, i
     return None if line == want else "boot disk read missing, refused or different from the image"
 
 
+def irq_divergence(line: str, arch: str, head: str, disk: str | None) -> str | None:
+    """Then the guest reports the disk's MSI-X interrupt. On x86_64 Frame routed the disk's entry 0
+    to vector 0x40 before the read, the read completed by it, and the entry delivered exactly once.
+    On aarch64, and with no disk, nothing is routed."""
+    if disk is None or arch != "x86_64":
+        return None if line == f"FOS_PCI:irq {head}at=none ok" else "MSI-X reported where nothing is routed"
+    want = f"FOS_PCI:irq {head}at=0000:{disk} entry=0 vector=0x40 deliveries=1 ok"
+    return None if line == want else "boot disk read did not complete by its MSI-X interrupt"
+
+
 def volume_divergence(line: str, head: str, disk: str | None, volume: tuple[int, int, int, int]) -> str | None:
     """Then the guest finds the EFI System Partition with blockd and reads its first block through
     a read-only volume that refused a read past its end and a write, and rereads the sealed
@@ -705,6 +773,35 @@ def claim_divergence(line: str, arch: str, head: str, disk: str | None, tag: str
     return None if mapped else "claim maps no BAR"
 
 
+def caps_divergence(line: str, head: str, function: str | None, claimed: str,
+                    vectors: int | None) -> str | None:
+    """After each claim line: the claimed function's capability IDs, exactly a virtio function's,
+    and its MSI-X table and pending bits, as many vectors as QEMU's argv gave its device type, each
+    inside a memory BAR the claim line lists and apart from each other."""
+    if function is None:
+        return None if line == f"FOS_PCI:caps {head}at=none ok" else "capabilities without a claimed function"
+    match = PCI_CAPS.fullmatch(line.removeprefix(f"FOS_PCI:caps {head}"))
+    if not line.startswith(f"FOS_PCI:caps {head}") or match is None:
+        return "capability line missing, refused or malformed"
+    if match[1] != function:
+        return "capability line names another function"
+    if sorted(match[2].split(",")) != VIRTIO_CAPS:
+        return "capabilities differ from a virtio function's"
+    if vectors is None or int(match[3]) != vectors:
+        return "MSI-X table size differs from the case's argv"
+    sizes = {int(i): int(size, 16) for i, _, size, _ in PCI_BAR.findall(claimed)}
+    placed = []
+    for bar, offset, length in ((int(match[4]), int(match[5], 16), vectors * 16),
+                                (int(match[6]), int(match[7], 16), (vectors + 63) // 64 * 8)):
+        if bar not in sizes or offset % 8 or offset + length > sizes[bar]:
+            return "MSI-X structure outside the claimed memory BARs"
+        placed.append((bar, offset, offset + length))
+    (table_bar, table_start, table_end), (pba_bar, pba_start, pba_end) = placed
+    if table_bar == pba_bar and table_start < pba_end and pba_start < table_end:
+        return "MSI-X table and pending bits overlap"
+    return None
+
+
 def arp_divergence(line: str, head: str, net: str | None, mac: str | None) -> str | None:
     """Last, the guest resolves QEMU's gateway by ARP over the network function, from the MAC
     address the case gave it: exactly QEMU's answer, or nothing when no function was claimed."""
@@ -715,17 +812,34 @@ def arp_divergence(line: str, head: str, net: str | None, mac: str | None) -> st
     return None if line == want else "gateway not resolved, or not as QEMU's network answers"
 
 
+def printed_divergence(line: str, head: str, con: str | None, console: bytes | None,
+                       want: bytes) -> str | None:
+    """Last, the guest prints one line on the console: the line names the bytes the device took,
+    and QEMU's file ends with exactly those bytes, after only the firmware's own text."""
+    if con is None:
+        return None if line == f"FOS_PCI:printed {head}at=none ok" else "printed without a console"
+    if line != f"FOS_PCI:printed {head}at=0000:{con} bytes={len(want)} fnv1a64={fnv1a64(want):016x} ok":
+        return "console line not printed, or not as the guest sent it"
+    if console is None or not console.endswith(want) or b"FOS_" in console[:-len(want)]:
+        return "console file does not end with exactly the guest's line"
+    return None
+
+
 def inventory_divergence(lines: list[str], arch: str, attempt: str, expected: tuple[str, ...],
-                         disk_read: tuple, mac: str | None = None) -> str | None:
+                         disk_read: tuple, mac: str | None = None,
+                         console: bytes | None = None, vectors: dict[str, int] | None = None) -> str | None:
     """The guest names each PCI function once, in address order, and exactly the machine's,
-    then reports bus mastering off on every one of them, then claims the boot disk and the
-    network function, reads the disk's first sector, reads its EFI System Partition through
-    blockd, writes its data partition through blockd and resolves the gateway by ARP."""
+    then reports bus mastering off on every one of them, then claims the boot disk, the
+    network function and the console, each followed by its capabilities and MSI-X placement,
+    reads the disk's first sector, by its MSI-X interrupt on x86_64, reads its EFI System Partition
+    through blockd, writes its data partition through blockd, resolves the gateway by ARP and
+    prints one line on the console."""
     head = f"arch={arch} attempt={attempt} "
     sector, volume, data = disk_read
-    tail = 8
-    *functions, last, quiet, claimed, nic, read, vol, wrote, arp = (lines if len(lines) >= tail
-                                                                    else ["missing"] * tail)
+    vectors = vectors or {}
+    tail = 14
+    (*functions, last, quiet, claimed, claimed_caps, nic, nic_caps, con_claim, con_caps,
+     read, irq, vol, wrote, arp, printed) = lines if len(lines) >= tail else ["missing"] * tail
     if last != f"FOS_PCI:inventory {head}windows=1 functions={len(functions)} ok":
         return "PCI inventory missing, refused or miscounted"
     if quiet != f"FOS_PCI:quiesce {head}functions={len(functions)} bus_master=0 ok":
@@ -733,6 +847,7 @@ def inventory_divergence(lines: list[str], arch: str, attempt: str, expected: tu
     found = []
     disk = None
     net = None
+    con = None
     for line in functions:
         match = PCI_FUNCTION.fullmatch(line.removeprefix(f"FOS_PCI:function {head}"))
         if match is None:
@@ -742,6 +857,8 @@ def inventory_divergence(lines: list[str], arch: str, attempt: str, expected: tu
             disk = f"00:{match[1]}.{match[2]}"
         if match[3] == "1af4:1000" and net is None:
             net = f"00:{match[1]}.{match[2]}"
+        if match[3] == "1af4:1003" and con is None:
+            con = f"00:{match[1]}.{match[2]}"
     addresses = [at for at, _ in found]
     if addresses != sorted(set(addresses)):
         return "PCI functions repeated or out of order"
@@ -750,9 +867,67 @@ def inventory_divergence(lines: list[str], arch: str, attempt: str, expected: tu
     if net is not None and mac is None:
         return "network function without the MAC address the case gave it"
     return (claim_divergence(claimed, arch, head, disk)
+            or caps_divergence(claimed_caps, head, disk, claimed, vectors.get("virtio-blk-pci"))
             or claim_divergence(nic, arch, head, net, "nic", "1af4:1000")
-            or read_divergence(read, head, disk, sector) or volume_divergence(vol, head, disk, volume)
-            or write_divergence(wrote, head, disk, data) or arp_divergence(arp, head, net, mac))
+            or caps_divergence(nic_caps, head, net, nic, vectors.get("virtio-net-pci"))
+            or claim_divergence(con_claim, arch, head, con, "console", "1af4:1003")
+            or caps_divergence(con_caps, head, con, con_claim, vectors.get("virtio-serial-pci"))
+            or read_divergence(read, head, disk, sector) or irq_divergence(irq, arch, head, disk)
+            or volume_divergence(vol, head, disk, volume)
+            or write_divergence(wrote, head, disk, data) or arp_divergence(arp, head, net, mac)
+            or printed_divergence(printed, head, con, console, console_line(arch, attempt)))
+
+
+# q35 as QEMU describes it in ACPI with its one CPU: that CPU's local APIC at the default
+# address, one I/O APIC with IRQ 0 on GSI 2 and the four PCI interrupts (5, 9, 10, 11)
+# overridden, five in all, NMI on LINT1 and the 8259s present; the ICH9 power-management
+# block's SCI 9, its 24-bit timer at 0x608 and the reset register at 0xCF9 taking 0x0F, MSI
+# allowed and the 8042 present; QEMU's HPET at its default address with three 64-bit
+# comparators that can take the legacy routes.
+Q35_ACPI = (
+    ("madt", "cpus=1 enabled=1 apic_max=0 lapic=0xfee00000 ioapics=1 ioapic=0xfec00000 overrides=5 "
+             "irq0=2 nmis=1 pcat=1 ok"),
+    ("fadt", "sci=9 msi=1 hw_reduced=0 i8042=1 pmtmr=io:0x608/24 reset=io:0xcf9/0xf ok"),
+    ("hpet", "at=0xfed00000 vendor=0x8086 comparators=3 counter=64 legacy=1 ok"),
+)
+
+
+def acpi_divergence(lines: list[str], arch: str, attempt: str, argv: list[str]) -> str | None:
+    """On x86_64 the guest reports q35's MADT, FADT and HPET as QEMU describes them, once each
+    and in that order; on aarch64 it prints no such line."""
+    if arch != "x86_64":
+        return "ACPI platform line on aarch64" if lines else None
+    if "-smp" in argv:
+        return "invalid expectation"
+    if len(lines) != len(Q35_ACPI):
+        return "ACPI platform lines missing or repeated"
+    for line, (name, facts) in zip(lines, Q35_ACPI):
+        if line != f"FOS_ACPI:{name} arch={arch} attempt={attempt} {facts}":
+            return f"ACPI {name} differs from q35"
+    return None
+
+
+# q35 as this harness starts it, for FRM.07: one processor, x2APIC ID 0, no SRAT. QEMU's
+# qemu64 answers CPUID leaf 0xB with one thread per core and one core per package.
+Q35_TOPOLOGY = (
+    ("cpus", "leaf=0xb thread_bits=0 core_bits=0 cpus=1 online=1 packages=1 cores=1 boot=0 tiers=uniform ok"),
+    ("numa", "nodes=1 srat=none ok"),
+)
+
+
+def topology_divergence(lines: list[str], arch: str, attempt: str, argv: list[str]) -> str | None:
+    """On x86_64 the guest places q35's one processor and finds no NUMA, once each and in that
+    order; on aarch64 it prints no such line."""
+    if arch != "x86_64":
+        return "topology line on aarch64" if lines else None
+    if "-smp" in argv or "-numa" in argv:
+        return "invalid expectation"
+    if len(lines) != len(Q35_TOPOLOGY):
+        return "topology lines missing or repeated"
+    for line, (name, facts) in zip(lines, Q35_TOPOLOGY):
+        if line != f"FOS_TOPO:{name} arch={arch} attempt={attempt} {facts}":
+            return f"topology {name} differs from q35"
+    return None
 
 
 def case_divergence(res: dict, arch: str, attempt: str, mode: str, required: tuple[str, ...],
@@ -784,11 +959,16 @@ def case_divergence(res: dict, arch: str, attempt: str, mode: str, required: tup
         if inventory is not None:
             if disk_read is None:
                 return "invalid expectation"
-            return inventory_divergence(res.get("pci_lines", []), arch, attempt, inventory, disk_read,
-                                        argv_mac(res.get("argv", [])))
+            argv = res.get("argv", [])
+            return (inventory_divergence(res.get("pci_lines", []), arch, attempt, inventory, disk_read,
+                                         argv_mac(argv), res.get("console"), argv_vectors(argv))
+                    or acpi_divergence(res.get("acpi_lines", []), arch, attempt, argv)
+                    or topology_divergence(res.get("topology_lines", []), arch, attempt, argv))
         return None
     if mode != "refuse" or len(required) != 3:
         return "invalid expectation"
+    if b"FOS_" in (res.get("console") or b""):
+        return "refused boot printed on the console"
     prefix, reason, verdict = required
     stage = prefix.removeprefix("FOS_BOOT:")
     previous = list(lab06.REQUIRED_STAGES[:lab06.REQUIRED_STAGES.index(stage)])
@@ -1046,6 +1226,10 @@ def main() -> int:
                 "stages_passed": judged.get("stages_passed"),
                 "marker_lines": markers if div is None else [],
                 "pci_lines": res["pci_lines"] if div is None else [],
+                "acpi_lines": res["acpi_lines"] if div is None else [],
+                "topology_lines": res["topology_lines"] if div is None else [],
+                "console_sha256": (None if res["console"] is None
+                                   else hashlib.sha256(res["console"]).hexdigest()),
                 "elapsed_ms": res["elapsed_ms"],
                 "first_divergence": div,
             }

@@ -280,7 +280,7 @@ const BOUNDARIES: &[(&str, &str, &str)] = &[
 ];
 
 /// Authorized user-space driver hosts permitted to link `fos-drv-*` driver modules (plan §32.1).
-const AUTHORIZED_DRIVER_HOSTS: &[&str] = &[
+pub(crate) const AUTHORIZED_DRIVER_HOSTS: &[&str] = &[
     "blockd",
     "netd",
     "gpud",

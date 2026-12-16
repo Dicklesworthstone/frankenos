@@ -51,7 +51,7 @@ are retained. The library itself still performs no I/O.
 - **Purpose:** Zero-dependency GOV.02 registry, unsafe-crate allowlist, per-site unsafe ledger, layer dependency-edge, clean-room Linux ABI, dependency admission, and claims/proof-manifest static validator (`GOV.02`, `GOV.06`, `REL.02`).
 - **Layer:** tools
 - **Principal:** Caller-owned static validator library and CLI (`registry-check`, invoked by build gates and `scripts/test_gov02_e2e.py`; no daemon principal).
-- **Provided Interfaces:** `registry_check::registries` validation library and `registry-check` CLI (`--root`, `--edges-tsv`, `--unsafe-sites-tsv`, `--scan-targets-tsv`, `--gate-lanes-tsv`, `--check-deps`, `--genmc-record`) (`src/lib.rs`, `src/main.rs`).
+- **Provided Interfaces:** `registry_check::registries` and `registry_check::placement` validation library and `registry-check` CLI (`--root`, `--edges-tsv`, `--unsafe-sites-tsv`, `--scan-targets-tsv`, `--gate-lanes-tsv`, `--check-deps`, `--genmc-record`, `--placement-targets-tsv`, `--placement-manifest`, `--placement-json`, `--placement-inventory-only`) (`src/lib.rs`, `src/placement.rs`, `src/main.rs`).
 - **Consumed Interfaces:** none (root workspace `std`-only crate, zero external crates).
 - **Grants:** Caller-directed read-only access to `--root` registries, Linux ABI observation JSON, TSV input snapshots, and Cargo target source files (reason: verify workspace governance registries and lexical unsafe sites without mutating repo files).
 - **Effects:** R0 (read-only static validation and deterministic exit code `0`/`1`/`2` emission).

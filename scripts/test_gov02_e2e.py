@@ -41,7 +41,7 @@ REGISTRIES = (
 
 # Frozen case inventory: case_id -> (expected_exit, required diagnostic fields)
 CASES = {
-    "clean-live-workspace-scan": (0, ("status=passed", "invariants=8", "models=2", "abi_paths=4", "ledger_sites=97", "unsafe_sites=97")),
+    "clean-live-workspace-scan": (0, ("status=passed", "invariants=8", "models=2", "abi_paths=4", "ledger_sites=104", "unsafe_sites=104")),
     "clean-workspace": (0, ("status=passed", "invariants=8", "models=2", "abi_paths=4")),
     "wct-duplicate-id": (1, ("group=Invariants", "row=9", "key=FOS-INV-01", "reason=DuplicateId")),
     "wct-missing-referenced-invariant": (
@@ -107,8 +107,8 @@ CASES = {
         (
             "status=failed",
             "group=UnsafeLedger",
-            "row=90",
-            "key=fos-frame-x86_64/lib/fos_frame_x86_64:crates/frame/fos-frame-x86_64/src/hw.rs:1160",
+            "row=92",
+            "key=fos-frame-x86_64/lib/fos_frame_x86_64:crates/frame/fos-frame-x86_64/src/hw.rs:1227",
             "reason=UnledgeredUnsafeSite",
         ),
     ),
@@ -117,7 +117,7 @@ CASES = {
         (
             "status=failed",
             "group=UnsafeLedger",
-            "row=98",
+            "row=105",
             "key=SITE-ARM-ORPHAN",
             "reason=StaleLedgerRow",
         ),
