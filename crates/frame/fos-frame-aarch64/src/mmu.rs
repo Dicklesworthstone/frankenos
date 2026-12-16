@@ -1,6 +1,8 @@
 //! aarch64 EL1 translation-table encoding, W^X verification, and guard-page splitting (plan §6.6).
 //! 100% safe Rust.
 
+use fos_frame_api::trap::{LOADED_WINDOW, LoadedImage, PageAccess};
+
 pub const PAGE_SIZE_4K: u64 = 4096;
 pub const PAGE_SIZE_2M: u64 = 2 * 1024 * 1024;
 pub const PAGE_SIZE_1G: u64 = 1024 * 1024 * 1024;
@@ -40,6 +42,14 @@ pub enum MmuError {
     /// The device directory serves another gigabyte, or an entry holds
     /// something other than this mapping.
     DeviceWindowInUse,
+}
+
+/// Which leaves a loaded image's pages hold (`fos-jotdz`): Frame's own, or
+/// the program's while it is mapped for EL0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoadedLeaves {
+    Kernel,
+    User,
 }
 
 /// A writable Device-nGnRnE block that never executes: the low gigabyte's,
@@ -278,6 +288,145 @@ impl EarlyArmTables {
                     },
                     PAGE_SIZE_4K,
                 ))
+    }
+
+    /// Each page of a loaded image (`fos-jotdz`) with its kernel leaf and its
+    /// user leaf: the window's pages and stack are kernel RW+NX data until
+    /// mapped, and the call gateway is a kernel text page.
+    fn loaded_leaves(image: &LoadedImage) -> [Option<(u64, u64, u64)>; LOADED_WINDOW + 1] {
+        let user = DESC_VALID
+            | DESC_TABLE_OR_PAGE
+            | DESC_AF
+            | DESC_ATTR_NORMAL
+            | DESC_SH_INNER
+            | DESC_NG
+            | DESC_PXN
+            | DESC_AP_USER;
+        let data = |addr: u64| {
+            addr | (DESC_VALID | DESC_TABLE_OR_PAGE | DESC_AF | DESC_UXN)
+                | DESC_ATTR_NORMAL
+                | DESC_SH_INNER
+                | DESC_AP_RW_EL1
+                | DESC_PXN
+        };
+        let mut leaves = [None; LOADED_WINDOW + 1];
+        let pages = image.pages.iter().flatten().map(|page| {
+            let access = match page.access {
+                PageAccess::Read => DESC_UXN | DESC_AP_RO_EL1,
+                PageAccess::ReadExecute => DESC_AP_RO_EL1,
+                PageAccess::ReadWrite => DESC_UXN,
+            };
+            (page.base, data(page.base), page.base | user | access)
+        });
+        let stack = (
+            image.stack,
+            data(image.stack),
+            image.stack | user | DESC_UXN,
+        );
+        let gateway = (
+            image.gateway,
+            image.gateway
+                | DESC_VALID
+                | DESC_TABLE_OR_PAGE
+                | DESC_AF
+                | DESC_UXN
+                | DESC_ATTR_NORMAL
+                | DESC_SH_INNER
+                | DESC_AP_RO_EL1,
+            image.gateway | user | DESC_AP_RO_EL1,
+        );
+        for (slot, leaf) in leaves.iter_mut().zip(pages.chain([stack, gateway])) {
+            *slot = Some(leaf);
+        }
+        leaves
+    }
+
+    /// Whether every page of a loaded image holds its kernel or user leaf.
+    pub fn holds_loaded(&self, root: u64, image: &LoadedImage, leaves: LoadedLeaves) -> bool {
+        Self::loaded_leaves(image)
+            .iter()
+            .flatten()
+            .all(|&(addr, kernel, user)| {
+                let want = if leaves == LoadedLeaves::User {
+                    user
+                } else {
+                    kernel
+                };
+                addr & !ADDR_MASK_4K == 0
+                    && self.ram_entry(root, addr) == Some((want, PAGE_SIZE_4K))
+            })
+    }
+
+    /// Whether the loaded image is mapped for EL0 exactly.
+    pub fn maps_loaded(&self, root: u64, image: &LoadedImage) -> bool {
+        self.holds_loaded(root, image, LoadedLeaves::User)
+    }
+
+    fn loaded_leaf(&mut self, root: u64, addr: u64) -> Option<&mut u64> {
+        let link = self.l2_ram.entries[((addr >> 21) & 511) as usize];
+        let table = if link
+            == (root + core::mem::offset_of!(Self, l3_a) as u64) | DESC_VALID | DESC_TABLE_OR_PAGE
+        {
+            &mut self.l3_a
+        } else if link
+            == (root + core::mem::offset_of!(Self, l3_b) as u64) | DESC_VALID | DESC_TABLE_OR_PAGE
+        {
+            &mut self.l3_b
+        } else {
+            return None;
+        };
+        Some(&mut table.entries[((addr >> 12) & 511) as usize])
+    }
+
+    /// Break before make, first half: require every page of a loaded image
+    /// to hold its `from` leaf, then invalidate them all. The caller then
+    /// invalidates the TLB before [`Self::make_loaded`].
+    pub fn break_loaded(
+        &mut self,
+        root: u64,
+        image: &LoadedImage,
+        from: LoadedLeaves,
+    ) -> Result<(), MmuError> {
+        if !self.holds_loaded(root, image, from) {
+            return Err(MmuError::OutOfEarlyRange);
+        }
+        for &(addr, _, _) in Self::loaded_leaves(image).iter().flatten() {
+            *self
+                .loaded_leaf(root, addr)
+                .ok_or(MmuError::OutOfEarlyRange)? = 0;
+        }
+        Ok(())
+    }
+
+    /// Second half, after the TLB invalidation: require every page invalid,
+    /// write its `to` leaf and recheck the whole image.
+    pub fn make_loaded(
+        &mut self,
+        root: u64,
+        image: &LoadedImage,
+        to: LoadedLeaves,
+    ) -> Result<(), MmuError> {
+        let leaves = Self::loaded_leaves(image);
+        if !leaves
+            .iter()
+            .flatten()
+            .all(|&(addr, _, _)| self.ram_entry(root, addr) == Some((0, PAGE_SIZE_4K)))
+        {
+            return Err(MmuError::OutOfEarlyRange);
+        }
+        for &(addr, kernel, user) in leaves.iter().flatten() {
+            *self
+                .loaded_leaf(root, addr)
+                .ok_or(MmuError::OutOfEarlyRange)? = if to == LoadedLeaves::User {
+                user
+            } else {
+                kernel
+            };
+        }
+        if !self.holds_loaded(root, image, to) {
+            return Err(MmuError::WritableAndExecutable);
+        }
+        Ok(())
     }
 
     /// The device entry for `addr` and the value it must hold: the low

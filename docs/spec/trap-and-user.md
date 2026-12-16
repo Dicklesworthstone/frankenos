@@ -10,7 +10,8 @@ This specification fixes the `FRM.08` safe Frame contract for `UserContext`, ker
 
 ## Objects and transitions
 
-Each guest uses one linked, fixed image on the boot CPU. User pages are the
+Each guest first runs one linked, fixed image on the boot CPU, then the
+loaded program below, also linked. The fixed image's user pages are the
 program and sealed gateway (RX), a zeroed stack (RW, NX), a read-only
 control page (NX) and, only with the verified boot archive, one sealed
 file page (RO, NX). All are non-global. Arm also marks
@@ -92,6 +93,68 @@ against that binding through the NUC.17 dispatcher before changing the
 thread's state. A changed root, a remapped page or a different slot must
 refuse the call. No other slots are executable stubs in this image.
 
+**Loaded program (`fos-jotdz`).** After the fixed image's process retires,
+Nucleus runs a second process in a fresh funded child region: one static ELF
+through the general loader path. Its bytes are linked into the loader image,
+never read from the boot archive. The public fixture key authorizes no
+execution, so an archive's `/sbin/init` stays unexecuted until production
+trust exists (boot.md). Frame's contract is `LoadedImage` in `fos-frame-api`:
+
+* Frame reserves the window: `LOADED_WINDOW` page-aligned pages of its own
+  user data, clear of the fixed image's pages, plus a second sealed `RX`
+  call gateway in its text (`LoadedWindow`). Nucleus validates the ELF with
+  `load_static_elf64` for the boot ISA and 4 KiB pages, with no interpreter
+  and no executable stack, and the load bias at the window's base, so the
+  image maps identity like the fixed one. It composes the window's bytes in
+  its own heap: each segment's file bytes at their addresses, zero
+  elsewhere, and the System V initial stack in the last page. Nucleus never
+  holds an address that user code can map.
+* `LoadedImage` names at most `LOADED_PAGES` page-aligned image pages, each
+  `R`, `RX` or `RW` (never writable and executable), and one `RW` stack page,
+  all distinct and inside the window, and Frame's call gateway. Refuse an
+  entry outside an executable page, or an initial SP outside the stack page
+  or not 16-byte aligned, before any mapping (`LoadedError`).
+  `LoadedWindow::accepts` also refuses composed bytes of the wrong length,
+  or nonzero bytes in a page the image does not name.
+* The initial stack holds `argc` 1, `argv[0]` `"init"`, no environment and
+  the auxiliary vector from `build_initial_stack`. `AT_PAGESZ` is 4096 and
+  `AT_ENTRY` is the entry. `AT_RANDOM` names 16 zero bytes: Nucleus has no
+  entropy for the program yet. `AT_SYSINFO_EHDR` is zero: there is no vDSO.
+* Frame checks that the window is zero, copies the composed pages in and
+  maps them. On x86 it rewrites the leaves, then reloads CR3; every leaf is
+  non-global. On Arm it cleans the window's data cache to the point of
+  unification and invalidates the instruction cache, then breaks each leaf,
+  invalidates the TLB and makes the user leaf. Both recheck every leaf
+  against the image before each entry.
+* The call gateway holds stubs at the ABI v0 offsets: `thread_yield` at 160
+  is `SYSCALL; RET` or `SVC #0; RET`, and `thread_exit` at 144 is
+  `SYSCALL; UD2` or `SVC #0; BRK #3`, never resumed. Enter at the entry
+  through checked `IRETQ` or `ERET`, with the gateway's base in RDI or X0 and
+  every other integer register zero. A trap is accepted only at an exact stub
+  in this page, under the bound root: on x86 a `SYSCALL` with no fault
+  address and only arithmetic flags changed, on Arm an `SVC #0` from EL0t
+  with only the condition flags and `BTYPE` changed (`BLR` to the stub sets
+  `BTYPE` on a processor with BTI; the resume clears it). Only `thread_yield` and
+  `thread_exit` are calls. Any other trap, site or fault stops the program
+  before dispatch.
+* The call's argument and result are in RAX or X0. Frame saves every
+  integer register at the trap. After `thread_yield` it restores them all
+  and resumes at the `RET` after the trapping instruction, with the result
+  zero. On x86, `SYSCALL` and `SYSRET` own RCX and R11. The resume uses the
+  trapped SP, checked like any user context. `SYSRET` and `ERET` still
+  resume only at a sealed site; the program's own return address is used
+  only by that `RET`, in user mode. `thread_exit` takes the status from RAX
+  or X0, and the boot requires zero.
+* At retirement Frame restores its own leaves, invalidates them as at entry,
+  then scrubs the window and checks it is zero. Nucleus cancels, drains,
+  finalizes and closes the region, refunds it, and checks the tombstone: one
+  CPU unit for the start and one per call. Frame prints `FOS_PROC:exit
+  arch=<isa> attempt=<attempt> pages=<n> yields=<n> status=<code> ok` from
+  its own record of the steps, before the ready line. `pages` counts the
+  image pages and the stack. Without a complete record (exit with a status,
+  then retirement, with no refused stop), the ready line fails with
+  `reason=loaded_missing`.
+
 1. **Validated user execution context (`UserContext`, `UserReturnPlan`).**
    * *Owner:* Active thread record (entered by Frame `UserContext::enter()`).
    * *Precondition:* Before entering or returning to unprivileged mode:
@@ -135,6 +198,7 @@ refuse the call. No other slots are executable stubs in this image.
 
 * **Noncanonical or privileged `UserContext` (`fos-10ij`):** Noncanonical `rip`/`rcx`/`rsp`, kernel-half address, ring-0 selector (`RPL != 3`), `IOPL != 0`, `IF == 0`, or non-`EL0t` `spsr_el1` fails closed BEFORE privilege transition with `TrapError::NonCanonicalAddress`, `TrapError::InvalidSelector`, `TrapError::InvalidFlags`, or `TrapError::KernelAddressInUserContext`.
 * **Off-gateway native trap:** A `Native` address space issuing `SYSCALL`/`SVC` outside the pinned sealed gateway stubs or with a mismatched mapping generation is refused (`SyscallRoute::FaultOffGateway`), never routed to a native handler.
+* **Malformed loaded image (`fos-jotdz`):** A writable and executable segment, a foreign machine, an interpreter, an executable stack, more than `LOADED_PAGES` pages, overlapping, unaligned or out-of-window pages, a gateway other than Frame's, an entry outside an executable page, an initial SP outside the stack page or misaligned, or composed bytes outside the named pages refuses before mapping (`LoadedError`, `reason=loaded_elf`, `loaded_span` or `loaded_layout`). A loaded program's trap at any other site, a call other than `thread_yield` or `thread_exit`, a fault or a nonzero exit status retires it and fails the boot (`reason=loaded_refused`, `loaded_call` or `loaded_status`). A window that is not zero before the copy or after the scrub, or a leaf that is not Frame's before mapping or the image's before entry, also fails it (`reason=loaded_dirty`, `loaded_scrub`, `loaded_map` or `loaded_root`).
 * **Hostile user `GS` or pre-/post-`SWAPGS` NMI with `AC=1` (`fos-n1sn`):** A user-controlled negative/kernel-looking `GS` value NEVER tricks the NMI handler into skipping `SWAPGS` (origin is decided by `CS.RPL` and verified instruction ranges only); `AC` is cleared (`CLAC`) unconditionally on handler entry and restored ONLY on validated return to a `UserCopy` window.
 * **Interrupted key transition (`fos-vggb`):** An interrupt arriving mid-key-rotation rolls back or isolates pending keys so neither the interrupted thread nor any scheduled successor observes mixed or foreign key material.
 * **Second watchdog after abandonment (`fos-yr6x`):** Reentry latch and retirement trampoline ensure the abandoned stack is permanently retired and a second watchdog fires cleanly onto the active replacement context.
@@ -153,7 +217,8 @@ refuse the call. No other slots are executable stubs in this image.
 2. **Noncanonical return and privilege-transition rejection (`fos-10ij`):** Attempt `SYSRET` and `IRETQ` (`x86_64`, 48-bit & 57-bit) and `ERET` (`aarch64`) with canonical valid contexts (pass), noncanonical `rip`/`rcx`/`rsp`, ring-0 selectors, `IOPL != 0`, `IF == 0`, modified contexts forced onto checked `IRETQ`, and off-gateway native traps (all fail closed before transition).
 3. **SMAP `AC=1`, hostile `GS`, and nested NMI across both sides of `SWAPGS` (`fos-n1sn`):** Inject interrupts and nested NMIs during `UserCopy` (`AC=1`) at user mode, pre-`SWAPGS` entry, post-`SWAPGS` kernel body, and pre-`SWAPGS` exit with hostile kernel-shaped user `GS` values; verify `CLAC` on every entry, exact `GS` restoration, selective `AC` restoration only to the matching `UserCopy` window, coalesced nested NMIs without landing-frame clobber, and oracle detection of a seeded `AC` leak or `GS` swap mismatch.
 4. **Interrupted key transition (`fos-vggb`):** Inject an interrupt at every phase of key rotation/context switch; verify the resumed thread retains exclusively its own active keys and zero foreign key bytes survive.
-5. **Second watchdog after abandonment (`fos-yr6x`):** Trigger a watchdog NMI that abandons a hung component/context through the architectural `IRETQ` retirement trampoline, switch to a fresh context, and trigger a second watchdog; verify the abandoned stack is never resumed and the second watchdog fires cleanly.
+5. **Loaded program on both guests (`fos-jotdz`):** Host tests refuse each malformed `LoadedImage` before mapping, accept only exact call-gateway sites, and install, recheck and retire the exact leaves on both ISAs. Both QEMU suites require one `FOS_PROC:exit arch=<isa> attempt=<attempt> pages=5 yields=2 status=0 ok` line on every passing boot and none on a refused one. The program checks its stack, auxiliary vector, data and zero pages, then every register it must keep across each `thread_yield`, so a register clobber or a wrong resume site makes it exit with a nonzero status.
+6. **Second watchdog after abandonment (`fos-yr6x`):** Trigger a watchdog NMI that abandons a hung component/context through the architectural `IRETQ` retirement trampoline, switch to a fresh context, and trigger a second watchdog; verify the abandoned stack is never resumed and the second watchdog fires cleanly.
 
 ## Open questions
 

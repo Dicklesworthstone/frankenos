@@ -32,6 +32,7 @@ fn el0_gateway_requires_lower_el_fault_yield_and_checked_exit() {
         far: image.info,
         value: image.info,
         mask: 0,
+        regs: [0; 31],
     };
     let yielded = UserTrap {
         pc: image.gateway + 160 + 4,
@@ -41,6 +42,7 @@ fn el0_gateway_requires_lower_el_fault_yield_and_checked_exit() {
         far: 0,
         value: 42,
         mask: 0,
+        regs: [0; 31],
     };
     // A new table starts at generation one, independent of the retired
     // slot zero in the supervisor's table. Its copy occupies slot one.

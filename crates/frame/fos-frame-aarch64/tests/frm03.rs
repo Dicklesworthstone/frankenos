@@ -4328,3 +4328,404 @@ fn fos_m65l_aarch64_discovery_names_each_listed_processor() {
         (Some(9), Some(1), None)
     );
 }
+
+/// `fos-jotdz`: a loaded image's pages move from Frame's leaves to the
+/// program's and back only through break before make, exactly, and a page
+/// outside Frame's own data, a guard or an unsplit block is refused unchanged.
+#[test]
+fn fos_jotdz_arm_loaded_leaves_break_make_and_retire_exactly() {
+    use fos_frame_aarch64::mmu::*;
+    use fos_frame_api::trap::{LOADED_PAGES, LoadedImage, LoadedPage, PageAccess};
+    let root = 0x4100_0000;
+    let info = 0x4420_8000;
+    let mut tables = EarlyArmTables::empty();
+    // Text is three pages, the last one the call gateway; the window lies in
+    // the guards' split block.
+    tables
+        .build_virt_early(
+            root + 4096,
+            root + 8192,
+            root + 12288,
+            0x441f_f000,
+            0x4420_2000,
+            [0x4420_4000, 0x4420_5000],
+            info,
+        )
+        .unwrap();
+    let base = 0x4421_0000;
+    let mut pages = [None; LOADED_PAGES];
+    for (i, access) in [
+        PageAccess::Read,
+        PageAccess::ReadExecute,
+        PageAccess::ReadWrite,
+        PageAccess::ReadWrite,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        pages[i] = Some(LoadedPage {
+            base: base + 4096 * i as u64,
+            access,
+        });
+    }
+    let image = LoadedImage {
+        pages,
+        stack: base + 8 * 4096,
+        gateway: 0x4420_1000,
+        entry: base + 0x1000,
+        sp: base + 9 * 4096 - 0x50,
+    };
+    let leaf = |t: &EarlyArmTables, addr: u64| t.l3_a.entries[((addr >> 12) & 511) as usize];
+    let snapshot = |t: &EarlyArmTables| {
+        (
+            t.l1.entries,
+            t.l2_ram.entries,
+            t.l3_a.entries,
+            t.l3_b.entries,
+        )
+    };
+    let pristine = snapshot(&tables);
+    let same = |t: &EarlyArmTables| snapshot(t) == pristine;
+    assert!(tables.holds_loaded(root, &image, LoadedLeaves::Kernel));
+    assert!(!tables.maps_loaded(root, &image));
+    // Making before breaking, or breaking from the wrong leaves, changes nothing.
+    assert!(
+        tables
+            .make_loaded(root, &image, LoadedLeaves::User)
+            .is_err()
+    );
+    assert!(
+        tables
+            .break_loaded(root, &image, LoadedLeaves::User)
+            .is_err()
+    );
+    assert!(same(&tables));
+
+    tables
+        .break_loaded(root, &image, LoadedLeaves::Kernel)
+        .unwrap();
+    let named = [
+        base,
+        base + 4096,
+        base + 8192,
+        base + 12288,
+        image.stack,
+        image.gateway,
+    ];
+    for addr in named {
+        assert_eq!(leaf(&tables, addr), 0, "{addr:#x}");
+    }
+    // Only the named leaves were broken.
+    let mut expect = pristine.2;
+    for addr in named {
+        expect[((addr >> 12) & 511) as usize] = 0;
+    }
+    assert_eq!(tables.l3_a.entries, expect);
+    assert_eq!(
+        (
+            tables.l1.entries,
+            tables.l2_ram.entries,
+            tables.l3_b.entries
+        ),
+        (pristine.0, pristine.1, pristine.3)
+    );
+    assert!(
+        tables
+            .break_loaded(root, &image, LoadedLeaves::Kernel)
+            .is_err()
+    );
+
+    tables
+        .make_loaded(root, &image, LoadedLeaves::User)
+        .unwrap();
+    assert!(tables.maps_loaded(root, &image));
+    let user = DESC_VALID
+        | DESC_TABLE_OR_PAGE
+        | DESC_AF
+        | DESC_ATTR_NORMAL
+        | DESC_SH_INNER
+        | DESC_NG
+        | DESC_PXN
+        | DESC_AP_USER;
+    assert_eq!(leaf(&tables, base), base | user | DESC_UXN | DESC_AP_RO_EL1);
+    assert_eq!(
+        leaf(&tables, base + 4096),
+        (base + 4096) | user | DESC_AP_RO_EL1
+    );
+    assert_eq!(leaf(&tables, base + 8192), (base + 8192) | user | DESC_UXN);
+    assert_eq!(
+        leaf(&tables, base + 12288),
+        (base + 12288) | user | DESC_UXN
+    );
+    assert_eq!(leaf(&tables, image.stack), image.stack | user | DESC_UXN);
+    assert_eq!(
+        leaf(&tables, image.gateway),
+        image.gateway | user | DESC_AP_RO_EL1
+    );
+    // No user leaf is both writable and executable at EL0, none executes at EL1.
+    for addr in named {
+        let l = leaf(&tables, addr);
+        assert!(
+            l & DESC_PXN != 0 && (l & DESC_AP_RO_EL1 != 0 || l & DESC_UXN != 0),
+            "{addr:#x}"
+        );
+    }
+    // The unnamed window pages stay Frame's.
+    for i in 4..8 {
+        let addr = base + 4096 * i;
+        assert_eq!(
+            leaf(&tables, addr),
+            pristine.2[((addr >> 12) & 511) as usize]
+        );
+    }
+    assert!(
+        tables
+            .break_loaded(root, &image, LoadedLeaves::Kernel)
+            .is_err()
+    );
+    assert!(!tables.holds_loaded(root, &image, LoadedLeaves::Kernel));
+
+    tables
+        .break_loaded(root, &image, LoadedLeaves::User)
+        .unwrap();
+    tables
+        .make_loaded(root, &image, LoadedLeaves::Kernel)
+        .unwrap();
+    assert!(same(&tables));
+
+    // A page on BootInfo, on text, on a guard or in an unsplit block, and a
+    // gateway on a data page, are refused with the tables unchanged.
+    let with_page = |addr: u64| {
+        let mut bad = image;
+        bad.pages[3] = Some(LoadedPage {
+            base: addr,
+            access: PageAccess::ReadWrite,
+        });
+        bad
+    };
+    for bad in [
+        with_page(info),
+        with_page(0x441f_f000),
+        with_page(0x4420_4000),
+        with_page(0x4460_0000),
+        LoadedImage {
+            gateway: base + 5 * 4096,
+            ..image
+        },
+        LoadedImage {
+            stack: 0x4460_1000,
+            ..image
+        },
+    ] {
+        assert!(
+            tables
+                .break_loaded(root, &bad, LoadedLeaves::Kernel)
+                .is_err(),
+            "{bad:?}"
+        );
+        assert!(!tables.maps_loaded(root, &bad));
+        assert!(same(&tables), "{bad:?}");
+    }
+    // Make never reports a layout it did not install: an image naming one
+    // page twice, with two accesses, overwrites the first leaf.
+    let mut twice = image;
+    twice.pages[3] = Some(LoadedPage {
+        base,
+        access: PageAccess::ReadWrite,
+    });
+    tables
+        .break_loaded(root, &image, LoadedLeaves::Kernel)
+        .unwrap();
+    assert!(
+        tables
+            .make_loaded(root, &twice, LoadedLeaves::User)
+            .is_err()
+    );
+}
+
+/// `fos-jotdz`: the loaded program enters with only the gateway in X0,
+/// resumes every register after `thread_yield` with a zero result, and any
+/// other site, syndrome or saved state stops it.
+#[test]
+fn fos_jotdz_arm_loaded_entry_resume_and_stops_are_exact() {
+    use fos_frame_aarch64::vectors::{
+        EntryPlan, SVC_SYNDROME, UserTrap, loaded_resume, loaded_start, loaded_stop,
+    };
+    use fos_frame_api::trap::{
+        LOADED_PAGES, LoadedImage, LoadedPage, LoadedStop, PageAccess, THREAD_EXIT_ID,
+        THREAD_YIELD_ID,
+    };
+    let base = 0x4421_0000;
+    let gateway = 0x4420_1000;
+    let mut pages = [None; LOADED_PAGES];
+    pages[1] = Some(LoadedPage {
+        base: base + 0x1000,
+        access: PageAccess::ReadExecute,
+    });
+    let image = LoadedImage {
+        pages,
+        stack: base + 0x8000,
+        gateway,
+        entry: base + 0x1010,
+        sp: base + 0x8FB0,
+    };
+    let (plan, regs) = loaded_start(&image).unwrap();
+    assert_eq!(
+        plan,
+        EntryPlan {
+            pc: image.entry,
+            sp: image.sp
+        }
+    );
+    let mut expected = [0; 31];
+    expected[0] = gateway;
+    assert_eq!(regs, expected);
+    for bad in [
+        LoadedImage {
+            entry: 0xFFFF_0000_0000_1000,
+            ..image
+        },
+        LoadedImage {
+            entry: image.entry + 2,
+            ..image
+        },
+        LoadedImage {
+            sp: image.sp + 8,
+            ..image
+        },
+    ] {
+        assert_eq!(loaded_start(&bad), None, "{bad:?}");
+    }
+
+    let mut saved = [0u64; 31];
+    for (i, word) in saved.iter_mut().enumerate() {
+        *word = 0x0101_0101_0101_0101 * (i as u64 + 1);
+    }
+    let yielded = UserTrap {
+        pc: gateway + 160 + 4,
+        sp: image.sp,
+        status: 0x6000_0000, // Z and C set: EL0t, nothing masked
+        syndrome: SVC_SYNDROME,
+        far: 0x1234,
+        value: saved[0],
+        mask: saved[1],
+        regs: saved,
+    };
+    let root = 0x4100_0000;
+    assert_eq!(
+        loaded_stop(&image, &yielded, root),
+        LoadedStop::Call {
+            root,
+            id: THREAD_YIELD_ID,
+            instruction: gateway + 160,
+            argument: saved[0],
+        }
+    );
+    let (plan, regs) = loaded_resume(&image, &yielded).unwrap();
+    assert_eq!(
+        plan,
+        EntryPlan {
+            pc: gateway + 164,
+            sp: image.sp
+        }
+    );
+    let mut restored = saved;
+    restored[0] = 0;
+    assert_eq!(regs, restored);
+    let exited = UserTrap {
+        pc: gateway + 144 + 4,
+        value: 5,
+        ..yielded
+    };
+    assert_eq!(
+        loaded_stop(&image, &exited, root),
+        LoadedStop::Call {
+            root,
+            id: THREAD_EXIT_ID,
+            instruction: gateway + 144,
+            argument: 5,
+        }
+    );
+    assert_eq!(loaded_resume(&image, &exited), None);
+    // `BLR` to a stub on a BTI processor leaves BTYPE in SPSR: still a call,
+    // and the resume clears it.
+    let branched = UserTrap {
+        status: 0x6000_0800,
+        ..yielded
+    };
+    assert_eq!(
+        loaded_stop(&image, &branched, root),
+        loaded_stop(&image, &yielded, root)
+    );
+    assert_eq!(
+        loaded_resume(&image, &branched),
+        loaded_resume(&image, &yielded)
+    );
+    for trap in [
+        // The fixed gateway's close slot, an off-by-one site, the program page.
+        UserTrap {
+            pc: gateway + 16 + 4,
+            ..yielded
+        },
+        UserTrap {
+            pc: gateway + 160 + 8,
+            ..yielded
+        },
+        UserTrap {
+            pc: image.entry + 4,
+            ..yielded
+        },
+        UserTrap { pc: 2, ..yielded },
+        // A data abort, an SVC with an immediate, a masked or EL1 state.
+        UserTrap {
+            syndrome: 0x9200_000f,
+            ..yielded
+        },
+        UserTrap {
+            syndrome: SVC_SYNDROME | 1,
+            ..yielded
+        },
+        UserTrap {
+            status: 0x3c0,
+            ..yielded
+        },
+        UserTrap {
+            status: 0x5,
+            ..yielded
+        },
+        // SSBS, PAN and single-step state are not the program's to change.
+        UserTrap {
+            status: 0x6000_1000,
+            ..yielded
+        },
+        UserTrap {
+            status: 0x40_0000,
+            ..yielded
+        },
+        UserTrap {
+            status: 0x20_0000,
+            ..yielded
+        },
+    ] {
+        assert_eq!(
+            loaded_stop(&image, &trap, root),
+            LoadedStop::Refused {
+                pc: trap.pc,
+                syndrome: trap.syndrome
+            },
+            "{trap:?}"
+        );
+        assert_eq!(loaded_resume(&image, &trap), None, "{trap:?}");
+    }
+    // A resume at a misaligned SP is refused even at an exact stub.
+    assert_eq!(
+        loaded_resume(
+            &image,
+            &UserTrap {
+                sp: image.sp + 8,
+                ..yielded
+            }
+        ),
+        None
+    );
+}

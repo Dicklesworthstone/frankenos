@@ -20,6 +20,7 @@ pub const ADDR_MASK_4K: u64 = 0x000F_FFFF_FFFF_F000;
 pub const ADDR_MASK_2M: u64 = 0x000F_FFFF_FFE0_0000;
 
 use crate::user::UserImage;
+use fos_frame_api::trap::{LOADED_WINDOW, LoadedImage, PageAccess};
 
 /// A link into this bundle. U grants nothing without a user leaf, and the CPU
 /// sets A on links it walks, so neither bit decides whether the link is ours.
@@ -164,8 +165,9 @@ pub struct EarlyPageTables {
     pub pt_dev: PageTable,
 }
 
-/// Pages from the user data address: stack, control page, file window.
-pub const USER_DATA_PAGES: u64 = 3;
+/// Pages from the user data address: stack, control page, file window, then
+/// the loaded program's window (`fos-jotdz`).
+pub const USER_DATA_PAGES: u64 = 3 + LOADED_WINDOW as u64;
 /// A 4 KiB leaf's uncached bits: PAT entry 3.
 const UNCACHED: u64 = PTE_WRITE_THROUGH | PTE_CACHE_DISABLE;
 
@@ -401,6 +403,106 @@ impl EarlyPageTables {
             && user_leaves(image).iter().all(|&(addr, leaf)| {
                 user_path(addr) && self.leaf(root, addr).map(|found| found & !hw) == Some(leaf)
             })
+    }
+
+    /// The leaves a loaded program needs (`fos-jotdz`): each image page with
+    /// its own access, the stack RW+NX and the call gateway RX, all user and
+    /// non-global, beside the supervisor identity leaf each one replaces.
+    fn loaded_leaves(image: &LoadedImage) -> impl Iterator<Item = (u64, u64, u64)> + '_ {
+        let user = PTE_PRESENT | PTE_USER;
+        let data = PTE_PRESENT | PTE_WRITABLE | PTE_NO_EXECUTE;
+        image
+            .image_pages()
+            .map(move |page| {
+                let access = match page.access {
+                    PageAccess::Read => PTE_NO_EXECUTE,
+                    PageAccess::ReadExecute => 0,
+                    PageAccess::ReadWrite => PTE_WRITABLE | PTE_NO_EXECUTE,
+                };
+                (page.base, page.base | data, page.base | user | access)
+            })
+            .chain([
+                (
+                    image.stack,
+                    image.stack | data,
+                    image.stack | user | PTE_WRITABLE | PTE_NO_EXECUTE,
+                ),
+                (
+                    image.gateway,
+                    image.gateway | PTE_PRESENT,
+                    image.gateway | user,
+                ),
+            ])
+    }
+
+    /// Write one user or supervisor leaf of the user data or text windows
+    /// and mark the links above it user.
+    fn set_window_leaf(&mut self, root: u64, addr: u64, leaf: u64) {
+        let (gb, pd) = ((addr >> 30) as usize, ((addr >> 21) & 511) as usize);
+        let upper = self.pt_b_holds(root, addr);
+        self.pml4.entries[0] |= PTE_USER;
+        self.pdpt.entries[gb] |= PTE_USER;
+        self.pds[gb].entries[pd] |= PTE_USER;
+        let table = if upper {
+            &mut self.pt_b
+        } else {
+            &mut self.pt_a
+        };
+        table.entries[((addr >> 12) & 511) as usize] = leaf;
+    }
+
+    /// Map a validated loaded program with CR3 live; the caller flushes the
+    /// TLB. Every page must still hold exactly the supervisor leaf it
+    /// replaces, or nothing changes.
+    pub fn install_loaded(&mut self, root: u64, image: &LoadedImage) -> Result<(), PagingError> {
+        let hw = PTE_ACCESSED | PTE_DIRTY;
+        for (addr, supervisor, _) in Self::loaded_leaves(image) {
+            if self.leaf(root, addr).map(|leaf| leaf & !hw) != Some(supervisor) {
+                return Err(PagingError::OutOfEarlyIdentityRange);
+            }
+        }
+        for (addr, _, leaf) in Self::loaded_leaves(image) {
+            self.set_window_leaf(root, addr, leaf);
+        }
+        if !self.maps_loaded(root, image) {
+            return Err(PagingError::WritableAndExecutable);
+        }
+        Ok(())
+    }
+
+    /// Recheck each loaded leaf and the user links above it at every entry.
+    pub fn maps_loaded(&self, root: u64, image: &LoadedImage) -> bool {
+        let hw = PTE_ACCESSED | PTE_DIRTY;
+        Self::loaded_leaves(image).all(|(addr, _, leaf)| {
+            let (gb, pd) = ((addr >> 30) as usize, ((addr >> 21) & 511) as usize);
+            addr < 3 << 30
+                && [
+                    self.pml4.entries[0],
+                    self.pdpt.entries[gb],
+                    self.pds[gb].entries[pd],
+                ]
+                .iter()
+                .all(|link| link & PTE_USER != 0)
+                && self.leaf(root, addr).map(|found| found & !hw) == Some(leaf)
+        })
+    }
+
+    /// Return every loaded page to its supervisor identity leaf; the caller
+    /// flushes the TLB before scrubbing the frames.
+    pub fn retire_loaded(&mut self, root: u64, image: &LoadedImage) -> Result<(), PagingError> {
+        if !self.maps_loaded(root, image) {
+            return Err(PagingError::OutOfEarlyIdentityRange);
+        }
+        for (addr, supervisor, _) in Self::loaded_leaves(image) {
+            self.set_window_leaf(root, addr, supervisor);
+        }
+        let hw = PTE_ACCESSED | PTE_DIRTY;
+        if !Self::loaded_leaves(image)
+            .all(|(addr, supervisor, _)| self.leaf(root, addr).map(|l| l & !hw) == Some(supervisor))
+        {
+            return Err(PagingError::OutOfEarlyIdentityRange);
+        }
+        Ok(())
     }
 
     /// The 4 KiB leaf for `addr`, following only links into this bundle.

@@ -1381,3 +1381,347 @@ fn fos_dan_masked_already_due_exact_one_wake_wheel_and_irq_cx() {
         })
     );
 }
+
+/// `fos-jotdz`: a loaded program's layout is refused before mapping unless
+/// every page is aligned, distinct and inside the window, the gateway is
+/// Frame's, the entry is executable and the SP lies in the stack page; only
+/// the two exact call-gateway stubs are calls.
+#[test]
+fn fos_jotdz_loaded_image_layout_and_call_sites() {
+    use fos_frame_api::trap::{
+        LOADED_PAGES, LoadedError, LoadedImage, LoadedPage, PageAccess, THREAD_EXIT_ID,
+        THREAD_YIELD_ID,
+    };
+    const WINDOW: core::ops::Range<u64> = 0x10_0000..0x10_9000;
+    const GATEWAY: u64 = 0x18_0000;
+    let page = |base, access| Some(LoadedPage { base, access });
+    let mut pages = [None; LOADED_PAGES];
+    pages[0] = page(0x10_0000, PageAccess::Read);
+    pages[1] = page(0x10_1000, PageAccess::ReadExecute);
+    pages[2] = page(0x10_2000, PageAccess::ReadWrite);
+    let good = LoadedImage {
+        pages,
+        stack: 0x10_8000,
+        gateway: GATEWAY,
+        entry: 0x10_1040,
+        sp: 0x10_8FB0,
+    };
+    let check = |image: LoadedImage| image.validate(WINDOW, GATEWAY);
+    assert_eq!(check(good), Ok(()));
+    let with = |i: usize, p: Option<LoadedPage>| {
+        let mut image = good;
+        image.pages[i] = p;
+        image
+    };
+
+    // Pages: none, unaligned, outside the window, repeated; the gateway.
+    assert_eq!(
+        check(LoadedImage {
+            pages: [None; LOADED_PAGES],
+            ..good
+        }),
+        Err(LoadedError::Empty)
+    );
+    assert_eq!(
+        check(with(3, page(0x10_3008, PageAccess::Read))),
+        Err(LoadedError::Unaligned(0x10_3008))
+    );
+    for outside in [0xF_F000, 0x10_9000, GATEWAY] {
+        assert_eq!(
+            check(with(3, page(outside, PageAccess::Read))),
+            Err(LoadedError::Outside(outside)),
+            "{outside:#x}"
+        );
+    }
+    assert_eq!(check(with(7, page(0x10_7000, PageAccess::Read))), Ok(()));
+    assert_eq!(
+        check(LoadedImage {
+            stack: 0x10_8008,
+            ..good
+        }),
+        Err(LoadedError::Unaligned(0x10_8008))
+    );
+    assert_eq!(
+        check(LoadedImage {
+            stack: 0x10_9000,
+            ..good
+        }),
+        Err(LoadedError::Outside(0x10_9000))
+    );
+    for repeated in [0x10_1000, 0x10_8000] {
+        assert_eq!(
+            check(with(7, page(repeated, PageAccess::Read))),
+            Err(LoadedError::Repeated(repeated)),
+            "{repeated:#x}"
+        );
+    }
+    assert_eq!(
+        check(LoadedImage {
+            stack: 0x10_2000,
+            ..good
+        }),
+        Err(LoadedError::Repeated(0x10_2000))
+    );
+    for gateway in [GATEWAY + 0x1000, 0x10_3000, 0] {
+        assert_eq!(
+            check(LoadedImage { gateway, ..good }),
+            Err(LoadedError::Gateway(gateway)),
+            "{gateway:#x}"
+        );
+    }
+
+    // The entry must lie in an executable page, the SP in the stack page.
+    for entry in [0x10_0040, 0x10_2010, 0x10_0FFF, 0x10_3000, GATEWAY + 160] {
+        assert_eq!(
+            check(LoadedImage { entry, ..good }),
+            Err(LoadedError::Entry(entry)),
+            "{entry:#x}"
+        );
+    }
+    for entry in [0x10_1000, 0x10_1FFF] {
+        assert_eq!(check(LoadedImage { entry, ..good }), Ok(()), "{entry:#x}");
+    }
+    for sp in [0x10_8000, 0x10_8FF8, 0x10_9010, 0x10_7FF0, 0x10_8008] {
+        assert_eq!(
+            check(LoadedImage { sp, ..good }),
+            Err(LoadedError::Stack(sp)),
+            "{sp:#x}"
+        );
+    }
+    for sp in [0x10_8010, 0x10_9000] {
+        assert_eq!(check(LoadedImage { sp, ..good }), Ok(()), "{sp:#x}");
+    }
+
+    // Only the yield and exit stubs of the call gateway are calls.
+    assert_eq!(good.call_at(GATEWAY + 160), Some(THREAD_YIELD_ID));
+    assert_eq!(good.call_at(GATEWAY + 144), Some(THREAD_EXIT_ID));
+    for site in [
+        GATEWAY + 16,
+        GATEWAY + 32,
+        GATEWAY + 161,
+        GATEWAY + 143,
+        GATEWAY + 4096 + 160,
+        0x10_1000 + 160,
+    ] {
+        assert_eq!(good.call_at(site), None, "{site:#x}");
+    }
+    let gateway = good.call_gateway();
+    assert!(gateway.sealed_rx_only && !gateway.writable);
+    assert_eq!((gateway.base, gateway.len), (GATEWAY, 4096));
+    assert_eq!(gateway.stubs.iter().flatten().count(), 2);
+}
+
+/// `fos-jotdz`: Frame's record accepts only start, yields, one exit and one
+/// retire in that order, and prints the line only when it is complete.
+#[test]
+fn fos_jotdz_loaded_record_order_and_line() {
+    use fos_frame_api::trap::{
+        LOADED_PAGES, LoadedImage, LoadedPage, LoadedRecord, LoadedStep, LoadedStop, PageAccess,
+        THREAD_EXIT_ID, THREAD_YIELD_ID,
+    };
+    let mut pages = [None; LOADED_PAGES];
+    for (i, access) in [
+        PageAccess::Read,
+        PageAccess::ReadExecute,
+        PageAccess::ReadWrite,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        pages[i] = Some(LoadedPage {
+            base: 0x10_0000 + 0x1000 * i as u64,
+            access,
+        });
+    }
+    let image = LoadedImage {
+        pages,
+        stack: 0x10_8000,
+        gateway: 0x18_0000,
+        entry: 0x10_1000,
+        sp: 0x10_8FB0,
+    };
+    let call = |id, argument| LoadedStop::Call {
+        root: 0x9000,
+        id,
+        instruction: 0x18_0000 + 16 * u64::from(id),
+        argument,
+    };
+    let refused = LoadedStop::Refused {
+        pc: 0x10_1000,
+        syndrome: 6 << 32,
+    };
+    let line = |record: &LoadedRecord| {
+        let mut out = String::new();
+        record.write_line(&mut out, "x86_64", "a-1").map(|()| out)
+    };
+
+    let mut record = LoadedRecord::default();
+    assert_eq!(line(&record), Err("reason=loaded_incomplete"));
+    record
+        .apply(LoadedStep::Start(image, &[]), call(THREAD_YIELD_ID, 7))
+        .unwrap();
+    record
+        .apply(LoadedStep::AfterYield, call(THREAD_YIELD_ID, 0))
+        .unwrap();
+    assert_eq!(line(&record), Err("reason=loaded_incomplete"));
+    // A second start while the program runs.
+    assert_eq!(
+        record.apply(LoadedStep::Start(image, &[]), call(THREAD_YIELD_ID, 0)),
+        Err("reason=loaded_order")
+    );
+    record
+        .apply(LoadedStep::AfterYield, call(THREAD_EXIT_ID, 3))
+        .unwrap();
+    assert!(!record.complete());
+    assert_eq!(
+        record.apply(LoadedStep::AfterYield, call(THREAD_YIELD_ID, 0)),
+        Err("reason=loaded_order")
+    );
+    record
+        .apply(LoadedStep::Retire, LoadedStop::Retired)
+        .unwrap();
+    assert!(record.complete());
+    assert_eq!(
+        line(&record).unwrap(),
+        "FOS_PROC:exit arch=x86_64 attempt=a-1 pages=4 yields=2 status=3 ok\n"
+    );
+    assert_eq!(
+        record.apply(LoadedStep::Retire, LoadedStop::Retired),
+        Err("reason=loaded_order")
+    );
+    assert_eq!(
+        record.apply(LoadedStep::Start(image, &[]), call(THREAD_YIELD_ID, 0)),
+        Err("reason=loaded_order")
+    );
+
+    // Out of order from the start: a resume, a retire, a mismatched stop.
+    for (step, stop) in [
+        (LoadedStep::AfterYield, call(THREAD_YIELD_ID, 0)),
+        (LoadedStep::Retire, LoadedStop::Retired),
+        (LoadedStep::Start(image, &[]), LoadedStop::Retired),
+    ] {
+        assert_eq!(
+            LoadedRecord::default().apply(step, stop),
+            Err("reason=loaded_order"),
+            "{step:?} {stop:?}"
+        );
+    }
+
+    // A refused stop or an unknown call never completes, even once retired.
+    for stop in [refused, call(1, 0)] {
+        let mut record = LoadedRecord::default();
+        record.apply(LoadedStep::Start(image, &[]), stop).unwrap();
+        assert_eq!(
+            record.apply(LoadedStep::AfterYield, call(THREAD_EXIT_ID, 0)),
+            Err("reason=loaded_order"),
+            "{stop:?}"
+        );
+        record
+            .apply(LoadedStep::Retire, LoadedStop::Retired)
+            .unwrap();
+        assert!(!record.complete(), "{stop:?}");
+        assert_eq!(line(&record), Err("reason=loaded_incomplete"));
+    }
+    // An exit without a retire, and a retire with no exit, are incomplete.
+    let mut record = LoadedRecord::default();
+    record
+        .apply(LoadedStep::Start(image, &[]), call(THREAD_EXIT_ID, 0))
+        .unwrap();
+    assert!(!record.complete());
+    let mut record = LoadedRecord::default();
+    record
+        .apply(LoadedStep::Start(image, &[]), call(THREAD_YIELD_ID, 0))
+        .unwrap();
+    record
+        .apply(LoadedStep::Retire, LoadedStop::Retired)
+        .unwrap();
+    assert!(!record.complete());
+    // A record whose fields say both exited and refused is not complete.
+    let record = LoadedRecord {
+        pages: 4,
+        yields: 2,
+        status: Some(0),
+        refused: true,
+        retired: true,
+    };
+    assert!(!record.complete());
+    assert_eq!(line(&record), Err("reason=loaded_incomplete"));
+}
+
+/// `fos-jotdz`: Frame copies composed pages into its window only for an
+/// image that fits it, with one page of bytes per window page and every
+/// unnamed page zero.
+#[test]
+fn fos_jotdz_loaded_window_accepts_only_exact_composed_pages() {
+    use fos_frame_api::trap::{
+        LOADED_PAGES, LOADED_WINDOW, LoadedError, LoadedImage, LoadedPage, LoadedWindow, PageAccess,
+    };
+    let window = LoadedWindow {
+        base: 0x20_0000,
+        gateway: 0x18_0000,
+    };
+    assert_eq!(window.range(), 0x20_0000..0x20_9000);
+    assert_eq!(LoadedWindow::BYTES, LOADED_WINDOW * 4096);
+    assert_eq!(window.index(0x20_0000), Some(0));
+    assert_eq!(window.index(0x20_8000), Some(8));
+    for outside in [0x20_9000, 0x1F_F000, 0x20_0008] {
+        assert_eq!(window.index(outside), None, "{outside:#x}");
+    }
+    let mut pages = [None; LOADED_PAGES];
+    pages[1] = Some(LoadedPage {
+        base: 0x20_1000,
+        access: PageAccess::ReadExecute,
+    });
+    let image = LoadedImage {
+        pages,
+        stack: 0x20_8000,
+        gateway: window.gateway,
+        entry: 0x20_1000,
+        sp: 0x20_8FF0,
+    };
+    let mut bytes = vec![0u8; LoadedWindow::BYTES];
+    bytes[0x1000] = 0xC3;
+    bytes[0x8FF0] = 1;
+    assert_eq!(window.accepts(&image, &bytes), Ok(()));
+    assert_eq!(
+        window.accepts(&image, &bytes[..LoadedWindow::BYTES - 1]),
+        Err(LoadedError::Composed(LoadedWindow::BYTES as u64 - 1))
+    );
+    let mut longer = bytes.clone();
+    longer.push(0);
+    assert_eq!(
+        window.accepts(&image, &longer),
+        Err(LoadedError::Composed(LoadedWindow::BYTES as u64 + 1))
+    );
+    // A byte on a page the image does not name, first or last.
+    for (offset, page) in [(0, 0x20_0000), (0x7FFF, 0x20_7000), (0x2000, 0x20_2000)] {
+        let mut hidden = bytes.clone();
+        hidden[offset] = 1;
+        assert_eq!(
+            window.accepts(&image, &hidden),
+            Err(LoadedError::Composed(page)),
+            "{offset:#x}"
+        );
+    }
+    // The image itself is checked against the window and gateway first.
+    assert_eq!(
+        window.accepts(
+            &LoadedImage {
+                stack: 0x20_9000,
+                ..image
+            },
+            &bytes
+        ),
+        Err(LoadedError::Outside(0x20_9000))
+    );
+    assert_eq!(
+        window.accepts(
+            &LoadedImage {
+                gateway: 0x18_1000,
+                ..image
+            },
+            &bytes
+        ),
+        Err(LoadedError::Gateway(0x18_1000))
+    );
+}

@@ -13,11 +13,14 @@ use crate::cpuid::{RawCpuid, X86Features};
 use crate::entropy::condition_boot_entropy;
 use crate::idt::{Idt, VECTOR_BP, VECTOR_MSIX, VECTOR_PF, VECTOR_SPURIOUS, VECTOR_TIMER};
 use crate::markers::{MarkerBuf, format_marker};
-use crate::paging::{ADDR_MASK_4K, EarlyPageTables};
+use crate::paging::{ADDR_MASK_4K, EarlyPageTables, PagingError, USER_DATA_PAGES};
 use crate::smp;
 use crate::user::{self, Tss, UserImage, UserStep, UserTrap};
 use fos_frame_api::time::{IrqController, IrqCx, IrqLine};
-use fos_frame_api::trap::{UserReturnPlan, UserStop};
+use fos_frame_api::trap::{
+    LoadedImage, LoadedRecord, LoadedStep, LoadedStop, LoadedWindow, THREAD_YIELD_ID,
+    UserReturnPlan, UserStop,
+};
 use fos_frame_mm::{BootPages, BootStacks};
 const COM1_DATA: u16 = 0x3F8;
 const COM1_IER: u16 = 0x3F9;
@@ -99,10 +102,14 @@ static IRQS: BootCell<IrqController> = BootCell::new(IrqController::new());
 
 static GDT: BootCell<[u64; 7]> = BootCell::new([0; 7]);
 static TSS: BootCell<Tss> = BootCell::new(Tss::new());
-// Reserve stack, immutable control page and a virtual file window. The last
-// backing frame stays reserved even when the window aliases the bootfs body.
-// Access the window only by virtual address after the root switch.
-static USER_DATA: BootCell<[AlignedPage; 3]> = BootCell::new([const { AlignedPage([0; 4096]) }; 3]);
+// Reserve stack, immutable control page and a virtual file window, then the
+// loaded program's window (`fos-jotdz`). The file window's backing frame
+// stays reserved even when it aliases the bootfs body. Access the file window
+// only by virtual address after the root switch.
+static USER_DATA: BootCell<[AlignedPage; USER_DATA_PAGES as usize]> =
+    BootCell::new([const { AlignedPage([0; 4096]) }; USER_DATA_PAGES as usize]);
+/// The loaded window's first page among [`USER_DATA`].
+const LOADED_FIRST: usize = 3;
 static USER_TRAP: BootCell<UserTrap> = BootCell::new(UserTrap {
     pc: 0,
     sp: 0,
@@ -111,6 +118,7 @@ static USER_TRAP: BootCell<UserTrap> = BootCell::new(UserTrap {
     far: 0,
     value: 0,
     mask: 0,
+    regs: [0; 16],
 });
 /// The kernel continuation of the one ring-3 entry in flight, or zero.
 static KERNEL_RSP: AtomicU64 = AtomicU64::new(0);
@@ -184,6 +192,7 @@ fn retire_user(f: &mut PfFrame, vector: u8, far: u64) -> bool {
             far,
             value: f.rax,
             mask: 0,
+            regs: [0; 16],
         };
     }
     f.rip = fos_x86_user_resume as *const () as usize as u64;
@@ -441,25 +450,47 @@ mod user_stubs {
         "push r15",
         "mov [rip + {kernel_rsp}], rsp",
         "mov [rip + {tss} + {rsp0}], rsp",
-        "mov rax, rcx",
-        "test edi, edi",
+        // RDI names the 16 registers to install, in encoding order.
+        "test ecx, ecx",
         "jnz 2f",
         "push {udata}",
         "push rdx",
         "push {rflags}",
         "push {ucode}",
         "push rsi",
-        ".irp r,ebx,ecx,edx,esi,edi,ebp,r8d,r9d,r10d,r11d,r12d,r13d,r14d,r15d",
-        "xor \\r, \\r",
-        ".endr",
+        "mov rax, [rdi]",
+        "mov rcx, [rdi + 8]",
+        "mov rdx, [rdi + 16]",
+        "mov rbx, [rdi + 24]",
+        "mov rbp, [rdi + 40]",
+        "mov rsi, [rdi + 48]",
+        "mov r8, [rdi + 64]",
+        "mov r9, [rdi + 72]",
+        "mov r10, [rdi + 80]",
+        "mov r11, [rdi + 88]",
+        "mov r12, [rdi + 96]",
+        "mov r13, [rdi + 104]",
+        "mov r14, [rdi + 112]",
+        "mov r15, [rdi + 120]",
+        "mov rdi, [rdi + 56]",
         "iretq",
         "2:",
         "mov rcx, rsi",
         "mov r11d, {rflags}",
         "mov rsp, rdx",
-        ".irp r,ebx,edx,esi,edi,ebp,r8d,r9d,r10d,r12d,r13d,r14d,r15d",
-        "xor \\r, \\r",
-        ".endr",
+        "mov rax, [rdi]",
+        "mov rdx, [rdi + 16]",
+        "mov rbx, [rdi + 24]",
+        "mov rbp, [rdi + 40]",
+        "mov rsi, [rdi + 48]",
+        "mov r8, [rdi + 64]",
+        "mov r9, [rdi + 72]",
+        "mov r10, [rdi + 80]",
+        "mov r12, [rdi + 96]",
+        "mov r13, [rdi + 104]",
+        "mov r14, [rdi + 112]",
+        "mov r15, [rdi + 120]",
+        "mov rdi, [rdi + 56]",
         "sysretq",
 
         ".global fos_x86_syscall_entry",
@@ -470,6 +501,22 @@ mod user_stubs {
         "mov [rip + {trap} + {t_status}], r11",
         "mov [rip + {trap} + {t_value}], rax",
         "mov [rip + {trap} + {t_mask}], rdx",
+        // Every integer register but RSP, in encoding order (`fos-jotdz`).
+        "mov [rip + {trap} + {t_regs}], rax",
+        "mov [rip + {trap} + {t_regs} + 8], rcx",
+        "mov [rip + {trap} + {t_regs} + 16], rdx",
+        "mov [rip + {trap} + {t_regs} + 24], rbx",
+        "mov [rip + {trap} + {t_regs} + 40], rbp",
+        "mov [rip + {trap} + {t_regs} + 48], rsi",
+        "mov [rip + {trap} + {t_regs} + 56], rdi",
+        "mov [rip + {trap} + {t_regs} + 64], r8",
+        "mov [rip + {trap} + {t_regs} + 72], r9",
+        "mov [rip + {trap} + {t_regs} + 80], r10",
+        "mov [rip + {trap} + {t_regs} + 88], r11",
+        "mov [rip + {trap} + {t_regs} + 96], r12",
+        "mov [rip + {trap} + {t_regs} + 104], r13",
+        "mov [rip + {trap} + {t_regs} + 112], r14",
+        "mov [rip + {trap} + {t_regs} + 120], r15",
         "mov qword ptr [rip + {trap} + {t_far}], 0",
         "movabs rax, {syscall}",
         "mov [rip + {trap} + {t_syndrome}], rax",
@@ -594,6 +641,16 @@ mod user_stubs {
         "syscall", // thread_yield, native ABI v0 call 10
         "jmp fos_x86_user_continuation",
         ".balign 4096, 0xcc",
+        // The loaded program's call gateway (`fos-jotdz`): call and return.
+        ".global fos_x86_call_gateway",
+        "fos_x86_call_gateway:",
+        ".fill {exit_offset}, 1, 0xcc",
+        "syscall", // thread_exit, never resumed
+        "ud2",
+        ".fill {yield_gap}, 1, 0xcc",
+        "syscall", // thread_yield, resumed at the RET with every register
+        "ret",
+        ".balign 4096, 0xcc",
 
         kernel_rsp = sym KERNEL_RSP,
         tss = sym TSS,
@@ -606,12 +663,14 @@ mod user_stubs {
         t_far = const offset_of!(UserTrap, far),
         t_value = const offset_of!(UserTrap, value),
         t_mask = const offset_of!(UserTrap, mask),
+        t_regs = const offset_of!(UserTrap, regs),
         udata = const user::USER_DATA,
         ucode = const user::USER_CODE,
         rflags = const user::USER_RFLAGS,
         syscall = const user::SYSCALL_SYNDROME,
         bad_handle = const BAD_HANDLE_RESULT,
         close_offset = const HANDLE_CLOSE_OFFSET,
+        exit_offset = const THREAD_EXIT_OFFSET,
         read_mask = const MAILBOX_READ_MASK,
         exit_gap = const THREAD_EXIT_OFFSET - HANDLE_REPLACE_OFFSET - 16,
         // The exit stub is SYSCALL then UD2: four bytes.
@@ -741,6 +800,7 @@ unsafe extern "C" {
     fn fos_x86_user_resume();
     static fos_x86_user_program: u8;
     static fos_x86_user_gateway: u8;
+    static fos_x86_call_gateway: u8;
     fn fos_x86_bp_stub();
     fn fos_x86_pf_stub();
     fn fos_x86_timer_stub();
@@ -1133,7 +1193,9 @@ fn install_checked_cr3(cfg: &HandoffConfig<'_>, heap: (u64, u64)) -> Result<u64,
             .map_err(|_| "early_page_table_build_failed")?;
         if !cfg.frames.excludes_boot_span(user.program, 4096)
             || !cfg.frames.excludes_boot_span(user.gateway, 4096)
-            || !cfg.frames.excludes_boot_span(user.stack, 3 * 4096)
+            || !cfg
+                .frames
+                .excludes_boot_span(user.stack, USER_DATA_PAGES * 4096)
         {
             return Err("user_frame_overlap");
         }
@@ -1659,6 +1721,8 @@ pub type BspEntry<'a> = &'a mut dyn FnMut(
     &mut dyn FnMut(usize) -> Result<u64, &'static str>,
     &mut dyn core::fmt::Write,
     &mut user::UserEntry<'_>,
+    &mut fos_frame_api::trap::LoadedEntry<'_>,
+    LoadedWindow,
     &BootPages,
     Option<&mut dyn fos_frame_pci::Disk>,
     Option<&mut dyn fos_frame_pci::Nic>,
@@ -1829,6 +1893,7 @@ fn run_workers(
         Ok(Some(claim)) => fos_frame_pci::LentConsole::new(claim, console_pages, LoanPort),
         _ => None,
     };
+    let mut loaded = LoadedRun::default();
     let entered = enter(
         cfg.frames,
         &mut |id| {
@@ -1894,6 +1959,8 @@ fn run_workers(
         },
         out,
         &mut |step| enter_user(step, cfg.boot.is_some()),
+        &mut |step| loaded.step(step),
+        loaded_window(),
         // SAFETY: The BSP finished every store probe. The reserved pages
         // remain supervisor RO+NX under this root for the entire call.
         unsafe { &*HANDOFF.get() },
@@ -1957,7 +2024,19 @@ fn run_workers(
     if let Ok(line) = crate::ecam::printed_line(cfg.attempt, printed) {
         com1_write_str(line.as_str());
     }
+    // `fos-jotdz`: what Frame saw of the loaded program, once it is complete.
+    let mut line = MarkerBuf::new();
+    if loaded
+        .record
+        .write_line(&mut line, "x86_64", cfg.attempt)
+        .is_ok()
+    {
+        com1_write_str(line.as_str());
+    }
     entered?;
+    if !loaded.record.complete() {
+        return Err("reason=loaded_missing");
+    }
     let irqs = TIMER_IRQ_COUNT.load(Ordering::Acquire);
     if irqs != 5 {
         return Err("reason=worker_irq_count");
@@ -1990,25 +2069,9 @@ fn enter_user(step: UserStep, boot_file: bool) -> Result<UserStop, &'static str>
     if active & ADDR_MASK_4K != root || !mapped || KERNEL_RSP.load(Ordering::Acquire) != 0 {
         return Err("reason=user_root");
     }
-    // SAFETY: The BSP owns USER_TRAP and no reference survives the entry. Only
-    // a checked plan (linked offsets, the reserved stack, a validated return
-    // state) reaches `fos_x86_user_enter`. It comes back only through
-    // `fos_x86_user_resume`, with callee-saved registers restored and IRQs
-    // masked. The fixed program uses integer registers only.
-    let trap = unsafe {
-        *USER_TRAP.get() = UserTrap::default();
-        asm!(
-            "call {enter}",
-            enter = sym fos_x86_user_enter,
-            in("rdi") u64::from(plan.transfer == UserReturnPlan::Sysret),
-            in("rsi") plan.pc,
-            in("rdx") plan.sp,
-            in("rcx") plan.value,
-            clobber_abi("sysv64"),
-        );
-        *USER_TRAP.get()
-    };
-    KERNEL_RSP.store(0, Ordering::Release);
+    let mut regs = [0; 16];
+    regs[user::RAX] = plan.value;
+    let trap = enter_ring3(plan, &regs);
     image.stop(step, trap, root).ok_or(match step {
         UserStep::Isolation => "reason=ring3_isolation",
         UserStep::BootFile => "reason=ring3_file",
@@ -2021,6 +2084,183 @@ fn enter_user(step: UserStep, boot_file: bool) -> Result<UserStop, &'static str>
         UserStep::AfterClose { .. } => "reason=ring3_retry",
         UserStep::AfterBadHandle => "reason=ring3_exit",
     })
+}
+
+/// Enter ring 3 with a checked plan and every integer register from `regs`,
+/// in encoding order, and return the trap that ended the entry.
+#[allow(unsafe_code)]
+fn enter_ring3(plan: user::EntryPlan, regs: &[u64; 16]) -> UserTrap {
+    // SAFETY: The BSP owns USER_TRAP and no reference survives the entry. Only
+    // a plan `X86UserContext::validate` checked (a linked or loaded entry, a
+    // sealed gateway resume, a user stack) reaches `fos_x86_user_enter`, which
+    // reads `regs` before the transfer. It comes back only through
+    // `fos_x86_user_resume`, with callee-saved registers restored and IRQs
+    // masked. The programs use integer registers only.
+    let trap = unsafe {
+        *USER_TRAP.get() = UserTrap::default();
+        asm!(
+            "call {enter}",
+            enter = sym fos_x86_user_enter,
+            in("rdi") regs.as_ptr(),
+            in("rsi") plan.pc,
+            in("rdx") plan.sp,
+            in("rcx") u64::from(plan.transfer == UserReturnPlan::Sysret),
+            clobber_abi("sysv64"),
+        );
+        *USER_TRAP.get()
+    };
+    KERNEL_RSP.store(0, Ordering::Release);
+    trap
+}
+
+/// The loaded program's window, the user data pages after the fixed
+/// program's three, and its call gateway (`fos-jotdz`).
+fn loaded_window() -> LoadedWindow {
+    LoadedWindow {
+        base: USER_DATA.get() as u64 + (LOADED_FIRST * 4096) as u64,
+        gateway: &raw const fos_x86_call_gateway as u64,
+    }
+}
+
+/// The window's bytes, for copying in and scrubbing. Only while no loaded
+/// image is mapped: [`LoadedRun`] calls it before installing and after
+/// retiring with the TLB flushed.
+#[allow(unsafe_code)]
+fn with_window<R>(op: impl FnOnce(&mut [u8]) -> R) -> R {
+    // SAFETY: The window pages are USER_DATA's last LOADED_WINDOW pages,
+    // distinct from the fixed program's three, which are used by address
+    // only. Only the BSP runs Frame's user code and nothing else names these
+    // pages; with no loaded image mapped, ring 3 cannot reach them either.
+    let window = unsafe {
+        core::slice::from_raw_parts_mut(
+            USER_DATA
+                .get()
+                .cast::<AlignedPage>()
+                .add(LOADED_FIRST)
+                .cast::<u8>(),
+            LoadedWindow::BYTES,
+        )
+    };
+    op(window)
+}
+
+/// Change the live tables, then reload CR3: every leaf is non-global, so the
+/// reload drops each stale translation of the pages `op` changed.
+#[allow(unsafe_code)]
+fn with_live_tables(
+    op: impl FnOnce(&mut EarlyPageTables, u64) -> Result<(), PagingError>,
+) -> Result<(), &'static str> {
+    let root = EARLY_TABLES.get() as u64;
+    // SAFETY: The BSP exclusively owns the early tables; no reference to
+    // them is live across this call. The CR3 reload names the same root.
+    unsafe {
+        let active: u64;
+        asm!("mov {}, cr3", out(reg) active, options(nomem, nostack, preserves_flags));
+        if active & ADDR_MASK_4K != root {
+            return Err("reason=loaded_root");
+        }
+        let result = op(&mut *EARLY_TABLES.get(), root);
+        asm!("mov cr3, {}", in(reg) active, options(nostack, preserves_flags));
+        result.map_err(|_| "reason=loaded_map")
+    }
+}
+
+/// Frame's side of one loaded program (`fos-jotdz`): the image it mapped,
+/// the trap and stop of the last entry, and the record behind the
+/// `FOS_PROC:` line.
+#[derive(Default)]
+struct LoadedRun {
+    image: Option<LoadedImage>,
+    last: Option<(UserTrap, LoadedStop)>,
+    record: LoadedRecord,
+}
+
+impl LoadedRun {
+    const ORDER: &'static str = "reason=loaded_order";
+
+    fn step(&mut self, step: LoadedStep<'_>) -> Result<LoadedStop, &'static str> {
+        let stop = match step {
+            LoadedStep::Start(image, bytes) => self.start(image, bytes)?,
+            LoadedStep::AfterYield => self.resume()?,
+            LoadedStep::Retire => self.retire()?,
+        };
+        self.record.apply(step, stop)?;
+        Ok(stop)
+    }
+
+    /// Copy the composed pages into the zeroed window, map them and enter.
+    fn start(&mut self, image: LoadedImage, bytes: &[u8]) -> Result<LoadedStop, &'static str> {
+        if self.image.is_some() || self.record != LoadedRecord::default() {
+            return Err(Self::ORDER);
+        }
+        loaded_window()
+            .accepts(&image, bytes)
+            .map_err(|_| "reason=loaded_layout")?;
+        let (plan, regs) = user::loaded_start(&image).ok_or("reason=loaded_plan")?;
+        with_window(|window| {
+            if window.iter().any(|&b| b != 0) {
+                return Err("reason=loaded_dirty");
+            }
+            window.copy_from_slice(bytes);
+            Ok(())
+        })?;
+        if let Err(reason) = with_live_tables(|tables, root| tables.install_loaded(root, &image)) {
+            with_window(|window| window.fill(0));
+            return Err(reason);
+        }
+        self.image = Some(image);
+        self.enter(&image, plan, &regs)
+    }
+
+    fn resume(&mut self) -> Result<LoadedStop, &'static str> {
+        let image = self.image.ok_or(Self::ORDER)?;
+        let Some((
+            trap,
+            LoadedStop::Call {
+                id: THREAD_YIELD_ID,
+                ..
+            },
+        )) = self.last
+        else {
+            return Err(Self::ORDER);
+        };
+        let (plan, regs) = user::loaded_resume(&image, &trap).ok_or("reason=loaded_resume")?;
+        self.enter(&image, plan, &regs)
+    }
+
+    #[allow(unsafe_code)]
+    fn enter(
+        &mut self,
+        image: &LoadedImage,
+        plan: user::EntryPlan,
+        regs: &[u64; 16],
+    ) -> Result<LoadedStop, &'static str> {
+        let root = EARLY_TABLES.get() as u64;
+        // SAFETY: A shared read of the BSP-owned tables; it ends before the
+        // privilege transfer.
+        let mapped = unsafe { (*EARLY_TABLES.get()).maps_loaded(root, image) };
+        if !mapped || KERNEL_RSP.load(Ordering::Acquire) != 0 {
+            return Err("reason=loaded_root");
+        }
+        let trap = enter_ring3(plan, regs);
+        let stop = user::loaded_stop(image, &trap, root);
+        self.last = Some((trap, stop));
+        Ok(stop)
+    }
+
+    /// Unmap every loaded page, flush, then scrub and check the window.
+    fn retire(&mut self) -> Result<LoadedStop, &'static str> {
+        let image = self.image.take().ok_or(Self::ORDER)?;
+        self.last = None;
+        with_live_tables(|tables, root| tables.retire_loaded(root, &image))?;
+        with_window(|window| {
+            window.fill(0);
+            if window.iter().any(|&b| b != 0) {
+                return Err("reason=loaded_scrub");
+            }
+            Ok(LoadedStop::Retired)
+        })
+    }
 }
 
 // The pages the claimed disk may reach while the boot path reads it: three

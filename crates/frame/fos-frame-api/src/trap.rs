@@ -353,6 +353,283 @@ pub struct UserStop {
 
 pub type UserEntry<'a> = dyn FnMut(UserStep) -> Result<UserStop, &'static str> + 'a;
 
+/// Most image pages one loaded program maps (`fos-jotdz`).
+pub const LOADED_PAGES: usize = 8;
+/// The loaded window: the image pages, then the stack page.
+pub const LOADED_WINDOW: usize = LOADED_PAGES + 1;
+const PAGE: u64 = 4096;
+
+/// A loaded page's access. Nothing is both writable and executable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageAccess {
+    Read,
+    ReadExecute,
+    ReadWrite,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoadedPage {
+    pub base: u64,
+    pub access: PageAccess,
+}
+
+/// Where Frame will place one loaded program (`fos-jotdz`): a window of
+/// [`LOADED_WINDOW`] zeroed pages it owns, mapped identity at `base` with
+/// 4 KiB supervisor leaves, and its sealed call gateway. Nucleus never holds
+/// a pointer into the window. It composes the pages in its own memory and
+/// hands them over at [`LoadedStep::Start`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoadedWindow {
+    pub base: u64,
+    pub gateway: u64,
+}
+
+impl LoadedWindow {
+    pub const BYTES: usize = LOADED_WINDOW * 4096;
+
+    pub fn range(self) -> core::ops::Range<u64> {
+        self.base..self.base + Self::BYTES as u64
+    }
+
+    /// The window page of `base`, if it is one.
+    pub fn index(self, base: u64) -> Option<usize> {
+        let offset = base.checked_sub(self.base)?;
+        (offset.is_multiple_of(PAGE) && offset < Self::BYTES as u64)
+            .then_some((offset / PAGE) as usize)
+    }
+
+    /// Check `image` and the composed `bytes` for it before anything is
+    /// copied or mapped: one page of bytes per window page, and every page
+    /// the image does not name all zero.
+    pub fn accepts(self, image: &LoadedImage, bytes: &[u8]) -> Result<(), LoadedError> {
+        image.validate(self.range(), self.gateway)?;
+        if bytes.len() != Self::BYTES {
+            return Err(LoadedError::Composed(bytes.len() as u64));
+        }
+        for (i, page) in bytes.as_chunks::<{ PAGE as usize }>().0.iter().enumerate() {
+            let base = self.base + i as u64 * PAGE;
+            let named = base == image.stack || image.image_pages().any(|p| p.base == base);
+            if !named && page.iter().any(|&b| b != 0) {
+                return Err(LoadedError::Composed(base));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A static program Nucleus staged in the loaded window, mapped identity:
+/// its image pages, one stack page and Frame's call gateway, whose stubs are
+/// `SYSCALL; RET` or `SVC #0; RET` at the ABI v0 offsets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoadedImage {
+    pub pages: [Option<LoadedPage>; LOADED_PAGES],
+    pub stack: u64,
+    pub gateway: u64,
+    pub entry: u64,
+    pub sp: u64,
+}
+
+/// Why a loaded image cannot be mapped. Each names the offending address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoadedError {
+    /// No image page at all.
+    Empty,
+    Unaligned(u64),
+    /// Outside the loaded window.
+    Outside(u64),
+    /// A page named twice: the image and stack pages are all distinct.
+    Repeated(u64),
+    /// Not Frame's sealed call gateway.
+    Gateway(u64),
+    /// The entry lies in no executable image page.
+    Entry(u64),
+    /// The initial SP lies outside the stack page or is not 16-byte aligned.
+    Stack(u64),
+    /// The composed bytes are not one page per window page, or a page the
+    /// image does not name is not zero.
+    Composed(u64),
+}
+
+/// The calls a loaded program may make, in its call gateway.
+pub const LOADED_CALLS: [u16; 2] = [THREAD_YIELD_ID, THREAD_EXIT_ID];
+
+impl LoadedImage {
+    /// The image pages in use, in the order given.
+    pub fn image_pages(&self) -> impl Iterator<Item = LoadedPage> + '_ {
+        self.pages.iter().flatten().copied()
+    }
+
+    /// Check the layout before anything is mapped: the image and stack pages
+    /// page-aligned, distinct and inside `window`, the gateway exactly
+    /// `gateway`, the entry in an executable page and the initial SP 16-byte
+    /// aligned inside the stack page, its top included.
+    pub fn validate(&self, window: core::ops::Range<u64>, gateway: u64) -> Result<(), LoadedError> {
+        if self.image_pages().next().is_none() {
+            return Err(LoadedError::Empty);
+        }
+        let mut seen = [0u64; LOADED_WINDOW];
+        let all = self.image_pages().map(|p| p.base).chain([self.stack]);
+        for (i, base) in all.enumerate() {
+            if !base.is_multiple_of(PAGE) {
+                return Err(LoadedError::Unaligned(base));
+            }
+            let inside =
+                base >= window.start && base.checked_add(PAGE).is_some_and(|e| e <= window.end);
+            if !inside {
+                return Err(LoadedError::Outside(base));
+            }
+            if seen[..i].contains(&base) {
+                return Err(LoadedError::Repeated(base));
+            }
+            seen[i] = base;
+        }
+        if self.gateway != gateway {
+            return Err(LoadedError::Gateway(self.gateway));
+        }
+        let executable = self.image_pages().any(|p| {
+            p.access == PageAccess::ReadExecute && (p.base..p.base + PAGE).contains(&self.entry)
+        });
+        if !executable {
+            return Err(LoadedError::Entry(self.entry));
+        }
+        if !self.sp.is_multiple_of(16) || !(self.stack + 16..=self.stack + PAGE).contains(&self.sp)
+        {
+            return Err(LoadedError::Stack(self.sp));
+        }
+        Ok(())
+    }
+
+    /// The sealed call gateway: only the calls in [`LOADED_CALLS`].
+    pub fn call_gateway(&self) -> GatewayDescriptor {
+        let mut stubs = [None; MAX_GATEWAY_STUBS];
+        for (slot, id) in stubs.iter_mut().zip(LOADED_CALLS) {
+            *slot = Some(GatewayStub {
+                stub_id: id,
+                trap_ip: self.gateway + 16 * u64::from(id),
+            });
+        }
+        GatewayDescriptor {
+            base: self.gateway,
+            len: PAGE,
+            generation: 1,
+            sealed_rx_only: true,
+            writable: false,
+            stubs,
+        }
+    }
+
+    /// The call a trap at this instruction makes, if it is an exact stub of
+    /// the call gateway. Any other site is not a call.
+    pub fn call_at(&self, instruction: u64) -> Option<u16> {
+        match route_syscall(
+            Personality::Native,
+            Some(&self.call_gateway()),
+            1,
+            instruction,
+        ) {
+            Ok(SyscallRoute::Native(id)) => Some(id),
+            _ => None,
+        }
+    }
+}
+
+/// Where a loaded program enters: at its entry, or back from `thread_yield`
+/// with every register restored and a zero result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoadedStep<'a> {
+    /// Copy the composed window pages in, map them and enter.
+    Start(LoadedImage, &'a [u8]),
+    AfterYield,
+    /// Unmap every loaded page and scrub the window, after `thread_exit` or
+    /// a refused stop.
+    Retire,
+}
+
+/// How a loaded program stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoadedStop {
+    /// An accepted call at an exact stub; `argument` is RAX or X0.
+    Call {
+        root: u64,
+        id: u16,
+        instruction: u64,
+        argument: u64,
+    },
+    /// Anything else: a fault, an off-gateway trap or a refused call.
+    Refused { pc: u64, syndrome: u64 },
+    /// After [`LoadedStep::Retire`]: every loaded page is unmapped and the
+    /// window is zero.
+    Retired,
+}
+
+pub type LoadedEntry<'a> = dyn FnMut(LoadedStep<'_>) -> Result<LoadedStop, &'static str> + 'a;
+
+/// What Frame saw of one loaded program, step by step. Frame prints the
+/// `FOS_PROC:exit` line from this record alone, only once it is complete.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LoadedRecord {
+    pub pages: usize,
+    pub yields: u64,
+    pub status: Option<u64>,
+    /// A refused stop: nothing but a retire may follow.
+    pub refused: bool,
+    pub retired: bool,
+}
+
+impl LoadedRecord {
+    /// Apply one completed step and its stop. A start, a resume or a retire
+    /// out of order, or anything after a refused stop, poisons the record.
+    pub fn apply(&mut self, step: LoadedStep<'_>, stop: LoadedStop) -> Result<(), &'static str> {
+        const ORDER: &str = "reason=loaded_order";
+        let open = self.pages != 0 && !self.refused && self.status.is_none() && !self.retired;
+        match (step, stop) {
+            (LoadedStep::Start(image, _), LoadedStop::Call { .. } | LoadedStop::Refused { .. })
+                if self.pages == 0 && !self.retired =>
+            {
+                self.pages = image.image_pages().count() + 1;
+            }
+            (LoadedStep::AfterYield, LoadedStop::Call { .. } | LoadedStop::Refused { .. })
+                if open => {}
+            (LoadedStep::Retire, LoadedStop::Retired) if self.pages != 0 && !self.retired => {
+                self.retired = true;
+                return Ok(());
+            }
+            _ => return Err(ORDER),
+        }
+        match stop {
+            LoadedStop::Call { id, .. } if id == THREAD_YIELD_ID => self.yields += 1,
+            LoadedStop::Call { id, argument, .. } if id == THREAD_EXIT_ID => {
+                self.status = Some(argument);
+            }
+            _ => self.refused = true,
+        }
+        Ok(())
+    }
+
+    /// The program exited and every page was retired.
+    pub fn complete(&self) -> bool {
+        self.retired && self.status.is_some() && !self.refused
+    }
+
+    /// `FOS_PROC:exit arch=<isa> attempt=<id> pages=<n> yields=<n> status=<code> ok`.
+    pub fn write_line(
+        &self,
+        out: &mut dyn core::fmt::Write,
+        arch: &str,
+        attempt: &str,
+    ) -> Result<(), &'static str> {
+        let Some(status) = self.status.filter(|_| self.complete()) else {
+            return Err("reason=loaded_incomplete");
+        };
+        writeln!(
+            out,
+            "FOS_PROC:exit arch={arch} attempt={attempt} pages={} yields={} status={status} ok",
+            self.pages, self.yields
+        )
+        .map_err(|_| "reason=loaded_line")
+    }
+}
+
 impl UserStep {
     /// Reject a missing bootstrap grant before entering user mode, including
     /// on resume. Only Nucleus interprets the slot and generation.

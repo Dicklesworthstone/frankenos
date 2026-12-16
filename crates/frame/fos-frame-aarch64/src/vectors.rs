@@ -5,7 +5,19 @@ pub const EC_SVC64: u8 = 0x15;
 pub const EC_DATA_ABORT_SAME_EL: u8 = 0x25;
 pub const EC_BRK64: u8 = 0x3C;
 
-use fos_frame_api::trap::UserStep;
+use fos_frame_api::trap::{
+    AddrWidth, Arm64UserContext, LoadedImage, LoadedStop, THREAD_YIELD_ID, UserReturnPlan, UserStep,
+};
+
+/// `ESR_EL1` for A64 `SVC #0` from EL0: EC 0x15, IL=1, no immediate.
+pub const SVC_SYNDROME: u64 = 0x5600_0000;
+/// The only `SPSR_EL1` bits EL0 code may change: the condition flags.
+const NZCV: u64 = 0xf000_0000;
+/// `PSTATE.BTYPE`: an indirect branch to a gateway stub (`BLR`) leaves its
+/// branch type here on a processor with BTI. The program does not keep it
+/// across the call; the resume clears it, as the next instruction would.
+const BTYPE: u64 = 0b11 << 10;
+const INSN: u64 = 4;
 
 #[derive(Clone, Copy, Debug)]
 pub struct UserImage {
@@ -16,6 +28,8 @@ pub struct UserImage {
     pub boot_file: bool,
 }
 
+/// One EL0 stop: where it trapped, `SPSR_EL1`, `ESR_EL1`, `FAR_EL1`, X0 and
+/// X1 as the call operands, then X0..X30 in order (`fos-jotdz`).
 #[derive(Clone, Copy, Debug)]
 pub struct UserTrap {
     pub pc: u64,
@@ -25,6 +39,75 @@ pub struct UserTrap {
     pub far: u64,
     pub value: u64,
     pub mask: u64,
+    pub regs: [u64; 31],
+}
+
+/// One checked `ERET` to EL0t: user PC and `SP_EL0`, with X0..X30 loaded
+/// from the registers handed with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EntryPlan {
+    pub pc: u64,
+    pub sp: u64,
+}
+
+fn eret_plan(pc: u64, sp: u64, regs: &[u64; 31]) -> Option<EntryPlan> {
+    let context = Arm64UserContext {
+        elr_el1: pc,
+        sp_el0: sp,
+        spsr_el1: 0,
+        tpidr_el0: 0,
+        x: *regs,
+    };
+    (context.validate(AddrWidth::Bits48) == Ok(UserReturnPlan::Eret))
+        .then_some(EntryPlan { pc, sp })
+}
+
+/// The first entry of a loaded program (`fos-jotdz`): its entry and initial
+/// SP, every register zero but X0, which holds the call gateway's base.
+pub fn loaded_start(image: &LoadedImage) -> Option<(EntryPlan, [u64; 31])> {
+    let mut regs = [0; 31];
+    regs[0] = image.gateway;
+    Some((eret_plan(image.entry, image.sp, &regs)?, regs))
+}
+
+/// The return from an accepted `thread_yield`: `ERET` to the `RET` after the
+/// stub with every saved register and a zero result in X0.
+pub fn loaded_resume(image: &LoadedImage, trap: &UserTrap) -> Option<(EntryPlan, [u64; 31])> {
+    if !matches!(
+        loaded_stop(image, trap, 0),
+        LoadedStop::Call {
+            id: THREAD_YIELD_ID,
+            ..
+        }
+    ) {
+        return None;
+    }
+    let mut regs = trap.regs;
+    regs[0] = 0;
+    Some((eret_plan(trap.pc, trap.sp, &regs)?, regs))
+}
+
+/// Classify the trap that ended a loaded entry. Only `SVC #0` at an exact
+/// call-gateway stub, from EL0t with no mask bit set and only the condition
+/// flags and branch type changed, is a call; its argument is X0. Anything
+/// else stops the program.
+pub fn loaded_stop(image: &LoadedImage, trap: &UserTrap, root: u64) -> LoadedStop {
+    let call = (trap.syndrome == SVC_SYNDROME && trap.status & !(NZCV | BTYPE) == 0)
+        .then(|| trap.pc.checked_sub(INSN))
+        .flatten()
+        .and_then(|site| image.call_at(site).map(|id| (site, id)));
+    match call {
+        Some((instruction, id)) => LoadedStop::Call {
+            root,
+            id,
+            instruction,
+            argument: trap.value,
+        },
+        None => LoadedStop::Refused {
+            pc: trap.pc,
+            syndrome: trap.syndrome,
+        },
+    }
 }
 
 impl UserImage {
@@ -60,7 +143,7 @@ impl UserImage {
                 && trap.value == trap.far
                 && trap.syndrome == 0x9200_004f; // lower EL, write, permission L3
         }
-        if trap.syndrome != 0x5600_0000 {
+        if trap.syndrome != SVC_SYNDROME {
             // A64 SVC #0, IL=1
             return false;
         }

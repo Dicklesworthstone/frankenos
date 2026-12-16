@@ -16,7 +16,8 @@ This specification fixes the first `NUC.05` increment (`fos-ovzy`, parent `fos-r
   * pager-backed objects (`NUC.09`);
   * huge pages, per-CPU address ranges and NUMA (`NUC.06`);
   * `CODEGEN` areas and rules 4–5 (`SEC.09`, `GFT.12`);
-  * second-stage guest mappings (`VMM.01`).
+  * second-stage guest mappings (`VMM.01`);
+  * the loaded program of `fos-jotdz` ([trap and user](trap-and-user.md)). Frame maps its segments `R`, `RX` or `RW`, user, non-global and never writable and executable, in a fixed window of its own, not through an area or mapping of this model.
 
   Operations here are single-threaded and atomic in the model. Committed pages stay with their object and are never reused, so frame reuse (`FOS-INV-27`) is not reachable yet. Removing a translation is its invalidation on the model's single CPU.
 

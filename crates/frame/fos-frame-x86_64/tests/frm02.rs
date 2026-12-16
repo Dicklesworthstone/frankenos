@@ -18,7 +18,7 @@ use fos_frame_x86_64::markers::{format_marker, is_valid_attempt};
 use fos_frame_x86_64::paging::{
     EarlyPageTables, PAGE_SIZE_4K, PTE_ACCESSED, PTE_CACHE_DISABLE, PTE_DIRTY, PTE_GLOBAL,
     PTE_HUGE, PTE_NO_EXECUTE, PTE_PRESENT, PTE_USER, PTE_WRITABLE, PTE_WRITE_THROUGH, PageTable,
-    PagingError, is_canonical_48, make_leaf_4k, split_vaddr, validate_leaf_pte,
+    PagingError, USER_DATA_PAGES, is_canonical_48, make_leaf_4k, split_vaddr, validate_leaf_pte,
 };
 use fos_frame_x86_64::smp::{self, ApPlan, Entries, Machine, SmpRefusal, SmpReport, layout, slot};
 use fos_frame_x86_64::topology::{self, ApicLayout, LayoutError, Numa, Topology, TopologyError};
@@ -562,8 +562,9 @@ fn fos_anc01_user_data_across_a_2mib_boundary_gets_its_own_window() {
         assert!(snapshot(&tables) == good, "{user_data:#x}");
     }
     // The last pages below the cached gigabytes still fit, in a second window.
-    build_with(&mut tables, image.info, (3 << 30) - 3 * PAGE_SIZE_4K).unwrap();
-    assert!(tables.maps_boot_data(root, (3 << 30) - 3 * PAGE_SIZE_4K, 3 * PAGE_SIZE_4K));
+    let last = (3 << 30) - USER_DATA_PAGES * PAGE_SIZE_4K;
+    build_with(&mut tables, image.info, last).unwrap();
+    assert!(tables.maps_boot_data(root, last, USER_DATA_PAGES * PAGE_SIZE_4K));
     let good = snapshot(&tables);
     assert_eq!(
         tables.build_identity_4g(
@@ -1045,6 +1046,7 @@ fn fos_10ij_x86_traps_accept_only_the_exact_site_state_and_order() {
         far: image.info,
         value: image.info,
         mask: 0,
+        regs: [0; 16],
     };
     let start = UserTrap {
         pc: image.gateway + THREAD_YIELD_OFFSET + 2,
@@ -1054,6 +1056,7 @@ fn fos_10ij_x86_traps_accept_only_the_exact_site_state_and_order() {
         far: 0,
         value: 42,
         mask: 0,
+        regs: [0; 16],
     };
     let handle = (7 << 32) | 3;
     let launch = UserStep::Start { handle };
@@ -5500,5 +5503,306 @@ fn fos_w4qs_x86_smp_line_reports_counts_missing_and_refusals() {
     }
     for attempt in ["", "two words", "a=b"] {
         assert!(smp::smp_line(attempt, &Ok(full)).is_err(), "{attempt:?}");
+    }
+}
+
+/// `fos-jotdz`: a loaded program's pages become user leaves with their own
+/// access only where the exact supervisor leaf stands, and retire back to it.
+#[test]
+fn fos_jotdz_x86_loaded_leaves_install_recheck_and_retire_exactly() {
+    use fos_frame_api::trap::{LOADED_PAGES, LoadedImage, LoadedPage, PageAccess};
+    let root = 0x000f_f000;
+    // BootInfo clear of the window, which follows the fixed program's three pages.
+    let user_data = 0x0620_b000;
+    let mut tables = EarlyPageTables::empty();
+    build_with(&mut tables, 0x0622_0000, user_data).unwrap();
+    let base = user_data + 3 * PAGE_SIZE_4K;
+    let gateway = 0x0620_3000;
+    let mut pages = [None; LOADED_PAGES];
+    for (i, access) in [
+        PageAccess::Read,
+        PageAccess::ReadExecute,
+        PageAccess::ReadWrite,
+        PageAccess::ReadWrite,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        pages[i] = Some(LoadedPage {
+            base: base + i as u64 * PAGE_SIZE_4K,
+            access,
+        });
+    }
+    let image = LoadedImage {
+        pages,
+        stack: base + 8 * PAGE_SIZE_4K,
+        gateway,
+        entry: base + PAGE_SIZE_4K,
+        sp: base + 9 * PAGE_SIZE_4K - 0x50,
+    };
+    let leaf = |t: &EarlyPageTables, addr: u64| t.pt_a.entries[split_vaddr(addr).unwrap().3];
+    let pristine = snapshot(&tables);
+    assert!(!tables.maps_loaded(root, &image));
+    assert_eq!(
+        tables.retire_loaded(root, &image),
+        Err(PagingError::OutOfEarlyIdentityRange)
+    );
+    // The CPU may have set accessed and dirty bits on the kernel leaves.
+    tables.pt_a.entries[split_vaddr(base).unwrap().3] |= PTE_ACCESSED | PTE_DIRTY;
+    assert_eq!(tables.install_loaded(root, &image), Ok(()));
+    assert!(tables.maps_loaded(root, &image));
+    let user = PTE_PRESENT | PTE_USER;
+    assert_eq!(leaf(&tables, base), base | user | PTE_NO_EXECUTE);
+    assert_eq!(leaf(&tables, base + 0x1000), (base + 0x1000) | user);
+    for page in [base + 0x2000, base + 0x3000, image.stack] {
+        assert_eq!(
+            leaf(&tables, page),
+            page | user | PTE_WRITABLE | PTE_NO_EXECUTE
+        );
+    }
+    assert_eq!(leaf(&tables, gateway), gateway | user);
+    // Unnamed window pages and the fixed program's pages stay as they were.
+    for page in [base + 0x4000, base + 0x7000, user_data, 0x0620_1000] {
+        assert_eq!(leaf(&tables, page) & PTE_USER, 0, "{page:#x}");
+    }
+    for addr in [base, base + 0x1000, base + 0x2000, image.stack, gateway] {
+        assert_eq!(validate_leaf_pte(leaf(&tables, addr)), Ok(()), "{addr:#x}");
+    }
+    // Every seeded change to a loaded leaf or a link is refused.
+    for (addr, bit) in [
+        (base, PTE_WRITABLE),
+        (base, PTE_NO_EXECUTE),
+        (base + 0x1000, PTE_WRITABLE),
+        (base + 0x1000, PTE_NO_EXECUTE),
+        (base + 0x2000, PTE_NO_EXECUTE),
+        (base + 0x3000, PTE_USER),
+        (image.stack, PTE_GLOBAL),
+        (image.stack, PAGE_SIZE_4K),
+        (gateway, PTE_WRITABLE),
+        (gateway, PTE_USER),
+    ] {
+        let idx = split_vaddr(addr).unwrap().3;
+        tables.pt_a.entries[idx] ^= bit;
+        assert!(!tables.maps_loaded(root, &image), "{addr:#x} ^ {bit:#x}");
+        tables.pt_a.entries[idx] ^= bit;
+    }
+    tables.pdpt.entries[0] &= !PTE_USER;
+    assert!(!tables.maps_loaded(root, &image));
+    tables.pdpt.entries[0] |= PTE_USER;
+    // A second install finds user leaves, not the supervisor ones, and
+    // changes nothing.
+    let installed = snapshot(&tables);
+    assert_eq!(
+        tables.install_loaded(root, &image),
+        Err(PagingError::OutOfEarlyIdentityRange)
+    );
+    assert!(snapshot(&tables) == installed);
+    // Retiring restores each supervisor leaf exactly.
+    assert_eq!(tables.retire_loaded(root, &image), Ok(()));
+    assert!(!tables.maps_loaded(root, &image));
+    for (i, (now, then)) in snapshot(&tables).iter().zip(&pristine).enumerate() {
+        for (j, (a, b)) in now.iter().zip(then).enumerate() {
+            // Only the user bits of the links above may differ.
+            assert_eq!(
+                a & !(PTE_USER | PTE_ACCESSED | PTE_DIRTY),
+                b & !(PTE_ACCESSED | PTE_DIRTY),
+                "table {i} entry {j}"
+            );
+        }
+    }
+    assert_eq!(
+        leaf(&tables, base),
+        base | PTE_PRESENT | PTE_WRITABLE | PTE_NO_EXECUTE
+    );
+    assert_eq!(leaf(&tables, gateway), gateway | PTE_PRESENT);
+    // A page in a 2 MiB block, a gateway on a data page, or an image page on
+    // read-only BootInfo is refused before anything is written.
+    let retired = snapshot(&tables);
+    let mut boot_info = image;
+    boot_info.pages[7] = Some(LoadedPage {
+        base: 0x0622_0000,
+        access: PageAccess::Read,
+    });
+    for bad in [
+        LoadedImage {
+            stack: 0x0800_0000,
+            ..image
+        },
+        LoadedImage {
+            gateway: base + 0x5000,
+            ..image
+        },
+        boot_info,
+    ] {
+        assert_eq!(
+            tables.install_loaded(root, &bad),
+            Err(PagingError::OutOfEarlyIdentityRange),
+            "{bad:?}"
+        );
+        assert!(snapshot(&tables) == retired, "{bad:?}");
+    }
+    assert_eq!(tables.install_loaded(root, &image), Ok(()));
+    // Install never reports a layout it did not map: an image naming one
+    // page twice, with two accesses, overwrites the first leaf.
+    assert_eq!(tables.retire_loaded(root, &image), Ok(()));
+    let mut twice = image;
+    twice.pages[3] = Some(LoadedPage {
+        base,
+        access: PageAccess::ReadWrite,
+    });
+    assert_eq!(
+        tables.install_loaded(root, &twice),
+        Err(PagingError::WritableAndExecutable)
+    );
+}
+
+/// `fos-jotdz`: the loaded program enters at its entry with only RDI set,
+/// resumes from a yield with every saved register, and only `SYSCALL` at an
+/// exact call-gateway stub with its own flags is a call.
+#[test]
+fn fos_jotdz_x86_loaded_entry_resume_and_stops_are_exact() {
+    use fos_frame_api::trap::{
+        LOADED_PAGES, LoadedImage, LoadedPage, LoadedStop, PageAccess, THREAD_EXIT_ID,
+        THREAD_YIELD_ID,
+    };
+    use user::{R11, RAX, RCX, RDI, RSP};
+    let base = 0x0620_e000;
+    let gateway = 0x0620_3000;
+    let mut pages = [None; LOADED_PAGES];
+    pages[1] = Some(LoadedPage {
+        base: base + 0x1000,
+        access: PageAccess::ReadExecute,
+    });
+    let image = LoadedImage {
+        pages,
+        stack: base + 0x8000,
+        gateway,
+        entry: base + 0x1010,
+        sp: base + 0x8FB0,
+    };
+    let (plan, regs) = user::loaded_start(&image).unwrap();
+    assert_eq!(
+        plan,
+        EntryPlan {
+            transfer: UserReturnPlan::CheckedIretqWithFixup,
+            pc: image.entry,
+            sp: image.sp,
+            value: 0,
+        }
+    );
+    let mut expected = [0; 16];
+    expected[RDI] = gateway;
+    assert_eq!(regs, expected);
+    // A kernel-half entry or SP is refused before any transfer.
+    for bad in [
+        LoadedImage {
+            entry: 0xFFFF_8000_0000_0000,
+            ..image
+        },
+        LoadedImage {
+            sp: 0x0000_8000_0000_0000,
+            ..image
+        },
+    ] {
+        assert_eq!(user::loaded_start(&bad), None, "{bad:?}");
+    }
+
+    // The trap at the yield stub: RCX is the RET after it, R11 the flags.
+    let mut saved = [0u64; 16];
+    for (i, word) in saved.iter_mut().enumerate() {
+        *word = 0x0101_0101_0101_0101 * (i as u64 + 1);
+    }
+    let yielded = UserTrap {
+        pc: gateway + 160 + 2,
+        sp: image.sp - 8,
+        status: 0x202 | 0x8d5,
+        syndrome: user::SYSCALL_SYNDROME,
+        far: 0,
+        value: saved[RAX],
+        mask: saved[2],
+        regs: saved,
+    };
+    let root = 0x000f_f000;
+    assert_eq!(
+        user::loaded_stop(&image, &yielded, root),
+        LoadedStop::Call {
+            root,
+            id: THREAD_YIELD_ID,
+            instruction: gateway + 160,
+            argument: saved[RAX],
+        }
+    );
+    let (plan, regs) = user::loaded_resume(&image, &yielded).unwrap();
+    assert_eq!(
+        plan,
+        EntryPlan {
+            transfer: UserReturnPlan::Sysret,
+            pc: gateway + 162,
+            sp: image.sp - 8,
+            value: 0,
+        }
+    );
+    let mut restored = saved;
+    restored[RAX] = 0;
+    restored[RCX] = gateway + 162;
+    restored[R11] = user::USER_RFLAGS;
+    restored[RSP] = image.sp - 8;
+    assert_eq!(regs, restored);
+    // Only a yield resumes; the exit and every other site never does.
+    let exited = UserTrap {
+        pc: gateway + 144 + 2,
+        value: 5,
+        ..yielded
+    };
+    assert_eq!(
+        user::loaded_stop(&image, &exited, root),
+        LoadedStop::Call {
+            root,
+            id: THREAD_EXIT_ID,
+            instruction: gateway + 144,
+            argument: 5,
+        }
+    );
+    assert_eq!(user::loaded_resume(&image, &exited), None);
+    let refused = |trap: UserTrap| LoadedStop::Refused {
+        pc: trap.pc,
+        syndrome: trap.syndrome,
+    };
+    for trap in [
+        // The fixed gateway's close slot, an off-by-one site, the program page.
+        UserTrap {
+            pc: gateway + 16 + 2,
+            ..yielded
+        },
+        UserTrap {
+            pc: gateway + 160 + 3,
+            ..yielded
+        },
+        UserTrap {
+            pc: image.entry + 2,
+            ..yielded
+        },
+        UserTrap { pc: 1, ..yielded },
+        // A fault, a nonzero fault address, foreign flags.
+        UserTrap {
+            syndrome: user::USER_READ_PROTECTION,
+            ..yielded
+        },
+        UserTrap { far: 8, ..yielded },
+        UserTrap {
+            status: 0x202 | 0x400,
+            ..yielded
+        },
+        UserTrap {
+            status: 0x2,
+            ..yielded
+        },
+    ] {
+        assert_eq!(
+            user::loaded_stop(&image, &trap, root),
+            refused(trap),
+            "{trap:?}"
+        );
+        assert_eq!(user::loaded_resume(&image, &trap), None, "{trap:?}");
     }
 }
