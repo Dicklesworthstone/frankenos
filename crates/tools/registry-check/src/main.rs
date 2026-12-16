@@ -1,7 +1,7 @@
 //! GOV.02 CLI validator (`registry-check`), zero dependencies outside `std`.
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::io::Read as _;
@@ -9,6 +9,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use registry_check::json::MAX_JSON_BYTES;
+use registry_check::placement::{
+    PlacementBoundaryManifest, SourceFileUnit, TargetPlacementUnit, check_workspace_placement,
+    crate_ident,
+};
 use registry_check::registries::{
     CargoEdgeObservation, DepClosureObservation, GateLaneObservation, GenmcRecordTools,
     RegistryGroup, RegistryTexts, UnsafeSiteObservation, check_claims_text, check_deps_text,
@@ -315,6 +319,229 @@ fn load_genmc_record(path: &Path) -> Result<GenmcRecordTools, GenmcRecordLoadErr
     parse_genmc_record_tools(text).map_err(|_| GenmcRecordLoadError::Malformed)
 }
 
+struct PlacementRow {
+    package: String,
+    target_kind: String,
+    target_name: String,
+    embedding: String,
+    target_triple: String,
+    expanded: bool,
+    declared_deps: BTreeSet<String>,
+    module_path: String,
+    src_path: PathBuf,
+}
+
+fn parse_placement_targets_tsv(path: &Path) -> Result<Vec<PlacementRow>, String> {
+    let text =
+        fs::read_to_string(path).map_err(|_| "cannot read placement-targets-tsv".to_owned())?;
+    let mut out = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split('\t').collect();
+        if parts.len() != 9 {
+            return Err(format!("malformed placement-targets-tsv row {}", idx + 1));
+        }
+        let package = parts[0].trim();
+        let target_kind = parts[1].trim();
+        let target_name = parts[2].trim();
+        let embedding = parts[3].trim();
+        let target_triple = parts[4].trim();
+        let expanded_raw = parts[5].trim();
+        let deps_raw = parts[6].trim();
+        let module_path = parts[7].trim();
+        let src_path = parts[8].trim();
+        if package.is_empty()
+            || target_kind.is_empty()
+            || target_name.is_empty()
+            || embedding.is_empty()
+            || target_triple.is_empty()
+            || module_path.is_empty()
+            || src_path.is_empty()
+        {
+            return Err(format!(
+                "empty placement-targets-tsv field at row {}",
+                idx + 1
+            ));
+        }
+        let expanded = match expanded_raw {
+            "0" | "false" => false,
+            "1" | "true" => true,
+            _ => {
+                return Err(format!(
+                    "invalid expanded flag at placement-targets-tsv row {}",
+                    idx + 1
+                ));
+            }
+        };
+        let mut declared_deps = BTreeSet::new();
+        if !deps_raw.is_empty() && deps_raw != "-" {
+            for dep in deps_raw.split(',') {
+                let d = dep.trim();
+                if !d.is_empty() {
+                    declared_deps.insert(crate_ident(d));
+                }
+            }
+        }
+        out.push(PlacementRow {
+            package: package.to_owned(),
+            target_kind: target_kind.to_owned(),
+            target_name: target_name.to_owned(),
+            embedding: embedding.to_owned(),
+            target_triple: target_triple.to_owned(),
+            expanded,
+            declared_deps,
+            module_path: module_path.to_owned(),
+            src_path: PathBuf::from(src_path),
+        });
+    }
+    if out.is_empty() {
+        return Err("empty placement-targets-tsv".to_owned());
+    }
+    Ok(out)
+}
+
+fn module_path_for_file(src_root_dir: &Path, file: &Path) -> String {
+    let Ok(rel) = file.strip_prefix(src_root_dir) else {
+        return "crate".to_owned();
+    };
+    let mut parts: Vec<String> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    if let Some(last) = parts.last_mut()
+        && let Some(stem) = last.strip_suffix(".rs")
+    {
+        *last = stem.to_owned();
+    }
+    if parts.last().map(String::as_str) == Some("mod")
+        || parts.last().map(String::as_str) == Some("lib")
+        || parts.last().map(String::as_str) == Some("main")
+    {
+        parts.pop();
+    }
+    if parts.is_empty() {
+        "crate".to_owned()
+    } else {
+        format!("crate::{}", parts.join("::"))
+    }
+}
+
+fn load_placement_units(
+    root: &Path,
+    rows: &[PlacementRow],
+) -> Result<Vec<TargetPlacementUnit>, String> {
+    let root_canon = root
+        .canonicalize()
+        .map_err(|_| "cannot resolve workspace root".to_owned())?;
+    let mut all_roots = BTreeSet::new();
+    let mut resolved_rows = Vec::with_capacity(rows.len());
+    for row in rows {
+        let joined = if row.src_path.is_absolute() {
+            row.src_path.clone()
+        } else {
+            root_canon.join(&row.src_path)
+        };
+        if joined.is_symlink() {
+            return Err("symlink in placement target source".to_owned());
+        }
+        let resolved = joined.canonicalize().map_err(|_| {
+            format!(
+                "missing placement target source: {}",
+                row.src_path.display()
+            )
+        })?;
+        if !resolved.is_file() {
+            return Err("invalid placement target source".to_owned());
+        }
+        if !row.expanded && !resolved.starts_with(&root_canon) {
+            return Err("raw placement target outside workspace root".to_owned());
+        }
+        all_roots.insert(resolved.clone());
+        resolved_rows.push(resolved);
+    }
+
+    type TargetKey = (String, String, String, String, String, bool);
+    let mut grouped: BTreeMap<TargetKey, TargetPlacementUnit> = BTreeMap::new();
+
+    for (row, resolved) in rows.iter().zip(resolved_rows) {
+        let key: TargetKey = (
+            row.package.clone(),
+            row.target_kind.clone(),
+            row.target_name.clone(),
+            row.embedding.clone(),
+            row.target_triple.clone(),
+            row.expanded,
+        );
+        let unit = grouped.entry(key).or_insert_with(|| TargetPlacementUnit {
+            package: row.package.clone(),
+            target_kind: row.target_kind.clone(),
+            target_name: row.target_name.clone(),
+            embedding: row.embedding.clone(),
+            target_triple: row.target_triple.clone(),
+            expanded: row.expanded,
+            declared_deps: BTreeSet::new(),
+            files: Vec::new(),
+        });
+        unit.declared_deps.extend(row.declared_deps.iter().cloned());
+
+        let is_crate_dir_root = !row.expanded
+            && ((row.target_kind == "lib"
+                && resolved.file_name().and_then(|s| s.to_str()) == Some("lib.rs"))
+                || (row.target_kind == "bin"
+                    && resolved.file_name().and_then(|s| s.to_str()) == Some("main.rs")
+                    && resolved.parent().is_some_and(|p| {
+                        p.file_name().and_then(|s| s.to_str()) == Some("src")
+                            && !p.join("lib.rs").exists()
+                    })));
+
+        let mut files = Vec::new();
+        let src_dir_for_mods = if is_crate_dir_root && let Some(parent) = resolved.parent() {
+            let mut other = all_roots.clone();
+            other.remove(&resolved);
+            collect_module_files(parent, &other, &mut files)?;
+            Some(parent.to_path_buf())
+        } else {
+            files.push(resolved.clone());
+            None
+        };
+        files.sort();
+        files.dedup();
+        for f in files {
+            let source = fs::read_to_string(&f)
+                .map_err(|_| format!("cannot read placement source: {}", f.display()))?;
+            let rel_path = match f.strip_prefix(&root_canon) {
+                Ok(rel) => rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/"),
+                Err(_) => f.to_string_lossy().into_owned(),
+            };
+            let mod_path = if let Some(ref base) = src_dir_for_mods {
+                module_path_for_file(base, &f)
+            } else {
+                row.module_path.clone()
+            };
+            if !unit
+                .files
+                .iter()
+                .any(|existing| existing.rel_path == rel_path)
+            {
+                unit.files.push(SourceFileUnit {
+                    rel_path,
+                    module_path: mod_path,
+                    source,
+                });
+            }
+        }
+    }
+
+    Ok(grouped.into_values().collect())
+}
+
 fn run() -> ExitCode {
     let mut args = env::args_os().skip(1);
     let mut root: Option<PathBuf> = None;
@@ -327,6 +554,10 @@ fn run() -> ExitCode {
     let mut deps_closure_path: Option<PathBuf> = None;
     let mut genmc_record_path: Option<PathBuf> = None;
     let mut require_decided_tools = false;
+    let mut placement_targets_path: Option<PathBuf> = None;
+    let mut placement_manifest_path: Option<PathBuf> = None;
+    let mut placement_json_path: Option<PathBuf> = None;
+    let mut placement_inventory_only = false;
 
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -394,6 +625,34 @@ fn run() -> ExitCode {
             Some("--require-decided-tools") => {
                 require_decided_tools = true;
             }
+            Some("--placement-targets-tsv") => {
+                let Some(val) = args.next() else {
+                    eprintln!(
+                        "registry-check status=unavailable reason=MissingPlacementTargetsArg"
+                    );
+                    return ExitCode::from(2);
+                };
+                placement_targets_path = Some(PathBuf::from(val));
+            }
+            Some("--placement-manifest") => {
+                let Some(val) = args.next() else {
+                    eprintln!(
+                        "registry-check status=unavailable reason=MissingPlacementManifestArg"
+                    );
+                    return ExitCode::from(2);
+                };
+                placement_manifest_path = Some(PathBuf::from(val));
+            }
+            Some("--placement-json") => {
+                let Some(val) = args.next() else {
+                    eprintln!("registry-check status=unavailable reason=MissingPlacementJsonArg");
+                    return ExitCode::from(2);
+                };
+                placement_json_path = Some(PathBuf::from(val));
+            }
+            Some("--placement-inventory-only") => {
+                placement_inventory_only = true;
+            }
             _ => {
                 eprintln!("registry-check status=unavailable reason=InvalidArguments");
                 return ExitCode::from(2);
@@ -405,6 +664,107 @@ fn run() -> ExitCode {
         eprintln!("registry-check status=unavailable reason=MissingRootArg");
         return ExitCode::from(2);
     };
+
+    let has_placement_aux = placement_manifest_path.is_some()
+        || placement_json_path.is_some()
+        || placement_inventory_only;
+    if has_placement_aux && placement_targets_path.is_none() {
+        eprintln!(
+            "registry-check status=unavailable group=Placement reason=MissingPlacementTargets"
+        );
+        return ExitCode::from(2);
+    }
+
+    let evaluate_placement =
+        |p_path: &Path| -> Result<registry_check::placement::PlacementReport, ExitCode> {
+            let manifest = match placement_manifest_path {
+                Some(ref m_path) => match fs::read_to_string(m_path) {
+                    Ok(raw) => match PlacementBoundaryManifest::parse_toml(&raw) {
+                        Ok(m) => m,
+                        Err(_) => {
+                            eprintln!(
+                                "registry-check status=unavailable group=Placement reason=InvalidManifest"
+                            );
+                            return Err(ExitCode::from(2));
+                        }
+                    },
+                    Err(_) => {
+                        eprintln!(
+                            "registry-check status=unavailable group=Placement reason=MissingManifest"
+                        );
+                        return Err(ExitCode::from(2));
+                    }
+                },
+                None => PlacementBoundaryManifest::canonical_g1(),
+            };
+            let rows = match parse_placement_targets_tsv(p_path) {
+                Ok(v) => v,
+                Err(_) => {
+                    eprintln!(
+                        "registry-check status=unavailable group=Placement reason=MissingFile"
+                    );
+                    return Err(ExitCode::from(2));
+                }
+            };
+            let units = match load_placement_units(&root, &rows) {
+                Ok(u) => u,
+                Err(_) => {
+                    eprintln!("registry-check status=unavailable group=Placement reason=ScanError");
+                    return Err(ExitCode::from(2));
+                }
+            };
+            let report = check_workspace_placement(&manifest, &units);
+            if let Some(ref json_out) = placement_json_path {
+                let payload = report.to_json();
+                if json_out.as_os_str() == "-" {
+                    print!("{payload}");
+                } else if fs::write(json_out, payload).is_err() {
+                    eprintln!(
+                        "registry-check status=unavailable group=Placement reason=WriteError"
+                    );
+                    return Err(ExitCode::from(2));
+                }
+            }
+            Ok(report)
+        };
+
+    // Standalone GOV.02 G1 placement & expanded-code check mode when no G0 edges/sites args are supplied.
+    if let Some(ref p_path) = placement_targets_path
+        && edges_path.is_none()
+        && sites_path.is_none()
+        && targets_path.is_none()
+    {
+        let report = match evaluate_placement(p_path) {
+            Ok(r) => r,
+            Err(code) => return code,
+        };
+        if placement_inventory_only {
+            println!(
+                "registry-check status=inventory group=Placement targets={} files={} edges={} authorized_mods={} misplaced_service={} misplaced_graft={} misplaced_lab={} violations={}",
+                report.targets_scanned,
+                report.files_scanned,
+                report.edges_observed,
+                report.authorized_mechanism_modules,
+                report.misplaced_service_modules,
+                report.misplaced_graft_modules,
+                report.misplaced_lab_modules,
+                report.findings.len()
+            );
+            return ExitCode::SUCCESS;
+        }
+        if let Some(first) = report.first_finding() {
+            eprintln!("registry-check status=failed {first}");
+            return ExitCode::from(1);
+        }
+        println!(
+            "registry-check status=passed group=Placement targets={} files={} edges={} authorized_mods={} misplaced_service=0 misplaced_graft=0 misplaced_lab=0 violations=0",
+            report.targets_scanned,
+            report.files_scanned,
+            report.edges_observed,
+            report.authorized_mechanism_modules
+        );
+        return ExitCode::SUCCESS;
+    }
 
     let invariants = match read_registry(&root, "invariants.toml", RegistryGroup::Invariants) {
         Ok(s) => s,
@@ -566,6 +926,16 @@ fn run() -> ExitCode {
 
     match check_registry_texts(&texts, &sites, &edges) {
         Ok(report) => {
+            if let Some(ref p_path) = placement_targets_path {
+                let p_report = match evaluate_placement(p_path) {
+                    Ok(r) => r,
+                    Err(code) => return code,
+                };
+                if !placement_inventory_only && let Some(first) = p_report.first_finding() {
+                    eprintln!("registry-check status=failed {first}");
+                    return ExitCode::from(1);
+                }
+            }
             if let Some((text, commit, lanes)) = &claims
                 && let Err(finding) = check_claims_text(text, commit, lanes)
             {

@@ -1,0 +1,3093 @@
+//! GOV.02 G1 same-package placement, boundary, and expanded-code verifier
+//! (`fos-i265b`, `fos-yo1j3`, Plan §§5.3, 7.9, 32.1, DEC-06).
+//!
+//! Zero external dependencies (`std` only), `#![forbid(unsafe_code)]`.
+//! Performs pure in-memory analysis over caller-supplied raw or post-expansion
+//! (`rustc -Zunpretty=expanded`) Rust source units alongside Cargo dependency
+//! closures and an independently supplied placement boundary manifest.
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use crate::registries::AUTHORIZED_DRIVER_HOSTS;
+use crate::toml;
+
+/// Plan §§5.3 & 32.1 architectural placement layer for a workspace package.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum PlacementLayer {
+    KernelFrame,
+    NucleusCore,
+    NucleusCapApi,
+    Graft,
+    Driver,
+    SysOrSeam,
+    ServiceOrTool,
+    Lab,
+    Reference,
+    External,
+}
+
+impl PlacementLayer {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::KernelFrame => "KernelFrame",
+            Self::NucleusCore => "NucleusCore",
+            Self::NucleusCapApi => "NucleusCapApi",
+            Self::Graft => "Graft",
+            Self::Driver => "Driver",
+            Self::SysOrSeam => "SysOrSeam",
+            Self::ServiceOrTool => "ServiceOrTool",
+            Self::Lab => "Lab",
+            Self::Reference => "Reference",
+            Self::External => "External",
+        }
+    }
+
+    pub fn is_kernel_privileged(self) -> bool {
+        matches!(self, Self::KernelFrame | Self::NucleusCore)
+    }
+}
+
+impl fmt::Display for PlacementLayer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Normalize a Cargo package name (`fos-nucleus-region`) to a Rust crate ident (`fos_nucleus_region`).
+pub fn crate_ident(package: &str) -> String {
+    package.replace('-', "_")
+}
+
+/// Normalize a Rust crate ident (`fos_nucleus_region`) back to canonical Cargo kebab-case when known.
+pub fn package_name_from_ident(ident: &str) -> String {
+    ident.replace('_', "-")
+}
+
+/// Classify a Cargo package name (or normalized crate ident) into its Plan §32.1 layer.
+pub fn classify_layer(name: &str) -> PlacementLayer {
+    let pkg = package_name_from_ident(name);
+    match pkg.as_str() {
+        "fos-reference" => PlacementLayer::Reference,
+        "fos-lab"
+        | "fos-vlab"
+        | "fos-refine"
+        | "fos-mir-gate"
+        | "fos-fuzz"
+        | "fos-frm11"
+        | "fos-simdev"
+        | "fos-oracle-readiness"
+        | "fos-seam"
+        | "fos-seam-hosted" => PlacementLayer::Lab,
+        "fos-nucleus-cap-api" => PlacementLayer::NucleusCapApi,
+        "fos-frame-unwind" | "fos-drv-kit" | "fos-sys" | "fos-sys-mem" | "fos-sdk"
+        | "fos-alloc" | "fos-kernels" => PlacementLayer::SysOrSeam,
+        "fos-frame" | "fos-frame-api" | "fos-frame-sync" | "fos-frame-mm" | "fos-frame-x86_64"
+        | "fos-frame-aarch64" | "fos-frame-simd" | "fos-frame-pci" | "fos-boot"
+        | "fos-kernel-crypto" => PlacementLayer::KernelFrame,
+        "fos-seam-hosted-ffi"
+        | "registry-check"
+        | "nervec"
+        | "depotd"
+        | "ffsd"
+        | "blockd"
+        | "netd"
+        | "wardend"
+        | "witnessd"
+        | "atlasd"
+        | "sessiond"
+        | "maild"
+        | "init"
+        | "hosted-plane"
+        | "fos-net-proto"
+        | "fos-image"
+        | "fos-sh"
+        | "fos-utils" => PlacementLayer::ServiceOrTool,
+        n if n.starts_with("fos-frame-") => PlacementLayer::KernelFrame,
+        n if n.starts_with("fos-nucleus-") => PlacementLayer::NucleusCore,
+        n if n.starts_with("fos-graft-") => PlacementLayer::Graft,
+        n if n.starts_with("fos-drv-") => PlacementLayer::Driver,
+        n if n.starts_with("fos-svc-") || n.starts_with("fos-") => PlacementLayer::ServiceOrTool,
+        n if AUTHORIZED_DRIVER_HOSTS.contains(&n) => PlacementLayer::ServiceOrTool,
+        _ => PlacementLayer::External,
+    }
+}
+
+/// Classification of a module within a kernel package under Plan §§5.3, 7.9, DEC-06.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum ModuleClass {
+    KernelMechanism,
+    ServicePolicyOrProtocol,
+    ConfinedGraft,
+    LabHarness,
+    Unauthorized,
+}
+
+impl ModuleClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::KernelMechanism => "KernelMechanism",
+            Self::ServicePolicyOrProtocol => "ServicePolicyOrProtocol",
+            Self::ConfinedGraft => "ConfinedGraft",
+            Self::LabHarness => "LabHarness",
+            Self::Unauthorized => "Unauthorized",
+        }
+    }
+}
+
+/// Independently reviewed placement boundary manifest (never derived from inspected source).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlacementBoundaryManifest {
+    /// Authorized top-level modules per kernel package (`fos-nucleus-region`, `fos-boot`, ...).
+    /// Any kernel module absent from this allowlist fails closed.
+    pub authorized_kernel_modules: BTreeMap<String, BTreeSet<String>>,
+    /// Known service policy/protocol/format/driver/sys modules -> proper owner package.
+    pub service_module_owners: BTreeMap<String, String>,
+    /// Known confined-Graft personality modules -> proper `fos-graft-*` owner package.
+    pub graft_module_owners: BTreeMap<String, String>,
+    /// Known simulator-only / lab harness modules -> proper `fos-lab` owner package.
+    pub lab_module_owners: BTreeMap<String, String>,
+    /// Packages permitted to be imported directly by `fos-graft-*` crates (besides `core` & `fos-graft-*`).
+    pub authorized_graft_crates: BTreeSet<String>,
+}
+
+impl PlacementBoundaryManifest {
+    /// Canonical G1 placement policy derived directly from Plan §§5.3, 7.9, 32.1, and DEC-06.
+    pub fn canonical_g1() -> Self {
+        let mut authorized_kernel_modules: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        authorized_kernel_modules.insert(
+            "fos-nucleus-region".to_owned(),
+            [
+                "bootfs",
+                "channel",
+                "containment",
+                "cx",
+                "evidence",
+                "finalizer",
+                "gateway",
+                "label_flow",
+                "labels",
+                "memfs_pipe",
+                "page_cache",
+                "process",
+                "pty_custody",
+                "reclaim_ctrl",
+                "ring",
+                "socket_obj",
+                "vfs",
+                "virtio_pci",
+                "virtio_ring_io",
+                "virtqueue_guard",
+                "zone",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        );
+        authorized_kernel_modules.insert(
+            "fos-boot".to_owned(),
+            [
+                "boot_info",
+                "cfg",
+                "esp",
+                "host_entry",
+                "kernel",
+                "lab_order",
+                "memory_map",
+                "nucleus",
+                "release",
+                "uefi_entry",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        );
+        authorized_kernel_modules.insert(
+            "fos-frame-x86_64".to_owned(),
+            [
+                "cpuid", "ecam", "entropy", "hw", "idt", "markers", "paging", "user",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        );
+        authorized_kernel_modules.insert(
+            "fos-frame-aarch64".to_owned(),
+            [
+                "discovery",
+                "ecam",
+                "entropy",
+                "features",
+                "hw",
+                "markers",
+                "mmu",
+                "vectors",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        );
+        authorized_kernel_modules.insert(
+            "fos-frame-api".to_owned(),
+            ["mm", "time", "trap"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        );
+        authorized_kernel_modules.insert("fos-frame-mm".to_owned(), BTreeSet::new());
+        authorized_kernel_modules.insert("fos-frame-pci".to_owned(), BTreeSet::new());
+        authorized_kernel_modules.insert("fos-frame-sync".to_owned(), BTreeSet::new());
+        authorized_kernel_modules.insert(
+            "fos-kernel-crypto".to_owned(),
+            ["ed25519", "sha256"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        );
+        authorized_kernel_modules.insert("fos-nucleus-collections".to_owned(), BTreeSet::new());
+        authorized_kernel_modules.insert("fos-nucleus-object".to_owned(), BTreeSet::new());
+        authorized_kernel_modules.insert(
+            "fos-nucleus-sched".to_owned(),
+            ["port", "timer"].into_iter().map(str::to_owned).collect(),
+        );
+        authorized_kernel_modules.insert(
+            "fos-nucleus-vm".to_owned(),
+            ["fault", "table"].into_iter().map(str::to_owned).collect(),
+        );
+
+        let service_module_owners: BTreeMap<String, String> = [
+            ("warden", "wardend"),
+            ("witness", "witnessd"),
+            ("atlas", "atlasd"),
+            ("sessiond", "sessiond"),
+            ("mcp_gateway", "hosted-plane"),
+            ("mail_leases", "maild"),
+            ("init_supervisor", "init"),
+            ("egress_broker", "netd"),
+            ("net_proto", "fos-net-proto"),
+            ("net_config", "netd"),
+            ("netd_shards", "netd"),
+            ("fs_proto", "ffsd"),
+            ("block_ring", "blockd"),
+            ("drv_framework", "fos-drv-kit"),
+            ("hybrid_rtm", "fos-sys"),
+        ]
+        .into_iter()
+        .map(|(m, o)| (m.to_owned(), o.to_owned()))
+        .collect();
+
+        let graft_module_owners: BTreeMap<String, String> = [
+            ("elf_loader", "fos-graft-exec"),
+            ("graft_tier0", "fos-graft-core"),
+            ("graft_signals", "fos-graft-signal"),
+            ("graft_sockets", "fos-graft-net"),
+            ("proc_sys_dev", "fos-graft-synth"),
+            ("seccomp_landlock", "fos-graft-core"),
+        ]
+        .into_iter()
+        .map(|(m, o)| (m.to_owned(), o.to_owned()))
+        .collect();
+
+        let lab_module_owners: BTreeMap<String, String> = [("model_adapter", "fos-lab")]
+            .into_iter()
+            .map(|(m, o)| (m.to_owned(), o.to_owned()))
+            .collect();
+
+        let authorized_graft_crates: BTreeSet<String> = ["core", "fos_nucleus_cap_api"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+
+        Self {
+            authorized_kernel_modules,
+            service_module_owners,
+            graft_module_owners,
+            lab_module_owners,
+            authorized_graft_crates,
+        }
+    }
+
+    /// Parse an independent placement boundary manifest from strict TOML.
+    pub fn parse_toml(text: &str) -> Result<Self, String> {
+        let doc = toml::parse(text)
+            .map_err(|e| format!("invalid placement manifest TOML at line {}", e.line))?;
+        let mut authorized_kernel_modules = BTreeMap::new();
+        let mut service_module_owners = BTreeMap::new();
+        let mut graft_module_owners = BTreeMap::new();
+        let mut lab_module_owners = BTreeMap::new();
+        let mut authorized_graft_crates = BTreeSet::new();
+
+        if let Some(rows) = doc.arrays.get("kernel_package") {
+            for row in rows {
+                let pkg = row
+                    .get_str("package")
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        format!("missing kernel_package.package at line {}", row.line)
+                    })?;
+                let mods = row.get_array("authorized_modules").ok_or_else(|| {
+                    format!(
+                        "missing kernel_package.authorized_modules at line {}",
+                        row.line
+                    )
+                })?;
+                let mut set = BTreeSet::new();
+                for m in mods {
+                    if m.trim().is_empty() || !set.insert(m.clone()) {
+                        return Err(format!(
+                            "invalid or duplicate authorized_modules entry '{m}' at line {}",
+                            row.line
+                        ));
+                    }
+                }
+                if authorized_kernel_modules
+                    .insert(pkg.to_owned(), set)
+                    .is_some()
+                {
+                    return Err(format!(
+                        "duplicate kernel_package '{pkg}' at line {}",
+                        row.line
+                    ));
+                }
+            }
+        }
+
+        for (section, target_map) in [
+            ("service_module", &mut service_module_owners),
+            ("graft_module", &mut graft_module_owners),
+            ("lab_module", &mut lab_module_owners),
+        ] {
+            if let Some(rows) = doc.arrays.get(section) {
+                for row in rows {
+                    let module = row
+                        .get_str("module")
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| format!("missing {section}.module at line {}", row.line))?;
+                    let owner = row
+                        .get_str("owner")
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| format!("missing {section}.owner at line {}", row.line))?;
+                    if target_map
+                        .insert(module.to_owned(), owner.to_owned())
+                        .is_some()
+                    {
+                        return Err(format!(
+                            "duplicate {section}.module '{module}' at line {}",
+                            row.line
+                        ));
+                    }
+                }
+            }
+        }
+
+        if let Some(graft) = doc.tables.get("graft") {
+            let crates = graft
+                .get_array("authorized_crates")
+                .ok_or_else(|| format!("missing graft.authorized_crates at line {}", graft.line))?;
+            for c in crates {
+                let norm = crate_ident(c);
+                if norm.is_empty() || !authorized_graft_crates.insert(norm) {
+                    return Err(format!(
+                        "invalid or duplicate graft.authorized_crates entry '{c}' at line {}",
+                        graft.line
+                    ));
+                }
+            }
+        } else {
+            authorized_graft_crates.insert("core".to_owned());
+            authorized_graft_crates.insert("fos_nucleus_cap_api".to_owned());
+        }
+
+        if authorized_kernel_modules.is_empty()
+            && service_module_owners.is_empty()
+            && graft_module_owners.is_empty()
+        {
+            return Err("empty placement boundary manifest".to_owned());
+        }
+
+        Ok(Self {
+            authorized_kernel_modules,
+            service_module_owners,
+            graft_module_owners,
+            lab_module_owners,
+            authorized_graft_crates,
+        })
+    }
+
+    /// Classify a module declared inside a kernel package.
+    pub fn classify_kernel_module(&self, package: &str, module: &str) -> (ModuleClass, String) {
+        if let Some(owner) = self.service_module_owners.get(module) {
+            return (ModuleClass::ServicePolicyOrProtocol, owner.clone());
+        }
+        if let Some(owner) = self.graft_module_owners.get(module) {
+            return (ModuleClass::ConfinedGraft, owner.clone());
+        }
+        if let Some(owner) = self.lab_module_owners.get(module) {
+            return (ModuleClass::LabHarness, owner.clone());
+        }
+        if let Some(allowed) = self.authorized_kernel_modules.get(package) {
+            if allowed.contains(module) {
+                return (ModuleClass::KernelMechanism, package.to_owned());
+            }
+            return (ModuleClass::Unauthorized, "unreviewed".to_owned());
+        }
+        // Heuristic fail-closed guard for kernel crates without an explicit module table:
+        // policy/graft/lab module names are still blocked even without a per-package row.
+        if module.starts_with("graft_") {
+            return (ModuleClass::ConfinedGraft, "fos-graft-core".to_owned());
+        }
+        if module.contains("policy") {
+            return (
+                ModuleClass::ServicePolicyOrProtocol,
+                "service-owner".to_owned(),
+            );
+        }
+        if module.starts_with("lab_") || module.starts_with("sim_") {
+            return (ModuleClass::LabHarness, "fos-lab".to_owned());
+        }
+        (ModuleClass::KernelMechanism, package.to_owned())
+    }
+}
+
+/// One Rust source file (raw or macro-expanded) belonging to a target.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SourceFileUnit {
+    /// Workspace-relative file path (e.g. `crates/nucleus/fos-nucleus-region/src/lib.rs`).
+    pub rel_path: String,
+    /// Logical Rust module path (e.g. `crate`, `crate::warden`, `crate::helper`).
+    pub module_path: String,
+    /// Raw or `rustc -Zunpretty=expanded` Rust source text.
+    pub source: String,
+}
+
+/// One compiled/checked Cargo target with its declared Cargo dependencies and source units.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TargetPlacementUnit {
+    pub package: String,
+    pub target_kind: String,
+    pub target_name: String,
+    pub embedding: String,
+    pub target_triple: String,
+    /// True when `files` contain compiler-expanded source (`rustc -Zunpretty=expanded`).
+    pub expanded: bool,
+    /// Normalized Rust crate identifiers (`fos_nucleus_object`, ...) declared as direct
+    /// Cargo dependencies of this package/target/feature closure.
+    pub declared_deps: BTreeSet<String>,
+    pub files: Vec<SourceFileUnit>,
+}
+
+/// Exact reason why a placement check failed closed.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum PlacementReason {
+    SameCratePolicyBypass,
+    GraftInKernelCrate,
+    LabHelperInProduction,
+    UnauthorizedKernelModule,
+    TargetOnlyHelperBypass,
+    GraftPrivateKernelImport,
+    GraftAmbientAllocation,
+    TransitiveForbiddenImport,
+    MacroBypassImport,
+    ServiceUndeclaredDependency,
+    ForbiddenServiceReexport,
+    ForbiddenLayerImport,
+}
+
+impl PlacementReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SameCratePolicyBypass => "SameCratePolicyBypass",
+            Self::GraftInKernelCrate => "GraftInKernelCrate",
+            Self::LabHelperInProduction => "LabHelperInProduction",
+            Self::UnauthorizedKernelModule => "UnauthorizedKernelModule",
+            Self::TargetOnlyHelperBypass => "TargetOnlyHelperBypass",
+            Self::GraftPrivateKernelImport => "GraftPrivateKernelImport",
+            Self::GraftAmbientAllocation => "GraftAmbientAllocation",
+            Self::TransitiveForbiddenImport => "TransitiveForbiddenImport",
+            Self::MacroBypassImport => "MacroBypassImport",
+            Self::ServiceUndeclaredDependency => "ServiceUndeclaredDependency",
+            Self::ForbiddenServiceReexport => "ForbiddenServiceReexport",
+            Self::ForbiddenLayerImport => "ForbiddenLayerImport",
+        }
+    }
+}
+
+impl fmt::Display for PlacementReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One concrete placement violation with exact source location and first prohibited edge.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlacementFinding {
+    pub package: String,
+    pub target_kind: String,
+    pub target_name: String,
+    pub embedding: String,
+    pub target_triple: String,
+    pub file: String,
+    pub line: u64,
+    pub reason: PlacementReason,
+    pub owner: String,
+    pub edge: String,
+    pub cfg_gate: Option<String>,
+}
+
+impl fmt::Display for PlacementFinding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "group=Placement package={} target={}/{} embedding={} triple={} file={} line={} reason={} owner={} edge={}",
+            self.package,
+            self.target_kind,
+            self.target_name,
+            self.embedding,
+            self.target_triple,
+            self.file,
+            self.line,
+            self.reason,
+            self.owner,
+            self.edge
+        )?;
+        if let Some(cfg) = &self.cfg_gate {
+            write!(f, " cfg={cfg}")?;
+        }
+        Ok(())
+    }
+}
+
+/// One observed module or import edge for the reachability inventory.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ObservedEdgeRecord {
+    pub package: String,
+    pub target_kind: String,
+    pub target_name: String,
+    pub embedding: String,
+    pub target_triple: String,
+    pub file: String,
+    pub line: u64,
+    pub kind: String,
+    pub edge: String,
+    pub alias: Option<String>,
+    pub is_pub: bool,
+    pub cfg_gate: Option<String>,
+    pub in_cfg_test: bool,
+    pub owner: String,
+    pub violation: Option<PlacementReason>,
+}
+
+/// Deterministic placement audit and reachability inventory across one or more targets.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlacementReport {
+    pub targets_scanned: usize,
+    pub files_scanned: usize,
+    pub edges_observed: usize,
+    pub authorized_mechanism_modules: usize,
+    pub misplaced_service_modules: usize,
+    pub misplaced_graft_modules: usize,
+    pub misplaced_lab_modules: usize,
+    pub findings: Vec<PlacementFinding>,
+    pub inventory: Vec<ObservedEdgeRecord>,
+}
+
+impl PlacementReport {
+    pub fn passed(&self) -> bool {
+        self.findings.is_empty()
+    }
+
+    pub fn first_finding(&self) -> Option<&PlacementFinding> {
+        self.findings.first()
+    }
+
+    /// Emit deterministic JSON summary + inventory (zero external crates).
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        out.push_str("{\n");
+        out.push_str(&format!(
+            "  \"status\": \"{}\",\n",
+            if self.passed() { "passed" } else { "failed" }
+        ));
+        out.push_str(&format!(
+            "  \"targets_scanned\": {},\n",
+            self.targets_scanned
+        ));
+        out.push_str(&format!("  \"files_scanned\": {},\n", self.files_scanned));
+        out.push_str(&format!("  \"edges_observed\": {},\n", self.edges_observed));
+        out.push_str(&format!(
+            "  \"authorized_mechanism_modules\": {},\n",
+            self.authorized_mechanism_modules
+        ));
+        out.push_str(&format!(
+            "  \"misplaced_service_modules\": {},\n",
+            self.misplaced_service_modules
+        ));
+        out.push_str(&format!(
+            "  \"misplaced_graft_modules\": {},\n",
+            self.misplaced_graft_modules
+        ));
+        out.push_str(&format!(
+            "  \"misplaced_lab_modules\": {},\n",
+            self.misplaced_lab_modules
+        ));
+        out.push_str(&format!(
+            "  \"violations_count\": {},\n",
+            self.findings.len()
+        ));
+        out.push_str("  \"findings\": [");
+        for (idx, f) in self.findings.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push_str("\n    {");
+            out.push_str(&format!(
+                "\"package\":{},\"target_kind\":{},\"target_name\":{},\"embedding\":{},\"target_triple\":{},\"file\":{},\"line\":{},\"reason\":{},\"owner\":{},\"edge\":{},\"cfg_gate\":{}",
+                json_str(&f.package),
+                json_str(&f.target_kind),
+                json_str(&f.target_name),
+                json_str(&f.embedding),
+                json_str(&f.target_triple),
+                json_str(&f.file),
+                f.line,
+                json_str(f.reason.as_str()),
+                json_str(&f.owner),
+                json_str(&f.edge),
+                match &f.cfg_gate {
+                    Some(c) => json_str(c),
+                    None => "null".to_owned(),
+                }
+            ));
+            out.push('}');
+        }
+        if !self.findings.is_empty() {
+            out.push_str("\n  ");
+        }
+        out.push_str("],\n");
+        out.push_str("  \"inventory\": [");
+        for (idx, rec) in self.inventory.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push_str("\n    {");
+            out.push_str(&format!(
+                "\"package\":{},\"target_kind\":{},\"target_name\":{},\"embedding\":{},\"target_triple\":{},\"file\":{},\"line\":{},\"kind\":{},\"edge\":{},\"alias\":{},\"is_pub\":{},\"cfg_gate\":{},\"in_cfg_test\":{},\"owner\":{},\"violation\":{}",
+                json_str(&rec.package),
+                json_str(&rec.target_kind),
+                json_str(&rec.target_name),
+                json_str(&rec.embedding),
+                json_str(&rec.target_triple),
+                json_str(&rec.file),
+                rec.line,
+                json_str(&rec.kind),
+                json_str(&rec.edge),
+                match &rec.alias {
+                    Some(a) => json_str(a),
+                    None => "null".to_owned(),
+                },
+                rec.is_pub,
+                match &rec.cfg_gate {
+                    Some(c) => json_str(c),
+                    None => "null".to_owned(),
+                },
+                rec.in_cfg_test,
+                json_str(&rec.owner),
+                match rec.violation {
+                    Some(v) => json_str(v.as_str()),
+                    None => "null".to_owned(),
+                }
+            ));
+            out.push('}');
+        }
+        if !self.inventory.is_empty() {
+            out.push_str("\n  ");
+        }
+        out.push_str("]\n}\n");
+        out
+    }
+}
+
+fn json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Zero-dependency Rust tokenizer & item extractor
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum TokKind {
+    Ident(String),
+    StrLit(String),
+    ColonColon,
+    Pound,
+    Bang,
+    Semi,
+    Comma,
+    Star,
+    Eq,
+    LBrace,
+    RBrace,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    Other(char),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Token {
+    kind: TokKind,
+    line: u64,
+}
+
+fn skip_raw_string_lit(bytes: &[u8], start: usize) -> Option<(usize, u64, String)> {
+    let mut j = start;
+    if matches!(bytes.get(j), Some(b'b' | b'c')) {
+        j += 1;
+    }
+    if bytes.get(j) != Some(&b'r') {
+        return None;
+    }
+    j += 1;
+    let mut hashes = 0usize;
+    while bytes.get(j) == Some(&b'#') {
+        hashes += 1;
+        j += 1;
+    }
+    if bytes.get(j) != Some(&b'"') {
+        return None;
+    }
+    j += 1;
+    let content_start = j;
+    let mut lines = 0u64;
+    while j < bytes.len() {
+        if bytes[j] == b'\n' {
+            lines += 1;
+        }
+        if bytes[j] == b'"' {
+            let mut k = j + 1;
+            let mut matched = 0usize;
+            while matched < hashes && bytes.get(k) == Some(&b'#') {
+                matched += 1;
+                k += 1;
+            }
+            if matched == hashes {
+                let s = String::from_utf8_lossy(&bytes[content_start..j]).into_owned();
+                return Some((k, lines, s));
+            }
+        }
+        j += 1;
+    }
+    Some((bytes.len(), lines, String::new()))
+}
+
+fn tokenize_rust(source: &str) -> Vec<Token> {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut line: u64 = 1;
+    let mut block_depth: usize = 0;
+    let mut tokens = Vec::new();
+
+    while i < len {
+        let b = bytes[i];
+        if block_depth > 0 {
+            if b == b'\n' {
+                line += 1;
+                i += 1;
+            } else if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                i += 2;
+            } else if b == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                block_depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            block_depth = 1;
+            i += 2;
+            continue;
+        }
+        if b == b'\n' {
+            line += 1;
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Raw identifier `r#ident`
+        if b == b'r'
+            && i + 2 < len
+            && bytes[i + 1] == b'#'
+            && (bytes[i + 2].is_ascii_alphabetic() || bytes[i + 2] == b'_')
+        {
+            let tok_line = line;
+            i += 2;
+            let start = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let ident = String::from_utf8_lossy(&bytes[start..i]).into_owned();
+            tokens.push(Token {
+                kind: TokKind::Ident(ident),
+                line: tok_line,
+            });
+            continue;
+        }
+        // Raw string literal
+        if (b == b'r' || ((b == b'b' || b == b'c') && i + 1 < len && bytes[i + 1] == b'r'))
+            && let Some((end, added_lines, s)) = skip_raw_string_lit(bytes, i)
+        {
+            tokens.push(Token {
+                kind: TokKind::StrLit(s),
+                line,
+            });
+            i = end;
+            line += added_lines;
+            continue;
+        }
+        // Normal / byte / C string literal
+        if b == b'"' || ((b == b'b' || b == b'c') && i + 1 < len && bytes[i + 1] == b'"') {
+            let tok_line = line;
+            i += if b == b'"' { 1 } else { 2 };
+            let mut s = String::new();
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    let esc = bytes[i + 1];
+                    match esc {
+                        b'\n' => line += 1,
+                        b'n' => s.push('\n'),
+                        b'r' => s.push('\r'),
+                        b't' => s.push('\t'),
+                        b'\\' => s.push('\\'),
+                        b'"' => s.push('"'),
+                        _ => s.push(esc as char),
+                    }
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'\n' {
+                    line += 1;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                s.push(bytes[i] as char);
+                i += 1;
+            }
+            tokens.push(Token {
+                kind: TokKind::StrLit(s),
+                line: tok_line,
+            });
+            continue;
+        }
+        // Byte char literal `b'x'` or `b'\''`
+        if b == b'b' && i + 1 < len && bytes[i + 1] == b'\'' {
+            i += 2;
+            while i < len && bytes[i] != b'\'' && bytes[i] != b'\n' {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if i < len && bytes[i] == b'\'' {
+                i += 1;
+            }
+            continue;
+        }
+        // Char literal (avoiding lifetimes like `'a`)
+        if b == b'\'' {
+            if i + 3 < len && bytes[i + 1] == b'\\' {
+                i += 3;
+                while i < len && bytes[i] != b'\'' && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                if i < len && bytes[i] == b'\'' {
+                    i += 1;
+                }
+                continue;
+            } else if i + 2 < len && bytes[i + 2] == b'\'' && bytes[i + 1] != b'\n' {
+                i += 3;
+                continue;
+            }
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let tok_line = line;
+            let start = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let ident = String::from_utf8_lossy(&bytes[start..i]).into_owned();
+            tokens.push(Token {
+                kind: TokKind::Ident(ident),
+                line: tok_line,
+            });
+            continue;
+        }
+        if b == b':' && i + 1 < len && bytes[i + 1] == b':' {
+            tokens.push(Token {
+                kind: TokKind::ColonColon,
+                line,
+            });
+            i += 2;
+            continue;
+        }
+        let kind = match b {
+            b'#' => TokKind::Pound,
+            b'!' => TokKind::Bang,
+            b';' => TokKind::Semi,
+            b',' => TokKind::Comma,
+            b'*' => TokKind::Star,
+            b'=' => TokKind::Eq,
+            b'{' => TokKind::LBrace,
+            b'}' => TokKind::RBrace,
+            b'(' => TokKind::LParen,
+            b')' => TokKind::RParen,
+            b'[' => TokKind::LBracket,
+            b']' => TokKind::RBracket,
+            other => TokKind::Other(other as char),
+        };
+        tokens.push(Token { kind, line });
+        i += 1;
+    }
+
+    tokens
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ParsedModDecl {
+    name: String,
+    is_pub: bool,
+    is_inline: bool,
+    path_attr: Option<String>,
+    cfg_gate: Option<String>,
+    in_cfg_test: bool,
+    line: u64,
+    enclosing_mod_depth: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ParsedExternCrate {
+    crate_name: String,
+    alias: Option<String>,
+    is_pub: bool,
+    cfg_gate: Option<String>,
+    in_cfg_test: bool,
+    line: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ParsedUseItem {
+    leading_colons: bool,
+    segments: Vec<String>,
+    alias: Option<String>,
+    is_glob: bool,
+    is_pub: bool,
+    cfg_gate: Option<String>,
+    in_cfg_test: bool,
+    line: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ParsedQualifiedPath {
+    leading_colons: bool,
+    segments: Vec<String>,
+    cfg_gate: Option<String>,
+    in_cfg_test: bool,
+    line: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ParsedMacroFact {
+    kind: String, // "macro_rules" | "macro_call" | "include"
+    name: String,
+    referenced_idents: Vec<String>,
+    included_path: Option<String>,
+    cfg_gate: Option<String>,
+    in_cfg_test: bool,
+    line: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+struct FileFacts {
+    mods: Vec<ParsedModDecl>,
+    extern_crates: Vec<ParsedExternCrate>,
+    uses: Vec<ParsedUseItem>,
+    qualified_paths: Vec<ParsedQualifiedPath>,
+    macros: Vec<ParsedMacroFact>,
+}
+
+fn is_ident(tok: Option<&Token>, expected: &str) -> bool {
+    matches!(tok, Some(Token { kind: TokKind::Ident(s), .. }) if s == expected)
+}
+
+fn render_attr_tokens(tokens: &[Token]) -> String {
+    let mut out = String::new();
+    for tok in tokens {
+        match &tok.kind {
+            TokKind::Ident(s) => {
+                if !out.is_empty()
+                    && !out.ends_with('(')
+                    && !out.ends_with(':')
+                    && !out.ends_with(' ')
+                {
+                    out.push(' ');
+                }
+                out.push_str(s);
+            }
+            TokKind::StrLit(s) => {
+                out.push('"');
+                out.push_str(s);
+                out.push('"');
+            }
+            TokKind::ColonColon => out.push_str("::"),
+            TokKind::Comma => out.push_str(", "),
+            TokKind::Eq => out.push_str(" = "),
+            TokKind::LParen => out.push('('),
+            TokKind::RParen => out.push(')'),
+            TokKind::LBracket => out.push('['),
+            TokKind::RBracket => out.push(']'),
+            TokKind::LBrace => out.push('{'),
+            TokKind::RBrace => out.push('}'),
+            TokKind::Bang => out.push('!'),
+            TokKind::Pound => out.push('#'),
+            TokKind::Semi => out.push(';'),
+            TokKind::Star => out.push('*'),
+            TokKind::Other(c) => out.push(*c),
+        }
+    }
+    out.trim().to_owned()
+}
+
+fn is_cfg_test_expr(expr: &str) -> bool {
+    let compact: String = expr.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    if compact == "test" {
+        return true;
+    }
+    if let Some(inner) = compact
+        .strip_prefix("all(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        return inner.split(',').any(|part| part == "test");
+    }
+    false
+}
+
+fn find_matching_delim(tokens: &[Token], open_idx: usize) -> Option<usize> {
+    let (open, close) = match tokens.get(open_idx)?.kind {
+        TokKind::LBracket => (&TokKind::LBracket, &TokKind::RBracket),
+        TokKind::LParen => (&TokKind::LParen, &TokKind::RParen),
+        TokKind::LBrace => (&TokKind::LBrace, &TokKind::RBrace),
+        _ => return None,
+    };
+    let mut depth = 0usize;
+    for (idx, tok) in tokens.iter().enumerate().skip(open_idx) {
+        if &tok.kind == open {
+            depth += 1;
+        } else if &tok.kind == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+/// Parse a `use` tree recursively starting at `pos`, appending flattened paths into `out`.
+#[allow(clippy::too_many_arguments)]
+fn parse_use_tree(
+    tokens: &[Token],
+    mut pos: usize,
+    prefix: &[String],
+    leading_colons: bool,
+    is_pub: bool,
+    cfg_gate: &Option<String>,
+    in_cfg_test: bool,
+    line: u64,
+    out: &mut Vec<ParsedUseItem>,
+) -> usize {
+    let mut local_leading = leading_colons;
+    let mut segs = prefix.to_vec();
+    if prefix.is_empty()
+        && matches!(
+            tokens.get(pos),
+            Some(Token {
+                kind: TokKind::ColonColon,
+                ..
+            })
+        )
+    {
+        local_leading = true;
+        pos += 1;
+    }
+
+    loop {
+        match tokens.get(pos) {
+            Some(Token {
+                kind: TokKind::Star,
+                ..
+            }) => {
+                pos += 1;
+                out.push(ParsedUseItem {
+                    leading_colons: local_leading,
+                    segments: segs,
+                    alias: None,
+                    is_glob: true,
+                    is_pub,
+                    cfg_gate: cfg_gate.clone(),
+                    in_cfg_test,
+                    line,
+                });
+                return pos;
+            }
+            Some(Token {
+                kind: TokKind::LBrace,
+                ..
+            }) => {
+                pos += 1;
+                while pos < tokens.len() && !matches!(tokens[pos].kind, TokKind::RBrace) {
+                    pos = parse_use_tree(
+                        tokens,
+                        pos,
+                        &segs,
+                        local_leading,
+                        is_pub,
+                        cfg_gate,
+                        in_cfg_test,
+                        line,
+                        out,
+                    );
+                    if matches!(
+                        tokens.get(pos),
+                        Some(Token {
+                            kind: TokKind::Comma,
+                            ..
+                        })
+                    ) {
+                        pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if matches!(
+                    tokens.get(pos),
+                    Some(Token {
+                        kind: TokKind::RBrace,
+                        ..
+                    })
+                ) {
+                    pos += 1;
+                }
+                return pos;
+            }
+            Some(Token {
+                kind: TokKind::Ident(name),
+                ..
+            }) => {
+                if name == "self" && !segs.is_empty() {
+                    pos += 1;
+                } else {
+                    segs.push(name.clone());
+                    pos += 1;
+                }
+                if matches!(
+                    tokens.get(pos),
+                    Some(Token {
+                        kind: TokKind::ColonColon,
+                        ..
+                    })
+                ) {
+                    pos += 1;
+                    continue;
+                }
+                let mut alias = None;
+                if is_ident(tokens.get(pos), "as") {
+                    pos += 1;
+                    if let Some(Token {
+                        kind: TokKind::Ident(a),
+                        ..
+                    }) = tokens.get(pos)
+                    {
+                        alias = Some(a.clone());
+                        pos += 1;
+                    }
+                }
+                if !segs.is_empty() {
+                    out.push(ParsedUseItem {
+                        leading_colons: local_leading,
+                        segments: segs,
+                        alias,
+                        is_glob: false,
+                        is_pub,
+                        cfg_gate: cfg_gate.clone(),
+                        in_cfg_test,
+                        line,
+                    });
+                }
+                return pos;
+            }
+            _ => return pos,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ScopeEntry {
+    cfg_gate: Option<String>,
+    in_cfg_test: bool,
+    is_mod_scope: bool,
+}
+
+fn active_cfg(scopes: &[ScopeEntry], pending_cfg: &Option<String>) -> (Option<String>, bool) {
+    let mut parts = Vec::new();
+    let mut in_test = false;
+    for s in scopes {
+        if s.in_cfg_test {
+            in_test = true;
+        }
+        if let Some(c) = &s.cfg_gate {
+            parts.push(c.as_str());
+        }
+    }
+    if let Some(p) = pending_cfg {
+        if is_cfg_test_expr(p) {
+            in_test = true;
+        } else {
+            parts.push(p.as_str());
+        }
+    }
+    let gate = if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" && "))
+    };
+    (gate, in_test)
+}
+
+fn extract_file_facts(source: &str) -> FileFacts {
+    let tokens = tokenize_rust(source);
+    let mut facts = FileFacts::default();
+    let mut scopes: Vec<ScopeEntry> = Vec::new();
+    let mut pending_cfg: Option<String> = None;
+    let mut pending_path: Option<String> = None;
+    let mut pending_pub = false;
+
+    let mut i = 0usize;
+    let n = tokens.len();
+
+    while i < n {
+        // Attributes: `#[...]` or `#![...]`
+        if matches!(tokens[i].kind, TokKind::Pound) {
+            let is_inner = matches!(
+                tokens.get(i + 1),
+                Some(Token {
+                    kind: TokKind::Bang,
+                    ..
+                })
+            );
+            let bracket_idx = if is_inner { i + 2 } else { i + 1 };
+            if matches!(
+                tokens.get(bracket_idx),
+                Some(Token {
+                    kind: TokKind::LBracket,
+                    ..
+                })
+            ) && let Some(end_bracket) = find_matching_delim(&tokens, bracket_idx)
+            {
+                let inner = &tokens[bracket_idx + 1..end_bracket];
+                if !inner.is_empty() {
+                    if is_ident(inner.first(), "cfg")
+                        && matches!(
+                            inner.get(1),
+                            Some(Token {
+                                kind: TokKind::LParen,
+                                ..
+                            })
+                        )
+                        && let Some(rp) = find_matching_delim(inner, 1)
+                    {
+                        let expr = render_attr_tokens(&inner[2..rp]);
+                        if is_inner {
+                            let is_test = is_cfg_test_expr(&expr);
+                            scopes.push(ScopeEntry {
+                                cfg_gate: if is_test { None } else { Some(expr) },
+                                in_cfg_test: is_test,
+                                is_mod_scope: false,
+                            });
+                        } else {
+                            pending_cfg = Some(match pending_cfg.take() {
+                                Some(prev) => format!("{prev} && {expr}"),
+                                None => expr,
+                            });
+                        }
+                    } else if !is_inner
+                        && is_ident(inner.first(), "path")
+                        && matches!(
+                            inner.get(1),
+                            Some(Token {
+                                kind: TokKind::Eq,
+                                ..
+                            })
+                        )
+                        && let Some(Token {
+                            kind: TokKind::StrLit(p),
+                            ..
+                        }) = inner.get(2)
+                    {
+                        pending_path = Some(p.clone());
+                    }
+                }
+                i = end_bracket + 1;
+                continue;
+            }
+        }
+
+        // Track brace scopes so `#[cfg(...)] mod x { ... }` / `#[cfg(test)] { ... }` propagate.
+        if matches!(tokens[i].kind, TokKind::LBrace) {
+            let is_test = pending_cfg.as_deref().is_some_and(is_cfg_test_expr);
+            let gate = pending_cfg.take().filter(|c| !is_cfg_test_expr(c));
+            scopes.push(ScopeEntry {
+                cfg_gate: gate,
+                in_cfg_test: is_test,
+                is_mod_scope: false,
+            });
+            pending_pub = false;
+            pending_path = None;
+            i += 1;
+            continue;
+        }
+        if matches!(tokens[i].kind, TokKind::RBrace) {
+            let _ = scopes.pop();
+            pending_cfg = None;
+            pending_path = None;
+            pending_pub = false;
+            i += 1;
+            continue;
+        }
+
+        // Visibility prefix `pub`, `pub(crate)`, `pub(super)`, `pub(in ...)`
+        if is_ident(tokens.get(i), "pub") {
+            let mut next = i + 1;
+            let mut is_public_export = true;
+            if matches!(
+                tokens.get(next),
+                Some(Token {
+                    kind: TokKind::LParen,
+                    ..
+                })
+            ) && let Some(rp) = find_matching_delim(&tokens, next)
+            {
+                // `pub(crate)` / `pub(super)` / `pub(in ...)` is restricted visibility,
+                // not an unrestricted crate-surface re-export, though still tracked!
+                is_public_export = false;
+                next = rp + 1;
+            }
+            pending_pub = is_public_export;
+            i = next;
+            continue;
+        }
+
+        // `macro_rules! name { ... }`
+        if is_ident(tokens.get(i), "macro_rules")
+            && matches!(
+                tokens.get(i + 1),
+                Some(Token {
+                    kind: TokKind::Bang,
+                    ..
+                })
+            )
+            && let Some(Token {
+                kind: TokKind::Ident(mname),
+                line,
+            }) = tokens.get(i + 2)
+        {
+            let mname = mname.clone();
+            let line = *line;
+            let (cfg_gate, in_cfg_test) = active_cfg(&scopes, &pending_cfg);
+            let mut end_idx = i + 3;
+            let mut idents = Vec::new();
+            if matches!(
+                tokens.get(i + 3),
+                Some(Token {
+                    kind: TokKind::LBrace | TokKind::LParen | TokKind::LBracket,
+                    ..
+                })
+            ) && let Some(close) = find_matching_delim(&tokens, i + 3)
+            {
+                for tok in &tokens[i + 4..close] {
+                    if let TokKind::Ident(id) = &tok.kind {
+                        idents.push(id.clone());
+                    }
+                }
+                end_idx = close + 1;
+            }
+            facts.macros.push(ParsedMacroFact {
+                kind: "macro_rules".to_owned(),
+                name: mname,
+                referenced_idents: idents,
+                included_path: None,
+                cfg_gate,
+                in_cfg_test,
+                line,
+            });
+            pending_cfg = None;
+            pending_path = None;
+            pending_pub = false;
+            i = end_idx;
+            continue;
+        }
+
+        // `mod foo;` or `mod foo { ... }`
+        if is_ident(tokens.get(i), "mod")
+            && let Some(Token {
+                kind: TokKind::Ident(mname),
+                line,
+            }) = tokens.get(i + 1)
+        {
+            let mname = mname.clone();
+            let line = *line;
+            let (cfg_gate, in_cfg_test) = active_cfg(&scopes, &pending_cfg);
+            let is_inline = matches!(
+                tokens.get(i + 2),
+                Some(Token {
+                    kind: TokKind::LBrace,
+                    ..
+                })
+            );
+            let enclosing_mod_depth = scopes.iter().filter(|s| s.is_mod_scope).count();
+            facts.mods.push(ParsedModDecl {
+                name: mname,
+                is_pub: pending_pub,
+                is_inline,
+                path_attr: pending_path.take(),
+                cfg_gate: cfg_gate.clone(),
+                in_cfg_test,
+                line,
+                enclosing_mod_depth,
+            });
+            pending_pub = false;
+            if is_inline {
+                let is_test = pending_cfg.as_deref().is_some_and(is_cfg_test_expr);
+                let gate = pending_cfg.take().filter(|c| !is_cfg_test_expr(c));
+                scopes.push(ScopeEntry {
+                    cfg_gate: gate,
+                    in_cfg_test: is_test,
+                    is_mod_scope: true,
+                });
+                i += 3;
+            } else {
+                pending_cfg = None;
+                i += 2;
+                if matches!(
+                    tokens.get(i),
+                    Some(Token {
+                        kind: TokKind::Semi,
+                        ..
+                    })
+                ) {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        // `extern crate foo [as bar];`
+        if is_ident(tokens.get(i), "extern")
+            && is_ident(tokens.get(i + 1), "crate")
+            && let Some(Token {
+                kind: TokKind::Ident(cname),
+                line,
+            }) = tokens.get(i + 2)
+        {
+            let cname = cname.clone();
+            let line = *line;
+            let (cfg_gate, in_cfg_test) = active_cfg(&scopes, &pending_cfg);
+            let mut next = i + 3;
+            let mut alias = None;
+            if is_ident(tokens.get(next), "as") {
+                next += 1;
+                if let Some(Token {
+                    kind: TokKind::Ident(a),
+                    ..
+                }) = tokens.get(next)
+                {
+                    alias = Some(a.clone());
+                    next += 1;
+                }
+            }
+            facts.extern_crates.push(ParsedExternCrate {
+                crate_name: cname,
+                alias,
+                is_pub: pending_pub,
+                cfg_gate,
+                in_cfg_test,
+                line,
+            });
+            pending_cfg = None;
+            pending_path = None;
+            pending_pub = false;
+            if matches!(
+                tokens.get(next),
+                Some(Token {
+                    kind: TokKind::Semi,
+                    ..
+                })
+            ) {
+                next += 1;
+            }
+            i = next;
+            continue;
+        }
+
+        // `use ...;`
+        if is_ident(tokens.get(i), "use") {
+            let line = tokens[i].line;
+            let (cfg_gate, in_cfg_test) = active_cfg(&scopes, &pending_cfg);
+            let next = parse_use_tree(
+                &tokens,
+                i + 1,
+                &[],
+                false,
+                pending_pub,
+                &cfg_gate,
+                in_cfg_test,
+                line,
+                &mut facts.uses,
+            );
+            pending_cfg = None;
+            pending_path = None;
+            pending_pub = false;
+            i = if matches!(
+                tokens.get(next),
+                Some(Token {
+                    kind: TokKind::Semi,
+                    ..
+                })
+            ) {
+                next + 1
+            } else {
+                next.max(i + 1)
+            };
+            continue;
+        }
+
+        // Macro invocations: `include!("...")` or `some_macro!(...)`
+        if let TokKind::Ident(mname) = &tokens[i].kind
+            && matches!(
+                tokens.get(i + 1),
+                Some(Token {
+                    kind: TokKind::Bang,
+                    ..
+                })
+            )
+            && matches!(
+                tokens.get(i + 2),
+                Some(Token {
+                    kind: TokKind::LParen | TokKind::LBrace | TokKind::LBracket,
+                    ..
+                })
+            )
+            && let Some(close) = find_matching_delim(&tokens, i + 2)
+        {
+            let mname = mname.clone();
+            let line = tokens[i].line;
+            let (cfg_gate, in_cfg_test) = active_cfg(&scopes, &pending_cfg);
+            let inner = &tokens[i + 3..close];
+            if mname == "include" {
+                let inc_path = inner.iter().find_map(|t| match &t.kind {
+                    TokKind::StrLit(s) => Some(s.clone()),
+                    _ => None,
+                });
+                facts.macros.push(ParsedMacroFact {
+                    kind: "include".to_owned(),
+                    name: mname,
+                    referenced_idents: Vec::new(),
+                    included_path: inc_path,
+                    cfg_gate,
+                    in_cfg_test,
+                    line,
+                });
+            } else {
+                let idents: Vec<String> = inner
+                    .iter()
+                    .filter_map(|t| match &t.kind {
+                        TokKind::Ident(id) => Some(id.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                if !idents.is_empty() {
+                    facts.macros.push(ParsedMacroFact {
+                        kind: "macro_call".to_owned(),
+                        name: mname,
+                        referenced_idents: idents,
+                        included_path: None,
+                        cfg_gate,
+                        in_cfg_test,
+                        line,
+                    });
+                }
+            }
+            // Still scan inside normal macro invocations like `cfg_if!` or `vec!`, so advance past `!` only if it's `cfg_if`;
+            // otherwise skip the invocation tokens after recording them.
+            pending_cfg = None;
+            pending_path = None;
+            pending_pub = false;
+            i = close + 1;
+            continue;
+        }
+
+        // Inline qualified paths: `[::] ident :: ident (:: ident)*`
+        let leading_colons = matches!(tokens[i].kind, TokKind::ColonColon);
+        let first_ident_idx = if leading_colons { i + 1 } else { i };
+        if let Some(Token {
+            kind: TokKind::Ident(first_seg),
+            line,
+        }) = tokens.get(first_ident_idx)
+            && matches!(
+                tokens.get(first_ident_idx + 1),
+                Some(Token {
+                    kind: TokKind::ColonColon,
+                    ..
+                })
+            )
+            && matches!(
+                tokens.get(first_ident_idx + 2),
+                Some(Token {
+                    kind: TokKind::Ident(_),
+                    ..
+                })
+            )
+        {
+            let line = *line;
+            let (cfg_gate, in_cfg_test) = active_cfg(&scopes, &pending_cfg);
+            let mut segs = vec![first_seg.clone()];
+            let mut k = first_ident_idx + 1;
+            while matches!(
+                tokens.get(k),
+                Some(Token {
+                    kind: TokKind::ColonColon,
+                    ..
+                })
+            ) {
+                if let Some(Token {
+                    kind: TokKind::Ident(seg),
+                    ..
+                }) = tokens.get(k + 1)
+                {
+                    segs.push(seg.clone());
+                    k += 2;
+                } else {
+                    break;
+                }
+            }
+            facts.qualified_paths.push(ParsedQualifiedPath {
+                leading_colons,
+                segments: segs,
+                cfg_gate,
+                in_cfg_test,
+                line,
+            });
+            i = k;
+            continue;
+        }
+
+        // Reset item-level pending modifiers on non-prefix boundaries.
+        if matches!(tokens[i].kind, TokKind::Semi) {
+            pending_cfg = None;
+            pending_path = None;
+            pending_pub = false;
+        } else if matches!(tokens[i].kind, TokKind::Ident(ref s) if matches!(s.as_str(), "fn" | "struct" | "enum" | "trait" | "impl" | "const" | "static" | "type"))
+        {
+            pending_pub = false;
+            pending_path = None;
+        }
+
+        i += 1;
+    }
+
+    facts
+}
+
+// ---------------------------------------------------------------------------
+// Boundary validation & transitive resolution engine
+// ---------------------------------------------------------------------------
+
+fn is_std_facade_crate(ident: &str) -> bool {
+    matches!(ident, "core" | "alloc" | "std" | "proc_macro" | "test")
+}
+
+fn is_relative_root(ident: &str) -> bool {
+    matches!(ident, "crate" | "self" | "super")
+}
+
+fn is_known_workspace_crate_ident(ident: &str) -> bool {
+    ident.starts_with("fos_nucleus_")
+        || ident.starts_with("fos_frame_")
+        || ident.starts_with("fos_graft_")
+        || ident.starts_with("fos_drv_")
+        || ident.starts_with("fos_svc_")
+        || ident.starts_with("fos_sys")
+        || ident.starts_with("fos_seam")
+        || ident.starts_with("fos_net_")
+        || matches!(
+            ident,
+            "fos_boot"
+                | "fos_sdk"
+                | "fos_alloc"
+                | "fos_kernels"
+                | "fos_kernel_crypto"
+                | "fos_lab"
+                | "fos_vlab"
+                | "fos_refine"
+                | "fos_mir_gate"
+                | "fos_fuzz"
+                | "fos_frm11"
+                | "fos_simdev"
+                | "fos_oracle_readiness"
+                | "fos_reference"
+                | "fos_image"
+                | "fos_sh"
+                | "fos_utils"
+                | "wardend"
+                | "witnessd"
+                | "atlasd"
+                | "depotd"
+                | "ffsd"
+                | "blockd"
+                | "netd"
+                | "sessiond"
+                | "maild"
+                | "hosted_plane"
+                | "registry_check"
+                | "nervec"
+        )
+}
+
+fn is_standard_non_import_macro(name: &str) -> bool {
+    matches!(
+        name,
+        "vec"
+            | "format"
+            | "format_args"
+            | "print"
+            | "println"
+            | "eprint"
+            | "eprintln"
+            | "write"
+            | "writeln"
+            | "assert"
+            | "assert_eq"
+            | "assert_ne"
+            | "debug_assert"
+            | "debug_assert_eq"
+            | "debug_assert_ne"
+            | "matches"
+            | "panic"
+            | "todo"
+            | "unimplemented"
+            | "unreachable"
+            | "asm"
+            | "global_asm"
+            | "naked_asm"
+            | "concat"
+            | "stringify"
+            | "cfg"
+            | "env"
+            | "option_env"
+            | "file"
+            | "line"
+            | "column"
+            | "module_path"
+            | "compile_error"
+            | "include_bytes"
+            | "include_str"
+    )
+}
+
+fn is_cfg_inactive_for_triple(cfg_gate: Option<&str>, target_triple: &str) -> bool {
+    let Some(expr) = cfg_gate else {
+        return false;
+    };
+    let compact: String = expr.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    // On UEFI targets, host-only `#[cfg(not(target_os = "uefi"))]` CLI stubs are not compiled.
+    target_triple.ends_with("-uefi") && compact == "not(target_os=\"uefi\")"
+}
+
+fn is_ambient_alloc_path(root: &str, segs: &[String]) -> bool {
+    if root == "std" {
+        return true;
+    }
+    if root == "alloc" {
+        // Any global heap container or allocator import from `alloc` violates
+        // DEC-06 instance-owned arena discipline in Graft.
+        let _ = segs;
+        return true;
+    }
+    false
+}
+
+/// Check whether a cross-crate edge `src_pkg -> dst_crate_ident` is permitted by Plan §32.1.
+fn is_layer_import_allowed(
+    src_pkg: &str,
+    src_layer: PlacementLayer,
+    dst_ident: &str,
+    manifest: &PlacementBoundaryManifest,
+    is_test_or_lab_target: bool,
+) -> Result<(), (PlacementReason, String)> {
+    let dst_pkg = package_name_from_ident(dst_ident);
+    let dst_layer = classify_layer(dst_ident);
+
+    match src_layer {
+        PlacementLayer::Reference => {
+            if is_std_facade_crate(dst_ident) {
+                Ok(())
+            } else {
+                Err((
+                    PlacementReason::ForbiddenLayerImport,
+                    "fos-reference-standalone".to_owned(),
+                ))
+            }
+        }
+        PlacementLayer::Lab => {
+            if matches!(dst_layer, PlacementLayer::External) && !is_std_facade_crate(dst_ident) {
+                Err((PlacementReason::ForbiddenLayerImport, "fos-lab".to_owned()))
+            } else {
+                Ok(())
+            }
+        }
+        PlacementLayer::Graft => {
+            if is_ambient_alloc_path(dst_ident, &[]) {
+                return Err((
+                    PlacementReason::GraftAmbientAllocation,
+                    "fos-nucleus-cap-api".to_owned(),
+                ));
+            }
+            if manifest.authorized_graft_crates.contains(dst_ident)
+                || matches!(dst_layer, PlacementLayer::Graft)
+            {
+                return Ok(());
+            }
+            if matches!(
+                dst_layer,
+                PlacementLayer::NucleusCore | PlacementLayer::KernelFrame
+            ) {
+                return Err((
+                    PlacementReason::GraftPrivateKernelImport,
+                    "fos-nucleus-cap-api".to_owned(),
+                ));
+            }
+            Err((
+                PlacementReason::ForbiddenLayerImport,
+                "fos-nucleus-cap-api".to_owned(),
+            ))
+        }
+        PlacementLayer::NucleusCore | PlacementLayer::NucleusCapApi => {
+            if matches!(dst_ident, "core" | "alloc") {
+                return Ok(());
+            }
+            if dst_ident == "std" {
+                return if is_test_or_lab_target {
+                    Ok(())
+                } else {
+                    Err((
+                        PlacementReason::ForbiddenLayerImport,
+                        "no_std-kernel".to_owned(),
+                    ))
+                };
+            }
+            if matches!(
+                dst_layer,
+                PlacementLayer::NucleusCore | PlacementLayer::NucleusCapApi
+            ) || matches!(
+                dst_pkg.as_str(),
+                "fos-frame" | "fos-frame-api" | "fos-frame-sync"
+            ) {
+                return Ok(());
+            }
+            if matches!(dst_layer, PlacementLayer::Lab | PlacementLayer::Reference) {
+                return Err((PlacementReason::LabHelperInProduction, "fos-lab".to_owned()));
+            }
+            if matches!(dst_layer, PlacementLayer::Graft) {
+                return Err((PlacementReason::GraftInKernelCrate, dst_pkg));
+            }
+            Err((PlacementReason::ForbiddenLayerImport, dst_pkg))
+        }
+        PlacementLayer::KernelFrame => {
+            if matches!(dst_ident, "core" | "alloc") {
+                return Ok(());
+            }
+            if dst_ident == "std" {
+                return if is_test_or_lab_target {
+                    Ok(())
+                } else {
+                    Err((
+                        PlacementReason::ForbiddenLayerImport,
+                        "no_std-frame".to_owned(),
+                    ))
+                };
+            }
+            // `fos-boot` links Frame + safe Nucleus entry points (never service/Graft/lab crates).
+            if src_pkg == "fos-boot"
+                && matches!(
+                    dst_layer,
+                    PlacementLayer::KernelFrame
+                        | PlacementLayer::NucleusCore
+                        | PlacementLayer::NucleusCapApi
+                )
+            {
+                return Ok(());
+            }
+            if matches!(dst_layer, PlacementLayer::KernelFrame) {
+                return Ok(());
+            }
+            if matches!(dst_layer, PlacementLayer::Lab | PlacementLayer::Reference) {
+                return Err((PlacementReason::LabHelperInProduction, "fos-lab".to_owned()));
+            }
+            if matches!(dst_layer, PlacementLayer::Graft) {
+                return Err((PlacementReason::GraftInKernelCrate, dst_pkg));
+            }
+            Err((PlacementReason::ForbiddenLayerImport, dst_pkg))
+        }
+        PlacementLayer::Driver => {
+            if is_std_facade_crate(dst_ident)
+                || matches!(
+                    dst_layer,
+                    PlacementLayer::SysOrSeam | PlacementLayer::Driver
+                )
+            {
+                Ok(())
+            } else {
+                Err((PlacementReason::ForbiddenLayerImport, dst_pkg))
+            }
+        }
+        PlacementLayer::SysOrSeam => {
+            if is_std_facade_crate(dst_ident) || matches!(dst_layer, PlacementLayer::SysOrSeam) {
+                Ok(())
+            } else {
+                Err((PlacementReason::ForbiddenLayerImport, dst_pkg))
+            }
+        }
+        PlacementLayer::ServiceOrTool => {
+            if is_std_facade_crate(dst_ident) {
+                return Ok(());
+            }
+            if matches!(
+                dst_layer,
+                PlacementLayer::KernelFrame
+                    | PlacementLayer::NucleusCore
+                    | PlacementLayer::Reference
+            ) {
+                return Err((PlacementReason::ForbiddenLayerImport, dst_pkg));
+            }
+            if matches!(dst_layer, PlacementLayer::Lab) {
+                if src_pkg == "fos-seam-hosted" && dst_pkg == "fos-lab" && is_test_or_lab_target {
+                    return Ok(());
+                }
+                return Err((PlacementReason::LabHelperInProduction, "fos-lab".to_owned()));
+            }
+            if matches!(dst_layer, PlacementLayer::Driver) {
+                if AUTHORIZED_DRIVER_HOSTS.contains(&src_pkg) {
+                    return Ok(());
+                }
+                return Err((PlacementReason::ForbiddenLayerImport, "blockd".to_owned()));
+            }
+            Ok(())
+        }
+        PlacementLayer::External => Ok(()),
+    }
+}
+
+/// Resolve a chain of `pub use` / alias mappings up to 16 hops (cycle-safe).
+fn resolve_transitive_path(
+    initial: &[String],
+    export_map: &BTreeMap<String, Vec<String>>,
+) -> Option<Vec<String>> {
+    let mut cur = initial.to_vec();
+    let mut visited = BTreeSet::new();
+    let mut resolved_any = false;
+    for _ in 0..16 {
+        let key_full = cur.join("::");
+        if !visited.insert(key_full.clone()) {
+            break;
+        }
+        if let Some(target) = export_map.get(&key_full) {
+            cur = target.clone();
+            resolved_any = true;
+            continue;
+        }
+        // Prefix replacement: if `a::b` maps to `x::y`, then `a::b::c` maps to `x::y::c`.
+        let mut matched = false;
+        for split in (1..cur.len()).rev() {
+            let prefix_key = cur[..split].join("::");
+            if let Some(target) = export_map.get(&prefix_key) {
+                let mut next = target.clone();
+                next.extend_from_slice(&cur[split..]);
+                cur = next;
+                resolved_any = true;
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            break;
+        }
+    }
+    if resolved_any { Some(cur) } else { None }
+}
+
+/// Analyze a set of workspace targets against the independently supplied boundary manifest.
+/// Performs zero I/O and returns both a deterministic reachability inventory and all findings.
+pub fn check_workspace_placement(
+    manifest: &PlacementBoundaryManifest,
+    targets: &[TargetPlacementUnit],
+) -> PlacementReport {
+    let mut report = PlacementReport {
+        targets_scanned: targets.len(),
+        files_scanned: 0,
+        edges_observed: 0,
+        authorized_mechanism_modules: 0,
+        misplaced_service_modules: 0,
+        misplaced_graft_modules: 0,
+        misplaced_lab_modules: 0,
+        findings: Vec::new(),
+        inventory: Vec::new(),
+    };
+
+    // Pass 1: parse all files and construct global cross-crate + intra-crate export/alias maps.
+    let mut parsed_targets: Vec<(Vec<FileFacts>, BTreeSet<String>)> =
+        Vec::with_capacity(targets.len());
+    // Maps `crate_ident::exported_name` -> target canonical path segments
+    let mut global_exports: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+    for target in targets {
+        let own_ident = crate_ident(&target.package);
+        let mut file_facts = Vec::with_capacity(target.files.len());
+        let mut local_mods = BTreeSet::new();
+        for file in &target.files {
+            report.files_scanned += 1;
+            let facts = extract_file_facts(&file.source);
+            for m in &facts.mods {
+                local_mods.insert(m.name.clone());
+            }
+            for ec in &facts.extern_crates {
+                if ec.is_pub {
+                    let export_name = ec.alias.as_deref().unwrap_or(&ec.crate_name);
+                    global_exports.insert(
+                        format!("{own_ident}::{export_name}"),
+                        vec![ec.crate_name.clone()],
+                    );
+                }
+            }
+            for u in &facts.uses {
+                if u.is_pub && !u.is_glob && !u.segments.is_empty() {
+                    let export_name = u
+                        .alias
+                        .as_deref()
+                        .or_else(|| u.segments.last().map(String::as_str))
+                        .unwrap_or("");
+                    if !export_name.is_empty() {
+                        let canonical = if u.segments[0] == "crate" {
+                            let mut v = vec![own_ident.clone()];
+                            v.extend_from_slice(&u.segments[1..]);
+                            v
+                        } else {
+                            u.segments.clone()
+                        };
+                        let mod_prefix =
+                            if file.module_path == "crate" || file.module_path.is_empty() {
+                                own_ident.clone()
+                            } else if let Some(rest) = file.module_path.strip_prefix("crate::") {
+                                format!("{own_ident}::{rest}")
+                            } else {
+                                format!("{own_ident}::{}", file.module_path)
+                            };
+                        global_exports
+                            .insert(format!("{mod_prefix}::{export_name}"), canonical.clone());
+                        if file.module_path == "crate" || file.module_path.is_empty() {
+                            global_exports.insert(format!("{own_ident}::{export_name}"), canonical);
+                        }
+                    }
+                }
+            }
+            file_facts.push(facts);
+        }
+        parsed_targets.push((file_facts, local_mods));
+    }
+
+    // Pass 2: validate every target, file, module, import, re-export, qualified path, and macro.
+    let mut seen_kernel_mods: BTreeSet<(String, String, ModuleClass)> = BTreeSet::new();
+
+    for (target, (all_facts, local_mods)) in targets.iter().zip(parsed_targets.iter()) {
+        let layer = classify_layer(&target.package);
+        let own_ident = crate_ident(&target.package);
+        let is_test_target = matches!(target.target_kind.as_str(), "test" | "bench" | "example")
+            || target.embedding == "Simulated";
+        let is_production_kernel = layer.is_kernel_privileged() && !is_test_target;
+
+        // Build per-target intra-crate alias & export map so cross-module re-exports within
+        // the same target (e.g. `mod bridge { pub use fos_nucleus_object as hidden; }`) resolve!
+        let mut target_exports = global_exports.clone();
+        for (file, facts) in target.files.iter().zip(all_facts.iter()) {
+            let mod_prefix = if file.module_path == "crate" || file.module_path.is_empty() {
+                "crate".to_owned()
+            } else {
+                file.module_path.clone()
+            };
+            for ec in &facts.extern_crates {
+                if let Some(a) = &ec.alias {
+                    target_exports.insert(a.clone(), vec![ec.crate_name.clone()]);
+                    target_exports.insert(format!("crate::{a}"), vec![ec.crate_name.clone()]);
+                    target_exports
+                        .insert(format!("{mod_prefix}::{a}"), vec![ec.crate_name.clone()]);
+                }
+            }
+            for u in &facts.uses {
+                if !u.is_glob && !u.segments.is_empty() {
+                    let exported = u
+                        .alias
+                        .as_deref()
+                        .or_else(|| u.segments.last().map(String::as_str))
+                        .unwrap_or("");
+                    if !exported.is_empty() {
+                        target_exports
+                            .insert(format!("{mod_prefix}::{exported}"), u.segments.clone());
+                        if let Some(short_mod) = mod_prefix.strip_prefix("crate::") {
+                            target_exports
+                                .insert(format!("{short_mod}::{exported}"), u.segments.clone());
+                        }
+                        if u.alias.is_some() {
+                            target_exports.insert(exported.to_owned(), u.segments.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut push_record = |file: &SourceFileUnit,
+                               line: u64,
+                               kind: &str,
+                               edge: String,
+                               alias: Option<String>,
+                               is_pub: bool,
+                               cfg_gate: Option<String>,
+                               in_cfg_test: bool,
+                               owner: String,
+                               violation: Option<PlacementReason>| {
+            report.edges_observed += 1;
+            if let Some(reason) = violation {
+                report.findings.push(PlacementFinding {
+                    package: target.package.clone(),
+                    target_kind: target.target_kind.clone(),
+                    target_name: target.target_name.clone(),
+                    embedding: target.embedding.clone(),
+                    target_triple: target.target_triple.clone(),
+                    file: file.rel_path.clone(),
+                    line,
+                    reason,
+                    owner: owner.clone(),
+                    edge: edge.clone(),
+                    cfg_gate: cfg_gate.clone(),
+                });
+            }
+            report.inventory.push(ObservedEdgeRecord {
+                package: target.package.clone(),
+                target_kind: target.target_kind.clone(),
+                target_name: target.target_name.clone(),
+                embedding: target.embedding.clone(),
+                target_triple: target.target_triple.clone(),
+                file: file.rel_path.clone(),
+                line,
+                kind: kind.to_owned(),
+                edge,
+                alias,
+                is_pub,
+                cfg_gate,
+                in_cfg_test,
+                owner,
+                violation,
+            });
+        };
+
+        for (file, facts) in target.files.iter().zip(all_facts.iter()) {
+            let is_crate_root = file.module_path == "crate" || file.module_path.is_empty();
+            // Per-file local alias map (`use x::y as z;` / `extern crate x as z;`)
+            let mut file_aliases: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for ec in &facts.extern_crates {
+                if let Some(a) = &ec.alias {
+                    file_aliases.insert(a.clone(), vec![ec.crate_name.clone()]);
+                }
+            }
+            for u in &facts.uses {
+                if !u.is_glob && !u.segments.is_empty() {
+                    if let Some(a) = &u.alias {
+                        file_aliases.insert(a.clone(), u.segments.clone());
+                    } else if u.segments.len() >= 2
+                        && let Some(last) = u.segments.last()
+                    {
+                        file_aliases.insert(last.clone(), u.segments.clone());
+                    }
+                }
+            }
+
+            // 1. Module declarations (`mod foo;` / `pub mod foo;` / `#[cfg(...)] mod helper { ... }`)
+            for m in &facts.mods {
+                if is_cfg_inactive_for_triple(m.cfg_gate.as_deref(), &target.target_triple) {
+                    continue;
+                }
+                if m.in_cfg_test && !target.expanded {
+                    // Record unit-test modules transparently in inventory; never treat as production bypass.
+                    push_record(
+                        file,
+                        m.line,
+                        "mod_test",
+                        format!("{}::{}", target.package, m.name),
+                        None,
+                        m.is_pub,
+                        m.cfg_gate.clone(),
+                        true,
+                        target.package.clone(),
+                        None,
+                    );
+                    continue;
+                }
+                let known_misplaced = manifest.service_module_owners.contains_key(&m.name)
+                    || manifest.graft_module_owners.contains_key(&m.name)
+                    || manifest.lab_module_owners.contains_key(&m.name);
+                if is_production_kernel
+                    && (is_crate_root && m.enclosing_mod_depth == 0
+                        || m.path_attr.is_some()
+                        || m.cfg_gate.is_some()
+                        || known_misplaced)
+                {
+                    let (class, owner) = manifest.classify_kernel_module(&target.package, &m.name);
+                    if seen_kernel_mods.insert((target.package.clone(), m.name.clone(), class)) {
+                        match class {
+                            ModuleClass::KernelMechanism => {
+                                report.authorized_mechanism_modules += 1;
+                            }
+                            ModuleClass::ServicePolicyOrProtocol => {
+                                report.misplaced_service_modules += 1;
+                            }
+                            ModuleClass::ConfinedGraft => {
+                                report.misplaced_graft_modules += 1;
+                            }
+                            ModuleClass::LabHarness => {
+                                report.misplaced_lab_modules += 1;
+                            }
+                            ModuleClass::Unauthorized => {}
+                        }
+                    }
+                    let violation = match class {
+                        ModuleClass::KernelMechanism => None,
+                        ModuleClass::ServicePolicyOrProtocol => {
+                            if m.cfg_gate.is_some() {
+                                Some(PlacementReason::TargetOnlyHelperBypass)
+                            } else {
+                                Some(PlacementReason::SameCratePolicyBypass)
+                            }
+                        }
+                        ModuleClass::ConfinedGraft => Some(PlacementReason::GraftInKernelCrate),
+                        ModuleClass::LabHarness => Some(PlacementReason::LabHelperInProduction),
+                        ModuleClass::Unauthorized => {
+                            if m.cfg_gate.is_some() {
+                                Some(PlacementReason::TargetOnlyHelperBypass)
+                            } else {
+                                Some(PlacementReason::UnauthorizedKernelModule)
+                            }
+                        }
+                    };
+                    push_record(
+                        file,
+                        m.line,
+                        if m.is_inline {
+                            "mod_inline"
+                        } else {
+                            "mod_decl"
+                        },
+                        format!("{}::{}", target.package, m.name),
+                        m.path_attr.clone(),
+                        m.is_pub,
+                        m.cfg_gate.clone(),
+                        m.in_cfg_test,
+                        owner,
+                        violation,
+                    );
+                } else if layer == PlacementLayer::Graft && m.cfg_gate.is_some() {
+                    // Check if a target-gated module inside Graft sneaks in a known service/kernel helper.
+                    let (class, owner) = manifest.classify_kernel_module(&target.package, &m.name);
+                    let violation = match class {
+                        ModuleClass::ServicePolicyOrProtocol | ModuleClass::LabHarness => {
+                            Some(PlacementReason::TargetOnlyHelperBypass)
+                        }
+                        _ => None,
+                    };
+                    push_record(
+                        file,
+                        m.line,
+                        "mod_decl",
+                        format!("{}::{}", target.package, m.name),
+                        m.path_attr.clone(),
+                        m.is_pub,
+                        m.cfg_gate.clone(),
+                        m.in_cfg_test,
+                        owner,
+                        violation,
+                    );
+                }
+            }
+
+            // 2. `extern crate foo [as bar];`
+            for ec in &facts.extern_crates {
+                if ec.in_cfg_test && !target.expanded {
+                    continue;
+                }
+                let dst = ec.crate_name.as_str();
+                let mut violation: Option<PlacementReason> = None;
+                let mut owner = package_name_from_ident(dst);
+
+                if !is_std_facade_crate(dst)
+                    && dst != own_ident
+                    && !target.declared_deps.contains(dst)
+                {
+                    violation = Some(
+                        if layer == PlacementLayer::Graft
+                            && matches!(
+                                classify_layer(dst),
+                                PlacementLayer::NucleusCore | PlacementLayer::KernelFrame
+                            )
+                        {
+                            owner = "fos-nucleus-cap-api".to_owned();
+                            PlacementReason::GraftPrivateKernelImport
+                        } else if layer == PlacementLayer::ServiceOrTool {
+                            PlacementReason::ServiceUndeclaredDependency
+                        } else {
+                            PlacementReason::ForbiddenLayerImport
+                        },
+                    );
+                } else if let Err((reason, expected_owner)) =
+                    is_layer_import_allowed(&target.package, layer, dst, manifest, is_test_target)
+                {
+                    violation = Some(if ec.is_pub && layer == PlacementLayer::ServiceOrTool {
+                        PlacementReason::ForbiddenServiceReexport
+                    } else {
+                        reason
+                    });
+                    owner = expected_owner;
+                }
+
+                push_record(
+                    file,
+                    ec.line,
+                    "extern_crate",
+                    format!("{}->{}", target.package, dst),
+                    ec.alias.clone(),
+                    ec.is_pub,
+                    ec.cfg_gate.clone(),
+                    ec.in_cfg_test,
+                    owner,
+                    violation,
+                );
+            }
+
+            // 3. `use` and `pub use` items (including renamed, nested, transitive, and re-exports)
+            for u in &facts.uses {
+                if u.segments.is_empty() {
+                    continue;
+                }
+                if (u.in_cfg_test && !target.expanded)
+                    || is_cfg_inactive_for_triple(u.cfg_gate.as_deref(), &target.target_triple)
+                {
+                    continue;
+                }
+                let root = u.segments[0].as_str();
+                let full_path = u.segments.join("::");
+
+                // Case 3a: intra-crate `use crate::<mod>::...` inside a kernel crate or Graft!
+                if is_relative_root(root) {
+                    if is_production_kernel && root == "crate" && u.segments.len() >= 2 {
+                        let submod = u.segments[1].as_str();
+                        if submod
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_lowercase())
+                        {
+                            let (class, owner) =
+                                manifest.classify_kernel_module(&target.package, submod);
+                            let violation = match class {
+                                ModuleClass::KernelMechanism => None,
+                                ModuleClass::ServicePolicyOrProtocol => {
+                                    Some(if u.cfg_gate.is_some() {
+                                        PlacementReason::TargetOnlyHelperBypass
+                                    } else {
+                                        PlacementReason::SameCratePolicyBypass
+                                    })
+                                }
+                                ModuleClass::ConfinedGraft => {
+                                    Some(PlacementReason::GraftInKernelCrate)
+                                }
+                                ModuleClass::LabHarness => {
+                                    Some(PlacementReason::LabHelperInProduction)
+                                }
+                                ModuleClass::Unauthorized => Some(if u.cfg_gate.is_some() {
+                                    PlacementReason::TargetOnlyHelperBypass
+                                } else {
+                                    PlacementReason::UnauthorizedKernelModule
+                                }),
+                            };
+                            if violation.is_some() {
+                                push_record(
+                                    file,
+                                    u.line,
+                                    if u.is_pub {
+                                        "pub_use_local"
+                                    } else {
+                                        "use_local"
+                                    },
+                                    format!("{}->{}", target.package, full_path),
+                                    u.alias.clone(),
+                                    u.is_pub,
+                                    u.cfg_gate.clone(),
+                                    u.in_cfg_test,
+                                    owner,
+                                    violation,
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                    // Transitive intra-crate alias resolution (e.g. `use crate::bridge::HiddenKernel;`)
+                    if let Some(resolved) = resolve_transitive_path(&u.segments, &target_exports)
+                        && let Some(r_root) = resolved.first()
+                        && !is_relative_root(r_root)
+                        && r_root != &own_ident
+                        && let Err((reason, expected_owner)) = is_layer_import_allowed(
+                            &target.package,
+                            layer,
+                            r_root,
+                            manifest,
+                            is_test_target,
+                        )
+                    {
+                        let effective_reason = match reason {
+                            PlacementReason::GraftPrivateKernelImport
+                            | PlacementReason::GraftAmbientAllocation => reason,
+                            _ => PlacementReason::TransitiveForbiddenImport,
+                        };
+                        push_record(
+                            file,
+                            u.line,
+                            "use_transitive",
+                            format!(
+                                "{}->{} (via {})",
+                                target.package,
+                                resolved.join("::"),
+                                full_path
+                            ),
+                            u.alias.clone(),
+                            u.is_pub,
+                            u.cfg_gate.clone(),
+                            u.in_cfg_test,
+                            expected_owner,
+                            Some(effective_reason),
+                        );
+                    }
+                    continue;
+                }
+
+                // Case 3b: `use <local_mod>::...` — check transitive re-export!
+                if !u.leading_colons && local_mods.contains(root) {
+                    if let Some(resolved) = resolve_transitive_path(&u.segments, &target_exports)
+                        && let Some(r_root) = resolved.first()
+                        && !is_relative_root(r_root)
+                        && r_root != &own_ident
+                        && let Err((reason, expected_owner)) = is_layer_import_allowed(
+                            &target.package,
+                            layer,
+                            r_root,
+                            manifest,
+                            is_test_target,
+                        )
+                    {
+                        let effective_reason = match reason {
+                            PlacementReason::GraftPrivateKernelImport
+                            | PlacementReason::GraftAmbientAllocation => reason,
+                            _ => PlacementReason::TransitiveForbiddenImport,
+                        };
+                        push_record(
+                            file,
+                            u.line,
+                            "use_transitive",
+                            format!(
+                                "{}->{} (via {})",
+                                target.package,
+                                resolved.join("::"),
+                                full_path
+                            ),
+                            u.alias.clone(),
+                            u.is_pub,
+                            u.cfg_gate.clone(),
+                            u.in_cfg_test,
+                            expected_owner,
+                            Some(effective_reason),
+                        );
+                    }
+                    continue;
+                }
+
+                // Case 3c: `use MyEnum::Variant;` (uppercase local type path without leading `::`)
+                if !u.leading_colons && !root.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+                {
+                    continue;
+                }
+
+                // Case 3d: `use <file_alias>::...` (e.g. `extern crate fos_nucleus_region as nr; use nr::x;`)
+                let resolved_via_alias = if !u.leading_colons {
+                    file_aliases.get(root).and_then(|base| {
+                        if base.first().map(String::as_str) == Some(root) {
+                            None
+                        } else {
+                            let mut v = base.clone();
+                            v.extend_from_slice(&u.segments[1..]);
+                            Some(v)
+                        }
+                    })
+                } else {
+                    None
+                };
+                let effective_segs = resolved_via_alias.as_ref().unwrap_or(&u.segments);
+                let eff_root = effective_segs[0].as_str();
+                if is_relative_root(eff_root) || eff_root == own_ident {
+                    continue;
+                }
+
+                // Check 1: Cross-crate transitive re-export (e.g. `use helper_svc::LeakedKernelObj;`)
+                if let Some(trans) = resolve_transitive_path(effective_segs, &target_exports)
+                    && let Some(t_root) = trans.first()
+                    && t_root != eff_root
+                    && !is_relative_root(t_root)
+                    && t_root != &own_ident
+                    && let Err((reason, expected_owner)) = is_layer_import_allowed(
+                        &target.package,
+                        layer,
+                        t_root,
+                        manifest,
+                        is_test_target,
+                    )
+                {
+                    let final_reason = if u.is_pub && layer == PlacementLayer::ServiceOrTool {
+                        PlacementReason::ForbiddenServiceReexport
+                    } else if matches!(
+                        reason,
+                        PlacementReason::GraftPrivateKernelImport
+                            | PlacementReason::GraftAmbientAllocation
+                    ) {
+                        reason
+                    } else {
+                        PlacementReason::TransitiveForbiddenImport
+                    };
+                    push_record(
+                        file,
+                        u.line,
+                        if u.is_pub {
+                            "pub_use_transitive"
+                        } else {
+                            "use_transitive"
+                        },
+                        format!(
+                            "{}->{} (via {})",
+                            target.package,
+                            trans.join("::"),
+                            full_path
+                        ),
+                        u.alias.clone(),
+                        u.is_pub,
+                        u.cfg_gate.clone(),
+                        u.in_cfg_test,
+                        expected_owner,
+                        Some(final_reason),
+                    );
+                    continue;
+                }
+
+                // Check 2: Kernel crate importing a misplaced module from a sibling kernel crate!
+                // Example: `fos-boot` importing `fos_nucleus_region::net_proto` or `fos_nucleus_region::warden`!
+                if is_production_kernel
+                    && classify_layer(eff_root) == PlacementLayer::NucleusCore
+                    && effective_segs.len() >= 2
+                {
+                    let submod = effective_segs[1].as_str();
+                    if submod
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_lowercase())
+                    {
+                        let dst_pkg = package_name_from_ident(eff_root);
+                        let (class, owner) = manifest.classify_kernel_module(&dst_pkg, submod);
+                        let violation = match class {
+                            ModuleClass::KernelMechanism => None,
+                            ModuleClass::ServicePolicyOrProtocol => Some(if u.cfg_gate.is_some() {
+                                PlacementReason::TargetOnlyHelperBypass
+                            } else {
+                                PlacementReason::SameCratePolicyBypass
+                            }),
+                            ModuleClass::ConfinedGraft => Some(PlacementReason::GraftInKernelCrate),
+                            ModuleClass::LabHarness => Some(PlacementReason::LabHelperInProduction),
+                            ModuleClass::Unauthorized => Some(if u.cfg_gate.is_some() {
+                                PlacementReason::TargetOnlyHelperBypass
+                            } else {
+                                PlacementReason::UnauthorizedKernelModule
+                            }),
+                        };
+                        if violation.is_some() {
+                            push_record(
+                                file,
+                                u.line,
+                                if u.is_pub { "pub_use" } else { "use" },
+                                format!("{}->{}", target.package, effective_segs.join("::")),
+                                u.alias.clone(),
+                                u.is_pub,
+                                u.cfg_gate.clone(),
+                                u.in_cfg_test,
+                                owner,
+                                violation,
+                            );
+                            continue;
+                        }
+                    }
+                }
+
+                // Check 3: Direct layer boundary violation
+                if let Err((reason, expected_owner)) = is_layer_import_allowed(
+                    &target.package,
+                    layer,
+                    eff_root,
+                    manifest,
+                    is_test_target,
+                ) {
+                    let final_reason = if u.is_pub && layer == PlacementLayer::ServiceOrTool {
+                        PlacementReason::ForbiddenServiceReexport
+                    } else if u.cfg_gate.is_some()
+                        && !matches!(
+                            reason,
+                            PlacementReason::GraftPrivateKernelImport
+                                | PlacementReason::GraftAmbientAllocation
+                        )
+                    {
+                        PlacementReason::TargetOnlyHelperBypass
+                    } else {
+                        reason
+                    };
+                    push_record(
+                        file,
+                        u.line,
+                        if u.is_pub { "pub_use" } else { "use" },
+                        format!("{}->{}", target.package, effective_segs.join("::")),
+                        u.alias.clone(),
+                        u.is_pub,
+                        u.cfg_gate.clone(),
+                        u.in_cfg_test,
+                        expected_owner,
+                        Some(final_reason),
+                    );
+                    continue;
+                }
+
+                // Check 4: Undeclared dependency in `use` / `pub use` (even if Cargo metadata looks clean!)
+                if !is_std_facade_crate(eff_root)
+                    && !target.declared_deps.contains(eff_root)
+                    && (u.leading_colons
+                        || u.is_pub
+                        || is_known_workspace_crate_ident(eff_root)
+                        || layer == PlacementLayer::ServiceOrTool
+                        || layer == PlacementLayer::Graft
+                        || is_production_kernel)
+                {
+                    let reason = if layer == PlacementLayer::ServiceOrTool {
+                        PlacementReason::ServiceUndeclaredDependency
+                    } else if layer == PlacementLayer::Graft {
+                        PlacementReason::GraftPrivateKernelImport
+                    } else {
+                        PlacementReason::ForbiddenLayerImport
+                    };
+                    push_record(
+                        file,
+                        u.line,
+                        if u.is_pub { "pub_use" } else { "use" },
+                        format!("{}->{}", target.package, effective_segs.join("::")),
+                        u.alias.clone(),
+                        u.is_pub,
+                        u.cfg_gate.clone(),
+                        u.in_cfg_test,
+                        package_name_from_ident(eff_root),
+                        Some(reason),
+                    );
+                    continue;
+                }
+
+                // Permitted cross-crate edge -> record in reachability inventory.
+                if !is_std_facade_crate(eff_root) {
+                    push_record(
+                        file,
+                        u.line,
+                        if u.is_pub { "pub_use" } else { "use" },
+                        format!("{}->{}", target.package, effective_segs.join("::")),
+                        u.alias.clone(),
+                        u.is_pub,
+                        u.cfg_gate.clone(),
+                        u.in_cfg_test,
+                        package_name_from_ident(eff_root),
+                        None,
+                    );
+                }
+            }
+
+            // 4. Inline qualified paths (`::fos_nucleus_object::...`, `alloc::vec::Vec`, `crate::warden::...`)
+            for qp in &facts.qualified_paths {
+                if qp.segments.len() < 2 {
+                    continue;
+                }
+                if (qp.in_cfg_test && !target.expanded)
+                    || is_cfg_inactive_for_triple(qp.cfg_gate.as_deref(), &target.target_triple)
+                {
+                    continue;
+                }
+                let root = qp.segments[0].as_str();
+
+                // Inline `crate::<misplaced_mod>::...` inside a kernel crate
+                if is_production_kernel && root == "crate" {
+                    let submod = qp.segments[1].as_str();
+                    if submod
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_lowercase())
+                    {
+                        let (class, owner) =
+                            manifest.classify_kernel_module(&target.package, submod);
+                        if !matches!(class, ModuleClass::KernelMechanism) {
+                            let reason = match class {
+                                ModuleClass::ServicePolicyOrProtocol => {
+                                    if qp.cfg_gate.is_some() {
+                                        PlacementReason::TargetOnlyHelperBypass
+                                    } else {
+                                        PlacementReason::SameCratePolicyBypass
+                                    }
+                                }
+                                ModuleClass::ConfinedGraft => PlacementReason::GraftInKernelCrate,
+                                ModuleClass::LabHarness => PlacementReason::LabHelperInProduction,
+                                ModuleClass::Unauthorized => {
+                                    if qp.cfg_gate.is_some() {
+                                        PlacementReason::TargetOnlyHelperBypass
+                                    } else {
+                                        PlacementReason::UnauthorizedKernelModule
+                                    }
+                                }
+                                ModuleClass::KernelMechanism => unreachable!(),
+                            };
+                            push_record(
+                                file,
+                                qp.line,
+                                "qualified_path",
+                                format!("{}->{}", target.package, qp.segments.join("::")),
+                                None,
+                                false,
+                                qp.cfg_gate.clone(),
+                                qp.in_cfg_test,
+                                owner,
+                                Some(reason),
+                            );
+                        }
+                    }
+                    continue;
+                }
+
+                // Resolve alias or check leading `::` / known workspace crate / Graft ambient alloc
+                let resolved_segs = if !qp.leading_colons {
+                    file_aliases.get(root).map(|base| {
+                        let mut v = base.clone();
+                        v.extend_from_slice(&qp.segments[1..]);
+                        v
+                    })
+                } else {
+                    None
+                };
+                let eff = resolved_segs.as_ref().unwrap_or(&qp.segments);
+                let eff_root = eff[0].as_str();
+                if is_relative_root(eff_root) || eff_root == own_ident {
+                    continue;
+                }
+
+                // Ambient alloc / std in Graft via inline qualified path
+                if layer == PlacementLayer::Graft && is_ambient_alloc_path(eff_root, &eff[1..]) {
+                    push_record(
+                        file,
+                        qp.line,
+                        "qualified_path",
+                        format!("{}->{}", target.package, eff.join("::")),
+                        None,
+                        false,
+                        qp.cfg_gate.clone(),
+                        qp.in_cfg_test,
+                        "fos-nucleus-cap-api".to_owned(),
+                        Some(PlacementReason::GraftAmbientAllocation),
+                    );
+                    continue;
+                }
+
+                if qp.leading_colons
+                    || is_known_workspace_crate_ident(eff_root)
+                    || target.declared_deps.contains(eff_root)
+                {
+                    // Check kernel-to-sibling-kernel misplaced module path inline
+                    if is_production_kernel
+                        && classify_layer(eff_root) == PlacementLayer::NucleusCore
+                        && eff.len() >= 2
+                    {
+                        let submod = eff[1].as_str();
+                        if submod
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_lowercase())
+                        {
+                            let dst_pkg = package_name_from_ident(eff_root);
+                            let (class, owner) = manifest.classify_kernel_module(&dst_pkg, submod);
+                            if !matches!(class, ModuleClass::KernelMechanism) {
+                                let reason = match class {
+                                    ModuleClass::ServicePolicyOrProtocol => {
+                                        PlacementReason::SameCratePolicyBypass
+                                    }
+                                    ModuleClass::ConfinedGraft => {
+                                        PlacementReason::GraftInKernelCrate
+                                    }
+                                    ModuleClass::LabHarness => {
+                                        PlacementReason::LabHelperInProduction
+                                    }
+                                    ModuleClass::Unauthorized => {
+                                        PlacementReason::UnauthorizedKernelModule
+                                    }
+                                    ModuleClass::KernelMechanism => unreachable!(),
+                                };
+                                push_record(
+                                    file,
+                                    qp.line,
+                                    "qualified_path",
+                                    format!("{}->{}", target.package, eff.join("::")),
+                                    None,
+                                    false,
+                                    qp.cfg_gate.clone(),
+                                    qp.in_cfg_test,
+                                    owner,
+                                    Some(reason),
+                                );
+                                continue;
+                            }
+                        }
+                    }
+
+                    if let Err((reason, expected_owner)) = is_layer_import_allowed(
+                        &target.package,
+                        layer,
+                        eff_root,
+                        manifest,
+                        is_test_target,
+                    ) {
+                        push_record(
+                            file,
+                            qp.line,
+                            "qualified_path",
+                            format!("{}->{}", target.package, eff.join("::")),
+                            None,
+                            false,
+                            qp.cfg_gate.clone(),
+                            qp.in_cfg_test,
+                            expected_owner,
+                            Some(reason),
+                        );
+                    } else if !is_std_facade_crate(eff_root)
+                        && !target.declared_deps.contains(eff_root)
+                    {
+                        let reason = if layer == PlacementLayer::ServiceOrTool {
+                            PlacementReason::ServiceUndeclaredDependency
+                        } else if layer == PlacementLayer::Graft {
+                            PlacementReason::GraftPrivateKernelImport
+                        } else {
+                            PlacementReason::ForbiddenLayerImport
+                        };
+                        push_record(
+                            file,
+                            qp.line,
+                            "qualified_path",
+                            format!("{}->{}", target.package, eff.join("::")),
+                            None,
+                            false,
+                            qp.cfg_gate.clone(),
+                            qp.in_cfg_test,
+                            package_name_from_ident(eff_root),
+                            Some(reason),
+                        );
+                    }
+                }
+            }
+
+            // 5. Macro definitions, macro calls, and unexpanded `include!` smuggling checks
+            let import_generating_macros: BTreeSet<&str> = facts
+                .macros
+                .iter()
+                .filter(|mf| {
+                    mf.kind == "macro_rules"
+                        && mf
+                            .referenced_idents
+                            .iter()
+                            .any(|id| matches!(id.as_str(), "use" | "extern" | "mod"))
+                })
+                .map(|mf| mf.name.as_str())
+                .collect();
+
+            for mf in &facts.macros {
+                if (mf.in_cfg_test && !target.expanded)
+                    || is_cfg_inactive_for_triple(mf.cfg_gate.as_deref(), &target.target_triple)
+                {
+                    continue;
+                }
+                if mf.kind == "macro_call" && is_standard_non_import_macro(&mf.name) {
+                    continue;
+                }
+                if mf.kind == "include" && !target.expanded {
+                    let inc = mf
+                        .included_path
+                        .clone()
+                        .unwrap_or_else(|| "<dynamic>".to_owned());
+                    if is_production_kernel
+                        || layer == PlacementLayer::Graft
+                        || layer == PlacementLayer::ServiceOrTool
+                    {
+                        push_record(
+                            file,
+                            mf.line,
+                            "include_macro",
+                            format!("{}->include!({})", target.package, inc),
+                            None,
+                            false,
+                            mf.cfg_gate.clone(),
+                            mf.in_cfg_test,
+                            "expanded-source-required".to_owned(),
+                            Some(PlacementReason::MacroBypassImport),
+                        );
+                    }
+                    continue;
+                }
+                let is_import_macro_call =
+                    mf.kind == "macro_call" && import_generating_macros.contains(mf.name.as_str());
+                for ident in &mf.referenced_idents {
+                    if ident == &own_ident {
+                        continue;
+                    }
+                    let forbidden_by_layer = is_known_workspace_crate_ident(ident)
+                        && is_layer_import_allowed(
+                            &target.package,
+                            layer,
+                            ident,
+                            manifest,
+                            is_test_target,
+                        )
+                        .is_err();
+                    let undeclared_in_macro = (is_known_workspace_crate_ident(ident)
+                        || (is_import_macro_call
+                            && ident.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+                            && !is_std_facade_crate(ident)
+                            && !is_relative_root(ident)
+                            && !local_mods.contains(ident)
+                            && !matches!(
+                                ident.as_str(),
+                                "pub"
+                                    | "use"
+                                    | "as"
+                                    | "mod"
+                                    | "fn"
+                                    | "struct"
+                                    | "enum"
+                                    | "const"
+                                    | "static"
+                                    | "type"
+                                    | "trait"
+                                    | "impl"
+                                    | "extern"
+                                    | "crate"
+                            )))
+                        && !target.declared_deps.contains(ident)
+                        && (layer == PlacementLayer::ServiceOrTool
+                            || layer == PlacementLayer::Graft
+                            || is_production_kernel);
+                    let graft_alloc_in_macro =
+                        layer == PlacementLayer::Graft && is_ambient_alloc_path(ident, &[]);
+                    let kernel_misplaced_mod_in_macro = is_production_kernel
+                        && (manifest.service_module_owners.contains_key(ident)
+                            || manifest.graft_module_owners.contains_key(ident)
+                            || manifest.lab_module_owners.contains_key(ident));
+                    if forbidden_by_layer
+                        || undeclared_in_macro
+                        || graft_alloc_in_macro
+                        || kernel_misplaced_mod_in_macro
+                    {
+                        let owner = if let Some(o) = manifest.service_module_owners.get(ident) {
+                            o.clone()
+                        } else if let Some(o) = manifest.graft_module_owners.get(ident) {
+                            o.clone()
+                        } else if let Some(o) = manifest.lab_module_owners.get(ident) {
+                            o.clone()
+                        } else if layer == PlacementLayer::Graft {
+                            "fos-nucleus-cap-api".to_owned()
+                        } else {
+                            package_name_from_ident(ident)
+                        };
+                        push_record(
+                            file,
+                            mf.line,
+                            &mf.kind,
+                            format!("{}->{}!({})", target.package, mf.name, ident),
+                            None,
+                            false,
+                            mf.cfg_gate.clone(),
+                            mf.in_cfg_test,
+                            owner,
+                            Some(PlacementReason::MacroBypassImport),
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    report
+}
