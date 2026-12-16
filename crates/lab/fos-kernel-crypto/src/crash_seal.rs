@@ -348,9 +348,15 @@ impl PrearmedCrashSlot {
         out[enc_end..ct_end].copy_from_slice(payload);
 
         // Step 3: seal payload in place using precomputed HPKE sender context (seq=0, zero RNG).
-        let inner_tag = sender
-            .seal_in_place(&[INNER_AAD_DOMAIN, &header], &mut out[enc_end..ct_end])
-            .map_err(|_| CrashSealError::SlotAlreadyConsumed)?;
+        let inner_tag =
+            match sender.seal_in_place(&[INNER_AAD_DOMAIN, &header], &mut out[enc_end..ct_end]) {
+                Ok(tag) => tag,
+                Err(_) => {
+                    // Never leave raw plaintext or partial envelope bytes in `out` on error.
+                    wipe_bytes(&mut out[..mac_end]);
+                    return Err(CrashSealError::SlotAlreadyConsumed);
+                }
+            };
         out[ct_end..tag_end].copy_from_slice(&inner_tag);
 
         // Step 4: authenticate outer header + enc + ciphertext + inner tag with separate key.

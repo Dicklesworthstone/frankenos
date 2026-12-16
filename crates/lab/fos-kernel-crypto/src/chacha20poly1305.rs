@@ -328,12 +328,24 @@ pub fn poly1305_mac(one_time_key: &[u8; 32], message: &[u8]) -> [u8; TAG_LEN] {
     mac.finalize()
 }
 
+fn validate_aad_len(aad_slices: &[&[u8]]) -> Result<u64, AeadError> {
+    let mut aad_len = 0u64;
+    for slice in aad_slices {
+        aad_len = aad_len
+            .checked_add(slice.len() as u64)
+            .ok_or(AeadError::MessageTooLong)?;
+    }
+    Ok(aad_len)
+}
+
 fn compute_aead_tag(
     key: &[u8; KEY_LEN],
     nonce: &[u8; NONCE_LEN],
     aad_slices: &[&[u8]],
     ciphertext: &[u8],
-) -> [u8; TAG_LEN] {
+) -> Result<[u8; TAG_LEN], AeadError> {
+    let aad_len = validate_aad_len(aad_slices)?;
+
     let mut otk_block = chacha20_block(key, 0, nonce);
     let mut otk = [0u8; 32];
     otk.copy_from_slice(&otk_block[..32]);
@@ -342,10 +354,8 @@ fn compute_aead_tag(
     let mut mac = Poly1305::new(&otk);
     wipe_bytes(&mut otk);
 
-    let mut aad_len = 0u64;
     for slice in aad_slices {
         mac.update(slice);
-        aad_len = aad_len.wrapping_add(slice.len() as u64);
     }
     mac.pad_to_16();
 
@@ -354,7 +364,7 @@ fn compute_aead_tag(
 
     mac.update(&aad_len.to_le_bytes());
     mac.update(&(ciphertext.len() as u64).to_le_bytes());
-    mac.finalize()
+    Ok(mac.finalize())
 }
 
 /// RFC 8439 §2.8 AEAD_CHACHA20_POLY1305 in-place encryption with multi-slice AAD.
@@ -364,8 +374,9 @@ pub fn seal_in_place(
     aad_slices: &[&[u8]],
     buffer: &mut [u8],
 ) -> Result<[u8; TAG_LEN], AeadError> {
+    let _ = validate_aad_len(aad_slices)?;
     chacha20_xor(key, 1, nonce, buffer)?;
-    Ok(compute_aead_tag(key, nonce, aad_slices, buffer))
+    compute_aead_tag(key, nonce, aad_slices, buffer)
 }
 
 /// RFC 8439 §2.8 AEAD_CHACHA20_POLY1305 in-place authenticated decryption.
@@ -380,10 +391,20 @@ pub fn open_in_place(
     buffer: &mut [u8],
     expected_tag: &[u8; TAG_LEN],
 ) -> Result<(), AeadError> {
-    let computed_tag = compute_aead_tag(key, nonce, aad_slices, buffer);
+    let computed_tag = match compute_aead_tag(key, nonce, aad_slices, buffer) {
+        Ok(tag) => tag,
+        Err(err) => {
+            wipe_bytes(buffer);
+            return Err(err);
+        }
+    };
     if !ct_eq(&computed_tag, expected_tag) {
         wipe_bytes(buffer);
         return Err(AeadError::AuthenticationFailed);
     }
-    chacha20_xor(key, 1, nonce, buffer)
+    if let Err(err) = chacha20_xor(key, 1, nonce, buffer) {
+        wipe_bytes(buffer);
+        return Err(err);
+    }
+    Ok(())
 }

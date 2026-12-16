@@ -350,6 +350,14 @@ impl ExtPoint {
             && self.y.mul(other.z).eq_canonical(other.y.mul(self.z))
     }
 
+    /// Return `true` iff `self` lies in the 8-torsion subgroup `E[8]` (`[8]P == O`).
+    fn is_small_order(self) -> bool {
+        let p2 = self.add(self);
+        let p4 = p2.add(p2);
+        let p8 = p4.add(p4);
+        p8.equals(Self::identity())
+    }
+
     /// Strict RFC 8032 §5.1.3 point decompression.
     fn decompress(bytes: &[u8; 32]) -> Option<Self> {
         let sign = (bytes[31] >> 7) & 1;
@@ -508,7 +516,13 @@ pub fn verify(
         return Err(VerifyError::NonCanonicalScalar);
     }
     let a_point = ExtPoint::decompress(public_key).ok_or(VerifyError::InvalidPublicKey)?;
+    if a_point.is_small_order() {
+        return Err(VerifyError::InvalidPublicKey);
+    }
     let r_point = ExtPoint::decompress(&r_bytes).ok_or(VerifyError::InvalidSignaturePoint)?;
+    if r_point.is_small_order() {
+        return Err(VerifyError::InvalidSignaturePoint);
+    }
 
     let mut hasher = Sha512::new();
     hasher.update(&r_bytes);

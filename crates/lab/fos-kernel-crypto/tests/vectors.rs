@@ -264,6 +264,41 @@ fn ed25519_rfc8032_published_vectors_and_bad_signature_negative_controls() {
         ed25519::verify(&pk1, b"", &neg_zero_r),
         Err(VerifyError::InvalidSignaturePoint)
     );
+
+    // Negative control 6: all 8 small-order torsion points in E[8] must be rejected
+    // both as public key A and as signature point R (blocks universal forgery where
+    // pk = identity, R = identity, S = 0 satisfies [S]B == R + [k]A for any message).
+    let small_order_points: &[&str] = &[
+        // Order 1: identity (0, 1)
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        // Order 2: (0, -1)
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        // Order 4: (+sqrt(-1), 0) and (-sqrt(-1), 0)
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "0000000000000000000000000000000000000000000000000000000000000080",
+        // Order 8: all four canonical order-8 points
+        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+    ];
+    for hex_pt in small_order_points {
+        let pt: [u8; 32] = decode_hex(hex_pt).try_into().unwrap();
+        let mut forged_sig = [0u8; 64];
+        forged_sig[..32].copy_from_slice(&pt);
+        // S = 0 with pk = R = torsion point must never verify.
+        assert_eq!(
+            ed25519::verify(&pt, b"arbitrary forged message", &forged_sig),
+            Err(VerifyError::InvalidPublicKey),
+            "small-order public key {hex_pt} must be rejected"
+        );
+        // Small-order R with a valid prime-order public key must also be rejected.
+        assert_eq!(
+            ed25519::verify(&pk1, b"arbitrary forged message", &forged_sig),
+            Err(VerifyError::InvalidSignaturePoint),
+            "small-order signature point R {hex_pt} must be rejected"
+        );
+    }
 }
 
 #[test]
