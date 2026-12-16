@@ -208,12 +208,25 @@ pub fn parse_mcfg(table: &[u8]) -> Result<([Option<Ecam>; MAX_ECAM], usize), Pci
 /// Both physical pages and (segment, bus) pairs need unique owners.
 pub fn distinct(windows: &[Option<Ecam>]) -> Result<(), PciError> {
     for (i, window) in windows.iter().flatten().enumerate() {
+        if window.start_bus > window.end_bus {
+            return Err(PciError::BusRange {
+                start: window.start_bus,
+                end: window.end_bus,
+            });
+        }
+        let window_end = window
+            .base
+            .checked_add(window.span())
+            .ok_or(PciError::EcamBase(window.base))?;
         for prior in windows.iter().flatten().take(i) {
+            let prior_end = prior
+                .base
+                .checked_add(prior.span())
+                .ok_or(PciError::EcamBase(prior.base))?;
             let same_bus = window.segment == prior.segment
                 && window.start_bus <= prior.end_bus
                 && prior.start_bus <= window.end_bus;
-            let alias =
-                window.base < prior.base + prior.span() && prior.base < window.base + window.span();
+            let alias = window.base < prior_end && prior.base < window_end;
             if same_bus || alias {
                 return Err(PciError::EcamAmbiguous);
             }
@@ -1450,7 +1463,12 @@ impl<P: Port, R, const N: usize> Loan<P, R, N> {
         let m = self.claim.msix.ok_or(RouteError::NoEntry)?;
         let entry_va = table_va
             .checked_add(u64::from(route.entry) * 16)
-            .filter(|va| route.entry < m.vectors && va.checked_add(16).is_some())
+            .filter(|va| {
+                table_va != 0
+                    && table_va.is_multiple_of(4)
+                    && route.entry < m.vectors
+                    && va.checked_add(16).is_some()
+            })
             .ok_or(RouteError::NoEntry)?;
         let (ecam, f) = (self.claim.ecam, self.claim.function.at);
         if self.route.is_some() || self.poisoned || self.stopped {
@@ -2118,7 +2136,12 @@ const PORT_DOWNSTREAM: u8 = 6;
 /// reset is supported, or `None` for a conventional function. The capability
 /// list walk is bounded.
 fn pcie(cfg: &mut impl ConfigRead, f: Function) -> Option<(u8, bool)> {
-    if cfg.read32(f, COMMAND) & STATUS_CAPS == 0 {
+    let status_cmd = cfg.read32(f, COMMAND);
+    if status_cmd == u32::MAX || status_cmd & STATUS_CAPS == 0 {
+        return None;
+    }
+    let header = (cfg.read32(f, 0x0C) >> 16) as u8 & 0x7F;
+    if header == 2 {
         return None;
     }
     let mut at = (cfg.read32(f, 0x34) & 0xFC) as u16;
@@ -2126,9 +2149,21 @@ fn pcie(cfg: &mut impl ConfigRead, f: Function) -> Option<(u8, bool)> {
         if at < 0x40 {
             return None;
         }
-        let [id, next, caps, _] = cfg.read32(f, at).to_le_bytes();
+        let head = cfg.read32(f, at);
+        if head == u32::MAX {
+            return None;
+        }
+        let [id, next, caps, _] = head.to_le_bytes();
         if id == CAP_PCIE {
-            return Some((caps >> 4, cfg.read32(f, at + 4) & FLR != 0));
+            // Device Capabilities at `at + 4` must stay inside standard 256-byte config space.
+            if at > 0xF8 {
+                return None;
+            }
+            let dev_caps = cfg.read32(f, at + 4);
+            if dev_caps == u32::MAX {
+                return None;
+            }
+            return Some((caps >> 4, dev_caps & FLR != 0));
         }
         at = u16::from(next & 0xFC);
     }
@@ -2145,7 +2180,16 @@ fn acs(cfg: &mut impl ConfigRead, f: Function, required: u32) -> bool {
             return false;
         }
         if head & 0xFFFF == EXT_ACS {
-            let control = cfg.read32(f, at + 4) >> 16;
+            // ACS Capability/Control at `at + 4` must stay inside the 4 KiB ECAM page,
+            // and an absent-device `u32::MAX` read must fail closed rather than matching all bits.
+            if at > 0xFF8 {
+                return false;
+            }
+            let cap_ctrl = cfg.read32(f, at + 4);
+            if cap_ctrl == u32::MAX {
+                return false;
+            }
+            let control = cap_ctrl >> 16;
             return control & required == required;
         }
         let next = (head >> 20) as u16;

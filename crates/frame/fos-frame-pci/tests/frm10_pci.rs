@@ -371,6 +371,25 @@ fn frm10_mcfg_names_ecam_windows() {
         parse_mcfg(&wraps).err(),
         Some(PciError::EcamBase(0xFFFF_FFFF_FFF0_0000))
     );
+    // `distinct` refuses caller-constructed reversed or wrapping windows without panicking.
+    assert_eq!(
+        fos_frame_pci::distinct(&[Some(Ecam {
+            base: 0xB000_0000,
+            segment: 0,
+            start_bus: 4,
+            end_bus: 2,
+        })]),
+        Err(PciError::BusRange { start: 4, end: 2 })
+    );
+    assert_eq!(
+        fos_frame_pci::distinct(&[Some(Ecam {
+            base: 0xFFFF_FFFF_FFF0_0000,
+            segment: 0,
+            start_bus: 0,
+            end_bus: 1,
+        })]),
+        Err(PciError::EcamBase(0xFFFF_FFFF_FFF0_0000))
+    );
 }
 
 #[test]
@@ -1478,6 +1497,28 @@ fn frm10_isolation_splits_a_device_only_with_reset_and_acs() {
     let facts = device(true, PORT_ACS & !0b1000);
     assert!(!fact(&facts, at(0, 5, 1)).acs_isolated);
     assert_eq!(groups(&facts), vec![vec![at(0, 5, 0), at(0, 5, 1)]]);
+
+    // Truncated EXT_ACS at 0xFFC (where `at + 4 == 0x1000` reads `u32::MAX` out of bounds)
+    // and truncated CAP_PCIE at 0xFC (where `at + 4 == 0x100` has bit 28 set) must fail closed.
+    let mut hostile = Bus::default();
+    hostile.funcs.insert(
+        at(0, 5, 0),
+        Func::new(0x1B36, 0x0010, 0x01_08_02, 0x80)
+            .express(INTEGRATED, true)
+            .acs(0b1100),
+    );
+    let mut f1 = Func::new(0x1B36, 0x0010, 0x01_08_02, 0);
+    f1.regs[13] = 0xFC;
+    f1.regs[63] = 0x10 | (u32::from((INTEGRATED << 4) | 2) << 16);
+    // Extended header at 0x100 has bit 28 set (next = 0xFFC) and points to truncated ACS at 0xFFC.
+    f1.ext.insert(0x100, (0xFFC << 20) | 0x0001_0001);
+    f1.ext.insert(0xFFC, 0x0001_000D);
+    f1.ext.insert(0x1000, u32::MAX);
+    hostile.funcs.insert(at(0, 5, 1), f1);
+    let facts = derive(&mut hostile).unwrap();
+    assert!(!fact(&facts, at(0, 5, 1)).acs_isolated);
+    assert_eq!(fact(&facts, at(0, 5, 1)).reset_domain, 0x0028);
+    assert_eq!(groups(&facts), vec![vec![at(0, 5, 0), at(0, 5, 1)]]);
 }
 
 #[test]
@@ -2294,6 +2335,11 @@ fn frm10_loan_routes_one_msix_entry_and_masks_it_again_at_close() {
     assert_eq!(lent.route_msix(MSIX_TABLE, past), Err(RouteError::NoEntry));
     assert_eq!(
         lent.route_msix(u64::MAX - 40, route),
+        Err(RouteError::NoEntry)
+    );
+    assert_eq!(lent.route_msix(0, route), Err(RouteError::NoEntry));
+    assert_eq!(
+        lent.route_msix(MSIX_TABLE + 2, route),
         Err(RouteError::NoEntry)
     );
     assert!(seen.borrow().mmio.is_empty() && seen.borrow().config.is_empty());
