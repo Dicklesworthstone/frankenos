@@ -198,6 +198,14 @@ pub fn read_line(
     Ok(out)
 }
 
+/// The `FOS_PCI:irq` line after the disk's read. Frame routes no MSI-X on
+/// this architecture yet, so the line says `at=none`.
+pub fn irq_line(attempt: &str) -> Result<MarkerBuf, fmt::Error> {
+    let mut out = MarkerBuf::new();
+    fos_frame_pci::write_irq(&mut out, "aarch64", attempt, Ok(None))?;
+    Ok(out)
+}
+
 /// The `FOS_PCI:volume` line after the boot path read the disk through
 /// `blockd`.
 pub fn volume_line(
@@ -244,5 +252,48 @@ pub fn arp_line(
 ) -> Result<MarkerBuf, fmt::Error> {
     let mut out = MarkerBuf::new();
     fos_frame_pci::write_arp(&mut out, "aarch64", attempt, arp)?;
+    Ok(out)
+}
+
+/// The `FOS_PCI:console` line after the network line: the console claimed
+/// for the boot path's first line and where its BARs are, or why none was.
+pub fn console_line(
+    attempt: &str,
+    result: Result<Option<&Claim>, ScanError>,
+) -> Result<MarkerBuf, fmt::Error> {
+    let mut out = MarkerBuf::new();
+    fos_frame_pci::write_console_claim(
+        &mut out,
+        "aarch64",
+        attempt,
+        result.map_err(ScanError::reason),
+    )?;
+    Ok(out)
+}
+
+/// The `FOS_PCI:caps` line after each claim line: the claimed function's
+/// capability IDs and where its MSI-X table and pending bits lie, or why
+/// none was claimed.
+pub fn caps_line(
+    attempt: &str,
+    result: Result<Option<&Claim>, ScanError>,
+) -> Result<MarkerBuf, fmt::Error> {
+    let mut out = MarkerBuf::new();
+    fos_frame_pci::write_caps(
+        &mut out,
+        "aarch64",
+        attempt,
+        result.map_err(ScanError::reason),
+    )?;
+    Ok(out)
+}
+
+/// The `FOS_PCI:printed` line after the boot path printed on the console.
+pub fn printed_line(
+    attempt: &str,
+    printed: Result<Option<(&Claim, fos_frame_pci::Printed)>, &str>,
+) -> Result<MarkerBuf, fmt::Error> {
+    let mut out = MarkerBuf::new();
+    fos_frame_pci::write_printed(&mut out, "aarch64", attempt, printed)?;
     Ok(out)
 }

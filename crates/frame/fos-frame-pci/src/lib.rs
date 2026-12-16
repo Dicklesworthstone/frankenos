@@ -20,17 +20,22 @@
 //!
 //! [`inventory`] lists every window's functions through a physical reader,
 //! and [`quiesce`] then clears bus mastering on each through a physical
-//! writer. [`claim`] then takes the virtio-blk disk. [`write_function`],
-//! [`write_inventory`], [`write_quiesce`] and [`write_claim`] format the
-//! `FOS_PCI:` lines both ISAs print before Nucleus runs.
+//! writer. [`claim`] then takes the virtio-blk disk, after [`capabilities`]
+//! walked its capability list and [`msix_placement`] placed its MSI-X table
+//! and pending bits inside its BARs. [`write_function`],
+//! [`write_inventory`], [`write_quiesce`], [`write_claim`] and
+//! [`write_caps`] format the `FOS_PCI:` lines both ISAs print before Nucleus
+//! runs.
 //!
-//! [`Lent`] lends the claimed disk to the boot path as a [`Disk`], and
-//! [`LentNic`] the claimed network function as a [`Nic`]: register access
-//! only inside the claim's mapped memory BARs, byte access only inside pages
-//! Frame sets aside, bus mastering only while the boot path uses the device.
+//! [`Lent`] lends the claimed disk to the boot path as a [`Disk`],
+//! [`LentNic`] the claimed network function as a [`Nic`], and
+//! [`LentConsole`] the claimed console as a [`Console`]: register access only
+//! inside the claim's mapped memory BARs, byte access only inside pages Frame
+//! sets aside, bus mastering only while the boot path uses the device.
 //! [`write_read`] formats what it read, [`write_volume`] what it read through
-//! `blockd`, [`write_data`] what it wrote through `blockd`, and [`write_arp`]
-//! what it learned on the network.
+//! `blockd`, [`write_data`] what it wrote through `blockd`, [`write_arp`]
+//! what it learned on the network, and [`write_printed`] what it printed on
+//! the console.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -444,6 +449,10 @@ pub const VIRTIO_BLK: [(u16, u16); 2] = [(0x1AF4, 0x1001), (0x1AF4, 0x1042)];
 /// virtio-net, transitional and modern.
 pub const VIRTIO_NET: [(u16, u16); 2] = [(0x1AF4, 0x1000), (0x1AF4, 0x1041)];
 
+/// The functions [`claim`] takes for the first native console line:
+/// virtio-console, transitional and modern.
+pub const VIRTIO_CONSOLE: [(u16, u16); 2] = [(0x1AF4, 0x1003), (0x1AF4, 0x1043)];
+
 /// A function [`claim`] took: where it is, its sized BARs, the address the
 /// CPU reaches each memory BAR at if it does, and its command register.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -456,6 +465,211 @@ pub struct Claim {
     pub command: u16,
     /// The first 256 configuration bytes, read after that.
     pub config: [u8; 256],
+    /// Their standard capability list.
+    pub capabilities: Capabilities,
+    /// Where its MSI-X table and pending bits lie, if it has them.
+    pub msix: Option<Msix>,
+}
+
+/// The MSI-X capability's ID.
+pub const CAP_MSIX: u8 = 0x11;
+/// Most entries a standard capability list can hold: one per dword from 0x40
+/// to 0xFC.
+pub const MAX_CAPABILITIES: usize = 48;
+
+/// A function's standard capability list, in list order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Capabilities {
+    entries: [(u8, u8); MAX_CAPABILITIES],
+    len: u8,
+}
+
+impl Capabilities {
+    /// No capabilities.
+    pub const NONE: Self = Self {
+        entries: [(0, 0); MAX_CAPABILITIES],
+        len: 0,
+    };
+
+    /// Each entry's configuration offset and ID, in list order.
+    pub fn iter(&self) -> impl Iterator<Item = (u8, u8)> + '_ {
+        self.entries.iter().take(usize::from(self.len)).copied()
+    }
+
+    pub fn len(&self) -> usize {
+        usize::from(self.len)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+/// Why [`capabilities`] or [`msix_placement`] refused a function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapabilityError {
+    /// A pointer, other than 0, into the 64-byte header.
+    Pointer(u8),
+    /// The list returns to the entry at this offset.
+    Loop(u8),
+    /// The MSI-X capability at this offset runs past the 256 bytes.
+    Truncated(u8),
+    /// A second MSI-X capability, at this offset.
+    SecondMsix(u8),
+    /// The table or pending bits name a reserved BAR, or one that is not a
+    /// sized memory BAR.
+    MsixBar(u8),
+    /// The table or pending bits run past the end of their BAR.
+    MsixOutside,
+    /// The table and pending bits share bytes.
+    MsixOverlap,
+}
+
+impl CapabilityError {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Pointer(_) => "caps_pointer",
+            Self::Loop(_) => "caps_loop",
+            Self::Truncated(_) => "msix_truncated",
+            Self::SecondMsix(_) => "msix_second",
+            Self::MsixBar(_) => "msix_bar",
+            Self::MsixOutside => "msix_outside",
+            Self::MsixOverlap => "msix_overlap",
+        }
+    }
+}
+
+/// Walk the standard capability list in `config`, a function's first 256
+/// configuration bytes. There is none unless the status register says so.
+/// The list starts at the pointer at 0x34 (0x14 for a CardBus bridge) and
+/// follows each entry's next pointer until 0, each masked to a dword. A
+/// pointer into the header, or one that returns to an entry already passed,
+/// refuses the list.
+pub fn capabilities(config: &[u8; 256]) -> Result<Capabilities, CapabilityError> {
+    let mut caps = Capabilities::NONE;
+    let [.., status_low, _] = cfg_dword(config, 0x04).to_le_bytes();
+    if status_low & 0x10 == 0 {
+        return Ok(caps);
+    }
+    let [.., header, _] = cfg_dword(config, 0x0C).to_le_bytes();
+    let first = if header & 0x7F == 2 { 0x14 } else { 0x34 };
+    // Pointers are dwords below 0x100: one bit per position.
+    let mut visited = 0u64;
+    let [mut at, ..] = cfg_dword(config, first).to_le_bytes();
+    at &= 0xFC;
+    while at != 0 {
+        if at < 0x40 {
+            return Err(CapabilityError::Pointer(at));
+        }
+        let bit = 1u64 << (at / 4);
+        if visited & bit != 0 {
+            return Err(CapabilityError::Loop(at));
+        }
+        visited |= bit;
+        let [id, next, ..] = cfg_dword(config, at).to_le_bytes();
+        // At most 48 distinct dwords lie at or above 0x40.
+        let slot = caps
+            .entries
+            .get_mut(usize::from(caps.len))
+            .ok_or(CapabilityError::Loop(at))?;
+        *slot = (at, id);
+        caps.len += 1;
+        at = next & 0xFC;
+    }
+    Ok(caps)
+}
+
+/// The configuration dword at `at`, masked to a multiple of 4, of `config`.
+fn cfg_dword(config: &[u8; 256], at: u8) -> u32 {
+    let at = usize::from(at & 0xFC);
+    let mut dword = [0; 4];
+    if let Some(bytes) = config.get(at..at + 4) {
+        dword.copy_from_slice(bytes);
+    }
+    u32::from_le_bytes(dword)
+}
+
+/// One MSI-X structure: inside memory BAR `bar`, `len` bytes from `offset`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MsixRange {
+    pub bar: u8,
+    pub offset: u32,
+    pub len: u32,
+}
+
+/// Where a function's MSI-X table and pending-bit array lie.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Msix {
+    /// The capability's configuration offset.
+    pub at: u8,
+    /// Message control, as read.
+    pub control: u16,
+    /// Table entries: message control's table size plus one.
+    pub vectors: u16,
+    /// 16 bytes per vector.
+    pub table: MsixRange,
+    /// 8 bytes per 64 vectors.
+    pub pba: MsixRange,
+}
+
+/// The one MSI-X capability in `caps`, with its table and pending-bit array
+/// placed inside `bars`: each in the memory BAR its low three bits name, not
+/// past its end, and not sharing bytes. `None` without one. A second one, a
+/// capability past the 256 bytes, and a reserved BAR number or one that is
+/// not a sized memory BAR are refused.
+pub fn msix_placement(
+    config: &[u8; 256],
+    caps: &Capabilities,
+    bars: &[Option<Bar>; 6],
+) -> Result<Option<Msix>, CapabilityError> {
+    let mut found = None;
+    for (at, _) in caps.iter().filter(|&(_, id)| id == CAP_MSIX) {
+        if found.is_some() {
+            return Err(CapabilityError::SecondMsix(at));
+        }
+        if usize::from(at) + 12 > config.len() {
+            return Err(CapabilityError::Truncated(at));
+        }
+        let control = (cfg_dword(config, at) >> 16) as u16;
+        let vectors = (control & 0x7FF) + 1;
+        let table = place(bars, cfg_dword(config, at + 4), u32::from(vectors) * 16)?;
+        let pba = place(
+            bars,
+            cfg_dword(config, at + 8),
+            u32::from(vectors).div_ceil(64) * 8,
+        )?;
+        let apart = table.bar != pba.bar
+            || u64::from(table.offset) + u64::from(table.len) <= u64::from(pba.offset)
+            || u64::from(pba.offset) + u64::from(pba.len) <= u64::from(table.offset);
+        if !apart {
+            return Err(CapabilityError::MsixOverlap);
+        }
+        found = Some(Msix {
+            at,
+            control,
+            vectors,
+            table,
+            pba,
+        });
+    }
+    Ok(found)
+}
+
+/// `len` bytes at the offset in `word`, inside the memory BAR its low three
+/// bits name.
+fn place(bars: &[Option<Bar>; 6], word: u32, len: u32) -> Result<MsixRange, CapabilityError> {
+    let bar = (word & 7) as u8;
+    let sized = bars
+        .get(usize::from(bar))
+        .copied()
+        .flatten()
+        .filter(|b| b.memory)
+        .ok_or(CapabilityError::MsixBar(bar))?;
+    let offset = word & !7;
+    if u64::from(offset) + u64::from(len) > sized.len {
+        return Err(CapabilityError::MsixOutside);
+    }
+    Ok(MsixRange { bar, offset, len })
 }
 
 impl Claim {
@@ -477,13 +691,37 @@ impl Claim {
     }
 
     /// Where the CPU reaches the register of `len` bytes (1, 2 or 4) at bus
-    /// address `pa`, aligned to its size, inside one mapped memory BAR.
+    /// address `pa`, aligned to its size, inside one mapped memory BAR and
+    /// clear of the MSI-X table and pending bits.
     pub fn register(&self, pa: u64, len: u8) -> Option<u64> {
         let len = u64::from(len);
-        if !matches!(len, 1 | 2 | 4) || !pa.is_multiple_of(len) {
+        if !matches!(len, 1 | 2 | 4) || !pa.is_multiple_of(len) || self.touches_msix(pa, len) {
             return None;
         }
         self.reach(pa, len)
+    }
+
+    /// Whether `len` bytes at bus address `pa` touch the MSI-X table or
+    /// pending bits. Frame keeps both: every lent register access is trapped
+    /// by [`Claim::register`], so a doorbell sharing their page is still
+    /// reached while neither structure is.
+    fn touches_msix(&self, pa: u64, len: u64) -> bool {
+        let Some(m) = self.msix else {
+            return false;
+        };
+        let (pa, end) = (u128::from(pa), u128::from(pa) + u128::from(len));
+        [m.table, m.pba].iter().any(|r| {
+            // Placement found the BAR sized and in memory space; were it gone,
+            // nothing would be reached.
+            self.bars
+                .get(usize::from(r.bar))
+                .copied()
+                .flatten()
+                .is_none_or(|bar| {
+                    let start = u128::from(bar.base) + u128::from(r.offset);
+                    pa < start + u128::from(r.len) && start < end
+                })
+        })
     }
 }
 
@@ -499,6 +737,9 @@ pub enum ClaimError {
     Unmapped,
     /// [`set_command`] refused memory decoding.
     Decode(PciError),
+    /// [`capabilities`] or [`msix_placement`] refused the function, and
+    /// memory decoding went back off.
+    Capabilities(CapabilityError),
 }
 
 impl ClaimError {
@@ -510,6 +751,7 @@ impl ClaimError {
             Self::Decode(PciError::CommandStuck { .. }) => "decode_stuck",
             Self::Decode(PciError::Absent(_)) => "function_vanished",
             Self::Decode(_) => "command_refused",
+            Self::Capabilities(e) => e.reason(),
         }
     }
 }
@@ -519,7 +761,10 @@ impl ClaimError {
 /// restored, pass each memory BAR to `map`, which returns the address the
 /// CPU reaches it at or `None`, then switch memory decoding on, confirmed by
 /// readback. Bus mastering and I/O decoding stay as they were. At least one
-/// memory BAR must map. Returns `None` when no window holds such a function.
+/// memory BAR must map. Its capability list and MSI-X placement are read
+/// then; if either is refused, memory decoding goes back off, because no
+/// page of a function whose MSI-X structures cannot be located can be lent
+/// safely. Returns `None` when no window holds such a function.
 /// The caller has checked that every window is mapped for reading and
 /// writing, and cleared bus mastering ([`quiesce`]).
 pub fn claim(
@@ -562,13 +807,26 @@ pub fn claim(
         }
         let command =
             set_command(&mut cfg, function.at, COMMAND_MEMORY, true).map_err(ClaimError::Decode)?;
+        let config = config_bytes(&mut cfg, function.at);
+        let placed = capabilities(&config)
+            .and_then(|caps| Ok((caps, msix_placement(&config, &caps, &bars)?)));
+        let (capabilities, msix) = match placed {
+            Ok(placed) => placed,
+            Err(e) => {
+                set_command(&mut cfg, function.at, COMMAND_MEMORY, false)
+                    .map_err(ClaimError::Decode)?;
+                return Err(ClaimError::Capabilities(e));
+            }
+        };
         return Ok(Some(Claim {
             ecam: *ecam,
             function,
             bars,
             mapped,
             command,
-            config: config_bytes(&mut cfg, function.at),
+            config,
+            capabilities,
+            msix,
         }));
     }
     Ok(None)
@@ -670,6 +928,59 @@ pub fn write_nic(
     write_claimed(out, "nic", arch, attempt, result)
 }
 
+/// `FOS_PCI:caps`, after each claim line: the claimed function's standard
+/// capability IDs in list order (`caps=none` without a list) and where its
+/// MSI-X table and pending bits lie (`msix=none` without them); `at=none`
+/// when no function was claimed; or the claim's refusal again.
+pub fn write_caps(
+    out: &mut impl fmt::Write,
+    arch: &str,
+    attempt: &str,
+    result: Result<Option<&Claim>, &str>,
+) -> fmt::Result {
+    if !valid_attempt(attempt) {
+        return Err(fmt::Error);
+    }
+    write!(out, "FOS_PCI:caps arch={arch} attempt={attempt} ")?;
+    let c = match result {
+        Ok(Some(c)) => c,
+        Ok(None) => return writeln!(out, "at=none ok"),
+        Err(reason) => return writeln!(out, "reason={reason} fail"),
+    };
+    let f = c.function.at;
+    write!(
+        out,
+        "at={:04x}:{:02x}:{:02x}.{} caps=",
+        c.ecam.segment, f.bus, f.device, f.function,
+    )?;
+    if c.capabilities.is_empty() {
+        out.write_str("none")?;
+    }
+    for (i, (_, id)) in c.capabilities.iter().enumerate() {
+        let comma = if i == 0 { "" } else { "," };
+        write!(out, "{comma}{id:02x}")?;
+    }
+    match c.msix {
+        Some(m) => writeln!(
+            out,
+            " msix={} table=bar{}+{:#x} pba=bar{}+{:#x} ok",
+            m.vectors, m.table.bar, m.table.offset, m.pba.bar, m.pba.offset,
+        ),
+        None => writeln!(out, " msix=none ok"),
+    }
+}
+
+/// `FOS_PCI:console`: the console [`claim`] took for the boot path's first
+/// line, in the form of [`write_claim`].
+pub fn write_console_claim(
+    out: &mut impl fmt::Write,
+    arch: &str,
+    attempt: &str,
+    result: Result<Option<&Claim>, &str>,
+) -> fmt::Result {
+    write_claimed(out, "console", arch, attempt, result)
+}
+
 fn write_claimed(
     out: &mut impl fmt::Write,
     tag: &str,
@@ -711,6 +1022,9 @@ pub const DISK_PAGES: usize = 4;
 /// Pages a [`LentNic`] lends the network function: three rings and one
 /// buffer for each of its two queues.
 pub const NIC_PAGES: usize = 8;
+/// Pages a [`LentConsole`] lends the console: three rings and one buffer for
+/// port 0's transmit queue.
+pub const CONSOLE_PAGES: usize = 4;
 const PAGE: u64 = 4096;
 
 /// FNV-1a, 64 bits: the digest the `FOS_PCI:read` line gives of a sector.
@@ -741,6 +1055,12 @@ pub enum PageAccess<'a> {
 pub trait Port {
     fn register(&mut self, va: u64, len: u8, store: Option<u32>) -> u32;
     fn page(&mut self, va: u64, access: PageAccess<'_>);
+    /// Wait, bounded, for the interrupt [`Loan::route_msix`] routed: how
+    /// many it has delivered since, or `None` when none arrived. An
+    /// architecture that routes nothing never waits.
+    fn wait_interrupt(&mut self) -> Option<u64> {
+        None
+    }
 }
 
 /// A function Frame claimed, lent to the boot path. Every access is checked:
@@ -759,6 +1079,17 @@ pub trait Device {
     fn bus_master(&mut self, on: bool) -> Result<(), PciError>;
     /// The device may still reach the pages: refuse every later access.
     fn poison(&mut self);
+    /// The MSI-X table entry Frame routed to a CPU interrupt for this loan,
+    /// which a driver names as its queue's vector; `None` when Frame routed
+    /// none and the driver polls.
+    fn msix_entry(&self) -> Option<u16> {
+        None
+    }
+    /// Wait, bounded, for the routed interrupt: how many it has delivered
+    /// since routing, or `None` when nothing is routed or none arrived.
+    fn wait_interrupt(&mut self) -> Option<u64> {
+        None
+    }
 }
 
 /// The disk Frame claimed, lent to the boot path for its first reads and
@@ -790,6 +1121,26 @@ pub trait Nic: Device {
     /// What the boot path learned: its own addresses and the gateway's, or
     /// why not.
     fn record_arp(&mut self, arp: Result<Arp, &'static str>);
+}
+
+/// The console Frame claimed, lent to the boot path to print its first line.
+pub trait Console: Device {
+    /// Page-aligned, distinct and zeroed when lent; addresses are the same
+    /// for the CPU and the device: the transmit queue's rings, then its
+    /// buffer.
+    fn pages(&self) -> [u64; CONSOLE_PAGES];
+    /// The bytes the boot path printed, or why not.
+    fn record_printed(&mut self, printed: Result<&[u8], &'static str>);
+}
+
+/// What the boot path printed on the console, as the console loan's `close`
+/// returns it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Printed {
+    /// How many bytes the device took.
+    pub bytes: u64,
+    /// FNV-1a of those bytes.
+    pub digest: u64,
 }
 
 /// What the boot path learned on the network, as the network loan's `close`
@@ -851,12 +1202,129 @@ pub struct Loan<P, R, const N: usize> {
     poisoned: bool,
     stopped: bool,
     records: R,
+    /// The MSI-X entry Frame routed, and where the CPU reaches it.
+    route: Option<(MsixRoute, u64)>,
+}
+
+/// One MSI-X table entry Frame routes to a CPU interrupt: the message the
+/// function writes when it signals that entry, as the architecture encodes
+/// the interrupt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MsixRoute {
+    pub entry: u16,
+    pub address: u64,
+    pub data: u32,
+}
+
+/// Why [`Loan::route_msix`] routed nothing. The entry is masked and MSI-X is
+/// off again, as far as readback shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteError {
+    /// The function has no MSI-X, no such entry, or its table cannot be
+    /// addressed.
+    NoEntry,
+    /// Already routed, the loan poisoned or ended, or bus mastering on.
+    Busy,
+    /// Message control did not read back with the enable and function-mask
+    /// bits as written.
+    Control { wanted: u16, read: u16 },
+    /// An entry dword did not read back as written: its offset in the entry.
+    Entry { offset: u8, wanted: u32, read: u32 },
+}
+
+impl RouteError {
+    /// The name a marker line gives this refusal.
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::NoEntry => "msix_entry",
+            Self::Busy => "msix_busy",
+            Self::Control { .. } => "msix_control",
+            Self::Entry { .. } => "msix_readback",
+        }
+    }
+}
+
+/// Message control: MSI-X on.
+const MSIX_ENABLE: u16 = 1 << 15;
+/// Message control: every entry masked, whatever its own mask bit.
+const MSIX_FUNCTION_MASK: u16 = 1 << 14;
+/// An entry's vector control: masked. The other bits are reserved and kept.
+const MSIX_MASKED: u32 = 1;
+/// An entry's vector control dword.
+const MSIX_VECTOR_CONTROL: u8 = 12;
+
+/// Write MSI-X message control at `at` with its enable and function-mask
+/// bits set to `bits`, keeping every other bit and the capability's ID and
+/// next pointer, then read both bits back.
+fn msix_control(
+    port: &mut impl Port,
+    ecam: Ecam,
+    f: Function,
+    at: u8,
+    bits: u16,
+) -> Result<(), RouteError> {
+    let mut cfg = Config { ecam, port };
+    let offset = u16::from(at);
+    let dword = cfg.read32(f, offset);
+    let wanted = ((dword >> 16) as u16 & !(MSIX_ENABLE | MSIX_FUNCTION_MASK)) | bits;
+    cfg.write32(f, offset, (u32::from(wanted) << 16) | (dword & 0xFFFF));
+    let read = (cfg.read32(f, offset) >> 16) as u16;
+    if read & (MSIX_ENABLE | MSIX_FUNCTION_MASK) != bits {
+        return Err(RouteError::Control { wanted, read });
+    }
+    Ok(())
+}
+
+/// Write one dword of the entry at `entry_va`, then read it back.
+fn msix_store(
+    port: &mut impl Port,
+    entry_va: u64,
+    offset: u8,
+    value: u32,
+) -> Result<(), RouteError> {
+    port.register(entry_va + u64::from(offset), 4, Some(value));
+    let read = port.register(entry_va + u64::from(offset), 4, None);
+    if read != value {
+        return Err(RouteError::Entry {
+            offset,
+            wanted: value,
+            read,
+        });
+    }
+    Ok(())
+}
+
+/// Set or clear the entry's mask bit, keeping its reserved bits.
+fn msix_mask(port: &mut impl Port, entry_va: u64, masked: bool) -> Result<(), RouteError> {
+    let control = port.register(entry_va + u64::from(MSIX_VECTOR_CONTROL), 4, None);
+    let value = if masked {
+        control | MSIX_MASKED
+    } else {
+        control & !MSIX_MASKED
+    };
+    msix_store(port, entry_va, MSIX_VECTOR_CONTROL, value)
+}
+
+/// Mask the entry, then switch MSI-X off with the function unmasked; both
+/// are tried, and the first refusal is returned.
+fn msix_off(
+    port: &mut impl Port,
+    ecam: Ecam,
+    f: Function,
+    at: u8,
+    entry_va: u64,
+) -> Result<(), RouteError> {
+    let masked = msix_mask(port, entry_va, true);
+    let off = msix_control(port, ecam, f, at, 0);
+    masked.and(off)
 }
 
 /// The disk's loan.
 pub type Lent<P> = Loan<P, DiskRecords, DISK_PAGES>;
 /// The network function's loan.
 pub type LentNic<P> = Loan<P, NicRecords, NIC_PAGES>;
+/// The console's loan.
+pub type LentConsole<P> = Loan<P, ConsoleRecords, CONSOLE_PAGES>;
 
 /// What the boot path recorded of the disk.
 #[derive(Clone, Copy, Debug, Default)]
@@ -870,6 +1338,12 @@ pub struct DiskRecords {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NicRecords {
     arp: Option<Result<Arp, &'static str>>,
+}
+
+/// What the boot path recorded of the console.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ConsoleRecords {
+    printed: Option<Result<Printed, &'static str>>,
 }
 
 /// Configuration access to the claimed function's window through a port.
@@ -920,6 +1394,7 @@ impl<P: Port, R: Default, const N: usize> Loan<P, R, N> {
             poisoned: false,
             stopped: false,
             records: R::default(),
+            route: None,
         })
     }
 }
@@ -954,11 +1429,80 @@ impl<P: Port> LentNic<P> {
     }
 }
 
+impl<P: Port> LentConsole<P> {
+    /// End the loan: bus mastering off, confirmed by readback, then what the
+    /// borrower printed.
+    pub fn close(&mut self) -> Result<Printed, &'static str> {
+        self.stop()?;
+        self.records.printed.unwrap_or(Err("not_printed"))
+    }
+}
+
 impl<P: Port, R, const N: usize> Loan<P, R, N> {
-    /// Bus mastering off, confirmed by readback; after that the records may
-    /// be read, unless the pages were poisoned.
+    /// Route MSI-X `route.entry` to a CPU interrupt before the borrower
+    /// switches bus mastering on. Only Frame calls this: the borrower never
+    /// reaches the table ([`Claim::register`]). `table_va` is where the
+    /// caller mapped the table's first byte, uncached and writable. MSI-X
+    /// goes on with the function masked; the entry, masked, takes the
+    /// address and data, each read back; then the entry is unmasked, then
+    /// the function. A refusal masks the entry and switches MSI-X off again.
+    pub fn route_msix(&mut self, table_va: u64, route: MsixRoute) -> Result<(), RouteError> {
+        let m = self.claim.msix.ok_or(RouteError::NoEntry)?;
+        let entry_va = table_va
+            .checked_add(u64::from(route.entry) * 16)
+            .filter(|va| route.entry < m.vectors && va.checked_add(16).is_some())
+            .ok_or(RouteError::NoEntry)?;
+        let (ecam, f) = (self.claim.ecam, self.claim.function.at);
+        if self.route.is_some() || self.poisoned || self.stopped {
+            return Err(RouteError::Busy);
+        }
+        let mut cfg = Config {
+            ecam,
+            port: &mut self.port,
+        };
+        if cfg.read32(f, COMMAND) & u32::from(COMMAND_BUS_MASTER) != 0 {
+            return Err(RouteError::Busy);
+        }
+        let port = &mut self.port;
+        let address = (route.address as u32, (route.address >> 32) as u32);
+        let routed = msix_control(port, ecam, f, m.at, MSIX_ENABLE | MSIX_FUNCTION_MASK)
+            .and_then(|()| msix_mask(port, entry_va, true))
+            .and_then(|()| msix_store(port, entry_va, 0, address.0))
+            .and_then(|()| msix_store(port, entry_va, 4, address.1))
+            .and_then(|()| msix_store(port, entry_va, 8, route.data))
+            .and_then(|()| msix_mask(port, entry_va, false))
+            .and_then(|()| msix_control(port, ecam, f, m.at, MSIX_ENABLE));
+        if let Err(e) = routed {
+            let _ = msix_off(port, ecam, f, m.at, entry_va);
+            return Err(e);
+        }
+        self.route = Some((route, entry_va));
+        Ok(())
+    }
+
+    /// The entry [`Self::route_msix`] routed, until the loan ends.
+    pub const fn routed(&self) -> Option<MsixRoute> {
+        match self.route {
+            Some((route, _)) => Some(route),
+            None => None,
+        }
+    }
+
+    /// Bus mastering off, then a routed entry masked and MSI-X off, each
+    /// confirmed by readback and each tried whatever the other did; after
+    /// that the records may be read, unless the pages were poisoned.
     fn stop(&mut self) -> Result<(), &'static str> {
-        self.bus_master(false).map_err(|_| "bus_master_on")?;
+        let master = self.bus_master(false);
+        let msix = match (self.route, self.claim.msix) {
+            (Some((_, entry_va)), Some(m)) => {
+                let (ecam, f) = (self.claim.ecam, self.claim.function.at);
+                msix_off(&mut self.port, ecam, f, m.at, entry_va)
+            }
+            _ => Ok(()),
+        };
+        master.map_err(|_| "bus_master_on")?;
+        msix.map_err(|_| "msix_on")?;
+        self.route = None;
         self.stopped = true;
         self.ended()
     }
@@ -1053,6 +1597,17 @@ impl<P: Port, R, const N: usize> Device for Loan<P, R, N> {
     fn poison(&mut self) {
         self.poisoned = true;
     }
+
+    fn msix_entry(&self) -> Option<u16> {
+        self.routed().map(|route| route.entry)
+    }
+
+    fn wait_interrupt(&mut self) -> Option<u64> {
+        if self.poisoned || self.route.is_none() {
+            return None;
+        }
+        self.port.wait_interrupt()
+    }
 }
 
 impl<P: Port> Disk for Lent<P> {
@@ -1091,6 +1646,19 @@ impl<P: Port> Nic for LentNic<P> {
 
     fn record_arp(&mut self, arp: Result<Arp, &'static str>) {
         self.records.arp = Some(arp);
+    }
+}
+
+impl<P: Port> Console for LentConsole<P> {
+    fn pages(&self) -> [u64; CONSOLE_PAGES] {
+        self.pages
+    }
+
+    fn record_printed(&mut self, printed: Result<&[u8], &'static str>) {
+        self.records.printed = Some(printed.map(|bytes| Printed {
+            bytes: bytes.len() as u64,
+            digest: fnv1a64(bytes),
+        }));
     }
 }
 
@@ -1222,6 +1790,67 @@ pub fn write_arp(
     )
 }
 
+/// What Frame saw of an entry it routed, after the loan ended: the entry,
+/// the CPU vector it named and how many interrupts that vector delivered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Delivered {
+    pub entry: u16,
+    pub vector: u16,
+    pub deliveries: u64,
+}
+
+/// After the disk's read line: the claimed function whose MSI-X entry Frame
+/// routed, the entry, the CPU vector and how many interrupts it delivered;
+/// `at=none` when Frame routed none; or why not.
+pub fn write_irq(
+    out: &mut impl fmt::Write,
+    arch: &str,
+    attempt: &str,
+    result: Result<Option<(&Claim, Delivered)>, &str>,
+) -> fmt::Result {
+    if !valid_attempt(attempt) {
+        return Err(fmt::Error);
+    }
+    write!(out, "FOS_PCI:irq arch={arch} attempt={attempt} ")?;
+    let (c, d) = match result {
+        Ok(Some(routed)) => routed,
+        Ok(None) => return writeln!(out, "at=none ok"),
+        Err(reason) => return writeln!(out, "reason={reason} fail"),
+    };
+    let f = c.function.at;
+    writeln!(
+        out,
+        "at={:04x}:{:02x}:{:02x}.{} entry={} vector={:#x} deliveries={} ok",
+        c.ecam.segment, f.bus, f.device, f.function, d.entry, d.vector, d.deliveries,
+    )
+}
+
+/// After the boot path's line: the claimed console, how many bytes it took
+/// and their FNV-1a, as the console loan's `close` returns them; or
+/// `at=none` when nothing was claimed; or why not.
+pub fn write_printed(
+    out: &mut impl fmt::Write,
+    arch: &str,
+    attempt: &str,
+    printed: Result<Option<(&Claim, Printed)>, &str>,
+) -> fmt::Result {
+    if !valid_attempt(attempt) {
+        return Err(fmt::Error);
+    }
+    write!(out, "FOS_PCI:printed arch={arch} attempt={attempt} ")?;
+    let (c, p) = match printed {
+        Ok(Some(printed)) => printed,
+        Ok(None) => return writeln!(out, "at=none ok"),
+        Err(reason) => return writeln!(out, "reason={reason} fail"),
+    };
+    let f = c.function.at;
+    writeln!(
+        out,
+        "at={:04x}:{:02x}:{:02x}.{} bytes={} fnv1a64={:016x} ok",
+        c.ecam.segment, f.bus, f.device, f.function, p.bytes, p.digest,
+    )
+}
+
 /// A MAC address as six lowercase hex pairs joined by colons.
 struct Mac([u8; 6]);
 
@@ -1324,7 +1953,21 @@ pub fn size_bars(cfg: &mut impl ConfigSpace, f: Function) -> Result<[Option<Bar>
     // error bits survive.
     let command = cfg.read32(f, COMMAND) & 0xFFFF;
     cfg.write32(f, COMMAND, command & !DECODE);
-    let sized = size_with_decode_off(cfg, f);
+    // A BAR probed while its function decodes would answer at the probe's
+    // all-ones address: confirm decoding is off first.
+    let off = cfg.read32(f, COMMAND);
+    if off == u32::MAX {
+        return Err(PciError::Absent(f));
+    }
+    let sized = if off & DECODE != 0 {
+        Err(PciError::CommandStuck {
+            at: f,
+            wanted: low_half(command & !DECODE),
+            read: low_half(off),
+        })
+    } else {
+        size_with_decode_off(cfg, f)
+    };
     cfg.write32(f, COMMAND, command);
     sized
 }

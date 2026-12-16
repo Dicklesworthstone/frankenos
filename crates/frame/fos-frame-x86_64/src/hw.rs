@@ -11,10 +11,11 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering, compiler_fence};
 use crate::HandoffConfig;
 use crate::cpuid::{RawCpuid, X86Features};
 use crate::entropy::condition_boot_entropy;
-use crate::idt::{Idt, VECTOR_BP, VECTOR_PF, VECTOR_SPURIOUS, VECTOR_TIMER};
+use crate::idt::{Idt, VECTOR_BP, VECTOR_MSIX, VECTOR_PF, VECTOR_SPURIOUS, VECTOR_TIMER};
 use crate::markers::{MarkerBuf, format_marker};
 use crate::paging::{ADDR_MASK_4K, EarlyPageTables};
 use crate::user::{self, Tss, UserImage, UserStep, UserTrap};
+use fos_frame_api::time::{IrqController, IrqCx, IrqLine};
 use fos_frame_api::trap::{UserReturnPlan, UserStop};
 use fos_frame_mm::{BootPages, BootStacks};
 const COM1_DATA: u16 = 0x3F8;
@@ -41,6 +42,14 @@ const TIMER_IRR_BIT: u64 = 1 << (VECTOR_TIMER % 32);
 const MSR_X2APIC_LVT_TIMER: u32 = 0x832;
 const MSR_X2APIC_INIT_CNT: u32 = 0x838;
 const MSR_X2APIC_DIV_CFG: u32 = 0x83E;
+const MSR_X2APIC_ID: u32 = 0x802;
+const MSR_X2APIC_MSIX_IRR: u32 = 0x820 + (VECTOR_MSIX / 32) as u32;
+const MSIX_IRR_BIT: u64 = 1 << (VECTOR_MSIX % 32);
+/// The local APIC's message address (Intel SDM vol. 3 §11.11.1): physical
+/// destination in bits 19:12; the data names the vector, fixed and edge.
+const MSI_ADDRESS: u64 = 0xFEE0_0000;
+/// IRR reads, with IF clear, before the disk's interrupt counts as lost.
+const MSIX_POLLS: u32 = 100_000_000;
 
 const Q35_PM1A_CNT_PORT: u16 = 0x604;
 const Q35_ACPI_S5_SHUTDOWN: u16 = 0x2000;
@@ -82,6 +91,10 @@ static PF_FIXUP_FAULT_RIP: AtomicU64 = AtomicU64::new(0);
 static PF_FIXUP_RECOVER_RIP: AtomicU64 = AtomicU64::new(0);
 
 static TIMER_IRQ_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Interrupts the boot disk's MSI-X line delivered, counted by its handler.
+static MSIX_DELIVERED: AtomicU64 = AtomicU64::new(0);
+/// Frame's interrupt objects: the boot disk's MSI-X line.
+static IRQS: BootCell<IrqController> = BootCell::new(IrqController::new());
 
 static GDT: BootCell<[u64; 7]> = BootCell::new([0; 7]);
 static TSS: BootCell<Tss> = BootCell::new(Tss::new());
@@ -203,13 +216,33 @@ extern "sysv64" fn fos_x86_timer_handler() {
     wrmsr(MSR_X2APIC_EOI, 0);
 }
 
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+extern "sysv64" fn fos_x86_msix_handler() {
+    // SAFETY: Only `fos_x86_msix_stub` calls this, through an interrupt gate
+    // on the BSP, so IF stays clear until IRETQ. Everywhere else Frame
+    // touches `IRQS` only with IF clear and holds no reference across the
+    // one `sti` window, so this is the only reference while it lives.
+    let irqs = unsafe { &mut *IRQS.get() };
+    // A vector nobody allocated is still acknowledged at the APIC.
+    let _ = irqs.deliver(VECTOR_MSIX as u16);
+    wrmsr(MSR_X2APIC_EOI, 0);
+}
+
+/// The boot disk's line in [`IRQS`]: count the delivery and acknowledge it.
+fn msix_line(cx: &mut IrqCx<'_>) {
+    MSIX_DELIVERED.fetch_add(1, Ordering::AcqRel);
+    cx.acknowledge();
+}
+
 // SAFETY: Bare-metal x86_64 IDT entry stubs enforce `cld` + `clac` (SMAP §6.5), preserve all
 // caller-saved GPRs, maintain 16-byte stack alignment before `sysv64` calls, pop `#PF` error
 // code, and exit strictly through architectural `iretq`.
 #[allow(unsafe_code)]
 mod asm_stubs {
     use super::{
-        fos_x86_bp_handler, fos_x86_fault_handler, fos_x86_pf_handler, fos_x86_timer_handler,
+        fos_x86_bp_handler, fos_x86_fault_handler, fos_x86_msix_handler, fos_x86_pf_handler,
+        fos_x86_timer_handler,
     };
     use core::arch::global_asm;
 
@@ -296,6 +329,31 @@ mod asm_stubs {
         "pop rax",
         "iretq",
 
+        ".global fos_x86_msix_stub",
+        "fos_x86_msix_stub:",
+        "cld",
+        "clac",
+        "push rax",
+        "push rcx",
+        "push rdx",
+        "push rsi",
+        "push rdi",
+        "push r8",
+        "push r9",
+        "push r10",
+        "push r11",
+        "call {msix_handler}",
+        "pop r11",
+        "pop r10",
+        "pop r9",
+        "pop r8",
+        "pop rdi",
+        "pop rsi",
+        "pop rdx",
+        "pop rcx",
+        "pop rax",
+        "iretq",
+
         ".global fos_x86_spurious_stub",
         "fos_x86_spurious_stub:",
         "iretq",
@@ -345,6 +403,7 @@ mod asm_stubs {
         bp_handler = sym fos_x86_bp_handler,
         pf_handler = sym fos_x86_pf_handler,
         timer_handler = sym fos_x86_timer_handler,
+        msix_handler = sym fos_x86_msix_handler,
         fault_handler = sym fos_x86_fault_handler,
     );
 }
@@ -569,6 +628,7 @@ unsafe extern "C" {
     fn fos_x86_bp_stub();
     fn fos_x86_pf_stub();
     fn fos_x86_timer_stub();
+    fn fos_x86_msix_stub();
     fn fos_x86_spurious_stub();
     fn fos_x86_ud_stub();
     fn fos_x86_gp_stub();
@@ -936,12 +996,13 @@ fn install_checked_cr3(cfg: &HandoffConfig<'_>, heap: (u64, u64)) -> Result<u64,
         ];
         let pt_a_phys = &tables.pt_a as *const _ as u64;
         let pt_b_phys = &tables.pt_b as *const _ as u64;
+        let user = user_image(cfg.boot.is_some());
         tables
             .build_identity_4g(
                 pdpt_phys, pds_phys, pt_a_phys, pt_b_phys, text_start, text_end, guards, info_addr,
+                user.stack,
             )
             .map_err(|_| "early_page_table_build_failed")?;
-        let user = user_image(cfg.boot.is_some());
         if !cfg.frames.excludes_boot_span(user.program, 4096)
             || !cfg.frames.excludes_boot_span(user.gateway, 4096)
             || !cfg.frames.excludes_boot_span(user.stack, 3 * 4096)
@@ -1023,6 +1084,12 @@ fn install_idt() -> Result<(), &'static str> {
         idt.set_gate(
             VECTOR_TIMER,
             fos_x86_timer_stub as *const () as usize as u64,
+            cs,
+            0,
+        )?;
+        idt.set_gate(
+            VECTOR_MSIX,
+            fos_x86_msix_stub as *const () as usize as u64,
             cs,
             0,
         )?;
@@ -1311,16 +1378,16 @@ pub fn early_bringup(cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEntry<'
     emit_marker("timer", cfg.attempt, timer_details.as_str(), true);
 
     // FRM.10: list the PCI functions on `FOS_PCI:` lines, stop their DMA and
-    // claim the virtio-blk disk and the virtio-net function before Nucleus
-    // runs.
-    let (claimed, nic) = scan_pci(&cfg);
+    // claim the virtio-blk disk, the virtio-net function and the
+    // virtio-console before Nucleus runs.
+    let (claimed, nic, console) = scan_pci(&cfg);
 
     // Exercise the live pool with the new root active and IRQs masked.
     let mut ready = MarkerBuf::new();
     let result = cfg
         .frames
         .check_bootstrap(&mut ready)
-        .and_then(|()| run_workers(&cfg, enter, claimed, nic, &mut ready));
+        .and_then(|()| run_workers(&cfg, enter, claimed, nic, console, &mut ready));
     match result {
         Ok(()) => emit_marker("ready", cfg.attempt, ready.as_str(), true),
         Err(reason) => emit_marker("ready", cfg.attempt, reason, false),
@@ -1336,10 +1403,115 @@ pub type BspEntry<'a> = &'a mut dyn FnMut(
     &BootPages,
     Option<&mut dyn fos_frame_pci::Disk>,
     Option<&mut dyn fos_frame_pci::Nic>,
+    Option<&mut dyn fos_frame_pci::Console>,
 ) -> Result<(), &'static str>;
 
 /// What `scan_pci` claimed for one kind of function.
 type Claimed = Result<Option<fos_frame_pci::Claim>, crate::ecam::ScanError>;
+
+/// Route the lent disk's MSI-X entry 0 to [`VECTOR_MSIX`] on this CPU
+/// through a line Frame allocates in [`IRQS`] (`FRM.10`, fos-qjph; q35
+/// only, by the owner's leave): the entry's page uncached in the identity
+/// map, then the message for this CPU's x2APIC ID, all before bus mastering
+/// is on. `None` when the disk has no MSI-X; otherwise the line, or why
+/// not, `msix_fadt` when the FADT does not allow MSI. The loan's close masks
+/// the entry and switches MSI-X off.
+#[allow(unsafe_code)]
+fn route_disk_msix(
+    cfg: &HandoffConfig<'_>,
+    lent: &mut fos_frame_pci::Lent<LoanPort>,
+) -> Result<Option<IrqLine>, &'static str> {
+    use fos_frame_pci::Device as _;
+    let (msix, bars) = (lent.claim().msix, lent.claim().bars);
+    let Some(m) = msix else {
+        return Ok(None);
+    };
+    // ACPI: firmware that forbids MSI must not see it enabled. Nothing is
+    // mapped or written, and the disk is served by polling.
+    if !cfg.msi {
+        return Err("msix_fadt");
+    }
+    let bar = bars
+        .get(usize::from(m.table.bar))
+        .copied()
+        .flatten()
+        .ok_or("msix_bar")?;
+    let table = bar
+        .base
+        .checked_add(u64::from(m.table.offset))
+        .ok_or("msix_bar")?;
+    let page = table & ADDR_MASK_4K;
+    if table - page + 16 > 4096 {
+        return Err("msix_entry_page");
+    }
+    if !cfg.frames.excludes_boot_span(page, 4096) {
+        return Err("msix_ram");
+    }
+    let apic = rdmsr(MSR_X2APIC_ID);
+    if apic > 0xFE {
+        return Err("msix_apic"); // 0xFF broadcasts; FRM.09 remaps the rest (TR-11)
+    }
+    if rdmsr(MSR_X2APIC_MSIX_IRR) & MSIX_IRR_BIT != 0 {
+        return Err("msix_pending");
+    }
+    let active: u64;
+    // SAFETY: The BSP owns the early root with IF clear and nothing else
+    // changes it. `map_uncached_page` writes only this bundle: the unused
+    // device table, then the one directory entry of a block still mapped
+    // cached RW + NX to itself, with the same address and access for every
+    // page of it and only `page`, a BAR page of the lent disk that holds no
+    // free RAM, uncached. Frame never reached that block before, and
+    // reloading CR3 (no global entries: CR4.PGE is clear) drops its cached
+    // translation before anything reaches the page. The check that follows
+    // requires the exact new leaves under this root.
+    let mapped = unsafe {
+        asm!("mov {}, cr3", out(reg) active, options(nomem, nostack, preserves_flags));
+        let root = active & ADDR_MASK_4K;
+        let tables = &mut *EARLY_TABLES.get();
+        if tables.maps_mmio(root, page, 4096) {
+            true
+        } else if tables.map_uncached_page(root, page).is_ok() {
+            asm!("mov cr3, {}", in(reg) active, options(nostack, preserves_flags));
+            tables.maps_uncached_page(root, page)
+        } else {
+            false
+        }
+    };
+    if !mapped {
+        return Err("msix_unmapped");
+    }
+    // SAFETY: IF is clear, so the handler cannot run while this lives.
+    let irqs = unsafe { &mut *IRQS.get() };
+    let line = irqs
+        .allocate_vector(VECTOR_MSIX as u16, 0, msix_line)
+        .map_err(|_| "msix_vector")?;
+    let route = fos_frame_pci::MsixRoute {
+        entry: 0,
+        address: MSI_ADDRESS | (apic << 12),
+        data: VECTOR_MSIX as u32,
+    };
+    match lent.route_msix(table, route) {
+        Ok(()) => Ok(Some(line)),
+        Err(e) => {
+            let _ = irqs.mask(line);
+            Err(e.reason())
+        }
+    }
+}
+
+/// After the disk's loan ended: mask its line and read what it delivered.
+#[allow(unsafe_code)]
+fn msix_delivered(line: IrqLine) -> Result<fos_frame_pci::Delivered, &'static str> {
+    // SAFETY: IF is clear, so the handler cannot run while this lives.
+    let irqs = unsafe { &mut *IRQS.get() };
+    irqs.mask(line).map_err(|_| "msix_vector")?;
+    let deliveries = irqs.irq_seq(line.vector).map_err(|_| "msix_vector")?;
+    Ok(fos_frame_pci::Delivered {
+        entry: 0,
+        vector: line.vector,
+        deliveries,
+    })
+}
 
 #[allow(unsafe_code)]
 fn run_workers(
@@ -1347,6 +1519,7 @@ fn run_workers(
     enter: BspEntry<'_>,
     claimed: Claimed,
     nic: Claimed,
+    console: Claimed,
     out: &mut MarkerBuf,
 ) -> Result<(), &'static str> {
     // The first guard and all protected stores ran in the trap stage.
@@ -1369,6 +1542,12 @@ fn run_workers(
         Ok(Some(claim)) => fos_frame_pci::Lent::new(claim, pages, LoanPort),
         _ => None,
     };
+    let routed = match (&claimed, lent.as_mut()) {
+        (Err(_), _) => Err("unclaimed"),
+        (Ok(None), _) => Ok(None),
+        (Ok(Some(_)), None) => Err("pages_refused"),
+        (Ok(Some(_)), Some(lent)) => route_disk_msix(cfg, lent),
+    };
     let nic_pages = core::array::from_fn(|i| {
         NIC_PAGES
             .get()
@@ -1378,6 +1557,17 @@ fn run_workers(
     });
     let mut lent_nic = match nic {
         Ok(Some(claim)) => fos_frame_pci::LentNic::new(claim, nic_pages, LoanPort),
+        _ => None,
+    };
+    let console_pages = core::array::from_fn(|i| {
+        CONSOLE_PAGES
+            .get()
+            .cast::<AlignedPage>()
+            .wrapping_add(i)
+            .expose_provenance() as u64
+    });
+    let mut lent_console = match console {
+        Ok(Some(claim)) => fos_frame_pci::LentConsole::new(claim, console_pages, LoanPort),
         _ => None,
     };
     let entered = enter(
@@ -1450,6 +1640,9 @@ fn run_workers(
         unsafe { &*HANDOFF.get() },
         lent.as_mut().map(|d| d as &mut dyn fos_frame_pci::Disk),
         lent_nic.as_mut().map(|n| n as &mut dyn fos_frame_pci::Nic),
+        lent_console
+            .as_mut()
+            .map(|c| c as &mut dyn fos_frame_pci::Console),
     );
     let read = match (&claimed, lent.as_mut()) {
         (Err(_), _) => Err("unclaimed"),
@@ -1458,6 +1651,15 @@ fn run_workers(
         (Ok(Some(claim)), Some(lent)) => lent.close().map(|(n, digest)| Some((claim, n, digest))),
     };
     if let Ok(line) = crate::ecam::read_line(cfg.attempt, read) {
+        com1_write_str(line.as_str());
+    }
+    // The loan has ended: the entry is masked and MSI-X off.
+    let irq = match (&claimed, routed) {
+        (Ok(Some(claim)), Ok(Some(line))) => msix_delivered(line).map(|d| Some((claim, d))),
+        (_, Ok(_)) => Ok(None),
+        (_, Err(reason)) => Err(reason),
+    };
+    if let Ok(line) = crate::ecam::irq_line(cfg.attempt, irq) {
         com1_write_str(line.as_str());
     }
     let volume = match (&claimed, lent.as_ref()) {
@@ -1485,6 +1687,15 @@ fn run_workers(
         (Ok(Some(claim)), Some(lent)) => lent.close().map(|arp| Some((claim, arp))),
     };
     if let Ok(line) = crate::ecam::arp_line(cfg.attempt, arp) {
+        com1_write_str(line.as_str());
+    }
+    let printed = match (&console, lent_console.as_mut()) {
+        (Err(_), _) => Err("unclaimed"),
+        (Ok(None), _) => Ok(None),
+        (Ok(Some(_)), None) => Err("pages_refused"),
+        (Ok(Some(claim)), Some(lent)) => lent.close().map(|printed| Some((claim, printed))),
+    };
+    if let Ok(line) = crate::ecam::printed_line(cfg.attempt, printed) {
         com1_write_str(line.as_str());
     }
     entered?;
@@ -1564,9 +1775,15 @@ static DISK_PAGES: BootCell<[AlignedPage; fos_frame_pci::DISK_PAGES]> =
 static NIC_PAGES: BootCell<[AlignedPage; fos_frame_pci::NIC_PAGES]> =
     BootCell::new([const { AlignedPage([0; 4096]) }; fos_frame_pci::NIC_PAGES]);
 
+// The pages the claimed console may reach while the boot path prints its
+// first line: three rings and one buffer for port 0's transmit queue. Only
+// the lent console names them.
+static CONSOLE_PAGES: BootCell<[AlignedPage; fos_frame_pci::CONSOLE_PAGES]> =
+    BootCell::new([const { AlignedPage([0; 4096]) }; fos_frame_pci::CONSOLE_PAGES]);
+
 /// Raw access for the functions Frame lends the boot path. Only a
-/// `fos_frame_pci::Loan`, the disk's or the network function's, reaches
-/// these, each time at an address it checked.
+/// `fos_frame_pci::Loan`, the disk's, the network function's or the
+/// console's, reaches these, each time at an address it checked.
 struct LoanPort;
 
 impl fos_frame_pci::Port for LoanPort {
@@ -1574,11 +1791,14 @@ impl fos_frame_pci::Port for LoanPort {
     fn register(&mut self, va: u64, len: u8, store: Option<u32>) -> u32 {
         // SAFETY: A loan passes `len` bytes (1, 2 or 4) aligned to their
         // size, inside a memory BAR `ecam::claim` mapped uncached in this
-        // root for the loan's function, or at a configuration dword of it inside
-        // its ECAM window, which `scan` checked is mapped uncached. Neither
-        // holds RAM or a Rust object. One volatile access of that width is
-        // one bus transaction, and uncached accesses stay in program order
-        // with the ring stores before them.
+        // root for the loan's function, at a configuration dword of it inside
+        // its ECAM window, which `scan` checked is mapped uncached, or, from
+        // Frame's own MSI-X routing and the loan's close only, in the table
+        // entry `route_disk_msix` checked is mapped uncached; the borrower's
+        // `Claim::register` refuses the table. None holds RAM or a Rust
+        // object. One volatile access of that width is one bus transaction,
+        // and uncached accesses stay in program order with the ring stores
+        // before them.
         unsafe {
             match (len, store) {
                 (1, None) => u32::from(core::ptr::read_volatile(va as *const u8)),
@@ -1602,11 +1822,49 @@ impl fos_frame_pci::Port for LoanPort {
     }
 
     #[allow(unsafe_code)]
+    fn wait_interrupt(&mut self) -> Option<u64> {
+        let before = MSIX_DELIVERED.load(Ordering::Acquire);
+        // IF is clear: the disk's interrupt waits in the IRR.
+        if !(0..MSIX_POLLS).any(|_| rdmsr(MSR_X2APIC_MSIX_IRR) & MSIX_IRR_BIT != 0) {
+            return None;
+        }
+        // SAFETY: The MSI-X, timer and spurious gates are live in this IDT
+        // and the vector is pending. IF is set only inside this block, which
+        // holds no Rust reference, names every caller-saved register
+        // clobbered for the handlers that may run in it, and leaves with IF
+        // clear. A timer tick cannot be armed: each worker tick fires before
+        // the next is armed.
+        unsafe {
+            asm!(
+                "mov ecx, 1000000",
+                "sti",
+                "2:",
+                "pause",
+                "cmp [rdx], rsi",
+                "jne 3f",
+                "dec ecx",
+                "jnz 2b",
+                "3:",
+                "cli",
+                in("rdx") &MSIX_DELIVERED, in("rsi") before,
+                clobber_abi("sysv64"),
+            );
+        }
+        let delivered = MSIX_DELIVERED.load(Ordering::Acquire);
+        // SAFETY: IF is clear again, so the handler cannot run while this
+        // shared borrow lives.
+        let seq = unsafe { (*IRQS.get()).irq_seq(VECTOR_MSIX as u16) };
+        let taken = rdmsr(MSR_X2APIC_MSIX_IRR) & MSIX_IRR_BIT == 0;
+        (delivered > before && seq == Ok(delivered) && taken).then_some(delivered)
+    }
+
+    #[allow(unsafe_code)]
     fn page(&mut self, va: u64, access: fos_frame_pci::PageAccess<'_>) {
         use fos_frame_pci::PageAccess;
         let at = core::ptr::with_exposed_provenance_mut::<u8>(va as usize);
         // SAFETY: A loan passes an access inside one of its own pages,
-        // `DISK_PAGES` for the disk or `NIC_PAGES` for the network function,
+        // `DISK_PAGES` for the disk, `NIC_PAGES` for the network function or
+        // `CONSOLE_PAGES` for the console,
         // which only that loan names: identity-mapped RW+NX write-back RAM in
         // the image, with no Rust reference to it. The device may write the
         // bytes at any time, so each is copied by one volatile access; a
@@ -1641,13 +1899,14 @@ impl fos_frame_pci::Port for LoanPort {
 /// FRM.10: list every PCI function the MCFG windows name, then clear bus
 /// mastering on each, because nothing has been granted a device yet (plan
 /// §11.1). Only when every function is quiet, claim the first virtio-blk
-/// function, then the first virtio-net function: size its BARs, map its
+/// function, then the first virtio-net function, then the first
+/// virtio-console: size its BARs, map its
 /// memory BARs uncached and switch memory decoding on, bus mastering still
 /// off. Each refuses before any access unless the active root maps each
 /// window to itself uncached and the PAT keeps PWT and PCD uncached. A
 /// refusal ends its line with the reason.
 #[allow(unsafe_code)]
-fn scan_pci(cfg: &HandoffConfig<'_>) -> (Claimed, Claimed) {
+fn scan_pci(cfg: &HandoffConfig<'_>) -> (Claimed, Claimed, Claimed) {
     const MSR_IA32_PAT: u32 = 0x277;
     let pat = rdmsr(MSR_IA32_PAT);
     // CPUID 0x8000_0008 EAX[7:0] is the physical address width; 36 bits
@@ -1673,16 +1932,16 @@ fn scan_pci(cfg: &HandoffConfig<'_>) -> (Claimed, Claimed) {
     // function that read present: bus mastering clear and every other
     // command bit as read, the status half as zeros, which clears nothing.
     // No DMA has been set up, so stopping bus mastering ends nothing Frame
-    // relies on. `claim` runs only once every function is quiet, once for
-    // the first virtio-blk function and once for the first virtio-net
-    // function. Each time it writes that function's BAR dwords with
-    // decoding off, restoring each, then sets memory decoding in its command
-    // dword and reads its first 256 configuration bytes as aligned dwords.
-    // Its page-table
+    // relies on. `claim` runs only once every function is quiet, once each
+    // for the first virtio-blk function, the first virtio-net function and
+    // the first virtio-console. Each time it writes that function's BAR
+    // dwords with decoding off, restoring each, then sets memory decoding in
+    // its command dword and reads its first 256 configuration bytes as aligned
+    // dwords, clearing decoding again if their capabilities are refused. Its page-table
     // writes fill only entries that are not present, in this bundle, for
     // addresses below the physical width, so no cached translation changes
     // and the image and stacks stay as mapped. Nothing reaches a BAR here.
-    let (result, quiet, claimed, nic) = unsafe {
+    let (result, quiet, claimed, nic, console) = unsafe {
         asm!("mov {}, cr3", out(reg) active, options(nomem, nostack, preserves_flags));
         let root = active & ADDR_MASK_4K;
         let read = |addr: u64| core::ptr::read_volatile(addr as *const u32);
@@ -1691,15 +1950,18 @@ fn scan_pci(cfg: &HandoffConfig<'_>) -> (Claimed, Claimed) {
         let result = crate::ecam::scan(&cfg.ecam, tables, root, pat, read, found);
         let quiet = crate::ecam::quiesce(&cfg.ecam, tables, root, pat, read, write);
         let tables = &mut *EARLY_TABLES.get();
-        let (ecam, blk, net) = (
+        let (ecam, blk, net, con) = (
             &cfg.ecam,
             &fos_frame_pci::VIRTIO_BLK,
             &fos_frame_pci::VIRTIO_NET,
+            &fos_frame_pci::VIRTIO_CONSOLE,
         );
         let claimed =
             crate::ecam::claim(quiet, ecam, tables, root, pat, phys_bits, blk, read, write);
         let nic = crate::ecam::claim(quiet, ecam, tables, root, pat, phys_bits, net, read, write);
-        (result, quiet, claimed, nic)
+        let console =
+            crate::ecam::claim(quiet, ecam, tables, root, pat, phys_bits, con, read, write);
+        (result, quiet, claimed, nic, console)
     };
     // The new entries are in memory before anything reaches a BAR.
     core::sync::atomic::fence(Ordering::SeqCst);
@@ -1716,11 +1978,35 @@ fn scan_pci(cfg: &HandoffConfig<'_>) -> (Claimed, Claimed) {
     ) {
         com1_write_str(line.as_str());
     }
+    if let Ok(line) = crate::ecam::caps_line(
+        cfg.attempt,
+        claimed.as_ref().map(Option::as_ref).map_err(|e| *e),
+    ) {
+        com1_write_str(line.as_str());
+    }
     if let Ok(line) = crate::ecam::nic_line(
         cfg.attempt,
         nic.as_ref().map(Option::as_ref).map_err(|e| *e),
     ) {
         com1_write_str(line.as_str());
     }
-    (claimed, nic)
+    if let Ok(line) = crate::ecam::caps_line(
+        cfg.attempt,
+        nic.as_ref().map(Option::as_ref).map_err(|e| *e),
+    ) {
+        com1_write_str(line.as_str());
+    }
+    if let Ok(line) = crate::ecam::console_line(
+        cfg.attempt,
+        console.as_ref().map(Option::as_ref).map_err(|e| *e),
+    ) {
+        com1_write_str(line.as_str());
+    }
+    if let Ok(line) = crate::ecam::caps_line(
+        cfg.attempt,
+        console.as_ref().map(Option::as_ref).map_err(|e| *e),
+    ) {
+        com1_write_str(line.as_str());
+    }
+    (claimed, nic, console)
 }

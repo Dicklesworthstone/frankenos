@@ -1,6 +1,6 @@
-//! `FRM.04` (`fos-a1jl`, `fos-8yod`) & `FRM.08` (`fos-zpsb`, `fos-10ij`, `fos-n1sn`,
-//! `fos-vggb`, `fos-yr6x`) executable verification, seeded negative fault controls, and
-//! §36.7 boot-to-userspace two-thread + unprivileged syscall simulation across both ISAs.
+//! `FRM.04` (`fos-a1jl`, `fos-8yod`), `FRM.06` (`fos-1kc`, `fos-dan`), & `FRM.08`
+//! (`fos-zpsb`, `fos-10ij`, `fos-n1sn`, `fos-vggb`, `fos-yr6x`) executable verification,
+//! seeded negative fault controls, and §36.7 boot-to-userspace simulation across both ISAs.
 #![forbid(unsafe_code)]
 
 use fos_frame_api::Provenance;
@@ -10,14 +10,15 @@ use fos_frame_api::mm::{
 };
 use fos_frame_api::time::{
     BROADCAST_VECTOR, CalibrationSample, ClockSource, CpuTimerCaps, DeadlineTimer, IrqController,
-    IrqCx, MonotonicClock, TimeError, TimeOracle, TimeOracleFault, TimerWheel,
+    IrqCx, MAX_RECORDED_FIRES, MonotonicClock, TimeError, TimeOracle, TimeOracleFault, TimerWheel,
 };
 use fos_frame_api::trap::{
-    ARM64_SPSR_EL0T, AddrWidth, Arm64UserContext, CodeRange, CpuContextEngine, DebugRegs,
-    ExtendedState, GatewayDescriptor, GatewayStub, InterruptedFrame, Isa, NmiCpuState,
-    NmiEntryReport, OriginClass, PacKeys, Personality, RFLAGS_AC, RFLAGS_IF, RFLAGS_IOPL_MASK,
-    SavedThreadState, SwapgsWindowTable, SyscallRoute, TrapError, TrapOracle, TrapOracleFault,
-    UserContext, UserReturnPlan, UserStep, X86UserContext, route_syscall,
+    ARM64_SPSR_EL0T, ARM64_SPSR_FORBIDDEN, AddrWidth, Arm64UserContext, CodeRange,
+    CpuContextEngine, DebugRegs, ExtendedState, GatewayDescriptor, GatewayStub, InterruptedFrame,
+    Isa, MAX_ABANDONED_STACKS, NmiCpuState, NmiEntryReport, OriginClass, PacKeys, Personality,
+    RFLAGS_AC, RFLAGS_IF, RFLAGS_IOPL_MASK, RFLAGS_RESERVED_UPPER, SavedThreadState,
+    SwapgsWindowTable, SyscallRoute, TrapError, TrapOracle, TrapOracleFault, UserContext,
+    UserReturnPlan, UserStep, X86UserContext, route_syscall,
 };
 
 /// `fos-a1jl`: Overlap a reserved range with a boot allocation and conventional RAM;
@@ -95,6 +96,22 @@ fn fos_a1jl_reserved_boot_overlap_refusal_and_single_frame_accounting() {
     pool.ack_shootdown(tok.index, tok.generation).unwrap();
     assert_eq!(pool.quarantined_frames(), 0);
     assert_eq!(pool.available_frames(), 20);
+    FrameCensusOracle::verify(&pool, &heap).unwrap();
+
+    // Forged FrameToken (wrong kind / phys_addr / granule) fails closed before any mutation!
+    let live_tok = pool.alloc_frame(FrameKind::Anon).unwrap();
+    let mut wrong_kind = live_tok;
+    wrong_kind.kind = FrameKind::Dma;
+    assert_eq!(pool.mark_mapped(&wrong_kind), Err(MmError::StaleToken));
+    assert_eq!(
+        pool.retype_frame(&mut wrong_kind, FrameKind::Sealed),
+        Err(MmError::StaleToken)
+    );
+    assert_eq!(pool.release_frame(wrong_kind), Err(MmError::StaleToken));
+    let mut wrong_pa = live_tok;
+    wrong_pa.phys_addr ^= GRANULE_4K;
+    assert_eq!(pool.release_frame(wrong_pa), Err(MmError::StaleToken));
+    pool.release_frame(live_tok).unwrap();
     FrameCensusOracle::verify(&pool, &heap).unwrap();
 
     // Seeded negative control: corrupting available count trips FrameCensusOracle!
@@ -184,10 +201,26 @@ fn fos_8yod_fallible_slab_refill_failure_exhaustion_and_no_alloc_probe() {
         live.push(heap.alloc(0, 2048, &mut pool, &mut unlimited).unwrap());
     }
     assert_eq!(pool.available_frames(), 0);
+    // Bounded budget MUST refund its refill unit when `source.alloc_frame` fails (`OutOfMemory`)!
+    let mut bounded = HeapBudget::with_refill_limit(1);
     assert_eq!(
-        heap.alloc(0, 2048, &mut pool, &mut unlimited),
+        heap.alloc(0, 2048, &mut pool, &mut bounded),
         Err(MmError::OutOfMemory)
     );
+    assert_eq!(bounded.remaining_refills(), Some(1));
+    // Forged byte_len on `free` fails closed without corrupting `live_objects`!
+    let mut bad_len = live[0];
+    bad_len.byte_len = 0;
+    assert_eq!(
+        heap.free(0, bad_len, &mut pool),
+        Err(MmError::InvalidHandle)
+    );
+    bad_len.byte_len = 4096;
+    assert_eq!(
+        heap.free(0, bad_len, &mut pool),
+        Err(MmError::InvalidHandle)
+    );
+    assert_eq!(heap.live_objects(), 16);
     FrameCensusOracle::verify(&pool, &heap).unwrap();
 
     // Seeded negative control: forcing an active slab's backing frame into Quarantined trips oracle!
@@ -292,6 +325,13 @@ fn fos_10ij_reject_noncanonical_return_state_and_off_gateway_traps() {
         ac_set.validate(AddrWidth::Bits48),
         Err(TrapError::InvalidFlags(ac_set.rflags))
     );
+    let mut reserved_hi = valid_x86;
+    reserved_hi.rflags |= 1u64 << 32;
+    assert_ne!(reserved_hi.rflags & RFLAGS_RESERVED_UPPER, 0);
+    assert_eq!(
+        reserved_hi.validate(AddrWidth::Bits48),
+        Err(TrapError::InvalidFlags(reserved_hi.rflags))
+    );
 
     // AArch64 EL0t validation & EL1 privilege refusal.
     let valid_arm = Arm64UserContext {
@@ -373,6 +413,15 @@ fn fos_10ij_reject_noncanonical_return_state_and_off_gateway_traps() {
         bad_el.validate(AddrWidth::Bits48),
         Err(TrapError::InvalidExceptionLevel(0x5))
     );
+    for forbidden_bit in [1u64 << 20, 1u64 << 21, 1u64 << 22] {
+        assert_ne!(forbidden_bit & ARM64_SPSR_FORBIDDEN, 0);
+        let mut bad_spsr = valid_arm;
+        bad_spsr.spsr_el1 |= forbidden_bit;
+        assert_eq!(
+            bad_spsr.validate(AddrWidth::Bits48),
+            Err(TrapError::InvalidFlags(bad_spsr.spsr_el1))
+        );
+    }
 
     // Sealed native gateway enforcement (§10.1): off-gateway native trap faults!
     let mut stubs = [None; 16];
@@ -487,6 +536,30 @@ fn fos_zpsb_vggb_migration_vector_watchpoint_and_interrupted_key_isolation() {
     };
     engine.register_thread(t1).unwrap();
     engine.register_thread(t2).unwrap();
+
+    // Forged thread registration bypassing `DebugRegs::set_watchpoint` fails closed!
+    let mut forged_kern_wp = t1;
+    forged_kern_wp.thread_id = 99;
+    forged_kern_wp.debug = DebugRegs {
+        watch_addrs: [0xFFFF_8000_0000_1000, 0, 0, 0],
+        active_mask: 1,
+        no_debug_sticky: false,
+    };
+    assert_eq!(
+        engine.register_thread(forged_kern_wp),
+        Err(TrapError::KernelWatchpointRefused(0xFFFF_8000_0000_1000))
+    );
+    let mut forged_no_dbg = t1;
+    forged_no_dbg.thread_id = 100;
+    forged_no_dbg.debug = DebugRegs {
+        watch_addrs: [0x0000_5000_1000, 0, 0, 0],
+        active_mask: 1,
+        no_debug_sticky: true,
+    };
+    assert_eq!(
+        engine.register_thread(forged_no_dbg),
+        Err(TrapError::DebugDisabledSticky)
+    );
 
     // Run t1 on CPU 0, t2 on CPU 1, then cross-migrate (t1 -> CPU 1, t2 -> CPU 0)!
     engine.switch_to(0, Some(1)).unwrap();
@@ -695,6 +768,60 @@ fn fos_n1sn_yr6x_smap_swapgs_nested_nmi_and_second_watchdog_after_abandonment() 
     );
     TrapOracle::verify_nmi_state(&nmi).unwrap();
 
+    // Overlapping SWAPGS / UserCopy windows fail closed!
+    let overlapping_windows = SwapgsWindowTable {
+        usercopy_window: CodeRange {
+            start: 0xFFFF_8000_0001_0020,
+            end: 0xFFFF_8000_0001_0060,
+        },
+        ..windows
+    };
+    assert!(!overlapping_windows.is_valid());
+    assert_eq!(
+        nmi.enter_nmi(in_usercopy, &overlapping_windows),
+        Err(TrapError::InvalidSwapgsWindow)
+    );
+
+    // UserRpl3 frame NEVER restores AC even if a window table overlaps a user RIP!
+    let user_rip_windows = SwapgsWindowTable {
+        usercopy_window: CodeRange {
+            start: 0x0000_4000_1000,
+            end: 0x0000_4000_2000,
+        },
+        ..windows
+    };
+    assert_eq!(
+        nmi.enter_nmi(user_hostile, &user_rip_windows).unwrap(),
+        NmiEntryReport::Entered {
+            origin: OriginClass::UserRpl3,
+            swapped_gs: true,
+            handler_ac_cleared: true,
+            restore_ac_on_return: false,
+        }
+    );
+    let _ = nmi.exit_nmi().unwrap();
+
+    // AbandonedLogFull preserves `saved_frame` so `exit_nmi` still retires cleanly (no NMI wedge)!
+    let mut full_nmi = NmiCpuState::new(trusted_gs, 1000);
+    for i in 0..MAX_ABANDONED_STACKS {
+        let mut f = in_usercopy;
+        f.stack_id = 1000 + i as u64;
+        let _ = full_nmi.enter_nmi(f, &windows).unwrap();
+        let _ = full_nmi
+            .watchdog_abandon_via_iretq(2000 + i as u64, &windows)
+            .unwrap();
+    }
+    let mut final_f = in_usercopy;
+    final_f.stack_id = 3000;
+    let _ = full_nmi.enter_nmi(final_f, &windows).unwrap();
+    assert_eq!(
+        full_nmi.watchdog_abandon_via_iretq(4000, &windows),
+        Err(TrapError::AbandonedLogFull)
+    );
+    // `saved_frame` was preserved on error -> `exit_nmi` succeeds and clears reentry_latch!
+    let _ = full_nmi.exit_nmi().unwrap();
+    TrapOracle::verify_nmi_state(&full_nmi).unwrap();
+
     // Seeded negative control: leaving SMAP AC=1 set in handler trips TrapOracle!
     nmi.handler_ac_flag = true;
     assert_eq!(
@@ -863,6 +990,29 @@ fn fos_1kc_masked_tsc_deadline_lapic_calibration_and_monotonic_clock() {
     assert!(actual_ns >= delta_ns);
     assert!(actual_ns - delta_ns <= 100);
 
+    // Compare observed one-shot firing directly against independent HPET reference ticks (`fos-1kc`).
+    let cmp = clock
+        .compare_oneshot_to_reference(delta_ns, 57_274, hpet_hz, 5_000)
+        .expect("within 5000 ppm G1 tolerance");
+    assert_eq!(cmp.source, ClockSource::X86CalibratedLapicHpet);
+    assert_eq!(cmp.provenance, Provenance::Simulated);
+    assert!(cmp.observed_ref_ns >= delta_ns);
+    assert!(
+        cmp.ppm_error <= 50,
+        "unexpected ppm_error={}",
+        cmp.ppm_error
+    );
+    // Early firing on reference clock fails closed!
+    assert!(matches!(
+        clock.compare_oneshot_to_reference(delta_ns, 57_272, hpet_hz, 5_000),
+        Err(TimeError::EarlyDeadlineObservation { .. })
+    ));
+    // Excessive deadline drift fails closed!
+    assert!(matches!(
+        clock.compare_oneshot_to_reference(delta_ns, 58_000, hpet_hz, 5_000),
+        Err(TimeError::DeadlineToleranceExceeded { .. })
+    ));
+
     // Cross-CPU monotonicity (including forward ticks on a slightly skewed CPU) and backward-regression refusal.
     let t0 = clock.sample(0, 2_400_000).unwrap(); // 1 ms
     let t1 = clock.sample(1, 2_390_000).unwrap(); // CPU 1 slightly behind watermark -> lifted to watermark!
@@ -901,13 +1051,42 @@ fn fos_1kc_masked_tsc_deadline_lapic_calibration_and_monotonic_clock() {
 
     let caps_pv = CpuTimerCaps {
         invariant_tsc: false,
-        hpet_hz: None,
+        hpet_hz: Some(hpet_hz), // §6.5: paravirtual MUST win when hypervisor hides invariant TSC!
         acpi_pm_hz: None,
         paravirt_hz: Some(1_000_000_000),
         ..caps_masked_hpet
     };
     let pv_clock = MonotonicClock::calibrate(1, caps_pv, None).unwrap();
     assert_eq!(pv_clock.source(), ClockSource::X86Paravirtual);
+
+    // Untrusted TSC calibration sample when cpuid_tsc_hz is absent must fail closed!
+    let caps_tsc_untrusted_ref = CpuTimerCaps {
+        cpuid_tsc_deadline: true,
+        cpuid_tsc_hz: None,
+        hpet_hz: Some(hpet_hz),
+        acpi_pm_hz: None,
+        ..caps_masked_hpet
+    };
+    let forged_sample = CalibrationSample {
+        ref_ticks: 1000,
+        ref_hz: 9_999_999,
+        local_ticks: 2_400_000,
+    };
+    assert_eq!(
+        MonotonicClock::calibrate(1, caps_tsc_untrusted_ref, Some(forged_sample)).err(),
+        Some(TimeError::InvalidCalibrationSample)
+    );
+    let caps_tsc_no_ref = CpuTimerCaps {
+        cpuid_tsc_deadline: true,
+        cpuid_tsc_hz: None,
+        hpet_hz: None,
+        acpi_pm_hz: None,
+        ..caps_masked_hpet
+    };
+    assert_eq!(
+        MonotonicClock::calibrate(1, caps_tsc_no_ref, Some(forged_sample)).err(),
+        Some(TimeError::NoTrustedClockSource)
+    );
 
     let caps_arm = CpuTimerCaps {
         isa: Isa::Aarch64,
@@ -952,6 +1131,20 @@ fn fos_1kc_masked_tsc_deadline_lapic_calibration_and_monotonic_clock() {
             index: 1,
             deadline_ns: 9_000_000,
             fired_at_ns: 8_999_000,
+        })
+    );
+
+    // Seeded negative control: out-of-order firing timestamp trips TimeOracle!
+    let mut ooo_timer = DeadlineTimer::new(clock.source(), Provenance::Simulated);
+    let _ = ooo_timer.arm(5_000_000, 1_000_000);
+    let _ = ooo_timer.advance_clock(5_000_000).unwrap();
+    ooo_timer.inject_out_of_order_fire_for_test(4_000_000, 4_500_000);
+    assert_eq!(
+        TimeOracle::verify_timer(&ooo_timer),
+        Err(TimeOracleFault::OutOfOrderFire {
+            index: 1,
+            prev_fired_ns: 5_000_000,
+            fired_ns: 4_500_000,
         })
     );
 }
@@ -1021,15 +1214,27 @@ fn fos_dan_masked_already_due_exact_one_wake_wheel_and_irq_cx() {
         Err(TimeError::ReservedBroadcastVector)
     );
     let line = irqs.allocate_vector(48, 0, sample_msi_handler).unwrap();
+    assert_eq!(irqs.irq_seq(line.vector), Ok(0));
+    assert_eq!(
+        irqs.irq_seq(BROADCAST_VECTOR),
+        Err(TimeError::ReservedBroadcastVector)
+    );
     let mut heap = KernelSlabHeap::try_new(1).unwrap();
     heap.probe.enter_no_alloc();
     assert_eq!(irqs.deliver(line.vector), Ok(true));
+    assert_eq!(irqs.irq_seq(line.vector), Ok(1));
     assert_eq!(irqs.deferred_slice(), &[0xA030]);
     // Handler masked its own line -> second delivery suppressed until unmasked!
     assert_eq!(irqs.deliver(line.vector), Ok(false));
+    assert_eq!(irqs.irq_seq(line.vector), Ok(1));
     irqs.unmask(line).unwrap();
     assert_eq!(irqs.deliver(line.vector), Ok(true));
+    assert_eq!(irqs.irq_seq(line.vector), Ok(2));
     assert_eq!(irqs.deferred_slice(), &[0xA030, 0xA030]);
+    // Explicit mask suppresses subsequent delivery cleanly.
+    irqs.unmask(line).unwrap();
+    irqs.mask(line).unwrap();
+    assert_eq!(irqs.deliver(line.vector), Ok(false));
     assert_eq!(heap.probe.total_allocs(), 0);
     assert_eq!(heap.probe.forbidden_attempts(), 0);
     heap.probe.exit_no_alloc();
@@ -1039,5 +1244,18 @@ fn fos_dan_masked_already_due_exact_one_wake_wheel_and_irq_cx() {
     assert_eq!(
         TimeOracle::verify_timer(&timer),
         Err(TimeOracleFault::SpuriousMaskedDelivery(1))
+    );
+
+    // Boundary check: history overflow fails closed in TimeOracle instead of silently dropping fires!
+    let mut full_timer = DeadlineTimer::new(ClockSource::Simulated, Provenance::Simulated);
+    for i in 1..=(MAX_RECORDED_FIRES as u64 + 1) {
+        let _ = full_timer.arm(i * 1000, i * 1000);
+    }
+    assert_eq!(
+        TimeOracle::verify_timer(&full_timer),
+        Err(TimeOracleFault::HistoryTruncated {
+            deliveries: MAX_RECORDED_FIRES as u64 + 1,
+            recorded: MAX_RECORDED_FIRES,
+        })
     );
 }

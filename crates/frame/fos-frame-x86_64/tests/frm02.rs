@@ -6,6 +6,7 @@ use fos_frame_api::trap::{
     AddrWidth, HANDLE_CLOSE_OFFSET, THREAD_EXIT_OFFSET, THREAD_YIELD_OFFSET, UserReturnPlan,
     UserStop,
 };
+use fos_frame_x86_64::acpi;
 use fos_frame_x86_64::cpuid::{MissingFeature, RawCpuid, X86Features};
 use fos_frame_x86_64::entropy::{EntropyError, condition_boot_entropy, scrub_transfer_buffer};
 use fos_frame_x86_64::idt::{
@@ -14,10 +15,11 @@ use fos_frame_x86_64::idt::{
 };
 use fos_frame_x86_64::markers::{format_marker, is_valid_attempt};
 use fos_frame_x86_64::paging::{
-    EarlyPageTables, PAGE_SIZE_4K, PTE_ACCESSED, PTE_DIRTY, PTE_GLOBAL, PTE_NO_EXECUTE,
-    PTE_PRESENT, PTE_USER, PTE_WRITABLE, PageTable, PagingError, is_canonical_48, make_leaf_4k,
-    split_vaddr, validate_leaf_pte,
+    EarlyPageTables, PAGE_SIZE_4K, PTE_ACCESSED, PTE_CACHE_DISABLE, PTE_DIRTY, PTE_GLOBAL,
+    PTE_HUGE, PTE_NO_EXECUTE, PTE_PRESENT, PTE_USER, PTE_WRITABLE, PTE_WRITE_THROUGH, PageTable,
+    PagingError, is_canonical_48, make_leaf_4k, split_vaddr, validate_leaf_pte,
 };
+use fos_frame_x86_64::topology::{self, ApicLayout, LayoutError, Numa, Topology, TopologyError};
 use fos_frame_x86_64::user::{self, EntryPlan, Tss, UserImage, UserStep, UserTrap};
 
 fn full_valid_cpuid() -> RawCpuid {
@@ -180,6 +182,7 @@ fn fos_64e_paging_wx_non_global_canonicality_and_guard_page_unmap() {
             text_end,
             [guard_vaddr, 0x0620_a000],
             info,
+            0x0620_b000,
         )
         .unwrap();
     let (_, _, _, text_idx) = split_vaddr(text_start).unwrap();
@@ -263,6 +266,7 @@ fn fos_64e_paging_wx_non_global_canonicality_and_guard_page_unmap() {
             0x0620_2000,
             [0x0620_5000, 0x061f_c000],
             0x0620_6000,
+            0x0620_b000,
         )
         .unwrap();
     assert!(tables.maps_boot_data(root, 0x061f_d000, 4096));
@@ -281,6 +285,7 @@ fn fos_64e_paging_wx_non_global_canonicality_and_guard_page_unmap() {
             text_end,
             [guard_vaddr, 0x0620_a000],
             0x063f_e000,
+            0x0620_b000,
         )
         .unwrap();
     assert!(tables.maps_boot_info(root, 0x063f_e000));
@@ -307,6 +312,7 @@ fn fos_64e_paging_wx_non_global_canonicality_and_guard_page_unmap() {
                     text_end,
                     [guard_vaddr, 0x0620_a000],
                     bad,
+                    0x0620_b000,
                 )
                 .is_err()
         );
@@ -323,6 +329,7 @@ fn fos_64e_paging_wx_non_global_canonicality_and_guard_page_unmap() {
                     text_end,
                     [guard_vaddr, second],
                     info,
+                    0x0620_b000,
                 )
                 .is_err()
         );
@@ -338,6 +345,7 @@ fn fos_64e_paging_wx_non_global_canonicality_and_guard_page_unmap() {
             0x0620_6000,
             [0x0620_5000, 0x0620_a000],
             0x0620_7000,
+            0x0620_b000,
         ),
         Err(PagingError::WritableAndExecutable)
     );
@@ -426,6 +434,7 @@ fn early_tables() -> (EarlyPageTables, u64) {
             0x0620_4000,
             [0x0620_5000, 0x0620_a000],
             0x0621_0000,
+            0x0620_b000,
         )
         .unwrap();
     (tables, 0x000f_f000)
@@ -439,6 +448,272 @@ fn image() -> UserImage {
         info: 0x0621_0000,
         boot_file: true,
     }
+}
+
+/// Every table of the bundle, to show a refusal changed none of them.
+fn snapshot(t: &EarlyPageTables) -> Vec<[u64; 512]> {
+    [
+        &t.pml4, &t.pdpt, &t.pt_a, &t.pt_b, &t.hi_pdpt, &t.hi_pd, &t.pt_dev,
+    ]
+    .into_iter()
+    .chain(&t.pds)
+    .map(|table| table.entries)
+    .collect()
+}
+
+/// The fixture's layout with the user data at `user_data` and BootInfo at
+/// `info`.
+fn build_with(t: &mut EarlyPageTables, info: u64, user_data: u64) -> Result<(), PagingError> {
+    t.build_identity_4g(
+        0x0010_0000,
+        [0x0010_1000, 0x0010_2000, 0x0010_3000, 0x0010_4000],
+        0x0010_5000,
+        0x0010_6000,
+        0x0620_1000,
+        0x0620_4000,
+        [0x0620_5000, 0x0620_a000],
+        info,
+        user_data,
+    )
+}
+
+#[test]
+fn fos_anc01_user_data_across_a_2mib_boundary_gets_its_own_window() {
+    // The ts1 placement: the stack and control page end the text block and
+    // the file window starts the next one, which nothing else splits.
+    let root = 0x000f_f000;
+    let stack = 0x063f_e000;
+    let image = UserImage { stack, ..image() };
+    let window = stack + 2 * PAGE_SIZE_4K;
+    assert_eq!(window, 0x0640_0000);
+    let mut tables = EarlyPageTables::empty();
+    build_with(&mut tables, image.info, stack).unwrap();
+    // The next block is split too, every leaf still kernel RW + NX, and the
+    // text block keeps its guards and handoff pages.
+    let block = (0x0640_0000u64 >> 21) as usize;
+    assert_eq!(
+        tables.pds[0].entries[block],
+        0x0010_6000 | PTE_PRESENT | PTE_WRITABLE
+    );
+    assert!(tables.maps_boot_data(root, window, 512 * PAGE_SIZE_4K));
+    assert!(tables.maps_boot_data(root, stack - PAGE_SIZE_4K, 3 * PAGE_SIZE_4K));
+    assert!(tables.maps_boot_info(root, image.info));
+    for guard in [0x0620_5000, 0x0620_a000] {
+        assert_eq!(tables.pt_a.entries[split_vaddr(guard).unwrap().3], 0);
+    }
+    assert_eq!(tables.install_user_image(root, image), Ok(()));
+    assert!(tables.maps_user_image(root, image));
+    let user = PTE_PRESENT | PTE_USER;
+    let a = |t: &EarlyPageTables, addr: u64| t.pt_a.entries[split_vaddr(addr).unwrap().3];
+    assert_eq!(a(&tables, image.program), image.program | user);
+    assert_eq!(a(&tables, image.gateway), image.gateway | user);
+    assert_eq!(
+        a(&tables, stack),
+        stack | user | PTE_WRITABLE | PTE_NO_EXECUTE
+    );
+    assert_eq!(
+        a(&tables, stack + PAGE_SIZE_4K),
+        (stack + PAGE_SIZE_4K) | user | PTE_NO_EXECUTE
+    );
+    // The file window aliases the sealed body; its neighbours stay kernel
+    // data, and the handoff pages stay supervisor RO + NX.
+    assert_eq!(
+        tables.pt_b.entries[0],
+        (image.info + 3 * PAGE_SIZE_4K) | user | PTE_NO_EXECUTE
+    );
+    assert!(tables.maps_boot_data(root, window + PAGE_SIZE_4K, 511 * PAGE_SIZE_4K));
+    assert!(tables.maps_boot_data(root, stack - PAGE_SIZE_4K, PAGE_SIZE_4K));
+    assert!(tables.maps_boot_info(root, image.info));
+    assert!(!tables.maps_boot_data(root, window, 1));
+    assert_eq!(tables.pds[0].entries[block] & PTE_USER, PTE_USER);
+
+    // A third window is refused before anything is written: BootInfo ends
+    // in the next block, so user data two blocks on cannot be split.
+    let good = snapshot(&tables);
+    for (info, user_data) in [
+        (0x063f_e000, 0x0680_0000),
+        (0x063f_e000, 0x063f_f000 + 0x20_0000),
+    ] {
+        assert_eq!(
+            build_with(&mut tables, info, user_data),
+            Err(PagingError::OutOfEarlyIdentityRange),
+            "{user_data:#x}"
+        );
+        assert!(snapshot(&tables) == good, "{user_data:#x}");
+    }
+    // The same crossing beside BootInfo's block needs no third window.
+    let mut shared = EarlyPageTables::empty();
+    build_with(&mut shared, 0x063f_e000, 0x0640_2000).unwrap();
+    assert!(shared.maps_boot_info(root, 0x063f_e000));
+    assert!(shared.maps_boot_data(root, 0x0640_2000, 3 * PAGE_SIZE_4K));
+    // Misaligned, past the identity RAM, or wrapping user data is refused,
+    // and so is a misaligned directory, all before anything is written.
+    for (user_data, want) in [
+        (stack + 8, PagingError::MisalignedAddress),
+        (
+            (3 << 30) - 2 * PAGE_SIZE_4K,
+            PagingError::OutOfEarlyIdentityRange,
+        ),
+        (u64::MAX - 0xFFF, PagingError::OutOfEarlyIdentityRange),
+    ] {
+        assert_eq!(build_with(&mut tables, image.info, user_data), Err(want));
+        assert!(snapshot(&tables) == good, "{user_data:#x}");
+    }
+    // The last pages below the cached gigabytes still fit, in a second window.
+    build_with(&mut tables, image.info, (3 << 30) - 3 * PAGE_SIZE_4K).unwrap();
+    assert!(tables.maps_boot_data(root, (3 << 30) - 3 * PAGE_SIZE_4K, 3 * PAGE_SIZE_4K));
+    let good = snapshot(&tables);
+    assert_eq!(
+        tables.build_identity_4g(
+            0x0010_0000,
+            [0x0010_1000, 0x0010_2000, 0x0010_3008, 0x0010_4000],
+            0x0010_5000,
+            0x0010_6000,
+            0x0620_1000,
+            0x0620_4000,
+            [0x0620_5000, 0x0620_a000],
+            image.info,
+            stack,
+        ),
+        Err(PagingError::MisalignedAddress)
+    );
+    assert!(snapshot(&tables) == good);
+}
+
+#[test]
+fn fos_qjph_msix_table_page_alone_becomes_uncached_in_its_block() {
+    // q35 puts a virtio function's MSI-X table in BAR1, in the gigabyte the
+    // identity map caches.
+    let (mut tables, root) = early_tables();
+    let page = 0x8101_1000;
+    let block = page & !0x1F_FFFF;
+    let (gb, pd) = (2, ((page >> 21) & 511) as usize);
+    let cached = block | PTE_PRESENT | PTE_WRITABLE | PTE_NO_EXECUTE | PTE_HUGE;
+    assert_eq!(tables.pds[gb].entries[pd], cached);
+    assert!(!tables.maps_uncached_page(root, page));
+    // The CPU may have set accessed and dirty bits on the block.
+    tables.pds[gb].entries[pd] |= PTE_ACCESSED | PTE_DIRTY;
+    let before = snapshot(&tables);
+    tables.map_uncached_page(root, page).unwrap();
+    let table = root + std::mem::offset_of!(EarlyPageTables, pt_dev) as u64;
+    assert_eq!(
+        tables.pds[gb].entries[pd],
+        table | PTE_PRESENT | PTE_WRITABLE
+    );
+    assert!(tables.maps_uncached_page(root, page));
+    for (i, &leaf) in tables.pt_dev.entries.iter().enumerate() {
+        let addr = block + i as u64 * PAGE_SIZE_4K;
+        let kind = if addr == page {
+            PTE_WRITE_THROUGH | PTE_CACHE_DISABLE
+        } else {
+            0
+        };
+        assert_eq!(
+            leaf,
+            addr | PTE_PRESENT | PTE_WRITABLE | PTE_NO_EXECUTE | kind,
+            "{addr:#x}"
+        );
+        assert_eq!(validate_leaf_pte(leaf), Ok(()));
+    }
+    // Nothing else changed.
+    let after = snapshot(&tables);
+    let changed: Vec<usize> = (0..before.len())
+        .filter(|&i| before[i] != after[i])
+        .collect();
+    // pt_dev (6) and the gigabyte's directory (7 + 2).
+    assert_eq!(changed, [6, 9]);
+    // Accessed and dirty bits on the new leaves are the CPU's.
+    let idx = ((page >> 12) & 511) as usize;
+    tables.pt_dev.entries[idx] |= PTE_ACCESSED | PTE_DIRTY;
+    assert!(tables.maps_uncached_page(root, page));
+    // Any other bit on any leaf, the link, or another page is refused.
+    for (i, bit) in [
+        (idx, PTE_CACHE_DISABLE),
+        (idx, PTE_WRITE_THROUGH),
+        (idx, PTE_NO_EXECUTE),
+        (idx, PTE_WRITABLE),
+        (idx, PTE_USER),
+        (idx, PAGE_SIZE_4K),
+        (idx - 1, PTE_CACHE_DISABLE),
+        (idx + 1, PTE_WRITE_THROUGH),
+        (0, PTE_GLOBAL),
+        (511, PTE_PRESENT),
+    ] {
+        tables.pt_dev.entries[i] ^= bit;
+        assert!(!tables.maps_uncached_page(root, page), "{i} ^ {bit:#x}");
+        tables.pt_dev.entries[i] ^= bit;
+    }
+    assert!(tables.maps_uncached_page(root, page));
+    assert!(!tables.maps_uncached_page(root, page + PAGE_SIZE_4K));
+    assert!(!tables.maps_uncached_page(root, page + 8));
+    assert!(!tables.maps_uncached_page(root + PAGE_SIZE_4K, page));
+    tables.pds[gb].entries[pd] ^= PTE_HUGE;
+    assert!(!tables.maps_uncached_page(root, page));
+    tables.pds[gb].entries[pd] ^= PTE_HUGE;
+    tables.pdpt.entries[gb] ^= PAGE_SIZE_4K;
+    assert!(!tables.maps_uncached_page(root, page));
+    tables.pdpt.entries[gb] ^= PAGE_SIZE_4K;
+    tables.pml4.entries[0] ^= PAGE_SIZE_4K;
+    assert!(!tables.maps_uncached_page(root, page));
+    tables.pml4.entries[0] ^= PAGE_SIZE_4K;
+    assert!(tables.maps_uncached_page(root, page));
+
+    // Only one block is ever split, and splitting twice is refused, each
+    // without a change.
+    let split = snapshot(&tables);
+    for (pa, want) in [
+        (page, PagingError::MmioWindowInUse),
+        (page + PAGE_SIZE_4K, PagingError::MmioWindowInUse),
+        (0x8160_0000, PagingError::MmioWindowInUse),
+    ] {
+        assert_eq!(tables.map_uncached_page(root, pa), Err(want), "{pa:#x}");
+        assert!(snapshot(&tables) == split, "{pa:#x}");
+    }
+    // A block that is not the pristine cached leaf, a misaligned page, one
+    // outside the cached gigabytes or under another root is refused without
+    // a change.
+    let ram_block = 0x0620_0000 >> 21;
+    for (pa, rootp, tweak, want) in [
+        (page + 8, root, None, PagingError::MisalignedAddress),
+        (3 << 30, root, None, PagingError::OutOfEarlyIdentityRange),
+        (
+            0xFEE0_0000,
+            root,
+            None,
+            PagingError::OutOfEarlyIdentityRange,
+        ),
+        (
+            page,
+            root + PAGE_SIZE_4K,
+            None,
+            PagingError::OutOfEarlyIdentityRange,
+        ),
+        (0x0620_5000, root, None, PagingError::MmioWindowInUse),
+        (page, root, Some(PTE_USER), PagingError::MmioWindowInUse),
+        (
+            page,
+            root,
+            Some(PTE_CACHE_DISABLE),
+            PagingError::MmioWindowInUse,
+        ),
+        (page, root, Some(PTE_HUGE), PagingError::MmioWindowInUse),
+        (
+            page,
+            root,
+            Some(PAGE_SIZE_4K << 9),
+            PagingError::MmioWindowInUse,
+        ),
+    ] {
+        let (mut fresh, _) = early_tables();
+        if let Some(bit) = tweak {
+            fresh.pds[gb].entries[pd] ^= bit;
+        }
+        let before = snapshot(&fresh);
+        assert_eq!(fresh.map_uncached_page(rootp, pa), Err(want), "{pa:#x}");
+        assert!(snapshot(&fresh) == before, "{pa:#x}");
+    }
+    let (fresh, _) = early_tables();
+    assert_ne!(fresh.pds[0].entries[ram_block] & PTE_HUGE, PTE_HUGE);
 }
 
 #[test]
@@ -1100,6 +1375,26 @@ fn q35_config(base: u64) -> std::collections::BTreeMap<u64, u32> {
     space
 }
 
+/// The capabilities QEMU gives a virtio function, written into `space` for the
+/// function whose configuration starts at `page`: MSI-X at 0x98 with `vectors`
+/// entries, its table at BAR1 + 0 and pending bits at BAR1 + 0x800, then the
+/// PCI_CFG, notify, device, ISR and common vendor capabilities down to 0x40.
+fn virtio_caps(space: &mut std::collections::BTreeMap<u64, u32>, page: u64, vectors: u32) {
+    space.insert(page + 0x34, 0x98);
+    space.insert(page + 0x98, 0x11 | (0x84 << 8) | ((vectors - 1) << 16));
+    space.insert(page + 0x9C, 1);
+    space.insert(page + 0xA0, 0x801);
+    for (at, next, len, kind) in [
+        (0x84u64, 0x70u32, 0x14u32, 5u32),
+        (0x70, 0x60, 0x14, 2),
+        (0x60, 0x50, 0x10, 4),
+        (0x50, 0x40, 0x10, 3),
+        (0x40, 0, 0x10, 1),
+    ] {
+        space.insert(page + at, 0x09 | (next << 8) | (len << 16) | (kind << 24));
+    }
+}
+
 #[test]
 fn fos_op9q_ecam_scan_and_quiesce_touch_only_checked_uncached_windows() {
     use fos_frame_pci::{Ecam, Function, PciError, QuiesceError};
@@ -1561,9 +1856,11 @@ fn fos_op9q_ecam_scan_and_quiesce_touch_only_checked_uncached_windows() {
 
 #[test]
 fn fos_op9q_claim_maps_virtio_blk_bars_uncached_and_decodes_memory() {
-    use fos_frame_pci::{Arp, VIRTIO_BLK, VIRTIO_NET};
-    use fos_frame_pci::{Bar, ClaimError, Ecam, Function};
-    use fos_frame_x86_64::ecam::{ScanError, arp_line, claim, claim_line, nic_line};
+    use fos_frame_pci::{Arp, Printed, VIRTIO_BLK, VIRTIO_CONSOLE, VIRTIO_NET};
+    use fos_frame_pci::{Bar, CapabilityError, ClaimError, Ecam, Function};
+    use fos_frame_x86_64::ecam::{
+        ScanError, arp_line, caps_line, claim, claim_line, console_line, nic_line, printed_line,
+    };
     use std::cell::RefCell;
     use std::collections::BTreeMap;
 
@@ -1582,6 +1879,7 @@ fn fos_op9q_claim_maps_virtio_blk_bars_uncached_and_decodes_memory() {
     let blk = q35.base | (2 << 15);
     let mut space = q35_config(q35.base);
     space.insert(blk | 4, 0x0010_0001);
+    virtio_caps(&mut space, blk, 5);
     // A network function at 00:03.0 for the second claim: BAR4 in the
     // disk's 2 MiB, just past the disk's BAR4.
     let net = q35.base | (3 << 15);
@@ -1595,6 +1893,18 @@ fn fos_op9q_claim_maps_virtio_blk_bars_uncached_and_decodes_memory() {
         (0x24, 0xFFFF_FFFF),
     ] {
         writable.insert(net | offset, mask);
+    }
+    // A console at 00:04.0 for the third claim: BAR4 in the same 2 MiB.
+    let con = q35.base | (4 << 15);
+    for (offset, mask) in [
+        (0x10u64, 0x0000_FFE0u32),
+        (0x14, 0xFFFF_F000),
+        (0x18, 0),
+        (0x1C, 0),
+        (0x20, 0xFFFF_C000),
+        (0x24, 0xFFFF_FFFF),
+    ] {
+        writable.insert(con | offset, mask);
     }
     for (offset, value, mask) in [
         (0x10u64, 0x0000_6041u32, 0x0000_FFC0u32),
@@ -1803,6 +2113,7 @@ fn fos_op9q_claim_maps_virtio_blk_bars_uncached_and_decodes_memory() {
     ] {
         both.insert(net | offset, value);
     }
+    virtio_caps(&mut both, net, 6);
     let mut t = copy_tables(&tables);
     let (disk, _, after_disk) = run(&mut t, pat, 40, &[Some(q35)], &both);
     assert_eq!(disk.unwrap().unwrap().function.at.device, 2);
@@ -1824,6 +2135,82 @@ fn fos_op9q_claim_maps_virtio_blk_bars_uncached_and_decodes_memory() {
             .filter_map(|&(a, v)| v.map(|_| a))
             .all(|a| a == net | 4 || (net | 0x10..=net | 0x24).contains(&a))
     );
+
+    // The console, claimed after the network function by its own IDs: its
+    // BARs share the blocks the disk's claim mapped, so it too is reached in
+    // place and no entry changes. Only its own BAR and command dwords are
+    // written.
+    let mut all = after_nic.clone();
+    for (offset, value) in [
+        (0u64, 0x1003_1AF4u32),
+        (4, 0x0010_0001),
+        (8, 0x0780_0000),
+        (0xC, 0),
+        (0x10, 0x0000_60A1),
+        (0x14, 0x8101_3000),
+        (0x18, 0),
+        (0x1C, 0),
+        (0x20, 0x0000_800C),
+        (0x24, 0x0000_00C0),
+    ] {
+        all.insert(con | offset, value);
+    }
+    virtio_caps(&mut all, con, 7);
+    let with_nic = copy_tables(&t);
+    let (console, log, after_console) =
+        run_ids(&mut t, pat, 40, &[Some(q35)], &all, &VIRTIO_CONSOLE);
+    let console = console.unwrap().unwrap();
+    assert_eq!(
+        (console.function.at.device, console.function.device),
+        (4, 0x1003)
+    );
+    assert_eq!(console.function.class, 0x07_80_00);
+    assert_eq!(
+        console.mapped,
+        [None, None, None, None, Some(0xC0_0000_8000), None]
+    );
+    assert!(same_tables(&t, &with_nic));
+    let mut decoded = all.clone();
+    decoded.insert(con | 4, 0x0010_0003);
+    assert_eq!(after_console, decoded);
+    assert!(
+        log.iter()
+            .filter_map(|&(a, v)| v.map(|_| a))
+            .all(|a| a == con | 4 || (con | 0x10..=con | 0x24).contains(&a))
+    );
+    let mut t = copy_tables(&tables);
+    let (result, log, _) = run_ids(&mut t, pat, 40, &[Some(q35)], &after_nic, &VIRTIO_CONSOLE);
+    assert_eq!(result, Ok(None));
+    assert!(log.iter().all(|&(_, v)| v.is_none()));
+    assert_eq!(
+        console_line("q-1", Ok(Some(&console))).unwrap().as_str(),
+        "FOS_PCI:console arch=x86_64 attempt=q-1 at=0000:00:04.0 id=1af4:1003 \
+         bar1=0x81013000+0x1000@none bar4=0xc000008000+0x4000@0xc000008000 command=0x0003 ok\n"
+    );
+    assert_eq!(
+        caps_line("q-1", Ok(Some(&console))).unwrap().as_str(),
+        "FOS_PCI:caps arch=x86_64 attempt=q-1 at=0000:00:04.0 caps=11,09,09,09,09,09 \
+         msix=7 table=bar1+0x0 pba=bar1+0x800 ok\n"
+    );
+    let printed = Printed {
+        bytes: 46,
+        digest: 0xFEED,
+    };
+    assert_eq!(
+        printed_line("q-1", Ok(Some((&console, printed))))
+            .unwrap()
+            .as_str(),
+        "FOS_PCI:printed arch=x86_64 attempt=q-1 at=0000:00:04.0 bytes=46 \
+         fnv1a64=000000000000feed ok\n"
+    );
+    assert_eq!(
+        printed_line("q-1", Err("console_refused"))
+            .unwrap()
+            .as_str(),
+        "FOS_PCI:printed arch=x86_64 attempt=q-1 reason=console_refused fail\n"
+    );
+    assert!(console_line("bad attempt", Ok(None)).is_err());
+    assert!(printed_line("bad attempt", Ok(None)).is_err());
     let mut t = copy_tables(&tables);
     let (result, log, _) = run_ids(&mut t, pat, 40, &[Some(q35)], &space, &VIRTIO_NET);
     assert_eq!(result, Ok(None));
@@ -1833,6 +2220,11 @@ fn fos_op9q_claim_maps_virtio_blk_bars_uncached_and_decodes_memory() {
         nic_line("q-1", Ok(Some(&nic))).unwrap().as_str(),
         "FOS_PCI:nic arch=x86_64 attempt=q-1 at=0000:00:03.0 id=1af4:1000 \
          bar1=0x81012000+0x1000@none bar4=0xc000004000+0x4000@0xc000004000 command=0x0003 ok\n"
+    );
+    assert_eq!(
+        caps_line("q-1", Ok(Some(&nic))).unwrap().as_str(),
+        "FOS_PCI:caps arch=x86_64 attempt=q-1 at=0000:00:03.0 caps=11,09,09,09,09,09 \
+         msix=6 table=bar1+0x0 pba=bar1+0x800 ok\n"
     );
     assert_eq!(
         nic_line("q-1", Err(ScanError::NotQuiesced))
@@ -1880,4 +2272,2524 @@ fn fos_op9q_claim_maps_virtio_blk_bars_uncached_and_decodes_memory() {
         );
     }
     assert!(claim_line("bad attempt", Ok(None)).is_err());
+    assert_eq!(
+        caps_line("q-1", Ok(Some(&c))).unwrap().as_str(),
+        "FOS_PCI:caps arch=x86_64 attempt=q-1 at=0000:00:02.0 caps=11,09,09,09,09,09 \
+         msix=5 table=bar1+0x0 pba=bar1+0x800 ok\n"
+    );
+    assert_eq!(
+        caps_line("q-1", Ok(None)).unwrap().as_str(),
+        "FOS_PCI:caps arch=x86_64 attempt=q-1 at=none ok\n"
+    );
+    assert!(caps_line("bad attempt", Ok(None)).is_err());
+
+    // A capability list that loops refuses the claim: memory decoding goes
+    // back off and every register is as it was.
+    let mut looping = space.clone();
+    looping.insert(blk | 0x40, 0x0110_8409);
+    let mut t = copy_tables(&tables);
+    let (result, _, after) = run(&mut t, pat, 40, &[Some(q35)], &looping);
+    let refused = ScanError::Claim(ClaimError::Capabilities(CapabilityError::Loop(0x84)));
+    assert_eq!(result, Err(refused));
+    assert_eq!(after, looping);
+    assert_eq!(
+        caps_line("q-1", Err(refused)).unwrap().as_str(),
+        "FOS_PCI:caps arch=x86_64 attempt=q-1 reason=caps_loop fail\n"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// FRM.10 x86_64 ACPI static tables (fos-op9q): MADT, FADT and HPET.
+
+fn acpi_sum(bytes: &[u8]) -> u8 {
+    bytes.iter().fold(0u8, |s, b| s.wrapping_add(*b))
+}
+
+/// Make a table's bytes sum to zero again through its header checksum.
+fn acpi_reseal(t: &mut [u8]) {
+    t[9] = 0;
+    t[9] = 0u8.wrapping_sub(acpi_sum(t));
+}
+
+/// A checksummed ACPI table: 36-byte header with `revision`, then `body`.
+fn acpi_table(signature: &[u8; 4], revision: u8, body: &[u8]) -> Vec<u8> {
+    let len = 36 + body.len();
+    let mut t = vec![0u8; len];
+    t[..4].copy_from_slice(signature);
+    t[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+    t[8] = revision;
+    t[36..].copy_from_slice(body);
+    acpi_reseal(&mut t);
+    t
+}
+
+/// An ACPI 2.0 RSDP whose two checksums hold over `bytes` patched at `at`.
+fn acpi_rsdp_patched(xsdt: u64, revision: u8, at: usize, bytes: &[u8]) -> Vec<u8> {
+    let mut r = vec![0u8; 36];
+    r[..8].copy_from_slice(b"RSD PTR ");
+    r[15] = revision;
+    r[20..24].copy_from_slice(&36u32.to_le_bytes());
+    r[24..32].copy_from_slice(&xsdt.to_le_bytes());
+    r[at..at + bytes.len()].copy_from_slice(bytes);
+    r[8] = r[8].wrapping_sub(acpi_sum(&r[..20]));
+    r[32] = r[32].wrapping_sub(acpi_sum(&r));
+    r
+}
+
+fn lapic(uid: u8, id: u8, flags: u32) -> Vec<u8> {
+    let mut e = vec![0, 8, uid, id];
+    e.extend(flags.to_le_bytes());
+    e
+}
+
+fn x2apic(id: u32, flags: u32, uid: u32) -> Vec<u8> {
+    let mut e = vec![9, 16, 0, 0];
+    e.extend(id.to_le_bytes());
+    e.extend(flags.to_le_bytes());
+    e.extend(uid.to_le_bytes());
+    e
+}
+
+fn ioapic(id: u8, address: u32, gsi_base: u32) -> Vec<u8> {
+    let mut e = vec![1, 12, id, 0];
+    e.extend(address.to_le_bytes());
+    e.extend(gsi_base.to_le_bytes());
+    e
+}
+
+fn iso(bus: u8, irq: u8, gsi: u32, flags: u16) -> Vec<u8> {
+    let mut e = vec![2, 10, bus, irq];
+    e.extend(gsi.to_le_bytes());
+    e.extend(flags.to_le_bytes());
+    e
+}
+
+fn nmi_source(flags: u16, gsi: u32) -> Vec<u8> {
+    let mut e = vec![3, 8];
+    e.extend(flags.to_le_bytes());
+    e.extend(gsi.to_le_bytes());
+    e
+}
+
+fn lapic_nmi(uid: u8, flags: u16, lint: u8) -> Vec<u8> {
+    let mut e = vec![4, 6, uid];
+    e.extend(flags.to_le_bytes());
+    e.push(lint);
+    e
+}
+
+fn x2apic_nmi(flags: u16, uid: u32, lint: u8) -> Vec<u8> {
+    let mut e = vec![10, 12];
+    e.extend(flags.to_le_bytes());
+    e.extend(uid.to_le_bytes());
+    e.extend([lint, 0, 0, 0]);
+    e
+}
+
+fn lapic_override(address: u64) -> Vec<u8> {
+    let mut e = vec![5, 12, 0, 0];
+    e.extend(address.to_le_bytes());
+    e
+}
+
+/// `entry` cut or padded to `len` bytes, its length byte saying so.
+fn resized(mut entry: Vec<u8>, len: u8) -> Vec<u8> {
+    entry.resize(usize::from(len), 0);
+    entry[1] = len;
+    entry
+}
+
+fn madt_table(revision: u8, lapic_at: u32, entries: &[Vec<u8>]) -> Vec<u8> {
+    let mut body = lapic_at.to_le_bytes().to_vec();
+    body.extend(1u32.to_le_bytes());
+    for e in entries {
+        body.extend(e);
+    }
+    acpi_table(b"APIC", revision, &body)
+}
+
+/// The table offset of entry `i`.
+fn entry_at(entries: &[Vec<u8>], i: usize) -> usize {
+    44 + entries[..i].iter().map(Vec::len).sum::<usize>()
+}
+
+/// q35 as QEMU describes it: two processors and a third absent, one I/O
+/// APIC, IRQ 0 on GSI 2 and the PCI interrupts 5, 9, 10 and 11 level and
+/// active high, NMI on LINT1 of every processor, and an entry type Frame
+/// does not use.
+fn q35_madt_entries() -> Vec<Vec<u8>> {
+    vec![
+        lapic(0, 0, 1),
+        lapic(1, 1, 1),
+        lapic(2, 2, 0),
+        ioapic(0, 0xFEC0_0000, 0),
+        iso(0, 0, 2, 0),
+        iso(0, 5, 5, 0xD),
+        iso(0, 9, 9, 0xD),
+        iso(0, 10, 10, 0xD),
+        iso(0, 11, 11, 0xD),
+        lapic_nmi(0xFF, 0, 1),
+        vec![0x7F, 4, 0xAA, 0xBB],
+    ]
+}
+
+/// q35's FADT shape: SCI 9, the PM timer at port 0x608 in both fields, a
+/// keyboard controller, a 24-bit timer and the reset register at port 0xCF9
+/// taking 0x0F. Fields past `len` are left out.
+fn fadt_bytes(revision: u8, len: usize) -> Vec<u8> {
+    let mut t = vec![0u8; len];
+    let mut put = |at: usize, v: &[u8]| {
+        if at + v.len() <= len {
+            t[at..at + v.len()].copy_from_slice(v);
+        }
+    };
+    put(46, &9u16.to_le_bytes());
+    put(76, &0x608u32.to_le_bytes());
+    put(91, &[4]);
+    put(109, &2u16.to_le_bytes());
+    put(112, &(1u32 << 10).to_le_bytes());
+    put(116, &[1, 8, 0, 1]);
+    put(120, &0xCF9u64.to_le_bytes());
+    put(128, &[0x0F]);
+    put(208, &[1, 32, 0, 3]);
+    put(212, &0x608u64.to_le_bytes());
+    acpi_table(b"FACP", revision, &t[36..])
+}
+
+/// `fadt_bytes(revision, len)` with `bytes` written at `at`.
+fn fadt_patched(revision: u8, len: usize, at: usize, bytes: &[u8]) -> Vec<u8> {
+    let mut t = fadt_bytes(revision, len);
+    t[at..at + bytes.len()].copy_from_slice(bytes);
+    acpi_reseal(&mut t);
+    t
+}
+
+/// An HPET description: `id` is the event timer block ID.
+fn hpet_bytes(id: u32, space: u8, address: u64, protection: u8) -> Vec<u8> {
+    let mut b = id.to_le_bytes().to_vec();
+    b.extend([space, 64, 0, 0]);
+    b.extend(address.to_le_bytes());
+    b.push(0);
+    b.extend(128u16.to_le_bytes());
+    b.push(protection);
+    acpi_table(b"HPET", 1, &b)
+}
+
+/// q35's HPET: Intel, revision 1, three comparators (the field holds the
+/// last one's number), a 64-bit counter, legacy routes.
+const HPET_ID: u32 = 1 | (2 << 8) | (1 << 13) | (1 << 15) | (0x8086 << 16);
+const ACPI_RSDP_AT: u64 = 0x000F_0000;
+const ACPI_XSDT_AT: u64 = 0x7FE0_0000;
+const FADT_AT: u64 = 0x7FE1_0000;
+const MADT_AT: u64 = 0x7FE2_0000;
+const HPET_AT: u64 = 0x7FE3_0000;
+
+/// Firmware tables at their addresses. A read is answered only inside one
+/// table, and every read is logged.
+struct AcpiMemory {
+    tables: Vec<(u64, Vec<u8>)>,
+    reads: std::cell::RefCell<Vec<(u64, usize)>>,
+}
+
+impl AcpiMemory {
+    /// The RSDP, an XSDT naming `named` in order, and those tables.
+    fn new(named: Vec<(u64, Vec<u8>)>) -> Self {
+        let mut body = Vec::new();
+        for (at, _) in &named {
+            body.extend(at.to_le_bytes());
+        }
+        let mut tables = vec![
+            (ACPI_RSDP_AT, acpi_rsdp_patched(ACPI_XSDT_AT, 2, 15, &[2])),
+            (ACPI_XSDT_AT, acpi_table(b"XSDT", 1, &body)),
+        ];
+        tables.extend(named);
+        Self {
+            tables,
+            reads: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+
+    fn read(&self, at: u64, len: usize) -> Option<&[u8]> {
+        self.reads.borrow_mut().push((at, len));
+        self.tables.iter().find_map(|(base, bytes)| {
+            let off = usize::try_from(at.checked_sub(*base)?).ok()?;
+            bytes.get(off..off.checked_add(len)?)
+        })
+    }
+
+    fn discover(&self) -> Result<acpi::Platform, acpi::AcpiError> {
+        acpi::discover(ACPI_RSDP_AT, |at, len| self.read(at, len))
+    }
+}
+
+/// q35's tables in its XSDT order, with an MCFG and a WAET Frame passes over.
+fn q35_acpi(madt: Vec<u8>, fadt: Vec<u8>, hpet: Vec<u8>) -> AcpiMemory {
+    AcpiMemory::new(vec![
+        (FADT_AT, fadt),
+        (MADT_AT, madt),
+        (HPET_AT, hpet),
+        (0x7FE4_0000, acpi_table(b"MCFG", 1, &[0; 28])),
+        (0x7FE5_0000, acpi_table(b"WAET", 1, &[0; 4])),
+    ])
+}
+
+fn q35_platform() -> AcpiMemory {
+    q35_acpi(
+        madt_table(1, 0xFEE0_0000, &q35_madt_entries()),
+        fadt_bytes(3, 244),
+        hpet_bytes(HPET_ID, 0, 0xFED0_0000, 0),
+    )
+}
+
+#[test]
+fn fos_op9q_x86_acpi_lists_processors_interrupt_controllers_and_timers() {
+    let mem = q35_platform();
+    let platform = mem.discover().unwrap();
+    let madt = platform.madt.unwrap().unwrap();
+    assert_eq!((madt.lapic, madt.pcat_compat), (0xFEE0_0000, true));
+    let cpu = |apic_id, uid, enabled| acpi::Cpu {
+        apic_id,
+        uid,
+        enabled,
+    };
+    // The absent processor is left out.
+    assert_eq!(madt.cpus(), [cpu(0, 0, true), cpu(1, 1, true)]);
+    assert_eq!(madt.enabled_cpus(), 2);
+    assert_eq!(
+        madt.io_apics(),
+        [acpi::IoApic {
+            id: 0,
+            address: 0xFEC0_0000,
+            gsi_base: 0
+        }]
+    );
+    let irqs: Vec<(u8, u32, u16)> = madt
+        .overrides()
+        .iter()
+        .map(|o| (o.irq, o.gsi, o.flags))
+        .collect();
+    assert_eq!(
+        irqs,
+        [
+            (0, 2, 0),
+            (5, 5, 0xD),
+            (9, 9, 0xD),
+            (10, 10, 0xD),
+            (11, 11, 0xD)
+        ]
+    );
+    assert_eq!(
+        madt.local_nmis(),
+        [acpi::LocalNmi {
+            uid: None,
+            flags: 0,
+            lint: 1
+        }]
+    );
+    // IRQ 0 is the PIT on GSI 2; an IRQ with no override keeps its number.
+    assert_eq!(madt.isa_gsi(0), Some((2, 0)));
+    assert_eq!(madt.isa_gsi(1), Some((1, 0)));
+    assert_eq!(madt.isa_gsi(9), Some((9, 0xD)));
+    assert_eq!(madt.isa_gsi(16), None);
+
+    let fadt = platform.fadt.unwrap().unwrap();
+    assert_eq!((fadt.revision, fadt.sci, fadt.boot_arch), (3, 9, 2));
+    assert_eq!(
+        fadt.pm_timer,
+        Some(acpi::PmTimer {
+            space: 1,
+            address: 0x608,
+            bits: 24
+        })
+    );
+    assert_eq!(
+        fadt.reset,
+        Some(acpi::Reset {
+            space: 1,
+            address: 0xCF9,
+            value: 0x0F
+        })
+    );
+    assert!(fadt.has_8042() && !fadt.vga_absent() && !fadt.cmos_rtc_absent());
+    assert!(!fadt.msi_unsupported() && !fadt.hardware_reduced());
+
+    assert_eq!(
+        platform.hpet,
+        Some(Ok(acpi::Hpet {
+            address: 0xFED0_0000,
+            vendor: 0x8086,
+            revision: 1,
+            comparators: 3,
+            counter_64: true,
+            legacy_replacement: true,
+            number: 0,
+            min_tick: 128,
+            page_protection: 0,
+        }))
+    );
+    // The root, then each named table's header; only the three Frame parses
+    // are read whole, and nothing else is read.
+    let madt_len = mem.tables[3].1.len();
+    let want = [
+        (ACPI_RSDP_AT, 36),
+        (ACPI_XSDT_AT, 36),
+        (ACPI_XSDT_AT, 76),
+        (FADT_AT, 36),
+        (FADT_AT, 244),
+        (MADT_AT, 36),
+        (MADT_AT, madt_len),
+        (HPET_AT, 36),
+        (HPET_AT, 56),
+        (0x7FE4_0000, 36),
+        (0x7FE5_0000, 36),
+    ];
+    assert_eq!(*mem.reads.borrow(), want);
+
+    // Without PCAT_COMPAT there are no 8259s to mask.
+    let mut no_pic = madt_table(1, 0xFEE0_0000, &q35_madt_entries());
+    no_pic[40] = 0;
+    acpi_reseal(&mut no_pic);
+    assert!(!acpi::parse_madt(&no_pic).unwrap().pcat_compat);
+
+    // A platform with no HPET and no FADT keeps its MADT, and says so.
+    let only = AcpiMemory::new(vec![(
+        MADT_AT,
+        madt_table(1, 0xFEE0_0000, &q35_madt_entries()),
+    )]);
+    let platform = only.discover().unwrap();
+    assert!(platform.madt.unwrap().is_ok());
+    assert_eq!((platform.fadt, platform.hpet), (None, None));
+}
+
+#[test]
+fn fos_op9q_x86_acpi_keeps_sparse_x2apic_numbering_up_to_its_bound() {
+    // The reference class crosses APIC ID 254 (§11.2): 254 and 255 come as
+    // x2APIC entries, one sparse high ID is online-capable only.
+    let entries = vec![
+        lapic(0, 0, 1),
+        x2apic(254, 1, 1),
+        x2apic(255, 1, 2),
+        x2apic(0x0001_0000, 2, 3),
+        x2apic_nmi(0, 2, 0),
+        x2apic_nmi(0, u32::MAX, 1),
+    ];
+    let madt = acpi::parse_madt(&madt_table(5, 0xFEE0_0000, &entries)).unwrap();
+    let ids: Vec<(u32, u32, bool)> = madt
+        .cpus()
+        .iter()
+        .map(|c| (c.apic_id, c.uid, c.enabled))
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            (0, 0, true),
+            (254, 1, true),
+            (255, 2, true),
+            (0x0001_0000, 3, false)
+        ]
+    );
+    assert_eq!(madt.enabled_cpus(), 3);
+    let nmis: Vec<(Option<u32>, u8)> = madt.local_nmis().iter().map(|n| (n.uid, n.lint)).collect();
+    assert_eq!(nmis, [(Some(2), 0), (None, 1)]);
+    // Before MADT revision 5 the online-capable bit is reserved: that
+    // processor is not usable.
+    let madt = acpi::parse_madt(&madt_table(4, 0xFEE0_0000, &entries)).unwrap();
+    assert_eq!(madt.cpus().len(), 3);
+
+    // Exactly 512 usable processors fit; one more is refused at its entry.
+    // Unusable entries do not count, whatever their IDs.
+    let mut many: Vec<Vec<u8>> = (0..512u32).map(|i| x2apic(i * 4, 1, i)).collect();
+    many.insert(7, lapic(0xFE, 0xFF, 0));
+    many.insert(9, x2apic(0, 0, 0));
+    let full = acpi::parse_madt(&madt_table(5, 0xFEE0_0000, &many)).unwrap();
+    assert_eq!(full.cpus().len(), 512);
+    many.push(x2apic(0x10_0000, 1, 0x10_0000));
+    assert_eq!(
+        acpi::parse_madt(&madt_table(5, 0xFEE0_0000, &many)),
+        Err(acpi::TableError::Full(entry_at(&many, many.len() - 1)))
+    );
+}
+
+#[test]
+fn fos_op9q_x86_acpi_refuses_a_damaged_madt_and_keeps_the_others() {
+    use acpi::TableError::{self, Duplicate, Entry, Full, Length, NoProcessor, Value};
+    let good = q35_platform().discover().unwrap();
+    let base = q35_madt_entries();
+    // `base` with entry `i` replaced, or appended when `i` is its length.
+    let with = |i: usize, e: Vec<u8>| {
+        let mut v = base.clone();
+        if i < v.len() {
+            v[i] = e;
+        } else {
+            v.push(e);
+        }
+        v
+    };
+    // Each damaged MADT, the refusal and the entry and field it names.
+    type Refusal = fn(usize) -> TableError;
+    let cases: Vec<(Vec<Vec<u8>>, Refusal, usize, usize)> = vec![
+        // Entries cut short, overrunning the table, or of the wrong length.
+        (with(11, vec![0x7F]), Entry, 11, 0),
+        (with(11, vec![0x7F, 1]), Entry, 11, 0),
+        (with(11, vec![0x7F, 9, 0]), Entry, 11, 0),
+        (with(1, resized(lapic(1, 1, 1), 7)), Entry, 1, 0),
+        (with(1, resized(lapic(1, 1, 1), 9)), Entry, 1, 0),
+        (with(3, resized(ioapic(1, 0xFEC0_0000, 0), 11)), Entry, 3, 0),
+        (with(11, resized(x2apic(9, 1, 9), 15)), Entry, 11, 0),
+        (with(9, resized(lapic_nmi(0xFF, 0, 1), 7)), Entry, 9, 0),
+        // A usable processor at the broadcast ID; the same ID or UID twice,
+        // across both entry types.
+        (with(1, lapic(1, 0xFF, 1)), Value, 1, 3),
+        (with(11, x2apic(u32::MAX, 1, 7)), Value, 11, 4),
+        (with(1, lapic(1, 0, 1)), Duplicate, 1, 3),
+        (with(11, x2apic(1, 1, 7)), Duplicate, 11, 4),
+        (with(1, lapic(0, 1, 1)), Duplicate, 1, 2),
+        (with(11, x2apic(7, 1, 1)), Duplicate, 11, 12),
+        // I/O APICs: no address, a misaligned one, a repeated ID or GSI base.
+        (with(3, ioapic(0, 0, 0)), Value, 3, 4),
+        (with(3, ioapic(0, 0xFEC0_0008, 0)), Value, 3, 4),
+        (with(11, ioapic(0, 0xFEC0_1000, 24)), Duplicate, 11, 2),
+        (with(11, ioapic(1, 0xFEC0_1000, 0)), Duplicate, 11, 8),
+        // Overrides: not ISA, past IRQ 15, reserved polarity or trigger, an
+        // IRQ given twice.
+        (with(4, iso(1, 0, 2, 0)), Value, 4, 2),
+        (with(4, iso(0, 16, 2, 0)), Value, 4, 3),
+        (with(4, iso(0, 0, 2, 0b10)), Value, 4, 8),
+        (with(4, iso(0, 0, 2, 0b1000)), Value, 4, 8),
+        (with(11, iso(0, 9, 20, 0xF)), Duplicate, 11, 3),
+        // NMI sources and local NMIs: reserved flags, a LINT input past 1.
+        (with(11, nmi_source(0b10, 0)), Value, 11, 2),
+        (with(9, lapic_nmi(0xFF, 0b1000, 1)), Value, 9, 3),
+        (with(9, lapic_nmi(0xFF, 0, 2)), Value, 9, 5),
+        (with(11, x2apic_nmi(0b10, 0, 1)), Value, 11, 2),
+        (with(11, x2apic_nmi(0, 0, 2)), Value, 11, 8),
+        // The local APIC address: overridden twice, or to no or an unaligned
+        // address.
+        (
+            [
+                base.clone(),
+                vec![lapic_override(0xFEE0_0000), lapic_override(0xFEE0_0000)],
+            ]
+            .concat(),
+            Duplicate,
+            12,
+            4,
+        ),
+        (with(11, lapic_override(0)), Value, 11, 4),
+        (with(11, lapic_override(0xFEE0_0800)), Value, 11, 4),
+        // More local NMIs than the table bound.
+        (
+            [vec![lapic(0, 0, 1)], vec![lapic_nmi(0xFF, 0, 1); 17]].concat(),
+            Full,
+            17,
+            0,
+        ),
+    ];
+    for (entries, refusal, i, field) in &cases {
+        let mem = q35_acpi(
+            madt_table(1, 0xFEE0_0000, entries),
+            fadt_bytes(3, 244),
+            hpet_bytes(HPET_ID, 0, 0xFED0_0000, 0),
+        );
+        let got = mem.discover().unwrap();
+        let want = refusal(entry_at(entries, *i) + field);
+        assert_eq!(got.madt, Some(Err(want)), "{want:?} {entries:02x?}");
+        assert_eq!((got.fadt, got.hpet), (good.fadt, good.hpet));
+    }
+    // No processor enabled, only absent ones.
+    let none = madt_table(1, 0xFEE0_0000, &[lapic(0, 0, 0), lapic(1, 1, 2)]);
+    assert_eq!(acpi::parse_madt(&none), Err(NoProcessor));
+    // The MADT's own address field, when nothing overrides it.
+    for at in [0, 0xFEE0_0010] {
+        assert_eq!(acpi::parse_madt(&madt_table(1, at, &base)), Err(Value(36)));
+    }
+    // An override replaces it, and is what Frame keeps.
+    let moved = [base.clone(), vec![lapic_override(0x1_0000_0000)]].concat();
+    let moved = acpi::parse_madt(&madt_table(1, 0xFEE0_0000, &moved)).unwrap();
+    assert_eq!(moved.lapic, 0x1_0000_0000);
+    assert_eq!(
+        acpi::parse_madt(&acpi_table(b"APIC", 1, &[0; 7])),
+        Err(Length)
+    );
+
+    // The table as read: a bad checksum, a length below the header or past
+    // 1 MiB, a body the reader cannot supply.
+    let fadt = fadt_bytes(3, 244);
+    let hpet = hpet_bytes(HPET_ID, 0, 0xFED0_0000, 0);
+    let mut bad_sum = madt_table(1, 0xFEE0_0000, &base);
+    bad_sum[50] ^= 1;
+    let mut short_len = madt_table(1, 0xFEE0_0000, &base);
+    short_len[4..8].copy_from_slice(&35u32.to_le_bytes());
+    let mut long_len = madt_table(1, 0xFEE0_0000, &base);
+    long_len[4..8].copy_from_slice(&((1u32 << 20) + 1).to_le_bytes());
+    let mut cut = madt_table(1, 0xFEE0_0000, &base);
+    cut.truncate(60);
+    for (madt, want) in [
+        (bad_sum, TableError::Checksum),
+        (short_len, Length),
+        (long_len, Length),
+        (cut, TableError::Unreadable(MADT_AT)),
+    ] {
+        let got = q35_acpi(madt, fadt.clone(), hpet.clone())
+            .discover()
+            .unwrap();
+        assert_eq!(got.madt, Some(Err(want)), "{want:?}");
+        assert_eq!((got.fadt, got.hpet), (good.fadt, good.hpet));
+    }
+}
+
+#[test]
+fn fos_op9q_x86_acpi_refuses_a_damaged_fadt_or_hpet_and_keeps_the_others() {
+    use acpi::TableError::{Length, Repeated, Value};
+    let good = q35_platform().discover().unwrap();
+    let madt = madt_table(1, 0xFEE0_0000, &q35_madt_entries());
+    let hpet = hpet_bytes(HPET_ID, 0, 0xFED0_0000, 0);
+    // Too short for its revision; a PM timer outside I/O and memory space,
+    // past the port range or unaligned in memory, of the wrong length; a
+    // reset register of the wrong space or width, at no address, past the
+    // port range, or not in the table.
+    for (fadt, want) in [
+        (fadt_bytes(1, 115), Length),
+        (fadt_bytes(3, 243), Length),
+        (fadt_patched(3, 244, 208, &[2]), Value(208)),
+        (
+            fadt_patched(3, 244, 212, &0xFFFDu64.to_le_bytes()),
+            Value(208),
+        ),
+        (
+            fadt_patched(3, 244, 208, &[0, 32, 0, 3, 0x0A, 0x06]),
+            Value(208),
+        ),
+        (fadt_patched(1, 129, 91, &[2]), Value(91)),
+        (
+            fadt_patched(1, 129, 76, &0xFFFDu32.to_le_bytes()),
+            Value(76),
+        ),
+        (fadt_patched(3, 244, 116, &[3]), Value(116)),
+        (fadt_patched(3, 244, 117, &[16]), Value(116)),
+        (fadt_patched(3, 244, 118, &[1]), Value(116)),
+        (fadt_patched(3, 244, 120, &[0; 8]), Value(116)),
+        (
+            fadt_patched(3, 244, 120, &0x1_0000u64.to_le_bytes()),
+            Value(116),
+        ),
+        (
+            fadt_patched(1, 128, 112, &(1u32 << 10).to_le_bytes()),
+            Length,
+        ),
+    ] {
+        let got = q35_acpi(madt.clone(), fadt, hpet.clone())
+            .discover()
+            .unwrap();
+        assert_eq!(got.fadt, Some(Err(want)), "{want:?}");
+        assert_eq!((got.madt, got.hpet), (good.madt, good.hpet));
+    }
+    // The 64-bit timer field in memory space is kept as given, and wins over
+    // the legacy port; a port at the top of the range still fits.
+    let in_memory = fadt_patched(3, 244, 208, &[0, 32, 0, 3, 0, 0x10, 0xC0, 0xFE]);
+    assert_eq!(
+        acpi::parse_fadt(&in_memory).unwrap().pm_timer,
+        Some(acpi::PmTimer {
+            space: 0,
+            address: 0xFEC0_1000,
+            bits: 24
+        })
+    );
+    let top = fadt_patched(3, 244, 212, &0xFFFCu64.to_le_bytes());
+    assert_eq!(
+        acpi::parse_fadt(&top).unwrap().pm_timer.unwrap().address,
+        0xFFFC
+    );
+    // An ACPI 1.0 FADT: the legacy timer port, 24 bits without TMR_VAL_EXT,
+    // no IA-PC flags even where the bytes are set.
+    let old = acpi::parse_fadt(&fadt_patched(1, 116, 112, &0u32.to_le_bytes())).unwrap();
+    assert_eq!(
+        (old.boot_arch, old.pm_timer, old.reset),
+        (
+            0,
+            Some(acpi::PmTimer {
+                space: 1,
+                address: 0x608,
+                bits: 24
+            }),
+            None
+        )
+    );
+    // Before revision 3 the 64-bit fields are not read, whatever they hold.
+    let rev2 = acpi::parse_fadt(&fadt_patched(2, 244, 212, &0x700u64.to_le_bytes())).unwrap();
+    assert_eq!(rev2.pm_timer.map(|p| p.address), Some(0x608));
+    // No VGA and no CMOS clock.
+    let bare = (1u16 << 2) | (1 << 5);
+    let bare = acpi::parse_fadt(&fadt_patched(3, 244, 109, &bare.to_le_bytes())).unwrap();
+    assert!(bare.vga_absent() && bare.cmos_rtc_absent());
+    assert!(!bare.has_8042() && !bare.msi_unsupported());
+    // Hardware-reduced: no timer and no reset register given, none reported.
+    let mut reduced = fadt_bytes(3, 244);
+    reduced[76..80].fill(0);
+    reduced[212..220].fill(0);
+    reduced[112..116].copy_from_slice(&(1u32 << 20).to_le_bytes());
+    acpi_reseal(&mut reduced);
+    let reduced = acpi::parse_fadt(&reduced).unwrap();
+    assert!(reduced.hardware_reduced());
+    assert_eq!((reduced.pm_timer, reduced.reset), (None, None));
+    let no_msi = acpi::parse_fadt(&fadt_patched(3, 244, 109, &(1u16 << 3).to_le_bytes())).unwrap();
+    assert!(no_msi.msi_unsupported() && !no_msi.has_8042());
+
+    // HPET: no revision, no or the all-ones vendor, not memory, no or an
+    // unaligned address, a reserved page protection, too short.
+    let fadt = fadt_bytes(3, 244);
+    for (hpet, want) in [
+        (hpet_bytes(HPET_ID & !0xFF, 0, 0xFED0_0000, 0), Value(36)),
+        (hpet_bytes(HPET_ID & 0xFFFF, 0, 0xFED0_0000, 0), Value(38)),
+        (
+            hpet_bytes(HPET_ID | 0xFFFF_0000, 0, 0xFED0_0000, 0),
+            Value(38),
+        ),
+        (hpet_bytes(HPET_ID, 1, 0xFED0_0000, 0), Value(40)),
+        (hpet_bytes(HPET_ID, 0, 0, 0), Value(44)),
+        (hpet_bytes(HPET_ID, 0, 0xFED0_0200, 0), Value(44)),
+        (hpet_bytes(HPET_ID, 0, 0xFED0_0000, 3), Value(55)),
+        (acpi_table(b"HPET", 1, &[1; 19]), Length),
+    ] {
+        let got = q35_acpi(madt.clone(), fadt.clone(), hpet)
+            .discover()
+            .unwrap();
+        assert_eq!(got.hpet, Some(Err(want)), "{want:?}");
+        assert_eq!((got.madt, got.fadt), (good.madt, good.fadt));
+    }
+    // One comparator, a 32-bit counter, no legacy routes.
+    let plain = acpi::parse_hpet(&hpet_bytes(1 | (0x1022 << 16), 0, 0xFED0_0000, 0)).unwrap();
+    assert_eq!(
+        (
+            plain.vendor,
+            plain.comparators,
+            plain.counter_64,
+            plain.legacy_replacement
+        ),
+        (0x1022, 1, false, false)
+    );
+    // OEM attributes in the protection byte's high nibble are not refused.
+    let oem = acpi::parse_hpet(&hpet_bytes(HPET_ID, 0, 0xFED0_0000, 0x21)).unwrap();
+    assert_eq!(oem.page_protection, 1);
+
+    // A second or third table of a kind makes that facility ambiguous, even
+    // when every copy is good; the second copy is never read whole.
+    for copies in [2, 3] {
+        let mut named = vec![(FADT_AT, fadt.clone())];
+        for i in 0..copies {
+            named.push((MADT_AT + i * 0x1000, madt.clone()));
+        }
+        let mem = AcpiMemory::new(named);
+        let got = mem.discover().unwrap();
+        assert_eq!(got.madt, Some(Err(Repeated)));
+        assert_eq!((got.fadt, got.hpet), (good.fadt, None));
+        let second = mem
+            .reads
+            .borrow()
+            .iter()
+            .filter(|r| r.0 == MADT_AT + 0x1000)
+            .count();
+        assert_eq!(second, 1);
+    }
+}
+
+#[test]
+fn fos_op9q_x86_acpi_root_refusals_read_nothing_past_them() {
+    use acpi::AcpiError::{Checksum, Length, Revision, Signature, Unreadable};
+    // The q35 tables with the RSDP rebuilt around `bytes` at `at`, its
+    // checksums holding.
+    let rsdp = |at: usize, bytes: &[u8]| {
+        let mut mem = q35_platform();
+        mem.tables[0].1 = acpi_rsdp_patched(ACPI_XSDT_AT, 2, at, bytes);
+        mem
+    };
+    // The same with the XSDT patched and resealed.
+    let xsdt = |at: usize, bytes: &[u8]| {
+        let mut mem = q35_platform();
+        let t = &mut mem.tables[1].1;
+        t[at..at + bytes.len()].copy_from_slice(bytes);
+        acpi_reseal(t);
+        mem
+    };
+    // The first 20 bytes no longer sum to zero, though all 36 still do.
+    let mut rsdp_sum = q35_platform();
+    let r = &mut rsdp_sum.tables[0].1;
+    r[8] = r[8].wrapping_add(1);
+    r[32] = r[32].wrapping_sub(1);
+    let mut rsdp_ext_sum = q35_platform();
+    rsdp_ext_sum.tables[0].1[32] ^= 1;
+    let mut xsdt_sum = q35_platform();
+    xsdt_sum.tables[1].1[40] ^= 1;
+    for (mem, want, reads) in [
+        (rsdp(0, b"RSD PTX "), Signature, 1),
+        (rsdp(15, &[1]), Revision(1), 1),
+        (rsdp(20, &20u32.to_le_bytes()), Length, 1),
+        (rsdp_sum, Checksum, 1),
+        (rsdp_ext_sum, Checksum, 1),
+        (
+            rsdp(24, &0x6000_0000u64.to_le_bytes()),
+            Unreadable(0x6000_0000),
+            2,
+        ),
+        (
+            rsdp(24, &(u64::MAX - 8).to_le_bytes()),
+            Unreadable(u64::MAX - 8),
+            1,
+        ),
+        (xsdt(0, b"RSDT"), Signature, 3),
+        (xsdt(4, &35u32.to_le_bytes()), Length, 2),
+        (xsdt(4, &((1u32 << 20) + 1).to_le_bytes()), Length, 2),
+        (xsdt(4, &84u32.to_le_bytes()), Unreadable(ACPI_XSDT_AT), 3),
+        (xsdt_sum, Checksum, 3),
+        (xsdt(36, &0u64.to_le_bytes()), Unreadable(0), 3),
+        (
+            xsdt(44, &0x7000_0000u64.to_le_bytes()),
+            Unreadable(0x7000_0000),
+            6,
+        ),
+        (
+            xsdt(36, &(u64::MAX - 20).to_le_bytes()),
+            Unreadable(u64::MAX - 20),
+            3,
+        ),
+    ] {
+        assert_eq!(mem.discover(), Err(want), "{want:?}");
+        // The walk stopped where it refused; the wrapping addresses were
+        // never asked for.
+        let asked = mem.reads.borrow();
+        assert_eq!(asked.len(), reads, "{want:?} {asked:x?}");
+        assert!(
+            asked
+                .iter()
+                .all(|&(at, len)| at.checked_add(len as u64).is_some())
+        );
+    }
+    // A null entry is refused even where address 0 reads as memory.
+    let mut null = xsdt(36, &0u64.to_le_bytes());
+    null.tables.push((0, vec![0; 64]));
+    assert_eq!(null.discover(), Err(Unreadable(0)));
+    assert_eq!(null.reads.borrow().len(), 3);
+    // A reader that answers short is refused like one that cannot answer:
+    // at the root, the walk; at a table, that table.
+    let mem = q35_platform();
+    let short = |at, len| mem.read(at, len).map(|b: &[u8]| &b[..len - 1]);
+    assert_eq!(
+        acpi::discover(ACPI_RSDP_AT, short),
+        Err(Unreadable(ACPI_RSDP_AT))
+    );
+    let platform = acpi::discover(ACPI_RSDP_AT, |at, len| {
+        let short = at == MADT_AT && len > 36;
+        mem.read(at, len)
+            .map(|b| if short { &b[..len - 1] } else { b })
+    })
+    .unwrap();
+    assert_eq!(
+        platform.madt,
+        Some(Err(acpi::TableError::Unreadable(MADT_AT)))
+    );
+    assert!(platform.fadt.unwrap().is_ok() && platform.hpet.unwrap().is_ok());
+    // An XSDT that names no table, or ends inside an entry, is refused.
+    for body in [vec![], vec![0u8; 12]] {
+        let mut mem = q35_platform();
+        mem.tables[1].1 = acpi_table(b"XSDT", 1, &body);
+        assert_eq!(mem.discover(), Err(Length));
+    }
+    // 256 entries are walked; 257 are refused before any is read.
+    let many = |n: u64| {
+        let mut mem = q35_platform();
+        let body: Vec<u8> = (0..n).flat_map(|_| 0x7FE5_0000u64.to_le_bytes()).collect();
+        mem.tables[1].1 = acpi_table(b"XSDT", 1, &body);
+        mem
+    };
+    let walked = many(256);
+    assert_eq!(
+        walked.discover(),
+        Ok(acpi::Platform {
+            madt: None,
+            fadt: None,
+            hpet: None
+        })
+    );
+    assert_eq!(walked.reads.borrow().len(), 3 + 256);
+    let refused = many(257);
+    assert_eq!(refused.discover(), Err(Length));
+    assert_eq!(refused.reads.borrow().len(), 3);
+}
+
+#[test]
+fn fos_op9q_x86_acpi_lines_name_each_table_its_facts_or_its_refusal() {
+    let text = |found: Option<Result<&acpi::Platform, acpi::AcpiError>>| {
+        let lines = acpi::platform_lines("q-1", found).unwrap();
+        lines.map(|l| l.as_str().to_owned())
+    };
+    let head = |name: &str| format!("FOS_ACPI:{name} arch=x86_64 attempt=q-1 ");
+    let q35 = q35_platform().discover().unwrap();
+    assert_eq!(
+        text(Some(Ok(&q35))),
+        [
+            head("madt")
+                + "cpus=2 enabled=2 apic_max=1 lapic=0xfee00000 ioapics=1 ioapic=0xfec00000 \
+                   overrides=5 irq0=2 nmis=1 pcat=1 ok\n",
+            head("fadt")
+                + "sci=9 msi=1 hw_reduced=0 i8042=1 pmtmr=io:0x608/24 reset=io:0xcf9/0xf ok\n",
+            head("hpet") + "at=0xfed00000 vendor=0x8086 comparators=3 counter=64 legacy=1 ok\n",
+        ]
+    );
+    // Absent tables, and a refusal with and without an offset.
+    let mut entries = q35_madt_entries();
+    entries[1] = lapic(1, 0, 1);
+    let mut bad_sum = hpet_bytes(HPET_ID, 0, 0xFED0_0000, 0);
+    bad_sum[40] ^= 1;
+    let mem = AcpiMemory::new(vec![
+        (MADT_AT, madt_table(1, 0xFEE0_0000, &entries)),
+        (HPET_AT, bad_sum),
+    ]);
+    let damaged = mem.discover().unwrap();
+    let offset = entry_at(&entries, 1) + 3;
+    assert_eq!(
+        text(Some(Ok(&damaged))),
+        [
+            head("madt") + &format!("reason=duplicate offset={offset:#x} fail\n"),
+            head("fadt") + "at=none ok\n",
+            head("hpet") + "reason=checksum fail\n",
+        ]
+    );
+    // What else a table can say: x2APIC IDs past 254 and no I/O APIC; a
+    // hardware-reduced FADT forbidding MSI, its timer in memory and no reset
+    // register; an HPET with a 32-bit counter and no legacy routes.
+    let madt = madt_table(5, 0xFEE0_0000, &[x2apic(0x1_0000, 1, 0), x2apic(7, 2, 1)]);
+    let mut fadt = fadt_bytes(3, 244);
+    fadt[109..111].copy_from_slice(&(1u16 << 3).to_le_bytes());
+    fadt[112..116].copy_from_slice(&((1u32 << 20) | (1 << 8)).to_le_bytes());
+    fadt[208] = 0;
+    fadt[212..220].copy_from_slice(&0xFEC0_1000u64.to_le_bytes());
+    acpi_reseal(&mut fadt);
+    let hpet = hpet_bytes(1 | (0x1022 << 16), 0, 0xFED0_0400, 0);
+    let other = q35_acpi(madt, fadt, hpet).discover().unwrap();
+    assert_eq!(
+        text(Some(Ok(&other))),
+        [
+            head("madt")
+                + "cpus=2 enabled=1 apic_max=65536 lapic=0xfee00000 ioapics=0 ioapic=none \
+                   overrides=0 irq0=0 nmis=0 pcat=1 ok\n",
+            head("fadt")
+                + "sci=9 msi=0 hw_reduced=1 i8042=0 pmtmr=mem:0xfec01000/32 reset=none ok\n",
+            head("hpet") + "at=0xfed00400 vendor=0x1022 comparators=1 counter=32 legacy=0 ok\n",
+        ]
+    );
+    // A reset register in PCI configuration space.
+    let pci_reset = q35_acpi(
+        madt_table(1, 0xFEE0_0000, &q35_madt_entries()),
+        fadt_patched(3, 244, 116, &[2]),
+        hpet_bytes(HPET_ID, 0, 0xFED0_0000, 0),
+    );
+    let pci_reset = pci_reset.discover().unwrap();
+    assert!(text(Some(Ok(&pci_reset)))[1].ends_with(" reset=pci:0xcf9/0xf ok\n"));
+    // No 8259s to mask.
+    let mut no_pic = madt_table(1, 0xFEE0_0000, &q35_madt_entries());
+    no_pic[40] = 0;
+    acpi_reseal(&mut no_pic);
+    let no_pic = q35_acpi(
+        no_pic,
+        fadt_bytes(3, 244),
+        hpet_bytes(HPET_ID, 0, 0xFED0_0000, 0),
+    );
+    let no_pic = no_pic.discover().unwrap();
+    assert!(text(Some(Ok(&no_pic)))[0].ends_with(" nmis=1 pcat=0 ok\n"));
+    // A refused root, or no RSDP, refuses every facility.
+    let mut root = q35_platform();
+    root.tables[1].1[40] ^= 1;
+    let refused = root.discover();
+    assert_eq!(refused, Err(acpi::AcpiError::Checksum));
+    assert_eq!(
+        text(Some(Err(acpi::AcpiError::Checksum))),
+        ["madt", "fadt", "hpet"].map(|n| head(n) + "reason=root_checksum fail\n")
+    );
+    assert_eq!(
+        text(None),
+        ["madt", "fadt", "hpet"].map(|n| head(n) + "reason=no_rsdp fail\n")
+    );
+    // Each refusal's word, and the offset only where the refusal names one.
+    use acpi::TableError as T;
+    let words: Vec<(&str, Option<usize>)> = [
+        T::Unreadable(9),
+        T::Length,
+        T::Checksum,
+        T::Repeated,
+        T::Entry(1),
+        T::Value(2),
+        T::Duplicate(3),
+        T::Full(4),
+        T::NoProcessor,
+    ]
+    .map(|e| (e.reason(), e.offset()))
+    .to_vec();
+    assert_eq!(
+        words,
+        [
+            ("unreadable", None),
+            ("length", None),
+            ("checksum", None),
+            ("repeated", None),
+            ("entry", Some(1)),
+            ("value", Some(2)),
+            ("duplicate", Some(3)),
+            ("full", Some(4)),
+            ("no_processor", None),
+        ]
+    );
+    use acpi::AcpiError as A;
+    let roots = [
+        A::Unreadable(1),
+        A::Signature,
+        A::Revision(1),
+        A::Length,
+        A::Checksum,
+    ]
+    .map(A::reason);
+    assert_eq!(
+        roots,
+        [
+            "root_unreadable",
+            "root_signature",
+            "root_revision",
+            "root_length",
+            "root_checksum"
+        ]
+    );
+    // An attempt LAB.06 would refuse prints nothing.
+    for attempt in ["", "q 1", &"a".repeat(65)] {
+        assert!(acpi::platform_lines(attempt, Some(Ok(&q35))).is_err());
+    }
+}
+
+/// An SRAT: the reserved 1, eight reserved bytes, then `entries`.
+fn srat_table(revision: u8, entries: &[Vec<u8>]) -> Vec<u8> {
+    let mut body = 1u32.to_le_bytes().to_vec();
+    body.extend([0; 8]);
+    for e in entries {
+        body.extend(e);
+    }
+    acpi_table(b"SRAT", revision, &body)
+}
+
+/// Processor local APIC affinity: the domain's low byte at 2, its upper
+/// three bytes at 9.
+fn cpu_affinity(domain: u32, apic: u8, flags: u32) -> Vec<u8> {
+    let d = domain.to_le_bytes();
+    let mut e = vec![0, 16, d[0], apic];
+    e.extend(flags.to_le_bytes());
+    e.push(0);
+    e.extend(&d[1..]);
+    e.extend(0u32.to_le_bytes());
+    e
+}
+
+fn x2apic_affinity(domain: u32, id: u32, flags: u32) -> Vec<u8> {
+    let mut e = vec![2, 24, 0, 0];
+    e.extend(domain.to_le_bytes());
+    e.extend(id.to_le_bytes());
+    e.extend(flags.to_le_bytes());
+    e.extend([0; 8]);
+    e
+}
+
+fn memory_affinity(domain: u32, base: u64, length: u64, flags: u32) -> Vec<u8> {
+    let mut e = vec![1, 40];
+    e.extend(domain.to_le_bytes());
+    e.extend([0, 0]);
+    e.extend(base.to_le_bytes());
+    e.extend(length.to_le_bytes());
+    e.extend([0; 4]);
+    e.extend(flags.to_le_bytes());
+    e.extend([0; 8]);
+    e
+}
+
+fn slit_table(n: u64, distances: &[u8]) -> Vec<u8> {
+    let mut body = n.to_le_bytes().to_vec();
+    body.extend(distances);
+    acpi_table(b"SLIT", 1, &body)
+}
+
+const SRAT_AT: u64 = 0x7FE6_0000;
+const SLIT_AT: u64 = 0x7FE7_0000;
+
+/// Two nodes: APIC IDs 0 and 1 and the low memory in domain 0; IDs 2 and 3,
+/// x2APIC ID 300 and the upper memory (hot-pluggable at the top) in domain 1.
+/// A disabled processor repeating ID 0, a disabled range overlapping the
+/// first, and a GICC entry Frame passes over.
+fn two_node_srat_entries() -> Vec<Vec<u8>> {
+    vec![
+        cpu_affinity(0, 0, 1),
+        cpu_affinity(0, 1, 1),
+        cpu_affinity(1, 2, 1),
+        cpu_affinity(1, 3, 1),
+        cpu_affinity(1, 0, 0),
+        x2apic_affinity(1, 300, 1),
+        memory_affinity(0, 0, 0xA_0000, 1),
+        memory_affinity(0, 0x10_0000, 0x7F0_0000, 1),
+        memory_affinity(1, 0x800_0000, 0x800_0000, 1),
+        memory_affinity(1, 0x1000_0000, 0x1000_0000, 3),
+        memory_affinity(1, 0, 0x1000, 0),
+        [vec![3, 18], vec![0; 16]].concat(),
+    ]
+}
+
+/// The q35 tables and, after them, an SRAT and a SLIT.
+fn numa_acpi(srat: Vec<u8>, slit: Vec<u8>) -> AcpiMemory {
+    let mut mem = q35_platform();
+    let named = [(SRAT_AT, srat), (SLIT_AT, slit)];
+    let xsdt = &mut mem.tables[1].1;
+    for (at, _) in &named {
+        xsdt.extend(at.to_le_bytes());
+    }
+    let len = xsdt.len() as u32;
+    xsdt[4..8].copy_from_slice(&len.to_le_bytes());
+    acpi_reseal(xsdt);
+    mem.tables.extend(named);
+    mem
+}
+
+#[test]
+fn fos_op9q_x86_acpi_topology_lists_domains_and_distances() {
+    let srat = srat_table(3, &two_node_srat_entries());
+    let srat_len = srat.len();
+    // Distances need not be symmetric.
+    let mem = numa_acpi(srat, slit_table(2, &[10, 20, 22, 10]));
+    let topology = acpi::discover_topology(ACPI_RSDP_AT, |at, len| mem.read(at, len)).unwrap();
+    let srat = topology.srat.unwrap().unwrap();
+    let cpus: Vec<(u32, u32)> = srat.cpus().iter().map(|c| (c.apic_id, c.domain)).collect();
+    assert_eq!(cpus, [(0, 0), (1, 0), (2, 1), (3, 1), (300, 1)]);
+    assert_eq!(
+        (srat.domain_of(1), srat.domain_of(300), srat.domain_of(4)),
+        (Some(0), Some(1), None)
+    );
+    let range = |domain, base, length, hot_pluggable| acpi::MemoryAffinity {
+        base,
+        length,
+        domain,
+        hot_pluggable,
+        non_volatile: false,
+    };
+    assert_eq!(
+        srat.memory(),
+        [
+            range(0, 0, 0xA_0000, false),
+            range(0, 0x10_0000, 0x7F0_0000, false),
+            range(1, 0x800_0000, 0x800_0000, false),
+            range(1, 0x1000_0000, 0x1000_0000, true),
+        ]
+    );
+    let slit = topology.slit.unwrap().unwrap();
+    assert_eq!(slit.localities(), 2);
+    assert_eq!(
+        [
+            slit.distance(0, 0),
+            slit.distance(0, 1),
+            slit.distance(1, 0)
+        ],
+        [Some(10), Some(20), Some(22)]
+    );
+    assert_eq!((slit.distance(2, 0), slit.distance(0, 2)), (None, None));
+    // Only the SRAT and SLIT are read whole; every other table only as far
+    // as its header.
+    let whole: Vec<(u64, usize)> = mem
+        .reads
+        .borrow()
+        .iter()
+        .copied()
+        .filter(|&(at, len)| len != 36 && at != ACPI_XSDT_AT)
+        .collect();
+    assert_eq!(whole, [(SRAT_AT, srat_len), (SLIT_AT, 48)]);
+    // The platform walk passes over them.
+    let platform = mem.discover().unwrap();
+    assert_eq!(platform, q35_platform().discover().unwrap());
+    // Without them, there is no topology to report.
+    let plain = q35_platform();
+    let none = acpi::discover_topology(ACPI_RSDP_AT, |at, len| plain.read(at, len)).unwrap();
+    assert_eq!((none.srat, none.slit), (None, None));
+    // Non-volatile memory, and an x2APIC entry in a later domain.
+    let srat = acpi::parse_srat(&srat_table(
+        3,
+        &[
+            memory_affinity(2, 0x4000_0000, 0x1000, 5),
+            x2apic_affinity(63, 0x1_0000, 1),
+        ],
+    ))
+    .unwrap();
+    assert!(srat.memory()[0].non_volatile && !srat.memory()[0].hot_pluggable);
+    assert_eq!(srat.domain_of(0x1_0000), Some(63));
+    // Before SRAT revision 2 only a processor's low domain byte counts.
+    let wide = [cpu_affinity(0x0100_0005, 7, 1)];
+    let old = acpi::parse_srat(&srat_table(1, &wide)).unwrap();
+    assert_eq!(old.domain_of(7), Some(5));
+    let entry = srat_entry_at(&wide, 0);
+    assert_eq!(
+        acpi::parse_srat(&srat_table(2, &wide)),
+        Err(acpi::TableError::Full(entry + 2))
+    );
+    // Exactly 64 localities fit.
+    let n = acpi::MAX_DOMAINS;
+    let matrix: Vec<u8> = (0..n * n)
+        .map(|i| if i / n == i % n { 10 } else { 0xFF })
+        .collect();
+    let slit = acpi::parse_slit(&slit_table(64, &matrix)).unwrap();
+    assert_eq!(
+        (
+            slit.localities(),
+            slit.distance(63, 63),
+            slit.distance(0, 63)
+        ),
+        (64, Some(10), Some(0xFF))
+    );
+}
+
+/// The table offset of SRAT entry `i`.
+fn srat_entry_at(entries: &[Vec<u8>], i: usize) -> usize {
+    48 + entries[..i].iter().map(Vec::len).sum::<usize>()
+}
+
+#[test]
+fn fos_op9q_x86_acpi_topology_refuses_a_damaged_srat_or_slit() {
+    use acpi::TableError::{self, Duplicate, Entry, Full, Length, Repeated, Value};
+    let base = two_node_srat_entries();
+    let with = |i: usize, e: Vec<u8>| {
+        let mut v = base.clone();
+        if i < v.len() {
+            v[i] = e;
+        } else {
+            v.push(e);
+        }
+        v
+    };
+    let end = base.len();
+    type Refusal = fn(usize) -> TableError;
+    let cases: Vec<(Vec<Vec<u8>>, Refusal, usize, usize)> = vec![
+        // Entries cut short, overrunning the table, or of the wrong length.
+        (with(end, vec![9]), Entry, end, 0),
+        (with(end, vec![9, 1]), Entry, end, 0),
+        (with(end, vec![9, 4, 0]), Entry, end, 0),
+        (with(0, resized(cpu_affinity(0, 0, 1), 15)), Entry, 0, 0),
+        (
+            with(5, resized(x2apic_affinity(1, 300, 1), 25)),
+            Entry,
+            5,
+            0,
+        ),
+        (
+            with(6, resized(memory_affinity(0, 0, 0xA_0000, 1), 39)),
+            Entry,
+            6,
+            0,
+        ),
+        (with(11, resized(vec![3, 18], 17)), Entry, 11, 0),
+        (with(end, resized(vec![4, 12], 13)), Entry, end, 0),
+        (with(end, resized(vec![5, 32], 31)), Entry, end, 0),
+        (with(end, resized(vec![6, 32], 33)), Entry, end, 0),
+        // An enabled processor at the broadcast ID, or repeating an ID
+        // across both entry types; a domain past the bound.
+        (with(1, cpu_affinity(0, 0xFF, 1)), Value, 1, 3),
+        (with(5, x2apic_affinity(1, u32::MAX, 1)), Value, 5, 8),
+        (with(5, x2apic_affinity(1, 3, 1)), Duplicate, 5, 8),
+        (with(3, cpu_affinity(1, 2, 1)), Duplicate, 3, 3),
+        (with(3, cpu_affinity(64, 3, 1)), Full, 3, 2),
+        (with(5, x2apic_affinity(64, 300, 1)), Full, 5, 4),
+        // Memory: empty, wrapping, past the domain bound, or overlapping an
+        // enabled range by one byte either way.
+        (with(9, memory_affinity(1, 0x1000_0000, 0, 1)), Value, 9, 16),
+        (
+            with(9, memory_affinity(1, u64::MAX - 0xFFF, 0x1001, 1)),
+            Value,
+            9,
+            16,
+        ),
+        (
+            with(9, memory_affinity(64, 0x1000_0000, 0x1000, 1)),
+            Full,
+            9,
+            2,
+        ),
+        (
+            with(9, memory_affinity(1, 0xFFF_FFFF, 0x1000, 1)),
+            Duplicate,
+            9,
+            8,
+        ),
+        (
+            with(end, memory_affinity(0, 0xA_0000, 0x6_0001, 1)),
+            Duplicate,
+            end,
+            8,
+        ),
+    ];
+    for (entries, refusal, i, field) in &cases {
+        let want = refusal(srat_entry_at(entries, *i) + field);
+        let mem = numa_acpi(srat_table(3, entries), slit_table(2, &[10, 21, 21, 10]));
+        let got = acpi::discover_topology(ACPI_RSDP_AT, |at, len| mem.read(at, len)).unwrap();
+        assert_eq!(got.srat, Some(Err(want)), "{want:?} {entries:02x?}");
+        assert!(got.slit.unwrap().is_ok());
+    }
+    // Ranges that only touch are not an overlap; a disabled entry may say
+    // anything.
+    let touching = with(end, memory_affinity(0, 0xA_0000, 0x6_0000, 1));
+    assert_eq!(
+        acpi::parse_srat(&srat_table(3, &touching))
+            .unwrap()
+            .memory()
+            .len(),
+        5
+    );
+    let ignored = [
+        cpu_affinity(0, 0, 1),
+        cpu_affinity(99, 0xFF, 0),
+        x2apic_affinity(99, u32::MAX, 0),
+        memory_affinity(99, u64::MAX, 0, 0),
+    ];
+    let srat = acpi::parse_srat(&srat_table(3, &ignored)).unwrap();
+    assert_eq!((srat.cpus().len(), srat.memory().len()), (1, 0));
+    // Bounds: 512 processors and 64 ranges fit, one more of either does not.
+    let mut cpus: Vec<Vec<u8>> = (0..512u32).map(|i| x2apic_affinity(i % 64, i, 1)).collect();
+    assert_eq!(
+        acpi::parse_srat(&srat_table(3, &cpus))
+            .unwrap()
+            .cpus()
+            .len(),
+        512
+    );
+    cpus.push(x2apic_affinity(0, 512, 1));
+    assert_eq!(
+        acpi::parse_srat(&srat_table(3, &cpus)),
+        Err(Full(srat_entry_at(&cpus, 512)))
+    );
+    let mut ranges: Vec<Vec<u8>> = (0..64u64)
+        .map(|i| memory_affinity(0, i << 20, 1 << 20, 1))
+        .collect();
+    assert_eq!(
+        acpi::parse_srat(&srat_table(3, &ranges))
+            .unwrap()
+            .memory()
+            .len(),
+        64
+    );
+    ranges.push(memory_affinity(0, 64 << 20, 1 << 20, 1));
+    assert_eq!(
+        acpi::parse_srat(&srat_table(3, &ranges)),
+        Err(Full(srat_entry_at(&ranges, 64)))
+    );
+    assert_eq!(
+        acpi::parse_srat(&acpi_table(b"SRAT", 3, &[0; 11])),
+        Err(Length)
+    );
+    // Each parser reads only its own table.
+    assert_eq!(
+        acpi::parse_srat(&slit_table(2, &[10, 20, 22, 10])),
+        Err(Length)
+    );
+    let mut posing = slit_table(1, &[10]);
+    assert!(acpi::parse_slit(&posing).is_ok());
+    posing[..4].copy_from_slice(b"SRAT");
+    acpi_reseal(&mut posing);
+    assert_eq!(acpi::parse_slit(&posing), Err(Length));
+
+    // SLIT: no localities, more than the bound, a matrix of the wrong size,
+    // a diagonal other than 10, a reserved distance.
+    let srat = srat_table(3, &base);
+    for (slit, want) in [
+        (slit_table(0, &[]), Value(36)),
+        (slit_table(65, &[]), Full(36)),
+        (slit_table(2, &[10, 21, 21]), Length),
+        (slit_table(2, &[10, 21, 21, 10, 10]), Length),
+        (slit_table(1, &[11]), Value(44)),
+        (slit_table(2, &[10, 21, 21, 9]), Value(47)),
+        (slit_table(2, &[10, 9, 21, 10]), Value(45)),
+        (acpi_table(b"SLIT", 1, &[1; 7]), Length),
+    ] {
+        let mem = numa_acpi(srat.clone(), slit);
+        let got = acpi::discover_topology(ACPI_RSDP_AT, |at, len| mem.read(at, len)).unwrap();
+        assert_eq!(got.slit, Some(Err(want)), "{want:?}");
+        assert!(got.srat.unwrap().is_ok());
+    }
+    // Two SRATs make the affinity ambiguous; the SLIT stands.
+    let mut mem = numa_acpi(srat.clone(), slit_table(2, &[10, 21, 21, 10]));
+    let xsdt = &mut mem.tables[1].1;
+    xsdt.extend(SRAT_AT.to_le_bytes());
+    let len = xsdt.len() as u32;
+    xsdt[4..8].copy_from_slice(&len.to_le_bytes());
+    acpi_reseal(xsdt);
+    let got = acpi::discover_topology(ACPI_RSDP_AT, |at, len| mem.read(at, len)).unwrap();
+    assert_eq!(got.srat, Some(Err(Repeated)));
+    assert!(got.slit.unwrap().is_ok());
+}
+
+/// SplitMix64: a fixed seed gives the same inputs on every run.
+struct Splitmix(u64);
+
+impl Splitmix {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+}
+
+const FUZZ_ROUNDS: usize = 4000;
+/// Every campaign takes well under a second; one still running after this
+/// has hung, and the input it was on is named.
+const FUZZ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
+const INTERESTING: [u32; 15] = [
+    0,
+    1,
+    2,
+    4,
+    9,
+    10,
+    15,
+    16,
+    36,
+    63,
+    64,
+    0x7F,
+    0xFF,
+    0xFFFF,
+    u32::MAX,
+];
+const INTERESTING_WIDE: [u64; 5] = [0, 0xFFFF_FFFF, 1 << 63, u64::MAX - 35, u64::MAX];
+
+/// One to four edits: a bit flip, an interesting byte, dword or qword, a cut,
+/// random bytes appended, or a slice of the body repeated at the end.
+fn mutate(rng: &mut Splitmix, seed: &[u8]) -> Vec<u8> {
+    let mut t = seed.to_vec();
+    for _ in 0..1 + rng.below(4) {
+        let pick = INTERESTING[rng.below(INTERESTING.len())];
+        let wide = INTERESTING_WIDE[rng.below(INTERESTING_WIDE.len())];
+        match rng.below(7) {
+            0 if !t.is_empty() => {
+                let i = rng.below(t.len());
+                t[i] ^= 1 << rng.below(8);
+            }
+            1 if !t.is_empty() => {
+                let i = rng.below(t.len());
+                t[i] = pick as u8;
+            }
+            2 if t.len() >= 4 => {
+                let i = rng.below(t.len() - 3);
+                t[i..i + 4].copy_from_slice(&pick.to_le_bytes());
+            }
+            3 => t.truncate(rng.below(t.len() + 1)),
+            4 => {
+                for _ in 0..rng.below(48) {
+                    t.push(rng.next() as u8);
+                }
+            }
+            5 if t.len() > 36 => {
+                let from = 36 + rng.below(t.len() - 36);
+                let to = from + rng.below(t.len() - from + 1).min(48);
+                t.extend_from_within(from..to);
+            }
+            6 if t.len() >= 8 => {
+                let i = rng.below(t.len() - 7);
+                t[i..i + 8].copy_from_slice(&wide.to_le_bytes());
+            }
+            _ => {}
+        }
+    }
+    t
+}
+
+/// Run `campaign` on its own thread. It publishes each input before trying
+/// it, so a panic or a hang is reported with the input that caused it.
+fn watched<T: Send + 'static>(
+    name: &str,
+    campaign: impl FnOnce(&std::sync::Mutex<Vec<u8>>) -> T + Send + 'static,
+) -> T {
+    let current = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let shared = std::sync::Arc::clone(&current);
+    let (sent, done) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| campaign(&shared)));
+        let _ = sent.send(outcome);
+    });
+    let input = || current.lock().map(|i| i.clone()).unwrap_or_default();
+    match done.recv_timeout(FUZZ_DEADLINE) {
+        Ok(outcome) => {
+            worker.join().expect("a campaign that reported has ended");
+            outcome.unwrap_or_else(|_| panic!("{name} broke on {:02x?}", input()))
+        }
+        // A hung campaign cannot be joined; it ends with the test process.
+        Err(_) => panic!("{name} hung on {:02x?}", input()),
+    }
+}
+
+/// Mutate `seed` `FUZZ_ROUNDS` times; `check` must neither panic nor hang,
+/// and says whether the input was accepted. Both outcomes must occur often
+/// enough that the run exercised the parser past its first refusal.
+fn fuzz(name: &str, seed: &[u8], rng: &mut Splitmix, check: fn(&[u8]) -> bool) {
+    assert!(check(seed), "{name} seed is accepted");
+    let inputs: Vec<Vec<u8>> = (0..FUZZ_ROUNDS).map(|_| mutate(rng, seed)).collect();
+    let accepted = watched(name, move |current| {
+        let mut accepted = 0;
+        for input in &inputs {
+            *current.lock().unwrap() = input.clone();
+            accepted += usize::from(check(input));
+        }
+        accepted
+    });
+    assert!(
+        (FUZZ_ROUNDS / 20..=FUZZ_ROUNDS - FUZZ_ROUNDS / 20).contains(&accepted),
+        "{name}: {accepted} of {FUZZ_ROUNDS} accepted"
+    );
+}
+
+/// A refusal names a byte of the table it refused, if it names one.
+fn names_inside(error: acpi::TableError, len: usize) -> bool {
+    error.offset().is_none_or(|at| at < len)
+}
+
+fn le(t: &[u8], at: usize, width: usize) -> u64 {
+    t[at..at + width]
+        .iter()
+        .rev()
+        .fold(0, |v, &b| (v << 8) | u64::from(b))
+}
+
+/// Each entry type's length, where the spec fixes one.
+const MADT_FIXED: [(u8, usize); 8] = [
+    (0, 8),
+    (1, 12),
+    (2, 10),
+    (3, 8),
+    (4, 6),
+    (5, 12),
+    (9, 16),
+    (10, 12),
+];
+const SRAT_FIXED: [(u8, usize); 7] = [
+    (0, 16),
+    (1, 40),
+    (2, 24),
+    (3, 18),
+    (4, 12),
+    (5, 32),
+    (6, 32),
+];
+
+/// The entries from `start`, which must tile the table exactly: each at
+/// least two bytes, and of its type's length where the spec fixes one.
+fn entries_of<'t>(t: &'t [u8], start: usize, fixed: &[(u8, usize)]) -> Vec<&'t [u8]> {
+    let mut entries = Vec::new();
+    let mut off = start;
+    while off < t.len() {
+        let len = usize::from(*t.get(off + 1).expect("a whole entry header"));
+        assert!(len >= 2 && off + len <= t.len(), "entry at {off}");
+        if let Some(&(_, want)) = fixed.iter().find(|&&(kind, _)| kind == t[off]) {
+            assert_eq!(len, want, "entry at {off}");
+        }
+        entries.push(&t[off..off + len]);
+        off += len;
+    }
+    entries
+}
+
+/// MPS INTI flags: polarity and trigger mode 2 are reserved.
+fn inti_valid(flags: u64) -> bool {
+    flags & 3 != 2 && (flags >> 2) & 3 != 2
+}
+
+/// An accepted MADT keeps exactly the usable processors, I/O APICs, ISA
+/// overrides and local NMIs its entries list, in table order, and the local
+/// APIC block an override moves it to, as the spec lays the entries out.
+fn madt_matches_layout(m: &acpi::Madt, t: &[u8]) {
+    let usable = |flags: u64| flags & 1 != 0 || (t[8] >= 5 && flags & 2 != 0);
+    let (mut cpus, mut io, mut overrides, mut nmis) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut lapic, mut moved) = (le(t, 36, 4), 0);
+    for e in entries_of(t, 44, &MADT_FIXED) {
+        match e[0] {
+            0 if usable(le(e, 4, 4)) => {
+                assert_ne!(e[3], 0xFF, "broadcast");
+                cpus.push((le(e, 3, 1), le(e, 2, 1), le(e, 4, 4) & 1 != 0));
+            }
+            9 if usable(le(e, 8, 4)) => {
+                cpus.push((le(e, 4, 4), le(e, 12, 4), le(e, 8, 4) & 1 != 0));
+            }
+            1 => io.push((le(e, 2, 1), le(e, 4, 4), le(e, 8, 4))),
+            2 => {
+                assert_eq!(e[2], 0, "ISA bus");
+                overrides.push((le(e, 3, 1), le(e, 4, 4), le(e, 8, 2)));
+            }
+            3 => assert!(inti_valid(le(e, 2, 2))),
+            4 => nmis.push((
+                (e[2] != 0xFF).then(|| le(e, 2, 1)),
+                le(e, 3, 2),
+                le(e, 5, 1),
+            )),
+            10 => {
+                let uid = le(e, 4, 4);
+                let all = uid == u64::from(u32::MAX);
+                nmis.push(((!all).then_some(uid), le(e, 2, 2), le(e, 8, 1)));
+            }
+            5 => {
+                moved += 1;
+                lapic = le(e, 4, 8);
+            }
+            _ => {}
+        }
+    }
+    assert!(moved <= 1, "one override at most");
+    assert_eq!(m.lapic, lapic);
+    let kept: Vec<_> = m
+        .cpus()
+        .iter()
+        .map(|c| (u64::from(c.apic_id), u64::from(c.uid), c.enabled))
+        .collect();
+    assert_eq!(kept, cpus);
+    let kept: Vec<_> = m
+        .io_apics()
+        .iter()
+        .map(|a| (u64::from(a.id), u64::from(a.address), u64::from(a.gsi_base)))
+        .collect();
+    assert_eq!(kept, io);
+    let kept: Vec<_> = m
+        .overrides()
+        .iter()
+        .map(|o| (u64::from(o.irq), u64::from(o.gsi), u64::from(o.flags)))
+        .collect();
+    assert_eq!(kept, overrides);
+    let kept: Vec<_> = m
+        .local_nmis()
+        .iter()
+        .map(|n| (n.uid.map(u64::from), u64::from(n.flags), u64::from(n.lint)))
+        .collect();
+    assert_eq!(kept, nmis);
+}
+
+/// What the spec says of an accepted MADT read from `t`.
+fn madt_holds(m: &acpi::Madt, t: &[u8]) {
+    assert_eq!(&t[..4], b"APIC");
+    madt_matches_layout(m, t);
+    assert_eq!(m.pcat_compat, t[40] & 1 != 0);
+    let cpus = m.cpus();
+    assert!(cpus.len() <= 512);
+    assert_eq!(m.enabled_cpus(), cpus.iter().filter(|c| c.enabled).count());
+    assert!(m.enabled_cpus() >= 1);
+    for (i, c) in cpus.iter().enumerate() {
+        assert_ne!(c.apic_id, u32::MAX);
+        assert!(
+            cpus[..i]
+                .iter()
+                .all(|o| o.apic_id != c.apic_id && o.uid != c.uid)
+        );
+    }
+    assert!(
+        m.lapic != 0 && m.lapic.is_multiple_of(0x1000),
+        "{:#x}",
+        m.lapic
+    );
+    let io = m.io_apics();
+    assert!(io.len() <= 16);
+    for (i, a) in io.iter().enumerate() {
+        assert!(a.address != 0 && a.address.is_multiple_of(16));
+        assert!(
+            io[..i]
+                .iter()
+                .all(|o| o.id != a.id && o.gsi_base != a.gsi_base)
+        );
+    }
+    let overrides = m.overrides();
+    assert!(overrides.len() <= 16);
+    for (i, o) in overrides.iter().enumerate() {
+        assert!(o.irq <= 15 && inti_valid(u64::from(o.flags)));
+        assert!(overrides[..i].iter().all(|p| p.irq != o.irq));
+        assert_eq!(m.isa_gsi(o.irq), Some((o.gsi, o.flags)));
+    }
+    assert!(m.local_nmis().len() <= 16);
+    assert!(
+        m.local_nmis()
+            .iter()
+            .all(|n| n.lint <= 1 && inti_valid(u64::from(n.flags)))
+    );
+}
+
+fn fadt_holds(f: &acpi::Fadt, t: &[u8]) {
+    assert_eq!(&t[..4], b"FACP");
+    assert_eq!(
+        (u64::from(f.revision), u64::from(f.sci), u64::from(f.flags)),
+        (u64::from(t[8]), le(t, 46, 2), le(t, 112, 4))
+    );
+    if let Some(timer) = f.pm_timer {
+        assert_eq!(timer.bits, if f.flags & (1 << 8) != 0 { 32 } else { 24 });
+        match timer.space {
+            0 => assert!(f.revision >= 3 && timer.address != 0 && timer.address.is_multiple_of(4)),
+            1 => assert!(timer.address <= 0xFFFC),
+            space => panic!("timer in space {space}"),
+        }
+    }
+    let x_timer = (f.revision >= 3)
+        .then(|| (t[208], le(t, 212, 8)))
+        .filter(|&(_, address)| address != 0);
+    match (f.pm_timer, x_timer) {
+        (Some(timer), Some(x)) => assert_eq!((timer.space, timer.address), x),
+        (Some(timer), None) => {
+            assert_eq!((timer.space, timer.address, t[91]), (1, le(t, 76, 4), 4))
+        }
+        (None, x) => assert!(x.is_none() && le(t, 76, 4) == 0),
+    }
+    assert_eq!(f.reset.is_some(), f.flags & (1 << 10) != 0);
+    if let Some(reset) = f.reset {
+        assert_eq!(
+            (reset.space, t[117], t[118], reset.address, reset.value),
+            (t[116], 8, 0, le(t, 120, 8), t[128])
+        );
+        assert!(reset.space <= 2 && reset.address != 0);
+        assert!(reset.space != 1 || reset.address <= 0xFFFF);
+    }
+    let boot_arch = if f.revision >= 3 { le(t, 109, 2) } else { 0 };
+    assert_eq!(u64::from(f.boot_arch), boot_arch);
+    assert_eq!(
+        [
+            f.has_8042(),
+            f.vga_absent(),
+            f.msi_unsupported(),
+            f.cmos_rtc_absent(),
+            f.hardware_reduced()
+        ],
+        [
+            boot_arch & 2 != 0,
+            boot_arch & 4 != 0,
+            boot_arch & 8 != 0,
+            boot_arch & 0x20 != 0,
+            f.flags & (1 << 20) != 0
+        ]
+    );
+}
+
+fn hpet_holds(h: &acpi::Hpet, t: &[u8]) {
+    assert_eq!(&t[..4], b"HPET");
+    assert_eq!(t[40], 0, "memory space");
+    let id = le(t, 36, 4);
+    assert_eq!(
+        (
+            h.revision,
+            h.counter_64,
+            h.legacy_replacement,
+            h.page_protection
+        ),
+        (
+            t[36],
+            id & (1 << 13) != 0,
+            id & (1 << 15) != 0,
+            t[55] & 0x0F
+        )
+    );
+    assert_eq!(
+        (u64::from(h.vendor), u64::from(h.comparators), h.address),
+        (id >> 16, ((id >> 8) & 0x1F) + 1, le(t, 44, 8))
+    );
+    assert!(h.address != 0 && h.address.is_multiple_of(1024));
+    assert!(!matches!(h.vendor, 0 | 0xFFFF) && h.revision != 0);
+    assert!(h.page_protection <= 2);
+}
+
+fn srat_holds(s: &acpi::Srat, t: &[u8]) {
+    assert_eq!(&t[..4], b"SRAT");
+    let wide = t[8] >= 2;
+    let (mut want_cpus, mut want_ranges) = (Vec::new(), Vec::new());
+    for e in entries_of(t, 48, &SRAT_FIXED) {
+        match e[0] {
+            0 if le(e, 4, 4) & 1 != 0 => {
+                assert_ne!(e[3], 0xFF, "broadcast");
+                let high = if wide { le(e, 9, 3) } else { 0 };
+                want_cpus.push((u64::from(e[3]), le(e, 2, 1) | (high << 8)));
+            }
+            2 if le(e, 12, 4) & 1 != 0 => want_cpus.push((le(e, 8, 4), le(e, 4, 4))),
+            1 if le(e, 28, 4) & 1 != 0 => {
+                want_ranges.push((le(e, 8, 8), le(e, 16, 8), le(e, 2, 4), le(e, 28, 4) & 6));
+            }
+            _ => {}
+        }
+    }
+    let kept: Vec<(u64, u64)> = s
+        .cpus()
+        .iter()
+        .map(|c| (u64::from(c.apic_id), u64::from(c.domain)))
+        .collect();
+    assert_eq!(kept, want_cpus);
+    let kept: Vec<(u64, u64, u64, u64)> = s
+        .memory()
+        .iter()
+        .map(|r| {
+            let flags = (u64::from(r.hot_pluggable) << 1) | (u64::from(r.non_volatile) << 2);
+            (r.base, r.length, u64::from(r.domain), flags)
+        })
+        .collect();
+    assert_eq!(kept, want_ranges);
+    let cpus = s.cpus();
+    assert!(cpus.len() <= 512);
+    for (i, c) in cpus.iter().enumerate() {
+        assert!(c.apic_id != u32::MAX && c.domain < 64);
+        assert!(cpus[..i].iter().all(|o| o.apic_id != c.apic_id));
+        assert_eq!(s.domain_of(c.apic_id), Some(c.domain));
+    }
+    let ranges = s.memory();
+    assert!(ranges.len() <= 64);
+    for (i, r) in ranges.iter().enumerate() {
+        assert!(r.length != 0 && r.domain < 64);
+        let end = r
+            .base
+            .checked_add(r.length)
+            .expect("a kept range does not wrap");
+        assert!(
+            ranges[..i]
+                .iter()
+                .all(|o| end <= o.base || o.base + o.length <= r.base)
+        );
+    }
+}
+
+fn slit_holds(s: &acpi::Slit, t: &[u8]) {
+    assert_eq!(&t[..4], b"SLIT");
+    let n = s.localities();
+    assert_eq!(n as u64, le(t, 36, 8));
+    assert_eq!(t.len(), 44 + n * n);
+    assert!((1..=64).contains(&n));
+    for from in 0..n {
+        assert_eq!(s.distance(from, from), Some(10));
+        for to in 0..n {
+            assert_eq!(s.distance(from, to), Some(t[44 + from * n + to]));
+            assert!(s.distance(from, to).is_some_and(|d| d >= 10));
+        }
+    }
+    assert_eq!((s.distance(n, 0), s.distance(0, n)), (None, None));
+}
+
+#[test]
+fn fos_op9q_x86_acpi_fuzzed_tables_never_panic_and_keep_their_invariants() {
+    let mut rng = Splitmix(0x0F05_ACB1_0000_0001);
+    let sparse_madt = madt_table(
+        5,
+        0xFEE0_0000,
+        &[
+            x2apic(65536, 1, 0),
+            x2apic(254, 2, 1),
+            lapic(2, 3, 1),
+            ioapic(0, 0xFEC0_0000, 0),
+            ioapic(1, 0xFEC0_1000, 24),
+            iso(0, 9, 9, 0xD),
+            x2apic_nmi(0, u32::MAX, 1),
+            lapic_override(0xFEE0_0000),
+        ],
+    );
+    let madt = |t: &[u8]| match acpi::parse_madt(t) {
+        Ok(m) => {
+            madt_holds(&m, t);
+            true
+        }
+        Err(e) => {
+            assert!(names_inside(e, t.len()), "{e:?}");
+            false
+        }
+    };
+    let q35_madt = madt_table(1, 0xFEE0_0000, &q35_madt_entries());
+    fuzz("madt q35", &q35_madt, &mut rng, madt);
+    fuzz("madt sparse", &sparse_madt, &mut rng, madt);
+    let fadt = |t: &[u8]| match acpi::parse_fadt(t) {
+        Ok(f) => {
+            fadt_holds(&f, t);
+            true
+        }
+        Err(e) => {
+            assert!(names_inside(e, t.len()), "{e:?}");
+            false
+        }
+    };
+    fuzz("fadt 3", &fadt_bytes(3, 244), &mut rng, fadt);
+    fuzz("fadt 2", &fadt_bytes(2, 129), &mut rng, fadt);
+    let hpet = |t: &[u8]| match acpi::parse_hpet(t) {
+        Ok(h) => {
+            hpet_holds(&h, t);
+            true
+        }
+        Err(e) => {
+            assert!(names_inside(e, t.len()), "{e:?}");
+            false
+        }
+    };
+    let q35_hpet = hpet_bytes(HPET_ID, 0, 0xFED0_0000, 0);
+    fuzz("hpet", &q35_hpet, &mut rng, hpet);
+    let srat = |t: &[u8]| match acpi::parse_srat(t) {
+        Ok(s) => {
+            srat_holds(&s, t);
+            true
+        }
+        Err(e) => {
+            assert!(names_inside(e, t.len()), "{e:?}");
+            false
+        }
+    };
+    let two_node = srat_table(3, &two_node_srat_entries());
+    fuzz("srat 3", &two_node, &mut rng, srat);
+    let narrow = [
+        cpu_affinity(0, 0, 1),
+        cpu_affinity(1, 1, 1),
+        memory_affinity(1, 0, 0x1000, 1),
+        [vec![6, 32], vec![0; 30]].concat(),
+    ];
+    fuzz("srat 1", &srat_table(1, &narrow), &mut rng, srat);
+    let slit = |t: &[u8]| match acpi::parse_slit(t) {
+        Ok(s) => {
+            slit_holds(&s, t);
+            true
+        }
+        Err(e) => {
+            assert!(names_inside(e, t.len()), "{e:?}");
+            false
+        }
+    };
+    let matrix = [10, 20, 30, 21, 10, 20, 31, 22, 10];
+    fuzz("slit", &slit_table(3, &matrix), &mut rng, slit);
+}
+
+/// Make the first `len` bytes of `t` sum to zero by setting byte `at`.
+fn reseal_at(t: &mut [u8], len: usize, at: usize) {
+    t[at] = 0;
+    t[at] = 0u8.wrapping_sub(acpi_sum(&t[..len]));
+}
+
+impl AcpiMemory {
+    /// Like `read`, but a range past a table's end gives what is left of it,
+    /// as a reader that trusts the caller's length might.
+    fn read_up_to(&self, at: u64, len: usize) -> Option<&[u8]> {
+        self.reads.borrow_mut().push((at, len));
+        self.tables.iter().find_map(|(base, bytes)| {
+            let rest = bytes.get(usize::try_from(at.checked_sub(*base)?).ok()?..)?;
+            Some(&rest[..len.min(rest.len())])
+        })
+    }
+}
+
+/// What the spec says of a root the walk accepted: the RSDP's signature,
+/// revision, length and both checksums, and an XSDT with its signature,
+/// checksum and 1 to 256 whole entries, none of them null.
+fn root_holds(mem: &AcpiMemory) {
+    let rsdp = mem
+        .read(ACPI_RSDP_AT, 36)
+        .expect("an accepted RSDP is readable");
+    assert_eq!(&rsdp[..8], b"RSD PTR ");
+    assert!(rsdp[15] >= 2 && le(rsdp, 20, 4) == 36);
+    assert!(acpi_sum(&rsdp[..20]) == 0 && acpi_sum(rsdp) == 0);
+    let at = le(rsdp, 24, 8);
+    let len = le(
+        mem.read(at, 36).expect("an accepted XSDT is readable"),
+        4,
+        4,
+    ) as usize;
+    let xsdt = mem.read(at, len).expect("all of it");
+    assert!(&xsdt[..4] == b"XSDT" && acpi_sum(xsdt) == 0);
+    assert!((len - 36).is_multiple_of(8) && (1..=256).contains(&((len - 36) / 8)));
+    assert!((36..len).step_by(8).all(|e| le(xsdt, e, 8) != 0));
+}
+
+/// With the root intact, a facility the XSDT names once is parsed from a
+/// table whose declared length fits it and whose bytes sum to zero; named
+/// twice, it is refused as repeated; not named, it is absent.
+fn named_holds<T>(
+    mem: &AcpiMemory,
+    signature: &[u8; 4],
+    slot: &Option<Result<T, acpi::TableError>>,
+) {
+    let named: Vec<&Vec<u8>> = mem.tables[2..]
+        .iter()
+        .map(|(_, t)| t)
+        .filter(|t| t.starts_with(signature))
+        .collect();
+    match (named.as_slice(), slot) {
+        ([], None) => {}
+        ([_, _, ..], Some(Err(acpi::TableError::Repeated))) => {}
+        ([t], Some(Ok(_))) => {
+            let len = le(t, 4, 4) as usize;
+            assert!((36..=t.len()).contains(&len) && acpi_sum(&t[..len]) == 0);
+        }
+        ([_], Some(Err(_))) => {}
+        (named, slot) => panic!(
+            "{} named {} times, slot {}",
+            String::from_utf8_lossy(signature),
+            named.len(),
+            match slot {
+                None => "absent",
+                Some(Ok(_)) => "parsed",
+                Some(Err(_)) => "refused",
+            }
+        ),
+    }
+}
+
+#[test]
+fn fos_op9q_x86_acpi_fuzzed_roots_never_ask_a_wrapping_range_and_always_print() {
+    let (platforms, topologies) = watched("acpi roots", |current| {
+        let mut rng = Splitmix(0x0F05_ACB1_0000_0002);
+        let (mut platforms, mut topologies) = (0, 0);
+        for _ in 0..FUZZ_ROUNDS {
+            let mut mem = numa_acpi(
+                srat_table(3, &two_node_srat_entries()),
+                slit_table(2, &[10, 20, 22, 10]),
+            );
+            let which = rng.below(mem.tables.len());
+            let donor = 2 + rng.below(mem.tables.len() - 2);
+            let donor = <[u8; 4]>::try_from(&mem.tables[donor].1[..4]).unwrap();
+            let bytes = mutate(&mut rng, &mem.tables[which].1);
+            mem.tables[which].1 = bytes;
+            // Most of the time keep a table's header honest, so its body
+            // reaches the parser rather than stopping at the length or sum.
+            let table = &mut mem.tables[which].1;
+            if which > 0 && table.len() >= 36 && rng.below(4) != 0 {
+                // Sometimes become a kind the XSDT already names.
+                if which >= 2 && rng.below(8) == 0 {
+                    table[..4].copy_from_slice(&donor);
+                }
+                let len = table.len() as u32;
+                table[4..8].copy_from_slice(&len.to_le_bytes());
+                acpi_reseal(table);
+            }
+            // A damaged RSDP gets its extended checksum back, and most
+            // often its first one too.
+            if which == 0 && table.len() >= 36 {
+                match rng.below(4) {
+                    0 => {}
+                    1 => reseal_at(table, 36, 32),
+                    _ => {
+                        reseal_at(table, 20, 8);
+                        reseal_at(table, 36, 32);
+                    }
+                }
+            }
+            let short = rng.below(4) == 0;
+            // The published input is the damaged table's index, then its
+            // bytes.
+            *current.lock().unwrap() = [vec![which as u8], mem.tables[which].1.clone()].concat();
+            let mem = &mem;
+            let read = |at: u64, len: usize| {
+                assert!(
+                    at.checked_add(len as u64).is_some(),
+                    "asked for {at:#x}+{len}"
+                );
+                if short {
+                    mem.read_up_to(at, len)
+                } else {
+                    mem.read(at, len)
+                }
+            };
+            let platform = acpi::discover(ACPI_RSDP_AT, read);
+            assert_eq!(platform, acpi::discover(ACPI_RSDP_AT, read), "one answer");
+            let topology = acpi::discover_topology(ACPI_RSDP_AT, read);
+            assert_eq!(platform.is_ok(), topology.is_ok(), "one root");
+            if platform.is_ok() {
+                root_holds(mem);
+            }
+            if which >= 2 {
+                // Only a header too short to read refuses an intact root.
+                assert_eq!(platform.is_err(), mem.tables[which].1.len() < 36);
+            }
+            let table_at = |sig: &[u8; 4]| {
+                mem.tables
+                    .iter()
+                    .find(|(_, t)| t.starts_with(sig))
+                    .map(|(_, t)| &t[..(le(t, 4, 4) as usize).min(t.len())])
+            };
+            if let Ok(p) = &platform {
+                if let (Some(Ok(m)), Some(t)) = (&p.madt, table_at(b"APIC")) {
+                    madt_holds(m, t);
+                }
+                if let (Some(Ok(f)), Some(t)) = (&p.fadt, table_at(b"FACP")) {
+                    fadt_holds(f, t);
+                }
+                if let (Some(Ok(h)), Some(t)) = (&p.hpet, table_at(b"HPET")) {
+                    hpet_holds(h, t);
+                }
+                if which >= 2 {
+                    named_holds(mem, b"APIC", &p.madt);
+                    named_holds(mem, b"FACP", &p.fadt);
+                    named_holds(mem, b"HPET", &p.hpet);
+                }
+            }
+            if let Ok(t) = &topology {
+                if let (Some(Ok(s)), Some(bytes)) = (&t.srat, table_at(b"SRAT")) {
+                    srat_holds(s, bytes);
+                }
+                if let (Some(Ok(s)), Some(bytes)) = (&t.slit, table_at(b"SLIT")) {
+                    slit_holds(s, bytes);
+                }
+                if which >= 2 {
+                    named_holds(mem, b"SRAT", &t.srat);
+                    named_holds(mem, b"SLIT", &t.slit);
+                }
+            }
+            let found = Some(platform.as_ref().map_err(|e| *e));
+            let lines =
+                acpi::platform_lines("fuzz-1", found).expect("every platform fits its lines");
+            for (line, name) in lines.iter().zip(["madt", "fadt", "hpet"]) {
+                let text = line.as_str();
+                assert!(text.starts_with(&format!("FOS_ACPI:{name} arch=x86_64 attempt=fuzz-1 ")));
+                assert!(
+                    text.ends_with(" ok\n") || text.ends_with(" fail\n"),
+                    "{text}"
+                );
+                assert_eq!(text.matches('\n').count(), 1);
+            }
+            platforms += usize::from(platform.is_ok());
+            topologies += usize::from(topology.is_ok());
+        }
+        (platforms, topologies)
+    });
+    // Most rounds damage one table, not the root; some damage the root.
+    assert!(platforms > FUZZ_ROUNDS / 2 && platforms < FUZZ_ROUNDS);
+    assert_eq!(platforms, topologies);
+}
+
+#[test]
+fn fos_op9q_x86_acpi_msi_needs_a_fadt_that_allows_it() {
+    let madt = || madt_table(1, 0xFEE0_0000, &q35_madt_entries());
+    let hpet = || hpet_bytes(HPET_ID, 0, 0xFED0_0000, 0);
+    let with_fadt = |fadt: Vec<u8>| q35_acpi(madt(), fadt, hpet()).discover().unwrap();
+    // q35's FADT allows MSI.
+    assert!(with_fadt(fadt_bytes(3, 244)).msi_allowed());
+    // IAPC_BOOT_ARCH bit 3 forbids it; every other bit leaves it allowed.
+    let boot_arch = |bits: u16| with_fadt(fadt_patched(3, 244, 109, &bits.to_le_bytes()));
+    assert!(!boot_arch(1 << 3).msi_allowed());
+    assert!(boot_arch(!(1 << 3)).msi_allowed());
+    // Before revision 3 the FADT has no boot flags, whatever those bytes hold.
+    assert!(with_fadt(fadt_patched(2, 129, 109, &(1u16 << 3).to_le_bytes())).msi_allowed());
+    // A refused FADT, or none, leaves the answer unknown: no MSI.
+    let refused = with_fadt(fadt_patched(3, 244, 117, &[16]));
+    assert_eq!(refused.fadt, Some(Err(acpi::TableError::Value(116))));
+    assert!(!refused.msi_allowed());
+    let none = AcpiMemory::new(vec![(MADT_AT, madt()), (HPET_AT, hpet())]);
+    let none = none.discover().unwrap();
+    assert_eq!(none.fadt, None);
+    assert!(!none.msi_allowed());
+}
+
+/// CPUID as QEMU's `qemu64` answers it on the processor with x2APIC ID
+/// `apic` under `-smp sockets=_,cores=_,threads=_`: basic leaves up to 0xD,
+/// leaf 0xB with an SMT then a core level, no hybrid bit.
+fn qemu_cpuid(cores: u32, threads: u32, apic: u32) -> impl Fn(u32, u32) -> [u32; 4] {
+    let bits = |n: u32| 32 - (n - 1).leading_zeros();
+    let (smt, package) = (bits(threads), bits(threads) + bits(cores));
+    move |leaf, sub| match (leaf, sub) {
+        (0, _) => [0xD, 0, 0, 0],
+        (0xB, 0) => [smt, threads, 0x100, apic],
+        (0xB, 1) => [package, cores * threads, 0x201, apic],
+        (0xB, s) => [0, 0, s & 0xFF, apic],
+        _ => [0; 4],
+    }
+}
+
+/// CPUID answering `levels` (`[eax, ebx, ecx]` per subleaf, then zeros)
+/// for `leaf`, with `max` as the highest basic leaf and `edx7` as leaf 7's
+/// EDX.
+fn cpuid_levels(
+    max: u32,
+    leaf: u32,
+    levels: Vec<[u32; 3]>,
+    edx7: u32,
+) -> impl Fn(u32, u32) -> [u32; 4] {
+    move |l, sub| match l {
+        0 => [max, 0, 0, 0],
+        7 => [0, 0, 0, edx7],
+        _ if l == leaf => levels
+            .get(sub as usize)
+            .map_or([0, 0, sub & 0xFF, 5], |&[a, b, c]| [a, b, c, 5]),
+        _ => [0; 4],
+    }
+}
+
+/// Two packages of three cores of two threads, as QEMU numbers them: each
+/// package's IDs start at a multiple of 8, so 6, 7, 14 and 15 are unused.
+const TWO_SOCKET_IDS: [u8; 12] = [0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13];
+
+fn two_socket_madt(extra: &[Vec<u8>]) -> Vec<u8> {
+    let mut entries: Vec<Vec<u8>> = (0u8..)
+        .zip(TWO_SOCKET_IDS)
+        .map(|(uid, id)| lapic(uid, id, 1))
+        .collect();
+    entries.extend_from_slice(extra);
+    // Revision 5 (ACPI 6.3) gives flags bit 1, online-capable, its meaning.
+    madt_table(5, 0xFEE0_0000, &entries)
+}
+
+/// QEMU's SRAT for that machine with `-m 128M` split into two 64 MiB nodes:
+/// package 0 and the low memory below the 640 KiB hole in domain 0,
+/// package 1 and the second 64 MiB in domain 1.
+fn two_node_numa_entries() -> Vec<Vec<u8>> {
+    let mut entries: Vec<Vec<u8>> = TWO_SOCKET_IDS
+        .iter()
+        .map(|&id| cpu_affinity(u32::from(id >= 8), id, 1))
+        .collect();
+    entries.push(memory_affinity(0, 0, 0xA_0000, 1));
+    entries.push(memory_affinity(0, 0x10_0000, 0x3F0_0000, 1));
+    entries.push(memory_affinity(1, 0x400_0000, 0x400_0000, 1));
+    entries
+}
+
+/// The platform tables plus an SRAT and SLIT, each left out when `None`.
+fn topo_acpi(madt: Vec<u8>, srat: Option<Vec<u8>>, slit: Option<Vec<u8>>) -> AcpiMemory {
+    let mut named = vec![(MADT_AT, madt)];
+    named.extend(srat.map(|t| (SRAT_AT, t)));
+    named.extend(slit.map(|t| (SLIT_AT, t)));
+    AcpiMemory::new(named)
+}
+
+/// The two `FOS_TOPO:` lines for these tables, read with this CPUID.
+fn topo_lines(mem: &AcpiMemory, cpuid: impl Fn(u32, u32) -> [u32; 4]) -> [String; 2] {
+    let platform = mem.discover().unwrap();
+    let tables = acpi::discover_topology(ACPI_RSDP_AT, |at, len| mem.read(at, len)).unwrap();
+    let madt = platform.madt.and_then(Result::ok);
+    let cpus = match &madt {
+        Some(m) => ApicLayout::read(cpuid)
+            .map_err(TopologyError::Layout)
+            .and_then(|layout| Topology::new(m, layout)),
+        None => Err(TopologyError::NoMadt),
+    };
+    let numa = match &madt {
+        Some(m) => Numa::new(m, &tables),
+        None => Ok(None),
+    };
+    let lines = topology::topology_lines("one", &cpus, &numa).unwrap();
+    lines.map(|l| l.as_str().to_string())
+}
+
+#[test]
+fn fos_m65l_x86_topology_reads_the_apic_id_layout_from_cpuid() {
+    // QEMU, two packages of three cores of two threads: one thread bit and
+    // two core bits, so ID 13 (0b1101) is package 1, core 2, thread 1.
+    let layout = ApicLayout::read(qemu_cpuid(3, 2, 9)).unwrap();
+    assert_eq!(
+        (
+            layout.leaf(),
+            layout.thread_bits(),
+            layout.core_bits(),
+            layout.reader()
+        ),
+        (0xB, 1, 2, 9)
+    );
+    assert!(!layout.hybrid());
+    assert_eq!(layout.place(13), (1, 2, 1));
+    assert_eq!(layout.place(8), (1, 0, 0));
+    assert_eq!(layout.place(5), (0, 2, 1));
+    // One thread per core: no thread bits.
+    let single = ApicLayout::read(qemu_cpuid(4, 1, 0)).unwrap();
+    assert_eq!((single.thread_bits(), single.core_bits()), (0, 2));
+    assert_eq!(single.place(7), (1, 3, 0));
+    // Leaf 0x1F wins when it names levels: SMT, core, then die, whose shift
+    // numbers the package. Without leaf 7's hybrid bit the tiers are uniform.
+    let dies = vec![[1, 2, 0x100], [4, 16, 0x201], [6, 64, 0x502]];
+    let wide = ApicLayout::read(cpuid_levels(0x1F, 0x1F, dies.clone(), 1 << 15)).unwrap();
+    assert_eq!(
+        (
+            wide.leaf(),
+            wide.thread_bits(),
+            wide.core_bits(),
+            wide.reader()
+        ),
+        (0x1F, 1, 5, 5)
+    );
+    assert!(wide.hybrid());
+    // Package 1, core 0b01101, thread 1.
+    assert_eq!(wide.place((1 << 6) | (0b01101 << 1) | 1), (1, 0b01101, 1));
+    // A leaf 0x1F that counts nothing at subleaf 0 falls back to 0xB.
+    let both = move |l: u32, s: u32| match l {
+        0 => [0x1F, 0, 0, 0],
+        0xB => qemu_cpuid(3, 2, 1)(l, s),
+        0x1F => [0, 0, s & 0xFF, 1],
+        _ => [0; 4],
+    };
+    assert_eq!(ApicLayout::read(both).unwrap().leaf(), 0xB);
+    // The first level need not be SMT: a core level alone has no thread bits.
+    let cores_only = ApicLayout::read(cpuid_levels(0xD, 0xB, vec![[3, 8, 0x200]], 0)).unwrap();
+    assert_eq!((cores_only.thread_bits(), cores_only.core_bits()), (0, 3));
+    // Only EAX bits 0-4 are a shift: the reserved bits above are dropped,
+    // and a shift may reach 16 bits and beyond.
+    let wide_ids = vec![[0xFFFF_FFE1, 2, 0x100], [17, 4, 0x201]];
+    let layout = ApicLayout::read(cpuid_levels(0xD, 0xB, wide_ids, 0)).unwrap();
+    assert_eq!((layout.thread_bits(), layout.core_bits()), (1, 16));
+    assert_eq!(layout.place(0x3_0001), (1, 0x8000, 1));
+    // Equal shifts at two levels are allowed: a die of one module.
+    let flat = vec![[1, 2, 0x100], [3, 8, 0x201], [3, 8, 0x302]];
+    assert_eq!(
+        ApicLayout::read(cpuid_levels(0x1F, 0x1F, flat, 0))
+            .unwrap()
+            .core_bits(),
+        2
+    );
+}
+
+#[test]
+fn fos_m65l_x86_topology_refuses_a_layout_cpuid_cannot_vouch_for() {
+    let refuse =
+        |max: u32, levels: Vec<[u32; 3]>| ApicLayout::read(cpuid_levels(max, 0xB, levels, 0));
+    let good = || vec![[1, 2, 0x100], [3, 6, 0x201]];
+    assert!(refuse(0xB, good()).is_ok());
+    // No leaf: the basic leaves stop below 0xB, or subleaf 0 counts nothing.
+    assert_eq!(refuse(0xA, good()), Err(LayoutError::NoLeaf));
+    assert_eq!(refuse(0xD, vec![[1, 0, 0x100]]), Err(LayoutError::NoLeaf));
+    // Subleaf 0 names no level though it counts processors.
+    assert_eq!(refuse(0xD, vec![[1, 2, 0x000]]), Err(LayoutError::Level(0)));
+    // A level that echoes another subleaf, repeats or falls below the last,
+    // is past die group, or counts nothing.
+    for bad in [[3, 6, 0x200], [3, 6, 0x101], [3, 6, 0x701], [3, 0, 0x201]] {
+        assert_eq!(
+            refuse(0xD, vec![[1, 2, 0x100], bad]),
+            Err(LayoutError::Level(1)),
+            "{bad:?}"
+        );
+    }
+    assert_eq!(
+        refuse(0xD, vec![[1, 2, 0x200], [3, 6, 0x101]]),
+        Err(LayoutError::Level(1))
+    );
+    // A shift below the last level's.
+    assert_eq!(
+        refuse(0xD, vec![[2, 2, 0x100], [1, 6, 0x201]]),
+        Err(LayoutError::Shift(1))
+    );
+    // Six rising levels end at subleaf 6 whatever it holds: no seventh is read.
+    let six: Vec<[u32; 3]> = (0..6).map(|i| [i + 1, 2, ((i + 1) << 8) | i]).collect();
+    let mut seven = six.clone();
+    seven.push([7, 2, (6 << 8) | 6]);
+    assert_eq!(refuse(0xD, six).map(|l| l.core_bits()), Ok(5));
+    assert_eq!(refuse(0xD, seven), Err(LayoutError::Level(6)));
+    // The lines name the refusal and its subleaf.
+    let mem = topo_acpi(two_socket_madt(&[]), None, None);
+    let level = cpuid_levels(0xD, 0xB, vec![[1, 2, 0x100], [3, 6, 0x101]], 0);
+    assert_eq!(
+        topo_lines(&mem, level)[0],
+        "FOS_TOPO:cpus arch=x86_64 attempt=one reason=cpuid_level subleaf=1 fail\n"
+    );
+    assert_eq!(
+        topo_lines(&mem, cpuid_levels(0xA, 0xB, good(), 0))[0],
+        "FOS_TOPO:cpus arch=x86_64 attempt=one reason=cpuid_no_leaf fail\n"
+    );
+}
+
+#[test]
+fn fos_m65l_x86_topology_places_qemu_processors_and_numa_nodes() {
+    let mem = topo_acpi(
+        two_socket_madt(&[]),
+        Some(srat_table(3, &two_node_numa_entries())),
+        Some(slit_table(2, &[10, 21, 21, 10])),
+    );
+    let platform = mem.discover().unwrap();
+    let madt = platform.madt.unwrap().unwrap();
+    let topology = Topology::new(&madt, ApicLayout::read(qemu_cpuid(3, 2, 0)).unwrap()).unwrap();
+    let places: Vec<_> = topology
+        .cpus()
+        .map(|c| (c.apic_id, c.package, c.core, c.thread))
+        .collect();
+    assert_eq!(places[5], (5, 0, 2, 1));
+    assert_eq!(places[6], (8, 1, 0, 0));
+    assert_eq!(places[11], (13, 1, 2, 1));
+    assert_eq!(
+        (
+            topology.cpus().count(),
+            topology.online(),
+            topology.packages(),
+            topology.cores()
+        ),
+        (12, 12, 2, 6)
+    );
+    let tables = acpi::discover_topology(ACPI_RSDP_AT, |at, len| mem.read(at, len)).unwrap();
+    let numa = Numa::new(&madt, &tables).unwrap().unwrap();
+    assert_eq!(numa.domains().collect::<Vec<_>>(), [0, 1]);
+    assert_eq!((numa.cpus(0), numa.cpus(1), numa.cpus(2)), (6, 6, 0));
+    assert_eq!((numa.memory(0), numa.memory(1)), (0x3FA_0000, 0x400_0000));
+    assert_eq!(
+        (
+            numa.distance(0, 1),
+            numa.distance(1, 1),
+            numa.distance(2, 0)
+        ),
+        (Some(21), Some(10), None)
+    );
+    assert_eq!(
+        topo_lines(&mem, qemu_cpuid(3, 2, 0)),
+        [
+            "FOS_TOPO:cpus arch=x86_64 attempt=one leaf=0xb thread_bits=1 core_bits=2 cpus=12 online=12 \
+             packages=2 cores=6 boot=0 tiers=uniform ok\n",
+            "FOS_TOPO:numa arch=x86_64 attempt=one nodes=2 ids=0,1 cpus=6,6 memory=0x3fa0000,0x4000000 \
+             distances=10,21/21,10 ok\n",
+        ]
+    );
+    // q35 by default: one processor, no SRAT.
+    let one = topo_acpi(madt_table(1, 0xFEE0_0000, &[lapic(0, 0, 1)]), None, None);
+    assert_eq!(
+        topo_lines(&one, qemu_cpuid(1, 1, 0)),
+        [
+            "FOS_TOPO:cpus arch=x86_64 attempt=one leaf=0xb thread_bits=0 core_bits=0 cpus=1 online=1 \
+             packages=1 cores=1 boot=0 tiers=uniform ok\n",
+            "FOS_TOPO:numa arch=x86_64 attempt=one nodes=1 srat=none ok\n",
+        ]
+    );
+}
+
+#[test]
+fn fos_m65l_x86_topology_counts_what_the_tables_hold_and_refuses_what_they_cannot_place() {
+    let srat = |entries: &[Vec<u8>]| Some(srat_table(3, entries));
+    let numa_line = |madt: Vec<u8>, srat: Option<Vec<u8>>, slit: Option<Vec<u8>>| {
+        topo_lines(&topo_acpi(madt, srat, slit), qemu_cpuid(3, 2, 0))[1].clone()
+    };
+    let head = "FOS_TOPO:numa arch=x86_64 attempt=one ";
+    // An online-capable processor (flags bit 1) is listed but not online; a
+    // disabled one is not listed. ID 14 is package 1, core 3, thread 0, in
+    // a domain of its own with no memory.
+    let extra = [lapic(12, 14, 2), lapic(13, 15, 0)];
+    let mut entries = two_node_numa_entries();
+    entries.push(cpu_affinity(2, 14, 1));
+    let mem = topo_acpi(two_socket_madt(&extra), srat(&entries), None);
+    let platform = mem.discover().unwrap();
+    let madt = platform.madt.unwrap().unwrap();
+    let topology = Topology::new(&madt, ApicLayout::read(qemu_cpuid(3, 2, 0)).unwrap()).unwrap();
+    let waiting: Vec<_> = topology
+        .cpus()
+        .filter(|c| !c.online)
+        .map(|c| c.apic_id)
+        .collect();
+    assert_eq!(waiting, [14]);
+    let [cpus, numa] = topo_lines(&mem, qemu_cpuid(3, 2, 0));
+    assert!(
+        cpus.contains(" cpus=13 online=12 packages=2 cores=7 "),
+        "{cpus}"
+    );
+    // Without a SLIT there are no distances.
+    assert_eq!(
+        numa,
+        format!(
+            "{head}nodes=3 ids=0,1,2 cpus=6,6,1 memory=0x3fa0000,0x4000000,0x0 distances=none ok\n"
+        )
+    );
+    // Hot-pluggable memory is not counted, a domain holding only memory is
+    // a node, and the SLIT's rows are read in order. Four nodes are all
+    // listed.
+    let mut entries = two_node_numa_entries();
+    entries.push(memory_affinity(1, 0x800_0000, 0x800_0000, 0b11));
+    entries.push(memory_affinity(3, 0x1000_0000, 0x10_0000, 1));
+    entries.push(memory_affinity(2, 0x2000_0000, 0x20_0000, 1));
+    let slit = slit_table(
+        4,
+        &[
+            10, 21, 31, 41, 22, 10, 32, 42, 31, 33, 10, 43, 41, 42, 44, 10,
+        ],
+    );
+    let mem = topo_acpi(two_socket_madt(&[]), srat(&entries), Some(slit));
+    let tables = acpi::discover_topology(ACPI_RSDP_AT, |at, len| mem.read(at, len)).unwrap();
+    let numa = Numa::new(&mem.discover().unwrap().madt.unwrap().unwrap(), &tables)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            numa.cpus(3),
+            numa.cpus(64),
+            numa.distance(1, 0),
+            numa.distance(0, 4)
+        ),
+        (0, 0, Some(22), None)
+    );
+    assert_eq!(
+        topo_lines(&mem, qemu_cpuid(3, 2, 0))[1],
+        format!(
+            "{head}nodes=4 ids=0,1,2,3 cpus=6,6,0,0 memory=0x3fa0000,0x4000000,0x200000,0x100000 \
+             distances=10,21,31,41/22,10,32,42/31,33,10,43/41,42,44,10 ok\n"
+        )
+    );
+    // Five nodes: four listed, one more.
+    let mut entries = two_node_numa_entries();
+    entries.extend((2..5).map(|d| memory_affinity(d, 0x1000_0000 * u64::from(d), 0x10_0000, 1)));
+    let line = numa_line(two_socket_madt(&[]), srat(&entries), None);
+    assert!(line.ends_with(" ids=0,1,2,3 cpus=6,6,0,0 memory=0x3fa0000,0x4000000,0x100000,0x100000 distances=none more=1 ok\n"), "{line}");
+    assert!(line.starts_with(&format!("{head}nodes=5 ")), "{line}");
+    // A processor the SRAT does not place, a domain the SLIT has no row
+    // for, and either table refused: NUMA is unknown.
+    let mut entries = two_node_numa_entries();
+    entries.remove(11);
+    assert_eq!(
+        numa_line(two_socket_madt(&[]), srat(&entries), None),
+        format!("{head}reason=srat_unplaced apic=13 fail\n")
+    );
+    assert_eq!(
+        numa_line(
+            two_socket_madt(&[]),
+            srat(&two_node_numa_entries()),
+            Some(slit_table(1, &[10]))
+        ),
+        format!("{head}reason=slit_short domain=1 fail\n")
+    );
+    let mut bad = srat_table(3, &two_node_numa_entries());
+    bad[9] ^= 1;
+    assert_eq!(
+        numa_line(two_socket_madt(&[]), Some(bad), None),
+        format!("{head}reason=srat_checksum fail\n")
+    );
+    let mut entries = two_node_numa_entries();
+    entries.push(memory_affinity(0, 0x10_0000, 0, 1));
+    assert_eq!(
+        numa_line(two_socket_madt(&[]), srat(&entries), None),
+        format!(
+            "{head}reason=srat_value offset={:#x} fail\n",
+            48 + 12 * 16 + 3 * 40 + 16
+        )
+    );
+    assert_eq!(
+        numa_line(
+            two_socket_madt(&[]),
+            srat(&two_node_numa_entries()),
+            Some(slit_table(2, &[10, 21, 21, 9]))
+        ),
+        format!("{head}reason=slit_value offset={:#x} fail\n", 44 + 3)
+    );
+    // No SRAT: one node, whatever the SLIT says.
+    assert_eq!(
+        numa_line(two_socket_madt(&[]), None, Some(slit_table(1, &[9]))),
+        format!("{head}nodes=1 srat=none ok\n")
+    );
+}
+
+#[test]
+fn fos_m65l_x86_topology_needs_the_reading_processor_online_in_the_madt() {
+    let cpus_line = |madt: Vec<u8>, reader: u32| {
+        topo_lines(&topo_acpi(madt, None, None), qemu_cpuid(3, 2, reader))[0].clone()
+    };
+    let head = "FOS_TOPO:cpus arch=x86_64 attempt=one ";
+    assert!(cpus_line(two_socket_madt(&[]), 13).ends_with(" boot=13 tiers=uniform ok\n"));
+    // ID 6 is not listed; ID 14 is listed but only online-capable.
+    assert_eq!(
+        cpus_line(two_socket_madt(&[]), 6),
+        format!("{head}reason=boot_unlisted apic=6 fail\n")
+    );
+    assert_eq!(
+        cpus_line(two_socket_madt(&[lapic(12, 14, 2)]), 14),
+        format!("{head}reason=boot_unlisted apic=14 fail\n")
+    );
+    // No MADT: nothing to place, and no NUMA to give.
+    let none = AcpiMemory::new(vec![(SRAT_AT, srat_table(3, &two_node_numa_entries()))]);
+    assert_eq!(
+        topo_lines(&none, qemu_cpuid(3, 2, 0)),
+        [
+            format!("{head}reason=no_madt fail\n"),
+            "FOS_TOPO:numa arch=x86_64 attempt=one nodes=1 srat=none ok\n".to_string()
+        ]
+    );
+    // A hybrid part's tiers stay unread until each core reports its type.
+    let hybrid = cpuid_levels(0xD, 0xB, vec![[1, 2, 0x100], [3, 6, 0x201]], 1 << 15);
+    let madt = madt_table(1, 0xFEE0_0000, &[lapic(0, 5, 1)]);
+    assert!(
+        topo_lines(&topo_acpi(madt, None, None), hybrid)[0].ends_with(" boot=5 tiers=unread ok\n")
+    );
+    // An attempt the boot log cannot carry prints nothing.
+    let cpus = Err(TopologyError::NoMadt);
+    assert!(topology::topology_lines("bad attempt", &cpus, &Ok(None)).is_err());
 }

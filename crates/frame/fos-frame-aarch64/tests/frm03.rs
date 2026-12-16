@@ -1036,6 +1036,26 @@ fn virt_config(base: u64) -> BTreeMap<u64, u32> {
     space
 }
 
+/// The capabilities QEMU gives a virtio function, written into `space` for the
+/// function whose configuration starts at `page`: MSI-X at 0x98 with `vectors`
+/// entries, its table at BAR1 + 0 and pending bits at BAR1 + 0x800, then the
+/// PCI_CFG, notify, device, ISR and common vendor capabilities down to 0x40.
+fn virtio_caps(space: &mut std::collections::BTreeMap<u64, u32>, page: u64, vectors: u32) {
+    space.insert(page + 0x34, 0x98);
+    space.insert(page + 0x98, 0x11 | (0x84 << 8) | ((vectors - 1) << 16));
+    space.insert(page + 0x9C, 1);
+    space.insert(page + 0xA0, 0x801);
+    for (at, next, len, kind) in [
+        (0x84u64, 0x70u32, 0x14u32, 5u32),
+        (0x70, 0x60, 0x14, 2),
+        (0x60, 0x50, 0x10, 4),
+        (0x50, 0x40, 0x10, 3),
+        (0x40, 0, 0x10, 1),
+    ] {
+        space.insert(page + at, 0x09 | (next << 8) | (len << 16) | (kind << 24));
+    }
+}
+
 #[test]
 fn fos_op9q_arm_ecam_windows_map_device_list_and_quiesce_virt() {
     use fos_frame_aarch64::ecam::{
@@ -1188,6 +1208,29 @@ fn fos_op9q_arm_ecam_windows_map_device_list_and_quiesce_virt() {
             Err(DiscoveryError::UnsupportedStructure),
             "{name}"
         );
+    }
+    // A property running past the structure block, a `compatible` cut
+    // before its NUL, and a tree shorter than its header says are truncated:
+    // refused before any window is taken.
+    let whole = build_dtb_with(std::slice::from_ref(&good));
+    assert_eq!(parse_dtb(&whole).unwrap().ecam[0], Some(virt));
+    let value = whole
+        .windows(22)
+        .position(|w| w == b"pci-host-ecam-generic ")
+        .unwrap();
+    // A property's length word sits eight bytes before its value.
+    let truncated = |len: u32| {
+        let mut t = whole.clone();
+        t[value - 8..value - 4].copy_from_slice(&len.to_be_bytes());
+        t
+    };
+    assert_eq!(parse_dtb(&truncated(22)), Ok(parsed));
+    for (name, cut) in [
+        ("past the block", truncated(0x1000)),
+        ("no NUL", truncated(21)),
+        ("short tree", whole[..whole.len() - 4].to_vec()),
+    ] {
+        assert_eq!(parse_dtb(&cut), Err(DiscoveryError::Truncated), "{name}");
     }
     // Two owners for one bus or one page, and a ninth window, are refused.
     let alias = node(Some(reg.clone()), Some(buses.clone()), Some(be32(&[1])));
@@ -1600,10 +1643,12 @@ fn fos_op9q_arm_ecam_windows_map_device_list_and_quiesce_virt() {
 
 #[test]
 fn fos_op9q_arm_claim_maps_virtio_blk_bars_and_decodes_memory() {
-    use fos_frame_aarch64::ecam::{ScanError, arp_line, claim, claim_line, nic_line};
+    use fos_frame_aarch64::ecam::{
+        ScanError, arp_line, caps_line, claim, claim_line, console_line, nic_line, printed_line,
+    };
     use fos_frame_aarch64::mmu::REMAP_GIGABYTE;
-    use fos_frame_pci::{Arp, VIRTIO_BLK, VIRTIO_NET};
-    use fos_frame_pci::{Bar, ClaimError, Ecam};
+    use fos_frame_pci::{Arp, Printed, VIRTIO_BLK, VIRTIO_CONSOLE, VIRTIO_NET};
+    use fos_frame_pci::{Bar, CapabilityError, ClaimError, Ecam};
     use std::cell::RefCell;
 
     let root = 0x4100_0000;
@@ -1633,6 +1678,7 @@ fn fos_op9q_arm_claim_maps_virtio_blk_bars_and_decodes_memory() {
     let blk = virt.base + (1 << 15);
     let mut space = virt_config(virt.base);
     space.insert(blk + 4, 0x0010_0001);
+    virtio_caps(&mut space, blk, 5);
     // A network function at 00:02.0 for the second claim: BAR1 beside the
     // disk's, BAR4 in the disk's 2 MiB just past the disk's BAR4.
     let net = virt.base + (2 << 15);
@@ -1646,6 +1692,19 @@ fn fos_op9q_arm_claim_maps_virtio_blk_bars_and_decodes_memory() {
         (0x24, 0xFFFF_FFFF),
     ] {
         writable.insert(net + offset, mask);
+    }
+    // A console at 00:03.0 for the third claim: BAR1 beside the network
+    // function's, BAR4 in the same 2 MiB.
+    let con = virt.base + (3 << 15);
+    for (offset, mask) in [
+        (0x10u64, 0x0000_FFE0u32),
+        (0x14, 0xFFFF_F000),
+        (0x18, 0),
+        (0x1C, 0),
+        (0x20, 0xFFFF_C000),
+        (0x24, 0xFFFF_FFFF),
+    ] {
+        writable.insert(con + offset, mask);
     }
     for (offset, value, mask) in [
         (0x10u64, 0x0000_0001u32, 0x0000_FFC0u32),
@@ -1930,6 +1989,7 @@ fn fos_op9q_arm_claim_maps_virtio_blk_bars_and_decodes_memory() {
     ] {
         both.insert(net + offset, value);
     }
+    virtio_caps(&mut both, net, 6);
     let mut t = copy_arm(&tables);
     let (disk, _, after_disk) = run(&mut t, MAIR_VALUE, &[Some(virt)], &both);
     assert_eq!(disk.unwrap().unwrap().function.at.device, 1);
@@ -1959,6 +2019,90 @@ fn fos_op9q_arm_claim_maps_virtio_blk_bars_and_decodes_memory() {
             .filter_map(|&(a, v)| v.map(|_| a))
             .all(|a| a == net + 4 || (net + 0x10..=net + 0x24).contains(&a))
     );
+
+    // The console, claimed after the network function by its own IDs: its
+    // BARs share the blocks the disk's claim mapped, so it too is reached in
+    // place and no entry changes. Only its own BAR and command dwords are
+    // written.
+    let mut all = after_nic.clone();
+    for (offset, value) in [
+        (0u64, 0x1003_1AF4u32),
+        (4, 0x0010_0001),
+        (8, 0x0780_0000),
+        (0xC, 0),
+        (0x10, 0x0000_0081),
+        (0x14, 0x1000_2000),
+        (0x18, 0),
+        (0x1C, 0),
+        (0x20, 0x0000_800C),
+        (0x24, 0x0000_0080),
+    ] {
+        all.insert(con + offset, value);
+    }
+    virtio_caps(&mut all, con, 7);
+    let with_nic = copy_arm(&t);
+    let (console, log, after_console) =
+        run_ids(&mut t, MAIR_VALUE, &[Some(virt)], &all, &VIRTIO_CONSOLE);
+    let console = console.unwrap().unwrap();
+    assert_eq!(
+        (console.function.at.device, console.function.device),
+        (3, 0x1003)
+    );
+    assert_eq!(console.function.class, 0x07_80_00);
+    assert_eq!(
+        console.mapped,
+        [
+            None,
+            Some(0x1000_2000),
+            None,
+            None,
+            Some(remap + 0x8000),
+            None
+        ]
+    );
+    assert!(same_arm(&t, &with_nic));
+    let mut decoded = all.clone();
+    decoded.insert(con + 4, 0x0010_0003);
+    assert_eq!(after_console, decoded);
+    assert!(
+        log.iter()
+            .filter_map(|&(a, v)| v.map(|_| a))
+            .all(|a| a == con + 4 || (con + 0x10..=con + 0x24).contains(&a))
+    );
+    let mut t = copy_arm(&tables);
+    let (result, log, _) = run_ids(
+        &mut t,
+        MAIR_VALUE,
+        &[Some(virt)],
+        &after_nic,
+        &VIRTIO_CONSOLE,
+    );
+    assert_eq!(result, Ok(None));
+    assert!(log.iter().all(|&(_, v)| v.is_none()));
+    assert_eq!(
+        console_line("v-1", Ok(Some(&console))).unwrap().as_str(),
+        "FOS_PCI:console arch=aarch64 attempt=v-1 at=0000:00:03.0 id=1af4:1003 \
+         bar1=0x10002000+0x1000@0x10002000 bar4=0x8000008000+0x4000@0x7fc0008000 command=0x0003 ok\n"
+    );
+    let printed = Printed {
+        bytes: 46,
+        digest: 0xFEED,
+    };
+    assert_eq!(
+        printed_line("v-1", Ok(Some((&console, printed))))
+            .unwrap()
+            .as_str(),
+        "FOS_PCI:printed arch=aarch64 attempt=v-1 at=0000:00:03.0 bytes=46 \
+         fnv1a64=000000000000feed ok\n"
+    );
+    assert_eq!(
+        printed_line("v-1", Err("console_refused"))
+            .unwrap()
+            .as_str(),
+        "FOS_PCI:printed arch=aarch64 attempt=v-1 reason=console_refused fail\n"
+    );
+    assert!(console_line("", Ok(None)).is_err());
+    assert!(printed_line("", Ok(None)).is_err());
     let mut t = copy_arm(&tables);
     let (result, log, _) = run_ids(&mut t, MAIR_VALUE, &[Some(virt)], &space, &VIRTIO_NET);
     assert_eq!(result, Ok(None));
@@ -2009,4 +2153,38 @@ fn fos_op9q_arm_claim_maps_virtio_blk_bars_and_decodes_memory() {
         );
     }
     assert!(claim_line("", Ok(None)).is_err());
+    assert_eq!(
+        caps_line("v-1", Ok(Some(&c))).unwrap().as_str(),
+        "FOS_PCI:caps arch=aarch64 attempt=v-1 at=0000:00:01.0 caps=11,09,09,09,09,09 \
+         msix=5 table=bar1+0x0 pba=bar1+0x800 ok\n"
+    );
+    assert_eq!(
+        caps_line("v-1", Ok(Some(&nic))).unwrap().as_str(),
+        "FOS_PCI:caps arch=aarch64 attempt=v-1 at=0000:00:02.0 caps=11,09,09,09,09,09 \
+         msix=6 table=bar1+0x0 pba=bar1+0x800 ok\n"
+    );
+    assert_eq!(
+        caps_line("v-1", Ok(Some(&console))).unwrap().as_str(),
+        "FOS_PCI:caps arch=aarch64 attempt=v-1 at=0000:00:03.0 caps=11,09,09,09,09,09 \
+         msix=7 table=bar1+0x0 pba=bar1+0x800 ok\n"
+    );
+    assert_eq!(
+        caps_line("v-1", Ok(None)).unwrap().as_str(),
+        "FOS_PCI:caps arch=aarch64 attempt=v-1 at=none ok\n"
+    );
+    assert!(caps_line("", Ok(None)).is_err());
+
+    // A capability list that loops refuses the claim: memory decoding goes
+    // back off and every register is as it was.
+    let mut looping = space.clone();
+    looping.insert(blk + 0x40, 0x0110_8409);
+    let mut t = copy_arm(&tables);
+    let (result, _, after) = run(&mut t, MAIR_VALUE, &[Some(virt)], &looping);
+    let refused = ScanError::Claim(ClaimError::Capabilities(CapabilityError::Loop(0x84)));
+    assert_eq!(result, Err(refused));
+    assert_eq!(after, looping);
+    assert_eq!(
+        caps_line("v-1", Err(refused)).unwrap().as_str(),
+        "FOS_PCI:caps arch=aarch64 attempt=v-1 reason=caps_loop fail\n"
+    );
 }

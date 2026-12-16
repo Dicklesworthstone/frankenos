@@ -12,12 +12,14 @@
 #![no_std]
 #![deny(unsafe_code)]
 
+pub mod acpi;
 pub mod cpuid;
 pub mod ecam;
 pub mod entropy;
 pub mod idt;
 pub mod markers;
 pub mod paging;
+pub mod topology;
 pub mod user;
 
 #[cfg(all(target_arch = "x86_64", target_os = "uefi"))]
@@ -37,6 +39,9 @@ pub struct HandoffConfig<'a> {
     /// The MCFG's ECAM windows, read through the ACPI root before
     /// `ExitBootServices`. None without ACPI or MCFG.
     pub ecam: [Option<fos_frame_pci::Ecam>; fos_frame_pci::MAX_ECAM],
+    /// The FADT allows MSI (`acpi::Platform::msi_allowed`). False without
+    /// ACPI; then no device interrupt is routed by message.
+    pub msi: bool,
     /// Page-aligned executable `.text` range `[text_start, text_end)` from the PE/COFF image.
     pub text_start: u64,
     pub text_end: u64,

@@ -4,16 +4,18 @@
 //! restored. Simulated evidence only.
 
 use fos_frame_pci::{
-    Arp, Bar, COMMAND_BUS_MASTER, COMMAND_INTX_DISABLE, COMMAND_IO, COMMAND_MEMORY, Claim,
-    ClaimError, ConfigRead, ConfigSpace, DISK_PAGES, Device, Disk, Ecam, Function, Isolation, Lent,
-    LentNic, MAX_ECAM, MAX_FUNCTIONS, NIC_PAGES, Nic, PageAccess, PciError, Port, Present,
-    QuiesceError, SECTOR, VIRTIO_BLK, VIRTIO_NET, Volume, Written, claim, config_bytes,
-    discover_mcfg, enumerate, fnv1a64, isolation, parse_mcfg, quiesce, requester_id, set_command,
-    size_bars, write_arp, write_claim, write_data, write_nic, write_quiesce, write_read,
-    write_volume,
+    Arp, Bar, COMMAND_BUS_MASTER, COMMAND_INTX_DISABLE, COMMAND_IO, COMMAND_MEMORY, CONSOLE_PAGES,
+    Capabilities, CapabilityError, Claim, ClaimError, ConfigRead, ConfigSpace, Console, DISK_PAGES,
+    Delivered, Device, Disk, Ecam, Function, Isolation, Lent, LentConsole, LentNic,
+    MAX_CAPABILITIES, MAX_ECAM, MAX_FUNCTIONS, Msix, MsixRange, MsixRoute, NIC_PAGES, Nic,
+    PageAccess, PciError, Port, Present, Printed, QuiesceError, RouteError, SECTOR, VIRTIO_BLK,
+    VIRTIO_CONSOLE, VIRTIO_NET, Volume, Written, capabilities, claim, config_bytes, discover_mcfg,
+    enumerate, fnv1a64, isolation, msix_placement, parse_mcfg, quiesce, requester_id, set_command,
+    size_bars, write_arp, write_caps, write_claim, write_console_claim, write_data, write_irq,
+    write_nic, write_printed, write_quiesce, write_read, write_volume,
 };
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A memory BAR's writable bits for a power-of-two size.
 fn mem_mask(len: u64) -> u64 {
@@ -30,10 +32,15 @@ struct Func {
     lying: bool,
     /// Command bits hardwired to the given values: (mask, value).
     stuck: (u32, u32),
+    /// How many command writes land before `stuck` holds.
+    stuck_from: usize,
+    command_writes: usize,
     /// Removed from the bus by its next command write.
     vanish: bool,
     /// Extended configuration space from 0x100; anything else reads 0.
     ext: BTreeMap<u16, u32>,
+    /// The MSI-X capability's dword and the bits of it a write changes.
+    msix: Option<(u16, u32)>,
 }
 
 impl Func {
@@ -51,8 +58,11 @@ impl Func {
             lie: None,
             lying: false,
             stuck: (0, 0),
+            stuck_from: 0,
+            command_writes: 0,
             vanish: false,
             ext: BTreeMap::new(),
+            msix: None,
         }
     }
 
@@ -146,7 +156,12 @@ impl ConfigSpace for Bus {
                 // Status error bits are write-one-to-clear and the rest are
                 // read-only; command takes the low half.
                 let status = (func.regs[1] >> 16) & !(value >> 16 & STATUS_RW1C);
-                let (mask, fixed) = func.stuck;
+                let (mask, fixed) = if func.command_writes >= func.stuck_from {
+                    func.stuck
+                } else {
+                    (0, 0)
+                };
+                func.command_writes += 1;
                 let command = (value & 0xFFFF & !mask) | (fixed & mask);
                 func.regs[1] = (status << 16) | command;
                 if func.vanish {
@@ -165,9 +180,14 @@ impl ConfigSpace for Bus {
                 let w = func.bar_writable[reg - 4];
                 func.regs[reg] = (value & w) | (func.regs[reg] & !w);
             }
-            _ => self
-                .violations
-                .push(format!("unexpected write {offset:#x}")),
+            _ => match func.msix {
+                Some((at, w)) if offset == at => {
+                    func.regs[reg] = (value & w) | (func.regs[reg] & !w)
+                }
+                _ => self
+                    .violations
+                    .push(format!("unexpected write {offset:#x}")),
+            },
         }
     }
 }
@@ -533,7 +553,19 @@ fn frm10_hostile_bars_are_refused_and_restored() {
     unaligned.lie = Some((1, 0xFFFF_E000));
     let mut no_size = rng().mem32(1, 0xFEB0_0000, 0x1000);
     no_size.lie = Some((1, 0x0000_0000));
-    let cases: [(&str, Func, PciError); 6] = [
+    // Memory decoding that will not switch off: no BAR is probed.
+    let mut decoding = rng().mem32(1, 0xFEB0_0000, 0x1000);
+    decoding.stuck = (0x2, 0x2);
+    let cases: [(&str, Func, PciError); 7] = [
+        (
+            "decoding stuck on",
+            decoding,
+            PciError::CommandStuck {
+                at: RNG,
+                wanted: 0x0004,
+                read: 0x0006,
+            },
+        ),
         ("size not a power of two", odd, PciError::BarSize(1)),
         (
             "base unaligned to size",
@@ -565,6 +597,14 @@ fn frm10_hostile_bars_are_refused_and_restored() {
         assert_eq!(bus.funcs[&RNG].regs, before, "{name}: everything restored");
         assert_eq!(bus.violations, Vec::<String>::new(), "{name}");
     }
+    // A function gone at the write that switches decoding off is reported
+    // gone, and nothing more is written to it.
+    let mut gone = Bus::default();
+    let mut vanishing = rng().mem32(1, 0xFEB0_0000, 0x1000);
+    vanishing.vanish = true;
+    gone.funcs.insert(RNG, vanishing);
+    assert_eq!(size_bars(&mut gone, RNG), Err(PciError::Absent(RNG)));
+    assert_eq!(gone.violations, Vec::<String>::new());
     // A BAR that reads back no size bits is absent, not an error.
     let mut bus = Bus::default();
     bus.funcs.insert(RNG, no_size);
@@ -907,6 +947,9 @@ fn frm10_claim_sizes_maps_and_decodes_the_first_virtio_blk() {
             decoded[1] = 0x2010_0003;
             decoded
         }),
+        // The status register names a list, but its pointer is 0.
+        capabilities: Capabilities::NONE,
+        msix: None,
     };
     assert_eq!(result, Ok(Some(want)));
     assert_eq!(offered, [bars[1].unwrap(), bars[4].unwrap()]);
@@ -1088,6 +1131,8 @@ fn frm10_claim_sizes_maps_and_decodes_the_first_virtio_blk() {
         mapped: [Some(0x8000_0000); 6],
         command: 0xFFFF,
         config: [0xFF; 256],
+        capabilities: Capabilities::NONE,
+        msix: None,
     };
     let mut out = String::new();
     write_claim(&mut out, "aarch64", &"y".repeat(64), Ok(Some(&widest))).unwrap();
@@ -1771,6 +1816,16 @@ struct Seen {
     mmio: Vec<(u64, u8, Option<u32>)>,
     pages: BTreeMap<u64, [u8; 4096]>,
     page_log: Vec<(u64, String)>,
+    /// Configuration writes in the window, in order.
+    config: Vec<(u64, u32)>,
+    /// Device memory that holds what is written, such as an MSI-X table;
+    /// a frozen address ignores writes.
+    memory: BTreeMap<u64, u32>,
+    frozen: BTreeSet<u64>,
+    /// What waiting for the routed interrupt returns, and how often it was
+    /// asked.
+    irqs: Option<u64>,
+    waits: usize,
 }
 
 struct ModelPort<'b> {
@@ -1807,13 +1862,31 @@ impl Port for ModelPort<'_> {
             return match store {
                 None => (self.read)(va),
                 Some(value) => {
+                    self.seen.borrow_mut().config.push((va, value));
                     (self.write)(va, value);
                     0
                 }
             };
         }
-        self.seen.borrow_mut().mmio.push((va, len, store));
+        let mut seen = self.seen.borrow_mut();
+        seen.mmio.push((va, len, store));
+        if seen.memory.contains_key(&va) {
+            match store {
+                Some(value) if !seen.frozen.contains(&va) => {
+                    seen.memory.insert(va, value);
+                }
+                Some(_) => {}
+                None => return seen.memory[&va],
+            }
+            return 0;
+        }
         0x5A5A_5A5A >> (32 - 8 * u32::from(len))
+    }
+
+    fn wait_interrupt(&mut self) -> Option<u64> {
+        let mut seen = self.seen.borrow_mut();
+        seen.waits += 1;
+        seen.irqs
     }
 
     fn page(&mut self, va: u64, access: PageAccess<'_>) {
@@ -1875,6 +1948,8 @@ fn lent_claim(blk: Function) -> Claim {
         mapped: [None, None, None, None, Some(0x7F_C000_0000), None],
         command: 0x0003,
         config: [0; 256],
+        capabilities: Capabilities::NONE,
+        msix: None,
     }
 }
 
@@ -2079,6 +2154,325 @@ fn frm10_lent_disk_reaches_only_what_it_checked() {
     assert_eq!(port.pages[&0x4000_2000], [0xAA; 4096]);
 }
 
+#[test]
+fn frm10_lent_function_traps_a_doorbell_sharing_an_msix_page() {
+    // virt's disk with its MSI-X table (5 vectors) at BAR4's start and its
+    // pending bits at 0x800: a doorbell at 0x100 shares their page.
+    let blk = at(0, 1, 0);
+    let mut c = lent_claim(blk);
+    c.mapped[1] = Some(0x1000_0000);
+    let bar4 = 0x80_0000_0000;
+    c.msix = Some(Msix {
+        at: 0x98,
+        control: 4,
+        vectors: 5,
+        table: range(4, 0, 80),
+        pba: range(4, 0x800, 8),
+    });
+    let reached = |pa: u64, len: u8| c.register(pa, len).map(|va| va - 0x7F_C000_0000);
+    // The doorbell and every register beside the two structures are reached,
+    // through the same check as any other.
+    for (pa, len) in [
+        (0x100, 4),
+        (0x50, 4),
+        (0x50, 1),
+        (0x7FC, 4),
+        (0x808, 4),
+        (0xFFC, 4),
+    ] {
+        assert_eq!(reached(bar4 + pa, len), Some(pa), "{pa:#x}");
+    }
+    // No byte of the table or of the pending bits is: not its first, not its
+    // last, not one a wider register only overlaps.
+    for (pa, len) in [
+        (0, 1),
+        (0, 4),
+        (0x4C, 4),
+        (0x4F, 1),
+        (0x4E, 2),
+        (0x800, 4),
+        (0x804, 4),
+        (0x807, 1),
+    ] {
+        assert_eq!(reached(bar4 + pa, len), None, "{pa:#x}");
+    }
+    // The structures are kept only in their own BAR: BAR1's first bytes are
+    // reached.
+    assert_eq!(c.register(0x1000_0000, 4), Some(0x1000_0000));
+    let mut in_bar1 = c;
+    in_bar1.msix = in_bar1.msix.map(|m| Msix {
+        table: range(1, 0, 80),
+        ..m
+    });
+    assert_eq!(in_bar1.register(0x1000_0000, 4), None);
+    assert_eq!(in_bar1.register(bar4, 4), Some(0x7F_C000_0000));
+    // Placement keeps both 8-byte aligned; a claim built by hand off that
+    // boundary still keeps a register from reaching into one.
+    let mut odd = c;
+    odd.msix = odd.msix.map(|m| Msix {
+        pba: range(4, 0x802, 8),
+        ..m
+    });
+    assert_eq!(odd.register(bar4 + 0x800, 4), None);
+    assert_eq!(odd.register(bar4 + 0x7FC, 4), Some(0x7F_C000_07FC));
+    // Were the structure's BAR gone, nothing would be reached.
+    let mut gone = c;
+    gone.bars[4] = None;
+    assert_eq!(gone.register(0x1000_0000, 4), None);
+    // Through the loan the doorbell write reaches the device; the table and
+    // pending bits never reach the port, read or write.
+    let mut bus = Bus::default();
+    bus.funcs.insert(blk, virt_blk());
+    let cell = RefCell::new(bus);
+    let record = seen(&[]);
+    let mut lent = Lent::new(c, LENT, model(&cell, &record)).unwrap();
+    assert_eq!(lent.write(bar4 + 0x100, 2, 1), Some(()));
+    assert_eq!(lent.write(bar4 + 0xC, 4, 1), None);
+    assert_eq!(lent.read(bar4 + 0x800, 4), None);
+    assert_eq!(lent.write(bar4 + 0x800, 4, 0), None);
+    drop(lent);
+    assert_eq!(record.into_inner().mmio, [(0x7F_C000_0100, 2, Some(1))]);
+}
+
+/// virt's disk with QEMU's MSI-X (5 vectors, table at BAR1's start, the
+/// enable and function-mask bits writable), the table at reset (every entry
+/// masked) where Frame maps it, and its claim.
+fn msix_disk(blk: Function) -> (Func, BTreeMap<u64, u32>, Claim) {
+    let mut config = [0u8; 256];
+    qemu_caps(&mut config, 5);
+    let mut func = with_config(virt_blk(), &config);
+    func.msix = Some((0x98, 0xC000_0000));
+    let reset = (0..5u64)
+        .flat_map(|entry| {
+            (0..4u64).map(move |dword| (MSIX_TABLE + entry * 16 + dword * 4, u32::from(dword == 3)))
+        })
+        .collect();
+    let mut c = lent_claim(blk);
+    c.config = config;
+    c.capabilities = capabilities(&config).unwrap();
+    c.msix = msix_placement(&config, &c.capabilities, &c.bars).unwrap();
+    (func, reset, c)
+}
+
+/// Where Frame maps the disk's MSI-X table: BAR1, to itself.
+const MSIX_TABLE: u64 = 0x1000_0000;
+
+#[test]
+fn frm10_loan_routes_one_msix_entry_and_masks_it_again_at_close() {
+    let blk = at(0, 1, 0);
+    let route = MsixRoute {
+        entry: 2,
+        address: 0xFEE0_0000,
+        data: 0x40,
+    };
+    let entry = MSIX_TABLE + 2 * 16;
+    let cap = window().address(blk, 0x98).unwrap();
+    // A fresh loan of the disk, its bus and what its port saw.
+    let fresh = |tweak: &dyn Fn(&mut Func, &mut Seen)| {
+        let (mut func, reset, c) = msix_disk(blk);
+        let port = seen(&[]);
+        {
+            let mut port = port.borrow_mut();
+            port.memory = reset;
+            port.irqs = Some(1);
+            tweak(&mut func, &mut port);
+        }
+        let mut bus = Bus::default();
+        bus.funcs.insert(blk, func);
+        (RefCell::new(bus), port, c)
+    };
+    let control = |bus: &RefCell<Bus>| bus.borrow().funcs[&blk].regs[0x98 / 4] >> 16;
+    let reset = msix_disk(blk).1;
+
+    let (bus, seen, c) = fresh(&|_, _| {});
+    assert_eq!(c.msix.unwrap().vectors, 5);
+    let mut lent = Lent::new(c, LENT, model(&bus, &seen)).unwrap();
+    // Nothing routed: the borrower polls and never asks the port to wait.
+    assert_eq!((lent.msix_entry(), lent.wait_interrupt()), (None, None));
+    // No such entry, or a table the CPU cannot address, touches nothing.
+    let past = MsixRoute { entry: 5, ..route };
+    assert_eq!(lent.route_msix(MSIX_TABLE, past), Err(RouteError::NoEntry));
+    assert_eq!(
+        lent.route_msix(u64::MAX - 40, route),
+        Err(RouteError::NoEntry)
+    );
+    assert!(seen.borrow().mmio.is_empty() && seen.borrow().config.is_empty());
+    assert_eq!(control(&bus), 4);
+    lent.route_msix(MSIX_TABLE, route).unwrap();
+    // MSI-X on with the function masked, then the function unmasked; the
+    // entry masked before its message is written, unmasked last.
+    assert_eq!(
+        seen.borrow().config,
+        [(cap, 0xC004_8411), (cap, 0x8004_8411)]
+    );
+    assert_eq!(control(&bus), 0x8004);
+    assert_eq!(
+        seen.borrow().mmio,
+        [
+            (entry + 12, 4, None),
+            (entry + 12, 4, Some(1)),
+            (entry + 12, 4, None),
+            (entry, 4, Some(0xFEE0_0000)),
+            (entry, 4, None),
+            (entry + 4, 4, Some(0)),
+            (entry + 4, 4, None),
+            (entry + 8, 4, Some(0x40)),
+            (entry + 8, 4, None),
+            (entry + 12, 4, None),
+            (entry + 12, 4, Some(0)),
+            (entry + 12, 4, None),
+        ]
+    );
+    let mut routed = reset.clone();
+    routed.extend([
+        (entry, 0xFEE0_0000),
+        (entry + 4, 0),
+        (entry + 8, 0x40),
+        (entry + 12, 0),
+    ]);
+    assert_eq!(seen.borrow().memory, routed);
+    assert_eq!((lent.msix_entry(), lent.routed()), (Some(2), Some(route)));
+    // Routed once: a second route is busy and touches nothing.
+    let before = seen.borrow().mmio.len();
+    assert_eq!(lent.route_msix(MSIX_TABLE, route), Err(RouteError::Busy));
+    assert_eq!(seen.borrow().mmio.len(), before);
+    // The borrower waits through the port and learns the count.
+    assert_eq!(lent.wait_interrupt(), Some(1));
+    assert_eq!(seen.borrow().waits, 1);
+    // Closing switches bus mastering off, masks the entry and switches MSI-X
+    // off; afterwards nothing is routed and nothing waits.
+    lent.bus_master(true).unwrap();
+    assert_eq!(lent.close(), Err("not_read"));
+    assert_eq!(bus.borrow().funcs[&blk].regs[1] & 4, 0);
+    assert_eq!(control(&bus), 4);
+    assert_eq!(seen.borrow().memory[&(entry + 12)], 1);
+    assert_eq!((lent.msix_entry(), lent.wait_interrupt()), (None, None));
+    assert_eq!(seen.borrow().waits, 1);
+
+    // A poisoned loan never waits.
+    let (bus, seen, c) = fresh(&|_, _| {});
+    let mut lent = Lent::new(c, LENT, model(&bus, &seen)).unwrap();
+    lent.route_msix(MSIX_TABLE, route).unwrap();
+    lent.poison();
+    assert_eq!(lent.wait_interrupt(), None);
+    assert_eq!(seen.borrow().waits, 0);
+    // Without MSI-X there is no entry to route.
+    let (bus, seen, mut c) = fresh(&|_, _| {});
+    c.msix = None;
+    let mut lent = Lent::new(c, LENT, model(&bus, &seen)).unwrap();
+    assert_eq!(lent.route_msix(MSIX_TABLE, route), Err(RouteError::NoEntry));
+    // Bus mastering already on: busy, nothing written.
+    let (bus, seen, c) = fresh(&|_, _| {});
+    let mut lent = Lent::new(c, LENT, model(&bus, &seen)).unwrap();
+    lent.bus_master(true).unwrap();
+    let configured = seen.borrow().config.len();
+    assert_eq!(lent.route_msix(MSIX_TABLE, route), Err(RouteError::Busy));
+    assert!(seen.borrow().mmio.is_empty());
+    assert_eq!((seen.borrow().config.len(), control(&bus)), (configured, 4));
+
+    // Refusals leave the entry masked and MSI-X off.
+    let (bus, seen, c) = fresh(&|f, _| f.msix = Some((0x98, 0)));
+    let mut lent = Lent::new(c, LENT, model(&bus, &seen)).unwrap();
+    assert_eq!(
+        lent.route_msix(MSIX_TABLE, route),
+        Err(RouteError::Control {
+            wanted: 0xC004,
+            read: 4
+        })
+    );
+    assert_eq!(
+        (seen.borrow().memory.clone(), control(&bus)),
+        (reset.clone(), 4)
+    );
+    assert_eq!(lent.msix_entry(), None);
+    let (bus, seen, c) = fresh(&|_, seen| {
+        seen.frozen.insert(entry + 8);
+    });
+    let mut lent = Lent::new(c, LENT, model(&bus, &seen)).unwrap();
+    assert_eq!(
+        lent.route_msix(MSIX_TABLE, route),
+        Err(RouteError::Entry {
+            offset: 8,
+            wanted: 0x40,
+            read: 0
+        })
+    );
+    assert_eq!((seen.borrow().memory[&(entry + 12)], control(&bus)), (1, 4));
+    assert_eq!(lent.msix_entry(), None);
+    // An entry whose mask will not clear is refused, masked again.
+    let (bus, seen, c) = fresh(&|_, seen| {
+        seen.frozen.insert(MSIX_TABLE + 2 * 16 + 12);
+    });
+    let mut lent = Lent::new(c, LENT, model(&bus, &seen)).unwrap();
+    assert_eq!(
+        lent.route_msix(MSIX_TABLE, route),
+        Err(RouteError::Entry {
+            offset: 12,
+            wanted: 0,
+            read: 1
+        })
+    );
+    assert_eq!(control(&bus), 4);
+    // MSI-X that will not switch off at close is reported, with bus
+    // mastering off and the entry masked all the same.
+    let (bus, seen, c) = fresh(&|_, _| {});
+    let mut lent = Lent::new(c, LENT, model(&bus, &seen)).unwrap();
+    lent.route_msix(MSIX_TABLE, route).unwrap();
+    bus.borrow_mut().funcs.get_mut(&blk).unwrap().msix = Some((0x98, 0));
+    lent.bus_master(true).unwrap();
+    assert_eq!(lent.close(), Err("msix_on"));
+    assert_eq!(bus.borrow().funcs[&blk].regs[1] & 4, 0);
+    assert_eq!(
+        (seen.borrow().memory[&(entry + 12)], control(&bus)),
+        (1, 0x8004)
+    );
+    // Bus mastering that will not switch off is reported, with the entry
+    // masked and MSI-X off all the same.
+    let (bus, seen, c) = fresh(&|_, _| {});
+    let mut lent = Lent::new(c, LENT, model(&bus, &seen)).unwrap();
+    lent.route_msix(MSIX_TABLE, route).unwrap();
+    bus.borrow_mut().funcs.get_mut(&blk).unwrap().stuck = (4, 4);
+    assert_eq!(lent.close(), Err("bus_master_on"));
+    assert_eq!((seen.borrow().memory[&(entry + 12)], control(&bus)), (1, 4));
+}
+
+#[test]
+fn frm10_irq_line_names_the_routed_entry_its_vector_and_deliveries() {
+    let c = lent_claim(at(0, 4, 0));
+    let d = Delivered {
+        entry: 0,
+        vector: 0x40,
+        deliveries: 1,
+    };
+    let mut line = String::new();
+    write_irq(&mut line, "x86_64", "a-1", Ok(Some((&c, d)))).unwrap();
+    write_irq(&mut line, "aarch64", "b.2", Ok(None)).unwrap();
+    write_irq(&mut line, "x86_64", "c", Err("msix_control")).unwrap();
+    assert_eq!(
+        line,
+        "FOS_PCI:irq arch=x86_64 attempt=a-1 at=0000:00:04.0 entry=0 vector=0x40 deliveries=1 ok\n\
+         FOS_PCI:irq arch=aarch64 attempt=b.2 at=none ok\n\
+         FOS_PCI:irq arch=x86_64 attempt=c reason=msix_control fail\n"
+    );
+    for bad in ["", "has space", &"x".repeat(65)] {
+        assert!(write_irq(&mut String::new(), "x86_64", bad, Ok(None)).is_err());
+    }
+    assert_eq!(
+        [
+            RouteError::NoEntry,
+            RouteError::Busy,
+            RouteError::Control { wanted: 0, read: 0 },
+            RouteError::Entry {
+                offset: 0,
+                wanted: 0,
+                read: 0
+            },
+        ]
+        .map(RouteError::reason),
+        ["msix_entry", "msix_busy", "msix_control", "msix_readback"]
+    );
+}
+
 const NIC_LENT: [u64; NIC_PAGES] = [
     0x4000_0000,
     0x4000_3000,
@@ -2218,6 +2612,129 @@ fn frm10_nic_and_arp_lines_name_the_function_and_the_gateway() {
     assert!(out.len() <= 384, "{}", out.len());
 }
 
+const CONSOLE_LENT: [u64; CONSOLE_PAGES] = [0x4000_6000, 0x4000_4000, 0x7000_3000, 0x4000_7000];
+
+/// The claimed virt console: the disk's claim with a console's identity.
+fn console_claim(con: Function) -> Claim {
+    let mut c = lent_claim(con);
+    c.function.device = 0x1003;
+    c.function.class = 0x07_80_00;
+    c
+}
+
+#[test]
+fn frm10_lent_console_takes_four_pages_and_records_what_it_printed() {
+    assert_eq!(VIRTIO_CONSOLE, [(0x1AF4, 0x1003), (0x1AF4, 0x1043)]);
+    let con = at(0, 2, 0);
+    let mut bus = Bus::default();
+    let mut decoded = virt_blk();
+    decoded.regs[1] = 0x2010_0003;
+    bus.funcs.insert(con, decoded);
+    let cell = RefCell::new(bus);
+    let record = seen(&CONSOLE_LENT);
+    let model = || model(&cell, &record);
+    let claimed = console_claim(con);
+
+    // All four pages must be non-zero, aligned and distinct.
+    for (i, pa) in [(3, CONSOLE_LENT[0]), (3, CONSOLE_LENT[3] + 8), (0, 0)] {
+        let mut pages = CONSOLE_LENT;
+        pages[i] = pa;
+        assert!(
+            LentConsole::new(claimed, pages, model()).is_none(),
+            "{i}: {pa:#x}"
+        );
+    }
+    assert!(record.borrow().page_log.is_empty());
+    let mut console = LentConsole::new(claimed, CONSOLE_LENT, model()).unwrap();
+    assert_eq!(Device::claim(&console), &claimed);
+    assert_eq!(Console::pages(&console), CONSOLE_LENT);
+    let mut got = [0xEEu8; 16];
+    assert_eq!(
+        console.page_read(CONSOLE_LENT[3] + 0xFF0, &mut got),
+        Some(())
+    );
+    assert_eq!(got, [0; 16]);
+    // The disk's pages are not the console's.
+    assert_eq!(console.page_read(LENT[0], &mut got[..1]), None);
+
+    // What the borrower printed, only once bus mastering is confirmed off.
+    let before = regs(&cell.borrow());
+    assert_eq!(console.bus_master(true), Ok(()));
+    assert_eq!(console.close(), Err("not_printed"));
+    assert_eq!(regs(&cell.borrow()), before, "closing clears bus mastering");
+    let line = b"FOS_CONSOLE:line arch=x86_64 attempt=c-1 ok\n";
+    console.record_printed(Ok(line));
+    let printed = Printed {
+        bytes: 44,
+        digest: fnv1a64(line),
+    };
+    assert_eq!(console.close(), Ok(printed));
+    assert_ne!(printed.digest, fnv1a64(&line[..43]));
+    console.record_printed(Err("console_refused"));
+    assert_eq!(console.close(), Err("console_refused"));
+    console.bus_master(true).unwrap();
+    console.poison();
+    assert_eq!(console.read(0x80_0000_0010, 4), None);
+    assert_eq!(console.page_read(CONSOLE_LENT[0], &mut got[..1]), None);
+    assert_eq!(console.close(), Err("pages_poisoned"));
+    assert_eq!(regs(&cell.borrow()), before);
+
+    // A console whose bus mastering will not clear keeps the loan failed.
+    cell.borrow_mut().funcs.get_mut(&con).unwrap().stuck =
+        (u32::from(COMMAND_BUS_MASTER), u32::from(COMMAND_BUS_MASTER));
+    let mut stuck = LentConsole::new(claimed, CONSOLE_LENT, model()).unwrap();
+    stuck.record_printed(Ok(line));
+    assert_eq!(stuck.close(), Err("bus_master_on"));
+    drop((console, stuck));
+    let port = record.into_inner();
+    let zeroing: Vec<(u64, String)> = CONSOLE_LENT
+        .iter()
+        .flat_map(|&pa| (0..8).map(move |i| (pa + i * SECTOR as u64, "write".to_string())))
+        .collect();
+    assert_eq!(port.page_log[..32], zeroing[..]);
+    assert_eq!(cell.into_inner().violations, Vec::<String>::new());
+}
+
+#[test]
+fn frm10_console_and_printed_lines_name_the_function_and_the_bytes() {
+    let c = console_claim(at(0, 3, 0));
+    let mut out = String::new();
+    write_console_claim(&mut out, "x86_64", "k-1", Ok(Some(&c))).unwrap();
+    write_console_claim(&mut out, "aarch64", "k-2", Ok(None)).unwrap();
+    write_console_claim(&mut out, "aarch64", "k-3", Err("not_quiesced")).unwrap();
+    let printed = Printed {
+        bytes: 46,
+        digest: 0x0123_4567_89AB_CDEF,
+    };
+    write_printed(&mut out, "x86_64", "p-1", Ok(Some((&c, printed)))).unwrap();
+    write_printed(&mut out, "aarch64", "p-2", Ok(None)).unwrap();
+    write_printed(&mut out, "aarch64", "p-3", Err("console_refused")).unwrap();
+    assert_eq!(
+        out,
+        "FOS_PCI:console arch=x86_64 attempt=k-1 at=0000:00:03.0 id=1af4:1003 \
+         bar1=0x10000000+0x1000@none bar4=0x8000000000+0x4000@0x7fc0000000 command=0x0003 ok\n\
+         FOS_PCI:console arch=aarch64 attempt=k-2 at=none ok\n\
+         FOS_PCI:console arch=aarch64 attempt=k-3 reason=not_quiesced fail\n\
+         FOS_PCI:printed arch=x86_64 attempt=p-1 at=0000:00:03.0 bytes=46 \
+         fnv1a64=0123456789abcdef ok\n\
+         FOS_PCI:printed arch=aarch64 attempt=p-2 at=none ok\n\
+         FOS_PCI:printed arch=aarch64 attempt=p-3 reason=console_refused fail\n"
+    );
+    for bad in ["", "a b", &"z".repeat(65)] {
+        let mut out = String::new();
+        assert!(write_console_claim(&mut out, "x86_64", bad, Ok(None)).is_err());
+        assert!(write_printed(&mut out, "x86_64", bad, Ok(None)).is_err());
+        assert!(out.is_empty());
+    }
+    let widest = Printed {
+        bytes: u64::MAX,
+        digest: u64::MAX,
+    };
+    let mut out = String::new();
+    write_printed(&mut out, "aarch64", &"y".repeat(64), Ok(Some((&c, widest)))).unwrap();
+    assert!(out.len() <= 384, "{}", out.len());
+}
+
 #[test]
 fn frm10_read_line_names_the_disk_its_capacity_and_digest() {
     assert_eq!(fnv1a64(b""), 0xCBF2_9CE4_8422_2325);
@@ -2348,4 +2865,418 @@ fn frm10_write_line_names_the_data_partition_and_its_held_flush() {
     )
     .unwrap();
     assert!(out.len() <= 384, "{}", out.len());
+}
+
+/// Capabilities as QEMU builds them for a virtio function: MSI-X at 0x98 with
+/// `vectors` entries, its table at BAR1 + 0 and pending bits at BAR1 + 0x800,
+/// then the PCI_CFG, notify, device, ISR and common vendor capabilities down
+/// to 0x40.
+fn qemu_caps(config: &mut [u8; 256], vectors: u16) {
+    config[0x06] |= 0x10;
+    config[0x34] = 0x98;
+    let [c0, c1] = (vectors - 1).to_le_bytes();
+    config[0x98..0xA4].copy_from_slice(&[0x11, 0x84, c0, c1, 1, 0, 0, 0, 1, 8, 0, 0]);
+    for (at, next, len, kind) in [
+        (0x84usize, 0x70u8, 0x14u8, 5u8),
+        (0x70, 0x60, 0x14, 2),
+        (0x60, 0x50, 0x10, 4),
+        (0x50, 0x40, 0x10, 3),
+        (0x40, 0, 0x10, 1),
+    ] {
+        config[at..at + 4].copy_from_slice(&[0x09, next, len, kind]);
+    }
+}
+
+/// `f` with the status register's capability bit and every byte from 0x34
+/// on taken from `config`.
+fn with_config(mut f: Func, config: &[u8; 256]) -> Func {
+    for (reg, chunk) in f.regs.iter_mut().zip(config.chunks(4)).skip(13) {
+        *reg = u32::from_le_bytes(chunk.try_into().unwrap());
+    }
+    f.regs[1] |= u32::from(config[6] & 0x10) << 16;
+    f
+}
+
+/// virt's disk: I/O BAR0, BAR1 below 4 GiB, BAR4 64-bit at 512 GiB.
+fn msix_bars() -> [Option<Bar>; 6] {
+    let bar = |base, len, memory| {
+        Some(Bar {
+            base,
+            len,
+            memory,
+            prefetchable: false,
+        })
+    };
+    [
+        bar(0, 0x40, false),
+        bar(0x1000_0000, 0x1000, true),
+        None,
+        None,
+        bar(0x80_0000_0000, 0x4000, true),
+        None,
+    ]
+}
+
+/// A change to configuration bytes and the claim refusal it must cause.
+type Damage = (fn(&mut [u8; 256]), &'static str);
+
+fn msix_table(config: &mut [u8; 256], word: u32) {
+    config[0x9C..0xA0].copy_from_slice(&word.to_le_bytes());
+}
+
+fn msix_pba(config: &mut [u8; 256], word: u32) {
+    config[0xA0..0xA4].copy_from_slice(&word.to_le_bytes());
+}
+
+fn range(bar: u8, offset: u32, len: u32) -> MsixRange {
+    MsixRange { bar, offset, len }
+}
+
+#[test]
+fn frm10_caps_walk_the_list_in_order_and_refuse_hostile_pointers() {
+    let mut config = [0u8; 256];
+    qemu_caps(&mut config, 3);
+    let caps = capabilities(&config).unwrap();
+    assert_eq!(
+        caps.iter().collect::<Vec<_>>(),
+        [
+            (0x98, 0x11),
+            (0x84, 0x09),
+            (0x70, 0x09),
+            (0x60, 0x09),
+            (0x50, 0x09),
+            (0x40, 0x09)
+        ]
+    );
+    assert_eq!(caps.len(), 6);
+    // Without the status bit there is no list, whatever the pointer says.
+    let mut off = config;
+    off[0x06] &= !0x10;
+    assert_eq!(capabilities(&off), Ok(Capabilities::NONE));
+    assert!(Capabilities::NONE.is_empty());
+    // A first pointer of 0 is an empty list.
+    let mut empty = config;
+    empty[0x34] = 0;
+    assert_eq!(capabilities(&empty), Ok(Capabilities::NONE));
+    // The low two bits of every pointer are masked.
+    let mut low = config;
+    low[0x34] = 0x9B;
+    low[0x99] = 0x87;
+    assert_eq!(capabilities(&low), Ok(caps));
+    // A CardBus bridge's list starts at 0x14, multi-function or not; a
+    // bridge's at 0x34 still.
+    let mut cardbus = config;
+    cardbus[0x0E] = 0x82;
+    cardbus[0x14] = 0x84;
+    let offsets = |c: &Capabilities| c.iter().map(|(at, _)| at).collect::<Vec<_>>();
+    assert_eq!(
+        offsets(&capabilities(&cardbus).unwrap()),
+        [0x84, 0x70, 0x60, 0x50, 0x40]
+    );
+    let mut bridge = config;
+    bridge[0x0E] = 0x01;
+    bridge[0x14] = 0x84;
+    assert_eq!(capabilities(&bridge), Ok(caps));
+    // A pointer into the header is refused, first or later.
+    for (at, value) in [
+        (0x34usize, 0x3Cu8),
+        (0x34, 0x04),
+        (0x41, 0x20),
+        (0x41, 0x3F),
+    ] {
+        let mut bad = config;
+        bad[at] = value;
+        assert_eq!(
+            capabilities(&bad),
+            Err(CapabilityError::Pointer(value & 0xFC)),
+            "{at:#x}={value:#x}"
+        );
+    }
+    // A list that returns to an entry it passed is refused, itself included.
+    let mut back = config;
+    back[0x41] = 0x84;
+    assert_eq!(capabilities(&back), Err(CapabilityError::Loop(0x84)));
+    let mut own = config;
+    own[0x99] = 0x98;
+    assert_eq!(capabilities(&own), Err(CapabilityError::Loop(0x98)));
+    // Every dword from 0x40 to 0xFC, chained, is the most a list holds.
+    let mut full = [0u8; 256];
+    full[0x06] = 0x10;
+    full[0x34] = 0x40;
+    for at in (0x40..0x100).step_by(4) {
+        full[at] = 0x09;
+        full[at + 1] = if at == 0xFC { 0 } else { (at + 4) as u8 };
+    }
+    let all = capabilities(&full).unwrap();
+    assert_eq!(all.len(), MAX_CAPABILITIES);
+    assert_eq!(all.iter().last(), Some((0xFC, 0x09)));
+    full[0xFD] = 0x40;
+    assert_eq!(capabilities(&full), Err(CapabilityError::Loop(0x40)));
+}
+
+#[test]
+fn frm10_msix_places_the_table_and_pending_bits_inside_their_bars() {
+    let bars = msix_bars();
+    let mut config = [0u8; 256];
+    qemu_caps(&mut config, 3);
+    let place = |config: &[u8; 256]| msix_placement(config, &capabilities(config).unwrap(), &bars);
+    assert_eq!(
+        place(&config),
+        Ok(Some(Msix {
+            at: 0x98,
+            control: 2,
+            vectors: 3,
+            table: range(1, 0, 48),
+            pba: range(1, 0x800, 8),
+        }))
+    );
+    // Enable and function mask are kept as read; the table size is 11 bits.
+    let mut masked = config;
+    masked[0x9B] = 0xC0;
+    let m = place(&masked).unwrap().unwrap();
+    assert_eq!((m.control, m.vectors), (0xC002, 3));
+    // 2048 vectors: a 32 KiB table and 256 bytes of pending bits.
+    let mut wide = bars;
+    wide[4] = Some(Bar {
+        base: 0x80_0000_0000,
+        len: 0x1_0000,
+        memory: true,
+        prefetchable: true,
+    });
+    let mut most = config;
+    most[0x9A..0x9C].copy_from_slice(&0x07FFu16.to_le_bytes());
+    msix_table(&mut most, 4);
+    msix_pba(&mut most, 0x8004);
+    let caps = capabilities(&most).unwrap();
+    assert_eq!(
+        msix_placement(&most, &caps, &wide),
+        Ok(Some(Msix {
+            at: 0x98,
+            control: 0x7FF,
+            vectors: 2048,
+            table: range(4, 0, 0x8000),
+            pba: range(4, 0x8000, 256),
+        }))
+    );
+    assert_eq!(
+        msix_placement(&most, &caps, &bars),
+        Err(CapabilityError::MsixOutside)
+    );
+    // Each may end at its BAR's last byte, not past it, nor wrap.
+    let mut end = config;
+    msix_table(&mut end, 0xFD0 | 1);
+    assert_eq!(place(&end).unwrap().unwrap().table, range(1, 0xFD0, 48));
+    msix_table(&mut end, 0xFD8 | 1);
+    assert_eq!(place(&end), Err(CapabilityError::MsixOutside));
+    let mut pend = config;
+    msix_pba(&mut pend, 0xFF8 | 1);
+    assert_eq!(place(&pend).unwrap().unwrap().pba, range(1, 0xFF8, 8));
+    for word in [0x1000 | 1, 0xFFFF_FFF8 | 1] {
+        msix_pba(&mut pend, word);
+        assert_eq!(place(&pend), Err(CapabilityError::MsixOutside));
+    }
+    // A reserved BAR number, the I/O BAR, an empty BAR and the upper half of
+    // a 64-bit BAR are refused, for the table and for the pending bits.
+    for bir in [7u8, 6, 0, 2, 5] {
+        let mut bad = config;
+        msix_table(&mut bad, u32::from(bir));
+        assert_eq!(place(&bad), Err(CapabilityError::MsixBar(bir)), "{bir}");
+        let mut bad = config;
+        msix_pba(&mut bad, 0x800 | u32::from(bir));
+        assert_eq!(place(&bad), Err(CapabilityError::MsixBar(bir)), "{bir}");
+    }
+    // Side by side, either way round, but not over each other, nor at one
+    // offset in one BAR.
+    let mut beside = config;
+    msix_pba(&mut beside, 0x30 | 1);
+    assert_eq!(place(&beside).unwrap().unwrap().pba, range(1, 0x30, 8));
+    msix_pba(&mut beside, 0x28 | 1);
+    assert_eq!(place(&beside), Err(CapabilityError::MsixOverlap));
+    msix_pba(&mut beside, 1);
+    assert_eq!(place(&beside), Err(CapabilityError::MsixOverlap));
+    let mut after = config;
+    msix_table(&mut after, 0x808 | 1);
+    assert_eq!(place(&after).unwrap().unwrap().table, range(1, 0x808, 48));
+    msix_table(&mut after, 0x7F8 | 1);
+    assert_eq!(place(&after), Err(CapabilityError::MsixOverlap));
+    // The same offset in two BARs is apart.
+    let mut apart = config;
+    msix_pba(&mut apart, 4);
+    assert_eq!(place(&apart).unwrap().unwrap().pba, range(4, 0, 8));
+    // A second MSI-X capability is refused; without one there is none.
+    let mut second = config;
+    second[0x41] = 0xE0;
+    second.copy_within(0x98..0xA4, 0xE0);
+    second[0xE1] = 0;
+    assert_eq!(place(&second), Err(CapabilityError::SecondMsix(0xE0)));
+    let mut none = config;
+    none[0x34] = 0x84;
+    assert_eq!(place(&none), Ok(None));
+    // Its 12 bytes must lie inside the 256: at 0xF4 they do, at 0xF8 not.
+    let mut last = none;
+    last[0x41] = 0xF4;
+    last.copy_within(0x98..0xA4, 0xF4);
+    last[0xF5] = 0;
+    assert_eq!(place(&last).unwrap().unwrap().at, 0xF4);
+    let mut past = none;
+    past[0x41] = 0xF8;
+    past.copy_within(0x98..0xA0, 0xF8);
+    past[0xF9] = 0;
+    assert_eq!(place(&past), Err(CapabilityError::Truncated(0xF8)));
+}
+
+#[test]
+fn frm10_claim_places_msix_and_refuses_a_function_it_cannot_place() {
+    let blk = at(0, 1, 0);
+    let run = |func: Func| {
+        let mut bus = Bus::default();
+        bus.funcs.insert(blk, func);
+        let before = regs(&bus);
+        let cell = RefCell::new(bus);
+        let (read, write) = physical(&cell);
+        let result = claim(&[Some(window())], &VIRTIO_BLK, read, write, |b| {
+            Some(b.base)
+        });
+        let bus = cell.into_inner();
+        assert_eq!(bus.violations, Vec::<String>::new());
+        (result, before, regs(&bus))
+    };
+    let mut config = [0u8; 256];
+    qemu_caps(&mut config, 3);
+    // QEMU's layout: the claim keeps the list and where MSI-X lies.
+    let (result, _, _) = run(with_config(virt_blk(), &config));
+    let c = result.unwrap().unwrap();
+    assert_eq!(c.capabilities, capabilities(&config).unwrap());
+    assert_eq!(
+        c.msix,
+        Some(Msix {
+            at: 0x98,
+            control: 2,
+            vectors: 3,
+            table: range(1, 0, 48),
+            pba: range(1, 0x800, 8),
+        })
+    );
+    assert_eq!(c.command & COMMAND_MEMORY, COMMAND_MEMORY);
+    // A list it cannot walk, or MSI-X it cannot place, refuses the claim
+    // with memory decoding back off and every register as it was.
+    let damages: [Damage; 7] = [
+        (|c| c[0x41] = 0x84, "caps_loop"),
+        (|c| c[0x34] = 0x3C, "caps_pointer"),
+        (|c| msix_table(c, 0xFD8 | 1), "msix_outside"),
+        (|c| msix_pba(c, 0x800 | 2), "msix_bar"),
+        (|c| msix_pba(c, 0x28 | 1), "msix_overlap"),
+        (
+            |c| {
+                c[0x41] = 0xE0;
+                c.copy_within(0x98..0xA4, 0xE0);
+                c[0xE1] = 0;
+            },
+            "msix_second",
+        ),
+        (
+            |c| {
+                c[0x34] = 0x84;
+                c[0x41] = 0xF8;
+                c.copy_within(0x98..0xA0, 0xF8);
+                c[0xF9] = 0;
+            },
+            "msix_truncated",
+        ),
+    ];
+    for (damage, reason) in damages {
+        let mut bad = config;
+        damage(&mut bad);
+        let (result, before, after) = run(with_config(virt_blk(), &bad));
+        assert_eq!(result.map_err(ClaimError::reason), Err(reason));
+        assert_eq!(after, before, "{reason}");
+    }
+    // Decoding that will not go back off is reported as such: it holds from
+    // the fourth command write, after sizing and decoding on.
+    let mut stuck = with_config(virt_blk(), &{
+        let mut bad = config;
+        bad[0x41] = 0x84;
+        bad
+    });
+    stuck.stuck = (0x2, 0x2);
+    stuck.stuck_from = 3;
+    let (result, _, _) = run(stuck);
+    assert_eq!(result.map_err(ClaimError::reason), Err("decode_stuck"));
+}
+
+#[test]
+fn frm10_caps_line_names_the_capability_ids_and_msix_placement() {
+    let mut c = lent_claim(at(0, 4, 0));
+    qemu_caps(&mut c.config, 5);
+    c.capabilities = capabilities(&c.config).unwrap();
+    c.msix = msix_placement(&c.config, &c.capabilities, &c.bars).unwrap();
+    let mut plain = c;
+    plain.function.at = at(0, 6, 0);
+    plain.config[0x34] = 0x84;
+    plain.capabilities = capabilities(&plain.config).unwrap();
+    plain.msix = None;
+    let bare = lent_claim(at(0, 5, 0));
+    let mut split = c;
+    split.function.at = at(0, 7, 0);
+    msix_pba(&mut split.config, 4);
+    split.msix = msix_placement(&split.config, &split.capabilities, &split.bars).unwrap();
+    let mut line = String::new();
+    write_caps(&mut line, "x86_64", "a-1", Ok(Some(&c))).unwrap();
+    write_caps(&mut line, "x86_64", "a-2", Ok(Some(&split))).unwrap();
+    write_caps(&mut line, "aarch64", "b.2", Ok(Some(&bare))).unwrap();
+    write_caps(&mut line, "aarch64", "b.3", Ok(Some(&plain))).unwrap();
+    write_caps(&mut line, "x86_64", "c", Ok(None)).unwrap();
+    write_caps(&mut line, "x86_64", "d", Err("msix_outside")).unwrap();
+    assert_eq!(
+        line,
+        "FOS_PCI:caps arch=x86_64 attempt=a-1 at=0000:00:04.0 caps=11,09,09,09,09,09 \
+         msix=5 table=bar1+0x0 pba=bar1+0x800 ok\n\
+         FOS_PCI:caps arch=x86_64 attempt=a-2 at=0000:00:07.0 caps=11,09,09,09,09,09 \
+         msix=5 table=bar1+0x0 pba=bar4+0x0 ok\n\
+         FOS_PCI:caps arch=aarch64 attempt=b.2 at=0000:00:05.0 caps=none msix=none ok\n\
+         FOS_PCI:caps arch=aarch64 attempt=b.3 at=0000:00:06.0 caps=09,09,09,09,09 msix=none ok\n\
+         FOS_PCI:caps arch=x86_64 attempt=c at=none ok\n\
+         FOS_PCI:caps arch=x86_64 attempt=d reason=msix_outside fail\n"
+    );
+    let long = "x".repeat(65);
+    for bad in ["", "a b", long.as_str()] {
+        let mut out = String::new();
+        assert!(write_caps(&mut out, "x86_64", bad, Ok(None)).is_err());
+        assert!(out.is_empty());
+    }
+    // The widest line, 48 capabilities and 2048 vectors at the largest
+    // offsets, fits the 384-byte marker buffer.
+    let mut widest = lent_claim(at(255, 31, 7));
+    widest.ecam.segment = 0xFFFF;
+    let mut full = [0u8; 256];
+    full[0x06] = 0x10;
+    full[0x34] = 0x40;
+    for at in (0x40..0x100).step_by(4) {
+        full[at] = 0xFF;
+        full[at + 1] = if at == 0xFC { 0 } else { (at + 4) as u8 };
+    }
+    widest.capabilities = capabilities(&full).unwrap();
+    widest.msix = Some(Msix {
+        at: 0xFC,
+        control: 0xFFFF,
+        vectors: 2048,
+        table: range(5, 0xFFFF_FFF8, 0x8000),
+        pba: range(5, 0xFFFF_FFF8, 256),
+    });
+    let mut out = String::new();
+    write_caps(&mut out, "aarch64", &"y".repeat(64), Ok(Some(&widest))).unwrap();
+    assert!(out.len() <= 384, "{}", out.len());
+    // Each refusal names itself on the claim line.
+    for (error, reason) in [
+        (CapabilityError::Pointer(0x3C), "caps_pointer"),
+        (CapabilityError::Loop(0x40), "caps_loop"),
+        (CapabilityError::Truncated(0xF8), "msix_truncated"),
+        (CapabilityError::SecondMsix(0xE0), "msix_second"),
+        (CapabilityError::MsixBar(6), "msix_bar"),
+        (CapabilityError::MsixOutside, "msix_outside"),
+        (CapabilityError::MsixOverlap, "msix_overlap"),
+    ] {
+        assert_eq!(error.reason(), reason);
+        assert_eq!(ClaimError::Capabilities(error).reason(), reason);
+    }
 }

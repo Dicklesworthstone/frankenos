@@ -12,6 +12,8 @@ pub const VECTOR_DF: usize = 8;
 pub const VECTOR_PF: usize = 14;
 pub const VECTOR_MC: usize = 18;
 pub const VECTOR_TIMER: usize = 32;
+/// The vector Frame routes the boot disk's MSI-X entry to.
+pub const VECTOR_MSIX: usize = 0x40;
 pub const VECTOR_SPURIOUS: usize = 255;
 
 /// #PF for a supervisor data store blocked by a present read-only mapping.

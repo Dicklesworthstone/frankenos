@@ -240,6 +240,12 @@ impl MpscInbox {
 
     /// Lock-free producer push. Never blocks; fails closed with `InboxFull` when full.
     pub fn push(&self, wake_ticket: u64, hook: &dyn YieldHook) -> Result<(), SyncError> {
+        self.post(wake_ticket, hook).map(|_| ())
+    }
+
+    /// Return the ring position of this publication, valid until it is consumed.
+    /// Two identical payloads can be pending at distinct positions.
+    pub fn post(&self, wake_ticket: u64, hook: &dyn YieldHook) -> Result<usize, SyncError> {
         let mut pos = self.enqueue_pos.load(Ordering::Relaxed);
         loop {
             let slot = &self.slots[pos & self.mask];
@@ -256,7 +262,7 @@ impl MpscInbox {
                     Ok(_) => {
                         slot.val.store(wake_ticket, Ordering::Relaxed);
                         slot.seq.store(pos.wrapping_add(1), Ordering::Release);
-                        return Ok(());
+                        return Ok(pos);
                     }
                     Err(next) => pos = next,
                 }
@@ -266,6 +272,21 @@ impl MpscInbox {
                 pos = self.enqueue_pos.load(Ordering::Relaxed);
             }
         }
+    }
+
+    /// Quiescent inspection by the consumer. The sequence distinguishes a
+    /// published ticket from an uncommitted producer or a reused ring cell.
+    pub fn published_at(&self, pos: usize) -> Option<u64> {
+        let slot = &self.slots[pos & self.mask];
+        (slot.seq.load(Ordering::Acquire) == pos.wrapping_add(1))
+            .then(|| slot.val.load(Ordering::Relaxed))
+    }
+
+    /// Inspect the next committed ticket without freeing the cell. The
+    /// consumer can reserve output before committing with `pop`.
+    pub fn front(&mut self) -> Option<(usize, u64)> {
+        let pos = self.dequeue_pos.load(Ordering::Relaxed);
+        self.published_at(pos).map(|ticket| (pos, ticket))
     }
 
     /// Single-consumer pop. Returns `None` if no committed wake ticket is ready.
@@ -925,6 +946,35 @@ impl CpuLockState {
         self.acquire_inner(requested, Some(available), budget, hook)
     }
 
+    /// Try the source queue and prepay the destination hold before detaching
+    /// work. On success the caller owns only its local run queue and must
+    /// release it. A miss or refusal leaves neither queue held by this call.
+    pub fn try_take_remote(
+        &mut self,
+        source: &Self,
+        budget: &mut AllocBudget,
+        hook: &dyn YieldHook,
+        detach: impl FnOnce() -> bool,
+    ) -> Result<bool, SyncError> {
+        let remote = LockClass::RunQueue(source.cpu_id);
+        let available =
+            source.cpu_id != self.cpu_id && !source.holds.iter().any(|entry| entry.guard == remote);
+        if !self.try_acquire(remote, available, budget, hook)? {
+            return Ok(false);
+        }
+        let funding = budget.charge();
+        let taken = funding.is_ok() && detach();
+        self.release(remote, hook)?;
+        funding?;
+        if taken {
+            // Both guards require the same frame, hold-list room and lock
+            // order. Exclusive access keeps that context unchanged across
+            // detach; the local guard reuses the just-released list cell.
+            self.record_hold(LockClass::RunQueue(self.cpu_id), false, hook);
+        }
+        Ok(taken)
+    }
+
     fn acquire_inner(
         &mut self,
         requested: LockClass,
@@ -991,10 +1041,15 @@ impl CpuLockState {
 
         // Fallible hold-list insertion check (`fos-pkf`): failure leaves state untouched.
         budget.charge()?;
+        self.record_hold(requested, reverse_leaf, hook);
+        Ok(true)
+    }
+
+    fn record_hold(&mut self, requested: LockClass, reverse_leaf: bool, hook: &dyn YieldHook) {
         hook.yield_at("lock_acquire");
 
         let saved_mask = self.explicit_irq_masked;
-        if matches!(requested, MaskIrq) {
+        if matches!(requested, LockClass::MaskIrq) {
             self.explicit_irq_masked = true;
         }
         self.holds.push(HoldEntry {
@@ -1003,7 +1058,6 @@ impl CpuLockState {
             reverse_leaf,
             saved_explicit_mask: saved_mask,
         });
-        Ok(true)
     }
 
     /// Release the top guard on the hold list, strictly matching LIFO order and IRQ frame.

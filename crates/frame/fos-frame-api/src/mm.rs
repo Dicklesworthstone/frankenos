@@ -273,15 +273,34 @@ impl TypedFramePool {
         self.boot_count
     }
 
+    fn matches_token(
+        &self,
+        token: &FrameToken,
+        expected_kind: FrameKind,
+        expected_gen: u32,
+    ) -> bool {
+        token.kind == expected_kind
+            && token.generation == expected_gen
+            && token.granule == self.granule
+            && token.phys_addr
+                == self
+                    .base
+                    .saturating_add((token.index as u64).saturating_mul(self.granule))
+    }
+
     /// Mark an allocated frame as CPU-mapped or DMA-pinned so release enforces
     /// quarantine until `ack_shootdown` retires all stale translations (`FOS-INV-27`).
     pub fn mark_mapped(&mut self, token: &FrameToken) -> Result<(), MmError> {
-        let slot = self.slots.get_mut(token.index).ok_or(MmError::StaleToken)?;
+        let Some(&slot) = self.slots.get(token.index) else {
+            return Err(MmError::StaleToken);
+        };
         match slot {
             FrameSlotState::Allocated {
-                generation, mapped, ..
-            } if *generation == token.generation => {
-                *mapped = true;
+                kind, generation, ..
+            } if self.matches_token(token, kind, generation) => {
+                if let FrameSlotState::Allocated { mapped, .. } = &mut self.slots[token.index] {
+                    *mapped = true;
+                }
                 Ok(())
             }
             _ => Err(MmError::StaleToken),
@@ -294,19 +313,28 @@ impl TypedFramePool {
         token: &mut FrameToken,
         new_kind: FrameKind,
     ) -> Result<(), MmError> {
-        let slot = self.slots.get_mut(token.index).ok_or(MmError::StaleToken)?;
+        let Some(&slot) = self.slots.get(token.index) else {
+            return Err(MmError::StaleToken);
+        };
         match slot {
             FrameSlotState::Allocated {
                 kind,
                 generation,
-                zeroed,
                 mapped,
-            } if *generation == token.generation => {
-                if *mapped {
+                ..
+            } if self.matches_token(token, kind, generation) => {
+                if mapped {
                     return Err(MmError::FrameStillMapped);
                 }
-                *kind = new_kind;
-                *zeroed = true;
+                if let FrameSlotState::Allocated {
+                    kind: slot_kind,
+                    zeroed,
+                    ..
+                } = &mut self.slots[token.index]
+                {
+                    *slot_kind = new_kind;
+                    *zeroed = true;
+                }
                 token.kind = new_kind;
                 Ok(())
             }
@@ -376,17 +404,22 @@ impl FrameSource for TypedFramePool {
     }
 
     fn release_frame(&mut self, token: FrameToken) -> Result<(), MmError> {
-        let slot = self.slots.get_mut(token.index).ok_or(MmError::StaleToken)?;
-        match *slot {
+        let Some(&slot) = self.slots.get(token.index) else {
+            return Err(MmError::StaleToken);
+        };
+        match slot {
             FrameSlotState::Allocated {
-                generation, mapped, ..
-            } if generation == token.generation => {
+                kind,
+                generation,
+                mapped,
+                ..
+            } if self.matches_token(&token, kind, generation) => {
                 if mapped {
-                    *slot = FrameSlotState::Quarantined { generation };
+                    self.slots[token.index] = FrameSlotState::Quarantined { generation };
                     self.quarantined += 1;
                 } else {
                     let next_gen = generation.wrapping_add(1).max(1);
-                    *slot = FrameSlotState::Free {
+                    self.slots[token.index] = FrameSlotState::Free {
                         generation: next_gen,
                     };
                     self.available += 1;
@@ -447,6 +480,10 @@ impl HeapBudget {
         self.refill_attempts
     }
 
+    pub const fn remaining_refills(&self) -> Option<usize> {
+        self.remaining_refills
+    }
+
     fn charge_refill(&mut self) -> Result<(), MmError> {
         self.refill_attempts += 1;
         if self.fail_on_refill_attempt == Some(self.refill_attempts) {
@@ -459,6 +496,13 @@ impl HeapBudget {
             *rem -= 1;
         }
         Ok(())
+    }
+
+    /// Restore a reserved refill unit when backing frame allocation fails so capacity is never lost (`fos-8yod`).
+    fn refund_refill(&mut self) {
+        if let Some(rem) = &mut self.remaining_refills {
+            *rem = rem.saturating_add(1);
+        }
     }
 }
 
@@ -711,23 +755,29 @@ impl KernelSlabHeap {
             }
         }
 
-        // Slow path: slab refill (`fos-8yod` fail-closed atomicity — no partial publication!).
+        // Slow path: slab refill (`fos-8yod` fail-closed atomicity — no partial publication or lost budget!).
         let free_desc = self
             .slabs
             .iter()
             .position(Option::is_none)
             .ok_or(MmError::SlabTableFull)?;
         budget.charge_refill()?;
-        let backing = source.alloc_frame(FrameKind::Anon)?;
+        let backing = match source.alloc_frame(FrameKind::Anon) {
+            Ok(frame) => frame,
+            Err(err) => {
+                budget.refund_refill();
+                return Err(err);
+            }
+        };
         let generation = self.next_generation;
-        self.next_generation = self.next_generation.wrapping_add(1).max(1);
-
         let mut new_slab = SlabPage::new(backing, class_idx as u8, generation);
         let Some(slot_idx) = new_slab.claim_free_slot() else {
-            // Roll back backing frame if page cannot hold even one slot.
+            // Roll back backing frame AND budget if page cannot hold even one slot.
             let _ = source.release_frame(backing);
+            budget.refund_refill();
             return Err(MmError::InvalidGranule);
         };
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
         new_slab.published = true;
         self.slabs[free_desc] = Some(new_slab);
         self.live_objects += 1;
@@ -754,6 +804,9 @@ impl KernelSlabHeap {
         }
         let class_idx = handle.class_idx as usize;
         if class_idx >= SLAB_CLASS_COUNT {
+            return Err(MmError::InvalidHandle);
+        }
+        if handle.byte_len == 0 || usize::from(handle.byte_len) > SLAB_CLASSES[class_idx] {
             return Err(MmError::InvalidHandle);
         }
         let slab_idx = handle.slab_idx as usize;
@@ -785,16 +838,19 @@ impl KernelSlabHeap {
             }
         }
 
-        self.live_objects = self.live_objects.saturating_sub(1);
         let mag_len = self.magazine_lens[cpu][class_idx];
         if mag_len < MAGAZINE_DEPTH {
+            self.live_objects = self.live_objects.saturating_sub(1);
             self.magazines[cpu][class_idx][mag_len] = Some(handle);
             self.magazine_lens[cpu][class_idx] = mag_len + 1;
             return Ok(());
         }
 
-        // Magazine full: return slot directly to its slab and reclaim empty slab frame.
-        self.release_slot_to_slab(handle, source)
+        // Magazine full: release back to slab (and reclaim empty backing frame) BEFORE
+        // decrementing `live_objects` so a frame-release error leaves state consistent!
+        self.release_slot_to_slab(handle, source)?;
+        self.live_objects = self.live_objects.saturating_sub(1);
+        Ok(())
     }
 
     /// Flush all per-CPU magazines back to their slabs and return every empty slab's
@@ -825,20 +881,30 @@ impl KernelSlabHeap {
         source: &mut impl FrameSource,
     ) -> Result<(), MmError> {
         let slab_idx = handle.slab_idx as usize;
-        let should_reclaim = {
+        let (should_reclaim, backing) = {
             let slab = self
                 .slabs
-                .get_mut(slab_idx)
-                .and_then(Option::as_mut)
+                .get(slab_idx)
+                .and_then(Option::as_ref)
                 .ok_or(MmError::InvalidHandle)?;
             if slab.class_idx != handle.class_idx || slab.generation != handle.generation {
                 return Err(MmError::StaleToken);
             }
-            slab.release_slot(handle.slot_idx)?;
-            slab.in_use == 0
+            if handle.slot_idx >= slab.slot_count {
+                return Err(MmError::InvalidHandle);
+            }
+            if !slab.is_slot_allocated(handle.slot_idx) {
+                return Err(MmError::DoubleFree);
+            }
+            (slab.in_use == 1, slab.backing)
         };
-        if should_reclaim && let Some(empty_slab) = self.slabs[slab_idx].take() {
-            source.release_frame(empty_slab.backing)?;
+        if should_reclaim {
+            // Release backing frame before dropping the slab descriptor so a frame-release
+            // refusal never leaks the slab or desynchronizes `FrameCensusOracle`.
+            source.release_frame(backing)?;
+            self.slabs[slab_idx] = None;
+        } else if let Some(slab) = self.slabs[slab_idx].as_mut() {
+            slab.release_slot(handle.slot_idx)?;
         }
         Ok(())
     }

@@ -20,6 +20,10 @@ pub const REQUIRED_IA32_FMASK: u64 = RFLAGS_IF | RFLAGS_TF | RFLAGS_DF | RFLAGS_
 pub const ARM64_SPSR_MODE_MASK: u64 = 0x1F;
 pub const ARM64_SPSR_EL0T: u64 = 0x0;
 pub const ARM64_SPSR_DAIF_MASK: u64 = 0xF << 6;
+/// Forbidden AArch64 SPSR_EL1 execution-state bits on user return (`IL | SS | PAN`).
+pub const ARM64_SPSR_FORBIDDEN: u64 = (1 << 20) | (1 << 21) | (1 << 22);
+/// Reserved upper bits of x86_64 RFLAGS (bits 22..63 must be zero per Intel SDM).
+pub const RFLAGS_RESERVED_UPPER: u64 = !0u64 << 22;
 
 pub const MAX_GATEWAY_STUBS: usize = 16;
 pub const MAX_ENGINE_CPUS: usize = 8;
@@ -142,8 +146,13 @@ impl X86UserContext {
         if self.cs != 0x23 || self.ss != 0x1b {
             return Err(TrapError::InvalidSelector);
         }
-        // RFLAGS: IF must be 1; IOPL, NT, VM, AC must all be 0 on user return.
-        let forbidden = RFLAGS_IOPL_MASK | RFLAGS_NT | RFLAGS_VM | RFLAGS_AC | RFLAGS_TF;
+        // RFLAGS: IF must be 1; IOPL, NT, VM, AC, TF and reserved upper bits must all be 0.
+        let forbidden = RFLAGS_IOPL_MASK
+            | RFLAGS_NT
+            | RFLAGS_VM
+            | RFLAGS_AC
+            | RFLAGS_TF
+            | RFLAGS_RESERVED_UPPER;
         if self.rflags & (RFLAGS_IF | 2) != RFLAGS_IF | 2 || self.rflags & forbidden != 0 {
             return Err(TrapError::InvalidFlags(self.rflags));
         }
@@ -198,7 +207,7 @@ impl Arm64UserContext {
         if (self.spsr_el1 & ARM64_SPSR_MODE_MASK) != ARM64_SPSR_EL0T {
             return Err(TrapError::InvalidExceptionLevel(self.spsr_el1));
         }
-        if (self.spsr_el1 & ARM64_SPSR_DAIF_MASK) != 0 {
+        if (self.spsr_el1 & (ARM64_SPSR_DAIF_MASK | ARM64_SPSR_FORBIDDEN)) != 0 {
             return Err(TrapError::InvalidFlags(self.spsr_el1));
         }
         Ok(UserReturnPlan::Eret)
@@ -624,6 +633,19 @@ impl CpuContextEngine {
         if self.find_thread_idx(state.thread_id).is_some() {
             return Err(TrapError::DuplicateThread);
         }
+        // Reject forged debug/watchpoint state that bypassed `DebugRegs::set_watchpoint`.
+        if state.debug.no_debug_sticky && state.debug.active_mask != 0 {
+            return Err(TrapError::DebugDisabledSticky);
+        }
+        for slot in 0..4 {
+            if (state.debug.active_mask & (1u8 << slot)) != 0
+                && !is_user_canonical(state.debug.watch_addrs[slot], AddrWidth::Bits57)
+            {
+                return Err(TrapError::KernelWatchpointRefused(
+                    state.debug.watch_addrs[slot],
+                ));
+            }
+        }
         let slot = self
             .threads
             .iter()
@@ -776,6 +798,10 @@ impl CodeRange {
     pub const fn is_valid(self) -> bool {
         self.start < self.end
     }
+
+    pub const fn overlaps(self, other: Self) -> bool {
+        self.start < other.end && other.start < self.end
+    }
 }
 
 /// Linked instruction boundaries classifying x86_64 pre-/post-`SWAPGS` and `UserCopy` windows (`§6.5`).
@@ -792,7 +818,12 @@ impl SwapgsWindowTable {
         self.pre_swapgs_entry.is_valid()
             && self.pre_swapgs_exit.is_valid()
             && self.usercopy_window.is_valid()
+            && !self.pre_swapgs_entry.overlaps(self.pre_swapgs_exit)
+            && !self.pre_swapgs_entry.overlaps(self.usercopy_window)
+            && !self.pre_swapgs_exit.overlaps(self.usercopy_window)
             && self.retirement_trampoline != 0
+            && !self.pre_swapgs_entry.contains(self.retirement_trampoline)
+            && !self.pre_swapgs_exit.contains(self.retirement_trampoline)
     }
 }
 
@@ -919,10 +950,11 @@ impl NmiCpuState {
         // Acquire trusted per-CPU base independently of interrupted GS (§6.5).
         let handler_gs = self.trusted_kernel_gs;
 
-        // Restore AC ONLY at validated return to the matching UserCopy window!
+        // Restore AC ONLY at validated return to a post-SWAPGS supervisor `UserCopy` window (§6.5)!
         let interrupted_ac = (interrupted.rflags & RFLAGS_AC) != 0;
-        let restore_ac_on_return =
-            interrupted_ac && windows.usercopy_window.contains(interrupted.rip);
+        let restore_ac_on_return = matches!(origin, OriginClass::SupervisorPostSwapgsKernel)
+            && interrupted_ac
+            && windows.usercopy_window.contains(interrupted.rip);
 
         let frame = SavedNmiFrame {
             interrupted,
@@ -971,10 +1003,11 @@ impl NmiCpuState {
         if !windows.is_valid() {
             return Err(TrapError::InvalidSwapgsWindow);
         }
-        let saved = self.saved_frame.take().ok_or(TrapError::NmiNotEntered)?;
+        let Some(saved) = self.saved_frame else {
+            return Err(TrapError::NmiNotEntered);
+        };
         let abandoned = saved.interrupted.stack_id;
         if replacement_stack_id == abandoned || self.is_stack_abandoned(replacement_stack_id) {
-            self.saved_frame = Some(saved);
             return Err(TrapError::AbandonedStackResumed(replacement_stack_id));
         }
         let slot = self
@@ -982,6 +1015,7 @@ impl NmiCpuState {
             .iter()
             .position(Option::is_none)
             .ok_or(TrapError::AbandonedLogFull)?;
+        let _ = self.saved_frame.take();
         self.abandoned_stacks[slot] = Some(abandoned);
         self.active_stack_id = replacement_stack_id;
         self.reentry_latch = false;

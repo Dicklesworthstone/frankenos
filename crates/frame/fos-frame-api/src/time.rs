@@ -26,6 +26,16 @@ pub enum TimeError {
         expected_hz: u64,
         ppm_error: u64,
     },
+    EarlyDeadlineObservation {
+        target_delta_ns: u64,
+        observed_ref_ns: u64,
+    },
+    DeadlineToleranceExceeded {
+        target_delta_ns: u64,
+        observed_ref_ns: u64,
+        ppm_error: u64,
+        max_ppm: u64,
+    },
     InvalidCpu,
     ClockRegressed {
         previous_ns: u64,
@@ -118,6 +128,18 @@ pub struct Timestamp {
     pub provenance: Provenance,
 }
 
+/// Provenance-tagged one-shot deadline comparison against an independent reference clock (`fos-1kc`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeadlineComparison {
+    pub source: ClockSource,
+    pub provenance: Provenance,
+    pub target_delta_ns: u64,
+    pub programmed_timer_ticks: u64,
+    pub expected_timer_ns: u64,
+    pub observed_ref_ns: u64,
+    pub ppm_error: u64,
+}
+
 /// Calibrated monotonic clock across up to `MAX_TIME_CPUS` CPUs (`fos-1kc`).
 pub struct MonotonicClock {
     cpu_count: usize,
@@ -146,11 +168,27 @@ impl MonotonicClock {
                 if caps.invariant_tsc && caps.cpuid_tsc_deadline {
                     let hz = match caps.cpuid_tsc_hz {
                         Some(v) if v > 0 => v,
-                        _ => lapic_sample
-                            .ok_or(TimeError::NoTrustedClockSource)?
-                            .compute_local_hz()?,
+                        _ => {
+                            let has_ref = caps.hpet_hz.is_some_and(|h| h > 0)
+                                || caps.acpi_pm_hz.is_some_and(|h| h > 0);
+                            if !has_ref {
+                                return Err(TimeError::NoTrustedClockSource);
+                            }
+                            let sample = lapic_sample.ok_or(TimeError::InvalidCalibrationSample)?;
+                            if Some(sample.ref_hz) != caps.hpet_hz
+                                && Some(sample.ref_hz) != caps.acpi_pm_hz
+                            {
+                                return Err(TimeError::InvalidCalibrationSample);
+                            }
+                            sample.compute_local_hz()?
+                        }
                     };
                     (ClockSource::X86TscDeadline, hz, hz)
+                } else if !caps.invariant_tsc && caps.paravirt_hz.is_some_and(|h| h > 0) {
+                    // §6.5: Under a hypervisor that hides the invariant TSC bit,
+                    // Frame selects the hypervisor's paravirtual clock directly.
+                    let pv_hz = caps.paravirt_hz.ok_or(TimeError::NoTrustedClockSource)?;
+                    (ClockSource::X86Paravirtual, pv_hz, pv_hz)
                 } else if caps.hpet_hz.is_some_and(|h| h > 0) {
                     let sample = lapic_sample.ok_or(TimeError::InvalidCalibrationSample)?;
                     if Some(sample.ref_hz) != caps.hpet_hz {
@@ -248,6 +286,61 @@ impl MonotonicClock {
         } else {
             ns as u64
         }
+    }
+
+    /// Compare an observed one-shot deadline firing against an independent reference clock
+    /// (`fos-1kc`): rejects early firings (`observed_ref_ns < target_delta_ns`) and drift
+    /// exceeding `max_ppm`.
+    pub fn compare_oneshot_to_reference(
+        &self,
+        target_delta_ns: u64,
+        observed_ref_ticks: u64,
+        ref_hz: u64,
+        max_ppm: u64,
+    ) -> Result<DeadlineComparison, TimeError> {
+        if target_delta_ns == 0 || ref_hz == 0 || observed_ref_ticks == 0 {
+            return Err(TimeError::InvalidCalibrationSample);
+        }
+        let programmed_timer_ticks = self.ns_to_timer_ticks_ceil(target_delta_ns);
+        let expected_timer_ns = self.timer_ticks_to_ns(programmed_timer_ticks);
+        let obs_u128 =
+            (u128::from(observed_ref_ticks) * u128::from(NS_PER_SEC)) / u128::from(ref_hz);
+        let observed_ref_ns = if obs_u128 > u128::from(u64::MAX) {
+            u64::MAX
+        } else {
+            obs_u128 as u64
+        };
+        if observed_ref_ns < target_delta_ns {
+            return Err(TimeError::EarlyDeadlineObservation {
+                target_delta_ns,
+                observed_ref_ns,
+            });
+        }
+        let delta_err = observed_ref_ns - target_delta_ns;
+        let ppm_u128 =
+            (u128::from(delta_err).saturating_mul(1_000_000)) / u128::from(target_delta_ns);
+        let ppm_error = if ppm_u128 > u128::from(u64::MAX) {
+            u64::MAX
+        } else {
+            ppm_u128 as u64
+        };
+        if ppm_error > max_ppm {
+            return Err(TimeError::DeadlineToleranceExceeded {
+                target_delta_ns,
+                observed_ref_ns,
+                ppm_error,
+                max_ppm,
+            });
+        }
+        Ok(DeadlineComparison {
+            source: self.source,
+            provenance: self.provenance,
+            target_delta_ns,
+            programmed_timer_ticks,
+            expected_timer_ns,
+            observed_ref_ns,
+            ppm_error,
+        })
     }
 
     /// Read monotonic timestamp on `cpu` from `raw_ticks`; fails closed on per-CPU backward
@@ -395,6 +488,11 @@ impl DeadlineTimer {
     /// Seeded fault helper for negative oracle tests: records a spurious masked delivery!
     pub fn inject_masked_fire_for_test(&mut self, deadline_ns: u64, now_ns: u64) {
         let _ = self.record_fire(deadline_ns, now_ns, true);
+    }
+
+    /// Seeded fault helper for negative oracle tests: records an out-of-order firing timestamp!
+    pub fn inject_out_of_order_fire_for_test(&mut self, deadline_ns: u64, earlier_fired_ns: u64) {
+        let _ = self.record_fire(deadline_ns, earlier_fired_ns, false);
     }
 
     fn record_fire(
@@ -568,15 +666,44 @@ impl TimerWheel {
     }
 }
 
-/// Restricted interrupt-handler context (§6.2): ONLY acknowledge, mask, and bounded
-/// allocation-free deferred enqueue exist on this type — blocking or heap allocation
-/// is structurally impossible!
+/// Restricted interrupt-handler context (§6.2, `FOS-INV-09`): ONLY acknowledge, mask, and
+/// bounded allocation-free deferred enqueue exist on this type, and it is strictly `!Send` and
+/// `!Sync` so an interrupt frame can never escape the interrupted CPU.
+///
+/// Blocking or allocating on `IrqCx` is rejected at compile time:
+///
+/// ```compile_fail,E0599
+/// use fos_frame_api::time::IrqCx;
+/// fn bad_alloc(cx: &mut IrqCx<'_>) {
+///     let _ = cx.alloc(64);
+/// }
+/// ```
+///
+/// ```compile_fail,E0599
+/// use fos_frame_api::time::IrqCx;
+/// fn bad_block(cx: &mut IrqCx<'_>) {
+///     cx.block_until_ready();
+/// }
+/// ```
+///
+/// ```compile_fail,E0277
+/// use fos_frame_api::time::IrqCx;
+/// fn assert_send<T: Send>() {}
+/// assert_send::<IrqCx<'static>>();
+/// ```
+///
+/// ```compile_fail,E0277
+/// use fos_frame_api::time::IrqCx;
+/// fn assert_sync<T: Sync>() {}
+/// assert_sync::<IrqCx<'static>>();
+/// ```
 pub struct IrqCx<'a> {
     vector: u16,
     acknowledged: &'a mut bool,
     masked: &'a mut bool,
     deferred_ring: &'a mut [u64; MAX_DEFERRED_IRQS],
     deferred_len: &'a mut usize,
+    not_send_sync: core::marker::PhantomData<*const ()>,
 }
 
 impl IrqCx<'_> {
@@ -676,7 +803,25 @@ impl IrqController {
         Ok(IrqLine { vector, target_cpu })
     }
 
+    pub fn mask(&mut self, line: IrqLine) -> Result<(), TimeError> {
+        if line.vector == BROADCAST_VECTOR {
+            return Err(TimeError::ReservedBroadcastVector);
+        }
+        let slot = self
+            .slots
+            .get_mut(line.vector as usize)
+            .ok_or(TimeError::InvalidVector)?;
+        if !slot.allocated {
+            return Err(TimeError::VectorNotAllocated);
+        }
+        slot.masked = true;
+        Ok(())
+    }
+
     pub fn unmask(&mut self, line: IrqLine) -> Result<(), TimeError> {
+        if line.vector == BROADCAST_VECTOR {
+            return Err(TimeError::ReservedBroadcastVector);
+        }
         let slot = self
             .slots
             .get_mut(line.vector as usize)
@@ -686,6 +831,21 @@ impl IrqController {
         }
         slot.masked = false;
         Ok(())
+    }
+
+    /// Monotonic per-vector delivery sequence counter (`irq_seq`, §8.10).
+    pub fn irq_seq(&self, vector: u16) -> Result<u64, TimeError> {
+        if vector == BROADCAST_VECTOR {
+            return Err(TimeError::ReservedBroadcastVector);
+        }
+        let slot = self
+            .slots
+            .get(vector as usize)
+            .ok_or(TimeError::InvalidVector)?;
+        if !slot.allocated {
+            return Err(TimeError::VectorNotAllocated);
+        }
+        Ok(slot.deliveries)
     }
 
     /// Deliver an interrupt to its registered handler inside `IrqCx`. Returns `Ok(true)` if
@@ -712,6 +872,7 @@ impl IrqController {
                 masked: &mut masked,
                 deferred_ring: &mut self.deferred_ring,
                 deferred_len: &mut self.deferred_len,
+                not_send_sync: core::marker::PhantomData,
             };
             handler(&mut cx);
         }
@@ -742,6 +903,10 @@ pub enum TimeOracleFault {
         fired_ns: u64,
     },
     SpuriousMaskedDelivery(usize),
+    HistoryTruncated {
+        deliveries: u64,
+        recorded: usize,
+    },
 }
 
 /// Independent timer & delivery oracle (`FRM.06`, `fos-1kc`, `fos-dan`).
@@ -749,6 +914,12 @@ pub struct TimeOracle;
 
 impl TimeOracle {
     pub fn verify_timer(timer: &DeadlineTimer) -> Result<(), TimeOracleFault> {
+        if timer.deliveries() > timer.history_slice().len() as u64 {
+            return Err(TimeOracleFault::HistoryTruncated {
+                deliveries: timer.deliveries(),
+                recorded: timer.history_slice().len(),
+            });
+        }
         let mut prev_fired_ns = 0u64;
         for (index, maybe_fire) in timer.history_slice().iter().enumerate() {
             let Some(fire) = maybe_fire else {

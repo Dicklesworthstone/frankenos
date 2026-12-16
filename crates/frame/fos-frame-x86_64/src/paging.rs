@@ -143,9 +143,10 @@ pub const fn validate_leaf_pte(pte: u64) -> Result<(), PagingError> {
 /// Static 4-level early identity page-table bundle covering `0..4 GiB` with strict W^X
 /// across every single leaf descriptor (FOS-INV-11, plan §6.5):
 /// - All unsplit 2 MiB pages are `RW + NX` (non-global, `PTE.G == 0`).
-/// - Up to two 2 MiB windows covering `[text_start, text_end)`, both guards and
-///   `boot_info` are split into 4 KiB pages. Text is RO + X, both guards are
-///   unmapped, all handoff pages are RO + NX and remaining data is RW + NX.
+/// - Up to two 2 MiB windows covering `[text_start, text_end)`, both guards,
+///   `boot_info` and the user data pages are split into 4 KiB pages. Text is
+///   RO + X, both guards are unmapped, all handoff pages are RO + NX and
+///   remaining data is RW + NX.
 #[repr(C, align(4096))]
 pub struct EarlyPageTables {
     pub pml4: PageTable,
@@ -158,7 +159,15 @@ pub struct EarlyPageTables {
     /// or above 512 GiB.
     pub hi_pdpt: PageTable,
     pub hi_pd: PageTable,
+    /// One cached identity block split so a single device page in it is
+    /// uncached ([`Self::map_uncached_page`]).
+    pub pt_dev: PageTable,
 }
+
+/// Pages from the user data address: stack, control page, file window.
+pub const USER_DATA_PAGES: u64 = 3;
+/// A 4 KiB leaf's uncached bits: PAT entry 3.
+const UNCACHED: u64 = PTE_WRITE_THROUGH | PTE_CACHE_DISABLE;
 
 /// An uncached, writable, never-executable 2 MiB device block.
 const MMIO_LEAF: u64 =
@@ -424,6 +433,73 @@ impl EarlyPageTables {
         links(entry, root + core::mem::offset_of!(Self, pt_b) as u64)
     }
 
+    /// The identity directory entry for `addr` below 3 GiB, reached only
+    /// through links into this bundle.
+    fn identity_entry(&self, root: u64, addr: u64) -> Option<(usize, usize)> {
+        let gb = (addr >> 30) as usize;
+        let pd = core::mem::offset_of!(Self, pds) + gb * core::mem::size_of::<PageTable>();
+        let linked = root & !ADDR_MASK_4K == 0
+            && addr < 3 << 30
+            && links(
+                self.pml4.entries[0],
+                root + core::mem::offset_of!(Self, pdpt) as u64,
+            )
+            && links(self.pdpt.entries[gb], root + pd as u64);
+        linked.then_some((gb, ((addr >> 21) & 511) as usize))
+    }
+
+    /// Make device `page` uncached where the identity map caches it, for a
+    /// page only Frame writes, such as an MSI-X table. Its 2 MiB block must
+    /// still be the cached RW + NX leaf [`Self::build_identity_4g`] wrote
+    /// (the CPU may have set accessed and dirty bits), and the device table
+    /// unused: the block becomes 4 KiB leaves with the same addresses and
+    /// access, each still cached but `page`. Refused without a change
+    /// otherwise. The caller flushes the block's cached translation before
+    /// the CPU relies on the new leaves, and must know no RAM is at `page`.
+    pub fn map_uncached_page(&mut self, root: u64, page: u64) -> Result<(), PagingError> {
+        if !page.is_multiple_of(PAGE_SIZE_4K) {
+            return Err(PagingError::MisalignedAddress);
+        }
+        let (gb, pd) = self
+            .identity_entry(root, page)
+            .ok_or(PagingError::OutOfEarlyIdentityRange)?;
+        let block = page & ADDR_MASK_2M;
+        let cached = block | PTE_PRESENT | PTE_WRITABLE | PTE_NO_EXECUTE | PTE_HUGE;
+        if self.pds[gb].entries[pd] & !(PTE_ACCESSED | PTE_DIRTY) != cached
+            || self.pt_dev.entries.iter().any(|&e| e != 0)
+        {
+            return Err(PagingError::MmioWindowInUse);
+        }
+        for (i, slot) in self.pt_dev.entries.iter_mut().enumerate() {
+            let addr = block + i as u64 * PAGE_SIZE_4K;
+            let leaf = make_leaf_4k(addr, true, false, addr == page)?;
+            *slot = leaf;
+        }
+        let table = root + core::mem::offset_of!(Self, pt_dev) as u64;
+        self.pds[gb].entries[pd] = table | PTE_PRESENT | PTE_WRITABLE;
+        Ok(())
+    }
+
+    /// Whether `root` maps device `page` to itself uncached, writable and
+    /// never executable through the device table, with every other page of
+    /// its block cached as before. The CPU may since have set accessed and
+    /// dirty bits.
+    pub fn maps_uncached_page(&self, root: u64, page: u64) -> bool {
+        let Some((gb, pd)) = self.identity_entry(root, page) else {
+            return false;
+        };
+        let table = root + core::mem::offset_of!(Self, pt_dev) as u64;
+        let block = page & ADDR_MASK_2M;
+        page.is_multiple_of(PAGE_SIZE_4K)
+            && links(self.pds[gb].entries[pd], table)
+            && self.pt_dev.entries.iter().enumerate().all(|(i, &leaf)| {
+                let addr = block + i as u64 * PAGE_SIZE_4K;
+                let kind = if addr == page { UNCACHED } else { 0 };
+                leaf & !(PTE_ACCESSED | PTE_DIRTY)
+                    == addr | PTE_PRESENT | PTE_WRITABLE | PTE_NO_EXECUTE | kind
+            })
+    }
+
     pub const fn empty() -> Self {
         Self {
             pml4: PageTable::empty(),
@@ -433,12 +509,15 @@ impl EarlyPageTables {
             pt_b: PageTable::empty(),
             hi_pdpt: PageTable::empty(),
             hi_pd: PageTable::empty(),
+            pt_dev: PageTable::empty(),
         }
     }
 
     /// Populate early identity tables for `0..4 GiB` with section-accurate W^X (`RO + X` for
     /// `[text_start, text_end)`, unmapped guard, RO + NX BootInfo, RW + NX elsewhere) and verify
-    /// every leaf PTE against `validate_leaf_pte`.
+    /// every leaf PTE against `validate_leaf_pte`. The [`USER_DATA_PAGES`] from `user_data` get
+    /// 4 KiB leaves too, for [`Self::install_user_image`]. Everything is checked, including that
+    /// two windows suffice, before any table is written.
     #[allow(clippy::too_many_arguments)]
     pub fn build_identity_4g(
         &mut self,
@@ -450,9 +529,11 @@ impl EarlyPageTables {
         text_end: u64,
         guards: [u64; 2],
         boot_info: u64,
+        user_data: u64,
     ) -> Result<(), PagingError> {
         if guards.iter().any(|addr| addr & (PAGE_SIZE_4K - 1) != 0)
             || (boot_info & (PAGE_SIZE_4K - 1)) != 0
+            || (user_data & (PAGE_SIZE_4K - 1)) != 0
             || (text_start & (PAGE_SIZE_4K - 1)) != 0
             || (text_end & (PAGE_SIZE_4K - 1)) != 0
             || (pdpt_phys & 0xFFF) != 0
@@ -477,48 +558,24 @@ impl EarlyPageTables {
         }
         // Splitting an MMIO block would also change the cache type of its neighbours.
         const RAM_END: u64 = 3 << 30;
+        let user_end = user_data
+            .checked_add(USER_DATA_PAGES * PAGE_SIZE_4K)
+            .ok_or(PagingError::OutOfEarlyIdentityRange)?;
         if guards.iter().any(|&addr| addr >= RAM_END)
             || end > RAM_END
             || guards.iter().any(|addr| protected.contains(addr))
             || guards[0] == guards[1]
             || text_end > RAM_END
+            || user_end > RAM_END
         {
             return Err(PagingError::OutOfEarlyIdentityRange);
         }
-
-        self.pml4 = PageTable::empty();
-        self.pdpt = PageTable::empty();
-        self.pt_a = PageTable::empty();
-        self.pt_b = PageTable::empty();
-        self.hi_pdpt = PageTable::empty();
-        self.hi_pd = PageTable::empty();
-
-        self.pml4.entries[0] = pdpt_phys | PTE_PRESENT | PTE_WRITABLE;
-
-        for (gb, (pd, &pd_phys)) in self.pds.iter_mut().zip(pds_phys.iter()).enumerate() {
-            if (pd_phys & 0xFFF) != 0 {
-                return Err(PagingError::MisalignedAddress);
-            }
-            self.pdpt.entries[gb] = pd_phys | PTE_PRESENT | PTE_WRITABLE;
-            let gb_base = (gb as u64) << 30;
-            for (entry, slot) in pd.entries.iter_mut().enumerate() {
-                let paddr = gb_base + (entry as u64) * PAGE_SIZE_2M;
-                // Every 2 MiB block is strictly RW + NX (non-global); 3..4 GiB MMIO is uncacheable.
-                let flags = if gb == 3 {
-                    PTE_PRESENT
-                        | PTE_WRITABLE
-                        | PTE_HUGE
-                        | PTE_WRITE_THROUGH
-                        | PTE_CACHE_DISABLE
-                        | PTE_NO_EXECUTE
-                } else {
-                    PTE_PRESENT | PTE_WRITABLE | PTE_HUGE | PTE_NO_EXECUTE
-                };
-                *slot = paddr | flags;
-            }
+        if pds_phys.iter().any(|pd_phys| (pd_phys & 0xFFF) != 0) {
+            return Err(PagingError::MisalignedAddress);
         }
 
-        // Collect distinct 2 MiB blocks covering the guards, BootInfo and text.
+        // Collect distinct 2 MiB blocks covering the guards, BootInfo, text and
+        // user data.
         let mut split_slots: [(usize, usize); 2] = [(usize::MAX, usize::MAX); 2];
         let mut split_count = 0usize;
         let mut push_window = |vaddr: u64| -> Result<(), PagingError> {
@@ -547,6 +604,39 @@ impl EarlyPageTables {
         while cur < text_end {
             push_window(cur)?;
             cur = (cur & ADDR_MASK_2M).saturating_add(PAGE_SIZE_2M);
+        }
+        for page in 0..USER_DATA_PAGES {
+            push_window(user_data + page * PAGE_SIZE_4K)?;
+        }
+
+        self.pml4 = PageTable::empty();
+        self.pdpt = PageTable::empty();
+        self.pt_a = PageTable::empty();
+        self.pt_b = PageTable::empty();
+        self.hi_pdpt = PageTable::empty();
+        self.hi_pd = PageTable::empty();
+        self.pt_dev = PageTable::empty();
+
+        self.pml4.entries[0] = pdpt_phys | PTE_PRESENT | PTE_WRITABLE;
+
+        for (gb, (pd, &pd_phys)) in self.pds.iter_mut().zip(pds_phys.iter()).enumerate() {
+            self.pdpt.entries[gb] = pd_phys | PTE_PRESENT | PTE_WRITABLE;
+            let gb_base = (gb as u64) << 30;
+            for (entry, slot) in pd.entries.iter_mut().enumerate() {
+                let paddr = gb_base + (entry as u64) * PAGE_SIZE_2M;
+                // Every 2 MiB block is strictly RW + NX (non-global); 3..4 GiB MMIO is uncacheable.
+                let flags = if gb == 3 {
+                    PTE_PRESENT
+                        | PTE_WRITABLE
+                        | PTE_HUGE
+                        | PTE_WRITE_THROUGH
+                        | PTE_CACHE_DISABLE
+                        | PTE_NO_EXECUTE
+                } else {
+                    PTE_PRESENT | PTE_WRITABLE | PTE_HUGE | PTE_NO_EXECUTE
+                };
+                *slot = paddr | flags;
+            }
         }
 
         let fill_pt = |pt: &mut PageTable, pdpt_i: usize, pd_i: usize| -> Result<(), PagingError> {

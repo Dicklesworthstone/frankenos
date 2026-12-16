@@ -344,6 +344,43 @@ fn fos_tv9_epoch_reclamation_oracle_and_lock_order_refusals() {
     );
     cpu.release(LockClass::RunQueue(1), &NoopYield)
         .expect("rel rq");
+
+    let mut source = CpuLockState::try_new(1, 1, 1).unwrap();
+    let remote = LockClass::RunQueue(1);
+    let local = LockClass::RunQueue(0);
+    let mut calls = 0;
+    source.acquire(remote, &mut budget, &NoopYield).unwrap();
+    assert_eq!(
+        cpu.try_take_remote(&source, &mut budget, &NoopYield, || {
+            calls += 1;
+            true
+        }),
+        Ok(false)
+    );
+    source.release(remote, &NoopYield).unwrap();
+    for nth in 1..=2 {
+        assert_eq!(
+            cpu.try_take_remote(&source, &mut AllocBudget::fail_on(nth), &NoopYield, || {
+                calls += 1;
+                true
+            }),
+            Err(SyncError::AllocFailed)
+        );
+        assert_eq!(cpu.hold_count(), 0);
+    }
+    assert_eq!(calls, 0);
+    assert_eq!(
+        cpu.try_take_remote(&source, &mut budget, &NoopYield, || false),
+        Ok(false)
+    );
+    assert_eq!(cpu.hold_count(), 0);
+    assert_eq!(
+        cpu.try_take_remote(&source, &mut budget, &NoopYield, || true),
+        Ok(true)
+    );
+    assert_eq!(cpu.hold_count(), 1);
+    cpu.release(local, &NoopYield).unwrap();
+    assert_eq!(cpu.hold_count(), 0);
 }
 
 #[test]
@@ -438,15 +475,21 @@ fn fos_lmq_capacity_backpressure_and_reclaim_budget_failure() {
         MpscInbox::try_new(3).err(),
         Some(SyncError::InvalidCapacity)
     );
-    let inbox = MpscInbox::try_new(2).expect("cap 2");
+    let mut inbox = MpscInbox::try_new(2).expect("cap 2");
     assert_eq!(inbox.push(11, &NoopYield), Ok(()));
     assert_eq!(inbox.push(22, &NoopYield), Ok(()));
+    assert_eq!(inbox.front(), Some((0, 11)));
     assert_eq!(inbox.push(33, &NoopYield), Err(SyncError::InboxFull));
     assert_eq!(inbox.pop(&NoopYield), Some(11));
     assert_eq!(inbox.push(33, &NoopYield), Ok(()));
     assert_eq!(inbox.pop(&NoopYield), Some(22));
     assert_eq!(inbox.pop(&NoopYield), Some(33));
     assert_eq!(inbox.pop(&NoopYield), None);
+    let pos = inbox.post(11, &NoopYield).unwrap();
+    assert_eq!(inbox.front(), Some((pos, 11)));
+    assert_eq!(inbox.published_at(0), None);
+    assert_eq!(inbox.pop(&NoopYield), Some(11));
+    assert_eq!(inbox.published_at(pos), None);
 
     // Verify ReclaimQueue::retire allocation failure leaves slot LIVE and untouched.
     let domain = EpochDomain::try_new(2, 2).expect("dom");
