@@ -83,6 +83,28 @@ fn fos_gknz_zero_allocation_dirty_ram_drain_and_fos_h3x2_uncovered_fsync_error()
         srv.fsync_root(),
         Err(FfsdError::UncoveredWriteError { lba, .. }) if lba == bad_lba
     ));
+
+    // Regression: distinct files at the same page_idx get distinct LBAs, and failed
+    // zero-alloc drain MUST leave dirty pages marked dirty + latch uncovered errors!
+    let mut srv_col = FfsdServer::format_and_mount(SimByteDevice::new("sim-col"), 1, 4).expect("mount");
+    srv_col.dirty_page("alpha.bin", 0, b"ALPHA");
+    srv_col.dirty_page("beta.bin", 0, b"BETA");
+    let lba_a = srv_col.page("alpha.bin", 0).expect("a").lba;
+    let lba_b = srv_col.page("beta.bin", 0).expect("b").lba;
+    assert_ne!(lba_a, lba_b, "distinct files at same page_idx must not collide on LBA");
+    srv_col.device_mut().inject_write_error_on(lba_b);
+    assert!(matches!(
+        srv_col.drain_dirty_zero_alloc(),
+        Err(FfsdError::InjectedWriteError { lba, .. }) if lba == lba_b
+    ));
+    assert!(
+        srv_col.page("alpha.bin", 0).expect("a").dirty,
+        "failed drain must not prematurely clear earlier page's dirty bit before sync"
+    );
+    assert!(matches!(
+        srv_col.fsync_root(),
+        Err(FfsdError::UncoveredWriteError { lba, .. }) if lba == lba_b
+    ));
 }
 
 #[test]
@@ -164,6 +186,37 @@ fn fos_x7yw_fos_ea7s_fos_g6br_ucr37_private_abort_and_journal_prefix_recovery() 
     let _lsn = srv.publish_private("op-after-commit", true).expect("pub");
     let after = recover_ext4_image(&srv.device().snapshot_durable_bytes().expect("snap")).expect("rec");
     assert_eq!(after.files.get("committed").map(Vec::as_slice), Some(b"OK".as_slice()));
+
+    // Regression: oversized journal payload (> 4 KiB slot) and delimiter-injected op_id/path
+    // MUST fail closed instead of silently truncating or corrupting the journal record!
+    assert!(matches!(
+        srv.prepare_private(
+            "c1",
+            3,
+            "bad\tid",
+            JournalOp::CreateWrite {
+                name: "ok".into(),
+                content: b"x".to_vec(),
+                synced: true,
+            },
+        ),
+        Err(FfsdError::CorruptJournal(_))
+    ));
+    srv.prepare_private(
+        "c1",
+        3,
+        "op-oversize",
+        JournalOp::CreateWrite {
+            name: "too_big.bin".into(),
+            content: vec![0x5Au8; 2500],
+            synced: true,
+        },
+    )
+    .expect("prep oversize");
+    assert!(matches!(
+        srv.publish_private("op-oversize", true),
+        Err(FfsdError::CorruptJournal(_))
+    ));
 }
 
 #[test]

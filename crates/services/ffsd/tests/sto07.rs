@@ -14,6 +14,31 @@ fn fos_926s_fos_du26_publication_rename_overflow_rescan_and_pl_build() {
     assert!(out.contains("\"fos_jzeq\":true"), "fos-jzeq failed: {out}");
     assert!(out.contains("\"pl_build_overflows\":0"), "overflow during PL-build: {out}");
     assert!(out.contains("\"all_passed\":true"), "unexpected: {out}");
+
+    // Regression: overflow dropped_count must include cleared queued events, and
+    // ServerChanged on an unknown path (inode 0) must not create a phantom mirror entry.
+    let mut hub = ffsd::change_notify::NamespaceChangeHub::new(7, 16);
+    let w = hub.add_watch("/a", true, 2);
+    for i in 0..4usize {
+        let tx = hub.prepare(ffsd::change_notify::PendingOp::Create {
+            path: format!("/a/f{i}"),
+            mode: 0o644,
+            data: b"x".to_vec(),
+        });
+        hub.commit(tx).expect("commit");
+    }
+    assert!(matches!(
+        hub.poll_watch(w).expect("poll"),
+        ffsd::change_notify::DeliveryResult::RescanRequired {
+            from_seq: 1,
+            current_head_seq: 4,
+            dropped_count: 4,
+        }
+    ));
+    let phantom_ev = hub.emit_server_changed("/ghost", "scrub").expect("emit");
+    let mut mirror = std::collections::BTreeMap::new();
+    ffsd::change_notify::apply_event_to_mirror(&mut mirror, &phantom_ev);
+    assert!(!mirror.contains_key("/ghost"));
 }
 
 #[test]

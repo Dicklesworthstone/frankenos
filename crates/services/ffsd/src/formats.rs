@@ -223,15 +223,19 @@ impl DualEspController {
                 && idx >= cut
             {
                 // Partial write hit inactive ESP only; active ESP & persistent
-                // boot order remain untouched!
+                // boot order remain untouched! Clear any stale BootNext trial for `target`
+                // so a torn inactive ESP is never left armed for the next boot.
                 staged[..512].fill(0x00); // simulate torn FAT header on inactive ESP
                 *self.esp_bytes_mut(target) = staged;
+                if self.boot_next_trial == Some(target) {
+                    self.boot_next_trial = None;
+                }
                 self.esp_write_count = self.esp_write_count.saturating_add(1);
                 self.trace.push(AuthorityTraceEntry {
                     op: "fat_write_cut".into(),
                     target: target.name().into(),
                     authorized: true,
-                    bytes_written: idx * chunk_len,
+                    bytes_written: (idx * chunk_len).min(new_esp_image.len()),
                     reason: format!("power cut at chunk {idx}/{total}"),
                 });
                 return Err(FormatError::EspWriteInterrupted {

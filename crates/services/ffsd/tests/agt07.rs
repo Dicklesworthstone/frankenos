@@ -162,6 +162,15 @@ fn fos_q3mj_check_manifest_owner_revalidation_merge_drivers_and_switch_power_cut
         reg.promote_proposal("p-1", l1.token, 10, 101, None),
         Err(WorkspaceError::DuplicatePromotionRefused(_))
     ));
+    // Regression: neither `run_checks` nor `propose_merge` may reset or overwrite an already-promoted proposal!
+    assert!(matches!(
+        reg.run_checks("p-1", default_checks(), false),
+        Err(WorkspaceError::DuplicatePromotionRefused(_))
+    ));
+    assert!(matches!(
+        reg.propose_merge("p-1", "ws-1"),
+        Err(WorkspaceError::DuplicatePromotionRefused(_))
+    ));
     reg.fencer_mut().release_lease(l1.token).unwrap();
 
     // Now ws-2 appends to audit.log and updates disjoint byte 5 in flags.bin -> merge drivers resolve BOTH!
@@ -221,6 +230,13 @@ fn fos_fytb_stalled_seal_custody_survival_and_e2e_harness() {
     assert!(stalled.funded_custody_alive);
     assert!(!stalled.durable_claimed, "closure MUST NOT grant premature durability claim");
     assert_eq!(stalled.writer_region_live_work, 0);
+    // Regression: branch itself MUST be frozen upon stalled-seal closure so direct writes fail closed!
+    assert!(reg
+        .workspace_mut("ws-seal")
+        .unwrap()
+        .branch
+        .create_file("late.rs", 0o644, b"NO")
+        .is_err());
 
     let done = reg.complete_funded_seal("ws-seal", "seal-1").unwrap();
     assert_eq!(done.phase, SealPhase::DurableSnapshot);

@@ -79,6 +79,22 @@ fn fos_isds_bind_alias_ancestor_rename_hardlink_and_frozen_base_fenced() {
         fencer.release_lease(base_tok),
         Err(LeaseError::InternalBaseLeaseProtected)
     );
+
+    // Regression: multi-`*` and `?` segment globs, chained bind aliases, and ancestor renames
+    // beneath wildcard segments (e.g. `repo/team1` under `repo/*/secret?.rs`) MUST be fenced!
+    assert!(ffsd::lease_fence::glob_matches_path("a*b*c/f?.rs", "axbxc/f1.rs"));
+    assert!(!ffsd::lease_fence::glob_matches_path("a*b*c/f?.rs", "axbxc/f12.rs"));
+    let mut f2 = PathLeaseFencer::new(1, 9);
+    f2.add_bind_alias("link1", "link2").unwrap();
+    f2.add_bind_alias("link2", "real/dir").unwrap();
+    assert_eq!(f2.canonicalize("link1/sub").unwrap(), "real/dir/sub");
+    let gw = f2
+        .acquire_lease("s-wild", "k-wild", 30, 300, "real/*/secret?.rs", 50)
+        .unwrap();
+    assert!(matches!(
+        f2.check_rename_authorized(None, 40, 400, "link1", "real/exfil"),
+        Err(LeaseError::AncestorRenameFenced { fence_token, .. }) if fence_token == gw.token
+    ));
 }
 
 #[test]
@@ -133,6 +149,33 @@ fn fos_ynad_delayed_mapped_write_survives_expiry_and_blocks_successor_until_sync
         .unwrap();
     assert!(g2.live_binding);
     assert!(g2.token.seq > g1.token.seq);
+
+    // Regression: if `srv.fsync_root()` fails during `drain_and_sync_to_volume`, pending
+    // writes MUST remain unsynced and the lease MUST stay Draining (blocking successor)!
+    let mut srv_err = FfsdServer::format_and_mount(SimByteDevice::new("ynad-err"), 7, 4).unwrap();
+    srv_err.open_activation("lease-drain");
+    srv_err.dirty_page("poison.bin", 0, b"boom");
+    let poison_lba = srv_err.page("poison.bin", 0).unwrap().lba;
+    srv_err.device_mut().inject_write_error_on(poison_lba);
+    let _ = srv_err.submit_page_writeback("poison.bin", 0);
+
+    let g3 = fencer
+        .acquire_lease("sess-err", "k-3", 33, 330, "err/**", 10)
+        .unwrap();
+    fencer
+        .accept_mapped_write(g3.token, 33, 330, "err/a.rs", b"MUST-NOT-DROP")
+        .unwrap();
+    fencer.advance_clock(100);
+    assert!(matches!(
+        fencer.drain_and_sync_to_volume(g3.token, &mut srv_err, 7),
+        Err(LeaseError::Storage(_))
+    ));
+    assert_eq!(fencer.lease(g3.token).unwrap().state, LeaseState::Draining);
+    assert!(matches!(
+        fencer.acquire_lease("sess-err-succ", "k-4", 44, 440, "err/**", 10),
+        Err(LeaseError::SuccessorBlockedPendingDrain { prior_token, pending_writes: 1 })
+            if prior_token == g3.token
+    ));
 }
 
 #[test]

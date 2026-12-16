@@ -29,6 +29,14 @@ fn fos_zhab_corpus_alteration_or_removal_detected_before_credit() {
         tampered.verify_integrity(&reference),
         Err(FfsdError::CorpusMismatch(_))
     ));
+
+    // Regression: mutating workload ops while keeping digests untouched MUST also fail integrity!
+    let mut ops_tampered = reference.clone();
+    ops_tampered.workloads[0].ops.pop();
+    assert!(matches!(
+        ops_tampered.verify_integrity(&reference),
+        Err(FfsdError::CorpusMismatch(_))
+    ));
 }
 
 #[test]

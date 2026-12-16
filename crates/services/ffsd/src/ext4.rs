@@ -4,7 +4,7 @@
 //! pre-cutoff `fsync` error propagation, and zero-allocation dirty-RAM drain.
 
 use crate::device::{
-    BLOCK_SIZE, BlockRegion, ByteDevice, FfsdError, ReservedDrainPool, SimByteDevice,
+    BLOCK_SIZE, BlockRegion, ByteDevice, FfsdError, ReservedDrainPool, SimByteDevice, TOTAL_BLOCKS,
 };
 use depotd::blake3_hex;
 use std::collections::BTreeMap;
@@ -57,11 +57,18 @@ impl JournalOp {
     fn decode(line: &str) -> Result<Self, FfsdError> {
         let parts: Vec<&str> = line.split('\t').collect();
         match parts.first().copied() {
-            Some("CW") if parts.len() == 4 => Ok(Self::CreateWrite {
-                name: parts[1].to_string(),
-                synced: parts[2] == "1",
-                content: hex_decode(parts[3])?,
-            }),
+            Some("CW") if parts.len() == 4 => {
+                let synced = match parts[2] {
+                    "1" => true,
+                    "0" => false,
+                    _ => return Err(FfsdError::CorruptJournal("invalid synced flag".into())),
+                };
+                Ok(Self::CreateWrite {
+                    name: parts[1].to_string(),
+                    synced,
+                    content: hex_decode(parts[3])?,
+                })
+            }
             Some("RN") if parts.len() == 3 => Ok(Self::Rename {
                 old_name: parts[1].to_string(),
                 new_name: parts[2].to_string(),
@@ -171,7 +178,35 @@ pub fn format_ext4_root<D: ByteDevice>(dev: &mut D, mount_gen: u64) -> Result<()
 
 const COMMIT_TRAILER_OFFSET: usize = BLOCK_SIZE - 80;
 
-fn encode_journal_block(lsn: u64, op_id: &str, op: &JournalOp, committed: bool) -> [u8; BLOCK_SIZE] {
+fn validate_record_token(label: &str, val: &str) -> Result<(), FfsdError> {
+    if val.is_empty() || val.contains(['\t', '\n', '\r', '\0']) {
+        return Err(FfsdError::CorruptJournal(format!(
+            "invalid {label}: contains forbidden delimiter or is empty"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_journal_op(op: &JournalOp) -> Result<(), FfsdError> {
+    match op {
+        JournalOp::CreateWrite { name, .. }
+        | JournalOp::Unlink { name }
+        | JournalOp::Truncate { name, .. } => validate_record_token("path", name),
+        JournalOp::Rename { old_name, new_name } => {
+            validate_record_token("old_name", old_name)?;
+            validate_record_token("new_name", new_name)
+        }
+    }
+}
+
+fn encode_journal_block(
+    lsn: u64,
+    op_id: &str,
+    op: &JournalOp,
+    committed: bool,
+) -> Result<[u8; BLOCK_SIZE], FfsdError> {
+    validate_record_token("op_id", op_id)?;
+    validate_journal_op(op)?;
     let mut blk = [0u8; BLOCK_SIZE];
     let body = format!("JREC\t{lsn}\t{op_id}\t{}", op.encode());
     let body_hash = blake3_hex(body.as_bytes());
@@ -182,14 +217,21 @@ fn encode_journal_block(lsn: u64, op_id: &str, op: &JournalOp, committed: bool) 
     };
     let head = format!("{body}\n{body_hash}\n");
     let raw = head.as_bytes();
-    let len = raw.len().min(COMMIT_TRAILER_OFFSET - 4);
+    if raw.len() > COMMIT_TRAILER_OFFSET - 4 {
+        return Err(FfsdError::CorruptJournal(format!(
+            "journal record `{op_id}` exceeds 4 KiB slot capacity ({} > {})",
+            raw.len(),
+            COMMIT_TRAILER_OFFSET - 4
+        )));
+    }
+    let len = raw.len();
     blk[0..4].copy_from_slice(&(len as u32).to_le_bytes());
-    blk[4..4 + len].copy_from_slice(&raw[..len]);
+    blk[4..4 + len].copy_from_slice(raw);
     // Place commit trailer at the END of the 4 KiB block so any torn 512-byte sector write fails auth!
     let tag_bytes = commit_tag.as_bytes();
     let tlen = tag_bytes.len().min(BLOCK_SIZE - COMMIT_TRAILER_OFFSET);
     blk[COMMIT_TRAILER_OFFSET..COMMIT_TRAILER_OFFSET + tlen].copy_from_slice(&tag_bytes[..tlen]);
-    blk
+    Ok(blk)
 }
 
 fn decode_journal_block(blk: &[u8; BLOCK_SIZE]) -> Option<(u64, String, JournalOp, bool)> {
@@ -339,6 +381,7 @@ pub struct FfsdServer<D: ByteDevice> {
     staged: BTreeMap<String, PrivateStagingTx>,
     staged_reservations: usize,
     pages: BTreeMap<(String, u64), DirtyPage>,
+    next_data_lba: u64,
     tickets: BTreeMap<u64, WritebackTicket>,
     next_ticket_id: u64,
     drain_pool: ReservedDrainPool,
@@ -358,6 +401,7 @@ impl<D: ByteDevice> FfsdServer<D> {
             staged: BTreeMap::new(),
             staged_reservations: 0,
             pages: BTreeMap::new(),
+            next_data_lba: HOME_DATA_START_LBA,
             tickets: BTreeMap::new(),
             next_ticket_id: 1,
             drain_pool: ReservedDrainPool::preallocate(drain_slots),
@@ -378,6 +422,7 @@ impl<D: ByteDevice> FfsdServer<D> {
             staged: BTreeMap::new(),
             staged_reservations: 0,
             pages: BTreeMap::new(),
+            next_data_lba: HOME_DATA_START_LBA,
             tickets: BTreeMap::new(),
             next_ticket_id: 1,
             drain_pool: ReservedDrainPool::preallocate(drain_slots),
@@ -458,6 +503,8 @@ impl<D: ByteDevice> FfsdServer<D> {
         if self.staged.contains_key(op_id) {
             return Err(FfsdError::TxAlreadyPublished(op_id.to_string()));
         }
+        validate_record_token("op_id", op_id)?;
+        validate_journal_op(&op)?;
         self.poll_activation(client_id, 64)?;
         let tx = PrivateStagingTx {
             op_id: op_id.to_string(),
@@ -521,13 +568,16 @@ impl<D: ByteDevice> FfsdServer<D> {
         }
         let slot_lba = JOURNAL_START_LBA + (lsn - 1);
 
+        // Pre-validate and encode both journal frames before touching the device so an
+        // oversized payload fails closed cleanly without leaving partial writes behind.
+        let pending_blk = encode_journal_block(lsn, &tx.op_id, &tx.op, false)?;
+        let commit_blk = encode_journal_block(lsn, &tx.op_id, &tx.op, true)?;
+
         // Step 1: Write uncommitted journal data block (full-data mode).
-        let pending_blk = encode_journal_block(lsn, &tx.op_id, &tx.op, false);
         self.dev
             .write_block(slot_lba, BlockRegion::JournalData, &pending_blk)?;
 
         // Step 2: Write authenticated journal commit marker block.
-        let commit_blk = encode_journal_block(lsn, &tx.op_id, &tx.op, true);
         self.dev
             .write_block(slot_lba, BlockRegion::JournalCommitMarker, &commit_blk)?;
 
@@ -563,17 +613,22 @@ impl<D: ByteDevice> FfsdServer<D> {
 
     /// `fos-cn1w` / `fos-h3x2`: Dirty a page (bumping monotonic version).
     pub fn dirty_page(&mut self, file_name: &str, page_idx: u64, bytes: &[u8]) -> u64 {
-        let lba = HOME_DATA_START_LBA + (page_idx % 80);
         let key = (file_name.to_string(), page_idx);
-        let entry = self.pages.entry(key).or_insert_with(|| DirtyPage {
-            file_name: file_name.to_string(),
-            page_idx,
-            lba,
-            version: 0,
-            bytes: Vec::new(),
-            dirty: false,
-            in_flight_version: None,
-            failed_pre_cutoff_version: None,
+        let entry = self.pages.entry(key).or_insert_with(|| {
+            let lba = self.next_data_lba;
+            let data_slots = (TOTAL_BLOCKS as u64).saturating_sub(HOME_DATA_START_LBA).max(1);
+            let offset = self.next_data_lba.saturating_sub(HOME_DATA_START_LBA);
+            self.next_data_lba = HOME_DATA_START_LBA + ((offset + 1) % data_slots);
+            DirtyPage {
+                file_name: file_name.to_string(),
+                page_idx,
+                lba,
+                version: 0,
+                bytes: Vec::new(),
+                dirty: false,
+                in_flight_version: None,
+                failed_pre_cutoff_version: None,
+            }
         });
         entry.version += 1;
         entry.bytes = bytes.to_vec();
@@ -658,6 +713,7 @@ impl<D: ByteDevice> FfsdServer<D> {
     /// failed without being recovered, even if later writes succeeded!
     pub fn fsync_root(&mut self) -> Result<u64, FfsdError> {
         self.dev.sync()?;
+        self.durable_lsn = self.durable_lsn.max(self.next_lsn.saturating_sub(1));
         if let Some((lba, page_version)) = self.uncovered_errors.first().copied() {
             return Err(FfsdError::UncoveredWriteError { lba, page_version });
         }
@@ -679,16 +735,35 @@ impl<D: ByteDevice> FfsdServer<D> {
             buf.fill(0);
             let n = page.bytes.len().min(BLOCK_SIZE);
             buf[..n].copy_from_slice(&page.bytes[..n]);
-            if let Err(e) = self.dev.write_block(page.lba, BlockRegion::HomeSector, buf) {
-                outcome = Err(e);
-                break;
+            match self.dev.write_block(page.lba, BlockRegion::HomeSector, buf) {
+                Ok(()) => {
+                    drained += 1;
+                    slot_idx += 1;
+                }
+                Err(FfsdError::InjectedWriteError { lba, .. }) => {
+                    page.failed_pre_cutoff_version = Some(page.version);
+                    self.uncovered_errors.push((lba, page.version));
+                    outcome = Err(FfsdError::InjectedWriteError {
+                        lba,
+                        page_version: page.version,
+                    });
+                    break;
+                }
+                Err(e) => {
+                    outcome = Err(e);
+                    break;
+                }
             }
-            page.dirty = false;
-            drained += 1;
-            slot_idx += 1;
         }
         if outcome.is_ok() {
             outcome = self.dev.sync();
+        }
+        // Only mark pages clean AFTER every write and the device sync barrier succeed
+        // (zero heap allocations).
+        if outcome.is_ok() {
+            for page in self.pages.values_mut() {
+                page.dirty = false;
+            }
         }
         let (allocs, depth) = self.drain_pool.end_drain();
         outcome?;

@@ -162,7 +162,36 @@ fn glob_static_prefix(glob: &str) -> String {
     parts.join("/")
 }
 
-/// Match a canonical path against a canonical glob supporting `*` (single segment)
+/// Match a single path segment against a glob segment supporting `*` and `?`.
+fn seg_matches_glob(pat: &str, text: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Match a canonical path against a canonical glob supporting `*`, `?` (single segment)
 /// and `**` (recursive subtree).
 pub fn glob_matches_path(glob: &str, path: &str) -> bool {
     let g: Vec<&str> = glob.split('/').collect();
@@ -173,20 +202,28 @@ pub fn glob_matches_path(glob: &str, path: &str) -> bool {
             (Some(&"**"), _) => {
                 rec(&g[1..], p) || (!p.is_empty() && rec(g, &p[1..]))
             }
-            (Some(gp), Some(pp)) => {
-                let seg_ok = if *gp == "*" {
-                    true
-                } else if let Some((pre, suf)) = gp.split_once('*') {
-                    pp.starts_with(pre) && pp.ends_with(suf) && pp.len() >= pre.len() + suf.len()
-                } else {
-                    gp == pp
-                };
-                seg_ok && rec(&g[1..], &p[1..])
-            }
+            (Some(gp), Some(pp)) => seg_matches_glob(gp, pp) && rec(&g[1..], &p[1..]),
             _ => false,
         }
     }
     rec(&g, &p)
+}
+
+/// True if `glob` can match at least one strict descendant path beneath `dir_path/...`.
+fn glob_matches_descendant_of(glob: &str, dir_path: &str) -> bool {
+    let g: Vec<&str> = glob.split('/').collect();
+    let d: Vec<&str> = dir_path.split('/').collect();
+    fn rec(g: &[&str], d: &[&str]) -> bool {
+        if d.is_empty() {
+            return !g.is_empty();
+        }
+        match g.first() {
+            Some(&"**") => rec(&g[1..], d) || rec(g, &d[1..]),
+            Some(gp) => seg_matches_glob(gp, d[0]) && rec(&g[1..], &d[1..]),
+            None => false,
+        }
+    }
+    rec(&g, &d)
 }
 
 pub fn is_same_or_descendant(prefix: &str, path: &str) -> bool {
@@ -200,13 +237,15 @@ pub fn is_same_or_descendant(prefix: &str, path: &str) -> bool {
 }
 
 /// True if `dir_path` is a strict ancestor of (or equal to) the static prefix
-/// covered by `glob`, meaning renaming `dir_path` would move the leased subtree.
+/// covered by `glob`, or an ancestor directory whose descendants can match `glob`
+/// (e.g. `repo/team1` for `repo/*/secret.rs`), meaning renaming `dir_path` would
+/// move the leased subtree outside the fence.
 pub fn is_ancestor_of_glob(dir_path: &str, glob: &str) -> bool {
     let static_pre = glob_static_prefix(glob);
-    if static_pre.is_empty() {
-        return false;
+    if !static_pre.is_empty() && is_same_or_descendant(dir_path, &static_pre) {
+        return true;
     }
-    is_same_or_descendant(dir_path, &static_pre)
+    !glob_matches_path(glob, dir_path) && glob_matches_descendant_of(glob, dir_path)
 }
 
 /// Conservative overlap test between two canonical globs.
@@ -242,6 +281,7 @@ pub struct PathLeaseFencer {
     path_inodes: BTreeMap<String, u64>,
     leases: BTreeMap<LeaseToken, ActiveLease>,
     pending_writes: Vec<AcceptedMappedWrite>,
+    published_write_ids: BTreeSet<u64>,
     receipts: BTreeMap<(String, String), HistoricalReceipt>,
     closed_regions: BTreeSet<u64>,
 }
@@ -259,6 +299,7 @@ impl PathLeaseFencer {
             path_inodes: BTreeMap::new(),
             leases: BTreeMap::new(),
             pending_writes: Vec::new(),
+            published_write_ids: BTreeSet::new(),
             receipts: BTreeMap::new(),
             closed_regions: BTreeSet::new(),
         }
@@ -293,27 +334,36 @@ impl PathLeaseFencer {
         Ok(c)
     }
 
-    /// Resolve a caller-supplied path or glob through the live bind-mount alias table.
+    /// Resolve a caller-supplied path or glob through the live bind-mount alias table
+    /// (supporting chained bind mounts while failing closed on alias cycles).
     pub fn canonicalize(&self, raw: &str) -> Result<String, LeaseError> {
-        let norm = normalize_rel_path(raw)?;
-        let mut best: Option<(&str, &str)> = None;
-        for (alias, target) in &self.bind_aliases {
-            if is_same_or_descendant(alias, &norm)
-                && best.is_none_or(|(b_alias, _)| alias.len() > b_alias.len())
-            {
-                best = Some((alias.as_str(), target.as_str()));
+        let mut current = normalize_rel_path(raw)?;
+        for _ in 0..16 {
+            let mut best: Option<(&str, &str)> = None;
+            for (alias, target) in &self.bind_aliases {
+                if is_same_or_descendant(alias, &current)
+                    && best.is_none_or(|(b_alias, _)| alias.len() > b_alias.len())
+                {
+                    best = Some((alias.as_str(), target.as_str()));
+                }
             }
-        }
-        if let Some((alias, target)) = best {
-            if norm == alias {
-                Ok(target.to_string())
+            let Some((alias, target)) = best else {
+                return Ok(current);
+            };
+            let next = if current == alias {
+                target.to_string()
             } else {
-                let tail = &norm[alias.len() + 1..];
-                Ok(format!("{target}/{tail}"))
+                let tail = &current[alias.len() + 1..];
+                format!("{target}/{tail}")
+            };
+            if next == current {
+                return Ok(current);
             }
-        } else {
-            Ok(norm)
+            current = next;
         }
+        Err(LeaseError::UnfenceablePath(format!(
+            "bind alias cycle resolving `{raw}`"
+        )))
     }
 
     fn equivalent_paths_for_inode(&self, canonical_path: &str) -> Vec<String> {
@@ -410,11 +460,12 @@ impl PathLeaseFencer {
             .receipts
             .get(&(session_id.to_string(), idempotency_key.to_string()))
         {
-            let cur_state = self
-                .leases
-                .get(&prev.token)
-                .map_or(LeaseState::Expired, |l| l.state);
+            let lease_opt = self.leases.get(&prev.token);
+            let cur_state = lease_opt.map_or(LeaseState::Expired, |l| l.state);
+            let not_expired = lease_opt
+                .is_some_and(|l| l.expiry_tick.is_none_or(|exp| self.now_tick < exp));
             let live = cur_state == LeaseState::Active
+                && not_expired
                 && prev.token.boot_epoch == self.boot_epoch
                 && prev.token.mount_gen == self.mount_gen;
             return Ok(LeaseAcquireOutcome {
@@ -845,30 +896,40 @@ impl PathLeaseFencer {
         srv: &mut FfsdServer<D>,
         mount_gen: u64,
     ) -> Result<usize, LeaseError> {
-        let mut flushed = 0usize;
-        for w in &mut self.pending_writes {
+        let mut pending_indices = Vec::new();
+        for (idx, w) in self.pending_writes.iter().enumerate() {
             if w.token != token || w.synced {
                 continue;
             }
-            let op_id = format!("lease-drain-{}-{}-{}", token.seq, w.write_id, flushed);
-            srv.prepare_private(
-                "lease-drain",
-                mount_gen,
-                &op_id,
-                JournalOp::CreateWrite {
-                    name: w.canonical_path.clone(),
-                    content: w.bytes.clone(),
-                    synced: true,
-                },
-            )
-            .map_err(LeaseError::Storage)?;
-            srv.publish_private(&op_id, true)
+            if !self.published_write_ids.contains(&w.write_id) {
+                let op_id = format!(
+                    "lease-drain-{}-{}-{}-{}",
+                    token.boot_epoch, token.mount_gen, token.seq, w.write_id
+                );
+                srv.prepare_private(
+                    "lease-drain",
+                    mount_gen,
+                    &op_id,
+                    JournalOp::CreateWrite {
+                        name: w.canonical_path.clone(),
+                        content: w.bytes.clone(),
+                        synced: true,
+                    },
+                )
                 .map_err(LeaseError::Storage)?;
-            w.synced = true;
-            flushed += 1;
+                srv.publish_private(&op_id, true)
+                    .map_err(LeaseError::Storage)?;
+                self.published_write_ids.insert(w.write_id);
+            }
+            pending_indices.push(idx);
         }
-        if flushed > 0 {
+        if !pending_indices.is_empty() {
+            // Only mark pending writes synced AFTER `fsync_root()` succeeds so a
+            // transient sync/write error never loses unsynced bytes or unblocks a successor.
             srv.fsync_root().map_err(LeaseError::Storage)?;
+            for &idx in &pending_indices {
+                self.pending_writes[idx].synced = true;
+            }
         }
         if let Some(lease) = self.leases.get_mut(&token)
             && lease.state == LeaseState::Draining
@@ -876,7 +937,7 @@ impl PathLeaseFencer {
             lease.state = lease.terminal_target;
             self.fenced_token_advances += 1;
         }
-        Ok(flushed)
+        Ok(pending_indices.len())
     }
 
     /// Close a holder region: releases every active lease it owns and advances
@@ -918,6 +979,8 @@ impl PathLeaseFencer {
             }
         }
         self.pending_writes.retain(|w| w.synced);
+        let synced_ids: BTreeSet<u64> = self.pending_writes.iter().map(|w| w.write_id).collect();
+        self.published_write_ids.retain(|id| synced_ids.contains(id));
     }
 
     /// `fos lease why` diagnostic for a path or bind alias (redacted; never exposes foreign holder identity).

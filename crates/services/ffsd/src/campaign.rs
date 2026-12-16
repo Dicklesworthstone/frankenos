@@ -227,9 +227,12 @@ impl FrozenCorpus {
             )));
         }
         for (idx, (cand, exp)) in self.workloads.iter().zip(reference.workloads.iter()).enumerate() {
-            if cand.name != exp.name || cand.expected_final_digest != exp.expected_final_digest {
+            if cand.name != exp.name
+                || cand.expected_final_digest != exp.expected_final_digest
+                || cand.ops != exp.ops
+            {
                 return Err(FfsdError::CorpusMismatch(format!(
-                    "workload #{idx} (`{}`) digest mismatch: expected {}, got {}",
+                    "workload #{idx} (`{}`) integrity mismatch: expected {}, got {}",
                     exp.name, exp.expected_final_digest, cand.expected_final_digest
                 )));
             }
@@ -282,8 +285,11 @@ pub fn verify_crash_contract(
             )));
         }
     }
-    // (c) Namespace state MUST match one of the exact allowed contiguous journal prefixes!
-    let matches_prefix = workload.allowed_prefixes.contains(&recovered.files);
+    // (c) Namespace state MUST match the exact allowed contiguous journal prefix at `watermark_lsn`!
+    let matches_prefix = workload
+        .allowed_prefixes
+        .get(recovered.watermark_lsn as usize)
+        == Some(&recovered.files);
     if !matches_prefix {
         return Err(FfsdError::OracleViolation(format!(
             "clause(c): recovered namespace `{}` is not an allowed contiguous prefix of `{}`",

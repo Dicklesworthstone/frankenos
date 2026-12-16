@@ -434,6 +434,11 @@ impl WorkspaceRegistry {
         proposal_id: &str,
         ws_id: &str,
     ) -> Result<MergeProposal, WorkspaceError> {
+        if self.proposals.contains_key(proposal_id) {
+            return Err(WorkspaceError::DuplicatePromotionRefused(
+                proposal_id.to_string(),
+            ));
+        }
         // Automatic checkpoint before promoting-family intent (skipped if branch unchanged!).
         let _ = self.maybe_auto_checkpoint(ws_id, "propose_merge", false)?;
 
@@ -546,6 +551,11 @@ impl WorkspaceRegistry {
             .proposals
             .get_mut(proposal_id)
             .ok_or_else(|| WorkspaceError::ProposalNotFound(proposal_id.to_string()))?;
+        if prop.state == ProposalState::Promoted {
+            return Err(WorkspaceError::DuplicatePromotionRefused(
+                proposal_id.to_string(),
+            ));
+        }
         prop.passed_checks = passed_checks;
         prop.check_working_copy_mutated = mutate_working_copy;
         if !mutate_working_copy {
@@ -661,6 +671,7 @@ impl WorkspaceRegistry {
         let digest = ws.branch.namespace_digest();
         ws.closed = true;
         ws.writer_region_live_work = 0;
+        ws.branch.freeze_for_pending_seal();
         let custody = CustodySeal {
             seal_id: seal_id.to_string(),
             phase: SealPhase::FrozenPendingDurability,

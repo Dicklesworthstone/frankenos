@@ -12,6 +12,24 @@ fn fos_peeo_fos_k44g_dual_esp_fat_policy_and_readonly_secondary_formats() {
     assert!(out.contains("\"fos_peeo\":true"), "fos-peeo failed: {out}");
     assert!(out.contains("\"fos_k44g\":true"), "fos-k44g failed: {out}");
     assert!(out.contains("\"all_passed\":true"), "unexpected: {out}");
+
+    // Regression: an interrupted write to an inactive ESP that already had a pending
+    // BootNext trial MUST clear that BootNext trial so a torn ESP is never left armed!
+    let mut ctrl = ffsd::formats::DualEspController::new();
+    let good_b = ffsd::formats::make_valid_fat32_esp(b"FOS-ESP-B  ", b"GOOD-V2");
+    let auth_b = ffsd::formats::FatWriteAuthority::DesignatedFirmwareUpdate {
+        target_esp: ffsd::formats::EspSlot::EspB,
+    };
+    ctrl.write_inactive_esp_stub(auth_b, ffsd::formats::EspSlot::EspB, &good_b, 4, None)
+        .unwrap();
+    assert!(ctrl
+        .write_inactive_esp_stub(auth_b, ffsd::formats::EspSlot::EspB, &good_b, 4, Some(1))
+        .is_err());
+    // confirm_esp_trial_health MUST keep EspA active (not try to switch to torn EspB).
+    assert_eq!(
+        ctrl.confirm_esp_trial_health().unwrap(),
+        ffsd::formats::EspSlot::EspA
+    );
 }
 
 #[test]

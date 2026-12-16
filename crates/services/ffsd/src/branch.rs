@@ -308,6 +308,14 @@ impl BranchStack {
         self.frozen
     }
 
+    /// Freeze branch mutations and close the writer region while a funded seal waits
+    /// on durability (`fos-fytb`, `FOS-INV-04`), without granting any durability claim.
+    pub fn freeze_for_pending_seal(&mut self) {
+        self.frozen = true;
+        self.writer_region_closed = true;
+        self.writer_region_live_work = 0;
+    }
+
     pub fn writer_region_live_work(&self) -> usize {
         self.writer_region_live_work
     }
@@ -491,14 +499,20 @@ impl BranchStack {
             .read_v_ino_bytes(v_ino)
             .ok_or_else(|| BranchError::NotFound(path.to_string()))?;
 
-        let new_len = cur_data.len().max(offset.saturating_add(bytes.len()));
+        let available = self.quota_bytes.saturating_sub(self.used_upper_bytes);
+        let write_end = offset
+            .checked_add(bytes.len())
+            .ok_or(BranchError::QuotaExceeded {
+                required: u64::MAX,
+                available,
+            })?;
+        let new_len = cur_data.len().max(write_end);
         let existing_upper_bytes = self
             .upper_nodes
             .get(&v_ino)
             .and_then(|u| u.data.as_ref().map(|d| d.len() as u64))
             .unwrap_or(0);
         let delta_required = (new_len as u64).saturating_sub(existing_upper_bytes);
-        let available = self.quota_bytes.saturating_sub(self.used_upper_bytes);
 
         // `fos-l0zx`: preallocate full copy-up size BEFORE staging bytes or invalidating mappings!
         if delta_required > available {
@@ -511,7 +525,7 @@ impl BranchStack {
         if cur_data.len() < new_len {
             cur_data.resize(new_len, 0);
         }
-        cur_data[offset..offset + bytes.len()].copy_from_slice(bytes);
+        cur_data[offset..write_end].copy_from_slice(bytes);
 
         let origin_lower_ino = self
             .upper_nodes
@@ -561,8 +575,9 @@ impl BranchStack {
         let v_ino = self
             .resolve_path_v_ino(path)
             .ok_or_else(|| BranchError::NotFound(path.to_string()))?;
-        if let Some(u) = self.upper_nodes.get_mut(&v_ino) {
+        let origin_lower_ino = if let Some(u) = self.upper_nodes.get_mut(&v_ino) {
             u.mode = new_mode;
+            u.origin_lower_ino
         } else {
             let origin_lower_ino = self
                 .origin_index
@@ -580,6 +595,21 @@ impl BranchStack {
                 },
             );
             self.upper_links.insert(path.to_string(), v_ino);
+            origin_lower_ino
+        };
+        // Record visible hard-link siblings in `upper_links` so `incremental_diff` and
+        // `three_way_merge` observe the mode change across all visible aliases (zero data copy).
+        if let Some(lino) = origin_lower_ino {
+            let sibling_paths: Vec<String> = self
+                .base
+                .links
+                .iter()
+                .filter(|(p, l)| **l == lino && !self.whiteouts.contains(*p))
+                .map(|(p, _)| p.clone())
+                .collect();
+            for sp in sibling_paths {
+                self.upper_links.entry(sp).or_insert(v_ino);
+            }
         }
         self.stat(path)
     }
@@ -695,6 +725,7 @@ impl BranchStack {
         let pre_nodes = self.upper_nodes.clone();
         let pre_links = self.upper_links.clone();
         let pre_whiteouts = self.whiteouts.clone();
+        let pre_mapped = self.mapped_generations.clone();
         let pre_used = self.used_upper_bytes;
 
         // Step 1: stage upper binding at `dst` (preserving stable `v_ino` & origin!).
@@ -711,6 +742,7 @@ impl BranchStack {
                     available: avail,
                 });
             }
+            let new_gen = self.mapping_generation(v_ino) + 1;
             self.upper_nodes.insert(
                 v_ino,
                 UpperNode {
@@ -718,9 +750,10 @@ impl BranchStack {
                     origin_lower_ino,
                     mode,
                     data: Some(data),
-                    mapping_gen: self.mapping_generation(v_ino) + 1,
+                    mapping_gen: new_gen,
                 },
             );
+            self.mapped_generations.insert(v_ino, new_gen);
             self.used_upper_bytes += need;
         }
         self.upper_links.insert(dst.to_string(), v_ino);
@@ -734,6 +767,7 @@ impl BranchStack {
             self.upper_nodes = pre_nodes;
             self.upper_links = pre_links;
             self.whiteouts = pre_whiteouts;
+            self.mapped_generations = pre_mapped;
             self.used_upper_bytes = pre_used;
             return Ok(false);
         }

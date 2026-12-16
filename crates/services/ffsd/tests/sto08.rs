@@ -120,6 +120,19 @@ fn fos_8mri_fos_hfox_whiteout_rename_crash_and_incremental_diff_merge() {
     assert!(s_post.read_file("rename/orig.txt").is_err());
     assert_eq!(s_post.stat("rename/moved.txt").unwrap().v_ino, orig_ino);
     assert_eq!(s_post.read_file("rename/moved.txt").unwrap(), b"MOVE-ME-ATOMICALLY");
+    // Regression: post-rename mapping_gen in memory MUST match persisted/remounted value!
+    let post_gen = s_post.stat("rename/moved.txt").unwrap().mapping_gen;
+    let remount_post = BranchStack::remount_from_persisted(s_post.export_persisted(), 8192);
+    assert_eq!(remount_post.stat("rename/moved.txt").unwrap().mapping_gen, post_gen);
+
+    // Regression: chmod on one hard link MUST surface sibling link in incremental_diff / three_way_merge!
+    let mut left_hl = BranchStack::from_frozen_base(sample_base(), 8192);
+    let right_hl = BranchStack::from_frozen_base(sample_base(), 8192);
+    left_hl.chmod("shared/a.txt", 0o600).unwrap();
+    let merged_hl = three_way_merge(&left_hl, &right_hl);
+    assert_eq!(merged_hl.merged_files["shared/a.txt"].0, 0o600);
+    assert_eq!(merged_hl.merged_files["shared/b.txt"].0, 0o600);
+    assert_eq!(left_hl.used_upper_bytes(), 0);
 
     // `fos-hfox`: disjoint edits on opposite branches + conflict on one path verified against independent full walk!
     let base = sample_base();

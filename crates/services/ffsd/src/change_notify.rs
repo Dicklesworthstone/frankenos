@@ -96,9 +96,10 @@ impl WatchState {
         }
         if self.queue.len() >= self.capacity {
             let from_seq = self.queue.front().map_or(ev.seq, |oldest| oldest.seq);
+            let cleared = self.queue.len() as u64;
             self.queue.clear();
             self.overflowed_from_seq = Some(from_seq);
-            self.dropped_count = self.dropped_count.saturating_add(1);
+            self.dropped_count = self.dropped_count.saturating_add(cleared.saturating_add(1));
             return;
         }
         self.queue.push_back(ev);
@@ -386,10 +387,13 @@ pub fn apply_event_to_mirror(mirror: &mut BTreeMap<String, u64>, ev: &ChangeEven
         ChangeKind::Created { path } => {
             mirror.insert(path.clone(), ev.inode);
         }
-        ChangeKind::Modified { path, .. }
-        | ChangeKind::AttrChanged { path, .. }
-        | ChangeKind::ServerChanged { path, .. } => {
+        ChangeKind::Modified { path, .. } | ChangeKind::AttrChanged { path, .. } => {
             mirror.entry(path.clone()).or_insert(ev.inode);
+        }
+        ChangeKind::ServerChanged { path, .. } => {
+            if ev.inode != 0 {
+                mirror.entry(path.clone()).or_insert(ev.inode);
+            }
         }
         ChangeKind::Removed { path } => {
             mirror.remove(path);
