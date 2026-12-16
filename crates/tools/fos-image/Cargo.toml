@@ -12,7 +12,9 @@ fos-kernel-crypto = { path = "../../lab/fos-kernel-crypto" }
 
 [dev-dependencies]
 fos-boot = { path = "../../frame/fos-boot" }
+fos-frame-sync = { path = "../../frame/fos-frame-sync" }
 fos-lab = { path = "../../lab/fos-lab" }
+fos-nucleus-region = { path = "../../nucleus/fos-nucleus-region" }
 
 [lints.rust]
 unsafe_code = "forbid"

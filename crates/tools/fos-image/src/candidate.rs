@@ -5,7 +5,7 @@
 use fos_kernel_crypto::ed25519;
 use fos_kernel_crypto::sha256::{Sha256, ct_eq, sha256};
 
-use crate::bootfs::{decode_bootfs, default_bootfs_entries, encode_bootfs};
+use crate::bootfs::{decode_bootfs, default_bootfs_entries, encode_bootfs, metadata_root};
 use crate::ed25519_sign::{G0_FIXTURE_TEST_PUBLIC_KEY, public_key_from_seed, sign};
 use crate::gpt::{
     DEFAULT_IMAGE_SECTORS, LayoutError, SECTOR_SIZE, default_partition_specs, format_minimal_esp,
@@ -19,8 +19,8 @@ pub const ENVELOPE_TOTAL_BYTES: usize = 368; // 304 body + 64 Ed25519 signature
 pub const ENVELOPE_RESERVED_BYTES: usize = 512;
 pub const DEFAULT_PAYLOAD_OFFSET: u64 = 4096;
 pub const DEFAULT_SIDECAR_OFFSET: u64 = 65536;
-pub const SIDECAR_MAGIC: [u8; 8] = *b"FOSSIDE1";
-pub const SIDECAR_VERSION: u32 = 1;
+pub const SIDECAR_MAGIC: [u8; 8] = *b"FOSSIDE2";
+pub const SIDECAR_VERSION: u32 = 2;
 pub const WITNESS_GENESIS_MAGIC: [u8; 8] = *b"FOSWITG1";
 pub const WITNESS_GENESIS_BYTES: usize = 160;
 pub const SIGNER_ROLE_CHANNEL_RELEASE: u8 = 1;
@@ -83,6 +83,7 @@ pub struct ImageBuildSpec {
 pub struct BuiltImage {
     pub arch: Arch,
     pub image_bytes: Vec<u8>,
+    pub bootfs_root_blake3: [u8; 32],
     pub layout_identity: [u8; 32],
     pub payload_sha256: [u8; 32],
     pub sidecar_sha256: [u8; 32],
@@ -99,6 +100,7 @@ pub struct DetachedSidecar {
     pub build_witness_dag_root: [u8; 32],
     pub kernel_sha256: [u8; 32],
     pub bootfs_sha256: [u8; 32],
+    pub bootfs_root_blake3: [u8; 32],
     pub constellation_lock_sha256: [u8; 32],
     pub format_table_sha256: [u8; 32],
     pub version: String,
@@ -231,7 +233,7 @@ impl std::fmt::Display for VerifyError {
     }
 }
 
-/// Build a minimal, deterministic, architecture-tagged ELF64 kernel image.
+/// Build a position-independent layout fixture for the Frame stager.
 pub fn build_minimal_elf64(arch: Arch, version: &str) -> Vec<u8> {
     let mut code = Vec::new();
     match arch {
@@ -250,7 +252,7 @@ pub fn build_minimal_elf64(arch: Arch, version: &str) -> Vec<u8> {
     code.extend_from_slice(version.as_bytes());
 
     let code_off = 128u64;
-    let code_len = code.len() as u64;
+    let load_len = code_off + code.len() as u64;
     let mut elf = vec![0u8; code_off as usize];
 
     // ELF64 Header (64 bytes).
@@ -258,10 +260,10 @@ pub fn build_minimal_elf64(arch: Arch, version: &str) -> Vec<u8> {
     elf[4] = 2; // ELFCLASS64
     elf[5] = 1; // ELFDATA2LSB
     elf[6] = 1; // EV_CURRENT
-    elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    elf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
     elf[18..20].copy_from_slice(&arch.elf_machine().to_le_bytes());
     elf[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
-    elf[24..32].copy_from_slice(&0x0040_1000u64.to_le_bytes()); // e_entry
+    elf[24..32].copy_from_slice(&code_off.to_le_bytes()); // e_entry
     elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
     elf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
     elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
@@ -271,11 +273,10 @@ pub fn build_minimal_elf64(arch: Arch, version: &str) -> Vec<u8> {
     let ph = 64usize;
     elf[ph..ph + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
     elf[ph + 4..ph + 8].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
-    elf[ph + 8..ph + 16].copy_from_slice(&code_off.to_le_bytes());
-    elf[ph + 16..ph + 24].copy_from_slice(&0x0040_1000u64.to_le_bytes());
-    elf[ph + 24..ph + 32].copy_from_slice(&0x0040_1000u64.to_le_bytes());
-    elf[ph + 32..ph + 40].copy_from_slice(&code_len.to_le_bytes());
-    elf[ph + 40..ph + 48].copy_from_slice(&code_len.to_le_bytes());
+    // Map from file offset zero at relative address zero, including the
+    // headers. The entry points past both headers into the RX file bytes.
+    elf[ph + 32..ph + 40].copy_from_slice(&load_len.to_le_bytes());
+    elf[ph + 40..ph + 48].copy_from_slice(&load_len.to_le_bytes());
     elf[ph + 48..ph + 56].copy_from_slice(&4096u64.to_le_bytes());
 
     elf.extend_from_slice(&code);
@@ -284,20 +285,29 @@ pub fn build_minimal_elf64(arch: Arch, version: &str) -> Vec<u8> {
 
 /// Strictly validate an ELF64 kernel payload and verify its `e_machine` matches `expected`.
 pub fn validate_elf64_for_arch(bytes: &[u8], expected: Arch) -> Result<(), VerifyError> {
-    if bytes.len() < 128 {
-        return Err(VerifyError::ElfInvalid("truncated ELF64 header".into()));
+    // Keep the offline verifier inside the 512 MiB Frame bootstrap window.
+    const WINDOW: u64 = 512 << 20;
+    if bytes.len() < 64 || bytes.len() as u64 > WINDOW {
+        return Err(VerifyError::ElfInvalid("invalid ELF64 file length".into()));
     }
     if &bytes[0..4] != b"\x7fELF" {
         return Err(VerifyError::ElfInvalid("bad ELF magic".into()));
     }
-    if bytes[4] != 2 || bytes[5] != 1 || bytes[6] != 1 {
+    if bytes[4..7] != [2, 1, 1]
+        || bytes[7..16] != [0; 9]
+        || bytes[20..24] != 1u32.to_le_bytes()
+        || bytes[48..52] != [0; 4]
+        || bytes[52..54] != 64u16.to_le_bytes()
+    {
         return Err(VerifyError::ElfInvalid(
             "expected 64-bit little-endian ELF v1".into(),
         ));
     }
     let e_type = u16::from_le_bytes([bytes[16], bytes[17]]);
-    if e_type != 2 && e_type != 3 {
-        return Err(VerifyError::ElfInvalid(format!("unsupported e_type {e_type}")));
+    if e_type != 3 {
+        return Err(VerifyError::ElfInvalid(format!(
+            "unsupported e_type {e_type}"
+        )));
     }
     let e_machine = u16::from_le_bytes([bytes[18], bytes[19]]);
     if e_machine != expected.elf_machine() {
@@ -312,8 +322,8 @@ pub fn validate_elf64_for_arch(bytes: &[u8], expected: Arch) -> Result<(), Verif
     .map_err(|_| VerifyError::ElfInvalid("phoff overflow".into()))?;
     let phentsize = u16::from_le_bytes([bytes[54], bytes[55]]) as usize;
     let phnum = u16::from_le_bytes([bytes[56], bytes[57]]) as usize;
-    if phentsize < 56 || phnum == 0 {
-        return Err(VerifyError::ElfInvalid("missing PT_LOAD segment".into()));
+    if phentsize != 56 || !(1..=64).contains(&phnum) || phoff < 64 || !phoff.is_multiple_of(8) {
+        return Err(VerifyError::ElfInvalid("invalid ELF program table".into()));
     }
     let ph_span = phentsize
         .checked_mul(phnum)
@@ -326,31 +336,28 @@ pub fn validate_elf64_for_arch(bytes: &[u8], expected: Arch) -> Result<(), Verif
             "program headers out of bounds".into(),
         ));
     }
-    let mut load_count = 0usize;
+    let entry = u64::from_le_bytes(bytes[24..32].try_into().unwrap_or([0; 8]));
+    let width = match expected {
+        Arch::X86_64 => 1,
+        Arch::Aarch64 => 4,
+    };
+    let mut executable_entry = false;
+    let mut span = 0;
+    let mut has_phdr = false;
+    let mut has_stack = false;
     for idx in 0..phnum {
         let off = phoff + idx * phentsize;
-        let p_type = u32::from_le_bytes([
-            bytes[off],
-            bytes[off + 1],
-            bytes[off + 2],
-            bytes[off + 3],
-        ]);
-        if p_type != 1 {
+        let p_type =
+            u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+        if p_type == 0 {
             continue;
         }
-        load_count += 1;
         let p_flags = u32::from_le_bytes([
             bytes[off + 4],
             bytes[off + 5],
             bytes[off + 6],
             bytes[off + 7],
         ]);
-        // Enforce W^X: reject any PT_LOAD segment that is both writable (PF_W=2) and executable (PF_X=1).
-        if (p_flags & 0x2) != 0 && (p_flags & 0x1) != 0 {
-            return Err(VerifyError::ElfInvalid(
-                "W+X PT_LOAD segment forbidden".into(),
-            ));
-        }
         let p_offset = usize::try_from(u64::from_le_bytes(
             bytes[off + 8..off + 16].try_into().unwrap_or([0; 8]),
         ))
@@ -361,7 +368,41 @@ pub fn validate_elf64_for_arch(bytes: &[u8], expected: Arch) -> Result<(), Verif
         ))
         .map_err(|_| VerifyError::ElfInvalid("PT_LOAD filesz overflow".into()))?;
         let p_memsz = u64::from_le_bytes(bytes[off + 40..off + 48].try_into().unwrap_or([0; 8]));
-        if p_vaddr.checked_add(p_memsz).is_none()
+        let align = u64::from_le_bytes(bytes[off + 48..off + 56].try_into().unwrap_or([0; 8]));
+        match p_type {
+            1 if matches!(p_flags, 4..=6) => {} // PT_LOAD, only R, RX or RW.
+            6 if !has_phdr
+                && span == 0
+                && p_flags == 4
+                && p_offset == phoff
+                && p_vaddr == phoff as u64
+                && p_filesz == ph_span
+                && p_memsz == ph_span as u64 =>
+            {
+                has_phdr = true;
+                continue;
+            }
+            0x6474_e551 if !has_stack && matches!(p_flags, 4 | 6) && p_filesz == 0 => {
+                has_stack = true;
+                continue;
+            }
+            _ => {
+                return Err(VerifyError::ElfInvalid(
+                    "unsupported ELF segment or permissions".into(),
+                ));
+            }
+        }
+        if (span == 0 && (p_vaddr != 0 || (has_phdr && (p_offset != 0 || p_filesz < ph_end))))
+            || !(4096..=WINDOW).contains(&align)
+            || !align.is_power_of_two()
+            || p_vaddr % align != p_offset as u64 % align
+        {
+            return Err(VerifyError::ElfInvalid(
+                "invalid PT_LOAD base or alignment".into(),
+            ));
+        }
+        if p_vaddr < span
+            || p_memsz == 0
             || (p_filesz as u64) > p_memsz
             || p_offset
                 .checked_add(p_filesz)
@@ -371,15 +412,36 @@ pub fn validate_elf64_for_arch(bytes: &[u8], expected: Arch) -> Result<(), Verif
                 "PT_LOAD extent out of bounds".into(),
             ));
         }
+        span = p_vaddr
+            .checked_add(p_memsz)
+            .and_then(|end| end.checked_next_multiple_of(4096))
+            .filter(|&end| end <= WINDOW)
+            .ok_or_else(|| VerifyError::ElfInvalid("PT_LOAD exceeds bootstrap window".into()))?;
+        if p_flags == 5
+            && entry.is_multiple_of(width)
+            && let Some(relative) = entry.checked_sub(p_vaddr)
+            && relative
+                .checked_add(width)
+                .is_some_and(|end| end <= p_filesz as u64)
+        {
+            let source = p_offset + relative as usize;
+            executable_entry |=
+                source >= 64 && (source + width as usize <= phoff || source >= ph_end);
+        }
     }
-    if load_count == 0 {
+    if span == 0 {
         return Err(VerifyError::ElfInvalid("missing PT_LOAD segment".into()));
+    }
+    if !executable_entry {
+        return Err(VerifyError::ElfInvalid(
+            "entry outside executable code".into(),
+        ));
     }
     Ok(())
 }
 
 impl DetachedSidecar {
-    pub fn encode(&self) -> Vec<u8> {
+    pub fn encode(&self) -> Result<Vec<u8>, VerifyError> {
         let mut out = Vec::new();
         out.extend_from_slice(&SIDECAR_MAGIC);
         out.extend_from_slice(&SIDECAR_VERSION.to_le_bytes());
@@ -392,17 +454,18 @@ impl DetachedSidecar {
         out.extend_from_slice(&self.bootfs_sha256);
         out.extend_from_slice(&self.constellation_lock_sha256);
         out.extend_from_slice(&self.format_table_sha256);
-        let vb = self.version.as_bytes();
-        out.extend_from_slice(&(vb.len() as u16).to_le_bytes());
-        out.extend_from_slice(vb);
-        let bb = self.build_id.as_bytes();
-        out.extend_from_slice(&(bb.len() as u16).to_le_bytes());
-        out.extend_from_slice(bb);
-        out
+        out.extend_from_slice(&self.bootfs_root_blake3);
+        for field in [&self.version, &self.build_id] {
+            let len = u16::try_from(field.len())
+                .map_err(|_| VerifyError::BuildError("sidecar string exceeds u16 length".into()))?;
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(field.as_bytes());
+        }
+        Ok(out)
     }
 
     pub fn decode(raw: &[u8]) -> Result<Self, VerifyError> {
-        if raw.len() < 188 {
+        if raw.len() < 220 {
             return Err(VerifyError::BadSidecar("truncated sidecar".into()));
         }
         if raw[..8] != SIDECAR_MAGIC {
@@ -432,8 +495,10 @@ impl DetachedSidecar {
         bootfs_sha256.copy_from_slice(&raw[88..120]);
         constellation_lock_sha256.copy_from_slice(&raw[120..152]);
         format_table_sha256.copy_from_slice(&raw[152..184]);
+        let mut bootfs_root_blake3 = [0u8; 32];
+        bootfs_root_blake3.copy_from_slice(&raw[184..216]);
 
-        let mut pos = 184usize;
+        let mut pos = 216usize;
         let vlen = u16::from_le_bytes([raw[pos], raw[pos + 1]]) as usize;
         pos += 2;
         let v_end = pos
@@ -466,6 +531,7 @@ impl DetachedSidecar {
             build_witness_dag_root,
             kernel_sha256,
             bootfs_sha256,
+            bootfs_root_blake3,
             constellation_lock_sha256,
             format_table_sha256,
             version,
@@ -525,6 +591,11 @@ fn verify_witness_genesis(
 
 /// Assemble a complete, deterministic disposable guest disk image (`REL.01 G1+G2`).
 pub fn build_guest_image(spec: &ImageBuildSpec) -> Result<BuiltImage, VerifyError> {
+    if spec.version.len() > u16::MAX as usize || spec.build_id.len() > u16::MAX as usize {
+        return Err(VerifyError::BuildError(
+            "sidecar string exceeds u16 length".into(),
+        ));
+    }
     let pub_key = public_key_from_seed(&spec.signing_seed);
     if pub_key == G0_FIXTURE_TEST_PUBLIC_KEY {
         return Err(VerifyError::FixtureTestKeyRejected);
@@ -561,6 +632,8 @@ pub fn build_guest_image(spec: &ImageBuildSpec) -> Result<BuiltImage, VerifyErro
     let bootfs_bytes = encode_bootfs(&bootfs_entries)
         .map_err(|e| VerifyError::BuildError(e.to_string()))?;
     let bootfs_sha256 = sha256(&bootfs_bytes);
+    let bootfs_root_blake3 =
+        metadata_root(&bootfs_bytes).map_err(|e| VerifyError::BuildError(e.to_string()))?;
 
     // Pack slot raw payload: [kernel_len: u32 | kernel_elf | bootfs_len: u32 | bootfs_bytes].
     let k_u32 = u32::try_from(kernel_elf.len())
@@ -590,12 +663,13 @@ pub fn build_guest_image(spec: &ImageBuildSpec) -> Result<BuiltImage, VerifyErro
         build_witness_dag_root,
         kernel_sha256,
         bootfs_sha256,
+        bootfs_root_blake3,
         constellation_lock_sha256: spec.constellation_lock_sha256,
         format_table_sha256: spec.format_table_sha256,
         version: spec.version.clone(),
         build_id: spec.build_id.clone(),
     };
-    let sidecar_bytes = sidecar.encode();
+    let sidecar_bytes = sidecar.encode()?;
     let sidecar_sha256 = sha256(&sidecar_bytes);
 
     // 4. Construct and Ed25519-sign outer slot envelope binding all offsets, digests & layout_identity.
@@ -672,6 +746,7 @@ pub fn build_guest_image(spec: &ImageBuildSpec) -> Result<BuiltImage, VerifyErro
     Ok(BuiltImage {
         arch: spec.arch,
         image_bytes: image,
+        bootfs_root_blake3,
         layout_identity,
         payload_sha256,
         sidecar_sha256,
@@ -939,6 +1014,10 @@ pub fn verify_candidate_slot(
     }
     let bootfs_entries =
         decode_bootfs(bootfs_bytes).map_err(|e| VerifyError::BadBootfs(e.to_string()))?;
+    let root = metadata_root(bootfs_bytes).map_err(|e| VerifyError::BadBootfs(e.to_string()))?;
+    if !ct_eq(&root, &sidecar.bootfs_root_blake3) {
+        return Err(VerifyError::SidecarFieldMismatch("bootfs_root_blake3"));
+    }
 
     // 12. Verify Witness genesis record binds exact payload, lock, trust root & layout.
     let witness_part = gpt

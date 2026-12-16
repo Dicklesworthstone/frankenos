@@ -9,7 +9,7 @@ Safe `#![forbid(unsafe_code)]` standalone tool building deterministic `x86_64`/`
 - **Layer:** tools
 - **Principal:** Caller-owned build/release CLI tool (invoked by developers, release pipelines, and E2E harnesses; never runs as a privileged host daemon).
 - **Provided Interfaces:** `bootfs`, `candidate`, `ed25519_sign`, `gpt`, `installer`, `journal`, `update` library modules and `fos-image` CLI subcommands (`src/lib.rs`, `src/main.rs`).
-- **Consumed Interfaces:** `fos-kernel-crypto` (plus dev-only `fos-boot`, `fos-lab` for integration tests).
+- **Consumed Interfaces:** `fos-kernel-crypto` (plus dev-only `fos-boot`, `fos-lab`, `fos-nucleus-region` and `fos-frame-sync` for staging and mounting the exact slot payload in integration tests).
 - **Grants:** Caller-directed filesystem read/write access strictly to caller-specified output disk images and staging directories (reason: assemble/verify disposable disk image files only; explicitly refuses raw host block devices like `/dev/disk*`, `/dev/sd*`, `/dev/nvme*`).
 - **Effects:** R0 (candidate/signature/GPT/double-build verification), R1 (writing caller-directed disposable image files and staged slot sidecars), R3 (none on host devices — raw block device targets are unconditionally refused).
 - **Payer:** Host operator CPU, memory, and scratch disk budget.

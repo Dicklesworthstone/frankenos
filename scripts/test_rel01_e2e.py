@@ -77,7 +77,7 @@ def run_cli_disposable_suite(
     leaked = False
     try:
         lock_file = ROOT / "constellation.lock"
-        lock_args = ["--lock", str(lock_file)] if lock_file.is_file() else []
+        lock_args = ["--lock", str(lock_file)]
         x86_img = tmp / "guest-x86_64.img"
         arm_img = tmp / "guest-aarch64.img"
 
@@ -117,6 +117,13 @@ def run_cli_disposable_suite(
             leaked = leaked or lk3 or lk4 or lk5 or lk6
             if rc3 != 0 or rc4 != 0:
                 return False, {}, f"verify failed rc3={rc3} err3={err3} rc4={rc4} err4={err4}", total_ms, leaked
+            for built, verified in [(b_x86, json.loads(out3)), (b_arm, json.loads(out4))]:
+                root = built["bootfs_root_blake3"]
+                if (len(root) != 64 or bytes.fromhex(root) == bytes(32)
+                        or root != verified["bootfs_root_blake3"] or verified["bootfs_entries"] != 9):
+                    return False, {}, "bootfs root or file count mismatch", total_ms, leaked
+            if b_x86["bootfs_root_blake3"] == b_arm["bootfs_root_blake3"]:
+                return False, {}, "expected architecture-specific bootfs roots", total_ms, leaked
             if rc5 == 0 or rc6 == 0:
                 return False, {}, f"swapped arch verification unexpectedly succeeded rc5={rc5} rc6={rc6}", total_ms, leaked
             j5 = json.loads(out5)
@@ -150,6 +157,32 @@ def run_cli_disposable_suite(
         b2 = json.loads(out2)
         if img1.read_bytes() != img2.read_bytes() or b1["image_sha256"] != b2["image_sha256"]:
             return False, {}, "rebuilds were not byte-for-byte identical", total_ms, leaked
+
+        default_img = tmp / "default.raw"
+        rc, _, _, ms, lk = run_bin(
+            bin_path, ["build", "--arch", "x86_64", "--out", str(default_img)], canary
+        )
+        total_ms += ms
+        leaked |= lk
+        expected = img1.read_bytes()
+        lock_hex = hashlib.sha256(lock_file.read_bytes()).hexdigest().encode()
+        if rc != 0 or default_img.read_bytes() != expected or lock_hex not in expected:
+            return False, {}, "default build did not use the repository lock", total_ms, leaked
+        rc, _, _, ms, lk = run_bin(
+            bin_path, ["build", "--arch", "aarch64", "--out", str(default_img)], canary
+        )
+        total_ms += ms
+        leaked |= lk
+        if rc == 0 or default_img.read_bytes() != expected:
+            return False, {}, "build failed to preserve existing output", total_ms, leaked
+        invalid = tmp / "invalid.txt"
+        rc, _, _, ms, lk = run_bin(
+            bin_path, ["build", "--arch", "x86_64", "--out", str(invalid)], canary
+        )
+        total_ms += ms
+        leaked |= lk
+        if rc == 0 or invalid.exists():
+            return False, {}, "build accepted a non-image output", total_ms, leaked
 
         wrong_layout = "00" * 32
         rc3, out3, _, ms3, lk3 = run_bin(

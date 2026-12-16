@@ -15,6 +15,8 @@ use std::env;
 use std::path::PathBuf;
 use std::process::Command;
 
+use fos_boot::kernel::{Architecture, KernelImage};
+use fos_frame_sync::AllocBudget;
 use fos_image::bootfs::{BootfsEntry, BootfsError, decode_bootfs, encode_bootfs};
 use fos_image::candidate::{
     Arch, DEFAULT_PAYLOAD_OFFSET, DEFAULT_SIDECAR_OFFSET, ENVELOPE_BODY_BYTES,
@@ -33,6 +35,10 @@ use fos_image::update::{
 use fos_kernel_crypto::ed25519;
 use fos_kernel_crypto::sha256::sha256;
 use fos_lab::devices::{BlockFaultPlan, SimulatedBlockDevice};
+use fos_nucleus_region::bootfs::{
+    BOOTFS_PAGE_SIZE, BootfsArchive, BootfsError as MountError, BootfsInput, MODE_EXEC, MODE_READ,
+    build_bootfs,
+};
 
 const TEST_SEED: [u8; 32] = [
     0x46, 0x4f, 0x53, 0x2d, 0x52, 0x45, 0x4c, 0x30, 0x31, 0x2d, 0x43, 0x48, 0x41, 0x4e, 0x4e, 0x45,
@@ -153,6 +159,7 @@ fn fos_ed25519_rfc8032_vectors_and_kernel_crypto_cross_verify() {
     let enc2 = encode_bootfs(&[e_b, e_a]).unwrap();
     assert_eq!(enc1, enc2, "bootfs encoding must be order-independent and timestamp-free");
     assert_eq!(decode_bootfs(&enc1).unwrap().len(), 2);
+    check_archive_interop();
     assert!(matches!(
         encode_bootfs(&[BootfsEntry {
             path: "../escape".into(),
@@ -163,18 +170,182 @@ fn fos_ed25519_rfc8032_vectors_and_kernel_crypto_cross_verify() {
     ));
 }
 
+fn check_archive_interop() {
+    let bytes = (0..BOOTFS_PAGE_SIZE * 2 + 17)
+        .map(|i| (i % 251) as u8)
+        .collect::<Vec<_>>();
+    let entries = [
+        BootfsEntry {
+            path: "etc/empty".into(),
+            mode: 0o444,
+            bytes: vec![],
+        },
+        BootfsEntry {
+            path: "bin/tool".into(),
+            mode: 0o555,
+            bytes: bytes.clone(),
+        },
+    ];
+    let raw = encode_bootfs(&entries).unwrap();
+    assert_eq!(
+        decode_bootfs(&raw).unwrap(),
+        [entries[1].clone(), entries[0].clone()]
+    );
+    assert!(
+        decode_bootfs(&encode_bootfs(&[]).unwrap())
+            .unwrap()
+            .is_empty()
+    );
+    let mut invalid = entries[0].clone();
+    invalid.mode = 0o644;
+    assert_eq!(encode_bootfs(&[invalid]), Err(BootfsError::InvalidMode));
+    let mut long = entries[0].clone();
+    long.path = "a".repeat(255);
+    assert!(matches!(
+        encode_bootfs(&[long]),
+        Err(BootfsError::InvalidPath(_))
+    ));
+    let mut budget = AllocBudget::unlimited();
+    let reference = build_bootfs(
+        &[
+            BootfsInput {
+                path: "/bin/tool",
+                mode: MODE_READ | MODE_EXEC,
+                body: &bytes,
+            },
+            BootfsInput {
+                path: "/etc/empty",
+                mode: MODE_READ,
+                body: &[],
+            },
+        ],
+        &mut budget,
+    )
+    .unwrap();
+    let mut mounted = BootfsArchive::mount(&raw, Some(reference.root_digest), &mut budget).unwrap();
+    assert_eq!(raw, reference.image.as_slice());
+    let tool = mounted.open_sealed("/bin/tool", &mut budget).unwrap();
+    assert_eq!(tool.mode, MODE_READ | MODE_EXEC);
+    assert_eq!(tool.page_count, 3);
+    assert!(tool.try_write().is_err());
+    for (i, chunk) in bytes.chunks(BOOTFS_PAGE_SIZE).enumerate() {
+        let page = mounted
+            .fault_page_from_image(&tool, i as u32, &raw, &mut budget)
+            .unwrap();
+        assert_eq!(&page[..chunk.len()], chunk);
+        assert!(page[chunk.len()..].iter().all(|b| *b == 0));
+    }
+    let mut altered = raw.clone();
+    altered[tool.body_offset as usize + BOOTFS_PAGE_SIZE] ^= 1;
+    assert_eq!(
+        mounted.fault_page_from_image(&tool, 1, &altered, &mut budget),
+        Err(MountError::PageHashMismatch)
+    );
+    assert_eq!(mounted.evidence().last().unwrap().page_index, 1);
+    assert_eq!(decode_bootfs(&altered), Err(BootfsError::DigestMismatch));
+
+    // Distinguish malformed offsets, nonzero padding and bad file digests.
+    let mut malformed = raw.clone();
+    malformed[76..84].copy_from_slice(&(raw.len() as u64).to_le_bytes());
+    assert_eq!(decode_bootfs(&malformed), Err(BootfsError::InvalidLayout));
+    assert!(matches!(
+        BootfsArchive::mount(&malformed, Some(reference.root_digest), &mut budget),
+        Err((MountError::MalformedOffset, ev)) if ev.entry_index == 0
+    ));
+    for offset in [48, 68, tool.body_offset as usize - 1, raw.len() - 1] {
+        let mut damaged = raw.clone();
+        damaged[offset] ^= 1;
+        assert_eq!(decode_bootfs(&damaged), Err(BootfsError::InvalidLayout));
+    }
+    let mut bad_hash = raw.clone();
+    bad_hash[64 + 28] ^= 1;
+    assert_eq!(decode_bootfs(&bad_hash), Err(BootfsError::DigestMismatch));
+    assert_eq!(
+        decode_bootfs(&raw[..raw.len() - 1]),
+        Err(BootfsError::Truncated)
+    );
+}
+
 #[test]
 fn fos_p3h_generate_both_arches_and_reject_swapped_architecture_payloads() {
     let pk = public_key_from_seed(&TEST_SEED);
     let x86 = build_guest_image(&sample_spec(Arch::X86_64, 0x10)).unwrap();
     let arm = build_guest_image(&sample_spec(Arch::Aarch64, 0x10)).unwrap();
 
-    let v_x86 = verify_candidate_image(&x86.image_bytes, Arch::X86_64, Some(x86.layout_identity), &[pk], 1).unwrap();
-    let v_arm = verify_candidate_image(&arm.image_bytes, Arch::Aarch64, Some(arm.layout_identity), &[pk], 1).unwrap();
+    let v_x86 = verify_candidate_image(
+        &x86.image_bytes,
+        Arch::X86_64,
+        Some(x86.layout_identity),
+        &[pk],
+        1,
+    )
+    .unwrap();
+    let v_arm = verify_candidate_image(
+        &arm.image_bytes,
+        Arch::Aarch64,
+        Some(arm.layout_identity),
+        &[pk],
+        1,
+    )
+    .unwrap();
     assert_eq!(v_x86.arch, Arch::X86_64);
     assert_eq!(v_arm.arch, Arch::Aarch64);
     assert_eq!(v_x86.bootfs_entry_count, 9);
     assert_eq!(v_arm.bootfs_entry_count, 9);
+    for (image, verified, arch) in [
+        (&x86.image_bytes, &v_x86, Architecture::X86_64),
+        (&arm.image_bytes, &v_arm, Architecture::Aarch64),
+    ] {
+        let gpt = validate_gpt_image(image).unwrap();
+        let start =
+            gpt.partition("SLOT-A").unwrap().byte_offset() + verified.payload_offset as usize;
+        let payload = &image[start..start + verified.payload_len as usize];
+        let len = u32::from_le_bytes(payload[..4].try_into().unwrap()) as usize;
+        let elf = &payload[4..4 + len];
+        let kernel = KernelImage::parse(elf, arch).unwrap();
+        let mut staged = vec![0xa5; kernel.span()];
+        kernel.stage(&mut staged).unwrap();
+        assert_eq!(&staged[..len], elf);
+        assert!(staged[len..].iter().all(|b| *b == 0));
+        assert_eq!(kernel.entry_offset(), 128);
+
+        let archive = &payload[len + 8..];
+        assert_eq!(
+            payload[len + 4..len + 8],
+            (archive.len() as u32).to_le_bytes()
+        );
+        let mut budget = AllocBudget::unlimited();
+        let mut mounted = BootfsArchive::mount(
+            archive,
+            Some(verified.sidecar.bootfs_root_blake3),
+            &mut budget,
+        )
+        .unwrap();
+        mounted.verify_wx_audit().unwrap();
+        assert_eq!(mounted.entry_count(), 9);
+        let files = decode_bootfs(archive).unwrap();
+        for entry in &files {
+            let obj = mounted
+                .open_sealed(&format!("/{}", entry.path), &mut budget)
+                .unwrap();
+            assert_eq!(obj.mode, MODE_READ);
+            assert_eq!(obj.body_len, entry.bytes.len() as u64);
+            assert_eq!(obj.page_count, 1);
+            let page = mounted
+                .fault_page_from_image(&obj, 0, archive, &mut budget)
+                .unwrap();
+            assert_eq!(&page[..entry.bytes.len()], entry.bytes);
+        }
+        let isa = verified.arch.as_str();
+        let file = |path: &str| &files.iter().find(|e| e.path == path).unwrap().bytes;
+        assert_eq!(
+            file("boot/manifests/init.toml"),
+            format!("service = \"init\"\narch = \"{isa}\"\nsealed = true\n").as_bytes()
+        );
+        assert!(file("etc/os-release").starts_with(
+            format!("NAME=FrankenOS\nID=frankenos\nVERSION=0.1.0-g1\nARCH={isa}\n").as_bytes()
+        ));
+    }
 
     // Negative control 1 (fos-p3h): exchange assembled images across architectures -> BOTH rejected!
     assert!(matches!(
@@ -197,6 +368,23 @@ fn fos_p3h_generate_both_arches_and_reject_swapped_architecture_payloads() {
     let arm_elf = build_minimal_elf64(Arch::Aarch64, "0.1.0");
     validate_elf64_for_arch(&x86_elf, Arch::X86_64).unwrap();
     validate_elf64_for_arch(&arm_elf, Arch::Aarch64).unwrap();
+    for (offset, byte) in [
+        (7, 1),
+        (16, 2),
+        (24, 64),
+        (24, 129),
+        (32, 65),
+        (54, 57),
+        (64, 3),
+        (68, 7),
+        (107, 0x21),
+        (113, 0),
+    ] {
+        let mut invalid = arm_elf.clone();
+        invalid[offset] = byte;
+        assert!(validate_elf64_for_arch(&invalid, Arch::Aarch64).is_err());
+        assert!(KernelImage::parse(&invalid, Architecture::Aarch64).is_err());
+    }
     assert_eq!(
         validate_elf64_for_arch(&x86_elf, Arch::Aarch64),
         Err(VerifyError::ElfArchMismatch {
@@ -293,7 +481,15 @@ fn fos_01nn_deterministic_signed_sidecar_and_offset_tamper_refusal() {
     assert_eq!(b1.image_bytes, b2.image_bytes);
     assert_eq!(b1.image_sha256, b2.image_sha256);
     assert_eq!(b1.sidecar_sha256, b2.sidecar_sha256);
-    verify_candidate_image(&b2.image_bytes, Arch::X86_64, Some(b2.layout_identity), &[pk], 2).unwrap();
+    let verified = verify_candidate_image(
+        &b2.image_bytes,
+        Arch::X86_64,
+        Some(b2.layout_identity),
+        &[pk],
+        2,
+    )
+    .unwrap();
+    assert_eq!(verified.sidecar.bootfs_root_blake3, b2.bootfs_root_blake3);
 
     let gpt = validate_gpt_image(&b1.image_bytes).unwrap();
     let slot_off = gpt.partition("SLOT-A").unwrap().byte_offset();
@@ -353,17 +549,47 @@ fn fos_01nn_deterministic_signed_sidecar_and_offset_tamper_refusal() {
         })
     );
 
-    // Negative control 7: re-signing with a self-referential sidecar (embedding enclosing digest) is impossible
-    // and caught if an attacker constructs a digest collision or tampers witness genesis!
+    // Negative control 7: corrupt the Witness genesis independently of the slot.
     let mut bad_witness = b1.image_bytes.clone();
     let w_off = gpt.partition("WITNESS").unwrap().byte_offset();
     bad_witness[w_off + 20] ^= 0xff;
     assert!(matches!(
-        verify_candidate_image(&bad_witness, Arch::X86_64, Some(b1.layout_identity), &[pk], 2),
+        verify_candidate_image(
+            &bad_witness,
+            Arch::X86_64,
+            Some(b1.layout_identity),
+            &[pk],
+            2
+        ),
         Err(VerifyError::WitnessGenesisInvalid(_))
     ));
-    let _ = ENVELOPE_BODY_BYTES;
-    let _ = ENVELOPE_TOTAL_BYTES;
+
+    // Even a valid signature over the wrong mount root must fail verification.
+    let mut inconsistent = b2.image_bytes;
+    let slot = &mut inconsistent[slot_off..];
+    let start = verified.sidecar_offset as usize;
+    let end = start + verified.sidecar_len as usize;
+    slot[start + 184] ^= 1;
+    let digest = sha256(&slot[start..end]);
+    slot[136..168].copy_from_slice(&digest);
+    let signature = sign(&TEST_SEED, &slot[..ENVELOPE_BODY_BYTES]);
+    slot[ENVELOPE_BODY_BYTES..ENVELOPE_TOTAL_BYTES].copy_from_slice(&signature);
+    assert_eq!(
+        verify_candidate_image(
+            &inconsistent,
+            Arch::X86_64,
+            Some(b2.layout_identity),
+            &[pk],
+            2
+        ),
+        Err(VerifyError::SidecarFieldMismatch("bootfs_root_blake3"))
+    );
+    let mut oversized = verified.sidecar;
+    oversized.build_id = "a".repeat(65536);
+    assert!(matches!(
+        oversized.encode(),
+        Err(VerifyError::BuildError(_))
+    ));
 }
 
 #[test]

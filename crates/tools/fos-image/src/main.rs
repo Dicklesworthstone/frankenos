@@ -11,6 +11,7 @@
 
 use std::env;
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -19,9 +20,8 @@ use fos_image::candidate::{
     Arch, ImageBuildSpec, VerifyError, build_guest_image, verify_candidate_image,
 };
 use fos_image::ed25519_sign::public_key_from_seed;
-use fos_image::gpt::{
-    LayoutError, default_partition_specs, validate_gpt_image, write_gpt_tables,
-};
+use fos_image::gpt::{LayoutError, default_partition_specs, validate_gpt_image, write_gpt_tables};
+use fos_image::installer::validate_disposable_target;
 use fos_image::journal::{ColdUpdateJournal, DebitOutcome, JournalError, SlotId};
 use fos_kernel_crypto::sha256::sha256;
 
@@ -113,15 +113,18 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     let arch = Arch::from_name(arch_s.as_deref().ok_or("missing --arch")?)
         .ok_or("invalid --arch (expected x86_64 or aarch64)")?;
     let out = out_path.ok_or("missing --out")?;
-    let lock_bytes = match lock_path {
-        Some(p) => fs::read(&p).map_err(|e| format!("read lock {}: {e}", p.display()))?,
-        None => b"constellation.lock:pinned-default\n".to_vec(),
+    validate_disposable_target(&out).map_err(|e| e.to_string())?;
+    let lock_hash = match lock_path {
+        Some(p) => sha256(&fs::read(&p).map_err(|e| format!("read lock {}: {e}", p.display()))?),
+        None => sha256(include_bytes!("../../../../constellation.lock")),
     };
-    let spec = default_spec(arch, sha256(&lock_bytes), 0x10);
+    let spec = default_spec(arch, lock_hash, 0x10);
     let built = build_guest_image(&spec).map_err(|e| e.to_string())?;
-    fs::write(&out, &built.image_bytes).map_err(|e| format!("write {}: {e}", out.display()))?;
+    fs::File::create_new(&out)
+        .and_then(|mut file| file.write_all(&built.image_bytes))
+        .map_err(|e| format!("write {}: {e}", out.display()))?;
     println!(
-        "{{\"status\":\"passed\",\"command\":\"build\",\"arch\":\"{}\",\"bytes\":{},\"image_sha256\":\"{}\",\"layout_identity\":\"{}\",\"payload_sha256\":\"{}\",\"sidecar_sha256\":\"{}\",\"envelope_sha256\":\"{}\"}}",
+        "{{\"status\":\"passed\",\"command\":\"build\",\"arch\":\"{}\",\"bytes\":{},\"image_sha256\":\"{}\",\"layout_identity\":\"{}\",\"payload_sha256\":\"{}\",\"sidecar_sha256\":\"{}\",\"envelope_sha256\":\"{}\",\"bootfs_root_blake3\":\"{}\"}}",
         arch.as_str(),
         built.image_bytes.len(),
         hex_encode(&built.image_sha256),
@@ -129,6 +132,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         hex_encode(&built.payload_sha256),
         hex_encode(&built.sidecar_sha256),
         hex_encode(&built.envelope_sha256),
+        hex_encode(&built.bootfs_root_blake3),
     );
     Ok(())
 }
@@ -170,13 +174,14 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     match verify_candidate_image(&bytes, arch, expected_layout, &[pk], min_floor) {
         Ok(v) => {
             println!(
-                "{{\"status\":\"passed\",\"command\":\"verify\",\"arch\":\"{}\",\"layout_identity\":\"{}\",\"payload_sha256\":\"{}\",\"sidecar_sha256\":\"{}\",\"rollback_counter\":{},\"bootfs_entries\":{}}}",
+                "{{\"status\":\"passed\",\"command\":\"verify\",\"arch\":\"{}\",\"layout_identity\":\"{}\",\"payload_sha256\":\"{}\",\"sidecar_sha256\":\"{}\",\"rollback_counter\":{},\"bootfs_entries\":{},\"bootfs_root_blake3\":\"{}\"}}",
                 v.arch.as_str(),
                 hex_encode(&v.layout_identity),
                 hex_encode(&v.payload_sha256),
                 hex_encode(&v.sidecar_sha256),
                 v.rollback_counter,
                 v.bootfs_entry_count,
+                hex_encode(&v.sidecar.bootfs_root_blake3),
             );
             Ok(())
         }

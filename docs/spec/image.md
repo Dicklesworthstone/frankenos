@@ -21,6 +21,29 @@ Ordinary boot uses the [published cold selector](boot.md#cold-selector-recovery-
 for FOSJRNL1. Scanning the newest surviving MAC is useful for inspecting
 an image, but cannot establish a recovery point for launching a slot.
 
+The REL.01 payload must pass the same layout checks as the consumers in
+[Frame and Nucleus](boot.md). Stage the validation kernel as static ET_DYN
+with a zero-based RX load and an entry in file-backed code after the headers.
+The archive uses the STO.02 v1 layout (§18.3). Resolve each relative build
+path under `/` and map uniform modes 0444, 0111 and 0555 to sealed R, X and RX.
+Use the 64-byte header, sorted variable-length records, flat BLAKE3 page
+hashes, and zero padding to 4096-byte boundaries. Hash full padded pages.
+For one page the file hash is its page hash. Otherwise hash the concatenated
+hashes, including the empty list. Reject gaps and noncanonical padding.
+
+Detached sidecar v2 (`FOSSIDE2`, version 2) binds the BLAKE3 digest of the
+entire metadata prefix up to the first body at bytes 184..216 of the
+sidecar. The two length-prefixed strings follow it. Keep the whole-archive
+SHA-256 and signed envelope unchanged. Verify both commitments before
+reporting the mount root. Reject the earlier tool-only packed format and
+v1 sidecars without a mount commitment. Rebuild disposable images from their
+inputs. The manifests describe services. They confer no executable or boot authority.
+
+The CLI reports `bootfs_root_blake3` on build and successful verification.
+Unless `--lock` selects another input, hash the repository's `constellation.lock`
+embedded at compile time. Build only to a new disposable `.img` or `.raw`
+file. Refuse an existing output before writing any bytes.
+
 * **`GptDiskImage` (`src/gpt.rs`):** 512-byte sector disposable loop image carrying Protective MBR (LBA 0), Primary GPT Header (LBA 1) + 128-entry Partition Array (LBAs 2..34), all 10 §21.3 partitions (`ESP-A`, `ESP-B`, `SLOT-A`, `SLOT-B`, `COLD-JOURNAL`, `WARM-JOURNAL`, `WITNESS`, `PRE-ROOT-VAULT`, `RECOVERY-LOG`, `DATA`), and Backup Partition Array + Backup GPT Header at `last_lba`. `layout_identity` is the SHA-256 digest of the canonical sorted GPT partition geometry table.
 * **`BootfsArchive` (`src/bootfs.rs`):** Deterministic read-only `FOSBFS01` archive of sorted entries with zero timestamps, embedding `/etc/os-release`, `/boot/constellation.lock.sha256`, `/boot/trust-roots.bin`, and early service manifests (`init`, `devd`, `blockd`, `witnessd`, `secretd`, `ffsd`).
 * **`DetachedSidecar` & `SignedSlotEnvelope` (`src/candidate.rs`):** Stored inside a raw slot at non-overlapping bounded offsets `[envelope | payload | sidecar]`. The sidecar is excluded from the measured payload digest and MUST NOT contain its enclosing envelope digest. The outer envelope is signed with RFC 8032 Ed25519 (`src/ed25519_sign.rs`) by a role-scoped channel key and verified independently by `fos_kernel_crypto::ed25519::verify`.

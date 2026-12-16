@@ -57,8 +57,10 @@ name = "fos-image"
 version = "0.1.0"
 dependencies = [
  "fos-boot",
+ "fos-frame-sync",
  "fos-kernel-crypto",
  "fos-lab",
+ "fos-nucleus-region",
 ]
 
 [[package]]

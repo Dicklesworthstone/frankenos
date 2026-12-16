@@ -4,10 +4,13 @@
 //! inputs always produce byte-for-byte identical archives.
 
 use fos_kernel_crypto::blake3;
-use fos_kernel_crypto::sha256::sha256;
 
 pub const BOOTFS_MAGIC: [u8; 8] = *b"FOSBFS01";
 pub const BOOTFS_VERSION: u32 = 1;
+const HEADER: usize = 64;
+const RECORD: usize = 60;
+const PAGE: usize = 4096;
+const HASH: usize = 32;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BootfsEntry {
@@ -26,6 +29,10 @@ pub enum BootfsError {
     UnsupportedVersion(u32),
     TrailingBytes(usize),
     InvalidUtf8,
+    InvalidMode,
+    InvalidLayout,
+    DigestMismatch,
+    TooLarge,
 }
 
 impl std::fmt::Display for BootfsError {
@@ -41,13 +48,17 @@ impl std::fmt::Display for BootfsError {
             Self::UnsupportedVersion(v) => write!(f, "unsupported bootfs version {v}"),
             Self::TrailingBytes(n) => write!(f, "bootfs archive has {n} trailing bytes"),
             Self::InvalidUtf8 => write!(f, "invalid utf-8 in bootfs path"),
+            Self::InvalidMode => write!(f, "unsupported sealed bootfs mode"),
+            Self::InvalidLayout => write!(f, "invalid bootfs layout or padding"),
+            Self::DigestMismatch => write!(f, "bootfs page or file hash mismatch"),
+            Self::TooLarge => write!(f, "bootfs exceeds archive size limits"),
         }
     }
 }
 
 fn validate_path(path: &str) -> Result<(), BootfsError> {
     if path.is_empty()
-        || path.len() > 255
+        || path.len() >= 255 // Include the leading slash on disk.
         || path.starts_with('/')
         || path.ends_with('/')
         || path.contains('\0')
@@ -63,11 +74,38 @@ fn validate_path(path: &str) -> Result<(), BootfsError> {
     Ok(())
 }
 
-/// Deterministically encode `entries` sorted by path with zero timestamps.
+// A sealed object has one rights mask. Never widen class-specific modes.
+fn sealed_mode(mode: u32) -> Result<u16, BootfsError> {
+    match mode {
+        0o444 => Ok(1),
+        0o111 => Ok(2),
+        0o555 => Ok(3),
+        _ => Err(BootfsError::InvalidMode),
+    }
+}
+
+fn file_hash(hashes: &[u8]) -> [u8; HASH] {
+    match hashes.try_into() {
+        Ok(single) => single,
+        Err(_) => blake3::hash(hashes),
+    }
+}
+
+/// Encode the STO.02 table, flat page hash list and aligned, zero-padded bodies.
 pub fn encode_bootfs(entries: &[BootfsEntry]) -> Result<Vec<u8>, BootfsError> {
+    let count = u32::try_from(entries.len()).map_err(|_| BootfsError::TooLarge)?;
     let mut sorted: Vec<&BootfsEntry> = entries.iter().collect();
+    let mut hash_offset = HEADER;
+    let mut pages = 0usize;
     for entry in &sorted {
         validate_path(&entry.path)?;
+        sealed_mode(entry.mode)?;
+        hash_offset = hash_offset
+            .checked_add(RECORD + 1 + entry.path.len())
+            .ok_or(BootfsError::TooLarge)?;
+        pages = pages
+            .checked_add(entry.bytes.len().div_ceil(PAGE))
+            .ok_or(BootfsError::TooLarge)?;
     }
     sorted.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
     for pair in sorted.windows(2) {
@@ -76,25 +114,74 @@ pub fn encode_bootfs(entries: &[BootfsEntry]) -> Result<Vec<u8>, BootfsError> {
         }
     }
 
+    u32::try_from(pages).map_err(|_| BootfsError::TooLarge)?;
+    let body_offset = pages
+        .checked_mul(HASH)
+        .and_then(|n| hash_offset.checked_add(n))
+        .and_then(|n| n.checked_next_multiple_of(PAGE))
+        .ok_or(BootfsError::TooLarge)?;
+    let total = pages
+        .checked_mul(PAGE)
+        .and_then(|n| body_offset.checked_add(n))
+        .ok_or(BootfsError::TooLarge)?;
     let mut out = Vec::new();
+    out.try_reserve_exact(total)
+        .map_err(|_| BootfsError::TooLarge)?;
     out.extend_from_slice(&BOOTFS_MAGIC);
     out.extend_from_slice(&BOOTFS_VERSION.to_le_bytes());
-    out.extend_from_slice(&(sorted.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(PAGE as u32).to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&(HEADER as u32).to_le_bytes());
+    out.extend_from_slice(&(hash_offset as u64).to_le_bytes());
+    out.extend_from_slice(&(body_offset as u64).to_le_bytes());
+    out.extend_from_slice(&(total as u64).to_le_bytes());
+    out.resize(total, 0);
 
+    let (metadata, bodies) = out.split_at_mut(body_offset);
+    let (table, hashes) = metadata.split_at_mut(hash_offset);
+    let mut cursor = HEADER;
+    let mut index = 0usize;
     for entry in sorted {
-        let pbytes = entry.path.as_bytes();
-        out.extend_from_slice(&(pbytes.len() as u16).to_le_bytes());
-        out.extend_from_slice(&entry.mode.to_le_bytes());
-        out.extend_from_slice(&(entry.bytes.len() as u32).to_le_bytes());
-        out.extend_from_slice(pbytes);
-        out.extend_from_slice(&entry.bytes);
+        let path_len = 1 + entry.path.len();
+        let count = entry.bytes.len().div_ceil(PAGE);
+        let end = index + count;
+        let body = &mut bodies[index * PAGE..end * PAGE];
+        body[..entry.bytes.len()].copy_from_slice(&entry.bytes);
+        let list = &mut hashes[index * HASH..end * HASH];
+        for (dst, page) in list.chunks_exact_mut(HASH).zip(body.chunks_exact(PAGE)) {
+            dst.copy_from_slice(&blake3::hash(page));
+        }
+        let record = &mut table[cursor..cursor + RECORD + path_len];
+        let offset = body_offset + index * PAGE;
+        record[..2].copy_from_slice(&(path_len as u16).to_le_bytes());
+        record[2..4].copy_from_slice(&sealed_mode(entry.mode)?.to_le_bytes());
+        record[4..8].copy_from_slice(&(index as u32).to_le_bytes());
+        record[8..12].copy_from_slice(&(count as u32).to_le_bytes());
+        record[12..20].copy_from_slice(&(offset as u64).to_le_bytes());
+        record[20..28].copy_from_slice(&(entry.bytes.len() as u64).to_le_bytes());
+        record[28..RECORD].copy_from_slice(&file_hash(list));
+        record[RECORD] = b'/';
+        record[RECORD + 1..].copy_from_slice(entry.path.as_bytes());
+        cursor += record.len();
+        index = end;
     }
     Ok(out)
 }
 
-/// Strictly decode and verify canonical sorted order and exact length of a bootfs archive.
+fn size(bytes: &[u8]) -> Result<usize, BootfsError> {
+    let n = u64::from_le_bytes(bytes.try_into().map_err(|_| BootfsError::Truncated)?);
+    usize::try_from(n).map_err(|_| BootfsError::TooLarge)
+}
+
+/// Compute the STO.02 commitment from a freshly built or validated archive.
+pub(crate) fn metadata_root(raw: &[u8]) -> Result<[u8; HASH], BootfsError> {
+    let end = size(raw.get(32..40).ok_or(BootfsError::Truncated)?)?;
+    Ok(blake3::hash(raw.get(..end).ok_or(BootfsError::Truncated)?))
+}
+
+/// Check even the pages whose verification Nucleus may defer until first fault.
 pub fn decode_bootfs(raw: &[u8]) -> Result<Vec<BootfsEntry>, BootfsError> {
-    if raw.len() < 16 {
+    if raw.len() < HEADER {
         return Err(BootfsError::Truncated);
     }
     if raw[..8] != BOOTFS_MAGIC {
@@ -104,56 +191,104 @@ pub fn decode_bootfs(raw: &[u8]) -> Result<Vec<BootfsEntry>, BootfsError> {
     if version != BOOTFS_VERSION {
         return Err(BootfsError::UnsupportedVersion(version));
     }
-    let count = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]) as usize;
-    let mut pos = 16usize;
-    let mut entries = Vec::with_capacity(count.min(1024));
-    let mut prev_path: Option<String> = None;
+    let count = u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]) as usize;
+    let hash_offset = size(&raw[24..32])?;
+    let body_offset = size(&raw[32..40])?;
+    let total = size(&raw[40..48])?;
+    if total < raw.len() {
+        return Err(BootfsError::TrailingBytes(raw.len() - total));
+    }
+    if total > raw.len() {
+        return Err(BootfsError::Truncated);
+    }
+    if raw[12..16] != (PAGE as u32).to_le_bytes()
+        || raw[20..24] != (HEADER as u32).to_le_bytes()
+        || raw[48..HEADER] != [0; 16]
+        || !(HEADER..=body_offset).contains(&hash_offset)
+        || body_offset > total
+        || !body_offset.is_multiple_of(PAGE)
+        || count > (hash_offset - HEADER) / RECORD
+    {
+        return Err(BootfsError::InvalidLayout);
+    }
+    let mut table = &raw[HEADER..hash_offset];
+    let mut hashes = &raw[hash_offset..body_offset];
+    let mut bodies = &raw[body_offset..];
+    let mut entries: Vec<BootfsEntry> = Vec::with_capacity(count.min(1024));
 
     for _ in 0..count {
-        if pos + 10 > raw.len() {
-            return Err(BootfsError::Truncated);
+        let (r, rest) = table
+            .split_first_chunk::<RECORD>()
+            .ok_or(BootfsError::Truncated)?;
+        let path_len = u16::from_le_bytes([r[0], r[1]]) as usize;
+        let mode = match u16::from_le_bytes([r[2], r[3]]) {
+            1 => 0o444,
+            2 => 0o111,
+            3 => 0o555,
+            _ => return Err(BootfsError::InvalidMode),
+        };
+        let first = u32::from_le_bytes([r[4], r[5], r[6], r[7]]) as usize;
+        let pages = u32::from_le_bytes([r[8], r[9], r[10], r[11]]) as usize;
+        let len = size(&r[20..28])?;
+        if first != (total - body_offset - bodies.len()) / PAGE
+            || pages != len.div_ceil(PAGE)
+            || size(&r[12..20])? != total - bodies.len()
+            || pages > bodies.len() / PAGE
+            || pages > hashes.len() / HASH
+        {
+            return Err(BootfsError::InvalidLayout);
         }
-        let path_len = u16::from_le_bytes([raw[pos], raw[pos + 1]]) as usize;
-        let mode = u32::from_le_bytes([raw[pos + 2], raw[pos + 3], raw[pos + 4], raw[pos + 5]]);
-        let data_len = u32::from_le_bytes([raw[pos + 6], raw[pos + 7], raw[pos + 8], raw[pos + 9]])
-            as usize;
-        pos += 10;
 
-        let end_path = pos.checked_add(path_len).ok_or(BootfsError::Truncated)?;
-        let end_data = end_path.checked_add(data_len).ok_or(BootfsError::Truncated)?;
-        if end_data > raw.len() {
-            return Err(BootfsError::Truncated);
-        }
-
-        let path = std::str::from_utf8(&raw[pos..end_path])
+        let (name, remaining) = rest
+            .split_at_checked(path_len)
+            .ok_or(BootfsError::Truncated)?;
+        table = remaining;
+        let path = std::str::from_utf8(name)
             .map_err(|_| BootfsError::InvalidUtf8)?
-            .to_string();
-        validate_path(&path)?;
-        if let Some(ref prev) = prev_path {
-            if prev == &path {
-                return Err(BootfsError::DuplicatePath(path));
+            .strip_prefix('/')
+            .ok_or(BootfsError::InvalidLayout)?;
+        validate_path(path)?;
+        if let Some(prev) = entries.last() {
+            if prev.path == path {
+                return Err(BootfsError::DuplicatePath(path.into()));
             }
-            if prev.as_bytes() > path.as_bytes() {
+            if prev.path.as_str() > path {
                 return Err(BootfsError::UnsortedPath {
-                    prev: prev.clone(),
-                    current: path,
+                    prev: prev.path.clone(),
+                    current: path.into(),
                 });
             }
         }
-        let bytes = raw[end_path..end_data].to_vec();
-        prev_path = Some(path.clone());
-        entries.push(BootfsEntry { path, mode, bytes });
-        pos = end_data;
+        let (list, remaining) = hashes.split_at(pages * HASH);
+        hashes = remaining;
+        let (body, remaining) = bodies.split_at(pages * PAGE);
+        bodies = remaining;
+        if body[len..].iter().any(|&b| b != 0) {
+            return Err(BootfsError::InvalidLayout);
+        }
+        if file_hash(list) != r[28..RECORD]
+            || body
+                .chunks_exact(PAGE)
+                .zip(list.chunks_exact(HASH))
+                .any(|(page, digest)| blake3::hash(page) != digest)
+        {
+            return Err(BootfsError::DigestMismatch);
+        }
+        entries.push(BootfsEntry {
+            path: path.into(),
+            mode,
+            bytes: body[..len].to_vec(),
+        });
     }
 
-    if pos != raw.len() {
-        return Err(BootfsError::TrailingBytes(raw.len() - pos));
+    if !table.is_empty()
+        || !bodies.is_empty()
+        || hashes.len() >= PAGE
+        || hashes.iter().any(|&b| b != 0)
+    {
+        return Err(BootfsError::InvalidLayout);
     }
     Ok(entries)
-}
-
-pub fn bootfs_digests(archive: &[u8]) -> ([u8; 32], [u8; 32]) {
-    (sha256(archive), blake3::hash(archive))
 }
 
 pub fn hex_encode(bytes: &[u8]) -> String {
