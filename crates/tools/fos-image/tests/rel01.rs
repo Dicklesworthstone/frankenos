@@ -211,6 +211,14 @@ fn fos_p3h_generate_both_arches_and_reject_swapped_architecture_payloads() {
             observed_machine: 183
         })
     );
+
+    // Negative control 3: W+X PT_LOAD segment MUST be rejected (FOS-INV-01 / W^X).
+    let mut wx_elf = x86_elf;
+    wx_elf[68..72].copy_from_slice(&7u32.to_le_bytes()); // PF_R | PF_W | PF_X
+    assert!(matches!(
+        validate_elf64_for_arch(&wx_elf, Arch::X86_64),
+        Err(VerifyError::ElfInvalid(_))
+    ));
 }
 
 #[test]
@@ -598,6 +606,57 @@ fn check_cold_cuts() {
         }
     }
     println!("fos-8anmv Simulated transitions=3 byte_cuts=513 selectors=2 comparisons=3078");
+
+    // Additional fos-8anmv negative controls: zero generation, digest mismatch,
+    // floor violation, and conflicting authenticated body at the same generation in spare.
+    let armed_check = armed_engine();
+    let (sel_gen, sel_digest) = armed_check.cold_selector();
+    assert_eq!(
+        fos_boot::cold::recover(&armed_check.cold_partition, &TEST_JOURNAL_KEY, 0, sel_digest, 7),
+        Err("reason=journal_generation")
+    );
+    let mut wrong_digest = sel_digest;
+    wrong_digest[0] ^= 0xff;
+    assert_eq!(
+        fos_boot::cold::recover(
+            &armed_check.cold_partition,
+            &TEST_JOURNAL_KEY,
+            sel_gen,
+            wrong_digest,
+            7
+        ),
+        Err("reason=journal_selector")
+    );
+    assert_eq!(
+        fos_boot::cold::recover(
+            &armed_check.cold_partition,
+            &TEST_JOURNAL_KEY,
+            sel_gen,
+            sel_digest,
+            8
+        ),
+        Err("reason=journal_floor")
+    );
+    let mut conflict_media = armed_check.cold_partition.clone();
+    let mut alt = armed_check.recover_cold().unwrap();
+    alt.remaining_attempts = 1; // different body, SAME generation
+    let alt_raw = alt.encode_segment(&TEST_JOURNAL_KEY);
+    let spare_off = if sel_gen.is_multiple_of(2) { 8192 } else { 0 };
+    conflict_media[spare_off..spare_off + 512].copy_from_slice(&alt_raw);
+    assert_eq!(
+        fos_boot::cold::recover(&conflict_media, &TEST_JOURNAL_KEY, sel_gen, sel_digest, 7),
+        Err("reason=journal_conflict")
+    );
+    assert_eq!(
+        ColdUpdateJournal::recover_selected_from_partition(
+            &conflict_media,
+            &TEST_JOURNAL_KEY,
+            sel_gen,
+            sel_digest,
+            7,
+        ),
+        Err(JournalError::ConflictingGeneration(sel_gen))
+    );
 }
 
 #[test]

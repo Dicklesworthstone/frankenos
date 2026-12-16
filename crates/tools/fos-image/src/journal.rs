@@ -4,7 +4,7 @@
 //! `COLD-JOURNAL` raw partition (at byte offsets `0` and `8192`) with monotonic
 //! generation counters and domain-separated `HmacSha256` authentication.
 
-use fos_kernel_crypto::sha256::{HmacSha256, ct_eq};
+use fos_kernel_crypto::sha256::{HmacSha256, ct_eq, sha256};
 
 pub const JOURNAL_MAGIC: [u8; 8] = *b"FOSJRNL1";
 pub const JOURNAL_SEGMENT_BYTES: usize = 512;
@@ -389,6 +389,11 @@ impl ColdUpdateJournal {
         if generation == 0 {
             return Err(JournalError::CorruptSegment("zero generation".into()));
         }
+        if raw[184..480].iter().any(|&b| b != 0) {
+            return Err(JournalError::CorruptSegment(
+                "non-zero reserved bytes".into(),
+            ));
+        }
         if state == JournalState::Trial {
             if !(1..=3).contains(&required_healthy_boots) {
                 return Err(JournalError::InvalidRequiredBoots(required_healthy_boots));
@@ -402,6 +407,11 @@ impl ColdUpdateJournal {
             }
             if candidate_slot == committed_slot {
                 return Err(JournalError::CannotOverwriteCommittedSlot(candidate_slot));
+            }
+            if previous_slot != committed_slot {
+                return Err(JournalError::CorruptSegment(
+                    "trial previous_slot diverges from committed_slot".into(),
+                ));
             }
             if candidate_rollback < anti_rollback_floor {
                 return Err(JournalError::RollbackBelowFloor {
@@ -503,6 +513,82 @@ impl ColdUpdateJournal {
                 known_min: known_min_floor,
             });
         }
+        Ok(RecoveredJournal {
+            journal: chosen,
+            active_segment,
+            degraded_single_segment,
+        })
+    }
+
+    /// Compute the SHA-256 digest of the complete 512-byte encoded sector (including its MAC).
+    pub fn sector_digest(&self, journal_key: &[u8; 32]) -> [u8; 32] {
+        sha256(&self.encode_segment(journal_key))
+    }
+
+    /// Recover strictly the externally selected `(expected_generation, expected_digest)` sector
+    /// (`UCR-20`, `fos-8anmv`, `docs/spec/boot.md` §Cold selector recovery).
+    ///
+    /// Even generations live at offset `0`; odd generations live at offset `8192`.
+    /// Never falls back to an older surviving sector when the selected sector is missing or torn,
+    /// and never lets an unpublished newer spare supersede the published selector.
+    pub fn recover_selected_from_partition(
+        partition_bytes: &[u8],
+        journal_key: &[u8; 32],
+        expected_generation: u64,
+        expected_digest: [u8; 32],
+        known_min_floor: u64,
+    ) -> Result<RecoveredJournal, JournalError> {
+        if expected_generation == 0 {
+            return Err(JournalError::CorruptSegment("zero generation".into()));
+        }
+        let min_len = JOURNAL_SEG1_OFFSET + JOURNAL_SEGMENT_BYTES;
+        if partition_bytes.len() < min_len {
+            return Err(JournalError::PartitionTooSmall(partition_bytes.len()));
+        }
+        let active_segment = (expected_generation % 2) as u8;
+        let sel_off = if active_segment == 0 {
+            JOURNAL_SEG0_OFFSET
+        } else {
+            JOURNAL_SEG1_OFFSET
+        };
+        let spare_off = if active_segment == 0 {
+            JOURNAL_SEG1_OFFSET
+        } else {
+            JOURNAL_SEG0_OFFSET
+        };
+        let sel_raw = &partition_bytes[sel_off..sel_off + JOURNAL_SEGMENT_BYTES];
+        let spare_raw = &partition_bytes[spare_off..spare_off + JOURNAL_SEGMENT_BYTES];
+
+        if !ct_eq(&sha256(sel_raw), &expected_digest) {
+            return Err(JournalError::RecoveryEnvironmentRequired);
+        }
+        let chosen = Self::decode_segment(sel_raw, journal_key)
+            .map_err(|_| JournalError::RecoveryEnvironmentRequired)?;
+        if chosen.generation != expected_generation {
+            return Err(JournalError::RecoveryEnvironmentRequired);
+        }
+        if chosen.anti_rollback_floor < known_min_floor {
+            return Err(JournalError::StaleFloorRejected {
+                observed: chosen.anti_rollback_floor,
+                known_min: known_min_floor,
+            });
+        }
+
+        // Check spare sector for a conflicting authenticated record at the same generation.
+        let spare_has_valid_mac = spare_raw[0..8] == JOURNAL_MAGIC && {
+            let mut mac = HmacSha256::new(journal_key);
+            mac.update(JOURNAL_MAC_DOMAIN);
+            mac.update(&spare_raw[..480]);
+            ct_eq(&mac.finalize(), &spare_raw[480..512])
+        };
+        if spare_has_valid_mac {
+            let spare_gen = u64::from_le_bytes(spare_raw[8..16].try_into().unwrap_or([0; 8]));
+            if spare_gen == expected_generation && !ct_eq(spare_raw, sel_raw) {
+                return Err(JournalError::ConflictingGeneration(expected_generation));
+            }
+        }
+        let degraded_single_segment = Self::decode_segment(spare_raw, journal_key).is_err();
+
         Ok(RecoveredJournal {
             journal: chosen,
             active_segment,

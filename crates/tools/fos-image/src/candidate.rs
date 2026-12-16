@@ -306,23 +306,72 @@ pub fn validate_elf64_for_arch(bytes: &[u8], expected: Arch) -> Result<(), Verif
             observed_machine: e_machine,
         });
     }
-    let phoff = u64::from_le_bytes(bytes[32..40].try_into().unwrap_or([0; 8])) as usize;
+    let phoff = usize::try_from(u64::from_le_bytes(
+        bytes[32..40].try_into().unwrap_or([0; 8]),
+    ))
+    .map_err(|_| VerifyError::ElfInvalid("phoff overflow".into()))?;
     let phentsize = u16::from_le_bytes([bytes[54], bytes[55]]) as usize;
     let phnum = u16::from_le_bytes([bytes[56], bytes[57]]) as usize;
     if phentsize < 56 || phnum == 0 {
         return Err(VerifyError::ElfInvalid("missing PT_LOAD segment".into()));
     }
+    let ph_span = phentsize
+        .checked_mul(phnum)
+        .ok_or_else(|| VerifyError::ElfInvalid("phoff overflow".into()))?;
     let ph_end = phoff
-        .checked_add(phentsize.saturating_mul(phnum))
+        .checked_add(ph_span)
         .ok_or_else(|| VerifyError::ElfInvalid("phoff overflow".into()))?;
     if ph_end > bytes.len() {
-        return Err(VerifyError::ElfInvalid("program headers out of bounds".into()));
+        return Err(VerifyError::ElfInvalid(
+            "program headers out of bounds".into(),
+        ));
     }
-    let p_type = u32::from_le_bytes([bytes[phoff], bytes[phoff + 1], bytes[phoff + 2], bytes[phoff + 3]]);
-    let p_offset = u64::from_le_bytes(bytes[phoff + 8..phoff + 16].try_into().unwrap_or([0; 8])) as usize;
-    let p_filesz = u64::from_le_bytes(bytes[phoff + 32..phoff + 40].try_into().unwrap_or([0; 8])) as usize;
-    if p_type != 1 || p_offset.checked_add(p_filesz).is_none_or(|e| e > bytes.len()) {
-        return Err(VerifyError::ElfInvalid("PT_LOAD extent out of bounds".into()));
+    let mut load_count = 0usize;
+    for idx in 0..phnum {
+        let off = phoff + idx * phentsize;
+        let p_type = u32::from_le_bytes([
+            bytes[off],
+            bytes[off + 1],
+            bytes[off + 2],
+            bytes[off + 3],
+        ]);
+        if p_type != 1 {
+            continue;
+        }
+        load_count += 1;
+        let p_flags = u32::from_le_bytes([
+            bytes[off + 4],
+            bytes[off + 5],
+            bytes[off + 6],
+            bytes[off + 7],
+        ]);
+        // Enforce W^X: reject any PT_LOAD segment that is both writable (PF_W=2) and executable (PF_X=1).
+        if (p_flags & 0x2) != 0 && (p_flags & 0x1) != 0 {
+            return Err(VerifyError::ElfInvalid(
+                "W+X PT_LOAD segment forbidden".into(),
+            ));
+        }
+        let p_offset = usize::try_from(u64::from_le_bytes(
+            bytes[off + 8..off + 16].try_into().unwrap_or([0; 8]),
+        ))
+        .map_err(|_| VerifyError::ElfInvalid("PT_LOAD offset overflow".into()))?;
+        let p_filesz = usize::try_from(u64::from_le_bytes(
+            bytes[off + 32..off + 40].try_into().unwrap_or([0; 8]),
+        ))
+        .map_err(|_| VerifyError::ElfInvalid("PT_LOAD filesz overflow".into()))?;
+        let p_memsz = u64::from_le_bytes(bytes[off + 40..off + 48].try_into().unwrap_or([0; 8]));
+        if (p_filesz as u64) > p_memsz
+            || p_offset
+                .checked_add(p_filesz)
+                .is_none_or(|e| e > bytes.len())
+        {
+            return Err(VerifyError::ElfInvalid(
+                "PT_LOAD extent out of bounds".into(),
+            ));
+        }
+    }
+    if load_count == 0 {
+        return Err(VerifyError::ElfInvalid("missing PT_LOAD segment".into()));
     }
     Ok(())
 }
@@ -367,6 +416,9 @@ impl DetachedSidecar {
             1 => true,
             other => return Err(VerifyError::BadSidecar(format!("bad security_release {other}"))),
         };
+        if raw[15] != 0 {
+            return Err(VerifyError::BadSidecar("non-zero sidecar padding byte".into()));
+        }
         let rollback_counter = u64::from_le_bytes(raw[16..24].try_into().unwrap_or([0; 8]));
         let mut build_witness_dag_root = [0u8; 32];
         let mut kernel_sha256 = [0u8; 32];

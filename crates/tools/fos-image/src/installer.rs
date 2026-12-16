@@ -91,21 +91,37 @@ impl fmt::Display for InstallerError {
 }
 
 /// Hard safety guardrail (`AGENTS.md`, `fos-dv1w`): strictly refuse ANY real
-/// block device path or host system directory before touching the filesystem!
+/// block device path, path-traversal segment (`..`), symlink, non-regular file,
+/// or host system directory before touching the filesystem!
 pub fn validate_disposable_target(path: &Path) -> Result<(), InstallerError> {
+    use std::path::Component;
+
     let raw = path.to_string_lossy();
-    let forbidden_prefixes = [
-        "/dev/",
-        "/System/",
-        "/usr/",
-        "/etc/",
-        "/boot/",
-        "/Library/",
-        "/proc/",
-        "/sys/",
-    ];
-    for pfx in forbidden_prefixes {
-        if raw.starts_with(pfx) || raw == pfx.trim_end_matches('/') {
+    let mut normals: Vec<String> = Vec::new();
+    let mut is_abs = false;
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => is_abs = true,
+            Component::ParentDir => {
+                return Err(InstallerError::RealDeviceTargetForbidden(raw.into_owned()));
+            }
+            Component::Normal(s) => normals.push(s.to_string_lossy().into_owned()),
+            Component::CurDir | Component::Prefix(_) => {}
+        }
+    }
+    if is_abs {
+        let first = normals.first().map(String::as_str);
+        let second = normals.get(1).map(String::as_str);
+        let forbidden_root = matches!(
+            first,
+            Some("dev" | "System" | "usr" | "etc" | "boot" | "Library" | "proc" | "sys")
+        ) || (first == Some("private") && matches!(second, Some("etc" | "dev" | "var")));
+        // Allow macOS `/private/var/folders/...` temporary directories (from `std::env::temp_dir()`)
+        // while refusing `/private/etc`, `/private/dev`, and `/private/var/db`.
+        let is_macos_temp = first == Some("private")
+            && second == Some("var")
+            && normals.get(2).map(String::as_str) == Some("folders");
+        if forbidden_root && !is_macos_temp {
             return Err(InstallerError::RealDeviceTargetForbidden(raw.into_owned()));
         }
     }
@@ -115,6 +131,11 @@ pub fn validate_disposable_target(path: &Path) -> Result<(), InstallerError> {
         .unwrap_or("");
     if !matches!(ext, "img" | "raw") {
         return Err(InstallerError::InvalidTargetExtension(raw.into_owned()));
+    }
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && (!meta.file_type().is_file() || meta.file_type().is_symlink())
+    {
+        return Err(InstallerError::RealDeviceTargetForbidden(raw.into_owned()));
     }
     Ok(())
 }

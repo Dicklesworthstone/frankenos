@@ -2,9 +2,16 @@
 //! `fos-hgl71`, `fos-sj7rg`, `fos-0c1ty`, `fos-sulbf`, `fos-jtrdg`).
 #![forbid(unsafe_code)]
 
-use fos_image::update::run_sta08_case;
+use fos_image::ed25519_sign::public_key_from_seed;
+use fos_image::installer::validate_disposable_target;
+use fos_image::journal::{JournalError, SlotId};
+use fos_image::update::{
+    FloorTransitionAuth, FormatTable, SignedChannelIndex, SignedSlotManifest, UpdateEngine,
+    UpdateError, run_sta08_case,
+};
+use std::collections::BTreeMap;
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[test]
@@ -27,6 +34,102 @@ fn fos_hgl71_fos_sj7rg_thresholds_crash_cuts_and_floor_pending_reconciliation() 
     let r2 = run_sta08_case("fos-sj7rg").expect("fos-sj7rg");
     assert!(r2.contains("\"final_floor\":3"), "unexpected: {r2}");
     assert!(r2.contains("\"physical_nv_writes\":2"), "unexpected: {r2}");
+
+    // Fresh-eyes regression: reject host-bricking FloorTransitionAuth (wrong old_floor or
+    // target_floor above committed/candidate rollback_counter) and traversal/double-slash device paths.
+    let root_seed = [0x11u8; 32];
+    let admin_seed = [0x22u8; 32];
+    let payload_a = b"STA08-FLOOR-A".to_vec();
+    let man_a = SignedSlotManifest::create_signed(
+        "1.0.0",
+        "b1",
+        &payload_a,
+        2,
+        false,
+        FormatTable::v1(),
+        &root_seed,
+    );
+    let mut eng = UpdateEngine::bootstrap(
+        "host-floor-check",
+        public_key_from_seed(&root_seed),
+        public_key_from_seed(&admin_seed),
+        [0x33; 32],
+        [0x44; 32],
+        man_a.clone(),
+        payload_a,
+    )
+    .unwrap();
+    // Raising floor above committed SlotA rollback_counter=2 MUST be refused (would brick host!).
+    let brick_idle = FloorTransitionAuth::create_signed(
+        901,
+        "host-floor-check",
+        2,
+        5,
+        man_a.payload_digest,
+        true,
+        2500,
+        &admin_seed,
+    );
+    assert_eq!(
+        eng.initiate_floor_raise(brick_idle, 1500),
+        Err(UpdateError::RollbackBelowFloor {
+            candidate: 2,
+            floor: 5
+        })
+    );
+    let payload_b = b"STA08-FLOOR-B".to_vec();
+    let man_b = SignedSlotManifest::create_signed(
+        "1.1.0",
+        "b2",
+        &payload_b,
+        3,
+        true,
+        FormatTable::v1(),
+        &root_seed,
+    );
+    let idx_b = SignedChannelIndex::create_signed("stable", &man_b, 1000, 2000, &root_seed);
+    eng.stage_inactive_slot(&idx_b, man_b.clone(), &payload_b, 1500, 2, None)
+        .unwrap();
+    // Wrong old_floor (1 != 2) and target_floor above candidate rollback (4 > 3) MUST fail!
+    let bad_old = FloorTransitionAuth::create_signed(
+        902,
+        "host-floor-check",
+        1,
+        3,
+        man_b.payload_digest,
+        true,
+        2500,
+        &admin_seed,
+    );
+    assert_eq!(
+        eng.arm_trial(90, 1, BTreeMap::new(), Some(bad_old), 1500),
+        Err(UpdateError::InvalidFloorAuthorization)
+    );
+    let bad_target = FloorTransitionAuth::create_signed(
+        903,
+        "host-floor-check",
+        2,
+        4,
+        man_b.payload_digest,
+        true,
+        2500,
+        &admin_seed,
+    );
+    assert_eq!(
+        eng.arm_trial(90, 1, BTreeMap::new(), Some(bad_target), 1500),
+        Err(UpdateError::InvalidFloorAuthorization)
+    );
+    for evil in [
+        "//dev/sda.img",
+        "/tmp/../dev/sda.img",
+        "/private/etc/pwn.img",
+        "/private/var/db/pwn.raw",
+    ] {
+        assert!(
+            validate_disposable_target(Path::new(evil)).is_err(),
+            "disposable target guardrail must reject {evil}"
+        );
+    }
 }
 
 #[test]
@@ -38,6 +141,84 @@ fn fos_0c1ty_fos_sulbf_spent_grant_migration_fence_and_dual_journal_recovery() {
     assert!(r2.contains("\"missing_reader_blocked\":true"), "unexpected: {r2}");
     assert!(r2.contains("\"stale_writer_fenced\":true"), "unexpected: {r2}");
     assert!(r2.contains("\"dual_corrupt_recovered_slot\":\"SLOT-B\""), "unexpected: {r2}");
+
+    // Fresh-eyes regression: earlier failed trial digest MUST stay excluded even after a
+    // second distinct trial fails (overwriting the single cold.excluded_digest slot), AND
+    // dual-corrupt recovery MUST advance the external cold selector generation monotonically.
+    let root_seed = [0x11u8; 32];
+    let admin_seed = [0x22u8; 32];
+    let pay_a = b"MULTI-FAIL-A".to_vec();
+    let man_a = SignedSlotManifest::create_signed(
+        "1.0.0",
+        "mf-a",
+        &pay_a,
+        1,
+        false,
+        FormatTable::v1(),
+        &root_seed,
+    );
+    let mut eng = UpdateEngine::bootstrap(
+        "host-mf",
+        public_key_from_seed(&root_seed),
+        public_key_from_seed(&admin_seed),
+        [0x33; 32],
+        [0x44; 32],
+        man_a,
+        pay_a,
+    )
+    .unwrap();
+    let pay_f1 = b"MULTI-FAIL-CAND-1".to_vec();
+    let man_f1 = SignedSlotManifest::create_signed(
+        "1.1.0",
+        "mf-1",
+        &pay_f1,
+        2,
+        false,
+        FormatTable::v1(),
+        &root_seed,
+    );
+    let idx_f1 = SignedChannelIndex::create_signed("stable", &man_f1, 1000, 2000, &root_seed);
+    let pay_f2 = b"MULTI-FAIL-CAND-2".to_vec();
+    let man_f2 = SignedSlotManifest::create_signed(
+        "1.2.0",
+        "mf-2",
+        &pay_f2,
+        2,
+        false,
+        FormatTable::v1(),
+        &root_seed,
+    );
+    let idx_f2 = SignedChannelIndex::create_signed("stable", &man_f2, 1000, 2000, &root_seed);
+
+    for (tid, idx, man, pay) in [
+        (11u64, &idx_f1, &man_f1, &pay_f1),
+        (12u64, &idx_f2, &man_f2, &pay_f2),
+    ] {
+        eng.stage_inactive_slot(idx, man.clone(), pay, 1500, 1, None)
+            .unwrap();
+        eng.arm_trial(tid, 1, BTreeMap::new(), None, 1500).unwrap();
+        for _ in 0..4 {
+            let _ = eng.loader_select_and_boot(100, true).unwrap();
+        }
+    }
+    // Re-staging and attempting to re-arm Trial #1 MUST still fail via failed_trial_digests!
+    eng.stage_inactive_slot(&idx_f1, man_f1, &pay_f1, 1500, 1, None)
+        .unwrap();
+    assert!(matches!(
+        eng.arm_trial(13, 1, BTreeMap::new(), None, 1500),
+        Err(UpdateError::Journal(JournalError::ExcludedFailedTrial(_)))
+    ));
+
+    // Corrupt both cold-journal sectors -> authenticated recovery MUST advance cold_selector generation!
+    let prev_gen = eng.cold_selector().0;
+    eng.cold_partition[0..512].fill(0x55);
+    eng.cold_partition[8192..8704].fill(0x66);
+    assert_eq!(
+        eng.authenticated_recover_dual_corrupt_journal().unwrap(),
+        SlotId::SlotA
+    );
+    assert_eq!(eng.cold_selector().0, prev_gen + 1);
+    assert_eq!(eng.recover_cold().unwrap().generation, prev_gen + 1);
 }
 
 #[test]
