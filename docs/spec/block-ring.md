@@ -18,6 +18,38 @@ This specification covers work item `STO.01` (`fos-4prdv`, first gate `G1`, deci
 * **`read_gpt` (`fos-op9q`):** reads the primary GPT from a backend for `parse_gpt_slice`. The header at LBA 1 must name itself at LBA 1 and an array of 1 to 128 entries of 128 bytes that starts at LBA 2 or later and ends at or before its first usable block, so the read is bounded before anything is allocated. It then reads exactly the array's blocks, once each. A backend refusal stops the read where it happens and returns `BlockError::Backend`.
 * **`DriverState`:** `Active` → `LostFencing` (all new submissions fenced, derived capabilities revoked, successor writers refused while hardware transfers remain in flight) → `Quarantined` (on uncertain transfer retirement) or `Active` (new `driver_gen` only after every in-flight transfer is proven retired).
 
+### Write and flush lifetime (§18.2)
+
+Before reading any partition entries, check that the entire usable range
+named by the primary header lies on the device. A malformed range stops
+the probe at the header, even when its checksum is correct.
+
+Only writes accept FUA and PREFLUSH. Refuse unsupported flags with
+`Denied` before charging the region, touching a buffer or dispatching I/O.
+
+Fund the completion, dispatch record and any pending transfer or flush before
+charging the region or accessing the device. A refused allocation leaves the
+operation retryable. Hold completion space until delivery, including across
+unrelated submissions. Flushes charge the same region budget as reads and writes.
+
+A flush covers the earlier writes of its volume generation on all shards.
+Later writes cannot extend the wait or invalidate a delivered flush. Confirm
+each delayed transfer once, while its volume and driver are current. A failed
+device confirmation retains the transfer for retry. Do not let another write
+overtake an outstanding write to the same block, or a preflush write overtake
+any outstanding write to its volume. Return `OutstandingTransferNotRetired`
+before admission so the caller can retry after the earlier write drains.
+
+Even an acknowledged write can still reach storage. Until it is stable, keep
+its slot and writer fenced against replacement. A successful volume read
+must see acknowledged bytes, even while the underlying media still contains
+the previous data. A pending write without an acknowledgement is invisible.
+Do not forward any bytes on a failed read. On driver loss, finish
+unanswered writes and flushes once with `DeviceGone` and retain the transfer
+until hardware retirement is proven for that fenced generation. This status
+does not establish whether the device performed the write. Neither retirement
+nor a successor driver can replay the old payload.
+
 ## Invariants
 
 * `FOS-INV-02`: Every `Read`, `Write`, `Discard`, and `WriteZeroes` checks `lba.checked_add(blocks) <= volume.block_count` and exact `(volume_slot, volume_gen)` before touching storage or destination buffers; range escapes return `OutOfRange` with original `user_data` and untouched destination bytes.

@@ -12,7 +12,7 @@ This specification fixes the `FRM.06` safe Frame contract for `Clock`, `Deadline
 
 1. **Calibrated clock (`MonotonicClock`, `ClockSource`, `Timestamp`).**
    * *Owner:* Frame time subsystem, shared read-only across CPUs with per-CPU monotonic watermarks.
-   * *Precondition:* Calibration selects `X86TscDeadline` when `CPUID.01H:ECX[24]=1` and invariant TSC is present, falls back deterministically to `X86CalibratedLapicHpet` or `X86CalibratedLapicAcpiPm` when `CPUID.01H:ECX[24]=0` (`fos-1kc`), uses `X86Paravirtual` when a hypervisor hides invariant TSC, or `Arm64GenericTimer` (`CNTFRQ_EL0`) on aarch64. Rejects zero-frequency, uncalibrated, or out-of-tolerance reference clocks fail-closed.
+   * *Precondition:* Calibration selects `X86TscDeadline` when `CPUID.01H:ECX[24]=1` and invariant TSC is present (validating any fallback calibration sample's `ref_hz` against HPET or ACPI PM when `cpuid_tsc_hz` is absent), selects `X86Paravirtual` when a hypervisor hides invariant TSC (`invariant_tsc=false`) and exposes a paravirtual clock (§6.5), falls back deterministically to `X86CalibratedLapicHpet` or `X86CalibratedLapicAcpiPm` when `CPUID.01H:ECX[24]=0` (`fos-1kc`), or `Arm64GenericTimer` (`CNTFRQ_EL0`) on aarch64. Rejects zero-frequency, uncalibrated, early, or out-of-tolerance reference clocks fail-closed via `compare_oneshot_to_reference`.
    * *Linearization point:* Each `sample(cpu, raw_ticks)` converts ticks via 128-bit arithmetic, enforces per-CPU and cross-CPU monotonic order, and emits a `Timestamp { ns, source, provenance }`.
    * *Terminal state:* Clock remains monotonic across the lifetime of the boot; backward raw jumps fail closed with `TimeError::ClockRegressed`.
    * *Recovery path:* Uncalibrated or failed reference sources prevent timer bring-up before scheduling starts (`FOS_BOOT:timer ... fail`).
@@ -35,8 +35,8 @@ This specification fixes the `FRM.06` safe Frame contract for `Clock`, `Deadline
 
 4. **MSI/MSI-X vector and interrupt context (`IrqController`, `IrqLine`, `IrqCx`).**
    * *Owner:* Frame interrupt controller (`0..=254` assignable physical vectors; `0xff` permanently rejected as broadcast, §6.5).
-   * *Precondition:* Handler closures take `&mut IrqCx<'_>` whose surface is restricted to `acknowledge()`, `mask_line()`, and bounded lock-free/alloc-free `enqueue_deferred(tag)`.
-   * *Linearization point:* Interrupt delivery invokes the bound handler with `IrqCx`, records acknowledgement, and leaves deferred tags in the CPU-local bounded ring for post-IRQ draining.
+   * *Precondition:* Handler closures take `&mut IrqCx<'_>` whose surface is restricted to `acknowledge()`, `mask_line()`, and bounded lock-free/alloc-free `enqueue_deferred(tag)`, and `IrqCx<'_>` is structurally `!Send` and `!Sync` (`PhantomData<*const ()>`, zero `unsafe`).
+   * *Linearization point:* Interrupt delivery invokes the bound handler with `IrqCx`, increments per-vector `irq_seq`, records acknowledgement, and leaves deferred tags in the CPU-local bounded ring for post-IRQ draining.
    * *Terminal state:* Masked lines suppress re-delivery until explicitly unmasked; deferred ring overflow fails closed with `TimeError::DeferredQueueFull` without blocking or allocating.
 
 ## Invariants
@@ -45,7 +45,7 @@ This specification fixes the `FRM.06` safe Frame contract for `Clock`, `Deadline
 |---|---|---|
 | `FOS-INV-01` | `fos-frame-api::time` is `#![forbid(unsafe_code)]`; hardware MSR/LAPIC/GIC accesses live strictly inside ledgered `fos-frame-x86_64`/`fos-frame-aarch64` `hw.rs`. | `registry-check` (`GOV.02`). |
 | `FOS-INV-08` | One-shot deadlines fire in order and never stall behind masked unmask transitions, guaranteeing bounded scheduler preemption turns. | `fos-1kc`, `fos-dan`, and [sched.md](sched.md) preemption tests. |
-| `FOS-INV-09` | `IrqCx` exposes zero blocking, sleeping-lock, or heap-allocation methods (`docs/spec/locking.md` IRQ context discipline). | Type-system enforcement + `TimeOracle` + allocation-free probe (`docs/spec/memory.md`). |
+| `FOS-INV-09` | `IrqCx` exposes zero blocking, sleeping-lock, or heap-allocation methods and is `!Send`/`!Sync` (`docs/spec/locking.md` IRQ context discipline). | Rust `compile_fail` doctests + standalone `rustc` compile-fail controls in `scripts/test_frm06_e2e.py` + `TimeOracle` + allocation-free probe (`docs/spec/memory.md`). |
 
 ## Failures
 

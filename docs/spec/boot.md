@@ -28,6 +28,11 @@ lane along with `protected=4`. With a boot disk, the boot path also rereads
 that page from `\EFI\FOS\BOOTFS.BIN` on the ESP through `blockd` after
 firmware exit, and the mounted archive must accept it against its sealed page
 hash (`drivers.md`). The guest runs only its linked code.
+Choose the ESP and the optional data partition from one validated primary
+GPT during the disk loan. A failed sector-zero read, a refused device access
+or a failed boot-volume check precludes the data write. Count the record
+as read back only when a successful completion delivered a full sector and
+every byte matches, including for an all-zero record.
 External entry, durable slot selection, production trust and an executable
 init remain separate steps.
 

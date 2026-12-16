@@ -36,6 +36,11 @@ Use stable object keys for identity, never host pointer order.
   queue work. A dedicated IRQ-shared spin lock is a leaf. Every holder
   masks IRQs before acquisition, including handlers. No handler takes VM,
   queue or sleeping locks. NMI takes no locks and never waits.
+  To transfer a ready thread, the destination CPU may try the source
+  queue, reserve its own next hold and detach the entry. It releases the
+  source before taking the local queue. An unavailable source or a failed
+  reservation leaves the entry with the source. No wait or cancellation
+  point intervenes between the two holds.
 * Each spin lock and each explicit preemption guard pins the CPU until
   its own release. Nested IRQ guards save and restore the previous mask.
   A handler cannot release an interrupted guard. Keep read-side borrows

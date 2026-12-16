@@ -26,6 +26,19 @@ may immediately run again. Yield creates no synthetic timer interrupt.
 The switch identifies the yielding thread as its source, even on immediate
 redispatch. A failed queue allocation leaves the caller running with its
 slot, deadline and queue membership unchanged.
+Select the next local thread as if the yielding or expired caller had
+already returned to the queue. Commit that return and the next dispatch
+under a single queue guard. If a finalizer wins, reserve its timer output
+and debit first and report the actual caller as the switch source.
+Looking for a candidate must not freeze a cancellation cohort on a
+refused switch or while the incumbent continues.
+
+Break ties by the time work became runnable in its lane. A returning
+caller goes behind existing peers of equal rank, including equal deadlines
+and equal cancellation severity. A blocked thread takes a fresh position
+on the first successful wake. A duplicate wake or a failed post does not
+change that position. Repeating cancellation can raise severity but keeps
+the original FIFO position and membership of the current sweep.
 
 Fixed constants for G1:
 
@@ -48,18 +61,36 @@ it before touching any other CPU.
   CPU's lock-free `MpscInbox` (`fos-frame-sync`) without taking the remote
   run-queue lock. The target drains its inbox before dispatching or entering idle
   and ignores stale or already-queued tickets so each thread has at most one
-  runnable instance (`fos-7dr8`).
+  runnable instance (`fos-7dr8`). A refused post preserves the preceding
+  generation, blocked state and sleeping group's virtual runtime. A failed
+  drain keeps the ticket ahead of newer posts until its next attempt.
+  Respect a configured CPU lease at spawn, wake placement and dispatch.
+  A CPU reserved for a group admits that group's threads only. A pinned
+  thread stays on its assigned CPU. Refuse an incompatible explicit
+  placement before posting a ticket or touching either queue or slot.
+  The G1 topology models a fixed lease owner per CPU. Physical core and
+  SMT lease management belong to NUC.04.
 * **Dispatch order (DEC-55):**
   1. Drain the local `MpscInbox`.
   2. Admit due kernel finalizers at inherited priority when the guaranteed floor
      is owed or when no higher-priority work conflicts, respecting `C_max` under
      contention and sharing idle capacity freely. Debit each protected ticket
      exactly once (`fos-lwt2`).
+     On one CPU, order the queue by descending inherited priority, then
+     earliest deadline, then admission order. Before inserting, check the
+     cumulative work through **each** finite deadline in that dispatch order
+     against the floor available from the current clock. Work without a
+     deadline still counts ahead of a lower-priority ticket. Refusal leaves
+     all previously accepted tickets and their order intact.
   3. Select the highest non-empty effective priority level
      `min(base_priority, budget_ceiling).max(pi_boost)`.
   4. Within the level, pick the next eligible `SchedulingGroup` by deficit
      round-robin using capped local demand `min(eligible_runnable, 1) * capacity`
      normalized across eligible CPUs, preserving fractional credit (`fos-htx4`).
+     Keep fractional virtual time with the group. At a fixed share, splitting
+     a sample cannot change the group's virtual time or next selection.
+     When the share changes, convert the carry to the new denominator,
+     rounding down to its nearest representable fraction.
   5. Within the group turn, serve `Cancel` (frozen sweep cohort ordered by
      severity then FIFO, bounded by `CANCEL_STREAK_LIMIT`), then `Timed`
      (earliest deadline first), then `Ready` (round-robin on `slice_remaining_ns`).
@@ -70,6 +101,13 @@ it before touching any other CPU.
      (cache sibling, home NUMA node, imbalanced remote node), taking `Cancel`,
      then `Timed`, then at most half the cold end of `Ready`, never stealing
      pinned, direct-switch, leased-core, or team threads.
+     Choose the victim group at the highest stealable priority by that
+     lane order. Apply the same one-slot holder, streak break, sweep,
+     severity and FIFO rules as a local turn within the chosen group.
+     If a one-slot group's winner cannot migrate, leave its slot free
+     for the owner CPU and consider other groups on the same queue.
+     A successful steal starts its cancellation sweep on the source
+     queue. A failed try-lock or allocation does not start a sweep.
   7. Compute the tickless next deadline as the minimum of slice expiry, earliest
      timed deadline, earliest finalizer deadline and the local wheel's
      slack-coalesced shot. An idle CPU with an armed timer still has a deadline.
@@ -101,21 +139,48 @@ it before touching any other CPU.
   exclusive `(slot_id, generation)` tokens. Relinquishment enters a pending state
   and invalidates the prior generation; simultaneous dispatch into a relinquishing
   slot or a stale-generation handoff fails closed until relinquishment is
-  acknowledged.
+  acknowledged. Check authority before displacing a running thread. A
+  rejected handoff preserves both CPU queues, the incumbent's slice and
+  both slot generations. For a remote transfer (direct or stolen), fund
+  the local queue lock before removing the source entry. Activate the
+  selected thread once without an intermediate runnable copy.
+  For ordinary local preemption, the slot held on this CPU can pass to
+  an eligible sibling after release and acknowledgement. A boosted holder
+  takes precedence over unboosted cancellation work at equal priority.
+  No other CPU's slot is available by this rule. Explicit handoffs still
+  require an already free slot and its exact generation.
 * **Budget charging:** Elapsed execution normalized by core capacity debits the
   active `BudgetMode`. Under `BudgetMode::Own`, exhaustion throttles, cancels
   (`CostBudget`), or fails per policy at a safe preemption boundary. Under
   `BudgetMode::Donated`, caller exhaustion cancels the call with `CostBudget`,
   charges execution once to reserved server grace, and records admission debt on
   the caller without ever throttling the server thread.
+  The slice and the active grant are in nominal work units. Program the
+  first whole nanosecond at which either is spent, using this CPU's
+  capacity. Carry fractions of a work unit with the thread across ticks,
+  yields and migration. Finalizer shares compare elapsed wall time.
+  A late interrupt contributes all observed service to group accounting,
+  but `charged_ns` reports only the debit the grant and any server grace
+  could fund. Saturate the reported sum at `u64::MAX` after both debits.
+  Repeating the same sample cannot spend or cancel twice.
+  If dispatch fails after charging, retry that tick to collect its pending
+  exhaustion event before advancing the CPU clock.
+  At exact caller exhaustion report `CostBudget` once and set the next
+  boundary from the remaining server grace. Only execution beyond the
+  caller grant draws grace and records debt. With no funds, relinquish
+  the slot. Apply `Throttled` only for an own-budget throttle. Park a
+  failed operation, unfunded cleanup or spent server activation in
+  `Blocked` until funded. Reject an unfunded spawn or wake.
 
 ## Invariants
 
 * `FOS-INV-08` (bounded cancellation): cancel-lane threads use frozen cohorts and
   kernel finalizers carry admission-bounded liabilities so no cancelled region
   starves behind unbounded new cancels or ready work.
-* `FOS-INV-09` (lock hierarchy): every run-queue transition checks `CpuLockState`
-  and never holds two `LockClass::RunQueue` guards simultaneously.
+* DEC-19 (lock hierarchy) requires every run-queue transition to check
+  `CpuLockState` and forbids holding two `LockClass::RunQueue` guards
+  simultaneously. For `FOS-INV-09`, replay the same inputs and CPU turns
+  in the lab and compare the dispatches, refusals and final state.
 * `FOS-INV-25` (lane starvation bound): within an eligible scheduling group,
   `Cancel` work runs before `Timed` and `Ready` up to `CANCEL_STREAK_LIMIT`,
   finalizer floor guarantees minimum progress under saturation, and contention
