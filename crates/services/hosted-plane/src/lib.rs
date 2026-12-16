@@ -4,11 +4,21 @@
 //! Strictly `Hosted` embedding — never reports kernel enforcement (`kernel_fencing=false`).
 #![forbid(unsafe_code)]
 
+pub mod agent_plane;
+pub mod anchors;
+pub mod approvals;
 pub mod atlas;
+pub mod audit;
 pub mod bus;
+pub mod config;
 pub mod confinement;
+pub mod crash;
+pub mod doctor;
+pub mod graph;
+pub mod identity;
 pub mod json;
 pub mod migration;
+pub mod secrets;
 pub mod witness;
 
 use crate::atlas::HostedAtlas;
