@@ -1,0 +1,250 @@
+//! Integration tests for `RUN.01 G3` (`fos-2bgmd`: `fos-b9yp`, `fos-owp7`, `fos-jqm8`, `fos-46tm`).
+#![forbid(unsafe_code)]
+
+use fos_sh::completion::{
+    LineEditor, complete_line, load_nerve_dir, verify_completion_no_substitution,
+};
+use fos_sh::exec::ShellState;
+use fos_sh::job_region::{
+    JobBudget, JobError, JobRegion, ReversibilityClass, SIGINT_EXIT_CODE, StageSpec,
+};
+use fos_sh::parser::{ParseError, parse_script};
+use fos_sh::run_run01_self_test;
+use std::path::PathBuf;
+
+#[test]
+fn run01_nested_substitutions_and_quoted_delimiters_match_posix() {
+    let mut sh = ShellState::new();
+    let script = r#"printf '<%s>\n' "alpha $(printf '%s' 'b | c; d')" "" "outer $(printf '%s' "mid $(printf '%s' 'inner | ) x')")""#;
+    let res = sh.eval_script(script).expect("nested subst should parse");
+    assert_eq!(res.exit_code, 0);
+    assert_eq!(
+        res.stdout,
+        "<alpha b | c; d>\n<>\n<outer mid inner | ) x>\n"
+    );
+
+    // Pipefail & [[ ... ]] & local scoping
+    let ext_script = r#"
+        set -o pipefail
+        f() { local x=inner; [[ $x == inner ]] && echo "$x"; }
+        x=outer
+        f
+        echo "$x"
+        false | true
+    "#;
+    let ext = sh.eval_script(ext_script).expect("extensions should parse");
+    assert_eq!(ext.stdout, "inner\nouter\n");
+    assert_eq!(ext.exit_code, 1, "pipefail must propagate left-stage failure");
+    assert!(ext.last_region_quiescent);
+
+    // Negative controls: malformed quotes/substitutions fail closed
+    assert!(matches!(
+        parse_script("echo 'unterminated"),
+        Err(ParseError::UnterminatedSingleQuote { .. })
+    ));
+    assert!(matches!(
+        parse_script("echo \"$(printf 'ok'"),
+        Err(ParseError::UnterminatedSubstitution { .. })
+    ));
+}
+
+#[test]
+fn run01_pipeline_admission_failure_retires_stages_pipes_and_reservations() {
+    let mut region = JobRegion::new(
+        42,
+        JobBudget {
+            max_stages: 4,
+            max_pipes: 4,
+            max_memory_bytes: 200,
+            cancel_cleanup_steps: 16,
+        },
+    );
+    let plan = vec![
+        StageSpec {
+            name: "producer".into(),
+            memory_bytes: 80,
+            reversibility: ReversibilityClass::R0Read,
+            warden_approved: true,
+            blocked_reader: false,
+            dry_run: false,
+        },
+        StageSpec {
+            name: "filter".into(),
+            memory_bytes: 80,
+            reversibility: ReversibilityClass::R1Reversible,
+            warden_approved: true,
+            blocked_reader: false,
+            dry_run: false,
+        },
+        StageSpec {
+            name: "sink".into(),
+            memory_bytes: 80, // total 240 > 200 -> fails mid-pipeline!
+            reversibility: ReversibilityClass::R0Read,
+            warden_approved: true,
+            blocked_reader: false,
+            dry_run: false,
+        },
+    ];
+    let err = region.start_pipeline(&plan).unwrap_err();
+    assert!(matches!(
+        err,
+        JobError::MemoryBudgetExceeded { stage: 2, .. }
+    ));
+    assert!(region.assert_quiescent().is_ok());
+    assert_eq!(region.active_stages(), 0);
+    assert_eq!(region.open_pipes(), 0);
+    assert_eq!(region.active_reservations(), 0);
+    assert_eq!(region.reserved_bytes(), 0);
+
+    // R3 command without Warden approval must fail closed and drain earlier stages
+    let mut warden_region = JobRegion::new(
+        43,
+        JobBudget {
+            max_stages: 4,
+            max_pipes: 4,
+            max_memory_bytes: 1024,
+            cancel_cleanup_steps: 16,
+        },
+    );
+    let r3_plan = vec![
+        StageSpec {
+            name: "read".into(),
+            memory_bytes: 64,
+            reversibility: ReversibilityClass::R0Read,
+            warden_approved: true,
+            blocked_reader: false,
+            dry_run: false,
+        },
+        StageSpec {
+            name: "wipe-disk".into(),
+            memory_bytes: 64,
+            reversibility: ReversibilityClass::R3Irreversible,
+            warden_approved: false,
+            blocked_reader: false,
+            dry_run: false,
+        },
+    ];
+    assert!(matches!(
+        warden_region.start_pipeline(&r3_plan),
+        Err(JobError::WardenApprovalRequired { stage: 1, .. })
+    ));
+    assert!(warden_region.assert_quiescent().is_ok());
+    assert!(matches!(
+        warden_region.reject_disown(),
+        Err(JobError::DisownForbiddenUsePersistRegion)
+    ));
+}
+
+#[test]
+fn run01_nerve_completion_quotes_whitespace_and_blocks_substitutions() {
+    let nerve_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../nerve");
+    let specs = load_nerve_dir(&nerve_dir).expect("nerve/ schemas must load");
+    assert!(
+        specs.iter().any(|m| m.service == "Lease" && m.method == "acquire"),
+        "expected Lease.acquire in nerve/ schemas"
+    );
+
+    let sub_cands = complete_line("fos lease rev", &specs, &[]);
+    assert!(sub_cands.iter().any(|c| c.display == "revoke"));
+    let flag_cands = complete_line("fos lease acquire --dry", &specs, &[]);
+    assert!(flag_cands.iter().any(|c| c.display == "--dry-run"));
+
+    // Completing a filename with spaces, quotes, and $(...) MUST stay 1 arg with 0 substitutions!
+    let dangerous_name = "team report $(echo PWNED) 'v2'.txt";
+    let cands = complete_line("printf '<%s>' team", &specs, &[dangerous_name]);
+    assert_eq!(cands.len(), 1);
+    let mut editor = LineEditor::new("printf '<%s>' team");
+    let accepted = editor.accept_completion(&cands[0]);
+    let argc = verify_completion_no_substitution(&accepted).expect("must have zero substitutions");
+    assert_eq!(argc, 3, "argv must be [printf, '<%s>', <single file arg>]");
+
+    let mut sh = ShellState::new();
+    let res = sh.eval_script(&accepted).expect("quoted line must run");
+    assert_eq!(res.exit_code, 0);
+    assert_eq!(res.stdout, format!("<{dangerous_name}>"));
+
+    // Atlas history secret redaction
+    let canary = "SECRET_CANARY_RUN01_98765";
+    let mut hist = LineEditor::new(&format!("API_KEY={canary} fos lease list"));
+    let stored = hist.commit_history(&[canary]);
+    assert!(!stored.contains(canary));
+    assert!(stored.contains("API_KEY=[REDACTED]"));
+}
+
+#[test]
+fn run01_interrupt_blocked_reader_drains_job_region_with_sigint_status() {
+    let mut region = JobRegion::new(
+        99,
+        JobBudget {
+            max_stages: 4,
+            max_pipes: 4,
+            max_memory_bytes: 1024,
+            cancel_cleanup_steps: 32,
+        },
+    );
+    let plan = vec![
+        StageSpec {
+            name: "slow_writer".into(),
+            memory_bytes: 128,
+            reversibility: ReversibilityClass::R0Read,
+            warden_approved: true,
+            blocked_reader: false,
+            dry_run: false,
+        },
+        StageSpec {
+            name: "blocked_reader".into(),
+            memory_bytes: 128,
+            reversibility: ReversibilityClass::R0Read,
+            warden_approved: true,
+            blocked_reader: true,
+            dry_run: false,
+        },
+    ];
+    region.start_pipeline(&plan).expect("pipeline should start");
+    let outcome = region.finish_pipeline(true, &[0, 0], true);
+    assert_eq!(outcome.exit_code, SIGINT_EXIT_CODE);
+    assert_eq!(outcome.exit_code, 130);
+    assert!(outcome.interrupted);
+    assert!(outcome.quiescent);
+    assert_eq!(outcome.stages_retired, 2);
+    assert_eq!(outcome.pipes_closed, 1);
+    assert_eq!(outcome.reservations_retired, 2);
+    assert!(region.assert_quiescent().is_ok());
+
+    let nerve_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../nerve");
+    let self_test = run_run01_self_test(Some(&nerve_dir), "CANARY_SELF_TEST_46TM");
+    assert!(self_test.contains("\"all_passed\":true"));
+    assert!(!self_test.contains("CANARY_SELF_TEST_46TM"));
+}
+
+#[test]
+fn fos_x1v6_python_e2e_harness_passes() {
+    let bin = std::env::var("FOS_TEST_BIN")
+        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_fos-sh").to_string());
+    let repo_root = std::env::var("FOS_REPO_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .and_then(|p| p.parent())
+                .and_then(|p| p.parent())
+                .expect("repo root")
+                .to_path_buf()
+        });
+    let out = std::process::Command::new("python3")
+        .arg("-IB")
+        .arg(repo_root.join("scripts/test_run01_e2e.py"))
+        .arg("--bin")
+        .arg(&bin)
+        .arg("--nerve-dir")
+        .arg(repo_root.join("nerve"))
+        .current_dir(&repo_root)
+        .output()
+        .expect("invoke test_run01_e2e.py");
+    assert!(
+        out.status.success(),
+        "test_run01_e2e.py failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

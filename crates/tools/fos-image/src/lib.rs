@@ -8,4 +8,6 @@ pub mod bootfs;
 pub mod candidate;
 pub mod ed25519_sign;
 pub mod gpt;
+pub mod installer;
 pub mod journal;
+pub mod update;

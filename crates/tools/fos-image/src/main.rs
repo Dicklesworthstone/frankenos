@@ -4,6 +4,8 @@
 //!   fos-image build --arch <x86_64|aarch64> --out <path> [--lock <path>]
 //!   fos-image verify --image <path> --arch <x86_64|aarch64> [--expected-layout <hex>]
 //!   fos-image rel01 <case-id>
+//!   fos-image rel01-g3 <case-id|all>
+//!   fos-image sta08 <case-id|all>
 
 #![forbid(unsafe_code)]
 
@@ -377,7 +379,7 @@ fn cmd_rel01(case_id: &str) -> Result<(), String> {
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        eprintln!("usage: fos-image <build|verify|rel01> ...");
+        eprintln!("usage: fos-image <build|verify|rel01|rel01-g3|sta08> ...");
         return ExitCode::from(2);
     }
     let res = match args[1].as_str() {
@@ -389,6 +391,20 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
             cmd_rel01(&args[2])
+        }
+        "rel01-g3" => {
+            if args.len() != 3 {
+                eprintln!("usage: fos-image rel01-g3 <case-id|all>");
+                return ExitCode::from(2);
+            }
+            fos_image::installer::run_rel01_g3_case(&args[2]).map(|json| println!("{json}"))
+        }
+        "sta08" => {
+            if args.len() != 3 {
+                eprintln!("usage: fos-image sta08 <case-id|all>");
+                return ExitCode::from(2);
+            }
+            fos_image::update::run_sta08_case(&args[2]).map(|json| println!("{json}"))
         }
         other => {
             eprintln!("unknown subcommand: {other}");
