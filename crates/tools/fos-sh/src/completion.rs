@@ -291,14 +291,16 @@ impl LineEditor {
 }
 
 /// Redact secret assignments (`TOKEN=...`, `SECRET=...`, `PASSWORD=...`, `API_KEY=...`,
-/// including quoted values containing spaces) and any caller-provided protected values
-/// before persisting history to Atlas.
+/// including quoted values containing spaces and assignments glued to `;`, `|`, `&`, `(`, `)`)
+/// and any caller-provided protected values (longest-first) before persisting history to Atlas.
 pub fn redact_history_entry(line: &str, extra_secrets: &[&str]) -> String {
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i].is_ascii_whitespace() {
+        if bytes[i].is_ascii_whitespace()
+            || matches!(bytes[i], b';' | b'|' | b'&' | b'(' | b')')
+        {
             out.push(bytes[i] as char);
             i += 1;
             continue;
@@ -317,7 +319,7 @@ pub fn redact_history_entry(line: &str, extra_secrets: &[&str]) -> String {
                     quote = None;
                 }
                 i += 1;
-            } else if b.is_ascii_whitespace() {
+            } else if b.is_ascii_whitespace() || matches!(b, b';' | b'|' | b'&' | b'(' | b')') {
                 break;
             } else if b == b'\'' || b == b'"' {
                 quote = Some(b);
@@ -342,10 +344,15 @@ pub fn redact_history_entry(line: &str, extra_secrets: &[&str]) -> String {
         }
         out.push_str(tok);
     }
-    for &sec in extra_secrets {
-        if !sec.is_empty() {
-            out = out.replace(sec, "[REDACTED]");
-        }
+    let mut sorted_secrets: Vec<&str> = extra_secrets
+        .iter()
+        .copied()
+        .filter(|s| !s.is_empty())
+        .collect();
+    sorted_secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    sorted_secrets.dedup();
+    for sec in sorted_secrets {
+        out = out.replace(sec, "[REDACTED]");
     }
     out
 }

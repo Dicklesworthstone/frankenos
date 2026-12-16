@@ -493,7 +493,11 @@ impl ShellState {
                 code
             }
             "test" | "[" => {
-                let slice = if cmd_name == "[" && args.last().map(String::as_str) == Some("]") {
+                let slice = if cmd_name == "[" {
+                    if args.last().map(String::as_str) != Some("]") {
+                        stderr.push_str("fos-sh: [: missing ']'\n");
+                        return 2;
+                    }
                     &args[..args.len() - 1]
                 } else {
                     args
@@ -655,7 +659,9 @@ impl ShellState {
 }
 
 fn restore_vars(vars: &mut BTreeMap<String, String>, saved: Vec<(String, Option<String>)>) {
-    for (k, prev) in saved {
+    // Restore in reverse assignment order so repeated prefix assignments (`X=1 X=2 cmd`)
+    // unwind cleanly back to the original pre-command binding of `X`!
+    for (k, prev) in saved.into_iter().rev() {
         match prev {
             Some(v) => {
                 vars.insert(k, v);
@@ -715,27 +721,29 @@ fn builtin_printf(args: &[String], stdout: &mut String, stderr: &mut String) -> 
         let mut i = 0usize;
         while i < bytes.len() {
             if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                match bytes[i + 1] {
-                    b'n' => stdout.push('\n'),
-                    b't' => stdout.push('\t'),
-                    b'r' => stdout.push('\r'),
-                    b'\\' => stdout.push('\\'),
+                let next_ch = fmt_str[i + 1..].chars().next().unwrap_or('\0');
+                match next_ch {
+                    'n' => stdout.push('\n'),
+                    't' => stdout.push('\t'),
+                    'r' => stdout.push('\r'),
+                    '\\' => stdout.push('\\'),
                     other => {
                         stdout.push('\\');
-                        stdout.push(other as char);
+                        stdout.push(other);
                     }
                 }
-                i += 2;
+                i += 1 + next_ch.len_utf8();
             } else if bytes[i] == b'%' && i + 1 < bytes.len() {
-                match bytes[i + 1] {
-                    b'%' => stdout.push('%'),
-                    b's' => {
+                let next_ch = fmt_str[i + 1..].chars().next().unwrap_or('\0');
+                match next_ch {
+                    '%' => stdout.push('%'),
+                    's' => {
                         if let Some(a) = rest.get(arg_idx) {
                             stdout.push_str(a);
                         }
                         arg_idx += 1;
                     }
-                    b'd' => {
+                    'd' => {
                         let n = rest
                             .get(arg_idx)
                             .and_then(|s| s.parse::<i64>().ok())
@@ -745,10 +753,10 @@ fn builtin_printf(args: &[String], stdout: &mut String, stderr: &mut String) -> 
                     }
                     other => {
                         stdout.push('%');
-                        stdout.push(other as char);
+                        stdout.push(other);
                     }
                 }
-                i += 2;
+                i += 1 + next_ch.len_utf8();
             } else {
                 let ch = fmt_str[i..].chars().next().unwrap_or('\0');
                 stdout.push(ch);

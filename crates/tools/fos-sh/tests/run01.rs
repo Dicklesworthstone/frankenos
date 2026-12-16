@@ -89,6 +89,30 @@ fn run01_nested_substitutions_and_quoted_delimiters_match_posix() {
         .eval_script("echo $(printf '%s' \\é)")
         .expect("utf8 escape inside subst");
     assert_eq!(utf8_sub.stdout, "é\n");
+
+    // 6. Multi-byte UTF-8 after `\` and `%` in `printf` MUST NOT panic on char boundaries!
+    let utf8_printf = sh2
+        .eval_script(r#"printf '\é|%é'"#)
+        .expect("utf8 printf escapes");
+    assert_eq!(utf8_printf.exit_code, 0);
+    assert_eq!(utf8_printf.stdout, "\\é|%é");
+
+    // 7. Repeated temp env assignments (`X=1 X=2 cmd`) MUST unwind in reverse order to original X.
+    let scoped = sh2
+        .eval_script("X=orig; X=1 X=2 true; echo $X")
+        .expect("reverse restore_vars");
+    assert_eq!(scoped.stdout, "orig\n");
+
+    // 8. `[` without closing `]` MUST fail closed with exit 2 (never silently succeed).
+    let missing_bracket = sh2
+        .eval_script("[ a = a")
+        .expect("missing bracket eval");
+    assert_eq!(missing_bracket.exit_code, 2);
+
+    // 9. `for` with invalid identifier and overly nested `$(...)` fail closed cleanly.
+    assert!(parse_script("for 123bad in a b; do echo a; done").is_err());
+    let deep_subst = format!("echo {}x{}", "$(".repeat(70), ")".repeat(70));
+    assert!(parse_script(&deep_subst).is_err());
 }
 
 #[test]
@@ -223,6 +247,17 @@ fn run01_nerve_completion_quotes_whitespace_and_blocks_substitutions() {
     assert!(!stored_quoted.contains("multi"));
     assert!(!stored_quoted.contains("secret"));
     assert_eq!(stored_quoted, "TOKEN=[REDACTED] fos lease list");
+
+    // Regression: secret assignments glued to shell separators (`;`, `&&`) and shorter-before-longer
+    // extra_secrets MUST still redact completely with zero secret residue!
+    let mut glued = LineEditor::new(r#"FOO=1;API_KEY=leak_one&&TOKEN="two words" echo ok"#);
+    let stored_glued = glued.commit_history(&[]);
+    assert!(!stored_glued.contains("leak_one"));
+    assert!(!stored_glued.contains("two"));
+    assert_eq!(stored_glued, "FOO=1;API_KEY=[REDACTED]&&TOKEN=[REDACTED] echo ok");
+    let mut ordered = LineEditor::new("echo TOK_LONG_TAIL_99");
+    let stored_ordered = ordered.commit_history(&["TOK", "TOK_LONG_TAIL_99"]);
+    assert_eq!(stored_ordered, "echo [REDACTED]");
 
     // verify_completion_no_substitution MUST catch nested $(...) inside double quotes,
     // assignments, and redirections!

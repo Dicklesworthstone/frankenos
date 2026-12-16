@@ -437,6 +437,8 @@ fn lex_double_quoted(input: &str, start: usize) -> Result<(Vec<WordPart>, usize)
     Err(ParseError::UnterminatedDoubleQuote { pos: start })
 }
 
+const MAX_PARSE_DEPTH: usize = 64;
+
 fn lex_dollar(input: &str, start: usize) -> Result<(WordPart, usize), ParseError> {
     let bytes = input.as_bytes();
     if start + 1 >= bytes.len() {
@@ -444,7 +446,7 @@ fn lex_dollar(input: &str, start: usize) -> Result<(WordPart, usize), ParseError
     }
     match bytes[start + 1] {
         b'(' => {
-            let (inner, next_i) = scan_cmd_subst(input, start)?;
+            let (inner, next_i) = scan_cmd_subst(input, start, 0)?;
             Ok((WordPart::CmdSubst(inner), next_i))
         }
         b'{' => {
@@ -474,7 +476,13 @@ fn lex_dollar(input: &str, start: usize) -> Result<(WordPart, usize), ParseError
 
 /// Scan `$(...)` balancing nested `$(...)`, `( ... )`, `'...'`, `"..."`, and `\` escapes.
 /// Ensures quoted `)` or `|` inside `'...'` or `"..."` NEVER prematurely terminates `$(...)`!
-fn scan_cmd_subst(input: &str, dollar_pos: usize) -> Result<(String, usize), ParseError> {
+fn scan_cmd_subst(input: &str, dollar_pos: usize, depth: usize) -> Result<(String, usize), ParseError> {
+    if depth >= MAX_PARSE_DEPTH {
+        return Err(ParseError::UnexpectedToken {
+            expected: "bounded command substitution nesting".into(),
+            found: format!("nesting depth > {MAX_PARSE_DEPTH}"),
+        });
+    }
     let bytes = input.as_bytes();
     let content_start = dollar_pos + 2;
     let mut i = content_start;
@@ -496,7 +504,7 @@ fn scan_cmd_subst(input: &str, dollar_pos: usize) -> Result<(String, usize), Par
             }
             b'"' => {
                 // Double-quoted string inside substitution — may itself contain nested $(...)!
-                i = skip_double_quoted_in_subst(input, i)?;
+                i = skip_double_quoted_in_subst(input, i, depth + 1)?;
             }
             b'\\' => {
                 if i + 1 < bytes.len() {
@@ -515,6 +523,12 @@ fn scan_cmd_subst(input: &str, dollar_pos: usize) -> Result<(String, usize), Par
             }
             b'(' => {
                 paren_depth += 1;
+                if paren_depth > MAX_PARSE_DEPTH {
+                    return Err(ParseError::UnexpectedToken {
+                        expected: "bounded command substitution nesting".into(),
+                        found: format!("paren depth > {MAX_PARSE_DEPTH}"),
+                    });
+                }
                 i += 1;
             }
             b')' => {
@@ -532,7 +546,17 @@ fn scan_cmd_subst(input: &str, dollar_pos: usize) -> Result<(String, usize), Par
     Err(ParseError::UnterminatedSubstitution { pos: dollar_pos })
 }
 
-fn skip_double_quoted_in_subst(input: &str, quote_pos: usize) -> Result<usize, ParseError> {
+fn skip_double_quoted_in_subst(
+    input: &str,
+    quote_pos: usize,
+    depth: usize,
+) -> Result<usize, ParseError> {
+    if depth >= MAX_PARSE_DEPTH {
+        return Err(ParseError::UnexpectedToken {
+            expected: "bounded quote nesting".into(),
+            found: format!("nesting depth > {MAX_PARSE_DEPTH}"),
+        });
+    }
     let bytes = input.as_bytes();
     let mut i = quote_pos + 1;
     while i < bytes.len() {
@@ -547,7 +571,7 @@ fn skip_double_quoted_in_subst(input: &str, quote_pos: usize) -> Result<usize, P
                 }
             }
             b'$' if i + 1 < bytes.len() && bytes[i + 1] == b'(' => {
-                let (_, next_i) = scan_cmd_subst(input, i)?;
+                let (_, next_i) = scan_cmd_subst(input, i, depth + 1)?;
                 i = next_i;
             }
             _ => {
@@ -561,6 +585,7 @@ fn skip_double_quoted_in_subst(input: &str, quote_pos: usize) -> Result<usize, P
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser {
@@ -597,6 +622,23 @@ impl Parser {
     }
 
     fn parse_list(&mut self, stop_keywords: &[&str], stop_rbrace: bool) -> Result<Command, ParseError> {
+        if self.depth >= MAX_PARSE_DEPTH {
+            return Err(ParseError::UnexpectedToken {
+                expected: "bounded compound command nesting".into(),
+                found: format!("nesting depth > {MAX_PARSE_DEPTH}"),
+            });
+        }
+        self.depth += 1;
+        let res = self.parse_list_inner(stop_keywords, stop_rbrace);
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_list_inner(
+        &mut self,
+        stop_keywords: &[&str],
+        stop_rbrace: bool,
+    ) -> Result<Command, ParseError> {
         let mut items = Vec::new();
         loop {
             self.skip_newlines();
@@ -802,13 +844,21 @@ impl Parser {
     fn parse_for(&mut self) -> Result<Command, ParseError> {
         self.bump(); // for
         let var = match self.bump() {
-            Token::Word(w) => w
-                .as_plain_literal()
-                .ok_or_else(|| ParseError::UnexpectedToken {
-                    expected: "identifier".into(),
-                    found: format!("{w:?}"),
-                })?
-                .to_string(),
+            Token::Word(w) => {
+                let name = w
+                    .as_plain_literal()
+                    .ok_or_else(|| ParseError::UnexpectedToken {
+                        expected: "identifier".into(),
+                        found: format!("{w:?}"),
+                    })?;
+                if !is_valid_ident(name) {
+                    return Err(ParseError::UnexpectedToken {
+                        expected: "valid shell identifier".into(),
+                        found: name.to_string(),
+                    });
+                }
+                name.to_string()
+            }
             other => {
                 return Err(ParseError::UnexpectedToken {
                     expected: "identifier".into(),
@@ -955,7 +1005,11 @@ fn try_split_assignment(w: &Word) -> Option<Assignment> {
 /// Parse a POSIX shell script into an AST.
 pub fn parse_script(input: &str) -> Result<Command, ParseError> {
     let tokens = tokenize(input)?;
-    let mut parser = Parser { tokens, pos: 0 };
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        depth: 0,
+    };
     let cmd = parser.parse_list(&[], false)?;
     parser.skip_newlines();
     if !matches!(parser.peek(), Token::Eof) {
