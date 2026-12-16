@@ -9,7 +9,7 @@ Safe `#![forbid(unsafe_code)]` standalone zero-dependency POSIX-subset interacti
 - **Layer:** tools
 - **Principal:** Caller-owned user CLI executable and library (runs with the invoking user/agent principal's explicit grants and budgets; holds no ambient daemon privilege).
 - **Provided Interfaces:** Lexer/parser, pipeline job-region planner/executor, `.nerve` completion engine, redacted history log, and `fos-sh` CLI (`src/lib.rs`, `src/main.rs`, `src/parser.rs`, `src/exec.rs`, `src/complete.rs`, `src/history.rs`).
-- **Consumed Interfaces:** `ffsd` (`ext4_fs` standard ext4 root-volume backend for mounted `--root-image` sessions; zero external crates).
+- **Consumed Interfaces:** none (standalone `std`-only crate, zero external crates).
 - **Grants:** Caller-owned process stdio, working directory, explicit command execution within caller environment, and optional caller-specified history path (reason: interactive/script command execution and completion without ambient escalation).
 - **Effects:** R0 (parsing, `.nerve` completion lookup, history search), R1 (bounded in-process pipeline staging and job-region state), R2 (invoking caller-requested child processes within the job's process group/region).
 - **Payer:** Invoking user/agent session region budget.

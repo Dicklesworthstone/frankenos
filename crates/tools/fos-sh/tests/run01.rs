@@ -461,4 +461,21 @@ fn verify_interactive_repl_ext4_and_service_demo(fos_sh_bin: &str) {
     assert!(stdout2.contains("GEN2_DEAD_AFTER_FAULT"), "gen2 authority must die on fault: {stdout2}");
     assert!(stdout2.contains("GEN3_RECOVERED"), "gen3 recovery failed: {stdout2}");
     assert!(stdout2.contains("ext4_fsck=valid"), "post-demo fos fsck failed: {stdout2}");
+
+    // Verify real Linux `e2fsck -fn` accepts the ext4 image mutated by the interactive REPL!
+    for e2fsck_path in ["/sbin/e2fsck", "/usr/sbin/e2fsck", "e2fsck"] {
+        if let Ok(check) = Command::new(e2fsck_path)
+            .args(["-f", "-n"])
+            .arg(&img_path)
+            .output()
+        {
+            assert!(
+                check.status.success(),
+                "{e2fsck_path} -fn rejected fos-sh ext4 root image:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&check.stdout),
+                String::from_utf8_lossy(&check.stderr)
+            );
+            break;
+        }
+    }
 }

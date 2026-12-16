@@ -5,7 +5,7 @@ use crate::job_region::{
     JobBudget, JobRegion, ReversibilityClass, SIGINT_EXIT_CODE, StageSpec,
 };
 use crate::parser::{AndOrOp, Command, RedirectKind, Word, WordPart, parse_script};
-use ffsd::ext4_fs::{DEFAULT_VOLUME_BLOCKS, EntryKind, Ext4Volume};
+use crate::ext4_volume::{DEFAULT_VOLUME_BLOCKS, EntryKind, Ext4Volume};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;

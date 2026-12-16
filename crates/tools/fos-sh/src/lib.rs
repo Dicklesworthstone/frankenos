@@ -5,6 +5,7 @@
 
 pub mod completion;
 pub mod exec;
+pub mod ext4_volume;
 pub mod job_region;
 pub mod parser;
 
