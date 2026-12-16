@@ -21,10 +21,11 @@ pub const NS_PER_SEC: u64 = 1_000_000_000;
 pub enum TimeError {
     NoTrustedClockSource,
     InvalidCalibrationSample,
+    TimeOutOfRange,
     CalibrationDriftExceeded {
         measured_hz: u64,
         expected_hz: u64,
-        ppm_error: u64,
+        ppm_error: u128,
     },
     EarlyDeadlineObservation {
         target_delta_ns: u64,
@@ -33,13 +34,13 @@ pub enum TimeError {
     DeadlineToleranceExceeded {
         target_delta_ns: u64,
         observed_ref_ns: u64,
-        ppm_error: u64,
+        ppm_error: u128,
         max_ppm: u64,
     },
     InvalidCpu,
     ClockRegressed {
-        previous_ns: u64,
-        observed_ns: u64,
+        previous_ticks: u64,
+        observed_ticks: u64,
     },
     WheelFull,
     StaleTimerToken,
@@ -108,15 +109,15 @@ impl CalibrationSample {
             return Err(TimeError::InvalidCalibrationSample);
         }
         let diff = measured_hz.abs_diff(expected_hz);
-        let ppm = (u128::from(diff).saturating_mul(1_000_000) / u128::from(expected_hz)) as u64;
-        if ppm > max_ppm {
+        let ppm = (u128::from(diff) * 1_000_000).div_ceil(u128::from(expected_hz));
+        if ppm > u128::from(max_ppm) {
             return Err(TimeError::CalibrationDriftExceeded {
                 measured_hz,
                 expected_hz,
                 ppm_error: ppm,
             });
         }
-        Ok(ppm)
+        Ok(ppm as u64)
     }
 }
 
@@ -147,7 +148,7 @@ pub struct MonotonicClock {
     provenance: Provenance,
     counter_hz: u64,
     timer_hz: u64,
-    per_cpu_last_raw_ns: [u64; MAX_TIME_CPUS],
+    per_cpu_last_ticks: [u64; MAX_TIME_CPUS],
     global_watermark_ns: u64,
 }
 
@@ -232,7 +233,7 @@ impl MonotonicClock {
             provenance: caps.provenance,
             counter_hz,
             timer_hz,
-            per_cpu_last_raw_ns: [0; MAX_TIME_CPUS],
+            per_cpu_last_ticks: [0; MAX_TIME_CPUS],
             global_watermark_ns: 0,
         })
     }
@@ -253,39 +254,21 @@ impl MonotonicClock {
         self.timer_hz
     }
 
-    /// Convert raw counter ticks into nanoseconds without u64 overflow.
-    pub const fn ticks_to_ns(&self, ticks: u64) -> u64 {
-        let ns = (ticks as u128 * NS_PER_SEC as u128) / (self.counter_hz as u128);
-        if ns > u64::MAX as u128 {
-            u64::MAX
-        } else {
-            ns as u64
-        }
+    /// Convert raw counter ticks without silently pinning the clock at its limit.
+    pub fn ticks_to_ns(&self, ticks: u64) -> Result<u64, TimeError> {
+        elapsed_ns(ticks, self.counter_hz)
     }
 
     /// Convert a nanosecond delta into calibrated local one-shot timer ticks (rounding UP
     /// so hardware timers NEVER fire early!).
-    pub const fn ns_to_timer_ticks_ceil(&self, delta_ns: u64) -> u64 {
-        if delta_ns == 0 {
-            return 0;
-        }
-        let num = (delta_ns as u128) * (self.timer_hz as u128);
-        let ticks = num.div_ceil(NS_PER_SEC as u128);
-        if ticks > u64::MAX as u128 {
-            u64::MAX
-        } else {
-            ticks as u64
-        }
+    pub fn ns_to_timer_ticks_ceil(&self, delta_ns: u64) -> Result<u64, TimeError> {
+        let num = u128::from(delta_ns) * u128::from(self.timer_hz);
+        u64::try_from(num.div_ceil(u128::from(NS_PER_SEC))).map_err(|_| TimeError::TimeOutOfRange)
     }
 
     /// Convert calibrated local timer ticks back into elapsed nanoseconds for reference comparison.
-    pub const fn timer_ticks_to_ns(&self, ticks: u64) -> u64 {
-        let ns = (ticks as u128 * NS_PER_SEC as u128) / (self.timer_hz as u128);
-        if ns > u64::MAX as u128 {
-            u64::MAX
-        } else {
-            ns as u64
-        }
+    pub fn timer_ticks_to_ns(&self, ticks: u64) -> Result<u64, TimeError> {
+        elapsed_ns(ticks, self.timer_hz)
     }
 
     /// Compare an observed one-shot deadline firing against an independent reference clock
@@ -301,30 +284,22 @@ impl MonotonicClock {
         if target_delta_ns == 0 || ref_hz == 0 || observed_ref_ticks == 0 {
             return Err(TimeError::InvalidCalibrationSample);
         }
-        let programmed_timer_ticks = self.ns_to_timer_ticks_ceil(target_delta_ns);
-        let expected_timer_ns = self.timer_ticks_to_ns(programmed_timer_ticks);
-        let obs_u128 =
-            (u128::from(observed_ref_ticks) * u128::from(NS_PER_SEC)) / u128::from(ref_hz);
-        let observed_ref_ns = if obs_u128 > u128::from(u64::MAX) {
-            u64::MAX
-        } else {
-            obs_u128 as u64
-        };
-        if observed_ref_ns < target_delta_ns {
+        let programmed_timer_ticks = self.ns_to_timer_ticks_ceil(target_delta_ns)?;
+        let expected_timer_ns = self.timer_ticks_to_ns(programmed_timer_ticks)?;
+        let observed_ref_ns = elapsed_ns(observed_ref_ticks, ref_hz)?;
+        // Compare in the common denominator before dropping sub-ns fractions.
+        // After the early check, the difference is at most u64::MAX * 10^9,
+        // so scaling it by 10^6 still fits u128.
+        let observed = u128::from(observed_ref_ticks) * u128::from(NS_PER_SEC);
+        let target = u128::from(target_delta_ns) * u128::from(ref_hz);
+        if observed < target {
             return Err(TimeError::EarlyDeadlineObservation {
                 target_delta_ns,
                 observed_ref_ns,
             });
         }
-        let delta_err = observed_ref_ns - target_delta_ns;
-        let ppm_u128 =
-            (u128::from(delta_err).saturating_mul(1_000_000)) / u128::from(target_delta_ns);
-        let ppm_error = if ppm_u128 > u128::from(u64::MAX) {
-            u64::MAX
-        } else {
-            ppm_u128 as u64
-        };
-        if ppm_error > max_ppm {
+        let ppm_error = ((observed - target) * 1_000_000).div_ceil(target);
+        if ppm_error > u128::from(max_ppm) {
             return Err(TimeError::DeadlineToleranceExceeded {
                 target_delta_ns,
                 observed_ref_ns,
@@ -339,7 +314,7 @@ impl MonotonicClock {
             programmed_timer_ticks,
             expected_timer_ns,
             observed_ref_ns,
-            ppm_error,
+            ppm_error: ppm_error as u64,
         })
     }
 
@@ -349,15 +324,15 @@ impl MonotonicClock {
         if cpu >= self.cpu_count {
             return Err(TimeError::InvalidCpu);
         }
-        let observed = self.ticks_to_ns(raw_ticks);
-        let prev_raw = self.per_cpu_last_raw_ns[cpu];
-        if observed < prev_raw {
+        let previous_ticks = self.per_cpu_last_ticks[cpu];
+        if raw_ticks < previous_ticks {
             return Err(TimeError::ClockRegressed {
-                previous_ns: prev_raw,
-                observed_ns: observed,
+                previous_ticks,
+                observed_ticks: raw_ticks,
             });
         }
-        self.per_cpu_last_raw_ns[cpu] = observed;
+        let observed = self.ticks_to_ns(raw_ticks)?;
+        self.per_cpu_last_ticks[cpu] = raw_ticks;
         // Guarantee cross-CPU monotonic non-decreasing visibility without falsely rejecting
         // subsequent forward ticks on a slightly skewed CPU.
         let reported = observed.max(self.global_watermark_ns);
@@ -368,6 +343,12 @@ impl MonotonicClock {
             provenance: self.provenance,
         })
     }
+}
+
+// All clock constructors and reference comparisons reject zero frequencies.
+fn elapsed_ns(ticks: u64, hz: u64) -> Result<u64, TimeError> {
+    let ns = u128::from(ticks) * u128::from(NS_PER_SEC) / u128::from(hz);
+    u64::try_from(ns).map_err(|_| TimeError::TimeOutOfRange)
 }
 
 /// Recorded timer firing observation audited by `TimeOracle`.
@@ -475,7 +456,7 @@ impl DeadlineTimer {
             return None;
         }
         if let Some(due_deadline) = self.pending_due_deadline_ns.take() {
-            return Some(self.record_fire(due_deadline, now_ns, false));
+            self.armed_deadline_ns = Some(due_deadline);
         }
         self.advance_clock(now_ns)
     }

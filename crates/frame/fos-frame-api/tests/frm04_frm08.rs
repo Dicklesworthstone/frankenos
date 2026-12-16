@@ -971,6 +971,46 @@ fn fos_1kc_masked_tsc_deadline_lapic_calibration_and_monotonic_clock() {
         provenance: Provenance::Simulated,
     };
     let mut clock = MonotonicClock::calibrate(2, caps_masked_hpet, Some(sample)).unwrap();
+    // The boundary is inclusive, even when the reference tick is finer
+    // than a nanosecond. Compare to the exact 5,000 ppm limit.
+    assert_eq!(
+        CalibrationSample::verify_tolerance(10_050_000, 10_000_000, 5_000),
+        Ok(5_000)
+    );
+    let drift = CalibrationSample::verify_tolerance(10_050_001, 10_000_000, 5_000);
+    let huge = CalibrationSample::verify_tolerance(u64::MAX, 1, u64::MAX);
+    let boundary = clock.compare_oneshot_to_reference(1_000_000, 2_010_000, 2_000_000_000, 5_000);
+    let late = clock.compare_oneshot_to_reference(1_000_000, 2_010_001, 2_000_000_000, 5_000);
+    assert_eq!(boundary.unwrap().ppm_error, 5_000);
+    let mut fast = MonotonicClock::calibrate(2, caps_masked_hpet, Some(sample)).unwrap();
+    assert_eq!(fast.sample(0, 4).unwrap().ns, 1);
+    let backward = fast.sample(0, 3);
+    assert!(matches!(
+        drift,
+        Err(TimeError::CalibrationDriftExceeded {
+            ppm_error: 5_001,
+            ..
+        })
+    ));
+    assert!(
+        matches!(huge, Err(TimeError::CalibrationDriftExceeded { ppm_error, .. }) if ppm_error > u128::from(u64::MAX))
+    );
+    assert!(matches!(
+        late,
+        Err(TimeError::DeadlineToleranceExceeded {
+            ppm_error: 5_001,
+            ..
+        })
+    ));
+    assert_eq!(
+        backward,
+        Err(TimeError::ClockRegressed {
+            previous_ticks: 4,
+            observed_ticks: 3
+        })
+    );
+    assert_eq!(fast.sample(0, 3), backward);
+    assert_eq!(fast.sample(0, 5).unwrap().ns, 2);
     assert_eq!(clock.source(), ClockSource::X86CalibratedLapicHpet);
     assert_eq!(clock.provenance(), Provenance::Simulated);
     // Tolerance check: calibrated LAPIC frequency matches 100 MHz within 100 ppm (< 5000 ppm G1 limit)!
@@ -985,8 +1025,8 @@ fn fos_1kc_masked_tsc_deadline_lapic_calibration_and_monotonic_clock() {
 
     // Compare one-shot deadline ticks to reference clock: ceiling rounding guarantees NEVER early!
     let delta_ns = 4_000_000u64; // 4 ms slice
-    let programmed_ticks = clock.ns_to_timer_ticks_ceil(delta_ns);
-    let actual_ns = clock.timer_ticks_to_ns(programmed_ticks);
+    let programmed_ticks = clock.ns_to_timer_ticks_ceil(delta_ns).unwrap();
+    let actual_ns = clock.timer_ticks_to_ns(programmed_ticks).unwrap();
     assert!(actual_ns >= delta_ns);
     assert!(actual_ns - delta_ns <= 100);
 
@@ -1003,15 +1043,30 @@ fn fos_1kc_masked_tsc_deadline_lapic_calibration_and_monotonic_clock() {
         cmp.ppm_error
     );
     // Early firing on reference clock fails closed!
-    assert!(matches!(
-        clock.compare_oneshot_to_reference(delta_ns, 57_272, hpet_hz, 5_000),
-        Err(TimeError::EarlyDeadlineObservation { .. })
-    ));
+    let Err(TimeError::EarlyDeadlineObservation {
+        observed_ref_ns: early_ns,
+        ..
+    }) = clock.compare_oneshot_to_reference(delta_ns, 57_272, hpet_hz, 5_000)
+    else {
+        panic!("expected early reference observation");
+    };
     // Excessive deadline drift fails closed!
-    assert!(matches!(
-        clock.compare_oneshot_to_reference(delta_ns, 58_000, hpet_hz, 5_000),
-        Err(TimeError::DeadlineToleranceExceeded { .. })
-    ));
+    let Err(TimeError::DeadlineToleranceExceeded {
+        ppm_error: late_ppm,
+        ..
+    }) = clock.compare_oneshot_to_reference(delta_ns, 58_000, hpet_hz, 5_000)
+    else {
+        panic!("expected excessive reference drift");
+    };
+    // The FRM.06 runner compares these observations to independent integer arithmetic.
+    println!(
+        "FRM06 calibration {} {ppm} {} {} {} {} {early_ns} {late_ppm}",
+        clock.timer_hz(),
+        cmp.programmed_timer_ticks,
+        cmp.expected_timer_ns,
+        cmp.observed_ref_ns,
+        cmp.ppm_error
+    );
 
     // Cross-CPU monotonicity (including forward ticks on a slightly skewed CPU) and backward-regression refusal.
     let t0 = clock.sample(0, 2_400_000).unwrap(); // 1 ms
@@ -1101,6 +1156,33 @@ fn fos_1kc_masked_tsc_deadline_lapic_calibration_and_monotonic_clock() {
     };
     let arm_clock = MonotonicClock::calibrate(1, caps_arm, None).unwrap();
     assert_eq!(arm_clock.source(), ClockSource::Arm64GenericTimer);
+    assert_eq!(arm_clock.ns_to_timer_ticks_ceil(4_000_001), Ok(250_001));
+    let arm_at = |hz| {
+        MonotonicClock::calibrate(
+            1,
+            CpuTimerCaps {
+                arm_cntfrq_hz: Some(hz),
+                ..caps_arm
+            },
+            None,
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        arm_at(62_500_001).ns_to_timer_ticks_ceil(4_000_000),
+        Ok(250_001)
+    );
+    assert_eq!(
+        arm_at(2_000_000_000).ns_to_timer_ticks_ceil(u64::MAX),
+        Err(TimeError::TimeOutOfRange)
+    );
+    let mut slow = arm_at(1);
+    assert_eq!(slow.sample(0, u64::MAX), Err(TimeError::TimeOutOfRange));
+    assert_eq!(slow.sample(0, 1).unwrap().ns, 1_000_000_000);
+    assert_eq!(
+        slow.compare_oneshot_to_reference(1, u64::MAX, 1, 5_000),
+        Err(TimeError::TimeOutOfRange)
+    );
 
     // Missing all trusted references fails closed!
     let caps_none = CpuTimerCaps {
@@ -1169,9 +1251,11 @@ fn fos_dan_masked_already_due_exact_one_wake_wheel_and_irq_cx() {
     assert_eq!(timer.arm(2_000_000, 5_000_000), None);
     assert!(timer.has_pending_masked_wake());
     assert_eq!(timer.deliveries(), 0);
+    let masked = timer.deliveries();
     // Advancing clock further while still masked delivers ZERO wakes!
     assert_eq!(timer.advance_clock(6_000_000), None);
     assert_eq!(timer.deliveries(), 0);
+    let advanced = timer.deliveries();
 
     // Unmask -> delivers EXACTLY ONE wake, and clears pending latch!
     let wake = timer
@@ -1181,12 +1265,31 @@ fn fos_dan_masked_already_due_exact_one_wake_wheel_and_irq_cx() {
     assert_eq!(wake.fired_at_ns, 6_000_000);
     assert_eq!(timer.deliveries(), 1);
     assert!(!timer.has_pending_masked_wake());
+    let unmasked = timer.deliveries();
     // Repeated unmask or clock advance produces ZERO extra wakes, and CPU returns to tickless idle!
     assert_eq!(timer.set_masked(false, 7_000_000), None);
     assert_eq!(timer.advance_clock(8_000_000), None);
     assert_eq!(timer.deliveries(), 1);
     assert_eq!(timer.next_hardware_deadline(), None);
     TimeOracle::verify_timer(&timer).unwrap();
+    println!(
+        "FRM06 wake {masked} {advanced} {unmasked} {} {} {}",
+        timer.deliveries(),
+        wake.deadline_ns,
+        wake.fired_at_ns
+    );
+
+    // A stale clock sample at unmask cannot deliver the latched wake early.
+    let mut stale = DeadlineTimer::new(ClockSource::Simulated, Provenance::Simulated);
+    assert_eq!(stale.set_masked(true, 10), None);
+    assert_eq!(stale.arm(15, 10), None);
+    assert_eq!(stale.advance_clock(15), None);
+    assert_eq!(stale.set_masked(false, 14), None);
+    assert_eq!(stale.next_hardware_deadline(), Some(15));
+    assert_eq!(stale.advance_clock(15).unwrap().deadline_ns, 15);
+    assert_eq!(stale.advance_clock(16), None);
+    assert_eq!(stale.deliveries(), 1);
+    TimeOracle::verify_timer(&stale).unwrap();
 
     // Hierarchical TimerWheel: O(1) generation cancellation + slack coalescing + ordered expiry.
     let mut wheel = TimerWheel::new();

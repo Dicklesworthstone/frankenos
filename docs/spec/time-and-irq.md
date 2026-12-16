@@ -15,6 +15,8 @@ This specification fixes the `FRM.06` safe Frame contract for `Clock`, `Deadline
    * *Precondition:* Calibration selects `X86TscDeadline` when `CPUID.01H:ECX[24]=1` and invariant TSC is present (validating any fallback calibration sample's `ref_hz` against HPET or ACPI PM when `cpuid_tsc_hz` is absent), selects `X86Paravirtual` when a hypervisor hides invariant TSC (`invariant_tsc=false`) and exposes a paravirtual clock (§6.5), falls back deterministically to `X86CalibratedLapicHpet` or `X86CalibratedLapicAcpiPm` when `CPUID.01H:ECX[24]=0` (`fos-1kc`), or `Arm64GenericTimer` (`CNTFRQ_EL0`) on aarch64. Rejects zero-frequency, uncalibrated, early, or out-of-tolerance reference clocks fail-closed via `compare_oneshot_to_reference`.
    * *Linearization point:* Each `sample(cpu, raw_ticks)` converts ticks via 128-bit arithmetic, enforces per-CPU and cross-CPU monotonic order, and emits a `Timestamp { ns, source, provenance }`.
    * *Terminal state:* Clock remains monotonic across the lifetime of the boot; backward raw jumps fail closed with `TimeError::ClockRegressed`.
+   * Compare raw ticks before conversion, including changes smaller than a nanosecond. Refuse an unrepresentable timestamp or countdown. A refused sample leaves both watermarks unchanged.
+   * A ppm limit is inclusive. Compare the exact elapsed reference ticks to the requested interval before truncating to nanoseconds. Round a nonzero fractional ppm up for reporting and admission. Round a hardware countdown up to whole ticks.
    * *Recovery path:* Uncalibrated or failed reference sources prevent timer bring-up before scheduling starts (`FOS_BOOT:timer ... fail`).
 
 2. **One-shot deadline timer (`DeadlineTimer`).**
@@ -26,6 +28,8 @@ This specification fixes the `FRM.06` safe Frame contract for `Clock`, `Deadline
      * If `deadline_ns <= now_ns` and `!irq_masked`: fires immediately and disarms.
    * *Terminal state:* Idle CPU with `armed_deadline_ns == None && !pending_due_irq` programs no periodic tick.
    * *Recovery path:* Re-arming overwrites any prior pending deadline cleanly without leaking duplicate deliveries.
+   * If unmask observes a time before the latched deadline, keep that deadline armed. It may wake once the clock reaches the deadline.
+   * On the Arm boot CPU, validate the counter frequency before enabling the physical timer. Program the masked probe for at least 5 ms (minimum 1,000 ticks) and worker turns for at least 4 ms. Use the same frequency for both, reject a changed frequency before starting a turn, and keep each relative count within the positive signed 32-bit range. These checks cover programming and interrupt delivery only. They do not measure jitter or establish agreement between CPUs.
 
 3. **Generation-checked timer wheel (`TimerWheel`, `TimerToken`).**
    * *Owner:* Per-CPU timer queue (`#![no_std]`, zero heap allocations).
