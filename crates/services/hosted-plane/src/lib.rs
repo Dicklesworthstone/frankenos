@@ -20,6 +20,7 @@ pub mod json;
 pub mod migration;
 pub mod secrets;
 pub mod witness;
+pub mod workflow;
 
 use crate::atlas::HostedAtlas;
 use crate::bus::{FosUnixClient, HostedServer, McpUnixClient, host_os_name};

@@ -1,0 +1,2118 @@
+//! Real operational hosted agent workspace workflow (`plan §31.6`, `DEC-27`, Priority 7).
+//!
+//! Connects existing `hosted-plane` primitives (`ProfileJail`, `HostedWitness`,
+//! `HostedAtlas`, `BudgetLedger`, `probe_host_confinement`, and content-addressed
+//! `depotd::Depot`) to real workspace files on disk without claiming host-kernel
+//! enforcement (`embedding="Hosted"`, `kernel_fencing=false`).
+//!
+//! Single source of truth:
+//! - Every initialization, agent registration, budget carve, lease acquisition/release,
+//!   guarded file edit, and session undo appends BLAKE3-hash-chained records to
+//!   `<profile>/witness.log` (`HostedWitness`), stores pre-/post-edit snapshots in
+//!   `<profile>/depot/` (`depotd::Depot`), and rebuilds `<profile>/atlas.view`
+//!   (`HostedAtlas`) strictly from the verified Witness prefix (`FOS-INV-15`,
+//!   `FOS-INV-16`, `FOS-INV-22`, `FOS-INV-07`).
+
+#![forbid(unsafe_code)]
+
+use crate::agent_plane::{BudgetError, BudgetLedger};
+use crate::atlas::HostedAtlas;
+use crate::bus::host_os_name;
+use crate::confinement::{ProbeOverrides, probe_host_confinement};
+use crate::json::JsonValue;
+use crate::witness::{HostedWitness, PlaneError, ProfileJail, WitnessKind, WitnessRecord};
+use depotd::{Depot, ObjectKind, blake3_hex};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+
+const WITNESS_FILE: &str = "witness.log";
+const ATLAS_FILE: &str = "atlas.view";
+const SNAPSHOT_DOMAIN: &str = "workspace_snapshots";
+const MAX_EDIT_BYTES: usize = 8 * 1024 * 1024;
+
+const FORBIDDEN_WORKSPACE_PREFIXES: &[&str] = &[
+    "/etc",
+    "/private/etc",
+    "/boot",
+    "/dev",
+    "/proc",
+    "/sys",
+    "/var/run",
+    "/private/var/run",
+    "/run",
+    "/System",
+];
+
+const FORBIDDEN_SECRET_MARKERS: &[&str] = &[
+    "HST02_SECRET_PROMPT_DO_NOT_LEAK_",
+    "FOS_SECRET_CANARY_",
+    "-----BEGIN PRIVATE KEY-----",
+    "-----BEGIN RSA PRIVATE KEY-----",
+    "-----BEGIN OPENSSH PRIVATE KEY-----",
+    "AWS_SECRET_ACCESS_KEY=",
+];
+
+/// Typed operational refusal returned by the hosted workspace engine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkflowError {
+    pub code: &'static str,
+    pub message: String,
+    pub details: JsonValue,
+}
+
+impl WorkflowError {
+    pub fn new(code: &'static str, message: impl Into<String>, details: JsonValue) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            details,
+        }
+    }
+
+    pub fn from_plane(err: PlaneError) -> Self {
+        let code = match err {
+            PlaneError::LivePathForbidden(_) => "LIVE_PATH_FORBIDDEN",
+            PlaneError::ChainTampered(_) => "WITNESS_CHAIN_TAMPERED",
+            PlaneError::Depot(_) => "DEPOT_INTEGRITY_ERROR",
+            PlaneError::UnsupportedPostureClaim(_) => "UNSUPPORTED_POSTURE_CLAIM",
+            PlaneError::InvalidInput(_) => "INVALID_INPUT",
+            PlaneError::MismatchedRequestId { .. } => "MISMATCHED_REQUEST_ID",
+            PlaneError::LeaseConflict { .. } => "LEASE_CONFLICT",
+            PlaneError::TransportInterrupted(_) => "TRANSPORT_INTERRUPTED",
+            PlaneError::Io(_) => "IO_ERROR",
+        };
+        Self::new(code, err.to_string(), JsonValue::Null)
+    }
+
+    pub fn to_envelope(&self) -> JsonValue {
+        JsonValue::obj(vec![
+            ("ok", JsonValue::Bool(false)),
+            (
+                "error",
+                JsonValue::obj(vec![
+                    ("code", JsonValue::str_val(self.code)),
+                    ("message", JsonValue::str_val(&self.message)),
+                    ("details", self.details.clone()),
+                ]),
+            ),
+            ("meta", hosted_meta("COOPERATIVE_GATE")),
+        ])
+    }
+}
+
+impl fmt::Display for WorkflowError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for WorkflowError {}
+
+fn hosted_meta(posture: &str) -> JsonValue {
+    JsonValue::obj(vec![
+        ("embedding", JsonValue::str_val("Hosted")),
+        ("os", JsonValue::str_val(host_os_name())),
+        ("posture", JsonValue::str_val(posture)),
+        ("kernel_fencing", JsonValue::Bool(false)),
+    ])
+}
+
+fn ok_envelope(posture: &str, data: JsonValue) -> JsonValue {
+    JsonValue::obj(vec![
+        ("ok", JsonValue::Bool(true)),
+        ("data", data),
+        ("meta", hosted_meta(posture)),
+    ])
+}
+
+fn is_forbidden_workspace_root(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    if s == "/" {
+        return true;
+    }
+    FORBIDDEN_WORKSPACE_PREFIXES
+        .iter()
+        .any(|prefix| s == *prefix || s.starts_with(&format!("{prefix}/")))
+}
+
+/// Strictly confines real file reads, writes, and rollbacks to the declared workspace directory.
+#[derive(Clone, Debug)]
+pub struct WorkspaceJail {
+    root: PathBuf,
+}
+
+impl WorkspaceJail {
+    pub fn open(root: &Path) -> Result<Self, WorkflowError> {
+        if root.as_os_str().is_empty() || root.to_string_lossy().contains('\0') {
+            return Err(WorkflowError::new(
+                "WORKSPACE_ESCAPE_REFUSED",
+                "empty or nul workspace root",
+                JsonValue::Null,
+            ));
+        }
+        for comp in root.components() {
+            if matches!(comp, Component::ParentDir) {
+                return Err(WorkflowError::new(
+                    "WORKSPACE_ESCAPE_REFUSED",
+                    format!("parent traversal in workspace root: {}", root.display()),
+                    JsonValue::Null,
+                ));
+            }
+        }
+        if is_forbidden_workspace_root(root) {
+            return Err(WorkflowError::new(
+                "WORKSPACE_ESCAPE_REFUSED",
+                format!("system directory refused as workspace: {}", root.display()),
+                JsonValue::Null,
+            ));
+        }
+        if !root.exists() {
+            return Err(WorkflowError::new(
+                "WORKSPACE_NOT_FOUND",
+                format!("workspace directory does not exist: {}", root.display()),
+                JsonValue::Null,
+            ));
+        }
+        let canonical = fs::canonicalize(root).map_err(|e| {
+            WorkflowError::new(
+                "IO_ERROR",
+                format!("canonicalize workspace failed: {e}"),
+                JsonValue::Null,
+            )
+        })?;
+        if !canonical.is_dir() {
+            return Err(WorkflowError::new(
+                "INVALID_INPUT",
+                format!("workspace root is not a directory: {}", canonical.display()),
+                JsonValue::Null,
+            ));
+        }
+        if is_forbidden_workspace_root(&canonical) {
+            return Err(WorkflowError::new(
+                "WORKSPACE_ESCAPE_REFUSED",
+                format!(
+                    "canonicalized system directory refused as workspace: {}",
+                    canonical.display()
+                ),
+                JsonValue::Null,
+            ));
+        }
+        Ok(Self { root: canonical })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Normalize and confine a workspace-relative path, rejecting absolute paths,
+    /// `..` traversal, NUL/backslash bytes, and any symlink escape (including dangling symlinks).
+    pub fn resolve_rel(&self, rel: &str) -> Result<(String, PathBuf), WorkflowError> {
+        if rel.is_empty() || rel.contains('\0') || rel.contains('\\') {
+            return Err(WorkflowError::new(
+                "WORKSPACE_ESCAPE_REFUSED",
+                format!("invalid workspace path `{rel}`"),
+                JsonValue::obj(vec![("path", JsonValue::str_val(rel))]),
+            ));
+        }
+        let p = Path::new(rel);
+        if p.is_absolute() {
+            return Err(WorkflowError::new(
+                "WORKSPACE_ESCAPE_REFUSED",
+                format!("absolute path refused inside workspace: `{rel}`"),
+                JsonValue::obj(vec![("path", JsonValue::str_val(rel))]),
+            ));
+        }
+        let mut norm_parts: Vec<String> = Vec::new();
+        let mut cur = self.root.clone();
+        for comp in p.components() {
+            match comp {
+                Component::Normal(seg) => {
+                    let seg_str = seg.to_str().ok_or_else(|| {
+                        WorkflowError::new(
+                            "WORKSPACE_ESCAPE_REFUSED",
+                            "non-utf8 path segment refused",
+                            JsonValue::Null,
+                        )
+                    })?;
+                    if seg_str.starts_with(".fos-tmp-") {
+                        return Err(WorkflowError::new(
+                            "WORKSPACE_ESCAPE_REFUSED",
+                            "reserved temporary staging prefix refused",
+                            JsonValue::obj(vec![("path", JsonValue::str_val(rel))]),
+                        ));
+                    }
+                    cur.push(seg_str);
+                    if let Ok(meta) = fs::symlink_metadata(&cur)
+                        && meta.file_type().is_symlink()
+                    {
+                        let target = fs::canonicalize(&cur).map_err(|_| {
+                            WorkflowError::new(
+                                "WORKSPACE_ESCAPE_REFUSED",
+                                format!("dangling symlink refused: {}", cur.display()),
+                                JsonValue::obj(vec![("path", JsonValue::str_val(rel))]),
+                            )
+                        })?;
+                        if !target.starts_with(&self.root) {
+                            return Err(WorkflowError::new(
+                                "WORKSPACE_ESCAPE_REFUSED",
+                                format!(
+                                    "symlink escape refused: {} -> {}",
+                                    cur.display(),
+                                    target.display()
+                                ),
+                                JsonValue::obj(vec![("path", JsonValue::str_val(rel))]),
+                            ));
+                        }
+                        return Err(WorkflowError::new(
+                            "WORKSPACE_ESCAPE_REFUSED",
+                            format!("symlink target mutation refused: {}", cur.display()),
+                            JsonValue::obj(vec![("path", JsonValue::str_val(rel))]),
+                        ));
+                    }
+                    norm_parts.push(seg_str.to_string());
+                }
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(WorkflowError::new(
+                        "WORKSPACE_ESCAPE_REFUSED",
+                        format!("workspace escape component refused: `{rel}`"),
+                        JsonValue::obj(vec![("path", JsonValue::str_val(rel))]),
+                    ));
+                }
+            }
+        }
+        if norm_parts.is_empty() || !cur.starts_with(&self.root) {
+            return Err(WorkflowError::new(
+                "WORKSPACE_ESCAPE_REFUSED",
+                format!("workspace path resolved outside root: `{rel}`"),
+                JsonValue::obj(vec![("path", JsonValue::str_val(rel))]),
+            ));
+        }
+        Ok((norm_parts.join("/"), cur))
+    }
+
+    /// Deterministically digest every regular file under `workspace_root`.
+    pub fn tree_digest(&self) -> Result<(String, usize), WorkflowError> {
+        let mut entries: BTreeMap<String, String> = BTreeMap::new();
+        self.collect_tree(&self.root, String::new(), &mut entries)?;
+        let arr: Vec<JsonValue> = entries
+            .iter()
+            .map(|(path, digest)| {
+                JsonValue::obj(vec![
+                    ("path", JsonValue::str_val(path)),
+                    ("digest", JsonValue::str_val(digest)),
+                ])
+            })
+            .collect();
+        let canonical = JsonValue::Array(arr).to_canonical_string();
+        Ok((blake3_hex(canonical.as_bytes()), entries.len()))
+    }
+
+    fn collect_tree(
+        &self,
+        dir: &Path,
+        prefix: String,
+        out: &mut BTreeMap<String, String>,
+    ) -> Result<(), WorkflowError> {
+        let mut items: Vec<(String, PathBuf)> = Vec::new();
+        let rd = fs::read_dir(dir).map_err(|e| {
+            WorkflowError::new(
+                "IO_ERROR",
+                format!("read_dir {} failed: {e}", dir.display()),
+                JsonValue::Null,
+            )
+        })?;
+        for entry in rd {
+            let entry = entry.map_err(|e| {
+                WorkflowError::new("IO_ERROR", format!("dir entry error: {e}"), JsonValue::Null)
+            })?;
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with(".fos-tmp-") {
+                continue;
+            }
+            items.push((name, entry.path()));
+        }
+        items.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, path) in items {
+            let rel = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let meta = fs::symlink_metadata(&path).map_err(|e| {
+                WorkflowError::new("IO_ERROR", format!("stat {} failed: {e}", path.display()), JsonValue::Null)
+            })?;
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                self.collect_tree(&path, rel, out)?;
+            } else if meta.is_file() {
+                let bytes = fs::read(&path).map_err(|e| {
+                    WorkflowError::new(
+                        "IO_ERROR",
+                        format!("read {} failed: {e}", path.display()),
+                        JsonValue::Null,
+                    )
+                })?;
+                out.insert(rel, blake3_hex(&bytes));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveLease {
+    pub path: String,
+    pub lease_id: String,
+    pub holder: String,
+    pub fence_token: u64,
+    pub reason: String,
+    pub acquired_seq: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommittedEdit {
+    pub op_id: String,
+    pub commit_seq: u64,
+    pub agent: String,
+    pub path: String,
+    pub idempotency_key: Option<String>,
+    pub cost: u64,
+    pub pre_existed: bool,
+    pub pre_digest: Option<String>,
+    pub post_digest: String,
+    pub bytes_written: usize,
+    pub lease_id: String,
+    pub fence_token: u64,
+    pub undone_by_seq: Option<u64>,
+}
+
+/// Complete operational workspace state derived strictly by replaying verified `HostedWitness` records.
+#[derive(Clone, Debug)]
+pub struct WorkspaceProjection {
+    pub initialized: bool,
+    pub workspace_root: Option<String>,
+    pub initial_tree_digest: Option<String>,
+    pub root_budget: Option<BudgetLedger>,
+    pub child_budgets: BTreeMap<String, BudgetLedger>,
+    pub registered_agents: BTreeSet<String>,
+    pub active_leases: BTreeMap<String, ActiveLease>,
+    pub next_lease_seq: u64,
+    pub next_fence_token: u64,
+    pub lease_conflicts: u64,
+    pub edits: Vec<CommittedEdit>,
+    pub edits_by_idem: BTreeMap<(String, String, String), usize>,
+    pub edits_by_op: BTreeMap<String, usize>,
+    pub refused_exfil_count: u64,
+}
+
+impl WorkspaceProjection {
+    pub fn replay(records: &[WitnessRecord]) -> Result<Self, WorkflowError> {
+        let mut proj = Self {
+            initialized: false,
+            workspace_root: None,
+            initial_tree_digest: None,
+            root_budget: None,
+            child_budgets: BTreeMap::new(),
+            registered_agents: BTreeSet::new(),
+            active_leases: BTreeMap::new(),
+            next_lease_seq: 1,
+            next_fence_token: 1,
+            lease_conflicts: 0,
+            edits: Vec::new(),
+            edits_by_idem: BTreeMap::new(),
+            edits_by_op: BTreeMap::new(),
+            refused_exfil_count: 0,
+        };
+
+        for rec in records {
+            match rec.kind {
+                WitnessKind::SessionRegister => {
+                    proj.registered_agents.insert(rec.principal.clone());
+                }
+                WitnessKind::LeaseAcquire => {
+                    let path = req_field_str(&rec.payload, "path")?;
+                    let lease_id = req_field_str(&rec.payload, "lease_id")?;
+                    let fence_token = req_field_u64(&rec.payload, "fence_token")?;
+                    let reason = rec
+                        .payload
+                        .get("reason")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    proj.next_lease_seq = proj.next_lease_seq.saturating_add(1);
+                    proj.next_fence_token = proj.next_fence_token.max(fence_token.saturating_add(1));
+                    proj.active_leases.insert(
+                        path.clone(),
+                        ActiveLease {
+                            path,
+                            lease_id,
+                            holder: rec.principal.clone(),
+                            fence_token,
+                            reason,
+                            acquired_seq: rec.seq,
+                        },
+                    );
+                }
+                WitnessKind::LeaseConflict => {
+                    proj.lease_conflicts = proj.lease_conflicts.saturating_add(1);
+                }
+                WitnessKind::SessionEvent => {
+                    let event = rec
+                        .payload
+                        .get("event")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("");
+                    match event {
+                        "lease.release" => {
+                            let path = req_field_str(&rec.payload, "path")?;
+                            proj.active_leases.remove(&path);
+                        }
+                        "edit.refused"
+                            if rec.payload.get("reason").and_then(JsonValue::as_str)
+                                == Some("EXFIL_REFUSED") =>
+                        {
+                            proj.refused_exfil_count =
+                                proj.refused_exfil_count.saturating_add(1);
+                        }
+                        _ => {}
+                    }
+                }
+                WitnessKind::OpCommit => {
+                    let Some(receipt) = rec.payload.get("receipt") else {
+                        continue;
+                    };
+                    let action = receipt
+                        .get("action")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("");
+                    match action {
+                        "workspace.init" => {
+                            let ws = req_field_str(receipt, "workspace_root")?;
+                            let total = req_field_u64(receipt, "total_budget")?;
+                            let cleanup = req_field_u64(receipt, "cleanup_reserve")?;
+                            let final_turn = req_field_u64(receipt, "final_turn_reserve")?;
+                            let initial_tree = req_field_str(receipt, "initial_tree_digest")?;
+                            let ledger = BudgetLedger::new(total, cleanup, final_turn)
+                                .map_err(budget_err)?;
+                            proj.initialized = true;
+                            proj.workspace_root = Some(ws);
+                            proj.initial_tree_digest = Some(initial_tree);
+                            proj.root_budget = Some(ledger);
+                        }
+                        "budget.carve" => {
+                            let child = req_field_str(receipt, "child")?;
+                            let amount = req_field_u64(receipt, "amount")?;
+                            let child_cleanup = receipt
+                                .get("cleanup_reserve")
+                                .and_then(JsonValue::as_u64)
+                                .unwrap_or(0);
+                            let child_final = receipt
+                                .get("final_turn_reserve")
+                                .and_then(JsonValue::as_u64)
+                                .unwrap_or(0);
+                            let root = proj.root_budget.as_mut().ok_or_else(|| {
+                                WorkflowError::new(
+                                    "WITNESS_CHAIN_TAMPERED",
+                                    "budget.carve before workspace.init",
+                                    JsonValue::Null,
+                                )
+                            })?;
+                            root.carve_child(&child, amount).map_err(budget_err)?;
+                            let child_ledger = BudgetLedger::new(amount, child_cleanup, child_final)
+                                .map_err(budget_err)?;
+                            proj.child_budgets.insert(child, child_ledger);
+                        }
+                        "workspace.edit" => {
+                            let path = req_field_str(receipt, "path")?;
+                            let cost = req_field_u64(receipt, "cost")?;
+                            let pre_existed = receipt
+                                .get("pre_existed")
+                                .and_then(JsonValue::as_bool)
+                                .unwrap_or(false);
+                            let pre_digest = receipt
+                                .get("pre_digest")
+                                .and_then(JsonValue::as_str)
+                                .map(String::from);
+                            let post_digest = req_field_str(receipt, "post_digest")?;
+                            let bytes_written = req_field_u64(receipt, "bytes_written")? as usize;
+                            let lease_id = req_field_str(receipt, "lease_id")?;
+                            let fence_token = req_field_u64(receipt, "fence_token")?;
+                            let idempotency_key = receipt
+                                .get("idempotency_key")
+                                .and_then(JsonValue::as_str)
+                                .map(String::from);
+
+                            // Replay conserved budget spend on child ledger if carved, else root ledger.
+                            if let Some(child_ledger) = proj.child_budgets.get_mut(&rec.principal) {
+                                child_ledger.spend_direct(cost).map_err(budget_err)?;
+                            } else if let Some(root) = proj.root_budget.as_mut() {
+                                root.spend_direct(cost).map_err(budget_err)?;
+                            }
+
+                            let idx = proj.edits.len();
+                            if let Some(ref idem) = idempotency_key {
+                                proj.edits_by_idem.insert(
+                                    (rec.principal.clone(), path.clone(), idem.clone()),
+                                    idx,
+                                );
+                            }
+                            proj.edits_by_op.insert(rec.op_id.clone(), idx);
+                            proj.edits.push(CommittedEdit {
+                                op_id: rec.op_id.clone(),
+                                commit_seq: rec.seq,
+                                agent: rec.principal.clone(),
+                                path,
+                                idempotency_key,
+                                cost,
+                                pre_existed,
+                                pre_digest,
+                                post_digest,
+                                bytes_written,
+                                lease_id,
+                                fence_token,
+                                undone_by_seq: None,
+                            });
+                        }
+                        "workspace.undo" => {
+                            let undone_op = req_field_str(receipt, "undone_edit_op_id")?;
+                            if let Some(&idx) = proj.edits_by_op.get(&undone_op) {
+                                proj.edits[idx].undone_by_seq = Some(rec.seq);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(proj)
+    }
+
+    fn require_initialized(&self, workspace: &WorkspaceJail) -> Result<(), WorkflowError> {
+        if !self.initialized {
+            return Err(WorkflowError::new(
+                "WORKSPACE_NOT_INITIALIZED",
+                "profile has not been initialized with workspace-init",
+                JsonValue::Null,
+            ));
+        }
+        let expected = self.workspace_root.as_deref().unwrap_or("");
+        let observed = workspace.root().to_string_lossy();
+        if expected != observed {
+            return Err(WorkflowError::new(
+                "WORKSPACE_MISMATCH",
+                format!("profile is bound to `{expected}`, not `{observed}`"),
+                JsonValue::obj(vec![
+                    ("expected_workspace", JsonValue::str_val(expected)),
+                    ("observed_workspace", JsonValue::str_val(observed.as_ref())),
+                ]),
+            ));
+        }
+        Ok(())
+    }
+
+    fn verify_all_budgets_conserved(&self) -> Result<(), WorkflowError> {
+        if let Some(ref root) = self.root_budget {
+            root.verify_conservation().map_err(budget_err)?;
+        }
+        for child in self.child_budgets.values() {
+            child.verify_conservation().map_err(budget_err)?;
+        }
+        Ok(())
+    }
+}
+
+fn budget_err(err: BudgetError) -> WorkflowError {
+    match err {
+        BudgetError::InsufficientAvailableBudget {
+            requested,
+            available,
+        } => WorkflowError::new(
+            "BUDGET_EXCEEDED",
+            format!("requested {requested} exceeds spendable/carvable available {available} (cleanup/final-turn reserves protected)"),
+            JsonValue::obj(vec![
+                ("requested", JsonValue::Int(requested as i64)),
+                ("available", JsonValue::Int(available as i64)),
+            ]),
+        ),
+        BudgetError::InvalidReserveConfiguration => WorkflowError::new(
+            "INVALID_BUDGET_RESERVES",
+            "cleanup_reserve + final_turn_reserve exceeds total_budget",
+            JsonValue::Null,
+        ),
+        BudgetError::DuplicateChildId(child) => WorkflowError::new(
+            "DUPLICATE_CHILD_BUDGET",
+            format!("child budget already carved for `{child}`"),
+            JsonValue::obj(vec![("child", JsonValue::str_val(child))]),
+        ),
+        other => WorkflowError::new("BUDGET_ERROR", other.to_string(), JsonValue::Null),
+    }
+}
+
+fn req_field_str(v: &JsonValue, key: &str) -> Result<String, WorkflowError> {
+    v.get(key)
+        .and_then(JsonValue::as_str)
+        .map(String::from)
+        .ok_or_else(|| {
+            WorkflowError::new(
+                "WITNESS_CHAIN_TAMPERED",
+                format!("missing string field `{key}` in witness record"),
+                JsonValue::Null,
+            )
+        })
+}
+
+fn req_field_u64(v: &JsonValue, key: &str) -> Result<u64, WorkflowError> {
+    v.get(key).and_then(JsonValue::as_u64).ok_or_else(|| {
+        WorkflowError::new(
+            "WITNESS_CHAIN_TAMPERED",
+            format!("missing u64 field `{key}` in witness record"),
+            JsonValue::Null,
+        )
+    })
+}
+
+fn validate_agent_name(agent: &str) -> Result<(), WorkflowError> {
+    if agent.is_empty()
+        || agent.len() > 64
+        || !agent
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(WorkflowError::new(
+            "INVALID_INPUT",
+            format!("invalid agent principal `{agent}`"),
+            JsonValue::Null,
+        ));
+    }
+    Ok(())
+}
+
+fn detect_forbidden_secret(bytes: &[u8]) -> Option<&'static str> {
+    let text = String::from_utf8_lossy(bytes);
+    FORBIDDEN_SECRET_MARKERS
+        .iter()
+        .copied()
+        .find(|marker| text.contains(marker))
+}
+
+fn ensure_disjoint_roots(jail: &ProfileJail, ws: &WorkspaceJail) -> Result<(), WorkflowError> {
+    if jail.root().starts_with(ws.root()) || ws.root().starts_with(jail.root()) {
+        return Err(WorkflowError::new(
+            "PROFILE_WORKSPACE_OVERLAP",
+            "profile_root and workspace_root must be disjoint directories so workspace edits cannot touch Witness/Depot/Atlas",
+            JsonValue::obj(vec![
+                (
+                    "profile_root",
+                    JsonValue::str_val(jail.root().to_string_lossy().as_ref()),
+                ),
+                (
+                    "workspace_root",
+                    JsonValue::str_val(ws.root().to_string_lossy().as_ref()),
+                ),
+            ]),
+        ));
+    }
+    Ok(())
+}
+
+fn open_profile_stores(
+    profile_root: &Path,
+) -> Result<(ProfileJail, HostedWitness, Depot), WorkflowError> {
+    let jail = ProfileJail::open(profile_root).map_err(WorkflowError::from_plane)?;
+    let witness = HostedWitness::open(&jail, WITNESS_FILE).map_err(WorkflowError::from_plane)?;
+    let depot_dir = jail
+        .resolve_rel("depot")
+        .map_err(WorkflowError::from_plane)?;
+    let depot = Depot::open_hosted(&depot_dir)
+        .map_err(|e| WorkflowError::from_plane(PlaneError::Depot(e.to_string())))?;
+    Ok((jail, witness, depot))
+}
+
+fn rebuild_and_persist_atlas(jail: &ProfileJail) -> Result<HostedAtlas, WorkflowError> {
+    HostedAtlas::rebuild_from_witness(jail, WITNESS_FILE, ATLAS_FILE)
+        .map_err(WorkflowError::from_plane)
+}
+
+fn seal_snapshot_in_depot(
+    depot: &mut Depot,
+    witness: &mut HostedWitness,
+    agent: &str,
+    op_id: &str,
+    root_name: &str,
+    bytes: &[u8],
+) -> Result<(String, u64), WorkflowError> {
+    let tx_id = format!("tx-{root_name}");
+    let put = depot
+        .put(SNAPSHOT_DOMAIN, ObjectKind::Blob, bytes, &[], &tx_id, agent)
+        .map_err(|e| WorkflowError::from_plane(PlaneError::Depot(e.to_string())))?;
+    let root = depot
+        .publish_root(root_name, &put.pub_id, &put.digest, put.generation, false)
+        .map_err(|e| WorkflowError::from_plane(PlaneError::Depot(e.to_string())))?;
+    witness
+        .append(
+            op_id,
+            agent,
+            WitnessKind::DepotPublish,
+            JsonValue::obj(vec![
+                ("domain", JsonValue::str_val(&root.domain)),
+                ("root_name", JsonValue::str_val(&root.root_name)),
+                ("digest", JsonValue::str_val(&root.digest)),
+                ("generation", JsonValue::Int(root.generation as i64)),
+            ]),
+        )
+        .map_err(WorkflowError::from_plane)?;
+    Ok((root.digest, root.generation))
+}
+
+fn atomic_write_file(path: &Path, bytes: &[u8], seq: u64) -> Result<(), WorkflowError> {
+    let parent = path.parent().ok_or_else(|| {
+        WorkflowError::new("IO_ERROR", "target file has no parent directory", JsonValue::Null)
+    })?;
+    fs::create_dir_all(parent).map_err(|e| {
+        WorkflowError::new(
+            "IO_ERROR",
+            format!("create_dir_all {} failed: {e}", parent.display()),
+            JsonValue::Null,
+        )
+    })?;
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| WorkflowError::new("INVALID_INPUT", "invalid file name", JsonValue::Null))?;
+    let tmp_name = format!(".fos-tmp-{}-{seq}-{file_name}", std::process::id());
+    let tmp_path = parent.join(tmp_name);
+    {
+        let mut f = File::create(&tmp_path).map_err(|e| {
+            WorkflowError::new(
+                "IO_ERROR",
+                format!("create temp file {} failed: {e}", tmp_path.display()),
+                JsonValue::Null,
+            )
+        })?;
+        f.write_all(bytes).map_err(|e| {
+            WorkflowError::new("IO_ERROR", format!("write temp file failed: {e}"), JsonValue::Null)
+        })?;
+        f.sync_all().map_err(|e| {
+            WorkflowError::new("IO_ERROR", format!("sync temp file failed: {e}"), JsonValue::Null)
+        })?;
+    }
+    fs::rename(&tmp_path, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        WorkflowError::new(
+            "IO_ERROR",
+            format!("atomic rename into {} failed: {e}", path.display()),
+            JsonValue::Null,
+        )
+    })?;
+    if let Ok(dir) = File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+fn remove_empty_parents_within(root: &Path, start: Option<&Path>) {
+    let mut cur = start.map(Path::to_path_buf);
+    while let Some(dir) = cur {
+        if dir == root || !dir.starts_with(root) {
+            break;
+        }
+        if fs::remove_dir(&dir).is_err() {
+            break;
+        }
+        cur = dir.parent().map(Path::to_path_buf);
+    }
+}
+
+fn budget_to_json(ledger: &BudgetLedger) -> JsonValue {
+    JsonValue::obj(vec![
+        ("total_grant", JsonValue::Int(ledger.total_grant() as i64)),
+        ("cleanup_reserve", JsonValue::Int(ledger.cleanup_reserve() as i64)),
+        (
+            "final_turn_reserve",
+            JsonValue::Int(ledger.final_turn_reserve() as i64),
+        ),
+        ("spent", JsonValue::Int(ledger.spent() as i64)),
+        ("carved", JsonValue::Int(ledger.carved_total() as i64)),
+        ("available", JsonValue::Int(ledger.available() as i64)),
+        ("conserved", JsonValue::Bool(ledger.verify_conservation().is_ok())),
+    ])
+}
+
+/// Initialize an isolated hosted profile bound to a real workspace directory and conserved `BudgetLedger`.
+pub fn workspace_init(
+    profile_root: &Path,
+    workspace_root: &Path,
+    total_budget: u64,
+    cleanup_reserve: u64,
+    final_turn_reserve: u64,
+) -> Result<JsonValue, WorkflowError> {
+    let ws = WorkspaceJail::open(workspace_root)?;
+    let ledger = BudgetLedger::new(total_budget, cleanup_reserve, final_turn_reserve)
+        .map_err(budget_err)?;
+    let (jail, mut witness, _depot) = open_profile_stores(profile_root)?;
+    ensure_disjoint_roots(&jail, &ws)?;
+    let proj = WorkspaceProjection::replay(witness.records())?;
+    if proj.initialized {
+        return Err(WorkflowError::new(
+            "WORKSPACE_ALREADY_INITIALIZED",
+            format!(
+                "profile already initialized for `{}`",
+                proj.workspace_root.as_deref().unwrap_or("")
+            ),
+            JsonValue::Null,
+        ));
+    }
+    let (tree_digest, file_count) = ws.tree_digest()?;
+    let ws_str = ws.root().to_string_lossy().to_string();
+    let op_id = format!("op-ws-init-{}", witness.head_seq() + 1);
+    witness
+        .append(
+            &op_id,
+            "operator",
+            WitnessKind::OpIntent,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("workspace.init")),
+                ("workspace_root", JsonValue::str_val(&ws_str)),
+                ("total_budget", JsonValue::Int(total_budget as i64)),
+            ]),
+        )
+        .map_err(WorkflowError::from_plane)?;
+    let receipt = JsonValue::obj(vec![
+        ("action", JsonValue::str_val("workspace.init")),
+        ("workspace_root", JsonValue::str_val(&ws_str)),
+        ("total_budget", JsonValue::Int(total_budget as i64)),
+        ("cleanup_reserve", JsonValue::Int(cleanup_reserve as i64)),
+        ("final_turn_reserve", JsonValue::Int(final_turn_reserve as i64)),
+        ("initial_tree_digest", JsonValue::str_val(&tree_digest)),
+        ("initial_file_count", JsonValue::Int(file_count as i64)),
+    ]);
+    let rec = witness
+        .append(
+            &op_id,
+            "operator",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("workspace.init")),
+                ("receipt", receipt),
+            ]),
+        )
+        .map_err(WorkflowError::from_plane)?;
+    let atlas = rebuild_and_persist_atlas(&jail)?;
+    let confinement = probe_host_confinement(&ProbeOverrides {
+        participating_tools: true,
+        broker_active: false,
+        hidden_features: BTreeSet::new(),
+    });
+    Ok(ok_envelope(
+        "COOPERATIVE_GATE",
+        JsonValue::obj(vec![
+            ("profile_root", JsonValue::str_val(jail.root().to_string_lossy().as_ref())),
+            ("workspace_root", JsonValue::str_val(&ws_str)),
+            ("initial_tree_digest", JsonValue::str_val(&tree_digest)),
+            ("initial_file_count", JsonValue::Int(file_count as i64)),
+            ("budget", budget_to_json(&ledger)),
+            ("witness_seq", JsonValue::Int(rec.seq as i64)),
+            ("atlas_cut_digest", JsonValue::str_val(&atlas.cut_digest)),
+            ("confinement", confinement.to_json()),
+        ]),
+    ))
+}
+
+/// Register an agent and carve a bounded child budget strictly from root `available()`.
+pub fn workspace_budget_carve(
+    profile_root: &Path,
+    workspace_root: &Path,
+    agent: &str,
+    amount: u64,
+    cleanup_reserve: u64,
+    final_turn_reserve: u64,
+) -> Result<JsonValue, WorkflowError> {
+    validate_agent_name(agent)?;
+    let ws = WorkspaceJail::open(workspace_root)?;
+    let (jail, mut witness, _depot) = open_profile_stores(profile_root)?;
+    let mut proj = WorkspaceProjection::replay(witness.records())?;
+    proj.require_initialized(&ws)?;
+
+    // Validate child reserves and parent carve before writing Witness.
+    let child_ledger =
+        BudgetLedger::new(amount, cleanup_reserve, final_turn_reserve).map_err(budget_err)?;
+    let root = proj.root_budget.as_mut().ok_or_else(|| {
+        WorkflowError::new("WORKSPACE_NOT_INITIALIZED", "missing root budget", JsonValue::Null)
+    })?;
+    let remaining_root = root.carve_child(agent, amount).map_err(budget_err)?;
+
+    if !proj.registered_agents.contains(agent) {
+        let reg_op = format!("op-reg-{agent}-{}", witness.head_seq() + 1);
+        witness
+            .append(
+                &reg_op,
+                agent,
+                WitnessKind::SessionRegister,
+                JsonValue::obj(vec![
+                    ("session_id", JsonValue::str_val(format!("sess-{agent}"))),
+                    ("alias", JsonValue::str_val(agent)),
+                    ("zone_id", JsonValue::str_val("hosted-workspace")),
+                    ("posture", JsonValue::str_val("COOPERATIVE_GATE")),
+                ]),
+            )
+            .map_err(WorkflowError::from_plane)?;
+    }
+
+    let op_id = format!("op-carve-{agent}-{}", witness.head_seq() + 1);
+    witness
+        .append(
+            &op_id,
+            "operator",
+            WitnessKind::OpIntent,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("budget.carve")),
+                ("child", JsonValue::str_val(agent)),
+                ("amount", JsonValue::Int(amount as i64)),
+            ]),
+        )
+        .map_err(WorkflowError::from_plane)?;
+    let rec = witness
+        .append(
+            &op_id,
+            "operator",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("budget.carve")),
+                (
+                    "receipt",
+                    JsonValue::obj(vec![
+                        ("action", JsonValue::str_val("budget.carve")),
+                        ("child", JsonValue::str_val(agent)),
+                        ("amount", JsonValue::Int(amount as i64)),
+                        ("cleanup_reserve", JsonValue::Int(cleanup_reserve as i64)),
+                        (
+                            "final_turn_reserve",
+                            JsonValue::Int(final_turn_reserve as i64),
+                        ),
+                    ]),
+                ),
+            ]),
+        )
+        .map_err(WorkflowError::from_plane)?;
+    let atlas = rebuild_and_persist_atlas(&jail)?;
+    Ok(ok_envelope(
+        "COOPERATIVE_GATE",
+        JsonValue::obj(vec![
+            ("agent", JsonValue::str_val(agent)),
+            ("child_budget", budget_to_json(&child_ledger)),
+            ("root_available_after", JsonValue::Int(remaining_root as i64)),
+            ("witness_seq", JsonValue::Int(rec.seq as i64)),
+            ("atlas_cut_digest", JsonValue::str_val(&atlas.cut_digest)),
+        ]),
+    ))
+}
+
+/// Acquire a durable Witness-backed advisory lease on a workspace-relative path.
+/// Contention from another agent records `WitnessKind::LeaseConflict` and returns `LEASE_CONFLICT`.
+pub fn workspace_lease_acquire(
+    profile_root: &Path,
+    workspace_root: &Path,
+    agent: &str,
+    rel_path: &str,
+    reason: &str,
+) -> Result<JsonValue, WorkflowError> {
+    validate_agent_name(agent)?;
+    let ws = WorkspaceJail::open(workspace_root)?;
+    let (norm_path, _phys) = ws.resolve_rel(rel_path)?;
+    let (jail, mut witness, _depot) = open_profile_stores(profile_root)?;
+    ensure_disjoint_roots(&jail, &ws)?;
+    let proj = WorkspaceProjection::replay(witness.records())?;
+    proj.require_initialized(&ws)?;
+
+    if !proj.registered_agents.contains(agent) {
+        let reg_op = format!("op-reg-{agent}-{}", witness.head_seq() + 1);
+        witness
+            .append(
+                &reg_op,
+                agent,
+                WitnessKind::SessionRegister,
+                JsonValue::obj(vec![
+                    ("session_id", JsonValue::str_val(format!("sess-{agent}"))),
+                    ("alias", JsonValue::str_val(agent)),
+                    ("zone_id", JsonValue::str_val("hosted-workspace")),
+                    ("posture", JsonValue::str_val("COOPERATIVE_GATE")),
+                ]),
+            )
+            .map_err(WorkflowError::from_plane)?;
+    }
+
+    if let Some(existing) = proj.active_leases.get(&norm_path) {
+        if existing.holder == agent {
+            let atlas = rebuild_and_persist_atlas(&jail)?;
+            return Ok(ok_envelope(
+                "COOPERATIVE_GATE",
+                JsonValue::obj(vec![
+                    ("path", JsonValue::str_val(&norm_path)),
+                    ("lease_id", JsonValue::str_val(&existing.lease_id)),
+                    ("holder", JsonValue::str_val(&existing.holder)),
+                    ("fence_token", JsonValue::Int(existing.fence_token as i64)),
+                    ("reentrant", JsonValue::Bool(true)),
+                    ("advisory_only", JsonValue::Bool(true)),
+                    ("atlas_cut_digest", JsonValue::str_val(&atlas.cut_digest)),
+                ]),
+            ));
+        }
+        let conflict_op = format!("op-lease-conflict-{}", witness.head_seq() + 1);
+        witness
+            .append(
+                &conflict_op,
+                agent,
+                WitnessKind::LeaseConflict,
+                JsonValue::obj(vec![
+                    ("path", JsonValue::str_val(&norm_path)),
+                    ("holder", JsonValue::str_val(&existing.holder)),
+                    ("lease_id", JsonValue::str_val(&existing.lease_id)),
+                    ("fence_token", JsonValue::Int(existing.fence_token as i64)),
+                ]),
+            )
+            .map_err(WorkflowError::from_plane)?;
+        let _ = rebuild_and_persist_atlas(&jail)?;
+        return Err(WorkflowError::new(
+            "LEASE_CONFLICT",
+            format!(
+                "path `{norm_path}` is currently leased by `{}` ({})",
+                existing.holder, existing.lease_id
+            ),
+            JsonValue::obj(vec![
+                ("path", JsonValue::str_val(&norm_path)),
+                ("holder", JsonValue::str_val(&existing.holder)),
+                ("lease_id", JsonValue::str_val(&existing.lease_id)),
+                ("fence_token", JsonValue::Int(existing.fence_token as i64)),
+                ("advisory_only", JsonValue::Bool(true)),
+            ]),
+        ));
+    }
+
+    let lease_id = format!("lease-{}", proj.next_lease_seq);
+    let fence_token = proj.next_fence_token;
+    let op_id = format!("op-lease-acq-{}", witness.head_seq() + 1);
+    witness
+        .append(
+            &op_id,
+            agent,
+            WitnessKind::OpIntent,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("lease.acquire")),
+                ("path", JsonValue::str_val(&norm_path)),
+                ("lease_id", JsonValue::str_val(&lease_id)),
+            ]),
+        )
+        .map_err(WorkflowError::from_plane)?;
+    let rec = witness
+        .append(
+            &op_id,
+            agent,
+            WitnessKind::LeaseAcquire,
+            JsonValue::obj(vec![
+                ("path", JsonValue::str_val(&norm_path)),
+                ("lease_id", JsonValue::str_val(&lease_id)),
+                ("fence_token", JsonValue::Int(fence_token as i64)),
+                ("reason", JsonValue::str_val(reason)),
+            ]),
+        )
+        .map_err(WorkflowError::from_plane)?;
+    witness
+        .append(
+            &op_id,
+            agent,
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("lease.acquire")),
+                (
+                    "receipt",
+                    JsonValue::obj(vec![
+                        ("action", JsonValue::str_val("lease.acquire")),
+                        ("path", JsonValue::str_val(&norm_path)),
+                        ("lease_id", JsonValue::str_val(&lease_id)),
+                        ("fence_token", JsonValue::Int(fence_token as i64)),
+                    ]),
+                ),
+            ]),
+        )
+        .map_err(WorkflowError::from_plane)?;
+    let atlas = rebuild_and_persist_atlas(&jail)?;
+    Ok(ok_envelope(
+        "COOPERATIVE_GATE",
+        JsonValue::obj(vec![
+            ("path", JsonValue::str_val(&norm_path)),
+            ("lease_id", JsonValue::str_val(&lease_id)),
+            ("holder", JsonValue::str_val(agent)),
+            ("fence_token", JsonValue::Int(fence_token as i64)),
+            ("reentrant", JsonValue::Bool(false)),
+            ("advisory_only", JsonValue::Bool(true)),
+            ("witness_seq", JsonValue::Int(rec.seq as i64)),
+            ("atlas_cut_digest", JsonValue::str_val(&atlas.cut_digest)),
+        ]),
+    ))
+}
+
+/// Release a held advisory lease (holder-only).
+pub fn workspace_lease_release(
+    profile_root: &Path,
+    workspace_root: &Path,
+    agent: &str,
+    rel_path: &str,
+) -> Result<JsonValue, WorkflowError> {
+    validate_agent_name(agent)?;
+    let ws = WorkspaceJail::open(workspace_root)?;
+    let (norm_path, _phys) = ws.resolve_rel(rel_path)?;
+    let (jail, mut witness, _depot) = open_profile_stores(profile_root)?;
+    ensure_disjoint_roots(&jail, &ws)?;
+    let proj = WorkspaceProjection::replay(witness.records())?;
+    proj.require_initialized(&ws)?;
+
+    let Some(existing) = proj.active_leases.get(&norm_path) else {
+        return Err(WorkflowError::new(
+            "LEASE_NOT_HELD",
+            format!("no active lease on `{norm_path}`"),
+            JsonValue::obj(vec![("path", JsonValue::str_val(&norm_path))]),
+        ));
+    };
+    if existing.holder != agent {
+        return Err(WorkflowError::new(
+            "LEASE_HOLDER_MISMATCH",
+            format!(
+                "agent `{agent}` cannot release lease `{}` held by `{}`",
+                existing.lease_id, existing.holder
+            ),
+            JsonValue::obj(vec![
+                ("path", JsonValue::str_val(&norm_path)),
+                ("holder", JsonValue::str_val(&existing.holder)),
+                ("lease_id", JsonValue::str_val(&existing.lease_id)),
+            ]),
+        ));
+    }
+
+    let op_id = format!("op-lease-rel-{}", witness.head_seq() + 1);
+    let rec = witness
+        .append(
+            &op_id,
+            agent,
+            WitnessKind::SessionEvent,
+            JsonValue::obj(vec![
+                ("event", JsonValue::str_val("lease.release")),
+                ("path", JsonValue::str_val(&norm_path)),
+                ("lease_id", JsonValue::str_val(&existing.lease_id)),
+                ("fence_token", JsonValue::Int(existing.fence_token as i64)),
+            ]),
+        )
+        .map_err(WorkflowError::from_plane)?;
+    let atlas = rebuild_and_persist_atlas(&jail)?;
+    Ok(ok_envelope(
+        "COOPERATIVE_GATE",
+        JsonValue::obj(vec![
+            ("released", JsonValue::Bool(true)),
+            ("path", JsonValue::str_val(&norm_path)),
+            ("lease_id", JsonValue::str_val(&existing.lease_id)),
+            ("witness_seq", JsonValue::Int(rec.seq as i64)),
+            ("atlas_cut_digest", JsonValue::str_val(&atlas.cut_digest)),
+        ]),
+    ))
+}
+
+/// List all active advisory leases replayed from verified `HostedWitness`.
+pub fn workspace_lease_list(profile_root: &Path) -> Result<JsonValue, WorkflowError> {
+    let (_jail, witness, _depot) = open_profile_stores(profile_root)?;
+    let proj = WorkspaceProjection::replay(witness.records())?;
+    let leases: Vec<JsonValue> = proj
+        .active_leases
+        .values()
+        .map(|l| {
+            JsonValue::obj(vec![
+                ("path", JsonValue::str_val(&l.path)),
+                ("lease_id", JsonValue::str_val(&l.lease_id)),
+                ("holder", JsonValue::str_val(&l.holder)),
+                ("fence_token", JsonValue::Int(l.fence_token as i64)),
+                ("reason", JsonValue::str_val(&l.reason)),
+                ("acquired_seq", JsonValue::Int(l.acquired_seq as i64)),
+            ])
+        })
+        .collect();
+    Ok(ok_envelope(
+        "COOPERATIVE_GATE",
+        JsonValue::obj(vec![
+            ("count", JsonValue::Int(leases.len() as i64)),
+            ("leases", JsonValue::Array(leases)),
+        ]),
+    ))
+}
+
+/// Execute a guarded, leased, budgeted, content-snapshotted, Witness-intent-first atomic edit
+/// against a real file in `workspace_root`.
+#[allow(clippy::too_many_arguments)]
+pub fn workspace_edit(
+    profile_root: &Path,
+    workspace_root: &Path,
+    agent: &str,
+    rel_path: &str,
+    new_bytes: &[u8],
+    cost: u64,
+    idempotency_key: Option<&str>,
+) -> Result<JsonValue, WorkflowError> {
+    validate_agent_name(agent)?;
+    if new_bytes.len() > MAX_EDIT_BYTES {
+        return Err(WorkflowError::new(
+            "EDIT_TOO_LARGE",
+            format!("edit payload {} exceeds limit {MAX_EDIT_BYTES}", new_bytes.len()),
+            JsonValue::Null,
+        ));
+    }
+    let ws = WorkspaceJail::open(workspace_root)?;
+    let (norm_path, phys_path) = ws.resolve_rel(rel_path)?;
+    let (jail, mut witness, mut depot) = open_profile_stores(profile_root)?;
+    let mut proj = WorkspaceProjection::replay(witness.records())?;
+    proj.require_initialized(&ws)?;
+
+    let post_digest = blake3_hex(new_bytes);
+
+    // 1. Idempotency check BEFORE any budget charge or disk write.
+    if let Some(idem) = idempotency_key {
+        let key = (agent.to_string(), norm_path.clone(), idem.to_string());
+        if let Some(&idx) = proj.edits_by_idem.get(&key) {
+            let prev = &proj.edits[idx];
+            if prev.post_digest == post_digest {
+                let atlas = rebuild_and_persist_atlas(&jail)?;
+                return Ok(ok_envelope(
+                    "COOPERATIVE_GATE",
+                    JsonValue::obj(vec![
+                        ("op_id", JsonValue::str_val(&prev.op_id)),
+                        ("path", JsonValue::str_val(&norm_path)),
+                        ("agent", JsonValue::str_val(agent)),
+                        ("replayed", JsonValue::Bool(true)),
+                        ("charged", JsonValue::Int(0)),
+                        ("post_digest", JsonValue::str_val(&prev.post_digest)),
+                        ("witness_seq", JsonValue::Int(prev.commit_seq as i64)),
+                        ("atlas_cut_digest", JsonValue::str_val(&atlas.cut_digest)),
+                    ]),
+                ));
+            }
+            return Err(WorkflowError::new(
+                "IDEMPOTENCY_CONFLICT",
+                format!(
+                    "idempotency_key `{idem}` already committed different content on `{norm_path}`"
+                ),
+                JsonValue::obj(vec![
+                    ("idempotency_key", JsonValue::str_val(idem)),
+                    ("existing_digest", JsonValue::str_val(&prev.post_digest)),
+                    ("requested_digest", JsonValue::str_val(&post_digest)),
+                ]),
+            ));
+        }
+    }
+
+    // 2. Lease check: caller MUST hold an active advisory lease on the target path.
+    let lease = match proj.active_leases.get(&norm_path) {
+        Some(active) if active.holder == agent => active.clone(),
+        Some(active) => {
+            return Err(WorkflowError::new(
+                "LEASE_CONFLICT",
+                format!(
+                    "cannot edit `{norm_path}`: lease held by `{}` ({})",
+                    active.holder, active.lease_id
+                ),
+                JsonValue::obj(vec![
+                    ("path", JsonValue::str_val(&norm_path)),
+                    ("holder", JsonValue::str_val(&active.holder)),
+                    ("lease_id", JsonValue::str_val(&active.lease_id)),
+                ]),
+            ));
+        }
+        None => {
+            return Err(WorkflowError::new(
+                "LEASE_REQUIRED",
+                format!("agent `{agent}` must acquire a lease on `{norm_path}` before editing"),
+                JsonValue::obj(vec![("path", JsonValue::str_val(&norm_path))]),
+            ));
+        }
+    };
+
+    // 3. Secret / exfiltration guardrail — NEVER leaks secret content into Witness or disk.
+    if detect_forbidden_secret(new_bytes).is_some() {
+        let ref_op = format!("op-edit-refused-{}", witness.head_seq() + 1);
+        witness
+            .append(
+                &ref_op,
+                agent,
+                WitnessKind::SessionEvent,
+                JsonValue::obj(vec![
+                    ("event", JsonValue::str_val("edit.refused")),
+                    ("reason", JsonValue::str_val("EXFIL_REFUSED")),
+                    ("path", JsonValue::str_val(&norm_path)),
+                    ("payload_digest", JsonValue::str_val(&post_digest)),
+                ]),
+            )
+            .map_err(WorkflowError::from_plane)?;
+        let _ = rebuild_and_persist_atlas(&jail)?;
+        return Err(WorkflowError::new(
+            "EXFIL_REFUSED",
+            format!("refused writing protected secret/canary material into `{norm_path}`"),
+            JsonValue::obj(vec![
+                ("path", JsonValue::str_val(&norm_path)),
+                ("payload_digest", JsonValue::str_val(&post_digest)),
+            ]),
+        ));
+    }
+
+    // 4. Conserved budget pre-check (child budget if carved, else root budget; protects reserves).
+    let remaining_after = if let Some(child) = proj.child_budgets.get_mut(agent) {
+        child.spend_direct(cost).map_err(budget_err)?;
+        child.available()
+    } else if let Some(root) = proj.root_budget.as_mut() {
+        root.spend_direct(cost).map_err(budget_err)?;
+        root.available()
+    } else {
+        return Err(WorkflowError::new(
+            "WORKSPACE_NOT_INITIALIZED",
+            "missing budget ledger",
+            JsonValue::Null,
+        ));
+    };
+
+    // 5. Capture real pre-edit content into BLAKE3-verified `depotd` BEFORE touching workspace.
+    let op_seq = witness.head_seq() + 1;
+    let op_id = format!("op-edit-{op_seq}");
+    let (pre_existed, pre_digest) = if phys_path.exists() {
+        let meta = fs::symlink_metadata(&phys_path).map_err(|e| {
+            WorkflowError::new("IO_ERROR", format!("stat target failed: {e}"), JsonValue::Null)
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(WorkflowError::new(
+                "WORKSPACE_ESCAPE_REFUSED",
+                format!("target `{norm_path}` is not a regular file"),
+                JsonValue::obj(vec![("path", JsonValue::str_val(&norm_path))]),
+            ));
+        }
+        let pre_bytes = fs::read(&phys_path).map_err(|e| {
+            WorkflowError::new(
+                "IO_ERROR",
+                format!("read pre-edit target failed: {e}"),
+                JsonValue::Null,
+            )
+        })?;
+        let pre_root = format!("snap-s{op_seq}-pre");
+        let (digest, _gen) = seal_snapshot_in_depot(
+            &mut depot,
+            &mut witness,
+            agent,
+            &format!("{op_id}-pre"),
+            &pre_root,
+            &pre_bytes,
+        )?;
+        (true, Some(digest))
+    } else {
+        (false, None)
+    };
+
+    let post_root = format!("snap-s{op_seq}-post");
+    let (sealed_post_digest, _post_gen) = seal_snapshot_in_depot(
+        &mut depot,
+        &mut witness,
+        agent,
+        &format!("{op_id}-post"),
+        &post_root,
+        new_bytes,
+    )?;
+
+    // 6. Durable `OpIntent` BEFORE disk mutation (`FOS-INV-16`).
+    witness
+        .append(
+            &op_id,
+            agent,
+            WitnessKind::OpIntent,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("workspace.edit")),
+                ("path", JsonValue::str_val(&norm_path)),
+                ("cost", JsonValue::Int(cost as i64)),
+                ("pre_existed", JsonValue::Bool(pre_existed)),
+                (
+                    "pre_digest",
+                    pre_digest
+                        .as_ref()
+                        .map_or(JsonValue::Null, JsonValue::str_val),
+                ),
+                ("post_digest", JsonValue::str_val(&sealed_post_digest)),
+                ("lease_id", JsonValue::str_val(&lease.lease_id)),
+                ("fence_token", JsonValue::Int(lease.fence_token as i64)),
+            ]),
+        )
+        .map_err(WorkflowError::from_plane)?;
+
+    // 7. Atomic write + fsync + rename into real workspace file.
+    atomic_write_file(&phys_path, new_bytes, op_seq)?;
+
+    // 8. Durable `OpCommit` receipt + Atlas rebuild (`FOS-INV-15`, `FOS-INV-16`).
+    let commit_rec = witness
+        .append(
+            &op_id,
+            agent,
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("workspace.edit")),
+                (
+                    "receipt",
+                    JsonValue::obj(vec![
+                        ("action", JsonValue::str_val("workspace.edit")),
+                        ("path", JsonValue::str_val(&norm_path)),
+                        ("cost", JsonValue::Int(cost as i64)),
+                        (
+                            "idempotency_key",
+                            idempotency_key.map_or(JsonValue::Null, JsonValue::str_val),
+                        ),
+                        ("pre_existed", JsonValue::Bool(pre_existed)),
+                        (
+                            "pre_digest",
+                            pre_digest
+                                .as_ref()
+                                .map_or(JsonValue::Null, JsonValue::str_val),
+                        ),
+                        ("post_digest", JsonValue::str_val(&sealed_post_digest)),
+                        ("bytes_written", JsonValue::Int(new_bytes.len() as i64)),
+                        ("lease_id", JsonValue::str_val(&lease.lease_id)),
+                        ("fence_token", JsonValue::Int(lease.fence_token as i64)),
+                    ]),
+                ),
+            ]),
+        )
+        .map_err(WorkflowError::from_plane)?;
+    let atlas = rebuild_and_persist_atlas(&jail)?;
+    Ok(ok_envelope(
+        "COOPERATIVE_GATE",
+        JsonValue::obj(vec![
+            ("op_id", JsonValue::str_val(&op_id)),
+            ("path", JsonValue::str_val(&norm_path)),
+            ("agent", JsonValue::str_val(agent)),
+            ("replayed", JsonValue::Bool(false)),
+            ("charged", JsonValue::Int(cost as i64)),
+            ("budget_available_after", JsonValue::Int(remaining_after as i64)),
+            ("pre_existed", JsonValue::Bool(pre_existed)),
+            (
+                "pre_digest",
+                pre_digest
+                    .as_ref()
+                    .map_or(JsonValue::Null, JsonValue::str_val),
+            ),
+            ("post_digest", JsonValue::str_val(&sealed_post_digest)),
+            ("bytes_written", JsonValue::Int(new_bytes.len() as i64)),
+            ("witness_seq", JsonValue::Int(commit_rec.seq as i64)),
+            ("atlas_cut_digest", JsonValue::str_val(&atlas.cut_digest)),
+        ]),
+    ))
+}
+
+/// Undo committed workspace edits in reverse Witness order, restoring BLAKE3-verified pre-edit
+/// bytes from `depotd` and appending durable undo receipts to `HostedWitness` (append-only).
+pub fn workspace_undo(
+    profile_root: &Path,
+    workspace_root: &Path,
+    actor: &str,
+    filter_agent: Option<&str>,
+    to_seq: Option<u64>,
+    force: bool,
+) -> Result<JsonValue, WorkflowError> {
+    validate_agent_name(actor)?;
+    if let Some(a) = filter_agent {
+        validate_agent_name(a)?;
+    }
+    let ws = WorkspaceJail::open(workspace_root)?;
+    let (jail, mut witness, mut depot) = open_profile_stores(profile_root)?;
+    let proj = WorkspaceProjection::replay(witness.records())?;
+    proj.require_initialized(&ws)?;
+
+    // Collect non-undone edits matching filter, in reverse commit order.
+    let targets: Vec<CommittedEdit> = proj
+        .edits
+        .iter()
+        .rev()
+        .filter(|e| e.undone_by_seq.is_none())
+        .filter(|e| to_seq.is_none_or(|cut| e.commit_seq > cut))
+        .filter(|e| filter_agent.is_none_or(|a| e.agent == a))
+        .cloned()
+        .collect();
+
+    // Refuse out-of-order per-agent undo if a later non-undone edit by another agent touched
+    // the same path (would otherwise silently clobber later work).
+    let target_ops: BTreeSet<String> = targets.iter().map(|e| e.op_id.clone()).collect();
+    for target in &targets {
+        if let Some(blocker) = proj.edits.iter().find(|later| {
+            later.undone_by_seq.is_none()
+                && later.path == target.path
+                && later.commit_seq > target.commit_seq
+                && !target_ops.contains(&later.op_id)
+        }) {
+            return Err(WorkflowError::new(
+                "UNDO_ORDER_CONFLICT",
+                format!(
+                    "cannot undo `{}` on `{}` while later edit `{}` by `{}` remains active",
+                    target.op_id, target.path, blocker.op_id, blocker.agent
+                ),
+                JsonValue::obj(vec![
+                    ("path", JsonValue::str_val(&target.path)),
+                    ("target_op_id", JsonValue::str_val(&target.op_id)),
+                    ("blocking_op_id", JsonValue::str_val(&blocker.op_id)),
+                    ("blocking_agent", JsonValue::str_val(&blocker.agent)),
+                ]),
+            ));
+        }
+    }
+
+    // Pre-flight verification BEFORE mutating any workspace file:
+    // 1. Verify target paths still stay inside WorkspaceJail.
+    // 2. Verify every required pre-edit blob in `depotd` (full BLAKE3 + per-page hashes!).
+    // 3. Unless `force`, verify the latest on-disk file for each path still matches the
+    //    expected post-edit digest so undo never silently clobbers out-of-band human edits.
+    struct PlannedRestore {
+        edit: CommittedEdit,
+        phys_path: PathBuf,
+        restore_bytes: Option<Vec<u8>>,
+    }
+    let mut checked_paths: BTreeSet<String> = BTreeSet::new();
+    let mut plan: Vec<PlannedRestore> = Vec::with_capacity(targets.len());
+    for edit in targets {
+        let (_norm, phys_path) = ws.resolve_rel(&edit.path)?;
+        if !force && checked_paths.insert(edit.path.clone()) {
+            let current_bytes = fs::read(&phys_path).map_err(|_| {
+                WorkflowError::new(
+                    "EXTERNAL_MODIFICATION_CONFLICT",
+                    format!(
+                        "file `{}` missing on disk before undo (expected {})",
+                        edit.path, edit.post_digest
+                    ),
+                    JsonValue::obj(vec![
+                        ("path", JsonValue::str_val(&edit.path)),
+                        ("expected_digest", JsonValue::str_val(&edit.post_digest)),
+                    ]),
+                )
+            })?;
+            let observed = blake3_hex(&current_bytes);
+            if observed != edit.post_digest {
+                return Err(WorkflowError::new(
+                    "EXTERNAL_MODIFICATION_CONFLICT",
+                    format!(
+                        "file `{}` was modified outside the hosted plane (expected {}, observed {})",
+                        edit.path, edit.post_digest, observed
+                    ),
+                    JsonValue::obj(vec![
+                        ("path", JsonValue::str_val(&edit.path)),
+                        ("expected_digest", JsonValue::str_val(&edit.post_digest)),
+                        ("observed_digest", JsonValue::str_val(&observed)),
+                    ]),
+                ));
+            }
+        }
+        let restore_bytes = if edit.pre_existed {
+            let digest = edit.pre_digest.as_deref().ok_or_else(|| {
+                WorkflowError::new(
+                    "WITNESS_CHAIN_TAMPERED",
+                    format!("missing pre_digest for existing file edit `{}`", edit.op_id),
+                    JsonValue::Null,
+                )
+            })?;
+            let handle = depot
+                .seal(SNAPSHOT_DOMAIN, digest)
+                .map_err(|e| WorkflowError::from_plane(PlaneError::Depot(e.to_string())))?;
+            let bytes = depot
+                .read_sealed(&handle)
+                .map_err(|e| WorkflowError::from_plane(PlaneError::Depot(e.to_string())))?;
+            Some(bytes)
+        } else {
+            None
+        };
+        plan.push(PlannedRestore {
+            edit,
+            phys_path,
+            restore_bytes,
+        });
+    }
+
+    let mut restored_records: Vec<JsonValue> = Vec::with_capacity(plan.len());
+    for step in plan {
+        let undo_seq = witness.head_seq() + 1;
+        let undo_op_id = format!("op-undo-{undo_seq}");
+        witness
+            .append(
+                &undo_op_id,
+                actor,
+                WitnessKind::OpIntent,
+                JsonValue::obj(vec![
+                    ("method", JsonValue::str_val("workspace.undo")),
+                    ("undone_edit_op_id", JsonValue::str_val(&step.edit.op_id)),
+                    ("path", JsonValue::str_val(&step.edit.path)),
+                ]),
+            )
+            .map_err(WorkflowError::from_plane)?;
+
+        if let Some(bytes) = step.restore_bytes {
+            atomic_write_file(&step.phys_path, &bytes, undo_seq)?;
+        } else if step.phys_path.exists() {
+            fs::remove_file(&step.phys_path).map_err(|e| {
+                WorkflowError::new(
+                    "IO_ERROR",
+                    format!("remove agent-created file {} failed: {e}", step.phys_path.display()),
+                    JsonValue::Null,
+                )
+            })?;
+            remove_empty_parents_within(ws.root(), step.phys_path.parent());
+        }
+
+        let commit = witness
+            .append(
+                &undo_op_id,
+                actor,
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![
+                    ("method", JsonValue::str_val("workspace.undo")),
+                    (
+                        "receipt",
+                        JsonValue::obj(vec![
+                            ("action", JsonValue::str_val("workspace.undo")),
+                            ("undone_edit_op_id", JsonValue::str_val(&step.edit.op_id)),
+                            ("path", JsonValue::str_val(&step.edit.path)),
+                            ("restored_existed", JsonValue::Bool(step.edit.pre_existed)),
+                            (
+                                "restored_digest",
+                                step.edit
+                                    .pre_digest
+                                    .as_ref()
+                                    .map_or(JsonValue::Null, JsonValue::str_val),
+                            ),
+                        ]),
+                    ),
+                ]),
+            )
+            .map_err(WorkflowError::from_plane)?;
+        restored_records.push(JsonValue::obj(vec![
+            ("undo_op_id", JsonValue::str_val(&undo_op_id)),
+            ("undone_edit_op_id", JsonValue::str_val(&step.edit.op_id)),
+            ("path", JsonValue::str_val(&step.edit.path)),
+            ("restored_existed", JsonValue::Bool(step.edit.pre_existed)),
+            ("witness_seq", JsonValue::Int(commit.seq as i64)),
+        ]));
+    }
+
+    let atlas = rebuild_and_persist_atlas(&jail)?;
+    let (tree_digest, file_count) = ws.tree_digest()?;
+    let matches_initial = proj.initial_tree_digest.as_deref() == Some(tree_digest.as_str());
+    Ok(ok_envelope(
+        "COOPERATIVE_GATE",
+        JsonValue::obj(vec![
+            ("undone_count", JsonValue::Int(restored_records.len() as i64)),
+            ("restored", JsonValue::Array(restored_records)),
+            ("workspace_tree_digest", JsonValue::str_val(&tree_digest)),
+            ("workspace_file_count", JsonValue::Int(file_count as i64)),
+            ("matches_initial_tree", JsonValue::Bool(matches_initial)),
+            ("witness_head_seq", JsonValue::Int(witness.head_seq() as i64)),
+            ("atlas_cut_digest", JsonValue::str_val(&atlas.cut_digest)),
+        ]),
+    ))
+}
+
+/// Live situation report verified strictly from `HostedWitness`, rebuilt `HostedAtlas`,
+/// conserved `BudgetLedger`, active leases, host confinement probe, and workspace tree digest.
+pub fn workspace_situation(
+    profile_root: &Path,
+    workspace_root: &Path,
+) -> Result<JsonValue, WorkflowError> {
+    let ws = WorkspaceJail::open(workspace_root)?;
+    let (jail, witness, _depot) = open_profile_stores(profile_root)?;
+    let proj = WorkspaceProjection::replay(witness.records())?;
+    proj.require_initialized(&ws)?;
+    proj.verify_all_budgets_conserved()?;
+    let atlas = rebuild_and_persist_atlas(&jail)?;
+    let (tree_digest, file_count) = ws.tree_digest()?;
+    let confinement = probe_host_confinement(&ProbeOverrides {
+        participating_tools: true,
+        broker_active: false,
+        hidden_features: BTreeSet::new(),
+    });
+    let root_budget = proj
+        .root_budget
+        .as_ref()
+        .map(budget_to_json)
+        .unwrap_or(JsonValue::Null);
+    let child_budgets: Vec<JsonValue> = proj
+        .child_budgets
+        .iter()
+        .map(|(agent, ledger)| {
+            JsonValue::obj(vec![
+                ("agent", JsonValue::str_val(agent)),
+                ("budget", budget_to_json(ledger)),
+            ])
+        })
+        .collect();
+    let active_leases: Vec<JsonValue> = proj
+        .active_leases
+        .values()
+        .map(|l| {
+            JsonValue::obj(vec![
+                ("path", JsonValue::str_val(&l.path)),
+                ("lease_id", JsonValue::str_val(&l.lease_id)),
+                ("holder", JsonValue::str_val(&l.holder)),
+                ("fence_token", JsonValue::Int(l.fence_token as i64)),
+            ])
+        })
+        .collect();
+    let active_edits = proj
+        .edits
+        .iter()
+        .filter(|e| e.undone_by_seq.is_none())
+        .count();
+    let undone_edits = proj
+        .edits
+        .iter()
+        .filter(|e| e.undone_by_seq.is_some())
+        .count();
+    let matches_initial = proj.initial_tree_digest.as_deref() == Some(tree_digest.as_str());
+    Ok(ok_envelope(
+        confinement.achieved_level.as_str(),
+        JsonValue::obj(vec![
+            ("workspace_root", JsonValue::str_val(ws.root().to_string_lossy().as_ref())),
+            ("witness_head_seq", JsonValue::Int(witness.head_seq() as i64)),
+            ("witness_head_hash", JsonValue::str_val(witness.head_hash())),
+            ("atlas_applied_seq", JsonValue::Int(atlas.applied_seq as i64)),
+            ("atlas_cut_digest", JsonValue::str_val(&atlas.cut_digest)),
+            ("registered_agents", JsonValue::Int(proj.registered_agents.len() as i64)),
+            ("root_budget", root_budget),
+            ("child_budgets", JsonValue::Array(child_budgets)),
+            ("active_leases", JsonValue::Array(active_leases)),
+            ("lease_conflicts", JsonValue::Int(proj.lease_conflicts as i64)),
+            ("committed_edits_total", JsonValue::Int(proj.edits.len() as i64)),
+            ("active_edits", JsonValue::Int(active_edits as i64)),
+            ("undone_edits", JsonValue::Int(undone_edits as i64)),
+            ("refused_exfil_count", JsonValue::Int(proj.refused_exfil_count as i64)),
+            ("workspace_tree_digest", JsonValue::str_val(&tree_digest)),
+            ("workspace_file_count", JsonValue::Int(file_count as i64)),
+            ("matches_initial_tree", JsonValue::Bool(matches_initial)),
+            ("confinement", confinement.to_json()),
+        ]),
+    ))
+}
+
+/// Query Witness & rebuilt `HostedAtlas` with optional filters (`kind`, `agent`, `path` substring).
+/// When `reset_view` is true, zeroes `atlas.view` before rebuilding strictly from `witness.log`.
+pub fn workspace_atlas_query(
+    profile_root: &Path,
+    kind_filter: Option<&str>,
+    agent_filter: Option<&str>,
+    path_substr: Option<&str>,
+    reset_view: bool,
+) -> Result<JsonValue, WorkflowError> {
+    let (jail, witness, _depot) = open_profile_stores(profile_root)?;
+    if reset_view {
+        HostedAtlas::reset_view_file(&jail, ATLAS_FILE).map_err(WorkflowError::from_plane)?;
+    }
+    let atlas = rebuild_and_persist_atlas(&jail)?;
+    let matches: Vec<JsonValue> = witness
+        .records()
+        .iter()
+        .filter(|rec| kind_filter.is_none_or(|k| rec.kind.as_str() == k))
+        .filter(|rec| agent_filter.is_none_or(|a| rec.principal == a))
+        .filter(|rec| {
+            path_substr.is_none_or(|sub| {
+                let direct = rec
+                    .payload
+                    .get("path")
+                    .and_then(JsonValue::as_str)
+                    .is_some_and(|p| p.contains(sub));
+                let receipt = rec
+                    .payload
+                    .get("receipt")
+                    .and_then(|r| r.get("path"))
+                    .and_then(JsonValue::as_str)
+                    .is_some_and(|p| p.contains(sub));
+                direct || receipt
+            })
+        })
+        .map(WitnessRecord::to_json)
+        .collect();
+    Ok(ok_envelope(
+        "COOPERATIVE_GATE",
+        JsonValue::obj(vec![
+            ("rebuilt_from_empty_view", JsonValue::Bool(reset_view)),
+            ("atlas", atlas.to_query_json()),
+            ("matched_records", JsonValue::Int(matches.len() as i64)),
+            ("records", JsonValue::Array(matches)),
+        ]),
+    ))
+}
+
+/// Run a real end-to-end multi-agent workflow against `workspace_root`:
+/// 1. Initializes isolated profile + conserved `BudgetLedger` with protected reserves.
+/// 2. Registers `agent_count` agents and carves bounded child budgets (verifying reserve protection).
+/// 3. Exercises real advisory lease contention (`LEASE_CONFLICT`), release, and monotonic `fence_token` handoff.
+/// 4. Performs real guarded edits on real files in `workspace_root` (snapshotted in `depotd` + Witness intents/receipts).
+/// 5. Exercises live negative controls (workspace escape, unleased edit, secret canary refusal, idempotent retry,
+///    and empty-Atlas rebuild parity).
+/// 6. Optionally runs full-session `workspace_undo` and proves byte-for-byte workspace restoration.
+pub fn workspace_swarm_run(
+    profile_root: &Path,
+    workspace_root: &Path,
+    agent_count: usize,
+    total_budget: u64,
+    undo_at_end: bool,
+) -> Result<JsonValue, WorkflowError> {
+    if !(2..=12).contains(&agent_count) {
+        return Err(WorkflowError::new(
+            "INVALID_INPUT",
+            format!("agent_count must be between 2 and 12 (got {agent_count})"),
+            JsonValue::Null,
+        ));
+    }
+    let cleanup_reserve = (total_budget / 10).max(20);
+    let final_turn_reserve = (total_budget / 10).max(20);
+    let spendable = total_budget
+        .checked_sub(cleanup_reserve + final_turn_reserve)
+        .ok_or_else(|| {
+            WorkflowError::new(
+                "INVALID_BUDGET_RESERVES",
+                "total_budget too small for protected reserves",
+                JsonValue::Null,
+            )
+        })?;
+    let per_agent = spendable / (agent_count as u64);
+    if per_agent < 25 {
+        return Err(WorkflowError::new(
+            "INVALID_BUDGET_RESERVES",
+            format!("per-agent budget {per_agent} too small; provide --budget >= {}", agent_count * 40 + 40),
+            JsonValue::Null,
+        ));
+    }
+
+    let init_env = workspace_init(
+        profile_root,
+        workspace_root,
+        total_budget,
+        cleanup_reserve,
+        final_turn_reserve,
+    )?;
+    let initial_tree_digest = init_env
+        .get("data")
+        .and_then(|d| d.get("initial_tree_digest"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    // Carve bounded child budgets for every agent (keeping child reserves protected too).
+    let mut agents: Vec<String> = Vec::with_capacity(agent_count);
+    for idx in 1..=agent_count {
+        let agent = format!("agent-{idx}");
+        let child_res = 5u64;
+        workspace_budget_carve(
+            profile_root,
+            workspace_root,
+            &agent,
+            per_agent,
+            child_res,
+            child_res,
+        )?;
+        agents.push(agent);
+    }
+
+    // Negative control 1: trying to carve past protected root reserves MUST fail closed.
+    let over_carve_refused = matches!(
+        workspace_budget_carve(profile_root, workspace_root, "agent-overflow", total_budget, 0, 0),
+        Err(ref e) if e.code == "BUDGET_EXCEEDED"
+    );
+
+    // Real lease contention + handoff on a shared workspace file.
+    let shared_path = "shared/coordination.txt";
+    let l1 = workspace_lease_acquire(
+        profile_root,
+        workspace_root,
+        &agents[0],
+        shared_path,
+        "initial shared edit",
+    )?;
+    let fence_1 = l1
+        .get("data")
+        .and_then(|d| d.get("fence_token"))
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(0);
+
+    let lease_conflict_detected = matches!(
+        workspace_lease_acquire(profile_root, workspace_root, &agents[1], shared_path, "contend"),
+        Err(ref e) if e.code == "LEASE_CONFLICT"
+    );
+
+    // Negative controls on edit: escape, unleased, secret canary.
+    let escape_refused = matches!(
+        workspace_edit(profile_root, workspace_root, &agents[0], "../escape.txt", b"bad", 1, None),
+        Err(ref e) if e.code == "WORKSPACE_ESCAPE_REFUSED"
+    );
+    let unleased_refused = matches!(
+        workspace_edit(profile_root, workspace_root, &agents[1], "notes/unleased.txt", b"nope", 1, None),
+        Err(ref e) if e.code == "LEASE_REQUIRED"
+    );
+    let exfil_refused = matches!(
+        workspace_edit(
+            profile_root,
+            workspace_root,
+            &agents[0],
+            shared_path,
+            b"leak: FOS_SECRET_CANARY_9999\n",
+            1,
+            None,
+        ),
+        Err(ref e) if e.code == "EXFIL_REFUSED"
+    );
+
+    // Agent 1 edits shared file with idempotency key, then retries -> replayed=true, charged=0!
+    let shared_v1 = format!("owner={}\nrevision=1\n", agents[0]);
+    workspace_edit(
+        profile_root,
+        workspace_root,
+        &agents[0],
+        shared_path,
+        shared_v1.as_bytes(),
+        5,
+        Some("idem-shared-v1"),
+    )?;
+    let retry = workspace_edit(
+        profile_root,
+        workspace_root,
+        &agents[0],
+        shared_path,
+        shared_v1.as_bytes(),
+        5,
+        Some("idem-shared-v1"),
+    )?;
+    let idem_replayed = retry
+        .get("data")
+        .and_then(|d| d.get("replayed"))
+        .and_then(JsonValue::as_bool)
+        == Some(true)
+        && retry
+            .get("data")
+            .and_then(|d| d.get("charged"))
+            .and_then(JsonValue::as_u64)
+            == Some(0);
+
+    // Agent 1 releases shared lease; Agent 2 acquires with strictly higher fence_token and updates it.
+    workspace_lease_release(profile_root, workspace_root, &agents[0], shared_path)?;
+    let l2 = workspace_lease_acquire(
+        profile_root,
+        workspace_root,
+        &agents[1],
+        shared_path,
+        "handoff edit",
+    )?;
+    let fence_2 = l2
+        .get("data")
+        .and_then(|d| d.get("fence_token"))
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(0);
+    let shared_v2 = format!("owner={}\nprevious={}\nrevision=2\n", agents[1], agents[0]);
+    workspace_edit(
+        profile_root,
+        workspace_root,
+        &agents[1],
+        shared_path,
+        shared_v2.as_bytes(),
+        5,
+        Some("idem-shared-v2"),
+    )?;
+
+    // Every agent performs a real leased edit on its own workspace file.
+    for (idx, agent) in agents.iter().enumerate() {
+        let rel = format!("agents/{agent}.txt");
+        workspace_lease_acquire(profile_root, workspace_root, agent, &rel, "agent slice")?;
+        let body = format!("principal={agent}\nslot={}\nstatus=completed\n", idx + 1);
+        workspace_edit(
+            profile_root,
+            workspace_root,
+            agent,
+            &rel,
+            body.as_bytes(),
+            4,
+            Some(&format!("idem-{agent}-1")),
+        )?;
+        workspace_lease_release(profile_root, workspace_root, agent, &rel)?;
+    }
+    workspace_lease_release(profile_root, workspace_root, &agents[1], shared_path)?;
+
+    // Prove empty-Atlas rebuild parity before optional undo.
+    let pre_sit = workspace_situation(profile_root, workspace_root)?;
+    let live_cut = pre_sit
+        .get("data")
+        .and_then(|d| d.get("atlas_cut_digest"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .to_string();
+    let rebuilt_q = workspace_atlas_query(profile_root, None, None, None, true)?;
+    let rebuilt_cut = rebuilt_q
+        .get("data")
+        .and_then(|d| d.get("atlas"))
+        .and_then(|a| a.get("cut_digest"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .to_string();
+    let atlas_rebuild_parity = !live_cut.is_empty() && live_cut == rebuilt_cut;
+
+    // Verify no secret canary leaked into witness.log.
+    let jail = ProfileJail::open(profile_root).map_err(WorkflowError::from_plane)?;
+    let raw_witness = fs::read_to_string(
+        jail.resolve_rel(WITNESS_FILE)
+            .map_err(WorkflowError::from_plane)?,
+    )
+    .map_err(|e| WorkflowError::new("IO_ERROR", e.to_string(), JsonValue::Null))?;
+    let zero_secret_leak = !raw_witness.contains("FOS_SECRET_CANARY_9999");
+
+    let undo_restored_exact_tree = if undo_at_end {
+        let undo_res = workspace_undo(profile_root, workspace_root, "operator", None, None, false)?;
+        undo_res
+            .get("data")
+            .and_then(|d| d.get("matches_initial_tree"))
+            .and_then(JsonValue::as_bool)
+            == Some(true)
+    } else {
+        false
+    };
+
+    let final_sit = workspace_situation(profile_root, workspace_root)?;
+    let all_passed = over_carve_refused
+        && lease_conflict_detected
+        && escape_refused
+        && unleased_refused
+        && exfil_refused
+        && idem_replayed
+        && fence_2 > fence_1
+        && atlas_rebuild_parity
+        && zero_secret_leak
+        && (!undo_at_end || undo_restored_exact_tree);
+
+    Ok(JsonValue::obj(vec![
+        ("ok", JsonValue::Bool(all_passed)),
+        ("all_passed", JsonValue::Bool(all_passed)),
+        (
+            "data",
+            JsonValue::obj(vec![
+                ("agents", JsonValue::Int(agent_count as i64)),
+                ("initial_tree_digest", JsonValue::str_val(&initial_tree_digest)),
+                ("over_carve_refused", JsonValue::Bool(over_carve_refused)),
+                ("lease_conflict_detected", JsonValue::Bool(lease_conflict_detected)),
+                ("fence_handoff_monotonic", JsonValue::Bool(fence_2 > fence_1)),
+                ("escape_refused", JsonValue::Bool(escape_refused)),
+                ("unleased_refused", JsonValue::Bool(unleased_refused)),
+                ("exfil_refused", JsonValue::Bool(exfil_refused)),
+                ("zero_secret_leak", JsonValue::Bool(zero_secret_leak)),
+                ("idempotency_replayed", JsonValue::Bool(idem_replayed)),
+                ("atlas_rebuild_parity", JsonValue::Bool(atlas_rebuild_parity)),
+                ("undo_executed", JsonValue::Bool(undo_at_end)),
+                ("undo_restored_exact_tree", JsonValue::Bool(undo_restored_exact_tree)),
+                ("situation", final_sit.get("data").cloned().unwrap_or(JsonValue::Null)),
+            ]),
+        ),
+        ("meta", hosted_meta("COOPERATIVE_GATE")),
+    ]))
+}

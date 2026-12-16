@@ -13,15 +13,23 @@ use hosted_plane::graph::run_sta09_integrated;
 use hosted_plane::identity::run_sec08_integrated;
 use hosted_plane::migration::run_hst04_integrated;
 use hosted_plane::secrets::run_sec05_integrated;
+use hosted_plane::workflow::{
+    WorkflowError, workspace_atlas_query, workspace_budget_carve, workspace_edit, workspace_init,
+    workspace_lease_acquire, workspace_lease_list, workspace_lease_release, workspace_situation,
+    workspace_swarm_run, workspace_undo,
+};
 use hosted_plane::{run_hst02_integrated, run_hst02_negative_control};
 use std::env;
+use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some((cmd, rest)) = args.split_first() else {
-        eprintln!("usage: hosted-plane <hst02|hst03|hst04|sta07|sta10-sta11|agt08-agt09|sec05|sec06|rel05|sec08|rel06|sec11|sta09|negative-control> --profile <dir> ...");
+        eprintln!(
+            "usage: hosted-plane <hst02|hst03|hst04|sta07|sta10-sta11|agt08-agt09|sec05|sec06|rel05|sec08|rel06|sec11|sta09|negative-control|workspace-init|workspace-budget-carve|workspace-lease|workspace-edit|workspace-undo|workspace-situation|workspace-atlas|workspace-swarm> --profile <dir> ..."
+        );
         return ExitCode::from(2);
     };
     match cmd.as_str() {
@@ -124,9 +132,511 @@ fn main() -> ExitCode {
                 }
             }
         }
+        "workspace-init" => {
+            let mut profile: Option<PathBuf> = None;
+            let mut workspace: Option<PathBuf> = None;
+            let mut budget: u64 = 1000;
+            let mut cleanup_reserve: u64 = 100;
+            let mut final_turn_reserve: u64 = 100;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--profile" => {
+                        i += 1;
+                        profile = rest.get(i).map(PathBuf::from);
+                    }
+                    "--workspace" => {
+                        i += 1;
+                        workspace = rest.get(i).map(PathBuf::from);
+                    }
+                    "--budget" => {
+                        i += 1;
+                        match parse_u64_arg("--budget", rest.get(i)) {
+                            Ok(v) => budget = v,
+                            Err(msg) => {
+                                eprintln!("{msg}");
+                                return ExitCode::from(2);
+                            }
+                        }
+                    }
+                    "--cleanup-reserve" => {
+                        i += 1;
+                        match parse_u64_arg("--cleanup-reserve", rest.get(i)) {
+                            Ok(v) => cleanup_reserve = v,
+                            Err(msg) => {
+                                eprintln!("{msg}");
+                                return ExitCode::from(2);
+                            }
+                        }
+                    }
+                    "--final-turn-reserve" => {
+                        i += 1;
+                        match parse_u64_arg("--final-turn-reserve", rest.get(i)) {
+                            Ok(v) => final_turn_reserve = v,
+                            Err(msg) => {
+                                eprintln!("{msg}");
+                                return ExitCode::from(2);
+                            }
+                        }
+                    }
+                    other => {
+                        eprintln!("unknown workspace-init flag `{other}`");
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 1;
+            }
+            let (Some(p), Some(w)) = (profile, workspace) else {
+                eprintln!(
+                    "usage: hosted-plane workspace-init --profile <dir> --workspace <dir> [--budget <n>] [--cleanup-reserve <n>] [--final-turn-reserve <n>]"
+                );
+                return ExitCode::from(2);
+            };
+            emit_workflow_result(workspace_init(
+                &p,
+                &w,
+                budget,
+                cleanup_reserve,
+                final_turn_reserve,
+            ))
+        }
+        "workspace-budget-carve" => {
+            let mut profile: Option<PathBuf> = None;
+            let mut workspace: Option<PathBuf> = None;
+            let mut agent: Option<String> = None;
+            let mut amount: Option<u64> = None;
+            let mut cleanup_reserve: u64 = 0;
+            let mut final_turn_reserve: u64 = 0;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--profile" => {
+                        i += 1;
+                        profile = rest.get(i).map(PathBuf::from);
+                    }
+                    "--workspace" => {
+                        i += 1;
+                        workspace = rest.get(i).map(PathBuf::from);
+                    }
+                    "--agent" => {
+                        i += 1;
+                        agent = rest.get(i).cloned();
+                    }
+                    "--amount" => {
+                        i += 1;
+                        amount = rest.get(i).and_then(|s| s.parse::<u64>().ok());
+                    }
+                    "--cleanup-reserve" => {
+                        i += 1;
+                        if let Some(v) = rest.get(i).and_then(|s| s.parse::<u64>().ok()) {
+                            cleanup_reserve = v;
+                        }
+                    }
+                    "--final-turn-reserve" => {
+                        i += 1;
+                        if let Some(v) = rest.get(i).and_then(|s| s.parse::<u64>().ok()) {
+                            final_turn_reserve = v;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            let (Some(p), Some(w), Some(a), Some(amt)) = (profile, workspace, agent, amount) else {
+                eprintln!(
+                    "usage: hosted-plane workspace-budget-carve --profile <dir> --workspace <dir> --agent <name> --amount <n> [--cleanup-reserve <n>] [--final-turn-reserve <n>]"
+                );
+                return ExitCode::from(2);
+            };
+            emit_workflow_result(workspace_budget_carve(
+                &p,
+                &w,
+                &a,
+                amt,
+                cleanup_reserve,
+                final_turn_reserve,
+            ))
+        }
+        "workspace-lease" => {
+            let Some((sub, sub_rest)) = rest.split_first() else {
+                eprintln!(
+                    "usage: hosted-plane workspace-lease <acquire|release|list> --profile <dir> ..."
+                );
+                return ExitCode::from(2);
+            };
+            let mut profile: Option<PathBuf> = None;
+            let mut workspace: Option<PathBuf> = None;
+            let mut agent: Option<String> = None;
+            let mut path: Option<String> = None;
+            let mut reason = String::new();
+            let mut i = 0;
+            while i < sub_rest.len() {
+                match sub_rest[i].as_str() {
+                    "--profile" => {
+                        i += 1;
+                        profile = sub_rest.get(i).map(PathBuf::from);
+                    }
+                    "--workspace" => {
+                        i += 1;
+                        workspace = sub_rest.get(i).map(PathBuf::from);
+                    }
+                    "--agent" => {
+                        i += 1;
+                        agent = sub_rest.get(i).cloned();
+                    }
+                    "--path" => {
+                        i += 1;
+                        path = sub_rest.get(i).cloned();
+                    }
+                    "--reason" => {
+                        i += 1;
+                        if let Some(v) = sub_rest.get(i) {
+                            reason = v.clone();
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            match sub.as_str() {
+                "acquire" => {
+                    let (Some(p), Some(w), Some(a), Some(rel)) =
+                        (profile, workspace, agent, path)
+                    else {
+                        eprintln!(
+                            "usage: hosted-plane workspace-lease acquire --profile <dir> --workspace <dir> --agent <name> --path <rel> [--reason <str>]"
+                        );
+                        return ExitCode::from(2);
+                    };
+                    emit_workflow_result(workspace_lease_acquire(&p, &w, &a, &rel, &reason))
+                }
+                "release" => {
+                    let (Some(p), Some(w), Some(a), Some(rel)) =
+                        (profile, workspace, agent, path)
+                    else {
+                        eprintln!(
+                            "usage: hosted-plane workspace-lease release --profile <dir> --workspace <dir> --agent <name> --path <rel>"
+                        );
+                        return ExitCode::from(2);
+                    };
+                    emit_workflow_result(workspace_lease_release(&p, &w, &a, &rel))
+                }
+                "list" => {
+                    let Some(p) = profile else {
+                        eprintln!("usage: hosted-plane workspace-lease list --profile <dir>");
+                        return ExitCode::from(2);
+                    };
+                    emit_workflow_result(workspace_lease_list(&p))
+                }
+                other => {
+                    eprintln!("unknown workspace-lease action `{other}`");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        "workspace-edit" => {
+            let mut profile: Option<PathBuf> = None;
+            let mut workspace: Option<PathBuf> = None;
+            let mut agent: Option<String> = None;
+            let mut path: Option<String> = None;
+            let mut content: Option<String> = None;
+            let mut content_file: Option<PathBuf> = None;
+            let mut cost: u64 = 1;
+            let mut idempotency_key: Option<String> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--profile" => {
+                        i += 1;
+                        profile = rest.get(i).map(PathBuf::from);
+                    }
+                    "--workspace" => {
+                        i += 1;
+                        workspace = rest.get(i).map(PathBuf::from);
+                    }
+                    "--agent" => {
+                        i += 1;
+                        agent = rest.get(i).cloned();
+                    }
+                    "--path" => {
+                        i += 1;
+                        path = rest.get(i).cloned();
+                    }
+                    "--content" => {
+                        i += 1;
+                        content = rest.get(i).cloned();
+                    }
+                    "--content-file" => {
+                        i += 1;
+                        content_file = rest.get(i).map(PathBuf::from);
+                    }
+                    "--cost" => {
+                        i += 1;
+                        match parse_u64_arg("--cost", rest.get(i)) {
+                            Ok(v) => cost = v,
+                            Err(msg) => {
+                                eprintln!("{msg}");
+                                return ExitCode::from(2);
+                            }
+                        }
+                    }
+                    "--idempotency-key" => {
+                        i += 1;
+                        idempotency_key = rest.get(i).cloned();
+                    }
+                    other => {
+                        eprintln!("unknown workspace-edit flag `{other}`");
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 1;
+            }
+            let (Some(p), Some(w), Some(a), Some(rel)) = (profile, workspace, agent, path) else {
+                eprintln!(
+                    "usage: hosted-plane workspace-edit --profile <dir> --workspace <dir> --agent <name> --path <rel> (--content <str> | --content-file <file>) [--cost <n>] [--idempotency-key <k>]"
+                );
+                return ExitCode::from(2);
+            };
+            let bytes = match (content, content_file) {
+                (Some(s), None) => s.into_bytes(),
+                (None, Some(src)) => match fs::read(&src) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!("failed to read --content-file {}: {e}", src.display());
+                        return ExitCode::from(2);
+                    }
+                },
+                _ => {
+                    eprintln!("provide exactly one of --content or --content-file");
+                    return ExitCode::from(2);
+                }
+            };
+            emit_workflow_result(workspace_edit(
+                &p,
+                &w,
+                &a,
+                &rel,
+                &bytes,
+                cost,
+                idempotency_key.as_deref(),
+            ))
+        }
+        "workspace-undo" => {
+            let mut profile: Option<PathBuf> = None;
+            let mut workspace: Option<PathBuf> = None;
+            let mut actor = String::from("operator");
+            let mut filter_agent: Option<String> = None;
+            let mut to_seq: Option<u64> = None;
+            let mut force = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--profile" => {
+                        i += 1;
+                        profile = rest.get(i).map(PathBuf::from);
+                    }
+                    "--workspace" => {
+                        i += 1;
+                        workspace = rest.get(i).map(PathBuf::from);
+                    }
+                    "--actor" => {
+                        i += 1;
+                        if let Some(v) = rest.get(i) {
+                            actor = v.clone();
+                        }
+                    }
+                    "--agent" => {
+                        i += 1;
+                        filter_agent = rest.get(i).cloned();
+                    }
+                    "--to-seq" => {
+                        i += 1;
+                        match parse_u64_arg("--to-seq", rest.get(i)) {
+                            Ok(v) => to_seq = Some(v),
+                            Err(msg) => {
+                                eprintln!("{msg}");
+                                return ExitCode::from(2);
+                            }
+                        }
+                    }
+                    "--force" => {
+                        force = true;
+                    }
+                    other => {
+                        eprintln!("unknown workspace-undo flag `{other}`");
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 1;
+            }
+            let (Some(p), Some(w)) = (profile, workspace) else {
+                eprintln!(
+                    "usage: hosted-plane workspace-undo --profile <dir> --workspace <dir> [--actor <name>] [--agent <name>] [--to-seq <n>] [--force]"
+                );
+                return ExitCode::from(2);
+            };
+            emit_workflow_result(workspace_undo(
+                &p,
+                &w,
+                &actor,
+                filter_agent.as_deref(),
+                to_seq,
+                force,
+            ))
+        }
+        "workspace-situation" => {
+            let mut profile: Option<PathBuf> = None;
+            let mut workspace: Option<PathBuf> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--profile" => {
+                        i += 1;
+                        profile = rest.get(i).map(PathBuf::from);
+                    }
+                    "--workspace" => {
+                        i += 1;
+                        workspace = rest.get(i).map(PathBuf::from);
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            let (Some(p), Some(w)) = (profile, workspace) else {
+                eprintln!(
+                    "usage: hosted-plane workspace-situation --profile <dir> --workspace <dir>"
+                );
+                return ExitCode::from(2);
+            };
+            emit_workflow_result(workspace_situation(&p, &w))
+        }
+        "workspace-atlas" => {
+            let mut profile: Option<PathBuf> = None;
+            let mut kind: Option<String> = None;
+            let mut agent: Option<String> = None;
+            let mut path: Option<String> = None;
+            let mut reset_view = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--profile" => {
+                        i += 1;
+                        profile = rest.get(i).map(PathBuf::from);
+                    }
+                    "--kind" => {
+                        i += 1;
+                        kind = rest.get(i).cloned();
+                    }
+                    "--agent" => {
+                        i += 1;
+                        agent = rest.get(i).cloned();
+                    }
+                    "--path" => {
+                        i += 1;
+                        path = rest.get(i).cloned();
+                    }
+                    "--reset-view" => {
+                        reset_view = true;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            let Some(p) = profile else {
+                eprintln!(
+                    "usage: hosted-plane workspace-atlas --profile <dir> [--kind <k>] [--agent <name>] [--path <substr>] [--reset-view]"
+                );
+                return ExitCode::from(2);
+            };
+            emit_workflow_result(workspace_atlas_query(
+                &p,
+                kind.as_deref(),
+                agent.as_deref(),
+                path.as_deref(),
+                reset_view,
+            ))
+        }
+        "workspace-swarm" => {
+            let mut profile: Option<PathBuf> = None;
+            let mut workspace: Option<PathBuf> = None;
+            let mut agents: usize = 3;
+            let mut budget: u64 = 1000;
+            let mut keep_edits = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--profile" => {
+                        i += 1;
+                        profile = rest.get(i).map(PathBuf::from);
+                    }
+                    "--workspace" => {
+                        i += 1;
+                        workspace = rest.get(i).map(PathBuf::from);
+                    }
+                    "--agents" => {
+                        i += 1;
+                        match parse_u64_arg("--agents", rest.get(i)) {
+                            Ok(v) => agents = v as usize,
+                            Err(msg) => {
+                                eprintln!("{msg}");
+                                return ExitCode::from(2);
+                            }
+                        }
+                    }
+                    "--budget" => {
+                        i += 1;
+                        match parse_u64_arg("--budget", rest.get(i)) {
+                            Ok(v) => budget = v,
+                            Err(msg) => {
+                                eprintln!("{msg}");
+                                return ExitCode::from(2);
+                            }
+                        }
+                    }
+                    "--keep-edits" => {
+                        keep_edits = true;
+                    }
+                    other => {
+                        eprintln!("unknown workspace-swarm flag `{other}`");
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 1;
+            }
+            let (Some(p), Some(w)) = (profile, workspace) else {
+                eprintln!(
+                    "usage: hosted-plane workspace-swarm --profile <dir> --workspace <dir> [--agents <n>] [--budget <n>] [--keep-edits]"
+                );
+                return ExitCode::from(2);
+            };
+            emit_workflow_result(workspace_swarm_run(&p, &w, agents, budget, !keep_edits))
+        }
         other => {
             eprintln!("unknown subcommand `{other}`");
             ExitCode::from(2)
+        }
+    }
+}
+
+fn parse_u64_arg(flag: &str, raw: Option<&String>) -> Result<u64, String> {
+    let s = raw.ok_or_else(|| format!("missing integer value for {flag}"))?;
+    s.parse::<u64>()
+        .map_err(|_| format!("invalid unsigned integer `{s}` for {flag}"))
+}
+
+fn emit_workflow_result(res: Result<hosted_plane::json::JsonValue, WorkflowError>) -> ExitCode {
+    match res {
+        Ok(env) => {
+            println!("{}", env.to_canonical_string());
+            if env.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        Err(err) => {
+            println!("{}", err.to_envelope().to_canonical_string());
+            ExitCode::from(1)
         }
     }
 }

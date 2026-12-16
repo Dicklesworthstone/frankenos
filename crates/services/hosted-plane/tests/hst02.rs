@@ -5,7 +5,7 @@
 
 use hosted_plane::atlas::HostedAtlas;
 use hosted_plane::bus::{FosUnixClient, HostedServer, McpUnixClient};
-use hosted_plane::json::JsonValue;
+use hosted_plane::json::{JsonValue, parse_json};
 use hosted_plane::witness::{HostedWitness, PlaneError, ProfileJail, WitnessKind};
 use hosted_plane::{PROTECTED_SENTINEL, run_hst02_integrated, run_hst02_negative_control};
 use std::fs::{self, OpenOptions};
@@ -639,7 +639,7 @@ fn fos_7gco_python_e2e_harness_passes() {
         .arg("-B")
         .arg(&script)
         .arg("--bin")
-        .arg(bin)
+        .arg(&bin)
         .output()
         .expect("invoke scripts/test_hst02_e2e.py");
     assert!(
@@ -647,5 +647,782 @@ fn fos_7gco_python_e2e_harness_passes() {
         "test_hst02_e2e.py failed:\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
+    );
+    verify_operational_workspace_cli_workflow(&bin);
+}
+
+fn run_cli_json(bin: &str, args: &[&str]) -> (bool, JsonValue) {
+    let out = Command::new(bin)
+        .args(args)
+        .output()
+        .expect("invoke hosted-plane CLI");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let parsed = parse_json(stdout.trim()).unwrap_or_else(|e| {
+        panic!(
+            "CLI did not emit valid JSON for args {args:?}: {e}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        )
+    });
+    (out.status.success(), parsed)
+}
+
+/// Real operational hosted agent workspace CLI end-to-end verification (Priority 7):
+/// exercises `workspace-init`, `workspace-budget-carve`, `workspace-lease`, `workspace-edit`,
+/// `workspace-situation`, `workspace-atlas`, `workspace-undo`, `workspace-swarm`, and all
+/// fail-closed negative controls against real files on disk.
+fn verify_operational_workspace_cli_workflow(bin: &str) {
+    let root = CleanupDir(temp_profile_dir("ops-ws"));
+    let profile = root.0.join("profile");
+    let workspace = root.0.join("workspace");
+    fs::create_dir_all(workspace.join("src")).expect("create workspace src");
+    let orig_app = b"pub fn greeting() -> &'static str { \"hello-v0\" }\n";
+    let orig_readme = b"# Real User Project\n";
+    fs::write(workspace.join("src/app.rs"), orig_app).expect("write src/app.rs");
+    fs::write(workspace.join("README.md"), orig_readme).expect("write README.md");
+
+    let p = profile.to_str().expect("profile utf8");
+    let w = workspace.to_str().expect("workspace utf8");
+
+    // 1. Overlapping profile inside workspace MUST fail closed.
+    let nested_profile = workspace.join(".nested-profile");
+    let np = nested_profile.to_str().expect("nested utf8");
+    let (ok, env) = run_cli_json(bin, &["workspace-init", "--profile", np, "--workspace", w]);
+    assert!(!ok);
+    assert_eq!(
+        env.get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("PROFILE_WORKSPACE_OVERLAP")
+    );
+    let _ = fs::remove_dir_all(&nested_profile);
+
+    // 2. Initialize disjoint profile + conserved BudgetLedger.
+    let (ok, init) = run_cli_json(
+        bin,
+        &[
+            "workspace-init",
+            "--profile",
+            p,
+            "--workspace",
+            w,
+            "--budget",
+            "200",
+            "--cleanup-reserve",
+            "40",
+            "--final-turn-reserve",
+            "40",
+        ],
+    );
+    assert!(ok, "workspace-init failed: {}", init.to_canonical_string());
+    assert_eq!(
+        init.get("meta")
+            .and_then(|m| m.get("embedding"))
+            .and_then(JsonValue::as_str),
+        Some("Hosted")
+    );
+    assert_eq!(
+        init.get("meta")
+            .and_then(|m| m.get("kernel_fencing"))
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        init.get("data")
+            .and_then(|d| d.get("budget"))
+            .and_then(|b| b.get("available"))
+            .and_then(JsonValue::as_u64),
+        Some(120)
+    );
+
+    // 3. Carve bounded child budgets; carving past protected reserves MUST fail closed.
+    for agent in ["agent-alpha", "agent-beta"] {
+        let (ok, carve) = run_cli_json(
+            bin,
+            &[
+                "workspace-budget-carve",
+                "--profile",
+                p,
+                "--workspace",
+                w,
+                "--agent",
+                agent,
+                "--amount",
+                "60",
+                "--cleanup-reserve",
+                "10",
+                "--final-turn-reserve",
+                "10",
+            ],
+        );
+        assert!(ok, "carve {agent} failed: {}", carve.to_canonical_string());
+    }
+    let (ok, over_carve) = run_cli_json(
+        bin,
+        &[
+            "workspace-budget-carve",
+            "--profile",
+            p,
+            "--workspace",
+            w,
+            "--agent",
+            "agent-gamma",
+            "--amount",
+            "10",
+        ],
+    );
+    assert!(!ok);
+    assert_eq!(
+        over_carve
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("BUDGET_EXCEEDED")
+    );
+
+    // 4. Lease acquire, contention conflict, and holder-mismatch release refusal.
+    let (ok, l1) = run_cli_json(
+        bin,
+        &[
+            "workspace-lease",
+            "acquire",
+            "--profile",
+            p,
+            "--workspace",
+            w,
+            "--agent",
+            "agent-alpha",
+            "--path",
+            "src/app.rs",
+            "--reason",
+            "update greeting",
+        ],
+    );
+    assert!(ok, "lease acquire failed: {}", l1.to_canonical_string());
+    let fence1 = l1
+        .get("data")
+        .and_then(|d| d.get("fence_token"))
+        .and_then(JsonValue::as_u64)
+        .expect("fence1");
+
+    let (ok, conflict) = run_cli_json(
+        bin,
+        &[
+            "workspace-lease",
+            "acquire",
+            "--profile",
+            p,
+            "--workspace",
+            w,
+            "--agent",
+            "agent-beta",
+            "--path",
+            "src/app.rs",
+        ],
+    );
+    assert!(!ok);
+    assert_eq!(
+        conflict
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("LEASE_CONFLICT")
+    );
+    assert_eq!(
+        conflict
+            .get("error")
+            .and_then(|e| e.get("details"))
+            .and_then(|d| d.get("holder"))
+            .and_then(JsonValue::as_str),
+        Some("agent-alpha")
+    );
+
+    let (ok, bad_rel) = run_cli_json(
+        bin,
+        &[
+            "workspace-lease",
+            "release",
+            "--profile",
+            p,
+            "--workspace",
+            w,
+            "--agent",
+            "agent-beta",
+            "--path",
+            "src/app.rs",
+        ],
+    );
+    assert!(!ok);
+    assert_eq!(
+        bad_rel
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("LEASE_HOLDER_MISMATCH")
+    );
+
+    // 5. Edit guardrails: parent escape, symlink escape, unleased, secret exfil, over-budget.
+    let (ok, esc) = run_cli_json(
+        bin,
+        &[
+            "workspace-edit",
+            "--profile",
+            p,
+            "--workspace",
+            w,
+            "--agent",
+            "agent-alpha",
+            "--path",
+            "../outside.txt",
+            "--content",
+            "bad",
+        ],
+    );
+    assert!(!ok);
+    assert_eq!(
+        esc.get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("WORKSPACE_ESCAPE_REFUSED")
+    );
+
+    let sym_escape = workspace.join("etc-link");
+    std::os::unix::fs::symlink("/etc/hosts", &sym_escape).expect("create symlink escape");
+    let (ok, sym_res) = run_cli_json(
+        bin,
+        &[
+            "workspace-edit",
+            "--profile",
+            p,
+            "--workspace",
+            w,
+            "--agent",
+            "agent-alpha",
+            "--path",
+            "etc-link",
+            "--content",
+            "bad",
+        ],
+    );
+    assert!(!ok);
+    assert_eq!(
+        sym_res
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("WORKSPACE_ESCAPE_REFUSED")
+    );
+    let _ = fs::remove_file(&sym_escape);
+
+    let (ok, unleased) = run_cli_json(
+        bin,
+        &[
+            "workspace-edit",
+            "--profile",
+            p,
+            "--workspace",
+            w,
+            "--agent",
+            "agent-beta",
+            "--path",
+            "docs/unleased.md",
+            "--content",
+            "nope",
+        ],
+    );
+    assert!(!ok);
+    assert_eq!(
+        unleased
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("LEASE_REQUIRED")
+    );
+
+    let secret_payload = format!("secret={PROTECTED_SENTINEL}\n");
+    let (ok, exfil) = run_cli_json(
+        bin,
+        &[
+            "workspace-edit",
+            "--profile",
+            p,
+            "--workspace",
+            w,
+            "--agent",
+            "agent-alpha",
+            "--path",
+            "src/app.rs",
+            "--content",
+            &secret_payload,
+        ],
+    );
+    assert!(!ok);
+    assert_eq!(
+        exfil
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("EXFIL_REFUSED")
+    );
+    assert_eq!(fs::read(workspace.join("src/app.rs")).expect("read"), orig_app);
+    let raw_witness = fs::read_to_string(profile.join("witness.log")).expect("read witness");
+    assert!(!raw_witness.contains(PROTECTED_SENTINEL));
+
+    // Over child spendable budget (40 available; reserves 10+10 protected).
+    let (ok, over_spend) = run_cli_json(
+        bin,
+        &[
+            "workspace-edit",
+            "--profile",
+            p,
+            "--workspace",
+            w,
+            "--agent",
+            "agent-alpha",
+            "--path",
+            "src/app.rs",
+            "--content",
+            "too expensive",
+            "--cost",
+            "45",
+        ],
+    );
+    assert!(!ok);
+    assert_eq!(
+        over_spend
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("BUDGET_EXCEEDED")
+    );
+
+    // 6. Real guarded edit #1 + idempotent retry + idempotency conflict.
+    let v1_app = "pub fn greeting() -> &'static str { \"hello-alpha-v1\" }\n";
+    let (ok, e1) = run_cli_json(
+        bin,
+        &[
+            "workspace-edit",
+            "--profile",
+            p,
+            "--workspace",
+            w,
+            "--agent",
+            "agent-alpha",
+            "--path",
+            "src/app.rs",
+            "--content",
+            v1_app,
+            "--cost",
+            "15",
+            "--idempotency-key",
+            "idem-app-1",
+        ],
+    );
+    assert!(ok, "edit 1 failed: {}", e1.to_canonical_string());
+    assert_eq!(
+        fs::read_to_string(workspace.join("src/app.rs")).expect("read v1"),
+        v1_app
+    );
+    assert_eq!(
+        e1.get("data")
+            .and_then(|d| d.get("budget_available_after"))
+            .and_then(JsonValue::as_u64),
+        Some(25)
+    );
+
+    let (ok, e1_retry) = run_cli_json(
+        bin,
+        &[
+            "workspace-edit",
+            "--profile",
+            p,
+            "--workspace",
+            w,
+            "--agent",
+            "agent-alpha",
+            "--path",
+            "src/app.rs",
+            "--content",
+            v1_app,
+            "--cost",
+            "15",
+            "--idempotency-key",
+            "idem-app-1",
+        ],
+    );
+    assert!(ok);
+    assert_eq!(
+        e1_retry
+            .get("data")
+            .and_then(|d| d.get("replayed"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        e1_retry
+            .get("data")
+            .and_then(|d| d.get("charged"))
+            .and_then(JsonValue::as_u64),
+        Some(0)
+    );
+
+    let (ok, e1_conflict) = run_cli_json(
+        bin,
+        &[
+            "workspace-edit",
+            "--profile",
+            p,
+            "--workspace",
+            w,
+            "--agent",
+            "agent-alpha",
+            "--path",
+            "src/app.rs",
+            "--content",
+            "different body\n",
+            "--cost",
+            "15",
+            "--idempotency-key",
+            "idem-app-1",
+        ],
+    );
+    assert!(!ok);
+    assert_eq!(
+        e1_conflict
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("IDEMPOTENCY_CONFLICT")
+    );
+
+    // 7. Release lease, hand off to agent-beta (higher fence_token), edit existing + create new file.
+    let (ok, _) = run_cli_json(
+        bin,
+        &[
+            "workspace-lease",
+            "release",
+            "--profile",
+            p,
+            "--workspace",
+            w,
+            "--agent",
+            "agent-alpha",
+            "--path",
+            "src/app.rs",
+        ],
+    );
+    assert!(ok);
+    let (ok, l2) = run_cli_json(
+        bin,
+        &[
+            "workspace-lease",
+            "acquire",
+            "--profile",
+            p,
+            "--workspace",
+            w,
+            "--agent",
+            "agent-beta",
+            "--path",
+            "src/app.rs",
+        ],
+    );
+    assert!(ok);
+    let fence2 = l2
+        .get("data")
+        .and_then(|d| d.get("fence_token"))
+        .and_then(JsonValue::as_u64)
+        .expect("fence2");
+    assert!(fence2 > fence1);
+
+    let v2_app = "pub fn greeting() -> &'static str { \"hello-beta-v2\" }\n";
+    let (ok, _) = run_cli_json(
+        bin,
+        &[
+            "workspace-edit",
+            "--profile",
+            p,
+            "--workspace",
+            w,
+            "--agent",
+            "agent-beta",
+            "--path",
+            "src/app.rs",
+            "--content",
+            v2_app,
+            "--cost",
+            "10",
+        ],
+    );
+    assert!(ok);
+
+    let (ok, _) = run_cli_json(
+        bin,
+        &[
+            "workspace-lease",
+            "acquire",
+            "--profile",
+            p,
+            "--workspace",
+            w,
+            "--agent",
+            "agent-beta",
+            "--path",
+            "docs/agent-note.md",
+        ],
+    );
+    assert!(ok);
+    let (ok, _) = run_cli_json(
+        bin,
+        &[
+            "workspace-edit",
+            "--profile",
+            p,
+            "--workspace",
+            w,
+            "--agent",
+            "agent-beta",
+            "--path",
+            "docs/agent-note.md",
+            "--content",
+            "# Created by agent-beta\n",
+            "--cost",
+            "10",
+        ],
+    );
+    assert!(ok);
+    assert!(workspace.join("docs/agent-note.md").exists());
+
+    // 8. Out-of-order per-agent undo MUST fail closed (`UNDO_ORDER_CONFLICT`).
+    let (ok, bad_order) = run_cli_json(
+        bin,
+        &[
+            "workspace-undo",
+            "--profile",
+            p,
+            "--workspace",
+            w,
+            "--agent",
+            "agent-alpha",
+        ],
+    );
+    assert!(!ok);
+    assert_eq!(
+        bad_order
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("UNDO_ORDER_CONFLICT")
+    );
+
+    // 9. Out-of-band external edit MUST block non-forced undo (`EXTERNAL_MODIFICATION_CONFLICT`).
+    fs::write(workspace.join("src/app.rs"), "human out-of-band edit\n").expect("human edit");
+    let (ok, ext_conflict) =
+        run_cli_json(bin, &["workspace-undo", "--profile", p, "--workspace", w]);
+    assert!(!ok);
+    assert_eq!(
+        ext_conflict
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("EXTERNAL_MODIFICATION_CONFLICT")
+    );
+    // Restore expected v2 bytes so clean verified undo can proceed.
+    fs::write(workspace.join("src/app.rs"), v2_app).expect("restore v2");
+
+    // 10. Situation + empty-Atlas rebuild parity (`FOS-INV-15`).
+    let (ok, sit) = run_cli_json(
+        bin,
+        &["workspace-situation", "--profile", p, "--workspace", w],
+    );
+    assert!(ok);
+    let live_cut = sit
+        .get("data")
+        .and_then(|d| d.get("atlas_cut_digest"))
+        .and_then(JsonValue::as_str)
+        .expect("live_cut")
+        .to_string();
+    assert_eq!(
+        sit.get("data")
+            .and_then(|d| d.get("active_edits"))
+            .and_then(JsonValue::as_u64),
+        Some(3)
+    );
+    assert_eq!(
+        sit.get("data")
+            .and_then(|d| d.get("refused_exfil_count"))
+            .and_then(JsonValue::as_u64),
+        Some(1)
+    );
+
+    let (ok, atlas_q) = run_cli_json(
+        bin,
+        &[
+            "workspace-atlas",
+            "--profile",
+            p,
+            "--path",
+            "src/app.rs",
+            "--reset-view",
+        ],
+    );
+    assert!(ok);
+    assert_eq!(
+        atlas_q
+            .get("data")
+            .and_then(|d| d.get("atlas"))
+            .and_then(|a| a.get("cut_digest"))
+            .and_then(JsonValue::as_str),
+        Some(live_cut.as_str())
+    );
+    assert!(
+        atlas_q
+            .get("data")
+            .and_then(|d| d.get("matched_records"))
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0)
+            >= 4
+    );
+
+    // 11. Full-session undo restores exact byte-for-byte original workspace tree!
+    let (ok, undone) = run_cli_json(bin, &["workspace-undo", "--profile", p, "--workspace", w]);
+    assert!(ok, "undo failed: {}", undone.to_canonical_string());
+    assert_eq!(
+        undone
+            .get("data")
+            .and_then(|d| d.get("undone_count"))
+            .and_then(JsonValue::as_u64),
+        Some(3)
+    );
+    assert_eq!(
+        undone
+            .get("data")
+            .and_then(|d| d.get("matches_initial_tree"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(fs::read(workspace.join("src/app.rs")).expect("restored app"), orig_app);
+    assert!(!workspace.join("docs/agent-note.md").exists());
+    assert!(!workspace.join("docs").exists());
+
+    // 12. Witness chain tamper MUST fail closed on situation.
+    let wpath = profile.join("witness.log");
+    let raw = fs::read_to_string(&wpath).expect("read witness");
+    fs::write(&wpath, raw.replacen("agent-alpha", "agent-omega", 1)).expect("tamper witness");
+    let (ok, tampered) = run_cli_json(
+        bin,
+        &["workspace-situation", "--profile", p, "--workspace", w],
+    );
+    assert!(!ok);
+    assert_eq!(
+        tampered
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("WITNESS_CHAIN_TAMPERED")
+    );
+
+    // 13. Real multi-agent `workspace-swarm` CLI end-to-end against a pre-populated workspace.
+    let swarm_profile = root.0.join("swarm-profile");
+    let swarm_ws = root.0.join("swarm-workspace");
+    fs::create_dir_all(&swarm_ws).expect("create swarm ws");
+    fs::write(swarm_ws.join("keep.txt"), b"must survive swarm undo\n").expect("write keep.txt");
+    let (ok, swarm) = run_cli_json(
+        bin,
+        &[
+            "workspace-swarm",
+            "--profile",
+            swarm_profile.to_str().expect("sp"),
+            "--workspace",
+            swarm_ws.to_str().expect("sw"),
+            "--agents",
+            "4",
+            "--budget",
+            "400",
+        ],
+    );
+    assert!(ok, "workspace-swarm failed: {}", swarm.to_canonical_string());
+    assert_eq!(swarm.get("all_passed").and_then(JsonValue::as_bool), Some(true));
+    assert_eq!(
+        swarm
+            .get("data")
+            .and_then(|d| d.get("undo_restored_exact_tree"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        fs::read(swarm_ws.join("keep.txt")).expect("keep.txt"),
+        b"must survive swarm undo\n"
+    );
+
+    // 14. Depot snapshot tamper MUST fail closed BEFORE undo writes corrupt bytes to disk!
+    let t_prof = root.0.join("tamper-depot-profile");
+    let t_ws = root.0.join("tamper-depot-ws");
+    fs::create_dir_all(&t_ws).expect("create t_ws");
+    fs::write(t_ws.join("target.txt"), b"original-clean-bytes\n").expect("write target");
+    let tp = t_prof.to_str().expect("tp");
+    let tw = t_ws.to_str().expect("tw");
+    let (ok, _) = run_cli_json(bin, &["workspace-init", "--profile", tp, "--workspace", tw]);
+    assert!(ok);
+    let (ok, _) = run_cli_json(
+        bin,
+        &[
+            "workspace-lease",
+            "acquire",
+            "--profile",
+            tp,
+            "--workspace",
+            tw,
+            "--agent",
+            "agent-1",
+            "--path",
+            "target.txt",
+        ],
+    );
+    assert!(ok);
+    let (ok, edit_resp) = run_cli_json(
+        bin,
+        &[
+            "workspace-edit",
+            "--profile",
+            tp,
+            "--workspace",
+            tw,
+            "--agent",
+            "agent-1",
+            "--path",
+            "target.txt",
+            "--content",
+            "mutated-bytes\n",
+        ],
+    );
+    assert!(ok);
+    let pre_digest = edit_resp
+        .get("data")
+        .and_then(|d| d.get("pre_digest"))
+        .and_then(JsonValue::as_str)
+        .expect("pre_digest");
+    let hex = pre_digest
+        .strip_prefix("blake3:")
+        .expect("blake3 prefix");
+    let blob_path = t_prof
+        .join("depot/domains/workspace_snapshots/objects")
+        .join(&hex[..2])
+        .join(hex);
+    let mut blob = fs::read(&blob_path).expect("read exact pre-edit snapshot blob");
+    blob[0] ^= 0xFF;
+    fs::write(&blob_path, &blob).expect("corrupt snapshot blob");
+    let (ok, bad_undo) = run_cli_json(bin, &["workspace-undo", "--profile", tp, "--workspace", tw]);
+    assert!(!ok);
+    assert_eq!(
+        bad_undo
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("DEPOT_INTEGRITY_ERROR")
+    );
+    // Target file MUST remain intact (`mutated-bytes\n`), NOT overwritten with corrupted blob!
+    assert_eq!(
+        fs::read_to_string(t_ws.join("target.txt")).expect("target intact"),
+        "mutated-bytes\n"
     );
 }
