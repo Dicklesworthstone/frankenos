@@ -8,10 +8,10 @@ use fos_kernel_crypto::sha256::{Sha256, ct_eq, sha256};
 use crate::bootfs::{decode_bootfs, default_bootfs_entries, encode_bootfs, metadata_root};
 use crate::ed25519_sign::{G0_FIXTURE_TEST_PUBLIC_KEY, public_key_from_seed, sign};
 use crate::gpt::{
-    DEFAULT_IMAGE_SECTORS, LayoutError, SECTOR_SIZE, default_partition_specs, format_minimal_esp,
-    validate_gpt_image, write_gpt_tables,
+    DEFAULT_IMAGE_SECTORS, LayoutError, SECTOR_SIZE, ValidatedGpt, default_partition_specs,
+    format_minimal_esp, validate_gpt_image, write_gpt_tables,
 };
-use crate::journal::{ColdUpdateJournal, SlotId};
+use crate::journal::{ColdUpdateJournal, JOURNAL_SEGMENT_BYTES, JournalError, SlotId};
 
 pub const ENVELOPE_MAGIC: [u8; 16] = *b"FOS-SLOT-ENV-V1\0";
 pub const ENVELOPE_BODY_BYTES: usize = 304;
@@ -168,6 +168,7 @@ pub enum VerifyError {
     BootfsDigestMismatch,
     SidecarFieldMismatch(&'static str),
     WitnessGenesisInvalid(&'static str),
+    InitialJournal(JournalError),
     BuildError(String),
 }
 
@@ -228,6 +229,7 @@ impl std::fmt::Display for VerifyError {
             Self::WitnessGenesisInvalid(reason) => {
                 write!(f, "Witness partition genesis check failed: {reason}")
             }
+            Self::InitialJournal(error) => write!(f, "initial cold journal check failed: {error}"),
             Self::BuildError(msg) => write!(f, "image build error: {msg}"),
         }
     }
@@ -756,27 +758,58 @@ pub fn build_guest_image(spec: &ImageBuildSpec) -> Result<BuiltImage, VerifyErro
     })
 }
 
-/// Fail-closed pre-boot candidate verifier for `SLOT-A` (`REL.01`: `fos-p3h`,
-/// `fos-4877`, `fos-01nn`, `fos-m521`). Delegates to `verify_candidate_slot`.
+/// Check a freshly built REL.01 image, including the initial cold selector.
+/// After installation the selector must come from protected state instead.
 pub fn verify_candidate_image(
     image: &[u8],
     expected_arch: Arch,
     expected_layout_identity: Option<[u8; 32]>,
     trusted_pubkeys: &[[u8; 32]],
     min_floor: u64,
+    journal_key: &[u8; 32],
 ) -> Result<VerifiedCandidate, VerifyError> {
-    verify_candidate_slot(
+    let gpt = validate_gpt_image(image).map_err(VerifyError::Layout)?;
+    let candidate = verify_slot_in_gpt(
         image,
+        &gpt,
         SlotId::SlotA,
         expected_arch,
         expected_layout_identity,
         trusted_pubkeys,
         min_floor,
+    )?;
+    let cold = gpt.partition("COLD-JOURNAL").ok_or(VerifyError::Layout(
+        LayoutError::MissingRequiredPartition("COLD-JOURNAL"),
+    ))?;
+    let start = cold.byte_offset();
+    let partition = &image[start..start + cold.byte_len()];
+    // Derive the selector from the signed payload and floor, independently
+    // of either sector. Slot generation and journal generation are distinct.
+    let initial = ColdUpdateJournal::new_idle(
+        SlotId::SlotA,
+        candidate.payload_sha256,
+        candidate.rollback_counter,
+    );
+    ColdUpdateJournal::recover_selected_from_partition(
+        partition,
+        journal_key,
+        initial.generation,
+        initial.sector_digest(journal_key),
+        min_floor,
     )
+    .map_err(VerifyError::InitialJournal)?;
+    // Recovery above checked that both sectors fit. Only a fresh image
+    // requires an empty spare. A live journal may have publications in flight.
+    if partition[..JOURNAL_SEGMENT_BYTES].iter().any(|&b| b != 0) {
+        return Err(VerifyError::InitialJournal(JournalError::CorruptSegment(
+            "nonempty initial spare".into(),
+        )));
+    }
+    Ok(candidate)
 }
 
-/// Fail-closed pre-boot candidate verifier for an explicit A/B slot (`SlotId::SlotA`
-/// or `SlotId::SlotB`). Validates GPT geometry, `layout_identity`, Ed25519
+/// Verify a staged A/B slot independently of journal selection.
+/// Validates GPT geometry, `layout_identity`, Ed25519
 /// signature via `fos_kernel_crypto::ed25519::verify`, target architecture +
 /// ELF64 `e_machine`, bounded non-overlapping payload/sidecar extents,
 /// non-self-referential sidecar, Build Witness DAG root, deterministic `bootfs`,
@@ -791,7 +824,26 @@ pub fn verify_candidate_slot(
 ) -> Result<VerifiedCandidate, VerifyError> {
     // 1. Validate GPT, Backup GPT, non-overlapping extents, and all 10 §21.3 raw areas.
     let gpt = validate_gpt_image(image).map_err(VerifyError::Layout)?;
+    verify_slot_in_gpt(
+        image,
+        &gpt,
+        slot_id,
+        expected_arch,
+        expected_layout_identity,
+        trusted_pubkeys,
+        min_floor,
+    )
+}
 
+fn verify_slot_in_gpt(
+    image: &[u8],
+    gpt: &ValidatedGpt,
+    slot_id: SlotId,
+    expected_arch: Arch,
+    expected_layout_identity: Option<[u8; 32]>,
+    trusted_pubkeys: &[[u8; 32]],
+    min_floor: u64,
+) -> Result<VerifiedCandidate, VerifyError> {
     // 2. Check expected layout identity BEFORE boot selection (`fos-m521`).
     if let Some(exp_layout) = expected_layout_identity
         && !ct_eq(&exp_layout, &gpt.layout_identity)

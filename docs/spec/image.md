@@ -44,6 +44,20 @@ Unless `--lock` selects another input, hash the repository's `constellation.lock
 embedded at compile time. Build only to a new disposable `.img` or `.raw`
 file. Refuse an existing output before writing any bytes.
 
+For a fresh image, `verify_candidate_image` and `fos-image verify` also
+check the raw `COLD-JOURNAL` partition against the authenticated SLOT-A
+payload. Reconstruct the initial Idle record from its payload digest and
+rollback counter, generation one and the separately supplied journal key.
+Require the selected sector at byte 8192 to match, including its MAC, and
+the spare sector at byte zero to be blank. Never infer a selector from
+disk. The CLI uses a public disposable-image key for this consistency
+check. It cannot authorize a boot.
+
+Use `verify_candidate_slot` to check a staged slot independently of boot
+selection. After installation use the [published selector](boot.md#cold-selector-recovery-ucr-20-fos-8anmv)
+for recovery. An intact older sector cannot replace a lost selected debit.
+An unpublished newer spare does not supersede the selected record.
+
 * **`GptDiskImage` (`src/gpt.rs`):** 512-byte sector disposable loop image carrying Protective MBR (LBA 0), Primary GPT Header (LBA 1) + 128-entry Partition Array (LBAs 2..34), all 10 §21.3 partitions (`ESP-A`, `ESP-B`, `SLOT-A`, `SLOT-B`, `COLD-JOURNAL`, `WARM-JOURNAL`, `WITNESS`, `PRE-ROOT-VAULT`, `RECOVERY-LOG`, `DATA`), and Backup Partition Array + Backup GPT Header at `last_lba`. `layout_identity` is the SHA-256 digest of the canonical sorted GPT partition geometry table.
 * **`BootfsArchive` (`src/bootfs.rs`):** Deterministic read-only `FOSBFS01` archive of sorted entries with zero timestamps, embedding `/etc/os-release`, `/boot/constellation.lock.sha256`, `/boot/trust-roots.bin`, and early service manifests (`init`, `devd`, `blockd`, `witnessd`, `secretd`, `ffsd`).
 * **`DetachedSidecar` & `SignedSlotEnvelope` (`src/candidate.rs`):** Stored inside a raw slot at non-overlapping bounded offsets `[envelope | payload | sidecar]`. The sidecar is excluded from the measured payload digest and MUST NOT contain its enclosing envelope digest. The outer envelope is signed with RFC 8032 Ed25519 (`src/ed25519_sign.rs`) by a role-scoped channel key and verified independently by `fos_kernel_crypto::ed25519::verify`.

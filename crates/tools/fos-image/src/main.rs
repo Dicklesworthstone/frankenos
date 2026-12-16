@@ -171,7 +171,14 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
         .ok_or("invalid --arch")?;
     let bytes = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let pk = public_key_from_seed(&DEFAULT_CHANNEL_SEED);
-    match verify_candidate_image(&bytes, arch, expected_layout, &[pk], min_floor) {
+    match verify_candidate_image(
+        &bytes,
+        arch,
+        expected_layout,
+        &[pk],
+        min_floor,
+        &DEFAULT_JOURNAL_KEY,
+    ) {
         Ok(v) => {
             println!(
                 "{{\"status\":\"passed\",\"command\":\"verify\",\"arch\":\"{}\",\"layout_identity\":\"{}\",\"payload_sha256\":\"{}\",\"sidecar_sha256\":\"{}\",\"rollback_counter\":{},\"bootfs_entries\":{},\"bootfs_root_blake3\":\"{}\"}}",
@@ -199,6 +206,9 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
 fn cmd_rel01(case_id: &str) -> Result<(), String> {
     let lock_sha = sha256(b"constellation.lock:rel01-fixture-v1");
     let pk = public_key_from_seed(&DEFAULT_CHANNEL_SEED);
+    let verify = |image: &[u8], arch, layout| {
+        verify_candidate_image(image, arch, layout, &[pk], 1, &DEFAULT_JOURNAL_KEY)
+    };
 
     match case_id {
         "fos-p3h-generate-both-arches-and-reject-swapped-payloads" => {
@@ -207,21 +217,21 @@ fn cmd_rel01(case_id: &str) -> Result<(), String> {
             let arm = build_guest_image(&default_spec(Arch::Aarch64, lock_sha, 0x10))
                 .map_err(|e| e.to_string())?;
 
-            verify_candidate_image(&x86.image_bytes, Arch::X86_64, Some(x86.layout_identity), &[pk], 1)
+            verify(&x86.image_bytes, Arch::X86_64, Some(x86.layout_identity))
                 .map_err(|e| format!("x86_64 control failed: {e}"))?;
-            verify_candidate_image(&arm.image_bytes, Arch::Aarch64, Some(arm.layout_identity), &[pk], 1)
+            verify(&arm.image_bytes, Arch::Aarch64, Some(arm.layout_identity))
                 .map_err(|e| format!("aarch64 control failed: {e}"))?;
 
             // Negative control: exchange assembled architecture payloads and verify each mismatched guest is rejected!
             let swapped_x86_as_arm = matches!(
-                verify_candidate_image(&x86.image_bytes, Arch::Aarch64, None, &[pk], 1),
+                verify(&x86.image_bytes, Arch::Aarch64, None),
                 Err(VerifyError::ArchMismatch {
                     expected: Arch::Aarch64,
                     observed: Arch::X86_64
                 })
             );
             let swapped_arm_as_x86 = matches!(
-                verify_candidate_image(&arm.image_bytes, Arch::X86_64, None, &[pk], 1),
+                verify(&arm.image_bytes, Arch::X86_64, None),
                 Err(VerifyError::ArchMismatch {
                     expected: Arch::X86_64,
                     observed: Arch::Aarch64
@@ -277,8 +287,12 @@ fn cmd_rel01(case_id: &str) -> Result<(), String> {
             if build1.image_bytes != build2.image_bytes || build1.image_sha256 != build2.image_sha256 {
                 return Err("identical rebuild was not byte-for-byte deterministic".into());
             }
-            verify_candidate_image(&build2.image_bytes, Arch::X86_64, Some(build2.layout_identity), &[pk], 1)
-                .map_err(|e| format!("identical rebuild verification failed: {e}"))?;
+            verify(
+                &build2.image_bytes,
+                Arch::X86_64,
+                Some(build2.layout_identity),
+            )
+            .map_err(|e| format!("identical rebuild verification failed: {e}"))?;
 
             // Mutate sidecar_offset in SLOT-A outer envelope without resigning!
             let gpt = validate_gpt_image(&build1.image_bytes).map_err(|e| e.to_string())?;
@@ -289,7 +303,7 @@ fn cmd_rel01(case_id: &str) -> Result<(), String> {
             tampered[off..off + 8].copy_from_slice(&shifted.to_le_bytes());
 
             let tamper_refused = matches!(
-                verify_candidate_image(&tampered, Arch::X86_64, Some(build1.layout_identity), &[pk], 1),
+                verify(&tampered, Arch::X86_64, Some(build1.layout_identity)),
                 Err(VerifyError::SignatureInvalid(_))
             );
             if !tamper_refused {
@@ -311,7 +325,11 @@ fn cmd_rel01(case_id: &str) -> Result<(), String> {
 
             // Negative control: verify signed candidate A against layout_identity B!
             let layout_mismatch_refused = matches!(
-                verify_candidate_image(&img_a.image_bytes, Arch::X86_64, Some(img_b.layout_identity), &[pk], 1),
+                verify(
+                    &img_a.image_bytes,
+                    Arch::X86_64,
+                    Some(img_b.layout_identity)
+                ),
                 Err(VerifyError::LayoutIdentityMismatch { .. })
             );
             if !layout_mismatch_refused {
@@ -339,7 +357,7 @@ fn cmd_rel01(case_id: &str) -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
             j.write_to_partition(&mut jpart, &DEFAULT_JOURNAL_KEY)
                 .map_err(|e| e.to_string())?;
-            let deb = j.debit_attempt_before_launch();
+            let deb = j.debit_attempt_before_launch().map_err(|e| e.to_string())?;
             let debit_ok = matches!(
                 deb,
                 DebitOutcome::LaunchTrial {
@@ -351,19 +369,34 @@ fn cmd_rel01(case_id: &str) -> Result<(), String> {
             let seg = j
                 .write_to_partition(&mut jpart, &DEFAULT_JOURNAL_KEY)
                 .map_err(|e| e.to_string())?;
-            // Corrupt the older segment and verify surviving segment keeps remaining_attempts == 2!
+            let selector = (j.generation, j.sector_digest(&DEFAULT_JOURNAL_KEY));
+            let recover = |partition: &[u8]| {
+                ColdUpdateJournal::recover_selected_from_partition(
+                    partition,
+                    &DEFAULT_JOURNAL_KEY,
+                    selector.0,
+                    selector.1,
+                    1,
+                )
+            };
+            // The spare still authenticates with three attempts. It must
+            // never replace the selected record carrying the first debit.
+            let cur_off = if seg == 0 { 0 } else { 8192 };
+            let mut lost_debit = jpart.clone();
+            lost_debit[cur_off + 20] ^= 0xff;
+            if recover(&lost_debit) != Err(JournalError::RecoveryEnvironmentRequired) {
+                return Err("selected debit loss did not require recovery".into());
+            }
             let old_off = if seg == 0 { 8192 } else { 0 };
             jpart[old_off + 20] ^= 0xff;
-            let rec = ColdUpdateJournal::recover_from_partition(&jpart, &DEFAULT_JOURNAL_KEY, 1)
-                .map_err(|e| e.to_string())?;
-            if !debit_ok || !rec.degraded_single_segment || rec.journal.remaining_attempts != 2 {
+            let rec = recover(&jpart).map_err(|e| e.to_string())?;
+            if !debit_ok || !rec.degraded_single_segment || rec.journal != j {
                 return Err("journal debit or single-segment recovery failed".into());
             }
             // Corrupt surviving segment too -> must require authenticated recovery environment!
-            let cur_off = if seg == 0 { 0 } else { 8192 };
             jpart[cur_off + 20] ^= 0xff;
             let dual_loss_refused = matches!(
-                ColdUpdateJournal::recover_from_partition(&jpart, &DEFAULT_JOURNAL_KEY, 1),
+                recover(&jpart),
                 Err(JournalError::RecoveryEnvironmentRequired)
             );
             if !dual_loss_refused {
@@ -371,7 +404,7 @@ fn cmd_rel01(case_id: &str) -> Result<(), String> {
             }
 
             println!(
-                "{{\"status\":\"passed\",\"unit\":\"fos-m521\",\"case\":\"{case_id}\",\"layout_mismatch_refused\":true,\"invalid_k_refused\":true,\"single_segment_preserved_debit\":true,\"dual_segment_loss_refused\":true,\"expected_layout\":\"{}\",\"candidate_layout\":\"{}\"}}",
+                "{{\"status\":\"passed\",\"unit\":\"fos-m521\",\"case\":\"{case_id}\",\"layout_mismatch_refused\":true,\"invalid_k_refused\":true,\"single_segment_preserved_debit\":true,\"selected_debit_loss_refused\":true,\"dual_segment_loss_refused\":true,\"expected_layout\":\"{}\",\"candidate_layout\":\"{}\"}}",
                 hex_encode(&img_b.layout_identity),
                 hex_encode(&img_a.layout_identity),
             );

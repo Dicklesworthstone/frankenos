@@ -418,6 +418,7 @@ pub fn run_rel01_g3_case(case_id: &str) -> Result<String, String> {
                 Some(built_v1.layout_identity),
                 &[pubkey],
                 1,
+                &spec_v1.journal_key,
             )
             .map_err(|e| e.to_string())?;
 
@@ -441,6 +442,7 @@ pub fn run_rel01_g3_case(case_id: &str) -> Result<String, String> {
                     Some(built_v1.layout_identity),
                     &[pubkey],
                     1,
+                    &spec_v1.journal_key,
                 )
                 .map_err(|e| e.to_string())?;
             }
@@ -455,6 +457,7 @@ pub fn run_rel01_g3_case(case_id: &str) -> Result<String, String> {
                 Some(built_v2.layout_identity),
                 &[pubkey],
                 1,
+                &spec_v2.journal_key,
             )
             .map_err(|e| e.to_string())?;
             let prov_text = fs::read_to_string(&prov_path).map_err(|e| e.to_string())?;

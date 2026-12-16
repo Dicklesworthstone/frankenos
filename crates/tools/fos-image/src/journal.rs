@@ -119,6 +119,7 @@ pub enum JournalError {
     PartitionTooSmall(usize),
     CorruptSegment(String),
     ConflictingGeneration(u64),
+    GenerationExhausted,
     StaleFloorRejected { observed: u64, known_min: u64 },
     RecoveryEnvironmentRequired,
 }
@@ -148,19 +149,26 @@ impl std::fmt::Display for JournalError {
             Self::ConflictingGeneration(g) => {
                 write!(f, "both journal segments claim generation {g} with different payloads")
             }
+            Self::GenerationExhausted => write!(f, "cold journal generation exhausted"),
             Self::StaleFloorRejected { observed, known_min } => write!(
                 f,
                 "surviving journal segment floor {observed} below known minimum floor {known_min}"
             ),
             Self::RecoveryEnvironmentRequired => write!(
                 f,
-                "both cold update journal segments are corrupt; verified recovery environment required"
+                "selected cold journal record unavailable or inconsistent, verified recovery required"
             ),
         }
     }
 }
 
 impl ColdUpdateJournal {
+    pub(crate) fn next_generation(&self) -> Result<u64, JournalError> {
+        self.generation
+            .checked_add(1)
+            .ok_or(JournalError::GenerationExhausted)
+    }
+
     pub fn new_idle(
         committed_slot: SlotId,
         committed_digest: [u8; 32],
@@ -217,6 +225,7 @@ impl ColdUpdateJournal {
             return Err(JournalError::ExcludedFailedTrial(self.excluded_trial_id));
         }
 
+        self.generation = self.next_generation()?;
         self.state = JournalState::Trial;
         self.trial_id = trial_id;
         self.candidate_slot = candidate_slot;
@@ -228,19 +237,19 @@ impl ColdUpdateJournal {
         self.remaining_attempts = DEFAULT_TRIAL_ATTEMPTS;
         self.healthy_credits = 0;
         self.outstanding_boot = false;
-        self.generation = self.generation.saturating_add(1);
         Ok(())
     }
 
-    /// Persist attempt debit BEFORE launching the trial image (`§21.3`, `OQ-38`).
+    /// Prepare an attempt debit. Publish it before launching the trial image.
     /// If all attempts are exhausted without reaching `k` healthy credits, falls
     /// back to `previous_slot` and records the failed trial exclusion.
-    pub fn debit_attempt_before_launch(&mut self) -> DebitOutcome {
+    pub fn debit_attempt_before_launch(&mut self) -> Result<DebitOutcome, JournalError> {
         if self.state != JournalState::Trial {
-            return DebitOutcome::BootCommitted {
+            return Ok(DebitOutcome::BootCommitted {
                 slot: self.committed_slot,
-            };
+            });
         }
+        self.generation = self.next_generation()?;
         if self.remaining_attempts == 0 {
             let failed_id = self.trial_id;
             let failed_digest = self.candidate_digest;
@@ -255,21 +264,19 @@ impl ColdUpdateJournal {
             self.outstanding_boot = false;
             self.excluded_trial_id = failed_id;
             self.excluded_digest = failed_digest;
-            self.generation = self.generation.saturating_add(1);
-            return DebitOutcome::FellBackToCommitted {
+            return Ok(DebitOutcome::FellBackToCommitted {
                 slot: fallback_slot,
                 excluded_trial_id: failed_id,
-            };
+            });
         }
 
         self.remaining_attempts -= 1;
         self.outstanding_boot = true;
-        self.generation = self.generation.saturating_add(1);
-        DebitOutcome::LaunchTrial {
+        Ok(DebitOutcome::LaunchTrial {
             slot: self.candidate_slot,
             trial_id: self.trial_id,
             remaining_attempts: self.remaining_attempts,
-        }
+        })
     }
 
     /// Credit one verified healthy boot of the active trial. Commits the candidate
@@ -287,6 +294,7 @@ impl ColdUpdateJournal {
             return Err(JournalError::TrialIdentityMismatch);
         }
 
+        self.generation = self.next_generation()?;
         self.outstanding_boot = false;
         self.healthy_credits += 1;
         let committed = if self.healthy_credits >= self.required_healthy_boots {
@@ -304,7 +312,6 @@ impl ColdUpdateJournal {
         } else {
             false
         };
-        self.generation = self.generation.saturating_add(1);
         Ok(committed)
     }
 
@@ -466,58 +473,6 @@ impl ColdUpdateJournal {
         let encoded = self.encode_segment(journal_key);
         partition_bytes[off..off + JOURNAL_SEGMENT_BYTES].copy_from_slice(&encoded);
         Ok(seg)
-    }
-
-    /// Recover the newest valid authenticated journal segment from the two-segment
-    /// `COLD-JOURNAL` partition. Never restores spent attempts from an older segment;
-    /// fails closed to `RecoveryEnvironmentRequired` if both segments are corrupt.
-    pub fn recover_from_partition(
-        partition_bytes: &[u8],
-        journal_key: &[u8; 32],
-        known_min_floor: u64,
-    ) -> Result<RecoveredJournal, JournalError> {
-        let min_len = JOURNAL_SEG1_OFFSET + JOURNAL_SEGMENT_BYTES;
-        if partition_bytes.len() < min_len {
-            return Err(JournalError::PartitionTooSmall(partition_bytes.len()));
-        }
-        let r0 = Self::decode_segment(
-            &partition_bytes[JOURNAL_SEG0_OFFSET..JOURNAL_SEG0_OFFSET + JOURNAL_SEGMENT_BYTES],
-            journal_key,
-        );
-        let r1 = Self::decode_segment(
-            &partition_bytes[JOURNAL_SEG1_OFFSET..JOURNAL_SEG1_OFFSET + JOURNAL_SEGMENT_BYTES],
-            journal_key,
-        );
-
-        let (chosen, active_segment, degraded_single_segment) = match (r0, r1) {
-            (Ok(j0), Ok(j1)) => {
-                if j0.generation == j1.generation {
-                    if j0 != j1 {
-                        return Err(JournalError::ConflictingGeneration(j0.generation));
-                    }
-                    (j0, 0, false)
-                } else if j1.generation > j0.generation {
-                    (j1, 1, false)
-                } else {
-                    (j0, 0, false)
-                }
-            }
-            (Ok(j0), Err(_)) => (j0, 0, true),
-            (Err(_), Ok(j1)) => (j1, 1, true),
-            (Err(_), Err(_)) => return Err(JournalError::RecoveryEnvironmentRequired),
-        };
-
-        if chosen.anti_rollback_floor < known_min_floor {
-            return Err(JournalError::StaleFloorRejected {
-                observed: chosen.anti_rollback_floor,
-                known_min: known_min_floor,
-            });
-        }
-        Ok(RecoveredJournal {
-            journal: chosen,
-            active_segment,
-            degraded_single_segment,
-        })
     }
 
     /// Compute the SHA-256 digest of the complete 512-byte encoded sector (including its MAC).
