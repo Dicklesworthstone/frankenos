@@ -347,4 +347,118 @@ fn fos_x1v6_python_e2e_harness_passes() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+
+    // Reality Check §8 interactive REPL + standard ext4 persistence + reboot + service recovery +
+    // permanently dead predecessor authority proof!
+    verify_interactive_repl_ext4_and_service_demo(&bin);
+}
+
+fn verify_interactive_repl_ext4_and_service_demo(fos_sh_bin: &str) {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    let img_path = PathBuf::from(format!(
+        "/tmp/fos-sh-demo-{}.ext4",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&img_path);
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(img_path.clone());
+
+    // Boot #1: interactive REPL with --root-image --init-root --prompt
+    let mut boot1 = Command::new(fos_sh_bin)
+        .args(["--root-image", img_path.to_str().unwrap(), "--init-root", "--prompt"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn boot1 fos-sh REPL");
+    {
+        let stdin = boot1.stdin.as_mut().expect("stdin");
+        stdin
+            .write_all(
+                b"cat /etc/os-release\n\
+                  cd /home/agent\n\
+                  pwd\n\
+                  echo hello > /home/agent/test.txt\n\
+                  cat test.txt\n\
+                  ls -l /home/agent\n\
+                  fos situation\n\
+                  OLD=$(fos service token example)\n\
+                  echo OLD_TOKEN=$OLD\n\
+                  fos service restart example\n\
+                  fos service check-auth example $OLD || echo DEAD_AUTH_CONFIRMED\n\
+                  exit 0\n",
+            )
+            .expect("write boot1 session");
+    }
+    let out1 = boot1.wait_with_output().expect("wait boot1");
+    let stdout1 = String::from_utf8_lossy(&out1.stdout);
+    let stderr1 = String::from_utf8_lossy(&out1.stderr);
+    assert!(
+        out1.status.success(),
+        "boot1 REPL failed:\nstdout:\n{stdout1}\nstderr:\n{stderr1}"
+    );
+    assert!(stdout1.contains("FrankenOS:/$ "), "missing REPL prompt: {stdout1}");
+    assert!(stdout1.contains("NAME=\"FrankenOS\""), "missing /etc/os-release: {stdout1}");
+    assert!(stdout1.contains("/home/agent\n"), "cd/pwd failed: {stdout1}");
+    assert!(stdout1.contains("hello\n"), "cat test.txt failed: {stdout1}");
+    assert!(stdout1.contains("fsck=valid"), "fos situation missing ext4 fsck=valid: {stdout1}");
+    assert!(
+        stdout1.contains("restarted=example old_region=3 new_region=4 gen=2 retired_token=svc:example:r3:g1:live active_token=svc:example:r4:g2:live"),
+        "fos service restart output mismatch: {stdout1}"
+    );
+    assert!(
+        stdout1.contains("REVOKED_AUTHORITY example svc:example:r3:g1:live")
+            && stdout1.contains("DEAD_AUTH_CONFIRMED"),
+        "old service authority must be dead immediately: {stdout1}"
+    );
+
+    // Boot #2 (simulated reboot — brand-new fos-sh process opening the SAME ext4 disk image!):
+    let mut boot2 = Command::new(fos_sh_bin)
+        .args(["--root-image", img_path.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn boot2 fos-sh");
+    {
+        let stdin = boot2.stdin.as_mut().expect("stdin");
+        stdin
+            .write_all(
+                b"cat /home/agent/test.txt\n\
+                  [ -f /home/agent/test.txt ] && echo FILE_SURVIVED_REBOOT\n\
+                  fos service check-auth example svc:example:r3:g1:live || echo GEN1_STILL_DEAD\n\
+                  fos service check-auth example svc:example:r4:g2:live && echo GEN2_LIVE\n\
+                  fos service fault example\n\
+                  fos service check-auth example svc:example:r4:g2:live || echo GEN2_DEAD_AFTER_FAULT\n\
+                  fos service restart example\n\
+                  fos service check-auth example svc:example:r5:g3:live && echo GEN3_RECOVERED\n\
+                  cp /home/agent/test.txt /home/agent/copy.txt\n\
+                  mv /home/agent/copy.txt /etc/copied.txt\n\
+                  head -n 1 /etc/copied.txt\n\
+                  rm /etc/copied.txt\n\
+                  fos fsck\n",
+            )
+            .expect("write boot2 session");
+    }
+    let out2 = boot2.wait_with_output().expect("wait boot2");
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(
+        out2.status.success(),
+        "boot2 REPL failed:\nstdout:\n{stdout2}\nstderr:\n{stderr2}"
+    );
+    assert!(stdout2.contains("hello\n"), "test.txt did not survive reboot: {stdout2}");
+    assert!(stdout2.contains("FILE_SURVIVED_REBOOT"), "test -f failed: {stdout2}");
+    assert!(stdout2.contains("GEN1_STILL_DEAD"), "gen1 authority must stay dead across reboot: {stdout2}");
+    assert!(stdout2.contains("GEN2_LIVE"), "gen2 authority must survive reboot: {stdout2}");
+    assert!(stdout2.contains("GEN2_DEAD_AFTER_FAULT"), "gen2 authority must die on fault: {stdout2}");
+    assert!(stdout2.contains("GEN3_RECOVERED"), "gen3 recovery failed: {stdout2}");
+    assert!(stdout2.contains("ext4_fsck=valid"), "post-demo fos fsck failed: {stdout2}");
 }

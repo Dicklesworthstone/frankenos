@@ -3,5 +3,26 @@
 version = 4
 
 [[package]]
+name = "depotd"
+version = "0.1.0"
+dependencies = [
+ "fos-kernel-crypto",
+]
+
+[[package]]
+name = "ffsd"
+version = "0.1.0"
+dependencies = [
+ "depotd",
+]
+
+[[package]]
+name = "fos-kernel-crypto"
+version = "0.1.0"
+
+[[package]]
 name = "fos-sh"
 version = "0.1.0"
+dependencies = [
+ "ffsd",
+]

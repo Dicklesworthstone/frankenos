@@ -5,9 +5,123 @@ use crate::job_region::{
     JobBudget, JobRegion, ReversibilityClass, SIGINT_EXIT_CODE, StageSpec,
 };
 use crate::parser::{AndOrOp, Command, RedirectKind, Word, WordPart, parse_script};
+use ffsd::ext4_fs::{DEFAULT_VOLUME_BLOCKS, EntryKind, Ext4Volume};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::path::{Path, PathBuf};
+
+const SERVICES_STATE_PATH: &str = "/var/lib/fos/services.state";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceRecord {
+    pub name: String,
+    pub state: String,
+    pub region_id: u64,
+    pub generation: u32,
+    pub restarts: u32,
+    pub active_token: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceSupervisionState {
+    pub next_region_id: u64,
+    pub services: BTreeMap<String, ServiceRecord>,
+    pub revoked_tokens: Vec<String>,
+}
+
+impl ServiceSupervisionState {
+    pub fn default_bootstrap() -> Self {
+        let mut services = BTreeMap::new();
+        for (idx, name) in ["ffsd", "witnessd", "example"].iter().enumerate() {
+            let rid = (idx as u64) + 1;
+            services.insert(
+                (*name).to_string(),
+                ServiceRecord {
+                    name: (*name).to_string(),
+                    state: "ready".into(),
+                    region_id: rid,
+                    generation: 1,
+                    restarts: 0,
+                    active_token: Some(format!("svc:{name}:r{rid}:g1:live")),
+                },
+            );
+        }
+        Self {
+            next_region_id: 4,
+            services,
+            revoked_tokens: Vec::new(),
+        }
+    }
+
+    fn encode(&self) -> String {
+        let mut out = format!("STATE\t{}\n", self.next_region_id);
+        for rec in self.services.values() {
+            let tok = rec.active_token.as_deref().unwrap_or("-");
+            out.push_str(&format!(
+                "SVC\t{}\t{}\t{}\t{}\t{}\t{tok}\n",
+                rec.name, rec.state, rec.region_id, rec.generation, rec.restarts
+            ));
+        }
+        for rev in &self.revoked_tokens {
+            out.push_str(&format!("REVOKED\t{rev}\n"));
+        }
+        out
+    }
+
+    fn decode(text: &str) -> Result<Self, String> {
+        let mut next_region_id = 1u64;
+        let mut services = BTreeMap::new();
+        let mut revoked_tokens = Vec::new();
+        for line in text.lines() {
+            let parts: Vec<&str> = line.split('\t').collect();
+            match parts.first().copied() {
+                Some("STATE") if parts.len() == 2 => {
+                    next_region_id = parts[1]
+                        .parse::<u64>()
+                        .map_err(|_| "bad STATE next_region_id".to_string())?;
+                }
+                Some("SVC") if parts.len() == 7 => {
+                    let region_id = parts[3]
+                        .parse::<u64>()
+                        .map_err(|_| "bad SVC region_id".to_string())?;
+                    let generation = parts[4]
+                        .parse::<u32>()
+                        .map_err(|_| "bad SVC generation".to_string())?;
+                    let restarts = parts[5]
+                        .parse::<u32>()
+                        .map_err(|_| "bad SVC restarts".to_string())?;
+                    let active_token = if parts[6] == "-" {
+                        None
+                    } else {
+                        Some(parts[6].to_string())
+                    };
+                    services.insert(
+                        parts[1].to_string(),
+                        ServiceRecord {
+                            name: parts[1].to_string(),
+                            state: parts[2].to_string(),
+                            region_id,
+                            generation,
+                            restarts,
+                            active_token,
+                        },
+                    );
+                }
+                Some("REVOKED") if parts.len() == 2 => {
+                    revoked_tokens.push(parts[1].to_string());
+                }
+                Some("") | None => {}
+                _ => return Err(format!("corrupt services.state line `{line}`")),
+            }
+        }
+        Ok(Self {
+            next_region_id,
+            services,
+            revoked_tokens,
+        })
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecResult {
@@ -32,6 +146,9 @@ pub struct ShellState {
     next_region_id: u64,
     pub job_regions_closed: usize,
     pub last_region_quiescent: bool,
+    ext4_root_path: Option<PathBuf>,
+    cwd: String,
+    services: ServiceSupervisionState,
 }
 
 impl Default for ShellState {
@@ -44,6 +161,8 @@ impl ShellState {
     pub fn new() -> Self {
         let mut vars = BTreeMap::new();
         vars.insert("IFS".into(), " \t\n".into());
+        vars.insert("HOME".into(), "/home/agent".into());
+        vars.insert("PWD".into(), "/".into());
         Self {
             vars,
             local_scopes: Vec::new(),
@@ -57,7 +176,161 @@ impl ShellState {
             next_region_id: 1,
             job_regions_closed: 0,
             last_region_quiescent: true,
+            ext4_root_path: None,
+            cwd: "/".to_string(),
+            services: ServiceSupervisionState::default_bootstrap(),
         }
+    }
+
+    /// Mount an existing standard `ffsd` ext4 root disk image onto this shell session.
+    pub fn with_ext4_root(path: PathBuf) -> Result<Self, String> {
+        let mut sh = Self::new();
+        sh.mount_ext4_root(path)?;
+        Ok(sh)
+    }
+
+    /// Open an existing standard ext4 root image or format & bootstrap a fresh FrankenOS root
+    /// (`/etc/os-release`, `/home/agent`, `/var/lib/fos/services.state`) if the file does not exist.
+    pub fn init_or_open_ext4_root(path: PathBuf) -> Result<Self, String> {
+        if !path.is_file() {
+            let mut vol = Ext4Volume::create_file(&path, DEFAULT_VOLUME_BLOCKS, "FrankenOS")
+                .map_err(|e| format!("format ext4 root {}: {e}", path.display()))?;
+            vol.mkdir_p("/etc")
+                .map_err(|e| format!("mkdir /etc: {e}"))?;
+            vol.mkdir_p("/home/agent")
+                .map_err(|e| format!("mkdir /home/agent: {e}"))?;
+            vol.mkdir_p("/var/lib/fos")
+                .map_err(|e| format!("mkdir /var/lib/fos: {e}"))?;
+            vol.write_file(
+                "/etc/os-release",
+                b"NAME=\"FrankenOS\"\nVERSION=\"0.1-g1\"\nID=frankenos\n",
+            )
+            .map_err(|e| format!("write /etc/os-release: {e}"))?;
+            let svc = ServiceSupervisionState::default_bootstrap();
+            vol.write_file(SERVICES_STATE_PATH, svc.encode().as_bytes())
+                .map_err(|e| format!("write {SERVICES_STATE_PATH}: {e}"))?;
+        }
+        Self::with_ext4_root(path)
+    }
+
+    pub fn mount_ext4_root(&mut self, path: PathBuf) -> Result<(), String> {
+        let vol = Ext4Volume::open_file(&path)
+            .map_err(|e| format!("mount ext4 root {}: {e}", path.display()))?;
+        if let Ok(raw) = vol.read_file(SERVICES_STATE_PATH)
+            && let Ok(text) = std::str::from_utf8(&raw)
+            && let Ok(decoded) = ServiceSupervisionState::decode(text)
+        {
+            self.services = decoded;
+        }
+        self.ext4_root_path = Some(path);
+        self.cwd = "/".to_string();
+        self.set_var("PWD", "/".to_string());
+        Ok(())
+    }
+
+    pub fn ext4_root_path(&self) -> Option<&Path> {
+        self.ext4_root_path.as_deref()
+    }
+
+    pub fn cwd(&self) -> &str {
+        &self.cwd
+    }
+
+    fn resolve_ext4_path(&self, raw: &str) -> String {
+        let combined = if raw.starts_with('/') {
+            raw.to_string()
+        } else if self.cwd == "/" {
+            format!("/{raw}")
+        } else {
+            format!("{}/{raw}", self.cwd)
+        };
+        let mut parts: Vec<&str> = Vec::new();
+        for seg in combined.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                parts.pop();
+            } else {
+                parts.push(seg);
+            }
+        }
+        if parts.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", parts.join("/"))
+        }
+    }
+
+    fn open_ext4(&self) -> Result<Ext4Volume, String> {
+        let path = self
+            .ext4_root_path
+            .as_deref()
+            .ok_or_else(|| "no ext4 root mounted".to_string())?;
+        Ext4Volume::open_file(path).map_err(|e| e.to_string())
+    }
+
+    fn fs_read_bytes(&self, target: &str) -> Result<Vec<u8>, String> {
+        if self.ext4_root_path.is_some() {
+            let p = self.resolve_ext4_path(target);
+            let vol = self.open_ext4()?;
+            vol.read_file(&p).map_err(|e| e.to_string())
+        } else {
+            fs::read(target).map_err(|e| e.to_string())
+        }
+    }
+
+    fn fs_read_string(&self, target: &str) -> Result<String, String> {
+        let bytes = self.fs_read_bytes(target)?;
+        Ok(String::from_utf8_lossy(&bytes).to_string())
+    }
+
+    fn fs_write_bytes(&self, target: &str, data: &[u8]) -> Result<(), String> {
+        if self.ext4_root_path.is_some() {
+            let p = self.resolve_ext4_path(target);
+            let mut vol = self.open_ext4()?;
+            vol.write_file(&p, data).map_err(|e| e.to_string())?;
+            Ok(())
+        } else {
+            fs::write(target, data).map_err(|e| e.to_string())
+        }
+    }
+
+    fn fs_append_bytes(&self, target: &str, data: &[u8]) -> Result<(), String> {
+        if self.ext4_root_path.is_some() {
+            let p = self.resolve_ext4_path(target);
+            let mut vol = self.open_ext4()?;
+            vol.append_file(&p, data).map_err(|e| e.to_string())?;
+            Ok(())
+        } else {
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(target)
+                .and_then(|mut f| f.write_all(data))
+                .map_err(|e| e.to_string())
+        }
+    }
+
+    fn reload_services_if_mounted(&mut self) {
+        if self.ext4_root_path.is_some()
+            && let Ok(vol) = self.open_ext4()
+            && let Ok(raw) = vol.read_file(SERVICES_STATE_PATH)
+            && let Ok(text) = std::str::from_utf8(&raw)
+            && let Ok(decoded) = ServiceSupervisionState::decode(text)
+        {
+            self.services = decoded;
+        }
+    }
+
+    fn persist_services_if_mounted(&self) -> Result<(), String> {
+        if self.ext4_root_path.is_some() {
+            let mut vol = self.open_ext4()?;
+            vol.mkdir_p("/var/lib/fos").map_err(|e| e.to_string())?;
+            vol.write_file(SERVICES_STATE_PATH, self.services.encode().as_bytes())
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 
     pub fn set_var(&mut self, name: &str, value: String) {
@@ -258,7 +531,7 @@ impl ShellState {
                     .iter()
                     .map(|w| self.expand_word_single(w, stderr))
                     .collect();
-                if eval_cond_expr(&vals) { 0 } else { 1 }
+                if self.eval_cond_expr(&vals) { 0 } else { 1 }
             }
             Command::Simple {
                 assignments,
@@ -278,23 +551,19 @@ impl ShellState {
                     for r in redirects {
                         let target = self.expand_word_single(&r.target, stderr);
                         let res = match r.kind {
-                            RedirectKind::StdinRead => fs::read_to_string(&target).map(|_| ()),
+                            RedirectKind::StdinRead => self.fs_read_string(&target).map(|_| ()),
                             RedirectKind::StdoutTrunc | RedirectKind::StderrTrunc => {
                                 if target == "/dev/null" {
                                     Ok(())
                                 } else {
-                                    fs::write(&target, "")
+                                    self.fs_write_bytes(&target, b"")
                                 }
                             }
                             RedirectKind::StdoutAppend => {
                                 if target == "/dev/null" {
                                     Ok(())
                                 } else {
-                                    OpenOptions::new()
-                                        .create(true)
-                                        .append(true)
-                                        .open(&target)
-                                        .map(|_| ())
+                                    self.fs_append_bytes(&target, b"")
                                 }
                             }
                             RedirectKind::StderrToStdout => Ok(()),
@@ -325,7 +594,7 @@ impl ShellState {
                 for r in redirects {
                     let target = self.expand_word_single(&r.target, stderr);
                     match r.kind {
-                        RedirectKind::StdinRead => match fs::read_to_string(&target) {
+                        RedirectKind::StdinRead => match self.fs_read_string(&target) {
                             Ok(s) => local_in = s,
                             Err(e) => {
                                 stderr.push_str(&format!("fos-sh: {target}: {e}\n"));
@@ -357,7 +626,7 @@ impl ShellState {
                     local_err.clear();
                 } else if let Some(path) = redir_err_target {
                     if path != "/dev/null"
-                        && let Err(e) = fs::write(&path, &local_err)
+                        && let Err(e) = self.fs_write_bytes(&path, local_err.as_bytes())
                     {
                         stderr.push_str(&format!("fos-sh: {path}: {e}\n"));
                         return 1;
@@ -368,13 +637,9 @@ impl ShellState {
                 if let Some((path, append)) = redir_out_target {
                     if path != "/dev/null" {
                         let res = if append {
-                            OpenOptions::new()
-                                .create(true)
-                                .append(true)
-                                .open(&path)
-                                .and_then(|mut f| f.write_all(local_out.as_bytes()))
+                            self.fs_append_bytes(&path, local_out.as_bytes())
                         } else {
-                            fs::write(&path, &local_out)
+                            self.fs_write_bytes(&path, local_out.as_bytes())
                         };
                         if let Err(e) = res {
                             stderr.push_str(&format!("fos-sh: {path}: {e}\n"));
@@ -502,15 +767,46 @@ impl ShellState {
                 } else {
                     args
                 };
-                if eval_cond_expr(slice) { 0 } else { 1 }
+                if self.eval_cond_expr(slice) { 0 } else { 1 }
             }
+            "pwd" => {
+                if self.ext4_root_path.is_some() {
+                    stdout.push_str(&self.cwd);
+                    stdout.push('\n');
+                    0
+                } else {
+                    match std::env::current_dir() {
+                        Ok(p) => {
+                            stdout.push_str(&p.display().to_string());
+                            stdout.push('\n');
+                            0
+                        }
+                        Err(e) => {
+                            stderr.push_str(&format!("pwd: {e}\n"));
+                            1
+                        }
+                    }
+                }
+            }
+            "cd" => self.builtin_cd(args, stderr),
+            "ls" => self.builtin_ls(args, stdout, stderr),
+            "mkdir" => self.builtin_mkdir(args, stderr),
+            "rm" => self.builtin_rm(args, stderr),
+            "rmdir" => self.builtin_rmdir(args, stderr),
+            "touch" => self.builtin_touch(args, stderr),
+            "cp" => self.builtin_cp(args, stderr),
+            "mv" => self.builtin_mv(args, stderr),
+            "head" => self.builtin_head_tail(args, stdin, stdout, stderr, true),
+            "tail" => self.builtin_head_tail(args, stdin, stdout, stderr, false),
+            "stat" => self.builtin_stat(args, stdout, stderr),
+            "fos" => self.builtin_fos(args, stdout, stderr),
             "cat" => {
                 if args.is_empty() {
                     stdout.push_str(stdin);
                     0
                 } else {
                     for p in args {
-                        match fs::read_to_string(p) {
+                        match self.fs_read_string(p) {
                             Ok(s) => stdout.push_str(&s),
                             Err(e) => {
                                 stderr.push_str(&format!("cat: {p}: {e}\n"));
@@ -656,6 +952,751 @@ impl ShellState {
             }
         }
     }
+    fn eval_cond_expr(&self, args: &[String]) -> bool {
+        if args.is_empty() {
+            return false;
+        }
+        if let Some(pos) = args.iter().position(|s| s == "||") {
+            return self.eval_cond_expr(&args[..pos]) || self.eval_cond_expr(&args[pos + 1..]);
+        }
+        if let Some(pos) = args.iter().position(|s| s == "&&") {
+            return self.eval_cond_expr(&args[..pos]) && self.eval_cond_expr(&args[pos + 1..]);
+        }
+        if args[0] == "!" {
+            return !self.eval_cond_expr(&args[1..]);
+        }
+        match args {
+            [a] => !a.is_empty(),
+            [op, a] if op == "-n" => !a.is_empty(),
+            [op, a] if op == "-z" => a.is_empty(),
+            [op, p] if matches!(op.as_str(), "-e" | "-f" | "-d" | "-s") => {
+                if self.ext4_root_path.is_some() {
+                    let resolved = self.resolve_ext4_path(p);
+                    match self.open_ext4().and_then(|v| v.stat(&resolved).map_err(|e| e.to_string())) {
+                        Ok(st) => match op.as_str() {
+                            "-e" => true,
+                            "-f" => st.kind == EntryKind::File,
+                            "-d" => st.kind == EntryKind::Directory,
+                            "-s" => st.size > 0,
+                            _ => false,
+                        },
+                        Err(_) => false,
+                    }
+                } else {
+                    match fs::metadata(p) {
+                        Ok(m) => match op.as_str() {
+                            "-e" => true,
+                            "-f" => m.is_file(),
+                            "-d" => m.is_dir(),
+                            "-s" => m.len() > 0,
+                            _ => false,
+                        },
+                        Err(_) => false,
+                    }
+                }
+            }
+            [a, op, b] => match op.as_str() {
+                "=" | "==" => a == b,
+                "!=" => a != b,
+                "-eq" => parse_int_pair(a, b).is_some_and(|(x, y)| x == y),
+                "-ne" => parse_int_pair(a, b).is_some_and(|(x, y)| x != y),
+                "-lt" => parse_int_pair(a, b).is_some_and(|(x, y)| x < y),
+                "-le" => parse_int_pair(a, b).is_some_and(|(x, y)| x <= y),
+                "-gt" => parse_int_pair(a, b).is_some_and(|(x, y)| x > y),
+                "-ge" => parse_int_pair(a, b).is_some_and(|(x, y)| x >= y),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn builtin_cd(&mut self, args: &[String], stderr: &mut String) -> i32 {
+        let target = args
+            .first()
+            .cloned()
+            .unwrap_or_else(|| {
+                let h = self.get_var("HOME");
+                if h.is_empty() { "/".to_string() } else { h }
+            });
+        if self.ext4_root_path.is_some() {
+            let resolved = self.resolve_ext4_path(&target);
+            match self
+                .open_ext4()
+                .and_then(|v| v.stat(&resolved).map_err(|e| e.to_string()))
+            {
+                Ok(st) if st.kind == EntryKind::Directory => {
+                    self.cwd = resolved.clone();
+                    self.set_var("PWD", resolved);
+                    0
+                }
+                Ok(_) => {
+                    stderr.push_str(&format!("cd: {target}: not a directory\n"));
+                    1
+                }
+                Err(e) => {
+                    stderr.push_str(&format!("cd: {target}: {e}\n"));
+                    1
+                }
+            }
+        } else if let Err(e) = std::env::set_current_dir(&target) {
+            stderr.push_str(&format!("cd: {target}: {e}\n"));
+            1
+        } else {
+            if let Ok(p) = std::env::current_dir() {
+                self.set_var("PWD", p.display().to_string());
+            }
+            0
+        }
+    }
+
+    fn builtin_ls(&self, args: &[String], stdout: &mut String, stderr: &mut String) -> i32 {
+        let long = args.iter().any(|a| a == "-l" || a == "-la" || a == "-al");
+        let targets: Vec<&str> = args
+            .iter()
+            .filter(|a| !a.starts_with('-'))
+            .map(String::as_str)
+            .collect();
+        let paths = if targets.is_empty() {
+            vec!["."]
+        } else {
+            targets
+        };
+        for p in paths {
+            if self.ext4_root_path.is_some() {
+                let resolved = self.resolve_ext4_path(p);
+                let vol = match self.open_ext4() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        stderr.push_str(&format!("ls: {p}: {e}\n"));
+                        return 1;
+                    }
+                };
+                let st = match vol.stat(&resolved) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        stderr.push_str(&format!("ls: {p}: {e}\n"));
+                        return 1;
+                    }
+                };
+                if st.kind == EntryKind::File {
+                    if long {
+                        stdout.push_str(&format!("- {:>6} {}\n", st.size, p));
+                    } else {
+                        stdout.push_str(&format!("{p}\n"));
+                    }
+                    continue;
+                }
+                match vol.list_dir(&resolved) {
+                    Ok(entries) => {
+                        for e in entries {
+                            if long {
+                                let child_path = if resolved == "/" {
+                                    format!("/{}", e.name)
+                                } else {
+                                    format!("{resolved}/{}", e.name)
+                                };
+                                let cst = vol.stat(&child_path).ok();
+                                let kind_ch = if e.kind == EntryKind::Directory { 'd' } else { '-' };
+                                let sz = cst.map(|s| s.size).unwrap_or(0);
+                                stdout.push_str(&format!("{kind_ch} {:>6} {}\n", sz, e.name));
+                            } else {
+                                stdout.push_str(&format!("{}\n", e.name));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        stderr.push_str(&format!("ls: {p}: {e}\n"));
+                        return 1;
+                    }
+                }
+            } else {
+                match fs::metadata(p) {
+                    Ok(m) if m.is_file() => {
+                        if long {
+                            stdout.push_str(&format!("- {:>6} {p}\n", m.len()));
+                        } else {
+                            stdout.push_str(&format!("{p}\n"));
+                        }
+                    }
+                    Ok(_) => match fs::read_dir(p) {
+                        Ok(rd) => {
+                            let mut entries: Vec<(String, bool, u64)> = rd
+                                .filter_map(Result::ok)
+                                .map(|e| {
+                                    let name = e.file_name().to_string_lossy().to_string();
+                                    let meta = e.metadata().ok();
+                                    let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
+                                    let len = meta.as_ref().map_or(0, |m| m.len());
+                                    (name, is_dir, len)
+                                })
+                                .collect();
+                            entries.sort_by(|a, b| a.0.cmp(&b.0));
+                            for (name, is_dir, len) in entries {
+                                if long {
+                                    let kind_ch = if is_dir { 'd' } else { '-' };
+                                    stdout.push_str(&format!("{kind_ch} {:>6} {name}\n", len));
+                                } else {
+                                    stdout.push_str(&format!("{name}\n"));
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            stderr.push_str(&format!("ls: {p}: {e}\n"));
+                            return 1;
+                        }
+                    },
+                    Err(e) => {
+                        stderr.push_str(&format!("ls: {p}: {e}\n"));
+                        return 1;
+                    }
+                }
+            }
+        }
+        0
+    }
+
+    fn builtin_mkdir(&self, args: &[String], stderr: &mut String) -> i32 {
+        let parents = args.iter().any(|a| a == "-p");
+        let dirs: Vec<&str> = args
+            .iter()
+            .filter(|a| !a.starts_with('-'))
+            .map(String::as_str)
+            .collect();
+        if dirs.is_empty() {
+            stderr.push_str("mkdir: missing operand\n");
+            return 1;
+        }
+        for d in dirs {
+            let res = if self.ext4_root_path.is_some() {
+                let resolved = self.resolve_ext4_path(d);
+                self.open_ext4().and_then(|mut vol| {
+                    let r = if parents {
+                        vol.mkdir_p(&resolved)
+                    } else {
+                        vol.mkdir(&resolved)
+                    };
+                    r.map(|_| ()).map_err(|e| e.to_string())
+                })
+            } else if parents {
+                fs::create_dir_all(d).map_err(|e| e.to_string())
+            } else {
+                fs::create_dir(d).map_err(|e| e.to_string())
+            };
+            if let Err(e) = res {
+                stderr.push_str(&format!("mkdir: {d}: {e}\n"));
+                return 1;
+            }
+        }
+        0
+    }
+
+    fn builtin_rm(&self, args: &[String], stderr: &mut String) -> i32 {
+        let force = args.iter().any(|a| a == "-f");
+        let files: Vec<&str> = args
+            .iter()
+            .filter(|a| !a.starts_with('-'))
+            .map(String::as_str)
+            .collect();
+        if files.is_empty() {
+            if force {
+                return 0;
+            }
+            stderr.push_str("rm: missing operand\n");
+            return 1;
+        }
+        for f in files {
+            let res = if self.ext4_root_path.is_some() {
+                let resolved = self.resolve_ext4_path(f);
+                self.open_ext4()
+                    .and_then(|mut vol| vol.unlink(&resolved).map_err(|e| e.to_string()))
+            } else {
+                fs::remove_file(f).map_err(|e| e.to_string())
+            };
+            if let Err(e) = res
+                && !force
+            {
+                stderr.push_str(&format!("rm: {f}: {e}\n"));
+                return 1;
+            }
+        }
+        0
+    }
+
+    fn builtin_rmdir(&self, args: &[String], stderr: &mut String) -> i32 {
+        if args.is_empty() {
+            stderr.push_str("rmdir: missing operand\n");
+            return 1;
+        }
+        for d in args {
+            let res = if self.ext4_root_path.is_some() {
+                let resolved = self.resolve_ext4_path(d);
+                self.open_ext4()
+                    .and_then(|mut vol| vol.rmdir(&resolved).map_err(|e| e.to_string()))
+            } else {
+                fs::remove_dir(d).map_err(|e| e.to_string())
+            };
+            if let Err(e) = res {
+                stderr.push_str(&format!("rmdir: {d}: {e}\n"));
+                return 1;
+            }
+        }
+        0
+    }
+
+    fn builtin_touch(&self, args: &[String], stderr: &mut String) -> i32 {
+        if args.is_empty() {
+            stderr.push_str("touch: missing operand\n");
+            return 1;
+        }
+        for f in args {
+            if self.fs_read_bytes(f).is_err()
+                && let Err(e) = self.fs_write_bytes(f, b"")
+            {
+                stderr.push_str(&format!("touch: {f}: {e}\n"));
+                return 1;
+            }
+        }
+        0
+    }
+
+    fn builtin_cp(&self, args: &[String], stderr: &mut String) -> i32 {
+        if args.len() != 2 {
+            stderr.push_str("usage: cp <src> <dst>\n");
+            return 1;
+        }
+        let data = match self.fs_read_bytes(&args[0]) {
+            Ok(b) => b,
+            Err(e) => {
+                stderr.push_str(&format!("cp: {}: {e}\n", args[0]));
+                return 1;
+            }
+        };
+        let mut dst = args[1].clone();
+        if self.ext4_root_path.is_some() {
+            let src_res = self.resolve_ext4_path(&args[0]);
+            let dst_res = self.resolve_ext4_path(&dst);
+            if let Ok(vol) = self.open_ext4()
+                && vol
+                    .stat(&dst_res)
+                    .is_ok_and(|s| s.kind == EntryKind::Directory)
+                && let Some(base) = src_res.rsplit('/').next()
+            {
+                dst = if dst_res == "/" {
+                    format!("/{base}")
+                } else {
+                    format!("{dst_res}/{base}")
+                };
+            }
+        } else if Path::new(&dst).is_dir()
+            && let Some(base) = Path::new(&args[0]).file_name()
+        {
+            dst = Path::new(&dst).join(base).display().to_string();
+        }
+        if let Err(e) = self.fs_write_bytes(&dst, &data) {
+            stderr.push_str(&format!("cp: {dst}: {e}\n"));
+            return 1;
+        }
+        0
+    }
+
+    fn builtin_mv(&self, args: &[String], stderr: &mut String) -> i32 {
+        if args.len() != 2 {
+            stderr.push_str("usage: mv <src> <dst>\n");
+            return 1;
+        }
+        let res = if self.ext4_root_path.is_some() {
+            let src = self.resolve_ext4_path(&args[0]);
+            let mut dst = self.resolve_ext4_path(&args[1]);
+            self.open_ext4().and_then(|mut vol| {
+                if vol
+                    .stat(&dst)
+                    .is_ok_and(|s| s.kind == EntryKind::Directory)
+                    && let Some(base) = src.rsplit('/').next()
+                {
+                    dst = if dst == "/" {
+                        format!("/{base}")
+                    } else {
+                        format!("{dst}/{base}")
+                    };
+                }
+                vol.rename(&src, &dst).map_err(|e| e.to_string())
+            })
+        } else {
+            fs::rename(&args[0], &args[1]).map_err(|e| e.to_string())
+        };
+        if let Err(e) = res {
+            stderr.push_str(&format!("mv: {e}\n"));
+            return 1;
+        }
+        0
+    }
+
+    fn builtin_head_tail(
+        &self,
+        args: &[String],
+        stdin: &str,
+        stdout: &mut String,
+        stderr: &mut String,
+        is_head: bool,
+    ) -> i32 {
+        let mut count = 10usize;
+        let mut file: Option<&str> = None;
+        let mut i = 0;
+        while i < args.len() {
+            if args[i] == "-n" {
+                i += 1;
+                let Some(n) = args.get(i).and_then(|s| s.parse::<usize>().ok()) else {
+                    stderr.push_str("head/tail: invalid -n count\n");
+                    return 1;
+                };
+                count = n;
+            } else if let Some(rest) = args[i].strip_prefix("-n") {
+                let Ok(n) = rest.parse::<usize>() else {
+                    stderr.push_str("head/tail: invalid -n count\n");
+                    return 1;
+                };
+                count = n;
+            } else if file.is_none() {
+                file = Some(&args[i]);
+            }
+            i += 1;
+        }
+        let text = match file {
+            Some(p) => match self.fs_read_string(p) {
+                Ok(s) => s,
+                Err(e) => {
+                    stderr.push_str(&format!("{}: {p}: {e}\n", if is_head { "head" } else { "tail" }));
+                    return 1;
+                }
+            },
+            None => stdin.to_string(),
+        };
+        let lines: Vec<&str> = text.lines().collect();
+        let selected: &[&str] = if is_head {
+            &lines[..count.min(lines.len())]
+        } else {
+            let start = lines.len().saturating_sub(count);
+            &lines[start..]
+        };
+        for l in selected {
+            stdout.push_str(l);
+            stdout.push('\n');
+        }
+        0
+    }
+
+    fn builtin_stat(&self, args: &[String], stdout: &mut String, stderr: &mut String) -> i32 {
+        if args.is_empty() {
+            stderr.push_str("stat: missing operand\n");
+            return 1;
+        }
+        for p in args {
+            if self.ext4_root_path.is_some() {
+                let resolved = self.resolve_ext4_path(p);
+                match self
+                    .open_ext4()
+                    .and_then(|v| v.stat(&resolved).map_err(|e| e.to_string()))
+                {
+                    Ok(st) => {
+                        let kind = match st.kind {
+                            EntryKind::Directory => "dir",
+                            EntryKind::File => "file",
+                        };
+                        stdout.push_str(&format!(
+                            "path={resolved} ino={} kind={kind} size={} links={} blocks_512={} extents={}\n",
+                            st.ino, st.size, st.links, st.blocks_512, st.extent_count
+                        ));
+                    }
+                    Err(e) => {
+                        stderr.push_str(&format!("stat: {p}: {e}\n"));
+                        return 1;
+                    }
+                }
+            } else {
+                match fs::metadata(p) {
+                    Ok(m) => {
+                        let kind = if m.is_dir() { "dir" } else { "file" };
+                        stdout.push_str(&format!("path={p} kind={kind} size={}\n", m.len()));
+                    }
+                    Err(e) => {
+                        stderr.push_str(&format!("stat: {p}: {e}\n"));
+                        return 1;
+                    }
+                }
+            }
+        }
+        0
+    }
+
+    fn builtin_fos(&mut self, args: &[String], stdout: &mut String, stderr: &mut String) -> i32 {
+        self.reload_services_if_mounted();
+        let Some((sub, rest)) = args.split_first() else {
+            stderr.push_str("usage: fos <situation|fsck|service <list|status|token|start|stop|fault|restart|check-auth>>\n");
+            return 2;
+        };
+        match sub.as_str() {
+            "situation" => {
+                let ready = self
+                    .services
+                    .services
+                    .values()
+                    .filter(|s| s.state == "ready")
+                    .count();
+                let total = self.services.services.len();
+                stdout.push_str("embedding=Hosted\n");
+                if let Some(p) = self.ext4_root_path.as_deref() {
+                    match Ext4Volume::open_file(p).and_then(|v| v.fsck_validate()) {
+                        Ok(rep) => stdout.push_str(&format!(
+                            "root_fs=ext4({}) fsck=valid label={} free_blocks={}/{} free_inodes={}/{} files={} dirs={}\n",
+                            p.display(),
+                            rep.volume_name,
+                            rep.free_blocks,
+                            rep.block_count,
+                            rep.free_inodes,
+                            rep.inode_count,
+                            rep.reachable_files,
+                            rep.reachable_dirs
+                        )),
+                        Err(e) => stdout.push_str(&format!(
+                            "root_fs=ext4({}) fsck=ERROR({e})\n",
+                            p.display()
+                        )),
+                    }
+                } else {
+                    stdout.push_str("root_fs=host\n");
+                }
+                stdout.push_str(&format!(
+                    "services_ready={ready}/{total} job_regions_closed={} last_region_quiescent={} revoked_tokens={}\n",
+                    self.job_regions_closed,
+                    self.last_region_quiescent,
+                    self.services.revoked_tokens.len()
+                ));
+                0
+            }
+            "fsck" => {
+                let Some(p) = self.ext4_root_path.as_deref() else {
+                    stderr.push_str("fos fsck: no --root-image ext4 mounted\n");
+                    return 1;
+                };
+                match Ext4Volume::open_file(p).and_then(|v| v.fsck_validate()) {
+                    Ok(rep) => {
+                        stdout.push_str(&format!(
+                            "ext4_fsck=valid label={} blocks={} free_blocks={} inodes={} free_inodes={} files={} dirs={}\n",
+                            rep.volume_name,
+                            rep.block_count,
+                            rep.free_blocks,
+                            rep.inode_count,
+                            rep.free_inodes,
+                            rep.reachable_files,
+                            rep.reachable_dirs
+                        ));
+                        0
+                    }
+                    Err(e) => {
+                        stderr.push_str(&format!("fos fsck: failed: {e}\n"));
+                        1
+                    }
+                }
+            }
+            "service" => {
+                let Some((action, sargs)) = rest.split_first() else {
+                    stderr.push_str(
+                        "usage: fos service <list|status|token|start|stop|fault|restart|check-auth> [args...]\n",
+                    );
+                    return 2;
+                };
+                match action.as_str() {
+                    "list" => {
+                        for rec in self.services.services.values() {
+                            let tok = rec.active_token.as_deref().unwrap_or("-");
+                            stdout.push_str(&format!(
+                                "{} state={} region={} gen={} restarts={} token={tok}\n",
+                                rec.name, rec.state, rec.region_id, rec.generation, rec.restarts
+                            ));
+                        }
+                        0
+                    }
+                    "status" => {
+                        let Some(name) = sargs.first() else {
+                            stderr.push_str("usage: fos service status <name>\n");
+                            return 2;
+                        };
+                        let Some(rec) = self.services.services.get(name) else {
+                            stderr.push_str(&format!("fos service: unknown service `{name}`\n"));
+                            return 1;
+                        };
+                        let tok = rec.active_token.as_deref().unwrap_or("-");
+                        stdout.push_str(&format!(
+                            "service={} state={} region={} gen={} restarts={} token={tok} revoked_total={}\n",
+                            rec.name,
+                            rec.state,
+                            rec.region_id,
+                            rec.generation,
+                            rec.restarts,
+                            self.services.revoked_tokens.len()
+                        ));
+                        0
+                    }
+                    "token" => {
+                        let Some(name) = sargs.first() else {
+                            stderr.push_str("usage: fos service token <name>\n");
+                            return 2;
+                        };
+                        match self
+                            .services
+                            .services
+                            .get(name)
+                            .and_then(|r| r.active_token.as_deref())
+                        {
+                            Some(tok) => {
+                                stdout.push_str(tok);
+                                stdout.push('\n');
+                                0
+                            }
+                            None => {
+                                stderr.push_str(&format!(
+                                    "fos service token: `{name}` has no active authority token\n"
+                                ));
+                                1
+                            }
+                        }
+                    }
+                    "fault" | "stop" => {
+                        let Some(name) = sargs.first() else {
+                            stderr.push_str(&format!("usage: fos service {action} <name>\n"));
+                            return 2;
+                        };
+                        let Some(rec) = self.services.services.get_mut(name) else {
+                            stderr.push_str(&format!("fos service: unknown service `{name}`\n"));
+                            return 1;
+                        };
+                        let old_region = rec.region_id;
+                        let retired = rec.active_token.take();
+                        rec.state = if action == "fault" {
+                            "closed".into()
+                        } else {
+                            "stopped".into()
+                        };
+                        rec.region_id = 0;
+                        if let Some(ref tok) = retired
+                            && !self.services.revoked_tokens.contains(tok)
+                        {
+                            self.services.revoked_tokens.push(tok.clone());
+                        }
+                        if let Err(e) = self.persist_services_if_mounted() {
+                            stderr.push_str(&format!("fos service {action}: persist failed: {e}\n"));
+                            return 1;
+                        }
+                        stdout.push_str(&format!(
+                            "{action}={name} retired_region={old_region} retired_token={}\n",
+                            retired.as_deref().unwrap_or("-")
+                        ));
+                        0
+                    }
+                    "start" => {
+                        let Some(name) = sargs.first() else {
+                            stderr.push_str("usage: fos service start <name>\n");
+                            return 2;
+                        };
+                        let next_region = self.services.next_region_id;
+                        let Some(rec) = self.services.services.get_mut(name) else {
+                            stderr.push_str(&format!("fos service: unknown service `{name}`\n"));
+                            return 1;
+                        };
+                        if rec.state == "ready" {
+                            stderr.push_str(&format!("fos service start: `{name}` already ready\n"));
+                            return 1;
+                        }
+                        self.services.next_region_id += 1;
+                        rec.generation = rec.generation.saturating_add(1);
+                        rec.region_id = next_region;
+                        rec.state = "ready".into();
+                        let new_tok = format!("svc:{name}:r{next_region}:g{}:live", rec.generation);
+                        rec.active_token = Some(new_tok.clone());
+                        let generation = rec.generation;
+                        if let Err(e) = self.persist_services_if_mounted() {
+                            stderr.push_str(&format!("fos service start: persist failed: {e}\n"));
+                            return 1;
+                        }
+                        stdout.push_str(&format!(
+                            "started={name} region={next_region} gen={generation} active_token={new_tok}\n"
+                        ));
+                        0
+                    }
+                    "restart" => {
+                        let Some(name) = sargs.first() else {
+                            stderr.push_str("usage: fos service restart <name>\n");
+                            return 2;
+                        };
+                        let next_region = self.services.next_region_id;
+                        let Some(rec) = self.services.services.get_mut(name) else {
+                            stderr.push_str(&format!("fos service: unknown service `{name}`\n"));
+                            return 1;
+                        };
+                        // Non-overlapping restart (`FOS-INV-04`): retire predecessor region and
+                        // permanently revoke its authority token BEFORE launching replacement!
+                        let old_region = rec.region_id;
+                        let retired = rec.active_token.take();
+                        self.services.next_region_id += 1;
+                        rec.generation = rec.generation.saturating_add(1);
+                        rec.restarts = rec.restarts.saturating_add(1);
+                        rec.region_id = next_region;
+                        rec.state = "ready".into();
+                        let new_tok = format!("svc:{name}:r{next_region}:g{}:live", rec.generation);
+                        rec.active_token = Some(new_tok.clone());
+                        let generation = rec.generation;
+                        if let Some(ref tok) = retired
+                            && !self.services.revoked_tokens.contains(tok)
+                        {
+                            self.services.revoked_tokens.push(tok.clone());
+                        }
+                        if let Err(e) = self.persist_services_if_mounted() {
+                            stderr.push_str(&format!("fos service restart: persist failed: {e}\n"));
+                            return 1;
+                        }
+                        stdout.push_str(&format!(
+                            "restarted={name} old_region={old_region} new_region={next_region} gen={generation} retired_token={} active_token={new_tok}\n",
+                            retired.as_deref().unwrap_or("-")
+                        ));
+                        0
+                    }
+                    "check-auth" => {
+                        if sargs.len() < 2 {
+                            stderr.push_str("usage: fos service check-auth <name> <token>\n");
+                            return 2;
+                        }
+                        let name = &sargs[0];
+                        let token = &sargs[1];
+                        if self.services.revoked_tokens.contains(token) {
+                            stdout.push_str(&format!("REVOKED_AUTHORITY {name} {token}\n"));
+                            return 1;
+                        }
+                        match self.services.services.get(name) {
+                            Some(rec)
+                                if rec.state == "ready"
+                                    && rec.active_token.as_deref() == Some(token.as_str()) =>
+                            {
+                                stdout.push_str(&format!("AUTHORIZED {name} {token}\n"));
+                                0
+                            }
+                            _ => {
+                                stdout.push_str(&format!("DENIED {name} {token}\n"));
+                                1
+                            }
+                        }
+                    }
+                    other => {
+                        stderr.push_str(&format!("fos service: unknown action `{other}`\n"));
+                        2
+                    }
+                }
+            }
+            other => {
+                stderr.push_str(&format!("fos: unknown subcommand `{other}`\n"));
+                2
+            }
+        }
+    }
 }
 
 fn restore_vars(vars: &mut BTreeMap<String, String>, saved: Vec<(String, Option<String>)>) {
@@ -670,38 +1711,6 @@ fn restore_vars(vars: &mut BTreeMap<String, String>, saved: Vec<(String, Option<
                 vars.remove(&k);
             }
         }
-    }
-}
-
-fn eval_cond_expr(args: &[String]) -> bool {
-    if args.is_empty() {
-        return false;
-    }
-    if let Some(pos) = args.iter().position(|s| s == "||") {
-        return eval_cond_expr(&args[..pos]) || eval_cond_expr(&args[pos + 1..]);
-    }
-    if let Some(pos) = args.iter().position(|s| s == "&&") {
-        return eval_cond_expr(&args[..pos]) && eval_cond_expr(&args[pos + 1..]);
-    }
-    if args[0] == "!" {
-        return !eval_cond_expr(&args[1..]);
-    }
-    match args {
-        [a] => !a.is_empty(),
-        [op, a] if op == "-n" => !a.is_empty(),
-        [op, a] if op == "-z" => a.is_empty(),
-        [a, op, b] => match op.as_str() {
-            "=" | "==" => a == b,
-            "!=" => a != b,
-            "-eq" => parse_int_pair(a, b).is_some_and(|(x, y)| x == y),
-            "-ne" => parse_int_pair(a, b).is_some_and(|(x, y)| x != y),
-            "-lt" => parse_int_pair(a, b).is_some_and(|(x, y)| x < y),
-            "-le" => parse_int_pair(a, b).is_some_and(|(x, y)| x <= y),
-            "-gt" => parse_int_pair(a, b).is_some_and(|(x, y)| x > y),
-            "-ge" => parse_int_pair(a, b).is_some_and(|(x, y)| x >= y),
-            _ => false,
-        },
-        _ => false,
     }
 }
 
