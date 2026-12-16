@@ -30,6 +30,7 @@ CASES = {
         ("fos-64e-no-entropy-refused", "no-rng", "q35", NO_HW_RNG, ("handoff", "reason=no_entropy_source")),
         ("fos-64e-efi-virtio-rng-without-rdrand", "efi-rng", "q35", NO_HW_RNG, None),
         ("fos-how-clean-repeat-fresh-attempt", "repeat-2", "q35", Q35, None),
+        ("fos-m65l-q35-two-sockets-numa", "numa", "q35", Q35, None),
         ("fos-64e-truncated-boot-info", "bad-info", "q35", Q35, ("loader", "reason=invalid_boot_info_probe")),
         ("fos-n2tl3-usable-overlaps-kernel", "overlap", "q35", Q35, ("loader", "reason=extent_overlap")),
         ("fos-n2tl3-x86_64-granule", "bad-page", "q35", Q35, ("loader", "reason=unsupported_granule")),

@@ -419,7 +419,7 @@ class Lab06UnitTests(unittest.TestCase):
         import test_frm02_e2e as x86
         import test_frm03_e2e as arm
 
-        for arch, inventory, count in (("x86_64", x86.EXPECTED, 32), ("aarch64", arm.EXPECTED, 33)):
+        for arch, inventory, count in (("x86_64", x86.EXPECTED, 33), ("aarch64", arm.EXPECTED, 33)):
             self.assertEqual(len(inventory), count)
             events = [dict(case=cid, step=i, run="current", tree="t", attempt=f"{i}-current",
                            mode="pass", judged_verdict="passed", first_divergence=None)
@@ -720,6 +720,22 @@ class Lab06UnitTests(unittest.TestCase):
         for extra in (["-smp", "2"], ["-numa", "node"]):
             self.assertEqual(x86.topology_divergence(topo_good, "x86_64", "one", [*argv, *extra]),
                              "invalid expectation")
+        # FRM.07's NUMA machine: exactly its arguments, last, with its own MADT and topology.
+        numa_argv = [*argv, *x86.NUMA_ARGS]
+        numa_acpi = [acpi_good[0].replace(x86.Q35_ACPI[0][1], x86.NUMA_MADT), *acpi_good[1:]]
+        numa_topo = [f"FOS_TOPO:{name} arch=x86_64 attempt=one {facts}" for name, facts in x86.NUMA_TOPOLOGY]
+        self.assertNotEqual(numa_acpi, acpi_good)
+        self.assertIsNone(judge(good, qemu=numa_argv, acpi=numa_acpi, topo=numa_topo))
+        self.assertEqual(judge(good, qemu=numa_argv, topo=numa_topo), "ACPI madt differs from numa")
+        self.assertEqual(judge(good, qemu=numa_argv, acpi=numa_acpi), "topology cpus differs from numa")
+        self.assertEqual(judge(good, qemu=numa_argv, acpi=numa_acpi, topo=[numa_topo[0], topo_good[1]]),
+                         "topology numa differs from numa")
+        self.assertEqual(judge(good, acpi=numa_acpi, topo=numa_topo), "ACPI madt differs from q35")
+        for other in ([*argv, *x86.NUMA_ARGS[:-2]], [*argv, *x86.NUMA_ARGS[2:]],
+                      [*argv, *x86.NUMA_ARGS, "-smp", "2"], [*argv, *x86.NUMA_ARGS, "-numa", "node"],
+                      [*argv, "-smp", "2", *x86.NUMA_ARGS], [*argv, "-numa", "node", *x86.NUMA_ARGS],
+                      [*argv, *x86.NUMA_ARGS[2:], *x86.NUMA_ARGS[:2]]):
+            self.assertEqual(judge(good, qemu=other, acpi=numa_acpi, topo=numa_topo), "invalid expectation")
         self.assertEqual(judge(good, qemu=[*argv, "-smp", "2"]), "invalid expectation")
         # With no disk on the machine nothing is claimed or read.
         no_disk = [r for r in rows if not r[1].startswith("1af4:1001 ")]
@@ -1149,6 +1165,21 @@ class Lab06UnitTests(unittest.TestCase):
         self.assertEqual((comma_res["verdict"], comma_res["error_code"]), ("failed", "InvalidImagePath"))
 
     def test_serial_deadline_requires_observation_and_two_distinct_targets(self) -> None:
+        # A guest must be able to write a burst without a scheduled pipe reader.
+        # Keep binary data intact, and never judge the emulator's diagnostics.
+        child = [sys.executable, "-IB", "-c"]
+        burst = (
+            "import os, stat, sys\n"
+            "assert stat.S_ISREG(os.fstat(1).st_mode)\n"
+            "sys.stdout.buffer.write(bytes(range(256)) * 8192)\n"
+            "print('FOS_BOOT:ready ok', file=sys.stderr)\n"
+            "sys.exit(7)\n"
+        )
+        self.assertEqual(lab06.capture_qemu_serial([*child, burst], 10),
+                         (7, bytes(range(256)) * 8192))
+        partial = b"FOS_BOOT:loader arch=x86_64 attempt=observe ok\r\n"
+        stall = f"import os, time\nos.write(1, {partial!r})\ntime.sleep(60)\n"
+        self.assertEqual(lab06.capture_qemu_serial([*child, stall], 2), (None, partial))
         good = {}
         for arch in ("x86_64", "aarch64"):
             start = f"FOS_BOOT:loader arch={arch} attempt=observe ".encode()
@@ -1278,6 +1309,14 @@ class Lab06UnitTests(unittest.TestCase):
                     self.assertEqual(judge(stream.replace(key + "=", "other="))["error_code"],
                                      "FrameObservationMismatch")
             else:
+                from test_frm06_e2e import validate_timer_trace
+
+                for bit, expected in (("0", "FeatureMaskMismatch"), ("1", "ok"),
+                                      ("x", "Lab06Rejected:FrameObservationMismatch"),
+                                      ("", "Lab06Rejected:FrameObservationMismatch")):
+                    trace = stream.replace(" tsc_deadline=0", f" tsc_deadline={bit}" if bit else "")
+                    valid, reason, _ = validate_timer_trace(arch, "profile", trace, expected_tsc_deadline=1)
+                    self.assertEqual((valid, reason), (bit == "1", expected))
                 for field in ("tsc_deadline=0", "invtsc=0", "acpi=1"):
                     self.assertEqual(judge(stream.replace(" " + field, ""))["error_code"], "FrameObservationMismatch")
                 self.assertEqual(judge(stream.replace("pf_err=0", "pf_err=01"))["error_code"],

@@ -41,7 +41,8 @@ DEFAULT_EFI = ROOT / "target" / "x86_64-unknown-uefi" / "release" / "fos-boot.ef
 EXPECTED = (
     "fos-64e-721-clean-boot-rdrand", "fos-64e-masked-smap-refused", "fos-64e-masked-nx-refused",
     "fos-64e-no-entropy-refused", "fos-64e-efi-virtio-rng-without-rdrand",
-    "fos-how-clean-repeat-fresh-attempt", "fos-64e-truncated-boot-info", "fos-n2tl3-usable-overlaps-kernel",
+    "fos-how-clean-repeat-fresh-attempt", "fos-m65l-q35-two-sockets-numa", "fos-64e-truncated-boot-info",
+    "fos-n2tl3-usable-overlaps-kernel",
     "fos-n2tl3-x86_64-granule", "fos-n2tl3-x86_64-kernel", "fos-n2tl3-x86_64-bootfs",
     "fos-n2tl3-x86_64-manifest", "fos-n2tl3-x86_64-signature", "fos-n2tl3-x86_64-handoff",
     "fos-n2tl3-x86_64-unsigned",
@@ -487,21 +488,7 @@ def run_qemu_case(
         *extra_args,
     ]
     t0 = time.monotonic()
-    timed_out = False
-    try:
-        proc = subprocess.run(
-            argv,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=timeout_s,
-            check=False,
-        )
-        raw_out = proc.stdout
-        rc: int | None = proc.returncode
-    except subprocess.TimeoutExpired as exc:
-        timed_out = True
-        raw_out = exc.stdout if isinstance(exc.stdout, bytes) else b""
-        rc = None
+    rc, raw_out = lab06.capture_qemu_serial(argv, timeout_s)
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     clean_out = lab06.serial_text(raw_out)
     # Judge the original framing, before filtering firmware noise for the log.
@@ -517,7 +504,7 @@ def run_qemu_case(
                       if ln.lstrip(" \t").startswith("FOS_TOPO:")]
     return {
         "argv": argv,
-        "timed_out": timed_out,
+        "timed_out": rc is None,
         "returncode": rc,
         "elapsed_ms": elapsed_ms,
         "marker_lines": marker_lines,
@@ -892,18 +879,42 @@ Q35_ACPI = (
 )
 
 
+# FRM.07: two packages of three cores of two threads over two 64 MiB nodes, 21 apart. QEMU
+# numbers each package's x2APIC IDs from a multiple of 8 (0-5 and 8-13), and the low node's
+# memory stops short of the 640 KiB hole.
+NUMA_ARGS = (
+    "-smp", "12,sockets=2,cores=3,threads=2",
+    "-object", "memory-backend-ram,id=m0,size=64M", "-object", "memory-backend-ram,id=m1,size=64M",
+    "-numa", "node,nodeid=0,cpus=0-5,memdev=m0", "-numa", "node,nodeid=1,cpus=6-11,memdev=m1",
+    "-numa", "dist,src=0,dst=1,val=21",
+)
+NUMA_MADT = ("cpus=12 enabled=12 apic_max=13 lapic=0xfee00000 ioapics=1 ioapic=0xfec00000 overrides=5 "
+             "irq0=2 nmis=1 pcat=1 ok")
+
+
+def configured_machine(argv: list[str]) -> str | None:
+    """The machine a case configured: "q35" with no processor or node option, "numa" with exactly
+    NUMA_ARGS last, None with any other."""
+    if (tuple(argv[-len(NUMA_ARGS):]) == NUMA_ARGS and argv.count("-smp") == 1
+            and argv.count("-numa") == 3):
+        return "numa"
+    return None if "-smp" in argv or "-numa" in argv else "q35"
+
+
 def acpi_divergence(lines: list[str], arch: str, attempt: str, argv: list[str]) -> str | None:
-    """On x86_64 the guest reports q35's MADT, FADT and HPET as QEMU describes them, once each
-    and in that order; on aarch64 it prints no such line."""
+    """On x86_64 the guest reports the MADT, FADT and HPET as QEMU describes the configured
+    machine, once each and in that order; on aarch64 it prints no such line."""
     if arch != "x86_64":
         return "ACPI platform line on aarch64" if lines else None
-    if "-smp" in argv:
+    machine = configured_machine(argv)
+    if machine is None:
         return "invalid expectation"
-    if len(lines) != len(Q35_ACPI):
+    expected = Q35_ACPI if machine == "q35" else (("madt", NUMA_MADT), *Q35_ACPI[1:])
+    if len(lines) != len(expected):
         return "ACPI platform lines missing or repeated"
-    for line, (name, facts) in zip(lines, Q35_ACPI):
+    for line, (name, facts) in zip(lines, expected):
         if line != f"FOS_ACPI:{name} arch={arch} attempt={attempt} {facts}":
-            return f"ACPI {name} differs from q35"
+            return f"ACPI {name} differs from {machine}"
     return None
 
 
@@ -913,20 +924,26 @@ Q35_TOPOLOGY = (
     ("cpus", "leaf=0xb thread_bits=0 core_bits=0 cpus=1 online=1 packages=1 cores=1 boot=0 tiers=uniform ok"),
     ("numa", "nodes=1 srat=none ok"),
 )
+NUMA_TOPOLOGY = (
+    ("cpus", "leaf=0xb thread_bits=1 core_bits=2 cpus=12 online=12 packages=2 cores=6 boot=0 tiers=uniform ok"),
+    ("numa", "nodes=2 ids=0,1 cpus=6,6 memory=0x3fa0000,0x4000000 distances=10,21/21,10 ok"),
+)
 
 
 def topology_divergence(lines: list[str], arch: str, attempt: str, argv: list[str]) -> str | None:
-    """On x86_64 the guest places q35's one processor and finds no NUMA, once each and in that
-    order; on aarch64 it prints no such line."""
+    """On x86_64 the guest places the configured machine's processors and nodes, once each and in
+    that order; on aarch64 it prints no such line."""
     if arch != "x86_64":
         return "topology line on aarch64" if lines else None
-    if "-smp" in argv or "-numa" in argv:
+    machine = configured_machine(argv)
+    if machine is None:
         return "invalid expectation"
-    if len(lines) != len(Q35_TOPOLOGY):
+    expected = Q35_TOPOLOGY if machine == "q35" else NUMA_TOPOLOGY
+    if len(lines) != len(expected):
         return "topology lines missing or repeated"
-    for line, (name, facts) in zip(lines, Q35_TOPOLOGY):
+    for line, (name, facts) in zip(lines, expected):
         if line != f"FOS_TOPO:{name} arch={arch} attempt={attempt} {facts}":
-            return f"topology {name} differs from q35"
+            return f"topology {name} differs from {machine}"
     return None
 
 
@@ -1150,6 +1167,15 @@ def main() -> int:
             "attempt=frm02-repeat-2\n",
             "pass",
             (f"attempt=frm02-repeat-2-{run_id}", "bp_count=1", "pf_count=1"),
+        ),
+        (
+            "fos-m65l-q35-two-sockets-numa",
+            "frm02-numa",
+            "qemu64,+smep,+smap,+x2apic,+rdrand",
+            list(NUMA_ARGS),
+            "attempt=frm02-numa\n",
+            "pass",
+            ("bp_count=1", "pf_count=1", "source=x2apic_oneshot"),
         ),
         (
             "fos-64e-truncated-boot-info",

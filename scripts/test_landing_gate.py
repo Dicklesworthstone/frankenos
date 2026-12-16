@@ -1941,7 +1941,7 @@ class Landing(unittest.TestCase):
             "NUC.01/02 differential", "LAB.04 kernel oracles", "LAB.09 fuzz replay",
             "GOV.04 G0 specifications", "Appendix C G0 checkers",
         })
-        for name, count in (("FRM.02 QEMU x86_64", 29), ("FRM.03 QEMU aarch64", 30)):
+        for name, count in (("FRM.02 QEMU x86_64", 30), ("FRM.03 QEMU aarch64", 30)):
             self.assertEqual(lanes[name]["checker"], "frame")
             self.assertEqual(lanes[name]["embedding"], "Native")
             self.assertEqual(len(set(lanes[name]["cases"])), count)
