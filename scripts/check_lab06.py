@@ -33,6 +33,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import zlib
 
@@ -402,6 +403,23 @@ def judge_serial(arch: str, attempt: str, raw: bytes, *, timed_out: bool,
                 stall_observed=stall_observed)
 
 
+def capture_qemu_serial(argv: list[str], timeout_sec: float) -> tuple[int | None, bytes]:
+    """Return the child status (None on deadline) and the exact serial stream."""
+    # QEMU's stdio backend can drop bytes if a pipe fills while the host
+    # reader is descheduled. Give it a private seekable stream instead.
+    # subprocess.run reaps the child before we read, even on timeout.
+    with tempfile.TemporaryFile() as serial:
+        try:
+            rc = subprocess.run(
+                argv, stdin=subprocess.DEVNULL, stdout=serial, stderr=subprocess.PIPE,
+                timeout=timeout_sec, check=False,
+            ).returncode
+        except subprocess.TimeoutExpired:
+            rc = None
+        serial.seek(0)
+        return rc, serial.read()
+
+
 def run_qemu_boot_attempt(
     arch: str,
     attempt: str,
@@ -522,20 +540,12 @@ def run_qemu_boot_attempt(
 
     try:
         before = inputs()
-        proc = subprocess.run(
-            argv,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=timeout_sec,
-            check=False,
-        )
-        judged = judge_serial(arch, attempt, proc.stdout, timed_out=False,
+        rc, raw = capture_qemu_serial(argv, timeout_sec)
+        judged = judge_serial(arch, attempt, raw, timed_out=rc is None,
                               firmware_only=image_path is None, frame_profile=image_path is not None,
-                              returncode=proc.returncode)
-        judged["qemu_returncode"] = proc.returncode
-    except subprocess.TimeoutExpired as exc:
-        judged = judge_serial(arch, attempt, exc.stdout or b"", timed_out=True,
-                              firmware_only=image_path is None, frame_profile=image_path is not None)
+                              returncode=rc if rc is not None else -1)
+        if rc is not None:
+            judged["qemu_returncode"] = rc
     except OSError:
         return dict(unit="fos-8cs", arch=arch, attempt=attempt, verdict="did-not-run",
                     exit_code=2, error_code="UnavailableRunner", qualifies_native_qemu_boot=False)

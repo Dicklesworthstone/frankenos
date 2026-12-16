@@ -219,13 +219,8 @@ def boot_qemu_capture_serial(
     lab06.build_lab05_esp_image(img_path, efi_bytes, efi_name_83, cfg_bytes, None, disk_signature=disk_sig)
     img_sha = sha256_file(img_path)
     argv = lab06.build_qemu_argv(arch, qemu_bin, fw_path, image_path=str(img_path.resolve()))
-    try:
-        proc = subprocess.run(
-            argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout_sec, check=False
-        )
-        return proc.returncode, lab06.serial_text(proc.stdout), img_sha, efi_sha
-    except subprocess.TimeoutExpired as exc:
-        return -1, lab06.serial_text(exc.stdout or b""), img_sha, efi_sha
+    rc, raw = lab06.capture_qemu_serial(argv, timeout_sec)
+    return rc if rc is not None else -1, lab06.serial_text(raw), img_sha, efi_sha
 
 
 def run_simulated_controls(run_id: str, tree: str, replay_base: str) -> tuple[list[dict[str, object]], int]:
