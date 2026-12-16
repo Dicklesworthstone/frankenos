@@ -507,13 +507,16 @@ impl Control {
             return Err(self.stop(NetAnomaly::Memory));
         }
         let [ack] = ack;
-        self.pending = None;
         match ack {
             CTRL_OK => {
+                self.pending = None;
                 self.active = pairs;
                 Ok(pairs)
             }
-            CTRL_ERR => Err(NetError::Refused),
+            CTRL_ERR => {
+                self.pending = None;
+                Err(NetError::Refused)
+            }
             other => Err(self.stop(NetAnomaly::CtrlAck(other))),
         }
     }

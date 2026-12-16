@@ -431,7 +431,7 @@ impl Disk {
         mem: &mut impl Memory,
         id: Data,
     ) -> Result<ReqId, DiskError> {
-        if id.len != ID_LEN {
+        if id.len != ID_LEN || id.offset.checked_add(u64::from(id.len)).is_none() {
             return Err(DiskError::Range);
         }
         self.submit(queue, mem, Kind::Id, 0, &[id])

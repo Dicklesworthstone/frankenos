@@ -452,7 +452,11 @@ fn drv04_control_queue_fails_closed() {
             ctrl.set_pairs(&info, &mut q, &mut mem, 2),
             Err(NetError::Stopped(want))
         );
-        ctrl.reset();
+        assert_eq!(
+            ctrl.reset(),
+            Some(2),
+            "{want:?}: anomalous in-flight command must stay pending until reset"
+        );
         assert_eq!(ctrl.stopped(), None);
     }
     // Refusals before submission write and submit nothing.

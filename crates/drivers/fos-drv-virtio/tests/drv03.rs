@@ -611,4 +611,15 @@ fn drv03_refusals_change_nothing() {
     let mut status = [0u8];
     r.mem.read(HEADER, chain[2].offset, &mut status).unwrap();
     assert_eq!(status[0], fos_drv_virtio::STATUS_SENTINEL);
+    // Regression: `identify` rejects offset+len overflow before framing or submission.
+    let bad_id = Data {
+        buffer: DATA,
+        offset: u64::MAX - 5,
+        len: fos_drv_virtio::ID_LEN,
+    };
+    assert_eq!(
+        r.disk.identify(&mut r.model, &mut r.mem, bad_id),
+        Err(DiskError::Range)
+    );
+    assert_eq!(r.disk.in_flight(), 1);
 }
