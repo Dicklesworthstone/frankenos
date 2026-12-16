@@ -163,7 +163,8 @@ fn cmd_kani_pin_check(args: &[String]) -> ExitCode {
     }
     let expected = expected_g0_kani_pin("0123456789abcdef");
     let mut observed = expected.clone();
-    let live = kani.is_some() || rustc.is_some() || cbmc.is_some();
+    let live =
+        kani.is_some() || rustc.is_some() || cbmc.is_some() || checks.is_some() || unwind.is_some();
     if live {
         let (Some(k), Some(r), Some(c), Some(_), Some(u)) = (kani, rustc, cbmc, checks, unwind)
         else {

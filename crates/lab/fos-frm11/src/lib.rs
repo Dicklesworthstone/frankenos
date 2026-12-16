@@ -134,9 +134,13 @@ pub fn exercise_release_acquire_publication(expected: u64) -> Result<u64, String
                 std::thread::yield_now();
             }
         });
-        let _ = writer.join();
-        reader.join().unwrap_or(0)
-    });
+        writer
+            .join()
+            .map_err(|_| "publication writer thread panicked".to_string())?;
+        reader
+            .join()
+            .map_err(|_| "publication reader thread panicked".to_string())
+    })?;
     if observed != expected {
         return Err(format!(
             "publication observed stale payload {observed:#x} != {expected:#x}"
@@ -892,6 +896,9 @@ impl GenerationGuardedRing {
         enforce_generation_guard: bool,
     ) -> Result<u32, &'static str> {
         let meta = self.slots.get_mut(token.slot).ok_or("SlotOutOfBounds")?;
+        if !meta.in_use {
+            return Err("SlotNotInUse");
+        }
         if enforce_generation_guard
             && (meta.generation != token.validated_generation
                 || meta.owner_tag != token.expected_owner)

@@ -70,6 +70,10 @@ fn fos_tdm_bounded_models_pass_clean_and_catch_weakened_guard_plus_pin_checks() 
     let clean_ring = fos_frm11::run_g1_ring_generation_harness(false, false);
     assert_eq!(clean_ring.status, "passed");
     assert_eq!(clean_ring.slots_checked, 4);
+    let mut double_commit = fos_frm11::GenerationGuardedRing::new(2).expect("cap=2");
+    let tok = double_commit.acquire_and_validate(0, 7).expect("acquire");
+    assert!(double_commit.commit(tok, true).is_ok());
+    assert_eq!(double_commit.commit(tok, true), Err("SlotNotInUse"));
 
     let race_caught = fos_frm11::run_g1_ring_generation_harness(true, false);
     assert_eq!(race_caught.status, "passed");
