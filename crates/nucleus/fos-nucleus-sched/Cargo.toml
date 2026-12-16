@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 fos-frame-sync = { path = "../../frame/fos-frame-sync" }
 fos-nucleus-collections = { path = "../fos-nucleus-collections" }
+fos-nucleus-region = { path = "../fos-nucleus-region" }
 
 [lints.rust]
 unsafe_code = "forbid"

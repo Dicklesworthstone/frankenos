@@ -617,7 +617,8 @@ impl RegionCore {
         self.accounts.get(id).ok_or(RegionError::NoRegion)
     }
 
-    fn open(&self, id: RegionId) -> Result<(), RegionError> {
+    /// Check the admission fence without creating or charging a member.
+    pub fn open(&self, id: RegionId) -> Result<(), RegionError> {
         if self.account(id)?.phase != RegionPhase::Open {
             return Err(RegionError::Closing);
         }
@@ -968,6 +969,20 @@ impl RegionRuntime {
 
     pub fn now(&self) -> u64 {
         self.core.now
+    }
+
+    /// First wake needed by the region tree, independent of runnable threads.
+    pub fn next_deadline(&self) -> Option<u64> {
+        self.accounts()
+            .iter()
+            .filter_map(|account| match account.cleanup {
+                CleanupState::PendingUntil(at) | CleanupState::GuestsUntil(at) => Some(at),
+                _ if account.phase == RegionPhase::Open && account.grant.deadline != u64::MAX => {
+                    Some(account.grant.deadline)
+                }
+                _ => None,
+            })
+            .min()
     }
 
     pub fn page_size(&self) -> u32 {

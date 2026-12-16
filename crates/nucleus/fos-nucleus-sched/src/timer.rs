@@ -374,11 +374,15 @@ impl CpuTimerWheel {
 
     /// Cancel all live timers owned by `region` (called on region close for `FOS-INV-01` quiescence).
     pub fn cancel_region(&mut self, region: RegionId) -> usize {
+        self.cancel_matching(|owner| owner == region)
+    }
+
+    pub(super) fn cancel_matching(&mut self, remove: impl Fn(RegionId) -> bool) -> usize {
         let mut cancelled = 0usize;
         let len = self.slots.len();
         for idx in 0..len {
             let slot = self.slots.as_slice()[idx];
-            if slot.state == SlotState::Armed && slot.owner_region == region {
+            if slot.state == SlotState::Armed && remove(slot.owner_region) {
                 self.release_slot_infallible(idx as u32);
                 cancelled += 1;
             }
@@ -502,6 +506,18 @@ impl CpuTimerWheel {
         out: &mut FallibleVec<FiredTimer>,
         budget: &mut AllocBudget,
     ) -> Result<usize, TimerError> {
+        self.prepare_advance(new_now_ns, out, budget)?;
+        self.fire_prepared(new_now_ns, out, budget)
+    }
+
+    /// Move entries and fund the batch without publishing time or firing.
+    /// A later refusal (e.g. finalizer admission) can safely leave it here.
+    pub(super) fn prepare_advance(
+        &mut self,
+        new_now_ns: u64,
+        out: &mut FallibleVec<FiredTimer>,
+        budget: &mut AllocBudget,
+    ) -> Result<(), TimerError> {
         if new_now_ns < self.now_ns {
             return Err(TimerError::ClockRegression);
         }
@@ -517,7 +533,16 @@ impl CpuTimerWheel {
             .filter(|entry| entry.deadline_ns <= new_now_ns && self.is_entry_live(**entry))
             .count();
         out.try_reserve(due, budget)
-            .map_err(|_| TimerError::OutOfMemory)?;
+            .map_err(|_| TimerError::OutOfMemory)
+    }
+
+    /// Only cancellation can intervene between preparation and publication.
+    pub(super) fn fire_prepared(
+        &mut self,
+        new_now_ns: u64,
+        out: &mut FallibleVec<FiredTimer>,
+        budget: &mut AllocBudget,
+    ) -> Result<usize, TimerError> {
         self.now_ns = new_now_ns;
         let mut fired = 0usize;
         while let Some(top) = self.near_heap.peek() {

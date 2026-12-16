@@ -1,0 +1,24 @@
+# `fos-nucleus-sched` Contract (`NUC.03` G1 / `fos-8jmrg`)
+
+Safe `#![no_std]` + `alloc` per-CPU Nucleus scheduler implementing lock-free remote wake inboxes, three-lane dispatch, fair-share balancing, slots, budget charging, and tickless timer ports ([scheduler spec](../../../docs/spec/sched.md), [locking spec](../../../docs/spec/locking.md)).
+
+## Contract metadata
+
+- **Package:** `fos-nucleus-sched`
+- **Purpose:** Schedule kernel and user threads across per-CPU run queues with zero global run-queue lock (`DEC-19`), supporting priority inheritance, cancel-first EDF ordering, capped demand-weight fairness, finalizer floor/ceiling tickets, donated-budget caller-debt accounting, try-lock work stealing, and monotonic one-shot timer ports (`NUC.03`, `NUC.22`).
+- **Layer:** nucleus
+- **Principal:** Caller-owned kernel library (`fos-boot`, kernel timer/trap entry, and lab scheduler harnesses own per-CPU scheduler state and invoke ticks/wakes).
+- **Provided Interfaces:** Per-CPU run-queue scheduler, `TimerPort`, `TimerHandle`, `PortPacket`, remote wake `MpscInbox` drain, slot handoff, and work-stealing APIs (`src/lib.rs`, `src/port.rs`, `src/timer.rs`).
+- **Consumed Interfaces:** `fos-frame-sync`, `fos-nucleus-collections`, `fos-nucleus-region` (timer admission, deadline sampling and cancellation).
+- **Grants:** none (caller-supplied — operates strictly on caller-owned run queues, thread descriptors, and `AllocBudget`; zero ambient hardware authority).
+- **Effects:** R0 (ready-queue inspection, deadline computation), R1 (bounded per-CPU run-queue, timer-wheel, and slot-handoff state transitions).
+- **Payer:** Caller region / thread `AllocBudget` and donated caller-debt accounts (`FOS-INV-34`).
+- **Limits:** Fixed `PRIORITY_LEVELS = 8`, bounded per-CPU `MpscInbox` capacity, single-queue lock discipline (try-lock stealing never holds two run-queue locks), fallible allocation only.
+- **Invariants:** `FOS-INV-01` (`src/lib.rs`, `#![forbid(unsafe_code)]`), `FOS-INV-07` (`src/lib.rs` — single-ticket finalizer debit and donated budget conservation), `FOS-INV-08` (`src/lib.rs` — zero global run-queue lock; thieves never hold two run-queue locks), `FOS-INV-09` (`src/lib.rs`, `src/timer.rs` — monotonic tickless deadlines, duplicate-wake exclusion, deterministic idle wakeups), `FOS-INV-34` (`src/lib.rs` — donated budget never throttles server and records caller debt).
+- **Refusal:** Fails closed on allocation failure, double run-queue lock attempt, simultaneous/stale slot handoff, or non-monotonic timer input without corrupting run queues or losing wakeups.
+- **Cancellation:** Cancel-storm cohorts freeze cleanly, preserve holder progress on one-slot queues, and prioritize finalizer drain within reserved cleanup tickets.
+- **Recovery:** Ephemeral kernel scheduling state; re-initializes empty per-CPU run queues cleanly on boot.
+- **Evidence Class:** Static, Simulated, Native
+- **Determinism:** Deterministic scheduling and stealing decisions given identical tick sequences, wake orders, and budget grants.
+- **Unsafe Boundary:** `forbid(unsafe_code)` (zero `unsafe` sites; not admitted in `registries/unsafe-crates.toml`).
+- **Exclusions:** Performs no hardware context switching (`IRETQ`/`ERET`) or LAPIC/GIC MMIO programming; architecture-specific traps and timers live in Frame.

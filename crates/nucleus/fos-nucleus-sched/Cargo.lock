@@ -14,9 +14,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "fos-nucleus-object"
+version = "0.1.0"
+dependencies = [
+ "fos-frame-sync",
+ "fos-nucleus-collections",
+]
+
+[[package]]
+name = "fos-nucleus-region"
+version = "0.1.0"
+dependencies = [
+ "fos-frame-sync",
+ "fos-nucleus-collections",
+ "fos-nucleus-object",
+]
+
+[[package]]
 name = "fos-nucleus-sched"
 version = "0.1.0"
 dependencies = [
  "fos-frame-sync",
  "fos-nucleus-collections",
+ "fos-nucleus-region",
 ]

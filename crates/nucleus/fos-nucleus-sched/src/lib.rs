@@ -17,6 +17,7 @@ pub mod timer;
 
 use fos_frame_sync::{AllocBudget, CpuLockState, LockClass, MpscInbox, SyncError, YieldHook};
 use fos_nucleus_collections::{CollectionError, FallibleMap, FallibleVec};
+use fos_nucleus_region::{RegionError, RegionOp, RegionReply, RegionRuntime};
 use port::{PortPacket, TimerPort};
 use timer::{TimerError, TimerHandle};
 
@@ -100,6 +101,16 @@ pub enum SchedError {
     DuplicateTicketDebit,
     BudgetExhausted,
     Timer(TimerError),
+    Region(RegionError),
+}
+
+impl From<RegionError> for SchedError {
+    fn from(err: RegionError) -> Self {
+        match err {
+            RegionError::OutOfMemory => Self::OutOfMemory,
+            other => Self::Region(other),
+        }
+    }
 }
 
 impl From<TimerError> for SchedError {
@@ -573,7 +584,8 @@ pub struct TickOutcome {
 }
 
 /// Per-CPU scheduler coordinator over `N` independent `CpuRunQueue`s (no global run-queue lock).
-pub struct Scheduler {
+pub struct Scheduler<'r> {
+    regions: Option<&'r mut RegionRuntime>,
     cpus: FallibleVec<CpuRunQueue>,
     groups: FallibleMap<GroupId, SchedulingGroup>,
     threads: FallibleMap<ThreadId, ThreadRecord>,
@@ -582,7 +594,7 @@ pub struct Scheduler {
     last_rebalance_ns: u64,
 }
 
-impl Scheduler {
+impl<'r> Scheduler<'r> {
     /// Construct a multi-CPU scheduler from explicit per-CPU topologies.
     pub fn try_new(
         topologies: &[CpuTopology],
@@ -600,6 +612,7 @@ impl Scheduler {
             cpus.try_push(CpuRunQueue::try_new(topo, inbox_capacity, budget)?, budget)?;
         }
         Ok(Self {
+            regions: None,
             cpus,
             groups: FallibleMap::new(),
             threads: FallibleMap::new(),
@@ -1403,6 +1416,51 @@ impl Scheduler {
         Ok((charge, event))
     }
 
+    /// Borrow one tree for the lifetime of these CPU ports. Do not rebind
+    /// numeric region IDs to a different tree or skip an elapsed deadline.
+    pub fn bind_regions(&mut self, regions: &'r mut RegionRuntime) -> Result<(), SchedError> {
+        if self.regions.is_some()
+            || self
+                .cpus_slice()
+                .iter()
+                .any(|rq| rq.now_ns != regions.now())
+        {
+            return Err(SchedError::WrongState);
+        }
+        self.regions = Some(regions);
+        Ok(())
+    }
+
+    pub fn regions(&self) -> Result<&RegionRuntime, SchedError> {
+        self.regions.as_deref().ok_or(SchedError::WrongState)
+    }
+
+    /// Serialize cancellation with delivery. NUC.02 is authoritative for
+    /// inherited deadlines and first cause, including subtree cancellation.
+    pub fn region_step(
+        &mut self,
+        op: RegionOp,
+        budget: &mut AllocBudget,
+    ) -> Result<RegionReply, SchedError> {
+        let regions = self.regions.as_deref_mut().ok_or(SchedError::WrongState)?;
+        let may_cancel = match op {
+            RegionOp::Cancel(_) => true,
+            RegionOp::AdvanceTo(now) => {
+                now == u64::MAX || regions.next_deadline().is_some_and(|at| at <= now)
+            }
+            _ => false,
+        };
+        let reply = regions.step(op, budget)?;
+        if may_cancel {
+            for cpu in 0..self.cpus.len() {
+                if let Some(timers) = self.cpus.get_mut(cpu).and_then(|rq| rq.timers.as_mut()) {
+                    timers.cancel_matching(|id| regions.core.open(id).is_err());
+                }
+            }
+        }
+        Ok(reply)
+    }
+
     /// Register a region-owned one-shot signal on the local timer port.
     /// Recheck `compute_next_deadline` before parking or returning to the caller.
     pub fn arm_timer(
@@ -1414,6 +1472,7 @@ impl Scheduler {
         slack_ns: u64,
         budget: &mut AllocBudget,
     ) -> Result<ScheduledTimer, SchedError> {
+        self.regions()?.core.open(region)?;
         let rq = self.cpu_mut(cpu)?;
         let timers = match &mut rq.timers {
             Some(timers) => timers,
@@ -1439,17 +1498,59 @@ impl Scheduler {
         let mut retired = 0;
         for cpu in 0..self.cpus.len() {
             if let Some(timers) = self.cpus.get_mut(cpu).and_then(|rq| rq.timers.as_mut()) {
-                retired += timers.cancel_region(region);
+                retired += timers.cancel_matching(|id| id == region);
             }
         }
         retired
     }
 
-    pub fn take_timer_packet(&mut self, cpu: CpuId) -> Result<Option<PortPacket>, SchedError> {
+    pub fn take_timer_packet(
+        &mut self,
+        cpu: CpuId,
+        region: RegionId,
+    ) -> Result<Option<PortPacket>, SchedError> {
+        self.regions()?.core.open(region)?;
         match &mut self.cpu_mut(cpu)?.timers {
-            Some(timers) => Ok(timers.take()?),
+            Some(timers) => Ok(timers.take(region)?),
             None => Ok(None),
         }
+    }
+
+    /// Both ticks and bounded finalizers advance the same local wheel.
+    /// Reserve before a finalizer can preempt or consume its ticket.
+    fn prepare_time(
+        &mut self,
+        cpu: CpuId,
+        now_ns: u64,
+        budget: &mut AllocBudget,
+    ) -> Result<(), SchedError> {
+        if let Some(timers) = &mut self.cpu_mut(cpu)?.timers {
+            timers.prepare_advance(now_ns, budget)?;
+        }
+        Ok(())
+    }
+
+    fn publish_time(
+        &mut self,
+        cpu: CpuId,
+        now_ns: u64,
+        budget: &mut AllocBudget,
+    ) -> Result<(), SchedError> {
+        // Another CPU may already have sampled a later instant. Retire
+        // closing owners before publishing even a simultaneous expiry.
+        if self
+            .regions
+            .as_ref()
+            .is_some_and(|tree| now_ns > tree.now())
+        {
+            self.region_step(RegionOp::AdvanceTo(now_ns), budget)?;
+        }
+        let rq = self.cpu_mut(cpu)?;
+        if let Some(timers) = &mut rq.timers {
+            timers.fire_prepared(now_ns, budget)?;
+        }
+        rq.now_ns = now_ns;
+        Ok(())
     }
 
     /// Deferred timer work for `cpu`. Signal expiries, charge elapsed runtime,
@@ -1461,14 +1562,11 @@ impl Scheduler {
         budget: &mut AllocBudget,
         hook: &dyn YieldHook,
     ) -> Result<TickOutcome, SchedError> {
-        let rq = self.cpu_mut(cpu)?;
         let elapsed = now_ns
-            .checked_sub(rq.now_ns)
+            .checked_sub(self.cpu(cpu)?.now_ns)
             .ok_or(TimerError::ClockRegression)?;
-        if let Some(timers) = &mut rq.timers {
-            timers.advance_to(now_ns, budget)?;
-        }
-        rq.now_ns = now_ns;
+        self.prepare_time(cpu, now_ns, budget)?;
+        self.publish_time(cpu, now_ns, budget)?;
         let (charged_ns, budget_event) = self.charge_running(cpu, elapsed)?;
         if now_ns.saturating_sub(self.last_rebalance_ns) >= BALANCE_INTERVAL_NS {
             self.rebalance(now_ns, budget)?;
@@ -1709,6 +1807,11 @@ impl Scheduler {
         {
             return Err(SchedError::DuplicateTicketDebit);
         }
+        let rq = self.cpu(cpu)?;
+        let finish = rq
+            .now_ns
+            .saturating_add(rq.finalizers.as_slice()[best_idx].work_ns);
+        self.prepare_time(cpu, finish, budget)?;
         // Record debit BEFORE popping so an OOM can never drop a queued finalizer.
         self.debited_finalizer_tickets
             .try_push(cand_ticket, budget)?;
@@ -1740,20 +1843,19 @@ impl Scheduler {
             }
         };
         item.debited = true;
-        let next_deadline = {
+        self.publish_time(cpu, finish, budget)?;
+        {
             let rq = self.cpus.get_mut(cpu).ok_or(SchedError::InvalidCpu)?;
             rq.finalizer_served_ns = rq.finalizer_served_ns.saturating_add(item.work_ns);
             rq.total_dispatched_ns = rq.total_dispatched_ns.saturating_add(item.work_ns);
-            rq.now_ns = rq.now_ns.saturating_add(item.work_ns);
             rq.idle = false;
-            Some(rq.now_ns)
-        };
+        }
         Ok(Some(DispatchAction::RunFinalizer {
             from: prev_cur,
             region: item.region,
             ticket_id: item.protected_ticket_id,
             work_ns: item.work_ns,
-            next_deadline_ns: next_deadline,
+            next_deadline_ns: Some(finish),
         }))
     }
 
@@ -2188,6 +2290,11 @@ impl Scheduler {
             Some(timers) => timers.next_shot_ns(rq.slice_deadline_ns),
             None => rq.slice_deadline_ns,
         };
+        if cpu == 0
+            && let Some(at) = self.regions.as_ref().and_then(|tree| tree.next_deadline())
+        {
+            earliest = Some(earliest.map_or(at, |e| e.min(at)));
+        }
         for &tid in rq.local_threads.as_slice() {
             if let Some(t) = self.threads.get(&tid)
                 && let Lane::Timed { deadline_ns, .. } = t.lane

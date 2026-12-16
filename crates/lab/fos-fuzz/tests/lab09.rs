@@ -719,6 +719,7 @@ fn exercise_boot_heap(base: usize) {
 fn nucleus_boot_requires_live_resumes_and_balanced_accounting() {
     use fos_boot::nucleus::{PageRuns, run};
     check_idle_timer_wakeups();
+    check_region_timer_retirement();
     let pages = PageRuns::new();
     assert_eq!(pages.take(0, 1), None);
     assert_eq!(pages.take(4096, 8192), None);
@@ -792,15 +793,22 @@ fn nucleus_boot_requires_live_resumes_and_balanced_accounting() {
 // wakeup must fail here, never silently end the lab schedule early.
 fn check_idle_timer_wakeups() {
     use fos_frame_sync::{AllocBudget, NoopYield};
+    use fos_nucleus_region::{RegionOp, RegionReply, RegionRuntime};
     use fos_nucleus_sched::port::{PortPacket, Signals, TriggerMode};
     use fos_nucleus_sched::timer::WHEEL_TICK_NS;
-    use fos_nucleus_sched::{CpuTopology, DispatchAction, Scheduler};
+    use fos_nucleus_sched::{CpuTopology, DispatchAction, SchedError, Scheduler};
 
     for seed in 0..8_u64 {
         let trace = fos_lab::cpu::run(1, &[0; 4], |cpu| {
             let mut budget = AllocBudget::unlimited();
+            let mut regions = RegionRuntime::new_cost(1, 4096, &mut budget).unwrap();
+            assert_eq!(
+                regions.step(RegionOp::Carve(0, 1), &mut budget),
+                Ok(RegionReply::Child(1))
+            );
             let mut sched =
                 Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 8, &mut budget).unwrap();
+            sched.bind_regions(&mut regions).unwrap();
             let mut model = Vec::new();
             let mut handles = Vec::new();
             for slot in 0..8_u64 {
@@ -835,9 +843,21 @@ fn check_idle_timer_wakeups() {
                     panic!("seed={seed} expected wake {}, got {action:?}", batch[0].0);
                 };
                 assert_eq!(shot, batch[0].0, "seed={seed}");
-                assert_eq!(sched.take_timer_packet(0).unwrap(), None);
+                assert_eq!(sched.take_timer_packet(0, 1).unwrap(), None);
                 cpu.sleep_until(shot)?;
                 let now = cpu.tick();
+                if seq == 0 {
+                    // Fail the first near-heap promotion at the first wake.
+                    // Retry on the very same wheel and virtual CPU.
+                    assert_eq!(
+                        sched.on_timer_tick(0, now, &mut AllocBudget::fail_on(1), &NoopYield),
+                        Err(SchedError::OutOfMemory),
+                        "seed={seed}"
+                    );
+                    assert_eq!(sched.compute_next_deadline(0), Ok(Some(shot)));
+                    assert_eq!(sched.regions().unwrap().now(), 0);
+                    assert_eq!(sched.take_timer_packet(0, 1), Ok(None));
+                }
                 let tick = sched
                     .on_timer_tick(0, now, &mut budget, &NoopYield)
                     .unwrap();
@@ -854,12 +874,12 @@ fn check_idle_timer_wakeups() {
                         observed: Signals::SIGNALLED,
                     };
                     assert_eq!(
-                        sched.take_timer_packet(0).unwrap(),
+                        sched.take_timer_packet(0, 1).unwrap(),
                         Some(expected),
                         "seed={seed} now={now} slot={slot}"
                     );
                 }
-                assert_eq!(sched.take_timer_packet(0).unwrap(), None);
+                assert_eq!(sched.take_timer_packet(0, 1).unwrap(), None);
             }
             assert_eq!(seq, 8);
             assert_eq!(
@@ -880,6 +900,106 @@ fn check_idle_timer_wakeups() {
                 256 * WHEEL_TICK_NS,
                 257 * WHEEL_TICK_NS
             ]
+        );
+    }
+}
+
+// Use the real NUC.02 tree and deadline sampler. Leave a descendant's
+// packet unread and another of its timers armed across parent cancellation.
+fn check_region_timer_retirement() {
+    use fos_frame_sync::{AllocBudget, NoopYield};
+    use fos_nucleus_region::{
+        Budget, CancelKind, RegionError, RegionOp, RegionReply, RegionRuntime,
+    };
+    use fos_nucleus_sched::{CpuTopology, DispatchAction, SchedError, Scheduler};
+
+    for explicit in [false, true] {
+        let trace = fos_lab::cpu::run(1, &[0; 4], |cpu| {
+            let mut budget = AllocBudget::unlimited();
+            let mut regions = RegionRuntime::new_cost(6, 4096, &mut budget).unwrap();
+            let mut sched =
+                Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 8, &mut budget).unwrap();
+            sched.bind_regions(&mut regions).unwrap();
+            let grant = Budget {
+                deadline: 20,
+                ..Budget::cost(3)
+            };
+            for (op, child) in [
+                (RegionOp::CarveBudget(0, grant), 1),
+                (RegionOp::Carve(1, 2), 2),
+                (RegionOp::Carve(0, 3), 3),
+            ] {
+                assert_eq!(
+                    sched.region_step(op, &mut budget),
+                    Ok(RegionReply::Child(child))
+                );
+            }
+            for (region, deadline) in [(2, 10), (3, 10), (1, 40), (2, 50), (3, 30)] {
+                sched
+                    .arm_timer(0, region, 7, deadline, 0, &mut budget)
+                    .unwrap();
+            }
+            for expected in [10, 20, 30] {
+                let DispatchAction::Idle {
+                    next_deadline_ns: Some(shot),
+                    ..
+                } = sched.dispatch_cpu(0, &mut budget, &NoopYield).unwrap()
+                else {
+                    panic!("missing wake at {expected}, explicit={explicit}");
+                };
+                assert_eq!(shot, expected);
+                cpu.sleep_until(shot)?;
+                assert_eq!(cpu.tick(), expected);
+                if explicit && expected == 20 {
+                    // The request linearizes just before sampling the cutoff.
+                    sched.region_step(RegionOp::Cancel(1), &mut budget).unwrap();
+                }
+                sched
+                    .on_timer_tick(0, expected, &mut budget, &NoopYield)
+                    .unwrap();
+                if expected == 20 {
+                    for (id, cause) in [(2, CancelKind::ParentCancelled), (1, CancelKind::User)] {
+                        let tree = sched.regions().unwrap();
+                        let expected_cause = if explicit {
+                            cause
+                        } else {
+                            CancelKind::Deadline
+                        };
+                        assert_eq!(
+                            tree.core.account(id).unwrap().first_cancel,
+                            Some(expected_cause)
+                        );
+                        assert_eq!(sched.cancel_region_timers(id), 0);
+                        for op in [
+                            RegionOp::Drain(id),
+                            RegionOp::Finalize(id),
+                            RegionOp::Close(id),
+                        ] {
+                            assert_eq!(sched.region_step(op, &mut budget), Ok(RegionReply::Done));
+                        }
+                        assert_eq!(
+                            sched.arm_timer(0, id, 7, 21, 0, &mut budget),
+                            Err(SchedError::Region(RegionError::Closing))
+                        );
+                    }
+                    assert_eq!(sched.regions().unwrap().closed_events().len(), 2);
+                } else {
+                    let packet = sched.take_timer_packet(0, 3).unwrap().unwrap();
+                    assert_eq!(
+                        (packet.key, packet.seq),
+                        (7, if expected == 10 { 2 } else { 3 })
+                    );
+                }
+                assert_eq!(sched.take_timer_packet(0, 3), Ok(None));
+                sched.regions().unwrap().verify_invariants().unwrap();
+            }
+            assert_eq!(sched.compute_next_deadline(0), Ok(None));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            trace.iter().map(|turn| turn.tick).collect::<Vec<_>>(),
+            [0, 10, 20, 30]
         );
     }
 }

@@ -82,6 +82,18 @@ it before touching any other CPU.
   discards both armed timers and unread packets for that region. No timer work
   allocates inside the interrupt handler. This kernel path covers one-shot
   timers only. Periodic timers and user ABI bindings remain separate.
+  The scheduler borrows one NUC.02 runtime exclusively for timer ownership.
+  Only open accounts can arm or receive, including when two accounts use
+  identical keys on one CPU. Reject missing accounts and unbound requests.
+  An explicit cancellation withdraws both armed and unread timers of the
+  entire closing subtree on every CPU before returning. A grant deadline
+  wins a tie with timer expiry. A pending cleanup deadline also wakes the
+  coordinator even if no ordinary timer survives cancellation.
+* **Clock progression.** CPU 0 covers the tree's next deadline while idle.
+  Per-CPU samples are monotonic locally. The region clock observes their
+  maximum. Advance the wheel on both a deferred tick and completion of a
+  bounded finalizer. Fund timer output before preempting a thread or charging
+  a finalizer ticket. Refusal leaves the work queued and both clocks unchanged.
 * **One-shot port bindings.** Latch the first matching assertion, including
   the observed mask and sequence, until consumption. Later transitions can
   accumulate on an edge-triggered binding but cannot alter a latched one-shot.

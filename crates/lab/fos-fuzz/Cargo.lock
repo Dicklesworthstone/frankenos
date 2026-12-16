@@ -59,6 +59,7 @@ dependencies = [
  "fos-boot",
  "fos-frame-sync",
  "fos-lab",
+ "fos-nucleus-region",
  "fos-nucleus-sched",
 ]
 
@@ -104,6 +105,7 @@ version = "0.1.0"
 dependencies = [
  "fos-frame-sync",
  "fos-nucleus-collections",
+ "fos-nucleus-region",
 ]
 
 [[package]]

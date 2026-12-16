@@ -281,6 +281,10 @@ impl PortTable {
     ///   reporting exact `edge_count` and monotonic `seq`, and clears pending edges upon consumption!
     /// - `OneShot`: fires once on assertion and disarms itself!
     pub fn port_wait(&mut self) -> Result<PortPacket, SyncPrimError> {
+        self.wait_for(None)
+    }
+
+    fn wait_for(&mut self, owner: Option<RegionId>) -> Result<PortPacket, SyncPrimError> {
         // Select earliest-sequenced ready edge/one-shot binding, or least-recently-served ready level binding.
         let mut best_edge_idx = None;
         let mut best_edge_seq = u64::MAX;
@@ -298,7 +302,8 @@ impl PortTable {
                     }
                     obj.signals.intersect(b.mask)
                 }
-                Source::Timer { .. } => b.pending_edge_signals,
+                Source::Timer { region, .. } if owner == Some(region) => b.pending_edge_signals,
+                Source::Timer { .. } => continue,
             };
             match b.trigger {
                 TriggerMode::LevelTriggered => {
@@ -421,12 +426,12 @@ impl TimerPort {
         self.wheel.cancel(handle)
     }
 
-    pub(super) fn cancel_region(&mut self, region: RegionId) -> usize {
-        let cancelled = self.wheel.cancel_region(region);
+    pub(super) fn cancel_matching(&mut self, remove: impl Fn(RegionId) -> bool) -> usize {
+        let cancelled = self.wheel.cancel_matching(&remove);
         let bindings = &mut self.port.bindings;
         let before = bindings.len();
         for i in (0..before).rev() {
-            if matches!(bindings.as_slice()[i].source, Source::Timer { region: r, .. } if r == region)
+            if matches!(bindings.as_slice()[i].source, Source::Timer { region, .. } if remove(region))
             {
                 let _ = bindings.try_swap_remove(i);
             }
@@ -434,12 +439,20 @@ impl TimerPort {
         cancelled + (before - bindings.len())
     }
 
-    pub(super) fn advance_to(
+    pub(super) fn prepare_advance(
         &mut self,
         now_ns: u64,
         budget: &mut AllocBudget,
     ) -> Result<(), TimerError> {
-        self.wheel.advance_to(now_ns, &mut self.fired, budget)?;
+        self.wheel.prepare_advance(now_ns, &mut self.fired, budget)
+    }
+
+    pub(super) fn fire_prepared(
+        &mut self,
+        now_ns: u64,
+        budget: &mut AllocBudget,
+    ) -> Result<(), TimerError> {
+        self.wheel.fire_prepared(now_ns, &mut self.fired, budget)?;
         for fired in self.fired.as_slice() {
             let binding = PortBinding {
                 source: Source::Timer {
@@ -463,8 +476,8 @@ impl TimerPort {
         Ok(())
     }
 
-    pub(super) fn take(&mut self) -> Result<Option<PortPacket>, TimerError> {
-        match self.port.port_wait() {
+    pub(super) fn take(&mut self, region: RegionId) -> Result<Option<PortPacket>, TimerError> {
+        match self.port.wait_for(Some(region)) {
             Ok(packet) => Ok(Some(packet)),
             Err(SyncPrimError::WouldBlock) => Ok(None),
             Err(_) => Err(TimerError::InvariantViolation("invalid timer port")),

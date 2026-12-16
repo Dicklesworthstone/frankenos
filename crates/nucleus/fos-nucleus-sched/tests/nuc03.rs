@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use fos_frame_sync::{AllocBudget, LockClass, NoopYield, SyncError};
+use fos_nucleus_region::{Budget, CancelKind, RegionError, RegionOp, RegionReply, RegionRuntime};
 use fos_nucleus_sched::{
     BudgetEvent, BudgetMode, CANCEL_STREAK_LIMIT, CpuTopology, DEFAULT_TIMESLICE_NS,
     DispatchAction, ExhaustionPolicy, FinalizerWork, LaneKind, OracleFault, SchedError, Scheduler,
@@ -430,6 +431,7 @@ fn fos_htx4_capped_demand_weight_division_fairness_under_skewed_threads() {
 /// single debit per protected ticket.
 #[test]
 fn fos_lwt2_finalizer_floor_ceiling_and_single_ticket_debit() {
+    check_finalizer_timer();
     let mut budget = AllocBudget::unlimited();
     let hook = NoopYield;
     let mut sched = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 16, &mut budget).unwrap();
@@ -535,6 +537,58 @@ fn fos_lwt2_finalizer_floor_ceiling_and_single_ticket_debit() {
         ),
         Err(SchedError::DuplicateTicketDebit)
     );
+}
+
+fn check_finalizer_timer() {
+    let mut budget = AllocBudget::unlimited();
+    let mut regions = timer_regions(&mut budget);
+    let mut sched = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 8, &mut budget).unwrap();
+    sched.bind_regions(&mut regions).unwrap();
+    sched.arm_timer(0, 1, 73, 5, 0, &mut budget).unwrap();
+    sched
+        .admit_finalizer(
+            0,
+            FinalizerWork {
+                region: 2,
+                group: 1,
+                inherited_priority: 7,
+                protected_ticket_id: 44,
+                work_ns: 10,
+                deadline_ns: 100,
+                debited: false,
+            },
+            &mut budget,
+            &NoopYield,
+        )
+        .unwrap();
+    // A refusal in either output reservation or the debit log must not
+    // consume work, an expiry, or elapsed time. Keep the same queue on retry.
+    for nth in 1..=2 {
+        assert_eq!(
+            sched.dispatch_cpu(0, &mut AllocBudget::fail_on(nth), &NoopYield),
+            Err(SchedError::OutOfMemory)
+        );
+        assert_eq!(sched.cpu(0).unwrap().now_ns, 0);
+        assert_eq!(sched.regions().unwrap().now(), 0);
+        assert_eq!(sched.compute_next_deadline(0), Ok(Some(5)));
+        assert_eq!(sched.take_timer_packet(0, 1), Ok(None));
+        assert!(sched.debited_tickets().is_empty());
+        assert_eq!(sched.cpu(0).unwrap().finalizers.len(), 1);
+    }
+    assert!(matches!(
+        sched.dispatch_cpu(0, &mut budget, &NoopYield),
+        Ok(DispatchAction::RunFinalizer { ticket_id: 44, .. })
+    ));
+    assert_eq!(sched.cpu(0).unwrap().now_ns, 10);
+    assert_eq!(sched.regions().unwrap().now(), 10);
+    assert_eq!(
+        sched.take_timer_packet(0, 1).unwrap().map(|p| p.key),
+        Some(73)
+    );
+    sched.on_timer_tick(0, 10, &mut budget, &NoopYield).unwrap();
+    assert_eq!(sched.take_timer_packet(0, 1), Ok(None));
+    assert_eq!(sched.compute_next_deadline(0), Ok(None));
+    assert_eq!(sched.debited_tickets(), &[44]);
 }
 
 /// `fos-5gru`: Delay virtual-CPU slot relinquishment; reject simultaneous direct dispatch into
@@ -1172,11 +1226,32 @@ fn fallible_allocation_failure_and_double_runqueue_lock_order_refusals() {
     wt.verify_invariants().unwrap();
 }
 
+fn timer_regions(budget: &mut AllocBudget) -> RegionRuntime {
+    let mut regions = RegionRuntime::new_cost(8, 4096, budget).unwrap();
+    for id in 1..=2 {
+        assert_eq!(
+            regions.step(RegionOp::Carve(0, 4), budget),
+            Ok(RegionReply::Child(id))
+        );
+    }
+    regions
+}
+
 fn check_timer_ports() {
     use fos_nucleus_sched::timer::TimerError;
     let mut budget = AllocBudget::unlimited();
     let topology = [CpuTopology::uniform(0, 0, 0), CpuTopology::uniform(1, 0, 0)];
+    let mut regions = timer_regions(&mut budget);
     let mut sched = Scheduler::try_new(&topology, 8, &mut budget).unwrap();
+    assert_eq!(
+        sched.arm_timer(0, 1, 11, 3, 4, &mut budget),
+        Err(SchedError::WrongState)
+    );
+    sched.bind_regions(&mut regions).unwrap();
+    assert_eq!(
+        sched.arm_timer(0, 3, 11, 3, 4, &mut budget),
+        Err(SchedError::Region(RegionError::NoRegion))
+    );
     sched.add_group(1, 100, None, &mut budget).unwrap();
     sched
         .spawn_thread(
@@ -1203,7 +1278,7 @@ fn check_timer_ports() {
     );
     assert_eq!(sched.cpu(0).unwrap().now_ns, 0);
     assert_eq!(sched.thread(1).unwrap().total_runtime_ns, 0);
-    assert_eq!(sched.take_timer_packet(0), Ok(None));
+    assert_eq!(sched.take_timer_packet(0, 1), Ok(None));
     assert_eq!(sched.compute_next_deadline(0), Ok(Some(7)));
     let tick = sched.on_timer_tick(0, 7, &mut budget, &NoopYield).unwrap();
     assert_eq!(tick.charged_ns, 7);
@@ -1215,7 +1290,8 @@ fn check_timer_ports() {
             next_deadline_ns: Some(DEFAULT_TIMESLICE_NS),
         }
     );
-    assert_eq!(sched.take_timer_packet(1), Ok(None));
+    assert_eq!(sched.take_timer_packet(1, 2), Ok(None));
+    assert_eq!(sched.take_timer_packet(0, 2), Ok(None));
     assert_eq!(
         sched.cancel_timer(first),
         Err(SchedError::Timer(TimerError::StaleHandle))
@@ -1226,7 +1302,7 @@ fn check_timer_ports() {
     assert_eq!(sched.compute_next_deadline(0), Ok(Some(7)));
     sched.on_timer_tick(0, 7, &mut budget, &NoopYield).unwrap();
     for (seq, key) in [(1, 11), (2, 12)] {
-        let packet = sched.take_timer_packet(0).unwrap().unwrap();
+        let packet = sched.take_timer_packet(0, 1).unwrap().unwrap();
         assert_eq!((packet.seq, packet.key), (seq, key));
     }
     sched.arm_timer(0, 1, 14, 9, 0, &mut budget).unwrap();
@@ -1234,16 +1310,19 @@ fn check_timer_ports() {
     assert_eq!(sched.cancel_region_timers(2), 2);
     assert_eq!(sched.cancel_region_timers(2), 0);
     assert_eq!(sched.compute_next_deadline(1), Ok(None));
-    assert_eq!(sched.take_timer_packet(0), Ok(None));
+    assert_eq!(sched.take_timer_packet(0, 2), Ok(None));
     assert_eq!(sched.compute_next_deadline(0), Ok(Some(9)));
     sched.on_timer_tick(0, 9, &mut budget, &NoopYield).unwrap();
-    let last = sched.take_timer_packet(0).unwrap().unwrap();
+    let last = sched.take_timer_packet(0, 1).unwrap().unwrap();
     assert_eq!((last.seq, last.key), (4, 14));
-    assert_eq!(sched.take_timer_packet(0), Ok(None));
+    assert_eq!(sched.take_timer_packet(0, 1), Ok(None));
     assert_eq!(sched.thread(1).unwrap().total_runtime_ns, 9);
+    check_region_cutoffs(&mut sched, &mut budget);
 
     for fail_at in 1..=12 {
+        let mut regions = timer_regions(&mut budget);
         let mut s = Scheduler::try_new(&topology[..1], 8, &mut budget).unwrap();
+        s.bind_regions(&mut regions).unwrap();
         let arm = |s: &mut Scheduler, b: &mut AllocBudget| s.arm_timer(0, 1, 99, 9_000_000, 0, b);
         match arm(&mut s, &mut AllocBudget::fail_on(fail_at)) {
             Ok(timer) => {
@@ -1259,9 +1338,67 @@ fn check_timer_ports() {
         s.cancel_timer(timer).unwrap();
         s.on_timer_tick(0, 9_000_000, &mut budget, &NoopYield)
             .unwrap();
-        assert_eq!(s.take_timer_packet(0), Ok(None));
+        assert_eq!(s.take_timer_packet(0, 1), Ok(None));
     }
     panic!("first arm never completed");
+}
+
+fn check_region_cutoffs(sched: &mut Scheduler, budget: &mut AllocBudget) {
+    let grant = Budget {
+        deadline: 17,
+        ..Budget::cost(1)
+    };
+    assert_eq!(
+        sched.region_step(RegionOp::CarveBudget(2, grant), budget),
+        Ok(RegionReply::Child(3))
+    );
+    assert_eq!(
+        sched.region_step(RegionOp::Carve(3, 1), budget),
+        Ok(RegionReply::Child(4))
+    );
+    let remote = sched.arm_timer(1, 4, 42, 25, 0, budget).unwrap();
+    sched.arm_timer(0, 3, 42, 14, 0, budget).unwrap();
+    sched.arm_timer(0, 4, 42, 17, 0, budget).unwrap();
+    sched.arm_timer(0, 1, 42, 17, 0, budget).unwrap();
+    sched.on_timer_tick(0, 14, budget, &NoopYield).unwrap();
+    assert_eq!(sched.take_timer_packet(0, 1), Ok(None));
+    assert_eq!(sched.compute_next_deadline(0), Ok(Some(17)));
+    sched.on_timer_tick(0, 17, budget, &NoopYield).unwrap();
+    assert_eq!(sched.compute_next_deadline(1), Ok(None));
+    assert_eq!(
+        sched.cancel_timer(remote),
+        Err(SchedError::Timer(
+            fos_nucleus_sched::timer::TimerError::StaleHandle
+        ))
+    );
+    for id in [3, 4] {
+        let account = sched.regions().unwrap().core.account(id).unwrap();
+        assert_eq!(account.first_cancel, Some(CancelKind::Deadline));
+        assert_eq!(sched.cancel_region_timers(id), 0);
+        assert_eq!(
+            sched.take_timer_packet(0, id),
+            Err(SchedError::Region(RegionError::Closing))
+        );
+        assert_eq!(
+            sched.arm_timer(0, id, 8, 18, 0, budget),
+            Err(SchedError::Region(RegionError::Closing))
+        );
+    }
+    let sibling = sched.take_timer_packet(0, 1).unwrap().unwrap();
+    assert_eq!((sibling.key, sibling.seq), (42, 6));
+    // An older sample on the other CPU cannot wind back the region tree.
+    sched.on_timer_tick(1, 11, budget, &NoopYield).unwrap();
+    assert_eq!(sched.regions().unwrap().now(), 17);
+    sched
+        .region_step(RegionOp::DrainUntil(4, 20), budget)
+        .unwrap();
+    assert_eq!(sched.compute_next_deadline(0), Ok(Some(20)));
+    sched.on_timer_tick(0, 20, budget, &NoopYield).unwrap();
+    assert_eq!(
+        sched.region_step(RegionOp::Finalize(4), budget),
+        Err(SchedError::Region(RegionError::ForcedFinalizationRequired))
+    );
+    sched.regions().unwrap().verify_invariants().unwrap();
 }
 
 fn check_timer_retries() {
