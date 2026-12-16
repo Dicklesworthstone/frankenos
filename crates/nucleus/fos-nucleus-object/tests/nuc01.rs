@@ -1028,4 +1028,117 @@ fn pass1_fresh_eyes_regressions_replace_io_buffer_drain_and_stalled_region_retir
         ),
         Err(ObjectError::WrongObjectKind)
     );
+
+    // Pass-3 fresh-eyes regressions:
+    // 1. Releasing the last handle while a consumer is active defers retirement until the last
+    //    consumer drains, then retires the object and emits `FinalReferenceRetired` once.
+    let t_p3 = mgr.create_table(1, 8, u64::MAX, &mut budget).unwrap();
+    let h_p3 = mgr
+        .create_object(
+            &mut ledger,
+            t_p3,
+            peer,
+            CreateOptions::memory_object(42, 0),
+            None,
+            &mut budget,
+        )
+        .unwrap();
+    let p3_oid = mgr
+        .table(t_p3)
+        .unwrap()
+        .lookup_raw(h_p3)
+        .unwrap()
+        .object_id;
+    let _p3_c = mgr
+        .register_consumer(
+            &mut ledger,
+            ConsumerSpec {
+                table_id: t_p3,
+                handle: h_p3,
+                consumer_region: peer,
+                kind: ConsumerKind::Mapping,
+                dma_stalled: false,
+            },
+            &mut budget,
+        )
+        .unwrap();
+    let retired_snap_before_release = mgr.snapshot_table(t_p3, &mut budget).unwrap();
+    mgr.release(&mut ledger, t_p3, h_p3, &mut budget).unwrap();
+    assert_eq!(mgr.objects()[p3_oid].refcount, 0);
+    assert_eq!(mgr.objects()[p3_oid].active_consumers, 1);
+    assert!(!mgr.objects()[p3_oid].retired);
+    assert_eq!(
+        mgr.teardown_region_consumers(&mut ledger, peer, 8, &mut budget),
+        Ok(1)
+    );
+    assert_eq!(mgr.objects()[p3_oid].active_consumers, 0);
+    assert!(mgr.objects()[p3_oid].retired);
+    assert!(mgr.events().iter().any(|e| matches!(
+        e,
+        LinearizationEvent::FinalReferenceRetired { object_id, home }
+            if *object_id == p3_oid && *home == peer
+    )));
+
+    // 2. Restoring a snapshot referencing an already-retired (even unrevoked) object MUST fail
+    //    closed with `InvalidSnapshot` instead of resurrecting a live handle to retired memory.
+    assert_eq!(
+        mgr.restore_table(&retired_snap_before_release, &mut budget),
+        Err(ObjectError::InvalidSnapshot)
+    );
+
+    // 3. Restoring a snapshot whose revocation chain references a cell belonging to a different
+    //    object MUST fail closed with `InvalidSnapshot`.
+    let h_a = mgr
+        .create_object(
+            &mut ledger,
+            t_p3,
+            peer,
+            CreateOptions::memory_object(11, 0),
+            None,
+            &mut budget,
+        )
+        .unwrap();
+    let h_b = mgr
+        .create_object(
+            &mut ledger,
+            t_p3,
+            peer,
+            CreateOptions::memory_object(22, 0),
+            None,
+            &mut budget,
+        )
+        .unwrap();
+    let (h_a_der, _rev_a) = mgr
+        .derive_revocable(
+            &mut ledger,
+            t_p3,
+            h_a,
+            Rights::READ,
+            DeriveOptions { unmaps: false },
+            &mut budget,
+        )
+        .unwrap();
+    let a_cell_id = mgr
+        .table(t_p3)
+        .unwrap()
+        .lookup_raw(h_a_der)
+        .unwrap()
+        .revocation_chain
+        .as_slice()[0];
+    let mut cross_cell_snap = mgr.snapshot_table(t_p3, &mut budget).unwrap();
+    if let SlotState::Occupied(ref mut entry) = cross_cell_snap.slots.get_mut(h_b.slot).unwrap().state
+    {
+        entry.revocation_chain = entry.revocation_chain.try_push(a_cell_id).unwrap();
+    }
+    assert_eq!(
+        mgr.restore_table(&cross_cell_snap, &mut budget),
+        Err(ObjectError::InvalidSnapshot)
+    );
+
+    // 4. `AtomicRevocationObject::is_grant_live` returns false once a grant is closed by consumer.
+    let atomic_live = AtomicRevocationObject::try_new(2, &mut budget).unwrap();
+    atomic_live.publish_grant(0, 1, false).unwrap();
+    assert!(atomic_live.is_grant_live(0, 1));
+    assert_eq!(atomic_live.consumer_close_range(0, 1), 1);
+    assert!(!atomic_live.is_grant_live(0, 1));
 }

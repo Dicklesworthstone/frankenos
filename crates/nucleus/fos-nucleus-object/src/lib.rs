@@ -816,16 +816,23 @@ impl RegionAccounting for SimpleRegionLedger {
             self.project_memory(region, memory_units, None, 0)?;
         }
         let rec = self.regions.get_mut(region).ok_or(ObjectError::NoRegion)?;
-        rec.memory_local = rec
+        let new_mem = rec
             .memory_local
             .checked_add(memory_units)
             .ok_or(ObjectError::BudgetExhausted)?;
-        if rec.funded_teardown {
+        let new_prot = if rec.funded_teardown {
+            Some(
+                rec.cpu_protected
+                    .checked_add(teardown_units)
+                    .ok_or(ObjectError::BudgetExhausted)?,
+            )
+        } else {
+            None
+        };
+        rec.memory_local = new_mem;
+        if let Some(prot) = new_prot {
             rec.cpu_free -= teardown_units;
-            rec.cpu_protected = rec
-                .cpu_protected
-                .checked_add(teardown_units)
-                .ok_or(ObjectError::BudgetExhausted)?;
+            rec.cpu_protected = prot;
         }
         Ok(())
     }
@@ -893,19 +900,28 @@ impl RegionAccounting for SimpleRegionLedger {
             if memory_units > 0 {
                 self.project_memory(dst, memory_units, Some(src), memory_units)?;
             }
-            // Receiver pays BEFORE source is refunded (§7.5).
+            // Receiver pays BEFORE source is refunded (§7.5); compute both checked sums first so
+            // overflow never mutates either field partially.
             {
                 let dst_mut = self.regions.get_mut(dst).ok_or(ObjectError::NoRegion)?;
-                dst_mut.memory_local = dst_mut
+                let new_mem = dst_mut
                     .memory_local
                     .checked_add(memory_units)
                     .ok_or(ObjectError::BudgetExhausted)?;
-                if dst_mut.funded_teardown {
+                let new_prot = if dst_mut.funded_teardown {
+                    Some(
+                        dst_mut
+                            .cpu_protected
+                            .checked_add(teardown_units)
+                            .ok_or(ObjectError::BudgetExhausted)?,
+                    )
+                } else {
+                    None
+                };
+                dst_mut.memory_local = new_mem;
+                if let Some(prot) = new_prot {
                     dst_mut.cpu_free -= teardown_units;
-                    dst_mut.cpu_protected = dst_mut
-                        .cpu_protected
-                        .checked_add(teardown_units)
-                        .ok_or(ObjectError::BudgetExhausted)?;
+                    dst_mut.cpu_protected = prot;
                 }
             }
             {
@@ -1429,11 +1445,16 @@ impl ObjectManager {
                     .objects
                     .get(entry.object_id)
                     .ok_or(ObjectError::InvalidSnapshot)?;
-                if entry.object_generation.0 == 0 || entry.object_generation.0 > obj.generation.0 {
+                if obj.retired
+                    || entry.object_generation.0 == 0
+                    || entry.object_generation.0 > obj.generation.0
+                {
                     return Err(ObjectError::InvalidSnapshot);
                 }
-                for &cell_id in entry.revocation_chain.as_slice() {
-                    if cell_id >= self.cells.len() {
+                let chain = entry.revocation_chain.as_slice();
+                for (i, &cell_id) in chain.iter().enumerate() {
+                    let cell = self.cells.get(cell_id).ok_or(ObjectError::InvalidSnapshot)?;
+                    if cell.object_id != entry.object_id || chain[i + 1..].contains(&cell_id) {
                         return Err(ObjectError::InvalidSnapshot);
                     }
                 }
@@ -2232,8 +2253,13 @@ impl ObjectManager {
             c.active = false;
             c.ticket_claimant = Some(claimant);
         }
+        let mut retired_home = None;
         if let Some(obj) = self.objects.get_mut(object_id) {
             obj.active_consumers = obj.active_consumers.saturating_sub(1);
+            if obj.refcount == 0 && obj.active_consumers == 0 && !obj.retired {
+                obj.retired = true;
+                retired_home = Some(obj.home);
+            }
         }
         for &cell_id in chain.as_slice() {
             if let Some(cell) = self.cells.get_mut(cell_id) {
@@ -2258,6 +2284,12 @@ impl ObjectManager {
             },
             budget,
         );
+        if let Some(home) = retired_home {
+            self.emit_event(
+                LinearizationEvent::FinalReferenceRetired { object_id, home },
+                budget,
+            );
+        }
         Ok(true)
     }
 
@@ -2700,8 +2732,19 @@ impl ObjectManager {
                         .get_mut(tid)
                         .ok_or(ObjectError::NoTable)?
                         .remove_slot(hv)?;
+                    let mut retired_home = None;
                     if let Some(obj) = self.objects.get_mut(object_id) {
                         obj.refcount = obj.refcount.saturating_sub(1);
+                        if obj.refcount == 0 && obj.active_consumers == 0 && !obj.retired {
+                            obj.retired = true;
+                            retired_home = Some(obj.home);
+                        }
+                    }
+                    if let Some(home) = retired_home {
+                        self.emit_event(
+                            LinearizationEvent::FinalReferenceRetired { object_id, home },
+                            budget,
+                        );
                     }
                 }
             }
@@ -2732,10 +2775,25 @@ impl ObjectManager {
                 )?;
                 if outcome == RevokeOutcome::Draining {
                     any_draining = true;
-                } else if let Some(obj) = self.objects.get_mut(oid)
-                    && obj.active_consumers == 0
-                {
-                    obj.retired = true;
+                } else {
+                    let newly_retired = if let Some(obj) = self.objects.get_mut(oid)
+                        && obj.active_consumers == 0
+                        && !obj.retired
+                    {
+                        obj.retired = true;
+                        true
+                    } else {
+                        false
+                    };
+                    if newly_retired {
+                        self.emit_event(
+                            LinearizationEvent::FinalReferenceRetired {
+                                object_id: oid,
+                                home: region,
+                            },
+                            budget,
+                        );
+                    }
                 }
             }
         }
@@ -3036,6 +3094,10 @@ impl AtomicRevocationObject {
             .published_slots
             .get(slot)
             .map_or(0, |s| s.load(Ordering::Acquire));
-        cur_gen == grant_gen && active && pub_gen == grant_gen
+        let unclaimed = self
+            .ticket_states
+            .get(slot)
+            .is_some_and(|t| t.load(Ordering::Acquire) == TICKET_UNCLAIMED);
+        cur_gen == grant_gen && active && pub_gen == grant_gen && unclaimed
     }
 }
