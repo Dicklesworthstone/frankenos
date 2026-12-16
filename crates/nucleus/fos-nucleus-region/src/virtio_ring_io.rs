@@ -674,8 +674,9 @@ const SECTORS_PER_SESSION: usize = PAGE as usize / SECTOR;
 /// [`write_sectors`], a page at a time, so a write is durable when it
 /// returns. A device that never answers is gone. A device whose reset was not
 /// confirmed has poisoned the frames: it is gone for good, and the backend
-/// never touches its registers or frames again. Any other refusal is a media
-/// error.
+/// never touches its registers or frames again. A device that offers only
+/// reading denies every write before a request is queued. Any other refusal
+/// is a media error.
 pub struct VirtioBlkBackend<R, M> {
     layout: Layout,
     regs: R,
@@ -708,6 +709,12 @@ impl<R: Regs, M: RingMemory> VirtioBlkBackend<R, M> {
         })
     }
 
+    /// Whether a reset went unconfirmed: the device may still write the
+    /// frames, so their owner must never reuse them.
+    pub const fn poisoned(&self) -> bool {
+        self.poisoned
+    }
+
     fn refused(&mut self, e: ProbeError) -> BlockStatus {
         match e {
             ProbeError::FramesPoisoned => {
@@ -715,6 +722,7 @@ impl<R: Regs, M: RingMemory> VirtioBlkBackend<R, M> {
                 BlockStatus::DeviceGone
             }
             ProbeError::Timeout => BlockStatus::DeviceGone,
+            ProbeError::ReadOnly => BlockStatus::Denied,
             _ => BlockStatus::MediaError,
         }
     }

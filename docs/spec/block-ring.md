@@ -15,6 +15,7 @@ This specification covers work item `STO.01` (`fos-4prdv`, first gate `G1`, deci
 * **`VolumeCapability`:** Binds `(boot_gen, device_id, slot_idx, volume_gen, start_lba, block_count, rights_mask, exclusive_writer_gen)`. Reusing a partition slot ALWAYS bumps `volume_gen`; retired generations fail closed even when the LBA lies inside the new range.
 * **`BlockShard`:** One per-core queue pair owning pending submissions ordered strictly `Cleanup > Deadline > Normal` and tracking uncommitted shard writes for cross-shard `Flush` ordering.
 * **`BlockBackend` (`fos-g5l9f`, DRV.03 hosted in `blockd`):** where the blocks live. `BlockDeviceRuntime<N, B>` runs over `N`-byte blocks on backend `B`; the device size is the backend's. The backend only reads and writes whole blocks at absolute LBAs the runtime has already bounded, and a write is durable when it returns `Ok`. Every check above stays in the runtime: generations, rights, budgets, priority, shard flush holds and driver-loss fencing. The default is `SimDisk`, the lab's 64-byte in-memory disk (`SIM_BLOCK_BYTES`), so `try_new` and the fixtures are unchanged. `virtio_ring_io::VirtioBlkBackend` drives a virtio-blk disk with 512-byte sectors.
+* **`read_gpt` (`fos-op9q`):** reads the primary GPT from a backend for `parse_gpt_slice`. The header at LBA 1 must name itself at LBA 1 and an array of 1 to 128 entries of 128 bytes that starts at LBA 2 or later and ends at or before its first usable block, so the read is bounded before anything is allocated. It then reads exactly the array's blocks, once each. A backend refusal stops the read where it happens and returns `BlockError::Backend`.
 * **`DriverState`:** `Active` → `LostFencing` (all new submissions fenced, derived capabilities revoked, successor writers refused while hardware transfers remain in flight) → `Quarantined` (on uncertain transfer retirement) or `Active` (new `driver_gen` only after every in-flight transfer is proven retired).
 
 ## Invariants
@@ -31,7 +32,7 @@ This specification covers work item `STO.01` (`fos-4prdv`, first gate `G1`, deci
 * `Throttled`: Region I/O budget exhausted; admission refused without corrupting queue state.
 * `DeviceGone`: Driver lost or volume quarantined after uncertain hardware retirement; no successor writer may attach until old writer is fenced and all in-flight transfers are retired.
 * `MediaError`: Injected bad sector LBA returns typed error preserving request `user_data`. A backend refusal is also completed as `MediaError` at the request's first block, whatever status the backend gave, except `DeviceGone`, which stays `DeviceGone`. A refused read zeroes the destination range, so no device byte remains. A refused write records no transfer. A refused write during `confirm_shard_persistence` returns `BlockError::Backend` and changes nothing: the transfer stays unpersisted, and every flush it holds stays held.
-* `InvalidGpt`: Bad signature, CRC32 mismatch, out-of-bounds partition range, or overlapping GPT entries fail partition parsing closed.
+* `InvalidGpt`: Bad signature, CRC32 mismatch, out-of-bounds partition range, or overlapping GPT entries fail partition parsing closed. `read_gpt` also refuses a header not at LBA 1, entries other than 128 bytes, no entries or more than 128, and an array before LBA 2, past the first usable block or wrapping, each after reading the header alone.
 
 ## Nerve interface
 
@@ -51,6 +52,7 @@ This specification covers work item `STO.01` (`fos-4prdv`, first gate `G1`, deci
   * A delayed write reaches the device only when confirmed, and a refused confirmation keeps its flush held.
   * A backend that reports `Ok` or `Throttled` as a refusal still completes as `MediaError`.
   * `SimDisk` moves real bytes through its last block.
+* `fos-op9q` (`nuc19_blockd_reads_the_gpt_through_the_virtio_disk`): `read_gpt` over the virtio-blk model reads the header, then each entry block once, and returns the table. Each header bound above is refused after reading LBA 1 alone, even with both CRCs right; four entries read one entry block. A damaged entry array or header and overlapping partitions are still refused by the parser. A device error stops the read at the failing block. Natively, the boot path runs `blockd` over the disk Frame lends it (`drivers.md`).
 * `fos-r8vi`: Lose the block driver while a write transfer is in flight; verify new submissions are fenced (`DeviceGone`), successor writer registration is refused while the transfer remains unretired, uncertain retirement quarantines the volume, and successor admission succeeds only after proven hardware retirement.
 
 ## Open questions

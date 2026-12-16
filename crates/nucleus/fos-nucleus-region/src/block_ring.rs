@@ -372,6 +372,54 @@ pub fn parse_gpt_slice(
     Ok(parsed)
 }
 
+/// Read the primary GPT from `backend` (`fos-op9q`): the header at LBA 1 and
+/// the entry array where it says, then [`parse_gpt_slice`]. The header must
+/// name itself at LBA 1 and an array of 1 to 128 entries of 128 bytes that
+/// starts at LBA 2 or later and ends at or before its first usable block, so
+/// the read is bounded before anything is allocated. A backend refusal is
+/// [`BlockError::Backend`].
+pub fn read_gpt<const N: usize, B: BlockBackend<N>>(
+    backend: &mut B,
+    budget: &mut AllocBudget,
+) -> Result<FallibleVec<GptPartitionSpec>, BlockError> {
+    let mut block = [[0u8; N]];
+    backend
+        .read_blocks(1, &mut block)
+        .map_err(BlockError::Backend)?;
+    let header = block[0];
+    let entries = rd_u32(&header, 80)? as usize;
+    let entry_lba = rd_u64(&header, 72)?;
+    if rd_u64(&header, 24)? != 1
+        || rd_u32(&header, 84)? != 128
+        || !(1..=128).contains(&entries)
+        || entry_lba < 2
+    {
+        return Err(BlockError::InvalidGpt);
+    }
+    let bytes = entries * 128;
+    let blocks = bytes.div_ceil(N) as u64;
+    let end = entry_lba
+        .checked_add(blocks)
+        .ok_or(BlockError::InvalidGpt)?;
+    if end > rd_u64(&header, 40)? {
+        return Err(BlockError::InvalidGpt);
+    }
+    let mut raw =
+        FallibleVec::try_with_capacity(92 + bytes, budget).map_err(|_| BlockError::OutOfMemory)?;
+    let fixed = header.get(..92).ok_or(BlockError::InvalidGpt)?;
+    raw.try_extend_from_slice(fixed, budget)
+        .map_err(|_| BlockError::OutOfMemory)?;
+    for lba in entry_lba..end {
+        backend
+            .read_blocks(lba, &mut block)
+            .map_err(BlockError::Backend)?;
+        let take = (92 + bytes - raw.len()).min(N);
+        raw.try_extend_from_slice(&block[0][..take], budget)
+            .map_err(|_| BlockError::OutOfMemory)?;
+    }
+    parse_gpt_slice(raw.as_slice(), backend.blocks(), budget)
+}
+
 // ============================================================================
 // 2. `blockd` Volume Table, Per-Core Shards, Flush Ordering & Fencing
 // ============================================================================

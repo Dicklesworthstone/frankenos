@@ -7,7 +7,7 @@ use fos_frame_sync::AllocBudget;
 use fos_nucleus_object::Rights;
 use fos_nucleus_region::block_ring::{
     BlockBackend, BlockDeviceRuntime, BlockError, BlockOp, BlockSqe, BlockStatus, IoPriority,
-    SIM_BLOCK_BYTES, VOL_RIGHT_FLUSH, VOL_RIGHT_READ, VOL_RIGHT_WRITE,
+    SIM_BLOCK_BYTES, VOL_RIGHT_FLUSH, VOL_RIGHT_READ, VOL_RIGHT_WRITE, crc32_ieee, read_gpt,
 };
 use fos_nucleus_region::bootfs::{
     BOOTFS_PAGE_SIZE, BootfsArchive, BootfsError, BootfsInput, MODE_EXEC, MODE_READ, build_bootfs,
@@ -2607,6 +2607,7 @@ fn nuc19_blockd_volume_io_reaches_the_virtio_disk() {
     let cqe = blockd.submit_read(0, read, &mut one, &mut alloc).unwrap();
     assert_eq!(cqe.status, BlockStatus::DeviceGone);
     assert_eq!(one, [0; SECTOR]);
+    assert!(!blockd.backend().poisoned(), "a timeout is not poison");
     hw.borrow_mut().bus.silent = false;
     let cqe = blockd.submit_read(0, read, &mut one, &mut alloc).unwrap();
     assert_eq!((cqe.status, one), (BlockStatus::Ok, data));
@@ -2618,6 +2619,7 @@ fn nuc19_blockd_volume_io_reaches_the_virtio_disk() {
     hw.borrow_mut().bus.stuck_from = Some(resets + 2);
     let cqe = blockd.submit_read(0, read, &mut one, &mut alloc).unwrap();
     assert_eq!((cqe.status, one), (BlockStatus::DeviceGone, [0; SECTOR]));
+    assert!(blockd.backend().poisoned());
     let gone = traffic(&hw);
     let cqe = blockd.submit_read(0, read, &mut one, &mut alloc).unwrap();
     assert_eq!(cqe.status, BlockStatus::DeviceGone);
@@ -2689,6 +2691,74 @@ impl BlockBackend<SECTOR> for Liar {
     fn write_blocks(&mut self, _: u64, _: &[[u8; SECTOR]]) -> Result<(), BlockStatus> {
         Err(self.0)
     }
+}
+
+#[test]
+fn nuc19_read_only_virtio_disk_denies_writes_before_any_request() {
+    let mut alloc = AllocBudget::unlimited();
+    let mut machine = disk_offering(BLK_F_RO | BLK_F_FLUSH, BlkFault::None);
+    machine.dev.disk = Some(disk(32));
+    let original = machine.dev.disk.clone();
+    let (hw, mut blockd) = blockd(machine);
+    let rights = VOL_RIGHT_READ | VOL_RIGHT_WRITE | VOL_RIGHT_FLUSH;
+    let g = blockd
+        .mint_or_replace_volume(0, 8, 16, rights, Some(7), &mut alloc)
+        .unwrap()
+        .volume_gen;
+    let mut one = [0u8; SECTOR];
+    let cqe = blockd
+        .submit_read(0, vol_sqe(BlockOp::Read, g, 3, 1, 1), &mut one, &mut alloc)
+        .unwrap();
+    assert_eq!(
+        (cqe.status, &one[..]),
+        (
+            BlockStatus::Ok,
+            &original.as_ref().unwrap()[11 * 512..12 * 512]
+        )
+    );
+    let reads = traffic(&hw).1;
+
+    // Written now, the write completes as a media error; held, the device's
+    // own answer reaches whoever confirms it: denied. Neither queues a
+    // request, and the disk is as it was.
+    let (tid, cqe) = blockd
+        .submit_write_block(
+            0,
+            vol_sqe(BlockOp::Write, g, 4, 1, 2),
+            [0xA5; SECTOR],
+            false,
+            false,
+            &mut alloc,
+        )
+        .unwrap();
+    assert_eq!(
+        (tid, cqe.map(|c| c.status)),
+        (None, Some(BlockStatus::MediaError))
+    );
+    let (tid, cqe) = blockd
+        .submit_write_block(
+            0,
+            vol_sqe(BlockOp::Write, g, 4, 1, 3),
+            [0xA5; SECTOR],
+            true,
+            false,
+            &mut alloc,
+        )
+        .unwrap();
+    assert_eq!(cqe.map(|c| c.status), Some(BlockStatus::Ok));
+    assert_eq!(
+        blockd.confirm_shard_persistence(tid.unwrap(), &mut alloc),
+        Err(BlockError::Backend(BlockStatus::Denied))
+    );
+    let flush = blockd
+        .submit_flush(0, vol_sqe(BlockOp::Flush, g, 0, 0, 4), &mut alloc)
+        .unwrap();
+    assert_eq!(flush, None, "the denied write still holds the flush");
+    let m = hw.borrow();
+    assert_eq!(m.dev.ops.len(), reads, "no request queued");
+    assert_eq!(m.dev.disk, original);
+    assert!(!blockd.backend().poisoned());
+    assert_eq!(m.dev.violations, Vec::<String>::new());
 }
 
 #[test]
@@ -2819,4 +2889,160 @@ fn nuc19_block_probe_write_fails_closed() {
     let (got, m) = write_many(silent, 0, &data);
     assert_eq!(got, Err(ProbeError::Timeout));
     assert_eq!((m.bus.status, m.bus.enable), (0, 0));
+}
+
+/// The EFI System Partition type GUID as GPT stores it.
+const ESP_TYPE: [u8; 16] = [
+    0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B,
+];
+
+/// Recompute the entry array's and then the header's CRC32 of a GPT disk.
+fn seal_gpt(disk: &mut [u8]) {
+    let h = 512;
+    let lba = u64::from_le_bytes(disk[h + 72..h + 80].try_into().unwrap()) as usize;
+    let entries = u32::from_le_bytes(disk[h + 80..h + 84].try_into().unwrap()) as usize;
+    let size = u32::from_le_bytes(disk[h + 84..h + 88].try_into().unwrap()) as usize;
+    let array = lba
+        .checked_mul(512)
+        .and_then(|at| disk.get(at..at + entries * size));
+    if let Some(array) = array {
+        let crc = crc32_ieee(array);
+        disk[h + 88..h + 92].copy_from_slice(&crc.to_le_bytes());
+    }
+    disk[h + 16..h + 20].fill(0);
+    let crc = crc32_ieee(&disk[h..h + 92]);
+    disk[h + 16..h + 20].copy_from_slice(&crc.to_le_bytes());
+}
+
+/// A disk laid out as UEFI writes one: a protective MBR, the GPT header at
+/// LBA 1 and 128 entries of 128 bytes at LBA 2 to 33, so the first usable
+/// block is 34. Each part is (type, first, last).
+fn gpt_disk(sectors: usize, parts: &[([u8; 16], u64, u64)]) -> Vec<u8> {
+    let mut d = disk(sectors);
+    d[..1024].fill(0);
+    d[446 + 4] = 0xEE;
+    d[446 + 8..446 + 12].copy_from_slice(&1u32.to_le_bytes());
+    d[446 + 12..446 + 16].copy_from_slice(&(sectors as u32 - 1).to_le_bytes());
+    d[510..512].copy_from_slice(&[0x55, 0xAA]);
+    let h = 512;
+    d[h..h + 8].copy_from_slice(b"EFI PART");
+    d[h + 8..h + 12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+    d[h + 12..h + 16].copy_from_slice(&92u32.to_le_bytes());
+    let total = sectors as u64;
+    for (at, value) in [
+        (24, 1),
+        (32, total - 1),
+        (40, 34),
+        (48, total - 34),
+        (72, 2),
+    ] {
+        d[h + at..h + at + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    d[h + 56..h + 72].copy_from_slice(&[0xD1; 16]);
+    d[h + 80..h + 84].copy_from_slice(&128u32.to_le_bytes());
+    d[h + 84..h + 88].copy_from_slice(&128u32.to_le_bytes());
+    d[1024..34 * 512].fill(0);
+    for (i, &(kind, first, last)) in parts.iter().enumerate() {
+        let e = 1024 + i * 128;
+        d[e..e + 16].copy_from_slice(&kind);
+        d[e + 16..e + 32].copy_from_slice(&[i as u8 + 1; 16]);
+        d[e + 32..e + 40].copy_from_slice(&first.to_le_bytes());
+        d[e + 40..e + 48].copy_from_slice(&last.to_le_bytes());
+    }
+    seal_gpt(&mut d);
+    d
+}
+
+/// `read_gpt` over the virtio disk: the header and every entry block once,
+/// then the parsed table; any refusal after the header block reads nothing
+/// more.
+/// Each partition as (slot, type, first, last).
+type Table = Result<Vec<(u16, [u8; 16], u64, u64)>, BlockError>;
+
+fn read_table(disk: Vec<u8>, blk_fault: BlkFault) -> (Table, Vec<(u32, u64)>) {
+    let mut alloc = AllocBudget::unlimited();
+    let mut machine = disk_offering(0, blk_fault);
+    machine.dev.disk = Some(disk);
+    let layout = parse(&rng_config(0x1042, true), &rng_bars()).unwrap();
+    let hw = Rc::new(RefCell::new(machine));
+    let mut backend =
+        VirtioBlkBackend::open(layout, Hw(hw.clone()), Hw(hw.clone()), FRAMES, 4).unwrap();
+    hw.borrow_mut().dev.ops.clear();
+    let got = read_gpt(&mut backend, &mut alloc).map(|parts| {
+        parts
+            .as_slice()
+            .iter()
+            .map(|p| (p.slot_index, p.type_guid, p.first_lba, p.last_lba))
+            .collect()
+    });
+    let ops = hw.borrow().dev.ops.clone();
+    (got, ops)
+}
+
+#[test]
+fn nuc19_blockd_reads_the_gpt_through_the_virtio_disk() {
+    let parts = [(ESP_TYPE, 40, 71), ([7; 16], 72, 89)];
+    let good = gpt_disk(128, &parts);
+    let every = (1..=33).map(|s| (0, s)).collect::<Vec<_>>();
+    let (got, ops) = read_table(good.clone(), BlkFault::None);
+    assert_eq!(got, Ok(vec![(0, ESP_TYPE, 40, 71), (1, [7; 16], 72, 89)]));
+    assert_eq!(ops, every, "the header, then each entry block once");
+
+    // A header that names anything else is refused after reading it alone,
+    // even with both CRCs right.
+    let field = |at: usize, bytes: &[u8]| {
+        let mut d = good.clone();
+        d[512 + at..512 + at + bytes.len()].copy_from_slice(bytes);
+        seal_gpt(&mut d);
+        d
+    };
+    for (name, d) in [
+        ("not at LBA 1", field(24, &2u64.to_le_bytes())),
+        ("256-byte entries", field(84, &256u32.to_le_bytes())),
+        ("no entries", field(80, &0u32.to_le_bytes())),
+        ("129 entries", {
+            // Room for them before the first usable block: only the count refuses.
+            let mut d = field(80, &129u32.to_le_bytes());
+            d[512 + 40..512 + 48].copy_from_slice(&40u64.to_le_bytes());
+            seal_gpt(&mut d);
+            d
+        }),
+        ("array at LBA 1", field(72, &1u64.to_le_bytes())),
+        ("array past first usable", field(40, &33u64.to_le_bytes())),
+        ("array wraps", field(72, &(u64::MAX - 8).to_le_bytes())),
+    ] {
+        let (got, ops) = read_table(d, BlkFault::None);
+        assert_eq!(got, Err(BlockError::InvalidGpt), "{name}");
+        assert_eq!(ops, [(0, 1)], "{name}");
+    }
+
+    // Fewer entries read only the blocks that hold them.
+    let (got, ops) = read_table(field(80, &4u32.to_le_bytes()), BlkFault::None);
+    assert_eq!(got.map(|p| p.len()), Ok(2));
+    assert_eq!(ops, [(0, 1), (0, 2)]);
+
+    // The parser still checks what was read: a damaged entry array, a
+    // damaged header, overlapping partitions.
+    let mut torn = good.clone();
+    torn[1024 + 32] ^= 1;
+    let mut bad_header = good.clone();
+    bad_header[512 + 48] ^= 1;
+    let overlap = gpt_disk(128, &[(ESP_TYPE, 40, 71), ([7; 16], 71, 89)]);
+    for (d, want) in [
+        (torn, BlockError::InvalidGpt),
+        (bad_header, BlockError::InvalidGpt),
+        (overlap, BlockError::OverlappingPartition),
+    ] {
+        let (got, ops) = read_table(d, BlkFault::None);
+        assert_eq!(got, Err(want));
+        assert_eq!(ops, every);
+    }
+
+    // A device error stops the read where it happens.
+    let (got, ops) = read_table(good.clone(), BlkFault::IoErrFrom(1));
+    assert_eq!(got, Err(BlockError::Backend(BlockStatus::MediaError)));
+    assert_eq!(ops, [(0, 1)]);
+    let (got, ops) = read_table(good, BlkFault::IoErrFrom(9));
+    assert_eq!(got, Err(BlockError::Backend(BlockStatus::MediaError)));
+    assert_eq!(ops, (1..=9).map(|s| (0, s)).collect::<Vec<_>>());
 }
