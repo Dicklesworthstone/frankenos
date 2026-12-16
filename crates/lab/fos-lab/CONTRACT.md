@@ -127,3 +127,24 @@ The operation index follows any `service` and `result` fields. Crash and payload
 `fos-lab budgets --leak` omits the rollback from the member exit scenario. The same checker must reject the exit even after the account balances. Report the first abandoned ticket on stderr and exit unsuccessfully without a trace. Repeat the command with the same tree label to reproduce the diagnostic.
 
 `spark-replay objects SEED` checks one complete `fos-lab objects SEED` trace against the requested seed and tree label. The corpus summary cannot satisfy this check. The label identifies the operator's selection and supplies no authentication.
+
+## Contract metadata
+
+- **Package:** `fos-lab`
+- **Purpose:** Deterministic multi-CPU cooperative simulator, virtual clock, conservation/rights/quiescence/obligation-linearity oracles (`LAB.04`), schedule exploration, and cross-process trace replay (`fos-lab`, `spark-replay`, `LAB.01`, `LAB.02`, `LAB.05`).
+- **Layer:** lab
+- **Principal:** Caller-owned simulator library and CLI pair (`fos-lab` / `spark-replay`, invoked by developers and landing gates under host operator authority).
+- **Provided Interfaces:** Cooperative multi-CPU executor, `oracle::Fault` checkers, `Services::metered` simulated seam driver, trace capture/replay (`cpu`, `unified`, `nmi`, `mmu`, `copy`, `budgets`, `objects`), and `fos-lab`/`spark-replay` binaries (`src/lib.rs`, `src/main.rs`, `src/bin/spark-replay.rs`).
+- **Consumed Interfaces:** `fos-reference`, `fos-seam`.
+- **Grants:** Caller-directed stdin/stdout trace pipes and disposable self-child spawning strictly in the `nmi` profile (reason: deterministic cross-process replay and terminal-NMI abandonment verification without ambient OS writes).
+- **Effects:** R0 (deterministic simulation, oracle checking, trace verification), R1 (in-memory virtual world transitions; disposable self-child execution in `nmi` mode only).
+- **Payer:** Host operator CPU and memory budget.
+- **Limits:** Bounded virtual ticks, step limits (`<= 4096` for NMI modes), fixed 4-CPU cooperative executor, explicit single-runner enforcement rejecting concurrent host participants.
+- **Invariants:** `FOS-INV-01` (`src/lib.rs`, `#![forbid(unsafe_code)]`), `FOS-INV-02`, `FOS-INV-03`, `FOS-INV-04`, `FOS-INV-05`, `FOS-INV-06`, `FOS-INV-07` (`src/oracle.rs` — independent conservation, authority, rights, ownership, obligation linearity, and quiescence oracles), `FOS-INV-09` (`src/replay.rs` — bit-for-bit deterministic replay across fresh processes rejecting dropped/reordered/foreign-seed events).
+- **Refusal:** Fails closed on first invariant violation, replay divergence (identifying exact line), lock-order inversion, or abandoned metered permit without issuing a passing trace.
+- **Cancellation:** Explicit cooperative cancellation preserves already-dispatched outcomes (`Unknown` on caught unwind) and tears down parked worker threads cleanly on invalid scripts.
+- **Recovery:** Stateless per invocation; every trace replays byte-for-byte from `(tree, seed, input)` in a fresh `spark-replay` process.
+- **Evidence Class:** Static, Simulated
+- **Determinism:** Bit-for-bit deterministic virtual clock, scheduling choices, and trace digests across runs.
+- **Unsafe Boundary:** `forbid(unsafe_code)` (zero `unsafe` sites; not admitted in `registries/unsafe-crates.toml`).
+- **Exclusions:** Supplies Simulated evidence only; never certifies hardware TLB/cache behavior, real QEMU native boot replay (`fos-bh532` tracks native capture), or host OS isolation.

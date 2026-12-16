@@ -35,3 +35,24 @@ dropped response and saved plan cases.
 `pass1_event_driven_ticks_short_deadline_and_post_completion_faults`
 checks time and completion boundaries. The integrated test exercises each
 of the ten faults twice and checks missing-plan refusal.
+
+## Contract metadata
+
+- **Package:** `fos-simdev`
+- **Purpose:** Deterministic `LAB.03` G0 simulated virtual clock, interrupt controller, scenario-fed entropy tape, device fault-class table, and replayable boot fault-plan runner (`fos-e26jf`, `fos-8x4`, `fos-f7f`, `fos-beg`).
+- **Layer:** lab
+- **Principal:** Caller-owned simulator library and CLI (`fos-simdev`, invoked by `cargo test` and `scripts/test_lab03_e2e.py`; excluded from shipping OS images).
+- **Provided Interfaces:** Virtual clock, IRQ delivery controller, entropy tape, fault-plan serializer/replayer, and CLI subcommands (`boot-clean`, `entropy-exhaust`, `drop-boot-response`, `post-completion-fault`, `replay-fault-plan`, `fault-table`) (`src/lib.rs`, `src/main.rs`).
+- **Consumed Interfaces:** none (standalone `std`-only crate, zero external crates).
+- **Grants:** Caller-directed read/write access to caller-specified fault-plan fixture files only (reason: deterministic boot fault-plan replay with zero host clock or host entropy access).
+- **Effects:** R0 (pure in-memory virtual device simulation), R1 (optional fault-plan serialization to caller scratch file).
+- **Payer:** Host operator CPU and memory budget.
+- **Limits:** Bounded virtual ticks, finite scenario entropy tapes, deterministic fixed-order simultaneous timer firing.
+- **Invariants:** `FOS-INV-01` (`src/lib.rs`, `#![forbid(unsafe_code)]`), `FOS-INV-09` (`src/lib.rs` — deterministic virtual clock, IRQ ordering, and bit-for-bit replayable fault plans; exhausted entropy tape never consults host RNG).
+- **Refusal:** Fails closed with `EntropyExhausted` on empty tape and maps every pre-/post-completion device fault class to its earliest typed refusal.
+- **Cancellation:** Dropped boot responses emit explicit missing-completion records reproducible from the saved fault plan without silent retry.
+- **Recovery:** Stateless across invocations; saved canonical fault plans reproduce full event traces and SHA-256 digests deterministically.
+- **Evidence Class:** Static, Simulated
+- **Determinism:** Bit-for-bit deterministic `f(build, config, seed, fault_plan)` across independent processes.
+- **Unsafe Boundary:** `forbid(unsafe_code)` (zero `unsafe` sites; not admitted in `registries/unsafe-crates.toml`).
+- **Exclusions:** Supplies Simulated virtual-device evidence only; never claims QEMU or real hardware interrupt/clock evidence.

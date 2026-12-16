@@ -21,3 +21,24 @@ In that profile the driver may also report preauthorized guest scopes. Each acti
 During a timed drain the local member can finish before the last visiting guest. `GuestsUntil` retains the deadline while fencing local cleanup. Return or home exit before the cutoff completes the wait when the last guest leaves. Expiry with guests present survives every later departure.
 
 `QueueService` requires the funded profile. Reserve one protected CPU unit from the open member at home or from the current guest's entered region before exposing a pending turn (§7.5). The lab scheduler holds this zero-cost ticket. Its identity and payer survive cancellation and member exit. A user permit cannot retire it. The liable account cannot finalize while the ticket is pending. `FinishService` returns the unit exactly once on completion, including a typed refusal. `Retired` describes scheduler cleanup and says nothing about the effect. `AbandonService` spends the reserved unit and records a terminal `Leaked` fault. Neither operation grants permission to dispatch.
+
+## Contract metadata
+
+- **Package:** `fos-reference`
+- **Purpose:** Independent, executable sequential specification model of the Nucleus object, capability handle, rights attenuation, revocation, funded region tree, obligation linearity, and budget conservation semantics (`NUC.01`, `NUC.02`, `LAB.11`).
+- **Layer:** lab
+- **Principal:** Caller-owned reference model library (consumed by `fos-lab`, `fos-oracle-readiness`, and `fos-refine`; never imported by Nucleus or Frame production crates).
+- **Provided Interfaces:** `Model`, region/object/handle/obligation/budget transition APIs, and census inspection methods (`src/lib.rs`).
+- **Consumed Interfaces:** none (root workspace `std`-only crate, zero external crates).
+- **Grants:** none (caller-supplied — pure in-memory reference state machine with zero I/O, clock, or OS authority).
+- **Effects:** R0 (census and state inspection), R1 (pure in-memory state transitions with atomic rollback on refusal).
+- **Payer:** Host operator / caller harness memory and CPU budget.
+- **Limits:** Bounded slot generations retiring permanently before wrap, checked arithmetic preventing `u64` wrap on carve/debit/credit, finite per-region budgets.
+- **Invariants:** `FOS-INV-01` (`src/lib.rs`, `#![forbid(unsafe_code)]`), `FOS-INV-02` (`src/lib.rs` — rights never grow), `FOS-INV-03` (`src/lib.rs` — retired slot generations and revoked objects permanently refused), `FOS-INV-04` (`src/lib.rs` — quiescence at `Closed`), `FOS-INV-05` (`src/lib.rs` — single region-tree ownership), `FOS-INV-06` (`src/lib.rs` — linear obligations block close even at zero cost), `FOS-INV-07` (`src/lib.rs` — exact hierarchical budget conservation).
+- **Refusal:** Fails closed on shortfall, rights violation, stale generation, expired deadline, or premature close without mutating any state or counter.
+- **Cancellation:** Models cooperative cancel/drain/finalize cutoffs, protected cleanup budgets, and guest departure fencing deterministically.
+- **Recovery:** Ephemeral in-memory reference model reconstructed cleanly per test or differential run.
+- **Evidence Class:** Static, Simulated
+- **Determinism:** Fully deterministic pure sequential state machine.
+- **Unsafe Boundary:** `forbid(unsafe_code)` (zero `unsafe` sites; not admitted in `registries/unsafe-crates.toml`).
+- **Exclusions:** Reference specification model only; never ships in kernel or service images and never proves concurrent hardware memory ordering.

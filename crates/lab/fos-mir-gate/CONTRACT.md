@@ -146,3 +146,24 @@ cannot pass unless that build cell passed (fos-486xw).
 - **Exclusions:** Does not establish runtime soundness, weak-memory proofs
   (LAB.10), hardware timing bounds, or blanket completeness for unmodeled
   external crates. Opaque edges require explicit conservative summaries.
+
+## Contract metadata
+
+- **Package:** `fos-mir-gate`
+- **Purpose:** Isolated GOV.09 compiler-side MIR verifier inspecting post-expansion hidden `unsafe`, hosted-seam escapes, IRQ-context allocations, lock-order inversions, atomic conflict-range exports, and GenMC publication records (`GOV.09` G0–G2).
+- **Layer:** lab
+- **Principal:** Caller-owned offline compiler verifier library and CLI (`fos-mir-gate`, invoked by developers and `scripts/test_gov09*_e2e.py`; never ships in OS images).
+- **Provided Interfaces:** `fos_mir_gate` library and `fos-mir-gate` CLI verifying expanded `unsafe`, MIR call graphs, lock graphs, conflict-range traces, and GenMC proof records (`src/lib.rs`, `src/main.rs`).
+- **Consumed Interfaces:** none (isolated `std`-only workspace; invokes caller's pinned `rustc` subprocess and reads candidate registries/sources).
+- **Grants:** Read-only access to candidate source files and registries (`registries/unsafe-crates.toml`, `registries/unsafe_ledger.toml`), temporary scratch directory for `rustc` MIR dumps, and execution of the pinned `rustc` binary (reason: inspect post-macro-expansion MIR without modifying repo sources).
+- **Effects:** R0 (read-only compiler/MIR analysis and receipt digest verification), R1 (ephemeral scratch MIR dump files inside isolated temp directory).
+- **Payer:** Host operator CPU, memory, and scratch disk budget.
+- **Limits:** Bounded call-graph traversal, explicit conservative opaque-edge handling, exact compiler/dependency digest binding invalidating stale receipts.
+- **Invariants:** `FOS-INV-01` (`src/lib.rs`, `src/main.rs` — detects macro-hidden `unsafe` and checks against `registries/unsafe-crates.toml`/`unsafe_ledger.toml`; currently `#![forbid(unsafe_code)]` with 0 sites), `FOS-INV-08` (`src/lib.rs` — lock-order inversion and callback leak detection), `FOS-INV-09` (`src/lib.rs` — atomic conflict-range trace export and GenMC publication verification).
+- **Refusal:** Fails closed with exit `1` on hidden unsafe, unledgered expanded sites, hosted-seam escapes, IRQ allocations, lock inversions, stale compiler/input receipts, or GenMC mismatch, and exit `2` when pinned compiler or kit inputs are missing.
+- **Cancellation:** Stateless per analysis run; interrupted runs produce no valid receipt digest.
+- **Recovery:** Purely stateless; re-running on identical sources and pinned compiler reproduces identical SHA-256 receipts.
+- **Evidence Class:** Static, Formal
+- **Determinism:** Deterministic MIR parsing, rule evaluation, and receipt digests for a pinned `rustc` build.
+- **Unsafe Boundary:** `admitted(bin:fos-mir-gate, dev-compiler)` in `registries/unsafe-crates.toml` (0 active `unsafe` sites today; both `src/lib.rs` and `src/main.rs` currently enforce `#![forbid(unsafe_code)]`).
+- **Exclusions:** Isolated development verifier excluded from all shipping OS images; live GenMC proof lanes require the external pinned kit and report `did-not-run` when absent.

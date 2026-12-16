@@ -39,3 +39,24 @@ cover the clean and defective seed routes.
 `fos_2ii_padded_defects_minimize_preserving_classification_and_replay_digest`
 covers both minimizations and their fresh-process replays. The integrated
 test also checks one-byte truncations, rights and a missing corpus target.
+
+## Contract metadata
+
+- **Package:** `fos-fuzz`
+- **Purpose:** Deterministic mutation fuzzer, frozen G0 corpus replayer, and crash minimizer targeting `BootInfo` wire parsing (4 KiB and 16 KiB) and Nucleus capability handle operations (`LAB.09`, `fos-i9eez`).
+- **Layer:** lab
+- **Principal:** Caller-owned fuzzing/replay harness (invoked by `cargo test` and `scripts/test_lab09_e2e.py`; never ships in OS images).
+- **Provided Interfaces:** `boot_info` and `handle_ops` deterministic corpus runners, mutation/minimization engine, and `fos-fuzz` CLI (`src/lib.rs`, `src/main.rs`).
+- **Consumed Interfaces:** `fos-boot` (plus dev-only `fos-frame-sync`, `fos-lab`, `fos-nucleus-sched` for integration tests).
+- **Grants:** Caller-directed read-only corpus inputs and scratch artifact emission when invoked via harness (reason: deterministic fuzz replay and defect minimization with zero network or ambient writes).
+- **Effects:** R0 (pure in-memory parsing, handle-op simulation, and deterministic minimization).
+- **Payer:** Host operator CPU and memory budget.
+- **Limits:** Fixed mutation budgets, bounded corpus input sizes, explicit shrink step limits preserving defect classification and replay digest.
+- **Invariants:** `FOS-INV-01` (`src/lib.rs`, `#![forbid(unsafe_code)]`), `FOS-INV-02`, `FOS-INV-03` (`src/lib.rs`, `tests/lab09.rs` — handle-op fuzzing forbids rights gain and stale-generation acceptance), `FOS-INV-09` (`tests/lab09.rs` — deterministic corpus replay and balanced idle timer wakeup checks).
+- **Refusal:** Fails closed on malformed/truncated/trailing `BootInfo` inputs, overflowing extents, stale generations, or classification drift during minimization.
+- **Cancellation:** Stateless per fuzz run; interrupted executions emit no passing summary.
+- **Recovery:** Purely in-memory; frozen corpora replay deterministically by digest across fresh processes.
+- **Evidence Class:** Static, Simulated
+- **Determinism:** Bit-for-bit deterministic corpus execution, mutation schedule, and crash minimization.
+- **Unsafe Boundary:** `forbid(unsafe_code)` (zero `unsafe` sites; not admitted in `registries/unsafe-crates.toml`).
+- **Exclusions:** Supplies Simulated fuzzing evidence only; does not execute raw hardware interrupts or qualify bare-metal UEFI firmware.

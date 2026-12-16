@@ -13,3 +13,25 @@
 - **Evidence and Determinism:** Strictly typed as `Hosted` with explicit `os` (`linux` or `macos`), `posture`, `interruption_point`, and `cleanup_state`. Never reported as `Simulated` or `Native`. Zero external crates outside the locked workspace (`depotd`).
 - **Unsafe Boundary:** `#![forbid(unsafe_code)]` across the entire crate (zero `unsafe` sites).
 - **Exclusions:** Host-kernel mediation, Linux namespace/seccomp confinement and egress broker (`HST.03`), live swarm read-only migration (`HST.04`), and FrankenSQLite SQL Atlas (`STA.02`) remain out of scope for `HST.02` G1.
+
+## Contract metadata
+
+- **Package:** `hosted-plane`
+- **Purpose:** Isolated hosted service plane (`HST.02`–`HST.04`, `AGT.08`–`AGT.09`, `REL.05`–`REL.06`, `SEC.05`–`SEC.06`, `SEC.08`, `SEC.11`, `STA.07`, `STA.09`–`STA.11`) running Witness, Atlas, real `depotd`, Nerve/MCP/broker Unix-domain sockets, read-only `fos doctor`, approvals, secrets broker, config transactions, crash views, audit certificates, and system graph views beside existing host tools.
+- **Layer:** services
+- **Principal:** Service principal: `hosted-plane` (ordinary unprivileged host process confined strictly to its private `profile_root`).
+- **Provided Interfaces:** `fos.hosted@1` over `nerve.sock`, `mcp.sock`, and `broker.sock`, plus `hosted-plane` CLI subcommands (`src/lib.rs`, `src/main.rs`).
+- **Consumed Interfaces:** `depotd`.
+- **Grants:** `dir(profile_root, rw)` (reason: persist isolated Witness log, Atlas view, and depot inside `0o700` profile directory), `socket(unix_local, bind_connect)` (reason: serve local `fos` CLI, MCP, and egress broker IPC), `depot(profile_root/depot, rw)` (reason: seal/read content-addressed artifacts), `egress_broker(loopback_peer_only, connect)` (reason: mediate hosted outbound checks against loopback test peer without ambient network).
+- **Manifest Grants:** `dir(profile_root, rw)`, `socket(unix_local, bind_connect)`, `depot(profile_root/depot, rw)`, `egress_broker(loopback_peer_only, connect)`
+- **Effects:** R0 (`atlas.query`, `doctor`, `session.replay`, `graph_*`, `op.reconcile`, audit certificate checks), R1 (isolated Witness/Depot/config/lease/approval mutations inside `profile_root`), R2 (brokered outbound dispatch and config-trial rollback), R3 (explicitly accounted unbrokered secret disclosure only when authorized).
+- **Payer:** Caller hosted session operation budget and durable Witness intent quota.
+- **Limits:** Strict `profile_root` path confinement (`LivePathForbidden` outside root), bounded request/envelope sizes, single-use approval nonces, read-only `doctor` zero-write observer.
+- **Invariants:** `FOS-INV-01` (`src/lib.rs`, `#![forbid(unsafe_code)]`), `FOS-INV-15` (`src/lib.rs` — Atlas rebuildable strictly from verified Witness prefix), `FOS-INV-16` (`src/lib.rs` — durable Witness intent before effect/reply; reconcile without repeat), `FOS-INV-19` (`src/identity.rs` — principal attribution), `FOS-INV-21` (`src/lib.rs` — typed `Hosted` envelopes on CLI and MCP), `FOS-INV-22` (`src/lib.rs` — BLAKE3 `depotd` roots), `FOS-INV-32` (`src/lib.rs` — deterministic Atlas cut), `FOS-INV-57` (`src/lib.rs`, `src/approvals.rs` — independent principal/request/intent binding).
+- **Refusal:** Fails closed on live-path escape, Witness hash-chain tamper, mismatched `request_id`, lease conflict, replayed approval nonce, or unsupported `KERNEL_ENFORCED` posture claims.
+- **Cancellation:** Lost replies and post-intent interruptions reconcile idempotently by `operation_id`/`idempotency_key` without repeating side effects; shutdown joins listener threads and removes Unix sockets.
+- **Recovery:** Append-only BLAKE3-chained `witness.log` and `depotd` store rebuild identical `atlas.view` from empty state on restart without touching live host tools.
+- **Evidence Class:** Static, Simulated, Hosted
+- **Determinism:** Deterministic Witness/Atlas/certificate/graph state machines; Unix-socket IPC and host confinement probes recorded strictly as `Hosted`.
+- **Unsafe Boundary:** `forbid(unsafe_code)` (zero `unsafe` sites; not admitted in `registries/unsafe-crates.toml`).
+- **Exclusions:** Never claims native kernel enforcement (`kernel_fencing=false`, `COOPERATIVE_GATE`/`OBSERVE_ONLY`), never modifies live host daemons, and does not replace FrankenSQLite SQL Atlas (`STA.02`).

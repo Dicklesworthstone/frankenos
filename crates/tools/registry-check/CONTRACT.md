@@ -44,3 +44,24 @@ The separate [GFT.01 test target](../../../docs/spec/graft.md) reads four
 one-byte samples and checks four absent siblings under its own Linux
 `/proc/self`. Its host test runner pays for these bounded reads. No values
 are retained. The library itself still performs no I/O.
+
+## Contract metadata
+
+- **Package:** `registry-check`
+- **Purpose:** Zero-dependency GOV.02 registry, unsafe-crate allowlist, per-site unsafe ledger, layer dependency-edge, clean-room Linux ABI, dependency admission, and claims/proof-manifest static validator (`GOV.02`, `GOV.06`, `REL.02`).
+- **Layer:** tools
+- **Principal:** Caller-owned static validator library and CLI (`registry-check`, invoked by build gates and `scripts/test_gov02_e2e.py`; no daemon principal).
+- **Provided Interfaces:** `registry_check::registries` validation library and `registry-check` CLI (`--root`, `--edges-tsv`, `--unsafe-sites-tsv`, `--scan-targets-tsv`, `--gate-lanes-tsv`, `--check-deps`, `--genmc-record`) (`src/lib.rs`, `src/main.rs`).
+- **Consumed Interfaces:** none (root workspace `std`-only crate, zero external crates).
+- **Grants:** Caller-directed read-only access to `--root` registries, Linux ABI observation JSON, TSV input snapshots, and Cargo target source files (reason: verify workspace governance registries and lexical unsafe sites without mutating repo files).
+- **Effects:** R0 (read-only static validation and deterministic exit code `0`/`1`/`2` emission).
+- **Payer:** Host operator CPU and memory budget.
+- **Limits:** `MAX_JSON_BYTES` cap on JSON reads, strict symlink refusal in source scans, deterministic first-discrepancy diagnostic without echoing untrusted payloads.
+- **Invariants:** `FOS-INV-01` (`src/registries.rs`, `src/main.rs` — enforces exact `(package, target_kind, target_name)` unsafe allowlist, per-site ledger coverage, and `#![forbid(unsafe_code)]`), `FOS-INV-20` (`src/registries.rs` — deterministic registry checks), `FOS-INV-21` (`src/registries.rs` — strict status/claims honesty without embedding promotion).
+- **Refusal:** Fails closed with exit `1` on duplicate TOML keys, unledgered unsafe sites, disallowed dependency edges, missing/stale invariants, clean-room ABI violations, or unreviewed transitive crates, and exit `2` on missing/unreadable inputs.
+- **Cancellation:** Stateless per invocation; interrupted checks emit no passing status and require re-running on the same snapshot.
+- **Recovery:** Purely stateless; zero persistent files written.
+- **Evidence Class:** Static, Hosted
+- **Determinism:** Fully deterministic validation order and diagnostic output for identical snapshot inputs.
+- **Unsafe Boundary:** `forbid(unsafe_code)` (zero `unsafe` sites; not admitted in `registries/unsafe-crates.toml`).
+- **Exclusions:** Lexical source scan cannot verify macro-expanded MIR (`GOV.09` `fos-mir-gate` owns expanded checks) and never grants proof or hardware execution credit.

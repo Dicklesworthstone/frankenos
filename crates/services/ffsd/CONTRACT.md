@@ -13,3 +13,25 @@
 - **Evidence and Determinism:** Strictly typed by embedding (`Simulated` exhaustive cut-matrix vs `Hosted` disposable image file remount). Zero external crates outside the locked workspace.
 - **Unsafe Boundary:** `#![forbid(unsafe_code)]` across the entire crate (zero `unsafe` sites).
 - **Exclusions:** G2 cross-volume `StorageTx`, G2 Graft `mmap` suite, G3 `UCR-35` restart deduplication (`STO.17`), and G3 hardware power-cut relays (`LAB.12`).
+
+## Contract metadata
+
+- **Package:** `ffsd`
+- **Purpose:** Isolated per-mount filesystem server (`STO.05`, `STO.07`, `STO.08`, `STO.10`, `STO.14`, `STO.15`, `AGT.07`) providing mount activation isolation, zero-allocation dirty-RAM drain, `UCR-37` private staging, journaled ext4 recovery, branch layers, path leases, change notifications, secondary read-only formats, and exhaustive write/flush crash-cut verification.
+- **Layer:** services
+- **Principal:** Service principal: `ffsd` (one isolated instance per mounted filesystem; zero network capability).
+- **Provided Interfaces:** `fos.ffsd@1` mount/staging/branch/lease/notify/durability interface and CLI `ffsd`.
+- **Consumed Interfaces:** `depotd`.
+- **Grants:** `block_volume(root, rw)` (reason: perform block I/O and explicit flush barriers strictly within the mounted volume), `drain_pool(reserved_fixed, rw)` (reason: guarantee zero-allocation dirty-RAM writeback progress under memory exhaustion).
+- **Manifest Grants:** `block_volume(root, rw)`, `drain_pool(reserved_fixed, rw)`
+- **Effects:** R0 (reads, secondary read-only mounts, remount/journal inspection), R1 (private prepare/publish/abort, page writes, copy-up, lease/branch mutations), R2 (`fsync` durability barriers and compaction/promotion cuts).
+- **Payer:** Originating client `MountActivation` and workspace region budgets; fixed reserved drain pool for emergency writeback.
+- **Limits:** Fixed `ReservedDrainPool` (`allocations_during_drain == 0`, `recursive_reclaim_depth == 0`), bounded watcher queues with explicit `RescanRequired` overflow, strict per-branch copy-up quota ceilings.
+- **Invariants:** `FOS-INV-01` (`src/lib.rs`, `#![forbid(unsafe_code)]`), `FOS-INV-16` (`src/lib.rs` — uncovered pre-cutoff write errors surfaced on `fsync`), `FOS-INV-17` (`src/lib.rs` — §18.12 crash-contract consistency across all numbered write/flush cuts), `FOS-INV-50` (`src/lib.rs` — at-most-once publication per mount generation and contiguous journal applied prefix).
+- **Refusal:** Fails closed on `TxAborted`, `StaleMountGeneration`, quota overflow, revoked path lease, dishonest same-device replica, or write attempt on read-only secondary media with zero device mutations.
+- **Cancellation:** Aborting a privately prepared mutation before publication preserves old namespace state and releases all staged reservations; mount cancellation isolates sibling activations.
+- **Recovery:** Full-data journaled 4 KiB ext4 recovery, crash-recoverable whiteout/compaction journals, and boot-epoch path-lease token fencing recover cleanly across power cuts at any write/flush cut.
+- **Evidence Class:** Static, Simulated, Hosted
+- **Determinism:** Bit-for-bit deterministic in `Simulated` crash-cut campaigns; disposable-image ext4 remount verified in `Hosted` mode.
+- **Unsafe Boundary:** `forbid(unsafe_code)` (zero `unsafe` sites; not admitted in `registries/unsafe-crates.toml`).
+- **Exclusions:** Never opens raw host block devices; native virtio/NVMe `blockd` transport integration and upstream `frankenfs` UCR closures remain separate native obligations.

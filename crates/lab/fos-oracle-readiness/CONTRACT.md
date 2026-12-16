@@ -11,3 +11,24 @@
 - **Cancellation / Restart**: Stateless per invocation; deterministic byte-for-byte replay across fresh processes.
 - **Evidence**: Strictly `Simulated` readiness evidence; does not claim Nucleus integration or native hardware verification.
 - **Unsafe boundary**: `#![forbid(unsafe_code)]`; zero `unsafe` blocks, zero external crates.
+
+## Contract metadata
+
+- **Package:** `fos-oracle-readiness`
+- **Purpose:** Verify `LAB.04` conservation, rights-monotonicity, quiescence, and obligation-linearity oracles alongside the `LAB.11` hand-worked 12-unit two-granule trace and seeded mutant controls against `fos-reference` and `fos-lab` (`fos-t6oo6`, `fos-vfw`, `fos-1iq`, `fos-lt0`, `fos-ofj`).
+- **Layer:** lab
+- **Principal:** Caller-owned readiness harness library and CLI (`fos-oracle-readiness`, invoked by `cargo test`, `scripts/test_lab04_e2e.py`, and `scripts/test_lab11_e2e.py`).
+- **Provided Interfaces:** Oracle readiness control suite and CLI runner (`src/lib.rs`, `src/main.rs`).
+- **Consumed Interfaces:** `fos-lab`, `fos-reference`.
+- **Grants:** none (caller-supplied — pure in-memory oracle and mutant verification; zero network or ambient filesystem writes).
+- **Effects:** R0 (deterministic oracle verification and mutant detection).
+- **Payer:** Host operator CPU and memory budget.
+- **Limits:** Bounded scenario step counts, fixed 4 KiB and 16 KiB granule checks, zero external threads or unbounded memory growth.
+- **Invariants:** `FOS-INV-01` (`src/lib.rs`, `#![forbid(unsafe_code)]`), `FOS-INV-02`, `FOS-INV-03`, `FOS-INV-04`, `FOS-INV-05`, `FOS-INV-06`, `FOS-INV-07` (`src/lib.rs`, `tests/lab04_lab11.rs` — verifies each oracle detects seeded rights resurrection, double refund, premature close, leaked obligation, and foreign reference loss).
+- **Refusal:** Fails closed on any missed mutant, census discrepancy, or unmodeled granule mismatch.
+- **Cancellation:** Stateless per run; interrupted executions emit no passing summary.
+- **Recovery:** Purely in-memory; deterministic across fresh invocations.
+- **Evidence Class:** Static, Simulated
+- **Determinism:** Bit-for-bit deterministic traces and oracle verdicts.
+- **Unsafe Boundary:** `forbid(unsafe_code)` (zero `unsafe` sites; not admitted in `registries/unsafe-crates.toml`).
+- **Exclusions:** Supplies Simulated oracle-readiness evidence only; never replaces real Nucleus differential runs (`fos-refine`) or Native hardware execution.
