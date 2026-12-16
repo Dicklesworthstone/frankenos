@@ -668,6 +668,9 @@ impl WorkspaceRegistry {
             });
         }
         let ws = self.workspace_mut(ws_id)?;
+        if ws.closed {
+            return Err(WorkspaceError::WorkspaceClosed(ws_id.to_string()));
+        }
         let digest = ws.branch.namespace_digest();
         ws.closed = true;
         ws.writer_region_live_work = 0;

@@ -15,6 +15,7 @@ pub const JOURNAL_START_LBA: u64 = 1;
 pub const JOURNAL_SLOTS: usize = 32;
 pub const HOME_NS_LBA: u64 = 33;
 pub const HOME_DATA_START_LBA: u64 = 34;
+pub const MAX_FILE_BYTES: usize = TOTAL_BLOCKS * BLOCK_SIZE;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JournalOp {
@@ -80,6 +81,11 @@ impl JournalOp {
                 let new_len = parts[2]
                     .parse::<usize>()
                     .map_err(|_| FfsdError::CorruptJournal("bad truncate len".into()))?;
+                if new_len > MAX_FILE_BYTES {
+                    return Err(FfsdError::CorruptJournal(format!(
+                        "truncate len {new_len} exceeds volume bound {MAX_FILE_BYTES}"
+                    )));
+                }
                 Ok(Self::Truncate {
                     name: parts[1].to_string(),
                     new_len,
@@ -107,6 +113,9 @@ fn hex_decode(s: &str) -> Result<Vec<u8>, FfsdError> {
     let b = s.as_bytes();
     let mut i = 0;
     while i < b.len() {
+        if !b[i].is_ascii_hexdigit() || !b[i + 1].is_ascii_hexdigit() {
+            return Err(FfsdError::CorruptJournal("invalid hex byte".into()));
+        }
         let pair = std::str::from_utf8(&b[i..i + 2])
             .map_err(|_| FfsdError::CorruptJournal("non-utf8 hex".into()))?;
         let val = u8::from_str_radix(pair, 16)
@@ -189,9 +198,18 @@ fn validate_record_token(label: &str, val: &str) -> Result<(), FfsdError> {
 
 fn validate_journal_op(op: &JournalOp) -> Result<(), FfsdError> {
     match op {
-        JournalOp::CreateWrite { name, .. }
-        | JournalOp::Unlink { name }
-        | JournalOp::Truncate { name, .. } => validate_record_token("path", name),
+        JournalOp::CreateWrite { name, .. } | JournalOp::Unlink { name } => {
+            validate_record_token("path", name)
+        }
+        JournalOp::Truncate { name, new_len } => {
+            validate_record_token("path", name)?;
+            if *new_len > MAX_FILE_BYTES {
+                return Err(FfsdError::CorruptJournal(format!(
+                    "truncate len {new_len} exceeds volume bound {MAX_FILE_BYTES}"
+                )));
+            }
+            Ok(())
+        }
         JournalOp::Rename { old_name, new_name } => {
             validate_record_token("old_name", old_name)?;
             validate_record_token("new_name", new_name)
@@ -296,7 +314,16 @@ pub fn recover_ext4_image(image_bytes: &[u8]) -> Result<RecoveredState, FfsdErro
         if let Some((lsn, op_id, op, committed)) = decode_journal_block(&blk)
             && committed
         {
-            by_lsn.insert(lsn, (op_id, op));
+            if lsn == 0 {
+                return Err(FfsdError::CorruptJournal("zero LSN in committed journal slot".into()));
+            }
+            if let Some(prev) = by_lsn.insert(lsn, (op_id.clone(), op.clone()))
+                && prev != (op_id, op)
+            {
+                return Err(FfsdError::CorruptJournal(format!(
+                    "conflicting duplicate committed LSN {lsn}"
+                )));
+            }
         }
     }
 

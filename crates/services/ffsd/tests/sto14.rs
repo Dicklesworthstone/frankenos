@@ -95,6 +95,25 @@ fn fos_isds_bind_alias_ancestor_rename_hardlink_and_frozen_base_fenced() {
         f2.check_rename_authorized(None, 40, 400, "link1", "real/exfil"),
         Err(LeaseError::AncestorRenameFenced { fence_token, .. }) if fence_token == gw.token
     ));
+
+    // Fresh-eyes regressions:
+    // (1) Presenting an active lease token for an UNRELATED glob must NOT authorize writes
+    //     to a path outside that token's glob!
+    assert!(matches!(
+        f2.check_write_authorized(Some(gw.token), 30, 300, "unrelated/target/HEAD"),
+        Err(LeaseError::NonHolderWriteRefused { fence_token, .. }) if fence_token == gw.token
+    ));
+    // (2) Repeated `**` segments must evaluate in polynomial time (no exponential backtracking).
+    let pathological_glob = "**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/needle.rs";
+    let pathological_path = "a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/other.rs";
+    assert!(!ffsd::lease_fence::glob_matches_path(
+        pathological_glob,
+        pathological_path
+    ));
+    assert!(ffsd::lease_fence::is_ancestor_of_glob(
+        "a/a/a/a/a/a/a/a/a/a",
+        pathological_glob
+    ));
 }
 
 #[test]

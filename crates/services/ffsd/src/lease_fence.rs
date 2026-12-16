@@ -192,38 +192,66 @@ fn seg_matches_glob(pat: &str, text: &str) -> bool {
 }
 
 /// Match a canonical path against a canonical glob supporting `*`, `?` (single segment)
-/// and `**` (recursive subtree).
+/// and `**` (recursive subtree) in bounded `O(|g| * |p|)` time.
 pub fn glob_matches_path(glob: &str, path: &str) -> bool {
     let g: Vec<&str> = glob.split('/').collect();
     let p: Vec<&str> = path.split('/').collect();
-    fn rec(g: &[&str], p: &[&str]) -> bool {
-        match (g.first(), p.first()) {
-            (None, None) => true,
-            (Some(&"**"), _) => {
-                rec(&g[1..], p) || (!p.is_empty() && rec(g, &p[1..]))
+    let mut prev = vec![false; p.len() + 1];
+    prev[0] = true;
+    for &gp in &g {
+        let mut cur = vec![false; p.len() + 1];
+        if gp == "**" {
+            let mut seen = false;
+            for j in 0..=p.len() {
+                seen |= prev[j];
+                cur[j] = seen;
             }
-            (Some(gp), Some(pp)) => seg_matches_glob(gp, pp) && rec(&g[1..], &p[1..]),
-            _ => false,
+        } else {
+            for j in 1..=p.len() {
+                if prev[j - 1] && seg_matches_glob(gp, p[j - 1]) {
+                    cur[j] = true;
+                }
+            }
         }
+        prev = cur;
     }
-    rec(&g, &p)
+    prev[p.len()]
 }
 
-/// True if `glob` can match at least one strict descendant path beneath `dir_path/...`.
+/// True if `glob` can match at least one strict descendant path beneath `dir_path/...`
+/// in bounded `O(|g| * |d|)` time.
 fn glob_matches_descendant_of(glob: &str, dir_path: &str) -> bool {
     let g: Vec<&str> = glob.split('/').collect();
     let d: Vec<&str> = dir_path.split('/').collect();
-    fn rec(g: &[&str], d: &[&str]) -> bool {
-        if d.is_empty() {
-            return !g.is_empty();
-        }
-        match g.first() {
-            Some(&"**") => rec(&g[1..], d) || rec(g, &d[1..]),
-            Some(gp) => seg_matches_glob(gp, d[0]) && rec(&g[1..], &d[1..]),
-            None => false,
+    // `reach[i]` is true if `g[0..i]` can match `d[0..j]`.
+    let mut reach = vec![false; g.len() + 1];
+    reach[0] = true;
+    for i in 0..g.len() {
+        if reach[i] && g[i] == "**" {
+            reach[i + 1] = true;
         }
     }
-    rec(&g, &d)
+    for &ds in &d {
+        let mut next = vec![false; g.len() + 1];
+        for i in 0..g.len() {
+            if g[i] == "**" {
+                if reach[i] {
+                    next[i] = true;
+                }
+            } else if reach[i] && seg_matches_glob(g[i], ds) {
+                next[i + 1] = true;
+            }
+        }
+        for i in 0..g.len() {
+            if next[i] && g[i] == "**" {
+                next[i + 1] = true;
+            }
+        }
+        reach = next;
+    }
+    // Descendant exists iff `d` matches a strict prefix `g[0..i]` with remaining pattern
+    // `g[i..]` non-empty (either another segment or `**`).
+    reach[..g.len()].iter().any(|&ok| ok)
 }
 
 pub fn is_same_or_descendant(prefix: &str, path: &str) -> bool {
@@ -461,9 +489,14 @@ impl PathLeaseFencer {
             .get(&(session_id.to_string(), idempotency_key.to_string()))
         {
             let lease_opt = self.leases.get(&prev.token);
-            let cur_state = lease_opt.map_or(LeaseState::Expired, |l| l.state);
+            let raw_state = lease_opt.map_or(LeaseState::Expired, |l| l.state);
             let not_expired = lease_opt
                 .is_some_and(|l| l.expiry_tick.is_none_or(|exp| self.now_tick < exp));
+            let cur_state = if raw_state == LeaseState::Active && !not_expired {
+                LeaseState::Expired
+            } else {
+                raw_state
+            };
             let live = cur_state == LeaseState::Active
                 && not_expired
                 && prev.token.boot_epoch == self.boot_epoch
@@ -617,9 +650,18 @@ impl PathLeaseFencer {
         let canonical = self.canonicalize(raw_path)?;
         let equivs = self.equivalent_paths_for_inode(&canonical);
 
-        // If a token was presented, validate its epoch/generation first so stale tokens fail closed!
+        // If a token was presented, validate its epoch/generation AND confirm it actually
+        // covers the target path (or one of its hard-link aliases) so an unrelated lease
+        // cannot satisfy a fenced write or workspace promotion check!
         if let Some(tok) = presented_token {
-            let _ = self.validate_holder_token(tok, caller_region_id, caller_thread_id, &canonical)?;
+            let lease = self.validate_holder_token(tok, caller_region_id, caller_thread_id, &canonical)?;
+            if !equivs.iter().any(|p| glob_matches_path(&lease.canonical_glob, p)) {
+                return Err(LeaseError::NonHolderWriteRefused {
+                    canonical_path: canonical,
+                    fence_token: tok,
+                    reason: "presented lease token does not cover target path",
+                });
+            }
         }
 
         for lease in self.leases.values() {

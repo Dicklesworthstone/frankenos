@@ -59,7 +59,12 @@ struct WatchState {
 impl WatchState {
     fn matches_path(&self, path: &str) -> bool {
         if self.prefix.is_empty() || self.prefix == "/" {
-            return true;
+            return if self.recursive {
+                true
+            } else {
+                let rel = path.trim_start_matches('/');
+                !rel.contains('/')
+            };
         }
         let p = self.prefix.trim_end_matches('/');
         if path == p {

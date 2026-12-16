@@ -99,6 +99,23 @@ fn fos_pth3_revoked_shared_target_lease_blocks_promotion_and_undo_discard() {
         1,
         "stale writer must not discard undo checkpoint"
     );
+
+    // Fresh-eyes regression: acquiring a live lease on an UNRELATED glob (`sandbox/evil/**`)
+    // MUST NOT authorize promoting a proposal or discarding a checkpoint on `repo/main`!
+    let evil_lease = reg
+        .fencer_mut()
+        .acquire_lease("s-evil", "k-evil", 99, 999, "sandbox/evil/**", 100)
+        .unwrap();
+    assert!(matches!(
+        reg.promote_proposal("p-1", evil_lease.token, 99, 999, None),
+        Err(WorkspaceError::LeaseFenceRefused(_))
+    ));
+    assert!(matches!(
+        reg.discard_undo_checkpoint("ws-1", &cp_id, evil_lease.token, 99, 999),
+        Err(WorkspaceError::LeaseFenceRefused(_))
+    ));
+    assert_eq!(reg.target_head_digest(), head_before);
+    assert_eq!(reg.workspace("ws-1").unwrap().checkpoints.len(), 1);
 }
 
 #[test]
@@ -237,6 +254,12 @@ fn fos_fytb_stalled_seal_custody_survival_and_e2e_harness() {
         .branch
         .create_file("late.rs", 0o644, b"NO")
         .is_err());
+    // Fresh-eyes regression: re-closing an already-closed workspace must refuse instead of
+    // overwriting the active stalled seal.
+    assert!(matches!(
+        reg.close_workspace_with_stalled_seal("ws-seal", "seal-overwrite", 64),
+        Err(WorkspaceError::WorkspaceClosed(_))
+    ));
 
     let done = reg.complete_funded_seal("ws-seal", "seal-1").unwrap();
     assert_eq!(done.phase, SealPhase::DurableSnapshot);

@@ -217,6 +217,48 @@ fn fos_x7yw_fos_ea7s_fos_g6br_ucr37_private_abort_and_journal_prefix_recovery() 
         srv.publish_private("op-oversize", true),
         Err(FfsdError::CorruptJournal(_))
     ));
+
+    // Fresh-eyes regressions: unbounded truncate len must fail closed before resize OOM,
+    // and conflicting duplicate committed LSNs in the journal ring must fail closed.
+    assert!(matches!(
+        srv.prepare_private(
+            "c1",
+            3,
+            "op-huge-trunc",
+            JournalOp::Truncate {
+                name: "left".into(),
+                new_len: usize::MAX,
+            },
+        ),
+        Err(FfsdError::CorruptJournal(_))
+    ));
+    let mut dup_img = srv.device().snapshot_durable_bytes().expect("snap");
+    // Copy committed slot 1 (LSN 1) with a forged second op at slot 10 carrying the same LSN 1
+    // by creating a second valid committed LSN-1 block from another server.
+    let mut srv_alt = FfsdServer::format_and_mount(SimByteDevice::new("sim-alt"), 3, 4).expect("mount");
+    srv_alt.open_activation("c1");
+    srv_alt
+        .prepare_private(
+            "c1",
+            3,
+            "op-conflict",
+            JournalOp::CreateWrite {
+                name: "conflict".into(),
+                content: b"EVIL".to_vec(),
+                synced: true,
+            },
+        )
+        .expect("prep alt");
+    srv_alt.publish_private("op-conflict", true).expect("pub alt");
+    let alt_img = srv_alt.device().snapshot_durable_bytes().expect("alt snap");
+    let blk_sz = ffsd::device::BLOCK_SIZE;
+    let src_off = (ffsd::ext4::JOURNAL_START_LBA as usize) * blk_sz;
+    let dst_off = (ffsd::ext4::JOURNAL_START_LBA as usize + 10) * blk_sz;
+    dup_img[dst_off..dst_off + blk_sz].copy_from_slice(&alt_img[src_off..src_off + blk_sz]);
+    assert!(matches!(
+        recover_ext4_image(&dup_img),
+        Err(FfsdError::CorruptJournal(_))
+    ));
 }
 
 #[test]

@@ -39,6 +39,29 @@ fn fos_926s_fos_du26_publication_rename_overflow_rescan_and_pl_build() {
     let mut mirror = std::collections::BTreeMap::new();
     ffsd::change_notify::apply_event_to_mirror(&mut mirror, &phantom_ev);
     assert!(!mirror.contains_key("/ghost"));
+
+    // Fresh-eyes regression: non-recursive watch on "/" must match only top-level children,
+    // NOT arbitrarily nested paths like "/nested/deep/file".
+    let mut root_hub = ffsd::change_notify::NamespaceChangeHub::new(8, 16);
+    let w_root_shallow = root_hub.add_watch("/", false, 16);
+    let tx_top = root_hub.prepare(ffsd::change_notify::PendingOp::Create {
+        path: "/top.txt".into(),
+        mode: 0o644,
+        data: b"top".to_vec(),
+    });
+    root_hub.commit(tx_top).expect("commit top");
+    let tx_deep = root_hub.prepare(ffsd::change_notify::PendingOp::Create {
+        path: "/sub/deep.txt".into(),
+        mode: 0o644,
+        data: b"deep".to_vec(),
+    });
+    root_hub.commit(tx_deep).expect("commit deep");
+    match root_hub.poll_watch(w_root_shallow).expect("poll root shallow") {
+        ffsd::change_notify::DeliveryResult::Events(evs) => {
+            assert_eq!(evs.len(), 1, "non-recursive '/' watch matched nested child: {evs:?}");
+        }
+        other => panic!("unexpected delivery result: {other:?}"),
+    }
 }
 
 #[test]
