@@ -35,11 +35,12 @@ from landing_gate import reconcile_static_events, scenario_tree
 ROOT = Path(__file__).resolve().parents[1]
 TOOL = ROOT / "scripts/render_status.py"
 HEAD_COMMIT = "7a3e27252ee1f84fab9a87cf101aef8a632351e8"
+SNAPSHOT_TREE = "5fea176f661271469553052a915c3d4834409934"
 OLD_COMMIT = "76cd228000000000000000000000000000000000"
 
 # Frozen case inventory: case_id -> (expected_exit, required_substrings)
 CASES = {
-    "live-repo-status-check": (0, ("status=passed", "claims=7", "targets=3", "unrun=12")),
+    "live-repo-status-check": (0, ("status=passed", "claims=7", "targets=3", "unrun=12", "evidence=historical-fixture")),
     "missing-gate-report": (2, ("status=unavailable", "reason=MissingFile")),
     "valid-fixture-with-gate-report": (0, ("status=passed", "unrun=12")),
     "hosted-presented-as-native": (1, ("status=failed", "group=Claims", "key=CLM-02", "reason=EmbeddingMismatch")),
@@ -61,6 +62,17 @@ CASES = {
     "release-notes-registry-diff": (0, ("Added (1): CLM-99", "Removed (0): none")),
     "preflight-refuses-dnr-and-missing-input": (1, ("status=failed", "group=Preflight", "key=DNR-001", "reason=DoNotRetryMatched")),
     "missing-claims-file": (2, ("status=unavailable", "reason=MissingFile")),
+    "unverified-summary": (1, ("group=GateReport", "reason=UnverifiedReport")),
+    "staged-preview": (1, ("group=GateReport", "reason=CommittedReportRequired")),
+    "foreign-tree": (1, ("group=GateReport", "reason=StaleTree")),
+    "arm-missing": (1, ("key=FRM.03 QEMU aarch64", "reason=MissingGateResult")),
+    "fixture-missing-lab": (1, ("group=GateReport", "reason=InvalidHistoricalResults")),
+    "arm-unrun": (1, ("key=CLM-07", "reason=MissingGateResult")),
+    "arm-failed": (1, ("key=CLM-07", "reason=MissingGateResult")),
+    "fixture-promoted": (1, ("group=GateReport", "reason=InvalidHistoricalResults")),
+    "readme-guest-scope": (1, ("group=Readme", "reason=ReadmeStatusMismatch")),
+    "readme-plan-count": (1, ("group=Readme", "reason=ReadmeStatusMismatch")),
+    "readme-suite-convergence": (1, ("group=Readme", "reason=ReadmeStatusMismatch")),
 }
 
 
@@ -78,6 +90,7 @@ def sha_tree(directory: Path) -> str:
 def base_gate_report(commit: str = HEAD_COMMIT) -> dict:
     return {
         "commit": commit,
+        "tree": SNAPSHOT_TREE,
         "lanes": {
             "controls": {"verdict": "passed", "embedding": "Simulated", "commit": commit},
             "services": {"verdict": "passed", "embedding": "Hosted+Simulated", "commit": commit},
@@ -106,9 +119,92 @@ def copy_fixture(dest: Path, *, omit_claims: bool = False) -> None:
     shutil.copy2(ROOT / "docs/NEGATIVE_EVIDENCE.md", dest / "docs/NEGATIVE_EVIDENCE.md")
     shutil.copy2(ROOT / "IMPLEMENTATION_STATUS.md", dest / "IMPLEMENTATION_STATUS.md")
     shutil.copy2(ROOT / "README.md", dest / "README.md")
+    for name in ("COMPREHENSIVE_PLAN_FOR_FRANKENOS.md", "constellation.lock"):
+        shutil.copy2(ROOT / name, dest / name)
 
 
 class Rel02UnitControls(unittest.TestCase):
+    @staticmethod
+    def paired_output():
+        # Test the judge-to-renderer boundary only. No guest or receipt credit.
+        manifest = dict(mode="committed", base=HEAD_COMMIT, tree=SNAPSHOT_TREE, run="control",
+                        fixtures={}, commands={}, mir_fixtures={}, isolated={}, subjects={
+                            "FRM.02 QEMU x86_64": dict(embedding="Native", checker="frame",
+                                                      kind="qemu-x86_64", cases=["x1", "x2"]),
+                            "FRM.03 QEMU aarch64": dict(embedding="Native", checker="frame",
+                                                       kind="qemu-aarch64", cases=["a1"]),
+                        })
+        output = (f"tree={SNAPSHOT_TREE} mode=committed run=control\n"
+                  "FRM.02 QEMU x86_64 native guests=2 passed=2\n"
+                  "FRM.03 QEMU aarch64 native guests=1 passed=1\n"
+                  "passed  FRM.02 QEMU x86_64\n"
+                  "passed  FRM.03 QEMU aarch64\n"
+                  "did not run  fos-mir-gate-test\n"
+                  "passed=2  failed=0  did not run=1\n")
+        return manifest, output
+
+    def test_both_targets_bind_the_resolved_claim_without_changing_the_registry(self):
+        manifest, output = self.paired_output()
+        report = rs.verified_lanes(manifest, output, 2)
+        self.assertEqual(report["gate_exit"], 2)
+        data = rs.load_toml(ROOT / "registries/claims.toml", "Claims")
+        boot = next(row for row in data["claims"] if row["id"] == "CLM-07")
+        boot.update(state="native", evidence_status="passed", ledger_commit="@report")
+        claims = dict(claims=[boot])
+        with self.assertRaisesRegex(rs.StatusError, "StaleCommit"):
+            rs.validate_claims(claims, report, HEAD_COMMIT, SNAPSHOT_TREE)
+        rows, _, missing = rs.validate_claims(claims, report, HEAD_COMMIT, SNAPSHOT_TREE,
+                                             verified_subject=True)
+        self.assertEqual(rows[0]["ledger_commit"], HEAD_COMMIT)
+        self.assertEqual(boot["ledger_commit"], "@report")
+        self.assertEqual(missing, ["fos-mir-gate-test"])
+        for field, value in (("rung", "V1"), ("gate_lane", "FRM.03 QEMU aarch64")):
+            with self.subTest(field=field), self.assertRaisesRegex(rs.StatusError, "InvalidBootTarget"):
+                rs.validate_claims({"claims": [dict(rows[0], **{field: value})]}, report,
+                                   HEAD_COMMIT, SNAPSHOT_TREE)
+
+    def test_verifier_requires_the_exact_inventory_and_terminal(self):
+        manifest, output = self.paired_output()
+        for bad, rc in (
+            (output, 0), (output, 1), (output, 124), ("", 1),
+            (output.replace("passed=2  failed=0", "passed=3  failed=0"), 2),
+            (output.replace("mode=committed", "mode=staged"), 2),
+            (output.replace(SNAPSHOT_TREE, "b" * 40), 2),
+            (output.replace("passed  FRM.03 QEMU aarch64\n", ""), 2),
+            (output.replace("passed  FRM.03 QEMU aarch64", "passed  FRM.02 QEMU x86_64"), 2),
+            (output.replace("guests=1 passed=1", "guests=0 passed=0"), 2),
+            (output.replace("guests=2 passed=2", "guests=1 passed=1"), 2),
+            (output.replace("did not run  fos-mir-gate-test", "passed  fos-mir-gate-test"), 2),
+        ):
+            with self.subTest(code=rc, terminal=bad), self.assertRaises(rs.StatusError):
+                rs.verified_lanes(manifest, bad, rc)
+        for field, value in (("cases", []), ("kind", "qemu-x86_64"), ("embedding", "Hosted")):
+            bad, _ = self.paired_output()
+            bad["subjects"]["FRM.03 QEMU aarch64"][field] = value
+            with self.subTest(field=field), self.assertRaisesRegex(rs.StatusError, "InvalidBootTarget"):
+                rs.verified_lanes(bad, output, 2)
+
+    def test_failed_arm_and_unrun_lanes_remain_distinct(self):
+        manifest, output = self.paired_output()
+        output = output.replace("FRM.03 QEMU aarch64 native guests=1 passed=1\n", "")
+        output = output.replace("passed  FRM.03", "failed  FRM.03")
+        output = output.replace("passed=2  failed=0", "passed=1  failed=1")
+        checked = rs.verified_lanes(manifest, output, 1)
+        self.assertEqual(checked["gate_exit"], 1)
+        lanes = checked["lanes"]
+        data = rs.load_toml(ROOT / "registries/claims.toml", "Claims")
+        boot = next(row for row in data["claims"] if row["id"] == "CLM-07")
+        report = dict(commit=HEAD_COMMIT, tree=SNAPSHOT_TREE, lanes=lanes)
+        rows, targets, unrun = rs.validate_claims({"claims": [boot]}, report, HEAD_COMMIT, SNAPSHOT_TREE)
+        self.assertEqual(unrun, ["fos-mir-gate-test"])
+        doc = rs.render_implementation_status(rows, targets, unrun, commit=HEAD_COMMIT,
+                                              tree=SNAPSHOT_TREE, lanes=lanes, invariant_count=1,
+                                              model_count=1, summary="Control")
+        self.assertIn("`FRM.03 QEMU aarch64` — `failed`", doc)
+        self.assertIn("`FRM.02 QEMU x86_64` — `passed`", doc)
+        self.assertIn("`fos-mir-gate-test` — `did not run`", doc)
+        self.assertNotIn("`FRM.03 QEMU aarch64` — `did not run`", doc)
+
     def test_missing_lane_commit_or_stale_report_cannot_support_a_claim(self):
         import tomllib
         data = tomllib.loads((ROOT / "registries/claims.toml").read_text(encoding="utf-8"))
@@ -119,7 +215,7 @@ class Rel02UnitControls(unittest.TestCase):
             else:
                 report["lanes"]["controls"]["commit"] = ""
             with self.assertRaises(rs.StatusError) as ctx:
-                rs.validate_claims(data, report, HEAD_COMMIT)
+                rs.validate_claims(data, report, HEAD_COMMIT, SNAPSHOT_TREE)
             self.assertEqual(ctx.exception.reason, "StaleCommit")
 
     def test_rejects_hosted_as_native_and_stale_commit(self):
@@ -132,18 +228,18 @@ class Rel02UnitControls(unittest.TestCase):
         bad_embed["claims"][1]["state"] = "native"
         bad_embed["claims"][1]["embedding"] = "Native"
         with self.assertRaises(rs.StatusError) as ctx:
-            rs.validate_claims(bad_embed, report, HEAD_COMMIT)
+            rs.validate_claims(bad_embed, report, HEAD_COMMIT, SNAPSHOT_TREE)
         self.assertEqual(ctx.exception.reason, "EmbeddingMismatch")
 
         # Substitute an old commit in CLM-01.
         stale = tomllib.loads((ROOT / "registries/claims.toml").read_text(encoding="utf-8"))
         stale["claims"][0]["ledger_commit"] = OLD_COMMIT
         with self.assertRaises(rs.StatusError) as ctx:
-            rs.validate_claims(stale, report, HEAD_COMMIT)
+            rs.validate_claims(stale, report, HEAD_COMMIT, SNAPSHOT_TREE)
         self.assertEqual(ctx.exception.reason, "StaleCommit")
 
         # Propagate unrun lanes from gate report.
-        _, _, unrun = rs.validate_claims(data, report, HEAD_COMMIT)
+        _, _, unrun = rs.validate_claims(data, report, HEAD_COMMIT, SNAPSHOT_TREE)
         self.assertIn("LAB.02 fresh seeds", unrun)
         self.assertIn("FRM.02 QEMU x86_64", unrun)
 
@@ -161,6 +257,7 @@ def run_e2e() -> int:
         return 2
 
     tree = scenario_tree("scripts/test_rel02_e2e.py", "scripts/render_status.py", "registries",
+                         "COMPREHENSIVE_PLAN_FOR_FRANKENOS.md", "constellation.lock",
                          "docs/NEGATIVE_EVIDENCE.md", "IMPLEMENTATION_STATUS.md", "README.md")
     run_id = str(uuid.uuid4())
     canary = uuid.uuid4().hex
@@ -192,7 +289,8 @@ def run_e2e() -> int:
                 report_path.write_text(json.dumps(base_gate_report()), encoding="utf-8")
                 # Render status doc with gate report so unrun lane LAB.02 fresh seeds is propagated.
                 subprocess.run(
-                    [sys.executable, "-IB", str(TOOL), "--render", "--root", str(case_dir), "--gate-report", str(report_path), "--commit", HEAD_COMMIT],
+                    [sys.executable, "-IB", str(TOOL), "--render", "--root", str(case_dir),
+                     "--historical-fixture", "--gate-report", str(report_path), "--commit", HEAD_COMMIT],
                     check=True,
                     capture_output=True,
                     timeout=60,
@@ -237,6 +335,33 @@ def run_e2e() -> int:
                 report_path = case_dir / "gate.json"
                 report_path.write_text(json.dumps(report), encoding="utf-8")
                 cmd = [sys.executable, "-IB", str(TOOL), "--check", "--root", str(case_dir), "--gate-report", str(report_path), "--commit", HEAD_COMMIT]
+            elif case in {"unverified-summary", "staged-preview", "foreign-tree", "arm-missing", "fixture-missing-lab",
+                          "arm-unrun", "arm-failed", "fixture-promoted"}:
+                copy_fixture(case_dir)
+                report = base_gate_report()
+                if case == "staged-preview":
+                    report = {"manifest": {"mode": "staged"}, "receipts": []}
+                elif case == "foreign-tree":
+                    report["tree"] = "a" * 40
+                elif case == "arm-missing":
+                    del report["lanes"]["FRM.03 QEMU aarch64"]
+                elif case == "fixture-missing-lab":
+                    del report["lanes"]["LAB.02 fresh seeds"]
+                elif case != "unverified-summary":
+                    claims = case_dir / "registries/claims.toml"
+                    prefix, boot = claims.read_text(encoding="utf-8").split('id = "CLM-07"')
+                    boot = boot.replace('state = "designed"', 'state = "native"')
+                    boot = boot.replace('ledger_commit = ""', f'ledger_commit = "{HEAD_COMMIT}"')
+                    boot = boot.replace('evidence_status = "did not run"', 'evidence_status = "passed"')
+                    claims.write_text(prefix + 'id = "CLM-07"' + boot, encoding="utf-8")
+                    report["lanes"]["FRM.02 QEMU x86_64"]["verdict"] = "passed"
+                    report["lanes"]["FRM.03 QEMU aarch64"]["verdict"] = {
+                        "arm-failed": "failed", "arm-unrun": "did not run", "fixture-promoted": "passed"
+                    }[case]
+                report_path = case_dir / "gate.json"
+                report_path.write_text(json.dumps(report), encoding="utf-8")
+                cmd = [sys.executable, "-IB", str(TOOL), "--check", "--root", str(case_dir),
+                       "--gate-report", str(report_path), "--commit", HEAD_COMMIT]
             elif case.startswith("readme-") and case != "readme-status-mismatch":
                 copy_fixture(case_dir)
                 readme = case_dir / "README.md"
@@ -251,6 +376,9 @@ def run_e2e() -> int:
                     "readme-unledgered-ratio": ("## Status\n", "## Status\n\nMeasured speedup of 2x.\n"),
                     "readme-wrong-gate": ("G3 comparison cells", "G4 comparison cells"),
                     "readme-extra-measurement": ("TGT-01 and TGT-02.", "TGT-01 and TGT-02. Measured 2 ms."),
+                    "readme-guest-scope": ("a fixed linked program", "any external program"),
+                    "readme-plan-count": ("892 direct task dependencies", "847 direct task dependencies"),
+                    "readme-suite-convergence": ("g0-inventory-unconverged", "fully-admitted"),
                 }[case]
                 text = text.replace(before, after, 1)
                 readme.write_text(text, encoding="utf-8")
@@ -294,6 +422,8 @@ def run_e2e() -> int:
                 report_path = case_dir / "gate.json"
                 report_path.write_text(json.dumps(base_gate_report()), encoding="utf-8")
                 cmd.extend(["--gate-report", str(report_path)])
+            if "--gate-report" in cmd and case not in {"unverified-summary", "staged-preview"}:
+                cmd.append("--historical-fixture")
             fixture_digest = sha_tree(case_dir)
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
             combined = proc.stdout + proc.stderr

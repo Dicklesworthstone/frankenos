@@ -11,12 +11,15 @@ Implements plan §31.7 and §29.10 honesty rules (C5):
 Exit codes:
   0  validated / rendered cleanly
   1  validation failure or preflight refusal
-  2  unavailable / missing required input file
+  2  unavailable / missing required input file or incomplete committed run
 """
 import argparse
+from collections import Counter
+import hashlib
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tomllib
 
@@ -26,11 +29,16 @@ VALID_EMBEDDINGS = ("Static", "Simulated", "Hosted", "Hosted+Simulated", "Native
 VALID_RUNGS = ("V0", "V1", "V2", "V3", "V4", "V5", "V6", "V7")
 VALID_STATUSES = ("passed", "failed", "did not run")
 VALID_GATES = ("G0", "G1", "G2", "G3", "G4", "G5")
-STATUS_SUMMARY = (
-    "**G0 work has started.** The workspace contains the typed service seam, a standalone reference model, "
-    "the deterministic lab and a Unix host backend. No kernel, native service, or bootable OS image exists yet. "
-    "All performance thresholds are targets."
-)
+ROOT = Path(__file__).resolve().parents[1]
+HISTORICAL_COMMIT = "7a3e27252ee1f84fab9a87cf101aef8a632351e8"
+HISTORICAL_TREE = "5fea176f661271469553052a915c3d4834409934"
+BOOT_LANES = {"FRM.02 QEMU x86_64": "x86_64", "FRM.03 QEMU aarch64": "aarch64"}
+HISTORICAL_PASSED = {"controls", "services", "registry-check"}
+HISTORICAL_UNRUN = {
+    *BOOT_LANES, "hosted-macos", "LAB.02 fresh seeds", "LAB.04 kernel oracles",
+    "LAB.09 fuzz replay", "GOV.09 MIR verification", "GOV.04 G0 specifications",
+    "AGT.01 Nerve surfaces", "Appendix C G0 checkers",
+}
 
 DNR_RE = re.compile(r"^<!--\s*DO-NOT-RETRY:\s*([A-Z0-9-]+)\s*\|\s*([^|]+?)\s*\|\s*([^>]+?)\s*-->$", re.M)
 # Scan the entire README. Only registered thresholds outside Status can be targets.
@@ -60,9 +68,9 @@ def load_toml(path: Path, group: str) -> dict:
     return data
 
 
-def load_gate_report(path: Path | None) -> dict[str, dict] | None:
+def load_gate_report(path: Path | None) -> dict:
     if path is None:
-        return None
+        raise FileNotFoundError("GateReport:required")
     if not path.is_file():
         raise FileNotFoundError(f"GateReport:{path.name}")
     import json
@@ -75,15 +83,96 @@ def load_gate_report(path: Path | None) -> dict[str, dict] | None:
         raw = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise StatusError("GateReport", path.name, "ParseError") from exc
-    if not isinstance(raw, dict) or not isinstance(raw.get("lanes"), dict):
+    if not isinstance(raw, dict):
         raise StatusError("GateReport", path.name, "InvalidGateReport")
     return raw
+
+
+def verified_lanes(manifest: dict, output: str, code: int) -> dict:
+    """Consume only the offline judge's own verdicts, never receipt log lines."""
+    tree, commit = manifest["tree"], manifest["base"]
+    header = f"tree={tree} mode=committed run={manifest.get('run')}"
+    lines = output.splitlines()
+    if len(lines) < 3 or lines[0] != header or manifest["mode"] != "committed" or not manifest.get("run"):
+        raise StatusError("GateReport", "verifier", "VerificationFailed")
+
+    # check.sh reconstructs these inventories from the committed export before
+    # emitting any verdict. Aggregate build commands cannot support a claim.
+    subjects = {**manifest["fixtures"], **manifest["mir_fixtures"], **manifest["subjects"]}
+    for package in manifest["isolated"].values():
+        subjects.update(package["fixtures"])
+    due = set(subjects) | set(manifest["commands"]) | {"fos-mir-gate-test"}
+    lanes = {}
+    for line in lines[1:-1]:
+        verdict, _, name = line.partition("  ")
+        if verdict not in VALID_STATUSES:
+            continue
+        if name not in due or name in lanes:
+            raise StatusError("GateReport", "lanes", "InvalidInventory")
+        subject = subjects.get(name, {})
+        lanes[name] = dict(verdict=verdict, embedding=subject.get("embedding"),
+                           commit=commit, tree=tree, cases=len(subject.get("cases", [])))
+    counts = Counter(row["verdict"] for row in lanes.values())
+    trailer = "  ".join(f"{state}={counts[state]}" for state in VALID_STATUSES)
+    expected = 1 if counts["failed"] else 2 if counts["did not run"] else 0
+    if lanes.keys() != due or lines[-1] != trailer or code != expected:
+        raise StatusError("GateReport", "verifier", "IncompleteVerdicts")
+    for name, arch in BOOT_LANES.items():
+        row = subjects.get(name, {})
+        if (row.get("kind") != f"qemu-{arch}" or row.get("checker") != "frame"
+                or row.get("embedding") != "Native" or not row.get("cases")):
+            raise StatusError("GateReport", name, "InvalidBootTarget")
+        size = len(row["cases"])
+        markers = [line for line in lines if line.startswith(f"{name} native guests=")]
+        wanted = [f"{name} native guests={size} passed={size}"] if lanes[name]["verdict"] == "passed" else []
+        if markers != wanted:
+            raise StatusError("GateReport", name, "InvalidBootCount")
+    return dict(commit=commit, tree=tree, lanes=lanes, gate_exit=code)
+
+
+def verify_current(path: Path, report: dict, commit: str | None, root: Path) -> dict:
+    if (set(report) != {"manifest", "receipts"} or not isinstance(report["manifest"], dict)
+            or not isinstance(report["receipts"], list)):
+        raise StatusError("GateReport", "manifest", "UnverifiedReport")
+    manifest = report["manifest"]
+    if manifest.get("mode") != "committed":
+        raise StatusError("GateReport", "mode", "CommittedReportRequired")
+    if root.resolve() != ROOT:
+        raise StatusError("GateReport", "root", "ForeignRoot")
+    try:
+        head, tree = subprocess.check_output(
+            ["git", "rev-parse", "HEAD", "HEAD^{tree}"], cwd=ROOT, text=True, timeout=15,
+        ).splitlines()
+        if head != commit or manifest.get("base") != head:
+            raise StatusError("GateReport", "commit", "StaleCommit")
+        if manifest.get("tree") != tree:
+            raise StatusError("GateReport", "tree", "StaleTree")
+        # Invoke the committed wrapper from Git, never a script supplied by --root.
+        wrapper = subprocess.check_output(["git", "show", f"{head}:scripts/check.sh"],
+                                          cwd=ROOT, text=True, timeout=15)
+        result = subprocess.run(["bash", "-s", "--", "--verify", str(path.resolve())],
+                                input=wrapper, cwd=ROOT, capture_output=True, text=True, timeout=180)
+        if (report != load_gate_report(path)
+                or subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT,
+                                           text=True, timeout=15).strip() != head):
+            raise StatusError("GateReport", "verifier", "ChangedDuringVerification")
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        raise StatusError("GateReport", "verifier", "VerificationUnavailable") from exc
+    checked = verified_lanes(manifest, result.stdout, result.returncode)
+    for name in ("scripts/render_status.py", "registries/claims.toml", "registries/invariants.toml",
+                 "registries/proof_manifest.toml", "constellation.lock", "COMPREHENSIVE_PLAN_FOR_FRANKENOS.md"):
+        if hashlib.sha256((ROOT / name).read_bytes()).hexdigest() != manifest["files"][name][0]:
+            raise StatusError("GateReport", name, "ForeignInput")
+    return checked
 
 
 def validate_claims(
     claims_data: dict,
     gate_report: dict | None,
     expected_commit: str | None,
+    expected_tree: str,
+    *,
+    verified_subject: bool = False,
 ) -> tuple[list[dict], list[dict], list[str]]:
     claims = claims_data.get("claims")
     if not isinstance(claims, list) or not claims:
@@ -97,14 +186,27 @@ def validate_claims(
     if (not isinstance(target_commit, str) or not re.fullmatch("[a-f0-9]{40}", target_commit)
             or expected_commit != target_commit):
         raise StatusError("GateReport", "commit", "StaleCommit")
+    if (not isinstance(expected_tree, str) or not re.fullmatch("[a-f0-9]{40}", expected_tree)
+            or gate_report.get("tree") != expected_tree):
+        raise StatusError("GateReport", "tree", "StaleTree")
     lanes = gate_report.get("lanes")
     if not isinstance(lanes, dict):
         raise StatusError("GateReport", "lanes", "InvalidGateReport")
     for lane_name, info in lanes.items():
-        if not isinstance(info, dict) or info.get("verdict") not in VALID_STATUSES or info.get("embedding") not in VALID_EMBEDDINGS:
+        if (not isinstance(info, dict) or info.get("verdict") not in VALID_STATUSES
+                or "embedding" not in info
+                or info["embedding"] not in (*VALID_EMBEDDINGS, "Hosted+Contract",
+                                              "Simulated+Static", "CompileFail", None)):
             raise StatusError("GateReport", "lanes", "InvalidGateReport")
         if info.get("commit") != target_commit:
             raise StatusError("GateReport", "lanes", "StaleCommit")
+        if info.get("tree", expected_tree) != expected_tree:
+            raise StatusError("GateReport", lane_name, "StaleTree")
+    for name in BOOT_LANES:
+        if name not in lanes:
+            raise StatusError("GateReport", name, "MissingGateResult")
+        if lanes[name]["embedding"] != "Native":
+            raise StatusError("GateReport", name, "EmbeddingMismatch")
 
     for idx, row in enumerate(claims, 1):
         if not isinstance(row, dict):
@@ -145,6 +247,13 @@ def validate_claims(
 
         if kind == "performance" and not ledger_row.strip():
             raise StatusError("Claims", cid, "UnledgeredMeasurement")
+        if cid == "CLM-07" or lane in BOOT_LANES:
+            if (lane != "FRM.02 QEMU x86_64" or embedding != "Native" or rung != "V6"
+                    or state not in ("designed", "native", "gated")):
+                raise StatusError("Claims", cid, "InvalidBootTarget")
+            if state != "designed" and any(lanes[n]["verdict"] != "passed" or lanes[n].get("cases") == 0
+                                            for n in BOOT_LANES):
+                raise StatusError("Claims", cid, "MissingGateResult")
 
         # Non-designed claims require passing evidence and a fresh commit.
         if state != "designed":
@@ -152,10 +261,14 @@ def validate_claims(
                 raise StatusError("Claims", cid, "UnprovenClaimState")
             if not commit.strip():
                 raise StatusError("Claims", cid, "MissingCommit")
-            if commit != target_commit:
+            # A registry in the subject cannot contain its own Git hash. A
+            # report-relative citation resolves only after offline verification.
+            if commit == "@report" and verified_subject:
+                row = dict(row, ledger_commit=target_commit)
+            elif commit != target_commit:
                 raise StatusError("Claims", cid, "StaleCommit")
             lane_info = lanes.get(lane)
-            if not lane_info or lane_info["verdict"] != "passed":
+            if not lane_info or lane_info["verdict"] != "passed" or lane_info.get("cases") == 0:
                 raise StatusError("Claims", cid, "MissingGateResult")
             if lane_info["embedding"] != embedding:
                 raise StatusError("Claims", cid, "EmbeddingMismatch")
@@ -202,13 +315,50 @@ def validate_claims(
     # Collect every unrun lane from both claims and the gate report.
     unrun: list[str] = []
     for row in validated_claims:
-        if row["evidence_status"] == "did not run" and row["gate_lane"] not in unrun:
+        if row["evidence_status"] == "did not run" and row["gate_lane"] not in lanes:
             unrun.append(row["gate_lane"])
     for lane_name, info in sorted(lanes.items()):
         if info["verdict"] == "did not run" and lane_name not in unrun:
             unrun.append(lane_name)
 
     return validated_claims, validated_targets, sorted(unrun)
+
+
+def status_summary(root: Path, commit: str, claims: list[dict], historical: bool) -> str:
+    plan = (root / "COMPREHENSIVE_PLAN_FOR_FRANKENOS.md").read_text(encoding="utf-8")
+    tasks = plan.partition("### 33.4 Tasks\n")[2].partition("### 33.5 ")[0]
+    rows = re.findall(r"^\| ([A-Z]{3}\.\d\d) \| [^|]+ \| ([^|]+) \|", tasks, re.M)
+    ids = {name for name, _ in rows}
+    edges = [(name, dep) for name, deps in rows for dep in re.findall(r"[A-Z]{3}\.\d\d", deps)]
+    if not rows or len(ids) != len(rows) or any(dep not in ids for _, dep in edges):
+        raise StatusError("Plan", "33.4", "InvalidTaskGraph")
+    inventory = load_inventory(root)
+    passed = ", ".join(f"`{row['id']}` ({row['embedding']})"
+                       for row in claims if row["evidence_status"] == "passed") or "none"
+    title = "**Historical fixture from 2026-12-13.**" if historical else "**Committed evidence.**"
+    return (
+        f"{title} The [capability matrix](IMPLEMENTATION_STATUS.md) for `{commit[:12]}` "
+        f"lists these passing claims — {passed}. "
+        + ("This fixture gives no current gate credit. " if historical else "")
+        + "All performance thresholds are targets.\n\n"
+        "The x86_64 and aarch64 QEMU tests exercise a fixed linked program on the boot CPU. "
+        "The fixture key permits validation only. Running an external OS image needs separate authorization. "
+        "Hosted and Simulated checks cannot establish Native execution.\n\n"
+        f"The plan lists {len(ids)} tasks and {len(edges)} direct task dependencies in §33.4. "
+        f"The suite inventory is `{inventory}`. No suite crate is linked into the trusted workspace."
+    )
+
+
+def load_inventory(root: Path) -> str:
+    try:
+        lock = tomllib.loads((root / "constellation.lock").read_text(encoding="utf-8"))
+        if (lock["meta"]["status"] == "g0-inventory-unconverged"
+                and lock["convergence"]["workspace_linked_suite_crates"] == []
+                and lock["convergence"]["ucr19_open"] is True):
+            return lock["meta"]["status"]
+    except (KeyError, TypeError, tomllib.TOMLDecodeError) as exc:
+        raise StatusError("Inventory", "constellation.lock", "InvalidInventory") from exc
+    raise StatusError("Inventory", "constellation.lock", "ReviewConvergence")
 
 
 def render_implementation_status(
@@ -219,16 +369,19 @@ def render_implementation_status(
     commit: str,
     invariant_count: int,
     model_count: int,
+    summary: str,
+    lanes: dict,
+    tree: str,
 ) -> str:
     lines = [
         "# Implementation Status",
         "",
         "> GENERATED FILE — DO NOT HAND-EDIT (`REL.02` / plan §31.7, C5).",
-        f"> Evidence snapshot at `{commit}`. The current registry lists {invariant_count} G0 invariants and {model_count} model subjects.",
+        f"> Evidence snapshot at `{commit}`, tree `{tree}`. The current registry lists {invariant_count} G0 invariants and {model_count} model subjects.",
         "",
         "## Summary",
         "",
-        STATUS_SUMMARY,
+        summary,
         "",
         "## Capability Matrix",
         "",
@@ -242,6 +395,13 @@ def render_implementation_status(
             f"`{row['rung']}` | `{row['gate_lane']}` | `{row['evidence_status']}` | `{short_commit}` |"
         )
 
+    lines.extend(["", "## QEMU results by architecture", ""])
+    for name in BOOT_LANES:
+        lines.append(f"- `{name}` — `{lanes[name]['verdict']}`")
+    failed = sorted(name for name, info in lanes.items() if info["verdict"] == "failed")
+    if failed:
+        lines.extend(["", "## Failed lanes", ""])
+        lines.extend(f"- `{name}` — `failed`" for name in failed)
     lines.extend(
         [
             "",
@@ -272,7 +432,7 @@ def render_implementation_status(
     return "\n".join(lines)
 
 
-def check_readme_status(readme_path: Path, claims: list[dict], targets: list[dict]) -> None:
+def check_readme_status(readme_path: Path, claims: list[dict], targets: list[dict], summary: str) -> None:
     if not readme_path.is_file():
         raise FileNotFoundError(f"Readme:{readme_path.name}")
     text = readme_path.read_text(encoding="utf-8")
@@ -309,7 +469,7 @@ def check_readme_status(readme_path: Path, claims: list[dict], targets: list[dic
                 continue
         if not any(cited(line, c["id"]) and cited(line, c["ledger_row"]) for c in measurements):
             raise StatusError("Readme", "Status", "UnledgeredMeasurement")
-    if text.count("## Status\n") != 1 or status_section.strip().split("\n\n", 1)[0] != STATUS_SUMMARY:
+    if text.count("## Status\n") != 1 or status_section.strip() != summary:
         raise StatusError("Readme", "Status", "ReadmeStatusMismatch")
 
 
@@ -365,6 +525,8 @@ def main() -> int:
 
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--gate-report", type=Path)
+    parser.add_argument("--historical-fixture", action="store_true",
+                        help="Reproduce the dated 7a3e272 test fixture only, without current evidence credit")
     parser.add_argument("--commit", type=str)
     parser.add_argument("--out", type=Path)
     parser.add_argument("--negative-evidence", type=Path)
@@ -386,7 +548,25 @@ def main() -> int:
         inv_data = load_toml(args.root / "registries/invariants.toml", "Invariants")
         proof_data = load_toml(args.root / "registries/proof_manifest.toml", "ProofManifest")
         gate_report = load_gate_report(args.gate_report)
-        claims, targets, unrun = validate_claims(claims_data, gate_report, args.commit)
+        if args.historical_fixture:
+            if args.commit != HISTORICAL_COMMIT or set(gate_report) != {"commit", "tree", "lanes"}:
+                raise StatusError("GateReport", "fixture", "InvalidHistoricalSubject")
+            tree = HISTORICAL_TREE
+            evidence = "historical-fixture"
+        else:
+            gate_report = verify_current(args.gate_report, gate_report, args.commit, args.root)
+            tree = gate_report["tree"]
+            evidence = "committed"
+        claims, targets, unrun = validate_claims(claims_data, gate_report, args.commit, tree,
+                                                verified_subject=not args.historical_fixture)
+        lanes = gate_report["lanes"]
+        if args.historical_fixture:
+            passing = {name for name, info in lanes.items() if info["verdict"] == "passed"}
+            missing = {name for name, info in lanes.items() if info["verdict"] == "did not run"}
+            if (passing != HISTORICAL_PASSED or missing != HISTORICAL_UNRUN
+                    or set(lanes) != passing | missing):
+                raise StatusError("GateReport", "fixture", "InvalidHistoricalResults")
+        summary = status_summary(args.root, args.commit, claims, args.historical_fixture)
         rendered = render_implementation_status(
             claims,
             targets,
@@ -394,21 +574,27 @@ def main() -> int:
             commit=args.commit,
             invariant_count=len(inv_data.get("invariants", [])),
             model_count=len(proof_data.get("models", [])),
+            summary=summary,
+            lanes=lanes,
+            tree=tree,
         )
+        gate_exit = 0 if args.historical_fixture else gate_report["gate_exit"]
+        details = (f"evidence={evidence} claims={len(claims)} targets={len(targets)} unrun={len(unrun)} "
+                   f"failed={sum(row['verdict'] == 'failed' for row in lanes.values())} tree={tree}")
 
         if args.render:
             dest = args.out or (args.root / "IMPLEMENTATION_STATUS.md")
+            if args.historical_fixture and dest.resolve().is_relative_to(ROOT):
+                raise StatusError("StatusDoc", "fixture", "ScratchOutputRequired")
             tmp = dest.parent / f".{dest.name}.{os.getpid()}.tmp"
             tmp.write_text(rendered, encoding="utf-8")
             os.replace(tmp, dest)
-            print(
-                f"rel02-status status=rendered claims={len(claims)} targets={len(targets)} unrun={len(unrun)}"
-            )
-            return 0
+            print(f"rel02-status status=rendered {details}")
+            return gate_exit
 
         # --check mode
         parse_negative_evidence(args.root / "docs/NEGATIVE_EVIDENCE.md")
-        check_readme_status(args.root / "README.md", claims, targets)
+        check_readme_status(args.root / "README.md", claims, targets, summary)
         status_path = args.root / "IMPLEMENTATION_STATUS.md"
         if not status_path.is_file():
             raise FileNotFoundError("StatusDoc:IMPLEMENTATION_STATUS.md")
@@ -418,10 +604,9 @@ def main() -> int:
                 raise StatusError("StatusDoc", lane, "MissingUnrunLane")
         if existing != rendered:
             raise StatusError("StatusDoc", "IMPLEMENTATION_STATUS.md", "StatusDrift")
-        print(
-            f"rel02-status status=passed claims={len(claims)} targets={len(targets)} unrun={len(unrun)}"
-        )
-        return 0
+        verdict = ("passed", "failed", "incomplete")[gate_exit]
+        print(f"rel02-status status={verdict} {details}")
+        return gate_exit
     except FileNotFoundError as exc:
         print(f"rel02-status status=unavailable key={exc} reason=MissingFile", file=sys.stderr)
         return 2

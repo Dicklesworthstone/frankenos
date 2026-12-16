@@ -39,12 +39,14 @@ import json
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
 import uuid
+import zlib
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -451,7 +453,8 @@ class Lab06UnitTests(unittest.TestCase):
                 self.assertEqual(x86.case_divergence(result, arch, "one", "refuse", required) is None, good)
 
         # A passing x86 boot also lists exactly the machine's PCI functions,
-        # once each in address order, closed by a matching count.
+        # once each in address order, closed by a matching count, then shows
+        # bus mastering off on every one of them, then claims the disk.
         head = "arch=x86_64 attempt=one "
         expected = x86.Q35_INVENTORY + (x86.VIRTIO_RNG,)
         rows = [("00:00.0", "8086:29c0 060000"), ("00:01.0", "1234:1111 030000"),
@@ -459,21 +462,251 @@ class Lab06UnitTests(unittest.TestCase):
                 ("00:1f.0", "8086:2918 060100"), ("00:1f.2", "8086:2922 010601"),
                 ("00:1f.3", "8086:2930 0c0500")]
 
-        def pci(rows: list[tuple[str, str]], closing: str = "") -> list[str]:
+        bars = "bar1=0x81011000+0x1000@none bar4=0xc000000000+0x4000@0xc000000000"
+
+        def claim(at: str = "00:03.0", rest: str = f"{bars} command=0x0003 ok") -> str:
+            return f"FOS_PCI:claim {head}at=0000:{at} id=1af4:1001 {rest}"
+
+        sector = (8192, 0x27C2_4D19_5E4E_3BE5)
+
+        def read(at: str = "00:03.0", rest: str = "sector=0 capacity=8192 fnv1a64=27c24d195e4e3be5 ok") -> str:
+            return f"FOS_PCI:read {head}at=0000:{at} {rest}"
+
+        volume = (2048, 6144, 0x1122_3344_5566_7788, 2155)
+        esp = "esp=2048+6144 fnv1a64=1122334455667788"
+
+        def vol(at: str = "00:03.0", rest: str = f"{esp} beyond=out_of_range write=denied bootfs=2155 ok") -> str:
+            return f"FOS_PCI:volume {head}at=0000:{at} {rest}"
+
+        part = (8192, 1024, x86.DATA_MAGIC + bytes(range(1, 9)) + bytes(488))
+        part_digest = x86.fnv1a64(part[2])
+        written = (f"data=8192+1024 fnv1a64={part_digest:016x} flush=held_until_persisted readback=match "
+                   "beyond=out_of_range ok")
+
+        def wrote(at: str = "00:03.0", rest: str = written) -> str:
+            return f"FOS_PCI:write {head}at=0000:{at} {rest}"
+
+        def pci(rows: list[tuple[str, str]], closing: str = "", quiet: str = "", claimed: str = "",
+                got: str = "", found: str = "", put: str = "") -> list[str]:
             lines = [f"FOS_PCI:function {head}at=0000:{at} id={ident.replace(' ', ' class=')} ok"
                      for at, ident in rows]
-            return lines + [closing or f"FOS_PCI:inventory {head}windows=1 functions={len(rows)} ok"]
+            disk = next((at for at, ident in rows if ident.startswith("1af4:1001 ")), "")
+            return lines + [closing or f"FOS_PCI:inventory {head}windows=1 functions={len(rows)} ok",
+                            quiet or f"FOS_PCI:quiesce {head}functions={len(rows)} bus_master=0 ok",
+                            claimed or (claim(disk) if disk else f"FOS_PCI:claim {head}at=none ok"),
+                            got or (read(disk) if disk else f"FOS_PCI:read {head}at=none ok"),
+                            found or (vol(disk) if disk else f"FOS_PCI:volume {head}at=none ok"),
+                            put or (wrote(disk) if disk else f"FOS_PCI:write {head}at=none ok")]
 
-        def judge(lines: list[str], inventory: tuple[str, ...] | None = expected) -> str | None:
+        def judge(lines: list[str], inventory: tuple[str, ...] | None = expected,
+                  disk: tuple | None = (sector, volume, part)) -> str | None:
             result = dict(timed_out=False, returncode=0, marker_lines=[], pci_lines=lines,
                           judged=dict(verdict="passed", stages_passed=[]))
-            return x86.case_divergence(result, "x86_64", "one", "pass", (), inventory)
+            return x86.case_divergence(result, "x86_64", "one", "pass", (), inventory, disk)
+
+        # The image's own sector 0, read the way the guest must.
+        with tempfile.TemporaryDirectory() as scratch:
+            image = Path(scratch) / "disk.img"
+            image.write_bytes(bytes(510) + b"\x55\xaa" + bytes(1024))
+            self.assertEqual(x86.first_sector(image), (3, x86.fnv1a64(bytes(510) + b"\x55\xaa")))
+            image.write_bytes(bytes(513))
+            with self.assertRaises(ValueError):
+                x86.first_sector(image)
+            # Each case's GPT disk: its signature varies sector 0 and the partition's first block.
+            archive = bytes(range(256)) * 32
+            disks = [x86.build_fat16_esp_image(Path(scratch) / f"esp{n}.img", b"MZ", b"BOOTX64 EFI",
+                                               b"attempt=x\n", {"BOOTFS  BIN": archive}, disk_signature=n)
+                     for n in (1, 2)]
+            facts = [x86.disk_facts(disk) for disk in disks]
+            # Directories in clusters 2 to 4, the EFI file in 5, BOOT.CFG in 6, then the archive:
+            # its byte 4096 in cluster 15, volume block 81 + 13.
+            self.assertEqual([(n, v[:2] + v[3:]) for (n, _), v, _ in facts], [(10240, (2048, 6144, 94))] * 2)
+            # The empty data partition follows the ESP. The record the guest must write there names
+            # the ESP's first block, so it differs per case.
+            self.assertEqual([d[:2] for _, _, d in facts], [(8192, 1024)] * 2)
+            for _, v, d in facts:
+                self.assertEqual(d[2], x86.DATA_MAGIC + struct.pack("<Q", v[2]) + bytes(488))
+            self.assertNotEqual(facts[0][2][2], facts[1][2][2])
+            self.assertNotEqual(facts[0][0][1], facts[1][0][1])
+            self.assertNotEqual(facts[0][1][2], facts[1][1][2])
+            data = disks[0].read_bytes()
+            self.assertEqual(data[440:444], (1).to_bytes(4, "little"))
+            self.assertEqual((data[446 + 4], struct.unpack_from("<I", data, 446 + 8)[0]), (0xEE, 1))
+            self.assertEqual(facts[0][1][2], x86.fnv1a64(data[2048 * 512 : 2049 * 512]))
+            self.assertEqual(data[(2048 + 94) * 512 : (2048 + 95) * 512], archive[4096:4608])
+            self.assertEqual(data[8192 * 512 : 9216 * 512], bytes(1024 * 512))
+            # After poweroff: exactly the record in the partition's first block, nothing else; and a
+            # refused boot writes nothing.
+            after = x86.written_image(data)
+            self.assertEqual(after[8192 * 512 : 8193 * 512], facts[0][2][2])
+            self.assertEqual(after[: 8192 * 512] + after[8193 * 512 :], data[: 8192 * 512] + data[8193 * 512 :])
+            self.assertIsNone(x86.image_divergence(data, after, "pass"))
+            self.assertIsNone(x86.image_divergence(data, data, "refuse"))
+            stray = bytearray(after)
+            stray[9215 * 512] ^= 1
+            foreign = after[: 8192 * 512] + facts[1][2][2] + after[8193 * 512 :]
+            for got, mode in ((data, "pass"), (bytes(stray), "pass"), (foreign, "pass"), (after[:-512], "pass"),
+                              (after, "refuse")):
+                self.assertIsNotNone(x86.image_divergence(data, got, mode))
+            # Without a data partition the guest must write nothing.
+            no_data = x86.build_fat16_esp_image(Path(scratch) / "nodata.img", b"MZ", b"BOOTX64 EFI",
+                                                b"attempt=x\n", {"BOOTFS  BIN": archive}, disk_signature=1,
+                                                data=False).read_bytes()
+            self.assertIsNone(x86.data_volume(no_data))
+            self.assertEqual(x86.written_image(no_data), no_data)
+            self.assertEqual(no_data[1024 + 128 : 1024 + 256], bytes(128))
+            entry = data[1024 + 128 : 1024 + 256]
+            self.assertEqual(entry[:16], x86.DATA_TYPE)
+            self.assertEqual(struct.unpack_from("<QQQ", entry, 32), (8192, 9215, 0))
+            self.assertEqual(entry[56:72], "DATA".encode("utf-16-le") + bytes(8))
+            self.assertNotEqual(entry[16:32], disks[1].read_bytes()[1024 + 128 + 16 : 1024 + 128 + 32])
+            # The guest writes the first data partition in table order, as the judge expects.
+            second = bytearray(data)
+            second[1024 + 256 : 1024 + 384] = entry
+            struct.pack_into("<QQ", second, 1024 + 256 + 32, 9216, 9727)
+            self.assertEqual(x86.data_volume(bytes(second)), facts[0][2])
+            # The judge follows the FAT: the same bytes in another cluster, relinked.
+            esp = bytearray(data[2048 * 512 : (2048 + 6144) * 512])
+            for fat in (1, 25):
+                struct.pack_into("<HH", esp, fat * 512 + 14 * 2, 100, 16)
+                struct.pack_into("<H", esp, fat * 512 + 100 * 2, 16)
+            esp[(81 + 98) * 512 : (81 + 99) * 512] = archive[4096:4608]
+            self.assertEqual(x86.esp_file_block(bytes(esp), x86.BOOTFS_PATH, 4096), 81 + 98)
+            self.assertEqual(x86.esp_file_block(bytes(esp), x86.BOOTFS_PATH, 4608), 81 + 14)
+            with self.assertRaises(ValueError):
+                x86.esp_file_block(bytes(esp), x86.BOOTFS_PATH, 8192)
+            with self.assertRaises(ValueError):
+                x86.esp_file_block(bytes(esp), (b"EFI        ", b"FOS        ", b"BOOTFS  BAK"), 0)
+            no_bootfs = x86.build_fat16_esp_image(Path(scratch) / "bare.img", b"MZ", b"BOOTX64 EFI",
+                                                  b"attempt=x\n", disk_signature=3)
+            with self.assertRaises(ValueError):
+                x86.boot_volume(no_bootfs)
+            # Primary and backup headers name each other and the same entries, CRCs intact.
+            entries = data[2 * 512 : 2 * 512 + 128 * 128]
+            for at, own, other, entry_lba in ((512, 1, 10239, 2), (10239 * 512, 10239, 1, 10207)):
+                header = bytearray(data[at : at + 92])
+                fields = struct.unpack_from("<8sIIIIQQQQ16sQIII", header)
+                self.assertEqual(fields[:3] + fields[5:9] + fields[10:13],
+                                 (b"EFI PART", 0x0001_0000, 92, own, other, 34, 10206, entry_lba, 128, 128))
+                self.assertEqual(data[entry_lba * 512 : entry_lba * 512 + len(entries)], entries)
+                self.assertEqual(fields[13], zlib.crc32(entries))
+                header[16:20] = bytes(4)
+                self.assertEqual(fields[3], zlib.crc32(header))
+            # The EFI System Partition by its type, not its place in the table.
+            other = bytearray(data)
+            other[1024 + 128 : 1024 + 256] = data[1024 : 1024 + 128]
+            other[1024 : 1024 + 16] = bytes(range(1, 17))
+            struct.pack_into("<QQ", other, 1024 + 32, 40, 2047)
+            image.write_bytes(other)
+            self.assertEqual(x86.boot_volume(image), facts[0][1])
+            # A disk without a GPT, or without an EFI System Partition, has no boot volume.
+            image.write_bytes(data[:512] + bytes(512) + data[1024:])
+            with self.assertRaises(ValueError):
+                x86.boot_volume(image)
+            image.write_bytes(data[:1024] + bytes(16) + data[1040:])
+            with self.assertRaises(ValueError):
+                x86.boot_volume(image)
+        self.assertEqual(x86.fnv1a64(b"a"), 0xAF63_DC4C_8601_EC8C)
 
         self.assertIsNone(judge(pci(rows)))
         self.assertIsNone(judge([], None))
+        # A run that expects an inventory must say which disk it attached.
+        self.assertEqual(judge(pci(rows), expected, None), "invalid expectation")
         good = pci(rows)
+        # With no disk on the machine nothing is claimed or read.
+        no_disk = [r for r in rows if not r[1].startswith("1af4:1001 ")]
+        self.assertIsNone(judge(pci(no_disk), tuple(i for _, i in no_disk)))
+        self.assertIsNotNone(judge(pci(no_disk, claimed=claim()), tuple(i for _, i in no_disk)))
+        self.assertIsNotNone(judge(pci(no_disk, got=read()), tuple(i for _, i in no_disk)))
+        # Another case's image, or a disk of another size or layout, reads differently.
+        self.assertIsNotNone(judge(good, expected, ((8192, sector[1] ^ 1), volume, part)))
+        self.assertIsNotNone(judge(good, expected, ((8191, sector[1]), volume, part)))
+        for other in ((2048, 6144, volume[2] ^ 1, 2155), (2049, 6144, volume[2], 2155),
+                      (2048, 6143, volume[2], 2155), (2048, 6144, volume[2], 2156)):
+            self.assertIsNotNone(judge(good, expected, (sector, other, part)))
+        for elsewhere in ((8193, 1024, part[2]), (8192, 1023, part[2]), (8192, 1024, part[2][:-1] + b"\1"), None):
+            self.assertIsNotNone(judge(good, expected, (sector, volume, elsewhere)))
+        # A disk without a data partition is not written.
+        self.assertIsNone(judge(pci(rows, put=wrote(rest="data=none ok")), expected, (sector, volume, None)))
+        self.assertIsNotNone(judge(pci(rows, put=wrote(rest="data=none ok"))))
+        self.assertIsNotNone(judge(pci(no_disk, found=vol()), tuple(i for _, i in no_disk)))
+        self.assertIsNotNone(judge(pci(no_disk, put=wrote()), tuple(i for _, i in no_disk)))
         for damaged in (
-            [], good[:-1], pci(rows, f"FOS_PCI:inventory {head}reason=window_unmapped fail"),
+            [], good[:-1], good[:-2], good[:-3], [*good[:-2], good[-1]], [*good[:-3], good[-1]],
+            [*good[:-3], *good[-2:]], [*good[:-3], good[-2], good[-3], good[-1]],
+            [*good[:-2], good[-1], good[-2]], [*good[:-4], *good[-3:]], [*good[:-5], *good[-4:]],
+            pci(rows, got=f"FOS_PCI:read {head}reason=probe_timeout fail"),
+            pci(rows, got=f"FOS_PCI:read {head}reason=pages_poisoned fail"),
+            pci(rows, got=f"FOS_PCI:read {head}at=none ok"),
+            pci(rows, got=read("00:02.0")),
+            pci(rows, got=read(rest="sector=1 capacity=8192 fnv1a64=27c24d195e4e3be5 ok")),
+            pci(rows, got=read(rest="sector=0 capacity=8191 fnv1a64=27c24d195e4e3be5 ok")),
+            pci(rows, got=read(rest="sector=0 capacity=8192 fnv1a64=27c24d195e4e3be4 ok")),
+            pci(rows, got=read(rest="sector=0 capacity=8192 fnv1a64=27C24D195E4E3BE5 ok")),
+            pci(rows, got=read(rest="sector=0 capacity=8192 fnv1a64=7c24d195e4e3be5 ok")),
+            pci(rows, got=read(rest="sector=0 capacity=08192 fnv1a64=27c24d195e4e3be5 ok")),
+            pci(rows, got=read(rest="sector=0 capacity=8192 fnv1a64=27c24d195e4e3be5 private=CANARY ok")),
+            pci(rows, got=read(rest="sector=0 capacity=8192 fnv1a64=27c24d195e4e3be5 fail")),
+            pci(rows, got=read(rest="sector=0 capacity=8192 fnv1a64=27c24d195e4e3be5 ok trailing")),
+            [*good[:-3], good[-2], good[-3], good[-1]],
+            pci(rows, found=f"FOS_PCI:volume {head}reason=volume_no_esp fail"),
+            pci(rows, found=f"FOS_PCI:volume {head}reason=volume_gpt fail"),
+            pci(rows, found=f"FOS_PCI:volume {head}reason=pages_poisoned fail"),
+            pci(rows, found=f"FOS_PCI:volume {head}at=none ok"),
+            pci(rows, found=vol("00:02.0")),
+            pci(rows, found=vol(rest="esp=2049+6144 fnv1a64=1122334455667788 beyond=out_of_range write=denied bootfs=2155 ok")),
+            pci(rows, found=vol(rest="esp=2048+6143 fnv1a64=1122334455667788 beyond=out_of_range write=denied bootfs=2155 ok")),
+            pci(rows, found=vol(rest="esp=2048+6144 fnv1a64=1122334455667789 beyond=out_of_range write=denied bootfs=2155 ok")),
+            pci(rows, found=vol(rest="esp=2048+6144 fnv1a64=1122334455667788 beyond=ok write=denied bootfs=2155 ok")),
+            pci(rows, found=vol(rest="esp=2048+6144 fnv1a64=1122334455667788 beyond=out_of_range write=ok bootfs=2155 ok")),
+            pci(rows, found=vol(rest="esp=2048+6144 fnv1a64=1122334455667788 write=denied bootfs=2155 ok")),
+            pci(rows, found=vol(rest="esp=2048+6144 fnv1a64=1122334455667788 beyond=out_of_range bootfs=2155 ok")),
+            pci(rows, found=vol(rest=f"{esp} beyond=out_of_range write=denied bootfs=2155 fail")),
+            pci(rows, found=vol(rest=f"{esp} beyond=out_of_range write=denied bootfs=2155 ok trailing")),
+            pci(rows, found=vol(rest=f"{esp} beyond=out_of_range write=denied bootfs=2155 private=CANARY ok")),
+            pci(rows, found=vol(rest=f"{esp.upper()} beyond=out_of_range write=denied bootfs=2155 ok")),
+            pci(rows, found=vol(rest=f"{esp} beyond=out_of_range write=denied ok")),
+            pci(rows, found=vol(rest=f"{esp} beyond=out_of_range write=denied bootfs=2156 ok")),
+            pci(rows, found=vol(rest=f"{esp} beyond=out_of_range write=denied bootfs=02155 ok")),
+            pci(rows, found=vol(rest=f"{esp} beyond=out_of_range write=denied bootfs=unsealed ok")),
+            pci(rows, found=vol(rest=f"{esp} beyond=out_of_range bootfs=2155 write=denied ok")),
+            pci(rows, found=f"FOS_PCI:volume {head}reason=reread_hash fail"),
+            pci(rows, put=f"FOS_PCI:write {head}reason=data_flush fail"),
+            pci(rows, put=f"FOS_PCI:write {head}reason=data_read_only fail"),
+            pci(rows, put=f"FOS_PCI:write {head}at=none ok"),
+            pci(rows, put=wrote(rest="data=none ok")),
+            pci(rows, put=wrote("00:02.0")),
+            pci(rows, put=wrote(rest=written.replace("8192+", "8193+"))),
+            pci(rows, put=wrote(rest=written.replace("+1024", "+1023"))),
+            pci(rows, put=wrote(rest=written.replace(f"{part_digest:016x}", f"{part_digest ^ 1:016x}"))),
+            pci(rows, put=wrote(rest=written.replace(f"{part_digest:016x}", f"{part_digest:016X}"))),
+            pci(rows, put=wrote(rest=written.replace(" flush=held_until_persisted", ""))),
+            pci(rows, put=wrote(rest=written.replace("held_until_persisted", "ok"))),
+            pci(rows, put=wrote(rest=written.replace("readback=match", "readback=skipped"))),
+            pci(rows, put=wrote(rest=written.replace(" beyond=out_of_range", ""))),
+            pci(rows, put=wrote(rest=written.replace(" ok", " fail"))),
+            pci(rows, put=wrote(rest=written + " trailing")),
+            pci(rows, put=wrote(rest=written.replace(" ok", " private=CANARY ok"))),
+            [*good[:-1], good[-1].replace("FOS_PCI:write", "FOS_PCI:volume")],
+            pci(rows, claimed=f"FOS_PCI:claim {head}reason=bars_unmapped fail"),
+            pci(rows, claimed=f"FOS_PCI:claim {head}reason=not_quiesced fail"),
+            pci(rows, claimed=f"FOS_PCI:claim {head}at=none ok"),
+            pci(rows, claimed=claim("00:02.0")),
+            pci(rows, claimed=claim().replace("id=1af4:1001", "id=1af4:1005")),
+            pci(rows, claimed=claim(rest=f"{bars} command=0x0007 ok")),
+            pci(rows, claimed=claim(rest=f"{bars} command=0x0001 ok")),
+            pci(rows, claimed=claim(rest=f"{bars.replace('@0xc000000000', '@none')} command=0x0003 ok")),
+            pci(rows, claimed=claim(rest=f"{bars.replace('@0xc000000000', '@0x7fc0000000')} command=0x0003 ok")),
+            pci(rows, claimed=claim(rest=f"{bars.replace('0xc000000000+', '0xc000001000+')} command=0x0003 ok")),
+            pci(rows, claimed=claim(rest=f"{bars.replace('+0x4000', '+0x3000')} command=0x0003 ok")),
+            pci(rows, claimed=claim(rest=f"{bars} {bars.split()[1]} command=0x0003 ok")),
+            pci(rows, claimed=claim(rest="command=0x0003 ok")),
+            pci(rows, claimed=claim(rest=f"{bars} command=0x0003 private=CANARY ok")),
+            [*good, good[-1]], [*good[:-1], good[-1].replace("attempt=one", "attempt=old")],
+            pci(rows, quiet=f"FOS_PCI:quiesce {head}reason=bus_master_stuck fail"),
+            pci(rows, quiet=f"FOS_PCI:quiesce {head}functions=6 bus_master=0 ok"),
+            pci(rows, quiet=f"FOS_PCI:quiesce {head}functions=7 bus_master=1 ok"),
+            pci(rows, f"FOS_PCI:inventory {head}reason=window_unmapped fail"),
             pci(rows, f"FOS_PCI:inventory {head}windows=1 functions=6 ok"),
             pci(rows, f"FOS_PCI:inventory {head}windows=2 functions=7 ok"),
             pci(rows[:-1]), pci([*rows, ("00:04.0", "1af4:1000 020000")]),
@@ -483,24 +716,42 @@ class Lab06UnitTests(unittest.TestCase):
             [good[0].replace("attempt=one", "attempt=old"), *good[1:]],
             [good[0].replace(" ok", " private=CANARY ok"), *good[1:]],
             # A malformed line counted in an otherwise exact list.
-            [*good[:-1], good[0].replace("00:00.0 id", "00:00.0 bad id"),
-             f"FOS_PCI:inventory {head}windows=1 functions=8 ok"],
+            [*good[:-6], good[0].replace("00:00.0 id", "00:00.0 bad id"),
+             f"FOS_PCI:inventory {head}windows=1 functions=8 ok",
+             f"FOS_PCI:quiesce {head}functions=8 bus_master=0 ok", *good[-4:]],
         ):
             self.assertIsNotNone(judge(damaged))
 
         # Arm's virt boots list the host bridge and the disk under its own head.
+        # A BAR past Arm's 39-bit identity map is reached in the last gigabyte.
         arm_rows = [("00:00.0", "1b36:0008 060000"), ("00:01.0", "1af4:1001 010000")]
-        arm_good = [line.replace("arch=x86_64", "arch=aarch64") for line in pci(arm_rows)]
+        arm_bars = "bar1=0x10000000+0x1000@0x10000000 bar4=0x8000000000+0x4000@0x7fc0000000"
+        arm_good = [line.replace("arch=x86_64", "arch=aarch64")
+                    for line in pci(arm_rows, claimed=claim("00:01.0", f"{arm_bars} command=0x0003 ok"))]
+        low_remap = arm_good[-4].replace("0x8000000000+", "0x4000000000+")
+        far_remap = arm_good[-4].replace("@0x7fc0000000", "@0x8000000000")
         for lines, inventory, arch, verdict in (
             (arm_good, arm.VIRT_INVENTORY, "aarch64", True),
+            ([*arm_good[:-4], low_remap, *arm_good[-3:]], arm.VIRT_INVENTORY, "aarch64", False),
+            ([*arm_good[:-4], far_remap, *arm_good[-3:]], arm.VIRT_INVENTORY, "aarch64", False),
+            ([*arm_good[:-3], arm_good[-3].replace("at=0000:00:01.0", "at=0000:00:03.0"), *arm_good[-2:]],
+             arm.VIRT_INVENTORY, "aarch64", False),
+            ([*arm_good[:-2], arm_good[-2].replace("at=0000:00:01.0", "at=0000:00:03.0"), arm_good[-1]],
+             arm.VIRT_INVENTORY, "aarch64", False),
+            ([*arm_good[:-1], arm_good[-1].replace("at=0000:00:01.0", "at=0000:00:03.0")], arm.VIRT_INVENTORY,
+             "aarch64", False),
+            ([line.replace("arch=aarch64", "arch=x86_64") for line in arm_good], arm.VIRT_INVENTORY,
+             "x86_64", False),
             (pci(arm_rows), arm.VIRT_INVENTORY, "aarch64", False),
             (arm_good, arm.VIRT_INVENTORY, "x86_64", False),
             (arm_good, expected, "aarch64", False),
             (arm_good[1:], arm.VIRT_INVENTORY, "aarch64", False),
+            (arm_good[:-1], arm.VIRT_INVENTORY, "aarch64", False),
         ):
             result = dict(timed_out=False, returncode=0, marker_lines=[], pci_lines=lines,
                           judged=dict(verdict="passed", stages_passed=[]))
-            self.assertEqual(arm.case_divergence(result, arch, "one", "pass", (), inventory) is None, verdict)
+            self.assertEqual(arm.case_divergence(result, arch, "one", "pass", (), inventory, (sector, volume, part))
+                             is None, verdict)
 
     def test_fixed_stage_grammar_and_first_failure_on_both_targets(self) -> None:
         for arch in ("x86_64", "aarch64"):

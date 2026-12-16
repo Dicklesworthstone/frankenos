@@ -109,6 +109,13 @@ hold lists at quiescent boundaries, and donated-budget non-throttling.
   thread state; the caller retries or falls back to local placement.
 * Fallible container growth failures under `AllocBudget` return
   `SchedError::OutOfMemory` with zero partial queue publication.
+* For the NUC.10 timer wheel and NUC.22 notification queues, an allocation
+  refusal leaves the caller's output, clock, active handles, wait outcomes,
+  keys, donations and packet sequence unchanged. Internal storage may grow
+  and timers may change tiers. Each armed generation must remain queued once.
+  Retrying at the same instant delivers the same ordered batch as an
+  uninterrupted call. Requeued tickets follow existing destination waiters,
+  including when both keys hash to one bucket.
 * Simultaneous dispatch into an occupied or relinquishing virtual-CPU slot
   returns `SchedError::SlotBusy`; outdated handoff tokens return
   `SchedError::StaleSlotHandoff`.
@@ -137,6 +144,9 @@ QEMU multiprocessor stress remains due under `NUC.03` integration):
 * Two-thread timer-driven preemption: two independent ready threads alternate
   cleanly across `on_timer_tick` switches, conserving runtime and tickless
   deadlines.
+* `fos-t7n8k` exercises allocation failure during overflow promotion, timer
+  delivery, port binding, wake and requeue. Retry against a sorted timer list
+  and independent expected waiter and packet sequences.
 * `fos-7dr8`: race remote `MpscInbox` wake against queue removal and idle entry;
   require exactly one runnable instance and eventual dispatch, and verify the
   oracle catches a seeded duplicate instance.

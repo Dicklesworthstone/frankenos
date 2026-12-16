@@ -20,9 +20,10 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
+import secrets
+import select
 import shlex
 import subprocess
 import sys
@@ -156,7 +157,7 @@ def parse_nerve_text(text: str, source_name: str = "inline.nerve") -> dict[str, 
             synopsis_parts.append("[--idempotency-key <Key>]")
         if has_dry_run:
             synopsis_parts.append("[--dry-run]")
-        synopsis_parts.append("[--format toon|json]")
+        synopsis_parts.append("[--format toon|json|human]")
 
         methods.append({
             "method": mname,
@@ -200,12 +201,16 @@ def render_command_reference(parsed: dict[str, Any]) -> dict[str, Any]:
         lines.append(f"- Effect: `{m['effect']}` | Tier: `{m['tier']}` | Returns: `{m['return_type']}`")
         lines.append(f"- Synopsis: `{m['synopsis']}`")
         lines.append(f"- Flags: `{', '.join(m['flags'])}`")
+        defaults = {p["flag"]: p["default"] for p in m["params"] if p["default"] is not None}
+        for flag, default in defaults.items():
+            lines.append(f"- `{flag}` defaults to `{default}`")
         lines.append("")
         method_index[m["subcommand"]] = {
             "command": m["command"],
             "effect": m["effect"],
             "flags": m["flags"],
             "required_flags": sorted(p["flag"] for p in m["params"] if not p["optional"]),
+            "defaults": defaults,
             "synopsis": m["synopsis"],
         }
     markdown = "\n".join(lines)
@@ -229,6 +234,9 @@ def verify_reference_matches_nerve(
     regenerated = render_command_reference(parsed)
 
     drifts: list[dict[str, Any]] = []
+    for field in ("interface", "noun"):
+        if documented_reference.get(field) != regenerated[field]:
+            drifts.append({"kind": "BindingMismatch", "field": field})
     if documented_reference.get("version") != regenerated["version"]:
         drifts.append({
             "kind": "VersionMismatch",
@@ -249,7 +257,8 @@ def verify_reference_matches_nerve(
         doc_flags = set(doc_m.get("flags", []))
         missing_in_doc = sorted(exp_flags - doc_flags)
         stale_in_doc = sorted(doc_flags - exp_flags)
-        if missing_in_doc or stale_in_doc or doc_m.get("synopsis") != expected["synopsis"]:
+        if (missing_in_doc or stale_in_doc or doc_m.get("synopsis") != expected["synopsis"]
+                or doc_m.get("defaults") != expected["defaults"]):
             drifts.append({
                 "kind": "ReferenceSyntaxDrift",
                 "interface": f"{regenerated['interface']}@{regenerated['version']}",
@@ -267,7 +276,9 @@ def verify_reference_matches_nerve(
             "command": f"fos {regenerated['noun']} {subcmd}",
         })
 
-    if drifts or documented_reference.get("reference_digest") != regenerated["reference_digest"]:
+    if (drifts or documented_reference.get("reference_digest") != regenerated["reference_digest"]
+            or documented_reference.get("markdown") != regenerated["markdown"]
+            or doc_methods != regenerated["methods"]):
         return {
             "status": "failed",
             "code": "ReferenceSyntaxDrift",
@@ -283,6 +294,90 @@ def verify_reference_matches_nerve(
         "reference_digest": regenerated["reference_digest"],
         "methods_verified": len(regenerated["methods"]),
     }
+
+
+def check_generated_reference(binary: Path, source: Path, directory: Path | None, rename: bool) -> dict[str, Any]:
+    """Check published bytes, the compiler output and the independently parsed source."""
+    text = source.read_text(encoding="utf-8")
+    parsed = parse_nerve_text(text, source.name)
+    expected = render_command_reference(parsed)
+    scratch = Path(tempfile.mkdtemp(prefix="rel08-ref-"))
+    fresh = scratch / "bundle"
+
+    def compile_bundle(src: Path, dest: Path) -> None:
+        proc = subprocess.run([str(binary), "generate", str(src), "--out", str(dest)],
+                              capture_output=True, timeout=20, check=False)
+        if proc.returncode or json.loads(proc.stdout).get("status") != "passed":
+            raise ValueError("Nerve compiler rejected the input")
+
+    compile_bundle(source, fresh)
+    published = directory if directory is not None else fresh
+    if not published.is_dir():
+        return {"status": "did-not-run", "code": "MissingBundle"}
+    inventory = subprocess.run([str(binary), "verify-bundle", "--dir", str(published)],
+                               capture_output=True, timeout=20, check=False)
+    if inventory.returncode or json.loads(inventory.stdout).get("status") != "passed":
+        return {"status": "failed", "code": "InvalidBundle"}
+    if rename:
+        changed = text.replace("rel_path: RelPath", "subtree_path: RelPath", 1)
+        if changed == text:
+            return {"status": "failed", "code": "MissingMutationTarget"}
+        altered = scratch / "changed.nerve"
+        altered.write_text(changed, encoding="utf-8")
+        fresh = scratch / "changed"
+        compile_bundle(altered, fresh)
+        parsed = parse_nerve_text(changed, source.name)
+        text = changed
+
+    def inspect_bundle(dirname: Path, contract: dict[str, Any]) -> str:
+        md = (dirname / "reference.md").read_text(encoding="utf-8")
+        cli = json.loads((dirname / "cli_surface.json").read_bytes())
+        rows = cli["commands"]
+        signatures = [line[1:-1] for line in md.splitlines() if line.startswith("`fos ") and line.endswith("`")]
+        methods = contract["methods"]
+        version = f"{contract['interface']}@{contract['version']}"
+        if (not rows or cli["interface"] != version or len(rows) != len(methods)
+                or sorted(signatures) != sorted(m["synopsis"] for m in methods)):
+            raise ValueError("command count, version or synopsis mismatch")
+        for method, row in zip(methods, sorted(rows, key=lambda r: r["command"]), strict=True):
+            flags = [p["flag"] for p in row["flags"]]
+            schema = row["schema"]
+            params = [{k: p[k] for k in ("name", "type", "optional", "default")} for p in schema["params"]]
+            expected_params = [{k: p[k] for k in ("name", "type", "optional", "default")} for p in method["params"]]
+            if (schema["interface"] != version or schema["service"] != contract["service"]
+                    or schema["method"] != method["method"] or schema["effect"] != method["effect"]
+                    or schema["idempotency_key"] != method["idempotency"] or schema["dry_run"] != method["dry_run"]
+                    or schema["tier"] != method["tier"] or params != expected_params):
+                raise ValueError("machine schema differs from Nerve")
+            heading = f"### `{method['method']}` (`{method['effect']}`)\n"
+            if md.count(heading) != 1:
+                raise ValueError("missing or duplicate method heading")
+            section = md.partition(heading)[2].split("\n### ", 1)[0]
+            for param, flag, wire in zip(method["params"], row["flags"][:len(params)], schema["params"], strict=True):
+                line = f"  - `{param['name']}` uses `{param['type']}` (`{wire['wire_encoding']}`)"
+                if param["default"] is not None:
+                    line += f", default `{param['default']}`"
+                if (line not in section.splitlines() or flag["name"] != param["name"]
+                        or flag["flag"] != param["flag"] or flag["nerve_type"] != param["type"]
+                        or flag["wire_encoding"] != wire["wire_encoding"] or flag["optional"] != param["optional"]):
+                    raise ValueError("incorrect flag or parameter documentation")
+            if (row["command"] != method["command"] or row["effect"] != method["effect"]
+                    or sorted([*flags, "--format"]) != method["flags"]
+                    or row["schema"]["returns"] != method["return_type"]
+                    or sorted(p["flag"] for p in row["flags"] if not p["optional"])
+                    != sorted(p["flag"] for p in method["params"] if not p["optional"])):
+                raise ValueError("inconsistent machine command")
+        return sha256_text(md)
+
+    live_digest = inspect_bundle(fresh, parsed)
+    drift = verify_reference_matches_nerve(text, expected, source.name)
+    unequal = [name for name in ("reference.md", "cli_surface.json", "manifest.json")
+               if (published / name).read_bytes() != (fresh / name).read_bytes()]
+    if unequal or drift["status"] != "passed":
+        return {"status": "failed", "code": "ReferenceSyntaxDrift", "different": unequal,
+                "drifts": drift.get("drifts", []), "expected_digest": live_digest,
+                "documented_digest": sha256_text((published / "reference.md").read_text(encoding="utf-8"))}
+    return dict(drift, reference_digest=live_digest)
 
 
 def _edit_distance_one(a: str, b: str) -> bool:
@@ -331,6 +426,9 @@ def check_typo_alias_policy(
         if not _edit_distance_one(alias, target):
             errors.append({"code": "EditDistanceExceedsOne", "alias": alias, "target": target})
             continue
+        if not methods[target].get("local_r0_discovery") or sum(_edit_distance_one(alias, m) for m in methods) != 1:
+            errors.append({"code": "NotPublicDiscovery", "alias": alias, "target": target})
+            continue
         admitted[alias] = target
     return {
         "status": "passed" if not errors else "failed",
@@ -340,182 +438,122 @@ def check_typo_alias_policy(
     }
 
 
-def execute_manual_command_argv(reference: dict[str, Any], argv: list[str], profile_dir: Path) -> tuple[int, dict[str, Any]]:
-    """Execute one manual command against the generated reference grammar inside `profile_dir`."""
-    noun = reference["noun"]
-    methods = reference["methods"]
-    if len(argv) < 3 or argv[0] != "fos" or argv[1] != noun:
-        return 2, {"ok": False, "code": "USAGE_ERROR", "message": f"expected `fos {noun} <subcommand> ...`"}
-
-    subcmd = argv[2]
-    warnings: list[str] = []
-    if subcmd not in methods:
-        # §23.4: unique edit-distance-1 correction ONLY for public local R0 discovery ops!
-        r0_matches = [m for m, spec in methods.items() if spec["effect"] == "R0" and _edit_distance_one(subcmd, m)]
-        all_matches = [m for m in methods if _edit_distance_one(subcmd, m)]
-        if len(r0_matches) == 1 and all_matches == r0_matches:
-            corrected = r0_matches[0]
-            warnings.append(f"intent_corrected:{subcmd}->{corrected}")
-            subcmd = corrected
-        else:
-            return 2, {
-                "ok": False,
-                "code": "UNKNOWN_SUBCOMMAND",
-                "subcommand": subcmd,
-                "suggestions": sorted(all_matches or list(methods.keys())),
-            }
-
-    spec = methods[subcmd]
-    allowed_flags = set(spec["flags"])
-    required_flags = set(spec["required_flags"])
-    seen_flags: set[str] = set()
-    i = 3
-    while i < len(argv):
-        tok = argv[i]
-        if not tok.startswith("--"):
-            return 2, {"ok": False, "code": "UNEXPECTED_POSITIONAL", "token": tok}
-        if tok not in allowed_flags:
-            # Never auto-correct authority, mode, data selector, or write flags!
-            return 2, {
-                "ok": False,
-                "code": "UNKNOWN_OPTION",
-                "option": tok,
-                "command": spec["command"],
-                "allowed_flags": sorted(allowed_flags),
-            }
-        if tok in seen_flags:
-            return 2, {"ok": False, "code": "DUPLICATE_OPTION", "option": tok}
-        seen_flags.add(tok)
-        if tok == "--dry-run":
-            i += 1
-        else:
-            if i + 1 >= len(argv) or argv[i + 1].startswith("--"):
-                return 2, {"ok": False, "code": "MISSING_OPTION_VALUE", "option": tok}
-            val = argv[i + 1]
-            if tok == "--format" and val not in ("toon", "json"):
-                return 2, {"ok": False, "code": "INVALID_FORMAT", "value": val}
-            i += 2
-
-    missing = sorted(required_flags - seen_flags)
-    if missing:
-        return 2, {"ok": False, "code": "MISSING_REQUIRED_OPTIONS", "missing": missing}
-
-    # Record isolated execution evidence inside `profile_dir` (never touching host paths!).
-    receipt_path = profile_dir / f"manual-{subcmd}.json"
-    receipt = {
-        "ok": True,
-        "command": spec["command"],
-        "effect": spec["effect"],
-        "warnings": warnings,
-        "flags_used": sorted(seen_flags),
-        "profile_isolated": True,
-    }
-    receipt_path.write_text(canonical(receipt), encoding="utf-8")
-    return 0, receipt
+def manual_examples(path: Path) -> list[str]:
+    # This one published block is the fixture. Never execute it via a shell.
+    text = path.read_text(encoding="utf-8")
+    heading = "### Try a lease in a fresh Hosted sample"
+    if text.count(heading) != 1:
+        raise ValueError("missing or duplicate lease walkthrough")
+    section = text.split(heading, 1)[1].split("\n##", 1)[0]
+    blocks = re.findall(r"^```sh\n([^\x60]*)^```$", section, flags=re.MULTILINE)
+    if len(blocks) != 1:
+        raise ValueError("missing or ambiguous lease command block")
+    return blocks[0].splitlines()
 
 
 def run_manual_examples_in_isolated_profile(
-    nerve_path: Path,
-    examples: list[str],
-    *,
-    external_cli_example: tuple[Path, list[str]] | None = None,
+    nerve_path: Path, examples: list[str], *, binary: Path,
 ) -> dict[str, Any]:
-    """Execute manual examples as real isolated subprocesses (`fos-v6r`)."""
-    if not nerve_path.is_file():
-        return {
-            "status": "did-not-run",
-            "code": "MissingNerveInput",
-            "path": str(nerve_path),
-            "evidence_class": "Hosted",
-            "qualifies_g3_release": False,
-        }
-    parsed = parse_nerve_text(nerve_path.read_text(encoding="utf-8"), str(nerve_path.name))
-    ref = render_command_reference(parsed)
-
+    """Run the manual against one real foreground sample without host credentials."""
+    base = {"evidence_class": "Hosted", "qualifies_g3_release": False}
+    if not nerve_path.is_file() or not binary.is_file():
+        return dict(base, status="did-not-run", code="MissingNerveInput" if not nerve_path.is_file()
+                    else "MissingExternalCliBinary")
+    if len(examples) != 5:
+        return dict(base, status="failed", code="IncompleteManual", examples_total=len(examples))
+    # This walkthrough has two shell variables and otherwise literal words.
+    # Check the source spelling before shlex removes single quotes and escapes.
+    commands = []
+    for index, line in enumerate(examples, 1):
+        words = line.split()
+        uses_key = index == 3 or (index == 5 and "--idempotency-key" in words)
+        if (words[:5] != ["nervec", "fos", "--socket", '"$SOCKET"', "lease"]
+                or any(word in words[4:] for word in ("--socket", "--nerve", "--read-foreign-stdin"))
+                or any(word != '"$KEY"' and not re.fullmatch(r"[A-Za-z0-9_./-]+", word) for word in words[5:])
+                or words.count("--idempotency-key") != int(uses_key)
+                or words.count('"$KEY"') != int(uses_key)
+                or (uses_key and words[words.index('"$KEY"') - 1] != "--idempotency-key")):
+            return dict(base, status="failed", code="InvalidManualBinding", step=index)
+        commands.append(shlex.split(line))
+    root = Path(tempfile.mkdtemp(prefix="rel08-profile-"))
+    binary = binary.resolve()
+    isolated = {"cwd": root, "env": {"HOME": str(root), "TMPDIR": str(root), "LC_ALL": "C"}}
     results: list[dict[str, Any]] = []
-    stale_failures: list[dict[str, Any]] = []
-
-    with tempfile.TemporaryDirectory(prefix="fos-rel08-manual-") as tmpdir:
-        profile = Path(tmpdir) / "isolated-profile"
-        profile.mkdir(mode=0o700, parents=True, exist_ok=True)
-        for idx, cmd_line in enumerate(examples, start=1):
-            argv = shlex.split(cmd_line)
-            proc = subprocess.run(
-                [sys.executable, "-IB", str(Path(__file__).resolve()), "exec-example",
-                 "--nerve", str(nerve_path.resolve()), "--profile", str(profile), "--", *argv],
-                capture_output=True,
-                check=False,
-                timeout=20,
-            )
-            try:
-                out = json.loads(proc.stdout.decode("utf-8"))
-            except (ValueError, UnicodeDecodeError):
-                out = {"ok": False, "raw_stdout": proc.stdout.decode("utf-8", "replace")}
-            row = {
-                "step": idx,
-                "instruction": cmd_line,
-                "exit_code": proc.returncode,
-                "ok": proc.returncode == 0 and out.get("ok") is True,
-                "output": out,
-            }
-            results.append(row)
-            if not row["ok"]:
-                stale_failures.append({
-                    "step": idx,
-                    "stale_instruction": cmd_line,
-                    "actual_exit_status": proc.returncode,
-                    "error_code": out.get("code", "EXECUTION_FAILED"),
-                })
-
-        if external_cli_example is not None:
-            ext_bin, ext_args = external_cli_example
-            if not ext_bin.is_file():
-                return {
-                    "status": "did-not-run",
-                    "code": "MissingExternalCliBinary",
-                    "path": str(ext_bin),
-                    "evidence_class": "Hosted",
-                    "qualifies_g3_release": False,
-                }
-            proc = subprocess.run([str(ext_bin), *ext_args], capture_output=True, check=False, timeout=20)
-            row = {
-                "step": len(results) + 1,
-                "instruction": " ".join([ext_bin.name, *ext_args]),
-                "exit_code": proc.returncode,
-                "ok": proc.returncode == 0,
-                "stderr": proc.stderr.decode("utf-8", "replace").strip(),
-            }
-            results.append(row)
-            if not row["ok"]:
-                stale_failures.append({
-                    "step": row["step"],
-                    "stale_instruction": row["instruction"],
-                    "actual_exit_status": proc.returncode,
-                    "error_code": "EXTERNAL_CLI_NONZERO_EXIT",
-                })
-
-    if stale_failures:
-        return {
-            "status": "failed",
-            "code": "StaleManualExample",
-            "evidence_class": "Hosted",
-            "qualifies_g3_release": False,
-            "reference_digest": ref["reference_digest"],
-            "examples_total": len(results),
-            "examples_passed": len(results) - len(stale_failures),
-            "stale_failures": stale_failures,
-            "results": results,
-        }
-    return {
-        "status": "passed",
-        "code": "ManualExamplesVerified",
-        "evidence_class": "Hosted",
-        "qualifies_g3_release": False,
-        "reference_digest": ref["reference_digest"],
-        "examples_total": len(results),
-        "examples_passed": len(results),
-        "results": results,
-    }
+    stale: list[dict[str, Any]] = []
+    key = secrets.token_hex(16)
+    checks = [
+        lambda p: p.get("empty") is True,
+        lambda p: p["dry_run"] is True and p["mutations"] == 0 and p["planned_path"]["text"] == "src/net",
+        lambda p: p["id"] == "lease-0001" and p["token"] == str((1 << 53) + 1) and p["replayed"] is False,
+        lambda p: p["id"] == "lease-0001" and p["path"]["value"]["untrusted"] == "src/net" and "reason" not in p,
+        lambda p: p["lease"] == "lease-0001" and p["dry_run"] is True and p["handoff"] == "SyncPending"
+                  and p["previous"] == str((1 << 53) + 1) and p["advanced"] == str((1 << 53) + 2),
+    ]
+    with subprocess.Popen([str(binary), "hosted-sample", "--serve"], **isolated, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as server:
+        try:
+            if not select.select([server.stdout], [], [], 10)[0]:
+                raise TimeoutError("sample did not start")
+            ready = json.loads(server.stdout.readline())
+            if (ready["status"] != "ready" or ready["embedding"] != "Hosted"
+                    or ready["scope"] != "single-session-fixture"):
+                raise ValueError("invalid sample identity")
+            for index, (parts, check) in enumerate(zip(commands, checks, strict=True), 1):
+                # Untrusted documentation cannot select a binary, endpoint or input stream.
+                argv = [str(binary), "fos", "--nerve", str(nerve_path.resolve()), "--socket", ready["socket"],
+                        *(key if word == "$KEY" else word for word in parts[4:])]
+                proc = subprocess.run(argv, **isolated, stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+                if key.encode() in proc.stdout + proc.stderr:
+                    raise ValueError("private key disclosed")
+                ok = False
+                error = "UnexpectedResult"
+                try:
+                    if index == 1 and proc.returncode == 0:
+                        lines = proc.stdout.decode().splitlines()
+                        data = {"empty": (lines[:1] == ["ok: true"] and "  leases[0]:" in lines
+                                          and "  embedding: Hosted" in lines and "  schema: fos.lease.list.v1" in lines)}
+                    else:
+                        reply = json.loads(proc.stdout)
+                        if proc.returncode or reply["ok"] is not True or reply["meta"]["embedding"] != "Hosted":
+                            error = reply.get("error", {}).get("code", error)
+                            raise ValueError("failed invocation")
+                        data = reply["data"]
+                    ok = not proc.stderr and check(data)
+                except (ValueError, TypeError, KeyError, AttributeError):
+                    ok = False
+                # Keep option spellings, never literal keys, paths, or reason text.
+                safe = " ".join(word if re.fullmatch(r"--[a-z][a-z0-9-]*", word) or word in
+                                ("nervec", "fos", "lease", "list", "acquire", "show", "revoke", "acquir", "lst",
+                                 "$SOCKET", "$KEY", "toon", "json") else "<value>" for word in parts)
+                results.append({"step": index, "instruction": safe, "exit_code": proc.returncode, "ok": ok})
+                if not ok:
+                    stale.append({"step": index, "stale_instruction": safe,
+                                  "actual_exit_status": proc.returncode, "error_code": error})
+            before_close = subprocess.run([str(binary), "fos", "--socket", ready["socket"], "lease", "list",
+                                           "--format", "json"], **isolated, stdin=subprocess.DEVNULL,
+                                          capture_output=True, timeout=20)
+            rows = json.loads(before_close.stdout)["data"]["leases"]
+            if (before_close.returncode or before_close.stderr or len(rows) != 1
+                    or rows[0]["id"] != "lease-0001" or rows[0]["token"] != str((1 << 53) + 1)):
+                raise ValueError("preview changed the live lease")
+            recovered = subprocess.run([str(binary), "fos", "--socket", ready["socket"], "lease", "status",
+                                        "--idempotency-key", key, "--format", "json"], **isolated,
+                                       stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+            receipt = json.loads(recovered.stdout)
+            if (recovered.returncode or recovered.stderr or key.encode() in recovered.stdout
+                    or receipt["ok"] is not True or receipt["meta"]["embedding"] != "Hosted"
+                    or receipt["data"]["replayed"] is not True or receipt["data"]["live_binding"] is not True
+                    or any(receipt["data"][k] != rows[0][k] for k in ("id", "token", "expires"))):
+                raise ValueError("saved key did not recover the original lease")
+        finally:
+            server.stdin.close()
+            server.wait(timeout=10)
+        if server.returncode or server.stdout.read() or server.stderr.read():
+            raise ValueError("sample teardown failed")
+    return dict(base, status="failed" if stale else "passed",
+                code="StaleManualExample" if stale else "ManualExamplesVerified",
+                examples_total=len(results), examples_passed=len(results) - len(stale),
+                stale_failures=stale, results=results)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -524,29 +562,18 @@ def main(argv: list[str] | None = None) -> int:
 
     p_ref = sub.add_parser("check-ref", help="Generate and check Nerve reference drift (fos-hv4)")
     p_ref.add_argument("--nerve", default=str(ROOT / "nerve" / "lease.nerve"))
+    p_ref.add_argument("--bin", type=Path)
+    p_ref.add_argument("--dir", type=Path)
     p_ref.add_argument("--mutate", default="none", choices=("none", "rename-arg-stale-doc", "alias-collision", "non-r0-alias"))
 
     p_man = sub.add_parser("check-manual", help="Execute manual examples in isolated profile (fos-v6r)")
     p_man.add_argument("--nerve", default=str(ROOT / "nerve" / "lease.nerve"))
-    p_man.add_argument("--mutate", default="none", choices=("none", "renamed-option", "write-typo-refused"))
-
-    p_exec = sub.add_parser("exec-example", help="Internal isolated subprocess executor for one example")
-    p_exec.add_argument("--nerve", required=True)
-    p_exec.add_argument("--profile", required=True)
-    p_exec.add_argument("example_argv", nargs=argparse.REMAINDER)
+    p_man.add_argument("--bin", type=Path)
+    p_man.add_argument("--manual", type=Path, default=ROOT / "docs" / "spec" / "nerve.md")
+    p_man.add_argument("--mutate", default="none", choices=("none", "renamed-option", "write-typo-refused",
+                                                            "read-typo", "live-revoke"))
 
     args = parser.parse_args(argv)
-
-    if args.cmd == "exec-example":
-        nerve_path = Path(args.nerve)
-        parsed = parse_nerve_text(nerve_path.read_text(encoding="utf-8"), nerve_path.name)
-        ref = render_command_reference(parsed)
-        raw_argv = list(args.example_argv)
-        if raw_argv and raw_argv[0] == "--":
-            raw_argv = raw_argv[1:]
-        rc, payload = execute_manual_command_argv(ref, raw_argv, Path(args.profile))
-        print(json.dumps(payload, sort_keys=True))
-        return rc
 
     nerve_path = Path(args.nerve)
     if not nerve_path.is_file():
@@ -561,35 +588,52 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if args.cmd == "check-ref":
-        orig_text = nerve_path.read_text(encoding="utf-8")
-        orig_ref = render_command_reference(parse_nerve_text(orig_text, nerve_path.name))
-        if args.mutate == "rename-arg-stale-doc":
-            mutated_nerve = orig_text.replace("rel_path: RelPath", "subtree_path: RelPath", 1)
-            res = verify_reference_matches_nerve(mutated_nerve, orig_ref, nerve_path.name)
-        elif args.mutate == "alias-collision":
+        try:
+            orig_text = nerve_path.read_text(encoding="utf-8")
+            orig_ref = render_command_reference(parse_nerve_text(orig_text, nerve_path.name))
+        except (OSError, ValueError):
+            print(json.dumps({"status": "failed", "code": "InvalidNerveInput", "qualifies_g3_release": False}))
+            return 1
+        if args.mutate == "alias-collision":
             res = check_typo_alias_policy(orig_ref, {"show": "list"})
         elif args.mutate == "non-r0-alias":
             res = check_typo_alias_policy(orig_ref, {"acquir": "acquire"})
         else:
-            res = verify_reference_matches_nerve(orig_text, orig_ref, nerve_path.name)
-            if res["status"] == "passed":
-                alias_ok = check_typo_alias_policy(orig_ref, {"lst": "list", "shw": "show"})
-                res["r0_alias_policy"] = alias_ok
+            if not args.bin or not args.bin.is_file():
+                res = {"status": "did-not-run", "code": "MissingExternalCliBinary"}
+            else:
+                try:
+                    res = check_generated_reference(args.bin.resolve(), nerve_path.resolve(), args.dir,
+                                                    args.mutate == "rename-arg-stale-doc")
+                except (ValueError, TypeError, KeyError, AttributeError):
+                    res = {"status": "failed", "code": "InvalidGeneratedReference"}
+                except (OSError, subprocess.TimeoutExpired):
+                    res = {"status": "did-not-run", "code": "CompilerUnavailable"}
         res["evidence_class"] = "Hosted"
         res["qualifies_g3_release"] = False
     else:
-        examples = [
-            "fos lease list --format toon",
-            "fos lease lst --format json",
-            "fos lease show --id ls-1 --format json",
-            "fos lease acquire --dir ws-1 --rel-path src/net --reason FOS-123 --dry-run",
-            "fos lease revoke --lease ls-1 --expected-token 42 --reason done --idempotency-key k-1",
-        ]
-        if args.mutate == "renamed-option":
-            examples[3] = "fos lease acquire --dir ws-1 --old-subtree src/net --reason FOS-123 --dry-run"
-        elif args.mutate == "write-typo-refused":
-            examples[3] = "fos lease acquir --dir ws-1 --rel-path src/net --reason FOS-123"
-        res = run_manual_examples_in_isolated_profile(nerve_path, examples)
+        if not args.bin or not args.bin.is_file():
+            res = {"status": "did-not-run", "code": "MissingExternalCliBinary"}
+        elif not args.manual.is_file():
+            res = {"status": "did-not-run", "code": "MissingManual"}
+        else:
+            try:
+                examples = manual_examples(args.manual)
+                if args.mutate == "renamed-option":
+                    examples[1] = examples[1].replace("--rel-path", "--old-subtree")
+                elif args.mutate == "write-typo-refused":
+                    examples[1] = examples[1].replace(" acquire ", " acquir ")
+                elif args.mutate == "read-typo":
+                    examples[0] = examples[0].replace(" list ", " lst ")
+                elif args.mutate == "live-revoke":
+                    examples[4] = examples[4].replace("--dry-run", '--idempotency-key "$KEY"')
+                res = run_manual_examples_in_isolated_profile(nerve_path, examples, binary=args.bin)
+            except (ValueError, IndexError, TypeError, KeyError, AttributeError):
+                res = {"status": "failed", "code": "InvalidManualOrSample"}
+            except (OSError, subprocess.TimeoutExpired):
+                res = {"status": "did-not-run", "code": "SampleUnavailable"}
+        res["evidence_class"] = "Hosted"
+        res["qualifies_g3_release"] = False
 
     print(json.dumps(res, indent=2, sort_keys=True))
     if res["status"] == "passed":

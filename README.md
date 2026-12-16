@@ -13,7 +13,7 @@
 
 </div>
 
-> **[Run the first lab experiment](#run-the-first-lab-experiment).** The Rust workspace can exercise cancellation, capability rights and cost accounting today. The kernel and bootable images are still ahead. See [status](#status), the [comprehensive plan](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md) and [agent rules](./AGENTS.md).
+> **[Run the first lab experiment](#run-the-first-lab-experiment).** Try cancellation, capability rights and cost accounting in the simulator. See [status](#status) for the scope of the kernel and QEMU tests, the [comprehensive plan](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md) and [agent rules](./AGENTS.md).
 
 > **How to read this.** The present tense below describes the target system. The commands illustrate its intended interfaces. G3 is the v1.0 target. G4 and G5 take it further. Performance remains unmeasured. All design thresholds below are `[TARGET]` values tied to the qualification cells in the plan.
 
@@ -489,7 +489,7 @@ Suite components become defaults through a **rollout ladder** (`Shadow → Valid
 
 At G4 the default FrankenGit path must handle a whole developer workflow from clone through merge, rebase and push. A stock Git helper disqualifies a script from a native pass. The original denominator stays fixed. FrankenEngine hostcalls and FrankenNode package scripts face the same one-execution test. [Rollout and qualification, §26.1](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#261-the-rollout-ladder-applied)
 
-The planned [`constellation.lock`](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#323-constellationlock-and-suite-convergence) will pin the admitted revisions. The G0 scaffold has no suite lock yet. Each image must converge on a single asupersync line and RaptorQ source (UCR-19). A crate declaring `no_std` still has to qualify for its role. If QUIC is blocked and direct UDP is unqualified, ATP requires a qualified encrypted path for network transfer or returns a typed refusal.
+[`constellation.lock`](./constellation.lock) distinguishes observed revisions from admitted ones. See [status](#status) for the current inventory. Each image must [converge](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#323-constellationlock-and-suite-convergence) on a single asupersync line and RaptorQ source (UCR-19). A crate declaring `no_std` still has to qualify for its role. If QUIC is blocked and direct UDP is unqualified, ATP requires a qualified encrypted path for network transfer or returns a typed refusal.
 
 **Check a consumer today.** The [development check](docs/spec/registries.md) reads the locked workspace's direct dependencies during the Rust tests. To inspect a single consumer's runtime and codec sources, run the offline probe against a checkout with its Cargo cache populated. For example, compare these two profiles of a sibling `beads_rust` checkout.
 
@@ -681,12 +681,18 @@ The object tests also transfer a handle between two regions and close them in ei
 
 ## Status
 
-**G0 work has started.** The workspace contains the typed service seam, a standalone reference model, the deterministic lab and a Unix host backend. No kernel, native service, or bootable OS image exists yet. All performance thresholds are targets.
+**Historical fixture from 2026-12-13.** The [capability matrix](IMPLEMENTATION_STATUS.md) for `7a3e27252ee1` lists these passing claims — `CLM-01` (Simulated), `CLM-02` (Hosted+Simulated), `CLM-04` (Static). This fixture gives no current gate credit. All performance thresholds are targets.
 
-The [implementation status](IMPLEMENTATION_STATUS.md) records the evidence for each capability. The [specifications](docs/spec/README.md) and local Beads queue cover the first work. Run `bash scripts/check.sh` to check a snapshot of HEAD, or add `--staged` to preview the index. The script checks the worker's source hashes against the snapshot and saves a report for offline verification with `--verify REPORT`. Exit 2 lists missing coverage, including the production differential, the full registry gate and both boot targets. Exit 1 identifies a failure. Full plan conversion and G0 qualification remain open.
+The x86_64 and aarch64 QEMU tests exercise a fixed linked program on the boot CPU. The fixture key permits validation only. Running an external OS image needs separate authorization. Hosted and Simulated checks cannot establish Native execution.
+
+The plan lists 266 tasks and 892 direct task dependencies in §33.4. The suite inventory is `g0-inventory-unconverged`. No suite crate is linked into the trusted workspace.
+
+## Verification and design history
+
+Run `bash scripts/check.sh` to check a snapshot of HEAD, or add `--staged` to preview the index. The script checks the worker's source hashes against the snapshot and saves a report for offline verification with `--verify REPORT`. Exit 2 lists missing coverage. Exit 1 identifies a failure. To check the published claims against a committed run, use `python3 -IB scripts/render_status.py --check --commit "$(git rev-parse HEAD)" --gate-report REPORT`. A stale claim fails this check. See the [specifications](docs/spec/README.md) and local Beads queue for outstanding work.
 
 - **Review.** Fable 5.2 produced the [original plan](https://github.com/Dicklesworthstone/frankenos/commit/5cc28b6da70e1bee00da15fa8045cdbea9562f40). Astra 6.3 reviewed and revised the architecture, workloads and moonshots. Gemini 4 Neon contributed two independent audits. The second informed the isolation, recovery, hardware, speculative execution and assurance revisions. GPT Pro's 22 findings informed the cross-service contracts, software Vessel route and recovery drill. [Review history, §36.1](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#361-status-of-this-document)
-- **Dependency checks.** All 265 tasks have matching work items. The 847 direct dependencies are acyclic. All 42 upstream requests agree with their 61 consumer links. All 42 tasks without a downstream task map to final gates. Expanding the 307 gate increments and 32 readiness splits gives an acyclic graph of 339 nodes and 1,165 edges. Adding the reverse of each dependency individually triggered cycle detection in both graphs. The plan assigns first checks and later extensions for 57 invariants.
+- **Dependency checks.** The [plan review](./COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#366-record-of-checks) included `GOV.09` and matched 61 consumer links across 42 upstream requests. The reviewers expanded 315 gate increments and 32 readiness splits into 347 nodes. They detected all 892 injected cycles in the direct graph and all 1,260 in the expanded graph. These were checks of the plan.
 - **Shared memory check.** One of 12 orders let a low-clearance reader see a secret through an existing `MAP_SHARED` page. Completing revocation before delivering the secret left four possible orders and no leak in that small model. A second example let a child context leak private data in two of six orders when exit restored the parent label. Keeping the memory restriction through dispatch stopped both. The hardware tests are still due.
 - **Recovery checks.** In a small queue model, 646 of 1,188 configurations stranded a queued cancellation. Direct control plus completion draining unblocked all 646. In 30 short edit histories, a value-only comparison allowed 10 stale inverses. Checking versions rejected all 10. Taking the largest disk acknowledgement gave one premature success in eight orders. Waiting for complete coverage accepted only the three safe cuts. These checks cover the design examples only.
 - **Qualification.** The 22 planned models and 24 security scenarios include false completion, private feedback, unsafe work sharing, split authority, competing worker results, memory disclosure and terminal control. Each gate requires the model checks and failure scenarios due at that stage. The G3 report distinguishes completed checks from work that still needs hardware or later integration.

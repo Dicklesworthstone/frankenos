@@ -1,11 +1,15 @@
 # Implementation Status
 
 > GENERATED FILE — DO NOT HAND-EDIT (`REL.02` / plan §31.7, C5).
-> Evidence snapshot at `7a3e27252ee1f84fab9a87cf101aef8a632351e8`. The current registry lists 8 G0 invariants and 2 model subjects.
+> Evidence snapshot at `7a3e27252ee1f84fab9a87cf101aef8a632351e8`, tree `5fea176f661271469553052a915c3d4834409934`. The current registry lists 8 G0 invariants and 2 model subjects.
 
 ## Summary
 
-**G0 work has started.** The workspace contains the typed service seam, a standalone reference model, the deterministic lab and a Unix host backend. No kernel, native service, or bootable OS image exists yet. All performance thresholds are targets.
+**Historical fixture from 2026-12-13.** The [capability matrix](IMPLEMENTATION_STATUS.md) for `7a3e27252ee1` lists these passing claims — `CLM-01` (Simulated), `CLM-02` (Hosted+Simulated), `CLM-04` (Static). This fixture gives no current gate credit. All performance thresholds are targets.
+
+The x86_64 and aarch64 QEMU tests exercise a fixed linked program on the boot CPU. The fixture key permits validation only. Running an external OS image needs separate authorization. Hosted and Simulated checks cannot establish Native execution.
+
+The plan lists 266 tasks and 892 direct task dependencies in §33.4. The suite inventory is `g0-inventory-unconverged`. No suite crate is linked into the trusted workspace.
 
 ## Capability Matrix
 
@@ -18,6 +22,11 @@
 | `CLM-05` | Full GOV.02 workspace registries and unsafe-boundary landing gate | `designed` | `Static` | `V0` | `GOV.02 registries and unsafe ledger` | `did not run` | `—` |
 | `CLM-06` | Nucleus vs fos-reference differential (NUC.01/02) | `designed` | `Simulated` | `V2` | `NUC.01/02 differential` | `did not run` | `—` |
 | `CLM-07` | Native QEMU boot images (x86_64 and aarch64) | `designed` | `Native` | `V6` | `FRM.02 QEMU x86_64` | `did not run` | `—` |
+
+## QEMU results by architecture
+
+- `FRM.02 QEMU x86_64` — `did not run`
+- `FRM.03 QEMU aarch64` — `did not run`
 
 ## Unrun Lanes (`did not run`)
 
