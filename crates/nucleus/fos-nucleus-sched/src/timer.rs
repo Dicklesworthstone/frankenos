@@ -348,12 +348,17 @@ impl CpuTimerWheel {
 
     fn release_slot_infallible(&mut self, slot_idx: u32) {
         if let Some(slot) = self.slots.get_mut(slot_idx as usize) {
-            slot.state = SlotState::Vacant {
-                next_free: self.free_head,
-            };
             // Bump generation on release so any lingering handle or queued entry is immediately stale!
             slot.generation = slot.generation.saturating_add(1);
-            self.free_head = Some(slot_idx);
+            if slot.generation < u64::MAX {
+                slot.state = SlotState::Vacant {
+                    next_free: self.free_head,
+                };
+                self.free_head = Some(slot_idx);
+            } else {
+                // Permanently retire a generation-exhausted slot so it cannot poison `free_head`.
+                slot.state = SlotState::Vacant { next_free: None };
+            }
             self.active_count -= 1;
         }
     }

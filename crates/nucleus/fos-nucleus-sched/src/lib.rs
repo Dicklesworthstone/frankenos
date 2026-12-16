@@ -1045,6 +1045,7 @@ impl<'r> Scheduler<'r> {
         hook: &dyn YieldHook,
     ) -> Result<(ThreadId, Option<SlotRelinquishToken>), SchedError> {
         self.before_dispatch(cpu)?;
+        let _ = self.local_slot_group(cpu)?;
         let tid = {
             let rq = self.cpus.get_mut(cpu).ok_or(SchedError::InvalidCpu)?;
             rq.lock_state
@@ -1108,6 +1109,7 @@ impl<'r> Scheduler<'r> {
         hook: &dyn YieldHook,
     ) -> Result<ThreadId, SchedError> {
         self.before_dispatch(cpu)?;
+        let _ = self.local_slot_group(cpu)?;
         let tid = {
             let rq = self.cpus.get_mut(cpu).ok_or(SchedError::InvalidCpu)?;
             rq.lock_state
@@ -1491,16 +1493,24 @@ impl<'r> Scheduler<'r> {
         // A late sample still counts in full against fairness. It cannot
         // create budget or turn an unsigned overrun into positive credit.
         if service != 0 {
+            let cpu_count = self.cpus.len() as u64;
             let grp = self.group_mut(group_id)?;
             let counted = u64::try_from(service).unwrap_or(u64::MAX);
             grp.total_service_ns = grp.total_service_ns.saturating_add(counted);
-            let share = grp
-                .per_cpu_share
-                .as_slice()
-                .get(cpu)
-                .copied()
-                .unwrap_or(1)
-                .max(1);
+            // A thread waking or stolen onto a CPU that had zero demand at the
+            // last rebalance has `per_cpu_share[cpu] == 0`. Fall back to the
+            // group's provisional even per-CPU share rather than `1`, avoiding
+            // a massive vruntime cliff before the next rebalance tick.
+            let raw_share = grp.per_cpu_share.as_slice().get(cpu).copied().unwrap_or(0);
+            let share = if raw_share != 0 {
+                raw_share
+            } else {
+                grp.weight
+                    .saturating_mul(u64::from(NOMINAL_CAPACITY))
+                    .checked_div(cpu_count)
+                    .unwrap_or(grp.weight)
+                    .max(1)
+            };
             // Convert only the fraction when the share changes. For a fixed
             // share, arbitrarily many samples cost exactly one whole sample.
             let divisor = u128::from(share);

@@ -817,6 +817,16 @@ fn check_weighted_clock() {
     s.rebalance(1, &mut b).unwrap();
     s.on_timer_tick(0, 2, &mut b, &NoopYield).unwrap();
     assert_eq!(s.group(1).unwrap().vruntime_ns, 1);
+
+    // Cold-CPU activity before the next rebalance (`per_cpu_share[1] == 0`) must
+    // use the provisional even per-CPU share rather than dividing by 1 and
+    // triggering a 100,000x vruntime starvation cliff.
+    assert_eq!(s.group(1).unwrap().per_cpu_share.as_slice()[1], 0);
+    s.spawn_thread(spec(2, 1, 4, LaneKind::Ready, 1, None), &mut b, &NoopYield)
+        .unwrap();
+    s.dispatch_cpu(1, &mut b, &NoopYield).unwrap();
+    s.on_timer_tick(1, 3, &mut b, &NoopYield).unwrap();
+    assert_eq!(s.group(1).unwrap().vruntime_ns, 3);
     SchedulerOracle::verify(&s).unwrap();
 }
 
