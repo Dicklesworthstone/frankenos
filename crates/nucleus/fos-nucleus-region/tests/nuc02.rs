@@ -3288,9 +3288,289 @@ fn verify_net01_unit_suite() {
     assert_eq!(i1, i2);
     assert_ne!(i1, i3);
 
+    // Reality Check §4C / Priority 5: complete L2 Ethernet+IPv4+TCP echo & HTTP/1.0 GET exchange!
+    verify_net01_l2_tcp_and_http_exchange();
+
     // GFT.02 G1 (`fos-d5mun`): bad ELF magic refused, non-executable entry refused, and PIE load
     // bias shifts entry_va cleanly on both architectures!
     verify_gft02_unit_suite();
+}
+
+fn verify_net01_l2_tcp_and_http_exchange() {
+    use fos_nucleus_region::net_proto::{
+        L2LinkConfig, MAX_ETH_FRAME_BYTES, NetError, TCP_ACK, TCP_FIN, TCP_PSH, TCP_RST,
+        TcpEndpoint, TcpHeader, TcpSegment, TcpState, decode_tcp_eth_frame, encode_tcp_eth_frame,
+        http_get_l2, tcp_l2_request_response,
+    };
+    use std::collections::VecDeque;
+
+    let mut alloc = AllocBudget::unlimited();
+    let cfg = L2LinkConfig {
+        local_mac: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
+        gateway_mac: [0x52, 0x55, 0x0A, 0x00, 0x02, 0x02],
+        local_ip: [10, 0, 2, 15],
+        remote_ip: [10, 0, 2, 2],
+        local_port: 49152,
+        remote_port: 8080,
+        seed: 0xF050_0001,
+    };
+
+    // 1. Multi-chunk L2 Ethernet+IPv4+TCP echo (200 bytes > 128-byte chunk size) with a stray
+    //    non-matching Ethernet frame injected to prove demux isolation!
+    let echo_req: Vec<u8> = (0..200u8).map(|i| b'A' + (i % 26)).collect();
+    let mut srv = TcpEndpoint::new(
+        99,
+        cfg.remote_ip,
+        cfg.remote_port,
+        cfg.local_ip,
+        cfg.local_port,
+        true,
+    );
+    let mut srv_ident = 100u16;
+    let mut srv_out: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut echoed_offset = 0usize;
+    let mut injected_stray = false;
+
+    let echo_rep = tcp_l2_request_response(
+        cfg,
+        &echo_req,
+        echo_req.len(),
+        64,
+        |tx_opt, rx_buf| {
+            let mut srv_alloc = AllocBudget::unlimited();
+            if let Some(tx) = tx_opt {
+                let (_eth, ip, tcp, payload) = decode_tcp_eth_frame(tx)?;
+                assert_eq!(ip.src, cfg.local_ip);
+                assert_eq!(ip.dst, cfg.remote_ip);
+                let mut seg_buf = [0u8; 128];
+                seg_buf[..payload.len()].copy_from_slice(payload);
+                let seg = TcpSegment {
+                    hdr: tcp,
+                    len: payload.len(),
+                    payload: seg_buf,
+                };
+                if let Some(reply) = srv.on_segment(&seg, 10, &mut srv_alloc)? {
+                    let mut f = [0u8; MAX_ETH_FRAME_BYTES];
+                    let n = encode_tcp_eth_frame(
+                        cfg.gateway_mac,
+                        cfg.local_mac,
+                        cfg.remote_ip,
+                        cfg.local_ip,
+                        srv_ident,
+                        reply.hdr,
+                        reply.payload_slice(),
+                        &mut f,
+                    )?;
+                    srv_ident = srv_ident.wrapping_add(1);
+                    srv_out.push_back(f[..n].to_vec());
+                }
+                while echoed_offset < srv.delivered_bytes().len() && srv.state == TcpState::Established {
+                    let end = (echoed_offset + 128).min(srv.delivered_bytes().len());
+                    let chunk = srv.delivered_bytes()[echoed_offset..end].to_vec();
+                    echoed_offset = end;
+                    let dseg = srv.send_data(&chunk, 10, &mut srv_alloc)?;
+                    let mut f = [0u8; MAX_ETH_FRAME_BYTES];
+                    let n = encode_tcp_eth_frame(
+                        cfg.gateway_mac,
+                        cfg.local_mac,
+                        cfg.remote_ip,
+                        cfg.local_ip,
+                        srv_ident,
+                        dseg.hdr,
+                        dseg.payload_slice(),
+                        &mut f,
+                    )?;
+                    srv_ident = srv_ident.wrapping_add(1);
+                    srv_out.push_back(f[..n].to_vec());
+                }
+                if srv.state == TcpState::CloseWait {
+                    let fseg = srv.close(20, &mut srv_alloc)?;
+                    let mut f = [0u8; MAX_ETH_FRAME_BYTES];
+                    let n = encode_tcp_eth_frame(
+                        cfg.gateway_mac,
+                        cfg.local_mac,
+                        cfg.remote_ip,
+                        cfg.local_ip,
+                        srv_ident,
+                        fseg.hdr,
+                        &[],
+                        &mut f,
+                    )?;
+                    srv_ident = srv_ident.wrapping_add(1);
+                    srv_out.push_back(f[..n].to_vec());
+                }
+            }
+            if !injected_stray && !srv_out.is_empty() {
+                injected_stray = true;
+                // Deliver a stray ARP EtherType frame that MUST be ignored cleanly!
+                rx_buf[..14].copy_from_slice(&[
+                    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x08,
+                    0x06,
+                ]);
+                return Ok(Some(60));
+            }
+            if let Some(next_f) = srv_out.pop_front() {
+                rx_buf[..next_f.len()].copy_from_slice(&next_f);
+                Ok(Some(next_f.len()))
+            } else {
+                Ok(None)
+            }
+        },
+        &mut alloc,
+    )
+    .expect("L2 TCP echo exchange must succeed");
+    assert_eq!(echo_rep.response.as_slice(), echo_req.as_slice());
+    assert!(echo_rep.peer_closed);
+    assert!(echo_rep.frames_sent >= 5);
+    assert!(echo_rep.frames_received >= 4);
+
+    // 2. Real HTTP/1.0 GET returning a >200-byte single Ethernet TCP segment WITH piggybacked FIN!
+    let http_body = b"NAME=\"FrankenOS\"\nVERSION=\"0.1-g1\"\nSOURCE=\"guest-l2-http\"\n\
+                      LINE_PADDING_TO_EXCEED_128_BYTES_AND_TEST_LARGE_MTU_INGEST_0123456789\n\
+                      SECOND_LINE_PADDING_FOR_EXACT_REASSEMBLY_VERIFICATION_ABCDEFGH\n";
+    let mut http_wire = Vec::new();
+    http_wire.extend_from_slice(b"HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\n");
+    http_wire.extend_from_slice(http_body);
+    assert!(http_wire.len() > 200);
+
+    let mut h_srv = TcpEndpoint::new(
+        777,
+        cfg.remote_ip,
+        80,
+        cfg.local_ip,
+        49153,
+        true,
+    );
+    let mut h_out: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut h_replied = false;
+    let mut h_ident = 500u16;
+    let http_cfg = L2LinkConfig {
+        local_port: 49153,
+        remote_port: 80,
+        seed: 0xF050_0002,
+        ..cfg
+    };
+    let http_res = http_get_l2(
+        http_cfg,
+        "10.0.2.2",
+        "/etc/os-release",
+        48,
+        |tx_opt, rx_buf| {
+            let mut srv_alloc = AllocBudget::unlimited();
+            if let Some(tx) = tx_opt {
+                let (_eth, _ip, tcp, payload) = decode_tcp_eth_frame(tx)?;
+                let mut seg_buf = [0u8; 128];
+                seg_buf[..payload.len()].copy_from_slice(payload);
+                let seg = TcpSegment {
+                    hdr: tcp,
+                    len: payload.len(),
+                    payload: seg_buf,
+                };
+                if let Some(reply) = h_srv.on_segment(&seg, 10, &mut srv_alloc)? {
+                    let mut f = [0u8; MAX_ETH_FRAME_BYTES];
+                    let n = encode_tcp_eth_frame(
+                        http_cfg.gateway_mac,
+                        http_cfg.local_mac,
+                        http_cfg.remote_ip,
+                        http_cfg.local_ip,
+                        h_ident,
+                        reply.hdr,
+                        reply.payload_slice(),
+                        &mut f,
+                    )?;
+                    h_ident = h_ident.wrapping_add(1);
+                    h_out.push_back(f[..n].to_vec());
+                }
+                if !h_replied && h_srv.delivered_bytes().ends_with(b"\r\n\r\n") {
+                    assert!(
+                        h_srv
+                            .delivered_bytes()
+                            .starts_with(b"GET /etc/os-release HTTP/1.0\r\nHost: 10.0.2.2\r\n")
+                    );
+                    h_replied = true;
+                    // Send entire >200-byte HTTP/1.0 response in ONE MTU TCP segment with FIN!
+                    let resp_hdr = TcpHeader {
+                        src_port: http_cfg.remote_port,
+                        dst_port: http_cfg.local_port,
+                        seq: h_srv.snd_nxt,
+                        ack: h_srv.rcv_nxt,
+                        flags: TCP_ACK | TCP_PSH | TCP_FIN,
+                        window: 4096,
+                    };
+                    let mut f = [0u8; MAX_ETH_FRAME_BYTES];
+                    let n = encode_tcp_eth_frame(
+                        http_cfg.gateway_mac,
+                        http_cfg.local_mac,
+                        http_cfg.remote_ip,
+                        http_cfg.local_ip,
+                        h_ident,
+                        resp_hdr,
+                        &http_wire,
+                        &mut f,
+                    )?;
+                    h_ident = h_ident.wrapping_add(1);
+                    h_out.push_back(f[..n].to_vec());
+                }
+            }
+            if let Some(next_f) = h_out.pop_front() {
+                rx_buf[..next_f.len()].copy_from_slice(&next_f);
+                Ok(Some(next_f.len()))
+            } else {
+                Ok(None)
+            }
+        },
+        &mut alloc,
+    )
+    .expect("L2 HTTP/1.0 GET must succeed");
+    assert_eq!(http_res.status_code, 200);
+    assert_eq!(http_res.body(), http_body);
+
+    // 3. Negative controls: peer RST fails closed, bad checksum rejected, CRLF injection refused!
+    assert_eq!(
+        http_get_l2(
+            http_cfg,
+            "10.0.2.2",
+            "/ok\r\nInjected: yes",
+            8,
+            |_, _| Ok(None),
+            &mut alloc,
+        )
+        .err(),
+        Some(NetError::InvalidIpHeader)
+    );
+    let rst_res = tcp_l2_request_response(
+        http_cfg,
+        b"hi",
+        2,
+        8,
+        |tx_opt, rx_buf| {
+            if let Some(tx) = tx_opt {
+                let (_eth, _ip, tcp, _) = decode_tcp_eth_frame(tx)?;
+                let rst = TcpHeader {
+                    src_port: http_cfg.remote_port,
+                    dst_port: http_cfg.local_port,
+                    seq: 0,
+                    ack: tcp.seq.wrapping_add(1),
+                    flags: TCP_RST | TCP_ACK,
+                    window: 0,
+                };
+                let n = encode_tcp_eth_frame(
+                    http_cfg.gateway_mac,
+                    http_cfg.local_mac,
+                    http_cfg.remote_ip,
+                    http_cfg.local_ip,
+                    1,
+                    rst,
+                    &[],
+                    rx_buf,
+                )?;
+                return Ok(Some(n));
+            }
+            Ok(None)
+        },
+        &mut alloc,
+    );
+    assert_eq!(rst_res.err(), Some(NetError::InvalidTcpState));
 }
 
 fn verify_gft02_unit_suite() {

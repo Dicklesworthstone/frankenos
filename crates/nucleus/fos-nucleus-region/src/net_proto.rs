@@ -1575,3 +1575,333 @@ impl TcpEndpoint {
         self.make_seg(s.seq, s.flags, &s.payload[..s.len]).map(Some)
     }
 }
+
+// ============================================================================
+// 6. L2 Ethernet+IPv4+TCP Client Exchange & HTTP/1.0 Retrieval (`NET.01` + `DRV.04`)
+// ============================================================================
+
+/// Maximum standard Ethernet II frame size (without FCS).
+pub const MAX_ETH_FRAME_BYTES: usize = 1514;
+
+/// L2/L3/L4 link endpoints for a guest NIC TCP connection (e.g. QEMU SLIRP via `virtio-net`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct L2LinkConfig {
+    pub local_mac: [u8; 6],
+    pub gateway_mac: [u8; 6],
+    pub local_ip: [u8; 4],
+    pub remote_ip: [u8; 4],
+    pub local_port: u16,
+    pub remote_port: u16,
+    pub seed: u64,
+}
+
+/// Encode a complete Ethernet II + IPv4 + TCP frame ready for raw NIC TX (`virtio-net`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_tcp_eth_frame(
+    local_mac: [u8; 6],
+    dst_mac: [u8; 6],
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    ip_ident: u16,
+    hdr: TcpHeader,
+    payload: &[u8],
+    out: &mut [u8],
+) -> Result<usize, NetError> {
+    let mut tcp_buf = [0u8; MAX_ETH_FRAME_BYTES];
+    let tcp_len = encode_tcp_ipv4(src_ip, dst_ip, hdr, payload, &mut tcp_buf)?;
+    let mut ip_buf = [0u8; MAX_ETH_FRAME_BYTES];
+    let ip_len = encode_ipv4(
+        src_ip,
+        dst_ip,
+        PROTO_TCP,
+        ip_ident,
+        0,
+        false,
+        &tcp_buf[..tcp_len],
+        &mut ip_buf,
+    )?;
+    encode_eth(
+        EthHeader {
+            dst: dst_mac,
+            src: local_mac,
+            ethertype: ETHERTYPE_IPV4,
+        },
+        &ip_buf[..ip_len],
+        out,
+    )
+}
+
+/// Decode and validate a complete Ethernet II + IPv4 + TCP frame from raw NIC RX.
+/// Rejects wrong EtherType, non-TCP IPv4, bad IPv4 header checksum, or bad TCP checksum!
+pub fn decode_tcp_eth_frame(
+    frame: &[u8],
+) -> Result<(EthHeader, Ipv4Header, TcpHeader, &[u8]), NetError> {
+    let (eth, l3) = decode_eth(frame)?;
+    if eth.ethertype != ETHERTYPE_IPV4 {
+        return Err(NetError::UnsupportedEtherType);
+    }
+    let (ip, l4) = decode_ipv4(l3)?;
+    if ip.protocol != PROTO_TCP {
+        return Err(NetError::InvalidIpHeader);
+    }
+    let (tcp, payload) = decode_tcp_ipv4(ip.src, ip.dst, l4)?;
+    Ok((eth, ip, tcp, payload))
+}
+
+/// Result of a completed `no_std` L2 TCP request/response exchange.
+pub struct TcpL2ExchangeReport {
+    pub response: FallibleVec<u8>,
+    pub frames_sent: u32,
+    pub frames_received: u32,
+    pub retransmits: u32,
+    pub peer_closed: bool,
+}
+
+/// Feed an arbitrarily-sized inbound TCP segment (up to Ethernet MTU) into `TcpEndpoint`
+/// in 128-byte slices while preserving exact RFC 9293 sequence numbers and FIN placement!
+fn ingest_large_tcp_payload(
+    ep: &mut TcpEndpoint,
+    hdr: TcpHeader,
+    payload: &[u8],
+    now_ms: u64,
+    budget: &mut AllocBudget,
+) -> Result<Option<TcpSegment>, NetError> {
+    if payload.is_empty() {
+        let seg = TcpSegment {
+            hdr,
+            len: 0,
+            payload: [0u8; 128],
+        };
+        return ep.on_segment(&seg, now_ms, budget);
+    }
+    let mut offset = 0usize;
+    let mut last_reply: Option<TcpSegment> = None;
+    while offset < payload.len() {
+        let end = (offset + 128).min(payload.len());
+        let is_last = end == payload.len();
+        let chunk = &payload[offset..end];
+        let mut buf = [0u8; 128];
+        buf[..chunk.len()].copy_from_slice(chunk);
+        let chunk_flags = if is_last {
+            hdr.flags
+        } else {
+            hdr.flags & !TCP_FIN
+        };
+        let seg = TcpSegment {
+            hdr: TcpHeader {
+                seq: hdr.seq.wrapping_add(offset as u32),
+                flags: chunk_flags,
+                ..hdr
+            },
+            len: chunk.len(),
+            payload: buf,
+        };
+        if let Some(reply) = ep.on_segment(&seg, now_ms, budget)? {
+            last_reply = Some(reply);
+        }
+        offset = end;
+    }
+    Ok(last_reply)
+}
+
+/// Drive a full RFC 9293 L2 Ethernet+IPv4+TCP client exchange (SYN/SYN-ACK/ACK, chunked
+/// request transmission, response reassembly, and clean FIN teardown) over any raw NIC
+/// frame transport callback `transport(Option<&[u8]>, &mut [u8]) -> Result<Option<usize>, NetError>`.
+pub fn tcp_l2_request_response<F>(
+    cfg: L2LinkConfig,
+    request: &[u8],
+    expected_min_response: usize,
+    max_steps: usize,
+    mut transport: F,
+    budget: &mut AllocBudget,
+) -> Result<TcpL2ExchangeReport, NetError>
+where
+    F: FnMut(Option<&[u8]>, &mut [u8]) -> Result<Option<usize>, NetError>,
+{
+    let mut ep = TcpEndpoint::new(
+        cfg.seed,
+        cfg.local_ip,
+        cfg.local_port,
+        cfg.remote_ip,
+        cfg.remote_port,
+        false,
+    );
+    let mut ip_ident = 1u16;
+    let mut frames_sent = 0u32;
+    let mut frames_received = 0u32;
+    let mut tx_frame = [0u8; MAX_ETH_FRAME_BYTES];
+    let mut rx_frame = [0u8; MAX_ETH_FRAME_BYTES];
+
+    let mut pending_tx: Option<TcpSegment> = Some(ep.connect(0, budget)?);
+    let mut req_sent_offset = 0usize;
+    let mut fin_sent = false;
+
+    for step in 0..max_steps {
+        let now_ms = (step as u64) * 50;
+
+        // If established and we have unsent request bytes (and no pending control reply),
+        // emit the next <=128-byte TCP data segment!
+        if pending_tx.is_none()
+            && ep.state == TcpState::Established
+            && req_sent_offset < request.len()
+        {
+            let end = (req_sent_offset + 128).min(request.len());
+            let seg = ep.send_data(&request[req_sent_offset..end], now_ms, budget)?;
+            req_sent_offset = end;
+            pending_tx = Some(seg);
+        }
+
+        // If we received the desired response (or peer closed), initiate clean FIN close!
+        if pending_tx.is_none()
+            && !fin_sent
+            && req_sent_offset == request.len()
+            && ((expected_min_response > 0 && ep.delivered_bytes().len() >= expected_min_response)
+                || ep.state == TcpState::CloseWait)
+            && matches!(ep.state, TcpState::Established | TcpState::CloseWait)
+        {
+            pending_tx = Some(ep.close(now_ms, budget)?);
+            fin_sent = true;
+        }
+
+        let maybe_rx = if let Some(seg) = pending_tx.take() {
+            let n = encode_tcp_eth_frame(
+                cfg.local_mac,
+                cfg.gateway_mac,
+                cfg.local_ip,
+                cfg.remote_ip,
+                ip_ident,
+                seg.hdr,
+                seg.payload_slice(),
+                &mut tx_frame,
+            )?;
+            ip_ident = ip_ident.wrapping_add(1);
+            frames_sent += 1;
+            transport(Some(&tx_frame[..n]), &mut rx_frame)?
+        } else {
+            transport(None, &mut rx_frame)?
+        };
+
+        if let Some(rx_len) = maybe_rx
+            && rx_len <= rx_frame.len()
+            && let Ok((_eth, ip, tcp, payload)) = decode_tcp_eth_frame(&rx_frame[..rx_len])
+            && ip.src == cfg.remote_ip
+            && ip.dst == cfg.local_ip
+            && tcp.src_port == cfg.remote_port
+            && tcp.dst_port == cfg.local_port
+        {
+            frames_received += 1;
+            if (tcp.flags & TCP_RST) != 0 {
+                return Err(NetError::InvalidTcpState);
+            }
+            if let Some(reply) = ingest_large_tcp_payload(&mut ep, tcp, payload, now_ms, budget)? {
+                pending_tx = Some(reply);
+            }
+        } else if pending_tx.is_none()
+            && let Some(retx) = ep.on_timer(now_ms, budget)?
+        {
+            pending_tx = Some(retx);
+        }
+
+        if ep.state == TcpState::Closed
+            && pending_tx.is_none()
+            && req_sent_offset == request.len()
+            && (expected_min_response == 0 || ep.delivered_bytes().len() >= expected_min_response)
+        {
+            break;
+        }
+    }
+
+    if ep.state != TcpState::Closed && !(fin_sent && ep.delivered_bytes().len() >= expected_min_response) {
+        return Err(NetError::InvalidTcpState);
+    }
+
+    let mut response = FallibleVec::try_with_capacity(ep.delivered_bytes().len(), budget)
+        .map_err(|_| NetError::OutOfMemory)?;
+    response
+        .try_extend_from_slice(ep.delivered_bytes(), budget)
+        .map_err(|_| NetError::OutOfMemory)?;
+    Ok(TcpL2ExchangeReport {
+        response,
+        frames_sent,
+        frames_received,
+        retransmits: ep.retransmit_count,
+        peer_closed: ep.state == TcpState::Closed,
+    })
+}
+
+/// Parsed HTTP/1.0 response retrieved over raw L2 Ethernet+IPv4+TCP frames.
+pub struct HttpL2Response {
+    pub status_code: u16,
+    pub raw: FallibleVec<u8>,
+    pub body_offset: usize,
+    pub frames_sent: u32,
+    pub frames_received: u32,
+}
+
+impl HttpL2Response {
+    pub fn body(&self) -> &[u8] {
+        &self.raw.as_slice()[self.body_offset..]
+    }
+}
+
+/// Execute a wire-format `HTTP/1.0 GET` over raw L2 Ethernet+IPv4+TCP frames (`NET.01` + `DRV.04`).
+pub fn http_get_l2<F>(
+    cfg: L2LinkConfig,
+    host: &str,
+    path: &str,
+    max_steps: usize,
+    transport: F,
+    budget: &mut AllocBudget,
+) -> Result<HttpL2Response, NetError>
+where
+    F: FnMut(Option<&[u8]>, &mut [u8]) -> Result<Option<usize>, NetError>,
+{
+    if path.is_empty()
+        || !path.starts_with('/')
+        || host.is_empty()
+        || host.bytes().any(|b| matches!(b, b'\r' | b'\n' | b' '))
+        || path.bytes().any(|b| matches!(b, b'\r' | b'\n' | b' '))
+    {
+        return Err(NetError::InvalidIpHeader);
+    }
+    let req_cap = 4 + path.len() + 11 + 6 + host.len() + 23;
+    let mut req =
+        FallibleVec::try_with_capacity(req_cap, budget).map_err(|_| NetError::OutOfMemory)?;
+    for part in [
+        b"GET ".as_slice(),
+        path.as_bytes(),
+        b" HTTP/1.0\r\nHost: ".as_slice(),
+        host.as_bytes(),
+        b"\r\nConnection: close\r\n\r\n".as_slice(),
+    ] {
+        req.try_extend_from_slice(part, budget)
+            .map_err(|_| NetError::OutOfMemory)?;
+    }
+
+    let report = tcp_l2_request_response(cfg, req.as_slice(), 0, max_steps, transport, budget)?;
+    let raw_slice = report.response.as_slice();
+    // Parse "HTTP/1.x NNN ..." status line and "\r\n\r\n" header terminator strictly!
+    if raw_slice.len() < 12 || !raw_slice.starts_with(b"HTTP/1.") || raw_slice[8] != b' ' {
+        return Err(NetError::TruncatedPacket);
+    }
+    let d0 = raw_slice[9].wrapping_sub(b'0');
+    let d1 = raw_slice[10].wrapping_sub(b'0');
+    let d2 = raw_slice[11].wrapping_sub(b'0');
+    if d0 > 9 || d1 > 9 || d2 > 9 {
+        return Err(NetError::InvalidIpHeader);
+    }
+    let status_code = u16::from(d0) * 100 + u16::from(d1) * 10 + u16::from(d2);
+    let body_offset = raw_slice
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|pos| pos + 4)
+        .ok_or(NetError::TruncatedPacket)?;
+
+    Ok(HttpL2Response {
+        status_code,
+        raw: report.response,
+        body_offset,
+        frames_sent: report.frames_sent,
+        frames_received: report.frames_received,
+    })
+}
