@@ -8,7 +8,8 @@
 //! fallible `AllocBudget` allocation discipline.
 #![forbid(unsafe_code)]
 
-use crate::ThreadId;
+use crate::timer::{CpuTimerWheel, FiredTimer, TimerError, TimerHandle};
+use crate::{RegionId, ThreadId};
 use fos_frame_sync::AllocBudget;
 use fos_nucleus_collections::FallibleVec;
 
@@ -77,6 +78,7 @@ pub enum SyncPrimError {
     StaleMappingGeneration,
     InvalidWaiter,
     AlreadySettled,
+    SequenceExhausted,
     InvariantViolation(&'static str),
 }
 
@@ -87,15 +89,25 @@ struct SignalObject {
     signals: Signals,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    Event {
+        slot: u32,
+        generation: u64,
+    },
+    Timer {
+        handle: TimerHandle,
+        region: RegionId,
+    },
+}
+
 #[derive(Clone, Copy, Debug)]
 struct PortBinding {
-    object_slot: u32,
-    object_gen: u64,
+    source: Source,
     key: u64,
     mask: Signals,
     trigger: TriggerMode,
-    armed: bool,
-    /// Rising edges accumulated since last `port_wait` consumption (for `EdgeTriggered` / `OneShot`).
+    /// Edges since the last wait. One-shot bindings latch only the first.
     pending_edges: u32,
     pending_edge_signals: Signals,
     last_edge_seq: u64,
@@ -163,41 +175,45 @@ impl PortTable {
         if !obj.live || obj.generation != object_gen {
             return Err(SyncPrimError::StaleObjectGeneration);
         }
+        let source = Source::Event {
+            slot: object_slot,
+            generation: object_gen,
+        };
         if self
             .bindings
             .as_slice()
             .iter()
-            .any(|b| b.object_slot == object_slot && b.key == key && b.armed)
+            .any(|b| b.source == source && b.key == key)
         {
             return Err(SyncPrimError::AlreadyBound);
         }
         let initial_match = obj.signals.intersect(mask);
-        let (pending_edges, pending_edge_signals, last_edge_seq) =
-            if !initial_match.is_empty() && trigger != TriggerMode::LevelTriggered {
-                let seq = self.next_seq;
-                self.next_seq += 1;
-                (1u32, initial_match, seq)
-            } else {
-                (0u32, Signals::NONE, 0u64)
-            };
+        let initial_edge = !initial_match.is_empty() && trigger != TriggerMode::LevelTriggered;
+        let after_bind = self
+            .next_seq
+            .checked_add(u64::from(initial_edge))
+            .ok_or(SyncPrimError::SequenceExhausted)?;
 
         self.bindings
             .try_push(
                 PortBinding {
-                    object_slot,
-                    object_gen,
+                    source,
                     key,
                     mask,
                     trigger,
-                    armed: true,
-                    pending_edges,
-                    pending_edge_signals,
-                    last_edge_seq,
+                    pending_edges: u32::from(initial_edge),
+                    pending_edge_signals: if initial_edge {
+                        initial_match
+                    } else {
+                        Signals::NONE
+                    },
+                    last_edge_seq: if initial_edge { self.next_seq } else { 0 },
                     last_served_seq: 0,
                 },
                 budget,
             )
             .map_err(|_| SyncPrimError::OutOfMemory)?;
+        self.next_seq = after_bind;
         Ok(())
     }
 
@@ -219,22 +235,37 @@ impl PortTable {
         }
         let old = obj.signals;
         let new = old.without(clear).union(set);
-        obj.signals = new;
-
-        let len = self.bindings.len();
-        for i in 0..len {
-            let Some(b) = self.bindings.get_mut(i) else {
-                continue;
-            };
-            if !b.armed || b.object_slot != object_slot || b.object_gen != object_gen {
-                continue;
+        let rising = new.without(old);
+        let source = Source::Event {
+            slot: object_slot,
+            generation: object_gen,
+        };
+        let accepts = |b: &PortBinding| {
+            b.source == source
+                && b.trigger != TriggerMode::LevelTriggered
+                && (b.trigger != TriggerMode::OneShot || b.pending_edges == 0)
+                && !rising.intersect(b.mask).is_empty()
+        };
+        // Validate the full fan-out before publishing any edge. Level waiters
+        // read the object directly and consume a sequence only on delivery.
+        let mut after_update = self.next_seq;
+        for b in self.bindings.as_slice() {
+            if accepts(b) {
+                if b.pending_edges == u32::MAX {
+                    return Err(SyncPrimError::SequenceExhausted);
+                }
+                after_update = after_update
+                    .checked_add(1)
+                    .ok_or(SyncPrimError::SequenceExhausted)?;
             }
-            let old_masked = old.intersect(b.mask);
-            let new_masked = new.intersect(b.mask);
-            let rising = new_masked.without(old_masked);
-            if !rising.is_empty() {
-                b.pending_edges = b.pending_edges.saturating_add(1);
-                b.pending_edge_signals = b.pending_edge_signals.union(rising);
+        }
+        obj.signals = new;
+        for i in 0..self.bindings.len() {
+            if let Some(b) = self.bindings.get_mut(i)
+                && accepts(b)
+            {
+                b.pending_edges += 1;
+                b.pending_edge_signals = b.pending_edge_signals.union(rising.intersect(b.mask));
                 b.last_edge_seq = self.next_seq;
                 self.next_seq += 1;
             }
@@ -250,58 +281,60 @@ impl PortTable {
     ///   reporting exact `edge_count` and monotonic `seq`, and clears pending edges upon consumption!
     /// - `OneShot`: fires once on assertion and disarms itself!
     pub fn port_wait(&mut self) -> Result<PortPacket, SyncPrimError> {
-        let len = self.bindings.len();
         // Select earliest-sequenced ready edge/one-shot binding, or least-recently-served ready level binding.
-        let mut best_edge_idx: Option<usize> = None;
+        let mut best_edge_idx = None;
         let mut best_edge_seq = u64::MAX;
-        let mut best_level_idx: Option<usize> = None;
+        let mut best_level_idx = None;
         let mut best_level_seq = u64::MAX;
 
-        for i in 0..len {
-            let b = *self.bindings.get(i).unwrap();
-            if !b.armed {
-                continue;
-            }
-            let Some(obj) = self.objects.get(b.object_slot as usize) else {
-                continue;
+        for (i, b) in self.bindings.as_slice().iter().enumerate() {
+            let live = match b.source {
+                Source::Event { slot, generation } => {
+                    let Some(obj) = self.objects.get(slot as usize) else {
+                        return Err(SyncPrimError::InvalidObject);
+                    };
+                    if !obj.live || obj.generation != generation {
+                        continue;
+                    }
+                    obj.signals.intersect(b.mask)
+                }
+                Source::Timer { .. } => b.pending_edge_signals,
             };
-            if !obj.live || obj.generation != b.object_gen {
-                continue;
-            }
             match b.trigger {
                 TriggerMode::LevelTriggered => {
-                    let live_match = obj.signals.intersect(b.mask);
-                    if !live_match.is_empty() && b.last_served_seq < best_level_seq {
+                    if !live.is_empty() && b.last_served_seq < best_level_seq {
                         best_level_seq = b.last_served_seq;
-                        best_level_idx = Some(i);
+                        best_level_idx = Some((i, live));
                     }
                 }
                 TriggerMode::EdgeTriggered | TriggerMode::OneShot => {
                     if b.pending_edges > 0 && b.last_edge_seq < best_edge_seq {
                         best_edge_seq = b.last_edge_seq;
-                        best_edge_idx = Some(i);
+                        best_edge_idx = Some((i, live));
                     }
                 }
             }
         }
 
-        let Some(idx) = best_edge_idx.or(best_level_idx) else {
+        let Some((idx, live)) = best_edge_idx.or(best_level_idx) else {
             return Err(SyncPrimError::WouldBlock);
         };
-        let b_copy = *self.bindings.get(idx).unwrap();
-        let obj = *self.objects.get(b_copy.object_slot as usize).unwrap();
-        let b_mut = self.bindings.get_mut(idx).unwrap();
+        let b_mut = self
+            .bindings
+            .get_mut(idx)
+            .ok_or(SyncPrimError::InvariantViolation("missing ready binding"))?;
+        let b_copy = *b_mut;
 
         match b_copy.trigger {
             TriggerMode::LevelTriggered => {
                 let seq = self.next_seq;
-                self.next_seq += 1;
+                self.next_seq = seq.checked_add(1).ok_or(SyncPrimError::SequenceExhausted)?;
                 b_mut.pending_edges = 0;
                 b_mut.pending_edge_signals = Signals::NONE;
                 b_mut.last_served_seq = seq;
                 Ok(PortPacket {
                     key: b_copy.key,
-                    observed: obj.signals.intersect(b_copy.mask),
+                    observed: live,
                     seq,
                     edge_count: 0,
                     trigger: TriggerMode::LevelTriggered,
@@ -310,9 +343,7 @@ impl PortTable {
             TriggerMode::EdgeTriggered => {
                 let pkt = PortPacket {
                     key: b_copy.key,
-                    observed: b_copy
-                        .pending_edge_signals
-                        .union(obj.signals.intersect(b_copy.mask)),
+                    observed: b_copy.pending_edge_signals.union(live),
                     seq: b_copy.last_edge_seq,
                     edge_count: b_copy.pending_edges,
                     trigger: TriggerMode::EdgeTriggered,
@@ -324,16 +355,14 @@ impl PortTable {
             TriggerMode::OneShot => {
                 let pkt = PortPacket {
                     key: b_copy.key,
-                    observed: b_copy
-                        .pending_edge_signals
-                        .union(obj.signals.intersect(b_copy.mask)),
+                    observed: b_copy.pending_edge_signals,
                     seq: b_copy.last_edge_seq,
                     edge_count: b_copy.pending_edges,
                     trigger: TriggerMode::OneShot,
                 };
-                b_mut.pending_edges = 0;
-                b_mut.pending_edge_signals = Signals::NONE;
-                b_mut.armed = false;
+                self.bindings
+                    .try_remove_range(idx..idx + 1)
+                    .map_err(|_| SyncPrimError::InvariantViolation("missing one-shot binding"))?;
                 Ok(pkt)
             }
         }
@@ -343,6 +372,103 @@ impl PortTable {
 impl Default for PortTable {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// A CPU-local wait set for one-shot timers. Reserve one binding and one
+/// sequence number per armed generation, but materialize them only on fire.
+/// This keeps cancellation O(1) and an unread packet independent of slot reuse.
+pub(super) struct TimerPort {
+    wheel: CpuTimerWheel,
+    port: PortTable,
+    fired: FallibleVec<FiredTimer>,
+}
+
+impl TimerPort {
+    pub(super) fn try_new(now_ns: u64, budget: &mut AllocBudget) -> Result<Self, TimerError> {
+        Ok(Self {
+            wheel: CpuTimerWheel::try_new(now_ns, budget)?,
+            port: PortTable::new(),
+            fired: FallibleVec::new(),
+        })
+    }
+
+    pub(super) fn arm(
+        &mut self,
+        region: RegionId,
+        key: u64,
+        deadline_ns: u64,
+        slack_ns: u64,
+        budget: &mut AllocBudget,
+    ) -> Result<TimerHandle, TimerError> {
+        let active = self.wheel.active_count();
+        if active as u64 >= u64::MAX - self.port.next_seq {
+            return Err(TimerError::SequenceExhausted);
+        }
+        let needed = active.checked_add(1).ok_or(TimerError::OutOfMemory)?;
+        self.port
+            .bindings
+            .try_reserve(needed, budget)
+            .map_err(|_| TimerError::OutOfMemory)?;
+        self.wheel.arm(region, key, deadline_ns, slack_ns, budget)
+    }
+
+    pub(super) fn next_shot_ns(&self, slice: Option<u64>) -> Option<u64> {
+        self.wheel.next_shot_ns(slice, None)
+    }
+
+    pub(super) fn cancel(&mut self, handle: TimerHandle) -> Result<(), TimerError> {
+        self.wheel.cancel(handle)
+    }
+
+    pub(super) fn cancel_region(&mut self, region: RegionId) -> usize {
+        let cancelled = self.wheel.cancel_region(region);
+        let bindings = &mut self.port.bindings;
+        let before = bindings.len();
+        for i in (0..before).rev() {
+            if matches!(bindings.as_slice()[i].source, Source::Timer { region: r, .. } if r == region)
+            {
+                let _ = bindings.try_swap_remove(i);
+            }
+        }
+        cancelled + (before - bindings.len())
+    }
+
+    pub(super) fn advance_to(
+        &mut self,
+        now_ns: u64,
+        budget: &mut AllocBudget,
+    ) -> Result<(), TimerError> {
+        self.wheel.advance_to(now_ns, &mut self.fired, budget)?;
+        for fired in self.fired.as_slice() {
+            let binding = PortBinding {
+                source: Source::Timer {
+                    handle: fired.handle,
+                    region: fired.owner_region,
+                },
+                key: fired.key,
+                mask: Signals::SIGNALLED,
+                trigger: TriggerMode::OneShot,
+                pending_edges: 1,
+                pending_edge_signals: Signals::SIGNALLED,
+                last_edge_seq: self.port.next_seq,
+                last_served_seq: 0,
+            };
+            self.port.bindings.try_push(binding, budget).map_err(|_| {
+                TimerError::InvariantViolation("reserved timer binding unavailable")
+            })?;
+            self.port.next_seq += 1;
+        }
+        self.fired.clear();
+        Ok(())
+    }
+
+    pub(super) fn take(&mut self) -> Result<Option<PortPacket>, TimerError> {
+        match self.port.port_wait() {
+            Ok(packet) => Ok(Some(packet)),
+            Err(SyncPrimError::WouldBlock) => Ok(None),
+            Err(_) => Err(TimerError::InvariantViolation("invalid timer port")),
+        }
     }
 }
 
@@ -403,7 +529,6 @@ struct WaiterSlot {
     thread_id: ThreadId,
     key: WaitKey,
     deadline_ns: Option<u64>,
-    cancelled: bool,
     owner_donated_to: Option<(ThreadId, u8)>,
     state: WaiterState,
     settlement_count: u32,
@@ -525,7 +650,6 @@ impl WaitTable {
                     thread_id,
                     key,
                     deadline_ns,
-                    cancelled: false,
                     owner_donated_to: owner_donation,
                     state: WaiterState::Waiting,
                     settlement_count: 0,
@@ -581,49 +705,13 @@ impl WaitTable {
         woken_out: &mut FallibleVec<ThreadId>,
         budget: &mut AllocBudget,
     ) -> Result<usize, SyncPrimError> {
-        let bidx = key.bucket_index();
-        let mut remaining = FallibleVec::new();
-        let mut woken = 0usize;
-        let bucket_len = self.buckets.get(bidx).map_or(0, FallibleVec::len);
-
-        for i in 0..bucket_len {
-            let ticket = *self.buckets.get(bidx).unwrap().get(i).unwrap();
-            let w = *self.waiters.get(ticket.slot as usize).unwrap();
-            if w.state != WaiterState::Waiting {
-                continue;
-            }
-            if w.key != key {
-                remaining
-                    .try_push(ticket, budget)
-                    .map_err(|_| SyncPrimError::OutOfMemory)?;
-                continue;
-            }
-            // Expired waiters MUST settle as TimedOut, never Woken!
-            if w.deadline_ns.is_some_and(|dl| now_ns >= dl) {
-                let _ = self.try_settle_once(ticket, WaitOutcome::TimedOut);
-                continue;
-            }
-            if woken < count {
-                woken_out
-                    .try_push(w.thread_id, budget)
-                    .map_err(|_| SyncPrimError::OutOfMemory)?;
-                let _ = self.try_settle_once(ticket, WaitOutcome::Woken)?;
-                woken += 1;
-            } else {
-                remaining
-                    .try_push(ticket, budget)
-                    .map_err(|_| SyncPrimError::OutOfMemory)?;
-            }
-        }
-        if let Some(b) = self.buckets.get_mut(bidx) {
-            *b = remaining;
-        }
-        Ok(woken)
+        self.wake_batch(key, count, None, now_ns, woken_out, budget)
+            .map(|(woken, _)| woken)
     }
 
     /// `wake(..., optional_requeue)` (`§10.5`, `fos-4ml9`):
     /// Validates both selectors & mapping generations BEFORE any effect, rejects identical keys,
-    /// acquires buckets in deterministic index order, wakes up to `wake_count` waiters on `src`,
+    /// wakes up to `wake_count` waiters on `src`,
     /// and requeues up to `requeue_count` remaining waiters to `dst` preserving deadlines & cancellation!
     #[allow(clippy::too_many_arguments)]
     pub fn wake_and_requeue(
@@ -646,76 +734,109 @@ impl WaitTable {
             return Err(SyncPrimError::IdenticalRequeueKey);
         }
 
-        let src_bidx = src_key.bucket_index();
-        let dst_bidx = dst_key.bucket_index();
-        // Deterministic bucket lock ordering (lower bucket index first).
-        let (_first_lock, _second_lock) = if src_bidx <= dst_bidx {
-            (src_bidx, dst_bidx)
-        } else {
-            (dst_bidx, src_bidx)
-        };
+        self.wake_batch(
+            src_key,
+            wake_count,
+            Some((dst_key, requeue_count)),
+            now_ns,
+            woken_out,
+            budget,
+        )
+    }
 
-        let mut stay_src = FallibleVec::new();
-        let mut to_dst = FallibleVec::new();
+    // Exclusive access serializes both buckets in this model. Count actual
+    // eligible tickets first: caller limits may be as large as usize::MAX.
+    fn wake_batch(
+        &mut self,
+        src_key: WaitKey,
+        wake_count: usize,
+        requeue: Option<(WaitKey, usize)>,
+        now_ns: u64,
+        woken_out: &mut FallibleVec<ThreadId>,
+        budget: &mut AllocBudget,
+    ) -> Result<(usize, usize), SyncPrimError> {
+        let (dst_key, requeue_count) = requeue.unwrap_or((src_key, 0));
+        let src = src_key.bucket_index();
+        let dst = dst_key.bucket_index();
+        let source = self.buckets.as_slice()[src].as_slice();
+        let src_len = source.len();
+        let mut eligible = 0usize;
+        for ticket in source {
+            let w = self
+                .waiters
+                .get(ticket.slot as usize)
+                .ok_or(SyncPrimError::InvalidWaiter)?;
+            if w.generation != ticket.generation || w.key.bucket_index() != src {
+                return Err(SyncPrimError::InvariantViolation("misplaced wait ticket"));
+            }
+            if w.state == WaiterState::Waiting
+                && w.key == src_key
+                && w.deadline_ns.is_none_or(|dl| now_ns < dl)
+            {
+                eligible += 1;
+            }
+        }
+        let wakes = eligible.min(wake_count);
+        let moves = (eligible - wakes).min(requeue_count);
+        self.buckets
+            .get_mut(dst)
+            .ok_or(SyncPrimError::InvariantViolation("destination bucket OOB"))?
+            .try_reserve(moves, budget)
+            .map_err(|_| SyncPrimError::OutOfMemory)?;
+        // The externally owned vector grows last, so even its capacity is
+        // unchanged if the destination cannot be funded.
+        woken_out
+            .try_reserve(wakes, budget)
+            .map_err(|_| SyncPrimError::OutOfMemory)?;
+
+        // Compact survivors into the original prefix. Append moved tickets
+        // after existing destination waiters, even for a hash collision.
+        // Only visit the original prefix so no ticket can be selected twice.
+        let mut kept = 0usize;
         let mut woken = 0usize;
         let mut requeued = 0usize;
-
-        let src_len = self.buckets.get(src_bidx).map_or(0, FallibleVec::len);
         for i in 0..src_len {
-            let ticket = *self.buckets.get(src_bidx).unwrap().get(i).unwrap();
-            let w = *self.waiters.get(ticket.slot as usize).unwrap();
+            let ticket = self.buckets.as_slice()[src].as_slice()[i];
+            let w = self.waiters.as_slice()[ticket.slot as usize];
             if w.state != WaiterState::Waiting {
                 continue;
             }
-            if w.key != src_key {
-                // Other keys in the same hash bucket (e.g., Private waiter beside Shared waiter) stay untouched!
-                stay_src
-                    .try_push(ticket, budget)
-                    .map_err(|_| SyncPrimError::OutOfMemory)?;
-                continue;
-            }
-            if w.deadline_ns.is_some_and(|dl| now_ns >= dl) {
-                let _ = self.try_settle_once(ticket, WaitOutcome::TimedOut);
-                continue;
-            }
-            if woken < wake_count {
+            if w.key == src_key && w.deadline_ns.is_some_and(|dl| now_ns >= dl) {
+                self.try_settle_once(ticket, WaitOutcome::TimedOut)?;
+            } else if w.key == src_key && woken < wakes {
                 woken_out
                     .try_push(w.thread_id, budget)
                     .map_err(|_| SyncPrimError::OutOfMemory)?;
-                let _ = self.try_settle_once(ticket, WaitOutcome::Woken)?;
+                self.try_settle_once(ticket, WaitOutcome::Woken)?;
                 woken += 1;
-            } else if requeued < requeue_count {
-                to_dst
+            } else if w.key == src_key && requeued < moves {
+                self.buckets
+                    .get_mut(dst)
+                    .ok_or(SyncPrimError::InvariantViolation("destination bucket OOB"))?
                     .try_push(ticket, budget)
                     .map_err(|_| SyncPrimError::OutOfMemory)?;
+                self.waiters
+                    .get_mut(ticket.slot as usize)
+                    .ok_or(SyncPrimError::InvalidWaiter)?
+                    .key = dst_key;
                 requeued += 1;
             } else {
-                stay_src
-                    .try_push(ticket, budget)
-                    .map_err(|_| SyncPrimError::OutOfMemory)?;
+                if kept != i {
+                    *self
+                        .buckets
+                        .get_mut(src)
+                        .and_then(|b| b.get_mut(kept))
+                        .ok_or(SyncPrimError::InvariantViolation("missing source ticket"))? =
+                        ticket;
+                }
+                kept += 1;
             }
         }
-
-        // Move requeued waiters to `dst_key`, updating `w.key` ONLY after fallible push succeeds!
-        for &ticket in to_dst.as_slice() {
-            if src_bidx == dst_bidx {
-                stay_src
-                    .try_push(ticket, budget)
-                    .map_err(|_| SyncPrimError::OutOfMemory)?;
-            } else {
-                self.buckets
-                    .get_mut(dst_bidx)
-                    .unwrap()
-                    .try_push(ticket, budget)
-                    .map_err(|_| SyncPrimError::OutOfMemory)?;
-            }
-            if let Some(w) = self.waiters.get_mut(ticket.slot as usize) {
-                w.key = dst_key;
-            }
-        }
-        if let Some(b) = self.buckets.get_mut(src_bidx) {
-            *b = stay_src;
-        }
+        self.buckets
+            .get_mut(src)
+            .ok_or(SyncPrimError::InvariantViolation("source bucket OOB"))?
+            .try_remove_range(kept..src_len)
+            .map_err(|_| SyncPrimError::InvariantViolation("invalid source compaction"))?;
         Ok((woken, requeued))
     }
 
@@ -740,11 +861,6 @@ impl WaitTable {
 
     /// Explicit cancellation settlement (exact-once!).
     pub fn settle_cancel(&mut self, ticket: WaiterTicket) -> Result<ThreadId, SyncPrimError> {
-        if let Some(w) = self.waiters.get_mut(ticket.slot as usize)
-            && w.generation == ticket.generation
-        {
-            w.cancelled = true;
-        }
         self.try_settle_once(ticket, WaitOutcome::Cancelled)
     }
 
@@ -752,9 +868,19 @@ impl WaitTable {
     pub fn verify_invariants(&self) -> Result<(), SyncPrimError> {
         let mut waiting = 0usize;
         let mut settled = 0usize;
-        for w in self.waiters.as_slice() {
+        for (index, w) in self.waiters.as_slice().iter().enumerate() {
             match w.state {
                 WaiterState::Waiting => {
+                    let occurrences = self.buckets.as_slice()[w.key.bucket_index()]
+                        .as_slice()
+                        .iter()
+                        .filter(|t| t.slot as usize == index && t.generation == w.generation)
+                        .count();
+                    if occurrences != 1 {
+                        return Err(SyncPrimError::InvariantViolation(
+                            "live waiter must appear exactly once in its bucket",
+                        ));
+                    }
                     if w.settlement_count != 0 {
                         return Err(SyncPrimError::InvariantViolation(
                             "waiting waiter has nonzero settlement_count",

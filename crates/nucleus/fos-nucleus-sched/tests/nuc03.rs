@@ -45,6 +45,8 @@ fn spec(
 /// alternate cleanly across timer ticks with exact runtime accounting and tickless deadlines.
 #[test]
 fn two_thread_timer_driven_preemption_and_tickless_deadlines() {
+    check_timer_retries();
+    check_timer_ports();
     let mut budget = AllocBudget::unlimited();
     let hook = NoopYield;
     let mut sched = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 16, &mut budget).unwrap();
@@ -82,6 +84,19 @@ fn two_thread_timer_driven_preemption_and_tickless_deadlines() {
         }
     );
     SchedulerOracle::verify(&sched).unwrap();
+
+    // A backward sample cannot rewind the watermark, then double charge the
+    // same interval once the clock returns to its earlier high point.
+    assert_eq!(
+        sched.on_timer_tick(0, half - 1, &mut budget, &hook),
+        Err(SchedError::Timer(
+            fos_nucleus_sched::timer::TimerError::ClockRegression
+        ))
+    );
+    assert_eq!(sched.cpu(0).unwrap().now_ns, half);
+    let repeat = sched.on_timer_tick(0, half, &mut budget, &hook).unwrap();
+    assert_eq!(repeat.charged_ns, 0);
+    assert_eq!(sched.thread(1).unwrap().total_runtime_ns, half);
 
     // Full slice expiry switches thread 1 -> thread 2, then thread 2 -> thread 1 across 6 slices.
     let mut observed = Vec::new();
@@ -155,6 +170,7 @@ fn two_thread_timer_driven_preemption_and_tickless_deadlines() {
 /// duplicate runnable instance.
 #[test]
 fn fos_7dr8_remote_wake_queue_removal_idle_race_and_duplicate_oracle() {
+    check_wait_retries();
     let mut budget = AllocBudget::unlimited();
     let hook = NoopYield;
     let topo = [CpuTopology::uniform(0, 0, 0), CpuTopology::uniform(1, 0, 0)];
@@ -786,6 +802,7 @@ fn work_stealing_respects_topology_cancel_first_and_unstealable_flags() {
 /// Fallible allocation rollback (`AllocBudget`) and `FOS-INV-09` double-runqueue lock refusal.
 #[test]
 fn fallible_allocation_failure_and_double_runqueue_lock_order_refusals() {
+    check_port_retry();
     let mut zero = AllocBudget::fail_on(1);
     assert_eq!(
         Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 16, &mut zero).err(),
@@ -1153,4 +1170,367 @@ fn fallible_allocation_failure_and_double_runqueue_lock_order_refusals() {
     assert_eq!(wt.settle_cancel(w_priv2).unwrap(), 11);
     assert_eq!(wt.active_waiters(), 0);
     wt.verify_invariants().unwrap();
+}
+
+fn check_timer_ports() {
+    use fos_nucleus_sched::timer::TimerError;
+    let mut budget = AllocBudget::unlimited();
+    let topology = [CpuTopology::uniform(0, 0, 0), CpuTopology::uniform(1, 0, 0)];
+    let mut sched = Scheduler::try_new(&topology, 8, &mut budget).unwrap();
+    sched.add_group(1, 100, None, &mut budget).unwrap();
+    sched
+        .spawn_thread(
+            spec(1, 1, 4, LaneKind::Ready, 0, None),
+            &mut budget,
+            &NoopYield,
+        )
+        .unwrap();
+    let first = sched.arm_timer(0, 1, 11, 3, 4, &mut budget).unwrap();
+    let other = sched.arm_timer(1, 2, 22, 7, 0, &mut budget).unwrap();
+    assert_ne!(first, other);
+    sched.arm_timer(0, 1, 12, 7, 0, &mut budget).unwrap();
+    assert!(matches!(
+        sched.dispatch_cpu(0, &mut budget, &NoopYield).unwrap(),
+        DispatchAction::Switch {
+            next_deadline_ns: Some(7),
+            ..
+        }
+    ));
+    assert_eq!(sched.compute_next_deadline(2), Err(SchedError::InvalidCpu));
+    assert_eq!(
+        sched.on_timer_tick(0, 7, &mut AllocBudget::fail_on(1), &NoopYield),
+        Err(SchedError::OutOfMemory)
+    );
+    assert_eq!(sched.cpu(0).unwrap().now_ns, 0);
+    assert_eq!(sched.thread(1).unwrap().total_runtime_ns, 0);
+    assert_eq!(sched.take_timer_packet(0), Ok(None));
+    assert_eq!(sched.compute_next_deadline(0), Ok(Some(7)));
+    let tick = sched.on_timer_tick(0, 7, &mut budget, &NoopYield).unwrap();
+    assert_eq!(tick.charged_ns, 7);
+    assert_eq!(
+        tick.action,
+        DispatchAction::Continue {
+            thread: 1,
+            lane: LaneKind::Ready,
+            next_deadline_ns: Some(DEFAULT_TIMESLICE_NS),
+        }
+    );
+    assert_eq!(sched.take_timer_packet(1), Ok(None));
+    assert_eq!(
+        sched.cancel_timer(first),
+        Err(SchedError::Timer(TimerError::StaleHandle))
+    );
+    // Keep old packets unread across slot reuse and arm an already-due
+    // deadline. Repeating the tick must not fire previous slots twice.
+    sched.arm_timer(0, 2, 13, 1, 0, &mut budget).unwrap();
+    assert_eq!(sched.compute_next_deadline(0), Ok(Some(7)));
+    sched.on_timer_tick(0, 7, &mut budget, &NoopYield).unwrap();
+    for (seq, key) in [(1, 11), (2, 12)] {
+        let packet = sched.take_timer_packet(0).unwrap().unwrap();
+        assert_eq!((packet.seq, packet.key), (seq, key));
+    }
+    sched.arm_timer(0, 1, 14, 9, 0, &mut budget).unwrap();
+    // Region 2 has an unread signal on CPU 0 and a live timer on CPU 1.
+    assert_eq!(sched.cancel_region_timers(2), 2);
+    assert_eq!(sched.cancel_region_timers(2), 0);
+    assert_eq!(sched.compute_next_deadline(1), Ok(None));
+    assert_eq!(sched.take_timer_packet(0), Ok(None));
+    assert_eq!(sched.compute_next_deadline(0), Ok(Some(9)));
+    sched.on_timer_tick(0, 9, &mut budget, &NoopYield).unwrap();
+    let last = sched.take_timer_packet(0).unwrap().unwrap();
+    assert_eq!((last.seq, last.key), (4, 14));
+    assert_eq!(sched.take_timer_packet(0), Ok(None));
+    assert_eq!(sched.thread(1).unwrap().total_runtime_ns, 9);
+
+    for fail_at in 1..=12 {
+        let mut s = Scheduler::try_new(&topology[..1], 8, &mut budget).unwrap();
+        let arm = |s: &mut Scheduler, b: &mut AllocBudget| s.arm_timer(0, 1, 99, 9_000_000, 0, b);
+        match arm(&mut s, &mut AllocBudget::fail_on(fail_at)) {
+            Ok(timer) => {
+                s.cancel_timer(timer).unwrap();
+                assert_eq!(s.compute_next_deadline(0), Ok(None));
+                return;
+            }
+            Err(e) => assert_eq!(e, SchedError::OutOfMemory),
+        }
+        assert_eq!(s.compute_next_deadline(0), Ok(None));
+        assert_eq!(s.cancel_region_timers(1), 0);
+        let timer = arm(&mut s, &mut budget).unwrap();
+        s.cancel_timer(timer).unwrap();
+        s.on_timer_tick(0, 9_000_000, &mut budget, &NoopYield)
+            .unwrap();
+        assert_eq!(s.take_timer_packet(0), Ok(None));
+    }
+    panic!("first arm never completed");
+}
+
+fn check_timer_retries() {
+    use fos_nucleus_collections::FallibleVec;
+    use fos_nucleus_sched::timer::{CpuTimerWheel, TimerError, WHEEL_TICK_NS};
+
+    let mut budget = AllocBudget::unlimited();
+    let beyond = (1_u64 << 32) * WHEEL_TICK_NS;
+    let mut wheel = CpuTimerWheel::try_new(0, &mut budget).unwrap();
+    let overflow = wheel.arm(1, 7, beyond, 0, &mut budget).unwrap();
+    let mut fired = FallibleVec::new();
+    assert_eq!(
+        wheel.advance_to(beyond, &mut fired, &mut AllocBudget::fail_on(1)),
+        Err(TimerError::OutOfMemory)
+    );
+    assert_eq!(wheel.advance_to(beyond, &mut fired, &mut budget), Ok(1));
+    assert_eq!(fired.as_slice()[0].handle, overflow);
+    assert!(wheel.is_idle());
+
+    // An unrelated future bucket needs no new storage on an idle tick.
+    let future = wheel
+        .arm(3, 55, beyond + 50 * WHEEL_TICK_NS, 0, &mut budget)
+        .unwrap();
+    let mut no_growth = AllocBudget::fail_on(1);
+    assert_eq!(
+        wheel.advance_to(beyond + 1, &mut fired, &mut no_growth),
+        Ok(0)
+    );
+    assert_eq!(no_growth.allocations, 0);
+    assert_eq!(wheel.cancel_region(3), 1);
+    assert_eq!(wheel.cancel(future), Err(TimerError::StaleHandle));
+
+    // Refuse each successive allocation until the whole operation fits.
+    // The model is a sorted list independent of the wheel's tier selection.
+    for fail_at in 1..=32 {
+        let mut wheel = CpuTimerWheel::try_new(0, &mut budget).unwrap();
+        let mut out = FallibleVec::try_with_capacity(1, &mut budget).unwrap();
+        let first = wheel.arm(1, 0, 0, 0, &mut budget).unwrap();
+        wheel.advance_to(0, &mut out, &mut budget).unwrap();
+        let cancelled = wheel
+            .arm(1, 1, 255 * WHEEL_TICK_NS, 0, &mut budget)
+            .unwrap();
+        wheel.cancel(cancelled).unwrap();
+        let mut model = Vec::new();
+        for (i, tick) in [
+            1_u64 << 32,
+            256,
+            255,
+            256,
+            1,
+            0,
+            1 << 16,
+            1 << 24,
+            2,
+            3,
+            4,
+            256,
+            256,
+            256,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let deadline = tick * WHEEL_TICK_NS;
+            let handle = wheel.arm(2, i as u64, deadline, 0, &mut budget).unwrap();
+            model.push((deadline, handle, i as u64));
+        }
+        model.sort_by_key(|(deadline, handle, _)| (*deadline, handle.slot));
+        assert_eq!(wheel.cancel(cancelled), Err(TimerError::StaleHandle));
+        let result = wheel.advance_to(beyond, &mut out, &mut AllocBudget::fail_on(fail_at));
+        if result == Err(TimerError::OutOfMemory) {
+            assert_eq!(out.len(), 1, "partial delivery at allocation {fail_at}");
+            assert_eq!(wheel.now_ns(), 0);
+            assert_eq!(wheel.active_count(), model.len());
+            wheel.verify_invariants().unwrap();
+            assert_eq!(
+                wheel.advance_to(beyond, &mut out, &mut budget),
+                Ok(model.len())
+            );
+        } else {
+            assert_eq!(result, Ok(model.len()));
+        }
+        assert_eq!(out.as_slice()[0].handle, first);
+        let observed: Vec<_> = out.as_slice()[1..]
+            .iter()
+            .map(|t| (t.deadline_ns, t.handle, t.key))
+            .collect();
+        assert_eq!(observed, model, "retry at allocation {fail_at}");
+        assert_eq!(wheel.advance_to(beyond, &mut out, &mut budget), Ok(0));
+        assert!(wheel.is_idle());
+        if result.is_ok() {
+            return;
+        }
+    }
+    panic!("timer allocation campaign never reached successful delivery");
+}
+
+fn check_port_retry() {
+    use fos_nucleus_sched::port::{PortTable, Signals, SyncPrimError, TriggerMode};
+    let mut budget = AllocBudget::unlimited();
+    let mut port = PortTable::new();
+    let (slot, generation) = port.create_event(&mut budget).unwrap();
+    port.update_signals(slot, generation, Signals::READABLE, Signals::NONE)
+        .unwrap();
+    let bind = |port: &mut PortTable, b: &mut AllocBudget| {
+        port.bind(
+            slot,
+            generation,
+            17,
+            Signals::READABLE,
+            TriggerMode::OneShot,
+            b,
+        )
+    };
+    assert_eq!(
+        bind(&mut port, &mut AllocBudget::fail_on(1)),
+        Err(SyncPrimError::OutOfMemory)
+    );
+    assert_eq!(port.port_wait(), Err(SyncPrimError::WouldBlock));
+    bind(&mut port, &mut budget).unwrap();
+    let packet = port.port_wait().unwrap();
+    assert_eq!((packet.seq, packet.key, packet.edge_count), (1, 17, 1));
+    assert_eq!(port.port_wait(), Err(SyncPrimError::WouldBlock));
+    port.bind(
+        slot,
+        generation,
+        18,
+        Signals::WRITABLE,
+        TriggerMode::LevelTriggered,
+        &mut budget,
+    )
+    .unwrap();
+    port.update_signals(slot, generation, Signals::WRITABLE, Signals::NONE)
+        .unwrap();
+    let level = port.port_wait().unwrap();
+    assert_eq!((level.seq, level.key, level.edge_count), (2, 18, 0));
+
+    // Two toggles before consumption must not move the first one-shot
+    // behind another binding or merge a later assertion into it.
+    let mut port = PortTable::new();
+    let (obj, generation) = port.create_event(&mut budget).unwrap();
+    let mask = Signals::READABLE.union(Signals::WRITABLE);
+    for (key, mode) in [(1, TriggerMode::OneShot), (2, TriggerMode::EdgeTriggered)] {
+        port.bind(obj, generation, key, mask, mode, &mut budget)
+            .unwrap();
+    }
+    port.update_signals(obj, generation, Signals::READABLE, Signals::NONE)
+        .unwrap();
+    port.update_signals(obj, generation, Signals::WRITABLE, Signals::READABLE)
+        .unwrap();
+    let first = port.port_wait().unwrap();
+    assert_eq!(
+        (first.key, first.seq, first.edge_count, first.observed),
+        (1, 1, 1, Signals::READABLE)
+    );
+    let edges = port.port_wait().unwrap();
+    assert_eq!(
+        (edges.key, edges.seq, edges.edge_count, edges.observed),
+        (2, 3, 2, mask)
+    );
+    assert_eq!(port.port_wait(), Err(SyncPrimError::WouldBlock));
+    port.bind(obj, generation, 1, mask, TriggerMode::OneShot, &mut budget)
+        .unwrap();
+    let rebound = port.port_wait().unwrap();
+    assert_eq!(
+        (rebound.key, rebound.seq, rebound.observed),
+        (1, 4, Signals::WRITABLE)
+    );
+}
+
+fn check_wait_retries() {
+    use fos_nucleus_collections::FallibleVec;
+    use fos_nucleus_sched::port::{SyncPrimError, WaitKey, WaitOutcome, WaitTable};
+    let key = |id, offset| WaitKey::Shared {
+        memory_object_id: id,
+        offset,
+    };
+    let src = key(9, 0);
+    let mut budget = AllocBudget::unlimited();
+    let mut plain = WaitTable::try_new(&mut budget).unwrap();
+    let mut prefix = FallibleVec::try_with_capacity(1, &mut budget).unwrap();
+    prefix.try_push(42, &mut budget).unwrap();
+    for id in 1..=5 {
+        plain.wait(id, src, 1, 1, None, None, &mut budget).unwrap();
+    }
+    assert_eq!(
+        plain.wake(
+            src,
+            usize::MAX,
+            0,
+            &mut prefix,
+            &mut AllocBudget::fail_on(1)
+        ),
+        Err(SyncPrimError::OutOfMemory)
+    );
+    assert_eq!(prefix.as_slice(), &[42]);
+    assert_eq!(plain.active_waiters(), 5);
+    plain.verify_invariants().unwrap();
+    assert_eq!(
+        plain.wake(src, usize::MAX, 0, &mut prefix, &mut budget),
+        Ok(5)
+    );
+    assert_eq!(prefix.as_slice(), &[42, 1, 2, 3, 4, 5]);
+
+    assert_ne!(src.bucket_index(), key(10, 0).bucket_index());
+    assert_eq!(src.bucket_index(), key(9, 4096).bucket_index());
+    for dst in [key(10, 0), key(9, 4096)] {
+        for fail_at in 1..=8 {
+            let mut table = WaitTable::try_new(&mut budget).unwrap();
+            let mut out = FallibleVec::new();
+            let mut tickets = Vec::new();
+            for id in 0..8 {
+                let deadline = if id == 0 { 10 } else { 50 };
+                tickets.push(
+                    table
+                        .wait(id, src, 1, 1, Some(deadline), Some((99, 3)), &mut budget)
+                        .unwrap(),
+                );
+            }
+            table.wait(99, dst, 1, 1, None, None, &mut budget).unwrap();
+            let run = |t: &mut WaitTable, ids: &mut FallibleVec<u64>, b: &mut AllocBudget| {
+                t.wake_and_requeue(src, true, dst, true, 1, 5, 10, ids, b)
+            };
+            let result = run(&mut table, &mut out, &mut AllocBudget::fail_on(fail_at));
+            if result == Err(SyncPrimError::OutOfMemory) {
+                assert_eq!(
+                    table.active_waiters(),
+                    9,
+                    "partial settlement at allocation {fail_at}"
+                );
+                assert!(out.is_empty());
+                assert_eq!(out.capacity(), 0);
+                for &ticket in &tickets {
+                    assert_eq!(table.waiter_key(ticket), Ok(src));
+                    assert_eq!(table.waiter_outcome(ticket), Ok(None));
+                    assert_eq!(table.active_donation(ticket), Ok(Some((99, 3))));
+                }
+                table.verify_invariants().unwrap();
+                assert_eq!(run(&mut table, &mut out, &mut budget), Ok((1, 5)));
+            } else {
+                assert_eq!(result, Ok((1, 5)));
+            }
+            assert_eq!(
+                table.waiter_outcome(tickets[0]),
+                Ok(Some(WaitOutcome::TimedOut))
+            );
+            assert_eq!(table.waiter_deadline(tickets[2]), Ok(Some(50)));
+            assert_eq!(table.active_donation(tickets[2]), Ok(Some((99, 3))));
+            assert_eq!(
+                table.settle_cancel(tickets[1]),
+                Err(SyncPrimError::AlreadySettled)
+            );
+            assert_eq!(table.settle_cancel(tickets[3]), Ok(3));
+            table.verify_invariants().unwrap();
+            assert_eq!(
+                table.wake(dst, usize::MAX, 20, &mut out, &mut budget),
+                Ok(5)
+            );
+            assert_eq!(
+                table.wake(src, usize::MAX, 20, &mut out, &mut budget),
+                Ok(1)
+            );
+            assert_eq!(out.as_slice(), &[1, 99, 2, 4, 5, 6, 7]);
+            assert_eq!(table.active_waiters(), 0);
+            table.verify_invariants().unwrap();
+            if result.is_ok() {
+                break;
+            }
+            assert!(fail_at < 8, "requeue allocation campaign never succeeded");
+        }
+    }
 }

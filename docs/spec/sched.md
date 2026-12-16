@@ -71,7 +71,20 @@ it before touching any other CPU.
      then `Timed`, then at most half the cold end of `Ready`, never stealing
      pinned, direct-switch, leased-core, or team threads.
   7. Compute the tickless next deadline as the minimum of slice expiry, earliest
-     timed deadline, and earliest finalizer deadline.
+     timed deadline, earliest finalizer deadline and the local wheel's
+     slack-coalesced shot. An idle CPU with an armed timer still has a deadline.
+* **One-shot timers (NUC.10, §§8.10 and 10.5).** At the deferred scheduler
+  boundary each CPU owns a wheel and a port. Arm funds a binding for the
+  timer's generation and region before publishing the handle. On a monotonic
+  tick, publish one SIGNALLED packet per expiry in deadline then slot order.
+  Cancellation invalidates a live generation. A late cancellation cannot
+  withdraw a fired packet. Taking a packet retires its binding. Region teardown
+  discards both armed timers and unread packets for that region. No timer work
+  allocates inside the interrupt handler. This kernel path covers one-shot
+  timers only. Periodic timers and user ABI bindings remain separate.
+* **One-shot port bindings.** Latch the first matching assertion, including
+  the observed mask and sequence, until consumption. Later transitions can
+  accumulate on an edge-triggered binding but cannot alter a latched one-shot.
 * **Slot handoff (DEC-60, `fos-5gru`):** A concurrency-capped group assigns
   exclusive `(slot_id, generation)` tokens. Relinquishment enters a pending state
   and invalidates the prior generation; simultaneous dispatch into a relinquishing
@@ -109,6 +122,8 @@ hold lists at quiescent boundaries, and donated-budget non-throttling.
   thread state; the caller retries or falls back to local placement.
 * Fallible container growth failures under `AllocBudget` return
   `SchedError::OutOfMemory` with zero partial queue publication.
+* Refuse a backward timer tick before charging a thread or publishing any
+  signals. Retrying an already accounted tick cannot charge elapsed time twice.
 * For the NUC.10 timer wheel and NUC.22 notification queues, an allocation
   refusal leaves the caller's output, clock, active handles, wait outcomes,
   keys, donations and packet sequence unchanged. Internal storage may grow

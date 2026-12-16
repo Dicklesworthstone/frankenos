@@ -47,6 +47,7 @@ pub enum TimerError {
     InvalidHandle,
     StaleHandle,
     GenerationExhausted,
+    SequenceExhausted,
     ClockRegression,
     InvariantViolation(&'static str),
 }
@@ -399,8 +400,9 @@ impl CpuTimerWheel {
                 continue;
             }
             if top.deadline_ns <= horizon_ns {
-                let entry = self.overflow_heap.pop().unwrap();
-                self.near_heap.try_push(entry, budget)?;
+                // Keep the only live copy in overflow until the push succeeds.
+                self.near_heap.try_push(top, budget)?;
+                self.overflow_heap.pop();
             } else {
                 break;
             }
@@ -414,32 +416,24 @@ impl CpuTimerWheel {
                     mask &= mask - 1;
                     let slot = word_idx * 64 + bit;
                     let bidx = Self::bucket_index(level, slot);
-                    let mut remaining = FallibleVec::new();
-                    let mut promoted = FallibleVec::new();
-                    let bucket_len = self.wheel.as_slice()[bidx].len();
-                    for i in 0..bucket_len {
-                        let e = self.wheel.as_slice()[bidx].as_slice()[i];
-                        if !self.is_entry_live(e) {
-                            continue;
+                    // Buckets are unordered. Remove each entry only after its
+                    // transfer, so a later refusal cannot duplicate it on retry.
+                    let mut i = 0;
+                    while let Some(&entry) = self.wheel.as_slice()[bidx].get(i) {
+                        if self.is_entry_live(entry) {
+                            if entry.deadline_ns > horizon_ns {
+                                i += 1;
+                                continue;
+                            }
+                            self.near_heap.try_push(entry, budget)?;
                         }
-                        if e.deadline_ns <= horizon_ns {
-                            promoted
-                                .try_push(e, budget)
-                                .map_err(|_| TimerError::OutOfMemory)?;
-                        } else {
-                            remaining
-                                .try_push(e, budget)
-                                .map_err(|_| TimerError::OutOfMemory)?;
-                        }
+                        self.wheel
+                            .get_mut(bidx)
+                            .ok_or(TimerError::InvariantViolation("wheel bucket OOB"))?
+                            .try_swap_remove(i)
+                            .map_err(|_| TimerError::InvariantViolation("missing wheel entry"))?;
                     }
-                    for &e in promoted.as_slice() {
-                        self.near_heap.try_push(e, budget)?;
-                    }
-                    let empty_now = remaining.is_empty();
-                    if let Some(bucket) = self.wheel.get_mut(bidx) {
-                        *bucket = remaining;
-                    }
-                    if empty_now {
+                    if self.wheel.as_slice()[bidx].is_empty() {
                         self.clear_bitmap(level, slot);
                     }
                 }
@@ -511,9 +505,20 @@ impl CpuTimerWheel {
         if new_now_ns < self.now_ns {
             return Err(TimerError::ClockRegression);
         }
-        self.now_ns = new_now_ns;
         self.promote_due_into_near(new_now_ns, budget)?;
 
+        // Advancing time and publishing expiries form one observable batch.
+        // Ignore cancelled generations when funding the caller's output.
+        let due = self
+            .near_heap
+            .items
+            .as_slice()
+            .iter()
+            .filter(|entry| entry.deadline_ns <= new_now_ns && self.is_entry_live(**entry))
+            .count();
+        out.try_reserve(due, budget)
+            .map_err(|_| TimerError::OutOfMemory)?;
+        self.now_ns = new_now_ns;
         let mut fired = 0usize;
         while let Some(top) = self.near_heap.peek() {
             if !self.is_entry_live(top) {
@@ -524,7 +529,7 @@ impl CpuTimerWheel {
                 break;
             }
             let slot = self.slots.as_slice()[top.slot as usize];
-            // Push output BEFORE popping & releasing so OutOfMemory never drops a due timer!
+            // The reservation covers every live entry through new_now_ns.
             out.try_push(
                 FiredTimer {
                     handle: TimerHandle {
@@ -550,9 +555,33 @@ impl CpuTimerWheel {
     /// Independent structural invariant check on the timer wheel.
     pub fn verify_invariants(&self) -> Result<(), TimerError> {
         let mut armed = 0usize;
-        for slot in self.slots.as_slice() {
+        for (index, slot) in self.slots.as_slice().iter().enumerate() {
             if slot.state == SlotState::Armed {
                 armed += 1;
+                let entries = self
+                    .near_heap
+                    .items
+                    .as_slice()
+                    .iter()
+                    .chain(self.overflow_heap.items.as_slice())
+                    .chain(
+                        self.wheel
+                            .as_slice()
+                            .iter()
+                            .flat_map(|bucket| bucket.as_slice()),
+                    );
+                let copies = entries
+                    .filter(|entry| {
+                        entry.slot as usize == index
+                            && entry.generation == slot.generation
+                            && entry.deadline_ns == slot.deadline_ns
+                    })
+                    .count();
+                if copies != 1 {
+                    return Err(TimerError::InvariantViolation(
+                        "armed generation must be queued exactly once",
+                    ));
+                }
                 if slot.deadline_ns.saturating_add(slot.slack_ns) < self.now_ns {
                     // Note: caller may hold an un-advanced deadline only if `advance_to` wasn't called yet;
                     // after `advance_to(now)`, zero armed timers may have `deadline_ns <= now_ns`!

@@ -17,6 +17,8 @@ pub mod timer;
 
 use fos_frame_sync::{AllocBudget, CpuLockState, LockClass, MpscInbox, SyncError, YieldHook};
 use fos_nucleus_collections::{CollectionError, FallibleMap, FallibleVec};
+use port::{PortPacket, TimerPort};
+use timer::{TimerError, TimerHandle};
 
 /// Fixed priority levels (`0..=7`, higher integer = higher priority, §8.2).
 pub const PRIORITY_LEVELS: usize = 8;
@@ -51,6 +53,14 @@ pub type GroupId = u64;
 pub type RegionId = usize;
 pub type SlotId = usize;
 pub type SlotRelinquishToken = (GroupId, SlotId, u64);
+
+/// Wheel slots and generations are local to one CPU. Keep the owner with
+/// the token so an equal slot on a different CPU cannot be cancelled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScheduledTimer {
+    cpu: CpuId,
+    handle: TimerHandle,
+}
 
 const WAKE_THREAD_BITS: u32 = 40;
 const WAKE_THREAD_MASK: u64 = (1u64 << WAKE_THREAD_BITS) - 1;
@@ -89,6 +99,16 @@ pub enum SchedError {
     FinalizerOvercommitted,
     DuplicateTicketDebit,
     BudgetExhausted,
+    Timer(TimerError),
+}
+
+impl From<TimerError> for SchedError {
+    fn from(err: TimerError) -> Self {
+        match err {
+            TimerError::OutOfMemory => Self::OutOfMemory,
+            other => Self::Timer(other),
+        }
+    }
 }
 
 impl From<CollectionError> for SchedError {
@@ -466,6 +486,9 @@ pub struct CpuRunQueue {
     pub idle: bool,
     pub now_ns: u64,
     pub slice_deadline_ns: Option<u64>,
+    // Allocated on the first arm. CPUs with no timers never need the
+    // wheel's 1024 buckets, including during early boot.
+    timers: Option<TimerPort>,
     pub finalizers: FallibleVec<FinalizerWork>,
     pub finalizer_served_ns: u64,
     pub total_dispatched_ns: u64,
@@ -491,6 +514,7 @@ impl CpuRunQueue {
             idle: true,
             now_ns: 0,
             slice_deadline_ns: None,
+            timers: None,
             finalizers: FallibleVec::new(),
             finalizer_served_ns: 0,
             total_dispatched_ns: 0,
@@ -987,7 +1011,7 @@ impl Scheduler {
         };
         t.last_cpu = cpu;
         t.on_queue_cpu = None;
-        let next_deadline = self.compute_next_deadline(cpu);
+        let next_deadline = self.compute_next_deadline(cpu)?;
         Ok(DispatchAction::Switch {
             from: prev_cur,
             to: tid,
@@ -1379,9 +1403,57 @@ impl Scheduler {
         Ok((charge, event))
     }
 
-    /// Tickless timer interrupt handler for `cpu`: charges elapsed runtime, drains
-    /// remote inbox, rebalances if due, preempts if slice expired or outranked, and
-    /// returns the next `DispatchAction` + tickless deadline (§8.10).
+    /// Register a region-owned one-shot signal on the local timer port.
+    /// Recheck `compute_next_deadline` before parking or returning to the caller.
+    pub fn arm_timer(
+        &mut self,
+        cpu: CpuId,
+        region: RegionId,
+        key: u64,
+        deadline_ns: u64,
+        slack_ns: u64,
+        budget: &mut AllocBudget,
+    ) -> Result<ScheduledTimer, SchedError> {
+        let rq = self.cpu_mut(cpu)?;
+        let timers = match &mut rq.timers {
+            Some(timers) => timers,
+            None => rq.timers.insert(TimerPort::try_new(rq.now_ns, budget)?),
+        };
+        let handle = timers.arm(region, key, deadline_ns, slack_ns, budget)?;
+        Ok(ScheduledTimer { cpu, handle })
+    }
+
+    /// A delivered signal belongs to the port even after the wheel slot is reused.
+    pub fn cancel_timer(&mut self, timer: ScheduledTimer) -> Result<(), SchedError> {
+        self.cpu_mut(timer.cpu)?
+            .timers
+            .as_mut()
+            .ok_or(TimerError::InvalidHandle)?
+            .cancel(timer.handle)?;
+        Ok(())
+    }
+
+    /// Quiesce armed timers and unread signals for a retiring region, one
+    /// CPU at a time. Return the number of registrations retired.
+    pub fn cancel_region_timers(&mut self, region: RegionId) -> usize {
+        let mut retired = 0;
+        for cpu in 0..self.cpus.len() {
+            if let Some(timers) = self.cpus.get_mut(cpu).and_then(|rq| rq.timers.as_mut()) {
+                retired += timers.cancel_region(region);
+            }
+        }
+        retired
+    }
+
+    pub fn take_timer_packet(&mut self, cpu: CpuId) -> Result<Option<PortPacket>, SchedError> {
+        match &mut self.cpu_mut(cpu)?.timers {
+            Some(timers) => Ok(timers.take()?),
+            None => Ok(None),
+        }
+    }
+
+    /// Deferred timer work for `cpu`. Signal expiries, charge elapsed runtime,
+    /// drain the inbox and dispatch with the next tickless deadline (§8.10).
     pub fn on_timer_tick(
         &mut self,
         cpu: CpuId,
@@ -1389,9 +1461,14 @@ impl Scheduler {
         budget: &mut AllocBudget,
         hook: &dyn YieldHook,
     ) -> Result<TickOutcome, SchedError> {
-        let prev_now = self.cpu(cpu)?.now_ns;
-        let elapsed = now_ns.saturating_sub(prev_now);
-        self.cpu_mut(cpu)?.now_ns = now_ns;
+        let rq = self.cpu_mut(cpu)?;
+        let elapsed = now_ns
+            .checked_sub(rq.now_ns)
+            .ok_or(TimerError::ClockRegression)?;
+        if let Some(timers) = &mut rq.timers {
+            timers.advance_to(now_ns, budget)?;
+        }
+        rq.now_ns = now_ns;
         let (charged_ns, budget_event) = self.charge_running(cpu, elapsed)?;
         if now_ns.saturating_sub(self.last_rebalance_ns) >= BALANCE_INTERVAL_NS {
             self.rebalance(now_ns, budget)?;
@@ -1458,7 +1535,7 @@ impl Scheduler {
                 return self.activate_thread(cpu, Some(cur_tid), next_tid, budget, hook);
             }
             let lane = self.thread(cur_tid)?.lane.kind();
-            let next_deadline = self.compute_next_deadline(cpu);
+            let next_deadline = self.compute_next_deadline(cpu)?;
             return Ok(DispatchAction::Continue {
                 thread: cur_tid,
                 lane,
@@ -1471,10 +1548,10 @@ impl Scheduler {
         }
 
         // No eligible work -> idle (recheck inbox was already drained above).
-        let next_deadline = self.compute_next_deadline(cpu);
         let rq = self.cpus.get_mut(cpu).ok_or(SchedError::InvalidCpu)?;
         rq.idle = true;
         rq.slice_deadline_ns = None;
+        let next_deadline = self.compute_next_deadline(cpu)?;
         Ok(DispatchAction::Idle {
             from: prev_cur,
             next_deadline_ns: next_deadline,
@@ -1981,7 +2058,7 @@ impl Scheduler {
             t.in_cancel_cohort = false;
         }
 
-        let next_deadline = self.compute_next_deadline(cpu);
+        let next_deadline = self.compute_next_deadline(cpu)?;
         Ok(DispatchAction::Switch {
             from,
             to: tid,
@@ -2104,9 +2181,13 @@ impl Scheduler {
         Ok(None)
     }
 
-    fn compute_next_deadline(&self, cpu: CpuId) -> Option<u64> {
-        let rq = self.cpus.as_slice().get(cpu)?;
-        let mut earliest = rq.slice_deadline_ns;
+    /// A due shot is immediate, even if finalizer work advanced the CPU clock.
+    pub fn compute_next_deadline(&self, cpu: CpuId) -> Result<Option<u64>, SchedError> {
+        let rq = self.cpu(cpu)?;
+        let mut earliest = match &rq.timers {
+            Some(timers) => timers.next_shot_ns(rq.slice_deadline_ns),
+            None => rq.slice_deadline_ns,
+        };
         for &tid in rq.local_threads.as_slice() {
             if let Some(t) = self.threads.get(&tid)
                 && let Lane::Timed { deadline_ns, .. } = t.lane
@@ -2119,7 +2200,7 @@ impl Scheduler {
                 earliest = Some(earliest.map_or(fin.deadline_ns, |e| e.min(fin.deadline_ns)));
             }
         }
-        earliest
+        Ok(earliest.map(|deadline| deadline.max(rq.now_ns)))
     }
 }
 
