@@ -16,14 +16,14 @@ use fos_frame_api::trap::{
 };
 pub use fos_frame_api::trap::{UserEntry, UserStep, UserStop};
 pub use fos_frame_mm::{BootPages, HEAP_BYTES as HEAP_SIZE, HEAP_PAGES};
-use fos_frame_pci::{Arp, Device, Disk, Nic, SECTOR};
+use fos_frame_pci::{Arp, Console, Device, Disk, Nic, SECTOR};
 use fos_frame_sync::{AllocBudget, NoopYield};
 use fos_nucleus_object::{
     HandleValue, ObjectError, RegionId, RegionPhase, Rights, TableId, TransferSpec,
 };
 use fos_nucleus_region::block_ring::{
-    self, BlockBackend, BlockDeviceRuntime, BlockError, BlockOp, BlockSqe, BlockStatus, IoPriority,
-    SQE_FLAG_FUA, VOL_RIGHT_FLUSH, VOL_RIGHT_READ, VOL_RIGHT_WRITE,
+    self, BlockBackend, BlockDeviceRuntime, BlockError, BlockOp, BlockSqe, BlockStatus,
+    GptPartitionSpec, IoPriority, SQE_FLAG_FUA, VOL_RIGHT_FLUSH, VOL_RIGHT_READ, VOL_RIGHT_WRITE,
 };
 use fos_nucleus_region::bootfs::{BOOTFS_PAGE_SIZE, BootfsArchive, SealedBootfsObject};
 use fos_nucleus_region::gateway::{
@@ -88,6 +88,10 @@ impl<D: Device + ?Sized> virtio_pci::Regs for &Borrowed<'_, D> {
         let got = self.device.borrow_mut().write(pa, width as u8, value);
         self.check(got, ());
     }
+
+    fn wait_interrupt(&mut self) -> Option<u64> {
+        self.device.borrow_mut().wait_interrupt()
+    }
 }
 
 impl<D: Device + ?Sized> virtio_ring_io::RingMemory for &Borrowed<'_, D> {
@@ -137,6 +141,7 @@ fn claimed_layout(claim: &fos_frame_pci::Claim) -> Option<(virtio_pci::Layout, b
 const fn probe_reason(e: ProbeError) -> &'static str {
     match e {
         ProbeError::Timeout => "probe_timeout",
+        ProbeError::NoInterrupt => "probe_no_interrupt",
         ProbeError::Transport(_) => "probe_transport",
         ProbeError::Ring(_) => "probe_ring",
         ProbeError::BlockStatus(_) => "probe_status",
@@ -210,12 +215,16 @@ pub fn write_boot_data<B: BlockBackend<SECTOR>>(
         BlockError::Backend(_) => "data_device",
         _ => "data_gpt",
     })?;
-    let Some(data) = parts
-        .as_slice()
-        .iter()
-        .find(|p| p.type_guid == DATA_TYPE)
-        .copied()
-    else {
+    write_data_partition(backend, parts.as_slice(), record, budget)
+}
+
+fn write_data_partition<B: BlockBackend<SECTOR>>(
+    backend: &mut B,
+    parts: &[GptPartitionSpec],
+    record: &[u8; SECTOR],
+    budget: &mut AllocBudget,
+) -> Result<Option<(u64, u64)>, &'static str> {
+    let Some(data) = parts.iter().find(|p| p.type_guid == DATA_TYPE) else {
         return Ok(None);
     };
     let mut blockd = BlockDeviceRuntime::<SECTOR, _>::with_backend(1, 0, ByRef(backend), 1)
@@ -275,10 +284,12 @@ pub fn write_boot_data<B: BlockBackend<SECTOR>>(
         return Err("data_flush");
     }
     let mut back = [0; SECTOR];
-    blockd
+    let readback = blockd
         .submit_read(0, sqe(BlockOp::Read, 0, 0, 3), &mut back, budget)
         .map_err(|_| "data_readback")?;
-    if back != *record {
+    if (readback.status, readback.bytes_transferred) != (BlockStatus::Ok, SECTOR as u32)
+        || back != *record
+    {
         return Err("data_readback");
     }
     let (_, beyond) = blockd
@@ -308,6 +319,7 @@ pub type BootVolume = (u64, u64, [u8; SECTOR], Option<u64>);
 /// The data partition the boot path wrote: its first block, its length in
 /// blocks, and the record written as its first block.
 pub type DataVolume = (u64, u64, [u8; SECTOR]);
+type DataWrite = Result<Option<DataVolume>, &'static str>;
 
 const fn reread_reason(e: EspError) -> &'static str {
     match e {
@@ -332,12 +344,24 @@ pub fn read_boot_volume<B: BlockBackend<SECTOR>>(
     bootfs: Option<(&mut BootfsArchive, SealedBootfsObject)>,
     budget: &mut AllocBudget,
 ) -> Result<BootVolume, &'static str> {
-    let parts = block_ring::read_gpt(backend, budget).map_err(|e| match e {
+    let parts = block_ring::read_gpt(backend, budget).map_err(volume_error)?;
+    read_esp(backend, parts.as_slice(), bootfs, budget)
+}
+
+fn volume_error(error: BlockError) -> &'static str {
+    match error {
         BlockError::Backend(_) => "volume_device",
         _ => "volume_gpt",
-    })?;
+    }
+}
+
+fn read_esp<B: BlockBackend<SECTOR>>(
+    backend: &mut B,
+    parts: &[GptPartitionSpec],
+    bootfs: Option<(&mut BootfsArchive, SealedBootfsObject)>,
+    budget: &mut AllocBudget,
+) -> Result<BootVolume, &'static str> {
     let esp = parts
-        .as_slice()
         .iter()
         .find(|p| p.type_guid == ESP_TYPE)
         .copied()
@@ -401,25 +425,28 @@ pub fn read_boot_volume<B: BlockBackend<SECTOR>>(
     let Some((archive, file)) = bootfs else {
         return Ok((esp.first_lba, esp.block_count(), first, None));
     };
-    let mut read = |lba, out: &mut [u8; SECTOR]| match blockd.submit_read(
-        0,
-        sqe(BlockOp::Read, lba, 4),
-        out,
-        budget,
-    ) {
+    let mut read_sector = |lba, out: &mut [u8; SECTOR], budget: &mut AllocBudget| match blockd
+        .submit_read(0, sqe(BlockOp::Read, lba, 4), out, budget)
+    {
         Ok(c) if (c.status, c.bytes_transferred) == (BlockStatus::Ok, SECTOR as u32) => Ok(()),
         _ => Err(EspError::Read),
     };
     let fat = Fat16::parse(&first, volume.block_count).map_err(reread_reason)?;
-    let entry = fat.find(&BOOTFS_PATH, &mut read).map_err(reread_reason)?;
+    let entry = fat
+        .find(&BOOTFS_PATH, &mut |lba, out| read_sector(lba, out, budget))
+        .map_err(reread_reason)?;
     if u64::from(entry.size) != archive.total_size() {
         return Err("reread_size");
     }
     let mut at = None;
     for index in 0..file.page_count {
-        let offset = file.body_offset + u64::from(index) * BOOTFS_PAGE_SIZE as u64;
+        let offset = file
+            .body_offset
+            .checked_add(u64::from(index) * BOOTFS_PAGE_SIZE as u64)
+            .ok_or("reread_size")?;
         let offset = u32::try_from(offset).map_err(|_| "reread_size")?;
         let mut blocks = [0; BOOTFS_PAGE_SIZE / SECTOR];
+        let mut read = |lba, out: &mut [u8; SECTOR]| read_sector(lba, out, budget);
         fat.blocks(entry, offset, &mut blocks, &mut read)
             .map_err(reread_reason)?;
         let mut page = [0; BOOTFS_PAGE_SIZE];
@@ -427,7 +454,7 @@ pub fn read_boot_volume<B: BlockBackend<SECTOR>>(
             read(block, bytes).map_err(reread_reason)?;
         }
         archive
-            .verify_and_fault_page(&file, index, &page, &mut AllocBudget::unlimited())
+            .verify_and_fault_page(&file, index, &page, budget)
             .map_err(|_| "reread_hash")?;
         at = at.or(Some(blocks[0]));
     }
@@ -437,6 +464,24 @@ pub fn read_boot_volume<B: BlockBackend<SECTOR>>(
         first,
         Some(at.ok_or("reread_size")?),
     ))
+}
+
+/// Use the same verified partition table for both volumes. A later table
+/// must not redirect the data write onto the ESP we just read.
+fn boot_volumes<B: BlockBackend<SECTOR>>(
+    backend: &mut B,
+    bootfs: Option<(&mut BootfsArchive, SealedBootfsObject)>,
+    budget: &mut AllocBudget,
+    permit_write: impl FnOnce(&B) -> Result<(), &'static str>,
+) -> Result<(BootVolume, DataWrite), &'static str> {
+    let parts = block_ring::read_gpt(backend, budget).map_err(volume_error)?;
+    let volume = read_esp(backend, parts.as_slice(), bootfs, budget)?;
+    let data = permit_write(backend).and_then(|()| {
+        let record = data_record(&volume.2);
+        write_data_partition(backend, parts.as_slice(), &record, budget)
+            .map(|d| d.map(|(first, blocks)| (first, blocks, record)))
+    });
+    Ok((volume, data))
 }
 
 /// Read the disk Frame lent, through Nucleus's virtio-blk probe and then
@@ -633,12 +678,108 @@ pub fn gateway_reply(mac: [u8; 6], frame: &[u8]) -> Result<[u8; 6], &'static str
     }
 }
 
+/// Polls the console line may take before the write is refused.
+pub const CONSOLE_POLLS: u32 = 50_000_000;
+/// Room for the longest console line: the fixed text, an architecture name
+/// and a 64-byte attempt.
+pub const CONSOLE_LINE: usize = 128;
+
+/// The boot path's first console line, `FOS_CONSOLE:line arch=<arch>
+/// attempt=<attempt> ok` and a newline, or `None` for an attempt Frame
+/// would not print either: 1 to 64 bytes of letters, digits and `._:/-`.
+pub fn console_line(arch: &str, attempt: &str) -> Option<([u8; CONSOLE_LINE], usize)> {
+    let printable = (1..=64).contains(&attempt.len())
+        && attempt
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-'));
+    if !printable {
+        return None;
+    }
+    let mut line = LineBuf {
+        bytes: [0; CONSOLE_LINE],
+        len: 0,
+    };
+    writeln!(line, "FOS_CONSOLE:line arch={arch} attempt={attempt} ok").ok()?;
+    Some((line.bytes, line.len))
+}
+
+/// A fixed buffer that refuses, rather than truncates, what does not fit.
+struct LineBuf {
+    bytes: [u8; CONSOLE_LINE],
+    len: usize,
+}
+
+impl Write for LineBuf {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let end = self.len.checked_add(s.len()).ok_or(core::fmt::Error)?;
+        self.bytes
+            .get_mut(self.len..end)
+            .ok_or(core::fmt::Error)?
+            .copy_from_slice(s.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
+
+/// Print the boot path's first line on the claimed console through
+/// Nucleus's console probe, with bus mastering on only for that write, and
+/// record on the loan the bytes the device took, or why none were.
+pub fn write_boot_console(
+    console: &mut dyn Console,
+    arch: &str,
+    attempt: &str,
+    polls: u32,
+) -> Result<(), &'static str> {
+    let Some((bytes, len)) = console_line(arch, attempt) else {
+        console.record_printed(Err("console_line"));
+        return Err("console_line");
+    };
+    let line = bytes.get(..len).unwrap_or_default();
+    let printed = print_console(console, line, polls);
+    console.record_printed(printed.map(|()| line));
+    printed
+}
+
+fn print_console(console: &mut dyn Console, line: &[u8], polls: u32) -> Result<(), &'static str> {
+    let Some((layout, reached)) = claimed_layout(console.claim()) else {
+        return Err("console_layout");
+    };
+    if !reached {
+        return Err("console_unmapped");
+    }
+    let [desc, avail, used, buffer] = console.pages();
+    let frames = ProbeFrames {
+        desc,
+        avail,
+        used,
+        buffer,
+    };
+    if console.bus_master(true).is_err() {
+        return Err("console_bus_master");
+    }
+    let port = Borrowed::new(&mut *console);
+    let (mut regs, mut mem) = (&port, &port);
+    let wrote = virtio_ring_io::write_console(&layout, &mut regs, &mut mem, frames, line, polls);
+    let refused = port.refused.get();
+    let stopped = console.bus_master(false);
+    if wrote == Err(ProbeError::FramesPoisoned) || stopped.is_err() {
+        console.poison();
+    }
+    if stopped.is_err() {
+        return Err("console_bus_master");
+    }
+    if refused {
+        return Err("console_refused");
+    }
+    wrote.map_err(probe_reason)
+}
+
 /// What one disk loan gives the boot path: sector 0, the boot volume, and
 /// the data partition written (first block, blocks, the record) if any.
 struct Session {
     read: Result<(u64, [u8; SECTOR]), &'static str>,
     volume: Result<BootVolume, &'static str>,
-    data: Result<Option<DataVolume>, &'static str>,
+    data: DataWrite,
 }
 
 impl Session {
@@ -673,11 +814,32 @@ fn read_disk(
     if disk.bus_master(true).is_err() {
         return both("disk_bus_master");
     }
+    // The first read completes by the MSI-X entry Frame routed, if any;
+    // every later one polls.
+    let entry = disk.msix_entry();
     let port = Borrowed::new(&mut *disk);
     let mut sector = [0; SECTOR];
     let (mut regs, mut mem) = (&port, &port);
-    let read =
-        virtio_ring_io::read_sectors(&layout, &mut regs, &mut mem, frames, 0, &mut sector, polls);
+    let read = match entry {
+        Some(vector) => virtio_ring_io::read_sectors_by_interrupt(
+            &layout,
+            &mut regs,
+            &mut mem,
+            frames,
+            0,
+            &mut sector,
+            (polls, vector),
+        ),
+        None => virtio_ring_io::read_sectors(
+            &layout,
+            &mut regs,
+            &mut mem,
+            frames,
+            0,
+            &mut sector,
+            polls,
+        ),
+    };
     let mut poisoned = read == Err(ProbeError::FramesPoisoned);
     let (volume, data) = if poisoned {
         let reason = probe_reason(ProbeError::FramesPoisoned);
@@ -690,26 +852,30 @@ fn read_disk(
             }
             Ok(mut backend) => {
                 let budget = &mut AllocBudget::unlimited();
-                let volume = match bootfs.map(|(seal, pages)| open_release(seal, pages, budget)) {
-                    None => read_boot_volume(&mut backend, None, budget),
-                    Some(Ok((mut archive, file))) => {
-                        read_boot_volume(&mut backend, Some((&mut archive, file)), budget)
+                let permit_write = |backend: &VirtioBlkBackend<_, _>| {
+                    if backend.poisoned() {
+                        return Err(probe_reason(ProbeError::FramesPoisoned));
                     }
+                    if port.refused.get() {
+                        return Err("disk_refused");
+                    }
+                    read.map(|_| ()).map_err(probe_reason)
+                };
+                let result = match bootfs.map(|(seal, pages)| open_release(seal, pages, budget)) {
+                    None => boot_volumes(&mut backend, None, budget, permit_write),
+                    Some(Ok((mut archive, file))) => boot_volumes(
+                        &mut backend,
+                        Some((&mut archive, file)),
+                        budget,
+                        permit_write,
+                    ),
                     Some(Err(_)) => Err("reread_mount"),
                 };
-                // Only after the boot volume is known good, and only into the
-                // data partition, may anything be written.
-                let data = match &volume {
-                    Ok((_, _, first, _)) if !backend.poisoned() => {
-                        let record = data_record(first);
-                        write_boot_data(&mut backend, &record, budget)
-                            .map(|d| d.map(|(first, blocks)| (first, blocks, record)))
-                    }
-                    Ok(_) => Err(probe_reason(ProbeError::FramesPoisoned)),
-                    Err(reason) => Err(*reason),
-                };
                 poisoned = backend.poisoned();
-                (volume, data)
+                match result {
+                    Ok((volume, data)) => (Ok(volume), data),
+                    Err(reason) => (Err(reason), Err(reason)),
+                }
             }
         }
     };
@@ -1694,10 +1860,98 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fos_nucleus_region::block_ring::{SimDisk, build_gpt_fixture, crc32_ieee};
     use fos_nucleus_region::virtqueue_guard::VirtioDeviceClass;
+
+    struct BootDisk {
+        disk: SimDisk<SECTOR>,
+        headers: usize,
+        fail_readback: bool,
+    }
+
+    impl BlockBackend<SECTOR> for BootDisk {
+        fn blocks(&self) -> u64 {
+            self.disk.blocks()
+        }
+
+        fn read_blocks(&mut self, lba: u64, dst: &mut [[u8; SECTOR]]) -> Result<(), BlockStatus> {
+            if lba == 1 {
+                self.headers += 1;
+                if self.headers > 1 {
+                    return Err(BlockStatus::DeviceGone);
+                }
+            }
+            if lba == 8 && self.fail_readback {
+                return Err(BlockStatus::MediaError);
+            }
+            self.disk.read_blocks(lba, dst)
+        }
+
+        fn write_blocks(&mut self, lba: u64, src: &[[u8; SECTOR]]) -> Result<(), BlockStatus> {
+            self.disk.write_blocks(lba, src)
+        }
+    }
+
+    fn boot_disk(alloc: &mut AllocBudget) -> BootDisk {
+        let mut disk = SimDisk::try_new(16, alloc).unwrap();
+        let esp = GptPartitionSpec {
+            slot_index: 0,
+            type_guid: ESP_TYPE,
+            unique_guid: [1; 16],
+            first_lba: 4,
+            last_lba: 7,
+        };
+        let data = GptPartitionSpec {
+            slot_index: 1,
+            type_guid: DATA_TYPE,
+            unique_guid: [2; 16],
+            first_lba: 8,
+            last_lba: 10,
+        };
+        let gpt = build_gpt_fixture(16, &[esp, data], alloc).unwrap();
+        let (header, entries) = gpt.as_slice().split_at(92);
+        let mut blocks = [[0; SECTOR]; 2];
+        blocks[0][..92].copy_from_slice(header);
+        blocks[0][40..48].copy_from_slice(&3u64.to_le_bytes());
+        blocks[0][16..20].fill(0);
+        let crc = crc32_ieee(&blocks[0][..92]);
+        blocks[0][16..20].copy_from_slice(&crc.to_le_bytes());
+        blocks[1][..entries.len()].copy_from_slice(entries);
+        disk.write_blocks(1, &blocks).unwrap();
+        disk.write_blocks(4, &[[0x41; SECTOR]]).unwrap();
+        BootDisk {
+            disk,
+            headers: 0,
+            fail_readback: false,
+        }
+    }
+
+    fn check_boot_record() {
+        let mut alloc = AllocBudget::unlimited();
+        let mut lost = boot_disk(&mut alloc);
+        lost.fail_readback = true;
+        assert_eq!(
+            write_boot_data(&mut lost, &[0; SECTOR], &mut alloc),
+            Err("data_readback")
+        );
+        let mut disk = boot_disk(&mut alloc);
+        let (volume, data) = boot_volumes(&mut disk, None, &mut alloc, |_| Ok(())).unwrap();
+        let record = data_record(&[0x41; SECTOR]);
+        assert_eq!(volume, (4, 4, [0x41; SECTOR], None));
+        assert_eq!(data, Ok(Some((8, 3, record))));
+        assert_eq!(disk.headers, 1);
+        let mut refused = boot_disk(&mut alloc);
+        let (_, data) =
+            boot_volumes(&mut refused, None, &mut alloc, |_| Err("disk_refused")).unwrap();
+        assert_eq!(data, Err("disk_refused"));
+        let mut sector = [[0xff; SECTOR]];
+        refused.read_blocks(8, &mut sector).unwrap();
+        assert_eq!(sector, [[0; SECTOR]]);
+    }
 
     #[test]
     fn probe_refusals_keep_the_names_the_read_line_documents() {
+        check_boot_record();
         let reasons = [
             ProbeError::Timeout,
             ProbeError::Transport(virtio_pci::PciError::NotVirtio),
