@@ -84,6 +84,15 @@ pub fn body_digest_u64(body: &[u8]) -> u64 {
     h
 }
 
+#[derive(Clone, Debug)]
+struct CommittedOp {
+    receipt: EgressReceipt,
+    orig_dst_port: u16,
+    method: String,
+    path: String,
+    requested_upgrade: Option<String>,
+}
+
 /// Egress broker & default-deny firewall tracking live zone generations, Warden availability,
 /// committed operation-key bindings, and independent sink observation counters.
 #[derive(Clone, Debug, Default)]
@@ -93,8 +102,8 @@ pub struct EgressBroker {
     live_zone_generations: BTreeMap<u64, u64>,
     /// Keyed by `(zone_id, lowercase_name, port)`.
     grants: BTreeMap<(u64, String, u16), EgressGrant>,
-    /// Committed effect units keyed by `(zone_id, operation_key)` -> `(body_digest, debited_units, receipt)`.
-    committed_ops: BTreeMap<(u64, String), EgressReceipt>,
+    /// Committed effect units keyed by `(zone_id, operation_key)` -> full immutable effect binding.
+    committed_ops: BTreeMap<(u64, String), CommittedOp>,
     /// Shared-IP backend table mapping real IP -> set of distinct hostnames.
     shared_ips: BTreeMap<[u8; 4], BTreeSet<String>>,
     /// Independent sink counters for verifying ZERO unintended dispatch/injection/relay on refusal!
@@ -206,18 +215,26 @@ impl EgressBroker {
             });
         }
 
-        // 7. Immutable effect-unit check (`fos-t0n0`): same operation_key with a DIFFERENT body_digest
-        //    MUST fail closed WITHOUT a second budget spend; identical retry returns idempotent receipt!
+        // 7. Immutable effect-unit check (`fos-t0n0`): same operation_key with ANY differing
+        //    body, target host/IP/port, method, path, or upgrade MUST fail closed WITHOUT a second
+        //    budget spend; exact identical retry returns an idempotent receipt!
         let op_key = (meta.zone_id, req.operation_key.clone());
         if let Some(existing) = self.committed_ops.get(&op_key) {
-            if existing.body_digest != req.body_digest {
+            if existing.receipt.body_digest != req.body_digest
+                || existing.receipt.bound_name != bound
+                || existing.receipt.resolved_endpoint_ip != meta.orig_dst_ip
+                || existing.orig_dst_port != meta.orig_dst_port
+                || existing.method != req.method
+                || existing.path != req.path
+                || existing.requested_upgrade != req.requested_upgrade
+            {
                 return Err(EgressError::ImmutableBodyMismatch {
                     operation_key: req.operation_key.clone(),
-                    approved_digest: existing.body_digest,
+                    approved_digest: existing.receipt.body_digest,
                     submitted_digest: req.body_digest,
                 });
             }
-            let mut replay = existing.clone();
+            let mut replay = existing.receipt.clone();
             replay.replayed_idempotent = true;
             return Ok(replay);
         }
@@ -253,7 +270,16 @@ impl EgressBroker {
             credential_injected: cred_injected,
             replayed_idempotent: false,
         };
-        self.committed_ops.insert(op_key, receipt.clone());
+        self.committed_ops.insert(
+            op_key,
+            CommittedOp {
+                receipt: receipt.clone(),
+                orig_dst_port: meta.orig_dst_port,
+                method: req.method.clone(),
+                path: req.path.clone(),
+                requested_upgrade: req.requested_upgrade.clone(),
+            },
+        );
         Ok(receipt)
     }
 

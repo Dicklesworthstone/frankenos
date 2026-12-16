@@ -130,6 +130,9 @@ impl SignalProcess {
     /// Dequeue the lowest-numbered pending UNBLOCKED signal, building a writable
     /// `UserSignalContext` and applying `sa_mask` (`fos-tzap`).
     pub fn deliver_next(&mut self) -> Option<DeliveredFrame> {
+        if matches!(self.state, ProcRunState::Terminated(_)) {
+            return None;
+        }
         let deliverable = self.pending_mask & !self.blocked_mask;
         if deliverable == 0 {
             return None;
@@ -171,7 +174,10 @@ impl SignalProcess {
         if matches!(sig, SIGHUP | SIGINT | SIGQUIT | SIGTERM) {
             self.state = ProcRunState::Terminated(sig);
         }
-        self.delivered_log.push(sig);
+        // `SIGCONT` is already logged once on `queue_signal` when waking/continuing.
+        if sig != SIGCONT {
+            self.delivered_log.push(sig);
+        }
         None
     }
 
@@ -253,7 +259,10 @@ impl ControllingSession {
     pub fn resume_pgrp(&mut self, pgid: u64) -> Vec<u64> {
         let mut resumed = Vec::new();
         for proc_state in self.procs.values_mut() {
-            if proc_state.pgid == pgid {
+            if proc_state.sid == self.sid
+                && proc_state.pgid == pgid
+                && !matches!(proc_state.state, ProcRunState::Terminated(_))
+            {
                 proc_state.queue_signal(SIGCONT);
                 let _ = proc_state.deliver_next();
                 resumed.push(proc_state.pid);

@@ -36,6 +36,24 @@ fn fos_ijbq_foreign_mapping_charges_home_once_and_preserves_sealed_cache_floor()
         2,
         "reclaim must never drop mapped sealed cache below sealed_floor_pages"
     );
+
+    // Regression: re-inserting an existing page_id unwinds its old region charge cleanly
+    // without inflating `sealed_mapped_pages` or duplicating queue entries.
+    let surviving_sealed = if evicted.contains(&20) { 21 } else { 20 };
+    rc.insert_page(
+        surviving_sealed,
+        1,
+        PageClass::SealedCache,
+        S3Queue::Main,
+        false,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        rc.region_ledger(1).unwrap().sealed_mapped_pages,
+        2,
+        "re-inserting a tracked sealed page must not double-count sealed_mapped_pages"
+    );
 }
 
 #[test]

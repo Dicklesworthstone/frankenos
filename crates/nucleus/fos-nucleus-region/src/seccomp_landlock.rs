@@ -345,10 +345,30 @@ impl FilteredThread {
     }
 }
 
+fn split_clean_abs_path(p: &str) -> Option<Vec<&str>> {
+    if !p.starts_with('/') || p.contains('\0') {
+        return None;
+    }
+    let mut segs = Vec::new();
+    for seg in p.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return None;
+        }
+        segs.push(seg);
+    }
+    Some(segs)
+}
+
 fn path_under_prefix(path: &str, prefix: &str) -> bool {
-    path == prefix
-        || (prefix == "/" && path.starts_with('/'))
-        || path.starts_with(&alloc::format!("{prefix}/"))
+    let (Some(p_segs), Some(pre_segs)) =
+        (split_clean_abs_path(path), split_clean_abs_path(prefix))
+    else {
+        return false;
+    };
+    p_segs.len() >= pre_segs.len() && p_segs[..pre_segs.len()] == pre_segs[..]
 }
 
 /// Thread group enforcing atomic `SECCOMP_FILTER_FLAG_TSYNC` (`fos-0yil`).

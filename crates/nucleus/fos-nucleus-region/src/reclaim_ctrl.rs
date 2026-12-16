@@ -133,6 +133,24 @@ impl ReclaimController {
         dirty: bool,
         pinned: bool,
     ) -> Result<(), ReclaimError> {
+        if !self.regions.contains_key(&home_region_id) {
+            return Err(ReclaimError::UnknownRegion(home_region_id));
+        }
+        // Replacing an already-tracked page_id must first unwind its prior region charge and
+        // deduplicate queue entries so ledgers and S3-FIFO queues never drift.
+        if let Some(old) = self.pages.remove(&page_id) {
+            if let Some(old_ledger) = self.regions.get_mut(&old.home_region_id) {
+                if old.class == PageClass::SealedCache {
+                    old_ledger.sealed_mapped_pages =
+                        old_ledger.sealed_mapped_pages.saturating_sub(1);
+                } else if old.class == PageClass::Anonymous && old.home_charged {
+                    old_ledger.anonymous_pages_charged =
+                        old_ledger.anonymous_pages_charged.saturating_sub(1);
+                }
+            }
+            self.small_queue.retain(|&id| id != page_id);
+            self.main_queue.retain(|&id| id != page_id);
+        }
         let ledger = self
             .regions
             .get_mut(&home_region_id)
@@ -264,6 +282,9 @@ impl ReclaimController {
                 let Some(pid) = self.small_queue.pop_front() else {
                     break;
                 };
+                if !self.pages.contains_key(&pid) {
+                    continue;
+                }
                 if !self.is_reclaimable_clean(pid) {
                     self.small_queue.push_back(pid);
                     continue;
@@ -312,6 +333,9 @@ impl ReclaimController {
                 let Some(pid) = self.main_queue.pop_front() else {
                     break;
                 };
+                if !self.pages.contains_key(&pid) {
+                    continue;
+                }
                 if !self.is_reclaimable_clean(pid) {
                     self.main_queue.push_back(pid);
                     continue;

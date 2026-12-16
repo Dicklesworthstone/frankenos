@@ -124,6 +124,25 @@ fn fos_t0n0_changed_body_under_same_operation_key_fails_without_second_spend() {
     assert_eq!(broker.total_spend_events, 1);
     assert_eq!(broker.total_debited_units, 25);
     assert_eq!(broker.upstream_dispatches, 1);
+
+    // Regression: replaying the same operation_key & body_digest against a DIFFERENT path or method
+    // MUST fail closed without returning the original receipt or spending again!
+    let mut diff_path = mutated;
+    diff_path.body_digest = d1;
+    diff_path.path = "/v1/admin/delete".into();
+    assert!(matches!(
+        broker.dispatch_http(&meta, &diff_path, 0),
+        Err(EgressError::ImmutableBodyMismatch { .. })
+    ));
+    let mut diff_method = diff_path;
+    diff_method.path = "/v1/run".into();
+    diff_method.method = "DELETE".into();
+    assert!(matches!(
+        broker.dispatch_http(&meta, &diff_method, 0),
+        Err(EgressError::ImmutableBodyMismatch { .. })
+    ));
+    assert_eq!(broker.total_spend_events, 1);
+    assert_eq!(broker.upstream_dispatches, 1);
 }
 
 #[test]

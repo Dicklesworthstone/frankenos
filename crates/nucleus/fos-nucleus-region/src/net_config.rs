@@ -123,7 +123,8 @@ impl TimeAuthority {
 
     pub fn advance_monotonic(&mut self, delta_ns: u64) -> u64 {
         self.monotonic_ns = self.monotonic_ns.saturating_add(delta_ns);
-        self.wall_ns = self.wall_ns.saturating_add(delta_ns as i64);
+        let wall_delta = i64::try_from(delta_ns).unwrap_or(i64::MAX);
+        self.wall_ns = self.wall_ns.saturating_add(wall_delta);
         self.monotonic_ns
     }
 
@@ -279,7 +280,7 @@ pub struct ZoneDnsResolver {
     /// stale address is NEVER silently recycled to a different name while active
     /// or inside cooldown (`fos-m469`).
     retired_ips: BTreeMap<[u8; 4], (String, u64)>,
-    next_exact_octet: u8,
+    next_exact_index: u16,
     next_wildcard_index: u32,
     next_generation: u64,
     upstream_queries_observed: u64,
@@ -304,7 +305,7 @@ impl ZoneDnsResolver {
             wildcard_pool_limit: wildcard_pool_limit.max(1),
             recycle_cooldown_ms,
             retired_ips: BTreeMap::new(),
-            next_exact_octet: 1,
+            next_exact_index: 1,
             next_wildcard_index: 1,
             next_generation: 1,
             upstream_queries_observed: 0,
@@ -388,9 +389,18 @@ impl ZoneDnsResolver {
                 existing.real_upstream_ip = real_ip;
                 return Ok(existing.clone());
             }
-            let octet = self.next_exact_octet;
-            self.next_exact_octet = self.next_exact_octet.saturating_add(1);
-            let synthetic_ip = [100, 64, 0, octet];
+            let idx = self.next_exact_index;
+            let synthetic_ip = if idx <= 254 {
+                [100, 64, 0, idx as u8]
+            } else if idx <= 1524 {
+                let offset = idx - 255;
+                let hi = 251 + (offset / 254) as u8;
+                let lo = 1 + (offset % 254) as u8;
+                [100, 64, hi, lo]
+            } else {
+                return Err(NetConfigError::WildcardPoolExhausted);
+            };
+            self.next_exact_index = idx.saturating_add(1);
             let generation = self.alloc_generation();
             let b = DnsBinding {
                 name: lower.clone(),
@@ -412,6 +422,7 @@ impl ZoneDnsResolver {
             && !existing.revoked
         {
             existing.ttl_expires_ms = now_ms.saturating_add(ttl_ms);
+            existing.real_upstream_ip = real_ip;
             return Ok(existing.clone());
         }
 
@@ -538,7 +549,10 @@ impl ZoneDnsResolver {
                 expected_active: None,
                 observed: conn.binding_generation,
             })?;
-        if binding.revoked || binding.generation != conn.binding_generation {
+        if binding.revoked
+            || binding.generation != conn.binding_generation
+            || binding.synthetic_ip != conn.synthetic_ip
+        {
             return Err(NetConfigError::BindingGenerationRevoked {
                 expected_active: if binding.revoked {
                     None

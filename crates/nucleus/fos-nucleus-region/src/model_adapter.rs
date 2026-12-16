@@ -124,15 +124,21 @@ impl ModelProviderAdapter {
                 return Err(ModelAdapterError::FieldAbsentFromWireProfile(key.clone()));
             }
         }
-        if let Some(ref hint) = req.prompt_cache_hint
-            && let Some(owner) = self.cache_hint_owners.get(hint)
-            && owner != &req.scope_id
+        for hint in req
+            .prompt_cache_hint
+            .as_deref()
+            .into_iter()
+            .chain(req.fields.get("prompt_cache_key").map(String::as_str))
         {
-            return Err(ModelAdapterError::CrossScopeCacheHintForbidden {
-                hint: hint.clone(),
-                owner_scope: owner.clone(),
-                caller_scope: req.scope_id.clone(),
-            });
+            if let Some(owner) = self.cache_hint_owners.get(hint)
+                && owner != &req.scope_id
+            {
+                return Err(ModelAdapterError::CrossScopeCacheHintForbidden {
+                    hint: hint.to_string(),
+                    owner_scope: owner.clone(),
+                    caller_scope: req.scope_id.clone(),
+                });
+            }
         }
         Ok(())
     }
@@ -140,6 +146,11 @@ impl ModelProviderAdapter {
     /// Reserve worst-case token budget BEFORE transmitting the model request (`fos-jgdi`, `fos-m5jx`).
     pub fn start_stream(&mut self, req: &ModelRequest) -> Result<(), ModelAdapterError> {
         self.validate_request(req)?;
+        if self.streams.contains_key(&req.stream_id) {
+            return Err(ModelAdapterError::StreamAlreadyTerminal(
+                req.stream_id.clone(),
+            ));
+        }
         let avail = self
             .scope_available_tokens
             .get(&req.scope_id)
@@ -151,9 +162,14 @@ impl ModelProviderAdapter {
                 available: avail,
             });
         }
-        if let Some(ref hint) = req.prompt_cache_hint {
+        for hint in req
+            .prompt_cache_hint
+            .as_deref()
+            .into_iter()
+            .chain(req.fields.get("prompt_cache_key").map(String::as_str))
+        {
             self.cache_hint_owners
-                .entry(hint.clone())
+                .entry(hint.to_string())
                 .or_insert_with(|| req.scope_id.clone());
         }
         self.scope_available_tokens
@@ -260,6 +276,13 @@ impl ModelProviderAdapter {
             StreamStatus::UnresolvedInterrupted { reserved_tokens } => reserved_tokens,
             _ => 0,
         };
+        if continuation_req.scope_id != parent_scope {
+            return Err(ModelAdapterError::UnfundedContinuationRefused {
+                parent_stream: parent_stream_id.to_string(),
+                retained_reservation: retained,
+                available_budget: 0,
+            });
+        }
         let avail = self
             .scope_available_tokens
             .get(&parent_scope)

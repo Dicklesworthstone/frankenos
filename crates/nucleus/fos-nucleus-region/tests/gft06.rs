@@ -103,4 +103,19 @@ fn fos_3w5y_fos_u9oa_cross_zone_isolation_and_object_identity_magic_links() {
         procfs.resolve_fd_magic_link(&fd3_handle, true).unwrap_err(),
         ProcError::MagicLinkBlockedEloop
     );
+
+    // Regression: direct overwrite via create_file marks the displaced object unlinked!
+    procfs.open_fd_for_path(1, 10, 4, "/tmp/target").unwrap();
+    let fd4_handle = procfs
+        .open_proc_node(1, 10, ProcNodeKind::FdMagicLink(4))
+        .unwrap();
+    let o3 = procfs.create_file(1, "/tmp/target", b"REPLACED_DIRECTLY");
+    assert_ne!(o3, o2);
+    let displaced = procfs.resolve_fd_magic_link(&fd4_handle, false).unwrap();
+    assert_eq!(displaced.object_id, o2);
+    assert!(displaced.unlinked);
+    assert_eq!(
+        procfs.read_proc_node(&fd4_handle).unwrap(),
+        "/tmp/target (deleted)"
+    );
 }

@@ -2571,6 +2571,124 @@ fn verify_sto02_and_nuc19_unit_suite() {
         vg.verify_invariants().unwrap();
     }
 
+    // 6. Pass-3 fresh-eyes regressions (STO.02 OOM DoS + NUC.19 MSI-X/PFN/GPU/MQ hardening):
+    {
+        use fos_nucleus_region::virtqueue_guard::{
+            NET_CTRL_MQ, NET_CTRL_MQ_VQ_PAIRS_SET, NET_CTRL_OK, VIRTIO_NET_F_CTRL_VQ,
+            VIRTIO_NET_F_MQ,
+        };
+        // (a) BootfsArchive::mount rejects huge entry_count BEFORE allocating `entries` (0 allocs!).
+        let mut dos_img = vec![0u8; BOOTFS_PAGE_SIZE];
+        dos_img[0..64].copy_from_slice(&built.image.as_slice()[0..64]);
+        dos_img[16..20].copy_from_slice(&u32::MAX.to_le_bytes()); // entry_count
+        dos_img[24..32].copy_from_slice(&64u64.to_le_bytes()); // page_hashes_offset
+        dos_img[32..40].copy_from_slice(&(BOOTFS_PAGE_SIZE as u64).to_le_bytes()); // bodies_offset
+        dos_img[40..48].copy_from_slice(&(BOOTFS_PAGE_SIZE as u64).to_le_bytes()); // total_size
+        let mut zero_alloc = AllocBudget::fail_on(1);
+        assert_eq!(
+            BootfsArchive::mount(&dos_img, None, &mut zero_alloc)
+                .err()
+                .map(|(e, _)| e),
+            Some(BootfsError::MalformedOffset)
+        );
+
+        // (b) MSI-X table near u64::MAX whose page-rounded span overflows MUST fail closed!
+        let mut hi_msix = VirtqueueGuard::negotiate(
+            VirtioDeviceClass::Block,
+            false,
+            VIRTIO_F_VERSION_1,
+            true,
+            false,
+            MsixWindow {
+                table_pa: u64::MAX - 0x100,
+                table_len: 0x100,
+                pba_pa: 0x2000,
+                pba_len: 0x100,
+            },
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            hi_msix.check_register_window(0xFEB0_0000, 0x1000, 4096, &mut alloc),
+            Err(GuardError::MsixAliasOrWriteDenied)
+        );
+        // (c) Overflowing base_pfn * 4096 + len_bytes rejected upfront at register_buffer!
+        assert_eq!(
+            hi_msix.register_buffer(99, u64::MAX / 4096, 8192, rw, false, false, &mut alloc),
+            Err(GuardError::ExtentOutOfBounds)
+        );
+        // (d) Write-only buffer refused for GPU host-read backing (ReversedDmaDirection)!
+        hi_msix
+            .register_buffer(100, 0x400, 4096, Rights::WRITE, false, false, &mut alloc)
+            .unwrap();
+        assert_eq!(
+            hi_msix.gpu_attach_backing(7, 0, 100, 0, 4096, 1, false, &mut alloc),
+            Err(GuardError::ReversedDmaDirection)
+        );
+        // (e) Quarantined virtio-net control queue MUST refuse reconcile_net_control!
+        let mut net_g = VirtqueueGuard::negotiate(
+            VirtioDeviceClass::Net,
+            false,
+            VIRTIO_F_VERSION_1 | VIRTIO_NET_F_CTRL_VQ | VIRTIO_NET_F_MQ,
+            true,
+            false,
+            MsixWindow {
+                table_pa: 0xFEB0_2000,
+                table_len: 0x1000,
+                pba_pa: 0xFEB0_3000,
+                pba_len: 0x1000,
+            },
+            4,
+        )
+        .unwrap();
+        for hid in 1..=5u64 {
+            net_g
+                .register_buffer(hid, 0x500 + hid, 4096, rw, false, false, &mut alloc)
+                .unwrap();
+        }
+        let ctrl_q = net_g.net_control_queue().unwrap();
+        net_g
+            .create_guarded_queue(ctrl_q, 4, 1, 2, 3, &mut alloc)
+            .unwrap();
+        let ep = net_g.reset_epoch();
+        net_g
+            .authorize_net_control(
+                &[NET_CTRL_MQ, NET_CTRL_MQ_VQ_PAIRS_SET, 2, 0],
+                &mut alloc,
+            )
+            .unwrap();
+        let _ = net_g
+            .poll_submit_chain(
+                ctrl_q,
+                &[
+                    GuardDescRequest {
+                        buf_handle: 4,
+                        offset: 0,
+                        len: 4,
+                        direction: DmaDirection::DeviceRead,
+                    },
+                    GuardDescRequest {
+                        buf_handle: 5,
+                        offset: 0,
+                        len: 1,
+                        direction: DmaDirection::DeviceWrite,
+                    },
+                ],
+                &mut alloc,
+            )
+            .unwrap();
+        // Quarantine the control queue with an overlong used element!
+        assert_eq!(
+            net_g.reap_used_element(ctrl_q, 1, 0, 2, None, &mut alloc),
+            Err(GuardError::UsedOverlong)
+        );
+        assert_eq!(
+            net_g.reconcile_net_control(ep, 1, NET_CTRL_OK, &mut alloc),
+            Err(GuardError::QueueQuarantined)
+        );
+        assert_eq!(net_g.active_mq_pairs(), 1);
+    }
+
     // NUC.16 G1 (`fos-eq97v`): cross-instance lock acquisition denied, retired instance denies
     // pivot & hold acquisition, and panic at core_depth > 0 produces crashpack!
     verify_nuc16_unit_suite();

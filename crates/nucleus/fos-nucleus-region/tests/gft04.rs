@@ -71,8 +71,26 @@ fn fos_jsup_fos_1onx_job_control_foreground_switch_and_pty_hangup() {
 
     // Foreground & resume job A (`fos-jsup`), then trigger PTY hangup!
     assert!(sess.tcsetpgrp(100));
+    // Regression: foreign-session process with same pgid=100 MUST NOT be resumed by session 1!
+    let mut foreign = SignalProcess::new(300, 100, 99, 0x3000);
+    foreign.state = ProcRunState::Stopped(SIGSTOP);
+    sess.add_process(foreign);
     assert_eq!(sess.resume_pgrp(100), vec![100]);
     assert_eq!(sess.process(100).unwrap().state, ProcRunState::Running);
+    assert_eq!(
+        sess.process(300).unwrap().state,
+        ProcRunState::Stopped(SIGSTOP)
+    );
+    // Regression: SIGCONT logged once (never double-logged on queue + deliver)!
+    assert_eq!(
+        sess.process(100)
+            .unwrap()
+            .delivered_log
+            .iter()
+            .filter(|&&s| s == SIGCONT)
+            .count(),
+        1
+    );
 
     let hup_recipients = sess.pty_hangup();
     assert!(hup_recipients.contains(&100));
@@ -80,6 +98,9 @@ fn fos_jsup_fos_1onx_job_control_foreground_switch_and_pty_hangup() {
         sess.process(100).unwrap().state,
         ProcRunState::Terminated(SIGHUP)
     );
+    // Regression: terminated process refuses further signal delivery!
+    sess.process_mut(100).unwrap().queue_signal(SIGUSR1);
+    assert!(sess.process_mut(100).unwrap().deliver_next().is_none());
     assert!(sess.process(100).unwrap().delivered_log.contains(&SIGCONT));
     assert!(sess.process(100).unwrap().delivered_log.contains(&SIGHUP));
 }

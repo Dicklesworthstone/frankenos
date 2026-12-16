@@ -93,6 +93,14 @@ fn fos_halm_backward_wall_slew_preserves_monotonic_timers_and_route_lpm() {
     assert_eq!(clock.poll_expired_timers(), vec![1]);
     clock.advance_monotonic(500);
     assert_eq!(clock.poll_expired_timers(), vec![2]);
+
+    // Regression: advancing monotonic time by > i64::MAX must NEVER wrap wall_ns backward!
+    let wall_before_huge = clock.wall_ns();
+    clock.advance_monotonic((i64::MAX as u64) + 123);
+    assert!(
+        clock.wall_ns() >= wall_before_huge,
+        "large unsigned monotonic advance must saturate wall_ns instead of wrapping negative"
+    );
 }
 
 #[test]
@@ -179,6 +187,20 @@ fn fos_m469_10000_wildcard_exhaustion_preserves_exact_names_and_never_recycles_s
         .expect("exact reservation preserved");
     assert_eq!(exact_after.synthetic_ip, exact_before.synthetic_ip);
     assert_eq!(exact_after.generation, exact_before.generation);
+
+    // Regression: >255 exact names MUST NOT saturate and collide on 100.64.0.255!
+    let mut seen_exact_ips = std::collections::BTreeSet::new();
+    seen_exact_ips.insert(exact_before.synthetic_ip);
+    for i in 0..300u32 {
+        let host = format!("exact-{i}.corp.example");
+        dns.admit_exact_name(&host);
+        let b = dns.resolve(&host, 2000, 60_000).expect("exact allocation");
+        assert!(
+            seen_exact_ips.insert(b.synthetic_ip),
+            "duplicate synthetic exact IP {:?} allocated for {host}",
+            b.synthetic_ip
+        );
+    }
 }
 
 #[test]
@@ -219,6 +241,23 @@ fn fos_8svc_in_ttl_revocation_fences_pooled_conn_and_shared_ip_requires_sni_medi
         .pin_connection(3, "alpha.shared.example", Some("alpha.shared.example"))
         .expect("pin valid sni");
     assert!(dns.authorize_pooled_send(&pooled, 15_000).is_ok());
+
+    // Regression: spoofed synthetic_ip on a pooled connection fails closed!
+    let mut spoofed_ip = pooled.clone();
+    spoofed_ip.synthetic_ip[3] ^= 0xff;
+    assert!(matches!(
+        dns.authorize_pooled_send(&spoofed_ip, 15_000),
+        Err(NetConfigError::BindingGenerationRevoked { .. })
+    ));
+
+    // Regression: wildcard cache refresh under DirectUpstreamAllowed updates real_upstream_ip!
+    dns.admit_wildcard_suffix(".dyn.example");
+    dns.seed_upstream_record("svc.dyn.example", [198, 51, 100, 1]);
+    let w1 = dns.resolve("svc.dyn.example", 15_000, 60_000).unwrap();
+    assert_eq!(w1.real_upstream_ip, Some([198, 51, 100, 1]));
+    dns.seed_upstream_record("svc.dyn.example", [198, 51, 100, 2]);
+    let w2 = dns.resolve("svc.dyn.example", 16_000, 60_000).unwrap();
+    assert_eq!(w2.real_upstream_ip, Some([198, 51, 100, 2]));
 
     // Revoke the binding WHILE ITS ANSWER IS STILL CACHED (now=20_000 < ttl_expires=70_000)!
     assert!(dns.revoke_binding("alpha.shared.example", 20_000));

@@ -188,8 +188,14 @@ fn fos_jqt8_fos_w6yn_landlock_intersection_and_zero_native_gateway_dispatches() 
     let zone_connect: BTreeSet<u16> = [443, 8443].into_iter().collect();
 
     assert!(t.landlock_allows_path("/work", "/work/repo/main.rs"));
+    assert!(t.landlock_allows_path("/work/", "/work/repo/main.rs"));
     assert!(!t.landlock_allows_path("/work", "/tmp/file")); // blocked by layer 2
     assert!(!t.landlock_allows_path("/work", "/etc/shadow")); // blocked by layer 1 AND zone root!
+    // Regression: path traversal (`..`), NUL byte, and relative paths MUST fail closed!
+    assert!(!t.landlock_allows_path("/work", "/work/repo/../../etc/shadow"));
+    assert!(!t.landlock_allows_path("/work", "/work/repo/../secret"));
+    assert!(!t.landlock_allows_path("/work", "/work/repo/main.rs\0/etc/shadow"));
+    assert!(!t.landlock_allows_path("/work", "work/repo/main.rs"));
     assert!(t.landlock_allows_tcp_bind(&zone_bind, 8080));
     assert!(!t.landlock_allows_tcp_bind(&zone_bind, 9090)); // blocked by layer 1 & zone!
     assert!(t.landlock_allows_tcp_connect(&zone_connect, 443));

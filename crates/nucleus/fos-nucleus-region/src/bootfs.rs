@@ -692,6 +692,16 @@ impl BootfsArchive {
             return Err(mk_ev(BootfsError::MisalignedBody, 0, 0, 0, 0));
         }
 
+        // Bound `entry_count` against the on-disk table span BEFORE allocating `entries`
+        // so a malformed header with a huge `entry_count` fails closed without OOM DoS!
+        let table_span = page_hashes_offset - (table_offset as u64);
+        if u64::from(entry_count)
+            .checked_mul(60)
+            .is_none_or(|min_bytes| min_bytes > table_span)
+        {
+            return Err(mk_ev(BootfsError::MalformedOffset, 0, 0, 0, 0));
+        }
+
         // Parse and validate every table record's offsets, alignment, W^X mode, and sort order!
         let mut entries: FallibleVec<ParsedEntry> =
             FallibleVec::try_with_capacity(entry_count as usize, budget)

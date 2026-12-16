@@ -262,7 +262,11 @@ impl SyntheticProcFs {
                 contents: contents.to_vec(),
             },
         );
-        self.path_table.insert((zone_id, path.to_string()), oid);
+        if let Some(prev_oid) = self.path_table.insert((zone_id, path.to_string()), oid)
+            && let Some(prev_obj) = self.objects.get_mut(&prev_oid)
+        {
+            prev_obj.unlinked = true;
+        }
         oid
     }
 

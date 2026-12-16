@@ -86,6 +86,31 @@ fn fos_jgdi_interrupted_stream_retains_reservation_refuses_unfunded_continuation
         .continue_interrupted_stream("s-1", &cont)
         .expect("funded continuation succeeds after settlement");
     assert_eq!(adapter.transmitted_continuations, 1);
+
+    // Regression 1: duplicate stream_id fails closed WITHOUT leaking reserved tokens!
+    let avail_before_dup = adapter.available_tokens("scope-alpha");
+    let res_before_dup = adapter.reserved_tokens("scope-alpha");
+    assert_eq!(
+        adapter.start_stream(&cont),
+        Err(ModelAdapterError::StreamAlreadyTerminal("s-1-cont".into()))
+    );
+    assert_eq!(adapter.available_tokens("scope-alpha"), avail_before_dup);
+    assert_eq!(adapter.reserved_tokens("scope-alpha"), res_before_dup);
+
+    // Regression 2: cross-scope continuation MUST fail closed!
+    adapter.fund_scope("scope-hijack", 1000);
+    let cross_cont = ModelRequest {
+        stream_id: "s-1-cross".into(),
+        scope_id: "scope-hijack".into(),
+        max_reserve_tokens: 100,
+        fields: valid_fields(),
+        prompt_cache_hint: None,
+    };
+    assert!(matches!(
+        adapter.continue_interrupted_stream("s-1", &cross_cont),
+        Err(ModelAdapterError::UnfundedContinuationRefused { .. })
+    ));
+    assert_eq!(adapter.transmitted_continuations, 1);
 }
 
 #[test]
@@ -132,6 +157,27 @@ fn fos_m5jx_wire_profile_validation_and_cross_scope_cache_hint_isolation() {
     };
     assert_eq!(
         adapter.start_stream(&req_beta),
+        Err(ModelAdapterError::CrossScopeCacheHintForbidden {
+            hint: "cache-key-secret-1".into(),
+            owner_scope: "scope-alpha".into(),
+            caller_scope: "scope-beta".into(),
+        })
+    );
+    assert_eq!(adapter.transmitted_requests, 1);
+
+    // Regression: smuggling another scope's cache key via `fields["prompt_cache_key"]` with
+    // `prompt_cache_hint: None` MUST also fail closed!
+    let mut smuggled_fields = valid_fields();
+    smuggled_fields.insert("prompt_cache_key".into(), "cache-key-secret-1".into());
+    let req_beta_wire = ModelRequest {
+        stream_id: "s-beta-wire".into(),
+        scope_id: "scope-beta".into(),
+        max_reserve_tokens: 200,
+        fields: smuggled_fields,
+        prompt_cache_hint: None,
+    };
+    assert_eq!(
+        adapter.start_stream(&req_beta_wire),
         Err(ModelAdapterError::CrossScopeCacheHintForbidden {
             hint: "cache-key-secret-1".into(),
             owner_scope: "scope-alpha".into(),

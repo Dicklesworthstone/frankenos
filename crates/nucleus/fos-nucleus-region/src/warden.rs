@@ -1596,7 +1596,7 @@ impl HostedPolicyAdapter {
             proposal.identity.broker_id,
             now_ns,
             false,
-            now_ns + 10_000,
+            now_ns.saturating_add(10_000),
             receiver,
             budget,
         )

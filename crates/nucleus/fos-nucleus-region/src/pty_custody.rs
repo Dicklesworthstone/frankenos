@@ -211,23 +211,23 @@ impl PtyCustody {
         has_signal_authority: bool,
         interrupt_after_bytes: Option<usize>,
     ) -> Result<InputStatusRecord, PtyError> {
-        // 1. Check retired / duplicate op_key first (`fos-po8f`)
+        // 1. Keeper incarnation check FIRST (`fos-nykv`) so displaced keepers cannot spoof or replay!
+        if token.keeper_incarnation != self.keeper_incarnation {
+            return Err(PtyError::DisplacedKeeperIncarnation {
+                active_incarnation: self.keeper_incarnation,
+                observed_incarnation: token.keeper_incarnation,
+            });
+        }
+
+        // 2. Check per-slot retired / duplicate op_key (`fos-po8f`)
         if let Some(existing) = self.ops_by_key.get(op_key) {
-            if existing.retired || existing.seq <= self.retired_seq {
+            if existing.retired {
                 return Err(PtyError::OperationRetiredNoRedelivery {
                     op_key: op_key.to_string(),
                     seq: existing.seq,
                 });
             }
             return Ok(existing.clone());
-        }
-
-        // 2. Keeper incarnation check (`fos-nykv`)
-        if token.keeper_incarnation != self.keeper_incarnation {
-            return Err(PtyError::DisplacedKeeperIncarnation {
-                active_incarnation: self.keeper_incarnation,
-                observed_incarnation: token.keeper_incarnation,
-            });
         }
 
         // 3. Foreground controller & PTY generation check (`fos-oc23`)

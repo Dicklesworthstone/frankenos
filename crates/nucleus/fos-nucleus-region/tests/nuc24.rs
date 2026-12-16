@@ -112,9 +112,33 @@ fn fos_po8f_fos_nykv_interrupted_paste_prefix_retirement_and_keeper_rebind_race(
     assert_eq!(queried.disposition, partial.disposition);
 
     // Retire slot via winner incarnation 2 -> redelivery MUST be rejected!
+    // Regression: also enqueue two ops and retire ONLY the second — the first MUST stay unretired!
+    let tok2 = pty.current_token();
+    let op_first = pty
+        .enqueue_input("op-first", tok2, b"a", false, None)
+        .expect("enqueue first");
+    let _op_second = pty
+        .enqueue_input("op-second", tok2, b"b", false, None)
+        .expect("enqueue second");
+    pty.retire_input_slot(winner, "op-second")
+        .expect("retire second only");
+    assert_eq!(
+        pty.enqueue_input("op-first", tok2, b"a", false, None),
+        Ok(op_first),
+        "retiring a later seq must not falsely retire an earlier unretired slot"
+    );
+    // Regression: displaced keeper incarnation MUST be rejected even on an existing op_key!
+    assert_eq!(
+        pty.enqueue_input("op-first", tok1, b"a", false, None)
+            .unwrap_err(),
+        PtyError::DisplacedKeeperIncarnation {
+            active_incarnation: winner,
+            observed_incarnation: 1,
+        }
+    );
+
     pty.retire_input_slot(winner, "op-paste-1")
         .expect("retire input slot");
-    let tok2 = pty.current_token();
     assert_eq!(
         pty.enqueue_input("op-paste-1", tok2, b"0123456789", false, None)
             .unwrap_err(),
@@ -123,7 +147,7 @@ fn fos_po8f_fos_nykv_interrupted_paste_prefix_retirement_and_keeper_rebind_race(
             seq: partial.seq,
         }
     );
-    assert_eq!(pty.delivered_bytes_for(50), b"0123");
+    assert_eq!(pty.delivered_bytes_for(50), b"0123ab");
 }
 
 #[test]

@@ -7,7 +7,8 @@ use fos_frame_sync::AllocBudget;
 use fos_nucleus_object::Rights;
 use fos_nucleus_region::block_ring::{
     BlockBackend, BlockDeviceRuntime, BlockError, BlockOp, BlockSqe, BlockStatus, IoPriority,
-    SIM_BLOCK_BYTES, VOL_RIGHT_FLUSH, VOL_RIGHT_READ, VOL_RIGHT_WRITE, crc32_ieee, read_gpt,
+    SIM_BLOCK_BYTES, SQE_FLAG_FUA, SQE_FLAG_PREFLUSH, VOL_RIGHT_FLUSH, VOL_RIGHT_READ,
+    VOL_RIGHT_WRITE, crc32_ieee, read_gpt,
 };
 use fos_nucleus_region::bootfs::{
     BOOTFS_PAGE_SIZE, BootfsArchive, BootfsError, BootfsInput, MODE_EXEC, MODE_READ, build_bootfs,
@@ -15,11 +16,12 @@ use fos_nucleus_region::bootfs::{
 use fos_nucleus_region::net_proto::{
     ArpPacket, ETHERTYPE_ARP, EthHeader, NeighborTable, decode_eth, encode_arp, encode_eth,
 };
-use fos_nucleus_region::virtio_pci::{Bar, PciError, Regs, Width, parse};
+use fos_nucleus_region::virtio_pci::{Bar, NO_VECTOR, PciError, Regs, Width, parse};
 use fos_nucleus_region::virtio_ring_io::{
     AVAIL_F_NO_INTERRUPT, MAX_FRAME, NetFrames, ProbeError, ProbeFrames, Reaped, RingIoError,
-    RingMemory, SECTOR, VirtioBlkBackend, exchange_frame, harvest_entropy, init_rings, net_mac,
-    publish, read_sector, read_sectors, reap, write_console, write_sectors,
+    RingMemory, SECTOR, VirtioBlkBackend, exchange_frame, harvest_entropy, init_rings,
+    init_rings_with, net_mac, publish, read_sector, read_sectors, read_sectors_by_interrupt, reap,
+    write_console, write_sectors,
 };
 use fos_nucleus_region::virtqueue_guard::{
     DmaDirection, GuardDescRequest, GuardError, MsixWindow, VIRTIO_F_VERSION_1,
@@ -331,6 +333,13 @@ impl Machine {
         });
         let idx = self.dev.used_idx.to_le_bytes();
         self.put(USED + 2, &idx);
+        // The queue's vector fires after the used ring is written, unless
+        // the driver asked for no interrupts.
+        let asked = self.u16_at(AVAIL) & AVAIL_F_NO_INTERRUPT == 0;
+        let b = &mut self.bus;
+        if asked && b.vector.is_some() && b.quiet_after.is_none_or(|n| b.interrupts < n) {
+            b.interrupts += 1;
+        }
     }
 
     /// Deliver held completions, last first.
@@ -412,6 +421,10 @@ fn nuc19_ring_io_entropy_round_trip_wraps_the_ring() {
     // Stale ring headers: initialization must establish every field.
     m.put(AVAIL, &[0xAB; 4]);
     m.put(USED, &[0xCD; 4]);
+    // A driver that waits for interrupts asks for them.
+    init_rings_with(&g, &mut m, 0, 0).unwrap();
+    assert_eq!(m.u16_at(AVAIL), 0);
+    m.put(AVAIL, &[0xAB; 4]);
     init_rings(&g, &mut m, 0).unwrap();
     assert_eq!(m.u16_at(AVAIL), AVAIL_F_NO_INTERRUPT);
     assert_eq!(
@@ -722,7 +735,20 @@ struct Transport {
     queues: u32,
     selected: u32,
     unexpected: Vec<String>,
+    /// The queue's MSI-X vector; `None` reads as `NO_VECTOR`, as after reset.
+    vector: Option<u32>,
+    /// Every vector the driver wrote.
+    vectors: Vec<u32>,
+    /// Interrupts the queue's vector delivered, and how often the driver
+    /// waited for one.
+    interrupts: u64,
+    waits: u32,
+    /// The entry delivers no more than this many interrupts.
+    quiet_after: Option<u64>,
 }
+
+/// MSI-X entries in [`rng_config`]'s table.
+const MSIX_VECTORS: u32 = 2;
 
 impl Machine {
     fn reg_read(&mut self, pa: u64, width: Width) -> u32 {
@@ -734,6 +760,7 @@ impl Machine {
             (0x14, Width::B1) => b.status,
             (0x15, Width::B1) => 0,
             (0x18, Width::B2) => b.size,
+            (0x1A, Width::B2) => b.vector.unwrap_or(u32::from(NO_VECTOR)),
             (0x1C, Width::B2) => b.enable,
             (0x1E, Width::B2) => 0,
             (0x2000, Width::B4) => self.capacity() as u32,
@@ -769,6 +796,7 @@ impl Machine {
                 b.size = u32::from(SIZE);
                 b.enable = 0;
                 b.rings = [0; 3];
+                b.vector = None;
                 self.dev.last_avail = 0;
                 self.dev.used_idx = 0;
             }
@@ -783,6 +811,11 @@ impl Machine {
                 b.selected = value;
             }
             (0x18, Width::B2) => b.size = value,
+            // An entry the table lacks reads back as no vector, as in QEMU.
+            (0x1A, Width::B2) => {
+                b.vectors.push(value);
+                b.vector = (value < MSIX_VECTORS).then_some(value);
+            }
             (0x1C, Width::B2) => b.enable = value,
             (off @ 0x20..=0x37, Width::B4) => {
                 let ring = usize::from(((off - 0x20) / 8) as u8);
@@ -822,6 +855,12 @@ impl Regs for Hw {
 
     fn write(&mut self, pa: u64, width: Width, value: u32) {
         self.0.borrow_mut().reg_write(pa, width, value);
+    }
+
+    fn wait_interrupt(&mut self) -> Option<u64> {
+        let b = &mut self.0.borrow_mut().bus;
+        b.waits += 1;
+        (b.interrupts > 0).then_some(b.interrupts)
     }
 }
 
@@ -1215,6 +1254,91 @@ fn read_many(machine: Machine, first: u64, out: &mut [u8]) -> (Result<u64, Probe
     let got = read_sectors(&layout, &mut regs, &mut mem, FRAMES, first, out, 4);
     drop((regs, mem));
     (got, Rc::try_unwrap(hw).ok().unwrap().into_inner())
+}
+
+fn read_routed(
+    machine: Machine,
+    first: u64,
+    out: &mut [u8],
+    vector: u16,
+) -> (Result<u64, ProbeError>, Machine) {
+    let layout = parse(&rng_config(0x1042, true), &rng_bars()).unwrap();
+    let hw = Rc::new(RefCell::new(machine));
+    let (mut regs, mut mem) = (Hw(hw.clone()), Hw(hw.clone()));
+    let got = read_sectors_by_interrupt(
+        &layout,
+        &mut regs,
+        &mut mem,
+        FRAMES,
+        first,
+        out,
+        (4, vector),
+    );
+    drop((regs, mem));
+    (got, Rc::try_unwrap(hw).ok().unwrap().into_inner())
+}
+
+#[test]
+fn nuc19_block_read_completes_by_the_queue_interrupt() {
+    // Two sectors, each reaped only after one more interrupt: the queue
+    // named the entry, read back, and the driver asked for interrupts.
+    let mut out = [0u8; 2 * SECTOR];
+    let (got, m) = read_routed(block(BlkFault::None), 3, &mut out, 1);
+    assert_eq!(got, Ok(8));
+    assert_eq!(out.to_vec(), disk(8)[3 * 512..5 * 512].to_vec());
+    assert_eq!(m.u16_at(AVAIL), 0);
+    let b = &m.bus;
+    assert_eq!((b.vectors.clone(), b.interrupts, b.waits), (vec![1], 2, 2));
+    // Reset leaves the queue without a vector again.
+    assert_eq!((b.vector, b.notifies, b.resets, b.status), (None, 2, 2, 0));
+    assert_eq!(b.unexpected, Vec::<String>::new());
+    assert_eq!(m.dev.violations, Vec::<String>::new());
+    // Polling names no vector, asks for no interrupts and never waits.
+    let mut out = [0u8; SECTOR];
+    let (got, m) = read_many(block(BlkFault::None), 3, &mut out);
+    assert_eq!(got, Ok(8));
+    assert_eq!(m.u16_at(AVAIL), AVAIL_F_NO_INTERRUPT);
+    let b = &m.bus;
+    assert_eq!((b.vectors.len(), b.interrupts, b.waits), (0, 0, 0));
+
+    // An entry the device refuses fails the function before the queue is
+    // enabled or anything published; no vector is refused as well.
+    for (vector, read) in [
+        (MSIX_VECTORS as u16, u32::from(NO_VECTOR)),
+        (NO_VECTOR, 0xFFFF),
+    ] {
+        let mut out = [0xEEu8; SECTOR];
+        let (got, m) = read_routed(block(BlkFault::None), 0, &mut out, vector);
+        assert_eq!(
+            got,
+            Err(ProbeError::Transport(PciError::QueueVector {
+                asked: vector,
+                read
+            }))
+        );
+        let b = &m.bus;
+        assert_eq!((b.enable, b.notifies, b.resets, b.waits), (0, 0, 2, 0));
+        assert_eq!(m.dev.chains.len(), 0);
+    }
+    // A device that completes without interrupting is refused, and no
+    // device byte remains in the buffer.
+    let mut deaf = block(BlkFault::None);
+    deaf.bus.quiet_after = Some(0);
+    let mut out = [0xEEu8; SECTOR];
+    let (got, m) = read_routed(deaf, 2, &mut out, 1);
+    assert_eq!(got, Err(ProbeError::NoInterrupt));
+    assert_eq!((m.bus.waits, m.bus.resets), (1, 2));
+    assert_eq!(out, [0xEE; SECTOR]);
+    // One interrupt for two requests: the second wait sees no new delivery
+    // and the first sector, already copied, is zeroed.
+    let mut once = block(BlkFault::None);
+    once.bus.quiet_after = Some(1);
+    let mut out = [0xEEu8; 2 * SECTOR];
+    let (got, m) = read_routed(once, 2, &mut out, 0);
+    assert_eq!(got, Err(ProbeError::NoInterrupt));
+    assert_eq!((m.bus.interrupts, m.bus.waits, m.bus.resets), (1, 2, 2));
+    assert_eq!(out[..SECTOR], [0; SECTOR]);
+    assert_eq!(out[SECTOR..], [0xEE; SECTOR]);
 }
 
 /// The sector each served block request named, in order.
@@ -2561,6 +2685,22 @@ fn nuc19_blockd_volume_io_reaches_the_virtio_disk() {
     );
     assert_eq!(blockd.verify_invariants(), Ok(()));
 
+    // A repeated confirmation must not send the old bytes to sector 13.
+    let newer = vol_sqe(BlockOp::Write, g, 5, 1, 62);
+    let (now, _) = blockd
+        .submit_write_block(1, newer, data, false, false, &mut alloc)
+        .unwrap();
+    let sent = traffic(&hw);
+    for old in [tid, now.unwrap()] {
+        let result = blockd.confirm_shard_persistence(old, &mut alloc);
+        assert_eq!(
+            &hw.borrow().dev.disk.as_ref().unwrap()[13 * 512..14 * 512],
+            &data
+        );
+        assert_eq!(traffic(&hw), sent);
+        assert_eq!(result, Err(BlockError::InvalidTransfer));
+    }
+
     // What blockd refuses itself reaches no register and leaves the buffer.
     let before = traffic(&hw);
     let mut sentinel = [0x5Au8; 2 * SECTOR];
@@ -2698,6 +2838,248 @@ fn nuc19_blockd_sim_disk_round_trips() {
         .confirm_shard_persistence(tid.unwrap(), &mut alloc)
         .unwrap();
     assert_eq!(blockd.read_raw_block(4), Ok([0x44; B]));
+    check_flush_boundaries();
+    check_loss_and_replacement();
+}
+
+fn two_shards() -> (BlockDeviceRuntime, u64) {
+    let mut alloc = AllocBudget::unlimited();
+    let mut dev = BlockDeviceRuntime::try_new(1, 2, 8, 2, &mut alloc).unwrap();
+    let rights = VOL_RIGHT_READ | VOL_RIGHT_WRITE | VOL_RIGHT_FLUSH;
+    let g = dev
+        .mint_or_replace_volume(0, 0, 8, rights, Some(1), &mut alloc)
+        .unwrap()
+        .volume_gen;
+    (dev, g)
+}
+
+fn check_flush_boundaries() {
+    let (mut dev, g) = two_shards();
+    let mut alloc = AllocBudget::unlimited();
+    let mut first = vol_sqe(BlockOp::Write, g, 0, 1, 10);
+    first.flags = SQE_FLAG_FUA;
+    let (a, ack) = dev
+        .submit_write_block(0, first, [1; SIM_BLOCK_BYTES], true, false, &mut alloc)
+        .unwrap();
+    assert!(ack.is_none());
+    let flush = vol_sqe(BlockOp::Flush, g, 0, 0, 11);
+    assert_eq!(dev.submit_flush(1, flush, &mut alloc), Ok(None));
+    let later = vol_sqe(BlockOp::Write, g, 1, 1, 12);
+    let (b, ack) = dev
+        .submit_write_block(1, later, [2; SIM_BLOCK_BYTES], true, false, &mut alloc)
+        .unwrap();
+    assert_eq!(ack.unwrap().user_data, 12);
+    // Before either write persists, only the acknowledged block is visible.
+    let mut bytes = [0xff; 3 * SIM_BLOCK_BYTES];
+    let read = vol_sqe(BlockOp::Read, g, 0, 2, 14);
+    let cqe = dev.submit_read(0, read, &mut bytes, &mut alloc).unwrap();
+    assert_eq!(cqe.status, BlockStatus::Ok);
+    assert_eq!(bytes[..SIM_BLOCK_BYTES], [0; SIM_BLOCK_BYTES]);
+    assert_eq!(
+        bytes[SIM_BLOCK_BYTES..2 * SIM_BLOCK_BYTES],
+        [2; SIM_BLOCK_BYTES]
+    );
+    assert_eq!(bytes[2 * SIM_BLOCK_BYTES..], [0xff; SIM_BLOCK_BYTES]);
+    assert_eq!(dev.read_raw_block(1), Ok([0; SIM_BLOCK_BYTES]));
+    // A read-only alias starts at the acknowledged physical block.
+    let alias = dev
+        .mint_or_replace_volume(1, 1, 1, VOL_RIGHT_READ, None, &mut alloc)
+        .unwrap();
+    let mut alias_read = vol_sqe(BlockOp::Read, alias.volume_gen, 0, 1, 15);
+    alias_read.volume_slot = alias.slot_index;
+    let mut seen = [0; SIM_BLOCK_BYTES];
+    let result = dev
+        .submit_read(1, alias_read, &mut seen, &mut alloc)
+        .unwrap();
+    assert_eq!(result.status, BlockStatus::Ok);
+    assert_eq!(seen, [2; SIM_BLOCK_BYTES]);
+    assert_eq!(
+        dev.submit_flush(
+            0,
+            BlockSqe {
+                user_data: 13,
+                ..flush
+            },
+            &mut alloc
+        ),
+        Ok(None)
+    );
+    assert_eq!(dev.confirm_shard_persistence(a.unwrap(), &mut alloc), Ok(1));
+    assert_eq!(dev.read_raw_block(1), Ok([0; SIM_BLOCK_BYTES]));
+    assert_eq!(dev.verify_invariants(), Ok(()));
+    assert_eq!(
+        dev.completions()
+            .iter()
+            .map(|c| c.user_data)
+            .collect::<Vec<_>>(),
+        [12, 14, 15, 10, 11]
+    );
+    for mut next in [later, first] {
+        if next.lba == 0 {
+            next.flags |= SQE_FLAG_PREFLUSH;
+        }
+        assert_eq!(
+            dev.submit_write_block(0, next, [3; SIM_BLOCK_BYTES], false, false, &mut alloc),
+            Err(BlockError::OutstandingTransferNotRetired)
+        );
+    }
+    assert_eq!(dev.confirm_shard_persistence(b.unwrap(), &mut alloc), Ok(1));
+    assert_eq!(dev.completions().last().unwrap().user_data, 13);
+    assert_eq!(dev.read_raw_block(1), Ok([2; SIM_BLOCK_BYTES]));
+    dev.register_region_budget(0, 1, &mut alloc).unwrap();
+    for flags in [SQE_FLAG_FUA, SQE_FLAG_PREFLUSH, 0x80] {
+        let mut untouched = [0xff; 2 * SIM_BLOCK_BYTES];
+        let cqe = dev
+            .submit_read(0, BlockSqe { flags, ..read }, &mut untouched, &mut alloc)
+            .unwrap();
+        assert_eq!(cqe.status, BlockStatus::Denied);
+        assert_eq!(untouched, [0xff; 2 * SIM_BLOCK_BYTES]);
+        let result = dev
+            .submit_flush(1, BlockSqe { flags, ..flush }, &mut alloc)
+            .unwrap();
+        assert_eq!(result.map(|c| c.status), Some(BlockStatus::Denied));
+    }
+    // Refused flags spent none of the region's one remaining operation.
+    for status in [BlockStatus::Ok, BlockStatus::Throttled] {
+        assert_eq!(
+            dev.submit_flush(1, flush, &mut alloc)
+                .unwrap()
+                .unwrap()
+                .status,
+            status
+        );
+    }
+}
+
+fn check_loss_and_replacement() {
+    let rights = VOL_RIGHT_WRITE | VOL_RIGHT_FLUSH;
+    for in_flight in [true, false] {
+        let (mut dev, g) = two_shards();
+        let mut alloc = AllocBudget::unlimited();
+        let write = vol_sqe(BlockOp::Write, g, 0, 1, 21);
+        let (id, ack) = dev
+            .submit_write_block(0, write, [1; SIM_BLOCK_BYTES], true, in_flight, &mut alloc)
+            .unwrap();
+        let id = id.unwrap();
+        assert_eq!(ack.is_none(), in_flight);
+        assert!(dev.resolve_fenced_transfer(id, true).is_err());
+        for access in [VOL_RIGHT_READ, rights] {
+            assert_eq!(
+                dev.mint_or_replace_volume(0, 0, 8, access, Some(2), &mut alloc),
+                Err(BlockError::OutstandingTransferNotRetired)
+            );
+        }
+        let flush = vol_sqe(BlockOp::Flush, g, 0, 0, 22);
+        assert_eq!(dev.submit_flush(1, flush, &mut alloc), Ok(None));
+        dev.inject_driver_loss().unwrap();
+        assert_eq!(
+            dev.admit_successor_driver(),
+            Err(BlockError::OutstandingTransferNotRetired)
+        );
+        dev.resolve_fenced_transfer(id, true).unwrap();
+        assert!(dev.resolve_fenced_transfer(id, true).is_err());
+        assert_eq!(dev.admit_successor_driver(), Ok(2));
+        let status = if in_flight {
+            BlockStatus::DeviceGone
+        } else {
+            BlockStatus::Ok
+        };
+        assert_eq!(
+            dev.completions()
+                .iter()
+                .map(|c| (c.user_data, c.status))
+                .collect::<Vec<_>>(),
+            [(21, status), (22, BlockStatus::DeviceGone)]
+        );
+        let new = dev
+            .mint_or_replace_volume(0, 0, 8, rights, Some(2), &mut alloc)
+            .unwrap();
+        let next = vol_sqe(BlockOp::Write, new.volume_gen, 0, 1, 23);
+        dev.submit_write_block(1, next, [2; SIM_BLOCK_BYTES], false, false, &mut alloc)
+            .unwrap();
+        assert!(dev.confirm_shard_persistence(id, &mut alloc).is_err());
+        assert_eq!(dev.read_raw_block(0), Ok([2; SIM_BLOCK_BYTES]));
+        assert_eq!(dev.verify_invariants(), Ok(()));
+    }
+}
+
+fn check_allocation_cuts() {
+    for cut in 1..=2 {
+        let (mut dev, g) = two_shards();
+        let mut alloc = AllocBudget::unlimited();
+        dev.register_region_budget(0, 1, &mut alloc).unwrap();
+        let mut bytes = [0x55; SIM_BLOCK_BYTES];
+        let read = vol_sqe(BlockOp::Read, g, 0, 1, 70);
+        assert_eq!(
+            dev.submit_read(0, read, &mut bytes, &mut AllocBudget::fail_on(cut)),
+            Err(BlockError::OutOfMemory)
+        );
+        assert_eq!(bytes, [0x55; SIM_BLOCK_BYTES]);
+        assert!(dev.completions().is_empty());
+        assert!(dev.dispatch_priority_log().is_empty());
+        assert_eq!(
+            dev.submit_read(0, read, &mut bytes, &mut alloc)
+                .unwrap()
+                .status,
+            BlockStatus::Ok
+        );
+        assert_eq!(bytes, [0; SIM_BLOCK_BYTES]);
+    }
+    for delay in [false, true] {
+        for cut in 1..=4 {
+            let (mut dev, g) = two_shards();
+            let mut alloc = AllocBudget::unlimited();
+            dev.register_region_budget(0, 1, &mut alloc).unwrap();
+            let mut write = vol_sqe(BlockOp::Write, g, 2, 1, 71);
+            write.flags = SQE_FLAG_FUA;
+            let bytes = [0x71; SIM_BLOCK_BYTES];
+            let mut fault = AllocBudget::fail_on(cut);
+            let result = dev.submit_write_block(0, write, bytes, delay, false, &mut fault);
+            let (id, ack) = if result == Err(BlockError::OutOfMemory) {
+                assert_eq!(dev.read_raw_block(2), Ok([0; SIM_BLOCK_BYTES]), "cut {cut}");
+                assert!(dev.completions().is_empty());
+                assert!(dev.dispatch_priority_log().is_empty());
+                dev.submit_write_block(0, write, bytes, delay, false, &mut alloc)
+                    .unwrap()
+            } else {
+                result.unwrap()
+            };
+            assert_eq!(id, Some(1));
+            assert_eq!(ack.is_none(), delay);
+            if delay {
+                let mut flush = vol_sqe(BlockOp::Flush, g, 0, 0, 72);
+                flush.region_id = 1;
+                dev.register_region_budget(1, 1, &mut alloc).unwrap();
+                assert_eq!(
+                    dev.submit_flush(1, flush, &mut AllocBudget::fail_on(1)),
+                    Err(BlockError::OutOfMemory)
+                );
+                assert_eq!(dev.submit_flush(1, flush, &mut alloc), Ok(None));
+                // Immediate replies must leave room for both deferred completions.
+                for tag in 0..8 {
+                    let read = vol_sqe(BlockOp::Read, g, 0, 1, tag);
+                    assert_eq!(
+                        dev.submit_read(0, read, &mut [0; SIM_BLOCK_BYTES], &mut alloc)
+                            .unwrap()
+                            .status,
+                        BlockStatus::Throttled
+                    );
+                }
+                let mut no_growth = AllocBudget::fail_on(1);
+                assert_eq!(dev.confirm_shard_persistence(1, &mut no_growth), Ok(1));
+                assert_eq!(no_growth.allocations, 0);
+                assert_eq!(dev.completions().last().unwrap().user_data, 72);
+            }
+            assert_eq!(dev.read_raw_block(2), Ok(bytes));
+            assert_eq!(
+                dev.completions()
+                    .iter()
+                    .filter(|c| c.user_data == 71 && c.status == BlockStatus::Ok)
+                    .count(),
+                1
+            );
+        }
+    }
 }
 
 /// A backend that refuses every request with `status`, after scribbling on
@@ -2789,6 +3171,7 @@ fn nuc19_read_only_virtio_disk_denies_writes_before_any_request() {
 
 #[test]
 fn nuc19_blockd_backend_refusals_fail_closed() {
+    check_allocation_cuts();
     // Whatever a backend's refusal says, blockd completes it as a media
     // error, or as gone, with no bytes: never as success.
     let mut alloc = AllocBudget::unlimited();
@@ -2806,6 +3189,18 @@ fn nuc19_blockd_backend_refusals_fail_closed() {
             .unwrap()
             .volume_gen;
         let mut out = [0x5Au8; 2 * SECTOR];
+        // Even a volatile acknowledgement must not cover up a failed read.
+        let (_, ack) = blockd
+            .submit_write_block(
+                0,
+                vol_sqe(BlockOp::Write, g, 1, 1, 3),
+                [0x66; SECTOR],
+                true,
+                false,
+                &mut alloc,
+            )
+            .unwrap();
+        assert_eq!(ack.unwrap().status, BlockStatus::Ok);
         let cqe = blockd
             .submit_read(0, vol_sqe(BlockOp::Read, g, 1, 2, 1), &mut out, &mut alloc)
             .unwrap();
@@ -3035,6 +3430,15 @@ fn nuc19_blockd_reads_the_gpt_through_the_virtio_disk() {
         }),
         ("array at LBA 1", field(72, &1u64.to_le_bytes())),
         ("array past first usable", field(40, &33u64.to_le_bytes())),
+        ("reversed usable range", field(40, &95u64.to_le_bytes())),
+        ("last usable past disk", field(48, &128u64.to_le_bytes())),
+        ("array straddles disk end", {
+            let mut d = field(72, &127u64.to_le_bytes());
+            d[512 + 40..512 + 48].copy_from_slice(&159u64.to_le_bytes());
+            d[512 + 48..512 + 56].copy_from_slice(&160u64.to_le_bytes());
+            seal_gpt(&mut d);
+            d
+        }),
         ("array wraps", field(72, &(u64::MAX - 8).to_le_bytes())),
     ] {
         let (got, ops) = read_table(d, BlkFault::None);

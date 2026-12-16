@@ -568,6 +568,14 @@ impl VirtqueueGuard {
         ack: u8,
         budget: &mut AllocBudget,
     ) -> Result<u16, GuardError> {
+        if let Some(ctrl_q) = self.net_control_queue()
+            && self.queue(ctrl_q).is_some_and(|q| q.quarantined)
+        {
+            self.net_control = None;
+            self.active_mq_pairs = 1;
+            self.record_refusal(GuardError::QueueQuarantined, u64::from(ctrl_q), budget);
+            return Err(GuardError::QueueQuarantined);
+        }
         let Some(c) = self
             .net_control
             .filter(|c| c.published && c.epoch == epoch && epoch == self.reset_epoch)
@@ -724,18 +732,27 @@ impl VirtqueueGuard {
             self.record_refusal(GuardError::InvalidConfig, win_pa, budget);
             return Err(GuardError::InvalidConfig);
         };
-        if let Some((ts, te)) =
+        let Some((ts, te)) =
             page_aligned_span(self.msix.table_pa, self.msix.table_len, page_granule)
-            && spans_overlap(ws, we, ts, te)
-        {
+        else {
+            self.record_refusal(GuardError::MsixAliasOrWriteDenied, win_pa, budget);
+            return Err(GuardError::MsixAliasOrWriteDenied);
+        };
+        if spans_overlap(ws, we, ts, te) {
             self.record_refusal(GuardError::MsixAliasOrWriteDenied, win_pa, budget);
             return Err(GuardError::MsixAliasOrWriteDenied);
         }
-        if let Some((ps, pe)) = page_aligned_span(self.msix.pba_pa, self.msix.pba_len, page_granule)
-            && spans_overlap(ws, we, ps, pe)
-        {
-            self.record_refusal(GuardError::MsixAliasOrWriteDenied, win_pa, budget);
-            return Err(GuardError::MsixAliasOrWriteDenied);
+        if self.msix.pba_len > 0 {
+            let Some((ps, pe)) =
+                page_aligned_span(self.msix.pba_pa, self.msix.pba_len, page_granule)
+            else {
+                self.record_refusal(GuardError::MsixAliasOrWriteDenied, win_pa, budget);
+                return Err(GuardError::MsixAliasOrWriteDenied);
+            };
+            if spans_overlap(ws, we, ps, pe) {
+                self.record_refusal(GuardError::MsixAliasOrWriteDenied, win_pa, budget);
+                return Err(GuardError::MsixAliasOrWriteDenied);
+            }
         }
         Ok(())
     }
@@ -785,6 +802,13 @@ impl VirtqueueGuard {
                 .any(|b| b.handle_id == handle_id)
         {
             return Err(GuardError::BufferHandleInvalid);
+        }
+        if base_pfn
+            .checked_mul(4096)
+            .and_then(|pa| pa.checked_add(len_bytes))
+            .is_none()
+        {
+            return Err(GuardError::ExtentOutOfBounds);
         }
         self.buffers
             .try_push(
@@ -1395,9 +1419,14 @@ impl VirtqueueGuard {
             self.record_refusal(GuardError::GpuBackingInUseAcrossQueues, buf_handle, budget);
             return Err(GuardError::GpuBackingInUseAcrossQueues);
         }
-        if is_host_readback && (b.sealed || b.executable || !b.rights.contains(Rights::WRITE)) {
-            self.record_refusal(GuardError::GpuReadbackTargetNotWritable, buf_handle, budget);
-            return Err(GuardError::GpuReadbackTargetNotWritable);
+        if is_host_readback {
+            if b.sealed || b.executable || !b.rights.contains(Rights::WRITE) {
+                self.record_refusal(GuardError::GpuReadbackTargetNotWritable, buf_handle, budget);
+                return Err(GuardError::GpuReadbackTargetNotWritable);
+            }
+        } else if !b.rights.contains(Rights::READ) {
+            self.record_refusal(GuardError::ReversedDmaDirection, buf_handle, budget);
+            return Err(GuardError::ReversedDmaDirection);
         }
         self.gpu_pins
             .try_push(
