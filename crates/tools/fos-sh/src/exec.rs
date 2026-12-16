@@ -12,6 +12,118 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 const SERVICES_STATE_PATH: &str = "/var/lib/fos/services.state";
+const ZONES_STATE_PATH: &str = "/var/lib/fos/zones.state";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZoneRecord {
+    pub name: String,
+    pub image: String,
+    pub root_path: String,
+    pub rights: String,
+    pub state: String,
+    pub region_id: u64,
+    pub generation: u32,
+    pub exec_count: u32,
+    pub last_exec_mode: String,
+    pub active_token: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZoneRegistryState {
+    pub next_region_id: u64,
+    pub zones: BTreeMap<String, ZoneRecord>,
+    pub revoked_tokens: Vec<String>,
+}
+
+impl ZoneRegistryState {
+    pub fn empty() -> Self {
+        Self {
+            next_region_id: 100,
+            zones: BTreeMap::new(),
+            revoked_tokens: Vec::new(),
+        }
+    }
+
+    fn encode(&self) -> String {
+        let mut out = format!("ZSTATE\t{}\n", self.next_region_id);
+        for rec in self.zones.values() {
+            let tok = rec.active_token.as_deref().unwrap_or("-");
+            out.push_str(&format!(
+                "ZONE\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{tok}\n",
+                rec.name,
+                rec.image,
+                rec.root_path,
+                rec.rights,
+                rec.state,
+                rec.region_id,
+                rec.generation,
+                rec.exec_count,
+                rec.last_exec_mode,
+            ));
+        }
+        for rev in &self.revoked_tokens {
+            out.push_str(&format!("ZREVOKED\t{rev}\n"));
+        }
+        out
+    }
+
+    fn decode(text: &str) -> Result<Self, String> {
+        let mut next_region_id = 100u64;
+        let mut zones = BTreeMap::new();
+        let mut revoked_tokens = Vec::new();
+        for line in text.lines() {
+            let parts: Vec<&str> = line.split('\t').collect();
+            match parts.first().copied() {
+                Some("ZSTATE") if parts.len() == 2 => {
+                    next_region_id = parts[1]
+                        .parse::<u64>()
+                        .map_err(|_| "bad ZSTATE next_region_id".to_string())?;
+                }
+                Some("ZONE") if parts.len() == 11 => {
+                    let region_id = parts[6]
+                        .parse::<u64>()
+                        .map_err(|_| "bad ZONE region_id".to_string())?;
+                    let generation = parts[7]
+                        .parse::<u32>()
+                        .map_err(|_| "bad ZONE generation".to_string())?;
+                    let exec_count = parts[8]
+                        .parse::<u32>()
+                        .map_err(|_| "bad ZONE exec_count".to_string())?;
+                    let active_token = if parts[10] == "-" {
+                        None
+                    } else {
+                        Some(parts[10].to_string())
+                    };
+                    zones.insert(
+                        parts[1].to_string(),
+                        ZoneRecord {
+                            name: parts[1].to_string(),
+                            image: parts[2].to_string(),
+                            root_path: parts[3].to_string(),
+                            rights: parts[4].to_string(),
+                            state: parts[5].to_string(),
+                            region_id,
+                            generation,
+                            exec_count,
+                            last_exec_mode: parts[9].to_string(),
+                            active_token,
+                        },
+                    );
+                }
+                Some("ZREVOKED") if parts.len() == 2 => {
+                    revoked_tokens.push(parts[1].to_string());
+                }
+                Some("") | None => {}
+                _ => return Err(format!("corrupt zones.state line `{line}`")),
+            }
+        }
+        Ok(Self {
+            next_region_id,
+            zones,
+            revoked_tokens,
+        })
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceRecord {
@@ -148,7 +260,10 @@ pub struct ShellState {
     pub last_region_quiescent: bool,
     ext4_root_path: Option<PathBuf>,
     cwd: String,
+    zone_jail_root: Option<String>,
+    zone_read_only: bool,
     services: ServiceSupervisionState,
+    zones: ZoneRegistryState,
 }
 
 impl Default for ShellState {
@@ -178,7 +293,10 @@ impl ShellState {
             last_region_quiescent: true,
             ext4_root_path: None,
             cwd: "/".to_string(),
+            zone_jail_root: None,
+            zone_read_only: false,
             services: ServiceSupervisionState::default_bootstrap(),
+            zones: ZoneRegistryState::empty(),
         }
     }
 
@@ -222,6 +340,12 @@ impl ShellState {
         {
             self.services = decoded;
         }
+        if let Ok(raw) = vol.read_file(ZONES_STATE_PATH)
+            && let Ok(text) = std::str::from_utf8(&raw)
+            && let Ok(decoded) = ZoneRegistryState::decode(text)
+        {
+            self.zones = decoded;
+        }
         self.ext4_root_path = Some(path);
         self.cwd = "/".to_string();
         self.set_var("PWD", "/".to_string());
@@ -236,7 +360,16 @@ impl ShellState {
         &self.cwd
     }
 
-    fn resolve_ext4_path(&self, raw: &str) -> String {
+    fn check_zone_writable(&self) -> Result<(), String> {
+        if self.zone_read_only {
+            return Err("EACCES: read-only zone".to_string());
+        }
+        Ok(())
+    }
+
+    /// Resolve a logical path strictly within `self.cwd`, refusing any `..` escape above a
+    /// confined zone jail (`FOS-INV-10` / Doctrine C12). Returns `(logical_path, physical_ext4_path)`.
+    fn resolve_logical_and_physical(&self, raw: &str) -> Result<(String, String), String> {
         let combined = if raw.starts_with('/') {
             raw.to_string()
         } else if self.cwd == "/" {
@@ -250,16 +383,37 @@ impl ShellState {
                 continue;
             }
             if seg == ".." {
-                parts.pop();
+                if parts.is_empty() {
+                    if let Some(ref jail) = self.zone_jail_root {
+                        return Err(format!("PERMISSION_DENIED: zone escape above {jail} refused"));
+                    }
+                } else {
+                    parts.pop();
+                }
             } else {
                 parts.push(seg);
             }
         }
-        if parts.is_empty() {
+        let logical = if parts.is_empty() {
             "/".to_string()
         } else {
             format!("/{}", parts.join("/"))
-        }
+        };
+        let physical = match self.zone_jail_root.as_deref() {
+            Some(jail) => {
+                if logical == "/" {
+                    jail.to_string()
+                } else {
+                    format!("{jail}{logical}")
+                }
+            }
+            None => logical.clone(),
+        };
+        Ok((logical, physical))
+    }
+
+    fn resolve_ext4_path_checked(&self, raw: &str) -> Result<String, String> {
+        self.resolve_logical_and_physical(raw).map(|(_, phys)| phys)
     }
 
     fn open_ext4(&self) -> Result<Ext4Volume, String> {
@@ -272,7 +426,7 @@ impl ShellState {
 
     fn fs_read_bytes(&self, target: &str) -> Result<Vec<u8>, String> {
         if self.ext4_root_path.is_some() {
-            let p = self.resolve_ext4_path(target);
+            let p = self.resolve_ext4_path_checked(target)?;
             let vol = self.open_ext4()?;
             vol.read_file(&p).map_err(|e| e.to_string())
         } else {
@@ -286,8 +440,9 @@ impl ShellState {
     }
 
     fn fs_write_bytes(&self, target: &str, data: &[u8]) -> Result<(), String> {
+        self.check_zone_writable()?;
         if self.ext4_root_path.is_some() {
-            let p = self.resolve_ext4_path(target);
+            let p = self.resolve_ext4_path_checked(target)?;
             let mut vol = self.open_ext4()?;
             vol.write_file(&p, data).map_err(|e| e.to_string())?;
             Ok(())
@@ -297,8 +452,9 @@ impl ShellState {
     }
 
     fn fs_append_bytes(&self, target: &str, data: &[u8]) -> Result<(), String> {
+        self.check_zone_writable()?;
         if self.ext4_root_path.is_some() {
-            let p = self.resolve_ext4_path(target);
+            let p = self.resolve_ext4_path_checked(target)?;
             let mut vol = self.open_ext4()?;
             vol.append_file(&p, data).map_err(|e| e.to_string())?;
             Ok(())
@@ -315,11 +471,19 @@ impl ShellState {
     fn reload_services_if_mounted(&mut self) {
         if self.ext4_root_path.is_some()
             && let Ok(vol) = self.open_ext4()
-            && let Ok(raw) = vol.read_file(SERVICES_STATE_PATH)
-            && let Ok(text) = std::str::from_utf8(&raw)
-            && let Ok(decoded) = ServiceSupervisionState::decode(text)
         {
-            self.services = decoded;
+            if let Ok(raw) = vol.read_file(SERVICES_STATE_PATH)
+                && let Ok(text) = std::str::from_utf8(&raw)
+                && let Ok(decoded) = ServiceSupervisionState::decode(text)
+            {
+                self.services = decoded;
+            }
+            if let Ok(raw) = vol.read_file(ZONES_STATE_PATH)
+                && let Ok(text) = std::str::from_utf8(&raw)
+                && let Ok(decoded) = ZoneRegistryState::decode(text)
+            {
+                self.zones = decoded;
+            }
         }
     }
 
@@ -328,6 +492,16 @@ impl ShellState {
             let mut vol = self.open_ext4()?;
             vol.mkdir_p("/var/lib/fos").map_err(|e| e.to_string())?;
             vol.write_file(SERVICES_STATE_PATH, self.services.encode().as_bytes())
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn persist_zones_if_mounted(&self) -> Result<(), String> {
+        if self.ext4_root_path.is_some() {
+            let mut vol = self.open_ext4()?;
+            vol.mkdir_p("/var/lib/fos").map_err(|e| e.to_string())?;
+            vol.write_file(ZONES_STATE_PATH, self.zones.encode().as_bytes())
                 .map_err(|e| e.to_string())?;
         }
         Ok(())
@@ -971,7 +1145,9 @@ impl ShellState {
             [op, a] if op == "-z" => a.is_empty(),
             [op, p] if matches!(op.as_str(), "-e" | "-f" | "-d" | "-s") => {
                 if self.ext4_root_path.is_some() {
-                    let resolved = self.resolve_ext4_path(p);
+                    let Ok(resolved) = self.resolve_ext4_path_checked(p) else {
+                        return false;
+                    };
                     match self.open_ext4().and_then(|v| v.stat(&resolved).map_err(|e| e.to_string())) {
                         Ok(st) => match op.as_str() {
                             "-e" => true,
@@ -1019,14 +1195,20 @@ impl ShellState {
                 if h.is_empty() { "/".to_string() } else { h }
             });
         if self.ext4_root_path.is_some() {
-            let resolved = self.resolve_ext4_path(&target);
+            let (logical, resolved) = match self.resolve_logical_and_physical(&target) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    stderr.push_str(&format!("cd: {target}: {e}\n"));
+                    return 1;
+                }
+            };
             match self
                 .open_ext4()
                 .and_then(|v| v.stat(&resolved).map_err(|e| e.to_string()))
             {
                 Ok(st) if st.kind == EntryKind::Directory => {
-                    self.cwd = resolved.clone();
-                    self.set_var("PWD", resolved);
+                    self.cwd = logical.clone();
+                    self.set_var("PWD", logical);
                     0
                 }
                 Ok(_) => {
@@ -1063,7 +1245,13 @@ impl ShellState {
         };
         for p in paths {
             if self.ext4_root_path.is_some() {
-                let resolved = self.resolve_ext4_path(p);
+                let resolved = match self.resolve_ext4_path_checked(p) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        stderr.push_str(&format!("ls: {p}: {e}\n"));
+                        return 1;
+                    }
+                };
                 let vol = match self.open_ext4() {
                     Ok(v) => v,
                     Err(e) => {
@@ -1167,21 +1355,23 @@ impl ShellState {
             return 1;
         }
         for d in dirs {
-            let res = if self.ext4_root_path.is_some() {
-                let resolved = self.resolve_ext4_path(d);
-                self.open_ext4().and_then(|mut vol| {
-                    let r = if parents {
-                        vol.mkdir_p(&resolved)
-                    } else {
-                        vol.mkdir(&resolved)
-                    };
-                    r.map(|_| ()).map_err(|e| e.to_string())
-                })
-            } else if parents {
-                fs::create_dir_all(d).map_err(|e| e.to_string())
-            } else {
-                fs::create_dir(d).map_err(|e| e.to_string())
-            };
+            let res = self.check_zone_writable().and_then(|()| {
+                if self.ext4_root_path.is_some() {
+                    let resolved = self.resolve_ext4_path_checked(d)?;
+                    self.open_ext4().and_then(|mut vol| {
+                        let r = if parents {
+                            vol.mkdir_p(&resolved)
+                        } else {
+                            vol.mkdir(&resolved)
+                        };
+                        r.map(|_| ()).map_err(|e| e.to_string())
+                    })
+                } else if parents {
+                    fs::create_dir_all(d).map_err(|e| e.to_string())
+                } else {
+                    fs::create_dir(d).map_err(|e| e.to_string())
+                }
+            });
             if let Err(e) = res {
                 stderr.push_str(&format!("mkdir: {d}: {e}\n"));
                 return 1;
@@ -1205,13 +1395,15 @@ impl ShellState {
             return 1;
         }
         for f in files {
-            let res = if self.ext4_root_path.is_some() {
-                let resolved = self.resolve_ext4_path(f);
-                self.open_ext4()
-                    .and_then(|mut vol| vol.unlink(&resolved).map_err(|e| e.to_string()))
-            } else {
-                fs::remove_file(f).map_err(|e| e.to_string())
-            };
+            let res = self.check_zone_writable().and_then(|()| {
+                if self.ext4_root_path.is_some() {
+                    let resolved = self.resolve_ext4_path_checked(f)?;
+                    self.open_ext4()
+                        .and_then(|mut vol| vol.unlink(&resolved).map_err(|e| e.to_string()))
+                } else {
+                    fs::remove_file(f).map_err(|e| e.to_string())
+                }
+            });
             if let Err(e) = res
                 && !force
             {
@@ -1228,13 +1420,15 @@ impl ShellState {
             return 1;
         }
         for d in args {
-            let res = if self.ext4_root_path.is_some() {
-                let resolved = self.resolve_ext4_path(d);
-                self.open_ext4()
-                    .and_then(|mut vol| vol.rmdir(&resolved).map_err(|e| e.to_string()))
-            } else {
-                fs::remove_dir(d).map_err(|e| e.to_string())
-            };
+            let res = self.check_zone_writable().and_then(|()| {
+                if self.ext4_root_path.is_some() {
+                    let resolved = self.resolve_ext4_path_checked(d)?;
+                    self.open_ext4()
+                        .and_then(|mut vol| vol.rmdir(&resolved).map_err(|e| e.to_string()))
+                } else {
+                    fs::remove_dir(d).map_err(|e| e.to_string())
+                }
+            });
             if let Err(e) = res {
                 stderr.push_str(&format!("rmdir: {d}: {e}\n"));
                 return 1;
@@ -1273,18 +1467,30 @@ impl ShellState {
         };
         let mut dst = args[1].clone();
         if self.ext4_root_path.is_some() {
-            let src_res = self.resolve_ext4_path(&args[0]);
-            let dst_res = self.resolve_ext4_path(&dst);
+            let (src_log, _) = match self.resolve_logical_and_physical(&args[0]) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    stderr.push_str(&format!("cp: {}: {e}\n", args[0]));
+                    return 1;
+                }
+            };
+            let (dst_log, dst_phys) = match self.resolve_logical_and_physical(&dst) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    stderr.push_str(&format!("cp: {dst}: {e}\n"));
+                    return 1;
+                }
+            };
             if let Ok(vol) = self.open_ext4()
                 && vol
-                    .stat(&dst_res)
+                    .stat(&dst_phys)
                     .is_ok_and(|s| s.kind == EntryKind::Directory)
-                && let Some(base) = src_res.rsplit('/').next()
+                && let Some(base) = src_log.rsplit('/').next()
             {
-                dst = if dst_res == "/" {
+                dst = if dst_log == "/" {
                     format!("/{base}")
                 } else {
-                    format!("{dst_res}/{base}")
+                    format!("{dst_log}/{base}")
                 };
             }
         } else if Path::new(&dst).is_dir()
@@ -1304,26 +1510,28 @@ impl ShellState {
             stderr.push_str("usage: mv <src> <dst>\n");
             return 1;
         }
-        let res = if self.ext4_root_path.is_some() {
-            let src = self.resolve_ext4_path(&args[0]);
-            let mut dst = self.resolve_ext4_path(&args[1]);
-            self.open_ext4().and_then(|mut vol| {
-                if vol
-                    .stat(&dst)
-                    .is_ok_and(|s| s.kind == EntryKind::Directory)
-                    && let Some(base) = src.rsplit('/').next()
-                {
-                    dst = if dst == "/" {
-                        format!("/{base}")
-                    } else {
-                        format!("{dst}/{base}")
-                    };
-                }
-                vol.rename(&src, &dst).map_err(|e| e.to_string())
-            })
-        } else {
-            fs::rename(&args[0], &args[1]).map_err(|e| e.to_string())
-        };
+        let res = self.check_zone_writable().and_then(|()| {
+            if self.ext4_root_path.is_some() {
+                let src = self.resolve_ext4_path_checked(&args[0])?;
+                let mut dst = self.resolve_ext4_path_checked(&args[1])?;
+                self.open_ext4().and_then(|mut vol| {
+                    if vol
+                        .stat(&dst)
+                        .is_ok_and(|s| s.kind == EntryKind::Directory)
+                        && let Some(base) = src.rsplit('/').next()
+                    {
+                        dst = if dst == "/" {
+                            format!("/{base}")
+                        } else {
+                            format!("{dst}/{base}")
+                        };
+                    }
+                    vol.rename(&src, &dst).map_err(|e| e.to_string())
+                })
+            } else {
+                fs::rename(&args[0], &args[1]).map_err(|e| e.to_string())
+            }
+        });
         if let Err(e) = res {
             stderr.push_str(&format!("mv: {e}\n"));
             return 1;
@@ -1392,7 +1600,13 @@ impl ShellState {
         }
         for p in args {
             if self.ext4_root_path.is_some() {
-                let resolved = self.resolve_ext4_path(p);
+                let (logical, resolved) = match self.resolve_logical_and_physical(p) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        stderr.push_str(&format!("stat: {p}: {e}\n"));
+                        return 1;
+                    }
+                };
                 match self
                     .open_ext4()
                     .and_then(|v| v.stat(&resolved).map_err(|e| e.to_string()))
@@ -1403,7 +1617,7 @@ impl ShellState {
                             EntryKind::File => "file",
                         };
                         stdout.push_str(&format!(
-                            "path={resolved} ino={} kind={kind} size={} links={} blocks_512={} extents={}\n",
+                            "path={logical} ino={} kind={kind} size={} links={} blocks_512={} extents={}\n",
                             st.ino, st.size, st.links, st.blocks_512, st.extent_count
                         ));
                     }
@@ -1429,9 +1643,13 @@ impl ShellState {
     }
 
     fn builtin_fos(&mut self, args: &[String], stdout: &mut String, stderr: &mut String) -> i32 {
+        if self.zone_jail_root.is_some() {
+            stderr.push_str("PERMISSION_DENIED: host control plane unavailable inside confined zone\n");
+            return 1;
+        }
         self.reload_services_if_mounted();
         let Some((sub, rest)) = args.split_first() else {
-            stderr.push_str("usage: fos <situation|fsck|service <list|status|token|start|stop|fault|restart|check-auth>>\n");
+            stderr.push_str("usage: fos <situation|fsck|service|zone> ...\n");
             return 2;
         };
         match sub.as_str() {
@@ -1443,6 +1661,13 @@ impl ShellState {
                     .filter(|s| s.state == "ready")
                     .count();
                 let total = self.services.services.len();
+                let zones_open = self
+                    .zones
+                    .zones
+                    .values()
+                    .filter(|z| z.state == "open")
+                    .count();
+                let zones_total = self.zones.zones.len();
                 stdout.push_str("embedding=Hosted\n");
                 if let Some(p) = self.ext4_root_path.as_deref() {
                     match Ext4Volume::open_file(p).and_then(|v| v.fsck_validate()) {
@@ -1466,10 +1691,10 @@ impl ShellState {
                     stdout.push_str("root_fs=host\n");
                 }
                 stdout.push_str(&format!(
-                    "services_ready={ready}/{total} job_regions_closed={} last_region_quiescent={} revoked_tokens={}\n",
+                    "services_ready={ready}/{total} zones_open={zones_open}/{zones_total} job_regions_closed={} last_region_quiescent={} revoked_tokens={}\n",
                     self.job_regions_closed,
                     self.last_region_quiescent,
-                    self.services.revoked_tokens.len()
+                    self.services.revoked_tokens.len() + self.zones.revoked_tokens.len()
                 ));
                 0
             }
@@ -1691,12 +1916,498 @@ impl ShellState {
                     }
                 }
             }
+            "zone" => self.builtin_fos_zone(rest, stdout, stderr),
             other => {
                 stderr.push_str(&format!("fos: unknown subcommand `{other}`\n"));
                 2
             }
         }
     }
+
+    fn builtin_fos_zone(
+        &mut self,
+        rest: &[String],
+        stdout: &mut String,
+        stderr: &mut String,
+    ) -> i32 {
+        let Some((action, zargs)) = rest.split_first() else {
+            stderr.push_str(
+                "usage: fos zone <create|list|status|token|install-elf|exec|destroy|check-auth> [args...]\n",
+            );
+            return 2;
+        };
+        match action.as_str() {
+            "create" => {
+                let Some(name) = zargs.first() else {
+                    stderr.push_str("usage: fos zone create <name> [--image <ref>] [--ro]\n");
+                    return 2;
+                };
+                if name.is_empty()
+                    || name.len() > 32
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                {
+                    stderr.push_str(&format!("fos zone create: invalid zone name `{name}`\n"));
+                    return 2;
+                }
+                let mut image = String::from("frankenos:minimal");
+                let mut rights = String::from("rw");
+                let mut i = 1;
+                while i < zargs.len() {
+                    match zargs[i].as_str() {
+                        "--image" => {
+                            i += 1;
+                            if let Some(v) = zargs.get(i) {
+                                image = v.clone();
+                            }
+                        }
+                        "--ro" => rights = String::from("ro"),
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                if self
+                    .zones
+                    .zones
+                    .get(name)
+                    .is_some_and(|z| z.state == "open")
+                {
+                    stderr.push_str(&format!("ZONE_EXISTS: zone `{name}` is already open\n"));
+                    return 1;
+                }
+                let prev_gen = self.zones.zones.get(name).map_or(0, |z| z.generation);
+                let generation = prev_gen.saturating_add(1);
+                let rid = self.zones.next_region_id;
+                let root_path = format!("/zones/{name}");
+                let token = format!("zone:{name}:r{rid}:g{generation}:live");
+                if self.ext4_root_path.is_some() {
+                    let seed_res = self.open_ext4().and_then(|mut vol| {
+                        for sub in ["etc", "home/agent", "bin", "tmp"] {
+                            vol.mkdir_p(&format!("{root_path}/{sub}"))
+                                .map_err(|e| e.to_string())?;
+                        }
+                        let os_rel = format!(
+                            "NAME=\"FrankenOS Zone\"\nZONE=\"{name}\"\nIMAGE=\"{image}\"\nRIGHTS=\"{rights}\"\n"
+                        );
+                        vol.write_file(&format!("{root_path}/etc/os-release"), os_rel.as_bytes())
+                            .map_err(|e| e.to_string())?;
+                        Ok(())
+                    });
+                    if let Err(e) = seed_res {
+                        stderr.push_str(&format!("fos zone create: ext4 seed failed: {e}\n"));
+                        return 1;
+                    }
+                }
+                self.zones.next_region_id += 1;
+                self.zones.zones.insert(
+                    name.clone(),
+                    ZoneRecord {
+                        name: name.clone(),
+                        image: image.clone(),
+                        root_path: root_path.clone(),
+                        rights: rights.clone(),
+                        state: "open".into(),
+                        region_id: rid,
+                        generation,
+                        exec_count: 0,
+                        last_exec_mode: "none".into(),
+                        active_token: Some(token.clone()),
+                    },
+                );
+                if let Err(e) = self.persist_zones_if_mounted() {
+                    stderr.push_str(&format!("fos zone create: persist failed: {e}\n"));
+                    return 1;
+                }
+                stdout.push_str(&format!(
+                    "created={name} image={image} root={root_path} rights={rights} region={rid} gen={generation} token={token}\n"
+                ));
+                0
+            }
+            "list" => {
+                for rec in self.zones.zones.values() {
+                    let tok = rec.active_token.as_deref().unwrap_or("-");
+                    stdout.push_str(&format!(
+                        "{} state={} image={} root={} rights={} region={} gen={} execs={} last_exec_mode={} token={tok}\n",
+                        rec.name,
+                        rec.state,
+                        rec.image,
+                        rec.root_path,
+                        rec.rights,
+                        rec.region_id,
+                        rec.generation,
+                        rec.exec_count,
+                        rec.last_exec_mode
+                    ));
+                }
+                0
+            }
+            "status" => {
+                let Some(name) = zargs.first() else {
+                    stderr.push_str("usage: fos zone status <name>\n");
+                    return 2;
+                };
+                let Some(rec) = self.zones.zones.get(name) else {
+                    stderr.push_str(&format!("ZONE_NOT_FOUND: `{name}`\n"));
+                    return 1;
+                };
+                let tok = rec.active_token.as_deref().unwrap_or("-");
+                stdout.push_str(&format!(
+                    "zone={} state={} image={} root={} rights={} region={} gen={} execs={} last_exec_mode={} token={tok}\n",
+                    rec.name,
+                    rec.state,
+                    rec.image,
+                    rec.root_path,
+                    rec.rights,
+                    rec.region_id,
+                    rec.generation,
+                    rec.exec_count,
+                    rec.last_exec_mode
+                ));
+                0
+            }
+            "token" => {
+                let Some(name) = zargs.first() else {
+                    stderr.push_str("usage: fos zone token <name>\n");
+                    return 2;
+                };
+                match self
+                    .zones
+                    .zones
+                    .get(name)
+                    .and_then(|z| z.active_token.as_deref())
+                {
+                    Some(tok) => {
+                        stdout.push_str(tok);
+                        stdout.push('\n');
+                        0
+                    }
+                    None => {
+                        stderr.push_str(&format!("fos zone token: `{name}` has no active token\n"));
+                        1
+                    }
+                }
+            }
+            "check-auth" => {
+                if zargs.len() < 2 {
+                    stderr.push_str("usage: fos zone check-auth <name> <token>\n");
+                    return 2;
+                }
+                let name = &zargs[0];
+                let token = &zargs[1];
+                if self.zones.revoked_tokens.contains(token) {
+                    stdout.push_str(&format!("REVOKED_AUTHORITY {name} {token}\n"));
+                    return 1;
+                }
+                match self.zones.zones.get(name) {
+                    Some(rec)
+                        if rec.state == "open"
+                            && rec.active_token.as_deref() == Some(token.as_str()) =>
+                    {
+                        stdout.push_str(&format!("AUTHORIZED {name} {token}\n"));
+                        0
+                    }
+                    _ => {
+                        stdout.push_str(&format!("DENIED {name} {token}\n"));
+                        1
+                    }
+                }
+            }
+            "install-elf" => {
+                if zargs.len() < 3 {
+                    stderr.push_str(
+                        "usage: fos zone install-elf <name> <zone_dst_path> <host_src_path>\n",
+                    );
+                    return 2;
+                }
+                let name = &zargs[0];
+                let zone_dst = &zargs[1];
+                let host_src = &zargs[2];
+                let Some(rec) = self.zones.zones.get(name).cloned() else {
+                    stderr.push_str(&format!("ZONE_NOT_FOUND: `{name}`\n"));
+                    return 1;
+                };
+                if rec.state != "open" {
+                    stderr.push_str(&format!("ZONE_CLOSED: `{name}`\n"));
+                    return 1;
+                }
+                let bytes = match fs::read(host_src) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        stderr.push_str(&format!("fos zone install-elf: read {host_src}: {e}\n"));
+                        return 1;
+                    }
+                };
+                if bytes.len() < 64 || &bytes[0..4] != b"\x7fELF" {
+                    stderr.push_str("fos zone install-elf: source is not an ELF binary\n");
+                    return 1;
+                }
+                let mut child = self.make_confined_zone_shell(&rec);
+                child.zone_read_only = false; // host operator installation
+                let phys_dst = match child.resolve_ext4_path_checked(zone_dst) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        stderr.push_str(&format!("fos zone install-elf: {e}\n"));
+                        return 1;
+                    }
+                };
+                if self.ext4_root_path.is_some() {
+                    let res = self.open_ext4().and_then(|mut vol| {
+                        if let Some((parent, _)) = phys_dst.rsplit_once('/')
+                            && !parent.is_empty()
+                        {
+                            vol.mkdir_p(parent).map_err(|e| e.to_string())?;
+                        }
+                        vol.write_file(&phys_dst, &bytes).map_err(|e| e.to_string())
+                    });
+                    if let Err(e) = res {
+                        stderr.push_str(&format!("fos zone install-elf: ext4 write failed: {e}\n"));
+                        return 1;
+                    }
+                }
+                stdout.push_str(&format!(
+                    "installed_elf={name} path={zone_dst} bytes={}\n",
+                    bytes.len()
+                ));
+                0
+            }
+            "exec" => {
+                let Some(name) = zargs.first() else {
+                    stderr.push_str("usage: fos zone exec <name> [--] <cmd> [args...]\n");
+                    return 2;
+                };
+                let mut cmd_slice = &zargs[1..];
+                if cmd_slice.first().map(String::as_str) == Some("--") {
+                    cmd_slice = &cmd_slice[1..];
+                }
+                if cmd_slice.is_empty() {
+                    stderr.push_str("fos zone exec: missing command\n");
+                    return 2;
+                }
+                let Some(rec) = self.zones.zones.get(name).cloned() else {
+                    stderr.push_str(&format!("ZONE_NOT_FOUND: `{name}`\n"));
+                    return 1;
+                };
+                if rec.state != "open" {
+                    stderr.push_str(&format!("ZONE_CLOSED: zone `{name}` is retired\n"));
+                    return 1;
+                }
+                let cmd = &cmd_slice[0];
+                let cmd_args = &cmd_slice[1..];
+                let mut child = self.make_confined_zone_shell(&rec);
+
+                // 1. Check if `cmd` points to a real ELF binary stored inside the zone's ext4 root!
+                let maybe_elf = if self.ext4_root_path.is_some()
+                    && (cmd.starts_with('/') || cmd.starts_with("./"))
+                {
+                    child
+                        .resolve_ext4_path_checked(cmd)
+                        .ok()
+                        .and_then(|phys| self.open_ext4().ok().and_then(|v| v.read_file(&phys).ok()))
+                        .filter(|bytes| bytes.len() >= 64 && &bytes[0..4] == b"\x7fELF")
+                } else {
+                    None
+                };
+
+                let (status, mode_used) = if let Some(elf_bytes) = maybe_elf {
+                    let st = self.exec_real_elf_in_zone(&rec, cmd, &elf_bytes, cmd_args, stdout, stderr);
+                    (st, "elf_binary")
+                } else {
+                    // Confined zone shell / BusyBox applet execution strictly inside `/zones/<name>`!
+                    let (eff_cmd, eff_args): (&str, &[String]) =
+                        if matches!(cmd.as_str(), "/bin/busybox" | "busybox") {
+                            let Some((applet, rest_a)) = cmd_args.split_first() else {
+                                stderr.push_str("busybox: missing applet\n");
+                                return 2;
+                            };
+                            (applet.as_str(), rest_a)
+                        } else {
+                            (cmd.as_str(), cmd_args)
+                        };
+                    let st = if eff_cmd == "sh"
+                        && eff_args.first().map(String::as_str) == Some("-c")
+                        && eff_args.len() >= 2
+                    {
+                        match child.eval_script(&eff_args[1]) {
+                            Ok(res) => {
+                                stdout.push_str(&res.stdout);
+                                stderr.push_str(&res.stderr);
+                                self.job_regions_closed += res.job_regions_closed;
+                                res.exit_code
+                            }
+                            Err(e) => {
+                                stderr.push_str(&format!("zone sh: parse error: {e}\n"));
+                                2
+                            }
+                        }
+                    } else {
+                        child.dispatch_command(eff_cmd, eff_args, "", stdout, stderr)
+                    };
+                    (st, "confined_builtin")
+                };
+
+                if let Some(zm) = self.zones.zones.get_mut(name) {
+                    zm.exec_count = zm.exec_count.saturating_add(1);
+                    zm.last_exec_mode = mode_used.to_string();
+                }
+                let _ = self.persist_zones_if_mounted();
+                status
+            }
+            "destroy" => {
+                let Some(name) = zargs.first() else {
+                    stderr.push_str("usage: fos zone destroy <name>\n");
+                    return 2;
+                };
+                let Some(rec) = self.zones.zones.get_mut(name) else {
+                    stderr.push_str(&format!("ZONE_NOT_FOUND: `{name}`\n"));
+                    return 1;
+                };
+                let old_region = rec.region_id;
+                let retired = rec.active_token.take();
+                rec.state = "closed".into();
+                rec.region_id = 0;
+                if let Some(ref tok) = retired
+                    && !self.zones.revoked_tokens.contains(tok)
+                {
+                    self.zones.revoked_tokens.push(tok.clone());
+                }
+                if let Err(e) = self.persist_zones_if_mounted() {
+                    stderr.push_str(&format!("fos zone destroy: persist failed: {e}\n"));
+                    return 1;
+                }
+                stdout.push_str(&format!(
+                    "destroyed={name} retired_region={old_region} retired_token={}\n",
+                    retired.as_deref().unwrap_or("-")
+                ));
+                0
+            }
+            other => {
+                stderr.push_str(&format!("fos zone: unknown action `{other}`\n"));
+                2
+            }
+        }
+    }
+
+    fn make_confined_zone_shell(&self, rec: &ZoneRecord) -> Self {
+        let mut child = Self::new();
+        child.ext4_root_path = self.ext4_root_path.clone();
+        child.zone_jail_root = Some(rec.root_path.clone());
+        child.zone_read_only = rec.rights == "ro";
+        child.cwd = "/".to_string();
+        child.set_var("PWD", "/".to_string());
+        child.set_var("HOME", "/home/agent".to_string());
+        child.set_var("FOS_ZONE", rec.name.clone());
+        child
+    }
+
+    fn exec_real_elf_in_zone(
+        &self,
+        rec: &ZoneRecord,
+        zone_cmd: &str,
+        elf_bytes: &[u8],
+        cmd_args: &[String],
+        stdout: &mut String,
+        stderr: &mut String,
+    ) -> i32 {
+        let e_machine = u16::from_le_bytes([elf_bytes[18], elf_bytes[19]]);
+        let host_matches = cfg!(target_os = "linux")
+            && ((cfg!(target_arch = "x86_64") && e_machine == 62)
+                || (cfg!(target_arch = "aarch64") && e_machine == 183));
+        if !host_matches {
+            stderr.push_str(&format!(
+                "UNSUPPORTED_HOST_ELF_EXEC: ELF e_machine={e_machine} requires matching Linux host or native FrankenOS guest\n"
+            ));
+            return 126;
+        }
+
+        let Some(vol) = self.open_ext4().ok() else {
+            stderr.push_str("fos zone exec: ext4 root unavailable\n");
+            return 1;
+        };
+        let stage_dir = std::env::temp_dir().join(format!(
+            "fos-zone-exec-{}-{}-{}",
+            std::process::id(),
+            rec.name,
+            rec.exec_count
+        ));
+        let _ = fs::remove_dir_all(&stage_dir);
+        if let Err(e) = extract_ext4_subtree(&vol, &rec.root_path, &stage_dir) {
+            stderr.push_str(&format!("fos zone exec: materialize zone failed: {e}\n"));
+            let _ = fs::remove_dir_all(&stage_dir);
+            return 1;
+        }
+        let bin_rel = zone_cmd.trim_start_matches('/').trim_start_matches("./");
+        let bin_path = stage_dir.join(bin_rel);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755));
+        }
+
+        // Remap zone-absolute file arguments (e.g. `/etc/os-release`) to the materialized zone tree,
+        // rejecting any `..` escape attempts!
+        let mut mapped_args = Vec::with_capacity(cmd_args.len());
+        let child = self.make_confined_zone_shell(rec);
+        for a in cmd_args {
+            if a.starts_with('/') {
+                match child.resolve_logical_and_physical(a) {
+                    Ok((logical, _)) => {
+                        let rel = logical.trim_start_matches('/');
+                        mapped_args.push(stage_dir.join(rel).display().to_string());
+                    }
+                    Err(e) => {
+                        stderr.push_str(&format!("fos zone exec: arg `{a}` refused: {e}\n"));
+                        let _ = fs::remove_dir_all(&stage_dir);
+                        return 1;
+                    }
+                }
+            } else {
+                mapped_args.push(a.clone());
+            }
+        }
+
+        let res = std::process::Command::new(&bin_path)
+            .args(&mapped_args)
+            .current_dir(&stage_dir)
+            .env_clear()
+            .env("PATH", "/bin")
+            .env("HOME", "/home/agent")
+            .env("FOS_ZONE", &rec.name)
+            .output();
+        let _ = fs::remove_dir_all(&stage_dir);
+        match res {
+            Ok(out) => {
+                stdout.push_str(&String::from_utf8_lossy(&out.stdout));
+                stderr.push_str(&String::from_utf8_lossy(&out.stderr));
+                out.status.code().unwrap_or(1)
+            }
+            Err(e) => {
+                stderr.push_str(&format!("fos zone exec: spawn ELF failed: {e}\n"));
+                126
+            }
+        }
+    }
+}
+
+fn extract_ext4_subtree(vol: &Ext4Volume, ext4_dir: &str, host_dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(host_dir).map_err(|e| e.to_string())?;
+    let entries = vol.list_dir(ext4_dir).map_err(|e| e.to_string())?;
+    for entry in entries {
+        let child_ext4 = if ext4_dir == "/" {
+            format!("/{}", entry.name)
+        } else {
+            format!("{ext4_dir}/{}", entry.name)
+        };
+        let child_host = host_dir.join(&entry.name);
+        match entry.kind {
+            EntryKind::Directory => extract_ext4_subtree(vol, &child_ext4, &child_host)?,
+            EntryKind::File => {
+                let bytes = vol.read_file(&child_ext4).map_err(|e| e.to_string())?;
+                fs::write(&child_host, &bytes).map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn restore_vars(vars: &mut BTreeMap<String, String>, saved: Vec<(String, Option<String>)>) {

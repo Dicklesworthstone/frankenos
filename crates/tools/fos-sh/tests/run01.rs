@@ -371,6 +371,7 @@ fn verify_interactive_repl_ext4_and_service_demo(fos_sh_bin: &str) {
     let _cleanup = Cleanup(img_path.clone());
 
     // Boot #1: interactive REPL with --root-image --init-root --prompt
+    // Exercises ALL SIX LINES of Reality Check §8 + confined zones + real ELF64 exec!
     let mut boot1 = Command::new(fos_sh_bin)
         .args(["--root-image", img_path.to_str().unwrap(), "--init-root", "--prompt"])
         .stdin(Stdio::piped())
@@ -393,6 +394,15 @@ fn verify_interactive_repl_ext4_and_service_demo(fos_sh_bin: &str) {
                   echo OLD_TOKEN=$OLD\n\
                   fos service restart example\n\
                   fos service check-auth example $OLD || echo DEAD_AUTH_CONFIRMED\n\
+                  fos zone create dev --image debian:stable\n\
+                  fos zone create rozone --image alpine:3.20 --ro\n\
+                  fos zone exec dev -- sh -c 'echo zone_hello > /home/agent/in_zone.txt'\n\
+                  fos zone exec dev -- /bin/busybox ls /home/agent\n\
+                  fos zone exec dev -- /bin/busybox cat /etc/os-release\n\
+                  fos zone exec dev -- cat ../../etc/os-release || echo ZONE_ESCAPE_REFUSED\n\
+                  fos zone exec dev -- fos service fault example || echo ZONE_HOST_CTRL_REFUSED\n\
+                  fos zone exec rozone -- sh -c 'echo nope > /home/agent/pwn.txt' || echo RO_ZONE_WRITE_REFUSED\n\
+                  fos situation\n\
                   exit 0\n",
             )
             .expect("write boot1 session");
@@ -418,6 +428,55 @@ fn verify_interactive_repl_ext4_and_service_demo(fos_sh_bin: &str) {
             && stdout1.contains("DEAD_AUTH_CONFIRMED"),
         "old service authority must be dead immediately: {stdout1}"
     );
+    assert!(
+        stdout1.contains("created=dev image=debian:stable root=/zones/dev rights=rw region=100 gen=1 token=zone:dev:r100:g1:live"),
+        "fos zone create dev mismatch: {stdout1}"
+    );
+    assert!(stdout1.contains("in_zone.txt\n"), "fos zone exec dev -- /bin/busybox ls failed: {stdout1}");
+    assert!(stdout1.contains("ZONE=\"dev\""), "zone /etc/os-release mismatch: {stdout1}");
+    assert!(stdout1.contains("ZONE_ESCAPE_REFUSED"), "zone escape must fail closed: {stdout1}\n{stderr1}");
+    assert!(stdout1.contains("ZONE_HOST_CTRL_REFUSED"), "zone host control plane must fail closed: {stdout1}\n{stderr1}");
+    assert!(stdout1.contains("RO_ZONE_WRITE_REFUSED"), "ro zone write must fail closed: {stdout1}\n{stderr1}");
+    assert!(stdout1.contains("zones_open=2/2"), "fos situation missing zones_open=2/2: {stdout1}");
+
+    // On Linux x86_64 hosts, also install and execute a REAL unmodified static x86_64 ELF64 binary
+    // directly from `/zones/dev/bin/elf_cat` inside the persistent ext4 root image!
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        let elf_path = PathBuf::from(format!("/tmp/fos-sh-elf-cat-{}.elf", std::process::id()));
+        let _elf_cleanup = Cleanup(elf_path.clone());
+        let elf_bytes = build_minimal_x86_64_cat_elf();
+        std::fs::write(&elf_path, &elf_bytes).expect("write real static x86_64 ELF");
+        let elf_cmd = format!(
+            "fos zone install-elf dev /bin/elf_cat {}\n\
+             fos zone exec dev -- /bin/elf_cat /etc/os-release\n\
+             fos zone status dev\n",
+            elf_path.display()
+        );
+        let mut elf_run = Command::new(fos_sh_bin)
+            .args(["--root-image", img_path.to_str().unwrap()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn elf zone exec");
+        elf_run
+            .stdin
+            .as_mut()
+            .expect("stdin")
+            .write_all(elf_cmd.as_bytes())
+            .expect("write elf cmd");
+        let elf_out = elf_run.wait_with_output().expect("wait elf exec");
+        let elf_stdout = String::from_utf8_lossy(&elf_out.stdout);
+        let elf_stderr = String::from_utf8_lossy(&elf_out.stderr);
+        assert!(
+            elf_out.status.success(),
+            "real ELF64 exec inside zone failed:\nstdout:\n{elf_stdout}\nstderr:\n{elf_stderr}"
+        );
+        assert!(elf_stdout.contains("NAME=\"FrankenOS Zone\""), "ELF cat output missing: {elf_stdout}");
+        assert!(elf_stdout.contains("ZONE=\"dev\""), "ELF cat did not read zone os-release: {elf_stdout}");
+        assert!(elf_stdout.contains("last_exec_mode=elf_binary"), "expected elf_binary exec mode: {elf_stdout}");
+    }
 
     // Boot #2 (simulated reboot — brand-new fos-sh process opening the SAME ext4 disk image!):
     let mut boot2 = Command::new(fos_sh_bin)
@@ -433,6 +492,12 @@ fn verify_interactive_repl_ext4_and_service_demo(fos_sh_bin: &str) {
             .write_all(
                 b"cat /home/agent/test.txt\n\
                   [ -f /home/agent/test.txt ] && echo FILE_SURVIVED_REBOOT\n\
+                  fos zone exec dev -- /bin/busybox cat /home/agent/in_zone.txt\n\
+                  ZTOK=$(fos zone token dev)\n\
+                  fos zone check-auth dev $ZTOK && echo ZONE_AUTH_LIVE\n\
+                  fos zone destroy dev\n\
+                  fos zone check-auth dev $ZTOK || echo ZONE_AUTH_DEAD\n\
+                  fos zone exec dev -- /bin/busybox ls /home/agent || echo CLOSED_ZONE_EXEC_REFUSED\n\
                   fos service check-auth example svc:example:r3:g1:live || echo GEN1_STILL_DEAD\n\
                   fos service check-auth example svc:example:r4:g2:live && echo GEN2_LIVE\n\
                   fos service fault example\n\
@@ -456,6 +521,10 @@ fn verify_interactive_repl_ext4_and_service_demo(fos_sh_bin: &str) {
     );
     assert!(stdout2.contains("hello\n"), "test.txt did not survive reboot: {stdout2}");
     assert!(stdout2.contains("FILE_SURVIVED_REBOOT"), "test -f failed: {stdout2}");
+    assert!(stdout2.contains("zone_hello\n"), "zone file did not survive reboot: {stdout2}");
+    assert!(stdout2.contains("ZONE_AUTH_LIVE"), "zone token must survive reboot: {stdout2}");
+    assert!(stdout2.contains("ZONE_AUTH_DEAD"), "destroyed zone token must be permanently revoked: {stdout2}");
+    assert!(stdout2.contains("CLOSED_ZONE_EXEC_REFUSED"), "destroyed zone must refuse exec: {stdout2}");
     assert!(stdout2.contains("GEN1_STILL_DEAD"), "gen1 authority must stay dead across reboot: {stdout2}");
     assert!(stdout2.contains("GEN2_LIVE"), "gen2 authority must survive reboot: {stdout2}");
     assert!(stdout2.contains("GEN2_DEAD_AFTER_FAULT"), "gen2 authority must die on fault: {stdout2}");
@@ -478,4 +547,66 @@ fn verify_interactive_repl_ext4_and_service_demo(fos_sh_bin: &str) {
             break;
         }
     }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn build_minimal_x86_64_cat_elf() -> Vec<u8> {
+    // Minimal real static Linux x86_64 ELF64 binary: openat(AT_FDCWD, argv[1], O_RDONLY),
+    // read(fd, 0x402000, 128), write(1, 0x402000, n), close(fd), exit_group(0).
+    let code: &[u8] = &[
+        0x48, 0x8B, 0x74, 0x24, 0x10, // mov rsi, [rsp + 16] (argv[1])
+        0xB8, 0x01, 0x01, 0x00, 0x00, // mov eax, 257 (SYS_openat)
+        0x48, 0xC7, 0xC7, 0x9C, 0xFF, 0xFF, 0xFF, // mov rdi, -100 (AT_FDCWD)
+        0x31, 0xD2, // xor edx, edx (O_RDONLY)
+        0x45, 0x31, 0xD2, // xor r10d, r10d
+        0x0F, 0x05, // syscall
+        0x49, 0x89, 0xC4, // mov r12, rax (fd)
+        0x31, 0xC0, // xor eax, eax (SYS_read)
+        0x4C, 0x89, 0xE7, // mov rdi, r12
+        0xBE, 0x00, 0x20, 0x40, 0x00, // mov esi, 0x402000
+        0xBA, 0x80, 0x00, 0x00, 0x00, // mov edx, 128
+        0x0F, 0x05, // syscall
+        0x49, 0x89, 0xC5, // mov r13, rax (n)
+        0xB8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1 (SYS_write)
+        0xBF, 0x01, 0x00, 0x00, 0x00, // mov edi, 1 (stdout)
+        0xBE, 0x00, 0x20, 0x40, 0x00, // mov esi, 0x402000
+        0x4C, 0x89, 0xEA, // mov rdx, r13
+        0x0F, 0x05, // syscall
+        0xB8, 0x03, 0x00, 0x00, 0x00, // mov eax, 3 (SYS_close)
+        0x4C, 0x89, 0xE7, // mov rdi, r12
+        0x0F, 0x05, // syscall
+        0xB8, 0xE7, 0x00, 0x00, 0x00, // mov eax, 231 (SYS_exit_group)
+        0x31, 0xFF, // xor edi, edi
+        0x0F, 0x05, // syscall
+    ];
+    let mut img = vec![0u8; 0x3000];
+    img[0..4].copy_from_slice(b"\x7fELF");
+    img[4] = 2; // ELFCLASS64
+    img[5] = 1; // ELFDATA2LSB
+    img[6] = 1; // EV_CURRENT
+    img[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    img[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+    img[20..24].copy_from_slice(&1u32.to_le_bytes());
+    img[24..32].copy_from_slice(&0x40_1000u64.to_le_bytes());
+    img[32..40].copy_from_slice(&64u64.to_le_bytes());
+    img[52..54].copy_from_slice(&64u16.to_le_bytes());
+    img[54..56].copy_from_slice(&56u16.to_le_bytes());
+    img[56..58].copy_from_slice(&4u16.to_le_bytes());
+    let mut ph = |idx: usize, ty: u32, fl: u32, off: u64, va: u64, fs: u64, ms: u64, al: u64| {
+        let o = 64 + idx * 56;
+        img[o..o + 4].copy_from_slice(&ty.to_le_bytes());
+        img[o + 4..o + 8].copy_from_slice(&fl.to_le_bytes());
+        img[o + 8..o + 16].copy_from_slice(&off.to_le_bytes());
+        img[o + 16..o + 24].copy_from_slice(&va.to_le_bytes());
+        img[o + 24..o + 32].copy_from_slice(&va.to_le_bytes());
+        img[o + 32..o + 40].copy_from_slice(&fs.to_le_bytes());
+        img[o + 40..o + 48].copy_from_slice(&ms.to_le_bytes());
+        img[o + 48..o + 56].copy_from_slice(&al.to_le_bytes());
+    };
+    ph(0, 1, 4, 0x0000, 0x40_0000, 0x1000, 0x1000, 0x1000);
+    ph(1, 1, 5, 0x1000, 0x40_1000, code.len() as u64, code.len() as u64, 0x1000);
+    ph(2, 1, 6, 0x2000, 0x40_2000, 1, 0x1000, 0x1000);
+    ph(3, 0x6474_E551, 6, 0, 0, 0, 0, 16);
+    img[0x1000..0x1000 + code.len()].copy_from_slice(code);
+    img
 }

@@ -7,8 +7,7 @@ edition = "2024"
 license = "MIT"
 publish = false
 
-[dependencies]
-ffsd = { path = "../../services/ffsd" }
+# Standalone std-only tool crate (plan §32.1: tools must not link services).
 
 [lints.rust]
 unsafe_code = "forbid"
