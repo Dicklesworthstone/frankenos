@@ -916,11 +916,10 @@ impl Depot {
                 Err(DepotError::NotFound(_)) => false,
                 Err(err) => return Err(err),
             };
-        self.gc_epoch = self
+        let epoch = self
             .gc_epoch
             .checked_add(1)
             .ok_or(DepotError::InvalidManifest)?;
-        let epoch = self.gc_epoch;
         let new_gen = self
             .generations
             .get(&key)
@@ -928,22 +927,24 @@ impl Depot {
             .unwrap_or(0)
             .checked_add(1)
             .ok_or(DepotError::InvalidManifest)?;
+        let pub_id = format!("pub_{}", self.next_pub_seq);
+        let next_pub_seq = self
+            .next_pub_seq
+            .checked_add(1)
+            .ok_or(DepotError::InvalidManifest)?;
 
         if !dedup_hit {
             self.backing.write_object(domain, &digest, payload)?;
         }
         let ph = page_hashes(payload);
-        let pub_id = format!("pub_{}", self.next_pub_seq);
-        self.next_pub_seq = self
-            .next_pub_seq
-            .checked_add(1)
-            .ok_or(DepotError::InvalidManifest)?;
         let children_csv = children.join(",");
         let wal_body = format!(
             "PUT\t{pub_id}\t{tx_id}\t{owner}\t{domain}\t{digest}\t{}\t{new_gen}\t{epoch}\t{children_csv}",
             kind.as_str()
         );
         self.append(Log::Pins, &wal_body)?;
+        self.gc_epoch = epoch;
+        self.next_pub_seq = next_pub_seq;
         self.generations.insert(key.clone(), new_gen);
         self.objects.insert(
             key,
@@ -1036,6 +1037,7 @@ impl Depot {
         scope: &PublisherScope<'_>,
         root_name: &str,
     ) -> Result<SignedSource, DepotError> {
+        self.require_consistent_logs()?;
         validate_domain(scope.domain)?;
         validate_token("root_name", root_name)?;
         let domain = scope.domain.to_string();
@@ -1303,6 +1305,7 @@ impl Depot {
     /// Cancel an unresolved publication (`fos-ls4`, `fos-s6s`): makes subsequent commit impossible
     /// and releases its provisional hold so collection can reclaim the orphan.
     pub fn cancel_publish(&mut self, pub_id: &str) -> Result<(), DepotError> {
+        self.require_consistent_logs()?;
         validate_token("pub_id", pub_id)?;
         match self.provisional_pin_state(pub_id) {
             None => return Err(DepotError::PublicationNotFound(pub_id.to_string())),
@@ -1336,6 +1339,7 @@ impl Depot {
         domain: &str,
         digest: &str,
     ) -> Result<(), DepotError> {
+        self.require_consistent_logs()?;
         validate_token("mapping_id", mapping_id)?;
         self.seal(domain, digest)?;
         KernelPin {

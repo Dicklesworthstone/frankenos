@@ -915,6 +915,18 @@ fn check_log_recovery() -> Result<(), std::io::Error> {
     assert!(d.cancel_publish(&offer.pub_id).is_err());
     assert!(d.reopen_depot_pins(d.collector_gen(), &[]).is_err());
     assert!(matches!(
+        d.open_signed(&SCOPE, "root"),
+        Err(DepotError::IoError(_))
+    ));
+    assert!(matches!(
+        d.open_oci("dom-a", "root"),
+        Err(DepotError::IoError(_))
+    ));
+    assert!(matches!(
+        d.register_kernel_pin("map-x", "dom-a", &offer.digest),
+        Err(DepotError::IoError(_))
+    ));
+    assert!(matches!(
         d.finish_sweep(&mark),
         Err(DepotError::SweepFenced(_))
     ));

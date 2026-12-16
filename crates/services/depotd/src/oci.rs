@@ -268,6 +268,7 @@ impl Depot {
         tx: &str,
         owner: &str,
     ) -> Result<PutReceipt, DepotError> {
+        self.require_consistent_logs()?;
         validate_domain(domain)?;
         let mut import = Import::new(layers.len())?;
         let mut index = INDEX.to_vec();
@@ -293,6 +294,7 @@ impl Depot {
 
     /// Rebuild the authorized layer view from a durable root, including after restart.
     pub fn open_oci(&mut self, domain: &str, root_name: &str) -> Result<Image, DepotError> {
+        self.require_consistent_logs()?;
         validate_domain(domain)?;
         validate_token("root_name", root_name)?;
         let root = self
