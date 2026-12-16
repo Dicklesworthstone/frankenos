@@ -295,4 +295,141 @@ fn fos_mhng_fos_3gdx_hosted_ext4_remount_and_python_e2e_harness() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+
+    // Reality Check §4C / Priority 4: real standard Linux-interoperable ext4 volume
+    // formatting, nested dirs, multi-block files, CLI roundtrip, reboot survival,
+    // reclamation, independent fsck oracle, and native `e2fsck -fn` check when available!
+    verify_standard_ext4_volume_and_reboot_persistence(&bin);
+}
+
+fn verify_standard_ext4_volume_and_reboot_persistence(ffsd_bin: &str) {
+    use ffsd::ext4_fs::{DEFAULT_VOLUME_BLOCKS, EntryKind, Ext4Volume};
+
+    let ext4_img = CleanupFile(temp_img("std-ext4"));
+    let mut vol = Ext4Volume::create_file(&ext4_img.0, DEFAULT_VOLUME_BLOCKS, "FrankenOS")
+        .expect("format standard ext4");
+    let baseline = vol.fsck_validate().expect("baseline fsck");
+    assert!(baseline.valid);
+    assert_eq!(baseline.used_dirs, 1);
+
+    vol.mkdir_p("/etc").expect("mkdir /etc");
+    vol.mkdir_p("/home/agent").expect("mkdir /home/agent");
+    vol.write_file("/etc/os-release", b"NAME=\"FrankenOS\"\nVERSION=\"0.1-g1\"\n")
+        .expect("write /etc/os-release");
+    vol.write_file("/home/agent/test.txt", b"hello\n")
+        .expect("write /home/agent/test.txt");
+
+    // Multi-block file spanning 3 × 4 KiB blocks (10,240 bytes) to exercise extent runs!
+    let big_payload: Vec<u8> = (0..10_240u32).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+    vol.write_file("/home/agent/big.bin", &big_payload)
+        .expect("write multi-block big.bin");
+    let pre_reboot = vol.fsck_validate().expect("pre-reboot fsck");
+    assert_eq!(pre_reboot.reachable_dirs, 4); // /, /etc, /home, /home/agent
+    assert_eq!(pre_reboot.reachable_files, 3);
+    drop(vol);
+
+    // Simulate full reboot: open completely fresh from disk image and verify every byte!
+    let mut rebooted = Ext4Volume::open_file(&ext4_img.0).expect("reopen after reboot");
+    let post_reboot = rebooted.fsck_validate().expect("post-reboot fsck");
+    assert_eq!(post_reboot, pre_reboot);
+    assert_eq!(
+        rebooted.read_file("/etc/os-release").expect("read os-release"),
+        b"NAME=\"FrankenOS\"\nVERSION=\"0.1-g1\"\n"
+    );
+    assert_eq!(
+        rebooted.read_file("/home/agent/test.txt").expect("read test.txt"),
+        b"hello\n"
+    );
+    assert_eq!(
+        rebooted.read_file("/home/agent/big.bin").expect("read big.bin"),
+        big_payload
+    );
+
+    // Run real Linux `e2fsck -fn` if installed on the execution host (e.g. RCH Linux workers)!
+    for e2fsck_path in ["/sbin/e2fsck", "/usr/sbin/e2fsck", "e2fsck"] {
+        if let Ok(check) = Command::new(e2fsck_path)
+            .args(["-f", "-n"])
+            .arg(&ext4_img.0)
+            .output()
+        {
+            assert!(
+                check.status.success(),
+                "{e2fsck_path} -fn rejected ffsd ext4 image (exit {:?}):\nstdout:\n{}\nstderr:\n{}",
+                check.status.code(),
+                String::from_utf8_lossy(&check.stdout),
+                String::from_utf8_lossy(&check.stderr)
+            );
+            break;
+        }
+    }
+
+    // Exercise append, cross-directory rename, overwrite, unlink, rmdir, and exact reclamation!
+    rebooted
+        .append_file("/home/agent/test.txt", b"world\n")
+        .expect("append");
+    assert_eq!(
+        rebooted.read_file("/home/agent/test.txt").unwrap(),
+        b"hello\nworld\n"
+    );
+    rebooted
+        .rename("/home/agent/test.txt", "/etc/moved.txt")
+        .expect("cross-dir rename");
+    assert!(rebooted.read_file("/home/agent/test.txt").is_err());
+    assert_eq!(
+        rebooted.read_file("/etc/moved.txt").unwrap(),
+        b"hello\nworld\n"
+    );
+    let ls_etc = rebooted.list_dir("/etc").expect("list /etc");
+    assert_eq!(
+        ls_etc
+            .iter()
+            .map(|e| (e.name.as_str(), e.kind))
+            .collect::<Vec<_>>(),
+        vec![
+            ("moved.txt", EntryKind::File),
+            ("os-release", EntryKind::File),
+        ]
+    );
+    rebooted.unlink("/etc/moved.txt").expect("unlink moved.txt");
+    rebooted.unlink("/etc/os-release").expect("unlink os-release");
+    rebooted.unlink("/home/agent/big.bin").expect("unlink big.bin");
+    rebooted.rmdir("/etc").expect("rmdir /etc");
+    rebooted.rmdir("/home/agent").expect("rmdir /home/agent");
+    rebooted.rmdir("/home").expect("rmdir /home");
+    let reclaimed = rebooted.fsck_validate().expect("post-reclaim fsck");
+    assert_eq!(reclaimed.free_blocks, baseline.free_blocks);
+    assert_eq!(reclaimed.free_inodes, baseline.free_inodes);
+    assert_eq!(reclaimed.used_dirs, baseline.used_dirs);
+    drop(rebooted);
+
+    // Exercise the real `ffsd` CLI ext4 subcommands end-to-end!
+    let cli_img = CleanupFile(temp_img("std-ext4-cli"));
+    let img_arg = cli_img.0.to_str().expect("utf8 path");
+    for argv in [
+        vec!["ext4-format", "--image", img_arg, "--label", "FOSROOT"],
+        vec!["ext4-mkdir", "--image", img_arg, "-p", "/home/agent"],
+        vec![
+            "ext4-write",
+            "--image",
+            img_arg,
+            "/home/agent/test.txt",
+            "--data",
+            "hello\n",
+        ],
+        vec!["ext4-check", "--image", img_arg],
+    ] {
+        let res = Command::new(ffsd_bin).args(&argv).output().expect("ffsd cli");
+        assert!(
+            res.status.success(),
+            "ffsd {:?} failed: {}",
+            argv,
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+    let cat_out = Command::new(ffsd_bin)
+        .args(["ext4-cat", "--image", img_arg, "/home/agent/test.txt"])
+        .output()
+        .expect("ffsd ext4-cat");
+    assert!(cat_out.status.success());
+    assert_eq!(cat_out.stdout, b"hello\n");
 }

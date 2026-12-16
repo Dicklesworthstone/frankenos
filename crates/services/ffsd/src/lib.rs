@@ -9,6 +9,7 @@ pub mod campaign;
 pub mod change_notify;
 pub mod device;
 pub mod ext4;
+pub mod ext4_fs;
 pub mod formats;
 pub mod lease_fence;
 pub mod workspace;
