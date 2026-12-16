@@ -37,7 +37,7 @@ pub fn validate_binding_trace_json(input: &str) -> Result<Vec<BindingViolation>,
     }
     let mut cancelled_activations: BTreeSet<String> = BTreeSet::new();
     let mut fenced_tokens: BTreeMap<String, u64> = BTreeMap::new();
-    let mut revoke_keys: BTreeMap<String, u64> = BTreeMap::new();
+    let mut revoke_keys: BTreeMap<String, (String, u64)> = BTreeMap::new();
 
     for (idx, ev) in events.iter().enumerate() {
         let Some(map) = ev.as_object() else {
@@ -254,19 +254,19 @@ pub fn validate_binding_trace_json(input: &str) -> Result<Vec<BindingViolation>,
                         *prev_floor = adv;
                     }
                     if let Some(ikey) = map.get("idempotency_key").and_then(JsonValue::as_str) {
-                        if let Some(&first_adv) = revoke_keys.get(ikey) {
-                            if adv != first_adv {
+                        if let Some((first_lease, first_adv)) = revoke_keys.get(ikey) {
+                            if first_lease != lease_id || adv != *first_adv {
                                 violations.push(BindingViolation {
                                     code: "DuplicateFenceAdvance",
                                     step: idx,
                                     invariant: "FOS-INV-57",
                                     message: format!(
-                                        "idempotent retry `{ikey}` advanced fence from {first_adv} to {adv} instead of returning original fence"
+                                        "idempotent retry `{ikey}` diverged from ({first_lease}, {first_adv}) to ({lease_id}, {adv})"
                                     ),
                                 });
                             }
                         } else {
-                            revoke_keys.insert(ikey.to_string(), adv);
+                            revoke_keys.insert(ikey.to_string(), (lease_id.to_string(), adv));
                         }
                     }
                 }

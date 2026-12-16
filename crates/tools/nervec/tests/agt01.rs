@@ -1480,11 +1480,19 @@ fn fos_mqo_evolution_checker_and_independent_binding_validator() {
 
 #[test]
 fn pass1_fresh_eyes_regressions_in_json_check_codegen_validator_and_hosted() {
-    // 1. RFC 8259 UTF-16 surrogate pair decoding + lone surrogate rejection.
+    // 1. RFC 8259 UTF-16 surrogate pair decoding, lone surrogate & signed hex rejection, and UTF-8.
     let emoji = parse_json(r#""\uD83D\uDE00""#).expect("valid surrogate pair must decode");
     assert_eq!(emoji.as_str(), Some("😀"));
     assert!(parse_json(r#""\uD83D""#).is_err());
     assert!(parse_json(r#""\uDE00""#).is_err());
+    assert_eq!(
+        parse_json(r#""\u+041""#).unwrap_err().code,
+        "InvalidUnicodeEscape"
+    );
+    assert_eq!(
+        parse_json("\"héllo 🌍\"").expect("utf8").as_str(),
+        Some("héllo 🌍")
+    );
 
     // 2. Wire verification checks Option<T> inner type and rejects undeclared dry_run!
     let iface = parse_and_validate(LEASE_NERVE).expect("parse lease");
@@ -1570,5 +1578,15 @@ fn pass1_fresh_eyes_regressions_in_json_check_codegen_validator_and_hosted() {
         nested_leak
             .iter()
             .any(|v| v.code == "HostileForeignTextLeak")
+    );
+
+    let cross_lease_ikey = validate_binding_trace_json(
+        r#"{"events":[{"kind":"revoke_receipt","lease_id":"l1","previous_fence":"1","advanced_fence":"2","idempotency_key":"k1","server_handoff":"SyncPending","adapter_handoff":"SyncPending"},{"kind":"revoke_receipt","lease_id":"l2","previous_fence":"1","advanced_fence":"2","idempotency_key":"k1","server_handoff":"SyncPending","adapter_handoff":"SyncPending"}]}"#,
+    )
+    .expect("parse");
+    assert!(
+        cross_lease_ikey
+            .iter()
+            .any(|v| v.code == "DuplicateFenceAdvance")
     );
 }

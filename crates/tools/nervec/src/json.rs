@@ -398,13 +398,29 @@ impl<'a> Parser<'a> {
                     message: "unescaped control character in string".to_string(),
                     offset: self.pos,
                 });
+            } else if b < 0x80 {
+                out.push(b as char);
+                self.pos += 1;
             } else {
-                let s = std::str::from_utf8(&self.bytes[self.pos..]).map_err(|_| JsonError {
-                    code: "InvalidUtf8",
-                    message: "invalid UTF-8 sequence in string".to_string(),
-                    offset: self.pos,
-                })?;
-                let ch = s.chars().next().ok_or(JsonError {
+                let end = (self.pos + 4).min(self.bytes.len());
+                let chunk = &self.bytes[self.pos..end];
+                let valid = match std::str::from_utf8(chunk) {
+                    Ok(s) => s,
+                    Err(e) if e.valid_up_to() > 0 => std::str::from_utf8(&chunk[..e.valid_up_to()])
+                        .map_err(|_| JsonError {
+                            code: "InvalidUtf8",
+                            message: "invalid UTF-8 sequence in string".to_string(),
+                            offset: self.pos,
+                        })?,
+                    Err(_) => {
+                        return Err(JsonError {
+                            code: "InvalidUtf8",
+                            message: "invalid UTF-8 sequence in string".to_string(),
+                            offset: self.pos,
+                        });
+                    }
+                };
+                let ch = valid.chars().next().ok_or(JsonError {
                     code: "UnexpectedEof",
                     message: "unterminated string".to_string(),
                     offset: start,
@@ -434,6 +450,13 @@ impl<'a> Parser<'a> {
                 message: "non-UTF-8 \\u escape".to_string(),
                 offset: self.pos,
             })?;
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(JsonError {
+                code: "InvalidUnicodeEscape",
+                message: format!("invalid hex in \\u{hex}"),
+                offset: self.pos,
+            });
+        }
         let code = u32::from_str_radix(hex, 16).map_err(|_| JsonError {
             code: "InvalidUnicodeEscape",
             message: format!("invalid hex in \\u{hex}"),
