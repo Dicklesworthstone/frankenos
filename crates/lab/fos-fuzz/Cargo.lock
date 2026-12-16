@@ -57,7 +57,9 @@ name = "fos-fuzz"
 version = "0.1.0"
 dependencies = [
  "fos-boot",
+ "fos-frame-sync",
  "fos-lab",
+ "fos-nucleus-sched",
 ]
 
 [[package]]

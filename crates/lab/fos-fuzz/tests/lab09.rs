@@ -718,6 +718,7 @@ fn exercise_boot_heap(base: usize) {
 #[test]
 fn nucleus_boot_requires_live_resumes_and_balanced_accounting() {
     use fos_boot::nucleus::{PageRuns, run};
+    check_idle_timer_wakeups();
     let pages = PageRuns::new();
     assert_eq!(pages.take(0, 1), None);
     assert_eq!(pages.take(4096, 8192), None);
@@ -784,6 +785,103 @@ fn nucleus_boot_requires_live_resumes_and_balanced_accounting() {
     assert!(marker.is_empty());
 
     user_grant_and_retirement_must_succeed_before_ready();
+}
+
+// NUC.10: let the scheduler choose when the virtual CPU will run again.
+// The model derives the expected order directly from the inputs. A missing
+// wakeup must fail here, never silently end the lab schedule early.
+fn check_idle_timer_wakeups() {
+    use fos_frame_sync::{AllocBudget, NoopYield};
+    use fos_nucleus_sched::port::{PortPacket, Signals, TriggerMode};
+    use fos_nucleus_sched::timer::WHEEL_TICK_NS;
+    use fos_nucleus_sched::{CpuTopology, DispatchAction, Scheduler};
+
+    for seed in 0..8_u64 {
+        let trace = fos_lab::cpu::run(1, &[0; 4], |cpu| {
+            let mut budget = AllocBudget::unlimited();
+            let mut sched =
+                Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 8, &mut budget).unwrap();
+            let mut model = Vec::new();
+            let mut handles = Vec::new();
+            for slot in 0..8_u64 {
+                let tick = 255 + ((slot ^ seed) % 3);
+                let key = 100 + slot;
+                let deadline = tick * WHEEL_TICK_NS;
+                handles.push(
+                    sched
+                        .arm_timer(0, 1, key, deadline, 0, &mut budget)
+                        .unwrap(),
+                );
+                model.push((deadline, slot, key));
+            }
+            let cancelled = handles[seed as usize];
+            sched.cancel_timer(cancelled).unwrap();
+            let replacement = 256 * WHEEL_TICK_NS;
+            sched
+                .arm_timer(0, 1, 900, replacement, 0, &mut budget)
+                .unwrap();
+            assert!(sched.cancel_timer(cancelled).is_err(), "seed={seed}");
+            model[seed as usize] = (replacement, seed, 900);
+            model.sort_unstable();
+
+            let mut action = sched.dispatch_cpu(0, &mut budget, &NoopYield).unwrap();
+            let mut seq = 0;
+            for batch in model.chunk_by(|a, b| a.0 == b.0) {
+                let DispatchAction::Idle {
+                    next_deadline_ns: Some(shot),
+                    ..
+                } = action
+                else {
+                    panic!("seed={seed} expected wake {}, got {action:?}", batch[0].0);
+                };
+                assert_eq!(shot, batch[0].0, "seed={seed}");
+                assert_eq!(sched.take_timer_packet(0).unwrap(), None);
+                cpu.sleep_until(shot)?;
+                let now = cpu.tick();
+                let tick = sched
+                    .on_timer_tick(0, now, &mut budget, &NoopYield)
+                    .unwrap();
+                assert_eq!(tick.charged_ns, 0);
+                action = tick.action;
+                for &(deadline, slot, key) in batch {
+                    seq += 1;
+                    assert_eq!(now, deadline);
+                    let expected = PortPacket {
+                        key,
+                        seq,
+                        trigger: TriggerMode::OneShot,
+                        edge_count: 1,
+                        observed: Signals::SIGNALLED,
+                    };
+                    assert_eq!(
+                        sched.take_timer_packet(0).unwrap(),
+                        Some(expected),
+                        "seed={seed} now={now} slot={slot}"
+                    );
+                }
+                assert_eq!(sched.take_timer_packet(0).unwrap(), None);
+            }
+            assert_eq!(seq, 8);
+            assert_eq!(
+                action,
+                DispatchAction::Idle {
+                    from: None,
+                    next_deadline_ns: None
+                }
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            trace.iter().map(|turn| turn.tick).collect::<Vec<_>>(),
+            [
+                0,
+                255 * WHEEL_TICK_NS,
+                256 * WHEEL_TICK_NS,
+                257 * WHEEL_TICK_NS
+            ]
+        );
+    }
 }
 
 #[test]

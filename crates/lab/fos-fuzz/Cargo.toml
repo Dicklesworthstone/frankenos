@@ -11,7 +11,9 @@ publish = false
 fos-boot = { path = "../../frame/fos-boot" }
 
 [dev-dependencies]
+fos-frame-sync = { path = "../../frame/fos-frame-sync" }
 fos-lab = { path = "../fos-lab" }
+fos-nucleus-sched = { path = "../../nucleus/fos-nucleus-sched" }
 
 [lints.rust]
 unsafe_code = "forbid"
