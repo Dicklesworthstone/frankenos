@@ -329,6 +329,7 @@ impl ConfigTransactor {
         principal: &str,
         changes: &BTreeMap<String, ConfigValue>,
         check_owner: bool,
+        allow_unchanged_early_boot: bool,
     ) -> Result<(), ConfigError> {
         if changes.is_empty() {
             return Err(ConfigError::SchemaViolation("empty config batch".into()));
@@ -352,7 +353,10 @@ impl ConfigTransactor {
                     owner: spec.owner_principal.clone(),
                 });
             }
-            if self.image_trial_active && spec.early_boot_shared {
+            if self.image_trial_active
+                && spec.early_boot_shared
+                && (!allow_unchanged_early_boot || self.effective.get(k) != Some(val))
+            {
                 return Err(ConfigError::SharedEarlyConfigFrozenDuringImageTrial(
                     k.clone(),
                 ));
@@ -461,6 +465,11 @@ impl ConfigTransactor {
         expected_head: &str,
         changes: BTreeMap<String, ConfigValue>,
     ) -> Result<ConfigRevision, ConfigError> {
+        if let Some(ref active) = self.active_trial
+            && active.outcome == TrialOutcome::Pending
+        {
+            return Err(ConfigError::TrialAlreadyActive(active.trial_id.clone()));
+        }
         if expected_head != self.authority_head {
             return Err(ConfigError::AuthorityHeadMismatch {
                 expected: expected_head.to_string(),
@@ -468,7 +477,7 @@ impl ConfigTransactor {
                 intervening: self.intervening_since(expected_head),
             });
         }
-        self.validate_changes(principal, &changes, true)?;
+        self.validate_changes(principal, &changes, true, false)?;
         self.apply_validated_batch(witness, op_id, principal, BatchKind::Commit, changes)
     }
 
@@ -481,6 +490,11 @@ impl ConfigTransactor {
         principal: &str,
         target_revision: u64,
     ) -> Result<ConfigRevision, ConfigError> {
+        if let Some(ref active) = self.active_trial
+            && active.outcome == TrialOutcome::Pending
+        {
+            return Err(ConfigError::TrialAlreadyActive(active.trial_id.clone()));
+        }
         if target_revision > self.revision {
             return Err(ConfigError::UnknownRevision(target_revision));
         }
@@ -510,8 +524,8 @@ impl ConfigTransactor {
                 }
             }
         }
-        // Validate every key being restored (including early-boot freeze check).
-        self.validate_changes(principal, &target_state, false)?;
+        // Validate every key being restored (freezing early-boot keys only if actually altered).
+        self.validate_changes(principal, &target_state, false, true)?;
         self.apply_validated_batch(witness, op_id, principal, BatchKind::Rollback, target_state)
     }
 
@@ -537,7 +551,7 @@ impl ConfigTransactor {
                 intervening: self.intervening_since(expected_head),
             });
         }
-        self.validate_changes(principal, &changes, true)?;
+        self.validate_changes(principal, &changes, true, false)?;
         let lkg_revision = self.revision;
         let lkg_head = self.authority_head.clone();
         let lkg_effective = self.effective.clone();

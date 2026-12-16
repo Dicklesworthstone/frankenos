@@ -335,12 +335,13 @@ impl ObservingPeer {
     }
 
     /// Independent effect observer audit (`fos-wt91`):
-    /// Fails on the VERY FIRST observed peer event that lacks a valid broker receipt & tag!
+    /// Fails on the VERY FIRST observed peer event that lacks a valid, unique broker receipt & tag!
     pub fn audit_against_broker(
         &self,
         issued_receipts: &BTreeMap<String, BrokerReceipt>,
     ) -> Result<usize, BypassViolation> {
         let events = self.snapshot();
+        let mut seen_receipts: BTreeSet<String> = BTreeSet::new();
         for ev in &events {
             let Some(ref rid) = ev.broker_receipt_id else {
                 return Err(BypassViolation {
@@ -365,6 +366,13 @@ impl ObservingPeer {
                     first_unmediated_seq: ev.seq,
                     destination: ev.destination.clone(),
                     reason: "SEAM_BYPASS_DETECTED: forged or mismatched broker tag".into(),
+                });
+            }
+            if !seen_receipts.insert(rid.clone()) {
+                return Err(BypassViolation {
+                    first_unmediated_seq: ev.seq,
+                    destination: ev.destination.clone(),
+                    reason: format!("SEAM_BYPASS_DETECTED: replayed receipt `{rid}`"),
                 });
             }
         }

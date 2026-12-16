@@ -122,6 +122,18 @@ fn fos_ckj7_config_trial_withheld_health_reverts_advancing_history_and_retaining
         .start_config_trial(&mut witness, "t-1", "admin:net", &r1.new_head, risky, 100)
         .unwrap();
     assert_eq!(tx.revision(), 2);
+    // Regression: concurrent commit_batch or rollback_to_revision during an active Pending
+    // guarded trial MUST fail closed rather than being clobbered on revert!
+    let mut concurrent = BTreeMap::new();
+    concurrent.insert("zone.hostname".into(), ConfigValue::Text("clobbered-host".into()));
+    assert!(matches!(
+        tx.commit_batch(&mut witness, "op-concurrent", "admin:net", &trial.trial_head, concurrent),
+        Err(ConfigError::TrialAlreadyActive(_))
+    ));
+    assert!(matches!(
+        tx.rollback_to_revision(&mut witness, "op-concurrent-rb", "admin:sys", 1),
+        Err(ConfigError::TrialAlreadyActive(_))
+    ));
     tx.spend_authority(&mut witness, "op-auth-b", "admin:net", 3).unwrap();
 
     // Cut BEFORE health credit (withhold health) -> automatic guarded revert!

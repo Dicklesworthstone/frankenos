@@ -279,7 +279,10 @@ impl SecretsVault {
         let VaultRole::OperatorUnlock { operator_id } = role else {
             return Err(SecretError::OperatorRoleRequired);
         };
-        if blake3_hex(passphrase.as_bytes()) != self.operator_passphrase_digest {
+        if !ct_eq_str(
+            &blake3_hex(passphrase.as_bytes()),
+            &self.operator_passphrase_digest,
+        ) {
             return Err(SecretError::InvalidOperatorPassphrase);
         }
         self.unlocked_by = Some(operator_id.clone());
@@ -327,18 +330,29 @@ impl SecretsVault {
         };
         self.require_unlocked_and_unsealed()?;
         let sb = SecretBytes::new(raw_bytes);
-        self.secrets.insert(
-            secret_id.to_string(),
-            SecretEntry {
-                secret_id: secret_id.to_string(),
-                version: 1,
-                revoked: false,
-                material: sb.clone(),
-                all_historical_materials: vec![sb],
-            },
-        );
-        self.record_audit(operator_id, "secret.add", &format!("added:{secret_id}:v1"))?;
-        Ok(1)
+        let new_ver = if let Some(existing) = self.secrets.get_mut(secret_id) {
+            if existing.revoked {
+                return Err(SecretError::SecretRevoked(secret_id.to_string()));
+            }
+            existing.version = existing.version.saturating_add(1);
+            existing.material = sb.clone();
+            existing.all_historical_materials.push(sb);
+            existing.version
+        } else {
+            self.secrets.insert(
+                secret_id.to_string(),
+                SecretEntry {
+                    secret_id: secret_id.to_string(),
+                    version: 1,
+                    revoked: false,
+                    material: sb.clone(),
+                    all_historical_materials: vec![sb],
+                },
+            );
+            1
+        };
+        self.record_audit(operator_id, "secret.add", &format!("added:{secret_id}:v{new_ver}"))?;
+        Ok(new_ver)
     }
 
     /// Live rotation without restarting zones (`§22.7`).
@@ -413,8 +427,11 @@ impl SecretsVault {
             return Err(SecretError::OperatorRoleRequired);
         };
         self.require_unlocked_and_unsealed()?;
-        if !self.secrets.contains_key(&cred_ref.secret_id) {
+        let Some(entry) = self.secrets.get(&cred_ref.secret_id) else {
             return Err(SecretError::UnknownSecret(cred_ref.secret_id));
+        };
+        if entry.revoked {
+            return Err(SecretError::SecretRevoked(cred_ref.secret_id));
         }
         let rid = cred_ref.ref_id.clone();
         let cid = cred_ref.client_id.clone();
@@ -564,10 +581,16 @@ impl SecretsVault {
             });
         }
         if cred.bound_session_id != session_binding {
-            return Err(SecretError::SessionBindingMismatch {
+            let err = SecretError::SessionBindingMismatch {
                 expected: cred.bound_session_id.clone(),
                 observed: session_binding.to_string(),
-            });
+            };
+            self.record_audit(
+                client_id,
+                "secret.broker_inject_denied",
+                &format!("session_binding_mismatch:ref={ref_id}"),
+            )?;
+            return Err(err);
         }
         if cred.remaining_uses == 0 {
             return Err(SecretError::CredentialRefExhausted(ref_id.to_string()));
@@ -687,6 +710,19 @@ impl SecretsVault {
         }
         Ok(buf)
     }
+}
+
+fn ct_eq_str(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 fn hex_bytes(bytes: &[u8]) -> String {

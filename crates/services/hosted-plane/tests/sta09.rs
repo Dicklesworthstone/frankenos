@@ -16,6 +16,20 @@ fn fos_f2qz_fos_pe87_scoped_graph_reference_parity_and_hidden_non_interference()
     assert_eq!(report.get("fos_f2qz").and_then(|v| v.as_bool()), Some(true));
     assert_eq!(report.get("fos_pe87").and_then(|v| v.as_bool()), Some(true));
     assert_eq!(report.get("all_passed").and_then(|v| v.as_bool()), Some(true));
+
+    // Regression: moving a node to a hidden scope MUST evict it from the old scope index
+    // so `query_reachable` stays identical to `reference_authorized_traversal`!
+    let mut g = hosted_plane::graph::SystemGraph::new();
+    g.add_node("a", "vis", "root");
+    g.add_node("b", "vis", "child");
+    g.add_edge("a", "b", hosted_plane::graph::EdgeKind::Delegates, "vis");
+    g.add_node("b", "hidden", "reclassified-secret");
+    let vis: std::collections::BTreeSet<String> = ["vis".to_string()].into_iter().collect();
+    let view = g.query_reachable(&vis, "a");
+    let (ref_nodes, ref_edges) = g.reference_authorized_traversal(&vis, "a");
+    assert_eq!(view.reachable_nodes, ref_nodes);
+    assert_eq!(view.reachable_edges, ref_edges);
+    assert!(!view.reachable_nodes.contains(&"b".to_string()));
     let _ = fs::remove_dir_all(&dir);
 }
 

@@ -187,8 +187,15 @@ impl ProfileJail {
             })?;
             return self.resolve_rel(s);
         }
-        let canonical = if candidate.exists() {
-            fs::canonicalize(candidate).map_err(|e| PlaneError::Io(e.to_string()))?
+        let is_symlink = fs::symlink_metadata(candidate)
+            .is_ok_and(|meta| meta.file_type().is_symlink());
+        let canonical = if is_symlink || candidate.exists() {
+            fs::canonicalize(candidate).map_err(|_| {
+                PlaneError::LivePathForbidden(format!(
+                    "dangling or unresolvable path refused: {}",
+                    candidate.display()
+                ))
+            })?
         } else {
             let parent = candidate.parent().ok_or_else(|| {
                 PlaneError::LivePathForbidden("candidate has no parent".into())

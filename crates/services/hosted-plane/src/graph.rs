@@ -88,7 +88,12 @@ impl SystemGraph {
             scope: scope.to_string(),
             label: label.to_string(),
         };
-        self.raw_nodes.insert(id.to_string(), node);
+        if let Some(prev) = self.raw_nodes.insert(id.to_string(), node)
+            && prev.scope != scope
+            && let Some(old_set) = self.scoped_nodes.get_mut(&prev.scope)
+        {
+            old_set.remove(id);
+        }
         self.scoped_nodes
             .entry(scope.to_string())
             .or_default()
@@ -277,6 +282,9 @@ impl SystemGraph {
         let raw = fs::read_to_string(path).map_err(|e| PlaneError::Io(e.to_string()))?;
         let mut g = Self::new();
         for line in raw.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
             let p: Vec<&str> = line.split('\t').collect();
             if p.first().copied() == Some("N") && p.len() == 4 {
                 g.add_node(p[1], p[2], p[3]);
@@ -289,6 +297,10 @@ impl SystemGraph {
                     other => return Err(PlaneError::InvalidInput(format!("bad edge kind {other}"))),
                 };
                 g.add_edge(p[1], p[2], kind, p[4]);
+            } else {
+                return Err(PlaneError::InvalidInput(format!(
+                    "malformed graph snapshot line `{line}`"
+                )));
             }
         }
         Ok(g)

@@ -50,6 +50,15 @@ fn fos_b327_isolated_witness_depot_and_empty_atlas_rebuild() {
         jail.validate_candidate_path(Path::new("/etc/hosts")),
         Err(PlaneError::LivePathForbidden(_))
     ));
+    // Regression: a dangling symlink inside the profile root pointing outside MUST be refused!
+    let dangling = jail.root().join("dangling-escape");
+    std::os::unix::fs::symlink("/etc/frankenos-nonexistent-escape", &dangling)
+        .expect("create dangling symlink");
+    assert!(matches!(
+        jail.validate_candidate_path(&dangling),
+        Err(PlaneError::LivePathForbidden(_))
+    ));
+    let _ = fs::remove_file(&dangling);
 
     // 2. Populate isolated Witness + real hosted Depot over Unix sockets.
     let server = HostedServer::start(jail.clone()).expect("start hosted server");

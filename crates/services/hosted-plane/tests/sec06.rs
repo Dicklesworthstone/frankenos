@@ -17,6 +17,47 @@ fn fos_2hpa_fos_x5o8_challenge_summary_auth_replay_and_independent_reviewer() {
     assert_eq!(report.get("fos_x5o8").and_then(|v| v.as_bool()), Some(true));
     assert_eq!(report.get("admitted_votes").and_then(|v| v.as_u64()), Some(1));
     assert_eq!(report.get("all_passed").and_then(|v| v.as_bool()), Some(true));
+
+    // Regression: pre-issuance votes (`cast_at_ms < issued_at_ms`), duplicate reviewer
+    // votes across re-issued challenges, and `|` field-boundary digest collisions fail closed!
+    use hosted_plane::approvals::{ApprovalBroker, ApprovalChallenge, ApprovalError, ApprovalVote, ReviewerIdentity};
+    assert_ne!(
+        ApprovalChallenge::compute_digest("op", "p", "e", "a|b", "c", "n", 100),
+        ApprovalChallenge::compute_digest("op", "p", "e", "a", "b|c", "n", 100),
+    );
+    let mut b = ApprovalBroker::new();
+    let ch = b.issue_challenge("op-1", "prop", "eff", "tgt", "comp", "n1", 10_000, 5_000);
+    let rev = ReviewerIdentity {
+        principal_id: "alice".into(),
+        controller_chain: vec!["console".into()],
+        spawner_id: "init".into(),
+    };
+    let early = ApprovalVote {
+        operation_id: "op-1".into(),
+        presented_compensation_summary: "comp".into(),
+        signed_challenge_digest: ch.canonical_digest.clone(),
+        presence_nonce: "n1".into(),
+        reviewer: rev.clone(),
+        approved: true,
+        cast_at_ms: 9_999,
+    };
+    assert!(matches!(b.submit_vote(&early), Err(ApprovalError::ChallengeExpired { .. })));
+    let ok_vote = ApprovalVote { cast_at_ms: 10_500, ..early };
+    assert_eq!(b.submit_vote(&ok_vote), Ok(1));
+    let ch2 = b.issue_challenge("op-1", "prop", "eff", "tgt", "comp", "n2", 11_000, 5_000);
+    let dup_reviewer = ApprovalVote {
+        operation_id: "op-1".into(),
+        presented_compensation_summary: "comp".into(),
+        signed_challenge_digest: ch2.canonical_digest,
+        presence_nonce: "n2".into(),
+        reviewer: rev,
+        approved: true,
+        cast_at_ms: 11_500,
+    };
+    assert!(matches!(
+        b.submit_vote(&dup_reviewer),
+        Err(ApprovalError::DependentReviewerRefused { .. })
+    ));
     let _ = fs::remove_dir_all(&dir);
 }
 

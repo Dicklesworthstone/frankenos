@@ -386,6 +386,28 @@ pub trait AuditVerifier {
 #[derive(Debug, Default)]
 pub struct WitnessAuditVerifier;
 
+fn certified_principal_closure(
+    root_principal: &str,
+    receipts: &[ScopedReceipt],
+) -> BTreeSet<String> {
+    let mut principals = BTreeSet::new();
+    principals.insert(root_principal.to_string());
+    loop {
+        let before = principals.len();
+        for r in receipts {
+            if let Some(ref parent) = r.record.delegated_from
+                && principals.contains(parent)
+            {
+                principals.insert(r.record.principal.clone());
+            }
+        }
+        if principals.len() == before {
+            break;
+        }
+    }
+    principals
+}
+
 impl AuditVerifier for WitnessAuditVerifier {
     fn verify_use(
         &self,
@@ -398,9 +420,20 @@ impl AuditVerifier for WitnessAuditVerifier {
         {
             return CertificateVerdict::Refuted("scope_or_root_mismatch".into());
         }
-        // Verify every individual Merkle inclusion path
+        // Verify every individual Merkle inclusion path, window membership, uniqueness,
+        // and membership in `cert.root_principal`'s delegation closure!
+        let allowed_principals = certified_principal_closure(&cert.root_principal, &cert.receipts);
         let mut seen_seqs = BTreeSet::new();
         for r in &cert.receipts {
+            if r.record.seq < checkpoint.start_seq || r.record.seq > checkpoint.end_seq {
+                return CertificateVerdict::Refuted(format!("out_of_window_seq:seq={}", r.record.seq));
+            }
+            if !allowed_principals.contains(&r.record.principal) {
+                return CertificateVerdict::Refuted(format!(
+                    "foreign_principal_receipt:seq={},principal={}",
+                    r.record.seq, r.record.principal
+                ));
+            }
             if !verify_merkle_proof(&r.record.leaf_digest(), &r.proof, &checkpoint.merkle_root) {
                 return CertificateVerdict::Refuted(format!("bad_merkle_proof:seq={}", r.record.seq));
             }
@@ -449,9 +482,24 @@ impl AuditVerifier for WitnessAuditVerifier {
         {
             return CertificateVerdict::Refuted("scope_or_root_mismatch".into());
         }
+        let allowed_principals =
+            certified_principal_closure(&cert.root_principal, &cert.receipts_in_scope);
+        let mut seen_seqs = BTreeSet::new();
         for r in &cert.receipts_in_scope {
+            if r.record.seq < checkpoint.start_seq || r.record.seq > checkpoint.end_seq {
+                return CertificateVerdict::Refuted(format!("out_of_window_seq:seq={}", r.record.seq));
+            }
+            if !allowed_principals.contains(&r.record.principal) {
+                return CertificateVerdict::Refuted(format!(
+                    "foreign_principal_receipt:seq={},principal={}",
+                    r.record.seq, r.record.principal
+                ));
+            }
             if !verify_merkle_proof(&r.record.leaf_digest(), &r.proof, &checkpoint.merkle_root) {
                 return CertificateVerdict::Refuted(format!("bad_merkle_proof:seq={}", r.record.seq));
+            }
+            if !seen_seqs.insert(r.record.seq) {
+                return CertificateVerdict::Refuted(format!("duplicate_receipt:seq={}", r.record.seq));
             }
         }
         let Some(&expected_count) = checkpoint.scope_counts.get(&cert.root_principal) else {
@@ -475,14 +523,16 @@ impl AuditVerifier for WitnessAuditVerifier {
             }
         }
         // Any direct OR delegated effect touching the protected subtree refutes non-use!
+        let protected = cert.protected_subtree.trim_end_matches('/');
         for r in &cert.receipts_in_scope {
+            let touched = r.record.subtree.trim_end_matches('/');
             if matches!(
                 r.record.kind,
                 AuditEffectKind::ReadSubtree | AuditEffectKind::WriteSubtree
-            ) && (r.record.subtree == cert.protected_subtree
-                || r.record
-                    .subtree
-                    .starts_with(&format!("{}/", cert.protected_subtree)))
+            ) && (touched == protected
+                || touched
+                    .strip_prefix(protected)
+                    .is_some_and(|rest| rest.starts_with('/')))
             {
                 return CertificateVerdict::Refuted(format!(
                     "subtree_touched:seq={},principal={},handle={}",

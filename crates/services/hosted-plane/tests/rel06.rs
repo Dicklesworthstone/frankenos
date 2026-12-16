@@ -17,6 +17,35 @@ fn fos_644h7_fos_qzqix_clearance_crash_views_and_fallback_harvest() {
     assert_eq!(report.get("fos_qzqix").and_then(|v| v.as_bool()), Some(true));
     assert_eq!(report.get("egress_bytes").and_then(|v| v.as_u64()), Some(0));
     assert_eq!(report.get("all_passed").and_then(|v| v.as_bool()), Some(true));
+
+    // Regression: SealedCrashBlob keystream MUST vary in bytes 0..3 across distinct keys
+    // (previously `hex_to_bytes("blake3:...")` yielded fixed `[0xb0, 0xa0, 0xe3]`), and
+    // flipping `nested_fault_metadata_only` MUST fail MAC verification!
+    let rec = hosted_plane::crash::CrashRecord::capture(
+        "crash-ks-1",
+        hosted_plane::crash::CrashKind::CoreFault,
+        "test-comp",
+        hosted_plane::crash::BootSlot::SlotA,
+        "TRAP",
+        1,
+        vec![],
+        1,
+        "secret-payload",
+        false,
+    );
+    let b1 = hosted_plane::crash::SealedCrashBlob::seal(&rec, 0, "key-alpha", "seed-1");
+    let b2 = hosted_plane::crash::SealedCrashBlob::seal(&rec, 0, "key-beta", "seed-1");
+    assert_ne!(
+        &b1.ciphertext_hex[..6],
+        &b2.ciphertext_hex[..6],
+        "first 3 ciphertext bytes must depend on vault key, not fixed blake3: prefix"
+    );
+    let mut meta_tampered = b1.clone();
+    meta_tampered.nested_fault_metadata_only = true;
+    assert_eq!(
+        meta_tampered.open("key-alpha"),
+        Err(hosted_plane::crash::CrashError::TamperedRecord)
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 

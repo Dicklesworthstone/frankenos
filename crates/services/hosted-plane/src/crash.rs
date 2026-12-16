@@ -269,13 +269,23 @@ pub struct SealedCrashBlob {
     pub mac_hex: String,
 }
 
+fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 fn xor_keystream(key: &str, nonce: &str, data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
     for (block_idx, chunk) in (0_u64..).zip(data.chunks(32)) {
-        let block_key = blake3_hex(format!("fos-crash-ks:{key}:{nonce}:{block_idx}").as_bytes());
-        let ks = hex_to_bytes(&block_key);
+        let ks = depotd::blake3::hash(format!("fos-crash-ks:{key}:{nonce}:{block_idx}").as_bytes());
         for (i, &b) in chunk.iter().enumerate() {
-            out.push(b ^ ks[i % ks.len()]);
+            out.push(b ^ ks[i]);
         }
     }
     out
@@ -289,25 +299,28 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
     s
 }
 
-fn hex_to_bytes(hex: &str) -> Vec<u8> {
+fn hex_to_bytes(hex: &str) -> Option<Vec<u8>> {
     let bytes = hex.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
+        return None;
+    }
     let mut out = Vec::with_capacity(bytes.len() / 2);
     let mut i = 0;
-    while i + 1 < bytes.len() {
-        let hi = from_hex_nibble(bytes[i]);
-        let lo = from_hex_nibble(bytes[i + 1]);
+    while i < bytes.len() {
+        let hi = from_hex_nibble(bytes[i])?;
+        let lo = from_hex_nibble(bytes[i + 1])?;
         out.push((hi << 4) | lo);
         i += 2;
     }
-    out
+    Some(out)
 }
 
-fn from_hex_nibble(b: u8) -> u8 {
+fn from_hex_nibble(b: u8) -> Option<u8> {
     match b {
-        b'0'..=b'9' => b - b'0',
-        b'a'..=b'f' => b - b'a' + 10,
-        b'A'..=b'F' => b - b'A' + 10,
-        _ => 0,
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -334,9 +347,10 @@ impl SealedCrashBlob {
         let ciphertext_hex = bytes_to_hex(&ct);
         let mac_hex = blake3_hex(
             format!(
-                "fos-crash-mac:{vault_key}:{}:{}:{cpu_id}:{nonce_hex}:{ciphertext_hex}",
+                "fos-crash-mac:{vault_key}:{}:{}:{cpu_id}:{}:{nonce_hex}:{ciphertext_hex}",
                 record.crash_id,
                 record.boot_slot.as_str(),
+                record.nested_fault_metadata_only,
             )
             .as_bytes(),
         );
@@ -354,19 +368,20 @@ impl SealedCrashBlob {
     pub fn open(&self, vault_key: &str) -> Result<CrashRecord, CrashError> {
         let expected_mac = blake3_hex(
             format!(
-                "fos-crash-mac:{vault_key}:{}:{}:{}:{}:{}",
+                "fos-crash-mac:{vault_key}:{}:{}:{}:{}:{}:{}",
                 self.crash_id,
                 self.crash_slot.as_str(),
                 self.cpu_id,
+                self.nested_fault_metadata_only,
                 self.nonce_hex,
                 self.ciphertext_hex,
             )
             .as_bytes(),
         );
-        if expected_mac != self.mac_hex {
+        if !ct_eq_bytes(expected_mac.as_bytes(), self.mac_hex.as_bytes()) {
             return Err(CrashError::TamperedRecord);
         }
-        let ct = hex_to_bytes(&self.ciphertext_hex);
+        let ct = hex_to_bytes(&self.ciphertext_hex).ok_or(CrashError::TamperedRecord)?;
         let pt_bytes = xor_keystream(vault_key, &self.nonce_hex, &ct);
         let pt = String::from_utf8(pt_bytes).map_err(|_| CrashError::TamperedRecord)?;
         let parts: Vec<&str> = pt.splitn(8, '\n').collect();
@@ -547,7 +562,7 @@ impl LocalCrashStore {
             return Err(CrashError::VaultLocked);
         };
         if let Some(k) = provided_key
-            && k != unlocked_key
+            && !ct_eq_bytes(k.as_bytes(), unlocked_key.as_bytes())
         {
             return Err(CrashError::WrongVaultKey);
         }

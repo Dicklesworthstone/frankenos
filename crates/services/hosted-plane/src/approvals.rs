@@ -43,7 +43,13 @@ impl ApprovalChallenge {
     ) -> String {
         blake3_hex(
             format!(
-                "fos-sec06-challenge:{operation_id}|{proposer_id}|{effect_identity}|{target_summary}|{compensation_summary}|{presence_nonce}|{expires_at_ms}"
+                "fos-sec06-challenge-v1\0{}:{operation_id}\0{}:{proposer_id}\0{}:{effect_identity}\0{}:{target_summary}\0{}:{compensation_summary}\0{}:{presence_nonce}\0{expires_at_ms}",
+                operation_id.len(),
+                proposer_id.len(),
+                effect_identity.len(),
+                target_summary.len(),
+                compensation_summary.len(),
+                presence_nonce.len(),
             )
             .as_bytes(),
         )
@@ -157,7 +163,7 @@ impl ApprovalBroker {
             .get(&vote.operation_id)
             .ok_or_else(|| ApprovalError::UnknownChallenge(vote.operation_id.clone()))?;
 
-        if vote.cast_at_ms > ch.expires_at_ms {
+        if vote.cast_at_ms < ch.issued_at_ms || vote.cast_at_ms > ch.expires_at_ms {
             return Err(ApprovalError::ChallengeExpired {
                 expires_at_ms: ch.expires_at_ms,
                 now_ms: vote.cast_at_ms,
@@ -213,6 +219,17 @@ impl ApprovalBroker {
             return Err(ApprovalError::DependentReviewerRefused {
                 reviewer: vote.reviewer.principal_id.clone(),
                 reason: "reviewer spawned directly by proposer".into(),
+            });
+        }
+
+        if self
+            .admitted_votes
+            .get(&vote.operation_id)
+            .is_some_and(|voters| voters.contains(&vote.reviewer.principal_id))
+        {
+            return Err(ApprovalError::DependentReviewerRefused {
+                reviewer: vote.reviewer.principal_id.clone(),
+                reason: "reviewer already cast an admitted vote for this operation".into(),
             });
         }
 

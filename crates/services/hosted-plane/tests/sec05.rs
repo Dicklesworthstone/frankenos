@@ -30,6 +30,53 @@ fn fos_86nr_fos_p148_session_binding_rotation_revocation_and_canary_redaction() 
     assert_eq!(report.get("fos_86nr").and_then(|v| v.as_bool()), Some(true));
     assert_eq!(report.get("fos_p148").and_then(|v| v.as_bool()), Some(true));
     assert_eq!(report.get("all_passed").and_then(|v| v.as_bool()), Some(true));
+
+    // Regression: re-adding an active secret preserves historical material for crash scrubbing,
+    // and neither `add_secret` nor `issue_credential_ref` may resurrect a revoked secret!
+    let dir2 = temp_profile("sec05-reg");
+    let jail = hosted_plane::witness::ProfileJail::open(&dir2).unwrap();
+    let witness = hosted_plane::witness::HostedWitness::open(&jail, "witness.log").unwrap();
+    let policy = hosted_plane::secrets::SimulatedSealPolicy {
+        expected_release_profile: "p1".into(),
+        min_rollback_floor: 1,
+        host_config_digest: "cfg1".into(),
+    };
+    let boot = hosted_plane::secrets::ObservedBootProfile {
+        release_profile: "p1".into(),
+        rollback_counter: 1,
+        host_config_digest: "cfg1".into(),
+        release_signed: true,
+    };
+    let op = hosted_plane::secrets::VaultRole::OperatorUnlock { operator_id: "op".into() };
+    let mut v = hosted_plane::secrets::SecretsVault::open(witness, "pw", policy, boot);
+    v.unlock_vault(&op, "pw").unwrap();
+    assert_eq!(v.add_secret(&op, "k1", b"OLD_SECRET_CANARY_991".to_vec()), Ok(1));
+    assert_eq!(v.add_secret(&op, "k1", b"NEW_SECRET_CANARY_992".to_vec()), Ok(2));
+    let (scrubbed, hits) = v.scrub_text("leak OLD_SECRET_CANARY_991 and NEW_SECRET_CANARY_992");
+    assert_eq!(hits, 2);
+    assert!(!scrubbed.contains("OLD_SECRET_CANARY_991"));
+    v.revoke_secret(&op, "k1").unwrap();
+    assert_eq!(
+        v.add_secret(&op, "k1", b"RESURRECT".to_vec()),
+        Err(hosted_plane::secrets::SecretError::SecretRevoked("k1".into()))
+    );
+    assert_eq!(
+        v.issue_credential_ref(
+            &op,
+            hosted_plane::secrets::CredentialRef {
+                ref_id: "r1".into(),
+                client_id: "c1".into(),
+                secret_id: "k1".into(),
+                adapter: "a".into(),
+                allowed_destination: "https://example.org".into(),
+                allowed_ops: std::collections::BTreeSet::new(),
+                bound_session_id: "s1".into(),
+                remaining_uses: 1,
+            }
+        ),
+        Err(hosted_plane::secrets::SecretError::SecretRevoked("k1".into()))
+    );
+    let _ = fs::remove_dir_all(&dir2);
     let _ = fs::remove_dir_all(&dir);
 }
 

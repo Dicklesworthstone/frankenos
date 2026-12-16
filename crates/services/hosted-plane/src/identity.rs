@@ -297,13 +297,26 @@ impl IdentityAuthority {
         if manifest.host_id != self.host_id || manifest.host_challenge != self.expected_challenge {
             return Err(IdentityError::EnrollmentHostMismatch);
         }
-        // Login, approval, and offline recovery MUST be distinct keys!
+        // Login, approval, and offline recovery MUST be distinct keys (both IDs and fingerprints)!
+        let key_ids = [
+            &manifest.login_key_id,
+            &manifest.approval_key_id,
+            &manifest.recovery_key_id,
+        ];
+        if key_ids.iter().any(|k| k.is_empty())
+            || key_ids[0] == key_ids[1]
+            || key_ids[0] == key_ids[2]
+            || key_ids[1] == key_ids[2]
+        {
+            return Err(IdentityError::DistinctKeysRequired);
+        }
         let fps = [
             &manifest.login_pubkey_fp,
             &manifest.approval_pubkey_fp,
             &manifest.recovery_pubkey_fp,
         ];
-        if fps[0] == fps[1] || fps[0] == fps[2] || fps[1] == fps[2] {
+        if fps.iter().any(|f| f.is_empty()) || fps[0] == fps[1] || fps[0] == fps[2] || fps[1] == fps[2]
+        {
             return Err(IdentityError::DistinctKeysRequired);
         }
         self.consumed_enrollments
@@ -395,6 +408,13 @@ impl IdentityAuthority {
                 delegator_key_id.to_string(),
             ));
         }
+        if let Some(existing) = self.keys.get(new_key_id) {
+            return Err(if existing.revoked {
+                IdentityError::KeyRevokedAuthoritatively(new_key_id.to_string())
+            } else {
+                IdentityError::DistinctKeysRequired
+            });
+        }
         let mut chain = delegator.delegator_chain;
         chain.push(agent_principal_id.to_string());
         self.keys.insert(
@@ -479,11 +499,10 @@ impl IdentityAuthority {
                 });
             }
         }
-        let session_id = format!(
-            "sess-{}",
-            &blake3_hex(format!("{key_id}:{}:{}", self.auth_epoch, self.next_op_seq).as_bytes())
-                [..12]
-        );
+        let full_hash =
+            blake3_hex(format!("{key_id}:{}:{}", self.auth_epoch, self.next_op_seq).as_bytes());
+        let hex_only = full_hash.strip_prefix("blake3:").unwrap_or(&full_hash);
+        let session_id = format!("sess-{}", &hex_only[..12.min(hex_only.len())]);
         let anchor = self.append_audit(
             &key.principal_id,
             "identity.authenticate",

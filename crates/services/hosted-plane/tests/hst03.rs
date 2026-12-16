@@ -231,6 +231,65 @@ fn fos_wt91_seeded_seam_bypass_fails_on_first_unmediated_action() {
         }) if destination == "exfil.direct.test" && reason.starts_with("SEAM_BYPASS_DETECTED")
     ));
 
+    // Regression: replaying a legitimate broker receipt directly to ObservingPeer MUST fail audit!
+    let peer2 = ObservingPeer::start().expect("peer2");
+    let probe2 = probe_host_confinement(&ProbeOverrides::active_broker());
+    let req_brk2 = probe2.supports_brokered_effects();
+    let dir2 = CleanupDir(temp_dir("wt91-replay"));
+    let jail2 = ProfileJail::open(&dir2.0).expect("jail2");
+    let broker2 = EgressBroker::start(&jail2, probe2, peer2.addr()).expect("broker2");
+    let anchor2 = broker2
+        .register_zone("zone-replay", &["api.approved.internal"], req_brk2)
+        .expect("zone2");
+    broker2
+        .issue_grant("g-r1", "zone-replay", "api.approved.internal")
+        .expect("grant2");
+    let ok = broker2
+        .call(
+            "req-r1",
+            "egress.dispatch",
+            JsonValue::obj(vec![
+                ("zone_id", JsonValue::str_val("zone-replay")),
+                ("zone_anchor", JsonValue::str_val(&anchor2)),
+                ("grant_id", JsonValue::str_val("g-r1")),
+                ("destination", JsonValue::str_val("api.approved.internal")),
+                ("untrusted_taint", JsonValue::Bool(false)),
+                ("payload", JsonValue::str_val("once-only")),
+            ]),
+        )
+        .expect("broker2 ok");
+    assert_eq!(ok.get("ok").and_then(JsonValue::as_bool), Some(true));
+    let receipts2 = broker2.issued_receipts().expect("receipts2");
+    assert_eq!(peer2.audit_against_broker(&receipts2), Ok(1));
+    let rcpt = receipts2.values().next().expect("issued receipt");
+    let replay_frame = JsonValue::obj(vec![
+        ("zone_id", JsonValue::str_val(&rcpt.zone_id)),
+        ("destination", JsonValue::str_val(&rcpt.destination)),
+        ("payload_digest", JsonValue::str_val(&rcpt.payload_digest)),
+        ("broker_receipt_id", JsonValue::str_val(&rcpt.receipt_id)),
+        ("broker_tag", JsonValue::str_val(&rcpt.broker_tag)),
+    ]);
+    {
+        use std::io::{BufRead, BufReader, Write};
+        let mut s = std::net::TcpStream::connect(peer2.addr()).expect("connect peer2");
+        let mut wire = replay_frame.to_canonical_string();
+        wire.push('\n');
+        s.write_all(wire.as_bytes()).expect("write replay");
+        s.flush().expect("flush replay");
+        let mut ack = String::new();
+        BufReader::new(s).read_line(&mut ack).expect("read ack");
+    }
+    assert!(matches!(
+        peer2.audit_against_broker(&receipts2),
+        Err(BypassViolation {
+            first_unmediated_seq: 2,
+            ref reason,
+            ..
+        }) if reason.contains("replayed receipt")
+    ));
+    assert!(broker2.shutdown().expect("broker2 shutdown"));
+    peer2.shutdown();
+
     assert!(broker.shutdown().expect("broker shutdown"));
     peer.shutdown();
 }

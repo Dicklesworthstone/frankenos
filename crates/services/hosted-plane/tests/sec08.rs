@@ -16,6 +16,47 @@ fn fos_nffg_fos_6165_authoritative_revocation_delegation_recovery_and_epistemic_
     assert_eq!(report.get("fos_nffg").and_then(|v| v.as_bool()), Some(true));
     assert_eq!(report.get("fos_6165").and_then(|v| v.as_bool()), Some(true));
     assert_eq!(report.get("all_passed").and_then(|v| v.as_bool()), Some(true));
+
+    // Regression: `enroll_first_authority` MUST reject duplicate key IDs even with distinct
+    // fingerprints, and `register_delegated_key` MUST refuse overwriting an existing or revoked key!
+    let dir2 = env::temp_dir().join(format!("fos-sec08-reg-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir2);
+    fs::create_dir_all(&dir2).unwrap();
+    let jail = hosted_plane::witness::ProfileJail::open(&dir2).unwrap();
+    let witness = hosted_plane::witness::HostedWitness::open(&jail, "witness.log").unwrap();
+    let mut auth = hosted_plane::identity::IdentityAuthority::open("h1", "ch1", witness);
+    let bad_manifest = hosted_plane::identity::FirstAuthorityManifest {
+        enrollment_id: "e1".into(),
+        host_id: "h1".into(),
+        host_challenge: "ch1".into(),
+        measured_image_digest: "img1".into(),
+        login_key_id: "same-id".into(),
+        login_pubkey_fp: "fp1".into(),
+        approval_key_id: "same-id".into(),
+        approval_pubkey_fp: "fp2".into(),
+        recovery_key_id: "rec-id".into(),
+        recovery_pubkey_fp: "fp3".into(),
+    };
+    assert_eq!(
+        auth.enroll_first_authority(&bad_manifest),
+        Err(hosted_plane::identity::IdentityError::DistinctKeysRequired)
+    );
+    let good_manifest = hosted_plane::identity::FirstAuthorityManifest {
+        approval_key_id: "appr-id".into(),
+        ..bad_manifest
+    };
+    auth.enroll_first_authority(&good_manifest).unwrap();
+    assert_eq!(
+        auth.register_delegated_key("same-id", "appr-id", "agent/x", "fp-agent"),
+        Err(hosted_plane::identity::IdentityError::DistinctKeysRequired)
+    );
+    auth.register_delegated_key("same-id", "del-1", "agent/x", "fp-del1").unwrap();
+    auth.revoke_key("human/admin", "del-1").unwrap();
+    assert_eq!(
+        auth.register_delegated_key("same-id", "del-1", "agent/x", "fp-del2"),
+        Err(hosted_plane::identity::IdentityError::KeyRevokedAuthoritatively("del-1".into()))
+    );
+    let _ = fs::remove_dir_all(&dir2);
     let _ = fs::remove_dir_all(&dir);
 }
 
