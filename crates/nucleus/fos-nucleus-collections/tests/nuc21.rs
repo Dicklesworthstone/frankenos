@@ -109,6 +109,29 @@ fn fos_c6l_fallible_vec_and_map_match_std_models_and_rollback_on_alloc_failure()
         Err(CollectionError::AllocFailed)
     );
     assert_eq!(fv, snap);
+
+    // A successful reservation funds the entire batch. A refusal cannot
+    // even change capacity, and ordered compaction needs no new storage.
+    let capacity = fv.capacity();
+    assert_eq!(
+        fv.try_reserve(8, &mut AllocBudget::fail_on(1)),
+        Err(CollectionError::AllocFailed)
+    );
+    assert_eq!((fv.as_slice(), fv.capacity()), (&[10][..], capacity));
+    fv.try_reserve(4, &mut AllocBudget::unlimited())
+        .expect("reserve");
+    let mut no_growth = AllocBudget::fail_on(1);
+    fv.try_extend_from_slice(&[20, 30, 40], &mut no_growth)
+        .unwrap();
+    fv.try_push(50, &mut no_growth).unwrap();
+    assert_eq!(no_growth.allocations, 0);
+    assert_eq!(
+        fv.try_remove_range(2..6),
+        Err(CollectionError::IndexOutOfBounds)
+    );
+    assert_eq!(fv.as_slice(), &[10, 20, 30, 40, 50]);
+    fv.try_remove_range(1..3).unwrap();
+    assert_eq!(fv.as_slice(), &[10, 40, 50]);
 }
 
 #[test]

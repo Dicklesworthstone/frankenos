@@ -97,15 +97,25 @@ impl<T> FallibleVec<T> {
         self.inner.get_mut(index)
     }
 
-    /// Push one element fallibly. Charges `budget` ONLY when growing capacity.
-    /// On failure, vector length, capacity, and contents are unchanged.
-    pub fn try_push(&mut self, value: T, budget: &mut AllocBudget) -> Result<(), CollectionError> {
-        if self.inner.len() == self.inner.capacity() {
+    /// Fund the next `additional` pushes before a caller publishes any state.
+    /// A failed reservation leaves the vector unchanged.
+    pub fn try_reserve(
+        &mut self,
+        additional: usize,
+        budget: &mut AllocBudget,
+    ) -> Result<(), CollectionError> {
+        if additional > self.inner.capacity() - self.inner.len() {
             budget.charge()?;
             self.inner
-                .try_reserve(1)
+                .try_reserve(additional)
                 .map_err(|_| CollectionError::AllocFailed)?;
         }
+        Ok(())
+    }
+
+    /// Push one element fallibly. Charges `budget` only when growing capacity.
+    pub fn try_push(&mut self, value: T, budget: &mut AllocBudget) -> Result<(), CollectionError> {
+        self.try_reserve(1, budget)?;
         self.inner.push(value);
         Ok(())
     }
@@ -119,20 +129,8 @@ impl<T> FallibleVec<T> {
     where
         T: Copy,
     {
-        let needed = slice.len();
-        if needed == 0 {
-            return Ok(());
-        }
-        let spare = self.inner.capacity().saturating_sub(self.inner.len());
-        if needed > spare {
-            budget.charge()?;
-            self.inner
-                .try_reserve(needed)
-                .map_err(|_| CollectionError::AllocFailed)?;
-        }
-        for &item in slice {
-            self.inner.push(item);
-        }
+        self.try_reserve(slice.len(), budget)?;
+        self.inner.extend_from_slice(slice);
         Ok(())
     }
 
@@ -145,6 +143,18 @@ impl<T> FallibleVec<T> {
             return Err(CollectionError::IndexOutOfBounds);
         }
         Ok(self.inner.swap_remove(index))
+    }
+
+    /// Remove a contiguous run, preserving both neighbors' order without allocating.
+    pub fn try_remove_range(
+        &mut self,
+        range: core::ops::Range<usize>,
+    ) -> Result<(), CollectionError> {
+        if range.start > range.end || range.end > self.len() {
+            return Err(CollectionError::IndexOutOfBounds);
+        }
+        drop(self.inner.drain(range));
+        Ok(())
     }
 
     pub fn clear(&mut self) {
