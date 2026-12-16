@@ -1,0 +1,73 @@
+# Seccomp Classic BPF, Landlock and `no_new_privs` Specification (`GFT.17`)
+
+## Scope
+
+- Work item: `GFT.17` (`fos-0j4t2`: `fos-6byw`, `fos-099m`, `fos-0yil`, `fos-jqt8`, `fos-w6yn`, `fos-7rum`)
+- Decision: `DEC-12` (Linux confinement compatibility never weakens native guarantees, `C12`)
+- First gate: `G2` (`plan §15`)
+
+This specification defines classic BPF (`cBPF`) `seccomp` filter verification and evaluation,
+pre-decode syscall filtering, atomic `TSYNC`, `SIGSYS` metadata delivery, Landlock path/port
+stacking, `no_new_privs`, and native gateway isolation
+(`crates/nucleus/fos-nucleus-region/src/seccomp_landlock.rs`, `#![no_std]` + `alloc`,
+`#![forbid(unsafe_code)]`).
+
+## Objects and transitions
+
+- `VerifiedBpfProgram` / `SockFilter` / `SeccompData`: verified classic BPF filter program
+  bounded to `<= 4096` instructions with forward-only jumps, aligned `SeccompData` reads, and
+  mandatory `BPF_RET` termination.
+- `FilteredThread` / `ThreadGroupSeccomp`: per-thread `no_new_privs` sticky bit, stacked
+  `seccomp` filter chain, stacked `LandlockLayer` path and TCP bind/connect port restrictions,
+  and two-phase atomic `install_with_tsync`.
+- `SyscallDispatchOutcome` / `SigSysMetadata`: pre-decode filter result distinguishing
+  `KilledProcess`, `KilledThread`, `TrapSigSys`, `Errno`, `LoggedAndAllowed`, and
+  `UnknownSyscallEnosys`.
+
+## Invariants
+
+- Bounded cBPF & monotonic composition (`fos-6byw`): programs exceeding `BPF_MAXINSNS` (`4096`),
+  containing invalid offsets/opcodes, or lacking `BPF_RET` fail closed; stacked filters combine
+  by most-restrictive action rank (`KILL_PROCESS > KILL_THREAD > TRAP > ERRNO(min) > ALLOW`).
+- Pre-decode evaluation (`fos-099m`): filters run before Linux syscall table decoding so an
+  unknown raw syscall number returns its configured filter action rather than generic `ENOSYS`.
+- Atomic `TSYNC` & `SIGSYS` (`fos-0yil`): if any sibling has a non-ancestor filter stack,
+  `TSYNC` fails naming the incompatible `tid` with zero mutations to any thread; trapped calls
+  report exact `(call_addr, syscall_nr, arch, trap_data)`.
+- Monotonic Landlock stacking (`fos-jqt8`, `C12`): successive Landlock layers intersect path
+  and TCP port sets and never widen outer zone authority.
+- Native gateway isolation (`fos-w6yn`): copied native gateway instructions submitted under a
+  filtered Linux thread evaluate strictly through Linux `seccomp` with zero native Nucleus
+  gateway dispatches.
+
+## Failures
+
+- `FilterError::ExceedsMaxInstructions` / `UnsupportedOpcode` / `OutOfBoundsDataOffset` /
+  `JumpOutOfBounds` / `NonTerminatingProgram`: malformed or over-limit cBPF rejected at load.
+- `FilterError::NoNewPrivsRequired`: filter or Landlock installation refused before
+  `no_new_privs` is set.
+- `FilterError::TsyncIncompatibleSibling`: atomic thread-group sync aborted naming offending TID.
+
+## Nerve interface
+
+Exposed via Graft Linux zone control plane and `tests/gft17.rs` conformance checks.
+
+## Lab scenarios
+
+- `fos-6byw`: submit an over-limit `4097`-instruction cBPF program (refused) and stack two valid
+  filters verifying most-restrictive composition.
+- `fos-099m`: filter unknown raw syscall `9999` and verify configured `ERRNO(1)` precedes
+  `ENOSYS`.
+- `fos-0yil`: fail `TSYNC` on an incompatible sibling naming its TID with unchanged stacks,
+  succeed once compatible, and verify exact `SIGSYS` metadata.
+- `fos-jqt8`: apply two Landlock layers with differing paths/ports confirming strict
+  intersection and zero widening past zone boundaries.
+- `fos-w6yn`: submit copied native gateway syscall number under filtered Linux confirming filter
+  enforcement and `native_gateway_dispatches == 0`.
+
+## Open questions
+
+- Full x86_64/aarch64 real-Linux probe trace parity for `SECCOMP_RET_USER_NOTIF` stays staged
+  behind `GFT.08` Tier 1/2 syscalls (default: verify cBPF verifier/VM, pre-decode order,
+  atomic `TSYNC`, `SIGSYS`, Landlock intersection, and gateway isolation in `fos-nucleus-region`
+  first).

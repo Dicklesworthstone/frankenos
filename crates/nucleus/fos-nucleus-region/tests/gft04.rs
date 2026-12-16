@@ -1,0 +1,123 @@
+//! `GFT.04 G2` integration tests (`fos-3iai1`: `fos-tzap`, `fos-jsup`, `fos-h73n`, `fos-1onx`, `fos-93a3`).
+#![forbid(unsafe_code)]
+
+use fos_nucleus_region::graft_signals::{
+    ControllingSession, IoInterruptOutcome, ProcRunState, SA_RESTART, SIGCONT, SIGHUP, SIGINT,
+    SIGKILL, SIGSTOP, SIGTSTP, SIGUSR1, SIGUSR2, SigAction, SignalProcess, sig_bit,
+};
+
+#[test]
+fn fos_tzap_signal_mask_order_and_writable_ucontext_sigreturn() {
+    let mut p = SignalProcess::new(10, 10, 10, 0x4000);
+    // Block SIGUSR2, leave SIGUSR1 unblocked; handler for SIGUSR1 masks SIGINT while running
+    p.set_blocked_mask(sig_bit(SIGUSR2));
+    assert!(p.install_action(
+        SIGUSR1,
+        SigAction {
+            handler_addr: 0x9000,
+            sa_mask: sig_bit(SIGINT),
+            sa_flags: 0,
+        }
+    ));
+    p.queue_signal(SIGUSR2);
+    p.queue_signal(SIGUSR1);
+
+    // Only unblocked SIGUSR1 delivers; SIGUSR2 stays pending!
+    let frame = p.deliver_next().expect("SIGUSR1 must deliver");
+    assert_eq!(frame.sig, SIGUSR1);
+    assert_eq!(frame.handler_addr, 0x9000);
+    assert_eq!(
+        frame.active_mask_in_handler,
+        sig_bit(SIGUSR2) | sig_bit(SIGINT) | sig_bit(SIGUSR1)
+    );
+    assert!(p.deliver_next().is_none(), "blocked SIGUSR2 must remain pending");
+
+    // Handler edits writable ucontext (changes PC & unblocks SIGUSR2, tries to block SIGKILL/SIGSTOP)
+    let mut edited = frame.ucontext;
+    edited.pc = 0x4080;
+    edited.saved_sigmask = sig_bit(SIGKILL) | sig_bit(SIGSTOP); // must be stripped!
+    p.sigreturn(edited);
+    assert_eq!(p.pc, 0x4080);
+    assert_eq!(p.blocked_mask, 0, "SIGKILL/SIGSTOP cannot be blocked via sigreturn");
+
+    // Now previously-blocked SIGUSR2 becomes immediately deliverable!
+    assert!(p.deliver_next().is_none()); // default handler logs SIGUSR2
+    assert_eq!(p.delivered_log, vec![SIGUSR1, SIGUSR2]);
+}
+
+#[test]
+fn fos_jsup_fos_1onx_job_control_foreground_switch_and_pty_hangup() {
+    let mut sess = ControllingSession::new(1, 100);
+    sess.add_process(SignalProcess::new(100, 100, 1, 0x1000)); // job A
+    sess.add_process(SignalProcess::new(200, 200, 1, 0x2000)); // job B
+
+    // Stop foreground job A with SIGTSTP -> only job A stops, job B unaffected!
+    assert_eq!(sess.send_terminal_signal(SIGTSTP), vec![100]);
+    assert_eq!(sess.process(100).unwrap().state, ProcRunState::Stopped(SIGTSTP));
+    assert_eq!(sess.process(200).unwrap().state, ProcRunState::Running);
+
+    // Move job B into foreground (`fos-1onx`) -> terminal SIGINT hits ONLY job B!
+    assert!(sess.tcsetpgrp(200));
+    assert_eq!(sess.send_terminal_signal(SIGINT), vec![200]);
+    assert_eq!(
+        sess.process(200).unwrap().state,
+        ProcRunState::Terminated(SIGINT)
+    );
+    assert_eq!(
+        sess.process(100).unwrap().state,
+        ProcRunState::Stopped(SIGTSTP),
+        "displaced group 100 must not receive SIGINT"
+    );
+
+    // Foreground & resume job A (`fos-jsup`), then trigger PTY hangup!
+    assert!(sess.tcsetpgrp(100));
+    assert_eq!(sess.resume_pgrp(100), vec![100]);
+    assert_eq!(sess.process(100).unwrap().state, ProcRunState::Running);
+
+    let hup_recipients = sess.pty_hangup();
+    assert!(hup_recipients.contains(&100));
+    assert_eq!(
+        sess.process(100).unwrap().state,
+        ProcRunState::Terminated(SIGHUP)
+    );
+    assert!(sess.process(100).unwrap().delivered_log.contains(&SIGCONT));
+    assert!(sess.process(100).unwrap().delivered_log.contains(&SIGHUP));
+}
+
+#[test]
+fn fos_h73n_sa_restart_vs_eintr_never_duplicates_partial_io_progress() {
+    let mut p = SignalProcess::new(50, 50, 50, 0x3000);
+    p.install_action(
+        SIGUSR1,
+        SigAction {
+            handler_addr: 0x7000,
+            sa_mask: 0,
+            sa_flags: SA_RESTART,
+        },
+    );
+    p.install_action(
+        SIGUSR2,
+        SigAction {
+            handler_addr: 0x7100,
+            sa_mask: 0,
+            sa_flags: 0,
+        },
+    );
+
+    // 0 bytes transferred: SA_RESTART restarts; non-SA_RESTART returns EINTR
+    assert_eq!(
+        p.interrupt_blocking_io(SIGUSR1, 0),
+        IoInterruptOutcome::RestartSyscall
+    );
+    assert_eq!(p.interrupt_blocking_io(SIGUSR2, 0), IoInterruptOutcome::Eintr);
+
+    // Partial progress (> 0 bytes): BOTH return ShortReturn(17) without restarting or duplicating!
+    assert_eq!(
+        p.interrupt_blocking_io(SIGUSR1, 17),
+        IoInterruptOutcome::ShortReturn(17)
+    );
+    assert_eq!(
+        p.interrupt_blocking_io(SIGUSR2, 17),
+        IoInterruptOutcome::ShortReturn(17)
+    );
+}

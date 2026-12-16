@@ -1,0 +1,142 @@
+//! `NET.13 G2` integration tests (`fos-hgu6q`: `fos-jgdi`, `fos-m5jx`, `fos-6647`).
+#![forbid(unsafe_code)]
+
+use fos_nucleus_region::model_adapter::{
+    ModelAdapterError, ModelProviderAdapter, ModelRequest, ProviderWireProfile, StreamStatus,
+};
+use std::collections::BTreeMap;
+
+fn valid_fields() -> BTreeMap<String, String> {
+    let mut m = BTreeMap::new();
+    m.insert("model".into(), "claude-sonnet".into());
+    m.insert("messages".into(), "[{\"role\":\"user\",\"content\":\"hi\"}]".into());
+    m.insert("max_tokens".into(), "500".into());
+    m.insert("stream".into(), "true".into());
+    m
+}
+
+#[test]
+fn fos_jgdi_interrupted_stream_retains_reservation_refuses_unfunded_continuation_and_server_state() {
+    let mut adapter = ModelProviderAdapter::new(ProviderWireProfile::pinned_default("anthropic"));
+    adapter.fund_scope("scope-alpha", 1000);
+
+    // Prohibited server-side state (`store`, `previous_response_id`) fails closed BEFORE transmission!
+    let mut bad_fields = valid_fields();
+    bad_fields.insert("store".into(), "true".into());
+    let bad_req = ModelRequest {
+        stream_id: "s-bad".into(),
+        scope_id: "scope-alpha".into(),
+        max_reserve_tokens: 100,
+        fields: bad_fields,
+        prompt_cache_hint: None,
+    };
+    assert_eq!(
+        adapter.start_stream(&bad_req),
+        Err(ModelAdapterError::ProhibitedServerStateField("store".into()))
+    );
+    assert_eq!(adapter.transmitted_requests, 0);
+
+    // Start metered stream reserving 800 of 1000 tokens (leaving 200 available)
+    let req1 = ModelRequest {
+        stream_id: "s-1".into(),
+        scope_id: "scope-alpha".into(),
+        max_reserve_tokens: 800,
+        fields: valid_fields(),
+        prompt_cache_hint: None,
+    };
+    adapter.start_stream(&req1).expect("start stream 1");
+    assert_eq!(adapter.available_tokens("scope-alpha"), 200);
+    assert_eq!(adapter.reserved_tokens("scope-alpha"), 800);
+
+    // Interrupt BEFORE final usage arrives -> full 800 reservation MUST stay retained!
+    assert_eq!(adapter.interrupt_stream_before_usage("s-1"), Ok(800));
+    assert_eq!(
+        adapter.stream_status("s-1"),
+        Some(StreamStatus::UnresolvedInterrupted {
+            reserved_tokens: 800
+        })
+    );
+    assert_eq!(adapter.available_tokens("scope-alpha"), 200);
+    assert_eq!(adapter.reserved_tokens("scope-alpha"), 800);
+
+    // Unfunded continuation needing 500 tokens (> 200 available) MUST fail BEFORE transmission!
+    let cont = ModelRequest {
+        stream_id: "s-1-cont".into(),
+        scope_id: "scope-alpha".into(),
+        max_reserve_tokens: 500,
+        fields: valid_fields(),
+        prompt_cache_hint: None,
+    };
+    assert_eq!(
+        adapter.continue_interrupted_stream("s-1", &cont),
+        Err(ModelAdapterError::UnfundedContinuationRefused {
+            parent_stream: "s-1".into(),
+            retained_reservation: 800,
+            available_budget: 200,
+        })
+    );
+    assert_eq!(adapter.transmitted_continuations, 0);
+
+    // Once real usage (300 in + 150 out = 450) settles, 350 refunds -> 550 available -> continuation succeeds!
+    assert_eq!(adapter.settle_stream("s-1", 300, 150), Ok(350));
+    assert_eq!(adapter.available_tokens("scope-alpha"), 550);
+    assert_eq!(adapter.spent_tokens("scope-alpha"), 450);
+    assert_eq!(adapter.reserved_tokens("scope-alpha"), 0);
+    adapter
+        .continue_interrupted_stream("s-1", &cont)
+        .expect("funded continuation succeeds after settlement");
+    assert_eq!(adapter.transmitted_continuations, 1);
+}
+
+#[test]
+fn fos_m5jx_wire_profile_validation_and_cross_scope_cache_hint_isolation() {
+    let mut adapter = ModelProviderAdapter::new(ProviderWireProfile::pinned_default("openai"));
+    adapter.fund_scope("scope-alpha", 1000);
+    adapter.fund_scope("scope-beta", 1000);
+
+    // Unknown field absent from pinned wire profile MUST fail closed BEFORE transmission!
+    let mut extra_fields = valid_fields();
+    extra_fields.insert("undocumented_beta_knob".into(), "1".into());
+    let extra_req = ModelRequest {
+        stream_id: "s-extra".into(),
+        scope_id: "scope-alpha".into(),
+        max_reserve_tokens: 100,
+        fields: extra_fields,
+        prompt_cache_hint: None,
+    };
+    assert_eq!(
+        adapter.start_stream(&extra_req),
+        Err(ModelAdapterError::FieldAbsentFromWireProfile(
+            "undocumented_beta_knob".into()
+        ))
+    );
+    assert_eq!(adapter.transmitted_requests, 0);
+
+    // Scope alpha binds prompt cache hint `cache-key-secret-1`
+    let req_alpha = ModelRequest {
+        stream_id: "s-alpha".into(),
+        scope_id: "scope-alpha".into(),
+        max_reserve_tokens: 200,
+        fields: valid_fields(),
+        prompt_cache_hint: Some("cache-key-secret-1".into()),
+    };
+    adapter.start_stream(&req_alpha).expect("alpha binds cache hint");
+
+    // Scope beta attempting to reuse alpha's cache hint MUST fail closed!
+    let req_beta = ModelRequest {
+        stream_id: "s-beta".into(),
+        scope_id: "scope-beta".into(),
+        max_reserve_tokens: 200,
+        fields: valid_fields(),
+        prompt_cache_hint: Some("cache-key-secret-1".into()),
+    };
+    assert_eq!(
+        adapter.start_stream(&req_beta),
+        Err(ModelAdapterError::CrossScopeCacheHintForbidden {
+            hint: "cache-key-secret-1".into(),
+            owner_scope: "scope-alpha".into(),
+            caller_scope: "scope-beta".into(),
+        })
+    );
+    assert_eq!(adapter.transmitted_requests, 1);
+}
