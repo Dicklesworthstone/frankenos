@@ -19,6 +19,7 @@ use fos_frame_x86_64::paging::{
     PTE_HUGE, PTE_NO_EXECUTE, PTE_PRESENT, PTE_USER, PTE_WRITABLE, PTE_WRITE_THROUGH, PageTable,
     PagingError, is_canonical_48, make_leaf_4k, split_vaddr, validate_leaf_pte,
 };
+use fos_frame_x86_64::smp::{self, ApPlan, Entries, Machine, SmpRefusal, SmpReport, layout, slot};
 use fos_frame_x86_64::topology::{self, ApicLayout, LayoutError, Numa, Topology, TopologyError};
 use fos_frame_x86_64::user::{self, EntryPlan, Tss, UserImage, UserStep, UserTrap};
 
@@ -4792,4 +4793,711 @@ fn fos_m65l_x86_topology_needs_the_reading_processor_online_in_the_madt() {
     // An attempt the boot log cannot carry prints nothing.
     let cpus = Err(TopologyError::NoMadt);
     assert!(topology::topology_lines("bad attempt", &cpus, &Ok(None)).is_err());
+}
+
+/// The plan for a MADT read by processor `reader` on QEMU's 3-core 2-thread
+/// CPUID.
+fn smp_plan(madt: &[u8], reader: u32, timer: Option<acpi::PmTimer>) -> Result<ApPlan, SmpRefusal> {
+    let madt = acpi::parse_madt(madt).unwrap();
+    let layout = ApicLayout::read(qemu_cpuid(3, 2, reader)).unwrap();
+    ApPlan::new(&Topology::new(&madt, layout).unwrap(), timer)
+}
+
+const Q35_PM: acpi::PmTimer = acpi::PmTimer {
+    space: 1,
+    address: 0x608,
+    bits: 24,
+};
+const SMP_PAGE: u64 = 0x9_F000;
+const SMP_STACKS: u64 = 0x7E0_0000;
+
+fn reserved(plan: ApPlan) -> ApPlan {
+    plan.reserve(|pages, below| match below {
+        0xA_0000 => Some(SMP_PAGE),
+        _ => Some(SMP_STACKS + (11 - pages as u64) * 4096),
+    })
+    .unwrap()
+}
+
+#[test]
+fn fos_w4qs_x86_smp_plans_the_enabled_processors_other_than_the_reader() {
+    // ID 14 is online-capable only: a hot-add slot, never started.
+    let madt = two_socket_madt(&[lapic(12, 14, 2)]);
+    let plan = smp_plan(&madt, 0, Some(Q35_PM)).unwrap();
+    assert_eq!(plan.ids(), [1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13]);
+    assert_eq!((plan.listed(), plan.clock()), (12, Some((0x608, 24))));
+    assert_eq!(
+        (plan.page(), plan.stacks(), plan.stack_bytes()),
+        (0, 0, 11 * 4096)
+    );
+    let plan = smp_plan(&madt, 9, Some(Q35_PM)).unwrap();
+    assert_eq!(plan.ids(), [0, 1, 2, 3, 4, 5, 8, 10, 11, 12, 13]);
+    // A 32-bit timer keeps its width.
+    let wide = acpi::PmTimer { bits: 32, ..Q35_PM };
+    assert_eq!(
+        smp_plan(&madt, 0, Some(wide)).unwrap().clock(),
+        Some((0x608, 32))
+    );
+
+    // Starting another processor needs a clock it can read by port.
+    for timer in [
+        None,
+        Some(acpi::PmTimer {
+            space: 0,
+            address: 0xFED0_00F0,
+            bits: 32,
+        }),
+        Some(acpi::PmTimer { space: 0, ..Q35_PM }),
+        Some(acpi::PmTimer {
+            address: 0x1_0000,
+            ..Q35_PM
+        }),
+    ] {
+        assert_eq!(smp_plan(&madt, 0, timer), Err(SmpRefusal::NoClock));
+    }
+    // Alone, nothing is started and no clock is needed.
+    let alone = smp_plan(&madt_table(1, 0xFEE0_0000, &[lapic(0, 0, 1)]), 0, None).unwrap();
+    assert_eq!(
+        (alone.ids(), alone.listed(), alone.clock()),
+        (&[][..], 1, None)
+    );
+
+    // 127 others fit; 128 do not, and nothing is listed.
+    let many = |n: u8| {
+        madt_table(
+            5,
+            0xFEE0_0000,
+            &(0..n).map(|i| lapic(i, i, 1)).collect::<Vec<_>>(),
+        )
+    };
+    let full = smp_plan(&many(128), 0, Some(Q35_PM)).unwrap();
+    assert_eq!(
+        (full.ids().len(), full.ids()[126], full.listed()),
+        (127, 127, 128)
+    );
+    assert_eq!(
+        smp_plan(&many(129), 0, Some(Q35_PM)),
+        Err(SmpRefusal::OverLimit(129))
+    );
+    assert_eq!(
+        smp_plan(&many(129), 0, None),
+        Err(SmpRefusal::OverLimit(129))
+    );
+}
+
+#[test]
+fn fos_w4qs_x86_smp_reserves_the_page_and_stacks_below_their_limits() {
+    let plan = smp_plan(&two_socket_madt(&[]), 0, Some(Q35_PM)).unwrap();
+    let mut asked = Vec::new();
+    let got = plan
+        .reserve(|pages, below| {
+            asked.push((pages, below));
+            Some(if below == 0xA_0000 {
+                SMP_PAGE
+            } else {
+                SMP_STACKS
+            })
+        })
+        .unwrap();
+    assert_eq!(asked, [(1, 0xA_0000), (11, 3 << 30)]);
+    assert_eq!((got.page(), got.stacks()), (SMP_PAGE, SMP_STACKS));
+
+    let with = |page: Option<u64>, stacks: Option<u64>| {
+        plan.reserve(|_, below| if below == 0xA_0000 { page } else { stacks })
+    };
+    for page in [
+        None,
+        Some(0),
+        Some(0x9_F800),
+        Some(0xA_0000),
+        Some(0xF_F000),
+    ] {
+        assert_eq!(
+            with(page, Some(SMP_STACKS)),
+            Err(SmpRefusal::NoPage),
+            "{page:?}"
+        );
+    }
+    assert!(with(Some(0x1000), Some(SMP_STACKS)).is_ok());
+    let top = 3u64 << 30;
+    for stacks in [
+        None,
+        Some(0),
+        Some(SMP_STACKS + 8),
+        Some(top - 10 * 4096),
+        Some(u64::MAX - 4095),
+    ] {
+        assert_eq!(
+            with(Some(SMP_PAGE), stacks),
+            Err(SmpRefusal::NoPage),
+            "{stacks:?}"
+        );
+    }
+    assert_eq!(
+        with(Some(SMP_PAGE), Some(top - 11 * 4096))
+            .unwrap()
+            .stacks(),
+        top - 11 * 4096
+    );
+
+    // Alone, the firmware is never asked.
+    let alone = smp_plan(&madt_table(1, 0xFEE0_0000, &[lapic(0, 0, 1)]), 0, None).unwrap();
+    let alone = alone.reserve(|_, _| panic!("nothing to reserve")).unwrap();
+    assert!(alone.memory_mapped(|_, _| panic!("nothing to check")));
+
+    let spans = std::cell::RefCell::new(Vec::new());
+    assert!(got.memory_mapped(|start, len| {
+        spans.borrow_mut().push((start, len));
+        true
+    }));
+    assert_eq!(
+        spans.into_inner(),
+        [(SMP_PAGE, 4096), (SMP_STACKS, 11 * 4096)]
+    );
+    assert!(!got.memory_mapped(|start, _| start != SMP_STACKS));
+    assert!(!got.memory_mapped(|start, _| start != SMP_PAGE));
+}
+
+#[test]
+fn fos_w4qs_x86_smp_writes_the_startup_page_the_stub_expects() {
+    let plan = reserved(smp_plan(&two_socket_madt(&[]), 0, Some(Q35_PM)).unwrap());
+    let stub: Vec<u8> = (0..41).map(|i| 0xA0 ^ i).collect();
+    let to = Entries {
+        entry32: 0x7E0_1000,
+        entry64: 0x7E0_1100,
+        root: 0x7E8_0000,
+        rust: 0x1_2345_6789,
+    };
+    let mut page = [0xCC; 4096];
+    assert_eq!(
+        smp::fill_page(&mut page, &plan, &stub, to, 0xBEEF),
+        Ok(0x9F)
+    );
+    let at = |o: usize, n: usize| le(&page, o, n);
+    assert_eq!(&page[..41], &stub[..]);
+    assert!(page[41..0x100].iter().all(|&b| b == 0));
+    // Null, flat 32-bit code, flat 32-bit data, 64-bit code.
+    assert_eq!(
+        [at(0x100, 8), at(0x108, 8), at(0x110, 8), at(0x118, 8)],
+        [
+            0,
+            0x00CF_9A00_0000_FFFF,
+            0x00CF_9200_0000_FFFF,
+            0x00AF_9A00_0000_FFFF
+        ]
+    );
+    assert_eq!(at(0x108, 8) >> 53 & 3, 0b10, "32-bit code: D set, L clear");
+    assert_eq!(at(0x118, 8) >> 53 & 3, 0b01, "64-bit code: L set, D clear");
+    assert_eq!((at(0x120, 2), at(0x122, 4)), (31, 0x9_F100));
+    assert_eq!(at(0x128, 8), 0, "empty IDT: limit 0");
+    assert_eq!((at(0x130, 4), at(0x134, 2)), (0x7E0_1000, 0x08));
+    assert_eq!(at(0x138, 4), 0x7E8_0000);
+    assert_eq!((at(0x140, 4), at(0x144, 2)), (0x7E0_1100, 0x18));
+    assert_eq!(
+        (at(0x148, 4), at(0x150, 8), at(0x158, 8)),
+        (11, SMP_STACKS, 0x1_2345_6789)
+    );
+    assert_eq!(at(0x160, 2), 0xBEEF);
+    let ids: Vec<u64> = (0..11).map(|i| at(0x200 + 4 * i, 4)).collect();
+    assert_eq!(ids, [1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13]);
+    // Nothing else survives from before.
+    let written = [
+        (0..0x12E),
+        (0x130..0x136),
+        (0x138..0x13C),
+        (0x140..0x146),
+        (0x148..0x162),
+        (0x200..0x22C),
+    ];
+    for (i, &b) in page.iter().enumerate() {
+        assert!(
+            b == 0 || written.iter().any(|r| r.contains(&i)),
+            "byte {i:#x}"
+        );
+    }
+    assert_eq!(
+        (layout::GDT, layout::IDS, layout::ENTRY, layout::GENERATION),
+        (0x100, 0x200, 0x158, 0x160)
+    );
+
+    // Refusals leave the page as it was.
+    let refuse = |plan: &ApPlan, stub: &[u8], to: Entries| {
+        let mut page = [0xCC; 4096];
+        let result = smp::fill_page(&mut page, plan, stub, to, 1);
+        assert!(page.iter().all(|&b| b == 0xCC));
+        result
+    };
+    let high = 1u64 << 32;
+    for bad in [
+        Entries {
+            entry32: high,
+            ..to
+        },
+        Entries {
+            entry64: high + 0x100,
+            ..to
+        },
+        Entries { root: high, ..to },
+    ] {
+        assert_eq!(refuse(&plan, &stub, bad), Err(SmpRefusal::Above4g));
+    }
+    assert!(
+        smp::fill_page(
+            &mut page,
+            &plan,
+            &stub,
+            Entries {
+                root: high - 4096,
+                ..to
+            },
+            1
+        )
+        .is_ok()
+    );
+    assert_eq!(refuse(&plan, &[0x90; 257], to), Err(SmpRefusal::StubSize));
+    assert!(smp::fill_page(&mut page, &plan, &[0x90; 256], to, 1).is_ok());
+    let unreserved = smp_plan(&two_socket_madt(&[]), 0, Some(Q35_PM)).unwrap();
+    assert_eq!(refuse(&unreserved, &stub, to), Err(SmpRefusal::NoPage));
+}
+
+/// Ticks per modeled PM timer read. It divides `INIT_WAIT` and `SIPI_WAIT`,
+/// so a wait that overshoots by one read shows.
+const STEP: u64 = 5;
+
+/// How a modeled processor answers, by one swap of its report word: after
+/// its first startup IPI, only after its second, never, with another ID, or
+/// stamped with another start's generation.
+#[derive(Clone, Copy)]
+enum Answer {
+    After(u64),
+    Second(u64),
+    Never,
+    Wrong(u32, u64),
+    Stale(u16, u64),
+}
+
+/// A machine whose PM timer advances `step` ticks per read from `origin`,
+/// wrapping at `bits`, and whose processors answer as `answers` says: each
+/// swaps its word from open to reported for the generation it found on the
+/// page, once, and only if the word is still open for that generation.
+struct Model {
+    now: u64,
+    step: u64,
+    origin: u64,
+    bits: u32,
+    generation: u16,
+    ids: Vec<u32>,
+    answers: Vec<Answer>,
+    words: Vec<u64>,
+    /// Each processor's swap, once made: whether it took.
+    swaps: Vec<Option<bool>>,
+    calls: Vec<(u64, &'static str, u32)>,
+}
+
+impl Model {
+    fn new(plan: &ApPlan, generation: u16, answers: Vec<Answer>) -> Self {
+        let n = plan.ids().len();
+        Self {
+            now: 0,
+            step: STEP,
+            origin: 0,
+            bits: 24,
+            generation,
+            ids: plan.ids().to_vec(),
+            answers,
+            words: vec![0; n],
+            swaps: vec![None; n],
+            calls: Vec::new(),
+        }
+    }
+
+    fn sipis(&self, apic: u32) -> Vec<u64> {
+        self.calls
+            .iter()
+            .filter(|c| c.1 == "sipi" && c.2 == apic)
+            .map(|c| c.0)
+            .collect()
+    }
+
+    fn init_at(&self, apic: u32) -> u64 {
+        self.calls
+            .iter()
+            .find(|c| c.1 == "init" && c.2 == apic)
+            .unwrap()
+            .0
+    }
+
+    fn closes(&self) -> Vec<u32> {
+        self.calls
+            .iter()
+            .filter(|c| c.1 == "close")
+            .map(|c| c.2)
+            .collect()
+    }
+
+    /// Make every swap whose time has come.
+    fn arrive(&mut self) {
+        for at in 0..self.ids.len() {
+            let apic = self.ids[at];
+            let (n, delay, generation, id) = match self.answers[at] {
+                Answer::After(d) => (0, d, self.generation, apic),
+                Answer::Second(d) => (1, d, self.generation, apic),
+                Answer::Never => continue,
+                Answer::Wrong(id, d) => (0, d, self.generation, id),
+                Answer::Stale(g, d) => (0, d, g, apic),
+            };
+            let due = self
+                .sipis(apic)
+                .get(n)
+                .is_some_and(|&t| self.now >= t + delay);
+            if due && self.swaps[at].is_none() {
+                let took = self.words[at] == slot::open(generation);
+                if took {
+                    self.words[at] = slot::reported(generation, id);
+                }
+                self.swaps[at] = Some(took);
+            }
+        }
+    }
+}
+
+impl Machine for Model {
+    fn init(&mut self, apic: u32) {
+        self.calls.push((self.now, "init", apic));
+    }
+
+    fn startup(&mut self, apic: u32, vector: u8) {
+        assert_eq!(vector, 0x9F);
+        self.calls.push((self.now, "sipi", apic));
+    }
+
+    fn count(&mut self) -> u32 {
+        self.now += self.step;
+        ((self.origin + self.now) & ((1u64 << self.bits) - 1)) as u32
+    }
+
+    fn open(&mut self, at: usize, word: u64) {
+        self.calls.push((self.now, "open", at as u32));
+        self.words[at] = word;
+    }
+
+    fn read(&mut self, at: usize) -> u64 {
+        self.arrive();
+        self.words[at]
+    }
+
+    fn close(&mut self, at: usize, from: u64, to: u64) -> Result<u64, u64> {
+        self.arrive();
+        self.calls.push((self.now, "close", at as u32));
+        let word = self.words[at];
+        if word != from {
+            return Err(word);
+        }
+        self.words[at] = to;
+        Ok(word)
+    }
+}
+
+const GEN: u16 = 0x0102;
+
+#[test]
+fn fos_w4qs_x86_smp_starts_each_processor_in_turn_and_waits_on_the_pm_timer() {
+    let plan = reserved(smp_plan(&two_socket_madt(&[]), 0, Some(Q35_PM)).unwrap());
+    let ids = plan.ids().to_vec();
+
+    // All answer at once: each word opened, INIT, 10 ms, one startup IPI
+    // each, in MADT order; no window needs closing.
+    let mut m = Model::new(&plan, GEN, vec![Answer::After(100); 11]);
+    let report = smp::start(&plan, 0x9F, GEN, &mut m);
+    assert_eq!(
+        report,
+        SmpReport {
+            listed: 12,
+            started: 11,
+            ..SmpReport::default()
+        }
+    );
+    let order: Vec<(&str, u32)> = m
+        .calls
+        .iter()
+        .filter(|c| c.1 != "sipi")
+        .map(|c| (c.1, c.2))
+        .collect();
+    let expected: Vec<(&str, u32)> = ids
+        .iter()
+        .enumerate()
+        .flat_map(|(at, &apic)| [("open", at as u32), ("init", apic)])
+        .collect();
+    assert_eq!(order, expected);
+    let reported: Vec<u64> = ids.iter().map(|&id| slot::reported(GEN, id)).collect();
+    assert_eq!(m.words, reported);
+    for &apic in &ids {
+        let sipis = m.sipis(apic);
+        assert_eq!(sipis.len(), 1, "{apic}");
+        assert!(sipis[0] - m.init_at(apic) >= smp::INIT_WAIT);
+        assert!(sipis[0] - m.init_at(apic) < smp::INIT_WAIT + 2 * m.step);
+    }
+    // Each starts only once the one before has answered, and as soon as it has.
+    for pair in ids.windows(2) {
+        let answered = m.sipis(pair[0])[0] + 100;
+        assert!((answered..answered + 2 * m.step).contains(&m.init_at(pair[1])));
+    }
+
+    // Slot 2 answers only the second startup IPI, slot 4 never, slot 6
+    // after its window has closed (late), slots 8 and 9 with other IDs, and
+    // slot 10 just as its wait ends: its swap lands before the close.
+    let late = smp::SIPI_WAIT + smp::ANSWER_WAIT + 1_000;
+    let edge = STEP * (smp::ANSWER_WAIT.div_ceil(STEP) + 1);
+    let mut answers = vec![Answer::After(50); 11];
+    answers[2] = Answer::Second(10);
+    answers[4] = Answer::Never;
+    answers[6] = Answer::After(late);
+    answers[8] = Answer::Wrong(99, 10);
+    answers[9] = Answer::Wrong(98, 10);
+    answers[10] = Answer::Second(edge);
+    let mut m = Model::new(&plan, GEN, answers);
+    let report = smp::start(&plan, 0x9F, GEN, &mut m);
+    assert_eq!(
+        report,
+        SmpReport {
+            listed: 12,
+            started: 7,
+            missing: 2,
+            first_missing: Some(ids[4]),
+            mismatched: 2,
+            first_mismatched: Some(ids[8]),
+        }
+    );
+    assert_eq!(m.closes(), [4, 6, 10]);
+    let second = m.sipis(ids[2]);
+    assert_eq!(second.len(), 2);
+    assert!((smp::SIPI_WAIT..smp::SIPI_WAIT + 2 * m.step).contains(&(second[1] - second[0])));
+    assert_eq!(m.sipis(ids[10]).len(), 2);
+    assert_eq!(
+        (m.swaps[10], m.words[10]),
+        (Some(true), slot::reported(GEN, ids[10]))
+    );
+    for at in [4, 6] {
+        let sipis = m.sipis(ids[at]);
+        let next = m.init_at(ids[at + 1]);
+        assert_eq!(sipis.len(), 2);
+        assert!(
+            next - sipis[1] >= smp::ANSWER_WAIT && next - sipis[1] < smp::ANSWER_WAIT + 2 * m.step
+        );
+    }
+    // The late one did answer, during a later slot's wait, and was refused:
+    // its window stays closed and it never joins. The others keep theirs.
+    assert_eq!((m.swaps[6], m.words[6]), (Some(false), slot::closed(GEN)));
+    assert_eq!((m.swaps[4], m.words[4]), (None, slot::closed(GEN)));
+    assert_eq!(
+        (m.words[5], m.words[7], m.words[8]),
+        (
+            slot::reported(GEN, ids[5]),
+            slot::reported(GEN, ids[7]),
+            slot::reported(GEN, 99)
+        )
+    );
+
+    // The timer wraps mid-wait at 24 and at 32 bits; waits stay their length.
+    for (bits, origin) in [(24, (1u64 << 24) - 5_000), (32, (1u64 << 32) - 5_000)] {
+        let mut m = Model::new(&plan, GEN, vec![Answer::After(100); 11]);
+        let wide = acpi::PmTimer {
+            bits: bits as u8,
+            ..Q35_PM
+        };
+        let wplan = reserved(smp_plan(&two_socket_madt(&[]), 0, Some(wide)).unwrap());
+        (m.bits, m.origin) = (bits, origin);
+        assert_eq!(smp::start(&wplan, 0x9F, GEN, &mut m).started, 11);
+        let gap = m.sipis(ids[0])[0] - m.init_at(ids[0]);
+        assert!(
+            (smp::INIT_WAIT..smp::INIT_WAIT + 2 * m.step).contains(&gap),
+            "{bits}: {gap}"
+        );
+    }
+
+    // Alone: no INIT, no startup IPI, no clock read, with or without a clock.
+    for timer in [None, Some(Q35_PM)] {
+        let alone = smp_plan(&madt_table(1, 0xFEE0_0000, &[lapic(0, 0, 1)]), 0, timer).unwrap();
+        let mut m = Model::new(&alone, GEN, Vec::new());
+        let report = smp::start(&alone, 0, GEN, &mut m);
+        assert_eq!(
+            (report.listed, report.started, m.calls.len(), m.now),
+            (1, 0, 0, 0)
+        );
+    }
+}
+
+#[test]
+fn fos_w4qs_x86_smp_admits_a_report_only_inside_the_window_of_its_own_generation() {
+    // Each word names one state of one generation; only a report for the
+    // asked generation yields an ID, all 32 bits of it.
+    for generation in [0u16, 1, 2, 0xFFFF] {
+        let next = generation.wrapping_add(1);
+        for id in [0, 7, 0x8000_0001, u32::MAX] {
+            let word = slot::reported(generation, id);
+            assert_eq!(slot::id(word, generation), Some(id));
+            assert_eq!(slot::id(word, next), None);
+            assert_eq!(slot::id(word | (1 << 40), generation), None);
+        }
+        let states = [
+            slot::open(generation),
+            slot::reported(generation, 0),
+            slot::closed(generation),
+            slot::open(next),
+        ];
+        for (i, a) in states.iter().enumerate() {
+            assert!(states[i + 1..].iter().all(|b| a != b), "{generation} {i}");
+        }
+        for word in [0, slot::open(generation), slot::closed(generation)] {
+            assert_eq!(slot::id(word, generation), None, "{word:#x}");
+        }
+    }
+
+    let plan = reserved(smp_plan(&two_socket_madt(&[]), 0, Some(Q35_PM)).unwrap());
+    let ids = plan.ids().to_vec();
+    // Generation 2 runs. Slot 3 is a processor still carrying generation 1,
+    // answering inside slot 3's window; slot 5 answers the same way with
+    // generation 2 and joins.
+    let mut answers = vec![Answer::After(50); 11];
+    answers[3] = Answer::Stale(1, 10);
+    answers[5] = Answer::Stale(2, 10);
+    let mut m = Model::new(&plan, 2, answers);
+    let report = smp::start(&plan, 0x9F, 2, &mut m);
+    assert_eq!(
+        report,
+        SmpReport {
+            listed: 12,
+            started: 10,
+            missing: 1,
+            first_missing: Some(ids[3]),
+            ..SmpReport::default()
+        }
+    );
+    assert_eq!((m.swaps[3], m.words[3]), (Some(false), slot::closed(2)));
+    assert_eq!(
+        (m.swaps[5], m.words[5]),
+        (Some(true), slot::reported(2, ids[5]))
+    );
+    assert_eq!(m.closes(), [3]);
+
+    // Reports left in the words, of this generation or the last, count for
+    // nothing: each word is opened before its processor is woken.
+    for left in [1, 2] {
+        let mut m = Model::new(&plan, 2, vec![Answer::Never; 11]);
+        m.words = ids.iter().map(|&id| slot::reported(left, id)).collect();
+        let report = smp::start(&plan, 0x9F, 2, &mut m);
+        assert_eq!(
+            (report.started, report.missing, report.first_missing),
+            (0, 11, Some(ids[0])),
+            "{left}"
+        );
+        assert_eq!(m.words, vec![slot::closed(2); 11]);
+    }
+
+    // A report that lands in the closing swap's place: the swap fails and
+    // the report counts. Any other word found there counts for nothing.
+    struct Racing(u64);
+    impl Machine for Racing {
+        fn init(&mut self, _: u32) {}
+        fn startup(&mut self, _: u32, _: u8) {}
+        fn count(&mut self) -> u32 {
+            self.0 += 1_000;
+            self.0 as u32 & 0xFF_FFFF
+        }
+        fn open(&mut self, _: usize, _: u64) {}
+        fn read(&mut self, _: usize) -> u64 {
+            slot::open(2)
+        }
+        fn close(&mut self, at: usize, from: u64, to: u64) -> Result<u64, u64> {
+            assert_eq!((from, to), (slot::open(2), slot::closed(2)));
+            match at {
+                0 => Err(slot::reported(2, 1)),
+                1 => Err(slot::reported(2, 77)),
+                2 => Err(slot::reported(1, 3)),
+                3 => Err(slot::closed(2)),
+                _ => Ok(from),
+            }
+        }
+    }
+    let report = smp::start(&plan, 0x9F, 2, &mut Racing(0));
+    assert_eq!(
+        report,
+        SmpReport {
+            listed: 12,
+            started: 1,
+            missing: 9,
+            first_missing: Some(ids[2]),
+            mismatched: 1,
+            first_mismatched: Some(ids[1]),
+        }
+    );
+}
+
+#[test]
+fn fos_w4qs_x86_smp_line_reports_counts_missing_and_refusals() {
+    let line =
+        |r: Result<SmpReport, SmpRefusal>| smp::smp_line("one", &r).unwrap().as_str().to_owned();
+    let head = "FOS_SMP:start arch=x86_64 attempt=one ";
+    let full = SmpReport {
+        listed: 12,
+        started: 11,
+        ..SmpReport::default()
+    };
+    assert_eq!(
+        line(Ok(full)),
+        format!("{head}listed=12 started=11 online=12 ok\n")
+    );
+    let alone = SmpReport {
+        listed: 1,
+        ..SmpReport::default()
+    };
+    assert_eq!(
+        line(Ok(alone)),
+        format!("{head}listed=1 started=0 online=1 ok\n")
+    );
+    let missing = SmpReport {
+        started: 9,
+        missing: 2,
+        first_missing: Some(4),
+        ..full
+    };
+    assert_eq!(
+        line(Ok(missing)),
+        format!("{head}listed=12 started=9 online=10 missing=2 first_missing=4 fail\n")
+    );
+    let wrong = SmpReport {
+        started: 10,
+        mismatched: 1,
+        first_mismatched: Some(8),
+        ..full
+    };
+    assert_eq!(
+        line(Ok(wrong)),
+        format!("{head}listed=12 started=10 online=11 mismatched=1 first_mismatched=8 fail\n")
+    );
+    let both = SmpReport {
+        started: 8,
+        mismatched: 1,
+        first_mismatched: Some(8),
+        ..missing
+    };
+    assert_eq!(
+        line(Ok(both)),
+        format!(
+            "{head}listed=12 started=8 online=9 missing=2 first_missing=4 mismatched=1 first_mismatched=8 fail\n"
+        )
+    );
+    for (refusal, text) in [
+        (SmpRefusal::NoTopology, "reason=no_topology"),
+        (SmpRefusal::NoClock, "reason=no_clock"),
+        (SmpRefusal::OverLimit(129), "reason=over_limit listed=129"),
+        (SmpRefusal::NoPage, "reason=no_page"),
+        (SmpRefusal::Above4g, "reason=above_4g"),
+        (SmpRefusal::StubSize, "reason=stub_size"),
+    ] {
+        assert_eq!(line(Err(refusal)), format!("{head}{text} fail\n"));
+    }
+    for attempt in ["", "two words", "a=b"] {
+        assert!(smp::smp_line(attempt, &Ok(full)).is_err(), "{attempt:?}");
+    }
 }

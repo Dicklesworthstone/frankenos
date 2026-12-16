@@ -19,6 +19,7 @@ pub mod entropy;
 pub mod idt;
 pub mod markers;
 pub mod paging;
+pub mod smp;
 pub mod topology;
 pub mod user;
 
@@ -42,6 +43,9 @@ pub struct HandoffConfig<'a> {
     /// The FADT allows MSI (`acpi::Platform::msi_allowed`). False without
     /// ACPI; then no device interrupt is routed by message.
     pub msi: bool,
+    /// `FRM.07`: the other processors to start, with the page and stacks
+    /// the loader reserved for them, or why none is started.
+    pub smp: Result<smp::ApPlan, smp::SmpRefusal>,
     /// Page-aligned executable `.text` range `[text_start, text_end)` from the PE/COFF image.
     pub text_start: u64,
     pub text_end: u64,

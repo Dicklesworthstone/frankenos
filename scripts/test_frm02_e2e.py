@@ -357,7 +357,8 @@ def firmware_vars(arch: str, firmware_path: str, img_path: Path) -> list[str]:
     if name is None or not (code.parent / name).is_file():
         raise ValueError("x86 firmware has no variable store template beside it")
     copy = img_path.with_suffix(".vars")
-    shutil.copyfile(code.parent / name, copy)
+    with (code.parent / name).open("rb") as template, copy.open("xb") as output:
+        shutil.copyfileobj(template, output)
     return ["-drive", f"if=pflash,format=raw,file={copy}"]
 
 
@@ -511,6 +512,7 @@ def run_qemu_case(
         "pci_lines": pci_lines,
         "acpi_lines": acpi_lines,
         "topology_lines": topology_lines,
+        "smp": smp_observations(raw_out),
         "console": console.read_bytes() if console.is_file() else None,
         "judged": judged,
     }
@@ -901,6 +903,19 @@ def configured_machine(argv: list[str]) -> str | None:
     return None if "-smp" in argv or "-numa" in argv else "q35"
 
 
+# FRM.07 on aarch64: QEMU virt with four processors, which its ACPI tables and its device tree list
+# alike.
+VIRT_SMP_ARGS = ("-smp", "4")
+
+
+def virt_processors(argv: list[str]) -> int | None:
+    """The processors a virt case configured: four with exactly VIRT_SMP_ARGS last, one with no
+    processor or node option, None with any other."""
+    if tuple(argv[-len(VIRT_SMP_ARGS):]) == VIRT_SMP_ARGS and argv.count("-smp") == 1:
+        return 4
+    return None if "-smp" in argv or "-numa" in argv else 1
+
+
 def acpi_divergence(lines: list[str], arch: str, attempt: str, argv: list[str]) -> str | None:
     """On x86_64 the guest reports the MADT, FADT and HPET as QEMU describes the configured
     machine, once each and in that order; on aarch64 it prints no such line."""
@@ -947,6 +962,39 @@ def topology_divergence(lines: list[str], arch: str, attempt: str, argv: list[st
     return None
 
 
+def smp_observations(serial: bytes) -> list[tuple[str, str]]:
+    """Keep the preceding boot stage. Never strip escapes inside a processor report."""
+    stage = ""
+    reports = []
+    for raw in serial.decode("utf-8", errors="replace").split("\n"):
+        line = raw.removesuffix("\r").strip(" \t")
+        if line.startswith("FOS_BOOT:"):
+            stage = line.partition(" ")[0]
+        elif line.startswith("FOS_SMP:"):
+            reports.append((stage, line))
+    return reports
+
+
+def smp_divergence(reports: list[tuple[str, str]], arch: str, attempt: str, argv: list[str]) -> str | None:
+    """The guest starts every processor of the configured machine, once, just after the timer
+    stage."""
+    if arch == "aarch64":
+        count = virt_processors(argv)
+        machine = f"virt/{count}"
+    elif arch == "x86_64":
+        machine = configured_machine(argv)
+        count = None if machine is None else 12 if machine == "numa" else 1
+    else:
+        count = None
+    if count is None:
+        return "invalid expectation"
+    expected = (f"FOS_SMP:start arch={arch} attempt={attempt} "
+                f"listed={count} started={count - 1} online={count} ok")
+    if reports != [("FOS_BOOT:timer", expected)]:
+        return f"SMP start differs from {machine}"
+    return None
+
+
 def case_divergence(res: dict, arch: str, attempt: str, mode: str, required: tuple[str, ...],
                     inventory: tuple[str, ...] | None = None,
                     disk_read: tuple | None = None) -> str | None:
@@ -973,17 +1021,21 @@ def case_divergence(res: dict, arch: str, attempt: str, mode: str, required: tup
                 present = any(token in line.split(" ") for line in lines)
             if not present:
                 return f"missing {token}"
+        argv = res.get("argv", [])
         if inventory is not None:
             if disk_read is None:
                 return "invalid expectation"
-            argv = res.get("argv", [])
-            return (inventory_divergence(res.get("pci_lines", []), arch, attempt, inventory, disk_read,
-                                         argv_mac(argv), res.get("console"), argv_vectors(argv))
-                    or acpi_divergence(res.get("acpi_lines", []), arch, attempt, argv)
-                    or topology_divergence(res.get("topology_lines", []), arch, attempt, argv))
-        return None
+            problem = (inventory_divergence(res.get("pci_lines", []), arch, attempt, inventory, disk_read,
+                                            argv_mac(argv), res.get("console"), argv_vectors(argv))
+                       or acpi_divergence(res.get("acpi_lines", []), arch, attempt, argv)
+                       or topology_divergence(res.get("topology_lines", []), arch, attempt, argv))
+            if problem:
+                return problem
+        return smp_divergence(res.get("smp", []), arch, attempt, argv)
     if mode != "refuse" or len(required) != 3:
         return "invalid expectation"
+    if res.get("smp"):
+        return "refused boot reported processor startup"
     if b"FOS_" in (res.get("console") or b""):
         return "refused boot printed on the console"
     prefix, reason, verdict = required
@@ -1254,6 +1306,7 @@ def main() -> int:
                 "pci_lines": res["pci_lines"] if div is None else [],
                 "acpi_lines": res["acpi_lines"] if div is None else [],
                 "topology_lines": res["topology_lines"] if div is None else [],
+                "smp_lines": [line for _, line in res["smp"]] if div is None else [],
                 "console_sha256": (None if res["console"] is None
                                    else hashlib.sha256(res["console"]).hexdigest()),
                 "elapsed_ms": res["elapsed_ms"],

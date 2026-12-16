@@ -419,7 +419,7 @@ class Lab06UnitTests(unittest.TestCase):
         import test_frm02_e2e as x86
         import test_frm03_e2e as arm
 
-        for arch, inventory, count in (("x86_64", x86.EXPECTED, 33), ("aarch64", arm.EXPECTED, 33)):
+        for arch, inventory, count in (("x86_64", x86.EXPECTED, 33), ("aarch64", arm.EXPECTED, 35)):
             self.assertEqual(len(inventory), count)
             events = [dict(case=cid, step=i, run="current", tree="t", attempt=f"{i}-current",
                            mode="pass", judged_verdict="passed", first_divergence=None)
@@ -460,6 +460,8 @@ class Lab06UnitTests(unittest.TestCase):
             self.assertEqual(x86.case_divergence(dict(result, console=firmware + x86.console_line(arch, "one")),
                                                  arch, "one", "refuse", required),
                              "refused boot printed on the console")
+            self.assertIsNotNone(x86.case_divergence(
+                dict(result, smp=[("FOS_BOOT:timer", "FOS_SMP:start")]), arch, "one", "refuse", required))
 
         # A passing x86 boot also lists exactly the machine's PCI functions,
         # once each in address order, closed by a matching count, then shows
@@ -568,14 +570,27 @@ class Lab06UnitTests(unittest.TestCase):
 
         acpi_good = [f"FOS_ACPI:{name} arch=x86_64 attempt=one {facts}" for name, facts in x86.Q35_ACPI]
         topo_good = [f"FOS_TOPO:{name} arch=x86_64 attempt=one {facts}" for name, facts in x86.Q35_TOPOLOGY]
+        one_cpu = "FOS_SMP:start arch=x86_64 attempt=one listed=1 started=0 online=1 ok"
+        twelve_cpus = "FOS_SMP:start arch=x86_64 attempt=one listed=12 started=11 online=12 ok"
+        smp_good = [("FOS_BOOT:timer", one_cpu)]
+        smp_numa = [("FOS_BOOT:timer", twelve_cpus)]
+        timer = "FOS_BOOT:timer arch=x86_64 attempt=one"
+        ready = "FOS_BOOT:ready arch=x86_64 attempt=one"
+        stream = f"noise {one_cpu}\n{timer}\r\n {one_cpu}\r\n{ready}\n"
+        self.assertEqual(x86.smp_observations(stream.encode()), smp_good)
+        for invalid in (f"{one_cpu}\n{timer}\n{ready}", f"{timer}\n{ready}\n{one_cpu}",
+                        stream.replace("online=1", "online=\x1b[0m1"), stream + one_cpu):
+            self.assertIsNotNone(x86.smp_divergence(x86.smp_observations(invalid.encode()),
+                                                     "x86_64", "one", argv))
 
         def judge(lines: list[str], inventory: tuple[str, ...] | None = expected,
                   disk: tuple | None = (sector, volume, part), qemu: list[str] | None = None,
                   console: bytes | None = console_file, acpi: list[str] | None = None,
-                  topo: list[str] | None = None) -> str | None:
+                  topo: list[str] | None = None, smp: list[tuple[str, str]] | None = None) -> str | None:
             result = dict(timed_out=False, returncode=0, marker_lines=[], pci_lines=lines,
                           acpi_lines=acpi_good if acpi is None else acpi,
                           topology_lines=topo_good if topo is None else topo,
+                          smp=smp_good if smp is None else smp,
                           judged=dict(verdict="passed", stages_passed=[]),
                           argv=argv if qemu is None else qemu, console=console)
             return x86.case_divergence(result, "x86_64", "one", "pass", (), inventory, disk)
@@ -606,6 +621,10 @@ class Lab06UnitTests(unittest.TestCase):
             self.assertNotEqual(facts[0][0][1], facts[1][0][1])
             self.assertNotEqual(facts[0][1][2], facts[1][1][2])
             data = disks[0].read_bytes()
+            self.assertEqual(len(data), 10240 * 512)
+            self.assertEqual(data[34 * 512 : 2048 * 512], bytes((2048 - 34) * 512))
+            self.assertEqual(data[8192 * 512 : 9216 * 512], bytes(1024 * 512))
+            self.assertEqual(data[-512:-504], b"EFI PART")
             self.assertEqual(data[440:444], (1).to_bytes(4, "little"))
             self.assertEqual((data[446 + 4], struct.unpack_from("<I", data, 446 + 8)[0]), (0xEE, 1))
             self.assertEqual(facts[0][1][2], x86.fnv1a64(data[2048 * 512 : 2049 * 512]))
@@ -725,7 +744,17 @@ class Lab06UnitTests(unittest.TestCase):
         numa_acpi = [acpi_good[0].replace(x86.Q35_ACPI[0][1], x86.NUMA_MADT), *acpi_good[1:]]
         numa_topo = [f"FOS_TOPO:{name} arch=x86_64 attempt=one {facts}" for name, facts in x86.NUMA_TOPOLOGY]
         self.assertNotEqual(numa_acpi, acpi_good)
-        self.assertIsNone(judge(good, qemu=numa_argv, acpi=numa_acpi, topo=numa_topo))
+        for report in ([], smp_good * 2, smp_numa, [("FOS_BOOT:ready", one_cpu)],
+                       [("FOS_BOOT:timer", one_cpu.replace("one ", "old "))]):
+            self.assertIsNotNone(judge(good, smp=report))
+        self.assertIsNone(judge(good, qemu=numa_argv, acpi=numa_acpi, topo=numa_topo, smp=smp_numa))
+        for bad in (one_cpu, twelve_cpus.replace("listed=12", "listed=11"),
+                    twelve_cpus.replace("started=11", "started=10"),
+                    twelve_cpus.replace("online=12", "online=11"),
+                    twelve_cpus.replace("ok", "missing=1 first_missing=3 fail"),
+                    twelve_cpus.replace("ok", "mismatched=1 first_mismatched=5 fail")):
+            self.assertEqual(judge(good, qemu=numa_argv, acpi=numa_acpi, topo=numa_topo,
+                                   smp=[("FOS_BOOT:timer", bad)]), "SMP start differs from numa")
         self.assertEqual(judge(good, qemu=numa_argv, topo=numa_topo), "ACPI madt differs from numa")
         self.assertEqual(judge(good, qemu=numa_argv, acpi=numa_acpi), "topology cpus differs from numa")
         self.assertEqual(judge(good, qemu=numa_argv, acpi=numa_acpi, topo=[numa_topo[0], topo_good[1]]),
@@ -820,6 +849,15 @@ class Lab06UnitTests(unittest.TestCase):
                                    console=None))
         with tempfile.TemporaryDirectory() as scratch:
             image = Path(scratch) / "case.img"
+            code = image.parent / "OVMF_CODE.fd"
+            (image.parent / "OVMF_VARS.fd").write_bytes(b"fresh")
+            x86.firmware_vars("x86_64", str(code), image)
+            variables = image.with_suffix(".vars")
+            self.assertEqual(variables.read_bytes(), b"fresh")
+            (image.parent / "OVMF_VARS.fd").write_bytes(b"different")
+            with self.assertRaises(FileExistsError):
+                x86.firmware_vars("x86_64", str(code), image)
+            self.assertEqual(variables.read_bytes(), b"fresh")
             self.assertEqual(x86.console_args(image),
                              ["-device", "virtio-serial-pci,id=vs0", "-chardev",
                               f"file,id=vcon0,path={image}.console", "-device", "virtconsole,bus=vs0.0,chardev=vcon0"])
@@ -1051,6 +1089,9 @@ class Lab06UnitTests(unittest.TestCase):
         nic_in_place = arm_good[-10].replace("@0x7fc0004000", "@0x8000004000")
         con_in_place = arm_good[-8].replace("@0x7fc0008000", "@0x8000008000")
         arm_routed = irq_line("00:01.0").replace("arch=x86_64", "arch=aarch64")
+        # FRM.07: virt's one processor, reported just after the timer stage.
+        arm_one = "FOS_SMP:start arch=aarch64 attempt=one listed=1 started=0 online=1 ok"
+        arm_smp = [("FOS_BOOT:timer", arm_one)]
         for lines, inventory, arch, verdict in (
             (arm_good, arm.VIRT_INVENTORY, "aarch64", True),
             ([*arm_good[:-12], low_remap, *arm_good[-11:]], arm.VIRT_INVENTORY, "aarch64", False),
@@ -1084,7 +1125,7 @@ class Lab06UnitTests(unittest.TestCase):
             (arm_good[:-1], arm.VIRT_INVENTORY, "aarch64", False),
         ):
             result = dict(timed_out=False, returncode=0, marker_lines=[], pci_lines=lines,
-                          judged=dict(verdict="passed", stages_passed=[]), argv=argv,
+                          judged=dict(verdict="passed", stages_passed=[]), argv=argv, smp=arm_smp,
                           console=b"BdsDxe: starting Boot0001\r\n" + x86.console_line(arch, "one"))
             self.assertEqual(arm.case_divergence(result, arch, "one", "pass", (), inventory, (sector, volume, part))
                              is None, verdict)
@@ -1099,6 +1140,35 @@ class Lab06UnitTests(unittest.TestCase):
         stray = dict(stray, acpi_lines=[], topology_lines=["FOS_TOPO:numa arch=aarch64 attempt=one nodes=1 ok"])
         self.assertEqual(arm.case_divergence(stray, "aarch64", "one", "pass", (), arm.VIRT_INVENTORY,
                                              (sector, volume, part)), "topology line on aarch64")
+        # FRM.07 on virt: one start of every processor the case configured, just after the timer
+        # stage, under aarch64's own name.
+        stray = dict(stray, topology_lines=[], smp=arm_smp)
+        self.assertIsNone(arm.case_divergence(stray, "aarch64", "one", "pass", (), arm.VIRT_INVENTORY,
+                                              (sector, volume, part)))
+        four = arm_one.replace("listed=1 started=0 online=1", "listed=4 started=3 online=4")
+        smp_argv = [*argv, *x86.VIRT_SMP_ARGS]
+        self.assertIsNone(arm.case_divergence(dict(stray, argv=smp_argv, smp=[("FOS_BOOT:timer", four)]),
+                                              "aarch64", "one", "pass", (), arm.VIRT_INVENTORY,
+                                              (sector, volume, part)))
+        for qemu, report, problem in (
+            (argv, smp_good, "SMP start differs from virt/1"),
+            (argv, [], "SMP start differs from virt/1"),
+            (argv, arm_smp * 2, "SMP start differs from virt/1"),
+            (argv, [("FOS_BOOT:ready", arm_one)], "SMP start differs from virt/1"),
+            (argv, [("FOS_BOOT:timer", four)], "SMP start differs from virt/1"),
+            (smp_argv, arm_smp, "SMP start differs from virt/4"),
+            (smp_argv, [("FOS_BOOT:timer", four.replace("ok", "missing=1 first_missing=3 fail"))],
+             "SMP start differs from virt/4"),
+            (smp_argv, [("FOS_BOOT:timer", four.replace("started=3 online=4", "started=2 online=3"))],
+             "SMP start differs from virt/4"),
+            (smp_argv, [("FOS_BOOT:timer", four.replace("one ", "old "))], "SMP start differs from virt/4"),
+            ([*argv, "-smp", "2"], arm_smp, "invalid expectation"),
+            ([*smp_argv, *x86.VIRT_SMP_ARGS], [("FOS_BOOT:timer", four)], "invalid expectation"),
+            ([*x86.VIRT_SMP_ARGS, *argv], arm_smp, "invalid expectation"),
+            ([*smp_argv, "-numa", "node"], [("FOS_BOOT:timer", four)], "invalid expectation"),
+        ):
+            self.assertEqual(arm.case_divergence(dict(stray, argv=qemu, smp=report), "aarch64", "one", "pass",
+                                                 (), arm.VIRT_INVENTORY, (sector, volume, part)), problem)
 
     def test_fixed_stage_grammar_and_first_failure_on_both_targets(self) -> None:
         for arch in ("x86_64", "aarch64"):
@@ -1321,6 +1391,31 @@ class Lab06UnitTests(unittest.TestCase):
                     self.assertEqual(judge(stream.replace(" " + field, ""))["error_code"], "FrameObservationMismatch")
                 self.assertEqual(judge(stream.replace("pf_err=0", "pf_err=01"))["error_code"],
                                  "FrameObservationMismatch")
+
+    def test_frame_timer_observations_must_match_both_reference_cases(self) -> None:
+        from test_frm06_e2e import parse_timer_observations, run_simulated_reference_controls
+
+        calibration = "FRM06 calibration 99999860 2 400000 4000005 4000089 23 3999949 12699"
+        wake = "FRM06 wake 0 0 1 1 2000000 6000000"
+
+        def verdicts(*lines: str) -> list[str]:
+            actual, error = parse_timer_observations(list(lines))
+            rows, _ = run_simulated_reference_controls(actual, error, "test", "fixture", 1, "")
+            return [row["status"] for row in rows[:2]]
+
+        self.assertEqual(verdicts(wake, calibration), ["passed", "passed"])
+        for lines in ([wake], [calibration], [wake, calibration, wake], [wake, calibration + " 1"],
+                      [calibration, wake.replace("6000000", "unknown")]):
+            self.assertEqual(verdicts(*lines), ["failed", "failed"])
+        for case, line in enumerate((calibration, wake)):
+            for field in range(2, len(line.split())):
+                values = line.split()
+                values[field] = str(int(values[field]) + 1)
+                changed = [calibration, wake]
+                changed[case] = " ".join(values)
+                expected = ["passed", "passed"]
+                expected[case] = "failed"
+                self.assertEqual(verdicts(*changed), expected, (case, field))
 
     def test_fos_2ir_replay_capsule_interior_gap_refuses_complete(self) -> None:
         cap = lab06.build_synthetic_replay_capsule("aarch64", "att-3")

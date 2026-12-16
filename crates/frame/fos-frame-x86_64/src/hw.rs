@@ -6,7 +6,7 @@
 use core::arch::asm;
 use core::cell::UnsafeCell;
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering, compiler_fence};
+use core::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering, compiler_fence};
 
 use crate::HandoffConfig;
 use crate::cpuid::{RawCpuid, X86Features};
@@ -14,6 +14,7 @@ use crate::entropy::condition_boot_entropy;
 use crate::idt::{Idt, VECTOR_BP, VECTOR_MSIX, VECTOR_PF, VECTOR_SPURIOUS, VECTOR_TIMER};
 use crate::markers::{MarkerBuf, format_marker};
 use crate::paging::{ADDR_MASK_4K, EarlyPageTables};
+use crate::smp;
 use crate::user::{self, Tss, UserImage, UserStep, UserTrap};
 use fos_frame_api::time::{IrqController, IrqCx, IrqLine};
 use fos_frame_api::trap::{UserReturnPlan, UserStop};
@@ -618,8 +619,123 @@ mod user_stubs {
     );
 }
 
+// FRM.07 secondary startup (`docs/spec/smp.md`). The 16-bit stub is copied to
+// the reserved startup page and runs there in real mode, never in place. It
+// masks interrupts, loads an empty IDT and the page's GDT, turns protected
+// mode on and jumps through the page's far pointer to the 32-bit entry. That
+// entry, in `.text`, sets CR4, the root, EFER and CR0 and jumps on to the
+// 64-bit entry, still in `.text`. There the processor finds its x2APIC ID in
+// the page's list, takes the matching stack, calls the Rust entry with its
+// slot and the page's generation, and parks. An unlisted processor parks at
+// once without touching memory.
+#[allow(unsafe_code)]
+mod ap_start {
+    use crate::smp::{STACK_SHIFT, layout};
+    use core::arch::global_asm;
+
+    /// PAE, OSFXSR, OSXMMEXCPT, SMEP and SMAP.
+    const CR4: u32 = (1 << 5) | (1 << 9) | (1 << 10) | (1 << 20) | (1 << 21);
+    /// LME and NXE: the tables' entries carry no-execute bits.
+    const EFER: u32 = (1 << 8) | (1 << 11);
+    /// PE, MP, ET, NE, WP and PG; caching back on (CD and NW clear).
+    const CR0: u32 = 1 | (1 << 1) | (1 << 4) | (1 << 5) | (1 << 16) | (1 << 31);
+
+    global_asm!(
+        ".text",
+        ".code16",
+        ".global fos_x86_ap_stub_start",
+        "fos_x86_ap_stub_start:",
+        "cli",
+        "cld",
+        "movw %cs, %ax",
+        "movw %ax, %ds",
+        "movzwl %ax, %ebx",
+        "shll $4, %ebx",
+        "lidtl {idtr}",
+        "lgdtl {gdtr}",
+        "movl %cr0, %eax",
+        "orl $1, %eax",
+        "movl %eax, %cr0",
+        "ljmpl *{far32}",
+        ".global fos_x86_ap_stub_end",
+        "fos_x86_ap_stub_end:",
+        ".code32",
+        ".global fos_x86_ap_entry32",
+        "fos_x86_ap_entry32:",
+        "movw ${data32}, %ax",
+        "movw %ax, %ds",
+        "movw %ax, %es",
+        "movw %ax, %ss",
+        "movl ${cr4}, %eax",
+        "movl %eax, %cr4",
+        "movl {cr3}(%ebx), %eax",
+        "movl %eax, %cr3",
+        "movl $0xC0000080, %ecx",
+        "rdmsr",
+        "orl ${efer}, %eax",
+        "wrmsr",
+        "movl ${cr0}, %eax",
+        "movl %eax, %cr0",
+        "ljmpl *{far64}(%ebx)",
+        ".code64",
+        ".global fos_x86_ap_entry64",
+        "fos_x86_ap_entry64:",
+        "movl %ebx, %esi",
+        "xorl %eax, %eax",
+        "movw %ax, %ds",
+        "movw %ax, %es",
+        "movw %ax, %ss",
+        "movl $0x0B, %eax",
+        "xorl %ecx, %ecx",
+        "cpuid",
+        "movl {count}(%rsi), %ecx",
+        "xorl %eax, %eax",
+        "2:",
+        "cmpl %ecx, %eax",
+        "jae 4f",
+        "cmpl %edx, {ids}(%rsi,%rax,4)",
+        "je 3f",
+        "incl %eax",
+        "jmp 2b",
+        "3:",
+        "movq {stacks}(%rsi), %rsp",
+        "leaq 1(%rax), %rcx",
+        "shlq ${shift}, %rcx",
+        "addq %rcx, %rsp",
+        "movl %eax, %edi",
+        "xorl %ebp, %ebp",
+        "movq {entry}(%rsi), %rax",
+        "movzwl {generation}(%rsi), %esi",
+        "callq *%rax",
+        "4:",
+        "cli",
+        "hlt",
+        "jmp 4b",
+        idtr = const layout::IDTR,
+        gdtr = const layout::GDTR,
+        far32 = const layout::FAR32,
+        data32 = const layout::DATA32,
+        cr4 = const CR4,
+        cr3 = const layout::CR3,
+        efer = const EFER,
+        cr0 = const CR0,
+        far64 = const layout::FAR64,
+        count = const layout::COUNT,
+        ids = const layout::IDS,
+        stacks = const layout::STACKS,
+        shift = const STACK_SHIFT,
+        entry = const layout::ENTRY,
+        generation = const layout::GENERATION,
+        options(att_syntax),
+    );
+}
+
 #[allow(unsafe_code)]
 unsafe extern "C" {
+    static fos_x86_ap_stub_start: u8;
+    static fos_x86_ap_stub_end: u8;
+    fn fos_x86_ap_entry32();
+    fn fos_x86_ap_entry64();
     fn fos_x86_user_enter();
     fn fos_x86_syscall_entry();
     fn fos_x86_user_resume();
@@ -659,6 +775,18 @@ fn inb(port: u16) -> u8 {
     // SAFETY: Privileged ring-0 early serial LSR status poll.
     unsafe {
         asm!("in al, dx", in("dx") port, out("al") val, options(nomem, nostack, preserves_flags));
+    }
+    val
+}
+
+#[allow(unsafe_code)]
+#[inline(always)]
+fn inl(port: u16) -> u32 {
+    let val: u32;
+    // SAFETY: Privileged ring-0 read of the ACPI PM timer count port the FADT
+    // names. Reading the count changes nothing.
+    unsafe {
+        asm!("in eax, dx", in("dx") port, out("eax") val, options(nomem, nostack, preserves_flags));
     }
     val
 }
@@ -1023,6 +1151,10 @@ fn install_checked_cr3(cfg: &HandoffConfig<'_>, heap: (u64, u64)) -> Result<u64,
             || !mapped(cfg_addr, core::mem::size_of_val(cfg) as u64)
             || !mapped(cfg.attempt.as_ptr() as u64, cfg.attempt.len() as u64)
             || cfg.boot.is_some_and(|input| !input.mapped(mapped))
+            || cfg
+                .smp
+                .as_ref()
+                .is_ok_and(|plan| !plan.memory_mapped(mapped))
             || !tables.maps_boot_info(pml4_phys, info_addr)
         {
             return Err("handoff_mapping_invalid");
@@ -1377,6 +1509,12 @@ pub fn early_bringup(cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEntry<'
     );
     emit_marker("timer", cfg.attempt, timer_details.as_str(), true);
 
+    // FRM.07: start the other processors the MADT lists (`docs/spec/smp.md`).
+    let started = start_secondaries(&cfg);
+    if let Ok(line) = smp::smp_line(cfg.attempt, &started) {
+        com1_write_str(line.as_str());
+    }
+
     // FRM.10: list the PCI functions on `FOS_PCI:` lines, stop their DMA and
     // claim the virtio-blk disk, the virtio-net function and the
     // virtio-console before Nucleus runs.
@@ -1393,6 +1531,127 @@ pub fn early_bringup(cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEntry<'
         Err(reason) => emit_marker("ready", cfg.attempt, reason, false),
     }
     poweroff_qemu();
+}
+
+/// Each secondary's report word (`smp::slot`).
+static AP_REPORTS: [AtomicU64; smp::MAX_APS] = [const { AtomicU64::new(0) }; smp::MAX_APS];
+/// The last start's generation.
+static AP_GENERATION: AtomicU16 = AtomicU16::new(0);
+const MSR_X2APIC_ICR: u32 = 0x830;
+/// INIT, then startup with the vector in bits 7:0; both asserted, physical.
+const ICR_INIT: u64 = 0x4500;
+const ICR_STARTUP: u64 = 0x4600;
+
+/// A secondary's first Rust, on its own stack, called by the 64-bit entry
+/// with its slot and the page's generation: if its window is open, x2APIC
+/// mode on, then its ID register swapped into the report word. It returns to
+/// the stub, which parks the processor, joined or not.
+extern "sysv64" fn fos_x86_ap_main(slot: u32, generation: u32) {
+    let Some(word) = AP_REPORTS.get(slot as usize) else {
+        return;
+    };
+    let generation = generation as u16;
+    let open = smp::slot::open(generation);
+    if word.load(Ordering::Acquire) != open {
+        return;
+    }
+    let base = rdmsr(MSR_IA32_APIC_BASE);
+    // Disabled, then xAPIC, then x2APIC: the direct step faults.
+    wrmsr(MSR_IA32_APIC_BASE, base | (1 << 11));
+    wrmsr(MSR_IA32_APIC_BASE, base | (1 << 11) | (1 << 10));
+    let id = rdmsr(MSR_X2APIC_ID) as u32;
+    // Fails if the window closed meanwhile: then the processor stays out.
+    let _ = word.compare_exchange(
+        open,
+        smp::slot::reported(generation, id),
+        Ordering::AcqRel,
+        Ordering::Relaxed,
+    );
+}
+
+/// What the start sequence drives here: this processor's interrupt command
+/// register, the PM timer and the report slots.
+struct Secondaries {
+    port: u16,
+}
+
+impl smp::Machine for Secondaries {
+    fn init(&mut self, apic: u32) {
+        // The page and the open word must be visible before the processor
+        // runs, and x2APIC register writes do not order stores.
+        core::sync::atomic::fence(Ordering::SeqCst);
+        wrmsr(MSR_X2APIC_ICR, (u64::from(apic) << 32) | ICR_INIT);
+    }
+
+    fn startup(&mut self, apic: u32, vector: u8) {
+        let command = (u64::from(apic) << 32) | ICR_STARTUP | u64::from(vector);
+        wrmsr(MSR_X2APIC_ICR, command);
+    }
+
+    fn count(&mut self) -> u32 {
+        inl(self.port)
+    }
+
+    fn open(&mut self, slot: usize, word: u64) {
+        if let Some(report) = AP_REPORTS.get(slot) {
+            report.store(word, Ordering::Release);
+        }
+    }
+
+    fn read(&mut self, slot: usize) -> u64 {
+        AP_REPORTS
+            .get(slot)
+            .map_or(0, |report| report.load(Ordering::Acquire))
+    }
+
+    fn close(&mut self, slot: usize, from: u64, to: u64) -> Result<u64, u64> {
+        AP_REPORTS.get(slot).map_or(Err(0), |report| {
+            report.compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire)
+        })
+    }
+}
+
+/// `FRM.07`: start the processors the loader planned for. Their page and
+/// stacks were checked mapped before the root switch.
+#[allow(unsafe_code)]
+fn start_secondaries(cfg: &HandoffConfig<'_>) -> Result<smp::SmpReport, smp::SmpRefusal> {
+    let plan = cfg.smp?;
+    let port = plan.clock().map_or(0, |(port, _)| port);
+    let mut machine = Secondaries { port };
+    if plan.ids().is_empty() {
+        return Ok(smp::start(&plan, 0, 0, &mut machine));
+    }
+    let generation = AP_GENERATION
+        .fetch_add(1, Ordering::Relaxed)
+        .wrapping_add(1);
+    let to = smp::Entries {
+        entry32: fos_x86_ap_entry32 as *const () as u64,
+        entry64: fos_x86_ap_entry64 as *const () as u64,
+        root: EARLY_TABLES.get() as u64,
+        rust: fos_x86_ap_main as *const () as u64,
+    };
+    for report in &AP_REPORTS {
+        report.store(0, Ordering::Relaxed);
+    }
+    // SAFETY: The stub is the bytes between two labels of one `global_asm`
+    // block in `.text`, which stays mapped and readable. The startup page is
+    // the one the loader reserved below 640 KiB as loader data, never in the
+    // frame pool, and `install_checked_cr3` checked it mapped writable before
+    // the switch. No secondary runs until the INIT below, so the BSP owns it.
+    let vector = unsafe {
+        let start = &raw const fos_x86_ap_stub_start;
+        let end = &raw const fos_x86_ap_stub_end;
+        let stub =
+            core::slice::from_raw_parts(start, (end as usize).saturating_sub(start as usize));
+        smp::fill_page(
+            &mut *(plan.page() as *mut [u8; 4096]),
+            &plan,
+            stub,
+            to,
+            generation,
+        )?
+    };
+    Ok(smp::start(&plan, vector, generation, &mut machine))
 }
 
 pub type BspEntry<'a> = &'a mut dyn FnMut(
