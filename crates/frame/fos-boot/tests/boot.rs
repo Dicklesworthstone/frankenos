@@ -146,7 +146,9 @@ type VolumeRead = Result<(u64, u64, [u8; 512], Option<u64>), &'static str>;
 /// status register and zero elsewhere; one may be refused. Lent as a
 /// network function ([`FakeDisk::nic`]) it offers features, and its common
 /// configuration reads back what was written: the device status, feature
-/// words and each queue's registers. Its rings never complete anything.
+/// words and each queue's registers. Its rings never complete anything,
+/// unless lent as a console that completes ([`FakeDisk::console`]): then
+/// every notification completes the first descriptor with nothing written.
 struct FakeDisk {
     claim: fos_frame_pci::Claim,
     status: u32,
@@ -172,6 +174,19 @@ struct FakeDisk {
     arp: Option<Result<fos_frame_pci::Arp, &'static str>>,
     /// Page accesses seen at each bus-mastering change.
     pages_at_master: Vec<usize>,
+    /// What a console loan recorded.
+    printed: Option<Result<Vec<u8>, &'static str>>,
+    /// Whether a notification completes the request.
+    completes: bool,
+    notified: bool,
+    /// The last bytes written at the start of the buffer page.
+    buffer: Vec<u8>,
+    /// The MSI-X entry Frame routed, what each wait for it returns, how
+    /// often the driver waited and every queue vector it wrote.
+    msix_entry: Option<u16>,
+    irqs: Vec<Option<u64>>,
+    waits: usize,
+    vectors: Vec<u32>,
 }
 
 const NIC_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0xAA, 0xBB, 0xCC];
@@ -232,6 +247,17 @@ impl FakeDisk {
                 prefetchable: false,
             })
         };
+        let bars = [
+            None,
+            bar(0x1000_0000, 0x1000),
+            None,
+            None,
+            bar(BAR4, 0x4000),
+            None,
+        ];
+        let config = virtio_blk_config();
+        let capabilities = fos_frame_pci::capabilities(&config).unwrap();
+        let msix = fos_frame_pci::msix_placement(&config, &capabilities, &bars).unwrap();
         Self {
             claim: fos_frame_pci::Claim {
                 ecam: fos_frame_pci::Ecam {
@@ -251,17 +277,12 @@ impl FakeDisk {
                     class: 0x01_00_00,
                     header: 0,
                 },
-                bars: [
-                    None,
-                    bar(0x1000_0000, 0x1000),
-                    None,
-                    None,
-                    bar(BAR4, 0x4000),
-                    None,
-                ],
+                bars,
                 mapped: [None, None, None, None, Some(0x7F_C000_0000), None],
                 command: 0x0003,
-                config: virtio_blk_config(),
+                config,
+                capabilities,
+                msix,
             },
             status: 0,
             refuse: None,
@@ -279,7 +300,27 @@ impl FakeDisk {
             file: std::collections::BTreeMap::new(),
             arp: None,
             pages_at_master: Vec::new(),
+            printed: None,
+            completes: false,
+            notified: false,
+            buffer: Vec::new(),
+            msix_entry: None,
+            irqs: Vec::new(),
+            waits: 0,
+            vectors: Vec::new(),
         }
+    }
+
+    /// A transitional virtio console offering version 1, completing every
+    /// request when `completes`.
+    fn console(completes: bool) -> Self {
+        let mut console = Self::new();
+        console.claim.function.device = 0x1003;
+        console.claim.function.class = 0x07_80_00;
+        console.claim.config[2..4].copy_from_slice(&0x1003u16.to_le_bytes());
+        console.offered = VERSION_1;
+        console.completes = completes;
+        console
     }
 
     /// A virtio-net function offering version 1 and a MAC address.
@@ -361,11 +402,17 @@ impl fos_frame_pci::Device for FakeDisk {
         if pa == BAR4 + 0x14 {
             self.status_writes.push(value);
         }
+        if pa == BAR4 + 0x1A {
+            self.vectors.push(value);
+        }
         if self.refuse == Some(pa) {
             return None;
         }
         if self.offered != 0 {
             self.file_write(pa, value);
+        }
+        if (BAR4 + 0x3000..BAR4 + 0x4000).contains(&pa) {
+            self.notified = true;
         }
         Some(())
     }
@@ -376,8 +423,11 @@ impl fos_frame_pci::Device for FakeDisk {
         Some(())
     }
 
-    fn page_write(&mut self, _pa: u64, _bytes: &[u8]) -> Option<()> {
+    fn page_write(&mut self, pa: u64, bytes: &[u8]) -> Option<()> {
         self.pages += 1;
+        if pa == 0x4000_3000 {
+            self.buffer = bytes.to_vec();
+        }
         Some(())
     }
 
@@ -388,7 +438,7 @@ impl fos_frame_pci::Device for FakeDisk {
 
     fn load_u16_acquire(&mut self, _pa: u64) -> Option<u16> {
         self.pages += 1;
-        Some(0)
+        Some(u16::from(self.completes && self.notified))
     }
 
     fn bus_master(&mut self, on: bool) -> Result<(), fos_frame_pci::PciError> {
@@ -402,6 +452,15 @@ impl fos_frame_pci::Device for FakeDisk {
 
     fn poison(&mut self) {
         self.poisoned = true;
+    }
+
+    fn msix_entry(&self) -> Option<u16> {
+        self.msix_entry
+    }
+
+    fn wait_interrupt(&mut self) -> Option<u64> {
+        self.waits += 1;
+        self.irqs.get(self.waits - 1).copied().flatten()
     }
 }
 
@@ -432,6 +491,149 @@ impl fos_frame_pci::Nic for FakeDisk {
     fn record_arp(&mut self, arp: Result<fos_frame_pci::Arp, &'static str>) {
         self.arp = Some(arp);
     }
+}
+
+impl fos_frame_pci::Console for FakeDisk {
+    fn pages(&self) -> [u64; 4] {
+        [0x4000_0000, 0x4000_1000, 0x4000_2000, 0x4000_3000]
+    }
+
+    fn record_printed(&mut self, printed: Result<&[u8], &'static str>) {
+        self.printed = Some(printed.map(<[u8]>::to_vec));
+    }
+}
+
+#[test]
+fn boot_console_line_names_the_arch_and_attempt() {
+    use fos_boot::nucleus::{CONSOLE_LINE, console_line};
+
+    let line =
+        |arch, attempt| console_line(arch, attempt).map(|(bytes, len)| bytes[..len].to_vec());
+    assert_eq!(
+        line("x86_64", "c-1._:/").unwrap(),
+        b"FOS_CONSOLE:line arch=x86_64 attempt=c-1._:/ ok\n"
+    );
+    assert_eq!(
+        line("aarch64", "Z9").unwrap(),
+        b"FOS_CONSOLE:line arch=aarch64 attempt=Z9 ok\n"
+    );
+    let widest = "y".repeat(64);
+    assert_eq!(line("aarch64", &widest).unwrap().len(), 106);
+    assert_eq!(CONSOLE_LINE, 128);
+    // Only an attempt Frame would print: 1 to 64 bytes of letters, digits
+    // and `._:/-`.
+    let long = "y".repeat(65);
+    for bad in ["", "a b", "a\n", "a=b", "\u{e9}", long.as_str()] {
+        assert_eq!(line("x86_64", bad), None, "{bad:?}");
+    }
+    // A line that would not fit is refused, not cut.
+    assert_eq!(line(&"x".repeat(60), &widest), None);
+}
+
+#[test]
+fn boot_console_prints_one_line_with_bus_mastering_on_only_for_it() {
+    use fos_boot::nucleus::write_boot_console;
+
+    let want = b"FOS_CONSOLE:line arch=x86_64 attempt=k-1 ok\n".to_vec();
+    // The device took the line: the bytes in the buffer page are the line,
+    // bus mastering was on only around the write, and the loan records them.
+    let mut done = FakeDisk::console(true);
+    assert_eq!(write_boot_console(&mut done, "x86_64", "k-1", 8), Ok(()));
+    assert_eq!(done.buffer, want);
+    assert_eq!(done.printed, Some(Ok(want.clone())));
+    assert_eq!(done.master, [true, false]);
+    assert_eq!(done.pages_at_master[0], 0);
+    assert!(done.notified);
+    assert!(!done.poisoned);
+
+    // Refused before any register, page or bus-mastering change: an attempt
+    // Frame would not print, a function that is not virtio, a window the
+    // claim did not map.
+    let mut not_virtio = FakeDisk::console(true);
+    not_virtio.claim.config[0] = 0;
+    let mut unmapped = FakeDisk::console(true);
+    unmapped.claim.mapped[4] = None;
+    for (mut console, attempt, reason) in [
+        (FakeDisk::console(true), "a b", "console_line"),
+        (not_virtio, "k-2", "console_layout"),
+        (unmapped, "k-3", "console_unmapped"),
+    ] {
+        assert_eq!(
+            write_boot_console(&mut console, "x86_64", attempt, 8),
+            Err(reason)
+        );
+        assert_eq!((console.registers, console.pages), (0, 0), "{reason}");
+        assert!(console.master.is_empty(), "{reason}");
+        assert_eq!(console.printed, Some(Err(reason)));
+        assert!(!console.poisoned);
+    }
+    // Another device's claim is not a console.
+    let mut nic = FakeDisk::nic();
+    assert_eq!(
+        write_boot_console(&mut nic, "x86_64", "k-4", 8),
+        Err("probe_refused")
+    );
+    assert_eq!(nic.printed, Some(Err("probe_refused")));
+
+    // A device that never completes times out, the reset is confirmed and
+    // bus mastering is off again.
+    let mut quiet = FakeDisk::console(false);
+    assert_eq!(
+        write_boot_console(&mut quiet, "x86_64", "k-5", 8),
+        Err("probe_timeout")
+    );
+    assert_eq!(quiet.master, [true, false]);
+    assert_eq!(quiet.pages_at_master[0], 0);
+    assert!(quiet.pages_at_master[1] > 0);
+    assert_eq!(quiet.printed, Some(Err("probe_timeout")));
+    assert!(!quiet.poisoned);
+
+    // Bus mastering that will not switch on: nothing is touched.
+    let mut no_master = FakeDisk::console(true);
+    no_master.master_refused[1] = true;
+    assert_eq!(
+        write_boot_console(&mut no_master, "x86_64", "k-6", 8),
+        Err("console_bus_master")
+    );
+    assert_eq!(
+        (no_master.master.as_slice(), no_master.pages),
+        (&[true][..], 0)
+    );
+    assert!(!no_master.poisoned);
+
+    // A reset that never completes once the device may reach the pages
+    // poisons the loan.
+    let mut stuck = FakeDisk::console(false);
+    stuck.stuck_after = Some(quiet.status_writes.len() - 1);
+    assert_eq!(
+        write_boot_console(&mut stuck, "x86_64", "k-7", 8),
+        Err("probe_poisoned")
+    );
+    assert_eq!(stuck.master, [true, false]);
+    assert!(stuck.poisoned);
+    assert_eq!(stuck.printed, Some(Err("probe_poisoned")));
+
+    // A register Frame refuses fails the write.
+    let mut refused = FakeDisk::console(true);
+    refused.refuse = Some(BAR4 + 0x3000);
+    assert_eq!(
+        write_boot_console(&mut refused, "x86_64", "k-8", 8),
+        Err("console_refused")
+    );
+    assert_eq!(refused.master, [true, false]);
+    assert_eq!(refused.printed, Some(Err("console_refused")));
+
+    // Bus mastering that will not switch off poisons the loan, even after
+    // the device took the line.
+    let mut on = FakeDisk::console(true);
+    on.master_refused[0] = true;
+    assert_eq!(
+        write_boot_console(&mut on, "x86_64", "k-9", 8),
+        Err("console_bus_master")
+    );
+    assert_eq!(on.master, [true, false]);
+    assert!(on.poisoned);
+    assert_eq!(on.printed, Some(Err("console_bus_master")));
 }
 
 #[test]
@@ -599,6 +801,45 @@ fn boot_gateway_request_and_reply_are_net01_arp() {
     }
     assert_eq!(gateway_reply(NIC_MAC, &good[..41]), Err("net_reply"));
     assert_eq!(gateway_reply(NIC_MAC, &good[..13]), Err("net_reply"));
+}
+
+#[test]
+fn boot_disk_first_read_completes_by_the_routed_interrupt() {
+    use fos_boot::nucleus::read_boot_disk;
+
+    // Frame routed entry 3: the first read names it as the queue's vector,
+    // read back, and is reaped only after one more delivery. Every later
+    // read polls.
+    let mut disk = FakeDisk::new();
+    disk.offered = VERSION_1;
+    disk.completes = true;
+    disk.msix_entry = Some(3);
+    disk.irqs = vec![Some(1)];
+    let (capacity, _) = read_boot_disk(&mut disk, 4, None).unwrap();
+    assert!(matches!(disk.recorded, Some(Ok((n, _))) if n == capacity));
+    assert_eq!((disk.vectors.clone(), disk.waits), (vec![3], 1));
+    assert_eq!(disk.master, [true, false]);
+    // Polling names no vector and never waits.
+    let mut polled = FakeDisk::new();
+    polled.offered = VERSION_1;
+    polled.completes = true;
+    read_boot_disk(&mut polled, 4, None).unwrap();
+    assert_eq!((polled.vectors.len(), polled.waits), (0, 0));
+    // No interrupt, or no new one, refuses the read; bus mastering ends off.
+    for irqs in [vec![None], vec![Some(0)]] {
+        let mut quiet = FakeDisk::new();
+        quiet.offered = VERSION_1;
+        quiet.completes = true;
+        quiet.msix_entry = Some(0);
+        quiet.irqs = irqs;
+        assert_eq!(
+            read_boot_disk(&mut quiet, 4, None).err(),
+            Some("probe_no_interrupt")
+        );
+        assert_eq!((quiet.vectors.clone(), quiet.waits), (vec![0], 1));
+        assert!(matches!(quiet.recorded, Some(Err("probe_no_interrupt"))));
+        assert_eq!(quiet.master, [true, false]);
+    }
 }
 
 #[test]

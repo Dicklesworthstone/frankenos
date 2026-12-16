@@ -588,22 +588,89 @@ mod uefi_entry {
     // FRM.10 on x86_64: ACPI is the only platform description, and its one
     // MCFG names the ECAM windows. No RSDP or no MCFG gives no windows. A
     // malformed or ambiguous table refuses the boot, as Arm's discovery does.
+    // The MADT, FADT and HPET are read through the same checked ranges. Each
+    // is reported on its own `FOS_ACPI:` line, and none refuses the boot:
+    // nothing depends on them yet (§6.14).
+    #[cfg(target_arch = "x86_64")]
+    type X86Tables = (
+        [Option<fos_frame_pci::Ecam>; fos_frame_pci::MAX_ECAM],
+        usize,
+        Option<[fos_frame_x86_64::markers::MarkerBuf; 3]>,
+        bool,
+        Option<[fos_frame_x86_64::markers::MarkerBuf; 2]>,
+    );
+
     #[cfg(target_arch = "x86_64")]
     #[inline(never)]
-    fn x86_ecam(
-        bs: &EfiBootServices,
-        rsdp: u64,
-    ) -> Option<([Option<fos_frame_pci::Ecam>; fos_frame_pci::MAX_ECAM], usize)> {
+    fn x86_ecam(bs: &EfiBootServices, rsdp: u64, attempt: &str) -> Option<X86Tables> {
         use fos_frame_aarch64::discovery::DiscoverySource;
+        use fos_frame_x86_64::acpi;
         if rsdp == 0 {
-            return Some(([None; fos_frame_pci::MAX_ECAM], 0));
+            use fos_frame_x86_64::topology::{TopologyError, topology_lines};
+            let lines = acpi::platform_lines(attempt, None).ok();
+            let topology = topology_lines(attempt, &Err(TopologyError::NoMadt), &Ok(None)).ok();
+            return Some(([None; fos_frame_pci::MAX_ECAM], 0, lines, false, topology));
         }
         let mut buf = MapBuffer([0; 32 * 1024]);
         let (map, stride, _) = memory_map(bs, &mut buf.0)?;
-        fos_frame_pci::discover_mcfg(rsdp, |addr, len| {
-            firmware_table(map, stride, addr, len, DiscoverySource::Acpi)
-        })
-        .ok()
+        let read = |addr, len| firmware_table(map, stride, addr, len, DiscoverySource::Acpi);
+        let (ecam, windows) = fos_frame_pci::discover_mcfg(rsdp, read).ok()?;
+        let (lines, msi) = x86_platform(rsdp, read, attempt);
+        let topology = x86_topology(rsdp, read, attempt);
+        Some((ecam, windows, lines, msi, topology))
+    }
+
+    // The platform and the topology are parsed in frames of their own, one
+    // after the other, so neither sits on the other's stack (see
+    // `exit_to_frames`).
+    #[cfg(target_arch = "x86_64")]
+    #[inline(never)]
+    fn x86_platform<'a>(
+        rsdp: u64,
+        read: impl Fn(u64, usize) -> Option<&'a [u8]>,
+        attempt: &str,
+    ) -> (Option<[fos_frame_x86_64::markers::MarkerBuf; 3]>, bool) {
+        use fos_frame_x86_64::acpi;
+        let platform = acpi::discover(rsdp, read);
+        let lines = acpi::platform_lines(attempt, Some(platform.as_ref().map_err(|e| *e))).ok();
+        (
+            lines,
+            platform.as_ref().is_ok_and(acpi::Platform::msi_allowed),
+        )
+    }
+
+    /// `FRM.07`: where the processors sit, from CPUID and the MADT, and the
+    /// NUMA nodes, from the SRAT and SLIT.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(never)]
+    fn x86_topology<'a>(
+        rsdp: u64,
+        read: impl Fn(u64, usize) -> Option<&'a [u8]> + Copy,
+        attempt: &str,
+    ) -> Option<[fos_frame_x86_64::markers::MarkerBuf; 2]> {
+        use fos_frame_x86_64::acpi;
+        use fos_frame_x86_64::topology::{
+            ApicLayout, Numa, Topology, TopologyError, topology_lines,
+        };
+        // Borrowed in place: each moved copy would cost the stack a table.
+        let platform = acpi::discover(rsdp, read);
+        let Ok(acpi::Platform {
+            madt: Some(Ok(madt)),
+            ..
+        }) = &platform
+        else {
+            return topology_lines(attempt, &Err(TopologyError::NoMadt), &Ok(None)).ok();
+        };
+        let numa_tables = acpi::discover_topology(rsdp, read);
+        let cpus = ApicLayout::read_this_cpu()
+            .map_err(TopologyError::Layout)
+            .and_then(|layout| Topology::new(madt, layout));
+        let numa = match &numa_tables {
+            Ok(t) => Numa::new(madt, t),
+            // The root was read once already: a refusal now is as before.
+            Err(_) => Ok(None),
+        };
+        topology_lines(attempt, &cpus, &numa).ok()
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -716,8 +783,7 @@ mod uefi_entry {
             (rs.reset_system)(EFI_RESET_SHUTDOWN, 1, 0, core::ptr::null());
         };
 
-        // 2. Parse optional `\EFI\FOS\BOOT.CFG` (fail closed on malformed config!).
-        // One byte beyond the admitted size detects a truncated valid prefix.
+        // 2. Parse optional `\EFI\FOS\BOOT.CFG` (fail closed; +1 byte detects truncation).
         let mut scratch = LoaderScratch([0; fos_frame_mm::PAGE as usize]);
         let config = with_scratch(&mut scratch, |page| {
             let raw = &mut page[..=MAX_CFG_BYTES];
@@ -746,6 +812,7 @@ mod uefi_entry {
             emit_early_loader_marker(boot_cfg.attempt(), false, "reason=unsupported_granule");
             (rs.reset_system)(EFI_RESET_SHUTDOWN, 1, 0, core::ptr::null());
         }
+        let lab_act = crate::lab_order::load(|p, b| try_read_esp_file(device_handle, bs, p, b));
         // Each read has one spare byte to detect an oversized input.
         let [mut wire, mut kernel] = [[0; MAX_PROBE_BYTES + 1]; 2];
         let mut bootfs = [0; ARCHIVE_BYTES + 1];
@@ -780,7 +847,9 @@ mod uefi_entry {
         let firmware_tables = find_firmware_tables(st);
         let acpi_rsdp = firmware_tables.0;
         #[cfg(target_arch = "x86_64")]
-        let Some((ecam, ecam_windows)) = x86_ecam(bs, acpi_rsdp) else {
+        let Some((ecam, ecam_windows, acpi_lines, msi, topology_lines)) =
+            x86_ecam(bs, acpi_rsdp, boot_cfg.attempt())
+        else {
             emit_early_loader_marker(boot_cfg.attempt(), false, "reason=invalid_firmware_tables");
             (rs.reset_system)(EFI_RESET_SHUTDOWN, 1, 0, core::ptr::null());
         };
@@ -900,8 +969,7 @@ mod uefi_entry {
         };
 
         // 5. Emit `FOS_BOOT:loader ... ok` on raw early console and hand off to Frame!
-        // The injected hang is restricted to a separate test image. No
-        // configuration file can activate it in an ordinary loader.
+        // Injected faults are compile-time feature-gated; no config file can enable them.
         if cfg!(feature = "lab-stall") {
             emit_early_loader_marker(
                 boot_cfg.attempt(),
@@ -921,6 +989,17 @@ mod uefi_entry {
                 "slot=0 trial=0 exit_boot_services=1"
             },
         );
+        crate::lab_order::maybe_inject(lab_act, boot_cfg.attempt());
+        // FRM.10: what the MADT, FADT and HPET say, once the loader is done.
+        #[cfg(target_arch = "x86_64")]
+        for line in acpi_lines.iter().flatten() {
+            fos_frame_x86_64::hw::com1_write_str(line.as_str());
+        }
+        // FRM.07: then where the processors sit and the NUMA nodes.
+        #[cfg(target_arch = "x86_64")]
+        for line in topology_lines.iter().flatten() {
+            fos_frame_x86_64::hw::com1_write_str(line.as_str());
+        }
 
         #[cfg(target_arch = "x86_64")]
         {
@@ -932,14 +1011,16 @@ mod uefi_entry {
                     firmware_seed,
                     acpi_rsdp: core::num::NonZeroU64::new(acpi_rsdp),
                     ecam,
+                    msi,
                     text_start,
                     text_end,
                     loader_scratch: &scratch,
                     disable_hw_rng: boot_cfg.disable_hw_rng,
                 },
                 super::heap_range(),
-                &mut |p, r, m, u, images, disk, nic| {
-                    super::enter_nucleus(p, r, m, u, images, seal.as_ref(), disk, nic)
+                &mut |p, r, m, u, images, disk, nic, console| {
+                    let (seal, attempt) = (seal.as_ref(), boot_cfg.attempt());
+                    super::enter_nucleus(p, r, m, u, images, seal, disk, nic, console, attempt)
                 },
             )
         }
@@ -962,8 +1043,9 @@ mod uefi_entry {
                     disable_hw_rng: boot_cfg.disable_hw_rng,
                 },
                 super::heap_range(),
-                &mut |p, r, m, u, images, disk, nic| {
-                    super::enter_nucleus(p, r, m, u, images, seal.as_ref(), disk, nic)
+                &mut |p, r, m, u, images, disk, nic, console| {
+                    let (seal, attempt) = (seal.as_ref(), boot_cfg.attempt());
+                    super::enter_nucleus(p, r, m, u, images, seal, disk, nic, console, attempt)
                 },
             )
         }
@@ -1099,8 +1181,12 @@ fn enter_nucleus(
     seal: Option<&fos_boot::boot_info::BootSeal>,
     disk: Option<&mut dyn fos_frame_pci::Disk>,
     nic: Option<&mut dyn fos_frame_pci::Nic>,
+    console: Option<&mut dyn fos_frame_pci::Console>,
+    attempt: &str,
 ) -> Result<(), &'static str> {
-    use fos_boot::nucleus::{DISK_POLLS, HEAP_PAGES, HEAP_SIZE, HeapBudget, NET_POLLS};
+    use fos_boot::nucleus::{
+        CONSOLE_POLLS, DISK_POLLS, HEAP_PAGES, HEAP_SIZE, HeapBudget, NET_POLLS,
+    };
     let (result, slab, remaining) = frames.with_heap(|base, pages| {
         let base = usize::try_from(base).map_err(|_| "reason=heap_range")?;
         let scrub = || {
@@ -1141,6 +1227,12 @@ fn enter_nucleus(
         // function; Frame prints the answer once this call returns.
         if let Some(nic) = nic {
             let _ = fos_boot::nucleus::resolve_boot_gateway(nic, NET_POLLS);
+        }
+        // Then one line on the claimed console; Frame prints what the device
+        // took once this call returns.
+        if let Some(console) = console {
+            let arch = if cfg!(target_arch = "aarch64") { "aarch64" } else { "x86_64" };
+            let _ = fos_boot::nucleus::write_boot_console(console, arch, attempt, CONSOLE_POLLS);
         }
         let program = fos_boot::nucleus::UserProgram {
             enter: user,
@@ -1229,6 +1321,9 @@ fn inspect_kernel(path: &str) -> Result<(), &'static str> {
     );
     Ok(())
 }
+
+#[cfg(target_os = "uefi")]
+mod lab_order;
 
 #[cfg(not(target_os = "uefi"))]
 fn main() {

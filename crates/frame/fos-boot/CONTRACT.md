@@ -19,6 +19,6 @@ UEFI loader binary (`fos-boot`) and safe `#![no_std]` boot-information wire form
 - **Cancellation:** Boot is single-shot and non-preemptible prior to scheduler start; any verification failure wipes transfer scratch and aborts bring-up cleanly.
 - **Recovery:** Cold boot restarts from firmware; Cold Update Journal pins active slot and rollback floor across power cuts without mutating ESP during normal reads.
 - **Evidence Class:** Static, Simulated, Native
-- **Determinism:** Deterministic verification and wire encoding in `fos_boot` library; QEMU TCG guest boot emits deterministic `FOS_BOOT:` / `FOS_PCI:` marker sequences per fixture configuration.
+- **Determinism:** Deterministic verification and wire encoding in `fos_boot` library; QEMU TCG guest boot emits deterministic `FOS_BOOT:` / `FOS_PCI:` marker sequences per fixture configuration, and on x86_64 the `FOS_ACPI:` lines for the MADT, FADT and HPET the loader read before `ExitBootServices`, then the two `FOS_TOPO:` lines placing the processors and NUMA nodes from CPUID, the MADT, the SRAT and the SLIT.
 - **Unsafe Boundary:** `admitted(bin:fos-boot, privileged)` in `registries/unsafe-crates.toml` with every site ledgered in `registries/unsafe_ledger.toml`; `lib:fos_boot` (`src/lib.rs`) enforces `#![forbid(unsafe_code)]`.
 - **Exclusions:** Does not load arbitrary external user binaries under the public validation fixture key, does not bring up SMP secondary CPUs, and does not constitute bare-metal hardware sign-off.
