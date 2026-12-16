@@ -298,6 +298,7 @@ def main() -> int:
                 "stages_passed": judged.get("stages_passed"),
                 "marker_lines": markers if div is None else [],
                 "pci_lines": res["pci_lines"] if div is None else [],
+                "proc_lines": res["proc_lines"] if div is None else [],
                 "console_sha256": (None if res["console"] is None
                                    else hashlib.sha256(res["console"]).hexdigest()),
                 "elapsed_ms": res["elapsed_ms"],

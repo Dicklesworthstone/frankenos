@@ -1043,9 +1043,9 @@ class Landing(unittest.TestCase):
         site, = (s for s in sites if s["id"] == "SITE-X86-028")
         key = (f"{site['package']}/{site['target_kind']}/{site['target_name']}:"
                f"{site['path']}:{site['line']}")
-        self.assertEqual(by_case[case], (1, f"UnsafeLedger 100 {key} UnledgeredUnsafeSite"))
+        self.assertEqual(by_case[case], (1, f"UnsafeLedger 110 {key} UnledgeredUnsafeSite"))
         self.assertEqual(gate.gov02_fixtures.CASES[case], (1, (
-            "status=failed", "group=UnsafeLedger", "row=100", f"key={key}",
+            "status=failed", "group=UnsafeLedger", "row=110", f"key={key}",
             "reason=UnledgeredUnsafeSite",
         )))
 

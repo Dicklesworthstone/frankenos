@@ -503,6 +503,8 @@ def run_qemu_case(
                   if ln.lstrip(" \t").startswith("FOS_ACPI:")]
     topology_lines = [ln.removesuffix("\r").strip(" \t") for ln in clean_out.split("\n")
                       if ln.lstrip(" \t").startswith("FOS_TOPO:")]
+    proc_lines = [ln.removesuffix("\r").strip(" \t") for ln in clean_out.split("\n")
+                  if ln.lstrip(" \t").startswith("FOS_PROC:")]
     return {
         "argv": argv,
         "timed_out": rc is None,
@@ -512,6 +514,7 @@ def run_qemu_case(
         "pci_lines": pci_lines,
         "acpi_lines": acpi_lines,
         "topology_lines": topology_lines,
+        "proc_lines": proc_lines,
         "smp": smp_observations(raw_out),
         "console": console.read_bytes() if console.is_file() else None,
         "judged": judged,
@@ -928,6 +931,18 @@ def virt_processors(argv: list[str]) -> int | None:
     return None if "-smp" in argv or "-numa" in argv else 1
 
 
+# fos-jotdz: the static program linked into the loader, staged by Nucleus's ELF path in its own window:
+# four image pages and a stack, two yields that must preserve every register, then a zero exit.
+LOADED_FACTS = "pages=5 yields=2 status=0 ok"
+
+
+def loaded_divergence(lines: list[str], arch: str, attempt: str) -> str | None:
+    """Every passing boot runs the loaded program once to a zero exit, and Frame reports it once."""
+    if lines != [f"FOS_PROC:exit arch={arch} attempt={attempt} {LOADED_FACTS}"]:
+        return "loaded program line missing, repeated or different"
+    return None
+
+
 def acpi_divergence(lines: list[str], arch: str, attempt: str, argv: list[str]) -> str | None:
     """On x86_64 the guest reports the MADT, FADT and HPET as QEMU describes the configured
     machine, once each and in that order; on aarch64 it prints no such line."""
@@ -1064,7 +1079,8 @@ def case_divergence(res: dict, arch: str, attempt: str, mode: str, required: tup
             problem = (inventory_divergence(res.get("pci_lines", []), arch, attempt, inventory, disk_read,
                                             argv_mac(argv), res.get("console"), argv_vectors(argv))
                        or acpi_divergence(res.get("acpi_lines", []), arch, attempt, argv)
-                       or topology_divergence(res.get("topology_lines", []), arch, attempt, argv))
+                       or topology_divergence(res.get("topology_lines", []), arch, attempt, argv)
+                       or loaded_divergence(res.get("proc_lines", []), arch, attempt))
             if problem:
                 return problem
         return smp_divergence(res.get("smp", []), arch, attempt, argv)
@@ -1072,6 +1088,8 @@ def case_divergence(res: dict, arch: str, attempt: str, mode: str, required: tup
         return "invalid expectation"
     if res.get("smp"):
         return "refused boot reported processor startup"
+    if res.get("proc_lines"):
+        return "refused boot reported a loaded program"
     if b"FOS_" in (res.get("console") or b""):
         return "refused boot printed on the console"
     prefix, reason, verdict = required
@@ -1342,6 +1360,7 @@ def main() -> int:
                 "pci_lines": res["pci_lines"] if div is None else [],
                 "acpi_lines": res["acpi_lines"] if div is None else [],
                 "topology_lines": res["topology_lines"] if div is None else [],
+                "proc_lines": res["proc_lines"] if div is None else [],
                 "smp_lines": [line for _, line in res["smp"]] if div is None else [],
                 "console_sha256": (None if res["console"] is None
                                    else hashlib.sha256(res["console"]).hexdigest()),

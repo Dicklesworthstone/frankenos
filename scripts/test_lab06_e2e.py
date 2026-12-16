@@ -462,6 +462,9 @@ class Lab06UnitTests(unittest.TestCase):
                              "refused boot printed on the console")
             self.assertIsNotNone(x86.case_divergence(
                 dict(result, smp=[("FOS_BOOT:timer", "FOS_SMP:start")]), arch, "one", "refuse", required))
+            proc = f"FOS_PROC:exit arch={arch} attempt=one {x86.LOADED_FACTS}"
+            self.assertEqual(x86.case_divergence(dict(result, console=firmware, proc_lines=[proc]), arch, "one",
+                                                 "refuse", required), "refused boot reported a loaded program")
 
         # A passing x86 boot also lists exactly the machine's PCI functions,
         # once each in address order, closed by a matching count, then shows
@@ -570,6 +573,7 @@ class Lab06UnitTests(unittest.TestCase):
 
         acpi_good = [f"FOS_ACPI:{name} arch=x86_64 attempt=one {facts}" for name, facts in x86.Q35_ACPI]
         topo_good = [f"FOS_TOPO:{name} arch=x86_64 attempt=one {facts}" for name, facts in x86.Q35_TOPOLOGY]
+        proc_good = [f"FOS_PROC:exit arch=x86_64 attempt=one {x86.LOADED_FACTS}"]
         one_cpu = "FOS_SMP:start arch=x86_64 attempt=one listed=1 started=0 online=1 ok"
         twelve_cpus = "FOS_SMP:start arch=x86_64 attempt=one listed=12 started=11 online=12 ok"
         smp_good = [("FOS_BOOT:timer", one_cpu)]
@@ -586,10 +590,12 @@ class Lab06UnitTests(unittest.TestCase):
         def judge(lines: list[str], inventory: tuple[str, ...] | None = expected,
                   disk: tuple | None = (sector, volume, part), qemu: list[str] | None = None,
                   console: bytes | None = console_file, acpi: list[str] | None = None,
-                  topo: list[str] | None = None, smp: list[tuple[str, str]] | None = None) -> str | None:
+                  topo: list[str] | None = None, smp: list[tuple[str, str]] | None = None,
+                  proc: list[str] | None = None) -> str | None:
             result = dict(timed_out=False, returncode=0, marker_lines=[], pci_lines=lines,
                           acpi_lines=acpi_good if acpi is None else acpi,
                           topology_lines=topo_good if topo is None else topo,
+                          proc_lines=proc_good if proc is None else proc,
                           smp=smp_good if smp is None else smp,
                           judged=dict(verdict="passed", stages_passed=[]),
                           argv=argv if qemu is None else qemu, console=console)
@@ -735,6 +741,15 @@ class Lab06UnitTests(unittest.TestCase):
         self.assertEqual(judge(good, topo=refused), "topology cpus differs from q35")
         stale = [line.replace("attempt=one", "attempt=old") for line in topo_good]
         self.assertEqual(judge(good, topo=stale), "topology cpus differs from q35")
+        # fos-jotdz: exactly one exit line from the loaded program, with its pages, both yields and a
+        # zero status, under this boot's attempt and architecture.
+        self.assertIsNone(judge(good, proc=proc_good))
+        for bad in ([], proc_good * 2, [proc_good[0].replace("status=0", "status=9")],
+                    [proc_good[0].replace("yields=2", "yields=1")], [proc_good[0].replace("pages=5", "pages=4")],
+                    [proc_good[0].replace("attempt=one", "attempt=old")],
+                    [proc_good[0].replace("arch=x86_64", "arch=aarch64")], [proc_good[0].replace(" ok", " fail")],
+                    [proc_good[0] + " extra"]):
+            self.assertEqual(judge(good, proc=bad), "loaded program line missing, repeated or different")
         # The q35 expectation holds only for the machine it describes.
         for extra in (["-smp", "2"], ["-numa", "node"]):
             self.assertEqual(x86.topology_divergence(topo_good, "x86_64", "one", [*argv, *extra]),
@@ -1131,6 +1146,7 @@ class Lab06UnitTests(unittest.TestCase):
             result = dict(timed_out=False, returncode=0, marker_lines=[], pci_lines=lines,
                           judged=dict(verdict="passed", stages_passed=[]), argv=arm_argv, smp=arm_smp,
                           topology_lines=arm_topo,
+                          proc_lines=[f"FOS_PROC:exit arch={arch} attempt=one {x86.LOADED_FACTS}"],
                           console=b"BdsDxe: starting Boot0001\r\n" + x86.console_line(arch, "one"))
             self.assertEqual(arm.case_divergence(result, arch, "one", "pass", (), inventory, (sector, volume, part))
                              is None, verdict)
@@ -1138,6 +1154,7 @@ class Lab06UnitTests(unittest.TestCase):
         stray = dict(timed_out=False, returncode=0, marker_lines=[], pci_lines=arm_good,
                      acpi_lines=["FOS_ACPI:madt arch=aarch64 attempt=one at=none ok"],
                      judged=dict(verdict="passed", stages_passed=[]), argv=arm_argv, topology_lines=arm_topo,
+                     proc_lines=[f"FOS_PROC:exit arch=aarch64 attempt=one {x86.LOADED_FACTS}"],
                      console=b"BdsDxe: starting Boot0001\r\n" + x86.console_line("aarch64", "one"))
         self.assertEqual(arm.case_divergence(stray, "aarch64", "one", "pass", (), arm.VIRT_INVENTORY,
                                              (sector, volume, part)), "ACPI platform line on aarch64")
@@ -1146,6 +1163,11 @@ class Lab06UnitTests(unittest.TestCase):
         stray = dict(stray, acpi_lines=[], smp=arm_smp)
         self.assertIsNone(arm.case_divergence(stray, "aarch64", "one", "pass", (), arm.VIRT_INVENTORY,
                                               (sector, volume, part)))
+        for proc in ([], [stray["proc_lines"][0].replace("arch=aarch64", "arch=x86_64")],
+                     [stray["proc_lines"][0].replace("status=0", "status=1")]):
+            self.assertEqual(arm.case_divergence(dict(stray, proc_lines=proc), "aarch64", "one", "pass", (),
+                                                 arm.VIRT_INVENTORY, (sector, volume, part)),
+                             "loaded program line missing, repeated or different")
         four = arm_one.replace("listed=1 started=0 online=1", "listed=4 started=3 online=4")
         smp_argv = [*arm_argv, *x86.VIRT_SMP_ARGS]
         four_topo = [arm_topo[0].replace("cpus=1 packages=1 clusters=1 cores=1",
