@@ -1,0 +1,1153 @@
+//! Multi-call native core utilities (`RUN.02 G3`, `fos-bzo5`, `fos-rlps`, `fos-rviv`, `plan §26.4`).
+//!
+//! Every utility supports both POSIX strict mode and `--json` Appendix D robot envelopes
+//! (with `--dry-run` on mutating utilities and parseable error envelopes on stdout with
+//! human diagnostics confined strictly to stderr).
+#![forbid(unsafe_code)]
+
+use crate::envelope::{error_envelope, ok_envelope};
+use crate::sha256::sha256_hex;
+use crate::ssh::{ForwardRequest, SshCap, SshClientSession, SshKeyKind, SshServerKind};
+use std::collections::BTreeSet;
+use std::env;
+use std::fs;
+use std::io::{self, Read};
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+
+pub const ALL_UTILITIES: &[&str] = &[
+    "ls",
+    "cat",
+    "cp",
+    "mv",
+    "rm",
+    "mkdir",
+    "ln",
+    "stat",
+    "head",
+    "tail",
+    "wc",
+    "sort",
+    "uniq",
+    "cut",
+    "tr",
+    "find",
+    "grep",
+    "sha256sum",
+    "env",
+    "du",
+    "ssh",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CmdOutput {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl CmdOutput {
+    fn ok_text(stdout: String) -> Self {
+        Self {
+            exit_code: 0,
+            stdout,
+            stderr: String::new(),
+        }
+    }
+
+    fn err(cmd: &str, json: bool, exit_code: i32, code: &str, msg: &str) -> Self {
+        if json {
+            Self {
+                exit_code,
+                stdout: format!("{}\n", error_envelope(cmd, code, msg)),
+                stderr: format!("fos-utils {cmd}: {msg}\n"),
+            }
+        } else {
+            Self {
+                exit_code,
+                stdout: String::new(),
+                stderr: format!("fos-utils {cmd}: {msg}\n"),
+            }
+        }
+    }
+}
+
+/// Dispatch a multi-call utility invocation. `stdin_override` lets callers/tests supply stdin.
+pub fn run_utility(cmd: &str, args: &[String], stdin_override: Option<&str>) -> CmdOutput {
+    let json = args.iter().any(|a| a == "--json");
+    let dry_run = args.iter().any(|a| a == "--dry-run");
+    let mut limit: Option<usize> = None;
+
+    // Pre-scan shared robot flags (`--json`, `--dry-run`, `--limit <N>`) and catch malformed robot options!
+    let mut filtered = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--json" || a == "--dry-run" {
+            i += 1;
+            continue;
+        }
+        if a == "--limit" {
+            let Some(raw) = args.get(i + 1) else {
+                return CmdOutput::err(cmd, json, 2, "USAGE_ERROR", "--limit requires an integer");
+            };
+            let Ok(n) = raw.parse::<usize>() else {
+                return CmdOutput::err(
+                    cmd,
+                    json,
+                    2,
+                    "USAGE_ERROR",
+                    &format!("invalid --limit value `{raw}`"),
+                );
+            };
+            limit = Some(n);
+            i += 2;
+            continue;
+        }
+        if a.starts_with("--bad-") || a == "--malformed-robot-request" {
+            return CmdOutput::err(
+                cmd,
+                json,
+                2,
+                "USAGE_ERROR",
+                &format!("unrecognized option `{a}`"),
+            );
+        }
+        filtered.push(args[i].clone());
+        i += 1;
+    }
+
+    match cmd {
+        "ls" => cmd_ls(&filtered, json, limit),
+        "cat" => cmd_cat(&filtered, stdin_override, json, limit),
+        "cp" => cmd_cp(&filtered, json, dry_run),
+        "mv" => cmd_mv(&filtered, json, dry_run),
+        "rm" => cmd_rm(&filtered, json, dry_run),
+        "mkdir" => cmd_mkdir(&filtered, json, dry_run),
+        "ln" => cmd_ln(&filtered, json, dry_run),
+        "stat" => cmd_stat(&filtered, json),
+        "head" => cmd_head(&filtered, stdin_override, json, limit),
+        "tail" => cmd_tail(&filtered, stdin_override, json, limit),
+        "wc" => cmd_wc(&filtered, stdin_override, json),
+        "sort" => cmd_sort(&filtered, stdin_override, json, limit),
+        "uniq" => cmd_uniq(&filtered, stdin_override, json, limit),
+        "cut" => cmd_cut(&filtered, stdin_override, json, limit),
+        "tr" => cmd_tr(&filtered, stdin_override, json),
+        "find" => cmd_find(&filtered, json, limit),
+        "grep" => cmd_grep(&filtered, stdin_override, json, limit),
+        "sha256sum" => cmd_sha256sum(&filtered, stdin_override, json),
+        "env" => cmd_env(&filtered, json, limit),
+        "du" => cmd_du(&filtered, json),
+        "ssh" => cmd_ssh(&filtered, json),
+        _ => CmdOutput::err(cmd, json, 2, "UNKNOWN_UTILITY", &format!("unknown utility `{cmd}`")),
+    }
+}
+
+fn read_input(paths: &[String], stdin_override: Option<&str>) -> Result<String, String> {
+    if paths.is_empty() {
+        if let Some(s) = stdin_override {
+            return Ok(s.to_string());
+        }
+        let mut buf = String::new();
+        io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| format!("stdin: {e}"))?;
+        return Ok(buf);
+    }
+    let mut combined = String::new();
+    for p in paths {
+        let s = fs::read_to_string(p).map_err(|e| format!("{p}: {e}"))?;
+        combined.push_str(&s);
+    }
+    Ok(combined)
+}
+
+fn format_rows(cmd: &str, json: bool, dry_run: bool, limit: Option<usize>, mut rows: Vec<String>) -> CmdOutput {
+    let total = rows.len();
+    let mut truncated = false;
+    if let Some(lim) = limit
+        && rows.len() > lim
+    {
+        rows.truncate(lim);
+        truncated = true;
+    }
+    if json {
+        CmdOutput::ok_text(format!("{}\n", ok_envelope(cmd, dry_run, total, truncated, &rows)))
+    } else {
+        let mut out = String::new();
+        for r in rows {
+            out.push_str(&r);
+            out.push('\n');
+        }
+        CmdOutput::ok_text(out)
+    }
+}
+
+fn cmd_ls(args: &[String], json: bool, limit: Option<usize>) -> CmdOutput {
+    let mut show_all = false;
+    let mut target = PathBuf::from(".");
+    for a in args {
+        match a.as_str() {
+            "-a" => show_all = true,
+            "-1" => {}
+            s if s.starts_with('-') => {
+                return CmdOutput::err("ls", json, 2, "USAGE_ERROR", &format!("unknown option `{s}`"));
+            }
+            s => target = PathBuf::from(s),
+        }
+    }
+    let rd = match fs::read_dir(&target) {
+        Ok(r) => r,
+        Err(e) => return CmdOutput::err("ls", json, 1, "IO_ERROR", &format!("{}: {e}", target.display())),
+    };
+    let mut names = Vec::new();
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !show_all && name.starts_with('.') {
+            continue;
+        }
+        names.push(name);
+    }
+    names.sort();
+    format_rows("ls", json, false, limit, names)
+}
+
+fn cmd_cat(args: &[String], stdin_override: Option<&str>, json: bool, limit: Option<usize>) -> CmdOutput {
+    let mut number = false;
+    let mut files = Vec::new();
+    for a in args {
+        if a == "-n" {
+            number = true;
+        } else if a.starts_with('-') && a != "-" {
+            return CmdOutput::err("cat", json, 2, "USAGE_ERROR", &format!("unknown option `{a}`"));
+        } else {
+            files.push(a.clone());
+        }
+    }
+    let content = match read_input(&files, stdin_override) {
+        Ok(s) => s,
+        Err(e) => return CmdOutput::err("cat", json, 1, "IO_ERROR", &e),
+    };
+    if json {
+        let rows: Vec<String> = content.lines().map(str::to_string).collect();
+        return format_rows("cat", true, false, limit, rows);
+    }
+    if number {
+        let mut out = String::new();
+        for (idx, line) in content.lines().enumerate() {
+            out.push_str(&format!("{:6}\t{line}\n", idx + 1));
+        }
+        CmdOutput::ok_text(out)
+    } else {
+        CmdOutput::ok_text(content)
+    }
+}
+
+/// Recursive copy supporting `-R`/`-r`, `-P` (no-dereference symlinks), `-L` (dereference),
+/// matching POSIX/GNU `cp -RP` symlink tree identity (`fos-bzo5`).
+fn cmd_cp(args: &[String], json: bool, dry_run: bool) -> CmdOutput {
+    let mut recursive = false;
+    let mut dereference = false;
+    let mut paths = Vec::new();
+    for a in args {
+        if a.starts_with('-') && a.len() > 1 {
+            for ch in a[1..].chars() {
+                match ch {
+                    'R' | 'r' => recursive = true,
+                    'P' | 'a' | 'd' => {
+                        dereference = false;
+                        if ch == 'a' {
+                            recursive = true;
+                        }
+                    }
+                    'L' => dereference = true,
+                    other => {
+                        return CmdOutput::err(
+                            "cp",
+                            json,
+                            2,
+                            "USAGE_ERROR",
+                            &format!("unknown option `-{other}`"),
+                        );
+                    }
+                }
+            }
+        } else {
+            paths.push(PathBuf::from(a));
+        }
+    }
+    if paths.len() != 2 {
+        return CmdOutput::err("cp", json, 2, "USAGE_ERROR", "cp requires <src> <dst>");
+    }
+    let src = &paths[0];
+    let dst = &paths[1];
+    let mut ops = Vec::new();
+    if let Err(e) = copy_tree(src, dst, recursive, dereference, dry_run, &mut ops) {
+        return CmdOutput::err("cp", json, 1, "IO_ERROR", &e);
+    }
+    if json {
+        format_rows("cp", true, dry_run, None, ops)
+    } else {
+        CmdOutput::ok_text(String::new())
+    }
+}
+
+fn copy_tree(
+    src: &Path,
+    dst: &Path,
+    recursive: bool,
+    dereference: bool,
+    dry_run: bool,
+    ops: &mut Vec<String>,
+) -> Result<(), String> {
+    let meta = if dereference {
+        fs::metadata(src)
+    } else {
+        fs::symlink_metadata(src)
+    }
+    .map_err(|e| format!("{}: {e}", src.display()))?;
+
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        let target = fs::read_link(src).map_err(|e| format!("read_link {}: {e}", src.display()))?;
+        ops.push(format!("symlink {} -> {}", dst.display(), target.display()));
+        if !dry_run {
+            if dst.symlink_metadata().is_ok() {
+                let _ = fs::remove_file(dst);
+            }
+            symlink(&target, dst).map_err(|e| format!("symlink {}: {e}", dst.display()))?;
+        }
+        return Ok(());
+    }
+    if ft.is_dir() {
+        if !recursive {
+            return Err(format!("omitting directory `{}` (use -R)", src.display()));
+        }
+        ops.push(format!("mkdir {}", dst.display()));
+        if !dry_run {
+            fs::create_dir_all(dst).map_err(|e| format!("mkdir {}: {e}", dst.display()))?;
+        }
+        let mut entries: Vec<_> = fs::read_dir(src)
+            .map_err(|e| format!("read_dir {}: {e}", src.display()))?
+            .filter_map(Result::ok)
+            .collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let child_src = entry.path();
+            let child_dst = dst.join(entry.file_name());
+            copy_tree(&child_src, &child_dst, true, dereference, dry_run, ops)?;
+        }
+        return Ok(());
+    }
+    ops.push(format!("copy {} -> {}", src.display(), dst.display()));
+    if !dry_run {
+        fs::copy(src, dst)
+            .map_err(|e| format!("copy {} -> {}: {e}", src.display(), dst.display()))?;
+    }
+    Ok(())
+}
+
+fn cmd_mv(args: &[String], json: bool, dry_run: bool) -> CmdOutput {
+    if args.len() != 2 || args.iter().any(|a| a.starts_with('-')) {
+        return CmdOutput::err("mv", json, 2, "USAGE_ERROR", "mv requires <src> <dst>");
+    }
+    if !dry_run
+        && let Err(e) = fs::rename(&args[0], &args[1])
+    {
+        return CmdOutput::err("mv", json, 1, "IO_ERROR", &format!("{e}"));
+    }
+    if json {
+        format_rows("mv", true, dry_run, None, vec![format!("{} -> {}", args[0], args[1])])
+    } else {
+        CmdOutput::ok_text(String::new())
+    }
+}
+
+/// Safe `rm`: inside a workspace branch (`--branch`) unlinks directly (R1); outside a
+/// branch moves target to `--quarantine <dir>` instead of unlinking (`plan §26.4`).
+fn cmd_rm(args: &[String], json: bool, dry_run: bool) -> CmdOutput {
+    let mut recursive = false;
+    let mut force = false;
+    let mut in_branch = false;
+    let mut quarantine_dir: Option<PathBuf> = None;
+    let mut targets = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-r" | "-R" => recursive = true,
+            "-f" => force = true,
+            "-rf" | "-fr" => {
+                recursive = true;
+                force = true;
+            }
+            "--branch" => in_branch = true,
+            "--quarantine" => {
+                i += 1;
+                let Some(q) = args.get(i) else {
+                    return CmdOutput::err("rm", json, 2, "USAGE_ERROR", "--quarantine needs a dir");
+                };
+                quarantine_dir = Some(PathBuf::from(q));
+            }
+            s if s.starts_with('-') => {
+                return CmdOutput::err("rm", json, 2, "USAGE_ERROR", &format!("unknown option `{s}`"));
+            }
+            s => targets.push(PathBuf::from(s)),
+        }
+        i += 1;
+    }
+    if targets.is_empty() {
+        return CmdOutput::err("rm", json, 2, "USAGE_ERROR", "rm requires at least one path");
+    }
+    let mut actions = Vec::new();
+    for t in &targets {
+        let meta = match fs::symlink_metadata(t) {
+            Ok(m) => m,
+            Err(_) if force => continue,
+            Err(e) => return CmdOutput::err("rm", json, 1, "IO_ERROR", &format!("{}: {e}", t.display())),
+        };
+        if meta.is_dir() && !recursive {
+            return CmdOutput::err("rm", json, 1, "IS_DIRECTORY", &format!("{} is a directory", t.display()));
+        }
+        if !in_branch {
+            let qdir = quarantine_dir
+                .clone()
+                .unwrap_or_else(|| env::temp_dir().join("fos-quarantine"));
+            let base = t.file_name().unwrap_or_default();
+            let qdst = qdir.join(base);
+            actions.push(format!("quarantine {} -> {}", t.display(), qdst.display()));
+            if !dry_run
+                && let Err(e) = fs::create_dir_all(&qdir).and_then(|()| fs::rename(t, &qdst))
+            {
+                return CmdOutput::err("rm", json, 1, "IO_ERROR", &format!("quarantine failed: {e}"));
+            }
+        } else {
+            actions.push(format!("unlink {}", t.display()));
+            if !dry_run {
+                let res = if meta.is_dir() {
+                    fs::remove_dir_all(t)
+                } else {
+                    fs::remove_file(t)
+                };
+                if let Err(e) = res {
+                    return CmdOutput::err("rm", json, 1, "IO_ERROR", &format!("{e}"));
+                }
+            }
+        }
+    }
+    if json {
+        format_rows("rm", true, dry_run, None, actions)
+    } else {
+        CmdOutput::ok_text(String::new())
+    }
+}
+
+fn cmd_mkdir(args: &[String], json: bool, dry_run: bool) -> CmdOutput {
+    let mut parents = false;
+    let mut dirs = Vec::new();
+    for a in args {
+        if a == "-p" {
+            parents = true;
+        } else if a.starts_with('-') {
+            return CmdOutput::err("mkdir", json, 2, "USAGE_ERROR", &format!("unknown option `{a}`"));
+        } else {
+            dirs.push(a.clone());
+        }
+    }
+    if dirs.is_empty() {
+        return CmdOutput::err("mkdir", json, 2, "USAGE_ERROR", "mkdir requires a directory");
+    }
+    for d in &dirs {
+        if !dry_run {
+            let res = if parents {
+                fs::create_dir_all(d)
+            } else {
+                fs::create_dir(d)
+            };
+            if let Err(e) = res {
+                return CmdOutput::err("mkdir", json, 1, "IO_ERROR", &format!("{d}: {e}"));
+            }
+        }
+    }
+    if json {
+        format_rows("mkdir", true, dry_run, None, dirs)
+    } else {
+        CmdOutput::ok_text(String::new())
+    }
+}
+
+fn cmd_ln(args: &[String], json: bool, dry_run: bool) -> CmdOutput {
+    let mut sym = false;
+    let mut paths = Vec::new();
+    for a in args {
+        if a == "-s" {
+            sym = true;
+        } else if a.starts_with('-') {
+            return CmdOutput::err("ln", json, 2, "USAGE_ERROR", &format!("unknown option `{a}`"));
+        } else {
+            paths.push(a.clone());
+        }
+    }
+    if paths.len() != 2 {
+        return CmdOutput::err("ln", json, 2, "USAGE_ERROR", "ln requires <target> <link_name>");
+    }
+    if !dry_run {
+        let res = if sym {
+            symlink(&paths[0], &paths[1])
+        } else {
+            fs::hard_link(&paths[0], &paths[1])
+        };
+        if let Err(e) = res {
+            return CmdOutput::err("ln", json, 1, "IO_ERROR", &format!("{e}"));
+        }
+    }
+    if json {
+        format_rows("ln", true, dry_run, None, vec![format!("{} -> {}", paths[1], paths[0])])
+    } else {
+        CmdOutput::ok_text(String::new())
+    }
+}
+
+fn cmd_stat(args: &[String], json: bool) -> CmdOutput {
+    if args.is_empty() || args.iter().any(|a| a.starts_with('-')) {
+        return CmdOutput::err("stat", json, 2, "USAGE_ERROR", "stat requires <path>");
+    }
+    let mut rows = Vec::new();
+    for p in args {
+        let meta = match fs::symlink_metadata(p) {
+            Ok(m) => m,
+            Err(e) => return CmdOutput::err("stat", json, 1, "IO_ERROR", &format!("{p}: {e}")),
+        };
+        let kind = if meta.file_type().is_symlink() {
+            "symlink"
+        } else if meta.is_dir() {
+            "dir"
+        } else {
+            "file"
+        };
+        rows.push(format!("{p} kind={kind} size={}", meta.len()));
+    }
+    format_rows("stat", json, false, None, rows)
+}
+
+fn cmd_head(args: &[String], stdin_override: Option<&str>, json: bool, limit: Option<usize>) -> CmdOutput {
+    let mut count: usize = 10;
+    let mut files = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "-n" {
+            let Some(v) = args.get(i + 1) else {
+                return CmdOutput::err("head", json, 2, "USAGE_ERROR", "-n requires a count");
+            };
+            let Ok(n) = v.parse::<usize>() else {
+                return CmdOutput::err("head", json, 2, "USAGE_ERROR", &format!("invalid -n `{v}`"));
+            };
+            count = n;
+            i += 2;
+        } else if let Some(rest) = args[i].strip_prefix("-n") {
+            let Ok(n) = rest.parse::<usize>() else {
+                return CmdOutput::err("head", json, 2, "USAGE_ERROR", &format!("invalid -n `{rest}`"));
+            };
+            count = n;
+            i += 1;
+        } else if args[i].starts_with('-') {
+            return CmdOutput::err("head", json, 2, "USAGE_ERROR", &format!("unknown option `{}`", args[i]));
+        } else {
+            files.push(args[i].clone());
+            i += 1;
+        }
+    }
+    let content = match read_input(&files, stdin_override) {
+        Ok(s) => s,
+        Err(e) => return CmdOutput::err("head", json, 1, "IO_ERROR", &e),
+    };
+    let rows: Vec<String> = content.lines().take(count).map(str::to_string).collect();
+    format_rows("head", json, false, limit, rows)
+}
+
+fn cmd_tail(args: &[String], stdin_override: Option<&str>, json: bool, limit: Option<usize>) -> CmdOutput {
+    let mut from_start: Option<usize> = None;
+    let mut count: usize = 10;
+    let mut files = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let raw_opt = if args[i] == "-n" {
+            i += 1;
+            args.get(i).map(String::as_str)
+        } else if let Some(rest) = args[i].strip_prefix("-n") {
+            Some(rest)
+        } else if args[i].starts_with('-') {
+            return CmdOutput::err("tail", json, 2, "USAGE_ERROR", &format!("unknown option `{}`", args[i]));
+        } else {
+            files.push(args[i].clone());
+            i += 1;
+            continue;
+        };
+        let Some(v) = raw_opt else {
+            return CmdOutput::err("tail", json, 2, "USAGE_ERROR", "-n requires a count");
+        };
+        if let Some(plus) = v.strip_prefix('+') {
+            let Ok(k) = plus.parse::<usize>() else {
+                return CmdOutput::err("tail", json, 2, "USAGE_ERROR", &format!("invalid -n `{v}`"));
+            };
+            from_start = Some(k.saturating_sub(1));
+        } else {
+            let Ok(n) = v.parse::<usize>() else {
+                return CmdOutput::err("tail", json, 2, "USAGE_ERROR", &format!("invalid -n `{v}`"));
+            };
+            count = n;
+        }
+        i += 1;
+    }
+    let content = match read_input(&files, stdin_override) {
+        Ok(s) => s,
+        Err(e) => return CmdOutput::err("tail", json, 1, "IO_ERROR", &e),
+    };
+    let lines: Vec<&str> = content.lines().collect();
+    let rows: Vec<String> = if let Some(skip) = from_start {
+        lines.into_iter().skip(skip).map(str::to_string).collect()
+    } else {
+        let start = lines.len().saturating_sub(count);
+        lines[start..].iter().map(|s| (*s).to_string()).collect()
+    };
+    format_rows("tail", json, false, limit, rows)
+}
+
+fn cmd_wc(args: &[String], stdin_override: Option<&str>, json: bool) -> CmdOutput {
+    let mut fl = false;
+    let mut fw = false;
+    let mut fc = false;
+    let mut files = Vec::new();
+    for a in args {
+        match a.as_str() {
+            "-l" => fl = true,
+            "-w" => fw = true,
+            "-c" => fc = true,
+            s if s.starts_with('-') => {
+                return CmdOutput::err("wc", json, 2, "USAGE_ERROR", &format!("unknown option `{s}`"));
+            }
+            s => files.push(s.to_string()),
+        }
+    }
+    let content = match read_input(&files, stdin_override) {
+        Ok(s) => s,
+        Err(e) => return CmdOutput::err("wc", json, 1, "IO_ERROR", &e),
+    };
+    let lines = content.bytes().filter(|&b| b == b'\n').count();
+    let words = content.split_whitespace().count();
+    let bytes = content.len();
+    let mut cols = Vec::new();
+    if fl || (!fl && !fw && !fc) {
+        cols.push(lines.to_string());
+    }
+    if fw || (!fl && !fw && !fc) {
+        cols.push(words.to_string());
+    }
+    if fc || (!fl && !fw && !fc) {
+        cols.push(bytes.to_string());
+    }
+    let mut line = cols.join(" ");
+    if files.len() == 1 {
+        line.push(' ');
+        line.push_str(&files[0]);
+    }
+    format_rows("wc", json, false, None, vec![line])
+}
+
+fn cmd_sort(args: &[String], stdin_override: Option<&str>, json: bool, limit: Option<usize>) -> CmdOutput {
+    let mut reverse = false;
+    let mut unique = false;
+    let mut numeric = false;
+    let mut files = Vec::new();
+    for a in args {
+        if a.starts_with('-') && a.len() > 1 {
+            for ch in a[1..].chars() {
+                match ch {
+                    'r' => reverse = true,
+                    'u' => unique = true,
+                    'n' => numeric = true,
+                    other => {
+                        return CmdOutput::err(
+                            "sort",
+                            json,
+                            2,
+                            "USAGE_ERROR",
+                            &format!("unknown option `-{other}`"),
+                        );
+                    }
+                }
+            }
+        } else {
+            files.push(a.clone());
+        }
+    }
+    let content = match read_input(&files, stdin_override) {
+        Ok(s) => s,
+        Err(e) => return CmdOutput::err("sort", json, 1, "IO_ERROR", &e),
+    };
+    let mut lines: Vec<String> = content.lines().map(str::to_string).collect();
+    if numeric {
+        lines.sort_by(|a, b| {
+            let pa = parse_leading_i64(a);
+            let pb = parse_leading_i64(b);
+            pa.cmp(&pb).then_with(|| a.cmp(b))
+        });
+    } else {
+        lines.sort();
+    }
+    if reverse {
+        lines.reverse();
+    }
+    if unique {
+        lines.dedup();
+    }
+    format_rows("sort", json, false, limit, lines)
+}
+
+fn parse_leading_i64(s: &str) -> i64 {
+    let trimmed = s.trim_start();
+    let end = trimmed
+        .char_indices()
+        .take_while(|&(idx, c)| c.is_ascii_digit() || (idx == 0 && c == '-'))
+        .map(|(idx, c)| idx + c.len_utf8())
+        .last()
+        .unwrap_or(0);
+    trimmed[..end].parse::<i64>().unwrap_or(0)
+}
+
+fn cmd_uniq(args: &[String], stdin_override: Option<&str>, json: bool, limit: Option<usize>) -> CmdOutput {
+    let mut count = false;
+    let mut files = Vec::new();
+    for a in args {
+        if a == "-c" {
+            count = true;
+        } else if a.starts_with('-') {
+            return CmdOutput::err("uniq", json, 2, "USAGE_ERROR", &format!("unknown option `{a}`"));
+        } else {
+            files.push(a.clone());
+        }
+    }
+    let content = match read_input(&files, stdin_override) {
+        Ok(s) => s,
+        Err(e) => return CmdOutput::err("uniq", json, 1, "IO_ERROR", &e),
+    };
+    let mut groups: Vec<(usize, String)> = Vec::new();
+    for line in content.lines() {
+        if let Some(last) = groups.last_mut()
+            && last.1 == line
+        {
+            last.0 += 1;
+        } else {
+            groups.push((1, line.to_string()));
+        }
+    }
+    let rows: Vec<String> = groups
+        .into_iter()
+        .map(|(n, s)| if count { format!("{n:7} {s}") } else { s })
+        .collect();
+    format_rows("uniq", json, false, limit, rows)
+}
+
+fn cmd_cut(args: &[String], stdin_override: Option<&str>, json: bool, limit: Option<usize>) -> CmdOutput {
+    let mut delim = '\t';
+    let mut field_spec = String::new();
+    let mut files = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "-d" {
+            i += 1;
+            let Some(d) = args.get(i).and_then(|s| s.chars().next()) else {
+                return CmdOutput::err("cut", json, 2, "USAGE_ERROR", "-d requires a delimiter");
+            };
+            delim = d;
+            i += 1;
+        } else if let Some(d) = args[i].strip_prefix("-d") {
+            let Some(ch) = d.chars().next() else {
+                return CmdOutput::err("cut", json, 2, "USAGE_ERROR", "-d requires a delimiter");
+            };
+            delim = ch;
+            i += 1;
+        } else if args[i] == "-f" {
+            i += 1;
+            let Some(f) = args.get(i) else {
+                return CmdOutput::err("cut", json, 2, "USAGE_ERROR", "-f requires field list");
+            };
+            field_spec = f.clone();
+            i += 1;
+        } else if let Some(f) = args[i].strip_prefix("-f") {
+            field_spec = f.to_string();
+            i += 1;
+        } else if args[i].starts_with('-') {
+            return CmdOutput::err("cut", json, 2, "USAGE_ERROR", &format!("unknown option `{}`", args[i]));
+        } else {
+            files.push(args[i].clone());
+            i += 1;
+        }
+    }
+    let fields = match parse_field_list(&field_spec) {
+        Ok(f) if !f.is_empty() => f,
+        _ => return CmdOutput::err("cut", json, 2, "USAGE_ERROR", "cut requires valid -f list"),
+    };
+    let content = match read_input(&files, stdin_override) {
+        Ok(s) => s,
+        Err(e) => return CmdOutput::err("cut", json, 1, "IO_ERROR", &e),
+    };
+    let mut rows = Vec::new();
+    for line in content.lines() {
+        let parts: Vec<&str> = line.split(delim).collect();
+        let selected: Vec<&str> = fields
+            .iter()
+            .filter_map(|&idx| parts.get(idx.saturating_sub(1)).copied())
+            .collect();
+        rows.push(selected.join(&delim.to_string()));
+    }
+    format_rows("cut", json, false, limit, rows)
+}
+
+fn parse_field_list(spec: &str) -> Result<Vec<usize>, String> {
+    let mut out = BTreeSet::new();
+    for piece in spec.split(',') {
+        if piece.is_empty() {
+            continue;
+        }
+        if let Some((a, b)) = piece.split_once('-') {
+            let start = a.parse::<usize>().map_err(|e| e.to_string())?;
+            let end = b.parse::<usize>().map_err(|e| e.to_string())?;
+            if start == 0 || end < start {
+                return Err("bad range".into());
+            }
+            for k in start..=end {
+                out.insert(k);
+            }
+        } else {
+            let k = piece.parse::<usize>().map_err(|e| e.to_string())?;
+            if k == 0 {
+                return Err("fields are 1-indexed".into());
+            }
+            out.insert(k);
+        }
+    }
+    Ok(out.into_iter().collect())
+}
+
+fn cmd_tr(args: &[String], stdin_override: Option<&str>, json: bool) -> CmdOutput {
+    let mut delete = false;
+    let mut sets = Vec::new();
+    for a in args {
+        if a == "-d" {
+            delete = true;
+        } else if a.starts_with('-') {
+            return CmdOutput::err("tr", json, 2, "USAGE_ERROR", &format!("unknown option `{a}`"));
+        } else {
+            sets.push(a.clone());
+        }
+    }
+    let content = match read_input(&[], stdin_override) {
+        Ok(s) => s,
+        Err(e) => return CmdOutput::err("tr", json, 1, "IO_ERROR", &e),
+    };
+    let out = if delete {
+        let Some(s1) = sets.first() else {
+            return CmdOutput::err("tr", json, 2, "USAGE_ERROR", "tr -d requires SET1");
+        };
+        let del: Vec<char> = expand_tr_set(s1);
+        content.chars().filter(|c| !del.contains(c)).collect()
+    } else if sets.len() == 2 {
+        let s1 = expand_tr_set(&sets[0]);
+        let s2 = expand_tr_set(&sets[1]);
+        if s2.is_empty() {
+            return CmdOutput::err("tr", json, 2, "USAGE_ERROR", "tr SET2 cannot be empty");
+        }
+        content
+            .chars()
+            .map(|c| {
+                if let Some(pos) = s1.iter().position(|&x| x == c) {
+                    s2.get(pos).or_else(|| s2.last()).copied().unwrap_or(c)
+                } else {
+                    c
+                }
+            })
+            .collect()
+    } else {
+        return CmdOutput::err("tr", json, 2, "USAGE_ERROR", "tr requires SET1 SET2 or -d SET1");
+    };
+    if json {
+        format_rows("tr", true, false, None, vec![out])
+    } else {
+        CmdOutput::ok_text(out)
+    }
+}
+
+fn expand_tr_set(s: &str) -> Vec<char> {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if i + 2 < chars.len() && chars[i + 1] == '-' && chars[i] <= chars[i + 2] {
+            for c in chars[i]..=chars[i + 2] {
+                out.push(c);
+            }
+            i += 3;
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn cmd_find(args: &[String], json: bool, limit: Option<usize>) -> CmdOutput {
+    let Some((root, rest)) = args.split_first() else {
+        return CmdOutput::err("find", json, 2, "USAGE_ERROR", "find requires a root path");
+    };
+    if root.starts_with('-') {
+        return CmdOutput::err("find", json, 2, "USAGE_ERROR", "find requires a root path first");
+    }
+    let mut filter_name: Option<String> = None;
+    let mut filter_type: Option<char> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "-name" => {
+                i += 1;
+                filter_name = rest.get(i).cloned();
+            }
+            "-type" => {
+                i += 1;
+                filter_type = rest.get(i).and_then(|s| s.chars().next());
+            }
+            other => {
+                return CmdOutput::err("find", json, 2, "USAGE_ERROR", &format!("unknown predicate `{other}`"));
+            }
+        }
+        i += 1;
+    }
+    let mut out = Vec::new();
+    if let Err(e) = walk_find(Path::new(root), filter_name.as_deref(), filter_type, &mut out) {
+        return CmdOutput::err("find", json, 1, "IO_ERROR", &e);
+    }
+    format_rows("find", json, false, limit, out)
+}
+
+fn walk_find(
+    path: &Path,
+    name: Option<&str>,
+    ty: Option<char>,
+    out: &mut Vec<String>,
+) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let ft = meta.file_type();
+    let kind_ch = if ft.is_symlink() {
+        'l'
+    } else if ft.is_dir() {
+        'd'
+    } else {
+        'f'
+    };
+    let name_ok = name.is_none_or(|n| path.file_name().and_then(|s| s.to_str()) == Some(n));
+    let type_ok = ty.is_none_or(|t| t == kind_ch);
+    if name_ok && type_ok {
+        out.push(path.display().to_string());
+    }
+    if ft.is_dir() {
+        let mut entries: Vec<_> = fs::read_dir(path)
+            .map_err(|e| format!("{}: {e}", path.display()))?
+            .filter_map(Result::ok)
+            .collect();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            walk_find(&e.path(), name, ty, out)?;
+        }
+    }
+    Ok(())
+}
+
+fn cmd_grep(args: &[String], stdin_override: Option<&str>, json: bool, limit: Option<usize>) -> CmdOutput {
+    let mut invert = false;
+    let mut line_no = false;
+    let mut count_only = false;
+    let mut pos = Vec::new();
+    for a in args {
+        match a.as_str() {
+            "-v" => invert = true,
+            "-n" => line_no = true,
+            "-c" => count_only = true,
+            s if s.starts_with('-') => {
+                return CmdOutput::err("grep", json, 2, "USAGE_ERROR", &format!("unknown option `{s}`"));
+            }
+            s => pos.push(s.to_string()),
+        }
+    }
+    let Some((pat, files)) = pos.split_first() else {
+        return CmdOutput::err("grep", json, 2, "USAGE_ERROR", "grep requires a pattern");
+    };
+    let content = match read_input(files, stdin_override) {
+        Ok(s) => s,
+        Err(e) => return CmdOutput::err("grep", json, 2, "IO_ERROR", &e),
+    };
+    let mut matches = Vec::new();
+    for (idx, line) in content.lines().enumerate() {
+        let hit = line.contains(pat.as_str());
+        if hit != invert {
+            if line_no {
+                matches.push(format!("{}:{line}", idx + 1));
+            } else {
+                matches.push(line.to_string());
+            }
+        }
+    }
+    let matched = !matches.is_empty();
+    let rows = if count_only {
+        vec![matches.len().to_string()]
+    } else {
+        matches
+    };
+    let mut res = format_rows("grep", json, false, limit, rows);
+    if !matched && !json {
+        res.exit_code = 1;
+    }
+    res
+}
+
+fn cmd_sha256sum(args: &[String], stdin_override: Option<&str>, json: bool) -> CmdOutput {
+    if args.iter().any(|a| a.starts_with('-') && a != "-") {
+        return CmdOutput::err("sha256sum", json, 2, "USAGE_ERROR", "unknown option");
+    }
+    let mut rows = Vec::new();
+    if args.is_empty() {
+        let data = match read_input(&[], stdin_override) {
+            Ok(s) => s,
+            Err(e) => return CmdOutput::err("sha256sum", json, 1, "IO_ERROR", &e),
+        };
+        rows.push(format!("{}  -", sha256_hex(data.as_bytes())));
+    } else {
+        for p in args {
+            let bytes = match fs::read(p) {
+                Ok(b) => b,
+                Err(e) => return CmdOutput::err("sha256sum", json, 1, "IO_ERROR", &format!("{p}: {e}")),
+            };
+            rows.push(format!("{}  {p}", sha256_hex(&bytes)));
+        }
+    }
+    format_rows("sha256sum", json, false, None, rows)
+}
+
+fn cmd_env(args: &[String], json: bool, limit: Option<usize>) -> CmdOutput {
+    if !args.is_empty() {
+        return CmdOutput::err("env", json, 2, "USAGE_ERROR", "env accepts no positional arguments here");
+    }
+    let mut rows: Vec<String> = env::vars().map(|(k, v)| format!("{k}={v}")).collect();
+    rows.sort();
+    format_rows("env", json, false, limit, rows)
+}
+
+fn cmd_du(args: &[String], json: bool) -> CmdOutput {
+    let mut target = PathBuf::from(".");
+    for a in args {
+        if a == "-s" || a == "-b" {
+            continue;
+        }
+        if a.starts_with('-') {
+            return CmdOutput::err("du", json, 2, "USAGE_ERROR", &format!("unknown option `{a}`"));
+        }
+        target = PathBuf::from(a);
+    }
+    let mut total: u64 = 0;
+    if let Err(e) = sum_bytes(&target, &mut total) {
+        return CmdOutput::err("du", json, 1, "IO_ERROR", &e);
+    }
+    format_rows("du", json, false, None, vec![format!("{total}\t{}", target.display())])
+}
+
+fn sum_bytes(path: &Path, total: &mut u64) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if meta.file_type().is_dir() {
+        for entry in fs::read_dir(path).map_err(|e| e.to_string())?.flatten() {
+            sum_bytes(&entry.path(), total)?;
+        }
+    } else {
+        *total = total.saturating_add(meta.len());
+    }
+    Ok(())
+}
+
+/// `fos-utils ssh` subcommand exercising `fos-3l7v` capability-gated SSH login & port-forward refusal.
+fn cmd_ssh(args: &[String], json: bool) -> CmdOutput {
+    let mut server = SshServerKind::FosSshd;
+    let mut principal = String::from("operator");
+    let mut forward_local: Option<u16> = None;
+    let mut grant_forward = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--server" => {
+                i += 1;
+                match args.get(i).map(String::as_str) {
+                    Some("fos-sshd") => server = SshServerKind::FosSshd,
+                    Some("openssh") => server = SshServerKind::OpenSshReference,
+                    other => {
+                        return CmdOutput::err(
+                            "ssh",
+                            json,
+                            2,
+                            "USAGE_ERROR",
+                            &format!("unknown server profile `{other:?}`"),
+                        );
+                    }
+                }
+            }
+            "--principal" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    principal = p.clone();
+                }
+            }
+            "-L" => {
+                i += 1;
+                let Some(port) = args.get(i).and_then(|s| s.parse::<u16>().ok()) else {
+                    return CmdOutput::err("ssh", json, 2, "USAGE_ERROR", "-L requires port");
+                };
+                forward_local = Some(port);
+            }
+            "--allow-forward" => grant_forward = true,
+            other => {
+                return CmdOutput::err("ssh", json, 2, "USAGE_ERROR", &format!("unknown option `{other}`"));
+            }
+        }
+        i += 1;
+    }
+
+    let mut caps = BTreeSet::new();
+    caps.insert(SshCap::LoginShell);
+    caps.insert(SshCap::ExecTyped);
+    if grant_forward {
+        caps.insert(SshCap::LocalPortForward);
+    }
+
+    let key = SshKeyKind::Ed25519 {
+        fingerprint: "SHA256:fos-ed25519-operator".into(),
+    };
+    let mut sess = match SshClientSession::connect(server, &principal, &key, None, caps, true) {
+        Ok(s) => s,
+        Err(e) => return CmdOutput::err("ssh", json, 1, "AUTH_REFUSED", &e.to_string()),
+    };
+    if let Some(port) = forward_local {
+        let req = ForwardRequest::Local {
+            bind_port: port,
+            target_host: "127.0.0.1".into(),
+            target_port: 8080,
+        };
+        if let Err(e) = sess.request_forward(&req) {
+            return CmdOutput::err("ssh", json, 3, "FORWARDING_CAPABILITY_REQUIRED", &e.to_string());
+        }
+    }
+    format_rows(
+        "ssh",
+        json,
+        false,
+        None,
+        vec![format!(
+            "connected={} principal={} forwards={}",
+            sess.server_banner, sess.principal, sess.active_forwards
+        )],
+    )
+}
