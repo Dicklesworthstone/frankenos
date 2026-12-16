@@ -58,6 +58,27 @@ fn fos_2hpa_fos_x5o8_challenge_summary_auth_replay_and_independent_reviewer() {
         b.submit_vote(&dup_reviewer),
         Err(ApprovalError::DependentReviewerRefused { .. })
     ));
+    // Regression: if a registered neutral spawner ITSELF proposes an operation, a reviewer
+    // directly spawned by that spawner MUST still be refused!
+    b.register_neutral_spawner("init.supervisor");
+    let ch_sup = b.issue_challenge("op-sup", "init.supervisor", "eff", "tgt", "comp", "n3", 12_000, 5_000);
+    let sup_child_vote = ApprovalVote {
+        operation_id: "op-sup".into(),
+        presented_compensation_summary: "comp".into(),
+        signed_challenge_digest: ch_sup.canonical_digest,
+        presence_nonce: "n3".into(),
+        reviewer: ReviewerIdentity {
+            principal_id: "child-of-init".into(),
+            controller_chain: vec!["console".into()],
+            spawner_id: "init.supervisor".into(),
+        },
+        approved: true,
+        cast_at_ms: 12_500,
+    };
+    assert!(matches!(
+        b.submit_vote(&sup_child_vote),
+        Err(ApprovalError::DependentReviewerRefused { .. })
+    ));
     let _ = fs::remove_dir_all(&dir);
 }
 

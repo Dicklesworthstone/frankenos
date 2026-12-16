@@ -213,12 +213,15 @@ impl ApprovalBroker {
                 reason: "reviewer is controlled by proposer".into(),
             });
         }
-        if !self.neutral_spawners.contains(&vote.reviewer.spawner_id)
-            && vote.reviewer.spawner_id == ch.proposer_id
-        {
+        if vote.reviewer.spawner_id == ch.proposer_id {
+            let reason = if self.neutral_spawners.contains(&vote.reviewer.spawner_id) {
+                "reviewer spawned directly by proposer (neutral spawner cannot self-approve via its child)"
+            } else {
+                "reviewer spawned directly by proposer"
+            };
             return Err(ApprovalError::DependentReviewerRefused {
                 reviewer: vote.reviewer.principal_id.clone(),
-                reason: "reviewer spawned directly by proposer".into(),
+                reason: reason.into(),
             });
         }
 

@@ -44,9 +44,21 @@ fn is_forbidden_live_path(path: &Path) -> bool {
     const LIVE_PREFIXES: &[&str] = &[
         "/var/run",
         "/private/var/run",
+        "/var/db",
+        "/private/var/db",
         "/run",
         "/etc",
         "/private/etc",
+        "/dev",
+        "/private/dev",
+        "/boot",
+        "/proc",
+        "/sys",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib64",
+        "/root",
         "/usr",
         "/System",
         "/Library",
@@ -69,6 +81,44 @@ fn is_forbidden_live_path(path: &Path) -> bool {
     false
 }
 
+/// Resolve the deepest existing ancestor of `path` via `fs::canonicalize` and re-attach
+/// the non-existent suffix so ancestor symlinks pointing at forbidden live host paths
+/// are detected BEFORE any directory creation or `chmod` occurs.
+fn pre_resolve_for_jail_check(path: &Path) -> Result<PathBuf, PlaneError> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| PlaneError::Io(e.to_string()))?
+            .join(path)
+    };
+    let mut existing = abs.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        if let Ok(meta) = fs::symlink_metadata(existing)
+            && meta.file_type().is_symlink()
+        {
+            return Err(PlaneError::LivePathForbidden(format!(
+                "dangling symlink in profile root: {}",
+                existing.display()
+            )));
+        }
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            break;
+        };
+        existing = parent;
+    }
+    let mut resolved = fs::canonicalize(existing).map_err(|e| PlaneError::Io(e.to_string()))?;
+    for seg in tail.into_iter().rev() {
+        resolved.push(seg);
+    }
+    Ok(resolved)
+}
+
 /// Strictly confines every hosted Witness, Depot, Atlas, and Unix-socket path
 /// to a private isolated `profile_root` directory (`fos-b327`).
 #[derive(Clone, Debug)]
@@ -78,8 +128,8 @@ pub struct ProfileJail {
 
 impl ProfileJail {
     pub fn open(root: &Path) -> Result<Self, PlaneError> {
-        if root.as_os_str().is_empty() {
-            return Err(PlaneError::LivePathForbidden("empty profile root".into()));
+        if root.as_os_str().is_empty() || root.to_string_lossy().contains('\0') {
+            return Err(PlaneError::LivePathForbidden("empty or nul profile root".into()));
         }
         for comp in root.components() {
             if matches!(comp, Component::ParentDir) {
@@ -93,6 +143,13 @@ impl ProfileJail {
             return Err(PlaneError::LivePathForbidden(format!(
                 "refused live host path: {}",
                 root.display()
+            )));
+        }
+        let pre_resolved = pre_resolve_for_jail_check(root)?;
+        if is_forbidden_live_path(&pre_resolved) {
+            return Err(PlaneError::LivePathForbidden(format!(
+                "symlinked live host path refused before creation: {}",
+                pre_resolved.display()
             )));
         }
         fs::create_dir_all(root).map_err(|e| PlaneError::Io(e.to_string()))?;

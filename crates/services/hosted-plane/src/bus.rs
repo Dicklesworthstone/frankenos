@@ -9,7 +9,7 @@ use crate::witness::{HostedWitness, PlaneError, ProfileJail, WitnessKind};
 use depotd::{Depot, ObjectKind, blake3_hex};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -241,6 +241,19 @@ impl HostedState {
             "session.register" | "depot.publish" | "lease.acquire" | "mail.send"
         ) && let Some(existing) = self.atlas.operations.get(op_id).cloned()
         {
+            if existing.principal != principal || existing.method != method {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "OP_ID_CONFLICT",
+                    "op_id already bound to a different principal or method",
+                    JsonValue::obj(vec![
+                        ("op_id", JsonValue::str_val(op_id)),
+                        ("effect_repeated", JsonValue::Bool(false)),
+                    ]),
+                ));
+            }
             match existing.state {
                 OpLifecycle::IntentOnly => {
                     return DispatchOutcome::Reply(Self::err_envelope(
@@ -1158,7 +1171,11 @@ fn spawn_listener(
                 Err(_) => continue,
             });
             let mut line = String::new();
-            let Ok(n) = reader.read_line(&mut line) else {
+            let Ok(n) = reader
+                .by_ref()
+                .take((MAX_FRAME_BYTES + 1) as u64)
+                .read_line(&mut line)
+            else {
                 continue;
             };
             if n == 0 || n > MAX_FRAME_BYTES {
@@ -1259,11 +1276,18 @@ fn roundtrip_unix(sock_path: &Path, payload: &JsonValue) -> Result<JsonValue, Pl
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     let n = reader
+        .by_ref()
+        .take((MAX_FRAME_BYTES + 1) as u64)
         .read_line(&mut line)
         .map_err(|e| PlaneError::TransportInterrupted(format!("read failed: {e}")))?;
     if n == 0 {
         return Err(PlaneError::TransportInterrupted(
             "peer closed Unix socket before sending reply".into(),
+        ));
+    }
+    if n > MAX_FRAME_BYTES {
+        return Err(PlaneError::TransportInterrupted(
+            "Unix socket reply exceeded MAX_FRAME_BYTES".into(),
         ));
     }
     parse_json(line.trim()).map_err(|e| PlaneError::TransportInterrupted(format!("bad json: {e}")))

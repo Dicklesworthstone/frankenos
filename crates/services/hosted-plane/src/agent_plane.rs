@@ -382,7 +382,12 @@ pub fn assemble_situation_capsule(
     let mut json_fields = Vec::new();
 
     for spec in specs {
-        let ev = if spec.capture_lost {
+        let ev = if caller_clearance < spec.required_clearance {
+            // Strictly omit secret value AND existence/staleness oracle (`FOS-INV-38`).
+            EpistemicValue::Withheld {
+                field_key: spec.key.clone(),
+            }
+        } else if spec.capture_lost {
             EpistemicValue::Unknown {
                 field_key: spec.key.clone(),
                 reason: "live_capture_lost".into(),
@@ -391,16 +396,16 @@ pub fn assemble_situation_capsule(
             EpistemicValue::Missing {
                 object_key: spec.key.clone(),
             }
-        } else if caller_clearance < spec.required_clearance {
-            // Strictly omit secret value (`FOS-INV-38`).
-            EpistemicValue::Withheld {
-                field_key: spec.key.clone(),
-            }
         } else if spec.observed_cut < current_cut {
             EpistemicValue::Stale {
                 field_key: spec.key.clone(),
                 observed_cut: spec.observed_cut,
                 current_cut,
+            }
+        } else if spec.observed_cut > current_cut {
+            EpistemicValue::Unknown {
+                field_key: spec.key.clone(),
+                reason: "observed_cut_ahead_of_witness".into(),
             }
         } else {
             EpistemicValue::Known(spec.value.clone())

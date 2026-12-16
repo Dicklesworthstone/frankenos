@@ -43,6 +43,22 @@ fn fos_b327_isolated_witness_depot_and_empty_atlas_rebuild() {
         Err(PlaneError::LivePathForbidden(_))
     ));
     assert!(matches!(
+        ProfileJail::open(Path::new("/dev/frankenos-test")),
+        Err(PlaneError::LivePathForbidden(_))
+    ));
+    assert!(matches!(
+        ProfileJail::open(Path::new("/boot/frankenos-test")),
+        Err(PlaneError::LivePathForbidden(_))
+    ));
+    // Ancestor symlink pointing to `/etc` MUST fail closed BEFORE `create_dir_all` / `chmod`!
+    let etc_link = dir.0.join("etc-ancestor-link");
+    std::os::unix::fs::symlink("/etc", &etc_link).expect("create ancestor symlink");
+    assert!(matches!(
+        ProfileJail::open(&etc_link.join("frankenos-should-never-create")),
+        Err(PlaneError::LivePathForbidden(_))
+    ));
+    let _ = fs::remove_file(&etc_link);
+    assert!(matches!(
         jail.resolve_rel("../escape.log"),
         Err(PlaneError::LivePathForbidden(_))
     ));
@@ -521,6 +537,44 @@ fn fos_go0s_interrupt_after_durable_intent_and_after_commit_reconcile_without_re
             .and_then(|d| d.get("execution_count"))
             .and_then(JsonValue::as_u64),
         Some(1)
+    );
+
+    // Regression: another principal or different method reusing `op-cut-commit` MUST fail closed
+    // with `OP_ID_CONFLICT` instead of replaying `agent-alpha`'s committed receipt!
+    let cross_principal = fos
+        .call(
+            "agent-beta",
+            true,
+            "op-cut-commit",
+            "lease.acquire",
+            JsonValue::obj(vec![("path", JsonValue::str_val("src/committed.rs"))]),
+        )
+        .expect("cross principal conflict");
+    assert_eq!(
+        cross_principal
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("OP_ID_CONFLICT")
+    );
+    let cross_method = fos
+        .call(
+            "agent-alpha",
+            true,
+            "op-cut-commit",
+            "mail.send",
+            JsonValue::obj(vec![
+                ("recipient", JsonValue::str_val("agent-beta")),
+                ("idempotency_key", JsonValue::str_val("idem-x")),
+            ]),
+        )
+        .expect("cross method conflict");
+    assert_eq!(
+        cross_method
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("OP_ID_CONFLICT")
     );
 
     // Verify durable Witness on disk contains OpIntent for op-cut-intent without OpCommit!

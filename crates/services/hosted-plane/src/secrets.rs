@@ -524,17 +524,19 @@ impl SecretsVault {
         mac_input.extend_from_slice(b"|");
         mac_input.extend_from_slice(req.payload_digest.as_bytes());
         let sig_hex = blake3_hex(&mac_input);
-        cred.remaining_uses -= 1;
-
+        let dst = req.destination.clone();
         self.record_audit(
             client_id,
             "secret.broker_sign",
-            &format!("signed:{secret_id}:v{version}:dst={}", req.destination),
+            &format!("signed:{secret_id}:v{version}:dst={dst}"),
         )?;
+        if let Some(cred) = self.refs.get_mut(&req.ref_id) {
+            cred.remaining_uses = cred.remaining_uses.saturating_sub(1);
+        }
         Ok(BrokerSignatureReceipt {
             secret_id,
             secret_version: version,
-            destination: req.destination.clone(),
+            destination: dst,
             session_binding: req.session_binding.clone(),
             signature_hex: sig_hex,
             posture: "BrokeredCustody".to_string(),
@@ -602,9 +604,11 @@ impl SecretsVault {
         if entry.revoked {
             return Err(SecretError::SecretRevoked(cred.secret_id.clone()));
         }
-        cred.remaining_uses -= 1;
         let receipt_id = format!("inject-ok:{}:v{}", cred.secret_id, entry.version);
         self.record_audit(client_id, "secret.broker_inject", &receipt_id)?;
+        if let Some(cred) = self.refs.get_mut(ref_id) {
+            cred.remaining_uses = cred.remaining_uses.saturating_sub(1);
+        }
         Ok(receipt_id)
     }
 
@@ -644,32 +648,36 @@ impl SecretsVault {
     }
 
     /// Scrub every raw and hex-encoded secret material from any diagnostic or
-    /// crash buffer (`fos-p148`, `FOS-INV-23`).
+    /// crash buffer (`fos-p148`, `FOS-INV-23`). Applies needles longest-first so
+    /// a shorter prefix/substring secret can never leave a longer secret's suffix
+    /// unredacted!
     pub fn scrub_text(&self, input: &str) -> (String, usize) {
-        let mut out = input.to_string();
-        let mut matches = 0usize;
+        let mut needles: Vec<(String, &'static str)> = Vec::new();
         for entry in self.secrets.values() {
             for sb in &entry.all_historical_materials {
                 if let Ok(as_utf8) = std::str::from_utf8(sb.as_slice())
                     && !as_utf8.is_empty()
-                    && out.contains(as_utf8)
                 {
-                    let count = out.matches(as_utf8).count();
-                    out = out.replace(as_utf8, "<REDACTED_NO_DUMP>");
-                    matches += count;
+                    needles.push((as_utf8.to_string(), "<REDACTED_NO_DUMP>"));
                 }
                 let hex = hex_bytes(sb.as_slice());
-                if !hex.is_empty() && out.contains(&hex) {
-                    let count = out.matches(&hex).count();
-                    out = out.replace(&hex, "<REDACTED_NO_DUMP_HEX>");
-                    matches += count;
+                if !hex.is_empty() {
+                    let hex_upper = hex.to_ascii_uppercase();
+                    needles.push((hex, "<REDACTED_NO_DUMP_HEX>"));
+                    needles.push((hex_upper, "<REDACTED_NO_DUMP_HEX>"));
                 }
-                let hex_upper = hex.to_ascii_uppercase();
-                if !hex_upper.is_empty() && out.contains(&hex_upper) {
-                    let count = out.matches(&hex_upper).count();
-                    out = out.replace(&hex_upper, "<REDACTED_NO_DUMP_HEX>");
-                    matches += count;
-                }
+            }
+        }
+        needles.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+        needles.dedup_by(|a, b| a.0 == b.0);
+
+        let mut out = input.to_string();
+        let mut matches = 0usize;
+        for (needle, replacement) in needles {
+            if out.contains(&needle) {
+                let count = out.matches(&needle).count();
+                out = out.replace(&needle, replacement);
+                matches += count;
             }
         }
         (out, matches)

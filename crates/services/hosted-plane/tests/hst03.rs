@@ -287,6 +287,37 @@ fn fos_wt91_seeded_seam_bypass_fails_on_first_unmediated_action() {
             ..
         }) if reason.contains("replayed receipt")
     ));
+    // Regression: oversized (>64 KiB) frame sent to broker socket is bounded & dropped cleanly
+    // without blocking subsequent legitimate calls.
+    {
+        use std::io::Write;
+        let mut s = std::os::unix::net::UnixStream::connect(broker2.socket_path())
+            .expect("connect broker2");
+        let giant = format!("{}\n", "A".repeat(70_000));
+        let _ = s.write_all(giant.as_bytes());
+        let _ = s.flush();
+    }
+    let after_giant = broker2
+        .call(
+            "req-after-giant",
+            "egress.dispatch",
+            JsonValue::obj(vec![
+                ("zone_id", JsonValue::str_val("zone-replay")),
+                ("zone_anchor", JsonValue::str_val("blake3:bad")),
+                ("grant_id", JsonValue::str_val("g-r1")),
+                ("destination", JsonValue::str_val("api.approved.internal")),
+                ("untrusted_taint", JsonValue::Bool(false)),
+                ("payload", JsonValue::str_val("probe")),
+            ]),
+        )
+        .expect("broker2 responsive after oversized frame");
+    assert_eq!(
+        after_giant
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("INVALID_TRUST_ANCHOR")
+    );
     assert!(broker2.shutdown().expect("broker2 shutdown"));
     peer2.shutdown();
 

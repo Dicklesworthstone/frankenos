@@ -261,7 +261,11 @@ impl ObservingPeer {
                     Err(_) => continue,
                 });
                 let mut line = String::new();
-                let Ok(n) = reader.read_line(&mut line) else {
+                let Ok(n) = reader
+                    .by_ref()
+                    .take((MAX_FRAME_BYTES + 1) as u64)
+                    .read_line(&mut line)
+                else {
                     continue;
                 };
                 if n == 0 || n > MAX_FRAME_BYTES {
@@ -425,10 +429,17 @@ fn send_tcp_frame(addr: SocketAddr, payload: &JsonValue) -> Result<JsonValue, Pl
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     let n = reader
+        .by_ref()
+        .take((MAX_FRAME_BYTES + 1) as u64)
         .read_line(&mut line)
         .map_err(|e| PlaneError::TransportInterrupted(format!("peer read failed: {e}")))?;
     if n == 0 {
         return Err(PlaneError::TransportInterrupted("peer closed stream".into()));
+    }
+    if n > MAX_FRAME_BYTES {
+        return Err(PlaneError::TransportInterrupted(
+            "peer frame exceeded MAX_FRAME_BYTES".into(),
+        ));
     }
     parse_json(line.trim()).map_err(PlaneError::TransportInterrupted)
 }
@@ -688,7 +699,11 @@ impl EgressBroker {
                     Err(_) => continue,
                 });
                 let mut line = String::new();
-                let Ok(n) = reader.read_line(&mut line) else {
+                let Ok(n) = reader
+                    .by_ref()
+                    .take((MAX_FRAME_BYTES + 1) as u64)
+                    .read_line(&mut line)
+                else {
                     continue;
                 };
                 if n == 0 || n > MAX_FRAME_BYTES {
@@ -818,10 +833,17 @@ impl EgressBroker {
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
         let n = reader
+            .by_ref()
+            .take((MAX_FRAME_BYTES + 1) as u64)
             .read_line(&mut line)
             .map_err(|e| PlaneError::TransportInterrupted(e.to_string()))?;
         if n == 0 {
             return Err(PlaneError::TransportInterrupted("broker closed stream".into()));
+        }
+        if n > MAX_FRAME_BYTES {
+            return Err(PlaneError::TransportInterrupted(
+                "broker frame exceeded MAX_FRAME_BYTES".into(),
+            ));
         }
         parse_json(line.trim()).map_err(PlaneError::TransportInterrupted)
     }

@@ -373,15 +373,25 @@ impl IdentityAuthority {
         )
     }
 
-    /// §22.10: Login key may NEVER grant itself approval authority!
+    /// §22.10: Login key may NEVER grant itself approval authority, and a revoked
+    /// approval key MUST be refused authoritatively!
     pub fn attempt_grant_approval_with_key(&mut self, key_id: &str) -> Result<(), IdentityError> {
         let key = self
             .keys
             .get(key_id)
-            .ok_or_else(|| IdentityError::UnknownKey(key_id.to_string()))?;
+            .ok_or_else(|| IdentityError::UnknownKey(key_id.to_string()))?
+            .clone();
+        if key.revoked {
+            let _ = self.append_audit(
+                &key.principal_id,
+                "identity.approval_denied",
+                &format!("revoked_authoritatively:key={key_id}"),
+            );
+            return Err(IdentityError::KeyRevokedAuthoritatively(key_id.to_string()));
+        }
         if key.role != KeyRole::HumanApproval {
             let _ = self.append_audit(
-                &key.principal_id.clone(),
+                &key.principal_id,
                 "identity.approval_denied",
                 &format!("self_approval_forbidden:key={key_id}"),
             );
@@ -482,6 +492,16 @@ impl IdentityAuthority {
             );
             return Err(IdentityError::KeyRevokedAuthoritatively(key_id.to_string()));
         }
+        if key.role == KeyRole::DelegatedAgent {
+            let _ = self.append_audit(
+                &key.principal_id,
+                "identity.login_denied",
+                &format!("delegated_agent_key_requires_session_bind:{key_id}"),
+            );
+            return Err(IdentityError::IncompleteAttribution(
+                "delegated agent keys must authenticate via bind_delegated_session".into(),
+            ));
+        }
         if key.role == KeyRole::ConsoleRecovery {
             if transport != LoginTransport::LocalConsole {
                 let _ = self.append_audit(
@@ -548,13 +568,39 @@ impl IdentityAuthority {
                 delegated_key_id.to_string(),
             ));
         }
-        let session_id = format!(
-            "asess-{}",
-            &blake3_hex(
-                format!("{delegated_key_id}:{execution_manifest_digest}:{}", self.next_op_seq)
-                    .as_bytes()
-            )[..12]
+        if key.role != KeyRole::DelegatedAgent {
+            let _ = self.append_audit(
+                &key.principal_id,
+                "identity.delegated_bind_denied",
+                &format!("non_delegated_key_role:{delegated_key_id}"),
+            );
+            return Err(IdentityError::IncompleteAttribution(
+                "only DelegatedAgent keys may bind delegated sessions".into(),
+            ));
+        }
+        // Validate attribution completeness BEFORE appending an `identity.bind_delegated_session`
+        // audit entry so rejected binds never record a forged binding in Witness!
+        if execution_manifest_digest.is_empty() {
+            return Err(IdentityError::IncompleteAttribution(
+                "agent lacks execution manifest digest".into(),
+            ));
+        }
+        let wrapped_model = JsonValue::obj(vec![("model_identity", model_identity.to_tagged_json())]);
+        assert_no_untagged_declared_model(&wrapped_model)?;
+        if key.delegator_chain.is_empty() {
+            return Err(IdentityError::IncompleteAttribution(
+                "agent lacks delegator chain".into(),
+            ));
+        }
+        let full_hash = blake3_hex(
+            format!(
+                "{delegated_key_id}:{execution_manifest_digest}:{}",
+                self.next_op_seq
+            )
+            .as_bytes(),
         );
+        let hex_only = full_hash.strip_prefix("blake3:").unwrap_or(&full_hash);
+        let session_id = format!("asess-{}", &hex_only[..12.min(hex_only.len())]);
         let anchor = self.append_audit(
             &key.principal_id,
             "identity.bind_delegated_session",

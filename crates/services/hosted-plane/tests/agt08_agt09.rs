@@ -171,6 +171,41 @@ fn fos_gy2p_fos_iqra_four_epistemic_states_and_live_capture_vs_old_receipt() {
     assert!(verify_capsule_receipt(&cap1));
     assert!(verify_capsule_receipt(&cap2));
 
+    // Regression: unauthorized caller querying absent or capture-lost Secret fields MUST still
+    // see `Withheld` (no existence/state oracle), and future `observed_cut > current_cut` MUST
+    // return `Unknown` rather than `Known`!
+    let extra_specs = vec![
+        CapsuleFieldSpec {
+            key: "absent_secret".into(),
+            required_clearance: Clearance::Secret,
+            present: false,
+            value: String::new(),
+            observed_cut: 2,
+            capture_lost: false,
+        },
+        CapsuleFieldSpec {
+            key: "lost_secret".into(),
+            required_clearance: Clearance::Secret,
+            present: true,
+            value: canary.into(),
+            observed_cut: 2,
+            capture_lost: true,
+        },
+        CapsuleFieldSpec {
+            key: "future_pub".into(),
+            required_clearance: Clearance::Public,
+            present: true,
+            value: "unverified-future".into(),
+            observed_cut: 99,
+            capture_lost: false,
+        },
+    ];
+    let cap3 = assemble_situation_capsule(&witness, Clearance::Public, &live2, 2, &extra_specs).unwrap();
+    assert_eq!(cap3.fields["absent_secret"].tag(), "Withheld");
+    assert_eq!(cap3.fields["lost_secret"].tag(), "Withheld");
+    assert_eq!(cap3.fields["future_pub"].tag(), "Unknown");
+    assert!(!String::from_utf8(cap3.canonical_bytes).unwrap().contains("unverified-future"));
+
     let _ = fs::remove_dir_all(&root);
 }
 

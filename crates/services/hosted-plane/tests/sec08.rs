@@ -51,6 +51,51 @@ fn fos_nffg_fos_6165_authoritative_revocation_delegation_recovery_and_epistemic_
         Err(hosted_plane::identity::IdentityError::DistinctKeysRequired)
     );
     auth.register_delegated_key("same-id", "del-1", "agent/x", "fp-del1").unwrap();
+    // Regression: DelegatedAgent key cannot authenticate via human `authenticate_key`, and
+    // human keys cannot bind delegated agent sessions; valid delegated session IDs strip `blake3:`!
+    let stale_atlas = hosted_plane::identity::StaleAtlasIdentityCache::default();
+    assert!(matches!(
+        auth.authenticate_key(
+            "del-1",
+            hosted_plane::identity::LoginTransport::RemoteNetwork,
+            None,
+            &stale_atlas,
+        ),
+        Err(hosted_plane::identity::IdentityError::IncompleteAttribution(_))
+    ));
+    assert!(matches!(
+        auth.bind_delegated_session(
+            "same-id",
+            "closure:sha256:m1",
+            hosted_plane::identity::ModelIdentity {
+                declared_model: "m".into(),
+                requested_at_broker: None,
+                local_verified_artifact_digest: None,
+            },
+        ),
+        Err(hosted_plane::identity::IdentityError::IncompleteAttribution(_))
+    ));
+    let bound = auth
+        .bind_delegated_session(
+            "del-1",
+            "closure:sha256:m1",
+            hosted_plane::identity::ModelIdentity {
+                declared_model: "m".into(),
+                requested_at_broker: None,
+                local_verified_artifact_digest: None,
+            },
+        )
+        .unwrap();
+    assert!(bound.session_id.starts_with("asess-"));
+    assert!(!bound.session_id.contains("blake3:"));
+    assert_eq!(bound.session_id.len(), "asess-".len() + 12);
+    // Revoked HumanApproval key MUST fail closed in `attempt_grant_approval_with_key`!
+    assert_eq!(auth.attempt_grant_approval_with_key("appr-id"), Ok(()));
+    auth.revoke_key("human/admin", "appr-id").unwrap();
+    assert_eq!(
+        auth.attempt_grant_approval_with_key("appr-id"),
+        Err(hosted_plane::identity::IdentityError::KeyRevokedAuthoritatively("appr-id".into()))
+    );
     auth.revoke_key("human/admin", "del-1").unwrap();
     assert_eq!(
         auth.register_delegated_key("same-id", "del-1", "agent/x", "fp-del2"),

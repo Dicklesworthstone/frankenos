@@ -55,6 +55,17 @@ fn fos_86nr_fos_p148_session_binding_rotation_revocation_and_canary_redaction() 
     let (scrubbed, hits) = v.scrub_text("leak OLD_SECRET_CANARY_991 and NEW_SECRET_CANARY_992");
     assert_eq!(hits, 2);
     assert!(!scrubbed.contains("OLD_SECRET_CANARY_991"));
+    // Regression: shorter secret registered alphabetically BEFORE a longer superstring secret
+    // MUST NOT leave the longer secret's suffix unredacted!
+    assert_eq!(v.add_secret(&op, "a_short", b"SUPER_TOK".to_vec()), Ok(1));
+    assert_eq!(
+        v.add_secret(&op, "z_long", b"SUPER_TOK_WITH_TAIL_8877".to_vec()),
+        Ok(1)
+    );
+    let (longest_scrubbed, longest_hits) = v.scrub_text("err: SUPER_TOK_WITH_TAIL_8877!");
+    assert_eq!(longest_hits, 1);
+    assert!(!longest_scrubbed.contains("WITH_TAIL_8877"));
+    assert_eq!(longest_scrubbed, "err: <REDACTED_NO_DUMP>!");
     v.revoke_secret(&op, "k1").unwrap();
     assert_eq!(
         v.add_secret(&op, "k1", b"RESURRECT".to_vec()),
