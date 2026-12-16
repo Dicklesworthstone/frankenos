@@ -239,6 +239,9 @@ impl<'a> Parser<'a> {
         let Some(slice) = self.bytes.get(self.pos..self.pos + 4) else {
             return Err("truncated unicode escape");
         };
+        if !slice.iter().all(u8::is_ascii_hexdigit) {
+            return Err("invalid hex digits");
+        }
         let s = std::str::from_utf8(slice).map_err(|_| "invalid hex escape")?;
         self.pos += 4;
         u16::from_str_radix(s, 16).map_err(|_| "invalid hex digits")

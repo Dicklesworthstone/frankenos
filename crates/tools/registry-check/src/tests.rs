@@ -1011,6 +1011,12 @@ fn real() {
             ),
             vec![2]
         );
+        assert_eq!(
+            scan_rust_unsafe_lines(
+                "core::arch::global_asm\n    !(\"nop\");\ncore::arch::global_asm /* hide */ !(\"nop\");\ncore::arch::naked_asm!(\"ret\");\n"
+            ),
+            vec![1, 3, 4]
+        );
         assert!(check_cargo_edges(&[]).is_err());
     }
 
@@ -1045,6 +1051,17 @@ fn real() {
         assert!(!is_allowed_cargo_edge(
             "fos-atlasd",
             "fos-drv-nvme",
+            "normal"
+        ));
+        assert!(!is_allowed_cargo_edge(
+            "fos-seam-hosted",
+            "fos-simdev",
+            "normal"
+        ));
+        assert!(!is_allowed_cargo_edge("fos-atlasd", "fos-frm11", "normal"));
+        assert!(!is_allowed_cargo_edge(
+            "fos-seam-hosted",
+            "fos-fuzz",
             "normal"
         ));
 
@@ -1657,6 +1674,7 @@ review_evidence = \"synthetic-reviewed-g2-proof-rustc-pin\"",
         let err = check_genmc_record_text(&deps, &padded_pin_json, false).unwrap_err();
         assert_eq!(err.key, "genmc-record");
         assert_eq!(err.reason, RegistryReason::ParseError);
+        assert!(crate::json::parse_object(r#"{"k":"\u+041"}"#).is_err());
     }
 
     #[test]
@@ -1972,6 +1990,90 @@ authorized_crates = ["core", "fos-nucleus-cap-api"]
         assert!(graft_rep.findings.iter().any(|f| {
             f.reason == PlacementReason::GraftPrivateKernelImport
                 && f.edge.contains("fos_nucleus_object::ObjectManager")
+        }));
+
+        // 4. Nested cfg(all(any(..., test, ...))), quoted `,test,`, inner `#![cfg(...)]` scope
+        //    pop imbalance, cfg_if!, standard expression macros, and `core::include!` cannot
+        //    hide unauthorized modules or private kernel/alloc paths.
+        let evasion_kernel = TargetPlacementUnit {
+            package: "fos-nucleus-region".to_owned(),
+            target_kind: "lib".to_owned(),
+            target_name: "fos_nucleus_region".to_owned(),
+            embedding: "Native".to_owned(),
+            target_triple: "x86_64-unknown-uefi".to_owned(),
+            expanded: false,
+            declared_deps: deps(&["fos_frame_sync", "fos_nucleus_object"]),
+            files: vec![SourceFileUnit {
+                rel_path: "crates/nucleus/fos-nucleus-region/src/lib.rs".to_owned(),
+                module_path: "crate".to_owned(),
+                source: r#"
+                    #[cfg(all(any(target_arch = "x86_64", test, unix)))]
+                    mod sneaky_all_any_test { pub fn a() {} }
+                    #[cfg(all(feature = "a,test,b"))]
+                    mod sneaky_quoted_test { pub fn b() {} }
+                    #[cfg(test)]
+                    mod legit_test_mod {
+                        #![cfg(unix)]
+                        fn inner() {}
+                    }
+                    pub mod after_inner_attr_policy;
+                    cfg_if! {
+                        if #[cfg(target_arch = "x86_64")] {
+                            pub mod warden;
+                        }
+                    }
+                "#
+                .to_owned(),
+            }],
+        };
+        let evasion_k_rep = check_workspace_placement(&manifest, &[evasion_kernel]);
+        assert!(!evasion_k_rep.passed());
+        let k_edges: Vec<&str> = evasion_k_rep
+            .findings
+            .iter()
+            .map(|f| f.edge.as_str())
+            .collect();
+        assert!(k_edges.contains(&"fos-nucleus-region::sneaky_all_any_test"));
+        assert!(k_edges.contains(&"fos-nucleus-region::sneaky_quoted_test"));
+        assert!(k_edges.contains(&"fos-nucleus-region::after_inner_attr_policy"));
+        assert!(k_edges.contains(&"fos-nucleus-region::warden"));
+
+        let evasion_graft = TargetPlacementUnit {
+            package: "fos-graft-core".to_owned(),
+            target_kind: "lib".to_owned(),
+            target_name: "fos_graft_core".to_owned(),
+            embedding: "Native".to_owned(),
+            target_triple: "x86_64-unknown-uefi".to_owned(),
+            expanded: false,
+            declared_deps: deps(&["fos_nucleus_cap_api"]),
+            files: vec![SourceFileUnit {
+                rel_path: "crates/graft/fos-graft-core/src/lib.rs".to_owned(),
+                module_path: "crate".to_owned(),
+                source: r#"
+                    pub fn sneaky() {
+                        let _ = vec![alloc::vec::Vec::<u8>::new()];
+                        assert_eq!(::fos_nucleus_object::ObjectManager::new().count(), 0);
+                        core::include!("hidden_core.rs");
+                    }
+                "#
+                .to_owned(),
+            }],
+        };
+        let evasion_g_rep = check_workspace_placement(&manifest, &[evasion_graft]);
+        assert!(!evasion_g_rep.passed());
+        assert!(
+            evasion_g_rep
+                .findings
+                .iter()
+                .any(|f| f.reason == PlacementReason::GraftAmbientAllocation)
+        );
+        assert!(evasion_g_rep.findings.iter().any(|f| {
+            f.reason == PlacementReason::GraftPrivateKernelImport
+                && f.edge.contains("fos_nucleus_object::ObjectManager")
+        }));
+        assert!(evasion_g_rep.findings.iter().any(|f| {
+            f.reason == PlacementReason::MacroBypassImport
+                && f.edge.contains("include!(hidden_core.rs)")
         }));
     }
 

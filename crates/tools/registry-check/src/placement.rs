@@ -876,16 +876,23 @@ fn tokenize_rust(source: &str) -> Vec<Token> {
             while i < len {
                 if bytes[i] == b'\\' && i + 1 < len {
                     let esc = bytes[i + 1];
-                    match esc {
-                        b'\n' => line += 1,
-                        b'n' => s.push('\n'),
-                        b'r' => s.push('\r'),
-                        b't' => s.push('\t'),
-                        b'\\' => s.push('\\'),
-                        b'"' => s.push('"'),
-                        _ => s.push(esc as char),
+                    if esc < 0x80 {
+                        match esc {
+                            b'\n' => line += 1,
+                            b'n' => s.push('\n'),
+                            b'r' => s.push('\r'),
+                            b't' => s.push('\t'),
+                            b'\\' => s.push('\\'),
+                            b'"' => s.push('"'),
+                            _ => s.push(esc as char),
+                        }
+                        i += 2;
+                    } else if let Some(ch) = source[i + 1..].chars().next() {
+                        s.push(ch);
+                        i += 1 + ch.len_utf8();
+                    } else {
+                        i += 2;
                     }
-                    i += 2;
                     continue;
                 }
                 if bytes[i] == b'\n' {
@@ -895,8 +902,15 @@ fn tokenize_rust(source: &str) -> Vec<Token> {
                     i += 1;
                     break;
                 }
-                s.push(bytes[i] as char);
-                i += 1;
+                if bytes[i] < 0x80 {
+                    s.push(bytes[i] as char);
+                    i += 1;
+                } else if let Some(ch) = source[i..].chars().next() {
+                    s.push(ch);
+                    i += ch.len_utf8();
+                } else {
+                    i += 1;
+                }
             }
             tokens.push(Token {
                 kind: TokKind::StrLit(s),
@@ -1083,18 +1097,105 @@ fn render_attr_tokens(tokens: &[Token]) -> String {
     out.trim().to_owned()
 }
 
+const MAX_CFG_PARSE_DEPTH: usize = 32;
+const MAX_MACRO_SCAN_DEPTH: usize = 32;
+
 fn is_cfg_test_expr(expr: &str) -> bool {
-    let compact: String = expr.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    if compact == "test" {
+    is_cfg_test_expr_inner(expr, 0)
+}
+
+fn is_cfg_test_expr_inner(expr: &str, depth: usize) -> bool {
+    if depth >= MAX_CFG_PARSE_DEPTH {
+        return false;
+    }
+    let trimmed = expr.trim();
+    if trimmed == "test" {
         return true;
     }
-    if let Some(inner) = compact
-        .strip_prefix("all(")
-        .and_then(|s| s.strip_suffix(')'))
-    {
-        return inner.split(',').any(|part| part == "test");
+    let Some(after_all) = trimmed.strip_prefix("all") else {
+        return false;
+    };
+    let after_all = after_all.trim_start();
+    let Some(rest) = after_all.strip_prefix('(') else {
+        return false;
+    };
+    let Some(inner) = rest.strip_suffix(')') else {
+        return false;
+    };
+    let bytes = inner.as_bytes();
+    let mut paren_depth = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut start = 0usize;
+    let mut parts = Vec::new();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'(' => paren_depth += 1,
+            b')' => {
+                if paren_depth == 0 {
+                    return false;
+                }
+                paren_depth -= 1;
+            }
+            b',' if paren_depth == 0 => {
+                parts.push(&inner[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
     }
-    false
+    if in_str || paren_depth != 0 {
+        return false;
+    }
+    parts.push(&inner[start..]);
+    parts
+        .into_iter()
+        .any(|part| is_cfg_test_expr_inner(part, depth + 1))
+}
+
+fn combine_cfg_expr(prev: Option<String>, next: String) -> String {
+    match prev {
+        Some(p) => format!("all({p}, {next})"),
+        None => next,
+    }
+}
+
+fn is_scannable_expr_macro(name: &str) -> bool {
+    matches!(
+        name,
+        "cfg_if"
+            | "vec"
+            | "format"
+            | "format_args"
+            | "print"
+            | "println"
+            | "eprint"
+            | "eprintln"
+            | "write"
+            | "writeln"
+            | "assert"
+            | "assert_eq"
+            | "assert_ne"
+            | "debug_assert"
+            | "debug_assert_eq"
+            | "debug_assert_ne"
+            | "matches"
+            | "panic"
+            | "todo"
+            | "unimplemented"
+            | "unreachable"
+    )
 }
 
 fn find_matching_delim(tokens: &[Token], open_idx: usize) -> Option<usize> {
@@ -1263,9 +1364,16 @@ struct ScopeEntry {
     is_mod_scope: bool,
 }
 
-fn active_cfg(scopes: &[ScopeEntry], pending_cfg: &Option<String>) -> (Option<String>, bool) {
+fn active_cfg(
+    file_scope: &ScopeEntry,
+    scopes: &[ScopeEntry],
+    pending_cfg: &Option<String>,
+) -> (Option<String>, bool) {
     let mut parts = Vec::new();
-    let mut in_test = false;
+    let mut in_test = file_scope.in_cfg_test;
+    if let Some(c) = &file_scope.cfg_gate {
+        parts.push(c.as_str());
+    }
     for s in scopes {
         if s.in_cfg_test {
             in_test = true;
@@ -1292,6 +1400,23 @@ fn active_cfg(scopes: &[ScopeEntry], pending_cfg: &Option<String>) -> (Option<St
 fn extract_file_facts(source: &str) -> FileFacts {
     let tokens = tokenize_rust(source);
     let mut facts = FileFacts::default();
+    extract_tokens_facts(&tokens, None, false, 0, 0, &mut facts);
+    facts
+}
+
+fn extract_tokens_facts(
+    tokens: &[Token],
+    base_cfg_gate: Option<String>,
+    base_in_cfg_test: bool,
+    base_mod_depth: usize,
+    macro_depth: usize,
+    facts: &mut FileFacts,
+) {
+    let mut file_scope = ScopeEntry {
+        cfg_gate: base_cfg_gate,
+        in_cfg_test: base_in_cfg_test,
+        is_mod_scope: false,
+    };
     let mut scopes: Vec<ScopeEntry> = Vec::new();
     let mut pending_cfg: Option<String> = None;
     let mut pending_path: Option<String> = None;
@@ -1317,7 +1442,7 @@ fn extract_file_facts(source: &str) -> FileFacts {
                     kind: TokKind::LBracket,
                     ..
                 })
-            ) && let Some(end_bracket) = find_matching_delim(&tokens, bracket_idx)
+            ) && let Some(end_bracket) = find_matching_delim(tokens, bracket_idx)
             {
                 let inner = &tokens[bracket_idx + 1..end_bracket];
                 if !inner.is_empty() {
@@ -1334,16 +1459,15 @@ fn extract_file_facts(source: &str) -> FileFacts {
                         let expr = render_attr_tokens(&inner[2..rp]);
                         if is_inner {
                             let is_test = is_cfg_test_expr(&expr);
-                            scopes.push(ScopeEntry {
-                                cfg_gate: if is_test { None } else { Some(expr) },
-                                in_cfg_test: is_test,
-                                is_mod_scope: false,
-                            });
+                            let target_scope = scopes.last_mut().unwrap_or(&mut file_scope);
+                            if is_test {
+                                target_scope.in_cfg_test = true;
+                            } else {
+                                let prev = target_scope.cfg_gate.take();
+                                target_scope.cfg_gate = Some(combine_cfg_expr(prev, expr));
+                            }
                         } else {
-                            pending_cfg = Some(match pending_cfg.take() {
-                                Some(prev) => format!("{prev} && {expr}"),
-                                None => expr,
-                            });
+                            pending_cfg = Some(combine_cfg_expr(pending_cfg.take(), expr));
                         }
                     } else if !is_inner
                         && is_ident(inner.first(), "path")
@@ -1400,7 +1524,7 @@ fn extract_file_facts(source: &str) -> FileFacts {
                     kind: TokKind::LParen,
                     ..
                 })
-            ) && let Some(rp) = find_matching_delim(&tokens, next)
+            ) && let Some(rp) = find_matching_delim(tokens, next)
             {
                 // `pub(crate)` / `pub(super)` / `pub(in ...)` is restricted visibility,
                 // not an unrestricted crate-surface re-export, though still tracked!
@@ -1428,7 +1552,7 @@ fn extract_file_facts(source: &str) -> FileFacts {
         {
             let mname = mname.clone();
             let line = *line;
-            let (cfg_gate, in_cfg_test) = active_cfg(&scopes, &pending_cfg);
+            let (cfg_gate, in_cfg_test) = active_cfg(&file_scope, &scopes, &pending_cfg);
             let mut end_idx = i + 3;
             let mut idents = Vec::new();
             if matches!(
@@ -1437,7 +1561,7 @@ fn extract_file_facts(source: &str) -> FileFacts {
                     kind: TokKind::LBrace | TokKind::LParen | TokKind::LBracket,
                     ..
                 })
-            ) && let Some(close) = find_matching_delim(&tokens, i + 3)
+            ) && let Some(close) = find_matching_delim(tokens, i + 3)
             {
                 for tok in &tokens[i + 4..close] {
                     if let TokKind::Ident(id) = &tok.kind {
@@ -1471,7 +1595,7 @@ fn extract_file_facts(source: &str) -> FileFacts {
         {
             let mname = mname.clone();
             let line = *line;
-            let (cfg_gate, in_cfg_test) = active_cfg(&scopes, &pending_cfg);
+            let (cfg_gate, in_cfg_test) = active_cfg(&file_scope, &scopes, &pending_cfg);
             let is_inline = matches!(
                 tokens.get(i + 2),
                 Some(Token {
@@ -1479,7 +1603,8 @@ fn extract_file_facts(source: &str) -> FileFacts {
                     ..
                 })
             );
-            let enclosing_mod_depth = scopes.iter().filter(|s| s.is_mod_scope).count();
+            let enclosing_mod_depth =
+                base_mod_depth + scopes.iter().filter(|s| s.is_mod_scope).count();
             facts.mods.push(ParsedModDecl {
                 name: mname,
                 is_pub: pending_pub,
@@ -1526,7 +1651,7 @@ fn extract_file_facts(source: &str) -> FileFacts {
         {
             let cname = cname.clone();
             let line = *line;
-            let (cfg_gate, in_cfg_test) = active_cfg(&scopes, &pending_cfg);
+            let (cfg_gate, in_cfg_test) = active_cfg(&file_scope, &scopes, &pending_cfg);
             let mut next = i + 3;
             let mut alias = None;
             if is_ident(tokens.get(next), "as") {
@@ -1567,9 +1692,9 @@ fn extract_file_facts(source: &str) -> FileFacts {
         // `use ...;`
         if is_ident(tokens.get(i), "use") {
             let line = tokens[i].line;
-            let (cfg_gate, in_cfg_test) = active_cfg(&scopes, &pending_cfg);
+            let (cfg_gate, in_cfg_test) = active_cfg(&file_scope, &scopes, &pending_cfg);
             let next = parse_use_tree(
-                &tokens,
+                tokens,
                 i + 1,
                 &[],
                 false,
@@ -1612,48 +1737,23 @@ fn extract_file_facts(source: &str) -> FileFacts {
                     ..
                 })
             )
-            && let Some(close) = find_matching_delim(&tokens, i + 2)
+            && let Some(close) = find_matching_delim(tokens, i + 2)
         {
             let mname = mname.clone();
             let line = tokens[i].line;
-            let (cfg_gate, in_cfg_test) = active_cfg(&scopes, &pending_cfg);
+            let (cfg_gate, in_cfg_test) = active_cfg(&file_scope, &scopes, &pending_cfg);
             let inner = &tokens[i + 3..close];
-            if mname == "include" {
-                let inc_path = inner.iter().find_map(|t| match &t.kind {
-                    TokKind::StrLit(s) => Some(s.clone()),
-                    _ => None,
-                });
-                facts.macros.push(ParsedMacroFact {
-                    kind: "include".to_owned(),
-                    name: mname,
-                    referenced_idents: Vec::new(),
-                    included_path: inc_path,
-                    cfg_gate,
-                    in_cfg_test,
-                    line,
-                });
-            } else {
-                let idents: Vec<String> = inner
-                    .iter()
-                    .filter_map(|t| match &t.kind {
-                        TokKind::Ident(id) => Some(id.clone()),
-                        _ => None,
-                    })
-                    .collect();
-                if !idents.is_empty() {
-                    facts.macros.push(ParsedMacroFact {
-                        kind: "macro_call".to_owned(),
-                        name: mname,
-                        referenced_idents: idents,
-                        included_path: None,
-                        cfg_gate,
-                        in_cfg_test,
-                        line,
-                    });
-                }
-            }
-            // Still scan inside normal macro invocations like `cfg_if!` or `vec!`, so advance past `!` only if it's `cfg_if`;
-            // otherwise skip the invocation tokens after recording them.
+            let cur_mod_depth = base_mod_depth + scopes.iter().filter(|s| s.is_mod_scope).count();
+            record_macro_invocation(
+                mname,
+                inner,
+                cfg_gate,
+                in_cfg_test,
+                cur_mod_depth,
+                macro_depth,
+                line,
+                facts,
+            );
             pending_cfg = None;
             pending_path = None;
             pending_pub = false;
@@ -1684,7 +1784,7 @@ fn extract_file_facts(source: &str) -> FileFacts {
             )
         {
             let line = *line;
-            let (cfg_gate, in_cfg_test) = active_cfg(&scopes, &pending_cfg);
+            let (cfg_gate, in_cfg_test) = active_cfg(&file_scope, &scopes, &pending_cfg);
             let mut segs = vec![first_seg.clone()];
             let mut k = first_ident_idx + 1;
             while matches!(
@@ -1705,13 +1805,52 @@ fn extract_file_facts(source: &str) -> FileFacts {
                     break;
                 }
             }
+            let last_seg = segs.last().cloned();
             facts.qualified_paths.push(ParsedQualifiedPath {
                 leading_colons,
                 segments: segs,
-                cfg_gate,
+                cfg_gate: cfg_gate.clone(),
                 in_cfg_test,
                 line,
             });
+            // Also catch path-qualified macro invocations like `core::include!("...")`
+            // or `core::assert_eq!(::fos_nucleus_object::..., 0)`.
+            if let Some(mname) = last_seg
+                && matches!(
+                    tokens.get(k),
+                    Some(Token {
+                        kind: TokKind::Bang,
+                        ..
+                    })
+                )
+                && matches!(
+                    tokens.get(k + 1),
+                    Some(Token {
+                        kind: TokKind::LParen | TokKind::LBrace | TokKind::LBracket,
+                        ..
+                    })
+                )
+                && let Some(close) = find_matching_delim(tokens, k + 1)
+            {
+                let inner = &tokens[k + 2..close];
+                let cur_mod_depth =
+                    base_mod_depth + scopes.iter().filter(|s| s.is_mod_scope).count();
+                record_macro_invocation(
+                    mname,
+                    inner,
+                    cfg_gate,
+                    in_cfg_test,
+                    cur_mod_depth,
+                    macro_depth,
+                    line,
+                    facts,
+                );
+                pending_cfg = None;
+                pending_path = None;
+                pending_pub = false;
+                i = close + 1;
+                continue;
+            }
             i = k;
             continue;
         }
@@ -1729,8 +1868,66 @@ fn extract_file_facts(source: &str) -> FileFacts {
 
         i += 1;
     }
+}
 
-    facts
+#[allow(clippy::too_many_arguments)]
+fn record_macro_invocation(
+    mname: String,
+    inner: &[Token],
+    cfg_gate: Option<String>,
+    in_cfg_test: bool,
+    cur_mod_depth: usize,
+    macro_depth: usize,
+    line: u64,
+    facts: &mut FileFacts,
+) {
+    if mname == "include" {
+        let inc_path = inner.iter().find_map(|t| match &t.kind {
+            TokKind::StrLit(s) => Some(s.clone()),
+            _ => None,
+        });
+        facts.macros.push(ParsedMacroFact {
+            kind: "include".to_owned(),
+            name: mname,
+            referenced_idents: Vec::new(),
+            included_path: inc_path,
+            cfg_gate,
+            in_cfg_test,
+            line,
+        });
+        return;
+    }
+    if is_scannable_expr_macro(&mname) {
+        if macro_depth < MAX_MACRO_SCAN_DEPTH {
+            extract_tokens_facts(
+                inner,
+                cfg_gate,
+                in_cfg_test,
+                cur_mod_depth,
+                macro_depth + 1,
+                facts,
+            );
+        }
+        return;
+    }
+    let idents: Vec<String> = inner
+        .iter()
+        .filter_map(|t| match &t.kind {
+            TokKind::Ident(id) => Some(id.clone()),
+            _ => None,
+        })
+        .collect();
+    if !idents.is_empty() {
+        facts.macros.push(ParsedMacroFact {
+            kind: "macro_call".to_owned(),
+            name: mname,
+            referenced_idents: idents,
+            included_path: None,
+            cfg_gate,
+            in_cfg_test,
+            line,
+        });
+    }
 }
 
 // ---------------------------------------------------------------------------

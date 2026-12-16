@@ -554,7 +554,14 @@ enum CrateFamily {
 fn classify_package(name: &str) -> CrateFamily {
     match name {
         "fos-reference" => CrateFamily::Reference,
-        "fos-lab" | "fos-vlab" | "fos-refine" | "fos-mir-gate" => CrateFamily::Lab,
+        "fos-lab"
+        | "fos-vlab"
+        | "fos-refine"
+        | "fos-mir-gate"
+        | "fos-fuzz"
+        | "fos-frm11"
+        | "fos-simdev"
+        | "fos-oracle-readiness" => CrateFamily::Lab,
         "fos-nucleus-cap-api" => CrateFamily::NucleusCapApi,
         "fos-frame-unwind" | "fos-drv-kit" => CrateFamily::SysOrSeam,
         "fos-frame" | "fos-frame-api" | "fos-frame-sync" | "fos-frame-mm" | "fos-frame-x86_64"
@@ -760,16 +767,11 @@ pub fn scan_rust_unsafe_lines(source: &str) -> Vec<u64> {
             while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
-            if &bytes[start..i] == b"unsafe" {
+            let ident = &bytes[start..i];
+            if ident == b"unsafe"
+                || ((ident == b"global_asm" || ident == b"naked_asm") && followed_by_bang(bytes, i))
+            {
                 hits.push(line);
-            } else if &bytes[start..i] == b"global_asm" {
-                let mut k = i;
-                while k < len && matches!(bytes[k], b' ' | b'\t') {
-                    k += 1;
-                }
-                if k < len && bytes[k] == b'!' {
-                    hits.push(line);
-                }
             }
             continue;
         }
@@ -777,6 +779,39 @@ pub fn scan_rust_unsafe_lines(source: &str) -> Vec<u64> {
     }
 
     hits
+}
+
+fn followed_by_bang(bytes: &[u8], mut k: usize) -> bool {
+    let len = bytes.len();
+    while k < len {
+        match bytes[k] {
+            b' ' | b'\t' | b'\r' | b'\n' => k += 1,
+            b'/' if k + 1 < len && bytes[k + 1] == b'/' => {
+                k += 2;
+                while k < len && bytes[k] != b'\n' {
+                    k += 1;
+                }
+            }
+            b'/' if k + 1 < len && bytes[k + 1] == b'*' => {
+                let mut depth = 1usize;
+                k += 2;
+                while k < len && depth > 0 {
+                    if bytes[k] == b'/' && k + 1 < len && bytes[k + 1] == b'*' {
+                        depth += 1;
+                        k += 2;
+                    } else if bytes[k] == b'*' && k + 1 < len && bytes[k + 1] == b'/' {
+                        depth -= 1;
+                        k += 2;
+                    } else {
+                        k += 1;
+                    }
+                }
+            }
+            b'!' => return true,
+            _ => return false,
+        }
+    }
+    false
 }
 
 fn skip_raw_string(bytes: &[u8], start: usize) -> Option<(usize, u64)> {
