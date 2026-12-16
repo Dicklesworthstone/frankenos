@@ -131,7 +131,9 @@ impl<'a> Parser<'a> {
             }
             self.pos += 1;
             let val = self.parse_value(depth)?;
-            map.insert(key, val);
+            if map.insert(key, val).is_some() {
+                return Err("duplicate object key".to_owned());
+            }
             self.skip_ws();
             match self.peek() {
                 Some(b',') => self.pos += 1,
@@ -236,8 +238,11 @@ impl<'a> Parser<'a> {
         if self.pos + 4 > self.bytes.len() {
             return Err("truncated \\u escape".to_owned());
         }
-        let s = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-            .map_err(|_| "invalid hex escape".to_owned())?;
+        let slice = &self.bytes[self.pos..self.pos + 4];
+        if !slice.iter().all(u8::is_ascii_hexdigit) {
+            return Err("invalid hex digits".to_owned());
+        }
+        let s = std::str::from_utf8(slice).map_err(|_| "invalid hex escape".to_owned())?;
         self.pos += 4;
         u16::from_str_radix(s, 16).map_err(|_| "invalid hex digits".to_owned())
     }

@@ -715,6 +715,16 @@ fn stored_record_goes_stale_when_mir_compiler_or_proof_inputs_change() {
         stale_fields(&incomplete, &base),
         Err("IncompleteExpectedRecord")
     );
+    let dup_key = stored.replacen(
+        "\"verdict\":\"bounded-clean\"",
+        "\"verdict\":\"violation\",\"verdict\":\"bounded-clean\"",
+        1,
+    );
+    assert_eq!(
+        stale_fields(&dup_key, &base),
+        Err("MalformedExpectedRecord")
+    );
+    assert!(json::parse(r#"{"k":"\u+041"}"#).is_err());
 
     // Stored values are untrusted: rendered without whitespace or control
     // characters and bounded.

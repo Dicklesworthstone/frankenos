@@ -103,6 +103,10 @@ pub enum MirStmt {
         src: usize,
         span: Span,
     },
+    AssignOther {
+        dst: usize,
+        span: Option<Span>,
+    },
     StorageDead {
         local: usize,
     },
@@ -786,6 +790,10 @@ fn parse_stmt(code: &str, span: &Span, strip_prefix: &str) -> MirStmt {
                 span: span.clone(),
             };
         }
+        return MirStmt::AssignOther {
+            dst,
+            span: (span.line > 0).then(|| span.clone()),
+        };
     }
     MirStmt::Other {
         span: (span.line > 0).then(|| span.clone()),

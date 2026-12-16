@@ -463,6 +463,75 @@ pub fn portable_ffi_caller() {
         ffi_pass.findings
     );
 
+    // 4. Overwriting or branching a local fn pointer from a known safe item to an unknown
+    //    parameter must fail closed as IndirectCall, never stick to the earlier safe fn item.
+    let overwrite_src = write_file(
+        &dir,
+        "overwrite_indirect.rs",
+        r#"
+fn safe_noop() {}
+
+pub fn invoke_overwritten(cb: fn(), take_cb: bool) {
+    let mut fp: fn() = safe_noop;
+    if take_cb {
+        fp = cb;
+    }
+    fp();
+}
+"#,
+    );
+    let overwrite_report = verify_source(&GateConfig {
+        source_path: overwrite_src,
+        package: "fos-service-demo".into(),
+        ..GateConfig::default()
+    })
+    .expect("overwritten indirect check must run");
+    assert!(
+        overwrite_report
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::UnresolvedOpaqueEdge && f.detail.contains("kind=IndirectCall")),
+        "overwritten fn pointer must fail closed: {:?}",
+        overwrite_report.findings
+    );
+
+    // 5. Cross-directory ledger path with matching basename must not satisfy another module's site,
+    //    and unescaped TOML string quotes must be rejected.
+    let multi_ledger = fos_mir_gate::ledger::parse_unsafe_ledger_toml(
+        r#"
+schema = 1
+[[sites]]
+id = "SITE-A"
+package = "fos-frame-mm"
+target_kind = "lib"
+target_name = "fos_frame_mm"
+path = "crates/frame/fos-frame-mm/src/a/mod.rs"
+line = 42
+"#,
+    )
+    .expect("valid ledger");
+    let multi_policy = fos_mir_gate::ledger::PolicyInputs {
+        ledger_sites: multi_ledger,
+        ..fos_mir_gate::ledger::PolicyInputs::default()
+    };
+    assert!(
+        multi_policy
+            .find_ledger_site("fos-frame-mm", "lib", "fos_frame_mm", "src/b/mod.rs", 42)
+            .is_none(),
+        "cross-directory basename match must fail closed"
+    );
+    assert!(
+        multi_policy
+            .find_ledger_site("fos-frame-mm", "lib", "fos_frame_mm", "src/a/mod.rs", 42)
+            .is_some()
+    );
+    assert!(
+        fos_mir_gate::ledger::parse_unsafe_ledger_toml(
+            "schema = 1\n[[sites]]\nid = \"bad\" \"quote\"\n"
+        )
+        .is_err()
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -602,6 +671,53 @@ pub fn leaks_guard(a: &LockA) {
             .any(|f| f.rule == Rule::LockNotReleased && f.detail.contains("lock=LockA")),
         "expected LockNotReleased finding: {:?}",
         leak_report.findings
+    );
+
+    // 4. Opaque indirect call summary declaring `lock:LockA` while holding `LockB`
+    //    must participate in cycle detection against `LockA -> LockB`.
+    let opaque_lock_src = write_file(
+        &dir,
+        "opaque_lock_inv.rs",
+        r#"
+pub struct LockA;
+pub struct LockB;
+pub struct Guard<'a, T>(&'a T);
+impl<T> Drop for Guard<'_, T> {
+    fn drop(&mut self) {}
+}
+impl LockA { pub fn lock(&self) -> Guard<'_, Self> { Guard(self) } }
+impl LockB { pub fn lock(&self) -> Guard<'_, Self> { Guard(self) } }
+
+pub fn path_ab(a: &LockA, b: &LockB) {
+    let _ga = a.lock();
+    let _gb = b.lock();
+}
+
+pub fn path_ba_via_indirect(b: &LockB, cb: fn()) {
+    let _gb = b.lock();
+    cb();
+}
+"#,
+    );
+    let opaque_lock_sum = write_file(
+        &dir,
+        "opaque_lock_summaries.tsv",
+        "IndirectCall\t*\tlock:LockA\n",
+    );
+    let opaque_lock_report = verify_source(&GateConfig {
+        source_path: opaque_lock_src,
+        package: "fos-nucleus-lock".into(),
+        summaries_tsv_path: Some(opaque_lock_sum),
+        ..GateConfig::default()
+    })
+    .expect("opaque indirect lock inversion must run");
+    assert!(
+        opaque_lock_report
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::LockOrderInversion),
+        "expected LockOrderInversion via indirect summary: {:?}",
+        opaque_lock_report.findings
     );
 
     let _ = fs::remove_dir_all(&dir);

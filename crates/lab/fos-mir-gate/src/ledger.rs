@@ -99,7 +99,7 @@ impl PolicyInputs {
     }
 
     /// Look up a matching ledger row for `(package, target_kind, target_name)` at
-    /// either the exact path or matching path suffix/basename and line number.
+    /// either the exact path or a path-boundary suffix match and line number.
     pub fn find_ledger_site(
         &self,
         package: &str,
@@ -109,7 +109,6 @@ impl PolicyInputs {
         line: u64,
     ) -> Option<&LedgerSite> {
         let norm = normalize_rel_path(rel_path);
-        let base = path_basename(&norm);
         self.ledger_sites.iter().find(|site| {
             if site.package != package
                 || site.target_kind != target_kind
@@ -122,7 +121,6 @@ impl PolicyInputs {
             site_norm == norm
                 || site_norm.ends_with(&format!("/{norm}"))
                 || norm.ends_with(&format!("/{site_norm}"))
-                || path_basename(&site_norm) == base
         })
     }
 }
@@ -462,6 +460,8 @@ fn parse_toml_scalar(raw: &str, line_no: usize) -> Result<String, String> {
                     Some('t') => out.push('\t'),
                     _ => return Err(format!("unsupported TOML escape at line {line_no}")),
                 }
+            } else if ch == '"' {
+                return Err(format!("unescaped quote in TOML string at line {line_no}"));
             } else {
                 out.push(ch);
             }
