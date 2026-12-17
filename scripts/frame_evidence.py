@@ -41,6 +41,8 @@ CASES = {
         ("fos-n2tl3-x86_64-granule", "bad-page", "q35", Q35, ("loader", "reason=unsupported_granule")),
         *((f"fos-bx7y4-x86_64-loaded-{key}", "loaded-" + key, "q35", Q35, ("ready", "reason=" + reason))
           for key, reason in LOADED_DEFECTS),
+        # fos-lbmwn: BOOT.CFG supervise=restart, with the usual ready record.
+        ("fos-lbmwn-x86_64-kill-restart", "restart", "q35", Q35, None),
         *((f"fos-n2tl3-x86_64-{key}", key, "q35", Q35, ("loader", "reason=" + reason))
           for key, reason in SIGNED_REFUSALS),
     ),
@@ -61,6 +63,7 @@ CASES = {
         ("fos-n2tl3-foreign-isa", "foreign-isa", VIRT, "max", ("loader", "reason=boot_info_isa")),
         *((f"fos-bx7y4-aarch64-loaded-{key}", "loaded-" + key, VIRT, "max", ("ready", "reason=" + reason))
           for key, reason in LOADED_DEFECTS),
+        ("fos-lbmwn-aarch64-kill-restart", "restart", VIRT, "max", None),
         *((f"fos-n2tl3-aarch64-{key}", key, VIRT, "max", ("loader", "reason=" + reason))
           for key, reason in SIGNED_REFUSALS),
     ),

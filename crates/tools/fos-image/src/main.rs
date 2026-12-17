@@ -2,7 +2,8 @@
 //!
 //! Commands:
 //!   fos-image build --arch <x86_64|aarch64> --out <path> [--lock <path>] [--init <path>]
-//!   fos-image verify --image <path> --arch <x86_64|aarch64> [--expected-layout <hex>] [--expected-init <hex>]
+//!   fos-image build --arch <x86_64|aarch64> --out <path> --qemu-esp <path> --expected-esp <hex>
+//!   fos-image verify --image <path> --arch <x86_64|aarch64> [--expected-layout <hex>] [--expected-init <hex>] [--expected-esp <hex>]
 //!   fos-image rel01 <case-id>
 //!   fos-image rel01-g3 <case-id|all>
 //!   fos-image sta08 <case-id|all>
@@ -17,11 +18,13 @@ use std::process::ExitCode;
 
 use fos_image::bootfs::{MAX_INIT_BYTES, hex_encode};
 use fos_image::candidate::{
-    Arch, ImageBuildSpec, Installation, VerifyError, build_guest_image, build_update,
-    verify_candidate_image,
+    Arch, ImageBuildSpec, Installation, VerifyError, build_guest_image, build_qemu_image,
+    build_update, verify_candidate_image,
 };
 use fos_image::ed25519_sign::public_key_from_seed;
-use fos_image::gpt::{LayoutError, default_partition_specs, validate_gpt_image, write_gpt_tables};
+use fos_image::gpt::{
+    LayoutError, QEMU_ESP_BYTES, default_partition_specs, validate_gpt_image, write_gpt_tables,
+};
 use fos_image::installer::validate_disposable_target;
 use fos_image::journal::{ColdUpdateJournal, DebitOutcome, JournalError, SlotId};
 use fos_image::update::{
@@ -93,21 +96,21 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-fn read_init(path: &Path) -> Result<Vec<u8>, String> {
-    let read_error = |e| format!("read init {}: {e}", path.display());
+fn read_artifact(path: &Path, flag: &str, limit: usize) -> Result<Vec<u8>, String> {
+    let read_error = |e| format!("read {flag} {}: {e}", path.display());
     let metadata = fs::metadata(path).map_err(read_error)?;
-    if !metadata.is_file() || !(1..=MAX_INIT_BYTES as u64).contains(&metadata.len()) {
+    if !metadata.is_file() || !(1..=limit as u64).contains(&metadata.len()) {
         return Err(format!(
-            "--init requires a regular file of 1..={MAX_INIT_BYTES} bytes"
+            "{flag} requires a regular file of 1..={limit} bytes"
         ));
     }
     let file = fs::File::open(path).map_err(read_error)?;
     let mut bytes = Vec::new();
-    file.take(MAX_INIT_BYTES as u64 + 1)
+    file.take(limit as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(read_error)?;
     if bytes.len() as u64 != metadata.len() {
-        return Err("--init file length changed while reading".into());
+        return Err(format!("{flag} file length changed while reading"));
     }
     Ok(bytes)
 }
@@ -124,6 +127,8 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     let mut out_path: Option<PathBuf> = None;
     let mut lock_path: Option<PathBuf> = None;
     let mut init_path: Option<PathBuf> = None;
+    let mut esp_path = None;
+    let mut esp_pin = None;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -144,6 +149,14 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
                 i += 2;
             }
             "--init" => return Err("provide --init once with an ELF path".into()),
+            "--qemu-esp" if i + 1 < args.len() && esp_path.is_none() => {
+                esp_path = Some(Path::new(&args[i + 1]));
+                i += 2;
+            }
+            "--expected-esp" if i + 1 < args.len() && esp_pin.is_none() => {
+                esp_pin = Some(parse_hex32(&args[i + 1])?);
+                i += 2;
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
     }
@@ -156,8 +169,21 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         None => sha256(include_bytes!("../../../../constellation.lock")),
     };
     let mut spec = default_spec(arch, lock_hash, 0x10);
-    spec.init_elf = init_path.as_deref().map(read_init).transpose()?;
-    let built = build_guest_image(&spec).map_err(|e| e.to_string())?;
+    let built = match (esp_path, esp_pin) {
+        (None, None) => {
+            spec.init_elf = init_path
+                .as_deref()
+                .map(|path| read_artifact(path, "--init", MAX_INIT_BYTES))
+                .transpose()?;
+            build_guest_image(&spec)
+        }
+        (Some(path), Some(pin)) if init_path.is_none() => {
+            let esp = read_artifact(path, "--qemu-esp", QEMU_ESP_BYTES)?;
+            build_qemu_image(&spec, &esp, pin)
+        }
+        _ => return Err("use --qemu-esp with --expected-esp and without --init".into()),
+    }
+    .map_err(|e| e.to_string())?;
     fs::File::create_new(&out)
         .and_then(|mut file| file.write_all(&built.image_bytes))
         .map_err(|e| format!("write {}: {e}", out.display()))?;
@@ -181,6 +207,7 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     let mut arch_s: Option<String> = None;
     let mut expected_layout: Option<[u8; 32]> = None;
     let mut expected_init = None;
+    let mut expected_esp = None;
     let mut min_floor = 1u64;
     let mut i = 0usize;
     while i < args.len() {
@@ -202,6 +229,10 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
                 i += 2;
             }
             "--expected-init" => return Err("provide --expected-init once with a SHA-256".into()),
+            "--expected-esp" if i + 1 < args.len() && expected_esp.is_none() => {
+                expected_esp = Some(parse_hex32(&args[i + 1])?);
+                i += 2;
+            }
             "--min-floor" if i + 1 < args.len() => {
                 min_floor = args[i + 1]
                     .parse::<u64>()
@@ -227,6 +258,9 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     .and_then(|v| {
         if expected_init.is_some_and(|d| v.init.map(|init| init.sha256) != Some(d)) {
             return Err(VerifyError::InitMismatch);
+        }
+        if expected_esp.is_some_and(|pin| v.qemu_esp_sha256 != Some(pin)) {
+            return Err(VerifyError::EspMismatch);
         }
         Ok(v)
     });
@@ -260,7 +294,7 @@ fn check_installed_switch(arch: Arch, lock: [u8; 32]) -> Result<u64, String> {
     let mut spec = default_spec(arch, lock, 0x10);
     spec.format_table_sha256 = sha256(&FormatTable::v1().encode());
     let (initial, manifest, payload) =
-        build_update(&spec, FormatTable::v1()).map_err(|e| e.to_string())?;
+        build_update(&spec, FormatTable::v1(), None).map_err(|e| e.to_string())?;
     let mut owner = UpdateEngine::bootstrap(
         "disposable",
         initial.public_key,
@@ -285,7 +319,7 @@ fn check_installed_switch(arch: Arch, lock: [u8; 32]) -> Result<u64, String> {
     spec.rollback_counter = 2;
     spec.constellation_lock_sha256 = sha256(b"updated-lock");
     let (next, manifest, payload) =
-        build_update(&spec, FormatTable::v1()).map_err(|e| e.to_string())?;
+        build_update(&spec, FormatTable::v1(), None).map_err(|e| e.to_string())?;
     let index = SignedChannelIndex::create_signed("stable", &manifest, 10, 20, &spec.signing_seed);
     owner
         .stage_inactive_slot(&index, manifest, &payload, 15, 3, None)

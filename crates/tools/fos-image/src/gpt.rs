@@ -8,6 +8,8 @@ pub const GPT_ENTRY_SIZE: usize = 128;
 pub const GPT_NUM_ENTRIES: usize = 128;
 pub const GPT_ARRAY_SECTORS: u64 = ((GPT_ENTRY_SIZE * GPT_NUM_ENTRIES) / SECTOR_SIZE) as u64; // 32
 pub const DEFAULT_IMAGE_SECTORS: u64 = 1024; // 512 KiB disposable loop image
+pub const QEMU_ESP_BYTES: usize = 6144 * SECTOR_SIZE;
+pub(crate) const QEMU_IMAGE_SECTORS: u64 = 16384;
 
 /// All ten normative §21.3 disk partitions required before operational boot.
 pub const REQUIRED_PARTITIONS: [&str; 10] = [
@@ -217,6 +219,100 @@ pub fn default_partition_specs(disk_guid: [u8; 16]) -> Vec<PartitionSpec> {
             attributes: 0,
         })
         .collect()
+}
+
+/// Preserve the raw partition capacities and IDs. Both prepared ESPs start on
+/// MiB boundaries. The remaining usable space belongs to DATA.
+pub(crate) fn qemu_partition_specs(disk_guid: [u8; 16]) -> Vec<PartitionSpec> {
+    let mut parts = default_partition_specs(disk_guid);
+    let mut next = 2048;
+    for part in &mut parts {
+        let sectors = match part.name.as_str() {
+            "ESP-A" | "ESP-B" => (QEMU_ESP_BYTES / SECTOR_SIZE) as u64,
+            "DATA" => QEMU_IMAGE_SECTORS - GPT_ARRAY_SECTORS - 1 - next,
+            _ => part.last_lba - part.first_lba + 1,
+        };
+        part.first_lba = next;
+        next += sectors;
+        part.last_lba = next - 1;
+    }
+    parts
+}
+
+/// Inspect only the FRM validation formatter's FAT16 subset. Directories
+/// occupy one cluster, files use contiguous chains, and each entry has a
+/// short name. Reject aliasing, truncated files and divergent FAT copies.
+pub(crate) fn qemu_loader<'a>(esp: &'a [u8], name: &[u8; 11]) -> Option<&'a [u8]> {
+    const ROOT: usize = 49 * SECTOR_SIZE;
+    const DATA: usize = ROOT + 32 * SECTOR_SIZE;
+    if esp.len() != QEMU_ESP_BYTES
+        || esp[11..24] != [0, 2, 1, 1, 0, 2, 0, 2, 0, 24, 0xf8, 24, 0]
+        || esp[28..32] != 2048u32.to_le_bytes()
+        || esp[32..36] != [0; 4]
+        || &esp[54..62] != b"FAT16   "
+        || esp[510..512] != [0x55, 0xaa]
+    {
+        return None;
+    }
+    let fat = &esp[SECTOR_SIZE..25 * SECTOR_SIZE];
+    if fat[..4] != [0xf8, 0xff, 0xff, 0xff] || fat != &esp[25 * SECTOR_SIZE..ROOT] {
+        return None;
+    }
+    let mut used = [false; (QEMU_ESP_BYTES - DATA) / SECTOR_SIZE];
+    let mut lookup = |directory: &[u8], path: &[u8; 11], is_dir: bool| {
+        let (records, []) = directory.as_chunks::<32>() else {
+            return None;
+        };
+        let mut entries = records
+            .iter()
+            .take_while(|entry| entry[0] != 0)
+            .filter(|entry| &entry[..11] == path);
+        let entry = entries.next()?;
+        if entries.next().is_some()
+            || entry[11] != if is_dir { 0x10 } else { 0x20 }
+            || entry[20..22] != [0; 2]
+        {
+            return None;
+        }
+        let first = u16::from_le_bytes(entry[26..28].try_into().ok()?) as usize;
+        let size = u32::from_le_bytes(entry[28..32].try_into().ok()?) as usize;
+        if is_dir != (size == 0) {
+            return None;
+        }
+        let bytes = if is_dir { SECTOR_SIZE } else { size };
+        let count = bytes.div_ceil(SECTOR_SIZE);
+        let start = first.checked_sub(2)?;
+        let clusters = used.get_mut(start..start + count)?;
+        for (idx, seen) in clusters.iter_mut().enumerate() {
+            let c = first + idx;
+            let next = u16::from_le_bytes([fat[c * 2], fat[c * 2 + 1]]);
+            let expected = if idx + 1 == count {
+                0xffff
+            } else {
+                (c + 1) as u16
+            };
+            if *seen || next != expected {
+                return None;
+            }
+            *seen = true;
+        }
+        let offset = DATA + start * SECTOR_SIZE;
+        esp.get(offset..offset + bytes)
+    };
+    let efi = lookup(&esp[ROOT..DATA], b"EFI        ", true)?;
+    let boot = lookup(efi, b"BOOT       ", true)?;
+    let fos = lookup(efi, b"FOS        ", true)?;
+    for file in [
+        b"BOOT    CFG",
+        b"BOOTINFOBIN",
+        b"KERNEL  ELF",
+        b"BOOTFS  BIN",
+        b"BOOT    SIG",
+        b"COLD    BIN",
+    ] {
+        lookup(fos, file, false)?;
+    }
+    lookup(boot, name, false)
 }
 
 /// Write a minimal deterministic FAT16/FAT32 boot sector (with `0x55AA` signature

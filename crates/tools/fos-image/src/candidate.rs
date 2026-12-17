@@ -11,8 +11,9 @@ use crate::bootfs::{
 };
 use crate::ed25519_sign::{G0_FIXTURE_TEST_PUBLIC_KEY, public_key_from_seed, sign};
 use crate::gpt::{
-    DEFAULT_IMAGE_SECTORS, LayoutError, SECTOR_SIZE, ValidatedGpt, default_partition_specs,
-    format_minimal_esp, validate_gpt_image, write_gpt_tables,
+    DEFAULT_IMAGE_SECTORS, LayoutError, QEMU_IMAGE_SECTORS, SECTOR_SIZE, ValidatedGpt,
+    default_partition_specs, format_minimal_esp, qemu_loader, qemu_partition_specs,
+    validate_gpt_image, write_gpt_tables,
 };
 use crate::journal::{
     ColdUpdateJournal, JOURNAL_SEGMENT_BYTES, JournalError, JournalState, SlotId,
@@ -132,6 +133,7 @@ pub struct VerifiedCandidate {
     pub signer_public_key: [u8; 32],
     pub bootfs_entry_count: usize,
     pub init: Option<InitArtifact>,
+    pub qemu_esp_sha256: Option<[u8; 32]>,
     pub sidecar: DetachedSidecar,
 }
 
@@ -174,6 +176,7 @@ pub enum VerifyError {
     BadPayloadStructure(String),
     BadBootfs(String),
     InitMismatch,
+    EspMismatch,
     BootfsDigestMismatch,
     SidecarFieldMismatch(&'static str),
     WitnessGenesisInvalid(&'static str),
@@ -238,6 +241,7 @@ impl std::fmt::Display for VerifyError {
             Self::InitMismatch => {
                 write!(f, "sealed /sbin/init does not match the expected artifact")
             }
+            Self::EspMismatch => write!(f, "QEMU ESP layout, loader or digest mismatch"),
             Self::BootfsDigestMismatch => write!(f, "bootfs SHA-256 mismatch"),
             Self::SidecarFieldMismatch(field) => {
                 write!(f, "detached sidecar field mismatch: {field}")
@@ -659,10 +663,54 @@ fn verify_witness_genesis(
 
 /// Assemble a complete, deterministic disposable guest disk image (`REL.01 G1+G2`).
 pub fn build_guest_image(spec: &ImageBuildSpec) -> Result<BuiltImage, VerifyError> {
-    assemble_guest_image(spec).map(|(built, _)| built)
+    assemble_guest_image(spec, None).map(|(built, _)| built)
 }
 
-fn assemble_guest_image(spec: &ImageBuildSpec) -> Result<(BuiltImage, Vec<u8>), VerifyError> {
+const ESP_BINDING: &str = "boot/qemu-esp.sha256";
+
+/// The firmware application is a pinned build input. Inspect its PE machine,
+/// format and subsystem before assembly. The guest checks the probe signatures.
+fn check_loader(esp: &[u8], arch: Arch) -> Result<(), VerifyError> {
+    let (name, machine) = match arch {
+        Arch::X86_64 => (b"BOOTX64 EFI", 0x8664u16),
+        Arch::Aarch64 => (b"BOOTAA64EFI", 0xaa64u16),
+    };
+    let file = qemu_loader(esp, name).ok_or(VerifyError::EspMismatch)?;
+    let dos = file.first_chunk::<64>().ok_or(VerifyError::EspMismatch)?;
+    let at = u32::from_le_bytes([dos[60], dos[61], dos[62], dos[63]]) as usize;
+    let pe = file
+        .get(at..)
+        .and_then(|bytes| bytes.first_chunk::<94>())
+        .ok_or(VerifyError::EspMismatch)?;
+    let sections = usize::from(u16::from_le_bytes([pe[6], pe[7]]));
+    if &dos[..2] != b"MZ"
+        || at < dos.len()
+        || &pe[..4] != b"PE\0\0"
+        || pe[4..6] != machine.to_le_bytes()
+        || sections == 0
+        || pe[20..22] != 240u16.to_le_bytes()
+        || file.len() - at < 24 + 240 + sections * 40
+        || pe[24..26] != 0x20bu16.to_le_bytes()
+        || pe[92..94] != 10u16.to_le_bytes()
+    {
+        return Err(VerifyError::EspMismatch);
+    }
+    Ok(())
+}
+
+/// Build the G1 validation guest. The public probe cannot launch an external init.
+pub fn build_qemu_image(
+    spec: &ImageBuildSpec,
+    esp: &[u8],
+    expected: [u8; 32],
+) -> Result<BuiltImage, VerifyError> {
+    assemble_guest_image(spec, Some((esp, expected))).map(|(built, _)| built)
+}
+
+fn assemble_guest_image(
+    spec: &ImageBuildSpec,
+    qemu_esp: Option<(&[u8], [u8; 32])>,
+) -> Result<(BuiltImage, Vec<u8>), VerifyError> {
     if spec.version.len() > u16::MAX as usize || spec.build_id.len() > u16::MAX as usize {
         return Err(VerifyError::BuildError(
             "sidecar string exceeds u16 length".into(),
@@ -673,12 +721,24 @@ fn assemble_guest_image(spec: &ImageBuildSpec) -> Result<(BuiltImage, Vec<u8>), 
         return Err(VerifyError::FixtureTestKeyRejected);
     }
 
-    // 1. Allocate 512 KiB disposable loop image and write deterministic GPT + §21.3 layout.
-    let mut image = vec![0u8; (DEFAULT_IMAGE_SECTORS as usize) * SECTOR_SIZE];
-    let partitions = default_partition_specs(spec.disk_guid);
+    // 1. Establish the final geometry before signing the slot.
+    let (sectors, partitions) = if let Some((esp, pin)) = qemu_esp {
+        if spec.init_elf.is_some() || esp.len() != crate::gpt::QEMU_ESP_BYTES || sha256(esp) != pin
+        {
+            return Err(VerifyError::EspMismatch);
+        }
+        check_loader(esp, spec.arch)?;
+        (QEMU_IMAGE_SECTORS, qemu_partition_specs(spec.disk_guid))
+    } else {
+        (
+            DEFAULT_IMAGE_SECTORS,
+            default_partition_specs(spec.disk_guid),
+        )
+    };
+    let mut image = vec![0u8; sectors as usize * SECTOR_SIZE];
     write_gpt_tables(&mut image, spec.disk_guid, &partitions).map_err(VerifyError::Layout)?;
 
-    // Format dual ESP partitions with deterministic FAT boot sectors.
+    let mut esp_digests = Vec::new();
     for (name, label) in [("ESP-A", "FOS_ESPA"), ("ESP-B", "FOS_ESPB")] {
         let p = partitions
             .iter()
@@ -686,7 +746,14 @@ fn assemble_guest_image(spec: &ImageBuildSpec) -> Result<(BuiltImage, Vec<u8>), 
             .ok_or(VerifyError::Layout(LayoutError::MissingRequiredPartition(name)))?;
         let off = p.byte_offset();
         let len = p.byte_len();
-        format_minimal_esp(&mut image[off..off + len], label);
+        let volume = &mut image[off..off + len];
+        if let Some((esp, _)) = qemu_esp {
+            volume.copy_from_slice(esp);
+            volume[28..32].copy_from_slice(&(p.first_lba as u32).to_le_bytes());
+            esp_digests.extend_from_slice(&sha256(volume));
+        } else {
+            format_minimal_esp(volume, label);
+        }
     }
 
     let validated = validate_gpt_image(&image).map_err(VerifyError::Layout)?;
@@ -698,7 +765,7 @@ fn assemble_guest_image(spec: &ImageBuildSpec) -> Result<(BuiltImage, Vec<u8>), 
     if let Some(init) = &spec.init_elf {
         validate_static_pie(init, spec.arch, ElfRole::Init)?;
     }
-    let bootfs_entries = default_bootfs_entries(
+    let mut bootfs_entries = default_bootfs_entries(
         spec.arch.as_str(),
         &spec.version,
         &spec.constellation_lock_sha256,
@@ -706,6 +773,13 @@ fn assemble_guest_image(spec: &ImageBuildSpec) -> Result<(BuiltImage, Vec<u8>), 
         spec.init_elf.as_deref(),
     )
     .map_err(|e| VerifyError::BuildError(e.to_string()))?;
+    if qemu_esp.is_some() {
+        bootfs_entries.push(BootfsEntry {
+            path: ESP_BINDING.into(),
+            mode: 0o444,
+            bytes: esp_digests,
+        });
+    }
     let bootfs_bytes = encode_bootfs(&bootfs_entries)
         .map_err(|e| VerifyError::BuildError(e.to_string()))?;
     let bootfs_sha256 = sha256(&bootfs_bytes);
@@ -1169,6 +1243,36 @@ fn verify_signed_slot(
         return Err(VerifyError::SidecarFieldMismatch("bootfs_root_blake3"));
     }
     let init = verify_init(&bootfs_entries, expected_arch)?;
+    let binding = bootfs_entries
+        .iter()
+        .find(|entry| entry.path == ESP_BINDING);
+    let qemu_esp_sha256 = if let Some(binding) = binding {
+        if init.is_some()
+            || binding.mode != 0o444
+            || gpt.total_sectors != QEMU_IMAGE_SECTORS
+            || gpt.partitions != qemu_partition_specs(gpt.disk_guid)
+        {
+            return Err(VerifyError::EspMismatch);
+        }
+        let first = &image[partition_range(gpt, "ESP-A")?];
+        let second = &image[partition_range(gpt, "ESP-B")?];
+        let pin = sha256(first);
+        if binding.bytes.get(..32) != Some(pin.as_slice())
+            || binding.bytes.get(32..) != Some(sha256(second).as_slice())
+            || first[..28] != second[..28]
+            || second[28..32] != 8192u32.to_le_bytes()
+            || first[32..] != second[32..]
+        {
+            return Err(VerifyError::EspMismatch);
+        }
+        check_loader(first, expected_arch)?;
+        Some(pin)
+    } else {
+        if gpt.partitions == qemu_partition_specs(gpt.disk_guid) {
+            return Err(VerifyError::EspMismatch);
+        }
+        None
+    };
 
     Ok(VerifiedCandidate {
         arch: env_arch,
@@ -1187,6 +1291,7 @@ fn verify_signed_slot(
         signer_public_key: pub_key,
         bootfs_entry_count: bootfs_entries.len(),
         init,
+        qemu_esp_sha256,
         sidecar,
     })
 }
@@ -1237,15 +1342,17 @@ fn check_release(
 }
 
 /// Build the distribution and the updater's signed manifest over the same
-/// packed kernel and bootfs. The build input pins the actual format table.
+/// packed kernel and bootfs. Pin the format table and, for a QEMU disk,
+/// supply its original validation volume and expected SHA-256.
 pub fn build_update(
     spec: &ImageBuildSpec,
     formats: FormatTable,
+    qemu_esp: Option<(&[u8], [u8; 32])>,
 ) -> Result<(BuiltImage, SignedSlotManifest, Vec<u8>), VerifyError> {
     if sha256(&formats.encode()) != spec.format_table_sha256 {
         return Err(VerifyError::InstalledSelectionMismatch);
     }
-    let (built, payload) = assemble_guest_image(spec)?;
+    let (built, payload) = assemble_guest_image(spec, qemu_esp)?;
     let manifest = SignedSlotManifest::create_signed(
         &spec.version,
         &spec.build_id,
@@ -1348,7 +1455,7 @@ impl Installation {
         if owner.pending_migration().is_some() {
             return Err(VerifyError::InstalledUpdate(UpdateError::MigrationPending));
         }
-        let (committed, _) = self.verify_committed(image, owner)?;
+        let (committed, active) = self.verify_committed(image, owner)?;
         let target = committed.other();
         let staged = owner
             .slot(target)
@@ -1368,6 +1475,10 @@ impl Installation {
             owner.nv_floor.read(),
         )?;
         check_release(&candidate, &staged.manifest, expected_envelope)?;
+        // The slot copy cannot change the installed firmware volumes.
+        if candidate.qemu_esp_sha256 != active.qemu_esp_sha256 {
+            return Err(VerifyError::EspMismatch);
+        }
         let gpt = validate_gpt_image(image).map_err(VerifyError::Layout)?;
         let from = partition_range(&source, "SLOT-A")?;
         let to = partition_range(&gpt, target.partition_name())?;

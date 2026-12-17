@@ -22,8 +22,8 @@ use fos_image::bootfs::{BootfsEntry, BootfsError, decode_bootfs, encode_bootfs};
 use fos_image::candidate::{
     Arch, DEFAULT_PAYLOAD_OFFSET, DEFAULT_SIDECAR_OFFSET, ENVELOPE_BODY_BYTES,
     ENVELOPE_TOTAL_BYTES, ImageBuildSpec, Installation, VerifiedCandidate, VerifyError,
-    build_guest_image, build_minimal_elf64, build_update, validate_elf64_for_arch,
-    verify_candidate_image, verify_candidate_slot,
+    build_guest_image, build_minimal_elf64, build_qemu_image, build_update,
+    validate_elf64_for_arch, verify_candidate_image, verify_candidate_slot,
 };
 use fos_image::ed25519_sign::{G0_FIXTURE_TEST_PUBLIC_KEY, public_key_from_seed, sign};
 use fos_image::gpt::{
@@ -761,10 +761,11 @@ fn fos_p3h_generate_both_arches_and_reject_swapped_architecture_payloads() {
     ));
 }
 
-fn check_installed_recovery(arch: Arch) {
+fn check_installed_recovery(arch: Arch, esp: Option<&[u8]>) {
+    let pinned = esp.map(|volume| (volume, sha256(volume)));
     let mut spec = sample_spec(arch, 0x42);
     spec.format_table_sha256 = sha256(&FormatTable::v1().encode());
-    let (initial, manifest, payload) = build_update(&spec, FormatTable::v1()).unwrap();
+    let (initial, manifest, payload) = build_update(&spec, FormatTable::v1(), pinned).unwrap();
     let mut disk = initial.image_bytes;
     let mut owner = UpdateEngine::bootstrap(
         "lab",
@@ -814,7 +815,32 @@ fn check_installed_recovery(arch: Arch) {
         spec.slot_generation = 40 + counter;
         spec.constellation_lock_sha256 = sha256(&counter.to_le_bytes());
         spec.format_table_sha256 = sha256(&formats.encode());
-        let (mut next, manifest, payload) = build_update(&spec, formats).unwrap();
+        if let Some(esp) = esp.filter(|_| counter == 3) {
+            // An independently admitted release built for another frozen ESP
+            // must fail before a single byte of the inactive slot is written.
+            let mut other = esp.to_vec();
+            other[39] ^= 1; // FAT serial
+            let (foreign, release, bytes) =
+                build_update(&spec, formats.clone(), Some((&other, sha256(&other)))).unwrap();
+            let index = SignedChannelIndex::create_signed("stable", &release, 10, 20, &TEST_SEED);
+            let mut branch = owner.clone();
+            assert_eq!(
+                branch.stage_inactive_slot(&index, release, &bytes, 12, 3, None),
+                Ok(target)
+            );
+            let before = disk.clone();
+            assert_eq!(
+                installed.write_staged_slot(
+                    &mut disk,
+                    &branch,
+                    &foreign.image_bytes,
+                    foreign.envelope_sha256,
+                ),
+                Err(VerifyError::EspMismatch)
+            );
+            assert!(disk == before);
+        }
+        let (mut next, manifest, payload) = build_update(&spec, formats.clone(), pinned).unwrap();
         let index = SignedChannelIndex::create_signed("stable", &manifest, 10, 20, &TEST_SEED);
         assert_eq!(
             owner.stage_inactive_slot(&index, manifest.clone(), &payload, 12, 3, None),
@@ -828,7 +854,7 @@ fn check_installed_recovery(arch: Arch) {
             installed.write_staged_slot(&mut disk, &owner, &next.image_bytes, [0; 32]),
             Err(VerifyError::InstalledSelectionMismatch)
         );
-        assert_eq!(disk, before);
+        assert!(disk == before);
         next.image_bytes[source.end - 1] = 0x77;
         assert_eq!(
             installed.write_staged_slot(&mut disk, &owner, &next.image_bytes, pin),
@@ -914,7 +940,7 @@ fn check_installed_recovery(arch: Arch) {
         ));
         // A different signed envelope can have the same kernel and bootfs.
         spec.slot_generation += 1;
-        let substitute = build_guest_image(&spec).unwrap();
+        let (substitute, _, _) = build_update(&spec, formats, pinned).unwrap();
         assert_eq!(substitute.payload_sha256, next.payload_sha256);
         let mut changed = disk.clone();
         changed[dest.clone()].copy_from_slice(&substitute.image_bytes[source]);
@@ -1041,10 +1067,134 @@ fn check_initial_journal(arch: Arch) {
     }
 }
 
+fn check_qemu_disk(arch: Arch) {
+    use fos_boot::esp::Fat16;
+    use fos_boot::nucleus::{data_record, read_boot_volume, write_boot_data};
+    use fos_nucleus_region::block_ring::{BlockBackend, SimDisk};
+
+    // Exercise the actual FRM formatter, with a PE header only. No code runs.
+    let fixture = Command::new("python3")
+        .current_dir(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.."))
+        .args([
+            "-IB",
+            "-c",
+            r#"import sys, struct, tempfile
+from pathlib import Path
+sys.path.insert(0, "scripts")
+import test_rel01_e2e as rel
+arch = sys.argv[1]
+pe = bytearray(1024)
+pe[:2] = b"MZ"
+struct.pack_into("<I", pe, 60, 120)
+struct.pack_into("<4sHH", pe, 120, b"PE\0\0", 0x8664 if arch == "x86_64" else 0xaa64, 1)
+struct.pack_into("<H", pe, 140, 240)
+struct.pack_into("<H", pe, 144, 0x20b)
+struct.pack_into("<H", pe, 212, 10)
+root = Path(tempfile.mkdtemp(prefix="rel01-esp-"))
+sys.stdout.buffer.write(rel.prepare_esp(root, arch, pe, "simulated"))"#,
+            arch.as_str(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        fixture.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fixture.stderr)
+    );
+    let mut esp = fixture.stdout;
+    let pin = sha256(&esp);
+    let spec = sample_spec(arch, 0x18);
+    let build = |bytes: &[u8]| build_qemu_image(&spec, bytes, sha256(bytes));
+    assert!(build_qemu_image(&spec, &esp, [0; 32]).is_err());
+    assert!(build(&esp[..esp.len() - 1]).is_err());
+    let other = match arch {
+        Arch::X86_64 => Arch::Aarch64,
+        Arch::Aarch64 => Arch::X86_64,
+    };
+    assert!(build_qemu_image(&sample_spec(other, 0x18), &esp, pin).is_err());
+    let pe = esp.windows(4).position(|w| w == b"PE\0\0").unwrap();
+    esp[pe + 4] ^= 1;
+    assert!(build(&esp).is_err());
+    esp[pe + 4] ^= 1;
+    esp[pe + 7] = 1; // section table extends beyond the loader
+    assert!(build(&esp).is_err());
+    esp[pe + 7] = 0;
+    esp[32] = 1; // conflicting 32-bit sector count
+    assert!(build(&esp).is_err());
+    esp[32] = 0;
+    let mut with_init = spec.clone();
+    with_init.init_elf = Some(build_minimal_elf64(arch, "init"));
+    assert!(build_qemu_image(&with_init, &esp, pin).is_err());
+    check_installed_recovery(arch, Some(&esp));
+    let built = build(&esp).unwrap();
+    let mut image = built.image_bytes;
+    let verify = |bytes: &[u8]| {
+        verify_candidate_image(
+            bytes,
+            arch,
+            Some(built.layout_identity),
+            &[built.public_key],
+            1,
+            &spec.journal_key,
+        )
+    };
+    assert_eq!(verify(&image).unwrap().qemu_esp_sha256, Some(pin));
+    let gpt = validate_gpt_image(&image).unwrap();
+    assert_eq!(gpt.partitions.len(), 10);
+    for (name, lba) in [("ESP-A", 2048), ("ESP-B", 8192)] {
+        let p = gpt.partition(name).unwrap();
+        assert_eq!((p.first_lba, p.byte_len()), (lba, 6144 * 512));
+        let start = p.byte_offset();
+        let volume = &image[start..start + p.byte_len()];
+        assert_eq!(&volume[..28], &esp[..28]);
+        assert_eq!(&volume[28..32], &(lba as u32).to_le_bytes());
+        assert_eq!(&volume[32..], &esp[32..]);
+        let sectors = volume.as_chunks::<512>().0;
+        let fat = Fat16::parse(&sectors[0], sectors.len() as u64).unwrap();
+        let mut read = |block, out: &mut [u8; 512]| {
+            *out = sectors[block as usize];
+            Ok(())
+        };
+        let path = [*b"EFI        ", *b"FOS        ", *b"BOOTFS  BIN"];
+        let file = fat.find(&path, &mut read).unwrap();
+        let mut blocks = [0; 8];
+        fat.blocks(file, 4096, &mut blocks, &mut read).unwrap();
+        assert!(sectors[blocks[0] as usize].starts_with(b"NAME=FrankenOS\nID=frankenos\n"));
+        image[start + 5119] ^= 1;
+        assert_eq!(verify(&image), Err(VerifyError::EspMismatch));
+        image[start + 5119] ^= 1;
+    }
+    esp[512] ^= 1;
+    assert!(build(&esp).is_err());
+    esp[512] ^= 1;
+    // Keep both FATs identical while making the first directory cyclic.
+    for table in [512, 25 * 512] {
+        esp[table + 4..table + 6].copy_from_slice(&2u16.to_le_bytes());
+    }
+    assert!(build(&esp).is_err());
+    let mut budget = AllocBudget::unlimited();
+    let mut disk = SimDisk::<512>::try_new(gpt.total_sectors, &mut budget).unwrap();
+    disk.write_blocks(0, image.as_chunks::<512>().0).unwrap();
+    read_boot_volume(&mut disk, None, &mut budget).unwrap();
+    let data = gpt.partition("DATA").unwrap();
+    let record = data_record(esp[..512].try_into().unwrap());
+    assert_eq!(
+        write_boot_data(&mut disk, &record, &mut budget),
+        Ok(Some((data.first_lba, data.byte_len() as u64 / 512)))
+    );
+    let mut observed = vec![0; image.len()];
+    disk.read_blocks(0, observed.as_chunks_mut::<512>().0)
+        .unwrap();
+    image[data.byte_offset()..data.byte_offset() + 512].copy_from_slice(&record);
+    assert_eq!(sha256(&observed), sha256(&image));
+    verify(&observed).unwrap();
+}
+
 #[test]
 fn fos_4877_gpt_layout_validation_and_overlapping_slot_extents_refusal() {
     for arch in [Arch::X86_64, Arch::Aarch64] {
         check_initial_journal(arch);
+        check_qemu_disk(arch);
     }
     let spec = sample_spec(Arch::X86_64, 0x11);
     let built = build_guest_image(&spec).unwrap();
@@ -1202,7 +1352,7 @@ fn fos_01nn_deterministic_signed_sidecar_and_offset_tamper_refusal() {
 #[test]
 fn fos_m521_candidate_verification_layout_mismatch_and_boot_journal_trials() {
     for arch in [Arch::X86_64, Arch::Aarch64] {
-        check_installed_recovery(arch);
+        check_installed_recovery(arch, None);
     }
     check_trial_history();
     check_debit_recovery();

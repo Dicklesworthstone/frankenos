@@ -13,7 +13,38 @@
   3. Deterministic detached sidecar signing (`fos-01nn`, `§32.9`): binds `arch`, `layout_identity`, `slot_generation`, `rollback_counter`, bounded non-overlapping `payload` and `sidecar` offsets/lengths, component SHA-256 digests, and `constellation.lock` digest in an RFC 8032 Ed25519-signed outer envelope verified by `fos_kernel_crypto::ed25519::verify`. Forbids self-referential sidecar digests and rejects the G0 `FixtureTestKeyOnly` test key. Changing one sidecar offset without resigning fails verification while an identical rebuild produces byte-for-byte identical outputs and verifies.
   4. Candidate verification and two-segment Cold Update Journal interface (`fos-m521`, `§21.3`, `OQ-38`): exposes `verify_candidate_image` (rejecting a previously signed candidate verified against a different `layout_identity` with a precise mismatch before boot selection) and `ColdUpdateJournal` (`Idle → Staged → Trial`, rejecting `k` outside `1..=3`, persisting attempt debits before launch, enforcing the anti-rollback floor, recovering safely across single-segment corruption without restoring spent attempts, and requiring authenticated recovery if both segments are lost).
   5. Integrated G1/G2 operator E2E harness (`fos-y6wn`, `fos-lax0`): `scripts/test_rel01_e2e.py` exercises disposable loop images across two clean attempts with redacted JSONL events, fixture digests, and exact three-state verdicts.
-* **Exclusions:** Live QEMU execution of the generated guest images (`FRM.01`/`FRM.02`/`FRM.03` own the live QEMU guest boot lane; `REL.01` reports hosted disposable-image verification honestly and never claims native QEMU boot credit), G3 byte-for-byte cross-machine double-build release qualification (`REL.01 G3`, `fos-34vy6`), and bare-metal installer writing to physical block devices (`REL.01 G3`).
+* **Exclusions:** Hosted disposable-image verification gives no native boot credit. FRM.02 and FRM.03 own guest execution and its judges. Cross-machine reproducibility, production slot execution and bare-metal installation remain separate.
+
+### Booting a generated validation disk
+
+For the G1 QEMU run, supply the existing FRM FAT16 validation volume to
+`fos-image build --qemu-esp PATH --expected-esp SHA256`. Keep the compact
+512 KiB layout for offline tests. The QEMU layout places two 6144-sector
+ESPs at LBAs 2048 and 8192, followed by both slots, both journals, Witness,
+the vault, the recovery log and DATA. Preserve the prepared ESP bytes in
+A. Relocate the hidden-sector field for B. Check the input length, digest,
+FAT geometry, mirror and architecture of the fallback EFI application.
+Reject a separate `--init` in this profile.
+
+Seal the two whole-volume SHA-256 digests in A then B order in the read-only
+raw slot bootfs file `/boot/qemu-esp.sha256`. Check both volumes on every
+candidate verification. Use `verify --expected-esp SHA256` to require the
+exact input. The fixed ESP probe archive and linked program are distinct
+from the raw slot payload. The host validates the slot and the guest checks
+its existing probe chain. Neither the fixture key nor a host check grants
+authority to execute an external payload.
+
+An ordinary A/B update keeps both installed ESPs unchanged. Require the
+same frozen ESP binding on the admitted source and the verified installed
+slot before the first inactive-slot write. A different loader requires a
+separate provisioning decision.
+
+Run `scripts/test_rel01_e2e.py --bin BIN --efi-x86_64 X64 --efi-aarch64 AA64`
+to exercise both targets. Keep the Hosted checks and Native observations
+separate. Compare identical builds before boot, run the generated image
+unchanged, check the guest markers, require exactly the expected DATA
+write, then verify the signed image again. A changed ESP must fail host
+verification before guest launch. No QEMU result qualifies hardware.
 
 ## Objects and transitions
 

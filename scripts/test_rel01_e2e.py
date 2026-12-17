@@ -9,15 +9,13 @@ Invocation:
   python3 -IB scripts/test_rel01_e2e.py --bin <path-to-fos-image>
 
 Clean setup & teardown:
-  Creates disposable temporary directories per attempt under system temp, writes
-  disposable 512 KiB GPT loop disk images for x86_64 and aarch64, exercises CLI
-  `build`, `verify`, negative controls (swapped architecture payloads, overlapping
-  GPT extents, tampered sidecar offset without resigning, layout identity mismatch,
-  and Cold Update Journal trial recovery), and cleans up every temporary file.
+  Hosted checks use disposable 512 KiB GPT images. The optional guest run
+  retains each attempt's generated disks and console in Frame scratch.
 
 Evidence honesty (Doctrine C5):
-  Reports `Embedding: Hosted` (`qualifies_qemu_boot: false`). Live QEMU execution
-  of generated images remains gated on `FRM.01`/`FRM.02`/`FRM.03`.
+  Default checks are Hosted. Supply --efi-x86_64 PATH --efi-aarch64 PATH for
+  separate Native observations of the generated validation disks. The guest
+  runs its linked program. The raw slot is verified on the host.
 """
 
 from __future__ import annotations
@@ -82,6 +80,135 @@ def cold_partition_start(image: bytes) -> int:
             if first + 16 <= last and (last + 1) * 512 <= len(image):
                 return first * 512
     raise ValueError("missing or undersized COLD-JOURNAL in built image")
+
+
+def prepare_esp(root: Path, arch: str, efi: bytes, attempt: str, *, bad_mac: bool = False) -> bytes:
+    """Use FRM's validation volume as a build input. Never boot the source disk."""
+    import test_frm02_e2e as frame
+
+    name = {"x86_64": b"BOOTX64 EFI", "aarch64": b"BOOTAA64EFI"}[arch]
+    wire = frame.frm01.encode_boot_info(staging_inputs(arch)[0])
+    cfg = f"attempt={attempt}\nprobe_boot_info=1\n".encode("ascii")
+    serial = int.from_bytes(hashlib.sha256(efi + cfg).digest()[:4], "little")
+    case = f"fos-n2tl3-{arch}-journal-mac" if bad_mac else "selected"
+    source = frame.build_fat16_esp_image(
+        root / "input.img", efi, name, cfg, frame.probe_inputs(arch, wire, case),
+        disk_signature=serial, data=False,
+    )
+    first, length, _, _ = frame.boot_volume(source)
+    return source.read_bytes()[first * 512:(first + length) * 512]
+
+
+def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: str) -> None:
+    import test_frm02_e2e as frame
+    from test_frm03_e2e import VIRT_INVENTORY
+
+    arch, attempt = event["arch"], event["attempt"]
+    refuse = event["mode"] == "refuse"
+    qemu = shutil.which(f"qemu-system-{arch}")
+    firmware = frame.lab06.find_edk2_firmware(arch)
+    if not qemu or not firmware:
+        raise FileNotFoundError(f"missing QEMU or EDK2 for {arch}")
+    if arch == "x86_64":
+        machine, cpu, inventory = "q35", "qemu64,+smep,+smap,+x2apic,+rdrand", frame.Q35_INVENTORY
+        depth, _ = frame.frame_evidence.stack_depth_x86(efi)
+    else:
+        machine, cpu, inventory = "virt,gic-version=3", "max", VIRT_INVENTORY
+        depth, _ = frame.frame_evidence.stack_depth(efi)
+    if depth > frame.frame_evidence.STACK_BUDGET:
+        raise ValueError(f"EFI stack depth {depth} exceeds the Frame budget")
+    root = Path(tempfile.mkdtemp(prefix=f"{attempt}-", dir=frame.safe_scratch_base()))
+    event.update(root=str(root), efi_sha256=hashlib.sha256(efi).hexdigest(), stack_depth=depth)
+    esp = prepare_esp(root, arch, efi, attempt, bad_mac=refuse)
+    pin = hashlib.sha256(esp).hexdigest()
+    volume = root / "stage.fat"
+    with volume.open("xb") as out:
+        out.write(esp)
+
+    def command(args: list[str], *, reject: bool = False) -> dict[str, Any]:
+        rc, stdout, _, _, leak = run_bin(bin_path, [*args, "--arch", arch, "--expected-esp", pin], canary)
+        if leak or rc != int(reject):
+            raise ValueError(f"{args[0]} exit {rc}, expected {int(reject)}, canary leak={leak}")
+        body = json.loads(stdout)
+        expected = "failed" if reject else "passed"
+        if body.get("command") != args[0] or body.get("arch") != arch or body.get("status") != expected:
+            raise ValueError(f"wrong {args[0]} result")
+        return body
+
+    guest = root / "guest.img"
+    repeat = root / "repeat.img"
+    builds = [command(["build", "--qemu-esp", str(volume), "--out", str(target)])
+              for target in (guest, repeat)]
+    before = guest.read_bytes()
+    digest = hashlib.sha256(before).hexdigest()
+    if (builds[0] != builds[1] or repeat.read_bytes() != before
+            or builds[0]["image_sha256"] != digest or len(before) != 8 * 1024 * 1024):
+        raise ValueError("generated image digest, size or repeat build differs")
+    layout = builds[0]["layout_identity"]
+    event.update(image_sha256=digest, layout_identity=layout, esp_sha256=pin)
+    verify = ["verify", "--expected-layout", layout, "--image"]
+    original = command([*verify, str(guest)])
+    if original["payload_sha256"] != builds[0]["payload_sha256"]:
+        raise ValueError("verification selected a different payload")
+    wrong_pin = hashlib.sha256(esp + b"changed").hexdigest()
+    rc, out, _, _, leak = run_bin(
+        bin_path, [*verify, str(guest), "--arch", arch, "--expected-esp", wrong_pin], canary
+    )
+    if (leak or rc != 1 or json.loads(out).get("reason") != "QEMU ESP layout, loader or digest mismatch"):
+        raise ValueError("verification did not enforce the external ESP pin")
+    first, length, _, _ = frame.boot_volume(guest)
+    if before[first * 512:(first + length) * 512] != esp or frame.data_volume(before) is None:
+        raise ValueError("missing DATA or different ESP in generated disk")
+    # Damage a byte outside the FAT header. A valid GPT alone must not pass.
+    altered = bytearray(before)
+    altered[(first + length) * 512 - 1] ^= 1
+    corrupt = root / "changed.img"
+    with corrupt.open("xb") as out:
+        out.write(altered)
+    if command([*verify, str(corrupt)], reject=True)["reason"] != "QEMU ESP layout, loader or digest mismatch":
+        raise ValueError("altered ESP did not trip its signed binding")
+    event["host_checks"] = ["repeat-build", "verify", "reject-wrong-pin", "reject-changed-esp"]
+
+    disk = frame.disk_facts(guest)
+    if guest.read_bytes() != before:
+        raise ValueError("generated disk changed before boot")
+    result = frame.run_qemu_case(arch, machine, qemu, firmware, guest, cpu, [], attempt)
+    required = (("FOS_BOOT:loader", "reason=journal_mac", "fail") if refuse else
+                ("elf=1", "bootfs=1", "file=1", "calls=8", "table=1", "retired=1", "reclaimed=64"))
+    after = guest.read_bytes()
+    event.update(markers=result["marker_lines"], stages=result["judged"]["stages_passed"],
+                 after_sha256=hashlib.sha256(after).hexdigest(), replay_argv=result["argv"])
+    problem = frame.case_divergence(result, arch, attempt, event["mode"], required,
+                                    frame.case_inventory(inventory, []), disk)
+    problem = problem or frame.image_divergence(before, after, event["mode"])
+    if problem:
+        raise ValueError(problem)
+    if command([*verify, str(guest)]) != original:
+        raise ValueError("signed verification changed after boot")
+    event["host_checks"].append("verify-after-shutdown")
+    event["status"] = "passed"
+
+
+def run_guests(bin_path: Path, images: dict[str, Path], run: str, canary: str) -> dict[str, Any]:
+    events = []
+    for arch in ("x86_64", "aarch64"):
+        for case in ("clean-1", "clean-2", "journal-mac"):
+            event = {"run": run, "arch": arch, "step": len(events) + 1,
+                     "attempt": f"{run}-{arch}-{case}", "status": "did-not-run",
+                     "mode": "refuse" if case == "journal-mac" else "pass"}
+            events.append(event)
+            try:
+                boot_generated(bin_path, images[arch].read_bytes(), event, canary)
+            except FileNotFoundError as exc:
+                event["detail"] = str(exc)
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+                event.update(status="failed", detail=str(exc))
+    counts = Counter(row["status"] for row in events)
+    status = "failed" if counts["failed"] else "passed" if counts["passed"] == 6 else "did-not-run"
+    return {"evidence_class": "Native", "scope": "fixed QEMU validation guests",
+            "builder_sha256": hashlib.sha256(bin_path.read_bytes()).hexdigest(),
+            "status": status, "passed": counts["passed"], "failed": counts["failed"],
+            "unrun": counts["did-not-run"], "events": events}
 
 
 def run_cli_disposable_suite(
@@ -333,7 +460,11 @@ def check_unit_invariants(unit: str, p: dict[str, Any]) -> str | None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="REL.01 G1+G2 Image Builder & Candidate Verifier E2E harness")
     parser.add_argument("--bin", required=True, help="Path to compiled fos-image binary")
+    parser.add_argument("--efi-x86_64", type=Path)
+    parser.add_argument("--efi-aarch64", type=Path)
     args = parser.parse_args()
+    if bool(args.efi_x86_64) != bool(args.efi_aarch64):
+        parser.error("provide both --efi-x86_64 and --efi-aarch64")
     bin_path = Path(args.bin).resolve()
     if not bin_path.is_file():
         print(json.dumps({"status": "did-not-run", "reason": f"missing binary {bin_path}"}))
@@ -433,6 +564,12 @@ def main() -> int:
         "unexpected": unexpected,
         "events": events,
     }
+    if args.efi_x86_64 and args.efi_aarch64:
+        images = {"x86_64": args.efi_x86_64, "aarch64": args.efi_aarch64}
+        native = run_guests(bin_path, images, run_id, canary)
+        status = "failed" if failed else native["status"]
+        print(json.dumps({"status": status, "hosted": summary, "native": native}, indent=2, sort_keys=True))
+        return {"passed": 0, "failed": 1, "did-not-run": 2}[status]
     print(json.dumps(summary, indent=2, sort_keys=True))
     return 1 if failed else 0
 
