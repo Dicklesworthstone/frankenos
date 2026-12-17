@@ -35,6 +35,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
+import check_frm01 as frm01  # noqa: E402
 import check_lab06 as lab06  # noqa: E402
 import frame_evidence  # noqa: E402
 from test_frm02_e2e import (  # noqa: E402
@@ -292,16 +293,18 @@ def run_slirp_boot(
 ) -> dict[str, object]:
     efi_83 = b"BOOTX64 EFI" if arch == "x86_64" else b"BOOTAA64EFI"
     img_path = scratch / f"{attempt}.img"
+    info, _, _ = frm01.staging_inputs(arch)
+    wire = frm01.encode_boot_info(info)
     build_fat16_esp_image(
         img_path,
         efi_bytes,
         efi_83,
-        boot_cfg_text.encode("utf-8"),
-        probe=probe_inputs(arch, "clean", "clean"),
+        (boot_cfg_text + "probe_boot_info=1\n").encode("utf-8"),
+        probe=probe_inputs(arch, wire, "clean"),
         disk_signature=secrets.randbits(32) or 1,
     )
     machine = "q35" if arch == "x86_64" else "virt,gic-version=3"
-    cpu_arg = "max" if arch == "x86_64" else "max"
+    cpu_arg = "qemu64,+smep,+smap,+x2apic,+rdrand" if arch == "x86_64" else "max"
     # Unrestricted SLIRP (ipv6=off) allows guest 10.0.2.2:<port> -> host 127.0.0.1:<port>.
     argv = [
         qemu_bin,

@@ -38,8 +38,8 @@ use fos_nucleus_region::gateway::{
     encode_handle,
 };
 use fos_nucleus_region::net_proto::{
-    ArpPacket, ETHERTYPE_ARP, EthHeader, NeighborTable, NetError, decode_arp, decode_eth,
-    encode_arp, encode_eth,
+    ArpPacket, ETHERTYPE_ARP, EthHeader, L2LinkConfig, NeighborTable, NetError, decode_arp,
+    decode_eth, encode_arp, encode_eth, http_get_l2, tcp_l2_request_response,
 };
 use fos_nucleus_region::virtio_pci;
 use fos_nucleus_region::virtio_ring_io::{
@@ -538,8 +538,36 @@ pub const LAB_IP: [u8; 4] = [10, 0, 2, 15];
 pub const LAB_GATEWAY: [u8; 4] = [10, 0, 2, 2];
 /// Polls of each used ring before the gateway's answer is abandoned.
 pub const NET_POLLS: u32 = 50_000_000;
+/// Bounded per-step RX poll window during multi-frame TCP/HTTP exchanges over QEMU SLIRP.
+pub const NET_TCP_RX_POLLS: u32 = 500_000;
+/// Default echo payload transmitted over the guest virtio-net NIC when `net_tcp_port` is set.
+pub const NET_TCP_ECHO_PAYLOAD: &[u8] = b"frankenos-nic-echo-v1";
+/// Default HTTP/1.0 path requested over the guest virtio-net NIC when `net_http_port` is set.
+pub const NET_HTTP_GET_PATH: &str = "/os-release";
 /// The shortest Ethernet frame without its FCS: a request is padded to it.
 pub const ETH_MIN: usize = 60;
+
+/// Summary of a completed TCP echo exchange over the guest's claimed virtio-net NIC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NetTcpReport {
+    pub port: u16,
+    pub echo_len: usize,
+    pub frames_sent: u32,
+    pub frames_received: u32,
+    pub retransmits: u32,
+    pub peer_closed: bool,
+}
+
+/// Summary of a completed HTTP/1.0 GET exchange over the guest's claimed virtio-net NIC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NetHttpReport {
+    pub port: u16,
+    pub status_code: u16,
+    pub body_len: usize,
+    pub body_hash8: [u8; 8],
+    pub frames_sent: u32,
+    pub frames_received: u32,
+}
 
 /// Resolve the gateway on the network function Frame lent, through Nucleus's
 /// virtio-net exchange and NET.01, and record the answer on the loan: the
@@ -684,6 +712,232 @@ pub fn gateway_reply(mac: [u8; 6], frame: &[u8]) -> Result<[u8; 6], &'static str
         Err(NetError::OutOfMemory) => Err("net_heap"),
         Err(_) => Err("net_reply"),
     }
+}
+
+/// Run a guarded multi-frame virtio-net session on the claimed `nic`, turning bus
+/// mastering on only for the session and confirming it off + device reset before return.
+fn run_nic_session<'n, T, F>(nic: &'n mut (dyn Nic + 'n), f: F) -> Result<T, &'static str>
+where
+    F: for<'a, 'b, 'c> FnOnce(
+        &mut virtio_ring_io::NetSession<
+            'a,
+            &'b Borrowed<'c, dyn Nic + 'n>,
+            &'b Borrowed<'c, dyn Nic + 'n>,
+        >,
+    ) -> Result<T, &'static str>,
+{
+    let Some((layout, reached)) = claimed_layout(nic.claim()) else {
+        return Err("net_layout");
+    };
+    if !reached {
+        return Err("net_unmapped");
+    }
+    let [
+        desc,
+        avail,
+        used,
+        buffer,
+        tx_desc,
+        tx_avail,
+        tx_used,
+        tx_buffer,
+    ] = nic.pages();
+    let frames = NetFrames {
+        receive: ProbeFrames {
+            desc,
+            avail,
+            used,
+            buffer,
+        },
+        transmit: ProbeFrames {
+            desc: tx_desc,
+            avail: tx_avail,
+            used: tx_used,
+            buffer: tx_buffer,
+        },
+    };
+    let port = Borrowed::new(&mut *nic);
+    let (mut regs, mut mem) = (&port, &port);
+    let started = port
+        .device
+        .borrow_mut()
+        .bus_master(true)
+        .map_err(|_| "net_bus_master");
+    let mut poisoned = false;
+    let outcome: Result<T, &'static str> =
+        started.and_then(|()| {
+            let mut inner_err: Option<&'static str> = None;
+            let session_res: Result<Option<T>, ProbeError> =
+                virtio_ring_io::with_net_session(&layout, &mut regs, &mut mem, frames, |session| {
+                    match f(session) {
+                        Ok(val) => Ok(Some(val)),
+                        Err(reason) => {
+                            inner_err = Some(reason);
+                            Ok(None)
+                        }
+                    }
+                });
+            match session_res {
+                Ok(Some(val)) => Ok(val),
+                Ok(None) => Err(inner_err.unwrap_or("net_tcp")),
+                Err(e) => {
+                    poisoned = e == ProbeError::FramesPoisoned;
+                    Err(probe_reason(e))
+                }
+            }
+        });
+    let refused = port.refused.get();
+    let stopped = nic.bus_master(false);
+    if poisoned || stopped.is_err() {
+        nic.poison();
+    }
+    if stopped.is_err() {
+        return Err("net_bus_master");
+    }
+    if refused {
+        return Err("net_refused");
+    }
+    outcome
+}
+
+fn net_err_reason(err: NetError) -> &'static str {
+    match err {
+        NetError::OutOfMemory => "net_heap",
+        NetError::BadChecksum => "net_checksum",
+        NetError::TruncatedPacket => "net_truncated",
+        NetError::InvalidTcpState => "net_tcp",
+        _ => "net_proto",
+    }
+}
+
+/// Complete an RFC 9293 TCP echo exchange over the guest's claimed virtio-net NIC
+/// (`NET.01` + `DRV.04`): 3-way handshake, request payload transmission, byte-for-byte
+/// echo verification, FIN teardown, and confirmed virtio-net reset with bus mastering off.
+/// Runs in its own non-inlined stack frame with heap-backed frame buffers to protect the
+/// aarch64 EDK2 128 KiB boot stack.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub fn tcp_echo_on_nic(
+    nic: &mut dyn Nic,
+    arp: Arp,
+    remote_ip: [u8; 4],
+    remote_port: u16,
+    local_port: u16,
+    payload: &[u8],
+    max_steps: usize,
+    tx_polls: u32,
+    rx_polls: u32,
+) -> Result<NetTcpReport, &'static str> {
+    if payload.is_empty() || remote_port == 0 || local_port == 0 {
+        return Err("net_arg");
+    }
+    let cfg = L2LinkConfig {
+        local_mac: arp.mac,
+        gateway_mac: arp.gateway_mac,
+        local_ip: arp.ip,
+        remote_ip,
+        local_port,
+        remote_port,
+        seed: 0xF05B_0071_u64 ^ u64::from(remote_port),
+    };
+    run_nic_session(nic, |session| {
+        let mut budget = AllocBudget::unlimited();
+        let mut probe_err: Option<ProbeError> = None;
+        let report = tcp_l2_request_response(
+            cfg,
+            payload,
+            payload.len(),
+            max_steps,
+            |tx, rx| match session.step(tx, rx, tx_polls, rx_polls) {
+                Ok(got) => Ok(got),
+                Err(e) => {
+                    probe_err = Some(e);
+                    Err(NetError::InvalidTcpState)
+                }
+            },
+            &mut budget,
+        );
+        if let Some(e) = probe_err {
+            return Err(probe_reason(e));
+        }
+        let report = report.map_err(net_err_reason)?;
+        if report.response.as_slice() != payload {
+            return Err("net_echo_mismatch");
+        }
+        Ok(NetTcpReport {
+            port: remote_port,
+            echo_len: report.response.len(),
+            frames_sent: report.frames_sent,
+            frames_received: report.frames_received,
+            retransmits: report.retransmits,
+            peer_closed: report.peer_closed,
+        })
+    })
+}
+
+/// Complete a wire-format `HTTP/1.0 GET` over the guest's claimed virtio-net NIC
+/// (`NET.01` + `DRV.04`): RFC 9293 TCP handshake, HTTP request, response header/body
+/// framing, BLAKE3-256 digest prefix of the body, FIN teardown, and confirmed virtio-net
+/// reset with bus mastering off.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub fn http_get_on_nic(
+    nic: &mut dyn Nic,
+    arp: Arp,
+    remote_ip: [u8; 4],
+    remote_port: u16,
+    local_port: u16,
+    host: &str,
+    path: &str,
+    max_steps: usize,
+    tx_polls: u32,
+    rx_polls: u32,
+) -> Result<NetHttpReport, &'static str> {
+    if remote_port == 0 || local_port == 0 {
+        return Err("net_arg");
+    }
+    let cfg = L2LinkConfig {
+        local_mac: arp.mac,
+        gateway_mac: arp.gateway_mac,
+        local_ip: arp.ip,
+        remote_ip,
+        local_port,
+        remote_port,
+        seed: 0xF05B_0072_u64 ^ u64::from(remote_port),
+    };
+    run_nic_session(nic, |session| {
+        let mut budget = AllocBudget::unlimited();
+        let mut probe_err: Option<ProbeError> = None;
+        let resp = http_get_l2(
+            cfg,
+            host,
+            path,
+            max_steps,
+            |tx, rx| match session.step(tx, rx, tx_polls, rx_polls) {
+                Ok(got) => Ok(got),
+                Err(e) => {
+                    probe_err = Some(e);
+                    Err(NetError::InvalidTcpState)
+                }
+            },
+            &mut budget,
+        );
+        if let Some(e) = probe_err {
+            return Err(probe_reason(e));
+        }
+        let resp = resp.map_err(net_err_reason)?;
+        let digest = fos_nucleus_region::bootfs::blake3_hash(resp.body());
+        let mut body_hash8 = [0u8; 8];
+        body_hash8.copy_from_slice(&digest[..8]);
+        Ok(NetHttpReport {
+            port: remote_port,
+            status_code: resp.status_code,
+            body_len: resp.body().len(),
+            body_hash8,
+            frames_sent: resp.frames_sent,
+            frames_received: resp.frames_received,
+        })
+    })
 }
 
 /// Polls the console line may take before the write is refused.
@@ -1469,6 +1723,89 @@ pub struct LoadedProgram<'a> {
     pub window: LoadedWindow,
     pub elf: &'a [u8],
     pub isa: TargetIsa,
+}
+
+/// A defect the loader puts into its own copy of the loaded program's ELF
+/// before Nucleus sees it (`probe_loaded` in BOOT.CFG, `fos-bx7y4`), so a
+/// native boot shows each refusal on the real path. Nucleus and Frame see
+/// only the bytes, and every defect fails the boot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoadedDefect {
+    /// The code segment is writable too: W^X refuses it (`reason=loaded_elf`).
+    WriteExecute,
+    /// The entry names the first segment that is not executable
+    /// (`reason=loaded_elf`).
+    Entry,
+    /// The entry's instruction is undefined, so the program traps off the
+    /// gateway (`reason=loaded_refused`).
+    Trap,
+    /// The first data byte is inverted, so the program's own check fails and
+    /// it exits with that check's number (`reason=loaded_status`).
+    Status,
+}
+
+impl LoadedDefect {
+    /// A copy of `elf` with this defect, or `None` for an image without the
+    /// segment the defect needs, a machine without an undefined instruction
+    /// here, or no memory.
+    pub fn apply(self, elf: &[u8]) -> Option<Vec<u8>> {
+        let word = |at: usize, len: usize| -> Option<u64> {
+            let field = elf.get(at..at.checked_add(len)?)?;
+            Some(
+                field
+                    .iter()
+                    .rev()
+                    .fold(0, |acc, &b| (acc << 8) | u64::from(b)),
+            )
+        };
+        let entry = word(24, 8)?;
+        let phoff = usize::try_from(word(32, 8)?).ok()?;
+        let (size, count) = (word(54, 2)? as usize, word(56, 2)? as usize);
+        // Each PT_LOAD: its header's offset, flags, file offset, address and file size.
+        let mut loads = (0..count).filter_map(|i| {
+            let at = phoff.checked_add(i.checked_mul(size)?)?;
+            (word(at, 4)? == 1).then_some(())?;
+            let flags = u32::try_from(word(at + 4, 4)?).ok()?;
+            Some((
+                at,
+                flags,
+                word(at + 8, 8)?,
+                word(at + 16, 8)?,
+                word(at + 32, 8)?,
+            ))
+        });
+        let (at, bytes): (u64, &[u8]) = match self {
+            Self::WriteExecute => {
+                let (header, flags, ..) = loads.find(|l| l.1 & PF_X != 0)?;
+                (header as u64 + 4, &(flags | PF_W).to_le_bytes())
+            }
+            Self::Entry => {
+                let (.., vaddr, _) = loads.find(|l| l.1 & PF_X == 0)?;
+                (24, &vaddr.to_le_bytes())
+            }
+            Self::Trap => {
+                let (_, _, offset, vaddr, _) =
+                    loads.find(|l| l.1 & PF_X != 0 && entry >= l.3 && entry - l.3 < l.4)?;
+                let undefined: &[u8] = match word(18, 2)? {
+                    62 => &[0x0F, 0x0B], // UD2
+                    183 => &[0; 4],      // UDF #0
+                    _ => return None,
+                };
+                (offset.checked_add(entry - vaddr)?, undefined)
+            }
+            Self::Status => {
+                let (_, _, offset, ..) = loads.find(|l| l.1 & PF_W != 0 && l.4 != 0)?;
+                (offset, &[!*elf.get(usize::try_from(offset).ok()?)?])
+            }
+        };
+        let at = usize::try_from(at).ok()?;
+        let mut copy = Vec::new();
+        copy.try_reserve_exact(elf.len()).ok()?;
+        copy.extend_from_slice(elf);
+        copy.get_mut(at..at.checked_add(bytes.len())?)?
+            .copy_from_slice(bytes);
+        Some(copy)
+    }
 }
 
 /// `argv[0]` of the loaded program. It has no environment.
@@ -2555,6 +2892,60 @@ mod tests {
             Err("reason=loaded_elf"),
             "truncated"
         );
+    }
+
+    #[test]
+    fn loaded_defects_change_one_field_and_reach_their_refusal() {
+        let budget = &mut AllocBudget::unlimited();
+        let changed = |a: &[u8], b: &[u8]| -> std::vec::Vec<usize> {
+            assert_eq!(a.len(), b.len());
+            (0..a.len()).filter(|&i| a[i] != b[i]).collect()
+        };
+        for (machine, isa, undefined) in [
+            (62, TargetIsa::X86_64, &[0x0F, 0x0B][..]),
+            (183, TargetIsa::Aarch64, &[0; 4][..]),
+        ] {
+            let elf = three_segment_elf(machine, 6);
+            let wx = LoadedDefect::WriteExecute.apply(&elf).unwrap();
+            assert_eq!(changed(&elf, &wx), [64 + 56 + 4]);
+            assert_eq!(wx[64 + 56 + 4], 7);
+            let entry = LoadedDefect::Entry.apply(&elf).unwrap();
+            assert_eq!(changed(&elf, &entry), [24, 25]);
+            assert_eq!(entry[24..32], [0; 8]);
+            for bad in [&wx, &entry] {
+                assert_eq!(
+                    compose_loaded(bad, isa, WINDOW, budget).map(|_| ()),
+                    Err("reason=loaded_elf")
+                );
+            }
+            // The other two compose: the program then traps, or fails its
+            // own data check and exits nonzero.
+            let trap = LoadedDefect::Trap.apply(&elf).unwrap();
+            assert_eq!(
+                changed(&elf, &trap),
+                (0x1010..0x1010 + undefined.len()).collect::<std::vec::Vec<_>>()
+            );
+            let (image, bytes) = compose_loaded(&trap, isa, WINDOW, budget).unwrap();
+            let at = (image.entry - WINDOW.base) as usize;
+            assert_eq!(&bytes[at..at + undefined.len()], undefined);
+            let status = LoadedDefect::Status.apply(&elf).unwrap();
+            assert_eq!(changed(&elf, &status), [0x2000]);
+            let (_, bytes) = compose_loaded(&status, isa, WINDOW, budget).unwrap();
+            assert_eq!(bytes[0x2000], !b'd');
+            assert_eq!(bytes[0x2001..0x2018], b"data-initial-0123456789!"[1..]);
+        }
+        // No copy for a machine without an undefined instruction here, or
+        // for an image whose program headers are cut off.
+        assert_eq!(LoadedDefect::Trap.apply(&three_segment_elf(3, 6)), None);
+        let elf = three_segment_elf(62, 6);
+        for defect in [
+            LoadedDefect::WriteExecute,
+            LoadedDefect::Entry,
+            LoadedDefect::Trap,
+            LoadedDefect::Status,
+        ] {
+            assert_eq!(defect.apply(&elf[..64]), None, "{defect:?}");
+        }
     }
 
     /// The fixed program's Frame stand-in, as in LAB.09.

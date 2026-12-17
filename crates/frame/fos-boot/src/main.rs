@@ -1207,10 +1207,10 @@ mod uefi_entry {
                 },
                 super::heap_range(),
                 &mut |p, r, m, u, l, w, images, disk, nic, console| {
-                    let (seal, attempt) = (seal.as_ref(), boot_cfg.attempt());
-                    let loaded = Some((l, w));
+                    let (seal, cfg) = (seal.as_ref(), &boot_cfg);
+                    let loaded = Some((l, w, cfg.probe_loaded));
                     super::enter_nucleus(
-                        p, r, m, u, loaded, images, seal, disk, nic, console, attempt,
+                        p, r, m, u, loaded, images, seal, disk, nic, console, &boot_cfg,
                     )
                 },
             )
@@ -1236,10 +1236,10 @@ mod uefi_entry {
                 },
                 super::heap_range(),
                 &mut |p, r, m, u, l, w, images, disk, nic, console| {
-                    let (seal, attempt) = (seal.as_ref(), boot_cfg.attempt());
-                    let loaded = Some((l, w));
+                    let (seal, cfg) = (seal.as_ref(), &boot_cfg);
+                    let loaded = Some((l, w, cfg.probe_loaded));
                     super::enter_nucleus(
-                        p, r, m, u, loaded, images, seal, disk, nic, console, attempt,
+                        p, r, m, u, loaded, images, seal, disk, nic, console, &boot_cfg,
                     )
                 },
             )
@@ -1804,13 +1804,14 @@ fn enter_nucleus(
     loaded: Option<(
         &mut fos_boot::nucleus::LoadedEntry<'_>,
         fos_boot::nucleus::LoadedWindow,
+        Option<fos_boot::nucleus::LoadedDefect>,
     )>,
     images: &fos_frame_mm::BootPages,
     seal: Option<&fos_boot::boot_info::BootSeal>,
     disk: Option<&mut dyn fos_frame_pci::Disk>,
     nic: Option<&mut dyn fos_frame_pci::Nic>,
     console: Option<&mut dyn fos_frame_pci::Console>,
-    attempt: &str,
+    cfg: &crate::cfg::BootCfg,
 ) -> Result<(), &'static str> {
     use fos_boot::nucleus::{
         CONSOLE_POLLS, DISK_POLLS, HEAP_PAGES, HEAP_SIZE, HeapBudget, NET_POLLS,
@@ -1854,7 +1855,68 @@ fn enter_nucleus(
         // Then the gateway, by one ARP exchange on the claimed network
         // function; Frame prints the answer once this call returns.
         if let Some(nic) = nic {
-            let _ = fos_boot::nucleus::resolve_boot_gateway(nic, NET_POLLS);
+            let arp = fos_boot::nucleus::resolve_boot_gateway(nic, NET_POLLS);
+            if cfg.net_tcp_port.is_some() || cfg.net_http_port.is_some() {
+                match arp {
+                    Ok(arp) => {
+                        if let Some(port) = cfg.net_tcp_port {
+                            match fos_boot::nucleus::tcp_echo_on_nic(
+                                nic,
+                                arp,
+                                fos_boot::nucleus::LAB_GATEWAY,
+                                port,
+                                49_152,
+                                fos_boot::nucleus::NET_TCP_ECHO_PAYLOAD,
+                                64,
+                                NET_POLLS,
+                                fos_boot::nucleus::NET_TCP_RX_POLLS,
+                            ) {
+                                Ok(rep) => {
+                                    let _ = write!(
+                                        marker,
+                                        " tcp=ok:{}:{}/{}",
+                                        rep.echo_len, rep.frames_sent, rep.frames_received
+                                    );
+                                }
+                                Err(reason) => {
+                                    let _ = write!(marker, " tcp=err:{reason}");
+                                }
+                            }
+                        }
+                        if let Some(port) = cfg.net_http_port {
+                            match fos_boot::nucleus::http_get_on_nic(
+                                nic,
+                                arp,
+                                fos_boot::nucleus::LAB_GATEWAY,
+                                port,
+                                49_153,
+                                "10.0.2.2",
+                                fos_boot::nucleus::NET_HTTP_GET_PATH,
+                                64,
+                                NET_POLLS,
+                                fos_boot::nucleus::NET_TCP_RX_POLLS,
+                            ) {
+                                Ok(rep) => {
+                                    let _ = write!(
+                                        marker,
+                                        " http=ok:{}:{}:",
+                                        rep.status_code, rep.body_len
+                                    );
+                                    for b in rep.body_hash8 {
+                                        let _ = write!(marker, "{b:02x}");
+                                    }
+                                }
+                                Err(reason) => {
+                                    let _ = write!(marker, " http=err:{reason}");
+                                }
+                            }
+                        }
+                    }
+                    Err(reason) => {
+                        let _ = write!(marker, " net=err:{reason}");
+                    }
+                }
+            }
         }
         // Then one line on the claimed console; Frame prints what the device
         // took once this call returns.
@@ -1864,25 +1926,37 @@ fn enter_nucleus(
             } else {
                 "x86_64"
             };
-            let _ = fos_boot::nucleus::write_boot_console(console, arch, attempt, CONSOLE_POLLS);
+            let _ =
+                fos_boot::nucleus::write_boot_console(console, arch, cfg.attempt(), CONSOLE_POLLS);
         }
         let program = fos_boot::nucleus::UserProgram {
             enter: user,
             handoff: seal.map(|seal| (seal, images)),
         };
-        // `fos-jotdz`: then the static program linked into this image.
-        let loaded = loaded.map(|(enter, window)| fos_boot::nucleus::LoadedProgram {
-            enter,
-            window,
-            elf: init_elf(),
-            isa: if cfg!(target_arch = "aarch64") {
-                fos_boot::nucleus::TargetIsa::Aarch64
-            } else {
-                fos_boot::nucleus::TargetIsa::X86_64
-            },
+        // `fos-jotdz`: then the static program linked into this image. A
+        // `probe_loaded` control (`fos-bx7y4`) runs a defective copy instead,
+        // which lives on the heap until the programs are done.
+        let defect = loaded.as_ref().and_then(|&(_, _, defect)| defect);
+        let defective = defect.map(|defect| defect.apply(init_elf()));
+        let elf = match &defective {
+            None => Ok(init_elf()),
+            Some(Some(copy)) => Ok(copy.as_slice()),
+            Some(None) => Err("reason=loaded_probe"),
+        };
+        let result = elf.and_then(|elf| {
+            let loaded = loaded.map(|(enter, window, _)| fos_boot::nucleus::LoadedProgram {
+                enter,
+                window,
+                elf,
+                isa: if cfg!(target_arch = "aarch64") {
+                    fos_boot::nucleus::TargetIsa::Aarch64
+                } else {
+                    fos_boot::nucleus::TargetIsa::X86_64
+                },
+            });
+            fos_boot::nucleus::run_programs(pages, resume, marker, None, Some(program), loaded)
         });
-        let result =
-            fos_boot::nucleus::run_programs(pages, resume, marker, None, Some(program), loaded);
+        drop(defective);
         let slab = BSP_HEAP
             .access(|heap| heap.finish())
             .ok_or("reason=heap_busy")??;

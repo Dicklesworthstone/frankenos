@@ -1,6 +1,8 @@
 //! Pure safe `BOOT.CFG` parser for `fos-boot` (shared between UEFI and host tests).
 #![forbid(unsafe_code)]
 
+use fos_boot::nucleus::LoadedDefect;
+
 pub const DEFAULT_ATTEMPT_X86: &str = "frm02-g0";
 pub const DEFAULT_ATTEMPT_ARM: &str = "frm03-g0";
 pub const MAX_ATTEMPT_LEN: usize = 64;
@@ -18,6 +20,12 @@ pub struct BootCfg {
     pub probe_firmware: bool,
     pub probe_unmapped_vectors: bool,
     pub probe_boot_info: bool,
+    /// A defect for the loader's copy of its loaded program (`fos-bx7y4`).
+    pub probe_loaded: Option<LoadedDefect>,
+    /// Optional TCP echo target port on QEMU SLIRP gateway (`10.0.2.2`, NET.01/DRV.04).
+    pub net_tcp_port: Option<u16>,
+    /// Optional HTTP/1.0 GET target port on QEMU SLIRP gateway (`10.0.2.2`, NET.01/DRV.04).
+    pub net_http_port: Option<u16>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +58,9 @@ impl BootCfg {
             probe_firmware: false,
             probe_unmapped_vectors: false,
             probe_boot_info: false,
+            probe_loaded: None,
+            net_tcp_port: None,
+            net_http_port: None,
         }
     }
 
@@ -73,7 +84,7 @@ impl BootCfg {
         }
         let text = core::str::from_utf8(raw).map_err(|_| BootCfgError::InvalidUtf8)?;
         let mut cfg = Self::default_for_arch(is_aarch64);
-        let mut seen = 0u8;
+        let mut seen = 0u16;
         for raw_line in text.lines() {
             let line = raw_line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -126,6 +137,24 @@ impl BootCfg {
                     cfg.probe_boot_info = parse_bool01(val)?;
                     1 << 6
                 }
+                "probe_loaded" => {
+                    cfg.probe_loaded = Some(match val {
+                        "wx" => LoadedDefect::WriteExecute,
+                        "entry" => LoadedDefect::Entry,
+                        "trap" => LoadedDefect::Trap,
+                        "status" => LoadedDefect::Status,
+                        _ => return Err(BootCfgError::InvalidFlag),
+                    });
+                    1 << 7
+                }
+                "net_tcp_port" => {
+                    cfg.net_tcp_port = Some(parse_port(val)?);
+                    1 << 8
+                }
+                "net_http_port" => {
+                    cfg.net_http_port = Some(parse_port(val)?);
+                    1 << 9
+                }
                 _ => return Err(BootCfgError::UnknownKey),
             };
             if seen & flag != 0 {
@@ -163,6 +192,14 @@ fn parse_bool01(val: &str) -> Result<bool, BootCfgError> {
         "1" | "true" => Ok(true),
         _ => Err(BootCfgError::InvalidFlag),
     }
+}
+
+fn parse_port(val: &str) -> Result<u16, BootCfgError> {
+    let port: u16 = val.parse().map_err(|_| BootCfgError::InvalidFlag)?;
+    if port == 0 {
+        return Err(BootCfgError::InvalidFlag);
+    }
+    Ok(port)
 }
 
 /// Page-aligned executable `.text` RVA range extracted from a loaded PE/COFF UEFI image.
@@ -324,6 +361,8 @@ mod tests {
             "probe_firmware",
             "probe_unmapped_vectors",
             "probe_boot_info",
+            "net_tcp_port",
+            "net_http_port",
         ] {
             let input = format!("{key}=1\n # comment\n {key} = 1\r\n");
             assert_eq!(
@@ -331,8 +370,42 @@ mod tests {
                 Err(BootCfgError::DuplicateKey)
             );
         }
+        let net_cfg = BootCfg::parse(b"net_tcp_port=18081\nnet_http_port=18082", false).unwrap();
+        assert_eq!(net_cfg.net_tcp_port, Some(18081));
+        assert_eq!(net_cfg.net_http_port, Some(18082));
+        assert_eq!(
+            BootCfg::parse(b"net_tcp_port=0", false),
+            Err(BootCfgError::InvalidFlag)
+        );
+        assert_eq!(
+            BootCfg::parse(b"net_http_port=abc", true),
+            Err(BootCfgError::InvalidFlag)
+        );
         assert_eq!(
             BootCfg::parse(b"probe_boot_info=1\nprobe_boot_info=0", false),
+            Err(BootCfgError::DuplicateKey)
+        );
+        assert_eq!(BootCfg::parse(b"", false).unwrap().probe_loaded, None);
+        for (value, defect) in [
+            ("wx", LoadedDefect::WriteExecute),
+            ("entry", LoadedDefect::Entry),
+            ("trap", LoadedDefect::Trap),
+            ("status", LoadedDefect::Status),
+        ] {
+            for is_aarch64 in [false, true] {
+                let input = format!("probe_loaded = {value}\n");
+                let parsed = BootCfg::parse(input.as_bytes(), is_aarch64).unwrap();
+                assert_eq!(parsed.probe_loaded, Some(defect));
+            }
+        }
+        for input in ["probe_loaded=1", "probe_loaded=", "probe_loaded=WX"] {
+            assert_eq!(
+                BootCfg::parse(input.as_bytes(), false),
+                Err(BootCfgError::InvalidFlag)
+            );
+        }
+        assert_eq!(
+            BootCfg::parse(b"probe_loaded=wx\nprobe_loaded=trap", false),
             Err(BootCfgError::DuplicateKey)
         );
         let mut buf = [0u8; MAX_CFG_BYTES + 1];
