@@ -58,8 +58,14 @@ pub enum RegionState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JobError {
-    StageBudgetExceeded { stage: usize, max: usize },
-    PipeBudgetExceeded { pipes: usize, max: usize },
+    StageBudgetExceeded {
+        stage: usize,
+        max: usize,
+    },
+    PipeBudgetExceeded {
+        pipes: usize,
+        max: usize,
+    },
     MemoryBudgetExceeded {
         stage: usize,
         requested: u64,
@@ -280,7 +286,10 @@ impl JobRegion {
                 next_pipe_id += 1;
             }
             // Check memory budget
-            let remaining = self.budget.max_memory_bytes.saturating_sub(self.reserved_bytes);
+            let remaining = self
+                .budget
+                .max_memory_bytes
+                .saturating_sub(self.reserved_bytes);
             if spec.memory_bytes > remaining {
                 self.cancel_and_drain();
                 return Err(JobError::MemoryBudgetExceeded {
@@ -335,7 +344,12 @@ impl JobRegion {
 
     /// Complete a running pipeline normally (or interrupt it with SIGINT when `interrupt=true`),
     /// returning a full quiescence report (`fos-46tm`).
-    pub fn finish_pipeline(&mut self, interrupt: bool, stage_exit_codes: &[i32], pipefail: bool) -> PipelineOutcome {
+    pub fn finish_pipeline(
+        &mut self,
+        interrupt: bool,
+        stage_exit_codes: &[i32],
+        pipefail: bool,
+    ) -> PipelineOutcome {
         let stages_started = self.stages.len();
         let pipes_allocated = self.pipes.len();
         self.cancel_and_drain();

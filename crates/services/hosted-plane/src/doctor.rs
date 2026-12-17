@@ -97,6 +97,25 @@ impl ReadOnlyObserver {
         Ok(names)
     }
 
+    pub fn list_dir_subdirs(&mut self, rel: &str) -> Result<Vec<String>, PlaneError> {
+        self.reads_performed = self.reads_performed.saturating_add(1);
+        let dir = self.root.join(rel);
+        if !dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        let mut names = Vec::new();
+        for ent in fs::read_dir(&dir).map_err(|e| PlaneError::Io(e.to_string()))? {
+            let ent = ent.map_err(|e| PlaneError::Io(e.to_string()))?;
+            if ent.path().is_dir()
+                && let Some(name) = ent.file_name().to_str()
+            {
+                names.push(name.to_string());
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
     /// Deliberately traps any write attempted through the storage layer during
     /// diagnosis (`fos-3yqs` negative control).
     pub fn attempt_write_forbidden(&mut self, rel: &str, _bytes: &[u8]) -> Result<(), PlaneError> {
@@ -351,6 +370,55 @@ pub fn diagnose_profile_readonly(
                 missing_prerequisites: Vec::new(),
             });
         }
+    } else if obs.exists("atlas.view") {
+        let raw = obs.read_bytes("atlas.view")?;
+        let text = String::from_utf8_lossy(&raw);
+        let parsed = parse_json(&text).ok();
+        let view_head = parsed
+            .as_ref()
+            .and_then(|v| v.get("witness_head_hash"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let view_seq = parsed
+            .as_ref()
+            .and_then(|v| v.get("applied_seq"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(-1);
+        let view_cut = parsed
+            .as_ref()
+            .and_then(|v| v.get("cut_digest"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let rebuilt_cut = HostedAtlas::rebuild_from_records(&verified_records)
+            .map(|a| a.cut_digest)
+            .unwrap_or_default();
+        if view_head == witness_head
+            && view_seq == witness_count as i64
+            && !rebuilt_cut.is_empty()
+            && view_cut == rebuilt_cut
+        {
+            findings.push(CheckFinding {
+                check_id: "atlas_witness_agreement".into(),
+                invariant: "FOS-INV-15".into(),
+                status: CheckStatus::Passed,
+                severity: "info".into(),
+                detail: "live atlas.view and cut_digest match witness head".into(),
+                repair_action: None,
+                missing_prerequisites: Vec::new(),
+            });
+        } else {
+            findings.push(CheckFinding {
+                check_id: "atlas_witness_agreement".into(),
+                invariant: "FOS-INV-15".into(),
+                status: CheckStatus::Failed,
+                severity: "warning".into(),
+                detail: format!(
+                    "live atlas.view stale/divergent (applied_seq={view_seq}, witness_count={witness_count})"
+                ),
+                repair_action: Some("rebuild_atlas_from_witness".into()),
+                missing_prerequisites: Vec::new(),
+            });
+        }
     } else {
         findings.push(CheckFinding {
             check_id: "atlas_witness_agreement".into(),
@@ -364,13 +432,34 @@ pub fn diagnose_profile_readonly(
     }
 
     // Check 3: Depot content-addressed object integrity + replica repair prerequisite (FOS-INV-17)
-    let obj_files = obs.list_dir_files("depot/objects")?;
+    let mut verified_obj_count = 0usize;
     let mut corrupt_objects: Vec<String> = Vec::new();
+    let obj_files = obs.list_dir_files("depot/objects")?;
     for fname in &obj_files {
         let bytes = obs.read_bytes(&format!("depot/objects/{fname}"))?;
         let actual = blake3_hex(&bytes);
+        verified_obj_count += 1;
         if actual != *fname {
             corrupt_objects.push(fname.clone());
+        }
+    }
+    // Also verify real `depotd::Depot::open_hosted` domain fan-out objects:
+    // `depot/domains/<domain>/objects/<2-char-fan>/<blake3_hex>`.
+    for domain in obs.list_dir_subdirs("depot/domains")? {
+        let obj_root = format!("depot/domains/{domain}/objects");
+        for fan in obs.list_dir_subdirs(&obj_root)? {
+            let fan_dir = format!("{obj_root}/{fan}");
+            for fname in obs.list_dir_files(&fan_dir)? {
+                if fname.ends_with(".tmp") {
+                    continue;
+                }
+                let bytes = obs.read_bytes(&format!("{fan_dir}/{fname}"))?;
+                let actual = blake3_hex(&bytes);
+                verified_obj_count += 1;
+                if actual != fname {
+                    corrupt_objects.push(format!("{domain}/{fname}"));
+                }
+            }
         }
     }
     if corrupt_objects.is_empty() {
@@ -379,7 +468,7 @@ pub fn diagnose_profile_readonly(
             invariant: "FOS-INV-17".into(),
             status: CheckStatus::Passed,
             severity: "info".into(),
-            detail: format!("verified {} depot objects", obj_files.len()),
+            detail: format!("verified {verified_obj_count} depot objects"),
             repair_action: None,
             missing_prerequisites: Vec::new(),
         });

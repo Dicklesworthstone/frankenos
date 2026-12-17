@@ -285,9 +285,7 @@ fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
                 i += 1;
                 continue;
             }
-            b'{' if i + 1 == bytes.len()
-                || matches!(bytes[i + 1], b' ' | b'\t' | b'\n' | b';') =>
-            {
+            b'{' if i + 1 == bytes.len() || matches!(bytes[i + 1], b' ' | b'\t' | b'\n' | b';') => {
                 tokens.push(Token::LBrace);
                 i += 1;
                 continue;
@@ -476,7 +474,11 @@ fn lex_dollar(input: &str, start: usize) -> Result<(WordPart, usize), ParseError
 
 /// Scan `$(...)` balancing nested `$(...)`, `( ... )`, `'...'`, `"..."`, and `\` escapes.
 /// Ensures quoted `)` or `|` inside `'...'` or `"..."` NEVER prematurely terminates `$(...)`!
-fn scan_cmd_subst(input: &str, dollar_pos: usize, depth: usize) -> Result<(String, usize), ParseError> {
+fn scan_cmd_subst(
+    input: &str,
+    dollar_pos: usize,
+    depth: usize,
+) -> Result<(String, usize), ParseError> {
     if depth >= MAX_PARSE_DEPTH {
         return Err(ParseError::UnexpectedToken {
             expected: "bounded command substitution nesting".into(),
@@ -621,7 +623,11 @@ impl Parser {
         }
     }
 
-    fn parse_list(&mut self, stop_keywords: &[&str], stop_rbrace: bool) -> Result<Command, ParseError> {
+    fn parse_list(
+        &mut self,
+        stop_keywords: &[&str],
+        stop_rbrace: bool,
+    ) -> Result<Command, ParseError> {
         if self.depth >= MAX_PARSE_DEPTH {
             return Err(ParseError::UnexpectedToken {
                 expected: "bounded compound command nesting".into(),

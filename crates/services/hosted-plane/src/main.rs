@@ -1,19 +1,20 @@
 //! `hosted-plane` CLI entrypoint (`HST.02`–`HST.04` G1; `STA.10`–`STA.11` & `AGT.08`–`AGT.09` G2).
 #![forbid(unsafe_code)]
 
+use depotd::blake3_hex;
 use hosted_plane::agent_plane::run_agt08_agt09_integrated;
 use hosted_plane::anchors::run_sta10_sta11_integrated;
 use hosted_plane::approvals::run_sec06_integrated;
 use hosted_plane::audit::run_sec11_integrated;
+use hosted_plane::bus::HostedServer;
 use hosted_plane::config::run_sta07_integrated;
 use hosted_plane::confinement::run_hst03_integrated;
 use hosted_plane::crash::run_rel06_integrated;
 use hosted_plane::doctor::run_rel05_integrated;
 use hosted_plane::graph::run_sta09_integrated;
 use hosted_plane::identity::run_sec08_integrated;
+use hosted_plane::json::{JsonValue, parse_json};
 use hosted_plane::migration::run_hst04_integrated;
-use hosted_plane::bus::HostedServer;
-use hosted_plane::json::JsonValue;
 use hosted_plane::secrets::run_sec05_integrated;
 use hosted_plane::witness::ProfileJail;
 use hosted_plane::workflow::{
@@ -25,7 +26,9 @@ use hosted_plane::workflow::{
 use hosted_plane::{run_hst02_integrated, run_hst02_negative_control};
 use std::env;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::thread;
@@ -307,8 +310,7 @@ fn main() -> ExitCode {
             }
             match sub.as_str() {
                 "acquire" => {
-                    let (Some(p), Some(w), Some(a), Some(rel)) =
-                        (profile, workspace, agent, path)
+                    let (Some(p), Some(w), Some(a), Some(rel)) = (profile, workspace, agent, path)
                     else {
                         eprintln!(
                             "usage: hosted-plane workspace-lease acquire --profile <dir> --workspace <dir> --agent <name> --path <rel> [--reason <str>]"
@@ -318,8 +320,7 @@ fn main() -> ExitCode {
                     emit_workflow_result(workspace_lease_acquire(&p, &w, &a, &rel, &reason))
                 }
                 "release" => {
-                    let (Some(p), Some(w), Some(a), Some(rel)) =
-                        (profile, workspace, agent, path)
+                    let (Some(p), Some(w), Some(a), Some(rel)) = (profile, workspace, agent, path)
                     else {
                         eprintln!(
                             "usage: hosted-plane workspace-lease release --profile <dir> --workspace <dir> --agent <name> --path <rel>"
@@ -925,7 +926,9 @@ fn main() -> ExitCode {
                 Err(e) => {
                     println!(
                         "{}",
-                        WorkflowError::from_plane(e).to_envelope().to_canonical_string()
+                        WorkflowError::from_plane(e)
+                            .to_envelope()
+                            .to_canonical_string()
                     );
                     return ExitCode::from(1);
                 }
@@ -935,7 +938,9 @@ fn main() -> ExitCode {
                 Err(e) => {
                     println!(
                         "{}",
-                        WorkflowError::from_plane(e).to_envelope().to_canonical_string()
+                        WorkflowError::from_plane(e)
+                            .to_envelope()
+                            .to_canonical_string()
                     );
                     return ExitCode::from(1);
                 }
@@ -984,6 +989,135 @@ fn main() -> ExitCode {
             } else {
                 ExitCode::from(1)
             }
+        }
+        "service-worker" => {
+            let mut name: Option<String> = None;
+            let mut sock: Option<PathBuf> = None;
+            let mut region: u64 = 0;
+            let mut generation: u64 = 0;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--name" => {
+                        i += 1;
+                        name = rest.get(i).cloned();
+                    }
+                    "--sock" => {
+                        i += 1;
+                        sock = rest.get(i).map(PathBuf::from);
+                    }
+                    "--region" => {
+                        i += 1;
+                        if let Ok(v) = parse_u64_arg("--region", rest.get(i)) {
+                            region = v;
+                        }
+                    }
+                    "--gen" => {
+                        i += 1;
+                        if let Ok(v) = parse_u64_arg("--gen", rest.get(i)) {
+                            generation = v;
+                        }
+                    }
+                    other => {
+                        eprintln!("unknown service-worker flag `{other}`");
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 1;
+            }
+            let (Some(svc_name), Some(sock_path)) = (name, sock) else {
+                eprintln!(
+                    "usage: hosted-plane service-worker --name <svc> --sock <path> --region <n> --gen <n>"
+                );
+                return ExitCode::from(2);
+            };
+            let Ok(token) = env::var("FOS_SERVICE_TOKEN") else {
+                eprintln!("service-worker requires FOS_SERVICE_TOKEN");
+                return ExitCode::from(1);
+            };
+            if token.is_empty() {
+                eprintln!("service-worker requires non-empty FOS_SERVICE_TOKEN");
+                return ExitCode::from(1);
+            }
+            let token_digest = blake3_hex(token.as_bytes());
+            if sock_path.exists() {
+                let _ = fs::remove_file(&sock_path);
+            }
+            let listener = match UnixListener::bind(&sock_path) {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("service-worker bind {}: {e}", sock_path.display());
+                    return ExitCode::from(1);
+                }
+            };
+            let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
+            let pid = std::process::id();
+            let ready = JsonValue::obj(vec![
+                ("ready", JsonValue::Bool(true)),
+                ("service", JsonValue::str_val(&svc_name)),
+                ("pid", JsonValue::Int(i64::from(pid))),
+                ("region", JsonValue::Int(region as i64)),
+                ("gen", JsonValue::Int(generation as i64)),
+                (
+                    "sock",
+                    JsonValue::str_val(sock_path.to_string_lossy().as_ref()),
+                ),
+            ]);
+            println!("{}", ready.to_canonical_string());
+            let _ = io::stdout().flush();
+
+            for incoming in listener.incoming() {
+                let Ok(mut stream) = incoming else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                let mut line = String::new();
+                if let Ok(cloned) = stream.try_clone() {
+                    let _ = BufReader::new(cloned).read_line(&mut line);
+                }
+                let op = parse_json(line.trim())
+                    .ok()
+                    .and_then(|v| v.get("op").and_then(JsonValue::as_str).map(String::from))
+                    .unwrap_or_default();
+                let (reply, should_stop) = match op.as_str() {
+                    "ping" => (
+                        JsonValue::obj(vec![
+                            ("ok", JsonValue::Bool(true)),
+                            ("service", JsonValue::str_val(&svc_name)),
+                            ("pid", JsonValue::Int(i64::from(pid))),
+                            ("region", JsonValue::Int(region as i64)),
+                            ("gen", JsonValue::Int(generation as i64)),
+                            ("token_digest", JsonValue::str_val(&token_digest)),
+                        ]),
+                        false,
+                    ),
+                    "shutdown" => (
+                        JsonValue::obj(vec![
+                            ("ok", JsonValue::Bool(true)),
+                            ("stopping", JsonValue::Bool(true)),
+                            ("pid", JsonValue::Int(i64::from(pid))),
+                        ]),
+                        true,
+                    ),
+                    _ => (
+                        JsonValue::obj(vec![
+                            ("ok", JsonValue::Bool(false)),
+                            ("error", JsonValue::str_val("UNKNOWN_OP")),
+                        ]),
+                        false,
+                    ),
+                };
+                let mut wire = reply.to_canonical_string();
+                wire.push('\n');
+                let _ = stream.write_all(wire.as_bytes());
+                let _ = stream.flush();
+                if should_stop {
+                    break;
+                }
+            }
+            let _ = fs::remove_file(&sock_path);
+            ExitCode::SUCCESS
         }
         other => {
             eprintln!("unknown subcommand `{other}`");

@@ -8,6 +8,7 @@ pub mod exec;
 pub mod ext4_volume;
 pub mod job_region;
 pub mod parser;
+pub mod plane_client;
 
 use crate::completion::{
     LineEditor, complete_line, load_nerve_dir, parse_nerve_schema,
@@ -24,8 +25,7 @@ use std::path::Path;
 pub fn run_run01_self_test(nerve_dir: Option<&Path>, canary: &str) -> String {
     // 1. fos-b9yp: nested command substitutions with quoted delimiters & exact argument boundaries
     let mut sh = ShellState::new();
-    let nested_script =
-        r#"printf '<%s>\n' "alpha $(printf '%s' 'b | c; d')" "" "outer $(printf '%s' "mid $(printf '%s' 'inner | ) x')")""#;
+    let nested_script = r#"printf '<%s>\n' "alpha $(printf '%s' 'b | c; d')" "" "outer $(printf '%s' "mid $(printf '%s' 'inner | ) x')")""#;
     let b9yp_res = sh.eval_script(nested_script);
     let expected_b9yp = "<alpha b | c; d>\n<>\n<outer mid inner | ) x>\n";
     let fos_b9yp = matches!(
@@ -70,8 +70,10 @@ pub fn run_run01_self_test(nerve_dir: Option<&Path>, canary: &str) -> String {
         },
     ];
     let admit_err = region_fail.start_pipeline(&stages_fail);
-    let fos_owp7 = matches!(admit_err, Err(JobError::MemoryBudgetExceeded { stage: 2, .. }))
-        && region_fail.assert_quiescent().is_ok()
+    let fos_owp7 = matches!(
+        admit_err,
+        Err(JobError::MemoryBudgetExceeded { stage: 2, .. })
+    ) && region_fail.assert_quiescent().is_ok()
         && region_fail.active_stages() == 0
         && region_fail.open_pipes() == 0
         && region_fail.active_reservations() == 0

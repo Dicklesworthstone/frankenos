@@ -123,8 +123,8 @@ pub fn load_nerve_dir(dir: &Path) -> Result<Vec<NerveMethodSpec>, String> {
     entries.sort();
     let mut specs = Vec::new();
     for path in entries {
-        let content = fs::read_to_string(&path)
-            .map_err(|e| format!("read {}: {e}", path.display()))?;
+        let content =
+            fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
         specs.extend(parse_nerve_schema(&content));
     }
     Ok(specs)
@@ -196,11 +196,7 @@ pub fn complete_line(
                     out.push(CompletionCandidate {
                         display: spec.method.clone(),
                         insert_text: shell_quote_arg(&spec.method),
-                        description: format!(
-                            "[{}] {}",
-                            spec.reversibility.as_str(),
-                            spec.doc
-                        ),
+                        description: format!("[{}] {}", spec.reversibility.as_str(), spec.doc),
                         reversibility: Some(spec.reversibility),
                     });
                 }
@@ -298,9 +294,7 @@ pub fn redact_history_entry(line: &str, extra_secrets: &[&str]) -> String {
     let mut out = String::with_capacity(line.len());
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i].is_ascii_whitespace()
-            || matches!(bytes[i], b';' | b'|' | b'&' | b'(' | b')')
-        {
+        if bytes[i].is_ascii_whitespace() || matches!(bytes[i], b';' | b'|' | b'&' | b'(' | b')') {
             out.push(bytes[i] as char);
             i += 1;
             continue;

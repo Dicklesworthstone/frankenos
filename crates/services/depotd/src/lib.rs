@@ -864,6 +864,20 @@ impl Depot {
             .is_some_and(|o| !o.quarantined)
     }
 
+    pub fn object_meta(&self, domain: &str, digest: &str) -> Option<&ObjectMeta> {
+        self.objects
+            .get(&(domain.to_string(), digest.to_string()))
+            .filter(|o| !o.quarantined)
+    }
+
+    pub fn list_roots(&self, domain: &str) -> Vec<RootRecord> {
+        self.roots
+            .values()
+            .filter(|r| r.domain == domain)
+            .cloned()
+            .collect()
+    }
+
     pub fn provisional_pin_state(&self, pub_id: &str) -> Option<PinState> {
         self.provisional_pins.get(pub_id).map(|p| p.state)
     }

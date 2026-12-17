@@ -642,7 +642,10 @@ impl Ext4Volume {
 
     fn inode_location(&self, ino: u32) -> Result<(u32, usize), String> {
         if ino == 0 || ino > self.inode_count {
-            return Err(format!("inode {ino} out of bounds 1..={}", self.inode_count));
+            return Err(format!(
+                "inode {ino} out of bounds 1..={}",
+                self.inode_count
+            ));
         }
         let idx = (ino - 1) as usize;
         let inodes_per_block = BLOCK_SIZE / EXT4_INODE_SIZE;
@@ -685,7 +688,9 @@ impl Ext4Volume {
                 let name_len = usize::from(blk[off + 6]);
                 let file_type = blk[off + 7];
                 if rec_len < 8 || !rec_len.is_multiple_of(4) || off + rec_len > BLOCK_SIZE {
-                    return Err(format!("invalid ext4_dir_entry_2 rec_len={rec_len} at off={off}"));
+                    return Err(format!(
+                        "invalid ext4_dir_entry_2 rec_len={rec_len} at off={off}"
+                    ));
                 }
                 if ino != 0 {
                     if name_len == 0 || 8 + name_len > rec_len {
@@ -1187,7 +1192,9 @@ impl Ext4Volume {
                 return Err(format!("cannot overwrite existing directory `{dst}`"));
             }
             if src_entry.kind == EntryKind::Directory {
-                return Err(format!("cannot replace regular file `{dst}` with directory"));
+                return Err(format!(
+                    "cannot replace regular file `{dst}` with directory"
+                ));
             }
             let old_inode = self.read_inode(existing_dst.ino)?;
             let _ = self.remove_dir_entry(dst_parent, dst_name)?;

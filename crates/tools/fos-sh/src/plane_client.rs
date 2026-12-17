@@ -1,0 +1,590 @@
+//! Standalone `std`-only Unix-domain-socket Nerve client for `fos-sh` (`RUN.01` + `HST.02`).
+//!
+//! Speaks the exact line-delimited JSON Nerve envelope protocol served by `hosted-plane`
+//! on `nerve.sock`, without linking any service crate (plan §32.1).
+//! Enforces strict `request_id` correlation (`fos-m58s`), 64 KiB frame cap, and fail-closed
+//! error reporting (Doctrine C8, C10).
+#![forbid(unsafe_code)]
+
+use std::fmt;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+pub const MAX_FRAME_BYTES: usize = 65_536;
+const MAX_JSON_DEPTH: usize = 64;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum JsonVal {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Str(String),
+    Arr(Vec<JsonVal>),
+    Obj(Vec<(String, JsonVal)>),
+}
+
+impl JsonVal {
+    pub fn obj(fields: Vec<(&str, JsonVal)>) -> Self {
+        Self::Obj(
+            fields
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
+        )
+    }
+
+    pub fn s(val: &str) -> Self {
+        Self::Str(val.to_string())
+    }
+
+    pub fn get(&self, key: &str) -> Option<&JsonVal> {
+        let Self::Obj(fields) = self else {
+            return None;
+        };
+        fields.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Self::Int(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    pub fn as_array(&self) -> Option<&[JsonVal]> {
+        match self {
+            Self::Arr(a) => Some(a.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn to_json_string(&self) -> String {
+        let mut out = String::new();
+        self.write_json(&mut out);
+        out
+    }
+
+    fn write_json(&self, out: &mut String) {
+        match self {
+            Self::Null => out.push_str("null"),
+            Self::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Self::Int(n) => out.push_str(&n.to_string()),
+            Self::Str(s) => write_escaped_str(s, out),
+            Self::Arr(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    item.write_json(out);
+                }
+                out.push(']');
+            }
+            Self::Obj(fields) => {
+                out.push('{');
+                for (i, (k, v)) in fields.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write_escaped_str(k, out);
+                    out.push(':');
+                    v.write_json(out);
+                }
+                out.push('}');
+            }
+        }
+    }
+}
+
+fn write_escaped_str(s: &str, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+struct Parser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    depth: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            bytes: input.as_bytes(),
+            pos: 0,
+            depth: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b' ' | b'\t' | b'\r' | b'\n' => self.pos += 1,
+                _ => break,
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_val(&mut self) -> Result<JsonVal, String> {
+        self.skip_ws();
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err("json nesting depth exceeded".into());
+        }
+        let Some(ch) = self.peek() else {
+            return Err("unexpected end of json".into());
+        };
+        match ch {
+            b'{' => self.parse_obj(),
+            b'[' => self.parse_arr(),
+            b'"' => self.parse_str().map(JsonVal::Str),
+            b't' => self.expect_lit(b"true", JsonVal::Bool(true)),
+            b'f' => self.expect_lit(b"false", JsonVal::Bool(false)),
+            b'n' => self.expect_lit(b"null", JsonVal::Null),
+            b'-' | b'0'..=b'9' => self.parse_num(),
+            other => Err(format!("unexpected json byte 0x{other:02x}")),
+        }
+    }
+
+    fn expect_lit(&mut self, lit: &[u8], val: JsonVal) -> Result<JsonVal, String> {
+        if self.bytes[self.pos..].starts_with(lit) {
+            self.pos += lit.len();
+            Ok(val)
+        } else {
+            Err("invalid json literal".into())
+        }
+    }
+
+    fn parse_num(&mut self) -> Result<JsonVal, String> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        let digits_start = self.pos;
+        while let Some(b'0'..=b'9') = self.peek() {
+            self.pos += 1;
+        }
+        if self.pos == digits_start {
+            return Err("invalid json number".into());
+        }
+        let mut is_float = false;
+        if self.peek() == Some(b'.') {
+            is_float = true;
+            self.pos += 1;
+            while let Some(b'0'..=b'9') = self.peek() {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            is_float = true;
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            while let Some(b'0'..=b'9') = self.peek() {
+                self.pos += 1;
+            }
+        }
+        let raw = std::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|_| "invalid utf8 in json number".to_string())?;
+        if is_float {
+            Ok(JsonVal::Str(raw.to_string()))
+        } else {
+            raw.parse::<i64>()
+                .map(JsonVal::Int)
+                .map_err(|_| format!("invalid integer `{raw}`"))
+        }
+    }
+
+    fn parse_str(&mut self) -> Result<String, String> {
+        if self.peek() != Some(b'"') {
+            return Err("expected '\"'".into());
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                self.pos += 1;
+                return Ok(out);
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                let Some(&esc) = self.bytes.get(self.pos) else {
+                    return Err("truncated string escape".into());
+                };
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000c}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let hex = self
+                            .bytes
+                            .get(self.pos..self.pos + 4)
+                            .ok_or_else(|| "truncated \\u escape".to_string())?;
+                        let s = std::str::from_utf8(hex)
+                            .map_err(|_| "invalid \\u escape".to_string())?;
+                        let code = u32::from_str_radix(s, 16)
+                            .map_err(|_| "invalid hex in \\u escape".to_string())?;
+                        self.pos += 4;
+                        let ch = char::from_u32(code).unwrap_or('\u{FFFD}');
+                        out.push(ch);
+                    }
+                    _ => return Err("unknown json string escape".into()),
+                }
+            } else {
+                let rest = std::str::from_utf8(&self.bytes[self.pos..])
+                    .map_err(|_| "invalid utf8 in json string".to_string())?;
+                let ch = rest
+                    .chars()
+                    .next()
+                    .ok_or_else(|| "unexpected end of string".to_string())?;
+                out.push(ch);
+                self.pos += ch.len_utf8();
+            }
+        }
+        Err("unterminated json string".into())
+    }
+
+    fn parse_arr(&mut self) -> Result<JsonVal, String> {
+        self.pos += 1;
+        self.depth += 1;
+        let mut items = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            self.depth -= 1;
+            return Ok(JsonVal::Arr(items));
+        }
+        loop {
+            items.push(self.parse_val()?);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    self.depth -= 1;
+                    return Ok(JsonVal::Arr(items));
+                }
+                _ => return Err("expected ',' or ']' in array".into()),
+            }
+        }
+    }
+
+    fn parse_obj(&mut self) -> Result<JsonVal, String> {
+        self.pos += 1;
+        self.depth += 1;
+        let mut fields = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            self.depth -= 1;
+            return Ok(JsonVal::Obj(fields));
+        }
+        loop {
+            self.skip_ws();
+            let k = self.parse_str()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err("expected ':' in object".into());
+            }
+            self.pos += 1;
+            let v = self.parse_val()?;
+            fields.push((k, v));
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    self.depth -= 1;
+                    return Ok(JsonVal::Obj(fields));
+                }
+                _ => return Err("expected ',' or '}' in object".into()),
+            }
+        }
+    }
+}
+
+pub fn parse_json(input: &str) -> Result<JsonVal, String> {
+    let mut p = Parser::new(input);
+    let val = p.parse_val()?;
+    p.skip_ws();
+    if p.pos != p.bytes.len() {
+        return Err("trailing characters after json value".into());
+    }
+    Ok(val)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlaneReply {
+    pub raw_envelope: String,
+    pub request_id: String,
+    pub posture: String,
+    pub data: JsonVal,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PlaneError {
+    Transport(String),
+    MismatchedRequestId {
+        expected: String,
+        observed: String,
+    },
+    MalformedReply(String),
+    Remote {
+        code: String,
+        message: String,
+        raw_envelope: String,
+    },
+}
+
+impl fmt::Display for PlaneError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Transport(msg) => write!(f, "TRANSPORT_INTERRUPTED: {msg}"),
+            Self::MismatchedRequestId { expected, observed } => write!(
+                f,
+                "MISMATCHED_REQUEST_ID: expected `{expected}`, observed `{observed}`"
+            ),
+            Self::MalformedReply(msg) => write!(f, "MALFORMED_REPLY: {msg}"),
+            Self::Remote { code, message, .. } => write!(f, "{code}: {message}"),
+        }
+    }
+}
+
+/// Strict `request_id`-correlating Unix socket client for `hosted-plane` `nerve.sock`.
+#[derive(Clone, Debug)]
+pub struct PlaneClient {
+    sock_path: PathBuf,
+    next_req: u64,
+    next_op: u64,
+}
+
+impl PlaneClient {
+    pub fn new(sock_path: PathBuf) -> Self {
+        Self {
+            sock_path,
+            next_req: 1,
+            next_op: 1,
+        }
+    }
+
+    pub fn sock_path(&self) -> &Path {
+        &self.sock_path
+    }
+
+    pub fn call(
+        &mut self,
+        principal: &str,
+        method: &str,
+        args: JsonVal,
+    ) -> Result<PlaneReply, PlaneError> {
+        let req_id = format!("fos-sh-req-{}", self.next_req);
+        self.next_req = self.next_req.saturating_add(1);
+        let op_id = format!("fos-sh-op-{}", self.next_op);
+        self.next_op = self.next_op.saturating_add(1);
+
+        let req = JsonVal::obj(vec![
+            ("request_id", JsonVal::s(&req_id)),
+            ("surface", JsonVal::s("fos")),
+            ("principal", JsonVal::s(principal)),
+            ("tool_participating", JsonVal::Bool(true)),
+            ("op_id", JsonVal::s(&op_id)),
+            ("method", JsonVal::s(method)),
+            ("args", args),
+        ]);
+
+        let mut stream = UnixStream::connect(&self.sock_path).map_err(|e| {
+            PlaneError::Transport(format!("connect {}: {e}", self.sock_path.display()))
+        })?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+        let mut wire = req.to_json_string();
+        wire.push('\n');
+        stream
+            .write_all(wire.as_bytes())
+            .map_err(|e| PlaneError::Transport(format!("write failed: {e}")))?;
+        stream
+            .flush()
+            .map_err(|e| PlaneError::Transport(format!("flush failed: {e}")))?;
+
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        let n = reader
+            .by_ref()
+            .take((MAX_FRAME_BYTES + 1) as u64)
+            .read_line(&mut line)
+            .map_err(|e| PlaneError::Transport(format!("read failed: {e}")))?;
+        if n == 0 {
+            return Err(PlaneError::Transport(
+                "peer closed nerve.sock before sending reply".into(),
+            ));
+        }
+        if n > MAX_FRAME_BYTES {
+            return Err(PlaneError::Transport(
+                "nerve.sock reply exceeded MAX_FRAME_BYTES".into(),
+            ));
+        }
+        let trimmed = line.trim().to_string();
+        let parsed = parse_json(&trimmed).map_err(PlaneError::MalformedReply)?;
+
+        let observed = parsed
+            .get("meta")
+            .and_then(|m| m.get("request_id"))
+            .and_then(JsonVal::as_str)
+            .unwrap_or("<missing>")
+            .to_string();
+        if observed != req_id {
+            return Err(PlaneError::MismatchedRequestId {
+                expected: req_id,
+                observed,
+            });
+        }
+
+        let posture = parsed
+            .get("meta")
+            .and_then(|m| m.get("posture").or_else(|| m.get("mediation_posture")))
+            .and_then(JsonVal::as_str)
+            .unwrap_or("UNKNOWN")
+            .to_string();
+
+        if parsed.get("ok").and_then(JsonVal::as_bool) != Some(true) {
+            let code = parsed
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonVal::as_str)
+                .unwrap_or("REMOTE_ERROR")
+                .to_string();
+            let message = parsed
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(JsonVal::as_str)
+                .unwrap_or("hosted plane refused operation")
+                .to_string();
+            return Err(PlaneError::Remote {
+                code,
+                message,
+                raw_envelope: trimmed,
+            });
+        }
+
+        let data = parsed.get("data").cloned().unwrap_or(JsonVal::Null);
+        Ok(PlaneReply {
+            raw_envelope: trimmed,
+            request_id: observed,
+            posture,
+            data,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+    use std::thread;
+
+    #[test]
+    fn plane_client_enforces_request_id_correlation_and_error_envelopes() {
+        let dir = std::env::temp_dir().join(format!(
+            "fos-sh-plane-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("nerve.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let srv = thread::spawn(move || {
+            for idx in 0..3 {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(conn.try_clone().unwrap())
+                    .read_line(&mut line)
+                    .unwrap();
+                let req = parse_json(line.trim()).unwrap();
+                let req_id = req.get("request_id").and_then(JsonVal::as_str).unwrap();
+                let resp = match idx {
+                    0 => format!(
+                        "{{\"ok\":true,\"meta\":{{\"request_id\":\"{req_id}\",\"posture\":\"COOPERATIVE_GATE\"}},\"data\":{{\"witness_head_seq\":7}}}}\n"
+                    ),
+                    1 => "{\"ok\":true,\"meta\":{\"request_id\":\"WRONG-ID\",\"posture\":\"COOPERATIVE_GATE\"},\"data\":{}}\n".to_string(),
+                    _ => format!(
+                        "{{\"ok\":false,\"meta\":{{\"request_id\":\"{req_id}\",\"posture\":\"COOPERATIVE_GATE\"}},\"error\":{{\"code\":\"LEASE_CONFLICT\",\"message\":\"held by alice\"}}}}\n"
+                    ),
+                };
+                conn.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let mut client = PlaneClient::new(sock.clone());
+        let ok = client
+            .call("operator", "workspace.situation", JsonVal::obj(vec![]))
+            .unwrap();
+        assert_eq!(ok.posture, "COOPERATIVE_GATE");
+        assert_eq!(
+            ok.data.get("witness_head_seq").and_then(JsonVal::as_i64),
+            Some(7)
+        );
+
+        let mismatch = client
+            .call("operator", "workspace.situation", JsonVal::obj(vec![]))
+            .unwrap_err();
+        assert!(matches!(
+            mismatch,
+            PlaneError::MismatchedRequestId { ref observed, .. } if observed == "WRONG-ID"
+        ));
+
+        let remote_err = client
+            .call("bob", "workspace.edit", JsonVal::obj(vec![]))
+            .unwrap_err();
+        assert!(matches!(
+            remote_err,
+            PlaneError::Remote { ref code, .. } if code == "LEASE_CONFLICT"
+        ));
+
+        srv.join().unwrap();
+    }
+}
